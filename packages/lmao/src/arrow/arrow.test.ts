@@ -1060,7 +1060,7 @@ with ipc.new_stream(sys.argv[2], schema) as w:
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  }, 30_000);
+  });
 });
 
 // ── 6. Live `scriptc`-Compiled WASM32 Kernel Instantiation & Parity ──────────
