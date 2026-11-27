@@ -61,9 +61,12 @@ import {
   isColumnNull,
 } from './arrow_ipc.js';
 import {
+  advanceWatermarkKernel,
   align8Kernel,
   allocateSpanIdKernel,
   bitmapByteLenKernel,
+  bytesEqualSliceKernel,
+  countNullsKernel,
   ENTRY_BUFFER_CAPACITY,
   ENTRY_BUFFER_SPANS,
   ENTRY_BUFFER_WRITES,
@@ -91,6 +94,8 @@ import {
   ENTRY_SPAN_START,
   ENTRY_TRACE,
   ENTRY_WARN,
+  getValidityBitKernel,
+  hashUtf8SliceKernel,
   IPC_ERR_INVALID_FOOTER,
   isArenaMetaSlab,
   isArrowFileEnvelope,
@@ -99,8 +104,11 @@ import {
   isNoteEntryTypeKernel,
   isPow2BucketTable,
   META_NEXT_SPAN_ID,
+  reserveArenaRowKernel,
   setValidityBitKernel,
+  sliceValidityBitmapKernel,
   validateArrowFileMagicKernel,
+  validateIpcFrameHeaderKernel,
 } from './kernels.js';
 import {
   parseSinceArg,
@@ -1936,5 +1944,386 @@ assert t_f["name"].to_pylist() == ["alpha", "bravo", "delta", "gamma"], t_f["nam
         ]),
       ).toThrow(RangeError);
     }
+  });
+});
+
+// ── 8. Owned dictionaries, phase claims, pinned kernel toolchain, 16-export parity ──
+
+/** Deterministic byte source for parity inputs. */
+function parityBytes(seed: number, length: number): Uint8Array {
+  const out = new Uint8Array(length);
+  let state = seed >>> 0;
+  for (let i = 0; i < length; i += 1) {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), state | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    out[i] = ((t ^ (t >>> 14)) >>> 0) & 0xff;
+  }
+  return out;
+}
+
+describe('exported record batches own their dictionaries (flush)', () => {
+  test('mutating a held batch entry_type dictionary never changes a later batch', () => {
+    const arena = new SpanArena({ capacity: 8, threadId: 811n });
+    const span = arena.openSpan({ traceId: 'trace-dict', name: 'dict-span', timestampNs: 1_000n });
+    expect(span.ok).toBe(true);
+
+    const held = arenaSliceToRecordBatch(arena, 0, arena.rowCount);
+    const heldEntryType = held.columns[6];
+    expect(heldEntryType.field.name).toBe('entry_type');
+    const heldDictionary = heldEntryType.dictionary;
+    if (heldDictionary === undefined) throw new Error('entry_type column carries no dictionary');
+    heldDictionary.dataBytes[0] = 0x58; // 'X'
+    heldDictionary.offsets[1] = 0;
+
+    const fresh = arenaSliceToRecordBatch(arena, 0, arena.rowCount);
+    expect(getUtf8Value(fresh.columns[6], 0)).toBe('span-start');
+    const decoded = decodeArrowIpcStream(encodeArenaToIpcStream(arena));
+    expect(decoded.ok).toBe(true);
+    if (!decoded.ok) throw new Error(decoded.error.message);
+    expect(getUtf8Value(decoded.value.batches[0].columns[6], 0)).toBe('span-start');
+  });
+});
+
+describe('arena phase claims (startup slabs, warmed entry write, overflow/slow path)', () => {
+  test('intern encodes any string of at most 4096 UTF-8 bytes into the reusable scratch; larger strings take the overflow path', () => {
+    const slab = new Utf8StringSlab(65_536, 64);
+    const ascii2k = 'a'.repeat(2048);
+    const exact4096 = `${'€'.repeat(1365)}a`; // 1365 * 3 + 1 = 4096 UTF-8 bytes
+    const over4097 = `${'€'.repeat(1365)}ab`; // 4097 UTF-8 bytes
+    const encodeSpy = spyOn(TextEncoder.prototype, 'encode');
+    try {
+      const idAscii = slab.intern(ascii2k);
+      const idExact = slab.intern(exact4096);
+      expect(encodeSpy).toHaveBeenCalledTimes(0);
+      const idOver = slab.intern(over4097);
+      expect(encodeSpy).toHaveBeenCalledTimes(1);
+      expect(slab.intern(over4097)).toBe(idOver);
+      expect(slab.decode(idAscii)).toBe(ascii2k);
+      expect(slab.decode(idExact)).toBe(exact4096);
+      expect(slab.decode(idOver)).toBe(over4097);
+    } finally {
+      encodeSpy.mockRestore();
+    }
+  });
+
+  test('warmed writes reuse the startup slabs up to capacity and refuse instead of growing', () => {
+    const arena = new SpanArena({ capacity: 6, threadId: 812n, attributes: [{ name: 'metric', kind: 'f64' }] });
+    const slabs = [
+      arena.timestamps,
+      arena.entryTypes,
+      arena.spanIds,
+      arena.messageIds,
+      arena.strings.bytes,
+      arena.strings.offsets,
+      arena.strings.scratch,
+    ];
+    const buffers = slabs.map((slab) => slab.buffer);
+    const lengths = slabs.map((slab) => slab.byteLength);
+    const span = arena.openSpan({ traceId: 'trace-slab', name: 'slab-span', timestampNs: 1n });
+    if (!span.ok) throw new Error(span.error.message);
+    for (let i = 0; i < 5; i += 1) {
+      const row = arena.appendRow({
+        spanId: span.value.spanId,
+        kind: 'info',
+        timestampNs: BigInt(i + 2),
+        message: 'm',
+      });
+      if (!row.ok) throw new Error(row.error.message);
+      expect(arena.setAttr(row.value, 'metric', i).ok).toBe(true);
+    }
+    const full = arena.appendRow({ spanId: span.value.spanId, kind: 'info', timestampNs: 99n, message: 'm' });
+    expect(full.ok).toBe(false);
+    if (!full.ok) expect(full.error.code).toBe('ARENA_FULL');
+    expect(arena.rowCount).toBe(6);
+    expect(slabs.map((slab) => slab.buffer)).toEqual(buffers);
+    expect(slabs.map((slab) => slab.byteLength)).toEqual(lengths);
+  });
+});
+
+describe('kernels.wasm is built only by the store-pinned scriptc and wasm-ld', () => {
+  const scriptPath = join(PACKAGE_ROOT, 'scripts', 'build-wasm.mjs');
+  const identity = (env: NodeJS.ProcessEnv) =>
+    spawnSync(process.execPath, [scriptPath, '--tool-identity'], { encoding: 'utf8', env });
+
+  test('the tool identity names scriptc and wasm-ld by Nix store object', () => {
+    const run = identity(process.env);
+    expect(run.status).toBe(0);
+    expect(run.stdout).toMatch(/^scriptc \/nix\/store\/[^/\n]+\nwasm-ld \/nix\/store\/[^/\n]+\n$/);
+  });
+
+  test('SCRIPTC_BIN and WASM_LD_BIN select nothing: neither is run, and identity and bytes are unchanged', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lmao-arrow-wasm-override-'));
+    try {
+      const marker = join(dir, 'override-ran');
+      const fake = join(dir, 'fake-tool');
+      writeFileSync(fake, `#!/bin/sh\necho ran >> '${marker}'\nexit 1\n`, { mode: 0o755 });
+      const env = { ...process.env, SCRIPTC_BIN: fake, WASM_LD_BIN: fake };
+      const out = join(dir, 'kernels.wasm');
+      const build = spawnSync(process.execPath, [scriptPath, '--out', out], { encoding: 'utf8', env });
+      expect(build.stderr).toBe('');
+      expect(build.status).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(readFileSync(out).equals(readFileSync(join(PACKAGE_ROOT, 'dist', 'kernels.wasm')))).toBe(true);
+      expect(identity(env).stdout).toBe(identity(process.env).stdout);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('a scriptc outside the Nix store first on PATH is refused, never used and never a key', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lmao-arrow-wasm-host-'));
+    try {
+      const marker = join(dir, 'host-ran');
+      writeFileSync(join(dir, 'scriptc'), `#!/bin/sh\necho ran >> '${marker}'\n`, { mode: 0o755 });
+      const env = { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}` };
+      const run = identity(env);
+      expect(run.status).not.toBe(0);
+      expect(run.stdout).toBe('');
+      expect(run.stderr).toContain('outside the Nix store');
+      const build = spawnSync(process.execPath, [scriptPath, '--out', join(dir, 'kernels.wasm')], {
+        encoding: 'utf8',
+        env,
+      });
+      expect(build.status).not.toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(existsSync(join(dir, 'kernels.wasm'))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('scriptc/WASM32 kernels match the TypeScript kernels on all 16 exports', () => {
+  test('every compiled function export agrees with its TypeScript kernel on results and on written memory', async () => {
+    const raw = readFileSync(join(PACKAGE_ROOT, 'dist', 'kernels.wasm'));
+    const bytes = new Uint8Array(raw.byteLength);
+    bytes.set(raw);
+    const loaded = await instantiateWasmKernels(bytes);
+    if (!loaded.ok) throw new Error(loaded.error.message);
+    const wasmExports = loaded.value.instance.exports;
+    const memory = wasmExports.memory;
+    if (!(memory instanceof WebAssembly.Memory)) throw new Error('kernels.wasm exports no memory');
+
+    // scriptc passes a typed array or DataView as a pointer to its object header; the header's
+    // word at +12 is the address of the first element. The views live in a page grown for this test.
+    const HEADER_BYTES = 16;
+    const DATA_POINTER_OFFSET = 12;
+    const base = memory.grow(1) * 65_536;
+    let top = base;
+    const covered = new Set<string>();
+    const call = (name: string, ...args: number[]): number => {
+      const fn = wasmExports[name];
+      if (typeof fn !== 'function') throw new Error(`kernels.wasm exports no function ${name}`);
+      covered.add(name);
+      const out: unknown = Reflect.apply(fn, undefined, args);
+      return typeof out === 'number' ? out : Number.NaN;
+    };
+    /** Copy `source` into linear memory behind a fresh view header; returns the header and data addresses. */
+    const place = (source: Uint8Array): { readonly view: number; readonly data: number } => {
+      const view = top;
+      const data = view + HEADER_BYTES;
+      top = (data + source.byteLength + 7) & ~7;
+      const heap = new Uint8Array(memory.buffer);
+      heap.fill(0, view, top);
+      heap.set(source, data);
+      new DataView(memory.buffer).setInt32(view + DATA_POINTER_OFFSET, data, true);
+      return { view, data };
+    };
+    const readBack = (data: number, length: number): Uint8Array =>
+      new Uint8Array(memory.buffer).slice(data, data + length);
+    const reset = (): void => {
+      top = base;
+    };
+    const asBytes = (words: Int32Array): Uint8Array => new Uint8Array(words.buffer.slice(0));
+
+    // Scalars.
+    for (const n of [0, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 1023, 1024, 65535, -5]) {
+      expect(call('align8Kernel', n)).toBe(align8Kernel(n));
+      expect(call('bitmapByteLenKernel', n)).toBe(bitmapByteLenKernel(n));
+    }
+    for (let code = -1; code <= 99; code += 1) {
+      expect(call('isEndEntryTypeKernel', code)).toBe(isEndEntryTypeKernel(code));
+      expect(call('isFailedEntryTypeKernel', code)).toBe(isFailedEntryTypeKernel(code));
+      expect(call('isNoteEntryTypeKernel', code)).toBe(isNoteEntryTypeKernel(code));
+    }
+
+    // Validity bitmaps: set, get, count.
+    {
+      reset();
+      const expected = parityBytes(1, 8);
+      const placed = place(expected);
+      const choices = parityBytes(2, 64);
+      for (let row = 0; row < 64; row += 1) {
+        const valid = choices[row] & 1;
+        call('setValidityBitKernel', placed.view, row, valid);
+        setValidityBitKernel(expected, row, valid);
+        expect(readBack(placed.data, 8)).toEqual(expected);
+      }
+      for (let row = 0; row < 64; row += 1) {
+        expect(call('getValidityBitKernel', placed.view, row)).toBe(getValidityBitKernel(expected, row));
+      }
+      for (let rows = 0; rows <= 64; rows += 1) {
+        expect(call('countNullsKernel', placed.view, rows)).toBe(countNullsKernel(expected, rows));
+      }
+    }
+
+    // Validity bitmap slices.
+    for (const [startRow, count] of [
+      [0, 0],
+      [0, 1],
+      [0, 8],
+      [3, 13],
+      [7, 64],
+      [9, 100],
+      [64, 64],
+      [1, 127],
+    ]) {
+      reset();
+      const source = parityBytes(3, 16);
+      const expectedDst = new Uint8Array(16).fill(0xff);
+      const src = place(source);
+      const dst = place(expectedDst);
+      expect(call('sliceValidityBitmapKernel', src.view, startRow, count, dst.view)).toBe(
+        sliceValidityBitmapKernel(source, startRow, count, expectedDst),
+      );
+      expect(readBack(dst.data, 16)).toEqual(expectedDst);
+      expect(readBack(src.data, 16)).toEqual(source);
+    }
+
+    // String slab kernels.
+    {
+      reset();
+      const text = new TextEncoder().encode('span-start ✓ trace/éß\u0000 tail-0123456789');
+      const a = place(text);
+      const same = place(text);
+      const differing = text.slice();
+      differing[text.length - 3] ^= 0x40;
+      const other = place(differing);
+      for (const [off, len] of [
+        [0, 0],
+        [0, 1],
+        [0, text.length],
+        [5, 11],
+        [text.length - 4, 4],
+        [text.length - 2, 2],
+      ]) {
+        expect(call('hashUtf8SliceKernel', a.view, off, len)).toBe(hashUtf8SliceKernel(text, off, len));
+        expect(call('bytesEqualSliceKernel', a.view, off, same.view, off, len)).toBe(
+          bytesEqualSliceKernel(text, off, text, off, len),
+        );
+        expect(call('bytesEqualSliceKernel', a.view, off, other.view, off, len)).toBe(
+          bytesEqualSliceKernel(text, off, differing, off, len),
+        );
+      }
+      expect(call('bytesEqualSliceKernel', a.view, 0, a.view, 1, 8)).toBe(bytesEqualSliceKernel(text, 0, text, 1, 8));
+    }
+
+    // Arena metadata kernels: results and the metadata they leave behind.
+    const metaStates: readonly (readonly number[])[] = [
+      [0, 4, 1, 0, 0, 0, 0, 0],
+      [3, 4, 9, 1, 0, 0, 2, 5],
+      [4, 4, 0x7fff_fffe, 4, 0, 0, 0, 0x7fff_ffff],
+      [5, 4, 0x7fff_ffff, 9, 0, 0, 0, 3],
+      [2, 2, 0, 0, 0, 0, 0, -1],
+      [7, 9, -3, 2, 0, 0, 1, 41],
+    ];
+    const metaKernels = [
+      ['reserveArenaRowKernel', reserveArenaRowKernel],
+      ['allocateSpanIdKernel', allocateSpanIdKernel],
+      ['advanceWatermarkKernel', advanceWatermarkKernel],
+    ] as const;
+    for (const state of metaStates) {
+      for (const [name, kernel] of metaKernels) {
+        reset();
+        const expected = Int32Array.from(state);
+        const placed = place(asBytes(expected));
+        // Twice: the second call sees the state the first one wrote.
+        for (let round = 0; round < 2; round += 1) {
+          expect(call(name, placed.view)).toBe(kernel(expected));
+          expect(readBack(placed.data, 32)).toEqual(asBytes(expected));
+        }
+      }
+    }
+
+    // IPC frame header validation.
+    {
+      const frame = (continuation: number, metadataLength: number, total: number): Uint8Array => {
+        const out = parityBytes(4, total);
+        const dv = new DataView(out.buffer);
+        if (total >= 12) {
+          dv.setInt32(4, continuation, true);
+          dv.setInt32(8, metadataLength, true);
+        }
+        return out;
+      };
+      const frames = [
+        frame(-1, 16, 64),
+        frame(-1, 0, 64),
+        frame(-1, -8, 64),
+        frame(-1, 12, 64),
+        frame(-1, 56, 64),
+        frame(-1, 48, 64),
+        frame(7, 16, 64),
+        frame(-1, 16, 11),
+      ];
+      for (const source of frames) {
+        for (const [offset, length] of [
+          [4, source.length],
+          [4, 11],
+          [4, 12],
+          [-1, source.length],
+          [0, source.length],
+          [source.length - 7, source.length],
+        ]) {
+          reset();
+          const placed = place(source);
+          expect(call('validateIpcFrameHeaderKernel', placed.view, offset, length)).toBe(
+            validateIpcFrameHeaderKernel(new DataView(source.buffer), offset, length),
+          );
+        }
+      }
+    }
+
+    // Arrow file magic and footer validation.
+    {
+      const file = (length: number, footerSize: number, corrupt: number): Uint8Array => {
+        const out = parityBytes(5, Math.max(length, 1));
+        if (length >= 18) {
+          out.set([0x41, 0x52, 0x52, 0x4f, 0x57, 0x31, 0, 0], 0);
+          out.set([0x41, 0x52, 0x52, 0x4f, 0x57, 0x31], length - 6);
+          new DataView(out.buffer).setInt32(length - 10, footerSize, true);
+          if (corrupt >= 0) out[corrupt] ^= 0x01;
+        }
+        return out;
+      };
+      const files: readonly (readonly [Uint8Array, number])[] = [
+        [file(64, 24, -1), 64],
+        [file(64, 46, -1), 64],
+        [file(64, 47, -1), 64],
+        [file(64, 0, -1), 64],
+        [file(64, -4, -1), 64],
+        [file(64, 24, 0), 64],
+        [file(64, 24, 5), 64],
+        [file(64, 24, 58), 64],
+        [file(64, 24, 63), 64],
+        [file(18, 1, -1), 18],
+        [file(19, 1, -1), 19],
+        [file(64, 24, -1), 17],
+        [file(64, 24, -1), 40],
+      ];
+      for (const [source, length] of files) {
+        reset();
+        const placed = place(source);
+        expect(call('validateArrowFileMagicKernel', placed.view, placed.view, length)).toBe(
+          validateArrowFileMagicKernel(source, new DataView(source.buffer), length),
+        );
+      }
+    }
+
+    // Parity above covers every function the binary exports: a kernel added to the build fails here until it is compared.
+    const compiled = Object.keys(wasmExports).filter((name) => typeof wasmExports[name] === 'function');
+    expect(compiled.length).toBe(16);
+    expect([...covered].sort()).toEqual(compiled.sort());
   });
 });

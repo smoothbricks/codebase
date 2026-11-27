@@ -6,14 +6,30 @@
 // and links all 16 standalone kernels with `wasm-ld --no-entry --gc-sections` into a
 // zero-import WebAssembly 1.0 binary (`dist/kernels.wasm`).
 //
+// The compiler and the linker are never chosen by the caller. `scriptc` is the one the shell's
+// PATH names and must be a Nix store object; `wasm-ld` is the one that store object's own
+// wrapper pins. No environment variable selects either, and `--tool-identity` prints the two
+// store objects: the value the `kernels-wasm` Nx target keys on, resolved by the code that builds.
+//
 // Usage:
 //   node scripts/build-wasm.mjs [--out dist/kernels.wasm]
+//   node scripts/build-wasm.mjs --tool-identity
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 
 const packageRoot = resolve(import.meta.dirname, '..');
 const entryPath = join(packageRoot, 'src', 'arrow', 'kernels.ts');
@@ -43,51 +59,85 @@ const EXPORTED_KERNELS = [
   'validateArrowFileMagicKernel',
 ];
 
-function resolveExecutable(envName, binName) {
-  const fromEnv = process.env[envName];
-  if (fromEnv && existsSync(fromEnv)) {
-    return fromEnv;
+const NIX_STORE = '/nix/store/';
+
+/** The Nix store object holding `path`, or undefined for a path outside the store. */
+function storeObject(path) {
+  if (!path.startsWith(NIX_STORE)) {
+    return undefined;
   }
-  try {
-    const resolved = execFileSync('which', [binName], { encoding: 'utf8' }).trim();
-    if (resolved) {
-      return resolved;
+  const [name] = path.slice(NIX_STORE.length).split('/', 1);
+  return name === '' ? undefined : `${NIX_STORE}${name}`;
+}
+
+/** Errors that say a candidate is not a program, as opposed to a machine that cannot be read. */
+const NOT_A_PROGRAM = new Set(['ENOENT', 'ENOTDIR', 'EACCES', 'ELOOP', 'ENAMETOOLONG']);
+
+/** The real path of the first executable file called `name` in `directories`, or undefined. */
+function firstProgram(name, directories) {
+  for (const directory of directories) {
+    const candidate = join(directory, name);
+    try {
+      accessSync(candidate, constants.X_OK);
+      if (statSync(candidate).isFile()) {
+        return realpathSync(candidate);
+      }
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && NOT_A_PROGRAM.has(error.code))) {
+        throw error;
+      }
     }
-  } catch {
-    // Fall through to error.
   }
-  throw new Error(
-    `Missing '${binName}' on PATH (set ${envName} or enter the repository devenv shell via tooling/direnv/devenv.nix).`,
-  );
+  return undefined;
 }
 
 /**
- * When `scriptc` is a Nix wrapper script, its PATH already includes the exact
- * matching `lld` (`wasm-ld`). Fall back to PATH / `WASM_LD_BIN`.
+ * The compiler and linker that build `kernels.wasm`, each with the Nix store object it is.
+ *
+ * A store object is named by the hash of everything it was built from, so the pair is the whole
+ * tool identity: the scriptc wrapper names its node, clang and LLVM by store path, and its PATH
+ * line names the lld whose `wasm-ld` links the kernels. Anything else is refused rather than used:
+ * a program outside the store belongs to the machine and can be neither reproduced nor keyed.
  */
-function resolveWasmLd(scriptcBin) {
-  if (process.env.WASM_LD_BIN && existsSync(process.env.WASM_LD_BIN)) {
-    return process.env.WASM_LD_BIN;
+function pinnedToolchain() {
+  const scriptc = firstProgram(
+    'scriptc',
+    (process.env.PATH ?? '').split(delimiter).filter((directory) => directory !== ''),
+  );
+  if (scriptc === undefined) {
+    throw new Error("no 'scriptc' on PATH: build inside the repository devenv shell, which pins it");
   }
-  try {
-    const wrapperText = readFileSync(scriptcBin, 'utf8');
-    const pathMatch = /export PATH="([^"]+)"/.exec(wrapperText);
-    if (pathMatch) {
-      for (const dir of pathMatch[1].split(':')) {
-        const candidate = join(dir, 'wasm-ld');
-        if (existsSync(candidate)) {
-          return candidate;
-        }
-      }
-    }
-  } catch {
-    // `scriptcBin` may be a native binary rather than a shell wrapper.
+  const scriptcObject = storeObject(scriptc);
+  if (scriptcObject === undefined) {
+    throw new Error(
+      `'scriptc' resolves to ${scriptc}, outside the Nix store: only the devenv-pinned scriptc builds kernels.wasm`,
+    );
   }
-  return resolveExecutable('WASM_LD_BIN', 'wasm-ld');
+  const wrapperPath = /^export PATH="([^"]*)"$/m.exec(readFileSync(scriptc, 'utf8'));
+  const wasmLd =
+    wrapperPath === null
+      ? undefined
+      : firstProgram(
+          'wasm-ld',
+          wrapperPath[1].split(':').filter((directory) => directory.startsWith(NIX_STORE)),
+        );
+  const wasmLdObject = wasmLd === undefined ? undefined : storeObject(wasmLd);
+  if (wasmLd === undefined || wasmLdObject === undefined) {
+    throw new Error(`the pinned scriptc at ${scriptc} names no Nix store 'wasm-ld' on its wrapper PATH`);
+  }
+  return { scriptc, scriptcObject, wasmLd, wasmLdObject };
 }
 
-const scriptcBin = resolveExecutable('SCRIPTC_BIN', 'scriptc');
-const wasmLdBin = resolveWasmLd(scriptcBin);
+const toolchain = pinnedToolchain();
+if (process.argv.includes('--tool-identity')) {
+  process.stdout.write(`scriptc ${toolchain.scriptcObject}\nwasm-ld ${toolchain.wasmLdObject}\n`);
+  process.exit(0);
+}
+const scriptcBin = toolchain.scriptc;
+const wasmLdBin = toolchain.wasmLd;
+
+/** The build's environment without any `SCRIPTC_*` variable: the wrapper reads its C compiler and linker from them. */
+const scriptcEnv = Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('SCRIPTC_')));
 
 const workDir = mkdtempSync(join(tmpdir(), 'lmao-scriptc-wasm-'));
 try {
@@ -98,7 +148,7 @@ try {
     scriptcBin,
     ['build', entryPath, '--tier', 'static-only', '--keep-exports', '--emit', 'obj', '-o', objPath],
     {
-      env: { ...process.env, SCRIPTC_TARGET: 'wasm32-wasi' },
+      env: { ...scriptcEnv, SCRIPTC_TARGET: 'wasm32-wasi' },
       stdio: 'pipe',
     },
   );

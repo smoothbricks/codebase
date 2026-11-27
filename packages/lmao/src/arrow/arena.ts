@@ -1,13 +1,18 @@
 // Portable TypeScript flat typed span arena (`lmao-arena` + `ThreadSpanBuffer` semantics).
 //
-// Allocation phase contract (per `specs/lmao/00_package_architecture.md`):
-// - **startup** (`new SpanArena(...)`, `new Utf8StringSlab(...)`): pre-allocates contiguous typed
-//   slabs (`BigInt64Array`, `BigUint64Array`, `Uint32Array`, `Uint8Array`, `Float64Array`,
-//   `Int32Array`), open-span parallel arrays, and the UTF-8 interning slab + 4 KiB encode scratch.
-// - **span setup & warmed entry write** (`openSpan`, `appendRow`, `finishSpan`, `setAttr`):
-//   writes directly into pre-allocated slabs with zero slab/row allocations when UTF-8 strings fit
-//   within the 4 KiB scratch buffer (strings exceeding 4 KiB enter the explicit **overflow/slow
-//   path** via `TextEncoder.encode`).
+// Phase contract (`specs/lmao/00_package_architecture.md`, Optimization Architecture Contract):
+// - **startup** (`new SpanArena(...)`, `new Utf8StringSlab(...)`): allocates every slab: the row
+//   columns (`BigInt64Array`, `BigUint64Array`, `Uint32Array`, `Uint8Array`, `Float64Array`,
+//   `Int32Array`), the open-span parallel arrays, the UTF-8 interning slab and its 4096-byte encode
+//   scratch. They are the only row and string storage, and are never grown or replaced.
+// - **span setup** (`openSpan`) and **warmed entry write** (`appendRow`, `finishSpan`, `setAttr`):
+//   store into the startup slabs and refuse (`ARENA_FULL`, `STRING_SLAB_FULL`, `OPEN_TABLE_FULL`)
+//   instead of growing them. These calls are not allocation-free: each returns a fresh `ArenaResult`
+//   object, each interned string costs the result record of `TextEncoder.encodeInto`, and `setAttr`
+//   resolves its column by name (a `Map` lookup) and switches on the column kind, so it is a
+//   dynamic write, not the fixed-shape warmed writer of the architecture contract.
+// - **overflow/slow path**: a string of more than 4096 UTF-8 bytes is encoded by
+//   `TextEncoder.encode`, which allocates a temporary byte array.
 // - **flush** (`flushBatch`, `restateOpenSpans`, `compactAfterFlush`): explicit rotation/copy
 //   boundary supporting watermark cursors, atomic restated `span-start` rows, and in-place row +
 //   string-slab compaction.
@@ -258,9 +263,10 @@ export function generateArenaThreadId(): bigint {
 
 /**
  * Deduplicating UTF-8 string interning slab backed by flat typed arrays:
- *   - **startup**: allocates `bytes`, `offsets`, open-addressing `buckets`, and 4 KiB `scratch`
- *   - **warmed entry write**: `intern()` uses `scratch` with zero heap allocation for strings <= 4 KiB UTF-8
- *   - **overflow/slow path**: strings > 4 KiB UTF-8 fall back to `TextEncoder.encode()`
+ *   - **startup**: allocates `bytes`, `offsets`, open-addressing `buckets`, and the 4096-byte `scratch`
+ *   - **warmed entry write**: `intern()` encodes a string of at most 4096 UTF-8 bytes into `scratch`
+ *     and allocates no byte array for it (`encodeInto` still returns its small result record)
+ *   - **overflow/slow path**: a longer string is encoded by `TextEncoder.encode()` into a temporary array
  */
 export class Utf8StringSlab {
   readonly bytes: Uint8Array;
@@ -323,13 +329,14 @@ export class Utf8StringSlab {
     return id;
   }
 
-  /** Intern a JS string into the UTF-8 slab using the pre-allocated scratch buffer when it fits. */
+  /** Intern a JS string into the UTF-8 slab, encoding through `scratch` whenever its UTF-8 form fits there. */
   intern(text: string): Int32 {
-    // Fast ASCII / small UTF-8 path using scratch buffer (0 allocations!)
-    const maxUtf8 = text.length * 3;
-    if (maxUtf8 <= this.scratch.length) {
+    // UTF-8 never has fewer bytes than the string has UTF-16 units, so a longer string cannot fit.
+    if (text.length <= this.scratch.length) {
       const encoded = UTF8_ENCODER.encodeInto(text, this.scratch);
-      return this.internBytes(this.scratch, 0, encoded.written | 0);
+      if (encoded.read === text.length) {
+        return this.internBytes(this.scratch, 0, encoded.written | 0);
+      }
     }
     const buf = UTF8_ENCODER.encode(text);
     return this.internBytes(buf, 0, buf.length | 0);
@@ -467,7 +474,7 @@ export class SpanArena {
   readonly attrColumns: readonly ArenaAttrColumn[];
   readonly attrByName: ReadonlyMap<string, number>;
 
-  // Open-span flat table (parallel typed arrays, zero per-span object allocation)
+  // Open-span flat table: parallel typed arrays allocated at startup; an open span is a slot index.
   readonly maxOpenSpans: Int32;
   readonly openActive: Uint8Array;
   readonly openSpanIds: Uint32Array;
@@ -940,7 +947,10 @@ export class SpanArena {
     return arenaOk(endRow);
   }
 
-  /** Set a typed schema attribute on a specific row (e.g. a span's start row or log row). */
+  /**
+   * Set a typed schema attribute on a specific row (e.g. a span's start row or log row).
+   * A dynamic write: the column is found by `name` and the store is chosen by its kind on every call.
+   */
   setAttr(row: number, name: string, value: string | number | bigint | boolean | Uint8Array): ArenaResult<void> {
     const colIdx = this.attrByName.get(name);
     if (colIdx === undefined) {

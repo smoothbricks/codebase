@@ -1377,13 +1377,15 @@ function buildEntryTypeDictionary(): {
   return { offsets, dataBytes, length: n };
 }
 
+/** The entry-type dictionary values. Private to this module: every exported batch carries its own copy. */
 const ENTRY_TYPE_DICT = buildEntryTypeDictionary();
 
 /**
  * Snapshot a slice `[startRow .. endRow)` of a `SpanArena` directly into an owned columnar
  * `ArrowRecordBatch` matching the canonical LMAO schema (flush phase).
- * Copies all typed array slices and the interned string dictionary so exported batches are
- * safe to hold across subsequent arena writes, flushes, and `compactAfterFlush()` calls.
+ * Copies all typed array slices and both dictionaries (the interned strings and the entry-type
+ * names), so an exported batch shares no buffer with the arena or with another batch: it is safe
+ * to hold, and to mutate, across later arena writes, flushes, `compactAfterFlush()` calls and exports.
  */
 export function arenaSliceToRecordBatch(arena: SpanArena, startRow = 0, endRow = arena.rowCount): ArrowRecordBatch {
   const s = startRow | 0;
@@ -1486,7 +1488,11 @@ export function arenaSliceToRecordBatch(arena: SpanArena, startRow = 0, endRow =
       nullCount: 0,
       validity: null,
       values: arena.entryTypes.slice(s, e),
-      dictionary: ENTRY_TYPE_DICT,
+      dictionary: {
+        offsets: ENTRY_TYPE_DICT.offsets.slice(),
+        dataBytes: ENTRY_TYPE_DICT.dataBytes.slice(),
+        length: ENTRY_TYPE_DICT.length,
+      },
     },
     {
       field: fields[7],

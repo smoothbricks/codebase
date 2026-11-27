@@ -1,14 +1,14 @@
 // Aspect-annotated hot kernels for `@smoothbricks/lmao/arrow`.
 //
 // Phase contract (per `specs/lmao/00_package_architecture.md`):
-// - **warmed entry write / steady scalar path**: these kernels operate solely on caller-owned
-//   typed arrays and scalar `Int32`/`UInt32`/`UInt64` values with zero heap allocation.
+// - **warmed entry write**: these kernels read and write only caller-owned typed arrays and
+//   scalar `Int32`/`UInt32`/`UInt64` values, and construct no object, array or string.
 // - `@smoothbricks/aspects` brands (`CheckFree<NoThrow<Steady<...>>>`) are compile-time contract
-//   annotations erased at runtime; runtime boundary guards (`isArenaMetaSlab`, `isArrowFileEnvelope`,
-//   `isPow2BucketTable`) enforce admission at cold boundaries.
-// - The 5 scalar kernels (`align8Kernel`, `bitmapByteLenKernel`, `isEndEntryTypeKernel`,
-//   `isFailedEntryTypeKernel`, `isNoteEntryTypeKernel`) are also emitted deterministically to
-//   standalone WASM32 (`dist/kernels.wasm`) via `scripts/build-wasm.mjs`.
+//   annotations erased at runtime, not checked guarantees; runtime boundary guards
+//   (`isArenaMetaSlab`, `isArrowFileEnvelope`, `isPow2BucketTable`) enforce admission at cold boundaries.
+// - What is checked: the 16 standalone kernels `scripts/build-wasm.mjs` exports compile under
+//   scriptc's `static-only` tier into a WASM32 module with zero imports (`dist/kernels.wasm`), so
+//   they have no allocator to call, and the parity test compares each one with its TypeScript form.
 // - Zero `node:*` imports.
 
 import {
@@ -330,7 +330,7 @@ export function advanceWatermarkKernel(meta: Int32Array): CheckFree<NoThrow<Stea
 }
 
 /**
- * Write all core columns for row `row` directly into the flat typed arrays with zero heap allocation.
+ * Write all core columns for row `row` into the flat typed arrays (warmed entry write: scalar stores only).
  *
  * @checkfree
  */
