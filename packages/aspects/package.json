@@ -1,0 +1,62 @@
+{
+  "name": "@smoothbricks/aspects",
+  "version": "0.1.0-next.0",
+  "description": "Zero-runtime-dependency phantom aspect brand types (re-exporting @scriptc/types contracts) and sound runtime boundary admission predicates for portable TypeScript.",
+  "type": "module",
+  "sideEffects": false,
+  "dependencies": {
+    "@scriptc/types": "^0.4.17"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "scripts": {
+    "test": "nx run aspects:test --outputStyle=stream"
+  },
+  "nx": {
+    "name": "aspects",
+    "targets": {
+      "lint": {},
+      "test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "options": {
+          "command": "bun test --timeout=0",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      }
+    },
+    "tags": [
+      "npm:public",
+      "wiring:enforced"
+    ]
+  },
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./source": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "!**/*.tsbuildinfo"
+  ],
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smoothbricks/codebase.git",
+    "directory": "packages/aspects"
+  }
+}

@@ -49,6 +49,13 @@
         "mitata": "^1.0.34",
       },
     },
+    "packages/aspects": {
+      "name": "@smoothbricks/aspects",
+      "version": "0.1.0-next.0",
+      "dependencies": {
+        "@scriptc/types": "^0.4.17",
+      },
+    },
     "packages/bend-emit": {
       "name": "@smoothbricks/bend-emit",
       "version": "0.0.6-next.0",
@@ -204,6 +211,7 @@
         "@msgpack/msgpack": "^3.1.3",
         "@neophi/sieve-cache": "^1.5.0",
         "@smoothbricks/arrow-builder": "workspace:*",
+        "@smoothbricks/aspects": "workspace:*",
         "@smoothbricks/validation": "workspace:*",
         "@uwdata/flechette": "^2.7.0",
         "tslib": "^2.8.1",
@@ -1895,6 +1903,8 @@
 
     "@scriptc/runtime-linux-x64-musl": ["@scriptc/runtime-linux-x64-musl@0.4.4", "", {}, "sha512-a0ujlTY9IAuyliYmAj4Jtah7VpyGeWF0gD5AbxdVvXteocTXbAPo8YQyKx1ul9b6uNaVjSvV8+zkM4ZVgLsL8w=="],
 
+    "@scriptc/types": ["@scriptc/types@0.4.17", "", {}, "sha512-AMNvFPYYBMr0Rk+wREoSX5rwvxIuA9t+eCFCquxhjXaMPRkH/kfzds+zws1LPyYFgxM4f4aaXXttGC+ck5079A=="],
+
     "@shikijs/core": ["@shikijs/core@4.3.1", "", { "dependencies": { "@shikijs/primitive": "4.3.1", "@shikijs/types": "4.3.1", "@shikijs/vscode-textmate": "^10.0.2", "@types/hast": "^3.0.4", "hast-util-to-html": "^9.0.5" } }, "sha512-ANMDxuaPsNMdDC1m4vfvhlDmJweMwkE5XitTwrq2rWHx5jM+dlm4MmHt2PP6t0uejfR77SuhrhJ0zEijIF/uhA=="],
 
     "@shikijs/engine-javascript": ["@shikijs/engine-javascript@4.3.1", "", { "dependencies": { "@shikijs/types": "4.3.1", "@shikijs/vscode-textmate": "^10.0.2", "oniguruma-to-es": "^4.3.6" } }, "sha512-JBItcnPuYq7jVJdZo/vMj94r+szT7XEjHFX+mvFDGSEIbVAXAGyHAHzhbWzpGOwYidCZrErJLLgn2PVeiokHnQ=="],
@@ -1920,6 +1930,8 @@
     "@sinonjs/fake-timers": ["@sinonjs/fake-timers@15.4.0", "", { "dependencies": { "@sinonjs/commons": "^3.0.1" } }, "sha512-DsG+8/LscQIQg68J6Ef3dv10u6nVyetYn923s3/sus5eaGfTo1of5WMZSLf0UJc9KDuKPilPH0UDJCjvNbDNCA=="],
 
     "@smoothbricks/arrow-builder": ["@smoothbricks/arrow-builder@workspace:packages/arrow-builder"],
+
+    "@smoothbricks/aspects": ["@smoothbricks/aspects@workspace:packages/aspects"],
 
     "@smoothbricks/bend-emit": ["@smoothbricks/bend-emit@workspace:packages/bend-emit"],
 

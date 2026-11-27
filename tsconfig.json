@@ -4,6 +4,7 @@
   "files": [],
   "references": [
     { "path": "./packages/arrow-builder" },
+    { "path": "./packages/aspects" },
     { "path": "./packages/lmao" },
     { "path": "./packages/duration" },
     { "path": "./packages/columine" },
