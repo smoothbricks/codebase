@@ -205,6 +205,7 @@
               "statebus-navigation-core",
               "statebus-navigation-browser",
               "lmao",
+              "aspects",
               "arrow-builder",
               "time",
               "duration",
