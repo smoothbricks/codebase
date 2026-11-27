@@ -56,3 +56,8 @@ inputs:
   mbx:
     url: path:../../packages/cowshed/nix/mbx
     flake: true
+  # SmoothBricks fork of scriptc (pinned revision: native & wasm32-wasi static-tier compiler with
+  # --keep-exports and --tier static-only). Exact revision so `devenv update` never floats it.
+  scriptc:
+    url: github:smoothbricks/scriptc/4d4f869f55c6a3bfdcb81c16efd2c6f6131f57c8
+    flake: true
