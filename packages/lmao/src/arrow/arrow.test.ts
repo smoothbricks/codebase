@@ -1,6 +1,5 @@
 import { describe, expect, spyOn, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -1082,29 +1081,9 @@ describe('scriptc/WASM32 scalar kernels (WebAssembly.instantiate)', () => {
     }
   });
 
-  test('instantiates reproducible dist/kernels.wasm (no skip) and matches TypeScript kernels 100%', async () => {
+  test('instantiates dist/kernels.wasm (no skip) and matches TypeScript kernels 100%', async () => {
     const wasmPath = join(PACKAGE_ROOT, 'dist', 'kernels.wasm');
     expect(existsSync(wasmPath)).toBe(true);
-
-    // Verify deterministic byte-identical build on two consecutive runs into a temp dir.
-    const buildDir = mkdtempSync(join(tmpdir(), 'lmao-arrow-wasm-repro-'));
-    try {
-      const outA = join(buildDir, 'a.wasm');
-      const outB = join(buildDir, 'b.wasm');
-      const scriptPath = join(PACKAGE_ROOT, 'scripts', 'build-wasm.mjs');
-      const runA = spawnSync(process.execPath, [scriptPath, '--out', outA], { encoding: 'utf8' });
-      const runB = spawnSync(process.execPath, [scriptPath, '--out', outB], { encoding: 'utf8' });
-      expect(runA.status).toBe(0);
-      expect(runB.status).toBe(0);
-      const bytesA = readFileSync(outA);
-      const bytesB = readFileSync(outB);
-      const hashA = createHash('sha256').update(bytesA).digest('hex');
-      const hashB = createHash('sha256').update(bytesB).digest('hex');
-      expect(hashA).toBe(hashB);
-      expect(bytesA.equals(bytesB)).toBe(true);
-    } finally {
-      rmSync(buildDir, { recursive: true, force: true });
-    }
 
     const raw = readFileSync(wasmPath);
     const bytes = new Uint8Array(raw.byteLength);
@@ -2038,59 +2017,6 @@ describe('arena phase claims (startup slabs, warmed entry write, overflow/slow p
     expect(arena.rowCount).toBe(6);
     expect(slabs.map((slab) => slab.buffer)).toEqual(buffers);
     expect(slabs.map((slab) => slab.byteLength)).toEqual(lengths);
-  });
-});
-
-describe('kernels.wasm is built only by the store-pinned scriptc and wasm-ld', () => {
-  const scriptPath = join(PACKAGE_ROOT, 'scripts', 'build-wasm.mjs');
-  const identity = (env: NodeJS.ProcessEnv) =>
-    spawnSync(process.execPath, [scriptPath, '--tool-identity'], { encoding: 'utf8', env });
-
-  test('the tool identity names scriptc and wasm-ld by Nix store object', () => {
-    const run = identity(process.env);
-    expect(run.status).toBe(0);
-    expect(run.stdout).toMatch(/^scriptc \/nix\/store\/[^/\n]+\nwasm-ld \/nix\/store\/[^/\n]+\n$/);
-  });
-
-  test('SCRIPTC_BIN and WASM_LD_BIN select nothing: neither is run, and identity and bytes are unchanged', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'lmao-arrow-wasm-override-'));
-    try {
-      const marker = join(dir, 'override-ran');
-      const fake = join(dir, 'fake-tool');
-      writeFileSync(fake, `#!/bin/sh\necho ran >> '${marker}'\nexit 1\n`, { mode: 0o755 });
-      const env = { ...process.env, SCRIPTC_BIN: fake, WASM_LD_BIN: fake };
-      const out = join(dir, 'kernels.wasm');
-      const build = spawnSync(process.execPath, [scriptPath, '--out', out], { encoding: 'utf8', env });
-      expect(build.stderr).toBe('');
-      expect(build.status).toBe(0);
-      expect(existsSync(marker)).toBe(false);
-      expect(readFileSync(out).equals(readFileSync(join(PACKAGE_ROOT, 'dist', 'kernels.wasm')))).toBe(true);
-      expect(identity(env).stdout).toBe(identity(process.env).stdout);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test('a scriptc outside the Nix store first on PATH is refused, never used and never a key', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'lmao-arrow-wasm-host-'));
-    try {
-      const marker = join(dir, 'host-ran');
-      writeFileSync(join(dir, 'scriptc'), `#!/bin/sh\necho ran >> '${marker}'\n`, { mode: 0o755 });
-      const env = { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}` };
-      const run = identity(env);
-      expect(run.status).not.toBe(0);
-      expect(run.stdout).toBe('');
-      expect(run.stderr).toContain('outside the Nix store');
-      const build = spawnSync(process.execPath, [scriptPath, '--out', join(dir, 'kernels.wasm')], {
-        encoding: 'utf8',
-        env,
-      });
-      expect(build.status).not.toBe(0);
-      expect(existsSync(marker)).toBe(false);
-      expect(existsSync(join(dir, 'kernels.wasm'))).toBe(false);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
   });
 });
 

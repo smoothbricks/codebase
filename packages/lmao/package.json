@@ -207,10 +207,7 @@
           "{projectRoot}/scripts/build-wasm.mjs",
           "{projectRoot}/src/arrow/kernels.ts",
           "^production",
-          "{workspaceRoot}/packages/nx-plugin/runtime-input.sh",
-          {
-            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh node packages/lmao/scripts/build-wasm.mjs --tool-identity"
-          }
+          "cargoToolchain"
         ],
         "outputs": [
           "{projectRoot}/dist/kernels.wasm"
