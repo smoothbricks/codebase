@@ -1,5 +1,6 @@
 import type { StorageLane } from '@smoothbricks/arrow-builder';
 import { hasOwn, hasOwnString, isRecord } from '@smoothbricks/validation';
+import { getValidityBitKernel } from '../../arrow/kernels.js';
 import { resolveEntryType, resolveMessage } from '../resolveMessage.js';
 import type { LogSchema } from '../schema/LogSchema.js';
 import { storageLaneOf } from '../schema/typeGuards.js';
@@ -65,7 +66,7 @@ export interface SpanSegment {
 
 /** Check if bit at index is set in Arrow null bitmap (1 = valid/present, 0 = null) */
 function isBitSet(bitmap: Uint8Array, idx: number): boolean {
-  return (bitmap[idx >>> 3] & (1 << (idx & 7))) !== 0;
+  return getValidityBitKernel(bitmap, idx) !== 0;
 }
 
 /**

@@ -32,6 +32,7 @@ import {
   type Field,
   getColumnBufferClass,
 } from '@smoothbricks/arrow-builder';
+import { align8Kernel } from '../arrow/kernels.js';
 import { checkCapacityTuning } from './capacityTuning.js';
 import { installLifecycleAppenders } from './lifecycleAppenders.js';
 import type { OpMetadata } from './opContext/opTypes.js';
@@ -1084,7 +1085,7 @@ export function createOverflowBuffer<T extends LogSchema>(buffer: SpanBuffer<T>)
   const stats = SpanBufferClass.stats;
 
   // Ensure capacity is multiple of 8 for byte-aligned null bitmaps
-  const capacity = (stats.capacity + 7) & ~7;
+  const capacity = align8Kernel(stats.capacity);
 
   // Chained buffers inherit callsiteMetadata and opMetadata from the original buffer
   // Pass buffer as parent - used for identity sharing; _parent set to buffer._parent in constructor

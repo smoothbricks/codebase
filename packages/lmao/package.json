@@ -48,6 +48,16 @@
       "import": "./dist/ts/src/wasm.js",
       "default": "./dist/ts/src/wasm.js"
     },
+    "./arrow": {
+      "types": "./dist/ts/arrow/index.d.ts",
+      "import": "./dist/ts/arrow/index.js",
+      "default": "./dist/ts/arrow/index.js"
+    },
+    "./arrow/source": {
+      "types": "./src/arrow/index.ts",
+      "import": "./src/arrow/index.ts",
+      "default": "./src/arrow/index.ts"
+    },
     "./cloudflare": {
       "types": "./dist/ts/src/cloudflare.d.ts",
       "import": "./dist/ts/src/cloudflare.js",
@@ -148,6 +158,7 @@
     "@msgpack/msgpack": "^3.1.3",
     "@neophi/sieve-cache": "^1.5.0",
     "@smoothbricks/arrow-builder": "workspace:*",
+    "@smoothbricks/aspects": "workspace:*",
     "@smoothbricks/validation": "workspace:*",
     "@uwdata/flechette": "^2.7.0",
     "tslib": "^2.8.1",
@@ -156,6 +167,7 @@
   "scripts": {
     "bench": "bun run benchmarks/*.bench.ts",
     "bench:wasm": "bun run benchmarks/js-vs-wasm.bench.ts",
+    "build:kernels-wasm": "nx run lmao:kernels-wasm",
     "build:wasm": "nx run lmao:cargo-wasm",
     "test": "nx run lmao:test --outputStyle=stream"
   },
@@ -181,8 +193,28 @@
       "build": {
         "dependsOn": [
           "...",
-          "rust-dist"
+          "rust-dist",
+          "kernels-wasm"
         ]
+      },
+      "kernels-wasm": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "dependsOn": [
+          "^build"
+        ],
+        "inputs": [
+          "{projectRoot}/scripts/build-wasm.mjs",
+          "{projectRoot}/src/arrow/kernels.ts",
+          "{workspaceRoot}/tooling/direnv/devenv.lock"
+        ],
+        "outputs": [
+          "{projectRoot}/dist/kernels.wasm"
+        ],
+        "options": {
+          "command": "node scripts/build-wasm.mjs",
+          "cwd": "{projectRoot}"
+        }
       },
       "rust-dist": {
         "executor": "nx:run-commands",
@@ -281,7 +313,8 @@
         "dependsOn": [
           "...",
           "cargo-test",
-          "cargo-thread-ffi"
+          "cargo-thread-ffi",
+          "kernels-wasm"
         ],
         "options": {
           "command": "bun test --timeout=0",

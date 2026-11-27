@@ -45,7 +45,7 @@
 
 import { Database } from 'bun:sqlite';
 import * as bunTest from 'bun:test';
-import { afterAll as _afterAll, describe as _describe, it as _it, mock } from 'bun:test';
+import { afterAll as _afterAll, type describe as _describe, type it as _it, mock } from 'bun:test';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';

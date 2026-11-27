@@ -12,7 +12,6 @@ import {
   type ColumnEntry,
   clearBitRange,
   compareStrings,
-  countNulls,
   createSortedDictionary,
   DictionaryBuilder,
   type FinalizedDictionary,
@@ -40,6 +39,7 @@ import {
   uint64,
   type utf8,
 } from '@uwdata/flechette';
+import { bitmapByteLenKernel, countNullsKernel } from '../arrow/kernels.js';
 import { type CapacityStatsEntry, createCapacityStatsTable } from './arrow/capacityStats.js';
 import { buildSortedCategoryDictionary, buildTextDictionary } from './arrow/dictionaries.js';
 import {
@@ -1076,9 +1076,9 @@ function appendSchemaFieldColumns(
                 type: numberType,
                 offset: 0,
                 length: buffer._writeIndex,
-                nullCount: countNulls(validity, buffer._writeIndex),
+                nullCount: countNullsKernel(validity, buffer._writeIndex),
                 data: column.subarray(0, buffer._writeIndex),
-                nullBitmap: validity.subarray(0, Math.ceil(buffer._writeIndex / 8)),
+                nullBitmap: validity.subarray(0, bitmapByteLenKernel(buffer._writeIndex)),
               }),
             );
           })
@@ -1949,9 +1949,9 @@ function convertBuffersWithSharedDicts(
                 type: float64(),
                 offset: 0,
                 length: buffer._writeIndex,
-                nullCount: countNulls(validity, buffer._writeIndex),
+                nullCount: countNullsKernel(validity, buffer._writeIndex),
                 data: column.subarray(0, buffer._writeIndex),
-                nullBitmap: validity.subarray(0, Math.ceil(buffer._writeIndex / 8)),
+                nullBitmap: validity.subarray(0, bitmapByteLenKernel(buffer._writeIndex)),
               }),
             );
           })
