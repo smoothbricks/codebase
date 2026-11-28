@@ -873,7 +873,7 @@ log.info('User {userId} created with {itemCount} items', { userId: 123, itemCoun
 The `entry_type` column uses a dictionary-encoded enum that covers all possible trace events. For complete definitions
 and low-level API details, see **[Entry Types and Logging Primitives](./01h_entry_types_and_logging_primitives.md)**.
 
-**Entry Types** (26 total, `ENTRY_TYPE_NAMES` in `packages/lmao/src/lib/schema/systemSchema.ts`):
+**Entry Types** (26 total, `ENTRY_TYPE_NAMES` in `packages/lmao/crates/lmao-core/schema/systemSchema.ts`):
 
 - **Span lifecycle** (5): `span-start`, `span-ok`, `span-err`, `span-exception`, `span-retry`
 - **Log levels** (5): `trace`, `debug`, `info`, `warn`, `error`

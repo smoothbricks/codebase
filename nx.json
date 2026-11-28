@@ -29,13 +29,7 @@
         "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-cargo-hash.js"
       }
     ],
-    "rustWorkspace": [
-      "cargoClosure",
-      "cargoToolchain",
-      "{workspaceRoot}/packages/cowshed/scripts/*.sh",
-      "{workspaceRoot}/packages/lmao/src/lib/schema/systemSchema.ts",
-      "{workspaceRoot}/packages/lmao/src/lib/capacityTuning.ts"
-    ],
+    "rustWorkspace": ["cargoClosure", "cargoToolchain", "{workspaceRoot}/packages/cowshed/scripts/*.sh"],
     "bunToolchain": [
       {
         "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh bun --revision"

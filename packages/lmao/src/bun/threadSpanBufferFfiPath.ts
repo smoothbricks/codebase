@@ -25,11 +25,12 @@ const dylibName =
       ? 'liblmao_ffi_dylib.dylib'
       : 'liblmao_ffi_dylib.so';
 
+const checkoutRoot = new URL('../../', import.meta.resolve('@smoothbricks/lmao/package.json'));
 /** The library a Bun process here loads, whether or not it exists. */
 export function threadSpanBufferFfiDylibPath(env: NodeJS.ProcessEnv = process.env): string {
   const configured = env.LMAO_THREAD_FFI_DYLIB;
   if (configured !== undefined && configured.length > 0) return configured;
-  return fileURLToPath(new URL(`../../../../.cache/lmao-thread-ffi/${dylibName}`, import.meta.url));
+  return fileURLToPath(new URL(`.cache/lmao-thread-ffi/${dylibName}`, checkoutRoot));
 }
 
 /**
@@ -44,6 +45,6 @@ export function nativeArtifactPath(env: NodeJS.ProcessEnv = process.env): string
   throw new Error(
     configured !== undefined && configured.length > 0
       ? `LMAO_THREAD_FFI_DYLIB names ${path}, which does not exist`
-      : `the LMAO thread FFI library ${path} is not built: run \`${THREAD_SPAN_BUFFER_FFI_BUILD}\` in ${fileURLToPath(new URL('../../../../', import.meta.url))}`,
+      : `the LMAO thread FFI library ${path} is not built: run \`${THREAD_SPAN_BUFFER_FFI_BUILD}\` in ${fileURLToPath(checkoutRoot)}`,
   );
 }

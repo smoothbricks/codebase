@@ -24,24 +24,16 @@
  * This reduces per-instance memory and avoids sync bugs from having two stat objects.
  */
 
+import {
+  GROW_THRESHOLD,
+  MAX_CAPACITY,
+  MIN_CAPACITY,
+  MIN_SPANS_FOR_TUNING,
+  SHRINK_THRESHOLD,
+} from '../../crates/lmao-core/schema/capacityTuning.js';
 import type { SpanBufferStats } from './spanBufferStats.js';
 
 //#region smoo/lmao!n/buffer-tuning-capacity
-/** Minimum spans needed before tuning decisions */
-const MIN_SPANS_FOR_TUNING = 10;
-
-/** Grow capacity when utilization exceeds this (150% = regularly overflowing) */
-const GROW_THRESHOLD = 1.5;
-
-/** Shrink capacity when utilization falls below this (50% = wasting space) */
-const SHRINK_THRESHOLD = 0.5;
-
-/** Minimum capacity (must be power of 2, >= 8 for alignment) */
-const MIN_CAPACITY = 8;
-
-/** Maximum capacity (must be power of 2) */
-const MAX_CAPACITY = 1024;
-
 /**
  * Check if capacity should be tuned after an overflow event.
  *

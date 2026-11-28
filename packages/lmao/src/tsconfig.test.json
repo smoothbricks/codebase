@@ -7,7 +7,7 @@
     "declaration": false,
     "declarationMap": false,
     "emitDeclarationOnly": false,
-    "rootDir": "."
+    "rootDir": ".."
   },
   "include": [
     "./**/*.test.ts",

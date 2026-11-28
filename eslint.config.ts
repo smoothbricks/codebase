@@ -11,8 +11,13 @@ import { deadlinePlugin } from './tooling/checks/no-unbounded-wait.ts';
  * The sources the deadline rules read (eslint.typed.config.ts): every package source but the bound's own module and
  * test code.
  */
+const packageSources = [
+  'packages/*/src/**/*.ts',
+  'packages/*/src/**/*.tsx',
+  'packages/lmao/crates/lmao-core/schema/*.ts',
+];
 export const UNBOUNDED_WAIT_SOURCES = {
-  files: ['packages/*/src/**/*.ts', 'packages/*/src/**/*.tsx'],
+  files: packageSources,
   ignores: [
     // The primitive's own module is the bound.
     'packages/lmao/src/lib/errors/Deadline.ts',
@@ -52,7 +57,7 @@ export default tseslint.config(
     ],
   },
   {
-    files: ['packages/*/src/**/*.ts', 'packages/*/src/**/*.tsx'],
+    files: packageSources,
     plugins: {
       '@typescript-eslint': tseslint.plugin,
     },

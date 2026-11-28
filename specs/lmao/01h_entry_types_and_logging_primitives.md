@@ -291,8 +291,8 @@ convergence discipline the Cloudflare segment tier already uses for split-brain 
 **Numeric assignment:**
 
 `span-detach` takes the **next free ordinal at implementation time** (the tail of the entry-type registry in
-`schema/systemSchema.ts`). It is never inserted into the existing 1–5 span-lifecycle band: consumers range-check
-contiguous bands (e.g. the log-level classification in `convertToArrow.ts`), so bands are append-only.
+`lmao-core/schema/systemSchema.ts`). It is never inserted into the existing 1–5 span-lifecycle band: consumers
+range-check contiguous bands (e.g. the log-level classification in `convertToArrow.ts`), so bands are append-only.
 
 **Example trace:**
 

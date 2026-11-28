@@ -3,144 +3,145 @@
   "version": "0.7.2-next.0",
   "type": "module",
   "sideEffects": [
-    "./dist/vocabulary/register/v1.js",
+    "./dist/ts/src/vocabulary/register/v1.js",
     "./src/vocabulary/register/v1.ts",
-    "./dist/lib/span-buffer/aot/v1.js",
+    "./dist/ts/src/lib/span-buffer/aot/v1.js",
     "./src/lib/span-buffer/aot/v1.ts"
   ],
-  "main": "./dist/ts/index.js",
-  "module": "./dist/ts/index.js",
-  "types": "./dist/ts/index.d.ts",
+  "main": "./dist/ts/src/index.js",
+  "module": "./dist/ts/src/index.js",
+  "types": "./dist/ts/src/index.d.ts",
   "exports": {
     "./package.json": "./package.json",
     ".": {
-      "types": "./dist/ts/index.d.ts",
-      "import": "./dist/ts/index.js",
-      "default": "./dist/ts/index.js"
+      "types": "./dist/ts/src/index.d.ts",
+      "import": "./dist/ts/src/index.js",
+      "default": "./dist/ts/src/index.js"
     },
     "./span-buffer/aot/v1": {
-      "types": "./dist/ts/lib/span-buffer/aot/v1.d.ts",
-      "import": "./dist/ts/lib/span-buffer/aot/v1.js",
-      "default": "./dist/ts/lib/span-buffer/aot/v1.js"
+      "types": "./dist/ts/src/lib/span-buffer/aot/v1.d.ts",
+      "import": "./dist/ts/src/lib/span-buffer/aot/v1.js",
+      "default": "./dist/ts/src/lib/span-buffer/aot/v1.js"
     },
     "./vocabulary/register/v1": {
-      "types": "./dist/ts/vocabulary/register/v1.d.ts",
-      "import": "./dist/ts/vocabulary/register/v1.js",
-      "default": "./dist/ts/vocabulary/register/v1.js"
+      "types": "./dist/ts/src/vocabulary/register/v1.d.ts",
+      "import": "./dist/ts/src/vocabulary/register/v1.js",
+      "default": "./dist/ts/src/vocabulary/register/v1.js"
     },
     "./node": {
-      "types": "./dist/ts/node.d.ts",
-      "import": "./dist/ts/node.js",
-      "default": "./dist/ts/node.js"
+      "types": "./dist/ts/src/node.d.ts",
+      "import": "./dist/ts/src/node.js",
+      "default": "./dist/ts/src/node.js"
     },
     "./es": {
-      "types": "./dist/ts/es.d.ts",
-      "import": "./dist/ts/es.js",
-      "default": "./dist/ts/es.js"
+      "types": "./dist/ts/src/es.d.ts",
+      "import": "./dist/ts/src/es.js",
+      "default": "./dist/ts/src/es.js"
     },
     "./react-native": {
-      "types": "./dist/ts/react-native.d.ts",
-      "import": "./dist/ts/react-native.js",
-      "default": "./dist/ts/react-native.js"
+      "types": "./dist/ts/src/react-native.d.ts",
+      "import": "./dist/ts/src/react-native.js",
+      "default": "./dist/ts/src/react-native.js"
     },
     "./wasm": {
-      "types": "./dist/ts/wasm.d.ts",
-      "import": "./dist/ts/wasm.js",
-      "default": "./dist/ts/wasm.js"
+      "types": "./dist/ts/src/wasm.d.ts",
+      "import": "./dist/ts/src/wasm.js",
+      "default": "./dist/ts/src/wasm.js"
     },
     "./cloudflare": {
-      "types": "./dist/ts/cloudflare.d.ts",
-      "import": "./dist/ts/cloudflare.js",
-      "default": "./dist/ts/cloudflare.js"
+      "types": "./dist/ts/src/cloudflare.d.ts",
+      "import": "./dist/ts/src/cloudflare.js",
+      "default": "./dist/ts/src/cloudflare.js"
     },
     "./tracers": {
-      "types": "./dist/ts/lib/tracers/index.d.ts",
-      "import": "./dist/ts/lib/tracers/index.js",
-      "default": "./dist/ts/lib/tracers/index.js"
+      "types": "./dist/ts/src/lib/tracers/index.d.ts",
+      "import": "./dist/ts/src/lib/tracers/index.js",
+      "default": "./dist/ts/src/lib/tracers/index.js"
     },
     "./errors": {
-      "types": "./dist/ts/lib/errors/index.d.ts",
-      "import": "./dist/ts/lib/errors/index.js",
-      "default": "./dist/ts/lib/errors/index.js"
+      "types": "./dist/ts/src/lib/errors/index.d.ts",
+      "import": "./dist/ts/src/lib/errors/index.js",
+      "default": "./dist/ts/src/lib/errors/index.js"
     },
     "./errors/Blocked": {
-      "types": "./dist/ts/lib/errors/Blocked.d.ts",
-      "import": "./dist/ts/lib/errors/Blocked.js",
-      "default": "./dist/ts/lib/errors/Blocked.js"
+      "types": "./dist/ts/src/lib/errors/Blocked.d.ts",
+      "import": "./dist/ts/src/lib/errors/Blocked.js",
+      "default": "./dist/ts/src/lib/errors/Blocked.js"
     },
     "./errors/Deadline": {
-      "types": "./dist/ts/lib/errors/Deadline.d.ts",
+      "types": "./dist/ts/src/lib/errors/Deadline.d.ts",
       "development": "./src/lib/errors/Deadline.ts",
-      "import": "./dist/ts/lib/errors/Deadline.js",
-      "default": "./dist/ts/lib/errors/Deadline.js"
+      "import": "./dist/ts/src/lib/errors/Deadline.js",
+      "default": "./dist/ts/src/lib/errors/Deadline.js"
     },
     "./errors/RetriesExhausted": {
-      "types": "./dist/ts/lib/errors/RetriesExhausted.d.ts",
-      "import": "./dist/ts/lib/errors/RetriesExhausted.js",
-      "default": "./dist/ts/lib/errors/RetriesExhausted.js"
+      "types": "./dist/ts/src/lib/errors/RetriesExhausted.d.ts",
+      "import": "./dist/ts/src/lib/errors/RetriesExhausted.js",
+      "default": "./dist/ts/src/lib/errors/RetriesExhausted.js"
     },
     "./errors/CodeError": {
-      "types": "./dist/ts/lib/errors/CodeError.d.ts",
-      "import": "./dist/ts/lib/errors/CodeError.js",
-      "default": "./dist/ts/lib/errors/CodeError.js"
+      "types": "./dist/ts/src/lib/errors/CodeError.d.ts",
+      "import": "./dist/ts/src/lib/errors/CodeError.js",
+      "default": "./dist/ts/src/lib/errors/CodeError.js"
     },
     "./errors/retry-policy": {
-      "types": "./dist/ts/lib/errors/retry-policy.d.ts",
-      "import": "./dist/ts/lib/errors/retry-policy.js",
-      "default": "./dist/ts/lib/errors/retry-policy.js"
+      "types": "./dist/ts/src/lib/errors/retry-policy.d.ts",
+      "import": "./dist/ts/src/lib/errors/retry-policy.js",
+      "default": "./dist/ts/src/lib/errors/retry-policy.js"
     },
     "./errors/Transient": {
-      "types": "./dist/ts/lib/errors/Transient.d.ts",
-      "import": "./dist/ts/lib/errors/Transient.js",
-      "default": "./dist/ts/lib/errors/Transient.js"
+      "types": "./dist/ts/src/lib/errors/Transient.d.ts",
+      "import": "./dist/ts/src/lib/errors/Transient.js",
+      "default": "./dist/ts/src/lib/errors/Transient.js"
     },
     "./sqlite": {
-      "types": "./dist/ts/lib/sqlite/index.d.ts",
-      "import": "./dist/ts/lib/sqlite/index.js",
-      "default": "./dist/ts/lib/sqlite/index.js"
+      "types": "./dist/ts/src/lib/sqlite/index.d.ts",
+      "import": "./dist/ts/src/lib/sqlite/index.js",
+      "default": "./dist/ts/src/lib/sqlite/index.js"
     },
     "./sqlite/node": {
-      "types": "./dist/ts/lib/sqlite/sqlite-node.d.ts",
-      "import": "./dist/ts/lib/sqlite/sqlite-node.js",
-      "default": "./dist/ts/lib/sqlite/sqlite-node.js"
+      "types": "./dist/ts/src/lib/sqlite/sqlite-node.d.ts",
+      "import": "./dist/ts/src/lib/sqlite/sqlite-node.js",
+      "default": "./dist/ts/src/lib/sqlite/sqlite-node.js"
     },
     "./testing": {
-      "types": "./dist/ts/testing.d.ts",
-      "import": "./dist/ts/testing.js",
-      "default": "./dist/ts/testing.js"
+      "types": "./dist/ts/src/testing.d.ts",
+      "import": "./dist/ts/src/testing.js",
+      "default": "./dist/ts/src/testing.js"
     },
     "./testing/bun": {
-      "types": "./dist/ts/lib/testing/bun-harness.d.ts",
-      "import": "./dist/ts/lib/testing/bun-harness.js",
-      "default": "./dist/ts/lib/testing/bun-harness.js"
+      "types": "./dist/ts/src/lib/testing/bun-harness.d.ts",
+      "import": "./dist/ts/src/lib/testing/bun-harness.js",
+      "default": "./dist/ts/src/lib/testing/bun-harness.js"
     },
     "./testing/vitest": {
-      "types": "./dist/ts/lib/testing/vitest-harness.d.ts",
-      "import": "./dist/ts/lib/testing/vitest-harness.js",
-      "default": "./dist/ts/lib/testing/vitest-harness.js"
+      "types": "./dist/ts/src/lib/testing/vitest-harness.d.ts",
+      "import": "./dist/ts/src/lib/testing/vitest-harness.js",
+      "default": "./dist/ts/src/lib/testing/vitest-harness.js"
     },
     "./bun/thread-ffi": {
       "bun": "./src/bun/threadSpanBufferFfi.ts",
       "development": "./src/bun/threadSpanBufferFfi.ts",
-      "default": "./dist/ts/bun/threadSpanBufferFfi.js"
+      "default": "./dist/ts/src/bun/threadSpanBufferFfi.js"
     },
     "./bun/thread-ffi-path": {
       "bun": "./src/bun/threadSpanBufferFfiPath.ts",
       "development": "./src/bun/threadSpanBufferFfiPath.ts",
-      "default": "./dist/ts/bun/threadSpanBufferFfiPath.js"
+      "default": "./dist/ts/src/bun/threadSpanBufferFfiPath.js"
     },
     "./bun/preload": {
       "bun": "./src/bun/preload.ts",
       "development": "./src/bun/preload.ts",
-      "default": "./dist/ts/bun/preload.js"
+      "default": "./dist/ts/src/bun/preload.js"
     },
     "./bun/trace-preload": {
-      "default": "./dist/ts/bun/trace-preload.js"
+      "default": "./dist/ts/src/bun/trace-preload.js"
     }
   },
   "files": [
     "dist",
     "src",
+    "crates/lmao-core/schema/*.ts",
     "!**/*.tsbuildinfo"
   ],
   "dependencies": {
@@ -161,6 +162,20 @@
   "nx": {
     "sourceRoot": "packages/lmao/src",
     "projectType": "library",
+    "namedInputs": {
+      "lmaoNativeSchema": [
+        "{projectRoot}/crates/lmao-core/schema/*.ts"
+      ],
+      "production": [
+        "{projectRoot}/src/**/*",
+        "{projectRoot}/package.json",
+        "!{projectRoot}/**/__tests__/**",
+        "!{projectRoot}/**/*.test.*",
+        "!{projectRoot}/**/*.spec.*",
+        "!{projectRoot}/**/*.md",
+        "lmaoNativeSchema"
+      ]
+    },
     "targets": {
       "lint": {},
       "build": {
@@ -193,6 +208,7 @@
           },
           "{projectRoot}/crates/**/*.rs",
           "{projectRoot}/crates/**/Cargo.toml",
+          "lmaoNativeSchema",
           "{projectRoot}/.cargo/config.toml",
           "{projectRoot}/scripts/build-rust-dist.mjs",
           "{workspaceRoot}/patches/**/*",
@@ -302,8 +318,7 @@
           "{workspaceRoot}/.cargo/config.toml",
           "{projectRoot}/.cargo/config.toml",
           "{projectRoot}/justfile",
-          "{projectRoot}/src/lib/schema/systemSchema.ts",
-          "{projectRoot}/src/lib/capacityTuning.ts",
+          "lmaoNativeSchema",
           {
             "env": "LMAO_GIT_REVISION"
           }
@@ -334,6 +349,7 @@
         "inputs": [
           "{projectRoot}/crates/**/*.rs",
           "{projectRoot}/crates/**/Cargo.toml",
+          "lmaoNativeSchema",
           "{workspaceRoot}/Cargo.toml",
           {
             "externalDependencies": [

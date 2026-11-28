@@ -639,12 +639,12 @@ This system integrates with:
 
 ## Files <a id="smoo/lmao!n/op-retry.files"></a>
 
-| File                                               | Purpose                                                                                        |
-| -------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `packages/lmao/src/lib/errors/Transient.ts`        | `TransientError` class + `Transient()` factory (`.transient` fence)                            |
-| `packages/lmao/src/lib/errors/retry-policy.ts`     | `RetryPolicy` + backoff helpers + `mergePolicy` (`.policy` fence)                              |
-| `packages/lmao/src/lib/errors/Blocked.ts`          | `Blocked` class (`.blocked` fence)                                                             |
-| `packages/lmao/src/lib/errors/RetriesExhausted.ts` | Terminal error when a `Blocked` retry budget is exhausted                                      |
-| `packages/lmao/src/lib/errors/Deadline.ts`         | `deadline`/`idle`, `TimeoutError`/`SilentError`/`PeerLostError` (`.deadlines` fence)           |
-| `packages/lmao/src/lib/spanContext.ts`             | `executeWithRetry0`–`8` / `getRetryableError` / `calculateDelay` / `sleep` / `writeRetryEntry` |
-| `packages/lmao/src/lib/schema/systemSchema.ts`     | `ENTRY_TYPE_SPAN_RETRY` constant                                                               |
+| File                                                    | Purpose                                                                                        |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `packages/lmao/src/lib/errors/Transient.ts`             | `TransientError` class + `Transient()` factory (`.transient` fence)                            |
+| `packages/lmao/src/lib/errors/retry-policy.ts`          | `RetryPolicy` + backoff helpers + `mergePolicy` (`.policy` fence)                              |
+| `packages/lmao/src/lib/errors/Blocked.ts`               | `Blocked` class (`.blocked` fence)                                                             |
+| `packages/lmao/src/lib/errors/RetriesExhausted.ts`      | Terminal error when a `Blocked` retry budget is exhausted                                      |
+| `packages/lmao/src/lib/errors/Deadline.ts`              | `deadline`/`idle`, `TimeoutError`/`SilentError`/`PeerLostError` (`.deadlines` fence)           |
+| `packages/lmao/src/lib/spanContext.ts`                  | `executeWithRetry0`–`8` / `getRetryableError` / `calculateDelay` / `sleep` / `writeRetryEntry` |
+| `packages/lmao/crates/lmao-core/schema/systemSchema.ts` | `ENTRY_TYPE_SPAN_RETRY` constant                                                               |

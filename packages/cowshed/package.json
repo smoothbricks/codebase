@@ -1063,7 +1063,7 @@
           "{workspaceRoot}/patches/**/*",
           "!{workspaceRoot}/patches/**/*.md"
         ],
-        "//": "dependsOn ^build so lmao/dist exists: bunfig.napi-test.toml preloads ../../lmao/dist/ts/bun/trace-preload.js, and without the edge a cold cache runs this target before lmao:build.",
+        "//": "dependsOn ^build so lmao/dist exists: bunfig.napi-test.toml preloads @smoothbricks/lmao/bun/trace-preload, and without the edge a cold cache runs this target before lmao:build.",
         "dependsOn": [
           "...",
           "^build",

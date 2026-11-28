@@ -2,54 +2,23 @@ use std::collections::BTreeSet;
 use std::env;
 use std::fmt::Write as _;
 use std::fs;
-use std::iter;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const REVISION_ENV: &str = "LMAO_GIT_REVISION";
 
-/// lmao-core sits at `<package>/crates/lmao-core`.
-const PACKAGE_DEPTH: usize = 2;
-
 fn main() {
-    let manifest_dir =
-        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
-    // The TypeScript SSOT now lives in the same npm package as these crates, so
-    // the walk stops at the package root rather than at `packages/`. That is what
-    // makes the published tarball self-sufficient: `node_modules/@smoothbricks/lmao`
-    // is the package root there too, and `src/` ships alongside `crates/`.
-    let package_root = manifest_dir
-        .ancestors()
-        .nth(PACKAGE_DEPTH)
-        .expect("lmao-core must live under <package>/crates/lmao-core");
-    let schema = Path::new("src/lib/schema/systemSchema.ts");
-    let tuning = Path::new("src/lib/capacityTuning.ts");
-
-    // Watched paths are relative to this crate, which is how cargo resolves them.
-    // Cargo stores a watched path outside the crate verbatim in the build script's
-    // fingerprint, so an absolute one made every checkout at another mount path —
-    // each cloned workspace — rerun this script and recompile lmao-core and every
-    // crate above it on its first build.
-    let to_package: PathBuf = iter::repeat_n("..", PACKAGE_DEPTH).collect();
-    println!(
-        "cargo:rerun-if-changed={}",
-        to_package.join(schema).display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        to_package.join(tuning).display()
-    );
-
-    let schema_path = package_root.join(schema);
-    let tuning_path = package_root.join(tuning);
-    generate_entry_types(&schema_path);
-    generate_thread_schema(&schema_path);
-    generate_thread_kinds(&schema_path);
-    generate_tuning_constants(&tuning_path);
+    println!("cargo:rerun-if-changed=schema/systemSchema.ts");
+    println!("cargo:rerun-if-changed=schema/capacityTuning.ts");
+    let schema = include_str!("schema/systemSchema.ts");
+    let tuning = include_str!("schema/capacityTuning.ts");
+    generate_entry_types(schema);
+    generate_thread_schema(schema);
+    generate_thread_kinds(schema);
+    generate_tuning_constants(tuning);
     generate_build_revision();
 }
 
-fn generate_entry_types(path: &Path) {
-    let source = fs::read_to_string(path).expect("read TypeScript entry-type SSOT");
+fn generate_entry_types(source: &str) {
     let table = source
         .split_once("export const ENTRY_TYPE_NAMES = [")
         .expect("ENTRY_TYPE_NAMES declaration")
@@ -70,7 +39,7 @@ fn generate_entry_types(path: &Path) {
     assert!(names.len() > 1, "entry-type table must not be empty");
 
     let mut output = String::from(
-        "// Generated from packages/lmao/src/lib/schema/systemSchema.ts by build.rs.\n\
+        "// Generated from schema/systemSchema.ts by build.rs.\n\
          #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\n\
          #[repr(u8)]\n\
          pub enum EntryType {\n",
@@ -107,8 +76,7 @@ fn generate_entry_types(path: &Path) {
     write_generated("entry_type.rs", output);
 }
 
-fn generate_thread_schema(path: &Path) {
-    let source = fs::read_to_string(path).expect("read TypeScript system-column SSOT");
+fn generate_thread_schema(source: &str) {
     let table = source
         .split_once("export const THREAD_SYSTEM_COLUMNS = [")
         .expect("THREAD_SYSTEM_COLUMNS declaration")
@@ -138,7 +106,7 @@ fn generate_thread_schema(path: &Path) {
     assert!(!columns.is_empty(), "system-column table must not be empty");
 
     let mut output = String::from(
-        "// Generated from packages/lmao/src/lib/schema/systemSchema.ts by build.rs.\n\
+        "// Generated from schema/systemSchema.ts by build.rs.\n\
          #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\n\
          pub enum SystemColumnKind {\n",
     );
@@ -178,8 +146,7 @@ fn rust_system_column_kind(kind: &str) -> &'static str {
         other => panic!("unknown system column kind {other}"),
     }
 }
-fn generate_thread_kinds(path: &Path) {
-    let source = fs::read_to_string(path).expect("read ThreadSpanBuffer ABI kind SSOT");
+fn generate_thread_kinds(source: &str) {
     let table = source
         .split_once("export const THREAD_ATTRIBUTE_KINDS = [")
         .expect("THREAD_ATTRIBUTE_KINDS declaration")
@@ -211,7 +178,7 @@ fn generate_thread_kinds(path: &Path) {
     );
 
     let mut output = String::from(
-        "// Generated from packages/lmao/src/lib/schema/systemSchema.ts by build.rs.\n\
+        "// Generated from schema/systemSchema.ts by build.rs.\n\
          #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]\n\
          #[repr(u8)]\n\
          pub enum AttributeKind {\n",
@@ -231,15 +198,14 @@ fn generate_thread_kinds(path: &Path) {
     write_generated("thread_kinds.rs", output);
 }
 
-fn generate_tuning_constants(path: &Path) {
-    let source = fs::read_to_string(path).expect("read TypeScript capacity-tuning SSOT");
-    let min_capacity = constant(&source, "MIN_CAPACITY");
-    let max_capacity = constant(&source, "MAX_CAPACITY");
-    let grow_threshold = constant(&source, "GROW_THRESHOLD");
-    let shrink_threshold = constant(&source, "SHRINK_THRESHOLD");
-    let min_spans = constant(&source, "MIN_SPANS_FOR_TUNING");
+fn generate_tuning_constants(source: &str) {
+    let min_capacity = constant(source, "MIN_CAPACITY");
+    let max_capacity = constant(source, "MAX_CAPACITY");
+    let grow_threshold = constant(source, "GROW_THRESHOLD");
+    let shrink_threshold = constant(source, "SHRINK_THRESHOLD");
+    let min_spans = constant(source, "MIN_SPANS_FOR_TUNING");
     let output = format!(
-        "// Generated from packages/lmao/src/lib/capacityTuning.ts by build.rs.\n\
+        "// Generated from schema/capacityTuning.ts by build.rs.\n\
          pub const MIN_CAPACITY: usize = {min_capacity};\n\
          pub const MAX_CAPACITY: usize = {max_capacity};\n\
          const GROW_THRESHOLD: f64 = {grow_threshold};\n\
@@ -250,7 +216,7 @@ fn generate_tuning_constants(path: &Path) {
 }
 
 fn constant<'a>(source: &'a str, name: &str) -> &'a str {
-    let prefix = format!("const {name} = ");
+    let prefix = format!("export const {name} = ");
     source
         .lines()
         .find_map(|line| line.trim().strip_prefix(&prefix))

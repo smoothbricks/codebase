@@ -319,9 +319,10 @@ through the existing synchronous allocator API (the Expo benchmark's `prepare-we
 `public/allocator.wasm`). Its tiered freelist clamps sub-20-byte `col_1b` blocks to the first ≥20-byte tier so
 free-block bookkeeping always fits.
 
-`lmao-core`'s `build.rs` generates the entry-type enum and capacity-tuning constants from the TypeScript SSOT
-(`src/lib/schema/systemSchema.ts`, `src/lib/capacityTuning.ts`). Those files are in the same package, and both ship,
-which is what makes the published tree buildable.
+The TypeScript and Rust implementations read the same typed literals in `crates/lmao-core/schema/`. `lmao-core`'s
+`build.rs` generates the entry types, physical columns, ABI kinds and tuning constants from those files. A vendor or
+package that copies the crate alone has both inputs. The npm source exports use the same files; `dist/rust` includes
+them through its ordinary crate-tree copy.
 
 Leave `LMAO_GIT_REVISION` unset for dev and test builds; set it only when embedding build attribution. See
 [Rust provenance](../../specs/lmao/01f_arrow_table_structure.md#smoo/lmao!n/arrow-table-module-id.not-git) for the
