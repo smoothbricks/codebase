@@ -45,6 +45,12 @@ each column the expression reads and the lane it reads it at. It answers each ro
 `I64`). The bind stores a cell only in its entry's lane. A cell of another lane, or a value the lane cannot hold,
 refuses the bind with `InvalidCellValue` before any column is spliced.
 
+A bound entry may use a batch body the embedder proves equivalent to the row evaluator for the admitted program and
+layout. On a nonempty batch the plan enters that body once, after admission proves the input columns cover the batch;
+the body fills the same tentative lane-typed column. Matching rows have the same cells or refusal, and unmatched rows
+still hold zero. A refusal exposes no cells. Without a batch body the entry uses the row evaluator. A live entry is
+still evaluated at its row, and a resume reuses already bound cells; it does not run the batch body again.
+
 `RowColumns` keeps each entry's cells in 8-byte words, two u32 cells or one wide cell to a word, so a wide column is
 aligned for its typed view. The splice hands an entry's column to the reduce section as `batch_len` cells of the lane's
 stride in little-endian bytes. A u32 column is byte-identical to the column an RXP1 entry binds, and a wide column has 8
