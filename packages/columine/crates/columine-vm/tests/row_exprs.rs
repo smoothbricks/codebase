@@ -9,12 +9,12 @@ use columine_vm::key_index::NoStrings;
 use columine_vm::logical_export::Interner;
 use columine_vm::meta::SlotMetaView;
 use columine_vm::row_exprs::{
-    BatchView, Binding, EntryReads, LiveColumns, ROW_EXPRESSIONS_MAGIC, RowCell, RowColumns,
-    RowExpression, RowPlan, bind_row_columns,
+    BatchView, Binding, BoundF64Row, EntryReads, F64ToU32Batch, LiveColumns, ROW_EXPRESSIONS_MAGIC,
+    RowCell, RowColumns, RowExpression, RowPlan, bind_row_columns,
 };
 use columine_vm::state_init::{DEFAULT_ACCEPTED_PROGRAM_MAGICS, calculate_state_size, init_state};
 use columine_vm::struct_map::StructMapSlot;
-use columine_vm::vm::{CheckedMap, Vm, col_u32_exact, u32s_as_bytes};
+use columine_vm::vm::{CheckedMap, Vm, col_f64_exact, col_u32_exact, f64s_as_bytes, u32s_as_bytes};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -1671,4 +1671,220 @@ fn a_live_element_predicate_binds_beside_a_guarded_scatter() {
     );
     let meta = SlotMetaView::read(&state, 1);
     assert_eq!(meta.size(&state), 2, "both live predicates were non-zero");
+}
+
+// specs/columine/07-wide-row-cells.md §3: one admitted plan, exact cells, no splice on refusal.
+const BATCH_INPUT: u32 = 4;
+thread_local! {
+    static BATCH_CALLS: Cell<u32> = const { Cell::new(0) };
+}
+
+struct BatchMap {
+    provide_batch: bool,
+}
+
+fn scalar(value: f64) -> Result<u32, ErrorCode> {
+    match value {
+        0.0 => Ok(0),
+        1.0 => Ok(7),
+        2.0 => Ok(u32::MAX),
+        _ => Err(ErrorCode::InvalidCellValue),
+    }
+}
+
+fn batch_map(types: &[u32], values: &[f64], event: u32, out: &mut [u32]) -> Result<(), ErrorCode> {
+    BATCH_CALLS.with(|calls| calls.set(calls.get() + 1));
+    for ((&event_type, &value), cell) in types.iter().zip(values).zip(out) {
+        if event_type == event {
+            *cell = scalar(value)?;
+        }
+    }
+    Ok(())
+}
+
+impl RowExpression for BatchMap {
+    fn admit(
+        &mut self,
+        expr: &[u8],
+        _: CmpType,
+        reads: &mut EntryReads<'_>,
+    ) -> Result<Binding, ErrorCode> {
+        if !matches!(expr, [0 | 1]) {
+            return Err(ErrorCode::InvalidProgram);
+        }
+        reads.read(BATCH_INPUT, CmpType::F64)?;
+        Ok(Binding::Bound)
+    }
+
+    fn admit_f64_batch(
+        &mut self,
+        entry: BoundF64Row<'_>,
+    ) -> Result<Option<F64ToU32Batch>, ErrorCode> {
+        assert_eq!(entry.type_column, u32::from(TYPE_COL));
+        assert_eq!(entry.input_column, BATCH_INPUT);
+        assert_eq!(entry.target_column, u32::from(PRED_COL));
+        assert_eq!(entry.event_type, ORDER_TYPE);
+        Ok((self.provide_batch && entry.expression == [0]).then_some(batch_map))
+    }
+
+    fn eval(
+        &mut self,
+        _: &[u8],
+        _: CmpType,
+        batch: &BatchView<'_>,
+        row: u32,
+        _: &mut dyn Interner,
+    ) -> Result<RowCell, ErrorCode> {
+        assert!(
+            !self.provide_batch,
+            "an admitted batch body must not call the scalar evaluator"
+        );
+        let cells =
+            col_f64_exact(batch.column(BATCH_INPUT), batch.batch_len).expect("admitted f64 input");
+        scalar(cells[row as usize]).map(RowCell::U32)
+    }
+}
+
+fn batch_program(expression: u8) -> Vec<u8> {
+    let mut program = program(&table(
+        TYPE_COL,
+        &[entry(PRED_COL, &[ORDER_TYPE], &[expression])],
+    ));
+    // The fixture's fifth, f64 host column is read only by the row expression.
+    program[44..48].copy_from_slice(&(BATCH_INPUT + 1).to_le_bytes());
+    program
+}
+
+#[test]
+fn an_admitted_batch_body_matches_each_row_once_without_allocating_warm() {
+    BATCH_CALLS.set(0);
+    let program = batch_program(0);
+    let reads = ReduceReads::of(&program).expect("reduce reads");
+    let types = u32s_as_bytes(&[ORDER_TYPE, ORDER_TYPE + 1, ORDER_TYPE]);
+    let values = f64s_as_bytes(&[1.0, f64::NAN, 2.0]);
+    let keys = u32s_as_bytes(&[0, 0, 0]);
+    let host = [types, keys, keys, &[], values];
+    let mut rows = RowColumns::new();
+    let mut eval = BatchMap {
+        provide_batch: true,
+    };
+    let plan = RowPlan::of(&program, &reads, &mut eval).expect("bound plan");
+    for _ in 0..2 {
+        let mut cols = host;
+        bind_row_columns(
+            &program,
+            &plan,
+            &[],
+            &mut cols,
+            3,
+            &mut eval,
+            &mut NoStrings,
+            &mut rows,
+        )
+        .expect("bind through the batch API");
+        assert_eq!(cols[3], u32s_as_bytes(&[7, 0, u32::MAX]));
+    }
+    let mut cols = host;
+    let result = without_memory(|| {
+        bind_row_columns(
+            &program,
+            &plan,
+            &[],
+            &mut cols,
+            3,
+            &mut eval,
+            &mut NoStrings,
+            &mut rows,
+        )
+        .err()
+    });
+    assert_eq!(result, None);
+    assert_eq!(cols[3], u32s_as_bytes(&[7, 0, u32::MAX]));
+    assert_eq!(BATCH_CALLS.get(), 3);
+
+    let mut reference = host;
+    let mut reference_rows = RowColumns::new();
+    let mut eval = BatchMap {
+        provide_batch: false,
+    };
+    bind(
+        &program,
+        &[],
+        &mut reference,
+        3,
+        &mut eval,
+        &mut NoStrings,
+        &mut reference_rows,
+    )
+    .expect("unprovisioned entry uses scalar evaluation");
+    assert_eq!(reference[3], cols[3]);
+    assert_eq!(BATCH_CALLS.get(), 3);
+}
+
+#[test]
+fn an_unadmitted_or_refused_batch_never_splices_a_native_cell() {
+    BATCH_CALLS.set(0);
+    let program = batch_program(0);
+    let other = batch_program(1);
+    let mut eval = BatchMap {
+        provide_batch: true,
+    };
+    let plan = RowPlan::of(
+        &program,
+        &ReduceReads::of(&program).expect("reduce reads"),
+        &mut eval,
+    )
+    .expect("bound plan");
+    let types = u32s_as_bytes(&[ORDER_TYPE; 2]);
+    let values = f64s_as_bytes(&[1.0, -1.0]);
+    let keep = u32s_as_bytes(&[88, 99]);
+    let mut rows = RowColumns::new();
+    for (source, values, len, expected) in [
+        (other.as_slice(), values, 2, Some(ErrorCode::InvalidProgram)),
+        (
+            program.as_slice(),
+            &values[..8],
+            2,
+            Some(ErrorCode::ColumnUnderrun),
+        ),
+        (program.as_slice(), values, 0, None),
+    ] {
+        let mut cols = [types, keep, keep, keep, values];
+        let answer = bind_row_columns(
+            source,
+            &plan,
+            &[],
+            &mut cols,
+            len,
+            &mut eval,
+            &mut NoStrings,
+            &mut rows,
+        );
+        assert_eq!(answer.err(), expected);
+        assert_eq!(cols[3], keep);
+    }
+    assert_eq!(BATCH_CALLS.get(), 0);
+    let mut cols = [types, keep, keep, keep, values];
+    assert_eq!(
+        bind_row_columns(
+            &program,
+            &plan,
+            &[],
+            &mut cols,
+            2,
+            &mut eval,
+            &mut NoStrings,
+            &mut rows
+        )
+        .err(),
+        Some(ErrorCode::InvalidCellValue)
+    );
+    assert_eq!(BATCH_CALLS.get(), 1);
+    assert_eq!(
+        cols[3], keep,
+        "the body wrote the first cell before refusing the second"
+    );
+    let mut cols = [types, keep, keep, keep, values];
+    assert_eq!(rows.splice(&mut cols), Err(ErrorCode::InvalidProgram));
+    assert_eq!(cols[3], keep);
 }
