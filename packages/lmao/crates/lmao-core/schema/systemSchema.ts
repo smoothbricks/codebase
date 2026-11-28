@@ -125,22 +125,6 @@ export const ENTRY_TYPE_BUFFER_SPANS = 23;
 /** Buffer capacity - current buffer capacity for this module */
 export const ENTRY_TYPE_BUFFER_CAPACITY = 24;
 
-// =============================================================================
-// Consumer engine state transitions
-// =============================================================================
-
-/**
- * A signal was admitted and became an engine event - row on the `execute-loop`
- * span, one per admitted signal, with the signal type in the message column.
- */
-export const ENTRY_TYPE_SIGNAL_ADMITTED = 25;
-
-/**
- * A decision became an outbound signal - row on the `route-signals` span, one
- * per routed signal, with the signal type in the message column.
- */
-export const ENTRY_TYPE_SIGNAL_ROUTED = 26;
-
 /**
  * Human-readable names for entry types, indexed by entry type code.
  *
