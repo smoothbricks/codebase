@@ -4532,7 +4532,7 @@ index cee2fea3af0b5fb6d588d5e02496ec8768e34f23..48282a721df9324de8bb5c8568c39a67
  }
  export declare function getPluginWorkerSocketId(): string;
 diff --git a/dist/src/project-graph/plugins/isolation/isolated-plugin.js b/dist/src/project-graph/plugins/isolation/isolated-plugin.js
-index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399ed063e81 100644
+index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836cc47e8eb 100644
 --- a/dist/src/project-graph/plugins/isolation/isolated-plugin.js
 +++ b/dist/src/project-graph/plugins/isolation/isolated-plugin.js
 @@ -12,6 +12,7 @@ const net_1 = require("net");
@@ -4543,15 +4543,18 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399
  const sandbox_socket_hint_1 = require("../../../daemon/sandbox-socket-hint");
  const socket_refused_exit_code_1 = require("../../../utils/socket-refused-exit-code");
  const socket_utils_1 = require("../../../daemon/socket-utils");
-@@ -25,6 +26,7 @@ const task_results_stub_1 = require("../task-results-stub");
+@@ -25,8 +26,10 @@ const task_results_stub_1 = require("../task-results-stub");
  const wait_for_socket_connection_1 = require("../../../utils/wait-for-socket-connection");
  const workspace_root_1 = require("../../../utils/workspace-root");
  const resolve_plugin_1 = require("../resolve-plugin");
 +const local_plugin_source_1 = require("../local-plugin-source");
  const messaging_1 = require("./messaging");
  const plugin_lifecycle_manager_1 = require("./plugin-lifecycle-manager");
++const workspace_context_1 = require("../../../utils/workspace-context");
  const PLUGIN_TIMEOUT_HINT_TEXT = 'As a last resort, you can set NX_PLUGIN_NO_TIMEOUTS=true to bypass this timeout.';
-@@ -41,10 +43,11 @@ class IsolatedPlugin {
+ const MINUTES = 10;
+ const MAX_MESSAGE_WAIT = process.env.NX_PLUGIN_NO_TIMEOUTS === 'true'
+@@ -41,10 +44,11 @@ class IsolatedPlugin {
      /**
       * Creates and loads an isolated plugin worker.
       */
@@ -4565,7 +4568,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399
          try {
              const loadResult = await instance.spawnAndConnect();
              instance.setupHooks(loadResult);
-@@ -90,6 +93,14 @@ class IsolatedPlugin {
+@@ -90,6 +94,14 @@ class IsolatedPlugin {
              }
              const pending = this.responseHandlers.get(message.tx);
              if (pending) {
@@ -4580,7 +4583,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399
                  this.responseHandlers.delete(message.tx);
                  pending.onMessage(message);
              }
-@@ -110,7 +121,7 @@ class IsolatedPlugin {
+@@ -110,7 +122,7 @@ class IsolatedPlugin {
          };
      }
      async spawnAndConnect() {
@@ -4589,7 +4592,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399
          this.worker = worker;
          this.socket = socket;
          this.registerProcessMetrics();
-@@ -168,6 +179,8 @@ class IsolatedPlugin {
+@@ -168,6 +180,8 @@ class IsolatedPlugin {
       * so that only one worker is ever spawned at a time.
       */
      async ensureAlive() {
@@ -4598,7 +4601,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399
          if (this._alive) {
              return;
          }
-@@ -218,6 +231,7 @@ class IsolatedPlugin {
+@@ -218,6 +232,7 @@ class IsolatedPlugin {
                      name: this.name,
                      pluginPath: this.pluginPath,
                      shouldRegisterTSTranspiler: this.shouldRegisterTSTranspiler,
@@ -4606,7 +4609,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399
                  },
                  tx,
              });
-@@ -229,7 +243,7 @@ class IsolatedPlugin {
+@@ -229,7 +244,7 @@ class IsolatedPlugin {
          this.include = loadResult.include;
          this.exclude = loadResult.exclude;
          const registeredHooks = hooks(loadResult.createNodesPattern && 'createNodes', loadResult.hasCreateDependencies && 'createDependencies', loadResult.hasCreateMetadata && 'createMetadata', loadResult.hasPreTasksExecution && 'preTasksExecution', loadResult.hasPostTasksExecution && 'postTasksExecution');
@@ -4615,7 +4618,31 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399
          const shutdown = (hookName) => this.shutdownIfInactive(hookName);
          const wrap = (hook, hookFn) => this.lifecycle.wrapHook(hook, async (...args) => {
              await this.ensureAlive();
-@@ -318,12 +332,16 @@ class IsolatedPlugin {
+@@ -250,6 +265,7 @@ class IsolatedPlugin {
+                     const result = await this.sendRequest('createNodes', {
+                         configFiles,
+                         context: ctx,
++                    archiveGeneration: (0, is_on_daemon_1.isOnDaemon)() ? undefined : await (0, workspace_context_1.getWorkspaceContextArchiveGeneration)(ctx.workspaceRoot),
+                     });
+                     if (result.success === false) {
+                         throw result.error;
+@@ -262,6 +278,7 @@ class IsolatedPlugin {
+             this.createDependencies = wrap('createDependencies', async (ctx) => {
+                 const result = await this.sendRequest('createDependencies', {
+                     context: ctx,
++                    archiveGeneration: (0, is_on_daemon_1.isOnDaemon)() ? undefined : await (0, workspace_context_1.getWorkspaceContextArchiveGeneration)(ctx.workspaceRoot),
+                 });
+                 if (result.success === false) {
+                     throw result.error;
+@@ -274,6 +291,7 @@ class IsolatedPlugin {
+                 const result = await this.sendRequest('createMetadata', {
+                     graph,
+                     context: ctx,
++                    archiveGeneration: (0, is_on_daemon_1.isOnDaemon)() ? undefined : await (0, workspace_context_1.getWorkspaceContextArchiveGeneration)(ctx.workspaceRoot),
+                 });
+                 if (result.success === false) {
+                     throw result.error;
+@@ -318,12 +336,16 @@ class IsolatedPlugin {
              const timeout = setTimeout(() => {
                  this.responseHandlers.delete(tx);
                  this.pendingCount--;
@@ -4632,7 +4659,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399
                      if (msg.type !== expectedResultType) {
                          reject(new Error(`Expected ${expectedResultType}, got ${msg.type}`));
                          return;
-@@ -333,6 +351,8 @@ class IsolatedPlugin {
+@@ -333,6 +355,8 @@ class IsolatedPlugin {
                  onError: (error) => {
                      clearTimeout(timeout);
                      this.pendingCount--;
@@ -4641,7 +4668,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399
                      reject(error);
                  },
              });
-@@ -380,6 +400,15 @@ class IsolatedPlugin {
+@@ -380,6 +404,15 @@ class IsolatedPlugin {
          this._released = true;
          this.shutdown();
      }
@@ -4657,7 +4684,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399
      shutdown() {
          // Not `_alive`: that is only set once the worker answers a load, so gating
          // on it would leave a worker that never got that far running.
-@@ -429,7 +458,7 @@ function getPluginWorkerSocketId() {
+@@ -429,7 +462,7 @@ function getPluginWorkerSocketId() {
      const counter = global.nxPluginWorkerCount++;
      return `${process.pid}-${counter.toString(36)}-${(0, crypto_1.randomBytes)(4).toString('hex')}`;
  }
@@ -4666,7 +4693,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399
      performance.mark(`start-plugin-worker:${name}`);
      const isWorkerTypescript = path.extname(__filename) === '.ts';
      const workerPath = path.join(__dirname, isWorkerTypescript ? 'plugin-worker.ts' : 'plugin-worker.js');
-@@ -450,7 +479,7 @@ async function startPluginWorker(name) {
+@@ -450,7 +483,7 @@ async function startPluginWorker(name) {
      // keeps the socket path inside the 95-character budget `assertValidSocketPath`
      // enforces.
      const ipcPath = (0, socket_utils_1.getPluginOsSocketPath)(getPluginWorkerSocketId());
@@ -4675,7 +4702,15 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d3b1c817084be38754f3d56022e70399
          // Spawn the worker with the same resolve conditions Nx uses for plugin
          // entries so the plugin's transitive workspace imports resolve to source.
          ...(0, typescript_1.getPluginResolveConditionNodeArgs)(),
-@@ -494,6 +523,12 @@ async function startPluginWorker(name) {
+@@ -463,6 +496,7 @@ async function startPluginWorker(name) {
+         // The host's root. The worker validates against this rather than re-resolving,
+         // so the two agree by construction.
+         workspace_root_1.workspaceRoot,
++        (0, is_on_daemon_1.isOnDaemon)() ? 'daemon' : 'cli',
+     ], {
+         stdio: ['ignore', 'pipe', 'pipe'],
+         env,
+@@ -494,6 +528,12 @@ async function startPluginWorker(name) {
  async function connectToWorker(worker, ipcPath, name) {
      const abortController = new AbortController();
      let earlyExitError = null;
@@ -4786,7 +4821,7 @@ index 657d93e60a9bbe3a545f70b6231434efdd5ca32a..d6a813434508b7d1baf11d41afc52ffd
          // No worker to dispose; the caller reports the rejection.
          () => { });
 diff --git a/dist/src/project-graph/plugins/isolation/messaging.d.ts b/dist/src/project-graph/plugins/isolation/messaging.d.ts
-index ebc7e4324dcc05dd50f25f15b70855da7f265b99..75bb4cf5c2c50524866b99ce189040ce4567df7f 100644
+index ebc7e4324dcc05dd50f25f15b70855da7f265b99..4df52ad38ee7312bfdcd251948ef24c523c7c93e 100644
 --- a/dist/src/project-graph/plugins/isolation/messaging.d.ts
 +++ b/dist/src/project-graph/plugins/isolation/messaging.d.ts
 @@ -6,6 +6,10 @@ import type { LoadedNxPlugin } from '../loaded-nx-plugin';
@@ -4808,7 +4843,31 @@ index ebc7e4324dcc05dd50f25f15b70855da7f265b99..75bb4cf5c2c50524866b99ce189040ce
          };
          result: {
              name: string;
-@@ -124,14 +129,14 @@ export type WorkspaceStampedMessage = {
+@@ -41,6 +46,7 @@ type PluginMessageDefs = DefineMessages<{
+         payload: {
+             configFiles: string[];
+             context: CreateNodesContext;
++            archiveGeneration?: string;
+         };
+         result: {
+             success: true;
+@@ -53,6 +59,7 @@ type PluginMessageDefs = DefineMessages<{
+     createDependencies: {
+         payload: {
+             context: CreateDependenciesContext;
++            archiveGeneration?: string;
+         };
+         result: {
+             dependencies: Awaited<ReturnType<LoadedNxPlugin['createDependencies']>>;
+@@ -66,6 +73,7 @@ type PluginMessageDefs = DefineMessages<{
+         payload: {
+             graph: ProjectGraph;
+             context: CreateMetadataContext;
++            archiveGeneration?: string;
+         };
+         result: {
+             metadata: Awaited<ReturnType<LoadedNxPlugin['createMetadata']>>;
+@@ -124,14 +132,14 @@ export type WorkspaceStampedMessage = {
  /** Union of all plugin worker message types */
  export type PluginWorkerMessage = AllMessages<PluginMessageDefs> & WorkspaceStampedMessage;
  /** Union of all plugin worker result types */
@@ -4901,10 +4960,10 @@ index 3659fdd1955d56e60cc0158d19ac55d59916d78e..92e6700adfc52a380b3e9e37b655fbc9
      /**
       * Returns the current session count for a phase. Useful for testing.
 diff --git a/dist/src/project-graph/plugins/isolation/plugin-worker.js b/dist/src/project-graph/plugins/isolation/plugin-worker.js
-index 2000bbcd5d707c5435c2bc47573528d7a31ae606..524a82cae46a6028baceaa985097fe59a66d9da6 100644
+index 2000bbcd5d707c5435c2bc47573528d7a31ae606..c3ace86c4946c1c5d00fa23b9dc478814d04fee3 100644
 --- a/dist/src/project-graph/plugins/isolation/plugin-worker.js
 +++ b/dist/src/project-graph/plugins/isolation/plugin-worker.js
-@@ -26,6 +26,7 @@ node_perf_hooks_1.performance.measure(`plugin worker ${process.pid} code loading
+@@ -26,21 +26,25 @@ node_perf_hooks_1.performance.measure(`plugin worker ${process.pid} code loading
  global.NX_GRAPH_CREATION = true;
  global.NX_PLUGIN_WORKER = true;
  let plugin;
@@ -4912,7 +4971,27 @@ index 2000bbcd5d707c5435c2bc47573528d7a31ae606..524a82cae46a6028baceaa985097fe59
  const socketPath = process.argv[2];
  const expectedPluginName = process.argv[3];
  // The host's root, passed explicitly rather than re-resolved: a host that set
-@@ -78,10 +79,11 @@ const server = (0, net_1.createServer)((socket) => {
+ // its root at runtime would resolve a different one here and drop every
+ // legitimate message as foreign.
+ const hostWorkspaceRoot = process.argv[4];
++const hostKind = process.argv[5];
+ // Positional, so inserting an argument host-side shifts all of them — and the
+ // symptom is silent and total: an undefined hostWorkspaceRoot makes every
+ // message look foreign while the host waits out its plugin timeout.
+-if (!socketPath || !expectedPluginName || !hostWorkspaceRoot) {
++if (!socketPath || !expectedPluginName || !hostWorkspaceRoot || (hostKind !== 'daemon' && hostKind !== 'cli')) {
+     console.error(`[plugin-worker] started with an incomplete argument list ` +
+-        `(socketPath=${socketPath}, pluginName=${expectedPluginName}, hostWorkspaceRoot=${hostWorkspaceRoot}). ` +
++        `(socketPath=${socketPath}, pluginName=${expectedPluginName}, hostWorkspaceRoot=${hostWorkspaceRoot}, hostKind=${hostKind}). ` +
+         `This is an Nx bug — please report it at https://github.com/nrwl/nx/issues.`);
+     process.exit(1);
+ }
++const workerHost = { root: hostWorkspaceRoot, kind: hostKind, archiveGeneration: undefined };
++global.NX_PLUGIN_WORKER_HOST = workerHost;
+ const CONNECT_TIMEOUT_MS = 30_000;
+ // Runs in this worker's own loop from the moment it accepts, while the host is
+ // loading every plugin at once and may sit in a synchronous workspace walk for
+@@ -78,10 +82,11 @@ const server = (0, net_1.createServer)((socket) => {
              return;
          }
          return (0, messaging_1.consumeMessage)(socket, message, {
@@ -4925,7 +5004,29 @@ index 2000bbcd5d707c5435c2bc47573528d7a31ae606..524a82cae46a6028baceaa985097fe59
                      const { loadResolvedNxPluginAsync } = await Promise.resolve(require(require.resolve('../load-resolved-plugin')));
                      // Register the ts-transpiler if we are pointing to a
                      // plain ts file that's not part of a plugin project
-@@ -172,16 +174,18 @@ server.listen(socketPath, () => {
+@@ -105,15 +110,18 @@ const server = (0, net_1.createServer)((socket) => {
+                     };
+                 });
+             },
+-            createNodes: async ({ configFiles, context }) => withErrorHandling(async () => {
++            createNodes: async ({ configFiles, context, archiveGeneration }) => withErrorHandling(async () => {
++                workerHost.archiveGeneration = archiveGeneration;
+                 const result = await plugin.createNodes[1](configFiles, context);
+                 return { result, success: true };
+             }),
+-            createDependencies: async ({ context }) => withErrorHandling(async () => {
++            createDependencies: async ({ context, archiveGeneration }) => withErrorHandling(async () => {
++                workerHost.archiveGeneration = archiveGeneration;
+                 const result = await plugin.createDependencies(context);
+                 return { dependencies: result, success: true };
+             }),
+-            createMetadata: async ({ graph, context }) => withErrorHandling(async () => {
++            createMetadata: async ({ graph, context, archiveGeneration }) => withErrorHandling(async () => {
++                workerHost.archiveGeneration = archiveGeneration;
+                 const result = await plugin.createMetadata(graph, context);
+                 return { metadata: result, success: true };
+             }),
+@@ -172,16 +180,18 @@ server.listen(socketPath, () => {
      logger_1.logger.verbose(`[plugin-worker] "${expectedPluginName}" (pid: ${process.pid}) listening on ${socketPath}`);
  });
  async function withErrorHandling(cb) {
@@ -8000,7 +8101,7 @@ index 34dbaa2a5a44e6b7d1f69a516756b30939877bd7..09f95b73572a0d411f26d42aac2cfbf0
  }
  exports.TaskHistory = TaskHistory;
 diff --git a/dist/src/utils/workspace-context.d.ts b/dist/src/utils/workspace-context.d.ts
-index 8a4b38e06755c303b2328ff9ef01d06f49a7c249..70397218ce0a137315732c6b7adfbb97758c2611 100644
+index 8a4b38e06755c303b2328ff9ef01d06f49a7c249..b6791e6c0095652a34efdd4666442cd96760d2a2 100644
 --- a/dist/src/utils/workspace-context.d.ts
 +++ b/dist/src/utils/workspace-context.d.ts
 @@ -47,6 +47,12 @@ export declare function settleWorkspaceContext(workspaceRoot: string): ChangeBat
@@ -8016,8 +8117,13 @@ index 8a4b38e06755c303b2328ff9ef01d06f49a7c249..70397218ce0a137315732c6b7adfbb97
  export declare function isWatchingWorkspaceContext(): boolean;
  /**
   * Listens for every event the context's watch delivers, including writes
+@@ -67,3 +73,4 @@ export declare function updateProjectFiles(projectRootMappings: Record<string, s
+  */
+ export declare function refreshWorkspaceContext(workspaceRoot: string): void;
+ export declare function resetWorkspaceContext(): void;
++export declare function getWorkspaceContextArchiveGeneration(workspaceRoot: string): Promise<string | undefined>;
 diff --git a/dist/src/utils/workspace-context.js b/dist/src/utils/workspace-context.js
-index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..05de9601000f683210ef76c4939e925e11a5a6ed 100644
+index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..998c6d756bb7c0df591b83291808b2e4242393a5 100644
 --- a/dist/src/utils/workspace-context.js
 +++ b/dist/src/utils/workspace-context.js
 @@ -16,6 +16,7 @@ exports.getAllFileDataInContext = getAllFileDataInContext;
@@ -8028,7 +8134,43 @@ index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..05de9601000f683210ef76c4939e925e
  exports.isWatchingWorkspaceContext = isWatchingWorkspaceContext;
  exports.subscribeToWatchEvents = subscribeToWatchEvents;
  exports.isEmptyBatch = isEmptyBatch;
-@@ -62,7 +63,7 @@ async function getNxWorkspaceFilesFromContext(workspaceRoot, projectRootMap, use
+@@ -24,6 +25,9 @@ exports.getFilesInDirectoryUsingContext = getFilesInDirectoryUsingContext;
+ exports.updateProjectFiles = updateProjectFiles;
+ exports.refreshWorkspaceContext = refreshWorkspaceContext;
+ exports.resetWorkspaceContext = resetWorkspaceContext;
++exports.getWorkspaceContextArchiveGeneration = getWorkspaceContextArchiveGeneration;
++const node_fs_1 = require("node:fs");
++const node_path_1 = require("node:path");
+ const perf_hooks_1 = require("perf_hooks");
+ const cache_directory_1 = require("./cache-directory");
+ const is_on_daemon_1 = require("../daemon/is-on-daemon");
+@@ -36,17 +40,25 @@ let filesReady;
+ let contextOptions;
+ let contextRoot;
+ let contextGeneration = 0;
++let archiveGeneration;
+ const changeListeners = new Set();
+ const eventListeners = new Set();
+ function setupWorkspaceContext(workspaceRoot, options) {
+     const { WorkspaceContext } = require('../native');
+     perf_hooks_1.performance.mark('workspace-context');
+     const cacheDir = (0, cache_directory_1.workspaceDataDirectoryForWorkspace)(workspaceRoot);
++    const nextArchiveGeneration = workerHostFor(workspaceRoot)?.archiveGeneration;
++    if (nextArchiveGeneration !== undefined) {
++        // Nx's installed native binding has no strict archive-only constructor.
++        // Refuse a missing publication here rather than let it start a walk.
++        (0, node_fs_1.statSync)((0, node_path_1.join)(cacheDir, 'nx_files_v2.nxt'));
++    }
+     // A plugin worker is only asked for files after its host finished walking
+     // and wrote the archive, so it loads that rather than walking again.
+     workspaceContext = global.NX_PLUGIN_WORKER
+         ? WorkspaceContext.fromArchive(workspaceRoot, cacheDir, options)
+         : new WorkspaceContext(workspaceRoot, cacheDir, options);
++    archiveGeneration = nextArchiveGeneration;
+     contextOptions = options;
+     contextRoot = workspaceRoot;
+     contextGeneration++;
+@@ -62,7 +74,7 @@ async function getNxWorkspaceFilesFromContext(workspaceRoot, projectRootMap, use
          await ensureFilesReady(workspaceRoot);
          return workspaceContext.getWorkspaceFiles(projectRootMap);
      }
@@ -8037,7 +8179,7 @@ index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..05de9601000f683210ef76c4939e925e
  }
  /**
   * Sync method to get files matching globs from workspace context.
-@@ -81,7 +82,7 @@ async function globWithWorkspaceContext(workspaceRoot, globs, exclude) {
+@@ -81,7 +93,7 @@ async function globWithWorkspaceContext(workspaceRoot, globs, exclude) {
          return workspaceContext.glob(globs, exclude);
      }
      else {
@@ -8046,7 +8188,7 @@ index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..05de9601000f683210ef76c4939e925e
      }
  }
  async function multiGlobWithWorkspaceContext(workspaceRoot, globs, exclude) {
-@@ -89,21 +90,21 @@ async function multiGlobWithWorkspaceContext(workspaceRoot, globs, exclude) {
+@@ -89,21 +101,21 @@ async function multiGlobWithWorkspaceContext(workspaceRoot, globs, exclude) {
          await ensureFilesReady(workspaceRoot);
          return workspaceContext.multiGlob(globs, exclude);
      }
@@ -8071,7 +8213,7 @@ index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..05de9601000f683210ef76c4939e925e
  }
  async function updateContextWithChangedFiles(workspaceRoot, createdFiles, updatedFiles, deletedFiles) {
      if (!client_1.daemonClient.enabled()) {
-@@ -117,7 +118,7 @@ async function updateContextWithChangedFiles(workspaceRoot, createdFiles, update
+@@ -117,7 +129,7 @@ async function updateContextWithChangedFiles(workspaceRoot, createdFiles, update
      }
      else {
          // daemon is enabled but we are not running on it, ask the daemon to update the context
@@ -8080,7 +8222,32 @@ index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..05de9601000f683210ef76c4939e925e
      }
  }
  /**
-@@ -147,7 +148,7 @@ async function getAllFileDataInContext(workspaceRoot) {
+@@ -142,12 +154,31 @@ function updateFilesInContext(workspaceRoot, updatedFiles, deletedFiles) {
+     ensureContextAvailable(workspaceRoot);
+     return workspaceContext?.incrementalUpdate(updatedFiles, deletedFiles);
+ }
++/** The host's published file generation, not a timestamp from an unchanged re-walk. */
++async function getWorkspaceContextArchiveGeneration(workspaceRoot) {
++    if (workspaceRoot === '/virtual') {
++        return undefined;
++    }
++    await ensureFilesReady(workspaceRoot);
++    return `${contextGeneration}:${workspaceContext.changeSeq()}`;
++}
++function workerHostFor(workspaceRoot) {
++    const host = global.NX_PLUGIN_WORKER_HOST;
++    return host?.root === workspaceRoot ? host : undefined;
++}
+ async function getAllFileDataInContext(workspaceRoot) {
+-    if ((0, is_on_daemon_1.isOnDaemon)() || !client_1.daemonClient.enabled()) {
++    const workerHost = workerHostFor(workspaceRoot);
++    // A resident daemon's watch increments its in-memory file map without
++    // rewriting its files archive. The worker's own client eligibility (e.g.
++    // the environment it loaded under) does not decide who owns this graph.
++    if (workerHost?.kind === 'daemon') {
++        return client_1.daemonClient.getWorkspaceContextFileData();
++    }
++    if ((0, is_on_daemon_1.isOnDaemon)() || workerHost?.kind === 'cli' || !client_1.daemonClient.enabled()) {
          await ensureFilesReady(workspaceRoot);
          return workspaceContext.allFileData();
      }
@@ -8089,7 +8256,7 @@ index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..05de9601000f683210ef76c4939e925e
  }
  /**
   * Listens for the changes a watching context applies: each change reaches the
-@@ -178,6 +179,15 @@ function takeAppliedWorkspaceChanges(workspaceRoot) {
+@@ -178,6 +209,15 @@ function takeAppliedWorkspaceChanges(workspaceRoot) {
      ensureContextAvailable(workspaceRoot);
      return workspaceContext.takeAppliedChanges();
  }
@@ -8105,7 +8272,7 @@ index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..05de9601000f683210ef76c4939e925e
  function isWatchingWorkspaceContext() {
      return !!contextOptions?.watch;
  }
-@@ -232,7 +242,7 @@ async function getFilesInDirectoryUsingContext(workspaceRoot, dir) {
+@@ -232,7 +272,7 @@ async function getFilesInDirectoryUsingContext(workspaceRoot, dir) {
          await ensureFilesReady(workspaceRoot);
          return workspaceContext.getFilesInDirectory(dir);
      }
@@ -8114,6 +8281,18 @@ index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..05de9601000f683210ef76c4939e925e
  }
  function updateProjectFiles(projectRootMappings, rustReferences, updatedFiles, deletedFiles) {
      return workspaceContext?.updateProjectFiles(projectRootMappings, rustReferences.projectFiles, rustReferences.globalFiles, updatedFiles, deletedFiles);
+@@ -268,7 +308,10 @@ function refreshWorkspaceContext(workspaceRoot) {
+     filesReady = undefined;
+ }
+ function ensureContextAvailable(workspaceRoot) {
+-    if (!workspaceContext || workspaceContext?.workspaceRoot !== workspaceRoot) {
++    // A linked plugin may import another copy of Nx; each reader compares
++    // its cached view with the generation carried by the worker itself.
++    if (!workspaceContext || workspaceContext.workspaceRoot !== workspaceRoot ||
++        workerHostFor(workspaceRoot)?.archiveGeneration !== archiveGeneration) {
+         setupWorkspaceContext(workspaceRoot, contextOptions);
+     }
+ }
 diff --git a/dist/src/utils/workspace-root.d.ts b/dist/src/utils/workspace-root.d.ts
 index 74bf8f91928de190fda5886163a4b7cbd5add572..8034019f30f243d86a7a74abc42fd4ad5725b5ef 100644
 --- a/dist/src/utils/workspace-root.d.ts

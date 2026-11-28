@@ -1715,6 +1715,11 @@ map, and the probe's bookkeeping must not reach either candidate image.
   between the kernel and the watcher that can stop serving it, so there the daemon only settles its watch, and an
   overflow is Nx 24's own rescan. (`patches/README.md`, "A stopped watcher stream is never served from".)
   - **Enforced by**: `packages/nx-plugin/src/nx-daemon-watch-stream-host.test.ts` (`nx-plugin:test-host`).
+- An isolated plugin's full file-index read uses the index of its graph host. A daemon keeps one watched index; a CLI
+  building the graph itself already publishes its index for workers. A kept worker reads that publication again only
+  when its indexed files change. An old snapshot cannot answer for a missing current index, even when a newly tracked
+  file was not in the previous one. Worker reads neither start another watcher nor widen a task's declared inputs.
+  - **Enforced by**: `packages/nx-plugin/src/nx-daemon-validity.test.ts`.
 - **Accepted property**: an Nx client sends its whole environment to the daemon in every message
   (`daemon/client/client.js` `getDaemonEnv`), and the daemon applies it to its own `process.env`
   (`daemon/server/handle-client-env.js`). In a workspace whose daemon runs inside the sandbox, a host client's

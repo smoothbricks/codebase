@@ -1,5 +1,5 @@
 import { expect, it } from 'bun:test';
-import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { chmodSync, existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
@@ -918,6 +918,164 @@ it('stops a kept daemon on a lockfile change instead of spawning a successor its
   );
 });
 
+const CARGO_INDEX_PLUGIN = String.raw`
+const { dirname } = require('node:path');
+const assert = require('node:assert/strict');
+const nxIndex = require.resolve('nx/src/utils/workspace-context');
+const first = require(nxIndex);
+// A developer-linked plugin can import another installation's Nx. Load the same installed bytes into
+// a second CommonJS module instance to exercise separate module caches without copying Nx's dependencies.
+delete require.cache[nxIndex];
+const linked = require(nxIndex);
+assert.notEqual(first, linked);
+exports.preTasksExecution = async () => {};
+async function cargoManifests(index, workspaceRoot) {
+  return (await index.getAllFileDataInContext(workspaceRoot))
+    .map(({ file }) => file)
+    .filter((file) => /^crates\/[^/]+\/Cargo\.toml$/.test(file))
+    .sort();
+}
+exports.createNodesV2 = ['**/project.json', async (configFiles, _options, { workspaceRoot }) => {
+  const manifests = await cargoManifests(first, workspaceRoot);
+  assert.deepEqual(await cargoManifests(linked, workspaceRoot), manifests, 'both loaded Nx copies read the graph host');
+  return configFiles.map((file) => [file, { projects: { p: {
+    metadata: { worker: process.pid, manifests },
+    targets: {
+      stable: { command: 'echo stable', inputs: ['{projectRoot}/stable.txt'] },
+      closure: {
+        command: 'echo closure',
+        inputs: manifests.map((manifest) => '{workspaceRoot}/' + dirname(manifest) + '/**/*'),
+      },
+    },
+  } } }]);
+}];
+`;
+
+// Each graph query uses the same client in the same process. The CLI-hosted plugin also has a task hook, so its
+// worker survives graph completion. Use both an index-dependent task and a task that reads none of these files.
+const CARGO_INDEX_CLIENT = String.raw`
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { mkdir, rename, writeFile } = require('node:fs/promises');
+const { join } = require('node:path');
+const { daemonClient } = require('nx/src/daemon/client/client');
+const { createTaskHasher } = require('nx/src/hasher/create-task-hasher');
+const { createProjectGraphAsync } = require('nx/src/project-graph/project-graph');
+const { createTaskGraph } = require('nx/src/tasks-runner/create-task-graph');
+const { readNxJson } = require('nx/src/config/nx-json');
+const kept = process.argv[1] === 'kept';
+const extraManifest = 'crates/extra/Cargo.toml';
+const base = ['crates/base/Cargo.toml'];
+const add = [...base, extraManifest];
+const run = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const workspaceManifest = (names) => '[workspace]\nresolver="2"\nmembers=[' +
+  names.map((name) => JSON.stringify('crates/' + name)).join(',') + ']\n';
+async function graph(expected, step) {
+  const cargo = JSON.parse(run('cargo', ['metadata', '--locked', '--offline', '--no-deps', '--format-version=1']));
+  assert.deepEqual(cargo.packages.map(({ name }) => name).sort(),
+    expected === add ? ['base', 'extra', 'ignored'] : ['base', 'ignored'], step + ': Cargo workspace members');
+  const projectGraph = kept
+    ? (await daemonClient.getProjectGraphAndSourceMaps()).projectGraph
+    : await createProjectGraphAsync({ exitOnError: false });
+  const { worker, manifests } = projectGraph.nodes.p.data.metadata;
+  assert.notEqual(worker, process.pid, step + ': graph ran in an isolated worker');
+  assert.deepEqual(manifests, expected, step + ': the graph reads actual indexed Cargo manifests');
+  const taskGraph = createTaskGraph(projectGraph, {}, ['p'], ['stable', 'closure'], undefined, {});
+  const tasks = Object.values(taskGraph.tasks);
+  const perTaskEnvs = Object.fromEntries(tasks.map(({ id }) => [id, process.env]));
+  const hashes = kept
+    ? await daemonClient.hashTasks({}, tasks, taskGraph, perTaskEnvs, process.cwd())
+    : await createTaskHasher(projectGraph, readNxJson()).hashTasks(tasks, taskGraph, perTaskEnvs);
+  const keys = Object.fromEntries(tasks.map(({ target }, index) => [target.target, hashes[index].value]));
+  return { worker, stable: keys.stable, closure: keys.closure };
+}
+(async () => {
+  const initial = await graph(base, 'initial');
+  assert.deepEqual(await graph(base, 'initial warm'), initial);
+  await mkdir('crates/extra/src', { recursive: true });
+  await writeFile(extraManifest, '[package]\nname="extra"\nversion="0.1.0"\nedition="2021"\n');
+  await writeFile('crates/extra/src/lib.rs', 'pub fn extra() {}\n');
+  await writeFile('Cargo.toml', workspaceManifest(['base', 'extra', 'ignored']));
+  run('cargo', ['generate-lockfile', '--offline']);
+  run('git', ['add', '--', 'Cargo.toml', 'Cargo.lock', 'crates/extra']);
+  assert.equal(run('git', ['ls-files', '--', extraManifest]).trim(), extraManifest);
+  const added = await graph(add, 'tracked member added');
+  assert.equal(added.worker, initial.worker, 'kept the worker through addition');
+  assert.equal(added.stable, initial.stable, 'a target unconnected to Cargo kept its key');
+  assert.notEqual(added.closure, initial.closure, 'the inferred input set re-keyed');
+  assert.deepEqual(await graph(add, 'added warm'), added);
+  await rename('crates/extra', join('.git', 'retired-crate'));
+  await writeFile('Cargo.toml', workspaceManifest(['base', 'ignored']));
+  run('cargo', ['generate-lockfile', '--offline']);
+  run('git', ['add', '-u', '--', 'Cargo.toml', 'Cargo.lock', 'crates/extra']);
+  assert.deepEqual(await graph(base, 'tracked member removed'), initial);
+  assert.deepEqual(await graph(base, 'removed warm'), initial);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+}).finally(() => daemonClient.reset());
+`;
+
+for (const host of ['kept', 'cli']) {
+  it(`a ${host} graph worker sees tracked Cargo membership changes without re-keying unrelated targets`, async () => {
+    await withNxFixture('nx-worker-cargo-index-', async ({ socketDirectory, workspace }) => {
+      await fixtureWorkspace(workspace);
+      await writeFile(
+        join(workspace, 'nx.json'),
+        JSON.stringify({ cacheDirectory: '.nx/cache', plugins: ['./cargo-index.cjs'] }),
+      );
+      await writeFile(join(workspace, 'cargo-index.cjs'), CARGO_INDEX_PLUGIN);
+      await writeFile(join(workspace, 'p', 'stable.txt'), 'unchanged\n');
+      await writeFile(join(workspace, '.gitignore'), '/crates/ignored/\n');
+      await writeFile(
+        join(workspace, 'Cargo.toml'),
+        '[workspace]\nresolver="2"\nmembers=["crates/base","crates/ignored"]\n',
+      );
+      for (const name of ['base', 'ignored']) {
+        const crate = join(workspace, 'crates', name);
+        await mkdir(join(crate, 'src'), { recursive: true });
+        await writeFile(join(crate, 'Cargo.toml'), `[package]\nname="${name}"\nversion="0.1.0"\nedition="2021"\n`);
+        await writeFile(join(crate, 'src', 'lib.rs'), 'pub fn fixture() {}\n');
+      }
+      execFileSync('git', ['init', '--quiet'], { cwd: workspace });
+      execFileSync('cargo', ['generate-lockfile', '--offline'], { cwd: workspace });
+      execFileSync('git', ['add', '--', 'Cargo.toml', 'Cargo.lock', 'crates/base'], { cwd: workspace });
+      // A kept server owns the current index even when its worker's client environment is daemon-ineligible.
+      const env = {
+        ...fixtureNxEnv(workspace, socketDirectory),
+        PWD: workspace,
+        NX_DAEMON_START: 'never',
+        NX_ISOLATE_PLUGINS: 'true',
+      };
+      const kept = host === 'kept' ? await startKeptDaemon(workspace, env) : undefined;
+      const client = spawn('node', ['-e', CARGO_INDEX_CLIENT, host], {
+        cwd: workspace,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let diagnostic = '';
+      for (const stream of [client.stdout, client.stderr]) {
+        stream.setEncoding('utf8').on('data', (text: string) => {
+          diagnostic += text;
+        });
+      }
+      try {
+        const [code] = await guardEvent(
+          once(client, 'close'),
+          `${host} Cargo graph client to finish`,
+          () => diagnostic,
+        );
+        expect(code, diagnostic).toBe(0);
+        if (kept !== undefined) {
+          expect((await daemonRecord(workspace))?.processId).toBe(kept.daemon.record.processId);
+        }
+      } finally {
+        await stopChild(client);
+        await kept?.stop();
+      }
+    });
+  });
+}
 it('stops each daemon as its state changes: an ignored lockfile, a replaced or removed socket, a taken record, and emptied workspace files', async () => {
   // Each step's messages keep the title of the original case it came from.
   const ignored =

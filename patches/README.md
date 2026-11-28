@@ -1105,6 +1105,24 @@ re-includes `keep.txt` under its parent repository's `*.txt`: a fresh walk index
 target whose input it is once it changes. Drop the probe hunk only when the installed upstream watch reports a stopped
 stream, retaining the regression.
 
+## Isolated graph workers read their host's file index
+
+The graph and its isolated workers read the same checkout index. The worker's host is fixed at launch, not inferred from
+the worker's environment or from which daemon happens to be running when the worker first reads files. A kept daemon's
+watcher changes its in-memory index without rewriting the files archive for each event. Its worker's full file-data
+request uses the daemon's existing nested request for that index, even when the worker would not itself choose a daemon.
+A failed request fails the graph; it cannot return an older archive. The nested request settles no independent watcher
+probe.
+
+When the CLI constructs a graph itself, it hands its workers the generation of the archive it already published for that
+graph. A kept CLI worker reuses its loaded archive while the native file generation is unchanged and loads the next one
+only when a hook reads it; a missing publication is an error. Neither worker walks the checkout to update an ordinary
+stale snapshot, and no task's declared inputs change. The pinned native reader's existing exceptional handling of
+corrupt archives and files-lock errors is unchanged.
+
+The installed-product regression in `packages/nx-plugin/src/nx-daemon-validity.test.ts` adds and removes a tracked Cargo
+member in one daemon or CLI lifecycle, verifies worker reuse and ignore rules, and checks the actual task keys.
+
 ## Can the daemon hunks be dropped?
 
 No. Whether stock Nx could start the daemon itself, with cowshed only stopping the recorded pid at release, is answered
