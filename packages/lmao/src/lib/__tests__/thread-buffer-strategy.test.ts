@@ -103,11 +103,11 @@ describe('ThreadBufferStrategy', () => {
   });
 
   it('reaches no allocator.wasm loader, so a bundle over another provider names no node: module', async () => {
-    const graph = await runtimeModuleGraph('lib/ThreadBufferStrategy.ts');
+    const graph = await runtimeModuleGraph('src/lib/ThreadBufferStrategy.ts');
 
     expect(
       [...graph.modules].filter(
-        (module) => module === 'lib/wasm/wasmAllocator.ts' || module === 'lib/wasm/threadSpanBufferHost.ts',
+        (module) => module === 'src/lib/wasm/wasmAllocator.ts' || module === 'src/lib/wasm/threadSpanBufferHost.ts',
       ),
     ).toEqual([]);
     expect([...graph.bare.keys()].filter((specifier) => specifier.startsWith('node:'))).toEqual([]);

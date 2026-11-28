@@ -5,14 +5,14 @@
  * bundler ever sees them, so they cannot pull a module into a bundle.
  */
 
-const SRC = new URL('../../', import.meta.url);
+const PACKAGE_ROOT = new URL('../../../', import.meta.url);
 
 /** Value imports and side-effect imports; `import type` / `export type` are excluded. */
 const VALUE_IMPORT = /^(?:import|export)(?!\s+type\b)[^'"]*?from\s*['"]([^'"]+)['"]/gm;
 const SIDE_EFFECT_IMPORT = /^import\s*['"]([^'"]+)['"]/gm;
 
 export interface ModuleGraph {
-  /** Source-relative paths of every module the entry point evaluates. */
+  /** Package-relative paths of every module the entry point evaluates. */
   readonly modules: ReadonlySet<string>;
   /** Bare specifiers reached from the entry point, keyed by the module naming each one. */
   readonly bare: ReadonlyMap<string, string>;
@@ -21,14 +21,14 @@ export interface ModuleGraph {
 export async function runtimeModuleGraph(entry: string): Promise<ModuleGraph> {
   const modules = new Set<string>();
   const bare = new Map<string, string>();
-  const queue: string[] = [entry];
+  const queue: string[] = [packagePath(new URL(entry, PACKAGE_ROOT))];
 
   while (queue.length > 0) {
     const current = queue.pop();
     if (current === undefined || modules.has(current)) continue;
     modules.add(current);
 
-    const url = new URL(current, SRC);
+    const url = new URL(current, PACKAGE_ROOT);
     const file = Bun.file(url);
     if (!(await file.exists())) throw new Error(`Import graph references a missing module: ${current}`);
     const source = await file.text();
@@ -40,9 +40,16 @@ export async function runtimeModuleGraph(entry: string): Promise<ModuleGraph> {
         continue;
       }
       // Published specifiers carry the emitted `.js`; the sources are `.ts`.
-      queue.push(new URL(specifier.replace(/\.js$/, '.ts'), url).href.slice(SRC.href.length));
+      queue.push(packagePath(new URL(specifier.replace(/\.js$/, '.ts'), url)));
     }
   }
 
   return { modules, bare };
+}
+
+function packagePath(url: URL): string {
+  if (!url.href.startsWith(PACKAGE_ROOT.href)) {
+    throw new Error(`Import graph references a module outside the LMAO package: ${url.href}`);
+  }
+  return url.href.slice(PACKAGE_ROOT.href.length);
 }
