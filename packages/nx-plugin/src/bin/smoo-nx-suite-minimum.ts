@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
-
+import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '@smoothbricks/cowshed/test-backstop';
 import { wholeSuiteMinimum } from '../executors/bounded-exec/suite-minimum.js';
 import { junitCaseTimes } from '../executors/bounded-exec/verdict.js';
-import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../test-backstop.js';
 
 // Prints the whole-suite reservation minimum (`wholeSuiteMinimum`) from candidate JUnit XML reports or `--walls-json`,
 // so external consumers share bounded-exec's single floor definition. Missing candidate reports (ENOENT) are skipped;

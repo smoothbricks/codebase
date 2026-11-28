@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
+import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '@smoothbricks/cowshed/test-backstop';
 import { shellWord } from '../../runtime-input.js';
-import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../test-backstop.js';
 import type { NativeBoundedExecOptions, ShellBoundedExecOptions } from './schema.js';
 
 /** Set by bounded-exec, never by a target: metadata belongs to one invocation, even for concurrent runs of a target. */

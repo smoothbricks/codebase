@@ -29,13 +29,19 @@
       "types": "./dist/ts/validators.generated.d.ts",
       "import": "./dist/ts/validators.generated.js",
       "default": "./dist/ts/validators.generated.js"
+    },
+    "./test-backstop": {
+      "types": "./crates/cowshed-os/test-backstop.d.ts",
+      "default": "./crates/cowshed-os/test-backstop.js"
     }
   },
   "files": [
     "bin",
     "dist",
     "skills",
-    "nix"
+    "nix",
+    "crates/cowshed-os/test-backstop.d.ts",
+    "crates/cowshed-os/test-backstop.js"
   ],
   "napi": {
     "binaryName": "cowshed",

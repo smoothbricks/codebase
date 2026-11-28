@@ -28,7 +28,7 @@ use crate::deadline::{
 };
 use crate::fork_lock::Spawn as _;
 
-const POLICY: &str = include_str!("../../../../nx-plugin/src/test-backstop.ts");
+const POLICY: &str = include_str!("../test-backstop.js");
 
 /// The test target's no-progress backstop in milliseconds (`BOUNDED_TEST_IDLE_TIMEOUT_MS`), for
 /// product bounds a test configures as a millisecond count.
@@ -73,7 +73,7 @@ const fn declared_millis(source: &[u8], declaration: &[u8]) -> u64 {
     panic!("{}", EXPECTED)
 }
 
-const EXPECTED: &str = "packages/nx-plugin/src/test-backstop.ts must declare the test backstop \
+const EXPECTED: &str = "cowshed-os/test-backstop.js must declare the test backstop \
      as one line `export const BOUNDED_TEST_IDLE_TIMEOUT_MS = <milliseconds>;` (digits and `_` only), \
      which cowshed-os/src/test_backstop.rs reads at compile time";
 

@@ -6,7 +6,7 @@
  */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from './test-backstop.js';
+import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '@smoothbricks/cowshed/test-backstop';
 
 const run = promisify(execFile);
 

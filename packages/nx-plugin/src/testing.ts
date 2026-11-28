@@ -40,10 +40,10 @@ import { createServer, type Server } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '@smoothbricks/cowshed/test-backstop';
 import { findNxWorkspaceRoot } from './ensure-built.js';
 import { childPids } from './process-children.js';
 import { listing } from './process-listing.js';
-import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from './test-backstop.js';
 
 /**
  * How long a stopped process may take to exit when no caller names a grace: the leg's no-progress backstop

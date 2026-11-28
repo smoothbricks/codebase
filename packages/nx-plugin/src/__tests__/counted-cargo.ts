@@ -5,13 +5,12 @@ import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type Server, type Socket } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-
+import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '@smoothbricks/cowshed/test-backstop';
 import type { LogSchema, OpContextBinding } from '@smoothbricks/lmao';
 import { type QueryableSpan, querySpan } from '@smoothbricks/lmao/testing';
 import { useTestSpan } from '@smoothbricks/lmao/testing/bun';
 import { AggregateCreateNodesError } from 'nx/src/project-graph/error-types.js';
 import { CargoMetadataError } from '../cargo-source-hash.js';
-import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../test-backstop.js';
 import { bindListener } from '../testing.js';
 import { BROKER_HOST, encodeOrder, type ProcessReport, parseReport, readLines } from './counted-cargo-process.js';
 

@@ -351,6 +351,7 @@
         "@nx/js": "24.0.6",
         "@smoothbricks/build-inputs": "workspace:*",
         "@smoothbricks/cargo-retain": "workspace:*",
+        "@smoothbricks/cowshed": "workspace:*",
         "@smoothbricks/procinfo": "workspace:*",
         "jsonc-parser": "^3.3.1",
         "minimatch": "10.2.5",

@@ -1031,7 +1031,7 @@ without publishing them: the cache never blocks a land (05_gateway.md, "/nx/v1/c
 
 <a id="smoo/cowshed!n/awake-idle-bound"></a>Every test target, the groups included, is bounded by progress alone: the
 run ends when the awake time since its last progress reaches its configured `idleTimeoutMs`
-(`BOUNDED_TEST_IDLE_TIMEOUT_MS` in the plugin's test-target policy), and names the tests still running. On Darwin and
+(`BOUNDED_TEST_IDLE_TIMEOUT_MS` in Cowshed's test-target policy), and names the tests still running. On Darwin and
 Linux, host suspension spends neither the idle budget nor its pre-expiry diagnostic window; a timer notification before
 its awake deadline arms the remaining budget, without restarting it. Human-readable timestamps use wall time. Progress
 is a finished test, or a record a running test reports on the run's progress channel: a Unix socket the executor serves
