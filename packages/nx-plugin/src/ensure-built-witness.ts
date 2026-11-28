@@ -174,6 +174,7 @@ export function workspaceSnapshot(
   workspaceRoot: string,
   context: WorkspaceContext,
   previous: WorkspaceSnapshot | undefined,
+  observeNodes?: (nodes: readonly NodeWitness[]) => void,
 ): WorkspaceSnapshot {
   const start = censusStart();
   const files = context.allFileData();
@@ -204,6 +205,7 @@ export function workspaceSnapshot(
   }
   if (changed.length > 0) context.incrementalUpdate(changed, []);
   const asRead = read.size === 0 ? nodes : nodes.map(({ path, stamp }) => ({ path, stamp: read.get(path) ?? stamp }));
+  observeNodes?.(asRead);
   return { files: context.allFileData(), nodes, stable: complete && nodesUnchanged(asRead) };
 }
 

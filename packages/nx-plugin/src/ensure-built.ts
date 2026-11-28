@@ -47,6 +47,7 @@ import {
   graphInstallationIdentity,
   installationIdentityOf,
   movedNodes,
+  type NodeWitness,
   nodeStamp,
   nodesUnchanged,
   provenInstallationCensus,
@@ -457,6 +458,53 @@ export async function ensureBuilt(options: EnsureBuiltOptions): Promise<EnsureBu
   return withWorkspaceBinding(options, ensureBuiltInWorkspace);
 }
 
+/** The same graph, declared plans and file hashes used to prepare a target. */
+export interface PreparedTargetInputs {
+  readonly files: readonly NxNative.FileData[];
+  /** Name a declared file whose captured identity changed, excluding bytes already known to differ. */
+  readonly movedInput: (paths: ReadonlySet<string>, except: ReadonlySet<string>) => string | null;
+  readonly plans: Readonly<Record<string, NxNative.HashInputs>>;
+}
+
+/** Let an armed observer accept the prepared inputs before Nx hashes or runs the target. */
+export async function ensureBuiltWithInputs(
+  options: EnsureBuiltOptions,
+  additionalTarget: string | undefined,
+  accept: (inputs: PreparedTargetInputs) => boolean,
+): Promise<{ readonly disposition: 'deferred' } | EnsureBuiltResult> {
+  return withWorkspaceBinding(options, async (workspaceRoot, selector) => {
+    const prepared = await prepareWorkspaceProbe(workspaceRoot, selector, 'build');
+    if (prepared.kind === 'no-daemon') throw new Error(describeMiss(prepared.reason));
+    const { nxJson, projectGraph, requireNx, taskGraph, inputBasis } = prepared;
+    const inspector = nativeInputInspector(workspaceRoot, nxJson, projectGraph, inputBasis.context, requireNx);
+    if (inspector === null) throw new Error('Nx supplied no native file-input plan');
+    const plans = inspector(taskGraph);
+    if (additionalTarget !== undefined) {
+      const target = parseTargetSelector(additionalTarget);
+      if (target === null) throw new Error(`Invalid additional target: ${additionalTarget}`);
+      const { createTaskGraph } = requireNx('nx/src/tasks-runner/create-task-graph');
+      requireProject(projectGraph, target.project);
+      Object.assign(
+        plans,
+        inspector(
+          createTaskGraph(projectGraph, {}, [target.project], [target.target], target.configuration, {}, false),
+          plans,
+        ),
+      );
+    }
+    const movedInput: PreparedTargetInputs['movedInput'] = (paths, except) => {
+      const prefix = `${workspaceRoot}/`;
+      const relevant = inputBasis.nodes.filter(({ path }) => {
+        if (!path.startsWith(prefix)) return false;
+        const file = path.slice(prefix.length);
+        return paths.has(file) && !except.has(file);
+      });
+      return movedNodes(relevant);
+    };
+    if (!accept({ files: inputBasis.files, plans, movedInput })) return { disposition: 'deferred' };
+    return ensurePreparedTarget(workspaceRoot, selector, prepared);
+  });
+}
 /** Read current producer evidence without running tasks or writing producer outputs. */
 export async function probeBuilt(options: Pick<EnsureBuiltOptions, 'target' | 'cwd'>): Promise<EnsureBuiltProbeResult> {
   return withWorkspaceBinding(options, probeBuiltInWorkspace);
@@ -736,6 +784,7 @@ interface ReadyWorkspaceProbe {
   readonly taskGraph: TaskGraph;
   readonly tasks: Task[];
   readonly requireNx: WorkspaceNxRequire;
+  readonly inputBasis: CurrentGraphBasis;
 }
 
 type PreparedWorkspaceProbe =
@@ -791,7 +840,8 @@ async function prepareWorkspaceProbe(
   setEnvVarsBasedOnArgs(nxArgs, loadDotEnvFiles);
 
   performance.mark('ensureBuilt:graph:start');
-  const projectGraph = await currentProjectGraph(workspaceRoot, nxJson, requireNx, operation === 'read-only');
+  const inputBasis = await currentProjectGraph(workspaceRoot, nxJson, requireNx, operation === 'read-only');
+  const { projectGraph } = inputBasis;
   nxJson = readNxJson();
   requireProject(projectGraph, selector.project);
   const taskGraph = createTaskGraph(
@@ -805,7 +855,7 @@ async function prepareWorkspaceProbe(
   );
   const tasks = Object.values(taskGraph.tasks);
   performance.measure('ensureBuilt:graph', 'ensureBuilt:graph:start');
-  return { kind: 'ready', nxJson, nxArgs, projectGraph, taskGraph, tasks, requireNx };
+  return { kind: 'ready', nxJson, nxArgs, projectGraph, taskGraph, tasks, requireNx, inputBasis };
 }
 
 async function withTaskHooks<Result>(
@@ -868,6 +918,10 @@ async function ensureBuiltInWorkspace(workspaceRoot: string, selector: TargetSel
     (): PreparedWorkspaceProbe => noDaemonProbe(selector),
   );
   if (prepared.kind === 'no-daemon') return runViaCli(workspaceRoot, selector, prepared.reason);
+  return ensurePreparedTarget(workspaceRoot, selector, prepared);
+}
+
+function ensurePreparedTarget(workspaceRoot: string, selector: TargetSelector, prepared: ReadyWorkspaceProbe) {
   return withTaskHooks(workspaceRoot, selector, prepared, buildPreparedTarget);
 }
 
@@ -935,6 +989,47 @@ async function probeBuiltInWorkspace(workspaceRoot: string, selector: TargetSele
   return verdict;
 }
 
+interface CurrentGraphBasis {
+  readonly projectGraph: ProjectGraph;
+  readonly context: NxNative.WorkspaceContext;
+  readonly files: readonly NxNative.FileData[];
+  readonly nodes: readonly NodeWitness[];
+}
+
+/** Inspect Nx's own task graph against a file table the caller already owns. */
+function nativeInputInspector(
+  workspaceRoot: string,
+  nxJson: NxJsonConfiguration,
+  projectGraph: ProjectGraph,
+  context: NxNative.WorkspaceContext,
+  requireNx: WorkspaceNxRequire,
+):
+  | ((
+      taskGraph: TaskGraph,
+      already?: Readonly<Record<string, NxNative.HashInputs>>,
+    ) => Record<string, NxNative.HashInputs>)
+  | null {
+  const { HashPlanInspector, HashPlanner } = requireNx('nx/src/native');
+  const { transformProjectGraphForRust } = requireNx('nx/src/native/transform-objects');
+  const { createProjectRootMappings } = requireNx('nx/src/project-graph/utils/find-project-for-path');
+  const { externalReferences } = context.getWorkspaceFiles(
+    Object.fromEntries(createProjectRootMappings(projectGraph.nodes)),
+  );
+  if (externalReferences === undefined) return null;
+  const planner = new HashPlanner(nxJson, transformProjectGraphForRust(projectGraph));
+  const inspector = new HashPlanInspector(
+    externalReferences.allWorkspaceFiles,
+    externalReferences.projectFiles,
+    workspaceRoot,
+  );
+  return (taskGraph, already = {}) =>
+    inspector.inspectInputs(
+      planner.getPlansReference(
+        Object.keys(taskGraph.tasks).filter((id) => !Object.hasOwn(already, id)),
+        taskGraph,
+      ),
+    );
+}
 /** Nx's native plan is the FILE selection oracle, not a second glob planner.
  * Config identities skipped by the inspector are included explicitly. A
  * runtime identity is bounded only by the owning toolchain recipe + a declared
@@ -947,15 +1042,11 @@ export function providerInputProof(
   taskGraph: TaskGraph,
   requireNx: WorkspaceNxRequire,
 ): ProviderInputProof {
-  const { WorkspaceContext, HashPlanInspector, HashPlanner } = requireNx('nx/src/native');
-  const { transformProjectGraphForRust } = requireNx('nx/src/native/transform-objects');
-  const { createProjectRootMappings } = requireNx('nx/src/project-graph/utils/find-project-for-path');
+  const { WorkspaceContext } = requireNx('nx/src/native');
   const { workspaceDataDirectoryForWorkspace } = requireNx('nx/src/utils/cache-directory');
   const context = new WorkspaceContext(workspaceRoot, workspaceDataDirectoryForWorkspace(workspaceRoot));
-  const { externalReferences } = context.getWorkspaceFiles(
-    Object.fromEntries(createProjectRootMappings(projectGraph.nodes)),
-  );
-  if (externalReferences === undefined) {
+  const inspectInputs = nativeInputInspector(workspaceRoot, nxJson, projectGraph, context, requireNx);
+  if (inspectInputs === null) {
     return {
       kind: 'conservative-provider-source',
       files: [],
@@ -963,13 +1054,7 @@ export function providerInputProof(
       runtimeSource: { kind: 'opaque', detail: 'Nx supplied no native file-input proof' },
     };
   }
-  const planner = new HashPlanner(nxJson, transformProjectGraphForRust(projectGraph));
-  const inspector = new HashPlanInspector(
-    externalReferences.allWorkspaceFiles,
-    externalReferences.projectFiles,
-    workspaceRoot,
-  );
-  const inputs = inspector.inspectInputs(planner.getPlansReference(Object.keys(taskGraph.tasks), taskGraph));
+  const inputs = inspectInputs(taskGraph);
   const files = new Set<string>();
   const directories = new Set<string>();
   const projects = new Set<string>();
@@ -1169,7 +1254,7 @@ async function currentProjectGraph(
   nxJson: NxJsonConfiguration,
   requireNx: WorkspaceNxRequire,
   forceGraphRpc: boolean,
-): Promise<ProjectGraph> {
+): Promise<CurrentGraphBasis> {
   const { daemonClient } = requireNx('nx/src/daemon/client/client');
   const { WorkspaceContext, expandOutputs } = requireNx('nx/src/native');
   const { workspaceDataDirectoryForWorkspace } = requireNx('nx/src/utils/cache-directory');
@@ -1184,7 +1269,12 @@ async function currentProjectGraph(
   // The daemon's file-table RPC is retained even on reuse: task hashing must
   // see writes the watcher has not delivered, independently of graph reuse.
   const daemonFiles = await daemonClient.getWorkspaceContextFileData();
-  const before = workspaceSnapshot(workspaceRoot, new WorkspaceContext(workspaceRoot, data), witness?.snapshot);
+  const beforeContext = new WorkspaceContext(workspaceRoot, data);
+  let nodes: readonly NodeWitness[] = [];
+  const observeNodes = (observed: readonly NodeWitness[]) => {
+    nodes = observed;
+  };
+  const before = workspaceSnapshot(workspaceRoot, beforeContext, witness?.snapshot, observeNodes);
   const { created, updated, deleted } = workspaceFileChanges(daemonFiles, before.files);
   if (created.length + updated.length + deleted.length > 0) {
     await daemonClient.updateWorkspaceContext(created, updated, deleted);
@@ -1207,9 +1297,11 @@ async function currentProjectGraph(
   const cached = nodesUnchanged(before.nodes)
     ? reusableGraph(witness, workspaceRoot, environment, installation, before)
     : null;
-  if (!forceGraphRpc && cached !== null) return cached;
+  if (!forceGraphRpc && cached !== null)
+    return { projectGraph: cached, context: beforeContext, files: before.files, nodes };
   const { projectGraph } = await daemonClient.getProjectGraphAndSourceMaps();
-  const after = workspaceSnapshot(workspaceRoot, new WorkspaceContext(workspaceRoot, data), before);
+  const afterContext = new WorkspaceContext(workspaceRoot, data);
+  const after = workspaceSnapshot(workspaceRoot, afterContext, before, observeNodes);
   const finalInputs = graphInputContractIdentity(workspaceRoot, nxJson, after);
   const finalCensus = provenInstallationCensus(
     workspaceRoot,
@@ -1241,9 +1333,14 @@ async function currentProjectGraph(
     const currentDaemonFiles = await daemonClient.getWorkspaceContextFileData();
     const changes = workspaceFileChanges(currentDaemonFiles, after.files);
     await daemonClient.updateWorkspaceContext(changes.created, changes.updated, changes.deleted);
-    return (await daemonClient.getProjectGraphAndSourceMaps()).projectGraph;
+    return {
+      projectGraph: (await daemonClient.getProjectGraphAndSourceMaps()).projectGraph,
+      context: afterContext,
+      nodes,
+      files: after.files,
+    };
   }
-  return projectGraph;
+  return { projectGraph, context: afterContext, files: after.files, nodes };
 }
 
 /** How the files on disk differ from the daemon's file table, by workspace-relative path. */

@@ -1728,6 +1728,14 @@ conservative graph witness too. Only Nx's current task hashes and matching artif
 unrelated edit does not force cached-log replay, and an actual input edit cannot hit an old source snapshot. Argument
 normalization, per-task environments and plugin pre/post hooks still run.
 
+`ensureBuiltWithInputs` is the entry point for a caller that has already armed its Nx subscription. It passes the
+validated file table and Nx's structured declared task plans to the observer before the normal cache probe or runner.
+The build's prepared graph and native workspace context produce this view; the observer need not walk or hash the
+workspace again. An additional target contributes to the observed plans only; the caller may defer execution when an
+input set cannot be observed. Its stamp check reuses the workspace snapshot's read-time node identities to reject a
+same-content move before composition. Accepting the observation does not bypass normal task hashing, cache or output
+checks.
+
 A local graph plugin can declare `options.graphInputContract` with `version: 1`, one explicit `kind` (`native-only`,
 `tsconfig-extends` or `reference-scan`), `modules: [{ path, sha256 }]` and `packages: [name]`. Module paths are
 workspace-relative and the first module is the configured entry. The literal SHA-256 values bind the audited

@@ -1520,5 +1520,43 @@ console.log(JSON.stringify(await ensureBuilt({ target: 'app:build', cwd: process
         );
       });
     });
+
+    it('supplies the transitive source and its hash before consuming the same cache hit', async () => {
+      await runPhase('prepared inputs and unchanged build cache', async () => {
+        const entry = join(root, 'prepared-inputs.mjs');
+        await writeFile(
+          entry,
+          `
+import { createRequire } from 'node:module';
+import { ensureBuilt, ensureBuiltWithInputs } from ${JSON.stringify(join(packageRoot, 'dist', 'ensure-built.js'))};
+const require = createRequire(process.cwd() + '/package.json');
+const { hashFile } = require('nx/src/native');
+const target = { target: 'app:build', cwd: process.cwd() };
+const source = 'packages/lib/source.txt';
+const prime = await ensureBuilt(target);
+if (prime.disposition === 'failed') throw new Error('could not prime the fixture cache');
+const defer = await ensureBuiltWithInputs(target, 'lib:build', ({ files, plans }) => {
+  if (!plans['lib:build']?.files.includes(source) || !plans['app:build']) throw new Error('missing transitive plan');
+  if (files.find(({ file }) => file === source)?.hash !== hashFile(source)) throw new Error('wrong source basis');
+  return false;
+});
+const build = await ensureBuiltWithInputs(target, undefined, () => true);
+console.log(JSON.stringify([defer.disposition, build.disposition]));
+`,
+        );
+        const observed = await run('node', entry, workspace, [], {
+          NX_DAEMON: 'true',
+          NX_USE_LOCAL: 'true',
+          NX_WORKSPACE_ROOT_PATH: workspace,
+          NX_SOCKET_DIR: fixtureSocketDir,
+        });
+        expect(observed.code, observed.stdout + observed.stderr).toBe(0);
+        expect(observed.stdout.trim()).toBe('["deferred","hit"]');
+        const producerRuns = (await readFile(builds, 'utf-8')).trim().split('\n');
+        expect(producerRuns.at(-1)).toBe(
+          (await readFile(join(workspace, 'packages', 'lib', 'source.txt'), 'utf-8')).trim(),
+        );
+      });
+    });
   });
 });
