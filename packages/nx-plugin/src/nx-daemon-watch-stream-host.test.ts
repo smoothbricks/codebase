@@ -2,7 +2,8 @@ import { describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { mkdir, readFile, rename, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { DAEMON_GLOB_PLUGIN, fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
+import { DAEMON_GLOB_PLUGIN, fixtureNxEnv, type NxFixture, withNxFixture } from './__tests__/fixture-nx-env.js';
+import { whenChanged } from './__tests__/path-change.js';
 
 /**
  * Guards the watch-probe hunk of `patches/nx@24.0.6.patch` (`daemon/server/file-watching/watch-probe.js`). A daemon's
@@ -66,6 +67,8 @@ async function fixtureWorkspace(workspace: string, hidesDotPaths = false): Promi
 
 interface Ran {
   readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
   readonly output: string;
 }
 
@@ -73,7 +76,7 @@ function nx(workspace: string, env: Record<string, string>, launch: readonly str
   const [command, ...prefix] = [...launch, 'bun', nxEntry];
   if (command === undefined) throw new Error('a launch names its command');
   const ran = spawnSync(command, [...prefix, ...args], { cwd: workspace, env, encoding: 'utf8' });
-  return { status: ran.status, output: `${ran.stdout}${ran.stderr}` };
+  return { status: ran.status, stdout: ran.stdout, stderr: ran.stderr, output: `${ran.stdout}${ran.stderr}` };
 }
 
 /** Run `p:copy` and return what it printed and what it left in `p/out.txt`. */
@@ -81,6 +84,22 @@ async function copy(workspace: string, env: Record<string, string>): Promise<{ o
   const ran = nx(workspace, env, [], 'run', 'p:copy', '--outputStyle=static');
   expect(ran.status, ran.output).toBe(0);
   return { output: ran.output, out: await readFile(join(workspace, 'p', 'out.txt'), 'utf8') };
+}
+
+/** External data and node_modules with no .git leave the daemon nowhere inside the fixture to put its probe. */
+async function startWithoutProbeDirectory({ root, workspace, socketDirectory }: NxFixture) {
+  await fixtureWorkspace(workspace);
+  const data = join(root, 'elsewhere-data');
+  await mkdir(data);
+  const env = {
+    ...fixtureNxEnv(workspace, socketDirectory),
+    NX_WORKSPACE_DATA_DIRECTORY: data,
+    NX_DAEMON: 'true',
+    NX_TUI: 'false',
+  };
+  const started = nx(workspace, env, ['sandbox-exec', '-p', DEAD_STREAM], 'daemon', '--start');
+  expect(started.status, started.output).toBe(0);
+  return { env, daemonLog: join(data, 'd', 'daemon.log') };
 }
 
 describe('the daemon answers from the files as they are when a request arrives', () => {
@@ -204,20 +223,9 @@ describe('the daemon answers from the files as they are when a request arrives',
     it('serves nothing from a watcher it has nowhere to prove current', async () => {
       await withNxFixture(
         'nx-no-probe-',
-        async ({ root, workspace, socketDirectory }) => {
-          // Workspace data on another directory, as a cowshed shed's is, node_modules linked from outside and no .git:
-          // no directory inside the checkout takes a probe the watcher reports.
-          await fixtureWorkspace(workspace);
-          const data = join(root, 'elsewhere-data');
-          await mkdir(data);
-          const env = {
-            ...fixtureNxEnv(workspace, socketDirectory),
-            NX_WORKSPACE_DATA_DIRECTORY: data,
-            NX_DAEMON: 'true',
-            NX_TUI: 'false',
-          };
-          const started = nx(workspace, env, ['sandbox-exec', '-p', DEAD_STREAM], 'daemon', '--start');
-          expect(started.status, started.output).toBe(0);
+        async (fixture) => {
+          const { workspace } = fixture;
+          const { env } = await startWithoutProbeDirectory(fixture);
           const first = await copy(workspace, env);
           expect(first.output).toContain('cannot be proven current');
           expect(first.output).toContain('Continuing without the daemon.');
@@ -226,6 +234,27 @@ describe('the daemon answers from the files as they are when a request arrives',
           const second = await copy(workspace, env);
           expect(second.output).not.toContain('existing outputs match the cache');
           expect(second.out).toBe('two\n');
+        },
+        'ws',
+      );
+    });
+
+    it('keeps show projects stdout JSON when the watcher cannot be proven current', async () => {
+      await withNxFixture(
+        'nx-no-probe-json-',
+        async (fixture) => {
+          const { env, daemonLog } = await startWithoutProbeDirectory(fixture);
+          const ran = nx(fixture.workspace, env, [], 'show', 'projects', '--json');
+          expect(ran.status, ran.output).toBe(0);
+          expect(ran.stdout.trim(), ran.output).toBe(JSON.stringify(['p']));
+          const refusal = 'cannot be proven current: no directory takes a probe it reports';
+          const reports = ran.stderr.split('\n').filter((line) => line.includes(refusal));
+          expect(reports, ran.output).toHaveLength(1);
+          expect(reports[0], ran.output).toContain('Continuing without the daemon.');
+          await whenChanged(daemonLog, async () => {
+            const log = await readFile(daemonLog, 'utf8');
+            return log.split('\n').some((line) => line.includes('Server stopped because:') && line.includes(refusal));
+          });
         },
         'ws',
       );

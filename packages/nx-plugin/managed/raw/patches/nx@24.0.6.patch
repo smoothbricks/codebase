@@ -421,7 +421,7 @@ index d7ee773807a7d25214be89c5536c86a8e6589a44..fa08b44690e853ae7ff829115e75fd78
      setNxConsolePreferenceAndInstall(preference: boolean): Promise<SetNxConsolePreferenceAndInstallResponse>;
      getConfigureAiAgentsStatus(): Promise<ConfigureAiAgentsStatusResponse>;
 diff --git a/dist/src/daemon/client/client.js b/dist/src/daemon/client/client.js
-index 506026f3b4cc57e6ebc7df150fdf254eca503f57..95c89046414997a78dee8627859d5b3e140021b7 100644
+index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d49640483673f 100644
 --- a/dist/src/daemon/client/client.js
 +++ b/dist/src/daemon/client/client.js
 @@ -40,9 +40,7 @@ const get_sync_generator_changes_1 = require("../message-types/get-sync-generato
@@ -500,7 +500,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..95c89046414997a78dee8627859d5b3e
 +    continueWithoutDaemon(error) {
 +        if (!this.continuedWithoutDaemon) {
 +            this.continuedWithoutDaemon = true;
-+            output_1.output.note({ title: `${error.message} Continuing without the daemon.` });
++            output_1.output.warn({ title: `${error.message} Continuing without the daemon.` });
 +        }
 +        (0, tmp_dir_1.disableDaemonForThisProcess)(error.message);
 +        this.reset();
