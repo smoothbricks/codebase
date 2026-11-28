@@ -101,6 +101,11 @@
     "fast-check": "^4.4.0"
   },
   "nx": {
+    "namedInputs": {
+      "installLockFixture": [
+        "{workspaceRoot}/packages/nx-plugin/src/__tests__/path-change.ts"
+      ]
+    },
     "targets": {
       "lint": {},
       "test": {
@@ -120,6 +125,7 @@
           "...",
           "default",
           "^dependencyDefault",
+          "installLockFixture",
           "bunToolchain"
         ],
         "options": {
@@ -136,6 +142,7 @@
           "...",
           "default",
           "^dependencyDefault",
+          "installLockFixture",
           "bunToolchain"
         ],
         "options": {
@@ -152,6 +159,7 @@
           "...",
           "default",
           "^dependencyDefault",
+          "installLockFixture",
           "bunToolchain"
         ],
         "options": {
@@ -168,6 +176,7 @@
           "...",
           "default",
           "^dependencyDefault",
+          "installLockFixture",
           "bunToolchain"
         ],
         "options": {
@@ -184,6 +193,7 @@
           "...",
           "default",
           "^dependencyDefault",
+          "installLockFixture",
           "bunToolchain"
         ],
         "options": {
