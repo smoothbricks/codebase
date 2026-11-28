@@ -659,8 +659,8 @@ mod tests {
     use crate::key_index::NoStrings;
     use crate::program_inputs::InputPlan;
     use crate::row_exprs::{
-        BatchView, Binding, EntryReads, LiveColumns, ROW_EXPRESSIONS_MAGIC, RowCell, RowColumns,
-        RowExpression,
+        BatchView, Binding, BoundF64Row, EntryReads, F64ToU32Batch, LiveColumns,
+        ROW_EXPRESSIONS_MAGIC, RowCell, RowColumns, RowExpression,
     };
 
     /// The derived column the FOR_EACH reads its type from.
@@ -814,6 +814,116 @@ mod tests {
             .iter()
             .flat_map(|value| value.to_le_bytes())
             .collect()
+    }
+
+    #[test]
+    fn resume_keeps_native_bound_cells_without_calling_the_body_again() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        fn project(
+            types: &[u32],
+            values: &[f64],
+            event: u32,
+            output: &mut [u32],
+        ) -> Result<(), ErrorCode> {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            for ((&kind, &value), cell) in types.iter().zip(values).zip(output) {
+                if kind == event {
+                    *cell = if value == 1.0 { 8 } else { 9 };
+                }
+            }
+            Ok(())
+        }
+
+        struct Prelinked;
+        impl RowExpression for Prelinked {
+            fn admit(
+                &mut self,
+                _: &[u8],
+                _: CmpType,
+                reads: &mut EntryReads<'_>,
+            ) -> Result<Binding, ErrorCode> {
+                reads.read(u32::from(LIVE), CmpType::F64)?;
+                Ok(Binding::Bound)
+            }
+
+            fn admit_f64_batch(
+                &mut self,
+                entry: BoundF64Row<'_>,
+            ) -> Result<Option<F64ToU32Batch>, ErrorCode> {
+                assert_eq!(entry.target_column, u32::from(DERIVED));
+                assert_eq!(entry.input_column, u32::from(LIVE));
+                Ok(Some(project))
+            }
+
+            fn eval(
+                &mut self,
+                _: &[u8],
+                _: CmpType,
+                _: &BatchView<'_>,
+                _: u32,
+                _: &mut dyn crate::logical_export::Interner,
+            ) -> Result<RowCell, ErrorCode> {
+                unreachable!("a bound native cell does not evaluate through the scalar lane")
+            }
+        }
+
+        let program = admitted(&[0]);
+        let types = crate::vm::u32s_as_bytes(&[EVENT]);
+        let offsets = cells(&[0, 2]);
+        let key = cells(&[5]);
+        let mut scratch = ProgramScratch::default();
+        let mut rows = RowColumns::new();
+        let mut cols = [
+            types,
+            &offsets,
+            b"ab",
+            &key,
+            &[],
+            crate::vm::f64s_as_bytes(&[1.0]),
+        ];
+        assert_eq!(
+            program.execute_bound(
+                &mut [],
+                &mut cols,
+                1,
+                &mut scratch,
+                &mut Prelinked,
+                &mut NoStrings,
+                &mut rows,
+                |_, _, cols, _, _| {
+                    assert_eq!(cols[usize::from(DERIVED)], &8u32.to_le_bytes());
+                    0
+                }
+            ),
+            Ok(0)
+        );
+
+        let mut cols = [
+            types,
+            &offsets,
+            b"ab",
+            &key,
+            &[],
+            crate::vm::f64s_as_bytes(&[2.0]),
+        ];
+        assert_eq!(
+            program.execute_spliced(
+                &mut [],
+                &mut cols,
+                1,
+                &mut scratch,
+                &mut Prelinked,
+                &rows,
+                |_, _, cols, _| {
+                    assert_eq!(cols[usize::from(DERIVED)], &8u32.to_le_bytes());
+                    0
+                }
+            ),
+            Ok(0)
+        );
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     }
 
     /// Admission reads the derived type column as bound, not the host's

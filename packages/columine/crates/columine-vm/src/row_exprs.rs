@@ -342,6 +342,36 @@ impl EntryReads<'_> {
     }
 }
 
+/// The admitted shape for a bound entry with one f64 input, one matching event type and a u32 output.
+#[derive(Debug, Clone, Copy)]
+pub struct BoundF64Row<'a> {
+    /// The actual program whose plan would retain the body, for the embedder's identity check.
+    pub program: &'a [u8],
+    /// The entry's opaque expression bytes, as interpreted by the embedder.
+    pub expression: &'a [u8],
+    /// The u32 event discriminator column.
+    pub type_column: u32,
+    /// The physical f64 input column; it is not an earlier derived column.
+    pub input_column: u32,
+    /// The u32 column this entry derives.
+    pub target_column: u32,
+    /// The one event type for which this entry answers a cell.
+    pub event_type: u32,
+}
+
+/// A prelinked body over admitted physical columns and an equally sized, zeroed output.
+/// It must answer the scalar expression only for matching rows; all other output cells stay zero.
+/// An unrepresentable cell refuses with `InvalidCellValue`. The bind never splices partial results.
+#[allow(clippy::type_complexity)]
+pub type F64ToU32Batch =
+    fn(types: &[u32], input: &[f64], event: u32, out: &mut [u32]) -> Result<(), ErrorCode>;
+
+#[derive(Debug, Clone, Copy)]
+struct PlannedF64Batch {
+    input: u32,
+    event: u32,
+    body: F64ToU32Batch,
+}
 /// The embedder's expression evaluator. Its answer for an expression is a
 /// function of the expression bytes, the batch's columns and the state at
 /// the row: a resume over retained cells evaluates its deferred entries
@@ -363,6 +393,16 @@ pub trait RowExpression {
         lane: CmpType,
         reads: &mut EntryReads<'_>,
     ) -> Result<Binding, ErrorCode>;
+
+    /// Optionally supply a prelinked batch body for this admitted shape. The embedder matches its
+    /// exact program and layout at admission; a supplied body that does not match is `InvalidProgram`,
+    /// not an instruction to interpret. `None` leaves this entry's scalar evaluation unchanged.
+    fn admit_f64_batch(
+        &mut self,
+        _entry: BoundF64Row<'_>,
+    ) -> Result<Option<F64ToU32Batch>, ErrorCode> {
+        Ok(None)
+    }
 
     /// Evaluate the expression for one row and answer the cell to store, in
     /// `lane`. A value `lane` cannot hold is `InvalidCellValue`, and the bind
@@ -517,6 +557,10 @@ impl RowColumns {
     /// host that rebuilds its column set from the same batch (a resumed
     /// run must see the derived columns the run it resumes saw).
     pub fn splice<'a>(&'a self, cols: &mut [&'a [u8]]) -> Result<(), ErrorCode> {
+        // An unsuccessful bind can leave tentative cells for several entries, never public columns.
+        if !self.bound && !self.targets.is_empty() {
+            return Err(ErrorCode::InvalidProgram);
+        }
         let entries = self.cells.iter().zip(&self.lanes).zip(&self.targets);
         for ((cells, &lane), &target) in entries {
             let col = cols
@@ -675,6 +719,7 @@ struct PlannedEntry {
     match_ids: Range,
     expr: Range,
     binding: Binding,
+    batch: Option<PlannedF64Batch>,
 }
 
 impl RowPlan {
@@ -747,12 +792,42 @@ impl RowPlan {
                 return Err(ErrorCode::InvalidProgram);
             }
             last_col = last_col.max(entry.target_col);
+            let mut batch = None;
+            if binding == Binding::Bound
+                && entry.lane == CmpType::U32
+                && entry.target_col != type_col
+                && let Ok(event) =
+                    <[u8; 4]>::try_from(&table[entry.match_ids_at.start..entry.match_ids_at.end])
+                && let Some(&ColumnRead {
+                    column: input,
+                    lane: CmpType::F64,
+                }) = expr_reads.first()
+                && input != type_col
+                && input != entry.target_col
+                && expr_reads
+                    .iter()
+                    .all(|read| read.column == input && read.lane == CmpType::F64)
+                && !entries.iter().any(|earlier| earlier.target_col == input)
+            {
+                let event = u32::from_le_bytes(event);
+                if let Some(body) = eval.admit_f64_batch(BoundF64Row {
+                    program,
+                    expression: entry.expr,
+                    type_column: type_col,
+                    input_column: input,
+                    target_column: entry.target_col,
+                    event_type: event,
+                })? {
+                    batch = Some(PlannedF64Batch { input, event, body });
+                }
+            }
             entries.push(PlannedEntry {
                 target_col: entry.target_col,
                 lane: entry.lane,
                 match_ids: entry.match_ids_at.shifted(start),
                 expr: entry.expr_at.shifted(start),
                 binding,
+                batch,
             });
         }
         if pos != table.len() {
@@ -1068,6 +1143,20 @@ pub fn bind_row_columns<'a, 'e, E: RowExpression>(
                 expr: entry.expr,
                 lane: entry.lane,
             });
+            continue;
+        }
+        if let Some(batch) = entry.batch {
+            let input = col_f64_exact(col_at(view, batch.input as usize), batch_len)
+                .ok_or(ErrorCode::ColumnUnderrun)?;
+            // SAFETY: these initialized u64 words are aligned for u32, every u32 bit pattern
+            // is valid, and ceil(batch_len / 2) words cover every output row.
+            let output = unsafe {
+                core::slice::from_raw_parts_mut(
+                    cells.as_mut_ptr().cast::<u32>(),
+                    batch_len as usize,
+                )
+            };
+            (batch.body)(type_cells, input, batch.event, output)?;
             continue;
         }
         let batch = BatchView {
