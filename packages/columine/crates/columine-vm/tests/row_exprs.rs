@@ -1709,10 +1709,17 @@ impl RowExpression for BatchMap {
         _: CmpType,
         reads: &mut EntryReads<'_>,
     ) -> Result<Binding, ErrorCode> {
-        if !matches!(expr, [0 | 1]) {
+        if !matches!(expr, [0..=2]) {
             return Err(ErrorCode::InvalidProgram);
         }
-        reads.read(BATCH_INPUT, CmpType::F64)?;
+        reads.read(
+            if expr == [2] {
+                BATCH_INPUT + 1
+            } else {
+                BATCH_INPUT
+            },
+            CmpType::F64,
+        )?;
         Ok(Binding::Bound)
     }
 
@@ -1720,6 +1727,9 @@ impl RowExpression for BatchMap {
         &mut self,
         entry: BoundF64Row<'_>,
     ) -> Result<Option<F64ToU32Batch>, ErrorCode> {
+        if entry.expression == [2] {
+            return Ok(None);
+        }
         assert_eq!(entry.type_column, u32::from(TYPE_COL));
         assert_eq!(entry.input_column, BATCH_INPUT);
         assert_eq!(entry.target_column, u32::from(PRED_COL));
@@ -1887,4 +1897,130 @@ fn an_unadmitted_or_refused_batch_never_splices_a_native_cell() {
     let mut cols = [types, keep, keep, keep, values];
     assert_eq!(rows.splice(&mut cols), Err(ErrorCode::InvalidProgram));
     assert_eq!(cols[3], keep);
+}
+
+#[test]
+fn bound_batch_and_scalar_check_the_same_host_extents_before_matching() {
+    let program = batch_program(0);
+    let types = u32s_as_bytes(&[ORDER_TYPE + 1; 2]);
+    let keep = u32s_as_bytes(&[88, 99]);
+    let values = f64s_as_bytes(&[f64::NAN; 3]);
+    let invalid_alignment = &values[1..17];
+    for provisioned in [false, true] {
+        let mut eval = BatchMap {
+            provide_batch: provisioned,
+        };
+        let plan = RowPlan::of(
+            &program,
+            &ReduceReads::of(&program).expect("reduce reads"),
+            &mut eval,
+        )
+        .expect("plan");
+        let mut missing = [types, keep, keep, keep];
+        let mut out = RowColumns::new();
+        BATCH_CALLS.set(0);
+        assert_eq!(
+            bind_row_columns(
+                &program,
+                &plan,
+                &[],
+                &mut missing,
+                2,
+                &mut eval,
+                &mut NoStrings,
+                &mut out
+            )
+            .err(),
+            Some(ErrorCode::InvalidProgram)
+        );
+        for input in [&[][..], &values[..8]] {
+            let mut cols = [types, keep, keep, keep, input];
+            assert_eq!(
+                bind_row_columns(
+                    &program,
+                    &plan,
+                    &[],
+                    &mut cols,
+                    2,
+                    &mut eval,
+                    &mut NoStrings,
+                    &mut out
+                )
+                .err(),
+                Some(ErrorCode::ColumnUnderrun)
+            );
+            assert_eq!(cols[3], keep);
+        }
+        let misaligned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cols = [types, keep, keep, keep, invalid_alignment];
+            let _ = bind_row_columns(
+                &program,
+                &plan,
+                &[],
+                &mut cols,
+                2,
+                &mut eval,
+                &mut NoStrings,
+                &mut out,
+            );
+        }));
+        assert!(
+            misaligned.is_err(),
+            "the same preflight rejects the invalid buffer alignment"
+        );
+        assert_eq!(BATCH_CALLS.get(), 0);
+        let mut cols = [types, keep, keep, keep, values];
+        bind_row_columns(
+            &program,
+            &plan,
+            &[],
+            &mut cols,
+            2,
+            &mut eval,
+            &mut NoStrings,
+            &mut out,
+        )
+        .expect("the first two cells cover the batch");
+        assert_eq!(cols[3], u32s_as_bytes(&[0, 0]));
+        assert_eq!(BATCH_CALLS.get(), u32::from(provisioned));
+    }
+}
+
+#[test]
+fn short_later_host_read_refuses_before_any_matching_cell() {
+    let mut program = program(&table(
+        TYPE_COL,
+        &[
+            entry(PRED_COL, &[ORDER_TYPE], &[0]),
+            entry(7, &[ORDER_TYPE], &[2]),
+        ],
+    ));
+    program[44..48].copy_from_slice(&8u32.to_le_bytes());
+    let types = u32s_as_bytes(&[ORDER_TYPE; 2]);
+    let keep = u32s_as_bytes(&[88, 99]);
+    let invalid = f64s_as_bytes(&[-1.0, 2.0]);
+    let later_short = f64s_as_bytes(&[2.0]);
+    for provisioned in [false, true] {
+        BATCH_CALLS.set(0);
+        let mut eval = BatchMap {
+            provide_batch: provisioned,
+        };
+        let mut cols = [types, keep, keep, keep, invalid, later_short, &[], keep];
+        let mut out = RowColumns::new();
+        assert_eq!(
+            bind(
+                &program,
+                &[],
+                &mut cols,
+                2,
+                &mut eval,
+                &mut NoStrings,
+                &mut out
+            )
+            .err(),
+            Some(ErrorCode::ColumnUnderrun)
+        );
+        assert_eq!(BATCH_CALLS.get(), 0);
+        assert_eq!((cols[3], cols[7]), (keep, keep));
+    }
 }
