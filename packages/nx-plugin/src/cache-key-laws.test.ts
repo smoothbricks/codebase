@@ -80,7 +80,7 @@ const RUNTIME_READS: readonly RuntimeRead[] = [
   {
     crates: ['cowshed-napi'],
     producer: { project: 'cowshed', target: 'wire-fixtures' },
-    glob: 'packages/cowshed/src/wire-fixtures.json',
+    glob: 'packages/cowshed/crates/cowshed-core/wire-fixtures.json',
     evidence: 'cowshed-napi/src/wire_contract.rs compiles the generated corpus into its test',
   },
 ];

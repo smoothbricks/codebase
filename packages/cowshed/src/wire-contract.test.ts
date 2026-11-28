@@ -159,7 +159,9 @@ const seamTypes = {
  */
 const assertCorpus = typia.createAssert<Record<string, Record<string, unknown>>>();
 
-const corpus = assertCorpus(JSON.parse(readFileSync(new URL('./wire-fixtures.json', import.meta.url), 'utf8')));
+const corpus = assertCorpus(
+  JSON.parse(readFileSync(new URL('../crates/cowshed-core/wire-fixtures.json', import.meta.url), 'utf8')),
+);
 
 describe('napi wire contract', () => {
   it('checks admission keys by UTF-8 bytes without allocating an encoder', () => {

@@ -124,10 +124,12 @@ No mounts, no root, no network — pure functions with table-driven cases:
   request in `operations.corpus.json`; the codec, controller authority routing, and served-handle decoding tests consume
   that same corpus. Process-tree and process-event reply goldens cover omitted observations, observed exits, sparse
   changes, and coverage gaps through core serialization and the generated public validators. `cowshed:wire-fixtures`
-  regenerates those goldens before the workspace's `cargo-test-build` compiles them with `include_str!`; the test build
-  hashes the produced JSON. Generated JSON is never edited by hand. The target renders and formats the corpus in a
-  git-ignored staging directory and publishes it with one rename, so a reader running beside it (`cowshed:lint`) sees
-  the old corpus or the new one, never a truncated or unformatted file; `cowshed:wire-fixtures-test` witnesses that.
+  regenerates those goldens (`crates/cowshed-core/wire-fixtures.json`, in the crate whose DTOs they serialize, so the
+  crate carries its corpus wherever Cargo places it, a vendored copy included) before the workspace's `cargo-test-build`
+  compiles them with `include_str!`; the test build hashes the produced JSON. Generated JSON is never edited by hand.
+  The target renders and formats the corpus in a git-ignored staging directory and publishes it with one rename, so a
+  reader running beside it (`cowshed:lint`) sees the old corpus or the new one, never a truncated or unformatted file;
+  `cowshed:wire-fixtures-test` witnesses that.
 - **Public declaration IR:** `cowshed:declaration-model-test` admits the actual owner model through its generated Typia
   Equals guards in one setup, pins `get`/`as-str`/`display` projection metadata, and refuses missing, unknown and extra
   metadata through both assertion and JSON parsing. It consumes the prebuilt owner generator, without an N-API wire

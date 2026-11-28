@@ -124,7 +124,8 @@ fn canonical_copy_enums_follow_tag_and_niche_layouts() {
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
         .expect("cargo and nextest export the executing checkout's manifest path");
     let project = std::path::Path::new(&manifest).join("../..");
-    let model = cowshed_api_gen::collect(&project).expect("canonical producer declarations");
+    let model = cowshed_api_gen::collect(&cowshed_api_gen::OwnerCrates::in_project(&project))
+        .expect("canonical producer declarations");
     for name in ["ProcessCoverage", "ProcessCoverageGap"] {
         let record = &model.api.records[name];
         assert!(

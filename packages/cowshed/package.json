@@ -94,7 +94,7 @@
           }
         ],
         "outputs": [],
-        "//": "Witness that cowshed:wire-fixtures publishes the corpus whole: cowshed:lint reads src/wire-fixtures.json while it regenerates, so a reader must see the old or the new formatted file, never the raw render.",
+        "//": "Witness that cowshed:wire-fixtures publishes the corpus whole: cowshed:lint reads crates/cowshed-core/wire-fixtures.json while it regenerates, so a reader must see the old or the new formatted file, never the raw render.",
         "options": {
           "command": "node --test packages/cowshed/scripts/wire-fixtures.test.cjs",
           "cwd": ".",
@@ -1107,7 +1107,7 @@
           "cargoToolchain"
         ],
         "outputs": [
-          "{projectRoot}/src/wire-fixtures.json"
+          "{projectRoot}/crates/cowshed-core/wire-fixtures.json"
         ],
         "options": {
           "command": "sh scripts/wire-fixtures.sh",

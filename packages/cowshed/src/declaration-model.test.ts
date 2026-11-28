@@ -216,7 +216,7 @@ describe('declaration model admission', () => {
     writeFileSync(join(core, 'api/admission_probe.rs'), PROBE);
     const rootModule = join(core, 'api/mod.rs');
     writeFileSync(rootModule, `${await Bun.file(rootModule).text()}\npub mod admission_probe;\n`);
-    probe = generate(['ir-model', scratch]);
+    probe = generate(['ir-model', join(scratch, 'crates/cowshed-core'), join(scratch, 'crates/cowshed-gateway-types')]);
 
     // The generated files live in their own project so the Typia transform snapshots them after they exist.
     const src = join(scratch, 'src');
@@ -254,7 +254,11 @@ describe('declaration model admission', () => {
   });
 
   it('admits the model the owner emits for the real cowshed-core declarations', () => {
-    const real = generate(['ir-model', project]);
+    const real = generate([
+      'ir-model',
+      join(project, 'crates/cowshed-core'),
+      join(project, 'crates/cowshed-gateway-types'),
+    ]);
     const publicModel = assertPublicModel(admission.parseDeclarationModel(real));
     expect(publicModel).toEqual(JSON.parse(real));
     expect(Object.keys(publicModel.api.records).length).toBeGreaterThan(0);
