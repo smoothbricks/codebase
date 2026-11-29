@@ -53,6 +53,8 @@ struct FakeHost {
     fail_reclaim_once: Arc<AtomicBool>,
     fail_credentials_once: Arc<AtomicBool>,
     fail_extent_proof_once: Arc<AtomicBool>,
+    /// The next heal mounts the workspace it heals, as a dataset's lost mount is mounted again.
+    heal_remounts_once: Arc<AtomicBool>,
     mounted_paths: Arc<Mutex<BTreeSet<PathBuf>>>,
     census: cowshed_core::census::CensusScope,
 }
@@ -65,6 +67,7 @@ impl Default for FakeHost {
             fail_credentials_once: Arc::default(),
             fail_reclaim_once: Arc::default(),
             fail_extent_proof_once: Arc::default(),
+            heal_remounts_once: Arc::default(),
             mounted_paths: Arc::default(),
             census: cowshed_core::census::CensusScope::new(
                 HostNamespace::Test(TestNamespace::mint().expect("a test namespace")),
@@ -192,6 +195,9 @@ impl FakeHost {
 
     fn fail_next_credentials(&self) {
         self.fail_credentials_once.store(true, Ordering::SeqCst);
+    }
+    fn remount_on_next_heal(&self) {
+        self.heal_remounts_once.store(true, Ordering::SeqCst);
     }
     fn fail_next_reclaim(&self) {
         self.fail_reclaim_once.store(true, Ordering::SeqCst);
@@ -560,7 +566,20 @@ impl ApfsExecutionHost for FakeHost {
         Ok(())
     }
 
-    fn heal_mount(&self, _: &LifecycleWorkspace, _: &Path) -> Result<(), ApfsStorageError> {
+    fn heal_mount(&self, workspace: &LifecycleWorkspace, _: &Path) -> Result<(), ApfsStorageError> {
+        if self.heal_remounts_once.swap(false, Ordering::SeqCst) {
+            self.record("heal-remount");
+            let mut state = self.state.lock().expect("fake state");
+            state.next_mount_id += 1;
+            let mount_id = state.next_mount_id;
+            state.mounted.insert(
+                (workspace.repo().clone(), workspace.name().clone()),
+                KernelMountFact {
+                    mount_id,
+                    volume_key: volume_key(workspace.repo(), workspace.name()),
+                },
+            );
+        }
         Ok(())
     }
 
@@ -572,11 +591,11 @@ impl ApfsExecutionHost for FakeHost {
         self.record("mount-settled");
         let state = self.state.lock().expect("fake state");
         let key = (workspace.repo().clone(), workspace.name().clone());
-        // A revision the record has moved past is not settled: the caller settles under the lock.
+        // The mount is proven by incarnation: a revision the record advanced is the same volume.
         Ok(state
             .published
             .get(&key)
-            .is_some_and(|fact| &fact.workspace == workspace)
+            .is_some_and(|fact| fact.workspace.incarnation() == workspace.incarnation())
             && state.mounted.contains_key(&key))
     }
 
@@ -1978,6 +1997,32 @@ async fn the_revision_advances_before_the_attach() {
         .position(|event| event == "attach-mounted+checked")
         .expect("the image attached");
     assert!(advanced < attached, "advanced after the attach: {events:?}");
+}
+
+/// A heal that mounts a detached workspace, as a dataset whose mount was lost is mounted again,
+/// is its attach: the revision advances once, before it, and the settle attaches nothing more.
+#[tokio::test]
+async fn a_heal_that_mounts_a_detached_workspace_advances_it() {
+    let host = FakeHost::default();
+    let substrate = substrate(host.clone(), CountingLane::default());
+    let detached = workspace("raven", 5);
+    host.seed(&detached);
+    host.remount_on_next_heal();
+    host.clear_events();
+
+    substrate
+        .ensure_mounted(&detached, MountIntent { browse: false })
+        .await
+        .expect("the heal mounts it");
+
+    assert_eq!(host.published(&detached), Some(advanced(&detached)));
+    assert!(
+        !host
+            .events()
+            .iter()
+            .any(|event| event.starts_with("attach-")),
+        "the heal mounted it, so nothing is attached on top"
+    );
 }
 //#endregion smoo/cowshed!n/every-attach-advances
 

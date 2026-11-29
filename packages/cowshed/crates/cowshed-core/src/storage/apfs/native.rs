@@ -3258,7 +3258,7 @@ where
         image: &Path,
     ) -> Result<(), ApfsStorageError> {
         let published = super::published_now(self, workspace)?;
-        super::advance_revision(self, image, &published)
+        super::advance_revision(self, image, &published).map(|_| ())
     }
     fn hand_back_attachment(
         &self,
@@ -4121,9 +4121,12 @@ where
                 workspace.name(),
                 workspace.incarnation(),
             )
+            // The mount is proven by incarnation, the volume's identity: a grant revision the
+            // record advanced since the caller read it is the same settled volume (07_api.md), and
+            // which revision a supervisor serves is its own reread.
             || !matches!(
                 self.workspace_snapshot(workspace.repo(), workspace.name())?,
-                Some((derived, _)) if derived.workspace == *workspace
+                Some((derived, _)) if derived.workspace.incarnation() == workspace.incarnation()
                     && matches!(derived.mount_state, MountState::Mounted { .. })
             )
         {

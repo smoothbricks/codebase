@@ -7830,23 +7830,39 @@ self.finish_retire_intent(&workspace).await?;
         };
         let rewrite_root = project_root.to_owned();
         let repo_id = self.descriptor.repo_id.clone();
-        crate::storage::lifecycle::dispatch_blocking(move || {
-            // Identity moves with the project root because both are the same kind of fact: this
-            // workspace's own record of the project it belongs to. A mounted workspace has both
-            // copies in reach, the in-image marker and the store-side sidecar; a detached one has
-            // only the sidecar, and its marker keeps naming an identity the binding records as
-            // former until it is next attached and lands here with the marker in reach.
-            if mounted {
-                record.rewrite_project_root(&rewrite_root)?;
-                record.rewrite_repo_id(&repo_id).map(|_| ())
-            } else {
-                record.rewrite_detached_project_root(&rewrite_root)?;
-                record.rewrite_detached_repo_id(&repo_id).map(|_| ())
-            }
-        })
-        .await
-        .map_err(|error| CowshedError::internal(format!("checkout record task failed: {error}")))?
-        .map_err(native_integrity_error)?;
+        let lock_path = self
+            .layout
+            .canonical_image(name)
+            .map_err(native_integrity_error)?
+            .lock()
+            .to_owned();
+        // The sidecar is also the grants record an attach advances under this lock: rewriting it
+        // from a read outside the lock could put back the revision before an attach.
+        self.substrate
+            .dispatch_with_image_lock(
+                lock_path,
+                crate::api::held_lock::LockHolding::of(
+                    crate::api::held_lock::LockOperation::Mount,
+                    name,
+                ),
+                move || {
+                    // Identity moves with the project root because both are the same kind of fact: this
+                    // workspace's own record of the project it belongs to. A mounted workspace has both
+                    // copies in reach, the in-image marker and the store-side sidecar; a detached one has
+                    // only the sidecar, and its marker keeps naming an identity the binding records as
+                    // former until it is next attached and lands here with the marker in reach.
+                    if mounted {
+                        record.rewrite_project_root(&rewrite_root)?;
+                        record.rewrite_repo_id(&repo_id).map(|_| ())
+                    } else {
+                        record.rewrite_detached_project_root(&rewrite_root)?;
+                        record.rewrite_detached_repo_id(&repo_id).map(|_| ())
+                    }
+                },
+            )
+            .await
+            .map_err(native_storage_error)?
+            .map_err(native_integrity_error)?;
         if !mounted {
             return Ok(());
         }
@@ -7911,12 +7927,26 @@ self.finish_retire_intent(&workspace).await?;
         };
         let converge_record = record.clone();
         let converge_checkout = checkout.clone();
-        let changed = crate::storage::lifecycle::dispatch_blocking(move || {
-            converge_record.rewrite_project_root(&converge_checkout)
-        })
-        .await
-        .map_err(|error| CowshedError::internal(format!("checkout record task failed: {error}")))?
-        .map_err(native_integrity_error)?;
+        let lock_path = self
+            .layout
+            .canonical_image(&main_name())
+            .map_err(native_integrity_error)?
+            .lock()
+            .to_owned();
+        // The record shares its sidecar with the grants an attach advances under this lock.
+        let changed = self
+            .substrate
+            .dispatch_with_image_lock(
+                lock_path,
+                crate::api::held_lock::LockHolding::of(
+                    crate::api::held_lock::LockOperation::Mount,
+                    &main_name(),
+                ),
+                move || converge_record.rewrite_project_root(&converge_checkout),
+            )
+            .await
+            .map_err(native_storage_error)?
+            .map_err(native_integrity_error)?;
         if !changed {
             return Ok(());
         }
@@ -10585,6 +10615,9 @@ self.finish_retire_intent(&workspace).await?;
 
         let name = current.derived.workspace.name().clone();
         let name = &name;
+        // The incarnation this ensure serves: every later read of the workspace by name must
+        // still be it, or the name now belongs to a workspace this ensure was not asked for.
+        let incarnation = current.derived.workspace.incarnation().clone();
         self.reload_lifecycle_intents().await?;
         for (_, record) in self.lifecycle_intents.records() {
             if record.completion.is_none()
@@ -10606,7 +10639,6 @@ self.finish_retire_intent(&workspace).await?;
             self.require_main_mounted_for_git_worktree(name).await?;
             current = self.current(name).await?;
         }
-        let incarnation = current.derived.workspace.incarnation().clone();
         // A supervisor's own start serves a settled mount without the workspace's image lock and
         // waits for that lock only to settle one (11_shell.md, "Supervisor"); every other caller
         // settles the mount under the workspace's lock.
@@ -10633,10 +10665,7 @@ self.finish_retire_intent(&workspace).await?;
         // is not the workspace this ensure mounted.
         current = self.current(name).await?;
         if *current.derived.workspace.incarnation() != incarnation {
-            return Err(CowshedError::conflict(
-                format!("workspace {name} was replaced while its mount settled"),
-                format!("run the command again to serve {name} as it is now"),
-            ));
+            return Err(replaced_while_settling(name));
         }
         self.migrate_owned_links_for(&current, &mount).await?;
         // The effective revision covers the project's standing grants too, so a project grant
@@ -16625,7 +16654,11 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         // `cowshed detach`"): its supervisor is for the verbs that run work there, and one of
         // another build still draining its jobs refuses those, never an attach or a `path`.
         if matches!(settled, crate::storage::apfs::MountSettled::Attached(_)) {
-            self.ensure_supervisor(&workspace).await?;
+            let settled = self.current(&workspace).await?;
+            if settled.derived.workspace.incarnation() != current.derived.workspace.incarnation() {
+                return Err(replaced_while_settling(&workspace));
+            }
+            self.ensure_supervisor_for(settled).await?;
         }
         // `observed` is where the caller actually stands, which is the only evidence that a
         // hand-moved checkout produces. Repairing against `descriptor.git_root` instead would
@@ -16640,6 +16673,9 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         // operator to, so the whole record is repaired here rather than the remote alone — a hint
         // that names a command which cannot fix the condition it names is worse than no hint.
         let attached = self.current(&workspace).await?;
+        if attached.derived.workspace.incarnation() != current.derived.workspace.incarnation() {
+            return Err(replaced_while_settling(&workspace));
+        }
         let main_mount = self.workspace_mount_path(&main_name())?;
         let project_root = self.descriptor.git_root.clone();
         self.repair_one_workspace_record(&attached, &workspace, &main_mount, &project_root)
@@ -26468,6 +26504,14 @@ fn is_git_worktree(metadata: &crate::metadata::DetachedWorkspaceMetadata) -> boo
     metadata.info_snapshot.git_worktree
 }
 
+/// A workspace's name came to belong to another incarnation between a settle of its mount and a
+/// later read of it: what follows was asked of the workspace that settled, not of its successor.
+fn replaced_while_settling(workspace: &WorkspaceName) -> CowshedError {
+    CowshedError::conflict(
+        format!("workspace {workspace} was replaced while its mount settled"),
+        format!("run the command again to act on {workspace} as it is now"),
+    )
+}
 fn another_process_is_running(workspace: &WorkspaceName) -> CowshedError {
     CowshedError::conflict(
         format!("another cowshed process is running a lifecycle operation on {workspace}"),

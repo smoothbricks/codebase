@@ -2037,7 +2037,6 @@ where
                     }
                     ExistingLocks::Absent(lock) => Err(ApfsStorageError::WorkspaceGone(lock)),
                     ExistingLocks::Busy => {
-                        let workspace = published_now(host.as_ref(), &workspace)?;
                         let mount_point = mount_point(&config, &workspace)?;
                         if !host.mount_settled(&workspace, &mount_point)? {
                             return Ok(None);
@@ -2078,9 +2077,6 @@ where
                     ExistingLocks::Busy => None,
                     ExistingLocks::Absent(_) => return Ok(Remount::Standing),
                 };
-                // The identity read before this pass may be a revision behind the record: the
-                // probe and the settle read the one published now.
-                let workspace = published_now(host.as_ref(), &workspace)?;
                 let Some(device) = host.lost_mount(&workspace, &mount_point)? else {
                     return Ok(Remount::Standing);
                 };
@@ -3494,20 +3490,40 @@ fn settle_mount<H: ApfsExecutionHost>(
     requested: &LifecycleWorkspace,
     intent: MountIntent,
 ) -> Result<MountSettled, ApfsStorageError> {
-    let workspace = &published_now(host, requested)?;
-    let mount_point = mount_point(config, workspace)?;
+    let mut workspace = published_now(host, requested)?;
+    let mount_point = mount_point(config, &workspace)?;
+    let canonical = canonical_image_path(config, &workspace)?;
+    // Whatever mounts a detached workspace here is its attach, and the revision advances before
+    // it: the heal of a dataset whose mount was lost, or the attach below. A process that dies in
+    // between leaves an advance nothing attached for, which costs a session reinstall, where the
+    // reverse order would leave a mount whose attach no revision recorded, fenced by its
+    // session's tombstone.
+    let attaching = matches!(
+        host.workspace_mount_state(&workspace)?,
+        MountState::Detached
+    );
+    if attaching {
+        workspace = advance_revision(host, &canonical, &workspace)?;
+    }
+    let workspace = &workspace;
     host.heal_mount(workspace, &mount_point)?;
     let state = host.workspace_mount_state(workspace)?;
     if matches!(state, MountState::Mounted { .. }) {
         host.validate_marker(&mount_point, &MarkerExpectation::owned(config, workspace))?;
         host.ensure_linked_build_volume(workspace, &mount_point)?;
-        return Ok(MountSettled::Standing(mount_point));
+        return Ok(if attaching {
+            MountSettled::Attached(mount_point)
+        } else {
+            MountSettled::Standing(mount_point)
+        });
     }
-    let canonical = canonical_image_path(config, workspace)?;
-    // The revision advances before the attach: a process that dies between them leaves an advance
-    // nothing attached for, which costs a session reinstall, where the reverse order would leave
-    // a mount whose attach no revision recorded, fenced by its session's tombstone.
-    advance_revision(host, &canonical, workspace)?;
+    // The heal released a mount the kernel no longer honoured: mounting it again is an attach.
+    let advanced = if attaching {
+        None
+    } else {
+        Some(advance_revision(host, &canonical, workspace)?)
+    };
+    let workspace = advanced.as_ref().unwrap_or(workspace);
     let attachment = host.attach_mounted(
         &canonical,
         &mount_point,
@@ -3537,12 +3553,12 @@ fn published_now<H: ApfsExecutionHost>(
 }
 
 /// Advance `workspace`'s grant revision by one in its record at `canonical`, its grants kept as
-/// they stand: the attach that just mounted it under the held image lock is what advances it.
+/// they stand, under the held image lock, and answer the workspace as its record now publishes it.
 fn advance_revision<H: ApfsExecutionHost>(
     host: &H,
     canonical: &Path,
     workspace: &LifecycleWorkspace,
-) -> Result<(), ApfsStorageError> {
+) -> Result<LifecycleWorkspace, ApfsStorageError> {
     let revision = workspace
         .revision()
         .get()
@@ -3556,7 +3572,8 @@ fn advance_revision<H: ApfsExecutionHost>(
         MetadataPolicy::Preserve,
         None,
         Some(canonical),
-    )
+    )?;
+    published_now(host, workspace)
 }
 
 fn detach_after_failure<H: ApfsExecutionHost, T>(

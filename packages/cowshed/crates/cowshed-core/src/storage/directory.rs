@@ -2021,9 +2021,12 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
                 workspace.name(),
                 workspace.incarnation(),
             )
+            // The mount is proven by incarnation, the volume's identity: a grant revision the
+            // record advanced since the caller read it is the same settled volume (07_api.md), and
+            // which revision a supervisor serves is its own reread.
             || !matches!(
                 self.workspace_snapshot(workspace.repo(), workspace.name())?,
-                Some((derived, _)) if derived.workspace == *workspace
+                Some((derived, _)) if derived.workspace.incarnation() == workspace.incarnation()
                     && matches!(derived.mount_state, MountState::Mounted { .. })
             )
         {
