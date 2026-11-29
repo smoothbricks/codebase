@@ -3596,6 +3596,77 @@ if ({writable}) {{
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// The app-HTTP transport plane is one POSIX shm object, created under a random `/ctm-` name
+    /// and unlinked at once, and shared only as the descriptor its processes inherit
+    /// (04_sandbox.md, "Baseline (closed) profile"). Every role creates and unlinks one, maps it,
+    /// and hands it to a child that maps the inherited descriptor; none reopens a `/ctm-` object
+    /// by name, and a lookalike prefix stays refused.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "host-controller authority: nx run cowshed:host-controller-test outside every cow sandbox"]
+    fn host_controller_seatbelt_creates_and_unlinks_only_transport_plane_shm() {
+        // A name holds at most 31 bytes (PSHMNAMLEN), so both names are 5 + 26.
+        const PROBE: &str = r#"
+import mmap, os, subprocess, sys, _posixshmem
+flags = os.O_CREAT | os.O_EXCL | os.O_RDWR
+own = "/ctm-" + os.urandom(13).hex()
+fd = _posixshmem.shm_open(own, flags, 0o600)
+try:
+    _posixshmem.shm_open(own, os.O_RDWR, 0)
+    reopened = "reopened"
+except PermissionError:
+    reopened = "not-reopened"
+_posixshmem.shm_unlink(own)
+os.ftruncate(fd, 16384)
+with mmap.mmap(fd, 16384) as view:
+    view[:4] = b"ctm!"
+child = subprocess.run(
+    [sys.executable, "-c", "import mmap, sys; print(mmap.mmap(int(sys.argv[1]), 16384)[:4].decode())", str(fd)],
+    pass_fds=[fd], capture_output=True, text=True)
+lookalike = "/ctmx" + os.urandom(13).hex()
+try:
+    _posixshmem.shm_open(lookalike, flags, 0o600)
+    _posixshmem.shm_unlink(lookalike)
+    other = "lookalike-created"
+except PermissionError:
+    other = "lookalike-refused"
+print(reopened, child.stdout.strip() or child.stderr.strip(), other)
+"#;
+        let (root, config, _) = host_child_profile("posix-shm");
+        // The interpreter itself, not the `/usr/bin/python3` shim.
+        let found = std::process::Command::new("/usr/bin/xcrun")
+            .args(["--find", "python3"])
+            .output_bounded()
+            .unwrap();
+        assert!(found.status.success(), "{found:?}");
+        let python = String::from_utf8(found.stdout).unwrap().trim().to_owned();
+        let shared: Vec<_> = [
+            SandboxProfileRole::TrustedSupervisor,
+            SandboxProfileRole::ExecutedChild,
+            SandboxProfileRole::GitDiscovery,
+        ]
+        .into_iter()
+        .map(|role| {
+            let profile = seatbelt_profile(&config, role).unwrap().into_text();
+            let run = std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &profile, "--", &python, "-c", PROBE])
+                .current_dir(&config.workspace_mount)
+                .output_bounded()
+                .unwrap();
+            (role, run)
+        })
+        .collect();
+        fs::remove_dir_all(&root).unwrap();
+        for (role, run) in shared {
+            assert!(
+                run.status.success() && run.stdout == b"not-reopened ctm! lookalike-refused\n",
+                "{role:?}: {} {}",
+                String::from_utf8_lossy(&run.stdout),
+                String::from_utf8_lossy(&run.stderr)
+            );
+        }
+    }
+
     /// A job inspects its own processes with `ps`, their start environment included. macOS
     /// refuses a sandboxed exec of a set-user-ID program whatever the profile allows, and
     /// `/bin/ps` is one, so every role runs that one program outside the sandbox; `top`, also

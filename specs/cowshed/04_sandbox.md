@@ -60,6 +60,12 @@ writes — but cannot add a permission absent from the enclosing execution profi
 ;; OS library identity lookup and filesystem notification, not directory-record authority.
 (allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo"))
 (allow mach-lookup (global-name "com.apple.FSEvents"))
+;; POSIX shm scoped to the app-HTTP transport plane's prefix: the object is created and unlinked
+;; at once under a 130-bit random name, so the grant names no persistent object and no other
+;; prefix. Only create and unlink are granted, so no job reopens another's object by name (the
+;; read and write operations decide an open of an existing name); the processes that share it map
+;; the descriptor they inherit, which needs no grant (measured).
+(allow ipc-posix-shm-write-create ipc-posix-shm-write-unlink (ipc-posix-name-prefix "/ctm-"))
 ;; com.apple.bsd.dirhelper stays denied, so confstr(3)'s DARWIN_USER_TEMP_DIR answers EIO:
 ;; answered, it names the host user's /var/folders, which macOS mktemp prefers over TMPDIR
 ;; and no job may write.

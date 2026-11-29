@@ -228,6 +228,14 @@ pub(super) fn render(
         &mut profile,
         "(allow mach-lookup (global-name \"com.apple.system.opendirectoryd.libinfo\"))",
     );
+    // POSIX shm scoped to the app-HTTP transport plane's prefix: the object is created and
+    // unlinked at once under a 130-bit random name, so the grant names no persistent object and
+    // no other prefix. Only create and unlink are granted, so no job reopens another's object by
+    // name; the processes that share it map the descriptor they inherit, which needs no grant.
+    push_line(
+        &mut profile,
+        "(allow ipc-posix-shm-write-create ipc-posix-shm-write-unlink (ipc-posix-name-prefix \"/ctm-\"))",
+    );
     // The per-user directory helper (`com.apple.bsd.dirhelper`) stays denied, so `confstr(3)`'s
     // `DARWIN_USER_TEMP_DIR` and `DARWIN_USER_CACHE_DIR` answer EIO and tools fall back to
     // `TMPDIR` or `/tmp`. Answered, they name the host user's own `/var/folders` directories,
