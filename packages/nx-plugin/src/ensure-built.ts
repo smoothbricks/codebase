@@ -471,6 +471,7 @@ export async function ensureBuiltWithInputs(
   options: EnsureBuiltOptions,
   additionalTarget: string | undefined,
   accept: (inputs: PreparedTargetInputs) => boolean,
+  signal?: AbortSignal,
 ): Promise<{ readonly disposition: 'deferred' } | EnsureBuiltResult> {
   return withWorkspaceBinding(options, async (workspaceRoot, selector) => {
     const prepared = await prepareWorkspaceProbe(workspaceRoot, selector, 'build');
@@ -502,7 +503,7 @@ export async function ensureBuiltWithInputs(
       return movedNodes(relevant);
     };
     if (!accept({ files: inputBasis.files, plans, movedInput })) return { disposition: 'deferred' };
-    return ensurePreparedTarget(workspaceRoot, selector, prepared);
+    return ensurePreparedTarget(workspaceRoot, selector, prepared, signal);
   });
 }
 /** Read current producer evidence without running tasks or writing producer outputs. */
@@ -921,14 +922,22 @@ async function ensureBuiltInWorkspace(workspaceRoot: string, selector: TargetSel
   return ensurePreparedTarget(workspaceRoot, selector, prepared);
 }
 
-function ensurePreparedTarget(workspaceRoot: string, selector: TargetSelector, prepared: ReadyWorkspaceProbe) {
-  return withTaskHooks(workspaceRoot, selector, prepared, buildPreparedTarget);
+function ensurePreparedTarget(
+  workspaceRoot: string,
+  selector: TargetSelector,
+  prepared: ReadyWorkspaceProbe,
+  signal?: AbortSignal,
+) {
+  return withTaskHooks(workspaceRoot, selector, prepared, (root, target, probe) =>
+    buildPreparedTarget(root, target, probe, signal),
+  );
 }
 
 async function buildPreparedTarget(
   workspaceRoot: string,
   selector: TargetSelector,
   prepared: ReadyWorkspaceProbe,
+  signal?: AbortSignal,
 ): Promise<EnsureBuiltResult> {
   const { nxJson, nxArgs, projectGraph, taskGraph, tasks, requireNx } = prepared;
   performance.mark('ensureBuilt:probe:start');
@@ -939,7 +948,7 @@ async function buildPreparedTarget(
       (): MissReason => noDaemonProbe(selector).reason,
     ));
   performance.measure('ensureBuilt:probe', 'ensureBuilt:probe:start');
-  return reason === null ? HIT : runViaCli(workspaceRoot, selector, reason);
+  return reason === null ? HIT : runViaCli(workspaceRoot, selector, reason, signal);
 }
 
 /**
@@ -1806,7 +1815,9 @@ async function runViaCli(
   workspaceRoot: string,
   selector: TargetSelector,
   reason: MissReason,
+  abort?: AbortSignal,
 ): Promise<EnsureBuiltResult> {
+  abort?.throwIfAborted();
   const nxCli = join(workspaceRoot, 'node_modules', '.bin', 'nx');
   if (!existsSync(nxCli)) {
     throw new Error(`ensureBuilt: ${describeMiss(reason)}, and ${nxCli} does not exist`);
@@ -1815,14 +1826,31 @@ async function runViaCli(
     cwd: workspaceRoot,
     stdio: ['inherit', 2, 'inherit'],
   });
-  // `Promise.withResolvers` would read better but needs lib es2024; this
-  // package inherits lib es2022 from tsconfig.base.json.
-  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: the nx build of the selector this run needs, with stdio inherited, lasts as long as its work; the operator's interrupt or the enclosing runner's bound ends a hung one
-  const exit = await new Promise<ChildExit>((settle, reject) => {
+  // Attach exit/error before registering cancellation. Nx's native tree owner
+  // reaches its detached task sessions; Node's spawn signal only kills the root.
+  // eslint-disable-next-line deadline/no-unbounded-wait -- The runner is bounded by its owning client, including on abort.
+  const exited = new Promise<ChildExit>((settle, reject) => {
     child.once('error', reject);
     child.once('exit', (code, signal) => settle({ code, signal }));
   });
-  return cliExitOutcome(reason, exit, nxSignalToCode);
+  let retiring: Promise<void> | undefined;
+  const cancel = () => {
+    // `ChildProcess` has not emitted its terminal, so this is its owned root.
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+    const { killProcessTreeGraceful } = createWorkspaceNxRequire(workspaceRoot)('nx/src/native');
+    retiring = killProcessTreeGraceful(child.pid, 'SIGTERM');
+    // The rejection is owned below, even if Nx has not exited when it lands.
+    void retiring.catch(() => undefined);
+  };
+  abort?.addEventListener('abort', cancel, { once: true });
+  if (abort?.aborted) cancel();
+  try {
+    const exit = await exited;
+    await retiring;
+    return cliExitOutcome(reason, exit, nxSignalToCode);
+  } finally {
+    abort?.removeEventListener('abort', cancel);
+  }
 }
 
 function nxSignalToCode(signal: NodeJS.Signals | null): number {
