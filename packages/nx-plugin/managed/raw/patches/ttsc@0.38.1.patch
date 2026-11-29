@@ -1856,6 +1856,158 @@ index 0000000..6d0e66a
 +  }
 +  return nil
 +}
+diff --git a/lib/TtscCompiler.d.ts b/lib/TtscCompiler.d.ts
+index 841eef0..abd3eef 100644
+--- a/lib/TtscCompiler.d.ts
++++ b/lib/TtscCompiler.d.ts
+@@ -17,6 +17,8 @@ import type { ITtscCompilerTransformation } from "./structures/ITtscCompilerTran
+  *
+  * - {@link TtscCompiler.prepare}: build configured Go source plugins into the
+  *   cache before a later compile.
++ * - {@link TtscCompiler.downloadPluginModules}: download the Go modules those
++ *   builds need, without building, for a later offline build.
+  * - {@link TtscCompiler.clean}: remove the cache owned by this compiler context.
+  * - {@link TtscCompiler.compile}: compile the configured project and return a
+  *   structured result instead of terminal text.
+@@ -25,10 +27,11 @@ import type { ITtscCompilerTransformation } from "./structures/ITtscCompilerTran
+  * - {@link TtscCompiler.transformAsync}: the same transform on a worker thread,
+  *   for hosts that keep serving other work meanwhile.
+  *
+- * Compile/transform failures use their structured envelopes; preparation and
+- * cleanup instead return their path lists or throw. Worker execution moves
+- * blocking transform work off-thread, while caller-side context setup, transfer
+- * and result adaptation still consume calling-thread work.
++ * Compile/transform failures use their structured envelopes; preparation,
++ * module download and cleanup instead return their result (if any) or throw.
++ * Worker execution moves blocking transform work off-thread, while caller-side
++ * context setup, transfer and result adaptation still consume calling-thread
++ * work.
+  *
+  * @evidence contracts/common.md#principled-implementation A constructor-owned project context fixes selectors and JSON plugin payloads while methods preserve compiler success/failure/exception distinctions; real source/native owners supply compilation rather than the class inferring validity from partial output.
+  * @evidence contracts/common.md#clear-and-simple-design The public methods represent preparation, cleanup and compilation lifecycles; private helpers own context views, path bases and result adaptation, keeping selection policy stable across calls.
+@@ -76,6 +79,36 @@ export declare class TtscCompiler {
+      * @evidence contracts/performance.md#bound-retention-and-release-resources A fresh operation context transfers to loading/building and its result paths transfer to the caller; cache artifacts remain with the cache owner until clean, with no new persistent preparation registry.
+      */
+     prepare(): string[];
++    /**
++     * Download the Go modules every configured source plugin's build needs,
++     * without building any plugin.
++     *
++     * Each source plugin {@link prepare} would build is loaded, keyed and given
++     * the same generated Go workspace, and Go's own `go mod download` then
++     * fetches and verifies (against the workspace's `go.sum` files) every module
++     * that workspace's build list needs into the module cache the environment
++     * selects (`GOMODCACHE`). Nothing is compiled: no plugin binary, build lock,
++     * package artifact or Go build cache entry is written. A later {@link prepare}
++     * or compile in the same environment with module downloads disabled
++     * (`GOPROXY=off`) builds each plugin from that module cache.
++     *
++     * Like `prepare()`, this is not a project check.
++     *
++     * @evidence contracts/common.md#principled-implementation The actual loader selects the same source plugins and keyed workspaces prepare would build; Go resolves and verifies the modules, and the method claims nothing about binaries.
++     * @evidence contracts/common.md#clear-and-simple-design prepare and this method share one private load (loadSourcePlugins); only the loader's final Go command differs.
++     * @evidence contracts/common.md#prohibited-implementation-shortcuts No module list or version is restated outside Go; loader and Go failures propagate unchanged.
++     * @evidence contracts/common.md#meaningful-documentation Native paragraphs state what is downloaded, where, what stays untouched and how a later offline build uses it.
++     * @evidence contracts/portability.md#os-neutral-implementation Native cwd/config/cache bases are forwarded explicitly to the loader, as prepare forwards them.
++     * @evidence contracts/performance.md#efficient-algorithms One load, one key reading, one workspace preparation and one go mod download per source plugin; no go build.
++     * @evidenceExclude contracts/performance.md#reuse-equivalent-work Go's module cache owns reuse of the modules it already holds.
++     * @evidence contracts/performance.md#bound-retention-and-release-resources Each prepared workspace is released by its loader step; the method retains nothing.
++     */
++    downloadPluginModules(): void;
++    /**
++     * The project's source plugins, built, or with `goModulesOnly` only their Go
++     * modules downloaded.
++     */
++    private loadSourcePlugins;
+     /**
+      * Remove compiled cache artifacts for this compiler instance.
+      *
+diff --git a/lib/TtscCompiler.js b/lib/TtscCompiler.js
+index ef10c77..8c9ccf8 100644
+--- a/lib/TtscCompiler.js
++++ b/lib/TtscCompiler.js
+@@ -38,6 +38,8 @@ const resolveSourceBuildCachePaths_1 = require("./plugin/internal/source/resolve
+  *
+  * - {@link TtscCompiler.prepare}: build configured Go source plugins into the
+  *   cache before a later compile.
++ * - {@link TtscCompiler.downloadPluginModules}: download the Go modules those
++ *   builds need, without building, for a later offline build.
+  * - {@link TtscCompiler.clean}: remove the cache owned by this compiler context.
+  * - {@link TtscCompiler.compile}: compile the configured project and return a
+  *   structured result instead of terminal text.
+@@ -46,10 +48,11 @@ const resolveSourceBuildCachePaths_1 = require("./plugin/internal/source/resolve
+  * - {@link TtscCompiler.transformAsync}: the same transform on a worker thread,
+  *   for hosts that keep serving other work meanwhile.
+  *
+- * Compile/transform failures use their structured envelopes; preparation and
+- * cleanup instead return their path lists or throw. Worker execution moves
+- * blocking transform work off-thread, while caller-side context setup, transfer
+- * and result adaptation still consume calling-thread work.
++ * Compile/transform failures use their structured envelopes; preparation,
++ * module download and cleanup instead return their result (if any) or throw.
++ * Worker execution moves blocking transform work off-thread, while caller-side
++ * context setup, transfer and result adaptation still consume calling-thread
++ * work.
+  *
+  * @evidence contracts/common.md#principled-implementation A constructor-owned project context fixes selectors and JSON plugin payloads while methods preserve compiler success/failure/exception distinctions; real source/native owners supply compilation rather than the class inferring validity from partial output.
+  * @evidence contracts/common.md#clear-and-simple-design The public methods represent preparation, cleanup and compilation lifecycles; private helpers own context views, path bases and result adaptation, keeping selection policy stable across calls.
+@@ -99,19 +102,53 @@ class TtscCompiler {
+      * @evidence contracts/performance.md#bound-retention-and-release-resources A fresh operation context transfers to loading/building and its result paths transfer to the caller; cache artifacts remain with the cache owner until clean, with no new persistent preparation registry.
+      */
+     prepare() {
++        return this.loadSourcePlugins(false).map((plugin) => plugin.binary);
++    }
++    /**
++     * Download the Go modules every configured source plugin's build needs,
++     * without building any plugin.
++     *
++     * Each source plugin {@link prepare} would build is loaded, keyed and given
++     * the same generated Go workspace, and Go's own `go mod download` then
++     * fetches and verifies (against the workspace's `go.sum` files) every module
++     * that workspace's build list needs into the module cache the environment
++     * selects (`GOMODCACHE`). Nothing is compiled: no plugin binary, build lock,
++     * package artifact or Go build cache entry is written. A later {@link prepare}
++     * or compile in the same environment with module downloads disabled
++     * (`GOPROXY=off`) builds each plugin from that module cache.
++     *
++     * Like `prepare()`, this is not a project check.
++     *
++     * @evidence contracts/common.md#principled-implementation The actual loader selects the same source plugins and keyed workspaces prepare would build; Go resolves and verifies the modules, and the method claims nothing about binaries.
++     * @evidence contracts/common.md#clear-and-simple-design prepare and this method share one private load (loadSourcePlugins); only the loader's final Go command differs.
++     * @evidence contracts/common.md#prohibited-implementation-shortcuts No module list or version is restated outside Go; loader and Go failures propagate unchanged.
++     * @evidence contracts/common.md#meaningful-documentation Native paragraphs state what is downloaded, where, what stays untouched and how a later offline build uses it.
++     * @evidence contracts/portability.md#os-neutral-implementation Native cwd/config/cache bases are forwarded explicitly to the loader, as prepare forwards them.
++     * @evidence contracts/performance.md#efficient-algorithms One load, one key reading, one workspace preparation and one go mod download per source plugin; no go build.
++     * @evidenceExclude contracts/performance.md#reuse-equivalent-work Go's module cache owns reuse of the modules it already holds.
++     * @evidence contracts/performance.md#bound-retention-and-release-resources Each prepared workspace is released by its loader step; the method retains nothing.
++     */
++    downloadPluginModules() {
++        this.loadSourcePlugins(true);
++    }
++    /**
++     * The project's source plugins, built, or with `goModulesOnly` only their Go
++     * modules downloaded.
++     */
++    loadSourcePlugins(goModulesOnly) {
+         const execution = this.resolveProjectExecution();
+         const context = this.compilerContext();
+-        const loaded = (0, loadProjectPlugins_1.loadProjectPlugins)({
++        return (0, loadProjectPlugins_1.loadProjectPlugins)({
+             binary: (0, resolveBinary_1.resolveBinary)({ env: this.resolveEffectiveEnv() }) ?? "",
+             cacheDir: this.resolvePluginCacheDir(),
+             cwd: execution.cwd,
+             entries: context.plugins,
+             env: this.resolveEffectiveEnv(),
++            ...(goModulesOnly ? { goModulesOnly: true } : {}),
+             pluginConfigDir: this.context.pluginConfigDir,
+             projectRoot: execution.projectRoot,
+             tsconfig: execution.tsconfig,
+-        });
+-        return loaded.nativePlugins.map((plugin) => plugin.binary);
++        }).nativePlugins;
+     }
+     /**
+      * Remove compiled cache artifacts for this compiler instance.
 diff --git a/lib/compiler/internal/build/BuildExecution.d.ts b/lib/compiler/internal/build/BuildExecution.d.ts
 index fbac5f7..c93c6d2 100644
 --- a/lib/compiler/internal/build/BuildExecution.d.ts
@@ -6418,10 +6570,19 @@ index e8a7a5e..f1ab8d4 100644
  //# sourceMappingURL=hashHostInputPaths.js.map
 \ No newline at end of file
 diff --git a/lib/plugin/internal/load/loadProjectPlugins.d.ts b/lib/plugin/internal/load/loadProjectPlugins.d.ts
-index f84832d..c647783 100644
+index f84832d..6f7d13b 100644
 --- a/lib/plugin/internal/load/loadProjectPlugins.d.ts
 +++ b/lib/plugin/internal/load/loadProjectPlugins.d.ts
-@@ -57,7 +57,7 @@ import { PluginContentIdentities } from "../source/PluginContentIdentities";
+@@ -46,6 +46,8 @@ import { PluginContentIdentities } from "../source/PluginContentIdentities";
+  *   native environment-name identity. Defaults to `process.env` for CLI
+  *   callers, so ambient behavior is unchanged.
+  * @param options.file - Path to the tsconfig/jsconfig file.
++ * @param options.goModulesOnly - Download each source plugin's Go modules
++ *   instead of building it; the load then returns no native plugin.
+  * @param options.pluginConfigDir - Caller-declared consumer directory for
+  *   plugin packages, factory contexts and config-file discovery.
+  * @param options.projectRoot - Override the source root, native working
+@@ -57,7 +59,7 @@ import { PluginContentIdentities } from "../source/PluginContentIdentities";
   * @evidence contracts/common.md#meaningful-documentation Native JSDoc explains result provenance, environment and path options; helper comments explain input races, conservative proof omission, fallback authority and cleanup. Member/tag spacing and separated concepts follow the documentation skill.
   * @evidence contracts/portability.md#os-neutral-implementation Native path/file-URL conversion, createRequire and hidden spawn with explicit argv/environment implement OS-neutral selection and process execution. Physical identities are preserved separately from lexical candidates; Bun-specific differences are capability decisions, not OS guesses.
   * @evidence contracts/performance.md#efficient-algorithms Input merging and conflicts use Sets/maps and sorted path populations, with path/key/value byte costs. Discovery can repeat config/manifest/candidate reads and full hashes; descriptor work includes runtime probes, full observation/JSON processing and possibly synchronous evaluation. Watch-only preliminary publication can temporarily digest/watch the full admitted module as well as its package before kind is known; callbacks delegate topology reconciliation. Load-local replacement readings serve preliminary and final publication. Package selection groups equivalent module contexts and batches entries through Go list without dependency compilation; per-load selected-tool manifest readers share overlay readings. Builds delegate source/environment hashing, copying, cold materialized ownership admission and Go execution; per-load digest maps share selected work. Composition can be quadratic in configured plugins/aliases, and native lookup/file/output bytes are not bounded by plugin count alone.
@@ -6430,8 +6591,21 @@ index f84832d..c647783 100644
   * @evidence contracts/performance.md#bound-retention-and-release-resources Finally restores injected environment locators, attempts evaluator directory removal and closes direct-evaluator diagnostic descriptors. Close/removal can fail; synchronous completion concerns the selected evaluator and does not certify arbitrary descendants are gone. Generation maps/results scale with observed data, and disk diagnostics/result/observation files have no independent byte ceiling here. Default disk pruning has its own interval/protection/failure policy; explicit roots remain caller-owned.
   */
  export declare function loadProjectPlugins(options: {
+@@ -73,6 +75,12 @@ export declare function loadProjectPlugins(options: {
+     env?: NodeJS.ProcessEnv;
+     /** Explicit project config, resolved from cwd. */
+     file?: string;
++    /**
++     * Download each source plugin's Go modules through the same keyed workspace
++     * instead of building it (`buildSourcePlugin.downloadModules`); the load then
++     * returns no native plugin.
++     */
++    goModulesOnly?: true;
+     /**
+      * Record store the caller already opened for this invocation, so its later
+      * native spawns share it; the loader opens its own when omitted.
 diff --git a/lib/plugin/internal/load/loadProjectPlugins.js b/lib/plugin/internal/load/loadProjectPlugins.js
-index 65cb942..de37c71 100644
+index 65cb942..9bf8ed7 100644
 --- a/lib/plugin/internal/load/loadProjectPlugins.js
 +++ b/lib/plugin/internal/load/loadProjectPlugins.js
 @@ -35,6 +35,7 @@ const pluginSourceState_1 = require("../source/pluginSourceState");
@@ -6450,7 +6624,16 @@ index 65cb942..de37c71 100644
  const realpathHostInputPaths_1 = require("./realpathHostInputPaths");
  const rejectJsTransformFunctions_1 = require("./rejectJsTransformFunctions");
  const requirePluginSource_1 = require("./requirePluginSource");
-@@ -108,7 +108,7 @@ const visitImportMappedCandidates_1 = require("./visitImportMappedCandidates");
+@@ -97,6 +97,8 @@ const visitImportMappedCandidates_1 = require("./visitImportMappedCandidates");
+  *   native environment-name identity. Defaults to `process.env` for CLI
+  *   callers, so ambient behavior is unchanged.
+  * @param options.file - Path to the tsconfig/jsconfig file.
++ * @param options.goModulesOnly - Download each source plugin's Go modules
++ *   instead of building it; the load then returns no native plugin.
+  * @param options.pluginConfigDir - Caller-declared consumer directory for
+  *   plugin packages, factory contexts and config-file discovery.
+  * @param options.projectRoot - Override the source root, native working
+@@ -108,7 +110,7 @@ const visitImportMappedCandidates_1 = require("./visitImportMappedCandidates");
   * @evidence contracts/common.md#meaningful-documentation Native JSDoc explains result provenance, environment and path options; helper comments explain input races, conservative proof omission, fallback authority and cleanup. Member/tag spacing and separated concepts follow the documentation skill.
   * @evidence contracts/portability.md#os-neutral-implementation Native path/file-URL conversion, createRequire and hidden spawn with explicit argv/environment implement OS-neutral selection and process execution. Physical identities are preserved separately from lexical candidates; Bun-specific differences are capability decisions, not OS guesses.
   * @evidence contracts/performance.md#efficient-algorithms Input merging and conflicts use Sets/maps and sorted path populations, with path/key/value byte costs. Discovery can repeat config/manifest/candidate reads and full hashes; descriptor work includes runtime probes, full observation/JSON processing and possibly synchronous evaluation. Watch-only preliminary publication can temporarily digest/watch the full admitted module as well as its package before kind is known; callbacks delegate topology reconciliation. Load-local replacement readings serve preliminary and final publication. Package selection groups equivalent module contexts and batches entries through Go list without dependency compilation; per-load selected-tool manifest readers share overlay readings. Builds delegate source/environment hashing, copying, cold materialized ownership admission and Go execution; per-load digest maps share selected work. Composition can be quadratic in configured plugins/aliases, and native lookup/file/output bytes are not bounded by plugin count alone.
@@ -6459,7 +6642,7 @@ index 65cb942..de37c71 100644
   * @evidence contracts/performance.md#bound-retention-and-release-resources Finally restores injected environment locators, attempts evaluator directory removal and closes direct-evaluator diagnostic descriptors. Close/removal can fail; synchronous completion concerns the selected evaluator and does not certify arbitrary descendants are gone. Generation maps/results scale with observed data, and disk diagnostics/result/observation files have no independent byte ceiling here. Default disk pruning has its own interval/protection/failure policy; explicit roots remain caller-owned.
   */
  function loadProjectPlugins(options) {
-@@ -160,11 +160,12 @@ function loadProjectPlugins(options) {
+@@ -160,11 +162,12 @@ function loadProjectPlugins(options) {
          const projectHostInputRealpaths = projectSnapshot.hostInputRealpaths;
          const entries = options.entries === false
              ? []
@@ -6474,7 +6657,7 @@ index 65cb942..de37c71 100644
                  descriptorReadsDeclared: true,
                  discoveryInputsComplete: project.configInputsComplete === true,
                  nativePlugins: [],
-@@ -214,8 +215,9 @@ function loadProjectPlugins(options) {
+@@ -214,8 +217,9 @@ function loadProjectPlugins(options) {
              // Capture every candidate before resolution chooses the descriptor entry.
              // A post-resolution snapshot could bless a higher-priority file created
              // after the resolver had already selected the old entry.
@@ -6486,7 +6669,7 @@ index 65cb942..de37c71 100644
              const request = PluginPackageResolution_1.PluginPackageResolution.resolvePluginRequest(specifier, entry.baseDir);
              // Keep the candidates of the search roots up to the one the entry
              // resolved in: the lookup never read the roots after it
-@@ -232,8 +234,8 @@ function loadProjectPlugins(options) {
+@@ -232,8 +236,8 @@ function loadProjectPlugins(options) {
                  // native cwd, cache ownership and returned relative Go sources.
                  projectRoot: ProjectPluginEntries_1.ProjectPluginEntries.resolvePluginBaseDir(project, options.pluginConfigDir),
              }, request, effectiveEnv, descriptorCache);
@@ -6497,7 +6680,7 @@ index 65cb942..de37c71 100644
              const hostInputHashes = mergeObservedHostInputHashes(entryCandidateHashes, loadedHostInputHashes);
              const hostInputRealpaths = mergeObservedHostInputRealpaths(entryCandidateRealpaths, loadedHostInputRealpaths);
              for (const input of loaded.hostInputs) {
-@@ -276,8 +278,9 @@ function loadProjectPlugins(options) {
+@@ -276,8 +280,9 @@ function loadProjectPlugins(options) {
          // selection already read keys on that reading instead of probing Go again.
          const environmentWitnesses = new Map();
          // The overlay modules every selection and build of this load uses, found
@@ -6509,7 +6692,7 @@ index 65cb942..de37c71 100644
          const readings = {
              sources: sourceDigests,
              environments: environmentDigests,
-@@ -311,6 +314,7 @@ function loadProjectPlugins(options) {
+@@ -311,6 +316,7 @@ function loadProjectPlugins(options) {
                  candidate.packageDir,
                  ...(candidate.contributors ?? []).map((input) => input.source),
              ])
@@ -6517,7 +6700,7 @@ index 65cb942..de37c71 100644
                  .filter(reportsPluginSource));
              // WARNING (#1728): hand the watch owner this load's store with the roots.
              // It baselines each root before any build reads it; without the store it
-@@ -406,6 +410,7 @@ function loadProjectPlugins(options) {
+@@ -406,6 +412,7 @@ function loadProjectPlugins(options) {
              }
              for (const record of transformHosts)
                  contexts.get(record.moduleRoot).records.push(record);
@@ -6525,7 +6708,7 @@ index 65cb942..de37c71 100644
              for (const host of contexts.values()) {
                  const moduleHosts = host.records;
                  const hostEntries = moduleHosts.map((record) => ({
-@@ -417,7 +422,10 @@ function loadProjectPlugins(options) {
+@@ -417,7 +424,10 @@ function loadProjectPlugins(options) {
                      env: effectiveEnv,
                      readers: packageReaders,
                      identities: sourceIdentities,
@@ -6537,7 +6720,59 @@ index 65cb942..de37c71 100644
                      packages: [
                          ...hostEntries,
                          ...linkedContributors.map((input) => ({
-@@ -552,8 +560,9 @@ function loadProjectPlugins(options) {
+@@ -455,9 +465,17 @@ function loadProjectPlugins(options) {
+                 }))
+                 : []),
+         ];
++        // Each source build the load makes; with `goModulesOnly` the same requests
++        // download their Go modules instead, and the load returns no plugin.
++        const sourceStep = (request) => {
++            if (options.goModulesOnly !== true)
++                return (0, buildSourcePlugin_1.buildSourcePlugin)(request);
++            buildSourcePlugin_1.buildSourcePlugin.downloadModules(request);
++            return undefined;
++        };
+         const builtTransformHosts = new Map();
+         for (const record of transformHosts) {
+-            builtTransformHosts.set(record, (0, buildSourcePlugin_1.buildSourcePlugin)({
++            builtTransformHosts.set(record, sourceStep({
+                 baseDir: context.projectRoot,
+                 cacheDir: options.cacheDir,
+                 contributors: mergeContributors(record.contributors, hostContributors),
+@@ -476,7 +494,7 @@ function loadProjectPlugins(options) {
+             }));
+         }
+         const fallbackDriverHost = transformHosts.length === 0 && linkedContributors.length !== 0
+-            ? (0, buildSourcePlugin_1.buildSourcePlugin)({
++            ? sourceStep({
+                 baseDir: context.projectRoot,
+                 cacheDir: options.cacheDir,
+                 contributors: linkedContributors,
+@@ -498,12 +516,12 @@ function loadProjectPlugins(options) {
+         const selectedTransformHost = transformHosts.length === 0
+             ? fallbackDriverHost
+             : builtTransformHosts.get(transformHosts[0]);
+-        const nativePlugins = records.map((record) => {
++        const nativePlugins = records.flatMap((record) => {
+             const binary = record.stage === "transform" && record.kind === "linked"
+                 ? selectedTransformHost
+                 : record.stage === "transform"
+                     ? builtTransformHosts.get(record)
+-                    : (0, buildSourcePlugin_1.buildSourcePlugin)({
++                    : sourceStep({
+                         baseDir: context.projectRoot,
+                         cacheDir: options.cacheDir,
+                         contributors: record.contributors,
+@@ -520,6 +538,8 @@ function loadProjectPlugins(options) {
+                         ttscVersion,
+                         tsgoVersion,
+                     });
++            if (options.goModulesOnly === true)
++                return [];
+             if (binary === undefined) {
+                 throw new Error(`ttsc: plugin "${record.label}" is a linked Go package, but no compiler host is available`);
+             }
+@@ -552,8 +572,9 @@ function loadProjectPlugins(options) {
                  stage: record.stage,
              };
          });
@@ -6548,7 +6783,7 @@ index 65cb942..de37c71 100644
              descriptorReadsDeclared: loadedEntries.every((entry) => entry.observationsComplete && (0, declaresHostInputReads_1.declaresHostInputReads)(entry.plugin)),
              discoveryInputsComplete: project.configInputsComplete === true,
              ...(identities === undefined ? {} : { identities }),
-@@ -565,18 +574,21 @@ function loadProjectPlugins(options) {
+@@ -565,18 +586,21 @@ function loadProjectPlugins(options) {
              // read them. Package selection shares these readings and also reads a
              // linked plugin's module root, which no build keys on, so only the build
              // directories are reported.
@@ -6582,7 +6817,7 @@ index 65cb942..de37c71 100644
              project,
          };
      }
-@@ -667,15 +679,22 @@ function readProjectHostInputSnapshot(options) {
+@@ -667,15 +691,22 @@ function readProjectHostInputSnapshot(options) {
      let hostInputs = (0, collectProjectHostInputs_1.collectProjectHostInputs)(project, includePluginDiscovery, pluginConfigDir);
      const observedInputs = new Set(hostInputs);
      for (let attempt = 0; attempt < 3; attempt++) {
@@ -6610,7 +6845,7 @@ index 65cb942..de37c71 100644
          const afterSignatures = hostInputMetadataSignatures(candidateInputs);
          if (equalHostInputLists(hostInputs, candidateInputs) &&
              equalHostInputHashes(before, after) &&
-@@ -684,6 +703,7 @@ function readProjectHostInputSnapshot(options) {
+@@ -684,6 +715,7 @@ function readProjectHostInputSnapshot(options) {
              afterSignatures !== undefined &&
              equalHostInputHashes(beforeSignatures, afterSignatures)) {
              return {
@@ -6618,7 +6853,7 @@ index 65cb942..de37c71 100644
                  hostInputHashes: after,
                  hostInputRealpaths: afterRealpaths,
                  hostInputs: candidateInputs,
-@@ -711,8 +731,8 @@ function equalHostInputHashes(first, second) {
+@@ -711,8 +743,8 @@ function equalHostInputHashes(first, second) {
              first[file] === second[file]));
  }
  /** Retain proof only for inputs whose initial and final observations agree. */
@@ -6629,7 +6864,7 @@ index 65cb942..de37c71 100644
      const output = {};
      for (const input of inputs) {
          const absolute = node_path_1.default.resolve(input);
-@@ -724,8 +744,8 @@ function revalidateHostInputHashes(initial, inputs) {
+@@ -724,8 +756,8 @@ function revalidateHostInputHashes(initial, inputs) {
      return output;
  }
  /** Keep physical-identity proof only while the same path resolves identically. */
@@ -6640,7 +6875,7 @@ index 65cb942..de37c71 100644
      return Object.fromEntries(inputs.flatMap((input) => {
          const absolute = node_path_1.default.resolve(input);
          return Object.prototype.hasOwnProperty.call(initial, absolute) &&
-@@ -965,6 +985,7 @@ function loadPluginEntry(entry, base, request, effectiveEnv, descriptorCache) {
+@@ -965,6 +997,7 @@ function loadPluginEntry(entry, base, request, effectiveEnv, descriptorCache) {
          hostInputs: loaded.inputs,
          observationsComplete: loaded.observationsComplete,
          plugin,
@@ -6648,7 +6883,7 @@ index 65cb942..de37c71 100644
      };
  }
  /**
-@@ -1067,10 +1088,16 @@ function loadCommonJsDescriptor(request, context, loadEnv, descriptorCache) {
+@@ -1067,10 +1100,16 @@ function loadCommonJsDescriptor(request, context, loadEnv, descriptorCache) {
      catch {
          // Unproved runtime identity still permits an uncached actual evaluation.
      }
@@ -6667,7 +6902,7 @@ index 65cb942..de37c71 100644
      const dir = createEvaluationTempDir(descriptorCache.identities);
      const out = node_path_1.default.join(dir, "descriptor.json");
      const inputsOut = node_path_1.default.join(dir, "descriptor-inputs.ndjson");
-@@ -1180,14 +1207,15 @@ function loadCommonJsDescriptor(request, context, loadEnv, descriptorCache) {
+@@ -1180,14 +1219,15 @@ function loadCommonJsDescriptor(request, context, loadEnv, descriptorCache) {
                  ]
                  : []))
              : {};
@@ -6685,7 +6920,7 @@ index 65cb942..de37c71 100644
          const evaluation = {
              descriptor: parsed.descriptor,
              observationsComplete: runtimeInputs.complete,
-@@ -1199,6 +1227,7 @@ function loadCommonJsDescriptor(request, context, loadEnv, descriptorCache) {
+@@ -1199,6 +1239,7 @@ function loadCommonJsDescriptor(request, context, loadEnv, descriptorCache) {
                      ...runtimeInputs.inputs,
                  ]),
              ].sort(),
@@ -6693,7 +6928,7 @@ index 65cb942..de37c71 100644
          };
          // A hit replays no diagnostics, so only an evaluation with an empty
          // captured diagnostics file is kept.
-@@ -1458,13 +1487,15 @@ ${reason}`);
+@@ -1458,13 +1499,15 @@ ${reason}`);
              if (!PluginPackageResolution_1.PluginPackageResolution.isRecord(parsed)) {
                  throw new Error("isolated output must contain a descriptor envelope");
              }
@@ -6710,7 +6945,7 @@ index 65cb942..de37c71 100644
              };
          }
          catch (error) {
-@@ -1484,7 +1515,7 @@ ${reason}`);
+@@ -1484,7 +1527,7 @@ ${reason}`);
   * or failed completion proof into a reusable evaluation. Malformed channel data
   * likewise refuses completeness without losing the descriptor.
   */
@@ -6719,7 +6954,7 @@ index 65cb942..de37c71 100644
      const inputs = new Set([node_path_1.default.resolve(request)]);
      const hashes = new Map();
      const realpaths = new Map();
-@@ -1597,7 +1628,8 @@ function readTtsxDescriptorInputs(file, request, observation) {
+@@ -1597,7 +1640,8 @@ function readTtsxDescriptorInputs(file, request, observation) {
          }
      }
      for (const [resolved, observed] of realpaths) {
@@ -6729,7 +6964,7 @@ index 65cb942..de37c71 100644
              signatures.get(resolved) === hostInputMetadataSignature(resolved)) {
              continue;
          }
-@@ -1706,8 +1738,21 @@ function pluginBuildDirectories(records, env, replacements, readers, identities)
+@@ -1706,8 +1750,21 @@ function pluginBuildDirectories(records, env, replacements, readers, identities)
          for (const contributor of record.contributors ?? [])
              directories.add(node_path_1.default.resolve(contributor.source));
      }
@@ -8643,8 +8878,42 @@ index d4dcda1..2814ade 100644
              ? { value, witness: record }
              : undefined;
      }
+diff --git a/lib/plugin/internal/source/buildSourcePlugin.d.ts b/lib/plugin/internal/source/buildSourcePlugin.d.ts
+index 1eecc73..5b46423 100644
+--- a/lib/plugin/internal/source/buildSourcePlugin.d.ts
++++ b/lib/plugin/internal/source/buildSourcePlugin.d.ts
+@@ -102,3 +102,29 @@ export declare function buildSourcePlugin(opts: {
+     ttscVersion: string;
+     tsgoVersion: string;
+ }): string;
++export declare namespace buildSourcePlugin {
++    /**
++     * Download the Go modules one source plugin's build resolves into the
++     * caller's module cache, without building the plugin.
++     *
++     * The plugin is keyed and its workspace prepared exactly as a build prepares
++     * them: the same target, overlays, compiler source, contributors and module
++     * replacements, proven against the same key readings, in the same scratch
++     * directory lifecycle. Only the final Go command differs: Go's own `go mod
++     * download` resolves that workspace's build list and verifies each module
++     * against its `go.sum` into the module cache the environment selects
++     * (`GOMODCACHE`). Nothing is compiled, and no plugin cache entry, build lock,
++     * package artifact or Go build cache entry is read or written, so a later
++     * build of the same plugin compiles once, offline.
++     *
++     * @evidence contracts/common.md#principled-implementation The workspace Go resolves is the one prepareSourceWorkspace writes for a build of the same key, and Go itself resolves and verifies the module graph; the operation claims only the downloaded modules, not a buildable or cached plugin.
++     * @evidence contracts/common.md#clear-and-simple-design One keyed reading (keySourceBuild) and one workspace preparation are shared with the build; this member adds only the download command and the scratch release.
++     * @evidence contracts/common.md#prohibited-implementation-shortcuts No module list, version or checksum is restated: Go's own resolution over the prepared workspace and its go.sum files decides and verifies every download, and failures propagate unchanged.
++     * @evidence contracts/common.md#meaningful-documentation Native prose states what is shared with a build, the one command that differs and which caches stay untouched.
++     * @evidence contracts/portability.md#os-neutral-implementation The Go tool runs through spawnGoTool with explicit argv and environment, as the build's own Go commands do.
++     * @evidence contracts/performance.md#efficient-algorithms One key reading, one workspace preparation and one go mod download per plugin; no go build and no package-artifact pass.
++     * @evidenceExclude contracts/performance.md#reuse-equivalent-work Go's module cache owns reuse of what it already holds; this member adds no cache of its own.
++     * @evidence contracts/performance.md#bound-retention-and-release-resources The scratch directory is registered with native retirement and released in finally, as a build's is.
++     */
++    function downloadModules(opts: Parameters<typeof buildSourcePlugin>[0]): void;
++}
 diff --git a/lib/plugin/internal/source/buildSourcePlugin.js b/lib/plugin/internal/source/buildSourcePlugin.js
-index 23dbffb..357de9c 100644
+index 23dbffb..882628c 100644
 --- a/lib/plugin/internal/source/buildSourcePlugin.js
 +++ b/lib/plugin/internal/source/buildSourcePlugin.js
 @@ -26,7 +26,6 @@ const SourcePluginAdmission_1 = require("./SourcePluginAdmission");
@@ -8655,28 +8924,331 @@ index 23dbffb..357de9c 100644
  const createExternalSourceSnapshotLayout_1 = require("./createExternalSourceSnapshotLayout");
  const ensureExecutableGoToolchain_1 = require("./ensureExecutableGoToolchain");
  const pluginModuleReplaceDirectories_1 = require("./pluginModuleReplaceDirectories");
-@@ -141,7 +140,7 @@ function buildSourcePluginAttempt(opts, env, sourceDigests, environmentDigests)
-     const { dir, entry, source } = resolveSourceBuildTarget(opts);
-     const overlayDirs = [
-         ...(opts.overlayDirs ??
--            SourcePluginWorkspace_1.SourcePluginWorkspace.findTtscOverlayDirs(CompilerTarget_1.CompilerTarget.ofEnv(env))),
-+            SourcePluginWorkspace_1.SourcePluginWorkspace.withCompilerSource(SourcePluginWorkspace_1.SourcePluginWorkspace.findTtscOverlayDirs(CompilerTarget_1.CompilerTarget.ofEnv(env)), env)),
-     ].sort();
-     const contributors = opts.contributors ?? [];
-     const compiler = (0, resolveGoCompiler_1.resolveGoCompiler)(env);
-@@ -391,7 +390,10 @@ function compileSourcePlugin(opts) {
-                 scratchDir,
-             });
+@@ -135,69 +134,82 @@ function buildSourcePlugin(opts) {
          }
+     }
+ }
++(function (buildSourcePlugin) {
++    /**
++     * Download the Go modules one source plugin's build resolves into the
++     * caller's module cache, without building the plugin.
++     *
++     * The plugin is keyed and its workspace prepared exactly as a build prepares
++     * them: the same target, overlays, compiler source, contributors and module
++     * replacements, proven against the same key readings, in the same scratch
++     * directory lifecycle. Only the final Go command differs: Go's own `go mod
++     * download` resolves that workspace's build list and verifies each module
++     * against its `go.sum` into the module cache the environment selects
++     * (`GOMODCACHE`). Nothing is compiled, and no plugin cache entry, build lock,
++     * package artifact or Go build cache entry is read or written, so a later
++     * build of the same plugin compiles once, offline.
++     *
++     * @evidence contracts/common.md#principled-implementation The workspace Go resolves is the one prepareSourceWorkspace writes for a build of the same key, and Go itself resolves and verifies the module graph; the operation claims only the downloaded modules, not a buildable or cached plugin.
++     * @evidence contracts/common.md#clear-and-simple-design One keyed reading (keySourceBuild) and one workspace preparation are shared with the build; this member adds only the download command and the scratch release.
++     * @evidence contracts/common.md#prohibited-implementation-shortcuts No module list, version or checksum is restated: Go's own resolution over the prepared workspace and its go.sum files decides and verifies every download, and failures propagate unchanged.
++     * @evidence contracts/common.md#meaningful-documentation Native prose states what is shared with a build, the one command that differs and which caches stay untouched.
++     * @evidence contracts/portability.md#os-neutral-implementation The Go tool runs through spawnGoTool with explicit argv and environment, as the build's own Go commands do.
++     * @evidence contracts/performance.md#efficient-algorithms One key reading, one workspace preparation and one go mod download per plugin; no go build and no package-artifact pass.
++     * @evidenceExclude contracts/performance.md#reuse-equivalent-work Go's module cache owns reuse of what it already holds; this member adds no cache of its own.
++     * @evidence contracts/performance.md#bound-retention-and-release-resources The scratch directory is registered with native retirement and released in finally, as a build's is.
++     */
++    function downloadModules(opts) {
++        OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++        const env = SidecarEnvironment_1.SidecarEnvironment.merge(opts.env ?? process.env);
++        const sourceDigests = new Map(opts.sourceDigests);
++        const environmentDigests = new Map(opts.environmentDigests);
++        const keyed = keySourceBuild(opts, env, sourceDigests, environmentDigests);
++        const scratchDir = (0, createCanonicalTempDirectory_1.createCanonicalTempDirectory)(`ttsc-plugin-${keyed.key}-`);
++        let taskFailure;
++        try {
++            SourceNativeRetirement_1.SourceNativeRetirement.register({
++                fenceRoot: scratchDir,
++                retainedPaths: [scratchDir],
++            });
++            OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++            prepareSourceWorkspace({
++                contributors: keyed.contributors,
++                dir: keyed.dir,
++                entry: keyed.entry,
++                env,
++                goBinary: keyed.goBinary,
++                goModReader: keyed.goModReader,
++                keyedDigests: sourceDigests,
++                overlayDirs: keyed.overlayDirs,
++                pluginName: opts.pluginName,
++            }, scratchDir);
++            requireBuildEnvironment(keyed.environmentWitness, opts.pluginName, "module-download");
++            runGoModDownload(scratchDir, opts.pluginName, keyed.goBinary, env);
++        }
++        catch (error) {
++            taskFailure = { error };
++            throw error;
++        }
++        finally {
++            SourceNativeRetirement_1.SourceNativeRetirement.releaseResource(scratchDir, () => {
++                node_fs_1.default.rmSync(scratchDir, {
++                    recursive: true,
++                    force: true,
++                    maxRetries: 10,
++                    retryDelay: 100,
++                });
++            }, taskFailure);
++        }
++        for (const [directory, digest] of sourceDigests)
++            opts.sourceDigests?.set(directory, digest);
++        for (const [directory, digest] of environmentDigests)
++            opts.environmentDigests?.set(directory, digest);
++    }
++    buildSourcePlugin.downloadModules = downloadModules;
++})(buildSourcePlugin || (exports.buildSourcePlugin = buildSourcePlugin = {}));
+ /** One fresh toolchain reading and its guarded cache admission or build. */
+ function buildSourcePluginAttempt(opts, env, sourceDigests, environmentDigests) {
+-    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+-    const { dir, entry, source } = resolveSourceBuildTarget(opts);
+-    const overlayDirs = [
+-        ...(opts.overlayDirs ??
+-            SourcePluginWorkspace_1.SourcePluginWorkspace.findTtscOverlayDirs(CompilerTarget_1.CompilerTarget.ofEnv(env))),
+-    ].sort();
+-    const contributors = opts.contributors ?? [];
+-    const compiler = (0, resolveGoCompiler_1.resolveGoCompiler)(env);
+-    const goBinary = GoToolResolution_1.GoToolResolution.resolveGoToolForBuild(compiler.binary, env, dir);
+-    (0, ensureExecutableGoToolchain_1.ensureExecutableGoToolchain)(goBinary, compiler.bundled);
+-    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+-    const identities = opts.identities ??
+-        PluginContentIdentities_1.PluginContentIdentities.open({
+-            projectRoot: opts.baseDir,
+-            cacheDir: opts.cacheDir,
+-            env,
+-            sources: [
+-                dir,
+-                ...overlayDirs,
+-                ...contributors.map((contributor) => contributor.source),
+-            ],
+-        });
+-    // The digest of every directory the key covers, as the key read it, which
+-    // the build proves against what it compiled.
+-    const goModReader = SourcePluginWorkspace_1.SourcePluginWorkspace.createGoModReader(goBinary, opts.pluginName, env, opts.goModReaders, identities);
+-    const environmentWitness = new Map();
+-    const key = (0, computeCacheKey_1.computeCacheKey)({
+-        contributors,
+-        packageOwnership: opts.packageOwnership,
+-        dir,
+-        entry,
+-        env,
+-        environmentWitness,
+-        goModReader,
+-        filesystem: opts.filesystem,
+-        goBinary,
+-        identities,
+-        overlayDirs,
+-        environmentDigests,
+-        environmentWitnesses: opts.environmentWitnesses,
+-        sourceDigests,
+-        ttscVersion: opts.ttscVersion,
+-        tsgoVersion: opts.tsgoVersion,
+-    });
+-    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+-    const unchanged = PluginBuildEnvironmentWitness_1.PluginBuildEnvironmentWitness.holds(environmentWitness, "key-created");
+-    if (process.env.TTSC_E2E_TRACE) {
+-        E2ETrace_1.E2ETrace.capabilityResolution("plugin-build-environment-key-created", {
+-            pluginName: opts.pluginName,
+-            goBinary,
+-            key,
+-            dir,
+-            entry,
+-            sourceDigestsJson: JSON.stringify(Object.fromEntries(sourceDigests)),
+-            overlayDirsJson: JSON.stringify(overlayDirs),
+-            contributorNamesJson: JSON.stringify(contributors.map((contributor) => contributor.name)),
+-            unchanged,
+-        });
+-    }
+-    if (!unchanged)
+-        throw pluginBuildEnvironmentChanged(opts.pluginName);
++    const { bundledGoToolchain, contributors, dir, entry, environmentWitness, goBinary, goModReader, key, overlayDirs, source, } = keySourceBuild(opts, env, sourceDigests, environmentDigests);
+     OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+     const paths = (0, resolveSourceBuildCachePaths_1.resolveSourceBuildCachePaths)(opts.baseDir, opts.cacheDir, env);
+     SourcePluginAdmission_1.SourcePluginAdmission.requireCachesOutsideSources([paths.root, paths.goBuildRoot], [...sourceDigests.keys()]);
+@@ -270,7 +282,7 @@ function buildSourcePluginAttempt(opts, env, sourceDigests, environmentDigests)
+             environmentWitness,
+             goBinary,
+             goModReader,
+-            normalizeGoToolPermissions: compiler.bundled,
++            normalizeGoToolPermissions: bundledGoToolchain,
+             key,
+             keyedDigests: sourceDigests,
+             label,
+@@ -307,6 +319,86 @@ function buildSourcePluginAttempt(opts, env, sourceDigests, environmentDigests)
+     }
+     return built;
+ }
++/**
++ * One fresh reading of a source build's target, toolchain and content key,
++ * shared by a build and a module download so both prepare the workspace the
++ * same key names. A toolchain that moved while it was read ends the epoch.
++ */
++function keySourceBuild(opts, env, sourceDigests, environmentDigests) {
++    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++    const { dir, entry, source } = resolveSourceBuildTarget(opts);
++    const overlayDirs = [
++        ...(opts.overlayDirs ??
++            SourcePluginWorkspace_1.SourcePluginWorkspace.withCompilerSource(SourcePluginWorkspace_1.SourcePluginWorkspace.findTtscOverlayDirs(CompilerTarget_1.CompilerTarget.ofEnv(env)), env)),
++    ].sort();
++    const contributors = opts.contributors ?? [];
++    const compiler = (0, resolveGoCompiler_1.resolveGoCompiler)(env);
++    const goBinary = GoToolResolution_1.GoToolResolution.resolveGoToolForBuild(compiler.binary, env, dir);
++    (0, ensureExecutableGoToolchain_1.ensureExecutableGoToolchain)(goBinary, compiler.bundled);
++    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++    const identities = opts.identities ??
++        PluginContentIdentities_1.PluginContentIdentities.open({
++            projectRoot: opts.baseDir,
++            cacheDir: opts.cacheDir,
++            env,
++            sources: [
++                dir,
++                ...overlayDirs,
++                ...contributors.map((contributor) => contributor.source),
++            ],
++        });
++    // The digest of every directory the key covers, as the key read it, which
++    // the build proves against what it compiled.
++    const goModReader = SourcePluginWorkspace_1.SourcePluginWorkspace.createGoModReader(goBinary, opts.pluginName, env, opts.goModReaders, identities);
++    const environmentWitness = new Map();
++    const key = (0, computeCacheKey_1.computeCacheKey)({
++        contributors,
++        packageOwnership: opts.packageOwnership,
++        dir,
++        entry,
++        env,
++        environmentWitness,
++        goModReader,
++        filesystem: opts.filesystem,
++        goBinary,
++        identities,
++        overlayDirs,
++        environmentDigests,
++        environmentWitnesses: opts.environmentWitnesses,
++        sourceDigests,
++        ttscVersion: opts.ttscVersion,
++        tsgoVersion: opts.tsgoVersion,
++    });
++    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++    const unchanged = PluginBuildEnvironmentWitness_1.PluginBuildEnvironmentWitness.holds(environmentWitness, "key-created");
++    if (process.env.TTSC_E2E_TRACE) {
++        E2ETrace_1.E2ETrace.capabilityResolution("plugin-build-environment-key-created", {
++            pluginName: opts.pluginName,
++            goBinary,
++            key,
++            dir,
++            entry,
++            sourceDigestsJson: JSON.stringify(Object.fromEntries(sourceDigests)),
++            overlayDirsJson: JSON.stringify(overlayDirs),
++            contributorNamesJson: JSON.stringify(contributors.map((contributor) => contributor.name)),
++            unchanged,
++        });
++    }
++    if (!unchanged)
++        throw pluginBuildEnvironmentChanged(opts.pluginName);
++    return {
++        bundledGoToolchain: compiler.bundled,
++        contributors,
++        dir,
++        entry,
++        environmentWitness,
++        goBinary,
++        goModReader,
++        key,
++        overlayDirs,
++        source,
++    };
++}
+ /**
+  * A rejected toolchain epoch whose owned build can be attempted again only
+  * after cleanup. Other failures never acquire this retry authority.
+@@ -361,37 +453,7 @@ function compileSourcePlugin(opts) {
+             retainedPaths: [scratchDir, opts.cacheDir, opts.goBuildCacheRoot],
+         });
+         OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+-        SourcePluginWorkspace_1.SourcePluginWorkspace.materialize(opts.dir, scratchDir);
+-        requireKeyedSource(opts.dir, scratchDir, opts.keyedDigests, opts.pluginName);
+-        const replacements = (0, pluginModuleReplaceDirectories_1.pluginModuleReplaceDirectories)(opts.dir, opts.env, opts.goBinary, opts.goModReader);
+-        OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+-        // Every source the build would otherwise read in place, an overlay and
+-        // each replace target outside the module, is copied and proven against the
+-        // key before Go reads it, as the module and its contributors are: a check
+-        // after the build cannot tell a source that held still from one that
+-        // changed and changed back while Go was reading it.
+-        const external = snapshotExternalSources(scratchDir, [
+-            ...opts.overlayDirs,
+-            ...replacements.map((replacement) => replacement.directory),
+-        ], opts.keyedDigests, opts.pluginName);
+-        OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+-        anchorReplaceDirectories(replacements.map((replacement) => ({
+-            ...replacement,
+-            directory: external.get(node_path_1.default.resolve(replacement.directory)),
+-        })), scratchDir, opts.goBinary, opts.env);
+-        const goModReader = opts.goModReader;
+-        OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+-        if (opts.contributors.length > 0) {
+-            mergeContributors({
+-                contributors: opts.contributors,
+-                entry: opts.entry,
+-                goModReader,
+-                keyedDigests: opts.keyedDigests,
+-                pluginName: opts.pluginName,
+-                scratchDir,
+-            });
+-        }
 -        SourcePluginWorkspace_1.SourcePluginWorkspace.writeGoWork(scratchDir, opts.overlayDirs.map((directory) => external.get(node_path_1.default.resolve(directory))), opts.goBinary, opts.pluginName, opts.env, goModReader);
-+        // The compiler source the project declared is admitted as the copy the
-+        // build compiles, never as the directory the variable names.
-+        const compilerSource = SourcePluginWorkspace_1.SourcePluginWorkspace.compilerSource(opts.env);
-+        SourcePluginWorkspace_1.SourcePluginWorkspace.writeGoWork(scratchDir, opts.overlayDirs.map((directory) => external.get(node_path_1.default.resolve(directory))), opts.goBinary, opts.pluginName, opts.env, goModReader, undefined, compilerSource === undefined ? undefined : external.get(compilerSource));
++        prepareSourceWorkspace(opts, scratchDir);
          OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
          const scratchBinaryName = process.platform === "win32" ? ".ttsc-plugin.exe" : ".ttsc-plugin";
          let attemptedGoBuildCacheRoot;
-@@ -707,10 +709,7 @@ function mergeContributors(opts) {
+@@ -519,6 +581,44 @@ function compileSourcePlugin(opts) {
+         }, taskFailure);
+     }
+ }
++/** Prepare the actual generated Go workspace a build of this key compiles in. */
++function prepareSourceWorkspace(opts, scratchDir) {
++    SourcePluginWorkspace_1.SourcePluginWorkspace.materialize(opts.dir, scratchDir);
++    requireKeyedSource(opts.dir, scratchDir, opts.keyedDigests, opts.pluginName);
++    const replacements = (0, pluginModuleReplaceDirectories_1.pluginModuleReplaceDirectories)(opts.dir, opts.env, opts.goBinary, opts.goModReader);
++    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++    // Every source the build would otherwise read in place, an overlay and
++    // each replace target outside the module, is copied and proven against the
++    // key before Go reads it, as the module and its contributors are: a check
++    // after the build cannot tell a source that held still from one that
++    // changed and changed back while Go was reading it.
++    const external = snapshotExternalSources(scratchDir, [
++        ...opts.overlayDirs,
++        ...replacements.map((replacement) => replacement.directory),
++    ], opts.keyedDigests, opts.pluginName);
++    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++    anchorReplaceDirectories(replacements.map((replacement) => ({
++        ...replacement,
++        directory: external.get(node_path_1.default.resolve(replacement.directory)),
++    })), scratchDir, opts.goBinary, opts.env);
++    const goModReader = opts.goModReader;
++    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++    if (opts.contributors.length > 0) {
++        mergeContributors({
++            contributors: opts.contributors,
++            entry: opts.entry,
++            goModReader,
++            keyedDigests: opts.keyedDigests,
++            pluginName: opts.pluginName,
++            scratchDir,
++        });
++    }
++    // The compiler source the project declared is admitted as the copy the
++    // build compiles, never as the directory the variable names.
++    const compilerSource = SourcePluginWorkspace_1.SourcePluginWorkspace.compilerSource(opts.env);
++    SourcePluginWorkspace_1.SourcePluginWorkspace.writeGoWork(scratchDir, opts.overlayDirs.map((directory) => external.get(node_path_1.default.resolve(directory))), opts.goBinary, opts.pluginName, opts.env, goModReader, undefined, compilerSource === undefined ? undefined : external.get(compilerSource));
++    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++}
+ /**
+  * Build a source plugin while holding an exclusive cross-process lock for its
+  * cache key, so concurrent fan-out (parallel suites, a benchmark, a worker
+@@ -707,10 +807,7 @@ function mergeContributors(opts) {
              throw new Error(`ttsc: plugin "${opts.pluginName}" contributor "${contributor.name}" target ${target} already exists; ` +
                  `contributor names must be unique within one plugin build`);
          }
@@ -8688,6 +9260,35 @@ index 23dbffb..357de9c 100644
          requireKeyedSource(contributor.source, target, opts.keyedDigests, opts.pluginName);
          imports.push(`${hostModulePath}/${CONTRIB_DIRNAME}/${contributor.name}`);
      }
+@@ -912,6 +1009,28 @@ function runGoBuild(cwd, entry, binaryName, pluginName, goBinary, goBuildCacheRo
+         throw new Error(`ttsc: building plugin "${pluginName}" via "go build" failed:\n${result.stderr || result.stdout}`);
+     }
+ }
++/**
++ * Run Go's own `go mod download` in a prepared plugin workspace: every module
++ * its build list needs, verified against its `go.sum` files, into the module
++ * cache the environment selects. The build's Go environment is used without its
++ * managed build cache, since nothing is compiled.
++ */
++function runGoModDownload(cwd, pluginName, goBinary, env) {
++    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++    const result = (0, spawnGoTool_1.spawnGoTool)(goBinary, ["mod", "download"], {
++        cwd,
++        encoding: "utf8",
++        env: GoSourceInputs_1.GoSourceInputs.goBuildEnv(goBinary, undefined, env),
++        windowsHide: true,
++    });
++    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++    if (result.error) {
++        throw new Error(SourcePluginWorkspace_1.SourcePluginWorkspace.goSpawnFailureMessage(`downloading the modules of plugin "${pluginName}"`, pluginName, goBinary, cwd, result.error));
++    }
++    if (result.status !== 0) {
++        throw new Error(`ttsc: downloading the modules of plugin "${pluginName}" via "go mod download" failed:\n${result.stderr || result.stdout}`);
++    }
++}
+ /** Report whether this invocation owns and automatically maintains both caches. */
+ function shouldManageSourceBuildCaches(paths, cacheDir, env) {
+     return (!cacheDir && !env.TTSC_CACHE_DIR && paths.goBuildRootSource === "ttsc-cache");
 diff --git a/lib/plugin/internal/source/collectPluginSourceFiles.d.ts b/lib/plugin/internal/source/collectPluginSourceFiles.d.ts
 index bd87271..4618406 100644
 --- a/lib/plugin/internal/source/collectPluginSourceFiles.d.ts

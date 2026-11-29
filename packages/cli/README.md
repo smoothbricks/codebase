@@ -515,6 +515,16 @@ modules instead of 251. A warm launch proves an absent resolution candidate with
 directory once per load phase, and mints its temporary clock reference only when a proof needs one
 ([samchon/ttsc#1916](https://github.com/samchon/ttsc/pull/1916)).
 
+The patch adds `TtscCompiler.downloadPluginModules()` for a consumer that builds its plugins offline later. Every source
+plugin that `prepare()` would build is loaded, keyed and given the same generated Go workspace (`loadProjectPlugins`
+with `goModulesOnly`, `buildSourcePlugin.downloadModules`), and Go's own `go mod download` then fetches and verifies
+each module that workspace's build list needs, against the workspace's `go.sum` files, into the module cache the
+environment selects (`GOMODCACHE`). Nothing is compiled: no plugin binary, build lock, package artifact or Go build
+cache entry is written, and no module list or checksum is restated outside Go. A later `prepare()` or compile in the
+same environment with module downloads off (`GOPROXY=off`) builds each plugin from that cache. Like `prepare()`, it is
+not a project check. The keyed reading and the workspace preparation are the build's own (`keySourceBuild`,
+`prepareSourceWorkspace`), so the build and the download cannot select different plugins.
+
 A resident `driver.Session` whose `Session.Apply` installs a new program generation resets `pluginsApplied`,
 `pluginsApplyErr` and the per-generation plugin ledgers (`declarations`, `inputs`, `outputs` via
 `linkedPluginState.resetGeneration` in `driver/session.go` and `driver/plugins.go`,
