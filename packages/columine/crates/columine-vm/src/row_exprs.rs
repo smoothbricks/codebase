@@ -342,36 +342,67 @@ impl EntryReads<'_> {
     }
 }
 
-/// The admitted shape for a bound entry with one f64 input, one matching event type and a u32 output.
+/// A bound entry, as the plan offers it to the embedder for a batch body
+/// (specs/columine/07-wide-row-cells.md, "A bound entry may use a batch body").
 #[derive(Debug, Clone, Copy)]
-pub struct BoundF64Row<'a> {
+pub struct BoundEntry<'a> {
     /// The actual program whose plan would retain the body, for the embedder's identity check.
     pub program: &'a [u8],
     /// The entry's opaque expression bytes, as interpreted by the embedder.
     pub expression: &'a [u8],
+    /// The cell lane the entry's column holds.
+    pub lane: CmpType,
     /// The u32 event discriminator column.
     pub type_column: u32,
-    /// The physical f64 input column; it is not an earlier derived column.
-    pub input_column: u32,
-    /// The u32 column this entry derives.
+    /// The column this entry derives.
     pub target_column: u32,
-    /// The one event type for which this entry answers a cell.
-    pub event_type: u32,
+    /// The raw `u32le × n` event-type ids whose rows the entry answers.
+    pub match_ids: &'a [u8],
+    /// Every column the expression reads, at its lane, as its admission named them.
+    pub reads: &'a [ColumnRead],
 }
 
-/// A prelinked body over admitted physical columns and an equally sized, zeroed output.
-/// It must answer the scalar expression only for matching rows; all other output cells stay zero.
-/// An unrepresentable cell refuses with `InvalidCellValue`. The bind never splices partial results.
-#[allow(clippy::type_complexity)]
-pub type F64ToU32Batch =
-    fn(types: &[u32], input: &[f64], event: u32, out: &mut [u32]) -> Result<(), ErrorCode>;
-
-#[derive(Debug, Clone, Copy)]
-struct PlannedF64Batch {
-    input: u32,
-    event: u32,
-    body: F64ToU32Batch,
+/// One nonempty batch, as a batch body answers its entry. The plan enters the body once, after the
+/// bind proved every host column the entries read covers the batch; earlier entries' columns are
+/// final in `batch`. The body fills `out`, zeroed: matching rows hold the cells the row evaluator
+/// would answer, every other row stays zero, and a refusal exposes no cell.
+pub struct BatchCall<'v, 'a> {
+    pub expression: &'a [u8],
+    pub lane: CmpType,
+    pub match_ids: &'a [u8],
+    pub reads: &'a [ColumnRead],
+    /// The type column's `batch.batch_len` cells.
+    pub types: &'a [u32],
+    pub batch: &'v BatchView<'a>,
+    out: &'v mut [u64],
 }
+
+impl BatchCall<'_, '_> {
+    /// The entry's tentative cells as little-endian bytes: `batch_len` cells of `lane`.
+    pub fn out_bytes(&mut self) -> &mut [u8] {
+        let len = self.batch.batch_len as usize * self.lane.stride();
+        // SAFETY: u8 has alignment 1, every byte of the initialized words is valid, and the
+        // words hold at least `len` bytes (the bind sized them to the lane's stride).
+        let bytes = unsafe {
+            core::slice::from_raw_parts_mut(self.out.as_mut_ptr().cast::<u8>(), self.out.len() * 8)
+        };
+        &mut bytes[..len]
+    }
+
+    /// The entry's tentative u32 cells; an entry of another lane is `InvalidProgram`.
+    pub fn out_u32(&mut self) -> Result<&mut [u32], ErrorCode> {
+        if self.lane != CmpType::U32 {
+            return Err(ErrorCode::InvalidProgram);
+        }
+        let len = self.batch.batch_len as usize;
+        // SAFETY: the initialized u64 words are aligned for u32, every u32 bit pattern is valid,
+        // and ceil(batch_len / 2) words cover every row.
+        Ok(unsafe { core::slice::from_raw_parts_mut(self.out.as_mut_ptr().cast::<u32>(), len) })
+    }
+}
+
+/// A prelinked body for one admitted bound entry: one call per nonempty batch.
+pub type BatchBody = for<'v, 'a> fn(BatchCall<'v, 'a>) -> Result<(), ErrorCode>;
 /// The embedder's expression evaluator. Its answer for an expression is a
 /// function of the expression bytes, the batch's columns and the state at
 /// the row: a resume over retained cells evaluates its deferred entries
@@ -394,13 +425,11 @@ pub trait RowExpression {
         reads: &mut EntryReads<'_>,
     ) -> Result<Binding, ErrorCode>;
 
-    /// Optionally supply a prelinked batch body for this admitted shape. The embedder matches its
-    /// exact program and layout at admission; a supplied body that does not match is `InvalidProgram`,
-    /// not an instruction to interpret. `None` leaves this entry's scalar evaluation unchanged.
-    fn admit_f64_batch(
-        &mut self,
-        _entry: BoundF64Row<'_>,
-    ) -> Result<Option<F64ToU32Batch>, ErrorCode> {
+    /// Optionally supply a batch body for one admitted bound entry, once per program. The embedder
+    /// matches its program and layout here; a supplied body answers every matching row as
+    /// [`Self::eval`] would. `None` leaves the entry on the row evaluator; a shape the embedder
+    /// claims but does not match is `InvalidProgram`, never an instruction to interpret.
+    fn admit_batch(&mut self, _entry: BoundEntry<'_>) -> Result<Option<BatchBody>, ErrorCode> {
         Ok(None)
     }
 
@@ -450,6 +479,9 @@ pub struct RowColumns {
     /// the same position.
     table: Vec<u8>,
     table_start: usize,
+    /// The entries of the last bind a batch body answered: each counted once its body returned
+    /// its cells, never when the plan merely selected it.
+    bodies: u32,
 }
 
 /// `live_index` value of a column no live entry targets.
@@ -494,6 +526,7 @@ impl RowColumns {
             bound: false,
             table: Vec::new(),
             table_start: 0,
+            bodies: 0,
         }
     }
 
@@ -586,6 +619,11 @@ pub struct LiveColumns<'a, 'e> {
 
 impl LiveColumns<'_, '_> {
     /// Whether the bind deferred any entry to the reduce section.
+    /// The entries this bind answered through a batch body, counted after each body returned.
+    pub fn bodies(&self) -> u32 {
+        self.rows.bodies
+    }
+
     pub fn is_empty(&self) -> bool {
         self.rows.live.is_empty()
     }
@@ -701,6 +739,8 @@ struct TablePlan {
     start: usize,
     type_col: u32,
     entries: Box<[PlannedEntry]>,
+    /// Each entry's admitted reads, in entry order; a [`PlannedEntry`] names its run.
+    reads: Box<[ColumnRead]>,
     /// The host columns the entries read, at the lane each is read: sorted
     /// and unique, so a bind checks each once.
     host_reads: Box<[ColumnRead]>,
@@ -719,7 +759,9 @@ struct PlannedEntry {
     match_ids: Range,
     expr: Range,
     binding: Binding,
-    batch: Option<PlannedF64Batch>,
+    /// The entry's run of `TablePlan::reads`.
+    reads: Range,
+    batch: Option<BatchBody>,
 }
 
 impl RowPlan {
@@ -757,6 +799,7 @@ impl RowPlan {
         room(&mut entries, count)?;
         let mut host_reads: Vec<ColumnRead> = Vec::new();
         let mut expr_reads: Vec<ColumnRead> = Vec::new();
+        let mut entry_reads: Vec<ColumnRead> = Vec::new();
         let mut last_col = type_col;
         let mut pos = header.pos();
         for _ in 0..count {
@@ -792,41 +835,32 @@ impl RowPlan {
                 return Err(ErrorCode::InvalidProgram);
             }
             last_col = last_col.max(entry.target_col);
-            let mut batch = None;
-            if binding == Binding::Bound
-                && entry.lane == CmpType::U32
-                && entry.target_col != type_col
-                && let Ok(event) =
-                    <[u8; 4]>::try_from(&table[entry.match_ids_at.start..entry.match_ids_at.end])
-                && let Some(&ColumnRead {
-                    column: input,
-                    lane: CmpType::F64,
-                }) = expr_reads.first()
-                && input != type_col
-                && input != entry.target_col
-                && expr_reads
-                    .iter()
-                    .all(|read| read.column == input && read.lane == CmpType::F64)
-                && !entries.iter().any(|earlier| earlier.target_col == input)
-            {
-                let event = u32::from_le_bytes(event);
-                if let Some(body) = eval.admit_f64_batch(BoundF64Row {
+            let entry_reads_at = Range {
+                start: entry_reads.len(),
+                end: entry_reads.len() + expr_reads.len(),
+            };
+            room(&mut entry_reads, expr_reads.len())?;
+            entry_reads.extend_from_slice(&expr_reads);
+            let batch = if binding == Binding::Bound {
+                eval.admit_batch(BoundEntry {
                     program,
                     expression: entry.expr,
+                    lane: entry.lane,
                     type_column: type_col,
-                    input_column: input,
                     target_column: entry.target_col,
-                    event_type: event,
-                })? {
-                    batch = Some(PlannedF64Batch { input, event, body });
-                }
-            }
+                    match_ids: &table[entry.match_ids_at.start..entry.match_ids_at.end],
+                    reads: &expr_reads,
+                })?
+            } else {
+                None
+            };
             entries.push(PlannedEntry {
                 target_col: entry.target_col,
                 lane: entry.lane,
                 match_ids: entry.match_ids_at.shifted(start),
                 expr: entry.expr_at.shifted(start),
                 binding,
+                reads: entry_reads_at,
                 batch,
             });
         }
@@ -858,6 +892,7 @@ impl RowPlan {
                 start,
                 type_col,
                 entries: entries.into_boxed_slice(),
+                reads: entry_reads.into_boxed_slice(),
                 host_reads: host_reads.into_boxed_slice(),
                 last_col,
                 any_live,
@@ -1069,6 +1104,7 @@ pub fn bind_row_columns<'a, 'e, E: RowExpression>(
     out.lanes.clear();
     out.clear_live();
     out.bound = false;
+    out.bodies = 0;
     out.table.clear();
     let tp = match (row_table(program)?, &plan.table) {
         (None, None) => {
@@ -1145,20 +1181,6 @@ pub fn bind_row_columns<'a, 'e, E: RowExpression>(
             });
             continue;
         }
-        if let Some(batch) = entry.batch {
-            let input = col_f64_exact(col_at(view, batch.input as usize), batch_len)
-                .ok_or(ErrorCode::ColumnUnderrun)?;
-            // SAFETY: these initialized u64 words are aligned for u32, every u32 bit pattern
-            // is valid, and ceil(batch_len / 2) words cover every output row.
-            let output = unsafe {
-                core::slice::from_raw_parts_mut(
-                    cells.as_mut_ptr().cast::<u32>(),
-                    batch_len as usize,
-                )
-            };
-            (batch.body)(type_cells, input, batch.event, output)?;
-            continue;
-        }
         let batch = BatchView {
             state,
             batch_len,
@@ -1168,6 +1190,23 @@ pub fn bind_row_columns<'a, 'e, E: RowExpression>(
             derived: done,
             stored: StoredBinding::Unbound,
         };
+        // The plan cut these ranges from a table equal to this program's, at
+        // the same position, so the indexing is exact.
+        let match_ids = &program[entry.match_ids.start..entry.match_ids.end];
+        let expr = &program[entry.expr.start..entry.expr.end];
+        if let Some(body) = entry.batch {
+            body(BatchCall {
+                expression: expr,
+                lane: entry.lane,
+                match_ids,
+                reads: &tp.reads[entry.reads.start..entry.reads.end],
+                types: type_cells,
+                batch: &batch,
+                out: cells,
+            })?;
+            out.bodies += 1;
+            continue;
+        }
         // The plan cut these ranges from a table equal to this program's, at
         // the same position, so the indexing is exact.
         let match_ids = &program[entry.match_ids.start..entry.match_ids.end];

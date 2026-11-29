@@ -9,8 +9,8 @@ use columine_vm::key_index::NoStrings;
 use columine_vm::logical_export::Interner;
 use columine_vm::meta::SlotMetaView;
 use columine_vm::row_exprs::{
-    BatchView, Binding, BoundF64Row, EntryReads, F64ToU32Batch, LiveColumns, ROW_EXPRESSIONS_MAGIC,
-    RowCell, RowColumns, RowExpression, RowPlan, bind_row_columns,
+    BatchBody, BatchCall, BatchView, Binding, BoundEntry, ColumnRead, EntryReads, LiveColumns,
+    ROW_EXPRESSIONS_MAGIC, RowCell, RowColumns, RowExpression, RowPlan, bind_row_columns,
 };
 use columine_vm::state_init::{DEFAULT_ACCEPTED_PROGRAM_MAGICS, calculate_state_size, init_state};
 use columine_vm::struct_map::StructMapSlot;
@@ -1692,10 +1692,13 @@ fn scalar(value: f64) -> Result<u32, ErrorCode> {
     }
 }
 
-fn batch_map(types: &[u32], values: &[f64], event: u32, out: &mut [u32]) -> Result<(), ErrorCode> {
+fn batch_map(mut call: BatchCall<'_, '_>) -> Result<(), ErrorCode> {
     BATCH_CALLS.with(|calls| calls.set(calls.get() + 1));
-    for ((&event_type, &value), cell) in types.iter().zip(values).zip(out) {
-        if event_type == event {
+    let values = col_f64_exact(call.batch.column(BATCH_INPUT), call.batch.batch_len)
+        .ok_or(ErrorCode::ColumnUnderrun)?;
+    let types = call.types;
+    for ((&event_type, &value), cell) in types.iter().zip(values).zip(call.out_u32()?) {
+        if event_type == ORDER_TYPE {
             *cell = scalar(value)?;
         }
     }
@@ -1723,17 +1726,20 @@ impl RowExpression for BatchMap {
         Ok(Binding::Bound)
     }
 
-    fn admit_f64_batch(
-        &mut self,
-        entry: BoundF64Row<'_>,
-    ) -> Result<Option<F64ToU32Batch>, ErrorCode> {
+    fn admit_batch(&mut self, entry: BoundEntry<'_>) -> Result<Option<BatchBody>, ErrorCode> {
         if entry.expression == [2] {
             return Ok(None);
         }
         assert_eq!(entry.type_column, u32::from(TYPE_COL));
-        assert_eq!(entry.input_column, BATCH_INPUT);
+        assert_eq!(
+            entry.reads,
+            [ColumnRead {
+                column: BATCH_INPUT,
+                lane: CmpType::F64
+            }]
+        );
         assert_eq!(entry.target_column, u32::from(PRED_COL));
-        assert_eq!(entry.event_type, ORDER_TYPE);
+        assert_eq!(entry.match_ids, ORDER_TYPE.to_le_bytes());
         Ok((self.provide_batch && entry.expression == [0]).then_some(batch_map))
     }
 
@@ -1781,7 +1787,7 @@ fn an_admitted_batch_body_matches_each_row_once_without_allocating_warm() {
     let plan = RowPlan::of(&program, &reads, &mut eval).expect("bound plan");
     for _ in 0..2 {
         let mut cols = host;
-        bind_row_columns(
+        let live = bind_row_columns(
             &program,
             &plan,
             &[],
@@ -1792,6 +1798,7 @@ fn an_admitted_batch_body_matches_each_row_once_without_allocating_warm() {
             &mut rows,
         )
         .expect("bind through the batch API");
+        assert_eq!(live.bodies(), 1, "one entry answered by its batch body");
         assert_eq!(cols[3], u32s_as_bytes(&[7, 0, u32::MAX]));
     }
     let mut cols = host;
