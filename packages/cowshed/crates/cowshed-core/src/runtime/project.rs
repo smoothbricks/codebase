@@ -10463,20 +10463,6 @@ self.finish_retire_intent(&workspace).await?;
         Ok(())
     }
 
-    async fn advance_gateway_revision(&self, workspace: &NativeWorkspace) -> Result<()> {
-        let mut metadata = workspace.metadata.clone();
-        metadata.grants.revision = metadata
-            .grants
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| CowshedError::internal("gateway session revision overflow"))?;
-        let image = workspace.image.clone();
-        crate::storage::lifecycle::dispatch_blocking(move || metadata.write_for_image(&image))
-            .await
-            .map_err(|error| CowshedError::internal(error.to_string()))?
-            .map_err(native_integrity_error)
-    }
-
     /// `workspace` as the resident exec client every front end shares finds it (06_cli.md,
     /// "Resident workspaces"): serving `incarnation`, with nothing an exec's preparation here
     /// would change. Its lane is kept for the job calls that follow.
@@ -10620,10 +10606,6 @@ self.finish_retire_intent(&workspace).await?;
             self.require_main_mounted_for_git_worktree(name).await?;
             current = self.current(name).await?;
         }
-        let was_detached = matches!(
-            current.derived.mount_state,
-            crate::storage::lifecycle::MountState::Detached
-        );
         // A supervisor's own start serves a settled mount without the workspace's image lock and
         // waits for that lock only to settle one (11_shell.md, "Supervisor"); every other caller
         // settles the mount under the workspace's lock.
@@ -10644,10 +10626,9 @@ self.finish_retire_intent(&workspace).await?;
         let mount = cowshed_os::timing::spanned("supervisor", "ensure-mounted", mounting)
             .await
             .map_err(native_storage_error)?;
-        if was_detached {
-            self.advance_gateway_revision(&current).await?;
-            current = self.current(name).await?;
-        }
+        // The mount settled on the identity published under the image lock; what the supervisor
+        // serves is read after it, never from the read this ensure began with.
+        current = self.current(name).await?;
         self.migrate_owned_links_for(&current, &mount).await?;
         // The effective revision covers the project's standing grants too, so a project grant
         // change advances its served revision exactly as a workspace grant change does.
@@ -16303,7 +16284,6 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                 .ensure_mounted(&current.derived.workspace, MountIntent { browse: false })
                 .await
                 .map_err(native_storage_error)?;
-            self.advance_gateway_revision(&current).await?;
             let mounted_record = self.checkout_record()?;
             let mounted_destination = destination.clone();
             crate::storage::lifecycle::dispatch_blocking(move || {
@@ -16639,7 +16619,6 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         // `cowshed detach`"): its supervisor is for the verbs that run work there, and one of
         // another build still draining its jobs refuses those, never an attach or a `path`.
         if was_detached {
-            self.advance_gateway_revision(&current).await?;
             self.ensure_supervisor(&workspace).await?;
         }
         // `observed` is where the caller actually stands, which is the only evidence that a

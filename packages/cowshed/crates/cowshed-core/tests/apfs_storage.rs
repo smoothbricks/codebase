@@ -107,6 +107,16 @@ impl FakeHost {
             .push(path.to_owned());
     }
 
+    /// The identity `workspace`'s name is published under now, as the fake's record holds it.
+    fn published(&self, workspace: &LifecycleWorkspace) -> Option<LifecycleWorkspace> {
+        self.state
+            .lock()
+            .expect("fake state")
+            .published
+            .get(&(workspace.repo().clone(), workspace.name().clone()))
+            .map(|fact| fact.workspace.clone())
+    }
+
     fn seed(&self, workspace: &LifecycleWorkspace) {
         let key = (workspace.repo().clone(), workspace.name().clone());
         let mut state = self.state.lock().expect("fake state");
@@ -764,7 +774,9 @@ impl ApfsExecutionHost for FakeHost {
                 .staged
                 .insert(image.to_owned(), fact);
         } else {
-            self.seed(workspace);
+            // The record carries the revision it is published at, whatever the identity it was
+            // asked under.
+            self.seed(&advanced_to(workspace, revision));
         }
         Ok(())
     }
@@ -865,6 +877,20 @@ impl ApfsExecutionHost for FakeHost {
             .filter(|((published_repo, _), _)| published_repo == repo)
             .map(|(_, fact)| fact.clone())
             .collect())
+    }
+
+    fn published_workspace(
+        &self,
+        repo: &RepoId,
+        name: &WorkspaceName,
+    ) -> Result<Option<LifecycleWorkspace>, ApfsStorageError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("fake state")
+            .published
+            .get(&(repo.clone(), name.clone()))
+            .map(|fact| fact.workspace.clone()))
     }
 
     fn workspace_mount_state(
@@ -1047,6 +1073,24 @@ fn workspace(name: &str, revision: u64) -> LifecycleWorkspace {
         },
     )
     .expect("workspace ref")
+}
+
+/// `workspace` one grant revision later: the same incarnation, so the same volume.
+fn advanced(workspace: &LifecycleWorkspace) -> LifecycleWorkspace {
+    advanced_to(workspace, Revision::new(workspace.revision().get() + 1))
+}
+
+/// `workspace` at `revision`, the same incarnation.
+fn advanced_to(workspace: &LifecycleWorkspace, revision: Revision) -> LifecycleWorkspace {
+    LifecycleWorkspace::new(
+        workspace.repo().clone(),
+        workspace.name().clone(),
+        workspace.incarnation().clone(),
+        revision,
+        revision,
+        workspace.role(),
+    )
+    .expect("workspace ref at a revision")
 }
 
 fn substrate(host: FakeHost, lane: CountingLane) -> ApfsSubstrate<FakeHost, CountingLane> {
@@ -1829,6 +1873,84 @@ async fn ensure_mounted_is_idempotent_for_an_already_mounted_workspace() {
         "an already-mounted image must not be attached a second time"
     );
 }
+
+//#region smoo/cowshed!n/lock-reread-revalidate
+/// A verb reads its workspace, then waits for the image lock. While it waits, a grant change or
+/// another process's attach advances the workspace's revision: the incarnation, and so the volume,
+/// is the one it asked for, and the settle under the lock acts on what is published then.
+#[tokio::test]
+async fn a_mount_settles_the_incarnation_published_when_its_lock_is_taken() {
+    let host = FakeHost::default();
+    let substrate = substrate(host.clone(), CountingLane::default());
+    let read_before_the_wait = workspace("raven", 5);
+    host.seed(&advanced(&read_before_the_wait));
+
+    substrate
+        .ensure_mounted(&read_before_the_wait, MountIntent { browse: false })
+        .await
+        .expect("the published incarnation mounts");
+
+    assert!(
+        host.events()
+            .iter()
+            .any(|event| event == "attach-mounted+checked"),
+        "the detached image is attached"
+    );
+}
+
+/// Another incarnation published under the name is another volume: the settle refuses it and
+/// attaches nothing.
+#[tokio::test]
+async fn a_mount_of_a_replaced_incarnation_attaches_nothing() {
+    let host = FakeHost::default();
+    let substrate = substrate(host.clone(), CountingLane::default());
+    let read_before_the_wait = workspace("raven", 5);
+    host.seed(&workspace("raven", 6));
+
+    substrate
+        .ensure_mounted(&read_before_the_wait, MountIntent { browse: false })
+        .await
+        .expect_err("a replaced incarnation is not the workspace asked for");
+
+    assert!(
+        !host
+            .events()
+            .iter()
+            .any(|event| event.starts_with("attach-")),
+        "nothing is attached for a replaced incarnation"
+    );
+}
+//#endregion smoo/cowshed!n/lock-reread-revalidate
+
+//#region smoo/cowshed!n/every-attach-advances
+/// An attach advances the workspace's grant revision once, under the lock it attached under; a
+/// waiter that finds the workspace mounted attached nothing and advances nothing, whatever its
+/// earlier read said (02_workspaces.md, "an attach of a mounted workspace attaches nothing").
+#[tokio::test]
+async fn only_the_attach_advances_the_revision() {
+    let host = FakeHost::default();
+    let substrate = substrate(host.clone(), CountingLane::default());
+    let detached = workspace("raven", 5);
+    host.seed(&detached);
+
+    substrate
+        .ensure_mounted(&detached, MountIntent { browse: false })
+        .await
+        .expect("the attach");
+    assert_eq!(host.published(&detached), Some(advanced(&detached)));
+
+    substrate
+        .ensure_mounted(&detached, MountIntent { browse: false })
+        .await
+        .expect("the waiter that read it detached settles the standing mount");
+    assert_eq!(
+        host.published(&detached),
+        Some(advanced(&detached)),
+        "a settled mount advances nothing"
+    );
+}
+//#endregion smoo/cowshed!n/every-attach-advances
+
 #[tokio::test]
 async fn marker_mismatch_detaches_and_reclaims_staging_before_publication() {
     let host = FakeHost::default();

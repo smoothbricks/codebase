@@ -134,10 +134,10 @@ where
 
 The executor contract is:
 
-- **Lock, recover, reread, revalidate.** Execution acquires every affected lifecycle lock, runs pending-operation
-  recovery, rereads canonical storage and kernel facts, and revalidates the immutable plan before the first new
-  mutation. A stale plan is a typed conflict. Platform subprocesses and blocking filesystem work run only through
-  `ApfsBlockingLane`; callbacks are async and do not block a runtime worker.
+- <a id="smoo/cowshed!n/lock-reread-revalidate"></a>**Lock, recover, reread, revalidate.** Execution acquires every
+  affected lifecycle lock, runs pending-operation recovery, rereads canonical storage and kernel facts, and revalidates
+  the immutable plan before the first new mutation. A stale plan is a typed conflict. Platform subprocesses and blocking
+  filesystem work run only through `ApfsBlockingLane`; callbacks are async and do not block a runtime worker.
 - **Adopt/create/fork initialization precedes publication.** The executor prepares a mounted `WorkspaceStage` in the
   controller-private staging namespace, then awaits `initialize`, and publishes the canonical image and metadata only
   after the callback succeeds. A callback error aborts the prepared stage and is returned as `Initializer` or, if abort

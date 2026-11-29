@@ -2433,6 +2433,17 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
         self.published_facts(repo)
     }
 
+    fn published_workspace(
+        &self,
+        repo: &RepoId,
+        name: &WorkspaceName,
+    ) -> Result<Option<LifecycleWorkspace>, ApfsStorageError> {
+        self.canonical_metadata(repo, name)?
+            .filter(|metadata| metadata.publication_state == PublicationState::Active)
+            .map(|metadata| metadata_workspace_ref(&metadata))
+            .transpose()
+    }
+
     fn workspace_mount_state(
         &self,
         workspace: &LifecycleWorkspace,

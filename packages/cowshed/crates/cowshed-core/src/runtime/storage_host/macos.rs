@@ -283,6 +283,11 @@ impl ApfsExecutionHost for NativeHost {
             retired: &RetiredRef,
         ) -> Result<(), ApfsStorageError>;
         fn list(&self, repo: &RepoId) -> Result<Vec<StorageFact>, ApfsStorageError>;
+        fn published_workspace(
+            &self,
+            repo: &RepoId,
+            name: &WorkspaceName,
+        ) -> Result<Option<LifecycleWorkspace>, ApfsStorageError>;
         fn workspace_mount_state(
             &self,
             workspace: &LifecycleWorkspace,

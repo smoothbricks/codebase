@@ -799,6 +799,14 @@ pub trait ApfsExecutionHost: Send + Sync + 'static {
         retired: &RetiredRef,
     ) -> Result<(), ApfsStorageError>;
     fn list(&self, repo: &RepoId) -> Result<Vec<StorageFact>, ApfsStorageError>;
+    /// The identity `name` is published under now, read from its own record only: no mount and
+    /// no sibling is read. `None` when the name is not published (no canonical record, or one
+    /// still `PendingFence`).
+    fn published_workspace(
+        &self,
+        repo: &RepoId,
+        name: &WorkspaceName,
+    ) -> Result<Option<LifecycleWorkspace>, ApfsStorageError>;
     /// Revalidate one published workspace's identity and mount without reading sibling records.
     fn workspace_mount_state(
         &self,
@@ -2029,6 +2037,7 @@ where
                     }
                     ExistingLocks::Absent(lock) => Err(ApfsStorageError::WorkspaceGone(lock)),
                     ExistingLocks::Busy => {
+                        let workspace = published_now(host.as_ref(), &workspace)?;
                         let mount_point = mount_point(&config, &workspace)?;
                         if !host.mount_settled(&workspace, &mount_point)? {
                             return Ok(None);
@@ -3435,15 +3444,23 @@ pub enum Remount {
     Locked { device: String },
 }
 
-/// Settle `workspace`'s mount under its image lock, which the caller holds: heal a mount the
+/// Settle `requested`'s mount under its image lock, which the caller holds: heal a mount the
 /// kernel no longer honours, mount a detached image, validate the marker, and settle the
 /// checkout's build link. Answers the mount point.
+///
+/// The caller read `requested` before it took the lock, and a grant change or another process's
+/// attach may have advanced its revision since; the settle acts on the identity published under
+/// the lock (09_substrates.md, "Lock, recover, reread, revalidate"). Only the attach here
+/// advances the revision (05_gateway.md, "every attach advances"): a workspace another process
+/// mounted first is settled as it stands, and an attach of a mounted workspace attaches nothing
+/// (02_workspaces.md).
 fn settle_mount<H: ApfsExecutionHost>(
     host: &H,
     config: &ApfsSubstrateConfig,
-    workspace: &LifecycleWorkspace,
+    requested: &LifecycleWorkspace,
     intent: MountIntent,
 ) -> Result<PathBuf, ApfsStorageError> {
+    let workspace = &published_now(host, requested)?;
     let mount_point = mount_point(config, workspace)?;
     host.heal_mount(workspace, &mount_point)?;
     let state = host.workspace_mount_state(workspace)?;
@@ -3459,14 +3476,50 @@ fn settle_mount<H: ApfsExecutionHost>(
         MountAccess::ReadWrite,
         intent.browse,
     )?;
-    if let Err(primary) =
-        host.validate_marker(&mount_point, &MarkerExpectation::owned(config, workspace))
+    if let Err(primary) = host
+        .validate_marker(&mount_point, &MarkerExpectation::owned(config, workspace))
+        .and_then(|()| advance_revision(host, &canonical, workspace))
     {
         return detach_after_failure(host, attachment, primary, "mount workspace");
     }
     host.retain_mounted(workspace, attachment)?;
     host.ensure_linked_build_volume(workspace, &mount_point)?;
     Ok(mount_point)
+}
+
+/// `requested` as its record publishes it now. The incarnation is the volume: a revision a
+/// grant change or an attach advanced names the same one, and another incarnation, or none,
+/// is not the workspace the caller asked for.
+fn published_now<H: ApfsExecutionHost>(
+    host: &H,
+    requested: &LifecycleWorkspace,
+) -> Result<LifecycleWorkspace, ApfsStorageError> {
+    host.published_workspace(requested.repo(), requested.name())?
+        .filter(|published| published.incarnation() == requested.incarnation())
+        .ok_or(ApfsStorageError::InvalidPlan("workspace is not published"))
+}
+
+/// Advance `workspace`'s grant revision by one in its record at `canonical`, its grants kept as
+/// they stand: the attach that just mounted it under the held image lock is what advances it.
+fn advance_revision<H: ApfsExecutionHost>(
+    host: &H,
+    canonical: &Path,
+    workspace: &LifecycleWorkspace,
+) -> Result<(), ApfsStorageError> {
+    let revision = workspace
+        .revision()
+        .get()
+        .checked_add(1)
+        .map(Revision::new)
+        .ok_or(ApfsStorageError::InvalidPlan("grant revision overflow"))?;
+    host.publish_metadata(
+        canonical,
+        workspace,
+        revision,
+        MetadataPolicy::Preserve,
+        None,
+        Some(canonical),
+    )
 }
 
 fn detach_after_failure<H: ApfsExecutionHost, T>(

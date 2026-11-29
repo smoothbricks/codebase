@@ -1734,8 +1734,8 @@ canonical path with canonical flags, mounts the linked build volume again and, o
 socket/netns and starts exactly one connector before admitting execs. On macOS a session attaches on use: the gateway's
 startup pass mounts mains only (05_gateway.md, "Startup contract"), and every verb that reaches a detached session
 attaches it; Linux uses its platform service/controller lifecycle. An explicit `attach` of a detached workspace, like a
-fork, never waits for gate-class work (05_gateway.md, "Host scheduling"); an attach of a mounted workspace attaches
-nothing.
+fork, never waits for gate-class work (05_gateway.md, "Host scheduling");
+<a id="smoo/cowshed!n/attach-of-a-mounted-workspace"></a>an attach of a mounted workspace attaches nothing.
 
 <a id="smoo/cowshed!n/unmounted-attachment-survivor"></a>**An unmounted attachment is a survivor, not a second attach's
 obstacle.** A release that stopped after it unmounted the workspace's volume and before the image driver detached leaves
