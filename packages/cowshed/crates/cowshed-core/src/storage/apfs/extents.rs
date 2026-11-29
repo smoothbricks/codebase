@@ -860,6 +860,61 @@ pub(crate) mod tests {
         );
     }
 
+    /// The rate a defrag's copy runs at (01a_apfs.md, "Clone cost follows extents, not size":
+    /// 3.1–5.4 GB/s on the store volume), measured on a scratch image shaped like one: 64 MiB data
+    /// runs with a 1 MiB hole after each, written past the cache so the copy reads the device.
+    /// Ignored: it writes `COWSHED_COPY_RATE_GIB` GiB (4 by default) under `COWSHED_COPY_RATE_DIR`
+    /// (the temp directory by default, which is on the store's container) and prints the rate.
+    #[test]
+    #[ignore = "writes gigabytes of scratch data to measure the copy rate"]
+    fn the_contiguous_copy_rate_on_a_scratch_image() {
+        const RUN: u64 = 64 * MIB;
+        const CHUNK: u64 = 8 * MIB;
+        let gib: u64 = std::env::var("COWSHED_COPY_RATE_GIB")
+            .ok()
+            .map_or(4, |value| value.parse().expect("COWSHED_COPY_RATE_GIB"));
+        let parent = std::env::var_os("COWSHED_COPY_RATE_DIR")
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let root = parent.join(format!("cowshed-copy-rate-{}", std::process::id()));
+        fs::create_dir_all(&root).expect("scratch root");
+        let root = Scratch(root);
+        let image = root.0.join("image.dmg");
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&image)
+            .expect("create");
+        super::bypass_cache(&file).expect("bypass the cache writing");
+        let data = vec![0xa5_u8; usize::try_from(CHUNK).expect("chunk")];
+        let mut offset = 0;
+        while offset < gib * 1024 * MIB {
+            for chunk in (offset..offset + RUN).step_by(usize::try_from(CHUNK).expect("chunk")) {
+                file.write_all_at(&data, chunk).expect("write data");
+            }
+            offset += RUN + MIB;
+            file.set_len(offset).expect("size");
+            punch_hole(&file, offset - MIB, MIB).expect("hole");
+        }
+        file.sync_all().expect("flush");
+        drop(file);
+
+        let copy = root.0.join("copy.dmg");
+        let started = std::time::Instant::now();
+        let copied = super::copy_contiguously(&image, &copy, |_| {
+            std::ops::ControlFlow::<std::convert::Infallible>::Continue(())
+        })
+        .expect("copy");
+        let elapsed = started.elapsed();
+
+        let super::Copied::Complete { bytes } = copied;
+        let millis = u64::try_from(elapsed.as_millis()).expect("elapsed").max(1);
+        let rate = bytes / 1_000 / millis;
+        cowshed_os::eprintln!(
+            "copy rate: {bytes} bytes in {:.3} s = {rate} MB/s ({} runs of {RUN} bytes)",
+            elapsed.as_secs_f64(),
+            bytes / RUN
+        );
+    }
     /// A catch-up (16_build_volumes.md, "Seed compaction") writes only what the next seed does
     /// not share with the copied one: nothing for a plain clone of it; for a clone with a range
     /// rewritten, data written into a hole and a data range punched, exactly its unshared data,
