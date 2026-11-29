@@ -659,7 +659,7 @@ mod tests {
     use crate::key_index::NoStrings;
     use crate::program_inputs::InputPlan;
     use crate::row_exprs::{
-        BatchView, Binding, BoundF64Row, EntryReads, F64ToU32Batch, LiveColumns,
+        BatchBody, BatchCall, BatchView, Binding, BoundEntry, EntryReads, LiveColumns,
         ROW_EXPRESSIONS_MAGIC, RowCell, RowColumns, RowExpression,
     };
 
@@ -821,15 +821,15 @@ mod tests {
         use core::sync::atomic::{AtomicUsize, Ordering};
         static CALLS: AtomicUsize = AtomicUsize::new(0);
 
-        fn project(
-            types: &[u32],
-            values: &[f64],
-            event: u32,
-            output: &mut [u32],
-        ) -> Result<(), ErrorCode> {
+        fn project(mut call: BatchCall<'_, '_>) -> Result<(), ErrorCode> {
             CALLS.fetch_add(1, Ordering::Relaxed);
+            let len = call.batch.batch_len;
+            let values = crate::vm::col_f64_exact(call.batch.column(u32::from(LIVE)), len)
+                .ok_or(ErrorCode::ColumnUnderrun)?;
+            let types = call.types;
+            let output = call.out_u32()?;
             for ((&kind, &value), cell) in types.iter().zip(values).zip(output) {
-                if kind == event {
+                if kind == EVENT {
                     *cell = if value == 1.0 { 8 } else { 9 };
                 }
             }
@@ -848,12 +848,20 @@ mod tests {
                 Ok(Binding::Bound)
             }
 
-            fn admit_f64_batch(
+            fn admit_batch(
                 &mut self,
-                entry: BoundF64Row<'_>,
-            ) -> Result<Option<F64ToU32Batch>, ErrorCode> {
-                assert_eq!(entry.target_column, u32::from(DERIVED));
-                assert_eq!(entry.input_column, u32::from(LIVE));
+                entry: BoundEntry<'_>,
+            ) -> Result<Option<BatchBody>, ErrorCode> {
+                if entry.target_column != u32::from(DERIVED) {
+                    return Ok(None);
+                }
+                assert_eq!(
+                    entry.reads,
+                    [crate::row_exprs::ColumnRead {
+                        column: u32::from(LIVE),
+                        lane: CmpType::F64
+                    }]
+                );
                 Ok(Some(project))
             }
 
