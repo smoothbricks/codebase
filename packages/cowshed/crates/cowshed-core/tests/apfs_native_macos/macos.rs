@@ -5345,6 +5345,11 @@ fn real_apfs_resize_and_defrag_scenario_puts_a_mounted_workspace_back_on_its_mou
     );
 
     // Defragmenting the same mounted workspace replaces its image and puts it back.
+    let revision_before = host
+        .published_workspace(&repo(), workspace().name())
+        .expect("record")
+        .expect("published")
+        .revision();
     let before = std::fs::metadata(&image).expect("image");
     let outcome = host
         .defragment(&workspace(), &image, &mount)
@@ -5362,6 +5367,17 @@ fn real_apfs_resize_and_defrag_scenario_puts_a_mounted_workspace_back_on_its_mou
     assert!(
         kernel_mount_at(&mount).is_some(),
         "the workspace is back on its mount"
+    );
+    // The remount is an attach, and every attach advances the revision a session is fenced by
+    // (05_gateway.md, "every attach advances"): a session removed while the image was detached
+    // left its tombstone at the revision before.
+    assert_eq!(
+        host.published_workspace(&repo(), workspace().name())
+            .expect("record")
+            .expect("published")
+            .revision(),
+        Revision::new(revision_before.get() + 1),
+        "the defragment's remount advanced the revision once"
     );
 
     // A rewrite that cannot clear its copy fails before a byte is copied, image untouched.

@@ -112,21 +112,22 @@ links back to the sections here.
   `<image>.defrag` beside it (never `clonefile`, `copyfile(3)`, or `std::fs::copy`, all of which clone on APFS and would
   share the old map), punches interior holes after each following write and the trailing hole after sizing the copy
   (APFS may allocate zero blocks when extending it), `F_FULLFSYNC`s it, renames it over the image, syncs the directory,
-  and verifies the result by attaching it before restoring the mount state it found. The copy runs at 3.1–5.4 GB/s on
-  the store volume (8.9 GiB in 1.8–3.1 s, an 8,871-extent image back to 579). Nothing rewrites an attached image: a
-  DiskImages2 attachment's helper holds an exclusive lock on the file (another `O_SHLOCK` or `O_EXLOCK` open fails with
-  `EAGAIN`), and `diskutil image resize` and `diskutil image create from` refuse it as well; an in-kernel attachment
-  takes no lock ("Mounts"), and the verb's own detach and the registry exclude it. The copy needs, and keeps, free space
-  equal to the image's allocated bytes while earlier clones still share the old blocks; the verb refuses before
-  detaching when the store volume lacks it. Nothing enumerates `<image>.defrag` as an image or sidecar; the next
-  `defrag` replaces one an interrupted run left, and `doctor` names it until then. Mains are never detached implicitly
-  (the gateway keeps them mounted), so no path rewrites main on its own; main's detached seed is rewritten by seed
-  compaction (16_build_volumes.md, "Seed compaction") with this same copy. A refused resumed clone remains pending
-  because it may contain the only copy of dirty or unlanded work. Its hint names `cowshed defrag <pending-destination>`,
-  not its source: the command opens without replaying the failed fork, claims the existing creator-intent lease,
-  revalidates the exact pending metadata under its image lock, and rewrites the same payload without activating it or
-  changing its journal phase. A live creator refuses the rewrite. Retrying the original fork then resumes those same
-  bytes; nothing deletes a pending image to satisfy an extent budget.
+  and verifies the result by attaching it before restoring the mount state it found (a restored mount is an attach, so
+  it advances the grant revision: 05_gateway.md, "every attach advances"). The copy runs at 3.1–5.4 GB/s on the store
+  volume (8.9 GiB in 1.8–3.1 s, an 8,871-extent image back to 579). Nothing rewrites an attached image: a DiskImages2
+  attachment's helper holds an exclusive lock on the file (another `O_SHLOCK` or `O_EXLOCK` open fails with `EAGAIN`),
+  and `diskutil image resize` and `diskutil image create from` refuse it as well; an in-kernel attachment takes no lock
+  ("Mounts"), and the verb's own detach and the registry exclude it. The copy needs, and keeps, free space equal to the
+  image's allocated bytes while earlier clones still share the old blocks; the verb refuses before detaching when the
+  store volume lacks it. Nothing enumerates `<image>.defrag` as an image or sidecar; the next `defrag` replaces one an
+  interrupted run left, and `doctor` names it until then. Mains are never detached implicitly (the gateway keeps them
+  mounted), so no path rewrites main on its own; main's detached seed is rewritten by seed compaction
+  (16_build_volumes.md, "Seed compaction") with this same copy. A refused resumed clone remains pending because it may
+  contain the only copy of dirty or unlanded work. Its hint names `cowshed defrag <pending-destination>`, not its
+  source: the command opens without replaying the failed fork, claims the existing creator-intent lease, revalidates the
+  exact pending metadata under its image lock, and rewrites the same payload without activating it or changing its
+  journal phase. A live creator refuses the rewrite. Retrying the original fork then resumes those same bytes; nothing
+  deletes a pending image to satisfy an extent budget.
 - **Detached growth**: under the image's lease, an `O_EXLOCK | O_NONBLOCK | O_NOFOLLOW` open refuses a file a
   DiskImages2 helper holds and excludes such an attach until the write is durable. An in-kernel attachment takes no
   lock, so growth then refuses (`EWOULDBLOCK`, as a held lock does) when a registered in-kernel drive holds the opened

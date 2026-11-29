@@ -274,6 +274,39 @@ pub(crate) fn published_directory(
     )
 }
 
+//#region smoo/cowshed!n/lock-reread-revalidate
+/// A mount read without the image lock is settled only for the identity its record holds now: a
+/// revision the record has moved past answers "not settled", for the caller to settle under the
+/// lock, never a refusal of its own volume.
+#[test]
+fn a_mount_read_at_a_revision_the_record_moved_past_is_not_settled() {
+    use super::*;
+    let scratch = Scratch::new("settled-revision");
+    let (host, image, metadata) = published_directory(&scratch, "selected", 1);
+    let mount =
+        main_aware_mount_point(&host.config, &metadata.repo_id, &metadata.workspace).unwrap();
+    bind(&Payloads::Directories, &image, &mount).unwrap();
+    let (read_before, _) = host
+        .workspace_snapshot(&metadata.repo_id, &metadata.workspace)
+        .unwrap()
+        .unwrap();
+    assert!(host.mount_settled(&read_before.workspace, &mount).unwrap());
+
+    let mut advanced = metadata.clone();
+    advanced.grants.revision += 1;
+    advanced.write_for_image(&image).unwrap();
+
+    assert!(
+        !host.mount_settled(&read_before.workspace, &mount).unwrap(),
+        "a revision behind the record is not settled"
+    );
+    let (current, _) = host
+        .workspace_snapshot(&metadata.repo_id, &metadata.workspace)
+        .unwrap()
+        .unwrap();
+    assert!(host.mount_settled(&current.workspace, &mount).unwrap());
+}
+//#endregion smoo/cowshed!n/lock-reread-revalidate
 #[test]
 fn directory_named_snapshot_and_mount_fence_ignore_broken_siblings() {
     use super::*;

@@ -136,8 +136,10 @@ The executor contract is:
 
 - <a id="smoo/cowshed!n/lock-reread-revalidate"></a>**Lock, recover, reread, revalidate.** Execution acquires every
   affected lifecycle lock, runs pending-operation recovery, rereads canonical storage and kernel facts, and revalidates
-  the immutable plan before the first new mutation. A stale plan is a typed conflict. Platform subprocesses and blocking
-  filesystem work run only through `ApfsBlockingLane`; callbacks are async and do not block a runtime worker.
+  the immutable plan before the first new mutation. A stale plan is a typed conflict. A mount settle acts on the
+  identity its record publishes under the lock: a grant revision advanced while the caller waited names the same volume,
+  so only another incarnation, or none, refuses (05_gateway.md, "every attach advances"). Platform subprocesses and
+  blocking filesystem work run only through `ApfsBlockingLane`; callbacks are async and do not block a runtime worker.
 - **Adopt/create/fork initialization precedes publication.** The executor prepares a mounted `WorkspaceStage` in the
   controller-private staging namespace, then awaits `initialize`, and publishes the canonical image and metadata only
   after the callback succeeds. A callback error aborts the prepared stage and is returned as `Initializer` or, if abort

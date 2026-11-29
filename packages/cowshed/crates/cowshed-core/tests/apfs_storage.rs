@@ -570,10 +570,14 @@ impl ApfsExecutionHost for FakeHost {
         _: &Path,
     ) -> Result<bool, ApfsStorageError> {
         self.record("mount-settled");
-        Ok(matches!(
-            self.workspace_mount_state(workspace)?,
-            MountState::Mounted { .. }
-        ))
+        let state = self.state.lock().expect("fake state");
+        let key = (workspace.repo().clone(), workspace.name().clone());
+        // A revision the record has moved past is not settled: the caller settles under the lock.
+        Ok(state
+            .published
+            .get(&key)
+            .is_some_and(|fact| &fact.workspace == workspace)
+            && state.mounted.contains_key(&key))
     }
 
     fn lost_mount(
@@ -1948,6 +1952,32 @@ async fn only_the_attach_advances_the_revision() {
         Some(advanced(&detached)),
         "a settled mount advances nothing"
     );
+}
+/// The record is advanced before the image is attached: a process that dies between the two
+/// leaves an advance nothing attached for, never a mount no revision recorded.
+#[tokio::test]
+async fn the_revision_advances_before_the_attach() {
+    let host = FakeHost::default();
+    let substrate = substrate(host.clone(), CountingLane::default());
+    let detached = workspace("raven", 5);
+    host.seed(&detached);
+    host.clear_events();
+
+    substrate
+        .ensure_mounted(&detached, MountIntent { browse: false })
+        .await
+        .expect("the attach");
+
+    let events = host.events();
+    let advanced = events
+        .iter()
+        .position(|event| event == "atomic-metadata+parent-fsync:Preserve")
+        .expect("the revision advanced");
+    let attached = events
+        .iter()
+        .position(|event| event == "attach-mounted+checked")
+        .expect("the image attached");
+    assert!(advanced < attached, "advanced after the attach: {events:?}");
 }
 //#endregion smoo/cowshed!n/every-attach-advances
 

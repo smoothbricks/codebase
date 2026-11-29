@@ -2022,8 +2022,9 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
                 workspace.incarnation(),
             )
             || !matches!(
-                self.workspace_mount_state(workspace)?,
-                MountState::Mounted { .. }
+                self.workspace_snapshot(workspace.repo(), workspace.name())?,
+                Some((derived, _)) if derived.workspace == *workspace
+                    && matches!(derived.mount_state, MountState::Mounted { .. })
             )
         {
             return Ok(false);

@@ -10606,6 +10606,7 @@ self.finish_retire_intent(&workspace).await?;
             self.require_main_mounted_for_git_worktree(name).await?;
             current = self.current(name).await?;
         }
+        let incarnation = current.derived.workspace.incarnation().clone();
         // A supervisor's own start serves a settled mount without the workspace's image lock and
         // waits for that lock only to settle one (11_shell.md, "Supervisor"); every other caller
         // settles the mount under the workspace's lock.
@@ -10627,8 +10628,16 @@ self.finish_retire_intent(&workspace).await?;
             .await
             .map_err(native_storage_error)?;
         // The mount settled on the identity published under the image lock; what the supervisor
-        // serves is read after it, never from the read this ensure began with.
+        // serves is read after it, never from the read this ensure began with, and only for the
+        // incarnation that settled: a retirement and a new workspace of the same name since then
+        // is not the workspace this ensure mounted.
         current = self.current(name).await?;
+        if *current.derived.workspace.incarnation() != incarnation {
+            return Err(CowshedError::conflict(
+                format!("workspace {name} was replaced while its mount settled"),
+                format!("run the command again to serve {name} as it is now"),
+            ));
+        }
         self.migrate_owned_links_for(&current, &mount).await?;
         // The effective revision covers the project's standing grants too, so a project grant
         // change advances its served revision exactly as a workspace grant change does.
@@ -16595,19 +16604,16 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
     }
 
     async fn attach(&mut self, workspace: WorkspaceName, options: AttachOptions) -> Result<()> {
-        use crate::storage::lifecycle::{MountIntent, Substrate};
+        use crate::storage::lifecycle::MountIntent;
         self.validate_binding().await?;
         let current = self.current(&workspace).await?;
-        let was_detached = matches!(
-            current.derived.mount_state,
-            crate::storage::lifecycle::MountState::Detached
-        );
         if is_git_worktree(&current.metadata) {
             self.require_main_mounted_for_git_worktree(&workspace)
                 .await?;
         }
-        self.substrate
-            .ensure_mounted(
+        let settled = self
+            .substrate
+            .ensure_attached(
                 &current.derived.workspace,
                 MountIntent {
                     browse: options.browse,
@@ -16618,7 +16624,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         // An attach of a mounted workspace attaches nothing (02_workspaces.md, "`cowshed attach` /
         // `cowshed detach`"): its supervisor is for the verbs that run work there, and one of
         // another build still draining its jobs refuses those, never an attach or a `path`.
-        if was_detached {
+        if matches!(settled, crate::storage::apfs::MountSettled::Attached(_)) {
             self.ensure_supervisor(&workspace).await?;
         }
         // `observed` is where the caller actually stands, which is the only evidence that a
@@ -17799,18 +17805,51 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                 "choose an unassigned workspace slot",
             )
         })?;
-        let mut metadata = current.metadata;
-        retain_port_authority(&mut metadata.grants, block);
-        metadata.grants.revision = metadata
-            .grants
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| CowshedError::internal("grant revision overflow"))?;
+        // Every grants writer rewrites the record under the image lock, from the record as it
+        // stands then: an attach advancing the revision meanwhile is kept, and a port change the
+        // reservation above did not see refuses.
+        let previous = current.metadata.grants;
+        let incarnation = current.metadata.workspace_incarnation;
+        let lock_path = self
+            .layout
+            .canonical_image(&workspace)
+            .map_err(native_integrity_error)?
+            .lock()
+            .to_owned();
         let image = current.image;
-        crate::storage::lifecycle::dispatch_blocking(move || metadata.write_for_image(&image))
+        self.substrate
+            .dispatch_with_image_lock(
+                lock_path,
+                crate::api::held_lock::LockHolding::of(
+                    crate::api::held_lock::LockOperation::Grant,
+                    &workspace,
+                ),
+                move || -> Result<()> {
+                    let mut metadata =
+                        crate::metadata::DetachedWorkspaceMetadata::read_for_image(&image)
+                            .map_err(native_integrity_error)?;
+                    if metadata.workspace_incarnation != incarnation
+                        || metadata.grants.port_block != previous.port_block
+                        || metadata.grants.retained_port_blocks != previous.retained_port_blocks
+                    {
+                        return Err(CowshedError::conflict(
+                            "workspace port allocation changed during its slot assignment",
+                            "assign the slot again",
+                        ));
+                    }
+                    retain_port_authority(&mut metadata.grants, block);
+                    metadata.grants.revision = metadata
+                        .grants
+                        .revision
+                        .checked_add(1)
+                        .ok_or_else(|| CowshedError::internal("grant revision overflow"))?;
+                    metadata
+                        .write_for_image(&image)
+                        .map_err(native_integrity_error)
+                },
+            )
             .await
-            .map_err(|error| CowshedError::internal(error.to_string()))?
-            .map_err(native_integrity_error)?;
+            .map_err(native_storage_error)??;
         if self.supervisors.contains_key(&workspace) {
             drop(self.stop_supervisor(&workspace).await?);
             self.ensure_supervisor(&workspace).await?;

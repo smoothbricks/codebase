@@ -2033,7 +2033,7 @@ where
                     ExistingLocks::Held(_guard) => {
                         host.recover_pending(&config, locks)?;
                         settle_mount(host.as_ref(), &config, &workspace, MountIntent::default())
-                            .map(Some)
+                            .map(|settled| Some(settled.into_mount_point()))
                     }
                     ExistingLocks::Absent(lock) => Err(ApfsStorageError::WorkspaceGone(lock)),
                     ExistingLocks::Busy => {
@@ -2078,6 +2078,9 @@ where
                     ExistingLocks::Busy => None,
                     ExistingLocks::Absent(_) => return Ok(Remount::Standing),
                 };
+                // The identity read before this pass may be a revision behind the record: the
+                // probe and the settle read the one published now.
+                let workspace = published_now(host.as_ref(), &workspace)?;
                 let Some(device) = host.lost_mount(&workspace, &mount_point)? else {
                     return Ok(Remount::Standing);
                 };
@@ -2173,8 +2176,30 @@ where
                 };
                 host.recover_pending(&config, locks)?;
                 settle_mount(host.as_ref(), &config, &workspace, MountIntent::default())
+                    .map(MountSettled::into_mount_point)
             })
             .await
+    }
+
+    /// [`Substrate::ensure_mounted`], answering whether this call attached the workspace or found
+    /// it mounted: an attach of a mounted workspace attaches nothing (02_workspaces.md), so what
+    /// follows an attach is decided here, under the lock, never from a read made before it.
+    pub(crate) async fn ensure_attached(
+        &self,
+        workspace: &LifecycleWorkspace,
+        intent: MountIntent,
+    ) -> Result<MountSettled, ApfsStorageError> {
+        let lock_paths = vec![workspace_lock_path(
+            &self.config,
+            workspace.repo(),
+            workspace.name(),
+        )?];
+        let workspace = workspace.clone();
+        let holding = LockHolding::of(LockOperation::Mount, workspace.name());
+        self.dispatch_with_locks(lock_paths, holding, true, move |host, config| {
+            settle_mount(host.as_ref(), &config, &workspace, intent)
+        })
+        .await
     }
 
     async fn execute<P: ImmutablePlan>(&self, plan: &P) -> Result<Applied, ApfsStorageError> {
@@ -2340,17 +2365,9 @@ where
         workspace: &LifecycleWorkspace,
         intent: MountIntent,
     ) -> Result<PathBuf, Self::Error> {
-        let lock_paths = vec![workspace_lock_path(
-            &self.config,
-            workspace.repo(),
-            workspace.name(),
-        )?];
-        let workspace = workspace.clone();
-        let holding = LockHolding::of(LockOperation::Mount, workspace.name());
-        self.dispatch_with_locks(lock_paths, holding, true, move |host, config| {
-            settle_mount(host.as_ref(), &config, &workspace, intent)
-        })
-        .await
+        self.ensure_attached(workspace, intent)
+            .await
+            .map(MountSettled::into_mount_point)
     }
 
     async fn unmount(&self, workspace: &LifecycleWorkspace) -> Result<(), Self::Error> {
@@ -3444,9 +3461,26 @@ pub enum Remount {
     Locked { device: String },
 }
 
+/// How [`settle_mount`] left a workspace mounted at its mount point.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum MountSettled {
+    /// This settle attached and mounted it, and advanced its grant revision.
+    Attached(PathBuf),
+    /// It already stood mounted: nothing was attached or advanced.
+    Standing(PathBuf),
+}
+
+impl MountSettled {
+    pub(crate) fn into_mount_point(self) -> PathBuf {
+        match self {
+            Self::Attached(mount_point) | Self::Standing(mount_point) => mount_point,
+        }
+    }
+}
+
 /// Settle `requested`'s mount under its image lock, which the caller holds: heal a mount the
 /// kernel no longer honours, mount a detached image, validate the marker, and settle the
-/// checkout's build link. Answers the mount point.
+/// checkout's build link. Answers the mount point and whether this settle attached it.
 ///
 /// The caller read `requested` before it took the lock, and a grant change or another process's
 /// attach may have advanced its revision since; the settle acts on the identity published under
@@ -3459,7 +3493,7 @@ fn settle_mount<H: ApfsExecutionHost>(
     config: &ApfsSubstrateConfig,
     requested: &LifecycleWorkspace,
     intent: MountIntent,
-) -> Result<PathBuf, ApfsStorageError> {
+) -> Result<MountSettled, ApfsStorageError> {
     let workspace = &published_now(host, requested)?;
     let mount_point = mount_point(config, workspace)?;
     host.heal_mount(workspace, &mount_point)?;
@@ -3467,24 +3501,27 @@ fn settle_mount<H: ApfsExecutionHost>(
     if matches!(state, MountState::Mounted { .. }) {
         host.validate_marker(&mount_point, &MarkerExpectation::owned(config, workspace))?;
         host.ensure_linked_build_volume(workspace, &mount_point)?;
-        return Ok(mount_point);
+        return Ok(MountSettled::Standing(mount_point));
     }
     let canonical = canonical_image_path(config, workspace)?;
+    // The revision advances before the attach: a process that dies between them leaves an advance
+    // nothing attached for, which costs a session reinstall, where the reverse order would leave
+    // a mount whose attach no revision recorded, fenced by its session's tombstone.
+    advance_revision(host, &canonical, workspace)?;
     let attachment = host.attach_mounted(
         &canonical,
         &mount_point,
         MountAccess::ReadWrite,
         intent.browse,
     )?;
-    if let Err(primary) = host
-        .validate_marker(&mount_point, &MarkerExpectation::owned(config, workspace))
-        .and_then(|()| advance_revision(host, &canonical, workspace))
+    if let Err(primary) =
+        host.validate_marker(&mount_point, &MarkerExpectation::owned(config, workspace))
     {
         return detach_after_failure(host, attachment, primary, "mount workspace");
     }
     host.retain_mounted(workspace, attachment)?;
     host.ensure_linked_build_volume(workspace, &mount_point)?;
-    Ok(mount_point)
+    Ok(MountSettled::Attached(mount_point))
 }
 
 /// `requested` as its record publishes it now. The incarnation is the volume: a revision a

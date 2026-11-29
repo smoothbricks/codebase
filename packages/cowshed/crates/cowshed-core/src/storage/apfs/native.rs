@@ -3248,16 +3248,32 @@ where
     /// Leave a freshly attached image in the mount state its verb found the workspace in: mounted
     /// with its marker validated, or released again. A failed mount or marker check releases the
     /// attachment and reports the failure under `operation`.
+    /// Advance `workspace`'s grant revision before the attach that puts it back on its mount
+    /// (05_gateway.md, "every attach advances"), from its record as it stands under the held lock:
+    /// a defragment or resize detached it, and a session removed meanwhile left a tombstone at the
+    /// revision it had.
+    fn advance_before_attach(
+        &self,
+        workspace: &LifecycleWorkspace,
+        image: &Path,
+    ) -> Result<(), ApfsStorageError> {
+        let published = super::published_now(self, workspace)?;
+        super::advance_revision(self, image, &published)
+    }
     fn hand_back_attachment(
         &self,
         workspace: &LifecycleWorkspace,
         attachment: AttachedImage,
+        image: &Path,
         mount_point: &Path,
         was_mounted: bool,
         operation: &'static str,
     ) -> Result<(), ApfsStorageError> {
         if !was_mounted {
             return self.detach_attachment(&attachment, DetachIntent::Release);
+        }
+        if let Err(primary) = self.advance_before_attach(workspace, image) {
+            return Err(self.abandon_attachment(attachment, primary, operation));
         }
         if let Err(primary) = self
             .backend
@@ -3305,6 +3321,13 @@ where
         cleanup: &'static str,
         operation: &'static str,
     ) -> ApfsStorageError {
+        if let Err(remount) = self.advance_before_attach(workspace, image) {
+            return ApfsStorageError::Cleanup {
+                operation,
+                primary: Box::new(primary),
+                cleanup: Box::new(remount),
+            };
+        }
         match self
             .backend
             .attach_mounted(image, mount_point, MountAccess::ReadWrite, false)
@@ -4099,8 +4122,9 @@ where
                 workspace.incarnation(),
             )
             || !matches!(
-                self.workspace_mount_state(workspace)?,
-                MountState::Mounted { .. }
+                self.workspace_snapshot(workspace.repo(), workspace.name())?,
+                Some((derived, _)) if derived.workspace == *workspace
+                    && matches!(derived.mount_state, MountState::Mounted { .. })
             )
         {
             return Ok(false);
@@ -4393,6 +4417,7 @@ where
         self.hand_back_attachment(
             workspace,
             attachment,
+            image,
             mount_point,
             was_mounted,
             RESIZE_CLEANUP,
@@ -4456,6 +4481,7 @@ where
         };
 
         if was_mounted {
+            self.advance_before_attach(workspace, image)?;
             let (attachment, _) =
                 self.backend
                     .attach_mounted(image, mount_point, MountAccess::ReadWrite, false)?;
