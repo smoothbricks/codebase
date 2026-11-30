@@ -7845,45 +7845,70 @@ self.finish_retire_intent(&workspace).await?;
             mount_point: self.workspace_mount_path(name)?,
             image: workspace.image.clone(),
         };
-        let mounted = match &workspace.derived.mount_state {
-            crate::storage::lifecycle::MountState::Mounted { .. } => true,
-            crate::storage::lifecycle::MountState::Detached => false,
-            // Neither copy is provably this workspace's to rewrite: its marker is not in reach and
-            // its image may still be attached. The workspace's own failure, said with the others.
-            crate::storage::lifecycle::MountState::Unproven(refusal) => {
-                return Err(native_storage_error(refusal.clone().into()));
-            }
-        };
         let rewrite_root = project_root.to_owned();
         let repo_id = self.descriptor.repo_id.clone();
         let incarnation = workspace.derived.workspace.incarnation().clone();
-        let image = workspace.image.clone();
         let repaired = name.clone();
-        self.rewrite_record_locked(name, move || -> Result<()> {
-            // The workspace read before the lock may have been replaced since: its successor's
-            // record is not this repair's to write.
-            let published = crate::metadata::DetachedWorkspaceMetadata::read_for_image(&image)
-                .map_err(native_integrity_error)?;
-            if published.workspace_incarnation != incarnation {
-                return Err(replaced_while_settling(&repaired));
-            }
-            // Identity moves with the project root because both are the same kind of fact: this
-            // workspace's own record of the project it belongs to. A mounted workspace has both
-            // copies in reach, the in-image marker and the store-side sidecar; a detached one has
-            // only the sidecar, and its marker keeps naming an identity the binding records as
-            // former until it is next attached and lands here with the marker in reach.
-            let rewrite = || -> std::result::Result<(), crate::metadata::MetadataError> {
-                if mounted {
-                    record.rewrite_project_root(&rewrite_root)?;
-                    record.rewrite_repo_id(&repo_id).map(|_| ())
-                } else {
-                    record.rewrite_detached_project_root(&rewrite_root)?;
-                    record.rewrite_detached_repo_id(&repo_id).map(|_| ())
-                }
-            };
-            rewrite().map_err(native_integrity_error)
-        })
-        .await??;
+        let repaired_repo = workspace.derived.workspace.repo().clone();
+        let lock_path = self
+            .layout
+            .canonical_image(name)
+            .map_err(native_integrity_error)?
+            .lock()
+            .to_owned();
+        // The record's sidecar is also the grants record an attach advances under this lock, and
+        // which copies of the record are in reach is the workspace's mount posture: both are read
+        // under the lock, never taken from the read made before it.
+        let mounted = self
+            .substrate
+            .dispatch_on_host_with_image_lock(
+                lock_path,
+                crate::api::held_lock::LockHolding::of(
+                    crate::api::held_lock::LockOperation::Mount,
+                    name,
+                ),
+                move |host| -> std::result::Result<
+                    Result<bool>,
+                    crate::storage::apfs::ApfsStorageError,
+                > {
+                    // The workspace read before the lock may have been replaced since: its
+                    // successor's record is not this repair's to write.
+                    let Some(published) = host
+                        .published_workspace(&repaired_repo, &repaired)?
+                        .filter(|published| *published.incarnation() == incarnation)
+                    else {
+                        return Ok(Err(replaced_while_settling(&repaired)));
+                    };
+                    let mounted = match host.workspace_mount_state(&published)? {
+                        crate::storage::lifecycle::MountState::Mounted { .. } => true,
+                        crate::storage::lifecycle::MountState::Detached => false,
+                        // Neither copy is provably this workspace's to rewrite: its marker is not
+                        // in reach and its image may still be attached. The workspace's own
+                        // failure, said with the others.
+                        crate::storage::lifecycle::MountState::Unproven(refusal) => {
+                            return Ok(Err(native_storage_error(refusal.into())));
+                        }
+                    };
+                    // Identity moves with the project root because both are the same kind of
+                    // fact: this workspace's own record of the project it belongs to. A mounted
+                    // workspace has both copies in reach, the in-image marker and the store-side
+                    // sidecar; a detached one has only the sidecar, and its marker keeps naming an
+                    // identity the binding records as former until it is next attached and lands
+                    // here with the marker in reach.
+                    let rewrite = || -> std::result::Result<(), crate::metadata::MetadataError> {
+                        if mounted {
+                            record.rewrite_project_root(&rewrite_root)?;
+                            record.rewrite_repo_id(&repo_id).map(|_| ())
+                        } else {
+                            record.rewrite_detached_project_root(&rewrite_root)?;
+                            record.rewrite_detached_repo_id(&repo_id).map(|_| ())
+                        }
+                    };
+                    Ok(rewrite().map(|()| mounted).map_err(native_integrity_error))
+                },
+            )
+            .await
+            .map_err(native_storage_error)??;
         if !mounted {
             return Ok(());
         }

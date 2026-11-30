@@ -3493,19 +3493,19 @@ fn settle_mount<H: ApfsExecutionHost>(
     let mut workspace = published_now(host, requested)?;
     let mount_point = mount_point(config, &workspace)?;
     let canonical = canonical_image_path(config, &workspace)?;
-    // Whatever mounts a detached workspace here is its attach, and the revision advances before
-    // it: the heal of a dataset whose mount was lost, or the attach below. A process that dies in
-    // between leaves an advance nothing attached for, which costs a session reinstall, where the
-    // reverse order would leave a mount whose attach no revision recorded, fenced by its
-    // session's tombstone. A posture the read cannot prove (an empty mountpoint where a dataset's
-    // mount was lost, a mount with the wrong flags) is the heal's to repair, not this read's to
-    // refuse, and its sessions were held, not removed (05_gateway.md, an unproven mount): the
-    // read after the heal answers for it.
-    let attaching = matches!(
+    // Whatever mounts the workspace here is its attach, and the revision advances before it: the
+    // heal of a dataset whose mount was lost (05_gateway.md, "Lost mounts"), or the attach below.
+    // Only a workspace that stands proven mounted is left as it is. A process that dies in between
+    // leaves an advance nothing attached for, which costs a session reinstall, where the reverse
+    // order would leave a mount whose attach no revision recorded, fenced by its session's
+    // tombstone. A posture this read cannot prove (an empty mountpoint where a dataset's mount
+    // was lost, a mount with the wrong flags) is the heal's to repair, not the read's to refuse:
+    // the read after the heal answers for it.
+    let standing = matches!(
         host.workspace_mount_state(&workspace),
-        Ok(MountState::Detached)
+        Ok(MountState::Mounted { .. })
     );
-    if attaching {
+    if !standing {
         workspace = advance_revision(host, &canonical, &workspace)?;
     }
     let workspace = &workspace;
@@ -3514,17 +3514,17 @@ fn settle_mount<H: ApfsExecutionHost>(
     if matches!(state, MountState::Mounted { .. }) {
         host.validate_marker(&mount_point, &MarkerExpectation::owned(config, workspace))?;
         host.ensure_linked_build_volume(workspace, &mount_point)?;
-        return Ok(if attaching {
-            MountSettled::Attached(mount_point)
-        } else {
+        return Ok(if standing {
             MountSettled::Standing(mount_point)
+        } else {
+            MountSettled::Attached(mount_point)
         });
     }
     // The heal released a mount the kernel no longer honoured: mounting it again is an attach.
-    let advanced = if attaching {
-        None
-    } else {
+    let advanced = if standing {
         Some(advance_revision(host, &canonical, workspace)?)
+    } else {
+        None
     };
     let workspace = advanced.as_ref().unwrap_or(workspace);
     let attachment = host.attach_mounted(

@@ -2039,8 +2039,8 @@ async fn a_heal_that_mounts_a_detached_workspace_advances_it() {
 }
 
 /// A posture the read cannot prove before the heal (a dataset's lost mount leaves an empty
-/// mountpoint) is the heal's to repair: the settle does not refuse it, and since an unproven
-/// workspace's sessions are held rather than removed, nothing is advanced for it.
+/// mountpoint) is the heal's to repair, not the read's to refuse, and the heal that mounts it is
+/// its attach: the revision advances once, before it (05_gateway.md, "Lost mounts").
 #[tokio::test]
 async fn a_posture_only_the_heal_can_prove_is_healed_not_refused() {
     let host = FakeHost::default();
@@ -2054,7 +2054,7 @@ async fn a_posture_only_the_heal_can_prove_is_healed_not_refused() {
         .await
         .expect("the heal repairs what the read could not prove");
 
-    assert_eq!(host.published(&unproven), Some(unproven.clone()));
+    assert_eq!(host.published(&unproven), Some(advanced(&unproven)));
 }
 //#endregion smoo/cowshed!n/every-attach-advances
 
