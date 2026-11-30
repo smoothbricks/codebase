@@ -49,9 +49,9 @@
       "default": "./dist/ts/src/wasm.js"
     },
     "./arrow": {
-      "types": "./dist/ts/arrow/index.d.ts",
-      "import": "./dist/ts/arrow/index.js",
-      "default": "./dist/ts/arrow/index.js"
+      "types": "./dist/ts/src/arrow/index.d.ts",
+      "import": "./dist/ts/src/arrow/index.js",
+      "default": "./dist/ts/src/arrow/index.js"
     },
     "./arrow/source": {
       "types": "./src/arrow/index.ts",
