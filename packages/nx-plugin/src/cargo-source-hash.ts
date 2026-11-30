@@ -660,6 +660,12 @@ async function resolveAndCache(
           if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
         }
       }
+      // A target Cargo answered with that is gone before the key is taken (a root `build.rs` or `src/lib.rs` that came
+      // and went) would key its answer under the tree without it: answered again, it leaves the new answer.
+      const answered = new Set((inputs?.local ?? []).flatMap((pkg) => pkg.sources));
+      for (const source of cargo.local.flatMap((pkg) => pkg.sources)) {
+        if (!answered.has(source) && !existsSync(source)) changed = true;
+      }
       if (changed) {
         inputs = cargo;
         continue;
@@ -1250,13 +1256,20 @@ function targetDirectories(root: string, cargo: CargoResolve, indexed: ReadonlyS
   ];
   for (const source of known) {
     const directory = dirname(source);
-    if ([...listed].some((top) => directory === top || directory.startsWith(`${top}${sep}`))) {
+    if (isBelowAny(directory, listed)) {
       directories.add(directory);
     }
   }
   return directories;
 }
 
+/** Whether `directory` is one of `tops` or below one, by walking its ancestors once. */
+function isBelowAny(directory: string, tops: ReadonlySet<string>): boolean {
+  for (let current = directory; ; current = dirname(current)) {
+    if (tops.has(current)) return true;
+    if (dirname(current) === current) return false;
+  }
+}
 function isManifest(file: string): boolean {
   return file === 'Cargo.toml' || file.endsWith('/Cargo.toml');
 }
