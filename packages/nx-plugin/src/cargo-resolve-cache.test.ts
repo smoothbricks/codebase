@@ -701,6 +701,40 @@ it('resolves again exactly once when an input changes, and zero times for unchan
   });
 });
 
+it('a target Cargo discovers by layout, added, resolves again before its graph names it', async () => {
+  await withCannedWorkspace(async ({ workspace, cargo, answer, members }) => {
+    await answer('cold');
+    expect(await members()).toEqual(['cold']);
+    expect(await spawned(cargo)).toBe(1);
+
+    // `cargo metadata` lists `tests/nan_witness.rs` as a target though no manifest changed.
+    await put(workspace, 'crates/leaf/tests/nan_witness.rs', '#[test]\nfn nan() {}\n');
+    await answer('added');
+    expect(await members()).toEqual(['added']);
+    expect(await spawned(cargo)).toBe(2);
+
+    // Its contents are no resolution input.
+    await put(workspace, 'crates/leaf/tests/nan_witness.rs', '#[test]\nfn nan_again() {}\n');
+    await answer('trap');
+    expect(await members()).toEqual(['added']);
+    expect(await spawned(cargo)).toBe(2);
+  });
+});
+
+it('a target Cargo discovers by layout, removed, resolves again instead of naming a file that is gone', async () => {
+  await withCannedWorkspace(async ({ workspace, cargo, answer, members }) => {
+    await put(workspace, 'crates/leaf/tests/nan_witness.rs', '#[test]\nfn nan() {}\n');
+    await answer('with-target');
+    expect(await members()).toEqual(['with-target']);
+    expect(await spawned(cargo)).toBe(1);
+
+    await rm(join(workspace, 'crates/leaf/tests/nan_witness.rs'));
+    await answer('without-target');
+    expect(await members()).toEqual(['without-target']);
+    expect(await spawned(cargo)).toBe(2);
+  });
+});
+
 it('a resolution input read failure is not a missing file or a reusable answer', async () => {
   await withCannedWorkspace(async ({ workspace, manifest, cargo, answer }) => {
     // Use the graph caller's inventory so this tests the resolution reader,

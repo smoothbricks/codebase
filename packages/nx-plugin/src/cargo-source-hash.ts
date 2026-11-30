@@ -14,7 +14,7 @@ import {
 import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import type { Readable } from 'node:stream';
 import {
   buildClosure,
@@ -358,7 +358,9 @@ export const CARGO_RESOLVE_BOUND_MS = 300_000;
  * member must invalidate resolution even when Cargo.lock did not change.
  * Graph callers supply Nx's already-current index; standalone hash callers
  * take a fresh native snapshot. File contents below are read directly so an
- * edit within Nx's mtime granularity cannot reuse a stale resolution.
+ * edit within Nx's mtime granularity cannot reuse a stale resolution. Only the
+ * index's manifests are read here: its discovered targets key by membership
+ * ({@link resolutionKey}).
  */
 export function resolutionFiles(
   root: string,
@@ -367,7 +369,7 @@ export function resolutionFiles(
   indexed: ReadonlySet<string>,
 ): ReadonlySet<string> {
   const paths = new Set<string>([manifest]);
-  for (const file of indexed) paths.add(resolve(root, file));
+  for (const file of indexed) if (isManifest(file)) paths.add(resolve(root, file));
   for (const pkg of cargo?.local ?? []) {
     paths.add(pkg.manifest);
     paths.add(pkg.governingManifest);
@@ -454,6 +456,11 @@ export function resolutionKey(
     }
     hash.update('\0');
   }
+  // Which targets Cargo discovers by layout is part of what it resolves (`cargo metadata` lists each with its
+  // `src_path`), and what they hold is not: their membership, never their bytes, keys the resolution.
+  for (const target of [...indexed].filter((file) => !isManifest(file)).sort()) {
+    hash.update('target\0').update(target).update('\0');
+  }
   return hash.digest('hex');
 }
 
@@ -518,8 +525,7 @@ export async function readCargoResolve(
   try {
     const root = await realpath(cwd);
     manifest = await realpath(manifest);
-    const index =
-      indexed ?? new Set(new WorkspaceContext(root, workspaceDataDirectoryForWorkspace(root)).glob(['**/Cargo.toml']));
+    const index = indexed ?? resolutionIndexOf(root);
     const { identity, directory } = cargoResolveCache(root, manifest);
     const file = join(directory, 'entry.cache');
     let state = resolves.get(identity);
@@ -1202,6 +1208,51 @@ export interface CargoSourceIndex {
   readonly packageDirectories: ReadonlySet<string>;
   /** Nx's content hash of every indexed `.rs` file. */
   readonly rustSources: ReadonlyMap<string, string>;
+  /**
+   * What Cargo resolution is keyed on from the index: every manifest, and every `.rs` file Cargo makes a target of by
+   * its place in a package (`discoveredTargets`), relative to the workspace root.
+   */
+  readonly resolution: ReadonlySet<string>;
+}
+
+function isManifest(file: string): boolean {
+  return file === 'Cargo.toml' || file.endsWith('/Cargo.toml');
+}
+
+/**
+ * A path, relative to its package's directory, that Cargo makes a target of by layout alone (autobins, autotests,
+ * autoexamples, autobenches, the build script): adding or removing such a file changes what `cargo metadata` answers
+ * even though no manifest changed.
+ */
+const DISCOVERED_TARGET =
+  /^(?:src\/(?:main|lib)\.rs|build\.rs|src\/bin\/[^/]+(?:\.rs|\/main\.rs)|(?:examples|tests|benches)\/[^/]+(?:\.rs|\/main\.rs))$/;
+
+/**
+ * The indexed `.rs` files of `sources` (workspace-relative) that Cargo discovers as targets of the package whose
+ * directory is nearest above them among `manifests`.
+ */
+export function discoveredTargets(manifests: ReadonlySet<string>, sources: Iterable<string>): ReadonlySet<string> {
+  const packages = new Set<string>();
+  for (const manifest of manifests) packages.add(posix.dirname(manifest));
+  const targets = new Set<string>();
+  for (const source of sources) {
+    for (let directory = posix.dirname(source); ; directory = posix.dirname(directory)) {
+      if (packages.has(directory)) {
+        const relative = directory === '.' ? source : source.slice(directory.length + 1);
+        if (DISCOVERED_TARGET.test(relative)) targets.add(source);
+        break;
+      }
+      if (directory === '.') break;
+    }
+  }
+  return targets;
+}
+
+/** The resolution index of a fresh native snapshot, for callers that hold no graph's index. */
+function resolutionIndexOf(root: string): ReadonlySet<string> {
+  const context = new WorkspaceContext(root, workspaceDataDirectoryForWorkspace(root));
+  const manifests: ReadonlySet<string> = new Set<string>(context.glob(['**/Cargo.toml']));
+  return new Set<string>([...manifests, ...discoveredTargets(manifests, context.glob(['**/*.rs']))]);
 }
 
 /** {@link CargoSourceIndex} of Nx's file data (workspace-relative paths and content hashes) under the canonical `root`. */
@@ -1209,15 +1260,18 @@ export function cargoSourceIndex(root: string, files: Iterable<FileData>): Cargo
   const manifests = new Set<string>();
   const packageDirectories = new Set<string>();
   const rustSources = new Map<string, string>();
+  const rustFiles: string[] = [];
   for (const { file, hash } of files) {
-    if (file === 'Cargo.toml' || file.endsWith('/Cargo.toml')) {
+    if (isManifest(file)) {
       manifests.add(file);
       packageDirectories.add(dirname(join(root, file)));
     } else if (file.endsWith('.rs')) {
       rustSources.set(join(root, file), hash);
+      rustFiles.push(file);
     }
   }
-  return { manifests, packageDirectories, rustSources };
+  const resolution = new Set([...manifests, ...discoveredTargets(manifests, rustFiles)]);
+  return { manifests, packageDirectories, rustSources, resolution };
 }
 
 /**

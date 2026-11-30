@@ -573,13 +573,15 @@ source replacement, credentials, and toolchain settings; forwarding it with `--c
 access may consequently wait on Cargo's package-cache lock, which Cargo arbitrates itself; Nx adds no ordering for it.
 
 Graph inference persists locked, offline Cargo resolution in Nx's workspace-data directory. Its content key includes the
-canonical workspace and manifest paths, the complete indexed manifest set, local path-dependency and governing
-manifests, lockfiles, Cargo configuration (including ancestor and `CARGO_HOME` configuration), toolchain pins, the
-resolved Cargo executable, and explicit rustup toolchain selection. The rustup home is keyed as the home in effect:
-`RUSTUP_HOME` unset, empty or naming `~/.rustup` is one selection, so a host job and a sandbox lent the same home share
-the entry; any other selected home is a distinct input, existing or not. Changing only Rust sources, other files, or
-file timestamps reuses the resolved closure without starting Cargo. The configuration identity here is a local
-resolution-cache key, not a machine-specific task input.
+canonical workspace and manifest paths, the complete indexed manifest set, the indexed set of Rust sources Cargo makes
+targets of by layout (`src/main.rs`, `src/lib.rs`, `build.rs`, `src/bin`, `examples`, `tests` and `benches`), by name,
+local path-dependency and governing manifests, lockfiles, Cargo configuration (including ancestor and `CARGO_HOME`
+configuration), toolchain pins, the resolved Cargo executable, and explicit rustup toolchain selection. The rustup home
+is keyed as the home in effect: `RUSTUP_HOME` unset, empty or naming `~/.rustup` is one selection, so a host job and a
+sandbox lent the same home share the entry; any other selected home is a distinct input, existing or not. Adding or
+removing a discovered target resolves again, since `cargo metadata` lists it; changing only the contents of Rust
+sources, other files, or file timestamps reuses the resolved closure without starting Cargo. The configuration identity
+here is a local resolution-cache key, not a machine-specific task input.
 
 Concurrent graph computations share one in-flight resolution per workspace. A native Nx file lock serializes workers;
 after acquiring it, a worker checks the persisted result again before starting Cargo. A caller with changed inputs waits

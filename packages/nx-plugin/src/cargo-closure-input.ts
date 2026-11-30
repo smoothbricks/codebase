@@ -120,7 +120,7 @@ export async function resolveCargoClosureSource(
   compiledFilesCache: Map<string, CompiledCargoInput[]>,
 ): Promise<CargoClosureSource> {
   const [root, sources] = await Promise.all([realpath(workspaceRoot), indexed]);
-  const cargo = await readCargoResolve(join(root, manifest), root, sources.manifests);
+  const cargo = await readCargoResolve(join(root, manifest), root, sources.resolution);
   return { manifest, workspaceRoot, root, cargo, indexed: sources.manifests, sources, compiledFilesCache };
 }
 
