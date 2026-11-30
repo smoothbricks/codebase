@@ -735,6 +735,22 @@ it('a target Cargo discovers by layout, removed, resolves again instead of namin
   });
 });
 
+it('a target that comes and goes while Cargo reads the tree is answered by a resolution after it', async () => {
+  await withCannedWorkspace(async ({ workspace, manifest, cargo, answer }) => {
+    await mkdir(join(workspace, 'crates/leaf/tests'), { recursive: true });
+    await answer('during');
+    await cargo.beforeAnswer.close();
+    const first = readCargoResolve(manifest, workspace);
+    await cargo.waitForRuns((runs) => runs.read === 1, 'the first cargo child to read the workspace');
+    // Gone again before the key is taken: only the directory that held it says it was there.
+    await put(workspace, 'crates/leaf/tests/flicker.rs', '#[test]\nfn flicker() {}\n');
+    await rm(join(workspace, 'crates/leaf/tests/flicker.rs'));
+    await answer('after');
+    await cargo.beforeAnswer.open();
+    expect([...(await first).members]).toEqual(['after']);
+    expect(await spawned(cargo)).toBe(2);
+  });
+});
 it('a resolution input read failure is not a missing file or a reusable answer', async () => {
   await withCannedWorkspace(async ({ workspace, manifest, cargo, answer }) => {
     // Use the graph caller's inventory so this tests the resolution reader,

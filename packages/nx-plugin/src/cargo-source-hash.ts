@@ -650,6 +650,16 @@ async function resolveAndCache(
           if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
         }
       }
+      // A target that appeared or vanished while Cargo read the tree, and was back as it was before the key was
+      // taken, leaves no trace in the key: the directory that holds it does. Each directory Cargo discovers targets
+      // in, and each that holds a known target path, changed during the flight replays it.
+      for (const directory of targetDirectories(root, cargo, indexed)) {
+        try {
+          if ((await stat(directory)).mtimeMs >= started) changed = true;
+        } catch (error) {
+          if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+        }
+      }
       if (changed) {
         inputs = cargo;
         continue;
@@ -1220,6 +1230,31 @@ export interface CargoSourceIndex {
    * its place in a package (`discoveredTargets`), relative to the workspace root.
    */
   readonly resolution: ReadonlySet<string>;
+}
+
+/**
+ * The directories whose listing decides which targets Cargo discovers or answered with: each local package's
+ * `src/bin`, `examples`, `tests` and `benches`, and the directory of every known target path below them. A package
+ * root and its `src` hold a fixed set of target names (`build.rs`, `src/main.rs`, `src/lib.rs`) beside files every
+ * edit rewrites, so they are left to the key's existence check.
+ */
+function targetDirectories(root: string, cargo: CargoResolve, indexed: ReadonlySet<string>): ReadonlySet<string> {
+  const listed = new Set<string>();
+  for (const pkg of cargo.local) {
+    for (const directory of ['src/bin', 'examples', 'tests', 'benches']) listed.add(join(pkg.directory, directory));
+  }
+  const directories = new Set<string>(listed);
+  const known = [
+    ...cargo.local.flatMap((pkg) => pkg.sources),
+    ...[...indexed].filter((file) => !isManifest(file)).map((file) => resolve(root, file)),
+  ];
+  for (const source of known) {
+    const directory = dirname(source);
+    if ([...listed].some((top) => directory === top || directory.startsWith(`${top}${sep}`))) {
+      directories.add(directory);
+    }
+  }
+  return directories;
 }
 
 function isManifest(file: string): boolean {
