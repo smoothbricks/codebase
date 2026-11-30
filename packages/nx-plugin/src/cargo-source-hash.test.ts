@@ -29,6 +29,7 @@ import {
   type CargoResolve,
   cargoFromMetadata,
   compiledInFiles,
+  discoveredTargets,
   hashCargoInputs,
   hashCargoPathInputs,
   resolutionKey,
@@ -897,6 +898,61 @@ it('keeps literal discovery exact and refuses unreadable sources', async () => {
     await expect(hashCargoInputs(cargo, root, { includeWorkspace: true })).rejects.toThrow('EACCES');
   } finally {
     await chmod(source, 0o600);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('a target Cargo discovers in a package is its target even below a nested manifest', () => {
+  const manifests = new Set(['Cargo.toml', 'tests/probe/Cargo.toml', 'crates/leaf/Cargo.toml']);
+  expect(
+    [
+      ...discoveredTargets(manifests, [
+        'tests/probe/main.rs',
+        'tests/probe/src/lib.rs',
+        'tests/root.rs',
+        'crates/leaf/tests/nan_witness.rs',
+        'crates/leaf/src/helpers/mod.rs',
+        'src/bin/tool/main.rs',
+      ]),
+    ].sort(),
+  ).toEqual([
+    'crates/leaf/tests/nan_witness.rs',
+    'src/bin/tool/main.rs',
+    'tests/probe/main.rs',
+    'tests/probe/src/lib.rs',
+    'tests/root.rs',
+  ]);
+});
+
+it('a target Cargo answered with keys its resolution by whether its source still exists', async () => {
+  const root = await realpath(await mkdtemp(join(outsideTreesTmpdir(), 'cargo-hash-targets-')));
+  try {
+    const manifest = join(root, 'Cargo.toml');
+    await put(root, 'Cargo.toml', '[package]\nname="app"\nversion="0.1.0"\nedition="2021"\n');
+    await put(root, 'src/lib.rs', 'pub fn app() {}\n');
+    // Added after the inventory was read and before Cargo read the tree: only Cargo's answer names it.
+    await put(root, 'tests/late.rs', '#[test]\nfn late() {}\n');
+    const cargo = resolveFrom({
+      packages: [
+        {
+          id: 'app',
+          name: 'app',
+          version: '0.1.0',
+          source: null,
+          manifest_path: manifest,
+          targets: [{ src_path: join(root, 'src/lib.rs') }, { src_path: join(root, 'tests/late.rs') }],
+          governing_manifest_path: manifest,
+        },
+      ],
+      resolve: { nodes: [{ id: 'app', deps: [] }] },
+      workspace_members: ['app'],
+      workspace_root: root,
+    });
+    const inventory = new Set(['Cargo.toml', 'src/lib.rs']);
+    const before = resolutionKey(root, manifest, cargo, inventory);
+    await rm(join(root, 'tests/late.rs'));
+    expect(resolutionKey(root, manifest, cargo, inventory)).not.toBe(before);
+  } finally {
     await rm(root, { recursive: true, force: true });
   }
 });

@@ -3,7 +3,7 @@ import { mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type CargoMetadata, parseCargoMetadata } from '@smoothbricks/build-inputs/cargo-closure';
-import { cargoFromMetadata, cargoResolveCache, resolutionKey } from '../cargo-source-hash.js';
+import { cargoFromMetadata, cargoResolveCache, resolutionIndexOf, resolutionKey } from '../cargo-source-hash.js';
 import { isRecord } from '../type-guards.js';
 
 const RECORDINGS_DIR = fileURLToPath(new URL('./cargo-fixture-recordings', import.meta.url));
@@ -235,7 +235,8 @@ export async function prepareCargoFixture(root: string, options?: CargoFixtureOp
   }
   const fixtureKey = digest.digest('hex').slice(0, 16);
   const recordingPath = join(RECORDINGS_DIR, `${fixtureKey}.json`);
-  const indexed = new Set(manifests);
+  // The inventory graph inference keys under: the manifests and the targets Cargo discovers by layout.
+  const indexed = resolutionIndexOf(canonicalRoot);
 
   let recording: CargoFixtureRecording | null = null;
   try {

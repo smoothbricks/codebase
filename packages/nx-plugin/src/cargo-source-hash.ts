@@ -456,6 +456,15 @@ export function resolutionKey(
     }
     hash.update('\0');
   }
+  // The targets Cargo answered with, by whether their source still exists: one added after the inventory was read but
+  // before Cargo read the tree is named here, so its later removal is seen without the inventory, as is the removal of
+  // an explicitly declared target path.
+  for (const source of [...new Set((cargo?.local ?? []).flatMap((pkg) => pkg.sources))].sort()) {
+    hash
+      .update('source\0')
+      .update(source)
+      .update(existsSync(source) ? '\0present\0' : '\0missing\0');
+  }
   // Which targets Cargo discovers by layout is part of what it resolves (`cargo metadata` lists each with its
   // `src_path`), and what they hold is not: their membership, never their bytes, keys the resolution.
   for (const target of [...indexed].filter((file) => !isManifest(file)).sort()) {
@@ -1228,8 +1237,9 @@ const DISCOVERED_TARGET =
   /^(?:src\/(?:main|lib)\.rs|build\.rs|src\/bin\/[^/]+(?:\.rs|\/main\.rs)|(?:examples|tests|benches)\/[^/]+(?:\.rs|\/main\.rs))$/;
 
 /**
- * The indexed `.rs` files of `sources` (workspace-relative) that Cargo discovers as targets of the package whose
- * directory is nearest above them among `manifests`.
+ * The indexed `.rs` files of `sources` (workspace-relative) that Cargo discovers as targets of a package by layout.
+ * Cargo scans a package's `src/bin`, `examples`, `tests` and `benches` without regard to manifests nested below, so a
+ * file is a target candidate of every package above it, not only of the nearest.
  */
 export function discoveredTargets(manifests: ReadonlySet<string>, sources: Iterable<string>): ReadonlySet<string> {
   const packages = new Set<string>();
@@ -1239,8 +1249,10 @@ export function discoveredTargets(manifests: ReadonlySet<string>, sources: Itera
     for (let directory = posix.dirname(source); ; directory = posix.dirname(directory)) {
       if (packages.has(directory)) {
         const relative = directory === '.' ? source : source.slice(directory.length + 1);
-        if (DISCOVERED_TARGET.test(relative)) targets.add(source);
-        break;
+        if (DISCOVERED_TARGET.test(relative)) {
+          targets.add(source);
+          break;
+        }
       }
       if (directory === '.') break;
     }
@@ -1249,7 +1261,7 @@ export function discoveredTargets(manifests: ReadonlySet<string>, sources: Itera
 }
 
 /** The resolution index of a fresh native snapshot, for callers that hold no graph's index. */
-function resolutionIndexOf(root: string): ReadonlySet<string> {
+export function resolutionIndexOf(root: string): ReadonlySet<string> {
   const context = new WorkspaceContext(root, workspaceDataDirectoryForWorkspace(root));
   const manifests: ReadonlySet<string> = new Set<string>(context.glob(['**/Cargo.toml']));
   return new Set<string>([...manifests, ...discoveredTargets(manifests, context.glob(['**/*.rs']))]);
