@@ -456,19 +456,17 @@ export function resolutionKey(
     }
     hash.update('\0');
   }
-  // The targets Cargo answered with, by whether their source still exists: one added after the inventory was read but
-  // before Cargo read the tree is named here, so its later removal is seen without the inventory, as is the removal of
-  // an explicitly declared target path.
-  for (const source of [...new Set((cargo?.local ?? []).flatMap((pkg) => pkg.sources))].sort()) {
+  // Which targets Cargo makes of the tree is part of what it resolves (`cargo metadata` lists each with its `src_path`),
+  // and what they hold is not: each target path keys by whether it exists, never by its bytes. The paths are the
+  // union of the inventory's discovered targets and Cargo's answer, so a target added or removed while Cargo read the
+  // tree, or an explicitly declared path that comes or goes, keys an answer apart from the tree it did not see.
+  const targets = new Set<string>((cargo?.local ?? []).flatMap((pkg) => pkg.sources));
+  for (const file of indexed) if (!isManifest(file)) targets.add(resolve(root, file));
+  for (const target of [...targets].sort()) {
     hash
-      .update('source\0')
-      .update(source)
-      .update(existsSync(source) ? '\0present\0' : '\0missing\0');
-  }
-  // Which targets Cargo discovers by layout is part of what it resolves (`cargo metadata` lists each with its
-  // `src_path`), and what they hold is not: their membership, never their bytes, keys the resolution.
-  for (const target of [...indexed].filter((file) => !isManifest(file)).sort()) {
-    hash.update('target\0').update(target).update('\0');
+      .update('target\0')
+      .update(target)
+      .update(existsSync(target) ? '\0present\0' : '\0missing\0');
   }
   return hash.digest('hex');
 }
