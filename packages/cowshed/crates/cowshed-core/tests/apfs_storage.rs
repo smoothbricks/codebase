@@ -55,6 +55,8 @@ struct FakeHost {
     fail_extent_proof_once: Arc<AtomicBool>,
     /// The next heal mounts the workspace it heals, as a dataset's lost mount is mounted again.
     heal_remounts_once: Arc<AtomicBool>,
+    /// The workspace's mount reads as unproven until the next heal repairs and mounts it.
+    unproven_until_heal: Arc<AtomicBool>,
     mounted_paths: Arc<Mutex<BTreeSet<PathBuf>>>,
     census: cowshed_core::census::CensusScope,
 }
@@ -68,6 +70,7 @@ impl Default for FakeHost {
             fail_reclaim_once: Arc::default(),
             fail_extent_proof_once: Arc::default(),
             heal_remounts_once: Arc::default(),
+            unproven_until_heal: Arc::default(),
             mounted_paths: Arc::default(),
             census: cowshed_core::census::CensusScope::new(
                 HostNamespace::Test(TestNamespace::mint().expect("a test namespace")),
@@ -195,6 +198,9 @@ impl FakeHost {
 
     fn fail_next_credentials(&self) {
         self.fail_credentials_once.store(true, Ordering::SeqCst);
+    }
+    fn unproven_until_next_heal(&self) {
+        self.unproven_until_heal.store(true, Ordering::SeqCst);
     }
     fn remount_on_next_heal(&self) {
         self.heal_remounts_once.store(true, Ordering::SeqCst);
@@ -567,7 +573,9 @@ impl ApfsExecutionHost for FakeHost {
     }
 
     fn heal_mount(&self, workspace: &LifecycleWorkspace, _: &Path) -> Result<(), ApfsStorageError> {
-        if self.heal_remounts_once.swap(false, Ordering::SeqCst) {
+        if self.heal_remounts_once.swap(false, Ordering::SeqCst)
+            | self.unproven_until_heal.swap(false, Ordering::SeqCst)
+        {
             self.record("heal-remount");
             let mut state = self.state.lock().expect("fake state");
             state.next_mount_id += 1;
@@ -920,6 +928,11 @@ impl ApfsExecutionHost for FakeHost {
         &self,
         workspace: &LifecycleWorkspace,
     ) -> Result<MountState, ApfsStorageError> {
+        if self.unproven_until_heal.load(Ordering::SeqCst) {
+            return Err(ApfsStorageError::Host(
+                "an empty mountpoint carries no marker".to_owned(),
+            ));
+        }
         let state = self.state.lock().expect("fake state");
         let key = (workspace.repo().clone(), workspace.name().clone());
         if !state
@@ -2023,6 +2036,25 @@ async fn a_heal_that_mounts_a_detached_workspace_advances_it() {
             .any(|event| event.starts_with("attach-")),
         "the heal mounted it, so nothing is attached on top"
     );
+}
+
+/// A posture the read cannot prove before the heal (a dataset's lost mount leaves an empty
+/// mountpoint) is the heal's to repair: the settle does not refuse it, and since an unproven
+/// workspace's sessions are held rather than removed, nothing is advanced for it.
+#[tokio::test]
+async fn a_posture_only_the_heal_can_prove_is_healed_not_refused() {
+    let host = FakeHost::default();
+    let substrate = substrate(host.clone(), CountingLane::default());
+    let unproven = workspace("raven", 5);
+    host.seed(&unproven);
+    host.unproven_until_next_heal();
+
+    substrate
+        .ensure_mounted(&unproven, MountIntent { browse: false })
+        .await
+        .expect("the heal repairs what the read could not prove");
+
+    assert_eq!(host.published(&unproven), Some(unproven.clone()));
 }
 //#endregion smoo/cowshed!n/every-attach-advances
 

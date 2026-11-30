@@ -3497,10 +3497,13 @@ fn settle_mount<H: ApfsExecutionHost>(
     // it: the heal of a dataset whose mount was lost, or the attach below. A process that dies in
     // between leaves an advance nothing attached for, which costs a session reinstall, where the
     // reverse order would leave a mount whose attach no revision recorded, fenced by its
-    // session's tombstone.
+    // session's tombstone. A posture the read cannot prove (an empty mountpoint where a dataset's
+    // mount was lost, a mount with the wrong flags) is the heal's to repair, not this read's to
+    // refuse, and its sessions were held, not removed (05_gateway.md, an unproven mount): the
+    // read after the heal answers for it.
     let attaching = matches!(
-        host.workspace_mount_state(&workspace)?,
-        MountState::Detached
+        host.workspace_mount_state(&workspace),
+        Ok(MountState::Detached)
     );
     if attaching {
         workspace = advance_revision(host, &canonical, &workspace)?;

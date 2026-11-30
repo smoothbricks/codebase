@@ -7807,6 +7807,32 @@ self.finish_retire_intent(&workspace).await?;
         ))
     }
 
+    /// Run `rewrite` of `workspace`'s checkout record under its image lock. The record's sidecar
+    /// is also the grants record an attach advances under that lock, so a rewrite from a read made
+    /// outside it could put back the revision before that attach.
+    async fn rewrite_record_locked<T: Send + 'static>(
+        &self,
+        workspace: &WorkspaceName,
+        rewrite: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        let lock_path = self
+            .layout
+            .canonical_image(workspace)
+            .map_err(native_integrity_error)?
+            .lock()
+            .to_owned();
+        self.substrate
+            .dispatch_with_image_lock(
+                lock_path,
+                crate::api::held_lock::LockHolding::of(
+                    crate::api::held_lock::LockOperation::Mount,
+                    workspace,
+                ),
+                rewrite,
+            )
+            .await
+            .map_err(native_storage_error)
+    }
     async fn repair_one_workspace_record(
         &self,
         workspace: &NativeWorkspace,
@@ -7830,39 +7856,34 @@ self.finish_retire_intent(&workspace).await?;
         };
         let rewrite_root = project_root.to_owned();
         let repo_id = self.descriptor.repo_id.clone();
-        let lock_path = self
-            .layout
-            .canonical_image(name)
-            .map_err(native_integrity_error)?
-            .lock()
-            .to_owned();
-        // The sidecar is also the grants record an attach advances under this lock: rewriting it
-        // from a read outside the lock could put back the revision before an attach.
-        self.substrate
-            .dispatch_with_image_lock(
-                lock_path,
-                crate::api::held_lock::LockHolding::of(
-                    crate::api::held_lock::LockOperation::Mount,
-                    name,
-                ),
-                move || {
-                    // Identity moves with the project root because both are the same kind of fact: this
-                    // workspace's own record of the project it belongs to. A mounted workspace has both
-                    // copies in reach, the in-image marker and the store-side sidecar; a detached one has
-                    // only the sidecar, and its marker keeps naming an identity the binding records as
-                    // former until it is next attached and lands here with the marker in reach.
-                    if mounted {
-                        record.rewrite_project_root(&rewrite_root)?;
-                        record.rewrite_repo_id(&repo_id).map(|_| ())
-                    } else {
-                        record.rewrite_detached_project_root(&rewrite_root)?;
-                        record.rewrite_detached_repo_id(&repo_id).map(|_| ())
-                    }
-                },
-            )
-            .await
-            .map_err(native_storage_error)?
-            .map_err(native_integrity_error)?;
+        let incarnation = workspace.derived.workspace.incarnation().clone();
+        let image = workspace.image.clone();
+        let repaired = name.clone();
+        self.rewrite_record_locked(name, move || -> Result<()> {
+            // The workspace read before the lock may have been replaced since: its successor's
+            // record is not this repair's to write.
+            let published = crate::metadata::DetachedWorkspaceMetadata::read_for_image(&image)
+                .map_err(native_integrity_error)?;
+            if published.workspace_incarnation != incarnation {
+                return Err(replaced_while_settling(&repaired));
+            }
+            // Identity moves with the project root because both are the same kind of fact: this
+            // workspace's own record of the project it belongs to. A mounted workspace has both
+            // copies in reach, the in-image marker and the store-side sidecar; a detached one has
+            // only the sidecar, and its marker keeps naming an identity the binding records as
+            // former until it is next attached and lands here with the marker in reach.
+            let rewrite = || -> std::result::Result<(), crate::metadata::MetadataError> {
+                if mounted {
+                    record.rewrite_project_root(&rewrite_root)?;
+                    record.rewrite_repo_id(&repo_id).map(|_| ())
+                } else {
+                    record.rewrite_detached_project_root(&rewrite_root)?;
+                    record.rewrite_detached_repo_id(&repo_id).map(|_| ())
+                }
+            };
+            rewrite().map_err(native_integrity_error)
+        })
+        .await??;
         if !mounted {
             return Ok(());
         }
@@ -7927,25 +7948,11 @@ self.finish_retire_intent(&workspace).await?;
         };
         let converge_record = record.clone();
         let converge_checkout = checkout.clone();
-        let lock_path = self
-            .layout
-            .canonical_image(&main_name())
-            .map_err(native_integrity_error)?
-            .lock()
-            .to_owned();
-        // The record shares its sidecar with the grants an attach advances under this lock.
         let changed = self
-            .substrate
-            .dispatch_with_image_lock(
-                lock_path,
-                crate::api::held_lock::LockHolding::of(
-                    crate::api::held_lock::LockOperation::Mount,
-                    &main_name(),
-                ),
-                move || converge_record.rewrite_project_root(&converge_checkout),
-            )
-            .await
-            .map_err(native_storage_error)?
+            .rewrite_record_locked(&main_name(), move || {
+                converge_record.rewrite_project_root(&converge_checkout)
+            })
+            .await?
             .map_err(native_integrity_error)?;
         if !changed {
             return Ok(());
@@ -10638,6 +10645,9 @@ self.finish_retire_intent(&workspace).await?;
         if is_git_worktree(&current.metadata) {
             self.require_main_mounted_for_git_worktree(name).await?;
             current = self.current(name).await?;
+            if *current.derived.workspace.incarnation() != incarnation {
+                return Err(replaced_while_settling(name));
+            }
         }
         // A supervisor's own start serves a settled mount without the workspace's image lock and
         // waits for that lock only to settle one (11_shell.md, "Supervisor"); every other caller
@@ -16304,17 +16314,14 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
             let prepare_record = record.clone();
             let prepare_source = source.clone();
             let prepare_destination = destination.clone();
-            crate::storage::lifecycle::dispatch_blocking(move || {
+            self.rewrite_record_locked(&main, move || {
                 prepare_detached_checkout_relocation(
                     &prepare_record,
                     &prepare_source,
                     &prepare_destination,
                 )
             })
-            .await
-            .map_err(|error| {
-                CowshedError::internal(format!("detached checkout move task failed: {error}"))
-            })??;
+            .await??;
 
             self.rebind_checkout(&destination)?;
             let current = self.current(&main).await?;
@@ -16324,13 +16331,10 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                 .map_err(native_storage_error)?;
             let mounted_record = self.checkout_record()?;
             let mounted_destination = destination.clone();
-            crate::storage::lifecycle::dispatch_blocking(move || {
+            self.rewrite_record_locked(&main, move || {
                 mounted_record.rewrite_project_root(&mounted_destination)
             })
-            .await
-            .map_err(|error| {
-                CowshedError::internal(format!("checkout record task failed: {error}"))
-            })?
+            .await?
             .map_err(native_integrity_error)?;
             self.repair_workspace_records(&destination).await?;
             self.ensure_supervisor(&main).await?;
@@ -16342,11 +16346,10 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         // failing here costs nothing but a refusal.
         let rewrite_record = record.clone();
         let rewrite_destination = destination.clone();
-        crate::storage::lifecycle::dispatch_blocking(move || {
+        self.rewrite_record_locked(&main, move || {
             rewrite_record.rewrite_project_root(&rewrite_destination)
         })
-        .await
-        .map_err(|error| CowshedError::internal(format!("checkout record task failed: {error}")))?
+        .await?
         .map_err(native_integrity_error)?;
 
         if let Err(error) = self
@@ -16356,10 +16359,11 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
             // The tree never moved, so the only thing to undo is the record.
             let rollback = record.clone();
             let rollback_source = source.clone();
-            let _ = crate::storage::lifecycle::dispatch_blocking(move || {
-                rollback.rewrite_project_root(&rollback_source)
-            })
-            .await;
+            let _ = self
+                .rewrite_record_locked(&main, move || {
+                    rollback.rewrite_project_root(&rollback_source)
+                })
+                .await;
             return Err(error);
         }
 
