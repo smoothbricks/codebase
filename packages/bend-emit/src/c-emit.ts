@@ -1,0 +1,879 @@
+// Pure, reentrant, freestanding C11 and linkable LLVM bitcode backend for bend-emit.
+//
+// Emits value-level C11 (<stdbool.h>, <stddef.h>, <stdint.h> only) with:
+// - zero global mutable state, zero allocator calls, zero locks, zero libc abort/exit/main
+// - static linkage for all internal helpers and nat_* primitives
+// - prefixed public types, enum tags and exported functions so multiple books link cleanly
+// - iterative `for (;;)` loops for self-tail-recursive definitions
+// - explicit refusals for heap-allocated List<T> and recursive ADTs
+
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+
+export type CAdtTy = { k: 'adt'; name: string; args: CTy[] };
+export type CTy = { k: 'nat' } | { k: 'bool' } | { k: 'list'; el: CTy } | CAdtTy;
+export type CRel = '==' | '!=' | '<=' | '<' | '>=' | '>';
+export type CNatBinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr';
+export type CNatUnOp = 'popcount' | 'ctz_z0' | 'ctz_z64';
+
+export type CExpr =
+  | { k: 'var'; n: string; ty: CTy }
+  | { k: 'nat'; v: number }
+  | { k: 'bool'; v: boolean }
+  | { k: 'natbin'; op: CNatBinOp; a: CExpr; b: CExpr }
+  | { k: 'natun'; op: CNatUnOp; a: CExpr }
+  | { k: 'cmp'; op: CRel; a: CExpr; b: CExpr }
+  | { k: 'append'; el: CTy; a: CExpr; b: CExpr }
+  | { k: 'nil'; el: CTy }
+  | { k: 'cons'; el: CTy; h: CExpr; t: CExpr }
+  | { k: 'ctor'; ty: CAdtTy; ctor: string; args: CExpr[] }
+  | { k: 'call'; f: string; args: CExpr[] };
+
+export type CArm = { ctor: string; binds: { n: string; ty: CTy }[]; body: CStmt };
+export type CStmt =
+  | { k: 'ret'; e: CExpr }
+  | { k: 'let'; n: string; ty: CTy; e: CExpr; body: CStmt }
+  | { k: 'unreachable' }
+  | { k: 'match'; scrut: string; ty: CTy; arms: CArm[]; dflt: CStmt | null };
+
+export type CParam = { name: string; rawName: string; ty: CTy };
+
+export type CFn = {
+  name: string;
+  params: CParam[];
+  ret: CTy;
+  body: CStmt;
+  recursive: boolean;
+  tailRecursive: boolean;
+};
+
+export type CCtorField = { name: string; ty: CTy };
+export type CCtorInfo = { adt: CAdtTy; name: string; fields: CCtorField[] };
+
+export interface CProgramInput {
+  readonly prefix: string;
+  readonly modelName: string;
+  readonly emittedBy: string;
+  readonly fns: readonly CFn[];
+  readonly exportedNames: ReadonlySet<string>;
+  readonly adts: readonly CAdtTy[];
+  readonly adtCtors: (adt: CAdtTy) => readonly CCtorInfo[];
+  readonly recursiveAdts: ReadonlySet<string>;
+  readonly lists: readonly CTy[];
+  readonly natOps: ReadonlySet<CNatBinOp | CNatUnOp>;
+  readonly id: (k: string) => string;
+  readonly tyName: (t: CTy) => string;
+  readonly showRawTy: (t: CTy) => string;
+  readonly refuse: (what: string) => never;
+}
+
+export interface CEmission {
+  readonly source: string;
+  readonly header: string;
+  readonly prefix: string;
+  readonly exportedFunctions: readonly string[];
+}
+
+export interface CompileBitcodeOptions {
+  readonly source: string;
+  readonly outPath: string;
+  readonly clang?: string;
+  readonly target?: string;
+  readonly optLevel?: '0' | '1' | '2' | '3' | 's' | 'z';
+  readonly thinLto?: boolean;
+  readonly timeoutMs?: number;
+}
+
+const C_RESERVED = new Set([
+  // ISO C11 keywords and standard macros
+  'auto',
+  'break',
+  'case',
+  'char',
+  'const',
+  'continue',
+  'default',
+  'do',
+  'double',
+  'else',
+  'enum',
+  'extern',
+  'float',
+  'for',
+  'goto',
+  'if',
+  'inline',
+  'int',
+  'long',
+  'register',
+  'restrict',
+  'return',
+  'short',
+  'signed',
+  'sizeof',
+  'static',
+  'struct',
+  'switch',
+  'typedef',
+  'union',
+  'unsigned',
+  'void',
+  'volatile',
+  'while',
+  '_Alignas',
+  '_Alignof',
+  '_Atomic',
+  '_Bool',
+  '_Complex',
+  '_Generic',
+  '_Imaginary',
+  '_Noreturn',
+  '_Static_assert',
+  '_Thread_local',
+  'bool',
+  'true',
+  'false',
+  'NULL',
+  // C++ keywords (header carries `extern "C"` guard)
+  'alignas',
+  'alignof',
+  'and',
+  'and_eq',
+  'asm',
+  'bitand',
+  'bitor',
+  'catch',
+  'class',
+  'compl',
+  'concept',
+  'consteval',
+  'constexpr',
+  'constinit',
+  'const_cast',
+  'co_await',
+  'co_return',
+  'co_yield',
+  'decltype',
+  'delete',
+  'dynamic_cast',
+  'explicit',
+  'export',
+  'friend',
+  'mutable',
+  'namespace',
+  'new',
+  'noexcept',
+  'not',
+  'not_eq',
+  'nullptr',
+  'operator',
+  'or',
+  'or_eq',
+  'private',
+  'protected',
+  'public',
+  'reinterpret_cast',
+  'requires',
+  'static_assert',
+  'static_cast',
+  'template',
+  'this',
+  'thread_local',
+  'throw',
+  'try',
+  'typeid',
+  'typename',
+  'using',
+  'virtual',
+  'wchar_t',
+  'xor',
+  'xor_eq',
+]);
+
+function isCReservedIdentifier(s: string): boolean {
+  return s === '' || /^[0-9]/.test(s) || s.startsWith('__') || /^_[A-Z]/.test(s) || C_RESERVED.has(s);
+}
+
+/** Resolve and validate the C symbol prefix from an explicit flag or the model name. */
+export function resolveCPrefix(
+  explicit: string | undefined,
+  modelName: string,
+  refuse: (what: string) => never,
+): string {
+  if (explicit !== undefined && explicit !== '') {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(explicit)) {
+      refuse(`invalid C symbol prefix ${JSON.stringify(explicit)} (must match [A-Za-z_][A-Za-z0-9_]*)`);
+    }
+    if (explicit.startsWith('__') || /^_[A-Z]/.test(explicit)) {
+      refuse(`invalid C symbol prefix ${JSON.stringify(explicit)} (leading __ or _[A-Z] is reserved in C11)`);
+    }
+    if (C_RESERVED.has(explicit)) {
+      refuse(`invalid C symbol prefix ${JSON.stringify(explicit)} (reserved C/C++ keyword)`);
+    }
+    return explicit;
+  }
+  const stem = modelName.replace(/\.bend$/i, '');
+  let derived = stem
+    .replace(/[^A-Za-z0-9_]/g, '_')
+    .replace(/^_+/, '')
+    .replace(/_+$/, '');
+  if (derived === '' || isCReservedIdentifier(derived)) {
+    derived = derived === '' ? 'bend' : `bend_${derived}`;
+  }
+  return derived;
+}
+
+function cSafeIdent(raw: string, fallback: string): string {
+  const cleaned = raw.replace(/[^A-Za-z0-9_]/g, '_');
+  if (cleaned === '' || cleaned === '_') return fallback;
+  if (isCReservedIdentifier(cleaned)) return `v_${cleaned}`;
+  return cleaned;
+}
+
+function cVar(raw: string): string {
+  return cSafeIdent(raw, 'v_0');
+}
+
+function cFieldNames(fields: readonly CCtorField[]): string[] {
+  const used = new Set<string>();
+  return fields.map((f, i) => {
+    let candidate = cSafeIdent(f.name, `f${i}`);
+    if (used.has(candidate)) {
+      candidate = `${candidate}_${i}`;
+      let suffix = i;
+      while (used.has(candidate)) {
+        suffix += 1;
+        candidate = `f${suffix}`;
+      }
+    }
+    used.add(candidate);
+    return candidate;
+  });
+}
+
+type AdtLayoutKind = 'empty' | 'enum' | 'product' | 'tagged';
+
+interface AdtLayout {
+  readonly adt: CAdtTy;
+  readonly key: string;
+  readonly cType: string;
+  readonly tagType: string | null;
+  readonly kind: AdtLayoutKind;
+  readonly ctors: readonly {
+    readonly name: string;
+    readonly constName: string;
+    readonly memberName: string;
+    readonly fields: readonly { readonly cName: string; readonly ty: CTy }[];
+  }[];
+}
+
+function topoSortAdts(
+  adts: readonly CAdtTy[],
+  adtCtors: (adt: CAdtTy) => readonly CCtorInfo[],
+  tyName: (t: CTy) => string,
+  refuse: (what: string) => never,
+): CAdtTy[] {
+  const byKey = new Map<string, CAdtTy>();
+  for (const a of adts) byKey.set(tyName(a), a);
+
+  const state = new Map<string, 'visiting' | 'done'>();
+  const out: CAdtTy[] = [];
+
+  const visit = (a: CAdtTy): void => {
+    const k = tyName(a);
+    const st = state.get(k);
+    if (st === 'done') return;
+    if (st === 'visiting') {
+      refuse(`C11 target does not support recursive ADT ${k} (requires heap allocation)`);
+    }
+    state.set(k, 'visiting');
+    for (const c of adtCtors(a)) {
+      for (const f of c.fields) {
+        if (f.ty.k === 'adt') {
+          const dep = byKey.get(tyName(f.ty));
+          if (dep !== undefined) visit(dep);
+        }
+      }
+    }
+    state.set(k, 'done');
+    out.push(a);
+  };
+
+  for (const a of adts) visit(a);
+  return out;
+}
+
+function exprChildren(e: CExpr): CExpr[] {
+  switch (e.k) {
+    case 'natbin':
+    case 'cmp':
+    case 'append':
+      return [e.a, e.b];
+    case 'natun':
+      return [e.a];
+    case 'cons':
+      return [e.h, e.t];
+    case 'ctor':
+    case 'call':
+      return e.args;
+    case 'var':
+    case 'nat':
+    case 'bool':
+    case 'nil':
+      return [];
+  }
+}
+
+function collectUsedVars(s: CStmt, used: Set<string>): void {
+  const walkExpr = (e: CExpr): void => {
+    if (e.k === 'var') used.add(e.n);
+    else for (const child of exprChildren(e)) walkExpr(child);
+  };
+  switch (s.k) {
+    case 'ret':
+      walkExpr(s.e);
+      break;
+    case 'unreachable':
+      break;
+    case 'let':
+      walkExpr(s.e);
+      collectUsedVars(s.body, used);
+      break;
+    case 'match':
+      used.add(s.scrut);
+      for (const a of s.arms) collectUsedVars(a.body, used);
+      if (s.dflt !== null) collectUsedVars(s.dflt, used);
+      break;
+  }
+}
+
+function cNatHelpers(ops: ReadonlySet<CNatBinOp | CNatUnOp>): string {
+  const parts: string[] = [];
+  if (ops.has('add')) {
+    parts.push('static inline uint64_t bend_nat_add(uint64_t a, uint64_t b) {\n  return a + b;\n}');
+  }
+  if (ops.has('sub')) {
+    parts.push(
+      'static inline uint64_t bend_nat_sub(uint64_t a, uint64_t b) {\n  return a > b ? a - b : UINT64_C(0);\n}',
+    );
+  }
+  if (ops.has('mul')) {
+    parts.push('static inline uint64_t bend_nat_mul(uint64_t a, uint64_t b) {\n  return a * b;\n}');
+  }
+  if (ops.has('div')) {
+    parts.push(
+      'static inline uint64_t bend_nat_div(uint64_t a, uint64_t b) {\n  return b == UINT64_C(0) ? UINT64_C(0) : (a / b);\n}',
+    );
+  }
+  if (ops.has('mod')) {
+    parts.push(
+      'static inline uint64_t bend_nat_mod(uint64_t a, uint64_t b) {\n  return b == UINT64_C(0) ? a : (a % b);\n}',
+    );
+  }
+  if (ops.has('bit_and')) {
+    parts.push('static inline uint64_t bend_nat_bit_and(uint64_t a, uint64_t b) {\n  return a & b;\n}');
+  }
+  if (ops.has('bit_or')) {
+    parts.push('static inline uint64_t bend_nat_bit_or(uint64_t a, uint64_t b) {\n  return a | b;\n}');
+  }
+  if (ops.has('bit_xor')) {
+    parts.push('static inline uint64_t bend_nat_bit_xor(uint64_t a, uint64_t b) {\n  return a ^ b;\n}');
+  }
+  if (ops.has('shl')) {
+    parts.push(
+      'static inline uint64_t bend_nat_shl(uint64_t a, uint64_t b) {\n  if (a == UINT64_C(0) || b >= UINT64_C(64)) {\n    return UINT64_C(0);\n  }\n  return a << b;\n}',
+    );
+  }
+  if (ops.has('shr')) {
+    parts.push(
+      'static inline uint64_t bend_nat_shr(uint64_t a, uint64_t b) {\n  return b >= UINT64_C(48) ? UINT64_C(0) : (a >> b);\n}',
+    );
+  }
+  if (ops.has('popcount')) {
+    parts.push(`static inline uint64_t bend_nat_popcount(uint64_t a) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_popcountll)
+  return (uint64_t)__builtin_popcountll((unsigned long long)a);
+#else
+  uint64_t x = a;
+  uint64_t c = UINT64_C(0);
+  while (x != UINT64_C(0)) {
+    x &= x - UINT64_C(1);
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+#else
+  uint64_t x = a;
+  uint64_t c = UINT64_C(0);
+  while (x != UINT64_C(0)) {
+    x &= x - UINT64_C(1);
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+}`);
+  }
+  if (ops.has('ctz_z0')) {
+    parts.push(`static inline uint64_t bend_nat_ctz_z0(uint64_t a) {
+  if (a == UINT64_C(0)) {
+    return UINT64_C(0);
+  }
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_ctzll)
+  return (uint64_t)__builtin_ctzll((unsigned long long)a);
+#else
+  uint64_t x = a;
+  uint64_t c = UINT64_C(0);
+  while ((x & UINT64_C(1)) == UINT64_C(0)) {
+    x >>= UINT64_C(1);
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+#else
+  uint64_t x = a;
+  uint64_t c = UINT64_C(0);
+  while ((x & UINT64_C(1)) == UINT64_C(0)) {
+    x >>= UINT64_C(1);
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+}`);
+  }
+  if (ops.has('ctz_z64')) {
+    parts.push(`static inline uint64_t bend_nat_ctz_z64(uint64_t a) {
+  if (a == UINT64_C(0)) {
+    return UINT64_C(64);
+  }
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_ctzll)
+  return (uint64_t)__builtin_ctzll((unsigned long long)a);
+#else
+  uint64_t x = a;
+  uint64_t c = UINT64_C(0);
+  while ((x & UINT64_C(1)) == UINT64_C(0)) {
+    x >>= UINT64_C(1);
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+#else
+  uint64_t x = a;
+  uint64_t c = UINT64_C(0);
+  while ((x & UINT64_C(1)) == UINT64_C(0)) {
+    x >>= UINT64_C(1);
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+}`);
+  }
+  return parts.length > 0 ? `${parts.join('\n\n')}\n\n` : '';
+}
+
+function sanitizeCComment(text: string): string {
+  return text.replace(/\*\//g, '* /').trimEnd();
+}
+
+/** Emit a pure, reentrant, lock-free C11 translation unit and matching header. */
+export function emitC11(input: CProgramInput): CEmission {
+  const {
+    prefix,
+    modelName,
+    emittedBy,
+    fns,
+    exportedNames,
+    adts,
+    adtCtors,
+    recursiveAdts,
+    lists,
+    natOps,
+    id,
+    tyName,
+    showRawTy,
+    refuse,
+  } = input;
+
+  if (exportedNames.size === 0 || fns.length === 0) {
+    refuse('C11 target requires at least one exported function (--fns)');
+  }
+  if (lists.length > 0) {
+    const first = lists[0];
+    refuse(
+      `C11 target does not support heap-allocated ${first !== undefined ? showRawTy(first) : 'List'} (pure value-level C11 has no allocator)`,
+    );
+  }
+  if (recursiveAdts.size > 0) {
+    const names = [...recursiveAdts].sort().join(', ');
+    refuse(`C11 target does not support recursive ADT ${names} (pure value-level C11 has no allocator)`);
+  }
+
+  const sortedAdts = topoSortAdts(adts, adtCtors, tyName, refuse);
+
+  // Track C ordinary-namespace identifiers to prevent silent collisions.
+  const globalIds = new Map<string, string>();
+  const claimGlobal = (cName: string, desc: string): void => {
+    const prev = globalIds.get(cName);
+    if (prev !== undefined && prev !== desc) {
+      refuse(`emitted C11 identifier collision: ${prev} and ${desc} both map to ${cName}`);
+    }
+    globalIds.set(cName, desc);
+  };
+
+  for (const op of natOps) {
+    claimGlobal(`bend_nat_${op}`, `internal Nat helper ${op}`);
+  }
+
+  const layoutMap = new Map<string, AdtLayout>();
+  const layouts: AdtLayout[] = [];
+  for (const adt of sortedAdts) {
+    const key = tyName(adt);
+    const cType = `${prefix}_${key}`;
+    claimGlobal(cType, `type ${showRawTy(adt)}`);
+    const rawCtors = adtCtors(adt);
+    const hasFields = rawCtors.some((c) => c.fields.length > 0);
+    const kind: AdtLayoutKind =
+      rawCtors.length === 0 ? 'empty' : !hasFields ? 'enum' : rawCtors.length === 1 ? 'product' : 'tagged';
+    const tagType = kind === 'tagged' ? `${cType}_Tag` : null;
+    if (tagType !== null) {
+      claimGlobal(tagType, `tag enum of ${showRawTy(adt)}`);
+    }
+    const usedMembers = new Set<string>();
+    const ctors = rawCtors.map((c, idx) => {
+      const constName = `${cType}_${id(c.name)}`;
+      if (kind === 'enum' || kind === 'tagged') {
+        claimGlobal(constName, `constructor ${c.name} of ${showRawTy(adt)}`);
+      }
+      let memberName = cSafeIdent(id(c.name), `ctor_${idx}`);
+      if (usedMembers.has(memberName)) {
+        memberName = `${memberName}_${idx}`;
+      }
+      usedMembers.add(memberName);
+      const fNames = cFieldNames(c.fields);
+      const fields = c.fields.map((f, fi) => ({ cName: fNames[fi] ?? `f${fi}`, ty: f.ty }));
+      return { name: c.name, constName, memberName, fields };
+    });
+    const layout: AdtLayout = { adt, key, cType, tagType, kind, ctors };
+    layoutMap.set(key, layout);
+    layouts.push(layout);
+  }
+
+  const cTy = (t: CTy): string => {
+    switch (t.k) {
+      case 'nat':
+        return 'uint64_t';
+      case 'bool':
+        return 'bool';
+      case 'list':
+        return refuse(`C11 target does not support heap-allocated ${showRawTy(t)}`);
+      case 'adt': {
+        const layout = layoutMap.get(tyName(t));
+        if (layout === undefined) return refuse(`C11 target missing ADT layout for ${showRawTy(t)}`);
+        return layout.cType;
+      }
+    }
+  };
+
+  const fnCName = new Map<string, string>();
+  const exportedFunctions: string[] = [];
+  for (const f of fns) {
+    const isExported = exportedNames.has(f.name);
+    const name = isExported ? `${prefix}_${id(f.name)}` : `bend_fn_${id(f.name)}`;
+    claimGlobal(name, `${isExported ? 'exported' : 'internal'} function ${f.name}`);
+    fnCName.set(f.name, name);
+    if (isExported) exportedFunctions.push(name);
+  }
+
+  // Emit type declarations (shared identically between header and .c file).
+  let typeDecls = '';
+  for (const layout of layouts) {
+    if (layout.kind === 'empty') {
+      typeDecls += `typedef uint8_t ${layout.cType};\n\n`;
+    } else if (layout.kind === 'enum') {
+      typeDecls += `typedef enum {\n${layout.ctors.map((c, i) => `  ${c.constName} = ${i}`).join(',\n')}\n} ${layout.cType};\n\n`;
+    } else if (layout.kind === 'product') {
+      const ctor = layout.ctors[0];
+      if (ctor === undefined) continue;
+      typeDecls += `typedef struct {\n${ctor.fields.map((f) => `  ${cTy(f.ty)} ${f.cName};`).join('\n')}\n} ${layout.cType};\n\n`;
+    } else {
+      const payloadCtors = layout.ctors.filter((c) => c.fields.length > 0);
+      typeDecls += `typedef enum {\n${layout.ctors.map((c, i) => `  ${c.constName} = ${i}`).join(',\n')}\n} ${layout.tagType};\n\n`;
+      typeDecls += `typedef struct {\n  ${layout.tagType} tag;\n  union {\n${payloadCtors
+        .map(
+          (c) =>
+            `    struct {\n${c.fields.map((f) => `      ${cTy(f.ty)} ${f.cName};`).join('\n')}\n    } ${c.memberName};`,
+        )
+        .join('\n')}\n  } payload;\n} ${layout.cType};\n\n`;
+    }
+  }
+  const formatParams = (params: readonly CParam[]): string =>
+    params.length === 0 ? 'void' : params.map((p) => `${cTy(p.ty)} ${cVar(p.name)}`).join(', ');
+
+  let usesUnreachable = false;
+
+  const cExpr = (e: CExpr): string => {
+    switch (e.k) {
+      case 'var':
+        return cVar(e.n);
+      case 'nat':
+        return `UINT64_C(${e.v})`;
+      case 'bool':
+        return e.v ? 'true' : 'false';
+      case 'natbin':
+        return `bend_nat_${e.op}(${cExpr(e.a)}, ${cExpr(e.b)})`;
+      case 'natun':
+        return `bend_nat_${e.op}(${cExpr(e.a)})`;
+      case 'cmp':
+        return `(${cExpr(e.a)} ${e.op} ${cExpr(e.b)})`;
+      case 'nil':
+      case 'cons':
+      case 'append':
+        return refuse(`C11 target does not support List operation ${e.k}`);
+      case 'ctor': {
+        const layout = layoutMap.get(tyName(e.ty));
+        if (layout === undefined) return refuse(`C11 target missing ADT layout for ${showRawTy(e.ty)}`);
+        const c = layout.ctors.find((x) => x.name === e.ctor);
+        if (c === undefined) return refuse(`unknown constructor ${e.ctor} of ${showRawTy(e.ty)}`);
+        if (layout.kind === 'enum') {
+          return c.constName;
+        }
+        if (layout.kind === 'product') {
+          const inits = c.fields
+            .map((f, i) => `.${f.cName} = ${cExpr(e.args[i] ?? refuse('missing field'))}`)
+            .join(', ');
+          return `((${layout.cType}){ ${inits} })`;
+        }
+        if (layout.kind === 'tagged') {
+          if (c.fields.length === 0) {
+            return `((${layout.cType}){ .tag = ${c.constName} })`;
+          }
+          const inits = c.fields
+            .map((f, i) => `.${f.cName} = ${cExpr(e.args[i] ?? refuse('missing field'))}`)
+            .join(', ');
+          return `((${layout.cType}){ .tag = ${c.constName}, .payload = { .${c.memberName} = { ${inits} } } })`;
+        }
+        return refuse(`cannot construct uninhabited type ${showRawTy(e.ty)}`);
+      }
+      case 'call': {
+        const targetName = fnCName.get(e.f);
+        if (targetName === undefined) return refuse(`C11 target missing function ${e.f}`);
+        return `${targetName}(${e.args.map(cExpr).join(', ')})`;
+      }
+    }
+  };
+
+  type CTcoCtx = { name: string; params: readonly CParam[] };
+
+  const emitUnreachable = (ind: string): string => {
+    usesUnreachable = true;
+    return `${ind}BEND_UNREACHABLE();\n`;
+  };
+
+  const cStmt = (s: CStmt, used: ReadonlySet<string>, ind: string, tco: CTcoCtx | null): string => {
+    switch (s.k) {
+      case 'ret':
+        if (tco !== null && s.e.k === 'call' && s.e.f === tco.name) {
+          const temps = s.e.args
+            .map((a, i) => {
+              const p = tco.params[i];
+              if (p === undefined) return refuse('tail call arity');
+              return `${ind}  ${cTy(p.ty)} tco_${i} = ${cExpr(a)};\n`;
+            })
+            .join('');
+          const assigns = tco.params.map((p, i) => `${ind}  ${cVar(p.name)} = tco_${i};\n`).join('');
+          return `${ind}{\n${temps}${assigns}${ind}  continue;\n${ind}}\n`;
+        }
+        return `${ind}return ${cExpr(s.e)};\n`;
+      case 'let':
+        return `${ind}${cTy(s.ty)} ${cVar(s.n)} = ${cExpr(s.e)};\n${cStmt(s.body, used, ind, tco)}`;
+      case 'unreachable':
+        return emitUnreachable(ind);
+      case 'match': {
+        const scrut = cVar(s.scrut);
+        const arm = (ctorName: string): CArm | undefined => s.arms.find((a) => a.ctor === ctorName);
+        const emitBranch = (a: CArm | undefined, ind2: string): string =>
+          a !== undefined
+            ? cStmt(a.body, used, ind2, tco)
+            : s.dflt !== null
+              ? cStmt(s.dflt, used, ind2, tco)
+              : emitUnreachable(ind2);
+
+        if (s.ty.k === 'nat') {
+          const z = arm('Zero');
+          const p = arm('Succ');
+          const pb = p?.binds[0];
+          const predBind =
+            pb !== undefined && used.has(pb.n) ? `${ind}  uint64_t ${cVar(pb.n)} = ${scrut} - UINT64_C(1);\n` : '';
+          return `${ind}if (${scrut} == UINT64_C(0)) {\n${emitBranch(z, `${ind}  `)}${ind}} else {\n${predBind}${emitBranch(p, `${ind}  `)}${ind}}\n`;
+        }
+        if (s.ty.k === 'bool') {
+          return `${ind}if (${scrut}) {\n${emitBranch(arm('True'), `${ind}  `)}${ind}} else {\n${emitBranch(arm('False'), `${ind}  `)}${ind}}\n`;
+        }
+        if (s.ty.k === 'list') {
+          return refuse(`C11 target does not support matching on ${showRawTy(s.ty)}`);
+        }
+        const layout = layoutMap.get(tyName(s.ty));
+        if (layout === undefined) return refuse(`C11 target missing ADT layout for ${showRawTy(s.ty)}`);
+        if (layout.kind === 'empty') {
+          return s.dflt !== null ? cStmt(s.dflt, used, ind, tco) : emitUnreachable(ind);
+        }
+        if (layout.kind === 'product') {
+          const c = layout.ctors[0];
+          if (c === undefined) return emitUnreachable(ind);
+          const a = arm(c.name);
+          if (a === undefined) {
+            return s.dflt !== null ? cStmt(s.dflt, used, ind, tco) : emitUnreachable(ind);
+          }
+          let out = `${ind}{\n`;
+          a.binds.forEach((b, i) => {
+            if (!used.has(b.n)) return;
+            const f = c.fields[i];
+            if (f === undefined) refuse(`missing field ${i} of ${c.name}`);
+            out += `${ind}  ${cTy(b.ty)} ${cVar(b.n)} = ${scrut}.${f.cName};\n`;
+          });
+          out += `${cStmt(a.body, used, `${ind}  `, tco)}${ind}}\n`;
+          return out;
+        }
+        const switchExpr = layout.kind === 'enum' ? scrut : `${scrut}.tag`;
+        let out = `${ind}switch (${switchExpr}) {\n`;
+        for (const a of s.arms) {
+          const c = layout.ctors.find((x) => x.name === a.ctor);
+          if (c === undefined) return refuse(`unknown constructor ${a.ctor} of ${showRawTy(s.ty)}`);
+          out += `${ind}  case ${c.constName}: {\n`;
+          a.binds.forEach((b, i) => {
+            if (!used.has(b.n)) return;
+            const f = c.fields[i];
+            if (f === undefined) refuse(`missing field ${i} of ${c.name}`);
+            out += `${ind}    ${cTy(b.ty)} ${cVar(b.n)} = ${scrut}.payload.${c.memberName}.${f.cName};\n`;
+          });
+          out += `${cStmt(a.body, used, `${ind}    `, tco)}${ind}  }\n`;
+        }
+        const dfltBody = s.dflt !== null ? cStmt(s.dflt, used, `${ind}    `, tco) : emitUnreachable(`${ind}    `);
+        out += `${ind}  default: {\n${dfltBody}${ind}  }\n${ind}}\n`;
+        return out;
+      }
+    }
+  };
+
+  // Build function definitions first so we know whether BEND_UNREACHABLE() is needed.
+  const exportedProtos: string[] = [];
+  const staticProtos: string[] = [];
+  const fnDefs: string[] = [];
+
+  for (const f of fns) {
+    const cName = fnCName.get(f.name);
+    if (cName === undefined) return refuse(`C11 target missing function ${f.name}`);
+    const isExported = exportedNames.has(f.name);
+    const sigLine = `${cTy(f.ret)} ${cName}(${formatParams(f.params)})`;
+    if (isExported) {
+      exportedProtos.push(`${sigLine};`);
+    } else {
+      staticProtos.push(`static ${sigLine};`);
+    }
+
+    const used = new Set<string>();
+    collectUsedVars(f.body, used);
+    const unusedSilencers = f.params
+      .filter((p) => !used.has(p.name))
+      .map((p) => `  (void)${cVar(p.name)};\n`)
+      .join('');
+
+    const linkage = isExported ? '' : 'static ';
+    if (f.tailRecursive) {
+      const tco: CTcoCtx = { name: f.name, params: f.params };
+      fnDefs.push(`${linkage}${sigLine} {\n${unusedSilencers}  for (;;) {\n${cStmt(f.body, used, '    ', tco)}  }\n}`);
+    } else {
+      fnDefs.push(`${linkage}${sigLine} {\n${unusedSilencers}${cStmt(f.body, used, '  ', null)}}`);
+    }
+  }
+
+  const provenance = `/* GENERATED by bend-emit from a checked Bend book. Do not edit. */\n/* Model: ${sanitizeCComment(modelName)}, checked by bend2 before emission. */\n/* ${sanitizeCComment(emittedBy)} */\n`;
+
+  const header = `${provenance}#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+${typeDecls}${exportedProtos.join('\n')}
+
+#ifdef __cplusplus
+}
+#endif
+`;
+
+  const unreachableMacro = usesUnreachable
+    ? `#if defined(__clang__) || defined(__GNUC__)
+#define BEND_UNREACHABLE() __builtin_unreachable()
+#else
+#define BEND_UNREACHABLE() do { for (;;) {} } while (0)
+#endif
+
+`
+    : '';
+
+  const natHelpersBlock = cNatHelpers(natOps);
+  const allProtos = [...exportedProtos, ...staticProtos];
+  const protosBlock = allProtos.length > 0 ? `${allProtos.join('\n')}\n\n` : '';
+
+  const source = `${provenance}
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+${unreachableMacro}${typeDecls}${natHelpersBlock}${protosBlock}${fnDefs.join('\n\n')}
+`;
+
+  return { source, header, prefix, exportedFunctions };
+}
+
+/** Compile emitted pure C11 source to linkable LLVM bitcode (.bc) via clang. */
+export function compileCToBitcode(options: CompileBitcodeOptions): void {
+  const clangBin = options.clang && options.clang !== '' ? options.clang : process.env.CC || 'clang';
+  const optLevel = options.optLevel ?? '2';
+  const dir = mkdtempSync(join(tmpdir(), 'bend-emit-bc-'));
+  try {
+    const srcName = 'module.c';
+    const resolvedOut = resolve(options.outPath);
+    writeFileSync(join(dir, srcName), options.source, 'utf8');
+    mkdirSync(dirname(resolvedOut), { recursive: true });
+    const args: string[] = ['-std=c11', `-O${optLevel}`, '-emit-llvm', '-c'];
+    if (options.thinLto) {
+      args.push('-flto=thin');
+    }
+    if (options.target !== undefined && options.target !== '') {
+      args.push(`--target=${options.target}`);
+    }
+    args.push(srcName, '-o', resolvedOut);
+    const res = spawnSync(clangBin, args, {
+      cwd: dir,
+      encoding: 'utf8',
+      maxBuffer: 1 << 24,
+      timeout: options.timeoutMs ?? 60_000,
+    });
+    if (res.error !== undefined) {
+      throw new Error(
+        `bend-emit refuses: failed to invoke clang (${clangBin}) for bitcode output ${options.outPath}: ${res.error.message}`,
+      );
+    }
+    if (res.status !== 0) {
+      const detail = (res.stderr || res.stdout || '').trim();
+      throw new Error(
+        `bend-emit refuses: clang (${clangBin}) failed with exit ${String(res.status)} compiling bitcode ${options.outPath}${options.target ? ` for target ${options.target}` : ''}${detail ? `:\n${detail}` : ''}`,
+      );
+    }
+    if (!existsSync(options.outPath)) {
+      throw new Error(`bend-emit refuses: clang (${clangBin}) exited 0 without producing ${options.outPath}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}

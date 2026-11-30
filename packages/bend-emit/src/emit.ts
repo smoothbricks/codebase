@@ -21,6 +21,7 @@
 
 import * as Bend from '../vendor/bend2/bend.js';
 import { blake3Hex } from './blake3.js';
+import { type CompileBitcodeOptions, compileCToBitcode, emitC11, resolveCPrefix } from './c-emit.js';
 import {
   defIsProven,
   generateSkeletons,
@@ -30,7 +31,8 @@ import {
   type SkeletonResult,
 } from './skeleton.js';
 
-export type { SkeletonDef, SkeletonLeafCounts, SkeletonOptions, SkeletonResult };
+export type { CompileBitcodeOptions, SkeletonDef, SkeletonLeafCounts, SkeletonOptions, SkeletonResult };
+export { compileCToBitcode };
 
 type H = Bend.HTerm;
 
@@ -2714,6 +2716,12 @@ type Target =
       readonly kind: 'rust-module' | 'ts-module' | 'go-module';
       readonly modelName: string;
       readonly flags: readonly string[];
+    }
+  | {
+      readonly kind: 'c-module';
+      readonly modelName: string;
+      readonly flags: readonly string[];
+      readonly prefix?: string;
     };
 
 export interface LawManifestEntry {
@@ -2773,6 +2781,13 @@ export type Emission = {
   readonly manifest: EmitManifest;
 } & (
   | { readonly kind: 'module'; readonly source: string }
+  | {
+      readonly kind: 'c-module';
+      readonly source: string;
+      readonly header: string;
+      readonly prefix: string;
+      readonly exportedFunctions: readonly string[];
+    }
   | {
       readonly kind: 'all';
       readonly rust: string;
@@ -3021,6 +3036,67 @@ function emitBook({
     };
   }
   const emittedBy = `Emitted by: bend-emit ${target.flags.join(' ')}\n`;
+  if (target.kind === 'c-module') {
+    if (functions.length === 0) {
+      refuse('C11 target requires at least one exported function (--fns)');
+    }
+    const cExported = new Set<string>();
+    const cReachable = new Set<string>();
+    const cTodo: string[] = [];
+    for (const fnName of functions) {
+      if (INTRINSIC.has(fnName)) {
+        refuse(`C11 target cannot export intrinsic ${fnName} directly (wrap it in a def)`);
+      }
+      if (!loweredMap.has(fnName)) {
+        refuse(`C11 target: function ${fnName} not found`);
+      }
+      cExported.add(fnName);
+      if (!cReachable.has(fnName)) {
+        cReachable.add(fnName);
+        cTodo.push(fnName);
+      }
+    }
+    while (cTodo.length > 0) {
+      const k = cTodo.pop();
+      if (k === undefined) continue;
+      const f = loweredMap.get(k);
+      if (f === undefined) continue;
+      for (const callee of calls(f.body)) {
+        if (!cReachable.has(callee) && loweredMap.has(callee)) {
+          cReachable.add(callee);
+          cTodo.push(callee);
+        }
+      }
+    }
+    const cFns = lowered.filter((f) => cReachable.has(f.name));
+    const cTypes = collectTypes({ fns: cFns, laws: [], cases: new Map() });
+    const cRecursiveAdts = computeRecursiveAdts(cTypes.adts);
+    const cNatOps = collectNatOps({ fns: cFns, laws: [] });
+    const prefix = resolveCPrefix(target.prefix, target.modelName, refuse);
+    const cResult = emitC11({
+      prefix,
+      modelName: target.modelName,
+      emittedBy,
+      fns: cFns,
+      exportedNames: cExported,
+      adts: cTypes.adts,
+      adtCtors,
+      recursiveAdts: cRecursiveAdts,
+      lists: cTypes.lists,
+      natOps: cNatOps,
+      id,
+      tyName,
+      showRawTy,
+      refuse,
+    });
+    return {
+      kind: 'c-module',
+      functions: cFns.length,
+      laws: laws.length,
+      manifest,
+      ...cResult,
+    };
+  }
   const model = `Model: ${target.modelName}, checked by bend2 before emission.\n`;
   if (target.kind === 'go-module') {
     return { kind: 'module', ...counts, source: emitGo(prog, `// ${model}// ${emittedBy}`) };

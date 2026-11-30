@@ -1,8 +1,9 @@
 # Bend emitter
 
-`bend-emit` checks a Bend 2 book and emits its first-order kernel and law drivers as Rust, Goose, Go, and TypeScript. It
-lowers the checked terms, not the source syntax. Proof terms are erased; emitted drivers exercise the claims over
-enumerated and seeded inputs. A law binding supplies the production comparison separately.
+`bend-emit` checks a Bend 2 book and emits its first-order kernel and law drivers as Rust, Goose, Go, TypeScript, pure
+reentrant C11, and linkable LLVM bitcode (`.bc`). It lowers the checked terms, not the source syntax. Proof terms are
+erased; emitted drivers exercise the claims over enumerated and seeded inputs. A law binding supplies the production
+comparison separately.
 
 ## Command
 
@@ -18,6 +19,13 @@ bend-emit <model.bend> <outdir> --fns a,b --laws x,y [--manifest path]
 - `--rust-module path`, `--ts-module path` or `--go-module path` writes one binding module instead of standalone
   drivers. `--model-name name` supplies the model's name in its provenance header and manifest (the default is the input
   basename).
+- `--c-module out.c`, `--c-header out.h`, and `--bc out.bc` emit pure, reentrant, lock-free, freestanding C11
+  (`<stdbool.h>`, `<stddef.h>`, `<stdint.h>` only; zero allocator, zero `main`, zero `abort`/`exit`) and/or linkable
+  LLVM bitcode compiled via `clang -std=c11 -O2 -emit-llvm -c`. Exported functions and ADT types are prefixed by
+  `--c-prefix name` (default derived from `--model-name`), while transitive helpers are emitted `static` so multiple
+  books link into one binary with zero symbol collisions. `--target triple`, `--clang path` (default `CC` or `clang` on
+  `PATH`), and `--thin-lto` configure `--bc` compilation. Heap-allocated `List<T>` and recursive ADTs are refused with a
+  clear diagnostic in pure C11 mode.
 - `--machine name:init=<fn>,step=<fn>,input=<Type>[,handled=<fn>]` (repeatable, `--ts-module` only) emits a state
   machine descriptor `machine_<name>` and enumerated input list `inputs_<name>()` for `@smoothbricks/bend-emit/mbt`,
   reusing the emitter's own `enumerate` bounded by `--len`, `--adt-depth`, and `--cap` (refusing if the enumerated input
@@ -66,7 +74,8 @@ output.
   and enumerated and property-generated with strict depth bounds (`--adt-depth`, default 2; seeded draws capped at
   depth 3) across all four targets.
 - **Iterative tail-call lowering**: single-function self-tail-recursive definitions lower to iterative loops in Rust
-  (`loop`), TypeScript (`tail: for (;;)`), and Go (`tail: for`), avoiding call-stack overflow on deep inputs.
+  (`loop`), TypeScript (`tail: for (;;)`), Go (`tail: for`), and C11 (`for (;;)`), avoiding call-stack overflow on deep
+  inputs.
 
 ## Package API and local link
 

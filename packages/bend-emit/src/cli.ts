@@ -1,6 +1,6 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { checkBendFile, type MachineSpec } from './emit.js';
+import { checkBendFile, compileCToBitcode, type MachineSpec } from './emit.js';
 
 function parseMachineSpec(raw: string): MachineSpec {
   const colon = raw.indexOf(':');
@@ -84,15 +84,28 @@ export async function run(argv: readonly string[]): Promise<void> {
     await runSkeleton(argv.slice(1));
     return;
   }
-  const [file, outdir, ...rest] = argv;
-  if (file === undefined || outdir === undefined) {
-    throw new Error(
-      'bend-emit refuses: usage: bend-emit <model.bend> <outdir> --fns a,b --laws x,y [--machine name:init=f,step=g,input=T[,handled=h]] [--cap N] [--no-corpus [all|a,b]] [--manifest path]',
-    );
+  const file = argv[0];
+  const second = argv[1];
+  const hasOutdir = second !== undefined && !second.startsWith('-');
+  const outdir = hasOutdir ? second : '';
+  const rest = hasOutdir ? argv.slice(2) : argv.slice(1);
+  const usage =
+    'bend-emit refuses: usage: bend-emit <model.bend> [<outdir>] --fns a,b [--laws x,y] [--rust-module path | --ts-module path | --go-module path | [--c-module out.c] [--c-header out.h] [--bc out.bc] [--c-prefix name] [--target triple] [--clang path] [--thin-lto]] [--machine name:init=f,step=g,input=T[,handled=h]] [--cap N] [--no-corpus [all|a,b]] [--manifest path]';
+  if (file === undefined || file.startsWith('-')) {
+    throw new Error(usage);
   }
   const opt = (name: string): string => {
     const i = rest.indexOf(name);
     return i >= 0 ? (rest[i + 1] ?? '') : '';
+  };
+  const optRequired = (name: string): string => {
+    const i = rest.indexOf(name);
+    if (i < 0) return '';
+    const val = rest[i + 1];
+    if (val === undefined || val === '' || val.startsWith('-')) {
+      throw new Error(`bend-emit refuses: ${name} requires a value`);
+    }
+    return val;
   };
   const parseNoCorpus = (): string[] => {
     const i = rest.indexOf('--no-corpus');
@@ -124,26 +137,64 @@ export async function run(argv: readonly string[]): Promise<void> {
     }
     return values;
   };
+  const rustPath = opt('--rust-module');
+  const tsPath = opt('--ts-module');
+  const goPath = opt('--go-module');
+  const cModulePath = optRequired('--c-module');
+  const cHeaderPath = optRequired('--c-header');
+  const bcPath = optRequired('--bc');
+  const cPrefix = optRequired('--c-prefix');
+  const bcTarget = optRequired('--target');
+  const bcClang = optRequired('--clang');
+  const bcThinLto = rest.includes('--thin-lto');
+  const nonCModules = [
+    ...(rustPath ? ['--rust-module'] : []),
+    ...(tsPath ? ['--ts-module'] : []),
+    ...(goPath ? ['--go-module'] : []),
+  ];
+  const isCMode = Boolean(cModulePath || cHeaderPath || bcPath);
+  if (nonCModules.length > 1 || (isCMode && nonCModules.length > 0)) {
+    throw new Error('bend-emit refuses: cannot combine multiple module output targets in one invocation');
+  }
+  if (!isCMode && nonCModules.length === 0 && !hasOutdir) {
+    throw new Error(usage);
+  }
+  if (cPrefix && !isCMode) {
+    throw new Error('bend-emit refuses: --c-prefix requires --c-module, --c-header, or --bc');
+  }
+  if ((bcTarget || bcClang || bcThinLto) && !bcPath) {
+    throw new Error('bend-emit refuses: --target, --clang, and --thin-lto require --bc');
+  }
   const book = await checkBendFile(file);
-  const moduleKind = opt('--rust-module') ? 'rust-module' : opt('--ts-module') ? 'ts-module' : 'go-module';
+  const moduleKind = rustPath ? 'rust-module' : tsPath ? 'ts-module' : 'go-module';
   const modulePath = opt(`--${moduleKind}`);
   const manifestPath = opt('--manifest');
   const modelName = opt('--model-name') || basename(file);
   const stem = basename(file, '.bend');
   const machines = opts('--machine').map(parseMachineSpec);
+  const pathFlags = new Set(['--manifest', '--c-module', '--c-header', '--bc', '--clang']);
   const filteredFlags = rest.filter((arg, i) => {
-    if (arg === modulePath) return false;
-    if (manifestPath && (arg === '--manifest' || rest[i - 1] === '--manifest')) return false;
+    if (modulePath && arg === modulePath) return false;
+    if (pathFlags.has(arg)) return false;
+    const prev = rest[i - 1];
+    if (prev !== undefined && pathFlags.has(prev)) return false;
     return true;
   });
   const emission = book.emit({
-    target: modulePath
+    target: isCMode
       ? {
-          kind: moduleKind,
+          kind: 'c-module',
           modelName,
           flags: filteredFlags,
+          ...(cPrefix ? { prefix: cPrefix } : {}),
         }
-      : { kind: 'all', stem },
+      : modulePath
+        ? {
+            kind: moduleKind,
+            modelName,
+            flags: filteredFlags,
+          }
+        : { kind: 'all', stem },
     modelName,
     functions: opt('--fns').split(',').filter(Boolean),
     laws: opt('--laws').split(',').filter(Boolean),
@@ -160,7 +211,33 @@ export async function run(argv: readonly string[]): Promise<void> {
     writeFileSync(manifestPath, `${JSON.stringify(emission.manifest, null, 2)}\n`);
   }
   const counts = `${emission.functions} fns, ${emission.laws} laws`;
+  if (emission.kind === 'c-module') {
+    const written: string[] = [];
+    if (cModulePath) {
+      mkdirSync(dirname(cModulePath), { recursive: true });
+      writeFileSync(cModulePath, emission.source);
+      written.push(cModulePath);
+    }
+    if (cHeaderPath) {
+      mkdirSync(dirname(cHeaderPath), { recursive: true });
+      writeFileSync(cHeaderPath, emission.header);
+      written.push(cHeaderPath);
+    }
+    if (bcPath) {
+      compileCToBitcode({
+        source: emission.source,
+        outPath: bcPath,
+        ...(bcClang ? { clang: bcClang } : {}),
+        ...(bcTarget ? { target: bcTarget } : {}),
+        ...(bcThinLto ? { thinLto: true } : {}),
+      });
+      written.push(bcPath);
+    }
+    console.log(`bend-emit: ${written.join(', ')}: ${counts} (prefix ${emission.prefix})`);
+    return;
+  }
   if (emission.kind === 'module') {
+    mkdirSync(dirname(modulePath), { recursive: true });
     writeFileSync(modulePath, emission.source);
     console.log(`bend-emit: ${modulePath}: ${counts}`);
     return;
