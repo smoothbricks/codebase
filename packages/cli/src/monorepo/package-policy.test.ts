@@ -1357,7 +1357,7 @@ describe('workspace package script policy', () => {
       const { failures: preRepairFailures, findings: preRepairFindings } = captureValidatorFindings(() =>
         validateWorkspaceDependencies(root),
       );
-      const preRepairByPackage = { lib: 0, 'bun-tests': 2, vitest: 2, 'nx-bun': 2, app: 7, 'external-app': 3 };
+      const preRepairByPackage = { lib: 0, 'bun-tests': 3, vitest: 2, 'nx-bun': 2, app: 7, 'external-app': 3 };
       expect(countFindingsByPackage(preRepairFindings, Object.keys(preRepairByPackage))).toEqual(preRepairByPackage);
       expect(preRepairFindings).toHaveLength(preRepairFailures);
       expect(preRepairFailures).toBe(Object.values(preRepairByPackage).reduce((total, count) => total + count, 0));

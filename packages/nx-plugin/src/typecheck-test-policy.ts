@@ -1,7 +1,7 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { dirname, join, posix, relative } from 'node:path';
+import { existsSync } from 'node:fs';
+import { join, posix } from 'node:path';
 import type { Tree } from 'nx/src/devkit-exports.js';
-import { getProjects, parseJson, readJson, readProjectConfiguration } from 'nx/src/devkit-exports.js';
+import { getProjects, readJson, readProjectConfiguration } from 'nx/src/devkit-exports.js';
 import { globWithWorkspaceContextSync } from 'nx/src/utils/workspace-context.js';
 import typia from 'typia';
 import { editJsonText } from './managed-files/json-edit.js';
@@ -15,14 +15,25 @@ import {
   testProgramFault,
   typeScriptSourcesByProject,
 } from './test-program.js';
+import {
+  applyTestTsconfigReferences,
+  collectWorkspaceDependencyReferencePaths,
+  collectWorkspacePackagesFromDisk,
+  collectWorkspacePackagesFromTree,
+  diskTsconfigReader,
+  evaluateTsconfigReferences,
+  isCompositeTsconfig,
+  projectTsconfigHasTestReference,
+  TEST_DEPENDENCY_FIELDS,
+  treeTsconfigReader,
+  type TsconfigReader,
+  type WorkspacePackageManifest,
+} from './tsconfig-references-policy.js';
 import { isRecord } from './type-guards.js';
 import type { NxPolicyIssue } from './workspace-config-policy.js';
 import { freshIndexedFiles } from './workspace-index.js';
-import { workspacePackagePatterns } from './workspace-manifest.js';
 
 export type TestRunner = 'bun' | 'vitest';
-
-const workspaceDependencyFields = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
 
 /**
  * Detect test runners from a package.json object and optional project targets
@@ -175,6 +186,9 @@ export function applyTypecheckTestDefaults(
     testExtends: string | string[];
     libCompilerOptions?: Record<string, unknown>;
     referencePaths: string[];
+    /** Workspace package roots when reconciling against the workspace (removes stale workspace lib refs). */
+    packageRoot?: string;
+    workspacePackageRoots?: ReadonlySet<string>;
     /** Where the project's sources and tests are: the include is derived from it. */
     program: TestProgram;
     /** The file did not exist: a fresh program gets the globs of where the tests live. */
@@ -240,8 +254,17 @@ export function applyTypecheckTestDefaults(
       ) || changed;
   }
 
-  for (const referencePath of options.referencePaths) {
-    changed = addTsconfigReference(tsconfigTest, referencePath) || changed;
+  if (options.packageRoot !== undefined && options.workspacePackageRoots !== undefined) {
+    changed =
+      applyTestTsconfigReferences(tsconfigTest, {
+        packageRoot: options.packageRoot,
+        desiredPaths: options.referencePaths,
+        workspacePackageRoots: options.workspacePackageRoots,
+      }) || changed;
+  } else {
+    for (const referencePath of options.referencePaths) {
+      changed = addTsconfigReference(tsconfigTest, referencePath) || changed;
+    }
   }
 
   return changed;
@@ -255,14 +278,19 @@ export function removeTsconfigTestReference(projectTsconfig: Record<string, unkn
     return;
   }
   const references = Array.isArray(projectTsconfig.references) ? projectTsconfig.references : [];
-  projectTsconfig.references = references.filter((entry) => !isRecord(entry) || entry.path !== './tsconfig.test.json');
+  projectTsconfig.references = references.filter(
+    (entry) =>
+      !isRecord(entry) || typeof entry.path !== 'string' || posix.normalize(entry.path) !== 'tsconfig.test.json',
+  );
 }
 
 /**
- * Check all workspace packages for typecheck test policy compliance using an Nx Tree.
+ * Check all workspace packages for typecheck test and TypeScript project-reference policy compliance using an Nx Tree.
  */
 export function checkTypecheckTestPolicyTree(tree: Tree): NxPolicyIssue[] {
   const issues: NxPolicyIssue[] = [];
+  const reader = treeTsconfigReader(tree);
+  const { packages, patterns } = collectWorkspacePackagesFromTree(tree);
   const projects = getProjects(tree);
   const sources = typeScriptSourcesByProject(
     treeSourceListing(tree),
@@ -300,26 +328,27 @@ export function checkTypecheckTestPolicyTree(tree: Tree): NxPolicyIssue[] {
     if (fault !== null) {
       issues.push({ path: tsconfigTestPath, message: testProgramFaultMessage(config.root, testRunners, fault) });
     }
-
-    // Check tsconfig.json reference
-    const tsconfigPath = `${config.root}/tsconfig.json`;
-    if (tree.exists(tsconfigPath)) {
-      const tsconfig = readJson<Record<string, unknown>>(tree, tsconfigPath);
-      issues.push(...checkTsconfigTestReference(tsconfig, config.root));
-    }
   }
+
+  // Check tsconfig.lib.json, package tsconfig.json (including ./tsconfig.test.json refusal), and root tsconfig.json
+  // through the single shared project-reference evaluator.
+  const refEvaluation = evaluateTsconfigReferences(reader, packages, patterns);
+  issues.push(...refEvaluation.issues);
 
   return issues;
 }
 
 /**
- * Render test typechecking policy from the caller's Tree. The managed generator
+ * Render test typechecking and TypeScript project-reference policy from the caller's Tree. The managed generator
  * owns staging, permission checks, and flushing together with its other files.
  * `listing` is {@link treeSourceListing} of the same Tree: the caller holds it, as the render's memo is keyed on it.
  */
 export function renderTypecheckTestFiles(tree: Tree, listing: readonly string[]): ManagedFile[] {
   const files: ManagedFile[] = [];
-  const workspacePackages = collectWorkspacePackagesTree(tree);
+  const reader = treeTsconfigReader(tree);
+  const { packages, patterns } = collectWorkspacePackagesFromTree(tree);
+  const workspacePackageRoots = new Set(packages.map((pkg) => pkg.path));
+  const packagesByName = indexWorkspacePackagesByName(packages);
   const projects = getProjects(tree);
   const sources = typeScriptSourcesByProject(
     listing,
@@ -345,14 +374,14 @@ export function renderTypecheckTestFiles(tree: Tree, listing: readonly string[])
 
     // Read lib tsconfig for extends and compiler options
     const libTsconfigPath = `${config.root}/tsconfig.lib.json`;
-    const libTsconfig = tree.exists(libTsconfigPath) ? readJson<Record<string, unknown>>(tree, libTsconfigPath) : null;
+    const libTsconfig = reader.readJson(libTsconfigPath);
     // The lib program's base, else the workspace tsconfig.base.json as reached
     // from this project's root: one level up from `tooling`, two from `packages/app`.
     const testExtends = tsconfigExtends(libTsconfig) ?? posix.relative(config.root, 'tsconfig.base.json');
     const libCompilerOptions = libTsconfig ? recordProperty(libTsconfig, 'compilerOptions') : null;
 
-    // Collect reference paths
-    const referencePaths = collectReferencePathsTree(tree, config.root, pkg, workspacePackages);
+    // Collect reference paths using the shared composite-aware resolver
+    const referencePaths = collectTestReferencePaths(reader, config.root, pkg, packagesByName);
 
     const program = treeProgram(tree, config.root, sources);
     applyTypecheckTestDefaults(tsconfigTest, {
@@ -360,6 +389,8 @@ export function renderTypecheckTestFiles(tree: Tree, listing: readonly string[])
       testExtends,
       libCompilerOptions: libCompilerOptions ?? undefined,
       referencePaths,
+      packageRoot: config.root,
+      workspacePackageRoots,
       program,
       isNew,
     });
@@ -376,13 +407,15 @@ export function renderTypecheckTestFiles(tree: Tree, listing: readonly string[])
             skipReason: testProgramFaultMessage(config.root, testRunners, fault),
           },
     );
+  }
 
-    // Remove test reference from tsconfig.json
-    const tsconfigPath = `${config.root}/tsconfig.json`;
-    if (tree.exists(tsconfigPath)) {
-      const tsconfig = readJson<Record<string, unknown>>(tree, tsconfigPath);
-      removeTsconfigTestReference(tsconfig);
-      files.push(renderTsconfig(tree, tsconfigPath, tsconfig));
+  // Reconcile tsconfig.lib.json, package tsconfig.json (including removing ./tsconfig.test.json and ensuring
+  // ./tsconfig.lib.json on solution configs), and root solution tsconfig.json through one shared evaluator.
+  // Only changed configs are emitted so untouched files keep their exact bytes without extra formatter runs.
+  const refEvaluation = evaluateTsconfigReferences(reader, packages, patterns);
+  for (const update of refEvaluation.updates) {
+    if (update.changed) {
+      files.push(renderTsconfig(tree, update.target, update.after));
     }
   }
 
@@ -434,11 +467,15 @@ function treeProgram(tree: Tree, projectRoot: string, sources: ReadonlyMap<strin
   };
 }
 
-function diskProgram(root: string, projectRoot: string, sources: ReadonlyMap<string, readonly string[]>): TestProgram {
+function diskProgram(
+  reader: TsconfigReader,
+  projectRoot: string,
+  sources: ReadonlyMap<string, readonly string[]>,
+): TestProgram {
   return {
     projectRoot,
     files: sources.get(projectRoot) ?? [],
-    readConfig: (path) => readJsonObject(join(root, path)),
+    readConfig: (path) => reader.readJson(path),
   };
 }
 
@@ -459,32 +496,34 @@ function testProgramFaultMessage(
 }
 
 /**
- * Check all workspace packages for typecheck test policy compliance.
+ * Check all workspace packages for typecheck test and TypeScript project-reference policy compliance.
  *
- * For each package that uses bun test or vitest:
- * - tsconfig.test.json must exist
- * - tsconfig.test.json must be noEmit, not composite, no declaration, no dist-test output
- * - tsconfig.json must NOT reference ./tsconfig.test.json
+ * Uses the same shared policy functions as `renderTypecheckTestFiles` so `smoo monorepo validate` / `check` and
+ * `nx sync` / `smoo monorepo update` enforce one exact contract:
+ * - For each package that uses bun test or vitest: `tsconfig.test.json` must exist, be noEmit/non-composite/clean,
+ *   select at least one test file, and match the canonical test configuration and workspace references.
+ * - For each package with `tsconfig.lib.json`: `references` must match its direct non-dev composite workspace deps.
+ * - For each package with `tsconfig.json`: must not reference `./tsconfig.test.json`, and solution configs with a
+ *   composite `tsconfig.lib.json` must reference `./tsconfig.lib.json`.
+ * - For a workspace root solution `tsconfig.json`: must reference every workspace package with `tsconfig.json` and a
+ *   composite `tsconfig.lib.json`.
  */
 export function checkTypecheckTestPolicy(root: string): NxPolicyIssue[] {
   const issues: NxPolicyIssue[] = [];
-  const workspaceNames = getWorkspacePackageNames(root);
-  const packageJsonPaths = listWorkspacePackageJsonPaths(root);
+  const reader = diskTsconfigReader(root);
+  const { packages, patterns } = collectWorkspacePackagesFromDisk(root);
+  const workspacePackageRoots = new Set(packages.map((pkg) => pkg.path));
+  const packagesByName = indexWorkspacePackagesByName(packages);
+
   // Files as they are on disk now, through the same ignore rules as the Tree listing.
   const sources = typeScriptSourcesByProject(
     freshIndexedFiles(root, SOURCE_LISTING_GLOBS),
-    packageJsonPaths.map((path) => relative(root, dirname(path))),
+    packages.map((pkg) => pkg.path),
   );
-  for (const packageJsonPath of packageJsonPaths) {
-    const pkg = readJsonObject(packageJsonPath);
-    if (!pkg) {
-      continue;
-    }
-    const packageDir = packageJsonPath.slice(0, -'/package.json'.length);
-    const packagePath = relative(root, packageDir);
-    if (packagePath === '' || packagePath === '.') {
-      continue;
-    }
+
+  for (const workspacePkg of packages) {
+    const packagePath = workspacePkg.path;
+    const pkg = workspacePkg.pkg;
 
     const testRunners = detectPackageTestRunners(pkg);
     if (testRunners.size === 0) {
@@ -492,6 +531,7 @@ export function checkTypecheckTestPolicy(root: string): NxPolicyIssue[] {
     }
 
     // tsconfig.test.json must exist
+    const tsconfigTestRelPath = posix.join(packagePath, 'tsconfig.test.json');
     const tsconfigTestPath = join(root, packagePath, 'tsconfig.test.json');
     if (!existsSync(tsconfigTestPath)) {
       issues.push({
@@ -504,20 +544,20 @@ export function checkTypecheckTestPolicy(root: string): NxPolicyIssue[] {
     // The checker and updater share one normalization function. Detailed invariant
     // diagnostics win; otherwise report any subtler missing canonical field so
     // `smoo monorepo check` cannot be green immediately before update rewrites it.
-    const tsconfig = readJsonObject(tsconfigTestPath);
+    const tsconfig = reader.readJson(tsconfigTestRelPath);
     if (tsconfig) {
       const absoluteIssues = checkTypecheckTestConfig(tsconfig, join(root, packagePath));
       issues.push(...absoluteIssues);
-      const program = diskProgram(root, packagePath, sources);
+      const program = diskProgram(reader, packagePath, sources);
       const fault = testProgramFault(program, tsconfig);
       if (fault !== null) {
         issues.push({ path: tsconfigTestPath, message: testProgramFaultMessage(packagePath, testRunners, fault) });
       }
       if (absoluteIssues.length === 0) {
-        const libTsconfig = readJsonObject(join(root, packagePath, 'tsconfig.lib.json'));
+        const libTsconfig = reader.readJson(posix.join(packagePath, 'tsconfig.lib.json'));
         const testExtends = tsconfigExtends(libTsconfig) ?? posix.relative(packagePath, 'tsconfig.base.json');
         const libCompilerOptions = libTsconfig ? recordProperty(libTsconfig, 'compilerOptions') : null;
-        const referencePaths = collectTsconfigTestReferencePaths(root, packagePath, pkg, workspaceNames);
+        const referencePaths = collectTestReferencePaths(reader, packagePath, pkg, packagesByName);
         const normalized = structuredClone(tsconfig);
         if (
           applyTypecheckTestDefaults(normalized, {
@@ -525,6 +565,8 @@ export function checkTypecheckTestPolicy(root: string): NxPolicyIssue[] {
             testExtends,
             libCompilerOptions: libCompilerOptions ?? undefined,
             referencePaths,
+            packageRoot: packagePath,
+            workspacePackageRoots,
             program,
           })
         ) {
@@ -535,14 +577,55 @@ export function checkTypecheckTestPolicy(root: string): NxPolicyIssue[] {
         }
       }
     }
-
-    // tsconfig.json must NOT reference ./tsconfig.test.json
-    const projectTsconfigPath = join(root, packagePath, 'tsconfig.json');
-    const projectTsconfig = readJsonObject(projectTsconfigPath);
-    const refIssues = checkTsconfigTestReference(projectTsconfig, join(root, packagePath));
-    issues.push(...refIssues);
   }
+
+  const refEvaluation = evaluateTsconfigReferences(reader, packages, patterns);
+  for (const issue of refEvaluation.issues) {
+    issues.push({
+      path: join(root, issue.path),
+      message: issue.message,
+    });
+  }
+
   return issues;
+}
+
+function indexWorkspacePackagesByName(
+  packages: readonly WorkspacePackageManifest[],
+): Map<string, WorkspacePackageManifest> {
+  const byName = new Map<string, WorkspacePackageManifest>();
+  for (const pkg of packages) {
+    if (pkg.name) byName.set(pkg.name, pkg);
+  }
+  return byName;
+}
+
+function collectTestReferencePaths(
+  reader: TsconfigReader,
+  packageRoot: string,
+  pkg: Record<string, unknown>,
+  packagesByName: ReadonlyMap<string, WorkspacePackageManifest>,
+): string[] {
+  const paths: string[] = [];
+  // A project reference is only legal to a `composite` program (TS6306); a
+  // lib tsconfig that is not composite — an application target's emit
+  // program — is included by the test program's own globs instead.
+  // `composite` is usually inherited from tsconfig.base.json, so the option is
+  // resolved through the `extends` chain, not read off the one file.
+  const libTsconfigPath = posix.join(packageRoot, 'tsconfig.lib.json');
+  if (isCompositeTsconfig(reader, libTsconfigPath)) {
+    paths.push('./tsconfig.lib.json');
+  }
+  for (const depRef of collectWorkspaceDependencyReferencePaths(
+    reader,
+    packageRoot,
+    pkg,
+    packagesByName,
+    TEST_DEPENDENCY_FIELDS,
+  )) {
+    if (!paths.includes(depRef)) paths.push(depRef);
+  }
+  return paths;
 }
 
 function detectTestRunnerFromCommand(command: string): TestRunner | null {
@@ -600,195 +683,6 @@ function parseEnvPrefixedCommand(command: string): { command: string; env: Recor
   }
 }
 
-function projectTsconfigHasTestReference(projectTsconfig: Record<string, unknown> | null): boolean {
-  return Boolean(
-    projectTsconfig &&
-    Array.isArray(projectTsconfig.references) &&
-    projectTsconfig.references.some((entry) => isRecord(entry) && entry.path === './tsconfig.test.json'),
-  );
-}
-
-interface TreeWorkspacePackage {
-  name: string;
-  path: string;
-}
-
-function collectWorkspacePackagesTree(tree: Tree): TreeWorkspacePackage[] {
-  const packages: TreeWorkspacePackage[] = [];
-  for (const [, config] of getProjects(tree)) {
-    const pkgPath = `${config.root}/package.json`;
-    if (!tree.exists(pkgPath)) continue;
-    const pkg = readJson<{ name?: string }>(tree, pkgPath);
-    if (pkg.name) {
-      packages.push({ name: pkg.name, path: config.root });
-    }
-  }
-  return packages;
-}
-
-function collectReferencePathsTree(
-  tree: Tree,
-  packageRoot: string,
-  pkg: Record<string, unknown>,
-  workspacePackages: TreeWorkspacePackage[],
-): string[] {
-  const paths: string[] = [];
-  // A project reference is only legal to a `composite` program (TS6306); a
-  // lib tsconfig that is not composite — an application target's emit
-  // program — is included by the test program's own globs instead.
-  // `composite` is usually inherited from tsconfig.base.json, so the option is
-  // resolved through the `extends` chain, not read off the one file.
-  const isComposite = (path: string): boolean => resolveTsconfigOption(tree, path, 'composite') === true;
-  const libTsconfigPath = `${packageRoot}/tsconfig.lib.json`;
-  if (isComposite(libTsconfigPath)) {
-    paths.push('./tsconfig.lib.json');
-  }
-
-  const packagesByName = new Map(workspacePackages.map((p) => [p.name, p]));
-  for (const field of workspaceDependencyFields) {
-    const deps = recordProperty(pkg, field);
-    if (!deps) continue;
-    for (const depName of Object.keys(deps)) {
-      const depPkg = packagesByName.get(depName);
-      if (!depPkg) continue;
-      const depTsconfig = `${depPkg.path}/tsconfig.lib.json`;
-      if (!isComposite(depTsconfig)) continue;
-      const refPath = relative(packageRoot, depTsconfig).replaceAll('\\', '/');
-      if (!paths.includes(refPath)) paths.push(refPath);
-    }
-  }
-  return paths;
-}
-
-function listWorkspacePackageJsonPaths(root: string): string[] {
-  const rootPackagePath = join(root, 'package.json');
-  if (!existsSync(rootPackagePath)) {
-    return [];
-  }
-  const rootPackage = readJsonObject(rootPackagePath);
-  if (!rootPackage) {
-    return [];
-  }
-  const workspacePatterns = workspacePackagePatterns(rootPackage.workspaces) ?? [];
-  const paths: string[] = [];
-  for (const pattern of workspacePatterns) {
-    if (!pattern.includes('*')) {
-      // A workspace named by path (`tooling`) is a package like any `packages/*` member.
-      const packageJsonPath = join(root, pattern, 'package.json');
-      if (existsSync(packageJsonPath)) paths.push(packageJsonPath);
-      continue;
-    }
-    if (!pattern.endsWith('/*')) {
-      continue;
-    }
-    const parent = join(root, pattern.slice(0, -2));
-    if (!existsSync(parent)) {
-      continue;
-    }
-    for (const entry of readdirSync(parent, { withFileTypes: true })) {
-      if (!entry.isDirectory()) {
-        continue;
-      }
-      const packageJsonPath = join(parent, entry.name, 'package.json');
-      if (existsSync(packageJsonPath)) {
-        paths.push(packageJsonPath);
-      }
-    }
-  }
-  return paths.sort((a, b) => a.localeCompare(b));
-}
-
-function getWorkspacePackageNames(root: string): Set<string> {
-  const names = new Set<string>();
-  for (const packageJsonPath of listWorkspacePackageJsonPaths(root)) {
-    const pkg = readJsonObject(packageJsonPath);
-    if (pkg) {
-      const name = stringProperty(pkg, 'name');
-      if (name) {
-        names.add(name);
-      }
-    }
-  }
-  return names;
-}
-
-interface WorkspacePackageInfo {
-  name: string;
-  path: string;
-}
-
-function getWorkspacePackages(root: string): WorkspacePackageInfo[] {
-  const packages: WorkspacePackageInfo[] = [];
-  for (const packageJsonPath of listWorkspacePackageJsonPaths(root)) {
-    const pkg = readJsonObject(packageJsonPath);
-    if (!pkg) {
-      continue;
-    }
-    const name = stringProperty(pkg, 'name');
-    if (!name) {
-      continue;
-    }
-    const packageDir = packageJsonPath.slice(0, -'/package.json'.length);
-    packages.push({ name, path: relative(root, packageDir) });
-  }
-  return packages;
-}
-
-function collectTsconfigTestReferencePaths(
-  root: string,
-  packagePath: string,
-  pkg: Record<string, unknown>,
-  workspaceNames: ReadonlySet<string>,
-): string[] {
-  const paths = existsSync(join(root, packagePath, 'tsconfig.lib.json')) ? ['./tsconfig.lib.json'] : [];
-  const packagesByName = new Map(getWorkspacePackages(root).map((workspacePkg) => [workspacePkg.name, workspacePkg]));
-  for (const field of workspaceDependencyFields) {
-    const dependencies = recordProperty(pkg, field);
-    if (!dependencies) {
-      continue;
-    }
-    for (const dependencyName of Object.keys(dependencies)) {
-      if (!workspaceNames.has(dependencyName)) {
-        continue;
-      }
-      const dependencyPackage = packagesByName.get(dependencyName);
-      if (!dependencyPackage) {
-        continue;
-      }
-      const dependencyTsconfig = join(root, dependencyPackage.path, 'tsconfig.lib.json');
-      if (!existsSync(dependencyTsconfig)) {
-        continue;
-      }
-      const refPath = relative(join(root, packagePath), dependencyTsconfig).replaceAll('\\', '/');
-      if (!paths.includes(refPath)) {
-        paths.push(refPath);
-      }
-    }
-  }
-  return paths;
-}
-
-/**
- * Read a tsconfig or package.json. tsconfig files are JSONC — TypeScript permits comments and trailing commas — so a
- * plain `JSON.parse` fails on a documented one. Returning null there meant "file absent", and the caller regenerated
- * it from scratch: a `lib` the test program declared, an `exclude`, an extra `include` glob and every comment
- * explaining them disappeared on the next update. The text is parsed as JSONC; `renderTsconfig` edits the text, so
- * what was parsed past is not lost.
- */
-function readJsonObject(path: string): Record<string, unknown> | null {
-  if (!existsSync(path)) {
-    return null;
-  }
-  try {
-    const parsed: unknown = parseJson(readFileSync(path, 'utf8'));
-    return isRecord(parsed) ? parsed : null;
-  } catch (error) {
-    // A file that exists but cannot be parsed is a configuration error, not an
-    // invitation to overwrite it.
-    throw new Error(`${path} is not valid JSON/JSONC: ${error instanceof Error ? error.message : String(error)}`);
-  }
-}
-
 /** TypeScript 5 accepts ordered base-config arrays as well as a single base. */
 function tsconfigExtends(config: Record<string, unknown> | null): string | string[] | undefined {
   return typia.assert<string | string[] | undefined>(config?.extends);
@@ -803,29 +697,6 @@ function recordProperty(record: Record<string, unknown> | null, key: string): Re
   if (!record) return null;
   const value = record[key];
   return isRecord(value) ? value : null;
-}
-
-/**
- * A tsconfig compiler option as TypeScript would see it: the file's own value,
- * else the nearest base in its `extends` chain (an array extends applies
- * left-to-right, so the last base naming the option wins). Bases that are not
- * relative paths (package configs) are outside the tree and contribute nothing.
- */
-function resolveTsconfigOption(tree: Tree, path: string, option: string): unknown {
-  if (!tree.exists(path)) return undefined;
-  const config = readJson<Record<string, unknown>>(tree, path);
-  const own = recordProperty(config, 'compilerOptions')?.[option];
-  if (own !== undefined) return own;
-  const bases = config.extends;
-  const baseList = typeof bases === 'string' ? [bases] : Array.isArray(bases) ? bases : [];
-  for (let i = baseList.length - 1; i >= 0; i--) {
-    const base = baseList[i];
-    if (typeof base !== 'string' || !base.startsWith('.')) continue;
-    const basePath = join(dirname(path), base.endsWith('.json') ? base : `${base}.json`);
-    const inherited = resolveTsconfigOption(tree, basePath, option);
-    if (inherited !== undefined) return inherited;
-  }
-  return undefined;
 }
 
 function getOrCreateRecord(record: Record<string, unknown>, key: string): Record<string, unknown> {

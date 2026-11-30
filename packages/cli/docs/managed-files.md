@@ -9,11 +9,23 @@ locations, not as a substitute for plugin-inferred targets. No generator install
 Generated workflows explicitly retain checkout credentials only when a job needs authenticated Git remote access after
 checkout (push, fetch, or lazy blob fetch), and disable persistence elsewhere.
 
-Test-runner packages also reconcile `tsconfig.test.json` through this generator. The shared test-typecheck policy
-supplies no-emit defaults and workspace references from Tree, preserves declared test runtime options and `extends`, and
-removes test-project references from package-root `tsconfig.json`. Check and diff report those same changes without
-writing; update and native generation apply them with the other managed files. A config that already satisfies policy
-keeps its exact bytes. If a needed repair would discard JSONC comments, generation refuses and names the config instead.
+TypeScript project references and test tsconfigs are also reconciled through this generator:
+
+- Each workspace package's `tsconfig.lib.json` receives `{ "path": "<relative>/tsconfig.lib.json" }` references for its
+  direct non-dev workspace dependencies (`dependencies`, `peerDependencies`, `optionalDependencies`) whose
+  `tsconfig.lib.json` resolves `composite: true` through `extends`. Stale workspace `tsconfig.lib.json` references are
+  removed while manual/non-`tsconfig.lib.json` references are preserved; `devDependencies` stay out of
+  `tsconfig.lib.json` so test-only dependencies cannot create library reference cycles.
+- Each package's `tsconfig.json` has `./tsconfig.test.json` removed, and solution package configs (`files: []`) with a
+  composite `tsconfig.lib.json` keep `./tsconfig.lib.json` in `references`.
+- A workspace root solution `tsconfig.json` (`files: []` with `references`) references every workspace package that has
+  both `tsconfig.json` and a composite `tsconfig.lib.json`, preserving manual non-lib references and custom entries.
+- Test-runner packages reconcile `tsconfig.test.json` with no-emit defaults, preserved declared test runtime options and
+  `extends`, and workspace references from all dependency fields (including `devDependencies`).
+
+Check, diff, and `smoo monorepo validate` evaluate the exact same policy without writing; update and native generation
+apply changes with the other managed files. A config that already satisfies policy keeps its exact bytes. If a needed
+repair would discard JSONC comments, generation refuses and names the config instead.
 
 The content-ownership and context-derivation functions are pure. Generation stages changes in `Tree`. Updates flush
 those changes with Nx; checks inspect them without writing. There is no serialized plan, second change journal, or

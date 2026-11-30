@@ -21,9 +21,5 @@
     "src/**/__tests__/**",
     "src/test-suite-tracer.ts"
   ],
-  "references": [
-    {
-      "path": "../validation/tsconfig.lib.json"
-    }
-  ]
+  "references": []
 }

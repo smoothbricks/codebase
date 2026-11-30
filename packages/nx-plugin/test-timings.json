@@ -102,6 +102,7 @@
     "src/cargo-workspace.test.ts": 511,
     "src/executors/bounded-exec/mbx-pool.test.ts": 479,
     "src/forbidden-spelling-policy.test.ts": 460,
+    "src/tsconfig-references-policy.test.ts": 450,
     "src/test-clock-policy.test.ts": 429,
     "src/executors/scriptc-native/executor.test.ts": 405,
     "src/nx-run-commands-output-drain.test.ts": 389,
