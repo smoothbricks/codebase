@@ -1000,14 +1000,20 @@ impl ZfsPayloads {
 
     /// Mount the dataset whose `mountpoint` is `directory`, when one of this root's has it and
     /// is not mounted: a mount lost to a reboot or a pool import that did not mount. Answers
-    /// whether a payload is mounted there afterwards.
-    pub(super) fn remount(&self, directory: &Path) -> Result<bool, ApfsStorageError> {
+    /// whether a payload is mounted there afterwards. `before_mount` runs right before the mount
+    /// is issued, and only then: a workspace's heal advances its revision there.
+    pub(super) fn remount(
+        &self,
+        directory: &Path,
+        before_mount: &mut dyn FnMut() -> Result<(), ApfsStorageError>,
+    ) -> Result<bool, ApfsStorageError> {
         if self.is_mounted(directory)? {
             return Ok(true);
         }
         let Some(dataset) = self.assigned_to(directory)? else {
             return Ok(false);
         };
+        before_mount()?;
         self.helper(&["mount", &dataset])?;
         self.is_mounted(directory)
     }
@@ -1208,7 +1214,11 @@ impl ZfsPayloads {
         Ok(())
     }
 
-    fn settle_unmounted(&self, image: &Path) -> Result<Payload, ApfsStorageError> {
+    fn settle_unmounted(
+        &self,
+        image: &Path,
+        before_mount: &mut dyn FnMut() -> Result<(), ApfsStorageError>,
+    ) -> Result<Payload, ApfsStorageError> {
         let sibling = move_sibling(image);
         let metadata = match fs::symlink_metadata(image) {
             Ok(metadata) => Some(metadata),
@@ -1226,7 +1236,7 @@ impl ZfsPayloads {
                     image.display(),
                 ));
             }
-            return if self.remount(&mount_point)? {
+            return if self.remount(&mount_point, before_mount)? {
                 Ok(Payload::Mounted(mount_point))
             } else {
                 Err(host(
@@ -1368,9 +1378,13 @@ impl ZfsPayloads {
 impl ZfsPayloads {
     /// Where `image`'s payload is, after completing a move a crash interrupted and mounting a
     /// dataset a reboot left unmounted.
-    pub(super) fn settle(&self, image: &Path) -> Result<Payload, ApfsStorageError> {
+    pub(super) fn settle(
+        &self,
+        image: &Path,
+        before_mount: &mut dyn FnMut() -> Result<(), ApfsStorageError>,
+    ) -> Result<Payload, ApfsStorageError> {
         if matches!(self.home, Home::Unmounted { .. }) {
-            return self.settle_unmounted(image);
+            return self.settle_unmounted(image, before_mount);
         }
         let sibling = move_sibling(image);
         let metadata = match fs::symlink_metadata(image) {
@@ -1389,7 +1403,7 @@ impl ZfsPayloads {
                     image.display(),
                 ));
             }
-            return if self.remount(&mount_point)? {
+            return if self.remount(&mount_point, before_mount)? {
                 Ok(Payload::Mounted(mount_point))
             } else {
                 Err(host(
@@ -1418,7 +1432,7 @@ impl ZfsPayloads {
         if mount_point_state(&sibling)? == MountPointState::Link {
             let mount_point = fs::read_link(&sibling)
                 .map_err(|error| io_error("read mount record", &sibling, error))?;
-            if self.remount(&mount_point)? {
+            if self.remount(&mount_point, before_mount)? {
                 if metadata.is_some() {
                     fs::remove_dir(image)
                         .map_err(|error| io_error("clear a moved payload's home", image, error))?;
@@ -1429,7 +1443,7 @@ impl ZfsPayloads {
                 return Ok(Payload::Mounted(mount_point));
             }
         }
-        if metadata.is_some() && self.remount(image)? {
+        if metadata.is_some() && self.remount(image, before_mount)? {
             if mount_point_state(&sibling)? == MountPointState::Link {
                 clear_move_sibling(&sibling)?;
             }

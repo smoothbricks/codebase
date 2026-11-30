@@ -4062,14 +4062,14 @@ where
         &self,
         workspace: &LifecycleWorkspace,
         mount_point: &Path,
-    ) -> Result<(), ApfsStorageError> {
+    ) -> Result<bool, ApfsStorageError> {
         let Some(mount) = self
             .mount_source
             .mounts()?
             .into_iter()
             .find(|mount| mount.mount_point == mount_point)
         else {
-            return Ok(());
+            return Ok(false);
         };
         if !self.mount_carries_marker(
             mount_point,
@@ -4087,10 +4087,12 @@ where
             )));
         }
         if mount.owners_honoured() {
-            return Ok(());
+            return Ok(false);
         }
 
+        // Released, not mounted: the attach that mounts it again advances the revision.
         self.detach_mounted(workspace, DetachIntent::Release)
+            .map(|()| false)
     }
 
     fn mount_settled(

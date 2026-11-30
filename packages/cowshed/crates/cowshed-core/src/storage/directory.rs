@@ -369,7 +369,7 @@ fn clear_move_sibling(sibling: &Path) -> Result<(), ApfsStorageError> {
 /// a payload that is gone: refused, never repaired by guessing.
 fn settle(payloads: &Payloads, image: &Path) -> Result<Payload, ApfsStorageError> {
     if let Payloads::Datasets(datasets) = payloads {
-        return datasets.settle(image);
+        return datasets.settle(image, &mut || Ok(()));
     }
     let metadata =
         fs::symlink_metadata(image).map_err(|error| io_error("inspect payload", image, error))?;
@@ -1970,18 +1970,25 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
         &self,
         workspace: &LifecycleWorkspace,
         mount_point: &Path,
-    ) -> Result<(), ApfsStorageError> {
+    ) -> Result<bool, ApfsStorageError> {
         let canonical = layout(&self.config, workspace.repo())?
             .canonical_image(workspace.name())?
             .image()
             .to_owned();
+        let mut mounted_here = false;
         if let Payloads::Datasets(datasets) = &self.payloads
             && recorded_mount(&canonical)?.is_some()
         {
-            datasets.settle(&canonical)?;
+            datasets.settle(&canonical, &mut || {
+                // The dataset is about to be mounted again: that mount is this workspace's attach.
+                let published = crate::storage::apfs::published_now(self, workspace)?;
+                crate::storage::apfs::advance_revision(self, &canonical, &published)?;
+                mounted_here = true;
+                Ok(())
+            })?;
         }
         let Some(current) = observed_mount(&canonical)? else {
-            return Ok(());
+            return Ok(mounted_here);
         };
         if current != mount_point
             || !self.marker_names(
@@ -2001,7 +2008,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
                 workspace.incarnation()
             )));
         }
-        Ok(())
+        Ok(mounted_here)
     }
 
     fn mount_settled(

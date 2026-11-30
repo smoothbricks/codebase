@@ -572,12 +572,32 @@ impl ApfsExecutionHost for FakeHost {
         Ok(())
     }
 
-    fn heal_mount(&self, workspace: &LifecycleWorkspace, _: &Path) -> Result<(), ApfsStorageError> {
+    fn heal_mount(
+        &self,
+        workspace: &LifecycleWorkspace,
+        _: &Path,
+    ) -> Result<bool, ApfsStorageError> {
         if self.heal_remounts_once.swap(false, Ordering::SeqCst)
             | self.unproven_until_heal.swap(false, Ordering::SeqCst)
         {
             self.record("heal-remount");
             let mut state = self.state.lock().expect("fake state");
+            let key = (workspace.repo().clone(), workspace.name().clone());
+            // The heal advances the revision before it mounts, as the host's own remount does.
+            let published = state
+                .published
+                .get(&key)
+                .expect("published")
+                .workspace
+                .clone();
+            let advanced = advanced_to(&published, Revision::new(published.revision().get() + 1));
+            state.published.insert(
+                key,
+                StorageFact {
+                    volume_key: volume_key(advanced.repo(), advanced.name()),
+                    workspace: advanced,
+                },
+            );
             state.next_mount_id += 1;
             let mount_id = state.next_mount_id;
             state.mounted.insert(
@@ -587,8 +607,9 @@ impl ApfsExecutionHost for FakeHost {
                     volume_key: volume_key(workspace.repo(), workspace.name()),
                 },
             );
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     fn mount_settled(

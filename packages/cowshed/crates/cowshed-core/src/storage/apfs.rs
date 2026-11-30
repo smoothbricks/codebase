@@ -645,11 +645,16 @@ pub trait ApfsExecutionHost: Send + Sync + 'static {
         attachment: Self::Attachment,
         intent: DetachIntent,
     ) -> Result<(), ApfsStorageError>;
+    /// Repair `workspace`'s mount where the host can: release a mount the kernel no longer
+    /// honours, or mount again a dataset whose mount was lost. Answers whether it mounted the
+    /// workspace; a heal that mounts it has advanced its grant revision first, from its record
+    /// under the held image lock, since that mount is its attach (05_gateway.md, "every attach
+    /// advances").
     fn heal_mount(
         &self,
         workspace: &LifecycleWorkspace,
         mount_point: &Path,
-    ) -> Result<(), ApfsStorageError>;
+    ) -> Result<bool, ApfsStorageError>;
     /// Whether `workspace` already stands as [`Substrate::ensure_mounted`] leaves it, read without
     /// changing anything: mounted at `mount_point` from its own image with its owners honoured,
     /// carrying its marker, published as mounted, and its checkout's build link, when it has one,
@@ -3490,43 +3495,32 @@ fn settle_mount<H: ApfsExecutionHost>(
     requested: &LifecycleWorkspace,
     intent: MountIntent,
 ) -> Result<MountSettled, ApfsStorageError> {
-    let mut workspace = published_now(host, requested)?;
+    let workspace = published_now(host, requested)?;
     let mount_point = mount_point(config, &workspace)?;
     let canonical = canonical_image_path(config, &workspace)?;
-    // Whatever mounts the workspace here is its attach, and the revision advances before it: the
-    // heal of a dataset whose mount was lost (05_gateway.md, "Lost mounts"), or the attach below.
-    // Only a workspace that stands proven mounted is left as it is. A process that dies in between
-    // leaves an advance nothing attached for, which costs a session reinstall, where the reverse
-    // order would leave a mount whose attach no revision recorded, fenced by its session's
-    // tombstone. A posture this read cannot prove (an empty mountpoint where a dataset's mount
-    // was lost, a mount with the wrong flags) is the heal's to repair, not the read's to refuse:
-    // the read after the heal answers for it.
-    let standing = matches!(
-        host.workspace_mount_state(&workspace),
-        Ok(MountState::Mounted { .. })
-    );
-    if !standing {
-        workspace = advance_revision(host, &canonical, &workspace)?;
-    }
+    // The branch that issues a mount advances the revision, before the mount: the heal of a
+    // dataset whose mount was lost (05_gateway.md, "Lost mounts") reports that it did, and the
+    // attach below does it here. A process that dies in between leaves an advance nothing
+    // attached for, which costs a session reinstall, where the reverse order would leave a mount
+    // whose attach no revision recorded, fenced by its session's tombstone.
+    let healed = host.heal_mount(&workspace, &mount_point)?;
+    let workspace = if healed {
+        published_now(host, &workspace)?
+    } else {
+        workspace
+    };
     let workspace = &workspace;
-    host.heal_mount(workspace, &mount_point)?;
     let state = host.workspace_mount_state(workspace)?;
     if matches!(state, MountState::Mounted { .. }) {
         host.validate_marker(&mount_point, &MarkerExpectation::owned(config, workspace))?;
         host.ensure_linked_build_volume(workspace, &mount_point)?;
-        return Ok(if standing {
-            MountSettled::Standing(mount_point)
-        } else {
+        return Ok(if healed {
             MountSettled::Attached(mount_point)
+        } else {
+            MountSettled::Standing(mount_point)
         });
     }
-    // The heal released a mount the kernel no longer honoured: mounting it again is an attach.
-    let advanced = if standing {
-        Some(advance_revision(host, &canonical, workspace)?)
-    } else {
-        None
-    };
-    let workspace = advanced.as_ref().unwrap_or(workspace);
+    let workspace = &advance_revision(host, &canonical, workspace)?;
     let attachment = host.attach_mounted(
         &canonical,
         &mount_point,
@@ -3546,7 +3540,7 @@ fn settle_mount<H: ApfsExecutionHost>(
 /// `requested` as its record publishes it now. The incarnation is the volume: a revision a
 /// grant change or an attach advanced names the same one, and another incarnation, or none,
 /// is not the workspace the caller asked for.
-fn published_now<H: ApfsExecutionHost>(
+pub(crate) fn published_now<H: ApfsExecutionHost>(
     host: &H,
     requested: &LifecycleWorkspace,
 ) -> Result<LifecycleWorkspace, ApfsStorageError> {
@@ -3557,7 +3551,7 @@ fn published_now<H: ApfsExecutionHost>(
 
 /// Advance `workspace`'s grant revision by one in its record at `canonical`, its grants kept as
 /// they stand, under the held image lock, and answer the workspace as its record now publishes it.
-fn advance_revision<H: ApfsExecutionHost>(
+pub(crate) fn advance_revision<H: ApfsExecutionHost>(
     host: &H,
     canonical: &Path,
     workspace: &LifecycleWorkspace,

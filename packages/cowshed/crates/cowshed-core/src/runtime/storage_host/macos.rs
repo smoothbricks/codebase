@@ -200,7 +200,7 @@ impl ApfsExecutionHost for NativeHost {
             &self,
             workspace: &LifecycleWorkspace,
             mount_point: &Path,
-        ) -> Result<(), ApfsStorageError>;
+        ) -> Result<bool, ApfsStorageError>;
         fn mount_settled(
             &self,
             workspace: &LifecycleWorkspace,
