@@ -129,6 +129,16 @@ item = "nested_list_lookup"
 consumer = "private"
 why = "an embedder reads an outer key's nested ordered-list rows directly from the state image"
 
+[[package.metadata.wiring.external]]
+item = "out_bytes"
+consumer = "private"
+why = "an embedder's batch row body writes a bound entry's lane-typed cells as little-endian bytes"
+
+[[package.metadata.wiring.external]]
+item = "out_u32"
+consumer = "private"
+why = "an embedder's batch row body writes a bound u32 entry's cells directly as a slice"
+
 
 [dependencies]
 bitmosaic = { workspace = true }
