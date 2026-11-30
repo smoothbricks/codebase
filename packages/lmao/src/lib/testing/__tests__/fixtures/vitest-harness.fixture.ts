@@ -4,11 +4,11 @@ import { S } from '../../../schema/builder.js';
 import { defineLogSchema } from '../../../schema/defineLogSchema.js';
 import { TestTracer } from '../../../tracers/TestTracer.js';
 import {
+  describe as tracedDescribe,
   getTracer,
   installVitestTestTracing,
-  makeVitestTestTracer,
-  describe as tracedDescribe,
   it as tracedIt,
+  makeVitestTestTracer,
 } from '../../vitest-harness.js';
 
 const binding = defineOpContext({ logSchema: defineLogSchema({ test_field: S.category() }) });

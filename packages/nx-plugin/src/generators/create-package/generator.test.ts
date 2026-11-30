@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { readJson, type Tree } from 'nx/src/devkit-exports.js';
 import { createTreeWithEmptyWorkspace } from 'nx/src/devkit-testing-exports.js';
-
 import generator from './generator.js';
 
 function setupTree(rootName = '@smoothbricks/codebase'): Tree {

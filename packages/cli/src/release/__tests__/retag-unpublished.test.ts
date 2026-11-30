@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'bun:test';
 import type { ReleasePackageInfo } from '../core.js';
 import {
+  retagUnpublished,
   type RetagUnpublishedOptions,
   type RetagUnpublishedShell,
   type RetagUnpublishedTagUpdate,
-  retagUnpublished,
 } from '../retag-unpublished.js';
 
 const pkg: ReleasePackageInfo = { name: '@scope/pkg', projectName: 'pkg', path: 'packages/pkg', version: '1.2.3' };

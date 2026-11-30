@@ -43,7 +43,6 @@ class GetterCountingPromise<T> implements Promise<T> {
     private readonly onThenAccess: () => void,
   ) {}
 
-  // biome-ignore lint/suspicious/noThenProperty: intentional thenable fixture for await scheduling tests
   get then(): Promise<T>['then'] {
     this.onThenAccess();
     return <TResult1 = T, TResult2 = never>(

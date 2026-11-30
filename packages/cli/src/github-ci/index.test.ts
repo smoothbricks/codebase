@@ -8,9 +8,9 @@ import type { ProjectTargets } from '../nx/index.js';
 import {
   expandNxTargetDependencyRuns,
   expandNxTargetRuns,
-  type GithubCiNxRunManyDependencies,
   githubCiNxDeploy,
   githubCiNxRunMany,
+  type GithubCiNxRunManyDependencies,
   githubCommitStatusesWritable,
   githubStepUrlForJobs,
   nxRunManyArgs,

@@ -10,7 +10,6 @@
  */
 
 import { describe, expect, it } from 'bun:test';
-
 import { createTraceId, generateTraceId, type TraceId, traceIdFromBytes } from '../traceId.js';
 
 /**

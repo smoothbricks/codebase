@@ -1,4 +1,4 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: Assertions cover literal GitHub Actions expressions. */
+/* eslint-disable no-template-curly-in-string -- Assertions cover literal GitHub Actions expressions. */
 
 import { describe, expect, it } from 'bun:test';
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';

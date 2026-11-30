@@ -16,7 +16,7 @@
  */
 
 import { spawn } from 'node:child_process';
-import { describeRemoteHttpTimeout, type RemoteHttpTimers, remoteChild, SYSTEM_TIMERS } from '../lib/remote-http.js';
+import { describeRemoteHttpTimeout, remoteChild, type RemoteHttpTimers, SYSTEM_TIMERS } from '../lib/remote-http.js';
 import { getWorkspacePackages } from '../lib/workspace.js';
 import {
   fetchLocalSecret,

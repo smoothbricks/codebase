@@ -2,14 +2,13 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-
 import {
   type ArchiveInvocation,
   type EmitInvocation,
   runScriptcNative,
+  scriptcBuildArguments,
   type ScriptcInvocation,
   type ScriptcRunner,
-  scriptcBuildArguments,
   untransformedTypiaCalls,
   zigArchiveCommands,
 } from './executor.js';

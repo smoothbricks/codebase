@@ -1,11 +1,10 @@
 import { describe, expect, it } from 'bun:test';
-
 import { compactKindTag } from '../arrow-planes.js';
 import { FIELD_DESCRIPTOR } from '../event-processor-abi.generated.js';
 import {
   createParseCompactWasmBackend,
-  type EventProcessorWasmExports,
   encodeFieldDescriptor,
+  type EventProcessorWasmExports,
 } from '../parse-backend.js';
 
 const OUTPUT_HEADER_BYTES = 32;

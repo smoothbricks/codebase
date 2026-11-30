@@ -9,6 +9,12 @@ export const ALL_VERDICTS_EXECUTOR = '@smoothbricks/nx-plugin:all-verdicts';
  */
 export const ESLINT_SOURCES_TOKEN = '{eslintSources}';
 
+/**
+ * Where an inferred `tidy check` command names its files: resolved at run time from a fresh workspace file index
+ * filtered by `.git-format-staged.yml`'s `tidy` patterns (so `!exclusions` apply identically in hooks and lint).
+ */
+export const TIDY_SOURCES_TOKEN = '{tidySources}';
+
 /** Options of `@smoothbricks/nx-plugin:all-verdicts`. */
 export interface AllVerdictsOptions {
   /** Shell commands, all started at once; none ends another. An empty list is refused: it could never fail. */
@@ -21,4 +27,9 @@ export interface AllVerdictsOptions {
    * command that names the token with no project is refused. A project with none passes without running ESLint.
    */
   readonly eslintProjectRoot?: string;
+  /**
+   * The project, by workspace-relative root, whose tidy sources replace {@link TIDY_SOURCES_TOKEN} in a command when
+   * it runs, read from a fresh workspace file index and filtered by `.git-format-staged.yml`'s `tidy` patterns.
+   */
+  readonly tidyProjectRoot?: string;
 }

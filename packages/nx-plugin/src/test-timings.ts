@@ -3,7 +3,6 @@ import { readdir, readFile, stat } from 'node:fs/promises';
 import { join, posix } from 'node:path';
 import { parse as parseToml } from 'smol-toml';
 import typia, { type IValidation } from 'typia';
-
 import { runtimeInput, shellWord } from './runtime-input.js';
 import { isRecord } from './type-guards.js';
 
@@ -32,8 +31,7 @@ export interface TimingsShardedSuite {
 }
 
 export type TimingsShardedSuiteResult =
-  | { readonly ok: true; readonly suite: TimingsShardedSuite | null }
-  | { readonly ok: false; readonly error: string };
+  { readonly ok: true; readonly suite: TimingsShardedSuite | null } | { readonly ok: false; readonly error: string };
 
 const SHARD_FLAG = /^--shard=\d+\/\d+$/;
 
@@ -164,8 +162,7 @@ export interface TimingsCoverage {
 }
 
 export type TimingsCoverageResult =
-  | { readonly ok: true; readonly coverage: TimingsCoverage }
-  | { readonly ok: false; readonly error: string };
+  { readonly ok: true; readonly coverage: TimingsCoverage } | { readonly ok: false; readonly error: string };
 
 /** What `bun test --update-timings` writes: milliseconds per cwd-relative test file. */
 export interface TimingManifest {

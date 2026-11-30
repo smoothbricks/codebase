@@ -26,8 +26,7 @@ export interface NativeTestOptions {
 }
 
 export type BoundedExecBounds =
-  | { timeoutMs: number; idleTimeoutMs?: number }
-  | { timeoutMs?: undefined; idleTimeoutMs: number };
+  { timeoutMs: number; idleTimeoutMs?: number } | { timeoutMs?: undefined; idleTimeoutMs: number };
 
 export interface BoundedExecCommand {
   command: string;

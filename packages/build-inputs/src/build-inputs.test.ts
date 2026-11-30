@@ -7,8 +7,8 @@ import { useFixtureCargoHome } from '@smoothbricks/cargo-retain/testing/fixture-
 import { outsideTreesTmpdir } from '@smoothbricks/cargo-retain/testing/outside-trees';
 import {
   type BuildInputProducer,
-  type BuildInputRecord,
   buildInputProducer,
+  type BuildInputRecord,
   buildInputRecord,
   cargoBuildInputs,
   depInfoFiles,

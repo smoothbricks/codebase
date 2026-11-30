@@ -25,8 +25,8 @@ import { graphInstallationIdentity, workspaceSnapshot } from './ensure-built-wit
 import {
   AUDITED_PRELOADS,
   type GraphInputContract,
-  GraphInputReadCollector,
   graphInputContractIdentity,
+  GraphInputReadCollector,
   loaderPreloads,
 } from './graph-input-contract.js';
 

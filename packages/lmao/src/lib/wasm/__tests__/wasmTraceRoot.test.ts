@@ -16,6 +16,7 @@ import type { TracerLifecycleHooks } from '../../traceRoot.js';
 import { createWasmAllocator, type WasmAllocator } from '../wasmAllocator.js';
 import { createWasmTraceRoot } from '../wasmTraceRoot.js';
 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- referenced via typeof
 const mockSchema = defineLogSchema({});
 
 /**

@@ -206,7 +206,7 @@ const childBuffer = tracer.bufferStrategy.createChildSpanBuffer(
   callsitePlan.metadata, // the called Op's metadata (rows 1+)
   callsitePlan.capacityTier,
   callsitePlan.schema, // the Op's UNPREFIXED schema
-  callsitePlan.SpanBufferClass
+  callsitePlan.SpanBufferClass,
 ); // registers the child: parentBuffer._traceRoot._topology.registerChild(parentBuffer, childBuffer)
 childBuffer._remapDescriptor = callsitePlan.remapDescriptor ?? undefined; // set for mapped/prefixed Ops
 childBuffer._appenders.writeSpanStart(childBuffer, name);
@@ -244,7 +244,7 @@ Libraries use `defineOpContext()` to define their schema and ops:
 
 ```typescript
 // @my-company/http-tracing/src/index.ts
-import { defineCodeError, defineOpContext, defineLogSchema, S } from '@smoothbricks/lmao';
+import { defineCodeError, defineLogSchema, defineOpContext, S } from '@smoothbricks/lmao';
 
 // Define the library's schema (unprefixed)
 const httpSchema = defineLogSchema({
@@ -303,12 +303,12 @@ export const httpOps = defineOps({ get, post, put, delete: del });
 Applications wire libraries with column mapping using the fluent API:
 
 ```typescript
-// Application code
-import { defineOpContext, defineLogSchema, S } from '@smoothbricks/lmao';
 import { httpOps } from '@my-company/http-tracing';
-import { retryOps } from '@my-company/retry-tracing';
-import { postgresOps } from '@my-company/postgres-tracing';
 import { mysqlOps } from '@my-company/mysql-tracing';
+import { postgresOps } from '@my-company/postgres-tracing';
+import { retryOps } from '@my-company/retry-tracing';
+// Application code
+import { defineLogSchema, defineOpContext, S } from '@smoothbricks/lmao';
 
 // Application defines its own schema
 const appSchema = defineLogSchema({

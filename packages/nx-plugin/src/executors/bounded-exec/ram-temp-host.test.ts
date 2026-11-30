@@ -27,19 +27,6 @@ import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../bounded-test-policy.js';
 import { terminate } from '../../testing.js';
 import { cowshedSubtreeOwner, type SubtreeOwner, type SubtreeRetirement } from './owned-subtree.js';
 import {
-  ARCHIVES_KEPT,
-  archiveDeletions,
-  type CommandOutput,
-  createHostCommands,
-  HOST_LEASE_NAME,
-  type HostCommands,
-  mountsBelow,
-  operationDisk,
-  type RamTempError,
-  RamTempVolume,
-  writeHostTaskFailure,
-} from './ram-temp.js';
-import {
   attachedDisks,
   detachOwned,
   fixtureRamVolume,
@@ -51,6 +38,19 @@ import {
   startFixtureGateway,
   stepOf,
 } from './ram-temp-fixtures.js';
+import {
+  archiveDeletions,
+  ARCHIVES_KEPT,
+  type CommandOutput,
+  createHostCommands,
+  HOST_LEASE_NAME,
+  type HostCommands,
+  mountsBelow,
+  operationDisk,
+  type RamTempError,
+  RamTempVolume,
+  writeHostTaskFailure,
+} from './ram-temp.js';
 import { runScratchProvider } from './scratch-provider.js';
 
 const MIB = 1024 * 1024;

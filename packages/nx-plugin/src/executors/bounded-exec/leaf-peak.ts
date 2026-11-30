@@ -34,13 +34,11 @@ const isWaiterLine = typia.createEquals<WaiterLine>();
 
 /** A leaf's peak in bytes, or why it went unmeasured. */
 export type LeafPeak =
-  | { readonly kind: 'measured'; readonly bytes: number }
-  | { readonly kind: 'unmeasured'; readonly reason: string };
+  { readonly kind: 'measured'; readonly bytes: number } | { readonly kind: 'unmeasured'; readonly reason: string };
 
 /** The Bun a leaf's waiter runs on, or why its peak goes unmeasured. */
 export type PeakWaiter =
-  | { readonly kind: 'waiter'; readonly runtime: string }
-  | { readonly kind: 'unmeasured'; readonly reason: string };
+  { readonly kind: 'waiter'; readonly runtime: string } | { readonly kind: 'unmeasured'; readonly reason: string };
 
 /**
  * The Bun that runs this executor, else the first `bun` on the executor's own PATH, never one a target's environment

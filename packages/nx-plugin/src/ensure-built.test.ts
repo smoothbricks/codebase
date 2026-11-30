@@ -12,7 +12,7 @@ import { expandOutputs } from 'nx/src/native';
 import { getExecutorNameForTask } from 'nx/src/tasks-runner/utils';
 import { signalToCode } from 'nx/src/utils/exit-codes';
 import typia from 'typia';
-import { nxFixtureRoot, type OwnedNxFixture, openNxFixture } from './__tests__/fixture-nx-env.js';
+import { nxFixtureRoot, openNxFixture, type OwnedNxFixture } from './__tests__/fixture-nx-env.js';
 import { testFileInstallation } from './__tests__/owned-installation.js';
 import { pastTick } from './__tests__/past-tick.js';
 import type { EnsureBuiltProbeResult, EnsureBuiltReceipt } from './ensure-built.js';
@@ -497,8 +497,7 @@ describe('probeReceiptVerdict', () => {
     const cases: readonly {
       readonly name: string;
       readonly evidence:
-        | { readonly ok: true; readonly value: EnsureBuiltReceipt }
-        | { readonly ok: false; readonly detail: string };
+        { readonly ok: true; readonly value: EnsureBuiltReceipt } | { readonly ok: false; readonly detail: string };
       readonly daemonMiss: typeof noDaemon | null;
       readonly expected: EnsureBuiltProbeResult;
     }[] = [

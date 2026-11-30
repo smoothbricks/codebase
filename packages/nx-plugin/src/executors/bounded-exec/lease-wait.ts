@@ -23,8 +23,7 @@ export interface CpuLeaseQueued {
 }
 
 type CpuWaitState =
-  | { kind: 'sending' }
-  | { kind: 'waiting'; at: number; last: string; sequence: number; server: number | null };
+  { kind: 'sending' } | { kind: 'waiting'; at: number; last: string; sequence: number; server: number | null };
 
 /** A failed wait, not a failed command: expiry ends this client's admission only. */
 export interface CpuWaitFailure {

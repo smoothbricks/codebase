@@ -14,8 +14,7 @@ export interface NavigationObservation<Location> {
 }
 
 export type NavigationOutcome =
-  | { readonly kind: 'dispatched' }
-  | { readonly kind: 'failed'; readonly error: NavigationFailure };
+  { readonly kind: 'dispatched' } | { readonly kind: 'failed'; readonly error: NavigationFailure };
 export const NAVIGATION_DISPATCHED: NavigationOutcome = Object.freeze({ kind: 'dispatched' });
 
 /** The future Expo adapter implements this contract without importing browser or React DOM code. */

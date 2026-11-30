@@ -1709,8 +1709,9 @@ function describeOutcome(subject: string, outcome: RetentionOutcome): string {
       const verb = outcome.kind === 'planned' ? 'would reclaim' : 'reclaimed';
       return (
         `${subject}: ${verb} ${gib(outcome.reclaimedBytes)} in ${outcome.reclaim.length} superseded unit generations ` +
-        `(${gib(outcome.linkedBytes)} more stays linked elsewhere); ${outcome.retained.length} retained` +
-        describeRecency(outcome.recency)
+        `(${gib(outcome.linkedBytes)} more stays linked elsewhere); ${outcome.retained.length} retained${describeRecency(
+          outcome.recency,
+        )}`
       );
     }
     case 'not-due':

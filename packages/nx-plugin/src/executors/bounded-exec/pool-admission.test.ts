@@ -5,9 +5,9 @@ import {
   admit,
   IdleBesideStarved,
   type MemoryLedger,
+  place,
   type PoolAsk,
   type PoolGrant,
-  place,
 } from './pool-admission.js';
 
 const GiB = 1024 ** 3;

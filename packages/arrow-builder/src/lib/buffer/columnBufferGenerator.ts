@@ -477,18 +477,12 @@ export function getColumnBufferClass<S extends ColumnSchema>(
   schema: S,
   extension?: ColumnBufferExtension,
   cacheDiscriminator?: object,
-): new (
-  capacity: number,
-  ...args: unknown[]
-) => ColumnBuffer<S>;
+): new (capacity: number, ...args: unknown[]) => ColumnBuffer<S>;
 export function getColumnBufferClass(
   schema: ColumnSchema,
   extension?: ColumnBufferExtension,
   cacheDiscriminator?: object,
-): new (
-  capacity: number,
-  ...args: unknown[]
-) => AnyColumnBuffer {
+): new (capacity: number, ...args: unknown[]) => AnyColumnBuffer {
   let cache = classCache;
   if (cacheDiscriminator !== undefined) {
     let discriminatedCache = discriminatedClassCaches.get(cacheDiscriminator);

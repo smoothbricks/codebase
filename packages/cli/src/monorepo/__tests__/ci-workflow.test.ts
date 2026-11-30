@@ -1,4 +1,4 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: Assertions cover literal GitHub Actions expressions. */
+/* eslint-disable no-template-curly-in-string -- Assertions cover literal GitHub Actions expressions. */
 
 import { describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
@@ -7,13 +7,13 @@ import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  cargoCredentialStepLines,
   type CiWorkflowDefinitionOptions,
   CiWorkflowStepKind,
-  cargoCredentialStepLines,
   defineCiWorkflow,
   renderCiWorkflowYaml,
 } from '@smoothbricks/nx-plugin/managed-files/ci-workflow';
-import { format } from 'prettier';
+import { formatManagedContent } from '@smoothbricks/nx-plugin/managed-files/managed-format';
 import typia from 'typia';
 import type { PackageCargoGitOrigin } from '../../lib/json.js';
 
@@ -947,7 +947,8 @@ describe('renderCiWorkflowYaml with deploy configuration', () => {
     expect(productionJob).not.toContain('needs.e2e-deployment');
   });
 
-  it('renders a production job the repository Prettier config keeps byte for byte', async () => {
+  it('renders a production job the repository tidy config keeps byte for byte', async () => {
+    const repoRoot = join(import.meta.dir, '..', '..', '..', '..', '..');
     const withoutE2e = renderCiWorkflowYaml(
       options({ deploy: true, deployProvider: 'cloudflare', pushBranches: ['trunk'], productionOnPush: true }),
     );
@@ -957,10 +958,8 @@ describe('renderCiWorkflowYaml with deploy configuration', () => {
       expect(productionJob).toContain(
         '        # prettier-ignore\n        run: smoo github-ci nx-deploy --stage production ',
       );
-      // A consuming repo's commit hook formats staged YAML with Prettier; a rewrapped line reads as drift forever.
-      await expect(
-        format(workflow, { parser: 'yaml', printWidth: 120, proseWrap: 'always', singleQuote: true }),
-      ).resolves.toBe(workflow);
+      // A consuming repo's commit hook formats staged YAML with tidy; a rewrapped line reads as drift forever.
+      await expect(formatManagedContent(repoRoot, '.github/workflows/ci.yml', workflow)).resolves.toBe(workflow);
     }
   });
 

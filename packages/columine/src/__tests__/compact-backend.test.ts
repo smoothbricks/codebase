@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'bun:test';
-
 import { COMPACT_MAX_KIND_TAG, compactKindTag } from '../arrow-planes.js';
 import {
   COMPACT,
@@ -12,8 +11,8 @@ import {
 import {
   CompactEncodingError,
   createParseCompactWasmBackend,
-  type EventProcessorWasmExports,
   encodeFieldDescriptor,
+  type EventProcessorWasmExports,
 } from '../parse-backend.js';
 import type { CompactBatch, CompactColumn, EncodedArrowSchema } from '../pipeline.js';
 

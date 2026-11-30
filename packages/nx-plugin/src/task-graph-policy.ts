@@ -43,8 +43,9 @@ export interface BuildTestDependency {
 export class BuildTestDependencyError extends Error {
   constructor(readonly findings: readonly BuildTestDependency[]) {
     super(
-      'Build outputs must not depend on test work:\n' +
-        findings.map(({ build, source, test }) => `  ${build}: ${source} -> ${test}`).join('\n'),
+      `Build outputs must not depend on test work:\n${findings
+        .map(({ build, source, test }) => `  ${build}: ${source} -> ${test}`)
+        .join('\n')}`,
     );
     this.name = 'BuildTestDependencyError';
   }

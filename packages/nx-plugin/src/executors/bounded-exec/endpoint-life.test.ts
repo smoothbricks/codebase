@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'bun:test';
 import fc from 'fast-check';
 import {
+  endpointCapabilities,
   type EndpointEffect,
   type EndpointEvent,
   type EndpointLife,
-  endpointCapabilities,
   endpointStep,
   spawned,
 } from './endpoint-life.js';

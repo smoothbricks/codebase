@@ -110,7 +110,7 @@ export async function walkTree(
   children: (parents: readonly number[]) => Promise<readonly number[]>,
 ): Promise<number[]> {
   const found = new Set<number>();
-  for (let generation = roots; generation.length > 0; ) {
+  for (let generation = roots; generation.length > 0;) {
     const added = [...new Set(generation)].filter((pid) => !found.has(pid));
     for (const pid of added) {
       found.add(pid);
@@ -192,7 +192,7 @@ export async function awaitExit(
 ): Promise<void> {
   // The monotonic clock: a wall-clock step (NTP, sleep and wake) must not move the deadline.
   const deadline = performance.now() + timeoutMs;
-  for (let waiting = processes.filter((entry) => isRunning(entry.pid)); waiting.length > 0; ) {
+  for (let waiting = processes.filter((entry) => isRunning(entry.pid)); waiting.length > 0;) {
     if (performance.now() > deadline) {
       // A signal probe also answers for a zombie, which has already exited.
       const live = new Set(
@@ -611,8 +611,7 @@ function environmentValue(name: string): string | undefined {
 }
 
 type Resolution =
-  | { readonly kind: 'resolved'; readonly path: string }
-  | { readonly kind: 'unresolved'; readonly why: string };
+  { readonly kind: 'resolved'; readonly path: string } | { readonly kind: 'unresolved'; readonly why: string };
 
 function describeResolution(resolved: Resolution): string {
   return resolved.kind === 'resolved' ? `resolves to ${resolved.path}` : `cannot be resolved (${resolved.why})`;

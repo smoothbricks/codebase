@@ -468,9 +468,7 @@ $\operatorname{align}(p, \max(a_i,4))+\max(b_i,16)$ because `alloc_exact` reserv
 freelist metadata. The packed form consumes one 8-byte-aligned region with only inter-member alignment. Descriptor
 construction asserts:
 
-$$
-\text{packed span bytes} \le \text{previous separate-allocation bytes}
-$$
+$$ \text{packed span bytes} \le \text{previous separate-allocation bytes} $$
 
 and the same invariant for overflow buffers. Packing therefore cannot increase the allocator-visible live footprint; it
 normally removes per-block minimum-size and alignment padding. It also changes span setup/release from identity +

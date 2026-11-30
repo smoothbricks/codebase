@@ -12,6 +12,7 @@ import {
   ENTRY_TYPE_FF_ACCESS,
   ENTRY_TYPE_FF_USAGE,
   ENTRY_TYPE_INFO,
+  ENTRY_TYPE_NAMES as SYSTEM_ENTRY_TYPE_NAMES,
   ENTRY_TYPE_OP_DURATION_ERR,
   ENTRY_TYPE_OP_DURATION_MAX,
   ENTRY_TYPE_OP_DURATION_MIN,
@@ -28,7 +29,6 @@ import {
   ENTRY_TYPE_SPAN_START,
   ENTRY_TYPE_TRACE,
   ENTRY_TYPE_WARN,
-  ENTRY_TYPE_NAMES as SYSTEM_ENTRY_TYPE_NAMES,
 } from '../lib/schema/systemSchema.js';
 import {
   ENTRY_TYPE_NAMES as ARROW_ENTRY_TYPE_NAMES,
@@ -38,10 +38,10 @@ import {
   Utf8StringSlab,
 } from './arena.js';
 import {
+  arenaSliceToRecordBatch,
   type ArrowColumnData,
   type ArrowRecordBatch,
   type ArrowSchema,
-  arenaSliceToRecordBatch,
   decodeArrowIpcAuto,
   decodeArrowIpcFile,
   decodeArrowIpcStream,

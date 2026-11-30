@@ -1,4 +1,3 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: Shell fixture scripts are literal shell text. */
 import { describe, expect, it } from 'bun:test';
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, symlinkSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
@@ -231,9 +230,9 @@ describe('a published payload installed in a checkout', () => {
         const report =
           links.length === 0
             ? ''
-            : 'linked to local checkouts: ' +
-              links.map(([name, to]) => `${name} -> ${resolve(repository.root, to)}`).join(', ') +
-              '\n';
+            : `linked to local checkouts: ${links
+                .map(([name, to]) => `${name} -> ${resolve(repository.root, to)}`)
+                .join(', ')}\n`;
         expect(await finished(setupRun(repository.root, repository.cargoHome, []))).toEqual({
           exitCode: 0,
           stderr: report,

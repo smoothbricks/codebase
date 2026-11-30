@@ -7,7 +7,7 @@ import {
 } from '@smoothbricks/nx-plugin/managed-files/tree';
 // Nx's programmatic disk adapter is kept at this boundary, not in policy or renderers.
 import type { Tree } from 'nx/src/devkit-exports.js';
-import { FsTree, flushChanges } from 'nx/src/generators/tree.js';
+import { flushChanges, FsTree } from 'nx/src/generators/tree.js';
 
 export function syncManagedFiles(
   root: string,

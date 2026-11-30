@@ -119,9 +119,11 @@ function requireMessageDictionary(table: Table): {
   if (!batch || !('dictionary' in batch) || !(batch.dictionary instanceof Column)) {
     throw new Error('Arrow message column was not dictionary encoded');
   }
-  if (
-    !(batch.values instanceof Uint8Array || batch.values instanceof Uint16Array || batch.values instanceof Uint32Array)
-  ) {
+  if (!(
+    batch.values instanceof Uint8Array ||
+    batch.values instanceof Uint16Array ||
+    batch.values instanceof Uint32Array
+  )) {
     throw new Error('Arrow message dictionary did not use unsigned integer keys');
   }
   return { dictionary: batch.dictionary, keys: batch.values, message };

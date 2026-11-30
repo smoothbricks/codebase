@@ -849,7 +849,7 @@ const createUser = defineOp(
     // tag.http_status    ✅ Available
     // tag.invalidProp    ❌ TypeScript error: doesn't exist
     return ok(userData);
-  }
+  },
 );
 ```
 
@@ -1181,7 +1181,7 @@ function createSpanCompletion(entryType: 'span-ok' | 'span-err', result?: any, a
 function createLogEntry(
   level: 'info' | 'debug' | 'warn' | 'error',
   messageTemplate: string, // FORMAT STRING - stored as-is, NOT interpolated
-  attributes?: Record<string, any>
+  attributes?: Record<string, any>,
 ) {
   writers.writeTimestamp(BigInt(Date.now()));
   writers.writeTraceId(getCurrentTraceId());
@@ -1228,7 +1228,7 @@ function createFeatureFlagEntry(
   entryType: 'ff-access' | 'ff-usage',
   flagName: string,
   flagValue: boolean | number | string,
-  context: Record<string, any>
+  context: Record<string, any>,
 ) {
   writers.writeTimestamp(BigInt(Date.now()));
   writers.writeTraceId(getCurrentTraceId());

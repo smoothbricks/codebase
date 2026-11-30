@@ -214,16 +214,13 @@ describe('readSmooGithub value validation', () => {
 });
 
 describe('writeJsonObject', () => {
-  it("writes the bytes the repository's commit hook leaves, under the repository's own Biome configuration", async () => {
+  it("writes the bytes the repository's commit hook leaves, under the repository's own tidy configuration", async () => {
     const root = await mkdtemp(join(tmpdir(), 'smoo-write-json-'));
     try {
-      await writeFile(
-        join(root, 'biome.json'),
-        '{"formatter":{"indentStyle":"space","indentWidth":2,"lineWidth":120}}\n',
-      );
+      await writeFile(join(root, 'tidy.json'), '{"width":120,"indent":2,"eol":"lf"}\n');
 
-      // JSON.stringify expands every array; Biome keeps this one on a line, so a hook-less commit
-      // of the stringified bytes would fail `biome check`.
+      // JSON.stringify expands every array; tidy keeps this one on a line, so a hook-less commit
+      // of the stringified bytes would fail `tidy check`.
       writeJsonObject(join(root, 'nx.json'), { plugins: ['@smoothbricks/nx-plugin'] });
 
       expect(await readFile(join(root, 'nx.json'), 'utf8')).toBe('{\n  "plugins": ["@smoothbricks/nx-plugin"]\n}\n');

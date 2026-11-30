@@ -1,0 +1,20 @@
+{
+  "$schema": "https://tidy.lukeed.com/2.1.1/schema.json",
+  "width": 120,
+  "indent": 2,
+  "quote": "single",
+  "trailingComma": true,
+  "js": {
+    "trailingComma": "all",
+    "jsdoc": false,
+    "sortImports": {
+      "newlinesBetween": false
+    }
+  },
+  "markdown": {
+    "wrap": "always"
+  },
+  "yaml": {
+    "wrap": "always"
+  }
+}

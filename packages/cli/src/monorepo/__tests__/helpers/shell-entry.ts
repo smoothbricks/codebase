@@ -1,4 +1,4 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: Shell fixture scripts are literal shell text. */
+/* eslint-disable no-template-curly-in-string -- Shell fixture scripts are literal shell text. */
 import { existsSync, readFileSync, realpathSync, symlinkSync } from 'node:fs';
 import { chmod, copyFile, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';

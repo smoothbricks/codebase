@@ -43,13 +43,13 @@ import { boundedReceiptRuntimes, type ProviderInputProof, type ReceiptEvidence }
 import {
   type ArtifactWitness,
   censusStart,
-  type GraphWitness,
   graphInstallationIdentity,
+  type GraphWitness,
   installationIdentityOf,
   movedNodes,
-  type NodeWitness,
   nodeStamp,
   nodesUnchanged,
+  type NodeWitness,
   provenInstallationCensus,
   readArtifactWitness,
   readGraphWitness,
@@ -165,9 +165,7 @@ export interface WorkspaceSocketRefusal extends EnsureBuiltFailure {
  * is one and exits with `exitCode` otherwise, so a Ctrl-C stays a Ctrl-C.
  */
 export type EnsureBuiltResult =
-  | { readonly disposition: 'hit' }
-  | { readonly disposition: 'built'; readonly reason: MissReason }
-  | EnsureBuiltFailure;
+  { readonly disposition: 'hit' } | { readonly disposition: 'built'; readonly reason: MissReason } | EnsureBuiltFailure;
 
 export interface EnsureBuiltOptions {
   /** `project:target` or `project:target:configuration`. */
@@ -324,8 +322,7 @@ export interface ExecInvocation {
 
 /** A command line read as an invocation, or the usage mistake it makes. */
 export type ExecArguments =
-  | { readonly ok: true; readonly invocation: ExecInvocation }
-  | { readonly ok: false; readonly usage: string };
+  { readonly ok: true; readonly invocation: ExecInvocation } | { readonly ok: false; readonly usage: string };
 
 /**
  * Read `smoo-nx-exec <project:target[:configuration]> [--workspace-root <dir>]
@@ -789,8 +786,7 @@ interface ReadyWorkspaceProbe {
 }
 
 type PreparedWorkspaceProbe =
-  | ReadyWorkspaceProbe
-  | { readonly kind: 'no-daemon'; readonly reason: Extract<MissReason, { kind: 'no-daemon' }> };
+  ReadyWorkspaceProbe | { readonly kind: 'no-daemon'; readonly reason: Extract<MissReason, { kind: 'no-daemon' }> };
 
 /**
  * The two operations a probe is prepared for. `build` may start the workspace's Nx daemon, as `nx` itself does.

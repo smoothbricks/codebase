@@ -2,8 +2,8 @@ import { describe, expect, it } from 'bun:test';
 import {
   dispatchRelease,
   type PublishRun,
-  type PublishWorkflowInputs,
   publishRunFromDispatchOutput,
+  type PublishWorkflowInputs,
   type ReleaseDispatchShell,
 } from '../dispatch.js';
 

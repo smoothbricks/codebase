@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'bun:test';
-
 import { appendIndex, readIndex } from '../operand.js';
 import { encodeProgramHeader, parseReducerProgram } from '../reducer-bytecode.js';
 import {

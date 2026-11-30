@@ -11,8 +11,8 @@ import { defineLogSchema } from '../src/lib/schema/defineLogSchema.js';
 import { ENTRY_TYPE_INFO } from '../src/lib/schema/systemSchema.js';
 import type { TracerLifecycleHooks } from '../src/lib/traceRoot.js';
 import { iterateSpanTree } from '../src/lib/traceTopology.js';
-import { WasmBufferStrategy } from '../src/lib/wasm/WasmBufferStrategy.js';
 import { createWasmAllocator, type WasmAllocator } from '../src/lib/wasm/wasmAllocator.js';
+import { WasmBufferStrategy } from '../src/lib/wasm/WasmBufferStrategy.js';
 import { createWasmTraceRoot } from '../src/lib/wasm/wasmTraceRoot.js';
 import { registerBenchmarkVocabulary } from './vocabularyFixture.js';
 

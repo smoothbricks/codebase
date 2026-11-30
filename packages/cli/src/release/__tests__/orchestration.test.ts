@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { type ReleasePackageInfo, type ReleaseTarget, releaseTag } from '../core.js';
+import { type ReleasePackageInfo, releaseTag, type ReleaseTarget } from '../core.js';
 import {
   bumpStableReleaseToNext,
   collectRepairPlatformOutputs,

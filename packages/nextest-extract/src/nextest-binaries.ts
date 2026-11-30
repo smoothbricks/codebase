@@ -343,8 +343,9 @@ export function describeReadiness(readiness: BinariesReadiness, elapsedMs: numbe
   ];
   if (build.misses > 0) {
     lines.push(
-      `CACHE MISS: mbx compiled ${build.misses} units building the test binaries; the crates cargo built: ` +
-        build.crates.join(', '),
+      `CACHE MISS: mbx compiled ${build.misses} units building the test binaries; the crates cargo built: ${build.crates.join(
+        ', ',
+      )}`,
     );
   }
   return lines;

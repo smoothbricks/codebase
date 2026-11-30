@@ -12,14 +12,13 @@
  */
 
 import { beforeAll, beforeEach, describe, expect, it } from 'bun:test';
-
 import {
   AggType,
   type ColumineBackend,
   type ColumnInput,
   createPipeline,
-  ErrorCode,
   encodeProgramHeader,
+  ErrorCode,
   HEADER_SIZE,
   Opcode,
   type ParseCompactBackend,

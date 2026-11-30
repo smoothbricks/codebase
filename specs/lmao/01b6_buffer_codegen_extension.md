@@ -171,7 +171,7 @@ class GeneratedSpanBuffer {
     callsiteMetadata,
     opMetadata,
     traceRoot,
-    vocabularyGeneration
+    vocabularyGeneration,
   ) {
     // Constructor body: span counter, identity, system columns (see 01b5 §Constructor Implementation)
   }
@@ -322,7 +322,7 @@ export function createSpanBuffer<T extends LogSchema>(
   traceRoot: ITraceRoot,
   opMetadata: OpMetadata,
   capacity?: number,
-  plannedClass?: SpanBufferConstructor<T>
+  plannedClass?: SpanBufferConstructor<T>,
 ): SpanBuffer<T> {
   const metadataPlan = opMetadata._physicalLayoutPlan;
   const metadataSpanBufferClass = metadataPlan?.SpanBufferClass;
@@ -350,7 +350,7 @@ export function createSpanBuffer<T extends LogSchema>(
     opMetadata,
     opMetadata,
     traceRoot,
-    metadataPlan?.vocabularyGeneration ?? getVocabularyGeneration()
+    metadataPlan?.vocabularyGeneration ?? getVocabularyGeneration(),
   );
   traceRoot._topology.registerRoot(buffer);
   return buffer;
@@ -378,7 +378,7 @@ export function getSpanBufferClass<T extends LogSchema>(
   schema: T,
   messageLayoutFamily: MessageLayoutFamily = 'mixed',
   messagePhysicalLayout: MessagePhysicalLayout = 'current',
-  eagerColumns: EagerColumnDescriptor = EMPTY_EAGER_COLUMNS
+  eagerColumns: EagerColumnDescriptor = EMPTY_EAGER_COLUMNS,
 ): SpanBufferConstructor<T> {
   const cacheKey = `${activeMaterializerMode()}:${messageLayoutFamily}:${messagePhysicalLayout}:${eagerColumns.key}`;
   let familyClasses = spanBufferClassCache.get(schema);
@@ -409,7 +409,7 @@ export function getSpanBufferClass<T extends LogSchema>(
     messageLayoutFamily,
     messagePhysicalLayout,
     generatedClass,
-    eagerColumns
+    eagerColumns,
   );
   familyClasses ??= new Map();
   familyClasses.set(cacheKey, SpanBufferClass);
@@ -446,7 +446,7 @@ export function createOverflowBuffer<T extends LogSchema>(buffer: SpanBuffer<T>)
     buffer._callsiteMetadata,
     buffer._opMetadata,
     buffer._traceRoot,
-    buffer._vocabularyGeneration
+    buffer._vocabularyGeneration,
   );
 
   buffer._overflow = nextBuffer;

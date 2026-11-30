@@ -7,9 +7,9 @@ import { join } from 'node:path';
 import fc from 'fast-check';
 import {
   DEADLINE_PATIENCE as RAW_DEADLINE_PATIENCE,
-  TEARDOWN_PATIENCE as RAW_TEARDOWN_PATIENCE,
   describeMembersLeft as rawDescribeMembersLeft,
   judgeReap as rawJudgeReap,
+  TEARDOWN_PATIENCE as RAW_TEARDOWN_PATIENCE,
 } from '../managed/raw/tooling/direnv/cargo-fetch-bound.js';
 import { churnFailures, startChurn } from './__tests__/churn-group.js';
 import {

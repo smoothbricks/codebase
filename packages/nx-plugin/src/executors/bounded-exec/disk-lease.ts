@@ -39,8 +39,7 @@ export type PhaseShare = 'shared' | 'alone';
 
 /** A granted lease, held until released, or why the command runs without one. */
 export type LeaseOutcome =
-  | { granted: true; release: () => void }
-  | { granted: false; cause: UnleasedCause; reason: string };
+  { granted: true; release: () => void } | { granted: false; cause: UnleasedCause; reason: string };
 
 /**
  * Names the file every lease wait of a test's process tree is appended to; unset outside the real-APFS lane. The

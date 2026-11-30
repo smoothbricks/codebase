@@ -45,8 +45,7 @@ export type Unleased = { granted: false; cause: UnleasedCause; reason: string; c
  * the client process dies.
  */
 export type HeldLease =
-  | { granted: true; answer: Readonly<Record<string, unknown>>; release: () => void; closed: Promise<void> }
-  | Unleased;
+  { granted: true; answer: Readonly<Record<string, unknown>>; release: () => void; closed: Promise<void> } | Unleased;
 
 /**
  * Ask the gateway at `socket` for the lease `request` names, `what` in its messages ("disk

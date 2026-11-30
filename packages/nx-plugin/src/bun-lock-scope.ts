@@ -1,6 +1,5 @@
 import { existsSync } from 'node:fs';
 import { join, posix } from 'node:path';
-
 import {
   type CreateDependenciesContext,
   DependencyType,
@@ -298,7 +297,7 @@ export function undeclaredImports(graph: ProjectGraph): UndeclaredImport[] {
     const scope = bunLockNodeName(node.data.root);
     if (scope === BUN_ROOT_LOCK_NODE || externalNodes[scope] === undefined) continue;
     const reached = new Set<string>();
-    for (let pending = [scope]; pending.length > 0; ) {
+    for (let pending = [scope]; pending.length > 0;) {
       const next: string[] = [];
       for (const name of pending) {
         if (reached.has(name)) continue;
@@ -347,9 +346,10 @@ export function bunVersionAliasDependencies(
 export class UndeclaredImportError extends Error {
   constructor(readonly findings: readonly UndeclaredImport[]) {
     super(
-      'Workspace members import packages their package.json does not declare. Node loads each through the root' +
-        "'s node_modules, and no lock-scope node of the member keys it; declare each in the member's package.json:\n" +
-        findings.map(({ project, root, packageName }) => `  ${project} (${root}): ${packageName}`).join('\n'),
+      `Workspace members import packages their package.json does not declare. Node loads each through the root` +
+        `'s node_modules, and no lock-scope node of the member keys it; declare each in the member's package.json:\n${findings
+          .map(({ project, root, packageName }) => `  ${project} (${root}): ${packageName}`)
+          .join('\n')}`,
     );
     this.name = 'UndeclaredImportError';
   }

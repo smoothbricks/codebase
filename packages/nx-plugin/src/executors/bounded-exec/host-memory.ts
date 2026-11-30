@@ -40,8 +40,7 @@ export interface LiveUsage {
 }
 
 export type LiveUsageReading =
-  | { readonly ok: true; readonly usage: LiveUsage }
-  | { readonly ok: false; readonly reason: string };
+  { readonly ok: true; readonly usage: LiveUsage } | { readonly ok: false; readonly reason: string };
 
 /** A process's resident bytes and source, or why no sample could be read. */
 export type ResidentUsageReading =
@@ -67,8 +66,7 @@ export interface RunMemoryError {
 }
 
 export type RunMemoryReading =
-  | { readonly ok: true; readonly memory: RunMemory }
-  | { readonly ok: false; readonly error: RunMemoryError };
+  { readonly ok: true; readonly memory: RunMemory } | { readonly ok: false; readonly error: RunMemoryError };
 
 /** A run whose memory cannot be read does not start: it is not shown to have room. */
 export class RunMemoryUnreadable extends Error {

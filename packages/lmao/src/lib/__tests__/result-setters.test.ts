@@ -131,7 +131,6 @@ describe('schema-bound result setters', () => {
       success: S.boolean(),
       value: S.text(),
       map: S.text(),
-      // biome-ignore lint/suspicious/noThenProperty: Regression fixture deliberately exercises a raw then field.
       then: S.text(),
     });
     const buffer = createSpanBuffer(raw, createTestTraceRoot(), createTestOpMetadata(), 8);

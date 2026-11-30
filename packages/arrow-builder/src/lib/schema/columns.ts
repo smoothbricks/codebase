@@ -343,16 +343,14 @@ export function composeColumns(
   if (refusals.length > 0) return { ok: false, error: refusals };
   const columns = [...byColumn.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(
-      ([name, held]): ComposedColumn => ({
-        name,
-        physical: held[0].node.physical,
-        typeText: held[0].text,
-        typeDigest: typeDigest(held[0].node),
-        fields: held.map((placed) => placed.field),
-        extension: held[0].extension,
-      }),
-    );
+    .map(([name, held]): ComposedColumn => ({
+      name,
+      physical: held[0].node.physical,
+      typeText: held[0].text,
+      typeDigest: typeDigest(held[0].node),
+      fields: held.map((placed) => placed.field),
+      extension: held[0].extension,
+    }));
   return { ok: true, value: { columns } };
 }
 

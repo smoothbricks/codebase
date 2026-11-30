@@ -69,15 +69,15 @@ type Flatten<T> = { [K in keyof T]: T[K] };
 
 type Buffers<P extends Plane> = (P['offsets'] extends keyof Carriers
   ? { readonly offsets: Carriers[P['offsets']] }
-  : // biome-ignore lint/complexity/noBannedTypes: an empty member contributes nothing to the intersection
+  : // eslint-disable-next-line @typescript-eslint/no-empty-object-type, @typescript-eslint/no-wrapper-object-types -- an empty member contributes nothing to the intersection
     {}) &
   (P['data'] extends keyof Carriers
     ? { readonly data: Carriers[P['data']] }
-    : // biome-ignore lint/complexity/noBannedTypes: as above
+    : // eslint-disable-next-line @typescript-eslint/no-empty-object-type, @typescript-eslint/no-wrapper-object-types -- as above
       {}) &
   (P['validity'] extends keyof Carriers
     ? { readonly validity?: Carriers[P['validity']] }
-    : // biome-ignore lint/complexity/noBannedTypes: as above
+    : // eslint-disable-next-line @typescript-eslint/no-empty-object-type, @typescript-eslint/no-wrapper-object-types -- as above
       {});
 
 /** Distributive over the plane union: `P` is a type parameter, so each row maps separately. */

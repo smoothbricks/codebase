@@ -12,7 +12,6 @@
     "node": ">=26.0.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.14",
     "@nx/eslint": "24.0.6",
     "@nx/expo": "24.0.6",
     "@nx/js": "24.0.6",
@@ -32,7 +31,6 @@
     "mitata": "^1.0.34",
     "npm-packlist": "11.3.0",
     "nx": "24.0.6",
-    "prettier": "^3.9.8",
     "tslib": "^2.8.1",
     "ttsc": "0.38.1",
     "typescript": "^6.0.3",
@@ -165,7 +163,7 @@
         ],
         "options": {
           "commands": [
-            "biome check --files-ignore-unknown=true {projectRoot}",
+            "\"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}\" check --skip-unknown {tidySources}",
             "bun packages/nx-plugin/src/bin/smoo-nx-test-walks.ts",
             "bun --preload ./packages/validation/src/bun/preload.ts packages/nx-plugin/src/bin/smoo-nx-test-clocks.ts"
           ]

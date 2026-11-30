@@ -2,10 +2,10 @@ import typia from 'typia';
 import {
   HOST_MEMORY,
   type LiveUsageReading,
-  type ResidentUsageReading,
-  type RunMemoryReading,
   readLiveUsage,
   readRunMemory,
+  type ResidentUsageReading,
+  type RunMemoryReading,
 } from './host-memory.js';
 
 /** Diagnostic facts, not configuration: neither value changes a grant or a runner's parallelism. */

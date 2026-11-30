@@ -87,9 +87,7 @@ it('retains supplied task timing even without a startTasks notification', () => 
 
 it('keeps normal started-task and cached-task timing unchanged', () => {
   for (const status of ['success', 'local-cache', 'remote-cache'] satisfies readonly (
-    | 'success'
-    | 'local-cache'
-    | 'remote-cache'
+    'success' | 'local-cache' | 'remote-cache'
   )[]) {
     const stored: unknown[] = [];
     const cycle = new StoreRunInformationLifeCycle(

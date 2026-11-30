@@ -23,17 +23,16 @@ import { workspaceDataDirectoryForWorkspace } from 'nx/src/utils/cache-directory
 import type { readModulePackageJsonWithoutFallbacks } from 'nx/src/utils/package-json';
 import typia from 'typia';
 import { pastTick } from './__tests__/past-tick.js';
-import { type GraphGenerationInput, graphGenerationDecision } from './ensure-built.js';
 import {
   censusStart,
   type GraphInstallationCensus,
-  type GraphWitness,
   graphInstallationIdentity,
+  type GraphWitness,
   installationIdentityOf,
   movedNodes,
-  type NodeWitness,
   nodeStamp,
   nodesUnchanged,
+  type NodeWitness,
   provenInstallationCensus,
   readGraphWitness,
   recordedInstallationCensus,
@@ -45,6 +44,7 @@ import {
   workspaceSnapshot,
   writeWitness,
 } from './ensure-built-witness.js';
+import { graphGenerationDecision, type GraphGenerationInput } from './ensure-built.js';
 
 let root = '';
 const graph: ProjectGraph = {

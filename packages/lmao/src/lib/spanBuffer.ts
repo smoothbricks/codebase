@@ -753,32 +753,32 @@ export function getSpanBufferClass<T extends LogSchema>(
        }
        const spanId = ++globalThis.globalSpanCounter;
        const threadId = isChained ? parent.thread_id : getThreadId();
-` +
-      // Calculate exact physical system storage once for the generated class.
-      (messagePhysicalLayout === 'packed'
-        ? `const rowHeaderOffset = requestedCapacity * 8;
+${
+  // Calculate exact physical system storage once for the generated class.
+  messagePhysicalLayout === 'packed'
+    ? `const rowHeaderOffset = requestedCapacity * 8;
        const systemSize = (requestedCapacity * 12 + 7) & ~7;
        let systemBuffer;
        let identityView;
 `
-        : messageLayoutFamily === 'dynamic-only'
-          ? `const systemSize = (requestedCapacity * 9 + 7) & ~7;
+    : messageLayoutFamily === 'dynamic-only'
+      ? `const systemSize = (requestedCapacity * 9 + 7) & ~7;
        let systemBuffer;
        let identityView;
 `
-          : messagePhysicalLayout === 'current'
-            ? `const messageIdOffset = (requestedCapacity * 9 + 1) & ~1;
+      : messagePhysicalLayout === 'current'
+        ? `const messageIdOffset = (requestedCapacity * 9 + 1) & ~1;
        const systemSize = (messageIdOffset + requestedCapacity * 2 + 7) & ~7;
        let systemBuffer;
        let identityView;
 `
-            : `const logHeaderOffset = (requestedCapacity * 9 + 3) & ~3;
+        : `const logHeaderOffset = (requestedCapacity * 9 + 3) & ~3;
        const systemSize = (logHeaderOffset + requestedCapacity * 4 + 7) & ~7;
        let systemBuffer;
        let identityView;
-`) +
-      // CHAINED BUFFER: overflow storage for same logical span - shares parent identity
-      `if (isChained) {
+`
+  // CHAINED BUFFER: overflow storage for same logical span - shares parent identity
+}if (isChained) {
           systemBuffer = new ArrayBuffer(systemSize);
           identityView = parent._identity;
         }` +
@@ -807,51 +807,53 @@ export function getSpanBufferClass<T extends LogSchema>(
           identityView[12] = traceIdBytes.length;
           identityView.set(traceIdBytes, 13);
         }
-` +
-      // Create exact physical views. Packed classes never create split entry/header views.
-      (messagePhysicalLayout === 'packed'
-        ? `const timestampView = new BigInt64Array(systemBuffer, 0, requestedCapacity);
+${
+  // Create exact physical views. Packed classes never create split entry/header views.
+  messagePhysicalLayout === 'packed'
+    ? `const timestampView = new BigInt64Array(systemBuffer, 0, requestedCapacity);
        const rowHeaderView = new Uint32Array(systemBuffer, rowHeaderOffset, requestedCapacity);
 `
-        : `const timestampView = new BigInt64Array(systemBuffer, 0, requestedCapacity);
+    : `const timestampView = new BigInt64Array(systemBuffer, 0, requestedCapacity);
        const entryTypeView = new Uint8Array(systemBuffer, requestedCapacity * 8, requestedCapacity);
-` +
-          (messageLayoutFamily === 'dynamic-only'
-            ? ''
-            : messagePhysicalLayout === 'current'
-              ? `       const messageIdView = new Uint16Array(systemBuffer, messageIdOffset, requestedCapacity);
+${
+  messageLayoutFamily === 'dynamic-only'
+    ? ''
+    : messagePhysicalLayout === 'current'
+      ? `       const messageIdView = new Uint16Array(systemBuffer, messageIdOffset, requestedCapacity);
 `
-              : `       const logHeaderView = new Uint32Array(systemBuffer, logHeaderOffset, requestedCapacity);
-`)) +
-      // Assign properties in optimal order for V8 in-object slots.
-      `this._writeIndex = 0;
+      : `       const logHeaderView = new Uint32Array(systemBuffer, logHeaderOffset, requestedCapacity);
+`
+}`
+  // Assign properties in optimal order for V8 in-object slots.
+}this._writeIndex = 0;
        this._capacity = requestedCapacity;
        this._overflow = undefined;
        this.timestamp = timestampView;
-` +
-      (messagePhysicalLayout === 'packed'
-        ? `       this._rowHeaders = rowHeaderView;
+${
+  messagePhysicalLayout === 'packed'
+    ? `       this._rowHeaders = rowHeaderView;
 `
-        : `       this.entry_type = entryTypeView;
-` +
-          (messageLayoutFamily === 'dynamic-only'
-            ? ''
-            : messagePhysicalLayout === 'current'
-              ? `       this._messageIds = messageIdView;
+    : `       this.entry_type = entryTypeView;
+${
+  messageLayoutFamily === 'dynamic-only'
+    ? ''
+    : messagePhysicalLayout === 'current'
+      ? `       this._messageIds = messageIdView;
 `
-              : `       this._logHeaders = logHeaderView;
-`)) +
-      `       this._vocabularyGeneration = vocabularyGeneration;
-` +
-      (messageLayoutFamily === 'static-only'
-        ? `       this._spanName = undefined;
+      : `       this._logHeaders = logHeaderView;
+`
+}`
+}       this._vocabularyGeneration = vocabularyGeneration;
+${
+  messageLayoutFamily === 'static-only'
+    ? `       this._spanName = undefined;
        this._terminalMessage = undefined;
 `
-        : messageLayoutFamily === 'dynamic-only'
-          ? `       this._spanName = undefined;
+    : messageLayoutFamily === 'dynamic-only'
+      ? `       this._spanName = undefined;
 `
-          : '') +
-      `       this._nodeIndex = 4294967295;
+      : ''
+}       this._nodeIndex = 4294967295;
        this._topologyGeneration = 0;
        this._parent = isChained ? parent._parent : parent;
        this._traceRoot = traceRoot;
@@ -863,12 +865,12 @@ export function getSpanBufferClass<T extends LogSchema>(
         this._opMetadata = opMetadata;
         this._statsSealed = false;
         this._statsReservedRows = isChained ? 0 : 2;
-` +
-      (messageLayoutFamily === 'static-only'
-        ? ''
-        : `       this.message_values = new Array(requestedCapacity);
-`) +
-      '    ',
+${
+  messageLayoutFamily === 'static-only'
+    ? ''
+    : `       this.message_values = new Array(requestedCapacity);
+`
+}    `,
     // Generated identity methods use canonical primitives/direct offsets without temporary views.
     methods: `get span_id() {
       const b = this._identity;

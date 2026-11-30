@@ -21,7 +21,6 @@ import { fileURLToPath } from 'node:url';
 import type { Task, TaskGraph } from 'nx/src/config/task-graph';
 import { NativeTaskHasherImpl } from 'nx/src/hasher/native-task-hasher-impl';
 import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
-import { RUNTIME_INPUT_SCRIPT, runtimeInput, shellWord } from './runtime-input.js';
 import {
   commandPrograms,
   hostProgramReason,
@@ -29,6 +28,7 @@ import {
   RUNTIME_INPUT_FAILURES,
   runtimeInputFailureReports,
 } from './runtime-input-policy.js';
+import { RUNTIME_INPUT_SCRIPT, runtimeInput, shellWord } from './runtime-input.js';
 
 const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const repoRoot = dirname(dirname(packageRoot));

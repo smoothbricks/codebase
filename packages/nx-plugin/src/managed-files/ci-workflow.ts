@@ -1,7 +1,6 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are emitted literally. */
+/* eslint-disable no-template-curly-in-string -- GitHub Actions expressions are emitted literally. */
 
 import { parse as parseYaml } from 'yaml';
-
 import {
   cargoCrossTestArchiveFile,
   cargoCrossTestArchiveTargetName,
@@ -327,12 +326,12 @@ ${
 `
     : ''
 }${environmentLine(options.deploy ? options.environments?.staging : undefined)}${
-  options.e2eDeployment
-    ? `    outputs:
+    options.e2eDeployment
+      ? `    outputs:
       deployment-stage: ${githubExpression('steps.deploy.outputs.stage')}
 `
-    : ''
-}    env:
+      : ''
+  }    env:
       GH_TOKEN: ${githubExpression('github.token')}
 ${remoteCacheJobEnvLines(options.remoteCache, 'internal')}${mbxRemoteJobEnvLines(options.mbxRemote, 'internal')}${cargoCredentialJobEnvLines(options.cargoCredentials)}${privateNpmReadTokenJobEnv(options)}    steps:
 `;

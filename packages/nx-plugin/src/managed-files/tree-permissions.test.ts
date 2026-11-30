@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writ
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createTree } from 'nx/src/devkit-testing-exports.js';
-import { FsTree, flushChanges } from 'nx/src/generators/tree.js';
+import { flushChanges, FsTree } from 'nx/src/generators/tree.js';
 import { LOCAL_SECTION_MARKER } from './managed-content.js';
 import { type ManagedFile, stageManagedFiles } from './tree.js';
 

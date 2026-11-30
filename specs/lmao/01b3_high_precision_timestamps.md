@@ -240,7 +240,7 @@ The package provides separate entry points for optimal tree-shaking and platform
 
 ```typescript
 // Import from /node for Node.js-specific optimizations
-import { TestTracer, defineOpContext } from '@smoothbricks/lmao/node';
+import { defineOpContext, TestTracer } from '@smoothbricks/lmao/node';
 ```
 
 Uses `process.hrtime.bigint()` for true nanosecond precision timestamps.
@@ -249,7 +249,7 @@ Uses `process.hrtime.bigint()` for true nanosecond precision timestamps.
 
 ```typescript
 // Default import for browsers/generic ES environments
-import { TestTracer, defineOpContext } from '@smoothbricks/lmao';
+import { defineOpContext, TestTracer } from '@smoothbricks/lmao';
 ```
 
 Uses `performance.now()` with microsecond precision (~5-20μs resolution), converted to nanoseconds for storage.
@@ -259,7 +259,7 @@ Uses `performance.now()` with microsecond precision (~5-20μs resolution), conve
 ```typescript
 // React Native / Hermes; import an entropy provider before this line
 import 'react-native-get-random-values';
-import { TestTracer, defineOpContext } from '@smoothbricks/lmao/react-native';
+import { defineOpContext, TestTracer } from '@smoothbricks/lmao/react-native';
 ```
 
 Re-exports the same `traceRoot.es.ts` factory as the browser entry: React Native installs `global.performance.now` in
@@ -300,7 +300,7 @@ export function createTraceRoot(trace_id: string, tracer: TracerLifecycleHooks):
     anchorEpochNanos,
     Number(anchorHrtimeBigInt),
     anchorHrtimeBigInt,
-    tracer
+    tracer,
   );
 }
 

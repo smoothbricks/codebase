@@ -82,7 +82,7 @@ import {
   writeSpanEnd,
 } from './spanContext.js';
 import { generateTraceId, isValidTraceId, type TraceId } from './traceId.js';
-import { isRemoteParent, type RemoteParent, type TraceRootFactory, type TracerLifecycleHooks } from './traceRoot.js';
+import { isRemoteParent, type RemoteParent, type TracerLifecycleHooks, type TraceRootFactory } from './traceRoot.js';
 import type { SpanBuffer } from './types.js';
 
 // =============================================================================
@@ -259,9 +259,9 @@ export type TraceFn<Ctx extends OpContext> = {
  *
  * @typeParam B - OpContextBinding type (inferred from constructor argument)
  */
-export abstract class Tracer<B extends OpContextBinding = OpContextBinding>
-  implements TracerLifecycleHooks<B['logBinding']['logSchema']>
-{
+export abstract class Tracer<B extends OpContextBinding = OpContextBinding> implements TracerLifecycleHooks<
+  B['logBinding']['logSchema']
+> {
   private readonly logBinding: LogBinding<B['logBinding']['logSchema']>;
   private readonly SpanContextClass: SpanContextClass<OpContextOf<B>>;
   private readonly physicalLayoutPlan: PhysicalLayoutPlan<B['logBinding']['logSchema'], OpContextOf<B>>;

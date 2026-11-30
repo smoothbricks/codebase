@@ -10,7 +10,7 @@ import { enclosingTreeMarker, outsideTreesTmpdir } from '@smoothbricks/cargo-ret
 import { churnScript, openForProbe, writerRemains } from '../../__tests__/churn-group.js';
 import { FAKE_BUN_INVOKED, FAKE_BUN_RAN, fakeBun } from '../../__tests__/fake-bun.js';
 import { onProgressClock } from '../../__tests__/progress-clock.js';
-import { type StandInMode, standInCowshed } from '../../__tests__/stand-in-cowshed.js';
+import { standInCowshed, type StandInMode } from '../../__tests__/stand-in-cowshed.js';
 import { standInReservations } from '../../__tests__/stand-in-mbx-reservations.js';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../bounded-test-policy.js';
 import { processGroupHasMembers } from '../../process-group.js';
@@ -47,10 +47,10 @@ import {
   type RamTempAcquisition,
   type RamTempError,
   type RamTempLease,
-  RamTempVolume,
-  type Result,
   ramTempPaths,
+  RamTempVolume,
   recognizeHostLease,
+  type Result,
 } from './ram-temp.js';
 import { CPU_TOKENS_ENV } from './runner-sizing.js';
 import { isClosedTestResult, TEST_RESULTS_FILE } from './test-results.js';

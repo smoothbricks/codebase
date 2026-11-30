@@ -2,10 +2,9 @@ import type { Linter } from 'eslint';
 import tseslint from 'typescript-eslint';
 import { deadlinePlugin } from './tooling/checks/no-unbounded-wait.ts';
 
-// Type-checked rules only — biome handles everything else (formatting, imports, style).
-// This config catches unsafe type assertions that biome cannot detect (rule 9, AGENTS.md "Types"), in the packages'
-// sources and in the repository's own tooling. `bun lint --type-aware` runs it and builds its own types. The rules it
-// cannot run, custom rules that walk a TypeScript program, are in eslint.typed.config.ts, which ESLint runs.
+// Native bun lint (`SMOO_LINT_BUN`) owns all JS/TS lint rules here — both non-type-aware correctness/style rules
+// (replacing Biome) and type-checked assertion rules (rule 9, AGENTS.md "Types"). Custom rules that walk a TypeScript
+// program live in eslint.typed.config.ts, which ESLint runs.
 
 /**
  * The sources the deadline rules read (eslint.typed.config.ts): every package source but the bound's own module and
@@ -31,6 +30,54 @@ export const UNBOUNDED_WAIT_SOURCES = {
     'packages/nx-plugin/src/executors/bounded-exec/ram-temp-fixtures.ts',
   ],
 };
+
+/** Non-type-aware correctness and style rules (all native in bun lint). */
+const jsBaselineRules: Linter.RulesRecord = {
+  'no-debugger': 'error',
+  'no-duplicate-case': 'error',
+  'no-empty': ['error', { allowEmptyCatch: false }],
+  'no-unreachable': 'error',
+  'no-unsafe-finally': 'error',
+  'no-eval': 'error',
+  'no-proto': 'error',
+  'no-control-regex': 'error',
+  'no-template-curly-in-string': 'error',
+  'prefer-const': 'error',
+  'no-var': 'error',
+  eqeqeq: ['error', 'always', { null: 'ignore' }],
+  'prefer-template': 'error',
+  'no-param-reassign': 'error',
+  'no-else-return': 'error',
+  'one-var': ['error', 'never'],
+  'no-unused-vars': ['error', { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' }],
+  'no-restricted-globals': [
+    'error',
+    { name: 'isNaN', message: 'Use Number.isNaN instead.' },
+    { name: 'isFinite', message: 'Use Number.isFinite instead.' },
+    { name: 'parseInt', message: 'Use Number.parseInt instead.' },
+    { name: 'parseFloat', message: 'Use Number.parseFloat instead.' },
+  ],
+};
+
+/** TypeScript-specific non-type-aware rules (all native in bun lint). */
+const tsBaselineRules: Linter.RulesRecord = {
+  ...jsBaselineRules,
+  'no-unused-vars': 'off',
+  '@typescript-eslint/no-explicit-any': 'error',
+  '@typescript-eslint/prefer-as-const': 'error',
+  '@typescript-eslint/default-param-last': 'error',
+  '@typescript-eslint/prefer-enum-initializers': 'error',
+  '@typescript-eslint/no-inferrable-types': 'error',
+  '@typescript-eslint/no-non-null-assertion': 'error',
+  '@typescript-eslint/no-empty-object-type': ['error', { allowInterfaces: 'always' }],
+  '@typescript-eslint/no-unsafe-function-type': 'error',
+  '@typescript-eslint/no-wrapper-object-types': 'error',
+  '@typescript-eslint/no-unused-vars': [
+    'error',
+    { argsIgnorePattern: '^_', varsIgnorePattern: '^_', caughtErrorsIgnorePattern: '^_' },
+  ],
+};
+
 const typeAssertionRules: Linter.RulesRecord = {
   // Catches `as any`, `as unknown as T`, and other unsafe type assertions
   '@typescript-eslint/no-unsafe-type-assertion': 'error',
@@ -51,10 +98,19 @@ export default tseslint.config(
       '**/dist-*/**',
       '**/node_modules/**',
       '**/*.disabled.ts',
-      '**/*.js',
-      '**/*.cjs',
-      '**/*.mjs',
+      'packages/bend-emit/vendor/**',
+      'tooling/npm-prune-versions.ts',
     ],
+  },
+  // Non-type-aware baseline rules for JS modules across packages and tooling.
+  {
+    files: [
+      'packages/*/src/**/*.{js,cjs,mjs,jsx}',
+      'packages/cowshed/crates/cowshed-core/src/build_volume/*.js',
+      'packages/nx-plugin/runtime/**/*.js',
+      'tooling/**/*.{js,cjs,mjs}',
+    ],
+    rules: jsBaselineRules,
   },
   {
     files: packageSources,
@@ -68,7 +124,10 @@ export default tseslint.config(
         tsconfigRootDir: import.meta.dirname,
       },
     },
-    rules: typeAssertionRules,
+    rules: {
+      ...tsBaselineRules,
+      ...typeAssertionRules,
+    },
   },
   // tooling/ (land, shell entry, checks) is typed by tooling/tsconfig.test.json, the one program that holds all of its
   // modules. The `lint` target of the tooling project lints that program's tracked files, so a module the program does
@@ -88,7 +147,10 @@ export default tseslint.config(
         tsconfigRootDir: import.meta.dirname,
       },
     },
-    rules: typeAssertionRules,
+    rules: {
+      ...tsBaselineRules,
+      ...typeAssertionRules,
+    },
   },
   // The deadline rules run in ESLint (eslint.typed.config.ts), and these sources carry their
   // `eslint-disable-next-line deadline/no-unbounded-wait` directives. bun lint refuses a directive naming a rule of an

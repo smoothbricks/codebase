@@ -816,29 +816,29 @@ None required. `cowshed adopt` through daily use works with zero files. Optional
 keys optional:
 
 ```toml
-capacity = "100g"              # image cap
+capacity = "100g" # image cap
 [build]
-capacity = "100g"              # build volume cap for a volume created from nothing; clones inherit theirs
-state = ["vendor/upstream"]    # declared build state no capability detects (16_build_volumes.md)
-keep = ["vendor/upstream"]     # declared state that holds work: moved aside intact, never discarded
+capacity = "100g"           # build volume cap for a volume created from nothing; clones inherit theirs
+state = ["vendor/upstream"] # declared build state no capability detects (16_build_volumes.md)
+keep = ["vendor/upstream"]  # declared state that holds work: moved aside intact, never discarded
 [gateway]
-port = 7644                    # macOS host control plane; Linux private-netns connector; never a service port
-[cache]                        # extend (never replace) the convention table
+port = 7644 # macOS host control plane; Linux private-netns connector; never a service port
+[cache] # extend (never replace) the convention table
 extra_workspace_dirs = ["build-out"]
 [shell]
-output_limit = "1GiB"         # combined stdout+stderr per job; explicit output-limit terminal state
+output_limit = "1GiB" # combined stdout+stderr per job; explicit output-limit terminal state
 [nx]
-daemon_idle = "5m"             # a shed unused this long has its kept Nx daemon stopped (04_sandbox.md); main's copy only
-[land]                         # main's copy only: the declared land route (02_workspaces.md "A declared land")
-turn = "acme"                  # the land-turn queue; the ref turn is "acme.ref"
-gate = ["sh", "tooling/land-host.sh", "--gate", "{workspace}"]  # the gate; {workspace} is the landing workspace
-push = "origin"                # the remote a landed main is pushed to; omitted, nothing is pushed
-after = [["sh", "tooling/land-install.sh", "{before}", "{head}"]]  # run in order after the push, detached
-[doc]                          # main's copy only: `cowshed doc-commit` (02_workspaces.md)
-paths = ["*.md"]               # documentation: `*` matches any run of characters, `/` included; `?` one
-check = ["prettier", "--write"]  # optional; run with the admitted paths appended
-[scratch]                      # main's copy only: an exec host's scratch directory (04_sandbox.md)
-provider = ["tool", "scratch-provider"]  # literal argv, no `{…}` slots; offloads sandboxed scratch from SSD
+daemon_idle = "5m" # a shed unused this long has its kept Nx daemon stopped (04_sandbox.md); main's copy only
+[land] # main's copy only: the declared land route (02_workspaces.md "A declared land")
+turn = "acme"                                                     # the land-turn queue; the ref turn is "acme.ref"
+gate = ["sh", "tooling/land-host.sh", "--gate", "{workspace}"]    # the gate; {workspace} is the landing workspace
+push = "origin"                                                   # the remote a landed main is pushed to; omitted, nothing is pushed
+after = [["sh", "tooling/land-install.sh", "{before}", "{head}"]] # run in order after the push, detached
+[doc] # main's copy only: `cowshed doc-commit` (02_workspaces.md)
+paths = ["*.md"]                # documentation: `*` matches any run of characters, `/` included; `?` one
+check = ["prettier", "--write"] # optional; run with the admitted paths appended
+[scratch] # main's copy only: an exec host's scratch directory (04_sandbox.md)
+provider = ["tool", "scratch-provider"] # literal argv, no `{…}` slots; offloads sandboxed scratch from SSD
 ```
 
 `[land]`, `[doc]` and `[scratch]` are read from main's checkout alone, as `[sandbox]` is: a workspace's copy is the

@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { isAbsolute, resolve } from 'node:path';
-
 import { describeError, describeMiss, ensureBuilt, findNxWorkspaceRoot, parseExecArguments } from '../ensure-built.js';
 
 const USAGE = 'usage: smoo-nx-exec <project:target[:configuration]> [--workspace-root <dir>] [-- <binary> [args...]]';

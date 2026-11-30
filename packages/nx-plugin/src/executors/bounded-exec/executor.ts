@@ -18,8 +18,8 @@ import { atClockDeadline, openAwakeClock } from './awake-clock.js';
 import { type BoundEvent, type BoundKind, type Bounds, earliestBound, stepBounds, UNARMED } from './bounds.js';
 import {
   type CaseGateServer,
-  type GatedCases,
   gateCases,
+  type GatedCases,
   runWallMs,
   serveCaseGate,
   TEST_GATE_ENV,
@@ -47,8 +47,8 @@ import {
 } from './mbx-pool.js';
 import {
   describeUnserved,
-  RESERVATIONS_ENV,
   type Reservation,
+  RESERVATIONS_ENV,
   reserveCores,
   runAgingMs,
   runEndpoint,
@@ -76,15 +76,15 @@ import {
   cowshedSubtreeOwner,
   HANDLE_FD,
   readAdmission,
-  SUPERVISOR_SOCKET_ENV,
   type SubtreeAdmission,
   type SubtreeOwner,
+  SUPERVISOR_SOCKET_ENV,
 } from './owned-subtree.js';
 import { askParentPool, describeGrant } from './parent-grant.js';
 import { type LastPeak, readLastPeak } from './peak-charge.js';
 import { CPU_POOL_ENV, type InheritedCpuPool, readInheritedCpuPool } from './pool-environment.js';
-import { createRunProgress, withProgressReport, withTestResultReport } from './progress.js';
 import { PROGRESS_SOCKET_ENV, type ProgressChannel, serveProgressChannel } from './progress-channel.js';
+import { createRunProgress, withProgressReport, withTestResultReport } from './progress.js';
 import {
   createHostCommands,
   createHostTaskDirectory,
@@ -96,9 +96,9 @@ import {
   PRODUCTION,
   RAM_TEMP_CAPACITY_BYTES,
   type RamTempLease,
+  ramTempPaths,
   RamTempVolume,
   type RecognizedHostLease,
-  ramTempPaths,
   recognizeHostLease,
   recordHostTaskSubtree,
   removeHostTaskDirectory,
@@ -108,7 +108,7 @@ import {
 import { createRunnerLifecycle, withFixtureLifecycle, withRunnerLifecycle } from './runner-lifecycle.js';
 import { CPU_TOKENS_ENV, runnerDemand, sizeRunner, sizeRunnerToGrant } from './runner-sizing.js';
 import { checkRuntimePin, describeRuntimePinRefusal } from './runtime-pin.js';
-import { type BoundedExecOptions, boundedCommand, type ShellBoundedExecOptions } from './schema.js';
+import { boundedCommand, type BoundedExecOptions, type ShellBoundedExecOptions } from './schema.js';
 import { readLastWalls, wholeSuiteMinimum } from './suite-minimum.js';
 import { createTestResultWriter, type TestResultWriter } from './test-result-writer.js';
 import {
@@ -118,10 +118,10 @@ import {
   clearTaskDirectory,
   describeNoSpace,
   type ExpiredBound,
-  JUNIT_FILE,
-  JUNIT_REPORT_ENV,
   judgeOperationalFailure,
   judgeRun,
+  JUNIT_FILE,
+  JUNIT_REPORT_ENV,
   type NoSpaceSighting,
   type OperationalCause,
   readJunitReport,
@@ -1279,8 +1279,7 @@ async function runCommand(
     let mainStarted = fixture === null || lifecycle === null;
     let cancelCaptureTimer: (() => void) | undefined;
     let idleCapture:
-      | { scheduledExpiryAtMs: number; controller: AbortController; result: IdleDiagnosticResult }
-      | undefined;
+      { scheduledExpiryAtMs: number; controller: AbortController; result: IdleDiagnosticResult } | undefined;
     const cancelCapture = (): void => {
       cancelCaptureTimer?.();
       idleCapture?.controller.abort();

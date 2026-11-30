@@ -8,7 +8,7 @@
  * `dist/bin/<platform>-<arch>/smoo-nx-cargo-retain`, and a missing binary fails the run.
  */
 import { describe, it } from 'bun:test';
-import { type SpawnSyncReturns, spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, cp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { constants } from 'node:os';
@@ -18,10 +18,10 @@ import { RETENTION_RECEIPT, type RetentionOutcome } from '../cargo-retention.js'
 import {
   backdate,
   build,
-  CLI_NAME,
   cargoEnv,
   churnFixture,
   churnGenerations,
+  CLI_NAME,
   declaredCli,
   exists,
   holdProfile,
@@ -31,8 +31,8 @@ import {
   PACKAGE_DIR,
   parseReport,
   put,
-  RETENTION_LOCK,
   relock,
+  RETENTION_LOCK,
   scopedTo,
   snapshot,
   TRASH,

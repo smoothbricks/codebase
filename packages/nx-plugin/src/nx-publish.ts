@@ -17,8 +17,7 @@ const PUBLISH_ASSETS = fileURLToPath(new URL('../runtime/nx-publish/', import.me
 
 /** A refusal says why: a malformed summary or hash list is never guessed at. */
 export type HashList =
-  | { readonly kind: 'hashes'; readonly hashes: readonly string[] }
-  | { readonly kind: 'refused'; readonly why: string };
+  { readonly kind: 'hashes'; readonly hashes: readonly string[] } | { readonly kind: 'refused'; readonly why: string };
 
 const refusal = (why: string): HashList => ({ kind: 'refused', why });
 

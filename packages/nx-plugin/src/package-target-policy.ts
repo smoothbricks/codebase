@@ -1,8 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-
 import { getProjects, readJson, type Tree, updateJson } from 'nx/src/devkit-exports.js';
-
 import { boundedTestScriptAlias } from './bounded-test-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
 import { isNonSourceDirectory } from './source-directories.js';

@@ -20,11 +20,11 @@ import {
   buildClosure,
   type CargoClosure,
   type CargoEdge,
-  type CargoMetadata,
   cargoEdges,
+  type CargoMetadata,
   localPackagesUnder,
-  type PinnedCargoPackage,
   parseCargoMetadata,
+  type PinnedCargoPackage,
   pinnedPackages,
 } from '@smoothbricks/build-inputs/cargo-closure';
 import { CARGO_ANCESTOR_INPUTS } from '@smoothbricks/cargo-retain/cargo-ancestor-inputs';
@@ -404,13 +404,11 @@ function cargoExecutable(): string {
       accessSync(executable, constants.X_OK);
       return realpathSync.native(executable);
     } catch (error) {
-      if (
-        !(
-          error instanceof Error &&
-          'code' in error &&
-          (error.code === 'ENOENT' || error.code === 'EACCES' || error.code === 'ENOTDIR')
-        )
-      )
+      if (!(
+        error instanceof Error &&
+        'code' in error &&
+        (error.code === 'ENOENT' || error.code === 'EACCES' || error.code === 'ENOTDIR')
+      ))
         throw error;
     }
   }

@@ -7,9 +7,9 @@ import type { Column, Table } from '@uwdata/flechette';
 import {
   columnFromArray,
   columnFromValues,
-  TimeUnit,
   tableFromColumns,
   timestamp,
+  TimeUnit,
   uint32,
   uint64,
   utf8,

@@ -1,3 +1,4 @@
+/* eslint-disable no-template-curly-in-string -- Test fixtures assert literal shell or template expressions. */
 import { describe, expect, it } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
@@ -16,9 +17,9 @@ import type {
 } from 'nx/src/devkit-exports.js';
 import { matchGlobPaths, WorkspaceContext } from 'nx/src/native/index.js';
 import { AggregateCreateNodesError } from 'nx/src/project-graph/error-types.js';
+import { mergeTargetConfigurations } from 'nx/src/project-graph/utils/project-configuration-utils.js';
 import { createTargetDefaultsResults } from 'nx/src/project-graph/utils/project-configuration/target-defaults.js';
 import { resolveNxTokensInOptions } from 'nx/src/project-graph/utils/project-configuration/target-merging.js';
-import { mergeTargetConfigurations } from 'nx/src/project-graph/utils/project-configuration-utils.js';
 import { createTaskGraph } from 'nx/src/tasks-runner/create-task-graph.js';
 import { findCycles } from 'nx/src/tasks-runner/task-graph-utils.js';
 import { getOutputsForTargetAndConfiguration } from 'nx/src/tasks-runner/utils.js';
@@ -55,7 +56,9 @@ useFixtureCargoHome();
 /** The inferring host's directory under a tool package's dist/bin, the one inferred commands run a tool from. */
 const HOST_TOOLS = `${process.platform === 'darwin' ? 'darwin' : 'linux'}-${process.arch}`;
 const BUN_LINT_COMMAND =
-  '"${SMOO_LINT_BUN:?is unset, enter the devenv shell (devenv.smoo.nix fetches the lint Bun)}" lint --no-script --type-aware -f stylish {eslintSources}';
+  '"${SMOO_LINT_BUN:?is unset, enter the devenv shell (devenv.smoo.nix fetches the lint Bun)}" lint --no-script --type-aware --no-warn-ignored -f stylish {eslintSources}';
+const TIDY_CHECK_PREFIX =
+  '"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}" check --skip-unknown';
 
 const [, rawInferTargets] = createNodesV2;
 const inferTargets: typeof rawInferTargets = async (files, options, context) => {
@@ -738,6 +741,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       );
       expect(Object.hasOwn(modules, '__proto__')).toBe(true);
       expect(Object.keys(modules)).toEqual(['__proto__']);
+      // eslint-disable-next-line no-proto -- Deliberately asserts __proto__ own-key preservation.
       expect(modules['__proto__']).toBe(expected);
     });
 
@@ -1014,8 +1018,9 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         { input: 'versionlessProduction', dependencies: true },
         ...checkToolchain,
         ...[
-          'biome.json',
-          'biome.jsonc',
+          'tidy.json',
+          'tidy.jsonc',
+          'tidy.toml',
           'eslint.config.js',
           'eslint.config.mjs',
           'eslint.config.cjs',
@@ -2387,17 +2392,18 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       return mergeTargetConfigurations(declared, lint);
     };
     try {
-      await workspace.write('biome.json', '{}\n');
+      await workspace.write('tidy.json', '{}\n');
       await workspace.write('eslint.config.mjs', 'export default [{ files: ["**/*.ts"] }];\n');
       await workspace.write(`${root}/package.json`, '{"name":"ferris"}\n');
       await workspace.write(`${root}/Cargo.toml`, '[workspace]\nmembers = ["crates/core"]\n');
       await workspace.write(`${root}/crates/core/Cargo.toml`, '[package]\nname = "ferris-core"\n');
-      const biome = `biome check --files-ignore-unknown=true '${root}'`;
+      const tidy = `${TIDY_CHECK_PREFIX} '${root}'`;
       const rust = await inferProjectTargets(workspace, `${root}/package.json`);
       const rustLint = resolveLint(rust);
       expect(rustLint.executor).toBe(ALL_VERDICTS_EXECUTOR);
       expect(rustLint.dependsOn).toEqual(['cargo-lint']);
-      expect(rustLint.options?.commands).toEqual([biome]);
+      expect(rustLint.options?.commands).toEqual([tidy]);
+      expect(rust.lint?.inputs).toContainEqual({ env: 'SMOO_TIDY' });
       expect(rust.lint?.inputs).not.toContainEqual({ env: 'SMOO_LINT_BUN' });
 
       // A JavaScript source gives a project its ESLint command the moment the graph sees it, with no tsconfig to
@@ -2407,7 +2413,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const withJavaScript = resolveLint(javaScript);
       expect(withJavaScript.executor).toBe(ALL_VERDICTS_EXECUTOR);
       expect(withJavaScript.dependsOn).toEqual(['cargo-lint']);
-      expect(withJavaScript.options?.commands).toEqual([biome, BUN_LINT_COMMAND]);
+      expect(withJavaScript.options?.commands).toEqual([tidy, BUN_LINT_COMMAND]);
       expect(withJavaScript.options?.eslintProjectRoot).toBe(root);
       expect(javaScript.lint?.metadata?.eslintFileSet.files).toEqual([`${root}/src/check.js`]);
 
@@ -2423,7 +2429,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       await workspace.write(`${root}/tsconfig.lib.json`, '{"compilerOptions":{"outDir":"dist"}}\n');
       await workspace.write(`${root}/src/index.ts`, 'export const value = 1;\n');
       const mixed = await inferProjectTargets(workspace, `${root}/package.json`);
-      expect(resolveLint(mixed).options?.commands).toEqual([biome, BUN_LINT_COMMAND]);
+      expect(resolveLint(mixed).options?.commands).toEqual([tidy, BUN_LINT_COMMAND]);
       expect(mixed.lint?.metadata?.eslintFileSet.files).toEqual([`${root}/src/check.js`, `${root}/src/index.ts`]);
       expectNoSchedulerThrottle(mixed);
     } finally {

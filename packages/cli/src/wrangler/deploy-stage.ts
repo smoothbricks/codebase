@@ -19,27 +19,12 @@ import {
   awaitVersionEndpoint,
   currentDeploymentVersionId,
   findVersionIdByTag,
-  type LiveVersionProbe,
   liveVersionCacheDirectory,
+  type LiveVersionProbe,
   type VersionEndpointWaitOptions,
   writeCachedLiveVersion,
 } from './live-version.js';
 import { readWranglerSourceConfig } from './source-config.js';
-import {
-  type ConfiguredStageResourcePlan,
-  type DeploymentStage,
-  derivePullRequestDocument,
-  derivePullRequestStageConfig,
-  isPullRequestStage,
-  type LiveKvNamespace,
-  type PullRequestResourcePlan,
-  parseDeploymentStage,
-  planConfiguredStageResources,
-  planPullRequestBindings,
-  planPullRequestResources,
-  planStageResources,
-  pullRequestStage,
-} from './stage.js';
 import { wildcardDnsRecord } from './stage-labels.js';
 import {
   parseStageRecordKey,
@@ -60,6 +45,21 @@ import {
   type StageSecretPlan,
   stageSecretRefusal,
 } from './stage-secrets.js';
+import {
+  type ConfiguredStageResourcePlan,
+  type DeploymentStage,
+  derivePullRequestDocument,
+  derivePullRequestStageConfig,
+  isPullRequestStage,
+  type LiveKvNamespace,
+  parseDeploymentStage,
+  planConfiguredStageResources,
+  planPullRequestBindings,
+  planPullRequestResources,
+  planStageResources,
+  type PullRequestResourcePlan,
+  pullRequestStage,
+} from './stage.js';
 
 export interface ProcessResult {
   exitCode: number;

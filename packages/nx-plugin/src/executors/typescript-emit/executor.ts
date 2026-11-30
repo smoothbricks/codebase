@@ -6,8 +6,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import {
   BUILD_INPUTS_FILE,
   type BuildInputProducer,
-  type BuildInputRecord,
   buildInputProducer,
+  type BuildInputRecord,
   buildInputRecord,
   gitWorkspaceRoot,
   globPathspec,
@@ -43,8 +43,7 @@ export interface CompilerInvocation {
 
 /** What a compiler run answers: whether it succeeded and, when it did, every file its emit produced (absolute). */
 export type CompilerOutcome =
-  | { readonly success: false }
-  | { readonly success: true; readonly emitted: ReadonlySet<string> };
+  { readonly success: false } | { readonly success: true; readonly emitted: ReadonlySet<string> };
 
 export type CompilerRunner = (invocation: CompilerInvocation) => Promise<CompilerOutcome>;
 

@@ -63,13 +63,13 @@ export interface ReleaseTargetCheckoutShell<Package extends ReleasePackageInfo =
 }
 
 export interface ReleaseRepairShell<Package extends ReleasePackageInfo = ReleasePackageInfo>
-  extends ReleaseCompletionShell<Package>,
-    ReleaseTargetCheckoutShell<Package> {
+  extends ReleaseCompletionShell<Package>, ReleaseTargetCheckoutShell<Package> {
   prepareRepairTarget?(target: ReleaseTarget<Package>): Promise<void>;
 }
 
-export interface ReleaseRepairOutputsShell<Package extends ReleasePackageInfo = ReleasePackageInfo>
-  extends ReleaseTargetCheckoutShell<Package> {
+export interface ReleaseRepairOutputsShell<
+  Package extends ReleasePackageInfo = ReleasePackageInfo,
+> extends ReleaseTargetCheckoutShell<Package> {
   collectRepairTargetOutputs(target: ReleaseTarget<Package>): Promise<void>;
 }
 
@@ -106,8 +106,7 @@ export interface ReleaseTagResult<Package extends ReleasePackageInfo = ReleasePa
 
 /** `none` is the one mode that names nothing to build, validate or publish. */
 export type ReleaseVersionResult<Package extends ReleasePackageInfo = ReleasePackageInfo> =
-  | { mode: 'none'; packages: [] }
-  | { mode: Exclude<ReleaseVersionMode, 'none'>; packages: Package[] };
+  { mode: 'none'; packages: [] } | { mode: Exclude<ReleaseVersionMode, 'none'>; packages: Package[] };
 
 /**
  * What a release does to the packages it selects.

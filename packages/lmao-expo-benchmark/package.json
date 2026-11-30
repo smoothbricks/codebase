@@ -107,6 +107,9 @@
         "inputs": [
           "...",
           {
+            "env": "SMOO_TIDY"
+          },
+          {
             "externalDependencies": [
               "bun-lock:packages/lmao-expo-benchmark"
             ]
@@ -119,7 +122,7 @@
           "typecheck"
         ],
         "options": {
-          "command": "biome check .",
+          "command": "\"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}\" check --skip-unknown .",
           "cwd": "{projectRoot}",
           "timeoutMs": 600000,
           "killAfterMs": 10000

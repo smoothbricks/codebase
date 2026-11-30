@@ -26,8 +26,8 @@ import { loadRecordedCargoResolve, writeWorkspaceCargoFixtureFiles } from './__t
 import { runtimeInputValue } from './__tests__/runtime-input.js';
 import { indexedCargoSources } from './cargo-closure-input.js';
 import {
-  type CargoResolve,
   cargoFromMetadata,
+  type CargoResolve,
   compiledInFiles,
   discoveredTargets,
   hashCargoInputs,
@@ -184,10 +184,9 @@ it('identical external inputs hash equally at different checkout depths, with by
     await writeFile(join(shared, 'src/lib.rs'), `pub fn value() -> u8 { 7 }\n${include}`);
     await writeFile(join(shared, 'src/extra.rs'), 'pub const EXTRA: u8 = 9;\n');
     await writeFile(join(root, 'data.txt'), 'shared-data-one');
-    const manifest =
-      '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nshared={path=' +
-      JSON.stringify(shared) +
-      '}\n[workspace]\n';
+    const manifest = `[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nshared={path=${JSON.stringify(
+      shared,
+    )}}\n[workspace]\n`;
     const pairs = await Promise.all(
       roots.map(async (workspace): Promise<readonly [string, CargoResolve]> => {
         await mkdir(join(workspace, 'src'), { recursive: true });

@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'bun:test';
 import { isThreadSpanView } from '@smoothbricks/lmao/wasm';
-
 import {
   createScenarioTracer,
   executeScenario,

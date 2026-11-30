@@ -60,8 +60,7 @@ export interface ArrowIpcError {
 }
 
 export type ArrowResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: ArrowIpcError };
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ArrowIpcError };
 
 function arrowOk<T>(value: T): ArrowResult<T> {
   return { ok: true, value };

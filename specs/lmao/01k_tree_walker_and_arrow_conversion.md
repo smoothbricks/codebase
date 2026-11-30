@@ -291,7 +291,7 @@ function convertBufferToRecordBatch(
   buffer: SpanBuffer,
   schema: arrow.Schema,
   dictionaries: Map<string, FinalizedDictionary>,
-  dictionaryVectors: Map<string, arrow.Vector<arrow.Utf8>> // built once per column from data + offsets
+  dictionaryVectors: Map<string, arrow.Vector<arrow.Utf8>>, // built once per column from data + offsets
 ): arrow.RecordBatch {
   const length = buffer._writeIndex;
   const vectors: arrow.Vector[] = [];
@@ -403,7 +403,7 @@ function convertSpanTreeToArrowTable(
   rootBuffer: AnySpanBuffer,
   modulesToLogStats?: CapacityStatsEntry[],
   periodStartNs?: bigint,
-  borrowChunks = false
+  borrowChunks = false,
 ): Table;
 ```
 
@@ -650,7 +650,7 @@ function convertToRecordBatch(
     text: StringInterner;
     module: StringInterner;
     spanName: StringInterner;
-  }
+  },
 ): arrow.RecordBatch {
   const length = buffer._writeIndex;
   const vectors: arrow.Vector[] = [];

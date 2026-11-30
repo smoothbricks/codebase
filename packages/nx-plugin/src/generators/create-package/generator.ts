@@ -7,7 +7,6 @@ import {
   BUN_TEST_TIMEOUT_FLAG,
 } from '../../bounded-test-policy.js';
 import { renderCargoDevProfiles } from '../../cargo-dev-profile.js';
-
 import type { CreatePackageGeneratorSchema } from './schema.js';
 
 export default async function generator(tree: Tree, schema: CreatePackageGeneratorSchema): Promise<void> {

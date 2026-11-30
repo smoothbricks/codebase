@@ -30,9 +30,9 @@ import { completeReleaseAtHead, type ReleaseRepairShell, repairPendingTargets } 
 import {
   FIXTURE_DAEMON_MARKER,
   FIXTURE_STARTS_ITS_OWN_DAEMON,
-  type FixtureNxOptions,
   fixtureDaemonOwnedBy,
   fixtureNxEnv,
+  type FixtureNxOptions,
   git,
   gitIsAncestor,
   gitOutput,

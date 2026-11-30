@@ -25,6 +25,7 @@ import { awaitExit, ownedSocketDirectory } from '../../testing.js';
 import { GATEWAY_SOCKET } from './gateway-lease.js';
 import { COWSHED_EXECUTABLE_ENV } from './owned-subtree.js';
 import { attachRamDisk } from './ram-attach.js';
+import { registryDevice, stepOf } from './ram-temp-fixtures.js';
 import {
   type AttachedRamDisk,
   type CommandOutput,
@@ -44,21 +45,20 @@ import {
   RAM_TMPDIR_MAX_BYTES,
   RAM_TMPDIR_SOCKET_BUDGET_BYTES,
   type RamDisk,
+  ramDisksIn,
   type RamTempError,
   type RamTempPaths,
-  RamTempVolume,
-  type Result,
-  ramDisksIn,
   ramTempPaths,
+  RamTempVolume,
   recognizeHostLease,
   recordHostTaskSubtree,
+  type Result,
   settleHostTaskFailure,
   sweepHostLease,
   testNamespace,
   volumeDisks,
   writeHostTaskFailure,
 } from './ram-temp.js';
-import { registryDevice, stepOf } from './ram-temp-fixtures.js';
 import { runScratchProvider } from './scratch-provider.js';
 
 /**

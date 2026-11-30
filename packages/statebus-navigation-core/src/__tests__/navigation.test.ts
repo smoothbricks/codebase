@@ -11,8 +11,8 @@ import { createMemoryNavigation } from '../memory.js';
 import {
   initialNavigationState,
   type NavigationEvent,
-  type NavigationState,
   navigationRequestId,
+  type NavigationState,
   reduceNavigation,
 } from '../model.js';
 

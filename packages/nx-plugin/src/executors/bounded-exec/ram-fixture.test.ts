@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import { diskCommand, RAM_TEMP_CAPACITY_BYTES, ramTempPaths, testNamespace } from './ram-temp.js';
 import { fixtureRamVolume } from './ram-temp-fixtures.js';
+import { diskCommand, RAM_TEMP_CAPACITY_BYTES, ramTempPaths, testNamespace } from './ram-temp.js';
 
 const socket = '/tmp/fixture-gateway/gateway.sock';
 

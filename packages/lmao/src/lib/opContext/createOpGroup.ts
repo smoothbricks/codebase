@@ -255,9 +255,11 @@ class OpGroupImpl<Ctx extends OpContext, Ops extends OpGroupOps<Ctx>> implements
  *
  * Internal properties use underscore prefix to avoid collision with op names.
  */
-class MappedOpGroupImpl<Ctx extends OpContext, Columns, Ops extends OpGroupOps<Ctx>>
-  implements MappedOpGroupInternal<Ctx, Columns, Ops>
-{
+class MappedOpGroupImpl<Ctx extends OpContext, Columns, Ops extends OpGroupOps<Ctx>> implements MappedOpGroupInternal<
+  Ctx,
+  Columns,
+  Ops
+> {
   // Allow dynamic op properties (ops spread as own properties in constructor)
   [key: string]: unknown;
 

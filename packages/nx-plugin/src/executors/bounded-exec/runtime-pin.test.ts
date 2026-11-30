@@ -2,14 +2,14 @@ import { afterEach, describe, expect, it } from 'bun:test';
 import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { FAKE_BUN_INVOKED, failingBun, fakeBun } from '../../__tests__/fake-bun.js';
+import { failingBun, FAKE_BUN_INVOKED, fakeBun } from '../../__tests__/fake-bun.js';
 import {
   checkRuntimePin,
   declaredBun,
   describeRuntimePinRefusal,
-  type RuntimePinRefusal,
   resolveOnPath,
   runsBun,
+  type RuntimePinRefusal,
 } from './runtime-pin.js';
 
 const directories: string[] = [];

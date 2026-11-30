@@ -92,9 +92,10 @@
           "{projectRoot}/scripts/wire-fixtures.test.cjs",
           "{workspaceRoot}/packages/nx-plugin/runtime-input.sh",
           {
-            "externalDependencies": [
-              "@biomejs/biome"
-            ]
+            "externalDependencies": []
+          },
+          {
+            "env": "SMOO_TIDY"
           },
           {
             "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh node --version"
@@ -189,7 +190,10 @@
           "{projectRoot}/crates/cowshed-gateway-types/**/*.rs",
           "{projectRoot}/crates/cowshed-cli/src/args.rs",
           "{projectRoot}/package.json",
-          "{workspaceRoot}/biome.json",
+          "{workspaceRoot}/tidy.json",
+          {
+            "env": "SMOO_TIDY"
+          },
           "cargoToolchain"
         ],
         "outputs": [
@@ -230,7 +234,10 @@
           "{projectRoot}/crates/cowshed-gateway-types/**/*.rs",
           "{projectRoot}/crates/cowshed-cli/src/args.rs",
           "{projectRoot}/package.json",
-          "{workspaceRoot}/biome.json",
+          "{workspaceRoot}/tidy.json",
+          {
+            "env": "SMOO_TIDY"
+          },
           "{projectRoot}/src/api.generated.ts",
           "{projectRoot}/src/validators.generated.ts",
           "{projectRoot}/src/reader.generated.ts",
@@ -1108,7 +1115,10 @@
           "{projectRoot}/crates/cowshed-core/Cargo.toml",
           "{projectRoot}/crates/cowshed-napi/**/*.rs",
           "{projectRoot}/crates/cowshed-napi/Cargo.toml",
-          "{workspaceRoot}/biome.json",
+          "{workspaceRoot}/tidy.json",
+          {
+            "env": "SMOO_TIDY"
+          },
           "{projectRoot}/scripts/wire-fixtures.sh",
           "!{projectRoot}/**/target/**",
           "cargoToolchain"
@@ -1190,7 +1200,7 @@
           },
           "default",
           "^production",
-          "{workspaceRoot}/biome.json",
+          "{workspaceRoot}/tidy.json",
           "{workspaceRoot}/eslint.config.*",
           "{workspaceRoot}/tsconfig*.json",
           {
@@ -1200,12 +1210,18 @@
           "{workspaceRoot}/patches/**/*",
           "!{workspaceRoot}/patches/**/*.md",
           {
+            "env": "SMOO_TIDY"
+          },
+          {
+            "env": "SMOO_LINT_BUN"
+          },
+          {
             "env": "SMOO_TYPECHECK_TSC"
           }
         ],
         "//": "The public declaration IR runs its source lint before the real admission oracle, using the actual prebuilt owner generator and one Typia world. It needs no N-API wire corpus or native runtime fixture. Its typia plugin warmth is the fixture segment below, shared with wire-test.",
         "options": {
-          "command": "biome check --files-ignore-unknown=true declaration-model.test.ts && eslint declaration-model.test.ts && bun test --config=../bunfig.toml --timeout=0 declaration-model.test.ts",
+          "command": "\"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}\" check --skip-unknown declaration-model.test.ts && \"${SMOO_LINT_BUN:?is unset, enter the devenv shell (devenv.smoo.nix fetches the lint Bun)}\" lint --no-script --type-aware --no-warn-ignored -f stylish declaration-model.test.ts && bun test --config=../bunfig.toml --timeout=0 declaration-model.test.ts",
           "cwd": "{projectRoot}/src",
           "fixtureCommand": "bun --preload @smoothbricks/lmao/bun/preload ../scripts/warm-ttsc-plugins.mjs",
           "fixtureTimeoutMs": 600000,

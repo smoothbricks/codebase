@@ -19,7 +19,7 @@ import { resolveMessage } from '../resolveMessage.js';
 import type { LogSchema } from '../schema/LogSchema.js';
 import { iterateSpanChildren, iterateSpanTree } from '../traceTopology.js';
 import type { SpanBuffer } from '../types.js';
-import { type ExtractFactsOptions, extractFacts, extractOwnFacts } from './extractFacts.js';
+import { extractFacts, type ExtractFactsOptions, extractOwnFacts } from './extractFacts.js';
 import type { FactArray } from './facts.js';
 
 export interface QueryableSpan<T extends LogSchema = LogSchema> {

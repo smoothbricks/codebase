@@ -26,7 +26,6 @@ import {
   TIME_UNIT,
   WASM_EVENT_CAPACITY,
 } from './event-processor-abi.generated.js';
-
 import type { CompactBatch, CompactColumn, EncodedArrowSchema, ParseConfig, ParseResult } from './pipeline.js';
 import { align8, loadWasmBytes, WasmHostRegion } from './wasm-memory-contract.js';
 

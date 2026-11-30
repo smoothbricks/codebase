@@ -10,7 +10,7 @@
 import { type IntType, uint8, uint16, uint32 } from '@uwdata/flechette';
 import { getInterned } from './interner.js';
 import type { SortedArray } from './sorted.js';
-import { defaultUtf8Encoder, type Utf8Encoder, utf8ByteLength } from './utf8.js';
+import { defaultUtf8Encoder, utf8ByteLength, type Utf8Encoder } from './utf8.js';
 
 /**
  * Finalized dictionary with consistent shape for V8 optimization.

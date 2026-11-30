@@ -759,9 +759,8 @@ function buildProgram(): Command {
     .option('--dry-run', 'list what cleanup would delete and delete nothing')
     .option('--json', 'write the result as JSON instead of a sentence')
     .action(async (options: { pr: number; dryRun?: boolean; json?: boolean }) => {
-      const { cleanupPullRequest, describeCleanup, describeInventory, inventoryPullRequest } = await import(
-        './wrangler/deploy-stage.js'
-      );
+      const { cleanupPullRequest, describeCleanup, describeInventory, inventoryPullRequest } =
+        await import('./wrangler/deploy-stage.js');
       const root = await findRepoRoot();
       const { pr } = options;
       const json = options.json === true;

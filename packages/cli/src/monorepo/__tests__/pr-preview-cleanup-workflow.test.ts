@@ -1,4 +1,4 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: Assertions verify emitted GitHub Actions expressions literally. */
+/* eslint-disable no-template-curly-in-string -- Assertions verify emitted GitHub Actions expressions literally. */
 import { describe, expect, it } from 'bun:test';
 import { renderCiWorkflowYaml } from '@smoothbricks/nx-plugin/managed-files/ci-workflow';
 import {

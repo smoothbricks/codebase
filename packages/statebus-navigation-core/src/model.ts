@@ -32,13 +32,7 @@ export interface NavigationLocation {
 
 export interface NavigationFailure {
   readonly code:
-    | 'invalid-target'
-    | 'unsafe-protocol'
-    | 'cross-origin'
-    | 'unsupported'
-    | 'driver-failed'
-    | 'cancelled'
-    | 'disposed';
+    'invalid-target' | 'unsafe-protocol' | 'cross-origin' | 'unsupported' | 'driver-failed' | 'cancelled' | 'disposed';
   readonly message: string;
 }
 

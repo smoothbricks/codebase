@@ -5,7 +5,6 @@ import { DEFAULT_METADATA } from '../../opContext/defineOp.js';
 import { S } from '../../schema/builder.js';
 import { ENTRY_TYPE_SPAN_START } from '../../schema/systemSchema.js';
 import { createSpanBuffer } from '../../spanBuffer.js';
-
 import { createTestSchema, createTestTraceRoot, createTraceId } from '../test-helpers.js';
 
 function serializeToIpcFile(table: ReturnType<typeof convertToArrowTable>, columnNames: string[]): Uint8Array {

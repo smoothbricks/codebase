@@ -7,7 +7,6 @@ import { Glob } from 'bun';
 import { prepareCargoFixture } from './__tests__/cargo-fixture.js';
 import { indexedCargoSources } from './cargo-closure-input.js';
 import { readCargoResolve, resolutionIndexOf } from './cargo-source-hash.js';
-
 import {
   attributeCargoWorkspacePackages,
   cargoPackageTestInputs,
@@ -291,11 +290,9 @@ describe('Cargo workspace layouts', () => {
       await write(
         root,
         'crates/app/Cargo.toml',
-        '[package]\nname="app"\nbuild="../../../build.rs"\n[dependencies]\nexternal={workspace=true}\nlocal={package="base",path=' +
-          JSON.stringify(join(root, 'crates/base')) +
-          "}\n[target.'cfg(unix)'.dependencies]\nabsolute={path=" +
-          JSON.stringify(join(outside, 'absolute')) +
-          '}\n',
+        `[package]\nname="app"\nbuild="../../../build.rs"\n[dependencies]\nexternal={workspace=true}\nlocal={package="base",path=${JSON.stringify(
+          join(root, 'crates/base'),
+        )}}\n[target.'cfg(unix)'.dependencies]\nabsolute={path=${JSON.stringify(join(outside, 'absolute'))}}\n`,
       );
       await write(root, 'crates/base/Cargo.toml', '[package]\nname="base"\n');
       await write(outside, 'build.rs', 'fn main() {}\n');

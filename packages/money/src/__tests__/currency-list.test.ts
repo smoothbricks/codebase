@@ -1,4 +1,4 @@
-import { describe, it, expect as typedExpect } from 'bun:test';
+import { describe, expect as typedExpect, it } from 'bun:test';
 
 /** Assertions compare runtime values: an amount's brand is a static fact the API tests check by compiling. */
 const expect = (value: unknown) => typedExpect(value);
@@ -9,9 +9,9 @@ import {
   CRYPTO_CURRENCIES,
   fiatEntry,
   type ListViolation,
-  type PublishedCurrency,
   parseIso4217,
   publishCurrencyList,
+  type PublishedCurrency,
 } from '../publish.js';
 
 function listed(code: string): Currency {

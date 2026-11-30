@@ -4,7 +4,6 @@ import type { PluginConfiguration } from 'nx/src/config/nx-json.js';
 import type { Tree } from 'nx/src/devkit-exports.js';
 import { readJson, writeJson } from 'nx/src/devkit-exports.js';
 import typia from 'typia';
-
 import { CARGO_TEST_TARGET } from './cargo-workspace.js';
 import { cargoCrossTestTargetName } from './cross-check-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';

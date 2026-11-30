@@ -125,7 +125,7 @@ await ctx.span1(
   fetchUserOp.callsitePlan.newCtx0(ctx),
   fetchUserOp.callsitePlan,
   fetchUserOp.fn,
-  userId
+  userId,
 );
 ```
 
@@ -160,7 +160,7 @@ await ctx.span1(
   fetchUserOp.callsitePlan.newCtx0(ctx),
   fetchUserOp.callsitePlan,
   fetchUserOp.fn,
-  userId
+  userId,
 );
 ```
 
@@ -175,7 +175,7 @@ await ctx.span1(
   ctx._physicalLayoutPlan.newCtx0(ctx),
   ctx._physicalLayoutPlan,
   async (child) => child.ok(1),
-  userId
+  userId,
 );
 ```
 
@@ -289,7 +289,7 @@ op(async (__ctx, userId) => {
     fetchUserOp.callsitePlan.newCtx0(__ctx),
     fetchUserOp.callsitePlan,
     fetchUserOp.fn,
-    userId
+    userId,
   );
 });
 ```
@@ -506,7 +506,7 @@ return ctx.span1(
   loadUserOp.callsitePlan.newCtx0(ctx),
   loadUserOp.callsitePlan,
   loadUserOp.fn,
-  user.id
+  user.id,
 );
 ```
 

@@ -566,7 +566,7 @@ export function maskSecretValues(output: Uint8Array, values: Iterable<string>): 
     if (needle.length === 0 || needle.length > output.length) {
       continue;
     }
-    for (let from = 0; from + needle.length <= output.length; ) {
+    for (let from = 0; from + needle.length <= output.length;) {
       const at = indexOfBytes(masked ?? output, needle, from);
       if (at < 0) {
         break;

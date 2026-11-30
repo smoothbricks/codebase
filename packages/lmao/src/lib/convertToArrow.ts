@@ -9,8 +9,8 @@
  */
 
 import {
-  type ColumnEntry,
   clearBitRange,
+  type ColumnEntry,
   compareStrings,
   createSortedDictionary,
   DictionaryBuilder,
@@ -27,12 +27,12 @@ import {
   type DataType,
   dictionary,
   float64,
-  type IntType,
   int8,
+  type IntType,
   type Table,
-  TimeUnit,
   tableFromColumns,
   timestamp,
+  TimeUnit,
   uint8,
   uint16,
   uint32,

@@ -7,10 +7,10 @@ import {
   CARGO_PRODUCER_METADATA,
   isCoveredByWorkspace,
   mbxManagesTargets,
-  type RetentionPassOutcome,
-  type RetentionReportLog,
   ran,
   reportRetentionOutcome,
+  type RetentionPassOutcome,
+  type RetentionReportLog,
   retentionRoots,
   type TaskStatus,
 } from './cargo-retention-hook.js';

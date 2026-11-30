@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { createConnection, type Socket } from 'node:net';
-import { CaseGate, type CaseGateEffects, GO, gateCases, runWallMs, serveCaseGate } from './case-gate.js';
+import { CaseGate, type CaseGateEffects, gateCases, GO, runWallMs, serveCaseGate } from './case-gate.js';
 
 /** A gate over `own` cores whose effects are recorded in order, on a clock the test moves. */
 function gateOf(own: number, walls: Record<string, number> = {}) {

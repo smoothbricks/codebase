@@ -5,8 +5,8 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import {
   type BuildInputProducer,
-  type BuildInputRecord,
   buildInputProducer,
+  type BuildInputRecord,
   cargoBuildInputs,
   gitWorkspaceRoot,
   writeBuildInputs,
@@ -14,7 +14,6 @@ import {
 import type { CargoLockResolve } from '@smoothbricks/build-inputs/cargo-closure';
 import type { Result } from '@smoothbricks/cargo-retain';
 import typia from 'typia';
-
 import { CargoMetadataError, readCargoResolve } from '../../cargo-source-hash.js';
 import type { CargoZigbuildOptions } from './schema.js';
 

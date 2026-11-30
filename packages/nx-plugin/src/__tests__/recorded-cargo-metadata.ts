@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { mkdir, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { type CargoMetadata, parseCargoMetadata } from '@smoothbricks/build-inputs/cargo-closure';
-import { type CargoResolve, cargoFromMetadata } from '../cargo-source-hash.js';
+import { cargoFromMetadata, type CargoResolve } from '../cargo-source-hash.js';
 
 const FIXTURE_ROOT_PLACEHOLDER = '<FIXTURE_ROOT>';
 const RECORDED_METADATA_TEMPLATE = readFileSync(new URL('./recorded-cargo-metadata.json', import.meta.url), 'utf8');

@@ -25,6 +25,21 @@ import { pastTick } from './__tests__/past-tick.js';
 import { runInRepositoryNx } from './__tests__/repository-nx.js';
 import { cargoRuntimeInput, cargoToolchainPathsInput } from './cargo-toolchain-policy.js';
 import {
+  boundedReceiptRuntimes,
+  captureProducerSource,
+  captureProducerSources,
+  dirtyProviderPaths,
+  producerOutputPaths,
+  type ProducerSourceObservation,
+  producerSourceUnchanged,
+  producerSourceVerdict,
+  type ProducerSourceWitness,
+  type ProviderInputProof,
+  providerReceipt,
+  removeOrphanedOutputs,
+} from './ensure-built-receipt.js';
+import { censusStart, nodeStamp, type NodeWitness, recordedStamp } from './ensure-built-witness.js';
+import {
   createWorkspaceNxRequire,
   type EnsureBuiltProducerReceipt,
   type EnsureBuiltProducerTool,
@@ -33,21 +48,6 @@ import {
   probeBuilt,
   providerInputProof,
 } from './ensure-built.js';
-import {
-  boundedReceiptRuntimes,
-  captureProducerSource,
-  captureProducerSources,
-  dirtyProviderPaths,
-  type ProducerSourceObservation,
-  type ProducerSourceWitness,
-  type ProviderInputProof,
-  producerOutputPaths,
-  producerSourceUnchanged,
-  producerSourceVerdict,
-  providerReceipt,
-  removeOrphanedOutputs,
-} from './ensure-built-receipt.js';
-import { censusStart, type NodeWitness, nodeStamp, recordedStamp } from './ensure-built-witness.js';
 import {
   movedToolNodes,
   PRODUCER_RECORDS,

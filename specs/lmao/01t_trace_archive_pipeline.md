@@ -68,7 +68,7 @@ type PartitionCardinality = 'single' | 'mixed' | 'unknown';
 
 function inspectPartitionCardinality<T>(
   rows: readonly T[],
-  partitionOf: (row: T) => string | null | undefined
+  partitionOf: (row: T) => string | null | undefined,
 ): PartitionCardinality;
 ```
 
@@ -91,7 +91,7 @@ type PartitionSplit<T> = {
 function splitChunkByPartition<T>(
   rows: readonly T[],
   partitionOf: (row: T) => string | null | undefined,
-  partitionField?: string // default 'group'
+  partitionField?: string, // default 'group'
 ): readonly PartitionSplit<T>[];
 ```
 

@@ -1,0 +1,85 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { join, posix } from 'node:path';
+import { minimatch } from 'minimatch';
+import { parse as parseYaml } from 'yaml';
+import { TIDY_SOURCES_TOKEN } from './executors/all-verdicts/schema.js';
+import { shellWord } from './runtime-input.js';
+import { freshIndexedFiles } from './workspace-index.js';
+
+/** The commit-hook config that owns which workspace files tidy formats and excludes. */
+export const GIT_FORMAT_STAGED_FILE = '.git-format-staged.yml';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * The `formatters.tidy.patterns` list from `workspaceRoot/.git-format-staged.yml`, or `null` when the file or
+ * formatter entry is absent. Keeping this as the single source of truth means every `!exclusion` a repository adds to
+ * its commit hook is honored identically by managed-file writers and by Nx's inferred `tidy check`.
+ */
+export function readTidyHookPatterns(workspaceRoot: string): readonly string[] | null {
+  const path = join(workspaceRoot, GIT_FORMAT_STAGED_FILE);
+  if (!existsSync(path)) return null;
+  let parsed: unknown;
+  try {
+    parsed = parseYaml(readFileSync(path, 'utf8'));
+  } catch (error) {
+    throw new Error(`${path}: could not parse YAML`, { cause: error });
+  }
+  if (!isRecord(parsed) || !isRecord(parsed.formatters)) return null;
+  const tidy = parsed.formatters.tidy;
+  if (!isRecord(tidy) || !Array.isArray(tidy.patterns)) return null;
+  const patterns: string[] = [];
+  for (const entry of tidy.patterns) {
+    if (typeof entry === 'string' && entry.length > 0) patterns.push(entry);
+  }
+  return patterns;
+}
+
+function matchHookPattern(workspaceRelativePath: string, pattern: string): boolean {
+  return minimatch(workspaceRelativePath, pattern, {
+    dot: true,
+    matchBase: !pattern.includes('/'),
+  });
+}
+
+/**
+ * Whether `workspaceRelativePath` (POSIX slashes, no leading `./`) is selected by a `git-format-staged` `patterns`
+ * list: it matches at least one positive pattern and no negated (`!`) exclusion pattern.
+ */
+export function matchesTidyPatterns(workspaceRelativePath: string, patterns: readonly string[]): boolean {
+  const normalized = workspaceRelativePath.replace(/^\.\//, '');
+  let included = false;
+  for (const pattern of patterns) {
+    if (pattern.startsWith('!')) {
+      if (matchHookPattern(normalized, pattern.slice(1))) return false;
+    } else if (!included && matchHookPattern(normalized, pattern)) {
+      included = true;
+    }
+  }
+  return included;
+}
+
+/**
+ * What `tidy check` verifies for `projectRoot` as the filesystem holds it now, through a fresh Nx workspace file
+ * index (.gitignore and .nxignore applied) filtered by `.git-format-staged.yml`'s `tidy` patterns. Returns `null`
+ * when the workspace has no `formatters.tidy.patterns` declaration (caller falls back to checking `projectRoot`).
+ */
+export function freshTidySources(workspaceRoot: string, projectRoot: string): readonly string[] | null {
+  const patterns = readTidyHookPatterns(workspaceRoot);
+  if (patterns === null) return null;
+  const normalizedRoot = projectRoot === '.' ? '' : posix.normalize(projectRoot).replace(/\/+$/, '');
+  const glob = normalizedRoot === '' ? '**/*' : `${normalizedRoot}/**/*`;
+  const indexed = freshIndexedFiles(workspaceRoot, [glob]);
+  const prefix = normalizedRoot === '' ? '' : `${normalizedRoot}/`;
+  return indexed
+    .filter((file) => (prefix === '' || file.startsWith(prefix)) && matchesTidyPatterns(file, patterns))
+    .sort();
+}
+
+/** `command` with each {@link TIDY_SOURCES_TOKEN} replaced by the shell words of `files`. */
+export function expandTidySources(command: string, files: readonly string[]): string {
+  const words = files.map((file) => shellWord(file)).join(' ');
+  return command.replaceAll(TIDY_SOURCES_TOKEN, () => words);
+}

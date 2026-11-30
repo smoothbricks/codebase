@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'bun:test';
-
 import { isTimeBoundary, TIME_BOUNDARIES } from '../index.js';
 
 describe('time boundaries', () => {

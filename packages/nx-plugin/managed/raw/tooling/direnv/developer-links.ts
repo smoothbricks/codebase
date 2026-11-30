@@ -140,15 +140,15 @@ import type { BuildInputProducer, KeepDeveloperLinksOptions } from '@smoothbrick
 import {
   linkAnchor,
   newestSealedSnapshot,
-  type ProducerProbe,
   packedFiles,
   pinnedSnapshot,
   pluginProbe,
+  type ProducerProbe,
   recordedSnapshot,
   type SealedSnapshot,
+  snapshotBinding,
   type SnapshotDeclaration,
   SnapshotRefusal,
-  snapshotBinding,
 } from './linked-snapshots.ts';
 
 export interface DeveloperLink {

@@ -3,9 +3,7 @@
 // process per decision, so the script keeps its sequence and every branch is testable as a plain call.
 
 export type WorkspaceArgument =
-  | { readonly kind: 'usage' }
-  | { readonly kind: 'main' }
-  | { readonly kind: 'workspace'; readonly name: string };
+  { readonly kind: 'usage' } | { readonly kind: 'main' } | { readonly kind: 'workspace'; readonly name: string };
 
 /**
  * The arguments after land-host.sh's `--gate` name the workspace, and nothing follows it. `main` is refused: a land

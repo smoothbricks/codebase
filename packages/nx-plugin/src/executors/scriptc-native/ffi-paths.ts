@@ -1,5 +1,4 @@
 import { posix } from 'node:path';
-
 import type { ScriptcNativeFfi } from './schema.js';
 
 /** Whether `path` names something beneath the directory it is relative to: not empty, not absolute, never climbing out. */

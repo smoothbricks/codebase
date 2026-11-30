@@ -63,8 +63,7 @@ export interface CaseGateSummary {
 
 /** How one case left its gate: it ran after waiting `waitedMs`, or it never started and waited `waitedMs`. */
 export type CaseOutcome =
-  | { readonly kind: 'ran'; readonly waitedMs: number }
-  | { readonly kind: 'queued'; readonly waitedMs: number };
+  { readonly kind: 'ran'; readonly waitedMs: number } | { readonly kind: 'queued'; readonly waitedMs: number };
 
 type CaseState =
   | { readonly kind: 'waiting'; readonly since: number }

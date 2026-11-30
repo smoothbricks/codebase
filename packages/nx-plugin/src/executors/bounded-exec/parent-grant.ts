@@ -1,4 +1,4 @@
-import { type TokenGrant, takeParentCpuTokens } from './cpu-pool.js';
+import { takeParentCpuTokens, type TokenGrant } from './cpu-pool.js';
 import type { CpuWaitRow } from './lease-wait.js';
 import type { InheritedCpuPool } from './pool-environment.js';
 

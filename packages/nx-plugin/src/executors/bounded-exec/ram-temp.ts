@@ -25,8 +25,8 @@ import { isRecord } from '../../type-guards.js';
 import { diskClassOf, type PhaseShare, recordedShare, takeDiskLease } from './disk-lease.js';
 import { GATEWAY_SOCKET } from './gateway-lease.js';
 import {
-  COWSHED_EXECUTABLE_ENV,
   type CoverageGap,
+  COWSHED_EXECUTABLE_ENV,
   parseHandle,
   type SignalledProcess,
   type SubtreeHandle,
@@ -1361,13 +1361,10 @@ export class RamTempVolume {
     if (!made) {
       return [];
     }
-    const idle = await this.locked(
-      op,
-      'detach',
-      async (ledger, volume): Promise<Step<MountedVolume | null>> =>
-        volume !== null && volume.leases.length === 0 && ledger.lifecycle === null && ledger.claims.length === 0
-          ? { ledger: { ...ledger, lifecycle: { kind: 'detach', owner: op.owner } }, value: volume }
-          : { ledger, value: null },
+    const idle = await this.locked(op, 'detach', async (ledger, volume): Promise<Step<MountedVolume | null>> =>
+      volume !== null && volume.leases.length === 0 && ledger.lifecycle === null && ledger.claims.length === 0
+        ? { ledger: { ...ledger, lifecycle: { kind: 'detach', owner: op.owner } }, value: volume }
+        : { ledger, value: null },
     );
     const detached = !idle.ok || idle.value === null ? idle : await this.detach(op, idle.value);
     const failures: RamTempError[] = [];
@@ -1885,13 +1882,10 @@ export class RamTempVolume {
         );
       }
       const stranded = `its disk ${disk.physical} (registry ${entry}) stayed attached with its mount at ${lease.mountpoint} lost`;
-      const taken = await this.locked(
-        op,
-        'release',
-        async (ledger): Promise<Step<LifecycleClaim | null>> =>
-          ledger.lifecycle !== null
-            ? { ledger, value: ledger.lifecycle }
-            : { ledger: { ...ledger, lifecycle: { kind: 'detach', owner: op.owner } }, value: null },
+      const taken = await this.locked(op, 'release', async (ledger): Promise<Step<LifecycleClaim | null>> =>
+        ledger.lifecycle !== null
+          ? { ledger, value: ledger.lifecycle }
+          : { ledger: { ...ledger, lifecycle: { kind: 'detach', owner: op.owner } }, value: null },
       );
       if (!taken.ok) {
         const why = taken.error.kind === 'lock-denied' ? taken.error.detail : describeRamTempError(taken.error);
@@ -2556,14 +2550,10 @@ export class RamTempVolume {
     }
     const archived: Archived[] = [];
     if (removable.length > 0) {
-      const confirmed = await this.locked(
-        op,
-        'reclaim',
-        async (ledger, current): Promise<Step<Candidate[]>> => ({
-          ledger,
-          value: current?.key === volume.key ? await this.unchanged(ledger, op.owner, removable) : [],
-        }),
-      );
+      const confirmed = await this.locked(op, 'reclaim', async (ledger, current): Promise<Step<Candidate[]>> => ({
+        ledger,
+        value: current?.key === volume.key ? await this.unchanged(ledger, op.owner, removable) : [],
+      }));
       if (!confirmed.ok) {
         return confirmed;
       }
@@ -3091,17 +3081,11 @@ export class RamTempVolume {
         `the I/O Registry lists no RAM disk of uid ${this.paths.uid} with ${this.sectors} sectors mounted at ${this.paths.mountpoint} as volume ${this.paths.volumeName}`,
       );
     }
-    const unchanged = await this.locked(
-      op,
-      'detach',
-      async (ledger, current): Promise<Step<boolean>> => ({
-        ledger,
-        value:
-          ledger.lifecycle?.owner.token === op.owner.token &&
-          current?.key === volume.key &&
-          current.leases.length === 0,
-      }),
-    );
+    const unchanged = await this.locked(op, 'detach', async (ledger, current): Promise<Step<boolean>> => ({
+      ledger,
+      value:
+        ledger.lifecycle?.owner.token === op.owner.token && current?.key === volume.key && current.leases.length === 0,
+    }));
     if (!unchanged.ok) {
       return unchanged;
     }
@@ -3159,14 +3143,12 @@ function candidatesBelow(inventory: Inventory, prefix: string): HeldCandidate[] 
   return [
     ...inventory.images
       .filter((entry) => entry.image.startsWith(prefix))
-      .map(
-        (entry): HeldCandidate => ({
-          kind: 'image',
-          imagePath: entry.image,
-          diskPath: `/dev/${entry.disk}`,
-          description: `${entry.image} (/dev/${entry.disk})`,
-        }),
-      ),
+      .map((entry): HeldCandidate => ({
+        kind: 'image',
+        imagePath: entry.image,
+        diskPath: `/dev/${entry.disk}`,
+        description: `${entry.image} (/dev/${entry.disk})`,
+      })),
     ...inventory.mounts
       .filter((point) => point.startsWith(prefix))
       .map((point): HeldCandidate => ({ kind: 'mount', mountpoint: point, description: `${point} (mounted)` })),

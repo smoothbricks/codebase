@@ -27,8 +27,9 @@ export interface MatchedReleaseTag<Package extends ReleasePackageInfo = ReleaseP
   pkg: Package;
 }
 
-export interface ReleaseTagRecord<Package extends ReleasePackageInfo = ReleasePackageInfo>
-  extends MatchedReleaseTag<Package> {
+export interface ReleaseTagRecord<
+  Package extends ReleasePackageInfo = ReleasePackageInfo,
+> extends MatchedReleaseTag<Package> {
   needsNpmPublish: boolean;
   needsGithubRelease: boolean;
 }

@@ -3,7 +3,6 @@ import { spawnSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-
 import {
   CARGO_CROSS_LINT_COMMAND,
   CARGO_CROSS_LINT_REFUSAL,
@@ -12,9 +11,9 @@ import {
   CARGO_DENY_WARNINGS,
   CARGO_LINT_CLIPPY_COMMAND,
   CARGO_LINUX_TRIPLE,
+  cargoFrozen,
   CROSS_CHECK_SCRIPT_COMMAND,
   CROSS_CHECK_SCRIPT_NAME,
-  cargoFrozen,
   DECLARED_COMMAND_IDENTITY,
   runsFrozenCargo,
 } from './cross-check-policy.js';

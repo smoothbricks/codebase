@@ -27,9 +27,9 @@ import type { SchemaFields } from '../schema/types.js';
 import { createSpanBuffer, getSpanBufferClass } from '../spanBuffer.js';
 import { createSpanContextClass } from '../spanContext.js';
 import { createTraceId, type TraceId } from '../traceId.js';
+import type { TracerOptions } from '../tracer.js';
 import type { ITraceRoot, TracerLifecycleHooks } from '../traceRoot.js';
 import { createTraceRoot } from '../traceRoot.node.js';
-import type { TracerOptions } from '../tracer.js';
 import { TestTracer } from '../tracers/TestTracer.js';
 import type { LogBinding, SpanBuffer } from '../types.js';
 

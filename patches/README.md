@@ -1441,7 +1441,7 @@ const project = (name: string, targets: Record<string, string[]>) => ({
   data: {
     root: name,
     targets: Object.fromEntries(
-      Object.entries(targets).map(([target, dependsOn]) => [target, { executor: 'nx:noop', dependsOn }])
+      Object.entries(targets).map(([target, dependsOn]) => [target, { executor: 'nx:noop', dependsOn }]),
     ),
   },
 });

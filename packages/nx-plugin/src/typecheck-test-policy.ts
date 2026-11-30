@@ -5,7 +5,7 @@ import { getProjects, parseJson, readJson, readProjectConfiguration } from 'nx/s
 import { globWithWorkspaceContextSync } from 'nx/src/utils/workspace-context.js';
 import typia from 'typia';
 import { editJsonText } from './managed-files/json-edit.js';
-import { formatJsonWithBiome, jsonFileText } from './managed-files/managed-format.js';
+import { formatWithTidy, jsonFileText } from './managed-files/managed-format.js';
 import type { ManagedFile } from './managed-files/tree.js';
 import {
   includeGlobsFor,
@@ -407,7 +407,7 @@ function renderTsconfig(tree: Tree, target: string, after: Record<string, unknow
       cause: error,
     });
   }
-  return { target, content: edited === current ? current : formatJsonWithBiome(path, edited) };
+  return { target, content: edited === current ? current : formatWithTidy(path, edited) };
 }
 
 /**
@@ -603,8 +603,8 @@ function parseEnvPrefixedCommand(command: string): { command: string; env: Recor
 function projectTsconfigHasTestReference(projectTsconfig: Record<string, unknown> | null): boolean {
   return Boolean(
     projectTsconfig &&
-      Array.isArray(projectTsconfig.references) &&
-      projectTsconfig.references.some((entry) => isRecord(entry) && entry.path === './tsconfig.test.json'),
+    Array.isArray(projectTsconfig.references) &&
+    projectTsconfig.references.some((entry) => isRecord(entry) && entry.path === './tsconfig.test.json'),
   );
 }
 

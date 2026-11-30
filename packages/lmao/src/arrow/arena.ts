@@ -430,8 +430,7 @@ export interface ArenaError {
 }
 
 export type ArenaResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: ArenaError };
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ArenaError };
 
 function arenaOk<T>(value: T): ArenaResult<T> {
   return { ok: true, value };

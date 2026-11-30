@@ -1,11 +1,11 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: Tests assert literal credential and GitHub expressions. */
+/* eslint-disable no-template-curly-in-string -- Tests assert literal credential and GitHub expressions. */
 import { afterEach, describe, expect, it, spyOn } from 'bun:test';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readJson, type Tree, updateJson } from 'nx/src/devkit-exports.js';
 import { createTreeWithEmptyWorkspace } from 'nx/src/devkit-testing-exports.js';
-import { FsTree, flushChanges } from 'nx/src/generators/tree.js';
+import { flushChanges, FsTree } from 'nx/src/generators/tree.js';
 import type { PackageJson } from '../workspace-manifest.js';
 import type { WorkspaceProjects } from './context.js';
 import { generateManagedFiles } from './generator.js';

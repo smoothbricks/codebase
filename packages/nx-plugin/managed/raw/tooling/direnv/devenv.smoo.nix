@@ -107,6 +107,14 @@
     ln -s ${pkgs.python3Packages.pyflakes}/bin/pyflakes "$out/bin/pyflakes"
   '';
 
+  # Expose the pinned lint Bun under a stable binary name in profile/bin so hooks
+  # and scripts outside the devenv shell always reach smooBun even when a
+  # repository replaces pkgs.bun with its own runtime build.
+  smooLintBunBin = pkgs.runCommandLocal "smoo-lint-bun-${pkgs.smooBun.version}" {} ''
+    mkdir -p "$out/bin"
+    ln -s ${pkgs.smooBun}/bin/bun "$out/bin/smoo-lint-bun"
+  '';
+
   # The Linux rust-std set every Linux Rust artifact ships for except
   # x86_64-unknown-linux-gnu. Every host's base shell carries it (see
   # `languages.rust.targets` below and the note above `profiles.linux-cross`).
@@ -247,6 +255,58 @@ in {
         };
       };
     })
+    # tidy: single-binary Prettier-compatible formatter replacing Biome format
+    # and Prettier across JS/TS, JSON, HTML, CSS, YAML, Markdown, GraphQL, Vue,
+    # and Handlebars. Pinned from immutable upstream release archives; profile/bin
+    # precedes /usr/bin on PATH so this shadows macOS's HTML /usr/bin/tidy.
+    (_final: prev: let
+      sources = {
+        aarch64-darwin = {
+          target = "aarch64-apple-darwin";
+          hash = "sha256-xuEUPp2II7hmZS97nxKEzDzoN+WINYd2kaGUENsxw0M=";
+        };
+        x86_64-darwin = {
+          target = "x86_64-apple-darwin";
+          hash = "sha256-H7YoQkSUSfeTWmo23l2iQ7FIwbu8QW2Fpa69gYuiovI=";
+        };
+        aarch64-linux = {
+          target = "aarch64-unknown-linux-musl";
+          hash = "sha256-Kc8l5DC+fIcHuKqVhpDMtH26dRO1Vxjo1nfe915O0Y8=";
+        };
+        x86_64-linux = {
+          target = "x86_64-unknown-linux-musl";
+          hash = "sha256-KOCS+QB0eq00qXx4hz2TlLFprkOH9hvqZmCXUrY9I8c=";
+        };
+      };
+      system = prev.stdenv.hostPlatform.system;
+      source = sources.${system} or (throw "tidy: unsupported managed shell platform ${system}");
+    in {
+      tidy = prev.stdenvNoCC.mkDerivation rec {
+        pname = "tidy";
+        version = "2.1.1";
+        src = prev.fetchurl {
+          url = "https://github.com/lukeed/tidy/releases/download/v${version}/tidy-${source.target}.tar.gz";
+          inherit (source) hash;
+        };
+        sourceRoot = ".";
+        dontConfigure = true;
+        dontBuild = true;
+        # Preserve the upstream signed macOS executable and static musl binary.
+        dontFixup = true;
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 tidy "$out/bin/tidy"
+          runHook postInstall
+        '';
+        meta = {
+          description = "Fast multi-language code formatter";
+          homepage = "https://github.com/lukeed/tidy";
+          license = lib.licenses.mit;
+          mainProgram = "tidy";
+          platforms = builtins.attrNames sources;
+        };
+      };
+    })
     # Bun, one build for every managed repository: a runtime is part of a cache
     # key and of what a test observes, so it is not pinned per repository.
     #
@@ -353,6 +413,9 @@ in {
       # managed Bun of the overlay above, even where a repository's `bun` is
       # its own build.
       SMOO_LINT_BUN = "${pkgs.smooBun}/bin/bun";
+      # The pinned tidy formatter the inferred `lint` runs and keys by store
+      # path, so a tidy bump re-keys every lint target cleanly.
+      SMOO_TIDY = "${pkgs.tidy}/bin/tidy";
     }
     # Playwright's downloaded Ubuntu browser has no runtime closure on NixOS
     # (CI reached the executable, then failed loading libglib-2.0.so.0). Use
@@ -561,6 +624,10 @@ in {
       # The managed Bun of the overlay above: shell entry, the git hooks and
       # every repository's `bun` commands run it.
       pkgs.bun
+      smooLintBunBin
+      # The pinned tidy formatter: profile/bin precedes /usr/bin on PATH so it
+      # shadows macOS's HTML /usr/bin/tidy in shells and git hooks alike.
+      pkgs.tidy
       # Smoo's GitHub Actions validator uses the managed prebuilt package above.
       pkgs.jactionlint
       # Keep jactionlint's default shell and Python checks in the same pinned closure.

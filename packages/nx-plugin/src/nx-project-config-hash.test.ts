@@ -137,6 +137,10 @@ function edited(edit: (graph: ProjectGraph) => void): ProjectGraph {
 
 const app = (graph: ProjectGraph) => graph.nodes.app.data;
 const lib = (graph: ProjectGraph) => graph.nodes.lib.data;
+const targets = (project: ReturnType<typeof app>) => {
+  if (project.targets === undefined) throw new Error('expected project targets');
+  return project.targets;
+};
 
 describe("a task's ProjectConfiguration node", () => {
   it("keys the task's own target, its project's root, tags and named inputs, and no sibling target", async () => {
@@ -145,50 +149,54 @@ describe("a task's ProjectConfiguration node", () => {
       {
         edit: "a sibling target's command",
         graph: edited((g) => {
-          app(g).targets!.refresh.options = { command: 'bash refresh.sh --all' };
+          targets(app(g)).refresh.options = { command: 'bash refresh.sh --all' };
         }),
         rekeys: false,
       },
-      { edit: 'a sibling target removed', graph: edited((g) => void delete app(g).targets!.refresh), rekeys: false },
+      {
+        edit: 'a sibling target removed',
+        graph: edited((g) => void delete targets(app(g)).refresh),
+        rekeys: false,
+      },
       {
         edit: "a reached project's target",
         graph: edited((g) => {
-          lib(g).targets!.build.options = { command: 'tsc -b' };
+          targets(lib(g)).build.options = { command: 'tsc -b' };
         }),
         rekeys: false,
       },
       {
         edit: "the task's own command",
         graph: edited((g) => {
-          app(g).targets!.build.options = { command: 'bun build.ts --sourcemap' };
+          targets(app(g)).build.options = { command: 'bun build.ts --sourcemap' };
         }),
         rekeys: true,
       },
       {
         edit: "the task's own executor",
         graph: edited((g) => {
-          app(g).targets!.build.executor = 'nx:noop';
+          targets(app(g)).build.executor = 'nx:noop';
         }),
         rekeys: true,
       },
       {
         edit: "the task's own outputs",
         graph: edited((g) => {
-          app(g).targets!.build.outputs = ['{projectRoot}/out'];
+          targets(app(g)).build.outputs = ['{projectRoot}/out'];
         }),
         rekeys: true,
       },
       {
         edit: "the task's own configurations",
         graph: edited((g) => {
-          app(g).targets!.build.configurations = {};
+          targets(app(g)).build.configurations = {};
         }),
         rekeys: true,
       },
       {
         edit: "the task's own parallelism",
         graph: edited((g) => {
-          app(g).targets!.build.parallelism = false;
+          targets(app(g)).build.parallelism = false;
         }),
         rekeys: true,
       },
@@ -258,7 +266,7 @@ describe("a task's ProjectConfiguration node", () => {
   it('keys every named input of the project of a task that declares no inputs', async () => {
     const keyed = async (unreferenced: string): Promise<string> => {
       const graph = edited((g) => {
-        delete app(g).targets!.build.inputs;
+        delete targets(app(g)).build.inputs;
         app(g).namedInputs = { ...app(g).namedInputs, unreferenced: [unreferenced] };
       });
       return (await hashed(graph)).value;
@@ -268,13 +276,13 @@ describe("a task's ProjectConfiguration node", () => {
   it("keys an nx:run-script task's own script body and no other", async () => {
     const scripted = (build: string, refresh: string, executor = 'nx:run-script'): ProjectGraph =>
       edited((g) => {
-        app(g).targets!.build = {
+        targets(app(g)).build = {
           executor,
           options: { script: 'build' },
           inputs: ['production', '!{projectRoot}/package.json'],
           metadata: { scriptContent: build },
         };
-        app(g).targets!.refresh = {
+        targets(app(g)).refresh = {
           executor: 'nx:run-script',
           options: { script: 'refresh' },
           metadata: { scriptContent: refresh },

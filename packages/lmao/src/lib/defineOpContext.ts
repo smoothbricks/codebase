@@ -21,10 +21,10 @@
  */
 
 import {
+  composeColumns,
   type ComposedField,
   type ComposedPart,
   type CompositionRefusal,
-  composeColumns,
   defineFields,
   storageLaneOf,
   typeText,

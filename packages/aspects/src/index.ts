@@ -33,13 +33,7 @@ export {
   type UniqueKeys,
   type Utf8,
 } from './bytes.js';
-export {
-  ASPECT_PACKAGE_NAME,
-  ASPECT_SPEC_VERSION,
-  type AspectGuard,
-  assertAspect,
-  narrowAspect,
-} from './contracts.js';
+export { ASPECT_PACKAGE_NAME, ASPECT_SPEC_VERSION, type AspectGuard, assertAspect, narrowAspect } from './contracts.js';
 export type {
   Aligned,
   Disjoint,

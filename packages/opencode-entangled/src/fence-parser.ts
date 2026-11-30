@@ -47,7 +47,7 @@ function parseAttrString(raw: string): { id?: string; classes: string[]; rest: R
     if (ch === '#' || ch === '.') {
       const m = raw.slice(i).match(/^[#.][\w-]+/);
       if (m) {
-        // biome-ignore lint/style/noNonNullAssertion: m[0] always exists when match() succeeds
+        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- m[0] always exists when match() succeeds
         const token = m[0]!;
         if (token.startsWith('#')) {
           id = token.slice(1);
@@ -130,7 +130,7 @@ export function parseFences(markdown: string): ParsedBlock[] {
 
       const refMatch = bodyLine.match(NOWEB_REF_RE);
       if (refMatch) {
-        // biome-ignore lint/style/noNonNullAssertion: capture group 1 always exists when the regex matches
+        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- capture group 1 always exists when the regex matches
         refs.push(refMatch[1]!);
       }
 

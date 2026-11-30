@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { type CpuSample, cpuChange, describeCpuRises } from './cpu-rise.js';
+import { cpuChange, type CpuSample, describeCpuRises } from './cpu-rise.js';
 
 const STARTED_US = 1_792_000_000_000_000;
 const sample = (pid: number, cpuMs: number | null, command = `proc ${pid}`, startedUs = STARTED_US): CpuSample => ({

@@ -26,8 +26,8 @@ import {
   planDeclaredLinks,
 } from '../../../nx-plugin/managed/raw/tooling/direnv/developer-links.ts';
 import {
-  type ProducerProbe,
   pluginProbe,
+  type ProducerProbe,
   type SnapshotBinding,
   snapshotBinding,
   verifySnapshot,

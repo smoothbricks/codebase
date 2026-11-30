@@ -2,9 +2,9 @@ import { describe, expect, it } from 'bun:test';
 import {
   type AddedLine,
   type Allowlist,
-  PUBLIC_DENYLIST_ALLOWLIST_PATH,
   parseAddedLines,
   parseAllowlist,
+  PUBLIC_DENYLIST_ALLOWLIST_PATH,
   publicReferencePatterns,
   referenceExemption,
 } from './public-denylist.js';

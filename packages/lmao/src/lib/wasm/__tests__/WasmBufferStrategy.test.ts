@@ -11,8 +11,8 @@ import { S } from '../../schema/builder.js';
 import { defineLogSchema } from '../../schema/defineLogSchema.js';
 import type { TracerLifecycleHooks } from '../../traceRoot.js';
 import { iterateSpanChildren, iterateSpanTree, NO_NODE } from '../../traceTopology.js';
-import { WasmBufferStrategy } from '../WasmBufferStrategy.js';
 import { createWasmAllocator } from '../wasmAllocator.js';
+import { WasmBufferStrategy } from '../WasmBufferStrategy.js';
 import { isWasmSpanBufferInstance, type WasmSpanBufferInstance } from '../wasmSpanBuffer.js';
 import { createWasmTraceRoot } from '../wasmTraceRoot.js';
 

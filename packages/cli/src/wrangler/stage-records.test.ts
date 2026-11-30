@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { CloudflareZone } from './cloudflare.js';
 import { parseWranglerConfig } from './source-config.js';
-import { type PullRequestResourcePlan, planPullRequestResources } from './stage.js';
 import {
   parseStageRecordKey,
   plannedStageRecords,
@@ -14,6 +13,7 @@ import {
   stageRecordPrefix,
   stageRecordScope,
 } from './stage-records.js';
+import { planPullRequestResources, type PullRequestResourcePlan } from './stage.js';
 
 const SCOPE = 'github.com/acme/app';
 const PREFIX = 'v1/github.com%2Facme%2Fapp/pr7/';

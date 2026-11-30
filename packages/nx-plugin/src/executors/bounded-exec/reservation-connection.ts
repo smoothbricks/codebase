@@ -52,8 +52,7 @@ export type ConnectionEvent =
 
 /** A request's answer: its cores, or why it has none. */
 export type Answer =
-  | { readonly ok: true; readonly cpus: number }
-  | { readonly ok: false; readonly refusal: ReservationRefusal };
+  { readonly ok: true; readonly cpus: number } | { readonly ok: false; readonly refusal: ReservationRefusal };
 
 export type ConnectionEffect =
   /** Keep the process alive for the connection: a request waits or holds. */
@@ -227,10 +226,8 @@ function close(
   done: readonly ConnectionEffect[],
 ): ConnectionStep {
   const refusal: ReservationRefusal = { endpoint: connection.endpoint, errno, message };
-  const settled = Array.from(
-    connection.entries,
-    ([id, entry]): ConnectionEffect =>
-      entry === 'waiting' ? { do: 'answer', id, answer: { ok: false, refusal } } : { do: 'lose', id, why: message },
+  const settled = Array.from(connection.entries, ([id, entry]): ConnectionEffect =>
+    entry === 'waiting' ? { do: 'answer', id, answer: { ok: false, refusal } } : { do: 'lose', id, why: message },
   );
   return [{ ...connection, unread: '', entries: new Map(), closed: refusal }, [...done, ...settled, { do: 'hang-up' }]];
 }

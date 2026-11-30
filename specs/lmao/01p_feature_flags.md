@@ -218,7 +218,7 @@ ctx-first pattern used throughout the codebase and enables:
 ### Example: LaunchDarkly Integration <a id="smoo/lmao!n/op-context-flag-evaluator.example-launchdarkly-integration"></a>
 
 ```typescript
-import { FlagEvaluator, OpContextOf, SpanContextWithoutFf, createFeatureFlagEvaluator } from '@smoothbricks/lmao';
+import { createFeatureFlagEvaluator, FlagEvaluator, OpContextOf, SpanContextWithoutFf } from '@smoothbricks/lmao';
 
 type AppCtx = OpContextOf<typeof opContext>;
 
@@ -231,7 +231,7 @@ type AppCtx = OpContextOf<typeof opContext>;
 class LaunchDarklyEvaluator implements FlagEvaluator<AppCtx> {
   constructor(
     private ldClient: LaunchDarkly.LDClient,
-    private schema: AppCtx['flags']
+    private schema: AppCtx['flags'],
   ) {}
 
   /**
@@ -248,7 +248,7 @@ class LaunchDarklyEvaluator implements FlagEvaluator<AppCtx> {
         key: ctx.scope.userId ?? 'anonymous',
         custom: { plan: ctx.scope.userPlan },
       },
-      this.schema[flag]?.defaultValue
+      this.schema[flag]?.defaultValue,
     );
   }
 
@@ -267,7 +267,7 @@ class LaunchDarklyEvaluator implements FlagEvaluator<AppCtx> {
             key: ctx.scope.userId ?? 'anonymous',
             custom: { plan: ctx.scope.userPlan, region: ctx.scope.region },
           },
-          this.schema[flag]?.defaultValue
+          this.schema[flag]?.defaultValue,
         );
 
         child.tag.value(String(value));
@@ -430,7 +430,7 @@ buffer.scopeValues = {
 For tests or bootstrap scenarios, use the built-in `InMemoryFlagEvaluator`:
 
 ```typescript
-import { InMemoryFlagEvaluator, defineFeatureFlags, S } from '@smoothbricks/lmao';
+import { defineFeatureFlags, InMemoryFlagEvaluator, S } from '@smoothbricks/lmao';
 
 const flags = defineFeatureFlags({
   darkMode: S.boolean().default(false).sync(),
@@ -464,7 +464,7 @@ class InMemoryFlagEvaluator<Ctx extends OpContext = OpContext> implements FlagEv
 
   constructor(
     private ffSchema: Ctx['flags'],
-    initialFlags: Record<string, FlagValue> = {}
+    initialFlags: Record<string, FlagValue> = {},
   ) {
     this.flags = initialFlags;
   }
@@ -543,7 +543,7 @@ export default {
 
         const handled = await ctx.span('handle-request', handleRequest, req); // handleRequest returns ok(Response)
         return handled.isOk() ? ctx.ok(handled.value) : ctx.err(handled.error);
-      }
+      },
     );
     return result.isOk() ? result.value : new Response('Internal error', { status: 500 });
   },
@@ -562,14 +562,14 @@ export default {
 
 ```typescript
 import {
-  defineOpContext,
-  defineLogSchema,
-  S,
+  createFeatureFlagEvaluator,
   defineFeatureFlags,
+  defineLogSchema,
+  defineOpContext,
   FlagEvaluator,
   OpContextOf,
+  S,
   SpanContextWithoutFf,
-  createFeatureFlagEvaluator,
 } from '@smoothbricks/lmao';
 import LaunchDarkly from 'launchdarkly-node-server-sdk';
 
@@ -604,7 +604,7 @@ class AppFlagEvaluator implements FlagEvaluator<AppCtx> {
       {
         key: ctx.scope.userId ?? 'anonymous',
       },
-      flags.schema[flag]?.defaultValue
+      flags.schema[flag]?.defaultValue,
     );
   }
 
@@ -622,7 +622,7 @@ class AppFlagEvaluator implements FlagEvaluator<AppCtx> {
             region: ctx.scope.region,
           },
         },
-        flags.schema[flag]?.defaultValue
+        flags.schema[flag]?.defaultValue,
       );
 
       child.tag.value(String(value));
@@ -684,7 +684,7 @@ export default {
       'upload',
       { env, userId: req.headers.get('x-user-id') ?? undefined, userPlan: await getUserPlan(req) },
       processUpload,
-      await req.blob()
+      await req.blob(),
     );
     return result.isOk() ? Response.json(result.value) : new Response('Upload rejected', { status: 413 });
   },

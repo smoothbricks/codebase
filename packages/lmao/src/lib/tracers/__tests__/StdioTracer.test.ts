@@ -264,42 +264,23 @@ describe('StdioTracer', () => {
   });
 
   describe('color support', () => {
-    it('should include ANSI color codes when enabled', async () => {
-      const { stream: out, output } = createMockStream();
-      const { stream: err } = createMockStream();
+    it('emits ANSI color codes only when colorEnabled is true', async () => {
+      for (const { colorEnabled, traceName } of [
+        { colorEnabled: true, traceName: 'color-test' },
+        { colorEnabled: false, traceName: 'no-color-test' },
+      ]) {
+        const { stream: out, output } = createMockStream();
+        const { stream: err } = createMockStream();
+        const tracer = new StdioTracer(ctx, { ...createTestTracerOptions(), out, err, colorEnabled });
+        const testOp = defineOp('test', (ctx) => ctx.ok('done'));
+        await tracer.trace(traceName, testOp);
 
-      // Enable colors
-      const tracer = new StdioTracer(ctx, { ...createTestTracerOptions(), out, err, colorEnabled: true });
-      const { trace } = tracer;
-
-      const testOp = defineOp('test', (ctx) => ctx.ok('done'));
-      await trace('color-test', testOp);
-
-      // Should have ANSI escape codes (ESC character followed by [<number>m)
-      const hasAnsi = output.some((line) => {
-        // biome-ignore lint/suspicious/noControlCharactersInRegex: Testing for ANSI escape sequences
-        return /\u001b\[\d+m/.test(line);
-      });
-      expect(hasAnsi).toBe(true);
-    });
-
-    it('should not include ANSI codes when colors disabled', async () => {
-      const { stream: out, output } = createMockStream();
-      const { stream: err } = createMockStream();
-
-      // Disable colors
-      const tracer = new StdioTracer(ctx, { ...createTestTracerOptions(), out, err, colorEnabled: false });
-      const { trace } = tracer;
-
-      const testOp = defineOp('test', (ctx) => ctx.ok('done'));
-      await trace('no-color-test', testOp);
-
-      // Should NOT have ANSI escape codes
-      const hasAnsi = output.some((line) => {
-        // biome-ignore lint/suspicious/noControlCharactersInRegex: Testing for ANSI escape sequences
-        return /\u001b\[\d+m/.test(line);
-      });
-      expect(hasAnsi).toBe(false);
+        const hasAnsi = output.some((line) => {
+          // eslint-disable-next-line no-control-regex -- Testing for ANSI escape sequences
+          return /\u001b\[\d+m/.test(line);
+        });
+        expect(hasAnsi).toBe(colorEnabled);
+      }
     });
   });
 

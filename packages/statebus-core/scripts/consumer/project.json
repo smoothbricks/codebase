@@ -5,9 +5,18 @@
     "lint": {
       "executor": "nx:run-commands",
       "cache": true,
-      "inputs": ["default", "{workspaceRoot}/biome.json", { "externalDependencies": ["bun-lock:."] }],
+      "inputs": [
+        "default",
+        "{workspaceRoot}/tidy.json",
+        {
+          "env": "SMOO_TIDY"
+        },
+        {
+          "externalDependencies": []
+        }
+      ],
       "options": {
-        "command": "biome check packages/statebus-core/scripts/consumer",
+        "command": "\"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}\" check --skip-unknown packages/statebus-core/scripts/consumer",
         "cwd": "{workspaceRoot}"
       }
     },

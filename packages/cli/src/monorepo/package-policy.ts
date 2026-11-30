@@ -40,13 +40,13 @@ import {
   type PackageJson,
   readJsonObject,
   requiredJsonObject,
-  type StringMap,
   setMissingPackageStringField,
   setMissingRepositoryField,
   setNxName,
   setPublishAccess,
   setRepositoryField,
   setStringProperty,
+  type StringMap,
   writeJsonObject,
 } from '../lib/json.js';
 import {

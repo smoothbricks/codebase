@@ -2,7 +2,6 @@ import { describe, expect, it } from 'bun:test';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-
 import {
   applyBoundedTestTargetPolicy,
   applyWorkspaceBoundedTestTargetPolicy,
@@ -11,8 +10,8 @@ import {
   BOUNDED_TEST_KILL_AFTER_MS,
   type BoundedTestPolicyPackageJson,
   type BoundedTestPolicyProjectJson,
-  BUN_TEST_TIMEOUT_FLAG,
   boundedTestScriptAlias,
+  BUN_TEST_TIMEOUT_FLAG,
   checkBoundedTestTargetPolicy,
   checkWorkspaceBoundedTestTargetPolicy,
   checkWorkspaceCargoTestReachabilityPolicy,

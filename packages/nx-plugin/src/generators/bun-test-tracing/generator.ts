@@ -8,7 +8,6 @@ import {
   type Tree,
   updateJson,
 } from 'nx/src/devkit-exports.js';
-
 import { applyBoundedTestTargetPolicy } from '../../bounded-test-policy.js';
 
 interface BunTestTracingGeneratorSchema {

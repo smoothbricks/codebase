@@ -7,14 +7,7 @@
  * All definitions are pure type-level contracts with zero runtime footprint.
  */
 
-export type {
-  Acyclic,
-  AcyclicObject,
-  Immutable,
-  Int32,
-  NoThrow,
-  ProgramLifetime,
-} from '@scriptc/types';
+export type { Acyclic, AcyclicObject, Immutable, Int32, NoThrow, ProgramLifetime } from '@scriptc/types';
 
 // ── Additional Scalar Domain Aliases ─────────────────────────────────────────
 

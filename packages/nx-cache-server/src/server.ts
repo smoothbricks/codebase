@@ -28,8 +28,8 @@ import {
   openCacheStore,
   publishEntry,
   readEntry,
-  type StoreOutcome,
   stageEntry,
+  type StoreOutcome,
 } from './store.js';
 
 const CACHE_ROUTE = '/v1/cache/:hash';

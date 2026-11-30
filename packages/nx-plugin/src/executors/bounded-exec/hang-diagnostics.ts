@@ -3,8 +3,8 @@ import type { LockHolders, ProcessArguments, RunState } from '@smoothbricks/proc
 import * as procinfo from '@smoothbricks/procinfo';
 import { describeTeardown, killProcessGroupNow, TEARDOWN_PATIENCE } from '../../process-group.js';
 import { atClockDeadline } from './awake-clock.js';
-import { CPU_RISE_MS, CPU_RISING_CLASS, type CpuRise, type CpuSample, cpuChange, describeCpuRise } from './cpu-rise.js';
-import { describeLockWait, type LockWait, lockCandidates, lockWaits, parseLsofTable } from './lock-wait.js';
+import { CPU_RISE_MS, CPU_RISING_CLASS, cpuChange, type CpuRise, type CpuSample, describeCpuRise } from './cpu-rise.js';
+import { describeLockWait, lockCandidates, type LockWait, lockWaits, parseLsofTable } from './lock-wait.js';
 
 /**
  * The pre-expiry capture window. Stack samples set it: under load averages of 27-52 on 18 cores one `sudo -n sample`

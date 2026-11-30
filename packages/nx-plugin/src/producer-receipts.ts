@@ -19,6 +19,30 @@ import type { PostTasksExecutionContext, PreTasksExecutionContext } from 'nx/src
 import type { readModulePackageJsonWithoutFallbacks } from 'nx/src/utils/package-json';
 import typia from 'typia';
 import {
+  captureProducerSource,
+  captureProducerSources,
+  producerOutputPaths,
+  type ProducerSourceWitness,
+  providerReceipt,
+  type ReceiptEvidence,
+  receiptNode,
+  removeOrphanedOutputs,
+} from './ensure-built-receipt.js';
+import {
+  censusFileHashes,
+  type CensusRead,
+  censusStart,
+  directoryMembers,
+  graphInstallationCensus,
+  movedNodes,
+  nodeStamp,
+  type NodeWitness,
+  readInstallationCensus,
+  type StampFields,
+  workspaceSnapshot,
+  writeWitness,
+} from './ensure-built-witness.js';
+import {
   createWorkspaceNxRequire,
   type EnsureBuiltOutputReceipt,
   type EnsureBuiltProducerReceipt,
@@ -29,31 +53,7 @@ import {
   providerInputProof,
   selectorTaskId,
 } from './ensure-built.js';
-import {
-  captureProducerSource,
-  captureProducerSources,
-  type ProducerSourceWitness,
-  producerOutputPaths,
-  providerReceipt,
-  type ReceiptEvidence,
-  receiptNode,
-  removeOrphanedOutputs,
-} from './ensure-built-receipt.js';
-import {
-  type CensusRead,
-  censusFileHashes,
-  censusStart,
-  directoryMembers,
-  graphInstallationCensus,
-  movedNodes,
-  type NodeWitness,
-  nodeStamp,
-  readInstallationCensus,
-  type StampFields,
-  workspaceSnapshot,
-  writeWitness,
-} from './ensure-built-witness.js';
-import { type GraphInputContractProof, graphInputContractIdentity } from './graph-input-contract.js';
+import { graphInputContractIdentity, type GraphInputContractProof } from './graph-input-contract.js';
 
 export interface ProducerReceiptsOptions {
   readonly producerReceipts?: { readonly targets: readonly string[] };

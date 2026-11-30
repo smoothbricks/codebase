@@ -1,4 +1,4 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: Secret reference fixtures are literal shell and workflow text. */
+/* eslint-disable no-template-curly-in-string -- Secret reference fixtures are literal shell and workflow text. */
 import { describe, expect, it, spyOn } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';

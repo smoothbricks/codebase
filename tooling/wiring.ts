@@ -1848,11 +1848,11 @@ if (import.meta.main) {
   const whole = args.includes('--tree');
   if (whole === (base !== undefined) || (base !== undefined && !/^[0-9a-f]{40}$/.test(base))) {
     console.error(
-      'wiring: pass --tree (every project tagged ' +
-        WIRING_TAG +
-        ', the root lint) or --base <commit oid> (what a change adds since that commit; the land passes the ' +
-        'main head it rebased onto, by hand --base "$(git merge-base HEAD main)"). A ref name would let a cached verdict ' +
-        'outlive its move.',
+      `wiring: pass --tree (every project tagged ${
+        WIRING_TAG
+      }, the root lint) or --base <commit oid> (what a change adds since that commit; the land passes the ` +
+        `main head it rebased onto, by hand --base "$(git merge-base HEAD main)"). A ref name would let a cached verdict ` +
+        `outlive its move.`,
     );
     process.exit(2);
   }

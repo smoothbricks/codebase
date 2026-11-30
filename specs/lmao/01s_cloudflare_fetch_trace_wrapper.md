@@ -46,7 +46,7 @@ type WrappedFetch = (request: Request, env: Env, ctx: ExecutionContext) => Promi
 
 function withLmaoTracing<B extends OpContextBinding>(
   handler: WrappedFetch,
-  config: TraceWrapperConfig<B>
+  config: TraceWrapperConfig<B>,
 ): WrappedFetch;
 ```
 
@@ -170,7 +170,7 @@ export default {
 ```typescript
 async function flushTraceBatch<B extends OpContextBinding>(
   tracer: ArrayQueueTracer<B>,
-  enqueue: (rows: readonly TraceRow[]) => Promise<void>
+  enqueue: (rows: readonly TraceRow[]) => Promise<void>,
 ): Promise<void> {
   const buffers = tracer.drain();
   for (const buffer of buffers) {

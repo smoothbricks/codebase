@@ -69,8 +69,7 @@ interface DaemonRequest {
 
 /** A served answer, or the reason the daemon did not answer on this connection. */
 type Answer =
-  | { readonly answered: true; readonly message: unknown }
-  | { readonly answered: false; readonly reason: string };
+  { readonly answered: true; readonly message: unknown } | { readonly answered: false; readonly reason: string };
 
 interface RawClient {
   request(message: DaemonRequest, what: string): Promise<Answer>;
@@ -1494,10 +1493,9 @@ it('reloads only the local plugins whose loaded files changed, in the same daemo
           const event = await client.next('the file watcher reporting the changed local helpers');
           expect(
             event.kind,
-            'a changed local plugin stopped the daemon: ' +
-              JSON.stringify(client.seen) +
-              ' daemon log tail: ' +
-              (event.kind === 'changed' ? '' : await daemonLog()),
+            `a changed local plugin stopped the daemon: ${JSON.stringify(client.seen)} daemon log tail: ${
+              event.kind === 'changed' ? '' : await daemonLog()
+            }`,
           ).toBe('changed');
           for (const path of event.details) seen.add(path);
         }
@@ -1523,10 +1521,9 @@ it('reloads only the local plugins whose loaded files changed, in the same daemo
           const event = await watcher.next(what);
           expect(
             event.kind,
-            'a changed local plugin stopped the daemon: ' +
-              JSON.stringify(watcher.seen) +
-              ' daemon log tail: ' +
-              (event.kind === 'changed' ? '' : await daemonLog()),
+            `a changed local plugin stopped the daemon: ${JSON.stringify(watcher.seen)} daemon log tail: ${
+              event.kind === 'changed' ? '' : await daemonLog()
+            }`,
           ).toBe('changed');
           if (event.details.includes('tooling/source-change-marker.txt')) return;
         }
@@ -1583,14 +1580,16 @@ it('holds local plugins in a Node daemon whose isolation is off, and restarts it
       await writeFile(join(workspace, '.gitignore'), 'tooling/ignored/\n');
       await writeFile(
         join(tooling, 'cjs-plugin.cjs'),
-        cjsLocalPlugin('local-cjs-plugin', './cjs-helper.cjs', 'cjs-evals.log') +
-          "require('node:fs').writeFileSync(require('node:path').join(__dirname, 'cjs-loader.pid'), String(process.pid));\n",
+        `${cjsLocalPlugin(
+          'local-cjs-plugin',
+          './cjs-helper.cjs',
+          'cjs-evals.log',
+        )}require('node:fs').writeFileSync(require('node:path').join(__dirname, 'cjs-loader.pid'), String(process.pid));\n`,
       );
       await writeFile(
         join(tooling, 'esm-plugin.mjs'),
-        ESM_LOCAL_PLUGIN +
-          "import { writeFileSync } from 'node:fs';\n" +
-          "writeFileSync(join(dirname(fileURLToPath(import.meta.url)), 'esm-loader.pid'), String(process.pid));\n",
+        `${ESM_LOCAL_PLUGIN}import { writeFileSync } from 'node:fs';\n` +
+          `writeFileSync(join(dirname(fileURLToPath(import.meta.url)), 'esm-loader.pid'), String(process.pid));\n`,
       );
       await writeFile(join(tooling, 'bridge.mjs'), ESM_BRIDGE);
       await writeFile(join(tooling, 'cjs-helper.cjs'), cjsLocalHelper('cjs-one'));

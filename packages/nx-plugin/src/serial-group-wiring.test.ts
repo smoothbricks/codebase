@@ -10,8 +10,8 @@ import { REPOSITORY, runInRepositoryNx } from './__tests__/repository-nx.js';
 import { indexedCargoSources } from './cargo-closure-input.js';
 import { readCargoResolve } from './cargo-source-hash.js';
 import {
-  type CargoWorkspacePackage,
   cargoPackageTestInputs,
+  type CargoWorkspacePackage,
   listCargoWorkspacePackages,
   NEXTEST_REPO_CONFIG_PATH,
   packageNameFromCargoTestTarget,

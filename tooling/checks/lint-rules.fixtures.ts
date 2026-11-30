@@ -34,6 +34,13 @@ const parseLintReport = typia.json.createAssertParse<readonly LintFileResult[]>(
 const CHECKED_RULES: ReadonlySet<string> = new Set([
   '@typescript-eslint/no-unsafe-type-assertion',
   '@typescript-eslint/consistent-type-assertions',
+  '@typescript-eslint/no-explicit-any',
+  '@typescript-eslint/no-non-null-assertion',
+  'prefer-template',
+  'no-param-reassign',
+  'no-else-return',
+  'one-var',
+  'no-restricted-globals',
 ]);
 
 function requireLintBun(): string {
@@ -157,6 +164,49 @@ const ruleFixtures = [
     bad: 'export const o = { a: 1 } as { a: number };\n',
     expected: ['1 @typescript-eslint/consistent-type-assertions'],
     clean: 'export const o: { a: number } = { a: 1 };\n',
+  },
+  {
+    name: 'no-explicit-any',
+    bad: 'export const value: any = 1;\n',
+    expected: ['1 @typescript-eslint/no-explicit-any'],
+    clean: 'export const value: unknown = 1;\n',
+  },
+  {
+    name: 'no-non-null-assertion',
+    bad: 'export function first(xs: string[]): string { return xs[0]!; }\n',
+    expected: ['1 @typescript-eslint/no-non-null-assertion'],
+    clean: 'export function first(xs: string[]): string { return xs[0] ?? ""; }\n',
+  },
+  {
+    name: 'prefer-template',
+    bad: 'export function greet(name: string): string { return "hi " + name; }\n',
+    expected: ['1 prefer-template'],
+    // eslint-disable-next-line no-template-curly-in-string -- fixture asserts literal template source text
+    clean: 'export function greet(name: string): string { return `hi ${name}`; }\n',
+  },
+  {
+    name: 'no-param-reassign',
+    bad: 'export function inc(x: number): number { x = x + 1; return x; }\n',
+    expected: ['1 no-param-reassign'],
+    clean: 'export function inc(x: number): number { const next = x + 1; return next; }\n',
+  },
+  {
+    name: 'no-else-return',
+    bad: 'export function sign(x: number): number { if (x > 0) { return 1; } else { return -1; } }\n',
+    expected: ['1 no-else-return'],
+    clean: 'export function sign(x: number): number { if (x > 0) { return 1; } return -1; }\n',
+  },
+  {
+    name: 'one-var',
+    bad: 'export function pair(): number { const a = 1, b = 2; return a + b; }\n',
+    expected: ['1 one-var'],
+    clean: 'export function pair(): number { const a = 1; const b = 2; return a + b; }\n',
+  },
+  {
+    name: 'no-restricted-globals (Number namespace)',
+    bad: 'export function check(x: number): boolean { return isNaN(x); }\n',
+    expected: ['1 no-restricted-globals'],
+    clean: 'export function check(x: number): boolean { return Number.isNaN(x); }\n',
   },
 ] as const;
 

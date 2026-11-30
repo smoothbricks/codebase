@@ -13,7 +13,6 @@
       "import": "./loader.js",
       "default": "./loader.js"
     },
-
     "./version-actions": {
       "types": "./dist/version-actions.d.cts",
       "require": "./dist/version-actions.cjs",
@@ -831,7 +830,6 @@
     "jsonc-parser": "^3.3.1",
     "minimatch": "10.2.5",
     "nx": "latest",
-    "prettier": "^3.9.8",
     "smol-toml": "^1.6.1",
     "tslib": "^2.8.1",
     "typescript": "^6.0.3",

@@ -4,8 +4,8 @@ import type { ReleasePackageInfo } from '../core.js';
 import {
   createOrUpdateGithubRelease,
   DEPENDENCY_ONLY_RELEASE_NOTES,
-  type GithubReleaseWriteShell,
   githubReleaseLookupStatus,
+  type GithubReleaseWriteShell,
   nxProjectChangelogArgs,
   projectChangelogContents,
 } from '../github-release.js';

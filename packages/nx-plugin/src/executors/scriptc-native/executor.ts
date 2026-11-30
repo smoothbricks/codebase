@@ -5,10 +5,8 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { copyFile, mkdir, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative } from 'node:path';
-
 import ts from 'typescript';
 import typia from 'typia';
-
 import { isRecord } from '../../type-guards.js';
 import { ffiPathProblem } from './ffi-paths.js';
 import type { ScriptcNativeFfi, ScriptcNativeOptions } from './schema.js';
@@ -121,15 +119,9 @@ export async function runScriptcNative(
     const untransformed = untransformedTypiaCalls(staging);
     for (const call of untransformed) {
       console.error(
-        'scriptc-native: ' +
-          relative(context.root, call.file) +
-          ':' +
-          call.line +
-          ':' +
-          call.column +
-          ': untransformed ' +
-          call.text +
-          ': ttsc emitted this typia call as written, which it does when the emitting package does not list typia itself',
+        `scriptc-native: ${relative(context.root, call.file)}:${call.line}:${call.column}: untransformed ${
+          call.text
+        }: ttsc emitted this typia call as written, which it does when the emitting package does not list typia itself`,
       );
     }
     if (untransformed.length > 0) return { success: false };

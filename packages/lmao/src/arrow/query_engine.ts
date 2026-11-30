@@ -73,8 +73,7 @@ export interface QueryError {
 }
 
 export type QueryResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: QueryError };
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: QueryError };
 
 function qOk<T>(value: T): QueryResult<T> {
   return { ok: true, value };

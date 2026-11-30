@@ -666,9 +666,11 @@ describe('pre-expiry hang diagnostics', () => {
   });
 
   it('bounds stack samples to the runner and four live leaf processes, and names the leaves it left out', async () => {
-    const workers = [601, 602, 603, 604, 605, 606].map(
-      (pid): FakeProcess => ({ pid, ppid: ROOT, command: `worker ${pid}` }),
-    );
+    const workers = [601, 602, 603, 604, 605, 606].map((pid): FakeProcess => ({
+      pid,
+      ppid: ROOT,
+      command: `worker ${pid}`,
+    }));
     const zombie: FakeProcess = { pid: 607, ppid: ROOT, state: { state: 'zombie' }, command: '(worker)' };
     const { host, samples } = scriptedHost([[root, ...workers, zombie]], [exited('', 1)]);
     const capture = await captureHangDiagnostics(request(), host);

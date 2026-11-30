@@ -1175,7 +1175,7 @@ const opMetadata = createOpMetadata(
   packageName, // intern(package_name) → UTF-8 bytes cached (e.g., '@mycompany/user-service')
   packageFile, // intern(package_file) → UTF-8 bytes cached (e.g., 'src/services/user.ts')
   gitSha, // intern(git_sha) → UTF-8 bytes cached
-  line // line of the defineOp call
+  line, // line of the defineOp call
 );
 
 // At span creation (per-span, but span names are finite)
@@ -1187,7 +1187,7 @@ const buffer = createChildSpanBuffer(
   opMetadata, // Op's OpMetadata for rows 1+
   capacityTier,
   schema,
-  SpanBufferClass
+  SpanBufferClass,
 );
 buffer._appenders.writeSpanStart(buffer, 'processOrder'); // intern(spanName) → UTF-8 bytes cached
 buffer.line(0, lineNumber); // Direct TypedArray write, NOT stored as property

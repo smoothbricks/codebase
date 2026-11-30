@@ -236,9 +236,9 @@ the existing clock seam when asserting timestamp differences. Billing delivery t
 rows, not just an acknowledged batch; typed fact-filter tests require their fixture's spans, logs and tags.
 
 ```ts
-import { describe, it, expect } from 'bun:test';
+import { describe, expect, it } from 'bun:test';
+import { findSpan, querySpan } from '@smoothbricks/lmao/testing';
 import { useTestSpan } from '@smoothbricks/lmao/testing/bun';
-import { querySpan, findSpan } from '@smoothbricks/lmao/testing';
 
 describe('order processing', () => {
   it('validates and saves', async () => {

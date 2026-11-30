@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync } from 'node:fs';
-
 import { junitCaseTimes } from '../executors/bounded-exec/verdict.js';
 import { measuredTimings, NEXTEST_TIMED_MIN_MS, NEXTEST_TIMINGS_PATH, readNextestTimings } from '../nextest-timings.js';
 

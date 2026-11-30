@@ -40,8 +40,8 @@ import {
 import {
   CARGO_CLOSURE_INPUT,
   CARGO_LOCK_NODE_PREFIX,
-  type CargoClosureSource,
   cargoClosureInputs,
+  type CargoClosureSource,
   cargoLockNode,
   cargoLockNodeName,
   indexedCargoSources,
@@ -53,8 +53,8 @@ import { CARGO_PRODUCER_METADATA, postTasksExecution as postCargoRetention } fro
 import { readCargoTestGeneratedInputs } from './cargo-test-generated-inputs.js';
 import { CARGO_TOOLCHAIN_NAMED_INPUT, cargoRuntimeInput, cargoToolchainInputs } from './cargo-toolchain-policy.js';
 import {
-  type AttributedCargoWorkspacePackage,
   attributeCargoWorkspacePackages,
+  type AttributedCargoWorkspacePackage,
   CARGO_TEST_TARGET,
   type CargoCrossTestTarget,
   type CargoInputsCache,
@@ -62,8 +62,8 @@ import {
   cargoProducerOutputInputs,
   cargoTestGroupTargetName,
   createCargoInputsCache,
-  EXTERNAL_RUST_CRATES_INPUT,
   exceptionalTestFilter,
+  EXTERNAL_RUST_CRATES_INPUT,
   listCargoCrossTestTargets,
   listCargoWorkspacePackages,
   NEXTEST_REPO_CONFIG_PATH,
@@ -93,6 +93,7 @@ import {
   ALL_VERDICTS_EXECUTOR,
   type AllVerdictsOptions,
   ESLINT_SOURCES_TOKEN,
+  TIDY_SOURCES_TOKEN,
 } from './executors/all-verdicts/schema.js';
 import { runsAsCargoLeaf } from './executors/bounded-exec/mbx-pool.js';
 import { closeRunReservations, serveRunReservations } from './executors/bounded-exec/mbx-reservations.js';
@@ -109,9 +110,9 @@ import {
   renderCargoTestPiece,
 } from './nextest-timings.js';
 import {
-  type ProducerReceiptsOptions,
   postTasksExecution as postProducerReceipts,
   preTasksExecution as preProducerReceipts,
+  type ProducerReceiptsOptions,
 } from './producer-receipts.js';
 import { runtimeInput, shellWord } from './runtime-input.js';
 import { inferredTaskKind, refuseBuildTestDependencies } from './task-graph-policy.js';
@@ -123,10 +124,11 @@ import {
   timingsSuiteInputs,
 } from './test-timings.js';
 import { assertUpstreamBasePrecondition } from './test-walk-policy.js';
+import { GIT_FORMAT_STAGED_FILE, readTidyHookPatterns } from './tidy-sources.js';
 import {
-  type NativeTools,
   nativeToolCommand,
   nativeToolDependsOn,
+  type NativeTools,
   pluginBuildDependsOn,
   resolveNativeTools,
 } from './tool-bins.js';
@@ -194,6 +196,16 @@ const LINT_BUN_ENV = 'SMOO_LINT_BUN';
 const LINT_BUN_INPUT = { env: LINT_BUN_ENV };
 function lintBunCommand(args: string): string {
   return `"\${${LINT_BUN_ENV}:?is unset, enter the devenv shell (devenv.smoo.nix fetches the lint Bun)}" ${args}`;
+}
+
+/**
+ * The pinned tidy binary devenv.smoo.nix fetches for formatting verification in inferred `lint`, keyed by store path.
+ * Refuses an unset variable so a missing shell never silently falls back to macOS's HTML `/usr/bin/tidy`.
+ */
+const TIDY_ENV = 'SMOO_TIDY';
+const TIDY_INPUT = { env: TIDY_ENV };
+function tidyCommand(args: string): string {
+  return `"\${${TIDY_ENV}:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}" ${args}`;
 }
 
 /** How one project's typecheck targets run: their command, the compiler input they hash, and what they wait for. */
@@ -498,7 +510,7 @@ const VERSIONLESS_DEFAULT_INPUT = 'versionlessDefault';
 /** `json` inputs with `excludeFields` are Nx 23.2; an older hasher rejects the entry outright. */
 const JSON_INPUT_MINIMUM_NX = [23, 2] as const;
 
-const BIOME_CONFIG_FILES = ['biome.json', 'biome.jsonc'];
+const TIDY_CONFIG_FILES = ['tidy.json', 'tidy.jsonc', 'tidy.toml'];
 const ESLINT_CONFIG_FILES = [
   'eslint.config.js',
   'eslint.config.mjs',
@@ -691,15 +703,25 @@ function projectLintCommands(
   tsconfigInputs: string[];
   eslintFileSet: EslintFileSet | null;
   typed: TypedEslintConfig | null;
+  runsTidy: boolean;
+  usesTidyToken: boolean;
 } {
   const commands: string[] = [];
   const inputs: string[] = [];
   let tsconfigInputs: string[] = [];
   let eslintFileSet: EslintFileSet | null = null;
   let typed: TypedEslintConfig | null = null;
+  let runsTidy = false;
+  let usesTidyToken = false;
   const quote = (path: string) => `'${path.replaceAll("'", "'\"'\"'")}'`;
-  if (BIOME_CONFIG_FILES.some((name) => existsSync(join(workspaceRoot, name)))) {
-    commands.push(`biome check --files-ignore-unknown=true ${quote(projectRoot)}`);
+  if (TIDY_CONFIG_FILES.some((name) => existsSync(join(workspaceRoot, name)))) {
+    runsTidy = true;
+    if (readTidyHookPatterns(workspaceRoot) !== null) {
+      usesTidyToken = true;
+      commands.push(tidyCommand(`check --skip-unknown ${TIDY_SOURCES_TOKEN}`));
+    } else {
+      commands.push(tidyCommand(`check --skip-unknown ${quote(projectRoot)}`));
+    }
   }
   if (eslint !== null) {
     const sources = eslintSources(workspaceRoot, projectRoot, eslint.sources);
@@ -710,9 +732,10 @@ function projectLintCommands(
     if (sources.files.length > 0) {
       // The pinned lint Bun (`SMOO_LINT_BUN`, devenv.smoo.nix) reads the workspace's eslint.config.* itself, the
       // nearest above each file, and builds its own types. `--no-script`: a root `lint` script would run instead of
-      // the linter. `-f stylish` is ESLint's own report, which is what the readers of this output parse.
+      // the linter. `--no-warn-ignored`: sources can include files `eslint.config.*` ignores. `-f stylish` is ESLint's
+      // own report, which is what the readers of this output parse.
       eslintFileSet = {
-        command: lintBunCommand(`lint --no-script --type-aware -f stylish ${ESLINT_SOURCES_TOKEN}`),
+        command: lintBunCommand(`lint --no-script --type-aware --no-warn-ignored -f stylish ${ESLINT_SOURCES_TOKEN}`),
         files: sources.files,
       };
       commands.push(eslintFileSet.command);
@@ -724,7 +747,7 @@ function projectLintCommands(
       }
     }
   }
-  return { commands, inputs, tsconfigInputs, eslintFileSet, typed };
+  return { commands, inputs, tsconfigInputs, eslintFileSet, typed, runsTidy, usesTidyToken };
 }
 
 type NapiArchitecture = 'arm64' | 'x64';
@@ -2619,15 +2642,14 @@ async function createProjectTargets(
     tsconfigInputs: lintTsconfig,
     eslintFileSet,
     typed: typedLint,
+    runsTidy,
+    usesTidyToken,
   } = projectLintCommands(projectRoot, workspaceRoot, eslint);
-  // Biome and the typed ESLint pass run from the root's node_modules/.bin, and each linter loads the packages its
+  // The typed ESLint pass runs from the root's node_modules/.bin, and each linter loads the packages its
   // configs name; the jiti that reads a TypeScript config's loads is ESLint's.
   const runsEslint = eslintFileSet !== null;
   const lintScopes = [
-    ...bunLoadInput(rootManifests, [
-      ...(runsEslint ? ['eslint'] : []),
-      ...(lintCommands.some((command) => command.startsWith('biome ')) ? ['@biomejs/biome'] : []),
-    ]).externalDependencies,
+    ...bunLoadInput(rootManifests, [...(runsEslint ? ['eslint'] : [])]).externalDependencies,
     ...(runsEslint ? (eslint?.configScopes ?? []) : []),
     ...(typedLint?.scopes ?? []),
   ];
@@ -2645,10 +2667,11 @@ async function createProjectTargets(
         dependencyProduction,
         ...checkInputs,
         ...lintProgramInputs,
-        ...[...BIOME_CONFIG_FILES, ...ESLINT_CONFIG_FILES].flatMap((name) => [
+        ...[...TIDY_CONFIG_FILES, ...ESLINT_CONFIG_FILES].flatMap((name) => [
           `{workspaceRoot}/${name}`,
           `{projectRoot}/${name}`,
         ]),
+        ...(runsTidy ? [`{workspaceRoot}/${GIT_FORMAT_STAGED_FILE}`, TIDY_INPUT] : []),
         ...(eslint?.configImports ?? []).map((path) => `{workspaceRoot}/${path}`),
         // Every path a typed config of this project can have, whether or not a file is there: one added or removed
         // re-keys the lint, and a sibling project's keys nothing here. Then what the selected one loads.
@@ -2670,6 +2693,7 @@ async function createProjectTargets(
               commands: lintCommands,
               cwd: '.',
               ...(eslintFileSet === null ? {} : { eslintProjectRoot: projectRoot }),
+              ...(usesTidyToken ? { tidyProjectRoot: projectRoot } : {}),
             } satisfies AllVerdictsOptions,
           }
         : {}),

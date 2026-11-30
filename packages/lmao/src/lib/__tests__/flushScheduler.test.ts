@@ -11,7 +11,6 @@ import {
   FlushSchedulerTestUtils,
 } from '../flushScheduler.js';
 import { createSpanBuffer } from '../spanBuffer.js';
-
 import type { AnySpanBuffer } from '../types.js';
 import { createTestOpMetadata, createTestSchema, createTestTraceRoot } from './test-helpers.js';
 

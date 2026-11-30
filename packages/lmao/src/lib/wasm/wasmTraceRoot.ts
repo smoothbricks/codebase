@@ -21,8 +21,8 @@ import {
   type SpanStartPrimitive,
   type TimestampAppendPrimitive,
   type TimestampNowPrimitive,
-  type TraceRootFactory,
   type TracerLifecycleHooks,
+  type TraceRootFactory,
 } from '../traceRoot.js';
 import { TraceTopology } from '../traceTopology.js';
 import type { AnySpanBuffer } from '../types.js';

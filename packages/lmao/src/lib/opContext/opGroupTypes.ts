@@ -174,8 +174,10 @@ export type MappedOpGroup<Ctx extends OpContext, Columns, Ops extends object = N
  * Internal OpGroup interface with all properties exposed.
  * Used by library implementation code that needs access to schema/flags.
  */
-export interface OpGroupInternal<Ctx extends OpContext, Ops extends object = NoOpMembers>
-  extends OpGroupMethods<Ctx, Ops> {
+export interface OpGroupInternal<Ctx extends OpContext, Ops extends object = NoOpMembers> extends OpGroupMethods<
+  Ctx,
+  Ops
+> {
   /** The log schema for this group's ops (internal) */
   readonly _logSchema: Ctx['logSchema'];
 
@@ -190,8 +192,11 @@ export interface OpGroupInternal<Ctx extends OpContext, Ops extends object = NoO
  * Internal MappedOpGroup interface with all properties exposed.
  * Used by library implementation code that needs access to mapping details.
  */
-export interface MappedOpGroupInternal<Ctx extends OpContext, Columns, Ops extends object = NoOpMembers>
-  extends MappedOpGroupMethods<Ctx, Columns, Ops> {
+export interface MappedOpGroupInternal<
+  Ctx extends OpContext,
+  Columns,
+  Ops extends object = NoOpMembers,
+> extends MappedOpGroupMethods<Ctx, Columns, Ops> {
   /** The log schema for this group's ops (internal) */
   readonly _logSchema: Ctx['logSchema'];
 

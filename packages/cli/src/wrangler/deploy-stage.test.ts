@@ -34,8 +34,8 @@ import {
   LIVE_VERSION_CACHE_TTL_MS,
   readCachedLiveVersion,
 } from './live-version.js';
-import type { LiveKvNamespace } from './stage.js';
 import { STAGE_RECORDS_BUCKET, type StageRecord, stageRecordKey } from './stage-records.js';
+import type { LiveKvNamespace } from './stage.js';
 
 const HASH = '16577780061662788004';
 const FIXTURE = `[env.staging]

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import fc from 'fast-check';
-import { type LoadFingerprint, type LoadRequestId, loadFingerprint, loadRequestId } from '../identifiers.js';
+import { type LoadFingerprint, loadFingerprint, type LoadRequestId, loadRequestId } from '../identifiers.js';
 import {
   admitLoadRequest,
   initialLoadState,

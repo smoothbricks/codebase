@@ -22,8 +22,7 @@ export interface WasmLoadError {
 }
 
 export type WasmLoadResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: WasmLoadError };
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: WasmLoadError };
 
 const REQUIRED_SCALAR_EXPORTS: readonly (keyof WasmScalarKernelExports)[] = [
   'align8Kernel',

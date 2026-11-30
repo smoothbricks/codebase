@@ -1,4 +1,4 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are asserted literally. */
+/* eslint-disable no-template-curly-in-string -- GitHub Actions expressions are asserted literally. */
 import { describe, expect, it } from 'bun:test';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,11 +12,11 @@ import {
   anyProjectHasTagForTest,
   applyManagedFilesForContext,
   crossTestArchivesForTest,
-  DEVENV_MODULE_IMPORT,
   deployTargetInfoFromProjects,
+  DEVENV_MODULE_IMPORT,
   hasExactTargetForTest,
-  type ManagedFileContext,
   macosPlatformArchitecturesForTest,
+  type ManagedFileContext,
   managedFileTargetsForContext,
   managedFileTargetsForTest,
   platformTargetGlobsForTest,

@@ -16,7 +16,7 @@ import { assertCollectedOutputsApplied } from '../github-ci/outputs.js';
 import { assertNoConflictMarkers } from '../lib/conflict-markers.js';
 import { withDevenvEnv } from '../lib/devenv.js';
 import { parsePackageJsonText } from '../lib/json.js';
-import { describeRemoteHttpTimeout, RemoteHttpTimeoutError, remoteChild, remoteRequest } from '../lib/remote-http.js';
+import { describeRemoteHttpTimeout, remoteChild, RemoteHttpTimeoutError, remoteRequest } from '../lib/remote-http.js';
 import { decode, run, runInteractiveCapturingStderr, runInteractiveStatus, runResult } from '../lib/run.js';
 import {
   getWorkspacePackages,
@@ -66,16 +66,14 @@ import {
 import { ciApiContext } from '../github-ci/api.js';
 import { readProjectTargets } from '../nx/index.js';
 import {
-  type BootstrapNpmPackagesOptions,
   bootstrapNpmPackages,
+  type BootstrapNpmPackagesOptions,
   NPM_BOOTSTRAP_DIST_TAG,
   NPM_BOOTSTRAP_VERSION,
 } from './bootstrap-npm-packages.js';
 import { gitRefExists, hasAnyReleaseTag, releaseCandidateShell } from './candidate-shell.js';
-import { parseReleaseProjectSelection, type ReleaseProjectSelection, releaseCandidatePackages } from './candidates.js';
+import { parseReleaseProjectSelection, releaseCandidatePackages, type ReleaseProjectSelection } from './candidates.js';
 import {
-  type ReleaseTagRecord as CoreReleaseTagRecord,
-  type ReleaseTarget as CoreReleaseTarget,
   classifyReleaseBranchPush,
   collectOwnedReleaseTagRecords,
   divergedReleaseBranchMessage,
@@ -84,11 +82,13 @@ import {
   RELEASE_BUMPS,
   RELEASE_COMMIT_SUBJECT,
   type ReleaseBump,
-  type ReleasePackageInfo,
   releaseCommitProjects,
   releasedByCommit,
+  type ReleasePackageInfo,
   releaseTag,
   releaseTagAliases,
+  type ReleaseTagRecord as CoreReleaseTagRecord,
+  type ReleaseTarget as CoreReleaseTarget,
 } from './core.js';
 import { dispatchRelease, publishRunFromDispatchOutput, type ReleaseDispatchShell } from './dispatch.js';
 import {
@@ -129,8 +129,8 @@ import {
   assertPrivatePackage,
   npmPackageExists as npmPackageExistsOnRegistry,
   npmPublishedVersionExists as npmPublishedVersionExistsOnRegistry,
-  type PrivateNpmRegistry,
   privateNpmPublishArgs,
+  type PrivateNpmRegistry,
   privateNpmTokenEnvForMode,
   publishPrivateWithDiagnostics,
   type Result,
@@ -138,7 +138,7 @@ import {
   selectRegistryForPackage,
   withPrivateNpmUserconfig,
 } from './private-npm.js';
-import { type RetagUnpublishedTagUpdate, retagUnpublished } from './retag-unpublished.js';
+import { retagUnpublished, type RetagUnpublishedTagUpdate } from './retag-unpublished.js';
 import {
   type CiForgeContext,
   forgejoAuthHeaders,
@@ -146,9 +146,9 @@ import {
   resolveSourceReleaseEndpoint,
   resolveSourceRepository,
   type SourceReleaseEndpoint,
-  type SourceRepository,
   sourceReleaseTokenEnvNames,
   sourceReleaseUrl,
+  type SourceRepository,
 } from './source-release.js';
 
 export interface ReleaseVersionOptions {

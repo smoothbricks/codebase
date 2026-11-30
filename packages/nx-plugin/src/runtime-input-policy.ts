@@ -74,9 +74,7 @@ const SHELLS: ReadonlySet<string> = new Set(['sh', 'bash']);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 type Token =
-  | { readonly kind: 'word'; readonly text: string }
-  | { readonly kind: 'separator' }
-  | { readonly kind: 'redirect' };
+  { readonly kind: 'word'; readonly text: string } | { readonly kind: 'separator' } | { readonly kind: 'redirect' };
 
 /** The index of the character that closes the quote opened before `from`, or the end of `text` when none does. */
 function closingQuote(text: string, from: number, quote: string): number {

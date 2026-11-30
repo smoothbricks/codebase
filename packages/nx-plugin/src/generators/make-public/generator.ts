@@ -8,7 +8,6 @@ import {
   type Tree,
   updateJson,
 } from 'nx/src/devkit-exports.js';
-
 import type { MakePublicGeneratorSchema } from './schema.js';
 
 export default async function generator(tree: Tree, schema: MakePublicGeneratorSchema): Promise<void> {

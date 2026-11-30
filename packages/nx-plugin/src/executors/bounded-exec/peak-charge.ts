@@ -3,8 +3,7 @@ import { readRecord, VERDICT_FILE } from './verdict.js';
 
 /** What the task's last record charges its next run: the peak and the parallelism it was measured under. */
 export type LastPeak =
-  | { ok: true; peakBytes: number | null; parallelism: number | null }
-  | { ok: false; error: string };
+  { ok: true; peakBytes: number | null; parallelism: number | null } | { ok: false; error: string };
 
 /**
  * The peak the task's last record in `directory` names: its charge in its run's pool. Null when the task has no record

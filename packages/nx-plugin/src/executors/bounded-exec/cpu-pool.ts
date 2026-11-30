@@ -8,7 +8,7 @@ import typia from 'typia';
 import { ownedSocketDirectory } from '../../testing.js';
 import type { CaseCore } from './case-gate.js';
 import { holdLease, type Unleased } from './gateway-lease.js';
-import { type LiveUsageReading, type RunMemory, readLiveUsage } from './host-memory.js';
+import { type LiveUsageReading, readLiveUsage, type RunMemory } from './host-memory.js';
 import { type CpuLeaseProgress, type CpuLeaseQueued, CpuLeaseWait, HEARTBEAT_MS } from './lease-wait.js';
 import { admit, IdleBesideStarved, place } from './pool-admission.js';
 import { type InheritedCpuPool, poolEnvironment } from './pool-environment.js';

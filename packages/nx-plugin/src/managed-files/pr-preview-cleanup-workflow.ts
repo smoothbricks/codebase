@@ -1,4 +1,4 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are emitted literally. */
+/* eslint-disable no-template-curly-in-string -- GitHub Actions expressions are emitted literally. */
 
 import type {
   PackageCargoCredentialsConfig,
@@ -7,10 +7,10 @@ import type {
   PackageSourceCheckoutConfig,
 } from '../workspace-manifest.js';
 import {
-  CI_CONCURRENCY_GROUP,
-  CiWorkflowStepKind,
   cargoCredentialJobEnvLines,
   cargoCredentialStepLines,
+  CI_CONCURRENCY_GROUP,
+  CiWorkflowStepKind,
   cloudflareCredentialEnvLines,
   environmentLine,
   githubActionPins,

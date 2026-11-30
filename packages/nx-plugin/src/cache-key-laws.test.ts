@@ -280,13 +280,11 @@ function judge(graph: ProjectGraph, runner: Runner, named: NamedInputs, reads: r
       id === runner.id
         ? list(
             selectors.flatMap(({ glob, transitive }) =>
-              matching(glob, names).map(
-                (producer): model.Sel => ({
-                  $: 'Sel',
-                  glob: { $: 'GOf', p: producer },
-                  tr: transitive,
-                }),
-              ),
+              matching(glob, names).map((producer): model.Sel => ({
+                $: 'Sel',
+                glob: { $: 'GOf', p: producer },
+                tr: transitive,
+              })),
             ),
           )
         : model.NIL,

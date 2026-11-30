@@ -16,13 +16,6 @@ import { isAbsolute, join, relative } from 'node:path';
 import type { Task } from 'nx/src/config/task-graph';
 import type { expandOutputs, HashInputs } from 'nx/src/native';
 import { CARGO_TOOLCHAIN_PIN_INPUTS, cargoRuntimeInput, cargoToolchainPathsInput } from './cargo-toolchain-policy.js';
-import type {
-  EnsureBuiltOutputReceipt,
-  EnsureBuiltProbeFailure,
-  EnsureBuiltProducerFileInput,
-  EnsureBuiltProducerReceipt,
-  EnsureBuiltReceipt,
-} from './ensure-built.js';
 import {
   type CensusRead,
   censusStart,
@@ -32,10 +25,16 @@ import {
   recordedStamp,
   type StampFields,
 } from './ensure-built-witness.js';
+import type {
+  EnsureBuiltOutputReceipt,
+  EnsureBuiltProbeFailure,
+  EnsureBuiltProducerFileInput,
+  EnsureBuiltProducerReceipt,
+  EnsureBuiltReceipt,
+} from './ensure-built.js';
 
 export type ReceiptEvidence<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly detail: string };
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly detail: string };
 export interface ProviderInputProof {
   readonly kind: 'exact-file-inputs' | 'conservative-provider-source';
   readonly files: readonly string[];

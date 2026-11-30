@@ -4,9 +4,9 @@ import {
   StateInterestBatch,
   type StateInterestChange,
   type StateInterestKey,
+  stateInterestKey,
   StateInterestMap,
   StateInterestRegistry,
-  stateInterestKey,
 } from '../interest.js';
 import { ManualStateBus } from '../manual.js';
 import { initialTestState } from './test-state.js';
@@ -152,7 +152,7 @@ it('publishes aggregate counts for a reserved property as an own data field', ()
   const observed: number[] = [];
   bus.subscribe('statebus', 'substateInterest', (event) => {
     expect(Object.hasOwn(event.payload.subscribers, '__proto__')).toBe(true);
-    // biome-ignore lint/suspicious/noProto: Deliberately test a legal own data field, not the prototype accessor.
+    // eslint-disable-next-line no-proto -- Deliberately test a legal own data field, not the prototype accessor.
     observed.push(event.payload.subscribers.__proto__ ?? -1);
     expect(Object.getPrototypeOf(event.payload.subscribers)).toBe(Object.prototype);
   });

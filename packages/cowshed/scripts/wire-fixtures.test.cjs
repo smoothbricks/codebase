@@ -12,24 +12,19 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
 const script = path.join(__dirname, 'wire-fixtures.sh');
-// The workspace's biome, the one the generator target formats with.
-const modules = path.resolve(__dirname, '../../../node_modules/.bin');
+const tidy = process.env.SMOO_TIDY || 'tidy';
 
-// serde_json's pretty printer puts each array element on its own line; biome joins short arrays.
+// serde_json's pretty printer puts each array element on its own line; tidy joins short arrays.
 function render(values) {
   return `${JSON.stringify({ corpus: values }, null, 2)}\n`;
 }
 
 function format(root, text) {
-  const result = spawnSync(
-    path.join(modules, 'biome'),
-    ['format', '--stdin-file-path=crates/cowshed-core/wire-fixtures.json'],
-    {
-      cwd: root,
-      input: text,
-      encoding: 'utf8',
-    },
-  );
+  const result = spawnSync(tidy, ['up', '--stdin=crates/cowshed-core/wire-fixtures.json'], {
+    cwd: root,
+    input: text,
+    encoding: 'utf8',
+  });
   assert.equal(result.status, 0, result.stderr);
   return result.stdout;
 }
@@ -59,7 +54,7 @@ test('a reader sees the old corpus or the new one, never a partial or unformatte
     const before = format(root, render([1, 2]));
     const rendered = render([3, 4]);
     const after = format(root, rendered);
-    assert.notEqual(rendered, after, 'the fixture render is one biome reformats');
+    assert.notEqual(rendered, after, 'the fixture render is one tidy reformats');
     const corpus = path.join(root, 'crates/cowshed-core/wire-fixtures.json');
     fs.writeFileSync(corpus, before);
     fs.writeFileSync(path.join(root, 'render.json'), rendered);
@@ -71,7 +66,7 @@ test('a reader sees the old corpus or the new one, never a partial or unformatte
       cwd: root,
       env: {
         ...process.env,
-        PATH: `${bin}:${modules}:${process.env.PATH}`,
+        PATH: `${bin}:${process.env.PATH}`,
         WITNESS_RENDER: path.join(root, 'render.json'),
       },
       stdio: ['ignore', 'ignore', 'pipe'],

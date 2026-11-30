@@ -43,8 +43,7 @@ import { type PackageLoad, specifierPackage } from './bun-lock-scope.js';
 type LoadKind = 'require' | 'import';
 /** One load a module performs: CommonJS `require` and ESM `import` resolve under different conditions. */
 type LoadSite =
-  | { readonly kind: LoadKind; readonly specifier: string }
-  | { readonly kind: 'computed'; readonly text: string };
+  { readonly kind: LoadKind; readonly specifier: string } | { readonly kind: 'computed'; readonly text: string };
 /** A load still to resolve, with the module that performs it. */
 interface PendingLoad {
   readonly importer: string;
@@ -90,7 +89,7 @@ export function eslintConfigClosure(
   const jiti = configs.some((config) => TYPESCRIPT_CONFIG.test(config)) ? workspaceJiti(workspaceRoot) : null;
   for (const config of configs) {
     const loader = TYPESCRIPT_CONFIG.test(config) ? jiti : null;
-    for (let layer = [config]; layer.length > 0; ) {
+    for (let layer = [config]; layer.length > 0;) {
       const pending = layer.flatMap((module) => moduleLoads(root, config, module, loader));
       const targets =
         loader === null

@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
-import { type HostCommands, RamTempVolume, ramTempPaths, testNamespace } from './ram-temp.js';
+import { type HostCommands, ramTempPaths, RamTempVolume, testNamespace } from './ram-temp.js';
 
 const noSubtrees = {
   rootArgv(): never {

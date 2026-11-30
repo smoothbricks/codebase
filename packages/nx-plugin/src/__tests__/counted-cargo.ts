@@ -12,7 +12,7 @@ import { useTestSpan } from '@smoothbricks/lmao/testing/bun';
 import { AggregateCreateNodesError } from 'nx/src/project-graph/error-types.js';
 import { CargoMetadataError } from '../cargo-source-hash.js';
 import { bindListener } from '../testing.js';
-import { BROKER_HOST, encodeOrder, type ProcessReport, parseReport, readLines } from './counted-cargo-process.js';
+import { BROKER_HOST, encodeOrder, parseReport, type ProcessReport, readLines } from './counted-cargo-process.js';
 
 /** What one fixture's `cargo metadata` children have done so far, in the order they did it. */
 export interface CargoMetadataRuns {

@@ -1,11 +1,11 @@
-import { describe, it, expect as typedExpect } from 'bun:test';
+import { describe, expect as typedExpect, it } from 'bun:test';
 
 /** Assertions compare runtime values: an amount's brand is a static fact the API tests check by compiling. */
 const expect = (value: unknown) => typedExpect(value);
 
 import { amount } from '../amount.js';
 import { cellCurrencyId, combineVariantSums, decodeCell, encodeCells, int64FromWords, int64ToWords } from '../cell.js';
-import { type Currency, type CurrencyRegistry, currencyByCode, defineCurrencies } from '../currencies.js';
+import { type Currency, currencyByCode, type CurrencyRegistry, defineCurrencies } from '../currencies.js';
 import type { MoneyViolation } from '../errors.js';
 import { err, ok } from '../result.js';
 import type { Amount } from '../types.js';

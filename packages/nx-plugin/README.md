@@ -87,28 +87,30 @@ ships one to document the Durable Object binding it implements, and that manifes
 published package that really is deployed declares `deploy` itself. Whether CI deploys any of them is a separate
 question, answered only by the deploy tags the CLI reads (`stage-deploy-target` and its three siblings).
 
-Lint commands are inferred per project. A workspace Biome configuration enables the project-wide Biome check; an ESLint
-flat configuration enables `bun lint` for existing JavaScript/TypeScript files under that project's `src` and the files
-its `tsconfig.test.json` declares, wherever they live. TypeScript resolves inherited `include`, `files` and `exclude`.
-Only files in Nx's workspace file index (.gitignore and .nxignore applied) count, so a gitignored generated module that
-a build left on disk is neither linted nor keyed, and the lint target is the same in every checkout of one tree.
-Rust-only source trees keep their Cargo validation and manifest checks without invoking a linter on nonexistent
-JavaScript inputs. Test-config diagnostics retain TypeScript's parsed-command-line types through bootstrap emit; invalid
-declarations fail with their diagnostic code and message, while an empty test program (TS18003) contributes no test
-files.
+Lint commands are inferred per project. A workspace `tidy` configuration (`tidy.json`, `tidy.jsonc` or `tidy.toml`)
+enables the project-wide `tidy check` (keyed by `{ "env": "SMOO_TIDY" }` and filtered through `.git-format-staged.yml`'s
+`tidy` patterns when present); an ESLint flat configuration enables `bun lint` for existing JavaScript/TypeScript files
+under that project's `src` and the files its `tsconfig.test.json` declares, wherever they live. TypeScript resolves
+inherited `include`, `files` and `exclude`. Only files in Nx's workspace file index (.gitignore and .nxignore applied)
+count, so a gitignored generated module that a build left on disk is neither linted nor keyed, and the lint target is
+the same in every checkout of one tree. Rust-only source trees keep their Cargo validation and manifest checks without
+invoking a linter on nonexistent JavaScript inputs. Test-config diagnostics retain TypeScript's parsed-command-line
+types through bootstrap emit; invalid declarations fail with their diagnostic code and message, while an empty test
+program (TS18003) contributes no test files.
 
-The command names no file. It is `"$SMOO_LINT_BUN" lint --no-script --type-aware -f stylish {eslintSources}`, and the
-target's `eslintProjectRoot` option names the project whose sources the placeholder stands for. `SMOO_LINT_BUN` names
-the managed Bun that `devenv.smoo.nix` pins for every repository (a Bun 1.4.6 canary, the first with `bun lint`). It is
-the shell's own `bun` unless a repository builds its runtime Bun itself, and then it stays the managed one, so a
-repository's runtime Bun never decides whether or how it lints; the command refuses an unset variable. A graph holds the
-files of the moment it was computed, and the daemon serves it past a deletion or an addition its watcher never reported:
-a list in the command made ESLint refuse a pattern no file matches, and left a new file unlinted, until the graph
-recomputed. The `all-verdicts` executor replaces the placeholder when the command runs, with the files the rules above
-select out of a fresh workspace file index: a new native context over the filesystem, never the table of the process or
-of the daemon, which learn of a write only when a watcher event reaches them. A project with none passes without
-starting a linter. Adding JavaScript/TypeScript sources or changing the declared test program changes what the next run
-lints, with no graph computation in between.
+The command names no file. It is
+`"$SMOO_LINT_BUN" lint --no-script --type-aware --no-warn-ignored -f stylish {eslintSources}`, and the target's
+`eslintProjectRoot` option names the project whose sources the placeholder stands for. `SMOO_LINT_BUN` names the managed
+Bun that `devenv.smoo.nix` pins for every repository (a Bun 1.4.6 canary, the first with `bun lint`). It is the shell's
+own `bun` unless a repository builds its runtime Bun itself, and then it stays the managed one, so a repository's
+runtime Bun never decides whether or how it lints; the command refuses an unset variable. A graph holds the files of the
+moment it was computed, and the daemon serves it past a deletion or an addition its watcher never reported: a list in
+the command made ESLint refuse a pattern no file matches, and left a new file unlinted, until the graph recomputed. The
+`all-verdicts` executor replaces the placeholder when the command runs, with the files the rules above select out of a
+fresh workspace file index: a new native context over the filesystem, never the table of the process or of the daemon,
+which learn of a write only when a watcher event reaches them. A project with none passes without starting a linter.
+Adding JavaScript/TypeScript sources or changing the declared test program changes what the next run lints, with no
+graph computation in between.
 
 `bun lint` reads the workspace's `eslint.config.*` itself, the nearest one above each file as ESLint's lookup does, and
 builds its own types for the type-aware rules. `--no-script` keeps a root `lint` script from running in its place, and
@@ -955,7 +957,7 @@ change re-keys the tasks that can load what changed and no other.
     through `SMOO_TYPECHECK_TSC`) and adds `typescript` (ttsc loads the project's compiler API), `ttsc` (run from the
     root's `node_modules/.bin`), `@typescript/native` (still keyed from the root manifest, though declared only as the
     npm alias for editors and TypeScript-7-API consumers), and each transform plugin its configs name. `lint` adds
-    `eslint` and `@biomejs/biome` when it runs them, and every package the ESLint configs load by name.
+    `eslint` when it runs it, and every package the ESLint configs load by name.
 
   An edit to a package only the root's tooling reaches, such as a dependency of an Nx generator, re-keys the root's
   targets and no member's.

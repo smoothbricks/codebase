@@ -266,8 +266,7 @@ export interface StructMap2RowRef {
 
 /** A checked read: ordinary absence is an ok value, malformed state is an error. */
 export type VmReadResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: ErrorCode };
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: ErrorCode };
 
 /**
  * One STRUCT_MAP or STRUCT_MAP2 arena-backed field (arrays, VO) read through the VM's checked

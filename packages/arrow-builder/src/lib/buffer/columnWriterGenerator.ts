@@ -436,10 +436,7 @@ function createCacheKey(schema: ColumnSchema, extension?: ColumnWriterExtension)
 export function getColumnWriterClass<T extends ColumnSchema>(
   schema: T,
   extension?: ColumnWriterExtension,
-): new (
-  buffer: AnyColumnBuffer,
-  ...args: unknown[]
-) => ColumnWriter<T>;
+): new (buffer: AnyColumnBuffer, ...args: unknown[]) => ColumnWriter<T>;
 export function getColumnWriterClass<
   T extends ColumnSchema,
   TExtension extends object,
@@ -447,10 +444,7 @@ export function getColumnWriterClass<
 >(
   schema: T,
   extension?: ColumnWriterExtension,
-): new (
-  buffer: TBuffer,
-  ...args: unknown[]
-) => ColumnWriter<T, TBuffer> & TExtension;
+): new (buffer: TBuffer, ...args: unknown[]) => ColumnWriter<T, TBuffer> & TExtension;
 export function getColumnWriterClass<
   T extends ColumnSchema,
   TExtension extends object,
@@ -458,17 +452,11 @@ export function getColumnWriterClass<
 >(
   schema: T,
   extension?: ColumnWriterExtension,
-): new (
-  buffer: TBuffer,
-  ...args: unknown[]
-) => ColumnWriter<T, TBuffer> & TExtension;
+): new (buffer: TBuffer, ...args: unknown[]) => ColumnWriter<T, TBuffer> & TExtension;
 export function getColumnWriterClass(
   schema: ColumnSchema,
   extension?: ColumnWriterExtension,
-): new (
-  buffer: AnyColumnBuffer,
-  ...args: unknown[]
-) => ColumnWriter {
+): new (buffer: AnyColumnBuffer, ...args: unknown[]) => ColumnWriter {
   const mode = activeMaterializerMode();
   const cacheKey = `${mode}:${createCacheKey(schema, extension)}`;
 

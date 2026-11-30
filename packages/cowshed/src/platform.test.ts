@@ -9,8 +9,8 @@ import {
   addonSearch,
   cliDirectory,
   NATIVE_TARGETS,
-  type ShippedEntry,
   shippedAddonProblems,
+  type ShippedEntry,
 } from './platform.js';
 
 /**

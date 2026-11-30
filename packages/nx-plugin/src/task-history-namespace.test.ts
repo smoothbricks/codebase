@@ -73,14 +73,16 @@ async function recordedRuns(directory: string) {
   const database = new Database(join(directory, file), { readwrite: true });
   try {
     return database
-      .query<{ configuration: string; status: string; code: number; cacheCode: number }, []>(`
+      .query<{ configuration: string; status: string; code: number; cacheCode: number }, []>(
+        `
       SELECT details.configuration, history.status, history.code, cache.code AS cacheCode
       FROM task_history history
       JOIN task_details details ON details.hash = history.hash
       JOIN cache_outputs cache ON cache.hash = history.hash
       WHERE history.status = 'success'
       ORDER BY history.id
-    `)
+    `,
+      )
       .all();
   } finally {
     database.close();

@@ -63,12 +63,14 @@ const baseBinding = defineOpContext({
   logSchema: defineLogSchema({ base_field: S.category() }),
 });
 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- referenced via typeof
 const suiteWithExtension = makeBunTestSuiteTracer(baseBinding, {
   extraTestColumns: {
     test_metric: S.number(),
   },
 });
 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- referenced via typeof
 const suiteWithoutExtension = makeBunTestSuiteTracer(baseBinding);
 type BaseSpan = ReturnType<typeof suiteWithoutExtension.useTestSpan>;
 type ExtendedSpan = ReturnType<typeof suiteWithExtension.useTestSpan>;

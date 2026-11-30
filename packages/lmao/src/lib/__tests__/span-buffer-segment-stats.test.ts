@@ -6,7 +6,6 @@ import { LogSchema } from '../schema/LogSchema.js';
 import { getSpanBufferClass } from '../spanBuffer.js';
 import { TestTracer } from '../tracers/TestTracer.js';
 import type { AnySpanBuffer } from '../types.js';
-
 import { createTestTracerOptions } from './test-helpers.js';
 
 const opContext = defineOpContext({

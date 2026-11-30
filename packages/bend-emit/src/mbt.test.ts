@@ -16,10 +16,7 @@ import {
 
 type GateState = { readonly $: 'Closed' } | { readonly $: 'Open' } | { readonly $: 'Locked' };
 type GateInput =
-  | { readonly $: 'OpenGate' }
-  | { readonly $: 'CloseGate' }
-  | { readonly $: 'LockGate' }
-  | { readonly $: 'Ping' };
+  { readonly $: 'OpenGate' } | { readonly $: 'CloseGate' } | { readonly $: 'LockGate' } | { readonly $: 'Ping' };
 
 const conformancePath = join(import.meta.dir, '../test/conformance.bend');
 

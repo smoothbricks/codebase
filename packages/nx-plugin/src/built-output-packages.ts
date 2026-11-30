@@ -1,6 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-
 import type {
   CreateDependenciesContext,
   CreateNodesContextV2,
@@ -13,7 +12,6 @@ import { getLockFileDependencies, getLockFileName, getLockFileNodes } from 'nx/s
 import { jsPluginConfig } from 'nx/src/plugins/js/utils/config.js';
 import { detectPackageManager, type PackageManager } from 'nx/src/utils/package-manager.js';
 import { nxVersion } from 'nx/src/utils/versions.js';
-
 import { isRecord } from './type-guards.js';
 
 /**

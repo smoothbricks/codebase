@@ -14,7 +14,7 @@ import {
   endpointStep,
   spawned,
 } from './endpoint-life.js';
-import { type MbxPriority, mbxHold, mbxPool } from './mbx-pool.js';
+import { mbxHold, mbxPool, type MbxPriority } from './mbx-pool.js';
 import {
   type Connection,
   type ConnectionEffect,

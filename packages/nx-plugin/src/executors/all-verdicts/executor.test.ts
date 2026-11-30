@@ -2,16 +2,12 @@ import { describe, expect, it } from 'bun:test';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-
 import allVerdictsExecutor, { verdictReport } from './executor.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const executorModule = join(here, 'executor.ts');
-const repoRoot = resolve(here, '../../../../..');
-/** The workspace's own installed tool, quoted for the shell. */
-const tool = (name: string): string => `'${join(repoRoot, 'node_modules', '.bin', name)}'`;
 
 interface Finished {
   readonly stdout: string;
@@ -29,7 +25,7 @@ function startExecutor(
   root: string,
   commands: readonly string[],
   cwd = '.',
-  options: { readonly eslintProjectRoot?: string } = {},
+  options: { readonly eslintProjectRoot?: string; readonly tidyProjectRoot?: string } = {},
 ) {
   const script = [
     `const { default: run } = await import(${JSON.stringify(executorModule)});`,
@@ -79,23 +75,54 @@ async function put(root: string, path: string, text = 'export const value = 1;\n
 }
 
 describe('all-verdicts executor', () => {
-  it('lets Biome and ESLint each reach a verdict when both find errors in one run', () =>
+  it('lets tidy and bun lint each reach a verdict when both find errors in one run', () =>
     withRoot(async (root) => {
-      await writeFile(join(root, 'checked.js'), 'debugger;\n');
+      await writeFile(join(root, 'checked.js'), 'debugger\n');
       await writeFile(join(root, 'eslint.config.mjs'), "export default [{ rules: { 'no-debugger': 'error' } }];\n");
-      const biome = `${tool('biome')} check checked.js`;
-      const eslint = `${tool('eslint')} checked.js`;
-      const { stdout, stderr, code } = await startExecutor(root, [biome, eslint]).finished;
+      const tidyBin = process.env.SMOO_TIDY ? `'${process.env.SMOO_TIDY}'` : 'tidy';
+      const lintBun = process.env.SMOO_LINT_BUN ? `'${process.env.SMOO_LINT_BUN}'` : 'bun';
+      const tidy = `${tidyBin} check checked.js`;
+      const lint = `${lintBun} lint --no-script -f stylish checked.js`;
+      const { stdout, stderr, code } = await startExecutor(root, [tidy, lint]).finished;
       // Each tool's own diagnostics, not only its exit status: neither run ended the other.
-      expect(stdout, stderr).toContain('lint/suspicious/noDebugger');
+      expect(stdout, stderr).toContain('checked.js');
       expect(stdout, stderr).toContain("Unexpected 'debugger' statement");
       expect(stdout, stderr).toEndWith(
         verdictReport([
-          { command: biome, verdict: { kind: 'fail', code: 1 } },
-          { command: eslint, verdict: { kind: 'fail', code: 1 } },
+          { command: tidy, verdict: { kind: 'fail', code: 1 } },
+          { command: lint, verdict: { kind: 'fail', code: 1 } },
         ]),
       );
       expect(code).toBe(1);
+    }));
+
+  it('resolves {tidySources} using .git-format-staged.yml patterns and honors negated exclusions', () =>
+    withRoot(async (root) => {
+      const project = 'packages/example';
+      await put(
+        root,
+        '.git-format-staged.yml',
+        [
+          'formatters:',
+          '  tidy:',
+          '    command: "tidy up --skip-unknown \'--stdin={}\'"',
+          '    patterns:',
+          "      - '*.ts'",
+          "      - '*.yml'",
+          `      - '!${project}/templates/*.yml'`,
+          '',
+        ].join('\n'),
+      );
+      await put(root, `${project}/src/ok.ts`, 'export const value = 1;\n');
+      await put(root, `${project}/templates/broken.yml`, '__SMOO_INVALID_YAML__: [\n');
+      const tidyBin = process.env.SMOO_TIDY ? `'${process.env.SMOO_TIDY}'` : 'tidy';
+      const command = `${tidyBin} check --skip-unknown {tidySources}`;
+      const { stdout, stderr, code } = await startExecutor(root, [command], '.', {
+        tidyProjectRoot: project,
+      }).finished;
+      expect(stdout, stderr).toContain(`${project}/src/ok.ts`);
+      expect(stdout, stderr).not.toContain('broken.yml');
+      expect(code, stderr).toBe(0);
     }));
 
   it('reports a command a signal ended UNJUDGED by name, beside the verdicts of the rest', () =>

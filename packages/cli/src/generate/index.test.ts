@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'bun:test';
-
 import { variants } from './index.js';
 
 describe('package generator variants', () => {

@@ -1,6 +1,5 @@
 import { readFile, realpath } from 'node:fs/promises';
 import { dirname, join, posix, relative } from 'node:path';
-
 import type { TargetConfiguration } from 'nx/src/devkit-exports.js';
 
 /** The workspace root's link to this plugin, which every workspace that uses it has. */

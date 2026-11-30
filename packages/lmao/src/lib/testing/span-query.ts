@@ -11,7 +11,7 @@ import { resolveMessage } from '../resolveMessage.js';
 import type { LogSchema } from '../schema/LogSchema.js';
 import { iterateSpanTree } from '../traceTopology.js';
 import type { SpanBuffer } from '../types.js';
-import { type ExtractFactsOptions, extractFacts } from './extractFacts.js';
+import { extractFacts, type ExtractFactsOptions } from './extractFacts.js';
 import type { FactArray } from './facts.js';
 
 /** Find first descendant span by name (depth-first) */

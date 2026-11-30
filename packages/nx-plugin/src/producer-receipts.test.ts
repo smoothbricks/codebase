@@ -1,3 +1,4 @@
+/* eslint-disable no-template-curly-in-string -- Test fixtures assert literal shell or template expressions. */
 import { describe, expect, it } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
@@ -9,7 +10,6 @@ import { expandOutputs } from 'nx/src/native';
 import type { TaskResults } from 'nx/src/tasks-runner/life-cycle';
 import { readModulePackageJson } from 'nx/src/utils/package-json';
 import { pastTick } from './__tests__/past-tick.js';
-import type { EnsureBuiltProducerReceipt } from './ensure-built.js';
 import {
   censusStart,
   type GraphInstallationCensus,
@@ -17,13 +17,14 @@ import {
   type NodeWitness,
   readInstallationCensus,
 } from './ensure-built-witness.js';
+import type { EnsureBuiltProducerReceipt } from './ensure-built.js';
 import {
   completedProducerTasks,
   installedClosureTool,
   movedToolNodes,
-  PRODUCER_RECORDS,
   postTasksExecution,
   preTasksExecution,
+  PRODUCER_RECORDS,
   producerEnvironmentIdentity,
   readProducerReceipt,
 } from './producer-receipts.js';

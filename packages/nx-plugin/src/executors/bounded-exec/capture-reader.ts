@@ -89,7 +89,7 @@ if (process.versions.bun === undefined || !isMutationReportTool(tool) || !Number
 }
 try {
   const bytes = read(await loadOpenBeneath(), tool, limit);
-  for (let at = 0; at < bytes.length; ) at += writeSync(1, bytes, at);
+  for (let at = 0; at < bytes.length;) at += writeSync(1, bytes, at);
 } catch (error) {
   if (error instanceof Absent) process.exit(CAPTURE_READ_ABSENT);
   writeSync(2, `${error instanceof Error ? error.message : String(error)}\n`);

@@ -3,10 +3,10 @@ import { createRequire } from 'node:module';
 import { Err, Ok, type Result } from '@smoothbricks/lmao';
 import {
   bindEffect,
-  type ComposedRuntime,
   captureCheckpoint,
   captureEffectOutcome,
   classifyScenario,
+  type ComposedRuntime,
   composeLibraries,
   decodeEffectOutcome,
   defineCapability,
@@ -23,8 +23,8 @@ import {
 } from '@smoothbricks/statebus-core';
 import {
   composedLoaderChannel,
-  type LoadRequest,
   loadFingerprint,
+  type LoadRequest,
   loadRequestId,
   previousData,
   type TimerPort,

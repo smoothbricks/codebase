@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { mkdir, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-
 import type { CreateNodesResultV2 } from 'nx/src/devkit-exports.js';
 import { CARGO_CLOSURE_INPUT } from '../cargo-closure-input.js';
 import { createNodesV2 } from '../index.js';

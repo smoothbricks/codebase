@@ -70,10 +70,14 @@ fn format_generated(file: &mut cowshed_api_gen::GeneratedFile) -> Result<(), Str
         .and_then(|extension| extension.to_str())
     {
         Some("ts") => {
-            let mut command = Command::new("biome");
-            command
-                .args(["format", "--stdin-file-path"])
-                .arg(&file.path);
+            let tidy = std::env::var("SMOO_TIDY")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "tidy".to_owned());
+            let mut stdin_flag = std::ffi::OsString::from("--stdin=");
+            stdin_flag.push(file.path.as_os_str());
+            let mut command = Command::new(tidy);
+            command.arg("up").arg(stdin_flag);
             command
         }
         Some("rs") => {

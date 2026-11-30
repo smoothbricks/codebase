@@ -12,29 +12,28 @@ import {
   float16,
   float32,
   float64,
-  IntervalUnit,
   int8,
   int16,
   int32,
   int64,
   interval,
+  IntervalUnit,
   largeBinary,
   largeUtf8,
   nullType,
-  TimeUnit,
   tableFromArrays,
   tableFromIPC,
   tableToIPC,
   timeMicrosecond,
   timeMillisecond,
   timestamp,
+  TimeUnit,
   uint8,
   uint16,
   uint32,
   uint64,
   utf8,
 } from '@uwdata/flechette';
-
 import { compactKindTag } from '../arrow-planes.js';
 import { TIME_UNIT } from '../event-processor-abi.generated.js';
 import { encodeFieldDescriptor, loadParseBackend } from '../parse-backend.js';

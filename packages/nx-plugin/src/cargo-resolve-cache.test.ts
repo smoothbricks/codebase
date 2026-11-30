@@ -16,7 +16,6 @@ import {
 } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-
 import { parseCargoMetadata } from '@smoothbricks/build-inputs/cargo-closure';
 import { useFixtureCargoHome } from '@smoothbricks/cargo-retain/testing/fixture-cargo-home';
 import type { CreateNodesResultV2 } from 'nx/src/devkit-exports.js';
@@ -26,8 +25,8 @@ import { resetWorkspaceContext } from 'nx/src/utils/workspace-context.js';
 import { assertRealKeyMatchesCacheKeyLaws } from './__tests__/cargo-key-law-binding.js';
 import {
   type CannedCargo,
-  type CountedCargo,
   cannedCargo,
+  type CountedCargo,
   countedCargo,
   expectCargoMetadataError,
   expectGraphRefusal,
@@ -41,9 +40,9 @@ import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from './bounded-test-policy.js';
 import { CARGO_CLOSURE_INPUT } from './cargo-closure-input.js';
 import {
   acquireCargoResolveLock,
+  cargoFromMetadata,
   type CargoResolve,
   CargoResolveLockError,
-  cargoFromMetadata,
   readCargoResolve,
   resolutionFiles,
   resolutionKey,
@@ -178,14 +177,12 @@ function spawnDrained(command: readonly string[], cwd: string, environment: Read
         waiting.add({ line, resolve, reject });
         notify();
       }),
-    ended: Promise.all([out, err, proc.exited]).then(
-      (): Ended => ({
-        exitCode: proc.exitCode,
-        signalCode: proc.signalCode,
-        stdout,
-        stderr,
-      }),
-    ),
+    ended: Promise.all([out, err, proc.exited]).then((): Ended => ({
+      exitCode: proc.exitCode,
+      signalCode: proc.signalCode,
+      stdout,
+      stderr,
+    })),
     describe,
   };
 }

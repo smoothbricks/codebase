@@ -107,8 +107,7 @@ were only moving bytes, it would still be disqualified.
 endpoint; SQL transforms at ingest; **exactly-once delivery to R2**; Parquet/JSON/Iceberg output. Limits: 5 MB/ingestion
 request, 5 MB/s per stream, 20 streams/pipelines/sinks per account.
 [Pipelines pricing](https://developers.cloudflare.com/basin-pipelines/platform/pricing/) includes 50 GB/month of SQL
-transforms and 50 GB/month of sink output on Workers Paid. Additional SQL transforms cost $0.04/GB; sinks cost
-$0.03/GB
+transforms and 50 GB/month of sink output on Workers Paid. Additional SQL transforms cost $0.04/GB; sinks cost $0.03/GB
 for JSON or $0.06/GB for Parquet/Iceberg, measured on uncompressed output. Ingress is free; standard R2
 storage/operations and applicable catalog charges are additional.
 

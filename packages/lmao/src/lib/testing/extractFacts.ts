@@ -28,8 +28,8 @@ import {
   createFactArray,
   type FactArray,
   ffFact,
-  type LogLevel,
   logFact,
+  type LogLevel,
   metricFact,
   scopeFact,
   spanErr,
@@ -37,8 +37,8 @@ import {
   spanOk,
   spanRetry,
   spanStarted,
-  type TraceFact,
   tagFact,
+  type TraceFact,
 } from './facts.js';
 
 function isUint8Array(value: unknown): value is Uint8Array {

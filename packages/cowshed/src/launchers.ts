@@ -1,6 +1,6 @@
 /// <reference types="node" />
 
-import { type ChildProcess, type StdioOptions, spawn } from 'node:child_process';
+import { type ChildProcess, spawn, type StdioOptions } from 'node:child_process';
 import { Readable, Writable } from 'node:stream';
 import type * as Api from './api.generated.js';
 import { launcherPath, packageRootFromModule } from './launcher.js';
@@ -16,8 +16,7 @@ import * as V from './validators.generated.js';
 
 /** How a launched cowshed process ended: its exit code, or the signal that ended it. */
 export type LauncherStatus =
-  | { readonly kind: 'exited'; readonly code: number }
-  | { readonly kind: 'signaled'; readonly signal: NodeJS.Signals };
+  { readonly kind: 'exited'; readonly code: number } | { readonly kind: 'signaled'; readonly signal: NodeJS.Signals };
 
 /**
  * A launched process's end: its real status, the first protocol violation its descriptors
@@ -582,8 +581,7 @@ export type DocCommitMessage =
 
 /** The edit of `doc-commit`: a `git apply` patch or an ICM program file (`-` for stdin). */
 export type DocCommitEdit =
-  | { readonly patch: string; readonly icm?: never }
-  | { readonly icm: string; readonly patch?: never };
+  { readonly patch: string; readonly icm?: never } | { readonly icm: string; readonly patch?: never };
 
 /** `doc-commit (-m | -F) (--patch | --icm) [--gateway-socket]`, in main's checkout `project`. */
 export type SpawnDocCommitOptions = {

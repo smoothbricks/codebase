@@ -1,5 +1,5 @@
 import type { BlockIndex } from '../block-index.js';
-import { defineTool, type InternalTool, type ZNumber, type ZOptionalString, type ZString, z } from '../tool-schema.js';
+import { defineTool, type InternalTool, z, type ZNumber, type ZOptionalString, type ZString } from '../tool-schema.js';
 import { insertAfterBlock } from './block-utils.js';
 
 export interface FileIO {

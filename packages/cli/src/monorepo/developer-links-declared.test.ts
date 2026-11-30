@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import {
   applyDeclaredLinks,
-  type DeclaredLinksPlan,
   declaredDirectory,
+  type DeclaredLinksPlan,
   keepDeveloperLinks,
   planDeclaredLinks,
   type UnavailableDeclaredLink,

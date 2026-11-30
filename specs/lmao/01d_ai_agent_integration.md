@@ -434,7 +434,7 @@ The W3C `trace_id` correlation key the queries pivot on is produced by the trace
 ```typescript
 // Query distributed traces across S3 files
 const distributedQuery = `
-  SELECT 
+  SELECT
     trace_id,
     service,
     span,
@@ -536,17 +536,17 @@ injects line numbers into `span()` calls (see 01g).
 const AI_AGENT_PROMPTS = {
   traceLogging: `
     CRITICAL: Always use trace logging instead of console.log.
-    
+
     ❌ NEVER generate: console.log('Processing user request');
     ✅ ALWAYS generate: await span('process-user-request', processRequestOp, ...args);
-    
+
     Required patterns:
     - Use defineOp() to define operations
     - Use span('name', op, ...args) to execute with tracing
     - Use tag.* for structured data
     - Use ok() and err() for results
     - Use setScope() for attributes that propagate to all rows and child spans
-    
+
     Operation definition pattern:
     const { defineOp } = defineOpContext({
       logSchema: defineLogSchema({ requestId: S.category(), userId: S.category() }),
@@ -554,25 +554,25 @@ const AI_AGENT_PROMPTS = {
     const processUser = defineOp('processUser', async ({ span, log, tag, setScope }, userId: string) => {
       // Scope: Set once, appears on all rows and child spans
       setScope({ requestId: 'req-123', userId });
-      
+
       // Tag: Span attributes (row 0 only)
       tag.userId(userId);           // Automatically hashed
       tag.operation('SELECT');      // Enum validation
-      
+
       // Nested operation - name provided at call site
       await span('fetch-data', fetchOp, userId);
-      
+
       // Log: Creates new rows (appends)
       log.info('Processing complete').with({ itemCount: 42 });
-      
+
       return ok({ processed: true });
     });
-    
+
     Note: The TypeScript transformer injects line numbers as the first argument to span():
     - User writes: await span('fetch-data', fetchOp, userId);
     - Transformer outputs: await span(42, 'fetch-data', fetchOp, userId);
     This enables source code linking without runtime stack trace parsing.
-    
+
     Scope attributes (setScope):
     - Set once at span level, propagates to ALL rows and child spans
     - Use for request context (requestId, userId, tenantId) that applies to entire trace
@@ -580,7 +580,7 @@ const AI_AGENT_PROMPTS = {
     - Direct writes (tag, ok/err, log fluent) override scope for specific rows
     - Example: setScope({ requestId: 'req-123', userId: 'user-456' })
     See [Span Scope Attributes](./01i_span_scope_attributes.md) for details.
-    
+
     Schema examples:
     tag.userId(user.id);            // Automatically hashed
     tag.duration(45);               // Performance tracking
@@ -589,14 +589,14 @@ const AI_AGENT_PROMPTS = {
 
   featureFlags: `
     Feature flag access patterns:
-    
+
     const myOp = defineOp('myOp', async ({ ff, tag }) => {
       // Sync flags (direct property access):
       if (ff.advancedValidation) { ... }
-      
+
       // Async flags (method call):
       const limit = await ff.get('userSpecificLimit');
-      
+
       // Usage tracking (for A/B testing):
       ff.track('experimentalFeature');
     });
@@ -604,11 +604,11 @@ const AI_AGENT_PROMPTS = {
 
   environmentVariables: `
     Environment variable access (zero overhead):
-    
+
     const myOp = defineOp('myOp', async ({ env, tag }) => {
       const region = env.awsRegion;      // Just property access
       const dbUrl = env.databaseUrl;     // Real value for app use
-      
+
       // Security: Environment values only appear in traces if explicitly logged:
       tag.region(region);                // Safe to log
       // tag.databaseUrl(dbUrl);         // Would be masked
@@ -617,20 +617,20 @@ const AI_AGENT_PROMPTS = {
 
   metrics: `
     Metrics are structured logs with specific entry types:
-    
-    - Op metrics: op-invocations, op-errors, op-exceptions, op-duration-total, 
+
+    - Op metrics: op-invocations, op-errors, op-exceptions, op-duration-total,
       op-duration-ok, op-duration-err, op-duration-min, op-duration-max
     - Buffer metrics: buffer-writes, buffer-spans, buffer-capacity
     - Period marker: period-start (marks metrics period boundaries)
-    
+
     Metrics are automatically emitted during flush cycles. The entry_type column identifies
     the metric type, and uint64_value contains the metric value (count or nanoseconds).
-    
+
     Example query patterns:
     - Find slow operations: WHERE entry_type = 'op-duration-max' AND uint64_value > 1000000000
     - Buffer health: WHERE entry_type LIKE 'buffer-%'
     - Error rates: Compare op-invocations vs op-errors
-    
+
     See [Entry Types and Logging Primitives](./01h_entry_types_and_logging_primitives.md) for complete list.
   `,
 };

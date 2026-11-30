@@ -118,7 +118,7 @@ Connected screens use a real isolated runtime and cover one representative path 
 render(
   <app.Provider runtime={runtime}>
     <MembersScreen orgId={orgId} />
-  </app.Provider>
+  </app.Provider>,
 );
 ```
 

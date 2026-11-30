@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { type SetupTestTracingShell, setupTestTracing } from './index.js';
+import { setupTestTracing, type SetupTestTracingShell } from './index.js';
 
 describe('LMAO test tracing setup', () => {
   it('runs the Bun test tracing generator for every workspace package', async () => {

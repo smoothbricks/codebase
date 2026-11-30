@@ -4,7 +4,6 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import fc from 'fast-check';
-
 import { onProgressClock } from '../../__tests__/progress-clock.js';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../bounded-test-policy.js';
 import { measuredTimings } from '../../nextest-timings.js';
@@ -21,9 +20,9 @@ import {
   type BoundedExecVerdict,
   describeVerdict,
   failedTasksOfRun,
-  JUNIT_FILE,
   judgeOperationalFailure,
   judgeRun,
+  JUNIT_FILE,
   junitCaseTimes,
   junitFailures,
   readRecord,
@@ -562,8 +561,9 @@ describe('bounded-exec verdicts', () => {
     const verdict = { outcome: 'no-space', exitCode: 1, tests: [], line, volume: lost } as const;
     expect(describeVerdict(verdict)).toBe(
       `ENOSPC (no space left on device): the command printed "${line}"; its TMPDIR ${lost.lease} was no longer on ` +
-        `the RAM temp volume at ${lost.mountpoint} when that line arrived, so no free space of that volume was read: ` +
-        lost.detail,
+        `the RAM temp volume at ${lost.mountpoint} when that line arrived, so no free space of that volume was read: ${
+          lost.detail
+        }`,
     );
 
     const { root } = await workspace();

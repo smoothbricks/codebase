@@ -1,7 +1,7 @@
 // One version-sensitive boundary for the checkout's own Nx cache (05_gateway.md, "Publication").
 // DbCache and its native cache field are INTERNAL Nx APIs, not a public stable adapter: each Nx version
 // it was read against is declared in openNxCache with the layout it relies on, and any other is refused.
-// biome-ignore lint/correctness/noUnusedVariables: invoked by the bodies cache_adapter::script prefixes (cache_adapter.rs), not from this file.
+// eslint-disable-next-line no-unused-vars -- invoked by the bodies cache_adapter::script prefixes (cache_adapter.rs), not from this file.
 function openNxCache(root) {
   const path = require('node:path');
   const { createRequire } = require('node:module');

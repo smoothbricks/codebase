@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'bun:test';
-import { S as ArrowS, Nanoseconds } from '@smoothbricks/arrow-builder';
+import { Nanoseconds, S as ArrowS } from '@smoothbricks/arrow-builder';
 import fc from 'fast-check';
 import { createTestOpMetadata, createTestTraceRoot, TEST_TRACER } from '../../__tests__/test-helpers.js';
 import { defineOpContext } from '../../defineOpContext.js';

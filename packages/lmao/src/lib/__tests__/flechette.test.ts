@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'bun:test';
 import { uint8, uint16, uint32 } from '@uwdata/flechette';
-
 import { getArrowIndexTypeOr, hasTypeId } from '../arrow/flechette.js';
 import { S } from '../schema/builder.js';
 

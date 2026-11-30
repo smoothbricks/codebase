@@ -9,8 +9,9 @@ function hasClose(value: unknown): value is MaybeClose {
   return typeof value === 'object' && value !== null && typeof Reflect.get(value, 'close') === 'function';
 }
 
-export interface CompositeTracerOptions<B extends OpContextBinding = OpContextBinding>
-  extends TracerOptions<B['logBinding']['logSchema']> {
+export interface CompositeTracerOptions<B extends OpContextBinding = OpContextBinding> extends TracerOptions<
+  B['logBinding']['logSchema']
+> {
   delegates: Tracer<B>[];
 }
 

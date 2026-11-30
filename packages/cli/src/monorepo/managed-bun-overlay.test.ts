@@ -17,8 +17,7 @@ interface ManagedBunOverlayEval {
 }
 
 type EvalOutcome =
-  | { readonly ok: true; readonly value: ManagedBunOverlayEval }
-  | { readonly ok: false; readonly error: Error };
+  { readonly ok: true; readonly value: ManagedBunOverlayEval } | { readonly ok: false; readonly error: Error };
 
 function nixString(value: string): string {
   return JSON.stringify(value).replaceAll('${', '\\${');

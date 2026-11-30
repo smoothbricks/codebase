@@ -722,13 +722,7 @@ export type EmptyResult = { readonly [key in string]: never };
  * Stable cowshed outcome taxonomy shared by the core API and CLI.
  */
 export type ErrorCode =
-  | 'internal'
-  | 'usage'
-  | 'not-found'
-  | 'conflict'
-  | 'environment-missing'
-  | 'sandbox-denied'
-  | 'integrity';
+  'internal' | 'usage' | 'not-found' | 'conflict' | 'environment-missing' | 'sandbox-denied' | 'integrity';
 
 /**
  * The class an exec is admitted under (05_gateway.md "Classes"), fixed at the job's birth. It
@@ -1524,13 +1518,7 @@ export type JobCount = {
  * Why a job failed when no command's own status explains it.
  */
 export type JobFailure =
-  | 'scriptSyntax'
-  | 'supervisorLost'
-  | 'cpuAdmission'
-  | 'priority'
-  | 'memory'
-  | 'unlaunched'
-  | 'outputUnrecorded';
+  'scriptSyntax' | 'supervisorLost' | 'cpuAdmission' | 'priority' | 'memory' | 'unlaunched' | 'outputUnrecorded';
 
 export type JobId = number & tags.Type<'uint64'> & tags.Minimum<1> & tags.Maximum<9007199254740991>;
 

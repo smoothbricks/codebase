@@ -3,9 +3,9 @@ import { parseNxProjectJsonText } from '../lib/json.js';
 import {
   formatProjectTargetLines,
   interpolateTaskOutput,
-  type ProjectTargets,
   projectNamesWithTarget,
   projectRootFromNxProjectJson,
+  type ProjectTargets,
   projectTargetsFromNxProjects,
   targetDependenciesFromNxProjectJson,
   targetNamesFromNxProjectJson,

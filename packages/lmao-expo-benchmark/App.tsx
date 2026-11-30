@@ -1,6 +1,5 @@
 import { useEffect, useState } from 'react';
 import { SafeAreaView, StyleSheet, Text, View } from 'react-native';
-
 import { getBenchmarkMode } from './src/benchmark-mode';
 import { observeDynamicFunctionCalls } from './src/dynamic-function-counter';
 import { getTransformVariant } from './src/transform-variant';

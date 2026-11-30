@@ -237,15 +237,7 @@ function landTurnHolders(queues: unknown): readonly string[] | undefined {
       return undefined;
     }
     holders.push(
-      'the land of ' +
-        holder.workspace +
-        ' holds the ' +
-        queue.repo +
-        ' land turn (ticket ' +
-        holder.number +
-        ', pid ' +
-        holder.pid +
-        ')',
+      `the land of ${holder.workspace} holds the ${queue.repo} land turn (ticket ${holder.number}, pid ${holder.pid})`,
     );
   }
   return holders;

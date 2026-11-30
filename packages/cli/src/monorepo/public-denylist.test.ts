@@ -9,9 +9,9 @@ import {
   PUBLIC_DENYLIST_ALLOWLIST_PATH,
   type PublicDenylistScan,
   recordSiblingProjects,
-  type SiblingProjectRecord,
   scanPublicCommitDenylist,
   scanPublicDenylist,
+  type SiblingProjectRecord,
 } from './public-denylist.js';
 
 /**

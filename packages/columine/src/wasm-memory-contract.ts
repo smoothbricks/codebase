@@ -4,9 +4,7 @@ export const WASM_MAX_PAGES = 4096;
 export const WASM_MAX_BYTES = WASM_PAGE_BYTES * WASM_MAX_PAGES;
 
 export type WasmMemoryContractErrorCode =
-  | 'INVALID_WASM_MEMORY_CONFIG'
-  | 'INVALID_WASM_WORKING_SET'
-  | 'WASM_MEMORY_CAP_EXCEEDED';
+  'INVALID_WASM_MEMORY_CONFIG' | 'INVALID_WASM_WORKING_SET' | 'WASM_MEMORY_CAP_EXCEEDED';
 
 export class WasmMemoryContractError extends Error {
   readonly code: WasmMemoryContractErrorCode;

@@ -7,8 +7,8 @@ import { GATEWAY_SOCKET } from './gateway-lease.js';
 import {
   COWSHED_EXECUTABLE_ENV,
   cowshedSubtreeOwner,
-  SUPERVISOR_SOCKET_ENV,
   type SubtreeOwner,
+  SUPERVISOR_SOCKET_ENV,
 } from './owned-subtree.js';
 import { armPathWatch, type PathWatch } from './path-watch.js';
 import {
@@ -20,9 +20,9 @@ import {
   type RamTempAcquisition,
   type RamTempError,
   type RamTempLease,
+  ramTempPaths,
   RamTempVolume,
   type Result,
-  ramTempPaths,
 } from './ram-temp.js';
 
 /** The subset of `RamTempVolume` that the host-side scratch provider drives. */

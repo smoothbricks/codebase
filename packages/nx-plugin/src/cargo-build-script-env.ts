@@ -11,7 +11,7 @@
 import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { type Result, readCargoFingerprint } from '@smoothbricks/cargo-retain';
+import { readCargoFingerprint, type Result } from '@smoothbricks/cargo-retain';
 import { parse as parseToml } from 'smol-toml';
 import typia from 'typia';
 

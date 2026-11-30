@@ -1,5 +1,4 @@
 import { posix } from 'node:path';
-
 import { timingsCoverage, untimedTestFilesReport } from '../../test-timings.js';
 import type { ShardTimingsOptions } from './schema.js';
 

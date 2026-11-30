@@ -724,19 +724,19 @@ describe('canonical DTO generation', () => {
     }
   });
 
-  it('keeps its scratch project out of the Biome pass that lints this package', () => {
+  it('keeps its scratch project out of the tidy pass that lints this package', () => {
     const scratch = mkdtempSync(scratchPrefix);
     try {
-      // The file that failed the gate: compact JSON, which Biome's formatter rejects wherever it can see it.
+      // The file that failed the gate: compact JSON, which tidy rejects wherever it can see it.
       writeFileSync(join(scratch, 'tsconfig.test.json'), JSON.stringify({ include: ['./*.ts'] }));
-      const lint = spawnSync('biome', ['check', '--files-ignore-unknown=true', '.'], {
+      const lint = spawnSync(process.env.SMOO_TIDY || 'tidy', ['check', '--skip-unknown', '.'], {
         cwd: project,
         encoding: 'utf8',
       });
       expect(lint.error).toBeUndefined();
       const report = `${lint.stdout}${lint.stderr}`;
-      // The pass ran to the end and never named the scratch, so it did not read it.
-      expect(report).toContain('Checked ');
+      // tidy ran without parse/config error and never named the scratch, so gitignore kept it out.
+      expect(lint.status).not.toBe(2);
       expect(report).not.toContain(basename(scratch));
     } finally {
       rmSync(scratch, { recursive: true });

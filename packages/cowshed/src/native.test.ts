@@ -8,9 +8,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  CowshedError,
   connectCoordinator,
   coordinatorEndpoint,
+  CowshedError,
   type ErrorCode,
   openProject,
 } from '../dist/ts/index.js';

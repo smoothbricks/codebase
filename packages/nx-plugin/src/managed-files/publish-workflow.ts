@@ -1,7 +1,6 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are emitted literally. */
+/* eslint-disable no-template-curly-in-string -- GitHub Actions expressions are emitted literally. */
 
 import { isMap, isScalar, parseDocument } from 'yaml';
-
 import {
   LINUX_PLATFORM_TARGET_GLOBS,
   MACOS_PLATFORM_TARGET_GLOBS,
@@ -19,11 +18,11 @@ import { isSmoothBricksCodebasePackageName } from '../workspace-package-policy.j
 import {
   artifactStepLines,
   type CacheReach,
+  cargoCredentialJobEnvLines,
+  cargoCredentialStepLines,
   CI_JOB_ID,
   CI_WORKFLOW_NAME,
   CiWorkflowStepKind,
-  cargoCredentialJobEnvLines,
-  cargoCredentialStepLines,
   type DeployStepSecretConfig,
   deployStepSecretEnvLines,
   githubActionPins,
@@ -872,12 +871,9 @@ function renderSingleJobPublishWorkflowSteps(
         '      - name: 🐧 Build supplemental Linux targets',
         "        if: steps.version.outputs.mode != 'none'",
         '        run:',
-        '          smoo github-ci nx-run-many --targets "' +
-          LINUX_PLATFORM_TARGET_GLOBS.join(',') +
-          '" --projects "' +
-          githubExpression('steps.version.outputs.projects') +
-          '" ' +
-          RELEASE_BUILD_ARGUMENT,
+        `          smoo github-ci nx-run-many --targets "${LINUX_PLATFORM_TARGET_GLOBS.join(
+          ',',
+        )}" --projects "${githubExpression('steps.version.outputs.projects')}" ${RELEASE_BUILD_ARGUMENT}`,
         '',
       );
       if (crossOnThisRunner) {
@@ -886,12 +882,9 @@ function renderSingleJobPublishWorkflowSteps(
           '      - name: 🍎 Build selected macOS and iOS release outputs',
           "        if: steps.version.outputs.mode != 'none'",
           '        run:',
-          '          smoo github-ci nx-run-many --targets "' +
-            macosPlatformFamilies(options).join(',') +
-            '" --projects "' +
-            githubExpression('steps.version.outputs.projects') +
-            '" ' +
-            RELEASE_BUILD_ARGUMENT,
+          `          smoo github-ci nx-run-many --targets "${macosPlatformFamilies(options).join(
+            ',',
+          )}" --projects "${githubExpression('steps.version.outputs.projects')}" ${RELEASE_BUILD_ARGUMENT}`,
           '',
         );
       }

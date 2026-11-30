@@ -79,11 +79,13 @@ export type ResultWriter<T extends LogSchema, R = unknown, E = unknown> = {
   // named setter. That signature collides with the writer's own methods and
   // makes concrete Ok/Err values invariant through their private cached writer.
   // System methods win over schema fields at runtime; reflect that here too.
-  [K in keyof InferSchema<T> as string extends K
-    ? never
-    : K extends 'with' | 'message' | 'line' | 'uint64_value' | '_resultType' | '_errorType'
+  [
+    K in keyof InferSchema<T> as string extends K
       ? never
-      : K]: (value: InferSchema<T>[K]) => ResultWriter<T, R, E>;
+      : K extends 'with' | 'message' | 'line' | 'uint64_value' | '_resultType' | '_errorType'
+        ? never
+        : K
+  ]: (value: InferSchema<T>[K]) => ResultWriter<T, R, E>;
 };
 
 export type TagWriterConstructor<T extends LogSchema> = new (state: WriterState) => TagWriter<T>;
@@ -174,12 +176,11 @@ export function generateFixedPositionWriterClass(
 
   // Build extension methods (additional methods injected by the caller)
   const extensionMethods = extension?.methods
-    ? '\n' +
-      extension.methods
+    ? `\n${extension.methods
         .trim()
         .split('\n')
         .map((line) => `    ${line}`)
-        .join('\n')
+        .join('\n')}`
     : '';
 
   // Generated class stores only `_state`; every method embeds its fixed row literal.

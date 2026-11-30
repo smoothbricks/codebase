@@ -6,8 +6,8 @@ import { parsePackageJsonText } from '../../lib/json.js';
 import { packageInfo } from '../../lib/workspace.js';
 import { releaseCandidateShell } from '../candidate-shell.js';
 import {
-  type AutoReleaseCandidateShell,
   autoReleaseCandidatePackages,
+  type AutoReleaseCandidateShell,
   parseReleaseProjectSelection,
   releaseCandidatePackages,
 } from '../candidates.js';
