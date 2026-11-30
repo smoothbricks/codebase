@@ -366,9 +366,19 @@ fn run_lifecycle() -> Result<String, Box<dyn Error>> {
         );
         assert_ne!(fs::metadata(&image)?.ino(), inode, "the image is a new file");
         assert!(!fs::exists(rewrite_sibling(&image))?);
+        // Every attach advances main's revision: since main was listed, the remount after fragmenting and the
+        // defragment's own remount are two (05_gateway.md, "every attach advances").
+        let remounted = substrate
+            .list(&repo)
+            .await
+            .map_err(|error| std::io::Error::other(format!("list: {error}")))?
+            .into_iter()
+            .find(|derived| derived.workspace.name().is_main())
+            .ok_or("main is not listed after the defragment")?;
+        assert_eq!(remounted.workspace.revision().get(), main.revision().get() + 2);
         assert!(matches!(
             substrate
-                .mount_state(&main)
+                .mount_state(&remounted.workspace)
                 .await
                 .map_err(|error| std::io::Error::other(format!("mount state: {error}")))?,
             MountState::Mounted { .. }
@@ -383,6 +393,16 @@ fn run_lifecycle() -> Result<String, Box<dyn Error>> {
         assert_eq!(&marker.workspace_incarnation, main.incarnation());
         let defragment_phase = defragment_phase.elapsed();
 
+        // A retirement revalidates its plan under the lock, so it plans from the fork as the store
+        // derives it now: an attach since the fork's receipt advanced its revision.
+        let fork = substrate
+            .list(&repo)
+            .await
+            .map_err(|error| std::io::Error::other(format!("list: {error}")))?
+            .into_iter()
+            .map(|derived| derived.workspace)
+            .find(|workspace| workspace.name() == fork.name())
+            .ok_or("the fork is not listed")?;
         let retire = substrate.plan_retire(&fork)?;
         let retired = substrate
             .execute_retire(retire)
