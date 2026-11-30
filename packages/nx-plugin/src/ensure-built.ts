@@ -1828,7 +1828,7 @@ async function runViaCli(
   });
   // Attach exit/error before registering cancellation. Nx's native tree owner
   // reaches its detached task sessions; Node's spawn signal only kills the root.
-  // eslint-disable-next-line deadline/no-unbounded-wait -- The runner is bounded by its owning client, including on abort.
+  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: the nx build of the selector this run needs, with stdio inherited, lasts as long as its work; aborting the signal retires its process tree, and the operator's interrupt or the enclosing runner's bound ends a hung one
   const exited = new Promise<ChildExit>((settle, reject) => {
     child.once('error', reject);
     child.once('exit', (code, signal) => settle({ code, signal }));
