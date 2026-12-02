@@ -272,6 +272,12 @@ export const ARCHIVES_KEPT = 2;
  * `RAM_TEMP_CAPACITY_BYTES`).
  */
 const ARCHIVE_FLOOR_SHARE = 0.5;
+/**
+ * Maximum bytes a failed host-lease task directory may hold to be retained for triage. Large compiler `$WORK` trees
+ * (such as `go-build*` at ~1.5 GiB or `cttsc-*` at ~140 MiB) are deleted immediately instead of occupying a shared RAM
+ * volume across live exec hosts.
+ */
+export const HOST_TASK_RETAIN_MAX_BYTES = 32 * MIB;
 
 export interface CommandOutput {
   status: number;
@@ -378,6 +384,35 @@ function parseHostTaskFailure(text: string): HostTaskFailureMarker | undefined {
   return { version: 1, verdict: parsed.verdict, at: parsed.at };
 }
 
+/** A host-lease task's owner sidecar: beside `<lease>/<5>` inside the host lease, recording its owning pid. */
+function hostTaskOwnerPath(taskDirectory: string): string {
+  return `${taskDirectory}.owner`;
+}
+
+interface HostTaskOwner {
+  readonly version: 1;
+  readonly pid: number;
+}
+
+function parseHostTaskOwner(text: string): HostTaskOwner | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
+  if (
+    !isRecord(parsed) ||
+    parsed.version !== 1 ||
+    typeof parsed.pid !== 'number' ||
+    !Number.isInteger(parsed.pid) ||
+    parsed.pid <= 0
+  ) {
+    return undefined;
+  }
+  return { version: 1, pid: parsed.pid };
+}
+
 /** Write `<lease>/<5>.failed` whole (scratch name + rename) inside the host lease. */
 export async function writeHostTaskFailure(
   taskDirectory: string,
@@ -387,6 +422,15 @@ export async function writeHostTaskFailure(
   const markerPath = `${taskDirectory}.failed`;
   const text = `${JSON.stringify({ version: 1, verdict, at })}\n`;
   await writeAtomic(markerPath, text, 0o600);
+  await rm(hostTaskOwnerPath(taskDirectory), { force: true });
+  if (verdict !== 'unretired') {
+    await rm(subtreeRecordPath(taskDirectory), { force: true });
+  }
+}
+
+/** Record the supervisor's subtree handle beside a host-lease task directory (`<lease>/<5>.subtree`). */
+export async function recordHostTaskSubtree(taskDirectory: string, handle: SubtreeHandle): Promise<void> {
+  await writeAtomic(subtreeRecordPath(taskDirectory), `${JSON.stringify(handle)}\n`, 0o600);
 }
 
 interface HostLeaseHolder {
@@ -450,24 +494,297 @@ export async function recognizeHostLease(
   }
 }
 
-/** Exclusively create a `<lease>/<5>` task directory inside a recognized host lease. */
-export async function createHostTaskDirectory(hostLease: RecognizedHostLease): Promise<string> {
+/**
+ * Exclusively create a `<lease>/<5>` task directory inside a recognized host lease and record its owning pid in a
+ * sibling `<lease>/<5>.owner` sidecar so crashed or killed tasks can be distinguished from live concurrent tasks.
+ */
+export async function createHostTaskDirectory(
+  hostLease: RecognizedHostLease,
+  pid: number = process.pid,
+): Promise<string> {
   for (let attempt = 0; attempt < 64; attempt += 1) {
     const candidate = join(hostLease.directory, randomBase62(HOST_TASK_SUFFIX_BYTES));
     try {
       await mkdir(candidate, { mode: 0o700 });
-      return candidate;
     } catch (error) {
       if (errorCode(error) !== 'EEXIST') throw error;
+      continue;
+    }
+    try {
+      await writeAtomic(hostTaskOwnerPath(candidate), `${JSON.stringify({ version: 1, pid })}\n`, 0o600);
+      return candidate;
+    } catch (error) {
+      await rm(candidate, { recursive: true, force: true }).catch(() => undefined);
+      throw error;
     }
   }
   throw new Error(`could not allocate a unique 5-character task directory under ${hostLease.directory}`);
 }
 
-/** Remove a passing task's `<lease>/<5>` directory, making readonly subdirectories removable on the same device first. */
+/** Remove a host-lease `<lease>/<5>` task directory and its sidecars, making readonly subdirs removable first. */
 export async function removeHostTaskDirectory(taskDirectory: string, device: number): Promise<void> {
   await prepareForRemoval(taskDirectory, device);
   await rm(taskDirectory, { recursive: true, force: true });
+  await Promise.all([
+    rm(hostTaskOwnerPath(taskDirectory), { force: true }),
+    rm(subtreeRecordPath(taskDirectory), { force: true }),
+    rm(`${taskDirectory}.failed`, { force: true }),
+  ]);
+}
+
+/** Volume space snapshot used by host-lease failure retention decisions. */
+export interface VolumeSpace {
+  readonly freeBytes: number;
+  readonly totalBytes: number;
+}
+
+/** Bounds for retaining failed `<lease>/<5>` task directories inside a live host lease. */
+export interface HostLeaseRetentionOptions {
+  readonly maxRetainBytes?: number;
+  readonly keepCount?: number;
+  readonly floorShare?: number;
+  readonly statVolume?: (path: string) => Promise<VolumeSpace>;
+}
+
+/** Outcome of settling a failed, timed-out, signalled or unretired host-lease task directory. */
+export type HostTaskFailureOutcome =
+  | {
+      readonly kind: 'retained';
+      readonly directory: string;
+      readonly verdict: HostTaskFailureVerdict;
+      readonly pruned: number;
+    }
+  | {
+      readonly kind: 'deleted-low-space';
+      readonly directory: string;
+      readonly verdict: HostTaskFailureVerdict;
+      readonly freeBytes: number;
+      readonly floorBytes: number;
+      readonly pruned: number;
+    }
+  | {
+      readonly kind: 'deleted-oversized';
+      readonly directory: string;
+      readonly verdict: HostTaskFailureVerdict;
+      readonly maxRetainBytes: number;
+      readonly pruned: number;
+    };
+
+/** Result of sweeping dead-owner orphans and excess retired failed task dirs inside a live host lease. */
+export interface HostLeaseSweepResult {
+  readonly reclaimedOrphans: readonly string[];
+  readonly prunedFailed: number;
+  readonly reaped: readonly string[];
+  readonly gaps: readonly string[];
+}
+
+async function defaultStatVolume(path: string): Promise<VolumeSpace> {
+  const fs = await statfs(path);
+  return { freeBytes: fs.bavail * fs.bsize, totalBytes: fs.blocks * fs.bsize };
+}
+
+/**
+ * Free-space floor below which no failed scratch is retained: `floorShare` of the volume, capped at `floorShare` of
+ * `RAM_TEMP_CAPACITY_BYTES` so tests running on a larger developer disk still apply the RAM-volume floor rather than
+ * requiring half of a multi-terabyte root SSD to be empty.
+ */
+function hostLeaseFloorBytes(totalBytes: number, floorShare: number): number {
+  return Math.min(Math.ceil(totalBytes * floorShare), Math.ceil(RAM_TEMP_CAPACITY_BYTES * floorShare));
+}
+
+/**
+ * Returns `true` as soon as regular-file bytes inside `directory` on `device` exceed `limit`. Uses `lstat` (never
+ * follows symlinks), stays on `device`, and tolerates `ENOENT` from concurrent removals.
+ */
+async function directoryBytesExceeds(directory: string, device: number, limit: number): Promise<boolean> {
+  let total = 0;
+  const walk = async (current: string): Promise<boolean> => {
+    const entries = await readdir(current, { withFileTypes: true }).catch((error: unknown) => {
+      const code = errorCode(error);
+      if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EACCES') return null;
+      throw error;
+    });
+    if (entries === null) return false;
+    for (const entry of entries) {
+      const child = join(current, entry.name);
+      const info = await lstat(child).catch((error: unknown) => {
+        if (errorCode(error) === 'ENOENT') return null;
+        throw error;
+      });
+      if (info === null || info.dev !== device) continue;
+      if (info.isDirectory()) {
+        if (await walk(child)) return true;
+      } else if (info.isFile()) {
+        total += info.size;
+        if (total > limit) return true;
+      }
+    }
+    return false;
+  };
+  return walk(directory);
+}
+
+/**
+ * Prune retired `<lease>/<5>` directories marked `<5>.failed` (`verdict !== 'unretired'`) inside `hostLease` down to
+ * the newest `keepCount` entries (sorted by marker `at`, then name). Returns how many directories were removed.
+ */
+async function pruneHostLeaseFailed(hostLease: RecognizedHostLease, keepCount: number): Promise<number> {
+  const entries = await readdir(hostLease.directory, { withFileTypes: true }).catch((error: unknown) => {
+    if (errorCode(error) === 'ENOENT') return [];
+    throw error;
+  });
+  const names = new Set(entries.map((entry) => entry.name));
+  const retired: { readonly name: string; readonly at: number }[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !HOST_TASK_DIR_NAME.test(entry.name) || !names.has(`${entry.name}.failed`)) {
+      continue;
+    }
+    const text = await readFile(join(hostLease.directory, `${entry.name}.failed`), 'utf8').catch((error: unknown) => {
+      if (errorCode(error) === 'ENOENT') return null;
+      throw error;
+    });
+    if (text === null) continue;
+    const marker = parseHostTaskFailure(text);
+    if (marker === undefined || marker.verdict === 'unretired') continue;
+    retired.push({ name: entry.name, at: marker.at });
+  }
+  retired.sort((a, b) => a.at - b.at || a.name.localeCompare(b.name));
+  const removeCount = Math.max(0, retired.length - Math.max(0, keepCount));
+  let removed = 0;
+  for (const target of retired.slice(0, removeCount)) {
+    await removeHostTaskDirectory(join(hostLease.directory, target.name), hostLease.device);
+    removed += 1;
+  }
+  return removed;
+}
+
+/**
+ * Settle a failed, timed-out, signalled or unretired host-lease task directory inside `hostLease`.
+ *
+ * - `unretired` always stays in place with `<5>.failed` because processes from its subtree may still write into it.
+ * - Below `floorShare` free on the volume, the directory and all other retired failed directories in `hostLease` are
+ *   deleted immediately (`deleted-low-space`).
+ * - Above `maxRetainBytes`, the directory is deleted immediately (`deleted-oversized`) while keeping the remaining
+ *   retired failed directories bounded to `keepCount`.
+ * - Otherwise `<5>.failed` is written and older retired failed directories beyond `keepCount` are pruned.
+ */
+export async function settleHostTaskFailure(
+  hostLease: RecognizedHostLease,
+  taskDirectory: string,
+  verdict: HostTaskFailureVerdict,
+  options: HostLeaseRetentionOptions = {},
+): Promise<HostTaskFailureOutcome> {
+  if (verdict === 'unretired') {
+    await writeHostTaskFailure(taskDirectory, verdict);
+    return { kind: 'retained', directory: taskDirectory, verdict, pruned: 0 };
+  }
+  const maxRetainBytes = options.maxRetainBytes ?? HOST_TASK_RETAIN_MAX_BYTES;
+  const keepCount = options.keepCount ?? ARCHIVES_KEPT;
+  const floorShare = options.floorShare ?? ARCHIVE_FLOOR_SHARE;
+  const statVolume = options.statVolume ?? defaultStatVolume;
+  const space = await statVolume(hostLease.directory);
+  const floorBytes = hostLeaseFloorBytes(space.totalBytes, floorShare);
+  if (space.freeBytes < floorBytes) {
+    await removeHostTaskDirectory(taskDirectory, hostLease.device);
+    const pruned = await pruneHostLeaseFailed(hostLease, 0);
+    return {
+      kind: 'deleted-low-space',
+      directory: taskDirectory,
+      verdict,
+      freeBytes: space.freeBytes,
+      floorBytes,
+      pruned,
+    };
+  }
+  if (await directoryBytesExceeds(taskDirectory, hostLease.device, maxRetainBytes)) {
+    await removeHostTaskDirectory(taskDirectory, hostLease.device);
+    const pruned = await pruneHostLeaseFailed(hostLease, keepCount);
+    return { kind: 'deleted-oversized', directory: taskDirectory, verdict, maxRetainBytes, pruned };
+  }
+  await writeHostTaskFailure(taskDirectory, verdict);
+  const pruned = await pruneHostLeaseFailed(hostLease, keepCount);
+  return { kind: 'retained', directory: taskDirectory, verdict, pruned };
+}
+
+/**
+ * Reclaim orphaned `<lease>/<5>` task directories inside `hostLease` whose owning pid in `<5>.owner` is dead, remove
+ * dangling sidecars, and enforce failed-task retention bounds. Never touches live concurrent tasks or unrelated files.
+ */
+export async function sweepHostLease(
+  hostLease: RecognizedHostLease,
+  subtrees: SubtreeOwner | null,
+  isAlive: (pid: number) => boolean = processIsAlive,
+  options: HostLeaseRetentionOptions = {},
+): Promise<HostLeaseSweepResult> {
+  const entries = await readdir(hostLease.directory, { withFileTypes: true }).catch((error: unknown) => {
+    if (errorCode(error) === 'ENOENT') return [];
+    throw error;
+  });
+  const dirNames = new Set(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name));
+  const allNames = new Set(entries.map((entry) => entry.name));
+  const reclaimedOrphans: string[] = [];
+  const reaped: string[] = [];
+  const gaps: string[] = [];
+
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !HOST_TASK_DIR_NAME.test(entry.name)) {
+      continue;
+    }
+    if (allNames.has(`${entry.name}.failed`) || !allNames.has(`${entry.name}.owner`)) {
+      continue;
+    }
+    const taskDir = join(hostLease.directory, entry.name);
+    const ownerText = await readFile(hostTaskOwnerPath(taskDir), 'utf8').catch((error: unknown) => {
+      if (errorCode(error) === 'ENOENT') return null;
+      throw error;
+    });
+    if (ownerText === null) continue;
+    const owner = parseHostTaskOwner(ownerText);
+    if (owner === undefined || isAlive(owner.pid)) {
+      continue;
+    }
+    const subtreeText = await readFile(subtreeRecordPath(taskDir), 'utf8').catch((error: unknown) => {
+      if (errorCode(error) === 'ENOENT') return null;
+      throw error;
+    });
+    const handle = subtreeText === null ? null : parseHandle(subtreeText);
+    if (handle !== null) {
+      if (subtrees === null) {
+        continue;
+      }
+      const retired = await subtrees.retire(handle, LEFTOVER_GRACE_MS);
+      if (retired.kind === 'retired') {
+        reaped.push(...retired.signalled.map(describeSignalled));
+        if (retired.signalledIncomplete) {
+          gaps.push(`${taskDir}: the supervisor may have ended processes it could not name`);
+        }
+        gaps.push(...retired.gaps.map((gap) => `${taskDir}: ${describeCoverageGap(gap)}`));
+      } else if (retired.kind === 'refused') {
+        if (retired.reason !== 'jobEnded' && retired.reason !== 'spentHandle') {
+          continue;
+        }
+      } else {
+        continue;
+      }
+    }
+    await removeHostTaskDirectory(taskDir, hostLease.device);
+    reclaimedOrphans.push(taskDir);
+  }
+
+  for (const entry of entries) {
+    const match = /^([A-Za-z0-9]{5})\.(owner|subtree|failed)$/.exec(entry.name);
+    if (match !== null && !dirNames.has(match[1] ?? '')) {
+      await rm(join(hostLease.directory, entry.name), { force: true });
+    }
+  }
+
+  const keepCount = options.keepCount ?? ARCHIVES_KEPT;
+  const floorShare = options.floorShare ?? ARCHIVE_FLOOR_SHARE;
+  const statVolume = options.statVolume ?? defaultStatVolume;
+  const space = await statVolume(hostLease.directory);
+  const floorBytes = hostLeaseFloorBytes(space.totalBytes, floorShare);
+  const prunedFailed = await pruneHostLeaseFailed(hostLease, space.freeBytes < floorBytes ? 0 : keepCount);
+  return { reclaimedOrphans, prunedFailed, reaped, gaps };
 }
 
 /** One coverage gap the supervisor reported for a subtree it retired, as text. */
@@ -1131,6 +1448,7 @@ export class RamTempVolume {
           if (!settled.ok) {
             return settled;
           }
+          await this.pruneArchivesIfTight(value.volume);
           if (value.candidates.length > 0) {
             const published = await this.locked(op, 'lease', async (ledger, current) => ({
               ledger: settledLedger(ledger, current, op.owner, settled.value.verdicts),
@@ -1251,6 +1569,172 @@ export class RamTempVolume {
    */
   async settleHostLease(lease: RamTempLease, subtrees: SubtreeOwner): Promise<Result<string[], RamTempError>> {
     return this.releaseWithMode(lease, false, subtrees, true);
+  }
+
+  /**
+   * Harvest finished failed task dirs (`<5>` with retired `<5>.failed`) and dead-owner orphaned `<5>` task dirs from a
+   * live host lease into the volume's `.archive` while the exec host stays alive. Brings live host-lease failures under
+   * the volume's global retention cap (`ARCHIVES_KEPT`) and free-space floor (`ARCHIVE_FLOOR_SHARE`) without waiting for
+   * exec-host retirement.
+   */
+  async harvestHostLease(lease: RamTempLease, subtrees: SubtreeOwner): Promise<Result<string[], RamTempError>> {
+    const op: Operation = {
+      owner: { pid: this.pid, token: randomUUID() },
+      subtrees,
+      request: { kind: 'host' },
+      claimed: false,
+      made: null,
+    };
+    let result: Result<string[], LockedError>;
+    try {
+      const checked = await this.locked(op, 'harvest', async (ledger, volume): Promise<Step<MountedVolume | null>> => {
+        if (ledger.lifecycle !== null) {
+          return { ledger, value: null };
+        }
+        const held = leaseOn(lease, volume);
+        if ('lost' in held) {
+          return { ledger, value: null };
+        }
+        return { ledger, value: held.on };
+      });
+      if (!checked.ok) {
+        result = checked;
+      } else if (checked.value === null) {
+        result = { ok: true, value: [] };
+      } else {
+        result = await this.harvestLiveHostLease(checked.value, lease, subtrees);
+      }
+    } catch (error) {
+      result = failed('harvest', errorText(error));
+    }
+    const ended = await this.end(op);
+    if (result.ok) {
+      return ended.ok ? result : ended;
+    }
+    const primary: RamTempError =
+      result.error.kind === 'lock-denied'
+        ? { kind: 'provision-failed', step: 'lock', detail: result.error.detail }
+        : result.error;
+    return { ok: false, error: alsoFailed(primary, ended.ok ? [] : [ended.error]) };
+  }
+
+  private async harvestLiveHostLease(
+    volume: MountedVolume,
+    lease: RamTempLease,
+    subtrees: SubtreeOwner,
+  ): Promise<Result<string[], LockedError>> {
+    const entries = await readdir(lease.directory, { withFileTypes: true }).catch((error: unknown) => {
+      if (errorCode(error) === 'ENOENT') return [];
+      throw error;
+    });
+    const names = new Set(entries.map((entry) => entry.name));
+    const hostName = basename(lease.directory);
+
+    // 1. Reclaim dead-owner `<5>` orphans inside the live host lease.
+    for (const entry of entries) {
+      if (
+        !entry.isDirectory() ||
+        !HOST_TASK_DIR_NAME.test(entry.name) ||
+        names.has(`${entry.name}.failed`) ||
+        !names.has(`${entry.name}.owner`)
+      ) {
+        continue;
+      }
+      const taskDir = join(lease.directory, entry.name);
+      const ownerText = await readFile(hostTaskOwnerPath(taskDir), 'utf8').catch((error: unknown) => {
+        if (errorCode(error) === 'ENOENT') return null;
+        throw error;
+      });
+      if (ownerText === null) continue;
+      const owner = parseHostTaskOwner(ownerText);
+      if (owner === undefined || this.isAlive(owner.pid)) {
+        continue;
+      }
+      const subtreeText = await readFile(subtreeRecordPath(taskDir), 'utf8').catch((error: unknown) => {
+        if (errorCode(error) === 'ENOENT') return null;
+        throw error;
+      });
+      const handle = subtreeText === null ? null : parseHandle(subtreeText);
+      if (handle !== null) {
+        const retired = await subtrees.retire(handle, LEFTOVER_GRACE_MS);
+        if (
+          retired.kind === 'failed' ||
+          (retired.kind === 'refused' && retired.reason !== 'jobEnded' && retired.reason !== 'spentHandle')
+        ) {
+          continue;
+        }
+      }
+      await removeHostTaskDirectory(taskDir, volume.device);
+    }
+
+    // 2. Archive retired `<5>.failed` task dirs (`verdict !== 'unretired'`) into `.archive` through global retention.
+    const failedTargets: { readonly name: string; readonly verdict: HostTaskFailureVerdict }[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !HOST_TASK_DIR_NAME.test(entry.name) || !names.has(`${entry.name}.failed`)) {
+        continue;
+      }
+      const markerText = await readFile(join(lease.directory, `${entry.name}.failed`), 'utf8').catch(
+        (error: unknown) => {
+          if (errorCode(error) === 'ENOENT') return null;
+          throw error;
+        },
+      );
+      if (markerText === null) continue;
+      const marker = parseHostTaskFailure(markerText);
+      if (marker === undefined || marker.verdict === 'unretired') continue;
+      failedTargets.push({ name: entry.name, verdict: marker.verdict });
+    }
+    failedTargets.sort((a, b) => a.name.localeCompare(b.name));
+    const archived: Archived[] = [];
+    if (failedTargets.length > 0) {
+      const inventory = await this.readInventory();
+      if (!inventory.ok) {
+        return inventory;
+      }
+      await mkdir(join(this.paths.mountpoint, ARCHIVE_DIR), { recursive: true, mode: 0o700 });
+      for (const target of failedTargets) {
+        const taskDir = join(lease.directory, target.name);
+        if (candidatesBelow(inventory.value, `${taskDir}/`).length > 0) {
+          continue;
+        }
+        const archive = `${String(Date.now()).padStart(13, '0')}-${hostName}-${target.name}`;
+        const moved = await rename(taskDir, join(this.paths.mountpoint, ARCHIVE_DIR, archive)).then(
+          () => true,
+          (error: unknown) => {
+            if (errorCode(error) === 'ENOENT') return false;
+            throw error;
+          },
+        );
+        if (!moved) continue;
+        await Promise.all([
+          rm(`${taskDir}.failed`, { force: true }),
+          rm(hostTaskOwnerPath(taskDir), { force: true }),
+          rm(subtreeRecordPath(taskDir), { force: true }),
+        ]);
+        archived.push({ directory: taskDir, archive, verdict: target.verdict });
+      }
+    }
+    if (archived.length > 0) {
+      return { ok: true, value: await this.retain(volume, archived) };
+    }
+    await this.pruneArchivesIfTight(volume);
+    return { ok: true, value: [] };
+  }
+
+  /** Drop stale archives when volume free space falls below `ARCHIVE_FLOOR_SHARE`, even when no new archive arrives. */
+  private async pruneArchivesIfTight(volume: MountedVolume): Promise<void> {
+    const fs = await statfs(this.paths.mountpoint).catch(() => null);
+    if (fs === null) return;
+    const freeBytes = fs.bavail * fs.bsize;
+    const floorBytes = Math.ceil(fs.blocks * fs.bsize * ARCHIVE_FLOOR_SHARE);
+    if (freeBytes >= floorBytes) return;
+    const root = join(this.paths.mountpoint, ARCHIVE_DIR);
+    const names = await readdir(root).catch((error: unknown) => {
+      if (errorCode(error) === 'ENOENT') return null;
+      throw error;
+    });
+    if (names === null || !names.some((name) => ARCHIVE_NAME.test(name))) return;
+    await this.retain(volume, []);
   }
 
   private async releaseWithMode(
@@ -2106,7 +2590,14 @@ export class RamTempVolume {
             );
             const verdict = markerText === null ? undefined : parseHostTaskFailure(markerText)?.verdict;
             const archive = `${String(Date.now()).padStart(13, '0')}-${candidate.name}-${taskName}`;
-            await rename(taskDir, join(this.paths.mountpoint, ARCHIVE_DIR, archive));
+            const moved = await rename(taskDir, join(this.paths.mountpoint, ARCHIVE_DIR, archive)).then(
+              () => true,
+              (error: unknown) => {
+                if (errorCode(error) === 'ENOENT') return false;
+                throw error;
+              },
+            );
+            if (!moved) continue;
             archived.push(
               verdict === undefined ? { directory: taskDir, archive } : { directory: taskDir, archive, verdict },
             );
@@ -2987,8 +3478,24 @@ async function prepareForRemoval(directory: string, device: number): Promise<voi
         throw new Error(`${directory}: chmod u+rwx failed: ${errorText(error)}`);
       });
     }
-    const entries = await readdir(directory, { withFileTypes: true });
-    const named = await lstat(directory);
+    const entries = await readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
+      if (errorCode(error) === 'ENOENT') {
+        return null;
+      }
+      throw error;
+    });
+    if (entries === null) {
+      return;
+    }
+    const named = await lstat(directory).catch((error: unknown) => {
+      if (errorCode(error) === 'ENOENT') {
+        return null;
+      }
+      throw error;
+    });
+    if (named === null) {
+      return;
+    }
     if (named.dev !== info.dev || named.ino !== info.ino) {
       throw new Error(`${directory} was replaced while it was walked; not changed further`);
     }

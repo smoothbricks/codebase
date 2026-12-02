@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { type FSWatcher, realpathSync, watch } from 'node:fs';
 import { userInfo } from 'node:os';
 import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -26,6 +26,7 @@ import {
 /** The subset of `RamTempVolume` that the host-side scratch provider drives. */
 export interface ScratchProviderVolume {
   acquireHostLease(subtrees: SubtreeOwner, workspace?: string): Promise<Result<RamTempAcquisition, RamTempError>>;
+  harvestHostLease?(lease: RamTempLease, subtrees: SubtreeOwner): Promise<Result<string[], RamTempError>>;
   settleHostLease(lease: RamTempLease, subtrees: SubtreeOwner): Promise<Result<string[], RamTempError>>;
 }
 
@@ -84,8 +85,10 @@ export async function runScratchProvider(io: ScratchProviderIO): Promise<number>
     io.stderr.write(`RAM temp volume: dead lease ${retained}\n`);
   }
   const { lease } = acquired.value;
+  const liveHarvest = startLiveHarvest(io, lease);
   io.stdout.write(`${JSON.stringify({ directory: lease.directory })}\n`);
   await waitForEof(io.stdin);
+  await liveHarvest.stop();
   const settled = await io.volume.settleHostLease(lease, io.subtrees);
   if (settled.ok) {
     for (const line of settled.value) {
@@ -96,6 +99,77 @@ export async function runScratchProvider(io: ScratchProviderIO): Promise<number>
   }
   await archiveDeletions();
   return 0;
+}
+
+/**
+ * Watch the live host lease directory with a single non-persistent kernel directory watch (kqueue on macOS) and
+ * harvest retired `<5>.failed` task directories into `.archive` as they arrive, without polling or timers.
+ */
+function startLiveHarvest(io: ScratchProviderIO, lease: RamTempLease): { stop(): Promise<void> } {
+  const harvest = io.volume.harvestHostLease?.bind(io.volume);
+  if (harvest === undefined) {
+    return { stop: () => Promise.resolve() };
+  }
+  let stopped = false;
+  let dirty = false;
+  let running: Promise<void> | null = null;
+  let watcher: FSWatcher | null = null;
+
+  const runLoop = async (): Promise<void> => {
+    while (!stopped && dirty) {
+      dirty = false;
+      try {
+        const harvested = await harvest(lease, io.subtrees);
+        if (harvested.ok) {
+          for (const line of harvested.value) {
+            io.stderr.write(`RAM temp volume: host lease ${line}\n`);
+          }
+        } else {
+          io.stderr.write(`${describeRamTempError(harvested.error)}\n`);
+        }
+      } catch (error) {
+        io.stderr.write(
+          `RAM temp volume: live host lease harvest failed: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      }
+    }
+  };
+
+  const trigger = (): void => {
+    if (stopped) return;
+    dirty = true;
+    running ??= runLoop().finally(() => {
+      running = null;
+      if (!stopped && dirty) {
+        trigger();
+      }
+    });
+  };
+
+  try {
+    watcher = watch(lease.directory, { persistent: false }, (_event, filename) => {
+      if (filename === null || filename.endsWith('.failed')) {
+        trigger();
+      }
+    });
+    watcher.on('error', () => {
+      watcher?.close();
+      watcher = null;
+    });
+  } catch {
+    watcher = null;
+  }
+
+  return {
+    async stop() {
+      stopped = true;
+      watcher?.close();
+      watcher = null;
+      if (running !== null) {
+        await running;
+      }
+    },
+  };
 }
 
 function waitForEof(stream: Readable): Promise<void> {

@@ -97,10 +97,13 @@ import {
   RAM_TEMP_CAPACITY_BYTES,
   type RamTempLease,
   RamTempVolume,
+  type RecognizedHostLease,
   ramTempPaths,
   recognizeHostLease,
+  recordHostTaskSubtree,
   removeHostTaskDirectory,
-  writeHostTaskFailure,
+  settleHostTaskFailure,
+  sweepHostLease,
 } from './ram-temp.js';
 import { createRunnerLifecycle, withFixtureLifecycle, withRunnerLifecycle } from './runner-lifecycle.js';
 import { CPU_TOKENS_ENV, runnerDemand, sizeRunner, sizeRunnerToGrant } from './runner-sizing.js';
@@ -500,7 +503,11 @@ async function runCommand(
   const chargeParallelism = lastPeak?.ok === true ? lastPeak.parallelism : null;
 
   let lease: RamTempLease | null = null;
-  let hostTaskDir: { readonly directory: string; readonly device: number } | null = null;
+  let hostTaskDir: {
+    readonly directory: string;
+    readonly device: number;
+    readonly hostLease: RecognizedHostLease;
+  } | null = null;
   let ordinaryTemp: string | null = null;
   let fixtureDirectory: string | undefined;
   let mutationCapture: Capture | undefined;
@@ -518,7 +525,26 @@ async function runCommand(
       );
     } else {
       try {
-        hostTaskDir = { directory: await createHostTaskDirectory(hostLease), device: hostLease.device };
+        const swept = await sweepHostLease(hostLease, owner);
+        for (const reaped of swept.reaped) {
+          appendStderr(
+            `RAM temp host lease: the supervisor stopped ${reaped}, which a dead task's command left running\n`,
+          );
+        }
+        for (const gap of swept.gaps) {
+          appendStderr(`RAM temp host lease: the supervisor's view of a dead task's command has a gap: ${gap}\n`);
+        }
+      } catch (error) {
+        appendStderr(
+          `RAM temp host lease ${hostLease.directory}: could not sweep stale task directories: ${error instanceof Error ? error.message : String(error)}\n`,
+        );
+      }
+      try {
+        hostTaskDir = {
+          directory: await createHostTaskDirectory(hostLease),
+          device: hostLease.device,
+          hostLease,
+        };
       } catch (error) {
         appendStderr(
           `RAM temp host lease ${hostLease.directory}: could not create task directory: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -618,6 +644,7 @@ async function runCommand(
         return;
     }
   };
+  let lifecycleFailure: OperationalCause | null = null;
   // Failed scratch remains evidence: RAM leases are archived; host-lease task dirs get `<5>.failed`; ordinary scratch stays at its reported path.
   let tempReleased: Promise<void> | null = null;
   const releaseLease = (keep: boolean, failureVerdict: HostTaskFailureVerdict = 'failed'): Promise<void> => {
@@ -675,10 +702,24 @@ async function runCommand(
         if (keep || unretired) {
           const verdict: HostTaskFailureVerdict = unretired ? 'unretired' : failureVerdict;
           try {
-            await writeHostTaskFailure(held.directory, verdict);
-            appendStderr(
-              `RAM temp host lease: task scratch retained at ${held.directory} (${verdict}); archived when this exec host retires\n`,
-            );
+            const settled = await settleHostTaskFailure(held.hostLease, held.directory, verdict);
+            switch (settled.kind) {
+              case 'retained':
+                appendStderr(
+                  `RAM temp host lease: task scratch retained at ${held.directory} (${verdict}); archived when this exec host retires\n`,
+                );
+                break;
+              case 'deleted-low-space':
+                appendStderr(
+                  `RAM temp host lease: task scratch at ${held.directory} (${verdict}) deleted: the volume has ${Math.round(settled.freeBytes / (1024 * 1024))} MiB free, below the ${Math.round(settled.floorBytes / (1024 * 1024))} MiB under which it keeps no archive\n`,
+                );
+                break;
+              case 'deleted-oversized':
+                appendStderr(
+                  `RAM temp host lease: task scratch at ${held.directory} (${verdict}) deleted: scratch exceeds ${Math.round(settled.maxRetainBytes / (1024 * 1024))} MiB retention cap\n`,
+                );
+                break;
+            }
           } catch (error) {
             appendStderr(
               `RAM temp host lease: task scratch retained at ${held.directory} (${verdict}), but marking it failed: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -728,977 +769,1000 @@ async function runCommand(
     return tempReleased;
   };
 
-  // The wait is one span line, as cowshed's own spans read. Every Nx run that inherits no pool serves its own
-  // (`run-cpu-pool.ts`), so a task takes its tokens from a parent's pool; a command that inherits none runs exactly as
-  // asked and nothing is said.
-  const cores = availableParallelism();
-  const mbx = mbxPool(process.env);
-  const demand = runnerDemand(requested, options.parallelism, cores, process.env, options.env);
-  const asked = Date.now();
-  // A pool that answered and refused is a live budget, and running beside it would count the run twice: the run fails
-  // instead. A pool whose endpoint is gone (its holder exited) lends nothing, and the run goes on as asked.
-  const parent = await askParentPool(inherited, {
-    want: demand.want,
-    charge,
-    parallelism: chargeParallelism,
-    alone: attempt.alone,
-    task: context.record?.task.id,
-    gated: demand.kind === 'nextest' && process.env[TEST_GATE_SERVED_ENV] === '1',
-  });
-  for (const said of parent.said) appendStderr(said);
-  const { grant, refusal: parentRefusal, wait: parentWait } = parent;
-  const waitedMs = Date.now() - asked;
-  let cpu: BoundedExecRecord['cpu'];
-  let sized: { command: string; env: Record<string, string> } = { command: requested, env: {} };
-  // With mbx the leaf's admission is mbx's one pool, not a parent's tokens. A leaf mbx does not admit itself asks for
-  // its runner's count, a maximum, and its runner runs on the cores it is granted, which only the command learns
-  // (specs/cowshed/05_gateway.md, "Parallelism inside a job"). No grant and no sub-pool beside it.
-  const leaf = mbx === null ? null : mbxLeaf(mbx, demand, requested, process.env[TEST_GATE_SERVED_ENV] === '1');
-  // A nextest leaf granted fewer of its parent pool's tokens than it asked takes the case gate where the run's mbx
-  // gates cases: its runner starts every thread of its ask, and a case that finds no token of the grant free asks the
-  // pool for one of its own (specs/cowshed/05_gateway.md, "A case starts on a core", Inside a hold).
-  const lender =
-    grant !== null &&
-    inherited !== null &&
-    demand.kind === 'nextest' &&
-    grant.tokens < demand.want &&
-    process.env[TEST_GATE_SERVED_ENV] === '1'
-      ? { own: grant.tokens, pool: inherited }
-      : null;
-  if (grant !== null) {
-    sized = sizeRunner(demand, requested, grant.tokens, lender !== null);
-    cpu = { tokens: grant.tokens, want: demand.want, waitedMs };
-    for (const said of describeGrant(grant, { waitedMs, want: demand.want, runner: demand.kind, charge })) {
-      appendStderr(said);
-    }
-  } else if (leaf?.kind === 'reserve') {
-    sized = { command: sizeRunnerToGrant(leaf.demand, requested, leaf.gated), env: {} };
-  } else if (leaf !== null) {
-    sized = sizeRunner(demand, requested, demand.want);
-  }
-  // The run's sub-pool and grant are given back exactly once, however the run ends. The sub-pool closes first, so no
-  // descendant still draws on tokens the grant has returned. A reserved leaf's mbx grant covers the leaf's conclusion,
-  // its subtree's retirement included (11_shell.md), so it goes back after `releaseLease`.
-  let pool: CpuPool | null = null;
-  let reservation: Reservation | null = null;
-  const releaseReservation = (): void => reservation?.release();
-  // A gated nextest leaf's case gate (case-gate.ts; specs/cowshed/05_gateway.md, "A case starts on a core"): served
-  // before the command starts, decided from the leaf's grant on, and closed once the command is gone, when every core a
-  // case still holds goes back to the pool and the leaf says what its cases ran on.
-  let caseGate: CaseGateServer | null = null;
-  let gated: GatedCases | null = null;
-  let caseGateClosed: Promise<void> | null = null;
-  const closeCaseGate = (): Promise<void> => {
-    caseGateClosed ??= (async () => {
-      const left = (await caseGate?.close()) ?? null;
-      if (left !== null) appendStderr(`bounded-exec: ${left}\n`);
-      const decided = gated;
-      if (decided === null) return;
-      // A run that ended whole is ending now; one stopped early began to end before its teardown (`terminate`).
-      decided.cases.ending();
-      decided.releaseAll();
-      const { own, lent, queued, runningAtEnd, lentCoreMs, waitedCaseMs } = decided.cases.summary();
-      tell(
-        `cowshed: ${grant !== null ? 'cpu-pool' : 'mbx reserve'} cases own=${own} lent=${lent} queued=${queued} running_at_end=${runningAtEnd} lent_core_s=${Math.round(lentCoreMs / 1000)} waited_case_s=${Math.round(waitedCaseMs / 1000)}\n`,
-      );
-    })();
-    return caseGateClosed;
+  // A termination signal arriving before the child spawns (for example while waiting in askParentPool or setting up
+  // fixtures) would otherwise exit without cleaning up the leased `<lease>/<5>` directory.
+  let earlyCleanup = (): Promise<void> => releaseLease(false);
+  const onEarlyTerminationSignal = (signal: NodeJS.Signals): void => {
+    removeEarlySignalHandlers();
+    void earlyCleanup().finally(() => process.kill(process.pid, signal));
   };
-  // The run's progress channel (progress-channel.ts), served when the run has an idle bound for its records to restart,
-  // and closed once its command is gone. A channel that leaves its socket behind says so; the run's verdict stands.
-  let progressChannel: ProgressChannel | null = null;
-  let progressClosed: Promise<void> | null = null;
-  const closeProgress = (): Promise<void> => {
-    progressClosed ??= (async () => {
-      const left = (await progressChannel?.close()) ?? null;
-      if (left !== null) appendStderr(`bounded-exec: ${left}\n`);
-    })();
-    return progressClosed;
+  const onEarlySigint = (): void => onEarlyTerminationSignal('SIGINT');
+  const onEarlySigterm = (): void => onEarlyTerminationSignal('SIGTERM');
+  const onEarlySighup = (): void => onEarlyTerminationSignal('SIGHUP');
+  const removeEarlySignalHandlers = (): void => {
+    process.removeListener('SIGINT', onEarlySigint);
+    process.removeListener('SIGTERM', onEarlySigterm);
+    process.removeListener('SIGHUP', onEarlySighup);
   };
-  let cpuReleased: Promise<void> | null = null;
-  const releaseCpu = (): Promise<void> => {
-    cpuReleased ??= (async () => {
-      try {
-        const outcome = await pool?.close();
-        if (outcome !== undefined && !outcome.ok) {
-          state.poolCloseError = outcome.error;
-          appendStderr(`cowshed: cpu pool did not close cleanly: ${outcome.error}\n`);
-        }
-      } finally {
-        grant?.release();
-      }
-    })();
-    return cpuReleased;
-  };
-  const queue = new AdmissionObservation({
-    over: () => state.settled || state.expiry !== null,
-    pid: () => child.pid,
-    environment: () => mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env),
-    tell,
-    step: (event) => stepTo(event),
-    testing: () => isTesting(),
-    awakeNow,
-    queueHost,
-  });
-  // Records the run's verdict when it has a task to record as. An `expiry` is set only when a bound ended the run.
-  // Observation and ownership failures remain operational even after valid queue evidence; cancellation alone does not.
-  const recordRun = async (
-    exitCode: number,
-    expiry: ExpiredBound | null,
-    elapsedMs: number,
-    operational: OperationalCause | null,
-    noSpace: NoSpaceSighting | null,
-    lockWaits: readonly LockWait[],
-    cpuRising: readonly CpuRise[],
-    peakBytes: number | null,
-  ): Promise<void> => {
-    if (context.record === undefined) {
-      return;
-    }
-    const { task, directory: recordDirectory } = context.record;
-    const report = await readJunitReport(
-      recordDirectory,
-      requested.search(BUN_TEST) !== -1 && resultWriter !== null
-        ? (results) => {
-            const error = resultWriter?.reconcile(results) ?? null;
-            if (error !== null) {
-              resultFailure ??= error;
-              appendStderr(`bounded-exec: ${error}\n`);
-            }
-          }
-        : undefined,
-    ).finally(async () => {
-      const error = (await resultWriter?.close()) ?? null;
-      if (error !== null) {
-        resultFailure ??= error;
-        appendStderr(`bounded-exec: ${error}\n`);
-      }
-    });
-    const admissionQueue = queue.queueWait(reservation !== null);
-    const cause: OperationalCause | null =
-      operational ?? (resultFailure === null ? null : { kind: 'executor', message: resultFailure });
-    const verdict =
-      cause !== null
-        ? judgeOperationalFailure(exitCode, report, cause)
-        : judgeRun({
-            exitCode,
-            elapsedMs,
-            expiry,
-            report,
-            noSpace,
-            lockWaits,
-            cpuRising,
-            admissionQueue,
-          });
-    if (verdict.outcome === 'bound' && verdict.bound === 'test') {
-      appendStderr(`Every failing test failed only on its per-test timeout: ${verdict.tests.join(', ')}\n`);
-    }
-    await writeRecord(recordDirectory, {
-      task: task.id,
-      hash: task.hash,
-      verdict,
-      ...(cpu ? { cpu } : {}),
-      ...(parentWait ? { cpuWait: parentWait } : {}),
-      peakBytes,
-    });
-  };
-  // A run refused before its command starts says why, gives back its grant and RAM, and records the failure.
-  const refuse = async (message: string): Promise<BoundedExecResult> => {
-    appendStderr(message);
-    await releaseCpu();
-    await closeProgress();
-    await closeCaseGate();
-    // The command never started, so its lease holds nothing of its own to keep.
-    await releaseLease(false);
-    await recordRun(1, null, Date.now() - asked, { kind: 'executor', message: message.trim() }, null, [], [], null);
-    return { success: false, terminalOutput: outputChunks.join('') };
-  };
-  if (parentRefusal !== null) {
-    return refuse(`cowshed: cpu-pool parent pool refused: ${parentRefusal}; refusing to run the command\n`);
-  }
-  // A reserved leaf takes its cores from its Nx run's mbx reservation endpoint (mbx-reservations.ts). A run that serves
-  // none said why in its own output, which a gate's failures-only output never shows, so the refusal says it too; the
-  // leaf does not run beside the pool.
-  const endpoint = leaf?.kind === 'reserve' ? runEndpoint(process.env) : null;
-  if (endpoint !== null && endpoint.kind !== 'served') {
-    return refuse(
-      `cowshed: a reserved leaf takes its cores from its Nx run's mbx reservation endpoint, and ${RESERVATIONS_ENV} names none: ${describeUnserved(endpoint)}; refusing to run the command\n`,
-    );
-  }
-  const reserved = leaf?.kind === 'reserve' && endpoint?.kind === 'served' ? { leaf, endpoint: endpoint.socket } : null;
+  process.on('SIGINT', onEarlySigint);
+  process.on('SIGTERM', onEarlySigterm);
+  process.on('SIGHUP', onEarlySighup);
 
-  // A granted run serves a sub-pool of its own grant, so its descendants draw from that and never from above it.
-  // A pool that cannot be set up refuses the run: no granted command runs beside its grant.
-  if (grant !== null) {
-    const created = await createCpuPool(grant.tokens, grant.closed, null);
-    if (!created.ok) {
-      return refuse(`cowshed: cpu pool unavailable: ${created.error}; refusing to run the command\n`);
-    }
-    pool = created.pool;
-  }
-  // A running test reports its own progress on the run's progress channel, and each record restarts the idle bound as a
-  // finished test does; a record that is not one fails the run as a broken reporter. A run with no idle bound has
-  // nothing for a record to restart and is served none. Only the command learns the socket, from its environment, so
-  // these handlers run after it is spawned and its bounds are wired below.
-  if (idleTimeoutMs !== undefined) {
-    const served = await serveProgressChannel({
-      moved: () => {
-        if (fixtureDone) stepTo({ kind: 'reported', at: awakeNow(), testing: isTesting() });
-      },
-      invalid: (detail) => {
-        if (lifecycleFailure !== null || state.expiry !== null || state.settled) return;
-        lifecycleFailure = { kind: 'executor', message: `progress channel: ${detail}` };
-        appendStderr(`bounded-exec: ${lifecycleFailure.message}\n`);
-        termination = terminate();
-      },
+  try {
+    // The wait is one span line, as cowshed's own spans read. Every Nx run that inherits no pool serves its own
+    // (`run-cpu-pool.ts`), so a task takes its tokens from a parent's pool; a command that inherits none runs exactly as
+    // asked and nothing is said.
+    const cores = availableParallelism();
+    const mbx = mbxPool(process.env);
+    const demand = runnerDemand(requested, options.parallelism, cores, process.env, options.env);
+    const asked = Date.now();
+    // A pool that answered and refused is a live budget, and running beside it would count the run twice: the run fails
+    // instead. A pool whose endpoint is gone (its holder exited) lends nothing, and the run goes on as asked.
+    const parent = await askParentPool(inherited, {
+      want: demand.want,
+      charge,
+      parallelism: chargeParallelism,
+      alone: attempt.alone,
+      task: context.record?.task.id,
+      gated: demand.kind === 'nextest' && process.env[TEST_GATE_SERVED_ENV] === '1',
     });
-    if (!served.ok) {
-      return refuse(
-        `bounded-exec: the run's progress channel could not be served (${served.error}); refusing to run the command\n`,
-      );
+    for (const said of parent.said) appendStderr(said);
+    const { grant, refusal: parentRefusal, wait: parentWait } = parent;
+    const waitedMs = Date.now() - asked;
+    let cpu: BoundedExecRecord['cpu'];
+    let sized: { command: string; env: Record<string, string> } = { command: requested, env: {} };
+    // With mbx the leaf's admission is mbx's one pool, not a parent's tokens. A leaf mbx does not admit itself asks for
+    // its runner's count, a maximum, and its runner runs on the cores it is granted, which only the command learns
+    // (specs/cowshed/05_gateway.md, "Parallelism inside a job"). No grant and no sub-pool beside it.
+    const leaf = mbx === null ? null : mbxLeaf(mbx, demand, requested, process.env[TEST_GATE_SERVED_ENV] === '1');
+    // A nextest leaf granted fewer of its parent pool's tokens than it asked takes the case gate where the run's mbx
+    // gates cases: its runner starts every thread of its ask, and a case that finds no token of the grant free asks the
+    // pool for one of its own (specs/cowshed/05_gateway.md, "A case starts on a core", Inside a hold).
+    const lender =
+      grant !== null &&
+      inherited !== null &&
+      demand.kind === 'nextest' &&
+      grant.tokens < demand.want &&
+      process.env[TEST_GATE_SERVED_ENV] === '1'
+        ? { own: grant.tokens, pool: inherited }
+        : null;
+    if (grant !== null) {
+      sized = sizeRunner(demand, requested, grant.tokens, lender !== null);
+      cpu = { tokens: grant.tokens, want: demand.want, waitedMs };
+      for (const said of describeGrant(grant, { waitedMs, want: demand.want, runner: demand.kind, charge })) {
+        appendStderr(said);
+      }
+    } else if (leaf?.kind === 'reserve') {
+      sized = { command: sizeRunnerToGrant(leaf.demand, requested, leaf.gated), env: {} };
+    } else if (leaf !== null) {
+      sized = sizeRunner(demand, requested, demand.want);
     }
-    progressChannel = served.channel;
-  }
-  // A case that arrives before the leaf's grant has no core to take and no leaf to wait for: its connection is refused,
-  // and its shim fails it by name.
-  if (reserved?.leaf.gated === true || lender !== null) {
-    const served = await serveCaseGate({
-      arrived: (id) => gated?.cases.arrived(id) ?? false,
-      ended: (id) => gated?.cases.ended(id),
-      invalid: (detail) => {
-        if (lifecycleFailure !== null || state.expiry !== null || state.settled) return;
-        lifecycleFailure = { kind: 'executor', message: `case gate: ${detail}` };
-        appendStderr(`bounded-exec: ${lifecycleFailure.message}\n`);
-        termination = terminate();
-      },
+    // The run's sub-pool and grant are given back exactly once, however the run ends. The sub-pool closes first, so no
+    // descendant still draws on tokens the grant has returned. A reserved leaf's mbx grant covers the leaf's conclusion,
+    // its subtree's retirement included (11_shell.md), so it goes back after `releaseLease`.
+    let pool: CpuPool | null = null;
+    let reservation: Reservation | null = null;
+    const releaseReservation = (): void => reservation?.release();
+    // A gated nextest leaf's case gate (case-gate.ts; specs/cowshed/05_gateway.md, "A case starts on a core"): served
+    // before the command starts, decided from the leaf's grant on, and closed once the command is gone, when every core a
+    // case still holds goes back to the pool and the leaf says what its cases ran on.
+    let caseGate: CaseGateServer | null = null;
+    let gated: GatedCases | null = null;
+    let caseGateClosed: Promise<void> | null = null;
+    const closeCaseGate = (): Promise<void> => {
+      caseGateClosed ??= (async () => {
+        const left = (await caseGate?.close()) ?? null;
+        if (left !== null) appendStderr(`bounded-exec: ${left}\n`);
+        const decided = gated;
+        if (decided === null) return;
+        // A run that ended whole is ending now; one stopped early began to end before its teardown (`terminate`).
+        decided.cases.ending();
+        decided.releaseAll();
+        const { own, lent, queued, runningAtEnd, lentCoreMs, waitedCaseMs } = decided.cases.summary();
+        tell(
+          `cowshed: ${grant !== null ? 'cpu-pool' : 'mbx reserve'} cases own=${own} lent=${lent} queued=${queued} running_at_end=${runningAtEnd} lent_core_s=${Math.round(lentCoreMs / 1000)} waited_case_s=${Math.round(waitedCaseMs / 1000)}\n`,
+        );
+      })();
+      return caseGateClosed;
+    };
+    // The run's progress channel (progress-channel.ts), served when the run has an idle bound for its records to restart,
+    // and closed once its command is gone. A channel that leaves its socket behind says so; the run's verdict stands.
+    let progressChannel: ProgressChannel | null = null;
+    let progressClosed: Promise<void> | null = null;
+    const closeProgress = (): Promise<void> => {
+      progressClosed ??= (async () => {
+        const left = (await progressChannel?.close()) ?? null;
+        if (left !== null) appendStderr(`bounded-exec: ${left}\n`);
+      })();
+      return progressClosed;
+    };
+    let cpuReleased: Promise<void> | null = null;
+    const releaseCpu = (): Promise<void> => {
+      cpuReleased ??= (async () => {
+        try {
+          const outcome = await pool?.close();
+          if (outcome !== undefined && !outcome.ok) {
+            state.poolCloseError = outcome.error;
+            appendStderr(`cowshed: cpu pool did not close cleanly: ${outcome.error}\n`);
+          }
+        } finally {
+          grant?.release();
+        }
+      })();
+      return cpuReleased;
+    };
+    const queue = new AdmissionObservation({
+      over: () => state.settled || state.expiry !== null,
+      pid: () => child.pid,
+      environment: () => mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env),
+      tell,
+      step: (event) => stepTo(event),
+      testing: () => isTesting(),
+      awakeNow,
+      queueHost,
     });
-    if (!served.ok) {
+    // Records the run's verdict when it has a task to record as. An `expiry` is set only when a bound ended the run.
+    // Observation and ownership failures remain operational even after valid queue evidence; cancellation alone does not.
+    const recordRun = async (
+      exitCode: number,
+      expiry: ExpiredBound | null,
+      elapsedMs: number,
+      operational: OperationalCause | null,
+      noSpace: NoSpaceSighting | null,
+      lockWaits: readonly LockWait[],
+      cpuRising: readonly CpuRise[],
+      peakBytes: number | null,
+    ): Promise<void> => {
+      if (context.record === undefined) {
+        return;
+      }
+      const { task, directory: recordDirectory } = context.record;
+      const report = await readJunitReport(
+        recordDirectory,
+        requested.search(BUN_TEST) !== -1 && resultWriter !== null
+          ? (results) => {
+              const error = resultWriter?.reconcile(results) ?? null;
+              if (error !== null) {
+                resultFailure ??= error;
+                appendStderr(`bounded-exec: ${error}\n`);
+              }
+            }
+          : undefined,
+      ).finally(async () => {
+        const error = (await resultWriter?.close()) ?? null;
+        if (error !== null) {
+          resultFailure ??= error;
+          appendStderr(`bounded-exec: ${error}\n`);
+        }
+      });
+      const admissionQueue = queue.queueWait(reservation !== null);
+      const cause: OperationalCause | null =
+        operational ?? (resultFailure === null ? null : { kind: 'executor', message: resultFailure });
+      const verdict =
+        cause !== null
+          ? judgeOperationalFailure(exitCode, report, cause)
+          : judgeRun({
+              exitCode,
+              elapsedMs,
+              expiry,
+              report,
+              noSpace,
+              lockWaits,
+              cpuRising,
+              admissionQueue,
+            });
+      if (verdict.outcome === 'bound' && verdict.bound === 'test') {
+        appendStderr(`Every failing test failed only on its per-test timeout: ${verdict.tests.join(', ')}\n`);
+      }
+      await writeRecord(recordDirectory, {
+        task: task.id,
+        hash: task.hash,
+        verdict,
+        ...(cpu ? { cpu } : {}),
+        ...(parentWait ? { cpuWait: parentWait } : {}),
+        peakBytes,
+      });
+    };
+    // A run refused before its command starts says why, gives back its grant and RAM, and records the failure.
+    earlyCleanup = async () => {
+      await releaseCpu();
+      await closeProgress();
+      await closeCaseGate();
+      await releaseLease(false);
+    };
+    const refuse = async (message: string): Promise<BoundedExecResult> => {
+      removeEarlySignalHandlers();
+      appendStderr(message);
+      await releaseCpu();
+      await closeProgress();
+      await closeCaseGate();
+      // The command never started, so its lease holds nothing of its own to keep.
+      await releaseLease(false);
+      await recordRun(1, null, Date.now() - asked, { kind: 'executor', message: message.trim() }, null, [], [], null);
+      return { success: false, terminalOutput: outputChunks.join('') };
+    };
+    if (parentRefusal !== null) {
+      return refuse(`cowshed: cpu-pool parent pool refused: ${parentRefusal}; refusing to run the command\n`);
+    }
+    // A reserved leaf takes its cores from its Nx run's mbx reservation endpoint (mbx-reservations.ts). A run that serves
+    // none said why in its own output, which a gate's failures-only output never shows, so the refusal says it too; the
+    // leaf does not run beside the pool.
+    const endpoint = leaf?.kind === 'reserve' ? runEndpoint(process.env) : null;
+    if (endpoint !== null && endpoint.kind !== 'served') {
       return refuse(
-        `bounded-exec: the leaf's case gate could not be served (${served.error}); refusing to run the command\n`,
+        `cowshed: a reserved leaf takes its cores from its Nx run's mbx reservation endpoint, and ${RESERVATIONS_ENV} names none: ${describeUnserved(endpoint)}; refusing to run the command\n`,
       );
     }
-    caseGate = served.gate;
-    if (lender !== null) {
-      const gate = served.gate;
-      gated = gateCases(
-        lender.own,
-        lastWalls,
-        (id) => gate.start(id),
-        (id, left) => lendParentToken(lender.pool, `nextest:${id}`, left),
-      );
+    const reserved =
+      leaf?.kind === 'reserve' && endpoint?.kind === 'served' ? { leaf, endpoint: endpoint.socket } : null;
+
+    // A granted run serves a sub-pool of its own grant, so its descendants draw from that and never from above it.
+    // A pool that cannot be set up refuses the run: no granted command runs beside its grant.
+    if (grant !== null) {
+      const created = await createCpuPool(grant.tokens, grant.closed, null);
+      if (!created.ok) {
+        return refuse(`cowshed: cpu pool unavailable: ${created.error}; refusing to run the command\n`);
+      }
+      pool = created.pool;
     }
-  }
-  const native = directory === null ? { command: sized.command, env: {} } : withTestResultReport(sized.command);
-  const command =
-    directory === null
-      ? withProgressReport(native.command)
-      : await withJunitReport(withProgressReport(native.command), directory);
-  // A runner bounded-exec cannot see in the command (a script that spawns `bun test`) writes its JUnit report to this
-  // path when it is set. The grant's sizing outranks the target's own environment: the runner may use what it was
-  // granted, not what it was configured with. The sub-pool's environment comes last: a descendant reads only the pool
-  // this run serves.
-  const env: Record<string, string> = {
-    ...(directory === null ? {} : { [JUNIT_REPORT_ENV]: join(directory, JUNIT_FILE) }),
-    ...targetEnv(options.env, appendStderr),
-    ...sized.env,
-    ...native.env,
-    ...(pool?.environment ?? {}),
-    ...(await grantMemoryEnvironment(grant?.charged ?? null, process.env)),
-    ...(leaf?.kind === 'cargo' ? { MBX_GRANT_FD: String(MBX_GRANT_FD) } : {}),
-    ...(progressChannel === null ? {} : { [PROGRESS_SOCKET_ENV]: progressChannel.socket }),
-    ...(caseGate === null ? {} : { [TEST_GATE_ENV]: caseGate.socket }),
-  };
-  // A fixture rides as segment 0 of the lifecycle. Without the channel (Windows) it is plain shell text ahead
-  // of the command: the progress bound runs during it and its own ceiling does not. Under mbx a reserved leaf's
-  // fixture runs before its reservation, its ceiling from spawn (`withReservationAfterFixture`); a leaf that names its
-  // units counts them at the end of that segment, its fixture's own output on stderr (`withCountedReservation`).
-  const counted =
-    process.platform !== 'win32' && leaf?.kind === 'reserve' && fixture !== null && options.unitsCommand !== undefined;
-  const segment =
-    fixture === null ? null : counted ? `{ ${fixture.command}; } >&2 && ${options.unitsCommand}` : fixture.command;
-  const fixtureHooked =
-    process.platform === 'win32' || segment === null ? null : withFixtureLifecycle(segment, command);
-  const hooked = process.platform === 'win32' ? null : (fixtureHooked ?? withRunnerLifecycle(command));
-  const lifecycle = hooked === null ? null : createRunnerLifecycle(hooked.runners);
-  let lifecycleFailure: OperationalCause | null = null;
-  /** Why the executor ended or failed the run whatever its command did, if it did: the verdict's operational cause. */
-  /** The cause the executor ended the command for, if it ended it (closures set `lifecycleFailure`). */
-  const endedFor = (): OperationalCause | null => lifecycleFailure;
-  const operationalCause = (): OperationalCause | null =>
-    endedFor() ??
-    (state.poolCloseError !== null
-      ? { kind: 'executor', message: `cpu pool did not close cleanly: ${state.poolCloseError}` }
-      : state.retireError !== null
-        ? { kind: 'executor', message: `could not retire the command's processes: ${state.retireError}` }
-        : null);
-  const isTesting = (): boolean => lifecycleFailure !== null || (lifecycle?.isTesting() ?? true);
-  const startedAt = Date.now();
-  // With a supervisor, `cowshed subtree-root` asks it for a handle on itself, writes the answer to the handle
-  // descriptor, and execs `/bin/sh -c command` in the same process: the command's pid, group and life are unchanged.
-  const unadmitted = hooked?.command ?? (segment === null ? command : `${segment} && ${command}`);
-  const shellCommand =
-    leaf?.kind === 'reserve' && fixtureHooked !== null
-      ? (counted ? withCountedReservation : withReservationAfterFixture)(
-          fixtureHooked.fixture,
-          fixtureHooked.main,
-          leaf,
-        )
-      : withMbxLeaf(unadmitted, leaf);
-  // Only leaves known to be scheduled can exclude zero-hold time. Others keep lifecycle hang protection.
-  const queued = mbxIdleGated(leaf, sized.command, { ...process.env, ...env });
-  // fd 4 is unused without a subtree admission, so mbx's descriptor takes fd 5 either way: a Cargo leaf's admission
-  // stream, or a reserved leaf's ask for cores and their count (mbx-pool.ts, `MBX_GRANT_FD`).
-  const grantSlots: IOType[] = leaf !== null ? ['ignore', 'pipe'] : [];
-  const rootGrantSlot: IOType[] = leaf !== null ? ['pipe'] : [];
-  const root = owner?.rootArgv(shellCommand);
-  // The command's own descriptors past stderr, from fd 3: the lifecycle channel, the subtree admission, mbx's grant.
-  const descriptors: IOType[] =
-    root === undefined
-      ? hooked === null && leaf === null
-        ? []
-        : [hooked === null ? 'ignore' : 'pipe', ...grantSlots]
-      : [hooked === null ? 'ignore' : 'pipe', 'pipe', ...rootGrantSlot];
-  // A run that records its verdict records its command's peak too: the command runs under a waiter that reports it.
-  const waiter = context.record === undefined ? null : peakWaiter();
-  const measured =
-    waiter?.kind === 'waiter'
-      ? underWaiter(waiter.runtime, root?.file ?? '/bin/sh', root?.args ?? ['-c', shellCommand], descriptors)
-      : null;
-  let child: ChildProcess;
-  if (fixture !== null) {
-    try {
-      fixtureDirectory = await mkdtemp(
-        resolvePath(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp ?? tmpdir(), 'smoo-fixture-'),
-      );
-      env[FIXTURE_DIRECTORY_ENV] = fixtureDirectory;
-      env[FIXTURE_STORE_ENV] = join(workspaceDataDirectoryForWorkspace(context.root), 'native-fixture-metadata');
-    } catch (error) {
-      return refuse(`bounded-exec: could not create fixture scratch: ${String(error)}\n`);
+    // A running test reports its own progress on the run's progress channel, and each record restarts the idle bound as a
+    // finished test does; a record that is not one fails the run as a broken reporter. A run with no idle bound has
+    // nothing for a record to restart and is served none. Only the command learns the socket, from its environment, so
+    // these handlers run after it is spawned and its bounds are wired below.
+    if (idleTimeoutMs !== undefined) {
+      const served = await serveProgressChannel({
+        moved: () => {
+          if (fixtureDone) stepTo({ kind: 'reported', at: awakeNow(), testing: isTesting() });
+        },
+        invalid: (detail) => {
+          if (lifecycleFailure !== null || state.expiry !== null || state.settled) return;
+          lifecycleFailure = { kind: 'executor', message: `progress channel: ${detail}` };
+          appendStderr(`bounded-exec: ${lifecycleFailure.message}\n`);
+          termination = terminate();
+        },
+      });
+      if (!served.ok) {
+        return refuse(
+          `bounded-exec: the run's progress channel could not be served (${served.error}); refusing to run the command\n`,
+        );
+      }
+      progressChannel = served.channel;
     }
-    if (options.templateClones === true) {
-      try {
-        templateDirectory = await mkdtemp(join(TEMPLATE_PARENT, `${TEMPLATE_PREFIX}${process.pid}-templates-`));
-        env[TEMPLATE_DIRECTORY_ENV] = templateDirectory;
-      } catch (error) {
-        return refuse(`bounded-exec: could not create the test template directory: ${String(error)}\n`);
+    // A case that arrives before the leaf's grant has no core to take and no leaf to wait for: its connection is refused,
+    // and its shim fails it by name.
+    if (reserved?.leaf.gated === true || lender !== null) {
+      const served = await serveCaseGate({
+        arrived: (id) => gated?.cases.arrived(id) ?? false,
+        ended: (id) => gated?.cases.ended(id),
+        invalid: (detail) => {
+          if (lifecycleFailure !== null || state.expiry !== null || state.settled) return;
+          lifecycleFailure = { kind: 'executor', message: `case gate: ${detail}` };
+          appendStderr(`bounded-exec: ${lifecycleFailure.message}\n`);
+          termination = terminate();
+        },
+      });
+      if (!served.ok) {
+        return refuse(
+          `bounded-exec: the leaf's case gate could not be served (${served.error}); refusing to run the command\n`,
+        );
+      }
+      caseGate = served.gate;
+      if (lender !== null) {
+        const gate = served.gate;
+        gated = gateCases(
+          lender.own,
+          lastWalls,
+          (id) => gate.start(id),
+          (id, left) => lendParentToken(lender.pool, `nextest:${id}`, left),
+        );
       }
     }
-  }
-  if (options.mutationReport !== undefined) {
-    try {
-      mutationCapture = await openCapture(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp ?? tmpdir());
-      env[MUTATION_REPORT_ENV] = mutationCapture.path;
-    } catch (error) {
-      return refuse(`bounded-exec: could not create the mutation report capture: ${String(error)}\n`);
+    const native = directory === null ? { command: sized.command, env: {} } : withTestResultReport(sized.command);
+    const command =
+      directory === null
+        ? withProgressReport(native.command)
+        : await withJunitReport(withProgressReport(native.command), directory);
+    // A runner bounded-exec cannot see in the command (a script that spawns `bun test`) writes its JUnit report to this
+    // path when it is set. The grant's sizing outranks the target's own environment: the runner may use what it was
+    // granted, not what it was configured with. The sub-pool's environment comes last: a descendant reads only the pool
+    // this run serves.
+    const env: Record<string, string> = {
+      ...(directory === null ? {} : { [JUNIT_REPORT_ENV]: join(directory, JUNIT_FILE) }),
+      ...targetEnv(options.env, appendStderr),
+      ...sized.env,
+      ...native.env,
+      ...(pool?.environment ?? {}),
+      ...(await grantMemoryEnvironment(grant?.charged ?? null, process.env)),
+      ...(leaf?.kind === 'cargo' ? { MBX_GRANT_FD: String(MBX_GRANT_FD) } : {}),
+      ...(progressChannel === null ? {} : { [PROGRESS_SOCKET_ENV]: progressChannel.socket }),
+      ...(caseGate === null ? {} : { [TEST_GATE_ENV]: caseGate.socket }),
+    };
+    // A fixture rides as segment 0 of the lifecycle. Without the channel (Windows) it is plain shell text ahead
+    // of the command: the progress bound runs during it and its own ceiling does not. Under mbx a reserved leaf's
+    // fixture runs before its reservation, its ceiling from spawn (`withReservationAfterFixture`); a leaf that names its
+    // units counts them at the end of that segment, its fixture's own output on stderr (`withCountedReservation`).
+    const counted =
+      process.platform !== 'win32' &&
+      leaf?.kind === 'reserve' &&
+      fixture !== null &&
+      options.unitsCommand !== undefined;
+    const segment =
+      fixture === null ? null : counted ? `{ ${fixture.command}; } >&2 && ${options.unitsCommand}` : fixture.command;
+    const fixtureHooked =
+      process.platform === 'win32' || segment === null ? null : withFixtureLifecycle(segment, command);
+    const hooked = process.platform === 'win32' ? null : (fixtureHooked ?? withRunnerLifecycle(command));
+    const lifecycle = hooked === null ? null : createRunnerLifecycle(hooked.runners);
+    /** Why the executor ended or failed the run whatever its command did, if it did: the verdict's operational cause. */
+    /** The cause the executor ended the command for, if it ended it (closures set `lifecycleFailure`). */
+    const endedFor = (): OperationalCause | null => lifecycleFailure;
+    const operationalCause = (): OperationalCause | null =>
+      endedFor() ??
+      (state.poolCloseError !== null
+        ? { kind: 'executor', message: `cpu pool did not close cleanly: ${state.poolCloseError}` }
+        : state.retireError !== null
+          ? { kind: 'executor', message: `could not retire the command's processes: ${state.retireError}` }
+          : null);
+    const isTesting = (): boolean => lifecycleFailure !== null || (lifecycle?.isTesting() ?? true);
+    const startedAt = Date.now();
+    // With a supervisor, `cowshed subtree-root` asks it for a handle on itself, writes the answer to the handle
+    // descriptor, and execs `/bin/sh -c command` in the same process: the command's pid, group and life are unchanged.
+    const unadmitted = hooked?.command ?? (segment === null ? command : `${segment} && ${command}`);
+    const shellCommand =
+      leaf?.kind === 'reserve' && fixtureHooked !== null
+        ? (counted ? withCountedReservation : withReservationAfterFixture)(
+            fixtureHooked.fixture,
+            fixtureHooked.main,
+            leaf,
+          )
+        : withMbxLeaf(unadmitted, leaf);
+    // Only leaves known to be scheduled can exclude zero-hold time. Others keep lifecycle hang protection.
+    const queued = mbxIdleGated(leaf, sized.command, { ...process.env, ...env });
+    // fd 4 is unused without a subtree admission, so mbx's descriptor takes fd 5 either way: a Cargo leaf's admission
+    // stream, or a reserved leaf's ask for cores and their count (mbx-pool.ts, `MBX_GRANT_FD`).
+    const grantSlots: IOType[] = leaf !== null ? ['ignore', 'pipe'] : [];
+    const rootGrantSlot: IOType[] = leaf !== null ? ['pipe'] : [];
+    const root = owner?.rootArgv(shellCommand);
+    // The command's own descriptors past stderr, from fd 3: the lifecycle channel, the subtree admission, mbx's grant.
+    const descriptors: IOType[] =
+      root === undefined
+        ? hooked === null && leaf === null
+          ? []
+          : [hooked === null ? 'ignore' : 'pipe', ...grantSlots]
+        : [hooked === null ? 'ignore' : 'pipe', 'pipe', ...rootGrantSlot];
+    // A run that records its verdict records its command's peak too: the command runs under a waiter that reports it.
+    const waiter = context.record === undefined ? null : peakWaiter();
+    const measured =
+      waiter?.kind === 'waiter'
+        ? underWaiter(waiter.runtime, root?.file ?? '/bin/sh', root?.args ?? ['-c', shellCommand], descriptors)
+        : null;
+    let child: ChildProcess;
+    if (fixture !== null) {
+      try {
+        fixtureDirectory = await mkdtemp(
+          resolvePath(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp ?? tmpdir(), 'smoo-fixture-'),
+        );
+        env[FIXTURE_DIRECTORY_ENV] = fixtureDirectory;
+        env[FIXTURE_STORE_ENV] = join(workspaceDataDirectoryForWorkspace(context.root), 'native-fixture-metadata');
+      } catch (error) {
+        return refuse(`bounded-exec: could not create fixture scratch: ${String(error)}\n`);
+      }
+      if (options.templateClones === true) {
+        try {
+          templateDirectory = await mkdtemp(join(TEMPLATE_PARENT, `${TEMPLATE_PREFIX}${process.pid}-templates-`));
+          env[TEMPLATE_DIRECTORY_ENV] = templateDirectory;
+        } catch (error) {
+          return refuse(`bounded-exec: could not create the test template directory: ${String(error)}\n`);
+        }
+      }
     }
-  }
-  const results = directory === null ? null : await createTestResultWriter(directory, { cwd, root: context.root });
-  if (results !== null && !results.ok) return refuse(`bounded-exec: ${results.error}\n`);
-  resultWriter = results?.ok ? results.writer : null;
-  try {
-    // fd 3 is the runner lifecycle's duplex socket when the command is hooked; the subtree admission takes fd 4, which
-    // cowshed closes fd 4 before exec; fd 5 is a Cargo leaf's mbx admission stream or a reserved leaf's ask and grant;
-    // the waiter, when there is one, passes them on and reports the command's peak on fd 6.
-    child =
-      measured !== null
-        ? spawn(measured.file, measured.args, {
-            cwd,
-            env: mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env),
-            stdio: measured.stdio,
-            detached: process.platform !== 'win32',
-            windowsHide: true,
-          })
-        : root === undefined
-          ? spawn(shellCommand, [], {
+    if (options.mutationReport !== undefined) {
+      try {
+        mutationCapture = await openCapture(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp ?? tmpdir());
+        env[MUTATION_REPORT_ENV] = mutationCapture.path;
+      } catch (error) {
+        return refuse(`bounded-exec: could not create the mutation report capture: ${String(error)}\n`);
+      }
+    }
+    const results = directory === null ? null : await createTestResultWriter(directory, { cwd, root: context.root });
+    if (results !== null && !results.ok) return refuse(`bounded-exec: ${results.error}\n`);
+    resultWriter = results?.ok ? results.writer : null;
+    try {
+      // fd 3 is the runner lifecycle's duplex socket when the command is hooked; the subtree admission takes fd 4, which
+      // cowshed closes fd 4 before exec; fd 5 is a Cargo leaf's mbx admission stream or a reserved leaf's ask and grant;
+      // the waiter, when there is one, passes them on and reports the command's peak on fd 6.
+      child =
+        measured !== null
+          ? spawn(measured.file, measured.args, {
               cwd,
               env: mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env),
-              shell: true,
-              stdio: descriptors.length === 0 ? 'pipe' : ['pipe', 'pipe', 'pipe', ...descriptors],
+              stdio: measured.stdio,
               detached: process.platform !== 'win32',
               windowsHide: true,
             })
-          : spawn(root.file, root.args, {
-              cwd,
-              env: mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env),
-              stdio: ['pipe', 'pipe', 'pipe', ...descriptors],
-              detached: process.platform !== 'win32',
-              windowsHide: true,
-            });
-  } catch (error) {
-    // Nothing started, so nothing runs under the grant: it goes back here, with the RAM lease.
-    return refuse(`cowshed: could not start the command: ${error instanceof Error ? error.message : String(error)}\n`);
-  }
-  subtreeRetired = false;
-  const reportChannel = child.stdio.at(PEAK_FD);
-  const waiterReport =
-    measured === null ? null : readWaiterReport(reportChannel instanceof Readable ? reportChannel : null);
-  // The leaf's runner is its command: under a waiter, which leads the group, the child the waiter names; else the
-  // group's leader itself. A hang snapshot names and samples it (specs/cowshed/08_testing.md).
-  const runnerPid: Promise<number | null> = waiterReport?.started ?? Promise.resolve(child.pid ?? null);
-  let runner: number | null = null;
-  void runnerPid.then((pid) => {
-    runner = pid;
-  });
-  if (root !== undefined) {
-    const channel = child.stdio[HANDLE_FD];
-    const leased = lease;
-    admission = readAdmission(channel instanceof Readable ? channel : null).then(async (answer) => {
-      if (answer.kind === 'admitted' && leased !== null && tempVolume !== null) {
-        const recorded = await tempVolume.record(leased, answer.handle);
-        if (!recorded.ok) {
-          appendStderr(`${describeRamTempError(recorded.error)}\n`);
-        }
-      }
-      return answer;
+          : root === undefined
+            ? spawn(shellCommand, [], {
+                cwd,
+                env: mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env),
+                shell: true,
+                stdio: descriptors.length === 0 ? 'pipe' : ['pipe', 'pipe', 'pipe', ...descriptors],
+                detached: process.platform !== 'win32',
+                windowsHide: true,
+              })
+            : spawn(root.file, root.args, {
+                cwd,
+                env: mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env),
+                stdio: ['pipe', 'pipe', 'pipe', ...descriptors],
+                detached: process.platform !== 'win32',
+                windowsHide: true,
+              });
+    } catch (error) {
+      // Nothing started, so nothing runs under the grant: it goes back here, with the RAM lease.
+      return refuse(
+        `cowshed: could not start the command: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+    }
+    subtreeRetired = false;
+    const reportChannel = child.stdio.at(PEAK_FD);
+    const waiterReport =
+      measured === null ? null : readWaiterReport(reportChannel instanceof Readable ? reportChannel : null);
+    // The leaf's runner is its command: under a waiter, which leads the group, the child the waiter names; else the
+    // group's leader itself. A hang snapshot names and samples it (specs/cowshed/08_testing.md).
+    const runnerPid: Promise<number | null> = waiterReport?.started ?? Promise.resolve(child.pid ?? null);
+    let runner: number | null = null;
+    void runnerPid.then((pid) => {
+      runner = pid;
     });
-  }
-
-  // Progress in the output is a finished test, never output itself: a runner's SLOW warnings and a hung test's heartbeat
-  // keep printing. A running test reports its own progress on the progress channel instead.
-  const progress = createRunProgress(
-    command,
-    resultWriter === null
-      ? undefined
-      : (closed) => {
-          // nextest times a case from its shim's start: the wait at the gate is taken off its wall and named beside it.
-          // A case that never started ran nothing: its result names its wait and no wall, so no later run reads that
-          // time as the case's own (suite-minimum.ts, `readLastWalls`).
-          const outcome = gated?.cases.outcome(closed.id) ?? null;
-          const result =
-            outcome === null || (outcome.kind === 'ran' && (closed.durationMs === null || outcome.waitedMs === 0))
-              ? closed
-              : outcome.kind === 'queued'
-                ? { ...closed, durationMs: null, waitMs: outcome.waitedMs }
-                : {
-                    ...closed,
-                    durationMs: runWallMs(closed.durationMs ?? 0, outcome.waitedMs),
-                    waitMs: outcome.waitedMs,
-                  };
-          const error = resultWriter?.append(result) ?? null;
-          if (error !== null && resultFailure === null) {
-            resultFailure = error;
-            lifecycleFailure ??= { kind: 'executor', message: error };
-            appendStderr(`bounded-exec: ${error}\n`);
-            termination = terminate();
+    if (root !== undefined) {
+      const channel = child.stdio[HANDLE_FD];
+      const leased = lease;
+      const taskDir = hostTaskDir?.directory ?? null;
+      admission = readAdmission(channel instanceof Readable ? channel : null).then(async (answer) => {
+        if (answer.kind === 'admitted' && leased !== null && tempVolume !== null) {
+          const recorded = await tempVolume.record(leased, answer.handle);
+          if (!recorded.ok) {
+            appendStderr(`${describeRamTempError(recorded.error)}\n`);
           }
-        },
-  );
-  // A write that found no space is said once, in the output, by whatever made it; the volume is read when it is said,
-  // since the writer usually removes what it half-wrote before it exits and the volume no longer looks full by then.
-  const noSpace = createNoSpaceWatch();
-  const sight = async (line: string): Promise<NoSpaceSighting> => {
-    const held = lease;
-    return { line, volume: held === null ? null : ((await tempVolume?.space(held)) ?? null) };
-  };
-  // Which bound is armed, and when it expires, is bounds.ts's decision; one timer waits for the earliest of them.
-  let bounds: Bounds = UNARMED;
-  let boundTimer: NodeJS.Timeout | undefined;
-  // The fixture's own output is compilation, not the command's progress: it is not scanned for finished tests.
-  let fixtureDone = fixture === null || lifecycle === null;
-  // Whether a segment past the fixture ever announced: without one, the shell's exit is the fixture's.
-  let mainStarted = fixture === null || lifecycle === null;
-  let cancelCaptureTimer: (() => void) | undefined;
-  let idleCapture:
-    | { scheduledExpiryAtMs: number; controller: AbortController; result: IdleDiagnosticResult }
-    | undefined;
-  const cancelCapture = (): void => {
-    cancelCaptureTimer?.();
-    idleCapture?.controller.abort();
-  };
-  const scheduleCapture = (awakeExpiresAtMs: number): void => {
-    const capture: NonNullable<typeof idleCapture> = {
-      scheduledExpiryAtMs: Date.now() + Math.ceil(Math.max(0, awakeExpiresAtMs - awakeNow())),
-      controller: new AbortController(),
-      result: { kind: 'pending', startedAtMs: null },
-    };
-    idleCapture = capture;
-    cancelCaptureTimer = atClockDeadline(awakeExpiresAtMs - HANG_CAPTURE_MS, awakeNow, () => {
-      if (state.settled || state.expiry !== null || idleCapture !== capture) return;
-      const group = child.pid;
-      if (group === undefined) {
-        idleCapture.result = { kind: 'failed', detail: 'runner PID unavailable; no holder conclusion' };
-        return;
-      }
-      idleCapture.result = { kind: 'pending', startedAtMs: Date.now() };
-      capture.scheduledExpiryAtMs = Date.now() + Math.ceil(Math.max(0, awakeExpiresAtMs - awakeNow()));
-      void runnerPid
-        .then((pid) => {
-          if (capture.controller.signal.aborted || awakeNow() >= awakeExpiresAtMs) return;
-          if (pid === null)
-            throw new Error('runner PID unavailable: its waiter named no command; no holder conclusion');
-          return captureDiagnostics({
-            pid,
-            pgid: process.platform === 'win32' ? null : group,
-            awakeExpiresAtMs,
-            awakeNow,
-            signal: capture.controller.signal,
+        } else if (answer.kind === 'admitted' && taskDir !== null) {
+          await recordHostTaskSubtree(taskDir, answer.handle).catch((error: unknown) => {
+            appendStderr(
+              `RAM temp host lease: could not record subtree handle for ${taskDir}: ${error instanceof Error ? error.message : String(error)}\n`,
+            );
           });
-        })
-        .then(
-          (snapshot) => {
-            if (snapshot !== undefined && idleCapture === capture) idleCapture.result = { kind: 'captured', snapshot };
-          },
-          (error: unknown) => {
-            if (idleCapture === capture) {
-              idleCapture.result = {
-                kind: 'failed',
-                detail: error instanceof Error ? error.message : String(error),
-              };
+        }
+        return answer;
+      });
+    }
+
+    // Progress in the output is a finished test, never output itself: a runner's SLOW warnings and a hung test's heartbeat
+    // keep printing. A running test reports its own progress on the progress channel instead.
+    const progress = createRunProgress(
+      command,
+      resultWriter === null
+        ? undefined
+        : (closed) => {
+            // nextest times a case from its shim's start: the wait at the gate is taken off its wall and named beside it.
+            // A case that never started ran nothing: its result names its wait and no wall, so no later run reads that
+            // time as the case's own (suite-minimum.ts, `readLastWalls`).
+            const outcome = gated?.cases.outcome(closed.id) ?? null;
+            const result =
+              outcome === null || (outcome.kind === 'ran' && (closed.durationMs === null || outcome.waitedMs === 0))
+                ? closed
+                : outcome.kind === 'queued'
+                  ? { ...closed, durationMs: null, waitMs: outcome.waitedMs }
+                  : {
+                      ...closed,
+                      durationMs: runWallMs(closed.durationMs ?? 0, outcome.waitedMs),
+                      waitMs: outcome.waitedMs,
+                    };
+            const error = resultWriter?.append(result) ?? null;
+            if (error !== null && resultFailure === null) {
+              resultFailure = error;
+              lifecycleFailure ??= { kind: 'executor', message: error };
+              appendStderr(`bounded-exec: ${error}\n`);
+              termination = terminate();
             }
           },
-        );
-    });
-  };
-  const expiredAs = (kind: BoundKind): ExpiredBound =>
-    kind === 'idle'
-      ? { kind, limitMs: idleTimeoutMs ?? 0, tests: progress.inFlight() }
-      : kind === 'fixture'
-        ? { kind, limitMs: fixture?.timeoutMs ?? 0 }
-        : { kind, limitMs: timeoutMs ?? 0 };
-  let checkingIdle = false;
-  const nextBound = () => earliestBound(checkingIdle ? { ...bounds, idle: null } : bounds, awakeNow(), Date.now());
-  const armBoundTimer = (): void => {
-    clearTimeout(boundTimer);
-    if (state.settled || state.expiry !== null) return;
-    const next = nextBound();
-    if (next !== null) {
-      if (next.kind === 'idle' && idleCapture !== undefined && next.remainingMs > 0) {
-        idleCapture.scheduledExpiryAtMs = Date.now() + Math.ceil(next.remainingMs);
-      }
-      boundTimer = setTimeout(() => void confirmExpiry(), Math.ceil(Math.max(0, next.remainingMs)));
-    }
-  };
-  const confirmExpiry = async (): Promise<void> => {
-    if (state.settled || state.expiry !== null) return;
-    const scheduled = nextBound();
-    if (scheduled === null) return;
-    if (scheduled.remainingMs > 0) {
-      armBoundTimer();
-      return;
-    }
-    if (scheduled.kind === 'idle' && leaf?.kind === 'cargo') {
-      checkingIdle = true;
-      armBoundTimer();
-      try {
-        // Drain an older poll, then take a fresh bounded snapshot before idle can end queued work. Total and fixture
-        // ceilings remain armed while this observation runs.
-        await queue.refresh(true);
-      } finally {
-        checkingIdle = false;
-      }
-    }
-    if (state.settled || state.expiry !== null) return;
-    const next = nextBound();
-    if (next !== null && next.remainingMs <= 0) expire(expiredAs(next.kind));
-    else armBoundTimer();
-  };
-  const stepTo = (event: BoundEvent): void => {
-    if (state.settled || state.expiry !== null) return;
-    const idleBefore = bounds.idle;
-    const next = stepBounds(
-      bounds,
-      {
-        ...(idleTimeoutMs === undefined ? {} : { idleMs: idleTimeoutMs }),
-        ...(fixture === null || lifecycle === null ? {} : { fixtureMs: fixture.timeoutMs }),
-        ...(timeoutMs === undefined ? {} : { totalMs: timeoutMs }),
-      },
-      event,
     );
-    if (next === bounds) return;
-    bounds = next;
-    if (bounds.idle !== idleBefore) {
-      cancelCapture();
-      idleCapture = undefined;
-      if (bounds.idle !== null) scheduleCapture(bounds.idle);
-    }
-    armBoundTimer();
-  };
-
-  // Only the CHILD's own output is read for progress. The diagnostics below go
-  // through appendStderr as well, and re-arming on those would let a teardown
-  // message extend the very bound that just fired.
-  const updateIdle = (finished: boolean, wasTesting: boolean): void => {
-    stepTo({ kind: 'progress', at: awakeNow(), testing: isTesting(), wasTesting, finished });
-  };
-  const scanProgress = (stream: 'stdout' | 'stderr', text: Buffer | string): void => {
-    if (!fixtureDone) return;
-    updateIdle(progress.scan(stream, text), isTesting());
-    const error = progress.error();
-    if (error !== null && lifecycleFailure === null) {
-      lifecycleFailure = { kind: 'executor', message: error };
-      appendStderr(`bounded-exec: ${error}\n`);
-      termination = terminate();
-    }
-  };
-  if (lifecycle !== null) {
-    const channel = child.stdio[3];
-    if (!(channel instanceof Duplex)) throw new Error('runner lifecycle requires a duplex child descriptor');
-    const failLifecycle = (detail: string, wasTesting = isTesting()): void => {
-      if (lifecycleFailure !== null || state.expiry !== null) return;
-      lifecycleFailure = { kind: 'executor', message: `runner lifecycle failed: ${detail}` };
-      appendStderr(`bounded-exec: runner lifecycle failed: ${detail}\n`);
-      updateIdle(false, wasTesting);
+    // A write that found no space is said once, in the output, by whatever made it; the volume is read when it is said,
+    // since the writer usually removes what it half-wrote before it exits and the volume no longer looks full by then.
+    const noSpace = createNoSpaceWatch();
+    const sight = async (line: string): Promise<NoSpaceSighting> => {
+      const held = lease;
+      return { line, volume: held === null ? null : ((await tempVolume?.space(held)) ?? null) };
     };
-    const lines = createInterface({ input: channel });
-    lines.on('line', (line) => {
-      const wasTesting = isTesting();
-      const event = lifecycle.accept(line);
-      if (event === null) {
-        failLifecycle(lifecycle.error() ?? 'invalid lifecycle event', wasTesting);
+    // Which bound is armed, and when it expires, is bounds.ts's decision; one timer waits for the earliest of them.
+    let bounds: Bounds = UNARMED;
+    let boundTimer: NodeJS.Timeout | undefined;
+    // The fixture's own output is compilation, not the command's progress: it is not scanned for finished tests.
+    let fixtureDone = fixture === null || lifecycle === null;
+    // Whether a segment past the fixture ever announced: without one, the shell's exit is the fixture's.
+    let mainStarted = fixture === null || lifecycle === null;
+    let cancelCaptureTimer: (() => void) | undefined;
+    let idleCapture:
+      | { scheduledExpiryAtMs: number; controller: AbortController; result: IdleDiagnosticResult }
+      | undefined;
+    const cancelCapture = (): void => {
+      cancelCaptureTimer?.();
+      idleCapture?.controller.abort();
+    };
+    const scheduleCapture = (awakeExpiresAtMs: number): void => {
+      const capture: NonNullable<typeof idleCapture> = {
+        scheduledExpiryAtMs: Date.now() + Math.ceil(Math.max(0, awakeExpiresAtMs - awakeNow())),
+        controller: new AbortController(),
+        result: { kind: 'pending', startedAtMs: null },
+      };
+      idleCapture = capture;
+      cancelCaptureTimer = atClockDeadline(awakeExpiresAtMs - HANG_CAPTURE_MS, awakeNow, () => {
+        if (state.settled || state.expiry !== null || idleCapture !== capture) return;
+        const group = child.pid;
+        if (group === undefined) {
+          idleCapture.result = { kind: 'failed', detail: 'runner PID unavailable; no holder conclusion' };
+          return;
+        }
+        idleCapture.result = { kind: 'pending', startedAtMs: Date.now() };
+        capture.scheduledExpiryAtMs = Date.now() + Math.ceil(Math.max(0, awakeExpiresAtMs - awakeNow()));
+        void runnerPid
+          .then((pid) => {
+            if (capture.controller.signal.aborted || awakeNow() >= awakeExpiresAtMs) return;
+            if (pid === null)
+              throw new Error('runner PID unavailable: its waiter named no command; no holder conclusion');
+            return captureDiagnostics({
+              pid,
+              pgid: process.platform === 'win32' ? null : group,
+              awakeExpiresAtMs,
+              awakeNow,
+              signal: capture.controller.signal,
+            });
+          })
+          .then(
+            (snapshot) => {
+              if (snapshot !== undefined && idleCapture === capture)
+                idleCapture.result = { kind: 'captured', snapshot };
+            },
+            (error: unknown) => {
+              if (idleCapture === capture) {
+                idleCapture.result = {
+                  kind: 'failed',
+                  detail: error instanceof Error ? error.message : String(error),
+                };
+              }
+            },
+          );
+      });
+    };
+    const expiredAs = (kind: BoundKind): ExpiredBound =>
+      kind === 'idle'
+        ? { kind, limitMs: idleTimeoutMs ?? 0, tests: progress.inFlight() }
+        : kind === 'fixture'
+          ? { kind, limitMs: fixture?.timeoutMs ?? 0 }
+          : { kind, limitMs: timeoutMs ?? 0 };
+    let checkingIdle = false;
+    const nextBound = () => earliestBound(checkingIdle ? { ...bounds, idle: null } : bounds, awakeNow(), Date.now());
+    const armBoundTimer = (): void => {
+      clearTimeout(boundTimer);
+      if (state.settled || state.expiry !== null) return;
+      const next = nextBound();
+      if (next !== null) {
+        if (next.kind === 'idle' && idleCapture !== undefined && next.remainingMs > 0) {
+          idleCapture.scheduledExpiryAtMs = Date.now() + Math.ceil(next.remainingMs);
+        }
+        boundTimer = setTimeout(() => void confirmExpiry(), Math.ceil(Math.max(0, next.remainingMs)));
+      }
+    };
+    const confirmExpiry = async (): Promise<void> => {
+      if (state.settled || state.expiry !== null) return;
+      const scheduled = nextBound();
+      if (scheduled === null) return;
+      if (scheduled.remainingMs > 0) {
+        armBoundTimer();
         return;
       }
-      updateIdle(false, wasTesting);
-      if (event.id === 0 && event.phase === 'terminal' && fixture !== null) {
-        fixtureDone = true;
-        stepTo({ kind: 'fixture-done' });
+      if (scheduled.kind === 'idle' && leaf?.kind === 'cargo') {
+        checkingIdle = true;
+        armBoundTimer();
+        try {
+          // Drain an older poll, then take a fresh bounded snapshot before idle can end queued work. Total and fixture
+          // ceilings remain armed while this observation runs.
+          await queue.refresh(true);
+        } finally {
+          checkingIdle = false;
+        }
       }
-      if (event.id > 0) mainStarted = true;
-      // Tool startup and native lifecycle-bearing stdout wait for their phase acknowledgement.
-      channel.write(`${JSON.stringify(event)}\n`);
-    });
-    // readline re-emits its input's errors on the interface, where one with no listener is thrown: a
-    // runner killed with unread lifecycle bytes resets the channel (ECONNRESET on Linux).
-    lines.on('error', (error) => failLifecycle(error.message));
-    channel.on('error', (error) => failLifecycle(error.message));
-    channel.on('end', () => {
-      if (!lifecycle.finished()) failLifecycle('supervisor channel ended without an owned terminal event');
-    });
-  }
-  child.stdout?.on('data', (chunk: Buffer | string) => {
-    const text = chunk.toString();
-    scanProgress('stdout', chunk);
-    const said = noSpace.scan('stdout', text);
-    if (said !== null) state.noSpace = sight(said);
-    appendStdout(text);
-  });
-  child.stderr?.on('data', (chunk: Buffer | string) => {
-    const text = chunk.toString();
-    scanProgress('stderr', chunk);
-    const said = noSpace.scan('stderr', text);
-    if (said !== null) state.noSpace = sight(said);
-    appendStderr(text);
-  });
-
-  // The graceful pass: SIGTERM to the whole group. A signal that fails is told, not thrown: every caller has more to do
-  // after it, `terminate` the force-kill and the signal handler its releases and the signal it gives back.
-  const killChildTree = async (): Promise<void> => {
-    const pid = child.pid;
-    if (!pid) {
-      return;
-    }
-    try {
-      state.sentSignal = true;
-      await killer.kill(pid, 'SIGTERM');
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      tell(`Terminating process group ${pid} failed: ${reason}\n`);
-    }
-  };
-
-  const onProcessExit = (): void => {
-    void killChildTree();
-  };
-  let signalCleanup: Promise<void> | null = null;
-  const onTerminationSignal = (signal: NodeJS.Signals): void => {
-    removeSignalHandlers();
-    cancelCapture();
-    clearTimeout(boundTimer);
-    // Preserve explicit live membership before cancellation removes the queued process. A failed bounded observation
-    // leaves the admission unconfirmed, never a manufactured queue or admission.
-    signalCleanup = (leaf?.kind !== 'cargo' ? Promise.resolve() : queue.refresh(false))
-      .finally(() => {
-        queue.stop();
-        return killChildTree();
-      })
-      .finally(closeProgress)
-      .finally(closeCaseGate)
-      .finally(releaseCpu)
-      .finally(() => releaseLease(true, 'signalled'))
-      .finally(releaseReservation)
-      .finally(async () =>
-        recordRun(
-          signalToExitCode(signal),
-          state.expiry,
-          Date.now() - startedAt,
-          operationalCause(),
-          state.noSpace === null ? null : await state.noSpace,
-          state.lockWaits,
-          state.cpuRising,
-          null,
-        ),
-      )
-      .finally(() => process.kill(process.pid, signal));
-  };
-  const onSigint = (): void => onTerminationSignal('SIGINT');
-  const onSigterm = (): void => onTerminationSignal('SIGTERM');
-  const onSighup = (): void => onTerminationSignal('SIGHUP');
-  const removeSignalHandlers = (): void => {
-    process.removeListener('exit', onProcessExit);
-    process.removeListener('SIGINT', onSigint);
-    process.removeListener('SIGTERM', onSigterm);
-    process.removeListener('SIGHUP', onSighup);
-  };
-
-  process.on('exit', onProcessExit);
-  process.on('SIGINT', onSigint);
-  process.on('SIGTERM', onSigterm);
-  process.on('SIGHUP', onSighup);
-
-  // `Promise.withResolvers` would read better here but needs lib es2024; this
-  // package inherits lib es2022 from tsconfig.base.json.
-  let resolveExit!: (value: { code: number | null; signal: NodeJS.Signals | null }) => void;
-  const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
-    resolveExit = resolve;
-    child.once('error', (error) => {
-      appendStderr(`${error.message}\n`);
-      state.settled = true;
-      queue.stop();
-      resolve({ code: 1, signal: null });
-    });
-    child.once(hooked === null ? 'exit' : 'close', (code: number | null, signal: NodeJS.Signals | null) => {
-      state.settled = true;
-      queue.stop();
-      resolve({ code, signal });
-    });
-  });
-
-  // Both bounds escalate through one path, so a run expires at most once and
-  // the report always names which bound did it. A bare "timed out" would leave
-  // the reader unable to tell a wedged toolchain from a loaded machine — the
-  // two have opposite fixes.
-  let termination: Promise<void> = Promise.resolve();
-  const expire = (bound: ExpiredBound): void => {
-    if (state.settled || state.expiry !== null) {
-      return;
-    }
-    state.expiry = bound;
-    clearTimeout(boundTimer);
-    const elapsedMs = Date.now() - startedAt;
-    appendStderr(
-      bound.kind === 'idle'
-        ? `\nCommand made no progress: no test finished or reported progress for ${bound.limitMs}ms (idleTimeoutMs=${bound.limitMs}) after ${elapsedMs}ms of runtime; ${
-            bound.tests.length > 0
-              ? `still running: ${bound.tests.join(', ')}`
-              : 'the runner named no test still running'
-          } (cwd=${cwd}): ${command}\n${
-            queue.unconfirmed === null
-              ? ''
-              : `The last mbx admission snapshot failed (${queue.unconfirmed}), so the wait it could not confirm earned no idle credit\n`
-          }`
-        : bound.kind === 'fixture'
-          ? `\nFixture command timed out after ${elapsedMs}ms (fixtureTimeoutMs=${bound.limitMs}, cwd=${cwd}): ${segment ?? command}\n`
-          : `\nCommand timed out after ${elapsedMs}ms (timeoutMs=${bound.limitMs}, cwd=${cwd}): ${command}\n`,
-    );
-    if (bound.kind === 'idle') {
-      const observed = idleCapture?.result;
-      state.lockWaits = observed?.kind === 'captured' ? observed.snapshot.lockWaits : [];
-      state.cpuRising = observed?.kind === 'captured' ? observed.snapshot.cpuRising : [];
-      appendStderr(
-        `Hang diagnostics: runner pid=${runner ?? 'unavailable'} pgid=${
-          process.platform === 'win32' ? 'unavailable' : (child.pid ?? 'unavailable')
-        } expiryAtMs=${Date.now()} scheduledExpiryAtMs=${idleCapture?.scheduledExpiryAtMs ?? 'unavailable'}\n`,
+      if (state.settled || state.expiry !== null) return;
+      const next = nextBound();
+      if (next !== null && next.remainingMs <= 0) expire(expiredAs(next.kind));
+      else armBoundTimer();
+    };
+    const stepTo = (event: BoundEvent): void => {
+      if (state.settled || state.expiry !== null) return;
+      const idleBefore = bounds.idle;
+      const next = stepBounds(
+        bounds,
+        {
+          ...(idleTimeoutMs === undefined ? {} : { idleMs: idleTimeoutMs }),
+          ...(fixture === null || lifecycle === null ? {} : { fixtureMs: fixture.timeoutMs }),
+          ...(timeoutMs === undefined ? {} : { totalMs: timeoutMs }),
+        },
+        event,
       );
-      if (observed?.kind === 'captured') {
-        appendStderr(
-          `Hang diagnostics: outcome=${observed.snapshot.outcome} capturedAtMs=${observed.snapshot.capturedAtMs} actualExpiryOffsetMs=${
-            Date.now() - observed.snapshot.capturedAtMs
-          }\n${observed.snapshot.text}`,
-        );
-      } else {
-        appendStderr(
-          `Hang diagnostics: outcome=incomplete; ${
-            observed?.kind === 'failed'
-              ? `capture failed: ${observed.detail}`
-              : `capture incomplete at expiry (startedAtMs=${observed?.startedAtMs ?? 'not started'})`
-          }; no empty-holder conclusion\n`,
-        );
+      if (next === bounds) return;
+      bounds = next;
+      if (bounds.idle !== idleBefore) {
+        cancelCapture();
+        idleCapture = undefined;
+        if (bounds.idle !== null) scheduleCapture(bounds.idle);
       }
-    }
-    cancelCapture();
-    termination = terminate();
-  };
+      armBoundTimer();
+    };
 
-  // Whether the group still lists members. A probe that fails proves nothing about the group, so it is told, and the
-  // group is taken as listed: a force-kill that was not needed costs nothing, and one that was is not skipped.
-  const groupListed = (pid: number): boolean => {
-    try {
-      return processGroupHasMembers(pid);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      tell(`Probing process group ${pid} for members failed: ${reason}; taking it as still listing members\n`);
-      return true;
-    }
-  };
-
-  // A timed-out run ends with its whole process group, not with its leader.
-  // The graceful signal reaches every member that exists when it is sent, but
-  // a member that ignores SIGTERM, or one forked while the signal goes out
-  // (macOS does not hold a fork back for a group signal in flight), outlives
-  // a leader that exits on it. The grace ends when the leader exits or
-  // killAfterMs passes, whichever comes first; whatever is left then is killed.
-  // SIGKILL is no different: a member forked while it goes out survives it too,
-  // so the force-kill is repeated while the group lists members. What the repeats
-  // cannot end is said, and a failure of the probe or of a signal is shown.
-  const forceKill = async (pid: number): Promise<void> => {
-    try {
-      state.sentSignal = true;
-      if (await killProcessGroup(pid, DEADLINE_PATIENCE, (group) => killer.kill(group, 'SIGKILL'))) {
-        tell(`${describeMembersLeft(pid)}\n`);
+    // Only the CHILD's own output is read for progress. The diagnostics below go
+    // through appendStderr as well, and re-arming on those would let a teardown
+    // message extend the very bound that just fired.
+    const updateIdle = (finished: boolean, wasTesting: boolean): void => {
+      stepTo({ kind: 'progress', at: awakeNow(), testing: isTesting(), wasTesting, finished });
+    };
+    const scanProgress = (stream: 'stdout' | 'stderr', text: Buffer | string): void => {
+      if (!fixtureDone) return;
+      updateIdle(progress.scan(stream, text), isTesting());
+      const error = progress.error();
+      if (error !== null && lifecycleFailure === null) {
+        lifecycleFailure = { kind: 'executor', message: error };
+        appendStderr(`bounded-exec: ${error}\n`);
+        termination = terminate();
       }
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      tell(`Force-kill of process group ${pid} failed: ${reason}\n`);
+    };
+    if (lifecycle !== null) {
+      const channel = child.stdio[3];
+      if (!(channel instanceof Duplex)) throw new Error('runner lifecycle requires a duplex child descriptor');
+      const failLifecycle = (detail: string, wasTesting = isTesting()): void => {
+        if (lifecycleFailure !== null || state.expiry !== null) return;
+        lifecycleFailure = { kind: 'executor', message: `runner lifecycle failed: ${detail}` };
+        appendStderr(`bounded-exec: runner lifecycle failed: ${detail}\n`);
+        updateIdle(false, wasTesting);
+      };
+      const lines = createInterface({ input: channel });
+      lines.on('line', (line) => {
+        const wasTesting = isTesting();
+        const event = lifecycle.accept(line);
+        if (event === null) {
+          failLifecycle(lifecycle.error() ?? 'invalid lifecycle event', wasTesting);
+          return;
+        }
+        updateIdle(false, wasTesting);
+        if (event.id === 0 && event.phase === 'terminal' && fixture !== null) {
+          fixtureDone = true;
+          stepTo({ kind: 'fixture-done' });
+        }
+        if (event.id > 0) mainStarted = true;
+        // Tool startup and native lifecycle-bearing stdout wait for their phase acknowledgement.
+        channel.write(`${JSON.stringify(event)}\n`);
+      });
+      // readline re-emits its input's errors on the interface, where one with no listener is thrown: a
+      // runner killed with unread lifecycle bytes resets the channel (ECONNRESET on Linux).
+      lines.on('error', (error) => failLifecycle(error.message));
+      channel.on('error', (error) => failLifecycle(error.message));
+      channel.on('end', () => {
+        if (!lifecycle.finished()) failLifecycle('supervisor channel ended without an owned terminal event');
+      });
     }
-  };
-  const terminate = async (): Promise<void> => {
-    // The gate's state is taken before the teardown frees a core: a case running now ran, one waiting never starts.
-    gated?.cases.ending();
-    // The gate's state is taken before the teardown frees a core: a case running now ran, one waiting never starts.
-    await killChildTree();
-    if (!state.settled && killAfterMs > 0) {
-      await settledWithin(exitPromise, killAfterMs);
-    }
-    if (state.settled) {
-      if (child.pid !== undefined && groupListed(child.pid)) {
-        state.forceKillNeeded = true;
-        appendStderr(
-          `Force-killing what the ${state.expiry === null ? 'command' : 'timed-out command'} left in its process group: ${command}\n`,
-        );
-        await forceKill(child.pid);
-      }
-      return;
-    }
-    state.forceKillNeeded = true;
-    appendStderr(
-      `Force-killing ${state.expiry === null ? 'command' : 'timed out command'} after killAfterMs=${killAfterMs}: ${command}\n`,
-    );
-    if (child.pid !== undefined) await forceKill(child.pid);
-    // The repeats wait for the group to empty, the leader with it. Windows has no process groups, so there they have
-    // nothing to wait on once the one signal is sent, and the leader's exit is awaited as it always was.
-    if (process.platform === 'win32' || child.pid === undefined) {
-      await settledWithin(exitPromise, REAP_AFTER_FORCE_KILL_MS);
-    }
-    if (!state.settled) {
-      resolveExit({ code: 1, signal: 'SIGKILL' });
-    }
-  };
-
-  // The fixture's ceiling lives and dies with its segment: the segment's terminal clears it, so it can never
-  // fire on a command the fixture already handed over to.
-  stepTo({
-    kind: 'spawn',
-    at: awakeNow(),
-    wallAt: Date.now(),
-    testing: isTesting(),
-    fixture: fixture !== null && lifecycle !== null,
-    fixtureFirst: leaf?.kind === 'reserve' && fixtureHooked !== null,
-    queued,
-  });
-  if (leaf !== null) {
-    const channel = child.stdio.at(MBX_GRANT_FD);
-    if (!(channel instanceof Duplex)) throw new Error('an mbx leaf requires its mbx descriptor');
-    const descriptorFailure = (detail: string): OperationalCause => ({
-      kind: 'executor',
-      message: `mbx grant descriptor: ${detail}`,
+    child.stdout?.on('data', (chunk: Buffer | string) => {
+      const text = chunk.toString();
+      scanProgress('stdout', chunk);
+      const said = noSpace.scan('stdout', text);
+      if (said !== null) state.noSpace = sight(said);
+      appendStdout(text);
     });
-    const failGrant = (cause: OperationalCause): void => {
-      if (lifecycleFailure !== null || state.expiry !== null || state.settled) return;
-      lifecycleFailure = cause;
-      appendStderr(`bounded-exec: ${cause.message}\n`);
+    child.stderr?.on('data', (chunk: Buffer | string) => {
+      const text = chunk.toString();
+      scanProgress('stderr', chunk);
+      const said = noSpace.scan('stderr', text);
+      if (said !== null) state.noSpace = sight(said);
+      appendStderr(text);
+    });
+
+    // The graceful pass: SIGTERM to the whole group. A signal that fails is told, not thrown: every caller has more to do
+    // after it, `terminate` the force-kill and the signal handler its releases and the signal it gives back.
+    const killChildTree = async (): Promise<void> => {
+      const pid = child.pid;
+      if (!pid) {
+        return;
+      }
+      try {
+        state.sentSignal = true;
+        await killer.kill(pid, 'SIGTERM');
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        tell(`Terminating process group ${pid} failed: ${reason}\n`);
+      }
+    };
+
+    const onProcessExit = (): void => {
+      void killChildTree();
+    };
+    let signalCleanup: Promise<void> | null = null;
+    const onTerminationSignal = (signal: NodeJS.Signals): void => {
+      removeSignalHandlers();
+      cancelCapture();
+      clearTimeout(boundTimer);
+      // Preserve explicit live membership before cancellation removes the queued process. A failed bounded observation
+      // leaves the admission unconfirmed, never a manufactured queue or admission.
+      signalCleanup = (leaf?.kind !== 'cargo' ? Promise.resolve() : queue.refresh(false))
+        .finally(() => {
+          queue.stop();
+          return killChildTree();
+        })
+        .finally(closeProgress)
+        .finally(closeCaseGate)
+        .finally(releaseCpu)
+        .finally(() => releaseLease(true, 'signalled'))
+        .finally(releaseReservation)
+        .finally(async () =>
+          recordRun(
+            signalToExitCode(signal),
+            state.expiry,
+            Date.now() - startedAt,
+            operationalCause(),
+            state.noSpace === null ? null : await state.noSpace,
+            state.lockWaits,
+            state.cpuRising,
+            null,
+          ),
+        )
+        .finally(() => process.kill(process.pid, signal));
+    };
+    const onSigint = (): void => onTerminationSignal('SIGINT');
+    const onSigterm = (): void => onTerminationSignal('SIGTERM');
+    const onSighup = (): void => onTerminationSignal('SIGHUP');
+    const removeSignalHandlers = (): void => {
+      process.removeListener('exit', onProcessExit);
+      process.removeListener('SIGINT', onSigint);
+      process.removeListener('SIGTERM', onSigterm);
+      process.removeListener('SIGHUP', onSighup);
+    };
+
+    removeEarlySignalHandlers();
+    process.on('exit', onProcessExit);
+    process.on('SIGINT', onSigint);
+    process.on('SIGTERM', onSigterm);
+    process.on('SIGHUP', onSighup);
+
+    // `Promise.withResolvers` would read better here but needs lib es2024; this
+    // package inherits lib es2022 from tsconfig.base.json.
+    let resolveExit!: (value: { code: number | null; signal: NodeJS.Signals | null }) => void;
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+      resolveExit = resolve;
+      child.once('error', (error) => {
+        appendStderr(`${error.message}\n`);
+        state.settled = true;
+        queue.stop();
+        resolve({ code: 1, signal: null });
+      });
+      child.once(hooked === null ? 'exit' : 'close', (code: number | null, signal: NodeJS.Signals | null) => {
+        state.settled = true;
+        queue.stop();
+        resolve({ code, signal });
+      });
+    });
+
+    // Both bounds escalate through one path, so a run expires at most once and
+    // the report always names which bound did it. A bare "timed out" would leave
+    // the reader unable to tell a wedged toolchain from a loaded machine — the
+    // two have opposite fixes.
+    let termination: Promise<void> = Promise.resolve();
+    const expire = (bound: ExpiredBound): void => {
+      if (state.settled || state.expiry !== null) {
+        return;
+      }
+      state.expiry = bound;
+      clearTimeout(boundTimer);
+      const elapsedMs = Date.now() - startedAt;
+      appendStderr(
+        bound.kind === 'idle'
+          ? `\nCommand made no progress: no test finished or reported progress for ${bound.limitMs}ms (idleTimeoutMs=${bound.limitMs}) after ${elapsedMs}ms of runtime; ${
+              bound.tests.length > 0
+                ? `still running: ${bound.tests.join(', ')}`
+                : 'the runner named no test still running'
+            } (cwd=${cwd}): ${command}\n${
+              queue.unconfirmed === null
+                ? ''
+                : `The last mbx admission snapshot failed (${queue.unconfirmed}), so the wait it could not confirm earned no idle credit\n`
+            }`
+          : bound.kind === 'fixture'
+            ? `\nFixture command timed out after ${elapsedMs}ms (fixtureTimeoutMs=${bound.limitMs}, cwd=${cwd}): ${segment ?? command}\n`
+            : `\nCommand timed out after ${elapsedMs}ms (timeoutMs=${bound.limitMs}, cwd=${cwd}): ${command}\n`,
+      );
+      if (bound.kind === 'idle') {
+        const observed = idleCapture?.result;
+        state.lockWaits = observed?.kind === 'captured' ? observed.snapshot.lockWaits : [];
+        state.cpuRising = observed?.kind === 'captured' ? observed.snapshot.cpuRising : [];
+        appendStderr(
+          `Hang diagnostics: runner pid=${runner ?? 'unavailable'} pgid=${
+            process.platform === 'win32' ? 'unavailable' : (child.pid ?? 'unavailable')
+          } expiryAtMs=${Date.now()} scheduledExpiryAtMs=${idleCapture?.scheduledExpiryAtMs ?? 'unavailable'}\n`,
+        );
+        if (observed?.kind === 'captured') {
+          appendStderr(
+            `Hang diagnostics: outcome=${observed.snapshot.outcome} capturedAtMs=${observed.snapshot.capturedAtMs} actualExpiryOffsetMs=${
+              Date.now() - observed.snapshot.capturedAtMs
+            }\n${observed.snapshot.text}`,
+          );
+        } else {
+          appendStderr(
+            `Hang diagnostics: outcome=incomplete; ${
+              observed?.kind === 'failed'
+                ? `capture failed: ${observed.detail}`
+                : `capture incomplete at expiry (startedAtMs=${observed?.startedAtMs ?? 'not started'})`
+            }; no empty-holder conclusion\n`,
+          );
+        }
+      }
+      cancelCapture();
       termination = terminate();
     };
-    channel.on('error', (error) => failGrant(descriptorFailure(error.message)));
-    if (reserved !== null) {
-      // The shell asks for its cores in one line and reads the count granted (mbx-pool.ts, `reservation`). A refusal
-      // ends the descriptor unanswered: the shell's read fails, and nothing runs.
-      const { leaf: reservedLeaf, endpoint } = reserved;
-      let asked = '';
-      channel.setEncoding('utf8');
-      channel.on('data', (text: string) => {
-        if (reservation !== null) {
-          failGrant(descriptorFailure(`the command asked for cores a second time: ${JSON.stringify(text)}`));
-          return;
+
+    // Whether the group still lists members. A probe that fails proves nothing about the group, so it is told, and the
+    // group is taken as listed: a force-kill that was not needed costs nothing, and one that was is not skipped.
+    const groupListed = (pid: number): boolean => {
+      try {
+        return processGroupHasMembers(pid);
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        tell(`Probing process group ${pid} for members failed: ${reason}; taking it as still listing members\n`);
+        return true;
+      }
+    };
+
+    // A timed-out run ends with its whole process group, not with its leader.
+    // The graceful signal reaches every member that exists when it is sent, but
+    // a member that ignores SIGTERM, or one forked while the signal goes out
+    // (macOS does not hold a fork back for a group signal in flight), outlives
+    // a leader that exits on it. The grace ends when the leader exits or
+    // killAfterMs passes, whichever comes first; whatever is left then is killed.
+    // SIGKILL is no different: a member forked while it goes out survives it too,
+    // so the force-kill is repeated while the group lists members. What the repeats
+    // cannot end is said, and a failure of the probe or of a signal is shown.
+    const forceKill = async (pid: number): Promise<void> => {
+      try {
+        state.sentSignal = true;
+        if (await killProcessGroup(pid, DEADLINE_PATIENCE, (group) => killer.kill(group, 'SIGKILL'))) {
+          tell(`${describeMembersLeft(pid)}\n`);
         }
-        asked += text;
-        const end = asked.indexOf('\n');
-        if (end === -1) return;
-        const line = asked.slice(0, end);
-        const cpus = askedCores(line, reservedLeaf.demand.want);
-        if (cpus === null) {
-          failGrant(
-            descriptorFailure(
-              `the command asked for ${JSON.stringify(line)} cores, not 1 to ${reservedLeaf.demand.want}`,
-            ),
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        tell(`Force-kill of process group ${pid} failed: ${reason}\n`);
+      }
+    };
+    const terminate = async (): Promise<void> => {
+      // The gate's state is taken before the teardown frees a core: a case running now ran, one waiting never starts.
+      gated?.cases.ending();
+      // The gate's state is taken before the teardown frees a core: a case running now ran, one waiting never starts.
+      await killChildTree();
+      if (!state.settled && killAfterMs > 0) {
+        await settledWithin(exitPromise, killAfterMs);
+      }
+      if (state.settled) {
+        if (child.pid !== undefined && groupListed(child.pid)) {
+          state.forceKillNeeded = true;
+          appendStderr(
+            `Force-killing what the ${state.expiry === null ? 'command' : 'timed-out command'} left in its process group: ${command}\n`,
           );
-          channel.end();
-          return;
+          await forceKill(child.pid);
         }
-        queue.waiting();
-        // A whole-suite test leaf names the larger of its liveness minimum (keeping a test finishing within its
-        // no-progress bound) and, when the run's endpoint states the pool's aging bound, its wall floor (keeping its
-        // LPT wall within one aging bound of its full-ask wall; specs/cowshed/05_gateway.md, "A minimum for a whole
-        // suite").
-        const min = wholeSuiteMinimum([...lastWalls.values()], cpus, idleTimeoutMs, runAgingMs(process.env));
-        const named = min > 1 ? ` min=${min}` : '';
-        tell(`cowshed: mbx reserve wait start cpus=${cpus}${named} priority=${reservedLeaf.priority}\n`);
-        const held = reserveCores(
-          endpoint,
-          cpus,
-          reservedLeaf.priority,
-          min,
-          undefined,
-          reservedLeaf.jobStartedMs,
-          reservedLeaf.jobId,
-        );
-        reservation = held;
-        void held.granted.then((granted) => {
-          if (!granted.ok) {
-            failGrant({
-              kind: 'reservation-refused',
-              endpoint: granted.refusal.endpoint,
-              errno: granted.refusal.errno,
-              message: `mbx did not grant the reservation: ${granted.refusal.message}`,
-            });
+        return;
+      }
+      state.forceKillNeeded = true;
+      appendStderr(
+        `Force-killing ${state.expiry === null ? 'command' : 'timed out command'} after killAfterMs=${killAfterMs}: ${command}\n`,
+      );
+      if (child.pid !== undefined) await forceKill(child.pid);
+      // The repeats wait for the group to empty, the leader with it. Windows has no process groups, so there they have
+      // nothing to wait on once the one signal is sent, and the leader's exit is awaited as it always was.
+      if (process.platform === 'win32' || child.pid === undefined) {
+        await settledWithin(exitPromise, REAP_AFTER_FORCE_KILL_MS);
+      }
+      if (!state.settled) {
+        resolveExit({ code: 1, signal: 'SIGKILL' });
+      }
+    };
+
+    // The fixture's ceiling lives and dies with its segment: the segment's terminal clears it, so it can never
+    // fire on a command the fixture already handed over to.
+    stepTo({
+      kind: 'spawn',
+      at: awakeNow(),
+      wallAt: Date.now(),
+      testing: isTesting(),
+      fixture: fixture !== null && lifecycle !== null,
+      fixtureFirst: leaf?.kind === 'reserve' && fixtureHooked !== null,
+      queued,
+    });
+    if (leaf !== null) {
+      const channel = child.stdio.at(MBX_GRANT_FD);
+      if (!(channel instanceof Duplex)) throw new Error('an mbx leaf requires its mbx descriptor');
+      const descriptorFailure = (detail: string): OperationalCause => ({
+        kind: 'executor',
+        message: `mbx grant descriptor: ${detail}`,
+      });
+      const failGrant = (cause: OperationalCause): void => {
+        if (lifecycleFailure !== null || state.expiry !== null || state.settled) return;
+        lifecycleFailure = cause;
+        appendStderr(`bounded-exec: ${cause.message}\n`);
+        termination = terminate();
+      };
+      channel.on('error', (error) => failGrant(descriptorFailure(error.message)));
+      if (reserved !== null) {
+        // The shell asks for its cores in one line and reads the count granted (mbx-pool.ts, `reservation`). A refusal
+        // ends the descriptor unanswered: the shell's read fails, and nothing runs.
+        const { leaf: reservedLeaf, endpoint } = reserved;
+        let asked = '';
+        channel.setEncoding('utf8');
+        channel.on('data', (text: string) => {
+          if (reservation !== null) {
+            failGrant(descriptorFailure(`the command asked for cores a second time: ${JSON.stringify(text)}`));
+            return;
+          }
+          asked += text;
+          const end = asked.indexOf('\n');
+          if (end === -1) return;
+          const line = asked.slice(0, end);
+          const cpus = askedCores(line, reservedLeaf.demand.want);
+          if (cpus === null) {
+            failGrant(
+              descriptorFailure(
+                `the command asked for ${JSON.stringify(line)} cores, not 1 to ${reservedLeaf.demand.want}`,
+              ),
+            );
             channel.end();
             return;
           }
-          // A run that ended while it waited gives the grant back with its CPU (`releaseCpu`).
-          if (state.settled || state.expiry !== null) return;
-          queue.admitted = true;
-          tell(`cowshed: mbx reserve granted elapsed=${Date.now() - startedAt}ms priority=${reservedLeaf.priority}\n`);
-          if (caseGate !== null) {
-            const gate = caseGate;
-            gated = gateCases(
-              granted.cpus,
-              lastWalls,
-              (id) => gate.start(id),
-              (id) => {
-                const held = reserveCores(endpoint, 1, 'low', 1, `nextest:${id}`);
-                return { granted: held.granted.then((answer) => answer.ok), release: () => held.release() };
-              },
-            );
-          }
-          channel.end(`${granted.cpus}\n`);
-          stepTo({ kind: 'granted', at: awakeNow(), wallAt: Date.now(), testing: isTesting(), fixture: !fixtureDone });
-          void granted.lost.then((why) => {
-            if (state.settled || cpuReleased !== null) return;
-            appendStderr(
-              `cowshed: mbx reservation lost while the command ran (${why}); it runs on unheld until it ends\n`,
-            );
-          });
-        });
-      });
-    } else {
-      // Read every byte after spawn accounting: a chunk can contain several grants and releases. EOF is neither.
-      let said = false;
-      channel.on('data', (chunk: Buffer) => {
-        for (const byte of chunk) {
-          if (byte === 103) {
-            if (!said) {
-              queue.admitted = true;
-              said = true;
-              tell(`cowshed: mbx cargo granted elapsed=${Date.now() - startedAt}ms\n`);
+          queue.waiting();
+          // A whole-suite test leaf names the larger of its liveness minimum (keeping a test finishing within its
+          // no-progress bound) and, when the run's endpoint states the pool's aging bound, its wall floor (keeping its
+          // LPT wall within one aging bound of its full-ask wall; specs/cowshed/05_gateway.md, "A minimum for a whole
+          // suite").
+          const min = wholeSuiteMinimum([...lastWalls.values()], cpus, idleTimeoutMs, runAgingMs(process.env));
+          const named = min > 1 ? ` min=${min}` : '';
+          tell(`cowshed: mbx reserve wait start cpus=${cpus}${named} priority=${reservedLeaf.priority}\n`);
+          const held = reserveCores(
+            endpoint,
+            cpus,
+            reservedLeaf.priority,
+            min,
+            undefined,
+            reservedLeaf.jobStartedMs,
+            reservedLeaf.jobId,
+          );
+          reservation = held;
+          void held.granted.then((granted) => {
+            if (!granted.ok) {
+              failGrant({
+                kind: 'reservation-refused',
+                endpoint: granted.refusal.endpoint,
+                errno: granted.refusal.errno,
+                message: `mbx did not grant the reservation: ${granted.refusal.message}`,
+              });
+              channel.end();
+              return;
             }
+            // A run that ended while it waited gives the grant back with its CPU (`releaseCpu`).
+            if (state.settled || state.expiry !== null) return;
+            queue.admitted = true;
+            tell(
+              `cowshed: mbx reserve granted elapsed=${Date.now() - startedAt}ms priority=${reservedLeaf.priority}\n`,
+            );
+            if (caseGate !== null) {
+              const gate = caseGate;
+              gated = gateCases(
+                granted.cpus,
+                lastWalls,
+                (id) => gate.start(id),
+                (id) => {
+                  const held = reserveCores(endpoint, 1, 'low', 1, `nextest:${id}`);
+                  return { granted: held.granted.then((answer) => answer.ok), release: () => held.release() };
+                },
+              );
+            }
+            channel.end(`${granted.cpus}\n`);
             stepTo({
               kind: 'granted',
               at: awakeNow(),
@@ -1706,136 +1770,168 @@ async function runCommand(
               testing: isTesting(),
               fixture: !fixtureDone,
             });
-          } else if (byte === 114) {
-            stepTo({ kind: 'released', at: awakeNow() });
-          } else {
-            failGrant(descriptorFailure(`unexpected byte ${byte}`));
-            return;
+            void granted.lost.then((why) => {
+              if (state.settled || cpuReleased !== null) return;
+              appendStderr(
+                `cowshed: mbx reservation lost while the command ran (${why}); it runs on unheld until it ends\n`,
+              );
+            });
+          });
+        });
+      } else {
+        // Read every byte after spawn accounting: a chunk can contain several grants and releases. EOF is neither.
+        let said = false;
+        channel.on('data', (chunk: Buffer) => {
+          for (const byte of chunk) {
+            if (byte === 103) {
+              if (!said) {
+                queue.admitted = true;
+                said = true;
+                tell(`cowshed: mbx cargo granted elapsed=${Date.now() - startedAt}ms\n`);
+              }
+              stepTo({
+                kind: 'granted',
+                at: awakeNow(),
+                wallAt: Date.now(),
+                testing: isTesting(),
+                fixture: !fixtureDone,
+              });
+            } else if (byte === 114) {
+              stepTo({ kind: 'released', at: awakeNow() });
+            } else {
+              failGrant(descriptorFailure(`unexpected byte ${byte}`));
+              return;
+            }
           }
-        }
-      });
-      // Only mbx's activity report says whether a Cargo leaf's compiler or test waits in the pool.
-      queue.poll();
-    }
-  }
-
-  // A grant's connection is a ledger entry, not the command's owner: the lending parent's exit ends it, and what runs
-  // under it runs on over budget until it finishes. Its close, while the command runs, is said and changes nothing
-  // else; only a bound or a signal stops the command. Our own release after the command settled is not a loss;
-  // `cpuReleased` marks it.
-  if (grant !== null) {
-    const held = grant;
-    void held.closed.then(() => {
-      if (state.settled || cpuReleased !== null) {
-        return;
+        });
+        // Only mbx's activity report says whether a Cargo leaf's compiler or test waits in the pool.
+        queue.poll();
       }
-      appendStderr(
-        `cowshed: cpu-pool grant ended: the parent pool closed its ${held.tokens}-token grant while the command ran; it runs on over budget until it ends: ${command}\n`,
-      );
-    });
-  }
-
-  const { code: exitCode, signal: exitSignal } = await exitPromise;
-  if (signalCleanup !== null) {
-    await signalCleanup;
-    return { success: false, terminalOutput: outputChunks.join('') };
-  }
-  queue.stop();
-  await queue.idle();
-  await termination;
-  clearTimeout(boundTimer);
-  cancelCapture();
-  removeSignalHandlers();
-  // The runner is gone, and with it every test that could report on the run's progress channel. Its sub-pool closes
-  // first, so no descendant still draws on tokens the grant returns; then the grant goes back to its parent or the host.
-  await closeProgress();
-  await closeCaseGate();
-  await releaseCpu();
-
-  const code = exitCode ?? signalToExitCode(exitSignal);
-  const exitDiagnostic = formatExitDiagnostic({
-    code,
-    exitCode,
-    exitSignal,
-    expired: state.expiry !== null,
-    endedByMessage: endedFor()?.message ?? null,
-    fixtureCommand: fixture === null ? null : (segment ?? fixture.command),
-    mainStarted,
-    command,
-  });
-  if (exitDiagnostic !== null) {
-    appendStderr(exitDiagnostic);
-  }
-
-  if (state.expiry !== null && !state.forceKillNeeded) {
-    appendStderr(`Timed out command exited after graceful termination: ${command}\n`);
-  }
-
-  // ENOSPC said in the output names the writer's volume as it stood then. Without it, a volume still (nearly) full now
-  // is the likely cause, and the volume is named.
-  const seen = state.noSpace === null ? null : await state.noSpace;
-  if (seen !== null && (code !== 0 || state.expiry !== null)) {
-    const writer = context.record?.task.id;
-    appendStderr(`${writer === undefined ? '' : `${writer}: `}${describeNoSpace(seen)}\n`);
-  } else {
-    const full = code !== 0 && lease !== null ? await tempVolume?.fullness(lease) : null;
-    if (full) {
-      appendStderr(`${describeRamTempError(full)}\n`);
     }
-  }
-  const failed = code !== 0 || state.expiry !== null || state.poolCloseError !== null || lifecycleFailure !== null;
-  const failureVerdict: HostTaskFailureVerdict =
-    state.expiry !== null ? 'timed-out' : exitCode === null && exitSignal !== null ? 'signalled' : 'failed';
-  await releaseLease(failed, failureVerdict);
-  releaseReservation();
 
-  // The command's peak, as its waiter reported it once both ended; a peak that was not measured is said, never zero.
-  const reported: LeafPeak | null =
-    waiterReport === null ? (waiter?.kind === 'unmeasured' ? waiter : null) : await waiterReport.peak;
-  if (reported?.kind === 'unmeasured') {
-    appendStderr(`bounded-exec: this run's memory peak was not measured (${reported.reason}); its record names none\n`);
-  }
-  const peakBytes = reported?.kind === 'measured' ? reported.bytes : null;
+    // A grant's connection is a ledger entry, not the command's owner: the lending parent's exit ends it, and what runs
+    // under it runs on over budget until it finishes. Its close, while the command runs, is said and changes nothing
+    // else; only a bound or a signal stops the command. Our own release after the command settled is not a loss;
+    // `cpuReleased` marks it.
+    if (grant !== null) {
+      const held = grant;
+      void held.closed.then(() => {
+        if (state.settled || cpuReleased !== null) {
+          return;
+        }
+        appendStderr(
+          `cowshed: cpu-pool grant ended: the parent pool closed its ${held.tokens}-token grant while the command ran; it runs on over budget until it ends: ${command}\n`,
+        );
+      });
+    }
 
-  // A Go run sums nothing itself, and a reader that keeps part of a long output cannot count it: the sum ends the output.
-  const goRun = progress.goSummary();
-  if (goRun !== null) {
-    appendStdout(
-      goRunSummaryText(
-        goRun,
-        declaredGoTests(
-          goRun.failedTests,
-          cwd,
-          context.root,
-          mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env),
+    const { code: exitCode, signal: exitSignal } = await exitPromise;
+    if (signalCleanup !== null) {
+      await signalCleanup;
+      return { success: false, terminalOutput: outputChunks.join('') };
+    }
+    queue.stop();
+    await queue.idle();
+    await termination;
+    clearTimeout(boundTimer);
+    cancelCapture();
+    removeSignalHandlers();
+    // The runner is gone, and with it every test that could report on the run's progress channel. Its sub-pool closes
+    // first, so no descendant still draws on tokens the grant returns; then the grant goes back to its parent or the host.
+    await closeProgress();
+    await closeCaseGate();
+    await releaseCpu();
+
+    const code = exitCode ?? signalToExitCode(exitSignal);
+    const exitDiagnostic = formatExitDiagnostic({
+      code,
+      exitCode,
+      exitSignal,
+      expired: state.expiry !== null,
+      endedByMessage: endedFor()?.message ?? null,
+      fixtureCommand: fixture === null ? null : (segment ?? fixture.command),
+      mainStarted,
+      command,
+    });
+    if (exitDiagnostic !== null) {
+      appendStderr(exitDiagnostic);
+    }
+
+    if (state.expiry !== null && !state.forceKillNeeded) {
+      appendStderr(`Timed out command exited after graceful termination: ${command}\n`);
+    }
+
+    // ENOSPC said in the output names the writer's volume as it stood then. Without it, a volume still (nearly) full now
+    // is the likely cause, and the volume is named.
+    const seen = state.noSpace === null ? null : await state.noSpace;
+    if (seen !== null && (code !== 0 || state.expiry !== null)) {
+      const writer = context.record?.task.id;
+      appendStderr(`${writer === undefined ? '' : `${writer}: `}${describeNoSpace(seen)}\n`);
+    } else {
+      const full = code !== 0 && lease !== null ? await tempVolume?.fullness(lease) : null;
+      if (full) {
+        appendStderr(`${describeRamTempError(full)}\n`);
+      }
+    }
+    const failed = code !== 0 || state.expiry !== null || state.poolCloseError !== null || lifecycleFailure !== null;
+    const failureVerdict: HostTaskFailureVerdict =
+      state.expiry !== null ? 'timed-out' : exitCode === null && exitSignal !== null ? 'signalled' : 'failed';
+    await releaseLease(failed, failureVerdict);
+    releaseReservation();
+
+    // The command's peak, as its waiter reported it once both ended; a peak that was not measured is said, never zero.
+    const reported: LeafPeak | null =
+      waiterReport === null ? (waiter?.kind === 'unmeasured' ? waiter : null) : await waiterReport.peak;
+    if (reported?.kind === 'unmeasured') {
+      appendStderr(
+        `bounded-exec: this run's memory peak was not measured (${reported.reason}); its record names none\n`,
+      );
+    }
+    const peakBytes = reported?.kind === 'measured' ? reported.bytes : null;
+
+    // A Go run sums nothing itself, and a reader that keeps part of a long output cannot count it: the sum ends the output.
+    const goRun = progress.goSummary();
+    if (goRun !== null) {
+      appendStdout(
+        goRunSummaryText(
+          goRun,
+          declaredGoTests(
+            goRun.failedTests,
+            cwd,
+            context.root,
+            mergeEnv(lease?.directory ?? hostTaskDir?.directory ?? ordinaryTemp, env),
+          ),
         ),
-      ),
+      );
+    }
+    // Broken resource ownership, a lost native lifecycle, or leftovers that could not be retired fail even if a shell
+    // branch later exited 0: its verdict is an ordinary operational failure, never a successful or silently unbounded run.
+    const operationalFailure = operationalCause();
+    await recordRun(
+      code,
+      state.expiry,
+      Date.now() - startedAt,
+      operationalFailure,
+      seen,
+      state.lockWaits,
+      state.cpuRising,
+      peakBytes,
     );
+    const killedForMemory = killedFromOutside({
+      sentSignal: state.sentSignal,
+      bounded: state.expiry !== null,
+      exitSignal,
+      code,
+    });
+    return {
+      success: operationalFailure === null && resultFailure === null && state.expiry === null && code === 0,
+      terminalOutput: outputChunks.join(''),
+      ...(killedForMemory ? { killedForMemory: true } : {}),
+    };
+  } finally {
+    removeEarlySignalHandlers();
+    await releaseLease(false);
   }
-  // Broken resource ownership, a lost native lifecycle, or leftovers that could not be retired fail even if a shell
-  // branch later exited 0: its verdict is an ordinary operational failure, never a successful or silently unbounded run.
-  const operationalFailure = operationalCause();
-  await recordRun(
-    code,
-    state.expiry,
-    Date.now() - startedAt,
-    operationalFailure,
-    seen,
-    state.lockWaits,
-    state.cpuRising,
-    peakBytes,
-  );
-  const killedForMemory = killedFromOutside({
-    sentSignal: state.sentSignal,
-    bounded: state.expiry !== null,
-    exitSignal,
-    code,
-  });
-  return {
-    success: operationalFailure === null && resultFailure === null && state.expiry === null && code === 0,
-    terminalOutput: outputChunks.join(''),
-    ...(killedForMemory ? { killedForMemory: true } : {}),
-  };
 }
 
 export function createProcessTreeKiller(): ProcessTreeKiller {
@@ -1853,10 +1949,19 @@ function resolveCwd(cwd: string | undefined, root: string): string {
   return isAbsolute(cwd) ? cwd : join(root, cwd);
 }
 
-/** Owned scratch is the command's TMPDIR unless the target names one itself. */
+/**
+ * Owned scratch is the command's temp directory (`TMPDIR`, `GOTMPDIR`, `TEMP`, `TMP`) unless the target names its own
+ * `TMPDIR` (or overrides individual variables explicitly). `GOCACHE` is never touched so shared build caches stay warm.
+ */
 function mergeEnv(directory: string | null, env: Record<string, string>): NodeJS.ProcessEnv {
   const inherited = withoutPoolEnv(process.env);
-  return directory === null ? { ...inherited, ...env } : { ...inherited, TMPDIR: directory, ...env };
+  if (directory === null) {
+    return { ...inherited, ...env };
+  }
+  if (env.TMPDIR !== undefined) {
+    return { ...inherited, TMPDIR: directory, ...env };
+  }
+  return { ...inherited, TMPDIR: directory, GOTMPDIR: directory, TEMP: directory, TMP: directory, ...env };
 }
 
 /**

@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -28,6 +29,7 @@ import {
   type AttachedRamDisk,
   type CommandOutput,
   createHostCommands,
+  createHostTaskDirectory,
   describeRamTempError,
   detachRamDisk,
   diskCommand,
@@ -49,8 +51,12 @@ import {
   ramDisksIn,
   ramTempPaths,
   recognizeHostLease,
+  recordHostTaskSubtree,
+  settleHostTaskFailure,
+  sweepHostLease,
   testNamespace,
   volumeDisks,
+  writeHostTaskFailure,
 } from './ram-temp.js';
 import { registryDevice, stepOf } from './ram-temp-fixtures.js';
 import { runScratchProvider } from './scratch-provider.js';
@@ -2401,6 +2407,229 @@ describe('host lease recognition and scratch provider protocol', () => {
       expect(settled, label).toBe(false);
       const parsed: unknown = JSON.parse(out.join('').trim());
       expect(parsed, label).toMatchObject({ unavailable: expect.any(String) });
+    }
+  });
+
+  it('deletes oversized or low-space failed host task dirs (simulating leaked go-build* $WORK) and bounds small failures', async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), 'rt-host-settle-'));
+    const mountpoint = join(root, 'ram3');
+    const leasePath = join(mountpoint, 'hSt12k');
+    mkdirSync(leasePath, { recursive: true, mode: 0o700 });
+    try {
+      const recognized = await recognizeHostLease(leasePath, mountpoint);
+      if (recognized === null) throw new Error('expected recognized host lease');
+      const plentyFree = async () => ({ freeBytes: 6 * 1024 ** 3, totalBytes: 8 * 1024 ** 3 });
+      const lowFree = async () => ({ freeBytes: 2 * 1024 ** 3, totalBytes: 8 * 1024 ** 3 });
+
+      // 1. Oversized failed dir (simulating a leaked go-build* $WORK tree) is removed immediately with its sidecars.
+      const bigTask = await createHostTaskDirectory(recognized, 1001);
+      const goBuild = join(bigTask, 'go-build999999');
+      mkdirSync(goBuild, { recursive: true, mode: 0o700 });
+      writeFileSync(join(goBuild, 'pkg.a'), 'x'.repeat(2048));
+      const oversized = await settleHostTaskFailure(recognized, bigTask, 'failed', {
+        maxRetainBytes: 1024,
+        statVolume: plentyFree,
+      });
+      expect(oversized.kind).toBe('deleted-oversized');
+      expect(readdirSync(leasePath)).toEqual([]);
+
+      // 2. Small failures within cap are retained up to keepCount=2; a 3rd prunes the oldest while leaving unretired intact.
+      const unretiredDir = await createHostTaskDirectory(recognized, 1002);
+      writeFileSync(join(unretiredDir, 'keep'), 'still running');
+      const unretiredOutcome = await settleHostTaskFailure(recognized, unretiredDir, 'unretired', {
+        maxRetainBytes: 1024,
+        statVolume: plentyFree,
+      });
+      expect(unretiredOutcome.kind).toBe('retained');
+
+      const smallDirs: string[] = [];
+      for (const idx of [0, 1, 2]) {
+        const dir = await createHostTaskDirectory(recognized, 1010 + idx);
+        writeFileSync(join(dir, 'trace'), `fail-${idx}`);
+        const outcome = await settleHostTaskFailure(recognized, dir, 'failed', {
+          maxRetainBytes: 1024,
+          keepCount: 2,
+          statVolume: plentyFree,
+        });
+        expect(outcome.kind).toBe('retained');
+        smallDirs.push(dir);
+      }
+      expect(existsSync(unretiredDir)).toBe(true);
+      expect(existsSync(smallDirs[0] ?? '')).toBe(false);
+      expect(existsSync(smallDirs[1] ?? '')).toBe(true);
+      expect(existsSync(smallDirs[2] ?? '')).toBe(true);
+
+      // 3. When volume free space drops below 50%, the newly failed dir AND all prior retired failures are deleted immediately.
+      const tightDir = await createHostTaskDirectory(recognized, 1020);
+      writeFileSync(join(tightDir, 'trace'), 'tight');
+      const tightOutcome = await settleHostTaskFailure(recognized, tightDir, 'timed-out', {
+        maxRetainBytes: 1024,
+        statVolume: lowFree,
+      });
+      expect(tightOutcome.kind).toBe('deleted-low-space');
+      expect(existsSync(tightDir)).toBe(false);
+      expect(existsSync(smallDirs[1] ?? '')).toBe(false);
+      expect(existsSync(smallDirs[2] ?? '')).toBe(false);
+      // Unretired dir is never touched because a live process may still write there.
+      expect(existsSync(unretiredDir)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('sweeps dead-owner host task orphans without clobbering live concurrent tasks or unrelated files', async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), 'rt-host-sweep-'));
+    const mountpoint = join(root, 'ram3');
+    const leasePath = join(mountpoint, 'hSw12p');
+    mkdirSync(leasePath, { recursive: true, mode: 0o700 });
+    try {
+      const recognized = await recognizeHostLease(leasePath, mountpoint);
+      if (recognized === null) throw new Error('expected recognized host lease');
+      const livePids = new Set([4001]);
+
+      // Unrelated host-lease file must stay untouched.
+      writeFileSync(join(leasePath, 'xcrun_db'), 'keep');
+
+      // Live concurrent task directory must stay completely untouched.
+      const liveDir = await createHostTaskDirectory(recognized, 4001);
+      writeFileSync(join(liveDir, 'work'), 'in-flight');
+
+      // Dead orphan with no subtree handle (e.g., SIGKILLed before spawn) and readonly subdir inside go-build*.
+      const deadNoSubtree = await createHostTaskDirectory(recognized, 4002);
+      const leakedGoBuild = join(deadNoSubtree, 'go-build12345', 'ro');
+      mkdirSync(leakedGoBuild, { recursive: true, mode: 0o700 });
+      writeFileSync(join(leakedGoBuild, 'artifact'), 'bytes');
+      // Dead orphan with a subtree handle retired cleanly by the supervisor.
+      const deadRetired = await createHostTaskDirectory(recognized, 4003);
+      await recordHostTaskSubtree(deadRetired, {
+        job_id: 'j1',
+        root_pid: 9001,
+        root_start_time_ns: 1,
+        handle: 'h-ret',
+      });
+      // Dead orphan with a foreign subtree handle must NOT be removed while its job is foreign.
+      const deadForeign = await createHostTaskDirectory(recognized, 4004);
+      await recordHostTaskSubtree(deadForeign, {
+        job_id: 'j2',
+        root_pid: 9002,
+        root_start_time_ns: 2,
+        handle: 'h-for',
+      });
+
+      const retiredHandles: string[] = [];
+      const subtrees = {
+        rootArgv() {
+          throw new Error('unused');
+        },
+        async retire(handle: { readonly handle: string }) {
+          retiredHandles.push(handle.handle);
+          if (handle.handle === 'h-ret') {
+            return { kind: 'retired' as const, signalled: [], signalledIncomplete: false, gaps: [] };
+          }
+          return { kind: 'refused' as const, reason: 'foreignHandle' as const };
+        },
+      };
+
+      const swept = await sweepHostLease(recognized, subtrees, (pid) => livePids.has(pid), {
+        statVolume: async () => ({ freeBytes: 6 * 1024 ** 3, totalBytes: 8 * 1024 ** 3 }),
+      });
+      expect([...swept.reclaimedOrphans].sort()).toEqual([deadNoSubtree, deadRetired].sort());
+      expect(retiredHandles.sort()).toEqual(['h-for', 'h-ret']);
+      expect(existsSync(deadNoSubtree)).toBe(false);
+      expect(existsSync(`${deadNoSubtree}.owner`)).toBe(false);
+      expect(existsSync(deadRetired)).toBe(false);
+      expect(existsSync(`${deadRetired}.owner`)).toBe(false);
+      expect(existsSync(`${deadRetired}.subtree`)).toBe(false);
+      expect(existsSync(deadForeign)).toBe(true);
+      expect(existsSync(liveDir)).toBe(true);
+      expect(readFileSync(join(liveDir, 'work'), 'utf8')).toBe('in-flight');
+      expect(readFileSync(join(leasePath, 'xcrun_db'), 'utf8')).toBe('keep');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('harvests failed task dirs live while scratch provider holds a host lease and settles cleanly on shutdown', async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), 'rt-provider-live-'));
+    const mountpoint = join(root, 'ram3');
+    const leasePath = join(mountpoint, 'hLv12h');
+    mkdirSync(leasePath, { recursive: true, mode: 0o700 });
+    try {
+      const stdin = new PassThrough();
+      const out: string[] = [];
+      const err: string[] = [];
+      const lease = {
+        directory: leasePath,
+        mountpoint,
+        attach: 'attach-live',
+        registryEntry: '0x2',
+      };
+      const ready = Promise.withResolvers<void>();
+      const harvested = Promise.withResolvers<void>();
+      let harvestCalls = 0;
+      let settledCalls = 0;
+      const provider = runScratchProvider({
+        platform: 'darwin',
+        stdin,
+        stdout: {
+          write(chunk: string) {
+            out.push(chunk);
+            if (out.join('').includes('\n')) ready.resolve();
+            return true;
+          },
+        },
+        stderr: {
+          write(chunk: string) {
+            err.push(chunk);
+            return true;
+          },
+        },
+        workspace: 'live-harvest',
+        subtrees: noSubtrees,
+        volume: {
+          async acquireHostLease() {
+            return {
+              ok: true,
+              value: { kind: 'leased', lease, held: [], reaped: [], gaps: [], retained: [] },
+            };
+          },
+          async harvestHostLease(held) {
+            harvestCalls += 1;
+            const entries = readdirSync(held.directory);
+            const failed = entries.filter((name) => name.endsWith('.failed'));
+            for (const marker of failed) {
+              const id = marker.slice(0, -'.failed'.length);
+              rmSync(join(held.directory, id), { recursive: true, force: true });
+              rmSync(join(held.directory, marker), { force: true });
+            }
+            if (failed.length > 0) harvested.resolve();
+            return { ok: true, value: failed.map((marker) => `${held.directory}/${marker} harvested`) };
+          },
+          async settleHostLease(held) {
+            settledCalls += 1;
+            rmSync(held.directory, { recursive: true, force: true });
+            return { ok: true, value: [] };
+          },
+        },
+      });
+      await ready.promise;
+      // Write a failed task dir while the provider is still alive (before stdin EOF).
+      const failedDir = join(leasePath, 'ab12C');
+      mkdirSync(join(failedDir, 'go-build777'), { recursive: true, mode: 0o700 });
+      writeFileSync(join(failedDir, 'go-build777', 'work.a'), 'data');
+      await writeHostTaskFailure(failedDir, 'failed');
+      await harvested.promise;
+      expect(harvestCalls).toBeGreaterThanOrEqual(1);
+      expect(existsSync(failedDir)).toBe(false);
+      expect(settledCalls).toBe(0);
+      // Shutdown closes the watcher, drains harvest, and settles the host lease cleanly.
+      stdin.end();
+      expect(await provider).toBe(0);
+      expect(settledCalls).toBe(1);
+      expect(existsSync(leasePath)).toBe(false);
+      expect(err.join('')).toContain('harvested');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

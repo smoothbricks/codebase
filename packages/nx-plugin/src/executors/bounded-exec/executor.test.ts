@@ -38,7 +38,9 @@ import { cowshedSubtreeOwner, type SubtreeOwner } from './owned-subtree.js';
 import { CPU_POOL_ENV, type InheritedCpuPool, readInheritedCpuPool } from './pool-environment.js';
 import { PROGRESS_SOCKET_ENV } from './progress-channel.js';
 import {
+  ARCHIVES_KEPT,
   createHostCommands,
+  createHostTaskDirectory,
   describeRamTempError,
   PRODUCTION,
   RAM_TEMP_CAPACITY_BYTES,
@@ -48,6 +50,7 @@ import {
   RamTempVolume,
   type Result,
   ramTempPaths,
+  recognizeHostLease,
 } from './ram-temp.js';
 import { CPU_TOKENS_ENV } from './runner-sizing.js';
 import { isClosedTestResult, TEST_RESULTS_FILE } from './test-results.js';
@@ -2172,6 +2175,226 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
       expect(await readdir(hostLease)).toEqual([]);
       expect(await readFile(join(targetTmp, 'keep'), 'utf8')).toBe('target owned');
     } finally {
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+    }
+  });
+
+  it('isolates TMPDIR, GOTMPDIR, TEMP and TMP per host-lease task without touching GOCACHE and cleans leaked go-build* trees', async () => {
+    const workspace = await createWorkspace();
+    const mountpoint = join(workspace.root, 'ram3');
+    const hostLease = join(mountpoint, 'hGo12c');
+    const goCache = join(workspace.root, 'shared-gocache');
+    await mkdir(hostLease, { recursive: true, mode: 0o700 });
+    await mkdir(goCache, { recursive: true, mode: 0o700 });
+    const previous = {
+      TMPDIR: process.env.TMPDIR,
+      GOTMPDIR: process.env.GOTMPDIR,
+      TEMP: process.env.TEMP,
+      TMP: process.env.TMP,
+      GOCACHE: process.env.GOCACHE,
+    };
+    process.env.TMPDIR = hostLease;
+    process.env.GOTMPDIR = hostLease;
+    process.env.TEMP = hostLease;
+    process.env.TMP = hostLease;
+    process.env.GOCACHE = goCache;
+    const volume: TempVolume = {
+      mountpoint,
+      ordinaryParent: workspace.root,
+      acquire() {
+        throw new Error('host lease task must never probe the volume or acquire a lease');
+      },
+      record() {
+        throw new Error('host lease task must never record a volume lease handle');
+      },
+      release() {
+        throw new Error('host lease task must never release a volume lease');
+      },
+      fullness() {
+        throw new Error('host lease task must never probe volume fullness');
+      },
+      space() {
+        throw new Error('host lease task must never probe volume space');
+      },
+    };
+    try {
+      const result = await runBoundedExec(
+        {
+          command: [
+            'node -e "',
+            "const fs = require('node:fs');",
+            "const p = require('node:path');",
+            'const e = process.env;',
+            'console.log(JSON.stringify({ tmpdir: e.TMPDIR, gotmpdir: e.GOTMPDIR, temp: e.TEMP, tmp: e.TMP, gocache: e.GOCACHE }));',
+            "const work = p.join(e.GOTMPDIR, 'go-build424242', 'b001');",
+            'fs.mkdirSync(work, { recursive: true, mode: 0o700 });',
+            "fs.writeFileSync(p.join(work, 'pkg.a'), 'compiled');",
+            'fs.chmodSync(work, 0o500);',
+            '"',
+          ].join(' '),
+          timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+        },
+        workspace.context,
+        createProcessTreeKiller(),
+        volume,
+        null,
+        undefined,
+        await standInOwner(workspace.root),
+      );
+      expect(result.success, result.terminalOutput).toBe(true);
+      const line = result.terminalOutput.split('\n').find((text) => text.startsWith('{'));
+      if (line === undefined) throw new Error(`expected JSON env line in output: ${result.terminalOutput}`);
+      const reported: unknown = JSON.parse(line);
+      expect(reported).toEqual({
+        tmpdir: expect.stringMatching(new RegExp(`^${hostLease}/[A-Za-z0-9]{5}$`)),
+        gotmpdir: expect.stringMatching(new RegExp(`^${hostLease}/[A-Za-z0-9]{5}$`)),
+        temp: expect.stringMatching(new RegExp(`^${hostLease}/[A-Za-z0-9]{5}$`)),
+        tmp: expect.stringMatching(new RegExp(`^${hostLease}/[A-Za-z0-9]{5}$`)),
+        gocache: goCache,
+      });
+      if (typeof reported === 'object' && reported !== null && 'tmpdir' in reported && 'gotmpdir' in reported) {
+        expect(reported.gotmpdir).toBe(reported.tmpdir);
+      }
+      expect(await readdir(hostLease)).toEqual([]);
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it('keeps concurrent host-lease tasks isolated and sweeps dead-owner orphans plus excess failed dirs', async () => {
+    const workspace = await createWorkspace();
+    const mountpoint = join(workspace.root, 'ram3');
+    const hostLease = join(mountpoint, 'hCn12q');
+    await mkdir(hostLease, { recursive: true, mode: 0o700 });
+    const recognized = await recognizeHostLease(hostLease, mountpoint);
+    if (recognized === null) throw new Error('expected recognized host lease');
+    // Seed a dead-owner orphan with a leaked go-build* tree (simulating an earlier SIGKILLed task).
+    const deadOrphan = await createHostTaskDirectory(recognized, 999_999);
+    await mkdir(join(deadOrphan, 'go-build888888'), { recursive: true, mode: 0o700 });
+    await writeFile(join(deadOrphan, 'go-build888888', 'work.o'), 'dead');
+
+    const socketDir = await ownedSocketDirectory('be-host-conc-', 'gate.sock');
+    const gateSocket = join(socketDir, 'gate.sock');
+    const task1Socket = Promise.withResolvers<Socket>();
+    const server = createServer((socket) => {
+      task1Socket.resolve(socket);
+    });
+    await new Promise<void>((resolve) => server.listen(gateSocket, resolve));
+
+    const previousTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = hostLease;
+    const volume: TempVolume = {
+      mountpoint,
+      ordinaryParent: workspace.root,
+      acquire() {
+        throw new Error('host lease task must never probe the volume or acquire a lease');
+      },
+      record() {
+        throw new Error('host lease task must never record a volume lease handle');
+      },
+      release() {
+        throw new Error('host lease task must never release a volume lease');
+      },
+      fullness() {
+        throw new Error('host lease task must never probe volume fullness');
+      },
+      space() {
+        throw new Error('host lease task must never probe volume space');
+      },
+    };
+    const owner = await standInOwner(workspace.root);
+    try {
+      // Task 1 creates a marker in its TMPDIR, notifies the gate socket, and waits until the gate closes.
+      const task1Promise = runBoundedExec(
+        {
+          command: [
+            'node -e "',
+            "const fs = require('node:fs');",
+            "const net = require('node:net');",
+            "const p = require('node:path');",
+            "const marker = p.join(process.env.TMPDIR, 'task1.txt');",
+            "fs.writeFileSync(marker, 'alive');",
+            'const s = net.connect(process.env.GATE_SOCKET);',
+            "s.on('close', () => {",
+            "  if (fs.readFileSync(marker, 'utf8') !== 'alive') process.exit(3);",
+            "  console.log('T1=' + process.env.TMPDIR);",
+            '});',
+            '"',
+          ].join(' '),
+          env: { GATE_SOCKET: gateSocket },
+          timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+        },
+        workspace.context,
+        createProcessTreeKiller(),
+        volume,
+        null,
+        undefined,
+        owner,
+      );
+      const connected = await Promise.race([
+        task1Socket.promise,
+        task1Promise.then((res) => {
+          throw new Error(`task1 exited before connecting: ${res.terminalOutput}`);
+        }),
+      ]);
+      // Dead orphan is already swept when Task 1 started.
+      expect(existsSync(deadOrphan)).toBe(false);
+
+      // Task 2 runs to completion while Task 1 is still active in the same host lease.
+      const task2 = await runBoundedExec(
+        {
+          command: `node -e "const fs = require('node:fs'); const p = require('node:path'); fs.writeFileSync(p.join(process.env.TMPDIR, 'task2.txt'), 'ok'); console.log('T2=' + process.env.TMPDIR);"`,
+          timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+        },
+        workspace.context,
+        createProcessTreeKiller(),
+        volume,
+        null,
+        undefined,
+        owner,
+      );
+      expect(task2.success, task2.terminalOutput).toBe(true);
+
+      // Release Task 1: it verifies its own TMPDIR marker was never clobbered by Task 2.
+      connected.end();
+      const task1 = await task1Promise;
+      expect(task1.success, task1.terminalOutput).toBe(true);
+      const t1Path = /T1=(\S+)/.exec(task1.terminalOutput)?.[1];
+      const t2Path = /T2=(\S+)/.exec(task2.terminalOutput)?.[1];
+      expect(t1Path).toBeDefined();
+      expect(t2Path).toBeDefined();
+      expect(t1Path).not.toBe(t2Path);
+      expect(await readdir(hostLease)).toEqual([]);
+
+      // Three consecutive failing tasks in the same host lease never retain more than ARCHIVES_KEPT dirs.
+      for (let i = 0; i < ARCHIVES_KEPT + 1; i += 1) {
+        const failed = await runBoundedExec(
+          {
+            command: `node -e "require('node:fs').writeFileSync(require('node:path').join(process.env.TMPDIR, 'err.log'), '${i}'); process.exit(2);"`,
+            timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+          },
+          workspace.context,
+          createProcessTreeKiller(),
+          volume,
+          null,
+          undefined,
+          owner,
+        );
+        expect(failed.success).toBe(false);
+      }
+      const remaining = (await readdir(hostLease)).sort();
+      const remainingDirs = remaining.filter((entry) => /^[A-Za-z0-9]{5}$/.test(entry));
+      const remainingMarkers = remaining.filter((entry) => entry.endsWith('.failed'));
+      expect(remainingDirs).toHaveLength(ARCHIVES_KEPT);
+      expect(remainingMarkers).toHaveLength(ARCHIVES_KEPT);
+      expect(remaining.filter((entry) => entry.endsWith('.owner'))).toEqual([]);
+    } finally {
+      server.close();
+      await rm(socketDir, { recursive: true, force: true });
       if (previousTmpdir === undefined) delete process.env.TMPDIR;
       else process.env.TMPDIR = previousTmpdir;
     }

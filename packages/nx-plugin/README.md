@@ -2429,16 +2429,25 @@ exec host (`<mount>/h<5>`, mode 0700) on the same RAM volume with a sibling `<mo
 JSON naming the provider pid, outside the sandbox's grant), and cowshed gives the exec host read/write access to
 `<mount>/h<5>` plus metadata-only access to `<mount>`. A sandboxed `bounded-exec` task recognizes its inherited `TMPDIR`
 as a host lease by its mountpoint parent, `h<5>` name and matching `st_dev` — touching neither `.smoo-ram` nor the lock
-— and makes an exclusive `<lease>/<5>` directory as the command's `TMPDIR` (unless the target declared its own
-`env.TMPDIR`, which still wins as target-provided). On pass the task deletes `<lease>/<5>`; on failure, timeout, signal
-or unretired subtree it leaves `<lease>/<5>` in place, writes `<lease>/<5>.failed` (`{"version":1,"verdict":…,"at":…}`)
-beside it inside the lease, and reports the path. When the exec host retires and cowshed closes the provider's stdin,
-the provider settles the host lease through `RamTempVolume`: each `<5>` directory with a `<5>.failed` marker is renamed
-whole into `.archive` through the existing retention rules (logging its verdict), the rest of `<mount>/h<5>` and
-`<mount>/h<5>.holder` are deleted, and the volume detaches if that was the last live lease. Reclaim reads a host lease's
-holder pid from `.holder`: a live holder's lease is never claimed (nor does a host task's release detach the volume
-under it), and a dead holder's host lease is archived whole with its sidecar removed. When no host lease is present
-inside a sandbox, the task keeps its inherited `TMPDIR` and says so once, whichever refusal it meets first.
+— sweeps dead-owner `<lease>/<5>` orphans and excess retired failures in that host lease, and makes an exclusive
+`<lease>/<5>` directory with a sibling `<lease>/<5>.owner` (`{"version":1,"pid":…}`) sidecar as the command's temp
+directory (`TMPDIR`, `GOTMPDIR`, `TEMP`, `TMP`, leaving `GOCACHE` untouched; unless the target declared its own
+`env.TMPDIR`, which still wins as target-provided). On supervisor admission it records `<lease>/<5>.subtree` beside it
+so a killed task's orphaned subtree is retired before its directory is swept. On pass, refusal, pre-spawn signal, or
+exception the task deletes `<lease>/<5>` and its sidecars; on failure, timeout, or signal (with a retired subtree) it
+deletes `<lease>/<5>` immediately when the volume has less than half free or the scratch exceeds
+`HOST_TASK_RETAIN_MAX_BYTES` (32 MiB, preventing large compiler `$WORK` trees such as `go-build*` from accumulating
+across live exec hosts), and otherwise writes `<lease>/<5>.failed` (`{"version":1,"verdict":…,"at":…}`), prunes older
+retired failures in the host lease past `ARCHIVES_KEPT`, and reports the path. An unretired subtree always keeps
+`<lease>/<5>` with `verdict: "unretired"`. While the exec host runs, the host-side provider watches `<mount>/h<5>` and
+harvests retired `<5>.failed` directories into `.archive` under the volume's global retention (`ARCHIVES_KEPT`, zero
+below half free); when the exec host retires and cowshed closes the provider's stdin, the provider settles the host
+lease through `RamTempVolume`: any remaining `<5>` directory with a `<5>.failed` marker is renamed whole into `.archive`
+through the existing retention rules (logging its verdict), the rest of `<mount>/h<5>` and `<mount>/h<5>.holder` are
+deleted, and the volume detaches if that was the last live lease. Reclaim reads a host lease's holder pid from
+`.holder`: a live holder's lease is never claimed (nor does a host task's release detach the volume under it), and a
+dead holder's host lease is archived whole with its sidecar removed. When no host lease is present inside a sandbox, the
+task keeps its inherited `TMPDIR` and says so once, whichever refusal it meets first.
 
 Every owned `bounded-exec` target attempts the lease, test targets included. Explicit RAM unavailability uses a unique
 owned ordinary directory beside the RAM lock that answer was taken under, in the system temp directory `/private/tmp`.
