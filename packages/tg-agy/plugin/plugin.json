@@ -1,0 +1,17 @@
+{
+  "name": "tg-agy",
+  "displayName": "Telegram via tg-cli",
+  "version": "0.1.0-next.0",
+  "description": "Discover Telegram and offer an explicitly connected Antigravity ACP session. Semantic reports use tg-cli core delivery.",
+  "author": {
+    "name": "Smoothbricks"
+  },
+  "homepage": "https://github.com/smoothbricks/codebase/tree/main/packages/tg-agy",
+  "repository": "https://github.com/smoothbricks/codebase",
+  "license": "MIT",
+  "keywords": [
+    "telegram",
+    "acp",
+    "reports"
+  ]
+}

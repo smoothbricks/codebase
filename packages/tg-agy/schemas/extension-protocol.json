@@ -1,0 +1,1435 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://git.hyperide.ai/ultrabricks/tg-cli/raw/branch/main/docs/extension-protocol.schema.json",
+  "title": "tg-extension/v1",
+  "description": "Canonical public extension contract. Times are Unix seconds. Notification acknowledgement means native acceptance, never socket delivery.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/initialize"
+    },
+    {
+      "$ref": "#/$defs/session.register"
+    },
+    {
+      "$ref": "#/$defs/session.connect"
+    },
+    {
+      "$ref": "#/$defs/report.submit"
+    },
+    {
+      "$ref": "#/$defs/question.open"
+    },
+    {
+      "$ref": "#/$defs/question.cancel"
+    },
+    {
+      "$ref": "#/$defs/event.ack"
+    },
+    {
+      "$ref": "#/$defs/session.prompt"
+    },
+    {
+      "$ref": "#/$defs/session.cancel"
+    },
+    {
+      "$ref": "#/$defs/question.answer"
+    },
+    {
+      "$ref": "#/$defs/policy.feedback"
+    },
+    {
+      "$ref": "#/$defs/receipt.get"
+    },
+    {
+      "$ref": "#/$defs/attachment.begin"
+    },
+    {
+      "$ref": "#/$defs/attachment.chunk"
+    },
+    {
+      "$ref": "#/$defs/attachment.finish"
+    }
+  ],
+  "$defs": {
+    "Manifest": {
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "const": "tg-extension/v1"
+        },
+        "provider_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,63}$"
+        },
+        "display_name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "command": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 4096
+          },
+          "minItems": 1,
+          "maxItems": 32
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "reports",
+              "questions",
+              "prompts",
+              "cancel",
+              "feedback",
+              "answer_receipts"
+            ]
+          },
+          "uniqueItems": true,
+          "maxItems": 6
+        }
+      },
+      "required": [
+        "protocol",
+        "provider_id",
+        "display_name",
+        "command",
+        "capabilities"
+      ],
+      "additionalProperties": false
+    },
+    "Initialize": {
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "const": "tg-extension/v1"
+        },
+        "provider_id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,63}$"
+        },
+        "instance_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "reports",
+              "questions",
+              "prompts",
+              "cancel",
+              "feedback",
+              "answer_receipts"
+            ]
+          },
+          "uniqueItems": true,
+          "maxItems": 6
+        }
+      },
+      "required": [
+        "protocol",
+        "provider_id",
+        "instance_id",
+        "capabilities"
+      ],
+      "additionalProperties": false
+    },
+    "SessionRegister": {
+      "type": "object",
+      "properties": {
+        "session_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "cwd": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "reports",
+              "questions",
+              "prompts",
+              "cancel",
+              "feedback",
+              "answer_receipts"
+            ]
+          },
+          "uniqueItems": true,
+          "maxItems": 6
+        }
+      },
+      "required": [
+        "session_id",
+        "generation",
+        "cwd",
+        "title",
+        "capabilities"
+      ],
+      "additionalProperties": false
+    },
+    "SessionConnect": {
+      "type": "object",
+      "properties": {
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "offer_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        }
+      },
+      "required": [
+        "session_key",
+        "offer_id"
+      ],
+      "additionalProperties": false
+    },
+    "ReportSubmit": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "kind": {
+          "type": "string",
+          "enum": [
+            "report",
+            "milestone",
+            "problem",
+            "progress"
+          ]
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536
+        },
+        "format": {
+          "type": "string",
+          "enum": [
+            "plain",
+            "html"
+          ]
+        },
+        "replace_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "attachments": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "properties": {
+              "attachment_id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+              },
+              "kind": {
+                "enum": [
+                  "photo",
+                  "file"
+                ]
+              }
+            },
+            "required": [
+              "attachment_id",
+              "kind"
+            ],
+            "additionalProperties": false
+          }
+        }
+      },
+      "required": [
+        "intent_id",
+        "session_key",
+        "kind",
+        "text",
+        "format"
+      ],
+      "additionalProperties": false
+    },
+    "QuestionOpen": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "tool_call_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        },
+        "options": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100
+              }
+            },
+            "required": [
+              "id",
+              "label"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "expires_at": {
+          "type": "number",
+          "minimum": 0
+        },
+        "allow_text": {
+          "type": "boolean"
+        },
+        "form": {
+          "$ref": "#/$defs/Form"
+        }
+      },
+      "required": [
+        "intent_id",
+        "session_key",
+        "request_id",
+        "text",
+        "options"
+      ],
+      "additionalProperties": false
+    },
+    "QuestionCancel": {
+      "type": "object",
+      "properties": {
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "session_key",
+        "request_id"
+      ],
+      "additionalProperties": false
+    },
+    "EventAck": {
+      "type": "object",
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "submitted",
+            "uncertain",
+            "accepted",
+            "rejected"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "event_id",
+        "session_key",
+        "generation",
+        "state"
+      ],
+      "additionalProperties": false
+    },
+    "Receipt": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "state": {
+          "type": "string",
+          "enum": [
+            "delivered",
+            "queued",
+            "coalesced",
+            "deferred",
+            "rejected",
+            "blocked",
+            "failed",
+            "uncertain"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "retry_at": {
+          "type": "number",
+          "minimum": 0
+        },
+        "message_ids": {
+          "type": "array",
+          "items": {
+            "type": "integer"
+          },
+          "maxItems": 32
+        },
+        "policy_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "skill_url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "intent_id",
+        "state",
+        "policy_version",
+        "skill_url"
+      ],
+      "additionalProperties": false
+    },
+    "SessionPrompt": {
+      "type": "object",
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536
+        }
+      },
+      "required": [
+        "event_id",
+        "session_key",
+        "generation",
+        "request_id",
+        "text"
+      ],
+      "additionalProperties": false
+    },
+    "SessionCancel": {
+      "type": "object",
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "event_id",
+        "session_key",
+        "generation",
+        "request_id"
+      ],
+      "additionalProperties": false
+    },
+    "QuestionAnswer": {
+      "type": "object",
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "request_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "tool_call_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "option_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "text": {
+          "type": "string",
+          "maxLength": 4096
+        },
+        "values": {
+          "type": "object",
+          "maxProperties": 32,
+          "additionalProperties": {
+            "$ref": "#/$defs/FieldValue"
+          }
+        }
+      },
+      "required": [
+        "event_id",
+        "session_key",
+        "generation",
+        "request_id",
+        "option_id"
+      ],
+      "additionalProperties": false
+    },
+    "PolicyFeedback": {
+      "type": "object",
+      "properties": {
+        "event_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "window_seconds": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "counts": {
+          "type": "object",
+          "properties": {
+            "report": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "milestone": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "problem": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "progress": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "question": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "rejected": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "coalesced": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "report",
+            "milestone",
+            "problem",
+            "progress",
+            "question",
+            "rejected",
+            "coalesced"
+          ],
+          "additionalProperties": false
+        },
+        "pressure": {
+          "type": "string",
+          "enum": [
+            "normal",
+            "buffering",
+            "limited",
+            "paused"
+          ]
+        },
+        "policy_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "skill_url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "suggested_policy": {
+          "type": "object",
+          "properties": {
+            "progress_interval_seconds": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "allowed_kinds": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "enum": [
+                  "report",
+                  "milestone",
+                  "problem",
+                  "progress",
+                  "question"
+                ]
+              },
+              "uniqueItems": true
+            },
+            "command": {
+              "type": "array",
+              "maxItems": 16,
+              "items": {
+                "type": "string",
+                "maxLength": 300
+              }
+            }
+          },
+          "required": [
+            "progress_interval_seconds",
+            "allowed_kinds"
+          ],
+          "additionalProperties": false
+        },
+        "requires_user_confirmation": {
+          "const": true
+        }
+      },
+      "required": [
+        "event_id",
+        "session_key",
+        "generation",
+        "window_seconds",
+        "counts",
+        "pressure",
+        "policy_version",
+        "skill_url",
+        "suggested_policy",
+        "requires_user_confirmation"
+      ],
+      "additionalProperties": false
+    },
+    "SessionRegistration": {
+      "type": "object",
+      "properties": {
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "connection": {
+          "type": "object",
+          "properties": {
+            "state": {
+              "type": "string",
+              "enum": [
+                "offered",
+                "connected"
+              ]
+            },
+            "offer_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+            }
+          },
+          "required": [
+            "state",
+            "offer_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "session_key",
+        "connection"
+      ],
+      "additionalProperties": false
+    },
+    "InitializeResult": {
+      "type": "object",
+      "properties": {
+        "protocol": {
+          "const": "tg-extension/v1"
+        },
+        "provider_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "reports",
+              "questions",
+              "prompts",
+              "cancel",
+              "feedback",
+              "answer_receipts"
+            ]
+          },
+          "uniqueItems": true,
+          "maxItems": 6
+        },
+        "policy_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "skill_url": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        }
+      },
+      "required": [
+        "protocol",
+        "provider_id",
+        "capabilities",
+        "policy_version",
+        "skill_url"
+      ],
+      "additionalProperties": false
+    },
+    "ErrorData": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "not_initialized",
+            "unavailable",
+            "not_connected",
+            "stale_generation",
+            "conflict",
+            "limit",
+            "storage_unavailable",
+            "invalid_request",
+            "method_not_found",
+            "invalid_params"
+          ]
+        },
+        "retryable": {
+          "type": "boolean"
+        },
+        "retry_at": {
+          "type": "number",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "code",
+        "retryable"
+      ],
+      "additionalProperties": false
+    },
+    "initialize": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "method": {
+          "const": "initialize"
+        },
+        "params": {
+          "$ref": "#/$defs/Initialize"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "session.register": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "method": {
+          "const": "session.register"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionRegister"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "session.connect": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "method": {
+          "const": "session.connect"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionConnect"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "report.submit": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "method": {
+          "const": "report.submit"
+        },
+        "params": {
+          "$ref": "#/$defs/ReportSubmit"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "question.open": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "method": {
+          "const": "question.open"
+        },
+        "params": {
+          "$ref": "#/$defs/QuestionOpen"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "question.cancel": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "method": {
+          "const": "question.cancel"
+        },
+        "params": {
+          "$ref": "#/$defs/QuestionCancel"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "event.ack": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "method": {
+          "const": "event.ack"
+        },
+        "params": {
+          "$ref": "#/$defs/EventAck"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "session.prompt": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "const": "session.prompt"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionPrompt"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "session.cancel": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "const": "session.cancel"
+        },
+        "params": {
+          "$ref": "#/$defs/SessionCancel"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "question.answer": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "const": "question.answer"
+        },
+        "params": {
+          "$ref": "#/$defs/QuestionAnswer"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "policy.feedback": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "method": {
+          "const": "policy.feedback"
+        },
+        "params": {
+          "$ref": "#/$defs/PolicyFeedback"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "ReceiptGet": {
+      "type": "object",
+      "properties": {
+        "intent_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        }
+      },
+      "required": [
+        "intent_id",
+        "session_key"
+      ],
+      "additionalProperties": false
+    },
+    "AttachmentBegin": {
+      "type": "object",
+      "properties": {
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "intent_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "media_type": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 52428800
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      },
+      "required": [
+        "session_key",
+        "intent_id",
+        "name",
+        "media_type",
+        "size",
+        "sha256"
+      ],
+      "additionalProperties": false
+    },
+    "AttachmentChunk": {
+      "type": "object",
+      "properties": {
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "upload_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "data_base64": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 349528
+        }
+      },
+      "required": [
+        "session_key",
+        "upload_id",
+        "offset",
+        "data_base64"
+      ],
+      "additionalProperties": false
+    },
+    "AttachmentFinish": {
+      "type": "object",
+      "properties": {
+        "session_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "upload_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        }
+      },
+      "required": [
+        "session_key",
+        "upload_id"
+      ],
+      "additionalProperties": false
+    },
+    "receipt.get": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "method": {
+          "const": "receipt.get"
+        },
+        "params": {
+          "$ref": "#/$defs/ReceiptGet"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "attachment.begin": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "method": {
+          "const": "attachment.begin"
+        },
+        "params": {
+          "$ref": "#/$defs/AttachmentBegin"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "attachment.chunk": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "method": {
+          "const": "attachment.chunk"
+        },
+        "params": {
+          "$ref": "#/$defs/AttachmentChunk"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "attachment.finish": {
+      "type": "object",
+      "properties": {
+        "jsonrpc": {
+          "const": "2.0"
+        },
+        "id": {
+          "type": [
+            "string",
+            "integer"
+          ]
+        },
+        "method": {
+          "const": "attachment.finish"
+        },
+        "params": {
+          "$ref": "#/$defs/AttachmentFinish"
+        }
+      },
+      "required": [
+        "jsonrpc",
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "FormField": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "type": {
+          "enum": [
+            "string",
+            "number",
+            "integer",
+            "boolean",
+            "enum",
+            "multiselect"
+          ]
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "items": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+              },
+              "label": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 100
+              }
+            },
+            "required": [
+              "id",
+              "label"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "minimum": {
+          "type": "number"
+        },
+        "maximum": {
+          "type": "number"
+        },
+        "min_length": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4096
+        },
+        "max_length": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4096
+        },
+        "min_items": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64
+        },
+        "max_items": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "type",
+        "required"
+      ],
+      "additionalProperties": false
+    },
+    "Form": {
+      "type": "object",
+      "properties": {
+        "fields": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/FormField"
+          }
+        },
+        "review": {
+          "const": true
+        }
+      },
+      "required": [
+        "fields",
+        "review"
+      ],
+      "additionalProperties": false
+    },
+    "FieldValue": {
+      "type": [
+        "string",
+        "number",
+        "boolean",
+        "array"
+      ],
+      "maxLength": 4096,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9_.:-]{1,160}$"
+      }
+    }
+  }
+}
