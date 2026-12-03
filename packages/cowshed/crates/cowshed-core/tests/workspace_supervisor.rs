@@ -48,6 +48,8 @@ use cowshed_core::runtime::supervisor::{
 
 #[path = "support/calm_pressure.rs"]
 mod calm_pressure;
+#[path = "support/host_process_sink.rs"]
+mod host_process_sink;
 #[path = "support/other_build_supervisor.rs"]
 mod other_build_supervisor;
 #[path = "support/publication.rs"]
@@ -12959,7 +12961,21 @@ mod land_gate_priority {
             8,
         )
         .unwrap();
-        let handle = WorkspaceSupervisor::start(config, commitments).unwrap();
+        let artifacts = ArtifactStoreSink::open(
+            config.workspace_root.clone(),
+            &config.owned_repo_ids,
+            &config.authority,
+            config.artifacts.clone(),
+            config.census.clone(),
+        )
+        .unwrap();
+        let handle = WorkspaceSupervisor::start_with_sinks(
+            config,
+            Box::new(super::host_process_sink::HostProcessSpawnSink),
+            Box::new(artifacts),
+            Box::new(commitments),
+        )
+        .unwrap();
         handle.gateway_hello();
         GateFixture {
             handle,
@@ -15321,7 +15337,7 @@ os.read(0, 1)
     async fn land_gate_span_off_does_not_wait_behind_a_stalled_spawn() {
         let (mut fixture, entered_rx, mut release_guard) = start_stalling_fixture(
             "gate-stall-tok",
-            cowshed_core::runtime::supervisor::SystemSpawnSink::default(),
+            super::host_process_sink::HostProcessSpawnSink,
             false,
         );
         let mut bg = JobserverClient::start(

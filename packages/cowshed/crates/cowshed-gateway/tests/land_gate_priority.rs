@@ -3,6 +3,8 @@
 
 #[path = "../../cowshed-core/tests/support/calm_pressure.rs"]
 mod calm_pressure;
+#[path = "../../cowshed-core/tests/support/host_process_sink.rs"]
+mod host_process_sink;
 #[path = "../../cowshed-core/tests/support/sealed_segments.rs"]
 mod sealed_segments;
 #[path = "../../cowshed-core/tests/support/temp_parent.rs"]
@@ -116,6 +118,7 @@ async fn start_gateway(store_root: &Path) -> (Gateway, PathBuf) {
     let gateway = Gateway::start(
         GatewayConfig {
             control_socket: Some(socket.clone()),
+            data_socket_root: cowshed_gateway::data_socket_root(store_root),
             listener_handoff: listener_handoff(&socket),
             mirror_cache: MirrorCacheConfig::new(cache),
             ..GatewayConfig::default()
@@ -224,7 +227,21 @@ fn start_supervisor(
     let commitments =
         CommitmentPublisher::start(Box::new(cowshed_core::storage::audit::NullAuditSink), 8)
             .unwrap();
-    let handle = WorkspaceSupervisor::start(config, commitments).unwrap();
+    let artifacts = cowshed_core::runtime::supervisor::ArtifactStoreSink::open(
+        config.workspace_root.clone(),
+        &config.owned_repo_ids,
+        &config.authority,
+        config.artifacts.clone(),
+        config.census.clone(),
+    )
+    .unwrap();
+    let handle = WorkspaceSupervisor::start_with_sinks(
+        config,
+        Box::new(host_process_sink::HostProcessSpawnSink),
+        Box::new(artifacts),
+        Box::new(commitments),
+    )
+    .unwrap();
     handle.gateway_hello();
     (handle, telemetry, ledger)
 }

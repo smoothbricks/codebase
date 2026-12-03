@@ -740,7 +740,7 @@ impl CpuPlacement {
     /// is each Cargo build's ceiling, `CARGO_BUILD_JOBS`, not a reservation around it
     /// (05_gateway.md, "Classes", "Parallelism inside a job"). Cargo keeps the job's fifo: it
     /// bounds that build tree's own fan-out, never host capacity, which only mbx's pool admits.
-    pub(super) fn environment(
+    pub fn environment(
         &self,
         incarnation: &WorkspaceIncarnation,
         job_id: JobId,
