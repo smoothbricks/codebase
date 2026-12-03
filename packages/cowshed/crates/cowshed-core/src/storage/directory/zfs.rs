@@ -344,16 +344,24 @@ fn read_zfs(arguments: &[&str]) -> Result<String, ApfsStorageError> {
     run("zfs read", command)
 }
 
-/// Whether this host has a `zfs` to ask.
-pub(super) fn zfs_installed() -> bool {
-    std::env::split_paths(cowshed_helper::host::TRUSTED_PATH)
-        .any(|directory| directory.join("zfs").is_file())
+/// Whether `path_list` holds a `zfs` executable.
+fn zfs_in(path_list: &str) -> bool {
+    std::env::split_paths(path_list).any(|directory| directory.join("zfs").is_file())
 }
 
-/// This process's real uid and the cowshed roots that name it as their owner.
+/// Whether this host has a `zfs` to ask.
+pub(super) fn zfs_installed() -> bool {
+    zfs_in(cowshed_helper::host::TRUSTED_PATH)
+}
+
+/// This process's real uid and the cowshed roots that name it as their owner. A host with no `zfs`
+/// has none.
 pub(super) fn roots_serving_this_user() -> Result<(u32, Vec<Root>), ApfsStorageError> {
     // SAFETY: reads this process's real uid.
     let uid = unsafe { libc::getuid() };
+    if !zfs_installed() {
+        return Ok((uid, Vec::new()));
+    }
     let property = crate::storage::bootstrap::ZFS_OWNER_PROPERTY;
     let listed = read_zfs(&[
         "get",
@@ -399,9 +407,23 @@ fn dataset_at(
 }
 
 /// The dataset ZFS is to mount at `place`: the one whose `mountpoint` property names it, asked
-/// of ZFS when nothing is mounted there (a reboot or an import that did not mount).
+/// of ZFS when nothing is mounted there (a reboot or an import that did not mount). A host with
+/// no `zfs` has none.
 fn assigned_to(place: &Path) -> Result<Option<String>, ApfsStorageError> {
-    let listed = read_zfs(&["list", "-H", "-o", "name,mountpoint", "-t", "filesystem"])?;
+    assigned_to_with(place, zfs_installed(), || {
+        read_zfs(&["list", "-H", "-o", "name,mountpoint", "-t", "filesystem"])
+    })
+}
+
+fn assigned_to_with(
+    place: &Path,
+    installed: bool,
+    list: impl FnOnce() -> Result<String, ApfsStorageError>,
+) -> Result<Option<String>, ApfsStorageError> {
+    if !installed {
+        return Ok(None);
+    }
+    let listed = list()?;
     Ok(assigned_in(&listed, path_text(place)?).map(str::to_owned))
 }
 
@@ -1726,5 +1748,32 @@ mod tests {
             );
         }
         assert_eq!(dataset_component("acme%2Fwidget"), "acme:2Fwidget");
+    }
+
+    /// A host with no `zfs` reports no assigned dataset without trying to spawn `zfs`.
+    #[test]
+    fn no_zfs_installed_reports_no_assigned_dataset_without_running_zfs() {
+        assert_eq!(
+            assigned_to_with(Path::new("/tmp/main"), false, || {
+                panic!("assigned_to must not invoke zfs when zfs is not installed");
+            })
+            .unwrap(),
+            None
+        );
+        let listed = "tank/cowshed/projects/acme/widget/main\t/Users/u/widget\n";
+        assert_eq!(
+            assigned_to_with(Path::new("/Users/u/widget"), true, || Ok(listed.to_owned())).unwrap(),
+            Some("tank/cowshed/projects/acme/widget/main".to_owned())
+        );
+        assert_eq!(
+            assigned_to_with(Path::new("/Users/u/other"), true, || Ok(listed.to_owned())).unwrap(),
+            None
+        );
+
+        let scratch = crate::temp_root::TempRoot::new_in(&std::env::temp_dir(), "zfs-in");
+        assert!(!zfs_in(""));
+        assert!(!zfs_in(scratch.to_str().unwrap()));
+        fs::write(scratch.join("zfs"), b"").unwrap();
+        assert!(zfs_in(scratch.to_str().unwrap()));
     }
 }
