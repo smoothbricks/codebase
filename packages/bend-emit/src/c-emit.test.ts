@@ -47,25 +47,46 @@ function normSym(sym: string): string {
 }
 
 /**
- * Parse `nm` output into `{ definedGlobal, undefinedSyms, allSyms }`. Lower `.bc` bitcode to a
- * temporary object file with `clang` first because GNU `nm` on Linux does not read bitcode directly.
+ * Inspect symbol hygiene (`{ definedGlobal, undefinedSyms, allSyms }`) for `.bc` bitcode (via
+ * LLVM IR disassembly) and `.o` objects (via `nm`).
  */
 function inspectSymbols(filePath: string, cwd: string) {
-  let targetPath = filePath;
-  let tempObj: string | undefined;
   if (filePath.endsWith('.bc')) {
-    tempObj = `${filePath}.nm-inspect.o`;
-    const lowered = sh('clang', ['-Wno-unused-command-line-argument', '-x', 'ir', '-c', filePath, '-o', tempObj], cwd);
-    expect({ code: lowered.code, err: lowered.err }).toEqual({ code: 0, err: '' });
-    targetPath = tempObj;
-  }
-  const r = (() => {
-    try {
-      return sh('nm', [targetPath], cwd);
-    } finally {
-      if (tempObj !== undefined) rmSync(tempObj, { force: true });
+    // Disassemble bitcode directly to textual LLVM IR: GNU nm cannot read .bc, and lowering .bc to
+    // an unoptimized .o injects target-specific libc calls (e.g. memset on Linux x86_64) for llvm.*
+    // intrinsics that are not undefined symbols in the bitcode itself.
+    const ir = sh(
+      'clang',
+      ['-Wno-unused-command-line-argument', '-x', 'ir', '-S', '-emit-llvm', filePath, '-o', '-'],
+      cwd,
+    );
+    expect({ code: ir.code, err: ir.err }).toEqual({ code: 0, err: '' });
+    const definedGlobal: string[] = [];
+    const undefinedSyms: string[] = [];
+    const allSyms: string[] = [];
+    for (const rawLine of ir.out.split('\n')) {
+      const line = rawLine.trim();
+      const defMatch = /^define\s+(.+?)\s+@"?([^"(\s]+)"?\s*\(/.exec(line);
+      if (defMatch !== null) {
+        const prefix = defMatch[1] ?? '';
+        const name = defMatch[2] ?? '';
+        allSyms.push(name);
+        if (!/\b(internal|private)\b/.test(prefix)) {
+          definedGlobal.push(name);
+        }
+        continue;
+      }
+      const declMatch = /^declare\s+.+?\s+@"?([^"(\s]+)"?\s*\(/.exec(line);
+      if (declMatch !== null) {
+        const name = declMatch[1] ?? '';
+        if (name.startsWith('llvm.')) continue;
+        allSyms.push(name);
+        undefinedSyms.push(name);
+      }
     }
-  })();
+    return { definedGlobal: definedGlobal.sort(), undefinedSyms: undefinedSyms.sort(), allSyms };
+  }
+  const r = sh('nm', [filePath], cwd);
   expect({ code: r.code, err: r.err }).toEqual({ code: 0, err: '' });
   const definedGlobal: string[] = [];
   const undefinedSyms: string[] = [];
