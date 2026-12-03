@@ -1495,6 +1495,15 @@ impl<'a> CView<'a> {
                         "Words upper bound differs from its last member",
                     ));
                 }
+                let want_base = (usize::from(lo) >> 6) & !(BLOCK_WORDS - 1);
+                let want_end = ((usize::from(hi) >> 6) & !(BLOCK_WORDS - 1)) + BLOCK_WORDS;
+                if base != want_base || base + wc != want_end {
+                    return Err(error(
+                        AdmissionClass::PlaneRange,
+                        16,
+                        "Words window has an empty leading or trailing block",
+                    ));
+                }
                 Ok(())
             }
         }
@@ -2607,6 +2616,14 @@ pub(crate) struct Forest<'a> {
     pub(crate) geometry: Geometry,
 }
 
+/// Outcome of one bounded linear probe in a directory slot plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotProbe {
+    Found(usize),
+    Absent,
+    Exhausted,
+}
+
 impl<'a> Forest<'a> {
     #[inline(always)]
     pub(crate) fn key(&self, i: usize) -> u16 {
@@ -2749,23 +2766,38 @@ impl<'a> Forest<'a> {
             return None;
         }
         if self.geometry.slot_bits != 0 {
-            let mask = (1usize << self.geometry.slot_bits) - 1;
-            let mut s = slot_of(key, self.geometry.slot_bits);
-            loop {
-                let slot = read_u64_at(self.bytes, self.geometry.slot_at + s * 8);
-                if slot == 0 {
-                    return None;
-                }
-                if (slot >> 32) as u16 == key {
-                    // The index is the LOW 32 bits; the tag occupies the
-                    // high half of the same word.
-                    return Some((slot as u32) as usize - 1);
-                }
-                s = (s + 1) & mask;
-            }
+            return match self.locate_slot(key) {
+                SlotProbe::Found(at) => Some(at),
+                SlotProbe::Absent | SlotProbe::Exhausted => None,
+            };
         }
         let at = self.walk(key);
         (at < n && self.key(at) == key).then_some(at)
+    }
+
+    /// Bounded `1 << slot_bits` linear probe over the tagged slot plane, distinguishing a
+    /// genuine hole (`Absent`) from a corrupted full table (`Exhausted`).
+    #[inline(always)]
+    fn locate_slot(&self, key: u16) -> SlotProbe {
+        let slots = 1usize << self.geometry.slot_bits;
+        let mask = slots - 1;
+        let mut s = slot_of(key, self.geometry.slot_bits);
+        for _ in 0..slots {
+            let slot = read_u64_at(self.bytes, self.geometry.slot_at + s * 8);
+            if slot == 0 {
+                return SlotProbe::Absent;
+            }
+            if (slot >> 32) as u16 == key {
+                // The index is the LOW 32 bits; the tag occupies the
+                // high half of the same word.
+                return match (slot as u32 as usize).checked_sub(1) {
+                    Some(at) if at < self.chunks as usize => SlotProbe::Found(at),
+                    _ => SlotProbe::Exhausted,
+                };
+            }
+            s = (s + 1) & mask;
+        }
+        SlotProbe::Exhausted
     }
 
     /// Insertion point for `key` — the answer `rank` needs on a miss.
@@ -2845,9 +2877,17 @@ impl<'a> Forest<'a> {
                         "key probe reaches a hole before its tagged chunk",
                     ));
                 }
-                if (slot >> 32) as u16 == key {
+                let at = slot as u32 as usize;
+                if at == i + 1 {
                     found = true;
                     break;
+                }
+                if at > i + 1 {
+                    return Err(AdmissionError::new(
+                        AdmissionClass::Placement,
+                        slot_at,
+                        "key-probe entry is not at its chunk's first free probe",
+                    ));
                 }
                 s = (s + 1) & mask;
             }
@@ -3019,6 +3059,7 @@ impl<'a> BitmosaicView<'a> {
                 }
                 CView::Words {
                     payload,
+                    base_word,
                     word_count,
                     ..
                 } => {
@@ -3028,6 +3069,37 @@ impl<'a> BitmosaicView<'a> {
                             origin,
                             "Words chunk is below the dense threshold",
                         ));
+                    }
+                    let (lo, hi) = CView::member_bounds(payload);
+                    let base = base_word as usize;
+                    let wc = word_count as usize;
+                    let want_base = (usize::from(lo) >> 6) & !(BLOCK_WORDS - 1);
+                    let want_end = ((usize::from(hi) >> 6) & !(BLOCK_WORDS - 1)) + BLOCK_WORDS;
+                    if base != want_base || base + wc != want_end {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin + 16,
+                            "Words window is not minimal under §8.3",
+                        ));
+                    }
+                    let span = usize::from(hi.saturating_sub(lo));
+                    let gaps = card - 1;
+                    if gaps > 0 && span.is_multiple_of(gaps) {
+                        let step = span / gaps;
+                        if (1..=15).contains(&step) {
+                            let is_stride = (0..card).all(|j| {
+                                let v = usize::from(lo) + j * step;
+                                let rel = (v >> 6) - base;
+                                (read_u64_at(payload, WORDS_AT + rel * 8) >> (v & 63)) & 1 != 0
+                            });
+                            if is_stride {
+                                return Err(AdmissionError::new(
+                                    AdmissionClass::Canonical,
+                                    origin,
+                                    "arithmetic progression chunk must be Stride, not Words",
+                                ));
+                            }
+                        }
                     }
                     let mut prev = 0u64;
                     let mut runs = 0usize;
@@ -5754,5 +5826,363 @@ mod admission_tests {
             "CRange::Cone::seek rewound cursor from 10 to {at}"
         );
         assert!(cursor.remaining() <= before);
+    }
+
+    fn build_single_chunk_words_body(members: &[u16], base_word: u16, word_count: u16) -> Vec<u8> {
+        let wc = usize::from(word_count);
+        let payload_len = words_payload_len(wc);
+        let mut payload = vec![0u8; payload_len];
+        payload[16..18].copy_from_slice(&base_word.to_le_bytes());
+        payload[18..20].copy_from_slice(&word_count.to_le_bytes());
+        let lo = *members.first().expect("nonempty members");
+        let hi = *members.last().expect("nonempty members");
+        payload[BOUNDS_AT..BOUNDS_AT + 2].copy_from_slice(&lo.to_le_bytes());
+        payload[BOUNDS_AT + 2..BOUNDS_AT + 4].copy_from_slice(&hi.to_le_bytes());
+
+        let base = usize::from(base_word);
+        for &m in members {
+            let block = usize::from(m) >> 9;
+            payload[block >> 3] |= 1u8 << (block & 7);
+            let rel_word = (usize::from(m) >> 6) - base;
+            let byte_at = WORDS_AT + rel_word * 8 + ((usize::from(m) & 63) >> 3);
+            payload[byte_at] |= 1u8 << (m & 7);
+        }
+        let mut running = 0u32;
+        for w in 0..wc {
+            if w > 0 && w.is_multiple_of(DIR_STRIDE) {
+                let g = w / DIR_STRIDE;
+                let dir_at = WORDS_AT + wc * 8 + (g - 1) * 2;
+                payload[dir_at..dir_at + 2].copy_from_slice(&(running as u16).to_le_bytes());
+            }
+            running += read_u64_at(&payload, WORDS_AT + w * 8).count_ones();
+        }
+
+        let count_minus_1 = (members.len() - 1) as u32;
+        let count_len = uleb_len(count_minus_1);
+        let mut body = vec![0u8; count_len + 1 + 2 + 1 + payload_len];
+        let mut at = 0;
+        write_uleb(&mut body, &mut at, count_minus_1);
+        body[at] = 0; // chunks - 1 = 0
+        at += 1;
+        body[at..at + 2].copy_from_slice(&0u16.to_le_bytes()); // chunk key 0
+        at += 2;
+        body[at] = K_WORDS as u8;
+        at += 1;
+        body[at..].copy_from_slice(&payload);
+        body
+    }
+
+    fn wrap_v2_dir(body: &[u8]) -> (Vec<u8>, usize) {
+        let len_u32 = u32::try_from(body.len()).expect("body fits u32");
+        let hdr_len = 1 + uleb_len(len_u32);
+        let mut out = vec![0u8; hdr_len + body.len()];
+        out[0] = 0x01;
+        let mut at = 1;
+        write_uleb(&mut out, &mut at, len_u32);
+        out[at..].copy_from_slice(body);
+        (out, at)
+    }
+
+    fn wrap_f1_forest(body: &[u8]) -> (Vec<u8>, usize) {
+        let mut out = vec![0u8; frame_len(body.len())];
+        let at = write_frame(&mut out, KeyWidth::U32, ROOT_FOREST, body.len());
+        out[at..].copy_from_slice(body);
+        (out, at)
+    }
+
+    fn colliding_65_chunk_members() -> (Vec<u32>, u16, u16, usize, usize) {
+        let slot_bits = 7u8;
+        let mut by_home: [Option<u16>; 128] = [None; 128];
+        let (mut k1, mut k2) = (None, None);
+        for k in 0..2000u16 {
+            let h = slot_of(k, slot_bits);
+            if let Some(first) = by_home[h] {
+                k1 = Some(first);
+                k2 = Some(k);
+                break;
+            }
+            by_home[h] = Some(k);
+        }
+        let (k1, k2) = (k1.expect("collision"), k2.expect("collision"));
+        let mut keys = vec![k1, k2];
+        let mut cand = 0u16;
+        while keys.len() < 65 {
+            if cand != k1 && cand != k2 {
+                keys.push(cand);
+            }
+            cand += 1;
+        }
+        keys.sort_unstable();
+        let i1 = keys.iter().position(|&k| k == k1).expect("k1 index");
+        let i2 = keys.iter().position(|&k| k == k2).expect("k2 index");
+        let members = keys
+            .into_iter()
+            .flat_map(|k| (0..100u32).map(move |j| (u32::from(k) << 16) | j))
+            .collect();
+        (members, k1, k2, i1, i2)
+    }
+
+    #[test]
+    fn loose_words_window_is_refused_under_verified_and_canonical() {
+        let members: Vec<u16> = (512..10_000u16).filter(|v| v % 3 != 0).collect();
+        // Tight window for 512..10_000: base_word = 8, word_count = 152 (end_word = 160).
+        let tight_body = build_single_chunk_words_body(&members, 8, 152);
+        let (tight_v2, _) = wrap_v2_dir(&tight_body);
+        assert!(crate::V2View::open_verified(&tight_v2).is_ok());
+        assert!(crate::V2View::open_canonical(&tight_v2).is_ok());
+
+        for (label, base_word, wc) in [
+            ("empty leading block", 0u16, 160u16),
+            ("empty trailing block", 8u16, 160u16),
+        ] {
+            let loose_body = build_single_chunk_words_body(&members, base_word, wc);
+            let (loose_v2, _) = wrap_v2_dir(&loose_body);
+            let payload_at = {
+                let crate::V2View::Directory(dir) =
+                    crate::V2View::open(&loose_v2).expect("structural open accepts loose Words")
+                else {
+                    panic!("expected directory");
+                };
+                let Root::Forest(f) = dir.root else {
+                    panic!("expected forest");
+                };
+                f.payload_at(0)
+            };
+            let v_err = crate::V2View::open_verified(&loose_v2)
+                .expect_err("open_verified must refuse loose Words window");
+            assert_eq!(
+                (v_err.class, v_err.offset),
+                (AdmissionClass::PlaneRange, payload_at + 16),
+                "{label}: open_verified refusal"
+            );
+            let c_err = crate::V2View::open_canonical(&loose_v2)
+                .expect_err("open_canonical must refuse loose Words window");
+            assert_eq!(
+                (c_err.class, c_err.offset),
+                (AdmissionClass::PlaneRange, payload_at + 16),
+                "{label}: open_canonical refusal"
+            );
+
+            let (loose_f1, _) = wrap_f1_forest(&loose_body);
+            let f1_payload_at = {
+                let Root::Forest(f) = BitmosaicView::open(&loose_f1).expect("f1 open").root else {
+                    panic!("expected forest");
+                };
+                f.payload_at(0)
+            };
+            let f1_err = BitmosaicView::open_verified(&loose_f1)
+                .expect_err("Format 1 open_verified must refuse loose Words window");
+            assert_eq!(
+                (f1_err.class, f1_err.offset),
+                (AdmissionClass::PlaneRange, f1_payload_at + 16),
+                "{label}: f1 open_verified refusal"
+            );
+        }
+    }
+
+    #[test]
+    fn arithmetic_progression_words_chunk_is_refused_as_canonical() {
+        // Case 1: step = 2, card = 32768 ({0, 2, ..., 65534}).
+        let evens: Vec<u16> = (0..32_768u16).map(|i| i * 2).collect();
+        let (evens_v2, _) = wrap_v2_dir(&build_single_chunk_words_body(&evens, 0, 1024));
+        assert!(crate::V2View::open(&evens_v2).is_ok());
+        let err = crate::V2View::open_verified(&evens_v2)
+            .expect_err("AP step=2 as K_WORDS must fail open_verified");
+        assert_eq!(err.class, AdmissionClass::Canonical);
+        let err = crate::V2View::open_canonical(&evens_v2)
+            .expect_err("AP step=2 as K_WORDS must fail open_canonical");
+        assert_eq!(err.class, AdmissionClass::Canonical);
+
+        // Case 2: step = 15 (max step for card > ARRAY_MAX), card = 4097 ({0, 15, ..., 61440}).
+        let step15: Vec<u16> = (0..4097u16).map(|i| i * 15).collect();
+        let (step15_v2, _) = wrap_v2_dir(&build_single_chunk_words_body(&step15, 0, 968));
+        assert!(crate::V2View::open(&step15_v2).is_ok());
+        let err = crate::V2View::open_canonical(&step15_v2)
+            .expect_err("AP step=15 as K_WORDS must fail open_canonical");
+        assert_eq!(err.class, AdmissionClass::Canonical);
+
+        // Control: same lo, hi, card (so (hi - lo) % (card - 1) == 0), but NOT an AP (2 -> 1).
+        let mut non_ap = evens;
+        non_ap[1] = 1;
+        let (non_ap_v2, _) = wrap_v2_dir(&build_single_chunk_words_body(&non_ap, 0, 1024));
+        assert!(crate::V2View::open_verified(&non_ap_v2).is_ok());
+        assert!(crate::V2View::open_canonical(&non_ap_v2).is_ok());
+    }
+
+    #[test]
+    fn permuted_and_duplicate_colliding_slot_planes_are_refused() {
+        let (members, k1, _k2, i1, i2) = colliding_65_chunk_members();
+        let mut v2_img = vec![0u8; crate::forest_len_v2(&members)];
+        crate::write_forest_into_v2(&members, &mut v2_img).expect("write forest");
+        let (slot_at, slot_bits) = {
+            let crate::V2View::Directory(dir) =
+                crate::V2View::open_canonical(&v2_img).expect("valid colliding v2 table")
+            else {
+                panic!("expected directory");
+            };
+            let Root::Forest(f) = dir.root else {
+                panic!("expected forest");
+            };
+            (f.geometry.slot_at, f.geometry.slot_bits)
+        };
+        assert_eq!(slot_bits, 7);
+
+        let slots = 1usize << slot_bits;
+        let mask = slots - 1;
+        let home = slot_of(k1, slot_bits);
+        let (mut s1, mut s2) = (None, None);
+        for step in 0..slots {
+            let s = (home + step) & mask;
+            let slot = read_u64_at(&v2_img, slot_at + s * 8);
+            if slot == 0 {
+                break;
+            }
+            let idx = slot as u32 as usize;
+            if idx == i1 + 1 {
+                s1 = Some(s);
+            } else if idx == i2 + 1 {
+                s2 = Some(s);
+            }
+        }
+        let (s1, s2) = (s1.expect("s1"), s2.expect("s2"));
+
+        // Permute s1 and s2: both remain reachable with no hole, yet k2 precedes k1.
+        let mut swapped = v2_img.clone();
+        let e1 = read_u64_at(&swapped, slot_at + s1 * 8);
+        let e2 = read_u64_at(&swapped, slot_at + s2 * 8);
+        swapped[slot_at + s1 * 8..slot_at + s1 * 8 + 8].copy_from_slice(&e2.to_le_bytes());
+        swapped[slot_at + s2 * 8..slot_at + s2 * 8 + 8].copy_from_slice(&e1.to_le_bytes());
+        assert_eq!(
+            crate::V2View::open(&swapped)
+                .expect_err("open refuses permuted slot plane")
+                .class,
+            AdmissionClass::Placement
+        );
+        assert_eq!(
+            crate::V2View::open_verified(&swapped)
+                .expect_err("open_verified refuses permuted slot plane")
+                .class,
+            AdmissionClass::Placement
+        );
+        assert_eq!(
+            crate::V2View::open_canonical(&swapped)
+                .expect_err("open_canonical refuses permuted slot plane")
+                .class,
+            AdmissionClass::Placement
+        );
+
+        // Duplicate s1 into s2: occupancy stays 65 and tags match key(idx-1), yet i2 is missing.
+        let mut dup = v2_img;
+        dup[slot_at + s2 * 8..slot_at + s2 * 8 + 8].copy_from_slice(&e1.to_le_bytes());
+        assert_eq!(
+            crate::V2View::open(&dup)
+                .expect_err("open refuses duplicate slot entry")
+                .class,
+            AdmissionClass::Placement
+        );
+        assert_eq!(
+            crate::V2View::open_canonical(&dup)
+                .expect_err("open_canonical refuses duplicate slot entry")
+                .class,
+            AdmissionClass::Placement
+        );
+
+        // Also check Format 1 forest admission refuses the same permuted slot plane.
+        let f1_img = Bitmosaic::from_sorted(members.iter().copied()).to_forest_bytes();
+        let f1_slot_at = {
+            let Root::Forest(f) = BitmosaicView::open_verified(&f1_img)
+                .expect("valid colliding f1 forest")
+                .root
+            else {
+                panic!("expected forest");
+            };
+            f.geometry.slot_at
+        };
+        let mut f1_swapped = f1_img;
+        let fe1 = read_u64_at(&f1_swapped, f1_slot_at + s1 * 8);
+        let fe2 = read_u64_at(&f1_swapped, f1_slot_at + s2 * 8);
+        f1_swapped[f1_slot_at + s1 * 8..f1_slot_at + s1 * 8 + 8]
+            .copy_from_slice(&fe2.to_le_bytes());
+        f1_swapped[f1_slot_at + s2 * 8..f1_slot_at + s2 * 8 + 8]
+            .copy_from_slice(&fe1.to_le_bytes());
+        assert_eq!(
+            BitmosaicView::open_verified(&f1_swapped)
+                .expect_err("f1 open_verified refuses permuted slot plane")
+                .class,
+            AdmissionClass::Placement
+        );
+    }
+
+    #[test]
+    fn corrupted_full_slot_plane_probe_terminates() {
+        let (members, _, _, _, _) = colliding_65_chunk_members();
+        let mut v2_img = vec![0u8; crate::forest_len_v2(&members)];
+        crate::write_forest_into_v2(&members, &mut v2_img).expect("write forest");
+        let (slot_at, slot_bits, missing_key) = {
+            let crate::V2View::Directory(dir) =
+                crate::V2View::open_canonical(&v2_img).expect("valid v2 dir")
+            else {
+                panic!("expected directory");
+            };
+            let Root::Forest(f) = dir.root else {
+                panic!("expected forest");
+            };
+            let last_key = f.key(f.chunks as usize - 1);
+            (f.geometry.slot_at, f.geometry.slot_bits, last_key + 1)
+        };
+        let slots = 1usize << slot_bits;
+        let filler = read_u64_at(&v2_img, slot_at + slot_of(0, slot_bits) * 8).max(1);
+        for s in 0..slots {
+            let off = slot_at + s * 8;
+            if read_u64_at(&v2_img, off) == 0 {
+                v2_img[off..off + 8].copy_from_slice(&filler.to_le_bytes());
+            }
+        }
+        let v2 = crate::V2View::open_admitted(&v2_img).expect("open_admitted attaches");
+        let missing_val = (u32::from(missing_key) << 16) | 1;
+        assert!(!v2.contains(missing_val));
+        let crate::V2View::Directory(dir) = v2 else {
+            panic!("expected directory");
+        };
+        assert_eq!(dir.rank_if_present(missing_val), None);
+        let Root::Forest(f) = dir.root else {
+            panic!("expected forest");
+        };
+        assert_eq!(f.locate_slot(missing_key), SlotProbe::Exhausted);
+        assert_eq!(f.locate(missing_key), None);
+
+        // Verify uncorrupted table reports Absent for missing_key and Found for an existing key,
+        // while corrupted Format 1 open_admitted also terminates with Exhausted / false.
+        let f1_valid = Bitmosaic::from_sorted(members.iter().copied()).to_forest_bytes();
+        let (f1_slot_at, existing_key, existing_idx) = {
+            let Root::Forest(f) = BitmosaicView::open_verified(&f1_valid)
+                .expect("valid f1 forest")
+                .root
+            else {
+                panic!("expected forest");
+            };
+            assert_eq!(f.locate_slot(missing_key), SlotProbe::Absent);
+            let k = f.key(10);
+            assert_eq!(f.locate_slot(k), SlotProbe::Found(10));
+            (f.geometry.slot_at, k, 10usize)
+        };
+        let mut f1_full = f1_valid;
+        for s in 0..slots {
+            let off = f1_slot_at + s * 8;
+            if read_u64_at(&f1_full, off) == 0 {
+                f1_full[off..off + 8].copy_from_slice(&filler.to_le_bytes());
+            }
+        }
+        let f1 = BitmosaicView::open_admitted(&f1_full).expect("f1 open_admitted attaches");
+        assert!(!f1.contains(missing_val));
+        assert_eq!(f1.rank_if_present(missing_val), None);
+        let Root::Forest(f1_forest) = f1.root else {
+            panic!("expected forest");
+        };
+        assert_eq!(f1_forest.locate_slot(missing_key), SlotProbe::Exhausted);
+        assert_eq!(
+            f1_forest.locate_slot(existing_key),
+            SlotProbe::Found(existing_idx)
+        );
     }
 }
