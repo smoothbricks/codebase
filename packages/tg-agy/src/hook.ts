@@ -1,23 +1,23 @@
-import { Ajv2020 } from 'ajv/dist/2020.js';
+import { CoreBridge } from './bridge.js';
 import { discover, connectionOffer } from './discovery.js';
-import { parseJson } from './system.js';
+import { feedbackHook } from './feedback.js';
+import { providerDescriptor } from './provider.js';
+import { announcePresence, presenceObservation, readPresence } from './presence.js';
 
-type SessionStart = { hookEventName: 'SessionStart'; cwd: string; conversationId: string };
-const validate = new Ajv2020().compile<SessionStart>({
-  type: 'object',
-  properties: {
-    hookEventName: { const: 'SessionStart' },
-    cwd: { type: 'string', maxLength: 4096 },
-    conversationId: { type: 'string', maxLength: 200 },
-  },
-  required: ['hookEventName', 'cwd', 'conversationId'],
-  additionalProperties: true,
-});
-export async function sessionStart(input: string, tgCtl?: string, agy?: string): Promise<object> {
-  if (process.env.TG_AGY_OWNED === '1') return {};
-  const request = parseJson(input);
-  if (!validate(request) || !request.cwd) return {};
-  const found = await discover({ tgCtl, agy });
+export async function nativeHook(
+  input: string,
+  location: { tgCtl?: string; agy?: string } = {},
+  env: NodeJS.ProcessEnv = process.env
+): Promise<object> {
+  if (env.TG_AGY_OWNED === '1') return feedbackHook(input, env);
+  const request = readPresence(input);
+  if (!request) return {};
+  const found = await discover({ ...location, env });
   if (!found.ready) return {};
-  return { injectSteps: [{ systemMessage: { systemMessage: connectionOffer(request.cwd) } }] };
+  const { manifest } = await providerDescriptor(found);
+  const observation = presenceObservation(request, manifest.command);
+  // Two bounded RPCs fit inside the native hook's 8-second outer deadline.
+  await announcePresence(CoreBridge.spawn(found.tgCtl, env, 1500), observation);
+  if (request.hookEventName !== 'SessionStart') return {};
+  return { injectSteps: [{ systemMessage: { systemMessage: connectionOffer(observation.start_command) } }] };
 }

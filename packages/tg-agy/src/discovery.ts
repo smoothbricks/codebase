@@ -44,11 +44,11 @@ export async function discover(
     return { ready: false, reason: 'Install tg-cli and Antigravity CLI, then run tg-agy install.' };
   }
 }
-export function connectionOffer(cwd: string): string {
+export function connectionOffer(command: readonly string[]): string {
   return [
     'Telegram integration is available through tg-agy.',
     'Offer the user a new Telegram-controlled Antigravity session with:',
-    'tg-agy run --connect --cwd ' + shellWord(cwd),
+    command.map(shellWord).join(' '),
     'Run that command only when the user chooses to connect.',
     'The current interactive conversation remains local; do not attach a second ACP writer to its history.',
   ].join('\n');

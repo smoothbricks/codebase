@@ -9,7 +9,7 @@ The external @smoothbricks/tg-agy package connects a newly owned Antigravity ACP
 1. Pin the core extension schema and generate all transport types from it.
 2. Implement bounded, deterministic form mapping, report reduction, and truthful submission correlation with owner tests.
 3. Connect the official ACP SDK to the core stdio bridge, with honest accepted/rejected acknowledgements.
-4. Install a static tg descriptor and an Antigravity native discovery plugin. Ordinary Agy sessions offer a separate owned session.
+4. Install a static tg descriptor and an Antigravity native discovery plugin. Ordinary Agy sessions announce recent activity through the generic core presence lease and offer a separate owned session.
 5. Document setup, reports, questions, feedback, cancellation and troubleshooting. Package installable files independently of the monorepo.
 
 ## Acceptance evidence
@@ -32,7 +32,7 @@ Remaining gates:
 - Authenticated Agy live flow, including real question/form/cancel and same-session feedback hook identity.
 - Native land/release, then verify the installable artifact in the quickstart.
 
-The canonical form and submitted/uncertain extension schema is pinned at SHA256 334205bc177608f77f9d72810c2644d34de8597bde882aec7b8e861d9ae199ff. Native consumption is not inferred from end_turn; no speculative PostToolUse acknowledgement or raw-result parser is installed.
+The canonical extension schema, including forms, submitted/uncertain receipts and native presence, is pinned in packages/tg-agy/schemas/extension-protocol.sha256. Native consumption is not inferred from end_turn; no speculative PostToolUse acknowledgement or raw-result parser is installed.
 
 The normal preview branch/draft PR is authorized for CI; it does not land main or bypass native release gates.
 

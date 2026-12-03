@@ -8,7 +8,9 @@ The provider owns one ACP process and a new ACP session. It does not attach a se
 
 ## Installation and discovery
 
-tg-agy install registers a validated static descriptor through tg-ctl extensions install and installs the bundled native Antigravity plugin through agy plugin install. The descriptor names a fixed provider command. The native SessionStart hook checks tg-cli capabilities and offers a new owned ACP session. It neither launches a writer nor grants consent. tg-cli lists the installed provider.
+tg-agy install registers a validated static descriptor through tg-ctl extensions install and installs the bundled native Antigravity plugin through agy plugin install. The descriptor names a fixed provider command. The native SessionStart hook checks tg-cli capabilities and offers a new owned ACP session. SessionStart and PreInvocation announce the native conversation and working directory through a short-lived presence-only bridge.
+
+The core owns a bounded five-minute presence lease and suppresses duplicate offers. The observation records recently seen native activity; it is not an OS process-liveness assertion or a writable session registration. Stable native conversation identity is hashed into bounded protocol IDs. The installed descriptor and the offered command share one command constructor. The offer starts a new owned session at the observed directory only after a user chooses it. No presence hook launches an ACP writer, grants consent, scans processes or maintains another daemon. Owned ACP subtrees use their existing registered session instead of a second native presence observation.
 
 tg-agy run registers a generation and displays the consent command. Only the core's connection action grants routing. An explicit --connect calls that action as a user gesture. The provider consumes the core's consent; it cannot manufacture consent in the transport protocol.
 
@@ -30,7 +32,7 @@ Cancel resolves the exact pending native question and cancels its owning prompt.
 
 ## Bounds and failure
 
-Each owned session admits one foreground prompt. Pending native questions are bounded to eight; native answer correlations to 64; core RPC requests to 64; asynchronous core event handlers to 128. Core RPC deadlines reject unavailable operations. Closed transports reject new calls. Final text uses at most 32768 UTF-16 code units; an incomplete oversized final message is not submitted.
+Each owned session admits one foreground prompt. Pending native questions are bounded to eight; native answer correlations to 64; core RPC requests to 64; asynchronous core event handlers to 128. Core RPC deadlines reject unavailable operations. Discovery RPCs have a 1.5-second deadline each inside the native hook deadline. Closed transports reject new calls. Final text uses at most 32768 UTF-16 code units; an incomplete oversized final message is not submitted.
 
 The provider has no automatic reconnect that could create a second writer. A new run creates a new core generation and native session. Stale callbacks cannot target it.
 

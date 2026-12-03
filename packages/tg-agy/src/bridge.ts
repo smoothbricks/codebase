@@ -9,11 +9,13 @@ import {
   decodeInitialize,
   decodeMessage,
   decodePrompt,
+  decodePresence,
   decodeReceipt,
   decodeRegistration,
   type Core,
   type EventAck,
   type Initialize,
+  type PresenceAnnounce,
   type QuestionCancel,
   type QuestionOpen,
   type ReceiptGet,
@@ -50,14 +52,15 @@ export class CoreBridge implements Core {
   constructor(
     stream: Stream,
     private readonly child?: ChildProcessWithoutNullStreams,
-    private readonly schedule: Deadline = deadline
+    private readonly schedule: Deadline = deadline,
+    private readonly requestTimeoutMs = 15000
   ) {
     this.writer = stream.writable.getWriter();
     this.reader = stream.readable.getReader();
     child?.once('error', (error) => this.abort(error));
     this.closed = this.read();
   }
-  static spawn(executable: string, env: NodeJS.ProcessEnv): CoreBridge {
+  static spawn(executable: string, env: NodeJS.ProcessEnv, requestTimeoutMs = 15000): CoreBridge {
     const child = spawn(executable, ['extensions', 'bridge', '--stdio'], {
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -65,7 +68,9 @@ export class CoreBridge implements Core {
     child.stderr.pipe(process.stderr);
     return new CoreBridge(
       ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout), { maxMessageBytes: 1048576 }),
-      child
+      child,
+      deadline,
+      requestTimeoutMs
     );
   }
   private async read(): Promise<void> {
@@ -135,7 +140,7 @@ export class CoreBridge implements Core {
       const cancelDeadline = this.schedule(() => {
         this.pending.delete(id);
         reject(new ProviderError('core_timeout', 'tg-cli did not acknowledge ' + method + ' in time', true));
-      }, 15000);
+      }, this.requestTimeoutMs);
       this.pending.set(id, { resolve, reject, cancelDeadline });
       void this.writer.write(message).catch((error) => {
         const request = this.pending.get(id);
@@ -149,6 +154,9 @@ export class CoreBridge implements Core {
   }
   async initialize(input: Initialize) {
     return decodeInitialize(await this.request('initialize', input));
+  }
+  async announce(input: PresenceAnnounce) {
+    return decodePresence(await this.request('presence.announce', input));
   }
   async register(input: SessionRegister) {
     return decodeRegistration(await this.request('session.register', input));

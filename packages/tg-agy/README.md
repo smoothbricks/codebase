@@ -25,7 +25,9 @@ Send the initial task in Telegram, or use:
 
 Keep the process running. Ctrl-C stops that owned session. It does not stop other Agy processes.
 
-Without --connect, tg-agy prints the core connection command and offers the session for connection from Telegram. A normal new agy conversation also sees the installed plugin and offers to start a Telegram-controlled session. It does not attach another writer to the existing terminal history.
+Without --connect, tg-agy prints the core connection command and offers the owned session for connection from Telegram. A normal new agy conversation also sees the installed plugin and offers to start a Telegram-controlled session.
+
+The native SessionStart and PreInvocation hooks publish a read-only observation of that conversation and its working directory to tg-cli. Telegram discovery and tg-ctl status show the recently seen Agy conversation with the exact command to start a **new owned session**. They do not claim that the existing terminal conversation is connected or writable. The observation expires after five minutes without another invocation; it records recent activity, not operating-system process liveness. Refreshing it does not send repeated offers. Neither side starts a process or grants connection automatically.
 
 ## What reaches Telegram
 
@@ -72,9 +74,9 @@ If Agy changes its hook or conversation-identity contract, feedback remains pend
 
 ## Installation and troubleshooting
 
-- **Unsupported tg-cli:** tg-agy doctor requires tg-extension/v1, including reports, questions, prompts, cancellation, feedback and answer receipts. Update to the tg-cli release containing that protocol; the adapter does not install a legacy transport shim.
+- **Unsupported tg-cli:** tg-agy doctor requires tg-extension/v1, including reports, questions, prompts, cancellation, feedback, answer receipts and native presence. Update to the tg-cli release containing that protocol; the adapter does not install a legacy transport shim.
 - **No authentication:** authenticate in the normal official Agy environment before starting an owned ACP session. The adapter never reads or copies authentication tokens.
-- **No offer in a normal Agy conversation:** run tg-agy install, start a new conversation, and inspect Agy's native /hooks command. SessionStart runs once for a new conversation.
+- **No offer in a normal Agy conversation:** run tg-agy install, start a new conversation, and inspect Agy's native /hooks command. SessionStart runs once for a new conversation; PreInvocation refreshes its observation. An idle conversation disappears from recent discovery after five minutes until its next invocation.
 - **Different executable paths:** pass --agy /absolute/path/to/agy and --tg-ctl /absolute/path/to/tg-ctl to install or run.
 - **Provider unavailable after an upgrade:** reinstall the static descriptor with tg-agy install so the core can verify the new executable.
 - **Queued messages:** use the existing core receipts and policy feedback. Do not add another sender or retry loop.

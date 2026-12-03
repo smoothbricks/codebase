@@ -4,8 +4,7 @@ import { resolve } from 'node:path';
 import { install } from './install.js';
 import { discover } from './discovery.js';
 import { run } from './run.js';
-import { sessionStart } from './hook.js';
-import { feedbackHook } from './feedback.js';
+import { nativeHook } from './hook.js';
 import { traceCommand } from './tracing.js';
 import { capture } from './system.js';
 import { ProviderError } from './errors.js';
@@ -36,12 +35,8 @@ async function input(): Promise<string> {
 }
 async function runHook(kind: string | undefined, location: { tgCtl?: string; agy?: string }): Promise<void> {
   const body = await input();
-  if (kind === 'session-start') {
-    process.stdout.write(JSON.stringify(await sessionStart(body, location.tgCtl, location.agy)) + '\n');
-    return;
-  }
-  if (kind === 'pre-invocation' || kind === 'post-invocation') {
-    process.stdout.write(JSON.stringify(await feedbackHook(body)) + '\n');
+  if (kind === 'session-start' || kind === 'pre-invocation' || kind === 'post-invocation') {
+    process.stdout.write(JSON.stringify(await nativeHook(body, location)) + '\n');
     return;
   }
   throw new ProviderError('unknown_hook', 'Unknown tg-agy hook');

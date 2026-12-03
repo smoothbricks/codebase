@@ -18,6 +18,7 @@ import type {
   SessionCancel,
   QuestionAnswer,
   PolicyFeedback,
+  PresenceReceipt,
 } from './generated/protocol.js';
 import { ProviderError } from './errors.js';
 
@@ -31,6 +32,7 @@ export const CAPABILITIES: Manifest['capabilities'] = [
   'cancel',
   'feedback',
   'answer_receipts',
+  'presence',
 ];
 const ajv = new Ajv2020({ strict: true, allowUnionTypes: true, allErrors: false });
 ajv.addSchema(schema);
@@ -54,6 +56,7 @@ export const decodePrompt = decoder<SessionPrompt>('SessionPrompt');
 export const decodeCancel = decoder<SessionCancel>('SessionCancel');
 export const decodeAnswer = decoder<QuestionAnswer>('QuestionAnswer');
 export const decodeFeedback = decoder<PolicyFeedback>('PolicyFeedback');
+export const decodePresence = decoder<PresenceReceipt>('PresenceReceipt');
 
 export interface Core {
   initialize(input: Initialize): Promise<InitializeResult>;

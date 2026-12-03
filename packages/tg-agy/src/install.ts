@@ -1,24 +1,16 @@
-import { cp, mkdtemp, mkdir, writeFile, rm, realpath } from 'node:fs/promises';
+import { cp, mkdtemp, mkdir, writeFile, rm } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CAPABILITIES, PROTOCOL, PROVIDER_ID, decodeManifest } from './protocol.js';
-import { capture, executable } from './system.js';
+import { capture } from './system.js';
+import { providerDescriptor } from './provider.js';
 import { discover } from './discovery.js';
 import { ProviderError } from './errors.js';
 
 export async function install(options: { tgCtl?: string; agy?: string } = {}): Promise<string> {
   const found = await discover(options);
   if (!found.ready) throw new ProviderError('discovery_unavailable', found.reason);
-  const node = await executable(process.execPath);
-  const cli = await realpath(fileURLToPath(new URL('./cli.js', import.meta.url)));
-  const descriptor = decodeManifest({
-    protocol: PROTOCOL,
-    provider_id: PROVIDER_ID,
-    display_name: 'Antigravity',
-    command: [node, cli, 'run', '--agy', found.agy, '--tg-ctl', found.tgCtl],
-    capabilities: CAPABILITIES,
-  });
+  const { node, cli, manifest: descriptor } = await providerDescriptor(found);
   const state = join(homedir(), '.agents', 'tg-agy');
   await mkdir(state, { recursive: true, mode: 0o700 });
   const manifestPath = join(state, 'tg-extension.json');
