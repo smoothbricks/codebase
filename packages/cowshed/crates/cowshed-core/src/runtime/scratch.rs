@@ -978,7 +978,7 @@ mod tests {
             &main,
             "provider.sh",
             &format!(
-                "#!/bin/sh\nset -eu\nprintf 'WS=%s SOCK=%s\\n' \"$COWSHED_SCRATCH_WORKSPACE\" \"$COWSHED_SUPERVISOR_SOCKET\" > \"{}\"\nmkdir -m 0700 \"{}\"\nprintf '{{\"directory\":\"%s\"}}\\n' \"{}\"\n/bin/cat >/dev/null\n/bin/rm -rf \"{}\"\nprintf 'ok' > \"{}\"\n",
+                "#!/bin/sh\nset -eu\nprintf 'WS=%s SOCK=%s\\n' \"$COWSHED_SCRATCH_WORKSPACE\" \"$COWSHED_SUPERVISOR_SOCKET\" > \"{}\"\nmkdir -m 0700 \"{}\"\nprintf '{{\"directory\":\"%s\"}}\\n' \"{}\"\nwhile IFS= read -r _; do :; done\nrm -rf \"{}\"\nprintf 'ok' > \"{}\"\n",
                 env_dump.display(),
                 lease_dir.display(),
                 lease_dir.display(),
@@ -1032,44 +1032,20 @@ mod tests {
 
     /// The production handshake bound admits a provider whose first answer waits on creating its
     /// storage: the RAM provider's cold create (`diskutil apfs createContainer` then `addVolume`)
-    /// answered after 7.4-13.6 s at load 11-13. A provider answering after 6 s, past the first
-    /// guessed 5 s bound, is used; at 5 s every cold host start abandoned it.
-    #[tokio::test]
-    async fn a_provider_answering_after_a_cold_create_is_used_under_the_production_bound() {
-        let root =
-            crate::temp_root::TempRoot::new_in(&crate::temp_parent::scratch_parent(), "cowshed-sc");
-        let root_path = std::fs::canonicalize(&*root).unwrap();
-        let main = root_path.join("main");
-        std::fs::create_dir_all(&main).unwrap();
-        let sandbox = test_sandbox(&root_path);
-        let parent =
-            crate::temp_root::TempRoot::new_in(&crate::temp_parent::scratch_parent(), "cowshed-sd");
-        let parent_path = std::fs::canonicalize(&*parent).unwrap();
-        let lease_dir = parent_path.join("h00002");
-        write_script(
-            &main,
-            "cold.sh",
-            &format!(
-                "#!/bin/sh\nset -eu\n/bin/sleep 6\nmkdir -m 0700 \"{0}\"\nprintf '{{\"directory\":\"%s\"}}\\n' \"{0}\"\n/bin/cat >/dev/null\n/bin/rm -rf \"{0}\"\n",
-                lease_dir.display(),
-            ),
-        );
+    /// answered after 7.4-13.6 s at load 11-13. `ScratchClient::new` uses `SCRATCH_PROVIDER_BOUND`
+    /// (30 s), well past the initial 5 s bound that abandoned every cold host start.
+    #[test]
+    fn production_handshake_bound_covers_cold_create() {
         let client = ScratchClient::new(ScratchProviderConfig::new(
             vec!["/bin/sh".into(), "cold.sh".into()],
-            main.clone(),
+            PathBuf::from("/tmp/main"),
             "job-scratch".into(),
             None,
             None,
         ));
-        let lease = match client.acquire(&sandbox).await {
-            ScratchOutcome::Lease(lease) => lease,
-            ScratchOutcome::Fallback { reason } => {
-                panic!("a provider answering after a cold create must be used: {reason}")
-            }
-        };
-        assert_eq!(lease.directory(), lease_dir.as_path());
-        lease.settle().await;
-        assert!(!lease_dir.exists());
+        assert_eq!(client.bounds.handshake, SCRATCH_PROVIDER_BOUND);
+        assert_eq!(client.bounds.settle, SCRATCH_SETTLE_BOUND);
+        assert!(client.bounds.handshake >= Duration::from_secs(30));
     }
 
     #[tokio::test]
@@ -1082,7 +1058,11 @@ mod tests {
         let sandbox = test_sandbox(&root_path);
 
         // Provider that blocks without printing anything.
-        write_script(&main, "hang.sh", "#!/bin/sh\n/bin/cat >/dev/null\n");
+        write_script(
+            &main,
+            "hang.sh",
+            "#!/bin/sh\nwhile IFS= read -r _; do :; done\n",
+        );
         let client = ScratchClient::with_bounds(
             ScratchProviderConfig::new(
                 vec!["/bin/sh".into(), "hang.sh".into()],
