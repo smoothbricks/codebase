@@ -754,11 +754,16 @@ fn reserved(name: &str) -> bool {
         || name.starts_with("GIT_CONFIG_VALUE_")
 }
 
+pub(super) fn canonical_workspace(workspace: &Path) -> Result<PathBuf> {
+    fs::canonicalize(workspace).map_err(|error| detection_error(workspace, error))
+}
+
 pub fn convention_file(workspace: &Path, path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => {
             let resolved = fs::canonicalize(path).map_err(|error| detection_error(path, error))?;
-            if !resolved.starts_with(workspace) {
+            let canonical_workspace = canonical_workspace(workspace)?;
+            if !resolved.starts_with(&canonical_workspace) {
                 return Err(CowshedError::sandbox_denied(
                     format!(
                         "capability convention {} escapes workspace {}",
@@ -853,14 +858,20 @@ fn validate_project_directory(workspace: &Path, project: &Path) -> Result<()> {
         ));
     }
     match fs::canonicalize(project) {
-        Ok(resolved) if resolved.starts_with(workspace) => Ok(()),
-        Ok(_) => Err(CowshedError::sandbox_denied(
-            format!(
-                "capability directory {} escapes workspace",
-                project.display()
-            ),
-            "keep capability directories inside the workspace",
-        )),
+        Ok(resolved) => {
+            let canonical_workspace = canonical_workspace(workspace)?;
+            if resolved.starts_with(&canonical_workspace) {
+                Ok(())
+            } else {
+                Err(CowshedError::sandbox_denied(
+                    format!(
+                        "capability directory {} escapes workspace",
+                        project.display()
+                    ),
+                    "keep capability directories inside the workspace",
+                ))
+            }
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(detection_error(project, error)),
     }

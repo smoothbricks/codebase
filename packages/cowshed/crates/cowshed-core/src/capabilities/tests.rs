@@ -318,6 +318,52 @@ fn a_convention_must_be_a_regular_file_and_missing_is_not_an_error() {
     assert!(convention_file(&fixture.root, &fixture.root.join("nx.json")).is_err());
 }
 
+#[test]
+fn convention_checks_accept_symlinked_workspace_roots_and_still_reject_escapes() {
+    use cowshed_os::test_backstop::CommandBackstop as _;
+    let scratch = crate::temp_root::TempRoot::new_in(&std::env::temp_dir(), "symlink-workspace");
+    let real_workspace = scratch.join("real/repo");
+    let link_parent = scratch.join("link");
+    let linked_workspace = link_parent.join("repo");
+    let outside = scratch.join("outside.toml");
+    fs::create_dir_all(real_workspace.join("packages/app")).unwrap();
+    fs::create_dir_all(&link_parent).unwrap();
+    fs::write(
+        real_workspace.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .unwrap();
+    fs::write(&outside, "secret").unwrap();
+    std::os::unix::fs::symlink(&real_workspace, &linked_workspace).unwrap();
+    std::os::unix::fs::symlink(&outside, real_workspace.join("escape.toml")).unwrap();
+
+    // A convention file or project directory reached through a symlinked workspace root
+    // (such as macOS `/var/folders/...` -> `/private/var/folders/...`) stays inside the workspace.
+    assert!(convention_file(&linked_workspace, &linked_workspace.join("Cargo.toml")).unwrap());
+    validate_project_directory(&linked_workspace, &linked_workspace.join("packages/app")).unwrap();
+
+    // A symlink inside the workspace pointing outside it is still refused as SandboxDenied.
+    let escaped =
+        convention_file(&linked_workspace, &linked_workspace.join("escape.toml")).unwrap_err();
+    assert_eq!(escaped.code, crate::ErrorCode::SandboxDenied);
+    assert!(escaped.message.contains("escapes workspace"), "{escaped}");
+
+    // `tracked_manifest_fingerprint` works cleanly when rooted through the symlink.
+    let output = crate::git::git_command_at(&linked_workspace)
+        .args(["init", "--quiet"])
+        .output_bounded()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let output = crate::git::git_command_at(&linked_workspace)
+        .args(["add", "--", "Cargo.toml"])
+        .output_bounded()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let linked_fp = tracked_manifest_fingerprint(&linked_workspace).unwrap();
+    let real_fp = tracked_manifest_fingerprint(&real_workspace).unwrap();
+    assert_eq!(linked_fp, real_fp);
+}
+
 fn merge_environment(
     first: (&'static str, EnvAction),
     second: (&'static str, EnvAction),
