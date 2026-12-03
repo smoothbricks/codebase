@@ -13,18 +13,29 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 export type CAdtTy = { k: 'adt'; name: string; args: CTy[] };
-export type CTy = { k: 'nat' } | { k: 'bool' } | { k: 'list'; el: CTy } | CAdtTy;
+export type CTy = { k: 'nat' } | { k: 'u32' } | { k: 'bool' } | { k: 'list'; el: CTy } | CAdtTy;
 export type CRel = '==' | '!=' | '<=' | '<' | '>=' | '>';
 export type CNatBinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr';
-export type CNatUnOp = 'popcount' | 'ctz_z0' | 'ctz_z64';
+export type CNatUnOp = 'double' | 'popcount' | 'ctz_z0' | 'ctz_z64';
+export type CU32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
+export type CU32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
+export type CU32ShiftOp = 'shl' | 'shr';
+export type CU32ToNatOp = 'to_nat' | 'popcount' | 'ctz';
+export type CU32Op = CU32BinOp | CU32UnOp | CU32ShiftOp | CU32ToNatOp | 'from_nat';
 
 export type CExpr =
   | { k: 'var'; n: string; ty: CTy }
   | { k: 'nat'; v: number }
+  | { k: 'u32'; v: number }
   | { k: 'bool'; v: boolean }
   | { k: 'natbin'; op: CNatBinOp; a: CExpr; b: CExpr }
   | { k: 'natun'; op: CNatUnOp; a: CExpr }
-  | { k: 'cmp'; op: CRel; a: CExpr; b: CExpr }
+  | { k: 'u32bin'; op: CU32BinOp; a: CExpr; b: CExpr }
+  | { k: 'u32un'; op: CU32UnOp; a: CExpr }
+  | { k: 'u32shift'; op: CU32ShiftOp; a: CExpr; b: CExpr }
+  | { k: 'u32tonat'; op: CU32ToNatOp; a: CExpr }
+  | { k: 'u32fromnat'; a: CExpr }
+  | { k: 'cmp'; op: CRel; ty: 'nat' | 'u32'; a: CExpr; b: CExpr }
   | { k: 'append'; el: CTy; a: CExpr; b: CExpr }
   | { k: 'nil'; el: CTy }
   | { k: 'cons'; el: CTy; h: CExpr; t: CExpr }
@@ -63,6 +74,7 @@ export interface CProgramInput {
   readonly recursiveAdts: ReadonlySet<string>;
   readonly lists: readonly CTy[];
   readonly natOps: ReadonlySet<CNatBinOp | CNatUnOp>;
+  readonly u32Ops: ReadonlySet<CU32Op>;
   readonly id: (k: string) => string;
   readonly tyName: (t: CTy) => string;
   readonly showRawTy: (t: CTy) => string;
@@ -308,10 +320,15 @@ function topoSortAdts(
 function exprChildren(e: CExpr): CExpr[] {
   switch (e.k) {
     case 'natbin':
+    case 'u32bin':
+    case 'u32shift':
     case 'cmp':
     case 'append':
       return [e.a, e.b];
     case 'natun':
+    case 'u32un':
+    case 'u32tonat':
+    case 'u32fromnat':
       return [e.a];
     case 'cons':
       return [e.h, e.t];
@@ -320,6 +337,7 @@ function exprChildren(e: CExpr): CExpr[] {
       return e.args;
     case 'var':
     case 'nat':
+    case 'u32':
     case 'bool':
     case 'nil':
       return [];
@@ -353,6 +371,9 @@ function cNatHelpers(ops: ReadonlySet<CNatBinOp | CNatUnOp>): string {
   const parts: string[] = [];
   if (ops.has('add')) {
     parts.push('static inline uint64_t bend_nat_add(uint64_t a, uint64_t b) {\n  return a + b;\n}');
+  }
+  if (ops.has('double')) {
+    parts.push('static inline uint64_t bend_nat_double(uint64_t a) {\n  return a + a;\n}');
   }
   if (ops.has('sub')) {
     parts.push(
@@ -475,6 +496,126 @@ function cNatHelpers(ops: ReadonlySet<CNatBinOp | CNatUnOp>): string {
   return parts.length > 0 ? `${parts.join('\n\n')}\n\n` : '';
 }
 
+function cU32Helpers(ops: ReadonlySet<CU32Op>): string {
+  const parts: string[] = [];
+  if (ops.has('add')) {
+    parts.push('static inline uint32_t bend_u32_add(uint32_t a, uint32_t b) {\n  return (uint32_t)(a + b);\n}');
+  }
+  if (ops.has('sub')) {
+    parts.push('static inline uint32_t bend_u32_sub(uint32_t a, uint32_t b) {\n  return (uint32_t)(a - b);\n}');
+  }
+  if (ops.has('mul')) {
+    parts.push('static inline uint32_t bend_u32_mul(uint32_t a, uint32_t b) {\n  return (uint32_t)(a * b);\n}');
+  }
+  if (ops.has('div')) {
+    parts.push(
+      'static inline uint32_t bend_u32_div(uint32_t a, uint32_t b) {\n  return b == UINT32_C(0) ? UINT32_C(0) : (uint32_t)(a / b);\n}',
+    );
+  }
+  if (ops.has('mod')) {
+    parts.push(
+      'static inline uint32_t bend_u32_mod(uint32_t a, uint32_t b) {\n  return b == UINT32_C(0) ? a : (uint32_t)(a % b);\n}',
+    );
+  }
+  if (ops.has('bit_and')) {
+    parts.push('static inline uint32_t bend_u32_bit_and(uint32_t a, uint32_t b) {\n  return (uint32_t)(a & b);\n}');
+  }
+  if (ops.has('bit_or')) {
+    parts.push('static inline uint32_t bend_u32_bit_or(uint32_t a, uint32_t b) {\n  return (uint32_t)(a | b);\n}');
+  }
+  if (ops.has('bit_xor')) {
+    parts.push('static inline uint32_t bend_u32_bit_xor(uint32_t a, uint32_t b) {\n  return (uint32_t)(a ^ b);\n}');
+  }
+  if (ops.has('min')) {
+    parts.push('static inline uint32_t bend_u32_min(uint32_t a, uint32_t b) {\n  return a < b ? a : b;\n}');
+  }
+  if (ops.has('max')) {
+    parts.push('static inline uint32_t bend_u32_max(uint32_t a, uint32_t b) {\n  return a < b ? b : a;\n}');
+  }
+  if (ops.has('inc')) {
+    parts.push('static inline uint32_t bend_u32_inc(uint32_t a) {\n  return (uint32_t)(a + UINT32_C(1));\n}');
+  }
+  if (ops.has('not')) {
+    parts.push('static inline uint32_t bend_u32_not(uint32_t a) {\n  return (uint32_t)(~a);\n}');
+  }
+  if (ops.has('shl1')) {
+    parts.push('static inline uint32_t bend_u32_shl1(uint32_t a) {\n  return (uint32_t)(a << 1u);\n}');
+  }
+  if (ops.has('shr1')) {
+    parts.push('static inline uint32_t bend_u32_shr1(uint32_t a) {\n  return (uint32_t)(a >> 1u);\n}');
+  }
+  if (ops.has('shl')) {
+    parts.push(
+      'static inline uint32_t bend_u32_shl(uint32_t a, uint64_t n) {\n  return n >= UINT64_C(32) ? UINT32_C(0) : (uint32_t)(a << (unsigned)n);\n}',
+    );
+  }
+  if (ops.has('shr')) {
+    parts.push(
+      'static inline uint32_t bend_u32_shr(uint32_t a, uint64_t n) {\n  return n >= UINT64_C(32) ? UINT32_C(0) : (uint32_t)(a >> (unsigned)n);\n}',
+    );
+  }
+  if (ops.has('to_nat')) {
+    parts.push('static inline uint64_t bend_u32_to_nat(uint32_t a) {\n  return (uint64_t)a;\n}');
+  }
+  if (ops.has('from_nat')) {
+    parts.push('static inline uint32_t bend_u32_from_nat(uint64_t n) {\n  return (uint32_t)n;\n}');
+  }
+  if (ops.has('popcount')) {
+    parts.push(`static inline uint64_t bend_u32_popcount(uint32_t a) {
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_popcount)
+  return (uint64_t)__builtin_popcount((unsigned int)a);
+#else
+  uint32_t x = a;
+  uint64_t c = UINT64_C(0);
+  while (x != UINT32_C(0)) {
+    x &= (uint32_t)(x - UINT32_C(1));
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+#else
+  uint32_t x = a;
+  uint64_t c = UINT64_C(0);
+  while (x != UINT32_C(0)) {
+    x &= (uint32_t)(x - UINT32_C(1));
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+}`);
+  }
+  if (ops.has('ctz')) {
+    parts.push(`static inline uint64_t bend_u32_ctz(uint32_t a) {
+  if (a == UINT32_C(0)) {
+    return UINT64_C(32);
+  }
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_ctz)
+  return (uint64_t)__builtin_ctz((unsigned int)a);
+#else
+  uint32_t x = a;
+  uint64_t c = UINT64_C(0);
+  while ((x & UINT32_C(1)) == UINT32_C(0)) {
+    x >>= 1u;
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+#else
+  uint32_t x = a;
+  uint64_t c = UINT64_C(0);
+  while ((x & UINT32_C(1)) == UINT32_C(0)) {
+    x >>= 1u;
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+}`);
+  }
+  return parts.length > 0 ? `${parts.join('\n\n')}\n\n` : '';
+}
+
 function sanitizeCComment(text: string): string {
   return text.replace(/\*\//g, '* /').trimEnd();
 }
@@ -492,6 +633,7 @@ export function emitC11(input: CProgramInput): CEmission {
     recursiveAdts,
     lists,
     natOps,
+    u32Ops,
     id,
     tyName,
     showRawTy,
@@ -526,6 +668,9 @@ export function emitC11(input: CProgramInput): CEmission {
 
   for (const op of natOps) {
     claimGlobal(`bend_nat_${op}`, `internal Nat helper ${op}`);
+  }
+  for (const op of u32Ops) {
+    claimGlobal(`bend_u32_${op}`, `internal U32 helper ${op}`);
   }
 
   const layoutMap = new Map<string, AdtLayout>();
@@ -566,6 +711,8 @@ export function emitC11(input: CProgramInput): CEmission {
     switch (t.k) {
       case 'nat':
         return 'uint64_t';
+      case 'u32':
+        return 'uint32_t';
       case 'bool':
         return 'bool';
       case 'list':
@@ -621,12 +768,24 @@ export function emitC11(input: CProgramInput): CEmission {
         return cVar(e.n);
       case 'nat':
         return `UINT64_C(${e.v})`;
+      case 'u32':
+        return `UINT32_C(${e.v})`;
       case 'bool':
         return e.v ? 'true' : 'false';
       case 'natbin':
         return `bend_nat_${e.op}(${cExpr(e.a)}, ${cExpr(e.b)})`;
       case 'natun':
         return `bend_nat_${e.op}(${cExpr(e.a)})`;
+      case 'u32bin':
+        return `bend_u32_${e.op}(${cExpr(e.a)}, ${cExpr(e.b)})`;
+      case 'u32un':
+        return `bend_u32_${e.op}(${cExpr(e.a)})`;
+      case 'u32shift':
+        return `bend_u32_${e.op}(${cExpr(e.a)}, ${cExpr(e.b)})`;
+      case 'u32tonat':
+        return `bend_u32_${e.op}(${cExpr(e.a)})`;
+      case 'u32fromnat':
+        return `bend_u32_from_nat(${cExpr(e.a)})`;
       case 'cmp':
         return `(${cExpr(e.a)} ${e.op} ${cExpr(e.b)})`;
       case 'nil':
@@ -712,6 +871,9 @@ export function emitC11(input: CProgramInput): CEmission {
         }
         if (s.ty.k === 'bool') {
           return `${ind}if (${scrut}) {\n${emitBranch(arm('True'), `${ind}  `)}${ind}} else {\n${emitBranch(arm('False'), `${ind}  `)}${ind}}\n`;
+        }
+        if (s.ty.k === 'u32') {
+          return refuse('C11 target does not support pattern matching directly on U32');
         }
         if (s.ty.k === 'list') {
           return refuse(`C11 target does not support matching on ${showRawTy(s.ty)}`);
@@ -821,6 +983,7 @@ ${typeDecls}${exportedProtos.join('\n')}
     : '';
 
   const natHelpersBlock = cNatHelpers(natOps);
+  const u32HelpersBlock = cU32Helpers(u32Ops);
   const allProtos = [...exportedProtos, ...staticProtos];
   const protosBlock = allProtos.length > 0 ? `${allProtos.join('\n')}\n\n` : '';
 
@@ -829,7 +992,7 @@ ${typeDecls}${exportedProtos.join('\n')}
 #include <stddef.h>
 #include <stdint.h>
 
-${unreachableMacro}${typeDecls}${natHelpersBlock}${protosBlock}${fnDefs.join('\n\n')}
+${unreachableMacro}${typeDecls}${natHelpersBlock}${u32HelpersBlock}${protosBlock}${fnDefs.join('\n\n')}
 `;
 
   return { source, header, prefix, exportedFunctions };

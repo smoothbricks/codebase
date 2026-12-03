@@ -1,6 +1,14 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { checkBendFile, compileCToBitcode, type MachineSpec } from './emit.js';
+import { blake3Hex } from './blake3.js';
+import {
+  type ArtifactManifestEntry,
+  type ClaimMode,
+  checkBendFile,
+  compileCToBitcode,
+  type EmitManifest,
+  type MachineSpec,
+} from './emit.js';
 
 function parseMachineSpec(raw: string): MachineSpec {
   const colon = raw.indexOf(':');
@@ -90,7 +98,7 @@ export async function run(argv: readonly string[]): Promise<void> {
   const outdir = hasOutdir ? second : '';
   const rest = hasOutdir ? argv.slice(2) : argv.slice(1);
   const usage =
-    'bend-emit refuses: usage: bend-emit <model.bend> [<outdir>] --fns a,b [--laws x,y] [--rust-module path | --ts-module path | --go-module path | [--c-module out.c] [--c-header out.h] [--bc out.bc] [--c-prefix name] [--target triple] [--clang path] [--thin-lto]] [--machine name:init=f,step=g,input=T[,handled=h]] [--cap N] [--no-corpus [all|a,b]] [--manifest path]';
+    'bend-emit refuses: usage: bend-emit <model.bend> [<outdir>] --fns a,b [--laws x,y] [--require-laws | --code-only] [--rust-module path | --ts-module path | --go-module path | [--c-module out.c] [--c-header out.h] [--bc out.bc] [--c-prefix name] [--target triple] [--clang path] [--thin-lto]] [--machine name:init=f,step=g,input=T[,handled=h]] [--cap N] [--no-corpus [all|a,b]] [--manifest path]';
   if (file === undefined || file.startsWith('-')) {
     throw new Error(usage);
   }
@@ -147,6 +155,17 @@ export async function run(argv: readonly string[]): Promise<void> {
   const bcTarget = optRequired('--target');
   const bcClang = optRequired('--clang');
   const bcThinLto = rest.includes('--thin-lto');
+  const requireLaws = rest.includes('--require-laws');
+  const codeOnly = rest.includes('--code-only');
+  const rawLaws = rest.includes('--laws') ? optRequired('--laws') : '';
+  const selectedLaws = rawLaws.split(',').filter(Boolean);
+  if (requireLaws && codeOnly) {
+    throw new Error('bend-emit refuses: cannot combine --require-laws and --code-only');
+  }
+  if (rest.includes('--laws') && selectedLaws.length === 0) {
+    throw new Error('bend-emit refuses: --laws requires at least one law name');
+  }
+  const claimMode: ClaimMode | undefined = requireLaws ? 'claimed' : codeOnly ? 'code-only' : undefined;
   const nonCModules = [
     ...(rustPath ? ['--rust-module'] : []),
     ...(tsPath ? ['--ts-module'] : []),
@@ -187,6 +206,9 @@ export async function run(argv: readonly string[]): Promise<void> {
           modelName,
           flags: filteredFlags,
           ...(cPrefix ? { prefix: cPrefix } : {}),
+          ...(bcTarget ? { targetTriple: bcTarget } : {}),
+          ...(bcThinLto ? { thinLto: true } : {}),
+          ...(bcPath ? { optLevel: '2' as const } : {}),
         }
       : modulePath
         ? {
@@ -197,7 +219,8 @@ export async function run(argv: readonly string[]): Promise<void> {
         : { kind: 'all', stem },
     modelName,
     functions: opt('--fns').split(',').filter(Boolean),
-    laws: opt('--laws').split(',').filter(Boolean),
+    laws: selectedLaws,
+    ...(claimMode !== undefined ? { claimMode } : {}),
     machines,
     cap: parseNonNegativeInt('--cap', 400),
     listLength: parseNonNegativeInt('--len', 3),
@@ -206,22 +229,26 @@ export async function run(argv: readonly string[]): Promise<void> {
     propertyLength: parseNonNegativeInt('--prop-len', 12),
     noCorpus: parseNoCorpus(),
   });
-  if (manifestPath) {
+  const writeManifest = (manifest: EmitManifest): void => {
+    if (!manifestPath) return;
     mkdirSync(dirname(manifestPath), { recursive: true });
-    writeFileSync(manifestPath, `${JSON.stringify(emission.manifest, null, 2)}\n`);
-  }
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  };
   const counts = `${emission.functions} fns, ${emission.laws} laws`;
   if (emission.kind === 'c-module') {
     const written: string[] = [];
+    const artifacts: ArtifactManifestEntry[] = [];
     if (cModulePath) {
       mkdirSync(dirname(cModulePath), { recursive: true });
       writeFileSync(cModulePath, emission.source);
       written.push(cModulePath);
+      artifacts.push({ kind: 'c-source', file: basename(cModulePath), digest: blake3Hex(emission.source) });
     }
     if (cHeaderPath) {
       mkdirSync(dirname(cHeaderPath), { recursive: true });
       writeFileSync(cHeaderPath, emission.header);
       written.push(cHeaderPath);
+      artifacts.push({ kind: 'c-header', file: basename(cHeaderPath), digest: blake3Hex(emission.header) });
     }
     if (bcPath) {
       compileCToBitcode({
@@ -232,13 +259,20 @@ export async function run(argv: readonly string[]): Promise<void> {
         ...(bcThinLto ? { thinLto: true } : {}),
       });
       written.push(bcPath);
+      artifacts.push({ kind: 'bitcode', file: basename(bcPath), digest: blake3Hex(readFileSync(bcPath)) });
     }
+    writeManifest({ ...emission.manifest, artifacts });
     console.log(`bend-emit: ${written.join(', ')}: ${counts} (prefix ${emission.prefix})`);
     return;
   }
   if (emission.kind === 'module') {
     mkdirSync(dirname(modulePath), { recursive: true });
     writeFileSync(modulePath, emission.source);
+    const artifacts: ArtifactManifestEntry[] = emission.manifest.artifacts.map((a) => ({
+      ...a,
+      file: basename(modulePath),
+    }));
+    writeManifest({ ...emission.manifest, artifacts });
     console.log(`bend-emit: ${modulePath}: ${counts}`);
     return;
   }
@@ -248,6 +282,7 @@ export async function run(argv: readonly string[]): Promise<void> {
   writeFileSync(join(outdir, `${stem}.go`), emission.go);
   writeFileSync(join(outdir, `${stem}.ts`), emission.typescript);
   writeFileSync(join(outdir, `run_${stem}.ts`), emission.runner);
+  writeManifest(emission.manifest);
   console.log(
     `bend-emit: ${stem}: ${counts}, ${emission.cases} corpus cases + ${emission.properties} seeded properties per law -> ${outdir}/${stem}.{rs,goose,go,ts} + run_${stem}.ts`,
   );

@@ -21,7 +21,7 @@
 
 import * as Bend from '../vendor/bend2/bend.js';
 import { blake3Hex } from './blake3.js';
-import { type CompileBitcodeOptions, compileCToBitcode, emitC11, resolveCPrefix } from './c-emit.js';
+import { type CompileBitcodeOptions, type CU32Op, compileCToBitcode, emitC11, resolveCPrefix } from './c-emit.js';
 import {
   defIsProven,
   generateSkeletons,
@@ -41,9 +41,10 @@ export const BEND_REVISION = '38103b3d46425026eff2d16bef93684967bee992';
 // ---- types -----------------------------------------------------------------
 
 type AdtTy = { k: 'adt'; name: string; args: Ty[] };
-type Ty = { k: 'nat' } | { k: 'bool' } | { k: 'list'; el: Ty } | AdtTy;
+type Ty = { k: 'nat' } | { k: 'u32' } | { k: 'bool' } | { k: 'list'; el: Ty } | AdtTy;
 
 const NAT: Ty = { k: 'nat' };
+const U32: Ty = { k: 'u32' };
 const BOOL: Ty = { k: 'bool' };
 
 function id(k: string): string {
@@ -74,6 +75,8 @@ function showRawTy(t: Ty): string {
   switch (t.k) {
     case 'nat':
       return 'Nat';
+    case 'u32':
+      return 'U32';
     case 'bool':
       return 'Bool';
     case 'list':
@@ -87,6 +90,8 @@ function tyName(t: Ty): string {
   switch (t.k) {
     case 'nat':
       return 'Nat';
+    case 'u32':
+      return 'U32';
     case 'bool':
       return 'Bool';
     case 'list':
@@ -119,6 +124,7 @@ function tyOf(t0: H): Ty {
 
 function named(k: string, args: H[]): Ty {
   if (k === 'Nat') return NAT;
+  if (k === 'U32') return U32;
   if (k === 'Bool') return BOOL;
   if (k === 'List') {
     const el = args[args.length - 1];
@@ -147,6 +153,8 @@ function tyToTerm(t: Ty): H {
   switch (t.k) {
     case 'nat':
       return Bend.ADT('Nat', []);
+    case 'u32':
+      return Bend.ADT('U32', []);
     case 'bool':
       return Bend.ADT('Bool', []);
     case 'list':
@@ -250,64 +258,75 @@ function varName(v: H): string {
   return t.k;
 }
 
-// ---- de-Bruijn canonicalization & BLAKE3 law digest -------------------------
+// ---- de-Bruijn canonicalization & BLAKE3 law/closure digests ----------------
 
-function canonicalTerm(t0: H, depth: number): unknown {
+type TermDeps = { defs: Set<string>; adts: Set<string> };
+
+function canonicalTerm(t0: H, depth: number, deps?: TermDeps): unknown {
   const t = Bend.term_force(t0);
   switch (t.$) {
     case 'Var':
       return ['Var', t.i];
     case 'Ref':
+      deps?.defs.add(t.k);
       return ['Ref', t.k];
     case 'Typ':
-      return ['Typ', canonicalTerm(t.g, depth)];
+      return ['Typ', canonicalTerm(t.g, depth, deps)];
     case 'Qnt':
       return ['Qnt'];
     case 'Qua':
       return ['Qua', t.q.$];
     case 'Min':
-      return ['Min', canonicalTerm(t.a, depth), canonicalTerm(t.b, depth)];
+      return ['Min', canonicalTerm(t.a, depth, deps), canonicalTerm(t.b, depth, deps)];
     case 'All': {
       const x: H = Bend.Var('_', depth);
-      return ['All', t.q.$, canonicalTerm(t.A, depth), canonicalTerm(t.B(x), depth + 1)];
+      return ['All', t.q.$, canonicalTerm(t.A, depth, deps), canonicalTerm(t.B(x), depth + 1, deps)];
     }
     case 'Lam': {
       const x: H = Bend.Var('_', depth);
-      return ['Lam', t.q?.$ ?? '', canonicalTerm(t.f(x), depth + 1)];
+      return ['Lam', t.q?.$ ?? '', canonicalTerm(t.f(x), depth + 1, deps)];
     }
     case 'Let': {
       const xs = t.k.map((_, j): H => Bend.Var('_', depth + j));
       return [
         'Let',
         t.q.map((q) => q.$),
-        t.v.map((v) => canonicalTerm(v, depth)),
-        canonicalTerm(t.f(xs), depth + t.k.length),
+        t.v.map((v) => canonicalTerm(v, depth, deps)),
+        canonicalTerm(t.f(xs), depth + t.k.length, deps),
       ];
     }
     case 'App':
-      return ['App', canonicalTerm(t.f, depth), canonicalTerm(t.x, depth)];
+      return ['App', canonicalTerm(t.f, depth, deps), canonicalTerm(t.x, depth, deps)];
     case 'ADT':
-      return ['ADT', t.k, t.x.map((x) => canonicalTerm(x, depth)), t.r];
-    case 'Ctr':
-      return ['Ctr', t.k, t.x.map((x) => canonicalTerm(x, depth))];
+      deps?.adts.add(t.k);
+      return ['ADT', t.k, t.x.map((x) => canonicalTerm(x, depth, deps)), t.r];
+    case 'Ctr': {
+      const ctorDef = BOOK.ctrs[t.k];
+      if (ctorDef !== undefined) deps?.adts.add(ctorDef.f);
+      return ['Ctr', t.k, t.x.map((x) => canonicalTerm(x, depth, deps))];
+    }
     case 'Lit':
+      if (t.k === 'Nat' || t.k === 'U32') deps?.adts.add(t.k);
       return ['Lit', t.k, t.v];
-    case 'Mat':
-      return ['Mat', t.k, canonicalTerm(t.h, depth), canonicalTerm(t.m, depth)];
+    case 'Mat': {
+      const ctorDef = BOOK.ctrs[t.k];
+      if (ctorDef !== undefined) deps?.adts.add(ctorDef.f);
+      return ['Mat', t.k, canonicalTerm(t.h, depth, deps), canonicalTerm(t.m, depth, deps)];
+    }
     case 'Efq':
       return ['Efq'];
     case 'Eql':
-      return ['Eql', canonicalTerm(t.a, depth), canonicalTerm(t.b, depth), canonicalTerm(t.T, depth)];
+      return ['Eql', canonicalTerm(t.a, depth, deps), canonicalTerm(t.b, depth, deps), canonicalTerm(t.T, depth, deps)];
     case 'Rfl':
       return ['Rfl'];
     case 'Rwt':
-      return ['Rwt', canonicalTerm(t.e, depth), canonicalTerm(t.p, depth), canonicalTerm(t.f, depth)];
+      return ['Rwt', canonicalTerm(t.e, depth, deps), canonicalTerm(t.p, depth, deps), canonicalTerm(t.f, depth, deps)];
     case 'Hol':
       return ['Hol', t.k];
     case 'Ann':
-      return ['Ann', canonicalTerm(t.x, depth), canonicalTerm(t.T, depth)];
+      return ['Ann', canonicalTerm(t.x, depth, deps), canonicalTerm(t.T, depth, deps)];
     case 'Sub':
-      return ['Sub', t.i, canonicalTerm(t.f, depth)];
+      return ['Sub', t.i, canonicalTerm(t.f, depth, deps)];
   }
 }
 
@@ -315,6 +334,209 @@ function lawDigest(k: string): string {
   const t = BOOK.tlds[k];
   if (t === undefined || t.$ !== 'Def') return refuse(`${k} is not a def`);
   return blake3Hex(JSON.stringify(canonicalTerm(t.T, 0)));
+}
+
+const INTRINSIC_SEMANTICS: ReadonlyMap<string, string> = new Map([
+  ['List.append', 'list.append.v1'],
+  ['Nat.add', 'nat.add.v1'],
+  ['Nat.sub', 'nat.sub.sat0.v1'],
+  ['Nat.mul', 'nat.mul.v1'],
+  ['Nat.div', 'nat.div.z0.v1'],
+  ['Nat.mod', 'nat.mod.za.v1'],
+  ['Nat.double', 'nat.double.v1'],
+  ['Nat.is_eq', 'nat.cmp.eq.v1'],
+  ['Nat.is_ne', 'nat.cmp.ne.v1'],
+  ['Nat.is_le', 'nat.cmp.le.v1'],
+  ['Nat.is_lt', 'nat.cmp.lt.v1'],
+  ['Nat.is_ge', 'nat.cmp.ge.v1'],
+  ['Nat.is_gt', 'nat.cmp.gt.v1'],
+  ['U32.add', 'u32.add.wrap.v1'],
+  ['U32.sub', 'u32.sub.wrap.v1'],
+  ['U32.mul', 'u32.mul.wrap.v1'],
+  ['U32.div', 'u32.div.z0.v1'],
+  ['U32.mod', 'u32.mod.za.v1'],
+  ['U32.and', 'u32.and.v1'],
+  ['U32.or', 'u32.or.v1'],
+  ['U32.xor', 'u32.xor.v1'],
+  ['U32.min', 'u32.min.v1'],
+  ['U32.max', 'u32.max.v1'],
+  ['U32.inc', 'u32.inc.wrap.v1'],
+  ['U32.not', 'u32.not.v1'],
+  ['U32.shl', 'u32.shl1.v1'],
+  ['U32.shr', 'u32.shr1.v1'],
+  ['U32.shln', 'u32.shln.zero_ge32.v1'],
+  ['U32.shrn', 'u32.shrn.zero_ge32.v1'],
+  ['U32.is_eq', 'u32.cmp.eq.v1'],
+  ['U32.is_ne', 'u32.cmp.ne.v1'],
+  ['U32.is_lt', 'u32.cmp.lt.v1'],
+  ['U32.is_le', 'u32.cmp.le.v1'],
+  ['U32.is_gt', 'u32.cmp.gt.v1'],
+  ['U32.is_ge', 'u32.cmp.ge.v1'],
+  ['U32.to_nat', 'u32.to_nat.v1'],
+  ['U32.from_nat', 'u32.from_nat.wrap.v1'],
+  ['U32.popcount', 'u32.popcount.v1'],
+  ['U32.ctz', 'u32.ctz.z32.v1'],
+]);
+
+function ctorLayoutFieldNames(c: Bend.Ctr, adtParamCount: number): string[] {
+  const names: string[] = [];
+  let t = Bend.term_force(c.T);
+  let i = 0;
+  while (t.$ === 'All') {
+    if (i >= adtParamCount && t.q.$ !== 'None') {
+      names.push(t.k);
+    }
+    i += 1;
+    t = Bend.term_force(t.B(Bend.Var('_', i)));
+  }
+  return names;
+}
+
+interface ClosureDigests {
+  readonly rootClosureDigest: (fnName: string) => string;
+  readonly lawClosureDigest: (lawName: string) => string;
+}
+
+// Compute canonical BLAKE3 implementation closure digests once over the checked book's
+// reachable defs (types + values), ADTs (constructor order + field layouts), and
+// intrinsic semantics, hashing recursive SCCs as deterministic sorted units.
+function computeClosureDigests(seedDefs: readonly string[], lawNames: readonly string[]): ClosureDigests {
+  type NodeInfo = { readonly payload: unknown; readonly edges: readonly string[] };
+  const nodes = new Map<string, NodeInfo>();
+  const lawTypeCanon = new Map<string, { readonly canonT: unknown; readonly deps: readonly string[] }>();
+  const queue: string[] = [];
+
+  const enqueueDef = (name: string): void => {
+    const idKey = `Def:${name}`;
+    if (!nodes.has(idKey)) queue.push(idKey);
+  };
+  const enqueueAdt = (name: string): void => {
+    const idKey = `ADT:${name}`;
+    if (!nodes.has(idKey)) queue.push(idKey);
+  };
+
+  for (const fn of seedDefs) {
+    const orig = SPECIALIZED.get(fn)?.origKey ?? fn;
+    enqueueDef(orig);
+  }
+  for (const lawName of lawNames) {
+    const tld = BOOK.tlds[lawName];
+    if (tld === undefined || tld.$ !== 'Def') continue;
+    const deps: TermDeps = { defs: new Set(), adts: new Set() };
+    const canonT = canonicalTerm(tld.T, 0, deps);
+    const depIds = [...[...deps.defs].map((d) => `Def:${d}`), ...[...deps.adts].map((a) => `ADT:${a}`)].sort();
+    lawTypeCanon.set(lawName, { canonT, deps: depIds });
+    for (const d of deps.defs) enqueueDef(d);
+    for (const a of deps.adts) enqueueAdt(a);
+  }
+
+  while (queue.length > 0) {
+    const nodeId = queue.pop();
+    if (nodeId === undefined || nodes.has(nodeId)) continue;
+    if (nodeId.startsWith('Def:')) {
+      const name = nodeId.slice(4);
+      const tld = BOOK.tlds[name];
+      if (tld === undefined || tld.$ !== 'Def') {
+        nodes.set(nodeId, { payload: ['DefMissing', name], edges: [] });
+        continue;
+      }
+      const deps: TermDeps = { defs: new Set(), adts: new Set() };
+      const canonT = canonicalTerm(tld.T, 0, deps);
+      const canonV = tld.v === null ? null : canonicalTerm(tld.v, 0, deps);
+      const intrinsic = INTRINSIC_SEMANTICS.get(name) ?? null;
+      const edges = [...[...deps.defs].map((d) => `Def:${d}`), ...[...deps.adts].map((a) => `ADT:${a}`)].sort();
+      nodes.set(nodeId, { payload: ['Def', name, canonT, canonV, intrinsic], edges });
+      for (const e of edges) if (!nodes.has(e)) queue.push(e);
+    } else if (nodeId.startsWith('ADT:')) {
+      const name = nodeId.slice(4);
+      const tld = BOOK.tlds[name];
+      if (tld === undefined || tld.$ !== 'ADT') {
+        nodes.set(nodeId, { payload: ['ADTMissing', name], edges: [] });
+        continue;
+      }
+      const deps: TermDeps = { defs: new Set(), adts: new Set() };
+      const canonT = canonicalTerm(tld.T, 0, deps);
+      const ctors = tld.c.map((c) => [c.k, c.n, ctorLayoutFieldNames(c, tld.n), canonicalTerm(c.T, 0, deps)]);
+      const edges = [...[...deps.defs].map((d) => `Def:${d}`), ...[...deps.adts].map((a) => `ADT:${a}`)].sort();
+      nodes.set(nodeId, { payload: ['ADT', name, tld.n, tld.g, canonT, ctors], edges });
+      for (const e of edges) if (!nodes.has(e)) queue.push(e);
+    }
+  }
+
+  // Tarjan's SCC over nodes; outputs SCCs in reverse topological order (dependencies before dependents).
+  let nextIndex = 0;
+  const indexOf = new Map<string, number>();
+  const lowlink = new Map<string, number>();
+  const onStack = new Set<string>();
+  const stack: string[] = [];
+  const sccs: string[][] = [];
+
+  const strongConnect = (v: string): void => {
+    const idx = nextIndex++;
+    indexOf.set(v, idx);
+    lowlink.set(v, idx);
+    stack.push(v);
+    onStack.add(v);
+    for (const w of nodes.get(v)?.edges ?? []) {
+      if (!indexOf.has(w)) {
+        strongConnect(w);
+        lowlink.set(v, Math.min(lowlink.get(v) ?? idx, lowlink.get(w) ?? idx));
+      } else if (onStack.has(w)) {
+        lowlink.set(v, Math.min(lowlink.get(v) ?? idx, indexOf.get(w) ?? idx));
+      }
+    }
+    if (lowlink.get(v) === indexOf.get(v)) {
+      const comp: string[] = [];
+      for (;;) {
+        const w = stack.pop();
+        if (w === undefined) break;
+        onStack.delete(w);
+        comp.push(w);
+        if (w === v) break;
+      }
+      comp.sort();
+      sccs.push(comp);
+    }
+  };
+
+  for (const k of [...nodes.keys()].sort()) {
+    if (!indexOf.has(k)) strongConnect(k);
+  }
+
+  const nodeSccDigest = new Map<string, string>();
+  for (const comp of sccs) {
+    const inComp = new Set(comp);
+    const extDigests = new Set<string>();
+    const payloads = comp.map((idKey) => {
+      const info = nodes.get(idKey);
+      for (const dep of info?.edges ?? []) {
+        if (!inComp.has(dep)) {
+          const d = nodeSccDigest.get(dep);
+          if (d !== undefined) extDigests.add(d);
+        }
+      }
+      return info?.payload ?? null;
+    });
+    const digest = blake3Hex(JSON.stringify(['SCC', payloads, [...extDigests].sort()]));
+    for (const idKey of comp) nodeSccDigest.set(idKey, digest);
+  }
+
+  const rootClosureDigest = (fnName: string): string => {
+    const spec = SPECIALIZED.get(fnName);
+    const orig = spec?.origKey ?? fnName;
+    const scc = nodeSccDigest.get(`Def:${orig}`) ?? blake3Hex(JSON.stringify(['DefMissing', orig]));
+    const tyArgs = spec ? spec.tyArgs.map(showRawTy) : [];
+    return blake3Hex(JSON.stringify(['RootClosure', fnName, orig, tyArgs, scc]));
+  };
+
+  const lawClosureDigest = (lawName: string): string => {
+    const info = lawTypeCanon.get(lawName);
+    if (info === undefined) return lawDigest(lawName);
+    const depDigests = [...new Set(info.deps.map((d) => nodeSccDigest.get(d) ?? d))].sort();
+    return blake3Hex(JSON.stringify(['LawClosure', info.canonT, depDigests]));
+  };
+
+  return { rootClosureDigest, lawClosureDigest };
 }
 
 // ---- the book ---------------------------------------------------------------
@@ -370,6 +592,9 @@ function ctorFieldsForScrut(k: string, scrut: Ty): CtorField[] {
     if (k === 'Succ') return [{ name: 'pred', ty: NAT }];
     return refuse(`unknown Nat constructor ${k}`);
   }
+  if (scrut.k === 'u32') {
+    return refuse('pattern matching directly on U32 (use U32.* operations)');
+  }
   if (scrut.k === 'bool') {
     if (k === 'True' || k === 'False') return [];
     return refuse(`unknown Bool constructor ${k}`);
@@ -390,15 +615,26 @@ function ctorFieldsForScrut(k: string, scrut: Ty): CtorField[] {
 
 type Rel = '==' | '!=' | '<=' | '<' | '>=' | '>';
 type NatBinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'shl' | 'shr';
-type NatUnOp = 'popcount' | 'ctz_z0' | 'ctz_z64';
+type NatUnOp = 'double' | 'popcount' | 'ctz_z0' | 'ctz_z64';
+type U32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
+type U32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
+type U32ShiftOp = 'shl' | 'shr';
+type U32ToNatOp = 'to_nat' | 'popcount' | 'ctz';
+type U32Op = CU32Op;
 
 type Expr =
   | { k: 'var'; n: string; ty: Ty }
   | { k: 'nat'; v: number }
+  | { k: 'u32'; v: number }
   | { k: 'bool'; v: boolean }
   | { k: 'natbin'; op: NatBinOp; a: Expr; b: Expr }
   | { k: 'natun'; op: NatUnOp; a: Expr }
-  | { k: 'cmp'; op: Rel; a: Expr; b: Expr }
+  | { k: 'u32bin'; op: U32BinOp; a: Expr; b: Expr }
+  | { k: 'u32un'; op: U32UnOp; a: Expr }
+  | { k: 'u32shift'; op: U32ShiftOp; a: Expr; b: Expr }
+  | { k: 'u32tonat'; op: U32ToNatOp; a: Expr }
+  | { k: 'u32fromnat'; a: Expr }
+  | { k: 'cmp'; op: Rel; ty: 'nat' | 'u32'; a: Expr; b: Expr }
   | { k: 'append'; el: Ty; a: Expr; b: Expr }
   | { k: 'nil'; el: Ty }
   | { k: 'cons'; el: Ty; h: Expr; t: Expr }
@@ -437,6 +673,7 @@ type SpecEntry = { origKey: string; erasedArgs: Map<number, H>; tyArgs: Ty[]; si
 const SIGS = new Map<string, Sig>();
 const SPECIALIZED = new Map<string, SpecEntry>();
 const USED_BASE_NAT = new Set<string>();
+const USED_BASE_U32 = new Set<string>();
 
 function sig(k: string): Sig {
   const spec = SPECIALIZED.get(k);
@@ -522,6 +759,8 @@ const BASE_NAT_BIN: ReadonlyMap<string, NatBinOp> = new Map([
   ['Nat.mod', 'mod'],
 ]);
 
+const BASE_NAT_UN: ReadonlyMap<string, NatUnOp> = new Map([['Nat.double', 'double']]);
+
 const BASE_NAT_CMP: ReadonlyMap<string, Rel> = new Map([
   ['Nat.is_eq', '=='],
   ['Nat.is_ne', '!='],
@@ -531,7 +770,58 @@ const BASE_NAT_CMP: ReadonlyMap<string, Rel> = new Map([
   ['Nat.is_gt', '>'],
 ]);
 
-const INTRINSIC = new Set(['List.append', ...BASE_NAT_BIN.keys(), ...BASE_NAT_CMP.keys()]);
+const BASE_U32_BIN: ReadonlyMap<string, U32BinOp> = new Map([
+  ['U32.add', 'add'],
+  ['U32.sub', 'sub'],
+  ['U32.mul', 'mul'],
+  ['U32.div', 'div'],
+  ['U32.mod', 'mod'],
+  ['U32.and', 'bit_and'],
+  ['U32.or', 'bit_or'],
+  ['U32.xor', 'bit_xor'],
+  ['U32.min', 'min'],
+  ['U32.max', 'max'],
+]);
+
+const BASE_U32_UN: ReadonlyMap<string, U32UnOp> = new Map([
+  ['U32.inc', 'inc'],
+  ['U32.not', 'not'],
+  ['U32.shl', 'shl1'],
+  ['U32.shr', 'shr1'],
+]);
+
+const BASE_U32_SHIFT: ReadonlyMap<string, U32ShiftOp> = new Map([
+  ['U32.shln', 'shl'],
+  ['U32.shrn', 'shr'],
+]);
+
+const BASE_U32_CMP: ReadonlyMap<string, Rel> = new Map([
+  ['U32.is_eq', '=='],
+  ['U32.is_ne', '!='],
+  ['U32.is_lt', '<'],
+  ['U32.is_le', '<='],
+  ['U32.is_gt', '>'],
+  ['U32.is_ge', '>='],
+]);
+
+const BASE_U32_TO_NAT: ReadonlyMap<string, U32ToNatOp> = new Map([
+  ['U32.to_nat', 'to_nat'],
+  ['U32.popcount', 'popcount'],
+  ['U32.ctz', 'ctz'],
+]);
+
+const INTRINSIC = new Set([
+  'List.append',
+  ...BASE_NAT_BIN.keys(),
+  ...BASE_NAT_UN.keys(),
+  ...BASE_NAT_CMP.keys(),
+  ...BASE_U32_BIN.keys(),
+  ...BASE_U32_UN.keys(),
+  ...BASE_U32_SHIFT.keys(),
+  ...BASE_U32_CMP.keys(),
+  ...BASE_U32_TO_NAT.keys(),
+  'U32.from_nat',
+]);
 
 function compileSpine(t0: H, args: H[], env: Map<string, Ty>, ret: Ty): Stmt {
   const t = Bend.term_force(t0);
@@ -586,8 +876,14 @@ function expr(t0: H, env: Map<string, Ty>, want: Ty): Expr {
     case 'Ann':
       return expr(t.x, env, want);
     case 'Lit':
-      if (t.k !== 'Nat') refuse(`${t.k} literal`);
-      return { k: 'nat', v: t.v };
+      if (t.k === 'Nat') return { k: 'nat', v: t.v };
+      if (t.k === 'U32') {
+        if (!Number.isInteger(t.v) || t.v < 0 || t.v > 0xffffffff) {
+          refuse(`U32 literal out of range: ${t.v}`);
+        }
+        return { k: 'u32', v: t.v >>> 0 };
+      }
+      return refuse(`${t.k} literal`);
     case 'Ctr':
       return ctor(t.k, t.x, env, want);
     case 'App':
@@ -602,12 +898,60 @@ function expr(t0: H, env: Map<string, Ty>, want: Ty): Expr {
         USED_BASE_NAT.add(h.k);
         return { k: 'natbin', op: natOp, a: expr(x, env, NAT), b: expr(y, env, NAT) };
       }
+      const natUn = BASE_NAT_UN.get(h.k);
+      if (natUn !== undefined) {
+        const [x] = all;
+        if (x === undefined) refuse(`${h.k} arity`);
+        USED_BASE_NAT.add(h.k);
+        return { k: 'natun', op: natUn, a: expr(x, env, NAT) };
+      }
       const natCmp = BASE_NAT_CMP.get(h.k);
       if (natCmp !== undefined) {
         const [x, y] = all;
         if (x === undefined || y === undefined) refuse(`${h.k} arity`);
         USED_BASE_NAT.add(h.k);
-        return { k: 'cmp', op: natCmp, a: expr(x, env, NAT), b: expr(y, env, NAT) };
+        return { k: 'cmp', op: natCmp, ty: 'nat', a: expr(x, env, NAT), b: expr(y, env, NAT) };
+      }
+      const u32Bin = BASE_U32_BIN.get(h.k);
+      if (u32Bin !== undefined) {
+        const [x, y] = all;
+        if (x === undefined || y === undefined) refuse(`${h.k} arity`);
+        USED_BASE_U32.add(h.k);
+        return { k: 'u32bin', op: u32Bin, a: expr(x, env, U32), b: expr(y, env, U32) };
+      }
+      const u32Un = BASE_U32_UN.get(h.k);
+      if (u32Un !== undefined) {
+        const [x] = all;
+        if (x === undefined) refuse(`${h.k} arity`);
+        USED_BASE_U32.add(h.k);
+        return { k: 'u32un', op: u32Un, a: expr(x, env, U32) };
+      }
+      const u32Shift = BASE_U32_SHIFT.get(h.k);
+      if (u32Shift !== undefined) {
+        const [x, n] = all;
+        if (x === undefined || n === undefined) refuse(`${h.k} arity`);
+        USED_BASE_U32.add(h.k);
+        return { k: 'u32shift', op: u32Shift, a: expr(x, env, U32), b: expr(n, env, NAT) };
+      }
+      const u32Cmp = BASE_U32_CMP.get(h.k);
+      if (u32Cmp !== undefined) {
+        const [x, y] = all;
+        if (x === undefined || y === undefined) refuse(`${h.k} arity`);
+        USED_BASE_U32.add(h.k);
+        return { k: 'cmp', op: u32Cmp, ty: 'u32', a: expr(x, env, U32), b: expr(y, env, U32) };
+      }
+      const u32ToNat = BASE_U32_TO_NAT.get(h.k);
+      if (u32ToNat !== undefined) {
+        const [x] = all;
+        if (x === undefined) refuse(`${h.k} arity`);
+        USED_BASE_U32.add(h.k);
+        return { k: 'u32tonat', op: u32ToNat, a: expr(x, env, U32) };
+      }
+      if (h.k === 'U32.from_nat') {
+        const [x] = all;
+        if (x === undefined) refuse('U32.from_nat arity');
+        USED_BASE_U32.add(h.k);
+        return { k: 'u32fromnat', a: expr(x, env, NAT) };
       }
       if (h.k === 'List.append') {
         const [x, y] = all.slice(all.length - 2);
@@ -637,6 +981,12 @@ function ctor(k: string, xs: H[], env: Map<string, Ty>, want: Ty): Expr {
     const p = xs[0];
     if (p === undefined) refuse('Succ without a field');
     return { k: 'natbin', op: 'add', a: expr(p, env, NAT), b: { k: 'nat', v: 1 } };
+  }
+  if (k === 'U32') {
+    if (want.k !== 'u32') refuse(`U32 where ${tyName(want)} is expected`);
+    const lit = Bend.u32_from_term(Bend.Ctr(k, xs));
+    if (lit === null) refuse('non-literal U32{Word(32n)} constructor (use U32 literals or U32.* ops)');
+    return { k: 'u32', v: lit >>> 0 };
   }
   if (k === 'True' || k === 'False') return { k: 'bool', v: k === 'True' };
   if (k === 'Nil' || k === 'Con') {
@@ -750,6 +1100,7 @@ function evalNatBin(op: NatBinOp, a: number, b: number): number {
 }
 
 function evalNatUn(op: NatUnOp, a: number): number {
+  if (op === 'double') return a + a;
   if (op === 'popcount') {
     let x = BigInt(a);
     let c = 0;
@@ -767,6 +1118,79 @@ function evalNatUn(op: NatUnOp, a: number): number {
     c += 1;
   }
   return c;
+}
+
+function evalU32Bin(op: U32BinOp, a0: number, b0: number): number {
+  const a = a0 >>> 0;
+  const b = b0 >>> 0;
+  switch (op) {
+    case 'add':
+      return (a + b) >>> 0;
+    case 'sub':
+      return (a - b) >>> 0;
+    case 'mul':
+      return Math.imul(a, b) >>> 0;
+    case 'div':
+      return b === 0 ? 0 : Math.floor(a / b) >>> 0;
+    case 'mod':
+      return b === 0 ? a : (a % b) >>> 0;
+    case 'bit_and':
+      return (a & b) >>> 0;
+    case 'bit_or':
+      return (a | b) >>> 0;
+    case 'bit_xor':
+      return (a ^ b) >>> 0;
+    case 'min':
+      return a < b ? a : b;
+    case 'max':
+      return a < b ? b : a;
+  }
+}
+
+function evalU32Un(op: U32UnOp, a0: number): number {
+  const a = a0 >>> 0;
+  switch (op) {
+    case 'inc':
+      return (a + 1) >>> 0;
+    case 'not':
+      return ~a >>> 0;
+    case 'shl1':
+      return (a << 1) >>> 0;
+    case 'shr1':
+      return a >>> 1;
+  }
+}
+
+function evalU32Shift(op: U32ShiftOp, a0: number, n: number): number {
+  const a = a0 >>> 0;
+  if (n >= 32) return 0;
+  return op === 'shl' ? (a << n) >>> 0 : a >>> n;
+}
+
+function evalU32ToNat(op: U32ToNatOp, a0: number): number {
+  const a = a0 >>> 0;
+  if (op === 'to_nat') return a;
+  if (op === 'popcount') {
+    let x = a;
+    let c = 0;
+    while (x !== 0) {
+      x = (x & (x - 1)) >>> 0;
+      c += 1;
+    }
+    return c;
+  }
+  if (a === 0) return 32;
+  let x = a;
+  let c = 0;
+  while ((x & 1) === 0) {
+    x >>>= 1;
+    c += 1;
+  }
+  return c;
+}
+
+function evalU32FromNat(n: number): number {
+  return n >>> 0;
 }
 
 function holds(op: Rel, a: number, b: number): boolean {
@@ -840,14 +1264,26 @@ function evalExpr(fns: ReadonlyMap<string, Fn>, e: Expr, env: Map<string, V>): V
     }
     case 'nat':
       return e.v;
+    case 'u32':
+      return e.v >>> 0;
     case 'bool':
       return e.v;
     case 'natbin':
       return evalNatBin(e.op, nat(e.a), nat(e.b));
     case 'natun':
       return evalNatUn(e.op, nat(e.a));
+    case 'u32bin':
+      return evalU32Bin(e.op, nat(e.a), nat(e.b));
+    case 'u32un':
+      return evalU32Un(e.op, nat(e.a));
+    case 'u32shift':
+      return evalU32Shift(e.op, nat(e.a), nat(e.b));
+    case 'u32tonat':
+      return evalU32ToNat(e.op, nat(e.a));
+    case 'u32fromnat':
+      return evalU32FromNat(nat(e.a));
     case 'cmp':
-      return holds(e.op, nat(e.a), nat(e.b));
+      return e.ty === 'u32' ? holds(e.op, nat(e.a) >>> 0, nat(e.b) >>> 0) : holds(e.op, nat(e.a), nat(e.b));
     case 'call': {
       const f = fns.get(e.f);
       if (f === undefined) throw new Error(`no def ${e.f}`);
@@ -889,6 +1325,30 @@ function bendToBool(t0: H): boolean {
   throw new Error(`expected Bool value, got ${cur.$}`);
 }
 
+function bendToU32(t0: H): number {
+  const cur = Bend.term_wnf(BOOK, t0);
+  if (cur.$ === 'Lit' && cur.k === 'U32') return cur.v >>> 0;
+  if (cur.$ !== 'Ctr' || cur.k !== 'U32' || cur.x[0] === undefined) {
+    throw new Error(`expected U32 value, got ${cur.$}`);
+  }
+  let n = 0;
+  let i = 0;
+  let w = Bend.term_wnf(BOOK, cur.x[0]);
+  while (w.$ === 'Ctr' && w.k === 'WCon' && w.x[0] !== undefined && w.x[1] !== undefined) {
+    const b = Bend.term_wnf(BOOK, w.x[0]);
+    if (b.$ !== 'Ctr' || (b.k !== 'True' && b.k !== 'False')) {
+      throw new Error(`expected Bool bit in Word(32n), got ${b.$}`);
+    }
+    if (b.k === 'True') n += 2 ** i;
+    i += 1;
+    w = Bend.term_wnf(BOOK, w.x[1]);
+  }
+  if (i !== 32 || w.$ !== 'Ctr' || w.k !== 'WNil') {
+    throw new Error(`expected 32-bit Word, got ${i} bits ending in ${w.$}`);
+  }
+  return n >>> 0;
+}
+
 function verifyUsedBaseNatIntrinsics(): void {
   const boundary: readonly [number, number][] = [
     [0, 0],
@@ -904,6 +1364,7 @@ function verifyUsedBaseNatIntrinsics(): void {
     [13, 5],
   ];
   const sample: [number, number][] = [...boundary, ...pairs(202601n, 24, 14n)];
+  const unSample = [0, 1, 2, 3, 5, 12, 13, 25];
   for (const k of USED_BASE_NAT) {
     if (BOOK.tlds[k] === undefined) continue;
     const binOp = BASE_NAT_BIN.get(k);
@@ -915,12 +1376,102 @@ function verifyUsedBaseNatIntrinsics(): void {
       }
       continue;
     }
+    const unOp = BASE_NAT_UN.get(k);
+    if (unOp !== undefined) {
+      for (const u of unSample) {
+        const got = bendToNat(Bend.App(Bend.Ref(k), Bend.Lit('Nat', u)));
+        const want = evalNatUn(unOp, u);
+        if (got !== want) refuse(`Base intrinsic ${k}(${u}) evaluated to ${got}, expected ${want}`);
+      }
+      continue;
+    }
     const rel = BASE_NAT_CMP.get(k);
     if (rel !== undefined) {
       for (const [u, v] of sample) {
         const got = bendToBool(Bend.App(Bend.App(Bend.Ref(k), Bend.Lit('Nat', u)), Bend.Lit('Nat', v)));
         const want = holds(rel, u, v);
         if (got !== want) refuse(`Base intrinsic ${k}(${u}, ${v}) evaluated to ${got}, expected ${want}`);
+      }
+    }
+  }
+}
+
+function verifyUsedBaseU32Intrinsics(): void {
+  if (USED_BASE_U32.size === 0) return;
+  const words = [0, 1, 31, 32, 33, 0x7fffffff, 0x80000000, 0xffffffff] as const;
+  const binPairs: readonly [number, number][] = [
+    [0, 0],
+    [0, 1],
+    [1, 0],
+    [1, 1],
+    [0, 0xffffffff],
+    [0xffffffff, 0],
+    [0xffffffff, 1],
+    [0x7fffffff, 1],
+    [0x7fffffff, 0x80000000],
+    [0x80000000, 0x80000000],
+    [0xffffffff, 0xffffffff],
+    [33, 31],
+    [31, 33],
+    [0x80000000, 32],
+  ];
+  const shifts = [0, 1, 31, 32, 33] as const;
+  const smallNats = [0, 1, 2, 7, 31, 32, 33, 255] as const;
+  for (const k of USED_BASE_U32) {
+    if (BOOK.tlds[k] === undefined) continue;
+    const binOp = BASE_U32_BIN.get(k);
+    if (binOp !== undefined) {
+      for (const [u, v] of binPairs) {
+        const got = bendToU32(Bend.App(Bend.App(Bend.Ref(k), Bend.Lit('U32', u)), Bend.Lit('U32', v)));
+        const want = evalU32Bin(binOp, u, v);
+        if (got !== want) refuse(`Base intrinsic ${k}(${u}, ${v}) evaluated to ${got}, expected ${want}`);
+      }
+      continue;
+    }
+    const unOp = BASE_U32_UN.get(k);
+    if (unOp !== undefined) {
+      for (const u of words) {
+        const got = bendToU32(Bend.App(Bend.Ref(k), Bend.Lit('U32', u)));
+        const want = evalU32Un(unOp, u);
+        if (got !== want) refuse(`Base intrinsic ${k}(${u}) evaluated to ${got}, expected ${want}`);
+      }
+      continue;
+    }
+    const shiftOp = BASE_U32_SHIFT.get(k);
+    if (shiftOp !== undefined) {
+      for (const u of [0, 1, 0x7fffffff, 0x80000000, 0xffffffff]) {
+        for (const n of shifts) {
+          const got = bendToU32(Bend.App(Bend.App(Bend.Ref(k), Bend.Lit('U32', u)), Bend.Lit('Nat', n)));
+          const want = evalU32Shift(shiftOp, u, n);
+          if (got !== want) refuse(`Base intrinsic ${k}(${u}, ${n}) evaluated to ${got}, expected ${want}`);
+        }
+      }
+      continue;
+    }
+    const rel = BASE_U32_CMP.get(k);
+    if (rel !== undefined) {
+      for (const [u, v] of binPairs) {
+        const got = bendToBool(Bend.App(Bend.App(Bend.Ref(k), Bend.Lit('U32', u)), Bend.Lit('U32', v)));
+        const want = holds(rel, u >>> 0, v >>> 0);
+        if (got !== want) refuse(`Base intrinsic ${k}(${u}, ${v}) evaluated to ${got}, expected ${want}`);
+      }
+      continue;
+    }
+    const toNatOp = BASE_U32_TO_NAT.get(k);
+    if (toNatOp !== undefined) {
+      const sampleWords = toNatOp === 'to_nat' ? smallNats : words;
+      for (const u of sampleWords) {
+        const got = bendToNat(Bend.App(Bend.Ref(k), Bend.Lit('U32', u)));
+        const want = evalU32ToNat(toNatOp, u);
+        if (got !== want) refuse(`Base intrinsic ${k}(${u}) evaluated to ${got}, expected ${want}`);
+      }
+      continue;
+    }
+    if (k === 'U32.from_nat') {
+      for (const n of smallNats) {
+        const got = bendToU32(Bend.App(Bend.Ref(k), Bend.Lit('Nat', n)));
+        const want = evalU32FromNat(n);
+        if (got !== want) refuse(`Base intrinsic ${k}(${n}) evaluated to ${got}, expected ${want}`);
       }
     }
   }
@@ -1008,7 +1559,10 @@ function lowerNatRelation(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   return {
     ...f,
     recursive: false,
-    body: { k: 'ret', e: { k: 'cmp', op, a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'var', n: b.name, ty: NAT } } },
+    body: {
+      k: 'ret',
+      e: { k: 'cmp', op, ty: 'nat', a: { k: 'var', n: a.name, ty: NAT }, b: { k: 'var', n: b.name, ty: NAT } },
+    },
   };
 }
 
@@ -1148,6 +1702,13 @@ function lowerNatOp(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
   if (f.params.length === 1 && f.params[0]?.ty.k === 'nat') {
     const a = f.params[0];
     const bn = bareName(f.name);
+    if (bn === 'double' && verifyUnCandidate(fns, f, 'double')) {
+      return {
+        ...f,
+        recursive: false,
+        body: { k: 'ret', e: { k: 'natun', op: 'double', a: { k: 'var', n: a.name, ty: NAT } } },
+      };
+    }
     if (bn === 'popcount' && verifyUnCandidate(fns, f, 'popcount')) {
       return {
         ...f,
@@ -1173,10 +1734,15 @@ function lowerNatOp(fns: ReadonlyMap<string, Fn>, f: Fn): Fn {
 function children(e: Expr): Expr[] {
   switch (e.k) {
     case 'natbin':
+    case 'u32bin':
+    case 'u32shift':
     case 'cmp':
     case 'append':
       return [e.a, e.b];
     case 'natun':
+    case 'u32un':
+    case 'u32tonat':
+    case 'u32fromnat':
       return [e.a];
     case 'cons':
       return [e.h, e.t];
@@ -1185,6 +1751,7 @@ function children(e: Expr): Expr[] {
       return e.args;
     case 'var':
     case 'nat':
+    case 'u32':
     case 'bool':
     case 'nil':
       return [];
@@ -1194,10 +1761,15 @@ function children(e: Expr): Expr[] {
 function withChildren(e: Expr, f: (x: Expr) => Expr): Expr {
   switch (e.k) {
     case 'natbin':
+    case 'u32bin':
+    case 'u32shift':
     case 'cmp':
     case 'append':
       return { ...e, a: f(e.a), b: f(e.b) };
     case 'natun':
+    case 'u32un':
+    case 'u32tonat':
+    case 'u32fromnat':
       return { ...e, a: f(e.a) };
     case 'cons':
       return { ...e, h: f(e.h), t: f(e.t) };
@@ -1206,6 +1778,7 @@ function withChildren(e: Expr, f: (x: Expr) => Expr): Expr {
       return { ...e, args: e.args.map(f) };
     case 'var':
     case 'nat':
+    case 'u32':
     case 'bool':
     case 'nil':
       return e;
@@ -1307,12 +1880,19 @@ function lower(order: readonly Fn[]): Fn[] {
 
 // ---- corpus: values enumerated from the law parameter types --------------------
 
-type Val = { ctor: string; ty: AdtTy; args: Val[] } | { nat: number } | { bool: boolean } | { list: Val[]; el: Ty };
+type Val =
+  | { ctor: string; ty: AdtTy; args: Val[] }
+  | { nat: number }
+  | { u32: number }
+  | { bool: boolean }
+  | { list: Val[]; el: Ty };
 
 function enumerate(t: Ty, depth: number): Val[] {
   switch (t.k) {
     case 'nat':
       return [0, 1, 2].map((n) => ({ nat: n }));
+    case 'u32':
+      return [0, 1, 0x7fffffff, 0x80000000, 0xffffffff].map((n) => ({ u32: n }));
     case 'bool':
       return [{ bool: false }, { bool: true }];
     case 'list': {
@@ -1389,6 +1969,7 @@ function computeRecursiveAdts(adts: readonly AdtTy[]): Set<string> {
 function tyHasRecAdt(t: Ty): boolean {
   switch (t.k) {
     case 'nat':
+    case 'u32':
     case 'bool':
       return false;
     case 'list':
@@ -1429,6 +2010,7 @@ function corpus(params: Param[], cap: number): Val[][] {
 // the same canonical text every target's show_* prints, for counterexample args
 function showVal(v: Val): string {
   if ('nat' in v) return String(v.nat);
+  if ('u32' in v) return String(v.u32 >>> 0);
   if ('bool' in v) return String(v.bool);
   if ('list' in v) return `[${v.list.map(showVal).join(',')}]`;
   return v.args.length === 0 ? v.ctor : `${v.ctor}(${v.args.map(showVal).join(',')})`;
@@ -1436,6 +2018,7 @@ function showVal(v: Val): string {
 
 function valExpr(v: Val): Expr {
   if ('nat' in v) return { k: 'nat', v: v.nat };
+  if ('u32' in v) return { k: 'u32', v: v.u32 >>> 0 };
   if ('bool' in v) return { k: 'bool', v: v.bool };
   if ('list' in v) {
     let e: Expr = { k: 'nil', el: v.el };
@@ -1467,6 +2050,8 @@ type Program = {
   props: number;
   propLen: number;
   natOps: Set<NatBinOp | NatUnOp>;
+  u32Ops: Set<U32Op>;
+  hasU32: boolean;
 };
 
 // Seeded generators, the same splitmix64 stream in every target, so the
@@ -1474,17 +2059,22 @@ type Program = {
 const MIX = { inc: '0x9E3779B97F4A7C15', m1: '0xBF58476D1CE4E5B9', m2: '0x94D049BB133111EB' };
 
 function genTys(p: Program): Ty[] {
-  return [NAT, BOOL, ...p.lists, ...p.adts];
+  return [NAT, ...(p.hasU32 ? [U32] : []), BOOL, ...p.lists, ...p.adts];
 }
 
 function seedOf(lawIndex: number): string {
   return String(1000003 * (lawIndex + 1));
 }
 
-function collectTypes(p: Pick<Program, 'fns' | 'laws' | 'cases'>): { adts: AdtTy[]; lists: Ty[] } {
+function collectTypes(p: Pick<Program, 'fns' | 'laws' | 'cases'>): { adts: AdtTy[]; lists: Ty[]; hasU32: boolean } {
   const adts = new Map<string, AdtTy>();
   const lists = new Map<string, Ty>();
+  let hasU32 = false;
   const see = (t: Ty): void => {
+    if (t.k === 'u32') {
+      hasU32 = true;
+      return;
+    }
     if (t.k === 'adt') {
       const k = tyName(t);
       const prev = adts.get(k);
@@ -1512,6 +2102,15 @@ function collectTypes(p: Pick<Program, 'fns' | 'laws' | 'cases'>): { adts: AdtTy
   };
   const seeExpr = (e: Expr): void => {
     if (e.k === 'var') see(e.ty);
+    else if (
+      e.k === 'u32' ||
+      e.k === 'u32bin' ||
+      e.k === 'u32un' ||
+      e.k === 'u32shift' ||
+      e.k === 'u32tonat' ||
+      e.k === 'u32fromnat'
+    )
+      hasU32 = true;
     else if (e.k === 'ctor') see(e.ty);
     else if (e.k === 'nil' || e.k === 'cons' || e.k === 'append') see({ k: 'list', el: e.el });
     for (const c of children(e)) seeExpr(c);
@@ -1554,7 +2153,46 @@ function collectTypes(p: Pick<Program, 'fns' | 'laws' | 'cases'>): { adts: AdtTy
     seeExpr(l.a);
     seeExpr(l.b);
   }
-  return { adts: [...adts.values()], lists: [...lists.values()] };
+  return { adts: [...adts.values()], lists: [...lists.values()], hasU32 };
+}
+
+function collectU32Ops(p: Pick<Program, 'fns' | 'laws'>): Set<U32Op> {
+  const ops = new Set<U32Op>();
+  const walkExpr = (e: Expr): void => {
+    if (e.k === 'u32bin') ops.add(e.op);
+    else if (e.k === 'u32un') ops.add(e.op);
+    else if (e.k === 'u32shift') ops.add(e.op);
+    else if (e.k === 'u32tonat') ops.add(e.op);
+    else if (e.k === 'u32fromnat') ops.add('from_nat');
+    for (const c of children(e)) walkExpr(c);
+  };
+  const walkStmt = (s: Stmt): void => {
+    switch (s.k) {
+      case 'ret':
+        walkExpr(s.e);
+        break;
+      case 'let':
+        walkExpr(s.e);
+        walkStmt(s.body);
+        break;
+      case 'unreachable':
+        break;
+      case 'match':
+        for (const a of s.arms) walkStmt(a.body);
+        if (s.dflt !== null) walkStmt(s.dflt);
+        break;
+    }
+  };
+  for (const f of p.fns) walkStmt(f.body);
+  for (const l of p.laws) {
+    for (const h of l.hyps) {
+      walkExpr(h.a);
+      walkExpr(h.b);
+    }
+    walkExpr(l.a);
+    walkExpr(l.b);
+  }
+  return ops;
 }
 
 function collectNatOps(p: Pick<Program, 'fns' | 'laws'>): Set<NatBinOp | NatUnOp> {
@@ -1601,6 +2239,8 @@ function rsTy(t: Ty): string {
   switch (t.k) {
     case 'nat':
       return 'u64';
+    case 'u32':
+      return 'u32';
     case 'bool':
       return 'bool';
     case 'list':
@@ -1619,15 +2259,27 @@ function rsNatBin(op: NatBinOp, a: string, b: string): string {
 function rsExpr(e: Expr): string {
   switch (e.k) {
     case 'var':
-      return e.ty.k === 'nat' || e.ty.k === 'bool' ? e.n : `${e.n}.clone()`;
+      return e.ty.k === 'nat' || e.ty.k === 'u32' || e.ty.k === 'bool' ? e.n : `${e.n}.clone()`;
     case 'nat':
       return `${e.v}u64`;
+    case 'u32':
+      return `${e.v}u32`;
     case 'bool':
       return String(e.v);
     case 'natbin':
       return rsNatBin(e.op, rsExpr(e.a), rsExpr(e.b));
     case 'natun':
       return `nat_${e.op}(${rsExpr(e.a)})`;
+    case 'u32bin':
+      return `u32_${e.op}(${rsExpr(e.a)}, ${rsExpr(e.b)})`;
+    case 'u32un':
+      return `u32_${e.op}(${rsExpr(e.a)})`;
+    case 'u32shift':
+      return `u32_${e.op}(${rsExpr(e.a)}, ${rsExpr(e.b)})`;
+    case 'u32tonat':
+      return `u32_${e.op}(${rsExpr(e.a)})`;
+    case 'u32fromnat':
+      return `u32_from_nat(${rsExpr(e.a)})`;
     case 'cmp':
       return `(${rsExpr(e.a)} ${e.op} ${rsExpr(e.b)})`;
     case 'append':
@@ -1677,6 +2329,7 @@ function rsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
       }
       if (t.k === 'bool')
         return `${ind}if ${s.scrut} {\n${body(arm('True'), `${ind}  `)}${ind}} else {\n${body(arm('False'), `${ind}  `)}${ind}}\n`;
+      if (t.k === 'u32') return refuse('Rust target does not support pattern matching directly on U32');
       if (t.k === 'list') {
         const c = arm('Con');
         const [hb, tb] = c?.binds ?? [];
@@ -1714,6 +2367,7 @@ function rsShow(t: Ty, x: string): string {
 
 function rsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
   let o = 'fn nat_add(a: u64, b: u64) -> u64 { let s = a + b; assert!(s < (1u64 << 48), "Nat past 2^48"); s }\n';
+  if (ops.has('double')) o += 'fn nat_double(a: u64) -> u64 { nat_add(a, a) }\n';
   if (ops.has('sub')) o += 'fn nat_sub(a: u64, b: u64) -> u64 { a.saturating_sub(b) }\n';
   if (ops.has('mul'))
     o +=
@@ -1734,6 +2388,31 @@ function rsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
   return o;
 }
 
+function rsU32Helpers(ops: ReadonlySet<U32Op>): string {
+  let o = '';
+  if (ops.has('add')) o += 'fn u32_add(a: u32, b: u32) -> u32 { a.wrapping_add(b) }\n';
+  if (ops.has('sub')) o += 'fn u32_sub(a: u32, b: u32) -> u32 { a.wrapping_sub(b) }\n';
+  if (ops.has('mul')) o += 'fn u32_mul(a: u32, b: u32) -> u32 { a.wrapping_mul(b) }\n';
+  if (ops.has('div')) o += 'fn u32_div(a: u32, b: u32) -> u32 { if b == 0 { 0 } else { a / b } }\n';
+  if (ops.has('mod')) o += 'fn u32_mod(a: u32, b: u32) -> u32 { if b == 0 { a } else { a % b } }\n';
+  if (ops.has('bit_and')) o += 'fn u32_bit_and(a: u32, b: u32) -> u32 { a & b }\n';
+  if (ops.has('bit_or')) o += 'fn u32_bit_or(a: u32, b: u32) -> u32 { a | b }\n';
+  if (ops.has('bit_xor')) o += 'fn u32_bit_xor(a: u32, b: u32) -> u32 { a ^ b }\n';
+  if (ops.has('min')) o += 'fn u32_min(a: u32, b: u32) -> u32 { if a < b { a } else { b } }\n';
+  if (ops.has('max')) o += 'fn u32_max(a: u32, b: u32) -> u32 { if a < b { b } else { a } }\n';
+  if (ops.has('inc')) o += 'fn u32_inc(a: u32) -> u32 { a.wrapping_add(1) }\n';
+  if (ops.has('not')) o += 'fn u32_not(a: u32) -> u32 { !a }\n';
+  if (ops.has('shl1')) o += 'fn u32_shl1(a: u32) -> u32 { a << 1 }\n';
+  if (ops.has('shr1')) o += 'fn u32_shr1(a: u32) -> u32 { a >> 1 }\n';
+  if (ops.has('shl')) o += 'fn u32_shl(a: u32, n: u64) -> u32 { if n >= 32 { 0 } else { a << (n as u32) } }\n';
+  if (ops.has('shr')) o += 'fn u32_shr(a: u32, n: u64) -> u32 { if n >= 32 { 0 } else { a >> (n as u32) } }\n';
+  if (ops.has('to_nat')) o += 'fn u32_to_nat(a: u32) -> u64 { a as u64 }\n';
+  if (ops.has('from_nat')) o += 'fn u32_from_nat(n: u64) -> u32 { n as u32 }\n';
+  if (ops.has('popcount')) o += 'fn u32_popcount(a: u32) -> u64 { a.count_ones() as u64 }\n';
+  if (ops.has('ctz')) o += 'fn u32_ctz(a: u32) -> u64 { a.trailing_zeros() as u64 }\n';
+  return o;
+}
+
 function emitRust(p: Program, module: string | null = null): string {
   let o =
     module !== null
@@ -1741,6 +2420,7 @@ function emitRust(p: Program, module: string | null = null): string {
       : '// GENERATED by bend-emit from a checked Bend book. Do not edit.\n#![allow(non_snake_case, non_camel_case_types, unused_variables, unused_mut, unused_parens, unused_comparisons, unreachable_code, dead_code)]\nuse std::rc::Rc;\n\n';
   o += '#[derive(Clone, PartialEq)]\npub enum List<T> { Nil, Con(T, Rc<List<T>>) }\n\n';
   o += rsNatHelpers(p.natOps);
+  o += rsU32Helpers(p.u32Ops);
   o +=
     'fn list_append<T: Clone>(a: &Rc<List<T>>, b: Rc<List<T>>) -> Rc<List<T>> {\n  let mut xs = Vec::new(); let mut c = a.clone();\n  while let List::Con(h, t) = &*c { xs.push(h.clone()); let n = t.clone(); c = n; }\n  let mut r = b; for h in xs.into_iter().rev() { r = Rc::new(List::Con(h, r)); } r\n}\n\n';
   for (const a of p.adts) {
@@ -1766,6 +2446,10 @@ function emitRust(p: Program, module: string | null = null): string {
   o +=
     'pub fn write_Nat(x: &u64, out: &mut String) { out.push_str(&x.to_string()); }\npub fn write_Bool(x: &bool, out: &mut String) { out.push_str(if *x { "true" } else { "false" }); }\n';
   o += 'pub fn show_Nat(x: &u64) -> String { x.to_string() }\npub fn show_Bool(x: &bool) -> String { x.to_string() }\n';
+  if (p.hasU32) {
+    o +=
+      'pub fn write_U32(x: &u32, out: &mut String) { out.push_str(&x.to_string()); }\npub fn show_U32(x: &u32) -> String { x.to_string() }\n';
+  }
   for (const l of p.lists) {
     if (l.k !== 'list') continue;
     o += `pub fn write_${tyName(l)}(x: &Rc<List<${rsTy(l.el)}>>, out: &mut String) {\n  out.push('['); let mut c = x.clone(); let mut first = true;\n  while let List::Con(h, t) = &*c { if !first { out.push(','); } first = false; write_${tyName(l.el)}(h, out); let n = t.clone(); c = n; }\n  out.push(']');\n}\n`;
@@ -1808,6 +2492,7 @@ function emitRust(p: Program, module: string | null = null): string {
   for (const t of genTys(p)) {
     const n = tyName(t);
     if (t.k === 'nat') o += 'fn gen_Nat(r: &mut Rng, _m: u64) -> u64 { r.next() % 3 }\n';
+    else if (t.k === 'u32') o += 'fn gen_U32(r: &mut Rng, _m: u64) -> u32 { (r.next() & 0xffff_ffff) as u32 }\n';
     else if (t.k === 'bool') o += 'fn gen_Bool(r: &mut Rng, _m: u64) -> bool { r.next() % 2 == 0 }\n';
     else if (t.k === 'list')
       o += `fn gen_${n}(r: &mut Rng, m: u64) -> ${rsTy(t)} { let k = r.next() % (m + 1); let mut xs = Vec::new(); for _ in 0..k { xs.push(gen_${tyName(t.el)}(r, 3)); } let mut l: ${rsTy(t)} = Rc::new(List::Nil); for x in xs.into_iter().rev() { l = Rc::new(List::Con(x, l)); } l }\n`;
@@ -1836,6 +2521,7 @@ function emitRustCorpus(p: Program): string {
   for (const t of genTys(p)) {
     const n = tyName(t);
     if (t.k === 'nat') o += 'pub fn gen_Nat(r: &mut Rng, _m: u64) -> u64 { r.next() % 3 }\n';
+    else if (t.k === 'u32') o += 'pub fn gen_U32(r: &mut Rng, _m: u64) -> u32 { (r.next() & 0xffff_ffff) as u32 }\n';
     else if (t.k === 'bool') o += 'pub fn gen_Bool(r: &mut Rng, _m: u64) -> bool { r.next() % 2 == 0 }\n';
     else if (t.k === 'list')
       o += `pub fn gen_${n}(r: &mut Rng, m: u64) -> ${rsTy(t)} { let k = r.next() % (m + 1); let mut xs = Vec::new(); for _ in 0..k { xs.push(gen_${tyName(t.el)}(r, 3)); } let mut l: ${rsTy(t)} = Rc::new(List::Nil); for x in xs.into_iter().rev() { l = Rc::new(List::Con(x, l)); } l }\n`;
@@ -1889,6 +2575,8 @@ function gsTy(t: Ty): string {
   switch (t.k) {
     case 'nat':
       return 'i64';
+    case 'u32':
+      return refuse('Goose target does not support U32 (use --ts-module, --rust-module, --go-module, or --c-module)');
     case 'bool':
       return 'bool';
     case 'list':
@@ -1904,6 +2592,13 @@ function gsExpr(e: Expr): string {
       return e.n;
     case 'nat':
       return String(e.v);
+    case 'u32':
+    case 'u32bin':
+    case 'u32un':
+    case 'u32shift':
+    case 'u32tonat':
+    case 'u32fromnat':
+      return refuse('Goose target does not support U32 (use --ts-module, --rust-module, --go-module, or --c-module)');
     case 'bool':
       return String(e.v);
     case 'natbin':
@@ -1911,6 +2606,9 @@ function gsExpr(e: Expr): string {
     case 'natun':
       return `nat_${e.op}(${gsExpr(e.a)})`;
     case 'cmp':
+      if (e.ty === 'u32') {
+        return refuse('Goose target does not support U32 (use --ts-module, --rust-module, --go-module, or --c-module)');
+      }
       return `(${gsExpr(e.a)} ${e.op} ${gsExpr(e.b)})`;
     case 'append':
       return `append_${tyName({ k: 'list', el: e.el })}(${gsExpr(e.a)}, ${gsExpr(e.b)})`;
@@ -1954,6 +2652,8 @@ function gsStmt(s: Stmt, ind: string): string {
       }
       if (t.k === 'bool')
         return `${ind}if ${s.scrut} {\n${body(arm('True'), `${ind}  `)}${ind}} else {\n${body(arm('False'), `${ind}  `)}${ind}}\n`;
+      if (t.k === 'u32')
+        return refuse('Goose target does not support U32 (use --ts-module, --rust-module, --go-module, or --c-module)');
       if (t.k === 'list') {
         const c = arm('Con');
         const [hb, tb] = c?.binds ?? [];
@@ -1976,6 +2676,7 @@ function gsStmt(s: Stmt, ind: string): string {
 
 function gsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
   let o = 'fn nat_add(a: i64, b: i64) -> i64 { let s = a + b; assert(s < (1 << 48)); return s; }\n';
+  if (ops.has('double')) o += 'fn nat_double(a: i64) -> i64 { return nat_add(a, a); }\n';
   if (ops.has('sub')) o += 'fn nat_sub(a: i64, b: i64) -> i64 { if a > b { return a - b; } return 0; }\n';
   if (ops.has('mul'))
     o +=
@@ -2002,6 +2703,9 @@ function gsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
 }
 
 function emitGoose(p: Program): string {
+  if (p.hasU32 || p.u32Ops.size > 0) {
+    refuse('Goose target does not support U32 (use --ts-module, --rust-module, --go-module, or --c-module)');
+  }
   let o = '// GENERATED by bend-emit from a checked Bend book. Do not edit.\n\n';
   o += gsNatHelpers(p.natOps);
   for (const a of p.adts) {
@@ -2095,6 +2799,8 @@ function tsTy(t: Ty): string {
   switch (t.k) {
     case 'nat':
       return 'number';
+    case 'u32':
+      return 'number';
     case 'bool':
       return 'boolean';
     case 'list':
@@ -2116,14 +2822,28 @@ function tsExpr(e: Expr): string {
       return e.n;
     case 'nat':
       return String(e.v);
+    case 'u32':
+      return String(e.v >>> 0);
     case 'bool':
       return String(e.v);
     case 'natbin':
       return `nat_${e.op}(${tsExpr(e.a)}, ${tsExpr(e.b)})`;
     case 'natun':
       return `nat_${e.op}(${tsExpr(e.a)})`;
+    case 'u32bin':
+      return `u32_${e.op}(${tsExpr(e.a)}, ${tsExpr(e.b)})`;
+    case 'u32un':
+      return `u32_${e.op}(${tsExpr(e.a)})`;
+    case 'u32shift':
+      return `u32_${e.op}(${tsExpr(e.a)}, ${tsExpr(e.b)})`;
+    case 'u32tonat':
+      return `u32_${e.op}(${tsExpr(e.a)})`;
+    case 'u32fromnat':
+      return `u32_from_nat(${tsExpr(e.a)})`;
     case 'cmp':
-      return `(${tsExpr(e.a)} ${tsRel(e.op)} ${tsExpr(e.b)})`;
+      return e.ty === 'u32'
+        ? `(((${tsExpr(e.a)}) >>> 0) ${tsRel(e.op)} ((${tsExpr(e.b)}) >>> 0))`
+        : `(${tsExpr(e.a)} ${tsRel(e.op)} ${tsExpr(e.b)})`;
     case 'append':
       return `list_append(${tsExpr(e.a)}, ${tsExpr(e.b)})`;
     case 'nil':
@@ -2174,6 +2894,7 @@ function tsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
       }
       if (t.k === 'bool')
         return `${ind}if (${s.scrut}) {\n${body(arm('True'), `${ind}  `)}${ind}} else {\n${body(arm('False'), `${ind}  `)}${ind}}\n`;
+      if (t.k === 'u32') return refuse('TypeScript target does not support pattern matching directly on U32');
       const ctors =
         t.k === 'list'
           ? [
@@ -2200,6 +2921,7 @@ function tsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
 
 function tsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, ex: string): string {
   let o = `${ex}function nat_add(a: number, b: number): number { const s = a + b; if (!(s < 2 ** 48)) throw new Error("Nat past 2^48"); return s; }\n`;
+  if (ops.has('double')) o += `${ex}function nat_double(a: number): number { return nat_add(a, a); }\n`;
   if (ops.has('sub')) o += `${ex}function nat_sub(a: number, b: number): number { return a > b ? a - b : 0; }\n`;
   if (ops.has('mul'))
     o += `${ex}function nat_mul(a: number, b: number): number { const p = a * b; if (!(p < 2 ** 48)) throw new Error("Nat past 2^48"); return p; }\n`;
@@ -2225,12 +2947,53 @@ function tsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>, ex: string): string 
   return o;
 }
 
+function tsU32Helpers(ops: ReadonlySet<U32Op>, ex: string): string {
+  let o = '';
+  if (ops.has('add'))
+    o += `${ex}function u32_add(a: number, b: number): number { return ((a >>> 0) + (b >>> 0)) >>> 0; }\n`;
+  if (ops.has('sub'))
+    o += `${ex}function u32_sub(a: number, b: number): number { return ((a >>> 0) - (b >>> 0)) >>> 0; }\n`;
+  if (ops.has('mul'))
+    o += `${ex}function u32_mul(a: number, b: number): number { return Math.imul(a >>> 0, b >>> 0) >>> 0; }\n`;
+  if (ops.has('div'))
+    o += `${ex}function u32_div(a: number, b: number): number { const y = b >>> 0; return y === 0 ? 0 : Math.floor((a >>> 0) / y) >>> 0; }\n`;
+  if (ops.has('mod'))
+    o += `${ex}function u32_mod(a: number, b: number): number { const x = a >>> 0; const y = b >>> 0; return y === 0 ? x : (x % y) >>> 0; }\n`;
+  if (ops.has('bit_and'))
+    o += `${ex}function u32_bit_and(a: number, b: number): number { return ((a >>> 0) & (b >>> 0)) >>> 0; }\n`;
+  if (ops.has('bit_or'))
+    o += `${ex}function u32_bit_or(a: number, b: number): number { return ((a >>> 0) | (b >>> 0)) >>> 0; }\n`;
+  if (ops.has('bit_xor'))
+    o += `${ex}function u32_bit_xor(a: number, b: number): number { return ((a >>> 0) ^ (b >>> 0)) >>> 0; }\n`;
+  if (ops.has('min'))
+    o += `${ex}function u32_min(a: number, b: number): number { const x = a >>> 0; const y = b >>> 0; return x < y ? x : y; }\n`;
+  if (ops.has('max'))
+    o += `${ex}function u32_max(a: number, b: number): number { const x = a >>> 0; const y = b >>> 0; return x < y ? y : x; }\n`;
+  if (ops.has('inc')) o += `${ex}function u32_inc(a: number): number { return ((a >>> 0) + 1) >>> 0; }\n`;
+  if (ops.has('not')) o += `${ex}function u32_not(a: number): number { return (~(a >>> 0)) >>> 0; }\n`;
+  if (ops.has('shl1')) o += `${ex}function u32_shl1(a: number): number { return ((a >>> 0) << 1) >>> 0; }\n`;
+  if (ops.has('shr1')) o += `${ex}function u32_shr1(a: number): number { return (a >>> 0) >>> 1; }\n`;
+  if (ops.has('shl'))
+    o += `${ex}function u32_shl(a: number, n: number): number { return n >= 32 ? 0 : ((a >>> 0) << n) >>> 0; }\n`;
+  if (ops.has('shr'))
+    o += `${ex}function u32_shr(a: number, n: number): number { return n >= 32 ? 0 : (a >>> 0) >>> n; }\n`;
+  if (ops.has('to_nat')) o += `${ex}function u32_to_nat(a: number): number { return a >>> 0; }\n`;
+  if (ops.has('from_nat')) o += `${ex}function u32_from_nat(n: number): number { return n >>> 0; }\n`;
+  if (ops.has('popcount'))
+    o += `${ex}function u32_popcount(a: number): number { let x = a >>> 0; let c = 0; while (x !== 0) { x = (x & (x - 1)) >>> 0; c++; } return c; }\n`;
+  if (ops.has('ctz'))
+    o += `${ex}function u32_ctz(a: number): number { let x = a >>> 0; if (x === 0) return 32; let c = 0; while ((x & 1) === 0) { x >>>= 1; c++; } return c; }\n`;
+  return o;
+}
+
 // The seeded generators, the same splitmix64 stream in every target.
 function tsGens(p: Program, ex: string): string {
   let o = `\nconst M64 = (1n << 64n) - 1n;\n${ex}class Rng { s: bigint; constructor(seed: bigint) { this.s = seed; } next(): bigint { this.s = (this.s + ${MIX.inc}n) & M64; let z = this.s; z = ((z ^ (z >> 30n)) * ${MIX.m1}n) & M64; z = ((z ^ (z >> 27n)) * ${MIX.m2}n) & M64; return z ^ (z >> 31n); } }\n`;
   for (const t of genTys(p)) {
     const n = tyName(t);
     if (t.k === 'nat') o += `${ex}function gen_Nat(r: Rng, _m: number): number { return Number(r.next() % 3n); }\n`;
+    else if (t.k === 'u32')
+      o += `${ex}function gen_U32(r: Rng, _m: number): number { return Number(r.next() & 0xffffffffn); }\n`;
     else if (t.k === 'bool')
       o += `${ex}function gen_Bool(r: Rng, _m: number): boolean { return r.next() % 2n === 0n; }\n`;
     else if (t.k === 'list')
@@ -2289,8 +3052,12 @@ function emitTs(p: Program, module: string | null = null): string {
   let o = `// GENERATED by bend-emit from a checked Bend book. Do not edit.\n${module ?? ''}`;
   o += `export type List<T> = { readonly $: "Nil" } | { readonly $: "Con"; readonly head: T; readonly tail: List<T> };\n${ex}const NIL: { readonly $: "Nil" } = { $: "Nil" };\n`;
   o += tsNatHelpers(p.natOps, ex);
+  o += tsU32Helpers(p.u32Ops, ex);
   o += `${ex}function list_append<T>(a: List<T>, b: List<T>): List<T> { const xs: T[] = []; for (let c = a; c.$ === "Con"; c = c.tail) xs.push(c.head); let r = b; for (let i = xs.length - 1; i >= 0; i--) { const h = xs[i]; if (h === undefined) throw new Error("index"); r = { $: "Con", head: h, tail: r }; } return r; }\n`;
   o += `${ex}function show_Nat(x: number): string { return String(x); }\n${ex}function show_Bool(x: boolean): string { return String(x); }\n`;
+  if (p.hasU32) {
+    o += `${ex}function show_U32(x: number): string { return String(x >>> 0); }\n`;
+  }
   for (const a of p.adts) {
     const an = tyName(a);
     const ctors = adtCtors(a);
@@ -2357,6 +3124,8 @@ function goTy(t: Ty): string {
   switch (t.k) {
     case 'nat':
       return 'uint64';
+    case 'u32':
+      return 'uint32';
     case 'bool':
       return 'bool';
     case 'list':
@@ -2370,6 +3139,8 @@ function goHelper(op: string, t: Ty): string {
   switch (t.k) {
     case 'nat':
       return `${op}Nat`;
+    case 'u32':
+      return `${op}U32`;
     case 'bool':
       return `${op}Bool`;
     case 'list':
@@ -2406,6 +3177,8 @@ function goNatBinFn(op: NatBinOp): string {
 
 function goNatUnFn(op: NatUnOp): string {
   switch (op) {
+    case 'double':
+      return 'natDouble';
     case 'popcount':
       return 'natPopcount';
     case 'ctz_z0':
@@ -2415,18 +3188,75 @@ function goNatUnFn(op: NatUnOp): string {
   }
 }
 
+function goU32OpFn(op: U32Op): string {
+  switch (op) {
+    case 'add':
+      return 'u32Add';
+    case 'sub':
+      return 'u32Sub';
+    case 'mul':
+      return 'u32Mul';
+    case 'div':
+      return 'u32Div';
+    case 'mod':
+      return 'u32Mod';
+    case 'bit_and':
+      return 'u32BitAnd';
+    case 'bit_or':
+      return 'u32BitOr';
+    case 'bit_xor':
+      return 'u32BitXor';
+    case 'min':
+      return 'u32Min';
+    case 'max':
+      return 'u32Max';
+    case 'inc':
+      return 'u32Inc';
+    case 'not':
+      return 'u32Not';
+    case 'shl1':
+      return 'u32Shl1';
+    case 'shr1':
+      return 'u32Shr1';
+    case 'shl':
+      return 'u32Shl';
+    case 'shr':
+      return 'u32Shr';
+    case 'to_nat':
+      return 'u32ToNat';
+    case 'from_nat':
+      return 'u32FromNat';
+    case 'popcount':
+      return 'u32Popcount';
+    case 'ctz':
+      return 'u32Ctz';
+  }
+}
+
 function goExpr(e: Expr): string {
   switch (e.k) {
     case 'var':
       return e.n;
     case 'nat':
       return `uint64(${e.v})`;
+    case 'u32':
+      return `uint32(${e.v >>> 0})`;
     case 'bool':
       return String(e.v);
     case 'natbin':
       return `${goNatBinFn(e.op)}(${goExpr(e.a)}, ${goExpr(e.b)})`;
     case 'natun':
       return `${goNatUnFn(e.op)}(${goExpr(e.a)})`;
+    case 'u32bin':
+      return `${goU32OpFn(e.op)}(${goExpr(e.a)}, ${goExpr(e.b)})`;
+    case 'u32un':
+      return `${goU32OpFn(e.op)}(${goExpr(e.a)})`;
+    case 'u32shift':
+      return `${goU32OpFn(e.op)}(${goExpr(e.a)}, ${goExpr(e.b)})`;
+    case 'u32tonat':
+      return `${goU32OpFn(e.op)}(${goExpr(e.a)})`;
+    case 'u32fromnat':
+      return `u32FromNat(${goExpr(e.a)})`;
     case 'cmp':
       return `(${goExpr(e.a)} ${e.op} ${goExpr(e.b)})`;
     case 'nil':
@@ -2479,6 +3309,7 @@ function goStmt(s: Stmt, used: ReadonlySet<string>, ind: string, tco: TcoCtx | n
     case 'let':
       return `${ind}${s.n} := ${goExpr(s.e)}\n${goStmt(s.body, used, ind, tco)}`;
     case 'match': {
+      if (s.ty.k === 'u32') return refuse('Go target does not support pattern matching directly on U32');
       const x = s.scrut;
       const bindVariant = s.arms.some((a) => a.binds.some((b) => used.has(b.n)));
       const on =
@@ -2512,6 +3343,7 @@ function goNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
   return a + b
 }
 `;
+  if (ops.has('double')) out += 'func natDouble(a uint64) uint64 { return natAdd(a, a) }\n';
   if (ops.has('sub')) out += 'func natSub(a, b uint64) uint64 { if a > b { return a - b }; return 0 }\n';
   if (ops.has('mul'))
     out +=
@@ -2533,6 +3365,31 @@ function goNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
   return out;
 }
 
+function goU32Helpers(ops: ReadonlySet<U32Op>): string {
+  let out = '';
+  if (ops.has('add')) out += 'func u32Add(a, b uint32) uint32 { return a + b }\n';
+  if (ops.has('sub')) out += 'func u32Sub(a, b uint32) uint32 { return a - b }\n';
+  if (ops.has('mul')) out += 'func u32Mul(a, b uint32) uint32 { return a * b }\n';
+  if (ops.has('div')) out += 'func u32Div(a, b uint32) uint32 { if b == 0 { return 0 }; return a / b }\n';
+  if (ops.has('mod')) out += 'func u32Mod(a, b uint32) uint32 { if b == 0 { return a }; return a % b }\n';
+  if (ops.has('bit_and')) out += 'func u32BitAnd(a, b uint32) uint32 { return a & b }\n';
+  if (ops.has('bit_or')) out += 'func u32BitOr(a, b uint32) uint32 { return a | b }\n';
+  if (ops.has('bit_xor')) out += 'func u32BitXor(a, b uint32) uint32 { return a ^ b }\n';
+  if (ops.has('min')) out += 'func u32Min(a, b uint32) uint32 { if a < b { return a }; return b }\n';
+  if (ops.has('max')) out += 'func u32Max(a, b uint32) uint32 { if a < b { return b }; return a }\n';
+  if (ops.has('inc')) out += 'func u32Inc(a uint32) uint32 { return a + 1 }\n';
+  if (ops.has('not')) out += 'func u32Not(a uint32) uint32 { return ^a }\n';
+  if (ops.has('shl1')) out += 'func u32Shl1(a uint32) uint32 { return a << 1 }\n';
+  if (ops.has('shr1')) out += 'func u32Shr1(a uint32) uint32 { return a >> 1 }\n';
+  if (ops.has('shl')) out += 'func u32Shl(a uint32, n uint64) uint32 { if n >= 32 { return 0 }; return a << n }\n';
+  if (ops.has('shr')) out += 'func u32Shr(a uint32, n uint64) uint32 { if n >= 32 { return 0 }; return a >> n }\n';
+  if (ops.has('to_nat')) out += 'func u32ToNat(a uint32) uint64 { return uint64(a) }\n';
+  if (ops.has('from_nat')) out += 'func u32FromNat(n uint64) uint32 { return uint32(n) }\n';
+  if (ops.has('popcount')) out += 'func u32Popcount(a uint32) uint64 { return uint64(bits.OnesCount32(a)) }\n';
+  if (ops.has('ctz')) out += 'func u32Ctz(a uint32) uint64 { return uint64(bits.TrailingZeros32(a)) }\n';
+  return out;
+}
+
 function goData(p: Program): string {
   let out = `type List[T any] struct { Head T; Tail *List[T] }
 
@@ -2544,7 +3401,7 @@ func listAppend[T any](a, b *List[T]) *List[T] {
   return head
 }
 
-${goNatHelpers(p.natOps)}`;
+${goNatHelpers(p.natOps)}${goU32Helpers(p.u32Ops)}`;
   for (const adt of p.adts) {
     const an = tyName(adt);
     const marker = goName('is', an);
@@ -2569,7 +3426,7 @@ ${goNatHelpers(p.natOps)}`;
 
 function goValues(p: Program): string {
   let out = `
-func writeNat(s *strings.Builder, x uint64) { s.WriteString(strconv.FormatUint(x, 10)) }
+func writeNat(s *strings.Builder, x uint64) { s.WriteString(strconv.FormatUint(x, 10)) }${p.hasU32 ? '\nfunc writeU32(s *strings.Builder, x uint32) { s.WriteString(strconv.FormatUint(uint64(x), 10)) }' : ''}
 func writeBool(s *strings.Builder, x bool) { s.WriteString(strconv.FormatBool(x)) }
 func display[T any](x T, write func(*strings.Builder, T)) string {
   var s strings.Builder
@@ -2585,7 +3442,7 @@ func (r *rng) next() uint64 {
   z = (z ^ (z >> 27)) * ${MIX.m2}
   return z ^ (z >> 31)
 }
-func genNat(r *rng, _ uint64) uint64 { return r.next() % 3 }
+func genNat(r *rng, _ uint64) uint64 { return r.next() % 3 }${p.hasU32 ? '\nfunc genU32(r *rng, _ uint64) uint32 { return uint32(r.next()) }' : ''}
 func genBool(r *rng, _ uint64) bool { return r.next() % 2 == 0 }
 `;
   for (const t of genTys(p)) {
@@ -2638,6 +3495,8 @@ function goShow(t: Ty, x: string): string {
   switch (t.k) {
     case 'nat':
       return `strconv.FormatUint(${x}, 10)`;
+    case 'u32':
+      return `strconv.FormatUint(uint64(${x}), 10)`;
     case 'bool':
       return `strconv.FormatBool(${x})`;
     default:
@@ -2651,12 +3510,12 @@ function goLaw(p: Program, law: Law, index: number, includeDefinedness: boolean)
   const name = goName('Law', law.name);
   let out = `\nfunc ${name}(${params.join(', ')}) (bool, string) {\n`;
   for (const h of law.hyps) {
-    const atom = h.ty.k === 'nat' || h.ty.k === 'bool';
+    const atom = h.ty.k === 'nat' || h.ty.k === 'u32' || h.ty.k === 'bool';
     const a = goExpr(h.a);
     const b = goExpr(h.b);
     out += `  if ${atom ? a : goShow(h.ty, a)} != ${atom ? b : goShow(h.ty, b)} { return true, "vacuous" }\n`;
   }
-  const atom = law.ty.k === 'nat' || law.ty.k === 'bool';
+  const atom = law.ty.k === 'nat' || law.ty.k === 'u32' || law.ty.k === 'bool';
   if (atom) out += `  a := ${goExpr(law.a)}\n  return a == ${goExpr(law.b)}, ${goShow(law.ty, 'a')}\n}\n`;
   else out += `  lhs := ${goShow(law.ty, goExpr(law.a))}\n  return lhs == ${goShow(law.ty, goExpr(law.b))}, lhs\n}\n`;
   const visit = ['kind string', 'index int', 'ok bool', 'lhs string', ...params].join(', ');
@@ -2676,7 +3535,12 @@ function goLaw(p: Program, law: Law, index: number, includeDefinedness: boolean)
 }
 
 function emitGo(p: Program, module: string | null = null): string {
-  const needBits = p.natOps.has('popcount') || p.natOps.has('ctz_z0') || p.natOps.has('ctz_z64');
+  const needBits =
+    p.natOps.has('popcount') ||
+    p.natOps.has('ctz_z0') ||
+    p.natOps.has('ctz_z64') ||
+    p.u32Ops.has('popcount') ||
+    p.u32Ops.has('ctz');
   let out = `// Code generated by bend-emit from a checked Bend book. DO NOT EDIT.\n${module ?? ''}package ${module === null ? 'main' : 'bendmodel'}\n`;
   const imports: string[] = [];
   if (needBits) imports.push('"math/bits"');
@@ -2722,17 +3586,60 @@ type Target =
       readonly modelName: string;
       readonly flags: readonly string[];
       readonly prefix?: string;
+      readonly targetTriple?: string;
+      readonly thinLto?: boolean;
+      readonly optLevel?: '0' | '1' | '2' | '3' | 's' | 'z';
     };
+
+export type ClaimMode = 'claimed' | 'code-only';
+
+export interface TargetManifestBinding {
+  readonly kind: Target['kind'];
+  readonly prefix?: string;
+  readonly targetTriple?: string;
+  readonly thinLto?: boolean;
+  readonly optLevel?: string;
+  readonly cap: number;
+  readonly listLength: number;
+  readonly adtDepth: number;
+  readonly properties: number;
+  readonly propertyLength: number;
+}
+
+export interface RootManifestEntry {
+  readonly name: string;
+  readonly closureDigest: string;
+  readonly coveredByLaws: readonly string[];
+}
+
+export interface ArtifactManifestEntry {
+  readonly kind:
+    | 'c-source'
+    | 'c-header'
+    | 'bitcode'
+    | 'rust-module'
+    | 'ts-module'
+    | 'go-module'
+    | 'rust'
+    | 'goose'
+    | 'go'
+    | 'typescript'
+    | 'runner';
+  readonly file?: string;
+  readonly digest: string;
+}
 
 export interface LawManifestEntry {
   readonly name: string;
   readonly proven: boolean;
   readonly digest: string;
+  readonly closureDigest: string;
   readonly params: readonly { readonly name: string; readonly type: string }[];
   readonly hypsCount: number;
   readonly corpusCount: number;
   readonly propsCount: number;
   readonly reachedFns: readonly string[];
+  readonly coveredRoots: readonly string[];
 }
 
 export interface MachineSpec {
@@ -2757,8 +3664,13 @@ export interface EmitManifest {
   readonly modelName: string;
   readonly bendRevision: string;
   readonly hashAlgorithm: 'blake3';
+  readonly claimMode: ClaimMode;
+  readonly closureDigest: string;
+  readonly target: TargetManifestBinding;
+  readonly roots: readonly RootManifestEntry[];
   readonly laws: readonly LawManifestEntry[];
   readonly machines: readonly MachineManifestEntry[];
+  readonly artifacts: readonly ArtifactManifestEntry[];
 }
 
 export interface EmitOptions {
@@ -2766,6 +3678,7 @@ export interface EmitOptions {
   readonly modelName?: string;
   readonly functions?: readonly string[];
   readonly laws?: readonly string[];
+  readonly claimMode?: ClaimMode;
   readonly machines?: readonly MachineSpec[];
   readonly cap?: number;
   readonly listLength?: number;
@@ -2882,12 +3795,19 @@ function emitBook({
   modelName,
   functions = [],
   laws: names = [],
+  claimMode,
   machines: machineSpecs = [],
   cap = 400,
   properties = 200,
   propertyLength = 12,
   noCorpus = [],
 }: EmitOptions): Emission {
+  if (claimMode === 'code-only' && names.length > 0) {
+    refuse('--code-only cannot be combined with --laws');
+  }
+  if (claimMode === 'claimed' && names.length === 0) {
+    refuse('--require-laws requires at least one proven law (--laws)');
+  }
   if (machineSpecs.length > 0 && target.kind !== 'ts-module') {
     refuse(`machines are only supported for ts-module, not ${target.kind}`);
   }
@@ -2915,6 +3835,7 @@ function emitBook({
     for (const u of USED) if (!fns.has(u)) todo.push(u);
   }
   verifyUsedBaseNatIntrinsics();
+  verifyUsedBaseU32Intrinsics();
   // callee before caller, so Goose and readers see definitions in order
   const order: Fn[] = [];
   const seen = new Set<string>();
@@ -2995,42 +3916,150 @@ function emitBook({
     props: properties,
     propLen: propertyLength,
     natOps: collectNatOps(base),
+    u32Ops: collectU32Ops(base),
   };
-  const resolvedModelName = modelName ?? (target.kind === 'all' ? `${target.stem}.bend` : target.modelName);
-  const manifest: EmitManifest = {
-    modelName: resolvedModelName,
-    bendRevision: BEND_REVISION,
-    hashAlgorithm: 'blake3',
-    laws: laws.map((l) => ({
+
+  // Compute canonical implementation closure digests once across all selected roots, laws, and machines.
+  const selectedRoots = [...new Set(functions)].sort();
+  const selectedRootSet = new Set(selectedRoots);
+  const closureSeedDefs = [...new Set([...selectedRoots, ...machineFns, ...order.map((f) => f.name)])];
+  const closureDigests = computeClosureDigests(
+    closureSeedDefs,
+    laws.map((l) => l.name),
+  );
+
+  const lawEntries: LawManifestEntry[] = laws.map((l) => {
+    const reachedFns = lawReachedFns(l, loweredMap);
+    const coveredRoots = selectedRoots.length > 0 ? reachedFns.filter((fn) => selectedRootSet.has(fn)) : reachedFns;
+    return {
       name: l.name,
       proven: l.proven,
       digest: l.digest,
+      closureDigest: closureDigests.lawClosureDigest(l.name),
       params: l.params.map((p) => ({ name: p.rawName, type: tyName(p.ty) })),
       hypsCount: l.hyps.length,
       corpusCount: (cases.get(l.name) ?? []).length,
       propsCount: properties,
-      reachedFns: lawReachedFns(l, loweredMap),
-    })),
-    machines: machines.map((m) => ({
-      name: m.name,
-      init: m.init.name,
-      step: m.step.name,
-      stateType: tyName(m.stateTy),
-      inputType: tyName(m.inputTy),
-      handled: m.handled?.name ?? null,
-      inputCount: m.inputs.length,
-    })),
+      reachedFns,
+      coveredRoots,
+    };
+  });
+
+  const provenLawsByRoot = new Map<string, string[]>();
+  for (const r of selectedRoots) provenLawsByRoot.set(r, []);
+  for (const l of lawEntries) {
+    if (!l.proven) continue;
+    for (const r of l.coveredRoots) {
+      const list = provenLawsByRoot.get(r);
+      if (list !== undefined) list.push(l.name);
+    }
+  }
+  const rootEntries: RootManifestEntry[] = selectedRoots.map((r) => ({
+    name: r,
+    closureDigest: closureDigests.rootClosureDigest(r),
+    coveredByLaws: [...(provenLawsByRoot.get(r) ?? [])].sort(),
+  }));
+
+  if (claimMode === 'claimed') {
+    const unproven = lawEntries.filter((l) => !l.proven).map((l) => l.name);
+    if (unproven.length > 0) {
+      refuse(`--require-laws refuses unproven law(s): ${unproven.join(', ')}`);
+    }
+    const uncovered = rootEntries.filter((r) => r.coveredByLaws.length === 0).map((r) => r.name);
+    if (uncovered.length > 0) {
+      refuse(`--require-laws refuses selected root function(s) not covered by any proven law: ${uncovered.join(', ')}`);
+    }
+  }
+
+  const allProven = lawEntries.length > 0 && lawEntries.every((l) => l.proven);
+  const allRootsCovered = rootEntries.every((r) => r.coveredByLaws.length > 0);
+  const resolvedClaimMode: ClaimMode =
+    claimMode === 'code-only'
+      ? 'code-only'
+      : claimMode === 'claimed'
+        ? 'claimed'
+        : allProven && allRootsCovered
+          ? 'claimed'
+          : 'code-only';
+
+  const emissionClosureDigest = blake3Hex(
+    JSON.stringify([
+      'EmitClosure',
+      rootEntries.map((r) => [r.name, r.closureDigest]),
+      [...lawEntries].sort((a, b) => a.name.localeCompare(b.name)).map((l) => [l.name, l.proven, l.closureDigest]),
+      [...machines]
+        .sort((a, b) => a.name.localeCompare(b.name))
+        .map((m) => [
+          m.name,
+          closureDigests.rootClosureDigest(m.init.name),
+          closureDigests.rootClosureDigest(m.step.name),
+          m.handled !== null ? closureDigests.rootClosureDigest(m.handled.name) : null,
+        ]),
+    ]),
+  );
+
+  const resolvedModelName = modelName ?? (target.kind === 'all' ? `${target.stem}.bend` : target.modelName);
+  const resolvedCPrefix =
+    target.kind === 'c-module' ? resolveCPrefix(target.prefix, target.modelName, refuse) : undefined;
+  const targetBinding: TargetManifestBinding = {
+    kind: target.kind,
+    ...(resolvedCPrefix !== undefined ? { prefix: resolvedCPrefix } : {}),
+    ...(target.kind === 'c-module' && target.targetTriple !== undefined && target.targetTriple !== ''
+      ? { targetTriple: target.targetTriple }
+      : {}),
+    ...(target.kind === 'c-module' && target.thinLto ? { thinLto: true } : {}),
+    ...(target.kind === 'c-module' && target.optLevel !== undefined ? { optLevel: target.optLevel } : {}),
+    cap,
+    listLength: LIST_LEN,
+    adtDepth: ADT_DEPTH,
+    properties,
+    propertyLength,
   };
-  const counts = { functions: order.length, laws: laws.length, manifest };
+  const machineEntries: MachineManifestEntry[] = machines.map((m) => ({
+    name: m.name,
+    init: m.init.name,
+    step: m.step.name,
+    stateType: tyName(m.stateTy),
+    inputType: tyName(m.inputTy),
+    handled: m.handled?.name ?? null,
+    inputCount: m.inputs.length,
+  }));
+  const buildManifest = (artifacts: readonly ArtifactManifestEntry[]): EmitManifest => ({
+    modelName: resolvedModelName,
+    bendRevision: BEND_REVISION,
+    hashAlgorithm: 'blake3',
+    claimMode: resolvedClaimMode,
+    closureDigest: emissionClosureDigest,
+    target: targetBinding,
+    roots: rootEntries,
+    laws: lawEntries,
+    machines: machineEntries,
+    artifacts,
+  });
+
   if (target.kind === 'all') {
+    const rust = emitRust(prog);
+    const goose = emitGoose(prog);
+    const go = emitGo(prog);
+    const typescript = emitTs(prog);
+    const runner = emitRunner(target.stem, prog);
+    const manifest = buildManifest([
+      { kind: 'rust', file: `${target.stem}.rs`, digest: blake3Hex(rust) },
+      { kind: 'goose', file: `${target.stem}.goose`, digest: blake3Hex(goose) },
+      { kind: 'go', file: `${target.stem}.go`, digest: blake3Hex(go) },
+      { kind: 'typescript', file: `${target.stem}.ts`, digest: blake3Hex(typescript) },
+      { kind: 'runner', file: `run_${target.stem}.ts`, digest: blake3Hex(runner) },
+    ]);
     return {
       kind: 'all',
-      ...counts,
-      rust: emitRust(prog),
-      goose: emitGoose(prog),
-      go: emitGo(prog),
-      typescript: emitTs(prog),
-      runner: emitRunner(target.stem, prog),
+      functions: order.length,
+      laws: laws.length,
+      manifest,
+      rust,
+      goose,
+      go,
+      typescript,
+      runner,
       cases: [...cases.values()].reduce((n, c) => n + c.length, 0),
       properties,
     };
@@ -3072,7 +4101,8 @@ function emitBook({
     const cTypes = collectTypes({ fns: cFns, laws: [], cases: new Map() });
     const cRecursiveAdts = computeRecursiveAdts(cTypes.adts);
     const cNatOps = collectNatOps({ fns: cFns, laws: [] });
-    const prefix = resolveCPrefix(target.prefix, target.modelName, refuse);
+    const cU32Ops = collectU32Ops({ fns: cFns, laws: [] });
+    const prefix = resolvedCPrefix ?? resolveCPrefix(target.prefix, target.modelName, refuse);
     const cResult = emitC11({
       prefix,
       modelName: target.modelName,
@@ -3084,11 +4114,16 @@ function emitBook({
       recursiveAdts: cRecursiveAdts,
       lists: cTypes.lists,
       natOps: cNatOps,
+      u32Ops: cU32Ops,
       id,
       tyName,
       showRawTy,
       refuse,
     });
+    const manifest = buildManifest([
+      { kind: 'c-source', digest: blake3Hex(cResult.source) },
+      { kind: 'c-header', digest: blake3Hex(cResult.header) },
+    ]);
     return {
       kind: 'c-module',
       functions: cFns.length,
@@ -3099,7 +4134,9 @@ function emitBook({
   }
   const model = `Model: ${target.modelName}, checked by bend2 before emission.\n`;
   if (target.kind === 'go-module') {
-    return { kind: 'module', ...counts, source: emitGo(prog, `// ${model}// ${emittedBy}`) };
+    const source = emitGo(prog, `// ${model}// ${emittedBy}`);
+    const manifest = buildManifest([{ kind: 'go-module', digest: blake3Hex(source) }]);
+    return { kind: 'module', functions: order.length, laws: laws.length, manifest, source };
   }
   const source =
     target.kind === 'rust-module'
@@ -3108,7 +4145,8 @@ function emitBook({
           prog,
           `// biome-ignore-all lint: generated by bend-emit from a book bend2 checked; the repository lints its drivers, not the emitter's code\n// biome-ignore-all format: generated by bend-emit; the emitter's layout is the file\n// ${model}// ${emittedBy}`,
         );
-  return { kind: 'module', ...counts, source };
+  const manifest = buildManifest([{ kind: target.kind, digest: blake3Hex(source) }]);
+  return { kind: 'module', functions: order.length, laws: laws.length, manifest, source };
 }
 
 // The generated runner: builds each target (its own step; a check never builds),
@@ -3247,6 +4285,7 @@ export async function checkBendFile(file: string): Promise<CheckedBendBook> {
         SPECIALIZED.clear();
         USED.clear();
         USED_BASE_NAT.clear();
+        USED_BASE_U32.clear();
       }
     },
     skeleton(options) {
