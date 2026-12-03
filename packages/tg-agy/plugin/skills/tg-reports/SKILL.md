@@ -31,7 +31,7 @@ Use ordinary tg --photo or tg --file for screenshots and artifacts. Core staging
 
 ## Feedback and pressure
 
-A queued, coalesced or deferred receipt means the core already owns delivery. Never resend the same update with a fresh identity to bypass the budget. Review the skill URL returned by the core.
+Only retry_retained: true guarantees that the core retained delivery for retry. A deferred result without retention is not queued; retain the meaningful result locally and wait for the indicated retry time or policy feedback. A coalesced receipt names the replacement in coalesced_by, and the superseded update must not be resubmitted. Never resend an update with a fresh identity to bypass the budget. Review the skill URL returned by the core.
 
 Inspect the active policy:
 

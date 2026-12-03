@@ -37,7 +37,7 @@ The adapter can submit one bounded final assistant message at a completed turn. 
 
 A truncated final message is not silently presented as a complete result. Use an explicit report and attach the full artifact through ordinary tg --file when needed.
 
-The core owns queued, deferred and coalesced delivery. A queued receipt is not a request to resend the message with a fresh ID. Inspect the core policy with:
+Use the receipt to determine who owns the next attempt. Only retry_retained: true guarantees that the core retained delivery for retry. A deferred result without retention is a refusal for now, not a queued message. A coalesced receipt names its replacement in coalesced_by; do not resend the superseded update. Never use a fresh message ID to bypass the budget. Inspect the core policy with:
 
     tg-agy policy
 

@@ -36,6 +36,7 @@ function receipt(intentId: string): Receipt {
   return {
     intent_id: intentId,
     state: 'delivered',
+    retry_retained: false,
     policy_version: 'outbound/v1',
     skill_url: 'https://example.test/reporting',
   };
