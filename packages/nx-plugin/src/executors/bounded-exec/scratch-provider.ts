@@ -1,4 +1,5 @@
-import { type FSWatcher, realpathSync, watch } from 'node:fs';
+import { realpathSync } from 'node:fs';
+import { readdir } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import type { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -9,6 +10,7 @@ import {
   SUPERVISOR_SOCKET_ENV,
   type SubtreeOwner,
 } from './owned-subtree.js';
+import { armPathWatch, type PathWatch } from './path-watch.js';
 import {
   archiveDeletions,
   createHostCommands,
@@ -85,10 +87,13 @@ export async function runScratchProvider(io: ScratchProviderIO): Promise<number>
     io.stderr.write(`RAM temp volume: dead lease ${retained}\n`);
   }
   const { lease } = acquired.value;
-  const liveHarvest = startLiveHarvest(io, lease);
+  const liveHarvest =
+    io.volume.harvestHostLease === undefined
+      ? null
+      : await startLiveHarvest(io, lease, io.volume.harvestHostLease.bind(io.volume));
   io.stdout.write(`${JSON.stringify({ directory: lease.directory })}\n`);
   await waitForEof(io.stdin);
-  await liveHarvest.stop();
+  await liveHarvest?.stop();
   const settled = await io.volume.settleHostLease(lease, io.subtrees);
   if (settled.ok) {
     for (const line of settled.value) {
@@ -102,23 +107,27 @@ export async function runScratchProvider(io: ScratchProviderIO): Promise<number>
 }
 
 /**
- * Watch the live host lease directory with a single non-persistent kernel directory watch (kqueue on macOS) and
- * harvest retired `<5>.failed` task directories into `.archive` as they arrive, without polling or timers.
+ * Watch the live host lease directory with an armed kernel directory watch (kqueue EVFILT_VNODE on O_EVTONLY on macOS,
+ * inotify on Linux) and harvest retired `<5>.failed` task directories into `.archive` as they arrive, without polling,
+ * timers, or Bun's FSEvents-backed `fs.watch`.
  */
-function startLiveHarvest(io: ScratchProviderIO, lease: RamTempLease): { stop(): Promise<void> } {
-  const harvest = io.volume.harvestHostLease?.bind(io.volume);
-  if (harvest === undefined) {
-    return { stop: () => Promise.resolve() };
-  }
+async function startLiveHarvest(
+  io: ScratchProviderIO,
+  lease: RamTempLease,
+  harvest: NonNullable<ScratchProviderVolume['harvestHostLease']>,
+): Promise<{ stop(): Promise<void> }> {
   let stopped = false;
   let dirty = false;
   let running: Promise<void> | null = null;
-  let watcher: FSWatcher | null = null;
+  let watch: PathWatch | null = null;
 
   const runLoop = async (): Promise<void> => {
     while (!stopped && dirty) {
       dirty = false;
       try {
+        if (!(await hasFailedMarkers(lease.directory))) {
+          continue;
+        }
         const harvested = await harvest(lease, io.subtrees);
         if (harvested.ok) {
           for (const line of harvested.value) {
@@ -147,29 +156,43 @@ function startLiveHarvest(io: ScratchProviderIO, lease: RamTempLease): { stop():
   };
 
   try {
-    watcher = watch(lease.directory, { persistent: false }, (_event, filename) => {
-      if (filename === null || filename.endsWith('.failed')) {
-        trigger();
-      }
+    watch = await armPathWatch(lease.directory, {
+      onChange: trigger,
+      onClose() {
+        watch = null;
+      },
     });
-    watcher.on('error', () => {
-      watcher?.close();
-      watcher = null;
-    });
-  } catch {
-    watcher = null;
+    // Judge once after arming so any marker written before arming is still harvested.
+    trigger();
+  } catch (error) {
+    io.stderr.write(
+      `RAM temp volume: live host lease watch unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
+    );
+    watch = null;
   }
 
   return {
     async stop() {
       stopped = true;
-      watcher?.close();
-      watcher = null;
+      const active = watch;
+      watch = null;
+      if (active !== null) {
+        await active.stop();
+      }
       if (running !== null) {
         await running;
       }
     },
   };
+}
+
+async function hasFailedMarkers(directory: string): Promise<boolean> {
+  try {
+    const entries = await readdir(directory);
+    return entries.some((name) => name.endsWith('.failed'));
+  } catch {
+    return false;
+  }
 }
 
 function waitForEof(stream: Readable): Promise<void> {

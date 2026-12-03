@@ -103,7 +103,8 @@
   "nx": {
     "namedInputs": {
       "installLockFixture": [
-        "{workspaceRoot}/packages/nx-plugin/src/__tests__/path-change.ts"
+        "{workspaceRoot}/packages/nx-plugin/src/__tests__/path-change.ts",
+        "{workspaceRoot}/packages/nx-plugin/src/executors/bounded-exec/path-watch*.ts"
       ]
     },
     "targets": {

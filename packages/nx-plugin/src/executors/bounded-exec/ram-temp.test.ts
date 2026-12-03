@@ -2554,8 +2554,9 @@ describe('host lease recognition and scratch provider protocol', () => {
     const mountpoint = join(root, 'ram3');
     const leasePath = join(mountpoint, 'hLv12h');
     mkdirSync(leasePath, { recursive: true, mode: 0o700 });
+    const stdin = new PassThrough();
+    let provider: Promise<number> | null = null;
     try {
-      const stdin = new PassThrough();
       const out: string[] = [];
       const err: string[] = [];
       const lease = {
@@ -2568,7 +2569,7 @@ describe('host lease recognition and scratch provider protocol', () => {
       const harvested = Promise.withResolvers<void>();
       let harvestCalls = 0;
       let settledCalls = 0;
-      const provider = runScratchProvider({
+      provider = runScratchProvider({
         platform: 'darwin',
         stdin,
         stdout: {
@@ -2629,6 +2630,12 @@ describe('host lease recognition and scratch provider protocol', () => {
       expect(existsSync(leasePath)).toBe(false);
       expect(err.join('')).toContain('harvested');
     } finally {
+      if (!stdin.writableEnded) {
+        stdin.end();
+      }
+      if (provider !== null) {
+        await provider.catch(() => undefined);
+      }
       rmSync(root, { recursive: true, force: true });
     }
   });
