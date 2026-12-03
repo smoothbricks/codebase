@@ -42,6 +42,15 @@ const OCTET_STREAM: Readonly<Record<string, string>> = {
 const PLAIN: Readonly<Record<string, string>> = {
   'content-type': 'text/plain',
 };
+/**
+ * Plain-text early refusal: close the connection when `handlePut` rejects a request before reading
+ * its body (RFC 9112 §9.6). Without `Connection: close`, a chunked or large unread PUT body can
+ * keep the connection open and stall graceful `server.stop(false)` under `idleTimeout: 0`.
+ */
+const PLAIN_CLOSE: Readonly<Record<string, string>> = {
+  'content-type': 'text/plain',
+  connection: 'close',
+};
 
 const MISS_BODY = 'No cache entry for that key.\n';
 
@@ -258,7 +267,7 @@ async function handlePut(
     record('put', key, 400, 0, startedNs, 'invalid-key');
     return new Response('A cache key is 1-128 characters of [A-Za-z0-9_-].\n', {
       status: 400,
-      headers: PLAIN,
+      headers: PLAIN_CLOSE,
     });
   }
 
@@ -270,7 +279,7 @@ async function handlePut(
   const header = request.headers.get('content-length');
   if (header === null) {
     record('put', key, 411, 0, startedNs, 'no-declared-length');
-    return new Response('A cache artifact must arrive with a content-length.\n', { status: 411, headers: PLAIN });
+    return new Response('A cache artifact must arrive with a content-length.\n', { status: 411, headers: PLAIN_CLOSE });
   }
   const declared = Number(header);
   if (!Number.isInteger(declared) || declared < 1) {
@@ -279,7 +288,7 @@ async function handlePut(
     record('put', key, 400, 0, startedNs, 'bad-declared-length');
     return new Response('content-length must be a positive integer.\n', {
       status: 400,
-      headers: PLAIN,
+      headers: PLAIN_CLOSE,
     });
   }
   if (declared > config.maxBytes) {
@@ -288,7 +297,7 @@ async function handlePut(
     record('put', key, 403, declared, startedNs, 'over-max-bytes');
     return new Response(`This artifact exceeds the server's ${config.maxBytes}-byte limit.\n`, {
       status: 403,
-      headers: PLAIN,
+      headers: PLAIN_CLOSE,
     });
   }
 
@@ -296,7 +305,7 @@ async function handlePut(
     record('put', key, 403, declared, startedNs, 'staging-capacity');
     return new Response('The staging byte budget is full; nothing was stored.\n', {
       status: 403,
-      headers: PLAIN,
+      headers: PLAIN_CLOSE,
     });
   }
   admission.reservedBytes += declared;
