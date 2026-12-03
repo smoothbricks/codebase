@@ -46,9 +46,26 @@ function normSym(sym: string): string {
   return sym.startsWith('_') ? sym.slice(1) : sym;
 }
 
-/** Parse `nm` output into `{ definedGlobal, undefinedSyms, allSyms }`. */
+/**
+ * Parse `nm` output into `{ definedGlobal, undefinedSyms, allSyms }`. Lower `.bc` bitcode to a
+ * temporary object file with `clang` first because GNU `nm` on Linux does not read bitcode directly.
+ */
 function inspectSymbols(filePath: string, cwd: string) {
-  const r = sh('nm', [filePath], cwd);
+  let targetPath = filePath;
+  let tempObj: string | undefined;
+  if (filePath.endsWith('.bc')) {
+    tempObj = `${filePath}.nm-inspect.o`;
+    const lowered = sh('clang', ['-Wno-unused-command-line-argument', '-x', 'ir', '-c', filePath, '-o', tempObj], cwd);
+    expect({ code: lowered.code, err: lowered.err }).toEqual({ code: 0, err: '' });
+    targetPath = tempObj;
+  }
+  const r = (() => {
+    try {
+      return sh('nm', [targetPath], cwd);
+    } finally {
+      if (tempObj !== undefined) rmSync(tempObj, { force: true });
+    }
+  })();
   expect({ code: r.code, err: r.err }).toEqual({ code: 0, err: '' });
   const definedGlobal: string[] = [];
   const undefinedSyms: string[] = [];
@@ -483,7 +500,11 @@ def eval_decision(d: RouteDecision) -> Maybe<Nat>:
     // Header must also parse cleanly as C++17 (extern "C" guard + C++ keyword sanitization).
     const cxxCheck = join(dir, 'check_hdr.cpp');
     writeFileSync(cxxCheck, '#include "adts.h"\nint dummy(void) { return (int)rt_default_tier(); }\n');
-    const strictCxx = sh('clang++', ['-std=c++17', '-Wall', '-Wextra', '-Werror', '-fsyntax-only', cxxCheck], dir);
+    const strictCxx = sh(
+      'clang++',
+      ['-std=c++17', '-Wall', '-Wextra', '-Werror', '-Wno-unused-command-line-argument', '-fsyntax-only', cxxCheck],
+      dir,
+    );
     expect({ code: strictCxx.code, err: strictCxx.err }).toEqual({ code: 0, err: '' });
 
     // Symbol hygiene: internal `tier_weight` must NOT be exported.
@@ -1274,7 +1295,11 @@ def double_shared(+n: Nat) -> Nat:
     compileCToBitcode({ source: c1.source, outPath: bcPath });
 
     // Inspect LLVM IR text directly from the .bc file via clang.
-    const irRes = sh('clang', ['-x', 'ir', '-S', '-emit-llvm', bcPath, '-o', '-'], dir);
+    const irRes = sh(
+      'clang',
+      ['-Wno-unused-command-line-argument', '-x', 'ir', '-S', '-emit-llvm', bcPath, '-o', '-'],
+      dir,
+    );
     expect({ code: irRes.code, err: irRes.err }).toEqual({ code: 0, err: '' });
     expect(irRes.out).toContain('@rs_tri_rec(');
     expect(irRes.out).toContain('@rs_double_shared(');
