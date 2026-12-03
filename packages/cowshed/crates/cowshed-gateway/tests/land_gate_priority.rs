@@ -301,7 +301,18 @@ async fn real_gateway_coordinates_land_gate_token_withdrawal_across_supervisors(
     let (sup_bg, bg_tel, _bg_ledger) =
         start_supervisor(&store_root, "worker", "0198f2c0b7e34dc795f17b238b331c82");
 
-    // Start background jobserver client on supervisor 2 (`want = 4` -> 3 token bytes).
+    // Start background jobserver client on supervisor 2: `JobScheduling::requested` caps `want` at
+    // `host_cores()`, and the jobserver fifo holds `granted - 1` token bytes (the command itself
+    // holds the implicit first token).
+    let requested_want = NonZeroUsize::new(4).unwrap();
+    let granted_tokens = requested_want.min(cowshed_core::runtime::job_cpu::host_cores());
+    let expected_fifo_tokens = granted_tokens.get().saturating_sub(1);
+    assert!(
+        expected_fifo_tokens >= 1,
+        "land-gate token withdrawal needs at least 2 host cores, got {}",
+        cowshed_core::runtime::job_cpu::host_cores()
+    );
+    let expected_fifo_tokens_u32 = u32::try_from(expected_fifo_tokens).unwrap();
     let bg_sock = store_root.join("bg.sock");
     let bg_listener = UnixListener::bind(&bg_sock).unwrap();
     let client_py = r#"
@@ -379,7 +390,7 @@ for line in f_in:
                 admission_key: None,
                 class: ExecClass::Background,
                 lander: None,
-                want: Some(NonZeroUsize::new(4).unwrap()),
+                want: Some(requested_want),
                 hold: false,
             },
             AdmissionSource::Coordinator,
@@ -458,21 +469,24 @@ s.recv(16)
         .unwrap();
     assert_eq!(line.trim(), "ready");
 
-    // Supervisor 2 must drain all 3 token bytes via the real gateway's broadcast, observed through
-    // its published liveness watch (never by polling telemetry rows).
+    // Supervisor 2 must drain all `expected_fifo_tokens` token bytes via the real gateway's
+    // broadcast, observed through its published liveness watch (never by polling telemetry rows).
     let mut bg_watch = sup_bg.watch_liveness().expect("watch sup_bg liveness");
-    within_silence("sup_bg drains 3 tokens", async {
-        loop {
-            if bg_watch
-                .borrow_and_update()
-                .job_gate_priority(bg_job)
-                .is_some_and(|state| state.tokens_withdrawn >= 3)
-            {
-                return;
+    within_silence(
+        &format!("sup_bg drains {expected_fifo_tokens} tokens"),
+        async {
+            loop {
+                if bg_watch
+                    .borrow_and_update()
+                    .job_gate_priority(bg_job)
+                    .is_some_and(|state| state.tokens_withdrawn >= expected_fifo_tokens_u32)
+                {
+                    return;
+                }
+                bg_watch.changed().await.expect("sup_bg liveness closed");
             }
-            bg_watch.changed().await.expect("sup_bg liveness closed");
-        }
-    })
+        },
+    )
     .await;
     bg_w.write_all(b"avail\n").await.unwrap();
     line.clear();
@@ -481,7 +495,7 @@ s.recv(16)
         .unwrap();
     assert_eq!(line.trim(), "0");
 
-    // End the land's gate job on supervisor 1; supervisor 2 restores all 3 token bytes.
+    // End the land's gate job on supervisor 1; supervisor 2 restores all withdrawn token bytes.
     gate_w.write_all(b"go\n").await.unwrap();
     gate_w.shutdown().await.unwrap();
     let ended = within_silence("gate exit", sup_gate.wait(gate_job))
@@ -489,12 +503,17 @@ s.recv(16)
         .unwrap();
     assert_eq!(ended.exit, Some(ExitStatus::Exited { code: 0 }));
 
-    bg_w.write_all(b"wait 3\n").await.unwrap();
-    line.clear();
-    within_silence("bg restored 3", bg_r.read_line(&mut line))
+    bg_w.write_all(format!("wait {expected_fifo_tokens}\n").as_bytes())
         .await
         .unwrap();
-    assert_eq!(line.trim(), "restored 3");
+    line.clear();
+    within_silence(
+        &format!("bg restored {expected_fifo_tokens}"),
+        bg_r.read_line(&mut line),
+    )
+    .await
+    .unwrap();
+    assert_eq!(line.trim(), format!("restored {expected_fifo_tokens}"));
 
     bg_w.write_all(b"exit\n").await.unwrap();
     line.clear();
@@ -508,9 +527,10 @@ s.recv(16)
     let _ = sup_bg.trace_health().await.unwrap();
     let rows = token_rows(&bg_tel, bg_job);
     assert!(
-        rows.iter()
-            .any(|(msg, count)| msg == "job.tokens.restored" && *count == Some(3)),
-        "expected job.tokens.restored(3): {rows:?}"
+        rows.iter().any(|(msg, count)| {
+            msg == "job.tokens.restored" && *count == Some(expected_fifo_tokens_u32)
+        }),
+        "expected job.tokens.restored({expected_fifo_tokens_u32}): {rows:?}"
     );
 
     sup_gate.retire(NxDaemonRetirement::Recorded).await.unwrap();
