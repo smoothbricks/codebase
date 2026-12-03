@@ -22,13 +22,17 @@ Policy feedback enters a bounded native-context mailbox. The native PreInvocatio
 
 The adapter never starts an unsolicited model run or replaces a user's task with a policy prompt. Feedback includes observed counts, pressure, skill URL and the core's suggested CLI command. Policy changes require the user's agreement.
 
+Every outbound intent is scoped to its core session, process generation and native/request identity. Distinct local prompt invocations have distinct request identities even when their text matches. Retries of one request preserve its identity. Native prompt completion remains separate from final-report delivery: retained, refused, superseded and uncertain receipts produce explicit diagnostics and never trigger a native prompt replay.
+
 ## Questions and receipts
 
 Native permissions retain ACP request, tool call and option identities. Form-mode elicitation maps into a core-owned durable form: primitive fields, titled and untitled enums, multi-select choices, draft editing and review before Submit. The adapter validates final values against the native schema. RE2 bounds pattern execution. Decline and cancellation remain distinct.
 
-The core receives one final answer event for a submitted form. A native response written once transitions to submitted. Native consumption is a separate fact. ACP v1 has no universal consumption receipt; a normal end_turn or PostToolUse hook alone does not rule out a timeout/fallback race. Unproven consumption becomes uncertain and is never automatically replayed.
+The core receives one final answer event for a submitted form. A native response written once transitions to submitted. Native consumption is a separate fact. ACP v1 has no universal consumption receipt; a normal end_turn or PostToolUse hook alone does not rule out a timeout/fallback race. Unproven consumption becomes uncertain and is never automatically replayed. The live provider retains each proven native outcome before transmitting its core acknowledgement; a lost acknowledgement replays only that outcome, never the native prompt.
 
 Cancel resolves the exact pending native question and cancels its owning prompt. A cancelled response from that same prompt confirms cancellation. A failed or different native outcome remains uncertain.
+
+A question waits only after confirmed delivery or explicit retained retry. An unretained or uncertain open outcome returns native cancellation and requests retirement of the original core question before discarding its correlation. Lost open acknowledgements follow the same path. Core retirement failure remains unconfirmed, and lifecycle cancellation makes no claim to undo an ambiguous Telegram HTTP write.
 
 ## Bounds and failure
 

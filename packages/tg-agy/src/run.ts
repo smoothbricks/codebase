@@ -67,6 +67,7 @@ export async function run(options: RunOptions, observe: Observe, signal: AbortSi
       generation,
       observe,
       mailbox,
+      initialized.skill_url,
       options.finalReport
     );
     bridge.onEvent = (event) => (session ? session.handle(event) : Promise.resolve());

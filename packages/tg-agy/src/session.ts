@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   CreateElicitationRequest,
   type CreateElicitationResponse,
@@ -24,6 +24,7 @@ import { emptyText, finalText, reduceText, type TextState } from './decisions.js
 import { ReceiptTracker } from './receipts.js';
 import { ProviderError } from './errors.js';
 import type { FeedbackMailbox } from './feedback.js';
+import { questionAdmitted, receiptDiagnostic, scopedId, transportDiagnostic } from './delivery.js';
 
 type NativeAnswer = { permission: RequestPermissionResponse } | { elicitation: CreateElicitationResponse };
 type PendingQuestion = {
@@ -37,10 +38,6 @@ type PendingQuestion = {
 };
 type Turn = { requestId: string; completion: Promise<PromptResponse>; text: TextState };
 export type Observe = <T>(name: string, operation: () => Promise<T>) => Promise<T>;
-export function opaqueId(prefix: string, value: string): string {
-  return prefix + ':' + createHash('sha256').update(value).digest('hex').slice(0, 40);
-}
-
 export class ProviderSession implements AgentCallbacks {
   private agent?: Agent;
   private active?: Turn;
@@ -57,14 +54,21 @@ export class ProviderSession implements AgentCallbacks {
     readonly generation: string,
     private readonly observe: Observe,
     private readonly mailbox: FeedbackMailbox,
-    private readonly sendFinalReport = true
+    private readonly skillUrl: string,
+    private readonly sendFinalReport = true,
+    private readonly warn: (message: string) => void = (message) => {
+      process.stderr.write('tg-agy: ' + message + '\n');
+    }
   ) {}
   attach(agent: Agent): void {
     this.agent = agent;
   }
+  private id(prefix: string, ...identity: (string | number)[]): string {
+    return scopedId(prefix, this.sessionKey, this.generation, ...identity);
+  }
   private ack(eventId: string, state: EventAck['state'], reason?: string): Promise<void> {
     const previousWork = this.ackWork.get(eventId) ?? Promise.resolve();
-    const work = previousWork.then(async () => {
+    const work = previousWork.catch(() => undefined).then(async () => {
       const previous = this.acknowledged.get(eventId);
       if (previous?.state === 'accepted' || previous?.state === 'rejected' || previous?.state === 'uncertain')
         return;
@@ -75,9 +79,11 @@ export class ProviderSession implements AgentCallbacks {
         state,
         ...(reason ? { reason } : {}),
       };
-      await this.observe('core.ack', () => this.core.ack(ack));
+      // Preserve the proven native outcome even if the core loses this ACK.
+      // A replay resends that outcome; it must not run the native prompt again.
       this.acknowledged.set(eventId, ack);
       if (this.acknowledged.size > 256) this.acknowledged.delete(this.acknowledged.keys().next().value ?? '');
+      await this.observe('core.ack', () => this.core.ack(ack));
     });
     this.ackWork.set(eventId, work);
     void work.then(
@@ -122,10 +128,14 @@ export class ProviderSession implements AgentCallbacks {
       return;
     }
     try {
-      await this.turn(event.request_id, event.text);
+      try {
+        await this.turn(event.request_id, event.text);
+      } catch {
+        await this.ack(event.event_id, 'uncertain', 'native_prompt_completion_unconfirmed');
+        return;
+      }
+      // A later core acknowledgement failure does not change the native outcome.
       await this.ack(event.event_id, 'accepted', 'native_prompt_completed');
-    } catch {
-      await this.ack(event.event_id, 'uncertain', 'native_prompt_completion_unconfirmed');
     } finally {
       await this.flushFeedback();
     }
@@ -133,7 +143,7 @@ export class ProviderSession implements AgentCallbacks {
   async localPrompt(text: string): Promise<void> {
     if (!this.agent || this.active)
       throw new ProviderError('busy', 'The owned Agy session is not ready for a prompt');
-    await this.turn(opaqueId('local', text), text);
+    await this.turn(this.id('local', randomUUID()), text);
     await this.flushFeedback();
   }
   private async turn(requestId: string, text: string): Promise<PromptResponse> {
@@ -147,14 +157,7 @@ export class ProviderSession implements AgentCallbacks {
       const result = await completion;
       if (this.sendFinalReport && result.stopReason === 'end_turn') {
         const text = finalText(turn.text);
-        if (text)
-          await this.core.report({
-            intent_id: opaqueId('final', requestId),
-            session_key: this.sessionKey,
-            kind: 'report',
-            text,
-            format: 'plain',
-          });
+        if (text) await this.submitFinal(requestId, text);
       }
       return result;
     } finally {
@@ -162,17 +165,28 @@ export class ProviderSession implements AgentCallbacks {
       this.answeredOrigins.clear();
       // A completed prompt is not proof that a late form response was consumed.
       for (const unresolved of this.receipts.finish())
-        await this.ack(unresolved.eventId, unresolved.state, unresolved.reason);
-      for (const [id, question] of this.questions) {
-        question.cleanup();
-        question.resolve(question.cancel());
-        this.questions.delete(id);
-        await this.core.cancelQuestion({
-          session_key: this.sessionKey,
-          request_id: id,
-          reason: 'native_turn_ended',
+        await this.ack(unresolved.eventId, unresolved.state, unresolved.reason).catch((error) => {
+          this.warn(transportDiagnostic('Answer acknowledgement', unresolved.eventId, error, this.skillUrl));
         });
-      }
+      for (const question of [...this.questions.values()])
+        await this.retireQuestion(question, 'native_turn_ended');
+    }
+  }
+  private async submitFinal(requestId: string, text: string): Promise<void> {
+    const intentId = this.id('final', requestId);
+    try {
+      const receipt = await this.observe('core.report', () => this.core.report({
+        intent_id: intentId,
+        session_key: this.sessionKey,
+        kind: 'report',
+        text,
+        format: 'plain',
+      }));
+      const diagnostic = receiptDiagnostic('Final report', receipt);
+      if (diagnostic) this.warn(diagnostic);
+    } catch (error) {
+      // The native prompt has completed. Delivery uncertainty must not replay it.
+      this.warn(transportDiagnostic('Final report', intentId, error, this.skillUrl));
     }
   }
   private flushFeedback(feedback?: PolicyFeedback): Promise<void> {
@@ -266,7 +280,7 @@ export class ProviderSession implements AgentCallbacks {
       label: option.name.slice(0, 100),
       nativeId: option.optionId,
     }));
-    const requestId = opaqueId('permission', typeof nativeId + ':' + nativeId);
+    const requestId = this.id('permission', this.active.requestId, typeof nativeId, nativeId);
     const response = await this.ask(
       {
         nativeId,
@@ -308,7 +322,7 @@ export class ProviderSession implements AgentCallbacks {
       return { action: 'decline' };
     const prepared = compileForm(params.requestedSchema);
     if (!prepared.ok || params.message.length > 4096) return { action: 'decline' };
-    const requestId = opaqueId('form', typeof nativeId + ':' + nativeId);
+    const requestId = this.id('form', this.active.requestId, typeof nativeId, nativeId);
     const response = await this.ask(
       {
         nativeId,
@@ -345,6 +359,7 @@ export class ProviderSession implements AgentCallbacks {
     signal: AbortSignal
   ): Promise<NativeAnswer> {
     if (this.questions.size >= 8 || signal.aborted) return input.cancel();
+    let cancelled = false;
     let resolveAnswer: (answer: NativeAnswer) => void = () => undefined;
     const response = new Promise<NativeAnswer>((resolve) => {
       resolveAnswer = resolve;
@@ -352,53 +367,64 @@ export class ProviderSession implements AgentCallbacks {
     const abort = () => {
       const pending = this.questions.get(input.requestId);
       if (!pending) return;
-      pending.cleanup();
-      this.questions.delete(input.requestId);
-      pending.resolve(pending.cancel());
-      void this.core
-        .cancelQuestion({
-          session_key: this.sessionKey,
-          request_id: input.requestId,
-          reason: 'native_request_cancelled',
-        })
-        .catch(() => undefined);
+      void this.retireQuestion(pending, 'native_request_cancelled');
     };
     const pending: PendingQuestion = {
       ...input,
+      cancel: () => {
+        cancelled = true;
+        return input.cancel();
+      },
       resolve: resolveAnswer,
       cleanup: () => signal.removeEventListener('abort', abort),
     };
     this.questions.set(input.requestId, pending);
     signal.addEventListener('abort', abort, { once: true });
     try {
-      const receipt = await this.core.question({
-        intent_id: opaqueId('question', input.requestId),
+      const receipt = await this.observe('core.question', () => this.core.question({
+        intent_id: this.id('question', input.requestId),
         session_key: this.sessionKey,
         request_id: input.requestId,
-        ...(input.toolId ? { tool_call_id: opaqueId('tool', input.toolId) } : {}),
+        ...(input.toolId ? { tool_call_id: this.id('tool', input.toolId) } : {}),
         ...question,
-      });
-      if (['rejected', 'blocked', 'failed', 'uncertain'].includes(receipt.state)) {
-        pending.cleanup();
-        this.questions.delete(input.requestId);
+      }));
+      const diagnostic = receiptDiagnostic('Question', receipt);
+      if (diagnostic) this.warn(diagnostic);
+      if (cancelled || signal.aborted || this.stopped || !questionAdmitted(receipt)) {
+        await this.retireQuestion(pending, 'native_question_not_waiting');
         return input.cancel();
       }
       return await response;
     } catch (error) {
-      pending.cleanup();
-      this.questions.delete(input.requestId);
-      throw error;
+      this.warn(transportDiagnostic('Question', this.id('question', input.requestId), error, this.skillUrl));
+      await this.retireQuestion(pending, 'native_question_open_unconfirmed');
+      return input.cancel();
+    }
+  }
+  private async retireQuestion(pending: PendingQuestion, reason: string): Promise<void> {
+    pending.cleanup();
+    if (this.questions.get(pending.requestId) === pending) this.questions.delete(pending.requestId);
+    pending.resolve(pending.cancel());
+    try {
+      await this.observe('core.question.cancel', () => this.core.cancelQuestion({
+        session_key: this.sessionKey,
+        request_id: pending.requestId,
+        reason,
+      }));
+    } catch (error) {
+      // Cancelling core lifecycle state does not undo an ambiguous Telegram HTTP send.
+      this.warn(transportDiagnostic(
+        'Question cancellation', this.id('question', pending.requestId), error, this.skillUrl
+      ));
     }
   }
   async stop(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true;
     await this.flushFeedback().catch(() => undefined);
-    for (const pending of this.questions.values()) {
-      pending.cleanup();
-      pending.resolve(pending.cancel());
-    }
-    this.questions.clear();
+    await Promise.all([...this.questions.values()].map((pending) =>
+      this.retireQuestion(pending, 'provider_stopped')
+    ));
     for (const unresolved of this.receipts.finish())
       await this.ack(unresolved.eventId, unresolved.state, unresolved.reason).catch(() => undefined);
     await this.agent?.close();

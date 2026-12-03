@@ -39,6 +39,8 @@ The adapter can submit one bounded final assistant message at a completed turn. 
 
 A truncated final message is not silently presented as a complete result. Use an explicit report and attach the full artifact through ordinary tg --file when needed.
 
+A completed native prompt and its Telegram delivery are separate outcomes. The adapter prints the final report's retained, refused, superseded or uncertain receipt with the reporting skill link. A report submission error does not rerun the native prompt or change its completed outcome. Each intent includes the owning session and generation; repeating the same task in another session cannot reuse an old delivery receipt.
+
 Use the receipt to determine who owns the next attempt. Only retry_retained: true guarantees that the core retained delivery for retry. A deferred result without retention is a refusal for now, not a queued message. A coalesced receipt names its replacement in coalesced_by; do not resend the superseded update. Never use a fresh message ID to bypass the budget. Inspect the core policy with:
 
     tg-agy policy
@@ -63,6 +65,8 @@ Writing a native ACP response proves submission, not that the agent consumed it.
 The actual answer flow still proceeds: values are returned once to the waiting native request. This release does not claim a universal native consumption acknowledgement for ACP v1. Unconfirmed outcomes remain visible as uncertain. Reconnect creates a new generation and never replays an old answer into another conversation.
 
 Cancel targets the exact active question or turn. It becomes confirmed only when that same native prompt returns a cancelled outcome.
+
+A native question waits only for a delivered card or a queued/deferred card whose receipt explicitly retains retry. Refusal, an unretained deferral or an uncertain open result cancels the native question and requests retirement of that exact core session/request. A failed retirement remains visibly unconfirmed; it does not imply that an ambiguous Telegram send was undone.
 
 ## Feedback reaches the active agent
 
