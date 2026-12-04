@@ -544,6 +544,7 @@ export interface HostLeaseRetentionOptions {
   readonly keepCount?: number;
   readonly floorShare?: number;
   readonly statVolume?: (path: string) => Promise<VolumeSpace>;
+  readonly now?: () => number;
 }
 
 /** Outcome of settling a failed, timed-out, signalled or unretired host-lease task directory. */
@@ -674,8 +675,9 @@ export async function settleHostTaskFailure(
   verdict: HostTaskFailureVerdict,
   options: HostLeaseRetentionOptions = {},
 ): Promise<HostTaskFailureOutcome> {
+  const now = options.now ?? Date.now;
   if (verdict === 'unretired') {
-    await writeHostTaskFailure(taskDirectory, verdict);
+    await writeHostTaskFailure(taskDirectory, verdict, now());
     return { kind: 'retained', directory: taskDirectory, verdict, pruned: 0 };
   }
   const maxRetainBytes = options.maxRetainBytes ?? HOST_TASK_RETAIN_MAX_BYTES;
@@ -701,7 +703,7 @@ export async function settleHostTaskFailure(
     const pruned = await pruneHostLeaseFailed(hostLease, keepCount);
     return { kind: 'deleted-oversized', directory: taskDirectory, verdict, maxRetainBytes, pruned };
   }
-  await writeHostTaskFailure(taskDirectory, verdict);
+  await writeHostTaskFailure(taskDirectory, verdict, now());
   const pruned = await pruneHostLeaseFailed(hostLease, keepCount);
   return { kind: 'retained', directory: taskDirectory, verdict, pruned };
 }

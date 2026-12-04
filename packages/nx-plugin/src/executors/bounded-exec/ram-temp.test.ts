@@ -2447,6 +2447,7 @@ describe('host lease recognition and scratch provider protocol', () => {
         const dir = await createHostTaskDirectory(recognized, 1010 + idx);
         writeFileSync(join(dir, 'trace'), `fail-${idx}`);
         const outcome = await settleHostTaskFailure(recognized, dir, 'failed', {
+          now: () => 1_700_000_000_000 + idx * 1000,
           maxRetainBytes: 1024,
           keepCount: 2,
           statVolume: plentyFree,
