@@ -407,6 +407,7 @@ impl Fixture {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir(&root).expect("fixture root");
+        let root = std::fs::canonicalize(&root).expect("canonical fixture root");
         Self {
             root,
             namespace: TestNamespace::mint().expect("a test namespace"),
