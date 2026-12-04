@@ -1360,6 +1360,7 @@ mod tests {
         }
 
         async fn open_raw(&self) -> StorageProjectRuntimeHost<ReAdoptDirectoryHost> {
+            crate::sandbox::tests::name_launcher();
             StorageProjectRuntimeHost::open(
                 &self.checkout,
                 NativeBootstrapMode::Provision,
