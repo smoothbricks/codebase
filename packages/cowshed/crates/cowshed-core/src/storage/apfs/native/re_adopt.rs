@@ -1246,6 +1246,10 @@ mod tests {
         let root = crate::scratch_apfs::ScratchRoot::new("readopt-mbx-seed").unwrap();
         let store = root.path().join("store");
         fs::create_dir_all(&store).unwrap();
+        crate::blank_image::blank_image(
+            root.namespace(),
+            &cowshed_apfs::template::blank_template_path(&store, crate::blank_image::CAPACITY),
+        );
         let mut build = fixture.build();
         let mut source = fixture.source(None);
         let project = ProjectPaths::with_mount_root(

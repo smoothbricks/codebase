@@ -45,6 +45,8 @@ pub struct ApfsSubstrateConfig {
     /// The gateway control socket a release nudges (05_gateway.md, "Deleting released images");
     /// with none, the entry waits in `.deleting` for a gateway's start.
     pub cleanup: Option<std::sync::Arc<Path>>,
+    /// Grace window for unforced APFS detach before escalating to forced unmount on `Release`.
+    pub detach_grace: cowshed_apfs::DetachGrace,
 }
 
 impl ApfsSubstrateConfig {
@@ -59,6 +61,7 @@ impl ApfsSubstrateConfig {
             checkout_path: checkout_path.into(),
             capacity: DEFAULT_IMAGE_CAPACITY,
             cleanup: None,
+            detach_grace: cowshed_apfs::DetachGrace::default(),
         }
     }
 

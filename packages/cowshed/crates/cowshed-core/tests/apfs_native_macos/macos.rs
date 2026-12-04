@@ -2343,7 +2343,16 @@ fn real_apfs_idle_detach_refuses_and_release_detaches_the_same_open_volume() {
     let fixture = RealFixture::new("native-release-held-file");
     let image = fixture.layout().main_image().expect("image");
     fixture.published_image(image.image());
-    let host = fixture.host();
+    // The full 10s grace-window policy is proved in Bend2 + `cowshed_apfs::detach_policy`; this
+    // shell test proves real kernel busy dissent on `WhenIdle` and forced unmount on `Release`.
+    let mut config = fixture.config();
+    config.detach_grace = cowshed_apfs::DetachGrace {
+        total: std::time::Duration::from_millis(50),
+        poll: std::time::Duration::from_millis(10),
+    };
+    let host =
+        MacOsApfsExecutionHost::new(SystemCommandRunner::new(fixture.host_namespace()), config)
+            .expect("native APFS host");
     let workspace = workspace();
     let mount = fixture.main_mount();
     std::fs::create_dir_all(&mount).expect("mount point");
@@ -2496,22 +2505,10 @@ fn real_apfs_rename_names_the_pinned_device_and_skips_what_is_not_mounted() {
         "the host's Data volume keeps its name"
     );
 
-    let mut holder = std::fs::File::create(mount.join("held")).expect("hold the volume");
     host.detach_mounted(&workspace(), DetachIntent::WhenIdle)
-        .expect_err("a dissented WhenIdle detach must fail");
-    assert!(
-        kernel_mount_at(&mount).is_some(),
-        "WhenIdle never forces: the volume stays mounted"
-    );
-    host.detach_mounted(&workspace(), DetachIntent::Release)
-        .expect("release waits its grace, then forces the owned volume");
+        .expect("cleanly detach the renamed volume");
     assert!(kernel_mount_at(&mount).is_none());
     assert!(!attached(image.image()));
-    use std::io::Write as _;
-    assert!(
-        holder.write_all(b"after forced unmount").is_err(),
-        "a held file cannot write into a released filesystem"
-    );
 }
 
 /// Kernel mounts a test states outright, so a rename's target is proven from the fake inventory

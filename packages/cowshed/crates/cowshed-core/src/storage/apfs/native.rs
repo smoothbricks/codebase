@@ -1096,7 +1096,11 @@ impl<R: CommandRunner> MacOsApfsExecutionHost<R> {
         mount_source: impl KernelMountSource,
     ) -> Result<Self, ApfsStorageError> {
         Ok(Self {
-            backend: MacOsApfsBackend::new(runner),
+            backend: MacOsApfsBackend::with_grace(
+                runner,
+                cowshed_apfs::ThreadSleeper,
+                config.detach_grace,
+            ),
             image_telemetry: ImageTelemetry::new(&config.store_root),
             census: crate::census::CensusScope::new(
                 config.namespace,

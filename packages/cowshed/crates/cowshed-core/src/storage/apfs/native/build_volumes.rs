@@ -1537,9 +1537,16 @@ mod tests {
         )
         .unwrap();
         let namespace = HostNamespace::Test(namespace);
+        let mut config = ApfsSubstrateConfig::new(namespace, &store, root.join("checkout"));
+        // The full 10s grace-window policy is proved in Bend2 + `cowshed_apfs::detach_policy`;
+        // real-APFS shell tests verify real kernel busy dissent and forced escalation quickly.
+        config.detach_grace = cowshed_apfs::DetachGrace {
+            total: Duration::from_millis(50),
+            poll: Duration::from_millis(10),
+        };
         let host = MacOsApfsExecutionHost::with_mount_source(
             SystemCommandRunner::new(namespace),
-            ApfsSubstrateConfig::new(namespace, &store, root.join("checkout")),
+            config,
             mount_source,
         )
         .unwrap();
