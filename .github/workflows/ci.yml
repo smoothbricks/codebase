@@ -129,7 +129,8 @@ jobs:
 
       # Step 13
       - name: 📎 Upload trace DBs
-        if: always()
+        if: failure() || runner.debug == '1'
+        continue-on-error: true
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: trace-results-${{ github.run_id }}
@@ -138,7 +139,7 @@ jobs:
             ${{ job.status == 'failure' && format('{0}/project-graph.json', env.NX_WORKSPACE_DATA_DIRECTORY || '.nx/workspace-data') || '' }}
             ${{ job.status == 'failure' && format('{0}/d/daemon.log', env.NX_WORKSPACE_DATA_DIRECTORY || '.nx/workspace-data') || '' }}
           if-no-files-found: ignore
-          retention-days: 14
+          retention-days: 5
           include-hidden-files: true
 
       # --- Cleanup ------------------------------------------------------------

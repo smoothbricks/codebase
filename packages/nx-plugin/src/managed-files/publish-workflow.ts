@@ -31,6 +31,7 @@ import {
   remoteCacheJobEnvLines,
   sourceCheckoutsStepLines,
   TRACE_DB_ARTIFACT_GLOB,
+  TRACE_DB_RETENTION_DAYS,
 } from './ci-workflow.js';
 import { GITHUB_HOSTED_LINUX_RUNNER, renderRunsOnLine, type WorkflowRunsOn } from './github-runs-on.js';
 
@@ -698,10 +699,11 @@ function yamlLinesForStep(step: PublishWorkflowStep, options: PublishWorkflowDef
           `name: trace-results-${githubExpression('github.run_id')}`,
           `path: ${TRACE_DB_ARTIFACT_GLOB}`,
           'if-no-files-found: ignore',
-          'retention-days: 14',
+          `retention-days: ${TRACE_DB_RETENTION_DAYS}`,
           'include-hidden-files: true',
         ],
         'failure()',
+        true,
       );
     case PublishWorkflowStepKind.ValidateMonorepoConfig:
       // Scoped to the release's candidates: the build phase and the packed-package
