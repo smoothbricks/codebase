@@ -58,7 +58,7 @@
     },
     "packages/bend-emit": {
       "name": "@smoothbricks/bend-emit",
-      "version": "0.0.6-next.0",
+      "version": "0.0.6",
       "bin": {
         "bend-emit": "./bin/bend-emit.ts",
       },
