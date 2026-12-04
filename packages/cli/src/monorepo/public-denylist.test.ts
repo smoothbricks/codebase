@@ -576,6 +576,9 @@ describe('commit-time public denylist', () => {
     let unrecorded: Workspace;
     let adopted: Workspace;
     let adoptedUnrecorded: Workspace;
+    let siblingDenied: Workspace;
+    let siblingDeniedUnrecorded: Workspace;
+    let siblingDeniedRecord: SiblingProjectRecord | { failure: string };
     let host: Workspace;
 
     /** Withhold `path`'s listing (`mode` 0o100) or the whole directory (0o000) from this user until the suite ends. */
@@ -621,6 +624,12 @@ describe('commit-time public denylist', () => {
       withheldRecord = await recordSiblingProjects(written.root, environment());
       adopted = await adoptedCheckout('secret-consumer');
       adoptedUnrecorded = await adoptedCheckout();
+      // Parent can be listed, but probing a sibling's `.git` is withheld (as macOS Seatbelt does with EPERM).
+      siblingDenied = await checkout('secret-consumer/other-consumer');
+      await deny(join(siblingDenied.container, 'secret-consumer'), 0o000);
+      siblingDeniedUnrecorded = await checkout();
+      await deny(join(siblingDeniedUnrecorded.container, 'secret-consumer'), 0o000);
+      siblingDeniedRecord = await recordSiblingProjects(siblingDeniedUnrecorded.root, environment());
       // The host's view lists the parent: discovery decides there, never a record that names no project.
       host = await checkout('');
     });
@@ -638,6 +647,20 @@ describe('commit-time public denylist', () => {
 
     it('judges the recorded sibling projects when the view cannot reach the adopted project root', async () => {
       expect(await scanStaged(adopted)).toEqual({ outcome: 'denied', matches: 'staged:notes.txt:2:Secret-Consumer\n' });
+    });
+
+    it('judges the recorded sibling projects when the parent lists siblings whose .git probe is withheld', async () => {
+      expect(await scanStaged(siblingDenied)).toEqual({
+        outcome: 'denied',
+        matches: 'staged:notes.txt:2:Secret-Consumer\nstaged:notes.txt:3:Other-Consumer\n',
+      });
+      const reason = failureOf(await scanStaged(siblingDeniedUnrecorded));
+      expect(reason).toContain('secret-consumer/.git');
+      expect(reason).toContain('smoothbricks.siblingProjects');
+      if (!('failure' in siblingDeniedRecord)) {
+        throw new Error(`recorded from a view with withheld sibling: ${JSON.stringify(siblingDeniedRecord)}`);
+      }
+      expect(siblingDeniedRecord.failure).toContain('secret-consumer/.git');
     });
 
     it('records on the host the projects beside the checkout, once, which a view that cannot list them judges', async () => {
