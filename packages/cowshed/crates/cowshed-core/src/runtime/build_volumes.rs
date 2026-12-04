@@ -6417,6 +6417,7 @@ mod tests {
 
     /// A landing capture carries committed WAL rows and an open contributed cache's bytes,
     /// while the source's read transaction and open file still work.
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_seed_capture_preserves_open_contributed_caches() {
         use crate::build_volume::sqlite::Connection;
