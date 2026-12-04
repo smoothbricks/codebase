@@ -43,6 +43,8 @@ use cowshed_apfs::store_lock::LockMode;
 type Host = super::storage_host::NativeHost;
 
 mod capacity_policy;
+#[cfg(test)]
+mod capacity_test_host;
 mod compaction;
 mod nx_clear;
 mod reseed;
@@ -5326,32 +5328,20 @@ mod tests {
         );
     }
 
-    /// The bytes the filesystem mounted at `mount` holds, as the kernel reports them.
-    #[cfg(target_os = "macos")]
-    fn filesystem_bytes(mount: &Path) -> u64 {
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(mount.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `statfs` writes only into `stat`, a zeroed plain-data struct of its own type,
-        // and reads `path`, a NUL-terminated string that outlives the call.
-        let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
-        // SAFETY: as above.
-        assert_eq!(unsafe { libc::statfs(path.as_ptr(), &raw mut stat) }, 0);
-        stat.f_blocks * u64::from(stat.f_bsize)
-    }
-
-    /// `cowshed resize --build` on real APFS: the linked volume grows, its seed grows with it, so
-    /// a fork made afterwards inherits the new capacity. Kept to one resize: each one reads the
-    /// image's limits through `diskutil`, which stalls for seconds under a loaded test run.
-    #[cfg(target_os = "macos")]
+    /// `cowshed resize --build` orchestration: non-growing capacity refuses as usage, a busy
+    /// volume refuses as conflict leaving capacity unchanged, and a successful resize grows both
+    /// the linked volume and its seed so a later fork inherits the new capacity. Real APFS
+    /// container growth is proved in `apfs_native_macos::real_apfs_resize_and_defrag_scenario_*`.
     #[tokio::test]
-    async fn real_apfs_build_resize_grows_the_volume_and_seed_so_a_later_fork_inherits_it() {
+    async fn directory_build_resize_grows_the_volume_and_seed_so_a_later_fork_inherits_it() {
+        use super::capacity_test_host::CapacityDirectoryHost;
         use crate::capabilities::BuildStatePath;
         use crate::storage::apfs::ApfsSubstrateConfig;
-        use cowshed_apfs::SystemCommandRunner;
-        use cowshed_os::namespace::HostNamespace;
-        const GIB: u64 = ImageCapacity::GIBIBYTE;
+        use cowshed_os::namespace::{HostNamespace, TestNamespace};
 
-        let root = crate::scratch_apfs::ScratchRoot::new("build-resize").expect("scratch root");
+        let root = crate::scratch_directory::ScratchRoot::new("build-resize")
+            .expect("scratch directory root");
+        let namespace = TestNamespace::mint().expect("a test namespace");
         let store = root.path().join("store");
         fs::create_dir_all(&store).unwrap();
         let project = ProjectPaths::with_mount_root(
@@ -5361,14 +5351,11 @@ mod tests {
         )
         .unwrap();
         let host = Arc::new(
-            MacOsApfsExecutionHost::new(
-                SystemCommandRunner::new(HostNamespace::Test(root.namespace())),
-                ApfsSubstrateConfig::new(
-                    HostNamespace::Test(root.namespace()),
-                    &store,
-                    root.path().join("checkout"),
-                ),
-            )
+            CapacityDirectoryHost::new(ApfsSubstrateConfig::new(
+                HostNamespace::Test(namespace),
+                &store,
+                root.path().join("checkout"),
+            ))
             .unwrap(),
         );
         let layout = BuildVolumeLayout::new(&project).unwrap();
@@ -5400,7 +5387,16 @@ mod tests {
                 incarnation: main.incarnation.clone(),
             },
         );
-        let mount = test_volume(&host, &layout, &live, 1, &registration);
+        let (mount, claim) = host
+            .create_build_volume(
+                &layout,
+                &live,
+                ImageCapacity::from_gibibytes(1),
+                &registration,
+            )
+            .unwrap();
+        layout.publish(&live, &registration).unwrap();
+        drop(claim);
         BuildVolumeState {
             paths: vec![BuildStatePath::new(".nx/workspace-data", ".nx/workspace-data").unwrap()],
             fingerprint: None,
@@ -5410,6 +5406,7 @@ mod tests {
         .write(&mount)
         .unwrap();
         link::point(&main_checkout, &mount).unwrap();
+
         // Both refusals use the same live volume before the successful resize.
         let refused = volumes
             .resize(
@@ -5420,7 +5417,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(refused.code, crate::ErrorCode::Usage, "{refused}");
-        let held = fs::File::create(mount.join("held")).unwrap();
+        host.set_busy(&live, true);
         let refused = volumes
             .resize(
                 main.clone(),
@@ -5435,12 +5432,13 @@ mod tests {
             ImageCapacity::from_gibibytes(1),
             "refusals leave the original capacity"
         );
-        drop(held);
+        host.set_busy(&live, false);
 
+        let seed_id = BuildVolumeId::mint();
         host.clone_build_volume(
             &layout,
             &live,
-            &BuildVolumeId::mint(),
+            &seed_id,
             &registered(BuildVolumeRecord::new(
                 None,
                 BuildVolumeRole::Seed {
@@ -5450,7 +5448,10 @@ mod tests {
             )),
         )
         .expect("seed main");
-        assert!(filesystem_bytes(&mount) <= GIB);
+        assert_eq!(
+            host.build_volume_capacity(&layout, &seed_id).unwrap(),
+            ImageCapacity::from_gibibytes(1)
+        );
 
         let grown = volumes
             .resize(
@@ -5461,14 +5462,15 @@ mod tests {
             .await
             .expect("grow main's build volume");
         assert_eq!(grown.previous, ImageCapacity::from_gibibytes(1));
-        assert!(
-            grown.capacity >= ImageCapacity::from_gibibytes(2),
-            "{grown:?}"
+        assert_eq!(grown.capacity, ImageCapacity::from_gibibytes(2));
+        assert_eq!(
+            host.build_volume_capacity(&layout, &live).unwrap(),
+            ImageCapacity::from_gibibytes(2)
         );
-        assert!(
-            filesystem_bytes(&mount) > 3 * GIB / 2,
-            "the remounted volume's filesystem grew: {}",
-            filesystem_bytes(&mount)
+        assert_eq!(
+            host.build_volume_capacity(&layout, &seed_id).unwrap(),
+            ImageCapacity::from_gibibytes(2),
+            "main's seed grew alongside its linked volume"
         );
         assert_eq!(
             volumes.layout.linked(&main_checkout).unwrap(),
@@ -5499,10 +5501,10 @@ mod tests {
             .await
             .expect("fork from main's seed")
             .expect("main has a seed");
-        assert!(
-            filesystem_bytes(&layout.mount(&forked)) > 3 * GIB / 2,
-            "the fork inherited the grown seed: {}",
-            filesystem_bytes(&layout.mount(&forked))
+        assert_eq!(
+            host.build_volume_capacity(&layout, &forked).unwrap(),
+            ImageCapacity::from_gibibytes(2),
+            "the fork inherited the grown seed capacity"
         );
 
         for id in layout.list().unwrap() {
@@ -6415,13 +6417,12 @@ mod tests {
 
     /// A landing capture carries committed WAL rows and an open contributed cache's bytes,
     /// while the source's read transaction and open file still work.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn real_apfs_seed_capture_preserves_open_contributed_caches() {
+    async fn directory_seed_capture_preserves_open_contributed_caches() {
         use crate::build_volume::sqlite::Connection;
         use std::io::Write as _;
 
-        let scratch = Scratch::new("seed-open-caches");
+        let scratch = Scratch::directory("seed-open-caches");
         let (checkout, _, mount) = scratch.linked_checkout("topic", 1);
         let target_checkout = scratch.root.path().join("main");
         fs::create_dir_all(target_checkout.join(".cowshed")).unwrap();
@@ -6506,7 +6507,7 @@ mod tests {
                     &registered(BuildVolumeRecord::new(Some(tree), linked("fork"))),
                 )
                 .unwrap();
-            let (fork_mount, _) = scratch
+            let fork_mount = scratch
                 .host
                 .mount_build_volume(&scratch.layout, &fork)
                 .unwrap();
@@ -8616,12 +8617,6 @@ fn main() {
     async fn directory_a_fork_of_a_source_a_job_writes_keeps_the_seed() {
         a_fork_of_a_source_a_job_writes_keeps_the_seed(Scratch::directory("build-busy-fork")).await;
     }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn real_apfs_a_fork_of_a_source_a_job_writes_keeps_the_seed() {
-        a_fork_of_a_source_a_job_writes_keeps_the_seed(Scratch::new("build-busy-fork")).await;
-    }
     //#endregion smoo/cowshed!n/reseed-skip-by-hold
     /// An external land (16_build_volumes.md, "Which volume a seed holds"): main's branch moves
     /// by plain git to the tree `lander` has checked out, and `lander`'s build volume holds a
@@ -9220,10 +9215,30 @@ fn main() {
     /// smaller than the target's grows to the target's capacity while it is quiet, before the
     /// seed is frozen from it, so the target and every later fork end at the larger capacity. A
     /// landing volume already larger keeps its own.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn real_apfs_adoption_ends_at_the_larger_of_the_two_capacities() {
-        let scratch = Scratch::new("build-adopt-capacity");
+    async fn directory_adoption_ends_at_the_larger_of_the_two_capacities() {
+        use super::capacity_test_host::CapacityDirectoryHost;
+
+        let scratch = Scratch::with_root(
+            FixtureRoot::Directory(
+                crate::scratch_directory::ScratchRoot::new("build-adopt-capacity")
+                    .expect("scratch directory root"),
+            ),
+            CapacityDirectoryHost::new,
+            |host, layout, id, gib, registration| {
+                let (mount, claim) = host
+                    .create_build_volume(
+                        layout,
+                        id,
+                        ImageCapacity::from_gibibytes(gib),
+                        registration,
+                    )
+                    .expect("create a capacity-tracked directory build volume");
+                layout.publish(id, registration).unwrap();
+                drop(claim);
+                mount
+            },
+        );
         let capacity = |id: &BuildVolumeId| {
             scratch
                 .host

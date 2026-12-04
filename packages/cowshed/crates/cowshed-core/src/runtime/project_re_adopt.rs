@@ -1184,13 +1184,214 @@ fn retained_image(retained: &Path, stem: &str) -> PathBuf {
 }
 
 #[cfg(test)]
+#[path = "project_re_adopt/test_host.rs"]
+mod test_host;
+
+#[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+    use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use cowshed_gateway_types::{DaemonStatus, WorkspaceSession};
+    use cowshed_os::namespace::TestNamespace;
+    use cowshed_os::process::Holder;
+    use cowshed_os::test_backstop::CommandBackstop as _;
 
     use super::require_checkout_of;
+    use super::test_host::{
+        ReAdoptDirectoryHost, ReAdoptFaults, register_faults, unregister_faults,
+    };
+    use crate::api::dto::{AdoptOptions, GitOid, LandTurnQueue};
+    use crate::build_volume::BuildVolumeLayout;
     use crate::error::ErrorCode;
+    use crate::gateway_inventory::{
+        GatewayStoreBackend, NativeGatewayInventory, forming_re_adoption_checkout,
+    };
+    use crate::gateway_sessions::{ControlRefusal, GatewayControl, GatewayStatusError};
     use crate::git::RemoteUrl;
+    use crate::metadata::{DetachedWorkspaceMetadata, WorkspaceName, append_suffix, sidecar_path};
     use crate::repository::RepoId;
+    use crate::runtime::project::{
+        BindingRemoteValidation, ProjectRuntimeHost, RecoveryScope, RuntimeServices,
+        StorageProjectRuntimeHost, continuity_from_environment,
+    };
+    use crate::runtime::verb_spans::VerbNotes;
+    use crate::storage::StorageLayout;
+    use crate::storage::apfs::COMPANION_SUFFIX;
+    use crate::storage::bootstrap::native::NativeBootstrapMode;
+    use crate::storage::bootstrap::{CanonicalRoots, ValidatedHostStorage};
+    use crate::storage::recovery::{
+        LifecycleIntent, LifecycleIntentCompletion, LifecycleIntentJournal, ReAdoptMain,
+    };
+
+    const REMOTE: &str = "https://github.com/fixture/dispatch.git";
+    const DECLARED_STATE: &str = "third_party/tool";
+
+    struct AbsentGateway;
+
+    #[async_trait]
+    impl GatewayControl for AbsentGateway {
+        async fn status(&self) -> std::result::Result<DaemonStatus, GatewayStatusError> {
+            Err(GatewayStatusError::Absent)
+        }
+        async fn install(
+            &self,
+            _session: &WorkspaceSession,
+        ) -> std::result::Result<(), ControlRefusal> {
+            Ok(())
+        }
+        async fn remove(
+            &self,
+            _workspace_id: &str,
+            _expected_revision: u64,
+        ) -> std::result::Result<(), ControlRefusal> {
+            Ok(())
+        }
+        async fn land_turns(&self) -> std::result::Result<Vec<LandTurnQueue>, GatewayStatusError> {
+            Err(GatewayStatusError::Absent)
+        }
+        async fn session_current(
+            &self,
+            _workspace_id: &str,
+            _revision: u64,
+        ) -> crate::Result<bool> {
+            Ok(false)
+        }
+    }
+
+    fn absent_gateway(_: &ValidatedHostStorage) -> crate::Result<Box<dyn GatewayControl>> {
+        Ok(Box::new(AbsentGateway))
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let output = crate::git::git_command_at(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output_bounded()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} in {} failed: {}",
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("utf8 git stdout")
+            .trim()
+            .to_owned()
+    }
+
+    struct ReAdoptFixture {
+        root: crate::scratch_directory::ScratchRoot,
+        checkout: PathBuf,
+        storage: ValidatedHostStorage,
+        repo: RepoId,
+        faults: Arc<Mutex<ReAdoptFaults>>,
+    }
+
+    impl ReAdoptFixture {
+        fn new(label: &str) -> Self {
+            let root =
+                crate::scratch_directory::ScratchRoot::new(label).expect("scratch directory root");
+            let checkout = root.path().join("checkout");
+            let store = root.path().join("store");
+            let home = root.path().join("home");
+            for dir in [&checkout, &store, &home] {
+                fs::create_dir_all(dir).expect("create fixture dir");
+            }
+            fs::write(
+                checkout.join(".cowshed.toml"),
+                format!("[build]\ncapacity = \"1g\"\nstate = [\"{DECLARED_STATE}\"]\n"),
+            )
+            .expect("write .cowshed.toml");
+            fs::write(checkout.join("tracked"), b"initial\n").expect("write tracked");
+            git(&checkout, &["init", "-q", "-b", "main"]);
+            git(&checkout, &["remote", "add", "origin", REMOTE]);
+            git(&checkout, &["add", "."]);
+            git(&checkout, &["commit", "-q", "-m", "initial"]);
+
+            let faults = Arc::new(Mutex::new(ReAdoptFaults::default()));
+            register_faults(&store, Arc::clone(&faults));
+            let namespace = TestNamespace::mint().expect("test namespace");
+            let storage = ValidatedHostStorage::new(
+                home,
+                Vec::new(),
+                CanonicalRoots::fixture(namespace, store, crate::calm_pressure::calm()),
+            );
+            Self {
+                root,
+                checkout,
+                storage,
+                repo: RepoId::parse("fixture/dispatch").expect("repo id"),
+                faults,
+            }
+        }
+
+        fn storage_layout(&self) -> StorageLayout {
+            StorageLayout::new(self.storage.store(), &self.repo).expect("storage layout")
+        }
+
+        fn build_layout(&self) -> BuildVolumeLayout {
+            BuildVolumeLayout::new(self.storage_layout().project()).expect("build layout")
+        }
+
+        fn main_image(&self) -> PathBuf {
+            self.storage_layout()
+                .project()
+                .project_root
+                .join("main.dmg")
+        }
+
+        fn journal_path(&self) -> PathBuf {
+            self.storage_layout()
+                .project()
+                .project_root
+                .join("lifecycle-intents.json")
+        }
+
+        fn pre_cowshed(&self) -> PathBuf {
+            PathBuf::from(format!("{}.pre-cowshed", self.checkout.display()))
+        }
+
+        async fn open_raw(&self) -> StorageProjectRuntimeHost<ReAdoptDirectoryHost> {
+            StorageProjectRuntimeHost::open(
+                &self.checkout,
+                NativeBootstrapMode::Provision,
+                Some(&self.repo),
+                RuntimeServices {
+                    continuity: continuity_from_environment().expect("continuity"),
+                    gateway_factory: absent_gateway,
+                    notes: VerbNotes::default(),
+                },
+                BindingRemoteValidation::Strict,
+                RecoveryScope::Workspaces([WorkspaceName::main()].into()),
+                Some(self.storage.clone()),
+                GatewayStoreBackend::Directory,
+                None,
+                ReAdoptDirectoryHost::open_registered,
+            )
+            .await
+            .expect("open re-adopt runtime host")
+        }
+
+        async fn open(&self) -> StorageProjectRuntimeHost<ReAdoptDirectoryHost> {
+            let mut host = self.open_raw().await;
+            host.recover().await.expect("recover runtime host");
+            host
+        }
+    }
+
+    impl Drop for ReAdoptFixture {
+        fn drop(&mut self) {
+            unregister_faults(self.storage.store());
+        }
+    }
 
     fn remote(name: &str, url: &str) -> RemoteUrl {
         RemoteUrl {
@@ -1229,5 +1430,629 @@ mod tests {
         let nested = require_checkout_of(Path::new("/work"), checkout, &own, &repo)
             .expect_err("a directory inside another repository is not a checkout root");
         assert_eq!(nested.code, ErrorCode::Conflict);
+    }
+
+    /// Re-adoption orchestration (`02_workspaces.md`, "Re-adoption: space reclamation"):
+    /// replaces main under a new incarnation, preserves tracked/untracked bytes, Git HEAD and
+    /// status, build volume identity, owner record, warm build contents, and `.pre-cowshed`,
+    /// retains the old main & build artifacts, and converges if build publication is replayed.
+    #[tokio::test]
+    async fn raw_re_adoption_preserves_build_identity_and_replays_published_build_loss() {
+        let fixture = ReAdoptFixture::new("readopt-raw");
+        let mut host = fixture.open().await;
+        host.adopt(AdoptOptions::default())
+            .await
+            .expect("initial adoption");
+
+        let layout = fixture.build_layout();
+        let main_volume = layout
+            .linked(&fixture.checkout)
+            .expect("read build link")
+            .expect("main links a build volume");
+        let mut record = layout
+            .read_record(&main_volume)
+            .expect("main's build record");
+        let warm = fixture.checkout.join(DECLARED_STATE).join("build");
+        fs::create_dir_all(&warm).unwrap();
+        fs::write(warm.join("build.ninja"), b"warm\n").unwrap();
+        fs::write(
+            fixture.checkout.join("tracked"),
+            b"changed before re-adoption\n",
+        )
+        .unwrap();
+        git(
+            &fixture.checkout,
+            &["commit", "-q", "-am", "change tracked"],
+        );
+        fs::write(fixture.checkout.join("notes.txt"), b"untracked notes\n").unwrap();
+        let head = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+        let pre_cowshed_head =
+            fs::read(fixture.pre_cowshed().join(".git/HEAD")).expect("retained tree");
+        record.tree = Some(
+            GitOid::new(git(&fixture.checkout, &["rev-parse", "HEAD^{tree}"])).expect("tree oid"),
+        );
+        layout
+            .write_record(&main_volume, &record)
+            .expect("record warm build tree");
+        fs::write(
+            layout.mount(&main_volume).join("published-cache"),
+            b"cached payload\n",
+        )
+        .unwrap();
+        let status = git(
+            &fixture.checkout,
+            &["status", "--porcelain", "--untracked-files=all"],
+        );
+        let old = DetachedWorkspaceMetadata::read_for_image(&fixture.main_image())
+            .expect("main sidecar")
+            .workspace_incarnation;
+
+        let (_, report) = host
+            .re_adopt_main(AdoptOptions::default())
+            .await
+            .expect("re-adoption succeeds");
+        let new = DetachedWorkspaceMetadata::read_for_image(&fixture.main_image())
+            .expect("replacement sidecar")
+            .workspace_incarnation;
+        assert_ne!(new, old, "replacement mints a new incarnation");
+        assert_eq!(report.replacement, new);
+        assert_eq!(
+            fs::read(fixture.checkout.join("tracked")).unwrap(),
+            b"changed before re-adoption\n"
+        );
+        assert_eq!(
+            fs::read(fixture.checkout.join("notes.txt")).unwrap(),
+            b"untracked notes\n"
+        );
+        assert_eq!(git(&fixture.checkout, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            git(
+                &fixture.checkout,
+                &[
+                    "--no-optional-locks",
+                    "status",
+                    "--porcelain",
+                    "--untracked-files=all",
+                ]
+            ),
+            status
+        );
+        assert_eq!(
+            layout.linked(&fixture.checkout).unwrap(),
+            Some(main_volume.clone()),
+            "build volume keeps its identity"
+        );
+        assert_eq!(
+            layout.read_record(&main_volume).unwrap(),
+            record,
+            "owner record is carried verbatim"
+        );
+        assert_eq!(
+            fs::read(warm.join("build.ninja")).unwrap(),
+            b"warm\n",
+            "warm build state copied verbatim"
+        );
+        assert_eq!(
+            fs::read(layout.mount(&main_volume).join("published-cache")).unwrap(),
+            b"cached payload\n"
+        );
+        assert_eq!(
+            fs::read(fixture.pre_cowshed().join(".git/HEAD")).unwrap(),
+            pre_cowshed_head,
+            "original .pre-cowshed tree untouched"
+        );
+        let retained = fixture
+            .storage_layout()
+            .project()
+            .project_root
+            .join("retained");
+        for kept in [
+            retained.join(format!("main-{}.dmg", old.as_str())),
+            retained.join(format!("main-{}.dmg.grants.json", old.as_str())),
+            retained.join(format!("build-{}.dmg", main_volume.as_str())),
+            retained.join(format!("build-{}.dmg.json", main_volume.as_str())),
+        ] {
+            assert!(kept.exists(), "{} is retained", kept.display());
+        }
+        assert!(
+            layout
+                .seed_of(&WorkspaceName::main(), &new)
+                .unwrap()
+                .is_some(),
+            "replacement incarnation gets a seed"
+        );
+
+        // Published-build-loss replay: reopen with the journal reverted to unfinished after main
+        // is already published, while the published build is already in place; replay converges.
+        let journal = LifecycleIntentJournal::load(&fixture.journal_path()).unwrap();
+        let entry = journal
+            .get(&WorkspaceName::main())
+            .expect("recorded re-adopt")
+            .operation
+            .clone();
+        LifecycleIntentJournal::update(&crate::census::this_test(), &fixture.journal_path(), |j| {
+            j.begin(entry);
+            j.mark_mutating(&WorkspaceName::main())
+        })
+        .unwrap();
+        drop(host);
+        // Opening with `recover()` replays and completes the unfinished published-phase intent.
+        let _replayed = fixture.open().await;
+        assert_eq!(
+            DetachedWorkspaceMetadata::read_for_image(&fixture.main_image())
+                .unwrap()
+                .workspace_incarnation,
+            new
+        );
+        assert_eq!(
+            fs::read(layout.mount(&main_volume).join("published-cache")).unwrap(),
+            b"cached payload\n"
+        );
+        assert_eq!(
+            LifecycleIntentJournal::load(&fixture.journal_path())
+                .unwrap()
+                .get(&WorkspaceName::main())
+                .unwrap()
+                .completion,
+            Some(LifecycleIntentCompletion::Workspace(new))
+        );
+    }
+
+    /// Interrupted re-adoption resumes the recorded replacement without starting a second one,
+    /// and `forming_re_adoption_root` / `forming_re_adoption_checkout` strictly identify it.
+    #[tokio::test]
+    async fn re_adopt_resumes_an_interrupted_replacement_without_a_second_one() {
+        let fixture = ReAdoptFixture::new("readopt-resume");
+        let mut host = fixture.open().await;
+        host.adopt(AdoptOptions::default())
+            .await
+            .expect("initial adoption");
+        let layout = fixture.build_layout();
+        let main_volume = layout.linked(&fixture.checkout).unwrap().unwrap();
+        let warm = fixture.checkout.join(DECLARED_STATE).join("build");
+        fs::create_dir_all(&warm).unwrap();
+        fs::write(warm.join("build.ninja"), b"warm\n").unwrap();
+        let head = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+
+        // Plant a publication blocker right after main's checkout is vacated so build copy
+        // completes and publication refuses at `require_vacant_checkout`.
+        fixture.faults.lock().unwrap().plant_publication_blocker = Some((
+            "publication-blocker".to_owned(),
+            b"operator data\n".to_vec(),
+        ));
+        let refused = host
+            .re_adopt_main(AdoptOptions::default())
+            .await
+            .expect_err("publication blocker refuses prepublication handoff");
+        assert!(
+            refused
+                .message
+                .contains("the checkout a replacement mounts on"),
+            "{refused}"
+        );
+        drop(host);
+
+        let journal = LifecycleIntentJournal::load(&fixture.journal_path()).unwrap();
+        let interrupted = journal.get(&WorkspaceName::main()).expect("recorded");
+        assert!(interrupted.completion.is_none());
+        let LifecycleIntent::ReAdopt { source, .. } = &interrupted.operation else {
+            panic!("expected ReAdopt intent");
+        };
+        let replacement = source.replacement.clone();
+        let ReAdoptMain::Retained(source_image) = &source.main else {
+            panic!("expected retained main");
+        };
+        let replacement_build = source.build.as_ref().expect("recorded build");
+        assert!(replacement_build.replacement_image.exists());
+        assert!(!fixture.main_image().exists());
+        assert!(source_image.retained.exists());
+        assert!(replacement_build.image.retained.exists());
+        assert!(!fixture.checkout.join(".git").exists());
+        assert_eq!(
+            fs::read(fixture.checkout.join("publication-blocker")).unwrap(),
+            b"operator data\n"
+        );
+        fs::remove_file(fixture.checkout.join("publication-blocker")).unwrap();
+
+        let inventory = NativeGatewayInventory::new(fixture.storage.clone());
+        assert_eq!(
+            inventory
+                .forming_re_adoption_root(&fixture.checkout)
+                .await
+                .unwrap(),
+            Some(fixture.checkout.clone())
+        );
+        let unrelated = fixture.root.path().join("unrelated-empty");
+        fs::create_dir(&unrelated).unwrap();
+        assert_eq!(
+            inventory
+                .forming_re_adoption_root(&unrelated)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            forming_re_adoption_checkout(
+                &fixture.storage_layout(),
+                &RepoId::parse("other/dispatch").unwrap(),
+                &fixture.checkout,
+            )
+            .unwrap(),
+            None
+        );
+        let retained_dir = fixture
+            .storage_layout()
+            .project()
+            .project_root
+            .join("retained");
+        let retained_before: BTreeSet<_> = fs::read_dir(&retained_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+
+        // Resuming via `re_adopt_main` completes the exact same replacement without creating a
+        // second retained copy.
+        let mut resumed = fixture.open_raw().await;
+        let (_, report) = resumed
+            .re_adopt_main(AdoptOptions::default())
+            .await
+            .expect("resumed re-adoption completes");
+        assert_eq!(report.replacement, replacement);
+        let retained_after: BTreeSet<_> = fs::read_dir(&retained_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(retained_after, retained_before);
+        assert_eq!(git(&fixture.checkout, &["rev-parse", "HEAD"]), head);
+        assert_eq!(fs::read(warm.join("build.ninja")).unwrap(), b"warm\n");
+        assert_eq!(layout.linked(&fixture.checkout).unwrap(), Some(main_volume));
+        let done = LifecycleIntentJournal::load(&fixture.journal_path()).unwrap();
+        assert_eq!(
+            done.get(&WorkspaceName::main()).unwrap().completion,
+            Some(LifecycleIntentCompletion::Workspace(replacement))
+        );
+    }
+
+    /// Missing main image recovery (`02_workspaces.md`, "Missing main image"):
+    /// refuses when a holder holds the build volume; recovers an empty build volume when both
+    /// main and its build are gone; preserves a surviving build volume's id/record/warm bytes
+    /// when only main is gone; and rerecords live Git commits when a missing-main copy is
+    /// refused and later replayed.
+    #[tokio::test]
+    async fn missing_main_recovers_empty_and_surviving_builds_and_replays_live_work() {
+        let fixture = ReAdoptFixture::new("readopt-missing");
+        let mut host = fixture.open().await;
+        host.adopt(AdoptOptions::default())
+            .await
+            .expect("initial adoption");
+        let layout = fixture.build_layout();
+        let main_volume = layout.linked(&fixture.checkout).unwrap().unwrap();
+        fs::write(
+            layout.mount(&main_volume).join("discarded-cache"),
+            b"old cached payload\n",
+        )
+        .unwrap();
+
+        // Phase A: holder on main's build volume refuses re-adoption as Conflict.
+        fixture.faults.lock().unwrap().holders.insert(
+            layout.mount(&main_volume),
+            vec![Holder {
+                pid: 4242,
+                command: "cargo".to_owned(),
+            }],
+        );
+        let held_err = host
+            .re_adopt_main(AdoptOptions::default())
+            .await
+            .expect_err("held build volume refuses re-adopt");
+        assert_eq!(held_err.code, ErrorCode::Conflict, "{held_err}");
+        fixture.faults.lock().unwrap().holders.clear();
+
+        // Establish completed re-adoption journal authority.
+        host.re_adopt_main(AdoptOptions::default())
+            .await
+            .expect("healthy re-adoption");
+        let pre_cowshed_head = fs::read(fixture.pre_cowshed().join(".git/HEAD")).unwrap();
+        let healthy = LifecycleIntentJournal::load(&fixture.journal_path()).unwrap();
+        let LifecycleIntent::ReAdopt {
+            source: healthy_source,
+            ..
+        } = &healthy.get(&WorkspaceName::main()).unwrap().operation
+        else {
+            panic!("expected ReAdopt");
+        };
+        let retained_build = healthy_source
+            .build
+            .as_ref()
+            .unwrap()
+            .image
+            .retained
+            .clone();
+
+        // Commit work unique to this checkout, then clone a plain source copy before losing main.
+        fs::write(
+            fixture.checkout.join("tracked"),
+            b"changed before recovery\n",
+        )
+        .unwrap();
+        git(
+            &fixture.checkout,
+            &["commit", "-q", "-am", "change tracked"],
+        );
+        let lost_incarnation = DetachedWorkspaceMetadata::read_for_image(&fixture.main_image())
+            .unwrap()
+            .workspace_incarnation;
+        let plain_source = fixture.root.path().join("plain-source");
+        git(
+            fixture.root.path(),
+            &[
+                "clone",
+                "-q",
+                fixture.checkout.to_str().unwrap(),
+                plain_source.to_str().unwrap(),
+            ],
+        );
+        drop(host);
+
+        // Phase B: lose main's image+sidecar+key AND build volume+record+retained build.
+        let lose_main = || {
+            for path in [
+                fixture.main_image(),
+                sidecar_path(&fixture.main_image()),
+                append_suffix(&fixture.main_image(), COMPANION_SUFFIX),
+            ] {
+                if fs::symlink_metadata(&path).is_ok() {
+                    if fs::symlink_metadata(&path).unwrap().is_dir() {
+                        cowshed_os::fsio::remove_owned_tree(&path).unwrap();
+                    } else {
+                        fs::remove_file(&path).unwrap();
+                    }
+                }
+            }
+            if fixture.checkout.exists() {
+                cowshed_os::fsio::remove_owned_tree(&fixture.checkout).unwrap();
+            }
+        };
+        lose_main();
+        for lost_build in [
+            layout.image(&main_volume),
+            layout.mount(&main_volume),
+            layout.record(&main_volume),
+            retained_build.clone(),
+            append_suffix(&retained_build, ".json"),
+        ] {
+            if let Ok(meta) = fs::symlink_metadata(&lost_build) {
+                if meta.is_dir() {
+                    cowshed_os::fsio::remove_owned_tree(&lost_build).unwrap();
+                } else {
+                    fs::remove_file(&lost_build).unwrap();
+                }
+            }
+        }
+        git(
+            fixture.root.path(),
+            &[
+                "clone",
+                "-q",
+                plain_source.to_str().unwrap(),
+                fixture.checkout.to_str().unwrap(),
+            ],
+        );
+        git(&fixture.checkout, &["remote", "set-url", "origin", REMOTE]);
+        fs::write(fixture.checkout.join("tracked"), b"unstaged plain work\n").unwrap();
+        fs::write(
+            fixture.checkout.join("notes.txt"),
+            b"untracked plain work\n",
+        )
+        .unwrap();
+        let plain_head = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+
+        let mut recovered = fixture.open().await;
+        let (_, report) = recovered
+            .re_adopt_main(AdoptOptions::default())
+            .await
+            .expect("missing main with missing build recovers empty");
+        assert_ne!(report.replacement, lost_incarnation);
+        assert_eq!(git(&fixture.checkout, &["rev-parse", "HEAD"]), plain_head);
+        assert_eq!(
+            fs::read(fixture.checkout.join("tracked")).unwrap(),
+            b"unstaged plain work\n"
+        );
+        assert_eq!(
+            fs::read(fixture.checkout.join("notes.txt")).unwrap(),
+            b"untracked plain work\n"
+        );
+        assert_eq!(
+            layout.linked(&fixture.checkout).unwrap(),
+            Some(main_volume.clone())
+        );
+        assert!(
+            !layout.mount(&main_volume).join("discarded-cache").exists(),
+            "empty recovery does not resurrect lost cache bytes"
+        );
+        assert_eq!(
+            layout.read_record(&main_volume).unwrap().tree,
+            None,
+            "empty build record clears tree"
+        );
+        assert_eq!(
+            fs::read(fixture.pre_cowshed().join(".git/HEAD")).unwrap(),
+            pre_cowshed_head
+        );
+
+        // Phase C: lose main again, keeping the surviving build volume with warm bytes & tree.
+        let warm_tree = GitOid::new(git(&fixture.checkout, &["rev-parse", "HEAD^{tree}"])).unwrap();
+        let mut surviving_record = layout.read_record(&main_volume).unwrap();
+        surviving_record.tree = Some(warm_tree.clone());
+        layout
+            .write_record(&main_volume, &surviving_record)
+            .unwrap();
+        fs::write(
+            layout.mount(&main_volume).join("surviving-cache"),
+            b"kept warm\n",
+        )
+        .unwrap();
+        drop(recovered);
+        lose_main();
+        git(
+            fixture.root.path(),
+            &[
+                "clone",
+                "-q",
+                plain_source.to_str().unwrap(),
+                fixture.checkout.to_str().unwrap(),
+            ],
+        );
+        git(&fixture.checkout, &["remote", "set-url", "origin", REMOTE]);
+
+        let mut kept_host = fixture.open().await;
+        kept_host
+            .re_adopt_main(AdoptOptions::default())
+            .await
+            .expect("missing main with surviving build keeps it");
+        assert_eq!(
+            layout.linked(&fixture.checkout).unwrap(),
+            Some(main_volume.clone())
+        );
+        assert_eq!(
+            layout.read_record(&main_volume).unwrap().tree,
+            Some(warm_tree)
+        );
+        assert_eq!(
+            fs::read(layout.mount(&main_volume).join("surviving-cache")).unwrap(),
+            b"kept warm\n"
+        );
+
+        // Phase D: lose main, inject a copy refusal, commit live work on the plain checkout,
+        // then replay — rerecord_missing_main_git updates git_before and succeeds.
+        drop(kept_host);
+        lose_main();
+        git(
+            fixture.root.path(),
+            &[
+                "clone",
+                "-q",
+                plain_source.to_str().unwrap(),
+                fixture.checkout.to_str().unwrap(),
+            ],
+        );
+        git(&fixture.checkout, &["remote", "set-url", "origin", REMOTE]);
+        fixture.faults.lock().unwrap().refuse_next_copy_tree =
+            Some("injected copy failure".to_owned());
+        let mut live_host = fixture.open().await;
+        live_host
+            .re_adopt_main(AdoptOptions::default())
+            .await
+            .expect_err("injected copy failure leaves unfinished missing-main intent");
+        drop(live_host);
+
+        fs::write(
+            fixture.checkout.join("tracked"),
+            b"live work after refusal\n",
+        )
+        .unwrap();
+        git(&fixture.checkout, &["commit", "-q", "-am", "live work"]);
+        let new_live_head = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+
+        let mut replayed_live = fixture.open_raw().await;
+        replayed_live
+            .re_adopt_main(AdoptOptions::default())
+            .await
+            .expect("replay rerecords live git commit and succeeds");
+        assert_eq!(
+            git(&fixture.checkout, &["rev-parse", "HEAD"]),
+            new_live_head
+        );
+        assert_eq!(
+            fs::read(fixture.checkout.join("tracked")).unwrap(),
+            b"live work after refusal\n"
+        );
+    }
+
+    /// A resumed re-adoption whose retained build image was lost before publication discards
+    /// its unverifiable staged replacement copy and publishes the build volume empty, capturing
+    /// a fresh seed for the replacement incarnation.
+    #[tokio::test]
+    async fn resumed_re_adopt_whose_retained_build_is_gone_publishes_it_empty() {
+        let fixture = ReAdoptFixture::new("readopt-lost-build");
+        let mut host = fixture.open().await;
+        host.adopt(AdoptOptions::default())
+            .await
+            .expect("initial adoption");
+        let layout = fixture.build_layout();
+        let main_volume = layout.linked(&fixture.checkout).unwrap().unwrap();
+        fs::write(
+            layout.mount(&main_volume).join("lost-cache"),
+            b"cached payload\n",
+        )
+        .unwrap();
+        fs::write(fixture.checkout.join("tracked"), b"uncommitted work\n").unwrap();
+        let head = git(&fixture.checkout, &["rev-parse", "HEAD"]);
+        let status = git(&fixture.checkout, &["status", "--porcelain"]);
+
+        fixture.faults.lock().unwrap().plant_publication_blocker = Some((
+            "publication-blocker".to_owned(),
+            b"operator data\n".to_vec(),
+        ));
+        host.re_adopt_main(AdoptOptions::default())
+            .await
+            .expect_err("underlay blocks publication after build copy");
+        drop(host);
+
+        let journal = LifecycleIntentJournal::load(&fixture.journal_path()).unwrap();
+        let entry = journal.get(&WorkspaceName::main()).unwrap();
+        assert!(entry.completion.is_none());
+        let LifecycleIntent::ReAdopt { source, .. } = &entry.operation else {
+            panic!("expected ReAdopt");
+        };
+        let replacement = source.replacement.clone();
+        let build = source.build.clone().expect("recorded build");
+        assert!(build.replacement_image.exists());
+
+        // Lose the retained build image and old seeds' images while leaving their records.
+        cowshed_os::fsio::remove_owned_tree(&build.image.retained).unwrap();
+        for seed in &source.old_seeds {
+            if seed.retained.exists() {
+                cowshed_os::fsio::remove_owned_tree(&seed.retained).unwrap();
+            }
+        }
+        fs::remove_file(fixture.checkout.join("publication-blocker")).unwrap();
+
+        // Opening the project replays the unfinished re-adoption and publishes empty build.
+        let _resumed = fixture.open().await;
+
+        let done = LifecycleIntentJournal::load(&fixture.journal_path()).unwrap();
+        assert_eq!(
+            done.get(&WorkspaceName::main()).unwrap().completion,
+            Some(LifecycleIntentCompletion::Workspace(replacement.clone()))
+        );
+        assert_eq!(
+            DetachedWorkspaceMetadata::read_for_image(&fixture.main_image())
+                .unwrap()
+                .workspace_incarnation,
+            replacement
+        );
+        assert_eq!(git(&fixture.checkout, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&fixture.checkout, &["status", "--porcelain"]), status);
+        assert_eq!(
+            layout.linked(&fixture.checkout).unwrap(),
+            Some(main_volume.clone())
+        );
+        assert!(
+            !build.replacement_image.exists(),
+            "unverifiable staged copy is discarded"
+        );
+        assert!(
+            !layout.mount(&main_volume).join("lost-cache").exists(),
+            "build volume is published empty"
+        );
+        assert_eq!(layout.read_record(&main_volume).unwrap().tree, None);
+        assert!(
+            layout
+                .seed_of(&WorkspaceName::main(), &replacement)
+                .unwrap()
+                .is_some(),
+            "replacement incarnation gets a fresh seed"
+        );
     }
 }
