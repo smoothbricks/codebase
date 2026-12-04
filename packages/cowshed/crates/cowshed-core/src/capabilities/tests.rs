@@ -362,6 +362,27 @@ fn convention_checks_accept_symlinked_workspace_roots_and_still_reject_escapes()
     let linked_fp = tracked_manifest_fingerprint(&linked_workspace).unwrap();
     let real_fp = tracked_manifest_fingerprint(&real_workspace).unwrap();
     assert_eq!(linked_fp, real_fp);
+
+    // Non-existent synthetic workspaces must not fail capability detection eagerly.
+    let absent_workspace = scratch.join("never-created/repo");
+    let absent_env = absent_workspace.join(".cowshed");
+    let absent_runtime = absent_env.join("run");
+    assert!(!convention_file(&absent_workspace, &absent_workspace.join("Cargo.toml")).unwrap());
+    validate_project_directory(&absent_workspace, &absent_workspace.join("packages/app")).unwrap();
+    let detected = detect_for_workspace(&DetectionContext {
+        workspace_root: &absent_workspace,
+        project_root: &absent_workspace,
+        command_cwd: &absent_workspace,
+        home: &scratch,
+        repository_caches: &[],
+        environment_root: &absent_env,
+        runtime_dir: &absent_runtime,
+        trust_bundle: None,
+        program_directories: &[],
+        build_cache: None,
+    })
+    .unwrap();
+    assert!(detected.active.is_empty(), "{detected:?}");
 }
 
 fn merge_environment(

@@ -125,13 +125,22 @@ fn contained(workspace: &Path, path: &Path) -> Result<Option<PathBuf>> {
             component => lexical.push(component),
         }
     }
-    let canonical_workspace = super::canonical_workspace(workspace)?;
-    if !lexical.starts_with(workspace) && !lexical.starts_with(&canonical_workspace) {
+    let canonical_workspace = match std::fs::canonicalize(workspace) {
+        Ok(canonical) => Some(canonical),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(super::detection_error(workspace, error)),
+    };
+    let lexically_inside = lexical.starts_with(workspace)
+        || canonical_workspace
+            .as_deref()
+            .is_some_and(|canonical| lexical.starts_with(canonical));
+    if !lexically_inside {
         return Ok(None);
     }
     match std::fs::canonicalize(&lexical) {
-        Ok(resolved) => Ok(resolved
-            .starts_with(&canonical_workspace)
+        Ok(resolved) => Ok(canonical_workspace
+            .as_deref()
+            .is_some_and(|canonical| resolved.starts_with(canonical))
             .then_some(resolved)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(lexical)),
         Err(error) => Err(super::detection_error(&lexical, error)),

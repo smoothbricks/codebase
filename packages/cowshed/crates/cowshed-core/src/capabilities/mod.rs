@@ -754,7 +754,7 @@ fn reserved(name: &str) -> bool {
         || name.starts_with("GIT_CONFIG_VALUE_")
 }
 
-pub(super) fn canonical_workspace(workspace: &Path) -> Result<PathBuf> {
+fn canonical_workspace(workspace: &Path) -> Result<PathBuf> {
     fs::canonicalize(workspace).map_err(|error| detection_error(workspace, error))
 }
 
