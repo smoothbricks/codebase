@@ -1460,39 +1460,28 @@ mod tests {
     use crate::api::process::JobProcessSample;
     use cowshed_os::test_backstop::ChildBackstop as _;
 
-    /// A SIGKILL refusal names each survivor's kernel state: here a SIGSTOPped life, so the
-    /// refusal reads it as stopped with its nice and CPU time, and carries the SurvivedSigkill
-    /// cause.
     #[test]
     fn a_survived_sigkill_refusal_names_a_stopped_survivors_kernel_state() {
         use cowshed_os::fork_lock::Spawn as _;
-        let spawn_stopped_cat = |stdout: std::process::Stdio| -> std::process::Child {
-            let mut command = std::process::Command::new("cat");
-            command
-                .stdin(std::process::Stdio::piped())
-                .stdout(stdout)
-                .stderr(std::process::Stdio::null());
-            let child = command.spawn_locked().unwrap();
-            let pid = libc::pid_t::try_from(child.id()).unwrap();
-            // SAFETY: a stop sent to this test's own child.
-            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
-            // The kernel reports the stop to its parent: wait for that event, not a polled state.
-            let (waited, status) = cowshed_os::test_backstop::waitpid(pid, libc::WUNTRACED)
-                .expect("wait for the child's stop");
-            assert_eq!(waited, pid);
-            assert!(libc::WIFSTOPPED(status));
-            child
-        };
-        let pathless_count = |held: &str| -> usize {
-            held.rsplit_once("descriptors naming no path: ")
-                .unwrap_or_else(|| panic!("missing pathless descriptor count: {held}"))
-                .1
-                .parse()
-                .unwrap_or_else(|error| panic!("non-numeric pathless count in {held:?}: {error}"))
-        };
-
-        let mut child = spawn_stopped_cat(std::process::Stdio::null());
+        let mut command = std::process::Command::new("cat");
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // Close any non-CLOEXEC descriptors inherited from the test runner so the child's open
+        // table is strictly its own stdio (fd 0 pipe, fd 1/2 /dev/null) on every host.
+        crate::exec::prepare_child_descriptors(&mut command).unwrap();
+        let mut child = command.spawn_locked().unwrap();
         let pid = child.id();
+        let raw_pid = libc::pid_t::try_from(pid).unwrap();
+        // SAFETY: a stop sent to this test's own child.
+        assert_eq!(unsafe { libc::kill(raw_pid, libc::SIGSTOP) }, 0);
+        // The kernel reports the stop to its parent: wait for that event, not a polled state.
+        let (waited, status) = cowshed_os::test_backstop::waitpid(raw_pid, libc::WUNTRACED)
+            .expect("wait for the child's stop");
+        assert_eq!(waited, raw_pid);
+        assert!(libc::WIFSTOPPED(status));
+
         let refusal = survived_sigkill_refusal(TreeOwner::Spare, &[pid], KILL_JOIN);
         let message = refusal.to_string();
         assert!(message.contains(&format!("pid {pid} stopped")), "{message}");
@@ -1503,33 +1492,11 @@ mod tests {
             "{message}"
         );
         assert!(refusal.survivors_were_killed(), "{message}");
-        // What an uninterruptible survivor's refusal adds: named file descriptors (`/dev/null` on
-        // stdout/stderr) and the count of pathless descriptors (the stdin pipe, plus any
-        // non-CLOEXEC pathless descriptor inherited from the test runner). Comparing against a
-        // second stopped child whose stdout is also a pipe proves the count advances by 1 when
-        // fd 1 moves from a named file to a pipe.
-        let held_one = held_open(libc::pid_t::try_from(pid).unwrap());
-        assert!(
-            held_one.contains("fd 1 /dev/null, fd 2 /dev/null"),
-            "{held_one}"
-        );
-        assert!(!held_one.contains("fd 0 "), "{held_one}");
-        let pathless_one = pathless_count(&held_one);
-        assert!(pathless_one >= 1, "{held_one}");
-
-        let mut two_pipes = spawn_stopped_cat(std::process::Stdio::piped());
-        let held_two = held_open(libc::pid_t::try_from(two_pipes.id()).unwrap());
-        assert!(held_two.contains("fd 2 /dev/null"), "{held_two}");
-        assert!(!held_two.contains("fd 0 "), "{held_two}");
-        assert!(!held_two.contains("fd 1 "), "{held_two}");
         assert_eq!(
-            pathless_count(&held_two),
-            pathless_one + 1,
-            "adding a stdout pipe must advance pathless descriptors by 1: one={held_one:?}, two={held_two:?}"
+            held_open(raw_pid),
+            "holding [fd 1 /dev/null, fd 2 /dev/null], descriptors naming no path: 1"
         );
 
-        two_pipes.kill().unwrap();
-        assert!(!two_pipes.wait_bounded().unwrap().success());
         child.kill().unwrap();
         assert!(!child.wait_bounded().unwrap().success());
     }
