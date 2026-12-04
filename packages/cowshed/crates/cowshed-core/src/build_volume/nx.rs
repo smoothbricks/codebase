@@ -21,6 +21,12 @@ use crate::api::dto::UnattributedRun;
 /// `daemon/tmp-dir.js`). It names one checkout's process and socket, so it never travels.
 pub const DAEMON_DIRECTORY: &str = "d";
 const DAEMON_RECORD: &str = "server-process.json";
+/// Prefix and extension of Nx's native file-hash archive (`nx_files_v2.nxt`) inside
+/// `workspace-data` (pinned Nx 24.0.6, `native/workspace/files_hashing.rs`). On Unix the archive
+/// keys each file by whole-second mtime without size or nanoseconds, so one checkout's archive
+/// never travels to another.
+pub const FILE_ARCHIVE_PREFIX: &str = "nx_files";
+pub const FILE_ARCHIVE_EXTENSION: &str = ".nxt";
 /// The run summary Nx's `StoreRunInformationLifeCycle` writes into its cache directory after
 /// every `run`/`run-many` (pinned Nx 24.0.6, `tasks-runner/life-cycles/store-run-information-life-cycle.js`).
 pub const RUN_SUMMARY: &str = "run.json";
@@ -164,6 +170,37 @@ pub fn discard_daemon_records(volume: &Path, state: &BuildVolumeState) -> io::Re
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// Delete every Nx native file-hash archive (`nx_files*.nxt`) in the volume: on Unix Nx caches
+/// each file's hash beside its whole-second mtime (without size or nanoseconds), so an archive
+/// built against one checkout's tree must never travel to another (rule "One Nx state per
+/// checkout"). Leaves `nx_files.lock`, task databases and other `workspace-data` files intact.
+pub fn discard_file_archives(volume: &Path, state: &BuildVolumeState) -> io::Result<()> {
+    for data in state.nx_workspace_data() {
+        let directory = volume.join(data);
+        let entries = match fs::read_dir(&directory) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !name.starts_with(FILE_ARCHIVE_PREFIX) || !name.ends_with(FILE_ARCHIVE_EXTENSION) {
+                continue;
+            }
+            match fs::remove_file(entry.path()) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     Ok(())
@@ -1421,6 +1458,30 @@ mod tests {
         discard_daemon_records(&root, &state()).unwrap();
         assert!(!root.join("nx/workspace-data/d").exists());
         discard_daemon_records(&root, &state()).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn file_archives_are_discarded_without_touching_locks_or_databases() {
+        let root = scratch("file-archives");
+        let data = root.join("nx/workspace-data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("nx_files_v2.nxt"), b"stale-archive-v2").unwrap();
+        fs::write(data.join("nx_files_v3.nxt"), b"stale-archive-v3").unwrap();
+        fs::write(data.join("nx_files.lock"), b"").unwrap();
+        fs::write(data.join("ABC-v3.db"), b"db").unwrap();
+        fs::write(data.join("other.nxt"), b"keep").unwrap();
+
+        discard_file_archives(&root, &state()).unwrap();
+        assert!(!data.join("nx_files_v2.nxt").exists());
+        assert!(!data.join("nx_files_v3.nxt").exists());
+        assert!(data.join("nx_files.lock").exists());
+        assert!(data.join("ABC-v3.db").exists());
+        assert!(data.join("other.nxt").exists());
+        // Idempotent when archives or workspace-data are already absent.
+        discard_file_archives(&root, &state()).unwrap();
+        fs::remove_dir_all(&data).unwrap();
+        discard_file_archives(&root, &state()).unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
 

@@ -940,24 +940,26 @@ workspace. All sources use one mint path, carrying edits and untracked files war
    writer, as Nx does, so its shared-memory writes are expected; only the read-only advisor never opens a live database
    ("Read-only cache-reuse advisor"). A project without Nx has no task database and takes no SQLite step.
 4. Delete `nx/workspace-data/d` in the new build volume: a daemon record names another checkout's process and socket
-   (rule "One Nx state per checkout"). Delete each running-task row (`running_tasks`, `running_task_readiness`) of its
-   task databases: it names a process of the source checkout, which stock Nx would share as the fork's own continuous
-   task. Delete each inherited link at a Cargo target mbx manages when it names an mbx managed target, unlinking the
-   link and never what it names: the targets are those the source's build-state discovery recorded beside its
-   fingerprint (`mbxTargets`, nested Cargo workspaces included), refreshed once through the source's own discovery first
-   when that record is missing or at another fingerprint; a source still without one refuses the fork. A real directory,
-   a link naming anything else and a link reached through a symlinked directory stay. Each names the source checkout's
-   managed target, and the fork's first build places its own. Move the checkout's inherited `.cowshed/kept` into
-   `.cowshed/discard`, deleted in the background: those are the source's kept directories, which the source still holds
-   ("What a refresh does at each path"), and the fork's `rm` and land would refuse for them. An mbx fork's mount also
-   empties every path that is not retained and drops clone-invalid files: the clone was taken while the target's jobs
-   may have been writing, and only retained state is crash-consistent. Nx state captured under its task databases' write
-   locks is consistent too and stays: the fork replays every task the target cached, at the hash the target computed,
-   without a rerun or a read of the project's Nx cache. It empties each path with one rename into the volume's own
-   `.cowshed/discard`, deleted in the background ("What a refresh does at each path"), and the workspace supervisor the
-   fork starts resumes that delete, since the fork's own process exits first. Deleting them in the fork held every fork
-   of a large project's main for the delete of its Nx and compile caches, about 99,000 entries: 15 to 46 s of each
-   fork's wall time (measured 2026-11-02). Nothing is copied or hashed, and an mbx fork mints no seed of its own.
+   (rule "One Nx state per checkout"). Delete `nx/workspace-data/nx_files*.nxt`: Nx's native file-hash archive keys each
+   file by whole-second mtime without size or nanoseconds, so one checkout's archive never travels to another. Delete
+   each running-task row (`running_tasks`, `running_task_readiness`) of its task databases: it names a process of the
+   source checkout, which stock Nx would share as the fork's own continuous task. Delete each inherited link at a Cargo
+   target mbx manages when it names an mbx managed target, unlinking the link and never what it names: the targets are
+   those the source's build-state discovery recorded beside its fingerprint (`mbxTargets`, nested Cargo workspaces
+   included), refreshed once through the source's own discovery first when that record is missing or at another
+   fingerprint; a source still without one refuses the fork. A real directory, a link naming anything else and a link
+   reached through a symlinked directory stay. Each names the source checkout's managed target, and the fork's first
+   build places its own. Move the checkout's inherited `.cowshed/kept` into `.cowshed/discard`, deleted in the
+   background: those are the source's kept directories, which the source still holds ("What a refresh does at each
+   path"), and the fork's `rm` and land would refuse for them. An mbx fork's mount also empties every path that is not
+   retained and drops clone-invalid files: the clone was taken while the target's jobs may have been writing, and only
+   retained state is crash-consistent. Nx state captured under its task databases' write locks is consistent too and
+   stays: the fork replays every task the target cached, at the hash the target computed, without a rerun or a read of
+   the project's Nx cache. It empties each path with one rename into the volume's own `.cowshed/discard`, deleted in the
+   background ("What a refresh does at each path"), and the workspace supervisor the fork starts resumes that delete,
+   since the fork's own process exits first. Deleting them in the fork held every fork of a large project's main for the
+   delete of its Nx and compile caches, about 99,000 entries: 15 to 46 s of each fork's wall time (measured 2026-11-02).
+   Nothing is copied or hashed, and an mbx fork mints no seed of its own.
 
 The lock covers what reads the target: the clone of its image, its seed refresh and the capture of its seed, all one
 hold, so the clone's checkout and its build volume come from one state of the target that no land or reseed changes
@@ -1148,15 +1150,15 @@ unit's export.
       opens, so a planted link redirects neither a read nor a timestamp write outside either checkout; a path that is
       not plainly relative is refused, and one that is not a regular file in both checkouts — absent, a link, a
       directory or beneath a link in either — is skipped. Files whose mtimes are already equal are skipped without
-      reading a byte. Where they differ, a tracked file, whose bytes the fast-forward made equal, takes the newer of the
-      two mtimes. A declared output — generated and ignored, so its bytes can differ, and reconciled as an output even
-      when the index also tracks it — has its bytes compared: equal bytes take the newer mtime in the same way;
-      different bytes give the target file the time of this pass, one time taken when the pass starts, unless it is
-      already newer, so those bytes are newer than every unit the landing volume built from the landing checkout's
-      bytes. No byte of either checkout changes, only a target file's mtime, and no mtime ever moves back. The pass is
-      reported on stderr with the tracked and output path counts, the regular files examined, the files advanced to the
-      landing checkout's newer mtime, the outputs whose bytes were compared, the outputs republished at the pass's time,
-      and the time the pass took;
+      reading a byte. Where they differ, a tracked file clean in the target, whose bytes the fast-forward made equal,
+      takes the newer of the two mtimes. A declared output — generated and ignored, so its bytes can differ, and
+      reconciled as an output even when the index also tracks it — or a tracked file still dirty in the target checkout
+      has its bytes compared: equal bytes take the newer mtime in the same way; different bytes give the target file the
+      time of this pass, one time taken when the pass starts, unless it is already newer, so those bytes are newer than
+      every unit the landing volume built from the landing checkout's bytes. No byte of either checkout changes, only a
+      target file's mtime, and no mtime ever moves back. The pass is reported on stderr with the tracked and output path
+      counts, the regular files examined, the files advanced to the landing checkout's newer mtime, the outputs whose
+      bytes were compared, the outputs republished at the pass's time, and the time the pass took;
    4. admit the landing volume's Nx state and, in a project without the mbx capability, existing Cargo profile locks
       immediately before capture. A live task-database holder is `landingHeld`, a process opening that database is
       `landingOpening`, a daemon that outlives its stop is `landingDaemonStayed`, and a held Cargo profile is
@@ -1206,8 +1208,8 @@ unit's export.
       and name it. Held, the locks keep every Nx process from opening a database until the rename is done; one that
       starts meanwhile waits, then opens the database by its path, so through the moved link;
    2. query the target's task database once more: a holder that opened it since 5.2 means skip;
-   3. delete `nx/workspace-data/d` in the landing build volume, then copy into it the target's record of a live daemon
-      that runs outside every sandbox (the host daemon a client started since 5.2);
+   3. delete `nx/workspace-data/d` and `nx/workspace-data/nx_files*.nxt` in the landing build volume, then copy into it
+      the target's record of a live daemon that runs outside every sandbox (the host daemon a client started since 5.2);
    4. `rename(2)` a new `.cowshed/build` symlink over the target's, naming the landing workspace's build volume, and let
       go of the locks;
    5. hand ownership in the sidecars: the target owns the adopted volume, and its background label becomes

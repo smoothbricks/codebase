@@ -1853,6 +1853,13 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
             }
             nx::discard_daemon_records(&quiet.mount, &quiet.state)
                 .map_err(|error| io("discard the landing daemon record", &quiet.mount, &error))?;
+            nx::discard_file_archives(&quiet.mount, &quiet.state).map_err(|error| {
+                io(
+                    "discard the landing Nx file-hash archive",
+                    &quiet.mount,
+                    &error,
+                )
+            })?;
             nx::hand_over_daemon_records(&previous.mount, &previous.state, &quiet.mount).map_err(
                 |error| io("hand over the target's daemon record", &quiet.mount, &error),
             )?;
@@ -11523,4 +11530,85 @@ fn main() {
         Ok(())
     }
     //#endregion smoo/cowshed!n/workspace-reseed
+
+    #[tokio::test]
+    async fn adopt_discards_landing_nx_file_archives_while_preserving_databases() {
+        let scratch = Scratch::directory("adopt-nx");
+        let (main_checkout, _main_volume, main_mount) = scratch.linked_checkout("main", 1);
+        let (topic_checkout, _topic_volume, topic_mount) = scratch.linked_checkout("topic", 1);
+        let state = BuildVolumeState {
+            paths: vec![BuildStatePath::new(".nx/workspace-data", "nx/workspace-data").unwrap()],
+            fingerprint: None,
+            mbx: None,
+            mbx_targets: None,
+        };
+        state.write(&main_mount).unwrap();
+        state.write(&topic_mount).unwrap();
+        let topic_data = topic_mount.join("nx/workspace-data");
+        fs::create_dir_all(topic_data.join(nx::DAEMON_DIRECTORY)).unwrap();
+        fs::write(
+            topic_data
+                .join(nx::DAEMON_DIRECTORY)
+                .join("server-process.json"),
+            b"{}",
+        )
+        .unwrap();
+        fs::write(
+            topic_data.join("nx_files_v2.nxt"),
+            b"landing-checkout-hashes",
+        )
+        .unwrap();
+        fs::write(topic_data.join("nx_files.lock"), b"").unwrap();
+        fs::write(topic_data.join("ABC-v3.db"), b"task-db").unwrap();
+
+        let quiet = scratch
+            .volumes
+            .quiesce(
+                scratch.landing(&topic_checkout),
+                scratch.stopped(&topic_checkout).await,
+                main_checkout.clone(),
+            )
+            .await
+            .unwrap()
+            .expect("the landing volume had no Nx client at quiesce");
+        let closed = scratch
+            .volumes
+            .close_target(main_checkout.clone())
+            .await
+            .unwrap()
+            .expect("main had no Nx client");
+        let target = owner("main", '0');
+        let locked = scratch.lock(&target).await;
+        let adopted = scratch
+            .volumes
+            .adopt(
+                &locked,
+                &quiet,
+                closed,
+                main_checkout.clone(),
+                GitOid::new("b".repeat(40)).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(adopted.is_ok(), "adoption succeeded: {adopted:?}");
+        assert!(
+            !topic_data.join(nx::DAEMON_DIRECTORY).exists(),
+            "landing daemon directory was discarded"
+        );
+        assert!(
+            !topic_data.join("nx_files_v2.nxt").exists(),
+            "landing nx_files archive was discarded before main sees it"
+        );
+        assert!(
+            topic_data.join("nx_files.lock").exists(),
+            "nx_files.lock stays"
+        );
+        assert!(
+            topic_data.join("ABC-v3.db").exists(),
+            "adopted task database stays"
+        );
+        drop(quiet);
+        drop(locked);
+        scratch.release_all();
+    }
 }

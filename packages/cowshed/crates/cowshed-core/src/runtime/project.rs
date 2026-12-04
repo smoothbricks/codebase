@@ -6574,6 +6574,14 @@ self.finish_retire_intent(&workspace).await?;
                 timed_async("land", "target-lock", contended.wait()).await?
             }
         };
+        // A tracked file still dirty in the target checkout was untouched by the fast-forward, so
+        // its bytes can differ from the landing checkout's; compare it by bytes instead of
+        // stamping the landing checkout's mtime onto it.
+        let mut source_paths = source_paths;
+        let target_git = crate::git::GitRepository::from_root(store_root, &into.mount);
+        source_paths
+            .compared
+            .extend(target_git.tracked_change_paths().await?);
         timed_async(
             "land",
             "source-mtimes",

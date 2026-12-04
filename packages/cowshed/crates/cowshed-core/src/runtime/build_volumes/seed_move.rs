@@ -141,6 +141,9 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
                 let state = BuildVolumeState::read(&mount)?;
                 nx::discard_daemon_records(&mount, &state)
                     .map_err(|error| io("discard the seed's Nx daemon record", &mount, &error))?;
+                nx::discard_file_archives(&mount, &state).map_err(|error| {
+                    io("discard the seed's Nx file-hash archive", &mount, &error)
+                })?;
                 sealing();
                 require_no_newer_write(host, layout, &plan)?;
                 host.detach_claimed_build_volume(layout, &claim).map_err(|error| {

@@ -659,6 +659,9 @@ impl DirectoryExecutionHost {
             let state = crate::build_volume::BuildVolumeState::read(&mount).map_err(host_error)?;
             crate::build_volume::nx::discard_daemon_records(&mount, &state)
                 .map_err(|error| io_error("discard the seed's Nx daemon record", &mount, error))?;
+            crate::build_volume::nx::discard_file_archives(&mount, &state).map_err(|error| {
+                io_error("discard the seed's Nx file-hash archive", &mount, error)
+            })?;
             crate::build_volume::nx::forget_running_tasks(&mount, &state)
                 .map_err(|error| io_error("forget the source's running Nx tasks", &mount, error))?;
             state.discard_clone_invalid(&mount).map_err(host_error)?;
