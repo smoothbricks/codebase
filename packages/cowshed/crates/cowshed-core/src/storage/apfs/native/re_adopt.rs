@@ -362,45 +362,88 @@ where
         mbx: Option<&Path>,
         retention: &[BuildStatePath],
     ) -> Result<(), ApfsStorageError> {
-        match (&source.main, &source.build, build_claim) {
-            (ReAdoptMain::Missing(missing), None, None) => match &missing.build {
-                Some(MissingMainBuild::Empty(build)) => self.publish_empty_build(
+        use crate::storage::recovery::re_adopt_plan::{
+            MainKind, MissingBuildKind, PublishPlan, retained_build_publication_plan,
+        };
+        let (main_kind, missing_build_kind) = match &source.main {
+            ReAdoptMain::Retained(_) => (MainKind::Retained, MissingBuildKind::None),
+            ReAdoptMain::Missing(missing) => (
+                MainKind::Missing,
+                match &missing.build {
+                    None => MissingBuildKind::None,
+                    Some(MissingMainBuild::Empty(_)) => MissingBuildKind::Empty,
+                    Some(MissingMainBuild::Kept(_)) => MissingBuildKind::Kept,
+                },
+            ),
+        };
+        let claim_matches = match (&source.build, build_claim) {
+            (Some(build), Some(claim)) => claim.id() == &build.id,
+            _ => false,
+        };
+        let (retained_present, published) = match (&source.main, &source.build, claim_matches) {
+            (ReAdoptMain::Retained(_), Some(build), true) => (
+                retained_build(source)?.is_some(),
+                replacement_published(layout, build)?,
+            ),
+            _ => (false, false),
+        };
+        match retained_build_publication_plan(
+            main_kind,
+            missing_build_kind,
+            source.build.is_some(),
+            build_claim.is_some(),
+            claim_matches,
+            retained_present,
+            published,
+        ) {
+            PublishPlan::NothingToPublish => Ok(()),
+            PublishPlan::PublishMissingEmpty => {
+                let ReAdoptMain::Missing(missing) = &source.main else {
+                    unreachable!("PublishMissingEmpty requires Missing main");
+                };
+                let Some(MissingMainBuild::Empty(build)) = &missing.build else {
+                    unreachable!("PublishMissingEmpty requires Empty build");
+                };
+                self.publish_empty_build(
                     layout,
                     source,
                     build,
                     SeedSource::Unclaimed(&build.id),
                     mbx,
                     retention,
-                ),
+                )
+            }
+            PublishPlan::SeedMissingKept => {
+                let ReAdoptMain::Missing(missing) = &source.main else {
+                    unreachable!("SeedMissingKept requires Missing main");
+                };
+                let Some(MissingMainBuild::Kept(build)) = &missing.build else {
+                    unreachable!("SeedMissingKept requires Kept build");
+                };
                 // Main's own volume outlived main's image: preserve it under its own claim.
                 // Non-mbx capture still precedes the live volume's first mount.
-                Some(MissingMainBuild::Kept(build)) => self.seed_replacement(
+                self.seed_replacement(
                     layout,
                     source,
                     SeedSource::Unclaimed(&build.kept),
                     &build.record,
                     mbx,
                     retention,
-                ),
-                None => Ok(()),
-            },
-            (ReAdoptMain::Retained(_), None, None) => Ok(()),
-            (ReAdoptMain::Retained(_), Some(build), Some(claim)) if claim.id() == &build.id => {
+                )
+            }
+            PublishPlan::PublishReplacement => {
+                let (Some(build), Some(claim)) = (&source.build, build_claim) else {
+                    unreachable!("PublishReplacement requires build and matching claim");
+                };
                 let seed = SeedSource::Claimed(claim);
-                // Once published, the replacement no longer reads its retained input: losing
-                // that image afterwards changes nothing, and the replay converges on what it
-                // published.
-                if retained_build(source)?.is_some() || replacement_published(layout, build)? {
-                    self.publish_build_replacement(layout, build, seed.claim_of(&build.id))?;
-                    return self.seed_replacement(
-                        layout,
-                        source,
-                        seed,
-                        &build.owner_record,
-                        mbx,
-                        retention,
-                    );
-                }
+                self.publish_build_replacement(layout, build, seed.claim_of(&build.id))?;
+                self.seed_replacement(layout, source, seed, &build.owner_record, mbx, retention)
+            }
+            PublishPlan::DiscardAndPublishEmpty => {
+                let (Some(build), Some(claim)) = (&source.build, build_claim) else {
+                    unreachable!("DiscardAndPublishEmpty requires build and matching claim");
+                };
+                let seed = SeedSource::Claimed(claim);
                 // Lost before publication. Copy is not run again once main is published, so its
                 // staged copy, which nothing can verify any more, is discarded here too.
                 self.discard_staged_build(build)?;
@@ -414,7 +457,7 @@ where
                 };
                 self.publish_empty_build(layout, source, &lost, seed, mbx, retention)
             }
-            _ => Err(ApfsStorageError::InvalidPlan(
+            PublishPlan::RefuseClaimMismatch => Err(ApfsStorageError::InvalidPlan(
                 "the build claim does not hold the recorded build volume",
             )),
         }
@@ -442,9 +485,6 @@ where
         // The re-adoption's own intent answers for the volume until it completes.
         let registration = Registration::new(build.record.clone(), Registrant::Intent);
         let recorded = layout.read_record_present(&build.id).map_err(host)?;
-        let ours = |found: &BuildVolumeRecord| {
-            found == registration.registered() || *found == registration.published()
-        };
         let create = || match seed.claim_of(&build.id) {
             Some(claim) => self
                 .create_claimed_build_volume(
@@ -463,24 +503,32 @@ where
                 )
                 .map(|(_, creating)| Some(creating)),
         };
-        let created = match (exists(&image)?, recorded) {
-            (false, None) => create()?,
-            (false, Some(found)) if found == *registration.registered() => create()?,
-            (true, Some(found)) if ours(&found) => {
+        use crate::storage::recovery::re_adopt_plan::{
+            EmptySlotPlan, RecordState, empty_build_slot_plan,
+        };
+        let record_state = match recorded {
+            None => RecordState::Absent,
+            Some(found) if found == *registration.registered() => RecordState::RegisteredOurs,
+            Some(found) if found == registration.published() => RecordState::PublishedOurs,
+            Some(_) => RecordState::Foreign,
+        };
+        let created = match empty_build_slot_plan(exists(&image)?, record_state) {
+            EmptySlotPlan::CreateEmpty => create()?,
+            EmptySlotPlan::MountExisting => {
                 self.mount_build_volume(layout, &build.id)?;
                 None
             }
-            (true, None) => {
+            EmptySlotPlan::RefuseUnownedImage => {
                 return Err(ApfsStorageError::InvalidPlan(
                     "main's build volume image has no owner record: its bytes predate their registration; refusing to publish over it",
                 ));
             }
-            (true, Some(_)) => {
+            EmptySlotPlan::RefuseForeignRecord => {
                 return Err(ApfsStorageError::InvalidPlan(
                     "main's build volume image holds another owner record; refusing to publish over it",
                 ));
             }
-            (false, Some(_)) => {
+            EmptySlotPlan::RefuseMissingImage => {
                 return Err(ApfsStorageError::InvalidPlan(
                     "main's build volume record names a missing image; refusing to publish over it",
                 ));
@@ -574,13 +622,14 @@ where
         }
         let registration = Registration::new(build.owner_record.clone(), Registrant::Intent);
         let host = |error: crate::CowshedError| ApfsStorageError::Host(error.to_string());
-        match (exists(&build.replacement_image)?, exists(&published)?) {
-            (true, true) => {
+        use crate::storage::recovery::re_adopt_plan::{SwapPlan, build_swap_plan};
+        match build_swap_plan(exists(&build.replacement_image)?, exists(&published)?) {
+            SwapPlan::RefuseOccupied => {
                 return Err(ApfsStorageError::InvalidPlan(
                     "the build image path is occupied while its replacement is unpublished",
                 ));
             }
-            (true, false) => {
+            SwapPlan::Publish => {
                 // The owner record precedes the bytes at the build image path; the staged
                 // image itself is named by the re-adoption's journaled record until then.
                 // Under the caller's claim on this id when it holds one; a creation hold of its own
@@ -607,23 +656,25 @@ where
                 sync_parent_path(&build.replacement_image)?;
             }
             // Renamed by an earlier attempt, which registered it first.
-            (false, true) => match layout.read_record_present(&build.id).map_err(host)? {
-                Some(found)
-                    if found == *registration.registered() || found == registration.published() => {
+            SwapPlan::AlreadyPublished => {
+                match layout.read_record_present(&build.id).map_err(host)? {
+                    Some(found)
+                        if found == *registration.registered()
+                            || found == registration.published() => {}
+                    Some(_) => {
+                        return Err(ApfsStorageError::InvalidPlan(
+                            "the published build image holds another owner record; refusing to publish over it",
+                        ));
+                    }
+                    None => {
+                        return Err(ApfsStorageError::InvalidPlan(
+                            "the published build image has no owner record: its bytes predate their registration",
+                        ));
+                    }
                 }
-                Some(_) => {
-                    return Err(ApfsStorageError::InvalidPlan(
-                        "the published build image holds another owner record; refusing to publish over it",
-                    ));
-                }
-                None => {
-                    return Err(ApfsStorageError::InvalidPlan(
-                        "the published build image has no owner record: its bytes predate their registration",
-                    ));
-                }
-            },
+            }
             // No payload anywhere: never write a record that names nothing.
-            (false, false) => {
+            SwapPlan::RefuseMissing => {
                 return Err(ApfsStorageError::InvalidPlan(
                     "the build replacement is neither staged nor published; nothing was recorded",
                 ));

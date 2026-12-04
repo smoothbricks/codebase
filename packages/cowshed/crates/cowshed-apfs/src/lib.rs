@@ -4,6 +4,7 @@
 //! as an executable plus an argument vector; this crate never invokes a shell.
 
 pub mod attach_budget;
+pub(crate) mod detach_policy;
 pub mod device;
 pub mod disk_image_helpers;
 pub mod disk_lease;
@@ -1935,7 +1936,7 @@ impl DetachGrace {
     /// Command and lease waits spend the real grace too. Requested polls also advance the
     /// injected sleeper's logical clock, without counting a real sleep twice.
     fn expired(self, polled: Duration, elapsed: Duration) -> bool {
-        polled.max(elapsed) >= self.total
+        detach_policy::grace_expired(polled, elapsed, self.total)
     }
 }
 
@@ -3388,21 +3389,25 @@ impl<R: CommandRunner, S: Sleeper> MacOsApfsBackend<R, S> {
                         UnmountMode::ForceAfterGrace => Unmounted::Forced,
                     });
                 }
-                Err(error) if mode == UnmountMode::Normal && detach_was_dissented(&error) => {
-                    let started = started.get_or_insert_with(std::time::Instant::now);
-                    let expired = self.grace.expired(waited, self.sleeper.elapsed(*started));
-                    match (intent, expired) {
-                        (DetachIntent::WhenIdle, _) | (DetachIntent::WithinGrace, true) => {
-                            return Err(error);
+                Err(error) => {
+                    let dissented = detach_was_dissented(&error);
+                    let expired = if dissented && mode == UnmountMode::Normal {
+                        let started = started.get_or_insert_with(std::time::Instant::now);
+                        self.grace.expired(waited, self.sleeper.elapsed(*started))
+                    } else {
+                        false
+                    };
+                    match detach_policy::decide_dissent(intent, mode, dissented, expired) {
+                        detach_policy::DissentAction::ReturnError => return Err(error),
+                        detach_policy::DissentAction::ForceOnce => {
+                            mode = UnmountMode::ForceAfterGrace;
                         }
-                        (DetachIntent::Release, true) => mode = UnmountMode::ForceAfterGrace,
-                        (DetachIntent::Release | DetachIntent::WithinGrace, false) => {
+                        detach_policy::DissentAction::SleepAndRetry => {
                             self.sleeper.sleep(self.grace.poll);
                             waited = waited.saturating_add(self.grace.poll);
                         }
                     }
                 }
-                Err(error) => return Err(error),
             }
         }
     }
@@ -4175,23 +4180,30 @@ impl<R: CommandRunner, S: Sleeper> MacOsApfsBackend<R, S> {
         loop {
             match self.detach_once(image, target, false) {
                 Ok(detached) => return Ok(detached),
-                Err(error) if detach_was_dissented(&error) => {
-                    let started = started.get_or_insert_with(std::time::Instant::now);
-                    let expired = self.grace.expired(waited, self.sleeper.elapsed(*started));
-                    match (intent, expired) {
-                        (DetachIntent::WhenIdle, _) | (DetachIntent::WithinGrace, true) => {
-                            return Err(error);
-                        }
-                        (DetachIntent::Release, true) => {
+                Err(error) => {
+                    let dissented = detach_was_dissented(&error);
+                    let expired = if dissented {
+                        let started = started.get_or_insert_with(std::time::Instant::now);
+                        self.grace.expired(waited, self.sleeper.elapsed(*started))
+                    } else {
+                        false
+                    };
+                    match detach_policy::decide_dissent(
+                        intent,
+                        UnmountMode::Normal,
+                        dissented,
+                        expired,
+                    ) {
+                        detach_policy::DissentAction::ReturnError => return Err(error),
+                        detach_policy::DissentAction::ForceOnce => {
                             return self.detach_once(image, target, true);
                         }
-                        (DetachIntent::Release | DetachIntent::WithinGrace, false) => {
+                        detach_policy::DissentAction::SleepAndRetry => {
                             self.sleeper.sleep(self.grace.poll);
                             waited = waited.saturating_add(self.grace.poll);
                         }
                     }
                 }
-                Err(error) => return Err(error),
             }
         }
     }

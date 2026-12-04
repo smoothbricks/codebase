@@ -42,6 +42,7 @@ use cowshed_apfs::store_lock::LockMode;
 /// The host a caller names no other for: this host's native storage.
 type Host = super::storage_host::NativeHost;
 
+mod capacity_policy;
 mod compaction;
 mod nx_clear;
 mod reseed;
@@ -1575,19 +1576,24 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
                 .supports(crate::api::dto::SubstrateOperation::ResizeBuildVolume)
                 && let Some(target) = target
             {
-                let capacity = host
+                let target_capacity = host
                     .build_volume_capacity(layout, &target)
                     .map_err(storage)?;
-                match host.resize_build_volume(layout, &id, capacity) {
-                    Ok(_) | Err(ApfsStorageError::CapacityNotGrowing { .. }) => {}
-                    Err(ApfsStorageError::Apfs(error))
-                        if cowshed_apfs::detach_was_dissented(&error) =>
-                    {
-                        return Ok(Err(AdoptionSkip::LandingVolumeBusy {
-                            reason: error.to_string(),
-                        }));
+                let landing_capacity = host.build_volume_capacity(layout, &id).map_err(storage)?;
+                if let capacity_policy::CapacityPlan::GrowToTarget(grow_to) =
+                    capacity_policy::adoption_capacity_plan(landing_capacity, target_capacity)
+                {
+                    match host.resize_build_volume(layout, &id, grow_to) {
+                        Ok(_) | Err(ApfsStorageError::CapacityNotGrowing { .. }) => {}
+                        Err(ApfsStorageError::Apfs(error))
+                            if cowshed_apfs::detach_was_dissented(&error) =>
+                        {
+                            return Ok(Err(AdoptionSkip::LandingVolumeBusy {
+                                reason: error.to_string(),
+                            }));
+                        }
+                        Err(error) => return Err(storage(error)),
                     }
-                    Err(error) => return Err(storage(error)),
                 }
             }
             Ok(Ok(Quiet {
@@ -2110,18 +2116,58 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
         self.blocking(move |host, layout| {
             let (mount, _) = host.mount_build_volume(layout, &id).map_err(storage)?;
             let state = BuildVolumeState::read(&mount)?;
-            if let Err(busy) = nx::close(host.census(), &mount, &state)
-                .map_err(|error| io("close the build volume's Nx state", &mount, &error))?
+            let nx_busy = nx::close(host.census(), &mount, &state)
+                .map_err(|error| io("close the build volume's Nx state", &mount, &error))?;
+            if host
+                .substrate()
+                .supports(crate::api::dto::SubstrateOperation::ResizeBuildVolume)
             {
+                let current = host.build_volume_capacity(layout, &id).map_err(storage)?;
+                match capacity_policy::resize_plan(current, capacity, nx_busy.is_err()) {
+                    capacity_policy::ResizeDecision::RefuseNotGrowing => {
+                        return Err(resize_error(
+                            &owner.name,
+                            &id,
+                            ApfsStorageError::CapacityNotGrowing {
+                                current,
+                                requested: capacity,
+                            },
+                        ));
+                    }
+                    capacity_policy::ResizeDecision::RefuseBusy => {
+                        let busy = nx_busy.expect_err("RefuseBusy requires nx_busy");
+                        return Err(CowshedError::conflict(
+                            format!("build volume {id} of {} is in use: {busy}", owner.name),
+                            "stop what holds it, then retry the resize",
+                        ));
+                    }
+                    capacity_policy::ResizeDecision::Grow(_) => {}
+                }
+            } else if let Err(busy) = nx_busy {
                 return Err(CowshedError::conflict(
                     format!("build volume {id} of {} is in use: {busy}", owner.name),
                     "stop what holds it, then retry the resize",
                 ));
             }
             if let Some((seed, _)) = layout.seed_of(&owner.name, &owner.incarnation)? {
-                match host.resize_build_volume(layout, &seed, capacity) {
-                    Ok(_) | Err(ApfsStorageError::CapacityNotGrowing { .. }) => {}
-                    Err(error) => return Err(resize_error(&owner.name, &seed, error)),
+                let grow_seed = if host
+                    .substrate()
+                    .supports(crate::api::dto::SubstrateOperation::ResizeBuildVolume)
+                {
+                    let seed_current =
+                        host.build_volume_capacity(layout, &seed).map_err(storage)?;
+                    matches!(
+                        capacity_policy::adoption_capacity_plan(seed_current, capacity),
+                        capacity_policy::CapacityPlan::GrowToTarget(_)
+                    )
+                } else {
+                    true
+                };
+                if grow_seed {
+                    match host.resize_build_volume(layout, &seed, capacity) {
+                        Ok(_) | Err(ApfsStorageError::CapacityNotGrowing { .. }) => {}
+                        Err(error) => return Err(resize_error(&owner.name, &seed, error)),
+                    }
                 }
             }
             host.resize_build_volume(layout, &id, capacity)

@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
+
+pub(crate) mod re_adopt_plan;
 use std::io;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};

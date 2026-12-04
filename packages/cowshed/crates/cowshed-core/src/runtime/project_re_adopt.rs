@@ -40,8 +40,17 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
         // A re-adoption already under way resumes from its record, whatever this call asked. A
         // completed one is not resumed: a further `--re-adopt` is a new explicit reclaim, and its
         // retained paths carry the new incarnation, so it never replaces the earlier evidence.
-        if let Some(record) = self.lifecycle_intents.get(&main)
-            && record.completion.is_none()
+        use crate::storage::recovery::re_adopt_plan::{EntryAction, IntentState, re_adopt_entry};
+        let intent_state = match self.lifecycle_intents.get(&main) {
+            None => IntentState::None,
+            Some(record) => match (&record.operation, &record.completion) {
+                (LifecycleIntent::ReAdopt { .. }, None) => IntentState::UnfinishedReAdopt,
+                (LifecycleIntent::ReAdopt { .. }, Some(_)) => IntentState::CompletedReAdopt,
+                _ => IntentState::Other,
+            },
+        };
+        if re_adopt_entry(intent_state) == EntryAction::ResumeRecorded
+            && let Some(record) = self.lifecycle_intents.get(&main)
             && let LifecycleIntent::ReAdopt { source, .. } = &record.operation
         {
             let source = source.as_ref().clone();
@@ -230,34 +239,60 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
         // Main's build volume is the project's one build record owned by `Linked main`, whatever
         // its id: an image of its own, it outlives main's image, and every land gives main a new
         // one. Only when none survives is one published empty under the recorded id.
-        let build = match linked_main_volumes(&layout)?.as_slice() {
-            [] => match published_build(completed) {
-                None => None,
-                Some((id, record, capacity_bytes)) => {
-                    for path in [layout.image(&id), layout.record(&id)] {
-                        if present(&path)? {
-                            return Err(CowshedError::conflict(
-                                format!(
-                                    "main's build volume {} is not missing: {} remains; a missing \
-                                     main's re-adoption publishes only a missing build volume",
-                                    id.as_str(),
-                                    path.display()
-                                ),
-                                "cowshed doctor --json",
-                            ));
-                        }
-                    }
-                    Some(MissingMainBuild::Empty(ReAdoptEmptyBuild {
-                        id,
-                        record: crate::build_volume::BuildVolumeRecord {
-                            tree: None,
-                            ..record
-                        },
-                        capacity_bytes,
-                    }))
+        use crate::storage::recovery::re_adopt_plan::{
+            LinkedCount, MissingBuildPlan, missing_main_build_plan,
+        };
+        let linked = linked_main_volumes(&layout)?;
+        let recorded = published_build(completed);
+        let lingering_path = if linked.is_empty()
+            && let Some((id, _, _)) = &recorded
+        {
+            let mut found = None;
+            for path in [layout.image(id), layout.record(id)] {
+                if present(&path)? {
+                    found = Some(path);
+                    break;
                 }
-            },
-            [(kept, record)] => {
+            }
+            found
+        } else {
+            None
+        };
+        let build = match missing_main_build_plan(
+            LinkedCount::of(linked.len()),
+            recorded.is_some(),
+            lingering_path.is_some(),
+        ) {
+            MissingBuildPlan::NoBuild => None,
+            MissingBuildPlan::RefuseConflict => {
+                let (id, _, _) = recorded.expect("conflict requires a recorded build");
+                let path = lingering_path.expect("conflict requires a lingering path");
+                return Err(CowshedError::conflict(
+                    format!(
+                        "main's build volume {} is not missing: {} remains; a missing \
+                         main's re-adoption publishes only a missing build volume",
+                        id.as_str(),
+                        path.display()
+                    ),
+                    "cowshed doctor --json",
+                ));
+            }
+            MissingBuildPlan::PublishEmpty => {
+                let (id, record, capacity_bytes) =
+                    recorded.expect("empty publication requires a recorded build");
+                Some(MissingMainBuild::Empty(ReAdoptEmptyBuild {
+                    id,
+                    record: crate::build_volume::BuildVolumeRecord {
+                        tree: None,
+                        ..record
+                    },
+                    capacity_bytes,
+                }))
+            }
+            MissingBuildPlan::KeepSurviving => {
+                let [(kept, record)] = linked.as_slice() else {
+                    unreachable!("KeepSurviving requires exactly one linked main volume");
+                };
                 // A volume census of a directory that is no mount point would name every
                 // process on the volume holding it, so only a mounted volume is censused.
                 let mount = layout.mount(kept);
@@ -270,12 +305,12 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
                     record: record.clone(),
                 }))
             }
-            several => {
+            MissingBuildPlan::RefuseIntegrity => {
                 return Err(CowshedError::integrity(
                     format!(
                         "main's image is missing, and build volumes {} each record `Linked main`; \
                          main has one build volume",
-                        several
+                        linked
                             .iter()
                             .map(|(id, _)| id.as_str())
                             .collect::<Vec<_>>()
