@@ -40,34 +40,52 @@
     ]
   },
   "targetDefaults": {
-    "build": {
-      "cache": true,
-      "inputs": ["default", "^dependencyDefault", { "externalDependencies": [] }]
-    },
+    "build": [
+      {
+        "cache": true,
+        "inputs": ["default", "^dependencyDefault", { "externalDependencies": [] }]
+      },
+      {
+        "filter": { "executor": "nx:noop" },
+        "inputs": [{ "externalDependencies": [] }]
+      }
+    ],
     "typecheck": {
       "cache": true,
       "outputs": []
     },
-    "test": {
-      "cache": true,
-      "inputs": [
-        "...",
-        "default",
-        "^dependencyDefault",
-        "bunToolchain",
-        { "env": "NODE_ENV" },
-        { "env": "SMOO_TYPECHECK_TSC" }
-      ]
-    },
+    "test": [
+      {
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain",
+          { "env": "NODE_ENV" },
+          { "env": "SMOO_TYPECHECK_TSC" }
+        ]
+      },
+      {
+        "filter": { "executor": "nx:noop" },
+        "inputs": [{ "externalDependencies": [] }]
+      }
+    ],
     "cargo-test": {
       "inputs": ["default", "^dependencyDefault", { "externalDependencies": [] }]
     },
     "cargo-lint": {
       "inputs": [{ "externalDependencies": [] }]
     },
-    "lint": {
-      "cache": true
-    },
+    "lint": [
+      {
+        "cache": true
+      },
+      {
+        "filter": { "executor": "nx:noop" },
+        "inputs": [{ "externalDependencies": [] }]
+      }
+    ],
     "cargo-test-cowshed-*": {
       "dependsOn": ["...", { "projects": ["cowshed"], "target": "apfs-test-root" }]
     },

@@ -262,6 +262,90 @@
       "import": "./dist/managed-files/private-npm-policy.js",
       "default": "./dist/managed-files/private-npm-policy.js"
     },
+    "./cargo-lock-slice": {
+      "types": "./dist/cargo-lock-slice.d.ts",
+      "development": "./src/cargo-lock-slice.ts",
+      "import": "./dist/cargo-lock-slice.js",
+      "default": "./dist/cargo-lock-slice.js"
+    },
+    "./dependson-overrides-policy": {
+      "types": "./dist/dependson-overrides-policy.d.ts",
+      "development": "./src/dependson-overrides-policy.ts",
+      "import": "./dist/dependson-overrides-policy.js",
+      "default": "./dist/dependson-overrides-policy.js"
+    },
+    "./dot-inputs-policy": {
+      "types": "./dist/dot-inputs-policy.d.ts",
+      "development": "./src/dot-inputs-policy.ts",
+      "import": "./dist/dot-inputs-policy.js",
+      "default": "./dist/dot-inputs-policy.js"
+    },
+    "./generated-outputs-policy": {
+      "types": "./dist/generated-outputs-policy.d.ts",
+      "development": "./src/generated-outputs-policy.ts",
+      "import": "./dist/generated-outputs-policy.js",
+      "default": "./dist/generated-outputs-policy.js"
+    },
+    "./git-index-key": {
+      "types": "./dist/git-index-key.d.ts",
+      "development": "./src/git-index-key.ts",
+      "import": "./dist/git-index-key.js",
+      "default": "./dist/git-index-key.js"
+    },
+    "./linked-package-policy": {
+      "types": "./dist/linked-package-policy.d.ts",
+      "development": "./src/linked-package-policy.ts",
+      "import": "./dist/linked-package-policy.js",
+      "default": "./dist/linked-package-policy.js"
+    },
+    "./output-closure-policy": {
+      "types": "./dist/output-closure-policy.d.ts",
+      "development": "./src/output-closure-policy.ts",
+      "import": "./dist/output-closure-policy.js",
+      "default": "./dist/output-closure-policy.js"
+    },
+    "./project-graph": {
+      "types": "./dist/project-graph.d.ts",
+      "development": "./src/project-graph.ts",
+      "import": "./dist/project-graph.js",
+      "default": "./dist/project-graph.js"
+    },
+    "./root-ignore-scope-policy": {
+      "types": "./dist/root-ignore-scope-policy.d.ts",
+      "development": "./src/root-ignore-scope-policy.ts",
+      "import": "./dist/root-ignore-scope-policy.js",
+      "default": "./dist/root-ignore-scope-policy.js"
+    },
+    "./runtime-input-runs-policy": {
+      "types": "./dist/runtime-input-runs-policy.d.ts",
+      "development": "./src/runtime-input-runs-policy.ts",
+      "import": "./dist/runtime-input-runs-policy.js",
+      "default": "./dist/runtime-input-runs-policy.js"
+    },
+    "./test-arguments-policy": {
+      "types": "./dist/test-arguments-policy.d.ts",
+      "development": "./src/test-arguments-policy.ts",
+      "import": "./dist/test-arguments-policy.js",
+      "default": "./dist/test-arguments-policy.js"
+    },
+    "./test-reads": {
+      "types": "./dist/test-reads.d.ts",
+      "development": "./src/test-reads.ts",
+      "import": "./dist/test-reads.js",
+      "default": "./dist/test-reads.js"
+    },
+    "./tsconfig-inputs-policy": {
+      "types": "./dist/tsconfig-inputs-policy.d.ts",
+      "development": "./src/tsconfig-inputs-policy.ts",
+      "import": "./dist/tsconfig-inputs-policy.js",
+      "default": "./dist/tsconfig-inputs-policy.js"
+    },
+    "./tsconfig-sources": {
+      "types": "./dist/tsconfig-sources.d.ts",
+      "development": "./src/tsconfig-sources.ts",
+      "import": "./dist/tsconfig-sources.js",
+      "default": "./dist/tsconfig-sources.js"
+    },
     "./managed-files/context": {
       "types": "./dist/managed-files/context.d.ts",
       "development": "./src/managed-files/context.ts",
@@ -281,7 +365,18 @@
     "smoo-nx-publish": "./dist/bin/smoo-nx-publish.js",
     "smoo-nx-forbidden-spellings": "./dist/bin/smoo-nx-forbidden-spellings.js",
     "smoo-nx-go-test-build": "./dist/bin/smoo-nx-go-test-build.js",
-    "smoo-nx-go-test-run": "./dist/bin/smoo-nx-go-test-run.js"
+    "smoo-nx-go-test-run": "./dist/bin/smoo-nx-go-test-run.js",
+    "smoo-nx-build-state-outputs": "./dist/bin/smoo-nx-build-state-outputs.js",
+    "smoo-nx-cargo-lock-slice": "./dist/bin/smoo-nx-cargo-lock-slice.js",
+    "smoo-nx-dependson-overrides": "./dist/bin/smoo-nx-dependson-overrides.js",
+    "smoo-nx-dot-inputs": "./dist/bin/smoo-nx-dot-inputs.js",
+    "smoo-nx-git-index-key": "./dist/bin/smoo-nx-git-index-key.js",
+    "smoo-nx-linked-package-files": "./dist/bin/smoo-nx-linked-package-files.js",
+    "smoo-nx-output-closure": "./dist/bin/smoo-nx-output-closure.js",
+    "smoo-nx-root-ignore-scope": "./dist/bin/smoo-nx-root-ignore-scope.js",
+    "smoo-nx-runtime-input-runs": "./dist/bin/smoo-nx-runtime-input-runs.js",
+    "smoo-nx-runtime-inputs": "./dist/bin/smoo-nx-runtime-inputs.js",
+    "smoo-nx-tsconfig-inputs": "./dist/bin/smoo-nx-tsconfig-inputs.js"
   },
   "generators": "./generators.json",
   "executors": "./executors.json",

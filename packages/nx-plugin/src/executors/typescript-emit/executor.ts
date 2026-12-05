@@ -120,7 +120,7 @@ export async function runTypeScriptEmit(
  * root, whose listing a concurrent ttsc transform of a consumer proves while it compiles (EMIT_OVERRIDES). A config
  * without a literal outDir emits beside its sources and owns no directory.
  */
-function emitOutputDirectory(tsConfigPath: string, tsConfig: TsConfigJson): string | null {
+export function emitOutputDirectory(tsConfigPath: string, tsConfig: TsConfigJson): string | null {
   const outDir = tsConfig.compilerOptions?.outDir;
   if (typeof outDir !== 'string' || outDir.length === 0) return null;
   const configDirectory = dirname(tsConfigPath);

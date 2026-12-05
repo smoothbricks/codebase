@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { isAbsolute, join, posix, relative, sep } from 'node:path';
+import { buildClosure } from '@smoothbricks/build-inputs/cargo-closure';
 import { CARGO_ANCESTOR_INPUTS } from '@smoothbricks/cargo-retain/cargo-ancestor-inputs';
 import type { ProjectGraphExternalNode, TargetConfiguration } from 'nx/src/devkit-exports.js';
 import {
@@ -11,10 +12,12 @@ import {
   compiledInFiles,
   dependencyClosure,
   HASH_SKIPPED_DIRECTORIES,
+  type LocalCargoPackage,
   readCargoResolve,
   retainIncludeScans,
 } from './cargo-source-hash.js';
 import { runtimeInput, shellWord } from './runtime-input.js';
+import { isRecord } from './type-guards.js';
 import { globIndexedFiles, indexedFileData } from './workspace-index.js';
 
 /**
@@ -75,6 +78,73 @@ const ANCESTOR_FILES = `{${CARGO_ANCESTOR_INPUTS.join(',')}}`;
 const SKIPPED_TREES = `**/{${HASH_SKIPPED_DIRECTORIES.join(',')}}/**`;
 /** A path holding any of these would be read as a pattern, not as itself. */
 const GLOB_SYNTAX = /[*?[\]{}()!,]/;
+const NAMED_INPUT_ID = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+const CRATE_NAME = /^[A-Za-z0-9_-]+$/;
+const ALLOWED_CRATE_CLOSURE_KEYS = new Set(['packages', 'includeDev']);
+
+/**
+ * One declared per-crate closure in `nx.metadata.cargoCrateClosures`: the named workspace root crates and whether
+ * their direct `[dev-dependencies]` join the closure (transitive dependencies always follow normal + build edges only).
+ */
+export interface CargoCrateClosureSpec {
+  readonly packages: readonly string[];
+  readonly includeDev: boolean;
+}
+
+export type CargoCrateClosuresResult =
+  | { readonly ok: true; readonly value: Readonly<Record<string, CargoCrateClosureSpec>> }
+  | { readonly ok: false; readonly reason: string };
+
+/** Validate `nx.metadata.cargoCrateClosures` strictly (unknown fields, empty lists, invalid names all refuse). */
+export function parseCargoCrateClosures(raw: unknown, manifestPath: string): CargoCrateClosuresResult {
+  if (raw === undefined) return { ok: true, value: {} };
+  if (!isRecord(raw)) {
+    return { ok: false, reason: `${manifestPath}: nx.metadata.cargoCrateClosures must be a JSON object` };
+  }
+  const specs: Record<string, CargoCrateClosureSpec> = {};
+  for (const [name, entry] of Object.entries(raw)) {
+    if (!NAMED_INPUT_ID.test(name)) {
+      return { ok: false, reason: `${manifestPath}: cargoCrateClosures key "${name}" is not a valid namedInput name` };
+    }
+    if (name === CARGO_CLOSURE_INPUT) {
+      return {
+        ok: false,
+        reason: `${manifestPath}: cargoCrateClosures key "${name}" is reserved for the project-wide Cargo closure`,
+      };
+    }
+    if (!isRecord(entry)) {
+      return { ok: false, reason: `${manifestPath}: cargoCrateClosures.${name} must be an object` };
+    }
+    for (const key of Object.keys(entry)) {
+      if (!ALLOWED_CRATE_CLOSURE_KEYS.has(key)) {
+        return {
+          ok: false,
+          reason: `${manifestPath}: cargoCrateClosures.${name} has unknown field "${key}"`,
+        };
+      }
+    }
+    const packages = entry.packages;
+    if (
+      !Array.isArray(packages) ||
+      packages.length === 0 ||
+      !packages.every((pkg): pkg is string => typeof pkg === 'string' && CRATE_NAME.test(pkg))
+    ) {
+      return {
+        ok: false,
+        reason: `${manifestPath}: cargoCrateClosures.${name}.packages must be a non-empty list of Cargo package names`,
+      };
+    }
+    const includeDev = entry.includeDev ?? false;
+    if (typeof includeDev !== 'boolean') {
+      return {
+        ok: false,
+        reason: `${manifestPath}: cargoCrateClosures.${name}.includeDev must be a boolean`,
+      };
+    }
+    specs[name] = { packages: [...new Set(packages)], includeDev };
+  }
+  return { ok: true, value: specs };
+}
 
 /**
  * One Cargo workspace as one project-graph computation sees it. `manifest` is
@@ -175,7 +245,112 @@ export async function cargoClosureInputs(
 
 async function workspaceClosureInputs(projectRoot: string, source: CargoClosureSource): Promise<Input[]> {
   const closureArguments = `--closure ${shellWord(projectRoot)} ${shellWord(source.manifest)}`;
+  let members: ReadonlySet<string>;
+  try {
+    members = new Set((await dependencyClosure(source.cargo, join(source.root, projectRoot))).keys());
+  } catch (error) {
+    throw new CargoClosureInputError(projectRoot, error);
+  }
+  return closureInputsForMembers(projectRoot, source, members, true, closureArguments);
+}
 
+/**
+ * Derive a per-crate workspace source `namedInput` from the already-resolved Cargo workspaces (`sources`): normal and
+ * build dependencies across the full transitive graph, plus direct dev-dependencies of `spec.packages` when
+ * `spec.includeDev` is true. Pairs with crate-scoped `cargo-lock:<crateDir>` `externalDependencies`.
+ *
+ * Refuses (fail-closed) unknown workspace package names, ambiguous package names across multiple Cargo workspaces,
+ * mutable path dependencies outside the Nx workspace root (or under `node_modules`), ignored crate directories, and
+ * unglobbable paths.
+ */
+export async function cargoCrateClosureInputs(
+  projectRoot: string,
+  spec: CargoCrateClosureSpec,
+  sources: readonly CargoClosureSource[],
+  preferredSources: readonly CargoClosureSource[] = [],
+): Promise<Input[]> {
+  const preferred = new Set(preferredSources);
+  const bySource = new Map<CargoClosureSource, LocalCargoPackage[]>();
+  const ordered = [...sources].sort((left, right) =>
+    left.manifest < right.manifest ? -1 : left.manifest > right.manifest ? 1 : 0,
+  );
+  try {
+    for (const pkgName of spec.packages) {
+      const matches: Array<{ readonly source: CargoClosureSource; readonly pkg: LocalCargoPackage }> = [];
+      for (const source of ordered) {
+        for (const pkg of source.cargo.local) {
+          if (source.cargo.members.has(pkg.id) && pkg.name === pkgName) {
+            matches.push({ source, pkg });
+          }
+        }
+      }
+      if (matches.length === 0) {
+        throw new Error(`Cargo workspace member "${pkgName}" not found in cargo metadata`);
+      }
+      let chosen = matches[0];
+      if (matches.length > 1) {
+        const preferredMatches = matches.filter((match) => preferred.has(match.source));
+        if (preferredMatches.length === 1) {
+          chosen = preferredMatches[0];
+        } else {
+          const manifests = matches.map((match) => match.source.manifest).join(', ');
+          throw new Error(`Cargo workspace member "${pkgName}" is ambiguous across workspaces: ${manifests}`);
+        }
+      }
+      if (chosen === undefined) {
+        throw new Error(`Cargo workspace member "${pkgName}" not found in cargo metadata`);
+      }
+      const list = bySource.get(chosen.source) ?? [];
+      list.push(chosen.pkg);
+      bySource.set(chosen.source, list);
+    }
+  } catch (error) {
+    throw new CargoClosureInputError(projectRoot, error);
+  }
+
+  const inputs: Input[] = [];
+  const seen = new Set<string>();
+  const lockNodes = new Set<string>();
+  for (const source of ordered) {
+    const roots = bySource.get(source);
+    if (roots === undefined || roots.length === 0) continue;
+    let members: ReadonlySet<string>;
+    try {
+      const rootIds = roots.map((pkg) => pkg.id);
+      const closure = spec.includeDev
+        ? buildClosure(source.cargo, rootIds, [])
+        : buildClosure(source.cargo, [], rootIds);
+      members = new Set(closure.keys());
+      for (const pkg of roots) {
+        const directory = indexablePath(source.root, pkg.directory);
+        if (directory === null) {
+          throw new Error(
+            `Cargo crate "${pkg.name}" (${pkg.directory}) is a mutable path dependency outside workspace root ${source.root}`,
+          );
+        }
+        lockNodes.add(cargoLockNodeName(directory === '' ? '.' : directory));
+      }
+    } catch (error) {
+      throw new CargoClosureInputError(projectRoot, error);
+    }
+    for (const input of await closureInputsForMembers(projectRoot, source, members, false)) {
+      const key = typeof input === 'string' ? input : JSON.stringify(input);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      inputs.push(input);
+    }
+  }
+  inputs.push({ externalDependencies: [...lockNodes].sort() });
+  return inputs;
+}
+
+async function closureInputsForMembers(
+  projectRoot: string,
+  source: CargoClosureSource,
+  members: ReadonlySet<string>,
+  allowExternalRuntimeHash: boolean,
+  closureArguments?: string,
+): Promise<Input[]> {
   const { root, cargo, indexed } = source;
   const packageDirectories = new Set<string>();
   const files = new Set<string>();
@@ -183,11 +358,15 @@ async function workspaceClosureInputs(projectRoot: string, source: CargoClosureS
   let compiledFiles: readonly string[] = [];
   let external = false;
   try {
-    const members = await dependencyClosure(cargo, join(root, projectRoot));
     for (const pkg of cargo.local) {
       if (!members.has(pkg.id)) continue;
       const directory = indexablePath(root, pkg.directory);
       if (directory === null) {
+        if (!allowExternalRuntimeHash) {
+          throw new Error(
+            `Cargo crate "${pkg.name}" (${pkg.directory}) is a mutable path dependency outside workspace root ${root}`,
+          );
+        }
         external = true;
         continue;
       }
@@ -263,7 +442,7 @@ async function workspaceClosureInputs(projectRoot: string, source: CargoClosureS
     ...[...ancestors].sort().map((ancestor) => anchored(ancestor, ANCESTOR_FILES)),
     ...compiledFiles.map((file) => anchored(file)),
     ...[...loose].sort().map((file) => anchored(file)),
-    ...(external ? [runtimeInput(`${CARGO_HASH_COMMAND} ${closureArguments}`)] : []),
+    ...(external && closureArguments !== undefined ? [runtimeInput(`${CARGO_HASH_COMMAND} ${closureArguments}`)] : []),
   ];
 }
 

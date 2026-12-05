@@ -42,10 +42,12 @@ import {
   CARGO_LOCK_NODE_PREFIX,
   cargoClosureInputs,
   type CargoClosureSource,
+  cargoCrateClosureInputs,
   cargoLockNode,
   cargoLockNodeName,
   indexedCargoSources,
   isCargoLockInput,
+  parseCargoCrateClosures,
   resolveCargoClosureSource,
 } from './cargo-closure-input.js';
 import { cargoFetchCommand, cargoFetchedInput } from './cargo-fetched-input.js';
@@ -117,6 +119,7 @@ import {
 import { runtimeInput, shellWord } from './runtime-input.js';
 import { inferredTaskKind, refuseBuildTestDependencies } from './task-graph-policy.js';
 import { postTasksExecution as postTaskResults, preTasksExecution as preTaskResults } from './task-results.js';
+import { refuseForwardedTestArguments } from './test-arguments-policy.js';
 import {
   SHARD_TIMINGS_EXECUTOR,
   SHARD_TIMINGS_TARGET,
@@ -1484,6 +1487,8 @@ function isBuildOutputPackageJson(packageJsonPath: string): boolean {
  * Nx's thread (`@smoothbricks/cargo-retain`).
  */
 export const preTasksExecution: PreTasksExecution<ProducerReceiptsOptions> = async (options, context) => {
+  const forwarded = refuseForwardedTestArguments(Object.values(context.taskGraph.tasks), context.argv);
+  if (!forwarded.ok) throw forwarded.error;
   // Before any task is hashed: a workspace that declares the test-walk check
   // must be able to name its upstream base, or the run fails with that reason.
   assertUpstreamBasePrecondition(context.workspaceRoot);
@@ -1538,6 +1543,7 @@ interface PackageJson {
   scripts?: Record<string, unknown>;
   nx?: {
     name?: string;
+    metadata?: Record<string, unknown>;
     targets?: Record<string, unknown>;
   };
 }
@@ -2836,6 +2842,25 @@ async function createProjectTargets(
   if (closureSources.length > 0) {
     namedInputs[CARGO_CLOSURE_INPUT] = await cargoClosureInputs(projectRoot, closureSources);
   }
+  // Per-crate Cargo closures declared in `nx.metadata.cargoCrateClosures` reuse the Cargo resolves already computed
+  // for this graph pass (zero duplicate `cargo metadata` invocations) and fail closed on unknown crates or mutable
+  // path dependencies outside the Nx workspace.
+  const rawCrateClosures = isRecord(packageJson.nx?.metadata) ? packageJson.nx.metadata.cargoCrateClosures : undefined;
+  if (rawCrateClosures !== undefined) {
+    const parsedClosures = parseCargoCrateClosures(rawCrateClosures, packageJsonPath);
+    if (!parsedClosures.ok) {
+      throw new Error(parsedClosures.reason);
+    }
+    const allCargoSources = cargoWorkspaces.map((workspace) => workspace.closureSource);
+    for (const [inputName, spec] of Object.entries(parsedClosures.value)) {
+      if (inputName in namedInputs) {
+        throw new Error(
+          `${packageJsonPath}: cargoCrateClosures key "${inputName}" collides with an inferred namedInput`,
+        );
+      }
+      namedInputs[inputName] = await cargoCrateClosureInputs(projectRoot, spec, allCargoSources, closureSources);
+    }
+  }
   const externalNodes = await lockScopeNodes(
     projectRoot,
     [
@@ -3339,6 +3364,7 @@ async function readPackageJson(packageJsonPath: string): Promise<PackageJson> {
       ? {
           nx: {
             ...(typeof rawNx.name === 'string' ? { name: rawNx.name } : {}),
+            ...(isRecord(rawNx.metadata) ? { metadata: rawNx.metadata } : {}),
             ...(isRecord(rawNx.targets) ? { targets: rawNx.targets } : {}),
           },
         }
