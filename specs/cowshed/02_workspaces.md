@@ -1032,8 +1032,13 @@ rebase and are refused together (exit 2).
   dropped, as already held, a deletion of a block an earlier commit of the same branch added, and the replay brought the
   block back.) It runs with `--no-autostash` whatever the repository's config says, because an autostash re-apply that
   conflicts leaves unmerged paths and a parked stash yet exits 0. A dirty tree is refused before anything moves (exit 4,
-  commit or discard first). The new head prints on stdout, and `--json` answers it with the destination it sits on
-  (`RebaseReport.rebased`).
+  commit or discard first). Once the replay finishes (directly or on `--continue`), cowshed prunes any non-root
+  directory whose `Cargo.toml` or `package.json` was deleted between the starting head and the new head, provided it is
+  still a real directory (no symlink in its path), holds neither manifest on disk, has zero tracked files
+  (`git ls-files --cached`), and has zero non-ignored untracked files (`git ls-files --others --exclude-standard`),
+  removing gitignored build residue that would otherwise break workspace globs while preserving any user work, followed
+  by any now-empty non-root parent directories. The new head prints on stdout, and `--json` answers it with the
+  destination it sits on (`RebaseReport.rebased`).
 - A replay that conflicts **stops in progress** and exits 4, naming the commit and its conflicted paths
   (`FenceRefusal::ReplayStopped`). Resolve the paths in the workspace, then `cowshed rebase <ws> --continue`: it refuses
   a path that still carries a conflict marker, stages the resolved ones and replays the rest, stopping again at the next
@@ -1137,8 +1142,12 @@ step. An ungated land validates no head, so it rebases on its own (`--ungated`, 
    How the update is materialized depends only on checkout state:
    - If the target branch is checked out in the target's checkout, the fast-forward runs **through that checkout**: its
      branch ref, `HEAD`, index, and working tree all advance to the validated source tree. Cowshed never updates only a
-     hidden or non-checked-out ref while leaving the visible target stale. The target must be clean enough for the
-     update or `land` refuses with exit 4 and a `next:` hint to commit or stash.
+     hidden or non-checked-out ref while leaving the visible target stale. Immediately after the fast-forward succeeds
+     (while the ref fence is still held, and likewise after a declared land's remote fast-forward of main), cowshed
+     prunes orphaned gitignored-only directories whose `Cargo.toml` or `package.json` was deleted across the
+     fast-forward under the same safety proof as `rebase` (real directory chain, no manifest on disk, zero tracked
+     files, zero non-ignored untracked files), plus any now-empty non-root parent directories. The target must be clean
+     enough for the update or `land` refuses with exit 4 and a `next:` hint to commit or stash.
    - If the target branch is not checked out, land atomically compares-and-swaps `refs/heads/<target>` from the expected
      target head to the validated source head, leaving the checkout's checked-out branch, `HEAD`, index and working tree
      untouched. A failed compare-and-swap is a `Conflict` and changes nothing.

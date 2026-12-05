@@ -1337,14 +1337,15 @@ where
         .arg(main)
         .args(["merge", "--ff-only", "--quiet", theirs.as_str()]);
     let ran = crate::doc_commit::run_split(command, None, Some(&mut turn)).await;
-    let moved = matches!(&ran, Ok((status, _, _)) if status.success());
-    let _ = turn.end(if moved {
-        format!("fast-forwarded main to {}", theirs.as_str())
-    } else {
-        "refused: main was not fast-forwarded".to_owned()
-    });
-    let (status, _, stderr) = ran?;
+    let (status, _, stderr) = match ran {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = turn.end("refused: main was not fast-forwarded".to_owned());
+            return Err(error);
+        }
+    };
     if !status.success() {
+        let _ = turn.end("refused: main was not fast-forwarded".to_owned());
         return Err(CowshedError::new(
             ErrorCode::Conflict,
             format!(
@@ -1356,6 +1357,17 @@ where
             format!("bring main to {remote}'s {branch}, then cowshed land {workspace}"),
         ));
     }
+    let pruned =
+        cowshed_core::manifest_prune::prune_deleted_manifest_dirs_host(main, &ours, &theirs).await;
+    let _ = turn.end(format!("fast-forwarded main to {}", theirs.as_str()));
+    pruned.map_err(|error| {
+        error.reworded(|message| {
+            format!(
+                "fast-forwarded main to {}, but could not prune deleted manifest directories: {message}",
+                theirs.as_str()
+            )
+        })
+    })?;
     say(
         output,
         &format!(

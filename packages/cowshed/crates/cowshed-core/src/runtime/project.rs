@@ -14927,6 +14927,220 @@ mod rebase_recovery_tests {
         );
     }
 
+    fn seed_cargo_workspace_for_prune(repo: &Path) {
+        std::fs::write(repo.join(".gitignore"), "dist/\ntarget/\n").expect("write .gitignore");
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+        )
+        .expect("write workspace Cargo.toml");
+        for name in ["keep", "gone"] {
+            let dir = repo.join("crates").join(name);
+            std::fs::create_dir_all(dir.join("src")).expect("create crate src");
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            )
+            .expect("write crate Cargo.toml");
+            std::fs::write(dir.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n")
+                .expect("write crate lib.rs");
+        }
+        run_git(repo, &["add", "."]);
+        run_git(repo, &["commit", "-q", "-m", "seed cargo workspace"]);
+    }
+
+    fn assert_cargo_metadata_ok(repo: &Path) {
+        use cowshed_os::test_backstop::CommandBackstop as _;
+        let output =
+            std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+                .args([
+                    "metadata",
+                    "--no-deps",
+                    "--format-version",
+                    "1",
+                    "--offline",
+                ])
+                .current_dir(repo)
+                .output_bounded()
+                .expect("spawn cargo metadata");
+        assert!(
+            output.status.success(),
+            "cargo metadata failed in {}: {}",
+            repo.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn land_fast_forward_and_rebase_prune_orphaned_gitignored_manifest_dirs_for_cargo_workspace()
+     {
+        let lane = Lane::new("prune-ff-rebase");
+        let store_root = lane.store.shared();
+        seed_cargo_workspace_for_prune(&lane.lane);
+
+        let deleter = lane.unit("deleter");
+        let peer = lane.unit("peer");
+        commit_contents(&peer, "peer.txt", "peer\n", "peer work");
+
+        // Plant leftover gitignored build residue in both the land target and the peer shed.
+        for checkout in [&lane.lane, &peer] {
+            std::fs::create_dir_all(checkout.join("crates/gone/dist")).expect("create dist");
+            std::fs::write(checkout.join("crates/gone/dist/bundle.js"), "ignored")
+                .expect("write ignored dist");
+        }
+
+        run_git(&deleter, &["rm", "-q", "-r", "crates/gone"]);
+        run_git(&deleter, &["commit", "-q", "-m", "delete gone crate"]);
+        let deleter_head = git_oid(store_root, &deleter).await.expect("deleter head");
+
+        deliver_into(
+            &Lane::name("lane"),
+            &crate::git::GitRepository::from_root(store_root, &lane.lane),
+            NativeLandingSource {
+                mount: &deleter,
+                workspace: &Lane::name("deleter"),
+                branch: "cowshed/deleter",
+                head: &deleter_head,
+            },
+            "cowshed/lane",
+            LandPlan::Gated,
+            None,
+        )
+        .await
+        .expect("deliver_into lands deletion and prunes gitignored residue");
+
+        assert!(
+            !lane.lane.join("crates/gone").exists(),
+            "land fast-forward must prune orphaned gitignored-only crate dir"
+        );
+        assert_cargo_metadata_ok(&lane.lane);
+
+        let peer_head = git_oid(store_root, &peer).await.expect("peer head");
+        let onto = fetch_target_branch(store_root, &peer, &lane.lane, &Lane::name("lane"))
+            .await
+            .expect("fetch lane branch");
+        replay(store_root, &peer, &onto, &peer_head, ConflictEnd::Stop)
+            .await
+            .expect("rebase replays peer and prunes gitignored residue");
+
+        assert!(
+            !peer.join("crates/gone").exists(),
+            "rebase must prune orphaned gitignored-only crate dir"
+        );
+        assert!(peer.join("peer.txt").exists());
+        assert_cargo_metadata_ok(&peer);
+    }
+
+    #[tokio::test]
+    async fn land_fast_forward_and_rebase_keep_deleted_manifest_dir_with_unignored_wip() {
+        let lane = Lane::new("prune-keep-wip");
+        let store_root = lane.store.shared();
+        seed_cargo_workspace_for_prune(&lane.lane);
+
+        let deleter = lane.unit("deleter");
+        let peer = lane.unit("peer");
+        commit_contents(&peer, "peer.txt", "peer\n", "peer work");
+
+        for checkout in [&lane.lane, &peer] {
+            std::fs::create_dir_all(checkout.join("crates/gone/dist")).expect("create dist");
+            std::fs::write(checkout.join("crates/gone/dist/out.js"), "ignored")
+                .expect("write dist");
+            std::fs::write(checkout.join("crates/gone/notes.txt"), "user wip")
+                .expect("write unignored wip");
+        }
+
+        run_git(&deleter, &["rm", "-q", "-r", "crates/gone"]);
+        run_git(&deleter, &["commit", "-q", "-m", "delete gone crate"]);
+        let deleter_head = git_oid(store_root, &deleter).await.expect("deleter head");
+
+        deliver_into(
+            &Lane::name("lane"),
+            &crate::git::GitRepository::from_root(store_root, &lane.lane),
+            NativeLandingSource {
+                mount: &deleter,
+                workspace: &Lane::name("deleter"),
+                branch: "cowshed/deleter",
+                head: &deleter_head,
+            },
+            "cowshed/lane",
+            LandPlan::Gated,
+            None,
+        )
+        .await
+        .expect("deliver_into succeeds while preserving unignored WIP");
+        assert_eq!(
+            std::fs::read_to_string(lane.lane.join("crates/gone/notes.txt")).expect("target wip"),
+            "user wip"
+        );
+
+        let peer_head = git_oid(store_root, &peer).await.expect("peer head");
+        let onto = fetch_target_branch(store_root, &peer, &lane.lane, &Lane::name("lane"))
+            .await
+            .expect("fetch lane branch");
+        replay(store_root, &peer, &onto, &peer_head, ConflictEnd::Stop)
+            .await
+            .expect("rebase succeeds while preserving unignored WIP");
+        assert_eq!(
+            std::fs::read_to_string(peer.join("crates/gone/notes.txt")).expect("peer wip"),
+            "user wip"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebase_continue_prunes_orphaned_gitignored_manifest_dir_after_conflict() {
+        let lane = Lane::new("prune-continue");
+        let store_root = lane.store.shared();
+        seed_cargo_workspace_for_prune(&lane.lane);
+        commit_contents(&lane.lane, "shared.txt", "a\n1\nx\n2\nb\n", "seed shared");
+
+        let unit = lane.unit("unit");
+        commit_contents(&unit, "shared.txt", "a\n1\nmine\n2\nb\n", "unit edit");
+        std::fs::create_dir_all(unit.join("crates/gone/dist")).expect("create dist");
+        std::fs::write(unit.join("crates/gone/dist/out.js"), "ignored").expect("write dist");
+
+        // Lane deletes the crate AND introduces a conflicting edit on shared.txt.
+        run_git(&lane.lane, &["rm", "-q", "-r", "crates/gone"]);
+        std::fs::write(lane.lane.join("shared.txt"), "a\n1\nlane\n2\nb\n")
+            .expect("write lane edit");
+        run_git(&lane.lane, &["add", "shared.txt"]);
+        run_git(
+            &lane.lane,
+            &["commit", "-q", "-m", "delete gone crate and edit shared"],
+        );
+
+        let head = git_oid(store_root, &unit).await.expect("unit head");
+        let onto = fetch_target_branch(store_root, &unit, &lane.lane, &Lane::name("lane"))
+            .await
+            .expect("fetch lane branch");
+        let stopped = replay(store_root, &unit, &onto, &head, ConflictEnd::Stop)
+            .await
+            .expect_err("shared.txt conflicts");
+        assert!(matches!(
+            stopped.fence_source(),
+            Some(FenceRefusal::ReplayStopped { .. })
+        ));
+        assert!(
+            unit.join("crates/gone/dist/out.js").exists(),
+            "orphaned dir must not be pruned before conflict resolution finishes"
+        );
+
+        std::fs::write(unit.join("shared.txt"), "a\n1\nlane\nmine\n2\nb\n")
+            .expect("resolve conflict");
+        let RebaseReport::Rebased { .. } =
+            resume_rebase(store_root, &unit, &Lane::name("unit"), Resume::Continue)
+                .await
+                .expect("continue finishes rebase and prunes orphaned dir")
+        else {
+            panic!("expected RebaseReport::Rebased");
+        };
+
+        assert!(
+            !unit.join("crates/gone").exists(),
+            "rebase --continue must prune orphaned gitignored-only crate dir"
+        );
+        assert_cargo_metadata_ok(&unit);
+    }
+
     #[test]
     fn each_head_fence_carries_the_head_it_observed() {
         let expected = GitOid::new("1".repeat(40)).unwrap();
@@ -22502,7 +22716,8 @@ async fn deliver_into(
     // the unit's rebase onto that target, and for a lane unit a bare `cowshed rebase` would rebase
     // onto main, so the hint names the destination. An ungated land rebased the unit itself, so
     // the target moved after that rebase, and its retry rebases again.
-    if let Some(tip) = repository.branch_tip(target_branch).await?
+    let previous_tip = repository.branch_tip(target_branch).await?;
+    if let Some(tip) = previous_tip.as_ref()
         && !repository
             .commit_is_ancestor(tip.as_str(), source_head.as_str())
             .await?
@@ -22538,6 +22753,23 @@ async fn deliver_into(
     )
     .await?;
     let Err(refused) = require_git_success("git operation", &merge) else {
+        if let Some(old_head) = previous_tip.as_ref() {
+            crate::manifest_prune::prune_deleted_manifest_dirs_sandboxed(
+                store_root,
+                target_root,
+                old_head,
+                source_head,
+            )
+            .await
+            .map_err(|error| {
+                error.reworded(|message| {
+                    format!(
+                        "fast-forwarded {target}'s {target_branch} to {source_head}, \
+                         but could not prune deleted manifest directories: {message}"
+                    )
+                })
+            })?;
+        }
         return Ok(());
     };
     // git names the paths in prose; the target's own dirty reading names them as data.
@@ -23380,6 +23612,14 @@ async fn replay(
     let primary = match require_git_success("replay the branch", &output) {
         Ok(()) => {
             let _ = tokio::fs::remove_file(&marker).await;
+            let new_head = git_oid(store_root, root).await?;
+            crate::manifest_prune::prune_deleted_manifest_dirs_sandboxed(
+                store_root,
+                root,
+                source_head,
+                &new_head,
+            )
+            .await?;
             return Ok(());
         }
         Err(error) => error,
@@ -23781,8 +24021,16 @@ async fn resume_rebase(
                 }
             }
             let _ = tokio::fs::remove_file(&marker).await;
+            let new_head = git_oid(store_root, root).await?;
+            crate::manifest_prune::prune_deleted_manifest_dirs_sandboxed(
+                store_root,
+                root,
+                &stopped.source_head,
+                &new_head,
+            )
+            .await?;
             Ok(RebaseReport::Rebased {
-                oid: git_oid(store_root, root).await?,
+                oid: new_head,
                 onto: stopped.onto,
             })
         }

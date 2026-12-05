@@ -34,6 +34,7 @@ pub mod land_turn;
 pub mod landing;
 pub mod lease_holder;
 pub mod lost_mounts;
+pub mod manifest_prune;
 pub mod media_room;
 pub mod metadata;
 pub mod port_zero;
