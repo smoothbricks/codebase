@@ -3,8 +3,8 @@ import { basename, dirname, join } from 'node:path';
 import { blake3Hex } from './blake3.js';
 import {
   type ArtifactManifestEntry,
-  type ClaimMode,
   checkBendFile,
+  type ClaimMode,
   compileCToBitcode,
   type EmitManifest,
   type MachineSpec,

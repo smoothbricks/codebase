@@ -21,7 +21,7 @@
 
 import * as Bend from '../vendor/bend2/bend.js';
 import { blake3Hex } from './blake3.js';
-import { type CompileBitcodeOptions, type CU32Op, compileCToBitcode, emitC11, resolveCPrefix } from './c-emit.js';
+import { type CompileBitcodeOptions, compileCToBitcode, type CU32Op, emitC11, resolveCPrefix } from './c-emit.js';
 import {
   defIsProven,
   generateSkeletons,
