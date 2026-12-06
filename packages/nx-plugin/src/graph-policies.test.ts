@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'bun:test';
-import { execFileSync } from 'node:child_process';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { NxJsonConfiguration, ProjectGraph } from 'nx/src/devkit-exports.js';
+import { fixtureNxEnv } from './__tests__/fixture-nx-env.js';
 import { claimEmitDirectories, outputGraphRefusals, parseBuildStateRecord } from './build-state-output-policy.js';
 import { dependencyKey, targetDefaultsWithDependsOn } from './dependson-overrides-policy.js';
 import { findDotInputRuleViolations } from './dot-inputs-policy.js';
@@ -58,6 +59,99 @@ describe('project-graph loader', () => {
         createFresh: async () => fresh,
       }),
     ).toBe(fresh);
+  });
+
+  it('prefers the cached graph when preferCached is set even with NX_TASK_TARGET_PROJECT unset', async () => {
+    const cached: ProjectGraph = { nodes: {}, dependencies: {} };
+    const fresh: ProjectGraph = {
+      nodes: { a: { name: 'a', type: 'lib', data: { root: 'packages/a' } } },
+      dependencies: {},
+    };
+    let freshCalls = 0;
+    const createFresh = async () => {
+      freshCalls += 1;
+      return fresh;
+    };
+
+    expect(
+      await resolveWorkspaceProjectGraph({
+        env: {},
+        cwd: '/repo',
+        root: '/repo',
+        preferCached: true,
+        readCached: () => cached,
+        createFresh,
+      }),
+    ).toBe(cached);
+    expect(freshCalls).toBe(0);
+
+    expect(
+      await resolveWorkspaceProjectGraph({
+        env: {},
+        cwd: '/repo',
+        root: '/repo',
+        preferCached: true,
+        readCached: () => {
+          throw new Error('[readCachedProjectGraph] ERROR: No cached ProjectGraph is available.');
+        },
+        createFresh,
+      }),
+    ).toBe(fresh);
+    expect(freshCalls).toBe(1);
+
+    await expect(
+      resolveWorkspaceProjectGraph({
+        env: {},
+        cwd: '/repo',
+        root: '/repo',
+        preferCached: true,
+        readCached: () => {
+          throw new Error('EACCES: permission denied');
+        },
+        createFresh,
+      }),
+    ).rejects.toThrow('EACCES: permission denied');
+    expect(freshCalls).toBe(1);
+
+    expect(
+      await resolveWorkspaceProjectGraph({
+        env: {},
+        cwd: '/other',
+        root: '/repo',
+        preferCached: true,
+        readCached: () => cached,
+        createFresh,
+      }),
+    ).toBe(fresh);
+    expect(freshCalls).toBe(2);
+  });
+
+  it('resolves --key CLIs from the cached project graph when NX_TASK_TARGET_PROJECT is unset', async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), 'nx-plugin-key-cached-graph-')));
+    try {
+      await mkdir(join(dir, '.nx/workspace-data'), { recursive: true });
+      await writeFile(join(dir, 'package.json'), '{"name":"key-fixture","private":true}\n');
+      await writeFile(
+        join(dir, 'fail-fresh-graph.cjs'),
+        "throw new Error('createProjectGraphAsync must not run in --key mode');\n",
+      );
+      await writeFile(join(dir, 'nx.json'), '{"plugins":["./fail-fresh-graph.cjs"]}\n');
+      await writeFile(
+        join(dir, '.nx/workspace-data/project-graph.json'),
+        '{"nodes":{},"dependencies":{},"computedAt":1}\n',
+      );
+      const env = fixtureNxEnv(dir, join(dir, '.nx/sock'));
+      expect(env.NX_TASK_TARGET_PROJECT).toBeUndefined();
+
+      for (const bin of ['smoo-nx-build-state-outputs.js', 'smoo-nx-output-closure.js']) {
+        const script = join(import.meta.dir, '../dist/bin', bin);
+        const result = spawnSync('node', [script, '--key'], { cwd: dir, env, encoding: 'utf8' });
+        expect(result.status, `${bin} stderr: ${result.stderr}`).toBe(0);
+        expect(result.stdout).toMatch(/^[a-f0-9]{64}\n$/);
+      }
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
 

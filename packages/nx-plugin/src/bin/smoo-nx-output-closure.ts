@@ -15,9 +15,10 @@ import { resolveWorkspaceProjectGraph } from '../project-graph.js';
 const args = process.argv.slice(2);
 const gcRootFlag = args.indexOf('--gc-root');
 const gcRoot = gcRootFlag >= 0 && args[gcRootFlag + 1] ? args[gcRootFlag + 1] : DEFAULT_DEVENV_GC_ROOT;
-const graph = await resolveWorkspaceProjectGraph();
+const keyMode = args.includes('--key');
+const graph = await resolveWorkspaceProjectGraph({ preferCached: keyMode });
 
-if (args.includes('--key')) {
+if (keyMode) {
   const world = JSON.stringify(judgedOutputClosureWorld(graph, workspaceRoot, shellLoaders(), gcRoot));
   process.stdout.write(`${createHash('sha256').update(world).digest('hex')}\n`);
 } else {

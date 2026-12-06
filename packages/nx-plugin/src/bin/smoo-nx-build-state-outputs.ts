@@ -10,8 +10,9 @@ import {
 } from '../build-state-output-policy.js';
 import { resolveWorkspaceProjectGraph } from '../project-graph.js';
 
-const graph = await resolveWorkspaceProjectGraph();
-if (process.argv.includes('--key')) {
+const keyMode = process.argv.includes('--key');
+const graph = await resolveWorkspaceProjectGraph({ preferCached: keyMode });
+if (keyMode) {
   const facts = JSON.stringify(judgedBuildState(graph, workspaceRoot));
   process.stdout.write(`${createHash('sha256').update(facts).digest('hex')}\n`);
 } else {
