@@ -15,3 +15,8 @@ export function runtimeInput(command: string): { runtime: string } {
 export function shellWord(word: string): string {
   return /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", `'"'"'`)}'`;
 }
+
+/** The runtime input of the `scriptc` compiler on `PATH` (from devenv), keyed beside `devenv.lock`. */
+export function scriptcVersionInput(): { runtime: string } {
+  return runtimeInput('scriptc --version');
+}

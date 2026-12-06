@@ -32,7 +32,11 @@ import { OutputOverlapError, refuseOverlappingOutputs } from './build-state-outp
 import { CARGO_CLOSURE_INPUT, isCargoLockInput } from './cargo-closure-input.js';
 import { CARGO_PRODUCER_METADATA } from './cargo-retention-hook.js';
 import { NIX_STORE_ROOT } from './cargo-toolchain-paths.js';
-import { CARGO_TOOLCHAIN_NAMED_INPUT, cargoToolchainInputs } from './cargo-toolchain-policy.js';
+import {
+  CARGO_TOOLCHAIN_NAMED_INPUT,
+  CARGO_TOOLCHAIN_PIN_INPUTS,
+  cargoToolchainInputs,
+} from './cargo-toolchain-policy.js';
 import { exceptionalTestFilter, packageNameFromCargoTestTarget } from './cargo-workspace.js';
 import { CARGO_CROSS_LINT_COMMAND, CARGO_CROSS_LINT_TARGET, CARGO_LINT_CLIPPY_COMMAND } from './cross-check-policy.js';
 import { ALL_VERDICTS_EXECUTOR } from './executors/all-verdicts/schema.js';
@@ -45,7 +49,7 @@ import {
   pluginInstalledIn,
   scriptcBinModules,
 } from './index.js';
-import { shellWord } from './runtime-input.js';
+import { scriptcVersionInput, shellWord } from './runtime-input.js';
 import { bunTestFileNamesInput } from './test-timings.js';
 import { nativeToolDependsOn, resolveNativeTools } from './tool-bins.js';
 import { isRecord } from './type-guards.js';
@@ -760,21 +764,15 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
   it('compiles the bins of a scriptc package into dist/bin/<platform>, one target per platform', async () => {
     const workspace = await createWorkspace();
     try {
-      const packs = {
-        '@scriptc/runtime-darwin-arm64': '0.4.4',
-        '@scriptc/runtime-darwin-x64': '0.4.4',
-        '@scriptc/runtime-linux-arm64-musl': '0.4.4',
-        '@scriptc/runtime-linux-x64-musl': '0.4.4',
-      };
       const manifest = {
         name: '@scope/tool',
         bin: { 'smoo-nx-tool': './dist/ts/bin/smoo-nx-tool.js' },
-        devDependencies: { ...packs, scriptc: '0.4.4' },
+        scriptc: {},
       };
       const libTsconfig = '{"compilerOptions":{"rootDir":"src","outDir":"dist/ts"}}\n';
       await workspace.write('packages/tool/package.json', JSON.stringify(manifest));
       await workspace.write('packages/tool/tsconfig.lib.json', libTsconfig);
-      await workspace.write('packages/plain/package.json', JSON.stringify({ ...manifest, devDependencies: {} }));
+      await workspace.write('packages/plain/package.json', JSON.stringify({ ...manifest, scriptc: undefined }));
       await workspace.write('packages/plain/tsconfig.lib.json', libTsconfig);
 
       const mac = await inferProjectTargets(
@@ -783,12 +781,12 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         createNodesV2ForPlatform('darwin', 'arm64'),
       );
       const platforms = [
-        ['scriptc-arm64-macos', 'aarch64-macos', 'darwin-arm64', '@scriptc/runtime-darwin-arm64'],
-        ['scriptc-x64-macos', 'x86_64-macos', 'darwin-x64', '@scriptc/runtime-darwin-x64'],
-        ['scriptc-arm64-linux', 'aarch64-linux-musl', 'linux-arm64', '@scriptc/runtime-linux-arm64-musl'],
-        ['scriptc-x64-linux', 'x86_64-linux-musl', 'linux-x64', '@scriptc/runtime-linux-x64-musl'],
+        ['scriptc-arm64-macos', 'aarch64-macos', 'darwin-arm64'],
+        ['scriptc-x64-macos', 'x86_64-macos', 'darwin-x64'],
+        ['scriptc-arm64-linux', 'aarch64-linux-musl', 'linux-arm64'],
+        ['scriptc-x64-linux', 'x86_64-linux-musl', 'linux-x64'],
       ] as const;
-      for (const [name, triple, directory, pack] of platforms) {
+      for (const [name, triple, directory] of platforms) {
         expect(mac[name]).toMatchObject({
           executor: '@smoothbricks/nx-plugin:scriptc-native',
           cache: true,
@@ -803,7 +801,8 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
             entries: { 'smoo-nx-tool': 'bin/smoo-nx-tool.js' },
           },
         });
-        expect(mac[name]?.inputs).toContainEqual({ externalDependencies: ['scriptc', pack] });
+        for (const pin of CARGO_TOOLCHAIN_PIN_INPUTS) expect(mac[name]?.inputs).toContain(pin);
+        expect(mac[name]?.inputs).toContainEqual(scriptcVersionInput());
         expect(mac[name]?.inputs).toContainEqual({ env: 'SMOO_TYPECHECK_TSC' });
       }
       expect(mac['tsc-js']?.outputs).toEqual(['{projectRoot}/dist/ts/']);
@@ -852,23 +851,14 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         }
         return failure.errors[0]?.[1]?.message;
       };
-      // A pack missing, or at another version than the compiler, is refused by name.
+      // Unknown entry overrides and malformed scriptc declarations are refused by name.
       await workspace.write(
         'packages/tool/package.json',
         JSON.stringify({ ...manifest, scriptc: { entries: { added: 'dist/ts/native-cli.js' } } }),
       );
       expect(await refusal()).toContain('scriptc.entries.added is not declared in bin; entries cannot add executables');
-      const { '@scriptc/runtime-darwin-x64': _dropped, ...threePacks } = packs;
-      await workspace.write(
-        'packages/tool/package.json',
-        JSON.stringify({
-          ...manifest,
-          devDependencies: { ...threePacks, '@scriptc/runtime-linux-x64-musl': '0.4.3', scriptc: '0.4.4' },
-        }),
-      );
-      expect(await refusal()).toMatch(
-        /list @scriptc\/runtime-darwin-x64@0\.4\.4, @scriptc\/runtime-linux-x64-musl@0\.4\.4 in devDependencies/,
-      );
+      await workspace.write('packages/tool/package.json', JSON.stringify({ ...manifest, scriptc: true }));
+      expect(await refusal()).toContain('scriptc must be an object');
       // Emitting into dist/ itself would put the JavaScript and the executables in one output.
       await workspace.write('packages/tool/package.json', JSON.stringify(manifest));
       await workspace.write(
@@ -884,17 +874,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
   it("hands a scriptc package's FFI to every platform target and hashes the files it is built from", async () => {
     const workspace = await createWorkspace();
     try {
-      const packs = {
-        '@scriptc/runtime-darwin-arm64': '0.4.4',
-        '@scriptc/runtime-darwin-x64': '0.4.4',
-        '@scriptc/runtime-linux-arm64-musl': '0.4.4',
-        '@scriptc/runtime-linux-x64-musl': '0.4.4',
-      };
       const ffi = { manifest: 'ffi.json', declarations: { 'src/ffi.d.ts': 'ffi.d.ts' }, sources: ['native/lock.c'] };
       const manifest = {
         name: '@scope/tool',
         bin: { 'smoo-nx-tool': './dist/ts/bin/smoo-nx-tool.js' },
-        devDependencies: { ...packs, scriptc: '0.4.4' },
         scriptc: { ffi, entries: { 'smoo-nx-tool': './dist/ts/native-cli.js' } },
       };
       await workspace.write(
@@ -912,7 +895,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         }
       }
       // A package that declares no FFI passes no option and no extra input.
-      await workspace.write('packages/tool/package.json', JSON.stringify({ ...manifest, scriptc: undefined }));
+      await workspace.write('packages/tool/package.json', JSON.stringify({ ...manifest, scriptc: {} }));
       const plain = await inferProjectTargets(workspace, 'packages/tool/package.json');
       for (const name of names) {
         expect(plain[name]?.options).not.toHaveProperty('ffi');

@@ -526,7 +526,7 @@ reads one. Every new executor, this plugin's or one a consumer adopts, gets a ro
 | `@smoothbricks/nx-plugin:bounded-exec`     | its options, the workspace root, its own task's id and hash          | own only | `src/executors/bounded-exec/executor.ts:266-271`, `:337`                                             |
 | `@smoothbricks/nx-plugin:all-verdicts`     | its options and the workspace root                                   | own only | `src/executors/all-verdicts/executor.ts:157-166`                                                     |
 | `@smoothbricks/nx-plugin:typescript-emit`  | its options and the tsconfig they name                               | own only | `src/executors/typescript-emit/executor.ts:66-68`                                                    |
-| `@smoothbricks/nx-plugin:scriptc-native`   | its options and the workspace root                                   | own only | `src/executors/scriptc-native/executor.ts:101`                                                       |
+| `@smoothbricks/nx-plugin:scriptc-native`   | its options and the workspace root                                   | own only | `src/executors/scriptc-native/executor.ts:99`                                                        |
 | `@smoothbricks/nx-plugin:cargo-zigbuild`   | its options and the workspace root                                   | own only | `src/executors/cargo-zigbuild/executor.ts:226-227`                                                   |
 | `@smoothbricks/nx-plugin:shard-timings`    | its options, its project's name and the workspace root               | own only | `src/executors/shard-timings/executor.ts:19-23`                                                      |
 | `@smoothbricks/nx-plugin:wrangler-deploy`  | its project's root; its hasher reads its own target's `stage` option | own only | `src/executors/wrangler-deploy/executor.ts:25-39`, `src/executors/wrangler-deploy/hasher.ts:102-103` |
@@ -1343,26 +1343,24 @@ Concrete targets come from concrete files:
   that bootstraps the plugin (`tooling/direnv/enter-shell.ts`) keeps its build marker under `node_modules/.cache`, not
   under `outDir`, where the executor would remove it as a file its emit did not write.
 - `scriptc-<arch>-<family>` (`scriptc-arm64-macos`, `scriptc-x64-macos`, `scriptc-arm64-linux`, `scriptc-x64-linux`) are
-  inferred for a package that lists `scriptc` in `devDependencies` (that pin is the compiler the targets run; the
-  workspace root lists `scriptc` in `trustedDependencies` so its install links the platform compiler) together with each
-  platform's runtime pack at the same version (`@scriptc/runtime-darwin-arm64`, `-darwin-x64`, `-linux-arm64-musl`,
-  `-linux-x64-musl`); inference refuses a missing or mismatched pack by name. Each run emits the package's transformed
-  JavaScript from `tsconfig.lib.json` with ttsc into private staging under `.cache/scriptc/` (removed when it ends) and
-  compiles every executable declared in `package.json#bin` with `scriptc build --strip --no-keep-llvm` into
-  `dist/bin/<platform>/<name>` (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, the directories
-  `@smoothbricks/cowshed`'s launcher reads); a failed run removes the executables it wrote. Bin names, coverage and
-  output paths always come from `bin`. By default each native executable compiles its public bin module. Optional
-  `package.json#scriptc.entries` maps an already-declared bin name to a different emitted JavaScript module, for example
-  `{ "tool": "./dist/ts/native-cli.js" }` when `bin.tool` names `./dist/ts/node-cli.js`. Values use the same
-  package-root-relative spelling as `bin` and must name `.js` modules under the same declared `outDir`; inference
-  converts them to paths relative to the emitted JavaScript's root for every platform. Unlisted bins keep their default
-  module. Unknown names, malformed maps or values, and paths outside that root or not ending in `.js` are refused. Entry
-  overrides require no FFI declaration; when `scriptc.ffi` is present, staging and native inputs are unchanged. Every
-  host builds every platform the same way, `SCRIPTC_TARGET=<triple>` with `SCRIPTC_CC=zigcc` (zig from the devenv
-  shell): the triples are `aarch64-macos`, `x86_64-macos`, `aarch64-linux-musl` and `x86_64-linux-musl`, so the Linux
-  executables are static musl, as cowshed's CLI is. Like every platform target, the host's own joins `build` and the
-  publish legs build and collect the others by family (`*-linux` on the Linux runner, `*-<arch>-macos` on each macOS
-  leg), so a published tarball carries all four. A platform target's closure stays in its family and the four are
+  inferred for a package that declares `package.json#scriptc` (an object; `{}` for default bins without FFI). Every
+  platform runs the devenv-pinned `scriptc` on `PATH`, keyed by `devenv.lock` and `scriptc --version`. Each run emits
+  the package's transformed JavaScript from `tsconfig.lib.json` with ttsc into private staging under `.cache/scriptc/`
+  (removed when it ends) and compiles every executable declared in `package.json#bin` with
+  `scriptc build --strip --no-keep-llvm` into `dist/bin/<platform>/<name>` (`darwin-arm64`, `darwin-x64`, `linux-arm64`,
+  `linux-x64`, the directories `@smoothbricks/cowshed`'s launcher reads); a failed run removes the executables it wrote.
+  Bin names, coverage and output paths always come from `bin`. By default each native executable compiles its public bin
+  module. Optional `package.json#scriptc.entries` maps an already-declared bin name to a different emitted JavaScript
+  module, for example `{ "tool": "./dist/ts/native-cli.js" }` when `bin.tool` names `./dist/ts/node-cli.js`. Values use
+  the same package-root-relative spelling as `bin` and must name `.js` modules under the same declared `outDir`;
+  inference converts them to paths relative to the emitted JavaScript's root for every platform. Unlisted bins keep
+  their default module. Unknown names, malformed maps or values, and paths outside that root or not ending in `.js` are
+  refused. Entry overrides require no FFI declaration; when `scriptc.ffi` is present, staging and native inputs are
+  unchanged. Every host builds every platform the same way, `SCRIPTC_TARGET=<triple>` with `SCRIPTC_CC=zigcc` (zig from
+  the devenv shell): the triples are `aarch64-macos`, `x86_64-macos`, `aarch64-linux-musl` and `x86_64-linux-musl`, so
+  the Linux executables are static musl, as cowshed's CLI is. Like every platform target, the host's own joins `build`
+  and the publish legs build and collect the others by family (`*-linux` on the Linux runner, `*-<arch>-macos` on each
+  macOS leg), so a published tarball carries all four. A platform target's closure stays in its family and the four are
   collected on different hosts, so each emits on its own rather than depending on `tsc-js` or sharing its output;
   scriptc type-checks the staged JavaScript under a strict `tsconfig.json` the run writes beside it, with a
   `package.json` naming it ES modules. Such a package still emits its `tsc-js` JavaScript into `dist/ts` (`outDir`;

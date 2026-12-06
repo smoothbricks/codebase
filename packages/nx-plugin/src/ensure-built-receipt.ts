@@ -32,6 +32,7 @@ import type {
   EnsureBuiltProducerReceipt,
   EnsureBuiltReceipt,
 } from './ensure-built.js';
+import { scriptcVersionInput } from './runtime-input.js';
 
 export type ReceiptEvidence<T> =
   { readonly ok: true; readonly value: T } | { readonly ok: false; readonly detail: string };
@@ -568,6 +569,7 @@ export function boundedReceiptRuntimes(
       ].map((command) => cargoRuntimeInput(directory, command).runtime),
     ),
     cargoToolchainPathsInput().runtime,
+    scriptcVersionInput().runtime,
   ]);
   const opaque = runtimes.filter((runtime) => !allowed.has(runtime));
   return opaque.length === 0

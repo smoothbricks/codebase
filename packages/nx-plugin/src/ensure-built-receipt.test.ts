@@ -54,7 +54,7 @@ import {
   producerEnvironmentIdentity,
   readProducerReceipt,
 } from './producer-receipts.js';
-import { runtimeInput } from './runtime-input.js';
+import { runtimeInput, scriptcVersionInput } from './runtime-input.js';
 
 let root = '';
 let source: ProducerSourceWitness;
@@ -449,6 +449,30 @@ describe('receipt runtime provenance', () => {
         { [task.id]: { ...inputs, runtime: [versions, spelled] } },
         ['packages/app'],
         ['devenv.lock'],
+        true,
+      ),
+    ).toEqual({ kind: 'opaque', detail: `Unbounded runtime source closure: ${spelled}` });
+  });
+
+  it("admits the generator's scriptc version recipe beside a declared toolchain lock pin, and no other spelling", () => {
+    const version = scriptcVersionInput().runtime;
+    expect(
+      boundedReceiptRuntimes(
+        { [task.id]: { ...inputs, runtime: [version] } },
+        ['packages/app'],
+        ['tooling/direnv/devenv.lock'],
+        true,
+      ),
+    ).toEqual({ kind: 'bounded' });
+    expect(
+      boundedReceiptRuntimes({ [task.id]: { ...inputs, runtime: [version] } }, ['packages/app'], [], true).kind,
+    ).toBe('opaque');
+    const spelled = `${version} --extra`;
+    expect(
+      boundedReceiptRuntimes(
+        { [task.id]: { ...inputs, runtime: [spelled] } },
+        ['packages/app'],
+        ['tooling/direnv/devenv.lock'],
         true,
       ),
     ).toEqual({ kind: 'opaque', detail: `Unbounded runtime source closure: ${spelled}` });

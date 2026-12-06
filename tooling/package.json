@@ -175,7 +175,6 @@
   "devDependencies": {
     "@typescript-eslint/parser": "^8.74.0",
     "eslint": "^10.15.0",
-    "scriptc": "0.4.4",
     "typescript-eslint": "^8.74.0"
   }
 }

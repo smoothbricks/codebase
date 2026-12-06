@@ -53,7 +53,12 @@ import {
 import { cargoFetchCommand, cargoFetchedInput } from './cargo-fetched-input.js';
 import { CARGO_PRODUCER_METADATA, postTasksExecution as postCargoRetention } from './cargo-retention-hook.js';
 import { readCargoTestGeneratedInputs } from './cargo-test-generated-inputs.js';
-import { CARGO_TOOLCHAIN_NAMED_INPUT, cargoRuntimeInput, cargoToolchainInputs } from './cargo-toolchain-policy.js';
+import {
+  CARGO_TOOLCHAIN_NAMED_INPUT,
+  CARGO_TOOLCHAIN_PIN_INPUTS,
+  cargoRuntimeInput,
+  cargoToolchainInputs,
+} from './cargo-toolchain-policy.js';
 import {
   attributeCargoWorkspacePackages,
   type AttributedCargoWorkspacePackage,
@@ -116,7 +121,7 @@ import {
   preTasksExecution as preProducerReceipts,
   type ProducerReceiptsOptions,
 } from './producer-receipts.js';
-import { runtimeInput, shellWord } from './runtime-input.js';
+import { runtimeInput, scriptcVersionInput, shellWord } from './runtime-input.js';
 import { inferredTaskKind, refuseBuildTestDependencies } from './task-graph-policy.js';
 import { postTasksExecution as postTaskResults, preTasksExecution as preTaskResults } from './task-results.js';
 import { refuseForwardedTestArguments } from './test-arguments-policy.js';
@@ -1620,30 +1625,14 @@ export function scriptcBinModules(
 }
 
 /**
- * Every platform a scriptc package ships an executable for, with the triple `SCRIPTC_TARGET` names for it and the
- * runtime pack scriptc links that triple against. Linux executables are static musl, as cowshed's CLI is, so one file
- * runs on every distribution.
+ * Every platform a scriptc package ships an executable for, with the triple `SCRIPTC_TARGET` names for it. Linux
+ * executables are static musl, as cowshed's CLI is, so one file runs on every distribution.
  */
-const SCRIPTC_PLATFORMS: readonly (NapiPlatform & { readonly triple: string; readonly runtimePack: string })[] = [
-  {
-    architecture: 'arm64',
-    targetFamily: 'macos',
-    triple: 'aarch64-macos',
-    runtimePack: '@scriptc/runtime-darwin-arm64',
-  },
-  { architecture: 'x64', targetFamily: 'macos', triple: 'x86_64-macos', runtimePack: '@scriptc/runtime-darwin-x64' },
-  {
-    architecture: 'arm64',
-    targetFamily: 'linux',
-    triple: 'aarch64-linux-musl',
-    runtimePack: '@scriptc/runtime-linux-arm64-musl',
-  },
-  {
-    architecture: 'x64',
-    targetFamily: 'linux',
-    triple: 'x86_64-linux-musl',
-    runtimePack: '@scriptc/runtime-linux-x64-musl',
-  },
+const SCRIPTC_PLATFORMS: readonly (NapiPlatform & { readonly triple: string })[] = [
+  { architecture: 'arm64', targetFamily: 'macos', triple: 'aarch64-macos' },
+  { architecture: 'x64', targetFamily: 'macos', triple: 'x86_64-macos' },
+  { architecture: 'arm64', targetFamily: 'linux', triple: 'aarch64-linux-musl' },
+  { architecture: 'x64', targetFamily: 'linux', triple: 'x86_64-linux-musl' },
 ];
 
 /**
@@ -1712,11 +1701,12 @@ function scriptcTargetName(platform: NapiPlatform): string {
  * to the executable `dist/bin/<platform>/<name>`, from the transformed JavaScript the run itself emits from
  * `tsconfig.lib.json` into private staging, never from `tsc-js`'s output: a platform target's closure stays in its
  * family (package-target-policy.ts) and the four are collected on different hosts, so none depends on a sibling or
- * shares an output with another. A package opts in by depending on `scriptc`, which also pins the compiler the targets
- * run, and lists each platform's runtime pack at that same version. Every host builds every platform the same way,
- * `SCRIPTC_TARGET=<triple>` with zig as the C compiler, so a target's output does not depend on the host that built
- * it, and like every platform target the host's own joins `build` while the publish legs build the rest. The bins
- * name JavaScript below `dist/` beside `bin/` (`dist/ts`), so `tsc-js`'s output and the executables are disjoint.
+ * shares an output with another. A package opts in by declaring `package.json#scriptc` (an object; `{}` when default
+ * entries and no FFI suffice), and runs the devenv-pinned `scriptc` on `PATH` keyed by `devenv.lock` and
+ * `scriptc --version`. Every host builds every platform the same way, `SCRIPTC_TARGET=<triple>` with zig as the C
+ * compiler, so a target's output does not depend on the host that built it, and like every platform target the host's
+ * own joins `build` while the publish legs build the rest. The bins name JavaScript below `dist/` beside `bin/`
+ * (`dist/ts`), so `tsc-js`'s output and the executables are disjoint.
  */
 function scriptcPlatformTargets(
   packageJson: PackageJson,
@@ -1725,18 +1715,11 @@ function scriptcPlatformTargets(
   libTsconfigPath: string,
   toolchainInputs: NonNullable<TargetConfiguration['inputs']>,
 ): Record<string, TargetConfiguration> {
-  const compiler = packageJson.devDependencies?.scriptc;
-  if (compiler === undefined) {
+  if (packageJson.scriptc === undefined) {
     return {};
   }
-  const missingPacks = SCRIPTC_PLATFORMS.filter(
-    (platform) => packageJson.devDependencies?.[platform.runtimePack] !== compiler,
-  ).map((platform) => `${platform.runtimePack}@${String(compiler)}`);
-  if (missingPacks.length > 0) {
-    throw new Error(
-      `${packageJsonPath}: a scriptc package builds every platform's executable, each linked against its runtime pack at ` +
-        `the compiler's version; list ${missingPacks.join(', ')} in devDependencies beside scriptc`,
-    );
+  if (!isRecord(packageJson.scriptc) || Array.isArray(packageJson.scriptc)) {
+    throw new Error(`${packageJsonPath}: scriptc must be an object`);
   }
   const javascriptRoot = typescriptOutDir(libTsconfigPath, packageJsonPath);
   const [outputRoot, below] = javascriptRoot?.split('/') ?? [];
@@ -1763,7 +1746,8 @@ function scriptcPlatformTargets(
         '^production',
         ...toolchainInputs,
         '{projectRoot}/tsconfig.lib.json',
-        { externalDependencies: ['scriptc', platform.runtimePack] },
+        ...CARGO_TOOLCHAIN_PIN_INPUTS,
+        scriptcVersionInput(),
         ...scriptcFfiInputs(ffi),
       ],
       outputs: [...entries.keys()].map((name) => `{projectRoot}/${outputDirectory}/${name}`),

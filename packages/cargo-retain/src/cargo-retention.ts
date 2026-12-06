@@ -457,6 +457,9 @@ function writeNew(path: string, text: string): void {
     closeSync(fd);
   }
 }
+/**
+ * @param {string} path
+ */
 async function lstatOrUndefined(path: string) {
   try {
     return await lstat(path);
@@ -875,9 +878,14 @@ export interface CountedInode {
   readonly blocks: number;
 }
 
-/** Census without following symlinks or dispatching per-file async work. */
+/**
+ * Census without following symlinks or dispatching per-file async work.
+ *
+ * @param {string} path
+ */
 function censusTree(path: string): Map<string, CountedInode> {
   const inodes = new Map<string, CountedInode>();
+  /** @param {string} entry */
   const walk = (entry: string): void => {
     const stats = lstatSync(entry);
     if (stats.isDirectory()) {
@@ -917,7 +925,11 @@ export function accountInodes(
   return { bytes, linkedBytes };
 }
 
-/** One native recursive removal, outside the Cargo hold; publish accounting only after it succeeds. */
+/**
+ * One native recursive removal, outside the Cargo hold; publish accounting only after it succeeds.
+ *
+ * @param {string} path
+ */
 function removeTree(path: string, expected: Moved, linked: Map<string, number>): Result<Bytes, 'unproven-trash-entry'> {
   const inodes = censusTree(path);
   // The census precedes the native removal: prove the manifest's root again immediately before deleting it.
@@ -968,6 +980,9 @@ function underPressure(path: string): boolean {
  * the volume refused the trash's manifest or directory (ENOSPC): the one write the move needs is the one a full volume
  * cannot take, and the caller deletes the victims where they lie instead. A manifest written before the refusal names
  * no pass directory, which the purge skips.
+ *
+ * @param {string} profile
+ * @param {readonly { readonly path: string; readonly reason: string }[]} victims
  */
 async function moveToTrash(
   profile: string,

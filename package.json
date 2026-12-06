@@ -339,8 +339,7 @@
     "@nx/js@24.0.6": "patches/@nx%2Fjs@24.0.6.patch",
     "ttsc@0.38.1": "patches/ttsc@0.38.1.patch",
     "typia@15.4.1": "patches/typia@15.4.1.patch",
-    "@typia/interface@15.4.1": "patches/@typia%2Finterface@15.4.1.patch",
-    "scriptc@0.4.4": "patches/scriptc@0.4.4.patch"
+    "@typia/interface@15.4.1": "patches/@typia%2Finterface@15.4.1.patch"
   },
   "overrides": {
     "typia": "15.4.1",
@@ -351,7 +350,6 @@
     "esbuild",
     "msgpackr-extract",
     "nx",
-    "scriptc",
     "sharp"
   ],
   "smoo": {
