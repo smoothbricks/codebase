@@ -7,6 +7,15 @@ use crate::{CowshedError, Result};
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+
 pub const DETECTOR: Detector = Detector {
     id: CapabilityId::Nix,
     marker_kind: super::MarkerKind::File,
@@ -164,9 +173,9 @@ fn nix_files_in(workspace: &Path, directory: &Path) -> Result<bool> {
 
 fn contribute(context: &DetectionContext<'_>) -> Result<CapabilityContribution> {
     let mut contribution = CapabilityContribution::default();
-    for path in ["/nix", "/etc/nix", "/private/etc/nix"] {
+    for path in platform::CONFIG_PATHS {
         contribution.grants.push(CapabilityGrant {
-            path: path.into(),
+            path: (*path).into(),
             scope: GrantScope::Subtree,
             access: GrantAccess::Read,
         });
@@ -183,20 +192,7 @@ fn contribute(context: &DetectionContext<'_>) -> Result<CapabilityContribution> 
         contribution.unix_sockets.push(socket);
     }
     if let Some(bundle) = context.trust_bundle {
-        contribution.env.insert(
-            "NIX_SSL_CERT_FILE",
-            EnvAction::Default(bundle.as_os_str().to_owned()),
-        );
-        // On macOS, `/etc/nix/nix.conf` sets `ssl-cert-file`, which outranks `NIX_SSL_CERT_FILE`,
-        // so `NIX_CONFIG` overrides it for the client. On Linux, standard `nix.conf` files do not
-        // pin `ssl-cert-file`, while `NIX_CONFIG` marks `ssl-cert-file` as overridden and sends
-        // the workspace's bundle path to `nix-daemon` over `wopSetOptions`, breaking daemons in
-        // another mount namespace (e.g. host-mounted container daemons or systemd-isolated daemons).
-        #[cfg(not(target_os = "linux"))]
-        contribution.env.insert(
-            "NIX_CONFIG",
-            EnvAction::Append(format!("ssl-cert-file = {}", bundle.display())),
-        );
+        platform::apply_trust_bundle(&mut contribution, bundle);
     }
     // Plain links to the host's programs, not wrappers: they exist so direnv and `use devenv` can
     // run before activation, when no shell exists yet. Nix reaches the network through the

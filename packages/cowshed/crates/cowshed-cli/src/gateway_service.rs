@@ -1587,10 +1587,10 @@ fn count_jobs(jobs: impl IntoIterator<Item = (ExecClass, JobState)>) -> Vec<JobC
 /// directory the listing could not read, and the store's free space against its floor: the pace the
 /// cleanup's next entry takes ([`cowshed_core::storage::apfs::release::drain_pace`]).
 fn read_image_cleanup(store: &Path) -> ImageCleanup {
-    use cowshed_core::storage::apfs::release::{
-        DrainPace, STORE_FLOOR_PERCENT, drain_pace, store_space,
+    use cowshed_core::storage::cleanup::{
+        DrainPace, STORE_FLOOR_PERCENT, Why, drain_pace, leftovers, store_space,
     };
-    let listing = cowshed_core::storage::apfs::deleter::leftovers(store);
+    let listing = leftovers(store);
     let waiting = listing.entries.len() as u64;
     let space = store_space(store)
         .ok()
@@ -1608,9 +1608,7 @@ fn read_image_cleanup(store: &Path) -> ImageCleanup {
             .left
             .into_iter()
             .filter_map(|left| match left.why {
-                cowshed_core::storage::apfs::release::Why::Failed(error) => {
-                    Some(format!("{}: {error}", left.path.display()))
-                }
+                Why::Failed(error) => Some(format!("{}: {error}", left.path.display())),
                 _ => None,
             })
             .collect(),

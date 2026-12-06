@@ -843,7 +843,24 @@ impl DirectoryExecutionHost {
                 &mount,
                 cowshed_apfs::DetachIntent::Release,
             )?;
-            self.journal_payload_tree(layout, id)?;
+            let destroyed_directly = match &self.payloads {
+                // ZFS `async_destroy` frees blocks in the background without stalling the pool
+                // (01b_zfs.md, "Destroy does not stall the pool"), so an unheld build dataset is
+                // destroyed directly rather than parked in `build/.deleting`. Only a held or
+                // clone-pinned dataset falls back to `build/.deleting` for the cleanup pass.
+                Payloads::Datasets(datasets)
+                    if confirmed_tree_holders(&self.census, &image)?.is_empty() =>
+                {
+                    datasets.destroy(&image)?.is_some()
+                }
+                _ => false,
+            };
+            if !destroyed_directly {
+                self.journal_payload_tree(layout, id)?;
+                if let Some(socket) = &self.config.cleanup {
+                    crate::storage::cleanup::nudge(socket, &layout.released(id));
+                }
+            }
             true
         } else {
             self.confirm_journaled_tree(layout, id)?

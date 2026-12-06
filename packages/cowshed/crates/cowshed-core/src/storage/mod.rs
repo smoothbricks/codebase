@@ -15,6 +15,7 @@ use cowshed_apfs::image::IMAGE_EXTENSION;
 pub mod apfs;
 pub mod audit;
 pub mod bootstrap;
+pub mod cleanup;
 pub mod deletion_log;
 pub mod directory;
 pub mod fstab;

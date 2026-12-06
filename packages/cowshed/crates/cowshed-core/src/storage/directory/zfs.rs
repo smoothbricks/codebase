@@ -1,16 +1,17 @@
 //! ZFS datasets as the payloads of a directory store (specs/cowshed/01b_zfs.md).
 //!
-//! A payload is one dataset, mounted wherever the store has the payload's directory: at its image
-//! path while it is home, at its mountpoint while it is mounted. The dataset's `mountpoint`
-//! property is therefore the payload's place, and "moving" a payload is setting it. Everything
-//! else the store keeps (sidecars, locks, mount records, the trash grammar) is unchanged, so the
-//! directory lifecycle runs over datasets as it runs over directories; only making, cloning,
-//! moving and destroying a payload differ.
+//! A payload is one dataset, mounted only at its active bind place (its checkout or workspace /
+//! build mountpoint) and kept unmounted (`mountpoint=none`, `canmount=noauto`) while it is home
+//! in the store (idle seeds, unattached workspaces, `.trash` / `.deleting`). While mounted, the
+//! store entry is a symlink naming its mountpoint; while home, the store entry is an empty
+//! directory naming the dataset by place. Everything else the store keeps (sidecars, locks,
+//! mount records, the trash grammar) is unchanged, so the directory lifecycle runs over datasets
+//! as it runs over directories; only making, cloning, moving and destroying a payload differ.
 //!
-//! Which dataset a payload is comes from the kernel: the source of the mount at its directory
-//! ([`cowshed_helper::host::mounted_dataset`]). Nothing records it. Reads (`zfs get`, `zfs list`)
-//! run unprivileged; every mutation goes through `cowshed-helper` (09_substrates.md, "Privileged
-//! helper").
+//! Which dataset a payload is comes from the kernel: the source of the mount at its active
+//! directory ([`cowshed_helper::host::mounted_dataset`]), or the dataset named by its home
+//! placeholder. Nothing records it. Reads (`zfs get`, `zfs list`) run unprivileged; every
+//! mutation goes through `cowshed-helper` (09_substrates.md, "Privileged helper").
 
 use std::fs::{self, File};
 use std::io;
@@ -163,26 +164,23 @@ fn path_text(path: &Path) -> Result<&str, ApfsStorageError> {
         .ok_or_else(|| host("a ZFS mountpoint must be UTF-8", path.display()))
 }
 
-/// Where a payload is while it is home (01b_zfs.md, "One pool, one root").
-#[derive(Clone, Debug)]
-enum Home {
-    /// The store is the root's `store` dataset: a payload at home is mounted at its image path.
-    InStore,
-    /// The store is not a dataset, as macOS's APFS store is not, and its volume ignores
-    /// ownership: a payload at home is never mounted (`mountpoint=none`, `canmount=noauto`), its
-    /// image path is an empty directory that names it by place, and it mounts only at its bind
-    /// place. `scratch` is the directory of this user's where a new dataset is mounted once, so
-    /// the helper hands its root to this user, before it goes home.
-    Unmounted { scratch: PathBuf },
-}
+/// Transient scratch directory under a ZFS store dataset where a freshly created empty dataset
+/// is mounted once so the helper can hand its root to this user before it goes home unmounted.
+const HANDOVER_DIRECTORY: &str = ".zfs-handover";
 
 /// The datasets of one cowshed root, as payloads of the store at `store_root`.
+///
+/// Every payload is unmounted while at home (`mountpoint=none`, `canmount=noauto`), with its
+/// store entry as an empty placeholder directory naming it by place, and mounts only at its
+/// active bind place (checkout or mount root). `scratch` is the user-owned directory where a
+/// freshly created dataset is mounted once so the helper hands its root to this user before it
+/// goes home.
 #[derive(Clone, Debug)]
 pub struct ZfsPayloads {
     root: Root,
     store_root: PathBuf,
     helper: PathBuf,
-    home: Home,
+    scratch: PathBuf,
 }
 
 /// The directory of this executable, through the links that name it: the helper is installed
@@ -584,7 +582,7 @@ impl ZfsPayloads {
     /// dataset hierarchy"): the kernel's mount table names the root, and nothing else does. The
     /// helper is the one beside this executable or on `PATH` ([`choose_helper`]), resolved here
     /// because `sudo` does not search the caller's `PATH`.
-    pub(super) fn of_store(store_root: &Path) -> Result<Option<Self>, ApfsStorageError> {
+    pub(crate) fn of_store(store_root: &Path) -> Result<Option<Self>, ApfsStorageError> {
         Self::of_store_beside(store_root, beside_this_executable())
     }
 
@@ -638,8 +636,9 @@ impl ZfsPayloads {
             || roots_holding(store_root, main),
         )?;
         match root {
-            Some(root) => Self::with_root(root, store_root, beside_this_executable())
-                .map(|payloads| Some(payloads.unmounted_at_home(scratch))),
+            Some(root) => {
+                Self::with_root(root, store_root, beside_this_executable(), scratch).map(Some)
+            }
             None => Ok(None),
         }
     }
@@ -648,7 +647,7 @@ impl ZfsPayloads {
     /// store at `store_root`: the store's own root when the store is a dataset, else each root
     /// that names this user, which a project is adopted onto by asking
     /// ([`Self::of_project`]). A host with no `zfs` has none.
-    pub(super) fn serving(store_root: &Path, beside: &Path) -> Result<Vec<Self>, ApfsStorageError> {
+    pub(crate) fn serving(store_root: &Path, beside: &Path) -> Result<Vec<Self>, ApfsStorageError> {
         if let Some(own) = Self::of_store_beside(store_root, Some(beside.to_owned()))? {
             return Ok(vec![own]);
         }
@@ -656,9 +655,10 @@ impl ZfsPayloads {
             return Ok(Vec::new());
         }
         let (_, roots) = roots_serving_this_user()?;
+        let scratch = store_root.join(HANDOVER_DIRECTORY);
         roots
             .into_iter()
-            .map(|root| Self::with_root(root, store_root, Some(beside.to_owned())))
+            .map(|root| Self::with_root(root, store_root, Some(beside.to_owned()), &scratch))
             .collect()
     }
 
@@ -679,13 +679,15 @@ impl ZfsPayloads {
         else {
             return Ok(None);
         };
-        Self::with_root(root, store_root, beside).map(Some)
+        let scratch = store_root.join(HANDOVER_DIRECTORY);
+        Self::with_root(root, store_root, beside, &scratch).map(Some)
     }
 
     fn with_root(
         root: Root,
         store_root: &Path,
         beside: Option<PathBuf>,
+        scratch: &Path,
     ) -> Result<Self, ApfsStorageError> {
         let searched = std::env::var_os("PATH")
             .into_iter()
@@ -704,19 +706,8 @@ impl ZfsPayloads {
             root,
             store_root: store_root.to_owned(),
             helper,
-            home: Home::InStore,
+            scratch: scratch.to_owned(),
         })
-    }
-
-    /// These payloads, kept unmounted at home: the store is not a dataset. `scratch` is where
-    /// each new dataset is mounted once to be handed to this user ([`Home::Unmounted`]).
-    fn unmounted_at_home(self, scratch: &Path) -> Self {
-        Self {
-            home: Home::Unmounted {
-                scratch: scratch.to_owned(),
-            },
-            ..self
-        }
     }
 
     /// The cowshed root these payloads lie below.
@@ -855,10 +846,10 @@ impl ZfsPayloads {
         ))
     }
 
-    /// The dataset the image path `image` names, when the store keeps payloads unmounted at
-    /// home, `image` is a directory and that dataset exists and is not mounted.
+    /// The dataset the store path `image` names, when `image` is a directory inside the store
+    /// and that dataset exists and is not mounted.
     fn at_home(&self, image: &Path) -> Result<Option<Dataset>, ApfsStorageError> {
-        if !matches!(self.home, Home::Unmounted { .. }) || !image.starts_with(&self.store_root) {
+        if !image.starts_with(&self.store_root) {
             return Ok(None);
         }
         if !fs::symlink_metadata(image).is_ok_and(|metadata| metadata.is_dir()) {
@@ -901,31 +892,22 @@ impl ZfsPayloads {
         self.helper(&["set", dataset.as_str(), &format!("refquota={bytes}")])
     }
 
-    /// Make an empty payload at `directory`, which must not exist, capped at `refquota` bytes.
-    /// The helper hands the new dataset's root to this user.
+    /// Make an empty home payload at `directory`, which must not exist, capped at `refquota`
+    /// bytes. Mounted once in `self.scratch` so the helper hands its root to this user, then
+    /// left unmounted (`canmount=noauto`, `mountpoint=none`).
     pub(super) fn create(
         &self,
         directory: &Path,
         refquota: Option<u64>,
     ) -> Result<(), ApfsStorageError> {
-        if let Home::Unmounted { scratch } = &self.home {
-            return self.create_unmounted(directory, refquota, scratch);
-        }
-        let name = self.named(directory)?;
-        fs::create_dir(directory).map_err(|error| io_error("create payload", directory, error))?;
-        let mountpoint = format!("mountpoint={}", path_text(directory)?);
-        let quota = refquota.map(|bytes| format!("refquota={bytes}"));
-        let mut arguments = vec!["create", name.as_str(), mountpoint.as_str()];
-        arguments.extend(quota.as_deref());
-        self.helper(&arguments).inspect_err(|_| {
-            let _ = fs::remove_dir(directory);
-        })
+        self.create_unmounted(directory, refquota, &self.scratch)
     }
 
-    /// Clone the payload mounted at `source` to a new payload at `destination`, which must not
-    /// exist: one snapshot of the source, transactionally atomic, and one clone of it
+    /// Clone the payload at `source` to a new unmounted home payload at `destination`, which must
+    /// not exist: one snapshot of the source, transactionally atomic, and one clone of it
     /// (09_substrates.md, "The clone-origin dependency"). The clone keeps the source's
-    /// `refquota`, which a clone does not inherit. A failed clone leaves neither.
+    /// `refquota`, which a clone does not inherit, and stays unmounted (`canmount=noauto`,
+    /// `mountpoint=none`) until bound. A failed clone leaves neither.
     pub(super) fn clone_to(
         &self,
         source: &Path,
@@ -940,18 +922,14 @@ impl ZfsPayloads {
         let quota = self.property(origin.as_str(), "refquota")?;
         fs::create_dir(destination)
             .map_err(|error| io_error("create clone payload", destination, error))?;
-        // At home in a store that is not a dataset the clone is unmounted; otherwise it is
-        // mounted at its image path.
-        let placement = match self.home {
-            Home::InStore => vec![format!("mountpoint={}", path_text(destination)?)],
-            Home::Unmounted { .. } => vec![
-                String::from("canmount=noauto"),
-                String::from("mountpoint=none"),
-            ],
-        };
         let quota = (quota != "0").then(|| format!("refquota={quota}"));
-        let mut arguments = vec!["clone", snapshot.as_str(), name.as_str()];
-        arguments.extend(placement.iter().map(String::as_str));
+        let mut arguments = vec![
+            "clone",
+            snapshot.as_str(),
+            name.as_str(),
+            "canmount=noauto",
+            "mountpoint=none",
+        ];
         arguments.extend(quota.as_deref());
         let cloned = self
             .helper(&["snapshot", &snapshot])
@@ -960,33 +938,6 @@ impl ZfsPayloads {
             let _ = self.helper(&["destroy", &snapshot]);
             let _ = fs::remove_dir(destination);
         })
-    }
-
-    /// Move the payload mounted at `from` to `to`, an empty directory or no entry: the dataset
-    /// remounts there, and `from` is left the empty directory an unmounted mountpoint is. `force`
-    /// unmounts out from under whoever holds the tree open; without it a held payload refuses.
-    pub(super) fn relocate(
-        &self,
-        from: &Path,
-        to: &Path,
-        force: bool,
-    ) -> Result<(), ApfsStorageError> {
-        let dataset = self.payload_at(from)?;
-        match fs::create_dir(to) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(io_error("create mountpoint", to, error)),
-        }
-        if force {
-            self.helper(&["unmount", dataset.as_str(), "--force"])?;
-        }
-        let mountpoint = format!("mountpoint={}", path_text(to)?);
-        self.helper(&["set", dataset.as_str(), &mountpoint])?;
-        // Setting the property remounts a mounted dataset and leaves an unmounted one unmounted.
-        if !self.is_mounted(to)? {
-            self.helper(&["mount", dataset.as_str()])?;
-        }
-        Ok(())
     }
 
     /// The dataset of this root whose `mountpoint` is `directory`, mounted or not.
@@ -1115,13 +1066,15 @@ impl ZfsPayloads {
         }
         Ok(())
     }
-    /// Destroy the payload mounted at `directory` and remove the directory: its dataset, the
-    /// snapshots it holds and then its origin snapshot, clone before origin (09_substrates.md).
-    /// A build dataset whose snapshot is another's origin first hands its lineage to that clone
-    /// by `zfs promote` (01b_zfs.md, "Retiring a build dataset"). A workspace dataset is never
-    /// promoted over, so one that still has a fork is kept, mounted as it was, and the answer is
-    /// `None`; otherwise it is the bytes the dataset held (`used`), read before it went.
-    pub(super) fn destroy(&self, directory: &Path) -> Result<Option<u64>, ApfsStorageError> {
+    /// Destroy the payload at `directory` and remove the directory: its dataset, the snapshots it
+    /// holds and then its origin snapshot, clone before origin (09_substrates.md). A build dataset
+    /// whose snapshot is another's origin first hands its lineage to that clone by `zfs promote`
+    /// (01b_zfs.md, "Retiring a build dataset"). A workspace dataset is never promoted over, so
+    /// one that still has a fork is kept, mounted as it was, and the answer is `None`; otherwise
+    /// it is the bytes the dataset held (`used`), read before it went. When the destroyed dataset
+    /// was the last child of a `.deleting` container (`build/.deleting` or `ws/.deleting`), that
+    /// empty container is destroyed too.
+    pub(crate) fn destroy(&self, directory: &Path) -> Result<Option<u64>, ApfsStorageError> {
         let dataset = self.payload_at(directory)?;
         // Any dataset in the project's `build` container, a released one in `build/.deleting`
         // included.
@@ -1161,20 +1114,71 @@ impl ZfsPayloads {
             // Deferred: an origin another clone still depends on goes with its last clone.
             self.helper(&["destroy", &origin, "--defer"])?;
         }
+        self.prune_empty_deleting_container(dataset.as_str());
         fs::remove_dir(directory).map_err(|error| {
             io_error("remove a destroyed payload's directory", directory, error)
         })?;
         Ok(Some(used))
     }
+
+    /// If `dataset`'s parent is a `.deleting` container (`.../build/.deleting` or
+    /// `.../ws/.deleting`) and now holds no children, destroy that empty container so `zfs list`
+    /// stays clean. Best-effort: a concurrent release creating a child races harmlessly.
+    fn prune_empty_deleting_container(&self, dataset: &str) {
+        let Some((parent, _)) = dataset.rsplit_once('/') else {
+            return;
+        };
+        if !parent.ends_with("/.deleting") {
+            return;
+        }
+        let Ok(children) = self.zfs(&["list", "-H", "-d", "1", "-o", "name", parent]) else {
+            return;
+        };
+        if children.lines().all(|name| name == parent) {
+            let _ = self.helper(&["destroy", parent]);
+        }
+    }
+
+    /// Send any legacy dataset still mounted inside `store_root` (e.g. an older `build/<id>.dmg`
+    /// seed mounted at home) back to unmounted (`canmount=noauto`, `mountpoint=none`). Returns
+    /// how many datasets were tidied.
+    pub(crate) fn unmount_store_homed_datasets(&self) -> Result<usize, ApfsStorageError> {
+        let projects = format!("{}/projects", self.root.dataset().as_str());
+        if !self.exists(&projects) {
+            return Ok(0);
+        }
+        let store_prefix = format!("{}/", path_text(&self.store_root)?.trim_end_matches('/'));
+        let listed = self.zfs(&[
+            "list",
+            "-H",
+            "-p",
+            "-r",
+            "-t",
+            "filesystem",
+            "-o",
+            "name,mountpoint",
+            &projects,
+        ])?;
+        let mut tidied = 0;
+        for line in listed.lines() {
+            let Some((name, mountpoint)) = line.split_once('\t') else {
+                continue;
+            };
+            if mountpoint.starts_with(&store_prefix) {
+                self.send_home(name, false)?;
+                tidied += 1;
+            }
+        }
+        Ok(tidied)
+    }
 }
 
-/// The mount protocol of a store that is not a dataset ([`Home::Unmounted`]). The record is the
-/// directory store's: while a payload is mounted its image path is a symlink naming its bind
-/// place, and while it is home its image path is an empty directory and its dataset, the one that
-/// path names, is unmounted with `mountpoint=none` and `canmount=noauto`. A move writes the new
-/// record beside the image path (its move sibling) first, then moves the dataset, then lets the
-/// record take the image path's place; the kernel's mount table decides a move a crash
-/// interrupted.
+/// The unified mount protocol over ZFS datasets. The record is the directory store's: while a
+/// payload is mounted its store entry is a symlink naming its bind place, and while it is home
+/// its store entry is an empty directory and its dataset, the one that path names, is unmounted
+/// with `mountpoint=none` and `canmount=noauto`. A move writes the new record beside the store
+/// entry (its move sibling) first, then moves the dataset, then lets the record take the store
+/// entry's place; the kernel's mount table decides a move a crash interrupted.
 impl ZfsPayloads {
     /// Make the empty home payload at `image`, capped at `refquota` bytes: created mounted once in
     /// `scratch`, where the helper hands its root to this user, then sent home.
@@ -1199,6 +1203,12 @@ impl ZfsPayloads {
             })
             .and_then(|()| self.send_home(&name, false));
         let cleared = fs::remove_dir(&handover);
+        if scratch
+            .file_name()
+            .is_some_and(|dir| dir == HANDOVER_DIRECTORY)
+        {
+            let _ = fs::remove_dir(scratch);
+        }
         if let Err(primary) = made {
             if self.exists(&name) {
                 let _ = self.helper(&["destroy", &name]);
@@ -1236,7 +1246,10 @@ impl ZfsPayloads {
         Ok(())
     }
 
-    fn settle_unmounted(
+    /// Where `image`'s payload is, after completing a move a crash interrupted and mounting a
+    /// dataset a reboot left unmounted. Any legacy dataset still mounted at `image` is sent home
+    /// (`canmount=noauto`, `mountpoint=none`).
+    pub(super) fn settle(
         &self,
         image: &Path,
         before_mount: &mut dyn FnMut() -> Result<(), ApfsStorageError>,
@@ -1313,10 +1326,13 @@ impl ZfsPayloads {
         Ok(Payload::Home)
     }
 
-    fn bind_unmounted(&self, image: &Path, mount_point: &Path) -> Result<(), ApfsStorageError> {
-        let dataset = self
-            .at_home(image)?
-            .ok_or_else(|| host("no payload is home at", image.display()))?;
+    /// Mount the home payload `image` at `mount_point`, a vacant or absent path the caller
+    /// checked.
+    pub(super) fn bind(&self, image: &Path, mount_point: &Path) -> Result<(), ApfsStorageError> {
+        let dataset = self.payload_at(image)?;
+        if self.is_mounted(image)? {
+            self.send_home(dataset.as_str(), false)?;
+        }
         let sibling = move_sibling(image);
         clear_move_sibling(&sibling)?;
         std::os::unix::fs::symlink(mount_point, &sibling)
@@ -1338,7 +1354,9 @@ impl ZfsPayloads {
         sync_parent_path(image)
     }
 
-    fn move_home_unmounted(
+    /// Bring the payload mounted at `mount_point` home to `image` (`canmount=noauto`,
+    /// `mountpoint=none`) and leave the empty directory an unmounted mountpoint is.
+    pub(super) fn move_home(
         &self,
         image: &Path,
         mount_point: &Path,
@@ -1361,10 +1379,17 @@ impl ZfsPayloads {
         sync_parent_path(image)
     }
 
-    fn rename_unmounted(&self, from: &Path, to: &Path) -> Result<(), ApfsStorageError> {
-        let dataset = self
-            .at_home(from)?
-            .ok_or_else(|| host("no payload is home at", from.display()))?;
+    /// Move the home payload at `from` to `to`, which must not exist: what a rename is to a
+    /// directory payload. The dataset takes the name of its new place while unmounted, then its
+    /// empty home placeholder moves to `to`.
+    pub(super) fn rename(&self, from: &Path, to: &Path) -> Result<(), ApfsStorageError> {
+        if fs::symlink_metadata(to).is_ok() {
+            return Err(host("a payload's new place already exists", to.display()));
+        }
+        let dataset = self.payload_at(from)?;
+        if self.property(dataset.as_str(), "mounted")? == "yes" {
+            self.send_home(dataset.as_str(), false)?;
+        }
         let renamed = self.named(to)?;
         self.rename_dataset(dataset.as_str(), &renamed)?;
         fs::rename(from, to).map_err(|error| io_error("move a payload's home", from, error))?;
@@ -1388,175 +1413,6 @@ impl ZfsPayloads {
             self.helper(&["rename", &origin, &followed])?;
         }
         Ok(())
-    }
-}
-
-/// The store's mount protocol over datasets. The record is the directory store's: while a
-/// payload is mounted its image path is a symlink naming the mountpoint, and while it is home
-/// the image path is the directory its dataset is mounted at. A move is three steps: the new
-/// record is written beside the image path (its move sibling), the dataset's `mountpoint` is set,
-/// and the record takes the image path's place. The kernel's mount table decides a move a crash
-/// interrupted: wherever the dataset is mounted is where the payload is.
-impl ZfsPayloads {
-    /// Where `image`'s payload is, after completing a move a crash interrupted and mounting a
-    /// dataset a reboot left unmounted.
-    pub(super) fn settle(
-        &self,
-        image: &Path,
-        before_mount: &mut dyn FnMut() -> Result<(), ApfsStorageError>,
-    ) -> Result<Payload, ApfsStorageError> {
-        if matches!(self.home, Home::Unmounted { .. }) {
-            return self.settle_unmounted(image, before_mount);
-        }
-        let sibling = move_sibling(image);
-        let metadata = match fs::symlink_metadata(image) {
-            Ok(metadata) => Some(metadata),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(io_error("inspect payload", image, error)),
-        };
-        if let Some(metadata) = &metadata
-            && metadata.file_type().is_symlink()
-        {
-            let mount_point = fs::read_link(image)
-                .map_err(|error| io_error("read mount record", image, error))?;
-            if !mount_point.is_absolute() {
-                return Err(host(
-                    "a mount record names a relative path",
-                    image.display(),
-                ));
-            }
-            return if self.remount(&mount_point, before_mount)? {
-                Ok(Payload::Mounted(mount_point))
-            } else {
-                Err(host(
-                    format_args!(
-                        "mount record {} names a mountpoint no dataset has",
-                        image.display()
-                    ),
-                    mount_point.display(),
-                ))
-            };
-        }
-        if metadata.as_ref().is_some_and(|metadata| !metadata.is_dir()) {
-            return Err(host(
-                "payload is neither a dataset's directory nor a mount record",
-                image.display(),
-            ));
-        }
-        if metadata.is_some() && self.is_mounted(image)? {
-            if mount_point_state(&sibling)? == MountPointState::Link {
-                clear_move_sibling(&sibling)?;
-            }
-            return Ok(Payload::Home);
-        }
-        // No payload at the image path. A record waiting beside it names where a move in flight
-        // was taking it, or bringing it back from.
-        if mount_point_state(&sibling)? == MountPointState::Link {
-            let mount_point = fs::read_link(&sibling)
-                .map_err(|error| io_error("read mount record", &sibling, error))?;
-            if self.remount(&mount_point, before_mount)? {
-                if metadata.is_some() {
-                    fs::remove_dir(image)
-                        .map_err(|error| io_error("clear a moved payload's home", image, error))?;
-                }
-                fs::rename(&sibling, image)
-                    .map_err(|error| io_error("record mount", image, error))?;
-                sync_parent_path(image)?;
-                return Ok(Payload::Mounted(mount_point));
-            }
-        }
-        if metadata.is_some() && self.remount(image, before_mount)? {
-            if mount_point_state(&sibling)? == MountPointState::Link {
-                clear_move_sibling(&sibling)?;
-            }
-            return Ok(Payload::Home);
-        }
-        Err(host(
-            "no dataset is mounted or mountable at",
-            image.display(),
-        ))
-    }
-
-    /// Mount the home payload `image` at `mount_point`, a vacant or absent path the caller
-    /// checked.
-    pub(super) fn bind(&self, image: &Path, mount_point: &Path) -> Result<(), ApfsStorageError> {
-        if matches!(self.home, Home::Unmounted { .. }) {
-            return self.bind_unmounted(image, mount_point);
-        }
-        let sibling = move_sibling(image);
-        clear_move_sibling(&sibling)?;
-        std::os::unix::fs::symlink(mount_point, &sibling)
-            .map_err(|error| io_error("create mount record", &sibling, error))?;
-        if let Err(primary) = self.relocate(image, mount_point, false) {
-            return combine_cleanup(
-                "mount payload",
-                primary,
-                fs::remove_file(&sibling)
-                    .map_err(|error| io_error("remove unused mount record", &sibling, error)),
-            );
-        }
-        fs::remove_dir(image)
-            .map_err(|error| io_error("clear a mounted payload's home", image, error))?;
-        fs::rename(&sibling, image).map_err(|error| io_error("record mount", image, error))?;
-        sync_parent_path(image)
-    }
-
-    /// Bring the payload mounted at `mount_point` home to `image` and leave the empty directory
-    /// an unmounted mountpoint is.
-    pub(super) fn move_home(
-        &self,
-        image: &Path,
-        mount_point: &Path,
-        force: bool,
-    ) -> Result<(), ApfsStorageError> {
-        if matches!(self.home, Home::Unmounted { .. }) {
-            return self.move_home_unmounted(image, mount_point, force);
-        }
-        let sibling = move_sibling(image);
-        clear_move_sibling(&sibling)?;
-        fs::rename(image, &sibling)
-            .map_err(|error| io_error("set a mount record aside", image, error))?;
-        if let Err(primary) = self.relocate(mount_point, image, force) {
-            let rollback = match fs::remove_dir(image) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                    Err(io_error("clear an unused home", image, error))
-                }
-                _ => fs::rename(&sibling, image)
-                    .map_err(|error| io_error("restore mount record", image, error)),
-            };
-            return combine_cleanup("unmount payload", primary, rollback);
-        }
-        fs::remove_file(&sibling)
-            .map_err(|error| io_error("remove released mount record", &sibling, error))?;
-        sync_parent_path(image)
-    }
-
-    /// Move the home payload at `from` to `to`, which must not exist: what a rename is to a
-    /// directory payload. The dataset takes the name of its new place first, then mounts there.
-    pub(super) fn rename(&self, from: &Path, to: &Path) -> Result<(), ApfsStorageError> {
-        if matches!(self.home, Home::Unmounted { .. }) {
-            return self.rename_unmounted(from, to);
-        }
-        if fs::symlink_metadata(to).is_ok() {
-            return Err(host("a payload's new place already exists", to.display()));
-        }
-        let dataset = self.payload_at(from)?;
-        let renamed = self.named(to)?;
-        if dataset.as_str() != renamed {
-            self.helper(&["rename", dataset.as_str(), &renamed])?;
-            // Its origin snapshot is named for the fork, so it follows the fork's name and
-            // leaves the old one free for the next fork of that name.
-            let leaf = |name: &str| name.rsplit('/').next().unwrap_or_default().to_owned();
-            let origin = self.property(&renamed, "origin")?;
-            if let Some((source, snapshot)) = origin.split_once('@')
-                && snapshot == format!("cowshed:fork-{}", leaf(dataset.as_str()))
-            {
-                let followed = format!("{source}@cowshed:fork-{}", leaf(&renamed));
-                self.helper(&["rename", &origin, &followed])?;
-            }
-        }
-        self.relocate(from, to, false)?;
-        fs::remove_dir(from).map_err(|error| io_error("clear a moved payload's place", from, error))
     }
 }
 

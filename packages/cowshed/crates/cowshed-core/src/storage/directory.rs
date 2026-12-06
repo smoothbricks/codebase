@@ -27,7 +27,7 @@
 mod build_volumes;
 mod recovery;
 mod runtime_host;
-mod zfs;
+pub(crate) mod zfs;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -615,7 +615,7 @@ fn release_mount(
 /// child caught between fork and exec still carries its parent's descriptors — the parent's
 /// holds, not the child's — and drops them at exec, so the second census, a full scan later,
 /// no longer names it. A process that truly holds the tree is named by both.
-pub(super) fn confirmed_tree_holders(
+pub(crate) fn confirmed_tree_holders(
     census: &crate::census::CensusScope,
     root: &Path,
 ) -> Result<Vec<cowshed_os::process::Holder>, ApfsStorageError> {

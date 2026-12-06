@@ -19,6 +19,16 @@ pub(super) fn validate(_policy: &ProfilePolicy<'_>) -> Result<(), SandboxError> 
     Ok(())
 }
 
+/// On macOS the shared build-cache volume does not sit under [`cowshed_root()`], so no
+/// capability grant is exempt from any hard-deny boundary.
+pub(super) fn capability_grant_exempt_from_boundary(
+    _grant: &Path,
+    _boundary: &Path,
+    _additional_denies: &[PathBuf],
+) -> bool {
+    false
+}
+
 /// `sandbox-exec` is the launcher on macOS, so no invocation of this binary is one.
 pub(super) fn dispatch_launcher() -> Option<i32> {
     None

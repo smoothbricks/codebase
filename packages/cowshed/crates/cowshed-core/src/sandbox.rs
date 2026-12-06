@@ -666,20 +666,13 @@ fn profile_policy(
         // A grant is refused only at or under a hard deny. Beside or above one it stays legal —
         // the literal `~/.cargo` a shared cargo home needs sits beside the denied
         // `~/.cargo/config.toml` — because every hard deny is emitted after every grant.
-        // On Linux the shared build-cache volume sits beside the store under `cowshed_root()`
-        // (`/private/cowshed/build-cache` beside `/private/cowshed/store`), so a capability grant
-        // targeting `BUILD_CACHE_MOUNTPOINT` is exempt from `cowshed_root()` unless that root was
-        // also explicitly added via `additional_denies`; `/private/cowshed/store` stays denied.
-        let build_cache = Path::new(crate::storage::host_config::BUILD_CACHE_MOUNTPOINT);
         if let Some(deny) = hard_denies.iter().find(|deny| {
             let boundary = deny.as_ref();
-            let exempted_build_cache = boundary == cowshed_root()
-                && grant.path.starts_with(build_cache)
-                && !config
-                    .additional_denies
-                    .iter()
-                    .any(|extra| extra == boundary);
-            !exempted_build_cache && grant.path.starts_with(boundary)
+            !platform::capability_grant_exempt_from_boundary(
+                &grant.path,
+                boundary,
+                &config.additional_denies,
+            ) && grant.path.starts_with(boundary)
         }) {
             return Err(SandboxError::GrantIntersectsDeny {
                 grant: grant.path.clone(),

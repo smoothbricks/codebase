@@ -1081,6 +1081,20 @@ impl DirectoryExecutionHost {
                 }),
             }
         }
+        if let super::Payloads::Datasets(datasets) = &self.payloads {
+            let storage = layout(&self.config, plan.repo())?;
+            let build_layout = crate::build_volume::BuildVolumeLayout::new(storage.project())
+                .map_err(host_error)?;
+            let drained = self.finish_build_releases(&build_layout)?;
+            report.reclaimed = report
+                .reclaimed
+                .checked_add(drained.images)
+                .ok_or(ApfsStorageError::InvalidPlan("GC count overflow"))?;
+            report.released_bytes = report.released_bytes.checked_add(drained.bytes).ok_or(
+                ApfsStorageError::InvalidPlan("GC freed byte accounting overflow"),
+            )?;
+            datasets.unmount_store_homed_datasets()?;
+        }
         Ok(report)
     }
 }

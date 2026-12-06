@@ -12,7 +12,8 @@
 //!   the deny back out, so the configuration is refused as a grant that intersects a protected
 //!   path.
 //! - A workspace-relative deny (`deny`, `deny_write`) names a path inside the workspace mount,
-//!   which is admitted whole. It is refused, never dropped.
+//!   which Landlock admits whole, so the launcher enforces it in the launch's mount namespace
+//!   (an empty mode-0000 read-only overlay for `deny`, a read-only self-bind for `deny_write`).
 //! - Lookup and `stat` are not Landlock's to decide, so the metadata-only rules Seatbelt needs
 //!   for ancestors, links and literal directories have no counterpart and need none.
 //!
@@ -42,6 +43,21 @@ use profile::{Access, ExecAuthority, Profile, Rule, Scope};
 
 /// The kernel's name for the running executable: the image itself, whatever its path names now.
 const THIS_EXECUTABLE: &str = "/proc/self/exe";
+
+/// On Linux the shared build-cache volume sits beside the store under [`cowshed_root()`]
+/// (`/private/cowshed/build-cache` beside `/private/cowshed/store`), so a capability grant
+/// targeting `BUILD_CACHE_MOUNTPOINT` is exempt from `cowshed_root()` unless that root was
+/// also explicitly added via `additional_denies`; `/private/cowshed/store` stays denied.
+pub(super) fn capability_grant_exempt_from_boundary(
+    grant: &Path,
+    boundary: &Path,
+    additional_denies: &[PathBuf],
+) -> bool {
+    let build_cache = Path::new(crate::storage::host_config::BUILD_CACHE_MOUNTPOINT);
+    boundary == cowshed_root()
+        && grant.starts_with(build_cache)
+        && !additional_denies.iter().any(|extra| extra == boundary)
+}
 
 /// The launcher this process's program named, once: itself, by answering the launcher verb
 /// ([`dispatch_launcher`]), or the `cowshed-sandbox-exec` built with it ([`name_launcher`]).
