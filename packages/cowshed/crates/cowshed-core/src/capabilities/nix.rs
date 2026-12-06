@@ -187,6 +187,12 @@ fn contribute(context: &DetectionContext<'_>) -> Result<CapabilityContribution> 
             "NIX_SSL_CERT_FILE",
             EnvAction::Default(bundle.as_os_str().to_owned()),
         );
+        // On macOS, `/etc/nix/nix.conf` sets `ssl-cert-file`, which outranks `NIX_SSL_CERT_FILE`,
+        // so `NIX_CONFIG` overrides it for the client. On Linux, standard `nix.conf` files do not
+        // pin `ssl-cert-file`, while `NIX_CONFIG` marks `ssl-cert-file` as overridden and sends
+        // the workspace's bundle path to `nix-daemon` over `wopSetOptions`, breaking daemons in
+        // another mount namespace (e.g. host-mounted container daemons or systemd-isolated daemons).
+        #[cfg(not(target_os = "linux"))]
         contribution.env.insert(
             "NIX_CONFIG",
             EnvAction::Append(format!("ssl-cert-file = {}", bundle.display())),

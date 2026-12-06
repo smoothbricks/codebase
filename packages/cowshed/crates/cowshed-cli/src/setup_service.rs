@@ -554,10 +554,9 @@ impl HostSetup for NativeHostSetup {
     }
 
     async fn migrate_build_state(&mut self, project: &AdoptedProject) -> Result<BuildStateRefresh> {
-        let runtime = ProjectRuntime::open_existing_at(
+        let runtime = ProjectRuntime::open_existing(
             &project.project_root,
             RecoveryScope::Workspaces(std::collections::BTreeSet::new()),
-            validate_existing_host_storage(&self.home).await?,
             crate::gateway_service::runtime_control,
         )
         .await?;

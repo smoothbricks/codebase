@@ -97,6 +97,10 @@ pub(super) enum Access {
     /// Read files and list directories; start programs too where exec follows read
     /// ([`ExecAuthority::FollowsRead`]).
     Read,
+    /// Open directories for traversal/listing alone (`LANDLOCK_ACCESS_FS_READ_DIR`): zero file
+    /// read, write or execute authority. Needed on `/` for Nix's `PosixSourceAccessor` root
+    /// open (`openat("/", O_RDONLY|O_NOFOLLOW|O_CLOEXEC)`).
+    ReadDir,
     /// [`Self::Read`], and write, truncate, create, remove, rename and link beneath the path.
     ReadWrite,
     /// Open what already exists there for reading and writing, and nothing else: no listing, no
@@ -158,6 +162,15 @@ pub(super) struct Profile {
     /// `connect(2)` on a pathname socket, so hiding the name is what closes it. Every rule path
     /// and socket beneath a mask is bound back into it.
     pub(super) masks: Vec<String>,
+    /// Workspace-relative paths denied to both reads and writes, hidden in the launch's mount
+    /// namespace behind an empty read-only mode-0000 tmpfs (directories) or a read-only mode-0000
+    /// empty file from a detached tmpfs (files), with nothing bound back beneath them.
+    #[serde(default)]
+    pub(super) deny: Vec<String>,
+    /// Workspace-relative paths denied to writes, bind-mounted read-only in the launch's mount
+    /// namespace.
+    #[serde(default)]
+    pub(super) deny_write: Vec<String>,
     /// The controller-selected sockets the launch connects to; kept reachable beneath a mask.
     pub(super) sockets: Vec<String>,
     /// The workspace's gateway socket, the loopback connector's one upstream. `None` runs no
@@ -230,6 +243,8 @@ mod tests {
             build_volume: true,
             scratch_dir: false,
             masks: vec!["/store/run".into()],
+            deny: Vec::new(),
+            deny_write: Vec::new(),
             sockets: vec!["/nix/var/nix/daemon-socket/socket".into()],
             gateway: Some("/store/run/gateway/0123.sock".into()),
         }

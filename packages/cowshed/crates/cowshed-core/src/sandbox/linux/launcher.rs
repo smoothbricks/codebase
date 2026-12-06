@@ -270,7 +270,9 @@ fn confine(profile: &Profile, invocation: &Invocation) -> Result<Command, Launch
     reachable.extend(invocation.scratch_dir.clone());
     let mut hidden: Vec<PathBuf> = profile.masks.iter().map(PathBuf::from).collect();
     hidden.push(mounts::user_runtime_directory(uid));
-    mounts::enter(&mounts::masks(&hidden, &reachable))?;
+    let deny: Vec<PathBuf> = profile.deny.iter().map(PathBuf::from).collect();
+    let deny_write: Vec<PathBuf> = profile.deny_write.iter().map(PathBuf::from).collect();
+    mounts::enter(&mounts::masks(&hidden, &reachable), &deny, &deny_write)?;
     // Through the namespace's own mounts, so a working directory bound back is entered there.
     std::env::set_current_dir(&directory)
         .map_err(|cause| Failure::new("return to", directory.display(), cause))?;

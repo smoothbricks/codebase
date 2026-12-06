@@ -16,12 +16,31 @@
 use std::ffi::{CStr, CString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
 use super::failure::Failure;
+
+/// Linux new-mount-API constants (kernel >= 5.2; Landlock ABI 3 already requires >= 5.19).
+const FSOPEN_CLOEXEC: libc::c_uint = 0x0000_0001;
+const FSCONFIG_SET_STRING: libc::c_uint = 1;
+const FSCONFIG_CMD_CREATE: libc::c_uint = 6;
+const FSMOUNT_CLOEXEC: libc::c_uint = 0x0000_0001;
+const MOUNT_ATTR_NOSUID: libc::c_uint = 0x0000_0002;
+const MOUNT_ATTR_NODEV: libc::c_uint = 0x0000_0004;
+const MOUNT_ATTR_NOEXEC: libc::c_uint = 0x0000_0008;
+const OPEN_TREE_CLONE: libc::c_uint = 0x0000_0001;
+const MOVE_MOUNT_F_EMPTY_PATH: libc::c_uint = 0x0000_0004;
+/// Linux `statvfs.f_flag` bits (`include/linux/statfs.h`), mapped explicitly to `MS_*` flags so
+/// locked parent-mount flags survive `MS_BIND | MS_REMOUNT | MS_RDONLY` in a user namespace.
+const ST_NOSUID_BIT: libc::c_ulong = 0x0002;
+const ST_NODEV_BIT: libc::c_ulong = 0x0004;
+const ST_NOEXEC_BIT: libc::c_ulong = 0x0008;
+const ST_NOATIME_BIT: libc::c_ulong = 0x0400;
+const ST_NODIRATIME_BIT: libc::c_ulong = 0x0800;
+const ST_RELATIME_BIT: libc::c_ulong = 0x1000;
 
 /// One directory hidden behind an empty tmpfs, and the paths beneath it that stay reachable.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -79,9 +98,14 @@ pub(super) fn is_absent(error: &io::Error) -> bool {
     )
 }
 
-/// Enter a mount namespace of this process's own and hide `masks` in it. The caller holds
+/// Enter a mount namespace of this process's own, hide `masks`, and enforce workspace-relative
+/// `deny` (read+write denied) and `deny_write` (read-only) paths in it. The caller holds
 /// `CAP_SYS_ADMIN` over its user namespace, and is one thread.
-pub(super) fn enter(masks: &[Mask]) -> Result<(), Failure> {
+pub(super) fn enter(
+    masks: &[Mask],
+    deny: &[PathBuf],
+    deny_write: &[PathBuf],
+) -> Result<(), Failure> {
     // SAFETY: unshare takes flags only.
     if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
         return Err(Failure::last("enter", "a mount namespace"));
@@ -93,7 +117,246 @@ pub(super) fn enter(masks: &[Mask]) -> Result<(), Failure> {
     for mask in masks {
         hide(mask)?;
     }
+    let denied = outermost(deny);
+    for path in &denied {
+        deny_path(path)?;
+    }
+    for path in outermost(deny_write) {
+        if denied.iter().any(|covered| path.starts_with(covered)) {
+            continue;
+        }
+        make_read_only(path)?;
+    }
     Ok(())
+}
+
+/// Cover a workspace-relative denied path so neither reads nor writes reach it: a directory gets
+/// an empty read-only mode-0000 tmpfs; a non-directory gets a read-only mode-0000 empty file
+/// from a detached tmpfs; an absent path has nothing to leak and is skipped.
+fn deny_path(path: &Path) -> Result<(), Failure> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if is_absent(&error) => return Ok(()),
+        Err(error) => return Err(Failure::new("inspect", path.display(), error)),
+    };
+    if metadata.is_dir() {
+        let flags = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+        mount(
+            Some(Path::new("tmpfs")),
+            path,
+            Some(c"tmpfs"),
+            flags,
+            Some(c"mode=0000,size=0"),
+        )
+        .map_err(|cause| Failure::new("mount an empty denied tmpfs over", path.display(), cause))?;
+        return mount(
+            None,
+            path,
+            None,
+            libc::MS_REMOUNT | libc::MS_RDONLY | flags,
+            None,
+        )
+        .map_err(|cause| {
+            Failure::new(
+                "make read-only the denied tmpfs over",
+                path.display(),
+                cause,
+            )
+        });
+    }
+    deny_file(path)
+}
+
+/// Cover a single non-directory with an unreadable read-only empty file from a detached tmpfs.
+fn deny_file(path: &Path) -> Result<(), Failure> {
+    let fs_fd = checked_fd(
+        // SAFETY: `fsopen` takes a NUL-terminated filesystem name and flags.
+        unsafe { libc::syscall(libc::SYS_fsopen, c"tmpfs".as_ptr(), FSOPEN_CLOEXEC) },
+    )
+    .map_err(|cause| Failure::new("open detached tmpfs for", path.display(), cause))?;
+    for (key, value) in [(c"size", c"4k"), (c"mode", c"0700")] {
+        // SAFETY: `fsconfig` takes valid NUL-terminated key/value strings and an open fs fd.
+        if unsafe {
+            libc::syscall(
+                libc::SYS_fsconfig,
+                fs_fd.as_raw_fd(),
+                FSCONFIG_SET_STRING,
+                key.as_ptr(),
+                value.as_ptr(),
+                0,
+            )
+        } != 0
+        {
+            return Err(Failure::new(
+                "configure detached tmpfs for",
+                path.display(),
+                io::Error::last_os_error(),
+            ));
+        }
+    }
+    // SAFETY: `fsconfig(FSCONFIG_CMD_CREATE)` takes null key/value pointers and an open fs fd.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_fsconfig,
+            fs_fd.as_raw_fd(),
+            FSCONFIG_CMD_CREATE,
+            std::ptr::null::<libc::c_char>(),
+            std::ptr::null::<libc::c_void>(),
+            0,
+        )
+    } != 0
+    {
+        return Err(Failure::new(
+            "create detached tmpfs for",
+            path.display(),
+            io::Error::last_os_error(),
+        ));
+    }
+    let mount_fd = checked_fd(
+        // SAFETY: `fsmount` takes an instantiated fs fd and mount-attr flags.
+        unsafe {
+            libc::syscall(
+                libc::SYS_fsmount,
+                fs_fd.as_raw_fd(),
+                FSMOUNT_CLOEXEC,
+                MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC,
+            )
+        },
+    )
+    .map_err(|cause| Failure::new("mount detached tmpfs for", path.display(), cause))?;
+    let file_fd = checked_fd(
+        // SAFETY: `openat` creates a fresh file inside `mount_fd` with a NUL-terminated name.
+        unsafe {
+            libc::openat(
+                mount_fd.as_raw_fd(),
+                c"denied".as_ptr(),
+                libc::O_CREAT | libc::O_WRONLY | libc::O_EXCL | libc::O_CLOEXEC,
+                0 as libc::mode_t,
+            )
+        }
+        .into(),
+    )
+    .map_err(|cause| Failure::new("create denied placeholder for", path.display(), cause))?;
+    // SAFETY: `fchmod` operates on our open placeholder fd.
+    if unsafe { libc::fchmod(file_fd.as_raw_fd(), 0) } != 0 {
+        return Err(Failure::new(
+            "clear permissions on denied placeholder for",
+            path.display(),
+            io::Error::last_os_error(),
+        ));
+    }
+    drop(file_fd);
+    let tree_fd = checked_fd(
+        // SAFETY: `open_tree` clones the detached mount anchored at `"denied"` inside `mount_fd`.
+        unsafe {
+            libc::syscall(
+                libc::SYS_open_tree,
+                mount_fd.as_raw_fd(),
+                c"denied".as_ptr(),
+                OPEN_TREE_CLONE | (libc::O_CLOEXEC as libc::c_uint),
+            )
+        },
+    )
+    .map_err(|cause| Failure::new("clone denied mount for", path.display(), cause))?;
+    let target = CString::new(path.as_os_str().as_bytes()).map_err(|error| {
+        Failure::new(
+            "encode",
+            path.display(),
+            io::Error::new(io::ErrorKind::InvalidInput, error),
+        )
+    })?;
+    // SAFETY: `move_mount` attaches `tree_fd` over `target`, both valid across the call.
+    if unsafe {
+        libc::syscall(
+            libc::SYS_move_mount,
+            tree_fd.as_raw_fd(),
+            c"".as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            MOVE_MOUNT_F_EMPTY_PATH,
+        )
+    } != 0
+    {
+        return Err(Failure::new(
+            "mount denied placeholder over",
+            path.display(),
+            io::Error::last_os_error(),
+        ));
+    }
+    mount(
+        None,
+        path,
+        None,
+        libc::MS_BIND
+            | libc::MS_REMOUNT
+            | libc::MS_RDONLY
+            | libc::MS_NOSUID
+            | libc::MS_NODEV
+            | libc::MS_NOEXEC,
+        None,
+    )
+    .map_err(|cause| {
+        Failure::new(
+            "make read-only the denied mount over",
+            path.display(),
+            cause,
+        )
+    })
+}
+
+/// Bind-mount a workspace-relative `deny_write` path onto itself read-only.
+fn make_read_only(path: &Path) -> Result<(), Failure> {
+    match fs::metadata(path) {
+        Ok(_) => {}
+        Err(error) if is_absent(&error) => return Ok(()),
+        Err(error) => return Err(Failure::new("inspect", path.display(), error)),
+    }
+    mount(Some(path), path, None, libc::MS_BIND | libc::MS_REC, None)
+        .map_err(|cause| Failure::new("bind", path.display(), cause))?;
+    let preserved = preserved_mount_flags(path)
+        .map_err(|cause| Failure::new("inspect mount flags of", path.display(), cause))?;
+    mount(
+        None,
+        path,
+        None,
+        preserved | libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
+        None,
+    )
+    .map_err(|cause| Failure::new("make read-only", path.display(), cause))
+}
+
+fn preserved_mount_flags(path: &Path) -> io::Result<libc::c_ulong> {
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    // SAFETY: `statvfs` initializes `stat` on success; `c_path` is NUL-terminated.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c_path.as_ptr(), &raw mut stat) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut flags: libc::c_ulong = 0;
+    for (st_bit, ms_bit) in [
+        (ST_NOSUID_BIT, libc::MS_NOSUID),
+        (ST_NODEV_BIT, libc::MS_NODEV),
+        (ST_NOEXEC_BIT, libc::MS_NOEXEC),
+        (ST_NOATIME_BIT, libc::MS_NOATIME),
+        (ST_NODIRATIME_BIT, libc::MS_NODIRATIME),
+        (ST_RELATIME_BIT, libc::MS_RELATIME),
+    ] {
+        if stat.f_flag & st_bit != 0 {
+            flags |= ms_bit;
+        }
+    }
+    Ok(flags)
+}
+
+fn checked_fd(raw: libc::c_long) -> io::Result<OwnedFd> {
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = libc::c_int::try_from(raw)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "file descriptor out of range"))?;
+    // SAFETY: the syscall just returned this fresh owned file descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 fn hide(mask: &Mask) -> Result<(), Failure> {

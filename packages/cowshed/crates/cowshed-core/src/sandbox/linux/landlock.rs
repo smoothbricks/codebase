@@ -181,6 +181,7 @@ impl Abi {
         let read = READ_FILE | READ_DIR | if exec { EXECUTE } else { 0 };
         let wanted = match access {
             Access::Read => read,
+            Access::ReadDir => READ_DIR,
             Access::ReadWrite => {
                 read | WRITE_FILE
                     | TRUNCATE

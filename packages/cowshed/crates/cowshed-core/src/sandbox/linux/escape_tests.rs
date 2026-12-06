@@ -34,6 +34,8 @@ const PROBE_ROLE: &str = "sandbox::linux::escape_tests::probe_role";
 enum Probe {
     /// `open(2)` for reading, then `read(2)` to the end.
     Read(PathBuf),
+    /// `open(2)` of a directory for reading/listing.
+    ReadDir(PathBuf),
     /// `open(2)` for writing with `O_CREAT`, then `write(2)`.
     Write(PathBuf),
     /// `connect(2)` on a pathname Unix stream socket.
@@ -48,6 +50,7 @@ impl fmt::Display for Probe {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read(path) => write!(formatter, "read\t{}", path.display()),
+            Self::ReadDir(path) => write!(formatter, "read-dir\t{}", path.display()),
             Self::Write(path) => write!(formatter, "write\t{}", path.display()),
             Self::ConnectUnix(path) => write!(formatter, "connect-unix\t{}", path.display()),
             Self::ConnectTcp(address) => write!(formatter, "connect-tcp\t{address}"),
@@ -94,6 +97,7 @@ fn attempt(operation: &str, target: &str) -> Outcome {
     let address = || target.parse::<SocketAddr>().expect("a socket address");
     Outcome::of(match operation {
         "read" => fs::read(target).map(drop),
+        "read-dir" => fs::read_dir(target).map(drop),
         "write" => fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -501,4 +505,98 @@ fn a_profile_of_another_build_is_refused_and_starts_nothing() {
         marker.exists(),
         "its own build's profile launches the command"
     );
+}
+
+/// Workspace-relative `deny` hides directories and regular files from both reads and writes in the
+/// launch's mount namespace, `deny_write` leaves them readable and refuses writes, and absent
+/// entries do not block launching.
+#[test]
+fn workspace_relative_denies_are_enforced_in_the_mount_namespace() {
+    let mut workspace = Workspace::new(RunSandboxMode::ReadWrite);
+    let mount = workspace.config.workspace_mount.clone();
+    fs::create_dir_all(mount.join(".runtime")).expect("denied dir");
+    fs::write(mount.join(".runtime/vault.key"), b"secret\n").expect("denied dir file");
+    fs::create_dir_all(mount.join("secrets")).expect("secrets dir");
+    fs::write(mount.join("secrets/prod.env"), b"SECRET=1\n").expect("denied file");
+    fs::create_dir_all(mount.join("locked")).expect("deny_write dir");
+    fs::write(mount.join("locked/config.toml"), b"ok = true\n").expect("deny_write dir file");
+    fs::write(mount.join("pinned.txt"), b"pinned\n").expect("deny_write file");
+    fs::write(mount.join("sibling.txt"), b"open\n").expect("open file");
+
+    workspace.config.grants.deny = vec![
+        PathBuf::from(".runtime"),
+        PathBuf::from("secrets/prod.env"),
+        PathBuf::from("absent/path"),
+    ];
+    workspace.config.grants.deny_write = vec![PathBuf::from("locked"), PathBuf::from("pinned.txt")];
+
+    let outcomes = workspace.probe(&[
+        Probe::Read(mount.join(".runtime/vault.key")),
+        Probe::Write(mount.join(".runtime/new")),
+        Probe::Read(mount.join("secrets/prod.env")),
+        Probe::Write(mount.join("secrets/prod.env")),
+        Probe::Read(mount.join("locked/config.toml")),
+        Probe::Write(mount.join("locked/new")),
+        Probe::Read(mount.join("pinned.txt")),
+        Probe::Write(mount.join("pinned.txt")),
+        Probe::Read(mount.join("sibling.txt")),
+        Probe::Write(mount.join("sibling-out.txt")),
+    ]);
+
+    assert_eq!(
+        outcomes[0],
+        Outcome::Errno(libc::EACCES),
+        "read inside denied dir"
+    );
+    assert_eq!(
+        outcomes[1],
+        Outcome::Errno(libc::EACCES),
+        "write inside denied dir"
+    );
+    assert_eq!(
+        outcomes[2],
+        Outcome::Errno(libc::EACCES),
+        "read denied file"
+    );
+    assert_eq!(
+        outcomes[3],
+        Outcome::Errno(libc::EACCES),
+        "write denied file"
+    );
+    assert_eq!(outcomes[4], Outcome::Done, "read inside deny_write dir");
+    assert_eq!(
+        outcomes[5],
+        Outcome::Errno(libc::EROFS),
+        "write inside deny_write dir"
+    );
+    assert_eq!(outcomes[6], Outcome::Done, "read deny_write file");
+    assert_eq!(
+        outcomes[7],
+        Outcome::Errno(libc::EROFS),
+        "write deny_write file"
+    );
+    assert_eq!(outcomes[8], Outcome::Done, "read sibling file");
+    assert_eq!(outcomes[9], Outcome::Done, "write sibling file");
+}
+
+/// With the Nix capability active, opening `/` for directory traversal succeeds (as Nix's
+/// `PosixSourceAccessor::createAtRoot("/")` requires) while every ungranted file stays `EACCES`.
+#[test]
+fn nix_root_read_dir_allows_root_open_without_exposing_files() {
+    let mut workspace = Workspace::new(RunSandboxMode::ReadWrite);
+    workspace
+        .config
+        .capabilities
+        .active
+        .push(crate::capabilities::CapabilityId::Nix);
+    let secret = workspace.file("home/.ssh/id_ed25519", "key\n");
+    let store = workspace.file("store/grants.json", "{}\n");
+    let open = workspace.file("mnt/workspace/source", "ok\n");
+    let outcomes = workspace.probe(&[
+        Probe::ReadDir(PathBuf::from("/")),
+        Probe::Read(secret),
+        Probe::Read(store),
+        Probe::Read(open),
+    ]);
+    assert_eq!(outcomes, [Outcome::Done, REFUSED, REFUSED, Outcome::Done]);
 }

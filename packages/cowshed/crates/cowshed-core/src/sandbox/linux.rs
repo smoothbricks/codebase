@@ -141,8 +141,18 @@ const CONTROL_DEVICES: &[&str] = &["/dev/null", "/dev/ptmx", "/dev/tty"];
 /// Where pseudo-terminal slaves appear.
 const TERMINALS: &str = "/dev/pts";
 
-/// Why a workspace-relative deny refuses the configuration.
-const UNENFORCEABLE_DENY: &str = "a workspace-relative deny cannot be enforced on Linux: Landlock admits the workspace mount whole and has no deny";
+/// `paths` sorted, without duplicates and without any path beneath another.
+fn outermost_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort();
+    paths.dedup();
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !kept.iter().any(|ancestor| path.starts_with(ancestor)) {
+            kept.push(path);
+        }
+    }
+    kept
+}
 
 /// The rules of a profile as they are admitted, each against the denies that still apply to it.
 #[derive(Default)]
@@ -217,18 +227,23 @@ fn compile(
     scratch: bool,
 ) -> Result<Profile, SandboxError> {
     let config = policy.config;
-    if let Some(relative) = config
-        .grants
-        .deny
-        .iter()
-        .chain(&config.grants.deny_write)
-        .next()
-    {
-        return Err(SandboxError::InvalidPath {
-            path: relative.clone(),
-            reason: UNENFORCEABLE_DENY,
-        });
-    }
+    let deny_paths = outermost_paths(
+        config
+            .grants
+            .deny
+            .iter()
+            .map(|relative| config.workspace_mount.join(relative))
+            .collect(),
+    );
+    let deny_write_paths = outermost_paths(
+        config
+            .grants
+            .deny_write
+            .iter()
+            .map(|relative| config.workspace_mount.join(relative))
+            .filter(|path| !deny_paths.iter().any(|covered| path.starts_with(covered)))
+            .collect(),
+    );
     let git = matches!(
         policy.role,
         SandboxProfileRole::GitDiscovery | SandboxProfileRole::GitDiscoveryGitOnly
@@ -252,6 +267,23 @@ fn compile(
     let mut rules = Rules::default();
 
     // Before every deny: the system, the installed cowshed, and the explicit grants.
+    if !git
+        && config
+            .capabilities
+            .active
+            .contains(&crate::capabilities::CapabilityId::Nix)
+    {
+        // Nix's `PosixSourceAccessor::createAtRoot("/")` opens `/` with
+        // `O_RDONLY|O_NOFOLLOW|O_CLOEXEC` (not `O_PATH`), which Landlock checks against
+        // `READ_DIR`. `Access::ReadDir` grants directory open/listing alone — zero file read,
+        // write or exec authority — so every denied file stays `EACCES` and every masked
+        // directory stays hidden in the mount namespace.
+        rules.0.push(Rule {
+            path: "/".to_owned(),
+            scope: Scope::Subtree,
+            access: Access::ReadDir,
+        });
+    }
     for root in if git { GIT_ROOTS } else { SYSTEM_ROOTS } {
         rules.admit(Path::new(root), Scope::Subtree, Access::Read, &every_deny)?;
     }
@@ -372,6 +404,14 @@ fn compile(
         scratch_dir: scratch,
         // Where the store's supervisors and their manager listen.
         masks: vec![utf8(&config.store_root.join("run"))?],
+        deny: deny_paths
+            .iter()
+            .map(|path| utf8(path))
+            .collect::<Result<_, _>>()?,
+        deny_write: deny_write_paths
+            .iter()
+            .map(|path| utf8(path))
+            .collect::<Result<_, _>>()?,
         sockets: policy
             .sockets
             .iter()
@@ -853,22 +893,101 @@ mod tests {
     }
 
     #[test]
-    fn a_workspace_relative_deny_is_refused_rather_than_left_unenforced() {
-        for deny_write in [false, true] {
-            let mut sandbox = config(RunSandboxMode::ReadWrite);
-            let relative = PathBuf::from("secrets/production.env");
-            if deny_write {
-                sandbox.grants.deny_write = vec![relative.clone()];
-            } else {
-                sandbox.grants.deny = vec![relative.clone()];
-            }
-            let expected = SandboxError::InvalidPath {
-                path: relative,
-                reason: UNENFORCEABLE_DENY,
-            };
-            assert_eq!(refusal(&sandbox), expected);
-            assert_eq!(validate_sandbox_config(&sandbox), Err(expected));
+    fn workspace_relative_denies_compile_to_mount_namespace_denies() {
+        let mut sandbox = config(RunSandboxMode::ReadWrite);
+        sandbox.grants.deny = vec![
+            PathBuf::from(".runtime/vault"),
+            PathBuf::from(".runtime"),
+            PathBuf::from("secrets/production.env"),
+        ];
+        sandbox.grants.deny_write = vec![
+            PathBuf::from(".runtime/sub"),
+            PathBuf::from("config/locked"),
+            PathBuf::from("config/locked/nested"),
+        ];
+        validate_sandbox_config(&sandbox).unwrap();
+        let profile = compiled(&sandbox, SandboxProfileRole::ExecutedChild);
+        assert_eq!(
+            profile.deny,
+            [
+                format!("{WORKSPACE}/.runtime"),
+                format!("{WORKSPACE}/secrets/production.env"),
+            ],
+            "outermost read+write denies only"
+        );
+        assert_eq!(
+            profile.deny_write,
+            [format!("{WORKSPACE}/config/locked")],
+            "outermost write denies not already covered by a full deny"
+        );
+    }
+
+    #[test]
+    fn capability_grants_under_build_cache_are_admitted_while_store_and_user_grants_stay_refused() {
+        let build_cache = crate::storage::host_config::BUILD_CACHE_MOUNTPOINT;
+        let mbx_store = format!("{build_cache}/mbx");
+        let marker = format!(
+            "{build_cache}/{}",
+            crate::storage::bootstrap::VOLUME_MARKER_FILE
+        );
+        let allowed = with_contribution(
+            vec![
+                grant(&mbx_store, GrantScope::Subtree, GrantAccess::ReadWrite),
+                grant(build_cache, GrantScope::Literal, GrantAccess::ReadMetadata),
+                grant(&marker, GrantScope::Literal, GrantAccess::Read),
+            ],
+            &[],
+        );
+        validate_sandbox_config(&allowed).unwrap();
+        let profile = compiled(&allowed, SandboxProfileRole::ExecutedChild);
+        assert_eq!(
+            at(&profile, &mbx_store),
+            [(Scope::Subtree, Access::ReadWrite)]
+        );
+        assert_eq!(at(&profile, &marker), [(Scope::Literal, Access::Read)]);
+        assert!(!covered(&profile, "/private/cowshed/store"));
+
+        for forbidden in [
+            "/private/cowshed",
+            "/private/cowshed/store",
+            "/private/cowshed/store/run",
+        ] {
+            let denied = with_contribution(
+                vec![grant(forbidden, GrantScope::Subtree, GrantAccess::Read)],
+                &[],
+            );
+            assert_eq!(
+                validate_sandbox_config(&denied),
+                Err(SandboxError::GrantIntersectsDeny {
+                    grant: PathBuf::from(forbidden),
+                    deny: PathBuf::from("/private/cowshed"),
+                }),
+                "{forbidden}"
+            );
         }
+
+        let mut user_grant = config(RunSandboxMode::ReadWrite);
+        user_grant.grants.read = vec![PathBuf::from(&mbx_store)];
+        assert_eq!(
+            validate_sandbox_config(&user_grant),
+            Err(SandboxError::GrantIntersectsDeny {
+                grant: PathBuf::from(&mbx_store),
+                deny: PathBuf::from("/private/cowshed"),
+            })
+        );
+    }
+
+    #[test]
+    fn nix_capability_adds_root_read_dir_alone_for_non_git_roles() {
+        let mut sandbox = config(RunSandboxMode::ReadWrite);
+        sandbox
+            .capabilities
+            .active
+            .push(crate::capabilities::CapabilityId::Nix);
+        let child = compiled(&sandbox, SandboxProfileRole::ExecutedChild);
+        assert_eq!(at(&child, "/"), [(Scope::Subtree, Access::ReadDir)]);
+        let git = compiled(&sandbox, SandboxProfileRole::GitDiscovery);
+        assert!(at(&git, "/").is_empty());
     }
 
     /// A policy deny (the project root, main's checkout) closes what was admitted before it and
