@@ -1,7 +1,6 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from '@smoothbricks/cowshed/test-backstop';
-import { expandWildcardTargetConfiguration } from 'nx/src/tasks-runner/utils.js';
 import {
   CARGO_TEST_BUILD_TARGET,
   CARGO_TEST_TARGET,
@@ -12,6 +11,7 @@ import { cargoCrossTestTripleFromArchiveTarget } from './cross-check-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
 import type { PackageTargetPolicyOptions, ResolvedProjectTargets } from './package-target-policy.js';
 import { isTestRunnerTargetName } from './workspace-config-policy.js';
+import { loadWorkspaceNx } from './workspace-index.js';
 import { workspacePackagePatterns } from './workspace-manifest.js';
 
 export { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from '@smoothbricks/cowshed/test-backstop';
@@ -529,6 +529,7 @@ function matchingResolvedTargets(dependency: string, targets: ReadonlySet<string
     return [dependency];
   }
   const matches: string[] = [];
+  const { expandWildcardTargetConfiguration } = loadWorkspaceNx(process.cwd(), 'nx/src/tasks-runner/utils');
   for (const { target } of expandWildcardTargetConfiguration({ target: dependency, projects: [] }, targetNames)) {
     if (targets.has(target)) {
       matches.push(target);

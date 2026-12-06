@@ -28,13 +28,12 @@ import {
   pinnedPackages,
 } from '@smoothbricks/build-inputs/cargo-closure';
 import { CARGO_ANCESTOR_INPUTS } from '@smoothbricks/cargo-retain/cargo-ancestor-inputs';
-import native, { type FileData } from 'nx/src/native/index.js';
+import type { FileData } from 'nx/src/native/index.js';
 import { workspaceDataDirectoryForWorkspace } from 'nx/src/utils/cache-directory.js';
 import { CARGO_TOOLCHAIN_PIN_INPUTS } from './cargo-toolchain-policy.js';
 import { describeTeardown, killProcessGroupNow, TEARDOWN_PATIENCE } from './process-group.js';
 import { rustTokens } from './rust-tokens.js';
-
-const { IS_WASM, WorkspaceContext, hashArray } = native;
+import { loadWorkspaceNx } from './workspace-index.js';
 
 const cargoResolveEvents = channel('@smoothbricks/nx-plugin:cargo-resolve');
 
@@ -610,7 +609,7 @@ async function resolveAndCache(
   state: ResolveState,
   boundMs: number = CARGO_RESOLVE_BOUND_MS,
 ): Promise<CargoResolve> {
-  if (IS_WASM)
+  if (loadWorkspaceNx(root, 'nx/src/native').IS_WASM)
     throw new Error('Cargo resolution requires the native Nx file lock; a WASM Nx host cannot own Cargo children');
   await mkdir(directory, { recursive: true });
   // A warm cache answers with no lock: reading it and keying it spawns nothing and
@@ -1306,6 +1305,7 @@ export function discoveredTargets(manifests: ReadonlySet<string>, sources: Itera
 
 /** The resolution index of a fresh native snapshot, for callers that hold no graph's index. */
 export function resolutionIndexOf(root: string): ReadonlySet<string> {
+  const { WorkspaceContext } = loadWorkspaceNx(root, 'nx/src/native');
   const context = new WorkspaceContext(root, workspaceDataDirectoryForWorkspace(root));
   const manifests: ReadonlySet<string> = new Set<string>(context.glob(['**/Cargo.toml']));
   return new Set<string>([...manifests, ...discoveredTargets(manifests, context.glob(['**/*.rs']))]);
@@ -1344,12 +1344,12 @@ export function retainIncludeScans(index: CargoSourceIndex): void {
   for (const hash of includeScans.keys()) if (!held.has(hash)) includeScans.delete(hash);
 }
 
-function includeSpellingsOf(source: string, hash: string): readonly string[] {
+function includeSpellingsOf(root: string, source: string, hash: string): readonly string[] {
   const known = includeScans.get(hash);
   if (known !== undefined) return known;
   const text = readFileSync(source, 'utf8');
   const spellings = includeSpellings(text);
-  if (hashArray([text]) === hash) includeScans.set(hash, spellings);
+  if (loadWorkspaceNx(root, 'nx/src/native').hashArray([text]) === hash) includeScans.set(hash, spellings);
   return spellings;
 }
 
@@ -1382,7 +1382,7 @@ export function compiledInFiles(
   if (cached !== undefined) return cached;
   const found = new Map<string, CompiledCargoInput>();
   for (const [source, hash] of packageRustSources(root, index)) {
-    collectCompiledInputs(source, includeSpellingsOf(source, hash), found);
+    collectCompiledInputs(source, includeSpellingsOf(root, source, hash), found);
   }
   const files = [...found.values()].sort((left, right) =>
     left.file < right.file ? -1 : left.file > right.file ? 1 : 0,

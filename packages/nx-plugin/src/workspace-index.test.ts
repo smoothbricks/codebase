@@ -237,4 +237,31 @@ console.log(JSON.stringify({
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('imports developer-linked policy and plugin subpaths without eagerly dlopening nx native bindings', () => {
+    const distDir = join(import.meta.dir, '..', 'dist');
+    const modules = [
+      'tsconfig-inputs-policy.js',
+      'tsconfig-sources.js',
+      'project-graph.js',
+      'bounded-test-policy.js',
+      'cargo-test-generated-inputs.js',
+      'workspace-config-policy.js',
+    ].map((file) => join(distDir, file));
+    const script = `
+const loaded = [];
+const orig = process.dlopen.bind(process);
+process.dlopen = function (mod, filename, flags) {
+  if (/nx\\.[^/\\\\]*\\.node$/.test(filename)) loaded.push(filename);
+  return orig(mod, filename, flags);
+};
+for (const mod of ${JSON.stringify(modules)}) {
+  await import(mod);
+}
+console.log(JSON.stringify(loaded));
+`;
+    const run = spawnSync('bun', ['-e', script], { encoding: 'utf8' });
+    expect(run.status, `stderr:\n${run.stderr}`).toBe(0);
+    expect(JSON.parse(run.stdout.trim())).toEqual([]);
+  });
 });

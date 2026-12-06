@@ -1,12 +1,10 @@
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, posix } from 'node:path';
 import type { ProjectConfiguration, ProjectGraphProjectNode, TargetConfiguration } from 'nx/src/devkit-exports.js';
-import { readJsonFile } from 'nx/src/devkit-exports.js';
-import { matchGlobPaths } from 'nx/src/native/index.js';
-import { mergeTargetConfigurations } from 'nx/src/project-graph/utils/project-configuration/target-merging.js';
-import { getOutputsForTargetAndConfiguration } from 'nx/src/tasks-runner/utils.js';
+import { readJsonFile } from 'nx/src/utils/fileutils.js';
 import { splitTargetFromConfigurations } from 'nx/src/utils/split-target.js';
 import { type CargoProducerOutputInput, cargoProducerOutputInputs } from './cargo-workspace.js';
+import { loadWorkspaceNx } from './workspace-index.js';
 
 interface Producer {
   readonly id: string;
@@ -53,6 +51,7 @@ function outputCandidates(output: string, patterns: string[]): string[] {
 function scopedInputs(
   producers: readonly Producer[],
   extraReads: ReadonlyMap<string, readonly string[]>,
+  matchGlobPaths: (globs: string[], paths: string[]) => boolean[],
 ): CargoTestGeneratedInputs {
   if (producers.length === 0) return { forLeaf: () => ({ dependsOn: [], inputs: [] }) };
   return {
@@ -91,7 +90,7 @@ export function readCargoTestGeneratedInputs(
   authority: string | undefined,
   projectRoots: ReadonlyMap<string, string>,
 ): CargoTestGeneratedInputs {
-  if (authority === undefined) return scopedInputs([], new Map());
+  if (authority === undefined) return { forLeaf: () => ({ dependsOn: [], inputs: [] }) };
   const projects = Object.fromEntries(
     [...projectRoots].map(([name, root]): [string, ProjectConfiguration] => [name, { name, root }]),
   );
@@ -111,6 +110,10 @@ export function readCargoTestGeneratedInputs(
         : undefined;
       const explicit = existsSync(projectFile) ? readJsonFile<Partial<ProjectConfiguration>>(projectFile) : undefined;
       const targets = { ...pkg?.nx?.targets };
+      const { mergeTargetConfigurations } = loadWorkspaceNx(
+        workspaceRoot,
+        'nx/src/project-graph/utils/project-configuration/target-merging',
+      );
       for (const [name, target] of Object.entries(explicit?.targets ?? {})) {
         const base = targets[name];
         targets[name] = base === undefined ? target : mergeTargetConfigurations(target, base);
@@ -139,6 +142,7 @@ export function readCargoTestGeneratedInputs(
     if (target.executor === 'nx:noop' || !target.outputs?.length) {
       throw new Error(`cargoTestGeneratedBy ${authority}: ${id} must declare its generated outputs`);
     }
+    const { getOutputsForTargetAndConfiguration } = loadWorkspaceNx(workspaceRoot, 'nx/src/tasks-runner/utils');
     const outputs = getOutputsForTargetAndConfiguration({ project: node.name, target: name }, {}, node);
     if (
       outputs.length !== target.outputs.length ||
@@ -156,7 +160,12 @@ export function readCargoTestGeneratedInputs(
       ),
     });
   }
-  return scopedInputs(producers, declaredBuildScriptReads(authority, aggregate.metadata?.['cargoTestReads']));
+  const { matchGlobPaths } = loadWorkspaceNx(workspaceRoot, 'nx/src/native');
+  return scopedInputs(
+    producers,
+    declaredBuildScriptReads(authority, aggregate.metadata?.['cargoTestReads']),
+    matchGlobPaths,
+  );
 }
 
 /** Out-of-crate reads via a build script rather than a direct Rust include. */

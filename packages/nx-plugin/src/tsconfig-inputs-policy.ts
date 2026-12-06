@@ -1,9 +1,5 @@
 import { dirname, relative, resolve } from 'node:path';
-import { readNxJson } from 'nx/src/config/nx-json.js';
 import type { NxJsonConfiguration, ProjectGraph, TargetConfiguration } from 'nx/src/devkit-exports.js';
-import { transformProjectGraphForRust } from 'nx/src/native/transform-objects.js';
-import { createProjectRootMappings } from 'nx/src/project-graph/utils/find-project-for-path.js';
-import { createTaskGraph } from 'nx/src/tasks-runner/create-task-graph.js';
 import ts from 'typescript';
 import { isEslintFileSet } from './eslint-file-set.js';
 import { COMPILER_PROJECT } from './tsconfig-sources.js';
@@ -198,14 +194,18 @@ export async function plannedTaskInputs(
   graph: ProjectGraph,
   root: string,
   tasks: readonly { readonly project: string; readonly target: string }[],
-  nxJson: NxJsonConfiguration = readNxJson(root),
+  nxJson?: NxJsonConfiguration,
 ): Promise<{ inputs: Map<string, PlannedTaskInputs>; indexed: ReadonlySet<string> }> {
+  const resolvedNxJson = nxJson ?? loadWorkspaceNx(root, 'nx/src/config/nx-json').readNxJson(root);
+  const { createTaskGraph } = loadWorkspaceNx(root, 'nx/src/tasks-runner/create-task-graph');
+  const { transformProjectGraphForRust } = loadWorkspaceNx(root, 'nx/src/native/transform-objects');
+  const { createProjectRootMappings } = loadWorkspaceNx(root, 'nx/src/project-graph/utils/find-project-for-path');
   const projects = new Set(tasks.map(({ project }) => project));
   const targets = new Set(tasks.map(({ target }) => target));
   const taskGraph = createTaskGraph(graph, {}, [...projects], [...targets], undefined, {});
   const { HashPlanInspector, HashPlanner } = loadWorkspaceNx(root, 'nx/src/native');
   const { getNxWorkspaceFilesFromContext } = loadWorkspaceNx(root, 'nx/src/utils/workspace-context');
-  const planner = new HashPlanner(nxJson, transformProjectGraphForRust(graph));
+  const planner = new HashPlanner(resolvedNxJson, transformProjectGraphForRust(graph));
   const files = await getNxWorkspaceFilesFromContext(
     root,
     Object.fromEntries(createProjectRootMappings(graph.nodes).entries()),

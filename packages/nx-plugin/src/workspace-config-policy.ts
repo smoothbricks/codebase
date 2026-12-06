@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PluginConfiguration } from 'nx/src/config/nx-json.js';
 import type { Tree } from 'nx/src/devkit-exports.js';
-import { readJson, writeJson } from 'nx/src/devkit-exports.js';
+import { readJson, writeJson } from 'nx/src/generators/utils/json.js';
 import typia from 'typia';
 import { CARGO_TEST_TARGET } from './cargo-workspace.js';
 import { cargoCrossTestTargetName } from './cross-check-policy.js';

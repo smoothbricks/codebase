@@ -2,12 +2,9 @@ import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { CreateNodesV2, TargetConfiguration } from 'nx/src/devkit-exports.js';
-import { readJsonFile } from 'nx/src/devkit-exports.js';
-import {
-  buildPackageJsonPatterns,
-  buildPackageJsonWorkspacesMatcher,
-} from 'nx/src/plugins/package-json/create-nodes.js';
+import { readJsonFile } from 'nx/src/utils/fileutils.js';
 import { isRecord } from './type-guards.js';
+import { loadWorkspaceNx } from './workspace-index.js';
 
 type Input = NonNullable<TargetConfiguration['inputs']>[number];
 
@@ -222,6 +219,10 @@ export const createNodesV2: CreateNodesV2<TsconfigSourcesPluginOptions> = [
   (packageJsonPaths, options, context) => {
     const { workspaceRoot } = context;
     const extraSourceInputs = options?.extraSourceInputs ?? [];
+    const { buildPackageJsonPatterns, buildPackageJsonWorkspacesMatcher } = loadWorkspaceNx(
+      workspaceRoot,
+      'nx/src/plugins/package-json/create-nodes',
+    );
     const inWorkspaces = buildPackageJsonWorkspacesMatcher(
       buildPackageJsonPatterns(workspaceRoot, (path: string) => readJsonFile(join(workspaceRoot, path))),
     );

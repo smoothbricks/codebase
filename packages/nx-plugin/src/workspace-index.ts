@@ -1,14 +1,30 @@
 import { existsSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
+import type * as NxJson from 'nx/src/config/nx-json';
+import type * as NxDevkitExports from 'nx/src/devkit-exports';
 import type * as NxNative from 'nx/src/native';
 import type { FileData } from 'nx/src/native';
+import type * as NxTransformObjects from 'nx/src/native/transform-objects';
+import type * as NxPackageJsonCreateNodes from 'nx/src/plugins/package-json/create-nodes';
+import type * as NxFindProjectForPath from 'nx/src/project-graph/utils/find-project-for-path';
+import type * as NxTargetMerging from 'nx/src/project-graph/utils/project-configuration/target-merging';
+import type * as NxCreateTaskGraph from 'nx/src/tasks-runner/create-task-graph';
+import type * as NxTasksRunnerUtils from 'nx/src/tasks-runner/utils';
 import type * as NxCacheDirectory from 'nx/src/utils/cache-directory';
 import type * as NxWorkspaceContext from 'nx/src/utils/workspace-context';
 import type * as NxWorkspaceRoot from 'nx/src/utils/workspace-root';
 
 interface WorkspaceNxModules {
+  readonly 'nx/src/config/nx-json': typeof NxJson;
+  readonly 'nx/src/devkit-exports': typeof NxDevkitExports;
   readonly 'nx/src/native': typeof NxNative;
+  readonly 'nx/src/native/transform-objects': typeof NxTransformObjects;
+  readonly 'nx/src/plugins/package-json/create-nodes': typeof NxPackageJsonCreateNodes;
+  readonly 'nx/src/project-graph/utils/find-project-for-path': typeof NxFindProjectForPath;
+  readonly 'nx/src/project-graph/utils/project-configuration/target-merging': typeof NxTargetMerging;
+  readonly 'nx/src/tasks-runner/create-task-graph': typeof NxCreateTaskGraph;
+  readonly 'nx/src/tasks-runner/utils': typeof NxTasksRunnerUtils;
   readonly 'nx/src/utils/cache-directory': typeof NxCacheDirectory;
   readonly 'nx/src/utils/workspace-context': typeof NxWorkspaceContext;
   readonly 'nx/src/utils/workspace-root': typeof NxWorkspaceRoot;

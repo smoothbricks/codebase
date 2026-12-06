@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 import type { ProjectGraph } from 'nx/src/devkit-exports.js';
-import { createProjectGraphAsync, readCachedProjectGraph, workspaceRoot } from 'nx/src/devkit-exports.js';
+import { loadWorkspaceNx } from './workspace-index.js';
 
 export interface ProjectGraphLoader {
   readonly env?: NodeJS.ProcessEnv;
@@ -26,9 +26,9 @@ function isMissingCachedProjectGraphError(error: unknown): boolean {
 export async function resolveWorkspaceProjectGraph(loader: ProjectGraphLoader = {}): Promise<ProjectGraph> {
   const env = loader.env ?? process.env;
   const cwd = loader.cwd ?? process.cwd();
-  const root = loader.root ?? workspaceRoot;
-  const readCached = loader.readCached ?? readCachedProjectGraph;
-  const createFresh = loader.createFresh ?? createProjectGraphAsync;
+  const root = loader.root ?? loadWorkspaceNx(cwd, 'nx/src/devkit-exports').workspaceRoot;
+  const readCached = loader.readCached ?? loadWorkspaceNx(root, 'nx/src/devkit-exports').readCachedProjectGraph;
+  const createFresh = loader.createFresh ?? loadWorkspaceNx(root, 'nx/src/devkit-exports').createProjectGraphAsync;
   const sameCheckout = resolve(cwd) === resolve(root);
   const inNxTask = typeof env.NX_TASK_TARGET_PROJECT === 'string' && env.NX_TASK_TARGET_PROJECT.length > 0;
   if (inNxTask && sameCheckout) {
