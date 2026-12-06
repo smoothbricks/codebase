@@ -1,8 +1,60 @@
-import { join } from 'node:path';
-import native, { type FileData } from 'nx/src/native/index.js';
-import { workspaceDataDirectoryForWorkspace } from 'nx/src/utils/cache-directory.js';
-import { getAllFileDataInContext, globWithWorkspaceContext } from 'nx/src/utils/workspace-context.js';
-import { workspaceRoot as daemonWorkspaceRoot } from 'nx/src/utils/workspace-root.js';
+import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import type * as NxNative from 'nx/src/native';
+import type { FileData } from 'nx/src/native';
+import type * as NxCacheDirectory from 'nx/src/utils/cache-directory';
+import type * as NxWorkspaceContext from 'nx/src/utils/workspace-context';
+import type * as NxWorkspaceRoot from 'nx/src/utils/workspace-root';
+
+interface WorkspaceNxModules {
+  readonly 'nx/src/native': typeof NxNative;
+  readonly 'nx/src/utils/cache-directory': typeof NxCacheDirectory;
+  readonly 'nx/src/utils/workspace-context': typeof NxWorkspaceContext;
+  readonly 'nx/src/utils/workspace-root': typeof NxWorkspaceRoot;
+}
+
+const pluginRequire = createRequire(import.meta.url);
+
+function hasInstalledNx(workspaceRoot: string): boolean {
+  let directory = resolve(workspaceRoot);
+  for (;;) {
+    if (existsSync(join(directory, 'node_modules', 'nx', 'package.json'))) return true;
+    const parent = dirname(directory);
+    if (parent === directory) return false;
+    directory = parent;
+  }
+}
+
+/**
+ * Load an Nx internal module from `workspaceRoot`'s own `node_modules/nx`, falling back to the plugin's copy only
+ * when `workspaceRoot` has no installed `nx` (such as a bare fixture directory or a virtual Tree).
+ *
+ * When `@smoothbricks/nx-plugin` is developer-linked from another repository into an in-process Nx daemon
+ * (`NX_ISOLATE_PLUGINS=false`), a static import resolves against the plugin's own `node_modules/nx` instead of the
+ * consumer workspace's, creating a second, unwatched `WorkspaceContext` singleton that never receives watcher updates.
+ * Resolving from `workspaceRoot` shares the exact module singleton the running daemon owns and updates.
+ */
+export function loadWorkspaceNx<Specifier extends keyof WorkspaceNxModules>(
+  workspaceRoot: string,
+  specifier: Specifier,
+): WorkspaceNxModules[Specifier] {
+  if (hasInstalledNx(workspaceRoot)) {
+    const workspaceRequire = createRequire(join(resolve(workspaceRoot), 'package.json'));
+    let resolved: string | undefined;
+    try {
+      resolved = workspaceRequire.resolve(specifier);
+    } catch {
+      resolved = undefined;
+    }
+    if (resolved !== undefined) return workspaceRequire(resolved);
+  }
+  return pluginRequire(specifier);
+}
+
+function isDaemonWorkspace(workspaceRoot: string): boolean {
+  return workspaceRoot === loadWorkspaceNx(workspaceRoot, 'nx/src/utils/workspace-root').workspaceRoot;
+}
 
 /**
  * The files of Nx's workspace file index that match `globs`, workspace-relative:
@@ -18,9 +70,20 @@ import { workspaceRoot as daemonWorkspaceRoot } from 'nx/src/utils/workspace-roo
  * this workspace's, and take its files lock and archive.
  */
 export async function globIndexedFiles(workspaceRoot: string, globs: string[]): Promise<string[]> {
-  return workspaceRoot === daemonWorkspaceRoot
-    ? globWithWorkspaceContext(workspaceRoot, globs)
+  return isDaemonWorkspace(workspaceRoot)
+    ? loadWorkspaceNx(workspaceRoot, 'nx/src/utils/workspace-context').globWithWorkspaceContext(workspaceRoot, globs)
     : freshIndexedFiles(workspaceRoot, globs);
+}
+
+/**
+ * Synchronous equivalent of {@link globIndexedFiles}, delegating to `workspaceRoot`'s own
+ * `nx/src/utils/workspace-context` singleton so linked plugins share the running workspace context.
+ */
+export function globIndexedFilesSync(workspaceRoot: string, globs: string[]): string[] {
+  return loadWorkspaceNx(workspaceRoot, 'nx/src/utils/workspace-context').globWithWorkspaceContextSync(
+    workspaceRoot,
+    globs,
+  );
 }
 
 /**
@@ -30,6 +93,7 @@ export async function globIndexedFiles(workspaceRoot: string, globs: string[]): 
  * runs on the files as they are asks here; what describes a graph asks {@link globIndexedFiles}.
  */
 export function freshIndexedFiles(workspaceRoot: string, globs: string[]): string[] {
+  const native = loadWorkspaceNx(workspaceRoot, 'nx/src/native');
   return new native.WorkspaceContext(workspaceRoot, indexDataDirectory(workspaceRoot)).glob(globs);
 }
 
@@ -40,13 +104,14 @@ export function freshIndexedFiles(workspaceRoot: string, globs: string[]): strin
  * ({@link freshIndexedFileData}), since the daemon's answer would be about another tree.
  */
 export async function indexedFileData(workspaceRoot: string): Promise<FileData[]> {
-  return workspaceRoot === daemonWorkspaceRoot
-    ? getAllFileDataInContext(workspaceRoot)
+  return isDaemonWorkspace(workspaceRoot)
+    ? loadWorkspaceNx(workspaceRoot, 'nx/src/utils/workspace-context').getAllFileDataInContext(workspaceRoot)
     : freshIndexedFileData(workspaceRoot);
 }
 
 /** Like {@link indexedFileData}, read from the filesystem now, as {@link freshIndexedFiles} lists it. */
 export function freshIndexedFileData(workspaceRoot: string): FileData[] {
+  const native = loadWorkspaceNx(workspaceRoot, 'nx/src/native');
   return new native.WorkspaceContext(workspaceRoot, indexDataDirectory(workspaceRoot)).allFileData();
 }
 
@@ -59,7 +124,7 @@ export function freshIndexedFileData(workspaceRoot: string): FileData[] {
  * Any other root walks under Nx's default for it, inside itself.
  */
 function indexDataDirectory(workspaceRoot: string): string {
-  return workspaceRoot === daemonWorkspaceRoot
-    ? workspaceDataDirectoryForWorkspace(workspaceRoot)
+  return isDaemonWorkspace(workspaceRoot)
+    ? loadWorkspaceNx(workspaceRoot, 'nx/src/utils/cache-directory').workspaceDataDirectoryForWorkspace(workspaceRoot)
     : join(workspaceRoot, '.nx', 'workspace-data');
 }

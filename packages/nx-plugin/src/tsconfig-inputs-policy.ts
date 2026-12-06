@@ -1,14 +1,13 @@
 import { dirname, relative, resolve } from 'node:path';
 import { readNxJson } from 'nx/src/config/nx-json.js';
 import type { NxJsonConfiguration, ProjectGraph, TargetConfiguration } from 'nx/src/devkit-exports.js';
-import { HashPlanInspector, HashPlanner } from 'nx/src/native/index.js';
 import { transformProjectGraphForRust } from 'nx/src/native/transform-objects.js';
 import { createProjectRootMappings } from 'nx/src/project-graph/utils/find-project-for-path.js';
 import { createTaskGraph } from 'nx/src/tasks-runner/create-task-graph.js';
-import { getNxWorkspaceFilesFromContext } from 'nx/src/utils/workspace-context.js';
 import ts from 'typescript';
 import { isEslintFileSet } from './eslint-file-set.js';
 import { COMPILER_PROJECT } from './tsconfig-sources.js';
+import { loadWorkspaceNx } from './workspace-index.js';
 
 /** One tsconfig a cached task loads, with the files TypeScript resolves it to, workspace-relative. */
 export interface CompileRead {
@@ -204,6 +203,8 @@ export async function plannedTaskInputs(
   const projects = new Set(tasks.map(({ project }) => project));
   const targets = new Set(tasks.map(({ target }) => target));
   const taskGraph = createTaskGraph(graph, {}, [...projects], [...targets], undefined, {});
+  const { HashPlanInspector, HashPlanner } = loadWorkspaceNx(root, 'nx/src/native');
+  const { getNxWorkspaceFilesFromContext } = loadWorkspaceNx(root, 'nx/src/utils/workspace-context');
   const planner = new HashPlanner(nxJson, transformProjectGraphForRust(graph));
   const files = await getNxWorkspaceFilesFromContext(
     root,

@@ -2,7 +2,6 @@ import { existsSync } from 'node:fs';
 import { join, posix } from 'node:path';
 import type { Tree } from 'nx/src/devkit-exports.js';
 import { getProjects, readJson, readProjectConfiguration } from 'nx/src/devkit-exports.js';
-import { globWithWorkspaceContextSync } from 'nx/src/utils/workspace-context.js';
 import typia from 'typia';
 import { editJsonText } from './managed-files/json-edit.js';
 import { formatWithTidy, jsonFileText } from './managed-files/managed-format.js';
@@ -31,7 +30,7 @@ import {
 } from './tsconfig-references-policy.js';
 import { isRecord } from './type-guards.js';
 import type { NxPolicyIssue } from './workspace-config-policy.js';
-import { freshIndexedFiles } from './workspace-index.js';
+import { freshIndexedFiles, globIndexedFilesSync } from './workspace-index.js';
 
 export type TestRunner = 'bun' | 'vitest';
 
@@ -451,7 +450,7 @@ function renderTsconfig(tree: Tree, target: string, after: Record<string, unknow
  * pending edit writes is listed whatever its name: the listing passes over what is neither a source nor a manifest.
  */
 export function treeSourceListing(tree: Tree): string[] {
-  const files = new Set(globWithWorkspaceContextSync(tree.root, SOURCE_LISTING_GLOBS));
+  const files = new Set(globIndexedFilesSync(tree.root, SOURCE_LISTING_GLOBS));
   for (const change of tree.listChanges()) {
     if (change.type === 'DELETE') files.delete(change.path);
     else files.add(change.path);
