@@ -1097,7 +1097,7 @@ describe('publish workflow definition', () => {
     const expectedTimeouts: Record<string, number> = {
       'linux-release-candidate': 90,
       'macos-platform': 90,
-      'publish-on-linux': 45,
+      'publish-on-linux': 90,
     };
     for (const [job, minutes] of Object.entries(expectedTimeouts)) {
       expect(workflow.jobs[job]['timeout-minutes']).toBe(minutes);

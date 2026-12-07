@@ -969,7 +969,7 @@ ${renderMacosPlatformSteps(options)}
   publish-on-linux:
     needs: [linux-release-candidate, ${options.platformProducer?.kind === 'linux-cross' ? 'cross-platform' : 'macos-platform'}]
 ${publishJobRunsOnLine(options)}
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: write
       id-token: write
