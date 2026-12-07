@@ -1,9 +1,9 @@
 import {
   type BusAccess,
   type BusAccessReference,
+  type BusApi as CoreBusApi,
   type BusApiLibraries,
   type BusApiSpecification,
-  type BusApi as CoreBusApi,
   createBusApi as createCoreBusApi,
   type EventHandle,
   type KeyedHandle,

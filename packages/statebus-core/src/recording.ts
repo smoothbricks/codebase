@@ -1,4 +1,4 @@
-import { CaptureError, captureBytes, captureLimit, captureValue } from './capture.js';
+import { captureBytes, CaptureError, captureLimit, captureValue } from './capture.js';
 import { decodeCodec } from './codec.js';
 import type {
   ComposedRuntime,

@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import {
   bindEffect,
   bindRuntimeDiagnostics,
-  CaptureError,
-  type ComposedRuntime,
   canonicalCapture,
   captureCheckpoint,
+  CaptureError,
+  type ComposedRuntime,
   composeLibraries,
   defineCapability,
   defineEffect,
@@ -13,10 +13,10 @@ import {
   type EffectPolicy,
   ManualScheduler,
   mountLibrary,
-  type RuntimeDiagnostic,
   recordRollingScenario,
   recordScenario,
   replayScenario,
+  type RuntimeDiagnostic,
   type ValueCodec,
 } from '@smoothbricks/statebus-core';
 import fc from 'fast-check';

@@ -46,8 +46,7 @@ export interface EffectCodecDescriptor {
   supportCapture(capture: RecordedEffectCapture): SupportDecision | undefined;
 }
 export interface EffectDefinition<C, P extends EffectPlan, O, R>
-  extends EffectSpecification<C, P, O, R>,
-    EffectCodecDescriptor {
+  extends EffectSpecification<C, P, O, R>, EffectCodecDescriptor {
   readonly metadata: {
     readonly key: string;
     readonly owner: string;

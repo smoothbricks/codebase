@@ -8,12 +8,12 @@ import {
 } from '@smoothbricks/statebus-core';
 import {
   composedLoaderChannel,
-  type InterestSource,
   initialLoadState,
+  type InterestSource,
   type LoaderChannel,
   type LoaderEvent,
-  type LoadState,
   loadRequestId,
+  type LoadState,
   reduceComposedLoader,
 } from '@smoothbricks/statebus-data-loader';
 import {
@@ -22,7 +22,7 @@ import {
   type QueryExecutionContext,
 } from '@smoothbricks/statebus-tanstack-query';
 import { QueryClient } from '@tanstack/query-core';
-import { type ShelfId, shelfCodec, shelfId } from './codecs.js';
+import { shelfCodec, type ShelfId, shelfId } from './codecs.js';
 
 const definition = defineLibrary({
   name: 'loader-lifecycle',

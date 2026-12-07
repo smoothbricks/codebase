@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import {
   bindEffect,
-  type ComposedRuntime,
   captureCheckpoint,
+  type ComposedRuntime,
   composeLibraries,
   defineEffect,
   defineLibrary,
@@ -10,9 +10,9 @@ import {
   type EffectPolicy,
   ManualScheduler,
   mountLibrary,
-  RuntimeCapacityError,
   recordScenario,
   replayScenario,
+  RuntimeCapacityError,
   type WorkAdmission,
 } from '@smoothbricks/statebus-core';
 import {

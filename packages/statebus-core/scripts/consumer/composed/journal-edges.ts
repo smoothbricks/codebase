@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import {
-  CaptureError,
   canonicalCapture,
   captureBytes,
   captureCheckpoint,
+  CaptureError,
   composeLibraries,
   decodeEffectOutcome,
   defineEffect,
@@ -11,9 +11,9 @@ import {
   type EffectOutcome,
   ManualScheduler,
   mountLibrary,
-  type RollingScenarioRecorder,
   recordRollingScenario,
   replayScenario,
+  type RollingScenarioRecorder,
   type ValueCodec,
 } from '@smoothbricks/statebus-core';
 import typia from 'typia';

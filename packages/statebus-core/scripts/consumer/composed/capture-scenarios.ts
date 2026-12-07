@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import {
   bindEffect,
-  type CaptureEnvelope,
-  CaptureError,
   canonicalCapture,
   captureBytes,
   captureCheckpoint,
   captureEffectOutcome,
+  type CaptureEnvelope,
+  CaptureError,
   captureValue,
   composeLibraries,
   consentSupport,
@@ -27,8 +27,8 @@ import {
   recordScenario,
   replayCaptureEnvelope,
   replayScenario,
-  type SupportClassification,
   secretSupport,
+  type SupportClassification,
   type ValueCodec,
 } from '@smoothbricks/statebus-core';
 import fc from 'fast-check';

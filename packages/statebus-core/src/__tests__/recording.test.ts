@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import { CaptureError, captureBytes } from '../capture.js';
+import { captureBytes, CaptureError } from '../capture.js';
 import {
   composeLibraries,
   defineLibrary,

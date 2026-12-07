@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import {
   bindEffect,
   composeLibraries,
-  DispatchCycleError,
   defineEffect,
   defineLibrary,
+  DispatchCycleError,
   EffectCapacityError,
   type EffectPolicy,
   ManualScheduler,

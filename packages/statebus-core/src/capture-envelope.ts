@@ -1,8 +1,8 @@
 import {
-  CaptureError,
-  type CaptureValue,
   canonicalCapture,
   captureBytes,
+  CaptureError,
+  type CaptureValue,
   captureValue,
   compareResourceIds,
 } from './capture.js';

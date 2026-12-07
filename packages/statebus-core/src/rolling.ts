@@ -1,4 +1,4 @@
-import { CaptureError, type CaptureIssue, captureBytes, captureLimit, compareResourceIds } from './capture.js';
+import { captureBytes, CaptureError, type CaptureIssue, captureLimit, compareResourceIds } from './capture.js';
 import type { ComposedRuntime, EncodedStateEntry, StateDeclaration, WaveObserver } from './composition.js';
 import type { EffectDefinition, EffectOutcome, EffectPlan } from './effects.js';
 import {
@@ -10,9 +10,9 @@ import {
   type RecordedWave,
   replayScenario,
   type Sized,
-  type StateCheckpoint,
   sizedEntry,
   sizedEvent,
+  type StateCheckpoint,
 } from './recording.js';
 
 export interface RollingCaptureLimits {

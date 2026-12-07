@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import * as publicCore from '@smoothbricks/statebus-core';
 import {
-  type BusApiExports,
   bindEffect,
+  type BusApiExports,
   createBusApi as createCoreBusApi,
   defineCapability,
   defineEffect,

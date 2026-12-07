@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import {
+  canonicalCapture,
   type CaptureEnvelope,
   CaptureError,
-  canonicalCapture,
   composeLibraries,
   createCaptureEnvelope,
   defineEffect,

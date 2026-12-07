@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { Err, Ok } from '@smoothbricks/lmao';
 import {
-  type BusApiLibraries,
   bindEffect,
+  type BusApiLibraries,
   captureCheckpoint,
   createBusApi as createCoreBusApi,
   defineCapability,

@@ -1,11 +1,6 @@
 /** Portable, canonical capture is an explicit cold boundary, never a state lookup strategy. */
 export type CaptureValue =
-  | null
-  | boolean
-  | number
-  | string
-  | readonly CaptureValue[]
-  | { readonly [key: string]: CaptureValue };
+  null | boolean | number | string | readonly CaptureValue[] | { readonly [key: string]: CaptureValue };
 
 export interface CaptureIssue {
   readonly code: 'size-limit' | 'non-portable' | 'schema' | 'decision' | 'incomplete';

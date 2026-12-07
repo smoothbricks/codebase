@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import { CaptureError } from '../capture.js';
 import { createCaptureEnvelope, migrateCaptureEnvelope, replayCaptureEnvelope } from '../capture-envelope.js';
+import { CaptureError } from '../capture.js';
 import { composeLibraries, defineLibrary, mountLibrary, type ValueCodec } from '../composition.js';
 import { ManualScheduler } from '../dispatch.js';
 import { defineEffect, type EffectOutcome } from '../effects.js';
