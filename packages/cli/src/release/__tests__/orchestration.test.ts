@@ -4,6 +4,7 @@ import {
   bumpStableReleaseToNext,
   collectRepairPlatformOutputs,
   completeReleaseAtHead,
+  deferRepairPackagesAwaitingIncomingFirstReleases,
   prepareReleaseCandidate,
   type ReleaseRepairOutputsShell,
   type ReleaseRepairShell,
@@ -604,3 +605,63 @@ class RecordingNextShell {
 function packageNames(packages: ReleasePackageInfo[]): string[] {
   return packages.map((pkg) => pkg.name);
 }
+
+describe('deferRepairPackagesAwaitingIncomingFirstReleases', () => {
+  const lmao: ReleasePackageInfo = {
+    name: '@scope/lmao',
+    projectName: 'lmao',
+    path: 'packages/lmao',
+    version: '0.7.2',
+  };
+  const plugin: ReleasePackageInfo = {
+    name: '@scope/nx-plugin',
+    projectName: 'nx-plugin',
+    path: 'packages/nx-plugin',
+    version: '0.7.25',
+  };
+  const time: ReleasePackageInfo = {
+    name: '@scope/time',
+    projectName: 'time',
+    path: 'packages/time',
+    version: '0.2.1',
+  };
+  const target: ReleaseTarget<ReleasePackageInfo> = {
+    sha: '16c50f167',
+    timestamp: 1,
+    packages: [lmao, plugin, time],
+    npmPackages: [lmao, plugin, time],
+    githubPackages: [lmao, plugin, time],
+  };
+  const deps = new Map<string, readonly string[]>([
+    [lmao.name, ['@scope/aspects']],
+    [plugin.name, [lmao.name]],
+    [time.name, []],
+  ]);
+
+  it('defers direct and transitive dependents of incoming first releases while keeping unblocked packages', () => {
+    const result = deferRepairPackagesAwaitingIncomingFirstReleases(target, deps, new Set(['@scope/aspects']));
+    expect(packageNames(result.deferred)).toEqual(['@scope/lmao', '@scope/nx-plugin']);
+    expect(result.target).not.toBeNull();
+    expect(packageNames(result.target?.npmPackages ?? [])).toEqual(['@scope/time']);
+    expect(packageNames(result.target?.githubPackages ?? [])).toEqual(['@scope/time']);
+  });
+
+  it('returns null target when every pending package in the commit awaits an incoming first release', () => {
+    const onlyBlocked: ReleaseTarget<ReleasePackageInfo> = {
+      sha: '16c50f167',
+      timestamp: 1,
+      packages: [lmao, plugin],
+      npmPackages: [lmao, plugin],
+      githubPackages: [lmao, plugin],
+    };
+    const result = deferRepairPackagesAwaitingIncomingFirstReleases(onlyBlocked, deps, new Set(['@scope/aspects']));
+    expect(packageNames(result.deferred)).toEqual(['@scope/lmao', '@scope/nx-plugin']);
+    expect(result.target).toBeNull();
+  });
+
+  it('leaves the target untouched when no incoming first release matches', () => {
+    const result = deferRepairPackagesAwaitingIncomingFirstReleases(target, deps, new Set(['@scope/other']));
+    expect(result.deferred).toEqual([]);
+    expect(result.target).toBe(target);
+  });
+});

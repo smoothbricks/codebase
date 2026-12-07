@@ -1342,7 +1342,9 @@ function renderFinalLinuxPublishSteps(options: PublishWorkflowDefinitionOptions)
     `          smoo release repair-pending --ref "${githubExpression('github.sha')}" --platform-outputs`,
     `          "${macosPlatformArtifactNames(options)
       .map((name) => `${githubExpression('runner.temp')}/publish-artifacts/${name}/repairs`)
-      .join(',')}" --dry-run "${githubExpression('inputs.dry_run')}"`,
+      .join(',')}" --incoming-release-state`,
+    `          "${githubExpression('runner.temp')}/publish-artifacts/publish-release-state-${githubExpression('github.run_id')}"`,
+    `          --dry-run "${githubExpression('inputs.dry_run')}"`,
     '',
     `      # Step ${stepNumber++}`,
     '      - name: ♻️ Restore validated release state',

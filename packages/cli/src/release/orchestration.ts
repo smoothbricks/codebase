@@ -256,6 +256,43 @@ export async function bumpStableReleaseToNext<Package extends ReleasePackageInfo
   return stablePackages;
 }
 
+export function deferRepairPackagesAwaitingIncomingFirstReleases<Package extends ReleasePackageInfo>(
+  target: ReleaseTarget<Package>,
+  runtimeDepsByName: ReadonlyMap<string, readonly string[]>,
+  incomingFirstReleaseNames: ReadonlySet<string>,
+): { target: ReleaseTarget<Package> | null; deferred: Package[] } {
+  if (incomingFirstReleaseNames.size === 0) {
+    return { target, deferred: [] };
+  }
+  const blocked = new Set<string>(incomingFirstReleaseNames);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const pkg of target.npmPackages) {
+      if (blocked.has(pkg.name)) continue;
+      const deps = runtimeDepsByName.get(pkg.name) ?? [];
+      if (deps.some((dep) => blocked.has(dep))) {
+        blocked.add(pkg.name);
+        grew = true;
+      }
+    }
+  }
+  const deferred = target.npmPackages.filter((pkg) => blocked.has(pkg.name));
+  if (deferred.length === 0) {
+    return { target, deferred: [] };
+  }
+  const deferredNames = new Set(deferred.map((pkg) => pkg.name));
+  const npmPackages = target.npmPackages.filter((pkg) => !deferredNames.has(pkg.name));
+  const githubPackages = target.githubPackages.filter((pkg) => !deferredNames.has(pkg.name));
+  if (npmPackages.length === 0 && githubPackages.length === 0) {
+    return { target: null, deferred };
+  }
+  return {
+    target: { ...target, npmPackages, githubPackages },
+    deferred,
+  };
+}
+
 export async function repairPendingTargets<Package extends ReleasePackageInfo>(
   shell: ReleaseRepairShell<Package>,
   targets: Array<ReleaseTarget<Package>>,

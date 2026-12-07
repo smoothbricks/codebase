@@ -1045,6 +1045,7 @@ describe('publish workflow definition', () => {
     expect(foldedRunCommand(finalJob, '🧯 Repair pending releases')).toBe(
       'smoo release repair-pending --ref "${{ github.sha }}" --platform-outputs ' +
         '"${{ runner.temp }}/publish-artifacts/publish-macos-outputs-${{ github.run_id }}/repairs" ' +
+        '--incoming-release-state "${{ runner.temp }}/publish-artifacts/publish-release-state-${{ github.run_id }}" ' +
         '--dry-run "${{ inputs.dry_run }}"',
     );
     expect(native).toContain(
@@ -1430,6 +1431,7 @@ describe('publish workflow definition', () => {
       'smoo release repair-pending --ref "${{ github.sha }}" --platform-outputs ' +
         '"${{ runner.temp }}/publish-artifacts/publish-macos-arm64-outputs-${{ github.run_id }}/repairs,' +
         '${{ runner.temp }}/publish-artifacts/publish-macos-x64-outputs-${{ github.run_id }}/repairs" ' +
+        '--incoming-release-state "${{ runner.temp }}/publish-artifacts/publish-release-state-${{ github.run_id }}" ' +
         '--dry-run "${{ inputs.dry_run }}"',
     );
 

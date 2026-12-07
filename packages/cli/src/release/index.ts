@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -112,6 +112,7 @@ import {
   bumpStableReleaseToNext,
   collectRepairPlatformOutputs,
   completeReleaseAtHead as completeReleaseAtHeadWithShell,
+  deferRepairPackagesAwaitingIncomingFirstReleases,
   plannedReleasePackages,
   planReleaseVersion,
   prepareReleaseCandidate,
@@ -171,6 +172,8 @@ export interface ReleasePublishOptions {
 
 export interface ReleaseRepairPendingOptions {
   dryRun?: boolean;
+  /** Directory holding release-head and release-state.bundle for the release arriving in this run. */
+  incomingReleaseState?: string;
   /** Comma-separated collected-output roots, one per platform matrix leg. */
   platformOutputs?: string;
   ref?: string;
@@ -336,7 +339,29 @@ export async function releaseRepairPending(root: string, options: ReleaseRepairP
   const repairRef = await fetchReleaseRepairRef(root, REPAIR_LABEL, options.ref);
   const restoreRef = options.ref ? await gitHead(root) : repairRef;
   console.log(`${REPAIR_LABEL}: planning from ${repairRef}.`);
-  const targets = await listPendingReleaseTargets(root, repairRef, REPAIR_LABEL);
+  const discoveredTargets = await listPendingReleaseTargets(root, repairRef, REPAIR_LABEL);
+  const incomingFirstReleases = await readIncomingFirstReleaseNames(root, options.incomingReleaseState);
+  const targets: ReleaseTarget[] = [];
+  for (const target of discoveredTargets) {
+    if (incomingFirstReleases.size === 0) {
+      targets.push(target);
+      continue;
+    }
+    const depsByName = await runtimeDepsAtRef(root, target.sha, target.npmPackages);
+    const { target: remaining, deferred } = deferRepairPackagesAwaitingIncomingFirstReleases(
+      target,
+      depsByName,
+      incomingFirstReleases,
+    );
+    if (deferred.length > 0) {
+      console.log(
+        `${REPAIR_LABEL}: deferring ${packageSummary(deferred)} at ${target.sha.slice(0, 7)} until incoming first release (${[...incomingFirstReleases].sort().join(', ')}) publishes in this run.`,
+      );
+    }
+    if (remaining !== null) {
+      targets.push(remaining);
+    }
+  }
   logPendingReleaseTargets(targets, REPAIR_LABEL);
   const platformOutputs = platformOutputRoots(root, options.platformOutputs);
   const summaries = await repairPendingTargets(
@@ -346,6 +371,53 @@ export async function releaseRepairPending(root: string, options: ReleaseRepairP
     options.dryRun === true,
   );
   await writeRepairSummary(summaries, options.dryRun === true);
+}
+
+async function readIncomingFirstReleaseNames(root: string, stateDir: string | undefined): Promise<ReadonlySet<string>> {
+  if (!stateDir) return new Set();
+  const dir = resolve(root, stateDir);
+  const headPath = join(dir, 'release-head');
+  const bundlePath = join(dir, 'release-state.bundle');
+  let incomingSha: string;
+  try {
+    incomingSha = (await readFile(headPath, 'utf8')).trim();
+  } catch {
+    return new Set();
+  }
+  if (!incomingSha) return new Set();
+  const fetched = await runResult('git', ['fetch', '--no-tags', bundlePath, 'HEAD'], root);
+  if (fetched.exitCode !== 0) return new Set();
+  const names = new Set<string>();
+  for (const pkg of releasePackages(root)) {
+    const version = await packageVersionAtRef(root, pkg.path, incomingSha);
+    if (version && !version.includes('-') && !(await hasAnyReleaseTag(root, pkg.projectName))) {
+      names.add(pkg.name);
+    }
+  }
+  return names;
+}
+
+async function runtimeDepsAtRef(
+  root: string,
+  ref: string,
+  packages: readonly ReleasePackage[],
+): Promise<Map<string, string[]>> {
+  const depsByName = new Map<string, string[]>();
+  for (const pkg of packages) {
+    const result = await $`git show ${`${ref}:${pkg.path}/package.json`}`.cwd(root).quiet().nothrow();
+    if (result.exitCode !== 0) continue;
+    try {
+      const parsed = parsePackageJsonText(decode(result.stdout));
+      if (!parsed) continue;
+      depsByName.set(pkg.name, [
+        ...Object.keys(parsed.dependencies ?? {}),
+        ...Object.keys(parsed.optionalDependencies ?? {}),
+      ]);
+    } catch {
+      // Unreadable manifest: leave empty so packing reports the package error directly.
+    }
+  }
+  return depsByName;
 }
 
 export async function releaseCollectPlatformOutputs(
