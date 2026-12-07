@@ -1,6 +1,6 @@
 {
   "name": "@smoothbricks/lmao",
-  "version": "0.7.2-next.0",
+  "version": "0.7.2",
   "type": "module",
   "sideEffects": [
     "./dist/ts/src/vocabulary/register/v1.js",
