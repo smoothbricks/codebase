@@ -1095,7 +1095,7 @@ describe('publish workflow definition', () => {
       >;
     }>(Bun.YAML.parse(rendered));
     const expectedTimeouts: Record<string, number> = {
-      'linux-release-candidate': 45,
+      'linux-release-candidate': 90,
       'macos-platform': 90,
       'publish-on-linux': 45,
     };

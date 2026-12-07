@@ -61,7 +61,11 @@ export function readPins(lockText: string): PinsRead {
   if (!('package' in parsed)) return { kind: 'pins', pins: [] };
   const entries = parsed.package;
   if (!isArray(entries)) return malformed('Cargo.lock `package` is not an array of tables');
-  const pins = new Map<string, { readonly url: string; readonly rev: string; readonly packages: string[] }>();
+  const pins = new Map<
+    string,
+    Map<string, { readonly url: string; readonly rev: string; readonly packages: string[] }>
+  >();
+  const ordered: { readonly url: string; readonly rev: string; readonly packages: string[] }[] = [];
   for (const entry of entries) {
     if (typeof entry !== 'object' || entry === null || !('name' in entry) || typeof entry.name !== 'string')
       return malformed(`a Cargo.lock package has no name: ${JSON.stringify(entry)}`);
@@ -75,12 +79,20 @@ export function readPins(lockText: string): PinsRead {
     const located = source.slice('git+'.length, hash);
     const query = located.indexOf('?');
     const url = query === -1 ? located : located.slice(0, query);
-    const key = `${url}#${rev}`;
-    const pin = pins.get(key) ?? { url, rev, packages: [] };
+    let byRev = pins.get(url);
+    if (byRev === undefined) {
+      byRev = new Map();
+      pins.set(url, byRev);
+    }
+    let pin = byRev.get(rev);
+    if (pin === undefined) {
+      pin = { url, rev, packages: [] };
+      byRev.set(rev, pin);
+      ordered.push(pin);
+    }
     pin.packages.push(entry.name);
-    pins.set(key, pin);
   }
-  return { kind: 'pins', pins: [...pins.values()] };
+  return { kind: 'pins', pins: ordered };
 }
 
 export function describePin(pin: Pin, answer: PinAnswer): string {

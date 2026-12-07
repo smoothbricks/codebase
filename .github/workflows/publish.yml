@@ -37,7 +37,7 @@ jobs:
     runs-on:
       ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       fromJSON('["nixos-latest-x64","self-hosted"]') || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: write
       id-token: none

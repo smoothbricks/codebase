@@ -941,7 +941,7 @@ defaults:
 jobs:
   linux-release-candidate:
 ${renderRunsOnLine(options.runsOn)}
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: write
       id-token: none
