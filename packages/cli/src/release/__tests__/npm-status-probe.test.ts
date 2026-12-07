@@ -1,10 +1,10 @@
 import { describe, expect, it } from 'bun:test';
 import {
   type NpmCommandResult,
-  type NpmStatusShell,
   npmPackageStatus,
   npmPublishedVersionExists,
   npmPublishedVersionStatus,
+  type NpmStatusShell,
 } from '../private-npm.js';
 
 const PACKAGE = '@smoothbricks/columine';

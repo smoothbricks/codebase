@@ -140,6 +140,10 @@ refused, naming its format and path.
    registrations. Preserve the sheds' links to the same main checkout path. Detach the exact old source without force,
    retain its backing image and sidecars under the recorded retained name, then attach that image read-only at the
    recorded source staging mount. The original checkout becomes the publication target, not the copy source.
+   <a id="smoo/cowshed!n/re-adoption-device-grace"></a>A verified volume unmount uses `WhenIdle`. After it succeeds,
+   device detach uses `WithinGrace` (01a_apfs.md, "Release authority"), never force. A dissent still standing when the
+   grace ends names the device refusal, not a volume holder. The same rule applies when releasing the retained inputs
+   and when discarding a staged copy that can no longer be verified.
 3. Mint a fresh sparse RAW image behind `PendingFence` and copy the entire source filesystem, including ignored build
    state and all of `.git`, directly into its staging mount. Preserve sparse leaves through metadata clones or
    hole-aware copies; do not materialize the nominal image capacity or use an intermediate full checkout on Data. The
@@ -188,21 +192,21 @@ refused, naming its format and path.
    count-objects probe. Its loose-object `size` is allocated disk space, so that value may differ after writeback or
    copying; every count, pack/garbage size, alternate and diagnostic must still match. Loose-object identity and
    contents remain covered by byte comparison and fsck, not by physical allocation equality.
-5. Reuse adopt's atomic `PendingFence` activation and mount the verified replacement at the exact original checkout
-   path. Recovery resumes the recorded replacement; it never starts an unrelated adopt or deletes a retained source.
-   Verify the remounted content, Git state and build identity against the recorded before-state. Return every retained
-   path as data (`ReAdoption.retained`, 07_api.md); the CLI renders the explicit later-removal instruction from them,
-   and startup recovery, which answers no caller, logs them on stderr. Keep the old backing image and original
-   `.pre-cowshed` until the user removes them after verification; repeated invocation resumes the transaction rather
-   than replacing its evidence. Both `adopt <checkout> --re-adopt` and `mount main --repo-id <owner/repo>` reach this
-   recovery without a live Git checkout, but only from the strict unfinished journal's exact repository/checkout match.
-   After startup finishes that intent, retrying adopt retrieves its recorded replacement rather than beginning another
-   reclaim or retained generation. A recorded retained source temporarily remounted read-only at its canonical checkout
-   remains a recovery input, not an active workspace. Repairing startup recognizes it only when the strict unfinished
-   journal's old repository, checkout, workspace and incarnation match its marker, and the kernel joins that exact
-   retained image to a read-only mount at that checkout. Recorded main/build inputs restored read-only at their
-   canonical paths move back to their recorded copy stages without force. Foreign paths and read-write retained mounts
-   refuse.
+5. <a id="smoo/cowshed!n/re-adoption-cli"></a>Reuse adopt's atomic `PendingFence` activation and mount the verified
+   replacement at the exact original checkout path. Recovery resumes the recorded replacement; it never starts an
+   unrelated adopt or deletes a retained source. Verify the remounted content, Git state and build identity against the
+   recorded before-state. Return every retained path as data (`ReAdoption.retained`, 07_api.md); the CLI renders the
+   explicit later-removal instruction from them, and startup recovery, which answers no caller, logs them on stderr.
+   Keep the old backing image and original `.pre-cowshed` until the user removes them after verification; repeated
+   invocation resumes the transaction rather than replacing its evidence. Both `adopt <checkout> --re-adopt` and
+   `mount main --repo-id <owner/repo>` reach this recovery without a live Git checkout, but only from the strict
+   unfinished journal's exact repository/checkout match. After startup finishes that intent, retrying adopt retrieves
+   its recorded replacement rather than beginning another reclaim or retained generation. A recorded retained source
+   temporarily remounted read-only at its canonical checkout remains a recovery input, not an active workspace.
+   Repairing startup recognizes it only when the strict unfinished journal's old repository, checkout, workspace and
+   incarnation match its marker, and the kernel joins that exact retained image to a read-only mount at that checkout.
+   Recorded main/build inputs restored read-only at their canonical paths move back to their recorded copy stages
+   without force. Foreign paths and read-write retained mounts refuse.
 
 #### Missing main image
 
@@ -312,11 +316,12 @@ workspace, listed or never published, under the gate `rm` applies: a session who
 `cowshed push` wrote keeps, retires with no flag, and one holding work main lacks refuses the unadopt, named. Then it
 detaches main, swaps the retained `<root>.pre-cowshed` tree back against whatever publication left at the checkout path
 — the emptied mountpoint directory — and removes the displaced artifact. The checkout path is never absent while it runs
-either. An adoption that recorded its intent and nothing else (no binding, no main image, a journal holding only main's
-unfinished adopt) has nothing to unbind and is never opened, since opening resumes it: `unadopt` finds its store by the
-identity adopt derives from the checkout's remotes and, while no adopt holds main's intent lease, removes it through the
-unbinding's own terminal-storage path, leaving no store directory; any other store without a binding refuses, naming
-what it holds.
+either. <a id="smoo/cowshed!n/unadopt-intent-only-repo-id"></a>An adoption that recorded its intent and nothing else (no
+binding, no main image, a journal holding only main's unfinished adopt) has nothing to unbind and is never opened, since
+opening resumes it: `unadopt` finds its store by the identity adopt derives from the checkout's remotes, or the one
+`--repo-id` names when it has none; with remotes, `--repo-id` must match one, as for adopt. While no adopt holds main's
+intent lease, it removes the store through the unbinding's own terminal-storage path, leaving no store directory; any
+other store without a binding refuses, naming what it holds.
 
 Unadopt refuses (exit 4) when main's head is contained by neither the retained checkout's head nor a remote ref: commits
 made in main after adoption would be lost with its image. `unadopt --abandon` authorizes exactly that loss and keeps it
@@ -338,36 +343,42 @@ ref is transient and stays. The retained checkout is the repository the user kee
 there, and a later removal of that checkout is what would lose them; unadopt says so on stderr.
 
 Unbinding is last. Removing main first records the checkout path in the project store (`checkout-root.json`), because
-main's images — the only other record naming it — are retired and then reclaimed. An unadopt interrupted after retiring
-main is finished by the same command from the checkout: the project root lookup matches that record when no main image
-exists, which is what reaches a checkout with no remote. The finishing run reports no abandoned work; the bundle the
-interrupted run wrote stays where it was reported. Unbinding first releases every build volume the project still has:
-with main retired nothing links one, so main's linked volume and its seed go with whatever an earlier collection left
-(16_build_volumes.md, "Garbage collection"), and a volume that stays (a job holds it, its release failed) refuses the
-unbinding while the project is still bound, naming it and why, for the same command to retry. A release only commits,
-and the unbinding is the project's last act, its store tree going with it. Unbinding then discards terminal storage
-(`.staging/`, `sessions/`, `tmp/` and `build/`, and the project root's own `main.dmg.lock` and
-`lifecycle-intents.json.lock`) by the store inventory (`storage/store_inventory.rs`), the one declaration of every entry
-cowshed writes there and what it is. Cowshed's derived state, all of which cowshed regenerates, is discarded: locks,
-leases and holds, sidecars and keys, workspaces' temp dirs, the seed compaction's lock and working images, staged and
-retired images, publication temps a crash cut, and the residue of an abandon bundle's write. Each image among it is
-moved, not freed: into `<store>/.deleting/<fresh id>.dmg`, with a nudge to the gateway for each one (05_gateway.md,
-"Deleting released images"), released images from `build/.deleting` and `sessions/.deleting` included, and a cut in
-progress moves with its entry, held open by the cleanup. User work, the only copy of something (a session workspace
-whose removal kept it, an `rm --abandon` bundle), and anything cowshed does not write refuse, every one named, before
-one entry is moved or removed. The unbinding then removes the empty mount trees (`<owner>/<repo>` and
-`.build/<owner>/<repo>` under the host mount root). It then unlinks the validated binding and syncs its held parent
-directory. Only this durable unbinding authorizes removal of the controller's lifecycle journal, recovery-export proofs,
-deletion log and slot bindings; the checkout-root record goes afterward. An unlink failure or interruption before the
-sync keeps that authority. A retry finding the binding absent still performs the directory durability barrier before
-releasing controller metadata. What the user wrote stays: `policy.json`, `waivers.json` and `quarantine/` keep the store
-directory. Once the project is unbound, the identity's project lease `.retirements/<owner>/<repo>.lease` goes too, and
-with it an owner directory it leaves empty, but only under the lease itself: the unbinding's own shared hold must
-upgrade to exclusive without waiting, and no `<repo>.json` retirement record may stand beside it. Another holder (the
-gateway, a command still open on the project), a record or a binding at its project path keeps it, said on stderr, and
-the unbinding keeps its shared hold. Because every holder rechecks the lease's inode after locking (`forget`, below),
-removing it cannot split them. A lease another holder kept goes later by the same rule: at its startup the gateway takes
-each `.retirements/<owner>/<repo>.lease` exclusive without waiting and removes it when no record stands beside it and no
+main's images — the only other record naming it — are retired and then reclaimed.
+<a id="smoo/cowshed!n/project-root-lookup"></a>An unadopt interrupted after retiring main is finished by the same
+command for the checkout, run from outside it or with `--project`: the project root lookup matches that record when no
+main image exists, which is what reaches a checkout with no remote. The finishing run reports no abandoned work; the
+bundle the interrupted run wrote stays where it was reported. <a id="smoo/cowshed!n/unadopt-for-the-checkout"></a>Every
+unadopt runs for the checkout that way: a shell standing inside it holds main's mount ("Holders cowshed does not run"),
+so unadopt, which moves its own working directory off main's mount to the retained tree, takes that census before it
+retires anything and refuses, changing nothing, while another process holds main; when the holder is the shell that
+invoked it, the hint says so: `your shell is inside <checkout>; cd .. and rerun cowshed unadopt --project <checkout>`.
+Unbinding first releases every build volume the project still has: with main retired nothing links one, so main's linked
+volume and its seed go with whatever an earlier collection left (16_build_volumes.md, "Garbage collection"), and a
+volume that stays (a job holds it, its release failed) refuses the unbinding while the project is still bound, naming it
+and why, for the same command to retry. A release only commits, and the unbinding is the project's last act, its store
+tree going with it. Unbinding then discards terminal storage (`.staging/`, `sessions/`, `tmp/` and `build/`, and the
+project root's own `main.dmg.lock` and `lifecycle-intents.json.lock`) by the store inventory
+(`storage/store_inventory.rs`), the one declaration of every entry cowshed writes there and what it is. Cowshed's
+derived state, all of which cowshed regenerates, is discarded: locks, leases and holds, sidecars and keys, workspaces'
+temp dirs, the seed compaction's lock and working images, staged and retired images, publication temps a crash cut, and
+the residue of an abandon bundle's write. Each image among it is moved, not freed: into
+`<store>/.deleting/<fresh id>.dmg`, with a nudge to the gateway for each one (05_gateway.md, "Deleting released
+images"), released images from `build/.deleting` and `sessions/.deleting` included, and a cut in progress moves with its
+entry, held open by the cleanup. User work, the only copy of something (a session workspace whose removal kept it, an
+`rm --abandon` bundle), and anything cowshed does not write refuse, every one named, before one entry is moved or
+removed. The unbinding then removes the empty mount trees (`<owner>/<repo>` and `.build/<owner>/<repo>` under the host
+mount root). It then unlinks the validated binding and syncs its held parent directory. Only this durable unbinding
+authorizes removal of the controller's lifecycle journal, recovery-export proofs, deletion log and slot bindings; the
+checkout-root record goes afterward. An unlink failure or interruption before the sync keeps that authority. A retry
+finding the binding absent still performs the directory durability barrier before releasing controller metadata. What
+the user wrote stays: `policy.json`, `waivers.json` and `quarantine/` keep the store directory. Once the project is
+unbound, the identity's project lease `.retirements/<owner>/<repo>.lease` goes too, and with it an owner directory it
+leaves empty, but only under the lease itself: the unbinding's own shared hold must upgrade to exclusive without
+waiting, and no `<repo>.json` retirement record may stand beside it. Another holder (the gateway, a command still open
+on the project), a record or a binding at its project path keeps it, said on stderr, and the unbinding keeps its shared
+hold. Because every holder rechecks the lease's inode after locking (`forget`, below), removing it cannot split them. A
+lease another holder kept goes later by the same rule: at its startup the gateway takes each
+`.retirements/<owner>/<repo>.lease` exclusive without waiting and removes it when no record stands beside it and no
 binding at its project path, so one a live process holds stays until a later start finds it free. Unadopt checks
 terminal storage before it retires main, by the same inventory, so its refusal leaves main in place: it refuses user
 work and anything cowshed does not write, every one named, and lets cowshed's derived state and the build volumes the
@@ -694,9 +705,13 @@ post-callback validation finish. Activation is one atomic sidecar rewrite from `
 attachment is then retained. The normal path has no staging mount, detach, image rename, canonical reattach, or remount.
 
 On macOS, a complete canonical `PendingFence` image reserves its persisted `portBlock` even after its creator exits.
-Allocation scans include those reservations without making the workspace visible or runnable. A dead creator's PID claim
-may be reclaimed, but that never releases a block still owned by an image. Resuming `fork` reuses the stored grant
-rather than allocating a temporary second block. Duplicate ownership remains an integrity refusal.
+Allocation scans include those reservations without making the workspace visible or runnable. A scan takes no lock and
+reads each project's `Active` workspaces before its canonical images, so an activation, in any project of the store, can
+land between the two: a canonical image the scan finds `Active` that its listing did not hold is a workspace published
+since, whose block is reserved like every published workspace's, never a refusal of the scan or of the allocation it
+serves. A dead creator's PID claim may be reclaimed, but that never releases a block still owned by an image. Resuming
+`fork` reuses the stored grant rather than allocating a temporary second block. Duplicate ownership remains an integrity
+refusal.
 
 Every cowshed process that opens a project shares its intent journal. Each change re-reads and rewrites the journal
 under an exclusive lock on `lifecycle-intents.json.lock`, so no process writes back a copy that predates another
@@ -783,8 +798,11 @@ gains three steps between attach and publication:
    the same reason the `main` remote does — a registration recorded through an alias breaks when it moves, and
    `git worktree repair` would then have two plausible paths and no way to choose. Because the tree is already present
    from the clone, nothing is checked out: cowshed registers with `--no-checkout`, relocates the pointer onto the mount
-   root, and reconciles both directions with `git -C <main-canonical-mount> worktree repair <mount>`, which is the
-   primitive git provides for exactly this two-way pointer fixup. `git worktree add` insists on creating the path it
+   root, and reconciles both directions of the named worktree's pointers (`<mount>/.git` and
+   `<main-canonical-mount>/.git/worktrees/<ws>/gitdir`) directly without following symlinks. Git's own `worktree repair`
+   walks every registered sibling in `main/.git/worktrees/*`, and a confined controller cannot open sibling worktrees
+   (under Linux Landlock, `stat` succeeds on siblings while `open` is refused, causing `git worktree repair` to treat
+   untouched siblings as broken and fail trying to rewrite them). `git worktree add` insists on creating the path it
    registers, so the registration is taken out through a staging directory inside the image and the pointer file is
    moved up to the mount root afterwards; the staging directory's name is the worktree id git derives from it, which is
    why it is the workspace name and not anything mount-derived — a `--slot` mount does not carry the name, and
@@ -1014,14 +1032,29 @@ rebase and are refused together (exit 2).
   dropped, as already held, a deletion of a block an earlier commit of the same branch added, and the replay brought the
   block back.) It runs with `--no-autostash` whatever the repository's config says, because an autostash re-apply that
   conflicts leaves unmerged paths and a parked stash yet exits 0. A dirty tree is refused before anything moves (exit 4,
-  commit or discard first). The new head prints on stdout, and `--json` answers it with the destination it sits on
-  (`RebaseReport.rebased`).
+  commit or discard first). Once the replay finishes (directly or on `--continue`), cowshed prunes any non-root
+  directory whose `Cargo.toml` or `package.json` was deleted between the starting head and the new head, provided it is
+  still a real directory (no symlink in its path), holds neither manifest on disk, has zero tracked files
+  (`git ls-files --cached`), and has zero non-ignored untracked files (`git ls-files --others --exclude-standard`),
+  removing gitignored build residue that would otherwise break workspace globs while preserving any user work, followed
+  by any now-empty non-root parent directories. The new head prints on stdout, and `--json` answers it with the
+  destination it sits on (`RebaseReport.rebased`).
 - A replay that conflicts **stops in progress** and exits 4, naming the commit and its conflicted paths
   (`FenceRefusal::ReplayStopped`). Resolve the paths in the workspace, then `cowshed rebase <ws> --continue`: it refuses
   a path that still carries a conflict marker, stages the resolved ones and replays the rest, stopping again at the next
   conflict. `cowshed rebase <ws> --abort` puts the branch back at the head it started from. Both carry on only a rebase
   this verb started (`<git dir>/cowshed-rebase.json` names it); a rebase in progress that cowshed did not start refuses
   the verb, and cowshed never aborts or deletes it.
+- `cowshed rebase <ws> --finalize` closes a stopped rebase whose replay Git finished in the workspace, for a caller that
+  proves each continuation against its own witness of the stop and runs `git rebase --continue` there itself. It names
+  the exact rebase: `--expected-workspace-incarnation`, `--expected-source-head`, `--expected-onto-head` and
+  `--expected-head`, the head the finished replay left; without all four it is a usage error (exit 2). It removes
+  cowshed's record of that rebase and nothing else: it stages no path and runs no `git rebase`, so it can never carry on
+  a rebase that began after its caller looked. It refuses (exit 4), leaving the record and the repository as they were,
+  unless the record names that source head and destination, no rebase, merge, cherry-pick or revert is in progress, no
+  path is unmerged, HEAD is attached to the branch the rebase started on and stands at `--expected-head`, and that head
+  descends from the destination. With no record there is nothing to close and it refuses: where a branch stands does not
+  say which rebase put it there.
 - `--fresh`: divergence-shedding rebase. Create a new clone from the selected current host revision, replay the branch
   onto it (`git format-patch`/`am`, or cherry-pick range), then **transplant identity** — the new clone inherits the
   workspace's name, canonical mount path, token, and grant-file binding; the old clone is destroyed (11_shell.md
@@ -1109,8 +1142,12 @@ step. An ungated land validates no head, so it rebases on its own (`--ungated`, 
    How the update is materialized depends only on checkout state:
    - If the target branch is checked out in the target's checkout, the fast-forward runs **through that checkout**: its
      branch ref, `HEAD`, index, and working tree all advance to the validated source tree. Cowshed never updates only a
-     hidden or non-checked-out ref while leaving the visible target stale. The target must be clean enough for the
-     update or `land` refuses with exit 4 and a `next:` hint to commit or stash.
+     hidden or non-checked-out ref while leaving the visible target stale. Immediately after the fast-forward succeeds
+     (while the ref fence is still held, and likewise after a declared land's remote fast-forward of main), cowshed
+     prunes orphaned gitignored-only directories whose `Cargo.toml` or `package.json` was deleted across the
+     fast-forward under the same safety proof as `rebase` (real directory chain, no manifest on disk, zero tracked
+     files, zero non-ignored untracked files), plus any now-empty non-root parent directories. The target must be clean
+     enough for the update or `land` refuses with exit 4 and a `next:` hint to commit or stash.
    - If the target branch is not checked out, land atomically compares-and-swaps `refs/heads/<target>` from the expected
      target head to the validated source head, leaving the checkout's checked-out branch, `HEAD`, index and working tree
      untouched. A failed compare-and-swap is a `Conflict` and changes nothing.
@@ -1171,12 +1208,15 @@ step. An ungated land validates no head, so it rebases on its own (`--ungated`, 
    only a `push` ref keeps is work the tip lacks, so it is no fold. Nor is a peer whose work the target's previous head
    already held by the same measure: that land carried none of it. A batch rebased onto an integration workspace holds
    that workspace's commits before any unit lands into it, and landing a unit there touches the same paths, yet never
-   retires the integration workspace. The others are neither touched nor named. A folded peer is measured again under
-   its own land lease. The age floor is bypassed only for an idle peer: any live supervisor, running or queued job, or
-   attached shell keeps it, without quiescing, draining or stopping its owner. The supervisor socket's exclusive lease
-   fences new admission through retirement. A process cowshed does not run that holds its mount refuses as for `rm`
-   ("Holders cowshed does not run"). A dirty peer is kept too. The named source workspace still retires by the ordinary
-   land path, however young.
+   retires the integration workspace. For a land into a lane, nor is a peer whose head main's head already holds by the
+   same measure: main's own earlier land carried that work, and a lane land that replays it onto an older batch base
+   does not. A shed re-pointed onto main (`cowshed rebase --onto`) keeps its recorded fork base, so main's commits since
+   then read as its own, and such a shed, the install's build shed among them, is no fold of a lane land. The others are
+   neither touched nor named. A folded peer is measured again under its own land lease. The age floor is bypassed only
+   for an idle peer: any live supervisor, running or queued job, or attached shell keeps it, without quiescing, draining
+   or stopping its owner. The supervisor socket's exclusive lease fences new admission through retirement. A process
+   cowshed does not run that holds its mount refuses as for `rm` ("Holders cowshed does not run"). A dirty peer is kept
+   too. The named source workspace still retires by the ordinary land path, however young.
 
    Each folded peer is reported in `LandedReport.folded` with its head and outcome, `retired`, or `kept` with why
    (`dirty` with its file count, or `refused` with the refusal's code and message), and said on stderr. A kept peer
@@ -1264,13 +1304,17 @@ unchanged.
 
 1. **Refuse early.** The land runs `land --preflight`'s fences first, so a land that would refuse after its gate (a
    dirty tree, a retired binding) refuses before it asks for a turn.
-2. **The land turn.** It takes its repository's turn, the queue `[land] turn` (05_gateway.md "Land turns"), in this
-   process, and holds it through step 5 and its retire: its wait reports, ticket and the gateway's log lines are
-   `land-turn`'s, with `<ws>` as the ticket's workspace. The gate (step 4) binds itself to the turn as `land-turn`'s
-   command does, from its start, so the gateway keeps the turn until the gate has ended too, however this process ends:
-   a land killed alone leaves its gate holding the turn, never a second land beside it. That gate does not run on for
-   nobody: its foreground `cowshed exec`s end with the land (05_gateway.md "A job lives with its requester"), so the
-   gate ends by itself and the turn passes on.
+2. **The land turn.** It takes its repository's turn, the queue `[land] turn` (05_gateway.md "Land turns"), as a
+   resumable turn (`resumable: true`) in this process, and holds it through step 5 and its retire: its wait reports,
+   ticket and the gateway's log lines are `land-turn`'s, with `<ws>` as the ticket's workspace. The gate (step 4) binds
+   itself to the turn as `land-turn`'s command does, from its start, so the gateway keeps the turn until the gate has
+   ended too, however this process ends: a land killed alone leaves its gate holding the turn, never a second land
+   beside it. That gate does not run on for nobody: its foreground `cowshed exec`s end with the land (05_gateway.md "A
+   job lives with its requester"), so the gate ends by itself and the turn passes on. When an install asks the gateway
+   to fence turns for a restart (05_gateway.md "The read fences the turns"), the land acknowledges `{"step":"fenced"}`
+   within one heartbeat (`HEARTBEAT`, 5 s) while its running rebase or gate continues untouched; once the replacing
+   gateway serves, it reconnects within `HANDSHAKE` (10 s) and resumes with its token (`land-turn-resume`). Any new
+   `bind` or `end` waits until the turn has resumed (or unfenced, if the install lifted its fence without restarting).
 3. **Rebase.** It first brings main to the head of `[land] push`'s branch: a writer that pushes main without landing it
    (a release workflow's version commits, dispatched under the land turn: 05_gateway.md "A publish holds the land turn")
    can leave the remote ahead, and a land onto the main it left behind would gate, land and run its after commands on a
@@ -1282,25 +1326,33 @@ unchanged.
    commit. It rebases `<ws>` onto main's head as `cowshed rebase <ws> --expected-onto-head <head>` does, and again onto
    the newer head when main moved before the rebase began (`OntoMoved`). A conflict stops the land with the rebase's own
    refusal and the workspace as it was: the land aborts the replay the rebase stopped (`--abort`), and the conflict is
-   resolved through `cowshed rebase <ws>` and `--continue` before landing again. A turn lost while the rebase runs stops
-   the land once the rebase has ended, and one found lost before the fast-forward (step 5) stops it before main moves.
+   resolved through `cowshed rebase <ws>` and `--continue` before landing again. A fenced gateway restart is not a lost
+   turn; a genuine turn loss (an unfenced close, silence while fenced, or a failed or refused resume: 05_gateway.md
+   "Land turns") while the rebase runs stops the land once the rebase has ended, and one found lost before the
+   fast-forward (step 5) stops it before main moves.
 4. **The declared gate.** It runs `[land] gate`, `{workspace}` replaced by `<ws>`, on the host in main's pure
-   environment (below), its stdout and stderr on the land's stderr. A nonzero exit stops the land (exit 4, naming the
-   gate and how it ended) and keeps the workspace. The gate checks the tree; it moves neither main nor the workspace,
-   and a workspace head that moved during the gate is step 5's `SourceMoved`.
+   environment (below), its stdout and stderr on the land's stderr. A fenced gateway restart leaves the bound gate
+   running untouched while the land resumes its turn on the replacing gateway. A nonzero exit stops the land (exit 4,
+   naming the gate and how it ended) and keeps the workspace. The gate checks the tree; it moves neither main nor the
+   workspace, and a workspace head that moved during the gate is step 5's `SourceMoved`.
 5. **Fast-forward under the ref turn.** It lands exactly the gated head onto exactly the head it rebased onto (the
    primitive above with `--expected-source-head` and `--expected-target-head` pinned), and its ref fence is the
    repository's **ref turn**, the queue `<turn>.ref` a doc commit holds ("`cowshed doc-commit`" below), taken only from
-   the head re-read through the fast-forward. The primitive's retire is the route's: the workspace is retired as
-   `cowshed land` retires the unit it landed, however young, with whatever that retire takes with it (`--no-retire`
-   keeps it, and the land collects build volumes instead). A main that moved since the rebase (`TargetMoved`: a doc
-   commit landed while the gate ran) sends the land back to step 3: it rebases onto the new head and runs the gate
-   again, whose Nx cache replays every task the commits main gained do not reach; stderr counts the re-gates. A refusal
-   no fence made, with main holding the gated head and that head not the one it rebased onto, came after the
-   fast-forward, from the retire: main has moved, so the land goes on to step 6 and answers that refusal last. Any other
-   refusal stops the land. Lock order is always the land turn, then the ref turn; nothing holds a ref turn and then asks
-   for a land turn, so the two never deadlock; and an install that waits for the land turn never parks the ref turn
-   asked inside it (05_gateway.md "The read fences the turns").
+   the head re-read through the fast-forward. If the land's turn resumed across a gateway build change during the gate
+   (05_gateway.md "A land step waits for an install in progress"), the land does not re-run the gate: it runs the
+   installed cowshed's step 5 as a **bound child of its held turn** (`bind_at_exec`), passing the land's recorded proof
+   (the gated head and its verdict) explicitly; that child never re-derives the proof. If the installed build refuses
+   that proof's format, it refuses by name and the land fails closed through the lost-turn path — never silently
+   re-gating. The primitive's retire is the route's: the workspace is retired as `cowshed land` retires the unit it
+   landed, however young, with whatever that retire takes with it (`--no-retire` keeps it, and the land collects build
+   volumes instead). A main that moved since the rebase (`TargetMoved`: a doc commit landed while the gate ran) sends
+   the land back to step 3: it rebases onto the new head and runs the gate again, whose Nx cache replays every task the
+   commits main gained do not reach; stderr counts the re-gates. A refusal no fence made, with main holding the gated
+   head and that head not the one it rebased onto, came after the fast-forward, from the retire: main has moved, so the
+   land goes on to step 6 and answers that refusal last. Any other refusal stops the land. Lock order is always the land
+   turn, then the ref turn; nothing holds a ref turn and then asks for a land turn, so the two never deadlock; and an
+   install that waits for the land turn never parks the ref turn asked inside an unfenced held turn (05_gateway.md "The
+   read fences the turns").
 6. **After the turn.** The turn ends once the fast-forward's retire has. Then, outside it: the landed head is recorded
    in `lands.log` in the turn's records directory (`{atUnixMs, event, head, before?, detail?}`, `event` one of `landed`,
    `unpushed`, `pushed`, `push-failed`, `after-exited`, `installed`; appended, never rewritten), and the land submits
@@ -1313,23 +1365,25 @@ unchanged.
    local consumer needs the remote. Its membership, CPU and end are a job's like any other (its cgroup on Linux, its
    process tree on Darwin). The push is keyed on main having moved (a land of a workspace main already held pushes
    nothing), never on the retire: a land whose retire was refused records `landed` and submits the job before it reports
-   that refusal, so no landed main is left unpushed. A job that is not admitted is recorded as `push-failed`
-   (`after-exited` when nothing was to be pushed) with why and the command that runs it by hand as the installed cowshed
-   (its own `__land-after` argv), and said: a daemon an install restarted onto another build after the land's turn ended
-   refuses it as that build. Each outcome is one more `lands.log` line, and each command's output is kept in
-   `lands/<head>.*.log` beside it, as it comes. An after command that installs cowshed is followed by an `installed`
-   line: the job reads the stable name it runs as before and after each command, and one after which that name runs
-   another stored copy records `detail` `sha256 <digest> commit <commit>; …`, the copy's SHA-256 and the commit its
-   build record names (`unrecorded` for a build that records none). The push (`git push --progress`) and each after
-   command have a silence bound of 180 s, not a total, over their output and the CPU of what they run. That "output and
-   CPU" bound is these commands' own: it is not bounded-exec's idle bound, which counts finished tests and the progress
-   records running tests report, and which CPU never restarts (08_testing.md, "Integration tests (real substrate)"), and
-   not the bound a land step watchdog puts on a step of the land it watches, which belongs to the repository that runs
-   that land. On Linux each runs in a cgroup leaf of its own inside the job's cgroup, retired once it ends, and on
-   Darwin in a process group of its own. One that shows neither for 180 s is sent `SIGTERM` and its outcome is `SILENT`
-   (05_gateway.md "Deadlines"). The land never waits for the job: a remote is never needed to land, and a slow push or
-   install holds up neither this land nor the next. `--no-push` records `unpushed` and pushes nothing; the after
-   commands still run. The report is the primitive's `landed` report.
+   that refusal, so no landed main is left unpushed. When submission is refused as another build after an install
+   replaced the stable name since the land began (05_gateway.md "A land step waits for an install in progress"), the
+   land submits the written request through the installed cowshed without re-running the land, and never repeats the
+   hand-off. A job still not admitted — on any other refusal, an unreplaced stable name, or a failed hand-off — is
+   recorded as `push-failed` (`after-exited` when nothing was to be pushed) with why and the command that runs it by
+   hand as the installed cowshed (its own `__land-after` argv), and said. Each outcome is one more `lands.log` line, and
+   each command's output is kept in `lands/<head>.*.log` beside it, as it comes. An after command that installs cowshed
+   is followed by an `installed` line: the job reads the stable name it runs as before and after each command, and one
+   after which that name runs another stored copy records `detail` `sha256 <digest> commit <commit>; …`, the copy's
+   SHA-256 and the commit its build record names (`unrecorded` for a build that records none). The push
+   (`git push --progress`) and each after command have a silence bound of 180 s, not a total, over their output and the
+   CPU of what they run. That "output and CPU" bound is these commands' own: it is not bounded-exec's idle bound, which
+   counts finished tests and the progress records running tests report, and which CPU never restarts (08_testing.md,
+   "Integration tests (real substrate)"), and not the bound a land step watchdog puts on a step of the land it watches,
+   which belongs to the repository that runs that land. On Linux each runs in a cgroup leaf of its own inside the job's
+   cgroup, retired once it ends, and on Darwin in a process group of its own. One that shows neither for 180 s is sent
+   `SIGTERM` and its outcome is `SILENT` (05_gateway.md "Deadlines"). The land never waits for the job: a remote is
+   never needed to land, and a slow push or install holds up neither this land nor the next. `--no-push` records
+   `unpushed` and pushes nothing; the after commands still run. The report is the primitive's `landed` report.
 
 **The declared commands' environment.** Every command a declared land or a doc commit runs (gate, edit, check, commit,
 push, after) runs with nothing of the caller's shell. The environment is cleared; `HOME`, `USER`, `LOGNAME`, `TERM`,
@@ -1394,16 +1448,18 @@ it has ended:
 
 Whatever stops the hold short of the commit puts every path the edit or the check wrote back: a path `HEAD` has is
 restored in the index and the tree, a path it created goes, a held path gets its copied bytes back, and the refusal
-exits 4; bad usage is exit 2. A `HEAD` that moved means the commit landed before the stop, and nothing is put back. The
-index stages a held path is put back with are its own from before the edit, taken in one index read and grouped in
-memory by path; putting back reads `HEAD`'s tree once when a path needs it and runs one git batch per restoration kind
-with its paths on NUL stdin, a held path's copied bytes going back only after its index stages. One batch answers one
-exit, which cannot say which of its paths git applied: a failed batch therefore names its whole attempted partition and
-skips only that partition's dependent step, while every other partition still runs; a `HEAD` tree that cannot be read
-names the paths it would have classified, and the held paths are still put back. A doc commit that lands while a land's
-gate runs is a commit main gained, which that land's step 5 rebases onto and re-gates: a document some gate task hashes
-is gated by the next land, visibly, never here. The report is `{commit, paths}`, bare `commit` on stdout without
-`--json`.
+exits 4; bad usage is exit 2. A `HEAD` that moved means the commit landed before the stop, and nothing is put back. When
+the stop is a lost turn, putting back runs unbound once the signalled command has ended because no turn exists to bind
+it to, and compares each path's content and index entry against what this doc commit wrote before restoring it because
+the next holder may already be writing main, leaving any path that changed alone and naming it in the refusal. The index
+stages a held path is put back with are its own from before the edit, taken in one index read and grouped in memory by
+path; putting back reads `HEAD`'s tree once when a path needs it and runs one git batch per restoration kind with its
+paths on NUL stdin, a held path's copied bytes going back only after its index stages. One batch answers one exit, which
+cannot say which of its paths git applied: a failed batch therefore names its whole attempted partition and skips only
+that partition's dependent step, while every other partition still runs; a `HEAD` tree that cannot be read names the
+paths it would have classified, and the held paths are still put back. A doc commit that lands while a land's gate runs
+is a commit main gained, which that land's step 5 rebases onto and re-gates: a document some gate task hashes is gated
+by the next land, visibly, never here. The report is `{commit, paths}`, bare `commit` on stdout without `--json`.
 
 ### Lanes: `fork` and `--into`
 
@@ -1620,16 +1676,19 @@ unreadable target — is reported on stderr and superseded: the `rm` journals it
 any standalone `rm`) before its first mutation and reruns every fence under them, so a journaled request's refusal never
 stands between the caller and an explicit removal, and `--abandon` authorizes destroying what main lacks.
 
-The journal write that records a retirement's completion removes its record, since nothing is left to finish, and the
-next journal write drops a finished retirement an earlier build kept. A removal re-issued after a session's retirement
-finished (a client a deadline cut off, a land whose retire a replay finished, an `rm` run again after either) finds the
-name absent and unjournaled, and answers from the evidence the retirement left: the newest `retire-workspace` line
-naming it in the project's `deletion-log.jsonl`, written before that completion. It answers success, whichever options
-either carried, and says on stderr when and by which process the session was retired and, for an abandonment whose
-bundle `sessions/.trash` still holds, that bundle. What the first answer measured beyond that line (the target branch
-and head, the unlanded commit count and paths, the uncommitted-work commit) is not answered again. A name no line names,
-a retirement whose line failed to append included (the log's append is best-effort), answers as any absent name does.
-The answer lives as long as its evidence: `gc --abandoned` deletes a bundle and with it the re-issue's naming of it.
+Before that journal write the installed mbx cleans the retired mount
+([03_caches.md, "A retired workspace's mbx state goes with its retirement"](03_caches.md)); a clean that fails leaves
+the retirement journaled and its name unusable. The journal write that records a retirement's completion removes its
+record, since nothing is left to finish, and the next journal write drops a finished retirement an earlier build kept. A
+removal re-issued after a session's retirement finished (a client a deadline cut off, a land whose retire a replay
+finished, an `rm` run again after either) finds the name absent and unjournaled, and answers from the evidence the
+retirement left: the newest `retire-workspace` line naming it in the project's `deletion-log.jsonl`, written before that
+completion. It answers success, whichever options either carried, and says on stderr when and by which process the
+session was retired and, for an abandonment whose bundle `sessions/.trash` still holds, that bundle. What the first
+answer measured beyond that line (the target branch and head, the unlanded commit count and paths, the uncommitted-work
+commit) is not answered again. A name no line names, a retirement whose line failed to append included (the log's append
+is best-effort), answers as any absent name does. The answer lives as long as its evidence: `gc --abandoned` deletes a
+bundle and with it the re-issue's naming of it.
 
 A named `rm` can retire an unfinished fork without activating it. Its supervisor, if one runs, is stopped first, before
 the clone's image lock is taken, as an active workspace's `rm` stops one: the stop waits for the clone's jobs, and
@@ -1655,17 +1714,17 @@ no clone with only its slot binding to release. A retirement refused there, say 
 journaled with that refusal. Kept journaled with no refusal of its own, such a fork held its clone, and every build
 volume it registered, deferred behind it on every pass.
 
-`cowshed unadopt [--abandon] [--force]` (`Coordinator::remove_project`) is the adoption rollback described in "Checkout
-layouts"; `rm` has no rollback mode, and plain `cowshed rm main` requires `--force` and a clean `git status` (exit 4
-otherwise). It removes the whole project in one call: every session workspace, including clones a create never
-published, under the given `--force`/`--abandon`; each removal has already committed its release when collection begins;
-collects the project's own storage, never what other projects share (01_storage.md, "Shared temporary scratch"); with
-`--abandon` deletes the abandon bundles in `sessions/.trash`, the only copy of the commits they hold, which `--abandon`
-authorizes losing (01_storage.md); and retires main, whose final unbinding moves the project's released images into the
-store's `.deleting` and nudges the gateway ("Checkout layouts"). Each step is idempotent, so a refusal leaves the rest
-to the same command. A collection that still finds the store changed under it (another process) is refused as retryable
-— `Conflict` with `Retry::GcPlanStale` — and the same command finishes the removal; callers never sleep and retry `gc`
-themselves.
+`cowshed unadopt [--abandon] [--force] [--repo-id <owner/repo>]` (`Coordinator::remove_project`) is the adoption
+rollback described in "Checkout layouts"; `rm` has no rollback mode, and plain `cowshed rm main` requires `--force` and
+a clean `git status` (exit 4 otherwise). It removes the whole project in one call: every session workspace, including
+clones a create never published, under the given `--force`/`--abandon`; each removal has already committed its release
+when collection begins; collects the project's own storage, never what other projects share (01_storage.md, "Shared
+temporary scratch"); with `--abandon` deletes the abandon bundles in `sessions/.trash`, the only copy of the commits
+they hold, which `--abandon` authorizes losing (01_storage.md); and retires main, whose final unbinding moves the
+project's released images into the store's `.deleting` and nudges the gateway ("Checkout layouts"). Each step is
+idempotent, so a refusal leaves the rest to the same command. A collection that still finds the store changed under it
+(another process) is refused as retryable — `Conflict` with `Retry::GcPlanStale` — and the same command finishes the
+removal; callers never sleep and retry `gc` themselves.
 
 ## `cowshed attach` / `cowshed detach`
 
@@ -1684,8 +1743,8 @@ canonical path with canonical flags, mounts the linked build volume again and, o
 socket/netns and starts exactly one connector before admitting execs. On macOS a session attaches on use: the gateway's
 startup pass mounts mains only (05_gateway.md, "Startup contract"), and every verb that reaches a detached session
 attaches it; Linux uses its platform service/controller lifecycle. An explicit `attach` of a detached workspace, like a
-fork, never waits for gate-class work (05_gateway.md, "Host scheduling"); an attach of a mounted workspace attaches
-nothing.
+fork, never waits for gate-class work (05_gateway.md, "Host scheduling");
+<a id="smoo/cowshed!n/attach-of-a-mounted-workspace"></a>an attach of a mounted workspace attaches nothing.
 
 <a id="smoo/cowshed!n/unmounted-attachment-survivor"></a>**An unmounted attachment is a survivor, not a second attach's
 obstacle.** A release that stopped after it unmounted the workspace's volume and before the image driver detached leaves
@@ -1716,14 +1775,14 @@ commits of the ceiling and how many more images fit: a warning while fewer than 
 error.
 
 An operation's demand is read from its request alone (`cowshed_core::media_room::attach_demand`). One that works in a
-workspace (attach, exec, a shell, a push, a land or rebase, a grant, a defragment, a rekey, an Nx state clear, a worker
-handle, the build-state refresh `cowshed setup` runs) attaches it and its build volume, two images, when it is detached,
-and its build volume alone when only that is or when its checkout links none yet, since the build-state refresh may mint
-its first (16_build_volumes.md, "One link per checkout"): a mounted workspace's linked build volume is read from its
-build link, and both mounts from the kernel mount table, so an operation in a mounted workspace with its build volume
-never reads the IOKit count. A fork or rename attaches its destination the same way: new, and so detached, unless a
-resumed one is already mounted. Adoption attaches main and its first build volume; a resize one build image or seed
-beside the workspace's own; moving the checkout or changing the repository identity main. Reads, job and session
+workspace (attach, exec, a shell, a push, a land or rebase, a grant, a defragment, a reseed, a rekey, an Nx state clear,
+a worker handle, the build-state refresh `cowshed setup` runs) attaches it and its build volume, two images, when it is
+detached, and its build volume alone when only that is or when its checkout links none yet, since the build-state
+refresh may mint its first (16_build_volumes.md, "One link per checkout"): a mounted workspace's linked build volume is
+read from its build link, and both mounts from the kernel mount table, so an operation in a mounted workspace with its
+build volume never reads the IOKit count. A fork or rename attaches its destination the same way: new, and so detached,
+unless a resumed one is already mounted. Adoption attaches main and its first build volume; a resize one build image or
+seed beside the workspace's own; moving the checkout or changing the repository identity main. Reads, job and session
 traffic, `rm`, `detach`, `gc`, `doctor`, `land --preflight` and project-wide grants attach nothing. The workspaces an
 operation names (a fork's or rename's destination and source, a land's or rebase's `into`, main when it names none) are
 its own and never detached for it. A host whose count leaves room is read once, and nothing else happens; an `exec` of a
@@ -1789,12 +1848,13 @@ process has now: a record that names no process, or whose pid another process ha
 positive evidence the holder wrote under its own lock, not a guess from the process tree. Such a process can sit in one
 kernel call for minutes holding one of its descriptors' vnodes (a fork's first mount of its clone, "`cowshed fork`" step
 3), and it is no foreign holder: the operation's own leases and image locks already refuse the operations a census
-guards. The census's own process is always asked, whatever its leases say. A verb that retires, detaches or moves a
-workspace first moves its own working directory off that workspace's mount, to main's checkout, so the directory it was
-invoked from never refuses its own retirement; anything else of its own there, an open file, still holds the mount and
-is named like any other holder, and so is the working directory of the shell that invoked it, a process cowshed does not
-run. Every census on macOS starts from this one list of pids, the volume census included, which walks the processes
-itself rather than through libproc's `proc_listpidspath`. A census serves one store, the one its caller's roots name
+guards. The census's own process is always asked, whatever its leases say.
+<a id="smoo/cowshed!n/a-verb-leaves-the-mount"></a>A verb that retires, detaches or moves a workspace first moves its
+own working directory off that workspace's mount, to main's checkout, so the directory it was invoked from never refuses
+its own retirement; anything else of its own there, an open file, still holds the mount and is named like any other
+holder, and so is the working directory of the shell that invoked it, a process cowshed does not run. Every census on
+macOS starts from this one list of pids, the volume census included, which walks the processes itself rather than
+through libproc's `proc_listpidspath`. A census serves one store, the one its caller's roots name
 (`census::CensusScope`, from `CanonicalRoots::census` or the storage host's), and reads that store's leases
 (`<store>/<owner>/<repo>/sessions`) and no other store's. Which pids it asks follows the store's namespace. The host
 store's census asks every process the kernel lists: what it exists to find is a process cowshed does not run. A test
@@ -2006,7 +2066,7 @@ it, stay. A holder that finds the path naming another inode once granted refuses
 Every workspace image carries its environment in the in-image private namespace as a plain `source`-able file:
 `.cowshed/env` exports, on macOS, `COWSHED_PORT_BASE` and `COWSHED_PORT_BLOCK_SIZE` from detached metadata's exact
 `portBlock`; Linux has no port block and omits both lines. In an Nx checkout it also exports the project cache route's
-endpoint and read-only flag, `NX_SELF_HOSTED_REMOTE_CACHE_SERVER` and `NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY=true`
+endpoint and store bound, `NX_SELF_HOSTED_REMOTE_CACHE_SERVER` and `NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB=1`
 (03_caches.md); the route takes no credential. On a host with a provisioned build-cache volume it exports that volume's
 root as `COWSHED_BUILD_CACHE` (01a_apfs.md, "Dedicated build-cache volume"), the one spelling every consumer reads; a
 host without one omits the line. It never exports the bare token: a file every shell of the workspace sources hands its

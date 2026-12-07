@@ -2,12 +2,12 @@ import { describe, expect, it } from 'bun:test';
 import type { ReleasePackageInfo } from '../core.js';
 import {
   classifyNpmPublishFailure,
-  NpmPublishCommandError,
-  type NpmPublishDiagnosticShell,
   npmProvenanceRunnerRefusalMarkdown,
   npmProvenanceRunnerRefusalMessage,
   npmPublishAuthFailureMarkdown,
   npmPublishAuthFailureMessage,
+  NpmPublishCommandError,
+  type NpmPublishDiagnosticShell,
   publishWithAuthDiagnostics,
   selfHostedGithubProvenanceRefusal,
 } from '../npm-auth.js';

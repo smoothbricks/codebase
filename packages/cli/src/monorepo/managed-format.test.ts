@@ -1,31 +1,38 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are asserted literally. */
+/* eslint-disable no-template-curly-in-string -- GitHub Actions expressions are asserted literally. */
 import { describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { managedAssetsRoot } from '@smoothbricks/nx-plugin/managed-assets';
-import { BIOME_OWNED_EXTENSIONS, formatManagedContent } from '@smoothbricks/nx-plugin/managed-files/managed-format';
-import typia from 'typia';
+import { formatManagedContent } from '@smoothbricks/nx-plugin/managed-files/managed-format';
 import { applyManagedFilesForContext, type ManagedFileContext } from './managed-files.js';
 
-const PRETTIER_CLI = join(dirname(fileURLToPath(import.meta.resolve('prettier'))), 'bin', 'prettier.cjs');
 const GIT_FORMAT_STAGED_CONFIG = join(managedAssetsRoot, 'raw', 'git-format-staged.yml');
 
 /**
- * A consumer whose Prettier config disagrees with the generator's raw
- * rendering — a common shape: single quotes everywhere, double quotes in
- * workflow YAML. Nothing about that is unusual, and it is not this tool's
+ * A consumer whose tidy config disagrees with the generator's raw rendering —
+ * single quotes everywhere, double quotes in workflow YAML (via a directory
+ * `tidy.json` under `.github/workflows`, the tidy equivalent of Prettier's
+ * path override). Nothing about that is unusual, and it is not this tool's
  * business to argue with it.
  */
-const CONSUMER_PRETTIERRC = `${JSON.stringify(
+const CONSUMER_TIDY_CONFIG = `${JSON.stringify(
   {
-    proseWrap: 'always',
-    printWidth: 120,
-    tabWidth: 2,
-    singleQuote: true,
-    overrides: [{ files: '.github/workflows/*.yml', options: { singleQuote: false } }],
+    width: 120,
+    indent: 2,
+    quote: 'single',
+    markdown: { wrap: 'always' },
+  },
+  null,
+  2,
+)}\n`;
+
+const WORKFLOW_TIDY_CONFIG = `${JSON.stringify(
+  {
+    width: 120,
+    indent: 2,
+    quote: 'double',
   },
   null,
   2,
@@ -54,17 +61,23 @@ const context = (overrides: Partial<ManagedFileContext> = {}): ManagedFileContex
 
 async function makeConsumerRepo(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'smoo-managed-format-'));
-  await writeFile(join(root, '.prettierrc'), CONSUMER_PRETTIERRC);
+  await writeFile(join(root, 'tidy.json'), CONSUMER_TIDY_CONFIG);
+  await mkdir(join(root, '.github/workflows'), { recursive: true });
+  await writeFile(join(root, '.github/workflows/tidy.json'), WORKFLOW_TIDY_CONFIG);
   return root;
 }
 
+function tidyBinary(): string {
+  return process.env.SMOO_TIDY || 'tidy';
+}
+
 /**
- * The exact command `.git-format-staged.yml` runs on commit, as a subprocess,
+ * The exact formatter `.git-format-staged.yml` runs on commit, as a subprocess,
  * so the oracle is the real formatter rather than a second call into the code
- * under test. `--list-different` names every file the hook would rewrite.
+ * under test. `tidy check` prints every file the hook would rewrite.
  */
 async function filesTheCommitHookWouldRewrite(root: string, targets: readonly string[]): Promise<string[]> {
-  const child = Bun.spawn([process.execPath, PRETTIER_CLI, '--ignore-unknown', '--list-different', ...targets], {
+  const child = Bun.spawn([tidyBinary(), 'check', '--skip-unknown', ...targets], {
     cwd: root,
     stdout: 'pipe',
     stderr: 'pipe',
@@ -74,9 +87,9 @@ async function filesTheCommitHookWouldRewrite(root: string, targets: readonly st
     new Response(child.stderr).text(),
     child.exited,
   ]);
-  // 0 = all formatted, 1 = some differ. Anything else means Prettier itself failed.
+  // 0 = all formatted, 1 = some differ. Anything else means tidy itself failed.
   if (exitCode !== 0 && exitCode !== 1) {
-    throw new Error(`prettier --list-different failed (${exitCode}): ${stderr}`);
+    throw new Error(`tidy check failed (${exitCode}): ${stderr}`);
   }
   return stdout.split('\n').filter((line) => line.length > 0);
 }
@@ -159,7 +172,7 @@ describe('managed files in a consumer whose formatter disagrees with the generat
       const second = await Promise.all(YAML_TARGETS.map((target) => readFile(join(root, target), 'utf8')));
       expect(second).toEqual(first);
 
-      const child = Bun.spawn([process.execPath, PRETTIER_CLI, '--ignore-unknown', '--write', ...YAML_TARGETS], {
+      const child = Bun.spawn([tidyBinary(), 'up', '--skip-unknown', ...YAML_TARGETS], {
         cwd: root,
         stdout: 'ignore',
         stderr: 'pipe',
@@ -174,18 +187,6 @@ describe('managed files in a consumer whose formatter disagrees with the generat
 });
 
 describe('which formatter owns a managed target', () => {
-  it('leaves the extensions the commit hook routes to Biome untouched', async () => {
-    const config = Bun.YAML.parse(await readFile(GIT_FORMAT_STAGED_CONFIG, 'utf8'));
-    const formatters = typia.assert<{ formatters: Record<string, { command: string; patterns: string[] }> }>(
-      config,
-    ).formatters;
-    const patterns = Object.values(formatters)
-      .filter((formatter) => formatter.command.startsWith('biome '))
-      .flatMap((formatter) => formatter.patterns);
-
-    expect([...BIOME_OWNED_EXTENSIONS].sort()).toEqual(patterns.map((pattern) => pattern.replace('*', '')).sort());
-  });
-
   it('rejects unparsable staged TypeScript without changing the index or source', async () => {
     const root = await makeConsumerRepo();
     try {
@@ -219,7 +220,7 @@ describe('which formatter owns a managed target', () => {
       });
       expect(hook.status, hook.stdout + hook.stderr).not.toBe(0);
       expect(hook.stderr).toContain('broken.ts');
-      expect(hook.stderr).toContain('parse');
+      expect(hook.stderr).toContain('Expected');
       expect(await readFile(join(root, 'broken.ts'), 'utf8')).toBe(invalid);
       expect(await readFile(join(root, '.git/index'))).toEqual(index);
     } finally {
@@ -263,27 +264,28 @@ describe('which formatter owns a managed target', () => {
     }
   });
 
-  it('passes content through for targets no Prettier parser claims', async () => {
+  it('passes content through for targets tidy does not claim', async () => {
     const root = await makeConsumerRepo();
     try {
       // Alejandra owns .nix and no stdin formatter claims .sh;
       // rewriting either here would invent drift rather than remove it.
       const nix = '{...}: {\n    programs.foo.enable   = true;\n}\n';
       const shell = "#!/usr/bin/env bash\nset -euo pipefail\necho    'spaced'\n";
-      const typescript = "export const  value =   'kept';\n";
 
       expect(await formatManagedContent(root, 'tooling/direnv/devenv.smoo.nix', nix)).toBe(nix);
       expect(await formatManagedContent(root, 'tooling/git-hooks/pre-commit.sh', shell)).toBe(shell);
-      expect(await formatManagedContent(root, 'tooling/direnv/setup-environment.ts', typescript)).toBe(typescript);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
 
-  it('obeys a repository that tells Prettier to keep its hands off a path', async () => {
+  it('obeys a repository that excludes a path in .git-format-staged.yml', async () => {
     const root = await makeConsumerRepo();
     try {
-      await writeFile(join(root, '.prettierignore'), '.github/workflows/publish.yml\n');
+      await writeFile(
+        join(root, '.git-format-staged.yml'),
+        "formatters:\n  tidy:\n    command: \"tidy up --skip-unknown '--stdin={}'\"\n    patterns:\n      - '*.yml'\n      - '!.github/workflows/publish.yml'\n",
+      );
       const raw = "on:\n  workflow_dispatch:\n    inputs:\n      bump:\n        default: ''\n";
 
       expect(await formatManagedContent(root, '.github/workflows/publish.yml', raw)).toBe(raw);

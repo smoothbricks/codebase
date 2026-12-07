@@ -75,7 +75,7 @@ identity with `cowshed mv main --repo-id`.
 
 ## Lifecycle
 
-### `cowshed setup [--uninstall] [--force] [--downgrade]`
+### `cowshed setup [--uninstall] [--force] [--downgrade] [--zfs-parent <pool|dataset>]`
 
 Idempotent host repair, runnable from any directory and needing no repository: its subject is the machine. It creates an
 absent store volume, remounts a detached or mis-mounted one at its canonical path, FileVault-encrypts an unencrypted
@@ -133,9 +133,9 @@ commit — never blocks an install; an installed record that cannot be read is a
 installs the invoking build without judging it; it is refused with `--uninstall` and `--force`, which install nothing.
 
 The commands that change a workspace or run work in one — `adopt`, `fork`, `mv`, `path`, `exec`, `grant`, `rm`,
-`forget`, `attach`, `detach`, `resize`, `defrag`, `cache clear`, `rekey`, `gc`, `push`, `rebase`, `land` — first ask the
-daemon whether it runs their build, before they open the project or change anything. A daemon of another build refuses
-them up front (exit 4), naming both builds, with the remedy this verb provides:
+`forget`, `attach`, `detach`, `resize`, `defrag`, `reseed`, `cache clear`, `rekey`, `gc`, `push`, `rebase`, `land` —
+first ask the daemon whether it runs their build, before they open the project or change anything. A daemon of another
+build refuses them up front (exit 4), naming both builds, with the remedy this verb provides:
 
 ```
 $ cowshed rm raven
@@ -319,17 +319,15 @@ cowshed: caches volume: left /private/cowshed/caches/ttsc (42.0 MB) in place: no
 cowshed: caches volume: cowshed setup --retire-caches-volume cannot run until each directory above is placed
 ```
 
-A repository-placed HOME cache is declared in main's `.cowshed.toml` (`[caches] home`). A toolchain cache whose actual
-writer uses a declared checkout build-state path instead moves through that existing build-volume link, not into a new
-shared HOME cache. For legacy `ttsc/`, explicitly select the owning main's declared `.cache/ttsc` and preserve a
-divergent legacy tree whole at `.cache/ttsc/cowshed-retired/ttsc` while its writers are quiet. This stays within the
-existing declared build state without merging mutable lock or usage bookkeeping; several mains declaring that path do
-not authorize an arbitrary global match. Setup also recognizes the historically nested `nix/.bun/install/cache`,
-`nix/bun` and `nix/nix` trees: Bun's caches go to their own HOME defaults, and the mutable Nix tree is preserved intact
-under `~/.cache/nix/cowshed-retired/nix-nix`, never overwritten or host-wins-dropped. These retained bytes are named in
-the move report. Once only the marker is left, a plain `setup` names the attended step and never escalates for it; the
-flag plans the deletion, the fstab rewrite and the mount-service rewrite into setup's one authorization, and refuses —
-deleting nothing — while anything else is still on the volume:
+A repository-placed HOME cache is declared in main's `.cowshed.toml` (`[caches] home`), and a directory the volume held
+for one moves to the declared path whose final component is its name. Legacy `ttsc/` follows that rule like any other: a
+main that declares `[caches] home = [".cache/ttsc"]` receives it, merged as a content-addressed cache; with no declared
+path of that name, or several, it stays in place and the report says why. Setup also recognizes the historically nested
+`nix/.bun/install/cache`, `nix/bun` and `nix/nix` trees: Bun's caches go to their own HOME defaults, and the mutable Nix
+tree is preserved intact under `~/.cache/nix/cowshed-retired/nix-nix`, never overwritten or host-wins-dropped. These
+retained bytes are named in the move report. Once only the marker is left, a plain `setup` names the attended step and
+never escalates for it; the flag plans the deletion, the fstab rewrite and the mount-service rewrite into setup's one
+authorization, and refuses — deleting nothing — while anything else is still on the volume:
 
 ```
 $ cowshed setup
@@ -416,9 +414,21 @@ next: cowshed fork <ws>
 <project-root>
 ```
 
+`--filesystem <apfs|zfs|directory>` names what the project's workspaces are kept on. On macOS the default is `apfs`
+(disk images) and `zfs` keeps the project on datasets of your cowshed ZFS root, beside your APFS projects in the same
+store; on Linux the only value accepted is what the store already is. A value the host does not serve, or one that
+differs from what an already adopted project has, is refused before anything changes (exit 2). Adoption never moves a
+project between filesystems: `cowshed unadopt` it and adopt it again.
+
+Re-adoption is an APFS store's verb: a sparse image keeps the space its files once used, and replacing main returns it.
+A ZFS or plain-directory store frees space as files are deleted, so `--re-adopt` is refused there (exit 2, and `--json`
+carries `unsupported: { substrate, operation: "reAdopt" }`).
+
 Use `cowshed adopt <checkout> --re-adopt` to reclaim guest-freed space. Default adopt remains idempotent. Run
 re-adoption from outside the checkout, after every source and build-volume holder has exited; it lists each holder's PID
-and command and refuses, rather than killing a process or forcing an unmount.
+and command and refuses, rather than killing a process or forcing an unmount. Once the unmount succeeds, a device
+dissent is retried through the APFS detach grace without force. If the device still refuses, re-adoption reports that
+refusal rather than claiming the volume is in use.
 
 Re-adoption replaces main through the same staged copy, verification and checkout handoff as adopt. It copies the old
 image's filesystem entries, not its free guest blocks, into a fresh sparse RAW image, and the copy includes all of
@@ -487,7 +497,7 @@ Two namespaces both present, or a malformed intent, are refused by name instead 
 `--repo-id` is an identity override, not a remote check. `origin` may already point at the renamed repository, may still
 use the old path, or may be absent; cowshed does not inspect or rewrite it.
 
-### `cowshed unadopt [--abandon] [--force]`
+### `cowshed unadopt [--abandon] [--force] [--repo-id <owner/repo>]`
 
 The reverse of `adopt`, for the whole project. It retires every session workspace, listed or never published, under the
 containment gate `rm` applies, collects their images, then puts the pre-adoption checkout back and unbinds the project.
@@ -495,8 +505,10 @@ Run it from the checkout, or name the project with `--project`; it takes no work
 holds, or the ref `cowshed push` wrote keeps, retires with no flag, however young; one holding work main lacks refuses
 the unadopt, named. `--force` stops each session's own running jobs instead of waiting for them, and waives nothing
 else. Plain `cowshed rm main` throws the warm main image away instead, and needs `--force`. An adoption that recorded
-its intent and nothing else, interrupted before it wrote anything else, is discarded the same way: unadopt removes its
-store directory without opening it, and refuses while an adopt still runs.
+its intent and nothing else, interrupted before it wrote anything else, is discarded the same way: unadopt finds its
+store by the identity adopt derives from the checkout's remotes, or the one `--repo-id <owner/repo>` names when it has
+none (with remotes, `--repo-id` must match one, as for `adopt`), removes its store directory without opening it, and
+refuses while an adopt still runs.
 
 Before the swap, every `refs/cowshed/*` ref `push` wrote into main is fetched into the retained checkout and read back,
 so the pushed branches outlive the project there; stderr says so. Unadopt refuses (exit 4) when main's head is in
@@ -972,8 +984,18 @@ empty directory.
 
 ### `cowshed resize <name|main> <size>`
 
-Grow one workspace's image. Sizes are `100g`, `200g`, `1t` — binary units, at least a mebibyte, and a whole number of
+Grow one workspace's capacity. Sizes are `100g`, `200g`, `1t` — binary units, at least a mebibyte, and a whole number of
 the 4 KiB blocks the image tools resize in.
+
+What the capacity is depends on what the store keeps a workspace as:
+
+| Store                   | Capacity                                                  | `resize`                                                                                                   |
+| ----------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| APFS (macOS)            | the sparse image's size                                   | detaches the workspace, grows the image, mounts it again                                                   |
+| ZFS (Linux)             | the dataset's `refquota`                                  | raises the `refquota` in place; the workspace stays mounted                                                |
+| plain directory (Linux) | none: it grows within the filesystem that holds the store | refused (exit 2; `--json` carries `unsupported: { substrate: "directory", operation: "resizeWorkspace" }`) |
+
+`--build` grows the workspace's build volume and its seed the same way.
 
 ```
 $ cowshed resize raven 200g
@@ -986,7 +1008,8 @@ named, before anything is touched. A mounted workspace is detached, grown, and p
 volume is busy refuses the resize rather than being torn out from under running work.
 
 Capacity itself is chosen once, at `cowshed adopt --capacity <size>` (default `100g`), because that is the only verb
-that mints an image — `fork` clones main's and inherits its capacity, so `resize` is how a clone gets a bigger one.
+that mints an image — `fork` clones main's and inherits its capacity, so `resize` is how a clone gets a bigger one. A
+ZFS store sets it as main's `refquota`, which each clone keeps; a plain-directory store reads the flag and caps nothing.
 
 ### `cowshed defrag <name|main>`
 
@@ -1017,6 +1040,36 @@ The copy needs as much free space on the store volume as the image has allocated
 and it keeps that space: clones taken earlier still share the old blocks, so the space comes back only as they are
 removed. Main fragments again as it is rewritten while new clones share it; stop the rewrites first, or the warning
 returns.
+
+`defrag` exists only where a workspace is an image file. A ZFS dataset and a plain directory have no extent map of their
+own to rewrite, so a Linux store refuses the verb before anything is stopped (exit 2; `--json` carries
+`unsupported: { substrate, operation: "defragmentWorkspace" }`).
+
+### `cowshed reseed <name>`
+
+Replace a workspace's build volume, and nothing else, with what a fork of its target would be given now: a clone of the
+target's latest seed. The target is the recorded fork parent (main for an ordinary shed, its lane base for a unit of a
+lane). If the recorded non-main parent no longer exists, reseed uses main and says why; a detached or unpublished parent
+does not qualify. This does not change where the workspace lands. Its source image, branch, HEAD, index, uncommitted and
+untracked files and grants stay as they are.
+
+```
+$ cowshed reseed raven
+reseeded raven from main's 7c0e…: build volume 3f1a… (64424509440 bytes allocated) -> 9b2d…
+```
+
+Reach for it when a shed's build volume is fragmented (its mount takes minutes) or its build state is stale anyway:
+`defrag` copies both images, and removing the shed to fork it again means carrying its work over by hand. The old volume
+and the shed's old seed are released as a removal releases them; the bytes printed are the old image's allocation,
+shared with its clones, so not all of it comes back.
+
+It refuses, naming the holder and changing nothing, while a land, removal, fork or other lifecycle operation holds the
+shed, a job or land holds its build volume, a process other than the shed's own Nx daemon has a task database open, a
+Cargo build runs, or anything has a file open on the volume. The shed's Nx daemon is stopped and starts again on its
+next request; nothing of the target is stopped. In a project without mbx the shed's tracked files and declared Nx
+outputs take the target checkout's modification times where their bytes are equal and the time of the reseed where they
+differ, so Cargo rebuilds every unit the seed built from other bytes; no byte changes. Main has no target and is
+refused; `cowshed defrag main` rewrites it.
 
 ### `cowshed cache clear [<name|main>]`
 
@@ -1238,9 +1291,13 @@ tree is refused before anything moves (exit 4: commit or discard the uncommitted
 when the repository's config turns it on, because a stash re-apply that conflicts leaves unmerged paths behind and still
 exits 0. A conflict stops the replay in progress and exits 4 naming the commit and its conflicted paths: resolve them,
 then `cowshed rebase <name> --continue` stages them and lets git replay the rest, or `cowshed rebase <name> --abort`
-puts the branch back where it started. The rebase is Git alone: it fetches and replays, and runs no job. The new head
-prints on stdout and `cowshed: rebased <name> onto <commit>` on stderr; `--json` gives the `rebased` report with the
-head and the destination it sits on.
+puts the branch back where it started. `cowshed rebase <name> --finalize` is for a caller that finished the stopped
+replay with git in the workspace itself: named by `--expected-workspace-incarnation`, `--expected-source-head`,
+`--expected-onto-head` and `--expected-head` (the head the finished replay left), it removes cowshed's record of that
+rebase and nothing else, staging and replaying nothing, and refuses (exit 4) while any git operation is in progress, a
+path is unmerged, or the rebased branch does not stand at that head. The rebase is Git alone: it fetches and replays,
+and runs no job. The new head prints on stdout and `cowshed: rebased <name> onto <commit>` on stderr; `--json` gives the
+`rebased` report with the head and the destination it sits on.
 
 ### `cowshed land <name> [--into <lane> [--ungated]] [--check <cmd>] [--ref-lock <file> | --ref-turn <queue>]`
 
@@ -1517,9 +1574,12 @@ cowshed: withheld from every child: REGISTRY_READ_TOKEN
   the credential is absent. `rm --origin <origin>` forgets one.
 - Network reach stays separate: `cowshed grant <ws> --egress <host>` is what lets a workspace reach the registry at all,
   and it is audited on its own.
-- On Linux the store is read-only by construction — the service manager supplies records through
-  `$CREDENTIALS_DIRECTORY` — so `add`/`rm`/`status` say that, with the mechanism named, instead of reporting a success
-  that wrote nothing.
+- On Linux the store is a directory instead of the Keychain: `credentials` in cowshed's support directory, owned by the
+  user at mode 0700, with one record file per binding at mode 0600. `add` writes the record (a temporary file, synced,
+  renamed over the record's name), `rm` unlinks it, and `ls`/`status` read it. The gateway reads the same directory
+  through `$CREDENTIALS_DIRECTORY`, which its systemd unit sets, and judges the directory and the record again at every
+  lookup, so a rotation needs no restart. Writer and reader refuse a directory that is a symlink, belongs to another
+  user, or grants group or other any permission.
 
 ### `cowshed identity add <remote>`
 
@@ -1561,6 +1621,10 @@ resolved. The project's gateway sessions are reconciled before each exec, shell 
 (`coordinator.destroy`, a `coordinator.land` that retires).
 
 ### `cowshed disk-command <diskutil|hdiutil> -- <args...>`
+
+`diskutil` and `hdiutil` are macOS's tools, so this is a macOS verb: on Linux neither exists and the verb exits 104, as
+it does for any tool the host lacks. A Linux store's datasets and directories are cowshed's own to manage
+([ZFS](zfs.md)).
 
 Runs one `diskutil` or `hdiutil` argv for a program that is not cowshed — a test script, a benchmark, a build adapter —
 through the same runner cowshed's own disk work uses, so it never needs to spawn a disk tool itself:

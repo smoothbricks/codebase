@@ -4,27 +4,62 @@
 //! (specs/cowshed/05_gateway.md §Deadlines).
 //!
 //! One cut may be in flight while one newer cut waits; a newer cut replaces the waiting one.
-//! Nothing is queued, timed or retried: a failed write stays the writer's answer until a later cut
-//! succeeds, and a failed final write is the final result. The recorder and the inherited
-//! unresolved groups live only on this thread. The writer's clone of the socket's publication
-//! lease is dropped after its last write and before its final answer, so none of its writes can
-//! land once a successor holds the lease.
+//! Ordinary publication is bounded to at most once per [`MIN_PUBLISH_INTERVAL`], and cuts whose
+//! serialized bytes match the last published bytes skip temp+rename. Final retirement and runtime
+//! teardown bypass the rate bound and flush at once. Nothing is queued or retried: a failed write
+//! stays the writer's answer until a later cut succeeds, and a failed final write is the final
+//! result. The recorder and the inherited unresolved groups live only on this thread. The writer's
+//! clone of the socket's publication lease is dropped after its last write and before its final
+//! answer, so none of its writes can land once a successor holds the lease.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::api::dto::JobId;
-use crate::runtime::job_groups::{JobGroupClaim, Recorder, UnresolvedGroup};
+use crate::runtime::job_groups::{JobGroupClaim, RecordedDarwinBgLife, Recorder, UnresolvedGroup};
 use crate::runtime::supervisor_socket::PublicationLease;
 
 use super::JobStateRecord;
 
-/// One immutable cut of the actor's current claims. Each claim's member lives are the `Arc` the
-/// job's observation published, shared as handed and never reloaded here.
-type Cut = Vec<JobGroupClaim>;
+/// Minimum interval between ordinary ledger publications on disk (11_shell.md §Supervisor
+/// recovery). Final retirement, runtime teardown, and `PRIO_DARWIN_BG` durability flushes bypass
+/// this bound and flush at once.
+const MIN_PUBLISH_INTERVAL: Duration = Duration::from_secs(1);
+
+/// One immutable cut of the actor's current claims and active `PRIO_DARWIN_BG` lives. Each
+/// claim's member lives are the `Arc` the job's observation published, shared as handed and never
+/// reloaded here.
+struct Cut {
+    claims: Vec<JobGroupClaim>,
+    darwinbg: Vec<RecordedDarwinBgLife>,
+    /// Optional completion reply when a caller requires the cut on disk before acting (such as
+    /// persisting lives before setting `PRIO_DARWIN_BG`).
+    ack: Option<tokio::sync::oneshot::Sender<io::Result<()>>>,
+}
+
+impl Cut {
+    fn new() -> Self {
+        Self {
+            claims: Vec::new(),
+            darwinbg: Vec::new(),
+            ack: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.claims.clear();
+        self.darwinbg.clear();
+        self.ack = None;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.claims.is_empty() && self.darwinbg.is_empty() && self.ack.is_none()
+    }
+}
+
 type FinishReply = tokio::sync::oneshot::Sender<io::Result<()>>;
 
 /// Runtime teardown's custody of every job, retired on the writer thread.
@@ -34,15 +69,23 @@ struct Custody {
     done: std::sync::mpsc::SyncSender<io::Result<()>>,
 }
 
-/// The writer's admission and ordering, decided without I/O or a clock. `C` is a cut, `F` the
-/// final flush's reply and `T` teardown custody, so the tables below drive it with plain values.
+/// The writer's admission, ordering, and publication-rate policy, decided without I/O and with an
+/// injected monotonic clock (`Instant`). `C` is a cut, `F` the final flush's reply and `T`
+/// teardown custody, so the tables below drive it with plain values.
 struct Slot<C, F, T> {
     /// The newest cut the writer has not taken; a newer one replaces it.
     latest: Option<C>,
+    /// Whether the waiting cut bypasses `min_interval` and must flush immediately.
+    urgent: bool,
     /// Whether the writer is writing a cut it took.
     in_flight: bool,
     /// Why the newest finished write failed, until a later write succeeds. Never retried.
     failure: Option<io::Error>,
+    /// Minimum spacing between published ordinary cuts.
+    min_interval: Duration,
+    /// When the last ordinary cut was actually written to disk (byte-identical skips do not
+    /// advance this).
+    last_published: Option<Instant>,
     phase: Phase<F, T>,
 }
 
@@ -76,6 +119,14 @@ enum Work<C, F, T> {
     },
 }
 
+/// Decision of [`Slot::next`]: run work now, wait for an event, or wait until the rate window's
+/// deadline (while still waking immediately on a new cut, finish, or teardown).
+enum Next<C, F, T> {
+    Work(Work<C, F, T>),
+    Wait,
+    WaitUntil(Instant),
+}
+
 /// How teardown custody was received.
 enum Handoff<C, T> {
     /// Retired after the in-flight write; the obsolete waiting cut is returned to be dropped.
@@ -87,11 +138,19 @@ enum Handoff<C, T> {
 }
 
 impl<C, F, T> Slot<C, F, T> {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::with_interval(Duration::ZERO)
+    }
+
+    fn with_interval(min_interval: Duration) -> Self {
         Self {
             latest: None,
+            urgent: false,
             in_flight: false,
             failure: None,
+            min_interval,
+            last_published: None,
             phase: Phase::Open,
         }
     }
@@ -100,6 +159,18 @@ impl<C, F, T> Slot<C, F, T> {
     fn publish(&mut self, cut: C) -> Result<Option<C>, C> {
         match self.phase {
             Phase::Open => Ok(self.latest.replace(cut)),
+            _ => Err(cut),
+        }
+    }
+
+    /// Replace the waiting cut and mark it urgent so it bypasses `min_interval`.
+    #[cfg(target_os = "macos")]
+    fn publish_urgent(&mut self, cut: C) -> Result<Option<C>, C> {
+        match self.phase {
+            Phase::Open => {
+                self.urgent = true;
+                Ok(self.latest.replace(cut))
+            }
             _ => Err(cut),
         }
     }
@@ -143,35 +214,73 @@ impl<C, F, T> Slot<C, F, T> {
         }
     }
 
-    /// The writer's next work once its in-flight write is done; `None` waits for an event.
-    fn next(&mut self) -> Option<Work<C, F, T>> {
+    /// The writer's next work at `now` once its in-flight write is done. Ordinary cuts in
+    /// `Phase::Open` wait until `last_published + min_interval` (leaving `latest` in place so
+    /// newer cuts coalesce into it); `Finishing` and `TearingDown` bypass the bound and flush at
+    /// once.
+    fn next(&mut self, now: Instant) -> Next<C, F, T> {
         if self.in_flight {
-            return None;
+            return Next::Wait;
         }
-        if matches!(self.phase, Phase::Open | Phase::Finishing(_))
-            && let Some(cut) = self.latest.take()
-        {
-            self.in_flight = true;
-            return Some(Work::Write(cut));
+        match &self.phase {
+            Phase::Open => {
+                if self.latest.is_some() {
+                    if !self.urgent
+                        && !self.min_interval.is_zero()
+                        && let Some(last) = self.last_published
+                        && let Some(deadline) = last.checked_add(self.min_interval)
+                        && now < deadline
+                    {
+                        return Next::WaitUntil(deadline);
+                    }
+                    if let Some(cut) = self.latest.take() {
+                        self.urgent = false;
+                        self.in_flight = true;
+                        return Next::Work(Work::Write(cut));
+                    }
+                }
+                return Next::Wait;
+            }
+            Phase::Finishing(_) => {
+                if let Some(cut) = self.latest.take() {
+                    self.urgent = false;
+                    self.in_flight = true;
+                    return Next::Work(Work::Write(cut));
+                }
+            }
+            Phase::TearingDown { .. } | Phase::Retiring | Phase::Closed { .. } | Phase::Dead => {}
         }
         match std::mem::replace(&mut self.phase, Phase::Retiring) {
-            Phase::TearingDown { custody, finish } => Some(Work::Retire { custody, finish }),
+            Phase::TearingDown { custody, finish } => Next::Work(Work::Retire { custody, finish }),
             Phase::Finishing(reply) => {
                 let result = self.failure.take().map_or(Ok(()), Err);
                 self.phase = Phase::Closed { ok: result.is_ok() };
-                Some(Work::Finish { reply, result })
+                Next::Work(Work::Finish { reply, result })
             }
             phase => {
                 self.phase = phase;
-                None
+                Next::Wait
             }
         }
     }
 
-    /// The in-flight write ended. A failure is kept, not retried.
-    fn written(&mut self, result: io::Result<()>) {
+    /// The in-flight write ended at `now`. `Ok(true)` means bytes were published to disk and
+    /// starts the next rate-limit window; `Ok(false)` means a byte-identical cut was skipped and
+    /// does not consume the window. A failure is kept, not retried.
+    fn written(&mut self, result: io::Result<bool>, now: Instant) {
         self.in_flight = false;
-        self.failure = result.err();
+        match result {
+            Ok(true) => {
+                self.failure = None;
+                self.last_published = Some(now);
+            }
+            Ok(false) => {
+                self.failure = None;
+            }
+            Err(error) => {
+                self.failure = Some(error);
+            }
+        }
     }
 
     /// The writer thread ended. Returns the custody it never took; a closed writer stays closed.
@@ -213,7 +322,9 @@ struct State {
 impl State {
     fn recycle(&mut self, cut: Cut) {
         debug_assert!(cut.is_empty(), "a recycled cut holds no member lives");
-        if cut.capacity() > self.spare.capacity() {
+        if cut.claims.capacity() > self.spare.claims.capacity()
+            || cut.darwinbg.capacity() > self.spare.darwinbg.capacity()
+        {
             self.spare = cut;
         }
     }
@@ -248,8 +359,8 @@ impl GroupLedgerWriter {
         let path = recorder.path().to_path_buf();
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
-                slot: Slot::new(),
-                spare: Vec::new(),
+                slot: Slot::with_interval(MIN_PUBLISH_INTERVAL),
+                spare: Cut::new(),
             }),
             wake: Condvar::new(),
         });
@@ -269,15 +380,28 @@ impl GroupLedgerWriter {
         Ok(Self { shared, path })
     }
 
-    /// Hand the current claims to the writer without waiting on its I/O: they replace any cut
-    /// still waiting. Refused once the final flush or teardown has begun.
-    pub(super) fn publish(&self, claims: impl Iterator<Item = JobGroupClaim>) -> io::Result<()> {
-        let mut cut = std::mem::take(&mut self.shared.lock().spare);
-        cut.extend(claims);
+    /// Hand the current claims and active `PRIO_DARWIN_BG` lives to the writer without waiting on
+    /// its I/O: they replace any cut still waiting. Refused once the final flush or teardown has
+    /// begun.
+    pub(super) fn publish(
+        &self,
+        claims: impl Iterator<Item = JobGroupClaim>,
+        darwinbg: &[RecordedDarwinBgLife],
+    ) -> io::Result<()> {
+        let mut cut = std::mem::replace(&mut self.shared.lock().spare, Cut::new());
+        cut.claims.extend(claims);
+        cut.darwinbg.extend_from_slice(darwinbg);
         let mut state = self.shared.lock();
         match state.slot.publish(cut) {
             Ok(replaced) => {
                 if let Some(mut replaced) = replaced {
+                    if let Some(ack) = replaced.ack.take() {
+                        // A superseded urgent cut's waiter is answered by the newer cut: move it.
+                        if let Some(latest) = state.slot.latest.as_mut() {
+                            latest.ack = Some(ack);
+                            state.slot.urgent = true;
+                        }
+                    }
                     replaced.clear();
                     state.recycle(replaced);
                 }
@@ -293,6 +417,47 @@ impl GroupLedgerWriter {
                 Err(error)
             }
         }
+    }
+
+    /// Hand `claims` and `darwinbg` to the writer, bypassing `MIN_PUBLISH_INTERVAL`, and answer on
+    /// the returned channel once the cut has been published on disk (05_gateway.md "What a crash
+    /// leaves": append to `.groups` before setting `PRIO_DARWIN_BG`).
+    #[cfg(target_os = "macos")]
+    pub(super) fn publish_immediate(
+        &self,
+        claims: impl Iterator<Item = JobGroupClaim>,
+        darwinbg: &[RecordedDarwinBgLife],
+    ) -> tokio::sync::oneshot::Receiver<io::Result<()>> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        let mut cut = std::mem::replace(&mut self.shared.lock().spare, Cut::new());
+        cut.claims.extend(claims);
+        cut.darwinbg.extend_from_slice(darwinbg);
+        cut.ack = Some(reply);
+        let mut state = self.shared.lock();
+        match state.slot.publish_urgent(cut) {
+            Ok(replaced) => {
+                if let Some(mut replaced) = replaced {
+                    if let Some(old_ack) = replaced.ack.take() {
+                        let _ = old_ack.send(Ok(()));
+                    }
+                    replaced.clear();
+                    state.recycle(replaced);
+                }
+                drop(state);
+                self.shared.wake.notify_one();
+            }
+            Err(mut cut) => {
+                let ack = cut.ack.take();
+                cut.clear();
+                state.recycle(cut);
+                let error = self.refused(state.slot.describe());
+                drop(state);
+                if let Some(ack) = ack {
+                    let _ = ack.send(Err(error));
+                }
+            }
+        }
+        answer
     }
 
     /// Close admission and flush the waiting cut after the in-flight one. The answer comes
@@ -393,24 +558,51 @@ impl Drop for Ended<'_> {
 
 fn write_ledger(
     shared: &Shared,
-    recorder: Recorder,
+    mut recorder: Recorder,
     mut inherited: Vec<UnresolvedGroup>,
     lease: Option<PublicationLease>,
 ) {
     let _ended = Ended(shared);
     let mut state = shared.lock();
     loop {
-        let Some(work) = state.slot.next() else {
-            state = shared.wake.wait(state).expect("group ledger slot poisoned");
-            continue;
+        let work = match state.slot.next(Instant::now()) {
+            Next::Work(work) => work,
+            Next::Wait => {
+                state = shared.wake.wait(state).expect("group ledger slot poisoned");
+                continue;
+            }
+            Next::WaitUntil(deadline) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if !remaining.is_zero() {
+                    (state, _) = shared
+                        .wake
+                        .wait_timeout(state, remaining)
+                        .expect("group ledger slot poisoned");
+                }
+                continue;
+            }
         };
         drop(state);
         match work {
             Work::Write(mut cut) => {
-                let result = record(&recorder, cut.iter().cloned(), &mut inherited);
+                let ack = cut.ack.take();
+                let result = record(
+                    &mut recorder,
+                    cut.claims.iter().cloned(),
+                    &cut.darwinbg,
+                    &mut inherited,
+                );
+                let finished_at = Instant::now();
+                if let Some(ack) = ack {
+                    let answer = match &result {
+                        Ok(_) => Ok(()),
+                        Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
+                    };
+                    let _ = ack.send(answer);
+                }
                 cut.clear();
                 state = shared.lock();
-                state.slot.written(result);
+                state.slot.written(result, finished_at);
                 state.recycle(cut);
             }
             Work::Finish { reply, result } => {
@@ -425,8 +617,14 @@ fn write_ledger(
             } => {
                 // The jobs are published before their retirement; a failure is logged and the
                 // handoff write after retirement decides the result.
-                let _ = record(&recorder, super::job_group_claims(&jobs), &mut inherited);
-                let result = super::retire_dropped_jobs(jobs, Some(&recorder), inherited, grace);
+                let _ = record(
+                    &mut recorder,
+                    super::job_group_claims(&jobs),
+                    &[],
+                    &mut inherited,
+                );
+                let result =
+                    super::retire_dropped_jobs(jobs, Some(&mut recorder), inherited, grace);
                 drop(lease);
                 if let Some(reply) = finish {
                     let _ = reply.send(Err(io::Error::other(
@@ -440,13 +638,15 @@ fn write_ledger(
     }
 }
 
-/// One ledger rewrite. A success carries the inherited groups still held into the next one.
+/// One ledger rewrite. A success carries the inherited groups still held into the next one and
+/// reports whether bytes were written (`true`) or skipped as byte-identical (`false`).
 fn record(
-    recorder: &Recorder,
+    recorder: &mut Recorder,
     claims: impl Iterator<Item = JobGroupClaim> + Clone,
+    darwinbg: &[RecordedDarwinBgLife],
     inherited: &mut Vec<UnresolvedGroup>,
-) -> io::Result<()> {
-    match recorder.record(claims, inherited) {
+) -> io::Result<bool> {
+    match recorder.record_with_darwinbg(claims, inherited, darwinbg) {
         Ok(recorded) => {
             for error in &recorded.uninspected {
                 cowshed_os::eprintln!(
@@ -456,7 +656,7 @@ fn record(
                 );
             }
             *inherited = recorded.carried;
-            Ok(())
+            Ok(recorded.published)
         }
         Err(error) => {
             // The jobs run either way; what is lost is only the means to end them should this
@@ -507,7 +707,7 @@ mod tests {
         ClosedOk(bool),
     }
 
-    fn apply(slot: &mut Table, step: Step) -> Seen {
+    fn apply(slot: &mut Table, step: Step, now: Instant) -> Seen {
         match step {
             Step::Publish(cut) => match slot.publish(cut) {
                 Ok(replaced) => Seen::Published(replaced),
@@ -522,16 +722,19 @@ mod tests {
                 Handoff::Settled(custody) => Seen::Settled(custody),
                 Handoff::Refused(custody) => Seen::Refused(custody),
             },
-            Step::Next => match slot.next() {
-                None => Seen::Idle,
-                Some(Work::Write(cut)) => Seen::Write(cut),
-                Some(Work::Finish { reply, result }) => {
+            Step::Next => match slot.next(now) {
+                Next::Wait | Next::WaitUntil(_) => Seen::Idle,
+                Next::Work(Work::Write(cut)) => Seen::Write(cut),
+                Next::Work(Work::Finish { reply, result }) => {
                     Seen::Finish(reply, result.map_err(|error| error.to_string()))
                 }
-                Some(Work::Retire { custody, finish }) => Seen::Retire(custody, finish),
+                Next::Work(Work::Retire { custody, finish }) => Seen::Retire(custody, finish),
             },
             Step::Written(failure) => {
-                slot.written(failure.map_or(Ok(()), |failure| Err(io::Error::other(failure))));
+                slot.written(
+                    failure.map_or(Ok(true), |failure| Err(io::Error::other(failure))),
+                    now,
+                );
                 Seen::Written
             }
             Step::Dead => Seen::Dead(slot.dead()),
@@ -541,8 +744,9 @@ mod tests {
 
     fn run(table: &[(Step, Seen)]) {
         let mut slot = Table::new();
+        let now = Instant::now();
         for (index, (step, expected)) in table.iter().enumerate() {
-            assert_eq!(&apply(&mut slot, *step), expected, "step {index}");
+            assert_eq!(&apply(&mut slot, *step, now), expected, "step {index}");
         }
     }
 
@@ -690,5 +894,188 @@ mod tests {
             (Step::ClosedOk, Seen::ClosedOk(false)),
             (Step::Next, Seen::Idle),
         ]);
+    }
+
+    #[test]
+    fn cuts_within_the_rate_bound_wait_and_coalesce_until_the_interval_elapses() {
+        let origin = std::time::Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+        let mut slot = Table::with_interval(MIN_PUBLISH_INTERVAL);
+
+        assert_eq!(slot.publish("a"), Ok(None));
+        assert!(matches!(slot.next(at(0)), Next::Work(Work::Write("a"))));
+        slot.written(Ok(true), at(0));
+        assert!(matches!(slot.next(at(50)), Next::Wait));
+
+        assert_eq!(slot.publish("b"), Ok(None));
+        assert_eq!(slot.publish("c"), Ok(Some("b")));
+        assert!(matches!(
+            slot.next(at(500)),
+            Next::WaitUntil(deadline) if deadline == at(1000)
+        ));
+        assert_eq!(slot.publish("d"), Ok(Some("c")));
+        assert!(matches!(
+            slot.next(at(800)),
+            Next::WaitUntil(deadline) if deadline == at(1000)
+        ));
+        assert!(matches!(slot.next(at(1000)), Next::Work(Work::Write("d"))));
+        slot.written(Ok(true), at(1000));
+        assert!(matches!(slot.next(at(1000)), Next::Wait));
+
+        // A skipped byte-identical cut (`Ok(false)`) did not publish and does not start a new
+        // rate-limit window for a genuinely changed cut right after it.
+        assert_eq!(slot.publish("e"), Ok(None));
+        assert!(matches!(slot.next(at(2000)), Next::Work(Work::Write("e"))));
+        slot.written(Ok(false), at(2000));
+        assert_eq!(slot.publish("f"), Ok(None));
+        assert!(matches!(slot.next(at(2050)), Next::Work(Work::Write("f"))));
+    }
+
+    #[test]
+    fn finish_and_teardown_bypass_the_rate_bound_immediately() {
+        let origin = std::time::Instant::now();
+        let at = |ms| origin + Duration::from_millis(ms);
+
+        let mut finishing = Table::with_interval(MIN_PUBLISH_INTERVAL);
+        assert_eq!(finishing.publish("a"), Ok(None));
+        assert!(matches!(
+            finishing.next(at(0)),
+            Next::Work(Work::Write("a"))
+        ));
+        finishing.written(Ok(true), at(0));
+        assert_eq!(finishing.publish("b"), Ok(None));
+        assert!(matches!(
+            finishing.next(at(100)),
+            Next::WaitUntil(deadline) if deadline == at(1000)
+        ));
+        assert_eq!(finishing.finish("final"), Ok(()));
+        assert!(matches!(
+            finishing.next(at(200)),
+            Next::Work(Work::Write("b"))
+        ));
+        finishing.written(Ok(true), at(200));
+        assert!(matches!(
+            finishing.next(at(200)),
+            Next::Work(Work::Finish {
+                reply: "final",
+                result: Ok(())
+            })
+        ));
+
+        let mut tearing_down = Table::with_interval(MIN_PUBLISH_INTERVAL);
+        assert_eq!(tearing_down.publish("a"), Ok(None));
+        assert!(matches!(
+            tearing_down.next(at(0)),
+            Next::Work(Work::Write("a"))
+        ));
+        tearing_down.written(Ok(true), at(0));
+        assert_eq!(tearing_down.publish("b"), Ok(None));
+        assert!(matches!(
+            tearing_down.next(at(100)),
+            Next::WaitUntil(deadline) if deadline == at(1000)
+        ));
+        assert!(matches!(
+            tearing_down.teardown("jobs", false),
+            Handoff::Queued(Some("b"))
+        ));
+        assert!(matches!(
+            tearing_down.next(at(200)),
+            Next::Work(Work::Retire {
+                custody: "jobs",
+                finish: None
+            })
+        ));
+    }
+
+    /// Drives the real `GroupLedgerWriter` thread across a burst of 20 byte-identical cuts and a
+    /// burst of 20 distinct cuts: identical cuts never trigger a second temp+rename rewrite,
+    /// distinct cuts within 1 s coalesce to at most 2 rewrites (including final flush), and
+    /// `finish` flushes the newest cut at once.
+    #[tokio::test]
+    async fn a_burst_of_cuts_renames_the_ledger_at_most_once_a_second_and_never_for_an_identical_one()
+     {
+        use crate::runtime::job_groups::GroupLeader;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let root = crate::temp_root::TempRoot::new("group-ledger-burst");
+        let ledger = root.join("supervisor.groups");
+        let mut writer = GroupLedgerWriter::start(Recorder::new(ledger.clone()), Vec::new(), None)
+            .expect("start group ledger writer");
+
+        let sample_inode = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .ok()
+                .map(|metadata| metadata.ino())
+        };
+        let record_inode = |path: &Path, last: &mut Option<u64>, rewrites: &mut usize| {
+            if let Some(inode) = sample_inode(path)
+                && *last != Some(inode)
+            {
+                *last = Some(inode);
+                *rewrites += 1;
+            }
+        };
+
+        // Burst 1: 20 byte-identical cuts over ~200 ms. Wait for the first write to land, then
+        // pace the remaining 19 so an unthrottled writer would rewrite on every cut.
+        let same = GroupLeader::from_parts(42, 1, 100).expect("valid group leader");
+        writer
+            .publish([JobGroupClaim::group(1, same)].into_iter(), &[])
+            .expect("publish initial cut");
+        let first_inode = loop {
+            if let Some(inode) = sample_inode(&ledger) {
+                break inode;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        let mut last_inode = Some(first_inode);
+        let mut identical_rewrites = 1_usize;
+        for _ in 1..20 {
+            writer
+                .publish([JobGroupClaim::group(1, same)].into_iter(), &[])
+                .expect("publish identical cut");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            record_inode(&ledger, &mut last_inode, &mut identical_rewrites);
+        }
+        assert!(
+            identical_rewrites <= 1,
+            "20 byte-identical cuts must cause at most 1 rewrite, observed {identical_rewrites}"
+        );
+
+        // Burst 2: 20 distinct cuts over ~500 ms, then finish immediately.
+        let mut distinct_rewrites = 0_usize;
+        for step in 0..20_u64 {
+            let pgid = i32::try_from(100 + step).expect("pgid");
+            let leader = GroupLeader::from_parts(pgid, 1 + step, 1000 + step).expect("leader");
+            writer
+                .publish([JobGroupClaim::group(10 + step, leader)].into_iter(), &[])
+                .expect("publish distinct cut");
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            record_inode(&ledger, &mut last_inode, &mut distinct_rewrites);
+        }
+
+        writer
+            .finish()
+            .await
+            .expect("writer answers final flush")
+            .expect("final flush succeeds");
+        record_inode(&ledger, &mut last_inode, &mut distinct_rewrites);
+
+        assert!(
+            distinct_rewrites <= 2,
+            "20 distinct cuts within 1 s plus final flush must cause at most 2 rewrites, observed {distinct_rewrites}"
+        );
+        let published: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger).expect("read final ledger"))
+                .expect("parse final ledger");
+        let groups = published["groups"].as_array().expect("groups array");
+        assert_eq!(
+            groups.len(),
+            1,
+            "final ledger holds the last cut: {published}"
+        );
+        assert_eq!(groups[0]["jobId"].as_u64(), Some(29));
+        assert_eq!(groups[0]["pgid"].as_i64(), Some(119));
+        assert_eq!(groups[0]["leaderStart"].as_u64(), Some(1019));
     }
 }

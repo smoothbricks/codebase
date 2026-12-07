@@ -20,6 +20,7 @@ import { TraceRoot as NodeTraceRoot } from '../traceRoot.node.js';
 import type { SpanBuffer } from '../types.js';
 import { createTestSpanBuffer } from './test-helpers.js';
 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- referenced via typeof
 const mockBuffer = createTestSpanBuffer({}).spanBuffer;
 type MockLogSchema = (typeof mockBuffer)['_logSchema'];
 

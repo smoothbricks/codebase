@@ -59,9 +59,7 @@ export type Found =
 
 /** What a path needs: nothing, creation or a mode repair, or the refusal to touch it. */
 export type Verdict =
-  | { readonly kind: 'current' }
-  | { readonly kind: 'needed' }
-  | { readonly kind: 'refused'; readonly why: string };
+  { readonly kind: 'current' } | { readonly kind: 'needed' } | { readonly kind: 'refused'; readonly why: string };
 
 export type Outcome =
   | { readonly kind: 'provisioned'; readonly changed: readonly string[] }

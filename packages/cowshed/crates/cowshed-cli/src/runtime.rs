@@ -4,14 +4,14 @@ use crate::args::{
 };
 use crate::forget;
 use crate::gateway_service;
+use crate::launchd::MANAGER;
 use crate::mount_main;
 use crate::output::Output;
 use crate::probe;
 use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::Bytes;
-use cowshed_apfs::SystemCommandRunner;
-use cowshed_apfs::image::{IMAGE_EXTENSION, ImageCapacity};
+use cowshed_apfs::image::ImageCapacity;
 pub use cowshed_core::api::ProjectWorkspaces;
 use cowshed_core::api::operations::{ListLanding, ReAdoption};
 #[cfg(test)]
@@ -25,7 +25,7 @@ use cowshed_core::api::{
     LandReport, LandTurnName, LandingCommits, MountResult, OutputPublication, ProjectGrantDelta,
     ProjectGrants, PublicationPolicy, PushOptions, PushReport, RebaseOptions, RebaseReport,
     RefLockPath, RekeyResult, RemoveOptions, RemoveProjectOptions, RemoveProjectReport,
-    RemoveReport, ResizeResult, ResizeVolume, RevisionTarget, RunSandboxMode,
+    RemoveReport, ReseedResult, ResizeResult, ResizeVolume, RevisionTarget, RunSandboxMode,
     StdinSource as CoreStdinSource, UnlandedPaths, UnprovenWorkspace, UtcTimestamp, WorkspaceInfo,
     WorkspacePath, WorkspaceState, validate_command_argv,
 };
@@ -37,15 +37,12 @@ use cowshed_core::metadata::{
 use cowshed_core::metadata::{EgressMode, EgressRule};
 use cowshed_core::repository::RepoId;
 use cowshed_core::runtime::supervisor_socket::JobHold;
-use cowshed_core::runtime::{ProjectRuntime, RecoveryScope};
-use cowshed_core::storage::apfs::native::MacOsApfsExecutionHost;
+use cowshed_core::runtime::{ProjectRuntime, RecoveryScope, native_host};
 use cowshed_core::storage::apfs::{ApfsSubstrate, ApfsSubstrateConfig, DEFAULT_IMAGE_CAPACITY};
-#[cfg(target_os = "macos")]
-use cowshed_core::storage::bootstrap::BUILD_CACHE_MOUNTPOINT;
 use cowshed_core::storage::bootstrap::{
-    CachesVolume, CanonicalRoots, HostAction, HostSetupPlan, HostSetupReport, MOUNT_SERVICE_PLIST,
-    RETIRED_CACHES_MOUNTPOINT, VOLUME_MARKER_FILE, ValidatedHostStorage, VolumeRole, VolumeState,
-    execute_host_setup, plan_host_setup,
+    BUILD_CACHE_MOUNTPOINT, CachesVolume, CanonicalRoots, HostAction, HostSetupPlan,
+    HostSetupReport, RETIRED_CACHES_MOUNTPOINT, VOLUME_MARKER_FILE, ValidatedHostStorage,
+    VolumeRole, VolumeState, ZfsRootSetup, execute_host_setup, plan_host_setup,
 };
 use cowshed_core::storage::host_config::{
     RETIRED_LAYOUT_HINT, RetiredLayoutRecord, retired_layout_paths,
@@ -71,6 +68,21 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncRead;
 use tokio::task::JoinHandle;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+
+/// Whether this host has the disk tools `disk-command` runs. Only macOS does; elsewhere the
+/// verb is refused by this error before it leases or spawns anything.
+pub(crate) fn disk_tools() -> Result<()> {
+    platform::disk_tools()
+}
 
 pub struct ExecCommand {
     pub workspace: String,
@@ -154,6 +166,8 @@ pub trait CliService: Send {
         volume: ResizeVolume,
     ) -> Result<ResizeResult>;
     async fn defragment(&mut self, workspace: &str) -> Result<DefragmentResult>;
+    /// Replace the workspace's build volume with a clone of its target's seed (`coordinator.reseed`).
+    async fn reseed(&mut self, workspace: &str) -> Result<ReseedResult>;
     /// Delete the workspace's Nx state on its build volume (`coordinator.clearNxState`).
     async fn clear_nx_state(
         &mut self,
@@ -206,6 +220,8 @@ pub trait CliService: Send {
     /// `<support>/bin/cowshed` (05_gateway.md "The installed cowshed"), the gateway's own program.
     /// `None` when this store's home has none installed.
     fn background_program(&self) -> Result<Option<PathBuf>>;
+    /// The support directory of this project's store (`<home>/Library/Application Support/dev.cowshed`).
+    fn support_directory(&self) -> Result<PathBuf>;
     /// Whether the daemon of this project's store runs this build: `Err` with the daemon's
     /// refusal, carrying both builds, when it runs another (`supervisor_manager::require_same_build`).
     async fn require_daemon_of_this_build(&self) -> Result<()>;
@@ -248,6 +264,7 @@ fn needs_daemon_of_this_build(command: &Command) -> bool {
         | Command::Detach(_)
         | Command::Resize(_)
         | Command::Defrag(_)
+        | Command::Reseed(_)
         | Command::Cache(_)
         | Command::Rekey(_)
         | Command::Gc(_)
@@ -262,6 +279,7 @@ fn needs_daemon_of_this_build(command: &Command) -> bool {
         | Command::DiskCommand(_)
         | Command::LandTurn(_)
         | Command::AwaitTurns(_)
+        | Command::WithdrawInstall(_)
         | Command::DocCommit(_)
         | Command::SubtreeRoot(_)
         | Command::RetireDescendants(_)
@@ -322,6 +340,7 @@ fn runtime_open_mode(command: &Command) -> RuntimeOpenMode {
         | Command::Detach(_)
         | Command::Resize(_)
         | Command::Defrag(_)
+        | Command::Reseed(_)
         | Command::Cache(_)
         | Command::Rekey(_)
         | Command::Gc(_)
@@ -334,6 +353,7 @@ fn runtime_open_mode(command: &Command) -> RuntimeOpenMode {
         | Command::DiskCommand(_)
         | Command::LandTurn(_)
         | Command::AwaitTurns(_)
+        | Command::WithdrawInstall(_)
         | Command::DocCommit(_)
         | Command::SubtreeRoot(_)
         | Command::RetireDescendants(_)
@@ -357,6 +377,15 @@ fn runtime_open_repo_id(command: &Command) -> Result<Option<RepoId>> {
     match command {
         Command::Adopt(args) => args.repo_id.as_deref().map(os_repo_id_ref).transpose(),
         _ => Ok(None),
+    }
+}
+
+/// The filesystem a parsed `cowshed adopt` names for its project: what the host of a project
+/// with no main yet is opened for.
+fn runtime_open_filesystem(command: &Command) -> Option<cowshed_core::api::StoreSubstrate> {
+    match command {
+        Command::Adopt(args) => args.filesystem,
+        _ => None,
     }
 }
 
@@ -431,6 +460,7 @@ fn runtime_recovery_scope(command: &Command) -> Result<RecoveryScope> {
         },
         Command::Resize(args) => named([Some(args.workspace.as_str())]),
         Command::Rekey(args) => named([Some(args.workspace.as_str())]),
+        Command::Reseed(args) => named([Some(args.workspace.as_str())]),
         Command::Land(args) => named([Some(args.workspace.as_str())]),
         Command::Path(args) => named([args.workspace.as_deref()]),
         Command::Attach(args) => named([args.workspace.as_deref()]),
@@ -451,6 +481,7 @@ fn runtime_recovery_scope(command: &Command) -> Result<RecoveryScope> {
         | Command::DiskCommand(_)
         | Command::LandTurn(_)
         | Command::AwaitTurns(_)
+        | Command::WithdrawInstall(_)
         | Command::DocCommit(_)
         | Command::SubtreeRoot(_)
         | Command::RetireDescendants(_)
@@ -478,10 +509,12 @@ impl ActorBridge {
     pub async fn open_for_adopt(
         project_root: &Path,
         requested_repo_id: Option<RepoId>,
+        filesystem: Option<cowshed_core::api::StoreSubstrate>,
     ) -> Result<Self> {
         let runtime = ProjectRuntime::open_for_adopt(
             project_root,
             requested_repo_id,
+            filesystem,
             gateway_service::runtime_control,
         )
         .await?;
@@ -693,7 +726,13 @@ impl ActorBridge {
     }
 
     pub async fn shutdown(mut self) -> Result<()> {
-        drop(self.coordinator.take());
+        // Close the controller actor explicitly rather than relying on dropping `self.coordinator`
+        // to be the last `Arc<dyn ControllerRuntime>`: callers of `ActorBridge::coordinator()` may
+        // still hold derived handles (`Project`, `WorkspaceHandle`, `JobHandle`) across shutdown.
+        let close_error = match self.coordinator.take() {
+            Some(coordinator) => coordinator.close().await.err(),
+            None => None,
+        };
         let connection_error = match self.connection.take() {
             Some(connection) => join_connection(connection).await.err(),
             None => None,
@@ -702,7 +741,10 @@ impl ActorBridge {
             Some(runtime) => runtime.shutdown().await.err(),
             None => None,
         };
-        combine_teardown(connection_error, runtime_error)
+        combine_teardown(
+            combine_teardown(close_error, connection_error).err(),
+            runtime_error,
+        )
     }
 }
 
@@ -909,6 +951,12 @@ impl CliService for ActorBridge {
         Ok(program.is_file().then_some(program))
     }
 
+    fn support_directory(&self) -> Result<PathBuf> {
+        Ok(cowshed_core::host_dirs::support_directory(
+            self.storage()?.home(),
+        ))
+    }
+
     async fn require_daemon_of_this_build(&self) -> Result<()> {
         cowshed_core::runtime::supervisor_manager::require_same_build(self.storage()?.store()).await
     }
@@ -943,6 +991,10 @@ impl CliService for ActorBridge {
 
     async fn defragment(&mut self, workspace: &str) -> Result<DefragmentResult> {
         self.coordinator()?.defragment(workspace).await
+    }
+
+    async fn reseed(&mut self, workspace: &str) -> Result<ReseedResult> {
+        self.coordinator()?.reseed(workspace).await
     }
 
     async fn clear_nx_state(
@@ -1469,7 +1521,11 @@ pub struct DispatchExit {
 }
 
 enum AdoptionOutcome<'a> {
-    Created { capacity: &'a str },
+    Created {
+        capacity: &'a str,
+        /// What the adoption named for its project to be kept on, when it named one.
+        filesystem: Option<cowshed_core::api::StoreSubstrate>,
+    },
     Recovered,
     Replaced(&'a ReAdoption),
 }
@@ -1491,10 +1547,10 @@ where
     let gateway = service.reconcile_gateway().await;
     emit_mount(output, json, info)?;
     match outcome {
-        AdoptionOutcome::Created { capacity } => output.guidance(&format!(
-            "created {}.{IMAGE_EXTENSION} for {} (capacity {capacity})",
-            info.workspace, info.repo_id,
-        )),
+        AdoptionOutcome::Created {
+            capacity,
+            filesystem,
+        } => output.guidance(&platform::created_main(info, capacity, filesystem)),
         AdoptionOutcome::Recovered => output.guidance(&format!(
             "resumed recorded replacement for {} at {}",
             info.workspace,
@@ -1625,6 +1681,22 @@ where
     W: Write + Send,
     E: Write + Send,
 {
+    dispatch_with_step(service, cli, stdin, None, output).await
+}
+
+async fn dispatch_with_step<S, R, W, E>(
+    service: &mut S,
+    cli: Cli,
+    stdin: R,
+    step: Option<&crate::install_basis::StepStart>,
+    output: &mut Output<W, E>,
+) -> Result<DispatchExit>
+where
+    S: CliService,
+    R: AsyncRead + Send + 'static,
+    W: Write + Send,
+    E: Write + Send,
+{
     let json = cli.global.json;
     match cli.command {
         Command::Adopt(args) => {
@@ -1635,6 +1707,7 @@ where
                 .capacity
                 .clone()
                 .unwrap_or_else(|| DEFAULT_IMAGE_CAPACITY.to_string());
+            let filesystem = options.filesystem;
             let (info, re_adoption) = service.adopt(options).await?;
             // The adopted main's managed target is kept, and its sheds' go first (03_caches.md,
             // "mbx"). The adoption is done either way: a list this could not write is said, and
@@ -1663,6 +1736,7 @@ where
                 Some(re_adoption) => AdoptionOutcome::Replaced(re_adoption),
                 None => AdoptionOutcome::Created {
                     capacity: &capacity,
+                    filesystem,
                 },
             };
             report_adoption(service, &info, outcome, json, output).await
@@ -1882,7 +1956,11 @@ where
             Ok(success())
         }
         Command::Revoke(args) => revoke(service, output, json, args).await,
-        Command::Unadopt(UnadoptArgs { abandon, force }) => {
+        Command::Unadopt(UnadoptArgs {
+            abandon,
+            force,
+            repo_id: _,
+        }) => {
             let report = service
                 .remove_project(RemoveProjectOptions { force, abandon })
                 .await?;
@@ -2026,6 +2104,49 @@ where
             emit_cache_clear_report(output, json, report)?;
             Ok(success())
         }
+        Command::Reseed(args) => {
+            let result = service.reseed(&args.workspace).await?;
+            if json {
+                output.success(result.clone()).map_err(output_error)?;
+            } else {
+                output
+                    .bare_line(
+                        format!(
+                            "reseeded {} from {}'s {}: build volume {} ({} bytes allocated) -> {}",
+                            result.workspace,
+                            result.target,
+                            result.cloned_from,
+                            result.previous_volume,
+                            result.previous_bytes,
+                            result.volume,
+                        )
+                        .as_bytes(),
+                    )
+                    .map_err(output_error)?;
+            }
+            if let Some(parent) = &result.missing_fork_parent {
+                output
+                    .guidance(&format!(
+                        "{} used {} because its recorded fork parent {parent} no longer exists",
+                        result.workspace, result.target,
+                    ))
+                    .map_err(output_error)?;
+            }
+            if let Some(mtimes) = &result.source_mtimes {
+                output
+                    .guidance(&format!(
+                        "{} source mtimes: {} files examined, {} given {}'s newer mtime, {} compared by bytes, {} of other bytes given the reseed's time",
+                        result.workspace,
+                        mtimes.examined,
+                        mtimes.advanced,
+                        result.target,
+                        mtimes.compared,
+                        mtimes.republished,
+                    ))
+                    .map_err(output_error)?;
+            }
+            Ok(success())
+        }
         Command::Rekey(args) => {
             let result = service.rekey(&args.workspace).await?;
             if json {
@@ -2127,6 +2248,7 @@ where
                 expected_source_head: args.expected_source_head.map(os_git_oid).transpose()?,
                 expected_onto_head: args.expected_onto_head.map(os_git_oid).transpose()?,
                 resume: args.resume,
+                expected_head: args.expected_head.map(os_git_oid).transpose()?,
             };
             let report = service
                 .rebase(&workspace, args.into.as_deref(), options)
@@ -2193,6 +2315,7 @@ where
                         push: args.push,
                         gate_only: args.gate_only,
                     },
+                    step,
                     output,
                 )
                 .await?;
@@ -2291,6 +2414,9 @@ where
         Command::AwaitTurns(_) => Err(CowshedError::internal(
             "gateway await-turns names no project and is dispatched before the runtime bridge",
         )),
+        Command::WithdrawInstall(_) => Err(CowshedError::internal(
+            "gateway withdraw-install names no project and is dispatched before the runtime bridge",
+        )),
         Command::DocCommit(_) => Err(CowshedError::internal(
             "doc-commit opens no project and is dispatched before the runtime bridge",
         )),
@@ -2348,6 +2474,7 @@ fn adopt_options(args: AdoptArgs) -> Result<AdoptOptions> {
         capacity: args.capacity.map(os_capacity).transpose()?,
         quarantine: args.quarantine,
         re_adopt: args.re_adopt,
+        filesystem: args.filesystem,
     })
 }
 
@@ -2567,6 +2694,11 @@ pub(crate) fn exec_command<R: AsyncRead + Send + 'static>(
                 .transpose()?,
             admission_key: None,
             class: args.class,
+            lander: (args.class == cowshed_core::api::ExecClass::Gate)
+                .then(|| {
+                    crate::lander::Lander::inherited().map(crate::lander::Lander::as_job_lander)
+                })
+                .flatten(),
             want: args.want,
             // Naming a count declares the job heavy (05_gateway.md "Held jobs").
             hold: args.want.is_some(),
@@ -3220,8 +3352,7 @@ async fn attach_project_sessions_from_store(
         .map_err(attach_store_storage_error)?;
     let config = ApfsSubstrateConfig::for_storage(storage, &project.project_root);
     let host =
-        MacOsApfsExecutionHost::new(SystemCommandRunner::new(config.namespace), config.clone())
-            .map_err(attach_store_storage_error)?;
+        native_host(config.clone(), &project.repo_id, None).map_err(attach_store_storage_error)?;
     let substrate = ApfsSubstrate::new(config, host);
     let derived = substrate
         .list(&project.repo_id)
@@ -3412,8 +3543,7 @@ async fn detach_project_sessions_from_store(
 ) -> Result<usize> {
     let config = ApfsSubstrateConfig::for_storage(storage, &project.project_root);
     let host =
-        MacOsApfsExecutionHost::new(SystemCommandRunner::new(config.namespace), config.clone())
-            .map_err(detach_store_storage_error)?;
+        native_host(config.clone(), &project.repo_id, None).map_err(detach_store_storage_error)?;
     let substrate = ApfsSubstrate::new(config, host);
     let derived = substrate
         .list(&project.repo_id)
@@ -4253,11 +4383,11 @@ impl NativeAdoptHostSetup {
 #[async_trait]
 impl AdoptHostSetup for NativeAdoptHostSetup {
     async fn plan(&mut self) -> Result<HostSetupPlan> {
-        plan_host_setup(&self.home, CachesVolume::Keep).await
+        plan_host_setup(&self.home, CachesVolume::Keep, &ZfsRootSetup::Leave).await
     }
 
     async fn execute(&mut self) -> Result<HostSetupReport> {
-        execute_host_setup(&self.home, CachesVolume::Keep).await
+        execute_host_setup(&self.home, CachesVolume::Keep, &ZfsRootSetup::Leave).await
     }
 }
 
@@ -4290,6 +4420,10 @@ where
     Ok(report)
 }
 
+/// What one planned host action will do, as adopt announces it before asking for authorization.
+/// What a storage object is created in, how one is encrypted and what mounts it at boot are the
+/// platform's words: an APFS volume in a container, a ZFS dataset in a root dataset, or a plain
+/// directory.
 fn host_action_evidence(action: &HostAction) -> String {
     match action {
         HostAction::EnsureMountRoot { path, uid, gid } => format!(
@@ -4300,10 +4434,7 @@ fn host_action_evidence(action: &HostAction) -> String {
             name,
             container,
             mount_at,
-        } => format!(
-            "create {name} in APFS container {container} and mount it at {}",
-            mount_at.display()
-        ),
+        } => platform::create_volume_evidence(name, container, mount_at),
         HostAction::MountExisting {
             name,
             uuid,
@@ -4328,9 +4459,7 @@ fn host_action_evidence(action: &HostAction) -> String {
             name,
             uuid,
             size_bytes,
-        } => format!(
-            "FileVault-encrypt existing {name} ({uuid}, {size_bytes} bytes) in place and store its passphrase in System.keychain"
-        ),
+        } => platform::encrypt_volume_evidence(name, uuid, *size_bytes),
         HostAction::PinFstab { uuid, mount_at } => {
             format!("pin volume {uuid} at {} in /etc/fstab", mount_at.display())
         }
@@ -4342,11 +4471,22 @@ fn host_action_evidence(action: &HostAction) -> String {
             "delete the retired {name} ({uuid}) mounted at {}, which holds nothing but its marker",
             mounted_at.display()
         ),
-        HostAction::InstallMountService { label } => {
-            format!(
-                "converge system LaunchDaemon {label} and verified encrypted-volume credentials for boot and login discovery"
-            )
-        }
+        HostAction::CreateRoot { root, command } => format!(
+            "create the ZFS root {root} as root with `{}`",
+            command.join(" ")
+        ),
+        HostAction::InstallRootHelper {
+            roots,
+            helper,
+            sha256,
+            uid,
+        } => format!(
+            "install the ZFS root helper {} (sha256 {sha256}) as root's in {}, with the sudoers entry that admits exactly those bytes for uid {uid}, for {}",
+            helper.display(),
+            cowshed_helper::host::SYSTEM_DIRECTORY,
+            roots.join(", ")
+        ),
+        HostAction::InstallMountService { label } => platform::mount_service_evidence(label),
         HostAction::ReclaimStubs { paths } => format!(
             "reclaim mountpoint stubs: {}",
             paths
@@ -4373,9 +4513,15 @@ fn host_action_evidence(action: &HostAction) -> String {
 /// name the foreign container the way `setup` does). Actions are consulted only to enrich a
 /// message with the uuid and size the state does not carry.
 ///
-/// The expected roots come from [`STORE_ROOT`], [`RETIRED_CACHES_MOUNTPOINT`] and the
-/// build-cache mountpoint rather than from literals here: a second copy of them in the CLI is a
-/// copy that can disagree with the volume the planner actually looked at.
+/// The expected roots come from [`STORE_ROOT`], [`RETIRED_CACHES_MOUNTPOINT`] and
+/// [`BUILD_CACHE_MOUNTPOINT`] rather than from literals here: a second copy of them in the CLI is
+/// a copy that can disagree with the volume the planner actually looked at. Every platform plans
+/// a build cache at its own mountpoint: a dedicated APFS volume, a ZFS dataset, or a directory of
+/// a directory store.
+///
+/// What a current or an absent object is said to be, and the findings for an encryption and a
+/// mount service, are the platform's: only it knows whether the object is a volume in an APFS
+/// container, a dataset in a ZFS root, or a directory that is never mounted.
 fn host_storage_findings(plan: &HostSetupPlan) -> Vec<Finding> {
     let mut findings = Vec::new();
     for volume in &plan.volumes {
@@ -4383,11 +4529,7 @@ fn host_storage_findings(plan: &HostSetupPlan) -> Vec<Finding> {
         let expected = match volume.role {
             VolumeRole::Store => Path::new(STORE_ROOT),
             VolumeRole::Caches => Path::new(RETIRED_CACHES_MOUNTPOINT),
-            #[cfg(target_os = "macos")]
             VolumeRole::BuildCache => Path::new(BUILD_CACHE_MOUNTPOINT),
-            // Only macOS provisions a build-cache volume today.
-            #[cfg(not(target_os = "macos"))]
-            VolumeRole::BuildCache => continue,
             // No canonical root to compare against on this doctor surface.
             VolumeRole::Projects => continue,
         };
@@ -4415,10 +4557,7 @@ fn host_storage_findings(plan: &HostSetupPlan) -> Vec<Finding> {
             VolumeState::MountedValid => Finding {
                 code: "host-volume".into(),
                 severity: FindingSeverity::Info,
-                message: format!(
-                    "{name}: present, mounted at {}, marker valid",
-                    expected.display()
-                ),
+                message: platform::current_volume(name, expected),
                 hint: String::new(),
                 path: Some(expected.to_owned()),
             },
@@ -4434,16 +4573,7 @@ fn host_storage_findings(plan: &HostSetupPlan) -> Vec<Finding> {
                 Finding {
                     code: "host-volume-absent".into(),
                     severity: FindingSeverity::Error,
-                    message: match container {
-                        Some(container) => format!(
-                            "{name}: absent from APFS container {container}; expected mount {}; marker absent",
-                            expected.display()
-                        ),
-                        None => format!(
-                            "{name}: absent; expected mount {}; marker absent",
-                            expected.display()
-                        ),
-                    },
+                    message: platform::absent_volume(name, container, expected),
                     hint: "cowshed setup".into(),
                     path: Some(expected.to_owned()),
                 }
@@ -4522,15 +4652,7 @@ fn host_storage_findings(plan: &HostSetupPlan) -> Vec<Finding> {
                 name,
                 uuid,
                 size_bytes,
-            } => findings.push(Finding {
-                code: "host-filevault".into(),
-                severity: FindingSeverity::Error,
-                message: format!(
-                    "{name}: FileVault encryption or its System.keychain passphrase is not configured ({uuid}, {size_bytes} bytes)"
-                ),
-                hint: "cowshed setup".into(),
-                path: None,
-            }),
+            } => findings.push(platform::encryption_finding(name, uuid, *size_bytes)),
             HostAction::PinFstab { uuid, mount_at } => findings.push(Finding {
                 code: "host-fstab".into(),
                 severity: FindingSeverity::Error,
@@ -4555,13 +4677,27 @@ fn host_storage_findings(plan: &HostSetupPlan) -> Vec<Finding> {
                 hint: "cowshed setup".into(),
                 path: paths.first().cloned(),
             }),
-            HostAction::InstallMountService { label } => findings.push(Finding {
-                code: "host-mount-service".into(),
+            HostAction::CreateRoot { root, command } => findings.push(Finding {
+                code: "zfs-root-missing".into(),
                 severity: FindingSeverity::Error,
-                message: format!("system LaunchDaemon {label} or its encrypted-volume discovery credentials need repair"),
-                hint: "cowshed setup".into(),
-                path: Some(PathBuf::from(MOUNT_SERVICE_PLIST)),
+                message: format!("the named ZFS root {root} does not exist"),
+                hint: format!("cowshed setup, which runs `{}`", command.join(" ")),
+                path: None,
             }),
+            HostAction::InstallRootHelper { roots, sha256, .. } => findings.push(Finding {
+                code: "host-root-helper".into(),
+                severity: FindingSeverity::Error,
+                message: format!(
+                    "the ZFS root helper is not this build's (sha256 {sha256}) acting as root from {} for {}",
+                    cowshed_helper::host::SYSTEM_DIRECTORY,
+                    roots.join(", ")
+                ),
+                hint: "cowshed setup".into(),
+                path: Some(PathBuf::from(cowshed_helper::host::SYSTEM_DIRECTORY)),
+            }),
+            HostAction::InstallMountService { label } => {
+                findings.push(platform::mount_service_finding(label));
+            }
             HostAction::CreateVolume { .. }
             | HostAction::MountExisting { .. }
             | HostAction::RepairMounted { .. }
@@ -4577,7 +4713,7 @@ fn gateway_findings(status: &GatewayStatus) -> Vec<Finding> {
             code: "gateway".into(),
             severity: FindingSeverity::Info,
             message: format!(
-                "gateway: launchd loaded; control socket answers at {}; cli version {}; daemon version {}",
+                "gateway: {MANAGER} loaded; control socket answers at {}; cli version {}; daemon version {}",
                 status.socket.display(),
                 status.cli_version,
                 status.daemon_version.as_deref().unwrap_or("unavailable")
@@ -4590,7 +4726,7 @@ fn gateway_findings(status: &GatewayStatus) -> Vec<Finding> {
             code: "gateway-down".into(),
             severity: FindingSeverity::Error,
             message: format!(
-                "gateway: launchd {}; control socket does not answer at {}; cli version {}; daemon version unavailable",
+                "gateway: {MANAGER} {}; control socket does not answer at {}; cli version {}; daemon version unavailable",
                 if status.installed {
                     "loaded"
                 } else {
@@ -4612,7 +4748,7 @@ fn gateway_findings(status: &GatewayStatus) -> Vec<Finding> {
             code: "gateway-draining".into(),
             severity: FindingSeverity::Error,
             message: format!("gateway is draining and refuses new sessions: {cause}"),
-            hint: "wait for launchd to restart the gateway; if it keeps draining: cowshed gateway stop && cowshed gateway start".into(),
+            hint: format!("wait for {MANAGER} to restart the gateway; if it keeps draining: cowshed gateway stop && cowshed gateway start"),
             path: Some(status.socket.clone()),
         });
     }
@@ -4901,151 +5037,6 @@ fn vnode_table_finding(
     })
 }
 
-/// `diskimagesiod` helpers that outlived their disk image, each still holding the 72 MiB of
-/// kernel mapping whose exhaustion fails every attach with error code 150. Only root can end
-/// them, so the finding names the pids and the command, and cowshed signals nothing itself. A
-/// pid is named only when two reads agree with no disk-image tool running; while one runs, a
-/// helper may be attaching, and the finding says so without naming any.
-fn orphaned_disk_image_helpers_finding(
-    reading: std::io::Result<cowshed_apfs::disk_image_helpers::HelperReading>,
-) -> Option<Finding> {
-    use cowshed_apfs::disk_image_helpers::HelperReading;
-    match reading {
-        Ok(HelperReading::Settled(orphans)) if orphans.is_empty() => None,
-        Ok(HelperReading::Settled(orphans)) => Some(Finding {
-            code: "orphaned-disk-image-helpers".into(),
-            severity: FindingSeverity::Warning,
-            message: orphans.to_string(),
-            hint: orphans.remedy(),
-            path: None,
-        }),
-        Ok(HelperReading::Busy { suspected: 0 }) => None,
-        Ok(HelperReading::Busy { suspected }) => Some(Finding {
-            code: "orphaned-disk-image-helpers".into(),
-            severity: FindingSeverity::Info,
-            message: format!(
-                "{suspected} diskimagesiod helper(s) serve no attached disk image, but a diskutil \
-                 or hdiutil was running, so they may still be attaching: no pid is named, \
-                 because killing a helper mid-attach leaks its device until reboot"
-            ),
-            hint: "cowshed doctor once no diskutil or hdiutil is running".into(),
-            path: None,
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => None,
-        Err(error) => Some(Finding {
-            code: "disk-image-helpers".into(),
-            severity: FindingSeverity::Warning,
-            message: format!(
-                "could not tell orphaned diskimagesiod helpers from the ones serving attached \
-                 disk images: {error}"
-            ),
-            hint: "ioreg -r -c DIDeviceIOUserClient -l | grep IOUserClientCreator".into(),
-            path: None,
-        }),
-    }
-}
-
-/// The host's disk-image device classes (attach_budget.rs): leaked image devices, user clients,
-/// volumes and media. Cowshed runs no DiskImages2 attach, so nothing is gated on them: a leaked
-/// image device warns and names what frees it. Departed volumes and media take no attach-pool
-/// slot, so [`departed_volume_references_finding`] reports them, never this finding.
-fn disk_image_attach_budget_finding(
-    reading: std::io::Result<cowshed_apfs::attach_budget::KernelReading>,
-) -> Option<Finding> {
-    match reading {
-        Ok(reading) => Some(Finding {
-            code: "disk-image-attach-budget".into(),
-            severity: if reading.is_leaking() {
-                FindingSeverity::Warning
-            } else {
-                FindingSeverity::Info
-            },
-            message: reading.to_string(),
-            hint: reading.remedy().into(),
-            path: None,
-        }),
-        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => None,
-        Err(error) => Some(Finding {
-            code: "disk-image-attach-budget".into(),
-            severity: FindingSeverity::Warning,
-            message: format!("could not read the disk-image device classes: {error}"),
-            hint: "ioclasscount AppleDiskImageDevice DIDeviceIOUserClient AppleAPFSVolume IOMedia"
-                .into(),
-            path: None,
-        }),
-    }
-}
-
-/// Fewer images than this left under the media cap warn: about ten workspaces with build volumes.
-const MEDIA_LOW_IMAGES: u64 = 20;
-
-/// The registered IOMedia against IOKit's match-notification ceiling (media_cap.rs), a soft one:
-/// cowshed's in-kernel attaches wait on no IOMedia notification, so verbs make room best effort
-/// and attach past it. A warning while fewer than [`MEDIA_LOW_IMAGES`] images fit, none past it.
-fn media_notification_cap_finding(
-    reading: std::io::Result<cowshed_apfs::media_cap::MediaReading>,
-) -> Option<Finding> {
-    use cowshed_apfs::media_cap::{MEDIA_CAP_HINT, NOTIFICATION_CAP};
-    match reading {
-        Ok(reading) => {
-            let left = reading.images_left(NOTIFICATION_CAP);
-            Some(Finding {
-                code: "media-notification-cap".into(),
-                severity: if left < MEDIA_LOW_IMAGES {
-                    FindingSeverity::Warning
-                } else {
-                    FindingSeverity::Info
-                },
-                message: format!(
-                    "{reading}; with the host's reserve that commits {} of IOKit's \
-                     {NOTIFICATION_CAP}-entry IOMedia match-notification queue (XNU \
-                     IOServiceUserNotification::kMaxOutstanding), room for {left} more image(s), \
-                     {} workspace(s) with a build volume. Past it an unfiltered IOMedia \
-                     notification misses matches; cowshed's in-kernel attaches wait on none, so a \
-                     verb makes room where it can and attaches anyway",
-                    reading.committed(),
-                    left / 2
-                ),
-                hint: if left < MEDIA_LOW_IMAGES {
-                    MEDIA_CAP_HINT.into()
-                } else {
-                    "nothing to free".into()
-                },
-                path: None,
-            })
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => None,
-        Err(error) => Some(Finding {
-            code: "media-notification-cap".into(),
-            severity: FindingSeverity::Warning,
-            message: format!(
-                "could not read the registered IOMedia and the running image attaches that \
-                 IOKit's match-notification cap is counted from: {error}"
-            ),
-            hint: "ioreg -r -c IOMedia -d 1 -w0 | grep -c '^+-o' counts the registered media"
-                .into(),
-            path: None,
-        }),
-    }
-}
-
-/// Departed APFS volumes and media the kernel has not freed (attach_budget.rs, `Departed`),
-/// read from the same snapshot as the attach pool. A warning from the first one, never an error:
-/// they take no attach-pool slot, so they stay out of `disk-image-attach-budget` and its remedy.
-/// What holds them is not assumed: the hint attributes them by registry ID and changes nothing
-/// (01a_apfs.md, "Spotlight media references").
-fn departed_volume_references_finding(
-    reading: &cowshed_apfs::attach_budget::KernelReading,
-) -> Option<Finding> {
-    reading.departed().map(|departed| Finding {
-        code: "departed-volume-references".into(),
-        severity: FindingSeverity::Warning,
-        message: departed.to_string(),
-        hint: cowshed_apfs::attach_budget::DEPARTED_ATTRIBUTION_HINT.into(),
-        path: None,
-    })
-}
-
 /// The System Settings pane a Developer Tools entry is added in.
 const DEVELOPER_TOOLS_PANE: &str =
     "open 'x-apple.systempreferences:com.apple.preference.security?Privacy_DevTools'";
@@ -5114,11 +5105,8 @@ async fn diagnose_host() -> Result<Vec<Finding>> {
     // Doctor reads the host it runs on: production's roots, and so production's names and sockets.
     let roots = CanonicalRoots::global();
     let plan = probe("host-storage", async {
-        waits_on(
-            format_args!("host-storage"),
-            "securityd (security find-generic-password, System.keychain) and launchd (system/dev.cowshed.storage)",
-        );
-        plan_host_setup(&home, CachesVolume::Keep).await
+        waits_on(format_args!("host-storage"), platform::HOST_STORAGE_PARTIES);
+        plan_host_setup(&home, CachesVolume::Keep, &ZfsRootSetup::Leave).await
     })
     .await;
     let mut findings = match plan {
@@ -5131,13 +5119,41 @@ async fn diagnose_host() -> Result<Vec<Finding>> {
             path: None,
         }],
     };
+    findings.extend(
+        probe_value("zfs-root", async {
+            use cowshed_core::storage::bootstrap::zfs_root::RootStep;
+            match cowshed_core::storage::directory::refused_roots() {
+                Ok(refused) => refused
+                    .into_iter()
+                    .filter_map(|step| match step {
+                        RootStep::Refuse { root, why, remedy } => Some(Finding {
+                            code: "zfs-root".into(),
+                            severity: FindingSeverity::Error,
+                            message: format!("{root}: {why}"),
+                            hint: format!("{remedy} && cowshed setup"),
+                            path: None,
+                        }),
+                        _ => None,
+                    })
+                    .collect(),
+                Err(error) => vec![Finding {
+                    code: "zfs-root".into(),
+                    severity: FindingSeverity::Error,
+                    message: format!("cannot read the ZFS roots that name this user: {error}"),
+                    hint: "cowshed doctor".into(),
+                    path: None,
+                }],
+            }
+        })
+        .await,
+    );
     findings.extend(probe_value("caches-volume", async { caches_volume_finding() }).await);
     findings.extend(probe_value("mbx", mbx_findings(&home)).await);
     let gateway = probe("gateway-status", async {
         waits_on(
             format_args!("gateway-status"),
             format_args!(
-                "launchd ({}), then the gateway daemon at {}",
+                "{MANAGER} ({}), then the gateway daemon at {}",
                 roots.namespace().launchd_label("gateway"),
                 roots.control_socket().display()
             ),
@@ -5163,14 +5179,15 @@ async fn diagnose_host() -> Result<Vec<Finding>> {
         }),
     }
     // Only a gateway that serves can measure: one that is down or silent is its own finding.
-    if serves {
+    // Only a platform that assesses a first launch has one to measure.
+    if serves && let Some(reading) = gateway_service::first_launch(&roots) {
         findings.push(first_launch_finding(
             probe("first-launch", async {
                 waits_on(
                     format_args!("first-launch"),
                     format_args!("the gateway daemon at {}", roots.control_socket().display()),
                 );
-                gateway_service::first_launch(&roots).await
+                reading.await
             })
             .await,
         ));
@@ -5179,25 +5196,7 @@ async fn diagnose_host() -> Result<Vec<Finding>> {
         format_args!("vnode-table"),
         cowshed_core::vnodes::VnodeTable::read,
     )));
-    findings.extend(orphaned_disk_image_helpers_finding(probe_sync(
-        format_args!("disk-image-helpers"),
-        cowshed_apfs::disk_image_helpers::OrphanedHelpers::read,
-    )));
-    // One snapshot answers both findings: departed volumes need no census of their own.
-    let classes = probe_sync(
-        format_args!("attach-budget"),
-        cowshed_apfs::attach_budget::read_kernel,
-    );
-    let departed = classes
-        .as_ref()
-        .ok()
-        .and_then(departed_volume_references_finding);
-    findings.extend(disk_image_attach_budget_finding(classes));
-    findings.extend(media_notification_cap_finding(probe_sync(
-        format_args!("media-notification-cap"),
-        cowshed_apfs::media_cap::read,
-    )));
-    findings.extend(departed);
+    findings.extend(platform::device_findings());
     // Inventory validates the existing store itself. A pending host setup action is a finding,
     // not permission to hide project state. One registry traversal supplies every view below.
     match probe("inventory", doctor_projects()).await {
@@ -5443,9 +5442,25 @@ where
 }
 
 pub async fn dispatch_and_shutdown<S, R, W, E>(
+    service: S,
+    cli: Cli,
+    stdin: R,
+    output: &mut Output<W, E>,
+) -> Result<DispatchExit>
+where
+    S: CliService,
+    R: AsyncRead + Send + 'static,
+    W: Write + Send,
+    E: Write + Send,
+{
+    dispatch_and_shutdown_with_step(service, cli, stdin, None, output).await
+}
+
+async fn dispatch_and_shutdown_with_step<S, R, W, E>(
     mut service: S,
     cli: Cli,
     stdin: R,
+    step: Option<&crate::install_basis::StepStart>,
     output: &mut Output<W, E>,
 ) -> Result<DispatchExit>
 where
@@ -5457,7 +5472,7 @@ where
     let primary = cowshed_os::timing::spanned(
         "cli",
         "dispatch",
-        dispatch(&mut service, cli, stdin, output),
+        dispatch_with_step(&mut service, cli, stdin, step, output),
     )
     .await;
     finish_dispatch(service, primary).await
@@ -5479,10 +5494,65 @@ async fn finish_dispatch<S: CliService>(
     }
 }
 
+/// Execute step 5 (fast-forward under the ref turn and optional retire) for an older build's
+/// declared land that resumed across a mid-gate daemon upgrade (`__land-step5`). Never re-runs the
+/// declared gate.
+pub(crate) async fn run_step5_handoff(
+    workspace: &str,
+    source_head: cowshed_core::api::dto::GitOid,
+    target_head: cowshed_core::api::dto::GitOid,
+    ref_turn: cowshed_core::api::dto::LandTurnName,
+    retire: bool,
+) -> Result<cowshed_core::api::dto::LandedReport> {
+    let cwd = std::env::current_dir().map_err(|error| {
+        CowshedError::environment_missing(
+            format!("cannot read current directory for step 5 hand-off: {error}"),
+            "run from the project checkout",
+        )
+    })?;
+    let scope = RecoveryScope::Workspaces(
+        [WorkspaceName::new(workspace)
+            .map_err(|error| CowshedError::usage(error.to_string(), "name a workspace"))?]
+        .into(),
+    );
+    let mut bridge = ActorBridge::open_existing(&cwd, scope).await?;
+    let outcome = async {
+        let report = bridge
+            .land(
+                workspace,
+                None,
+                LandOptions {
+                    retire,
+                    expected_source_head: Some(source_head),
+                    expected_target_head: Some(ExpectedRefHead::Oid(target_head)),
+                    ref_turn: Some(ref_turn),
+                    ..LandOptions::default()
+                },
+            )
+            .await?;
+        let LandReport::Landed(landed) = report else {
+            return Err(CowshedError::internal(format!(
+                "step 5 hand-off of {workspace} answered {report:?}, not a landed report"
+            )));
+        };
+        if landed.retired {
+            bridge.reconcile_gateway().await?;
+        }
+        Ok(landed)
+    }
+    .await;
+    let shutdown = bridge.shutdown().await;
+    match (outcome, shutdown) {
+        (Ok(landed), Ok(())) => Ok(landed),
+        (Err(error), _) | (Ok(_), Err(error)) => Err(error),
+    }
+}
+
 pub(crate) async fn run_bridge_command<R, W, E>(
     cli: Cli,
     prepared: PreparedProject,
     stdin: R,
+    step: Option<&crate::install_basis::StepStart>,
     output: &mut Output<W, E>,
 ) -> Result<DispatchExit>
 where
@@ -5527,23 +5597,30 @@ where
     let root = &resolved.root;
     // An adoption that recorded only its intent has nothing to unbind, and opening it would
     // resume it; unadopt discards it before any opening (02_workspaces.md, "Checkout layouts").
-    if matches!(&cli.command, Command::Unadopt(_))
-        && let Some(repo) = ProjectRuntime::discard_intent_only_adoption(root, None).await?
-    {
-        if cli.global.json {
-            output.success(EmptyResult {}).map_err(output_error)?;
+    if let Command::Unadopt(args) = &cli.command {
+        let requested_repo_id = args.repo_id.as_deref().map(os_repo_id_ref).transpose()?;
+        if let Some(repo) =
+            ProjectRuntime::discard_intent_only_adoption(root, requested_repo_id.as_ref(), None)
+                .await?
+        {
+            if cli.global.json {
+                output.success(EmptyResult {}).map_err(output_error)?;
+            }
+            output
+                .guidance(&format!(
+                    "discarded the unfinished adoption of {repo}: it had recorded its intent and \
+                     nothing else"
+                ))
+                .map_err(output_error)?;
+            return Ok(success());
         }
-        output
-            .guidance(&format!(
-                "discarded the unfinished adoption of {repo}: it had recorded its intent and \
-                 nothing else"
-            ))
-            .map_err(output_error)?;
-        return Ok(success());
     }
     let mode = runtime_open_mode(&cli.command);
     let requested_repo_id = runtime_open_repo_id(&cli.command)?;
     if mode == RuntimeOpenMode::Provision {
+        // A filesystem no store of this platform serves is the caller's mistake: refused before
+        // host setup can prompt for or create anything.
+        cowshed_core::runtime::require_platform_filesystem(runtime_open_filesystem(&cli.command))?;
         let mut setup = NativeAdoptHostSetup::for_canonical_home()?;
         let _ = prepare_adopt_host_storage(&mut setup, output).await?;
     }
@@ -5555,7 +5632,14 @@ where
         };
     let open_span = cowshed_os::timing::span("cli", "open");
     let bridge = match mode {
-        RuntimeOpenMode::Provision => ActorBridge::open_for_adopt(root, requested_repo_id).await,
+        RuntimeOpenMode::Provision => {
+            ActorBridge::open_for_adopt(
+                root,
+                requested_repo_id,
+                runtime_open_filesystem(&cli.command),
+            )
+            .await
+        }
         RuntimeOpenMode::ExistingOnly => {
             ActorBridge::open_existing(root, runtime_recovery_scope(&cli.command)?).await
         }
@@ -5582,7 +5666,7 @@ where
         .await;
         finish_dispatch(bridge, primary).await
     } else {
-        dispatch_and_shutdown(bridge, cli, stdin, output).await
+        dispatch_and_shutdown_with_step(bridge, cli, stdin, step, output).await
     }
 }
 
@@ -5781,32 +5865,64 @@ mod tests {
         }
     }
 
-    /// Only a fresh `adopt --re-adopt` that names no repository asks the store for main's recorded
-    /// primary. A resumed one is named by its journal, `--repo-id` names its own, and a plain adopt
-    /// or any other verb derives nothing from the marker.
-    #[test]
-    fn only_a_fresh_re_adoption_without_a_repo_id_binds_the_recorded_primary() {
-        let binds = |argv: &[&str], resuming| {
-            let cli = crate::args::parse_args(argv.iter().copied()).expect("a valid command line");
-            binds_re_adoption_primary(&cli.command, resuming)
-        };
-        assert!(binds(&["adopt", "--re-adopt"], false));
-        assert!(binds(&["adopt", "checkout", "--re-adopt"], false));
-        for (argv, resuming) in [
-            (&["adopt", "--re-adopt"][..], true),
-            (&["adopt", "checkout", "--re-adopt"], true),
-            (&["adopt", "--re-adopt", "--repo-id", "acme/widget"], false),
-            (&["adopt", "--re-adopt", "--repo-id", "acme/widget"], true),
-            (&["adopt"], false),
-            (&["adopt", "--repo-id", "acme/widget"], false),
-            (&["mount", "main", "--repo-id", "acme/widget"], false),
-        ] {
-            assert!(
-                !binds(argv, resuming),
-                "{argv:?} (resuming: {resuming}) must not bind the recorded primary"
+    //#region smoo/cowshed!n/re-adoption-cli
+    proptest::proptest! {
+        // 02_workspaces.md, "Re-adoption", steps 1 and 5: only a fresh replacement
+        // without an explicit repo id binds the recorded primary, with or without a checkout.
+        #[test]
+        fn only_a_fresh_re_adoption_without_a_repo_id_binds_the_recorded_primary(
+            checkout in proptest::option::of("[a-z][a-z0-9-]{0,12}"),
+            repo in proptest::option::of("[a-z]+/[a-z]+"),
+            re_adopt in proptest::bool::ANY,
+            resuming in proptest::bool::ANY,
+        ) {
+            let mut argv = vec!["adopt"];
+            argv.extend(checkout.as_deref());
+            if re_adopt {
+                argv.push("--re-adopt");
+            }
+            if let Some(repo) = repo.as_deref() {
+                argv.extend(["--repo-id", repo]);
+            }
+            let cli = crate::args::parse_args(argv).expect("adopt parses");
+            proptest::prop_assert_eq!(
+                binds_re_adoption_primary(&cli.command, resuming),
+                re_adopt && !resuming && repo.is_none()
             );
         }
+
+        // The removal hint carries exactly the returned paths, in order, even in quiet mode.
+        #[test]
+        fn re_adoption_guidance_names_exactly_the_retained_paths(
+            retained in proptest::collection::vec("/store/[a-z]+/retained/[a-z0-9.-]+", 1..9),
+            replacement in "[a-f0-9]{32}",
+            quiet in proptest::bool::ANY,
+        ) {
+            let report = ReAdoption {
+                replacement: WorkspaceIncarnation::new(&replacement).expect("incarnation"),
+                retained: retained.iter().map(PathBuf::from).collect(),
+            };
+            let mut output = Output::new(Vec::new(), Vec::new(), quiet);
+            report_re_adoption(&mut output, &report).expect("write re-adoption guidance");
+            let (stdout, stderr) = output.into_inner();
+            proptest::prop_assert!(stdout.is_empty());
+            let stderr = String::from_utf8(stderr).expect("guidance is UTF-8");
+            let mut account = stderr.lines();
+            let hint = account.next_back().expect("one removal hint");
+            let named: Vec<&str> = hint.strip_prefix("next: rm -R -- ")
+                .expect("explicit removal command").split_whitespace().collect();
+            let expected: Vec<&str> = retained.iter().map(String::as_str).collect();
+            proptest::prop_assert_eq!(named.as_slice(), expected.as_slice());
+            if quiet {
+                proptest::prop_assert!(account.next().is_none());
+            } else {
+                proptest::prop_assert!(account.next().is_some_and(|line| line.contains(&replacement)));
+                let lines: Vec<_> = account.filter_map(|line| line.strip_prefix("  ")).collect();
+                proptest::prop_assert_eq!(lines, expected);
+            }
+        }
     }
+    //#endregion smoo/cowshed!n/re-adoption-cli
 
     /// A manager that answers every call with the refusal a daemon of another build gives, and
     /// reports what it was asked.
@@ -6112,7 +6228,8 @@ mod tests {
             }
         }
 
-        /// The operator's coordinator over a real controller connection to `job`'s router.
+        /// The operator's coordinator over the in-process controller pair a `cowshed exec` holds to
+        /// `job`'s router: its connection shares this runtime, and so the paused clock.
         async fn coordinator(job: &Arc<ScriptedJob>) -> Coordinator {
             let repo_id = RepoId::parse("acme/widget").expect("repo");
             let (router, mut commands) =
@@ -6131,14 +6248,17 @@ mod tests {
                 }
             });
             let (client, server) = std::os::unix::net::UnixStream::pair().expect("socket pair");
-            tokio::spawn(serve_controller_connection(
+            let local_waits = cowshed_core::api::server::LocalWaitCauses::default();
+            tokio::spawn(serve_controller_connection_in_process(
                 server.into(),
                 ConnectionAuthority::Coordinator { repo_id },
                 router,
+                local_waits.clone(),
             ));
-            let (cowshed, token) = cowshed_core::Cowshed::connect(client.into())
-                .await
-                .expect("handshake");
+            let (cowshed, token) =
+                cowshed_core::Cowshed::connect_in_process(client.into(), local_waits)
+                    .await
+                    .expect("handshake");
             let project = cowshed.open("/w/widget").await.expect("open");
             cowshed.coordinator(&project, token).expect("coordinator")
         }
@@ -6157,6 +6277,7 @@ mod tests {
                     stderr_copy: None,
                     admission_key: None,
                     class: cowshed_core::api::ExecClass::Background,
+                    lander: None,
                     want: None,
                     hold: false,
                     scope: cowshed_core::api::ExecScope::Workspace,
@@ -6613,185 +6734,6 @@ mod tests {
         assert_eq!(older.code, "first-launch-unmeasured");
         assert_eq!(older.severity, FindingSeverity::Warning);
         assert_eq!(older.hint, "cowshed setup");
-    }
-
-    #[test]
-    fn doctor_reports_the_disk_image_classes_and_warns_on_a_leaked_device() {
-        use cowshed_apfs::attach_budget::{
-            ClassCount, DEPARTED_ATTRIBUTION_HINT, KernelReading, LEAKED_DEVICES_HINT,
-        };
-        let count = |instances, registered| ClassCount {
-            instances,
-            registered,
-        };
-        // This host at its first 150 on 2026-10-10, and just after the reboot.
-        let leaking_host = KernelReading {
-            image_devices: count(1090, 66),
-            user_clients: count(1077, 66),
-            apfs_volumes: count(1065, 81),
-            media: count(1075, 80),
-        };
-        let rebooted_host = KernelReading {
-            image_devices: count(178, 178),
-            user_clients: count(178, 178),
-            apfs_volumes: count(193, 193),
-            media: count(185, 185),
-        };
-        let classes = |reading: KernelReading| {
-            disk_image_attach_budget_finding(Ok(reading)).expect("the classes are always reported")
-        };
-
-        let fresh = classes(rebooted_host);
-        assert_eq!(fresh.code, "disk-image-attach-budget");
-        assert_eq!(fresh.severity, FindingSeverity::Info);
-        assert_eq!(fresh.hint, "nothing to free");
-        assert!(
-            fresh.message.starts_with(
-                "AppleDiskImageDevice 178 instances, 178 registered, 0 leaked; DIDeviceIOUserClient"
-            ),
-            "{fresh:?}"
-        );
-        // Leaked image devices warn and name what frees them; nothing is ever an error.
-        let leaked = classes(leaking_host);
-        assert_eq!(leaked.severity, FindingSeverity::Warning);
-        assert_eq!(leaked.hint, LEAKED_DEVICES_HINT);
-        assert!(
-            leaked
-                .message
-                .starts_with("AppleDiskImageDevice 1090 instances, 66 registered, 1024 leaked"),
-            "{leaked:?}"
-        );
-
-        let linux = std::io::Error::new(std::io::ErrorKind::Unsupported, "no classes");
-        assert!(disk_image_attach_budget_finding(Err(linux)).is_none());
-        let refused = std::io::Error::other("IOServiceMatching refused");
-        let unread = disk_image_attach_budget_finding(Err(refused)).expect("a failed read");
-        assert_eq!(unread.severity, FindingSeverity::Warning);
-
-        // Departed volumes are a warning of their own whose hint attributes them.
-        let departed = departed_volume_references_finding(&leaking_host)
-            .expect("departed volumes are a finding");
-        assert_eq!(departed.code, "departed-volume-references");
-        assert_eq!(departed.severity, FindingSeverity::Warning);
-        assert!(
-            departed
-                .message
-                .starts_with("984 departed AppleAPFSVolume and 995 departed IOMedia instances: "),
-            "{departed:?}"
-        );
-        assert_eq!(departed.hint, DEPARTED_ATTRIBUTION_HINT);
-        assert_eq!(departed.path, None);
-
-        // The first departed instance of either class warns, and the device classes do not move
-        // for it.
-        for (reading, counts) in [
-            (
-                KernelReading {
-                    apfs_volumes: count(194, 193),
-                    ..rebooted_host
-                },
-                "1 departed AppleAPFSVolume and 0 departed IOMedia instances: ",
-            ),
-            (
-                KernelReading {
-                    media: count(186, 185),
-                    ..rebooted_host
-                },
-                "0 departed AppleAPFSVolume and 1 departed IOMedia instances: ",
-            ),
-        ] {
-            let first = departed_volume_references_finding(&reading)
-                .expect("the first departed instance is a finding");
-            assert_eq!(first.severity, FindingSeverity::Warning);
-            assert!(first.message.starts_with(counts), "{first:?}");
-            let unmoved = classes(reading);
-            assert_eq!(unmoved.severity, FindingSeverity::Info);
-            assert_eq!(unmoved.hint, "nothing to free");
-        }
-        // Nothing departed, nothing to report.
-        assert!(departed_volume_references_finding(&rebooted_host).is_none());
-
-        // A warning never makes the host unhealthy: only an error does.
-        assert!(doctor_report(vec![departed, leaked]).healthy);
-    }
-
-    /// The media finding counts what making room counts, warns while few images fit, past the
-    /// ceiling too, never errs, and says nothing to free while many fit.
-    #[test]
-    fn doctor_reports_the_media_notification_cap_and_what_frees_media() {
-        use cowshed_apfs::media_cap::{MEDIA_CAP_HINT, MediaReading};
-        let finding = |registered| {
-            media_notification_cap_finding(Ok(MediaReading {
-                registered,
-                attaching: 0,
-            }))
-            .expect("a reading is always reported")
-        };
-        // 16 media for the host's own disks are committed too.
-        let roomy = finding(900);
-        assert_eq!(roomy.code, "media-notification-cap");
-        assert_eq!(roomy.severity, FindingSeverity::Info);
-        assert_eq!(roomy.hint, "nothing to free");
-        assert!(
-            roomy.message.starts_with(
-                "900 IOMedia registered (subclasses included) and 0 image attach(es) running; \
-                 with the host's reserve that commits 916 of IOKit's 1024-entry"
-            ) && roomy
-                .message
-                .contains("room for 35 more image(s), 17 workspace(s)"),
-            "{roomy:?}"
-        );
-        let low = finding(960);
-        assert_eq!(low.severity, FindingSeverity::Warning);
-        assert_eq!(low.hint, MEDIA_CAP_HINT);
-        assert!(low.message.contains("room for 15 more image(s)"), "{low:?}");
-        let full = finding(1_100);
-        assert_eq!(full.severity, FindingSeverity::Warning);
-        assert_eq!(full.hint, MEDIA_CAP_HINT);
-        assert!(
-            full.message.contains("room for 0 more image(s)"),
-            "{full:?}"
-        );
-        assert_eq!(
-            media_notification_cap_finding(Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "linux"
-            ))),
-            None
-        );
-    }
-
-    #[test]
-    fn doctor_names_orphaned_disk_image_helpers_and_the_root_command() {
-        use cowshed_apfs::disk_image_helpers::{HelperReading, OrphanedHelpers};
-        use std::collections::BTreeSet;
-        let helpers = BTreeSet::from([4353, 25101, 75251]);
-        let orphans = OrphanedHelpers::among(&helpers, &BTreeSet::from([25101]));
-        let finding =
-            orphaned_disk_image_helpers_finding(Ok(HelperReading::Settled(orphans.clone())))
-                .expect("orphans are a finding");
-        assert_eq!(finding.code, "orphaned-disk-image-helpers");
-        assert_eq!(finding.severity, FindingSeverity::Warning);
-        assert_eq!(finding.hint, "sudo kill -9 4353 75251");
-        assert!(finding.message.contains("(pid 4353, 75251)"), "{finding:?}");
-
-        // While a disk-image tool runs, no pid is named.
-        let busy = orphaned_disk_image_helpers_finding(Ok(HelperReading::from_reads(
-            (orphans.clone(), true),
-            (orphans, false),
-        )))
-        .expect("suspects are said");
-        assert_eq!(busy.severity, FindingSeverity::Info);
-        assert!(!busy.message.contains("4353"), "{busy:?}");
-        assert!(!busy.hint.contains("kill"), "{busy:?}");
-
-        let served = OrphanedHelpers::among(&helpers, &helpers);
-        assert!(orphaned_disk_image_helpers_finding(Ok(HelperReading::Settled(served))).is_none());
-        let linux = std::io::Error::new(std::io::ErrorKind::Unsupported, "no helpers");
-        assert!(orphaned_disk_image_helpers_finding(Err(linux)).is_none());
-        let refused = std::io::Error::other("proc_pidpath(1): refused");
-        let finding = orphaned_disk_image_helpers_finding(Err(refused)).expect("a failed read");
-        assert_eq!(finding.code, "disk-image-helpers");
     }
 
     /// Compile-visible seam over core's `StdinSource`: every variant must name the CLI flag that
@@ -7427,68 +7369,6 @@ mod tests {
         }
     }
 
-    /// The build-cache volume reports with the store's findings, each naming the observed and
-    /// canonical paths and prescribing `cowshed setup` (01a_apfs.md, "Dedicated build-cache
-    /// volume").
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn the_build_cache_volume_reports_the_store_findings_at_its_mountpoint() {
-        let name = cowshed_core::storage::bootstrap::APFS_BUILD_CACHE_VOLUME;
-        let canonical = Path::new(BUILD_CACHE_MOUNTPOINT);
-        let observed = PathBuf::from("/Volumes/cowshed.build-cache");
-        let cells = [
-            (VolumeState::MountedValid, "host-volume", "mounted at"),
-            (VolumeState::Absent, "host-volume-absent", "absent"),
-            (VolumeState::Detached, "mount", "not mounted"),
-            (
-                VolumeState::MountedIncomplete,
-                "marker",
-                "marker missing or invalid",
-            ),
-            (
-                VolumeState::MisMounted {
-                    mounted_at: observed.clone(),
-                },
-                "mount",
-                "/Volumes/cowshed.build-cache",
-            ),
-        ];
-        for (state, code, says) in cells {
-            let findings = host_storage_findings(&HostSetupPlan {
-                actions: vec![HostAction::EncryptVolume {
-                    name: name.into(),
-                    uuid: "BC-UUID".into(),
-                    size_bytes: 4096,
-                }],
-                volumes: vec![planned_volume(name, VolumeRole::BuildCache, state.clone())],
-                requires_authorization: true,
-                non_destructive: true,
-            });
-            let volume = findings
-                .iter()
-                .find(|finding| finding.message.starts_with(&format!("{name}:")))
-                .unwrap_or_else(|| panic!("a finding for {state:?}"));
-            assert_eq!(volume.code, code, "{}", volume.message);
-            assert_eq!(volume.path.as_deref(), Some(canonical));
-            assert!(volume.message.contains(says), "{}", volume.message);
-            assert!(
-                volume.message.contains(&canonical.display().to_string()),
-                "{}",
-                volume.message
-            );
-            if state != VolumeState::MountedValid {
-                assert_eq!(volume.hint, "cowshed setup");
-            }
-            assert!(
-                findings
-                    .iter()
-                    .any(|finding| finding.code == "host-filevault"
-                        && finding.message.contains(name)
-                        && finding.hint == "cowshed setup")
-            );
-        }
-    }
-
     #[test]
     fn setup_required_report_emits_json_findings_and_environment_exit() {
         let plan = HostSetupPlan {
@@ -7555,6 +7435,8 @@ mod tests {
             scheduling: None,
             pending_install: false,
             land_turns: Vec::new(),
+            waiting_installs: Vec::new(),
+            parked_asks: Vec::new(),
             land_turns_error: None,
         };
 
@@ -7586,6 +7468,8 @@ mod tests {
             scheduling: None,
             pending_install: false,
             land_turns: Vec::new(),
+            waiting_installs: Vec::new(),
+            parked_asks: Vec::new(),
             land_turns_error: None,
         });
         let draining = findings
@@ -7612,11 +7496,17 @@ mod tests {
             scheduling: None,
             pending_install: false,
             land_turns: Vec::new(),
+            waiting_installs: Vec::new(),
+            parked_asks: Vec::new(),
             land_turns_error: None,
         });
         assert_eq!(gateway[0].code, "gateway-down");
         assert_eq!(gateway[0].severity, FindingSeverity::Error);
-        assert!(gateway[0].message.contains("launchd loaded"));
+        assert!(
+            gateway[0].message.contains(&format!("{MANAGER} loaded")),
+            "{}",
+            gateway[0].message
+        );
         assert!(gateway[0].message.contains("gateway.sock"));
         assert_eq!(
             gateway[0].hint,
@@ -8085,7 +7975,8 @@ mod tests {
         cowshed_core::storage::bootstrap::write_owner_marker(&store.join(owner)).unwrap();
         let image = sessions.join(format!("{workspace}.dmg"));
         std::fs::write(&image, b"image").unwrap();
-        let mut sidecar = serde_json::json!({
+        // A sidecar names its own platform and is valid by that, whatever host walks the store.
+        let sidecar = serde_json::json!({
             "version": 1,
             "repoId": format!("{owner}/{repo}"),
             "workspace": workspace,
@@ -8104,10 +7995,6 @@ mod tests {
                 "stale": false
             }
         });
-        if !cfg!(target_os = "macos") {
-            sidecar["platform"] = serde_json::json!("linux");
-            sidecar.as_object_mut().unwrap().remove("portBlock");
-        }
         std::fs::write(
             format!("{}.grants.json", image.display()),
             serde_json::to_vec(&sidecar).unwrap(),
@@ -8191,6 +8078,93 @@ mod tests {
                 && warning.contains(&branched.branches[0].branch),
             "{warning}"
         );
+    }
+
+    /// `ActorBridge::coordinator` lends `&Coordinator` so callers can derive handles (`Project`,
+    /// `WorkspaceHandle`, `JobHandle`) that hold clones of the shared `ActorRuntime`. Shutting
+    /// down the bridge must close its controller connection even while such a handle is still in
+    /// scope, rather than waiting forever for the last sender to drop.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn actor_bridge_shutdown_closes_connection_while_derived_handle_lives() {
+        use cowshed_core::api::operations::{self, ProjectOpened, encode_result};
+        use cowshed_core::api::server::{
+            ConnectionAuthority, LocalWaitCauses, RouterHandle, RouterResponse,
+            serve_controller_connection_in_process,
+        };
+        use cowshed_core::repository::{BoundIdentity, RepositoryBinding};
+        use std::num::NonZeroUsize;
+        use std::os::fd::OwnedFd;
+
+        let repo_id = RepoId::parse("fixture/shutdown").expect("repo id");
+        let (client, server) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let (router, mut commands) = RouterHandle::channel(NonZeroUsize::MIN);
+        let local_waits = LocalWaitCauses::default();
+        let connection = tokio::spawn(serve_controller_connection_in_process(
+            OwnedFd::from(server),
+            ConnectionAuthority::Coordinator {
+                repo_id: repo_id.clone(),
+            },
+            router,
+            local_waits.clone(),
+        ));
+        let (cowshed, token) =
+            cowshed_core::Cowshed::connect_in_process(OwnedFd::from(client), local_waits)
+                .await
+                .expect("connect in-process");
+
+        let binding = Arc::new(
+            RepositoryBinding::new(vec![BoundIdentity {
+                repo_id: repo_id.clone(),
+                remote_name: None,
+                remote_url: None,
+                primary: true,
+            }])
+            .expect("binding"),
+        );
+        let open_reply = ProjectOpened {
+            repo_id: repo_id.clone(),
+            binding,
+            git_root: Arc::from(Path::new("/tmp/fixture-project")),
+            store_root: Arc::from(Path::new("/tmp/fixture-store")),
+            substrate: Some(cowshed_core::api::StoreSubstrate::Directory),
+        };
+        let serve_open = tokio::spawn(async move {
+            let command = commands.recv().await.expect("project.open command");
+            let (_, reply) = command.into_parts();
+            let result = encode_result::<operations::ProjectOpen>(&open_reply).expect("encode");
+            let _ = reply.send(Ok(RouterResponse::json(result)));
+        });
+        let project = cowshed
+            .open("/tmp/fixture-project")
+            .await
+            .expect("open project");
+        serve_open.await.expect("serve open");
+        let coordinator = cowshed.coordinator(&project, token).expect("coordinator");
+        drop(cowshed);
+
+        // Keep a handle derived from the connection alive across `bridge.shutdown()`, matching
+        // any caller that holds a `WorkspaceHandle` or `JobHandle` from `bridge.coordinator()`.
+        let derived = project;
+        let bridge = ActorBridge {
+            coordinator: Some(coordinator),
+            connection: Some(connection),
+            runtime: None,
+            backend: GatewayStoreBackend::Directory,
+        };
+
+        // A shutdown that waited on the derived handle's sender would never return: the leg's
+        // no-progress bound, not a clock here, decides that hang.
+        bridge
+            .shutdown()
+            .await
+            .expect("ActorBridge::shutdown closes its connection while derived handles live");
+
+        // Any later call on the stale derived handle fails at once rather than waiting.
+        let Err(error) = derived.list(None).await else {
+            panic!("stale handle after shutdown must fail");
+        };
+        assert_eq!(error.code, ErrorCode::EnvironmentMissing, "{error:?}");
     }
 }
 

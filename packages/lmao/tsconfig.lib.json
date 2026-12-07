@@ -1,7 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "rootDir": "src",
+    "rootDir": ".",
     "outDir": "dist/ts",
     "tsBuildInfoFile": "dist/ts/tsconfig.lib.tsbuildinfo",
     "emitDeclarationOnly": false,
@@ -11,9 +11,12 @@
     "skipLibCheck": true,
     "customConditions": []
   },
-  "include": ["src/**/*.ts"],
-  "exclude": ["src/**/__tests__/**", "src/**/*.test.ts", "src/**/*.spec.ts"],
+  "include": ["src/**/*.ts", "crates/lmao-core/schema/*.ts"],
+  "exclude": ["src/**/__tests__/**", "src/**/*.test.ts", "src/**/*.spec.ts", "src/test-suite-tracer.ts"],
   "references": [
+    {
+      "path": "../aspects/tsconfig.lib.json"
+    },
     {
       "path": "../validation/tsconfig.lib.json"
     },

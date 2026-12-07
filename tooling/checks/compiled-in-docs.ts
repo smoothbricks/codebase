@@ -21,8 +21,8 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { posix, relative, resolve } from 'node:path';
 import {
-  type CompiledCargoInput,
   cargoSourceIndex,
+  type CompiledCargoInput,
   compiledInFiles,
 } from '../../packages/nx-plugin/src/cargo-source-hash.ts';
 import { freshIndexedFileData } from '../../packages/nx-plugin/src/workspace-index.ts';

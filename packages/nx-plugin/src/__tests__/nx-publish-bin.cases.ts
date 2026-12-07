@@ -25,13 +25,15 @@ it('the emitted publisher stores a missing key, counts a stored one without arch
   try {
     const puts: { path: string; bytes: number }[] = [];
     const stored = new Set<string>();
-    // The store's protocol (03_caches.md): a stored key answers GET 200 and PUT 409. 'race' is a key stored between the
-    // publisher's GET and its PUT; 'refuse' is a store that declines the upload.
+    const probes: string[] = [];
+    // The store's protocol (03_caches.md): a stored key answers HEAD 200 and PUT 409. 'race' is a key stored between the
+    // publisher's HEAD and its PUT; 'refuse' is a store that declines the upload.
     let answer: 'store' | 'race' | 'refuse' = 'store';
     const server = Bun.serve({
       hostname: '127.0.0.1',
       port: 0,
       async fetch(request) {
+        if (request.method !== 'PUT') probes.push(request.method);
         const key = new URL(request.url).pathname;
         if (request.method === 'PUT') {
           const body = await request.arrayBuffer();
@@ -49,7 +51,7 @@ it('the emitted publisher stores a missing key, counts a stored one without arch
     const environment = {
       ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('NX_'))),
       NX_SELF_HOSTED_REMOTE_CACHE_SERVER: new URL('nx', server.url).href,
-      NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY: 'true',
+      NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB: '1',
     };
     async function run(args: readonly string[], stdin?: string) {
       const child = Bun.spawn(['node', ...args], {
@@ -108,7 +110,7 @@ local.cache.cache.put("accepted-fixture", "passed", ["result.txt"], 0);
       expect(puts).toHaveLength(1);
       expect(puts[0]?.path).toBe('/nx/v1/cache/accepted-fixture');
       expect(puts[0]?.bytes).toBeGreaterThan(0);
-      expect(environment.NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY).toBe('true');
+      expect(environment.NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB).toBe('1');
 
       // A stored key is asked for first, counted, and never archived: no second PUT reaches the store.
       const again = await run([executable, 'publish', root, hashes]);
@@ -116,12 +118,26 @@ local.cache.cache.put("accepted-fixture", "passed", ["result.txt"], 0);
       expect(again.stdout).toBe('{"published":0,"existing":1,"skipped":0}\n');
       expect(puts).toHaveLength(1);
 
-      // A key stored between the GET and the PUT answers 409: counted as existing, the store's archive kept.
+      // Keys are looked up in chunks; a list past the first chunk keeps every key's own result: the one key the
+      // checkout holds, at index 120, is found stored, and the 149 it does not hold are skipped.
+      const spread = Array.from({ length: 150 }, (_, index) =>
+        index === 120 ? 'accepted-fixture' : `absent-${index}`,
+      );
+      const spreadList = join(root, 'spread.json');
+      await writeFile(spreadList, JSON.stringify(spread));
+      const chunked = await run([executable, 'publish', root, spreadList]);
+      expect(chunked.status, chunked.stderr).toBe(0);
+      expect(chunked.stdout).toBe('{"published":0,"existing":1,"skipped":149}\n');
+      expect(puts).toHaveLength(1);
+
+      // A key stored between the HEAD and the PUT answers 409: counted as existing, the store's archive kept.
       answer = 'race';
       const raced = await run([executable, 'publish', root, hashes]);
       expect(raced.status, raced.stderr).toBe(0);
       expect(raced.stdout).toBe('{"published":0,"existing":1,"skipped":0}\n');
       expect(puts).toHaveLength(2);
+      // Every key was asked for by HEAD, a membership check, never by a GET that reads the archive.
+      expect(new Set(probes)).toEqual(new Set(['HEAD']));
 
       stored.clear();
       answer = 'refuse';
@@ -141,7 +157,7 @@ local.cache.cache.put("accepted-fixture", "passed", ["result.txt"], 0);
 /** Each Nx version the cache adapter declares, as the repository installs it (packages/nx-23.2.1 holds 23.2.1). */
 const DECLARED_NX = [
   ['23.2.1', join(repository, 'packages/nx-23.2.1/node_modules/nx-23.2.1')],
-  ['24.0.3', join(repository, 'node_modules/nx')],
+  ['24.0.6', join(repository, 'node_modules/nx')],
 ] as const;
 
 /** A fixture of the store's protocol (03_caches.md): a key is stored once, a stored key is served whole. */
@@ -251,7 +267,7 @@ for (const [version, installed] of DECLARED_NX) {
         ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('NX_') && key !== 'CI')),
         NX_DAEMON: 'false',
         NX_NO_CLOUD: 'true',
-        NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY: 'true',
+        NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB: '1',
       };
       const terminal = 'passed ✓\n\u001b[32mgreen\u001b[0m\n';
       const adapter = await readFile(join(packageRoot, 'runtime/nx-publish/cache_adapter.js'), 'utf8');
@@ -377,12 +393,13 @@ for (const [version, installed] of DECLARED_NX) {
       NX_TUI: 'false',
       NX_ISOLATE_PLUGINS: 'false',
     };
-    // The landed run reads no project cache: stock 23.2.1 ignores READ_ONLY and would store its own results, so the store
-    // holds only what the publisher sent. The publish and the other checkout read it, read-only, as every job does.
+    // The landed run reads no project cache: stock 23.2.1 does not read the store bound and would store every result of
+    // its own, so the store holds only what the publisher sent. The publish and the other checkout read it under the
+    // bound every job carries.
     const reading = {
       ...base,
       NX_SELF_HOSTED_REMOTE_CACHE_SERVER: origin,
-      NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY: 'true',
+      NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB: '1',
     };
     async function run(cwd: string, env: Record<string, string | undefined>, args: readonly string[]) {
       const child = Bun.spawn(['node', ...args], { cwd, env, stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' });

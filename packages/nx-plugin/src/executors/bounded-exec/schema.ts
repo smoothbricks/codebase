@@ -1,17 +1,42 @@
+import type { MutationReportTool } from './capture.js';
+
 /**
  * A command and the bounds that end it. At least one bound is required: a run with neither would block Nx forever.
  * A test target names only `idleTimeoutMs` (`bounded-test-policy.ts`); `timeoutMs` is for commands that report no
  * tests, whose only progress is exiting.
  */
-export type BoundedExecOptions = BoundedExecCommand & BoundedExecBounds;
+export type BoundedExecOptions = ShellBoundedExecOptions | NativeBoundedExecOptions;
+export type ShellBoundedExecOptions = BoundedExecCommand & BoundedExecBounds & { nativeTest?: undefined };
+export type NativeBoundedExecOptions = Omit<
+  BoundedExecCommand,
+  'command' | 'fixtureCommand' | 'fixtureTimeoutMs' | 'unitsCommand'
+> & {
+  /** Omit to run nextest directly, or name a launcher that reads this invocation's fixture metadata. */
+  command?: string;
+  nativeTest: NativeTestOptions;
+};
+
+export interface NativeTestOptions {
+  /** Cargo package/target/feature/profile selection, passed to nextest's binaries-only build. */
+  cargoArgs: readonly string[];
+  /** Shared nextest run/list selection, e.g. filterset, partition, profile or ignored mode. */
+  selectionArgs?: readonly string[];
+  /** Nextest run-only arguments, e.g. fail-fast policy or output options. */
+  runArgs?: readonly string[];
+}
 
 export type BoundedExecBounds =
-  | { timeoutMs: number; idleTimeoutMs?: number }
-  | { timeoutMs?: undefined; idleTimeoutMs: number };
+  { timeoutMs: number; idleTimeoutMs?: number } | { timeoutMs?: undefined; idleTimeoutMs: number };
 
 export interface BoundedExecCommand {
   command: string;
   cwd?: string;
+  /**
+   * The mutation tool whose report this run captures (`mutation-report.ts`): a private directory per spawn, named by
+   * `BOUNDED_EXEC_MUTATION_REPORT_DIR` inside the executor's scratch, and its report handed to Nx as the execution's
+   * `mutationReport` task-result artifact once the run's processes are retired. No declared output is written.
+   */
+  mutationReport?: MutationReportTool;
   env?: Record<string, string>;
   /** Absolute wall-clock ceiling: a backstop against an unbounded run, not a performance budget. */
   timeoutMs?: number;
@@ -53,6 +78,12 @@ export interface BoundedExecCommand {
    * use. Its failure fails the run before anything is reserved.
    */
   unitsCommand?: string;
+  /**
+   * The command's tests clone templates into fixtures under the system temporary directory: the executor makes the
+   * task's template directory there, names it in `BOUNDED_EXEC_TEMPLATE_DIR`, and removes it when the task ends, as it
+   * does the fixture scratch, so no run's templates are left for a sweep. Refused without `fixtureCommand`.
+   */
+  templateClones?: boolean;
   /**
    * The most threads or processes the command runs at once, which is how many CPU tokens it asks
    * its live parent pool for. Absent, the runner in the command decides:

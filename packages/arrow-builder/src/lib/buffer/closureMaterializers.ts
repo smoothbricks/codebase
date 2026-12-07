@@ -281,10 +281,7 @@ export interface ClosureExtensionHooks {
 export function materializeColumnBufferClass(
   plan: ColumnAccessorPlan,
   hooks?: ClosureExtensionHooks,
-): new (
-  requestedCapacity: number,
-  ...ctorArgs: unknown[]
-) => AnyColumnBuffer {
+): new (requestedCapacity: number, ...ctorArgs: unknown[]) => AnyColumnBuffer {
   const inits: BufferInit[] = [];
   const closureInit = hooks?.closureInit;
 

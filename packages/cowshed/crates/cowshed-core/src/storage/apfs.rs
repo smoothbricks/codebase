@@ -45,6 +45,8 @@ pub struct ApfsSubstrateConfig {
     /// The gateway control socket a release nudges (05_gateway.md, "Deleting released images");
     /// with none, the entry waits in `.deleting` for a gateway's start.
     pub cleanup: Option<std::sync::Arc<Path>>,
+    /// Grace window for unforced APFS detach before escalating to forced unmount on `Release`.
+    pub detach_grace: cowshed_apfs::DetachGrace,
 }
 
 impl ApfsSubstrateConfig {
@@ -59,6 +61,7 @@ impl ApfsSubstrateConfig {
             checkout_path: checkout_path.into(),
             capacity: DEFAULT_IMAGE_CAPACITY,
             cleanup: None,
+            detach_grace: cowshed_apfs::DetachGrace::default(),
         }
     }
 
@@ -464,12 +467,23 @@ pub enum Labelled {
 /// Synchronous macOS/filesystem boundary. Implementations must use the primitives in
 /// `cowshed_apfs`; the storage executor calls this trait only through [`ApfsBlockingLane`].
 pub trait ApfsExecutionHost: Send + Sync + 'static {
-    /// Whether this host's workspaces are kernel volumes with physical identity: a label, a
-    /// device, a capacity and block statistics. A directory store has none of them, so the
-    /// executor and the runtime skip only the cosmetic steps (volume labels, volume sampling)
-    /// that exist for physical volumes; every physical claim such a host is asked for anyway is
-    /// refused with [`ApfsStorageError::Unsupported`].
-    const HAS_PHYSICAL_VOLUMES: bool = true;
+    /// Whether this host's workspaces are image files attached as kernel devices: a label, a
+    /// device and an extent map. A directory host has none of them, whatever its store, so the
+    /// executor and the runtime skip the steps that exist for images (volume labels, extent
+    /// proofs, seed compaction). Asked of the host, never of its type: a platform whose native
+    /// host serves images for one project and datasets for another answers per project. What a
+    /// host's payloads can do beyond that is its [`Self::substrate`]'s to say
+    /// (`StoreSubstrate::supports`, `has_volumes`), and an operation a host is asked for without
+    /// having it is refused with [`ApfsStorageError::Unsupported`].
+    fn has_physical_volumes(&self) -> bool {
+        true
+    }
+    /// What this host keeps a payload as. The image host answers APFS; a directory host answers
+    /// from the store it was built over, where a ZFS dataset is a volume with a capacity and
+    /// block statistics and a plain directory is not.
+    fn substrate(&self) -> crate::api::dto::StoreSubstrate {
+        crate::api::dto::StoreSubstrate::Apfs
+    }
     type LockGuard: Send + 'static;
     /// The holder census of this host's store ([`crate::census::CensusScope`]), built once when
     /// the host is.
@@ -634,11 +648,16 @@ pub trait ApfsExecutionHost: Send + Sync + 'static {
         attachment: Self::Attachment,
         intent: DetachIntent,
     ) -> Result<(), ApfsStorageError>;
+    /// Repair `workspace`'s mount where the host can: release a mount the kernel no longer
+    /// honours, or mount again a dataset whose mount was lost. Answers whether it mounted the
+    /// workspace; a heal that mounts it has advanced its grant revision first, from its record
+    /// under the held image lock, since that mount is its attach (05_gateway.md, "every attach
+    /// advances").
     fn heal_mount(
         &self,
         workspace: &LifecycleWorkspace,
         mount_point: &Path,
-    ) -> Result<(), ApfsStorageError>;
+    ) -> Result<bool, ApfsStorageError>;
     /// Whether `workspace` already stands as [`Substrate::ensure_mounted`] leaves it, read without
     /// changing anything: mounted at `mount_point` from its own image with its owners honoured,
     /// carrying its marker, published as mounted, and its checkout's build link, when it has one,
@@ -653,7 +672,10 @@ pub trait ApfsExecutionHost: Send + Sync + 'static {
     /// its mount is not as [`Substrate::ensure_mounted`] leaves it ([`Self::mount_settled`]): its
     /// volume, or the build volume its checkout links, lost a mount no cowshed release made, as a
     /// restart of `fseventsd` took about 100 on 2026-11-10 (05_gateway.md, "Lost mounts"). `None`
-    /// for a settled workspace and for a detached one, which holds nothing to lose.
+    /// for a settled workspace and for a detached one, which holds nothing to lose. A store of
+    /// ZFS datasets answers the dataset whose mount record stands while the kernel has it
+    /// mounted nowhere, as a pool import that mounted nothing leaves it; a store of plain
+    /// directories has no kernel mount to lose.
     fn lost_mount(
         &self,
         workspace: &LifecycleWorkspace,
@@ -678,6 +700,12 @@ pub trait ApfsExecutionHost: Send + Sync + 'static {
         workspace: &LifecycleWorkspace,
         checkout: &Path,
     ) -> Result<(), ApfsStorageError>;
+    /// Remove what project `repo`'s payloads leave of their own once every one is reclaimed, for
+    /// its unbinding: nothing for images or directories; a dataset project's containers
+    /// (01b_zfs.md, "One pool, one root"). Something still in them refuses, named, while the
+    /// project is bound, for the same removal to retry. Required, never defaulted: a host that
+    /// answers for others must ask the one it is.
+    fn release_project_containers(&self, repo: &RepoId) -> Result<(), ApfsStorageError>;
     /// Detach every build volume `workspace`'s checkout owns, kept whole for its next mount,
     /// once the checkout itself is detached: a detached workspace holds none of its images
     /// (02_workspaces.md, "Attach and detach"). Its next mount mounts the volume again
@@ -779,6 +807,14 @@ pub trait ApfsExecutionHost: Send + Sync + 'static {
         retired: &RetiredRef,
     ) -> Result<(), ApfsStorageError>;
     fn list(&self, repo: &RepoId) -> Result<Vec<StorageFact>, ApfsStorageError>;
+    /// The identity `name` is published under now, read from its own record only: no mount and
+    /// no sibling is read. `None` when the name is not published (no canonical record, or one
+    /// still `PendingFence`).
+    fn published_workspace(
+        &self,
+        repo: &RepoId,
+        name: &WorkspaceName,
+    ) -> Result<Option<LifecycleWorkspace>, ApfsStorageError>;
     /// Revalidate one published workspace's identity and mount without reading sibling records.
     fn workspace_mount_state(
         &self,
@@ -869,6 +905,14 @@ pub enum ApfsStorageError {
     /// an unbinding took the workspace away with it.
     #[error("workspace image lock {0} is gone: the workspace was retired or its project unbound")]
     WorkspaceGone(PathBuf),
+    /// A ZFS clone depends on its origin snapshot, so a payload other payloads were forked from
+    /// cannot be retired or destroyed while they live (09_substrates.md, "The clone-origin
+    /// dependency"). `forks` names each dependent dataset.
+    #[error("{} still has {} it: {}", payload.display(), if forks.len() == 1 { "a fork that depends on" } else { "forks that depend on" }, forks.join(", "))]
+    DependentForks {
+        payload: PathBuf,
+        forks: Vec<String>,
+    },
     #[error("lifecycle conflict: {0}")]
     Conflict(#[from] super::lifecycle::Conflict),
     #[error("derived APFS state is inconsistent: {0}")]
@@ -897,11 +941,11 @@ pub enum ApfsStorageError {
     },
     #[error("unexpected lifecycle operation result")]
     UnexpectedResult,
-    /// A physical-volume operation asked of a backend whose workspaces are not kernel volumes.
-    #[error("{backend} storage does not support {operation}")]
+    /// A physical-volume operation asked of a host whose substrate has none.
+    #[error("{substrate} storage does not support {operation}")]
     Unsupported {
-        backend: &'static str,
-        operation: &'static str,
+        substrate: crate::api::dto::StoreSubstrate,
+        operation: crate::api::dto::SubstrateOperation,
     },
     #[error("invalid APFS lifecycle plan: {0}")]
     InvalidPlan(&'static str),
@@ -1054,6 +1098,20 @@ fn held_by(holds: &[cowshed_os::process::Holder]) -> String {
     }
 }
 
+/// What the payload at `image` is, by its place in its project's store: `main.dmg` is main, an
+/// image under `sessions` a workspace, and every other one a build volume.
+fn payload_kind(image: &Path) -> &'static str {
+    if image.file_name() == Some(std::ffi::OsStr::new("main.dmg")) {
+        "main"
+    } else if image
+        .components()
+        .any(|part| part.as_os_str() == crate::repository::SESSIONS_DIRECTORY)
+    {
+        "workspace"
+    } else {
+        "build volume"
+    }
+}
 /// [`ApfsStorageError::BuildVolumeHeld`] said by what holds the volume: a job admitted on it
 /// (its hold file's holders), else the processes that have it open, else neither, visibly.
 fn build_volume_held(
@@ -1062,20 +1120,21 @@ fn build_volume_held(
     holds: &[cowshed_os::process::Holder],
     open: &[cowshed_os::process::Holder],
 ) -> String {
+    let kind = payload_kind(image);
     let image = image.display();
     match (holds.is_empty(), open.is_empty()) {
         (false, _) => format!(
-            "build volume {image} is held by a job admitted on it: {} is held by {}{}",
+            "{kind} {image} is held by a job admitted on it: {} is held by {}{}",
             hold.display(),
             crate::build_volume::nx::Holders(holds),
             open_in(open)
         ),
         (true, false) => format!(
-            "build volume {image} is in use: it is open in {}",
+            "{kind} {image} is in use: it is open in {}",
             crate::build_volume::nx::Holders(open)
         ),
         (true, true) => format!(
-            "build volume {image} is in use, but no process of this user holds {} or has the volume open",
+            "{kind} {image} is in use, but no process of this user holds {} or has the volume open",
             hold.display()
         ),
     }
@@ -1083,7 +1142,6 @@ fn build_volume_held(
 
 /// What to do about a [`ApfsStorageError::BuildVolumeHeld`]: end the process that has it, or
 /// wait for it. Nothing about the store needs repair.
-#[cfg(target_os = "macos")]
 pub(crate) fn build_volume_held_hint(
     holds: &[cowshed_os::process::Holder],
     open: &[cowshed_os::process::Holder],
@@ -1197,7 +1255,6 @@ where
     /// [`ApfsStorageError::ImageLocksHeld`] instead of waiting: a pass finishing another process's
     /// residue runs so, since it never waits while it holds an intent lease (01_storage.md,
     /// "Lock order").
-    #[cfg(target_os = "macos")]
     pub(crate) fn take_image_locks(&mut self, mode: LockMode) -> LockMode {
         std::mem::replace(&mut self.image_lock_mode, mode)
     }
@@ -1205,7 +1262,6 @@ where
     /// Wait until no other process holds any of `locks`, then let go of them at once. Only a caller
     /// holding no intent lease waits (`_unleased`), so a verb on a name whose residue that caller
     /// would finish is never refused that name's lease meanwhile (01_storage.md, "Lock order").
-    #[cfg(target_os = "macos")]
     pub(crate) async fn wait_for_image_locks(
         &self,
         _unleased: super::recovery::Unleased<'_>,
@@ -1985,7 +2041,7 @@ where
                     ExistingLocks::Held(_guard) => {
                         host.recover_pending(&config, locks)?;
                         settle_mount(host.as_ref(), &config, &workspace, MountIntent::default())
-                            .map(Some)
+                            .map(|settled| Some(settled.into_mount_point()))
                     }
                     ExistingLocks::Absent(lock) => Err(ApfsStorageError::WorkspaceGone(lock)),
                     ExistingLocks::Busy => {
@@ -2047,7 +2103,6 @@ where
 
     /// [`ApfsExecutionHost::lost_mount`] for `workspace`, read without its lock: what `doctor`
     /// reports, never what a remount acts on.
-    #[cfg(target_os = "macos")]
     pub(crate) async fn lost_mount(
         &self,
         workspace: &LifecycleWorkspace,
@@ -2088,7 +2143,6 @@ where
     /// [`Self::mount_without_waiting`], and a mount that needs the held lock waits for it in
     /// `flock` once it has said on stderr which processes hold it. The wait has no deadline of
     /// its own: the supervisor manager's start bound is its only one.
-    #[cfg(target_os = "macos")]
     pub(crate) async fn mount_for_supervisor(
         &self,
         workspace: &LifecycleWorkspace,
@@ -2126,8 +2180,30 @@ where
                 };
                 host.recover_pending(&config, locks)?;
                 settle_mount(host.as_ref(), &config, &workspace, MountIntent::default())
+                    .map(MountSettled::into_mount_point)
             })
             .await
+    }
+
+    /// [`Substrate::ensure_mounted`], answering whether this call attached the workspace or found
+    /// it mounted: an attach of a mounted workspace attaches nothing (02_workspaces.md), so what
+    /// follows an attach is decided here, under the lock, never from a read made before it.
+    pub(crate) async fn ensure_attached(
+        &self,
+        workspace: &LifecycleWorkspace,
+        intent: MountIntent,
+    ) -> Result<MountSettled, ApfsStorageError> {
+        let lock_paths = vec![workspace_lock_path(
+            &self.config,
+            workspace.repo(),
+            workspace.name(),
+        )?];
+        let workspace = workspace.clone();
+        let holding = LockHolding::of(LockOperation::Mount, workspace.name());
+        self.dispatch_with_locks(lock_paths, holding, true, move |host, config| {
+            settle_mount(host.as_ref(), &config, &workspace, intent)
+        })
+        .await
     }
 
     async fn execute<P: ImmutablePlan>(&self, plan: &P) -> Result<Applied, ApfsStorageError> {
@@ -2176,7 +2252,6 @@ where
             })
             .await
     }
-    #[cfg(any(target_os = "macos", test))]
     /// Runs a non-lifecycle metadata mutation while holding the same hardened image lock used by
     /// APFS lifecycle operations. The job's result is deliberately opaque to this layer so callers
     /// can preserve their own error taxonomy while lock acquisition remains an APFS concern.
@@ -2198,7 +2273,6 @@ where
     /// same image lock lifecycle operations take: a re-adoption's retention and its build
     /// replacement's publication happen under main's lock, so staging collection, which takes
     /// it too before it acts, never interleaves with them.
-    #[cfg(target_os = "macos")]
     pub(crate) async fn dispatch_on_host_with_image_lock<T, F>(
         &self,
         lock_path: PathBuf,
@@ -2295,17 +2369,9 @@ where
         workspace: &LifecycleWorkspace,
         intent: MountIntent,
     ) -> Result<PathBuf, Self::Error> {
-        let lock_paths = vec![workspace_lock_path(
-            &self.config,
-            workspace.repo(),
-            workspace.name(),
-        )?];
-        let workspace = workspace.clone();
-        let holding = LockHolding::of(LockOperation::Mount, workspace.name());
-        self.dispatch_with_locks(lock_paths, holding, true, move |host, config| {
-            settle_mount(host.as_ref(), &config, &workspace, intent)
-        })
-        .await
+        self.ensure_attached(workspace, intent)
+            .await
+            .map(MountSettled::into_mount_point)
     }
 
     async fn unmount(&self, workspace: &LifecycleWorkspace) -> Result<(), Self::Error> {
@@ -3136,7 +3202,7 @@ fn stage_captured_clone<H: ApfsExecutionHost>(
     // here: its first mutation, whatever and wherever it is, makes APFS copy the whole extent list
     // it shares with its source, and that copy lands where the clone is first written, never under
     // its source's image lock.
-    if H::HAS_PHYSICAL_VOLUMES && !resuming {
+    if host.has_physical_volumes() && !resuming {
         let proven = timed_apfs_step("canonical", "extent-proof", || {
             host.require_forkable_image(canonical_image, None)
                 .map_err(|error| {
@@ -3154,7 +3220,7 @@ fn stage_captured_clone<H: ApfsExecutionHost>(
             );
         }
     }
-    if resuming && H::HAS_PHYSICAL_VOLUMES {
+    if resuming && host.has_physical_volumes() {
         // A crash-left payload is not a retained proof of its current write generation.
         host.require_forkable_image(canonical_image, None)
             .map_err(|error| {
@@ -3343,7 +3409,7 @@ fn commit_prepared_clone<H: ApfsExecutionHost>(
             )
         })
     })?;
-    if H::HAS_PHYSICAL_VOLUMES {
+    if host.has_physical_volumes() {
         timed_apfs_step("canonical", "publication-extent-proof", || {
             host.require_forkable_image(&image, Some(&stage.mount_point)).map_err(|error| {
                 ApfsStorageError::Host(format!(
@@ -3399,24 +3465,65 @@ pub enum Remount {
     Locked { device: String },
 }
 
-/// Settle `workspace`'s mount under its image lock, which the caller holds: heal a mount the
+/// How [`settle_mount`] left a workspace mounted at its mount point.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum MountSettled {
+    /// This settle attached and mounted it, and advanced its grant revision.
+    Attached(PathBuf),
+    /// It already stood mounted: nothing was attached or advanced.
+    Standing(PathBuf),
+}
+
+impl MountSettled {
+    pub(crate) fn into_mount_point(self) -> PathBuf {
+        match self {
+            Self::Attached(mount_point) | Self::Standing(mount_point) => mount_point,
+        }
+    }
+}
+
+/// Settle `requested`'s mount under its image lock, which the caller holds: heal a mount the
 /// kernel no longer honours, mount a detached image, validate the marker, and settle the
-/// checkout's build link. Answers the mount point.
+/// checkout's build link. Answers the mount point and whether this settle attached it.
+///
+/// The caller read `requested` before it took the lock, and a grant change or another process's
+/// attach may have advanced its revision since; the settle acts on the identity published under
+/// the lock (09_substrates.md, "Lock, recover, reread, revalidate"). Only the attach here
+/// advances the revision (05_gateway.md, "every attach advances"): a workspace another process
+/// mounted first is settled as it stands, and an attach of a mounted workspace attaches nothing
+/// (02_workspaces.md).
 fn settle_mount<H: ApfsExecutionHost>(
     host: &H,
     config: &ApfsSubstrateConfig,
-    workspace: &LifecycleWorkspace,
+    requested: &LifecycleWorkspace,
     intent: MountIntent,
-) -> Result<PathBuf, ApfsStorageError> {
-    let mount_point = mount_point(config, workspace)?;
-    host.heal_mount(workspace, &mount_point)?;
+) -> Result<MountSettled, ApfsStorageError> {
+    let workspace = published_now(host, requested)?;
+    let mount_point = mount_point(config, &workspace)?;
+    let canonical = canonical_image_path(config, &workspace)?;
+    // The branch that issues a mount advances the revision, before the mount: the heal of a
+    // dataset whose mount was lost (05_gateway.md, "Lost mounts") reports that it did, and the
+    // attach below does it here. A process that dies in between leaves an advance nothing
+    // attached for, which costs a session reinstall, where the reverse order would leave a mount
+    // whose attach no revision recorded, fenced by its session's tombstone.
+    let healed = host.heal_mount(&workspace, &mount_point)?;
+    let workspace = if healed {
+        published_now(host, &workspace)?
+    } else {
+        workspace
+    };
+    let workspace = &workspace;
     let state = host.workspace_mount_state(workspace)?;
     if matches!(state, MountState::Mounted { .. }) {
         host.validate_marker(&mount_point, &MarkerExpectation::owned(config, workspace))?;
         host.ensure_linked_build_volume(workspace, &mount_point)?;
-        return Ok(mount_point);
+        return Ok(if healed {
+            MountSettled::Attached(mount_point)
+        } else {
+            MountSettled::Standing(mount_point)
+        });
     }
-    let canonical = canonical_image_path(config, workspace)?;
+    let workspace = &advance_revision(host, &canonical, workspace)?;
     let attachment = host.attach_mounted(
         &canonical,
         &mount_point,
@@ -3430,7 +3537,43 @@ fn settle_mount<H: ApfsExecutionHost>(
     }
     host.retain_mounted(workspace, attachment)?;
     host.ensure_linked_build_volume(workspace, &mount_point)?;
-    Ok(mount_point)
+    Ok(MountSettled::Attached(mount_point))
+}
+
+/// `requested` as its record publishes it now. The incarnation is the volume: a revision a
+/// grant change or an attach advanced names the same one, and another incarnation, or none,
+/// is not the workspace the caller asked for.
+pub(crate) fn published_now<H: ApfsExecutionHost>(
+    host: &H,
+    requested: &LifecycleWorkspace,
+) -> Result<LifecycleWorkspace, ApfsStorageError> {
+    host.published_workspace(requested.repo(), requested.name())?
+        .filter(|published| published.incarnation() == requested.incarnation())
+        .ok_or(ApfsStorageError::InvalidPlan("workspace is not published"))
+}
+
+/// Advance `workspace`'s grant revision by one in its record at `canonical`, its grants kept as
+/// they stand, under the held image lock, and answer the workspace as its record now publishes it.
+pub(crate) fn advance_revision<H: ApfsExecutionHost>(
+    host: &H,
+    canonical: &Path,
+    workspace: &LifecycleWorkspace,
+) -> Result<LifecycleWorkspace, ApfsStorageError> {
+    let revision = workspace
+        .revision()
+        .get()
+        .checked_add(1)
+        .map(Revision::new)
+        .ok_or(ApfsStorageError::InvalidPlan("grant revision overflow"))?;
+    host.publish_metadata(
+        canonical,
+        workspace,
+        revision,
+        MetadataPolicy::Preserve,
+        None,
+        Some(canonical),
+    )?;
+    published_now(host, workspace)
 }
 
 fn detach_after_failure<H: ApfsExecutionHost, T>(
@@ -3890,15 +4033,34 @@ mod tests {
         );
         let unseen = held(Vec::new(), Vec::new());
         assert!(unseen.contains("no process of this user holds"), "{unseen}");
-        #[cfg(target_os = "macos")]
-        {
-            let hint = build_volume_held_hint(&[], &[holder(64266, "cat /tmp/fifo")]);
-            assert_eq!(
-                hint,
-                "end pid 64266 (cat /tmp/fifo) or wait for it to exit, then retry"
-            );
-            assert!(!hint.contains("repair"), "{hint}");
+        let hint = build_volume_held_hint(&[], &[holder(64266, "cat /tmp/fifo")]);
+        assert_eq!(
+            hint,
+            "end pid 64266 (cat /tmp/fifo) or wait for it to exit, then retry"
+        );
+        assert!(!hint.contains("repair"), "{hint}");
+        let main_open = ApfsStorageError::BuildVolumeHeld {
+            image: PathBuf::from("/store/acme/widget/main.dmg"),
+            hold: PathBuf::from("/store/acme/widget/main.dmg.hold"),
+            holds: Vec::new(),
+            open: vec![holder(64266, "cat /tmp/fifo")],
         }
+        .to_string();
+        assert_eq!(
+            main_open,
+            "main /store/acme/widget/main.dmg is in use: it is open in pid 64266 (cat /tmp/fifo)"
+        );
+        let workspace_open = ApfsStorageError::BuildVolumeHeld {
+            image: PathBuf::from("/store/acme/widget/sessions/raven.dmg"),
+            hold: PathBuf::from("/store/acme/widget/sessions/raven.dmg.hold"),
+            holds: Vec::new(),
+            open: vec![holder(64266, "cat /tmp/fifo")],
+        }
+        .to_string();
+        assert!(
+            workspace_open.starts_with("workspace /store/acme/widget/sessions/raven.dmg is in use"),
+            "{workspace_open}"
+        );
     }
 
     fn identity() -> OperationIdentity {

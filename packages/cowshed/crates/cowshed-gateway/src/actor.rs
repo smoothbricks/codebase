@@ -10,7 +10,6 @@ use cowshed_os::fork_lock::{self, Fenced};
 use http::{Method, StatusCode};
 use thiserror::Error;
 use tokio::{
-    net::{TcpListener, UnixListener},
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::timeout,
@@ -204,6 +203,7 @@ impl Gateway {
         }
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
+            crate::session_endpoint::prepare(&config)?;
             config.validate()?;
             config.validate_host_cache_layout()?;
             let connector: Arc<dyn UpstreamConnector> = Arc::new(SystemConnector::new(
@@ -290,6 +290,7 @@ impl Gateway {
         sim_runner: Arc<dyn SimRunner>,
         audit_tail: Option<AuditTailHandle>,
     ) -> Result<Self, GatewayError> {
+        crate::session_endpoint::prepare(&config)?;
         config.validate()?;
         // Before anything binds: a session restored later claims its carried listener rather
         // than racing the connections queued on it with a bind of its own.
@@ -351,6 +352,13 @@ impl Gateway {
         let cleanup = Arc::new(std::sync::OnceLock::new());
         let control = match &config.control_socket {
             Some(path) => {
+                let handoff = path
+                    .parent()
+                    .map(|dir| dir.join(crate::land_turn::HANDOFF_FILE_NAME));
+                let land_turns = crate::land_turn::LandTurns::start_adopted(
+                    handoff.as_deref(),
+                    config.bounded_turn_deadline,
+                );
                 match ControlRuntime::start(
                     path,
                     config.authorized_control_uid,
@@ -364,12 +372,16 @@ impl Gateway {
                         ram_leases: crate::ram_lease::Records::beside(path),
                         first_launch: config.first_launch.clone(),
                         disk_leases: crate::disk_lease::DiskLeases::start(config.disk_lease),
-                        land_turns: crate::land_turn::LandTurns::start(),
+                        land_turns,
+                        gate_watch: crate::gate_watch::GateWatch::new(),
+                        run_root: path.parent().map(|store| store.join("run")),
                         task_server: crate::task_server::TaskServer::start(config.task_server),
                         cleanup: Arc::clone(&cleanup),
                     },
                     config.control_tcp.as_ref(),
-                ) {
+                )
+                .await
+                {
                     Ok(control) => Some(control),
                     Err(error) => {
                         let _ = handle.send(Command::ForceStop).await;
@@ -1131,7 +1143,7 @@ struct Actor {
     /// The workspace listeners an install carried across the restart, by address, until a
     /// restored session claims each ([`Actor::bind_endpoint`]). Fenced: a peer observes their
     /// release, since the connections queued on one are reset when it closes.
-    carried: HashMap<std::net::SocketAddr, Fenced<TcpListener>>,
+    carried: HashMap<std::net::SocketAddr, Fenced<std::net::TcpListener>>,
 }
 
 impl Actor {
@@ -1329,7 +1341,7 @@ impl Actor {
             return Err(GatewayError::Draining);
         }
         session.validate()?;
-        self.config.validate_session_endpoint(&session)?;
+        crate::session_endpoint::validate_session(&self.config, &session)?;
         let signer = CaSigner::parse(&session.ca)?;
         if !self.sessions.contains_key(&session.workspace_id)
             && self.sessions.len() >= self.config.limits.max_sessions
@@ -1360,11 +1372,11 @@ impl Actor {
             if let Some(current) = previous.as_mut() {
                 current.quiesce().await;
             }
-            match self.bind_endpoint(&session.endpoint) {
+            match self.bind_endpoint(&session.endpoint).await {
                 Ok(listener) => listener,
                 Err(error) => {
                     if let Some(mut current) = previous.take() {
-                        let restored = self.bind_endpoint(&current.endpoint)?;
+                        let restored = self.bind_endpoint(&current.endpoint).await?;
                         self.attach_listener(&workspace_id, &mut current, restored);
                         self.sessions.insert(workspace_id, current);
                     }
@@ -1372,7 +1384,7 @@ impl Actor {
                 }
             }
         } else {
-            match self.bind_endpoint(&session.endpoint) {
+            match self.bind_endpoint(&session.endpoint).await {
                 Ok(listener) => listener,
                 Err(error) => {
                     if let Some(current) = previous.take() {
@@ -1565,7 +1577,7 @@ impl Actor {
     /// A session's listener: the one an install carried across the restart for its address,
     /// when there is one, so the connections queued on it meanwhile are served; else a fresh
     /// bind (05_gateway.md "An install never refuses a client connection").
-    fn bind_endpoint(
+    async fn bind_endpoint(
         &mut self,
         endpoint: &WorkspaceEndpoint,
     ) -> Result<BoundListener, GatewayError> {
@@ -1574,7 +1586,7 @@ impl Actor {
         {
             return Ok(BoundListener::Tcp(carried));
         }
-        bind_endpoint(endpoint)
+        bind_endpoint(endpoint).await
     }
 
     /// As a drain begins, give the install restarting this gateway a duplicate of every TCP
@@ -2071,7 +2083,7 @@ impl Actor {
             return;
         }
         let repo_id = session.repo_id.clone();
-        if is_nx && intent.method != Method::GET && intent.method != Method::PUT {
+        if is_nx && !crate::nx_cache::serves(&intent.method) {
             self.refuse_nx(
                 &workspace_id,
                 &intent,
@@ -2079,7 +2091,7 @@ impl Actor {
                     status: AuditStatus::Denied,
                     classification: "nx-method-denied",
                     detail: None,
-                    message: "Nx cache accepts only GET and PUT",
+                    message: "Nx cache accepts only GET, HEAD and PUT",
                 },
                 reply,
             )
@@ -3024,8 +3036,8 @@ fn build_seed(
                     .ok_or(("Nx cache path is invalid", None))?;
                 let backend =
                     nx_backend.ok_or(("project Nx cache backend is unavailable", None))?;
-                if intent.method != Method::GET && intent.method != Method::PUT {
-                    return Err(("Nx cache accepts only GET and PUT", None));
+                if !crate::nx_cache::serves(&intent.method) {
+                    return Err(("Nx cache accepts only GET, HEAD and PUT", None));
                 }
                 (
                     backend.target(),
@@ -3173,7 +3185,7 @@ fn audit_unavailable(status: StatusCode) -> AdmissionError {
 /// has closed its copies, so no fresh bind meets them.
 async fn take_carried_listeners(
     config: &GatewayConfig,
-) -> HashMap<std::net::SocketAddr, Fenced<TcpListener>> {
+) -> HashMap<std::net::SocketAddr, Fenced<std::net::TcpListener>> {
     #[cfg(target_os = "macos")]
     if let Some(path) = config.listener_handoff.clone() {
         let taken = tokio::task::spawn_blocking(move || crate::listener_handoff::take(&path))
@@ -3193,11 +3205,8 @@ async fn take_carried_listeners(
         let mut carried = HashMap::new();
         for (address, listener) in taken {
             // Already close-on-exec: the handoff received it under the fork lock.
-            match listener
-                .set_nonblocking(true)
-                .and_then(|()| TcpListener::from_std(listener))
-            {
-                Ok(listener) => {
+            match listener.set_nonblocking(true) {
+                Ok(()) => {
                     carried.insert(address, Fenced::new(listener));
                 }
                 Err(error) => cowshed_os::eprintln!(
@@ -3218,52 +3227,200 @@ async fn take_carried_listeners(
     HashMap::new()
 }
 
-fn bind_tcp(address: std::net::SocketAddr) -> std::io::Result<Fenced<TcpListener>> {
-    Fenced::create(|| {
-        let listener = std::net::TcpListener::bind(address)?;
-        listener.set_nonblocking(true)?;
-        TcpListener::from_std(listener)
-    })
-}
-
-fn bind_unix(path: &Path) -> std::io::Result<Fenced<UnixListener>> {
-    Fenced::create(|| {
-        let listener = std::os::unix::net::UnixListener::bind(path)?;
-        listener.set_nonblocking(true)?;
-        UnixListener::from_std(listener)
-    })
-}
-
-/// Socket accept and close-on-exec publication share the fork lock; waiting holds no guard.
-pub(crate) async fn accept_locked<T>(
-    mut accept: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<T>>,
-) -> std::io::Result<T> {
-    std::future::poll_fn(|context| match fork_lock::create(|| Ok(accept(context))) {
-        Ok(result) => result,
-        Err(error) => std::task::Poll::Ready(Err(error)),
+async fn bind_tcp(address: std::net::SocketAddr) -> std::io::Result<Fenced<std::net::TcpListener>> {
+    tokio::task::spawn_blocking(move || {
+        Fenced::create(|| {
+            let listener = std::net::TcpListener::bind(address)?;
+            listener.set_nonblocking(true)?;
+            Ok(listener)
+        })
     })
     .await
+    .map_err(|error| std::io::Error::other(format!("tcp bind task failed: {error}")))?
+}
+
+async fn bind_unix(path: &Path) -> std::io::Result<Fenced<std::os::unix::net::UnixListener>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        Fenced::create(|| {
+            let listener = std::os::unix::net::UnixListener::bind(&path)?;
+            listener.set_nonblocking(true)?;
+            Ok(listener)
+        })
+    })
+    .await
+    .map_err(|error| std::io::Error::other(format!("unix bind task failed: {error}")))?
+}
+
+struct SharedListener<L>(Arc<Fenced<L>>);
+
+impl<L: std::os::fd::AsRawFd> std::os::fd::AsRawFd for SharedListener<L> {
+    fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+pub(crate) trait StdAccept: std::os::fd::AsRawFd + Send + Sync + 'static {
+    type StdStream: Send + 'static;
+    type AsyncStream;
+    type Addr: Send + 'static;
+
+    fn accept_std(&self) -> std::io::Result<(Self::StdStream, Self::Addr)>;
+    fn set_nonblocking(stream: &Self::StdStream) -> std::io::Result<()>;
+    fn into_async(stream: Self::StdStream) -> std::io::Result<Self::AsyncStream>;
+}
+
+impl StdAccept for std::net::TcpListener {
+    type StdStream = std::net::TcpStream;
+    type AsyncStream = tokio::net::TcpStream;
+    type Addr = std::net::SocketAddr;
+
+    fn accept_std(&self) -> std::io::Result<(Self::StdStream, Self::Addr)> {
+        self.accept()
+    }
+
+    fn set_nonblocking(stream: &Self::StdStream) -> std::io::Result<()> {
+        stream.set_nonblocking(true)
+    }
+
+    fn into_async(stream: Self::StdStream) -> std::io::Result<Self::AsyncStream> {
+        tokio::net::TcpStream::from_std(stream)
+    }
+}
+
+impl StdAccept for std::os::unix::net::UnixListener {
+    type StdStream = std::os::unix::net::UnixStream;
+    type AsyncStream = tokio::net::UnixStream;
+    type Addr = std::os::unix::net::SocketAddr;
+
+    fn accept_std(&self) -> std::io::Result<(Self::StdStream, Self::Addr)> {
+        self.accept()
+    }
+
+    fn set_nonblocking(stream: &Self::StdStream) -> std::io::Result<()> {
+        stream.set_nonblocking(true)
+    }
+
+    fn into_async(stream: Self::StdStream) -> std::io::Result<Self::AsyncStream> {
+        tokio::net::UnixStream::from_std(stream)
+    }
+}
+
+struct Accepted<L: StdAccept> {
+    stream: L::StdStream,
+    addr: L::Addr,
+}
+
+/// Keeps listener readiness on the runtime thread while running the `accept` syscall and its
+/// close-on-exec marking under `fork_lock::create` on the blocking pool. Retaining the in-flight
+/// `JoinHandle` across `tokio::select!` turns keeps [`Self::accept`] cancel-safe when another
+/// select arm fires mid-accept.
+pub(crate) struct AsyncAccept<L: StdAccept> {
+    listener: tokio::io::unix::AsyncFd<SharedListener<L>>,
+    pending: Option<JoinHandle<std::io::Result<Accepted<L>>>>,
+}
+
+impl<L: StdAccept> AsyncAccept<L> {
+    pub(crate) fn new(listener: Fenced<L>) -> std::io::Result<Self> {
+        Ok(Self {
+            listener: tokio::io::unix::AsyncFd::with_interest(
+                SharedListener(Arc::new(listener)),
+                tokio::io::Interest::READABLE,
+            )?,
+            pending: None,
+        })
+    }
+
+    pub(crate) async fn accept(&mut self) -> std::io::Result<(L::AsyncStream, L::Addr)> {
+        loop {
+            // Hold the readiness guard that motivated spawning `pending` across the blocking
+            // accept (disjoint borrows of `self.listener` and `self.pending`). On WouldBlock,
+            // clearing that guard only clears its pre-accept tick and preserves any newer
+            // connection event the I/O driver recorded while the blocking accept ran.
+            //
+            // Cancellation safety: if `tokio::select!` cancels `accept` while `pending` is Some,
+            // the prior call dropped its guard without clearing readiness. A re-entered `accept`
+            // resumes that same `pending` task without taking a post-spawn guard (which could
+            // carry a newer tick than `pending`'s syscall); if the resumed task returns
+            // WouldBlock, readiness is left untouched so the next iteration gets `readable()` at
+            // once with a fresh pre-accept guard and either accepts a waiting connection or clears
+            // that guard on a genuine WouldBlock.
+            let ready = if self.pending.is_none() {
+                let guard = self.listener.readable().await?;
+                let shared = Arc::clone(&self.listener.get_ref().0);
+                self.pending = Some(tokio::task::spawn_blocking(move || {
+                    let (stream, addr) = fork_lock::create(|| shared.accept_std())?;
+                    L::set_nonblocking(&stream)?;
+                    Ok(Accepted { stream, addr })
+                }));
+                Some(guard)
+            } else {
+                None
+            };
+            let outcome = self
+                .pending
+                .as_mut()
+                .expect("pending accept task was installed")
+                .await
+                .map_err(|error| std::io::Error::other(format!("accept task failed: {error}")))?;
+            self.pending = None;
+            match outcome {
+                Ok(Accepted { stream, addr }) => return Ok((L::into_async(stream)?, addr)),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if let Some(mut guard) = ready {
+                        guard.clear_ready();
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
 }
 
 pub(crate) enum BoundListener {
-    Tcp(Fenced<TcpListener>),
-    Unix(Fenced<UnixListener>),
+    Tcp(Fenced<std::net::TcpListener>),
+    Unix(Fenced<std::os::unix::net::UnixListener>),
 }
 
-fn bind_endpoint(endpoint: &WorkspaceEndpoint) -> Result<BoundListener, GatewayError> {
+async fn bind_endpoint(endpoint: &WorkspaceEndpoint) -> Result<BoundListener, GatewayError> {
     match endpoint {
-        WorkspaceEndpoint::Tcp { address, .. } => Ok(BoundListener::Tcp(bind_tcp(*address)?)),
-        WorkspaceEndpoint::Unix(path) => {
-            remove_stale_socket(path)?;
-            let listener = bind_unix(path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt as _;
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-            }
-            Ok(BoundListener::Unix(listener))
-        }
+        WorkspaceEndpoint::Tcp { address, .. } => Ok(BoundListener::Tcp(bind_tcp(*address).await?)),
+        WorkspaceEndpoint::Unix(path) => Ok(BoundListener::Unix(
+            bind_data_socket(path).await.map_err(|error| {
+                std::io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot bind the workspace data socket {}: {error}",
+                        path.display()
+                    ),
+                )
+            })?,
+        )),
     }
+}
+
+/// Bind a workspace's data socket for its owner alone, replacing a stale socket of the user's
+/// at `path`.
+async fn bind_data_socket(
+    path: &Path,
+) -> std::io::Result<Fenced<std::os::unix::net::UnixListener>> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        remove_stale_socket(&path)?;
+        let listener = Fenced::create(|| {
+            let listener = std::os::unix::net::UnixListener::bind(&path)?;
+            listener.set_nonblocking(true)?;
+            Ok(listener)
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        Ok(listener)
+    })
+    .await
+    .map_err(|error| std::io::Error::other(format!("data socket bind task failed: {error}")))?
 }
 
 fn remove_stale_socket(path: &Path) -> Result<(), std::io::Error> {
@@ -3298,12 +3455,13 @@ fn unlink_endpoint(endpoint: &WorkspaceEndpoint) {
 
 struct ControlRuntime {
     path: std::path::PathBuf,
+    land_turns: crate::land_turn::LandTurns,
     stop: watch::Sender<bool>,
     tasks: Vec<JoinHandle<()>>,
 }
 
 impl ControlRuntime {
-    fn start(
+    async fn start(
         path: &Path,
         authorized_uid: u32,
         services: crate::control::ControlServices,
@@ -3345,7 +3503,7 @@ impl ControlRuntime {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
-        let listener = bind_unix(path)?;
+        let listener = bind_unix(path).await?;
         if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
             let _ = std::fs::remove_file(path);
             return Err(error.into());
@@ -3359,7 +3517,7 @@ impl ControlRuntime {
                         return Err(GatewayError::Control(error));
                     }
                 };
-            let listener = match bind_tcp(tcp.address) {
+            let listener = match bind_tcp(tcp.address).await {
                 Ok(listener) => listener,
                 Err(error) => {
                     let _ = std::fs::remove_file(path);
@@ -3379,6 +3537,7 @@ impl ControlRuntime {
         ));
         let capacity = 1024;
         let (stop, stopped) = watch::channel(false);
+        let land_turns = services.land_turns.clone();
         let unix_services = services.clone();
         let unix_stopped = stopped.clone();
         let unix_task = tokio::spawn(async move {
@@ -3400,13 +3559,23 @@ impl ControlRuntime {
         }
         Ok(Self {
             path: path.to_path_buf(),
+            land_turns,
             stop,
             tasks,
         })
     }
 
-    /// Stop serving: end every control connection and remove the socket.
+    /// Stop serving: freeze land turns and write any fenced handoff snapshot before ending control
+    /// connections, then remove the socket.
     async fn stop(mut self) {
+        if let Some(parent) = self.path.parent() {
+            let handoff = parent.join(crate::land_turn::HANDOFF_FILE_NAME);
+            if let Err(error) = self.land_turns.freeze_and_snapshot(handoff).await {
+                cowshed_os::eprintln!(
+                    "cowshed: land turns: could not write handoff snapshot during drain: {error}"
+                );
+            }
+        }
         let _ = self.stop.send(true);
         for task in self.tasks.drain(..) {
             let _ = task.await;
@@ -3416,16 +3585,25 @@ impl ControlRuntime {
 }
 
 async fn run_unix_control(
-    listener: Fenced<UnixListener>,
+    listener: Fenced<std::os::unix::net::UnixListener>,
     authorized_uid: u32,
     capacity: usize,
     services: crate::control::ControlServices,
     mut stopped: watch::Receiver<bool>,
 ) {
+    let mut listener = match AsyncAccept::new(listener) {
+        Ok(listener) => listener,
+        Err(error) => {
+            cowshed_os::eprintln!(
+                "cowshed: gateway control socket could not register for readiness: {error}"
+            );
+            return;
+        }
+    };
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            result = accept_locked(|context| listener.poll_accept(context)) => {
+            result = listener.accept() => {
                 let (stream, _) = match result {
                     Ok(accepted) => accepted,
                     Err(error) => {
@@ -3472,16 +3650,19 @@ async fn run_unix_control(
 }
 
 async fn run_tcp_control(
-    listener: Fenced<TcpListener>,
+    listener: Fenced<std::net::TcpListener>,
     credential: Arc<crate::control::ControllerCredential>,
     capacity: usize,
     services: crate::control::ControlServices,
     mut stopped: watch::Receiver<bool>,
 ) {
+    let Ok(mut listener) = AsyncAccept::new(listener) else {
+        return;
+    };
     let mut connections = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            result = accept_locked(|context| listener.poll_accept(context)) => {
+            result = listener.accept() => {
                 let Ok((stream, peer)) = result else { break };
                 if peer.ip() != std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
                     || connections.len() >= capacity
@@ -4337,13 +4518,13 @@ mod tests {
         assert!(said.contains(&format!("pid {pid}")), "{said}");
         assert!(fixture.actor.nx_backends.is_empty());
         let pid = libc::pid_t::try_from(pid).expect("a pid_t");
-        let state = cowshed_os::process::run_state(pid);
+        let state = procinfo::run_state(pid);
         assert!(
             matches!(
                 state,
-                cowshed_os::process::RunState::Running
-                    | cowshed_os::process::RunState::Sleeping
-                    | cowshed_os::process::RunState::Uninterruptible
+                procinfo::RunState::Running
+                    | procinfo::RunState::Sleeping
+                    | procinfo::RunState::Uninterruptible
             ),
             "the expiry leaves the backend running: {state}"
         );
@@ -4389,7 +4570,7 @@ mod tests {
         let root = TestRoot::new("method-order");
         let mut fixture = TestActor::new(&root).await;
         let token = fixture.install("nx-method", "owner/nx-method", 95, 1).await;
-        for method in [Method::HEAD, Method::POST, Method::DELETE] {
+        for method in [Method::POST, Method::DELETE, Method::PATCH] {
             let (reply, mut receive) = oneshot::channel();
             let (_cancel, cancelled) = oneshot::channel();
             fixture
@@ -4574,6 +4755,7 @@ mod tests {
         ));
         for (method, status) in [
             (Method::GET, StatusCode::NOT_FOUND),
+            (Method::HEAD, StatusCode::NOT_FOUND),
             (Method::PUT, StatusCode::FORBIDDEN),
         ] {
             let (reply, mut receive) = oneshot::channel();
@@ -4969,5 +5151,118 @@ mod tests {
             ..limits
         };
         assert!(oversized.validate().is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_accept_does_not_lose_connection_arriving_before_would_block() {
+        struct ArrivingMidAccept {
+            inner: std::net::TcpListener,
+            addr: std::net::SocketAddr,
+            calls: std::sync::atomic::AtomicUsize,
+            client_b: Arc<std::sync::Mutex<Option<std::net::TcpStream>>>,
+        }
+
+        impl std::os::fd::AsFd for ArrivingMidAccept {
+            fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+                self.inner.as_fd()
+            }
+        }
+
+        impl std::os::fd::AsRawFd for ArrivingMidAccept {
+            fn as_raw_fd(&self) -> std::os::fd::RawFd {
+                self.inner.as_raw_fd()
+            }
+        }
+
+        impl StdAccept for ArrivingMidAccept {
+            type StdStream = std::net::TcpStream;
+            type AsyncStream = tokio::net::TcpStream;
+            type Addr = std::net::SocketAddr;
+
+            fn accept_std(&self) -> std::io::Result<(Self::StdStream, Self::Addr)> {
+                let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if call == 1 {
+                    // Second accept models a syscall that saw an empty backlog just before client B
+                    // arrived: connect B, wait long enough for the parked current_thread runtime's
+                    // I/O driver to observe B and advance the listener's readiness tick, then
+                    // return WouldBlock.
+                    let client = std::net::TcpStream::connect_timeout(
+                        &self.addr,
+                        cowshed_os::test_backstop::NO_PROGRESS,
+                    )?;
+                    *self.client_b.lock().expect("client B slot") = Some(client);
+                    std::thread::sleep(Duration::from_millis(200));
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                self.inner.accept()
+            }
+
+            fn set_nonblocking(stream: &Self::StdStream) -> std::io::Result<()> {
+                stream.set_nonblocking(true)
+            }
+
+            fn into_async(stream: Self::StdStream) -> std::io::Result<Self::AsyncStream> {
+                tokio::net::TcpStream::from_std(stream)
+            }
+        }
+
+        let client_b_slot = Arc::new(std::sync::Mutex::new(None));
+        let client_b_for_listener = Arc::clone(&client_b_slot);
+        let listener = Fenced::create(|| {
+            let inner = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))?;
+            inner.set_nonblocking(true)?;
+            let addr = inner.local_addr()?;
+            Ok(ArrivingMidAccept {
+                inner,
+                addr,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                client_b: client_b_for_listener,
+            })
+        })
+        .expect("bind test listener");
+        let addr = listener.addr;
+
+        let mut accept = AsyncAccept::new(listener).expect("register test listener");
+
+        // Connect client A first so the listener becomes readable (tick 1) and the first accept
+        // returns A while leaving readiness set at tick 1.
+        let client_a =
+            std::net::TcpStream::connect_timeout(&addr, cowshed_os::test_backstop::NO_PROGRESS)
+                .expect("connect client A");
+        let (stream_a, peer_a) =
+            tokio::time::timeout(cowshed_os::test_backstop::NO_PROGRESS, accept.accept())
+                .await
+                .expect("accept client A before backstop")
+                .expect("accept client A");
+        let client_a_addr = client_a.local_addr().expect("client A local addr");
+        assert_eq!(peer_a, client_a_addr);
+        assert_eq!(
+            stream_a.peer_addr().expect("accepted A peer addr"),
+            client_a_addr
+        );
+
+        // Second accept starts from tick 1, hits the injected WouldBlock after client B arrives
+        // (tick 2), and must still wake and accept client B.
+        let (stream_b, peer_b) = tokio::time::timeout(
+            cowshed_os::test_backstop::NO_PROGRESS,
+            accept.accept(),
+        )
+        .await
+        .expect(
+            "accept must not lose the readiness wakeup for a connection arriving during WouldBlock",
+        )
+        .expect("accept client B");
+
+        let client_b = client_b_slot
+            .lock()
+            .expect("client B slot")
+            .take()
+            .expect("second accept_std connected client B");
+        let client_b_addr = client_b.local_addr().expect("client B local addr");
+        assert_eq!(peer_b, client_b_addr);
+        assert_eq!(
+            stream_b.peer_addr().expect("accepted B peer addr"),
+            client_b_addr
+        );
     }
 }

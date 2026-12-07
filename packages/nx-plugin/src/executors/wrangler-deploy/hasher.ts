@@ -20,8 +20,7 @@ const LIVE_TAG_DEADLINE_MS = 120_000;
 
 /** What serves a stage: the tag of the version taking all its traffic (null for a version deployed untagged), or why that is not known. */
 export type LiveTag =
-  | { readonly kind: 'tag'; readonly tag: string | null }
-  | { readonly kind: 'unknown'; readonly reason: string };
+  { readonly kind: 'tag'; readonly tag: string | null } | { readonly kind: 'unknown'; readonly reason: string };
 
 /** The hash detail that says what the stage served when it was not the artifact's version. */
 export const LIVE_VERSION_NODE = 'wrangler:live-version';

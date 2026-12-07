@@ -2,8 +2,9 @@
 //! "Process-tree spans").
 //!
 //! Each job is one lmao span carrying the trace context the controller minted or adopted for it
-//! (`JobInfo.trace`): a `span-start` row at admission and a `span-ok`/`span-err` row at its
-//! terminal state. The span's lmao address is thread [`job_span_thread`] of the job's durable key,
+//! (`JobInfo.trace`): a `span-start` row at admission, optional admission notes, and a
+//! `span-ok`/`span-err` row at its terminal state. The span's lmao address is
+//! thread [`job_span_thread`] of the job's durable key,
 //! span 1; the W3C span id rides beside it as `w3c_span_id`. `env_hash` is not computed by the
 //! supervisor yet, so no row carries it. The end row also states what the job's accounting source
 //! charged its cgroup for memory ([`charged_memory_at`]), when that source has such a counter; no
@@ -44,6 +45,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arrow_array::RecordBatch;
+use cowshed_gateway_types::host_status::{DarwinPressureLevel, MemoryPressure};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
@@ -54,6 +56,7 @@ use crate::api::resources::{ChargedMemoryUsage, HostLoadSample, VolumeUsedBytesD
 use crate::error::CowshedError;
 use crate::metadata::WorkspaceIncarnation;
 use crate::repository::RepoId;
+use crate::runtime::job_admission::AdmissionObservation;
 use crate::runtime::job_span_facts::{HostColumnError, HostColumns, SpanFacts};
 use crate::runtime::job_unattributed::{
     AccountingSource, CoverageKind, JOB_UNATTRIBUTED_MESSAGE, UnattributedUsage,
@@ -79,10 +82,41 @@ pub const JOB_SPAN_ID: u32 = 1;
 /// the class whose nice its group runs at from then (05_gateway.md "Classes").
 pub const JOB_DECAYED_TO_GATE_MESSAGE: &str = "job.decayed.gate";
 pub const JOB_DECAYED_TO_BACKGROUND_MESSAGE: &str = "job.decayed.background";
-/// Requests waiting for the writer: one job row or one fold batch each. A job queues up to three
-/// rows, so this covers a burst of concurrent admissions and terminals far beyond what a
-/// workspace's actor queue admits at once. A full queue refuses rows rather than delaying the
-/// actor.
+
+/// The messages of a job span's land-gate priority rows (05_gateway.md "A land's gate takes tokens
+/// back"; 13_telemetry.md "Job span segments").
+pub const JOB_TOKENS_WITHDRAWN_MESSAGE: &str = "job.tokens.withdrawn";
+pub const JOB_TOKENS_RESTORED_MESSAGE: &str = "job.tokens.restored";
+pub const JOB_DARWINBG_SET_MESSAGE: &str = "job.darwinbg.set";
+pub const JOB_DARWINBG_CLEARED_MESSAGE: &str = "job.darwinbg.cleared";
+pub const JOB_DARWINBG_UNCONFIRMED_MESSAGE: &str = "job.darwinbg.unconfirmed";
+
+/// One land-gate priority event recorded on a job's span (05_gateway.md "A land's gate takes
+/// tokens back"; 13_telemetry.md "Job span segments").
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GatePriorityRow {
+    /// `tokens` bytes were drained from the job's jobserver fifo while a land's gate ran.
+    TokensWithdrawn { tokens: u32 },
+    /// `tokens` bytes were written back to the job's jobserver fifo when the span ended.
+    TokensRestored { tokens: u32 },
+    /// `PRIO_DARWIN_BG` was set on the job's process tree after a window of `cpu_millicores` CPU
+    /// while the job held `tokens` tokens (the implicit first token counted) and the host had
+    /// `host_idle_millicores` idle CPU (< 1000).
+    DarwinBgSet {
+        cpu_millicores: u32,
+        tokens: u32,
+        host_idle_millicores: u32,
+    },
+    /// `PRIO_DARWIN_BG` was cleared from the job's process tree; carries `host_idle_millicores`
+    /// when a window with an idle core cleared it, or `None` for span-off, job-end, silence, or
+    /// recovery clears.
+    DarwinBgCleared { host_idle_millicores: Option<u32> },
+    /// A `PRIO_DARWIN_BG` set or clear on `pid` did not read back as expected from
+    /// `PROC_PIDTHREADINFO`.
+    DarwinBgUnconfirmed { pid: u32 },
+}
+/// Requests waiting for the writer: one job row or one fold batch each. A full queue counts
+/// refused rows rather than delaying the actor.
 const QUEUE_CAPACITY: usize = 256;
 
 /// How long a writer gathers rows before it seals them: the first row of either kind it gathers
@@ -135,7 +169,7 @@ pub fn job_span_thread(
 /// What a supervisor's span writer did: the segments it sealed, what it refused, and the last
 /// refusal.
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct TraceHealth {
     /// Segments sealed, never rows: one seal makes at most one job segment and one process
     /// segment, however many rows each holds.
@@ -211,21 +245,27 @@ impl JobSpanEdge {
     }
 }
 
-/// What one sealed row of a job's span records: one of its edges; the unattributed usage its
-/// terminal sample states, which its end edge brings with it so that no caller records the one
-/// beside the other; or a step of interactive work's decay.
+/// What a job's span records: an edge, unattributed terminal usage, a step of interactive
+/// work's decay, a land-gate priority event, or an observed phase before dispatching its first
+/// process.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RowKind {
     Edge(JobSpanEdge),
     Unattributed(UnattributedUsage),
     Decayed(DecayStep),
+    GatePriority(GatePriorityRow),
+    Admission(AdmissionObservation),
 }
 
 impl RowKind {
     fn entry_type(self) -> EntryType {
         match self {
             Self::Edge(edge) => edge.entry_type(),
-            Self::Unattributed(_) | Self::Decayed(_) => EntryType::Info,
+            Self::GatePriority(GatePriorityRow::DarwinBgUnconfirmed { .. }) => EntryType::Warn,
+            Self::Unattributed(_)
+            | Self::Decayed(_)
+            | Self::GatePriority(_)
+            | Self::Admission(_) => EntryType::Info,
         }
     }
 
@@ -235,19 +275,52 @@ impl RowKind {
             Self::Unattributed(_) => JOB_UNATTRIBUTED_MESSAGE,
             Self::Decayed(DecayStep::ToGate) => JOB_DECAYED_TO_GATE_MESSAGE,
             Self::Decayed(DecayStep::ToBackground) => JOB_DECAYED_TO_BACKGROUND_MESSAGE,
+            Self::GatePriority(GatePriorityRow::TokensWithdrawn { .. }) => {
+                JOB_TOKENS_WITHDRAWN_MESSAGE
+            }
+            Self::GatePriority(GatePriorityRow::TokensRestored { .. }) => {
+                JOB_TOKENS_RESTORED_MESSAGE
+            }
+            Self::GatePriority(GatePriorityRow::DarwinBgSet { .. }) => JOB_DARWINBG_SET_MESSAGE,
+            Self::GatePriority(GatePriorityRow::DarwinBgCleared { .. }) => {
+                JOB_DARWINBG_CLEARED_MESSAGE
+            }
+            Self::GatePriority(GatePriorityRow::DarwinBgUnconfirmed { .. }) => {
+                JOB_DARWINBG_UNCONFIRMED_MESSAGE
+            }
+            Self::Admission(AdmissionObservation::MemoryHeld(pressure)) => match pressure {
+                MemoryPressure::Darwin { level } => match level {
+                    DarwinPressureLevel::Normal => "job.admission.memory.darwin.normal",
+                    DarwinPressureLevel::Warning => "job.admission.memory.darwin.warning",
+                    DarwinPressureLevel::Critical => "job.admission.memory.darwin.critical",
+                },
+                MemoryPressure::Psi { .. } => "job.admission.memory.psi",
+            },
+            Self::Admission(AdmissionObservation::PoolPending { .. }) => {
+                "job.admission.pool-pending"
+            }
+            Self::Admission(AdmissionObservation::PoolReserving { .. }) => {
+                "job.admission.pool-reserving"
+            }
+            Self::Admission(AdmissionObservation::JobserverSetup) => {
+                "job.admission.jobserver-setup"
+            }
         }
     }
 
     fn state(self) -> Option<JobState> {
         match self {
             Self::Edge(edge) => edge.state(),
-            Self::Unattributed(_) | Self::Decayed(_) => None,
+            Self::Unattributed(_)
+            | Self::Decayed(_)
+            | Self::GatePriority(_)
+            | Self::Admission(_) => None,
         }
     }
 
     fn unattributed(self) -> Option<UnattributedUsage> {
         match self {
-            Self::Edge(_) | Self::Decayed(_) => None,
+            Self::Edge(_) | Self::Decayed(_) | Self::GatePriority(_) | Self::Admission(_) => None,
             Self::Unattributed(usage) => Some(usage),
         }
     }
@@ -280,7 +353,9 @@ fn charged_memory_at(kind: RowKind, info: &JobInfo) -> Option<ChargedMemoryUsage
             .and_then(|sample| sample.accounting.charged_memory().copied()),
         RowKind::Edge(JobSpanEdge::Start { .. })
         | RowKind::Unattributed(_)
-        | RowKind::Decayed(_) => None,
+        | RowKind::Decayed(_)
+        | RowKind::GatePriority(_)
+        | RowKind::Admission(_) => None,
     }
 }
 
@@ -318,6 +393,8 @@ enum JobSpanError {
     BeyondNanoseconds,
     #[error("a job segment holds no rows")]
     NoRows,
+    #[error("admission request count exceeds its telemetry column")]
+    AdmissionCount,
     #[error(transparent)]
     Segment(#[from] TraceSegmentError),
     #[error(transparent)]
@@ -379,6 +456,39 @@ impl JobSpanPublisher {
         self.enqueue(info, RowKind::Decayed(step));
     }
 
+    /// Queue a land-gate priority row under `info`'s job span, without waiting.
+    pub fn record_gate_priority(&self, info: &JobInfo, row: GatePriorityRow) {
+        self.enqueue(info, RowKind::GatePriority(row));
+    }
+
+    /// Queue a land-gate priority row during recovery from a sealed [`JobArtifactRecord`],
+    /// without waiting.
+    pub(crate) fn record_recovered_gate_priority(
+        &self,
+        record: &crate::storage::job_artifact::JobArtifactRecord,
+        row: GatePriorityRow,
+    ) {
+        let Some(permit) = self.reserve() else {
+            return;
+        };
+        permit.send(Request::Job(Box::new(JobSpanRow {
+            at: SystemTime::now(),
+            trace: TraceContext::mint(),
+            repo_id: record.repo_id.clone(),
+            workspace_incarnation: record.workspace_incarnation.clone(),
+            job_id: record.job_id,
+            grant_revision: record.grant_revision,
+            facts: SpanFacts::default(),
+            kind: RowKind::GatePriority(row),
+            charged_memory: None,
+        })));
+    }
+
+    /// Queue one admitted phase change under the job's existing span and durable identity.
+    pub(crate) fn record_admission(&self, info: &JobInfo, phase: AdmissionObservation) {
+        self.enqueue(info, RowKind::Admission(phase));
+    }
+
     fn enqueue(&self, info: &JobInfo, kind: RowKind) {
         let Some(permit) = self.reserve() else {
             return;
@@ -386,7 +496,10 @@ impl JobSpanPublisher {
         let facts = match kind {
             RowKind::Edge(JobSpanEdge::Start { host }) => SpanFacts::start(host),
             RowKind::Edge(JobSpanEdge::End { .. }) => SpanFacts::end(info.resources.as_ref()),
-            RowKind::Unattributed(_) | RowKind::Decayed(_) => SpanFacts::default(),
+            RowKind::Unattributed(_)
+            | RowKind::Decayed(_)
+            | RowKind::GatePriority(_)
+            | RowKind::Admission(_) => SpanFacts::default(),
         };
         permit.send(Request::Job(Box::new(JobSpanRow {
             at: SystemTime::now(),
@@ -692,8 +805,8 @@ trace_columns! {
     /// One row of a job span's custom columns (13_telemetry.md, "Job span segments", "Process-tree
     /// spans"): the job's durable key and W3C span id, the grant revision it ran under and, on its
     /// end row, its state; then the host's load and cores at the row's boundary and, on the end
-    /// row, the signed change of the job's volumes. A null cell is an absent fact, never zero. The
-    /// unattributed-usage row alone states the six `unattributed_*` cells.
+    /// row, the signed change of the job's volumes. A null cell is an absent fact, never zero.
+    /// Unattributed-usage and admission notes alone state their respective optional cells.
     pub struct JobColumns, fields: job_fields, arrays: job_column_arrays;
     repo_id: Required<Utf8>,
     workspace_incarnation: Required<Utf8>,
@@ -733,6 +846,24 @@ trace_columns! {
     unattributed_coverage: Optional<Enum<CoverageKind>>,
     /// The process a coverage gap's evidence names, null for a complete tree and for lost events.
     unattributed_gap_pid: Optional<U32>,
+    /// Observed Linux memory PSI `some avg10`, in hundredths of a percent, on a memory-hold row.
+    admission_psi_avg10_centi: Optional<U16>,
+    /// The actual request (not a grant) on either host-pool wait row.
+    admission_pool_cpus: Optional<U64>,
+    /// The priority name in the request to the host pool.
+    admission_pool_priority: Optional<Utf8>,
+    /// The known count ahead in the checkout's priority lane, on a pool-pending row.
+    admission_pool_ahead: Optional<U64>,
+    /// Token bytes withdrawn or restored on `job.tokens.*`, or tokens held (implicit one counted)
+    /// on `job.darwinbg.set`.
+    tokens: Optional<U32>,
+    /// Window CPU in millicores on `job.darwinbg.set`.
+    cpu_millicores: Optional<U32>,
+    /// Host idle CPU in millicores over the window that set `PRIO_DARWIN_BG` (`job.darwinbg.set`)
+    /// or cleared it on an idle core (`job.darwinbg.cleared`).
+    host_idle_millicores: Optional<U32>,
+    /// Process id whose `PROC_PIDTHREADINFO` readback disagreed on `job.darwinbg.unconfirmed`.
+    pid: Optional<U32>,
 }
 
 /// A gathered job row as the cells its segment holds. The writer encodes each row as it gathers
@@ -763,6 +894,52 @@ impl JobCells {
         let reconciliation = usage.map(|usage| usage.reconciliation);
         let coverage =
             reconciliation.map(|reconciliation| CoverageKind::of(reconciliation.coverage));
+        let count = |value| u64::try_from(value).map_err(|_| JobSpanError::AdmissionCount);
+        let (psi, cpus, priority, ahead) = match row.kind {
+            RowKind::Admission(AdmissionObservation::MemoryHeld(MemoryPressure::Psi {
+                some_avg10,
+            })) => (Some(some_avg10.get()), None, None, None),
+            RowKind::Admission(AdmissionObservation::PoolPending {
+                cpus,
+                priority,
+                ahead,
+            }) => (
+                None,
+                Some(count(cpus.get())?),
+                Some(priority.as_str().to_owned()),
+                Some(count(ahead)?),
+            ),
+            RowKind::Admission(AdmissionObservation::PoolReserving { cpus, priority }) => (
+                None,
+                Some(count(cpus.get())?),
+                Some(priority.as_str().to_owned()),
+                None,
+            ),
+            _ => (None, None, None, None),
+        };
+        let (tokens, cpu_millicores, host_idle_millicores, pid) = match row.kind {
+            RowKind::GatePriority(GatePriorityRow::TokensWithdrawn { tokens })
+            | RowKind::GatePriority(GatePriorityRow::TokensRestored { tokens }) => {
+                (Some(tokens), None, None, None)
+            }
+            RowKind::GatePriority(GatePriorityRow::DarwinBgSet {
+                cpu_millicores,
+                tokens,
+                host_idle_millicores,
+            }) => (
+                Some(tokens),
+                Some(cpu_millicores),
+                Some(host_idle_millicores),
+                None,
+            ),
+            RowKind::GatePriority(GatePriorityRow::DarwinBgCleared {
+                host_idle_millicores,
+            }) => (None, None, host_idle_millicores, None),
+            RowKind::GatePriority(GatePriorityRow::DarwinBgUnconfirmed { pid }) => {
+                (None, None, None, Some(pid))
+            }
+            _ => (None, None, None, None),
+        };
         let span = SpanAddress {
             thread_id: job_span_thread(&row.repo_id, &row.workspace_incarnation, row.job_id),
             span_id: JOB_SPAN_ID,
@@ -793,6 +970,14 @@ impl JobCells {
             unattributed_source: usage.map(|usage| usage.source),
             unattributed_coverage: coverage.map(|(kind, _)| kind),
             unattributed_gap_pid: coverage.and_then(|(_, pid)| pid),
+            admission_psi_avg10_centi: psi,
+            admission_pool_cpus: cpus,
+            admission_pool_priority: priority,
+            admission_pool_ahead: ahead,
+            tokens,
+            cpu_millicores,
+            host_idle_millicores,
+            pid,
         };
         Ok(Self {
             timestamp_ns,

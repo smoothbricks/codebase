@@ -48,8 +48,7 @@ export const GIT_HTTP_LOW_SPEED_LIMIT = 1;
 export const GIT_HTTP_LOW_SPEED_TIME_S = 60;
 
 export type FetchDeadline =
-  | { readonly kind: 'deadline'; readonly ms: number }
-  | { readonly kind: 'refused'; readonly message: string };
+  { readonly kind: 'deadline'; readonly ms: number } | { readonly kind: 'refused'; readonly message: string };
 
 const WHOLE_MILLISECONDS = /^[1-9][0-9]*$/;
 

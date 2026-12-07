@@ -9,7 +9,6 @@
 //! system calls from returning to the actor.
 
 use std::future::Future;
-use std::sync::Arc;
 use std::time::Instant;
 
 use super::super::child_fence::ChildFence;
@@ -108,23 +107,23 @@ impl<T: Send + 'static> Drop for OffActor<T> {
 /// A spawn awaiting adoption: its owned child and observed fence travel together across the
 /// blocking-pool await. Cancellation or refused pipes end the unadopted group and reap it away
 /// from the actor; only adoption hands reaping to the ordinary process watcher.
-pub(super) struct Spawned {
+pub(in crate::runtime) struct Spawned {
     child: Option<std::process::Child>,
-    fence: Option<Arc<ChildFence>>,
-    pub(super) at: Instant,
-    pub(super) nice: Option<i32>,
+    fence: Option<ChildFence>,
+    pub(in crate::runtime) at: Instant,
+    pub(in crate::runtime) nice: Option<i32>,
 }
 
 impl Spawned {
     /// Observe the owned, unreaped group leader before returning it to the actor.
-    pub(super) fn new(child: std::process::Child, nice: Option<i32>) -> Result<Self> {
+    pub(in crate::runtime) fn new(child: std::process::Child, nice: Option<i32>) -> Result<Self> {
         let mut spawned = Self {
             child: Some(child),
             fence: None,
             at: Instant::now(),
             nice,
         };
-        spawned.fence = Some(Arc::new(ChildFence::new(spawned.child().id())?));
+        spawned.fence = Some(ChildFence::new(spawned.child().id())?);
         Ok(spawned)
     }
 
@@ -134,14 +133,14 @@ impl Spawned {
             .expect("an unadopted spawn owns its child")
     }
 
-    pub(super) fn fence(&self) -> &Arc<ChildFence> {
+    pub(in crate::runtime) fn fence(&self) -> &ChildFence {
         self.fence
             .as_ref()
             .expect("a returned spawn has observed its child's fence")
     }
 
     /// All fallible pipe setup is over. The watcher alone may now reap this leader.
-    pub(super) fn adopt(mut self) -> Arc<ChildFence> {
+    pub(in crate::runtime) fn adopt(mut self) -> ChildFence {
         self.child.take();
         self.fence.take().expect("an adopted spawn has its fence")
     }

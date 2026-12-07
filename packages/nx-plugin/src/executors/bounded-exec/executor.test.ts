@@ -3,21 +3,22 @@ import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { closeSync, existsSync } from 'node:fs';
 import { access, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { createServer, type Socket } from 'node:net';
+import { createConnection, createServer, type Socket } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
 import { dirname, join } from 'node:path';
 import { enclosingTreeMarker, outsideTreesTmpdir } from '@smoothbricks/cargo-retain/testing/outside-trees';
 import { churnScript, openForProbe, writerRemains } from '../../__tests__/churn-group.js';
 import { FAKE_BUN_INVOKED, FAKE_BUN_RAN, fakeBun } from '../../__tests__/fake-bun.js';
 import { onProgressClock } from '../../__tests__/progress-clock.js';
-import { type StandInMode, standInCowshed } from '../../__tests__/stand-in-cowshed.js';
+import { standInCowshed, type StandInMode } from '../../__tests__/stand-in-cowshed.js';
 import { standInReservations } from '../../__tests__/stand-in-mbx-reservations.js';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../bounded-test-policy.js';
 import { processGroupHasMembers } from '../../process-group.js';
 import { ownedSocketDirectory, processesOf } from '../../testing.js';
 import { TEST_GATE_ENV, TEST_GATE_SERVED_ENV } from './case-gate.js';
-import { type CpuPool, createCpuPool } from './cpu-pool.js';
+import { type CpuPool, createCpuPool, takeParentCpuTokens } from './cpu-pool.js';
 import { CPU_RISING_CLASS } from './cpu-rise.js';
+import { endpointCapabilities } from './endpoint-life.js';
 import {
   type BoundedExecContext,
   type BoundedExecResult,
@@ -30,24 +31,29 @@ import {
 import { GATEWAY_SOCKET } from './gateway-lease.js';
 import { captureHangDiagnostics, HANG_CAPTURE_MS, type HangDiagnostics } from './hang-diagnostics.js';
 import { MBX_QUEUE_POLL_MS } from './mbx-queue.js';
-import { RESERVATIONS_ENV, RESERVATIONS_UNSERVED_ENV } from './mbx-reservations.js';
+import { MBX_AGING_MS_ENV, RESERVATIONS_ENV, RESERVATIONS_UNSERVED_ENV } from './mbx-reservations.js';
+import { MUTATION_REPORT_ARTIFACT, MUTATION_REPORT_ENV, TASK_ARTIFACTS_ENV } from './mutation-report.js';
 import { createNoSpaceWatch } from './no-space.js';
 import { cowshedSubtreeOwner, type SubtreeOwner } from './owned-subtree.js';
 import { CPU_POOL_ENV, type InheritedCpuPool, readInheritedCpuPool } from './pool-environment.js';
 import { PROGRESS_SOCKET_ENV } from './progress-channel.js';
 import {
+  ARCHIVES_KEPT,
   createHostCommands,
+  createHostTaskDirectory,
   describeRamTempError,
   PRODUCTION,
   RAM_TEMP_CAPACITY_BYTES,
   type RamTempAcquisition,
   type RamTempError,
   type RamTempLease,
-  RamTempVolume,
-  type Result,
   ramTempPaths,
+  RamTempVolume,
+  recognizeHostLease,
+  type Result,
 } from './ram-temp.js';
 import { CPU_TOKENS_ENV } from './runner-sizing.js';
+import { isClosedTestResult, TEST_RESULTS_FILE } from './test-results.js';
 import { readRecord, type TempVolumeSpace, VERDICT_FILE, writeRecord } from './verdict.js';
 
 const workspaces: string[] = [];
@@ -113,6 +119,7 @@ const INHERITED_SIZING_ENV = [
   RESERVATIONS_ENV,
   RESERVATIONS_UNSERVED_ENV,
   TEST_GATE_SERVED_ENV,
+  MBX_AGING_MS_ENV,
 ] as const;
 const inheritedSizing = INHERITED_SIZING_ENV.map((name) => [name, process.env[name]] as const);
 
@@ -182,6 +189,29 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     expect(result.success).toBe(true);
     expect(result.terminalOutput).toContain(join(workspace.root, 'package'));
     expect(result.terminalOutput).toContain('from-env');
+  });
+
+  it("hands a mutation run's report to Nx's artifact directory, which its command never sees", async () => {
+    const workspace = await createWorkspace();
+    const artifacts = await mkdtemp(join(tmpdir(), 'bounded-exec-artifacts-'));
+    // Nx makes the declared artifact's file; the executor writes into it.
+    await writeFile(join(artifacts, MUTATION_REPORT_ARTIFACT), '');
+    process.env[TASK_ARTIFACTS_ENV] = artifacts;
+    try {
+      // The report the command writes is what it saw of Nx's artifact directory.
+      const write = `require('node:fs').writeFileSync(process.env.${MUTATION_REPORT_ENV} + '/mutation.json', JSON.stringify({ saw: process.env.${TASK_ARTIFACTS_ENV} ?? null }))`;
+      const result = await runBoundedExec(
+        { command: `node -e "${write}"`, timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS, mutationReport: 'stryker' },
+        workspace.context,
+        createProcessTreeKiller(),
+        null,
+      );
+      expect(result.success, result.terminalOutput).toBe(true);
+      expect(await readFile(join(artifacts, MUTATION_REPORT_ARTIFACT), 'utf8')).toBe('{"saw":null}');
+    } finally {
+      delete process.env[TASK_ARTIFACTS_ENV];
+      await rm(artifacts, { recursive: true, force: true });
+    }
   });
 
   it.each([
@@ -267,6 +297,97 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     expect(result.terminalOutput).not.toContain('Command timed out after');
   });
 
+  //#region smoo/cowshed!n/awake-idle-bound
+  it('preserves the remaining idle and capture budgets on wake, then ends genuine awake silence', async () => {
+    const workspace = await createWorkspace();
+    // The fixture's group holds a member besides its leader, one that ignores SIGTERM, and names its group only once
+    // that member is up. The leader exits at the bound's SIGTERM and the member is still in the group when the leader
+    // settles, every time: the executor's force-kill of what the command left is part of the case. Before, the group
+    // was its leader alone, and a member a loaded host had not yet ended when the leader settled turned that same
+    // force-kill into a race the case lost.
+    await workspace.write(
+      'suspend.js',
+      `const member = require('node:child_process').spawn(process.execPath, ['-e', "process.on('SIGTERM', () => {}); process.stdin.on('end', () => process.exit(0)); process.stdin.resume(); console.log('up')"], { stdio: ['inherit', 'pipe', 'inherit'] });\nmember.stdout.once('data', () => { ${OWNED_GROUP_LINE} });\n${LIFELINE}`,
+    );
+    const owned: { group?: number } = {};
+    const ownGroup = ownFixtureGroup(owned);
+    const { promise: ready, resolve: started } = Promise.withResolvers<void>();
+    const captures: number[] = [];
+    const signals: NodeJS.Signals[] = [];
+    const real = createProcessTreeKiller();
+    const killer: ProcessTreeKiller = {
+      async kill(pid, signal) {
+        signals.push(signal);
+        await real.kill(pid, signal);
+      },
+    };
+    const limit = BOUNDED_TEST_IDLE_TIMEOUT_MS;
+    jest.useFakeTimers();
+    let awake = 0;
+    const clock = jest.spyOn(performance, 'now').mockImplementation(() => awake);
+    const move = async (awakeMs: number, timerMs = awakeMs): Promise<void> => {
+      awake += awakeMs;
+      jest.advanceTimersByTime(timerMs);
+      await Promise.resolve();
+    };
+    try {
+      const run = runBoundedExec(
+        { command: 'node suspend.js', idleTimeoutMs: limit },
+        {
+          ...workspace.context,
+          stdout(chunk) {
+            ownGroup(chunk);
+            if (owned.group !== undefined) started();
+          },
+        },
+        killer,
+        null,
+        null,
+        (request) => {
+          captures.push(request.awakeExpiresAtMs - request.awakeNow());
+          const capturedAtMs = Date.now();
+          return Promise.resolve({
+            startedAtMs: capturedAtMs,
+            capturedAtMs,
+            offsetFromExpiryMs: request.awakeExpiresAtMs - request.awakeNow(),
+            outcome: 'holders',
+            lockWaits: [],
+            cpuRising: [],
+            text: 'awake pre-expiry capture\n',
+          });
+        },
+      );
+      await ready;
+      const beforeSleep = 20_000;
+      await move(beforeSleep);
+      // Both timers are eligible to run after resume, but the host spent no awake time during suspension.
+      await move(0, limit);
+      const onWake = { captures: captures.length, signals: signals.length };
+      await move(limit - beforeSleep - HANG_CAPTURE_MS);
+      const inCaptureWindow = { captures: [...captures], signals: signals.length };
+      await move(HANG_CAPTURE_MS - 1);
+      const beforeExpiry = signals.length;
+      await move(1);
+      const result = await run;
+      releaseFixtureGroup(owned);
+
+      expect(onWake).toEqual({ captures: 0, signals: 0 });
+      expect(inCaptureWindow).toEqual({ captures: [HANG_CAPTURE_MS], signals: 0 });
+      expect(beforeExpiry).toBe(0);
+      expect(result.success).toBe(false);
+      expect(result.terminalOutput).toContain(`idleTimeoutMs=${limit}`);
+      expect(result.terminalOutput).toContain('awake pre-expiry capture');
+      // The bound's SIGTERM, then the force-kill of the member it left, repeated while the group lists it.
+      expect(signals[0]).toBe('SIGTERM');
+      expect(signals.length).toBeGreaterThan(1);
+      expect(new Set(signals.slice(1))).toEqual(new Set(['SIGKILL']));
+      expect(result.terminalOutput).toContain('Force-killing what the timed-out command left in its process group');
+    } finally {
+      clock.mockRestore();
+      jest.useRealTimers();
+    }
+  });
+  //#endregion smoo/cowshed!n/awake-idle-bound
   it('runs the fixture first, then the command', async () => {
     const workspace = await createWorkspace();
 
@@ -287,6 +408,51 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     expect(result.success).toBe(true);
     expect(result.terminalOutput.indexOf('fixture-done')).toBeGreaterThanOrEqual(0);
     expect(result.terminalOutput.indexOf('main-done')).toBeGreaterThan(result.terminalOutput.indexOf('fixture-done'));
+  });
+
+  it("gives an opted-in fixture run a template directory on the fixtures' volume and removes it with the task", async () => {
+    const workspace = await createWorkspace();
+    // The command writes a template there and says where it is; the task's end takes the directory.
+    const result = await runBoundedExec(
+      {
+        command:
+          "node -e \"const fs = require('fs'); const d = process.env.BOUNDED_EXEC_TEMPLATE_DIR; fs.mkdirSync(d + '/repository'); fs.writeFileSync(d + '/repository/HEAD', 'x'); console.log('template-dir=' + d)\"",
+        fixtureCommand: 'node -e "console.log(\'fixture-done\')"',
+        fixtureTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+        templateClones: true,
+        idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+        killAfterMs: 0,
+      },
+      workspace.context,
+      createProcessTreeKiller(),
+      null,
+    );
+
+    expect(result.success, result.terminalOutput).toBe(true);
+    const directory = /template-dir=(\S+)/.exec(result.terminalOutput)?.[1];
+    expect(directory, result.terminalOutput).toBeDefined();
+    const temporary = process.platform === 'darwin' ? '/private/tmp' : '/tmp';
+    expect(directory?.startsWith(`${temporary}/`)).toBe(true);
+    expect(existsSync(directory ?? '')).toBe(false);
+  });
+
+  it('makes no template directory for a fixture run that does not opt in', async () => {
+    const workspace = await createWorkspace();
+    const result = await runBoundedExec(
+      {
+        command: "node -e \"console.log('template-dir=' + (process.env.BOUNDED_EXEC_TEMPLATE_DIR ?? 'none'))\"",
+        fixtureCommand: 'node -e "console.log(\'fixture-done\')"',
+        fixtureTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+        idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+        killAfterMs: 0,
+      },
+      workspace.context,
+      createProcessTreeKiller(),
+      null,
+    );
+
+    expect(result.success, result.terminalOutput).toBe(true);
+    expect(result.terminalOutput).toContain('template-dir=none');
   });
 
   it('runs the fixture outside the progress bound: only its own ceiling ends a silent fixture', async () => {
@@ -342,7 +508,8 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     const result = await runBoundedExec(
       {
         command: "node -e \"console.log('main' + '-ran')\"",
-        fixtureCommand: 'node -e "console.error(\'fixture-broke\'); process.exit(3)"',
+        fixtureCommand:
+          'mkdir "$BOUNDED_EXEC_FIXTURE_DIR/final" && printf "fixture-root=%s\\n" "$BOUNDED_EXEC_FIXTURE_DIR" > fixture-root && echo fixture-broke >&2 && exit 3',
         fixtureTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
         idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
         killAfterMs: 0,
@@ -356,24 +523,37 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     expect(result.terminalOutput).toContain('fixture-broke');
     expect(result.terminalOutput).toContain('Fixture command exited with status 3');
     expect(result.terminalOutput).not.toContain('main-ran');
+    const fixtureRoot = (await readFile(join(workspace.root, 'fixture-root'), 'utf8'))
+      .trim()
+      .slice('fixture-root='.length);
+    expect(fixtureRoot).not.toBe('');
+    await expect(access(fixtureRoot)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('ends a fixture that outlives its own ceiling as a fixture bound, not a wedge', async () => {
     const workspace = await createWorkspace();
 
-    // The fixture prints a finished-test line, then stalls: compilation output is not the command's progress,
-    // so only the fixture ceiling can end it, and it must name itself rather than the hang it is not.
-    const result = await runBoundedExec(
-      {
-        command: "node -e \"console.log('main' + '-ran')\"",
-        fixtureCommand: 'node -e "console.log(\'test fixture::warm ... ok\'); process.stdin.resume()"',
-        fixtureTimeoutMs: 150,
-        idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
-        killAfterMs: 0,
-      },
-      workspace.context,
-      createProcessTreeKiller(),
-      null,
+    // The fixture writes fixture-root, prints a finished-test line, then stalls: compilation output is not the
+    // command's progress, so only the fixture ceiling can end it, and it must name itself rather than the hang it is
+    // not. The clock moves past the ceiling only once the fixture has said that line, after it wrote fixture-root, so
+    // however long a loaded host takes to start it, the ceiling ends a fixture that has done its writing.
+    const { result } = await onProgressClock(
+      (chunk) => chunk.includes('test fixture::warm ... ok'),
+      150,
+      () =>
+        runBoundedExec(
+          {
+            command: "node -e \"console.log('main' + '-ran')\"",
+            fixtureCommand:
+              'mkdir "$BOUNDED_EXEC_FIXTURE_DIR/final" && printf "fixture-root=%s\\n" "$BOUNDED_EXEC_FIXTURE_DIR" > fixture-root && node -e "console.log(\'test fixture::warm ... ok\'); process.stdin.resume()"',
+            fixtureTimeoutMs: 150,
+            idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+            killAfterMs: 0,
+          },
+          workspace.context,
+          createProcessTreeKiller(),
+          null,
+        ),
     );
 
     expect(result.success).toBe(false);
@@ -381,6 +561,11 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     expect(result.terminalOutput).toContain('fixtureTimeoutMs=150');
     expect(result.terminalOutput).not.toContain('Command made no progress');
     expect(result.terminalOutput).not.toContain('main-ran');
+    const fixtureRoot = (await readFile(join(workspace.root, 'fixture-root'), 'utf8'))
+      .trim()
+      .slice('fixture-root='.length);
+    expect(fixtureRoot).not.toBe('');
+    await expect(access(fixtureRoot)).rejects.toMatchObject({ code: 'ENOENT' });
   });
 
   it('refuses a fixture named without its ceiling, running neither command', async () => {
@@ -465,7 +650,7 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
               return {
                 startedAtMs: capturedAtMs,
                 capturedAtMs,
-                offsetFromExpiryMs: request.expiresAtMs - capturedAtMs,
+                offsetFromExpiryMs: request.awakeExpiresAtMs - request.awakeNow(),
                 outcome: 'holders',
                 lockWaits: [],
                 cpuRising: [],
@@ -510,7 +695,7 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
             return {
               startedAtMs: capturedAtMs,
               capturedAtMs,
-              offsetFromExpiryMs: request.expiresAtMs - capturedAtMs,
+              offsetFromExpiryMs: request.awakeExpiresAtMs - request.awakeNow(),
               outcome: 'holders',
               lockWaits: [],
               cpuRising,
@@ -723,7 +908,7 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
               return {
                 startedAtMs: capturedAtMs,
                 capturedAtMs,
-                offsetFromExpiryMs: request.expiresAtMs - capturedAtMs,
+                offsetFromExpiryMs: request.awakeExpiresAtMs - request.awakeNow(),
                 outcome: 'holders',
                 lockWaits: [],
                 cpuRising: [],
@@ -1784,6 +1969,437 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     expect(volume.released).toEqual([]);
   });
 
+  it('uses a per-task <lease>/<5> subdir under a host lease without probing the volume or lock, and deletes it on pass', async () => {
+    const workspace = await createWorkspace();
+    const mountpoint = join(workspace.root, 'ram3');
+    const hostLease = join(mountpoint, 'hAb12c');
+    await mkdir(hostLease, { recursive: true, mode: 0o700 });
+    const previousTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = hostLease;
+    const volume: TempVolume = {
+      mountpoint,
+      ordinaryParent: workspace.root,
+      acquire() {
+        throw new Error('host lease task must never probe the volume or acquire a lease');
+      },
+      record() {
+        throw new Error('host lease task must never record a volume lease handle');
+      },
+      release() {
+        throw new Error('host lease task must never release a volume lease');
+      },
+      fullness() {
+        throw new Error('host lease task must never probe volume fullness');
+      },
+      space() {
+        throw new Error('host lease task must never probe volume space');
+      },
+    };
+    try {
+      const result = await runBoundedExec(
+        {
+          command:
+            "node -e \"const fs = require('node:fs'); const p = require('node:path'); const d = process.env.TMPDIR; console.log('TMP=' + d); fs.mkdirSync(p.join(d, 'ro'), { mode: 0o500 });\"",
+          timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+        },
+        workspace.context,
+        createProcessTreeKiller(),
+        volume,
+        null,
+        undefined,
+        await standInOwner(workspace.root),
+      );
+      expect(result.success, result.terminalOutput).toBe(true);
+      const match = /TMP=(\S+)/.exec(result.terminalOutput);
+      expect(match?.[1]).toMatch(new RegExp(`^${hostLease}/[A-Za-z0-9]{5}$`));
+      expect(await readdir(hostLease)).toEqual([]);
+    } finally {
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+    }
+  });
+
+  it.each([
+    ['failed', 'node -e "process.exit(2)"', BOUNDED_TEST_IDLE_TIMEOUT_MS],
+    ['timed-out', 'node -e "process.stdin.resume()"', 50],
+    ['signalled', 'kill -KILL $$', BOUNDED_TEST_IDLE_TIMEOUT_MS],
+  ] as const)(
+    'leaves <lease>/<5> and writes <5>.failed with verdict %s when a host-lease task fails',
+    async (expectedVerdict, command, timeoutMs) => {
+      const workspace = await createWorkspace();
+      const mountpoint = join(workspace.root, 'ram3');
+      const hostLease = join(mountpoint, 'hXy98z');
+      await mkdir(hostLease, { recursive: true, mode: 0o700 });
+      const previousTmpdir = process.env.TMPDIR;
+      process.env.TMPDIR = hostLease;
+      const volume: TempVolume = {
+        mountpoint,
+        ordinaryParent: workspace.root,
+        acquire() {
+          throw new Error('host lease task must never probe the volume or acquire a lease');
+        },
+        record() {
+          throw new Error('host lease task must never record a volume lease handle');
+        },
+        release() {
+          throw new Error('host lease task must never release a volume lease');
+        },
+        fullness() {
+          throw new Error('host lease task must never probe volume fullness');
+        },
+        space() {
+          throw new Error('host lease task must never probe volume space');
+        },
+      };
+      try {
+        const result = await runBoundedExec(
+          { command, timeoutMs, killAfterMs: 0 },
+          workspace.context,
+          createProcessTreeKiller(),
+          volume,
+          null,
+          undefined,
+          await standInOwner(workspace.root),
+        );
+        expect(result.success).toBe(false);
+        const entries = (await readdir(hostLease)).sort();
+        expect(entries).toHaveLength(2);
+        const taskId = entries.find((entry) => /^[A-Za-z0-9]{5}$/.test(entry));
+        expect(taskId).toBeDefined();
+        const markerName = `${taskId}.failed`;
+        expect(entries).toContain(markerName);
+        const marker: unknown = JSON.parse(await readFile(join(hostLease, markerName), 'utf8'));
+        expect(marker).toEqual({ version: 1, verdict: expectedVerdict, at: expect.any(Number) });
+        expect(result.terminalOutput).toContain(join(hostLease, taskId ?? ''));
+      } finally {
+        if (previousTmpdir === undefined) delete process.env.TMPDIR;
+        else process.env.TMPDIR = previousTmpdir;
+      }
+    },
+  );
+
+  it('writes <5>.failed with verdict unretired when subtree retirement fails in a host lease', async () => {
+    const workspace = await createWorkspace();
+    const mountpoint = join(workspace.root, 'ram3');
+    const hostLease = join(mountpoint, 'hUn12r');
+    await mkdir(hostLease, { recursive: true, mode: 0o700 });
+    const previousTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = hostLease;
+    const volume: TempVolume = {
+      mountpoint,
+      ordinaryParent: workspace.root,
+      acquire() {
+        throw new Error('host lease task must never probe the volume or acquire a lease');
+      },
+      record() {
+        throw new Error('host lease task must never record a volume lease handle');
+      },
+      release() {
+        throw new Error('host lease task must never release a volume lease');
+      },
+      fullness() {
+        throw new Error('host lease task must never probe volume fullness');
+      },
+      space() {
+        throw new Error('host lease task must never probe volume space');
+      },
+    };
+    try {
+      const result = await runBoundedExec(
+        { command: 'node -e "process.exit(0)"', timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS },
+        workspace.context,
+        createProcessTreeKiller(),
+        volume,
+        null,
+        undefined,
+        await standInOwner(workspace.root, { admission: 'admitted', retire: 'fail' }),
+      );
+      expect(result.success).toBe(false);
+      const entries = (await readdir(hostLease)).sort();
+      const taskId = entries.find((entry) => /^[A-Za-z0-9]{5}$/.test(entry));
+      expect(taskId).toBeDefined();
+      const marker: unknown = JSON.parse(await readFile(join(hostLease, `${taskId}.failed`), 'utf8'));
+      expect(marker).toEqual({ version: 1, verdict: 'unretired', at: expect.any(Number) });
+    } finally {
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+    }
+  });
+
+  it('honors a target-provided env.TMPDIR over a host lease without probing or creating a task subdir', async () => {
+    const workspace = await createWorkspace();
+    const mountpoint = join(workspace.root, 'ram3');
+    const hostLease = join(mountpoint, 'hTg12p');
+    const targetTmp = join(workspace.root, 'target-tmp');
+    await mkdir(hostLease, { recursive: true, mode: 0o700 });
+    await mkdir(targetTmp, { recursive: true, mode: 0o700 });
+    await writeFile(join(targetTmp, 'keep'), 'target owned');
+    const previousTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = hostLease;
+    const volume: TempVolume = {
+      mountpoint,
+      ordinaryParent: workspace.root,
+      acquire() {
+        throw new Error('host lease task must never probe the volume or acquire a lease');
+      },
+      record() {
+        throw new Error('host lease task must never record a volume lease handle');
+      },
+      release() {
+        throw new Error('host lease task must never release a volume lease');
+      },
+      fullness() {
+        throw new Error('host lease task must never probe volume fullness');
+      },
+      space() {
+        throw new Error('host lease task must never probe volume space');
+      },
+    };
+    try {
+      const result = await runBoundedExec(
+        {
+          command: `node -e 'console.log("tmp=" + process.env.TMPDIR)'`,
+          timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+          env: { TMPDIR: targetTmp },
+        },
+        workspace.context,
+        createProcessTreeKiller(),
+        volume,
+        null,
+        undefined,
+        await standInOwner(workspace.root),
+      );
+      expect(result.success, result.terminalOutput).toBe(true);
+      expect(result.terminalOutput).toContain(`tmp=${targetTmp}`);
+      expect(result.terminalOutput).toContain(`target-provided TMPDIR ${targetTmp}`);
+      expect(await readdir(hostLease)).toEqual([]);
+      expect(await readFile(join(targetTmp, 'keep'), 'utf8')).toBe('target owned');
+    } finally {
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+    }
+  });
+
+  it('isolates TMPDIR, GOTMPDIR, TEMP and TMP per host-lease task without touching GOCACHE and cleans leaked go-build* trees', async () => {
+    const workspace = await createWorkspace();
+    const mountpoint = join(workspace.root, 'ram3');
+    const hostLease = join(mountpoint, 'hGo12c');
+    const goCache = join(workspace.root, 'shared-gocache');
+    await mkdir(hostLease, { recursive: true, mode: 0o700 });
+    await mkdir(goCache, { recursive: true, mode: 0o700 });
+    const previous = {
+      TMPDIR: process.env.TMPDIR,
+      GOTMPDIR: process.env.GOTMPDIR,
+      TEMP: process.env.TEMP,
+      TMP: process.env.TMP,
+      GOCACHE: process.env.GOCACHE,
+    };
+    process.env.TMPDIR = hostLease;
+    process.env.GOTMPDIR = hostLease;
+    process.env.TEMP = hostLease;
+    process.env.TMP = hostLease;
+    process.env.GOCACHE = goCache;
+    const volume: TempVolume = {
+      mountpoint,
+      ordinaryParent: workspace.root,
+      acquire() {
+        throw new Error('host lease task must never probe the volume or acquire a lease');
+      },
+      record() {
+        throw new Error('host lease task must never record a volume lease handle');
+      },
+      release() {
+        throw new Error('host lease task must never release a volume lease');
+      },
+      fullness() {
+        throw new Error('host lease task must never probe volume fullness');
+      },
+      space() {
+        throw new Error('host lease task must never probe volume space');
+      },
+    };
+    try {
+      const result = await runBoundedExec(
+        {
+          command: [
+            'node -e "',
+            "const fs = require('node:fs');",
+            "const p = require('node:path');",
+            'const e = process.env;',
+            'console.log(JSON.stringify({ tmpdir: e.TMPDIR, gotmpdir: e.GOTMPDIR, temp: e.TEMP, tmp: e.TMP, gocache: e.GOCACHE }));',
+            "const work = p.join(e.GOTMPDIR, 'go-build424242', 'b001');",
+            'fs.mkdirSync(work, { recursive: true, mode: 0o700 });',
+            "fs.writeFileSync(p.join(work, 'pkg.a'), 'compiled');",
+            'fs.chmodSync(work, 0o500);',
+            '"',
+          ].join(' '),
+          timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+        },
+        workspace.context,
+        createProcessTreeKiller(),
+        volume,
+        null,
+        undefined,
+        await standInOwner(workspace.root),
+      );
+      expect(result.success, result.terminalOutput).toBe(true);
+      const line = result.terminalOutput.split('\n').find((text) => text.startsWith('{'));
+      if (line === undefined) throw new Error(`expected JSON env line in output: ${result.terminalOutput}`);
+      const reported: unknown = JSON.parse(line);
+      expect(reported).toEqual({
+        tmpdir: expect.stringMatching(new RegExp(`^${hostLease}/[A-Za-z0-9]{5}$`)),
+        gotmpdir: expect.stringMatching(new RegExp(`^${hostLease}/[A-Za-z0-9]{5}$`)),
+        temp: expect.stringMatching(new RegExp(`^${hostLease}/[A-Za-z0-9]{5}$`)),
+        tmp: expect.stringMatching(new RegExp(`^${hostLease}/[A-Za-z0-9]{5}$`)),
+        gocache: goCache,
+      });
+      if (typeof reported === 'object' && reported !== null && 'tmpdir' in reported && 'gotmpdir' in reported) {
+        expect(reported.gotmpdir).toBe(reported.tmpdir);
+      }
+      expect(await readdir(hostLease)).toEqual([]);
+    } finally {
+      for (const [key, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+    }
+  });
+
+  it('keeps concurrent host-lease tasks isolated and sweeps dead-owner orphans plus excess failed dirs', async () => {
+    const workspace = await createWorkspace();
+    const mountpoint = join(workspace.root, 'ram3');
+    const hostLease = join(mountpoint, 'hCn12q');
+    await mkdir(hostLease, { recursive: true, mode: 0o700 });
+    const recognized = await recognizeHostLease(hostLease, mountpoint);
+    if (recognized === null) throw new Error('expected recognized host lease');
+    // Seed a dead-owner orphan with a leaked go-build* tree (simulating an earlier SIGKILLed task).
+    const deadOrphan = await createHostTaskDirectory(recognized, 999_999);
+    await mkdir(join(deadOrphan, 'go-build888888'), { recursive: true, mode: 0o700 });
+    await writeFile(join(deadOrphan, 'go-build888888', 'work.o'), 'dead');
+
+    const socketDir = await ownedSocketDirectory('be-host-conc-', 'gate.sock');
+    const gateSocket = join(socketDir, 'gate.sock');
+    const task1Socket = Promise.withResolvers<Socket>();
+    const server = createServer((socket) => {
+      task1Socket.resolve(socket);
+    });
+    await new Promise<void>((resolve) => server.listen(gateSocket, resolve));
+
+    const previousTmpdir = process.env.TMPDIR;
+    process.env.TMPDIR = hostLease;
+    const volume: TempVolume = {
+      mountpoint,
+      ordinaryParent: workspace.root,
+      acquire() {
+        throw new Error('host lease task must never probe the volume or acquire a lease');
+      },
+      record() {
+        throw new Error('host lease task must never record a volume lease handle');
+      },
+      release() {
+        throw new Error('host lease task must never release a volume lease');
+      },
+      fullness() {
+        throw new Error('host lease task must never probe volume fullness');
+      },
+      space() {
+        throw new Error('host lease task must never probe volume space');
+      },
+    };
+    const owner = await standInOwner(workspace.root);
+    try {
+      // Task 1 creates a marker in its TMPDIR, notifies the gate socket, and waits until the gate closes.
+      const task1Promise = runBoundedExec(
+        {
+          command: [
+            'node -e "',
+            "const fs = require('node:fs');",
+            "const net = require('node:net');",
+            "const p = require('node:path');",
+            "const marker = p.join(process.env.TMPDIR, 'task1.txt');",
+            "fs.writeFileSync(marker, 'alive');",
+            'const s = net.connect(process.env.GATE_SOCKET);',
+            "s.on('close', () => {",
+            "  if (fs.readFileSync(marker, 'utf8') !== 'alive') process.exit(3);",
+            "  console.log('T1=' + process.env.TMPDIR);",
+            '});',
+            '"',
+          ].join(' '),
+          env: { GATE_SOCKET: gateSocket },
+          timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+        },
+        workspace.context,
+        createProcessTreeKiller(),
+        volume,
+        null,
+        undefined,
+        owner,
+      );
+      const connected = await Promise.race([
+        task1Socket.promise,
+        task1Promise.then((res) => {
+          throw new Error(`task1 exited before connecting: ${res.terminalOutput}`);
+        }),
+      ]);
+      // Dead orphan is already swept when Task 1 started.
+      expect(existsSync(deadOrphan)).toBe(false);
+
+      // Task 2 runs to completion while Task 1 is still active in the same host lease.
+      const task2 = await runBoundedExec(
+        {
+          command: `node -e "const fs = require('node:fs'); const p = require('node:path'); fs.writeFileSync(p.join(process.env.TMPDIR, 'task2.txt'), 'ok'); console.log('T2=' + process.env.TMPDIR);"`,
+          timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+        },
+        workspace.context,
+        createProcessTreeKiller(),
+        volume,
+        null,
+        undefined,
+        owner,
+      );
+      expect(task2.success, task2.terminalOutput).toBe(true);
+
+      // Release Task 1: it verifies its own TMPDIR marker was never clobbered by Task 2.
+      connected.end();
+      const task1 = await task1Promise;
+      expect(task1.success, task1.terminalOutput).toBe(true);
+      const t1Path = /T1=(\S+)/.exec(task1.terminalOutput)?.[1];
+      const t2Path = /T2=(\S+)/.exec(task2.terminalOutput)?.[1];
+      expect(t1Path).toBeDefined();
+      expect(t2Path).toBeDefined();
+      expect(t1Path).not.toBe(t2Path);
+      expect(await readdir(hostLease)).toEqual([]);
+
+      // Three consecutive failing tasks in the same host lease never retain more than ARCHIVES_KEPT dirs.
+      for (let i = 0; i < ARCHIVES_KEPT + 1; i += 1) {
+        const failed = await runBoundedExec(
+          {
+            command: `node -e "require('node:fs').writeFileSync(require('node:path').join(process.env.TMPDIR, 'err.log'), '${i}'); process.exit(2);"`,
+            timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+          },
+          workspace.context,
+          createProcessTreeKiller(),
+          volume,
+          null,
+          undefined,
+          owner,
+        );
+        expect(failed.success).toBe(false);
+      }
+      const remaining = (await readdir(hostLease)).sort();
+      const remainingDirs = remaining.filter((entry) => /^[A-Za-z0-9]{5}$/.test(entry));
+      const remainingMarkers = remaining.filter((entry) => entry.endsWith('.failed'));
+      expect(remainingDirs).toHaveLength(ARCHIVES_KEPT);
+      expect(remainingMarkers).toHaveLength(ARCHIVES_KEPT);
+      expect(remaining.filter((entry) => entry.endsWith('.owner'))).toEqual([]);
+    } finally {
+      server.close();
+      await rm(socketDir, { recursive: true, force: true });
+      if (previousTmpdir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpdir;
+    }
+  });
+
   for (const error of [
     { kind: 'provision-failed', step: 'hdiutil attach', detail: 'exit 1: Device not configured' },
     { kind: 'provision-failed', step: 'read marker', detail: 'EIO' },
@@ -2048,6 +2664,144 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     }
   });
 
+  //#region smoo/cowshed!n/a-minimum-for-a-whole-suite
+  const runWallFloorLeaf = async (agingMs: number | null) => {
+    // 600 tests of 1 s each, asking for 6 cores, idleTimeoutMs = 180 s:
+    // - liveness alone: on 1 thread a test finishes every 1 s <= 180 s, so liveness = 1.
+    // - LPT wall on full ask (6 threads): 600 / 6 * 1 s = 100 s.
+    // - with aging_ms = 30 s, target wall = 100 s + 30 s = 130 s.
+    // - walls on 4, 5, 6 threads are 150 s, 120 s, 100 s -> fewest within 130 s is 5.
+    // - without aging_ms, no wall floor applies -> min = 1 (omitted on the request).
+    const workspace = await createWorkspace();
+    const bin = join(workspace.root, 'stand-in-stryker');
+    await mkdir(bin);
+    await writeFile(join(bin, 'stryker'), '#!/bin/sh\necho ran\n', { mode: 0o755 });
+    const directory = join(workspace.root, 'record');
+    await mkdir(directory);
+    const lines = Array.from({ length: 600 }, (_, i) => JSON.stringify({ id: `suite::t-${i}`, durationMs: 1_000 }));
+    await writeFile(join(directory, TEST_RESULTS_FILE), `${lines.join('\n')}\n`);
+    const endpoint = await standInReservations(
+      (heard) => heard.cpus,
+      agingMs === null ? { gates: true } : { gates: true, agingMs },
+    );
+    const probed = await new Promise<string>((resolve, reject) => {
+      const client = createConnection(endpoint.socket);
+      client.setEncoding('utf8');
+      let reply = '';
+      client.on('connect', () => client.write('{"type":"capabilities"}\n'));
+      client.on('data', (chunk: string) => {
+        reply += chunk;
+        const end = reply.indexOf('\n');
+        if (end !== -1) {
+          client.destroy();
+          resolve(reply.slice(0, end));
+        }
+      });
+      client.on('error', reject);
+    });
+    const capabilities = endpointCapabilities(probed);
+    const saved = {
+      PATH: process.env.PATH,
+      MBX_SCHEDULER: process.env.MBX_SCHEDULER,
+      MBX_CACHE_DIR: process.env.MBX_CACHE_DIR,
+      [RESERVATIONS_ENV]: process.env[RESERVATIONS_ENV],
+      [MBX_AGING_MS_ENV]: process.env[MBX_AGING_MS_ENV],
+    };
+    process.env.PATH = `${bin}:${saved.PATH ?? ''}`;
+    process.env.MBX_SCHEDULER = '1';
+    process.env.MBX_CACHE_DIR = join(workspace.root, 'mbx-cache');
+    process.env[RESERVATIONS_ENV] = endpoint.socket;
+    if (capabilities.agingMs !== null) process.env[MBX_AGING_MS_ENV] = String(capabilities.agingMs);
+    else delete process.env[MBX_AGING_MS_ENV];
+    try {
+      const result = await runBoundedExec(
+        { command: 'stryker run --concurrency=6', idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS, killAfterMs: 0 },
+        { ...workspace.context, record: { task: { id: 'app:test', hash: null }, directory } },
+        createProcessTreeKiller(),
+        null,
+      );
+      await endpoint.released(1);
+      return {
+        result,
+        reserves: endpoint.reserves.map(({ cpus, priority, min }) => ({ cpus, priority, min })),
+      };
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      await endpoint.close();
+    }
+  };
+
+  it('floors a whole-suite leaf minimum so its LPT wall stays within one aging bound of its full ask', async () => {
+    const { result, reserves } = await runWallFloorLeaf(30_000);
+    expect(result.success, result.terminalOutput).toBe(true);
+    expect(result.terminalOutput).toContain('cowshed: mbx reserve wait start cpus=6 min=5 priority=low\n');
+    expect(reserves).toEqual([{ cpus: 6, priority: 'low', min: 5 }]);
+  });
+
+  it('names no wall-floor minimum when the endpoint omits the aging bound', async () => {
+    const { result, reserves } = await runWallFloorLeaf(null);
+    expect(result.success, result.terminalOutput).toBe(true);
+    expect(result.terminalOutput).toContain('cowshed: mbx reserve wait start cpus=6 priority=low\n');
+    expect(reserves).toEqual([{ cpus: 6, priority: 'low', min: null }]);
+  });
+  //#endregion smoo/cowshed!n/a-minimum-for-a-whole-suite
+
+  it('sends job_id beside job_started_ms only for an interactive leaf with MBX_SCHEDULER_JOB_ID set', async () => {
+    const workspace = await createWorkspace();
+    const bin = join(workspace.root, 'stand-in-bin');
+    await mkdir(bin);
+    await writeFile(join(bin, 'stryker'), '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    const endpoint = await standInReservations(() => 2);
+    const saved = {
+      PATH: process.env.PATH,
+      MBX_SCHEDULER: process.env.MBX_SCHEDULER,
+      MBX_CACHE_DIR: process.env.MBX_CACHE_DIR,
+      MBX_SCHEDULER_PRIORITY: process.env.MBX_SCHEDULER_PRIORITY,
+      MBX_SCHEDULER_JOB_STARTED_MS: process.env.MBX_SCHEDULER_JOB_STARTED_MS,
+      MBX_SCHEDULER_JOB_ID: process.env.MBX_SCHEDULER_JOB_ID,
+      [RESERVATIONS_ENV]: process.env[RESERVATIONS_ENV],
+    };
+    process.env.PATH = `${bin}:${saved.PATH ?? ''}`;
+    process.env.MBX_SCHEDULER = '1';
+    process.env.MBX_CACHE_DIR = join(workspace.root, 'mbx-cache');
+    process.env[RESERVATIONS_ENV] = endpoint.socket;
+    const jobId = 'job-0198f2c0b7e34dc795f17b238b331c80-7';
+    try {
+      for (const leaf of [
+        { priority: 'interactive', started: '1700000000000', jobId },
+        { priority: 'interactive', started: '1700000000000', jobId: '' },
+        { priority: 'normal', started: '1700000000000', jobId },
+      ]) {
+        process.env.MBX_SCHEDULER_PRIORITY = leaf.priority;
+        process.env.MBX_SCHEDULER_JOB_STARTED_MS = leaf.started;
+        process.env.MBX_SCHEDULER_JOB_ID = leaf.jobId;
+        const result = await runBoundedExec(
+          { command: 'stryker run --concurrency=4', timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS },
+          workspace.context,
+          createProcessTreeKiller(),
+          null,
+        );
+        expect(result.success, result.terminalOutput).toBe(true);
+      }
+      await endpoint.released(3);
+      expect(
+        endpoint.reserves.map(({ priority, job_started_ms, job_id }) => ({ priority, job_started_ms, job_id })),
+      ).toEqual([
+        { priority: 'interactive', job_started_ms: 1_700_000_000_000, job_id: jobId },
+        { priority: 'interactive', job_started_ms: 1_700_000_000_000, job_id: null },
+        { priority: 'normal', job_started_ms: null, job_id: null },
+      ]);
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      await endpoint.close();
+    }
+  });
   //#region smoo/cowshed!n/a-case-starts-on-a-core
   /**
    * A prebuilt nextest leaf that asks for six cores and is granted one. Its stand-in runner prints its thread count
@@ -2125,19 +2879,243 @@ const arrive = (test) => new Promise((resolve, reject) => {
     expect(result.terminalOutput).toContain('cargo threads=6\n');
     expect(result.terminalOutput).toContain('ran a on go\n');
     expect(result.terminalOutput).toContain('ran b on go\n');
-    expect(result.terminalOutput).toMatch(/cowshed: mbx reserve cases own=1 lent=1 lent_core_s=0 waited_case_s=0\n/);
+    expect(result.terminalOutput).toMatch(
+      /cowshed: mbx reserve cases own=1 lent=1 queued=0 running_at_end=0 lent_core_s=0 waited_case_s=0\n/,
+    );
     expect(reserves).toEqual([
       { cpus: 6, priority: 'low', name: null },
       { cpus: 1, priority: 'low', name: 'nextest:pkg::bin::b' },
     ]);
   });
 
+  it('records a gated case still waiting when its leaf ends at the no-progress bound as never started, beside the case that ran', async () => {
+    // A land gate's leaf of 2026-11-21: one core, one case on it past the bound, fifteen waiting for a pool core that a
+    // full pool never granted; the teardown then handed the freed core to a waiting case, recorded as a 0.1 s run.
+    const workspace = await createWorkspace();
+    const bin = join(workspace.root, 'stand-in-cargo');
+    await mkdir(bin);
+    // The leaf's own request is granted one core; a case's request waits, as a full pool keeps it.
+    const endpoint = await standInReservations((heard) => (heard.name === null ? 1 : null));
+    const cases = join(bin, 'cases.cjs');
+    await writeFile(
+      cases,
+      `const { createConnection } = require('node:net');
+const started = Date.now();
+const event = (value) => process.stdout.write(JSON.stringify(value) + '\\n');
+const arrive = (test, ran) => {
+  event({ type: 'test', event: 'started', name: 'pkg::bin$' + test });
+  const client = createConnection(process.env.${TEST_GATE_ENV});
+  client.setEncoding('utf8');
+  client.on('connect', () => client.write(JSON.stringify({ binary: 'pkg::bin', test }) + '\\n'));
+  client.on('data', (line) => {
+    console.error('ran ' + test + ' on ' + line.trim());
+    ran();
+  });
+  client.on('error', () => {});
+};
+process.on('SIGTERM', () => {
+  const exec_time = (Date.now() - started) / 1000;
+  event({ type: 'test', event: 'failed', name: 'pkg::bin$held', exec_time });
+  event({ type: 'test', event: 'failed', name: 'pkg::bin$queued', exec_time });
+  process.exit(1);
+});
+// The queued case arrives once the held one runs, and nothing but the leaf's bound ends either: their open
+// connections keep this process waiting.
+arrive('held', () => arrive('queued', () => {}));
+`,
+    );
+    await writeFile(join(bin, 'cargo'), `#!/bin/sh\nexec '${process.execPath}' '${cases}'\n`, { mode: 0o755 });
+    const saved = {
+      PATH: process.env.PATH,
+      MBX_SCHEDULER: process.env.MBX_SCHEDULER,
+      MBX_CACHE_DIR: process.env.MBX_CACHE_DIR,
+      [RESERVATIONS_ENV]: process.env[RESERVATIONS_ENV],
+      [TEST_GATE_SERVED_ENV]: process.env[TEST_GATE_SERVED_ENV],
+    };
+    process.env.PATH = `${bin}:${saved.PATH ?? ''}`;
+    process.env.MBX_SCHEDULER = '1';
+    process.env.MBX_CACHE_DIR = join(workspace.root, 'mbx-cache');
+    process.env[RESERVATIONS_ENV] = endpoint.socket;
+    process.env[TEST_GATE_SERVED_ENV] = '1';
+    const directory = join(workspace.root, 'record');
+    try {
+      const result = await runBoundedExec(
+        {
+          command: 'cargo nextest run --binaries-metadata m.json --message-format libtest-json-plus',
+          idleTimeoutMs: 1_500,
+          killAfterMs: 2_000,
+        },
+        { ...workspace.context, record: { task: { id: 'app:test', hash: null }, directory } },
+        createProcessTreeKiller(),
+        null,
+      );
+      expect(result.success, result.terminalOutput).toBe(false);
+      expect(result.terminalOutput).toContain('ran held on go');
+      expect(result.terminalOutput).not.toContain('ran queued on go');
+      expect(result.terminalOutput).toMatch(/cowshed: mbx reserve cases own=1 lent=0 queued=1 running_at_end=1 /);
+      const verdict = (await readRecord(directory))?.verdict;
+      expect(verdict?.outcome).toBe('wedged');
+      if (verdict?.outcome !== 'wedged') throw new Error(`the run is not wedged: ${JSON.stringify(verdict)}`);
+      expect(verdict.idleMs).toBe(1_500);
+      const results = (await readFile(join(directory, TEST_RESULTS_FILE), 'utf8'))
+        .split('\n')
+        .filter((line) => line !== '')
+        .map((line): unknown => JSON.parse(line))
+        .filter(isClosedTestResult);
+      const held = results.find((row) => row.id === 'pkg::bin::held');
+      const queued = results.find((row) => row.id === 'pkg::bin::queued');
+      expect(held?.status).toBe('fail');
+      expect(held?.durationMs).toBeNumber();
+      expect(held?.waitMs).toBeUndefined();
+      expect(queued?.status).toBe('fail');
+      expect(queued?.durationMs, JSON.stringify(results)).toBeNull();
+      expect(queued?.waitMs, JSON.stringify(results)).toBeNumber();
+      expect(queued?.waitMs, JSON.stringify(results)).toBeGreaterThan(0);
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      await endpoint.close();
+    }
+  });
   it("sizes a nextest leaf to its grant where its run's mbx gates no cases, and names it no gate", async () => {
     const { result, reserves } = await gatedNextest(false);
     expect(result.success, result.terminalOutput).toBe(true);
     expect(result.terminalOutput).toContain('cargo threads=1\n');
     expect(result.terminalOutput).not.toContain('mbx reserve cases');
     expect(reserves).toEqual([{ cpus: 6, priority: 'low', name: null }]);
+  });
+
+  it("starts a second case of a nextest leaf granted one of its run pool's eight tokens on a lent token once its siblings release theirs", async () => {
+    // A held job's Nx run on 2026-11-19: one host suite was granted 1 of the run pool's 8 tokens beside its siblings,
+    // which took 4, 2 and 1, and ran its cases one at a time to its end, long after they had released theirs.
+    const workspace = await createWorkspace();
+    const bin = join(workspace.root, 'stand-in-cargo');
+    await mkdir(bin);
+    const cases = join(bin, 'cases.cjs');
+    // The second case arrives when the first holds the grant's one token, and the first ends only once the second ran.
+    await writeFile(
+      cases,
+      `const { createConnection } = require('node:net');
+const arrive = (test) => new Promise((resolve, reject) => {
+  const client = createConnection(process.env.${TEST_GATE_ENV});
+  client.setEncoding('utf8');
+  client.on('connect', () => client.write(JSON.stringify({ binary: 'pkg::bin', test }) + '\\n'));
+  client.on('data', (line) => { console.log('ran ' + test + ' on ' + line.trim()); resolve(client); });
+  client.on('error', reject);
+});
+(async () => {
+  const first = await arrive('a');
+  const second = await arrive('b');
+  second.destroy();
+  first.destroy();
+})();
+`,
+    );
+    await writeFile(
+      join(bin, 'cargo'),
+      `#!/bin/sh\nprintf 'cargo threads=%s\\n' "$NEXTEST_TEST_THREADS"\nif [ -n "$${TEST_GATE_ENV}" ]; then exec '${process.execPath}' '${cases}'; fi\n`,
+      { mode: 0o755 },
+    );
+    const saved = { PATH: process.env.PATH, [TEST_GATE_SERVED_ENV]: process.env[TEST_GATE_SERVED_ENV] };
+    process.env.PATH = `${bin}:${saved.PATH ?? ''}`;
+    process.env[TEST_GATE_SERVED_ENV] = '1';
+    try {
+      const result = await withPool(nextestWant, async (pool) => {
+        const parent = inheritedFrom(pool);
+        const siblings: { release: () => void }[] = [];
+        for (const want of [4, 2, 1]) {
+          const sibling = await takeParentCpuTokens(parent, want, null);
+          if (!sibling.granted) throw new Error(`the pool refused a sibling ${want} tokens: ${sibling.reason}`);
+          siblings.push(sibling);
+        }
+        // The siblings end once the leaf's first case runs: from then on seven of the pool's eight tokens are free.
+        process.stdout.write = captureWrite([], (text) => {
+          if (text.includes('ran a on go')) for (const sibling of siblings) sibling.release();
+        });
+        return runBoundedExec(
+          {
+            command: `cargo nextest run --binaries-metadata m.json --test-threads=${nextestWant}`,
+            timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+            killAfterMs: 0,
+          },
+          workspace.context,
+          createProcessTreeKiller(),
+          null,
+          parent,
+        );
+      });
+      expect(result.success, result.terminalOutput).toBe(true);
+      expect(result.terminalOutput).toMatch(
+        /cowshed: cpu-pool wait done elapsed=\d+ms status=ok tokens=1\/8 runner=nextest/,
+      );
+      expect(result.terminalOutput).toContain(`cargo threads=${nextestWant}\n`);
+      expect(result.terminalOutput).toContain('ran a on go\n');
+      expect(result.terminalOutput).toContain('ran b on go\n');
+      expect(result.terminalOutput).toMatch(
+        /cowshed: cpu-pool cases own=1 lent=1 queued=0 running_at_end=0 lent_core_s=0 waited_case_s=\d+\n/,
+      );
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
+  it('tells its pool that its cases ask for themselves, and each case request the work its leaf has left', async () => {
+    const workspace = await createWorkspace();
+    const bin = join(workspace.root, 'stand-in-cargo');
+    await mkdir(bin);
+    const cases = join(bin, 'cases.cjs');
+    await writeFile(
+      cases,
+      `const { createConnection } = require('node:net');
+const arrive = (test) => new Promise((resolve, reject) => {
+  const client = createConnection(process.env.${TEST_GATE_ENV});
+  client.setEncoding('utf8');
+  client.on('connect', () => client.write(JSON.stringify({ binary: 'pkg::bin', test }) + '\\n'));
+  client.on('data', () => resolve(client));
+  client.on('error', reject);
+});
+(async () => {
+  const first = await arrive('a');
+  const second = await arrive('b');
+  second.destroy();
+  first.destroy();
+})();
+`,
+    );
+    await writeFile(join(bin, 'cargo'), `#!/bin/sh\nexec '${process.execPath}' '${cases}'\n`, { mode: 0o755 });
+    const saved = { PATH: process.env.PATH, [TEST_GATE_SERVED_ENV]: process.env[TEST_GATE_SERVED_ENV] };
+    process.env.PATH = `${bin}:${saved.PATH ?? ''}`;
+    process.env[TEST_GATE_SERVED_ENV] = '1';
+    const pool = await fakePool();
+    try {
+      const result = await runBoundedExec(
+        {
+          command: `cargo nextest run --binaries-metadata m.json --test-threads=${nextestWant}`,
+          timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+          killAfterMs: 0,
+        },
+        workspace.context,
+        createProcessTreeKiller(),
+        null,
+        pool.inherited,
+      );
+      expect(result.success, result.terminalOutput).toBe(true);
+      expect(pool.requests).toMatchObject([
+        { op: 'cpu-pool', want: nextestWant, gated: true },
+        { op: 'cpu-pool', want: 1, lend: true, left: 0, task: 'nextest:pkg::bin::b' },
+      ]);
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      await pool.close();
+    }
   });
   //#endregion smoo/cowshed!n/a-case-starts-on-a-core
   it.each([
@@ -3447,10 +4425,12 @@ function scriptedVolume(
   full: RamTempError | null = null,
   space: TempVolumeSpace | null = null,
   ordinaryParent: string | null = null,
+  mountpoint = '/unused-scripted-ram-mount',
 ): TempVolume & { released: string[]; order: string[] } {
   const released: string[] = [];
   const order: string[] = [];
   return {
+    mountpoint,
     released,
     order,
     acquire: () => Promise.resolve(acquisition),
@@ -3531,6 +4511,9 @@ async function withPool<T>(
     tokens,
     new Promise<void>(() => {}),
     memory === null ? null : { bytes: memory, source: 'a test run' },
+    undefined,
+    // A test's pool lends at once: the settle time is the pool's own table (cpu-pool.test.ts).
+    { settleMs: 0, now: () => performance.now() },
   );
   if (!created.ok) {
     throw new Error(`cpu pool: ${created.error}`);
@@ -3565,12 +4548,12 @@ function inheritedFrom(pool: CpuPool): InheritedCpuPool {
  */
 async function fakePool(): Promise<{
   inherited: InheritedCpuPool;
-  requests: { alone?: boolean }[];
+  requests: Record<string, unknown>[];
   close: () => Promise<void>;
 }> {
   const directory = await ownedSocketDirectory('fake-pool-', 'p.sock');
   const socket = join(directory, 'p.sock');
-  const requests: { alone?: boolean }[] = [];
+  const requests: Record<string, unknown>[] = [];
   const connections = new Set<Socket>();
   const server = createServer((connection) => {
     connections.add(connection);

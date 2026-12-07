@@ -25,6 +25,7 @@ import {
   listValidCommitScopes,
   validateAggregateMemberCache,
   validateCacheOnlyAggregatesUncached,
+  validateDisjointTsconfigs,
   validateExplicitTaskInputs,
   validateNoStaleTestOutput,
   validateNxProjectNames,
@@ -222,8 +223,8 @@ describe('root smoo monorepo policy', () => {
         postinstall: 'bun tooling/direnv/developer-links.ts',
       });
       expect(rootPackage).toMatchObject({ nx: { includedScripts: [] } });
-      expect(rootPackage.overrides).toEqual({ nx: '24.0.3' });
-      expect(rootPackage.patchedDependencies).toEqual({ 'nx@24.0.3': 'patches/nx@24.0.3.patch' });
+      expect(rootPackage.overrides).toEqual({ nx: '24.0.6' });
+      expect(rootPackage.patchedDependencies).toEqual({ 'nx@24.0.6': 'patches/nx@24.0.6.patch' });
       expect(nxJson.namedInputs).toEqual(validNamedInputs());
       expect(nxJson.targetDefaults).toEqual(validTargetDefaults());
       expect(nxJson.plugins).toEqual(['@smoothbricks/nx-plugin']);
@@ -264,6 +265,35 @@ describe('root smoo monorepo policy', () => {
     }
   });
 
+  it('accepts the newest published @types/bun under a Bun whose own types are not published', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'smoo-package-policy-'));
+    try {
+      const refusal =
+        'package.json devDependencies.@types/bun must be an exact version no newer than the packageManager bun version';
+      const errorsWith = async (packageManager: string, typesBun: string): Promise<string[]> => {
+        await writeJson(
+          join(root, 'package.json'),
+          validRootPackage({ packageManager, devDependencies: { '@types/bun': typesBun } }),
+        );
+        const errors = captureConsoleErrors();
+        validateRootPackagePolicy(root);
+        return errors;
+      };
+
+      // The managed shell's canary reports 1.4.6 while 1.4.5 is the newest @types/bun: what runtime sync writes.
+      expect(await errorsWith('bun@1.4.6', '1.4.5')).not.toContain(refusal);
+      expect(await errorsWith('bun@1.4.6', '1.4.6')).not.toContain(refusal);
+      // Types of a Bun newer than the shell's declare what it does not have, and a range names no one version.
+      expect(await errorsWith('bun@1.4.6', '1.4.7')).toContain(refusal);
+      expect(await errorsWith('bun@1.4.6', '^1.4.5')).toContain(refusal);
+      // A declaration that names no exact Bun leaves nothing to compare the types with: reported, not thrown.
+      expect(await errorsWith('bun@^1.4.6', '1.4.5')).toContain(refusal);
+      expect(await errorsWith('bun@latest', '1.4.5')).toContain(refusal);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('writes the managed Nx patch policy into a root config that lacks it', async () => {
     const root = await mkdtemp(join(tmpdir(), 'smoo-package-policy-'));
     try {
@@ -271,16 +301,16 @@ describe('root smoo monorepo policy', () => {
       const errors = captureConsoleErrors();
 
       validateRootPackagePolicy(root);
-      expect(errors).toContain('package.json overrides.nx must be 24.0.3; run smoo monorepo update');
+      expect(errors).toContain('package.json overrides.nx must be 24.0.6; run smoo monorepo update');
       expect(errors).toContain(
-        'package.json patchedDependencies.nx@24.0.3 must be patches/nx@24.0.3.patch; run smoo monorepo update',
+        'package.json patchedDependencies.nx@24.0.6 must be patches/nx@24.0.6.patch; run smoo monorepo update',
       );
 
       applyNxPatchDefaults(root);
 
       const rootPackage = await readJson(join(root, 'package.json'));
-      expect(rootPackage.overrides).toEqual({ nx: '24.0.3' });
-      expect(rootPackage.patchedDependencies).toEqual({ 'nx@24.0.3': 'patches/nx@24.0.3.patch' });
+      expect(rootPackage.overrides).toEqual({ nx: '24.0.6' });
+      expect(rootPackage.patchedDependencies).toEqual({ 'nx@24.0.6': 'patches/nx@24.0.6.patch' });
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -294,8 +324,8 @@ describe('root smoo monorepo policy', () => {
         validRootPackage({
           overrides: {
             typia: '14.0.6',
-            '@nx/js': '24.0.3',
-            nx: 'https://example.com/releases/nx-24.0.3.tgz',
+            '@nx/js': '24.0.6',
+            nx: 'https://example.com/releases/nx-24.0.6.tgz',
           },
           smoo: {
             developerLinks: {
@@ -304,20 +334,20 @@ describe('root smoo monorepo policy', () => {
             },
           },
           patchedDependencies: {
-            '@nx/js@24.0.3': 'patches/@nx%2Fjs@24.0.3.patch',
-            'nx@23.1.0': 'patches/nx@23.1.0.patch',
-            'nx@24.0.3': 'patches/nx@24.0.3.old.patch',
+            '@nx/js@24.0.6': 'patches/@nx%2Fjs@24.0.6.patch',
+            'nx@24.0.3': 'patches/nx@24.0.3.patch',
+            'nx@24.0.6': 'patches/nx@24.0.6.old.patch',
           },
         }),
       );
       const errors = captureConsoleErrors();
 
       validateRootPackagePolicy(root);
-      expect(errors).toContain('package.json overrides.nx must be 24.0.3; run smoo monorepo update');
+      expect(errors).toContain('package.json overrides.nx must be 24.0.6; run smoo monorepo update');
       expect(errors).toContain(
-        'package.json patchedDependencies.nx@24.0.3 must be patches/nx@24.0.3.patch; run smoo monorepo update',
+        'package.json patchedDependencies.nx@24.0.6 must be patches/nx@24.0.6.patch; run smoo monorepo update',
       );
-      expect(errors).toContain('package.json patchedDependencies.nx@23.1.0 is obsolete; run smoo monorepo update');
+      expect(errors).toContain('package.json patchedDependencies.nx@24.0.3 is obsolete; run smoo monorepo update');
       expect(errors).toContain(
         'package.json smoo.developerLinks.nx is obsolete: the consumer lockfile and patch own Nx; run smoo monorepo update',
       );
@@ -325,13 +355,13 @@ describe('root smoo monorepo policy', () => {
       applyNxPatchDefaults(root);
 
       const rootPackage = await readJson(join(root, 'package.json'));
-      expect(rootPackage.overrides).toEqual({ typia: '14.0.6', '@nx/js': '24.0.3', nx: '24.0.3' });
+      expect(rootPackage.overrides).toEqual({ typia: '14.0.6', '@nx/js': '24.0.6', nx: '24.0.6' });
       expect(rootPackage.smoo).toEqual({
         developerLinks: { '@smoothbricks/lmao': '../provider/packages/lmao' },
       });
       expect(rootPackage.patchedDependencies).toEqual({
-        '@nx/js@24.0.3': 'patches/@nx%2Fjs@24.0.3.patch',
-        'nx@24.0.3': 'patches/nx@24.0.3.patch',
+        '@nx/js@24.0.6': 'patches/@nx%2Fjs@24.0.6.patch',
+        'nx@24.0.6': 'patches/nx@24.0.6.patch',
       });
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -561,6 +591,43 @@ describe('root smoo monorepo policy', () => {
       expect(errors.join('\n')).toContain('plugins must not configure @nx/js/typescript');
       expect(errors.join('\n')).toContain('Smoo owns transformer-aware TypeScript targets');
       expect(errors.join('\n')).not.toContain('Fix:');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('disjoint tsconfig policy', () => {
+  afterEach(() => {
+    console.error = originalConsoleError;
+  });
+
+  it('finds a package whose tsconfig.lib.json and tsconfig.test.json include the same file', async () => {
+    const root = await createWorkspace({
+      rootName: '@smoothbricks/codebase',
+      packages: [{ dir: 'app', name: '@smoothbricks/app' }],
+    });
+    try {
+      const app = join(root, 'packages/app');
+      await writeSource(join(app, 'src/index.ts'));
+      await writeSource(join(app, 'src/index.test.ts'));
+      await writeSource(join(app, 'src/test-suite-tracer.ts'));
+      const lib = { compilerOptions: { types: [] }, include: ['src/**/*.ts'], exclude: ['src/**/*.test.ts'] };
+      await writeFile(join(app, 'tsconfig.lib.json'), JSON.stringify(lib));
+      await writeFile(
+        join(app, 'tsconfig.test.json'),
+        JSON.stringify({ compilerOptions: { types: [] }, include: ['src/**/*.test.ts'] }),
+      );
+      expect(validateDisjointTsconfigs(root)).toBe(0);
+
+      await writeFile(
+        join(app, 'tsconfig.test.json'),
+        JSON.stringify({ compilerOptions: { types: [] }, include: ['src/**/*.test.ts', 'src/test-suite-tracer.ts'] }),
+      );
+      const errors = captureConsoleErrors();
+      expect(validateDisjointTsconfigs(root)).toBe(1);
+      expect(errors.join('\\n')).toContain('src/test-suite-tracer.ts');
+      expect(errors.join('\\n')).toContain('exclude each shared file');
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -1290,7 +1357,7 @@ describe('workspace package script policy', () => {
       const { failures: preRepairFailures, findings: preRepairFindings } = captureValidatorFindings(() =>
         validateWorkspaceDependencies(root),
       );
-      const preRepairByPackage = { lib: 0, 'bun-tests': 2, vitest: 2, 'nx-bun': 2, app: 7, 'external-app': 3 };
+      const preRepairByPackage = { lib: 0, 'bun-tests': 3, vitest: 2, 'nx-bun': 2, app: 7, 'external-app': 3 };
       expect(countFindingsByPackage(preRepairFindings, Object.keys(preRepairByPackage))).toEqual(preRepairByPackage);
       expect(preRepairFindings).toHaveLength(preRepairFailures);
       expect(preRepairFailures).toBe(Object.values(preRepairByPackage).reduce((total, count) => total + count, 0));

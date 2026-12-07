@@ -291,8 +291,8 @@ convergence discipline the Cloudflare segment tier already uses for split-brain 
 **Numeric assignment:**
 
 `span-detach` takes the **next free ordinal at implementation time** (the tail of the entry-type registry in
-`schema/systemSchema.ts`). It is never inserted into the existing 1–5 span-lifecycle band: consumers range-check
-contiguous bands (e.g. the log-level classification in `convertToArrow.ts`), so bands are append-only.
+`lmao-core/schema/systemSchema.ts`). It is never inserted into the existing 1–5 span-lifecycle band: consumers
+range-check contiguous bands (e.g. the log-level classification in `convertToArrow.ts`), so bands are append-only.
 
 **Example trace:**
 
@@ -849,7 +849,7 @@ const createUser = defineOp(
     // tag.http_status    ✅ Available
     // tag.invalidProp    ❌ TypeScript error: doesn't exist
     return ok(userData);
-  }
+  },
 );
 ```
 
@@ -1181,7 +1181,7 @@ function createSpanCompletion(entryType: 'span-ok' | 'span-err', result?: any, a
 function createLogEntry(
   level: 'info' | 'debug' | 'warn' | 'error',
   messageTemplate: string, // FORMAT STRING - stored as-is, NOT interpolated
-  attributes?: Record<string, any>
+  attributes?: Record<string, any>,
 ) {
   writers.writeTimestamp(BigInt(Date.now()));
   writers.writeTraceId(getCurrentTraceId());
@@ -1228,7 +1228,7 @@ function createFeatureFlagEntry(
   entryType: 'ff-access' | 'ff-usage',
   flagName: string,
   flagValue: boolean | number | string,
-  context: Record<string, any>
+  context: Record<string, any>,
 ) {
   writers.writeTimestamp(BigInt(Date.now()));
   writers.writeTraceId(getCurrentTraceId());

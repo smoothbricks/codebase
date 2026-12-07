@@ -7,14 +7,14 @@ import {
   legacyReleaseTag,
   npmDistTagForVersion,
   pendingReleaseTargets,
-  type ReleasePackageInfo,
-  type ReleaseTagRecord,
   releaseCommitParagraphs,
   releaseCommitProjects,
   releasedByCommit,
   releasePackageForTag,
+  type ReleasePackageInfo,
   releaseTag,
   releaseTagAliases,
+  type ReleaseTagRecord,
 } from '../core.js';
 
 const a: ReleasePackageInfo = { name: '@scope/a', projectName: 'a', path: 'packages/a', version: '1.0.0' };

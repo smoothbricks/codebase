@@ -6,8 +6,8 @@ import {
   type NavigationIntent,
   type NavigationLocation,
   type NavigationRequest,
-  type NavigationState,
   navigationRequestId,
+  type NavigationState,
   reduceNavigation,
 } from '@smoothbricks/statebus-navigation-core';
 import { StatebusProvider, useBus, useSubstate } from '@smoothbricks/statebus-react';

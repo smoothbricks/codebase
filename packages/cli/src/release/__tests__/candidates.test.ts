@@ -6,8 +6,8 @@ import { parsePackageJsonText } from '../../lib/json.js';
 import { packageInfo } from '../../lib/workspace.js';
 import { releaseCandidateShell } from '../candidate-shell.js';
 import {
-  type AutoReleaseCandidateShell,
   autoReleaseCandidatePackages,
+  type AutoReleaseCandidateShell,
   parseReleaseProjectSelection,
   releaseCandidatePackages,
 } from '../candidates.js';
@@ -285,6 +285,54 @@ describe('release project selection', () => {
       a,
       b,
     ]);
+  });
+
+  it('auto and named releases close over unreleased -next runtime workspace dependencies transitively', async () => {
+    const unreleased: ReleasePackageInfo = {
+      name: '@scope/aspects',
+      projectName: 'aspects',
+      path: 'packages/aspects',
+      version: '0.1.0-next.0',
+    };
+    const standalone: ReleasePackageInfo = {
+      name: '@scope/standalone',
+      projectName: 'standalone',
+      path: 'packages/standalone',
+      version: '0.1.0-next.0',
+    };
+    const repo = new MemoryRepository();
+    repo.commit({
+      ...packageManifest(a),
+      ...packageManifest(unreleased),
+      ...packageManifest(standalone),
+      [join(b.path, 'package.json')]: jsonText({
+        name: b.name,
+        version: b.version,
+        dependencies: { [a.name]: 'workspace:*' },
+      }),
+    });
+    repo.tag('a@1.0.0');
+    repo.tag('b@1.0.0');
+
+    // a starts depending on unreleased @scope/aspects, while standalone remains unreferenced.
+    repo.commit({
+      [join(a.path, 'package.json')]: jsonText({
+        name: a.name,
+        version: a.version,
+        dependencies: { [unreleased.name]: 'workspace:*' },
+      }),
+    });
+
+    // Auto release of changed `a` pulls in `aspects`, but leaves unreferenced `standalone` alone.
+    await expect(releaseCandidatePackages(repo, [a, b, unreleased, standalone], { mode: 'changed' })).resolves.toEqual([
+      a,
+      unreleased,
+    ]);
+
+    // Named release of unchanged `b` walks through `a` and pulls in both `a` and unreleased `aspects`.
+    await expect(
+      releaseCandidatePackages(repo, [a, b, unreleased, standalone], { mode: 'named', projects: ['b'] }),
+    ).resolves.toEqual([a, b, unreleased]);
   });
 
   it('releases the whole fleet only when the selection is all', async () => {

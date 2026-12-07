@@ -39,16 +39,17 @@ import type { NxArgs } from 'nx/src/utils/command-line-utils';
 import type * as NxPackageJson from 'nx/src/utils/package-json';
 import type * as NxPerfLogging from 'nx/src/utils/perf-logging';
 import type * as NxWorkspaceRoot from 'nx/src/utils/workspace-root';
-import { boundedReceiptRuntimes, type ProviderInputProof } from './ensure-built-receipt.js';
+import { boundedReceiptRuntimes, type ProviderInputProof, type ReceiptEvidence } from './ensure-built-receipt.js';
 import {
   type ArtifactWitness,
   censusStart,
-  type GraphWitness,
   graphInstallationIdentity,
+  type GraphWitness,
   installationIdentityOf,
   movedNodes,
   nodeStamp,
   nodesUnchanged,
+  type NodeWitness,
   provenInstallationCensus,
   readArtifactWitness,
   readGraphWitness,
@@ -56,6 +57,7 @@ import {
   recordedStamp,
   reusableGraph,
   snapshotsEqual,
+  type WorkspaceSnapshot,
   workspaceSnapshot,
   writeWitness,
 } from './ensure-built-witness.js';
@@ -163,9 +165,7 @@ export interface WorkspaceSocketRefusal extends EnsureBuiltFailure {
  * is one and exits with `exitCode` otherwise, so a Ctrl-C stays a Ctrl-C.
  */
 export type EnsureBuiltResult =
-  | { readonly disposition: 'hit' }
-  | { readonly disposition: 'built'; readonly reason: MissReason }
-  | EnsureBuiltFailure;
+  { readonly disposition: 'hit' } | { readonly disposition: 'built'; readonly reason: MissReason } | EnsureBuiltFailure;
 
 export interface EnsureBuiltOptions {
   /** `project:target` or `project:target:configuration`. */
@@ -215,6 +215,8 @@ export interface EnsureBuiltProducerTaskInputs {
   readonly hashDetails: Readonly<NxNative.TaskHashDetails>;
   readonly files: readonly EnsureBuiltProducerFileInput[];
 }
+/** A tool node recorded in a producer receipt: its content witness plus the stamp the producer's census read it at. */
+export type EnsureBuiltProducerToolNode = EnsureBuiltOutputReceipt & { readonly stamp: string };
 export interface EnsureBuiltProducerTool {
   readonly kind: 'module' | 'executable';
   readonly name: string;
@@ -224,11 +226,11 @@ export interface EnsureBuiltProducerTool {
   readonly missing: readonly string[];
   readonly resolutions: readonly { readonly name: string; readonly from: string; readonly target: string | null }[];
   /** Absolute node paths bind the physical closure, including package-owned build-volume aliases. */
-  readonly nodes: readonly EnsureBuiltOutputReceipt[];
+  readonly nodes: readonly EnsureBuiltProducerToolNode[];
   readonly sha256: string;
 }
 export interface EnsureBuiltProducerReceipt {
-  readonly version: 1;
+  readonly version: 2;
   readonly target: string;
   readonly argv: readonly string[];
   readonly trackedTreeClean: true;
@@ -320,8 +322,7 @@ export interface ExecInvocation {
 
 /** A command line read as an invocation, or the usage mistake it makes. */
 export type ExecArguments =
-  | { readonly ok: true; readonly invocation: ExecInvocation }
-  | { readonly ok: false; readonly usage: string };
+  { readonly ok: true; readonly invocation: ExecInvocation } | { readonly ok: false; readonly usage: string };
 
 /**
  * Read `smoo-nx-exec <project:target[:configuration]> [--workspace-root <dir>]
@@ -454,6 +455,54 @@ export async function ensureBuilt(options: EnsureBuiltOptions): Promise<EnsureBu
   return withWorkspaceBinding(options, ensureBuiltInWorkspace);
 }
 
+/** The same graph, declared plans and file hashes used to prepare a target. */
+export interface PreparedTargetInputs {
+  readonly files: readonly NxNative.FileData[];
+  /** Name a declared file whose captured identity changed, excluding bytes already known to differ. */
+  readonly movedInput: (paths: ReadonlySet<string>, except: ReadonlySet<string>) => string | null;
+  readonly plans: Readonly<Record<string, NxNative.HashInputs>>;
+}
+
+/** Let an armed observer accept the prepared inputs before Nx hashes or runs the target. */
+export async function ensureBuiltWithInputs(
+  options: EnsureBuiltOptions,
+  additionalTarget: string | undefined,
+  accept: (inputs: PreparedTargetInputs) => boolean,
+  signal?: AbortSignal,
+): Promise<{ readonly disposition: 'deferred' } | EnsureBuiltResult> {
+  return withWorkspaceBinding(options, async (workspaceRoot, selector) => {
+    const prepared = await prepareWorkspaceProbe(workspaceRoot, selector, 'build');
+    if (prepared.kind === 'no-daemon') throw new Error(describeMiss(prepared.reason));
+    const { nxJson, projectGraph, requireNx, taskGraph, inputBasis } = prepared;
+    const inspector = nativeInputInspector(workspaceRoot, nxJson, projectGraph, inputBasis.context, requireNx);
+    if (inspector === null) throw new Error('Nx supplied no native file-input plan');
+    const plans = inspector(taskGraph);
+    if (additionalTarget !== undefined) {
+      const target = parseTargetSelector(additionalTarget);
+      if (target === null) throw new Error(`Invalid additional target: ${additionalTarget}`);
+      const { createTaskGraph } = requireNx('nx/src/tasks-runner/create-task-graph');
+      requireProject(projectGraph, target.project);
+      Object.assign(
+        plans,
+        inspector(
+          createTaskGraph(projectGraph, {}, [target.project], [target.target], target.configuration, {}, false),
+          plans,
+        ),
+      );
+    }
+    const movedInput: PreparedTargetInputs['movedInput'] = (paths, except) => {
+      const prefix = `${workspaceRoot}/`;
+      const relevant = inputBasis.nodes.filter(({ path }) => {
+        if (!path.startsWith(prefix)) return false;
+        const file = path.slice(prefix.length);
+        return paths.has(file) && !except.has(file);
+      });
+      return movedNodes(relevant);
+    };
+    if (!accept({ files: inputBasis.files, plans, movedInput })) return { disposition: 'deferred' };
+    return ensurePreparedTarget(workspaceRoot, selector, prepared, signal);
+  });
+}
 /** Read current producer evidence without running tasks or writing producer outputs. */
 export async function probeBuilt(options: Pick<EnsureBuiltOptions, 'target' | 'cwd'>): Promise<EnsureBuiltProbeResult> {
   return withWorkspaceBinding(options, probeBuiltInWorkspace);
@@ -733,11 +782,11 @@ interface ReadyWorkspaceProbe {
   readonly taskGraph: TaskGraph;
   readonly tasks: Task[];
   readonly requireNx: WorkspaceNxRequire;
+  readonly inputBasis: CurrentGraphBasis;
 }
 
 type PreparedWorkspaceProbe =
-  | ReadyWorkspaceProbe
-  | { readonly kind: 'no-daemon'; readonly reason: Extract<MissReason, { kind: 'no-daemon' }> };
+  ReadyWorkspaceProbe | { readonly kind: 'no-daemon'; readonly reason: Extract<MissReason, { kind: 'no-daemon' }> };
 
 /**
  * The two operations a probe is prepared for. `build` may start the workspace's Nx daemon, as `nx` itself does.
@@ -788,7 +837,8 @@ async function prepareWorkspaceProbe(
   setEnvVarsBasedOnArgs(nxArgs, loadDotEnvFiles);
 
   performance.mark('ensureBuilt:graph:start');
-  const projectGraph = await currentProjectGraph(workspaceRoot, nxJson, requireNx, operation === 'read-only');
+  const inputBasis = await currentProjectGraph(workspaceRoot, nxJson, requireNx, operation === 'read-only');
+  const { projectGraph } = inputBasis;
   nxJson = readNxJson();
   requireProject(projectGraph, selector.project);
   const taskGraph = createTaskGraph(
@@ -802,7 +852,7 @@ async function prepareWorkspaceProbe(
   );
   const tasks = Object.values(taskGraph.tasks);
   performance.measure('ensureBuilt:graph', 'ensureBuilt:graph:start');
-  return { kind: 'ready', nxJson, nxArgs, projectGraph, taskGraph, tasks, requireNx };
+  return { kind: 'ready', nxJson, nxArgs, projectGraph, taskGraph, tasks, requireNx, inputBasis };
 }
 
 async function withTaskHooks<Result>(
@@ -865,13 +915,25 @@ async function ensureBuiltInWorkspace(workspaceRoot: string, selector: TargetSel
     (): PreparedWorkspaceProbe => noDaemonProbe(selector),
   );
   if (prepared.kind === 'no-daemon') return runViaCli(workspaceRoot, selector, prepared.reason);
-  return withTaskHooks(workspaceRoot, selector, prepared, buildPreparedTarget);
+  return ensurePreparedTarget(workspaceRoot, selector, prepared);
+}
+
+function ensurePreparedTarget(
+  workspaceRoot: string,
+  selector: TargetSelector,
+  prepared: ReadyWorkspaceProbe,
+  signal?: AbortSignal,
+) {
+  return withTaskHooks(workspaceRoot, selector, prepared, (root, target, probe) =>
+    buildPreparedTarget(root, target, probe, signal),
+  );
 }
 
 async function buildPreparedTarget(
   workspaceRoot: string,
   selector: TargetSelector,
   prepared: ReadyWorkspaceProbe,
+  signal?: AbortSignal,
 ): Promise<EnsureBuiltResult> {
   const { nxJson, nxArgs, projectGraph, taskGraph, tasks, requireNx } = prepared;
   performance.mark('ensureBuilt:probe:start');
@@ -882,25 +944,25 @@ async function buildPreparedTarget(
       (): MissReason => noDaemonProbe(selector).reason,
     ));
   performance.measure('ensureBuilt:probe', 'ensureBuilt:probe:start');
-  return reason === null ? HIT : runViaCli(workspaceRoot, selector, reason);
+  return reason === null ? HIT : runViaCli(workspaceRoot, selector, reason, signal);
 }
 
-async function probeBuiltInWorkspace(workspaceRoot: string, selector: TargetSelector): Promise<EnsureBuiltProbeResult> {
-  const taskId = selectorTaskId(selector);
-  const receipt = readProducerReceipt(workspaceRoot, taskId);
+/**
+ * What `probeBuilt` answers from the producer receipt read and, when that
+ * refused, any read-only daemon unavailability. A valid receipt always wins
+ * without consulting a daemon or the consumer's environment.
+ */
+export function probeReceiptVerdict(
+  workspaceRoot: string,
+  taskId: string,
+  receipt: ReceiptEvidence<EnsureBuiltReceipt>,
+  daemonMiss: Extract<MissReason, { kind: 'no-daemon' }> | null,
+): EnsureBuiltProbeResult {
   if (receipt.ok) return { disposition: 'hit', receipt: receipt.value };
-  // A failed publication proof asks a serving Nx daemon for the authoritative
-  // generation, but never hashes against the consumer environment, starts a
-  // provider runner or starts the provider's daemon.
-  const prepared = await orNoDaemon(
-    () => prepareWorkspaceProbe(workspaceRoot, selector, 'read-only'),
-    (): PreparedWorkspaceProbe => noDaemonProbe(selector),
-  );
   const detail =
-    prepared.kind === 'no-daemon'
-      ? `${receipt.detail}; authoritative graph unavailable: ${describeMiss(prepared.reason)}`
-      : receipt.detail;
-  process.stderr.write(`probeBuilt: ${workspaceRoot}: ${taskId}: ${detail}\n`);
+    daemonMiss === null
+      ? receipt.detail
+      : `${receipt.detail}; authoritative graph unavailable: ${describeMiss(daemonMiss)}`;
   return {
     disposition: 'failed',
     reason: { kind: 'provider-proof', taskId, workspaceRoot, detail },
@@ -909,6 +971,70 @@ async function probeBuiltInWorkspace(workspaceRoot: string, selector: TargetSele
   };
 }
 
+async function probeBuiltInWorkspace(workspaceRoot: string, selector: TargetSelector): Promise<EnsureBuiltProbeResult> {
+  const taskId = selectorTaskId(selector);
+  const receipt = readProducerReceipt(workspaceRoot, taskId);
+  if (receipt.ok) return probeReceiptVerdict(workspaceRoot, taskId, receipt, null);
+  // A failed publication proof asks a serving Nx daemon for the authoritative
+  // generation, but never hashes against the consumer environment, starts a
+  // provider runner or starts the provider's daemon.
+  const prepared = await orNoDaemon(
+    () => prepareWorkspaceProbe(workspaceRoot, selector, 'read-only'),
+    (): PreparedWorkspaceProbe => noDaemonProbe(selector),
+  );
+  const verdict = probeReceiptVerdict(
+    workspaceRoot,
+    taskId,
+    receipt,
+    prepared.kind === 'no-daemon' ? prepared.reason : null,
+  );
+  if (verdict.disposition === 'failed') {
+    process.stderr.write(`probeBuilt: ${workspaceRoot}: ${taskId}: ${verdict.reason.detail}\n`);
+  }
+  return verdict;
+}
+
+interface CurrentGraphBasis {
+  readonly projectGraph: ProjectGraph;
+  readonly context: NxNative.WorkspaceContext;
+  readonly files: readonly NxNative.FileData[];
+  readonly nodes: readonly NodeWitness[];
+}
+
+/** Inspect Nx's own task graph against a file table the caller already owns. */
+function nativeInputInspector(
+  workspaceRoot: string,
+  nxJson: NxJsonConfiguration,
+  projectGraph: ProjectGraph,
+  context: NxNative.WorkspaceContext,
+  requireNx: WorkspaceNxRequire,
+):
+  | ((
+      taskGraph: TaskGraph,
+      already?: Readonly<Record<string, NxNative.HashInputs>>,
+    ) => Record<string, NxNative.HashInputs>)
+  | null {
+  const { HashPlanInspector, HashPlanner } = requireNx('nx/src/native');
+  const { transformProjectGraphForRust } = requireNx('nx/src/native/transform-objects');
+  const { createProjectRootMappings } = requireNx('nx/src/project-graph/utils/find-project-for-path');
+  const { externalReferences } = context.getWorkspaceFiles(
+    Object.fromEntries(createProjectRootMappings(projectGraph.nodes)),
+  );
+  if (externalReferences === undefined) return null;
+  const planner = new HashPlanner(nxJson, transformProjectGraphForRust(projectGraph));
+  const inspector = new HashPlanInspector(
+    externalReferences.allWorkspaceFiles,
+    externalReferences.projectFiles,
+    workspaceRoot,
+  );
+  return (taskGraph, already = {}) =>
+    inspector.inspectInputs(
+      planner.getPlansReference(
+        Object.keys(taskGraph.tasks).filter((id) => !Object.hasOwn(already, id)),
+        taskGraph,
+      ),
+    );
+}
 /** Nx's native plan is the FILE selection oracle, not a second glob planner.
  * Config identities skipped by the inspector are included explicitly. A
  * runtime identity is bounded only by the owning toolchain recipe + a declared
@@ -921,15 +1047,11 @@ export function providerInputProof(
   taskGraph: TaskGraph,
   requireNx: WorkspaceNxRequire,
 ): ProviderInputProof {
-  const { WorkspaceContext, HashPlanInspector, HashPlanner } = requireNx('nx/src/native');
-  const { transformProjectGraphForRust } = requireNx('nx/src/native/transform-objects');
-  const { createProjectRootMappings } = requireNx('nx/src/project-graph/utils/find-project-for-path');
+  const { WorkspaceContext } = requireNx('nx/src/native');
   const { workspaceDataDirectoryForWorkspace } = requireNx('nx/src/utils/cache-directory');
   const context = new WorkspaceContext(workspaceRoot, workspaceDataDirectoryForWorkspace(workspaceRoot));
-  const { externalReferences } = context.getWorkspaceFiles(
-    Object.fromEntries(createProjectRootMappings(projectGraph.nodes)),
-  );
-  if (externalReferences === undefined) {
+  const inspectInputs = nativeInputInspector(workspaceRoot, nxJson, projectGraph, context, requireNx);
+  if (inspectInputs === null) {
     return {
       kind: 'conservative-provider-source',
       files: [],
@@ -937,13 +1059,7 @@ export function providerInputProof(
       runtimeSource: { kind: 'opaque', detail: 'Nx supplied no native file-input proof' },
     };
   }
-  const planner = new HashPlanner(nxJson, transformProjectGraphForRust(projectGraph));
-  const inspector = new HashPlanInspector(
-    externalReferences.allWorkspaceFiles,
-    externalReferences.projectFiles,
-    workspaceRoot,
-  );
-  const inputs = inspector.inspectInputs(planner.getPlansReference(Object.keys(taskGraph.tasks), taskGraph));
+  const inputs = inspectInputs(taskGraph);
   const files = new Set<string>();
   const directories = new Set<string>();
   const projects = new Set<string>();
@@ -1076,6 +1192,63 @@ function bindWorkspaceRoot(workspaceRoot: string, requireNx: WorkspaceNxRequire)
   }
 }
 
+/**
+ * What an awaited daemon graph generation authorizes once both workspace and
+ * installation snapshots around it are known.
+ *
+ * `publish` means the workspace did not move across the await and the
+ * installation closure is proven and unchanged, so the witness may be saved.
+ * `accept-without-witness` means the workspace stayed stable, so the graph is
+ * current, but an unproved or changed installation forbids saving a witness.
+ * `reconcile-successor` means a workspace file changed or moved (including a
+ * write/revert with equal final bytes) during the await: no witness is written
+ * and the caller must reconcile the daemon's file table and await a successor.
+ */
+export type GraphGenerationDecision =
+  | { readonly kind: 'publish'; readonly witness: GraphWitness }
+  | { readonly kind: 'accept-without-witness' }
+  | { readonly kind: 'reconcile-successor' };
+
+export interface GraphGenerationInput {
+  readonly workspaceRoot: string;
+  readonly environment: string;
+  readonly before: WorkspaceSnapshot;
+  readonly after: WorkspaceSnapshot;
+  readonly movedBeforeNode: string | null;
+  readonly installation: string | null;
+  readonly finalInstallation: string | null;
+  readonly finalInstallationUnproven: readonly string[] | null;
+  readonly projectGraph: ProjectGraph;
+}
+
+export function graphGenerationDecision(input: GraphGenerationInput): GraphGenerationDecision {
+  // `after` re-hashed every node whose stamp does not prove it (its ctime alone moved, or `before` read it in the tick
+  // it changed in), and snapshotsEqual compares those hashes.
+  const stableGeneration = snapshotsEqual(input.before, input.after) && input.movedBeforeNode === null;
+  if (!stableGeneration) {
+    return { kind: 'reconcile-successor' };
+  }
+  if (
+    input.installation !== null &&
+    input.finalInstallationUnproven !== null &&
+    input.installation === input.finalInstallation
+  ) {
+    return {
+      kind: 'publish',
+      witness: {
+        version: 2,
+        workspaceRoot: input.workspaceRoot,
+        environment: input.environment,
+        installation: input.installation,
+        installationUnproven: input.finalInstallationUnproven,
+        snapshot: input.after,
+        projectGraph: input.projectGraph,
+      },
+    };
+  }
+  return { kind: 'accept-without-witness' };
+}
+
 /** An exact graph-input witness skips graph transfer, never task hashing.
  * Reconcile disk with the daemon BEFORE asking for a graph; publish evidence
  * only when the filesystem and plugin installation stay identical across the
@@ -1086,7 +1259,7 @@ async function currentProjectGraph(
   nxJson: NxJsonConfiguration,
   requireNx: WorkspaceNxRequire,
   forceGraphRpc: boolean,
-): Promise<ProjectGraph> {
+): Promise<CurrentGraphBasis> {
   const { daemonClient } = requireNx('nx/src/daemon/client/client');
   const { WorkspaceContext, expandOutputs } = requireNx('nx/src/native');
   const { workspaceDataDirectoryForWorkspace } = requireNx('nx/src/utils/cache-directory');
@@ -1101,7 +1274,12 @@ async function currentProjectGraph(
   // The daemon's file-table RPC is retained even on reuse: task hashing must
   // see writes the watcher has not delivered, independently of graph reuse.
   const daemonFiles = await daemonClient.getWorkspaceContextFileData();
-  const before = workspaceSnapshot(workspaceRoot, new WorkspaceContext(workspaceRoot, data), witness?.snapshot);
+  const beforeContext = new WorkspaceContext(workspaceRoot, data);
+  let nodes: readonly NodeWitness[] = [];
+  const observeNodes = (observed: readonly NodeWitness[]) => {
+    nodes = observed;
+  };
+  const before = workspaceSnapshot(workspaceRoot, beforeContext, witness?.snapshot, observeNodes);
   const { created, updated, deleted } = workspaceFileChanges(daemonFiles, before.files);
   if (created.length + updated.length + deleted.length > 0) {
     await daemonClient.updateWorkspaceContext(created, updated, deleted);
@@ -1124,9 +1302,11 @@ async function currentProjectGraph(
   const cached = nodesUnchanged(before.nodes)
     ? reusableGraph(witness, workspaceRoot, environment, installation, before)
     : null;
-  if (!forceGraphRpc && cached !== null) return cached;
+  if (!forceGraphRpc && cached !== null)
+    return { projectGraph: cached, context: beforeContext, files: before.files, nodes };
   const { projectGraph } = await daemonClient.getProjectGraphAndSourceMaps();
-  const after = workspaceSnapshot(workspaceRoot, new WorkspaceContext(workspaceRoot, data), before);
+  const afterContext = new WorkspaceContext(workspaceRoot, data);
+  const after = workspaceSnapshot(workspaceRoot, afterContext, before, observeNodes);
   const finalInputs = graphInputContractIdentity(workspaceRoot, nxJson, after);
   const finalCensus = provenInstallationCensus(
     workspaceRoot,
@@ -1138,30 +1318,34 @@ async function currentProjectGraph(
     census ?? recorded,
   );
   const finalInstallation = finalCensus === null ? null : installationIdentityOf(finalCensus, finalInputs);
-  // `after` re-hashed every node whose stamp does not prove it (its ctime alone moved, or `before` read it in the tick
-  // it changed in), and snapshotsEqual compares those hashes.
-  const stableGeneration = snapshotsEqual(before, after) && movedNodes(before.nodes, () => true) === null;
-  if (installation !== null && finalCensus !== null && installation === finalInstallation && stableGeneration) {
-    const next: GraphWitness = {
-      version: 2,
-      workspaceRoot,
-      environment,
-      installation,
-      installationUnproven: finalCensus.unproven,
-      snapshot: after,
-      projectGraph,
-    };
-    writeWitness(witnessPath, next);
+  const decision = graphGenerationDecision({
+    workspaceRoot,
+    environment,
+    before,
+    after,
+    movedBeforeNode: movedNodes(before.nodes, () => true),
+    installation,
+    finalInstallation,
+    finalInstallationUnproven: finalCensus?.unproven ?? null,
+    projectGraph,
+  });
+  if (decision.kind === 'publish') {
+    writeWitness(witnessPath, decision.witness);
   }
   // A write during the await cannot authorize a saved graph. Feed the final
   // snapshot to Nx and await its successor before current task hashing.
-  if (!stableGeneration) {
+  if (decision.kind === 'reconcile-successor') {
     const currentDaemonFiles = await daemonClient.getWorkspaceContextFileData();
     const changes = workspaceFileChanges(currentDaemonFiles, after.files);
     await daemonClient.updateWorkspaceContext(changes.created, changes.updated, changes.deleted);
-    return (await daemonClient.getProjectGraphAndSourceMaps()).projectGraph;
+    return {
+      projectGraph: (await daemonClient.getProjectGraphAndSourceMaps()).projectGraph,
+      context: afterContext,
+      nodes,
+      files: after.files,
+    };
   }
-  return projectGraph;
+  return { projectGraph, context: afterContext, files: after.files, nodes };
 }
 
 /** How the files on disk differ from the daemon's file table, by workspace-relative path. */
@@ -1627,7 +1811,9 @@ async function runViaCli(
   workspaceRoot: string,
   selector: TargetSelector,
   reason: MissReason,
+  abort?: AbortSignal,
 ): Promise<EnsureBuiltResult> {
+  abort?.throwIfAborted();
   const nxCli = join(workspaceRoot, 'node_modules', '.bin', 'nx');
   if (!existsSync(nxCli)) {
     throw new Error(`ensureBuilt: ${describeMiss(reason)}, and ${nxCli} does not exist`);
@@ -1636,14 +1822,31 @@ async function runViaCli(
     cwd: workspaceRoot,
     stdio: ['inherit', 2, 'inherit'],
   });
-  // `Promise.withResolvers` would read better but needs lib es2024; this
-  // package inherits lib es2022 from tsconfig.base.json.
-  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: the nx build of the selector this run needs, with stdio inherited, lasts as long as its work; the operator's interrupt or the enclosing runner's bound ends a hung one
-  const exit = await new Promise<ChildExit>((settle, reject) => {
+  // Attach exit/error before registering cancellation. Nx's native tree owner
+  // reaches its detached task sessions; Node's spawn signal only kills the root.
+  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: the nx build of the selector this run needs, with stdio inherited, lasts as long as its work; aborting the signal retires its process tree, and the operator's interrupt or the enclosing runner's bound ends a hung one
+  const exited = new Promise<ChildExit>((settle, reject) => {
     child.once('error', reject);
     child.once('exit', (code, signal) => settle({ code, signal }));
   });
-  return cliExitOutcome(reason, exit, nxSignalToCode);
+  let retiring: Promise<void> | undefined;
+  const cancel = () => {
+    // `ChildProcess` has not emitted its terminal, so this is its owned root.
+    if (child.pid === undefined || child.exitCode !== null || child.signalCode !== null) return;
+    const { killProcessTreeGraceful } = createWorkspaceNxRequire(workspaceRoot)('nx/src/native');
+    retiring = killProcessTreeGraceful(child.pid, 'SIGTERM');
+    // The rejection is owned below, even if Nx has not exited when it lands.
+    void retiring.catch(() => undefined);
+  };
+  abort?.addEventListener('abort', cancel, { once: true });
+  if (abort?.aborted) cancel();
+  try {
+    const exit = await exited;
+    await retiring;
+    return cliExitOutcome(reason, exit, nxSignalToCode);
+  } finally {
+    abort?.removeEventListener('abort', cancel);
+  }
 }
 
 function nxSignalToCode(signal: NodeJS.Signals | null): number {

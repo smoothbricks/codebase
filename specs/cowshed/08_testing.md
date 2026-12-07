@@ -124,10 +124,12 @@ No mounts, no root, no network — pure functions with table-driven cases:
   request in `operations.corpus.json`; the codec, controller authority routing, and served-handle decoding tests consume
   that same corpus. Process-tree and process-event reply goldens cover omitted observations, observed exits, sparse
   changes, and coverage gaps through core serialization and the generated public validators. `cowshed:wire-fixtures`
-  regenerates those goldens before the workspace's `cargo-test-build` compiles them with `include_str!`; the test build
-  hashes the produced JSON. Generated JSON is never edited by hand. The target renders and formats the corpus in a
-  git-ignored staging directory and publishes it with one rename, so a reader running beside it (`cowshed:lint`) sees
-  the old corpus or the new one, never a truncated or unformatted file; `cowshed:wire-fixtures-test` witnesses that.
+  regenerates those goldens (`crates/cowshed-core/wire-fixtures.json`, in the crate whose DTOs they serialize, so the
+  crate carries its corpus wherever Cargo places it, a vendored copy included) before the workspace's `cargo-test-build`
+  compiles them with `include_str!`; the test build hashes the produced JSON. Generated JSON is never edited by hand.
+  The target renders and formats the corpus in a git-ignored staging directory and publishes it with one rename, so a
+  reader running beside it (`cowshed:lint`) sees the old corpus or the new one, never a truncated or unformatted file;
+  `cowshed:wire-fixtures-test` witnesses that.
 - **Public declaration IR:** `cowshed:declaration-model-test` admits the actual owner model through its generated Typia
   Equals guards in one setup, pins `get`/`as-str`/`display` projection metadata, and refuses missing, unknown and extra
   metadata through both assertion and JSON parsing. It consumes the prebuilt owner generator, without an N-API wire
@@ -189,10 +191,12 @@ No mounts, no root, no network — pure functions with table-driven cases:
   bytes, streams, and normalized workspace-relative file paths without shell interpolation. Pure path cases reject
   absolute paths, traversal, symlinks, non-regular files, and ambiguous source combinations; job/trace DTO goldens carry
   kind, delivered bytes, completion, and optional relative path but never inline contents.
-- **Built-addon scripted Node peers**: `cowshed:napi-test` keeps exact stdout, exit-code and empty-stderr oracles for
-  binary delivery, typed refusals, attachment detach and job progress. Scripted Node fixtures retain `NO_COLOR` and the
-  rest of their inherited environment but omit `FORCE_COLOR`, so contradictory outer Nx color settings cannot inject
-  Node warnings. Nested Node peers inherit that coherent input; warnings are never filtered or suppressed.
+- **Built-addon Node peers**: `cowshed:napi-test` keeps stdout, exit-code and stderr oracles for native projections such
+  as log downloads and job progress. The attachment peer uses the real controller over an inherited socket and a typed
+  project-runtime fixture: `write`, `end` and `detach` reach their host operations, a write snapshots just its
+  `Uint8Array` view, and a typed stdin refusal survives both the native `Error` and the public `CowshedError`. The core
+  and supervisor tests own delivery, EOF ordering and process lifetime. Node fixtures omit `FORCE_COLOR` but retain
+  `NO_COLOR`, so contradictory outer Nx color settings cannot inject a warning; stderr is not filtered.
 - **Shell AST redirect eligibility**: use the production parser against a matrix proving only a simple literal
   in-workspace `>`/`2>` can classify as `Redirect`, and then only when a trusted supervisor-controlled actual writable
   descriptor interposes with exact combined-quota accounting. Append, fd duplication, pipelines, lists, subshells,
@@ -397,6 +401,11 @@ Host-controller tests that need the global identities of the real host (the shar
 the host's own store) name each such identity explicitly in the test. No blanket bypass of the workspace's block or
 grants is permitted.
 
+Every fixture store (`CanonicalRoots::fixture`) injects its own `host_pressure::Source` — a calm source from the shared
+`calm_pressure.rs` helper by default, or a driven source in pressure tests — so a test supervisor is told by its
+fixture's source rather than the real host's kernel memory pressure. Production's `CanonicalRoots::global()` cannot hold
+an injected source and always opens `Source::Kernel`.
+
 A fixture that waits for a file or directory to change waits on a kernel watch it armed itself, never on a timer and
 never on Bun's `fs.watch`. On darwin, Bun 1.4.3's `fs.watch` is one FSEvents stream per process. The stream starts
 since-now after the call returns and restarts whenever a watcher is added or removed; it missed 24 of 1000 single
@@ -422,8 +431,14 @@ first test of the run to ask writes the template aside, under the template's loc
 renames it in whole, so a writer killed halfway leaves no template. Every other test clones it, by one `clonefile` on
 Darwin and by a file-by-file copy elsewhere, and starts no git. A template holds no path of the scratch it is cloned
 under: the lane base's `origin` is the relative `../main`, its own fixture's main. The templates live in the run's
-template directory (below, "Host-controller authority"), which the lane setup's template sweep takes after the run;
-Linux has no such sweep, and the directory goes with the CI job's workspace.
+template directory. Under bounded-exec that is the task's own: a target that opts in (`templateClones`; the
+`cowshed-core`, `cowshed-cli` and real-APFS host test targets do, in `nx.json`) gets a directory the executor makes in
+`/tmp` (`/private/tmp` on Darwin), the volume every fixture is cloned onto, as
+`cowshed-dtest-<executor pid>-templates-…`, names in `BOUNDED_EXEC_TEMPLATE_DIR`, and removes when the task ends, after
+its command subtree is retired, as it does the fixture scratch; a template directory on another volume is refused by
+name, since no clone could leave it. A run outside bounded-exec names its directory for the run's process (below,
+"Host-controller authority"), which the lane setup's template sweep takes after the run, as it takes one a crashed task
+left. Linux has no such sweep, and the directory goes with the CI job's workspace.
 
 The fork lock counts each thread's spawns by program under `test-hooks` (`cowshed_os::fork_lock::spawn_count`). Each
 templated fixture has one regression that builds it twice on one thread and requires the second build to start no git
@@ -499,10 +514,10 @@ fill. The job-only host, volume and charged-memory boundary columns come from th
 same generator. Boundary round trips preserve signed deltas, absent build/charged memory and the exact `u16` core count;
 positive schema controls reject a widened core column or an added process-specific column. The admitted APFS-baseline
 reader control is macOS-only; the fixed-column encoding and schema controls remain in all-targets Linux cross-checks.
-The supervisor's `host_controller_caller_supplied_nx_endpoint_and_read_only_flag_never_reach_the_child` exercises the
-real host-side environment builder: a caller's Nx endpoint and `READ_ONLY=false` never reach the child, which gets the
-workspace's own endpoint and `READ_ONLY=true`. Creating its independent global short runtime alias requires this lane.
-The fixture keeps its directory guard under its selected granted parent, supplies the canonical owned workspace mount to
+The supervisor's `host_controller_caller_supplied_nx_endpoint_and_store_bound_never_reach_the_child` exercises the real
+host-side environment builder: a caller's Nx endpoint and store bound of `0` never reach the child, which gets the
+workspace's own endpoint and bound of `1`. Creating its independent global short runtime alias requires this lane. The
+fixture keeps its directory guard under its selected granted parent, supplies the canonical owned workspace mount to
 capability containment as the controller does, and removes its verified runtime alias on return or panic. Its success
 path asserts the alias is gone; it neither changes the production detector nor adds a sandbox grant.
 
@@ -531,23 +546,46 @@ the fixture. The gateway's land case, `host_controller_a_landed_gate_publishes_a
 backend. Neither grants a broader host bypass.
 
 Git discovery fixtures exercise the restricted discovery profile, including denied includes, alternate object stores,
-and worktree metadata grants. The probe executes Git through the system-selected developer directory, not the
-`/usr/bin/git` launcher: the launcher requires xcrun host-cache writes even for read-only operations. Publication
-fixtures provide the existing `.cowshed` directory that workspace creation owns.
+and worktree metadata grants. On macOS the probe executes Git through the system-selected developer directory, not the
+`/usr/bin/git` launcher: the launcher requires xcrun host-cache writes even for read-only operations. On Linux it
+executes `git` by name on the controller's `PATH`, under the process's sandbox launcher. The fixtures that launch the
+probe are compiled for macOS only and not yet ported, and the probe's environment, command and profile are table-tested
+on both platforms without a launch (04_sandbox.md, "Linux enforcement", "Git discovery probe"). Publication fixtures
+provide the existing `.cowshed` directory that workspace creation owns.
+
+**A test process's sandbox launcher (Linux).** A test binary links `cowshed-core` and is not the cowshed binary, so on
+Linux it launches nothing sandboxed until it names its launcher (04_sandbox.md, "Linux enforcement", "The launcher"). It
+names the real one, `cowshed-sandbox-exec`, built from the sources under test, never a stand-in: a fixture that starts a
+sandboxed command or controller Git calls `tests/support/sandbox_launcher.rs`'s `name` first (`cowshed-core`'s
+`sandbox::tests::fixture_store` and `name_launcher` do, as do `cowshed-cli`'s install-basis fixture and
+`tests/landing.rs`), which is idempotent. In a native Nx lane the launcher is the artifact of
+`cowshed:sandbox-exec-bin`, `packages/cowshed/.cache/sandbox-exec/cowshed-sandbox-exec`, which the `cowshed-core` and
+`cowshed-cli` test targets depend on and which is keyed on the same crate closure they compile. In a direct Cargo run it
+is the nearest `cowshed-sandbox-exec` in a directory above the test executable, where
+`cargo build -p cowshed-core --bin cowshed-sandbox-exec` and any `cargo test -p cowshed-core` that builds every target
+put it. A missing launcher fails the test with both commands; one built from other sandbox sources refuses every launch
+with exit 65 and both builds named, so a stale launcher is never what a test measured. The product reads no environment
+variable for its launcher, and no test runs a command unsandboxed for lack of one. A test binary that reaches a launch
+without naming one fails with `this process has no sandbox launcher`; the fixtures of the other Linux integration test
+binaries that run controller Git or a supervised command still have to make that call.
 
 Some cowshed tests run real Nx installs: cowshed-core's, cowshed-cli's (its real-APFS ones included) and
 cowshed-gateway's (its host-controller ones included) run the repository's own, patched by its carried
 `patches/nx@*.patch`, and cowshed-core's also each other version a cowshed Nx boundary declares (`packages/nx-23.2.1`).
 The cache keys of the targets that run them name the Nx they run: nx.json `targetDefaults` `cargo-test-cowshed-core-*`,
 `cargo-test-cowshed-cli-*`, `cargo-test-cowshed-gateway` and `cargo-test-group-real-apfs-host` add the lockfile node
-`npm:nx@24.0.3`, and for cowshed-core `npm:nx@23.2.1`, with every package each reaches in bun.lock, and the carried
+`npm:nx@24.0.6`, and for cowshed-core `npm:nx@23.2.1`, with every package each reaches in bun.lock, and the carried
 patch files; `cowshed:host-controller-test` already keys every lockfile package and adds the carried patch files. A
 change to either, a patch-only one included, reruns those targets (the real-APFS host group and the host-controller lane
 whole, each one target) while every other cowshed cargo test target keeps its cache. The cli and gateway keys repeat
 `cargo-test-cowshed-*`'s `dependsOn`, as Nx applies one `targetDefaults` entry to a target, and the gateway's names its
 single unsharded target exactly: sharding that crate renames it and needs the key to follow. After an Nx bump that
 leaves a name in the list uninstalled, every run that hashes these targets fails with Nx's "The externalDependency
-'nx@24.0.3' … could not be found" until the list follows.
+'nx@24.0.6' … could not be found" until the list follows. <a id="smoo/cowshed!n/patch-bytes-in-keys"></a> An Nx task
+that reaches a registered Bun patch through the external package it keys also keys the patch's bytes, not its path. No
+package edge changes when its patch changes. A task that cannot reach that installed version keeps its key. A target
+that already keys the actual outputs in place of a package's version continues to key those outputs. The regression uses
+real Nx, including a patch-only edit served by the same daemon with the lockfile unchanged.
 
 Nx-backed host-controller probes share `tests/support/nx_reads.rs`: it walks the checkout's pinned Bun-installed Nx
 package and its reachable package-private namespaces, admitting only the required external Bun-store payloads and
@@ -559,13 +597,26 @@ renames the allowed source change into place, drains pending events and stops th
 and notification assertions. It carries no deadline of its own: a callback or line that never comes is a hang the
 target's no-progress bound names, and the walk never retries or enables diagnostic flags to make the test pass.
 
-The CLI's committed checkout templates share one immutable copy of the repository's installed Nx namespace per run,
-regardless of whether a checkout declares outputs or also declares a Rust build volume. The first writer materializes
-the real Bun dependency closure under the existing template lock and publishes it by rename; later checkout writers
-clone that published tree on the scratch volume, without rediscovering or recopying the repository installation.
-Crossing from the repository's volume can require a byte copy, but changing fixture shape cannot repeat it. A
-deterministic regression removes the source after the first materialization and requires the second checkout to preserve
-the installed bytes and relative links with exactly one writer invocation.
+<a id="smoo/cowshed!n/one-installed-nx-per-run"></a>A run holds one immutable copy of the repository's installed Nx
+namespace, whatever checkout shapes it builds. The first writer materializes the real Bun dependency closure under the
+existing template lock and publishes it by rename; later writers find that published tree, without rediscovering or
+recopying the repository installation. Crossing from the repository's volume can require a byte copy, but changing
+fixture shape cannot repeat it. A deterministic regression removes the source after the first materialization and
+requires the second clone to preserve the installed bytes and relative links with exactly one writer invocation. The
+CLI's committed checkout templates hold the committed tree alone: the namespace is ignored, so no commit reads it, and
+the fixture's tests only read it. Each fixture whose project runs Nx clones the run's namespace into its own checkout as
+its `node_modules`, so that five-thousand-entry clone belongs to the fixture's root and goes with it, removed by the
+test that made it while its metadata is warm. A run's template directory therefore retains one namespace for the lane
+setup's sweep, not one more per Nx checkout shape; a regression requires an Nx checkout template to hold no
+`node_modules` and its fixture's Nx to resolve inside the fixture's checkout. The namespace is Nx's installed closure as
+Bun left it: its dependencies, optional dependencies and required peers, and a peer Nx marks optional
+(`peerDependenciesMeta`) only where a fixture selects it. The CLI fixtures select none: their projects run
+`nx:run-commands` from `project.json` and load no TypeScript plugin, so Nx's optional `@swc-node/register` and
+`@swc/core` subtrees stay out of every fixture checkout, while a package another member requires is installed whichever
+peer edge it also sits on. Bun's link for an omitted peer is removed from the cloned entry, and a scope directory it
+leaves empty with it, as Bun installs no link for a peer it does not install; the read-grant traversal resolves every
+binding a namespace holds. A regression installs a synthetic store and requires a required peer and a selected optional
+peer to be cloned and an unselected optional peer, and its link, not to be.
 
 The run's templates live in `/private/tmp/cowshed-dtest-<pid>-templates`, named for the run's process: under nextest,
 which names the run (`NEXTEST_RUN_ID`) and starts each test in a process group of its own led by its target runner
@@ -693,10 +744,34 @@ working directory the kernel reports (`proc_pidinfo` `PROC_PIDVNODEPATHINFO`, wh
 `SIGTERM`, as `nx daemon --stop` sends it, then `SIGKILL` after a 10s grace. A stock Nx daemon a fixture started
 detaches from its starter, so a failed test's unwinding otherwise never reached it and it kept running in the deleted
 root. Successful cleanup removes the root, and every run first ends the processes working under, then reclaims the roots
-and attachments of, runs whose owner pid is gone. On Linux: a scratch ZFS pool on a loopback/file vdev
-(`cowshed.itest.<pid>`) with datasets destroyed and the pool exported on teardown; the Linux leg also exercises
-`cowshed-helper` and the Landlock/netns exec path. A suite-level guard reaps leaked `cowshed.itest.*` volumes/pools. The
-same flow table runs on both; substrate-specific assertions (fsck step on APFS, origin-snapshot GC on ZFS) are tagged.
+and attachments of, runs whose owner pid is gone. The same flow table runs on both substrates; substrate-specific
+assertions (fsck step on APFS, origin-snapshot GC on ZFS) are tagged.
+
+**Real ZFS.** The real-ZFS check is an explicit host check, never part of an ordinary test run: both of its tests are
+`#[ignore]`d, and nothing it does asks for a password. It works below the cowshed root that names the caller,
+`${COWSHED_ZFS_TEST_PARENT}/cowshed`, the parent named, never discovered, for the reason a pool is never guessed
+(09_substrates.md, selection), and drives every mutation through the helper `cowshed setup` installed, with `sudo -n`,
+as the product does: after setup's one administrator authorization nothing it runs needs another. Each run keeps its
+datasets in a project namespace of its own, `<root>/projects/cowshed-itest-<id>`, destroyed leaf first through the
+helper on every exit path, and its mountpoints in the per-user fixture directory beside the mount root ("Fixtures"), a
+directory of the user's on a filesystem that keeps ownership: a job's temporary directory lies in the store, whose
+volume ignores it. A host where the variable names nothing, where that root does not name the caller locally, or whose
+installed helper does not act as root without a password skips, printing `skipped:` and why. It is two proofs: the
+helper's (`crates/cowshed-helper/tests/real_zfs.rs`), one walk of adopt, fork, `rm` and a land's promote, with the
+refusals only a real host can show (a root whose `cowshed:owner` is not the caller's locally, a mountpoint in root's
+tree, a dataset outside the root); and the dataset payloads' (`storage::directory::zfs_tests` in `cowshed-core`), the
+mount protocol over a store that is not a dataset, a fork's clone, a reclaim and a capacity, through the real helper.
+
+The real-ZFS proof is a live host check, never an Nx target: no target runs it, so it is neither cached nor part of a
+land's gate, and a land never waits on a host's pool (the owner's ruling, 2026-11-22). Its verdict is about the host it
+ran on, its pool and its helper install at that moment, which no cache key spells. Whoever changes the helper, the
+dataset payloads or a host's OpenZFS runs it on a ZFS host, in a shed through `cowshed exec <ws> --host`, entering the
+checkout's devenv as host targets do. Its test binaries are built first (`cargo test --frozen --no-run` with the
+arguments below), so the run compiles nothing. Then two separate runs, each passing `--ignored` to its own test binary,
+since a test-name filter given to one run of both would select nothing in the helper's binary:
+`cargo test --frozen -p cowshed-helper --test real_zfs -- --ignored`, then
+`cargo test --frozen -p cowshed-core --lib storage::directory::zfs_tests -- --ignored`. Each must report its named tests
+run, one and two; a run that reports none proves nothing.
 
 The Nx target `cowshed:apfs-test-root` (`packages/cowshed/scripts/apfs-test-root.ts`) gives a host `cowshed setup` has
 not run on, such as a CI runner that cannot answer setup's interactive authorization prompt, the three directories of
@@ -784,13 +859,18 @@ production tree-copy path; atomic filesystem bindings expose them at checkout an
 connections, command supervision, lock contention, publication records and recovery journals remain real. These
 `directory_*` tests and the clone-intent recovery binary run in ordinary Cargo test shards without creating or attaching
 a disk image. Directory stores report actual tree allocation, not fabricated block-device counters; volume labels,
-physical resizing and read-only mounts remain native-host tests. Their scratch roots use
-`/private/tmp/cowshed-dtest-<pid>-<n>` and name their test in the root's `label` file, not its path, so every Unix
-socket a store binds beneath one fits macOS's 104-byte `sun_path` whatever the test is called. They share process
-cleanup with the image fixtures, but neither their setup nor their cleanup enumerates or releases disk images.
+physical resizing and read-only mounts remain native-host tests. Their scratch roots are short and name their test in
+the root's `label` file, not its path, so every Unix socket a store binds beneath one fits `sun_path` (104 bytes on
+macOS, 108 on Linux) whatever the test is called: `/private/tmp/cowshed-dtest-<pid>-<n>` on macOS, and on Linux
+`/tmp/cowshed-dtest-p<pid and nonce>`, the pid-bearing name the shared-temp sweep claims
+(`cowshed-os::scratch::create_named`). A root's teardown ends every process still working in it, then removes its tree.
+On macOS they share process cleanup with the image fixtures, and a tree the teardown cannot remove is retired under the
+test namespace root minted with it; on Linux the processes are found by procfs working directory and ended through their
+pidfds, and a tree that cannot be removed stays in `/tmp` for the shared-temp sweep. Neither their setup nor their
+cleanup enumerates or releases disk images.
 
 The clone-intent publication-handoff oracle waits for the supervisor hello after the image becomes `Active`, then reads
-its own process's TCP listeners through `cowshed-os::process::listening_ports` and filters them to the published block
+its own process's TCP listeners through procinfo's `listening_ports` and filters them to the published block
 (05_gateway.md, "Placement and identity"). It never probes released ports or calls `getsockname` on every descriptor:
 non-IP sockets, including Darwin's `AF_SYSTEM` control sockets, need not implement that operation and are unrelated to
 the allocator's TCP listener claims.
@@ -949,15 +1029,24 @@ not move, and a task Nx does not cache has a verdict its hash does not decide, s
 for running it. After a passing gate, task hashes that cannot be read from the run summary are said and the land goes on
 without publishing them: the cache never blocks a land (05_gateway.md, "/nx/v1/cache/{hash}").
 
-Every test target, the groups included, is bounded by progress alone: the run ends when the time since its last progress
-reaches its configured `idleTimeoutMs` (`BOUNDED_TEST_IDLE_TIMEOUT_MS` in the plugin's test-target policy), and names
-the tests still running. Progress is a finished test, or a record a running test reports on the run's progress channel:
-a Unix socket the executor serves for the run, in a fresh 0700 directory, and names in the command's environment as
-`BOUNDED_EXEC_PROGRESS_SOCKET`. Each line on it is one record and must be `moved`; anything else fails the run as a
-broken reporter. The executor ends its side of a connection after reading every record the client wrote, so a client
-that waits for that end knows its records counted. A test whose harness enforces its own no-progress bound over what its
-run does (an agent harness's "nothing in the run moved", over its span log and the runtime's stderr) reports each
-movement that check sees, so a long test that keeps moving is never ended for being the last one still running. The
+<a id="smoo/cowshed!n/awake-idle-bound"></a>Every test target, the groups included, is bounded by progress alone: the
+run ends when the awake time since its last progress reaches its configured `idleTimeoutMs`
+(`BOUNDED_TEST_IDLE_TIMEOUT_MS` in Cowshed's test-target policy), and names the tests still running. On Darwin and
+Linux, host suspension spends neither the idle budget nor its pre-expiry diagnostic window; a timer notification before
+its awake deadline arms the remaining budget, without restarting it. Human-readable timestamps use wall time. Progress
+is a finished test, or a record a running test reports on the run's progress channel: a Unix socket the executor serves
+for the run, in a fresh 0700 directory, and names in the command's environment as `BOUNDED_EXEC_PROGRESS_SOCKET`. Each
+line on it is one record and must be `moved`; anything else fails the run as a broken reporter. The executor ends its
+side of a connection after reading every record the client wrote, so a client that waits for that end knows its records
+counted. A test whose harness enforces its own no-progress bound over what its run does (an agent harness's "nothing in
+the run moved", over its span log and the runtime's stderr) reports each movement that check sees, so a long test that
+keeps moving is never ended for being the last one still running. The CLI's dispatch fixture is such a reporter
+(`cowshed-core/tests/support/progress.rs`): one record after each lifecycle verb it dispatched completed successfully,
+and one once its Nx checkout is installed, never when a verb starts, fails or is retried and never on a timer, so a
+directory lifecycle test that keeps completing phases on a loaded host runs on, and a phase that does not complete still
+ends the run at the bound. So is the real-substrate lane's setup sweep (`cowshed-apfs/tests/support/scratch_sweep.rs`):
+one record after each dead directory fixture, template directory or scratch root it removed, never while a removal runs,
+so a sweep of many slow roots runs on, and one root whose removal does not end still ends the setup at the bound. The
 run's CPU never restarts the bound: a test whose tree gains CPU and reports no progress, a compile inside a test, is
 ended at the bound and named by the snapshot below. There is no count-multiplied outer wall-clock budget and no per-test
 bound kills a test: a Bun leg deletes Bun's own 5000 ms per-test deadline with `--timeout=0`, and no test carries one of
@@ -978,53 +1067,69 @@ Land-turn fixtures observe queued replies and executed-command readiness before 
 snapshots. The after-land job's records (a background job of main's supervisor, never awaited by the land) are read on a
 vnode subscription armed before the first lands.log read, not on an elapsed-time poll.
 
-An unfinished test name is not holder attribution. During the final ten seconds of an unchanged no-progress interval,
-the executor takes one bounded pre-signal snapshot of its runner, descendants and retained process group. Resumed
-progress, a finished test or a reported record, discards and cancels that interval's snapshot. At expiry the executor
-emits the completed observation, or an explicit incomplete-capture result, and starts termination immediately without
-awaiting a probe. Diagnostic capture does not extend the configured no-progress deadline. Capture timestamps, the offset
-from the scheduled expiry and the actual expiry-to-capture interval accompany the observation. Process rows retain PID,
-PPID, PGID, state, percent CPU, elapsed time, CPU time, start identity and command. The snapshot's two process censuses,
-at least five seconds apart inside that window, name each process of the tree whose CPU time rose between them by at
-least the larger of 0.5 s and twice the coarser resolution of its two readings: two counted seconds where ps counts
-whole seconds (Linux), 0.5 s where it counts centiseconds (macOS, `0:03.63`). A bar of two seconds alone missed a
-spinner that held 47 % of a core over 5.1 s on a loaded macOS host. The snapshot's CPU line says the bar it used, in
-seconds. A process is named with its PID, command and gain, and a rise classifies the expiry as "a process in the test's
-tree was using CPU: likely a build inside the test" (a compile inside a test is a defect, not a test), which the wedged
-verdict records, and CPU never restarts the no-progress interval. On macOS the snapshot also holds call stacks: the
-runner and up to four leaf processes of its tree (members with no live child; further leaves are named, not sampled) are
-each sampled for one second by `sudo -n sample <pid> 1 -file /dev/stdout`, all at once and beside the open-resource
-probe, inside the same window. The samples set the window's length: under load averages of 27-52 on 18 cores one sample
-took 1.1-4.6 s, and in a five-second window two of eight real captures lost their sample at its limit. Each sample runs
-until the closing process census would have less than its one second left; `-mayDie` is not passed, since it reads
-symbols before sampling and measured about a second slower under load; the report is kept through its call graph,
-without its binary-image list, and is written to the probe's pipe alone, never to a file in `/tmp`. A stack names the
-call a process waits in (`read`, `open`, a condition wait), which the open-resource probe cannot. A sample that sudo
-refuses, that fails or that reaches its limit is named, with its stderr, as no stack for that process: it never delays
-termination and does not change the holder outcome, which stacks do not establish. Once the open-resource probe names a
-lock wait, each of its waiters the leaf samples left out (up to four) is sampled the same way inside the same window, so
-the verdict carries the call a named waiter blocks in, or shows it blocks in none: on 2026-11-10 a gate's two named
-waiters were cowshed controllers holding a shared project lease, which never waits, and neither was sampled. Other
-platforms record that no stack is sampled. The case this answers: a gate run's deadlock was located only from `sample`
-stacks taken by hand while the run hung. On macOS the open-resource probe invokes `/usr/sbin/lsof` through
-noninteractive sudo, with an explicitly limited ordinary-user fallback. A missing tool, denied privilege, timeout,
-truncated output, other probe stderr or changing process identity is incomplete evidence, never an empty holder set.
-lsof's mount-table fallback (`can't stat() <type> file system <mount>` ... `assuming "dev=<hex>" from mount table`) is
-the one stderr kept without that verdict: it names a mount lsof could not stat(), such as one detaching under a
-concurrent shed, and omits no descriptor of the selected processes. Successful observations with resources, successful
-observations without matches and incomplete/raced captures remain distinct. An open file is not proof of a contested
-lock, and an admission token count or one CPU/state sample does not establish CPU starvation or its absence. The
-snapshot also names, for each regular file the run holds on a numbered descriptor, the processes outside the run that
-hold that file open. Such a file is classified as a lock wait, naming those processes as holder evidence (open handles,
-not a kernel lock owner), and the verdict records it; the lock call itself is not observed. The bound and the kill are
-unchanged. The case this answers: on 2026-10-21 a `cargo --frozen test` that printed
-`Blocking waiting for file lock on package cache` held `~/.cargo/.package-cache` open and was killed at the bound with
-only its own files in the snapshot, so its holder went unnamed. The process census resolves `ps` through the runtime
-`PATH`, as fixture process tables do; NixOS has no `/bin/ps`. A probe past its limit is ended without being awaited: an
-ordinary probe by SIGKILL to its process group, the privileged one by SIGTERM to `sudo` itself, which relays it to its
-root command and exits only after that command. A group signal from the caller reaches `sudo` but not the command it
-runs as root, so it would orphan `lsof`. While `sudo` starts it holds root's real uid and refuses every signal from the
-caller; the probe result names that refusal rather than claiming the probe ended.
+<a id="smoo/cowshed!n/hang-snapshot-tree"></a>An unfinished test name is not holder attribution. During the final ten
+seconds of an unchanged no-progress interval, the executor takes one bounded pre-signal snapshot of its runner,
+descendants and retained process group. Resumed progress, a finished test or a reported record, discards and cancels
+that interval's snapshot. At expiry the executor emits the completed observation, or an explicit incomplete-capture
+result, and starts termination immediately without awaiting a probe. Diagnostic capture does not extend the configured
+no-progress deadline. Capture timestamps, the offset from the scheduled expiry and the actual expiry-to-capture interval
+accompany the observation. Process rows retain PID, PPID, PGID, state, elapsed time (the capture's clock less the
+process's start), CPU time, start identity and command. They keep no percent CPU: that was ps's decayed estimate, and
+the CPU time each process gained between the snapshot's two readings is the measured replacement. The two readings of
+the tree, at least five seconds apart inside that window, name each process of the tree whose CPU time rose between them
+by at least 0.5 s. procinfo reads CPU time to the kernel's clock tick (10 ms on Linux) or finer, so one bar holds every
+reading; the two seconds whole-second ps readings needed missed a spinner that held 47 % of a core over 5.1 s on a
+loaded macOS host. The snapshot's CPU line says the bar, in seconds. A process is named with its PID, command and gain,
+and a rise classifies the expiry as "a process in the test's tree was using CPU: likely a build inside the test" (a
+compile inside a test is a defect, not a test), which the wedged verdict records, and CPU never restarts the no-progress
+interval. On macOS the snapshot also holds call stacks: the runner and up to four leaf processes of its tree (members
+with no live child; further leaves are named, not sampled) are each sampled for one second by
+`sudo -n sample <pid> 1 -file /dev/stdout`, all at once and beside the open-resource probe, inside the same window. The
+samples set the window's length: under load averages of 27-52 on 18 cores one sample took 1.1-4.6 s, and in a
+five-second window two of eight real captures lost their sample at its limit. Each sample runs until the closing reading
+of the tree would have less than its one-second reserve left; `-mayDie` is not passed, since it reads symbols before
+sampling and measured about a second slower under load; the report is kept through its call graph, without its
+binary-image list, and is written to the probe's pipe alone, never to a file in `/tmp`. A stack names the call a process
+waits in (`read`, `open`, a condition wait), which the open-resource probe cannot. A sample that sudo refuses, that
+fails or that reaches its limit is named, with its stderr, as no stack for that process: it never delays termination and
+does not change the holder outcome, which stacks do not establish. Once the open-resource probe names a lock wait, each
+of its waiters the record names (else each of the run's processes holding the file) that the leaf samples left out (up
+to four) is sampled the same way inside the same window, so the verdict carries the call it blocks in, or shows it
+blocks in none: on 2026-11-10 a gate's two named waiters were cowshed controllers holding a shared project lease, which
+never waits, and neither was sampled. Other platforms record that no stack is sampled. The case this answers: a gate
+run's deadlock was located only from `sample` stacks taken by hand while the run hung. On macOS the open-resource probe
+invokes `/usr/sbin/lsof` through noninteractive sudo, with an explicitly limited ordinary-user fallback. A missing tool,
+denied privilege, timeout, truncated output, other probe stderr or changing process identity is incomplete evidence,
+never an empty holder set. lsof's mount-table fallback (`can't stat() <type> file system <mount>` ...
+`assuming "dev=<hex>" from mount table`) is the one stderr kept without that verdict: it names a mount lsof could not
+stat(), such as one detaching under a concurrent shed, and omits no descriptor of the selected processes. Successful
+observations with resources, successful observations without matches and incomplete/raced captures remain distinct. An
+open file is not proof of a contested lock, and an admission token count or one CPU/state sample does not establish CPU
+starvation or its absence. A lock wait's holder comes from the kernel's lock record of each regular file the run holds
+on a numbered descriptor (procinfo's `lock_holders`, ../procinfo/01_procinfo.md), asked once per file, never from a
+census of who else holds the file open: such a census asks every process on the host and stalls on one stuck in the
+kernel, while the lock record answers for the file alone. On Linux the record names every lock's process and its
+waiters, so a wait is a process of the run the record shows waiting for the file's lock, and its holders are the
+record's other entries. Darwin's record names the first conflicting lock alone, a POSIX holder by its pid and a flock(2)
+holder by none, and no waiter, so there a wait is a holder outside the run, or one the record does not name, or a lock
+on a file two or more of the run's processes hold. A holder the record does not name is said as "locked, and the holder
+is not named by the kernel's lock record on this platform". The verdict records each wait; a file whose locks were not
+read within their bound is named with why, and is no wait. The bound and the kill are unchanged. The case this answers:
+on 2026-10-21 a `cargo --frozen test` that printed `Blocking waiting for file lock on package cache` held
+`~/.cargo/.package-cache` open and was killed at the bound with only its own files in the snapshot, so its holder went
+unnamed; on Linux the record now names that other cargo, and on Darwin it says the file is locked by a holder it does
+not name, beside the `flock` the run's stack waits in. The tree is read through procinfo (../procinfo/01_procinfo.md),
+never a `ps` census of the process table: from the runner, `childPids` walks its descendants, and on Darwin the retained
+group's `processGroups.pids` adds the members that left the runner's tree; each process is read for itself
+(`processLineages`, `processRunState`, `processArguments`, `cpuTimeNs`, `startedUs`). A census of the whole table ran
+past its one-second limit at load averages of 40-90 on 18 cores and left the snapshots of two killed gates with no tree
+and no stack. A lineage or child list procinfo cannot read leaves the capture incomplete, never a smaller tree. Linux
+lists a group to no one, so there a group member reparented out of the runner's tree is not reached, and the snapshot
+says so. A probe past its limit is ended without being awaited: an ordinary probe by SIGKILL to its process group, the
+privileged one by SIGTERM to `sudo` itself, which relays it to its root command and exits only after that command. A
+group signal from the caller reaches `sudo` but not the command it runs as root, so it would orphan `lsof`. While `sudo`
+starts it holds root's real uid and refuses every signal from the caller; the probe result names that refusal rather
+than claiming the probe ended.
 
 **Script-host fixture wedge (2026-10-16, resolved 2026-10-17).** The isolation case
 `nothing_one_script_does_to_its_process_reaches_the_next` once and `scripts_forked_at_once_each_run_whole` four times
@@ -1144,48 +1249,45 @@ attach cycles that prove its behavior. A run that killed a test leaves nothing a
 `real_apfs_fixture_runs_leave_nothing_attached_or_running_however_they_end` proves panic and SIGKILL cleanup with one
 mounted RAW image and one read-only retained RAW input: panic drops the child's root, while a killed child's root is
 reclaimed by its keeper, whose exit the parent awaits on the kernel's exit event, never reclaiming it itself. The keeper
-is the nearest `cowshed-test-sweep` among the directories holding the test binary: the target profile directory, where a
-workspace build and the lane's nextest archive put it, whatever the binary's own layout below it. A root is handed out
-only once its keeper has said on its stdout, within the handshake bound (05_gateway.md, "Deadlines"), that it keeps that
-root; a root whose keeper cannot start, cannot keep, refuses the path or says nothing in time is torn down at
-construction, so no root a kill would leak is handed out. A keeper keeps and reclaims only a test namespace's own
-directory in the per-user root. Both its pipes are made under the exclusive fork lock (01c_macos.md, "Darwin has no
-`pipe2` and no `SOCK_CLOEXEC`"), so no concurrent spawn carries the owner's end past its `exec`, and its input is
-written only by its owner: a release line says the owner tears the root down itself; end of input without one says the
-owner died, which the owner's pid cannot yet say while the exited owner awaits its reaping. What a keeper says goes to
-`keeper.log` in the shared scratch directory, never to the test's streams a runner waits on. This uses the same
-process/image/tree cleanup as root drop, without starting a host-wide sweep or waiting on unrelated dead runs.
-Owned-attachment release selects the exact backing path the kernel holds, not the runtime image extension: a retained
-input must be released too. Ordinary runtime enumeration and attachment remain RAW-only (02_workspaces.md,
+is the declared native `cowshed-test-sweep` artifact in the checkout, or the instance next to a direct Cargo build's or
+archive's test binaries. The standalone sweep uses its own executable for its scratch root's keeper, without a Cargo
+test process's environment. A root is handed out only once its keeper has said on its stdout, within the handshake bound
+(05_gateway.md, "Deadlines"), that it keeps that root; a root whose keeper cannot start, cannot keep, refuses the path
+or says nothing in time is torn down at construction, so no root a kill would leak is handed out. A keeper keeps and
+reclaims only a test namespace's own directory in the per-user root. Both its pipes are made under the exclusive fork
+lock (01c_macos.md, "Darwin has no `pipe2` and no `SOCK_CLOEXEC`"), so no concurrent spawn carries the owner's end past
+its `exec`, and its input is written only by its owner: a release line says the owner tears the root down itself; end of
+input without one says the owner died, which the owner's pid cannot yet say while the exited owner awaits its reaping.
+What a keeper says goes to `keeper.log` in the shared scratch directory, never to the test's streams a runner waits on.
+This uses the same process/image/tree cleanup as root drop, without starting a host-wide sweep or waiting on unrelated
+dead runs. Owned-attachment release selects the exact backing path the kernel holds, not the runtime image extension: a
+retained input must be released too. Ordinary runtime enumeration and attachment remain RAW-only (02_workspaces.md,
 "Re-adoption"); cleanup neither attaches nor converts an image. A scratch root's teardown and the sweep release a root's
 images concurrently, one holder per image: each release is an unmount under the host's namespace lease and then a detach
 under its storage lease, and those classes exclude each other (05_gateway.md, "Disk-lifecycle lease"), so releasing a
 CLI fixture's main, build and workspace images one after another waited for a phase change at every step on a loaded
 host. Each real-substrate lane that runs sweeps its dead predecessors first, before any of its fixtures starts:
-`packages/cowshed/scripts/apfs-test-sweep.ts` extracts the root's archive with the native extractor (both built first,
-through the lane's own dependencies) and runs the existing sweep from it synchronously under `t/sweep.lock`, writing
-`sweep.run` only after the full pass completes. The lanes nextest runs (both serial groups and `host-controller-test`)
-run it as nextest's `apfs-sweep` setup script, scoped by the groups' filters and the host-controller filter
-(`.config/nextest.toml`); `integration-apfs`, which runs under `cargo test`, runs it as its own first step. A lane
-replayed from Nx's cache runs nothing, starts no fixture and so sweeps nothing; that is why no separate sweep target
-exists to run, or be cached, for it. A second lane of the same run takes the lock after the first and finds nothing
-left. The setup owns cleanup through completion; a failed or killed setup starts no tests and leaves uncompleted work
-for the next setup. A fixture owns and tears down only its own root: no constructor starts a predecessor sweep and no
-Drop retains or joins one. A real-substrate regression holds the actual `t/sweep.lock` while both the first and later
-fixtures construct and finish Drop; it never forges a completed run record or starts a backlog sweep inside the test.
-Separate pure controls require all N selected roots to be attempted before recording completion, no record after
-failure, and no second sweep of a completed run. An individual image-release refusal retains only the dead root
-containing that image; the sweep reports every refusal and still removes other dead roots after releasing their images.
-An inventory failure retains every root, since no root's image-release safety can then be proved. Root-local refusal and
-continued reclamation have a pure, platform-independent regression; one unreleased image must not leave another run's
-already-detached files behind. No sweep selects a live pid's root. Child fixtures create only their own roots and never
-force a host-wide scan. The test lanes retain their unchanged 180-second no-finish guard, and setup emits no synthetic
-test completions or progress: what it says is diagnosis, never a heartbeat. It says on stderr each step of its pass as
-it starts and how long it took, and each dead root and directory fixture by path as it removes it, so a setup the guard
-ends names the work it was in. It keeps a holder record on `t/sweep.lock` (its pid, its run and the step it is in), so a
-setup that finds the lock taken says so on stderr naming that holder, and names it again once per holder-report interval
-while it keeps its place in the kernel's queue (`cowshed_os::flock::queued`). Ordinary sandboxed shards keep their
-existing root provisioning and do not acquire host-wide cleanup authority.
+`packages/cowshed/scripts/apfs-test-sweep.ts` runs the declared sweep synchronously under `t/sweep.lock`, writing
+`sweep.run` only after the full pass completes. The lanes run it as nextest's `apfs-sweep` setup script, scoped by
+filters in `.config/nextest.toml`. A lane replayed from Nx's cache runs no tests or setup and so sweeps nothing; no
+standalone sweep action exists to run, or be cached, for it. A second lane of the same run takes the lock after the
+first and finds nothing left. The setup owns cleanup through completion; a failed or killed setup starts no tests and
+leaves uncompleted work for the next setup. A fixture owns and tears down only its own root: no constructor starts a
+predecessor sweep and no Drop retains or joins one. A real-substrate regression holds the actual `t/sweep.lock` while
+both the first and later fixtures construct and finish Drop; it never forges a completed run record or starts a backlog
+sweep inside the test. Separate pure controls require all N selected roots to be attempted before recording completion,
+no record after failure, and no second sweep of a completed run. An individual image-release refusal retains only the
+dead root containing that image; the sweep reports every refusal and still removes other dead roots after releasing
+their images. An inventory failure retains every root, since no root's image-release safety can then be proved.
+Root-local refusal and continued reclamation have a pure, platform-independent regression; one unreleased image must not
+leave another run's already-detached files behind. No sweep selects a live pid's root. Child fixtures create only their
+own roots and never force a host-wide scan. The test lanes retain their unchanged 180-second no-finish guard, and setup
+emits no synthetic test completions or progress: what it says is diagnosis, never a heartbeat. It says on stderr each
+step of its pass as it starts and how long it took, and each dead root and directory fixture by path as it removes it,
+so a setup the guard ends names the work it was in. It keeps a holder record on `t/sweep.lock` (its pid, its run and the
+step it is in), so a setup that finds the lock taken says so on stderr naming that holder, and names it again once per
+holder-report interval while it keeps its place in the kernel's queue (`cowshed_os::flock::queued`). Ordinary sandboxed
+shards keep their existing root provisioning and do not acquire host-wide cleanup authority.
 
 Pure regressions recycle a device to a RAM image during the storage-lease wait, recycle it between dissent attempts and
 before force, and repeat an image's whole-device view. They prove the guard runs after the grant, no child detaches a
@@ -1197,11 +1299,13 @@ refusal; a held RW capture also succeeds unchanged. Restart-derived facts check 
 Workspace grant refusal, workspace grant persistence and project-policy persistence share one adopted CLI fixture,
 retaining both refused and successful restart checks before a real port race and gateway-grant reconciliation. Current
 create/fork refusal, legacy no-artifact recovery, missing-revision refusal/retry and adopt/create/fork port-publication
-checks share one adopted project, retaining every runtime shutdown and scoped recovery opening. An attached source's
-detached-capture refusal precedes its mount and rename checks; registered-host idle-detach dissent precedes its final
-release. Busy resize and defrag run their original refusal oracles on the mounted-growth fixture before its holder is
-released and growth succeeds. The raw-pin witness also checks independent forced release between verification and mount;
-the mount-flag truth table heals its final ownership-free mount by mountpoint. Declared first-touch and warm-fork
+checks share one adopted project, retaining every runtime shutdown and scoped recovery opening. The per-image lease
+witness also checks exact-path recovery and detached capture refusal with its existing attachment. One registered-host
+scenario proves idle-detach dissent before explicit release of the same still-open file. Busy resize and defrag retain
+their refusal oracles on the mounted-growth fixture. The raw-pin witness checks independent forced release between
+verification and mount. <a id="smoo/cowshed!n/mount-flag-independence"></a>Ownership classification is independent of
+all other flags, including visibility; generated flag words prove the law. The real volume proves a browsable mount with
+owners joins by its marker and healing releases the mount that ignores owners. Declared first-touch and warm-fork
 assertions share the build-volume naming/reclamation walk. Push preservation and checked-land refusal/success share the
 plain-Git lifecycle walk, keeping the original Git-reference and no-write refusal oracles. Capacity-only refusal uses
 the existing recording host over a sparse RAW file, and an invalid first-mint capacity uses the pure filesystem store:
@@ -1343,11 +1447,14 @@ Covered flows:
   remains explicit in that contract for a project that keeps its Cargo target in the build volume; a project with mbx
   holds no Cargo profile there for it to gap over, and its capture takes no Cargo lock. No fencing of the gap case is
   claimed. RAW has no outer allocation map for a live capture to split (02_workspaces.md, fork step 2).
-- **mbx target link at fork**: fork a project with the mbx capability whose source checkout has a `target` link naming
-  the source's managed target on the build-cache volume; the fork starts with that inherited link deleted, its build
-  image otherwise cloned as any other, and cowshed's refresh neither recreates nor retargets the link — the first build
-  through mbx creates the fork's own (16_build_volumes.md). A project without mbx forks with its build-volume `target`
-  exactly as today.
+- **mbx target link at fork**: fork a project with the mbx capability whose source checkout has `target` links naming
+  the source's managed targets on the build-cache volume, at the root and in a nested Cargo workspace; the fork starts
+  with those inherited links deleted and the managed targets untouched, a real `target` directory and a `target` link
+  naming anything else unchanged, its build image otherwise cloned as any other, and cowshed's refresh neither recreates
+  nor retargets the links — the first build through mbx creates the fork's own (16_build_volumes.md). Retiring the
+  source afterwards (`mbx clean --under`) leaves the fork's builds working. A source whose record predates `mbxTargets`
+  is rediscovered once before the fork, and an unchanged one runs no Cargo query. A project without mbx forks with its
+  build-volume `target` exactly as today.
 - defrag: main fragmented by rewriting pages while a clone shares them refuses the rewrite while a file is open on its
   volume (image untouched), then, idle, comes back in at most a tenth of its extents with its data, marker, and mount
   unchanged (01a_apfs.md, "Clone cost follows extents, not size");

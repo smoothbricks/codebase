@@ -1,5 +1,5 @@
 import type { BlockIndex } from '../block-index.js';
-import { defineTool, type InternalTool, type ZOptionalString, type ZString, z } from '../tool-schema.js';
+import { defineTool, type InternalTool, z, type ZOptionalString, type ZString } from '../tool-schema.js';
 import { createAbsorbTool, type FileIO, type RunCommand } from './absorb.js';
 
 // WHY: matches exported function/const/class declarations — the opening line is enough to find the start,

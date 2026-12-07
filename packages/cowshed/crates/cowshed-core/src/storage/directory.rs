@@ -26,8 +26,8 @@
 
 mod build_volumes;
 mod recovery;
-#[cfg(target_os = "macos")]
 mod runtime_host;
+mod zfs;
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -38,6 +38,7 @@ use std::sync::{Mutex, PoisonError};
 
 use cowshed_apfs::{DetachIntent, MountAccess};
 
+use crate::api::dto::{StoreSubstrate, SubstrateOperation};
 use crate::metadata::{
     DetachedWorkspaceMetadata, MARKER_VERSION, Platform, PublicationState, SIDECAR_VERSION,
     WorkspaceIncarnation, WorkspaceInfoSnapshot, WorkspaceMarker, WorkspaceName, WorkspaceRole,
@@ -72,18 +73,181 @@ use super::lifecycle::{
 };
 use super::{WORKSPACE_MARKER_PATH, discover_session_images, verify_no_symlinks};
 
-/// The name every refusal of a physical-volume request gives this backend.
-const BACKEND: &str = "directory";
-
-fn unsupported(operation: &'static str) -> ApfsStorageError {
-    ApfsStorageError::Unsupported {
-        backend: BACKEND,
-        operation,
-    }
-}
-
 fn host_error(error: impl std::fmt::Display) -> ApfsStorageError {
     ApfsStorageError::Host(error.to_string())
+}
+
+/// What a payload of the store is made of.
+#[derive(Clone, Debug)]
+pub(crate) enum Payloads {
+    /// A real directory, moved by rename and cloned leaf by leaf.
+    Directories,
+    /// A ZFS dataset, mounted wherever its directory is and cloned from a snapshot.
+    Datasets(zfs::ZfsPayloads),
+}
+
+/// What `cowshed setup` learns of the root helper every mutation of a ZFS store goes through
+/// (09_substrates.md, "Privileged helper").
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum HelperProof {
+    /// The store keeps its payloads as directories: nothing of it reaches a helper.
+    NoDatasets,
+    /// `helper` answered `check` as root for the cowshed root `root`.
+    Proven { root: String, helper: PathBuf },
+    /// `helper` did not: `cause` is the command that was run and what it said.
+    Refused {
+        root: String,
+        helper: PathBuf,
+        cause: String,
+    },
+}
+
+/// Prove that the cowshed whose executable lies in `installed` can change every ZFS root it
+/// serves from the store at `store_root` (the store's own, or on a store that is no dataset
+/// each root that names this user): run the `check` verb of the helper that cowshed reaches, as
+/// it reaches it, with no credentials a terminal cached. Nothing is changed. The first root
+/// refused is the answer. An error is a store that could not be read or a helper that is not
+/// installed.
+pub fn prove_store_helper(
+    store_root: &Path,
+    installed: &Path,
+) -> Result<HelperProof, ApfsStorageError> {
+    let mut proof = HelperProof::NoDatasets;
+    for datasets in zfs::ZfsPayloads::serving(store_root, installed)? {
+        let root = datasets.root().dataset().to_string();
+        let helper = datasets.helper_path().to_owned();
+        match datasets.prove_helper() {
+            Ok(()) => proof = HelperProof::Proven { root, helper },
+            Err(error) => {
+                return Ok(HelperProof::Refused {
+                    root,
+                    helper,
+                    cause: error.to_string(),
+                });
+            }
+        }
+    }
+    Ok(proof)
+}
+
+/// Where a host's sudoers reads drop-in files from.
+pub const SUDOERS_DROP_INS: &str = "/etc/sudoers.d";
+
+/// `path` as sudoers spells a command name, or `None` when it holds a character this spelling
+/// does not cover. Whitespace ends a command name and `,`, `:`, `=` and `#` have a meaning of
+/// their own; a backslash takes each away. A backslash, a quote, `!`, the wildcards `*`, `?`, `[`
+/// and `]`, and every control character are refused rather than guessed at.
+pub fn sudoers_command(path: &Path) -> Option<String> {
+    let text = path.to_str()?;
+    let mut spelled = String::with_capacity(text.len() + 8);
+    for character in text.chars() {
+        match character {
+            ' ' | ',' | ':' | '=' | '#' => {
+                spelled.push('\\');
+                spelled.push(character);
+            }
+            '\\' | '"' | '!' | '*' | '?' | '[' | ']' => return None,
+            other if other.is_control() => return None,
+            other => spelled.push(other),
+        }
+    }
+    Some(spelled)
+}
+
+/// The sudoers entry that admits `uid` to run as root, without a password, the helper at
+/// `helper` while its bytes hash to `sha256`.
+pub fn sudoers_entry(uid: u32, sha256: &str, helper: &Path) -> Option<String> {
+    Some(format!(
+        "#{uid} ALL=(root) NOPASSWD: sha256:{sha256} {}",
+        sudoers_command(helper)?
+    ))
+}
+
+/// The SHA-256 of the file at `path`, as lowercase hex: the spelling a sudoers digest takes. The
+/// file is read once, in fixed chunks.
+pub fn file_sha256(path: &Path) -> io::Result<String> {
+    use sha2::Digest as _;
+    use std::io::Read as _;
+    let mut file = fs::File::open(path)?;
+    let mut hasher = sha2::Sha256::new();
+    let mut chunk = vec![0_u8; 1 << 16];
+    loop {
+        let read = file.read(&mut chunk)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&chunk[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+/// The root helper of the build this process runs from: `cowshed-helper` beside its executable,
+/// where every distribution carries it (09_substrates.md, "Install and privilege").
+pub fn build_root_helper() -> Option<PathBuf> {
+    zfs::build_root_helper()
+}
+
+/// Whether this host has a `zfs`, where the helper finds it ([`cowshed_helper::host::TRUSTED_PATH`]).
+pub fn zfs_installed() -> bool {
+    zfs::zfs_installed()
+}
+
+/// What setup's root decision refuses among the roots that name this user, with nothing named
+/// (01b_zfs.md, "One pool, one root"): each wrong root with why and the command that mends it.
+/// Doctor reports them; none on a host with no `zfs` or no such root. Only reads.
+pub fn refused_roots()
+-> Result<Vec<crate::storage::bootstrap::zfs_root::RootStep>, ApfsStorageError> {
+    use crate::storage::bootstrap::zfs_root::{RootStep, root_steps};
+    let serving = roots_naming_caller()?;
+    if serving.is_empty() {
+        return Ok(Vec::new());
+    }
+    // SAFETY: reads this process's real uid.
+    let uid = unsafe { libc::getuid() };
+    let apple = cfg!(target_os = "macos");
+    Ok(root_steps(true, None, &serving, uid, apple, |root| {
+        zfs::root_evidence(root, apple)
+    })?
+    .into_iter()
+    .filter(|step| matches!(step, RootStep::Refuse { .. }))
+    .collect())
+}
+
+/// The cowshed roots whose `cowshed:owner` names this user, set on them locally, as `zfs get`
+/// reads them, with no privilege; none on a host with no `zfs`.
+pub fn roots_naming_caller() -> Result<Vec<cowshed_helper::name::Root>, ApfsStorageError> {
+    if !zfs::zfs_installed() {
+        return Ok(Vec::new());
+    }
+    zfs::roots_serving_this_user().map(|(_, roots)| roots)
+}
+
+/// What setup's ZFS root decision reads of `root`
+/// ([`crate::storage::bootstrap::zfs_root::root_steps`]): that it does not exist, or its owner and,
+/// when `apple`, its four com.apple properties, each as `zfs get` reads value and source.
+pub fn root_evidence(
+    root: &cowshed_helper::name::Root,
+    apple: bool,
+) -> Result<crate::storage::bootstrap::zfs_root::RootEvidence, ApfsStorageError> {
+    zfs::root_evidence(root, apple)
+}
+
+/// The ZFS roots that name this user, and the roots `created` this setup creates, whose root
+/// helper is not yet the system directory's copy of the build whose helper hashes to `sha256`,
+/// admitted by `sudo` with no credentials a terminal cached (09_substrates.md, "Install and
+/// privilege"). A created root awaits it only when that copy is not this build's: the sudoers
+/// entry admits the helper's bytes for the user, whichever root it is asked about. Empty on a
+/// host with no `zfs`, and on one whose helper is proven. Only reads, and `check` through `sudo
+/// -n -k`: nothing changes and nothing prompts.
+pub fn roots_awaiting_root_helper(
+    sha256: &str,
+    created: &[String],
+) -> Result<Vec<String>, ApfsStorageError> {
+    zfs::roots_awaiting_root_helper(sha256, created)
 }
 
 /// The lifecycle host of a directory store. It holds no state but its configuration: the
@@ -92,6 +256,7 @@ fn host_error(error: impl std::fmt::Display) -> ApfsStorageError {
 pub struct DirectoryExecutionHost {
     config: ApfsSubstrateConfig,
     census: crate::census::CensusScope,
+    payloads: Payloads,
 }
 
 /// A payload directory the executor holds, and where this handle has bound it, if anywhere.
@@ -202,7 +367,10 @@ fn clear_move_sibling(sibling: &Path) -> Result<(), ApfsStorageError> {
 ///
 /// A mount record whose mountpoint holds no directory, with no payload waiting beside it, names
 /// a payload that is gone: refused, never repaired by guessing.
-fn settle(image: &Path) -> Result<Payload, ApfsStorageError> {
+fn settle(payloads: &Payloads, image: &Path) -> Result<Payload, ApfsStorageError> {
+    if let Payloads::Datasets(datasets) = payloads {
+        return datasets.settle(image, &mut || Ok(()));
+    }
     let metadata =
         fs::symlink_metadata(image).map_err(|error| io_error("inspect payload", image, error))?;
     let sibling = move_sibling(image);
@@ -258,8 +426,8 @@ fn settle(image: &Path) -> Result<Payload, ApfsStorageError> {
 }
 
 /// The directory `image`'s payload is at now: the image path, or the mountpoint it is mounted at.
-fn payload_root(image: &Path) -> Result<PathBuf, ApfsStorageError> {
-    Ok(match settle(image)? {
+fn payload_root(payloads: &Payloads, image: &Path) -> Result<PathBuf, ApfsStorageError> {
+    Ok(match settle(payloads, image)? {
         Payload::Home => image.to_owned(),
         Payload::Mounted(mount_point) => mount_point,
     })
@@ -282,6 +450,20 @@ fn observed_mount(image: &Path) -> Result<Option<PathBuf>, ApfsStorageError> {
     Ok(is_real_directory(&mount_point)?.then_some(mount_point))
 }
 
+/// The mountpoint `image`'s mount record names, read without changing anything; `None` while the
+/// payload is home or absent. Unlike [`observed_mount`] it says nothing of what is at the
+/// mountpoint: a dataset's record stands while its mount is lost.
+fn recorded_mount(image: &Path) -> Result<Option<PathBuf>, ApfsStorageError> {
+    match fs::symlink_metadata(image) {
+        Ok(metadata) if metadata.file_type().is_symlink() => fs::read_link(image)
+            .map(Some)
+            .map_err(|error| io_error("read mount record", image, error)),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(io_error("inspect payload", image, error)),
+    }
+}
+
 /// Where `image`'s payload directory is now, read without changing anything: its image path,
 /// its move sibling while it moves, or its mountpoint.
 fn observed_payload_root(image: &Path) -> Result<PathBuf, ApfsStorageError> {
@@ -301,8 +483,8 @@ fn observed_payload_root(image: &Path) -> Result<PathBuf, ApfsStorageError> {
 
 /// Refuse unless `image`'s payload is at its image path: renaming a mount record into the
 /// trash would move a symlink and leave the payload behind.
-fn require_home(image: &Path) -> Result<(), ApfsStorageError> {
-    match settle(image)? {
+fn require_home(payloads: &Payloads, image: &Path) -> Result<(), ApfsStorageError> {
+    match settle(payloads, image)? {
         Payload::Home => Ok(()),
         Payload::Mounted(mount_point) => Err(ApfsStorageError::Host(format!(
             "{} is still mounted at {}",
@@ -314,11 +496,11 @@ fn require_home(image: &Path) -> Result<(), ApfsStorageError> {
 
 /// Mount `image`'s payload at `mount_point`. Idempotent where it is already mounted; refuses a
 /// payload mounted elsewhere, an occupied mountpoint and a mountpoint on another filesystem.
-fn bind(image: &Path, mount_point: &Path) -> Result<(), ApfsStorageError> {
+fn bind(payloads: &Payloads, image: &Path, mount_point: &Path) -> Result<(), ApfsStorageError> {
     if !mount_point.is_absolute() {
         return Err(ApfsStorageError::InvalidPlan("mountpoint is not absolute"));
     }
-    match settle(image)? {
+    match settle(payloads, image)? {
         Payload::Mounted(current) if current == mount_point => return Ok(()),
         Payload::Mounted(current) => {
             return Err(ApfsStorageError::Host(format!(
@@ -348,6 +530,9 @@ fn bind(image: &Path, mount_point: &Path) -> Result<(), ApfsStorageError> {
                 mount_point.display()
             )));
         }
+    }
+    if let Payloads::Datasets(datasets) = payloads {
+        return datasets.bind(image, mount_point);
     }
     let store_device = fs::symlink_metadata(image)
         .map_err(|error| io_error("inspect payload", image, error))?
@@ -392,12 +577,13 @@ fn bind(image: &Path, mount_point: &Path) -> Result<(), ApfsStorageError> {
 /// Unmount `image`'s payload from `mount_point`. Not mounted is nothing to do; mounted
 /// elsewhere refuses.
 fn unbind(
+    payloads: &Payloads,
     census: &crate::census::CensusScope,
     image: &Path,
     mount_point: &Path,
     intent: DetachIntent,
 ) -> Result<(), ApfsStorageError> {
-    match settle(image)? {
+    match settle(payloads, image)? {
         Payload::Home => Ok(()),
         Payload::Mounted(current) if current != mount_point => {
             Err(ApfsStorageError::Host(format!(
@@ -407,19 +593,20 @@ fn unbind(
                 current.display()
             )))
         }
-        Payload::Mounted(_) => move_home(census, image, mount_point, intent),
+        Payload::Mounted(_) => move_home(payloads, census, image, mount_point, intent),
     }
 }
 
 /// Unmount `image`'s payload from wherever it is mounted.
 fn release_mount(
+    payloads: &Payloads,
     census: &crate::census::CensusScope,
     image: &Path,
     intent: DetachIntent,
 ) -> Result<(), ApfsStorageError> {
-    match settle(image)? {
+    match settle(payloads, image)? {
         Payload::Home => Ok(()),
-        Payload::Mounted(mount_point) => move_home(census, image, &mount_point, intent),
+        Payload::Mounted(mount_point) => move_home(payloads, census, image, &mount_point, intent),
     }
 }
 
@@ -452,6 +639,7 @@ pub(super) fn confirmed_tree_holders(
 /// moves with it. So `WhenIdle` refuses, naming them, while any process holds anything in the
 /// tree - the refusal an unforced unmount of a busy volume gives - and `Release` goes ahead.
 fn move_home(
+    payloads: &Payloads,
     census: &crate::census::CensusScope,
     image: &Path,
     mount_point: &Path,
@@ -467,6 +655,9 @@ fn move_home(
                 open,
             });
         }
+    }
+    if let Payloads::Datasets(datasets) = payloads {
+        return datasets.move_home(image, mount_point, intent == DetachIntent::Release);
     }
     let sibling = move_sibling(image);
     clear_move_sibling(&sibling)?;
@@ -572,6 +763,66 @@ impl DirectoryExecutionHost {
     /// A host over the directory store `config` names. The store root must be an absolute
     /// directory reached through no symlink; it is created when it does not exist yet.
     pub fn new(config: ApfsSubstrateConfig) -> Result<Self, ApfsStorageError> {
+        Self::validate(&config)?;
+        // A store that is the `store` dataset of a cowshed root keeps its payloads as datasets
+        // of that root (09_substrates.md, "Fixed dataset hierarchy"); any other directory keeps
+        // them as directories. The kernel's mount table says which, so nothing configures it.
+        let payloads = match zfs::ZfsPayloads::of_store(&config.store_root)? {
+            Some(datasets) => Payloads::Datasets(datasets),
+            None => Payloads::Directories,
+        };
+        Ok(Self::over(config, payloads))
+    }
+
+    /// A host over project `repo`'s payloads when they are ZFS datasets, whatever filesystem
+    /// holds the store; `None` for a project that keeps disk images. The project's main entry in
+    /// the store says which ([`zfs::ZfsPayloads::of_project`]); a project with none yet is being
+    /// adopted, and keeps datasets when `adopting` asks for ZFS. Nothing else records it.
+    /// An adoption onto datasets takes the root the checkout's own `.cowshed.toml` names when it
+    /// declares a parent.
+    pub fn for_datasets(
+        config: ApfsSubstrateConfig,
+        repo: &crate::repository::RepoId,
+        adopting: Option<crate::api::dto::StoreSubstrate>,
+    ) -> Result<Option<Self>, ApfsStorageError> {
+        Self::validate(&config)?;
+        let main = super::StorageLayout::new(&config.store_root, repo)?.main_image()?;
+        let datasets = adopting == Some(crate::api::dto::StoreSubstrate::Zfs);
+        // Only an adoption reads the declaration: an adopted project's main entry names its root.
+        let declared = if datasets {
+            crate::storage::bootstrap::native::declared_substrate(&config.checkout_path)
+                .map_err(host_error)?
+        } else {
+            None
+        };
+        Ok(zfs::ZfsPayloads::of_project(
+            &config.store_root,
+            main.image(),
+            datasets,
+            &super::StorageLayout::new(&config.store_root, repo)?
+                .project()
+                .mount_root
+                .join(super::recovery::STAGING_NAMESPACE),
+            declared
+                .as_ref()
+                .map(crate::storage::bootstrap::SubstrateConfig::parent),
+        )?
+        .map(|payloads| Self::over(config, Payloads::Datasets(payloads))))
+    }
+
+    fn over(config: ApfsSubstrateConfig, payloads: Payloads) -> Self {
+        Self {
+            census: crate::census::CensusScope::new(
+                config.namespace,
+                std::sync::Arc::from(config.store_root.as_path()),
+            ),
+            config,
+            payloads,
+        }
+    }
+
+    /// The store root is an absolute directory reached through no symlink, made when missing.
+    fn validate(config: &ApfsSubstrateConfig) -> Result<(), ApfsStorageError> {
         let root = &config.store_root;
         if !root.is_absolute() || !crate::repository::is_lexically_canonical(root) {
             return Err(ApfsStorageError::Layout(
@@ -602,13 +853,7 @@ impl DirectoryExecutionHost {
             }
             Err(error) => return Err(io_error("inspect directory store root", root, error)),
         }
-        Ok(Self {
-            census: crate::census::CensusScope::new(
-                config.namespace,
-                std::sync::Arc::from(config.store_root.as_path()),
-            ),
-            config,
-        })
+        Ok(())
     }
 
     pub fn config(&self) -> &ApfsSubstrateConfig {
@@ -718,6 +963,15 @@ impl DirectoryExecutionHost {
                 continue;
             }
             return derived.map(|derived| Some((derived, metadata)));
+        }
+    }
+
+    /// Whether the payload a mount record places at `mount_point` is there. A directory payload
+    /// is the directory the record names; a dataset is there while the kernel has it mounted.
+    fn mount_stands(&self, mount_point: &Path) -> Result<bool, ApfsStorageError> {
+        match &self.payloads {
+            Payloads::Directories => Ok(true),
+            Payloads::Datasets(datasets) => datasets.is_mounted(mount_point),
         }
     }
 
@@ -956,7 +1210,7 @@ impl DirectoryExecutionHost {
     /// `destination`: every leaf by `clonefile` (or a reflink, or a copy where neither exists),
     /// until a pass observes the source unchanged. A failed clone leaves no destination.
     fn clone_tree(&self, source: &Path, destination: &Path) -> Result<(), ApfsStorageError> {
-        let source = payload_root(source)?;
+        let source = payload_root(&self.payloads, source)?;
         let source = source.as_path();
         if path_exists(destination)? {
             return Err(ApfsStorageError::Host(format!(
@@ -965,6 +1219,9 @@ impl DirectoryExecutionHost {
             )));
         }
         ensure_parent(destination)?;
+        if let Payloads::Datasets(datasets) = &self.payloads {
+            return datasets.clone_to(source, destination);
+        }
         fs::create_dir(destination)
             .map_err(|error| io_error("create clone payload", destination, error))?;
         match crate::copy::copy_until_quiescent_blocking(source, destination) {
@@ -972,7 +1229,7 @@ impl DirectoryExecutionHost {
             Err(error) => combine_cleanup(
                 "clone payload",
                 host_error(error),
-                remove_payload_tree(destination),
+                self.remove_payload_tree(destination),
             ),
         }
     }
@@ -1023,15 +1280,29 @@ impl DirectoryExecutionHost {
         self.require_store_image(image)?;
         match fs::symlink_metadata(image) {
             Ok(metadata) if metadata.file_type().is_dir() || metadata.file_type().is_symlink() => {
-                release_mount(&self.census, image, DetachIntent::Release)?;
+                release_mount(&self.payloads, &self.census, image, DetachIntent::Release)?;
+                if let Payloads::Datasets(datasets) = &self.payloads {
+                    // A dataset is destroyed, never parked: one a fork still depends on refuses.
+                    return match datasets.destroy(image)? {
+                        Some(_) => Ok(true),
+                        None => Err(ApfsStorageError::DependentForks {
+                            payload: image.to_owned(),
+                            forks: datasets.dependents(image)?,
+                        }),
+                    };
+                }
                 let entry = self.deleting_entry(image)?;
                 let deleting = entry
                     .parent()
                     .expect("an entry lies in its deleting directory");
                 fs::create_dir_all(deleting)
                     .map_err(|error| io_error("create the deleting directory", deleting, error))?;
-                fs::rename(image, &entry)
-                    .map_err(|error| io_error("release a payload to .deleting", image, error))?;
+                self.rename_payload(image, &entry).map_err(|error| {
+                    ApfsStorageError::Host(format!(
+                        "release the payload {} to .deleting: {error}",
+                        image.display()
+                    ))
+                })?;
                 sync_parent_path(image)?;
                 sync_parent_path(&entry)?;
                 static SAID: std::sync::Once = std::sync::Once::new();
@@ -1083,18 +1354,54 @@ impl DirectoryExecutionHost {
             &incarnation,
         ))
     }
-}
 
-/// Remove a payload tree, read-only directories included; symlinks inside are unlinked, never
-/// followed.
-fn remove_payload_tree(image: &Path) -> Result<(), ApfsStorageError> {
-    cowshed_os::fsio::remove_owned_tree(image)
-        .map_err(|error| io_error("remove payload tree", image, error))?;
-    sync_parent_path(image)
+    /// Move the home payload at `from` to `to`.
+    pub(super) fn rename_payload(&self, from: &Path, to: &Path) -> Result<(), ApfsStorageError> {
+        match &self.payloads {
+            Payloads::Directories => {
+                fs::rename(from, to).map_err(|error| io_error("move payload", to, error))
+            }
+            Payloads::Datasets(datasets) => datasets.rename(from, to),
+        }
+    }
+
+    /// Make the empty home payload `image`, capped at `capacity` where a payload has a cap.
+    pub(super) fn create_payload(
+        &self,
+        image: &Path,
+        capacity: ImageCapacity,
+    ) -> Result<(), ApfsStorageError> {
+        match &self.payloads {
+            Payloads::Directories => {
+                fs::create_dir(image).map_err(|error| io_error("create payload", image, error))
+            }
+            Payloads::Datasets(datasets) => datasets.create(image, Some(capacity.bytes())),
+        }
+    }
+
+    /// Remove a payload a failed creation left, read-only directories included; symlinks inside
+    /// are unlinked, never followed.
+    fn remove_payload_tree(&self, image: &Path) -> Result<(), ApfsStorageError> {
+        if let Payloads::Datasets(datasets) = &self.payloads {
+            return datasets.destroy(image).map(drop);
+        }
+        cowshed_os::fsio::remove_owned_tree(image)
+            .map_err(|error| io_error("remove payload tree", image, error))?;
+        sync_parent_path(image)
+    }
 }
 
 impl ApfsExecutionHost for DirectoryExecutionHost {
-    const HAS_PHYSICAL_VOLUMES: bool = false;
+    fn has_physical_volumes(&self) -> bool {
+        false
+    }
+
+    fn substrate(&self) -> StoreSubstrate {
+        match &self.payloads {
+            Payloads::Directories => StoreSubstrate::Directory,
+            Payloads::Datasets(_) => StoreSubstrate::Zfs,
+        }
+    }
 
     type LockGuard = ImageLockGuard;
 
@@ -1190,11 +1497,11 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
             .collect()
     }
 
-    /// A new empty payload directory at `image`, bound to `mount_point`. A directory has no
-    /// capacity: it grows within its filesystem, so `capacity` describes nothing here.
+    /// A new empty payload at `image`, bound to `mount_point`. A directory payload has no
+    /// capacity: it grows within its filesystem, so `capacity` caps only a dataset payload.
     fn create_attached(
         &self,
-        _capacity: ImageCapacity,
+        capacity: ImageCapacity,
         image: &Path,
         mount_point: &Path,
     ) -> Result<Self::Attachment, ApfsStorageError> {
@@ -1208,7 +1515,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
             )));
         }
         ensure_parent(image)?;
-        fs::create_dir(image).map_err(|error| io_error("create payload", image, error))?;
+        self.create_payload(image, capacity)?;
         sync_parent_path(image)?;
         let attachment = DirectoryAttachment::new(image.to_owned());
         self.mount(&attachment, mount_point, MountAccess::ReadWrite, false)?;
@@ -1236,7 +1543,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
         _image: &Path,
         _mount: Option<&Path>,
     ) -> Result<(), ApfsStorageError> {
-        Err(unsupported("proving a physical image's extent budget"))
+        Err(self.unsupported(SubstrateOperation::ExtentBudget))
     }
 
     fn validate_pending_clone(
@@ -1378,7 +1685,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
     fn discard_pending(&self, image: &Path) -> Result<(), ApfsStorageError> {
         self.require_store_image(image)?;
         if path_exists(image)? {
-            release_mount(&self.census, image, DetachIntent::Release)?;
+            release_mount(&self.payloads, &self.census, image, DetachIntent::Release)?;
         }
         self.reclaim_image(image)
     }
@@ -1386,6 +1693,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
     fn unmount_attachment(&self, attachment: &Self::Attachment) -> Result<(), ApfsStorageError> {
         if let Some(mount_point) = attachment.bound() {
             unbind(
+                &self.payloads,
                 &self.census,
                 &attachment.image,
                 &mount_point,
@@ -1398,8 +1706,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
 
     fn copy_tree(&self, source: &Path, destination: &Path) -> Result<(), ApfsStorageError> {
         self.verify_controller_path(destination)?;
-        crate::copy::copy_until_quiescent_blocking(source, destination)
-            .and_then(|_| crate::copy::verify_tree_blocking(source, destination))
+        crate::copy::copy_and_verify_blocking(source, destination)
             .map(|report| {
                 cowshed_os::eprintln!("cowshed: verified copy {} -> {}; regular-file allocated bytes: source {}, copied {}; content {}",
                 source.display(),
@@ -1423,7 +1730,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
         {
             return Err(ApfsStorageError::PendingPublication(image.to_owned()));
         }
-        payload_root(image)?;
+        payload_root(&self.payloads, image)?;
         Ok(DirectoryAttachment::new(image.to_owned()))
     }
 
@@ -1450,7 +1757,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
         _browse: bool,
     ) -> Result<(), ApfsStorageError> {
         if access == MountAccess::ReadOnly {
-            return Err(unsupported("read-only mounts"));
+            return Err(self.unsupported(SubstrateOperation::ReadOnlyMount));
         }
         self.verify_controller_path(mount_point)?;
         if let Some(bound) = attachment.bound()
@@ -1462,7 +1769,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
                 bound.display()
             )));
         }
-        bind(&attachment.image, mount_point)?;
+        bind(&self.payloads, &attachment.image, mount_point)?;
         attachment.set_bound(Some(mount_point.to_owned()));
         Ok(())
     }
@@ -1477,11 +1784,11 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
         self.require_store_image(image)?;
         self.verify_controller_path(mount_point)?;
         // A directory payload is either home or bound: there is no attached-but-unmounted state.
-        let found = match settle(image)? {
+        let found = match settle(&self.payloads, image)? {
             Payload::Mounted(current) if current == mount_point => FoundMount::Mounted,
             Payload::Mounted(_) | Payload::Home => FoundMount::Detached,
         };
-        bind(image, mount_point)?;
+        bind(&self.payloads, image, mount_point)?;
         let attachment = DirectoryAttachment::new(image.to_owned());
         attachment.set_bound(Some(mount_point.to_owned()));
         Ok(ResumedMount {
@@ -1497,7 +1804,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
         _mount_point: &Path,
         _volume_name: &str,
     ) -> Result<(), ApfsStorageError> {
-        Err(unsupported("volume labels"))
+        Err(self.unsupported(SubstrateOperation::VolumeLabel))
     }
 
     fn mint_workspace_credentials(
@@ -1644,24 +1951,44 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
         intent: DetachIntent,
     ) -> Result<(), ApfsStorageError> {
         if let Some(mount_point) = attachment.bound() {
-            unbind(&self.census, &attachment.image, &mount_point, intent)?;
+            unbind(
+                &self.payloads,
+                &self.census,
+                &attachment.image,
+                &mount_point,
+                intent,
+            )?;
         }
         Ok(())
     }
 
     /// A mounted workspace must be mounted at its own mountpoint and carry its own marker;
-    /// there are no mount flags to heal.
+    /// there are no mount flags to heal. A dataset whose record stands while its mount is lost
+    /// ([`Self::lost_mount`]) is first mounted again from its own `mountpoint`, so the tree that
+    /// is judged is the workspace's and never the empty directory an unmounted mountpoint is.
     fn heal_mount(
         &self,
         workspace: &LifecycleWorkspace,
         mount_point: &Path,
-    ) -> Result<(), ApfsStorageError> {
+    ) -> Result<bool, ApfsStorageError> {
         let canonical = layout(&self.config, workspace.repo())?
             .canonical_image(workspace.name())?
             .image()
             .to_owned();
+        let mut mounted_here = false;
+        if let Payloads::Datasets(datasets) = &self.payloads
+            && recorded_mount(&canonical)?.is_some()
+        {
+            datasets.settle(&canonical, &mut || {
+                // The dataset is about to be mounted again: that mount is this workspace's attach.
+                let published = crate::storage::apfs::published_now(self, workspace)?;
+                crate::storage::apfs::advance_revision(self, &canonical, &published)?;
+                mounted_here = true;
+                Ok(())
+            })?;
+        }
         let Some(current) = observed_mount(&canonical)? else {
-            return Ok(());
+            return Ok(mounted_here);
         };
         if current != mount_point
             || !self.marker_names(
@@ -1681,7 +2008,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
                 workspace.incarnation()
             )));
         }
-        Ok(())
+        Ok(mounted_here)
     }
 
     fn mount_settled(
@@ -1701,9 +2028,13 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
                 workspace.name(),
                 workspace.incarnation(),
             )
+            // The mount is proven by incarnation, the volume's identity: a grant revision the
+            // record advanced since the caller read it is the same settled volume (07_api.md), and
+            // which revision a supervisor serves is its own reread.
             || !matches!(
-                self.workspace_mount_state(workspace)?,
-                MountState::Mounted { .. }
+                self.workspace_snapshot(workspace.repo(), workspace.name())?,
+                Some((derived, _)) if derived.workspace.incarnation() == workspace.incarnation()
+                    && matches!(derived.mount_state, MountState::Mounted { .. })
             )
         {
             return Ok(false);
@@ -1721,16 +2052,48 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
                 .resolve_link(workspace.name(), &id)
                 .map_err(host_error)?,
             crate::build_volume::LinkResolution::Keep
-        ) && observed_mount(&build.image(&id))?.as_deref() == Some(build.mount(&id).as_path()))
+        ) && observed_mount(&build.image(&id))?.as_deref() == Some(build.mount(&id).as_path())
+            && self.mount_stands(&build.mount(&id))?)
     }
 
-    /// A directory payload is no kernel attachment, so nothing it holds can lose a mount.
+    /// A directory payload is no kernel mount, so nothing it holds can lose one. A dataset is
+    /// one: the answer is the dataset that the workspace's mount record, or the record of the
+    /// build volume its checkout links, places at a mountpoint where the kernel has nothing of
+    /// the store's root mounted, as a pool import that mounted nothing or a `zfs unmount`
+    /// cowshed did not make leaves it. Read from the records, the kernel and `zfs list` alone;
+    /// [`Self::heal_mount`] and the build link's settle are what mount it again.
     fn lost_mount(
         &self,
-        _workspace: &LifecycleWorkspace,
-        _mount_point: &Path,
+        workspace: &LifecycleWorkspace,
+        mount_point: &Path,
     ) -> Result<Option<String>, ApfsStorageError> {
-        Ok(None)
+        let Payloads::Datasets(datasets) = &self.payloads else {
+            return Ok(None);
+        };
+        let storage = layout(&self.config, workspace.repo())?;
+        let canonical = storage
+            .canonical_image(workspace.name())?
+            .image()
+            .to_owned();
+        // A workspace at home is detached: it holds no mount to lose.
+        let Some(recorded) = recorded_mount(&canonical)? else {
+            return Ok(None);
+        };
+        if let Some(dataset) = datasets.lost_at(&recorded)? {
+            return Ok(Some(dataset));
+        }
+        let Some(target) = crate::build_volume::link::linked(mount_point).map_err(host_error)?
+        else {
+            return Ok(None);
+        };
+        let build = crate::build_volume::BuildVolumeLayout::new(storage.project())?;
+        let Some(id) = build.volume_at(&target) else {
+            return Ok(None);
+        };
+        match recorded_mount(&build.image(&id))? {
+            Some(recorded) => datasets.lost_at(&recorded),
+            None => Ok(None),
+        }
     }
 
     /// The workspace's mount, kept: the canonical payload must be mounted, through this handle,
@@ -1747,7 +2110,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
             .to_owned();
         if attachment.image != canonical
             || attachment.bound().as_deref() != Some(expected.as_path())
-            || settle(&canonical)? != Payload::Mounted(expected.clone())
+            || settle(&self.payloads, &canonical)? != Payload::Mounted(expected.clone())
         {
             return Err(ApfsStorageError::Host(format!(
                 "retained attachment of {} is not mounted at {}'s mountpoint {}",
@@ -1772,7 +2135,13 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
             return Ok(());
         }
         let mount_point = main_aware_mount_point(&self.config, workspace.repo(), workspace.name())?;
-        unbind(&self.census, &canonical, &mount_point, intent)
+        unbind(
+            &self.payloads,
+            &self.census,
+            &canonical,
+            &mount_point,
+            intent,
+        )
     }
 
     fn ensure_linked_build_volume(
@@ -1802,19 +2171,31 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
         )
     }
 
+    /// A dataset project's containers go with it; a directory project has none.
+    fn release_project_containers(&self, repo: &RepoId) -> Result<(), ApfsStorageError> {
+        match &self.payloads {
+            Payloads::Datasets(datasets) => {
+                let main = layout(&self.config, repo)?.main_image()?;
+                datasets.destroy_project_containers(main.image())
+            }
+            Payloads::Directories => Ok(()),
+        }
+    }
     /// A directory build volume is a directory: nothing is attached to detach.
     fn detach_owned_build_volumes(&self, _: &LifecycleWorkspace) -> Result<(), ApfsStorageError> {
         Ok(())
     }
 
+    /// Raise the workspace's cap, its dataset's `refquota`, in place: nothing is unmounted. A
+    /// plain directory has no cap to raise.
     fn resize(
         &self,
         _workspace: &LifecycleWorkspace,
-        _image: &Path,
+        image: &Path,
         _mount_point: &Path,
-        _capacity: ImageCapacity,
+        capacity: ImageCapacity,
     ) -> Result<ResizeOutcome, ApfsStorageError> {
-        Err(unsupported("resizing a workspace"))
+        self.grow_payload(image, capacity, SubstrateOperation::ResizeWorkspace)
     }
 
     fn defragment(
@@ -1823,7 +2204,7 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
         _image: &Path,
         _mount_point: &Path,
     ) -> Result<DefragmentOutcome, ApfsStorageError> {
-        Err(unsupported("defragmenting a workspace"))
+        Err(self.unsupported(SubstrateOperation::DefragmentWorkspace))
     }
 
     fn restore_adopted_checkout(
@@ -2011,10 +2392,20 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
         self.require_store_image(canonical)?;
         self.require_store_image(trash)?;
         // Retirement moves the payload, never its mounted binding record.
-        require_home(canonical)?;
+        require_home(&self.payloads, canonical)?;
+        if let Payloads::Datasets(datasets) = &self.payloads {
+            // Refused before anything moves: a retired workspace must be destroyable.
+            let forks = datasets.dependents(canonical)?;
+            if !forks.is_empty() {
+                return Err(ApfsStorageError::DependentForks {
+                    payload: canonical.to_owned(),
+                    forks,
+                });
+            }
+        }
         ensure_parent(trash)?;
         self.validate_staged_companion(&companion_path(canonical))?;
-        retire_payload(canonical, trash)
+        retire_payload(canonical, trash, |from, to| self.rename_payload(from, to))
     }
 
     fn release_workspace(
@@ -2051,6 +2442,17 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
 
     fn list(&self, repo: &RepoId) -> Result<Vec<StorageFact>, ApfsStorageError> {
         self.published_facts(repo)
+    }
+
+    fn published_workspace(
+        &self,
+        repo: &RepoId,
+        name: &WorkspaceName,
+    ) -> Result<Option<LifecycleWorkspace>, ApfsStorageError> {
+        self.canonical_metadata(repo, name)?
+            .filter(|metadata| metadata.publication_state == PublicationState::Active)
+            .map(|metadata| metadata_workspace_ref(&metadata))
+            .transpose()
     }
 
     fn workspace_mount_state(
@@ -2159,6 +2561,80 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
 }
 
 impl DirectoryExecutionHost {
+    /// The refusal of a physical-volume operation this store's substrate does not have.
+    pub(super) fn unsupported(&self, operation: SubstrateOperation) -> ApfsStorageError {
+        ApfsStorageError::Unsupported {
+            substrate: self.substrate(),
+            operation,
+        }
+    }
+
+    /// The payload `image` as a capped dataset: its datasets, the directory it is mounted at now
+    /// and its `refquota`. A plain directory has no cap, so `operation` is refused there; a
+    /// dataset an operator left uncapped has none to read or raise.
+    fn capped_payload(
+        &self,
+        image: &Path,
+        operation: SubstrateOperation,
+    ) -> Result<(&zfs::ZfsPayloads, PathBuf, ImageCapacity), ApfsStorageError> {
+        let Payloads::Datasets(datasets) = &self.payloads else {
+            return Err(self.unsupported(operation));
+        };
+        let directory = match settle(&self.payloads, image)? {
+            Payload::Home => image.to_owned(),
+            Payload::Mounted(mount_point) => mount_point,
+        };
+        let capacity = datasets.capacity(&directory)?.ok_or_else(|| {
+            host_error(format_args!(
+                "the dataset of {} has no refquota: it is uncapped, so it has no capacity",
+                image.display()
+            ))
+        })?;
+        Ok((datasets, directory, ImageCapacity::from_bytes(capacity)))
+    }
+
+    /// The cap of the payload `image`.
+    pub(super) fn payload_capacity(
+        &self,
+        image: &Path,
+        operation: SubstrateOperation,
+    ) -> Result<ImageCapacity, ApfsStorageError> {
+        self.capped_payload(image, operation)
+            .map(|(_, _, capacity)| capacity)
+    }
+
+    /// Raise the cap of the payload `image` to `capacity`, read back from the dataset. Like an
+    /// image's resize it only ever grows: a request that does not exceed the cap is refused
+    /// before anything is set.
+    pub(super) fn grow_payload(
+        &self,
+        image: &Path,
+        capacity: ImageCapacity,
+        operation: SubstrateOperation,
+    ) -> Result<ResizeOutcome, ApfsStorageError> {
+        let (datasets, directory, previous) = self.capped_payload(image, operation)?;
+        if capacity <= previous {
+            return Err(ApfsStorageError::CapacityNotGrowing {
+                current: previous,
+                requested: capacity,
+            });
+        }
+        datasets.set_capacity(&directory, capacity.bytes())?;
+        let observed = datasets
+            .capacity(&directory)?
+            .map_or(ImageCapacity::from_bytes(0), ImageCapacity::from_bytes);
+        if observed < capacity {
+            return Err(ApfsStorageError::ResizeNotObserved {
+                requested: capacity,
+                observed,
+            });
+        }
+        Ok(ResizeOutcome {
+            previous,
+            capacity: observed,
+        })
+    }
+
     /// The CA companion beside `image`, which recovery requires to be a private regular file.
     fn recovery_companion(
         &self,
@@ -2189,3 +2665,5 @@ impl DirectoryExecutionHost {
 
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod zfs_tests;

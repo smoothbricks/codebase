@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'bun:test';
-
 import { Nanoseconds } from '@smoothbricks/arrow-builder';
 import fc from 'fast-check';
 import { LOG_STAMP_REFRESH } from '../coarseClock.js';
@@ -14,6 +13,7 @@ import type { SpanBuffer } from '../types.js';
 import { WallClock } from '../wallClock.js';
 import { createTestSpanBuffer } from './test-helpers.js';
 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- referenced via typeof
 const mockBuffer = createTestSpanBuffer({}).spanBuffer;
 type MockLogSchema = (typeof mockBuffer)['_logSchema'];
 

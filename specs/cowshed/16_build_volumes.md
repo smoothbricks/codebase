@@ -173,10 +173,11 @@ are fixed relative symlinks through it, created by cowshed when it mints the che
 In a project with the mbx capability, `target` is not a build-volume link. mbx creates and owns it at the checkout's
 first Cargo build, `target -> <build-cache>/mbx/targets/v1/<checkout digest>`, and adds its exact path to the
 repository's `info/exclude` itself (mbx docs, "Managed target directories"). Cowshed never creates, discards or relinks
-it, and a refresh that finds it leaves it. The source image carries the link to every fork, where it names the source
-checkout's managed target, so a fork deletes it (Fork step 4) and the fork's first build places its own. The managed
-target never travels: a land leaves the target's managed target where it is, and its next build restores from the store
-what the landing workspace compiled.
+it, and a refresh that finds it leaves it. mbx makes one such link for each Cargo workspace of the checkout it builds,
+nested ones included, and the source image carries every one of them to every fork, where it names the source checkout's
+managed target, so a fork deletes them (Fork step 4) and the fork's first build places its own. The managed target never
+travels: a land leaves the target's managed target where it is, and its next build restores from the store what the
+landing workspace compiled.
 
 A land changes exactly one name, `.cowshed/build`, with one `rename(2)` of a new symlink over it. That is atomic: every
 path a tool opens afterwards resolves into the new volume. The fixed links mean no tool, no environment variable and no
@@ -396,7 +397,8 @@ Each declared path is one more `BuildStatePath` contribution, `<path> -> declare
 discovery after the capabilities'. The `declared/` namespace keeps it apart from every tool's own volume names, and
 tells cowshed it is declared rather than a tool's. The list is part of `.cowshed.toml`, which the discovery fingerprint
 already covers, so changing it rediscovers at the next refresh: a new path joins the volume, and a held path keeps its
-link. Validation refuses, before anything is deleted and with the remedy named:
+link, but for a removed package's cache (below). Validation refuses, before anything is deleted and with the remedy
+named:
 
 - an entry that is not a normalized checkout-relative name or pattern, one naming `.git` or inside `.cowshed/`, and one
   spelled inside another (when `.cowshed.toml` is parsed); a pattern match inside another declared path, or around one
@@ -442,6 +444,26 @@ links at once (above); a kept path a land or a fork inherits meets the same haza
 link to what the volume holds is the warm state a land and a fork exist to carry, not an empty directory a tool would
 misread.
 
+**A cache whose package the checkout no longer tracks is the one held path a refresh does not link.** It is a JavaScript
+package's `node_modules/.cache` whose `package.json` the index no longer lists, or a declared cache that a
+`[build] state` pattern the declaration does not keep selects, beneath a directory the index tracks nothing under. Its
+row stays in the volume's state and the volume keeps what it holds, so the package tracked again is linked to it warm. A
+refresh makes nothing at its path: no link, no volume directory, no parent. Where the path holds exactly the fixed link
+its row names, the refresh removes that link, then each directory between it and the package's directory, that one
+included, while it is empty and carries the extended attribute cowshed gives every directory it makes for a link
+(`user.cowshed.made-for-link`): never a directory above the package's, and never one that stood before the link, made by
+Git, a tool or the user, nor any above that one, though it is empty. The mark is the directory's own, so a clone carries
+it and a directory made again in its place lacks it; a directory made before the mark existed, or on a file system
+without extended attributes, is never cowshed's to remove. Anything else at the path, a real directory, a file or a link
+aimed elsewhere, it leaves as it is and refuses nothing. The evidence is the index listings the fingerprint already
+takes. A package only uninstalled (its manifest tracked, no `node_modules`), a kept declared path (above), a literal
+entry, the checkout root's cache, a capability's own path and a row whose pattern the declaration dropped therefore keep
+their link, and a checkout without a Git directory keeps every link. A resident `exec` and `cowshed doctor` judge only
+the links a refresh makes, and count a removed package's link still in place as one the refresh changes. **Why**:
+relinking a removed package's cache made the package's directory again at every refresh, an empty workspace member a
+`packages/*` glob reads as a package without a manifest. After a downstream repository removed a package, every
+`cowshed exec` remade its directory and the workspace lint refused the next commit (2026-11-21).
+
 A tool whose own state records absolute paths sees the volume's: the declared path is a link, and a process that
 resolves its working directory (`getcwd`, `pwd -P`) gets `<mount-root>/.build/<owner>/<repo>/<id>/declared/<path>`. That
 path changes when a land swaps the checkout's volume and differs in every fork, so state keyed on its own absolute
@@ -472,7 +494,14 @@ instead. The swap would therefore be an unmount and a mount, which must skip ado
   held, unlinked kept declared path, and an unlinked declared cache, as ones the refresh changes; a discovery test
   expanding a pattern over tracked packages only, rediscovering when one is added, and one expanding a kept pattern to
   kept paths, merging a literal with a pattern's match kept when either is; and configuration parse tests,
-  `[build] keep` marking the entries it names and refusing one that names no `[build] state` entry.
+  `[build] keep` marking the entries it names and refusing one that names no `[build] state` entry; a discovery test
+  telling a removed package's caches apart from an uninstalled package's, a kept path, a literal, the root's cache, a
+  dropped pattern's and every row of a checkout without Git, and rejoining a package tracked again; `link.rs`'s test
+  taking only a removed package's exact links and the emptied directories cowshed marked as made for them, never one
+  that stood before its link (the package's own included) or above the package, a foreign link or a real directory; and
+  a refresh test in which a removed package's caches stay unlinked across refreshes with their rows and volume bytes
+  kept, a still-tracked package's missing links are made, a kept path follows its own rule, the resident judgement
+  holds, and the package tracked again is linked warm.
 
 ### Targets and seeds
 
@@ -482,13 +511,13 @@ Everything below holds for every target alike; main is the target at the root.
 
 A **seed** is a build volume nobody writes. **Each target has its own latest seed.** Every non-mbx fork clones that
 seed, never an unguarded live build volume; an mbx fork clones its target's live volume under the shared hold its jobs
-take (Fork) and reads no seed, keeping the target's Nx cache and task databases when it captured them under the Nx
-guards (Fork step 4). In a project with mbx, a seed carries only build state whose capability marks it retained: the
-CodeGraph index and declared state such as sealed snapshot pins and patch-development checkouts. Everything else starts
-empty, including Cargo target output, Nx cache and task databases, and package tool caches. Retention belongs to the
-build-state contribution, not a storage-side list of tool names. The declared-state contributor marks its paths
-retained; other capabilities opt in explicitly. Legacy records without a retention mark require canonical rediscovery
-before seeding, rather than guessing from path spelling.
+take (Fork) and reads no seed, keeping the target's Nx cache and task databases, captured under SQLite's write lock on
+those databases (Fork step 3). In a project with mbx, a seed carries only build state whose capability marks it
+retained: the CodeGraph index and declared state such as sealed snapshot pins and patch-development checkouts.
+Everything else starts empty, including Cargo target output, Nx cache and task databases, and package tool caches.
+Retention belongs to the build-state contribution, not a storage-side list of tool names. The declared-state contributor
+marks its paths retained; other capabilities opt in explicitly. Legacy records without a retention mark require
+canonical rediscovery before seeding, rather than guessing from path spelling.
 
 No fork reads an mbx seed, so of the lands into an mbx target only one that keeps its workspace (`--no-retire`, whose
 refork captures the target's new seed under the target's image lock, Land step 6) mints one. Every other path that mints
@@ -566,16 +595,16 @@ was frozen, though its hash equals the target's: the seed has no row for it. A f
 what the target ran, not only for what last landed in it, so the seed follows the live volume. Refreezing once more at
 the end of the land would not do it: it would capture only output restoration and miss everything the target runs later.
 
-**Behind is one comparison of two modification times.** An image's modification time is the instant of the last write it
-holds: the image driver writes the image file as its volume is written, and a clone keeps its source's modification
-time. Capture fixes the cloned image's clock as the immutable seed freshness mark before the clone's own extent-map
-write. It does not sample a later live-source clock and claim that a cache write after the snapshot was captured.
-Supervised admission remains closed through publication: a direct capture retains its exclusive build hold, and a land
-retains its stopped supervisor socket lease and shared GC hold. A seed is behind when the live volume's image, its
-volume flushed first, was modified after the seed's mark. A fork's own seed keeps its clone's clock, taken before the
-live volume mounts; the mount's own writes can leave it reading behind, and the next fork from that workspace reseeds it
-as any behind seed — no flush on the fork path samples a live clock to pre-pay that. Output restoration and later work
-on an adopted volume reach the seed through the next fork's reseed.
+<a id="smoo/cowshed!n/build-seed-freshness"></a> **Behind is one comparison of two modification times.** An image's
+modification time is the instant of the last write it holds: the image driver writes the image file as its volume is
+written, and a clone keeps its source's modification time. Capture fixes the cloned image's clock as the immutable seed
+freshness mark before the clone's own extent-map write. It does not sample a later live-source clock and claim that a
+cache write after the snapshot was captured. Supervised admission remains closed through publication: a direct capture
+retains its exclusive build hold, and a land retains its stopped supervisor socket lease and shared GC hold. A seed is
+behind when the live volume's image, its volume flushed first, was modified after the seed's mark. A fork's own seed
+keeps its clone's clock, taken before the live volume mounts; the mount's own writes can leave it reading behind, and
+the next fork from that workspace reseeds it as any behind seed — no flush on the fork path samples a live clock to
+pre-pay that. Output restoration and later work on an adopted volume reach the seed through the next fork's reseed.
 
 **A non-mbx reseed excludes the named non-transactional writers, not every open file.** It runs under the target's image
 lock, which every fork of the target holds while it clones the seed, so a reseed never deletes a seed a fork is cloning:
@@ -764,13 +793,14 @@ copy is caught up to (Catch-up); a later qualifying foreground operation can adv
   the store at or above its floor plus margin (05_gateway.md, `STORE_FLOOR_PERCENT` plus `PRESSURE_MARGIN_PERCENT`); a
   catch-up only while the store is at or above that line. Otherwise, or when the free space cannot be read, it stops as
   a land-turn read failure stops it: the copy is removed and the seed is as it was.
-- **It holds for lands.** After its first chunk and every GiB after that, the copy, and a catch-up's writes and its
-  punches of at most 8 MiB alike, ask the gateway whether a land holds or waits for any repository's turn
-  (05_gateway.md, "Land turns"); a land that starts the compaction still holds its own turn. A gate-class job outside a
-  land does not hold it: a class is a nice, not a lock (05_gateway.md, "Classes"). While a land runs, the writer holds
-  where it is, says once on its span what it waits for, and checks again every **15 s**; it says how long it waited when
-  it goes on. If the gateway's answer cannot be read, it stops, and the copy is removed. The seed is left as it was. A
-  gateway that is not running holds no land turn: the turns are its own state.
+- <a id="smoo/cowshed!n/build-seed-compaction-admission"></a>**It holds for lands.** After its first chunk and every GiB
+  after that, the copy, and a catch-up's writes and its punches of at most 8 MiB alike, ask the gateway whether a land
+  holds or waits for any repository's turn (05_gateway.md, "Land turns"); a land that starts the compaction still holds
+  its own turn. A gate-class job outside a land does not hold it: a class is a nice, not a lock (05_gateway.md,
+  "Classes"). While a land runs, the writer holds where it is, says once on its span what it waits for, and checks again
+  every **15 s**; it says how long it waited when it goes on. If the gateway's answer cannot be read, it stops, and the
+  copy is removed. The seed is left as it was. A gateway that is not running holds no land turn: the turns are its own
+  state.
 - **Publication.** Under main's image lock again, main's seed is refreshed once more exactly as a fork of main refreshes
   it, so a write main's live volume took during the copy reaches the seed now rather than at the next fork. The copy is
   published only if the seed it holds is still main's latest. It is registered as a new seed of main at that seed's tree
@@ -796,24 +826,24 @@ copy is caught up to (Catch-up); a later qualifying foreground operation can adv
   SEEK_DATA/SEEK_HOLE probes advance only past that region's end, never once per extent. A pure counting test covers
   leading, interior and trailing holes and many extents per region; probe count follows regions, not extents.
 - **Main's live volume moves onto the compacted seed.** After a publication, with main's image lock let go, main's live
-  build volume is replaced by a clone of its own compacted seed under main's image lock and lifecycle lease. This
-  internal move has no public target-only replacement path. It moves only when the live volume holds no write the seed
-  lacks: under its exclusive build claim, with main's Nx daemon stopped, its volume is flushed and its image's
-  modification time compared with the seed's mark (Targets and seeds, "Behind is one comparison of two modification
-  times"), before the replacement is cloned and again once it is cloned, immediately before main's volume is sealed,
-  since a host process the claim does not fence can write while the clone is made. The comparison cannot follow the
-  seal: the unmount writes the image itself (measured 2026-10-26: a volume nothing wrote read 5,188 ms behind its mark
-  once sealed), so it would refuse every move. Between the last comparison and the unmount only a host process outside
-  any cowshed job can write, since the exclusive build hold taken before the first comparison and held through the seal
-  refuses every job admission and the daemon keeper's restart, and that is acceptable because it is the writer no
-  capture fences either (Targets and seeds: the guarantee "is not a kernel-wide filesystem-writer barrier"); one still
-  holding a file open refuses the unforced seal. A later write refuses the move and releases the replacement. A job's
-  hold, an Nx holder, a file open on the volume (a Cargo build included), a detached main, a later write, a seed
-  replaced in between, or a failure of the move leaves main's volume as it is, and the report says why; the compaction
-  has still succeeded, and nothing is killed. Main then writes on in contiguous space, so the seeds later captured from
-  it stay compact; without the move, the next fork's reseed would replace the compacted seed with a capture of main's
-  fragmented volume as soon as main is written. Forks made after the compacted seed is published start compact either
-  way, and their lands carry the compact lineage into main.
+  build volume is replaced by a clone of its own compacted seed under main's image lock and lifecycle lease. This move
+  is internal: `cowshed reseed` replaces a workspace's live volume from its target's seed and refuses main, which has no
+  target (Reseed). It moves only when the live volume holds no write the seed lacks: under its exclusive build claim,
+  with main's Nx daemon stopped, its volume is flushed and its image's modification time compared with the seed's mark
+  (Targets and seeds, "Behind is one comparison of two modification times"), before the replacement is cloned and again
+  once it is cloned, immediately before main's volume is sealed, since a host process the claim does not fence can write
+  while the clone is made. The comparison cannot follow the seal: the unmount writes the image itself (measured
+  2026-10-26: a volume nothing wrote read 5,188 ms behind its mark once sealed), so it would refuse every move. Between
+  the last comparison and the unmount only a host process outside any cowshed job can write, since the exclusive build
+  hold taken before the first comparison and held through the seal refuses every job admission and the daemon keeper's
+  restart, and that is acceptable because it is the writer no capture fences either (Targets and seeds: the guarantee
+  "is not a kernel-wide filesystem-writer barrier"); one still holding a file open refuses the unforced seal. A later
+  write refuses the move and releases the replacement. A job's hold, an Nx holder, a file open on the volume (a Cargo
+  build included), a detached main, a later write, a seed replaced in between, or a failure of the move leaves main's
+  volume as it is, and the report says why; the compaction has still succeeded, and nothing is killed. Main then writes
+  on in contiguous space, so the seeds later captured from it stay compact; without the move, the next fork's reseed
+  would replace the compacted seed with a capture of main's fragmented volume as soon as main is written. Forks made
+  after the compacted seed is published start compact either way, and their lands carry the compact lineage into main.
 - **Leftovers.** `build/.compacting` holds the compaction lock (`lock`) and its working images, the staged clones
   `<seed>.dmg` and the copy `copy.dmg`. No enumeration of images, records or `build/.deleting` reads it, and the
   project's unbinding discards it with the rest of `build/` (02_workspaces.md, "Checkout layouts"). Every `.dmg` in it,
@@ -845,15 +875,17 @@ copy is caught up to (Catch-up); a later qualifying foreground operation can adv
 
 ### Source and build state arrive together
 
-A workspace keeps its own build volume through rebase and gate. In a project without mbx a newer warm baseline arrives
-through a fresh fork; there is no warm build-volume picker. In an mbx project a fork carries only capability-retained
-state, while the live volume of an existing checkout stays warm: seed replacement neither replaces that volume nor
-deletes anything in it. Retired or landed workspaces release their volumes through retirement and garbage collection,
-never a live-cache reset.
+A workspace keeps its own build volume through rebase and gate. A newer baseline arrives through a fresh fork, or
+through `cowshed reseed`, which replaces only the build volume with what a fork of its target would be given now
+(Reseed); there is no picker among other build volumes. In an mbx project a fork carries only capability-retained state,
+while the live volume of an existing checkout stays warm: seed replacement neither replaces that volume nor deletes
+anything in it. Retired or landed workspaces release their volumes through retirement and garbage collection, never a
+live-cache reset.
 
-A land still harmonizes source mtimes with the landing checkout's (Land step 5.3), the only place cowshed changes a
-source file's metadata. Non-mbx compaction's internal move onto the workspace's own seed proves that no write would be
-lost (Seed compaction).
+A land harmonizes the target's source mtimes with the landing checkout's (Land step 5.3), and a reseed without mbx
+harmonizes the workspace's with its target's (Reseed): these are the only places cowshed changes a source file's
+metadata. Non-mbx compaction's internal move onto the workspace's own seed proves that no write would be lost (Seed
+compaction).
 
 Kept declared build state (`[build] keep`) may hold authority: sealed developer-link snapshots and ignored
 patch-development repositories ("Declared build state"). Main keeps its live sealed pins, and the declared-state
@@ -899,25 +931,35 @@ workspace. All sources use one mint path, carrying edits and untracked files war
    forkable, publish and attach it, and point the workspace's `.cowshed/build` at it. Clones preserve every file's bytes
    and mtime; Cargo freshness depends on that (rule "Clones preserve mtimes"). An mbx fork captures **the target's live
    build volume** the same way instead, live from its mount, under the shared hold the target's jobs take, so they
-   neither refuse nor stop. It takes that clone under the Nx guards of a reseed's step 2 ("A non-mbx reseed excludes the
-   named non-transactional writers"): when nothing but the target's daemon holds a task database, the daemon is stopped,
-   every task database's open lock is held and a last look finds no holder, so no Nx process writes the target's Nx
-   cache or task databases until the clone is fixed. A holder, or a process opening a database, is said on stderr, and
-   the fork starts without them.
+   neither refuse nor stop. In a project with Nx it takes that clone holding SQLite's write lock on each of the target's
+   task databases across the volume's sync and clone (`BEGIN IMMEDIATE`, waiting up to 5 s as SQLite's busy timeout
+   allows): no row commits meanwhile and every Nx writer retries, and since Nx commits a cache row only after writing
+   its outputs and deletes a row before its outputs, the clone holds every committed row with complete outputs. Readers
+   keep reading and no Nx process is stopped: the target's daemon and clients run on. A lock still busy at 5 s refuses
+   the fork, naming the database and the processes that hold it open. The lock takes part in SQLite's locking as a
+   writer, as Nx does, so its shared-memory writes are expected; only the read-only advisor never opens a live database
+   ("Read-only cache-reuse advisor"). A project without Nx has no task database and takes no SQLite step.
 4. Delete `nx/workspace-data/d` in the new build volume: a daemon record names another checkout's process and socket
-   (rule "One Nx state per checkout"). Delete the checkout's inherited `target` link when it names an mbx managed
-   target: it names the source checkout's managed target, and the fork's first build places its own. Move the checkout's
-   inherited `.cowshed/kept` into `.cowshed/discard`, deleted in the background: those are the source's kept
-   directories, which the source still holds ("What a refresh does at each path"), and the fork's `rm` and land would
-   refuse for them. An mbx fork's mount also empties every path that is not retained and drops clone-invalid files: the
-   clone was taken while the target's jobs may have been writing, and only retained state is crash-consistent. Nx state
-   captured under the Nx guards is crash-consistent too and stays: the fork replays every task the target cached, at the
-   hash the target computed, without a rerun or a read of the project's Nx cache. It empties each path with one rename
-   into the volume's own `.cowshed/discard`, deleted in the background ("What a refresh does at each path"), and the
-   workspace supervisor the fork starts resumes that delete, since the fork's own process exits first. Deleting them in
-   the fork held every fork of a large project's main for the delete of its Nx and compile caches, about 99,000 entries:
-   15 to 46 s of each fork's wall time (measured 2026-11-02). Nothing is copied or hashed, and an mbx fork mints no seed
-   of its own.
+   (rule "One Nx state per checkout"). Delete `nx/workspace-data/nx_files*.nxt`: Nx's native file-hash archive keys each
+   file by whole-second mtime without size or nanoseconds, so one checkout's archive never travels to another. Delete
+   each running-task row (`running_tasks`, `running_task_readiness`) of its task databases: it names a process of the
+   source checkout, which stock Nx would share as the fork's own continuous task. Delete each inherited link at a Cargo
+   target mbx manages when it names an mbx managed target, unlinking the link and never what it names: the targets are
+   those the source's build-state discovery recorded beside its fingerprint (`mbxTargets`, nested Cargo workspaces
+   included), refreshed once through the source's own discovery first when that record is missing or at another
+   fingerprint; a source still without one refuses the fork. A real directory, a link naming anything else and a link
+   reached through a symlinked directory stay. Each names the source checkout's managed target, and the fork's first
+   build places its own. Move the checkout's inherited `.cowshed/kept` into `.cowshed/discard`, deleted in the
+   background: those are the source's kept directories, which the source still holds ("What a refresh does at each
+   path"), and the fork's `rm` and land would refuse for them. An mbx fork's mount also empties every path that is not
+   retained and drops clone-invalid files: the clone was taken while the target's jobs may have been writing, and only
+   retained state is crash-consistent. Nx state captured under its task databases' write locks is consistent too and
+   stays: the fork replays every task the target cached, at the hash the target computed, without a rerun or a read of
+   the project's Nx cache. It empties each path with one rename into the volume's own `.cowshed/discard`, deleted in the
+   background ("What a refresh does at each path"), and the workspace supervisor the fork starts resumes that delete,
+   since the fork's own process exits first. Deleting them in the fork held every fork of a large project's main for the
+   delete of its Nx and compile caches, about 99,000 entries: 15 to 46 s of each fork's wall time (measured 2026-11-02).
+   Nothing is copied or hashed, and an mbx fork mints no seed of its own.
 
 The lock covers what reads the target: the clone of its image, its seed refresh and the capture of its seed, all one
 hold, so the clone's checkout and its build volume come from one state of the target that no land or reseed changes
@@ -937,15 +979,92 @@ that never stages, or whose mount fails after publication, releases the volumes 
 Without mbx, the fork is warm for everything its full seed held when last frozen: at the latest land, after an external
 land, or at the latest admitted reseed. If its tree has moved past the seed's, it builds the difference incrementally,
 as an edit would. An mbx fork inherits the retained paths, as its target's live volume held them at the capture, and the
-target's Nx cache and task databases when the capture held the Nx guards: other rebuildable package state starts empty,
-and Cargo restores compiled actions from the host's mbx store. Existing source jobs neither refuse nor stop the capture.
+target's Nx cache and task databases: other rebuildable package state starts empty, and Cargo restores compiled actions
+from the host's mbx store. Existing source jobs neither refuse nor stop the capture.
 
-- **Enforced by**: `directory_mbx_fork_clones_the_live_volume_and_mints_no_seed` and its real-APFS twin: two forks of an
-  mbx target with no land between them mint no seed and no volume but their own, and hold the retained state without the
-  rebuildable state or clone-invalid files while the target's job keeps writing.
-- **Nx inheritance enforced by**: `directory_mbx_fork_inherits_quiet_nx_state` and its real-APFS twin: a fork of an mbx
-  target whose task database nothing holds holds the target's cached outputs and task database, and a fork taken while a
-  process holds that database holds neither while the target keeps both.
+- **Enforced by**: `directory_mbx_fork_clones_the_live_volume_and_mints_no_seed`: two forks of an mbx target with no
+  land between them mint no seed and no volume but their own, and hold the retained state without rebuildable state or
+  clone-invalid files while the source job keeps writing.
+  `real_apfs_mbx_fork_clones_warm_state_while_the_live_volume_is_held` proves a mounted image can be cloned while a
+  source job holds it: the kernel snapshot carries the retained bytes and quiet Nx task data, and the original writer
+  stays live without changing the fork.
+- **Nx inheritance enforced by**: `directory_mbx_fork_inherits_nx_state_held_or_quiet`: a fork of an mbx target inherits
+  the cached outputs, the row that indexes them and the task history whether or not a process holds that database, and
+  names none of the target's running tasks, while the target keeps all of them.
+  `held_writes_keep_every_other_writer_out_until_dropped`: no other writer commits while the capture holds the write
+  locks. `a_write_lock_held_past_the_bound_names_the_database_and_its_holders`: a lock still held at the bound refuses,
+  naming the database and its holders. `a_volume_without_nx_state_opens_no_database`: a project without Nx takes no
+  SQLite step. `a_forks_task_database_names_no_running_task`: step 4's running-task rows go, the task history stays.
+
+## Reseed: `cowshed reseed <ws>`
+
+<a id="smoo/cowshed!n/workspace-reseed"></a>A reseed replaces a workspace's live build volume with what a fork of its
+target would be given now, and leaves its source image, branch, HEAD, index, uncommitted and untracked files and grants
+as they are. It is not the fork's reseed (Fork step 2), which refreezes a target's seed from the target's live volume:
+this one leaves every seed of the target as it is. The **seed target** is the recorded fork parent (`forkedFrom`), main
+for a workspace created from main. If the recorded non-main parent's canonical image is absent, main supplies the build
+state without changing the recorded parent or the landing target. A parent that still exists but is detached, busy,
+unpublished or unreadable does not select main. Main itself is refused by name: only seed compaction moves its live
+volume, onto its own compacted seed (Seed compaction), and `cowshed defrag main` rewrites it in place.
+
+It takes the Fork's own steps and seed compaction's swap, no path of its own:
+
+1. The workspace's land lease (02_workspaces.md, "A land and an rm of one workspace exclude each other"), then its image
+   lock and intent lease without waiting, then its live volume's exclusive claim (`<id>.dmg.hold`); the Nx-close
+   protocol stops only the workspace's own daemon, which starts again on its next request, as `cache clear` stops it
+   ("Clearing a checkout's Nx state"); every existing Cargo profile lock is tried without waiting. A land, removal or
+   other lifecycle operation, an admitted job or land holding the volume, another task-database holder or opener, or a
+   Cargo build refuses, naming the holder and changing nothing. Nothing is stopped but the workspace's own daemon.
+2. Under the target's image lock, waited for and said on stderr (no land or seed refresh of the target retires the seed
+   meanwhile), Fork step 3's capture: the target's latest seed, cloned as it stands, with no step 2: a refresh would
+   stop the target's daemon and capture its live volume under the lock every fork of the target waits on. An mbx
+   target's live volume is captured under its jobs' shared hold and SQLite's write lock on its task databases (Fork step
+   3), which leave the target's daemon running: the workspace keeps the target's Nx cache and task databases. The new
+   volume is recorded at the seed's tree and placed at the workspace's `HEAD^{tree}`.
+3. Fork steps 3 and 4 once that lock is let go: proven, published, a non-mbx workspace's own seed cloned from it before
+   anything mounts it, mounted without the seed's daemon record and an mbx capture's unguarded rebuildable state.
+4. Without mbx, the source mtime pass (below), before the link names the new volume.
+5. Seed compaction's swap: the old volume sealed without force under its claim (a file open on it refuses, the old link
+   kept), the checkout's link moved onto the new volume, the old volume recorded superseded under the workspace and
+   released through the ordinary release (Garbage collection). A refusal or failure before the link remounts the old
+   volume and releases the new one.
+6. Without mbx, every older seed of the workspace is claimed and retired, as a fork's seed refresh retires the seeds it
+   replaced: its own seed is now the new volume's clone. A workspace that is itself a target, a lane base with live
+   units, strands nothing: each unit's volume is a clone of its own, independent of any seed, and no fork of the
+   workspace reads its seed meanwhile, since every fork of it holds the workspace's image lock while it clones its seed.
+   Its next fork refreshes that seed from its new live volume (Fork step 2).
+
+**Why a target's build state is safe under a source tree that is not the target's.** In an mbx project nothing that is
+judged by modification time travels: Cargo output is never in a build volume, and the Nx cache and task databases a
+guarded capture keeps are keyed by content hash. Without mbx the seed holds Cargo units built from the target's bytes,
+and Cargo judges a path package's unit fresh while every input is older than it, by modification time alone. The
+workspace's checkout is not the target's: a file the workspace changed before the target built a unit, or one the target
+rewrote after the workspace forked (the workspace keeping its older bytes and older time), holds other bytes and is
+older than the unit, so the unit would be reused. So the land's pass (Land step 5.3) runs from the target's checkout
+onto the workspace's, over the workspace's tracked files and declared Nx outputs, every one compared by bytes: equal
+bytes take the target's newer modification time, other bytes the time of the pass. A file whose time equals the target's
+is taken to hold the target's bytes without a read, as at a land: a clone keeps both times, and a write moves the
+writer's. Every unit built from other bytes is then older than its input and rebuilds; every unit built from equal bytes
+is judged as the target judges it. Comparing against the target's checkout as it is now, not at its seed's capture, is
+safe: every later write to it only moves its times forward past the seed's units. The paths are enumerated before step
+1, since enumerating declared outputs runs a job.
+
+The answer names the selected target, the old and new BuildVolumeIds and the old image's allocated bytes (shared with
+its clones, so not all freed). If main supplied the build state because the recorded parent was absent, stderr explains
+why; `--json` answers `ReseedResult` with `target: "main"` and `missingForkParent` naming the absent parent. Each step
+is a `workspace-reseed` timing span (`capture`, `ready`, `source-mtimes`, `seal`, `release`).
+
+- **Enforced by**: `directory_a_reseed_replaces_only_the_build_volume_with_a_clone_of_the_targets_seed`: the checkout
+  links a new volume holding the seed's marker and not the old volume's, recorded at the seed's tree, with HEAD, branch,
+  status and the bytes of an edited and an untracked file unchanged, the old volume and seed released and one new seed;
+  `directory_a_reseed_refuses_a_held_volume_and_main_by_name_and_changes_nothing`: a job's hold and a held image lock
+  refuse by name with every volume as it was, main refuses with `cowshed defrag main`, and the same reseed then
+  succeeds; `directory_a_reseed_leaves_no_unit_newer_than_a_workspace_input_of_other_bytes`: a workspace edit made
+  before the target's build and a target rewrite the workspace lacks, both older than the seed's unit, are newer than it
+  after the reseed, and an input of equal bytes takes the target's time.
+- **Target selection enforced by**: `only_verified_non_main_parent_absence_selects_main_for_reseed`: a mounted parent
+  supplies its own identity, detached and unpublished parents refuse, only verified absence of a non-main parent selects
+  main, and lookup failures propagate intact. The build-swap and mtime cases above cover the rest of reseed.
 
 ## Land: `cowshed land`
 
@@ -981,7 +1100,7 @@ unit's export.
    watched first (04_sandbox.md). After retirement it attempts `SIGTERM` through that identity, waits up to the shared
    10 s grace, and then ends the plugin workers the daemon forked; a signal the identity no longer accepts is reported
    only when the process still runs, since a daemon already gone is stopped. It runs no Nx command: the daemon's own
-   `SIGTERM` handler closes its socket and deletes its record (Nx 24.0.3 `daemon/server/shutdown-utils.js`), and the
+   `SIGTERM` handler closes its socket and deletes its record (Nx 24.0.6 `daemon/server/shutdown-utils.js`), and the
    next daemon unlinks a stale socket path before it binds, so `nx daemon --stop` would add only the shed's shell it
    enters through. That shell held a land 259 s on 2026-11-10: the one-shot stop's `direnv exec` sat in a cold
    `devenv direnv-export` waiting on the Nix daemon, for a daemon already gone. A daemon the ledger does not prove the
@@ -1018,20 +1137,28 @@ unit's export.
       included, refuses the land before the fast-forward, with the target unmoved. The enumeration runs as a read-write
       job of the landing workspace, in the shell its other jobs activated (`11_shell.md`, "Shell activation and process
       reuse"). Read-only jobs can reuse that same verified activation with their private environment paths rebound, but
-      never evaluate on a miss: they require one read-write entry first. A generated build input that no task declares
-      as an output and the index does not track is outside this contract: nothing enumerates it and nothing reconciles
-      it. Both checkouts are read through held directories and no-follow opens, so a planted link redirects neither a
-      read nor a timestamp write outside either checkout; a path that is not plainly relative is refused, and one that
-      is not a regular file in both checkouts — absent, a link, a directory or beneath a link in either — is skipped.
-      Files whose mtimes are already equal are skipped without reading a byte. Where they differ, a tracked file, whose
-      bytes the fast-forward made equal, takes the newer of the two mtimes. A declared output — generated and ignored,
-      so its bytes can differ, and reconciled as an output even when the index also tracks it — has its bytes compared:
-      equal bytes take the newer mtime in the same way; different bytes give the target file the time of this pass, one
-      time taken when the pass starts, unless it is already newer, so those bytes are newer than every unit the landing
-      volume built from the landing checkout's bytes. No byte of either checkout changes, only a target file's mtime,
-      and no mtime ever moves back. The pass is reported on stderr with the tracked and output path counts, the regular
-      files examined, the files advanced to the landing checkout's newer mtime, the outputs whose bytes were compared,
-      the outputs republished at the pass's time, and the time the pass took;
+      never evaluate on a miss: they require one read-write entry first.
+      <a id="smoo/cowshed!n/land-helper-runtime"></a>Its runtime is the one the workspace's other jobs reach, chosen as
+      the Nx daemon's `node` is (`04_sandbox.md`, the Nx daemon keeper): in a shed whose shell is activated, `node`, the
+      one that shell declares; in one without, the first executable `node` on the job's bootstrap PATH, else its `bun`,
+      by absolute path, and neither is refused naming both and the PATH. A shell-less Bun workspace on a host whose
+      conventional installation directories hold no Node has only Bun, which builds its Nx graph for its other jobs too,
+      so a helper that named `node` alone could never land it. Step 7's restoration and the publish (`05_gateway.md`,
+      "Publication") run the same way, and each helper answers the same bytes on stdout under either runtime. A
+      generated build input that no task declares as an output and the index does not track is outside this contract:
+      nothing enumerates it and nothing reconciles it. Both checkouts are read through held directories and no-follow
+      opens, so a planted link redirects neither a read nor a timestamp write outside either checkout; a path that is
+      not plainly relative is refused, and one that is not a regular file in both checkouts — absent, a link, a
+      directory or beneath a link in either — is skipped. Files whose mtimes are already equal are skipped without
+      reading a byte. Where they differ, a tracked file clean in the target, whose bytes the fast-forward made equal,
+      takes the newer of the two mtimes. A declared output — generated and ignored, so its bytes can differ, and
+      reconciled as an output even when the index also tracks it — or a tracked file still dirty in the target checkout
+      has its bytes compared: equal bytes take the newer mtime in the same way; different bytes give the target file the
+      time of this pass, one time taken when the pass starts, unless it is already newer, so those bytes are newer than
+      every unit the landing volume built from the landing checkout's bytes. No byte of either checkout changes, only a
+      target file's mtime, and no mtime ever moves back. The pass is reported on stderr with the tracked and output path
+      counts, the regular files examined, the files advanced to the landing checkout's newer mtime, the outputs whose
+      bytes were compared, the outputs republished at the pass's time, and the time the pass took;
    4. admit the landing volume's Nx state and, in a project without the mbx capability, existing Cargo profile locks
       immediately before capture. A live task-database holder is `landingHeld`, a process opening that database is
       `landingOpening`, a daemon that outlives its stop is `landingDaemonStayed`, and a held Cargo profile is
@@ -1077,12 +1204,12 @@ unit's export.
 6. **Adopt the build volume.** Under the Nx open locks and the target's image lock:
    1. take, without waiting, stock Nx's open lock of each of the target's task databases (the database's path with the
       `lock` extension; every Nx process locks it exclusively before it opens the database and lets go once it has,
-      pinned Nx 24.0.3 `native/db/mod.rs`). A lock some process holds means an Nx process is opening the database: skip,
+      pinned Nx 24.0.6 `native/db/mod.rs`). A lock some process holds means an Nx process is opening the database: skip,
       and name it. Held, the locks keep every Nx process from opening a database until the rename is done; one that
       starts meanwhile waits, then opens the database by its path, so through the moved link;
    2. query the target's task database once more: a holder that opened it since 5.2 means skip;
-   3. delete `nx/workspace-data/d` in the landing build volume, then copy into it the target's record of a live daemon
-      that runs outside every sandbox (the host daemon a client started since 5.2);
+   3. delete `nx/workspace-data/d` and `nx/workspace-data/nx_files*.nxt` in the landing build volume, then copy into it
+      the target's record of a live daemon that runs outside every sandbox (the host daemon a client started since 5.2);
    4. `rename(2)` a new `.cowshed/build` symlink over the target's, naming the landing workspace's build volume, and let
       go of the locks;
    5. hand ownership in the sidecars: the target owns the adopted volume, and its background label becomes
@@ -1121,8 +1248,8 @@ unit's export.
    different graph refuses restoration and is reported, never expanded. Hash and restore dependencies before their
    consumers, using only successful entries in the adopted local Nx cache. The graph is stock Nx's internal one, shaped
    by the installed Nx version: the helper declares each version it was read against (23.2.1 lists a task's dependencies
-   by task id, 24.0.3 as edges naming the task in `id`) and refuses any other by name before it loads Nx, a helper
-   failure the land reports.
+   by task id, 24.0.3 and 24.0.6 as edges naming the task in `id`) and refuses any other by name before it loads Nx, a
+   helper failure the land reports.
 
    Each recomputed hash must equal the source check's captured hash; a different input identity is a miss, never a
    different cached result silently substituted for the validated one. Declared outputs live on the source volume, so
@@ -1162,7 +1289,7 @@ publishes its checks' attributed runs to it, and every shed reads it (05_gateway
 Git alone (02_workspaces.md, "`cowshed rebase`"): it computes no task hash, stops no Nx daemon and copies no cache
 entry, and the workspace's next gate reads what its target ran from the same cache.
 
-**Why the local Nx cache is not shared between checkouts.** Pinned Nx 24.0.3 finds a cached task only through a row in
+**Why the local Nx cache is not shared between checkouts.** Pinned Nx 24.0.6 finds a cached task only through a row in
 the checkout's own task database (`NxCache::get` is `UPDATE cache_outputs … WHERE hash = ?1 RETURNING`), so an entry
 another checkout wrote into a shared directory, with no row here, is a miss. Its `put` removes the task's directory
 before writing it again, so two checkouts writing one hash, or one writing while another restores it, destroy each
@@ -1535,7 +1662,7 @@ second build cache: no task executes and scratch is removed after success or fai
 - **Enforced by**: a capability test asserting every job environment of an Nx project names the checkout's own
   `.nx/cache` and `.nx/workspace-data` and nothing else, and a check that a host shell's Nx, with no `NX_*` variable
   set, resolves its cache to `<checkout>/.nx/cache` and its task database to `<checkout>/.nx/workspace-data`: the pinned
-  Nx 24.0.3 otherwise moves both to a per-user `~/.nx/<id>` unless `nx.json` names `cacheDirectory`. Smoo's workspace
+  Nx 24.0.6 otherwise moves both to a per-user `~/.nx/<id>` unless `nx.json` names `cacheDirectory`. Smoo's workspace
   policy writes `"cacheDirectory": ".nx/cache"` into every managed `nx.json` (`smoo monorepo update`), and
   `smoo monorepo check` and `smoo monorepo validate` fail on an `nx.json` without it; and a shell-entry test in which a
   stale plugin rebuild removes Nx's daemon record and persisted project graph through the link and keeps every other
@@ -1558,7 +1685,7 @@ map, and the probe's bookkeeping must not reach either candidate image.
   them on every run.
 - **Enforced by**: the same capability test; a lint over cowshed and managed shell files refuses the string.
 - The daemon's record lives in `.nx/workspace-data/d`, the directory that also holds the task database (pinned Nx
-  24.0.3, `daemon/tmp-dir.js`), so the record would travel with a build volume. Fork and land delete it from the volume
+  24.0.6, `daemon/tmp-dir.js`), so the record would travel with a build volume. Fork and land delete it from the volume
   (above); a daemon is per checkout. A land then gives the adopted volume the target's own record of a live host daemon
   (Land 6.3), so the swap does not end it: the daemon exits as soon as it finds no record that names it, and a client
   writing to it then fails with `write EPIPE`. A sandboxed daemon's grant names the previous volume alone, so its record
@@ -1590,6 +1717,11 @@ map, and the probe's bookkeeping must not reach either candidate image.
   between the kernel and the watcher that can stop serving it, so there the daemon only settles its watch, and an
   overflow is Nx 24's own rescan. (`patches/README.md`, "A stopped watcher stream is never served from".)
   - **Enforced by**: `packages/nx-plugin/src/nx-daemon-watch-stream-host.test.ts` (`nx-plugin:test-host`).
+- An isolated plugin's full file-index read uses the index of its graph host. A daemon keeps one watched index; a CLI
+  building the graph itself already publishes its index for workers. A kept worker reads that publication again only
+  when its indexed files change. An old snapshot cannot answer for a missing current index, even when a newly tracked
+  file was not in the previous one. Worker reads neither start another watcher nor widen a task's declared inputs.
+  - **Enforced by**: `packages/nx-plugin/src/nx-daemon-validity.test.ts`.
 - **Accepted property**: an Nx client sends its whole environment to the daemon in every message
   (`daemon/client/client.js` `getDaemonEnv`), and the daemon applies it to its own `process.env`
   (`daemon/server/handle-client-env.js`). In a workspace whose daemon runs inside the sandbox, a host client's
@@ -1598,7 +1730,7 @@ map, and the probe's bookkeeping must not reach either candidate image.
   The acceptance ends where a checkout holds real secrets in its environment.
 - **Runtime inputs read only the checkout.** The same adoption runs a host client's runtime hash inputs inside the
   sandbox with the host's `HOME` and without the job's git isolation. An input that reads the operator's home (git's
-  global configuration, for one) then fails there, and Nx 24.0.3 would hash the failure's text as the key. 04_sandbox.md
+  global configuration, for one) then fails there, and Nx 24.0.6 would hash the failure's text as the key. 04_sandbox.md
   states the contract that keeps one tree's key identical from every client: inputs are hermetic, and every input runs
   through `@smoothbricks/nx-plugin`'s `runtime-input.sh`, which makes a failed input an Nx error.
   - **Enforced by**: `packages/nx-plugin/src/runtime-input.test.ts`, which plants a failing input through real Nx, with
@@ -1606,7 +1738,7 @@ map, and the probe's bookkeeping must not reach either candidate image.
     - **Runtime inputs run only declared programs.** Nx hashes on a developer's Mac, on a NixOS runner and in the
       sandbox; only devenv's Nix profile and the checkout's own programs are the same in all three, with `/bin/sh` and
       `/usr/bin/env`, which NixOS keeps. A host-shipped program such as macOS's `shasum` (Perl, not coreutils) hashes on
-      a Mac and exits 127 on NixOS, which Nx 24.0.3's native hasher reports only as
+      a Mac and exits 127 on NixOS, which Nx 24.0.6's native hasher reports only as
       `invalid utf-8 sequence of 1 bytes from index 0`; the carried Nx patch adds the tasks it was hashing and their
       runtime inputs. `smoo github-ci` prints the reports runtime-input.sh retained after a failed Nx run, which name
       the failed command and its cause.
@@ -1797,7 +1929,7 @@ An Nx task hash must not change between checkouts of the same tree.
   must not re-inject a CI global. Custom non-CI globals and named inputs used explicitly by workflow targets are
   preserved.
 - A runtime input (a command whose output Nx hashes) prints only its value or a fixed sentinel. Nx hashes the command's
-  stdout and stderr and ignores its exit code (pinned Nx 24.0.3, `hash_runtime`), so an error message that names an
+  stdout and stderr and ignores its exit code (pinned Nx 24.0.6, `hash_runtime`), so an error message that names an
   absolute path becomes a checkout-specific key that silently splits the cache. The input's consumer fails instead.
 - Nx hashes the whole target configuration of the owning project into every task of that project (`hash_planner.rs`
   `gather_self_inputs` adds the project configuration; `hash_project_config.rs` hashes every target's executor, options,

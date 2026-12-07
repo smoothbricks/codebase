@@ -20,7 +20,6 @@ import { S } from '../../schema/builder.js';
 import { ENTRY_TYPE_SPAN_START } from '../../schema/systemSchema.js';
 import { createSpanBuffer } from '../../spanBuffer.js';
 import { callBufferWriter, requireColumn } from '../arrow-test-helpers.js';
-
 import { createTestSchema, createTestTraceRoot } from '../test-helpers.js';
 
 /**

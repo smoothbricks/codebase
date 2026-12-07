@@ -26,8 +26,8 @@
 
 import {
   EpochMillis,
-  EpochNanos,
   epochMillisToNanos,
+  EpochNanos,
   epochNanosToMicros,
   epochNanosToMillis,
 } from '@smoothbricks/time';

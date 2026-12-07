@@ -53,14 +53,14 @@ import type { OpContext } from './types.js';
  * DepsConfig - structural placeholder for a record of dependency groups.
  * The authoritative type is `DepsConfig` in opGroupTypes; see the WHY above.
  */
-// biome-ignore lint/suspicious/noExplicitAny: load-bearing placeholder — real type makes SpanContext recursive (see WHY above)
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- load-bearing placeholder — real type makes SpanContext recursive (see WHY above)
 export type DepsConfig = Record<string, any>;
 
 /**
  * ResolvedDeps - structural placeholder for resolved dependency OpGroups.
  * The authoritative type is `ResolvedDeps` in opGroupTypes; see the WHY above.
  */
-// biome-ignore lint/suspicious/noExplicitAny: load-bearing placeholder — real type makes SpanContext recursive (see WHY above)
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- load-bearing placeholder — real type makes SpanContext recursive (see WHY above)
 export type ResolvedDeps<_D extends DepsConfig> = Record<string, any>;
 
 // =============================================================================

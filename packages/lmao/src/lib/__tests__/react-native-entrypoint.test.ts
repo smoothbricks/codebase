@@ -51,23 +51,24 @@ describe('react-native entry point', () => {
   });
 
   it('evaluates no WASM module on the TraceRoot lane it selects', async () => {
-    const lane = await runtimeModuleGraph('lib/traceRoot.es.ts');
+    const lane = await runtimeModuleGraph('src/lib/traceRoot.es.ts');
 
-    expect([...lane.modules].filter((module) => module.startsWith('lib/wasm/'))).toEqual([]);
+    expect([...lane.modules].filter((module) => module.startsWith('src/lib/wasm/'))).toEqual([]);
   });
 
   it('names no node: or bun: builtin in the bundle Metro resolves', async () => {
-    const graph = await runtimeModuleGraph('react-native.ts');
+    const graph = await runtimeModuleGraph('src/react-native.ts');
 
     expect([...graph.bare.keys()].filter((specifier) => /^(?:node|bun):/.test(specifier)).sort()).toEqual([]);
   });
 
   it('evaluates exactly the ES entry point graph', async () => {
-    const reactNative = await runtimeModuleGraph('react-native.ts');
-    const es = await runtimeModuleGraph('es.ts');
+    const reactNative = await runtimeModuleGraph('src/react-native.ts');
+    const es = await runtimeModuleGraph('src/es.ts');
 
-    expect([...reactNative.modules].filter((module) => module !== 'react-native.ts').sort()).toEqual(
-      [...es.modules].filter((module) => module !== 'es.ts').sort(),
+    expect(reactNative.modules.has('crates/lmao-core/schema/systemSchema.ts')).toBe(true);
+    expect([...reactNative.modules].filter((module) => module !== 'src/react-native.ts').sort()).toEqual(
+      [...es.modules].filter((module) => module !== 'src/es.ts').sort(),
     );
   });
 });

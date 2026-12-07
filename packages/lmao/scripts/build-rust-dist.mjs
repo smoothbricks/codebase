@@ -65,11 +65,6 @@ cpSync(sourceCrates, join(outputRoot, 'crates'), {
   recursive: true,
   filter: (source) => basename(source) !== 'target' && recordFile(source),
 });
-mkdirSync(join(outputRoot, 'src', 'lib', 'schema'), { recursive: true });
-for (const file of [join('lib', 'capacityTuning.ts'), join('lib', 'schema', 'systemSchema.ts')]) {
-  recordFile(join(packageRoot, 'src', file));
-  cpSync(join(packageRoot, 'src', file), join(outputRoot, 'src', file));
-}
 cpSync(join(packageRoot, '.cargo'), join(outputRoot, '.cargo'), { recursive: true, filter: recordFile });
 cpSync(join(workspaceRoot, 'Cargo.lock'), join(outputRoot, 'Cargo.lock'));
 writeFileSync(join(outputRoot, 'Cargo.toml'), Bun.TOML.stringify(manifest));

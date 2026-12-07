@@ -65,6 +65,7 @@ export {
   type SpawnLandTurnOptions,
   type SpawnLockOptions,
   type SpawnSubtreeRootOptions,
+  type SpawnWithdrawInstallOptions,
   type SubtreeAdmissionOutcome,
   type SubtreeRootRun,
   spawnAwaitTurns,
@@ -73,6 +74,8 @@ export {
   spawnLandTurn,
   spawnLock,
   spawnSubtreeRoot,
+  spawnWithdrawInstall,
+  type WithdrawInstallRun,
 } from './launchers.js';
 export type * from './types.js';
 export { CowshedError } from './types.js';
@@ -100,6 +103,7 @@ function normalizeNativeError(error: unknown): unknown {
     cpuAdmission: error.cpuAdmission,
     priority: error.priority,
     stdin: error.stdin,
+    unsupported: error.unsupported,
   });
 }
 
@@ -145,6 +149,10 @@ class ProjectImpl implements Project {
 
   get gitRoot(): string {
     return this.#native.gitRoot;
+  }
+
+  get substrate(): Api.StoreSubstrate | undefined {
+    return this.#native.substrate ?? undefined;
   }
 
   async main(): Promise<WorkspaceRef> {
@@ -406,6 +414,10 @@ class CoordinatorImpl implements Coordinator {
 
   async defragment(workspace: string): Promise<Api.DefragmentResult> {
     return callNativeAsync(() => N.coordinatorDefragment(this.#native, { workspace }));
+  }
+
+  async reseed(workspace: string): Promise<Api.ReseedResult> {
+    return callNativeAsync(() => N.coordinatorReseed(this.#native, { workspace }));
   }
 
   async clearNxState(workspace: string): Promise<Api.NxStateClearResult> {

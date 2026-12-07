@@ -177,9 +177,13 @@ the result with `--out-link` at `~/Library/Application Support/dev.cowshed/nix/m
 rooted executable by an atomic rename of a fresh link, and run that installed mbx's own `mbx setup`, which generates the
 Cargo shim and its one-line `mbx-target` sidecar into `dev.cowshed/mbx-shim/`, beside `bin`, so no project provides
 either. A link that already names it is left; one naming another build is retargeted; anything there that is not a link
-is not cowshed's and fails the run untouched. A host without `nix` keeps no mbx, which is the non-mbx scheduling path,
-not a failure (05_gateway.md, "Host scheduling"). `--uninstall` removes the link, the shim directory and the root and
-nothing under the nix store. Enforced by `cowshed-core`'s
+is not cowshed's and fails the run untouched. A host without `nix` (any Linux distribution that is not NixOS and has no
+Nix installed) links the first `mbx` on PATH instead and runs its `mbx setup` the same way; with none there it keeps no
+mbx, which is the non-mbx scheduling path, not a failure (05_gateway.md, "Host scheduling"), and setup prints the
+command that installs cowshed's fork at the revision `nix/mbx/flake.nix` names, read from that file:
+`cargo install --locked --git https://github.com/smoothbricks/mr-boxington --rev <revision> mbx`, then `cowshed setup`
+again. Setup does not check which revision a PATH `mbx` was built from (Open). `--uninstall` removes the link, the shim
+directory and the root and nothing under the nix store. Enforced by `cowshed-core`'s
 `the_host_link_is_made_once_retargeted_to_a_new_pin_and_never_replaces_a_foreign_file` and
 `the_link_is_observed_without_following_it`, `cowshed-cli`'s `the_host_mbx_is_one_link_to_the_rooted_executable` and the
 setup cells `a_repair_links_the_pinned_mbx_after_storage_and_names_it`,
@@ -188,6 +192,25 @@ Tests that must exist beyond those: after an imperative `cowshed setup` and afte
 by PATH to a symlink whose realpath is the pinned revision's executable beside the installed cowshed binary; after an
 imperative `cowshed setup`, `dev.cowshed/mbx-shim/` holds mbx's generated `cargo` and `mbx-target`, which run that
 executable; and no install in either mode writes an mbx plist, socket or second copy anywhere.
+
+**Setup finds that flake before it changes anything, from where its own executable runs.** It is the first `nix/mbx`
+holding a `flake.nix` in a directory above the canonical running executable. A build under the package, shipped
+(`dist/bin/<platform>/cowshed`) or made by the package's `cli-<arch>-<os>` target, has the package root above it, and
+the package root carries `nix/mbx`. A build run from its Cargo profile directory has no package above it: the Cargo
+target directory is the workspace's, or a link to an mbx-managed target outside the checkout. Cargo marks every profile
+directory it builds into with `.cargo-lock`, so an executable beside that file builds the flake of the sources it was
+compiled from, which the build carries: `nix/mbx/flake.nix` and `flake.lock` are compiled in from the crate's own
+sources and Cargo fingerprints both, so they are the bytes of the checkout that built it wherever that checkout is now,
+and no build-time path is kept, which a fork that inherited main's build would read as main's checkout. Nix reads a
+flake only from a directory, so a setup that runs `nix` writes the two files into a fresh directory of the user's alone
+beside the GC root, builds it, and removes it once the build succeeds; a failed build leaves it, because the retry its
+failure prints builds it. Without `nix` nothing is written: the pin is read from the carried `flake.nix`, and the PATH
+`mbx` or the `cargo install` command above applies as for a package. The rule is one on every platform, and an
+executable in no Cargo profile directory never builds a carried flake: an installed package that lacks `nix/mbx` is
+refused, the error naming every directory it looked in, and setup has changed nothing
+(`a_build_that_cannot_find_its_mbx_flake_changes_nothing`). Enforced by `cowshed-cli`'s
+`the_flake_is_found_above_the_executable_or_carried_by_a_cargo_build` and
+`a_cargo_builds_flake_is_written_only_for_nix_and_kept_only_for_a_failed_builds_retry`.
 
 ## Deployment postures
 

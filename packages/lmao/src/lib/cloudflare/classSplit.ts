@@ -67,8 +67,7 @@ export class ClassSplitTracer<B extends OpContextBinding = OpContextBinding> ext
   private readonly classify: DeliveryClassifier;
   private readonly onDiagnosticSendError: ((error: unknown, rows: readonly TraceRow[]) => void) | undefined;
   private readonly onLateBillableSendFailure:
-    | ((failure: CollectorSendFailure, rows: readonly TraceRow[]) => void)
-    | undefined;
+    ((failure: CollectorSendFailure, rows: readonly TraceRow[]) => void) | undefined;
   private pendingDiagnosticRows: TraceRow[] = [];
 
   constructor(binding: B, options: ClassSplitOptions<B['logBinding']['logSchema']>) {

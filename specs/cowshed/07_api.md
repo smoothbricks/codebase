@@ -199,6 +199,9 @@ pub struct ExecRequest {
 
     pub class: ExecClass,                 // Background by default; Interactive for work its requester awaits;
                                           // Gate requires trusted coordinator (05_gateway.md "Classes")
+    pub lander: Option<JobLander>,        // The land process running a gate job (05_gateway.md "A land's gate
+                                          // takes tokens back"); trusted coordinator route only, None for
+                                          // trains, operators and non-gate jobs
     pub want: Option<NonZeroUsize>,       // the job's jobserver count, min(want, cores); None: cores
                                           // (05_gateway.md "Parallelism inside a job")
     pub hold: bool,                       // with mbx, the job holds up to its count of the host's pool for its
@@ -206,6 +209,9 @@ pub struct ExecRequest {
     pub scope: ExecScope,                 // Workspace default; HostGate: coordinator route only, any class
     pub record: JobRecord,                // Cowshed default; Caller: no disk records (11_shell.md "Caller-owned jobs")
 }
+
+/// The land process (`COWSHED_LANDER=<pid>:<start>`) whose declared gate submitted this exec.
+pub struct JobLander { pub pid: u32, pub start: u64 }
 
 /// The exec's own class: one row of 05_gateway.md "Classes" (nice, Linux class cgroup, memory-pressure
 /// wait). InteractiveResident is Resident at nice 0 and differs from it in nothing else.
@@ -534,7 +540,8 @@ pub struct RebaseOptions {
     pub expected_workspace_incarnation: Option<WorkspaceIncarnation>,
     pub expected_source_head: Option<GitOid>,
     pub expected_onto_head: Option<GitOid>,
-    pub resume: Option<RebaseResume>,    // Continue | Abort the rebase this verb stopped at a conflict
+    pub resume: Option<RebaseResume>,    // Continue | Abort | Finalize the rebase this verb stopped at a conflict
+    pub expected_head: Option<GitOid>,   // Finalize only: the head the finished replay left
 }
 
 pub enum RebaseReport {                  // tagged `kind`
@@ -898,6 +905,50 @@ generator first when needed. Generated files are changed only by this generator.
 facades call the generated adapters with the generated DTO types; they do not redefine protocol records. The operation
 corpus covers the same operation table; CLI/N-API option parity is its own gate (see "CLI and N-API option parity").
 
+### Substrates
+
+A project's workspaces and build volumes are each kept as one of three payloads (09_substrates.md):
+`StoreSubstrate = "apfs" | "zfs" | "directory"`. macOS serves `apfs` (one sparse image per payload, attached and
+mounted) and, for a project adopted onto it, `zfs`; Linux serves `zfs` (one dataset per payload, mounted where the store
+has the payload's directory) or `directory` (one real directory per payload on whatever filesystem holds the store),
+whichever its store is. `AdoptOptions.filesystem` names the substrate an adoption keeps its project on; omitted, it is
+`apfs` on macOS and the store's own on Linux, and a value the host does not serve or another than an adopted project has
+is a `usage` refusal decided before anything changes. The execution host answers which a project is kept on from the
+store itself, and `project.open` reports it: `ProjectOpened = { repoId, binding, gitRoot, storeRoot, substrate? }`.
+`substrate` is absent only from a controller of a build that predates the field; the Rust `Project::substrate()` and the
+TypeScript `Project.substrate` read it, the latter `undefined` when it is absent.
+
+No caller branches on the platform. A verb means what its substrate can do, and a verb that needs a physical-volume
+operation the substrate lacks is refused by one table, `StoreSubstrate::supports(SubstrateOperation)`, before a
+supervisor is stopped or anything is changed:
+
+| Verb (operation)                                                          | `apfs`                                | `zfs`                                                         | `directory`                      |
+| ------------------------------------------------------------------------- | ------------------------------------- | ------------------------------------------------------------- | -------------------------------- |
+| `adopt` with `capacity`                                                   | the sparse image's size               | the dataset's `refquota`                                      | read and validated, caps nothing |
+| `coordinator.resize`, workspace (`resizeWorkspace`)                       | grows the image, detached             | raises `refquota` in place, mounted                           | refused                          |
+| `coordinator.resize`, build (`resizeBuildVolume`)                         | grows the build image and its seed    | raises the build dataset's and its seed's `refquota` in place | refused                          |
+| `coordinator.defragment` (`defragmentWorkspace`, `defragmentBuildVolume`) | rewrites the images contiguously      | refused: a dataset has no image file to rewrite               | refused                          |
+| `coordinator.adopt` with `reAdopt` (`reAdopt`)                            | replaces main, returning sparse space | refused: space returns as files are deleted                   | refused                          |
+| `coordinator.compactSeed` (`compactSeed`)                                 | copies a fragmented seed              | answers `noSeed`: nothing fragments                           | answers `noSeed`                 |
+| `coordinator.rekey`                                                       | rotates the workspace CA              | the same: it reads store records, never the payload           | the same                         |
+| job `volumes` samples                                                     | the volume's used bytes               | the dataset's referenced bytes (`statvfs` on its mountpoint)  | `unconfigured`                   |
+
+`resize` only ever grows on both substrates that have it: a capacity that does not exceed the current one is a usage
+error naming both. `ResizeResult.previousCapacity` and `capacity` are read back from the image or the dataset. A dataset
+an operator left without a `refquota` has no capacity to read, and its resize is refused saying so, with nothing set.
+
+The refusal is typed. It is a `usage` error whose `unsupported` field names the store's substrate and the operation it
+lacks, `SubstrateRefusal = { substrate: StoreSubstrate, operation: SubstrateOperation }`, with
+`SubstrateOperation = "resizeWorkspace" | "resizeBuildVolume" | "defragmentWorkspace" | "defragmentBuildVolume" | "reAdopt" | "compactSeed" | "extentBudget" | "volumeLabel" | "readOnlyMount"`.
+The last four are operations no public verb asks a store without them for; they type the storage layer's own refusal
+(`ApfsStorageError::Unsupported { substrate, operation }`), which maps to the same error if one is ever reached. The
+message and hint are for a person. `CowshedError::substrate_source()` and the TypeScript `CowshedError.unsupported` read
+the field; a substrate or operation a later build added decodes as no refusal, never as a lost error.
+
+`host.diskCommand` runs macOS's `diskutil` and `hdiutil`. A Linux host has neither tool and no disk image to manage, so
+the call is refused there as `environment-missing`, before a disk lease is taken or anything is spawned, exactly as
+`disk-command` exits 104.
+
 ### Job monitoring
 
 `JobInfo.resources` and `SealedJob.resources` carry the latest `JobResourceSample` once the child has spawned, frozen at
@@ -935,7 +986,7 @@ pub struct HostCores(u16);
 pub struct HostLoadSample { pub load1: HostLoad1, pub cores: HostCores }
 pub enum VolumeUnavailable {
     Unconfigured,                     // the supervisor was configured with no volume to stat
-    UnsupportedPlatform,              // this platform's substrate has no used-bytes stat yet
+    UnsupportedPlatform,              // reported by no build any more; declared so an earlier Linux build's sample decodes
     Failed { message: String },       // the stat failed at spawn or at this sample, or its delta is inexact
 }
 pub enum VolumeUsage { Read { delta_bytes: VolumeUsedBytesDelta }, Unavailable { reason: VolumeUnavailable } }
@@ -1013,11 +1064,17 @@ per-process write syscalls or exclusive attribution when commands overlap. Usage
 scan or a shared-store/container free-space proxy. Each volume answers for itself: `Read` with its delta, or
 `Unavailable` with why, so one volume that cannot be read never fails the sample or hides the other's reading. `build`
 is absent when the job runs with no build volume. A stat that fails at spawn or at the sample is that volume's `Failed`,
-never absence or zero usage; a platform whose substrate has no used-bytes stat reports `UnsupportedPlatform` (Linux
-until the ZFS dataset stat), and a supervisor configured with no volumes reports `Unconfigured`. The supervisor's
-configuration carries the workspace volume's mountpoint, refused at construction when nothing is mounted there; each
-job's build volume is the one its admission grants. Both baselines are read at admission, immediately before the job's
-first process is dispatched, so nothing the job writes precedes them.
+never absence or zero usage, and a supervisor configured with no volumes reports `Unconfigured`. An APFS store's volume
+and a ZFS store's dataset are each a filesystem mounted at the payload's own root, so both are read: macOS by the
+volume's `statfs`, Linux by `statvfs` on the mountpoint, where blocks less free blocks are the bytes the dataset
+references and the size is its `refquota`. ZFS publishes both as of the pool's last transaction group, so a Linux
+reading trails a write by at most that interval. A plain-directory store's workspace is a directory on the filesystem
+that holds the store; that filesystem's usage is not the workspace's, so its supervisor is configured with no volume and
+every sample says `Unconfigured`. Each volume is fenced by the identity read at spawn (the filesystem id, and on Linux
+the mount root's device), so a later mount at the same path is `Failed`, never its successor's usage. No build reports
+`UnsupportedPlatform` any more. The supervisor's configuration carries the workspace volume's mountpoint, refused at
+construction when nothing is mounted there; each job's build volume is the one its admission grants. Both baselines are
+read at admission, immediately before the job's first process is dispatched, so nothing the job writes precedes them.
 
 Stream watermarks count admitted bytes and newline-delimited lines separately for stdout/stderr; a non-empty trailing
 partial line counts as one line. `bytes` is also the next byte cursor. `tail(cursor, limits)` returns a bounded raw
@@ -1069,7 +1126,9 @@ without redelivery only when retained bytes prove it identical; mismatched or ol
 refusal. A partial pump failure returns `stdin: { reason: "deliveryUnknown", cursor }`, naming the last known delivered
 prefix, with no safe-retry metadata. No later write or close disguises that uncertainty.
 
-The public N-API `job.attach({ cursor? })` returns an input view whose `write(Uint8Array)`, `end()` and `detach()`
+<a id="smoo/cowshed!n/node-attachment-input-view"></a>The public N-API `job.attach({ cursor? })` returns an input view.
+It reads the job's delivered stdin cursor and opens no output follows. The accepted `cursor` option is a journal cursor,
+not an input offset; use `job.logs` or `job.tail` to read output. The view's `write(Uint8Array)`, `end()` and `detach()`
 project the core's stateful capability methods through the generator, without a second cursor implementation. Each
 JavaScript write preserves its view's byte offset and length and snapshots that supplied view once before the
 runtime-thread handoff; its bounded frames then await delivery. EOF, detachment and process-group cancellation are
@@ -1587,7 +1646,8 @@ supervisor that ran the job retires.
   validated `GitRef`, and otherwise as a validated `BranchName`. Invalid values return `DtoError`; git rev expressions
   such as `HEAD~1` never fall back to another resolver. `ExpectedRefHead` projects as `{missing:true}` or `{oid}`. Oids
   are validated lowercase 40- or 64-hex strings.
-- `AdoptOptions = { path?, repoId?, capacity?, quarantine, reAdopt }`; `reAdopt: false` keeps default adoption
+- `AdoptOptions = { path?, repoId?, capacity?, quarantine, reAdopt, filesystem? }`; `capacity`, `reAdopt` and
+  `filesystem` mean what the store's substrate gives them ("Substrates"); `reAdopt: false` keeps default adoption
   idempotent, while `true` selects the verified retained-source replacement in 02_workspaces.md §Re-adoption, or, when
   main's image is missing, the plain-checkout recovery in §Missing main image. `coordinator.adopt` answers
   `AdoptView = { workspace: WorkspaceView, reAdoption: ReAdoption | null }`, with
@@ -1630,7 +1690,7 @@ supervisor that ran the job retires.
   `LandedReport = { landedHead, targetBranch, previousTargetHead?, targetWasCheckedOut, retired, buildVolume, folded }`;
   `FoldedWorkspace = { workspace, head, outcome: { kind: "retired" } | { kind: "kept", reason: { kind: "dirty", files } | { kind: "refused", code, message } } }`;
   preservation-only delivery has no landed, build-volume or retirement fields; `MirrorInfo = { url, mirror }`.
-- `GatewayStatus = { installed, running, socket, cliVersion, daemonVersion?, activeWorkspaces, drainCause?, healing?, recovering?, staleDaemon?, scheduling?, pendingInstall?, landTurns, landTurnsError? }`;
+- `GatewayStatus = { installed, running, socket, cliVersion, daemonVersion?, activeWorkspaces, drainCause?, healing?, recovering?, staleDaemon?, scheduling?, pendingInstall?, landTurns, waitingInstalls?, parkedAsks?, landTurnsError? }`;
   `pendingInstall?: true` says an install holds the install slot (`dev.cowshed/install.lock`, read without taking it),
   absent while the slot is free (05_gateway.md "A pending install is visible");
   `healing = { mounting: { projects } } | "restoringSessions"` says how far the daemon's startup pass has got — the
@@ -1651,8 +1711,11 @@ supervisor that ran the job retires.
   `[{ class: ExecClass, state: "queued" | "running" | "draining", jobs }]`, one row per class and state with at least
   one job, and `unanswered` is `[{ socket, error }]` for a supervisor whose list failed, whose jobs are in no count.
   `imageCleanup: ImageCleanup = { waiting, unread? }`: the entries a listing of the store's `.deleting` directories
-  finds ("Deleting released images"), and each directory that listing could not read. `landTurns`/`landTurnsError` are
-  05_gateway.md "Land turns"'s.
+  finds ("Deleting released images"), and each directory that listing could not read. `landTurns`/`waitingInstalls`/
+  `parkedAsks`/`landTurnsError` are 05_gateway.md "Land turns"'s (`WaitingInstall = { pid?, waitingUnixMs }`,
+  `ParkedLandTurn = { repo, workspace, pid, askedUnixMs, command }`, both omitted when empty);
+  `WithdrawInstallReport = { withdrawnInstalls: WithdrawnInstall[] }` where
+  `WithdrawnInstall = { pid?, waitingUnixMs, waitedMs }`.
   `AuditEvent = { timestamp, repoId, workspaceIncarnation, workspace, action, decision, reason?, trace }`.
 
 `JsonEnvelope<T>` has only the private-body constructors `success(T)` → `{"ok":true,"result":T}` and
@@ -1716,7 +1779,7 @@ pub struct CowshedError {
     pub code: ErrorCode,
     pub message: String,
     pub hint: String,
-    /* otherBuild, fence, admission, stdin, retry: optional structured sources, read through accessors */
+    /* otherBuild, fence, admission, stdin, retry, unsupported: optional structured sources, read through accessors */
 }
 impl CowshedError {
     pub fn other_build_source(&self) -> Option<&OtherBuild>;
@@ -1724,6 +1787,7 @@ impl CowshedError {
     pub fn admission_source(&self) -> Option<&AdmissionRefusal>;
     pub fn stdin_source(&self) -> Option<StdinRefusal>;
     pub fn retry_source(&self) -> Option<Retry>;
+    pub fn substrate_source(&self) -> Option<SubstrateRefusal>;   // "Substrates": wire `"unsupported": {substrate, operation}`
 }
 
 pub enum ErrorCode {
@@ -1788,6 +1852,9 @@ export function openProject(endpoint: CoordinatorEndpoint, path: string): Promis
 
 export interface Project {
   // discovery + read-only
+  readonly repoId: string;
+  readonly gitRoot: string;
+  readonly substrate: StoreSubstrate | undefined; // "Substrates"
   main(): Promise<WorkspaceRef>;
   workspace(name: string): Promise<WorkspaceRef>;
   workspaceAt(path: string): Promise<WorkspaceRef>;
@@ -1815,6 +1882,29 @@ descriptor. An embedding process gets such a socket by making a socketpair and s
 with one end as its standard input (06_cli.md); the other end is what `coordinatorEndpoint` and `Cowshed::connect` take.
 That child is the controller: it is the host's own build, so the daemon starts workspace supervisors for it, which it
 would refuse to do for a controller running inside the embedding process (11_shell.md, Protocol).
+
+So the addon and every other client of a controller launch nothing sandboxed themselves: that controller does, and it is
+the cowshed binary, which is its own sandbox launcher (04_sandbox.md, "Linux enforcement", "The launcher"). A Rust
+program that calls `cowshed-core`'s launch paths in its own process — `exec::plan_exec` and `exec::execute`, controller
+Git through `git::GitRepository`, a supervisor it hosts; this repository's test binaries are the ones that do — is not a
+launcher on Linux, where there is no system one, and says which program is:
+
+```rust
+// cowshed-core::sandbox
+pub const SANDBOX_EXEC_NAME: &str = "cowshed-sandbox-exec";   // the launcher binary cowshed-core builds
+pub fn name_launcher(executable: &Path) -> Result<(), LauncherError>;  // once, before the first launch
+pub fn launcher() -> Result<&'static Launcher, LauncherError>;         // what this process launches through
+pub enum LauncherError { Unnamed, NotAbsolute { path }, NotAFile { path }, AlreadyNamed { named, refused } }
+```
+
+`name_launcher` takes the absolute path of the `cowshed-sandbox-exec` built from the same `cowshed-core` the program
+links (`cargo build -p cowshed-core --bin cowshed-sandbox-exec`). The first naming stands for the life of the process,
+the same file named again changes nothing, and another is refused. `launcher()` is what every launch path reads: the
+named launcher, on macOS always `/usr/bin/sandbox-exec` (naming there only answers `Ok`), and `LauncherError::Unnamed`
+in a Linux process that named none, which every launch path reports as `environment-missing` without starting anything.
+`exec::ProfileLaunch::args` takes that launcher, since what precedes a launch's `-f <profile> --` is the launcher's own.
+A launcher built from other sandbox sources than the program refuses each profile by its build, exit 65. The addon
+exports none of this.
 
 The mutation surface accepts a fresh endpoint plus project path because the handshake identifies the repository while
 `Cowshed::open` still requires the checkout path. `connectWorkspace(workerDescriptor)` consumes a distinct 256-bit,
@@ -1898,15 +1988,13 @@ export interface JobHandle {
   // Without follow, continue at nextOffset until bytes is empty or eof is true.
   // Follow waits for output notifications at the current end while the job is running.
   logs(args: { stream: JobStream; offset: number; follow: boolean; signal?: AbortSignal }): Promise<JobLogs>;
-  attach(opts?: { cursor?: JobJournalCursor; signal?: AbortSignal }): Promise<JobAttachment>;
+  attach(opts?: { cursor?: JobJournalCursor }): Promise<JobAttachment>;
   detach(): Promise<void>;
   kill(): Promise<void>;
   wait(opts?: { signal?: AbortSignal }): Promise<JobInfo>;
 }
 
 export interface JobAttachment {
-  readonly stdout: AsyncIterable<Uint8Array>;
-  readonly stderr: AsyncIterable<Uint8Array>;
   write(chunk: Uint8Array): Promise<void>;
   end(): Promise<void>; // explicit stdin EOF; never implicit job cancellation
   detach(): Promise<void>; // closes this view; the job continues
@@ -1951,25 +2039,6 @@ export interface WorkspaceHandle {
 are optional strings, while `expectedDestinationHead` is the discriminated union `{ missing: true } | { oid: string }`.
 `PushReport` returns `sourceHead`, `destinationRef`, and optional `previousDestinationHead`. A conflict rejects the
 Promise with `code: "conflict"`; it never silently retries with newer values.
-
-### Process lineage
-
-`@smoothbricks/cowshed/process-lineage` exports `processLineages(pids: readonly number[]): ProcessLineage[]`, a direct
-addon export, not an operation: it asks no controller and no `cowshed host`, so the installed CLI's build never decides
-whether it answers. `ProcessLineage` is `{ pid, ppid, pgid, zombie }`, the kernel's own record of one process:
-`proc_pidinfo(PROC_PIDTBSDINFO)` on Darwin, which answers for an exited, unreaped process too, and `/proc/<pid>/stat` on
-Linux (cowshed-os `process::lineage`). Each listed pid is read for itself, in the order asked; a pid no process holds is
-left out, as `ps -p` leaves it out. Nothing walks the process table, spawns a process or waits on another process's
-task, so a process stalled in the kernel cannot stall the reader. A number that is no 32-bit integer is a `RangeError`;
-a pid that is not positive throws the addon's own error with `code: "usage"`, and any other record that cannot be read
-one with `code: "environment-missing"`, each with its message, naming the pid and the system error, and hint.
-
-The entry is the source module `src/process-lineage.ts`, the type's one owner, compiled on its own by
-`cowshed:lineage-js` into `dist/lineage` from `src/process-lineage.ts`, `src/addon.ts` and `src/platform.ts` alone: no
-generated or typia module, and no other target first. It loads the addon at its first call, never at import, through the
-same `loadAddon` search (`src/addon.ts`) the root entry's eager `loadNativeModule` uses. bounded-exec's admission
-observer imports its type and loads it lazily, so nx-plugin compiles against `dist/lineage` without the package's whole
-build (11_shell.md, "Cargo test-runner boundaries").
 
 ### NAPI streaming (frozen)
 
@@ -2337,6 +2406,7 @@ environment, working directory and standard streams, as the CLI verb does, and a
 | `spawnSubtreeRoot({ argv })`                              | `subtree-root --handle-fd 3 -- argv`                      | `SubtreeRootRun { admission, exit }`                   |
 | `spawnLandTurn({ repo, workspace?, outsideLock?, argv })` | `land-turn <repo> [--workspace] [--outside-lock] -- argv` | `LandTurnRun { exit }`                                 |
 | `spawnAwaitTurns({ gatewaySocket?, argv })`               | `gateway await-turns [--gateway-socket] -- argv`          | `AwaitTurnsRun { exit }`                               |
+| `spawnWithdrawInstall({ gatewaySocket? })`                | `gateway withdraw-install [--gateway-socket]`             | `WithdrawInstallRun { exit }`                          |
 
 No run exposes the process or a way to signal it freely; each holder is reached only through its verb's documented
 requests. `LockRun.forward` sends INT, HUP or TERM, which cowshed forwards to the command once it holds the lock (before

@@ -1,11 +1,10 @@
 import { describe, expect, it } from 'bun:test';
-
 import {
   dateToMicros,
   dateToMillis,
   EpochMicros,
-  EpochMillis,
   epochMicrosToMillis,
+  EpochMillis,
   epochMillisToMicros,
   microsToDate,
   microsToISODate,

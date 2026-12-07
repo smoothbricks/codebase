@@ -7,7 +7,6 @@ import {
   BUN_TEST_TIMEOUT_FLAG,
 } from '../../bounded-test-policy.js';
 import { renderCargoDevProfiles } from '../../cargo-dev-profile.js';
-
 import type { CreatePackageGeneratorSchema } from './schema.js';
 
 export default async function generator(tree: Tree, schema: CreatePackageGeneratorSchema): Promise<void> {
@@ -64,7 +63,7 @@ function writeTypeScriptFiles(
       types: [],
     },
     include: ['src/**/*.ts'],
-    exclude: ['src/**/*.test.ts', 'src/**/__tests__/**'],
+    exclude: ['src/**/*.test.ts', 'src/**/__tests__/**', 'src/test-suite-tracer.ts'],
   });
 
   writeJson(tree, `${projectRoot}/tsconfig.test.json`, {

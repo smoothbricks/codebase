@@ -53,7 +53,7 @@ const SERVICE_UNAVAILABLE = Transient<{ status?: number }>('SERVICE_UNAVAILABLE'
 
 const RATE_LIMITED = Transient<{ retryAfter?: number }>(
   'RATE_LIMITED',
-  fixedDelay(3, 5000) // 3 attempts, 5 second delay
+  fixedDelay(3, 5000), // 3 attempts, 5 second delay
 );
 
 // Use in an op
@@ -347,7 +347,7 @@ async function executeWithRetry1<Ctx extends OpContext, S, E, A1>(
   buffer: SpanBuffer<Ctx['logSchema']>,
   fn: (ctx: SpanContext<Ctx>, a1: A1) => Result<S, E> | Promise<Result<S, E>>,
   ctx: SpanContext<Ctx>,
-  a1: A1
+  a1: A1,
 ): Promise<Result<S, E>> {
   let attempt = 0;
   while (true) {
@@ -366,7 +366,7 @@ async function executeWithRetry1<Ctx extends OpContext, S, E, A1>(
 function getRetryableError<S, E>(
   result: Result<S, E>,
   attempt: number,
-  owner: object
+  owner: object,
 ): TransientError<string, unknown> | undefined {
   if (!(result instanceof Ok) && !(result instanceof Err)) {
     // Broken traced call graph: the callback fulfilled with a non-Result.
@@ -392,7 +392,7 @@ function writeRetryEntry<T extends LogSchema>(
   buffer: SpanBuffer<T>,
   attempt: number,
   error: TransientError<string, unknown>,
-  delayMs: number
+  delayMs: number,
 ): void {
   const index = buffer._writeIndex;
 
@@ -639,12 +639,12 @@ This system integrates with:
 
 ## Files <a id="smoo/lmao!n/op-retry.files"></a>
 
-| File                                               | Purpose                                                                                        |
-| -------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `packages/lmao/src/lib/errors/Transient.ts`        | `TransientError` class + `Transient()` factory (`.transient` fence)                            |
-| `packages/lmao/src/lib/errors/retry-policy.ts`     | `RetryPolicy` + backoff helpers + `mergePolicy` (`.policy` fence)                              |
-| `packages/lmao/src/lib/errors/Blocked.ts`          | `Blocked` class (`.blocked` fence)                                                             |
-| `packages/lmao/src/lib/errors/RetriesExhausted.ts` | Terminal error when a `Blocked` retry budget is exhausted                                      |
-| `packages/lmao/src/lib/errors/Deadline.ts`         | `deadline`/`idle`, `TimeoutError`/`SilentError`/`PeerLostError` (`.deadlines` fence)           |
-| `packages/lmao/src/lib/spanContext.ts`             | `executeWithRetry0`–`8` / `getRetryableError` / `calculateDelay` / `sleep` / `writeRetryEntry` |
-| `packages/lmao/src/lib/schema/systemSchema.ts`     | `ENTRY_TYPE_SPAN_RETRY` constant                                                               |
+| File                                                    | Purpose                                                                                        |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `packages/lmao/src/lib/errors/Transient.ts`             | `TransientError` class + `Transient()` factory (`.transient` fence)                            |
+| `packages/lmao/src/lib/errors/retry-policy.ts`          | `RetryPolicy` + backoff helpers + `mergePolicy` (`.policy` fence)                              |
+| `packages/lmao/src/lib/errors/Blocked.ts`               | `Blocked` class (`.blocked` fence)                                                             |
+| `packages/lmao/src/lib/errors/RetriesExhausted.ts`      | Terminal error when a `Blocked` retry budget is exhausted                                      |
+| `packages/lmao/src/lib/errors/Deadline.ts`              | `deadline`/`idle`, `TimeoutError`/`SilentError`/`PeerLostError` (`.deadlines` fence)           |
+| `packages/lmao/src/lib/spanContext.ts`                  | `executeWithRetry0`–`8` / `getRetryableError` / `calculateDelay` / `sleep` / `writeRetryEntry` |
+| `packages/lmao/crates/lmao-core/schema/systemSchema.ts` | `ENTRY_TYPE_SPAN_RETRY` constant                                                               |

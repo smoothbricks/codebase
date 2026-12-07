@@ -7,22 +7,24 @@ use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
+use crate::input_memo::Reads;
 use crate::{CowshedError, Result};
 use cache::{SharedLayout, SharedToolHome};
 
 mod build_state;
 pub use build_state::{BuildStatePath, DeclaredState, RelPath, SeedRetention};
 mod build_state_discovery;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 pub(crate) use build_state_discovery::HostCargo;
+pub(crate) use build_state_discovery::RemovedPackageCache;
 pub use build_state_discovery::{
     BuildStateDiscovery, BuildStateFinding, CargoAnswer, CargoDiscoveryPhase, CargoQuery,
     CargoRunner, CargoUnanswered, JobCargo, discover_build_state, may_name_build_state,
     tracked_manifest_fingerprint,
 };
 pub(crate) use build_state_discovery::{
-    installed_javascript_trees, kept_listing_inputs, local_config_inputs,
-    tracked_package_directories,
+    installed_javascript_trees, kept_listing_inputs, local_config_inputs, removed_package_caches,
+    tracked_manifest_fingerprint_kept, tracked_package_directories,
 };
 pub mod bun;
 pub mod cache;
@@ -300,12 +302,23 @@ impl Detector {
         directory: &Path,
         tracked: &mut build_state_discovery::TrackedManifests,
     ) -> Result<bool> {
-        let present = |path: &Path| match self.marker_kind {
-            MarkerKind::File => convention_file(workspace, path),
-            MarkerKind::Directory => convention_directory(workspace, path),
-        };
+        self.matches_reading(workspace, directory, tracked, &mut Reads::ignoring())
+    }
+
+    fn matches_reading(
+        &self,
+        workspace: &Path,
+        directory: &Path,
+        tracked: &mut build_state_discovery::TrackedManifests,
+        reads: &mut Reads,
+    ) -> Result<bool> {
         for file in self.all {
-            if !present(&directory.join(file))? {
+            let path = directory.join(file);
+            let found = match self.marker_kind {
+                MarkerKind::File => convention_file_reading(workspace, &path, reads)?,
+                MarkerKind::Directory => convention_directory_reading(workspace, &path, reads)?,
+            };
+            if !found {
                 return Ok(false);
             }
         }
@@ -313,13 +326,18 @@ impl Detector {
             return Ok(true);
         }
         for file in self.any {
-            if present(&directory.join(file))? {
+            let path = directory.join(file);
+            let found = match self.marker_kind {
+                MarkerKind::File => convention_file_reading(workspace, &path, reads)?,
+                MarkerKind::Directory => convention_directory_reading(workspace, &path, reads)?,
+            };
+            if found {
                 return Ok(true);
             }
         }
         match self.reached_from {
             Some(ReachedConvention::TrackedManifest(name)) => {
-                tracked.contains(workspace, directory, name)
+                tracked.contains_reading(workspace, directory, name, reads)
             }
             Some(ReachedConvention::ProjectFile(reached)) => reached(workspace, directory),
             None => Ok(false),
@@ -355,8 +373,15 @@ pub fn detect_for_workspace(context: &DetectionContext<'_>) -> Result<DetectedCa
 }
 
 fn workspace_config(workspace_root: &Path) -> Result<crate::storage::bootstrap::CowshedConfig> {
+    workspace_config_reading(workspace_root, &mut Reads::ignoring())
+}
+
+fn workspace_config_reading(
+    workspace_root: &Path,
+    reads: &mut Reads,
+) -> Result<crate::storage::bootstrap::CowshedConfig> {
     let path = workspace_root.join(".cowshed.toml");
-    if convention_file(workspace_root, &path)? {
+    if convention_file_reading(workspace_root, &path, reads)? {
         let source = fs::read_to_string(&path).map_err(|error| detection_error(&path, error))?;
         crate::storage::bootstrap::parse_cowshed_config(&source).map_err(|error| {
             CowshedError::usage(
@@ -729,11 +754,16 @@ fn reserved(name: &str) -> bool {
         || name.starts_with("GIT_CONFIG_VALUE_")
 }
 
+fn canonical_workspace(workspace: &Path) -> Result<PathBuf> {
+    fs::canonicalize(workspace).map_err(|error| detection_error(workspace, error))
+}
+
 pub fn convention_file(workspace: &Path, path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(_) => {
             let resolved = fs::canonicalize(path).map_err(|error| detection_error(path, error))?;
-            if !resolved.starts_with(workspace) {
+            let canonical_workspace = canonical_workspace(workspace)?;
+            if !resolved.starts_with(&canonical_workspace) {
                 return Err(CowshedError::sandbox_denied(
                     format!(
                         "capability convention {} escapes workspace {}",
@@ -755,6 +785,11 @@ pub fn convention_file(workspace: &Path, path: &Path) -> Result<bool> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(detection_error(path, error)),
     }
+}
+
+fn convention_file_reading(workspace: &Path, path: &Path, reads: &mut Reads) -> Result<bool> {
+    reads.resolution(workspace, path);
+    convention_file(workspace, path)
 }
 
 fn convention_directory(workspace: &Path, path: &Path) -> Result<bool> {
@@ -798,6 +833,14 @@ fn convention_directory(workspace: &Path, path: &Path) -> Result<bool> {
     }
 }
 
+fn convention_directory_reading(workspace: &Path, path: &Path, reads: &mut Reads) -> Result<bool> {
+    if let Some(parent) = path.parent() {
+        reads.resolution(workspace, parent);
+    }
+    reads.within(workspace, path);
+    convention_directory(workspace, path)
+}
+
 fn validate_project_directory(workspace: &Path, project: &Path) -> Result<()> {
     if project
         .components()
@@ -815,17 +858,33 @@ fn validate_project_directory(workspace: &Path, project: &Path) -> Result<()> {
         ));
     }
     match fs::canonicalize(project) {
-        Ok(resolved) if resolved.starts_with(workspace) => Ok(()),
-        Ok(_) => Err(CowshedError::sandbox_denied(
-            format!(
-                "capability directory {} escapes workspace",
-                project.display()
-            ),
-            "keep capability directories inside the workspace",
-        )),
+        Ok(resolved) => {
+            let canonical_workspace = canonical_workspace(workspace)?;
+            if resolved.starts_with(&canonical_workspace) {
+                Ok(())
+            } else {
+                Err(CowshedError::sandbox_denied(
+                    format!(
+                        "capability directory {} escapes workspace",
+                        project.display()
+                    ),
+                    "keep capability directories inside the workspace",
+                ))
+            }
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(detection_error(project, error)),
     }
+}
+
+fn validate_project_directory_reading(
+    workspace: &Path,
+    project: &Path,
+    reads: &mut Reads,
+) -> Result<()> {
+    validate_project_directory(workspace, project)?;
+    reads.resolution(workspace, project);
+    Ok(())
 }
 
 fn detection_error(path: &Path, error: io::Error) -> CowshedError {
@@ -1046,7 +1105,7 @@ pub fn host_program_directories(home: &Path) -> Vec<PathBuf> {
         home.join(".nix-profile/bin"),
         home.join(".local/state/nix/profile/bin"),
     ];
-    if let Some(user) = effective_user_name() {
+    if let Ok(Some(user)) = crate::host_path::user_name() {
         directories.push(Path::new("/etc/profiles/per-user").join(&user).join("bin"));
         directories.push(
             Path::new("/nix/var/nix/profiles/per-user")
@@ -1066,29 +1125,6 @@ pub fn host_program_directories(home: &Path) -> Vec<PathBuf> {
         .map(PathBuf::from),
     );
     directories
-}
-
-fn effective_user_name() -> Option<OsString> {
-    use std::os::unix::ffi::OsStringExt as _;
-    let mut entry = std::mem::MaybeUninit::<libc::passwd>::zeroed();
-    let mut buffer = vec![0_u8; 4096];
-    let mut found = std::ptr::null_mut();
-    // SAFETY: entry and buffer are live writable storage; a successful result points into them.
-    let status = unsafe {
-        libc::getpwuid_r(
-            libc::geteuid(),
-            entry.as_mut_ptr(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut found,
-        )
-    };
-    if status != 0 || found.is_null() {
-        return None;
-    }
-    // SAFETY: a successful getpwuid_r returns a NUL-terminated pw_name within buffer.
-    let name = unsafe { std::ffi::CStr::from_ptr((*found).pw_name) };
-    Some(OsString::from_vec(name.to_bytes().to_vec()))
 }
 
 #[cfg(test)]

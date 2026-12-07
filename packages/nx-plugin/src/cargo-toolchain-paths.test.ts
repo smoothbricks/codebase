@@ -4,8 +4,8 @@ import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  type CargoToolchainProbe,
   cargoToolchainPaths,
+  type CargoToolchainProbe,
   NIX_STORE_ROOT,
   resolveProgram,
 } from './cargo-toolchain-paths.js';

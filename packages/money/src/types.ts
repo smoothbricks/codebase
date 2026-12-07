@@ -3,8 +3,11 @@
  * when both have the same single currency (specs/money/00-money.md §3).
  */
 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- phantom brand symbol used via typeof
 declare const amountBrand: unique symbol;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- phantom brand symbol used via typeof
 declare const minorBrand: unique symbol;
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- phantom brand symbol used via typeof
 declare const basisBrand: unique symbol;
 declare const unitBrand: unique symbol;
 

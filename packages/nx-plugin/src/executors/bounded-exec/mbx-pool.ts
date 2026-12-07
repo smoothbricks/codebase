@@ -22,11 +22,25 @@ export type MbxPriority = (typeof MBX_PRIORITIES)[number];
 /**
  * mbx's machine-wide pool as a leaf runner meets it (specs/cowshed/05_gateway.md, "Host scheduling", "Parallelism inside
  * a job"). With the mbx capability the canonical environment names the one pool (`MBX_SCHEDULER=1` beside the shared
- * `MBX_CACHE_DIR`) and the job's priority in it; that pool is the host's CPU and memory ledger, so no Nx run or leaf
- * serves a pool of its own beside it.
+ * `MBX_CACHE_DIR`), the job's priority in it and, for an interactive job, when the job started, which mbx decays its
+ * requests by ("Classes"); that pool is the host's CPU and memory ledger, so no Nx run or leaf serves a pool of its own
+ * beside it.
  */
 export interface MbxPool {
   readonly priority: MbxPriority;
+  /**
+   * When an interactive job started, in milliseconds since the Unix epoch (`MBX_SCHEDULER_JOB_STARTED_MS`, which
+   * cowshed's supervisor exports and leaves empty for every other class): paired with {@link jobId} in mbx's pool
+   * state so mbx decays asks asked 120 s after the job's first admission to `normal` and 240 s after to `low`.
+   * Absent, a request does not decay.
+   */
+  readonly jobStartedMs?: number;
+  /**
+   * The host-unique id of an interactive job (`MBX_SCHEDULER_JOB_ID`, which cowshed's supervisor exports as
+   * `job-<incarnation>-<id>` and leaves empty for every other class), paired with {@link jobStartedMs} to key mbx's
+   * first-admission decay clock (specs/cowshed/05_gateway.md, "Classes").
+   */
+  readonly jobId?: string;
 }
 
 /**
@@ -42,7 +56,26 @@ export function mbxPool(environment: Readonly<NodeJS.ProcessEnv>): MbxPool | nul
     return null;
   }
   const named = MBX_PRIORITIES.find((priority) => priority === environment.MBX_SCHEDULER_PRIORITY);
-  return { priority: named ?? 'low' };
+  const priority = named ?? 'low';
+  // Only an interactive request decays, so no other band's request names a start or id its environment happens to hold.
+  const started = priority === 'interactive' ? environment.MBX_SCHEDULER_JOB_STARTED_MS : undefined;
+  const jobStartedMs = started !== undefined && /^\d+$/.test(started) ? Number(started) : undefined;
+  const rawJobId = priority === 'interactive' ? environment.MBX_SCHEDULER_JOB_ID : undefined;
+  const jobId = rawJobId !== undefined && rawJobId.length > 0 ? rawJobId : undefined;
+  return {
+    priority,
+    ...(jobStartedMs === undefined ? {} : { jobStartedMs }),
+    ...(jobId === undefined ? {} : { jobId }),
+  };
+}
+
+/**
+ * Whether the environment names mbx's pool from inside a hold on it: what a held cowshed job, `mbx reserve`'s command
+ * and a reserved leaf's shell see (`MBX_SCHED_DISABLE=1` beside the canonical environment). mbx's test shim still
+ * starts every nextest case there, so a run under it may gate its cases (mbx-reservations.ts, `learnHeldGate`).
+ */
+export function mbxHold(environment: Readonly<NodeJS.ProcessEnv>): boolean {
+  return environment.MBX_SCHEDULER === '1' && !!environment.MBX_CACHE_DIR && environment.MBX_SCHED_DISABLE === '1';
 }
 
 /**
@@ -62,6 +95,10 @@ export type MbxLeaf =
   | {
       readonly kind: 'reserve';
       readonly priority: MbxPriority;
+      /** The start of the interactive job the leaf runs for, which its request names ({@link MbxPool.jobStartedMs}). */
+      readonly jobStartedMs?: number;
+      /** The host-unique id of the interactive job the leaf runs for, which its request names ({@link MbxPool.jobId}). */
+      readonly jobId?: string;
       readonly demand: ReservedDemand;
       /**
        * Whether its runner starts every thread of its ask and each case takes a core at the leaf's gate (case-gate.ts):
@@ -92,6 +129,8 @@ export function mbxLeaf(pool: MbxPool, demand: Demand, command: string, testGate
   const reserve = (reserved: ReservedDemand): MbxLeaf => ({
     kind: 'reserve',
     priority: pool.priority,
+    ...(pool.jobStartedMs === undefined ? {} : { jobStartedMs: pool.jobStartedMs }),
+    ...(pool.jobId === undefined ? {} : { jobId: pool.jobId }),
     demand: reserved,
     gated: testGate && reserved.kind === 'nextest',
   });
@@ -114,8 +153,8 @@ export function mbxLeaf(pool: MbxPool, demand: Demand, command: string, testGate
 /**
  * Whether a run of `command` under mbx's pool is a Cargo leaf: the one leaf whose admission wait the run reads from
  * mbx's activity report and its waiters' native lineage (mbx-queue.ts; specs/cowshed/11_shell.md, "Cargo test-runner
- * boundaries"), so the only run that loads cowshed's process-lineage entry and its addon. The command alone decides
- * it: the pool's priority, the core count and the environment size a leaf, never its kind.
+ * boundaries"), through procinfo's `processLineages`. The command alone decides it: the pool's priority, the core
+ * count and the environment size a leaf, never its kind.
  */
 export function runsAsCargoLeaf(command: string): boolean {
   return mbxLeaf({ priority: 'low' }, runnerDemand(command, undefined, 1, {}), command, false)?.kind === 'cargo';

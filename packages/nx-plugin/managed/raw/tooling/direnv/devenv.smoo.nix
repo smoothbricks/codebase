@@ -22,29 +22,33 @@
   # The nixpkgs the Go pin below comes from (devenv.yaml `nixpkgs-go`).
   goPkgs = import inputs.nixpkgs-go {inherit (pkgs.stdenv.hostPlatform) system;};
 
-  # The native TypeScript compiler typecheck targets run, built from a pinned
-  # source revision rather than taken from the npm `@typescript/native` binary
-  # that emit, editors and ttsc plugins keep using. The Nx plugin's inferred
-  # `typecheck` and `typecheck-tests` run it directly (not through ttsc, whose
-  # auto-loaded typia host checks with its own compiler) and hash this path as
-  # an input, so a revision bump is a cache miss.
+  # The native TypeScript compiler that typecheck, emit and the ttsc plugin
+  # hosts all run, built from one pinned source revision. Inferred `typecheck`
+  # and `typecheck-tests` run it directly via SMOO_TYPECHECK_TSC (keyed on
+  # this store path, so a revision bump is a cache miss), while `ttsc` runs it
+  # as TTSC_TSGO_BINARY and compiles its plugin hosts against the same source
+  # via TTSC_TSGO_SOURCE.
   #
-  # The revision is can1357/TypeScript perf/checker-speedups-v3: 36 checker,
-  # arena and scheduler commits on microsoft/TypeScript main 6ad8c56f9b5a,
-  # while they are upstreamed. Its Go module (tsc/, Go 1.27) builds with the
-  # nixpkgs-go input's go_1_27 inside this derivation, the same Go the shell
-  # provides because ttsc vendors that line. The sparse checkout keeps the ~61k test baselines out of
-  # the store, and GOWORK=off keeps the repository's go.work (tools/) out of
-  # the module build.
+  # The revision is can1357's perf/checker-speedups-v3 rebased onto
+  # microsoft/TypeScript 28534d760906, the revision ttsc 0.38.1's 7.1 target
+  # pins, so the ttsc plugin hosts build from the same source as the binary.
+  # The source also provides `internal/batch`, the collector pacing of a batch
+  # compilation, which ttsc's one-shot plugin hosts call so a host paces the
+  # collector as `tsc` does. Its Go module (tsc/, Go 1.27) builds with the
+  # nixpkgs-go input's go_1_27
+  # inside this derivation, the same Go the shell provides because ttsc vendors
+  # that line. The sparse checkout keeps the ~61k test baselines out of the
+  # store, and GOWORK=off keeps the repository's go.work (tools/) out of the
+  # module build.
   typecheckTsc = goPkgs.buildGo127Module {
     pname = "tsc";
-    version = "7.1.0-dev-c1ae0cde";
+    version = "7.1.0-dev-45abdae3";
     src = pkgs.fetchFromGitHub {
-      owner = "can1357";
+      owner = "vizanto";
       repo = "TypeScript";
-      rev = "c1ae0cde041b8aa08600198fad014d869c83b602";
+      rev = "45abdae3c0318aeb0344389fade330ecc0ff0468";
       sparseCheckout = ["tsc/cmd" "tsc/internal"];
-      hash = "sha256-X4wKd/+b4EGMGwXGpfQ5YHkgfqqtPgfyf3x1maEuE+4=";
+      hash = "sha256-oqhnxIy4TsQ/vE0SzFsRoUqOjTMlQVMr+WqPyA4o2F4=";
     };
     modRoot = "tsc";
     subPackages = ["cmd/tsc"];
@@ -58,6 +62,14 @@
     # sparse source omits; the revision is the tested artifact.
     doCheck = false;
   };
+
+  # Expose the compiler's Go module directory (holding go.mod) at `profile/tsc`
+  # from the same `typecheckTsc.src`, so ttsc-env.sh names both the binary and
+  # its source by checkout profile path in shells and in git hooks alike.
+  typecheckTscSource = pkgs.runCommandLocal "tsc-source-${typecheckTsc.version}" {} ''
+    mkdir -p "$out"
+    ln -s ${typecheckTsc.src}/tsc "$out/tsc"
+  '';
 
   # A repository that enables uv under languages.python gets its uv workspace
   # synced and activated by this contract (enterShell item 5), never by
@@ -95,6 +107,14 @@
     ln -s ${pkgs.python3Packages.pyflakes}/bin/pyflakes "$out/bin/pyflakes"
   '';
 
+  # Expose the pinned lint Bun under a stable binary name in profile/bin so hooks
+  # and scripts outside the devenv shell always reach smooBun even when a
+  # repository replaces pkgs.bun with its own runtime build.
+  smooLintBunBin = pkgs.runCommandLocal "smoo-lint-bun-${pkgs.smooBun.version}" {} ''
+    mkdir -p "$out/bin"
+    ln -s ${pkgs.smooBun}/bin/bun "$out/bin/smoo-lint-bun"
+  '';
+
   # The Linux rust-std set every Linux Rust artifact ships for except
   # x86_64-unknown-linux-gnu. Every host's base shell carries it (see
   # `languages.rust.targets` below and the note above `profiles.linux-cross`).
@@ -111,6 +131,77 @@ in {
   # repository's devenv.nix that needs this Go takes `goPkgs` instead of
   # importing the same Go inputs again and repeating package-set evaluation.
   _module.args.goPkgs = goPkgs;
+
+  imports = [
+    {
+      # Apply after devenv assembles the pinned components: changing component
+      # pins or PATH would create a second toolchain instead of patching it.
+      #
+      # On Darwin, oxalica/rust-overlay's mk-aggregated wraps $out/bin/cargo
+      # with `--prefix DYLD_LIBRARY_PATH : ${curl.out}/lib` so cargo uses Nix
+      # curl instead of Apple's /usr/lib/libcurl.4.dylib (which reads
+      # /private/etc/ssl/openssl.cnf and fails inside sandboxes). Every child
+      # cargo spawns — rustc, build scripts, cargo-nextest, git, mbx, python —
+      # inherits DYLD_LIBRARY_PATH and probes the curl dir on every library
+      # load. Replace the DYLD wrapper with a writable copy of the unwrapped
+      # cargo whose libcurl load command points directly at Nix curl, then
+      # ad-hoc re-sign for arm64.
+      #
+      # When a repository opts in via `smoo.rust.stripStdenvCc = true` (Darwin
+      # Apple linker with languages.c disabled), also strip Nix's stdenv.cc
+      # from target and build-script propagation.
+      options.smoo.rust.stripStdenvCc =
+        lib.mkEnableOption "stripping Nix stdenv.cc from the Darwin Rust toolchain (for Apple linker with languages.c disabled)";
+      options.languages.rust.toolchainPackage = lib.mkOption {
+        apply = toolchain:
+          if pkgs.stdenv.hostPlatform.isDarwin
+          then
+            toolchain.overrideAttrs (previous:
+              {
+                nativeBuildInputs =
+                  (previous.nativeBuildInputs or [])
+                  ++ [
+                    (lib.getBin pkgs.darwin.cctools)
+                    pkgs.darwin.sigtool
+                  ];
+                buildCommand =
+                  (previous.buildCommand or "")
+                  + ''
+                    cargo="$out/bin/cargo"
+                    if [ -f "$cargo" ] && [ ! -L "$cargo" ] && grep -qF "DYLD_LIBRARY_PATH" "$cargo"; then
+                      cargoOriginal="$(sed -n 's/^exec "\([^"]*\)".*/\1/p' "$cargo")"
+                      if [ -z "$cargoOriginal" ] || [ ! -x "$cargoOriginal" ]; then
+                        echo "devenv.smoo.nix: could not locate unwrapped cargo binary from DYLD wrapper $cargo" >&2
+                        exit 1
+                      fi
+                      rm "$cargo"
+                      cp "$cargoOriginal" "$cargo"
+                      chmod u+w "$cargo"
+                      if ! install_name_tool -change \
+                        /usr/lib/libcurl.4.dylib \
+                        "${pkgs.curl.out}/lib/libcurl.4.dylib" \
+                        "$cargo"
+                      then
+                        echo "devenv.smoo.nix: install_name_tool refused to rewrite /usr/lib/libcurl.4.dylib on $cargo (if Mach-O header padding is too short for the store path, switch to @rpath/libcurl.4.dylib with a symlink at \$out/lib/libcurl.4.dylib -> ${pkgs.curl.out}/lib/libcurl.4.dylib)" >&2
+                        exit 1
+                      fi
+                      if ! otool -L "$cargo" | grep -qF "${pkgs.curl.out}/lib/libcurl.4.dylib"; then
+                        echo "devenv.smoo.nix: install_name_tool succeeded on $cargo but otool -L does not reference ${pkgs.curl.out}/lib/libcurl.4.dylib" >&2
+                        exit 1
+                      fi
+                      codesign -f -s - "$cargo"
+                      chmod u-w "$cargo"
+                    fi
+                  '';
+              }
+              // lib.optionalAttrs (config.smoo.rust.stripStdenvCc) {
+                propagatedBuildInputs = lib.remove pkgs.stdenv.cc (previous.propagatedBuildInputs or []);
+                depsHostHostPropagated = lib.remove pkgs.stdenv.cc (previous.depsHostHostPropagated or []);
+              })
+          else toolchain;
+      };
+    }
+  ];
 
   # nixpkgs carries actionlint, not the jdx fork. Supply the immutable upstream
   # release as a normal package, with the same pin in developer shells and CI.
@@ -164,6 +255,132 @@ in {
         };
       };
     })
+    # tidy: single-binary Prettier-compatible formatter replacing Biome format
+    # and Prettier across JS/TS, JSON, HTML, CSS, YAML, Markdown, GraphQL, Vue,
+    # and Handlebars. Pinned from immutable upstream release archives; profile/bin
+    # precedes /usr/bin on PATH so this shadows macOS's HTML /usr/bin/tidy.
+    (_final: prev: let
+      sources = {
+        aarch64-darwin = {
+          target = "aarch64-apple-darwin";
+          hash = "sha256-xuEUPp2II7hmZS97nxKEzDzoN+WINYd2kaGUENsxw0M=";
+        };
+        x86_64-darwin = {
+          target = "x86_64-apple-darwin";
+          hash = "sha256-H7YoQkSUSfeTWmo23l2iQ7FIwbu8QW2Fpa69gYuiovI=";
+        };
+        aarch64-linux = {
+          target = "aarch64-unknown-linux-musl";
+          hash = "sha256-Kc8l5DC+fIcHuKqVhpDMtH26dRO1Vxjo1nfe915O0Y8=";
+        };
+        x86_64-linux = {
+          target = "x86_64-unknown-linux-musl";
+          hash = "sha256-KOCS+QB0eq00qXx4hz2TlLFprkOH9hvqZmCXUrY9I8c=";
+        };
+      };
+      system = prev.stdenv.hostPlatform.system;
+      source = sources.${system} or (throw "tidy: unsupported managed shell platform ${system}");
+    in {
+      tidy = prev.stdenvNoCC.mkDerivation rec {
+        pname = "tidy";
+        version = "2.1.1";
+        src = prev.fetchurl {
+          url = "https://github.com/lukeed/tidy/releases/download/v${version}/tidy-${source.target}.tar.gz";
+          inherit (source) hash;
+        };
+        sourceRoot = ".";
+        dontConfigure = true;
+        dontBuild = true;
+        # Preserve the upstream signed macOS executable and static musl binary.
+        dontFixup = true;
+        installPhase = ''
+          runHook preInstall
+          install -Dm755 tidy "$out/bin/tidy"
+          runHook postInstall
+        '';
+        meta = {
+          description = "Fast multi-language code formatter";
+          homepage = "https://github.com/lukeed/tidy";
+          license = lib.licenses.mit;
+          mainProgram = "tidy";
+          platforms = builtins.attrNames sources;
+        };
+      };
+    })
+    # Bun, one build for every managed repository: a runtime is part of a cache
+    # key and of what a test observes, so it is not pinned per repository.
+    #
+    # A daily canary, because no Bun release has what the fleet needs:
+    # - `bun lint` exists in canary builds only (oven-sh/bun#46438).
+    # - On macOS, 1.4.5 and earlier never reap a Bun.spawn child whose exit
+    #   arrives during a nested event-loop tick: the child stays a zombie and
+    #   `exited` never settles (oven-sh/bun#45365, #45527). Bun main has the fix
+    #   at bd92f9bef; this canary is commit d82a8a7b9, 17 commits later.
+    #
+    # The archives are the npm registry's per-platform packages: a published
+    # version is immutable there and the hashes below are the registry's own
+    # integrity values. GitHub's `canary` release is a rolling tag, so it is
+    # never fetched. Everything else is nixpkgs' derivation (autoPatchelf on
+    # Linux, the ICU relink and re-sign on macOS): it takes `src` and its
+    # platforms from `passthru.sources`, and an npm archive unpacks to
+    # package/bin/bun where a release zip unpacks to ./bun.
+    # The systems are nixpkgs' own three: the locked nixpkgs evaluates no
+    # package set for x86_64-darwin.
+    #
+    # devenv applies a repository's input overlays before this module's, so
+    # overlay order cannot decide whether a repository keeps its own `bun` (and
+    # overriding `prev.bun` would rewrite a repository's own source build
+    # instead of nixpkgs' package). `smooBun` therefore builds from nixpkgs' own
+    # bun expression directly, so no overlay changes it, and `bun` is set to
+    # `smooBun` only where `prev.bun` is still nixpkgs' own derivation: a
+    # repository that builds its own runtime Bun keeps it, while SMOO_LINT_BUN
+    # below always runs `smooBun` so lint and its built-in rules stay one pin
+    # across every managed repository. Where no repository replaces `bun`, `bun`
+    # and `smooBun` are one store path: one Bun, fetched once.
+    #
+    # `bun --version` of this build prints 1.4.6, the release it precedes, and
+    # that is what `packageManager` names. When Bun 1.4.6 is released, pin that
+    # release here; `packageManager` then stays as it is.
+    (_final: prev: let
+      nixpkgsBun = prev.callPackage (prev.path + "/pkgs/by-name/bu/bun/package.nix") {};
+      smooBun = nixpkgsBun.overrideAttrs (finalAttrs: previous: {
+        version = "1.4.5-canary.20261127.1";
+        # nixpkgs warns when `version` changes and `src` is not set beside it.
+        # Here `src` follows `passthru.sources`, as the derivation defines it.
+        __intentionallyOverridingVersion = true;
+        sourceRoot = "package/bin";
+        passthru =
+          previous.passthru
+          // {
+            sources = lib.mapAttrs (_system: source:
+              prev.fetchurl {
+                url = "https://registry.npmjs.org/@oven/bun-${source.platform}/-/bun-${source.platform}-${finalAttrs.version}.tgz";
+                inherit (source) hash;
+              }) {
+              aarch64-darwin = {
+                platform = "darwin-aarch64";
+                hash = "sha512-wErlyMFvEHDUBiFyhIMqxIh3UgTBG1B0M9YAi1e9WOz1cBg6gKda4e9WzgSY/3Vu3X/y32ZZqW0BuRlyitLNfQ==";
+              };
+              aarch64-linux = {
+                platform = "linux-aarch64";
+                hash = "sha512-yiC5J03ZGTIFBaVJjh4c5bEcggg1jaHo5aGnGKY8uZUWKCrp9gM+kOQ5wcAPihnfEjlB78VD4LK9C6P5Z6ZlmA==";
+              };
+              x86_64-linux = {
+                # The baseline build, as nixpkgs' own x86_64-linux source: it
+                # runs on a CPU without AVX2.
+                platform = "linux-x64-baseline";
+                hash = "sha512-OC4tNbC9kTzbiQCG8V0maAxTS4XejZJwJfLQbpURq57dtBOtnaJr/BrQTXU+R4hUp40iMnC3hU6uyU0liO91WQ==";
+              };
+            };
+          };
+      });
+    in {
+      bun =
+        if (prev.bun.drvPath or null) == nixpkgsBun.drvPath
+        then smooBun
+        else prev.bun;
+      inherit smooBun;
+    })
   ];
 
   env = lib.mkMerge [
@@ -192,6 +409,13 @@ in {
       # reads only "false" as off (project-graph/plugins/isolation/enabled.js).
       NX_ISOLATE_PLUGINS = "false";
       SMOO_TYPECHECK_TSC = "${typecheckTsc}/bin/tsc";
+      # The lint Bun the inferred `lint` runs and keys by store path: the
+      # managed Bun of the overlay above, even where a repository's `bun` is
+      # its own build.
+      SMOO_LINT_BUN = "${pkgs.smooBun}/bin/bun";
+      # The pinned tidy formatter the inferred `lint` runs and keys by store
+      # path, so a tidy bump re-keys every lint target cleanly.
+      SMOO_TIDY = "${pkgs.tidy}/bin/tidy";
     }
     # Playwright's downloaded Ubuntu browser has no runtime closure on NixOS
     # (CI reached the executable, then failed loading libglib-2.0.so.0). Use
@@ -349,7 +573,7 @@ in {
   # comment that rots.
   #
   # It needs its own input because the fleet's nixpkgs does not carry that patch:
-  # devenv-nixpkgs rolling has no Go 1.27, while ttsc 0.37.1 vendors go1.27.4.
+  # devenv-nixpkgs rolling has no Go 1.27, while ttsc 0.38.1 vendors go1.27.4.
   # Same idiom, and same reason, for any single-package pin — one leaf package
   # from a nixpkgs that has it, lock-pinned, prebuilt, rather than a fleet-wide
   # bump that would move rustc, bun and node too. Not every pairing is
@@ -390,8 +614,20 @@ in {
   packages =
     [
       goPkgs.go_1_27
+      # The pinned native TypeScript compiler and its Go module source enter the
+      # devenv profile (profile/bin/tsc and profile/tsc) so ttsc-env.sh can name
+      # both by checkout path inside the shell and from git hooks outside it.
+      typecheckTsc
+      typecheckTscSource
       pkgs.nodejs_26
       pkgs.binaryen
+      # The managed Bun of the overlay above: shell entry, the git hooks and
+      # every repository's `bun` commands run it.
+      pkgs.bun
+      smooLintBunBin
+      # The pinned tidy formatter: profile/bin precedes /usr/bin on PATH so it
+      # shadows macOS's HTML /usr/bin/tidy in shells and git hooks alike.
+      pkgs.tidy
       # Smoo's GitHub Actions validator uses the managed prebuilt package above.
       pkgs.jactionlint
       # Keep jactionlint's default shell and Python checks in the same pinned closure.
@@ -594,14 +830,16 @@ in {
     #    6 API, so the two must be named separately.
     # 4. ttsc caches its plugin binaries in the checkout's .cache/ttsc-plugins (the
     #    path the CI ttsc-plugin cache restores, and the output a repository's
-    #    plugin build target declares), its Go build cache in .cache/ttsc/go-build,
-    #    a directory of its own outside that output, so
-    #    `ttsc clean` can reclaim it: ttsc never deletes a GOCACHE it did not
-    #    resolve itself, and sharing GOCACHE once left 35G nothing could empty.
-    #    GOFLAGS carries -trimpath, Go's stable way to keep absolute build paths
-    #    out of an artifact. A value the caller exported wins for each. Where Go
-    #    and the machine-wide caches live otherwise is the host's or the
-    #    sandbox's business, not this shell's.
+    #    plugin build target declares). Its Go build cache is the host's,
+    #    $HOME/.cache/ttsc/go-build: one cache serves every checkout's shared Go
+    #    dependencies; each plugin host's own packages still compile per
+    #    checkout. It is a directory of ttsc's own, so "ttsc clean" can reclaim
+    #    it: ttsc never deletes a GOCACHE it did not resolve itself, and sharing
+    #    GOCACHE once left 35G nothing could empty. GOFLAGS carries -trimpath,
+    #    Go's stable way to keep absolute build paths out of an artifact. A
+    #    value the caller exported wins for each. Where Go and the machine-wide
+    #    caches live otherwise is the host's or the sandbox's business, not this
+    #    shell's.
     # 5. Dependencies are installed by the smoo:install and smoo:cargo-fetch
     #    tasks above, which devenv runs before this prologue; the prologue only
     #    activates what they installed.

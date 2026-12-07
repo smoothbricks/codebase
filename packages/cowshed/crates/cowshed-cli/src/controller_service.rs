@@ -116,6 +116,9 @@ pub async fn serve_runtime(
     backend: GatewayStoreBackend,
     socket: OwnedFd,
 ) -> Result<()> {
+    // No operator stands behind an embedder to choose `kill`: its ensures wait out a supervisor
+    // of another build as a land step does (11_shell.md, "Draining a supervisor of another build").
+    runtime.wait_out_other_builds();
     let authority = ConnectionAuthority::Coordinator {
         repo_id: runtime.descriptor().repo_id.clone(),
     };

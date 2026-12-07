@@ -1,7 +1,6 @@
 import { createHash, type Hash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join, posix } from 'node:path';
-
 import { globIndexedFiles } from './workspace-index.js';
 
 /**

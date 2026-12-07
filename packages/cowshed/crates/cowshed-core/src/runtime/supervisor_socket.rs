@@ -37,8 +37,6 @@ use crate::api::dto::{
     JobJournalCursor, JobRecord, JobState, JobTailLimits, OutputPublication, RunSandboxMode,
     ScriptCommand, Sha256Digest, StdinSource, TraceContext, WorkspacePath,
 };
-#[cfg(not(target_os = "macos"))]
-use crate::api::process::JobSubtreeRefusal;
 use crate::api::process::{
     JobProcessEvent, JobSubtreeAdmission, JobSubtreeHandle, JobSubtreeRetirement,
 };
@@ -50,6 +48,15 @@ use crate::storage::job_artifact::StreamKind;
 use cowshed_os::deadline::{self, Occupant, PeerStream, Progress, Silent, WaitError, occupant};
 use cowshed_os::flock::{self, LeaseMode, NamedLeaseError};
 use cowshed_os::fork_lock::Fenced;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
 
 /// The identity of a cowshed build: the Mach-O `LC_UUID` the linker derives from the image's
 /// contents on macOS, the SHA-256 of the executable elsewhere. Two binaries share one only when
@@ -64,7 +71,7 @@ impl BuildId {
     /// This process's build: read once, from the image this code was linked into.
     pub fn current() -> Result<&'static Self> {
         static CURRENT: std::sync::LazyLock<std::result::Result<BuildId, String>> =
-            std::sync::LazyLock::new(|| image_build_id().map(BuildId));
+            std::sync::LazyLock::new(|| platform::image_build_id().map(BuildId));
         CURRENT.as_ref().map_err(|reason| {
             CowshedError::internal(format!("cannot identify this cowshed build: {reason}"))
         })
@@ -84,65 +91,6 @@ impl std::fmt::Display for BuildId {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.0)
     }
-}
-
-/// The `LC_UUID` of the Mach-O image holding this function, as 32 lowercase hex digits.
-#[cfg(target_os = "macos")]
-fn image_build_id() -> std::result::Result<String, String> {
-    const MH_MAGIC_64: u32 = 0xfeed_facf;
-    const LC_UUID: u32 = 0x1b;
-    /// `mach_header_64`: magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds, flags, reserved.
-    const HEADER_BYTES: usize = 32;
-    const NCMDS_OFFSET: usize = 16;
-    let mut info = std::mem::MaybeUninit::<libc::Dl_info>::uninit();
-    // SAFETY: `dladdr` fills `info` for an address inside a loaded image, and a function of this
-    // image is one; it returns 0 and leaves `info` unwritten otherwise.
-    if unsafe { libc::dladdr(image_build_id as *const libc::c_void, info.as_mut_ptr()) } == 0 {
-        return Err("dladdr found no image holding this code".to_owned());
-    }
-    // SAFETY: `dladdr` returned non-zero, so it initialized `info`.
-    let base = unsafe { info.assume_init() }
-        .dli_fbase
-        .cast::<u8>()
-        .cast_const();
-    if base.is_null() {
-        return Err("dladdr named no image header".to_owned());
-    }
-    let word = |offset: usize| {
-        // SAFETY: every offset read lies inside the image's header or its load commands, which
-        // dyld maps with the image for its whole lifetime; `read_unaligned` needs no alignment.
-        unsafe { base.add(offset).cast::<u32>().read_unaligned() }
-    };
-    if word(0) != MH_MAGIC_64 {
-        return Err(format!(
-            "the image header is not 64-bit Mach-O (magic {:#x})",
-            word(0)
-        ));
-    }
-    let mut offset = HEADER_BYTES;
-    for _ in 0..word(NCMDS_OFFSET) {
-        let (command, size) = (word(offset), word(offset + 4));
-        if command == LC_UUID {
-            // SAFETY: `uuid_command` is its 8-byte header, then the 16-byte UUID.
-            let uuid = unsafe { std::slice::from_raw_parts(base.add(offset + 8), 16) };
-            return Ok(uuid.iter().map(|byte| format!("{byte:02x}")).collect());
-        }
-        offset += size as usize;
-    }
-    Err("the image carries no LC_UUID".to_owned())
-}
-
-/// The SHA-256 of the executable, read through `/proc/self/exe`, which names the executed file
-/// even after its path is replaced. Read once per process.
-#[cfg(not(target_os = "macos"))]
-fn image_build_id() -> std::result::Result<String, String> {
-    use sha2::Digest as _;
-    let mut image = std::fs::File::open("/proc/self/exe")
-        .map_err(|error| format!("cannot open /proc/self/exe: {error}"))?;
-    let mut hasher = sha2::Sha256::new();
-    io::copy(&mut image, &mut hasher)
-        .map_err(|error| format!("cannot read /proc/self/exe: {error}"))?;
-    Ok(Sha256Digest::from_bytes(hasher.finalize().into()).to_hex())
 }
 
 /// How long a commitments read waits for one to arrive before answering empty.
@@ -180,6 +128,13 @@ pub fn socket_path(
         .join(format!("{}.sock", &digest[..SOCKET_DIGEST_HEX]))
 }
 
+fn is_hex_digest(bytes: &[u8]) -> bool {
+    bytes.len() == SOCKET_DIGEST_HEX
+        && bytes
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Whether `name`, an entry of the store's `run` directory, is a workspace supervisor's socket:
 /// exactly the name [`socket_path`] gives one, its digest's first 32 lowercase hex digits and then
 /// `.sock`. Nothing else there is one: not the manager's `manager.sock`, not a supervisor's
@@ -189,12 +144,31 @@ pub fn is_socket_name(name: &OsStr) -> bool {
     use std::os::unix::ffi::OsStrExt as _;
     name.as_bytes()
         .strip_suffix(b".sock")
-        .is_some_and(|digest| {
-            digest.len() == SOCKET_DIGEST_HEX
-                && digest
-                    .iter()
-                    .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-        })
+        .is_some_and(is_hex_digest)
+}
+
+/// Whether `name` is a socket file managed through [`bind`]: a workspace supervisor socket
+/// (`<digest>.sock`), its membership twin (`<digest>.members.sock`), or `manager.sock`.
+pub(crate) fn is_managed_socket_name(name: &OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bytes = name.as_bytes();
+    if bytes == b"manager.sock" {
+        return true;
+    }
+    if let Some(prefix) = bytes.strip_suffix(b".members.sock") {
+        return is_hex_digest(prefix);
+    }
+    bytes.strip_suffix(b".sock").is_some_and(is_hex_digest)
+}
+
+/// The paired socket file name for a socket lease entry of `<store>/run`:
+/// `<digest>.sock.lock` -> `<digest>.sock`, `<digest>.members.sock.lock` ->
+/// `<digest>.members.sock`, and `manager.sock.lock` -> `manager.sock`.
+pub(crate) fn lease_socket_name(name: &OsStr) -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    let socket = name.as_bytes().strip_suffix(b".lock")?;
+    let socket = std::ffi::OsString::from_vec(socket.to_vec());
+    is_managed_socket_name(&socket).then_some(socket)
 }
 /// Only the membership endpoint is exported to admitted children, never coordinator authority.
 pub const MEMBERSHIP_SOCKET_ENV: &str = "COWSHED_SUPERVISOR_SOCKET";
@@ -248,16 +222,29 @@ enum Request {
 
 /// A job the supervisor has not concluded, as `gateway status` counts it.
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct LiveJobWire {
     class: ExecClass,
     state: JobState,
+    #[serde(
+        default,
+        skip_serializing_if = "super::supervisor::JobGatePriority::is_default"
+    )]
+    gate_priority: super::supervisor::JobGatePriority,
 }
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct HelloWire {
     build: BuildId,
     authority: AuthorityWire,
+    pid: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HelloAnswer {
+    authority: AuthorityAnswer,
     pid: u32,
 }
 
@@ -269,6 +256,30 @@ pub(super) struct AuthorityWire {
     workspace_incarnation: crate::metadata::WorkspaceIncarnation,
     grant_revision: u64,
     lifecycle_revision: u64,
+}
+
+/// Reader projection of [`AuthorityWire`] for answers the client decodes from a supervisor
+/// (11_shell.md, "Protocol"); requests decoded by the supervisor stay strict via [`AuthorityWire`].
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthorityAnswer {
+    repo_id: crate::repository::RepoId,
+    workspace: crate::metadata::WorkspaceName,
+    workspace_incarnation: crate::metadata::WorkspaceIncarnation,
+    grant_revision: u64,
+    lifecycle_revision: u64,
+}
+
+impl From<AuthorityAnswer> for WorkspaceAuthoritySnapshot {
+    fn from(wire: AuthorityAnswer) -> Self {
+        Self {
+            repo_id: wire.repo_id,
+            workspace: wire.workspace,
+            workspace_incarnation: wire.workspace_incarnation,
+            grant_revision: wire.grant_revision,
+            lifecycle_revision: wire.lifecycle_revision,
+        }
+    }
 }
 
 impl From<&WorkspaceAuthoritySnapshot> for AuthorityWire {
@@ -367,6 +378,7 @@ enum Call {
         build_volume: Option<PathBuf>,
     },
     ShellPool,
+    ScriptRuntime,
     TraceHealth,
     #[serde(rename_all = "camelCase")]
     ListeningPorts {
@@ -454,6 +466,7 @@ impl Call {
             Self::ProcessEvents { .. } => "process-events",
             Self::AsIs { .. } => "as-is",
             Self::ShellPool => "shell-pool",
+            Self::ScriptRuntime => "script-runtime",
             Self::TraceHealth => "trace-health",
             Self::ListeningPorts { .. } => "listening-ports",
             Self::JobByKey { .. } => "job-by-key",
@@ -505,6 +518,57 @@ struct SessionWire {
     name: Option<String>,
 }
 
+/// Reader projection of [`SessionWire`] for `OpenSession` answers; requests decoded by the
+/// supervisor stay strict via [`SessionWire`].
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SessionAnswer {
+    identity: u64,
+    name: Option<String>,
+}
+
+/// Reader projection of [`JobSubtreeHandle`] for membership answers; public API validation stays
+/// strict on [`JobSubtreeHandle`].
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SubtreeHandleAnswer {
+    job_id: JobId,
+    index: u32,
+    incarnation: String,
+}
+
+/// Reader projection of [`JobSubtreeAdmission`] for membership answers; public API validation stays
+/// strict on [`JobSubtreeAdmission`].
+#[derive(Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+enum SubtreeAdmissionAnswer {
+    Admitted {
+        handle: SubtreeHandleAnswer,
+    },
+    Refused {
+        reason: crate::api::process::JobSubtreeRefusal,
+    },
+}
+
+impl From<SubtreeAdmissionAnswer> for JobSubtreeAdmission {
+    fn from(wire: SubtreeAdmissionAnswer) -> Self {
+        match wire {
+            SubtreeAdmissionAnswer::Admitted { handle } => Self::Admitted {
+                handle: JobSubtreeHandle {
+                    job_id: handle.job_id,
+                    index: handle.index,
+                    incarnation: handle.incarnation,
+                },
+            },
+            SubtreeAdmissionAnswer::Refused { reason } => Self::Refused { reason },
+        }
+    }
+}
+
 impl From<&SessionToken> for SessionWire {
     fn from(session: &SessionToken) -> Self {
         Self {
@@ -528,6 +592,10 @@ struct ExecWire {
     stderr_copy: Option<OutputPublication>,
     admission_key: Option<AdmissionKey>,
     class: ExecClass,
+    /// The land process running a gate job (05_gateway.md "A land's gate takes tokens back");
+    /// omitted when absent, so a supervisor built before the field still decodes the call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lander: Option<crate::api::dto::JobLander>,
     want: Option<NonZeroUsize>,
     /// Whether the job is held (05_gateway.md "Held jobs"), omitted when it is not, so a supervisor
     /// built before the field still decodes the call.
@@ -566,9 +634,14 @@ impl AdmissionSource {
     /// interactive and either resident's work in the workspace sandbox and nothing else -- none of
     /// them claims anything a worker may not -- and anything more is refused as the typed
     /// class-not-permitted error, before any record or process exists.
-    pub fn admit(self, class: ExecClass, scope: ExecScope) -> Result<()> {
-        match (self, class, scope) {
-            (Self::Coordinator, _, _)
+    pub fn admit(
+        self,
+        class: ExecClass,
+        scope: ExecScope,
+        lander: Option<crate::api::dto::JobLander>,
+    ) -> Result<()> {
+        match (self, class, scope, lander) {
+            (Self::Coordinator, _, _, _)
             | (
                 Self::Worker,
                 ExecClass::Background
@@ -576,8 +649,9 @@ impl AdmissionSource {
                 | ExecClass::Resident
                 | ExecClass::InteractiveResident,
                 ExecScope::Workspace,
+                None,
             ) => Ok(()),
-            (Self::Worker, _, _) => Err(CowshedError::class_not_permitted(class, scope)),
+            (Self::Worker, _, _, _) => Err(CowshedError::class_not_permitted(class, scope)),
         }
     }
 }
@@ -599,7 +673,7 @@ enum StdinWire {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct SessionSnapshotWire {
     identity: u64,
     name: Option<String>,
@@ -609,14 +683,14 @@ struct SessionSnapshotWire {
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct LogChunkWire {
     next_offset: u64,
     eof: bool,
 }
 
 #[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 enum Response {
     Ok {
         value: serde_json::Value,
@@ -632,7 +706,7 @@ enum Response {
 /// What a call still being answered says each heartbeat: how many it has said, for a call about
 /// a job that job as the supervisor's actor last published it, and that actor.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ProgressWire {
     seq: u64,
     job: Option<JobPulse>,
@@ -644,15 +718,17 @@ struct ProgressWire {
 /// turn that holds a call up names itself here, and one that never ends shows a `forMs` that
 /// keeps rising while the turn count stays put.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct ActorPulse {
     turns: u64,
     busy: Option<TurnBusy>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    gate_active: bool,
 }
 
 /// The turn an actor is in: the command or event it handles, and for how long so far.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 struct TurnBusy {
     turn: String,
     for_ms: u64,
@@ -667,21 +743,29 @@ struct Pulse {
 
 /// A job as a heartbeat reports it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub(crate) struct JobPulse {
     pub(crate) job_id: JobId,
     state: JobState,
     /// How many processes of the job's group its latest sample found running; absent before the
     /// job's first sample.
     members: Option<usize>,
+    /// Per-job land-gate withdrawal and `PRIO_DARWIN_BG` state (05_gateway.md "A land's gate takes
+    /// tokens back").
+    #[serde(
+        default,
+        skip_serializing_if = "super::supervisor::JobGatePriority::is_default"
+    )]
+    pub(crate) gate_priority: super::supervisor::JobGatePriority,
 }
 
 impl JobPulse {
-    pub(crate) fn of(info: &JobInfo) -> Self {
+    pub(crate) fn of(info: &JobInfo, gate_priority: super::supervisor::JobGatePriority) -> Self {
         Self {
             job_id: info.job_id,
             state: info.state,
             members: info.resources.as_ref().map(|sample| sample.members.len()),
+            gate_priority,
         }
     }
 
@@ -769,6 +853,7 @@ fn pulse(supervisor: &WorkspaceSupervisorHandle, job: Option<JobId>) -> Result<P
                 turn: turn.kind.to_owned(),
                 for_ms: u64::try_from(turn.since.elapsed().as_millis()).unwrap_or(u64::MAX),
             }),
+            gate_active: liveness.gate_active(),
         },
     })
 }
@@ -1072,27 +1157,70 @@ type Streams = Arc<Mutex<BTreeMap<JobId, mpsc::Sender<io::Result<Bytes>>>>>;
 /// workspace's grants and compile the profile for them.
 pub type Advances = mpsc::Sender<oneshot::Sender<Result<WorkspaceAuthoritySnapshot>>>;
 
+/// Exclusive custody of a socket's named file lease (`<socket>.lock`). Dropping it unlinks the
+/// lease file under the held lock after verifying the name still names the locked inode, and then
+/// closes the fenced descriptor to release the flock (11_shell.md "Protocol").
+#[derive(Debug)]
+#[must_use = "dropping the socket lease unlinks and releases it"]
+pub(crate) struct SocketLease {
+    /// Held parent directory so the unlink cannot follow a replaced parent.
+    directory: std::fs::File,
+    /// Lease file leaf name beneath `directory`.
+    name: CString,
+    /// Full path, for diagnostics only.
+    path: PathBuf,
+    /// Locked descriptor, declared last so it drops — releasing the flock — only after
+    /// `Drop::drop` has unlinked the name under the lock.
+    file: Fenced<std::fs::File>,
+}
+
+impl Drop for SocketLease {
+    fn drop(&mut self) {
+        match flock::names_file(&self.directory, &self.name, &self.file) {
+            Ok(true) => {
+                if let Err(error) = flock::unlink_at(&self.directory, &self.name, 0)
+                    && error.kind() != io::ErrorKind::NotFound
+                {
+                    cowshed_os::eprintln!(
+                        "cowshed: cannot remove released socket lease {}: {error}",
+                        self.path.display()
+                    );
+                }
+            }
+            Ok(false) => {}
+            Err(error) => cowshed_os::eprintln!(
+                "cowshed: cannot inspect released socket lease {}: {error}",
+                self.path.display()
+            ),
+        }
+    }
+}
+
 /// Shared custody of one supervisor socket's existing fenced file lease.
 ///
-/// The last drop releases that flock. Cloning does not take a new lock, path, or marker.
+/// The last drop unlinks the lease file under the lock and releases that flock. Cloning does not
+/// take a new lock, path, or marker.
 #[derive(Clone, Debug)]
 #[must_use = "dropping the last clone releases the supervisor socket lease"]
 pub struct PublicationLease {
-    _lease: Arc<Fenced<std::fs::File>>,
+    _lease: Arc<SocketLease>,
 }
 
 /// Exclusive ownership of a workspace's supervisor socket, held while serving it or changing
-/// its substrate. The persistent file lease, the inode its name names, serializes binders; an older build is drained before
-/// a new build binds, and the occupant probe still refuses any live inherited listener. The
-/// listener and the lease are fenced: once either is closed, no child still being spawned holds
-/// it, so the next binder finds the socket stopped and the lease free (`fork_lock`), unless a
-/// [`PublicationLease`] still shares that same lease.
+/// its substrate. The named file lease, the inode its name names, serializes binders; an older
+/// build is drained before a new build binds, and the occupant probe still refuses any live
+/// inherited listener. The listener and the lease are fenced: once either is closed, no child
+/// still being spawned holds it, so the next binder finds the socket stopped and the lease free
+/// (`fork_lock`), unless a [`PublicationLease`] still shares that same lease. When the last owner
+/// of the lease drops — after `Drop::drop` removes the socket inode and drain report and after
+/// `listener` closes — [`SocketLease::drop`] unlinks the lease file under the lock before
+/// releasing it.
 #[derive(Debug)]
 #[must_use = "hold the socket until serving or the workspace mutation has finished"]
 pub struct BoundSocket {
     pub(super) listener: Fenced<UnixListener>,
     /// The socket flock, shared with every [`PublicationLease`] taken from it.
-    _lease: Arc<Fenced<std::fs::File>>,
+    _lease: Arc<SocketLease>,
     /// Where its socket file is: the workspace's socket path once published, a private name
     /// before.
     path: PathBuf,
@@ -1108,7 +1236,6 @@ impl BoundSocket {
     }
 
     /// Another owner of this socket's fenced file lease: the same flock, not a new lock.
-    #[cfg(target_os = "macos")]
     #[must_use = "hold it until the group-ledger writer drops it after its final snapshot"]
     pub(crate) fn publication_lease(&self) -> PublicationLease {
         PublicationLease {
@@ -1278,27 +1405,32 @@ fn lease_error<L>(
 fn take_lease(
     path: &Path,
     open: impl FnMut(&std::fs::File, &std::ffi::CStr) -> io::Result<Fenced<std::fs::File>>,
-) -> Result<Option<Fenced<std::fs::File>>> {
+) -> Result<Option<SocketLease>> {
     let (directory, lease, name) = lease_name(path)?;
-    flock::lock_named(
+    match flock::lock_named(
         || cowshed_os::fsio::open_directory_nofollow(directory),
         &name,
         LeaseMode::Exclusive,
         open,
-    )
-    .map(|taken| taken.map(|(_, lease)| lease))
-    .map_err(|error| {
-        lease_error(path, &lease, error, |error| {
+    ) {
+        Ok(Some((directory, file))) => Ok(Some(SocketLease {
+            directory,
+            name,
+            path: lease,
+            file,
+        })),
+        Ok(None) => Ok(None),
+        Err(error) => Err(lease_error(path, &lease, error, |error| {
             socket_error(path, "lock the socket lease of", error)
-        })
-    })
+        })),
+    }
 }
 
 /// The lease beside the socket at `path`, taken as [`take_lease`] takes it but as a waiter
 /// ([`flock::lock_named_within`]) within the no-progress bound
 /// ([`cowshed_os::test_backstop::NO_PROGRESS`]), once, with no retry. A holder past the bound is
 /// refused as [`bind`] refuses one, named as `census` reads it.
-fn await_lease(path: &Path, census: &CensusScope) -> Result<Fenced<std::fs::File>> {
+fn await_lease(path: &Path, census: &CensusScope) -> Result<SocketLease> {
     let (directory, lease, name) = lease_name(path)?;
     let deadline = cowshed_os::deadline::start(
         "supervisor-socket-lease",
@@ -1307,17 +1439,21 @@ fn await_lease(path: &Path, census: &CensusScope) -> Result<Fenced<std::fs::File
             cowshed_os::test_backstop::NO_PROGRESS,
         ),
     );
-    flock::lock_named_within(
+    match flock::lock_named_within(
         || cowshed_os::fsio::open_directory_nofollow(directory),
         &name,
         &lease,
         &deadline,
         |lock| crate::held_lock::holders(census, lock),
         flock::open_lock,
-    )
-    .map(|(_, lease)| lease)
-    .map_err(|error| {
-        lease_error(path, &lease, error, |error| match error {
+    ) {
+        Ok((directory, file)) => Ok(SocketLease {
+            directory,
+            name,
+            path: lease,
+            file,
+        }),
+        Err(error) => Err(lease_error(path, &lease, error, |error| match error {
             flock::LockError::Expired(expired) => CowshedError::conflict(
                 format!(
                     "a supervisor or lifecycle operation owns {}: {expired}",
@@ -1328,15 +1464,15 @@ fn await_lease(path: &Path, census: &CensusScope) -> Result<Fenced<std::fs::File
             flock::LockError::Io { source, .. } => {
                 socket_error(path, "lock the socket lease of", source)
             }
-        })
-    })
+        })),
+    }
 }
 
 /// The lease of the supervisor socket at `path`, taken without waiting while no supervisor
 /// serves it, so that none binds there until it is dropped; `None` while a supervisor serves it
 /// or another lifecycle operation holds the lease. Making room for an attach detaches a workspace
 /// only under it (media_room.rs).
-pub(crate) fn lease_unserved(path: &Path) -> Result<Option<Fenced<std::fs::File>>> {
+pub(crate) fn lease_unserved(path: &Path) -> Result<Option<SocketLease>> {
     let Some(lease) = take_lease(path, flock::open_lock)? else {
         return Ok(None);
     };
@@ -1345,6 +1481,98 @@ pub(crate) fn lease_unserved(path: &Path) -> Result<Option<Fenced<std::fs::File>
     {
         Occupant::Live => Ok(None),
         Occupant::Absent | Occupant::Stopped => Ok(Some(lease)),
+    }
+}
+
+/// Sweep an orphan socket lease file `lease_name` in `run` whose paired `socket_name` is absent,
+/// under the named-lease protocol without creating or following links: open no-follow without
+/// `O_CREAT`, try the exclusive lock non-blocking, recheck that `lease_name` still names the
+/// locked inode and that `socket_name` is still absent, and unlink while holding the lock.
+pub(crate) fn sweep_orphan_lease(run: &Path, lease_name: &OsStr, socket_name: &OsStr) {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let (Ok(lease_cstr), Ok(socket_cstr)) = (
+        CString::new(lease_name.as_bytes()),
+        CString::new(socket_name.as_bytes()),
+    ) else {
+        return;
+    };
+    let directory = match cowshed_os::fsio::open_directory_nofollow(run) {
+        Ok(directory) => directory,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+        Err(error) => {
+            cowshed_os::eprintln!(
+                "cowshed: cannot open {} to sweep orphan lease {}: {error}",
+                run.display(),
+                run.join(lease_name).display()
+            );
+            return;
+        }
+    };
+    let file = match flock::open_existing_lock(&directory, &lease_cstr) {
+        Ok(Some(file)) => file,
+        Ok(None) => return,
+        Err(error) => {
+            cowshed_os::eprintln!(
+                "cowshed: kept orphan lease {}: {error}",
+                run.join(lease_name).display()
+            );
+            return;
+        }
+    };
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => return,
+        Err(std::fs::TryLockError::Error(error)) => {
+            cowshed_os::eprintln!(
+                "cowshed: cannot lock orphan lease {}: {error}",
+                run.join(lease_name).display()
+            );
+            return;
+        }
+    }
+    match flock::names_file(&directory, &lease_cstr, &file) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            cowshed_os::eprintln!(
+                "cowshed: cannot inspect orphan lease {}: {error}",
+                run.join(lease_name).display()
+            );
+            return;
+        }
+    }
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `directory` and NUL-terminated `socket_cstr` outlive the call;
+    // AT_SYMLINK_NOFOLLOW checks the entry itself without following links.
+    if unsafe {
+        libc::fstatat(
+            directory.as_raw_fd(),
+            socket_cstr.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } == 0
+    {
+        return;
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() != io::ErrorKind::NotFound {
+        cowshed_os::eprintln!(
+            "cowshed: cannot inspect socket {} before sweeping orphan lease {}: {error}",
+            run.join(socket_name).display(),
+            run.join(lease_name).display()
+        );
+        return;
+    }
+    if let Err(error) = flock::unlink_at(&directory, &lease_cstr, 0)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        cowshed_os::eprintln!(
+            "cowshed: cannot remove orphan lease {}: {error}",
+            run.join(lease_name).display()
+        );
     }
 }
 
@@ -1384,7 +1612,7 @@ pub async fn bind_released(path: &Path, census: &CensusScope) -> Result<BoundSoc
 }
 
 /// Bind the supervisor's socket at `path` under `lease`, its lease, already held.
-fn bind_leased(path: &Path, lease: Fenced<std::fs::File>) -> Result<BoundSocket> {
+fn bind_leased(path: &Path, lease: SocketLease) -> Result<BoundSocket> {
     use std::os::unix::fs::PermissionsExt as _;
     let directory = path.parent().ok_or_else(|| {
         CowshedError::internal(format!(
@@ -2529,41 +2757,25 @@ async fn serve_membership_call(
     Ok(Retirement::Serving)
 }
 
+/// Answer a membership request for the connection's own process, as the kernel names it.
 async fn membership_request(
     stream: &UnixStream,
     supervisor: &WorkspaceSupervisorHandle,
     request: MembershipRequest,
 ) -> Result<serde_json::Value> {
-    #[cfg(target_os = "macos")]
-    {
-        let peer = super::job_groups::Process::of_socket_peer(stream).map_err(|error| {
-            CowshedError::environment_missing(
-                format!("cannot authenticate membership socket peer: {error}"),
-                "request a subtree capability while its process is alive",
-            )
-        })?;
-        match request {
-            MembershipRequest::SubtreeHandle => to_value(&supervisor.subtree_handle(peer).await?),
-            MembershipRequest::RetireDescendants { handle, grace_ms } => to_value(
-                &supervisor
-                    .retire_descendants(peer, handle, std::time::Duration::from_millis(grace_ms))
-                    .await?,
-            ),
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (stream, supervisor);
-        match request {
-            MembershipRequest::SubtreeHandle => to_value(&JobSubtreeAdmission::Refused {
-                reason: JobSubtreeRefusal::FoldUnavailable,
-            }),
-            MembershipRequest::RetireDescendants { .. } => {
-                to_value(&JobSubtreeRetirement::Refused {
-                    reason: JobSubtreeRefusal::FoldUnavailable,
-                })
-            }
-        }
+    let peer = crate::runtime::job_groups::Process::of_socket_peer(stream).map_err(|error| {
+        CowshedError::environment_missing(
+            format!("cannot authenticate membership socket peer: {error}"),
+            "request a subtree capability while its process is alive",
+        )
+    })?;
+    match request {
+        MembershipRequest::SubtreeHandle => to_value(&supervisor.subtree_handle(peer).await?),
+        MembershipRequest::RetireDescendants { handle, grace_ms } => to_value(
+            &supervisor
+                .retire_descendants(peer, handle, std::time::Duration::from_millis(grace_ms))
+                .await?,
+        ),
     }
 }
 
@@ -2576,7 +2788,7 @@ pub async fn subtree_handle(path: &Path) -> Result<JobSubtreeAdmission> {
         Bytes::new(),
     )
     .await?;
-    decode(value)
+    decode::<SubtreeAdmissionAnswer>(value).map(Into::into)
 }
 
 /// Spend a root-issued capability from a live peer of the same admitted job.
@@ -2598,7 +2810,7 @@ pub async fn retire_descendants(
         Bytes::new(),
     )
     .await?;
-    decode(value)
+    decode_projected(value)
 }
 async fn serve_call(
     mut stream: UnixStream,
@@ -2616,6 +2828,9 @@ async fn serve_call(
             // Read from what the actor published, never through it: a turn waiting on the
             // blocking pool must not hold a hello past its handshake bound.
             let liveness = supervisor.liveness()?;
+            // A gateway `hello` (on supervisor start or gateway re-adoption) is the event that
+            // opens or re-opens this supervisor's `gate-watch` without a retry timer.
+            supervisor.gateway_hello();
             let value = to_value(&HelloWire {
                 build: BuildId::current()?.clone(),
                 authority: liveness.authority.as_ref().into(),
@@ -2634,6 +2849,9 @@ async fn serve_call(
                 .map(|job| LiveJobWire {
                     class: job.class,
                     state: job.pulse.state,
+                    gate_priority: liveness
+                        .job_gate_priority(job.pulse.job_id)
+                        .unwrap_or_default(),
                 })
                 .collect::<Vec<_>>();
             let value = to_value(&jobs)?;
@@ -3150,6 +3368,7 @@ async fn answer(
                 stderr_copy: request.stderr_copy,
                 admission_key: request.admission_key,
                 class: request.class,
+                lander: request.lander,
                 want: request.want,
                 hold: request.hold,
                 scope: request.scope,
@@ -3229,6 +3448,7 @@ async fn answer(
             Bytes::new(),
         ),
         Call::ShellPool => (to_value(&supervisor.shell_pool().await?)?, Bytes::new()),
+        Call::ScriptRuntime => (to_value(&supervisor.script_runtime().await?)?, Bytes::new()),
         Call::TraceHealth => (to_value(&supervisor.trace_health().await?)?, Bytes::new()),
         Call::ListeningPorts { job_id } => (
             to_value(&supervisor.listening_ports(job_id).await?)?,
@@ -3461,7 +3681,7 @@ fn decode_hello(path: &Path, value: serde_json::Value) -> Result<Hello> {
             hint,
         ));
     }
-    let hello: HelloWire = decode(value)?;
+    let hello: HelloAnswer = decode(value)?;
     Ok(Hello {
         authority: hello.authority.into(),
         pid: hello.pid,
@@ -3615,7 +3835,7 @@ pub async fn await_other_build_retired(path: &Path, deadline: std::time::Instant
 /// it serves afterwards.
 pub async fn advance(path: &Path) -> Result<WorkspaceAuthoritySnapshot> {
     let (value, _) = exchange(path, "advance", &Request::Advance, Bytes::new()).await?;
-    let authority: AuthorityWire = decode(value)?;
+    let authority: AuthorityAnswer = decode(value)?;
     Ok(authority.into())
 }
 
@@ -3666,6 +3886,13 @@ fn decode<T: for<'de> Deserialize<'de>>(value: serde_json::Value) -> Result<T> {
         .map_err(|error| protocol_error(format!("malformed answer: {error}")))
 }
 
+fn decode_projected<T: crate::api::reader::Projected + for<'de> Deserialize<'de>>(
+    mut value: serde_json::Value,
+) -> Result<T> {
+    crate::api::reader::project(&mut value, T::READER);
+    decode(value)
+}
+
 async fn call<T: for<'de> Deserialize<'de>>(
     path: &Path,
     authority: &WorkspaceAuthoritySnapshot,
@@ -3674,6 +3901,16 @@ async fn call<T: for<'de> Deserialize<'de>>(
 ) -> Result<T> {
     let (value, _) = round_trip(path, authority.into(), call, payload).await?;
     decode(value)
+}
+
+async fn call_projected<T: crate::api::reader::Projected + for<'de> Deserialize<'de>>(
+    path: &Path,
+    authority: &WorkspaceAuthoritySnapshot,
+    call: Call,
+    payload: Bytes,
+) -> Result<T> {
+    let (value, _) = round_trip(path, authority.into(), call, payload).await?;
+    decode_projected(value)
 }
 
 async fn open_process_events(
@@ -3718,7 +3955,9 @@ async fn open_process_events(
                 break;
             };
             let event = match answered {
-                Ok((value, raw)) if raw.is_empty() => decode::<Option<JobProcessEvent>>(value),
+                Ok((value, raw)) if raw.is_empty() => {
+                    decode_projected::<Option<JobProcessEvent>>(value)
+                }
                 Ok(_) => Err(protocol_error("process event carried raw bytes")),
                 Err(error) => Err(error),
             };
@@ -3835,14 +4074,12 @@ async fn hold_as(
 async fn forward(path: Arc<PathBuf>, command: Command) {
     let path = path.as_path();
     match command {
-        #[cfg(target_os = "macos")]
         Command::SubtreeHandle { reply, .. } => {
             let _ = reply.send(Err(CowshedError::conflict(
                 "an authenticated membership peer cannot be forwarded through coordinator authority",
                 "connect directly to the membership-only endpoint",
             )));
         }
-        #[cfg(target_os = "macos")]
         Command::RetireDescendants { reply, .. } => {
             let _ = reply.send(Err(CowshedError::conflict(
                 "an authenticated membership peer cannot be forwarded through coordinator authority",
@@ -3880,7 +4117,7 @@ async fn forward(path: Arc<PathBuf>, command: Command) {
             reply,
         } => {
             let result =
-                call::<SessionWire>(path, &authority, Call::OpenSession { name }, Bytes::new())
+                call::<SessionAnswer>(path, &authority, Call::OpenSession { name }, Bytes::new())
                     .await
                     .map(|wire| SessionToken::remote(&authority, wire.identity, wire.name));
             let _ = reply.send(result);
@@ -3975,30 +4212,35 @@ async fn forward(path: Arc<PathBuf>, command: Command) {
             job_id,
             reply,
         } => {
-            let _ = reply.send(call(path, &authority, Call::Info { job_id }, Bytes::new()).await);
+            let _ = reply
+                .send(call_projected(path, &authority, Call::Info { job_id }, Bytes::new()).await);
         }
         Command::Sealed {
             authority,
             job_id,
             reply,
         } => {
-            let _ = reply.send(call(path, &authority, Call::Sealed { job_id }, Bytes::new()).await);
+            let _ = reply.send(
+                call_projected(path, &authority, Call::Sealed { job_id }, Bytes::new()).await,
+            );
         }
         Command::Resources {
             authority,
             job_id,
             reply,
         } => {
-            let _ =
-                reply.send(call(path, &authority, Call::Resources { job_id }, Bytes::new()).await);
+            let _ = reply.send(
+                call_projected(path, &authority, Call::Resources { job_id }, Bytes::new()).await,
+            );
         }
         Command::Processes {
             authority,
             job_id,
             reply,
         } => {
-            let _ =
-                reply.send(call(path, &authority, Call::Processes { job_id }, Bytes::new()).await);
+            let _ = reply.send(
+                call_projected(path, &authority, Call::Processes { job_id }, Bytes::new()).await,
+            );
         }
         Command::ProcessEvents {
             authority,
@@ -4019,6 +4261,9 @@ async fn forward(path: Arc<PathBuf>, command: Command) {
         Command::ShellPool { authority, reply } => {
             let _ = reply.send(call(path, &authority, Call::ShellPool, Bytes::new()).await);
         }
+        Command::ScriptRuntime { authority, reply } => {
+            let _ = reply.send(call(path, &authority, Call::ScriptRuntime, Bytes::new()).await);
+        }
         Command::TraceHealth { authority, reply } => {
             let _ = reply.send(call(path, &authority, Call::TraceHealth, Bytes::new()).await);
         }
@@ -4028,7 +4273,7 @@ async fn forward(path: Arc<PathBuf>, command: Command) {
             reply,
         } => {
             let _ = reply.send(
-                call(
+                call_projected(
                     path,
                     &authority,
                     Call::ListeningPorts { job_id },
@@ -4042,18 +4287,35 @@ async fn forward(path: Arc<PathBuf>, command: Command) {
             key,
             reply,
         } => {
-            let _ = reply.send(call(path, &authority, Call::JobByKey { key }, Bytes::new()).await);
+            let _ = reply
+                .send(call_projected(path, &authority, Call::JobByKey { key }, Bytes::new()).await);
         }
         Command::Progress {
             authority,
             job_id,
             reply,
         } => {
-            let _ =
-                reply.send(call(path, &authority, Call::Progress { job_id }, Bytes::new()).await);
+            let result = round_trip(
+                path,
+                (&authority).into(),
+                Call::Progress { job_id },
+                Bytes::new(),
+            )
+            .await
+            .and_then(|(mut value, _)| {
+                use crate::api::reader::Projected as _;
+                if let Some(sample) = value.get_mut("sample") {
+                    crate::api::reader::project(
+                        sample,
+                        crate::api::resources::JobResourceSample::READER,
+                    );
+                }
+                decode(value)
+            });
+            let _ = reply.send(result);
         }
         Command::List { authority, reply } => {
-            let _ = reply.send(call(path, &authority, Call::List, Bytes::new()).await);
+            let _ = reply.send(call_projected(path, &authority, Call::List, Bytes::new()).await);
         }
         Command::Kill {
             authority,
@@ -4069,10 +4331,11 @@ async fn forward(path: Arc<PathBuf>, command: Command) {
         } => {
             // A wait nobody reads any more ends, and its connection with it (07_api.md, "A
             // job's calls are its supervisor's to answer").
+            let wait = call_projected(path, &authority, Call::Wait { job_id }, Bytes::new());
             let answered = tokio::select! {
                 biased;
                 () = reply.closed() => return,
-                answered = call(path, &authority, Call::Wait { job_id }, Bytes::new()) => answered,
+                answered = wait => answered,
             };
             let _ = reply.send(answered);
         }
@@ -4081,7 +4344,8 @@ async fn forward(path: Arc<PathBuf>, command: Command) {
             job_id,
             reply,
         } => {
-            let _ = reply.send(call(path, &authority, Call::Ended { job_id }, Bytes::new()).await);
+            let _ = reply
+                .send(call_projected(path, &authority, Call::Ended { job_id }, Bytes::new()).await);
         }
         Command::LogRead {
             authority,
@@ -4127,7 +4391,7 @@ async fn forward(path: Arc<PathBuf>, command: Command) {
             reply,
         } => {
             let _ = reply.send(
-                call(
+                call_projected(
                     path,
                     &authority,
                     Call::Tail {
@@ -4185,7 +4449,6 @@ async fn forward(path: Arc<PathBuf>, command: Command) {
         Command::CurrentAuthority { reply } => {
             let _ = reply.send(hello(path).await.map(|hello| hello.authority));
         }
-        #[cfg(target_os = "macos")]
         Command::Idle { reply } => {
             // Only the process running a supervisor asks it whether it is idle.
             let _ = reply.send(Err(CowshedError::internal(
@@ -4246,6 +4509,7 @@ async fn forward_exec(
             stderr_copy: request.stderr_copy,
             admission_key: request.admission_key,
             class: request.class,
+            lander: request.lander,
             want: request.want,
             hold: request.hold,
             scope: request.scope,
@@ -4253,7 +4517,7 @@ async fn forward_exec(
             parent_jobserver,
         }),
     };
-    let admitted = call::<JobId>(path, &authority, call_request, payload).await;
+    let admitted = call_projected::<JobId>(path, &authority, call_request, payload).await;
     let job_id = admitted.as_ref().ok().copied();
     let _ = reply.send(admitted);
     if let (Some(job_id), Some(mut reader)) = (job_id, stream) {
@@ -4331,6 +4595,7 @@ mod process_demand_tests {
             actor: ActorPulse {
                 turns: 0,
                 busy: None,
+                gate_active: false,
             },
         })
     }
@@ -4448,15 +4713,19 @@ mod socket_ownership_tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
-    /// A released socket's lease can stay held after its owner's close by a spawn's transient
-    /// copy (01c_macos.md, "`posix_spawnp` leaves transient descriptor copies"). The forked child
-    /// here is that copy: a probe is refused while it lives, and the released binder is granted
-    /// the lease once it closes.
+    /// A spawn's transient copy of a released socket lease (`01c_macos.md`, "`posix_spawnp` leaves
+    /// transient descriptor copies") holds the flock only on the unlinked inode its owner removed
+    /// on release. Because the copy is not a binder and never acts on the lease, and the holder
+    /// unlinks the name under the lock before releasing it, a probe `bind` succeeds at once on a
+    /// fresh inode while the copy still lives, and the rebinding waiter path (`bind_released`)
+    /// succeeds the same way.
     #[tokio::test]
-    async fn a_released_socket_is_rebound_once_a_transient_copy_of_its_lease_closes() {
+    async fn a_transient_copy_of_a_released_lease_no_longer_delays_its_rebind() {
         use std::os::fd::AsRawFd as _;
         let path = path();
+        let lease_path = path.with_extension("sock.lock");
         let socket = bind(&path).await.unwrap();
+        let old_inode = inode(&lease_path);
         let (gate, release) = cowshed_os::fork_lock::create(std::io::pipe).unwrap();
         let (gate_fd, release_fd) = (gate.as_raw_fd(), release.as_raw_fd());
         // SAFETY: the child calls only `close`, `read` and `_exit`, which are async-signal-safe,
@@ -4474,32 +4743,30 @@ mod socket_ownership_tests {
         }
         drop(gate);
         drop(socket);
-        assert_eq!(
-            bind(&path).await.unwrap_err().code,
-            crate::ErrorCode::Conflict,
-            "a probe finds the copy holding the lease"
-        );
-        // The binder starts while the copy holds the lease: its task runs until it awaits its
-        // blocking take, already handed to another thread, before the copy is let go. The copy's
-        // exit, a process teardown, then follows that take in practice, though nothing orders the
-        // two; the probe's refusal above is the ordered half.
-        let (started, start) = tokio::sync::oneshot::channel();
-        let rebound = tokio::spawn({
-            let path = path.clone();
-            async move {
-                let _ = started.send(());
-                bind_released(&path, &crate::census::this_test()).await
-            }
-        });
-        start.await.unwrap();
-        drop(release);
-        let rebound = rebound
+
+        let probed = bind(&path)
             .await
-            .unwrap()
-            .expect("the copy's close grants the released binder the lease");
+            .expect("a probe binds at once while a transient copy holds only the unlinked inode");
+        let fresh_inode = inode(&lease_path);
+        assert_ne!(
+            fresh_inode, old_inode,
+            "the rebind must take a fresh lease inode, not the unlinked one held by the copy"
+        );
+        drop(probed);
+
+        let rebound = bind_released(&path, &crate::census::this_test())
+            .await
+            .expect("the rebinding waiter path succeeds on a fresh lease inode");
+        assert_ne!(
+            inode(&lease_path),
+            old_inode,
+            "the waiter path also takes a fresh lease inode"
+        );
+        drop(release);
         cowshed_os::test_backstop::waitpid(copy, 0).unwrap();
         drop(rebound);
         assert!(!path.exists());
+        assert!(entries(&path).is_empty());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -4573,7 +4840,7 @@ mod socket_ownership_tests {
         assert_eq!(inode(&path), before);
         let listener = held.listen(8).unwrap();
         accepts(&listener, &path).await;
-        assert_eq!(entries(&path), ["s.sock", "s.sock.lock"]);
+        assert_eq!(entries(&path), ["s.sock"]);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -4633,7 +4900,7 @@ mod socket_ownership_tests {
         accepts(&socket.listener, &path).await;
         assert_eq!(entries(&path), ["s.sock", "s.sock.lock"]);
         drop(socket);
-        assert_eq!(entries(&path), ["s.sock.lock"]);
+        assert!(entries(&path).is_empty());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -4767,7 +5034,7 @@ mod socket_ownership_tests {
             crate::ErrorCode::Conflict
         );
         assert_eq!(inode(&path), held);
-        assert_eq!(entries(&path), ["s.sock", "s.sock.lock"]);
+        assert_eq!(entries(&path), ["s.sock"]);
 
         drop(holder_input);
         while !matches!(occupant(&path), Ok(Occupant::Stopped)) {
@@ -4778,7 +5045,7 @@ mod socket_ownership_tests {
         assert_ne!(inode(&path), held);
         accepts(&socket.listener, &path).await;
         drop(socket);
-        assert_eq!(entries(&path), ["s.sock.lock"]);
+        assert!(entries(&path).is_empty());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -4813,7 +5080,7 @@ mod socket_ownership_tests {
             crate::ErrorCode::EnvironmentMissing
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"not a socket");
-        assert_eq!(entries(&path), ["s.sock", "s.sock.lock"]);
+        assert_eq!(entries(&path), ["s.sock"]);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -4862,7 +5129,7 @@ mod socket_ownership_tests {
             match (replacement.is_some(), taken) {
                 (true, None) => {}
                 (false, Some(lease)) => {
-                    let locked = lease.metadata().unwrap().ino();
+                    let locked = lease.file.metadata().unwrap().ino();
                     assert_eq!(locked, inode(&lease_at), "{case}");
                     assert_ne!(locked, removed, "{case}");
                 }
@@ -4877,8 +5144,8 @@ mod socket_ownership_tests {
     }
 
     /// A supervisor's drain report is written only while its socket is held: releasing the
-    /// socket withdraws the report, and a task of the supervisor that publishes after the release,
-    /// as a requester's exit watch can, writes nothing. The lease itself stays.
+    /// socket withdraws the report and unlinks the lease, and a task of the supervisor that
+    /// publishes after the release, as a requester's exit watch can, writes nothing.
     #[tokio::test]
     async fn a_released_socket_withdraws_its_drain_report_and_lets_no_later_one_be_written() {
         let path = path();
@@ -4891,14 +5158,13 @@ mod socket_ownership_tests {
         assert_eq!(entries(&path), ["s.drain", "s.sock", "s.sock.lock"]);
 
         drop(socket);
-        assert_eq!(entries(&path), ["s.sock.lock"]);
+        assert!(entries(&path).is_empty());
         report.stuck(
             "retire",
             &CowshedError::internal("published after the release"),
         );
-        assert_eq!(
-            entries(&path),
-            ["s.sock.lock"],
+        assert!(
+            entries(&path).is_empty(),
             "a publication after the release writes nothing"
         );
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
@@ -4940,7 +5206,7 @@ mod socket_ownership_tests {
 
     /// A killed supervisor's drain report and temps go only under its socket's lease, taken free,
     /// with no socket attached: a holder of the lease and a live listener each keep them. A file
-    /// named like a temp that is no regular file is kept, and so is the lease.
+    /// named like a temp that is no regular file is kept; the lease goes when it is released.
     #[tokio::test]
     async fn a_dead_drain_report_is_cleared_only_under_its_free_lease_with_nothing_serving() {
         let root = path().parent().unwrap().to_owned();
@@ -4988,10 +5254,72 @@ mod socket_ownership_tests {
             "the report and its temp go; a link named like a temp is kept"
         );
         assert!(
-            socket.with_extension("sock.lock").exists(),
-            "the lease stays"
+            !socket.with_extension("sock.lock").exists(),
+            "the lease is unlinked on release"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Releasing a bound socket or an unserved lease unlinks its lease file under the lease once
+    /// the last holder drops: after the socket's own inode is removed, and only once every shared
+    /// `PublicationLease` has dropped too. Applies to `<digest>.sock`, `<digest>.members.sock`,
+    /// and `manager.sock`, which all share `bind`.
+    #[tokio::test]
+    async fn releasing_a_socket_or_lease_unlinks_its_lease_file_once_the_last_holder_drops() {
+        let root = crate::temp_root::TempRoot::new_in(
+            &crate::temp_parent::scratch_parent(),
+            "cowshed-lease-unlink",
+        );
+        let path = root.join("run").join("s.sock");
+        let socket = bind(&path).await.unwrap();
+        let pub_lease = socket.publication_lease();
+        assert_eq!(entries(&path), ["s.sock", "s.sock.lock"]);
+
+        drop(socket);
+        assert_eq!(
+            entries(&path),
+            ["s.sock.lock"],
+            "the socket inode goes on drop while a PublicationLease still holds the lease"
+        );
+        drop(pub_lease);
+        assert!(
+            entries(&path).is_empty(),
+            "dropping the last PublicationLease unlinks the socket lease file"
+        );
+
+        let members_path = membership_socket_path(&path);
+        let members = bind(&members_path).await.unwrap();
+        assert_eq!(
+            entries(&members_path),
+            ["s.members.sock", "s.members.sock.lock"]
+        );
+        drop(members);
+        assert!(
+            entries(&members_path).is_empty(),
+            "dropping the membership socket unlinks its lease file"
+        );
+
+        let manager_path = root.join("run").join("manager.sock");
+        let manager = bind(&manager_path).await.unwrap();
+        assert_eq!(
+            entries(&manager_path),
+            ["manager.sock", "manager.sock.lock"]
+        );
+        drop(manager);
+        assert!(
+            entries(&manager_path).is_empty(),
+            "dropping the manager socket unlinks its lease file"
+        );
+
+        let unserved = lease_unserved(&path)
+            .unwrap()
+            .expect("the free lease is taken");
+        assert_eq!(entries(&path), ["s.sock.lock"]);
+        drop(unserved);
+        assert!(
+            entries(&path).is_empty(),
+            "dropping an unserved lease unlinks its lease file"
+        );
     }
 }
 
@@ -5013,7 +5341,7 @@ mod admission_source_tests {
             ExecClass::InteractiveResident,
         ] {
             for scope in [ExecScope::Workspace, ExecScope::HostGate] {
-                let worker = AdmissionSource::Worker.admit(class, scope);
+                let worker = AdmissionSource::Worker.admit(class, scope, None);
                 if scope == ExecScope::Workspace && class != ExecClass::Gate {
                     worker.expect("a worker admits its workspace's non-gate work");
                 } else {
@@ -5024,9 +5352,20 @@ mod admission_source_tests {
                         Some(&CpuAdmissionRefusal::ClassNotPermitted { class, scope })
                     );
                 }
+                let lander = Some(crate::api::dto::JobLander { pid: 42, start: 99 });
+                let worker_lander = AdmissionSource::Worker.admit(class, scope, lander);
+                assert_eq!(
+                    worker_lander
+                        .expect_err("a worker never carries a lander")
+                        .cpu_admission_source(),
+                    Some(&CpuAdmissionRefusal::ClassNotPermitted { class, scope })
+                );
                 AdmissionSource::Coordinator
-                    .admit(class, scope)
+                    .admit(class, scope, None)
                     .expect("the coordinator admits every pairing");
+                AdmissionSource::Coordinator
+                    .admit(class, scope, lander)
+                    .expect("the coordinator admits a lander");
             }
         }
     }
@@ -5550,6 +5889,7 @@ mod call_deadline_tests {
             job_id: JobId::new(7).unwrap(),
             state,
             members,
+            gate_priority: crate::runtime::JobGatePriority::default(),
         }
     }
 
@@ -5594,6 +5934,7 @@ mod call_deadline_tests {
         ActorPulse {
             turns: 1,
             busy: None,
+            gate_active: false,
         }
     }
 
@@ -5673,6 +6014,7 @@ mod call_deadline_tests {
                     turn: turn.to_owned(),
                     for_ms: seq * 5000,
                 }),
+                gate_active: false,
             };
             let supervisor = tokio::spawn(async move {
                 beat_with(
@@ -5772,6 +6114,250 @@ mod call_deadline_tests {
         let mut nothing = Vec::new();
         client.read_to_end(&mut nothing).await.unwrap();
         assert!(nothing.is_empty(), "no heartbeat frame was written");
+    }
+
+    /// A client reading a newer supervisor's heartbeats and `Ok` answers drops unknown object
+    /// members at every depth (07_api.md, "Reader projection"; 11_shell.md, "Protocol").
+    #[tokio::test(start_paused = true)]
+    async fn a_client_projects_unknown_fields_from_heartbeats_and_ok_answers() {
+        use crate::api::process::{JobContainment, JobProcessRetirement};
+
+        let (client, mut server) = tokio::io::duplex(4096);
+        let supervisor = tokio::spawn(async move {
+            let heartbeat = serde_json::json!({
+                "progress": {
+                    "seq": 1,
+                    "topNewField": "ignored",
+                    "job": {
+                        "jobId": 7,
+                        "state": "running",
+                        "members": 2,
+                        "gatePriority": {
+                            "tokensWithdrawn": 1,
+                            "someNestedGateField": 9
+                        },
+                        "someNewField": "future"
+                    },
+                    "actor": {
+                        "turns": 3,
+                        "busy": {
+                            "turn": "exec",
+                            "forMs": 50,
+                            "someNestedBusyField": "future"
+                        },
+                        "gateActive": true,
+                        "someNewField": true
+                    }
+                }
+            });
+            let ok = serde_json::json!({
+                "ok": {
+                    "value": {
+                        "kind": "retired",
+                        "someNewField": "ignored",
+                        "retirement": {
+                            "containment": {
+                                "kind": "kernel",
+                                "someNestedField": 1
+                            },
+                            "outlived": [],
+                            "someNewRetirementField": true
+                        }
+                    },
+                    "bytes": 0,
+                    "someNewEnvelopeField": "ignored"
+                }
+            });
+            for frame in [heartbeat, ok] {
+                let bytes = serde_json::to_vec(&frame).unwrap();
+                write_frame(&mut server, &bytes, MAX_JSON_FRAME)
+                    .await
+                    .unwrap();
+            }
+            server
+        });
+
+        let (value, raw) = answer_of(&mut waiting(client)).await.unwrap();
+        assert!(raw.is_empty());
+        assert_eq!(
+            decode_projected::<JobSubtreeRetirement>(value).unwrap(),
+            JobSubtreeRetirement::Retired {
+                retirement: JobProcessRetirement {
+                    containment: JobContainment::Kernel,
+                    outlived: Vec::new(),
+                    outlived_incomplete: false,
+                },
+            }
+        );
+        drop(supervisor.await.unwrap());
+
+        let admission: JobSubtreeAdmission = decode::<SubtreeAdmissionAnswer>(serde_json::json!({
+            "kind": "admitted",
+            "someNewField": 1,
+            "handle": {
+                "jobId": 7,
+                "index": 2,
+                "incarnation": "0123456789abcdef0123456789abcdef",
+                "someNestedField": "ignored"
+            }
+        }))
+        .unwrap()
+        .into();
+        assert_eq!(
+            admission,
+            JobSubtreeAdmission::Admitted {
+                handle: JobSubtreeHandle {
+                    job_id: JobId::new(7).unwrap(),
+                    index: 2,
+                    incarnation: "0123456789abcdef0123456789abcdef".into(),
+                },
+            }
+        );
+
+        let jobs: Vec<LiveJobWire> = decode(serde_json::json!([{
+            "class": "background",
+            "state": "running",
+            "gatePriority": {
+                "tokensWithdrawn": 2,
+                "someNestedField": true
+            },
+            "someNewField": "ignored"
+        }]))
+        .unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].class, ExecClass::Background);
+        assert_eq!(jobs[0].state, JobState::Running);
+        assert_eq!(jobs[0].gate_priority.tokens_withdrawn, 2);
+
+        let authority: WorkspaceAuthoritySnapshot = decode::<AuthorityAnswer>(serde_json::json!({
+            "repoId": "acme/widget",
+            "workspace": "raven",
+            "workspaceIncarnation": "0198f2c0b7e34dc795f17b238b331c80",
+            "grantRevision": 3,
+            "lifecycleRevision": 4,
+            "someNewField": "ignored"
+        }))
+        .unwrap()
+        .into();
+        assert_eq!(authority.grant_revision, 3);
+        assert_eq!(authority.lifecycle_revision, 4);
+
+        let session: SessionAnswer = decode(serde_json::json!({
+            "identity": 11,
+            "name": "shell",
+            "someNewField": "ignored"
+        }))
+        .unwrap();
+        assert_eq!(session.identity, 11);
+        assert_eq!(session.name.as_deref(), Some("shell"));
+    }
+
+    /// Projection never supplies a missing required field, never retypes a value and never accepts
+    /// an unknown enum variant; requests the supervisor decodes stay strict (07_api.md, "Reader
+    /// projection"; 11_shell.md, "Protocol").
+    #[tokio::test(start_paused = true)]
+    async fn a_client_refuses_missing_required_fields_retyped_values_and_unknown_variants() {
+        for (label, frame, expected) in [
+            (
+                "heartbeat missing required seq",
+                serde_json::json!({
+                    "progress": {
+                        "job": null,
+                        "actor": { "turns": 1, "busy": null }
+                    }
+                }),
+                "seq",
+            ),
+            (
+                "heartbeat with retyped seq",
+                serde_json::json!({
+                    "progress": {
+                        "seq": "one",
+                        "job": null,
+                        "actor": { "turns": 1, "busy": null }
+                    }
+                }),
+                "malformed frame",
+            ),
+            (
+                "heartbeat with unknown job state variant",
+                serde_json::json!({
+                    "progress": {
+                        "seq": 1,
+                        "job": { "jobId": 7, "state": "futureState", "members": 1 },
+                        "actor": { "turns": 1, "busy": null }
+                    }
+                }),
+                "futureState",
+            ),
+            (
+                "top-level unknown response variant",
+                serde_json::json!({ "futureFrame": {} }),
+                "futureFrame",
+            ),
+            (
+                "ok answer missing required bytes",
+                serde_json::json!({ "ok": { "value": null } }),
+                "bytes",
+            ),
+        ] {
+            let (client, mut server) = tokio::io::duplex(4096);
+            let bytes = serde_json::to_vec(&frame).unwrap();
+            let supervisor = tokio::spawn(async move {
+                write_frame(&mut server, &bytes, MAX_JSON_FRAME)
+                    .await
+                    .unwrap();
+                server
+            });
+            let error = answer_of(&mut waiting(client)).await.expect_err(label);
+            assert_eq!(error.code, crate::ErrorCode::Integrity, "{label}: {error}");
+            assert!(
+                error.message.contains(expected),
+                "{label}: expected {expected:?} in {}",
+                error.message
+            );
+            drop(supervisor.await.unwrap());
+        }
+
+        // Requests decoded by the supervisor remain strict on unknown fields.
+        let strict_membership = serde_json::from_value::<MembershipRequest>(serde_json::json!({
+            "retireDescendants": {
+                "handle": {
+                    "jobId": 7,
+                    "index": 1,
+                    "incarnation": "0123456789abcdef0123456789abcdef"
+                },
+                "graceMs": 100,
+                "unknownField": true
+            }
+        }));
+        assert!(
+            strict_membership.is_err(),
+            "membership request must reject unknown fields"
+        );
+
+        let strict_authority = serde_json::from_value::<AuthorityWire>(serde_json::json!({
+            "repoId": "acme/widget",
+            "workspace": "raven",
+            "workspaceIncarnation": "0198f2c0b7e34dc795f17b238b331c80",
+            "grantRevision": 1,
+            "lifecycleRevision": 1,
+            "unknownField": true
+        }));
+        assert!(
+            strict_authority.is_err(),
+            "request authority must reject unknown fields"
+        );
+
+        let strict_session = serde_json::from_value::<SessionWire>(serde_json::json!({
+            "identity": 11,
+            "name": null,
+            "unknownField": true
+        }));
+        assert!(
+            strict_session.is_err(),
+            "request session must reject unknown fields"
+        );
     }
 }
 
@@ -6035,7 +6621,7 @@ mod held_turn_tests {
                 store_root: root.join(".cowshed").join("store"),
                 ..defaults.sandbox
             },
-            memory_pressure: crate::host_pressure::Source::calm(),
+            memory_pressure: crate::calm_pressure::calm(),
             ..defaults
         };
         (Workspace(root), config)
@@ -6054,6 +6640,7 @@ mod held_turn_tests {
             stderr_copy: None,
             admission_key: None,
             class: ExecClass::Background,
+            lander: None,
             want: Some(std::num::NonZeroUsize::MIN),
             hold: false,
             scope: ExecScope::Workspace,

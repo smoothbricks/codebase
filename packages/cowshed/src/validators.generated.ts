@@ -719,6 +719,11 @@ export const assertJobJournalCursorList = typia.createAssertEquals<readonly Api.
 export const parseJobJournalCursorList = (json: string): readonly Api.JobJournalCursor[] =>
   assertJobJournalCursorList(JSON.parse(json));
 
+export const assertJobLander = typia.createAssertEquals<Api.JobLander>();
+export const parseJobLander = (json: string): Api.JobLander => assertJobLander(JSON.parse(json));
+export const assertJobLanderList = typia.createAssertEquals<readonly Api.JobLander[]>();
+export const parseJobLanderList = (json: string): readonly Api.JobLander[] => assertJobLanderList(JSON.parse(json));
+
 export const assertJobLeafAttribution = typia.createAssertEquals<Api.JobLeafAttribution>();
 export const parseJobLeafAttribution = (json: string): Api.JobLeafAttribution =>
   assertJobLeafAttribution(JSON.parse(json));
@@ -1148,6 +1153,12 @@ export const assertOutputSummaryList = typia.createAssertEquals<readonly Api.Out
 export const parseOutputSummaryList = (json: string): readonly Api.OutputSummary[] =>
   assertOutputSummaryList(JSON.parse(json));
 
+export const assertParkedLandTurn = typia.createAssertEquals<Api.ParkedLandTurn>();
+export const parseParkedLandTurn = (json: string): Api.ParkedLandTurn => assertParkedLandTurn(JSON.parse(json));
+export const assertParkedLandTurnList = typia.createAssertEquals<readonly Api.ParkedLandTurn[]>();
+export const parseParkedLandTurnList = (json: string): readonly Api.ParkedLandTurn[] =>
+  assertParkedLandTurnList(JSON.parse(json));
+
 export const assertPortBlock = typia.createAssertEquals<Api.PortBlock>();
 export const parsePortBlock = (json: string): Api.PortBlock => assertPortBlock(JSON.parse(json));
 export const assertPortBlockList = typia.createAssertEquals<readonly Api.PortBlock[]>();
@@ -1419,6 +1430,19 @@ export const assertRepositoryBindingList = typia.createAssertEquals<readonly Api
 export const parseRepositoryBindingList = (json: string): readonly Api.RepositoryBinding[] =>
   assertRepositoryBindingList(JSON.parse(json));
 
+export const assertReseedResult = typia.createAssertEquals<Api.ReseedResult>();
+export const parseReseedResult = (json: string): Api.ReseedResult => assertReseedResult(JSON.parse(json));
+export const assertReseedResultList = typia.createAssertEquals<readonly Api.ReseedResult[]>();
+export const parseReseedResultList = (json: string): readonly Api.ReseedResult[] =>
+  assertReseedResultList(JSON.parse(json));
+
+export const assertReseedSourceMtimes = typia.createAssertEquals<Api.ReseedSourceMtimes>();
+export const parseReseedSourceMtimes = (json: string): Api.ReseedSourceMtimes =>
+  assertReseedSourceMtimes(JSON.parse(json));
+export const assertReseedSourceMtimesList = typia.createAssertEquals<readonly Api.ReseedSourceMtimes[]>();
+export const parseReseedSourceMtimesList = (json: string): readonly Api.ReseedSourceMtimes[] =>
+  assertReseedSourceMtimesList(JSON.parse(json));
+
 export const assertResidentBytes = typia.createAssertEquals<Api.ResidentBytes>();
 export const parseResidentBytes = (json: string): Api.ResidentBytes => assertResidentBytes(JSON.parse(json));
 export const assertResidentBytesList = typia.createAssertEquals<readonly Api.ResidentBytes[]>();
@@ -1636,6 +1660,12 @@ export const assertStorageIoTotalsList = typia.createAssertEquals<readonly Api.S
 export const parseStorageIoTotalsList = (json: string): readonly Api.StorageIoTotals[] =>
   assertStorageIoTotalsList(JSON.parse(json));
 
+export const assertStoreSubstrate = typia.createAssertEquals<Api.StoreSubstrate>();
+export const parseStoreSubstrate = (json: string): Api.StoreSubstrate => assertStoreSubstrate(JSON.parse(json));
+export const assertStoreSubstrateList = typia.createAssertEquals<readonly Api.StoreSubstrate[]>();
+export const parseStoreSubstrateList = (json: string): readonly Api.StoreSubstrate[] =>
+  assertStoreSubstrateList(JSON.parse(json));
+
 export const assertStreamBytes = typia.createAssertEquals<Api.StreamBytes>();
 export const parseStreamBytes = (json: string): Api.StreamBytes => assertStreamBytes(JSON.parse(json));
 export const assertStreamBytesList = typia.createAssertEquals<readonly Api.StreamBytes[]>();
@@ -1658,6 +1688,19 @@ export const parseStreamLines = (json: string): Api.StreamLines => assertStreamL
 export const assertStreamLinesList = typia.createAssertEquals<readonly Api.StreamLines[]>();
 export const parseStreamLinesList = (json: string): readonly Api.StreamLines[] =>
   assertStreamLinesList(JSON.parse(json));
+
+export const assertSubstrateOperation = typia.createAssertEquals<Api.SubstrateOperation>();
+export const parseSubstrateOperation = (json: string): Api.SubstrateOperation =>
+  assertSubstrateOperation(JSON.parse(json));
+export const assertSubstrateOperationList = typia.createAssertEquals<readonly Api.SubstrateOperation[]>();
+export const parseSubstrateOperationList = (json: string): readonly Api.SubstrateOperation[] =>
+  assertSubstrateOperationList(JSON.parse(json));
+
+export const assertSubstrateRefusal = typia.createAssertEquals<Api.SubstrateRefusal>();
+export const parseSubstrateRefusal = (json: string): Api.SubstrateRefusal => assertSubstrateRefusal(JSON.parse(json));
+export const assertSubstrateRefusalList = typia.createAssertEquals<readonly Api.SubstrateRefusal[]>();
+export const parseSubstrateRefusalList = (json: string): readonly Api.SubstrateRefusal[] =>
+  assertSubstrateRefusalList(JSON.parse(json));
 
 export const assertSupervisorRecovery = typia.createAssertEquals<Api.SupervisorRecovery>();
 export const parseSupervisorRecovery = (json: string): Api.SupervisorRecovery =>
@@ -1824,6 +1867,12 @@ export const assertVolumeUsedBytesDeltaList = typia.createAssertEquals<readonly 
 export const parseVolumeUsedBytesDeltaList = (json: string): readonly Api.VolumeUsedBytesDelta[] =>
   assertVolumeUsedBytesDeltaList(JSON.parse(json));
 
+export const assertWaitingInstall = typia.createAssertEquals<Api.WaitingInstall>();
+export const parseWaitingInstall = (json: string): Api.WaitingInstall => assertWaitingInstall(JSON.parse(json));
+export const assertWaitingInstallList = typia.createAssertEquals<readonly Api.WaitingInstall[]>();
+export const parseWaitingInstallList = (json: string): readonly Api.WaitingInstall[] =>
+  assertWaitingInstallList(JSON.parse(json));
+
 export const assertWallMicros = typia.createAssertEquals<Api.WallMicros>();
 export const parseWallMicros = (json: string): Api.WallMicros => assertWallMicros(JSON.parse(json));
 export const assertWallMicrosList = typia.createAssertEquals<readonly Api.WallMicros[]>();
@@ -1833,6 +1882,19 @@ export const assertWallMillis = typia.createAssertEquals<Api.WallMillis>();
 export const parseWallMillis = (json: string): Api.WallMillis => assertWallMillis(JSON.parse(json));
 export const assertWallMillisList = typia.createAssertEquals<readonly Api.WallMillis[]>();
 export const parseWallMillisList = (json: string): readonly Api.WallMillis[] => assertWallMillisList(JSON.parse(json));
+
+export const assertWithdrawInstallReport = typia.createAssertEquals<Api.WithdrawInstallReport>();
+export const parseWithdrawInstallReport = (json: string): Api.WithdrawInstallReport =>
+  assertWithdrawInstallReport(JSON.parse(json));
+export const assertWithdrawInstallReportList = typia.createAssertEquals<readonly Api.WithdrawInstallReport[]>();
+export const parseWithdrawInstallReportList = (json: string): readonly Api.WithdrawInstallReport[] =>
+  assertWithdrawInstallReportList(JSON.parse(json));
+
+export const assertWithdrawnInstall = typia.createAssertEquals<Api.WithdrawnInstall>();
+export const parseWithdrawnInstall = (json: string): Api.WithdrawnInstall => assertWithdrawnInstall(JSON.parse(json));
+export const assertWithdrawnInstallList = typia.createAssertEquals<readonly Api.WithdrawnInstall[]>();
+export const parseWithdrawnInstallList = (json: string): readonly Api.WithdrawnInstall[] =>
+  assertWithdrawnInstallList(JSON.parse(json));
 
 export const assertWorkerScope = typia.createAssertEquals<Api.WorkerScope>();
 export const parseWorkerScope = (json: string): Api.WorkerScope => assertWorkerScope(JSON.parse(json));

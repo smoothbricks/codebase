@@ -212,6 +212,20 @@ impl<T: AsFd> Fenced<T> {
     pub fn create(make: impl FnOnce() -> io::Result<T>) -> io::Result<Self> {
         create(make).map(Self::new)
     }
+
+    /// Transform the wrapped descriptor type without closing the underlying OS descriptor (for
+    /// example, converting a `tokio::net::UnixStream` to a `std::os::unix::net::UnixStream` to
+    /// move it across runtimes). If `convert` fails, `T` is dropped inside `convert`.
+    pub fn try_map<U: AsFd, E>(
+        mut self,
+        convert: impl FnOnce(T) -> Result<U, E>,
+    ) -> Result<Fenced<U>, E> {
+        // SAFETY: `self.0` is taken once and `self` is forgotten so `Drop::drop` does not run on
+        // the moved-out value.
+        let inner = unsafe { ManuallyDrop::take(&mut self.0) };
+        std::mem::forget(self);
+        convert(inner).map(Fenced::new)
+    }
 }
 
 /// Make descriptors in two steps -- create, then mark close-on-exec -- under the exclusive lock,
@@ -232,6 +246,24 @@ pub fn held_exclusive() -> bool {
     )
 }
 
+/// Holds the process-wide fork lock exclusive until dropped, so a test can stall concurrent
+/// spawns and prove that a runtime thread stays responsive while they wait.
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug)]
+#[must_use = "the fork lock is released the moment this guard is dropped"]
+pub struct ExclusiveHold {
+    _guard: RwLockWriteGuard<'static, ()>,
+}
+
+/// Acquire the fork lock exclusive for a test; every [`Spawn`] waits until the returned guard
+/// drops.
+#[cfg(any(test, feature = "test-hooks"))]
+pub fn hold_exclusive() -> ExclusiveHold {
+    ExclusiveHold {
+        _guard: releasing(),
+    }
+}
+
 /// The children this thread has spawned through [`Spawn`], by the program each command names.
 ///
 /// Every spawn of a cowshed process goes through [`Spawn`] (each crate's `clippy.toml` refuses
@@ -243,10 +275,13 @@ pub fn held_exclusive() -> bool {
 pub mod spawn_count {
     use std::cell::RefCell;
     use std::ffi::{OsStr, OsString};
+    use std::sync::{Mutex, PoisonError};
 
     thread_local! {
         static SPAWNED: RefCell<Vec<(OsString, usize)>> = const { RefCell::new(Vec::new()) };
     }
+
+    static ALL_SPAWNED: Mutex<Vec<OsString>> = Mutex::new(Vec::new());
 
     pub(super) fn record(program: &OsStr) {
         SPAWNED.with_borrow_mut(|spawned| {
@@ -255,6 +290,10 @@ pub mod spawn_count {
                 None => spawned.push((program.to_owned(), 1)),
             }
         });
+        ALL_SPAWNED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(program.to_owned());
     }
 
     /// How many children this thread has spawned whose command names `program`, as the command
@@ -267,6 +306,29 @@ pub mod spawn_count {
                 .find(|(named, _)| named == program)
                 .map_or(0, |(_, count)| *count)
         })
+    }
+
+    /// Process-wide cursor into every program spelling passed to [`super::Spawn`] across all
+    /// threads (including `spawn_blocking` workers), complementing the thread-local [`spawned`].
+    #[derive(Debug)]
+    pub struct ProcessSpawns {
+        from: usize,
+    }
+
+    impl ProcessSpawns {
+        /// Start observing every subsequent spawn across all threads of this process.
+        pub fn start() -> Self {
+            let from = ALL_SPAWNED
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len();
+            Self { from }
+        }
+
+        /// The program spellings passed to [`super::Spawn`] on any thread since [`Self::start`].
+        pub fn programs(&self) -> Vec<OsString> {
+            ALL_SPAWNED.lock().unwrap_or_else(PoisonError::into_inner)[self.from..].to_vec()
+        }
     }
 }
 

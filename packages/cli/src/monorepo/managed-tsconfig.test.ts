@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateManagedFiles } from '@smoothbricks/nx-plugin/managed-files/generator';
 import { readJson, writeJson } from 'nx/src/devkit-exports.js';
-import { FsTree, flushChanges } from 'nx/src/generators/tree.js';
+import { flushChanges, FsTree } from 'nx/src/generators/tree.js';
 import { finishManagedFiles } from './managed-fs.js';
 
 const roots: string[] = [];

@@ -35,6 +35,9 @@ use cowshed_os::fork_lock::Spawn as _;
 use cowshed_os::namespace::TestNamespace;
 use serde_json::{Value, json};
 
+#[path = "../support/calm_pressure.rs"]
+mod calm_pressure;
+
 #[path = "../support/refusing_gateway.rs"]
 mod refusing_gateway;
 
@@ -373,6 +376,7 @@ async fn an_ungated_land_keeps_a_folded_peer_with_a_live_supervisor_or_running_j
                         stderr_copy: None,
                         admission_key: None,
                         class: ExecClass::Background,
+                        lander: None,
                         want: None,
                         hold: false,
                         scope: ExecScope::HostGate,
@@ -817,6 +821,7 @@ async fn unadopt_discards_an_adoption_that_recorded_only_its_intent() {
                 capacity: None,
                 quarantine: false,
                 re_adopt: false,
+                filesystem: None,
             },
         });
         Ok(())
@@ -831,6 +836,7 @@ async fn unadopt_discards_an_adoption_that_recorded_only_its_intent() {
     let discard = || {
         ProjectRuntime::discard_intent_only_adoption(
             &fixture.checkout,
+            None,
             Some(fixture.storage.clone()),
         )
     };
@@ -847,6 +853,24 @@ async fn unadopt_discards_an_adoption_that_recorded_only_its_intent() {
         "a refusal discards nothing"
     );
     drop(adopting);
+
+    let other = RepoId::parse("other/repo").expect("other repo id");
+    let mismatch = ProjectRuntime::discard_intent_only_adoption(
+        &fixture.checkout,
+        Some(&other),
+        Some(fixture.storage.clone()),
+    )
+    .await
+    .expect_err("a --repo-id that matches no remote refuses as for adopt");
+    assert_eq!(
+        mismatch.code,
+        cowshed_core::ErrorCode::Conflict,
+        "{mismatch:?}"
+    );
+    assert!(
+        fixture.journal_path().exists(),
+        "a mismatched --repo-id discards nothing"
+    );
 
     assert_eq!(
         discard()
@@ -865,12 +889,222 @@ async fn unadopt_discards_an_adoption_that_recorded_only_its_intent() {
         "with no store, the ordinary unadopt answers"
     );
 }
+
+//#region smoo/cowshed!n/unadopt-intent-only-repo-id
+/// A checkout with no Git remote whose store holds an intent-only adoption under an explicit
+/// identity is discarded whole by `unadopt --repo-id <owner/repo>`, leaving no store directory
+/// (02_workspaces.md, "Checkout layouts").
+#[tokio::test]
+async fn unadopt_discards_an_intent_only_adoption_with_no_remote_given_repo_id() {
+    let fixture = Fixture::new("unadopt-intent-only-no-remote");
+    let project = fixture.layout().project().clone();
+    fs::create_dir_all(&project.sessions).unwrap();
+    LifecycleIntentJournal::update(&census(), &fixture.journal_path(), |journal| {
+        journal.begin(LifecycleIntent::Adopt {
+            options: AdoptOptions {
+                path: Some(fixture.checkout.clone()),
+                repo_id: Some(fixture.repo.clone()),
+                capacity: None,
+                quarantine: false,
+                re_adopt: false,
+                filesystem: None,
+            },
+        });
+        Ok(())
+    })
+    .expect("journal an adopt that recorded only its intent");
+    for lock in [
+        project.project_root.join("main.dmg.lock"),
+        project.sessions.join("main.intent.lock"),
+    ] {
+        fs::write(&lock, b"").unwrap();
+    }
+
+    let refusal = ProjectRuntime::discard_intent_only_adoption(
+        &fixture.checkout,
+        None,
+        Some(fixture.storage.clone()),
+    )
+    .await
+    .expect_err("a remoteless checkout without --repo-id refuses");
+    assert_eq!(
+        refusal.code,
+        cowshed_core::ErrorCode::EnvironmentMissing,
+        "{refusal:?}"
+    );
+    assert!(
+        refusal.message.contains("no remote"),
+        "expected no-remote refusal: {refusal:?}"
+    );
+    assert!(
+        project.project_root.exists(),
+        "a refusal leaves the store directory intact"
+    );
+
+    assert_eq!(
+        ProjectRuntime::discard_intent_only_adoption(
+            &fixture.checkout,
+            Some(&fixture.repo),
+            Some(fixture.storage.clone()),
+        )
+        .await
+        .expect("the intent-only adoption is discarded"),
+        Some(fixture.repo.clone())
+    );
+    assert!(
+        !project.project_root.exists(),
+        "no store directory is left: {}",
+        project.project_root.display()
+    );
+    assert_eq!(
+        ProjectRuntime::discard_intent_only_adoption(
+            &fixture.checkout,
+            Some(&fixture.repo),
+            Some(fixture.storage.clone()),
+        )
+        .await
+        .expect("nothing is left to discard"),
+        None,
+        "with no store, the ordinary unadopt answers"
+    );
+}
+//#endregion smoo/cowshed!n/unadopt-intent-only-repo-id
+
+//#region smoo/cowshed!n/project-root-lookup
+/// A bound project's main names its checkout by its own entry in the store, whatever that entry
+/// is: a disk image, or a dataset project's mount record or home directory (09_substrates.md,
+/// selection). The directory host keeps main as a mount record, and its checkout has no remote,
+/// so the intent-only discard that `cowshed unadopt` runs before any opening must find the
+/// bound project by that record and leave it to the ordinary unadopt, never derive an identity
+/// from remotes the checkout does not have (02_workspaces.md, "Checkout layouts").
+#[tokio::test]
+async fn a_bound_project_with_no_remote_is_found_from_its_checkout() {
+    let fixture = Fixture::new("unadopt-no-remote");
+    let runtime = fixture.adopt().await;
+    runtime.shutdown().await.expect("stop runtime");
+
+    assert_eq!(
+        ProjectRuntime::discard_intent_only_adoption(
+            &fixture.checkout,
+            None,
+            Some(fixture.storage.clone()),
+        )
+        .await
+        .expect("main's mount record names the checkout's bound project"),
+        None,
+        "a bound project is the ordinary unadopt's"
+    );
+    assert!(
+        fixture.layout().project().repository_binding.exists(),
+        "the binding stands"
+    );
+}
+//#endregion smoo/cowshed!n/project-root-lookup
+
+//#region smoo/cowshed!n/a-verb-leaves-the-mount
+/// `cowshed unadopt` is run from the checkout (02_workspaces.md, "Checkout layouts"), which is
+/// main's mount until the restore swaps the retained tree back. The census of main's mount asks
+/// this process too, so unadopt first moves its working directory to the retained
+/// `<root>.pre-cowshed` tree, which the swap carries back to the checkout path: the process ends
+/// where it was invoked (02_workspaces.md, "Holders cowshed does not run").
+#[tokio::test]
+async fn unadopt_run_from_the_checkout_leaves_main_first() {
+    let fixture = Fixture::new("unadopt-from-checkout");
+    let runtime = fixture.adopt().await;
+    std::env::set_current_dir(&fixture.checkout).expect("stand in the checkout");
+
+    fixture
+        .call(
+            &runtime,
+            "coordinator.removeProject",
+            json!({ "repoId": fixture.repo, "options": RemoveProjectOptions::default() }),
+        )
+        .await
+        .expect("unadopt run from the checkout restores it");
+    assert!(
+        !fixture.layout().project().repository_binding.exists(),
+        "the project is unbound"
+    );
+    assert_eq!(
+        std::env::current_dir().expect("the working directory after unadopt"),
+        fixture.checkout,
+        "the process stands in the restored checkout"
+    );
+    runtime.shutdown().await.expect("stop runtime");
+}
+//#endregion smoo/cowshed!n/a-verb-leaves-the-mount
+
+//#region smoo/cowshed!n/unadopt-for-the-checkout
+/// `cowshed unadopt` runs for the checkout, from outside it or with `--project`: a process standing
+/// inside the checkout, such as the shell it was invoked from, holds main's mount, so unadopt
+/// refuses naming it before it changes anything. No session is retired and main stays bound
+/// (02_workspaces.md, "Checkout layouts").
+#[tokio::test]
+async fn unadopt_refuses_before_any_change_while_a_process_stands_in_the_checkout() {
+    let fixture = Fixture::new("unadopt-held");
+    let runtime = fixture.adopt().await;
+    fixture
+        .mint(&runtime, "kept", ForkOptions::default())
+        .await
+        .expect("mint kept");
+    // The adopting runtime serves main's supervisor in this process, and the census exempts that
+    // supervisor's process tree, the holder below included. `cowshed unadopt` opens a runtime of
+    // its own, serving nothing.
+    runtime.shutdown().await.expect("stop the adopting runtime");
+    let runtime = fixture
+        .open_removing("main")
+        .await
+        .expect("open the project as unadopt does");
+    // A host shell sitting in the checkout.
+    let mut shell = Command::new("sleep")
+        .arg("600")
+        .current_dir(&fixture.checkout)
+        .spawn_locked()
+        .expect("hold main's mount");
+
+    let refusal = fixture
+        .call(
+            &runtime,
+            "coordinator.removeProject",
+            json!({ "repoId": fixture.repo, "options": RemoveProjectOptions::default() }),
+        )
+        .await
+        .expect_err("a process in the checkout refuses the unadopt");
+    shell.kill().expect("release main");
+    shell.wait_bounded().expect("reap the holder");
+
+    assert_eq!(
+        refusal.code,
+        cowshed_core::ErrorCode::Conflict,
+        "{refusal:?}"
+    );
+    assert!(
+        refusal.message.starts_with("main is in use")
+            && refusal.message.contains(&format!("pid {}", shell.id())),
+        "the refusal names the holder of main: {refusal:?}"
+    );
+    let listing = fixture
+        .call(&runtime, "project.list", json!({ "repoId": fixture.repo }))
+        .await
+        .expect("the project is still listed");
+    let mut rows = listing["workspaces"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|view| view["info"]["workspace"].as_str().expect("row name"))
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    assert_eq!(rows, ["kept", "main"], "nothing was retired: {listing}");
+    assert!(fixture.layout().project().repository_binding.exists());
+    runtime.shutdown().await.expect("stop runtime");
+}
+//#endregion smoo/cowshed!n/unadopt-for-the-checkout
 /// The directory store of the fixture whose scratch root is `scratch`: its `store` directory.
 fn fixture_storage(namespace: TestNamespace, scratch: &Path) -> ValidatedHostStorage {
     ValidatedHostStorage::new(
         scratch.to_path_buf(),
         Vec::new(),
-        CanonicalRoots::fixture(namespace, scratch.join("store")),
+        CanonicalRoots::fixture(namespace, scratch.join("store"), calm_pressure::calm()),
     )
 }
 
@@ -996,6 +1230,7 @@ impl Fixture {
                     capacity: Some("1g".to_owned()),
                     quarantine: false,
                     re_adopt: false,
+                    filesystem: None,
                 },
             }),
         )
@@ -1326,7 +1561,7 @@ impl Fixture {
             assert_eq!(published.publication_state, PublicationState::Active);
             let block = published.grants.port_block.expect("a port block");
             let pid = libc::pid_t::try_from(std::process::id()).expect("this process's pid");
-            let held = cowshed_os::process::listening_ports(pid)
+            let held = procinfo::listening_ports(pid)
                 .expect("read this process's TCP listeners")
                 .into_iter()
                 .filter(|port| block.ports().expect("block ports").contains(port))
@@ -4221,7 +4456,7 @@ async fn gc_process() {
     let storage = ValidatedHostStorage::new(
         variable(GC_HOME_ENV),
         Vec::new(),
-        CanonicalRoots::fixture(namespace, variable(GC_STORE_ENV)),
+        CanonicalRoots::fixture(namespace, variable(GC_STORE_ENV), calm_pressure::calm()),
     );
     let repo = fixture_repo();
     let gc = ProjectRuntime::open_directory_existing_at(
@@ -4322,4 +4557,319 @@ fn census() -> cowshed_core::census::CensusScope {
         cowshed_os::namespace::HostNamespace::Test(namespace),
         std::sync::Arc::from(std::path::Path::new("/var/empty")),
     )
+}
+
+/// A process group whose recorded leader exited and was reaped while a background descendant
+/// keeps the group alive reading `release`: `job_groups::take_lost` retains it as unresolved
+/// until `release` is dropped and the descendant exits.
+struct LeaderlessGroup {
+    pgid: i32,
+    release: Option<std::process::ChildStdin>,
+    output: Option<BufReader<std::process::ChildStdout>>,
+}
+
+impl LeaderlessGroup {
+    fn start(ledger: &Path, job_id: u64) -> Self {
+        use std::os::unix::process::CommandExt as _;
+        if let Some(parent) = ledger.parent() {
+            fs::create_dir_all(parent).expect("ledger parent directory");
+        }
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "exec 3<&0; (printf 'READY\\n'; cat <&3; printf 'RELEASED\\n') & exit 0",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0)
+            .spawn_locked()
+            .expect("spawn leaderless group");
+        let birth =
+            cowshed_core::runtime::job_groups::GroupLeader::observe(child.id()).expect("observe");
+        cowshed_core::runtime::job_groups::Recorder::new(ledger.to_path_buf())
+            .record(
+                [cowshed_core::runtime::job_groups::JobGroupClaim::group(
+                    job_id, birth,
+                )]
+                .into_iter(),
+                &[],
+            )
+            .expect("write unresolved ledger");
+        let release = child.stdin.take().expect("group stdin");
+        let mut output = BufReader::new(child.stdout.take().expect("group stdout"));
+        let mut ready = String::new();
+        output.read_line(&mut ready).expect("read readiness");
+        assert_eq!(ready, "READY\n");
+        assert!(child.wait_bounded().expect("reap leader").success());
+        Self {
+            pgid: birth.pgid(),
+            release: Some(release),
+            output: Some(output),
+        }
+    }
+
+    fn release_and_wait(mut self, ledger: &Path) {
+        drop(self.release.take());
+        if let Some(mut output) = self.output.take() {
+            let mut tail = String::new();
+            output.read_to_string(&mut tail).expect("read release");
+            assert_eq!(tail, "RELEASED\n");
+        }
+        while !cowshed_core::runtime::job_groups::unresolved(ledger)
+            .expect("inspect ledger")
+            .is_empty()
+        {
+            std::thread::yield_now();
+        }
+    }
+}
+
+impl Drop for LeaderlessGroup {
+    fn drop(&mut self) {
+        drop(self.release.take());
+    }
+}
+
+/// Land's fold path (`RetireWhen::IfUnowned`) retires a folded workspace's empty group ledger once
+/// nothing unresolved remains, and refuses the fold while keeping the ledger intact when an
+/// unresolved group is still held.
+#[tokio::test]
+async fn land_fold_retires_empty_ledger_and_refuses_while_unresolved_group_remains() {
+    let fixture = Fixture::new("fold-ledger");
+    let runtime = fixture.adopt().await;
+    let lane = fixture
+        .mint(&runtime, "lane", ForkOptions::default())
+        .await
+        .expect("lane");
+
+    let mut peer_mounts = Vec::new();
+    for peer in ["clean", "unresolved"] {
+        let view = fixture
+            .fork(&runtime, "lane", peer)
+            .await
+            .expect("fork peer");
+        let mount = PathBuf::from(view["info"]["mount"].as_str().expect("peer mount"));
+        fs::write(mount.join(peer), format!("{peer}'s work\n")).expect("peer work");
+        git(&mount, &["add", peer]);
+        git(&mount, &["commit", "-q", "-m", &format!("{peer}'s work")]);
+        peer_mounts.push(mount);
+    }
+    let train_view = fixture
+        .fork(&runtime, "lane", "train")
+        .await
+        .expect("fork train");
+    let train = PathBuf::from(train_view["info"]["mount"].as_str().expect("train mount"));
+    for mount in &peer_mounts {
+        git(
+            &train,
+            &["fetch", "-q", mount.to_str().expect("mount utf8"), "HEAD"],
+        );
+        git(&train, &["cherry-pick", "FETCH_HEAD"]);
+    }
+    runtime
+        .shutdown()
+        .await
+        .expect("stop peer supervisors before fold");
+
+    let ledger_of = |ws: &str| {
+        cowshed_core::runtime::job_groups::ledger_path(&supervisor_socket::socket_path(
+            fixture.storage.store(),
+            &fixture.repo,
+            &name(ws),
+        ))
+    };
+    let clean_ledger = ledger_of("clean");
+    let unresolved_ledger = ledger_of("unresolved");
+    fs::create_dir_all(fixture.storage.store().join("run")).expect("run directory");
+    cowshed_core::runtime::job_groups::Recorder::new(clean_ledger.clone())
+        .record(std::iter::empty(), &[])
+        .expect("empty ledger");
+    let held = LeaderlessGroup::start(&unresolved_ledger, 9);
+    let taken =
+        cowshed_core::runtime::job_groups::take_lost(&unresolved_ledger, std::time::Duration::ZERO)
+            .expect("take lost into unresolved")
+            .unresolved;
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].pgid(), held.pgid);
+
+    let runtime = fixture
+        .open_naming("train")
+        .await
+        .expect("open landing runtime");
+    let landed = fixture
+        .land_into(&runtime, "train", &lane, true)
+        .await
+        .expect("land train into lane");
+
+    let outcome = |ws: &str| {
+        landed["folded"]
+            .as_array()
+            .unwrap_or_else(|| panic!("fold report missing: {landed}"))
+            .iter()
+            .find(|fold| fold["workspace"] == ws)
+            .map(|fold| fold["outcome"].clone())
+    };
+    assert_eq!(
+        outcome("clean"),
+        Some(json!({ "kind": "retired" })),
+        "clean peer is folded: {landed}"
+    );
+    assert!(
+        !clean_ledger.exists(),
+        "folding a peer retires its empty group ledger"
+    );
+    let kept = outcome("unresolved").expect("unresolved peer is reported");
+    assert_eq!(kept["kind"], "kept", "{landed}");
+    assert!(
+        unresolved_ledger.exists(),
+        "unresolved group ledger stays intact on refusal"
+    );
+    assert_eq!(
+        cowshed_core::runtime::job_groups::unresolved(&unresolved_ledger)
+            .expect("read unresolved")
+            .len(),
+        1
+    );
+
+    held.release_and_wait(&unresolved_ledger);
+    runtime.shutdown().await.expect("stop landing runtime");
+}
+
+/// `retire_pending_workspace` reconciles the workspace's group ledger: an unresolved group refuses
+/// retirement and keeps its evidence, and once nothing unresolved remains the ledger is retired.
+#[tokio::test]
+async fn retire_pending_workspace_retires_empty_ledger_and_refuses_while_unresolved() {
+    let fixture = Fixture::new("pending-ledger");
+    let runtime = fixture.adopt().await;
+    fixture.plant_workspace_branch("wedged");
+    fixture
+        .mint(&runtime, "wedged", worktree())
+        .await
+        .expect_err("stale branch leaves wedged pending");
+    runtime.shutdown().await.expect("stop creating runtime");
+
+    let ledger = cowshed_core::runtime::job_groups::ledger_path(&supervisor_socket::socket_path(
+        fixture.storage.store(),
+        &fixture.repo,
+        &name("wedged"),
+    ));
+    let held = LeaderlessGroup::start(&ledger, 11);
+    let taken = cowshed_core::runtime::job_groups::take_lost(&ledger, std::time::Duration::ZERO)
+        .expect("take lost into unresolved")
+        .unresolved;
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].pgid(), held.pgid);
+
+    let rm = fixture
+        .open_removing("wedged")
+        .await
+        .expect("open removing runtime");
+    let refused = fixture
+        .remove(&rm, "wedged")
+        .await
+        .expect_err("unresolved group must refuse pending clone retirement");
+    assert_eq!(refused.code, cowshed_core::ErrorCode::Conflict);
+    assert!(ledger.exists(), "unresolved ledger stays on disk");
+    assert_eq!(
+        cowshed_core::runtime::job_groups::unresolved(&ledger)
+            .expect("read unresolved")
+            .len(),
+        1
+    );
+
+    held.release_and_wait(&ledger);
+    fixture
+        .remove(&rm, "wedged")
+        .await
+        .expect("pending clone retires once unresolved group exits");
+    assert!(
+        !ledger.exists(),
+        "retire_pending_workspace retires the ledger once nothing unresolved remains"
+    );
+    rm.shutdown().await.expect("stop removing runtime");
+}
+
+/// `gc` of a `RetiredWorkspace` retires that workspace's empty group ledger when no authoritative
+/// or pending workspace reuses the name, and leaves the ledger alone when a live workspace does.
+#[tokio::test]
+async fn gc_retires_retired_workspace_ledger_unless_name_is_reused() {
+    let fixture = Fixture::new("gc-retired-ledger");
+    let runtime = fixture.adopt().await;
+    fixture
+        .mint(&runtime, "reused", ForkOptions::default())
+        .await
+        .expect("mint reused");
+    fixture
+        .mint(&runtime, "old", ForkOptions::default())
+        .await
+        .expect("mint old");
+
+    let layout = fixture.layout();
+    let old_meta = DetachedWorkspaceMetadata::read_for_image(
+        layout.session_image(&name("old")).expect("old").image(),
+    )
+    .expect("old metadata");
+    let mut reused_retired_meta = DetachedWorkspaceMetadata::read_for_image(
+        layout
+            .session_image(&name("reused"))
+            .expect("reused")
+            .image(),
+    )
+    .expect("reused metadata");
+    reused_retired_meta.workspace_incarnation =
+        WorkspaceIncarnation::new("0198f2c0b7e34dc795f17b238b331c99").expect("other incarnation");
+
+    fixture
+        .remove(&runtime, "old")
+        .await
+        .expect("remove old cleanly");
+    runtime.shutdown().await.expect("stop runtime");
+
+    let trash = layout.project().sessions.join(".trash");
+    fs::create_dir_all(&trash).expect("trash directory");
+    for metadata in [&old_meta, &reused_retired_meta] {
+        let retired = trash.join(format!(
+            "{}-{}.dmg",
+            metadata.workspace.as_str(),
+            metadata.workspace_incarnation.as_str()
+        ));
+        fs::create_dir(&retired).expect("retired payload directory");
+        metadata.write_for_image(&retired).expect("retired sidecar");
+    }
+
+    let ledger_of = |ws: &str| {
+        cowshed_core::runtime::job_groups::ledger_path(&supervisor_socket::socket_path(
+            fixture.storage.store(),
+            &fixture.repo,
+            &name(ws),
+        ))
+    };
+    let old_ledger = ledger_of("old");
+    let reused_ledger = ledger_of("reused");
+    fs::create_dir_all(fixture.storage.store().join("run")).expect("run directory");
+    for ledger in [&old_ledger, &reused_ledger] {
+        cowshed_core::runtime::job_groups::Recorder::new(ledger.clone())
+            .record(std::iter::empty(), &[])
+            .expect("write empty ledger");
+    }
+
+    let gc = fixture.gc().await;
+    fixture
+        .call(
+            &gc,
+            "coordinator.gc",
+            json!({ "repoId": fixture.repo, "options": { "dryRun": false } }),
+        )
+        .await
+        .expect("gc");
+    gc.shutdown().await.expect("stop gc");
+
+    assert!(
+        !old_ledger.exists(),
+        "gc retires the ledger of a retired workspace whose name is no longer live"
+    );
+    assert!(
+        reused_ledger.exists(),
+        "gc leaves the ledger untouched when a live workspace reuses that name"
+    );
 }

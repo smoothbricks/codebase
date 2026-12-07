@@ -1,6 +1,6 @@
 'use strict';
 
-// Witness for scripts/wire-fixtures.sh. cowshed:lint reads src/wire-fixtures.json while
+// Witness for scripts/wire-fixtures.sh. cowshed:lint reads crates/cowshed-core/wire-fixtures.json while
 // cowshed:wire-fixtures regenerates it, so every state a reader can observe must be a whole
 // formatted corpus, the one before or the one after: never the raw render or a truncated file.
 
@@ -12,16 +12,15 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 
 const script = path.join(__dirname, 'wire-fixtures.sh');
-// The workspace's biome, the one the generator target formats with.
-const modules = path.resolve(__dirname, '../../../node_modules/.bin');
+const tidy = process.env.SMOO_TIDY || 'tidy';
 
-// serde_json's pretty printer puts each array element on its own line; biome joins short arrays.
+// serde_json's pretty printer puts each array element on its own line; tidy joins short arrays.
 function render(values) {
   return `${JSON.stringify({ corpus: values }, null, 2)}\n`;
 }
 
 function format(root, text) {
-  const result = spawnSync(path.join(modules, 'biome'), ['format', '--stdin-file-path=src/wire-fixtures.json'], {
+  const result = spawnSync(tidy, ['up', '--stdin=crates/cowshed-core/wire-fixtures.json'], {
     cwd: root,
     input: text,
     encoding: 'utf8',
@@ -50,13 +49,13 @@ test('a reader sees the old corpus or the new one, never a partial or unformatte
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wire-fixtures-'));
   try {
     const bin = path.join(root, 'bin');
-    fs.mkdirSync(path.join(root, 'src'));
+    fs.mkdirSync(path.join(root, 'crates/cowshed-core'), { recursive: true });
     fs.mkdirSync(bin);
     const before = format(root, render([1, 2]));
     const rendered = render([3, 4]);
     const after = format(root, rendered);
-    assert.notEqual(rendered, after, 'the fixture render is one biome reformats');
-    const corpus = path.join(root, 'src/wire-fixtures.json');
+    assert.notEqual(rendered, after, 'the fixture render is one tidy reformats');
+    const corpus = path.join(root, 'crates/cowshed-core/wire-fixtures.json');
     fs.writeFileSync(corpus, before);
     fs.writeFileSync(path.join(root, 'render.json'), rendered);
     // Stands in for `cargo test`: the renderer writes serde's render where the script names.
@@ -67,7 +66,7 @@ test('a reader sees the old corpus or the new one, never a partial or unformatte
       cwd: root,
       env: {
         ...process.env,
-        PATH: `${bin}:${modules}:${process.env.PATH}`,
+        PATH: `${bin}:${process.env.PATH}`,
         WITNESS_RENDER: path.join(root, 'render.json'),
       },
       stdio: ['ignore', 'ignore', 'pipe'],

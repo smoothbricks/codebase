@@ -147,7 +147,7 @@ export class BlockIndex {
       const match = line.match(/^(\s*)<<([^>]+)>>(\s*)$/);
       if (!match) return line;
       const indent = match[1] ?? '';
-      // biome-ignore lint/style/noNonNullAssertion: capture group 2 always exists when the regex matches
+      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- capture group 2 always exists when the regex matches
       const refId = match[2]!;
       const inner = this.expandInner(refId, new Set(visited));
       // WHY: indent each line of the expanded block to match the reference's indentation

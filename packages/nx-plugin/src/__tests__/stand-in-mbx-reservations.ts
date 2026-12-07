@@ -2,7 +2,7 @@ import { once } from 'node:events';
 import { rm } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
 import { join } from 'node:path';
-import typia from 'typia';
+import typia, { type tags } from 'typia';
 import type { MbxPriority } from '../executors/bounded-exec/mbx-pool.js';
 import { ownedSocketDirectory } from '../testing.js';
 
@@ -11,7 +11,16 @@ import { ownedSocketDirectory } from '../testing.js';
  * exactly these fields, as the host's installed mbx accepts them.
  */
 type HeardLine =
-  | { type: 'reserve'; id: number; cpus: number; priority: MbxPriority; min?: number; name?: string }
+  | {
+      type: 'reserve';
+      id: number;
+      cpus: number;
+      priority: MbxPriority;
+      min?: number;
+      name?: string;
+      job_started_ms?: number & tags.Type<'uint64'>;
+      job_id?: string & tags.MinLength<1>;
+    }
   | { type: 'release'; id: number };
 
 const validLine = typia.createValidateEquals<HeardLine>();
@@ -43,6 +52,10 @@ export interface HeardReserve {
   readonly min: number | null;
   /** The class the request named; null for a request that named none. */
   readonly name: string | null;
+  /** The job start the request named; null for a request that named none. */
+  readonly job_started_ms: number | null;
+  /** The job id the request named; null for a request that named none. */
+  readonly job_id: string | null;
   readonly connection: number;
 }
 
@@ -63,16 +76,22 @@ export interface StandInReservations {
   close(): Promise<void>;
 }
 
+/** Capabilities the stand-in answers to `{"type":"capabilities"}`; omit to answer an error as an older mbx does. */
+export interface StandInCapabilities {
+  readonly gates?: boolean;
+  readonly agingMs?: number;
+}
+
 /**
  * mbx's reservation endpoint at its published interface: a Unix socket that answers each `reserve` line with
  * `answer`'s grant or refusal and records every connection, reserve and release it hears. It stands in for
  * `mbx reservations`, mbx's own and tested in mbx's suite, so a leaf suite pins only what bounded-exec asks and does
- * with the answer. With `gates` it answers `capabilities` as an mbx whose test shim gates its cases does; without, as
- * one that does not know the request: an error, and the connection's end.
+ * with the answer. With `capabilities` it answers `capabilities` with `test_gate` and, when stated, `aging_ms`;
+ * without, as an mbx that does not know the request: an error, and the connection's end.
  */
 export async function standInReservations(
   answer: (heard: HeardReserve) => StandInAnswer,
-  gates = false,
+  capabilities?: StandInCapabilities,
 ): Promise<StandInReservations> {
   const directory = await ownedSocketDirectory('mbx-r-stand-in-', 'r.sock');
   const socket = join(directory, 'r.sock');
@@ -91,9 +110,14 @@ export async function standInReservations(
     client.on('data', (text: string) => {
       unread += text;
       for (let end = unread.indexOf('\n'); end !== -1; end = unread.indexOf('\n')) {
-        if (gates && unread.slice(0, end) === '{"type":"capabilities"}') {
+        if (capabilities !== undefined && unread.slice(0, end) === '{"type":"capabilities"}') {
           unread = unread.slice(end + 1);
-          client.write('{"type":"capabilities","test_gate":true}\n');
+          const reply: { type: 'capabilities'; test_gate: boolean; aging_ms?: number } = {
+            type: 'capabilities',
+            test_gate: capabilities.gates ?? false,
+            ...(capabilities.agingMs === undefined ? {} : { aging_ms: capabilities.agingMs }),
+          };
+          client.write(`${JSON.stringify(reply)}\n`);
           continue;
         }
         const line = heardLine(unread.slice(0, end));
@@ -114,6 +138,8 @@ export async function standInReservations(
           priority: line.priority,
           min: line.min ?? null,
           name: line.name ?? null,
+          job_started_ms: line.job_started_ms ?? null,
+          job_id: line.job_id ?? null,
           connection,
         };
         reserves.push(heard);

@@ -1,4 +1,4 @@
-import { describe, it, expect as typedExpect } from 'bun:test';
+import { describe, expect as typedExpect, it } from 'bun:test';
 
 /** Assertions compare runtime values: an amount's brand is a static fact the API tests check by compiling. */
 const expect = (value: unknown) => typedExpect(value);
@@ -7,7 +7,7 @@ import { amount } from '../amount.js';
 import { applyRate, basis, toBasis } from '../basis.js';
 import { type Currency, currencyByCode } from '../currencies.js';
 import { convertFx, fxRate } from '../fx.js';
-import { divideRounded, fromMinor, minor, RoundingMode, roundBasis, toMinor } from '../rounding.js';
+import { divideRounded, fromMinor, minor, roundBasis, RoundingMode, toMinor } from '../rounding.js';
 import { rate, unit } from '../types.js';
 
 function listed<C extends string>(code: C): Currency<C> {

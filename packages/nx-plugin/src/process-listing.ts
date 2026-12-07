@@ -1,12 +1,12 @@
 /**
- * Running one listing of named processes, `ps -p` or `pgrep -P`, under a deadline. A listing waits on the kernel's view
+ * Running one listing of named processes, `ps -p`, under a deadline. A listing waits on the kernel's view
  * of the processes it names; one of those caught in an uninterruptible kernel wait can hold the listing there with it.
  *
  * Node APIs only: this module is built with the library.
  */
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from './test-backstop.js';
+import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '@smoothbricks/cowshed/test-backstop';
 
 const run = promisify(execFile);
 

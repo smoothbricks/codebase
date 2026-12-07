@@ -20,7 +20,6 @@
  */
 
 import { bench, group, run, summary } from 'mitata';
-
 import { defineLogSchema, defineOpContext, S, TestTracer } from '../src/index.js';
 import { JsBufferStrategy } from '../src/lib/JsBufferStrategy.js';
 import { createTraceRoot } from '../src/lib/traceRoot.node.js';

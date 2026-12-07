@@ -42,7 +42,11 @@ Every path below uses the primary `repo_id` through this component-safe mapping.
 
 The store root owns the logical namespaces below. This tree shows the macOS/APFS realization at
 `/private/cowshed/store`; its physical mount, marker and boot ordering are specified in
-[Dedicated store volume](./01a_apfs.md#dedicated-store-volume). There is no intermediate `store/` level:
+[Dedicated store volume](./01a_apfs.md#dedicated-store-volume). On Linux the same path holds the same tree, as the
+`<root>/store` dataset of a ZFS host or as a plain directory of a directory-store host, whose payloads are directories
+under the image names below; its `.cowshed-volume.json` names which (`"substrate": "zfs"` or `"directory"`), and how
+setup provisions either is [09_substrates.md §Linux host paths](./09_substrates.md#linux-host-paths). There is no
+intermediate `store/` level:
 
 ```
 /private/cowshed/store/                          # ← the cowshed.store volume, fstab-pinned here (01a_apfs.md, "Dedicated store volume")
@@ -169,8 +173,11 @@ repository under the mount root. This directory is distinct from the in-image `.
 
 <!-- prettier-ignore -->
 ```
-~/Library/LaunchAgents/dev.cowshed.*.plist   # launchd: gateway is a user agent; boot mounts are system/dev.cowshed.storage
-~/Library/Logs/cowshed/*.log                 # launchd stderr for pre-tracer-init crashes; kept off /private/cowshed/store
+~/Library/LaunchAgents/dev.cowshed.*.plist   # macOS, launchd: gateway is a user agent; boot mounts are system/dev.cowshed.storage
+~/.config/systemd/user/dev.cowshed.*.service # Linux, systemd: gateway is a user unit; no boot mount service exists
+~/Library/Logs/cowshed/*.log                 # the service manager's stderr for pre-tracer-init crashes; kept off /private/cowshed/store
+~/Library/Application Support/dev.cowshed/   # the installed cowshed (bin/), the install slot's lock, and on Linux the
+                                             #   gateway's credential records (credentials/, 0700); the same path on both
 ```
 
 Workspace names match `[a-z0-9][a-z0-9-]{0,63}`; `main` is reserved. Repository paths are safe because both `repo_id`
@@ -241,11 +248,18 @@ references, orphaned disk-image helpers) count devices and processes, not names,
 
 ### RAM temp path budget
 
-A RAM temp lease, the `TMPDIR` a `bounded-exec` task gets, is `<RAM temp mountpoint>/<pid>-<6 random>`, and is at most
-**65 bytes**. That leaves **38** of the 103 pathname bytes Darwin's `sun_path` admits for the names below it. 65 is the
-layout's worst case, a test namespace's at the largest uid and pid: `/private/var/folders/cowshed/` (29), a u32 uid
-(10), `/<ns>` (8), `/ram3` (5), `/<pid ≤ 99999>-` (7) and the random suffix (6); production's worst case is 57. A lease
-that would be longer is refused before anything is made (`lease-path-budget`,
+A `bounded-exec` task's RAM `TMPDIR` is at most **65 bytes**, leaving **38** of the 103 pathname bytes Darwin's
+`sun_path` admits for the names below it. Two layouts share that exact 13-byte allowance past `<RAM temp mountpoint>`:
+
+- A host task's own lease: `<RAM temp mountpoint>/<pid>-<6 random>` (`/<pid ≤ 99999>-` is 7 bytes, suffix is 6).
+- A sandboxed task's directory under an exec host's scratch lease: `<RAM temp mountpoint>/h<5 random>/<5 random>`
+  (`/h<5>` is 7 bytes, `/<5>` is 6). Sandboxed scratch was the bulk of the host's SSD write traffic, so keeping the
+  exec-host lease plus per-task subdirectory inside the same 13 bytes moves sandboxed scratch onto RAM without shrinking
+  the 38-byte socket budget.
+
+65 is each layout's worst case, a test namespace's at the largest uid (and pid): `/private/var/folders/cowshed/` (29), a
+u32 uid (10), `/<ns>` (8), `/ram3` (5), and 13 bytes below it; production's worst case is 57. A lease whose task
+directory would be longer is refused before anything is made (`lease-path-budget`,
 `packages/nx-plugin/src/executors/bounded-exec/ram-temp.ts`), so a layout change that breaks the rule fails at the
 lease, never at a later bind. The per-user root bounds it from below: its 39 bytes are `cowshed setup`'s, and mds keeps
 a right for any volume mounted outside `/var/folders/` (01a_apfs.md). 38 bytes hold no fixture tree, so a test that

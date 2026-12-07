@@ -6,7 +6,7 @@
 #![cfg(unix)]
 
 use std::fs;
-use std::io::{BufRead as _, BufReader};
+use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -14,7 +14,9 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;
 use std::thread;
 
-use cowshed_os::test_backstop::{ChildBackstop as _, CommandBackstop as _};
+use cowshed_os::test_backstop::{
+    ChildBackstop as _, CommandBackstop as _, UnixStreamBackstop as _,
+};
 
 use cowshed_core::api::dto::LandTurnQueue;
 
@@ -46,6 +48,14 @@ struct Repo {
 
 impl Repo {
     fn new(doc: &str) -> Self {
+        Self::new_with_gateway(doc, TestGateway::start())
+    }
+
+    fn new_with_bounded_deadline(doc: &str, deadline: std::time::Duration) -> Self {
+        Self::new_with_gateway(doc, TestGateway::start_with_bounded_deadline(deadline))
+    }
+
+    fn new_with_gateway(doc: &str, gateway: TestGateway) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let root =
@@ -53,10 +63,7 @@ impl Repo {
         fs::create_dir_all(root.join("home")).expect("create the test HOME");
         fs::create_dir_all(root.join("bin")).expect("create the test PATH directory");
         let root = fs::canonicalize(&root).expect("canonicalize the test root");
-        let repo = Self {
-            root,
-            gateway: TestGateway::start(),
-        };
+        let repo = Self { root, gateway };
         let main = repo.main();
         fs::create_dir_all(main.join("src")).expect("create main");
         git(&main, &["init", "-q", "-b", "main"]);
@@ -870,4 +877,753 @@ fn a_head_that_moved_under_the_hold_is_not_put_back() {
         "the landed edit stays committed"
     );
     assert_eq!(repo.status(), "");
+}
+
+/// RB1: with a land ticket held and an install waiting (`await-turns`), `cowshed doc-commit` asks
+/// bounded, is numbered at once (not parked), and commits while the install still waits.
+#[test]
+fn doc_commit_completes_behind_a_held_land_while_an_install_waits() {
+    let repo = Repo::new("paths = [\"*.md\"]\n");
+    let before = repo.head();
+
+    // Hold the repository's non-bounded land turn `<TURN>` with a legacy (unfenced) ask so the
+    // waiting install genuinely waits (`w > 0, f = 0`) while `doc-commit` runs behind it.
+    let mut land = std::os::unix::net::UnixStream::connect_bounded(&repo.gateway.socket)
+        .expect("connect legacy land holder");
+    let ask = serde_json::json!({
+        "op": cowshed_core::land_turn::LAND_TURN_OP,
+        "repo": TURN,
+        "workspace": "long-land",
+        "command": "legacy land",
+    });
+    land.write_all(format!("{ask}\n").as_bytes())
+        .expect("send legacy land ask");
+    let mut land_reader = BufReader::new(land.try_clone().expect("clone legacy land stream"));
+    let mut held_line = String::new();
+    land_reader
+        .read_line(&mut held_line)
+        .expect("read legacy land answer");
+    let held: serde_json::Value =
+        serde_json::from_str(&held_line).expect("parse legacy land answer");
+    assert_eq!(held["turn"], serde_json::json!("held"), "{held}");
+
+    // Start a waiting install behind that held land turn.
+    let mut install = repo
+        .command(&[
+            "gateway",
+            "await-turns",
+            "--gateway-socket",
+            repo.gateway.socket.to_str().unwrap(),
+            "--",
+            "true",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn await-turns");
+    let install_stderr = lines(install.stderr.take().expect("install stderr"));
+    loop {
+        let line = install_stderr
+            .recv_timeout(cowshed_os::test_backstop::NO_PROGRESS)
+            .expect("await-turns announces its wait");
+        if line.starts_with("cowshed: await-turns: the install waits for 1 land turn(s)") {
+            break;
+        }
+    }
+
+    // A doc commit asks bounded on `<TURN>.ref` and finishes while the land holds `<TURN>` and the
+    // install still waits.
+    let patch = repo.file("notes.diff", NOTES_PATCH);
+    let output = repo.run(&[
+        "doc-commit",
+        "-m",
+        "docs: under waiting install",
+        "--patch",
+        patch.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "doc-commit should complete behind a held land while an install waits: {}",
+        said(&output)
+    );
+    assert_ne!(repo.head(), before, "doc commit moved HEAD");
+    assert!(
+        install.try_wait().expect("poll waiting install").is_none(),
+        "install must still be waiting on the held land turn"
+    );
+
+    land.write_all(b"{\"step\":\"end\",\"outcome\":\"exited 0\"}\n")
+        .expect("end legacy land");
+    let _ = land.shutdown(std::net::Shutdown::Write);
+    let mut rest = String::new();
+    let _ = land_reader.read_to_string(&mut rest);
+    assert!(install.wait_bounded().expect("install exits").success());
+}
+
+/// RB3: when a bounded doc-commit turn stays held past `bounded_turn_deadline`, the gateway ends
+/// it as a lost turn; `cowshed doc-commit` sends SIGTERM to its bound `[doc] check`, reaps it, and
+/// fails naming the bound.
+#[test]
+fn doc_commit_fails_naming_the_bound_and_signals_its_check_past_the_bounded_deadline() {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let fifo = std::env::temp_dir().join(format!("cowshed-doc-bound-{}.fifo", std::process::id()));
+    let _ = fs::remove_file(&fifo);
+    let started =
+        std::env::temp_dir().join(format!("cowshed-doc-bound-{}.started", std::process::id()));
+    let _ = fs::remove_file(&started);
+    let c_path = CString::new(fifo.as_os_str().as_bytes()).expect("fifo path has no NUL");
+    // SAFETY: mkfifo(3) on a test-owned temp path.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+    let repo = Repo::new_with_bounded_deadline(
+        &format!(
+            "paths = [\"*.md\"]\ncheck = [\"sh\", \"-c\", \"touch '{}' && read x < '{}'\"]\n",
+            started.display(),
+            fifo.display()
+        ),
+        std::time::Duration::from_millis(250),
+    );
+    let before = repo.head();
+    let patch = repo.file("notes.diff", NOTES_PATCH);
+    let output = repo.run(&[
+        "doc-commit",
+        "-m",
+        "docs: slow check",
+        "--patch",
+        patch.to_str().unwrap(),
+    ]);
+    let _ = fs::remove_file(&fifo);
+
+    assert!(
+        !output.status.success(),
+        "doc-commit past the bounded deadline must fail: {}",
+        said(&output)
+    );
+    // The deadline runs on the gateway's clock from the turn's start, so under load it may
+    // expire before the check has started (sb-batch-4 gate 3: expired at 253 ms; the commit
+    // ended at its turn before binding the check). Each phase has its own outcome: the bound is
+    // named and nothing commits either way, and a check that had started is signalled. RE1 meets
+    // a running check by an event, whatever the load.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let check_started = started.exists();
+    let _ = fs::remove_file(&started);
+    assert!(
+        stderr.contains("250 ms") && (!check_started || stderr.contains("was sent SIGTERM")),
+        "failure must name the bound, and SIGTERM to the check command when it had started \
+         (started: {check_started}): {}",
+        said(&output)
+    );
+    assert_eq!(
+        repo.head(),
+        before,
+        "expired doc-commit must not have committed"
+    );
+}
+
+/// RB4: `cowshed doc-commit` asks the gateway for its ref turn with `"class":"bounded"` on the
+/// wire.
+#[test]
+fn doc_commit_asks_for_its_ref_turn_with_class_bounded() {
+    use std::io::Write as _;
+    use std::os::unix::net::UnixListener;
+
+    let repo = Repo::new("paths = [\"*.md\"]\n");
+    // Under the scratch parent, as the test gateway's socket is: the repo root under a shed's TMPDIR
+    // can leave no room for a socket name within SUN_LEN.
+    let stand_in_root = temp_root::TempRoot::new_in(&temp_parent::scratch_parent(), "csdoc");
+    let stand_in_socket = stand_in_root.join("stand-in.sock");
+    let listener = UnixListener::bind(&stand_in_socket).expect("bind stand-in control socket");
+    let captured = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept doc-commit ask");
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().expect("clone stream"))
+            .read_line(&mut line)
+            .expect("read doc-commit ask line");
+        let _ = stream.write_all(b"{\"turn\":\"refused\",\"error\":\"captured\"}\n");
+        serde_json::from_str::<serde_json::Value>(&line).expect("parse ask JSON")
+    });
+
+    let patch = repo.file("notes.diff", NOTES_PATCH);
+    let output = repo
+        .command(&[
+            "doc-commit",
+            "-m",
+            "docs: wire class",
+            "--patch",
+            patch.to_str().unwrap(),
+            "--gateway-socket",
+            stand_in_socket.to_str().unwrap(),
+        ])
+        .output_bounded()
+        .expect("run doc-commit against stand-in");
+    assert!(!output.status.success(), "stand-in refused the turn");
+
+    let ask = captured.join().expect("stand-in thread");
+    assert_eq!(
+        (&ask["op"], &ask["repo"], &ask["workspace"], &ask["class"]),
+        (
+            &serde_json::json!(cowshed_core::land_turn::LAND_TURN_OP),
+            &serde_json::json!(format!("{TURN}.ref")),
+            &serde_json::json!("doc-commit"),
+            &serde_json::json!("bounded"),
+        ),
+        "doc-commit must ask its ref turn with class bounded: {ask}"
+    );
+}
+
+fn make_fifo(path: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let _ = fs::remove_file(path);
+    let c_path = CString::new(path.as_os_str().as_bytes()).expect("fifo path has no NUL");
+    // SAFETY: mkfifo(3) on a test-owned path inside the test temp root.
+    assert_eq!(
+        unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) },
+        0,
+        "mkfifo {}",
+        path.display()
+    );
+}
+
+enum StandInEvent {
+    Step(String),
+    StepsClosed,
+    Cut,
+}
+
+/// Stand-in gateway control socket that grants one ref turn, binds commands on demand, and cuts
+/// the connection with `{"turn":"expired","boundMs":bound_ms}` on the test's signal (or on the
+/// `cut_on_bind`-th bind step when given), with no sleeps or polling.
+struct StandInGateway {
+    socket: PathBuf,
+    events: Option<mpsc::Sender<StandInEvent>>,
+    cut_done: mpsc::Receiver<()>,
+    server: Option<thread::JoinHandle<()>>,
+    /// Declared last so the socket's directory is removed after the server thread stops.
+    _root: temp_root::TempRoot,
+}
+
+impl StandInGateway {
+    fn start(bound_ms: u64, cut_on_bind: Option<usize>) -> Self {
+        use std::io::Write as _;
+        use std::os::unix::net::UnixListener;
+
+        let root = temp_root::TempRoot::new_in(&temp_parent::scratch_parent(), "csre");
+        let socket = root.join("gw.sock");
+        let listener = UnixListener::bind(&socket).expect("bind stand-in gateway socket");
+        let (events_tx, events_rx) = mpsc::channel::<StandInEvent>();
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let reader_tx = events_tx.clone();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept doc-commit connection");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+            let mut ask_line = String::new();
+            reader.read_line(&mut ask_line).expect("read ask line");
+            let held = serde_json::json!({
+                "turn": "held",
+                "ticket": {
+                    "number": 1,
+                    "pid": 1,
+                    "workspace": "doc-commit",
+                    "askedUnixMs": 0,
+                    "command": "cowshed doc-commit",
+                }
+            });
+            writeln!(stream, "{held}").expect("write held");
+            stream.flush().expect("flush held");
+
+            thread::spawn(move || {
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => {
+                            let _ = reader_tx.send(StandInEvent::StepsClosed);
+                            break;
+                        }
+                        Ok(_) => {
+                            if reader_tx.send(StandInEvent::Step(line)).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let mut binds = 0usize;
+            while let Ok(event) = events_rx.recv() {
+                match event {
+                    StandInEvent::Cut => {
+                        let _ = writeln!(
+                            stream,
+                            "{}",
+                            serde_json::json!({"turn": "expired", "boundMs": bound_ms})
+                        );
+                        let _ = stream.flush();
+                        drop(stream);
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                    StandInEvent::StepsClosed => return,
+                    StandInEvent::Step(step_line) => {
+                        let step: serde_json::Value =
+                            serde_json::from_str(&step_line).expect("parse turn step JSON");
+                        match step["step"].as_str() {
+                            Some("bind") => {
+                                binds += 1;
+                                if cut_on_bind == Some(binds) {
+                                    let _ = writeln!(
+                                        stream,
+                                        "{}",
+                                        serde_json::json!({
+                                            "turn": "expired",
+                                            "boundMs": bound_ms
+                                        })
+                                    );
+                                    let _ = stream.flush();
+                                    drop(stream);
+                                    let _ = done_tx.send(());
+                                    return;
+                                }
+                                let pid = step["pid"].as_u64().expect("bind pid");
+                                let _ = writeln!(
+                                    stream,
+                                    "{}",
+                                    serde_json::json!({"turn": "bound", "pid": pid})
+                                );
+                                let _ = stream.flush();
+                            }
+                            Some("end") => return,
+                            other => panic!("unexpected turn step: {other:?}"),
+                        }
+                    }
+                }
+            }
+        });
+        Self {
+            socket,
+            events: Some(events_tx),
+            cut_done: done_rx,
+            server: Some(server),
+            _root: root,
+        }
+    }
+
+    fn cut_now(&mut self) {
+        if let Some(events) = self.events.take() {
+            events
+                .send(StandInEvent::Cut)
+                .expect("signal stand-in gateway to expire");
+        }
+        self.cut_done
+            .recv_timeout(cowshed_os::test_backstop::NO_PROGRESS)
+            .expect("stand-in gateway wrote expired and closed");
+    }
+}
+
+impl Drop for StandInGateway {
+    fn drop(&mut self) {
+        self.events.take();
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}
+
+/// RE1: deterministic expiry race while `[doc] check` runs. The stand-in gateway sends
+/// `{"turn":"expired","boundMs":250}` and closes before the client sends its end: the doc commit
+/// fails naming the bound (`expired … (250 ms)`), its running check gets SIGTERM, and the edit
+/// is put back.
+#[test]
+fn doc_commit_expiry_during_check_names_bound_signals_check_and_puts_back() {
+    let repo = Repo::new("paths = [\"*.md\"]\n");
+    let started_fifo = repo.root.join("re1-started.fifo");
+    let hold_fifo = repo.root.join("re1-hold.fifo");
+    make_fifo(&started_fifo);
+    make_fifo(&hold_fifo);
+
+    fs::write(
+        repo.main().join(".cowshed.toml"),
+        format!(
+            "[land]\nturn = \"{TURN}\"\ngate = [\"true\"]\n\n[doc]\npaths = [\"*.md\"]\ncheck = [\"sh\", \"-c\", \"printf 'started\\\\n' > '{}'; exec cat < '{}'\"]\n",
+            started_fifo.display(),
+            hold_fifo.display()
+        ),
+    )
+    .expect("write .cowshed.toml with deterministic check");
+    git(&repo.main(), &["commit", "-q", "-am", "configure check"]);
+    let before = repo.head();
+
+    let mut stand_in = StandInGateway::start(250, None);
+    let patch = repo.file("notes.diff", NOTES_PATCH);
+    let child = repo
+        .command(&[
+            "doc-commit",
+            "-m",
+            "docs: re1",
+            "--patch",
+            patch.to_str().unwrap(),
+            "--gateway-socket",
+            stand_in.socket.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn doc-commit");
+
+    // Wait until `git apply -` has written `docs/notes.md` and `check` is running and bound.
+    let started = fs::read_to_string(&started_fifo).expect("read started from check");
+    assert_eq!(started.trim(), "started");
+    assert!(
+        repo.main().join("docs/notes.md").exists(),
+        "apply wrote docs/notes.md before the check started"
+    );
+
+    // Gateway cuts the turn with `expired` and closes before doc-commit sends its end.
+    stand_in.cut_now();
+
+    let output = child
+        .wait_with_output_bounded()
+        .expect("doc-commit finishes after expiry");
+    assert!(!output.status.success(), "{}", said(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("expired") && stderr.contains("(250 ms)"),
+        "failure must name the bound as expired … (250 ms): {}",
+        said(&output)
+    );
+    assert!(
+        stderr.contains("was sent SIGTERM"),
+        "running check must receive SIGTERM: {}",
+        said(&output)
+    );
+    assert_eq!(repo.head(), before, "expired doc-commit must not commit");
+    assert!(
+        !repo.main().join("docs/notes.md").exists(),
+        "edit must be put back after lost turn: {}",
+        said(&output)
+    );
+    assert_eq!(
+        repo.status(),
+        "",
+        "main's tree must be clean after put-back: {}",
+        said(&output)
+    );
+}
+
+/// RE1 (post-add commit bind): when `git apply`, `check`, and `git add` succeed and the gateway
+/// cuts with `expired` when `git commit` binds, the doc commit fails naming the bound and puts
+/// back the staged edit cleanly.
+#[test]
+fn doc_commit_expiry_at_commit_bind_names_bound_and_puts_back_staged_edit() {
+    let repo = Repo::new("paths = [\"*.md\"]\ncheck = [\"true\"]\n");
+    let before = repo.head();
+    // Bind sequence for a patch with check:
+    // 1: status, 2: read-tree, 3: apply --cached, 4: diff --cached,
+    // 5: apply -, 6: check, 7: status (after check), 8: add -A, 9: commit.
+    let stand_in = StandInGateway::start(250, Some(9));
+    let patch = repo.file("notes.diff", NOTES_PATCH);
+    let output = repo
+        .command(&[
+            "doc-commit",
+            "-m",
+            "docs: re1 commit bind",
+            "--patch",
+            patch.to_str().unwrap(),
+            "--gateway-socket",
+            stand_in.socket.to_str().unwrap(),
+        ])
+        .output_bounded()
+        .expect("run doc-commit");
+    assert!(!output.status.success(), "{}", said(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("expired") && stderr.contains("(250 ms)"),
+        "failure must name the bound as expired … (250 ms): {}",
+        said(&output)
+    );
+    assert_eq!(repo.head(), before, "expired doc-commit must not commit");
+    assert!(
+        !repo.main().join("docs/notes.md").exists(),
+        "staged edit must be put back after lost turn: {}",
+        said(&output)
+    );
+    assert_eq!(
+        repo.status(),
+        "",
+        "main's tree and index must be clean after put-back: {}",
+        said(&output)
+    );
+}
+
+/// RE2: guarded put-back after a lost turn skips a path another holder rewrote after the loss,
+/// names it as "changed by another holder after the loss", and restores the remaining paths
+/// (comparing by content, not mtime).
+#[test]
+fn doc_commit_put_back_after_loss_skips_path_rewritten_by_another_holder() {
+    let repo = Repo::new("paths = [\"*.md\"]\n");
+    let started_fifo = repo.root.join("re2-started.fifo");
+    let hold_fifo = repo.root.join("re2-hold.fifo");
+    make_fifo(&started_fifo);
+    make_fifo(&hold_fifo);
+    let main = repo.main();
+
+    // The check stands for a running check: it reports that it started and then blocks opening a
+    // fifo no one writes, so SIGTERM ends it at once and its reap never waits on any work of its
+    // own. An earlier version played the other holder inside the check's SIGTERM trap (a write,
+    // a `git add` and a `touch`), which raced the 5 s reap bound under gate load (sb-batch-6
+    // gate 1: the trap's `git add` still ran at the bound, the reap timed out and the put-back
+    // never ran), and before that a test step after the cut raced the same bound (sb-batch-4
+    // gate 2).
+    let check_script = repo.file(
+        "re2-check.sh",
+        &format!(
+            "#!/bin/sh\n\
+             printf 'started\\n' > '{started}'\n\
+             exec cat '{hold}' >/dev/null\n",
+            hold = hold_fifo.display(),
+            started = started_fifo.display(),
+        ),
+    );
+    fs::set_permissions(&check_script, fs::Permissions::from_mode(0o755))
+        .expect("make check script executable");
+
+    fs::write(
+        repo.main().join(".cowshed.toml"),
+        format!(
+            "[land]\nturn = \"{TURN}\"\ngate = [\"true\"]\n\n[doc]\npaths = [\"*.md\"]\ncheck = [\"{}\"]\n",
+            check_script.display()
+        ),
+    )
+    .expect("write .cowshed.toml with trapping check");
+    git(
+        &repo.main(),
+        &["commit", "-q", "-am", "configure re2 check"],
+    );
+    let before = repo.head();
+
+    let multi_patch = "\
+diff --git a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -1 +1,2 @@
+ # readme
++more
+diff --git a/docs/a.md b/docs/a.md
+new file mode 100644
+--- /dev/null
++++ b/docs/a.md
+@@ -0,0 +1 @@
++from doc commit a
+diff --git a/docs/b.md b/docs/b.md
+new file mode 100644
+--- /dev/null
++++ b/docs/b.md
+@@ -0,0 +1 @@
++from doc commit b
+diff --git a/docs/c.md b/docs/c.md
+new file mode 100644
+--- /dev/null
++++ b/docs/c.md
+@@ -0,0 +1 @@
++from doc commit c
+";
+    let patch = repo.file("multi.diff", multi_patch);
+    let mut stand_in = StandInGateway::start(250, None);
+    let child = repo
+        .command(&[
+            "doc-commit",
+            "-m",
+            "docs: re2",
+            "--patch",
+            patch.to_str().unwrap(),
+            "--gateway-socket",
+            stand_in.socket.to_str().unwrap(),
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn doc-commit for re2");
+
+    // 1. Wait for apply to finish and check to start: the doc commit has written every path and
+    //    recorded what it wrote, and it holds the turn while the check runs.
+    assert_eq!(
+        fs::read_to_string(&started_fifo)
+            .expect("read started")
+            .trim(),
+        "started"
+    );
+
+    // 2. The other holder writes main after the doc commit wrote it: it rewrites docs/a.md,
+    //    stages docs/c.md (same bytes, new index entry) and moves docs/b.md's mtime without
+    //    changing its bytes. The guarded put-back compares each path with what the doc commit
+    //    wrote, so these changes count as made after the loss whenever they land before it.
+    fs::write(main.join("docs/a.md"), "written by next holder\n").expect("rewrite docs/a.md");
+    git(&main, &["add", "docs/c.md"]);
+    let moved = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    fs::File::options()
+        .write(true)
+        .open(main.join("docs/b.md"))
+        .and_then(|file| file.set_modified(moved))
+        .expect("move docs/b.md's mtime");
+
+    // 3. The gateway cuts the turn. doc-commit sends SIGTERM to the check, which ends at once;
+    //    doc-commit reaps it and runs the guarded put-back.
+    stand_in.cut_now();
+
+    let output = child
+        .wait_with_output_bounded()
+        .expect("doc-commit finishes after re2");
+    assert!(!output.status.success(), "{}", said(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("expired") && stderr.contains("(250 ms)"),
+        "failure must name the bound as expired … (250 ms): {}",
+        said(&output)
+    );
+    assert!(
+        stderr.contains("changed by another holder after the loss")
+            && stderr.contains("docs/a.md")
+            && stderr.contains("docs/c.md"),
+        "failure must name docs/a.md and docs/c.md as changed by another holder after the loss: {}",
+        said(&output)
+    );
+    assert_eq!(repo.head(), before);
+    assert_eq!(
+        fs::read_to_string(repo.main().join("docs/a.md")).expect("docs/a.md left alone"),
+        "written by next holder\n",
+        "put-back must leave the path rewritten by another holder alone"
+    );
+    assert_eq!(
+        fs::read_to_string(repo.main().join("docs/c.md")).expect("docs/c.md left alone"),
+        "from doc commit c\n",
+        "put-back must leave the path staged by another holder alone"
+    );
+    assert!(
+        !repo.main().join("docs/b.md").exists(),
+        "put-back must restore docs/b.md (mtime changed, content identical): {}",
+        said(&output)
+    );
+    assert_eq!(
+        fs::read_to_string(repo.main().join("README.md")).expect("README.md restored"),
+        "# readme\n",
+        "put-back must restore README.md: {}",
+        said(&output)
+    );
+    assert_eq!(
+        repo.status(),
+        "A  docs/c.md\n?? docs/a.md",
+        "only the paths changed by another holder remain: {}",
+        said(&output)
+    );
+}
+
+/// Option A CLI end-to-end red (05_gateway.md "The read fences the turns", "Land turns"): a real
+/// `cowshed land-turn` holds a running child, a real `cowshed gateway await-turns` fences it
+/// within a heartbeat and restarts the gateway at the same socket under `install.lock`, the land
+/// child stays alive and resumes its turn on the replacing gateway, and a real `cowshed
+/// doc-commit` queued behind it lands cleanly.
+#[test]
+fn a_land_turn_command_survives_an_await_turns_gateway_restart_and_a_doc_commit_queued_behind_it_lands()
+ {
+    let mut repo = Repo::new("paths = [\"*.md\"]\n");
+    let before = repo.head();
+
+    let mut land = repo
+        .command(&[
+            "land-turn",
+            TURN,
+            "--gateway-socket",
+            repo.gateway.socket.to_str().unwrap(),
+            "--workspace",
+            "mid-gate",
+            "--",
+            "sh",
+            "-c",
+            "echo held && exec cat >/dev/null",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn land-turn holder");
+    let land_said = lines(land.stdout.take().expect("land stdout"));
+    assert_eq!(
+        land_said
+            .recv_timeout(cowshed_os::test_backstop::NO_PROGRESS)
+            .expect("land holds its turn"),
+        "held"
+    );
+
+    // `await-turns` fences the held land turn within a heartbeat without waiting for it to end.
+    let mut install = repo
+        .command(&[
+            "gateway",
+            "await-turns",
+            "--gateway-socket",
+            repo.gateway.socket.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            "echo fenced && exec cat >/dev/null",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn await-turns");
+    let install_out = lines(install.stdout.take().expect("install stdout"));
+    assert_eq!(
+        install_out
+            .recv_timeout(cowshed_os::test_backstop::NO_PROGRESS)
+            .expect("await-turns must fence the held resumable turn within one heartbeat"),
+        "fenced"
+    );
+
+    // Real gateway drain and restart at the same socket under install.lock.
+    let support = cowshed_core::host_dirs::support_directory(&repo.home());
+    fs::create_dir_all(&support).expect("create support dir");
+    let slot = fs::File::create(support.join(cowshed_core::host_dirs::INSTALL_LOCK_NAME))
+        .expect("create install.lock");
+    slot.try_lock().expect("take install.lock");
+    repo.gateway.restart();
+    drop(slot);
+    drop(install.stdin.take());
+    assert!(install.wait_bounded().expect("await-turns exits").success());
+
+    // The held land's command must still be running after the restart.
+    assert!(
+        land.try_wait().expect("poll land-turn").is_none(),
+        "land-turn and its bound child must survive a fenced gateway restart"
+    );
+
+    // A doc commit queued/running after the restart lands on the restarted gateway.
+    let patch = repo.file("notes.diff", NOTES_PATCH);
+    let output = repo.run(&[
+        "doc-commit",
+        "-m",
+        "docs: after fenced gateway restart",
+        "--patch",
+        patch.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "doc-commit must succeed on the restarted gateway: {}",
+        said(&output)
+    );
+    assert_ne!(repo.head(), before, "doc commit moved HEAD");
+
+    // Releasing the land's command ends the resumed turn cleanly with zero abandonments.
+    drop(land.stdin.take());
+    assert!(
+        land.wait_bounded()
+            .expect("land-turn exits cleanly")
+            .success()
+    );
+    assert!(
+        repo.settled_turns().is_empty(),
+        "resumed land turn must finish cleanly without abandonment"
+    );
 }

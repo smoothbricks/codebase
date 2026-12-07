@@ -2,11 +2,11 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
+const USAGE: &str = "usage: cowshed-api-gen <write|check> <cowshed-project-path>, ir-model <cowshed-core-crate-root> <cowshed-gateway-types-crate-root>, or <ir-types|ir-validators> <types-module>";
+
 fn run() -> Result<(), String> {
     let mut arguments = std::env::args_os().skip(1);
-    let mode = arguments
-        .next()
-        .ok_or("usage: cowshed-api-gen <write|check|ir-model> <cowshed-project-path> or <ir-types|ir-validators> <types-module>")?;
+    let mode = arguments.next().ok_or(USAGE)?;
     if mode == "ir-types" || mode == "ir-validators" {
         let module = arguments
             .next()
@@ -27,17 +27,27 @@ fn run() -> Result<(), String> {
             .write_all(text.as_bytes())
             .map_err(|error| format!("writing public IR declarations: {error}"));
     }
-    let project = PathBuf::from(arguments.next().ok_or("missing cowshed project path")?);
-    if arguments.next().is_some() {
-        return Err(
-            "unexpected argument; usage: cowshed-api-gen <write|check|ir-model> <cowshed-project-path>"
-                .to_owned(),
-        );
-    }
     if mode == "ir-model" {
-        let model = cowshed_api_gen::collect(&project)?;
+        let core = PathBuf::from(arguments.next().ok_or("missing cowshed-core crate root")?);
+        let gateway_types = PathBuf::from(
+            arguments
+                .next()
+                .ok_or("missing cowshed-gateway-types crate root")?,
+        );
+        if arguments.next().is_some() {
+            return Err(format!("unexpected argument; {USAGE}"));
+        }
+        let crates = cowshed_api_gen::OwnerCrates {
+            core,
+            gateway_types,
+        };
+        let model = cowshed_api_gen::collect(&crates)?;
         return serde_json::to_writer(std::io::stdout().lock(), &model)
             .map_err(|error| format!("writing public declaration IR: {error}"));
+    }
+    let project = PathBuf::from(arguments.next().ok_or("missing cowshed project path")?);
+    if arguments.next().is_some() {
+        return Err(format!("unexpected argument; {USAGE}"));
     }
     let mut files = cowshed_api_gen::generate(&project)?;
     for file in &mut files {
@@ -60,10 +70,14 @@ fn format_generated(file: &mut cowshed_api_gen::GeneratedFile) -> Result<(), Str
         .and_then(|extension| extension.to_str())
     {
         Some("ts") => {
-            let mut command = Command::new("biome");
-            command
-                .args(["format", "--stdin-file-path"])
-                .arg(&file.path);
+            let tidy = std::env::var("SMOO_TIDY")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "tidy".to_owned());
+            let mut stdin_flag = std::ffi::OsString::from("--stdin=");
+            stdin_flag.push(file.path.as_os_str());
+            let mut command = Command::new(tidy);
+            command.arg("up").arg(stdin_flag);
             command
         }
         Some("rs") => {

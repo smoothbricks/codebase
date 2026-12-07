@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock};
 use serde::{Deserialize, Serialize};
 
 use super::{BuildStatePath, CapabilityId, DeclaredState, DetectionContext, merge_build_state};
-use crate::input_memo::InputMemo;
+use crate::input_memo::{InputMemo, Reads};
 use crate::runtime::supervisor::ObservedRun;
 use crate::workspace_environment::{NODE_COMPILE_CACHE_CHECKOUT, NODE_COMPILE_CACHE_DIRECTORY};
 use crate::{CowshedError, Result};
@@ -218,11 +218,38 @@ const PACKAGE_MANIFEST: &str = "package.json";
 /// A function of the checkout at `workspace` alone: the controller's refresh and a resident
 /// `exec` (06_cli.md, "Resident workspaces") compute the same value for the same checkout.
 pub fn tracked_manifest_fingerprint(workspace: &Path) -> Result<String> {
+    tracked_manifest_fingerprint_reading(workspace, &mut Reads::ignoring())
+}
+
+/// [`tracked_manifest_fingerprint`] kept in this process while every file, directory and listing
+/// input its reading depended on keeps its identity (11_shell.md, "Kept readings"). Used on the
+/// resident `exec` admission path (`asIs`). A checkout whose tracked listing is not its own
+/// `.git` index is computed afresh every time.
+pub(crate) fn tracked_manifest_fingerprint_kept(workspace: &Path) -> Result<Arc<str>> {
+    static KEPT: LazyLock<InputMemo<PathBuf, Arc<str>>> = LazyLock::new(InputMemo::new);
+    let Some(listing) = kept_listing_inputs(workspace) else {
+        return tracked_manifest_fingerprint(workspace).map(Arc::from);
+    };
+    KEPT.read_recorded(&workspace.to_owned(), || {
+        let mut reads = Reads::recording();
+        for input in &listing {
+            reads.path(input);
+        }
+        let fingerprint = tracked_manifest_fingerprint_reading(workspace, &mut reads)?;
+        Ok((Arc::from(fingerprint), reads.into_paths()))
+    })
+}
+
+fn tracked_manifest_fingerprint_reading(workspace: &Path, reads: &mut Reads) -> Result<String> {
     let mut digest = blake3::Hasher::new();
     digest.update(DISCOVERY_REVISION);
     digest.update(&[0]);
     // The canonical activation's input identity: a changed devenv pin or resolved mbx build
     // cannot keep an earlier capability answer (15_capabilities.md, "mbx detection").
+    reads.resolution(
+        workspace,
+        &crate::runtime::shell_inherit::record_path(workspace),
+    );
     digest.update(
         crate::runtime::shell_inherit::recorded_key(workspace)
             .unwrap_or_default()
@@ -240,8 +267,10 @@ pub fn tracked_manifest_fingerprint(workspace: &Path) -> Result<String> {
         digest.update(name);
         digest.update(&[0]);
         if relative.file_name() == Some(std::ffi::OsStr::new(PACKAGE_MANIFEST)) {
-            digest.update(&[u8::from(installed_package(workspace, &path)?)]);
-        } else if super::convention_file(workspace, &path)? {
+            digest.update(&[u8::from(installed_package_reading(
+                workspace, &path, reads,
+            )?)]);
+        } else if super::convention_file_reading(workspace, &path, reads)? {
             let bytes = fs::read(&path).map_err(|error| super::detection_error(&path, error))?;
             digest.update(&[1]);
             digest.update(blake3::hash(&bytes).as_bytes());
@@ -250,6 +279,7 @@ pub fn tracked_manifest_fingerprint(workspace: &Path) -> Result<String> {
         }
     }
     let config = workspace.join(".cowshed.toml");
+    reads.resolution(workspace, &config);
     match fs::read(&config) {
         Ok(bytes) => {
             digest.update(&bytes);
@@ -257,7 +287,7 @@ pub fn tracked_manifest_fingerprint(workspace: &Path) -> Result<String> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(super::detection_error(&config, error)),
     }
-    let settings = super::workspace_config(workspace)?;
+    let settings = super::workspace_config_reading(workspace, reads)?;
     for state in expand_declared(workspace, settings.build_state())? {
         digest.update(state.checkout.as_path().as_os_str().as_bytes());
         digest.update(&[0]);
@@ -278,11 +308,12 @@ pub fn tracked_manifest_fingerprint(workspace: &Path) -> Result<String> {
             .and_then(|setting| setting.directory.as_ref())
             .map(|directory| workspace.join(directory))
             .unwrap_or_else(|| workspace.to_owned());
-        super::validate_project_directory(workspace, &project)?;
-        digest.update(&[u8::from(detector.matches(
+        super::validate_project_directory_reading(workspace, &project, reads)?;
+        digest.update(&[u8::from(detector.matches_reading(
             workspace,
             &project,
             &mut tracked,
+            reads,
         )?)]);
     }
     Ok(digest.finalize().to_hex().to_string())
@@ -748,13 +779,13 @@ fn driver_answers(
 /// and its framing without a sandbox, for tests about what discovery does with the answers. The
 /// test process's own PATH is no project's canonical environment, so the job reports the `mbx`
 /// a test names, none by default, never whatever the host shell happens to hold.
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[derive(Default)]
 pub(crate) struct HostCargo {
     pub(crate) mbx: Option<PathBuf>,
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 impl CargoRunner for HostCargo {
     fn run(&mut self, args: &[&str], queries: &[CargoQuery]) -> Result<CargoAnswers> {
         use cowshed_os::test_backstop::CommandBackstop as _;
@@ -1247,13 +1278,18 @@ fn visit_installed_javascript_trees(
 /// Whether the package whose tracked manifest is `manifest` is installed: the manifest is a file
 /// in the checkout and a real `node_modules` directory sits beside it.
 fn installed_package(workspace: &Path, manifest: &Path) -> Result<bool> {
-    if !super::convention_file(workspace, manifest)? {
+    installed_package_reading(workspace, manifest, &mut Reads::ignoring())
+}
+
+fn installed_package_reading(workspace: &Path, manifest: &Path, reads: &mut Reads) -> Result<bool> {
+    if !super::convention_file_reading(workspace, manifest, reads)? {
         return Ok(false);
     }
     let modules = manifest
         .parent()
         .expect("a manifest path names a file")
         .join("node_modules");
+    reads.within(workspace, &modules);
     match fs::symlink_metadata(&modules) {
         Ok(metadata) => Ok(metadata.is_dir()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -1274,13 +1310,14 @@ impl TrackedManifests {
         Ok(self.inputs.as_deref().expect("snapshot was loaded"))
     }
 
-    pub(super) fn contains(
+    pub(super) fn contains_reading(
         &mut self,
         workspace: &Path,
         directory: &Path,
         manifest: &str,
+        reads: &mut Reads,
     ) -> Result<bool> {
-        super::validate_project_directory(workspace, directory)?;
+        super::validate_project_directory_reading(workspace, directory, reads)?;
         let prefix = directory
             .strip_prefix(workspace)
             .expect("directory was contained");
@@ -1291,7 +1328,7 @@ impl TrackedManifests {
         {
             let path = Path::new(std::ffi::OsStr::from_bytes(name));
             if tracked_manifest(path, prefix, manifest)
-                && super::convention_file(workspace, &workspace.join(path))?
+                && super::convention_file_reading(workspace, &workspace.join(path), reads)?
             {
                 return Ok(true);
             }
@@ -1497,6 +1534,133 @@ pub(crate) fn tracked_package_directories(workspace: &Path) -> Result<Vec<PathBu
         .collect())
 }
 
+/// A held cache row whose package the checkout no longer tracks: the one exception to a held
+/// path keeping its link (16_build_volumes.md, "Declared build state"). It is a JavaScript
+/// package's `node_modules/.cache` whose `package.json` the index no longer lists, or a declared
+/// cache beneath a directory a `[build] state` pattern selects and whose expansion no longer names
+/// it, since the index tracks nothing under that directory. `package` is that directory,
+/// checkout-relative: the bound of what a refresh removes for the row.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RemovedPackageCache {
+    pub state: BuildStatePath,
+    pub package: PathBuf,
+}
+
+/// `held`, a build volume's recorded rows, split into those a refresh links and the caches of
+/// removed packages ([`RemovedPackageCache`]), which it never links. The evidence is the index
+/// listings the fingerprint already takes, kept while the index keeps its identity. A package
+/// that is only uninstalled (its manifest tracked, no `node_modules`), a kept declared path, a
+/// literal entry, a capability's own path and a row whose pattern the declaration dropped keep
+/// their link. A checkout without a Git directory has no listing to judge by and keeps every link.
+pub(crate) fn removed_package_caches(
+    workspace: &Path,
+    held: &[BuildStatePath],
+) -> Result<(Vec<BuildStatePath>, Vec<RemovedPackageCache>)> {
+    let mut linked = Vec::with_capacity(held.len());
+    let mut removed = Vec::new();
+    if fs::symlink_metadata(workspace.join(".git")).is_err() {
+        linked.extend_from_slice(held);
+        return Ok((linked, removed));
+    }
+    let mut packages: Option<BTreeSet<PathBuf>> = None;
+    let mut declared: Option<(Vec<DeclaredState>, BTreeSet<PathBuf>)> = None;
+    for state in held {
+        let path = state.checkout.as_path();
+        let package = if state.is_declared() {
+            if state.keep {
+                None
+            } else {
+                if declared.is_none() {
+                    let settings = super::workspace_config(workspace)?;
+                    let expanded = expand_declared(workspace, settings.build_state())?
+                        .into_iter()
+                        .map(|path| path.checkout.as_path().to_owned())
+                        .collect();
+                    declared = Some((settings.build_state().to_vec(), expanded));
+                }
+                let (entries, expanded) = declared.as_ref().expect("loaded above");
+                if expanded.contains(path) {
+                    None
+                } else {
+                    selected_package(entries, path)
+                }
+            }
+        } else if let Some(package) = javascript_package(path) {
+            if packages.is_none() {
+                packages = Some(
+                    tracked_package_directories(workspace)?
+                        .into_iter()
+                        .collect(),
+                );
+            }
+            let tracked = packages.as_ref().expect("loaded above");
+            (!tracked.contains(&workspace.join(package))).then(|| package.to_owned())
+        } else {
+            None
+        };
+        match package {
+            Some(package) => removed.push(RemovedPackageCache {
+                state: state.clone(),
+                package,
+            }),
+            None => linked.push(state.clone()),
+        }
+    }
+    Ok((linked, removed))
+}
+
+/// The package directory of a JavaScript package's tool cache, `<package>/node_modules/.cache`;
+/// none for the checkout root's, whose package is the checkout itself.
+fn javascript_package(path: &Path) -> Option<&Path> {
+    if path.file_name()? != ".cache" {
+        return None;
+    }
+    let modules = path.parent()?;
+    if modules.file_name()? != "node_modules" {
+        return None;
+    }
+    modules
+        .parent()
+        .filter(|package| !package.as_os_str().is_empty())
+}
+
+/// The directory that a `[build] state` pattern the declaration does not keep selects for the
+/// declared `path`, each selector component matching one directory level as Git's glob pathspec
+/// reads it; none when no such pattern has `path`'s shape.
+fn selected_package(entries: &[DeclaredState], path: &Path) -> Option<PathBuf> {
+    entries.iter().find_map(|entry| {
+        let DeclaredState::Pattern {
+            selector,
+            state,
+            keep: false,
+        } = entry
+        else {
+            return None;
+        };
+        let depth = selector.components().count();
+        let package: PathBuf = path.components().take(depth).collect();
+        (package.components().count() == depth
+            && path.strip_prefix(&package).ok()? == state.as_path()
+            && selector
+                .components()
+                .zip(package.components())
+                .all(|(pattern, name)| level_matches(pattern.as_os_str(), name.as_os_str())))
+        .then_some(package)
+    })
+}
+
+/// Whether the directory `name` is what the selector component `pattern` reads: itself, or a
+/// match of its `*`, `?` and `[...]` (`fnmatch(3)`).
+fn level_matches(pattern: &OsStr, name: &OsStr) -> bool {
+    let (Ok(pattern), Ok(name)) = (
+        std::ffi::CString::new(pattern.as_bytes()),
+        std::ffi::CString::new(name.as_bytes()),
+    ) else {
+        return false;
+    };
+    // SAFETY: both are NUL-terminated strings that outlive the call, which only reads them.
+    unsafe { libc::fnmatch(pattern.as_ptr(), name.as_ptr(), 0) == 0 }
+}
 fn tracked_manifests(
     workspace: &Path,
     directory: &Path,
@@ -1548,7 +1712,6 @@ mod driver_tests {
     /// The driver as a job runs it: `bash` is looked up on a PATH that leads with the fixture's
     /// `bin` and keeps the host's own behind it, so the programs the fixture does not provide are
     /// the host's real ones (08_testing.md, "Fixtures").
-    #[cfg(target_os = "macos")]
     pub(super) fn run_driver(
         fixture: &Fixture,
         args: &[&str],
@@ -1746,7 +1909,7 @@ mod driver_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::super::test_support::Fixture;
     use super::driver_tests::{
@@ -2897,5 +3060,226 @@ printf '%s:%s\n' "$index" "$PWD"
                 "{keep}"
             );
         }
+    }
+
+    /// A held cache is a removed package's on the index's evidence alone. A JavaScript package's
+    /// cache is one once its `package.json` is untracked, but not while the package is only
+    /// uninstalled. A declared cache is one once a pattern the declaration does not keep selects
+    /// its directory and the index tracks nothing under it. A kept path, a literal, the checkout
+    /// root's cache, a capability's own path and a row whose pattern was dropped keep their link,
+    /// and so does every row of a checkout without Git. Tracked again, the package's caches are
+    /// linked again.
+    #[test]
+    fn a_removed_package_s_caches_are_told_apart_by_the_index_alone() {
+        let fixture = Fixture::new();
+        write(
+            &fixture,
+            ".cowshed.toml",
+            "[build]\nstate = [\"packages/*/.cache/lmao\", \"packages/*/.pin\", \".cache/ttsc\"]\nkeep = [\"packages/*/.pin\"]\n",
+        );
+        let cache = |path: &str| BuildStatePath::new(path, path).unwrap();
+        let declared = |path: &str| BuildStatePath::declared(path).unwrap();
+        let gone = [
+            cache("packages/gone/node_modules/.cache"),
+            declared("packages/gone/.cache/lmao"),
+        ];
+        let mut held = vec![
+            cache("node_modules/.cache"),
+            cache("packages/a/node_modules/.cache"),
+            BuildStatePath::new(".nx/cache", "nx/cache").unwrap(),
+            declared("packages/a/.cache/lmao"),
+            declared("packages/gone/.pin").kept(),
+            declared(".cache/ttsc"),
+            declared("dropped/gone/.cache/lmao"),
+        ];
+        held.extend(gone.iter().cloned());
+        let unjudged = removed_package_caches(&fixture.root, &held).unwrap();
+        assert_eq!(unjudged, (held.clone(), Vec::new()), "no Git, no evidence");
+
+        git(&fixture, &["init", "--quiet"]);
+        write(&fixture, "package.json", "{}\n");
+        write(&fixture, "packages/a/package.json", "{}\n");
+        git(&fixture, &["add", "--", "."]);
+        let (linked, removed) = removed_package_caches(&fixture.root, &held).unwrap();
+        assert_eq!(
+            removed,
+            gone.iter()
+                .map(|state| RemovedPackageCache {
+                    state: state.clone(),
+                    package: PathBuf::from("packages/gone"),
+                })
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(linked, held[..held.len() - gone.len()]);
+
+        write(&fixture, "packages/gone/package.json", "{}\n");
+        git(&fixture, &["add", "--", "packages/gone/package.json"]);
+        assert_eq!(
+            removed_package_caches(&fixture.root, &held).unwrap(),
+            (held.clone(), Vec::new()),
+            "a package tracked again"
+        );
+    }
+
+    /// A resident exec's build-state fingerprint is kept while every input its reading depended on
+    /// keeps its identity (11_shell.md, "Kept readings"): a second call in an unchanged, settled
+    /// checkout serves the kept `Arc<str>` with no manifest read, `.git/index.lock` churn leaves
+    /// it standing, and editing a tracked manifest, tracking a new `package.json`, installing a
+    /// package, editing `.cowshed.toml` `[build] state`, or changing `activation.json` each moves
+    /// the answer. A checkout with `.git/commondir` bypasses the memo.
+    #[test]
+    fn a_kept_fingerprint_stands_while_unchanged_and_moves_on_each_input() {
+        let scratch = crate::temp_root::TempRoot::new_in(&std::env::temp_dir(), "kept-fingerprint");
+        let root = scratch.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let run_git = |args: &[&str]| {
+            let output = crate::git::git_command_at(&root)
+                .args(args)
+                .output_bounded()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        let put = |relative: &str, contents: &str| {
+            let path = root.join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&path, contents).unwrap();
+        };
+        let write_activation = |envrc_body: &str| {
+            fs::create_dir_all(root.join(crate::runtime::shell_host::SHELL_HOST_DIRECTORY))
+                .unwrap();
+            put(".envrc", envrc_body);
+            let envrc = root.join(".envrc");
+            let (_, contents) = crate::runtime::shell_watch::certify([envrc.as_path()]).unwrap();
+            let baseline = BTreeMap::new();
+            let placement = crate::runtime::shell_inherit::Placement::of(&root, &baseline, &[]);
+            crate::runtime::shell_inherit::write_record(
+                &placement,
+                &baseline,
+                &[crate::runtime::shell_watch::WatchEntry {
+                    path: envrc,
+                    exists: true,
+                }],
+                &contents,
+                &BTreeMap::new(),
+            )
+            .unwrap();
+        };
+
+        run_git(&["init", "--quiet"]);
+        put(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        );
+        put("packages/app/package.json", "{}\n");
+        fs::create_dir_all(root.join("packages/app/node_modules")).unwrap();
+        run_git(&["add", "--", "Cargo.toml", "packages/app/package.json"]);
+        put(
+            ".cowshed.toml",
+            "[build]\nstate = [\"packages/*/.cache/lmao\"]\n",
+        );
+        write_activation("export DEMO=one\n");
+        assert!(crate::runtime::shell_inherit::recorded_key(&root).is_some());
+
+        for settled in [
+            root.clone(),
+            root.join(".git"),
+            root.join(".git/index"),
+            root.join(".git/config"),
+            root.join("Cargo.toml"),
+            root.join("packages"),
+            root.join("packages/app"),
+            root.join("packages/app/package.json"),
+            root.join("packages/app/node_modules"),
+            root.join(".cowshed.toml"),
+            root.join(".cowshed"),
+            root.join(".cowshed/shell-host"),
+            crate::runtime::shell_inherit::record_path(&root),
+        ] {
+            crate::input_memo::settle(&settled);
+        }
+
+        let first = tracked_manifest_fingerprint_kept(&root).unwrap();
+        let again = tracked_manifest_fingerprint_kept(&root).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &again),
+            "unchanged settled checkout must serve the kept fingerprint without re-reading"
+        );
+        assert_eq!(first.as_ref(), tracked_manifest_fingerprint(&root).unwrap());
+
+        // Git lock churn under .git moves .git while absent .git/commondir stays absent.
+        let lock = root.join(".git/index.lock");
+        fs::write(&lock, b"").unwrap();
+        fs::remove_file(&lock).unwrap();
+        let after_lock = tracked_manifest_fingerprint_kept(&root).unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &after_lock),
+            "git index.lock churn must keep the kept fingerprint"
+        );
+
+        // Control 1: editing a tracked Cargo.toml moves the fingerprint.
+        put(
+            "Cargo.toml",
+            "[package]\nname = \"demo\"\nversion = \"0.2.0\"\n",
+        );
+        let after_cargo = tracked_manifest_fingerprint_kept(&root).unwrap();
+        assert!(!Arc::ptr_eq(&first, &after_cargo));
+        assert_ne!(after_cargo.as_ref(), first.as_ref());
+        assert_eq!(
+            after_cargo.as_ref(),
+            tracked_manifest_fingerprint(&root).unwrap()
+        );
+
+        // Control 2: tracking a new package.json via git add moves .git/index and the fingerprint.
+        put("packages/extra/package.json", "{}\n");
+        run_git(&["add", "--", "packages/extra/package.json"]);
+        let after_pkg = tracked_manifest_fingerprint_kept(&root).unwrap();
+        assert_ne!(after_pkg.as_ref(), after_cargo.as_ref());
+        assert_eq!(
+            after_pkg.as_ref(),
+            tracked_manifest_fingerprint(&root).unwrap()
+        );
+
+        // Control 2b: installing that tracked package moves the fingerprint.
+        fs::create_dir_all(root.join("packages/extra/node_modules")).unwrap();
+        let after_install = tracked_manifest_fingerprint_kept(&root).unwrap();
+        assert_ne!(after_install.as_ref(), after_pkg.as_ref());
+        assert_eq!(
+            after_install.as_ref(),
+            tracked_manifest_fingerprint(&root).unwrap()
+        );
+
+        // Control 3: editing .cowshed.toml [build] state moves the fingerprint.
+        put(
+            ".cowshed.toml",
+            "[build]\nstate = [\"packages/*/.cache/lmao\", \"vendor/upstream\"]\n",
+        );
+        let after_config = tracked_manifest_fingerprint_kept(&root).unwrap();
+        assert_ne!(after_config.as_ref(), after_install.as_ref());
+        assert_eq!(
+            after_config.as_ref(),
+            tracked_manifest_fingerprint(&root).unwrap()
+        );
+
+        // Control 4: changing activation.json moves recorded_key and the fingerprint.
+        write_activation("export DEMO=two\n");
+        let after_activation = tracked_manifest_fingerprint_kept(&root).unwrap();
+        assert_ne!(after_activation.as_ref(), after_config.as_ref());
+        assert_eq!(
+            after_activation.as_ref(),
+            tracked_manifest_fingerprint(&root).unwrap()
+        );
+
+        // Control 5: creating .git/commondir bypasses the memo even when settled.
+        fs::write(root.join(".git/commondir"), ".\n").unwrap();
+        assert!(kept_listing_inputs(&root).is_none());
+        let unkept_a = tracked_manifest_fingerprint_kept(&root).unwrap();
+        let unkept_b = tracked_manifest_fingerprint_kept(&root).unwrap();
+        assert!(
+            !Arc::ptr_eq(&unkept_a, &unkept_b),
+            "checkout with .git/commondir must bypass the memo"
+        );
+        assert_eq!(unkept_a.as_ref(), unkept_b.as_ref());
     }
 }

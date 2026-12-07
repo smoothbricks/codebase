@@ -124,8 +124,10 @@ export interface PhysicalLayoutPlan<T extends LogSchema = LogSchema, Ctx extends
 }
 
 /** Fully resolved immutable operands for one operation callsite. */
-export interface CallsitePlan<T extends LogSchema = LogSchema, Ctx extends OpContext<T> = OpContext<T>>
-  extends PhysicalLayoutPlan<T, Ctx> {
+export interface CallsitePlan<
+  T extends LogSchema = LogSchema,
+  Ctx extends OpContext<T> = OpContext<T>,
+> extends PhysicalLayoutPlan<T, Ctx> {
   readonly metadata: OpMetadata;
 }
 

@@ -21,8 +21,7 @@ export interface LiveVersion {
 }
 
 export type LiveVersionFailure =
-  | { kind: 'never-deployed'; message: string }
-  | { kind: 'split-traffic'; message: string };
+  { kind: 'never-deployed'; message: string } | { kind: 'split-traffic'; message: string };
 
 /** Reads the two `wrangler` JSON payloads the live version is derived from. */
 export interface LiveVersionProbe {

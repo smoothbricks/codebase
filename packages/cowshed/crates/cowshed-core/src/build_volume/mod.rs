@@ -17,11 +17,10 @@ pub mod cargo;
 pub mod discard;
 pub mod kept;
 pub mod link;
-#[cfg(target_os = "macos")]
+pub mod managed_targets;
 pub mod migrate;
 pub mod nx;
 #[cfg(target_os = "macos")]
-#[cfg(test)]
 pub(crate) mod sqlite;
 
 use std::collections::BTreeMap;
@@ -55,7 +54,6 @@ pub(crate) const HOLD_SUFFIX: &str = ".hold";
 /// Where a seed compaction works ([`BuildVolumeLayout::compacting`]).
 pub(crate) const COMPACTING_DIRECTORY: &str = ".compacting";
 /// The seed compaction's one-at-a-time lock in [`COMPACTING_DIRECTORY`].
-#[cfg(target_os = "macos")]
 pub(crate) const COMPACTION_LOCK: &str = "lock";
 /// The volume's own statement of the build-state paths it holds, at its root. It travels with
 /// every clone, so a fork knows what its source linked without rediscovering it.
@@ -290,29 +288,22 @@ pub struct CapturedBuildVolume {
     pub creating: BuildVolumeHold,
 }
 
-/// What an mbx fork's clone of its target's live volume keeps of the target's Nx state
-/// (16_build_volumes.md, "Fork" step 4). Every clone keeps it on a non-mbx volume and on a seed:
-/// both are captured under the Nx guards, so the variant only decides an mbx live capture.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ForkNx {
-    /// The capture held the Nx guards: no Nx process had a task database open or could open one,
-    /// so the cache and the database that indexes it are one consistent state the fork replays.
-    Inherit,
-    /// An Nx process could have been writing the cache or the database: the fork starts without
-    /// them, as without every other unguarded rebuildable path.
-    Discard,
-}
-
 /// The build-state paths a volume holds, as written at its root ([`STATE_FILE`]), the
 /// fingerprint of the tracked build inputs they were discovered from
 /// (`capabilities::tracked_manifest_fingerprint`): while it matches, nothing is rediscovered, and
 /// the realpath of mbx reached through the canonical Cargo route, recording target ownership
-/// rather than enabling the capability (15_capabilities.md, "mbx detection").
+/// rather than enabling the capability (15_capabilities.md, "mbx detection"), and the Cargo
+/// target directories mbx manages in the checkout, as that discovery found them.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct BuildVolumeState {
     pub paths: Vec<BuildStatePath>,
     pub fingerprint: Option<String>,
     pub mbx: Option<PathBuf>,
+    /// Each in-checkout Cargo target directory mbx manages, nested Cargo workspaces included,
+    /// relative to the checkout, from the discovery at `fingerprint` (16_build_volumes.md, "Fork"
+    /// step 4). `None` when no discovery recorded it, which is not the empty set: such a state is
+    /// rediscovered once, whatever its fingerprint.
+    pub mbx_targets: Option<Vec<crate::capabilities::RelPath>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -324,6 +315,8 @@ struct StateWire {
     fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mbx: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mbx_targets: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -369,6 +362,15 @@ impl BuildVolumeState {
             paths,
             fingerprint: wire.fingerprint,
             mbx: wire.mbx,
+            mbx_targets: wire
+                .mbx_targets
+                .map(|targets| {
+                    targets
+                        .iter()
+                        .map(|value| crate::capabilities::RelPath::new(value))
+                        .collect::<crate::Result<Vec<_>>>()
+                })
+                .transpose()?,
         }))
     }
 
@@ -393,12 +395,19 @@ impl BuildVolumeState {
                 .collect(),
             fingerprint: self.fingerprint.clone(),
             mbx: self.mbx.clone(),
+            mbx_targets: self.mbx_targets.as_ref().map(|targets| {
+                targets
+                    .iter()
+                    .map(|path| path.as_path().to_string_lossy().into_owned())
+                    .collect()
+            }),
         };
         write_json(&path, &wire).map_err(|error| record_error(&path, &error))
     }
 
     /// This state with each `discovered` path it does not hold yet added and each `released` path
-    /// dropped, recorded at `fingerprint` with the `mbx` discovery resolved, and the paths added
+    /// dropped, recorded at `fingerprint` with the `mbx` discovery resolved and `released` as the
+    /// Cargo targets mbx manages, and the paths added
     /// and dropped. A path already held keeps its volume name: links are fixed once made
     /// (16_build_volumes.md, "One link per checkout"); only a discovery that found the path's owner
     /// gone off the volume releases it (a Cargo target under mbx). A new path that overlaps a held
@@ -461,12 +470,28 @@ impl BuildVolumeState {
                 paths,
                 fingerprint: Some(fingerprint),
                 mbx,
+                mbx_targets: Some(released.iter().map(|path| path.checkout.clone()).collect()),
             },
             added,
             dropped,
         ))
     }
 
+    /// The Cargo targets mbx manages, as recorded by a discovery at `fingerprint`: `None` when the
+    /// state was discovered at another fingerprint, or by a discovery that resolved mbx and wrote no
+    /// targets (a record older than the field), so a refresh must rediscover before anything relies
+    /// on them. A discovery that resolved no mbx released nothing (discovery releases a Cargo
+    /// target only once it resolves mbx), so its record names none.
+    pub fn mbx_targets_at(&self, fingerprint: &str) -> Option<&[crate::capabilities::RelPath]> {
+        if self.fingerprint.as_deref() != Some(fingerprint) {
+            return None;
+        }
+        match (&self.mbx_targets, &self.mbx) {
+            (Some(targets), _) => Some(targets),
+            (None, None) => Some(&[]),
+            (None, Some(_)) => None,
+        }
+    }
     /// Resolve legacy seed metadata from current capability contributions, without changing paths or live bytes.
     pub fn with_seed_retention(&self, policies: &[BuildStatePath]) -> Self {
         let mut state = self.clone();
@@ -553,20 +578,20 @@ impl BuildVolumeState {
 
     /// Empty what an mbx fork's clone of its target's live volume must not inherit: every path
     /// not retained, captured while the target's jobs may have been writing it, except the Nx
-    /// state when the capture held its guards (`nx`, 16_build_volumes.md, "Fork"). Each is moved
-    /// into the volume's discard directory in one rename, so the fork never waits on deleting a
-    /// target's caches (tens of thousands of Nx cache files); the workspace's supervisor deletes
+    /// state, captured under SQLite's write lock on its task databases (16_build_volumes.md, "Fork"
+    /// step 3). Each is moved into the volume's discard directory in one rename, so the fork never
+    /// waits on deleting a target's caches (tens of thousands of Nx cache files); the workspace's
+    /// supervisor deletes
     /// them in the background once it starts, since the fork's own process exits first. A
     /// rebuildable directory is left empty for its link; one declared but not retained is left
     /// absent. A non-mbx volume is a seed's clone, captured under its writers' exclusion, and keeps
     /// everything.
-    pub fn discard_rebuildable(&self, volume_root: &Path, nx: ForkNx) -> crate::Result<()> {
+    pub fn discard_rebuildable(&self, volume_root: &Path) -> crate::Result<()> {
         if self.mbx.is_none() {
             return Ok(());
         }
         let kept = |path: &BuildStatePath| {
-            path.retained()
-                || (nx == ForkNx::Inherit && BuildStateTool::of(path) == BuildStateTool::Nx)
+            path.retained() || BuildStateTool::of(path) == BuildStateTool::Nx
         };
         cowshed_os::timing::timed("fork", format_args!("rebuildable"), || {
             for path in self.paths.iter().filter(|path| !kept(path)) {
@@ -1050,7 +1075,6 @@ impl SeedRecords {
             .map(|(index, _)| index))
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn seed_of(
         &self,
         layout: &BuildVolumeLayout,
@@ -1346,7 +1370,7 @@ impl BuildVolumeLayout {
     /// [`Self::claim_release`] granted as the lock's waiter, within the test backstop. A probe
     /// right after the last hold's close can still see a transient kernel copy of its descriptor
     /// from another thread's spawn (cowshed-os `fork_lock`); the waiter's grant proves the release.
-    #[cfg(all(test, target_os = "macos"))]
+    #[cfg(test)]
     pub(crate) fn claim_release_granted(&self, id: &BuildVolumeId) -> io::Result<ReleaseClaim> {
         use cowshed_os::test_backstop::FileBackstop as _;
         let file = open_hold(&self.hold_path(id))?;
@@ -1847,6 +1871,15 @@ mod tests {
     use super::*;
     use crate::repository::RepoId;
 
+    #[cfg(target_os = "linux")]
+    mod linux;
+    #[cfg(target_os = "macos")]
+    mod macos;
+    #[cfg(target_os = "linux")]
+    use linux as platform;
+    #[cfg(target_os = "macos")]
+    use macos as platform;
+
     fn layout() -> BuildVolumeLayout {
         let project = ProjectPaths::with_mount_root(
             "/store",
@@ -2052,13 +2085,15 @@ mod tests {
     fn discarding_rebuildable_state_moves_it_aside_without_deleting_it() {
         let root = crate::temp_root::TempRoot::new_in(&std::env::temp_dir(), "cs-rebuildable");
         let volume = root.join("volume");
-        for path in ["nx/cache/entry", "codegraph"] {
+        for path in ["lint-cache/entry", "nx/cache/1234", "codegraph"] {
             fs::create_dir_all(volume.join(path)).unwrap();
         }
-        fs::write(volume.join("nx/cache/entry/output"), b"cached").unwrap();
+        fs::write(volume.join("lint-cache/entry/output"), b"cached").unwrap();
+        fs::write(volume.join("nx/cache/1234/out.js"), b"replayed").unwrap();
         fs::write(volume.join("codegraph/index.db"), b"index").unwrap();
         let state = BuildVolumeState {
             paths: vec![
+                BuildStatePath::new(".lint-cache", "lint-cache").unwrap(),
                 BuildStatePath::new(".nx/cache", "nx/cache").unwrap(),
                 BuildStatePath::new(".codegraph", "codegraph")
                     .unwrap()
@@ -2067,11 +2102,16 @@ mod tests {
             mbx: Some(PathBuf::from("/installed/mbx")),
             ..Default::default()
         };
-        state.discard_rebuildable(&volume, ForkNx::Discard).unwrap();
+        state.discard_rebuildable(&volume).unwrap();
         assert_eq!(
-            fs::read_dir(volume.join("nx/cache")).unwrap().count(),
+            fs::read_dir(volume.join("lint-cache")).unwrap().count(),
             0,
             "the rebuildable directory stays, empty, for its link"
+        );
+        assert_eq!(
+            fs::read(volume.join("nx/cache/1234/out.js")).unwrap(),
+            b"replayed",
+            "the Nx state, captured under its task databases' write locks, stays"
         );
         assert_eq!(
             fs::read(volume.join("codegraph/index.db")).unwrap(),
@@ -2329,7 +2369,9 @@ mod tests {
         fs::write(layout.image(&claimed), b"registered bytes").unwrap();
         assert!(layout.register_claimed(&claim, &registration).is_err());
         drop(claim);
-        assert!(layout.claim_release(&claimed).unwrap().is_some());
+        // Released, the claim is granted again: to a waiter, since a probe right after the close can
+        // still find a transient copy of its descriptor (16_build_volumes.md, "A job's end").
+        layout.claim_release_granted(&claimed).unwrap();
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -2618,6 +2660,7 @@ mod tests {
             ],
             fingerprint: Some("f1".to_owned()),
             mbx: None,
+            mbx_targets: None,
         };
         assert_eq!(
             state.nx_workspace_data().collect::<Vec<_>>(),
@@ -2652,6 +2695,7 @@ mod tests {
             paths: vec![BuildStatePath::new("target", "target").unwrap()],
             fingerprint: Some("old".to_owned()),
             mbx: None,
+            mbx_targets: None,
         };
         let discovered = [
             BuildStatePath::new("target", "elsewhere").unwrap(),
@@ -2682,6 +2726,7 @@ mod tests {
             paths: vec![nx.clone(), target.clone()],
             fingerprint: Some("old".to_owned()),
             mbx: None,
+            mbx_targets: None,
         };
         let pin = PathBuf::from("/pinned/mbx-1.28.0/bin/mbx");
         let (next, added, dropped) = state
@@ -2697,6 +2742,76 @@ mod tests {
         assert_eq!(dropped, [target]);
         assert_eq!(next.paths, [nx]);
         assert_eq!(next.mbx, Some(pin));
+        let recorded = [crate::capabilities::RelPath::new("target").unwrap()];
+        assert_eq!(next.mbx_targets.as_deref(), Some(recorded.as_slice()));
+        assert_eq!(next.mbx_targets_at("new"), Some(recorded.as_slice()));
+        assert_eq!(
+            next.mbx_targets_at("old"),
+            None,
+            "another fingerprint is not current"
+        );
+    }
+
+    /// A record written before the managed targets were recorded reads as never recorded, never as
+    /// none, so it is not current even at its own fingerprint and the next refresh rediscovers; one
+    /// that names them round-trips, the empty set included; and a path that is not relative to the
+    /// checkout is refused on read rather than handed to a fork's unlink.
+    #[test]
+    fn recorded_mbx_targets_are_never_assumed_and_round_trip() {
+        let root = crate::temp_root::TempRoot::new_in(&std::env::temp_dir(), "cs-mbx-targets");
+        let volume = root.join("volume");
+        fs::create_dir_all(&volume).unwrap();
+        fs::write(
+            volume.join(STATE_FILE),
+            br#"{"version":1,"paths":[],"fingerprint":"same","mbx":"/pinned/bin/mbx"}"#,
+        )
+        .unwrap();
+        let old = BuildVolumeState::read(&volume).unwrap();
+        assert_eq!(old.mbx_targets, None);
+        assert_eq!(old.mbx_targets_at("same"), None);
+        let without_mbx = BuildVolumeState {
+            mbx: None,
+            ..old.clone()
+        };
+        assert_eq!(
+            without_mbx.mbx_targets_at("same"),
+            Some([].as_slice()),
+            "a discovery that resolved no mbx released nothing"
+        );
+
+        for targets in [
+            vec![],
+            vec![
+                crate::capabilities::RelPath::new("target").unwrap(),
+                crate::capabilities::RelPath::new("crates/fuzz/target").unwrap(),
+            ],
+        ] {
+            let state = BuildVolumeState {
+                mbx_targets: Some(targets.clone()),
+                ..old.clone()
+            };
+            state.write(&volume).unwrap();
+            let read = BuildVolumeState::read(&volume).unwrap();
+            assert_eq!(read, state);
+            assert_eq!(read.mbx_targets_at("same"), Some(targets.as_slice()));
+        }
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(volume.join(STATE_FILE)).unwrap()).unwrap();
+        assert_eq!(
+            written["mbxTargets"],
+            serde_json::json!(["target", "crates/fuzz/target"])
+        );
+
+        for refused in ["/abs/target", "../outside/target"] {
+            fs::write(
+                volume.join(STATE_FILE),
+                format!(
+                    r#"{{"version":1,"paths":[],"fingerprint":"same","mbxTargets":["{refused}"]}}"#
+                ),
+            )
+            .unwrap();
+            assert!(BuildVolumeState::read(&volume).is_err(), "{refused}");
+        }
     }
 
     /// A land interrupted between moving a target's link and its records leaves a link naming a
@@ -2903,7 +3018,6 @@ mod tests {
     ///
     /// No timer orders the race: the claim is let go only once the holding thread has either
     /// answered while it was still held (the false refusal) or sleeps in the kernel on the lock.
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_hold_waits_out_an_exclusive_claim_and_refuses_only_a_released_volume() {
         let root = std::env::temp_dir().join(format!(
@@ -2947,7 +3061,6 @@ mod tests {
 
     /// Claim `id` exclusively, start a hold of it on another thread, and let the claim go, after
     /// `settle`, once that hold has answered or sleeps in the kernel on the hold file's lock.
-    #[cfg(target_os = "macos")]
     fn hold_behind_claim(
         layout: &BuildVolumeLayout,
         id: &BuildVolumeId,
@@ -2957,25 +3070,23 @@ mod tests {
             .claim_release(id)
             .unwrap()
             .expect("nothing holds the volume");
-        let (port, ported) = std::sync::mpsc::channel();
+        let (thread, named) = std::sync::mpsc::channel();
         let (answer, answered) = std::sync::mpsc::channel();
         let holder = {
             let (layout, id) = (layout.clone(), id.clone());
             std::thread::spawn(move || {
-                // SAFETY: names this thread's own Mach port and transfers no right.
-                port.send(unsafe { libc::pthread_mach_thread_np(libc::pthread_self()) })
-                    .unwrap();
+                thread.send(platform::this_thread()).unwrap();
                 answer
                     .send(layout.hold(&crate::census::this_test(), &id))
                     .unwrap();
             })
         };
-        let port = ported.recv().unwrap();
+        let thread = named.recv().unwrap();
         let early = loop {
             if let Ok(held) = answered.try_recv() {
                 break Some(held);
             }
-            if waits_in_kernel(port) {
+            if platform::waits_in_kernel(thread) {
                 break None;
             }
             std::thread::yield_now();
@@ -2987,21 +3098,6 @@ mod tests {
         });
         holder.join().unwrap();
         held
-    }
-
-    /// Whether `thread` sleeps interruptibly in the kernel, as a flock waiter does. A thread
-    /// that already ended answers no: it answered before it ended.
-    #[cfg(target_os = "macos")]
-    fn waits_in_kernel(thread: libc::mach_port_t) -> bool {
-        let mut info = std::mem::MaybeUninit::<libc::thread_basic_info>::zeroed();
-        let mut count = libc::THREAD_BASIC_INFO_COUNT;
-        let flavor = libc::thread_flavor_t::try_from(libc::THREAD_BASIC_INFO).unwrap();
-        // SAFETY: `info` has room for the `count` integers the basic flavor writes.
-        let status =
-            unsafe { libc::thread_info(thread, flavor, info.as_mut_ptr().cast(), &mut count) };
-        // SAFETY: a successful call wrote the whole basic info.
-        status == libc::KERN_SUCCESS
-            && unsafe { info.assume_init() }.run_state == libc::TH_STATE_WAITING
     }
 
     #[test]
@@ -3202,6 +3298,7 @@ mod tests {
             paths: vec![path("target", "target"), compile_cache],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         };
         assert_eq!(
             state.cargo_targets().collect::<Vec<_>>(),

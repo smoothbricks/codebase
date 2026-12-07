@@ -1,8 +1,8 @@
 import {
   type StateInterest,
   type StateInterestChange,
-  StateInterestMap,
   stateInterestKey,
+  StateInterestMap,
   type WorkAdmission,
 } from '@smoothbricks/statebus-core';
 import {
@@ -13,10 +13,10 @@ import {
   type LoaderChannel,
   type LoaderEvent,
   type LoadFingerprint,
+  loadFingerprint,
   type LoadRequest,
   type LoadRequestId,
   type LoadState,
-  loadFingerprint,
   needsLoad,
   sameLoadRequest,
   systemTimer,

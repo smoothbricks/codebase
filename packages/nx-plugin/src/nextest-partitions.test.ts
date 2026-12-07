@@ -1,16 +1,16 @@
 import { afterAll, afterEach, beforeAll, expect, it } from 'bun:test';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { useFixtureCargoHome } from '@smoothbricks/cargo-retain/testing/fixture-cargo-home';
 import type { TargetConfiguration } from 'nx/src/devkit-exports.js';
+import { countedCargo } from './__tests__/counted-cargo.js';
+import { fixtureNxEnv, nxFixtureRoot } from './__tests__/fixture-nx-env.js';
 import { testFileInstallation } from './__tests__/owned-installation.js';
-import { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from './bounded-test-policy.js';
 import { SERIAL_TEST_GROUP_PLATFORM } from './cargo-workspace.js';
 import type { NxTaskContext } from './executors/bounded-exec/executor.js';
-import type { BoundedExecOptions } from './executors/bounded-exec/schema.js';
+import type { BoundedExecOptions, NativeBoundedExecOptions } from './executors/bounded-exec/schema.js';
 import {
   type BoundedExecRecord,
   JUNIT_FILE,
@@ -19,15 +19,18 @@ import {
   writeRecord,
 } from './executors/bounded-exec/verdict.js';
 import { createNodesV2 } from './index.js';
-import { descendantsDiagnostic } from './testing.js';
+import {
+  descendantsDiagnostic,
+  fixtureSocketDirectory,
+  publishFixtureSocketDirectory,
+  retireFixtureSocketDirectory,
+} from './testing.js';
 
 useFixtureCargoHome();
 
 const GROUP_TARGET = 'cargo-test-group-serial-probe';
 const GROUP_ID = `partition-fixture:${GROUP_TARGET}`;
 const GROUP_HASH = 'serial-probe-hash';
-// The filter the plugin's group runner carries; the empty-selection case replaces exactly this text.
-const SERIAL_FILTER_ARG = "-E '(test(/serial_probe_/))'";
 
 const ordinary = Array.from({ length: 13 }, (_, index) => `ordinary_${index}`);
 // The class the plugin's nextest.toml singles out with an override: the
@@ -44,7 +47,6 @@ const expected = [...ordinary, ...exceptional, ...serial];
 interface SharedFixture {
   readonly root: string;
   readonly targets: Readonly<Record<string, TargetConfiguration>>;
-  readonly passingSeed: BoundedExecRecord | undefined;
 }
 
 /** A child this test started and has not yet seen close, with the command line that names it. */
@@ -70,14 +72,30 @@ const installation = testFileInstallation();
 
 beforeAll(
   caseBody(async () => {
-    const root = await realpath(await mkdtemp(join(tmpdir(), 'smoo-nextest-partitions-')));
+    const root = await nxFixtureRoot('smoo-nextest-partitions-');
     fixtureRoot = root;
     await writeFile(join(root, 'package.json'), '{"name":"partition-fixture","private":true}\n');
     await writeFile(join(root, '.gitignore'), 'node_modules/\ntarget/\n.nx/\n*.log\n');
     await writeFile(
       join(root, 'Cargo.toml'),
-      '[workspace]\nresolver = "2"\n\n[package]\nname = "partition-probe"\nversion = "0.1.0"\nedition = "2021"\n\n[package.metadata.smoothbricks.test]\nshards = 3\n',
+      '[workspace]\nresolver = "2"\nmembers = ["feature-enabler", "shared"]\n\n[features]\nalternate = []\n\n[dependencies]\nshared = { path = "shared" }\n\n[package]\nname = "partition-probe"\nversion = "0.1.0"\nedition = "2021"\n\n[package.metadata.smoothbricks.test]\nshards = 3\n',
     );
+    await mkdir(join(root, '.cargo'));
+    await writeFile(
+      join(root, '.cargo/config.toml'),
+      '[unstable]\nfeature-unification = true\n[resolver]\nfeature-unification = "workspace"\n',
+    );
+    for (const name of ['feature-enabler', 'shared']) await mkdir(join(root, name, 'src'), { recursive: true });
+    await writeFile(
+      join(root, 'shared/Cargo.toml'),
+      '[package]\nname="shared"\nversion="0.1.0"\nedition="2021"\n[features]\nextra=[]\n',
+    );
+    await writeFile(join(root, 'shared/src/lib.rs'), '#[cfg(feature="extra")] pub const ENABLED: bool = true;\n');
+    await writeFile(
+      join(root, 'feature-enabler/Cargo.toml'),
+      '[package]\nname="feature-enabler"\nversion="0.1.0"\nedition="2021"\n[dependencies]\nshared={path="../shared",features=["extra"]}\n',
+    );
+    await writeFile(join(root, 'feature-enabler/src/lib.rs'), '');
     await mkdir(join(root, '.config'));
     await writeFile(
       join(root, '.config/nextest.toml'),
@@ -108,8 +126,18 @@ beforeAll(
         }
     }
 ${expected.map((name) => `    #[test] fn ${name}() { record("${name}");${serial.includes(name) ? ' fail_when_forced();' : ''} }`).join('\n')}
+    #[test] #[ignore] fn workspace_feature_and_ignored_inventory() { assert!(shared::ENABLED); }
 }
 `,
+    );
+    await writeFile(
+      join(root, 'src/main.rs'),
+      'fn main() { println!("{}", if cfg!(feature="alternate") {"second"} else {"first"}); }\n',
+    );
+    await mkdir(join(root, 'tests'));
+    await writeFile(
+      join(root, 'tests/fixture_bin.rs'),
+      'use std::process::Command;\n#[test] fn fixture_binary_is_available() { let output = Command::new(std::env::var_os("CARGO_BIN_EXE_partition-probe").unwrap()).output().unwrap(); assert!(output.status.success()); assert_eq!(output.stdout, if cfg!(feature="alternate") { b"second\\n".as_slice() } else { b"first\\n".as_slice() }); }\n',
     );
     await symlink(await installation.nodeModules(), join(root, 'node_modules'), 'dir');
     await run(root, ['git', 'init', '--quiet']);
@@ -118,12 +146,35 @@ ${expected.map((name) => `    #[test] fn ${name}() { record("${name}");${serial.
     const result = await infer(['package.json'], undefined, { workspaceRoot: root, nxJsonConfiguration: {} });
     const targets = result[0]?.[1].projects?.['.']?.targets;
     if (targets === undefined) throw new Error('Cargo fixture inferred no targets');
-    // The test build is the one real prerequisite: every runner executes its binaries where it left them. Nx gives
-    // every task its hash; the build declares it as its key and records it in the target directory it built.
-    await run(root, ['sh', '-c', command(targets, 'cargo-test-build')], { NX_TASK_HASH: '424242' });
-    const source = { root, targets };
-    const passingSeed = targets[GROUP_TARGET] === undefined ? undefined : await groupSucceeds(source);
-    shared = { ...source, passingSeed };
+    expect(targets['cargo-test-build']).toBeUndefined();
+    const list = async (selection: string[]) => {
+      const result = await runTracked(root, [
+        'cargo',
+        '--frozen',
+        'nextest',
+        'list',
+        ...selection,
+        '-E',
+        'package(partition-probe)',
+        '--run-ignored',
+        'only',
+        '-T',
+        'oneline',
+        '--user-config-file',
+        'none',
+        '--color',
+        'never',
+      ]);
+      expect(result.code, result.output).toBe(0);
+      return result.stdout.split('\n').filter((line) => line.startsWith('partition-probe '));
+    };
+    const before = await list(['--workspace']);
+    expect(before, 'nextest stdout must contain the ignored test in the workspace inventory').toEqual([
+      'partition-probe tests::workspace_feature_and_ignored_inventory',
+    ]);
+    expect(await list(['-p', 'partition-probe'])).toEqual(before);
+    await mkdir(await publishFixtureSocketDirectory(root), { recursive: true });
+    shared = { root, targets };
   }),
 );
 
@@ -202,6 +253,7 @@ afterAll(async () => {
   if (barrierFailure !== undefined) throw new Error(`kept fixture ${root}:\n${barrierFailure}`);
   fixtureRoot = undefined;
   shared = undefined;
+  await retireFixtureSocketDirectory(root);
   await rm(root, { recursive: true, force: true });
 });
 
@@ -234,80 +286,88 @@ function groupDirectory(root: string): string {
 
 /**
  * The group's options as the plan infers them, run from the fixture root: the inferred cwd is the cargo root, which
- * is the fixture root. `command` replaces the run's command, which stays the plan's byte-identical one otherwise.
+ * is the fixture root.
  */
-function groupOptions(
-  targets: Readonly<Record<string, TargetConfiguration>>,
-  root: string,
-  run = command(targets, GROUP_TARGET),
-): BoundedExecOptions {
-  // The group runner is bounded by progress like every test target: no ceiling, one runnable test at a time.
-  expect(targets[GROUP_TARGET]?.options).toMatchObject({
-    idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
-    killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
-    parallelism: 1,
-  });
-  expect(targets[GROUP_TARGET]?.options).not.toHaveProperty('timeoutMs');
+function groupOptions(targets: Readonly<Record<string, TargetConfiguration>>, root: string): NativeBoundedExecOptions {
+  const options = nativeOptions(targets, GROUP_TARGET);
+  expect(options.parallelism).toBe(1);
   return {
-    command: run,
+    ...options,
     cwd: root,
-    idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
-    killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
-    parallelism: 1,
   };
 }
 
 /**
- * Every built test runs exactly once, in the runner that owns its class, and the serial group lists exactly
- * its probes. The runners are independent, so they run side by side exactly as Nx fans them out.
+ * Real nextest evaluation smoke: ask `cargo nextest list` to evaluate each inferred piece's rendered
+ * `-E` filterset and `--partition` flag against the compiled fixture in parallel, and assert the lists
+ * are pairwise disjoint and cover the fixture's runnable tests exactly once in the expected class.
+ * Exact cover across all input shapes is proven by `specs/cowshed/laws/nextest_pieces.bend` and bound
+ * in `nextest-pieces-laws.test.ts`.
  */
-async function executesEveryTestOnce(): Promise<void> {
+async function listsEveryTestOnce(): Promise<void> {
   const { root, targets } = fixture();
   // macOS gives the serial probes their own runner; off macOS the ordinary pieces own them.
   // Deterministic per-platform inference is covered separately in index.test.ts.
   const hasGroup = targets[GROUP_TARGET] !== undefined;
-  const serialLog = join(root, 'serial.log');
-  const partitions = [
-    { kind: 'shard', log: join(root, 'ordinary.log'), tests: hasGroup ? ordinary : [...ordinary, ...serial] },
-    { kind: 'exceptions-shard', log: join(root, 'exceptional.log'), tests: exceptional },
-  ];
-  await Promise.all([
-    ...partitions.flatMap(({ kind, log }) =>
-      [1, 2, 3].map((index) =>
-        run(root, ['sh', '-c', command(targets, `cargo-test-partition-probe-${kind}${index}`)], {
-          PARTITION_EXECUTIONS: log,
-        }),
-      ),
-    ),
-    ...(hasGroup ? [run(root, ['sh', '-c', command(targets, GROUP_TARGET)], { PARTITION_EXECUTIONS: serialLog })] : []),
+  const listTarget = async (targetName: string): Promise<string[]> => {
+    const { cargoArgs, selectionArgs = [] } = nativeOptions(targets, targetName).nativeTest;
+    const result = await runTracked(root, [
+      'cargo',
+      '--frozen',
+      'nextest',
+      'list',
+      ...cargoArgs,
+      ...selectionArgs,
+      '-T',
+      'oneline',
+      '--user-config-file',
+      'none',
+      '--color',
+      'never',
+    ]);
+    expect(result.code, `${targetName}\n${result.output}`).toBe(0);
+    return result.stdout
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.startsWith('partition-probe'));
+  };
+
+  const ordinaryNames = [1, 2, 3].map((index) => `cargo-test-partition-probe-shard${index}`);
+  const exceptionalNames = [1, 2, 3].map((index) => `cargo-test-partition-probe-exceptions-shard${index}`);
+  const [ordinaryLists, exceptionalLists, groupList] = await Promise.all([
+    Promise.all(ordinaryNames.map(listTarget)),
+    Promise.all(exceptionalNames.map(listTarget)),
+    hasGroup ? listTarget(GROUP_TARGET) : Promise.resolve<string[]>([]),
   ]);
-  for (const { log, tests } of [...partitions, ...(hasGroup ? [{ log: serialLog, tests: serial }] : [])]) {
-    const observed = (await readFile(log, 'utf8')).trim().split('\n').sort();
-    expect(observed).toEqual([...tests].sort());
+
+  const toLibTest = (name: string): string => `partition-probe tests::${name}`;
+  const expectedOrdinary = [
+    ...(hasGroup ? ordinary : [...ordinary, ...serial]).map(toLibTest),
+    'partition-probe::fixture_bin fixture_binary_is_available',
+  ].sort();
+  const expectedExceptional = exceptional.map(toLibTest).sort();
+  const expectedSerial = hasGroup ? serial.map(toLibTest).sort() : [];
+
+  const observedOrdinary = ordinaryLists.flat();
+  const observedExceptional = exceptionalLists.flat();
+  expect([...observedOrdinary].sort()).toEqual(expectedOrdinary);
+  expect([...observedExceptional].sort()).toEqual(expectedExceptional);
+  if (hasGroup) {
+    expect([...groupList].sort()).toEqual(expectedSerial);
+    expect(groupOptions(targets, root).nativeTest.selectionArgs).not.toContain('--partition');
   }
-  // The runners ran the build's binaries in place: the build's directory holds only its reuse-build metadata, the
-  // declared Nx outputs, and Cargo's build tree holds no extraction.
-  expect((await readdir(join(root, '.cache/nextest'))).sort()).toEqual([
-    'binaries-metadata.json',
-    'build.key',
-    'cargo-metadata.json',
-  ]);
-  expect(await readdir(join(root, 'target'))).not.toContain('nextest-extracted');
-  // The serial group is one unpartitioned runner.
-  if (hasGroup) expect(command(targets, GROUP_TARGET)).not.toContain('--partition');
+  const allListed = [...observedOrdinary, ...observedExceptional, ...groupList];
+  expect(new Set(allListed).size).toBe(allListed.length);
 }
 
 /**
  * The real default executor, run for real on this fixture's group in a driver process. Its verdict is typed
- * passed and returned to its caller: fixture setup retains one real seed before any case runs.
+ * passed and returned to its caller.
  */
 async function groupSucceeds(source: Pick<SharedFixture, 'root' | 'targets'> = fixture()): Promise<BoundedExecRecord> {
   const { root, targets } = source;
+  expect(groupOptions(targets, root).nativeTest.runArgs).toContain('--no-fail-fast');
   const directory = groupDirectory(root);
-  const realCommand = command(targets, GROUP_TARGET);
-  // Group policy requires --no-fail-fast: ordinary failures must not stop the remaining tests. Checked before any run.
-  expect(realCommand).toContain('--no-fail-fast');
-  expect(realCommand).not.toContain('max-fail');
   // The probes read PARTITION_EXECUTIONS and PARTITION_FAIL_SERIAL from the environment. Each run sets them on the
   // driver's spawn; the runner inherits them, since bounded-exec merges process.env into every runner. The command
   // stays the byte-identical one the plan generates.
@@ -325,43 +385,25 @@ async function groupSucceeds(source: Pick<SharedFixture, 'root' | 'targets'> = f
     expect(passed.cpu).toMatchObject({ tokens: 1, want: 1 });
   }
   expect((await readFile(successLog, 'utf8')).trim().split('\n').sort()).toEqual([...serial].sort());
+  await expect(readdir(join(root, '.cache/nextest'))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readdir(join(root, 'target'))).not.toContain('nextest-extracted');
   return passed;
 }
 
 /**
- * A group whose filter selects nothing fails rather than passing a run that ran no test. The fixture's real passing
- * run seeds the stale verdict and report the run must replace; the marker log proves no probe ran.
+ * Continuation past failure and stale-verdict replacement: seeds a stale passing verdict and JUnit report,
+ * then runs the serial group with PARTITION_FAIL_SERIAL set. The group must replace the stale verdict and
+ * report, continue past each failing probe via `--no-fail-fast`, and report all four. Empty-selection
+ * command/verdict decisions (`--no-tests=fail`, exit 4 -> `failed`) are covered purely in `nextest-timings.test.ts`.
  */
-async function emptySelectionFails(): Promise<void> {
-  const { root, targets, passingSeed } = fixture();
-  if (passingSeed === undefined) throw new Error('the inferred serial group has no passing seed');
-  const directory = groupDirectory(root);
-  await writeRecord(directory, passingSeed);
-  await writeFile(join(directory, JUNIT_FILE), 'stale report\n');
-  const realCommand = command(targets, GROUP_TARGET);
-  const emptied = realCommand.replace(SERIAL_FILTER_ARG, "-E 'none()'");
-  if (emptied === realCommand) throw new Error(`the group runner carries no ${SERIAL_FILTER_ARG} to empty`);
-  const emptyLog = join(root, 'group-empty.log');
-  await rm(emptyLog, { force: true });
-  const empty = await runGroupExecutor(root, groupOptions(targets, root, emptied), groupContext(root), {
-    PARTITION_EXECUTIONS: emptyLog,
-  });
-  expect(empty.code, empty.output).toBe(2);
-  const record = await readRecord(directory);
-  expect(record).toMatchObject({ task: GROUP_ID, hash: GROUP_HASH, verdict: { outcome: 'failed' } });
-  await expect(readFile(join(directory, JUNIT_FILE), 'utf8')).resolves.not.toBe('stale report\n');
-  await expect(readFile(emptyLog, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' });
-}
-
-/**
- * Continuation past failure: each serial probe records, then fails through `fail_when_forced` because
- * PARTITION_FAIL_SERIAL is set. The group must still run and report all four. This is the observed
- * continuation, not a mutant count, and it says nothing about serialization: the override is macOS-only.
- */
-async function continuesPastFailures(): Promise<void> {
+async function continuesPastFailuresAndReplacesVerdict(): Promise<void> {
   const { root, targets } = fixture();
   const directory = groupDirectory(root);
+  await mkdir(directory, { recursive: true });
+  await writeRecord(directory, { task: GROUP_ID, hash: GROUP_HASH, verdict: { outcome: 'passed' }, peakBytes: null });
+  await writeFile(join(directory, JUNIT_FILE), 'stale report\n');
   const failureLog = join(root, 'group-failure.log');
+  await rm(failureLog, { force: true });
   const failed = await runGroupExecutor(root, groupOptions(targets, root), groupContext(root), {
     PARTITION_EXECUTIONS: failureLog,
     PARTITION_FAIL_SERIAL: '1',
@@ -372,6 +414,7 @@ async function continuesPastFailures(): Promise<void> {
   if (failedRecord.verdict.outcome !== 'failed') {
     throw new Error(`a failing group wrote verdict ${failedRecord.verdict.outcome}, not failed`);
   }
+  expect(failedRecord).toMatchObject({ task: GROUP_ID, hash: GROUP_HASH, verdict: { outcome: 'failed' } });
   expect(failedRecord.verdict.tests).toHaveLength(serial.length);
   for (const name of serial) {
     expect(
@@ -379,13 +422,94 @@ async function continuesPastFailures(): Promise<void> {
       name,
     ).toBe(true);
   }
+  await expect(readFile(join(directory, JUNIT_FILE), 'utf8')).resolves.not.toBe('stale report\n');
   expect((await readFile(failureLog, 'utf8')).trim().split('\n').sort()).toEqual([...serial].sort());
 }
 
-it('executes every built test once across the actual host runners', caseBody(executesEveryTestOnce));
+it('lists every built test once across the rendered piece selectors and partitions', caseBody(listsEveryTestOnce));
+
+//#region smoo/cowshed!n/native-test-verdicts
+it(
+  'keeps metadata private to concurrent invocations of the same suite',
+  caseBody(async () => {
+    const { root, targets } = fixture();
+    const options = nativeOptions(targets, 'cargo-test-partition-probe-shard1');
+    const runs = await Promise.all(
+      [1, 2].map(() =>
+        runGroupExecutor(
+          root,
+          {
+            ...options,
+            command:
+              'test -s "$BOUNDED_EXEC_FIXTURE_DIR/binaries-metadata.json" && test -s "$BOUNDED_EXEC_FIXTURE_DIR/cargo-metadata.json" && printf "fixture path: %s\n" "$BOUNDED_EXEC_FIXTURE_DIR"',
+          },
+          { root },
+        ),
+      ),
+    );
+    const paths = new Set<string>();
+    for (const result of runs) {
+      expect(result.code, result.output).toBe(0);
+      const path = /^fixture path: (.+)$/m.exec(result.output)?.[1];
+      if (path === undefined) throw new Error('the custom native command did not receive its fixture directory');
+      paths.add(path);
+      await expect(readdir(path)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
+    expect(paths.size).toBe(2);
+  }),
+);
+it(
+  'a prepared fixture still executes its own binary after a concurrent Cargo build selects different bytes',
+  caseBody(async () => {
+    const { root, targets } = fixture();
+    const options = nativeOptions(targets, 'cargo-test-partition-probe-shard1');
+    const binary = (file: 'binaries-metadata.json' | 'alternate.json') =>
+      `node -e 'const m=require(process.env.BOUNDED_EXEC_FIXTURE_DIR+"/${file}")["rust-build-meta"]; process.stdout.write(require("node:path").join(m["target-directory"],Object.values(m["non-test-binaries"]).flat().find(x=>x.name==="partition-probe").path))'`;
+    // Prepare the second selection while the first consumer is still alive. Cargo itself reports both executable paths.
+    const command =
+      `set -e; first="$(${binary('binaries-metadata.json')})"; test "$("$first")" = first; ` +
+      `cargo --frozen nextest list -p partition-probe --features alternate --list-type binaries-only --message-format json --user-config-file none > "$BOUNDED_EXEC_FIXTURE_DIR/alternate.json"; ` +
+      `alternate="$(${binary('alternate.json')})"; test "$("$alternate")" = second; printf 'owned binary: %s\\n' "$first"; "$first"`;
+    const result = await runGroupExecutor(root, { ...options, command }, { root });
+    expect(result.code, result.output).toBe(0);
+    expect(result.stdout.split('\n')).toContain('first');
+    const path = /^owned binary: (.+)$/m.exec(result.stdout)?.[1];
+    if (path === undefined) throw new Error('the consumer printed no prepared binary');
+    await expect(readFile(path)).rejects.toMatchObject({ code: 'ENOENT' });
+  }),
+);
+it(
+  'starts cargo metadata once across sibling native test tasks on unchanged inputs',
+  caseBody(async () => {
+    const { root, targets } = fixture();
+    const countedRoot = await mkdtemp(join(root, 'counted-metadata-'));
+    const cargo = await countedCargo(countedRoot);
+    try {
+      const overlay = { PATH: `${cargo.bin}${delimiter}${process.env.PATH ?? ''}` };
+      const checkMetadata = 'test -s "$BOUNDED_EXEC_FIXTURE_DIR/cargo-metadata.json"';
+      const shard1 = { ...nativeOptions(targets, 'cargo-test-partition-probe-shard1'), command: checkMetadata };
+      const shard2 = { ...nativeOptions(targets, 'cargo-test-partition-probe-shard2'), command: checkMetadata };
+
+      // One real cold flight populates bounded-exec's shared fixture store; sibling tasks reuse it
+      // (key purity and input invalidation are proven by cache_key.bend `key_is_pure` and
+      // `native-fixture-metadata.test.ts`).
+      const first = await runGroupExecutor(root, shard1, { root }, overlay);
+      expect(first.code, first.output).toBe(0);
+      expect((await cargo.runs()).spawned).toBe(1);
+
+      const sibling = await runGroupExecutor(root, shard2, { root }, overlay);
+      expect(sibling.code, sibling.output).toBe(0);
+      expect((await cargo.runs()).spawned).toBe(1);
+    } finally {
+      await cargo.release();
+      await rm(countedRoot, { recursive: true, force: true });
+    }
+  }),
+);
+//#endregion smoo/cowshed!n/native-test-verdicts
 
 // Serial groups are a macOS capability, not a simulated Darwin plan to execute on another host.
-// Every host still executes all fixture tests above through its real inferred partition.
+// Every host still checks all fixture tests above through its real inferred partition.
 if (process.platform === 'darwin') {
   it(
     'runs the serial group through the real default executor and keeps its passing verdict',
@@ -394,16 +518,29 @@ if (process.platform === 'darwin') {
     }),
   );
   it(
-    'fails a serial group whose filter selects no test, replacing the previous verdict',
-    caseBody(emptySelectionFails),
+    'runs the serial group past failing probes, replacing the previous verdict and reporting all four',
+    caseBody(continuesPastFailuresAndReplacesVerdict),
   );
-  it('runs the serial group past failing probes and reports all four', caseBody(continuesPastFailures));
 }
 
-function command(targets: Readonly<Record<string, TargetConfiguration>>, name: string): string {
-  const single: unknown = targets[name]?.options?.command;
-  if (typeof single !== 'string') throw new Error(`${name} inferred no executable command`);
-  return single;
+function nativeOptions(targets: Readonly<Record<string, TargetConfiguration>>, name: string): NativeBoundedExecOptions {
+  const options = targets[name]?.options;
+  const recipe: unknown = options?.nativeTest;
+  if (typeof recipe !== 'object' || recipe === null || !('cargoArgs' in recipe) || !Array.isArray(recipe.cargoArgs)) {
+    throw new Error(`${name} inferred no native test recipe`);
+  }
+  return {
+    ...options,
+    nativeTest: {
+      cargoArgs: recipe.cargoArgs.filter((word): word is string => typeof word === 'string'),
+      ...('selectionArgs' in recipe && Array.isArray(recipe.selectionArgs)
+        ? { selectionArgs: recipe.selectionArgs.filter((word): word is string => typeof word === 'string') }
+        : {}),
+      ...('runArgs' in recipe && Array.isArray(recipe.runArgs)
+        ? { runArgs: recipe.runArgs.filter((word): word is string => typeof word === 'string') }
+        : {}),
+    },
+  };
 }
 
 function killProcessGroup(child: ChildProcess): void {
@@ -419,26 +556,29 @@ function killProcessGroup(child: ChildProcess): void {
 interface Tracked {
   readonly code: number | null;
   readonly output: string;
+  readonly stdout: string;
 }
 
 async function runTracked(
   root: string,
   args: string[],
-  options: { overlay?: Record<string, string>; graceful?: boolean; tee?: boolean } = {},
+  options: { overlay?: Record<string, string>; env?: NodeJS.ProcessEnv; graceful?: boolean; tee?: boolean } = {},
 ): Promise<Tracked> {
   if (ending) throw new Error(`teardown has begun; not starting ${args.join(' ')}`);
   const [program, ...rest] = args;
   if (program === undefined) throw new Error('run needs a program');
   const child = spawn(program, rest, {
     cwd: root,
-    env: { ...process.env, ...options.overlay },
+    env: { ...(options.env ?? process.env), ...options.overlay },
     detached: process.platform !== 'win32',
   });
   child.stdin?.end();
   const output: Buffer[] = [];
+  const stdout: Buffer[] = [];
   const tee = options.tee ?? false;
   child.stdout?.on('data', (chunk: Buffer) => {
     output.push(chunk);
+    stdout.push(chunk);
     if (tee) process.stdout.write(chunk);
   });
   child.stderr?.on('data', (chunk: Buffer) => {
@@ -464,7 +604,7 @@ async function runTracked(
       `teardown began while ${args.join(' ')} ran; its output is printed above and its result is discarded`,
     );
   }
-  return { code, output: Buffer.concat(output).toString() };
+  return { code, stdout: Buffer.concat(stdout).toString(), output: Buffer.concat(output).toString() };
 }
 
 async function run(root: string, args: string[], overlay: Record<string, string> = {}): Promise<void> {
@@ -499,6 +639,7 @@ process.exitCode = result.success ? 0 : 2;`;
   const result = await runTracked(root, ['node', '--input-type=module', '-e', script], {
     graceful: true,
     tee: true,
+    env: { ...fixtureNxEnv(root, fixtureSocketDirectory(root)), TMPDIR: fixtureSocketDirectory(root) },
     overlay: { ...environment, NX_WORKSPACE_DATA_DIRECTORY: join(root, '.nx/workspace-data') },
   });
   return result;

@@ -24,8 +24,7 @@ import { cacheDir } from 'nx/src/utils/cache-directory.js';
 
 /** A file read as what it claims to be, or the reason it is not. Nothing malformed is read as empty. */
 export type Reading<T> =
-  | { readonly kind: 'read'; readonly value: T }
-  | { readonly kind: 'refused'; readonly why: string };
+  { readonly kind: 'read'; readonly value: T } | { readonly kind: 'refused'; readonly why: string };
 
 const refused = (why: string): { readonly kind: 'refused'; readonly why: string } => ({ kind: 'refused', why });
 

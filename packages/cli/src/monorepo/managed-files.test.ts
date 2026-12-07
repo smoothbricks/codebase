@@ -1,4 +1,4 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are asserted literally. */
+/* eslint-disable no-template-curly-in-string -- GitHub Actions expressions are asserted literally. */
 import { describe, expect, it } from 'bun:test';
 import { chmod, copyFile, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -12,11 +12,11 @@ import {
   anyProjectHasTagForTest,
   applyManagedFilesForContext,
   crossTestArchivesForTest,
-  DEVENV_MODULE_IMPORT,
   deployTargetInfoFromProjects,
+  DEVENV_MODULE_IMPORT,
   hasExactTargetForTest,
-  type ManagedFileContext,
   macosPlatformArchitecturesForTest,
+  type ManagedFileContext,
   managedFileTargetsForContext,
   managedFileTargetsForTest,
   platformTargetGlobsForTest,
@@ -268,7 +268,6 @@ describe('managed raw files', () => {
     // and the managed shell watches it, without exporting the list.
     expect(managedEnvrc).toContain('watch_dir "$smoo_input_dir"');
     expect(managedEnvrc).toContain('unset smoo_input_dir SMOO_SHELL_INPUT_DIRS');
-    expect(module).toContain('((import ./nixpkgs-overlay/flake.nix).outputs {}).overlays.default');
     expect(module).not.toContain('inputs.nixpkgs-overlay');
     expect(yaml).not.toContain('nixpkgs-overlay:');
     expect(json).not.toContain('"nixpkgs-overlay"');
@@ -296,14 +295,19 @@ describe('managed raw files', () => {
     const temp = await mkdtemp(join(tmpdir(), 'smoo-github-bootstrap-'));
     const bin = join(temp, 'bin');
     await mkdir(bin);
-    // The workspace the emulated shell enters: a checkout of its own with ttsc-env.sh copied in, so the cache
-    // that ttsc-env.sh computes lands under temp rather than in the checkout the suite runs from.
+    // The workspace the emulated shell enters: a checkout of its own with ttsc-env.sh copied in, and a HOME of its
+    // own, so the caches that ttsc-env.sh names land under temp rather than in the checkout and HOME the suite runs in.
+    const home = join(temp, 'home');
     const checkout = join(temp, 'checkout');
-    await mkdir(join(checkout, 'tooling', 'direnv'), { recursive: true });
+    const storeSource = join(temp, 'store-tsc');
+    await mkdir(storeSource, { recursive: true });
+    await mkdir(join(checkout, 'tooling', 'direnv', '.devenv', 'profile', 'bin'), { recursive: true });
     await copyFile(
       join(REPO_ROOT, 'tooling', 'direnv', 'ttsc-env.sh'),
       join(checkout, 'tooling', 'direnv', 'ttsc-env.sh'),
     );
+    await symlink(process.execPath, join(checkout, 'tooling', 'direnv', '.devenv', 'profile', 'bin', 'tsc'));
+    await symlink(storeSource, join(checkout, 'tooling', 'direnv', '.devenv', 'profile', 'tsc'));
     const devenv = join(bin, 'devenv');
     // Emulates `devenv shell [flags] -- cmd...` the way devenv.smoo.nix's
     // enterShell behaves: cd to the workspace root, source ttsc-env.sh, which
@@ -350,6 +354,7 @@ describe('managed raw files', () => {
               PATH: `${bin}:${Bun.env.PATH ?? ''}`,
               // The inherited environment may name the real checkout's cache: every ttsc path points at this fixture.
               NX_WORKSPACE_ROOT_PATH: checkout,
+              HOME: home,
               TTSC_CACHE_DIR: cache.input,
               TTSC_GO_CACHE_DIR: '',
             },

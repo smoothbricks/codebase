@@ -2,7 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import type { CloudflareClient, R2Bucket } from './cloudflare.js';
 import type { CleanupResult, ProcessRunner } from './deploy-stage.js';
 import { DURABLE_OBJECT_LIMIT_HINT, wranglerJson } from './deploy-stage.js';
-import { recordedPullRequests, STAGE_RECORDS_BUCKET, scopeRecordPrefix, stageRecordPrefix } from './stage-records.js';
+import { recordedPullRequests, scopeRecordPrefix, STAGE_RECORDS_BUCKET, stageRecordPrefix } from './stage-records.js';
 import {
   describeSweep,
   isCollectable,

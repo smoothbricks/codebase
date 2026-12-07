@@ -279,7 +279,6 @@ async function withTargetLock<T>(targetDirectory: string, body: () => Promise<T>
       await rm(lock, { force: true });
       continue;
     }
-    // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: the wait lasts while a live fixture of this checkout builds; the runner's fixture budget ends a hung one
     await new Promise((resolve) => setTimeout(resolve, LOCK_POLL_MS));
   }
   try {
@@ -344,8 +343,9 @@ export function describeReadiness(readiness: BinariesReadiness, elapsedMs: numbe
   ];
   if (build.misses > 0) {
     lines.push(
-      `CACHE MISS: mbx compiled ${build.misses} units building the test binaries; the crates cargo built: ` +
-        build.crates.join(', '),
+      `CACHE MISS: mbx compiled ${build.misses} units building the test binaries; the crates cargo built: ${build.crates.join(
+        ', ',
+      )}`,
     );
   }
   return lines;

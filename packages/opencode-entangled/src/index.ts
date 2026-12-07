@@ -3,17 +3,17 @@
 // WHY: Bun types are opt-in because the lib tsconfig has "types": [],
 // but this plugin entry point runs in Bun and needs node:fs APIs.
 
-import { readFile as nodeReadFile, writeFile as nodeWriteFile, readdir } from 'node:fs/promises';
+import { readdir, readFile as nodeReadFile, writeFile as nodeWriteFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import type { Plugin, PluginModule } from '@opencode-ai/plugin';
-import { type ToolDefinition, tool } from '@opencode-ai/plugin';
+import { tool, type ToolDefinition } from '@opencode-ai/plugin';
 import { BlockIndex } from './block-index.js';
 import { FileDB } from './filedb.js';
 import { createEditRerouteHook } from './hooks/edit-reroute.js';
 import { createTangleStitchHook } from './hooks/tangle-stitch.js';
 import type { InternalTool, ToolArgsShape, ToolInput } from './tool-schema.js';
-import { createAbsorbTool, type FileIO, type RunCommand } from './tools/absorb.js';
 import { createAbsorbFunctionTool } from './tools/absorb-function.js';
+import { createAbsorbTool, type FileIO, type RunCommand } from './tools/absorb.js';
 import { createBlockDependentsTool } from './tools/block-dependents.js';
 import { createExpandTool } from './tools/expand.js';
 import { createFindDefinitionTool } from './tools/find-definition.js';

@@ -24,9 +24,9 @@
   },
   "devDependencies": {
     "@smoothbricks/lmao-ttsc": "workspace:*",
-    "@ttsc/metro": "0.37.1",
+    "@ttsc/metro": "0.38.1",
     "@types/react": "^19.2.14",
-    "ttsc": "0.37.1",
+    "ttsc": "0.38.1",
     "typescript": "^6.0.3"
   },
   "nx": {
@@ -55,7 +55,10 @@
           "default",
           "pluginScenarioSources",
           "{workspaceRoot}/patches/**/*",
-          "!{workspaceRoot}/patches/**/*.md"
+          "!{workspaceRoot}/patches/**/*.md",
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
         ],
         "options": {
           "command": "ttsc --noEmit -p tsconfig.json",
@@ -74,7 +77,10 @@
           "default",
           "pluginScenarioSources",
           "{workspaceRoot}/patches/**/*",
-          "!{workspaceRoot}/patches/**/*.md"
+          "!{workspaceRoot}/patches/**/*.md",
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
         ]
       },
       "test": {
@@ -101,6 +107,9 @@
         "inputs": [
           "...",
           {
+            "env": "SMOO_TIDY"
+          },
+          {
             "externalDependencies": [
               "bun-lock:packages/lmao-expo-benchmark"
             ]
@@ -113,7 +122,7 @@
           "typecheck"
         ],
         "options": {
-          "command": "biome check .",
+          "command": "\"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}\" check --skip-unknown .",
           "cwd": "{projectRoot}",
           "timeoutMs": 600000,
           "killAfterMs": 10000
@@ -166,7 +175,10 @@
             "env": "NODE_ENV"
           },
           "{workspaceRoot}/patches/**/*",
-          "!{workspaceRoot}/patches/**/*.md"
+          "!{workspaceRoot}/patches/**/*.md",
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
         ],
         "dependsOn": [
           "...",
@@ -242,7 +254,10 @@
             "env": "NODE_ENV"
           },
           "{workspaceRoot}/patches/**/*",
-          "!{workspaceRoot}/patches/**/*.md"
+          "!{workspaceRoot}/patches/**/*.md",
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
         ],
         "dependsOn": [
           "...",

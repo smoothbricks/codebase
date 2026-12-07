@@ -3,8 +3,8 @@ import { spawn } from 'node:child_process';
 import {
   describeRemoteHttpTimeout,
   REMOTE_HTTP_BOUND_MS,
-  type RemoteHttpTimers,
   remoteChild,
+  type RemoteHttpTimers,
   remoteRequest,
 } from './remote-http.js';
 

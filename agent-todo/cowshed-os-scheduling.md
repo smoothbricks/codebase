@@ -75,7 +75,7 @@ The design did not name these. Each is handled, as `rg` in the shed shows.
   CPU-budget type remains in `packages/cowshed/crates/cowshed-core/src/api/reader.generated.rs`,
   `packages/cowshed/src/api.generated.ts`, `packages/cowshed/src/reader.generated.ts`,
   `packages/cowshed/src/validators.generated.ts`, `packages/cowshed/src/wire-contract.test.ts` or
-  `packages/cowshed/src/wire-fixtures.json`.
+  `packages/cowshed/crates/cowshed-core/wire-fixtures.json`.
 - `bounded-exec` asks no gateway. It takes its tokens from the pool it inherits
   (`packages/nx-plugin/src/executors/bounded-exec/cpu-pool.ts`) and sizes its runner in
   `packages/nx-plugin/src/executors/bounded-exec/runner-sizing.ts`; the old CPU-token module is deleted. Every Nx run

@@ -187,9 +187,11 @@ function candidate(root, scratch) {
       if (tables.has('task_history') && tables.has('task_details')) {
         samples.push(
           ...db
-            .prepare(`SELECT d.project, d.target, d.configuration, h.hash, h.start, h.end
+            .prepare(
+              `SELECT d.project, d.target, d.configuration, h.hash, h.start, h.end
           FROM task_history h JOIN task_details d ON d.hash=h.hash
-          WHERE h.status='success' AND h.code=0 AND h.end>=h.start`)
+          WHERE h.status='success' AND h.code=0 AND h.end>=h.start`,
+            )
             .all(),
         );
       }

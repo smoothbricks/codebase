@@ -10,10 +10,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cowshed_api_gen::collect;
 use cowshed_api_gen::ir::Api;
 use cowshed_api_gen::ir::DeclarationVisibility::{self, Crate, Public, Super};
 use cowshed_api_gen::records;
+use cowshed_api_gen::{OwnerCrates, collect};
 
 /// Distinguishes the scratch trees of tests running at once in one process.
 static SCRATCHES: AtomicUsize = AtomicUsize::new(0);
@@ -265,6 +265,34 @@ fn copy_tree(source: &Path, destination: &Path) {
     }
 }
 
+/// Cargo vendors each crate of a git source into its own `<name>-<version>` directory, apart from
+/// its repository. The model names modules by crate and in-crate path, so the vendored copy of the
+/// owner crates collects exactly the bytes the cowshed project does.
+#[test]
+fn a_vendored_layout_of_the_owner_crates_collects_the_same_model_bytes() {
+    let project = project();
+    let scratch = Scratch::copy_of(&project);
+    let vendored = OwnerCrates {
+        core: scratch.0.join("vendor/cowshed-core-0.1.0"),
+        gateway_types: scratch.0.join("vendor/cowshed-gateway-types-0.1.0"),
+    };
+    copy_tree(
+        &project.join("crates/cowshed-core/src"),
+        &vendored.core.join("src"),
+    );
+    copy_tree(
+        &project.join("crates/cowshed-gateway-types/src"),
+        &vendored.gateway_types.join("src"),
+    );
+    let in_project =
+        collect(&OwnerCrates::in_project(&project)).expect("the project's owner crates");
+    let in_vendor = collect(&vendored).expect("the vendored owner crates");
+    assert_eq!(
+        serde_json::to_vec(&in_vendor).expect("the vendored model serializes"),
+        serde_json::to_vec(&in_project).expect("the project model serializes"),
+    );
+}
+
 /// The cowshed package root of the checkout running this test.
 fn project() -> PathBuf {
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
@@ -289,7 +317,8 @@ fn collect_binds_each_declaration_to_its_module_and_refuses_a_duplicate_name() {
     scratch.append(OPERATIONS_FILE, INCLUDED_DECLARATION);
     scratch.append(SERVED_FILE, SERVED_DECLARATION);
 
-    let model = collect(&scratch.0).expect("the owner sources with the fixture collect");
+    let model = collect(&OwnerCrates::in_project(&scratch.0))
+        .expect("the owner sources with the fixture collect");
 
     let root = "cowshed_core::api";
     let fixture = "cowshed_core::api::collect_fixture";
@@ -360,7 +389,7 @@ fn collect_binds_each_declaration_to_its_module_and_refuses_a_duplicate_name() {
 
     scratch.add(DUPLICATE_FILE, DUPLICATE);
     scratch.append(ROOT_FILE, DUPLICATE_DECLARATION);
-    let error = collect(&scratch.0)
+    let error = collect(&OwnerCrates::in_project(&scratch.0))
         .err()
         .expect("a duplicate declared name is refused, not resolved first- or last-wins");
     assert!(error.contains("collect_duplicate.rs"), "{error}");

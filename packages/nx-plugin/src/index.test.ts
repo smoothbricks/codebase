@@ -1,6 +1,7 @@
+/* eslint-disable no-template-curly-in-string -- Test fixtures assert literal shell or template expressions. */
 import { describe, expect, it } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
@@ -16,32 +17,39 @@ import type {
 } from 'nx/src/devkit-exports.js';
 import { matchGlobPaths, WorkspaceContext } from 'nx/src/native/index.js';
 import { AggregateCreateNodesError } from 'nx/src/project-graph/error-types.js';
+import { mergeTargetConfigurations } from 'nx/src/project-graph/utils/project-configuration-utils.js';
 import { createTargetDefaultsResults } from 'nx/src/project-graph/utils/project-configuration/target-defaults.js';
 import { resolveNxTokensInOptions } from 'nx/src/project-graph/utils/project-configuration/target-merging.js';
-import { mergeTargetConfigurations } from 'nx/src/project-graph/utils/project-configuration-utils.js';
 import { createTaskGraph } from 'nx/src/tasks-runner/create-task-graph.js';
 import { findCycles } from 'nx/src/tasks-runner/task-graph-utils.js';
 import { getOutputsForTargetAndConfiguration } from 'nx/src/tasks-runner/utils.js';
 import { resetWorkspaceContext } from 'nx/src/utils/workspace-context.js';
-import { prepareCargoFixture } from './__tests__/cargo-fixture.js';
+import { parseJsonConfigFileContent, readConfigFile, sys as typescriptSys } from 'typescript';
+import { type CargoFixtureOptions, prepareCargoFixture } from './__tests__/cargo-fixture.js';
 import { runtimeInputValue } from './__tests__/runtime-input.js';
-import { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from './bounded-test-policy.js';
-import { refuseOverlappingOutputs } from './build-state-output-policy.js';
+import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from './bounded-test-policy.js';
+import { OutputOverlapError, refuseOverlappingOutputs } from './build-state-output-policy.js';
 import { CARGO_CLOSURE_INPUT, isCargoLockInput } from './cargo-closure-input.js';
 import { CARGO_PRODUCER_METADATA } from './cargo-retention-hook.js';
 import { NIX_STORE_ROOT } from './cargo-toolchain-paths.js';
-import { CARGO_TOOLCHAIN_NAMED_INPUT, cargoToolchainInputs } from './cargo-toolchain-policy.js';
+import {
+  CARGO_TOOLCHAIN_NAMED_INPUT,
+  CARGO_TOOLCHAIN_PIN_INPUTS,
+  cargoToolchainInputs,
+} from './cargo-toolchain-policy.js';
 import { exceptionalTestFilter, packageNameFromCargoTestTarget } from './cargo-workspace.js';
 import { CARGO_CROSS_LINT_COMMAND, CARGO_CROSS_LINT_TARGET, CARGO_LINT_CLIPPY_COMMAND } from './cross-check-policy.js';
 import { ALL_VERDICTS_EXECUTOR } from './executors/all-verdicts/schema.js';
 import {
   arrivedFileHashInput,
   cargoCommandNpmPackages,
+  createMetadata,
   createNodesV2,
   createNodesV2ForPlatform,
   pluginInstalledIn,
   scriptcBinModules,
 } from './index.js';
+import { scriptcVersionInput, shellWord } from './runtime-input.js';
 import { bunTestFileNamesInput } from './test-timings.js';
 import { nativeToolDependsOn, resolveNativeTools } from './tool-bins.js';
 import { isRecord } from './type-guards.js';
@@ -51,6 +59,10 @@ useFixtureCargoHome();
 
 /** The inferring host's directory under a tool package's dist/bin, the one inferred commands run a tool from. */
 const HOST_TOOLS = `${process.platform === 'darwin' ? 'darwin' : 'linux'}-${process.arch}`;
+const BUN_LINT_COMMAND =
+  '"${SMOO_LINT_BUN:?is unset, enter the devenv shell (devenv.smoo.nix fetches the lint Bun)}" lint --no-script --type-aware --no-warn-ignored -f stylish {eslintSources}';
+const TIDY_CHECK_PREFIX =
+  '"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}" check --skip-unknown';
 
 const [, rawInferTargets] = createNodesV2;
 const inferTargets: typeof rawInferTargets = async (files, options, context) => {
@@ -210,7 +222,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         workspace.context.workspaceRoot,
         join(workspace.context.workspaceRoot, '.nx/patch-input-context'),
       );
-      for (const name of ['tsc-js', 'typecheck', 'typecheck-tests', 'lint']) {
+      for (const name of ['tsc-js', 'typecheck-tests', 'lint']) {
         const inputs = targets[name]?.inputs ?? [];
         const patchInputs = inputs.filter(
           (input): input is string => typeof input === 'string' && input.includes('{workspaceRoot}/patches/'),
@@ -281,18 +293,17 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         'production',
         '^production',
         ...toolchainInputs,
+        { env: 'SMOO_TYPECHECK_TSC' },
         '{projectRoot}/tsconfig.lib.json',
       ]);
       expect(targets['tsc-js']?.outputs).toEqual(['{projectRoot}/dist/**/*.{js,cjs,mjs,jsx,d.ts,d.cts,d.mts}{,.map}']);
-      // Typecheck runs the compiler devenv.smoo.nix pins (SMOO_TYPECHECK_TSC) itself, not through
+      // Where `tsc-js` is inferred, `typecheck` delegates to it without re-checking the lib program.
+      expect(targets.typecheck).toEqual({ executor: 'nx:noop', inputs: [], dependsOn: ['tsc-js'] });
+      // `typecheck-tests` runs the compiler devenv.smoo.nix pins (SMOO_TYPECHECK_TSC) itself, not through
       // ttsc, whose auto-loaded transform plugins would check with their own compiler; and it refuses
       // to fall back to another when the shell does not provide it.
       const typecheckCompiler =
         '"${SMOO_TYPECHECK_TSC:?is unset, enter the devenv shell (devenv.smoo.nix builds the typecheck compiler)}"';
-      expect(targets.typecheck?.options).toMatchObject({
-        command: `${typecheckCompiler} -p tsconfig.lib.json --noEmit`,
-        cwd: 'packages/example',
-      });
       const checkToolchainInputs = [
         '{workspaceRoot}/patches/**/*',
         '!{workspaceRoot}/patches/**/*.md',
@@ -319,14 +330,6 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         },
         { externalDependencies: ['bun-lock:packages/example'] },
       ];
-      // The compiler's store path names its pinned revision, so a compiler bump misses the cache.
-      expect(targets.typecheck?.inputs).toEqual([
-        'versionlessProduction',
-        '^production',
-        ...checkToolchainInputs,
-        { env: 'SMOO_TYPECHECK_TSC' },
-        '{projectRoot}/tsconfig.lib.json',
-      ]);
       expect(targets.build?.executor).toBe('nx:noop');
       expect(targets.build?.cache).toBe(true);
       expect(targets.build?.dependsOn).toEqual(['^build', 'tsc-js']);
@@ -405,7 +408,8 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(externalDependencies(targets['tsc-js'])).toEqual([
         [own, '@types/bun', '@typescript/native', 'tslib', 'ttsc'],
       ]);
-      for (const name of ['typecheck', 'typecheck-tests', 'lint']) {
+      expect(targets.typecheck).toEqual({ executor: 'nx:noop', inputs: [], dependsOn: ['tsc-js'] });
+      for (const name of ['typecheck-tests', 'lint']) {
         expect(externalDependencies(targets[name])).toEqual([[own, '@types/bun', 'tslib']]);
       }
     } finally {
@@ -437,7 +441,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       await workspace.write('packages/example/src/index.ts', 'export const value = 1;\n');
 
       const { lint } = await inferProjectTargets(workspace, 'packages/example/package.json');
-      expect(lint?.options?.commands).toEqual(['eslint {eslintSources}']);
+      expect(lint?.options?.commands).toEqual([BUN_LINT_COMMAND]);
       expect(externalDependencies(lint)).toContainEqual([
         'bun-lock:packages/example',
         'eslint',
@@ -464,16 +468,92 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       );
       await workspace.write('packages/example/node_modules/plain/package.json', '{"name":"plain"}\n');
 
-      const targets = await inferProjectTargets(workspace, 'packages/example/package.json');
+      const project = await inferProject(workspace, 'packages/example/package.json');
+      const targets = project?.targets ?? {};
 
-      expect(targets.typecheck?.options).toMatchObject({ command: 'ttsc -p tsconfig.lib.json --noEmit' });
-      expect(targets.typecheck?.dependsOn).toEqual(['^*-js', 'tools:plugins']);
-      expect(targets.typecheck?.inputs).not.toContainEqual({ env: 'SMOO_TYPECHECK_TSC' });
+      // When `tsc-js` is inferred, `typecheck` delegates to `tsc-js` (which already runs the dialect plugins).
+      expect(targets.typecheck).toEqual({ executor: 'nx:noop', inputs: [], dependsOn: ['tsc-js'] });
+      // The noop runs no compiler, so the project names no native compiler identity.
+      expect(project?.namedInputs).not.toHaveProperty('typecheckCompiler');
       expect(targets['typecheck-tests']?.options).toMatchObject({ command: 'ttsc -p tsconfig.test.json --noEmit' });
+      expect(targets['typecheck-tests']?.inputs).toContainEqual({ env: 'SMOO_TYPECHECK_TSC' });
       expect(targets['typecheck-tests']?.dependsOn).toEqual(['tsc-js', 'typecheck', 'tools:plugins']);
       expect(targets['typecheck-tests:watch']?.options).toMatchObject({
         command: 'ttsc -p tsconfig.test.json --noEmit --watch',
       });
+
+      // When the project declares its own `tsc-js`, `typecheck` stays on the dialect ttsc route.
+      await workspace.write(
+        'packages/example/package.json',
+        JSON.stringify({
+          name: 'example',
+          dependencies: { dialect: '1.0.0' },
+          devDependencies: { plain: '1.0.0' },
+          nx: { targets: { 'tsc-js': { executor: 'nx:noop' } } },
+        }),
+      );
+      const customProject = await inferProject(workspace, 'packages/example/package.json');
+      const customTargets = customProject?.targets ?? {};
+      expect(customTargets.typecheck?.options).toMatchObject({ command: 'ttsc -p tsconfig.lib.json --noEmit' });
+      expect(customTargets.typecheck?.dependsOn).toEqual(['^*-js', 'tools:plugins']);
+      // The routed typecheck runs ttsc over the same pinned native compiler, so it carries the same compiler key.
+      expect(customTargets.typecheck?.inputs).toContainEqual({ env: 'SMOO_TYPECHECK_TSC' });
+      expect(customProject?.namedInputs?.typecheckCompiler).toEqual([{ env: 'SMOO_TYPECHECK_TSC' }]);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it('names the native typecheck compiler only where the command Nx runs is the inferred one', async () => {
+    const cases: readonly (readonly [declared: Record<string, unknown>, named: boolean])[] = [
+      [{ inputs: ['...', '{projectRoot}/extra.json'] }, true],
+      [{ executor: 'nx:run-commands' }, true],
+      [{ executor: 'nx:noop' }, false],
+      [{ command: 'tsc -p tsconfig.json --noEmit' }, false],
+      [{ options: { command: 'tsc -p tsconfig.json --noEmit' } }, false],
+      [{ options: { commands: ['tsc -p tsconfig.json --noEmit'] } }, false],
+    ];
+    for (const [declared, named] of cases) {
+      const workspace = await createWorkspace();
+      try {
+        await workspace.write(
+          'packages/example/package.json',
+          `${JSON.stringify({ name: 'example', nx: { targets: { 'tsc-js': { executor: 'nx:noop' }, typecheck: declared } } })}\n`,
+        );
+        await workspace.write('packages/example/tsconfig.lib.json', '{}\n');
+
+        const project = await inferProject(workspace, 'packages/example/package.json');
+
+        // The inferred target always names the compiler; only a declaration that keeps its command keeps that key.
+        expect(project?.targets?.typecheck?.inputs).toContainEqual({ env: 'SMOO_TYPECHECK_TSC' });
+        // Even when a declared custom typecheck omits typecheckCompiler, tsc-js still keys the pinned compiler directly.
+        expect(project?.targets?.['tsc-js']?.inputs).toContainEqual({ env: 'SMOO_TYPECHECK_TSC' });
+        expect([declared, project?.namedInputs?.typecheckCompiler]).toEqual([
+          declared,
+          named ? [{ env: 'SMOO_TYPECHECK_TSC' }] : undefined,
+        ]);
+      } finally {
+        await workspace.cleanup();
+      }
+    }
+  });
+
+  it('adds no compiler key to a project with no TypeScript emit or typecheck', async () => {
+    const workspace = await createWorkspace();
+    try {
+      await workspace.write('packages/plain/package.json', '{"name":"plain","scripts":{"build":"echo ok"}}\n');
+      await workspace.write('packages/plain/src/index.js', 'export const value = 1;\n');
+
+      const project = await inferProject(workspace, 'packages/plain/package.json');
+      const targets = project?.targets ?? {};
+
+      expect(targets['tsc-js']).toBeUndefined();
+      expect(targets.typecheck).toBeUndefined();
+      expect(targets['typecheck-tests']).toBeUndefined();
+      expect(project?.namedInputs).not.toHaveProperty('typecheckCompiler');
+      for (const target of Object.values(targets)) {
+        expect(target.inputs ?? []).not.toContainEqual({ env: 'SMOO_TYPECHECK_TSC' });
+      }
     } finally {
       await workspace.cleanup();
     }
@@ -517,8 +597,8 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const targets = await inferProjectTargets(workspace, 'packages/example/package.json');
 
       const environment = targets['tsc-js']?.inputs?.filter((input) => typeof input === 'object' && 'env' in input);
-      expect(environment).toEqual([{ env: 'NODE_ENV' }, { env: 'LOWERING_MODE' }]);
-      expect(targets.typecheck?.inputs).not.toContainEqual({ env: 'NODE_ENV' });
+      expect(environment).toEqual([{ env: 'SMOO_TYPECHECK_TSC' }, { env: 'NODE_ENV' }, { env: 'LOWERING_MODE' }]);
+      expect(targets.typecheck).toEqual({ executor: 'nx:noop', inputs: [], dependsOn: ['tsc-js'] });
     } finally {
       await workspace.cleanup();
     }
@@ -665,6 +745,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       );
       expect(Object.hasOwn(modules, '__proto__')).toBe(true);
       expect(Object.keys(modules)).toEqual(['__proto__']);
+      // eslint-disable-next-line no-proto -- Deliberately asserts __proto__ own-key preservation.
       expect(modules['__proto__']).toBe(expected);
     });
 
@@ -683,21 +764,15 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
   it('compiles the bins of a scriptc package into dist/bin/<platform>, one target per platform', async () => {
     const workspace = await createWorkspace();
     try {
-      const packs = {
-        '@scriptc/runtime-darwin-arm64': '0.4.4',
-        '@scriptc/runtime-darwin-x64': '0.4.4',
-        '@scriptc/runtime-linux-arm64-musl': '0.4.4',
-        '@scriptc/runtime-linux-x64-musl': '0.4.4',
-      };
       const manifest = {
         name: '@scope/tool',
         bin: { 'smoo-nx-tool': './dist/ts/bin/smoo-nx-tool.js' },
-        devDependencies: { ...packs, scriptc: '0.4.4' },
+        scriptc: {},
       };
       const libTsconfig = '{"compilerOptions":{"rootDir":"src","outDir":"dist/ts"}}\n';
       await workspace.write('packages/tool/package.json', JSON.stringify(manifest));
       await workspace.write('packages/tool/tsconfig.lib.json', libTsconfig);
-      await workspace.write('packages/plain/package.json', JSON.stringify({ ...manifest, devDependencies: {} }));
+      await workspace.write('packages/plain/package.json', JSON.stringify({ ...manifest, scriptc: undefined }));
       await workspace.write('packages/plain/tsconfig.lib.json', libTsconfig);
 
       const mac = await inferProjectTargets(
@@ -706,12 +781,12 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         createNodesV2ForPlatform('darwin', 'arm64'),
       );
       const platforms = [
-        ['scriptc-arm64-macos', 'aarch64-macos', 'darwin-arm64', '@scriptc/runtime-darwin-arm64'],
-        ['scriptc-x64-macos', 'x86_64-macos', 'darwin-x64', '@scriptc/runtime-darwin-x64'],
-        ['scriptc-arm64-linux', 'aarch64-linux-musl', 'linux-arm64', '@scriptc/runtime-linux-arm64-musl'],
-        ['scriptc-x64-linux', 'x86_64-linux-musl', 'linux-x64', '@scriptc/runtime-linux-x64-musl'],
+        ['scriptc-arm64-macos', 'aarch64-macos', 'darwin-arm64'],
+        ['scriptc-x64-macos', 'x86_64-macos', 'darwin-x64'],
+        ['scriptc-arm64-linux', 'aarch64-linux-musl', 'linux-arm64'],
+        ['scriptc-x64-linux', 'x86_64-linux-musl', 'linux-x64'],
       ] as const;
-      for (const [name, triple, directory, pack] of platforms) {
+      for (const [name, triple, directory] of platforms) {
         expect(mac[name]).toMatchObject({
           executor: '@smoothbricks/nx-plugin:scriptc-native',
           cache: true,
@@ -726,7 +801,9 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
             entries: { 'smoo-nx-tool': 'bin/smoo-nx-tool.js' },
           },
         });
-        expect(mac[name]?.inputs).toContainEqual({ externalDependencies: ['scriptc', pack] });
+        for (const pin of CARGO_TOOLCHAIN_PIN_INPUTS) expect(mac[name]?.inputs).toContain(pin);
+        expect(mac[name]?.inputs).toContainEqual(scriptcVersionInput());
+        expect(mac[name]?.inputs).toContainEqual({ env: 'SMOO_TYPECHECK_TSC' });
       }
       expect(mac['tsc-js']?.outputs).toEqual(['{projectRoot}/dist/ts/']);
       // Only the host's own platform joins build; the publish legs build the rest by family.
@@ -774,23 +851,14 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         }
         return failure.errors[0]?.[1]?.message;
       };
-      // A pack missing, or at another version than the compiler, is refused by name.
+      // Unknown entry overrides and malformed scriptc declarations are refused by name.
       await workspace.write(
         'packages/tool/package.json',
         JSON.stringify({ ...manifest, scriptc: { entries: { added: 'dist/ts/native-cli.js' } } }),
       );
       expect(await refusal()).toContain('scriptc.entries.added is not declared in bin; entries cannot add executables');
-      const { '@scriptc/runtime-darwin-x64': _dropped, ...threePacks } = packs;
-      await workspace.write(
-        'packages/tool/package.json',
-        JSON.stringify({
-          ...manifest,
-          devDependencies: { ...threePacks, '@scriptc/runtime-linux-x64-musl': '0.4.3', scriptc: '0.4.4' },
-        }),
-      );
-      expect(await refusal()).toMatch(
-        /list @scriptc\/runtime-darwin-x64@0\.4\.4, @scriptc\/runtime-linux-x64-musl@0\.4\.4 in devDependencies/,
-      );
+      await workspace.write('packages/tool/package.json', JSON.stringify({ ...manifest, scriptc: true }));
+      expect(await refusal()).toContain('scriptc must be an object');
       // Emitting into dist/ itself would put the JavaScript and the executables in one output.
       await workspace.write('packages/tool/package.json', JSON.stringify(manifest));
       await workspace.write(
@@ -806,17 +874,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
   it("hands a scriptc package's FFI to every platform target and hashes the files it is built from", async () => {
     const workspace = await createWorkspace();
     try {
-      const packs = {
-        '@scriptc/runtime-darwin-arm64': '0.4.4',
-        '@scriptc/runtime-darwin-x64': '0.4.4',
-        '@scriptc/runtime-linux-arm64-musl': '0.4.4',
-        '@scriptc/runtime-linux-x64-musl': '0.4.4',
-      };
       const ffi = { manifest: 'ffi.json', declarations: { 'src/ffi.d.ts': 'ffi.d.ts' }, sources: ['native/lock.c'] };
       const manifest = {
         name: '@scope/tool',
         bin: { 'smoo-nx-tool': './dist/ts/bin/smoo-nx-tool.js' },
-        devDependencies: { ...packs, scriptc: '0.4.4' },
         scriptc: { ffi, entries: { 'smoo-nx-tool': './dist/ts/native-cli.js' } },
       };
       await workspace.write(
@@ -834,7 +895,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         }
       }
       // A package that declares no FFI passes no option and no extra input.
-      await workspace.write('packages/tool/package.json', JSON.stringify({ ...manifest, scriptc: undefined }));
+      await workspace.write('packages/tool/package.json', JSON.stringify({ ...manifest, scriptc: {} }));
       const plain = await inferProjectTargets(workspace, 'packages/tool/package.json');
       for (const name of names) {
         expect(plain[name]?.options).not.toHaveProperty('ffi');
@@ -927,13 +988,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
           { json: '{projectRoot}/package.json', excludeFields: ['version'] },
         ],
       });
-      expect(targets.typecheck?.inputs).toEqual([
-        'versionlessProduction',
-        { input: 'versionlessProduction', dependencies: true },
-        ...checkToolchain,
-        { env: 'SMOO_TYPECHECK_TSC' },
-        '{projectRoot}/tsconfig.lib.json',
-      ]);
+      expect(targets.typecheck).toEqual({ executor: 'nx:noop', inputs: [], dependsOn: ['tsc-js'] });
       expect(targets['typecheck-tests']?.inputs).toEqual([
         'versionlessDefault',
         { input: 'versionlessProduction', dependencies: true },
@@ -946,8 +1001,9 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         { input: 'versionlessProduction', dependencies: true },
         ...checkToolchain,
         ...[
-          'biome.json',
-          'biome.jsonc',
+          'tidy.json',
+          'tidy.jsonc',
+          'tidy.toml',
           'eslint.config.js',
           'eslint.config.mjs',
           'eslint.config.cjs',
@@ -970,6 +1026,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         '{workspaceRoot}/patches/**/*',
         '!{workspaceRoot}/patches/**/*.md',
         '{workspaceRoot}/tsconfig.base.json',
+        { env: 'SMOO_TYPECHECK_TSC' },
         '{projectRoot}/tsconfig.lib.json',
       ]);
     } finally {
@@ -1007,7 +1064,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const readByChecks = ['type', 'imports', 'exports', 'workspaces', 'workspaces.packages', 'packageManager'];
       for (const path of ['package.json', 'packages/example/package.json']) {
         const project = await inferProjectWithNxJson(workspace, path, {});
-        for (const name of ['lint', 'typecheck', 'typecheck-tests']) {
+        for (const name of ['lint', 'typecheck-tests']) {
           const inputs = project?.targets?.[name]?.inputs ?? [];
           expect(inputs).not.toContain('{workspaceRoot}/package.json');
           const manifest = inputs.find(
@@ -1046,7 +1103,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // The root's {projectRoot} is the whole workspace, so its versionless
       // inputs would reach the lockfiles the lock-scope nodes already key on.
       // A member's {projectRoot} holds no lockfile, so it names none.
-      await workspace.write('package.json', '{"name":"root"}\n');
+      await workspace.write('package.json', '{"name":"root","nx":{"targets":{"tsc-js":{"executor":"nx:noop"}}}}\n');
       await workspace.write('tsconfig.lib.json', '{}\n');
       await workspace.write('packages/example/package.json', '{"name":"example"}\n');
       await workspace.write('packages/example/tsconfig.lib.json', '{}\n');
@@ -1109,7 +1166,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
   it('keeps the dependency half raw until the workspace defines the named input', async () => {
     const workspace = await createWorkspace();
     try {
-      await workspace.write('packages/example/package.json', '{"name":"example"}\n');
+      await workspace.write(
+        'packages/example/package.json',
+        '{"name":"example","nx":{"targets":{"tsc-js":{"executor":"nx:noop"}}}}\n',
+      );
       await workspace.write('packages/example/tsconfig.lib.json', '{}\n');
 
       // `{ input, dependencies: true }` resolves the name in each dependency's
@@ -1204,13 +1264,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         },
         { externalDependencies: ['bun-lock:packages/example'] },
       ];
-      expect(targets.typecheck?.inputs).toEqual([
-        'versionlessProduction',
-        '^production',
-        ...checkToolchain,
-        { env: 'SMOO_TYPECHECK_TSC' },
-        '{projectRoot}/tsconfig.lib.json',
-      ]);
+      expect(targets.typecheck).toEqual({ executor: 'nx:noop', inputs: [], dependsOn: ['tsc-js'] });
       expect(targets['typecheck-tests']?.inputs).toEqual([
         'versionlessDefault',
         '^production',
@@ -1228,6 +1282,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         '{workspaceRoot}/patches/**/*',
         '!{workspaceRoot}/patches/**/*.md',
         ...configChain,
+        { env: 'SMOO_TYPECHECK_TSC' },
         '{projectRoot}/tsconfig.lib.json',
       ]);
       // Typed lint runs the same program (`projectService`), so its verdict
@@ -1268,7 +1323,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
     const store = await mkdtemp(join(tmpdir(), 'smoothbricks-nx-plugin-store-'));
     try {
       await workspace.write('tsconfig.base.json', '{"compilerOptions":{"strict":true}}\n');
-      await workspace.write('packages/example/package.json', '{"name":"example"}\n');
+      await workspace.write(
+        'packages/example/package.json',
+        '{"name":"example","nx":{"targets":{"tsc-js":{"executor":"nx:noop"}}}}\n',
+      );
       // TypeScript rejects a cycle; this walk must terminate on one anyway,
       // with both files hashed.
       await workspace.write('packages/example/tsconfig.lib.json', '{"extends":"./tsconfig.cycle.json"}\n');
@@ -1343,7 +1401,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       );
       await mkdir(join(root, 'node_modules/@fixture'), { recursive: true });
       await symlink(join(root, 'packages/tsconfig'), join(root, 'node_modules/@fixture/tsconfig'), 'dir');
-      await workspace.write('packages/example/package.json', '{"name":"example"}\n');
+      await workspace.write(
+        'packages/example/package.json',
+        '{"name":"example","nx":{"targets":{"tsc-js":{"executor":"nx:noop"}}}}\n',
+      );
       await workspace.write('packages/example/tsconfig.lib.json', '{"extends":"@fixture/tsconfig/base.json"}\n');
 
       const { result: targets, stderr } = await withCapturedStderr(() =>
@@ -1392,7 +1453,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
     const outside = await mkdtemp(join(tmpdir(), 'smoothbricks-nx-plugin-outside-'));
     try {
       await writeFile(join(outside, 'tsconfig.base.json'), '{"compilerOptions":{"noUnusedLocals":true}}\n');
-      await workspace.write('packages/example/package.json', '{"name":"example"}\n');
+      await workspace.write(
+        'packages/example/package.json',
+        '{"name":"example","nx":{"targets":{"tsc-js":{"executor":"nx:noop"}}}}\n',
+      );
       await workspace.write(
         'packages/example/tsconfig.lib.json',
         `${JSON.stringify({ extends: join(outside, 'tsconfig.base.json') })}\n`,
@@ -1606,7 +1670,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
     }
   });
 
-  it('orders only a Cargo-leaf bounded target after the manifest-owned cowshed producers, keys none of their bytes, and never loads the addon', async () => {
+  it('orders Darwin idle runs and Cargo leaves after the manifest-owned procinfo addon producer, keys none of their bytes, adds no JavaScript compile edge, and never loads the addon', async () => {
     const workspace = await createWorkspace();
     const bounded: TargetConfiguration = {
       executor: '@smoothbricks/nx-plugin:bounded-exec',
@@ -1618,20 +1682,13 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
     const pluginTargets: Record<string, TargetConfiguration> = { check: bounded };
     const ownerTargets: Record<string, TargetConfiguration> = {
       lint: bounded,
-      'api-generator': { executor: 'nx:run-commands', options: { command: 'generate-api' } },
-      'api-check': { ...bounded, dependsOn: ['...', 'api-generator'] },
-      'tsc-js': { dependsOn: ['...', 'api-check'] },
-      'lineage-js': {
-        executor: 'nx:run-commands',
-        cache: true,
-        inputs: ['{projectRoot}/src/process-lineage.ts'],
-        outputs: ['{projectRoot}/dist/lineage'],
-        options: { command: 'tsc -p tsconfig.lineage.json' },
-      },
-      build: { dependsOn: ['tsc-js'] },
+      // A wall-bound run reads neither Node's idle clock nor mbx's activity report.
+      'wall-check': { ...bounded, options: { command: 'check-wall', timeoutMs: 120_000 }, dependsOn: ['...'] },
+      // procinfo's build is JavaScript only: no native producer sits in it.
+      build: { dependsOn: ['^build', 'tsc-js'] },
       'release-check': { executor: '@smoothbricks/nx-plugin:bounded-exec', cache: false },
-      // The bounded observer loads the addon only while a Cargo leaf waits for mbx admission.
-      'cargo-check': { ...bounded, options: { command: 'cargo test -p cowshed-napi', idleTimeoutMs: 180000 } },
+      // A Cargo leaf also loads procinfo's process lineage while it waits for admission.
+      'cargo-check': { ...bounded, options: { command: 'cargo test -p procinfo-napi', idleTimeoutMs: 180000 } },
       // The package's loader reads napi-debug's addon under NAPI_DEBUG_ADDON=1.
       'host-napi-test': {
         ...bounded,
@@ -1647,14 +1704,14 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         manifest: { name: '@smoothbricks/nx-plugin', nx: { name: 'graph-plugin', targets: pluginTargets } },
       },
       {
-        file: 'tools/cowshed/package.json',
-        name: 'lineage-owner',
+        file: 'tools/procinfo/package.json',
+        name: 'procinfo-owner',
         targets: ownerTargets,
         manifest: {
-          name: '@smoothbricks/cowshed',
-          nx: { name: 'lineage-owner', targets: ownerTargets },
-          napi: { binaryName: 'cowshed', targets: ['aarch64-apple-darwin'] },
-          exports: { './process-lineage': './src/process-lineage.ts' },
+          name: '@smoothbricks/procinfo',
+          nx: { name: 'procinfo-owner', targets: ownerTargets },
+          napi: { binaryName: 'procinfo', targets: ['aarch64-apple-darwin'] },
+          exports: { '.': { types: './dist/ts/index.d.ts', default: './dist/ts/index.js' } },
         },
       },
       {
@@ -1668,20 +1725,20 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const root = workspace.context.workspaceRoot;
       for (const project of projects) await workspace.write(project.file, JSON.stringify(project.manifest));
       await workspace.write(
-        'tools/cowshed/src/process-lineage.ts',
+        'tools/procinfo/src/index.ts',
         'throw new Error("graph inference loaded the addon entry");\n',
       );
-      for (const dir of ['tools/nx-plugin', 'tools/cowshed']) {
+      for (const dir of ['tools/nx-plugin', 'tools/procinfo']) {
         await workspace.write(`${dir}/tsconfig.lib.json`, '{"compilerOptions":{"rootDir":"src","outDir":"dist/ts"}}\n');
       }
       await workspace.write('tools/nx-plugin/tsconfig.test.json', '{}\n');
       await workspace.write(
         'Cargo.toml',
-        '[workspace]\nmembers = ["tools/cowshed/crates/*", "services/worker/crates/*"]\n',
+        '[workspace]\nmembers = ["tools/procinfo/crates/*", "services/worker/crates/*"]\n',
       );
       await workspace.write(
-        'tools/cowshed/crates/cowshed-napi/Cargo.toml',
-        '[package]\nname = "cowshed-napi"\n\n[lib]\ncrate-type = ["cdylib"]\n',
+        'tools/procinfo/crates/procinfo-napi/Cargo.toml',
+        '[package]\nname = "procinfo-napi"\n\n[lib]\ncrate-type = ["cdylib"]\n',
       );
       await workspace.write(
         'services/worker/crates/worker-core/Cargo.toml',
@@ -1701,15 +1758,13 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const files = projects.map((project) => project.file);
       const tools = await resolveNativeTools(
         root,
-        [...files, 'tools/cowshed/package.json'],
+        [...files, 'tools/procinfo/package.json'],
         'darwin-arm64',
         'scriptc-arm64-macos',
       );
-      expect([...tools.projects]).toEqual([['cowshed', 'lineage-owner']]);
-      const addon = nativeToolDependsOn(tools, 'cowshed')[0];
-      const lineage = nativeToolDependsOn(tools, 'cowshed', 'lineage-js')[0];
-      expect(addon).toEqual({ projects: ['lineage-owner'], target: 'napi-native' });
-      expect(lineage).toEqual({ projects: ['lineage-owner'], target: 'lineage-js' });
+      expect([...tools.projects]).toEqual([['procinfo', 'procinfo-owner']]);
+      const addon = nativeToolDependsOn(tools, 'procinfo')[0];
+      expect(addon).toEqual({ projects: ['procinfo-owner'], target: 'napi-native' });
       await prepareCargoFixture(root);
       resetWorkspaceContext();
       const [, infer] = createNodesV2ForPlatform('darwin', 'arm64');
@@ -1727,9 +1782,15 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         );
         nodes[project.name] = { name: project.name, type: 'lib', data: { root: dirname(project.file), targets } };
       }
+      // The plugin's `@smoothbricks/procinfo` dependency is an ordinary package edge: nothing excludes it from caret builds.
       const graph: ProjectGraph = {
         nodes,
-        dependencies: Object.fromEntries(projects.map((project) => [project.name, []])),
+        dependencies: {
+          workspace: [],
+          'graph-plugin': [{ source: 'graph-plugin', target: 'procinfo-owner', type: 'static' }],
+          'procinfo-owner': [],
+          worker: [],
+        },
       };
       const expectedRunners = ['cargo-test-worker-core-shard1', 'cargo-test-worker-core-shard2'];
       for (const name of expectedRunners)
@@ -1737,7 +1798,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(nodes.workspace?.data.targets?.['cargo-test-group-exclusive']?.executor).toBe(
         '@smoothbricks/nx-plugin:bounded-exec',
       );
-      const cargoLeaves = new Set(['lineage-owner:cargo-check', 'workspace:mutation']);
+      const cargoLeaves = new Set(['procinfo-owner:cargo-check', 'workspace:mutation']);
       for (const node of Object.values(nodes)) {
         for (const [name, target] of Object.entries(node.data.targets ?? {})) {
           if (target.executor !== '@smoothbricks/nx-plugin:bounded-exec' || name === 'release-check') continue;
@@ -1745,70 +1806,135 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
           const tasks = createTaskGraph(graph, {}, [node.name], [name], undefined, {});
           expect(findCycles(tasks)).toBeNull();
           const direct = (tasks.dependencies[id] ?? []).map((edge) => edge.id);
-          expect(direct.includes('lineage-owner:napi-native'), id).toBe(cargoLeaves.has(id));
-          expect(direct.includes('lineage-owner:lineage-js'), id).toBe(cargoLeaves.has(id));
+          const readsAddon =
+            cargoLeaves.has(id) ||
+            target.options?.nativeTest !== undefined ||
+            typeof target.options?.idleTimeoutMs === 'number';
+          expect(direct.includes('procinfo-owner:napi-native'), id).toBe(readsAddon);
+          expect(
+            direct.filter((dependency) => dependency.includes('lineage')),
+            id,
+          ).toEqual([]);
           expect(
             target.dependsOn?.filter((dependency) => JSON.stringify(dependency) === JSON.stringify(addon)) ?? [],
             id,
-          ).toHaveLength(cargoLeaves.has(id) ? 1 : 0);
+          ).toHaveLength(readsAddon ? 1 : 0);
           expect(target.inputs ?? [], id).not.toContainEqual({
             dependentTasksOutputFiles: '**/*.node',
             transitive: true,
           });
-          expect(target.inputs ?? [], id).not.toContainEqual({
-            dependentTasksOutputFiles: '**/dist/lineage/**/*.js',
-            transitive: true,
-          });
+          expect(JSON.stringify(target.dependsOn ?? []), id).not.toMatch(/lineage/);
+          expect(JSON.stringify(target.inputs ?? []), id).not.toMatch(/lineage/);
           expect(target.inputs ?? [], id).not.toContain('{workspaceRoot}/**/*.rs');
         }
       }
-      // api-check gates the TypeScript build and, through the wire fixtures, the Cargo test build: the addon build never
-      // sits in front of it. It reaches lineage-js only through the plugin build its executor runs from (the plugin
-      // compiles against dist/lineage), never by an observer edge of its own.
-      const apiCheck = createTaskGraph(graph, {}, ['lineage-owner'], ['api-check'], undefined, {});
-      expect(Object.keys(apiCheck.tasks)).not.toContain('lineage-owner:napi-native');
-      expect(apiCheck.dependencies['lineage-owner:api-check']?.map((edge) => edge.id)).toEqual([
+      // A wall-bound target takes no observer edge: the addon build never sits in front of it. Its one precondition is
+      // the plugin build its executor runs from.
+      const wallCheck = createTaskGraph(graph, {}, ['procinfo-owner'], ['wall-check'], undefined, {});
+      expect(findCycles(wallCheck)).toBeNull();
+      expect(Object.keys(wallCheck.tasks)).not.toContain('procinfo-owner:napi-native');
+      expect(wallCheck.dependencies['procinfo-owner:wall-check']?.map((edge) => edge.id)).toEqual([
         'graph-plugin:build',
-        'lineage-owner:api-generator',
       ]);
-      const hostNapi = nodes['lineage-owner']?.data.targets?.['host-napi-test'];
+      const hostNapi = nodes['procinfo-owner']?.data.targets?.['host-napi-test'];
       expect(hostNapi?.dependsOn).toContain('napi-debug');
       expect(hostNapi?.inputs).toContainEqual({ dependentTasksOutputFiles: '**/*.node', transitive: false });
       expect(hostNapi?.inputs).toContain('{projectRoot}/checks.ts');
-      const hostNapiTasks = createTaskGraph(graph, {}, ['lineage-owner'], ['host-napi-test'], undefined, {});
-      expect(hostNapiTasks.dependencies['lineage-owner:host-napi-test']?.map((edge) => edge.id)).toContain(
-        'lineage-owner:napi-debug',
+      const hostNapiTasks = createTaskGraph(graph, {}, ['procinfo-owner'], ['host-napi-test'], undefined, {});
+      expect(hostNapiTasks.dependencies['procinfo-owner:host-napi-test']?.map((edge) => edge.id)).toContain(
+        'procinfo-owner:napi-debug',
       );
       const plugin = nodes['graph-plugin']?.data.targets ?? {};
+      // The plugin's compile and typecheck reach procinfo's tsc-js through the package edge alone: they take neither
+      // the addon nor a producer of their own.
+      expect(plugin['tsc-js']?.dependsOn).toContain('^*-js');
+      expect(plugin.typecheck?.dependsOn).toEqual(['tsc-js']);
       for (const name of ['tsc-js', 'typecheck', 'typecheck-tests']) {
-        expect(plugin[name]?.dependsOn).toContainEqual(lineage);
-        expect(plugin[name]?.dependsOn).not.toContainEqual(addon);
-        expect(plugin[name]?.inputs).toContainEqual({
-          dependentTasksOutputFiles: '**/dist/lineage/**/*',
-          transitive: false,
-        });
+        expect(plugin[name]?.dependsOn ?? [], name).not.toContainEqual(addon);
+        expect(JSON.stringify(plugin[name]?.dependsOn ?? []), name).not.toMatch(/lineage/);
+        expect(JSON.stringify(plugin[name]?.inputs ?? []), name).not.toMatch(/lineage/);
       }
+      const pluginCompile = createTaskGraph(graph, {}, ['graph-plugin'], ['tsc-js'], undefined, {});
+      expect(findCycles(pluginCompile)).toBeNull();
+      expect(pluginCompile.dependencies['graph-plugin:tsc-js']?.map((edge) => edge.id)).toContain(
+        'procinfo-owner:tsc-js',
+      );
+      expect(Object.keys(pluginCompile.tasks)).not.toContain('procinfo-owner:napi-native');
       expect(plugin.check?.dependsOn).toContain('prepare');
       expect(plugin.check?.inputs).toContain('{projectRoot}/checks.ts');
       expect(plugin.check?.inputs).not.toContain('default');
-      const owner = nodes['lineage-owner']?.data.targets ?? {};
+      const owner = nodes['procinfo-owner']?.data.targets ?? {};
       expect(owner['napi-native']?.outputs).toEqual([]);
       expect(owner['napi-native']?.dependsOn).toEqual(['napi-arm64-macos']);
       expect(owner['napi-arm64-macos']?.outputs).toEqual(['{projectRoot}/{options.outputDir}/']);
       expect(owner['napi-arm64-macos']?.options?.outputDir).toBe('.cache/native-dev/darwin-arm64');
-      expect(owner['lineage-js']?.outputs).toEqual(['{projectRoot}/dist/lineage']);
+      expect(owner['tsc-js']?.dependsOn ?? []).not.toContainEqual(addon);
+      expect(owner['tsc-js']?.dependsOn ?? []).not.toContain('napi-native');
       expect(owner['release-check']?.dependsOn).toBeUndefined();
-      expect(owner.build?.dependsOn).toEqual(['tsc-js']);
-      const build = createTaskGraph(graph, {}, ['lineage-owner'], ['build'], undefined, {});
+      expect(owner.build?.dependsOn).toEqual(['^build', 'tsc-js']);
+      const build = createTaskGraph(graph, {}, ['procinfo-owner'], ['build'], undefined, {});
       expect(findCycles(build)).toBeNull();
-      expect(Object.keys(build.tasks)).not.toContain('lineage-owner:napi-native');
-      expect(Object.keys(build.tasks)).toContain('lineage-owner:lineage-js');
+      expect(Object.keys(build.tasks)).not.toContain('procinfo-owner:napi-native');
+      expect(Object.keys(build.tasks)).toContain('procinfo-owner:tsc-js');
     } finally {
       await workspace.cleanup();
     }
   });
 
-  it('adds no local cowshed producer for an installed plugin even when the workspace has an unrelated cowshed project', async () => {
+  it('orders every Linux bounded run after the procinfo addon producer: the hang snapshot and the peak waiter read the tree through it', async () => {
+    const workspace = await createWorkspace();
+    const idle: TargetConfiguration = {
+      executor: '@smoothbricks/nx-plugin:bounded-exec',
+      cache: true,
+      options: { command: 'bun test --timeout=0', idleTimeoutMs: 180000 },
+    };
+    const ownerTargets: Record<string, TargetConfiguration> = {
+      check: idle,
+      'wall-check': { ...idle, options: { command: 'check-wall', timeoutMs: 120_000 } },
+      build: { dependsOn: ['^build', 'tsc-js'] },
+    };
+    try {
+      const root = workspace.context.workspaceRoot;
+      const files = ['package.json', 'tools/nx-plugin/package.json', 'tools/procinfo/package.json'];
+      await workspace.write('package.json', JSON.stringify({ name: 'workspace' }));
+      await workspace.write(
+        'tools/nx-plugin/package.json',
+        JSON.stringify({ name: '@smoothbricks/nx-plugin', nx: { name: 'graph-plugin' } }),
+      );
+      await workspace.write(
+        'tools/procinfo/package.json',
+        JSON.stringify({
+          name: '@smoothbricks/procinfo',
+          nx: { name: 'procinfo-owner', targets: ownerTargets },
+          napi: { binaryName: 'procinfo', targets: ['x86_64-unknown-linux-gnu'] },
+          exports: { '.': { types: './dist/ts/index.d.ts', default: './dist/ts/index.js' } },
+        }),
+      );
+      for (const dir of ['tools/nx-plugin', 'tools/procinfo']) {
+        await workspace.write(`${dir}/tsconfig.lib.json`, '{"compilerOptions":{"rootDir":"src","outDir":"dist/ts"}}\n');
+      }
+      await workspace.write('Cargo.toml', '[workspace]\nmembers = ["tools/procinfo/crates/*"]\n');
+      await workspace.write(
+        'tools/procinfo/crates/procinfo-napi/Cargo.toml',
+        '[package]\nname = "procinfo-napi"\n\n[lib]\ncrate-type = ["cdylib"]\n',
+      );
+      await mkdir(join(root, 'node_modules/@smoothbricks'), { recursive: true });
+      await symlink(join(root, 'tools/nx-plugin'), join(root, 'node_modules/@smoothbricks/nx-plugin'), 'dir');
+      await prepareCargoFixture(root);
+      resetWorkspaceContext();
+      const [, infer] = createNodesV2ForPlatform('linux', 'x64');
+      const results = await inferFixture(infer, files, undefined, workspace.context);
+      const targets = results.find(([file]) => file === 'tools/procinfo/package.json')?.[1].projects?.['tools/procinfo']
+        ?.targets;
+      const addon = { projects: ['procinfo-owner'], target: 'napi-native' };
+      expect(targets?.check?.dependsOn).toContainEqual(addon);
+      // A wall-bound leaf has no hang snapshot, but its peak waiter walks its tree through procinfo's childPids.
+      expect(targets?.['wall-check']?.dependsOn).toContainEqual(addon);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+  it('adds no local procinfo producer for an installed plugin even when the workspace has an unrelated procinfo project', async () => {
     const workspace = await createWorkspace();
     try {
       const root = workspace.context.workspaceRoot;
@@ -1824,16 +1950,16 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         }),
       );
       await workspace.write(
-        'tools/cowshed/package.json',
-        '{"name":"@smoothbricks/cowshed","nx":{"name":"unrelated-owner"}}\n',
+        'tools/procinfo/package.json',
+        '{"name":"@smoothbricks/procinfo","nx":{"name":"unrelated-owner"}}\n',
       );
       await workspace.write(
         'node_modules/.fixture/@smoothbricks/nx-plugin/package.json',
         '{"name":"@smoothbricks/nx-plugin"}\n',
       );
       await workspace.write(
-        'node_modules/.fixture/@smoothbricks/cowshed/package.json',
-        '{"name":"@smoothbricks/cowshed"}\n',
+        'node_modules/.fixture/@smoothbricks/procinfo/package.json',
+        '{"name":"@smoothbricks/procinfo"}\n',
       );
       await mkdir(join(root, 'node_modules/@smoothbricks'), { recursive: true });
       await symlink(
@@ -1841,13 +1967,53 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         join(root, 'node_modules/@smoothbricks/nx-plugin'),
         'dir',
       );
-      const files = ['app/package.json', 'tools/cowshed/package.json'];
+      const files = ['app/package.json', 'tools/procinfo/package.json'];
       const tools = await resolveNativeTools(root, files, 'darwin-arm64', 'scriptc-arm64-macos');
       expect(tools.projects.size).toBe(0);
-      expect(nativeToolDependsOn(tools, 'cowshed')).toEqual([]);
+      expect(nativeToolDependsOn(tools, 'procinfo')).toEqual([]);
       const [, infer] = createNodesV2ForPlatform('darwin', 'arm64');
       const results = await inferFixture(infer, files, undefined, workspace.context);
       expect(results.find(([file]) => file === 'app/package.json')?.[1].projects?.app?.targets?.check).toBeUndefined();
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it('a failed node pass leaves its own error as the only report, and the next clean pass judges overlaps again', async () => {
+    const workspace = await createWorkspace();
+    const graph: ProjectGraph = {
+      nodes: {
+        a: {
+          name: 'a',
+          type: 'lib',
+          data: {
+            root: 'packages/a',
+            targets: {
+              build: {},
+              bundle: { outputs: ['{projectRoot}/dist/a.js'] },
+            },
+          },
+        },
+      },
+      dependencies: {},
+    };
+    const [, infer] = createNodesV2ForPlatform('darwin', 'arm64');
+    const metadataContext = { workspaceRoot: workspace.context.workspaceRoot, nxJsonConfiguration: {} };
+    try {
+      let failure: unknown;
+      try {
+        await infer([], { cargoTestGeneratedBy: 42 }, workspace.context);
+      } catch (error) {
+        failure = error;
+      }
+      if (!(failure instanceof AggregateCreateNodesError)) {
+        throw new Error(`expected AggregateCreateNodesError, got ${String(failure)}`);
+      }
+      expect(failure.errors[0]?.[1]?.message).toBe('cargoTestGeneratedBy must name an existing project:target');
+      expect(createMetadata(graph, undefined, metadataContext)).toEqual({});
+
+      await infer([], undefined, workspace.context);
+      expect(() => createMetadata(graph, undefined, metadataContext)).toThrow(OutputOverlapError);
     } finally {
       await workspace.cleanup();
     }
@@ -2020,7 +2186,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         '[package]\nname = "ferris-wasm"\n\n[lib]\ncrate-type = ["cdylib", "rlib"]\n',
       );
 
-      const targets = await inferProjectTargets(workspace, 'packages/ferris/package.json');
+      // Smoke: proves graph inference is wired to real `cargo metadata` rather than only seeded recordings.
+      const targets = await inferProjectTargets(workspace, 'packages/ferris/package.json', undefined, {
+        liveCargo: true,
+      });
 
       // Even a cdylib crate named *-wasm infers no cargo-wasm: rust output
       // targets are declared package-locally, never derived from crate metadata.
@@ -2049,7 +2218,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       );
       // Every frozen cargo command carries the edge: offline cargo fails at
       // resolution, so each one needs the locked graph downloaded before it runs.
-      for (const name of ['cargo-test-build', 'cargo-lint', CARGO_CROSS_LINT_TARGET, 'mutation', 'bench']) {
+      for (const name of ['cargo-lint', CARGO_CROSS_LINT_TARGET, 'mutation', 'bench']) {
         expect(targets[name]?.dependsOn).toContain('cargo-fetch');
       }
       // Retention starts after the tasks that build into the target directory, named by this metadata, and no other.
@@ -2058,7 +2227,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       }
       expect(targets['cargo-fetch']?.metadata).toBeUndefined();
       // The test build compiles the tests, so it is test work as well as a producer, and says so beside the marker.
-      expect(targets['cargo-test-build']?.metadata).toEqual({ ...CARGO_PRODUCER_METADATA, smooTaskKind: 'test' });
+      expect(targets['cargo-test-ferris-core']?.metadata).toEqual({ ...CARGO_PRODUCER_METADATA, smooTaskKind: 'test' });
       // Build and test work state their kind and nothing else does: the final graph reads it from here, a crate named
       // `ferris-wasm` included, whose runner ends in a build family.
       expect(
@@ -2068,7 +2237,6 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
           ),
         ),
       ).toEqual({
-        'cargo-test-build': 'test',
         'cargo-test-ferris-core': 'test',
         'cargo-test-ferris-wasm': 'test',
         'cargo-test': 'test',
@@ -2086,7 +2254,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         ['packages/ferris/dist/ts/index.js', false],
         ['packages/web/dist/generated.ts', false],
       ] as const;
-      for (const name of ['cargo-test-build', 'cargo-lint', CARGO_CROSS_LINT_TARGET]) {
+      for (const name of ['cargo-lint', CARGO_CROSS_LINT_TARGET]) {
         const inputs = targets[name]?.inputs ?? [];
         expect(inputs).toContain('{workspaceRoot}/packages/ferris/crates/ferris-core/**/*');
         expect(inputs).not.toContainEqual({ dependentTasksOutputFiles: '**/*', transitive: false });
@@ -2100,75 +2268,28 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // The test build is the one test compile; no uncached `--no-run` warm-up compiles the same units again.
       expect(targets['cargo-test-compile']).toBeUndefined();
       expect(targets['cargo-test']?.executor).toBe('nx:noop');
-      expect(targets['cargo-test']?.dependsOn).toEqual(['cargo-test-ferris-core', 'cargo-test-ferris-wasm']);
-      // One workspace compile, kept in place. Every per-crate runner executes
-      // the binaries that build left in this checkout's target directory, so
-      // the runners fan out instead of chaining: none of them builds,
-      // re-resolves features, or writes cargo's flocked `target/`, and none
-      // unpacks a copy of the workspace's binaries first.
       expect(targets['cargo-test-archive']).toBeUndefined();
-      expect(targets['cargo-test-build']?.executor).toBe('nx:run-commands');
-      expect(targets['cargo-test-build']?.cache).toBe(true);
-      // nextest's reuse-build metadata and the build's key are its whole Nx output: values, never the build tree they
-      // describe. The key is the task's hash: a binary's path ignores its source, so only the key says which build.
-      expect(targets['cargo-test-build']?.outputs).toEqual([
-        '{projectRoot}/.cache/nextest/binaries-metadata.json',
-        '{projectRoot}/.cache/nextest/cargo-metadata.json',
-        '{projectRoot}/.cache/nextest/build.key',
-      ]);
-      expect(targets['cargo-test-build']?.options).toMatchObject({ cwd: 'packages/ferris' });
-      expect(targets['cargo-test-build']?.options?.commands).toBeUndefined();
-      // `--tool-config-file`, never `--config-file`: the plugin's settings must
-      // sit UNDER the repository's `.config/nextest.toml`. `$PWD` because tool
-      // config paths must be absolute and an absolute path in the command text
-      // would split one cache entry per checkout; through the root
-      // `node_modules` link because the plugin's real location is a different
-      // number of `../` away from each checkout.
-      const build =
-        'cargo --frozen nextest list --workspace --list-type binaries-only --message-format json --user-config-file none --tool-config-file "smoo:$PWD/../../node_modules/@smoothbricks/nx-plugin/nextest.toml"';
-      const helper = `../../node_modules/@smoothbricks/nx-plugin/../nextest-extract/dist/bin/${HOST_TOOLS}/smoo-nx-nextest-binaries`;
-      expect(String(targets['cargo-test-build']?.options?.command)).toBe(
-        `mkdir -p .cache/nextest && ${build} > .cache/nextest/binaries-metadata.json && ` +
-          'cargo --frozen metadata --format-version 1 --all-features > .cache/nextest/cargo-metadata.json && ' +
-          'test -n "$NX_TASK_HASH" && printf \'%s\\n\' "$NX_TASK_HASH" > .cache/nextest/build.key && ' +
-          `${helper} record .cache/nextest/build.key`,
-      );
-      expect(targets['cargo-test-build']?.inputs).toContain('{projectRoot}/.config/nextest.toml');
+      expect(targets['cargo-test-build']).toBeUndefined();
       // Tests compile the dev profile only. Nx forwards a run's configuration
       // down every edge to each target that has it, so a release configuration
       // here would make a release `build` compile test binaries nobody runs.
-      for (const name of ['cargo-test-build', 'cargo-test', 'cargo-test-ferris-core', 'test']) {
+      for (const name of ['cargo-test', 'cargo-test-ferris-core', 'test']) {
         expect(targets[name]).toBeDefined();
         expect(targets[name]?.configurations?.[RELEASE_CONFIGURATION]).toBeUndefined();
       }
-      expect(targets['cargo-test-ferris-core']?.dependsOn).toEqual(['cargo-fetch', 'cargo-test-build']);
-      expect(targets['cargo-test-ferris-wasm']?.dependsOn).toEqual(['cargo-fetch', 'cargo-test-build']);
-      // The runner executes the build's binaries where they are, remapping the
-      // build's target directory onto this checkout's (the plugin's helper asks
-      // Cargo for it, through the root `node_modules` link, so the hashed command
-      // names no machine path) and its workspace root: without
-      // `--workspace-remap`, metadata restored from another checkout hands tests
-      // the PRODUCING tree's absolute CARGO_MANIFEST_DIR. `--workspace` is not
-      // merely redundant here, nextest rejects it beside a reused build.
-      expect(targets['cargo-test-ferris-core']?.options?.command).toBe(
-        'cargo --frozen nextest run --binaries-metadata .cache/nextest/binaries-metadata.json ' +
-          `--cargo-metadata .cache/nextest/cargo-metadata.json --target-dir-remap "$(${helper} target-dir)" ` +
-          "--workspace-remap . -E 'package(ferris-core)' --no-fail-fast --no-tests=pass --user-config-file none " +
-          '--tool-config-file "smoo:$PWD/../../node_modules/@smoothbricks/nx-plugin/nextest.toml"',
-      );
-      // The binaries live outside Nx outputs, so a checkout whose build was a cache hit may lack them, or hold an older
-      // tree's at the same paths: the runner's fixture compares the target's recorded key with the build's and stats
-      // each binary, and otherwise rebuilds with the build's own command, through mbx, in the runner's build interval,
-      // never in its progress-bounded test window.
-      expect(targets['cargo-test-ferris-core']?.options).toMatchObject({
-        fixtureCommand: `${helper} ensure .cache/nextest/binaries-metadata.json .cache/nextest/build.key -- ${build}`,
-        fixtureTimeoutMs: 3_600_000,
-        // Under mbx the piece asks for no more cores than it has tests: the same selection, listed one per line.
-        unitsCommand:
-          'cargo --frozen nextest list --binaries-metadata .cache/nextest/binaries-metadata.json ' +
-          `--cargo-metadata .cache/nextest/cargo-metadata.json --target-dir-remap "$(${helper} target-dir)" ` +
-          "--workspace-remap . -E 'package(ferris-core)' -T oneline --user-config-file none " +
-          '--tool-config-file "smoo:$PWD/../../node_modules/@smoothbricks/nx-plugin/nextest.toml"',
+      expect(targets['cargo-test-ferris-core']?.dependsOn).toEqual(['cargo-fetch']);
+      expect(targets['cargo-test-ferris-wasm']?.dependsOn).toEqual(['cargo-fetch']);
+      expect(targets['cargo-test-ferris-core']).toMatchObject({
+        cache: true,
+        outputs: [],
+        options: {
+          cwd: 'packages/ferris',
+          nativeTest: {
+            cargoArgs: ['-p', 'ferris-core'],
+            selectionArgs: ['-E', 'package(ferris-core)'],
+            runArgs: ['--no-fail-fast', '--no-tests=pass'],
+          },
+        },
       });
       expect(targets['cargo-test-ferris-core']?.inputs).toContain(
         '{workspaceRoot}/packages/ferris/.config/nextest.toml',
@@ -2191,8 +2312,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(clippy).toBe(CARGO_LINT_CLIPPY_COMMAND);
       expect(clippy).toMatch(/^cargo --frozen clippy --workspace --all-targets /);
       expect(clippy).toContain(' --target-dir target/cargo-lint ');
-      expect(targets['cargo-test-build']?.options?.command).not.toContain('--target-dir');
-      expect(targets['cargo-lint']?.options?.cwd).toBe(targets['cargo-test-build']?.options?.cwd);
+      expect(targets['cargo-lint']?.options?.cwd).toBe('packages/ferris');
       expect(targets['cargo-lint']?.cache).toBe(true);
       expect(targets['cargo-lint']?.outputs).toEqual([]);
       expect(targets['cargo-lint']?.inputs).toEqual(
@@ -2255,17 +2375,19 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       return mergeTargetConfigurations(declared, lint);
     };
     try {
-      await workspace.write('biome.json', '{}\n');
+      await workspace.write('tidy.json', '{}\n');
       await workspace.write('eslint.config.mjs', 'export default [{ files: ["**/*.ts"] }];\n');
       await workspace.write(`${root}/package.json`, '{"name":"ferris"}\n');
       await workspace.write(`${root}/Cargo.toml`, '[workspace]\nmembers = ["crates/core"]\n');
       await workspace.write(`${root}/crates/core/Cargo.toml`, '[package]\nname = "ferris-core"\n');
-      const biome = `biome check --files-ignore-unknown=true '${root}'`;
+      const tidy = `${TIDY_CHECK_PREFIX} '${root}'`;
       const rust = await inferProjectTargets(workspace, `${root}/package.json`);
       const rustLint = resolveLint(rust);
       expect(rustLint.executor).toBe(ALL_VERDICTS_EXECUTOR);
       expect(rustLint.dependsOn).toEqual(['cargo-lint']);
-      expect(rustLint.options?.commands).toEqual([biome]);
+      expect(rustLint.options?.commands).toEqual([tidy]);
+      expect(rust.lint?.inputs).toContainEqual({ env: 'SMOO_TIDY' });
+      expect(rust.lint?.inputs).not.toContainEqual({ env: 'SMOO_LINT_BUN' });
 
       // A JavaScript source gives a project its ESLint command the moment the graph sees it, with no tsconfig to
       // announce it.
@@ -2274,7 +2396,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const withJavaScript = resolveLint(javaScript);
       expect(withJavaScript.executor).toBe(ALL_VERDICTS_EXECUTOR);
       expect(withJavaScript.dependsOn).toEqual(['cargo-lint']);
-      expect(withJavaScript.options?.commands).toEqual([biome, 'eslint {eslintSources}']);
+      expect(withJavaScript.options?.commands).toEqual([tidy, BUN_LINT_COMMAND]);
       expect(withJavaScript.options?.eslintProjectRoot).toBe(root);
       expect(javaScript.lint?.metadata?.eslintFileSet.files).toEqual([`${root}/src/check.js`]);
 
@@ -2290,7 +2412,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       await workspace.write(`${root}/tsconfig.lib.json`, '{"compilerOptions":{"outDir":"dist"}}\n');
       await workspace.write(`${root}/src/index.ts`, 'export const value = 1;\n');
       const mixed = await inferProjectTargets(workspace, `${root}/package.json`);
-      expect(resolveLint(mixed).options?.commands).toEqual([biome, 'eslint {eslintSources}']);
+      expect(resolveLint(mixed).options?.commands).toEqual([tidy, BUN_LINT_COMMAND]);
       expect(mixed.lint?.metadata?.eslintFileSet.files).toEqual([`${root}/src/check.js`, `${root}/src/index.ts`]);
       expectNoSchedulerThrottle(mixed);
     } finally {
@@ -2320,7 +2442,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       await workspace.write('packages/contract/schema.d.ts', 'export interface Contract { value: number }\n');
 
       const { lint } = await inferProjectTargets(workspace, 'packages/example/package.json');
-      expect(lint?.options?.commands).toEqual(['eslint {eslintSources}']);
+      expect(lint?.options?.commands).toEqual([BUN_LINT_COMMAND]);
       expect(lint?.options?.eslintProjectRoot).toBe('packages/example');
       expect(lint?.metadata?.eslintFileSet).toEqual({
         command: lint?.options?.commands?.[0],
@@ -2370,11 +2492,18 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
 
       const { lint } = await inferProjectTargets(workspace, 'packages/example/package.json');
       const files = ['packages/example/src/index.ts', 'packages/example/tests/check.test.ts'];
-      expect(lint?.metadata?.eslintFileSet).toEqual({ command: 'eslint {eslintSources}', files });
+      expect(lint?.metadata?.eslintFileSet).toEqual({
+        command: BUN_LINT_COMMAND,
+        files,
+      });
       expect(lint?.options?.commands).toEqual([lint?.metadata?.eslintFileSet.command]);
-      // The tests directory is keyed as a glob; the index, which holds no ignored file, decides what it hashes.
+      // The tests directory is keyed as a glob; the index, which holds no ignored file, decides what it hashes. The
+      // project's typed-config candidates are keyed beside it and are no program file.
       const programInputs = (lint?.inputs ?? []).filter(
-        (input): input is string => typeof input === 'string' && input.startsWith('{workspaceRoot}/packages/example/'),
+        (input): input is string =>
+          typeof input === 'string' &&
+          input.startsWith('{workspaceRoot}/packages/example/') &&
+          !input.includes('/eslint.typed.config.'),
       );
       expect(programInputs).toEqual(['{workspaceRoot}/packages/example/tests/**/*.{js,jsx,cjs,mjs,ts,tsx,cts,mts}']);
     } finally {
@@ -2408,6 +2537,129 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         'packages/example/src/added.ts',
         'packages/example/src/index.ts',
       ]);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it('adds one ESLint pass over the nearest typed config, only to the projects it applies to', async () => {
+    const workspace = await createWorkspace();
+    try {
+      await workspace.write('eslint.config.mjs', 'export default [{ files: ["**/*.ts"] }];\n');
+      for (const name of ['owner', 'plain']) {
+        await workspace.write(`packages/${name}/package.json`, `{"name":"${name}"}\n`);
+        await workspace.write(`packages/${name}/src/index.ts`, 'export const value = 1;\n');
+      }
+      const typedPass = (config: string) =>
+        `eslint --no-config-lookup --no-warn-ignored -c '${config}' {eslintSources}`;
+
+      // No typed config anywhere: bun lint runs the workspace config, and no ESLint process starts.
+      const untyped = await inferProjectTargets(workspace, 'packages/plain/package.json');
+      expect(untyped.lint?.options?.commands).toEqual([BUN_LINT_COMMAND]);
+      // Every path a typed config of this project can have is keyed before one exists, each name in each directory
+      // from the project up to the workspace root: adding or removing one re-keys the lint. A sibling's is not.
+      for (const candidate of [
+        'eslint.typed.config.ts',
+        'packages/eslint.typed.config.mjs',
+        'packages/plain/eslint.typed.config.cts',
+      ]) {
+        expect({ candidate, keyed: hashes(untyped.lint, candidate) }).toEqual({ candidate, keyed: true });
+      }
+      expect(hashes(untyped.lint, 'packages/owner/eslint.typed.config.ts')).toBe(false);
+      // The linter is the pinned lint Bun binary: a moved pin re-runs the lint.
+      expect(untyped.lint?.inputs).toContainEqual({ env: 'SMOO_LINT_BUN' });
+
+      // A project's own typed config adds the pass to that project alone, keyed on the config and what it loads.
+      const ownerConfig = 'packages/owner/eslint.typed.config.mjs';
+      await workspace.write(ownerConfig, "import { rule } from './lint/rule.mjs';\nexport default [rule];\n");
+      await workspace.write('packages/owner/lint/rule.mjs', 'export const rule = {};\n');
+      await workspace.write('packages/owner/lint/unloaded.mjs', 'export const unloaded = {};\n');
+      const owner = await inferProjectTargets(workspace, 'packages/owner/package.json');
+      expect(owner.lint?.options?.commands).toEqual([BUN_LINT_COMMAND, typedPass(ownerConfig)]);
+      expect(owner.lint?.options?.eslintProjectRoot).toBe('packages/owner');
+      expect(owner.lint?.metadata?.eslintFileSet.command).toBe(BUN_LINT_COMMAND);
+      expect(owner.lint?.inputs).toEqual(
+        expect.arrayContaining([`{workspaceRoot}/${ownerConfig}`, '{workspaceRoot}/packages/owner/lint/rule.mjs']),
+      );
+      expect(owner.lint?.inputs).not.toContain('{workspaceRoot}/packages/owner/lint/unloaded.mjs');
+      const plain = await inferProjectTargets(workspace, 'packages/plain/package.json');
+      expect(plain.lint?.options?.commands).toEqual([BUN_LINT_COMMAND]);
+      expect(plain.lint?.inputs).not.toContain(`{workspaceRoot}/${ownerConfig}`);
+
+      // A workspace-root typed config applies to every project with none nearer; the nearest one wins, alone.
+      await workspace.write(
+        'eslint.typed.config.mjs',
+        "import { rule } from './tooling/checks/typed-rule.mjs';\nexport default [rule];\n",
+      );
+      await workspace.write('tooling/checks/package.json', '{"type":"module"}\n');
+      await workspace.write('tooling/checks/typed-rule.mjs', 'export const rule = {};\n');
+      const rooted = await inferProjectTargets(workspace, 'packages/plain/package.json');
+      expect(rooted.lint?.options?.commands).toEqual([BUN_LINT_COMMAND, typedPass('eslint.typed.config.mjs')]);
+      expect(rooted.lint?.inputs).toContain('{workspaceRoot}/eslint.typed.config.mjs');
+      expect(keyedTooling(rooted.lint)).toEqual(['tooling/checks/package.json', 'tooling/checks/typed-rule.mjs']);
+      const nearest = await inferProjectTargets(workspace, 'packages/owner/package.json');
+      expect(nearest.lint?.options?.commands).toEqual([BUN_LINT_COMMAND, typedPass(ownerConfig)]);
+      // The root's path stays a candidate of this project (removing its own config makes the root's apply), but what
+      // the root's config loads is not this lint's.
+      expect(nearest.lint?.inputs).toContain('{workspaceRoot}/eslint.typed.config.mjs');
+      expect(keyedTooling(nearest.lint)).toEqual([]);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it('keys external nearest tsconfig.json files and their extends chains for bun lint type-aware runs', async () => {
+    const workspace = await createWorkspace();
+    try {
+      await workspace.write('eslint.config.mjs', 'export default [{ files: ["**/*.ts"] }];\n');
+      await workspace.write('tsconfig.shared.json', '{}\n');
+      await workspace.write('tsconfig.base.json', '{"extends":"./tsconfig.shared.json"}\n');
+      await workspace.write('tsconfig.json', '{"extends":"./tsconfig.base.json"}\n');
+
+      // (1) Project with no tsconfig.json of its own: falls through to workspace root tsconfig.json and its chain.
+      await workspace.write('packages/no-tsconfig/package.json', '{"name":"no-tsconfig"}\n');
+      await workspace.write('packages/no-tsconfig/src/index.ts', 'export const value = 1;\n');
+
+      // (2) Project whose tsconfig.test.json includes a file in a sibling directory with its own tsconfig.json.
+      await workspace.write('packages/sibling/tsconfig.json', '{}\n');
+      await workspace.write('packages/sibling/tests/shared.ts', 'export const shared = 1;\n');
+      await workspace.write('packages/consumer/package.json', '{"name":"consumer"}\n');
+      await workspace.write('packages/consumer/tsconfig.json', '{}\n');
+      await workspace.write('packages/consumer/tsconfig.test.json', '{"include":["../sibling/tests/**/*.ts"]}\n');
+      await workspace.write('packages/consumer/src/index.ts', 'export const value = 1;\n');
+
+      // (3) Project with its own tsconfig.json extending ../../tsconfig.base.json and only src files: selfDefault
+      // covers its own tsconfig.json so no external tsconfig.json candidate is added, while its extends chain is keyed.
+      await workspace.write('packages/own/package.json', '{"name":"own"}\n');
+      await workspace.write('packages/own/tsconfig.json', '{"extends":"../../tsconfig.base.json"}\n');
+      await workspace.write('packages/own/src/index.ts', 'export const value = 1;\n');
+
+      const noTsconfig = await inferProjectTargets(workspace, 'packages/no-tsconfig/package.json');
+      expect(noTsconfig.lint?.inputs).toEqual(
+        expect.arrayContaining([
+          '{workspaceRoot}/packages/tsconfig.json',
+          '{workspaceRoot}/tsconfig.json',
+          '{workspaceRoot}/tsconfig.base.json',
+          '{workspaceRoot}/tsconfig.shared.json',
+        ]),
+      );
+
+      const consumer = await inferProjectTargets(workspace, 'packages/consumer/package.json');
+      expect(consumer.lint?.inputs).toContain('{workspaceRoot}/packages/sibling/tsconfig.json');
+      expect(consumer.lint?.inputs).toContain('{workspaceRoot}/packages/sibling/tests/tsconfig.json');
+      expect(consumer.lint?.inputs).not.toContain('{workspaceRoot}/tsconfig.json');
+
+      const own = await inferProjectTargets(workspace, 'packages/own/package.json');
+      expect(own.lint?.inputs).toEqual(
+        expect.arrayContaining(['{workspaceRoot}/tsconfig.base.json', '{workspaceRoot}/tsconfig.shared.json']),
+      );
+      const ownTsconfigInputs = (own.lint?.inputs ?? []).filter(
+        (input): input is string =>
+          typeof input === 'string' &&
+          input.startsWith('{workspaceRoot}/') &&
+          (input === '{workspaceRoot}/tsconfig.json' || input.endsWith('/tsconfig.json')),
+      );
+      expect(ownTsconfigInputs).toEqual([]);
     } finally {
       await workspace.cleanup();
     }
@@ -2691,13 +2943,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const native = projects.get('packages/native')?.targets ?? {};
       const rootProject = '@fixture/codebase';
       const rootFetch = { projects: [rootProject], target: 'cargo-fetch' };
-      const rootBuild = { projects: [rootProject], target: 'cargo-test-build' };
-
-      expect(
-        [...projects]
-          .filter(([, project]) => project.targets?.['cargo-test-build'])
-          .map(([projectRoot]) => projectRoot),
-      ).toEqual(['.']);
+      expect(root['cargo-test-build']).toBeUndefined();
       expect(root['cargo-fetch']?.options).toEqual({
         commands: ['cargo fetch --locked'],
         cwd: '.',
@@ -2711,30 +2957,17 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       ]);
       // The root owns the one workspace clippy, run from the workspace root.
       expect(String(root['cargo-lint']?.options?.commands?.[1])).toContain('clippy --workspace');
-      expect(root['cargo-lint']?.options?.cwd).toBe(root['cargo-test-build']?.options?.cwd);
+      expect(root['cargo-lint']?.options?.cwd).toBe('.');
       expect(root['cargo-lint']?.dependsOn).toContain('cargo-fetch');
       expect(root['cargo-test']?.dependsOn).toHaveLength(6);
 
-      // Root mode: every piece of every project hangs off the one root test build,
-      // in any order. The crate is selected by filterset alone — `-p` would
-      // re-resolve features, and there is nothing left to build anyway.
-      expect(runtime['cargo-test-runtime-core-shard1']?.dependsOn).toEqual([rootFetch, rootBuild]);
-      expect(runtime['cargo-test-runtime-core-shard2']?.dependsOn).toEqual([rootFetch, rootBuild]);
-      expect(runtime['cargo-test-runtime-core-exceptions-shard1']?.dependsOn).toEqual([rootFetch, rootBuild]);
-      expect(runtime['cargo-test-runtime-core-exceptions-shard2']?.dependsOn).toEqual([rootFetch, rootBuild]);
-      expect(runtime['cargo-test-runtime-core-shard1']?.options).toMatchObject({ cwd: '.' });
-      // At the root the helper and the plugin's nextest config are the root's
-      // own `node_modules` link, no `../`.
-      expect(runtime['cargo-test-runtime-core-shard1']?.options?.command).toStartWith(
-        'cargo --frozen nextest run --binaries-metadata .cache/nextest/binaries-metadata.json ' +
-          '--cargo-metadata .cache/nextest/cargo-metadata.json ' +
-          `--target-dir-remap "$(node_modules/@smoothbricks/nx-plugin/../nextest-extract/dist/bin/${HOST_TOOLS}/smoo-nx-nextest-binaries target-dir)" ` +
-          "--workspace-remap . -E 'package(runtime-core)",
-      );
-      expect(runtime['cargo-test-runtime-core-shard1']?.options?.command).toEndWith(
-        '--tool-config-file "smoo:$PWD/node_modules/@smoothbricks/nx-plugin/nextest.toml"',
-      );
-      expect(native['cargo-test-native-napi']?.options?.command).toContain('--no-tests=pass');
+      for (const name of ['shard1', 'shard2', 'exceptions-shard1', 'exceptions-shard2']) {
+        expect(runtime[`cargo-test-runtime-core-${name}`]).toMatchObject({
+          dependsOn: [rootFetch],
+          options: { cwd: '.', nativeTest: { cargoArgs: ['-p', 'runtime-core'] } },
+        });
+      }
+      expect(nativeSelection(native['cargo-test-native-napi'])).toContain('--no-tests=pass');
       expect(runtime['cargo-test']?.dependsOn).toEqual([
         'cargo-test-runtime-core-shard1',
         'cargo-test-runtime-core-shard2',
@@ -2747,7 +2980,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(runtime['cargo-lint-runtime-core']).toBeUndefined();
       expect(runtime.clean).toBeUndefined();
 
-      expect(wasm['cargo-test-runtime-wasm']?.dependsOn).toEqual([rootFetch, rootBuild]);
+      expect(wasm['cargo-test-runtime-wasm']?.dependsOn).toEqual([rootFetch]);
       expect(wasm['cargo-wasm']?.inputs).toContain(CARGO_CLOSURE_INPUT);
       expect(wasm['cargo-wasm']?.inputs).not.toContain('{workspaceRoot}/**/*.rs');
       expect(wasm['cargo-wasm']?.options).toMatchObject({ cwd: '.' });
@@ -2776,20 +3009,16 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
 
       // A crate whose project also builds the debug cdylib takes no napi-debug edge: no test binary loads that addon
       // (only a target that sets NAPI_DEBUG_ADDON=1 does, through the package's loader).
-      expect(native['cargo-test-native-napi']?.dependsOn).toEqual([rootFetch, rootBuild]);
-      // The addon build consumes only its dependencies' outputs; it is not
-      // ordered behind the test compile.
-      expect(native['napi-debug']?.dependsOn).toEqual(['^build']);
-      // The addon depends on the package's napi block and the napi CLI's version,
-      // never on the package version or the whole lockfile: a release bumps both
-      // before it builds, and that must not recompile the native code.
-      const napiInputs = native['napi-debug']?.inputs ?? [];
+      expect(native['cargo-test-native-napi']?.dependsOn).toEqual([rootFetch]);
+      // The platform addon build keys on the package's napi block and the napi CLI's version, never on the package
+      // version or the whole lockfile: a release bumps both before it builds, and that must not recompile native code.
+      const napiInputs = native['napi-arm64-macos']?.inputs ?? [];
       expect(napiInputs).toContainEqual({ externalDependencies: ['@napi-rs/cli'] });
       expect(
         napiInputs.some((input) => typeof input === 'object' && 'runtime' in input && input.runtime.includes('.napi')),
       ).toBe(true);
       for (const [name, target] of Object.entries(native)) {
-        if (!name.startsWith('napi-') || target.cache !== true) continue;
+        if (!name.startsWith('napi-') || name === 'napi-debug' || target.cache !== true) continue;
         expect(target.inputs).toContain(CARGO_CLOSURE_INPUT);
         expect(target.inputs).not.toContain('{workspaceRoot}/**/*.rs');
         expect(target.inputs).toEqual(expect.arrayContaining(cargoToolchainInputs()));
@@ -2807,11 +3036,6 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // compiles with the pinned rustc but never spells `cargo --frozen`, so
       // the sweep that gives every other cargo target its identity skips it.
       expect(napiInputs).toEqual(expect.arrayContaining(cargoToolchainInputs()));
-      expect(native['napi-debug']?.options).toMatchObject({
-        cwd: '.',
-        command:
-          'packages/native/node_modules/.bin/napi build --platform --no-js --dts native.napi.d.ts --manifest-path packages/native/crates/native-napi/Cargo.toml --package native-napi --package-json-path packages/native/package.json --output-dir packages/native/.cache/native-debug',
-      });
       const platformBuild = (release: string): string =>
         `packages/native/node_modules/.bin/napi build${release} --platform --no-js --dts native.darwin-arm64.d.ts --target aarch64-apple-darwin --manifest-path packages/native/crates/native-napi/Cargo.toml --package native-napi --package-json-path packages/native/package.json --output-dir packages/native/{args.outputDir} && node_modules/@smoothbricks/nx-plugin/../build-inputs/dist/bin/${HOST_TOOLS}/smoo-nx-build-inputs --manifest-path packages/native/crates/native-napi/Cargo.toml --dep-info aarch64-apple-darwin/${release === '' ? 'debug' : 'release'}/libnative_napi.d --output packages/native/{args.outputDir}`;
       expect(native['napi-arm64-macos']?.options).toMatchObject({
@@ -2824,7 +3048,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         outputDir: 'dist/native/darwin-arm64',
       });
       expect(native['napi-arm64-macos']?.outputs).toEqual(['{projectRoot}/{options.outputDir}/']);
-      expect(native.build?.dependsOn).not.toContainEqual(rootBuild);
+      expect(native.build?.dependsOn).not.toContainEqual({ projects: [rootProject], target: 'cargo-test-build' });
       expectBuildNamesNoTestWork(native);
       for (const inferred of [root, runtime, wasm, native]) {
         expectNoSchedulerThrottle(inferred);
@@ -2878,7 +3102,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // only the files its project owns, and the group project owns alpha and
       // beta: spelled from the root project, those globs hash nothing and the
       // test build replays stale binaries against edited crates.
-      for (const name of ['cargo-lint', 'cargo-test-build']) {
+      for (const name of ['cargo-lint']) {
         expect(outer[name]?.inputs).toEqual(
           expect.arrayContaining([
             '{workspaceRoot}/packages/group/crates/alpha/**/*',
@@ -2901,11 +3125,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(leaf['cargo-lint']?.dependsOn).toEqual([{ projects: ['inner-root'], target: 'cargo-lint' }]);
       expect(leaf['cargo-lint-inner-leaf']).toBeUndefined();
       expect(leaf['cargo-test-inner-leaf']?.options?.cwd).toBe('nested');
-      expect(leaf['cargo-test-inner-leaf']?.dependsOn).toEqual([
-        { projects: ['inner-root'], target: 'cargo-fetch' },
-        { projects: ['inner-root'], target: 'cargo-test-build' },
-      ]);
-      expect(inner['cargo-test-build']?.options?.cwd).toBe('nested');
+      expect(leaf['cargo-test-inner-leaf']?.dependsOn).toEqual([{ projects: ['inner-root'], target: 'cargo-fetch' }]);
       expect(resolveDeclaredOverInferred(group, declared, 'cargo-lint')).toMatchObject({
         executor: 'nx:noop',
         cache: true,
@@ -2934,7 +3154,6 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         'cargo-fetch',
         'cargo-lint',
         'cargo-lint-cross',
-        'cargo-test-build',
         'cargo-test-ferris-core',
         'mutation',
       ]);
@@ -2998,6 +3217,41 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       const project = await inferProject(workspace, 'packages/fixture/package.json');
       expect(project?.namedInputs?.[CARGO_TOOLCHAIN_NAMED_INPUT]).toEqual(cargoToolchainInputs());
       expect(project?.targets?.['cargo-test-build']).toBeUndefined();
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it('hashes a declared native test from its resolved options cwd', async () => {
+    const workspace = await createWorkspace();
+    const root = workspace.context.workspaceRoot;
+    const project = 'packages/ferris';
+    try {
+      await writeCargoIdentityFixture(workspace);
+      await workspace.write(
+        `${project}/package.json`,
+        JSON.stringify({
+          name: 'ferris',
+          nx: {
+            targets: {
+              'native-attachment': {
+                executor: '@smoothbricks/nx-plugin:bounded-exec',
+                options: { cwd: '{projectRoot}/src', nativeTest: { cargoArgs: ['-p', 'ferris-core'] } },
+              },
+            },
+          },
+        }),
+      );
+      await mkdir(join(root, project, 'src'));
+      const targets = await inferProjectTargets(workspace, `${project}/package.json`);
+      const versions = targets['native-attachment']?.inputs?.find(
+        (input) => typeof input === 'object' && 'runtime' in input && input.runtime.includes('cargo nextest --version'),
+      );
+      if (typeof versions !== 'object' || !('runtime' in versions))
+        throw new Error('missing native Cargo version input');
+      await mkdir(join(root, 'node_modules/@smoothbricks'), { recursive: true });
+      await symlink(fileURLToPath(new URL('..', import.meta.url)), join(root, 'node_modules/@smoothbricks/nx-plugin'));
+      expect(await runtimeInputValue(versions.runtime, root)).toMatch(/cargo-nextest/);
     } finally {
       await workspace.cleanup();
     }
@@ -3106,7 +3360,9 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
             if (!WORKSPACE_ANCHORED_INPUT.test(input)) offenders.push(`${name}: fileset ${input}`);
             continue;
           }
-          if ('env' in input) offenders.push(`${name}: environment input ${String(input.env)}`);
+          if ('env' in input && input.env !== 'CARGO_BUILD_TARGET' && input.env !== 'NEXTEST_PROFILE') {
+            offenders.push(`${name}: environment input ${String(input.env)}`);
+          }
           if (!('runtime' in input)) continue;
           if (input.runtime.includes(fileURLToPath(new URL('..', import.meta.url)))) {
             offenders.push(`${name}: runtime command names the plugin checkout`);
@@ -3160,8 +3416,6 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         expect(configured.sort()).toEqual([
           'cargo-cross-test-aarch64-apple-darwin',
           'cargo-cross-test-archive-aarch64-apple-darwin',
-          'cargo-test-build',
-          'cargo-test-ferris-core',
         ]);
         inferred.push(JSON.stringify(project, null, 2));
       }
@@ -3184,121 +3438,13 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
 
       const targets = await inferProjectTargets(workspace, 'packages/ferris/package.json');
 
-      // Scoped by filterset over one workspace test build: exactly one
-      // crate runs, and no `-p` re-resolves its features.
-      expect(cargoPackageSelection(String(targets['cargo-test-ferris-core']?.options?.command ?? ''))).toEqual({
-        prebuiltRun: true,
-        packageFlags: [],
-        filtered: ['ferris-core'],
-      });
-      expect(cargoPackageSelection(String(targets['cargo-test-ferris-wasm']?.options?.command ?? ''))).toEqual({
-        prebuiltRun: true,
-        packageFlags: [],
-        filtered: ['ferris-wasm'],
-      });
-      expect(targets['cargo-test-ferris-core']?.dependsOn).toEqual(['cargo-fetch', 'cargo-test-build']);
-      expect(targets['cargo-test-ferris-wasm']?.dependsOn).toEqual(['cargo-fetch', 'cargo-test-build']);
-      expect(targets['cargo-test']?.dependsOn).toEqual(['cargo-test-ferris-core', 'cargo-test-ferris-wasm']);
-    } finally {
-      await workspace.cleanup();
-    }
-  });
-
-  it('runs every per-crate runner in place, building only when this checkout lacks a binary the metadata names', async () => {
-    const workspace = await createWorkspace();
-    const root = workspace.context.workspaceRoot;
-    const crates = ['ferris-a', 'ferris-b', 'ferris-c'];
-    try {
-      await workspace.write('packages/ferris/package.json', '{"name":"ferris"}\n');
-      await workspace.write('packages/ferris/Cargo.toml', '[workspace]\nmembers = ["crates/*"]\n');
-      for (const crate of crates) {
-        await workspace.write(`packages/ferris/crates/${crate}/Cargo.toml`, `[package]\nname = "${crate}"\n`);
-      }
-      const targets = await inferProjectTargets(workspace, 'packages/ferris/package.json');
-      // Installed the way a consumer has it, so each command finds the helper it names.
-      await mkdir(join(root, 'node_modules/@smoothbricks'), { recursive: true });
-      await symlink(fileURLToPath(new URL('..', import.meta.url)), join(root, 'node_modules/@smoothbricks/nx-plugin'));
-      // A cargo that does what the test build and a reused-build run do, and says so: `metadata` names the
-      // workspace's target directory, `nextest list` (the build) writes the binary there through an mbx miss, and
-      // `nextest run` reports the target directory the build's was remapped onto.
-      const log = join(root, 'nextest.log');
-      await workspace.write(
-        'bin/cargo',
-        [
-          '#!/bin/sh',
-          'case " $* " in *" metadata "*) printf \'{"target_directory":"%s/target"}\\n\' "$PWD"; exit 0 ;; esac',
-          'mode= remap=',
-          'while [ $# -gt 0 ]; do',
-          '  case "$1" in',
-          '    list) mode=build ;;',
-          '    run) mode=run ;;',
-          '    --target-dir-remap) remap=$2; shift ;;',
-          '  esac',
-          '  shift',
-          'done',
-          'if [ "$mode" = build ]; then',
-          '  echo build >> "$FAKE_NEXTEST_LOG"',
-          '  mkdir -p target/debug/deps && : > target/debug/deps/ferris-1',
-          "  echo '   Compiling ferris-a v0.1.0' >&2",
-          "  echo 'mbx[cache]: 0 hits, 1 misses' >&2",
-          '  exit 0',
-          'fi',
-          'echo "run $remap" >> "$FAKE_NEXTEST_LOG"',
-          '',
-        ].join('\n'),
-      );
-      await chmod(join(root, 'bin/cargo'), 0o755);
-      // The build's output, restored from another checkout: every path in it is that checkout's.
-      await workspace.write(
-        'packages/ferris/.cache/nextest/binaries-metadata.json',
-        JSON.stringify({
-          'rust-build-meta': { 'target-directory': '/elsewhere/target', 'non-test-binaries': {} },
-          'rust-binaries': {
-            'ferris-a': { 'binary-id': 'ferris-a', 'binary-path': '/elsewhere/target/debug/deps/ferris-1' },
-          },
-        }),
-      );
-      await workspace.write('packages/ferris/.cache/nextest/cargo-metadata.json', '{}');
-      await workspace.write('packages/ferris/.cache/nextest/build.key', 'task-1\n');
-      // Through `sh -c` exactly as bounded-exec spawns a fixture and then its command.
-      const shell = async (crate: string, option: 'fixtureCommand' | 'command') => {
-        const options = targets[`cargo-test-${crate}`]?.options;
-        const child = Bun.spawn(['sh', '-c', String(options?.[option])], {
-          cwd: join(root, String(options?.cwd)),
-          env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, FAKE_NEXTEST_LOG: log },
-          stdout: 'pipe',
-          stderr: 'pipe',
+      for (const crate of ['ferris-core', 'ferris-wasm']) {
+        expect(targets[`cargo-test-${crate}`]).toMatchObject({
+          dependsOn: ['cargo-fetch'],
+          options: { nativeTest: { cargoArgs: ['-p', crate], selectionArgs: ['-E', `package(${crate})`] } },
         });
-        const [exitCode, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
-        return { exitCode, stderr };
-      };
-      const fixtures: { exitCode: number; stderr: string }[] = [];
-      for (const crate of crates) fixtures.push(await shell(crate, 'fixtureCommand'));
-      for (const run of await Promise.all(crates.map((crate) => shell(crate, 'command')))) {
-        expect(run).toMatchObject({ exitCode: 0 });
       }
-      // The first fixture found the binary absent and built it, saying what mbx compiled; the others found it.
-      for (const fixture of fixtures) {
-        expect({ exitCode: fixture.exitCode, stderr: fixture.stderr }).toMatchObject({ exitCode: 0 });
-      }
-      expect(fixtures[0]?.stderr).toContain('build task-1: the target held no recorded build in ');
-      expect(fixtures[0]?.stderr).toContain(
-        'CACHE MISS: mbx compiled 1 units building the test binaries; the crates cargo built: ferris-a',
-      );
-      for (const fixture of fixtures.slice(1)) {
-        expect(fixture.stderr).toContain('build task-1: 1 test binaries present in ');
-      }
-      const lines = (await readFile(log, 'utf8')).trim().split('\n');
-      expect(lines[0]).toBe('build');
-      expect(lines.slice(1)).toHaveLength(3);
-      for (const line of lines.slice(1)) expect(line).toMatch(/^run \/.*\/packages\/ferris\/target$/);
-      // Nothing was unpacked: the build's directory holds only its metadata, the declared Nx outputs.
-      expect((await readdir(join(root, 'packages/ferris/.cache/nextest'))).sort()).toEqual([
-        'binaries-metadata.json',
-        'build.key',
-        'cargo-metadata.json',
-      ]);
-      expect((await readdir(join(root, 'packages/ferris/target'))).sort()).toEqual(['debug', 'nextest-build.key']);
+      expect(targets['cargo-test']?.dependsOn).toEqual(['cargo-test-ferris-core', 'cargo-test-ferris-wasm']);
     } finally {
       await workspace.cleanup();
     }
@@ -3370,7 +3516,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         cwd: 'packages/git-do',
       });
       expect(targets['tsc-js']?.dependsOn).toEqual(['^*-js', 'cargo-wasm']);
-      expect(targets.typecheck?.dependsOn).toEqual(['^*-js', 'cargo-wasm']);
+      expect(targets.typecheck?.dependsOn).toEqual(['tsc-js']);
       expect(targets.build?.dependsOn).toEqual(['^build', 'cargo-wasm', 'tsc-js']);
       // A nested crate manifest is enough for output inference, but not for
       // workspace-wide cargo-test/lint policy.
@@ -3508,6 +3654,19 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         ...CARGO_PRODUCER_METADATA,
         smooTaskKind: 'build',
       });
+      //#region smoo/nx-plugin!n/debug-addon-staging
+      expect(unservedHostTargets['napi-debug']).toMatchObject({
+        executor: 'nx:run-commands',
+        cache: true,
+        dependsOn: ['^build'],
+        outputs: ['{projectRoot}/.cache/native-debug/'],
+        options: {
+          cwd: 'packages/cowshed',
+          command:
+            'napi build --platform --no-js --dts cowshed.napi.d.ts --manifest-path crates/cowshed-napi/Cargo.toml --package cowshed-napi --package-json-path package.json --output-dir .cache/native-debug',
+        },
+      });
+      //#endregion smoo/nx-plugin!n/debug-addon-staging
       expectNoOverlappingOutputs(workspace.context.workspaceRoot, 'packages/cowshed', unservedHostTargets);
       // A platform no scriptc platform covers has no build-inputs executable for the napi commands to run.
       const unservedFailure = await inferProjectTargets(
@@ -3617,6 +3776,35 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         // `build`: the declared CLI build, and the addon platform target this machine runs.
         expect(inferred['cli-native']?.dependsOn).toEqual([`cli${hostSuffix}`]);
         expect(inferred['napi-native']?.dependsOn).toEqual([`napi${hostSuffix}`]);
+        //#region smoo/nx-plugin!n/debug-addon-staging
+        const producer = `napi${hostSuffix}`;
+        const fileName = hostSuffix === '-x64-linux' ? 'cowshed.linux-x64-gnu.node' : 'cowshed.darwin-arm64.node';
+        const developmentDir = hostSuffix === '-x64-linux' ? 'linux-x64-gnu' : 'darwin-arm64';
+        const source = `packages/cowshed/.cache/native-dev/${developmentDir}/${fileName}`;
+        expect(inferred['napi-debug']).toMatchObject({
+          cache: true,
+          inputs: [{ externalDependencies: [] }, { dependentTasksOutputFiles: source, transitive: false }],
+          outputs: [`{projectRoot}/.cache/native-debug/${fileName}`],
+        });
+        const graph: ProjectGraph = {
+          nodes: { cowshed: { name: 'cowshed', type: 'lib', data: { root: 'packages/cowshed', targets: inferred } } },
+          dependencies: {},
+        };
+        const debug = 'cowshed:napi-debug';
+        const development = `cowshed:${producer}`;
+        const shipping = `${development}:${RELEASE_CONFIGURATION}`;
+        const local = createTaskGraph(graph, {}, ['cowshed'], ['napi-native', 'napi-debug'], undefined, {});
+        expect(findCycles(local)).toBeNull();
+        expect(local.dependencies[debug]?.map((edge) => edge.id)).toEqual([development]);
+        expect(local.dependencies['cowshed:napi-native']?.map((edge) => edge.id)).toEqual([development]);
+        expect(local.tasks[shipping]).toBeUndefined();
+        const mixed = createTaskGraph(graph, {}, ['cowshed'], ['napi-native', 'napi-debug'], RELEASE_CONFIGURATION, {});
+        expect(findCycles(mixed)).toBeNull();
+        expect(mixed.dependencies[debug]?.map((edge) => edge.id)).toEqual([development]);
+        expect(mixed.dependencies[`cowshed:napi-native:${RELEASE_CONFIGURATION}`]?.map((edge) => edge.id)).toEqual([
+          shipping,
+        ]);
+        //#endregion smoo/nx-plugin!n/debug-addon-staging
         expect(inferred.build?.dependsOn).toEqual([
           '^build',
           'cli-native',
@@ -3644,28 +3832,11 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(linuxArm64Targets['cli-native']).toBeUndefined();
       expect(linuxArm64Targets['napi-native']?.dependsOn).toEqual(['napi-arm64-linux']);
       expect(linuxArm64Targets.build?.dependsOn).toEqual(['^build', 'napi-native', 'tsc-js', 'napi-arm64-linux']);
-      // The test suite runs against the dev-profile addon, never a release
-      // platform build: napi-debug shares target/debug with cargo-test, keeps
-      // the release binaries off the test critical path, and lives outside
-      // dist/ so the wholesale-packaged dist/ tree can never ship it.
-      expect(targets['napi-debug']).toMatchObject({
-        executor: 'nx:run-commands',
-        cache: true,
-        dependsOn: ['^build'],
-        outputs: ['{projectRoot}/.cache/native-debug/'],
-        options: {
-          cwd: 'packages/cowshed',
-          command:
-            'napi build --platform --no-js --dts cowshed.napi.d.ts --manifest-path crates/cowshed-napi/Cargo.toml --package cowshed-napi --package-json-path package.json --output-dir .cache/native-debug',
-        },
-      });
       expect(targets['cargo-test']?.dependsOn).toEqual(['cargo-test-cowshed-napi']);
-      // The per-crate runner is a frozen cargo command, so cargo-fetch is its own precondition beside the workspace test
-      // build. It waits for no napi-debug: its tests load no debug addon.
-      expect(targets['cargo-test-cowshed-napi']?.dependsOn).toEqual(['cargo-fetch', 'cargo-test-build']);
-      expect(targets['cargo-test-cowshed-napi']?.options?.command).toMatch(
-        /^cargo --frozen nextest run --binaries-metadata \.cache\/nextest\/binaries-metadata\.json --cargo-metadata \.cache\/nextest\/cargo-metadata\.json --target-dir-remap "\$\(\.\.\/\.\.\/node_modules\/@smoothbricks\/nx-plugin\/\.\.\/nextest-extract\/dist\/bin\/[a-z0-9-]+\/smoo-nx-nextest-binaries target-dir\)" --workspace-remap \. -E 'package\(cowshed-napi\)' --no-fail-fast --no-tests=pass --user-config-file none --tool-config-file "smoo:\$PWD\/.*nextest\.toml"$/,
-      );
+      expect(targets['cargo-test-cowshed-napi']?.dependsOn).toEqual(['cargo-fetch']);
+      expect(targets['cargo-test-cowshed-napi']?.options?.nativeTest).toMatchObject({
+        cargoArgs: ['-p', 'cowshed-napi'],
+      });
       expect(targets['napi-test']).toMatchObject({
         executor: '@smoothbricks/nx-plugin:bounded-exec',
         cache: true,
@@ -3775,9 +3946,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
 
       // An unsharded crate keeps the bare name and takes no --partition, so
       // declaring nothing is exactly the old single-target behaviour.
-      expect(targets['cargo-test-small']?.options?.command).toMatch(
-        /--workspace-remap \. -E 'package\(small\)' --no-fail-fast --no-tests=pass --user-config-file none/,
-      );
+      expect(nativeSelection(targets['cargo-test-small'])).toBe("-E 'package(small)' --no-fail-fast --no-tests=pass");
       // The shards partition the crate MINUS the classes nextest.toml singles
       // out, i of N. Those are lifted out because a test carrying a raised
       // slow-timeout costs what the suite does not — the compile-fail test
@@ -3787,27 +3956,18 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         throw new Error('nextest.toml declares no overrides; this test asserts the pin that protects them');
       }
       for (const index of [1, 2, 3]) {
-        expect(targets[`cargo-test-big-shard${index}`]?.options?.command).toContain(
+        expect(nativeSelection(targets[`cargo-test-big-shard${index}`])).toContain(
           `-E 'package(big) and not (${exceptional})' --partition hash:${index}/3 --no-fail-fast --no-tests=pass`,
         );
-        // Its units are the tests of its own partition: the run's selection and partition, listed, not run.
-        expect(targets[`cargo-test-big-shard${index}`]?.options?.unitsCommand).toContain(
-          'nextest list --binaries-metadata .cache/nextest/binaries-metadata.json',
-        );
-        expect(targets[`cargo-test-big-shard${index}`]?.options?.unitsCommand).toContain(
-          `-E 'package(big) and not (${exceptional})' --partition hash:${index}/3 -T oneline --user-config-file none`,
-        );
-        expect(targets[`cargo-test-big-shard${index}`]?.options?.idleTimeoutMs).toBe(BOUNDED_TEST_IDLE_TIMEOUT_MS);
         expect(targets[`cargo-test-big-shard${index}`]?.options).not.toHaveProperty('timeoutMs');
       }
       // Exceptional partitions are the exact complement, hashed by the same
       // declared count; each keeps the full bounded window.
       for (const index of [1, 2, 3]) {
         const name = `cargo-test-big-exceptions-shard${index}`;
-        expect(targets[name]?.options?.command).toContain(
+        expect(nativeSelection(targets[name])).toContain(
           `-E 'package(big) and (${exceptional})' --partition hash:${index}/3 --no-fail-fast --no-tests=pass`,
         );
-        expect(targets[name]?.options?.idleTimeoutMs).toBe(BOUNDED_TEST_IDLE_TIMEOUT_MS);
         expect(packageNameFromCargoTestTarget(name)).toBe('big');
       }
       expect(targets['cargo-test-big-exceptions']).toBeUndefined();
@@ -3841,7 +4001,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         'cargo-test-big-exceptions-shard3',
         'cargo-test-small',
       ]) {
-        expect(targets[name]?.dependsOn).toEqual(['cargo-fetch', 'cargo-test-build']);
+        expect(targets[name]?.dependsOn).toEqual(['cargo-fetch']);
       }
       // Pieces of one crate share its inputs: they are one suite, split only to
       // fit the bound, so any change to the crate invalidates all of them.
@@ -3855,7 +4015,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // the third shard lightest), and the last also takes the exceptional tests it does not name.
       const named = 'test(=slow::a) or test(=slow::b) or test(=slow::c) or test(=slow::d)';
       for (const index of [1, 2, 3]) {
-        expect(targets[`cargo-test-timed-shard${index}`]?.options?.command).toContain(
+        expect(nativeSelection(targets[`cargo-test-timed-shard${index}`])).toContain(
           `-E 'package(timed) and not ((${exceptional}) or (${named}))' --partition hash:${index}/3 --no-fail-fast`,
         );
       }
@@ -3864,7 +4024,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         [2, 'test(=slow::b)'],
         [3, `test(=slow::c) or test(=slow::d)) or ((${exceptional}) and not (${named})`],
       ] as const) {
-        expect(targets[`cargo-test-timed-exceptions-shard${index}`]?.options?.command).toContain(
+        expect(nativeSelection(targets[`cargo-test-timed-exceptions-shard${index}`])).toContain(
           `-E 'package(timed) and ((${own}))' --no-fail-fast --no-tests=pass`,
         );
       }
@@ -3924,33 +4084,32 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // ceiling like every test target, one CPU token, no partition and no thread flag. A filter that selects
       // nothing fails the run.
       expect(group?.executor).toBe('@smoothbricks/nx-plugin:bounded-exec');
-      expect(group?.dependsOn).toEqual(['cargo-fetch', 'cargo-test-build']);
-      expect(String(group?.options?.command)).toContain('nextest run ');
-      expect(String(group?.options?.command)).toContain(
-        `-E '${serial}' --no-fail-fast --no-tests=fail --user-config-file none`,
-      );
+      expect(group?.dependsOn).toEqual(['cargo-fetch']);
+      expect(group?.options?.nativeTest).toMatchObject({
+        cargoArgs: ['--workspace'],
+        selectionArgs: ['-E', serial],
+        runArgs: ['--no-fail-fast'],
+      });
       expect(group?.options).not.toHaveProperty('timeoutMs');
-      expect(group?.options?.idleTimeoutMs).toBe(BOUNDED_TEST_IDLE_TIMEOUT_MS);
-      expect(group?.options?.killAfterMs).toBe(BOUNDED_TEST_KILL_AFTER_MS);
       expect(group?.options?.parallelism).toBe(1);
       expect(group?.inputs).toContain('{workspaceRoot}/packages/rusty/.config/nextest.toml');
       expect(JSON.stringify(group?.inputs)).toContain('nextest-code-bound.ts');
       expect(JSON.stringify(macos['cargo-test-small']?.inputs)).not.toContain('nextest-code-bound.ts');
-      expect(String(group?.options?.command)).not.toMatch(/--partition|test-threads|max-fail/);
+      expect(nativeSelection(group)).not.toMatch(/--partition|test-threads|max-fail/);
 
       // Every crate piece excludes the group's tests, so each test is selected by exactly one target.
       const exceptional = exceptionalTestFilter(fileURLToPath(new URL('../nextest.toml', import.meta.url)));
       if (exceptional === null) {
         throw new Error('nextest.toml declares no overrides; this test asserts the pin that protects them');
       }
-      expect(macos['cargo-test-small']?.options?.command).toContain(
+      expect(nativeSelection(macos['cargo-test-small'])).toContain(
         `-E 'package(small) and not ((test(/real_apfs_/)))' --no-fail-fast --no-tests=pass`,
       );
       for (const index of [1, 2, 3]) {
-        expect(macos[`cargo-test-big-shard${index}`]?.options?.command).toContain(
+        expect(nativeSelection(macos[`cargo-test-big-shard${index}`])).toContain(
           `-E 'package(big) and not (${exceptional}) and not ((test(/real_apfs_/)))' --partition hash:${index}/3 --no-fail-fast --no-tests=pass`,
         );
-        expect(macos[`cargo-test-big-exceptions-shard${index}`]?.options?.command).toContain(
+        expect(nativeSelection(macos[`cargo-test-big-exceptions-shard${index}`])).toContain(
           `-E 'package(big) and (${exceptional}) and not ((test(/real_apfs_/)))' --partition hash:${index}/3 --no-fail-fast --no-tests=pass`,
         );
       }
@@ -3965,7 +4124,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         createNodesV2ForPlatform('linux', 'x64'),
       );
       expect(linux['cargo-test-group-real-apfs']).toBeUndefined();
-      expect(linux['cargo-test-small']?.options?.command).toContain(
+      expect(nativeSelection(linux['cargo-test-small'])).toContain(
         `-E 'package(small)' --no-fail-fast --no-tests=pass`,
       );
       expect(linux['cargo-test']?.dependsOn).not.toContain('cargo-test-group-real-apfs');
@@ -4200,7 +4359,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
 
       // Inference orders nothing between the groups: that edge is the repository's explicit config.
       for (const name of ['cargo-test-group-real-apfs', 'cargo-test-group-real-apfs-host']) {
-        expect(root[name]?.dependsOn).toEqual(['cargo-fetch', 'cargo-test-build']);
+        expect(root[name]?.dependsOn).toEqual(['cargo-fetch']);
       }
 
       // Every crate piece, scoped to a package the groups hold or not, excludes both groups' tests.
@@ -4214,7 +4373,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         [lmao['cargo-test-lmao-core'], 'lmao-core'],
       ];
       for (const [piece, crate] of pieces) {
-        expect(piece?.options?.command, crate).toContain(
+        expect(nativeSelection(piece), crate).toContain(
           `-E 'package(${crate}) and ${exclusion}' --no-fail-fast --no-tests=pass`,
         );
       }
@@ -4251,7 +4410,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         const target = result.projects?.['.']?.targets?.['cargo-test-group-real-apfs-host'];
         if (target) host = mergeTargetConfigurations(target, host);
       }
-      expect(host.dependsOn).toEqual(['cargo-fetch', 'cargo-test-build', 'cargo-test-group-real-apfs']);
+      expect(host.dependsOn).toEqual(['cargo-fetch', 'cargo-test-group-real-apfs']);
 
       const nodes: Record<string, ProjectGraphProjectNode> = {
         [rootProject]: {
@@ -4402,7 +4561,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // — executor, options, inputs, cache — must survive the declaration
       // instead of being replaced wholesale by it.
       'cargo-test': { dependsOn: ['cargo-test-ferris-core', 'cargo-wasm'] },
-      'cargo-test-build': { dependsOn: ['cargo-wasm'] },
+      'cargo-test-ferris-core': { dependsOn: ['cargo-wasm'] },
       'cargo-lint': { inputs: ['{projectRoot}/clippy.toml'] },
       mutation: { options: { command: 'cargo mutants --in-diff' } },
       bench: { cache: true },
@@ -4421,7 +4580,6 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // partial declaration must keep that inferred base, not erase the chain.
       expect(targets['cargo-test']?.executor).toBe('nx:noop');
       expect(targets['cargo-test-ferris-core']?.executor).toBe('@smoothbricks/nx-plugin:bounded-exec');
-      expect(targets['cargo-test-build']?.executor).toBe('nx:run-commands');
       expect(targets['cargo-lint']?.options).toMatchObject({
         commands: ['cargo fmt --all --check', CARGO_LINT_CLIPPY_COMMAND],
       });
@@ -4431,16 +4589,11 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(cargoTest?.cache).toBe(true);
       expect(cargoTest?.dependsOn).toEqual(['cargo-test-ferris-core', 'cargo-wasm']);
       expect(cargoTest?.options).toBeUndefined();
-      expect(targets['cargo-test-ferris-core']?.options?.command).toContain("-E 'package(ferris-core)'");
-      expect(targets['cargo-test-ferris-core']?.options?.idleTimeoutMs).toBe(BOUNDED_TEST_IDLE_TIMEOUT_MS);
-
-      const cargoTestBuild = resolveDeclaredOverInferred(targets, declared, 'cargo-test-build');
-      expect(cargoTestBuild?.executor).toBe('nx:run-commands');
-      // A replacing array drops every inferred edge, cargo-fetch included: the
-      // package now owns ordering the locked fetch ahead of its frozen test build.
-      expect(cargoTestBuild?.dependsOn).toEqual(['cargo-wasm']);
-      expect(targets['cargo-test-build']?.dependsOn).toEqual(['cargo-fetch']);
-      expect(String(cargoTestBuild?.options?.command)).toContain('cargo --frozen nextest list --workspace ');
+      expect(nativeSelection(targets['cargo-test-ferris-core'])).toContain("-E 'package(ferris-core)'");
+      const piece = resolveDeclaredOverInferred(targets, declared, 'cargo-test-ferris-core');
+      expect(piece?.executor).toBe('@smoothbricks/nx-plugin:bounded-exec');
+      expect(piece?.dependsOn).toEqual(['cargo-wasm']);
+      expect(piece?.options?.nativeTest).toMatchObject({ cargoArgs: ['-p', 'ferris-core'] });
 
       // A declared array replaces the inferred one; the command it guards stays.
       const cargoLint = resolveDeclaredOverInferred(targets, declared, 'cargo-lint');
@@ -4686,18 +4839,8 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // A distinct archive file, declared as this target's output: the host
       // test build's metadata must survive a cross build and each must be cached as itself.
       expect(archive?.outputs).toEqual(['{projectRoot}/.cache/nextest/archive-aarch64-apple-darwin.tar.zst']);
-      expect(targets['cargo-test-build']?.outputs).toEqual([
-        '{projectRoot}/.cache/nextest/binaries-metadata.json',
-        '{projectRoot}/.cache/nextest/cargo-metadata.json',
-        '{projectRoot}/.cache/nextest/build.key',
-      ]);
+      expect(targets['cargo-test-ferris-core']?.outputs).toEqual([]);
       expect(archive?.cache).toBe(true);
-      // Everything the host test build hashes, plus the declared driver: the
-      // script that decides how the foreign link happens is an input of the
-      // bytes it produces.
-      for (const input of targets['cargo-test-build']?.inputs ?? []) {
-        expect(archive?.inputs).toContainEqual(input);
-      }
       // The lock-scope node the host test build names: the archive builds against the same locked crates.
       expect(archive?.inputs).toContainEqual({ externalDependencies: ['cargo-lock:packages/ferris'] });
       expect(archive?.inputs).toContain('{projectRoot}/scripts/cargo-for-nextest.sh');
@@ -4759,6 +4902,184 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         throw new Error(`expected AggregateCreateNodesError, got ${String(failure)}`);
       }
       expect(failure.errors[0]?.[1]?.message).toMatch(/cross-targets entries must be target triples like/);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it('checks every TypeScript source file under exactly one inferred target when both lib and test configs exist', async () => {
+    const workspace = await createWorkspace();
+    try {
+      await workspace.write('packages/example/package.json', '{"name":"example"}\n');
+      await workspace.write(
+        'packages/example/tsconfig.lib.json',
+        JSON.stringify({
+          compilerOptions: { rootDir: 'src', outDir: 'dist', types: [] },
+          include: ['src/**/*.ts'],
+          exclude: ['src/**/*.test.ts', 'src/**/__tests__/**', 'src/test-suite-tracer.ts'],
+        }),
+      );
+      await workspace.write(
+        'packages/example/tsconfig.test.json',
+        JSON.stringify({
+          compilerOptions: { noEmit: true, types: [] },
+          include: ['src/**/*.test.ts', 'src/test-suite-tracer.ts'],
+          references: [{ path: './tsconfig.lib.json' }],
+        }),
+      );
+      const sourceFiles = ['src/index.ts', 'src/helper.ts', 'src/index.test.ts', 'src/test-suite-tracer.ts'];
+      for (const file of sourceFiles) {
+        await workspace.write(`packages/example/${file}`, 'export const ok = 1;\n');
+      }
+
+      const project = await inferProject(workspace, 'packages/example/package.json');
+      const targets = project?.targets ?? {};
+
+      // `typecheck` delegates to `tsc-js`: it reads nothing (an empty input list) and runs no command of its own.
+      expect(targets.typecheck).toEqual({ executor: 'nx:noop', inputs: [], dependsOn: ['tsc-js'] });
+      expect(targets.typecheck?.options).toBeUndefined();
+      expect(project?.namedInputs).not.toHaveProperty('typecheckCompiler');
+
+      // Map every non-noop checking target to the file set its tsconfig resolves.
+      const projectDir = join(workspace.context.workspaceRoot, 'packages/example');
+      const resolveConfigFiles = (configName: string): string[] => {
+        const configPath = join(projectDir, configName);
+        const readResult = readConfigFile(configPath, typescriptSys.readFile);
+        const parsed = parseJsonConfigFileContent(readResult.config, typescriptSys, projectDir);
+        return parsed.fileNames.map((file) => relative(projectDir, file)).sort();
+      };
+
+      const checkedByTarget = new Map<string, string[]>();
+      for (const [name, target] of Object.entries(targets)) {
+        if (target.executor === 'nx:noop') continue;
+        if (name === 'tsc-js') {
+          const tsConfig = typeof target.options?.tsConfig === 'string' ? target.options.tsConfig : '';
+          checkedByTarget.set(name, resolveConfigFiles(tsConfig));
+        } else if (name === 'typecheck' || name === 'typecheck-tests') {
+          const command = typeof target.options?.command === 'string' ? target.options.command : '';
+          const match = /-p\s+(\S+)/.exec(command);
+          if (match?.[1]) checkedByTarget.set(name, resolveConfigFiles(match[1]));
+        }
+      }
+
+      expect([...checkedByTarget.keys()].sort()).toEqual(['tsc-js', 'typecheck-tests']);
+      const seen = new Map<string, string[]>();
+      for (const [targetName, files] of checkedByTarget) {
+        for (const file of files) {
+          const owners = seen.get(file) ?? [];
+          owners.push(targetName);
+          seen.set(file, owners);
+        }
+      }
+      // Disjoint: every file belongs to at most one checking target.
+      for (const [file, owners] of seen) {
+        expect(owners, file).toHaveLength(1);
+      }
+      // Complete: every `.ts` file in the project is checked by one target.
+      expect([...seen.keys()].sort()).toEqual([...sourceFiles].sort());
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it('keeps real typecheck for an emit-less project and for a project that declares its own tsc-js', async () => {
+    const workspace = await createWorkspace();
+    try {
+      // Emit-less project: test config only, no tsconfig.lib.json.
+      await workspace.write('packages/emitless/package.json', '{"name":"emitless"}\n');
+      await workspace.write(
+        'packages/emitless/tsconfig.test.json',
+        JSON.stringify({ compilerOptions: { noEmit: true, types: [] }, include: ['src/**/*.test.ts'] }),
+      );
+      await workspace.write('packages/emitless/src/index.test.ts', 'export const ok = 1;\n');
+
+      const emitless = await inferProject(workspace, 'packages/emitless/package.json');
+      expect(emitless?.targets?.['tsc-js']).toBeUndefined();
+      expect(emitless?.targets?.typecheck).toBeUndefined();
+      expect(emitless?.targets?.['typecheck-tests']?.executor).toBe('nx:run-commands');
+      expect(emitless?.targets?.['typecheck-tests']?.options?.command).toContain('-p tsconfig.test.json --noEmit');
+
+      // Project with tsconfig.lib.json that declares its own tsc-js keeps the real inferred typecheck.
+      await workspace.write(
+        'packages/custom-emit/package.json',
+        JSON.stringify({
+          name: 'custom-emit',
+          nx: { targets: { 'tsc-js': { executor: 'nx:run-commands', options: { command: 'true' } } } },
+        }),
+      );
+      await workspace.write(
+        'packages/custom-emit/tsconfig.lib.json',
+        JSON.stringify({ compilerOptions: { rootDir: 'src', outDir: 'dist', types: [] }, include: ['src/**/*.ts'] }),
+      );
+      await workspace.write('packages/custom-emit/src/index.ts', 'export const ok = 1;\n');
+
+      const custom = await inferProject(workspace, 'packages/custom-emit/package.json');
+      expect(custom?.targets?.typecheck?.executor).toBe('nx:run-commands');
+      expect(custom?.targets?.typecheck?.options?.command).toContain('-p tsconfig.lib.json --noEmit');
+      expect(custom?.targets?.typecheck?.inputs).toContainEqual({ env: 'SMOO_TYPECHECK_TSC' });
+      expect(custom?.namedInputs?.typecheckCompiler).toEqual([{ env: 'SMOO_TYPECHECK_TSC' }]);
+
+      // A tsc-js declaration that only adds dependsOn keeps the inferred emit (Nx merges it), so typecheck defers to it.
+      await workspace.write(
+        'packages/extends-emit/package.json',
+        JSON.stringify({ name: 'extends-emit', nx: { targets: { 'tsc-js': { dependsOn: ['...', 'prepare'] } } } }),
+      );
+      await workspace.write(
+        'packages/extends-emit/tsconfig.lib.json',
+        JSON.stringify({ compilerOptions: { rootDir: 'src', outDir: 'dist', types: [] }, include: ['src/**/*.ts'] }),
+      );
+      await workspace.write('packages/extends-emit/src/index.ts', 'export const ok = 1;\n');
+      const extending = await inferProject(workspace, 'packages/extends-emit/package.json');
+      expect(extending?.targets?.typecheck).toEqual({ executor: 'nx:noop', inputs: [], dependsOn: ['tsc-js'] });
+
+      // One that points the inferred emit at another tsconfig checks another program, so the real typecheck stays.
+      await workspace.write(
+        'packages/other-config/package.json',
+        JSON.stringify({
+          name: 'other-config',
+          nx: { targets: { 'tsc-js': { options: { tsConfig: 'tsconfig.build.json' } } } },
+        }),
+      );
+      await workspace.write(
+        'packages/other-config/tsconfig.lib.json',
+        JSON.stringify({ compilerOptions: { rootDir: 'src', outDir: 'dist', types: [] }, include: ['src/**/*.ts'] }),
+      );
+      await workspace.write('packages/other-config/src/index.ts', 'export const ok = 1;\n');
+      const otherConfig = await inferProject(workspace, 'packages/other-config/package.json');
+      expect(otherConfig?.targets?.typecheck?.options?.command).toContain('-p tsconfig.lib.json --noEmit');
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it('infers both checking targets for a project whose tsconfig.lib.json and tsconfig.test.json include the same file', async () => {
+    const workspace = await createWorkspace();
+    try {
+      await workspace.write('packages/overlap/package.json', '{"name":"overlap"}\n');
+      await workspace.write(
+        'packages/overlap/tsconfig.lib.json',
+        JSON.stringify({
+          compilerOptions: { rootDir: 'src', outDir: 'dist', types: [] },
+          include: ['src/**/*.ts'],
+          exclude: ['src/**/*.test.ts'],
+        }),
+      );
+      await workspace.write(
+        'packages/overlap/tsconfig.test.json',
+        JSON.stringify({
+          compilerOptions: { noEmit: true, types: [] },
+          include: ['src/**/*.test.ts', 'src/test-suite-tracer.ts'],
+        }),
+      );
+      await workspace.write('packages/overlap/src/index.ts', 'export const ok = 1;\n');
+      await workspace.write('packages/overlap/src/index.test.ts', 'export const ok = 1;\n');
+      await workspace.write('packages/overlap/src/test-suite-tracer.ts', 'export const tracer = 1;\n');
+
+      // The overlap is smoo monorepo check's finding (validateDisjointTsconfigs), never a graph-time refusal: a
+      // consuming workspace whose configs still overlap keeps a project graph to fix them in.
+      const targets = await inferProjectTargets(workspace, 'packages/overlap/package.json');
+      expect(targets['tsc-js']).toBeDefined();
+      expect(targets['typecheck-tests']).toBeDefined();
     } finally {
       await workspace.cleanup();
     }
@@ -4855,7 +5176,7 @@ function cachedCargoTargets(targets: Record<string, TargetConfiguration>): [stri
       typeof command === 'string' ? command : '',
       ...(Array.isArray(commands) ? commands.filter((entry) => typeof entry === 'string') : []),
     ].join('\n');
-    return target.cache === true && /\bcargo/.test(text);
+    return target.cache === true && (target.options?.nativeTest !== undefined || /\bcargo/.test(text));
   });
 }
 
@@ -4863,9 +5184,10 @@ async function inferProject(
   workspace: WorkspaceFixture,
   packageJsonPath: string,
   createNodes: CreateNodesV2 = createNodesV2,
+  cargoFixture?: CargoFixtureOptions,
 ) {
   const [, infer] = createNodes;
-  await prepareCargoFixture(workspace.context.workspaceRoot);
+  await prepareCargoFixture(workspace.context.workspaceRoot, cargoFixture);
   // Each inference indexes the tree as it is now, as a fresh Nx process would: the
   // in-process workspace context otherwise keeps the files of the first inference.
   resetWorkspaceContext();
@@ -4897,8 +5219,9 @@ async function inferProjectTargets(
   workspace: WorkspaceFixture,
   packageJsonPath: string,
   createNodes?: CreateNodesV2,
+  cargoFixture?: CargoFixtureOptions,
 ): Promise<Record<string, TargetConfiguration>> {
-  return (await inferProject(workspace, packageJsonPath, createNodes))?.targets ?? {};
+  return (await inferProject(workspace, packageJsonPath, createNodes, cargoFixture))?.targets ?? {};
 }
 
 /**
@@ -4925,34 +5248,16 @@ function resolveDeclaredOverInferred(
  * `--binaries-metadata` must be present: the runner executes binaries one
  * workspace test build (`cargo nextest list --workspace`) already built, so a per-crate
  * run cannot compile anything. Narrowing comes from the nextest filterset,
- * which selects what RUNS. `--package` narrows too, but it re-resolves that
- * crate's features, which is a build — 57.9s of a 120s bounded budget on a
- * hosted 3-core macOS runner when the runners still built — so its presence is
- * a regression even though it selects the same tests. nextest rejects it
- * outright beside a reused build, and this assertion says so before cargo does.
- */
-function cargoPackageSelection(command: string): {
-  prebuiltRun: boolean;
-  packageFlags: string[];
-  filtered: string[];
-} {
-  const tokens = command.split(/\s+/);
-  const packageFlags: string[] = [];
-  for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i] === '--package' || tokens[i] === '-p') {
-      const name = tokens[i + 1];
-      if (name !== undefined && name.length > 0) {
-        packageFlags.push(name);
-      }
-    }
-  }
-  return {
-    prebuiltRun: tokens.includes('--binaries-metadata'),
-    packageFlags,
-    filtered: [...command.matchAll(/\bpackage\(([^)]+)\)/g)].flatMap((match) =>
-      match[1] === undefined ? [] : [match[1]],
-    ),
-  };
+/** Render the selected argv for readable assertions about the exact filters. */
+function nativeSelection(target: TargetConfiguration | undefined): string {
+  const recipe: unknown = target?.options?.nativeTest;
+  if (typeof recipe !== 'object' || recipe === null) return '';
+  const selection = 'selectionArgs' in recipe && Array.isArray(recipe.selectionArgs) ? recipe.selectionArgs : [];
+  const run = 'runArgs' in recipe && Array.isArray(recipe.runArgs) ? recipe.runArgs : [];
+  return [...selection, ...run]
+    .filter((arg): arg is string => typeof arg === 'string')
+    .map(shellWord)
+    .join(' ');
 }
 
 /**

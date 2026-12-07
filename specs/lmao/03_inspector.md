@@ -100,7 +100,9 @@ Top-level composed component. Accepts a `TraceSource`: a `StreamSource` (`kind: 
 ```typescript
 <TraceViewer
   source={createStreamSource({ url, transport: 'websocket', topic: `traces:${groupId}` })}
-  onOpenEvent={(id) => { /* host app navigation */ }}
+  onOpenEvent={(id) => {
+    /* host app navigation */
+  }}
 />
 ```
 

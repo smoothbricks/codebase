@@ -27,16 +27,12 @@ use crate::api::dto::{
 use crate::api::journal_tail::tail_journals;
 use crate::api::process::JobLeafAttribution;
 use crate::api::process::{JobProcessRetirement, JobProcessTree};
-#[cfg(target_os = "macos")]
 use crate::api::process::{
     JobSubtreeAdmission, JobSubtreeHandle, JobSubtreeRefusal, JobSubtreeRetirement,
 };
-#[cfg(target_os = "macos")]
-use crate::api::resources::UsageReconciliation;
 use crate::api::resources::{
     HostLoadSample, JobAccounting, JobResourceSample, ResidentBytes, SampleInterval,
 };
-#[cfg(target_os = "macos")]
 use crate::error::PriorityFailure;
 use crate::error::{
     AdmissionField, AdmissionRefusal, CowshedError, CpuAdmissionRefusal, Result, StdinRefusal,
@@ -53,7 +49,7 @@ use crate::sandbox::{
 };
 use crate::storage::apfs::Labelled;
 use crate::storage::audit::AuditSinkError;
-use crate::workspace_environment::{PORT_BASE_ENV, PORT_BLOCK_SIZE_ENV, WORKSPACE_TOKEN_ENV};
+use crate::workspace_environment::WORKSPACE_TOKEN_ENV;
 use cowshed_gateway_types::WorkspaceToken;
 use cowshed_os::fork_lock::Spawn as _;
 use cowshed_os::fsio::AnchoredDirectory;
@@ -68,7 +64,6 @@ use crate::runtime::job_resources::{
 use crate::runtime::job_spans::{JobSpanEdge, JobSpanPublisher, TraceHealth};
 pub use crate::runtime::nx_daemon::NxDaemonIdle;
 use crate::runtime::nx_daemon::{NxDaemonKeeper, Probe, Verdict};
-#[cfg(target_os = "macos")]
 use crate::runtime::process_monitor::ProcessMonitor;
 use crate::runtime::process_stream::JobProcessStream;
 use crate::runtime::retirement_refusal::{AtEnd, Refusal, RetirementRun, at_end};
@@ -82,12 +77,25 @@ use crate::storage::job_artifact::{
 
 #[cfg(test)]
 mod actor_census;
+mod gate_priority;
 mod group_ledger;
+#[cfg(target_os = "linux")]
+mod linux;
 mod liveness;
+#[cfg(target_os = "macos")]
+mod macos;
 mod off_actor;
 use group_ledger::GroupLedgerWriter;
-use liveness::{Liveness, LivenessSlot, LivenessWriter};
+#[cfg(target_os = "linux")]
+use linux as platform;
+pub use liveness::{JobGatePriority, Liveness};
+use liveness::{LivenessSlot, LivenessWriter};
+#[cfg(target_os = "macos")]
+use macos as platform;
+pub(super) use off_actor::Spawned;
 use off_actor::{InMemory, OffActor};
+pub(super) use platform::CommandPlacement;
+pub use platform::JobMembership;
 #[cfg(test)]
 const DEFAULT_ACTOR_CAPACITY: usize = 64;
 #[cfg(test)]
@@ -154,6 +162,19 @@ impl std::fmt::Debug for BuildVolumeReleased {
     }
 }
 
+/// The host directories appended to a shell-less job's bootstrap `PATH`
+/// ([`crate::host_path::job_directories`]). Production uses [`Self::Host`]; a test fixture that
+/// must not observe whatever tools happen to be installed in the runner's system profiles pins
+/// the list explicitly.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum HostJobPath {
+    /// Read the platform's host system directories (`host_path::job_directories`).
+    #[default]
+    Host,
+    /// Use these directories in place of the host's system directories.
+    Pinned(Vec<PathBuf>),
+}
+
 /// Production construction inputs for exactly one mounted workspace incarnation.
 #[derive(Clone, Debug)]
 pub struct WorkspaceSupervisorConfig {
@@ -213,9 +234,18 @@ pub struct WorkspaceSupervisorConfig {
     pub build_volume_released: Option<BuildVolumeReleased>,
     /// Where the host's memory-pressure reports come from: the kernel's notification, or a test's.
     pub memory_pressure: crate::host_pressure::Source,
+    /// Where the host's cumulative CPU ticks come from for macOS `PRIO_DARWIN_BG` decisions:
+    /// Mach `HOST_CPU_LOAD_INFO` from the kernel, or a test's driven source.
+    #[cfg(target_os = "macos")]
+    pub host_cpu: crate::host_cpu::Source,
     /// How long the shed may go unused before the keeper stops its Nx daemon: main's
     /// `.cowshed.toml` `[nx] daemon_idle` (04_sandbox.md, "The Nx daemon stays on").
     pub nx_daemon_idle: NxDaemonIdle,
+    /// Host-side scratch provider declared in main's `.cowshed.toml` `[scratch]`
+    /// (04_sandbox.md, 06_cli.md). `None` keeps the store `TMPDIR`.
+    pub scratch: Option<super::scratch::ScratchProviderConfig>,
+    /// The host directories appended to a shell-less job's bootstrap `PATH`.
+    pub host_job_path: HostJobPath,
 }
 
 /// How the supervisor samples its jobs' resources (07_api.md, "Job monitoring"): policy values,
@@ -369,7 +399,9 @@ impl Default for WorkspaceSupervisorConfig {
                 workspace_mount: workspace_root,
                 exec_temp_dir: PathBuf::from("/tmp/cowshed-exec"),
                 store_root: PathBuf::from("/tmp/cowshed-store"),
-                port_block: crate::metadata::PortBlock::new(49_136, 16).expect("static port block"),
+                port_block: Some(
+                    crate::metadata::PortBlock::new(49_136, 16).expect("static port block"),
+                ),
                 retained_port_blocks: Vec::new(),
                 mode: crate::sandbox::RunSandboxMode::ReadWrite,
                 grants: crate::sandbox::SandboxGrants::default(),
@@ -407,8 +439,12 @@ impl Default for WorkspaceSupervisorConfig {
             workspace_volume: None,
             job_sampling: JobSamplingPolicy::default(),
             build_volume_released: None,
-            memory_pressure: crate::host_pressure::Source::Kernel,
+            memory_pressure: crate::calm_pressure::calm(),
+            #[cfg(target_os = "macos")]
+            host_cpu: crate::host_cpu::Source::Kernel,
             nx_daemon_idle: NxDaemonIdle::DEFAULT,
+            scratch: None,
+            host_job_path: HostJobPath::Host,
         }
     }
 }
@@ -494,6 +530,10 @@ struct RenderedPolicy {
 #[derive(Clone, Debug)]
 pub struct ChildProfile {
     profile: SeatbeltProfile,
+    /// Second profile variant per revision carrying the `-D SCRATCH_DIR` / `-D SCRATCH_PARENT`
+    /// rules; only written to disk when a host or one-shot child actually acquires a scratch
+    /// directory.
+    scratch_profile: SeatbeltProfile,
     directory: PathBuf,
     /// The launch this profile makes, digested once when it is rendered: a warm command is
     /// keyed by it and launches nothing, so it writes no file (11_shell.md, "One spare and a
@@ -502,11 +542,16 @@ pub struct ChildProfile {
 }
 
 impl ChildProfile {
-    fn new(profile: SeatbeltProfile, sandbox: &SandboxConfig) -> Self {
+    fn new(
+        profile: SeatbeltProfile,
+        scratch_profile: SeatbeltProfile,
+        sandbox: &SandboxConfig,
+    ) -> Self {
         let directory = sandbox.profile_directory();
         Self {
             planned: ProfileLaunch::planned(&directory, &profile),
             profile,
+            scratch_profile,
             directory,
         }
     }
@@ -517,6 +562,7 @@ impl ChildProfile {
         let profile = SeatbeltProfile::unparameterized(text);
         Self {
             planned: ProfileLaunch::planned(directory, &profile),
+            scratch_profile: profile.clone(),
             profile,
             directory: directory.to_owned(),
         }
@@ -545,6 +591,21 @@ impl ChildProfile {
             )
         })
     }
+
+    /// How a launch with a provider-supplied scratch directory is told the scratch profile
+    /// variant, binding `-D SCRATCH_DIR` and `-D SCRATCH_PARENT` at launch.
+    pub(super) fn launch_with_scratch(&self, scratch_dir: &Path) -> Result<ProfileLaunch> {
+        ProfileLaunch::write_with_scratch(&self.directory, &self.scratch_profile, scratch_dir)
+            .map_err(|error| {
+                CowshedError::environment_missing(
+                    format!(
+                        "cannot write the sandbox profile into {}: {error}",
+                        self.directory.display()
+                    ),
+                    "check the store's run directory exists and is yours",
+                )
+            })
+    }
 }
 
 impl SandboxPolicy {
@@ -563,16 +624,21 @@ impl SandboxPolicy {
         let render = |sandbox: &SandboxConfig, role| {
             seatbelt_profile(sandbox, role).map_err(map_sandbox_error)
         };
+        let render_scratch = |sandbox: &SandboxConfig, role| {
+            crate::sandbox::seatbelt_profile_with_scratch(sandbox, role).map_err(map_sandbox_error)
+        };
         // The trusted-supervisor role runs nothing, but a sandbox that cannot compile in it is
         // not one this supervisor may hold.
         render(&ceiling, SandboxProfileRole::TrustedSupervisor)?;
         Ok(Self(std::sync::Arc::new(RenderedPolicy {
             ceiling_child: ChildProfile::new(
                 render(&ceiling, SandboxProfileRole::ExecutedChild)?,
+                render_scratch(&ceiling, SandboxProfileRole::ExecutedChild)?,
                 &ceiling,
             ),
             read_only_child: ChildProfile::new(
                 render(&read_only, SandboxProfileRole::ExecutedChild)?,
+                render_scratch(&read_only, SandboxProfileRole::ExecutedChild)?,
                 &read_only,
             ),
             ceiling,
@@ -632,17 +698,20 @@ pub struct ProcessSpawnRequest {
     /// Where the command runs: in the workspace's sandbox, or a trusted coordinator's gate at the
     /// host boundary.
     pub scope: ExecScope,
-    /// The job's jobserver and, on macOS, its class nice, which the command alone runs under.
+    /// The job's jobserver and the nice its class is placed at, which the command alone runs
+    /// under.
     pub cpu: CpuPlacement,
-    /// Native Linux admission owns this cgroup before any command can start. Injected sinks
-    /// without native processes have no kernel membership.
-    #[cfg(target_os = "linux")]
-    pub cgroup: Option<Arc<super::job_cgroup::JobCgroup>>,
+    /// The kernel membership the job's admission made, which a native spawn places its command
+    /// in before the command can start. `None` where the platform has none, and from an injected
+    /// sink that runs no native process.
+    pub membership: Option<JobMembership>,
+    /// The host directories appended to a shell-less job's bootstrap `PATH`.
+    pub host_job_path: HostJobPath,
 }
 
 /// What a spawn places a job's owned command under (05_gateway.md "Classes", "Parallelism inside
-/// a job"): the jobserver fifo its build tree reads and the count its test threads and Nx tasks are
-/// sized to, and on macOS the nice its class runs at. On Linux the job's cgroup carries its class.
+/// a job"): the jobserver fifo its build tree reads, the count its test threads and Nx tasks are
+/// sized to, and the nice its class is placed at.
 #[derive(Clone, Debug)]
 pub struct CpuPlacement {
     pub fifo: PathBuf,
@@ -652,10 +721,12 @@ pub struct CpuPlacement {
     /// A held job (05_gateway.md "Held jobs"): its tree runs under the hold its supervisor took,
     /// so its own mbx work takes no permits of its own.
     pub held: bool,
-    /// When the job was admitted, in milliseconds since 1970: interactive work names it to mbx,
-    /// whose pool decays the job's later asks as it ages ([`super::placement::DecayStep`]).
+    /// When the job was admitted, in milliseconds since 1970: interactive work names it beside its
+    /// host-unique id to mbx, whose pool records the job's first admitted ask under that key and
+    /// decays its later asks from it ([`super::placement::DecayStep`]).
     pub started_ms: u64,
-    #[cfg(target_os = "macos")]
+    /// The nice the job's class is placed at ([`super::placement::placed_nice`]): on the command
+    /// itself, or on the class cgroup its job's own cgroup sits in.
     pub nice: i32,
 }
 
@@ -665,12 +736,14 @@ impl CpuPlacement {
     /// are sized to the count where the caller named none (05_gateway.md "Cargo reads its holder's
     /// jobserver"). In a project with the mbx capability (`mbx`), the job's priority in mbx's one
     /// pool follows its class ([`super::job_admission::PoolPriority`]), interactive work names its
-    /// start, from which mbx decays its asks, and its count is each Cargo build's ceiling,
-    /// `CARGO_BUILD_JOBS`, not a reservation around it (05_gateway.md, "Classes", "Parallelism
-    /// inside a job"). Cargo keeps the job's fifo: it bounds that build tree's own fan-out, never
-    /// host capacity, which only mbx's pool admits.
-    pub(super) fn environment(
+    /// start and host-unique id so mbx decays its asks from its first admitted ask, and its count
+    /// is each Cargo build's ceiling, `CARGO_BUILD_JOBS`, not a reservation around it
+    /// (05_gateway.md, "Classes", "Parallelism inside a job"). Cargo keeps the job's fifo: it
+    /// bounds that build tree's own fan-out, never host capacity, which only mbx's pool admits.
+    pub fn environment(
         &self,
+        incarnation: &WorkspaceIncarnation,
+        job_id: JobId,
         caller: &BTreeMap<String, String>,
         mbx: bool,
     ) -> Vec<(OsString, OsString)> {
@@ -704,16 +777,19 @@ impl CpuPlacement {
                 priority.clone(),
             ));
             environment.push((OsString::from("MBX_SCHEDULER_PRIORITY"), priority));
-            // Only interactive work decays from its start; every other job names an empty one, which
-            // mbx reads as none, so a job never inherits the start of the interactive job that ran it.
-            environment.push((
-                OsString::from("MBX_SCHEDULER_JOB_STARTED_MS"),
-                if super::placement::decays(self.class) {
-                    OsString::from(self.started_ms.to_string())
-                } else {
-                    OsString::new()
-                },
-            ));
+            // Only interactive work decays from its first admitted ask; every other job names
+            // empty start and id, which mbx reads as none, so a job never inherits the clock of
+            // the interactive job that ran it.
+            let (started_ms, mbx_job_id) = if super::placement::decays(self.class) {
+                (
+                    OsString::from(self.started_ms.to_string()),
+                    OsString::from(super::placement::host_job_id(incarnation, job_id)),
+                )
+            } else {
+                (OsString::new(), OsString::new())
+            };
+            environment.push((OsString::from("MBX_SCHEDULER_JOB_STARTED_MS"), started_ms));
+            environment.push((OsString::from("MBX_SCHEDULER_JOB_ID"), mbx_job_id));
             environment.push((OsString::from("CARGO_BUILD_JOBS"), tokens.clone()));
             if self.held {
                 // What `mbx reserve` gives its own command: nested mbx work runs under the hold,
@@ -750,9 +826,12 @@ mod cpu_placement_tests {
     /// "Parallelism inside a job").
     #[test]
     fn an_mbx_job_names_its_pool_priority_and_cargo_ceiling_and_a_plain_job_neither() {
+        let incarnation = WorkspaceIncarnation::new("0198f2c0b7e34dc795f17b238b331c80")
+            .expect("static incarnation");
+        let job_id = JobId::new(7).expect("seven");
         for (class, mbx, held, priority) in [
-            (ExecClass::Gate, true, false, Some("normal")),
             (ExecClass::Interactive, true, false, Some("interactive")),
+            (ExecClass::Gate, true, false, Some("normal")),
             (
                 ExecClass::InteractiveResident,
                 true,
@@ -770,11 +849,10 @@ mod cpu_placement_tests {
                 class,
                 held,
                 started_ms: 1_700_000_000_000,
-                #[cfg(target_os = "macos")]
                 nice: 10,
             };
             let exported: BTreeMap<OsString, OsString> = placement
-                .environment(&BTreeMap::new(), mbx)
+                .environment(&incarnation, job_id, &BTreeMap::new(), mbx)
                 .into_iter()
                 .collect();
             let read = |name: &str| {
@@ -797,6 +875,16 @@ mod cpu_placement_tests {
                 }),
                 "only interactive work names its start to mbx, from which its asks decay; every other \
                  job names none over its caller's: {class:?}"
+            );
+            assert_eq!(
+                read("MBX_SCHEDULER_JOB_ID").as_deref(),
+                mbx.then_some(if class == ExecClass::Interactive {
+                    "job-0198f2c0b7e34dc795f17b238b331c80-7"
+                } else {
+                    ""
+                }),
+                "only interactive work names its incarnation-qualified id to mbx, keyed beside \
+                 its start; every other job names none over its caller's: {class:?}"
             );
             assert_eq!(
                 read("CARGO_BUILD_JOBS").as_deref(),
@@ -834,15 +922,20 @@ mod cpu_placement_tests {
             class: ExecClass::Background,
             held: false,
             started_ms: 0,
-            #[cfg(target_os = "macos")]
             nice: 10,
         };
+        let incarnation = WorkspaceIncarnation::new("0198f2c0b7e34dc795f17b238b331c80")
+            .expect("static incarnation");
+        let job_id = JobId::new(1).expect("one");
         let exported = |caller: &[(&str, &str)]| -> BTreeMap<OsString, OsString> {
             let caller = caller
                 .iter()
                 .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
                 .collect();
-            placement.environment(&caller, false).into_iter().collect()
+            placement
+                .environment(&incarnation, job_id, &caller, false)
+                .into_iter()
+                .collect()
         };
         let read = |exported: &BTreeMap<OsString, OsString>, name: &str| {
             exported
@@ -898,26 +991,33 @@ mod cpu_placement_tests {
             None,
         )
         .expect("the workspace environment");
-        for (class, priority) in [
-            (ExecClass::Gate, "normal"),
-            (ExecClass::Interactive, "interactive"),
-            (ExecClass::Background, "low"),
+        let incarnation = WorkspaceIncarnation::new("0198f2c0b7e34dc795f17b238b331c80")
+            .expect("static incarnation");
+        let job_id = JobId::new(7).expect("seven");
+        for (class, priority, started, mbx_job_id) in [
+            (ExecClass::Gate, "normal", "", ""),
+            (
+                ExecClass::Interactive,
+                "interactive",
+                "1700000000000",
+                "job-0198f2c0b7e34dc795f17b238b331c80-7",
+            ),
+            (ExecClass::Background, "low", "", ""),
         ] {
             let placement = CpuPlacement {
                 fifo: PathBuf::from("/pool/j"),
                 tokens: std::num::NonZeroUsize::new(4).expect("four"),
                 class,
                 held: false,
-                started_ms: 0,
-                #[cfg(target_os = "macos")]
+                started_ms: 1_700_000_000_000,
                 nice: 10,
             };
             let output = std::process::Command::new("/bin/sh")
                 .env_clear()
-                .envs(placement.environment(&BTreeMap::new(), true))
+                .envs(placement.environment(&incarnation, job_id, &BTreeMap::new(), true))
                 .args([
                     "-c",
-                    ". \"$1\"; printf %s \"$MBX_SCHEDULER_PRIORITY\"",
+                    ". \"$1\"; printf '%s|%s|%s' \"$MBX_SCHEDULER_PRIORITY\" \"$MBX_SCHEDULER_JOB_STARTED_MS\" \"$MBX_SCHEDULER_JOB_ID\"",
                     "job",
                 ])
                 .arg(root.join(crate::workspace_environment::WORKSPACE_ENVIRONMENT_PATH))
@@ -926,7 +1026,7 @@ mod cpu_placement_tests {
             assert!(output.status.success(), "{output:?}");
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout),
-                priority,
+                format!("{priority}|{started}|{mbx_job_id}"),
                 "{class:?}"
             );
         }
@@ -1009,6 +1109,32 @@ pub enum ProcessEvent {
         job_id: JobId,
         step: super::placement::DecayStep,
     },
+    /// The gateway's land-gate watch delivered a state transition or periodic heartbeat (or timed
+    /// out / closed, reporting `active: false, heartbeat: false`).
+    GateWatchState {
+        active: bool,
+        heartbeat: bool,
+    },
+    /// Result of one heartbeat's `mbx stats --scheduler --json --activity` inspection for
+    /// interactive jobs' first-band decay.
+    MbxFirstAdmitted {
+        entries: Vec<super::host_hold::FirstAdmitted>,
+    },
+    /// `count` token bytes were drained from `job_id`'s jobserver fifo during a land's gate span.
+    TokensWithdrawn {
+        job_id: JobId,
+        count: usize,
+    },
+    /// The 1 s grace period from drain start elapsed; open the first 3 s CPU window for `job_id`.
+    #[cfg(target_os = "macos")]
+    DarwinBgGraceElapsed {
+        job_id: JobId,
+    },
+    /// One 3 s CPU measurement window elapsed for `job_id`; evaluate `PRIO_DARWIN_BG`.
+    #[cfg(target_os = "macos")]
+    DarwinBgWindowElapsed {
+        job_id: JobId,
+    },
     /// A cold exec host spawned to activate for a job: the job's first process, which it owns
     /// until its command starts.
     Activating {
@@ -1018,7 +1144,6 @@ pub enum ProcessEvent {
     /// The cold host's activation for the job ended, however it ended: its interval's cost, read
     /// by the host's parent while it still held the host. The host's later work is not the
     /// job's.
-    #[cfg(target_os = "macos")]
     ActivationEnded {
         job_id: JobId,
         usage: std::result::Result<
@@ -1067,7 +1192,6 @@ impl ProcessEvent {
             Self::StdinPumpFailed { .. } => "stdin-pump-failed",
             Self::Escalate { .. } => "escalate",
             Self::Activating { .. } => "activating",
-            #[cfg(target_os = "macos")]
             Self::ActivationEnded { .. } => "activation-ended",
             Self::Started { .. } => "started",
             Self::LaunchFailed { .. } => "launch-failed",
@@ -1077,6 +1201,13 @@ impl ProcessEvent {
             Self::HoldRefused { .. } => "hold-refused",
             Self::HoldLost { .. } => "hold-lost",
             Self::Decay { .. } => "decay",
+            Self::GateWatchState { .. } => "gate-watch-state",
+            Self::MbxFirstAdmitted { .. } => "mbx-first-admitted",
+            Self::TokensWithdrawn { .. } => "tokens-withdrawn",
+            #[cfg(target_os = "macos")]
+            Self::DarwinBgGraceElapsed { .. } => "darwinbg-grace-elapsed",
+            #[cfg(target_os = "macos")]
+            Self::DarwinBgWindowElapsed { .. } => "darwinbg-window-elapsed",
         }
     }
 }
@@ -1096,9 +1227,9 @@ pub struct OwnedProcess {
 /// job concluded, or when its supervisor goes away -- so the group id names the job's group alone
 /// for as long as signals may be sent, descendants that outlive the leader included.
 pub trait RunningProcess: Send {
-    /// A native Linux spawn's complete kernel membership, retained through terminal accounting.
-    #[cfg(target_os = "linux")]
-    fn cgroup(&self) -> Option<&Arc<super::job_cgroup::JobCgroup>> {
+    /// The kernel membership a native spawn placed its command in, retained through terminal
+    /// accounting. `None` where the platform has none, and for a non-native spawn provider.
+    fn membership(&self) -> Option<&JobMembership> {
         None
     }
     /// The command's process as its parent observed it before anything could reap it. `None`
@@ -1108,7 +1239,6 @@ pub trait RunningProcess: Send {
     /// start, and nice, arrive with [`ProcessEvent::Started`].
     fn nice(&self) -> Option<i32>;
     /// The retained native source this spawn owns, or absence for a non-native spawn provider.
-    #[cfg(target_os = "macos")]
     fn observations(&self) -> Option<&ProcessMonitor>;
     /// `Ok(false)` means the bounded process-input lane is full.
     fn try_write_stdin(&mut self, bytes: Bytes) -> Result<bool>;
@@ -1125,15 +1255,15 @@ pub trait RunningProcess: Send {
 
 #[async_trait]
 pub trait SpawnSink: Send {
-    /// Prepare kernel membership before the actor records an admission. A non-native sink
-    /// owns no OS process; the production sink must return a cgroup or refuse.
-    #[cfg(target_os = "linux")]
-    async fn admit_cgroup(
+    /// Prepare the job's kernel membership before the actor records its admission. A non-native
+    /// sink owns no OS process and so none; the production sink returns what its platform holds
+    /// a job's processes in, or refuses.
+    async fn admit_membership(
         &mut self,
         _authority: &WorkspaceAuthoritySnapshot,
         _job_id: JobId,
         _class: ExecClass,
-    ) -> Result<Option<Arc<super::job_cgroup::JobCgroup>>> {
+    ) -> Result<Option<JobMembership>> {
         Ok(None)
     }
 
@@ -1551,6 +1681,16 @@ fn one_shot_plan(
     cwd: PathBuf,
     argv: Vec<OsString>,
 ) -> Result<SpawnPlan> {
+    one_shot_plan_with_scratch(sandbox, profile, None, cwd, argv)
+}
+
+fn one_shot_plan_with_scratch(
+    sandbox: &SandboxConfig,
+    profile: &ChildProfile,
+    scratch_dir: Option<&Path>,
+    cwd: PathBuf,
+    argv: Vec<OsString>,
+) -> Result<SpawnPlan> {
     if sandbox.mode == crate::sandbox::RunSandboxMode::ReadOnly
         && let Some(shell) = &sandbox.capabilities.contribution.shell
     {
@@ -1562,12 +1702,12 @@ fn one_shot_plan(
             "configure shell_host or run read-only commands through the cowshed CLI",
         ));
     }
-    let mut plan = plan_exec_under(
-        SandboxExecRequest { argv, cwd },
-        sandbox,
-        &profile.launch()?,
-    )
-    .map_err(map_exec_error)?;
+    let launch = match scratch_dir {
+        Some(directory) => profile.launch_with_scratch(directory)?,
+        None => profile.launch()?,
+    };
+    let mut plan = plan_exec_under(SandboxExecRequest { argv, cwd }, sandbox, &launch)
+        .map_err(map_exec_error)?;
     if let Some(shell) = &sandbox.capabilities.contribution.shell {
         wrap_one_shot(&mut plan, shell);
     }
@@ -1576,8 +1716,10 @@ fn one_shot_plan(
 
 /// The installed launcher leads private tool links, never a host toolchain profile.
 /// Manager wrappers and the capability's installed Cargo route precede bootstrap tools;
-/// the exec host re-leads those two routes after project shell activation.
-fn bootstrap_path(sandbox: &SandboxConfig) -> Result<OsString> {
+/// the exec host re-leads those two routes after project shell activation. The host's system
+/// `PATH` ends it ([`crate::host_path::job_directories`]), never the `PATH` that started this
+/// process.
+fn bootstrap_path(sandbox: &SandboxConfig, host_job_path: &HostJobPath) -> Result<OsString> {
     let tools = match sandbox.mode {
         crate::sandbox::RunSandboxMode::ReadOnly => sandbox.exec_temp_dir.join("tools"),
         crate::sandbox::RunSandboxMode::ReadWrite => sandbox.workspace_mount.join(".cowshed/tools"),
@@ -1596,47 +1738,46 @@ fn bootstrap_path(sandbox: &SandboxConfig) -> Result<OsString> {
     }
     paths.push(tools.join("bin"));
     paths.push(sandbox.workspace_mount.join(".cowshed/bin"));
-    if let Some(path) = developer_directory().map(|directory| directory.join("usr/bin"))
-        && !paths.contains(&path)
-    {
-        paths.push(path);
-    }
-    for fixed in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
-        paths.push(PathBuf::from(fixed));
+    let host = match host_job_path {
+        HostJobPath::Host => crate::host_path::job_directories(&sandbox.home).map_err(|error| {
+            CowshedError::internal(format!(
+                "name the user of the sandbox PATH's per-user directories: {error}"
+            ))
+        })?,
+        HostJobPath::Pinned(directories) => directories.clone(),
+    };
+    for directory in host {
+        if !paths.contains(&directory) {
+            paths.push(directory);
+        }
     }
     std::env::join_paths(paths)
         .map_err(|error| CowshedError::internal(format!("construct sandbox PATH: {error}")))
 }
 
-/// The platform's selected developer directory: a fixed system install, never a value from the
-/// environment that started this process.
-fn developer_directory() -> Option<PathBuf> {
-    [
-        PathBuf::from("/Applications/Xcode.app/Contents/Developer"),
-        PathBuf::from("/Library/Developer/CommandLineTools"),
-    ]
-    .into_iter()
-    .find(|path| path.is_dir())
-}
-
-/// The `HTTP_PROXY` value for a workspace's own gateway endpoint.
-///
-/// The token rides as basic-auth userinfo because that is the only channel a standard client has:
-/// curl, libcurl (so cargo), reqwest, and Go all turn proxy userinfo into `Proxy-Authorization:
-/// Basic` on the first CONNECT, and none of them can be told to send cowshed's `Bearer` spelling.
-/// Without it every CONNECT is rejected, and cargo reads the rejection as a spurious network error
-/// and retries its whole ladder before failing.
-///
-/// The token authenticates against nothing but this workspace's own loopback listener: a sibling
-/// that reads it from this workspace's process environment (`kern.procargs2`, 04_sandbox.md) can
-/// neither connect to that listener nor present it at its own, which answers 407. The username is
-/// a fixed label the gateway does not compare. The token's alphabet is unpadded base64url, which
-/// is userinfo-safe, so the value never needs percent-encoding.
-fn gateway_proxy_url(port_base: &str, workspace_token: &WorkspaceToken) -> String {
-    format!(
-        "http://cowshed:{}@127.0.0.1:{port_base}",
-        workspace_token.encode()
-    )
+/// `find` asked of the PATH a read-write job of `policy` gets, as that job's own exec would get
+/// it ([`super::job_program`]): the activated shell's, which only the job sees, or the bootstrap
+/// PATH. Building that PATH and looking along it stat the file system, so both run on the
+/// blocking pool.
+async fn on_job_path<T: Send + 'static>(
+    policy: &SandboxPolicy,
+    host_job_path: &HostJobPath,
+    find: fn(super::job_program::JobPath<'_>) -> T,
+) -> Result<T> {
+    let (read_write, _) = policy.child(crate::api::dto::RunSandboxMode::ReadWrite);
+    let bootstrap = read_write
+        .capabilities
+        .contribution
+        .shell
+        .is_none()
+        .then(|| read_write.clone());
+    let host_job_path = host_job_path.clone();
+    off_actor::run(move || match bootstrap {
+        None => Ok(find(super::job_program::JobPath::Shell)),
+        Some(sandbox) => bootstrap_path(&sandbox, &host_job_path)
+            .map(|path| find(super::job_program::JobPath::Bootstrap(&path))),
+    })
+    .await
 }
 
 /// The generic directories owned by each exec mode's private environment.
@@ -1647,7 +1788,7 @@ pub(super) const PRIVATE_TOOLS_DIRECTORY: &std::ffi::CStr = c"tools";
 ///
 /// Every shared cache directory is created where the host keeps it before any child runs: a
 /// child granted writes inside one cannot create its parent.
-fn prepare_private_environment(
+pub(crate) fn prepare_private_environment(
     workspace_root: &Path,
     environment_root: &Path,
     runtime: Option<(&Path, &Path)>,
@@ -1716,6 +1857,31 @@ fn prepare_private_environment(
         .map_err(private_environment_error)?;
     bin.reconcile_links(c".links", &programs)
         .map_err(private_environment_error)?;
+    // Mirror the installed `cowshed` bootstrap into the private HOME so a consumer npm launcher
+    // looking under `~` runs the host's install inside a job as it does outside one (06_cli.md,
+    // "Launcher"; 15_capabilities.md, "Bootstrap executables").
+    let private_install_bin =
+        crate::host_dirs::installed_binary_directory(&environment_root.join("home"));
+    let installed_cowshed = programs
+        .iter()
+        .find(|(name, _)| name.as_c_str() == c"cowshed")
+        .map(|(_, target)| (c"cowshed", *target));
+    if let Some(link) = installed_cowshed {
+        let relative = private_install_bin
+            .strip_prefix(environment_root)
+            .expect("private home install directory is beneath the private environment");
+        private_directory(&environment, relative)
+            .and_then(|directory| directory.reconcile_links(c".links", &[link]))
+            .map_err(private_environment_error)?;
+    } else {
+        match AnchoredDirectory::open(&private_install_bin) {
+            Ok(directory) => directory
+                .reconcile_links::<&std::ffi::CStr>(c".links", &[])
+                .map_err(private_environment_error)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(private_environment_error(error)),
+        }
+    }
     for cache in &contribution.shared_caches {
         AnchoredDirectory::create(&cache.path).map_err(|error| {
             CowshedError::environment_missing(
@@ -2098,7 +2264,7 @@ pub struct RunControl<'a> {
 }
 /// What a caller waiting on [`run_in_supervisor`] can say about the run while it runs: the phase
 /// the run itself reached, and once its process exists, that process alone -- its pid, its
-/// kernel run state and (on macOS) its command. A report built from a snapshot names what
+/// kernel run state and its command. A report built from a snapshot names what
 /// was observed of the run itself, never a cause inferred from other processes.
 #[derive(Debug, Default)]
 pub struct JobRunState {
@@ -2132,15 +2298,14 @@ impl JobRunState {
         }
         ObservedRun::Running {
             pid,
-            state: format!("{}", cowshed_os::process::run_state(pid)),
+            state: format!("{}", procinfo::run_state(pid)),
             command: observed_command(pid),
         }
     }
 }
 
-#[cfg(target_os = "macos")]
 fn observed_command(pid: i32) -> Option<String> {
-    let arguments = cowshed_os::process::process_arguments(pid).ok()?;
+    let arguments = procinfo::process_arguments(pid).ok()?;
     Some(
         arguments
             .argv
@@ -2149,11 +2314,6 @@ fn observed_command(pid: i32) -> Option<String> {
             .collect::<Vec<_>>()
             .join(" "),
     )
-}
-
-#[cfg(not(target_os = "macos"))]
-fn observed_command(_pid: i32) -> Option<String> {
-    None
 }
 
 /// Describe a background project-tool command in the workspace's own shell.
@@ -2186,6 +2346,7 @@ pub fn project_tool_request(mount: &Path, cwd: &Path, argv: Vec<OsString>) -> Re
         stderr_copy: None,
         admission_key: None,
         class: ExecClass::Background,
+        lander: None,
         want: Some(std::num::NonZeroUsize::MIN),
         hold: false,
         scope: ExecScope::Workspace,
@@ -2421,6 +2582,7 @@ pub(super) async fn read_job_stream(
 pub(super) async fn sandbox_environment(
     sandbox: &SandboxConfig,
     caller: &BTreeMap<String, String>,
+    host_job_path: &HostJobPath,
 ) -> Result<SandboxEnvironment> {
     let private_root = sandbox.workspace_mount.join(".cowshed");
     // This directory contains controller-published credentials and Git policy. Reject an
@@ -2493,14 +2655,11 @@ pub(super) async fn sandbox_environment(
     // before capture existed keeps the empty device and fails an authorless commit loudly,
     // rather than silently borrowing whatever the controller's user happens to be.
     let git_identity = crate::git::workspace_git_identity_config(&sandbox.workspace_mount)?;
-    let path = bootstrap_path(sandbox)?;
-    let port_base = sandbox.port_block.base().to_string();
-    let gateway_http = gateway_proxy_url(&port_base, &workspace_token);
-
-    // Local services already have a bounded direct-connect capability. Sending
-    // them through the external gateway incorrectly requires an egress grant.
-    // The sandbox still rejects loopback ports outside this workspace's block.
-    let loopback_no_proxy = "localhost,127.0.0.1,::1";
+    let path = bootstrap_path(sandbox, host_job_path)?;
+    // What the workspace records: a block's base is its gateway and the block is exported; a
+    // workspace with none names its launch's connector and exports no port variable.
+    let gateway =
+        crate::workspace_environment::job_gateway_environment(sandbox.port_block, &workspace_token);
     let mut owned: BTreeMap<OsString, OsString> = BTreeMap::new();
     let mut withheld: Vec<&'static str> = Vec::new();
     let mut own = |name: &str, value: &OsStr| {
@@ -2534,11 +2693,6 @@ pub(super) async fn sandbox_environment(
     own("TMPDIR", sandbox.exec_temp_dir.as_os_str());
     // Short, workspace-owned rendezvous namespace; no host runtime state is inherited.
     own("XDG_RUNTIME_DIR", runtime_link.as_os_str());
-    own(PORT_BASE_ENV, OsStr::new(&port_base));
-    own(
-        PORT_BLOCK_SIZE_ENV,
-        OsStr::new(&sandbox.port_block.size().to_string()),
-    );
     // The bare token is no job's to read: the proxy userinfo carries it where a client presents
     // it, and `.cowshed/workspace.json` marks a workspace. A caller's stale value (a host shell
     // that sourced an older `.cowshed/env`) is withheld, not forwarded.
@@ -2558,16 +2712,18 @@ pub(super) async fn sandbox_environment(
     {
         own(
             crate::workspace_environment::NX_REMOTE_SERVER_ENV,
-            OsStr::new(&format!("http://127.0.0.1:{port_base}/nx")),
+            OsStr::new(&crate::workspace_environment::nx_remote_server(
+                sandbox.port_block,
+            )),
         );
         own(
-            crate::workspace_environment::NX_REMOTE_READ_ONLY_ENV,
-            OsStr::new("true"),
+            crate::workspace_environment::NX_REMOTE_STORE_BOUND_ENV,
+            OsStr::new(crate::workspace_environment::NX_REMOTE_STORE_SECONDS_PER_MIB),
         );
     } else {
         withheld.extend([
             crate::workspace_environment::NX_REMOTE_SERVER_ENV,
-            crate::workspace_environment::NX_REMOTE_READ_ONLY_ENV,
+            crate::workspace_environment::NX_REMOTE_STORE_BOUND_ENV,
         ]);
     }
     // The caller may have sourced a different checkout's mbx-enabled host environment.
@@ -2581,11 +2737,10 @@ pub(super) async fn sandbox_environment(
     ) {
         withheld.push(crate::capabilities::mbx::CARGO_ROUTE_ENV);
     }
-    for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] {
-        own(name, OsStr::new(&gateway_http));
+    for (name, value) in &gateway.owned {
+        own(name, OsStr::new(value));
     }
-    own("NO_PROXY", OsStr::new(loopback_no_proxy));
-    own("no_proxy", OsStr::new(loopback_no_proxy));
+    withheld.extend(gateway.withheld);
     // Core Git policy includes only controller-approved routes and never inherits caller config.
     match &git_fetch_config {
         Some(path) => {
@@ -2736,8 +2891,11 @@ fn sandboxed_command(
 #[derive(Default)]
 pub struct SystemSpawnSink {
     shells: Option<super::shell_job::WorkspaceShells>,
-    #[cfg(target_os = "linux")]
-    cgroups: Option<super::job_cgroup::IncarnationCgroups>,
+    /// Per-supervisor scratch provider, if `[scratch] provider` is declared in main's
+    /// `.cowshed.toml`.
+    scratch: Option<std::sync::Arc<super::scratch::ScratchClient>>,
+    /// What the platform admits each job's kernel membership from.
+    memberships: platform::MembershipAdmissions,
 }
 
 impl SystemSpawnSink {
@@ -2746,10 +2904,29 @@ impl SystemSpawnSink {
         program: super::shell_host::ShellHostProgram,
         config: super::shell_pool::ShellPoolConfig,
     ) -> Self {
+        Self::with_shell_host_and_scratch(program, config, None)
+    }
+
+    fn with_shell_host_and_scratch(
+        program: super::shell_host::ShellHostProgram,
+        config: super::shell_pool::ShellPoolConfig,
+        scratch: Option<std::sync::Arc<super::scratch::ScratchClient>>,
+    ) -> Self {
         Self {
-            shells: Some(super::shell_job::WorkspaceShells::new(program, config)),
-            #[cfg(target_os = "linux")]
-            cgroups: None,
+            shells: Some(super::shell_job::WorkspaceShells::new(
+                program,
+                config,
+                scratch.clone(),
+            )),
+            scratch,
+            ..Self::default()
+        }
+    }
+
+    fn with_scratch(scratch: Option<std::sync::Arc<super::scratch::ScratchClient>>) -> Self {
+        Self {
+            scratch,
+            ..Self::default()
         }
     }
 }
@@ -2761,84 +2938,40 @@ impl SpawnSink for SystemSpawnSink {
             .as_ref()
             .map(super::shell_job::WorkspaceShells::counts)
     }
-    #[cfg(target_os = "linux")]
-    async fn admit_cgroup(
+    async fn admit_membership(
         &mut self,
         authority: &WorkspaceAuthoritySnapshot,
         job_id: JobId,
         class: ExecClass,
-    ) -> Result<Option<Arc<super::job_cgroup::JobCgroup>>> {
-        let mut cgroups = self.cgroups.take();
-        let incarnation = authority.workspace_incarnation.clone();
-        let (cgroups, admitted) = off_actor::run(move || {
-            let admitted = (|| {
-                if !cgroups
-                    .as_ref()
-                    .is_some_and(|jobs| jobs.incarnation() == &incarnation)
-                {
-                    let delegated =
-                        super::job_cgroup::CgroupAuthority::delegated().map_err(cgroup_error)?;
-                    cgroups = Some(delegated.incarnation(&incarnation).map_err(cgroup_error)?);
-                }
-                cgroups
-                    .as_ref()
-                    .expect("authority was established above")
-                    .admit(job_id, class)
-                    .map(Arc::new)
-                    .map(Some)
-                    .map_err(cgroup_error)
-            })();
-            (cgroups, admitted)
-        })
-        .await;
-        self.cgroups = cgroups;
-        admitted
+    ) -> Result<Option<JobMembership>> {
+        self.memberships.admit(authority, job_id, class).await
     }
     async fn spawn(
         &mut self,
         request: ProcessSpawnRequest,
         events: mpsc::Sender<ProcessEvent>,
     ) -> Result<Box<dyn RunningProcess>> {
-        #[cfg(target_os = "linux")]
-        let cgroup = request.cgroup.clone().ok_or_else(|| {
-            CowshedError::environment_missing(
-                format!(
-                    "job {} has no admitted cgroup: refusing to run an uncontained command",
-                    request.job_id.get()
-                ),
-                "delegate a writable cgroup v2 subtree and admit the job before spawning it",
-            )
-        })?;
+        let placement = CommandPlacement::of(&request)?;
         // Everything a spawn prepares host-side reads or writes the file system, so it is made
         // on the blocking pool ([`prepare_spawn`]); only the spawn itself is made here.
-        let prepared =
-            off_actor::drive(prepare_spawn(request.clone(), self.shells.is_some())).await?;
+        let prepared = off_actor::drive(prepare_spawn(
+            request.clone(),
+            placement.clone(),
+            self.shells.is_some(),
+            self.scratch.clone(),
+        ))
+        .await?;
         match prepared {
-            PreparedSpawn::HostGate {
-                command,
-                #[cfg(target_os = "macos")]
-                monitor,
-            } => {
-                spawn_fenced(
-                    command,
-                    request.job_id,
-                    #[cfg(target_os = "macos")]
-                    request.cpu.nice,
-                    #[cfg(target_os = "linux")]
-                    cgroup,
-                    #[cfg(target_os = "macos")]
-                    monitor,
-                    events,
-                )
-                .await
+            PreparedSpawn::HostGate { command, monitor } => {
+                spawn_fenced(command, request.job_id, placement, monitor, events).await
             }
             PreparedSpawn::Warm {
                 command,
                 cwd,
                 policy,
                 environment,
-                #[cfg(target_os = "macos")]
                 monitor,
+                io,
             } => {
                 let Some(shells) = self.shells.as_mut() else {
                     return Err(CowshedError::internal(
@@ -2849,9 +2982,11 @@ impl SpawnSink for SystemSpawnSink {
                 shells.spawn(
                     super::shell_job::PooledSpawn {
                         job_id: request.job_id,
+                        incarnation: &request.authority.workspace_incarnation,
                         command,
                         cwd,
                         profile,
+                        sandbox: sandbox.clone(),
                         read_only: sandbox.mode == crate::sandbox::RunSandboxMode::ReadOnly,
                         workspace_mount: sandbox.workspace_mount.clone(),
                         envrc_directory: shell_directory(sandbox),
@@ -2863,10 +2998,9 @@ impl SpawnSink for SystemSpawnSink {
                             .capabilities
                             .active
                             .contains(&crate::capabilities::CapabilityId::Mbx),
-                        #[cfg(target_os = "linux")]
-                        cgroup,
-                        #[cfg(target_os = "macos")]
+                        placement,
                         monitor,
+                        io,
                     },
                     events,
                 )
@@ -2874,24 +3008,55 @@ impl SpawnSink for SystemSpawnSink {
             PreparedSpawn::OneShot {
                 plan,
                 environment,
-                #[cfg(target_os = "macos")]
                 monitor,
             } => {
                 spawn_fenced(
                     tokio::process::Command::from(sandboxed_command(&plan, &environment)),
                     request.job_id,
-                    #[cfg(target_os = "macos")]
-                    request.cpu.nice,
-                    #[cfg(target_os = "linux")]
-                    cgroup,
-                    #[cfg(target_os = "macos")]
+                    placement,
                     monitor,
                     events,
                 )
                 .await
             }
+            PreparedSpawn::DeferredOneShot(deferred) => {
+                let PreparedDeferredOneShot {
+                    sandbox,
+                    profile,
+                    cwd,
+                    argv,
+                    environment,
+                    monitor,
+                    scratch,
+                } = *deferred;
+                Ok(spawn_deferred_one_shot(
+                    DeferredOneShot {
+                        job_id: request.job_id,
+                        sandbox,
+                        profile,
+                        cwd,
+                        argv,
+                        environment,
+                        placement,
+                        monitor,
+                        scratch,
+                    },
+                    events,
+                ))
+            }
         }
     }
+}
+
+/// Boxed payload of [`PreparedSpawn::DeferredOneShot`] so the enum stays compact.
+struct PreparedDeferredOneShot {
+    sandbox: SandboxConfig,
+    profile: ChildProfile,
+    cwd: PathBuf,
+    argv: Vec<OsString>,
+    environment: BTreeMap<OsString, OsString>,
+    monitor: ProcessMonitor,
+    scratch: std::sync::Arc<super::scratch::ScratchClient>,
 }
 
 /// A spawn as [`prepare_spawn`] made it ready.
@@ -2899,7 +3064,6 @@ enum PreparedSpawn {
     /// A trusted coordinator's host-boundary command, exec'd outside every sandbox.
     HostGate {
         command: tokio::process::Command,
-        #[cfg(target_os = "macos")]
         monitor: ProcessMonitor,
     },
     /// A command a warm exec host runs, in the environment the host activates.
@@ -2908,32 +3072,39 @@ enum PreparedSpawn {
         cwd: PathBuf,
         policy: SandboxPolicy,
         environment: SandboxEnvironment,
-        #[cfg(target_os = "macos")]
         monitor: ProcessMonitor,
+        io: super::shell_job::PreparedWarmIo,
     },
     /// A one-shot child that enters the workspace shell itself.
     OneShot {
         plan: SpawnPlan,
         environment: BTreeMap<OsString, OsString>,
-        #[cfg(target_os = "macos")]
         monitor: ProcessMonitor,
     },
+    /// A sandboxed one-shot child that asks the scratch provider off the supervisor actor before
+    /// launching, so a slow or hung provider never blocks the actor or other jobs.
+    DeferredOneShot(Box<PreparedDeferredOneShot>),
 }
 
 /// Prepare `request`'s spawn host-side, all but the spawn itself: the contained cwd, the
 /// capability snapshot of that cwd, the private environment with the store's Git routes, the
 /// process observer, the command's start check and its profile; `warm` when warm exec hosts can
-/// take the command. Each step reads or writes the file system, and the Git routes await a
-/// sandboxed probe between them, so the supervisor drives this on the blocking pool
-/// ([`off_actor::drive`]), never on its actor.
-async fn prepare_spawn(request: ProcessSpawnRequest, warm: bool) -> Result<PreparedSpawn> {
+/// take the command (also preparing its stdio pipes and pre-exec handoff under the fork lock so
+/// the warm path pays no extra blocking-pool hop). Each step reads or writes the file system, and
+/// the Git routes await a sandboxed probe between them, so the supervisor drives this on the
+/// blocking pool ([`off_actor::drive`]), never on its actor.
+async fn prepare_spawn(
+    request: ProcessSpawnRequest,
+    placement: CommandPlacement,
+    warm: bool,
+    scratch: Option<std::sync::Arc<super::scratch::ScratchClient>>,
+) -> Result<PreparedSpawn> {
     let cwd = crate::exec::contained_cwd(&request.policy.ceiling().workspace_mount, &request.cwd)
         .map_err(map_exec_error)?;
     if request.scope == ExecScope::HostGate {
         let command = host_gate_command(&request, &cwd)?;
         return Ok(PreparedSpawn::HostGate {
             command,
-            #[cfg(target_os = "macos")]
             monitor: ProcessMonitor::prepare(super::process_tree::TreeOwner::Job(request.job_id))?,
         });
     }
@@ -2942,10 +3113,9 @@ async fn prepare_spawn(request: ProcessSpawnRequest, warm: bool) -> Result<Prepa
     let environment = cowshed_os::timing::spanned(
         "spawn",
         "environment",
-        sandbox_environment(sandbox, &request.env),
+        sandbox_environment(sandbox, &request.env, &request.host_job_path),
     )
     .await?;
-    #[cfg(target_os = "macos")]
     let monitor = ProcessMonitor::prepare(super::process_tree::TreeOwner::Job(request.job_id))?;
     let argv = match request.command {
         SpawnCommand::Script(script) => {
@@ -2956,13 +3126,14 @@ async fn prepare_spawn(request: ProcessSpawnRequest, warm: bool) -> Result<Prepa
                     "run the script through the cowshed CLI",
                 ));
             }
+            let io = super::shell_job::PreparedWarmIo::prepare(&placement)?;
             return Ok(PreparedSpawn::Warm {
                 command: super::shell_job::HostCommand::Script(script),
                 cwd,
                 policy,
                 environment,
-                #[cfg(target_os = "macos")]
                 monitor,
+                io,
             });
         }
         SpawnCommand::Argv(argv) => argv,
@@ -2974,13 +3145,14 @@ async fn prepare_spawn(request: ProcessSpawnRequest, warm: bool) -> Result<Prepa
         if let Some(program) = argv.first() {
             refuse_unstartable(program, &cwd, None)?;
         }
+        let io = super::shell_job::PreparedWarmIo::prepare(&placement)?;
         return Ok(PreparedSpawn::Warm {
             command: super::shell_job::HostCommand::Argv(argv),
             cwd,
             policy,
             environment,
-            #[cfg(target_os = "macos")]
             monitor,
+            io,
         });
     }
     let mut environment = environment.child(&request.env);
@@ -2989,7 +3161,12 @@ async fn prepare_spawn(request: ProcessSpawnRequest, warm: bool) -> Result<Prepa
         .capabilities
         .active
         .contains(&crate::capabilities::CapabilityId::Mbx);
-    environment.extend(request.cpu.environment(&request.env, mbx));
+    environment.extend(request.cpu.environment(
+        &request.authority.workspace_incarnation,
+        request.job_id,
+        &request.env,
+        mbx,
+    ));
     if let Some(program) = argv.first() {
         // Shell activation, when the profile has one, sets PATH inside the sandbox.
         let path = sandbox
@@ -3001,46 +3178,40 @@ async fn prepare_spawn(request: ProcessSpawnRequest, warm: bool) -> Result<Prepa
             .flatten();
         refuse_unstartable(program, &cwd, path.map(OsString::as_os_str))?;
     }
+    if let Some(scratch) = scratch {
+        return Ok(PreparedSpawn::DeferredOneShot(Box::new(
+            PreparedDeferredOneShot {
+                sandbox: sandbox.clone(),
+                profile: profile.clone(),
+                cwd,
+                argv,
+                environment,
+                monitor,
+                scratch,
+            },
+        )));
+    }
     let plan = one_shot_plan(sandbox, profile, cwd, argv)?;
     Ok(PreparedSpawn::OneShot {
         plan,
         environment,
-        #[cfg(target_os = "macos")]
         monitor,
     })
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn cgroup_error(error: super::job_cgroup::CgroupError) -> CowshedError {
-    let hint = match &error {
-        // Retirement's own wait expired: the delegation is fine, a member outlived its kill.
-        super::job_cgroup::CgroupError::Unreaped { .. } => {
-            "a member that outlives SIGKILL is in an uninterruptible kernel wait, which ends only \
-             when that call returns: read its kernel stack (/proc/<pid>/stack, as root) for what \
-             it waits on; the job keeps its claims, and killing it again retires it once the \
-             member has exited"
-        }
-        _ => {
-            "run the supervisor in a delegated cgroup v2 scope (Delegate=yes), with writable \
-             cgroup.procs, cgroup.subtree_control and cgroup.kill; Linux 6.5+ is required"
-        }
-    };
-    CowshedError::environment_missing(format!("job cgroup containment: {error}"), hint)
-}
-
-#[cfg(target_os = "linux")]
-/// `refusal`, once the unstarted job's cgroup is removed, on the blocking pool: the removal
-/// reads and writes cgroupfs and joins its members for up to the reap bound.
-async fn refused_cgroup(
+/// `refusal`, once the unstarted job's kernel membership is released, on the blocking pool: the
+/// release reads and writes the kernel's membership and joins its members for up to the reap
+/// bound.
+async fn refused_membership(
     mut refusal: CowshedError,
-    cgroup: Option<Arc<super::job_cgroup::JobCgroup>>,
+    membership: Option<JobMembership>,
 ) -> CowshedError {
-    if let Some(cgroup) = cgroup
-        && let Err(cleanup) =
-            off_actor::run(move || cgroup.finish(cowshed_os::deadline::REAP)).await
+    if let Some(membership) = membership
+        && let Err(cleanup) = off_actor::run(move || membership.finish()).await
     {
         refusal.message.push_str(&format!(
-            "; removing the unstarted job's cgroup also failed: {cleanup}"
+            "; releasing the unstarted job's kernel membership also failed: {}",
+            cleanup.message
         ));
     }
     refusal
@@ -3074,6 +3245,8 @@ fn host_gate_command(request: &ProcessSpawnRequest, cwd: &Path) -> Result<tokio:
         .envs(caller_environment(&request.env))
         .envs(
             request.cpu.environment(
+                &request.authority.workspace_incarnation,
+                request.job_id,
                 &request.env,
                 request
                     .policy
@@ -3102,17 +3275,60 @@ fn refuse_unstartable(program: &OsStr, cwd: &Path, path: Option<&OsStr>) -> Resu
 }
 
 /// Spawn `command` as a job's one-shot leader: in a process group of its own, reaped only inside
-/// its [`ChildFence`]. On macOS the child is held before exec until its native observer watches it
-/// and this process placed its class's `nice`; on Linux it enters the job's cgroup, which carries
-/// its class, before exec.
+/// its [`ChildFence`]. The child is held before exec until its native observer watches it and
+/// `placement` has placed it: at its class's nice, or in the job's cgroup, which it enters before
+/// the hold.
 async fn spawn_fenced(
-    mut command: tokio::process::Command,
+    command: tokio::process::Command,
     job_id: JobId,
-    #[cfg(target_os = "macos")] nice: i32,
-    #[cfg(target_os = "linux")] cgroup: Arc<super::job_cgroup::JobCgroup>,
-    #[cfg(target_os = "macos")] monitor: ProcessMonitor,
+    placement: CommandPlacement,
+    monitor: ProcessMonitor,
     events: mpsc::Sender<ProcessEvent>,
 ) -> Result<Box<dyn RunningProcess>> {
+    let (stdin_sender, stdin_receiver) = mpsc::channel(1);
+    let (fence, process, nice) = spawn_fenced_child(
+        command,
+        job_id,
+        &placement,
+        &monitor,
+        stdin_receiver,
+        None,
+        events.clone(),
+    )
+    .await?;
+    let watcher = fence.clone();
+    tokio::spawn(async move {
+        let event = match watcher.exited().await {
+            Ok(exit) => ProcessEvent::Exited { job_id, exit },
+            Err(error) => {
+                // The child's end was not observed, so it may still be running. Kill the
+                // group before reporting: a job that cannot be observed must not be left
+                // alive behind a terminal record.
+                let _ = watcher.signal(libc::SIGKILL);
+                ProcessEvent::WaitFailed { job_id, error }
+            }
+        };
+        let _ = events.send(event).await;
+    });
+    Ok(Box::new(SystemRunningProcess {
+        fence,
+        process,
+        stdin: StdinLane::new(stdin_sender),
+        nice,
+        placement,
+        monitor,
+    }))
+}
+
+async fn spawn_fenced_child(
+    mut command: tokio::process::Command,
+    job_id: JobId,
+    placement: &CommandPlacement,
+    monitor: &ProcessMonitor,
+    stdin_receiver: mpsc::Receiver<SystemStdin>,
+    stderr_prefix: Option<Bytes>,
+    events: mpsc::Sender<ProcessEvent>,
+) -> Result<(ChildFence, OwnedProcess, Option<i32>)> {
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -3120,11 +3336,7 @@ async fn spawn_fenced(
     prepare_child_descriptors(command.as_std_mut())
         .map_err(ExecError::from)
         .map_err(map_exec_error)?;
-    #[cfg(target_os = "linux")]
-    cgroup
-        .placement()
-        .map_err(cgroup_error)?
-        .on_exec(command.as_std_mut());
+    placement.on_exec(command.as_std_mut())?;
     // SAFETY: `pre_exec` runs in the forked child, between `fork` and `exec`, in a process
     // that was multithreaded at the fork. Only async-signal-safe calls are legal there, and
     // POSIX lists `setpgid` as one; it allocates nothing, takes no lock, and touches no
@@ -3142,13 +3354,13 @@ async fn spawn_fenced(
         });
     }
     // Through `std`: this process alone reaps the child, inside its fence ([`ChildFence`]).
-    // Spawning takes the fork lock; observing the birth reads procfs on Linux. Both stay on
-    // the blocking pool, with the owned child retained until its pipes are ready for adoption.
-    #[cfg(target_os = "macos")]
+    // Spawning takes the fork lock, and observing the birth reads the kernel's process table.
+    // Both stay on the blocking pool, with the owned child retained until its pipes are ready
+    // for adoption.
     let source = monitor.clone();
+    let placing = placement.clone();
     let mut spawned = off_actor::run(move || {
         let mut command = command.into_std();
-        #[cfg(target_os = "macos")]
         let (child, nice) = {
             use std::os::unix::process::CommandExt as _;
             let (gate, held) = super::process_fence::leader_gate().map_err(|error| {
@@ -3162,23 +3374,13 @@ async fn spawn_fenced(
             unsafe {
                 command.pre_exec(move || hold.hold());
             }
-            spawn_observed(command, held, gate, &source, nice)
-                .map(|(child, nice)| (child, Some(nice)))
-                .map_err(|error| match error {
-                    HeldSpawnError::Spawn(error) => {
-                        map_exec_error(ExecError::from(classify_spawn_error(error)))
-                    }
-                    HeldSpawnError::Priority(failure) => CowshedError::priority(failure),
-                })?
+            spawn_observed(command, held, gate, &source, &placing).map_err(|error| match error {
+                HeldSpawnError::Spawn(error) => {
+                    map_exec_error(ExecError::from(classify_spawn_error(error)))
+                }
+                HeldSpawnError::Priority(failure) => CowshedError::priority(failure),
+            })?
         };
-        // The cgroup, entered before exec, carries the child's class on Linux.
-        #[cfg(not(target_os = "macos"))]
-        let (child, nice) = (
-            command
-                .spawn_locked()
-                .map_err(|error| map_exec_error(ExecError::from(classify_spawn_error(error))))?,
-            None,
-        );
         off_actor::Spawned::new(child, nice)
     })
     .await?;
@@ -3210,7 +3412,6 @@ async fn spawn_fenced(
         .ok_or_else(|| CowshedError::internal("spawned process has no stderr pipe"))
         .and_then(|stderr| tokio::process::ChildStderr::from_std(stderr).map_err(pipe))?;
     let fence = spawned.adopt();
-    let (stdin_sender, stdin_receiver) = mpsc::channel(1);
     tokio::spawn(run_system_stdin(
         job_id,
         stdin,
@@ -3223,40 +3424,348 @@ async fn spawn_fenced(
         stdout,
         events.clone(),
     ));
-    tokio::spawn(run_system_output(
+    tokio::spawn(run_system_output_with_prefix(
         job_id,
         StreamKind::Stderr,
         stderr,
-        events.clone(),
+        stderr_prefix,
+        events,
     ));
-    let watcher = std::sync::Arc::clone(&fence);
-    tokio::spawn(async move {
-        let event = match watcher.exited().await {
-            Ok(exit) => ProcessEvent::Exited { job_id, exit },
-            Err(error) => {
-                // The child's end was not observed, so it may still be running. Kill the
-                // group before reporting: a job that cannot be observed must not be left
-                // alive behind a terminal record.
-                let _ = watcher.signal(libc::SIGKILL);
-                ProcessEvent::WaitFailed { job_id, error }
+    Ok((fence, process, nice))
+}
+
+struct DeferredOneShot {
+    job_id: JobId,
+    sandbox: SandboxConfig,
+    profile: ChildProfile,
+    cwd: PathBuf,
+    argv: Vec<OsString>,
+    environment: BTreeMap<OsString, OsString>,
+    placement: CommandPlacement,
+    monitor: ProcessMonitor,
+    scratch: std::sync::Arc<super::scratch::ScratchClient>,
+}
+
+enum DeferredControlState {
+    Pending { pending_signals: Vec<ProcessSignal> },
+    Running { fence: ChildFence },
+    Finished,
+}
+
+struct DeferredOneShotControl {
+    state: std::sync::Mutex<DeferredControlState>,
+    signalled: tokio::sync::Notify,
+}
+
+impl DeferredOneShotControl {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(DeferredControlState::Pending {
+                pending_signals: Vec::new(),
+            }),
+            signalled: tokio::sync::Notify::new(),
+        }
+    }
+
+    fn signal(&self, placement: &CommandPlacement, signal: ProcessSignal) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match &mut *state {
+            DeferredControlState::Pending { pending_signals } => {
+                pending_signals.push(signal);
+                self.signalled.notify_waiters();
+                Ok(())
+            }
+            DeferredControlState::Running { fence } => placement.signal(fence, signal),
+            DeferredControlState::Finished => Ok(()),
+        }
+    }
+
+    fn publish(&self, fence: ChildFence, placement: &CommandPlacement) -> Result<()> {
+        let pending = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match std::mem::replace(
+                &mut *state,
+                DeferredControlState::Running {
+                    fence: fence.clone(),
+                },
+            ) {
+                DeferredControlState::Pending { pending_signals } => pending_signals,
+                other => {
+                    *state = other;
+                    Vec::new()
+                }
             }
         };
-        let _ = events.send(event).await;
-    });
-    Ok(Box::new(SystemRunningProcess {
-        fence,
-        process,
+        for signal in pending {
+            placement.signal(&fence, signal)?;
+        }
+        Ok(())
+    }
+
+    fn has_pending_signal(&self) -> bool {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        matches!(
+            &*state,
+            DeferredControlState::Pending { pending_signals } if !pending_signals.is_empty()
+        )
+    }
+
+    fn finish(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *state = DeferredControlState::Finished;
+    }
+}
+
+struct DeferredOneShotProcess {
+    stdin: StdinLane,
+    control: std::sync::Arc<DeferredOneShotControl>,
+    _release: oneshot::Sender<()>,
+    placement: CommandPlacement,
+    monitor: ProcessMonitor,
+}
+
+impl RunningProcess for DeferredOneShotProcess {
+    fn membership(&self) -> Option<&JobMembership> {
+        self.placement.membership()
+    }
+
+    fn process(&self) -> Option<&OwnedProcess> {
+        None
+    }
+
+    fn nice(&self) -> Option<i32> {
+        None
+    }
+
+    fn observations(&self) -> Option<&ProcessMonitor> {
+        Some(&self.monitor)
+    }
+
+    fn try_write_stdin(&mut self, bytes: Bytes) -> Result<bool> {
+        self.stdin.try_write(bytes)
+    }
+
+    fn close_stdin(&mut self) -> bool {
+        self.stdin.close()
+    }
+
+    fn end_stdin(&mut self) {
+        self.stdin.end();
+    }
+
+    fn signal_process_tree(&mut self, signal: ProcessSignal) -> Result<()> {
+        self.control.signal(&self.placement, signal)
+    }
+}
+
+fn spawn_deferred_one_shot(
+    deferred: DeferredOneShot,
+    events: mpsc::Sender<ProcessEvent>,
+) -> Box<dyn RunningProcess> {
+    let (stdin_sender, stdin_receiver) = mpsc::channel(1);
+    let control = std::sync::Arc::new(DeferredOneShotControl::new());
+    let (release, released) = oneshot::channel();
+    let placement = deferred.placement.clone();
+    let monitor = deferred.monitor.clone();
+    tokio::spawn(run_deferred_one_shot(
+        deferred,
+        stdin_receiver,
+        std::sync::Arc::clone(&control),
+        released,
+        events,
+    ));
+    Box::new(DeferredOneShotProcess {
         stdin: StdinLane::new(stdin_sender),
-        nice,
-        #[cfg(target_os = "linux")]
-        cgroup,
-        #[cfg(target_os = "macos")]
+        control,
+        _release: release,
+        placement,
         monitor,
-    }))
+    })
+}
+
+async fn run_deferred_one_shot(
+    mut deferred: DeferredOneShot,
+    stdin_receiver: mpsc::Receiver<SystemStdin>,
+    control: std::sync::Arc<DeferredOneShotControl>,
+    mut released: oneshot::Receiver<()>,
+    events: mpsc::Sender<ProcessEvent>,
+) {
+    let job_id = deferred.job_id;
+    let cancelled = control.signalled.notified();
+    let acquired = if control.has_pending_signal() {
+        None
+    } else {
+        tokio::select! {
+            outcome = deferred.scratch.acquire(&deferred.sandbox) => Some(outcome),
+            _ = cancelled => None,
+        }
+    };
+    let Some(acquired) = acquired else {
+        control.finish();
+        for stream in [StreamKind::Stdout, StreamKind::Stderr] {
+            let _ = events
+                .send(ProcessEvent::OutputEof { job_id, stream })
+                .await;
+        }
+        let _ = events
+            .send(ProcessEvent::LaunchFailed {
+                job_id,
+                error: CowshedError::conflict(
+                    "job cancelled before scratch provider answered",
+                    "retry the command",
+                ),
+            })
+            .await;
+        return;
+    };
+
+    let (scratch_lease, stderr_prefix) = match acquired {
+        super::scratch::ScratchOutcome::Lease(lease) => {
+            deferred.environment.insert(
+                OsString::from("TMPDIR"),
+                lease.directory().as_os_str().to_owned(),
+            );
+            (Some(lease), None)
+        }
+        super::scratch::ScratchOutcome::Fallback { reason } => {
+            let prefix = deferred
+                .scratch
+                .take_notice(&reason, &deferred.sandbox.exec_temp_dir)
+                .map(|line| Bytes::from(format!("{line}\n")));
+            (None, prefix)
+        }
+    };
+
+    let scratch_dir = scratch_lease
+        .as_ref()
+        .map(|lease| lease.directory().to_path_buf());
+    let sandbox = deferred.sandbox;
+    let profile = deferred.profile;
+    let cwd = deferred.cwd;
+    let argv = deferred.argv;
+    let plan = off_actor::run(move || {
+        one_shot_plan_with_scratch(&sandbox, &profile, scratch_dir.as_deref(), cwd, argv)
+    })
+    .await;
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(error) => {
+            control.finish();
+            if let Some(bytes) = stderr_prefix {
+                let _ = events
+                    .send(ProcessEvent::Output {
+                        job_id,
+                        stream: StreamKind::Stderr,
+                        bytes,
+                    })
+                    .await;
+            }
+            for stream in [StreamKind::Stdout, StreamKind::Stderr] {
+                let _ = events
+                    .send(ProcessEvent::OutputEof { job_id, stream })
+                    .await;
+            }
+            let _ = events
+                .send(ProcessEvent::LaunchFailed { job_id, error })
+                .await;
+            if let Some(lease) = scratch_lease {
+                lease.settle().await;
+            }
+            return;
+        }
+    };
+
+    let spawned = spawn_fenced_child(
+        tokio::process::Command::from(sandboxed_command(&plan, &deferred.environment)),
+        job_id,
+        &deferred.placement,
+        &deferred.monitor,
+        stdin_receiver,
+        stderr_prefix,
+        events.clone(),
+    )
+    .await;
+    let (fence, process, nice) = match spawned {
+        Ok(parts) => parts,
+        Err(error) => {
+            control.finish();
+            for stream in [StreamKind::Stdout, StreamKind::Stderr] {
+                let _ = events
+                    .send(ProcessEvent::OutputEof { job_id, stream })
+                    .await;
+            }
+            let _ = events
+                .send(ProcessEvent::LaunchFailed { job_id, error })
+                .await;
+            if let Some(lease) = scratch_lease {
+                lease.settle().await;
+            }
+            return;
+        }
+    };
+
+    if let Err(error) = control.publish(fence.clone(), &deferred.placement) {
+        let _ = events
+            .send(ProcessEvent::SignalFailed { job_id, error })
+            .await;
+    }
+    let _ = events
+        .send(ProcessEvent::Started {
+            job_id,
+            process,
+            nice,
+        })
+        .await;
+
+    let exited = tokio::select! {
+        result = fence.exited() => {
+            let event = match result {
+                Ok(exit) => ProcessEvent::Exited { job_id, exit },
+                Err(error) => {
+                    let _ = fence.signal(libc::SIGKILL);
+                    ProcessEvent::WaitFailed { job_id, error }
+                }
+            };
+            let _ = events.send(event).await;
+            true
+        }
+        _ = &mut released => false,
+    };
+
+    if exited {
+        // Wait until the actor finishes retiring any remaining descendants and drops the job's
+        // RunningProcess handle before releasing the leader and settling scratch.
+        let _ = released.await;
+    } else {
+        // Supervisor dropped while the child was still running; wait for it to finish before
+        // settling the scratch provider.
+        let _ = fence.wait().await;
+    }
+    control.finish();
+    if let Err(error) = fence.release() {
+        cowshed_os::eprintln!(
+            "cowshed: cannot reap the sandbox process {}: {error}",
+            fence.birth().pid()
+        );
+    }
+    if let Some(lease) = scratch_lease {
+        lease.settle().await;
+    }
 }
 
 /// Why a held one-shot spawn did not release a command.
-#[cfg(target_os = "macos")]
 enum HeldSpawnError {
     /// The spawn, or the observation fence around it, failed.
     Spawn(io::Error),
@@ -3265,16 +3774,16 @@ enum HeldSpawnError {
 }
 
 /// std::Command waits for exec, so spawn and observation run concurrently while the child
-/// is held. While it is held the observer attaches and its nice is placed; a failed attachment
-/// or placement fails the exec, so no workload is released unobserved or at the wrong nice.
-#[cfg(target_os = "macos")]
+/// is held. While it is held the observer attaches and `placement` places it; a failed attachment
+/// or placement fails the exec, so no workload is released unobserved or misplaced. Answers the
+/// child with the nice it was observed at, where its placement is a nice.
 fn spawn_observed(
     mut command: std::process::Command,
     held: super::process_fence::HeldEnds,
     gate: super::process_fence::LeaderGate,
     monitor: &ProcessMonitor,
-    nice: i32,
-) -> std::result::Result<(std::process::Child, i32), HeldSpawnError> {
+    placement: &CommandPlacement,
+) -> std::result::Result<(std::process::Child, Option<i32>), HeldSpawnError> {
     std::thread::scope(|scope| {
         let spawning = scope.spawn(move || {
             let child = command.spawn_locked();
@@ -3284,7 +3793,7 @@ fn spawn_observed(
         let mut placed = None;
         let observed = gate.observe(|pid| {
             monitor.watch(pid).map_err(io::Error::other)?;
-            let placement = super::placement::macos::place_nice(pid, nice);
+            let placement = placement.place(pid);
             let refused = placement
                 .as_ref()
                 .err()
@@ -3443,23 +3952,20 @@ impl StdinLane {
 }
 
 struct SystemRunningProcess {
-    fence: std::sync::Arc<ChildFence>,
+    fence: ChildFence,
     /// The command as this process observed it right after spawning it.
     process: OwnedProcess,
     stdin: StdinLane,
-    /// The nice the command was observed at once placed; none on Linux, where the job's cgroup
-    /// carries its class.
+    /// The nice the command was observed at once placed; none where its placement is no nice.
     nice: Option<i32>,
-    #[cfg(target_os = "linux")]
-    cgroup: Arc<super::job_cgroup::JobCgroup>,
-    #[cfg(target_os = "macos")]
+    /// Where the command was placed, which says where the job's signals go.
+    placement: CommandPlacement,
     monitor: ProcessMonitor,
 }
 
 impl RunningProcess for SystemRunningProcess {
-    #[cfg(target_os = "linux")]
-    fn cgroup(&self) -> Option<&Arc<super::job_cgroup::JobCgroup>> {
-        Some(&self.cgroup)
+    fn membership(&self) -> Option<&JobMembership> {
+        self.placement.membership()
     }
 
     fn process(&self) -> Option<&OwnedProcess> {
@@ -3470,7 +3976,6 @@ impl RunningProcess for SystemRunningProcess {
         self.nice
     }
 
-    #[cfg(target_os = "macos")]
     fn observations(&self) -> Option<&ProcessMonitor> {
         Some(&self.monitor)
     }
@@ -3488,21 +3993,7 @@ impl RunningProcess for SystemRunningProcess {
     }
 
     fn signal_process_tree(&mut self, signal: ProcessSignal) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        {
-            match signal {
-                ProcessSignal::Term => self.cgroup.terminate(),
-                ProcessSignal::Kill => self.cgroup.kill(),
-            }
-            .map_err(cgroup_error)
-        }
-        #[cfg(not(target_os = "linux"))]
-        self.fence
-            .signal(match signal {
-                ProcessSignal::Term => libc::SIGTERM,
-                ProcessSignal::Kill => libc::SIGKILL,
-            })
-            .map_err(crate::runtime::child_fence::NotSignalled::into_error)
+        self.placement.signal(&self.fence, signal)
     }
 }
 
@@ -3563,11 +4054,35 @@ pub(super) async fn run_system_stdin<W>(
 pub(super) async fn run_system_output<R>(
     job_id: JobId,
     stream: StreamKind,
-    mut reader: R,
+    reader: R,
     events: mpsc::Sender<ProcessEvent>,
 ) where
     R: AsyncRead + Unpin,
 {
+    run_system_output_with_prefix(job_id, stream, reader, None, events).await;
+}
+
+async fn run_system_output_with_prefix<R>(
+    job_id: JobId,
+    stream: StreamKind,
+    mut reader: R,
+    prefix: Option<Bytes>,
+    events: mpsc::Sender<ProcessEvent>,
+) where
+    R: AsyncRead + Unpin,
+{
+    if let Some(bytes) = prefix
+        && events
+            .send(ProcessEvent::Output {
+                job_id,
+                stream,
+                bytes,
+            })
+            .await
+            .is_err()
+    {
+        return;
+    }
     let mut buffer = vec![0_u8; PROCESS_IO_CHUNK];
     loop {
         match reader.read(&mut buffer).await {
@@ -3601,6 +4116,9 @@ pub struct WorkspaceSupervisorHandle {
     /// Where the actor publishes its liveness; `None` for a handle whose calls another process's
     /// supervisor answers ([`super::supervisor_socket::connect`]).
     liveness: Option<LivenessSlot>,
+    /// Wakes the local supervisor's `gate-watch` client when the gateway sends `Request::Hello`
+    /// (on supervisor start or gateway re-adoption), avoiding any retry timer.
+    gate_watch_hello: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl std::fmt::Debug for WorkspaceSupervisorHandle {
@@ -3621,6 +4139,7 @@ impl WorkspaceSupervisorHandle {
             authority,
             commands,
             liveness: None,
+            gate_watch_hello: None,
         }
     }
 
@@ -3630,6 +4149,16 @@ impl WorkspaceSupervisorHandle {
             authority,
             commands: self.commands.clone(),
             liveness: self.liveness.clone(),
+            gate_watch_hello: self.gate_watch_hello.clone(),
+        }
+    }
+
+    /// Signal the local supervisor's `gate-watch` client that the gateway has reached this
+    /// supervisor with `hello` (start or re-adoption), so it opens or re-opens its watch without
+    /// a retry timer or actor round-trip.
+    pub fn gateway_hello(&self) {
+        if let Some(hello) = &self.gate_watch_hello {
+            hello.notify_one();
         }
     }
 
@@ -3637,11 +4166,11 @@ impl WorkspaceSupervisorHandle {
         &self.authority
     }
 
-    /// What the actor last published of itself (05_gateway.md, "Deadlines"), read without a
-    /// round trip through it, so a turn waiting on the blocking pool never delays it. Refused
-    /// for a handle to another process's supervisor, which publishes nothing here, and once the
-    /// actor has stopped, since what it last published then says nothing more.
-    pub(super) fn liveness(&self) -> Result<Arc<Liveness>> {
+    /// Subscribe to the supervisor actor's published liveness snapshots (05_gateway.md, "Deadlines"
+    /// and "A land's gate takes tokens back") without a round trip through the actor, so a caller
+    /// waiting on state changes (such as token withdrawal or `PRIO_DARWIN_BG` transitions) awaits
+    /// `changed()` instead of polling. Refused for a remote handle and once the actor has stopped.
+    pub fn watch_liveness(&self) -> Result<tokio::sync::watch::Receiver<Arc<Liveness>>> {
         let Some(slot) = &self.liveness else {
             return Err(CowshedError::internal(
                 "a handle to another process's supervisor reads no published liveness",
@@ -3653,7 +4182,16 @@ impl WorkspaceSupervisorHandle {
                 "reattach the workspace",
             ));
         }
-        Ok(slot.load())
+        Ok(slot.watch())
+    }
+
+    /// What the actor last published of itself (05_gateway.md, "Deadlines"), read without a
+    /// round trip through it, so a turn waiting on the blocking pool never delays it. Refused
+    /// for a handle to another process's supervisor, which publishes nothing here, and once the
+    /// actor has stopped, since what it last published then says nothing more.
+    pub(super) fn liveness(&self) -> Result<Arc<Liveness>> {
+        let rx = self.watch_liveness()?;
+        Ok(Arc::clone(&rx.borrow()))
     }
 
     /// How this supervisor's job-span writer has fared, once every span row queued before the
@@ -3715,6 +4253,7 @@ impl WorkspaceSupervisorHandle {
             authority,
             commands: self.commands.clone(),
             liveness: self.liveness.clone(),
+            gate_watch_hello: self.gate_watch_hello.clone(),
         })
     }
 
@@ -3887,7 +4426,6 @@ impl WorkspaceSupervisorHandle {
         })
         .await
     }
-    #[cfg(target_os = "macos")]
     pub(super) async fn subtree_handle(
         &self,
         peer: super::job_groups::Process,
@@ -3896,7 +4434,6 @@ impl WorkspaceSupervisorHandle {
             .await
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) async fn retire_descendants(
         &self,
         peer: super::job_groups::Process,
@@ -4110,7 +4647,6 @@ impl WorkspaceSupervisorHandle {
     /// ([`NxDaemonKeeper`]), so no daemon outlives the supervisor that watched it. Only the
     /// process serving a supervisor asks, to retire it; that serving host is the macOS native
     /// project host.
-    #[cfg(target_os = "macos")]
     pub async fn idle(&self) -> Result<bool> {
         self.call(|reply| Command::Idle { reply }).await
     }
@@ -4121,6 +4657,17 @@ impl WorkspaceSupervisorHandle {
     /// of the supervisor in this process; a remote handle refuses it.
     pub async fn nx_daemon_keeper(&self) -> Result<Option<super::NxKeeperState>> {
         self.call(|reply| Command::NxDaemonKeeper { reply }).await
+    }
+
+    /// The runtime this workspace's land helper jobs run, `node` or `bun`
+    /// ([`super::job_program::script_runtime`]), looked up on the PATH its read-write jobs get
+    /// (16_build_volumes.md, Land 5.3). Refused, naming the PATH, when none of them can run.
+    pub async fn script_runtime(&self) -> Result<crate::api::dto::CommandArg> {
+        self.call(|reply| Command::ScriptRuntime {
+            authority: self.authority.clone(),
+            reply,
+        })
+        .await
     }
 
     /// Stop the shed's Nx daemon keeper from starting a daemon until the shed is used again, and
@@ -4223,9 +4770,15 @@ impl WorkspaceSupervisor {
             config.artifacts.clone(),
             config.census.clone(),
         )?;
+        let scratch = config
+            .scratch
+            .clone()
+            .map(|scratch| std::sync::Arc::new(super::scratch::ScratchClient::new(scratch)));
         let spawner = match config.shell_host.clone() {
-            Some(program) => SystemSpawnSink::with_shell_host(program, config.shell_pool),
-            None => SystemSpawnSink::default(),
+            Some(program) => {
+                SystemSpawnSink::with_shell_host_and_scratch(program, config.shell_pool, scratch)
+            }
+            None => SystemSpawnSink::with_scratch(scratch),
         };
         Self::start_with_sinks(
             config,
@@ -4248,10 +4801,12 @@ impl WorkspaceSupervisor {
         let (events, event_receiver) = mpsc::channel(config.event_capacity);
         let job_spans = config.telemetry_root.map(JobSpanPublisher::start);
         let (liveness, published) = LivenessWriter::new(&config.authority);
+        let gate_watch_hello = Arc::new(tokio::sync::Notify::new());
         let handle = WorkspaceSupervisorHandle {
             authority: config.authority.clone(),
             commands,
             liveness: Some(published),
+            gate_watch_hello: Some(Arc::clone(&gate_watch_hello)),
         };
         let nx_daemon = NxDaemonKeeper::for_role(
             WorkspaceRole::for_name(&config.authority.workspace),
@@ -4295,12 +4850,26 @@ impl WorkspaceSupervisor {
                 None
             }
         };
+        let gate_watch_socket = policy
+            .ceiling()
+            .store_root
+            .join(crate::storage::bootstrap::GATEWAY_SOCKET_NAME);
+        let gate_watch_ledger = group_ledger
+            .as_ref()
+            .map(|writer| writer.path().to_path_buf());
+        let gate_watch = gate_priority::GateWatchClient::start(
+            gate_watch_socket,
+            gate_watch_ledger,
+            gate_watch_hello,
+            events.clone(),
+        );
         let mut actor = SupervisorActor {
             lifecycle_journal,
             authority: config.authority,
             workspace_root: config.workspace_root,
             default_cwd: config.default_cwd,
             policy,
+            host_job_path: config.host_job_path,
             build_volume_layout: config.build_volume_layout,
             volume_labels: config.volume_labels,
             workspace_volume: config.workspace_volume,
@@ -4340,10 +4909,16 @@ impl WorkspaceSupervisor {
             admission: super::job_admission::Admission::default(),
             admission_effects: VecDeque::new(),
             pressure: config.memory_pressure.open(),
+            #[cfg(target_os = "macos")]
+            host_cpu: config.host_cpu.open(),
             turns: 0,
             caller_keys: std::collections::HashMap::new(),
             output_quota: config.artifacts.combined_output_quota_bytes,
             holds: BTreeMap::new(),
+            gate_watch,
+            gate_active: false,
+            mbx_inspection_in_flight: false,
+            past_first_band: BTreeSet::new(),
         };
         // Whatever the checkout's volumes were cloned from, they are named for it from here.
         let build = actor.policy.ceiling().build_volume_mount.clone();
@@ -4440,12 +5015,10 @@ pub(super) enum Command {
         every: SampleInterval,
         reply: oneshot::Sender<Result<JobProcessStream>>,
     },
-    #[cfg(target_os = "macos")]
     SubtreeHandle {
         peer: super::job_groups::Process,
         reply: oneshot::Sender<Result<JobSubtreeAdmission>>,
     },
-    #[cfg(target_os = "macos")]
     RetireDescendants {
         peer: super::job_groups::Process,
         handle: JobSubtreeHandle,
@@ -4544,7 +5117,6 @@ pub(super) enum Command {
         reply: oneshot::Sender<Result<WorkspaceAuthoritySnapshot>>,
     },
     /// Whether no named session is open and no job is running.
-    #[cfg(target_os = "macos")]
     Idle {
         reply: oneshot::Sender<Result<bool>>,
     },
@@ -4556,6 +5128,11 @@ pub(super) enum Command {
     StopNxKeeper {
         authority: WorkspaceAuthoritySnapshot,
         reply: oneshot::Sender<Result<()>>,
+    },
+    /// The runtime a land helper job of the workspace runs.
+    ScriptRuntime {
+        authority: WorkspaceAuthoritySnapshot,
+        reply: oneshot::Sender<Result<crate::api::dto::CommandArg>>,
     },
 }
 
@@ -4577,9 +5154,7 @@ impl Command {
             Self::Resources { .. } => "resources",
             Self::Processes { .. } => "processes",
             Self::ProcessEvents { .. } => "process-events",
-            #[cfg(target_os = "macos")]
             Self::SubtreeHandle { .. } => "subtree-handle",
-            #[cfg(target_os = "macos")]
             Self::RetireDescendants { .. } => "retire-descendants",
             Self::AsIs { .. } => "as-is",
             Self::ShellPool { .. } => "shell-pool",
@@ -4598,9 +5173,9 @@ impl Command {
             Self::Retire { .. } => "retire",
             Self::NameBuildVolume { .. } => "name-build-volume",
             Self::CurrentAuthority { .. } => "current-authority",
-            #[cfg(target_os = "macos")]
             Self::Idle { .. } => "idle",
             Self::NxDaemonKeeper { .. } => "nx-daemon-keeper",
+            Self::ScriptRuntime { .. } => "script-runtime",
             Self::StopNxKeeper { .. } => "stop-nx-keeper",
         }
     }
@@ -4652,7 +5227,6 @@ enum KillReason {
     CpuAdmission,
     /// Ended at critical host memory pressure (05_gateway.md "Memory pressure"); macOS only: on
     /// Linux each job's cgroup ceilings bound its memory.
-    #[cfg(target_os = "macos")]
     Memory,
 }
 
@@ -5042,9 +5616,9 @@ struct JobStateRecord {
     started_at: Instant,
     process: Option<Box<dyn RunningProcess>>,
     retirement: RetirementState,
-    /// Admission owns membership even while the job is queued or its spawn was refused.
-    #[cfg(target_os = "linux")]
-    cgroup: Option<Arc<super::job_cgroup::JobCgroup>>,
+    /// The job's kernel membership, where the platform has one. Admission owns it even while the
+    /// job is queued or its spawn was refused.
+    membership: Option<JobMembership>,
     stdout: VecDeque<Bytes>,
     stderr: VecDeque<Bytes>,
     /// Each stream's counts as its chunks were admitted; their bytes are the read cursors.
@@ -5067,10 +5641,8 @@ struct JobStateRecord {
     /// What the job's resource reads answer: nothing before it owns a process, live samples
     /// while it does, its terminal sample -- or why that failed -- once it ended.
     sampling: Sampling,
-    #[cfg(target_os = "macos")]
     monitor: Option<ProcessMonitor>,
     /// The keeper's foreground Nx daemon: its plugin workers end with it (04_sandbox.md).
-    #[cfg(target_os = "macos")]
     kept_nx_daemon: bool,
     /// The job's volumes as its admission found them, immediately before its first process was
     /// dispatched: every sample's volume deltas count from here, activation and command alike.
@@ -5106,6 +5678,22 @@ struct JobStateRecord {
     /// What the actor keeps of a caller-owned job in place of its records; `None` for a job
     /// cowshed records.
     caller: Option<CallerOwned>,
+    /// Whether this job is a land's gate (`ExecClass::Gate` with `lander: Some(_)`) registered on
+    /// the gateway's `gate-watch`.
+    is_land_gate: bool,
+    /// Unix epoch milliseconds stamped in `MBX_SCHEDULER_JOB_STARTED_MS` when the job spawned.
+    mbx_started_ms: Option<u64>,
+    /// Active fifo token drainer while a land's gate runs and this job is withdrawn from.
+    token_drainer: Option<super::job_cpu::FifoDrainer>,
+    /// Total token bytes drained from this job's fifo during the current land's gate span.
+    tokens_withdrawn: usize,
+    /// Completed `PRIO_DARWIN_BG` clear transitions for this job.
+    darwinbg_cleared: u64,
+    /// Completed macOS `PRIO_DARWIN_BG` evaluation windows for this job.
+    darwinbg_windows: u64,
+    /// macOS `PRIO_DARWIN_BG` measurement window and active set for this job during a land's gate.
+    #[cfg(target_os = "macos")]
+    darwinbg: Option<gate_priority::JobDarwinBg>,
 }
 
 /// Process, volume and CPU claims remain held through draining and every refusal.
@@ -5147,7 +5735,11 @@ enum CpuStanding {
     /// Cancelled while queued: nothing ever spawned.
     Withdrawn,
     /// The jobserver the command runs with, held until the job concludes, whatever ends it.
-    Admitted { jobserver: OffActor<Jobserver> },
+    Admitted {
+        jobserver: OffActor<Jobserver>,
+        #[cfg(target_os = "macos")]
+        granted_tokens: std::num::NonZeroUsize,
+    },
     /// Holding nothing: the admission failed, or the job concluded and let its jobserver go.
     Settled,
 }
@@ -5270,7 +5862,6 @@ impl JobStateRecord {
         if self.settled() {
             return Err(self.observation_ended());
         }
-        #[cfg(target_os = "macos")]
         if let Some(monitor) = &self.monitor {
             return monitor.tree();
         }
@@ -5286,7 +5877,6 @@ impl JobStateRecord {
             let _ = reply.send(Err(self.observation_ended()));
             return;
         }
-        #[cfg(target_os = "macos")]
         if let Some(monitor) = &self.monitor {
             let monitor = monitor.clone();
             tokio::spawn(async move {
@@ -5294,8 +5884,6 @@ impl JobStateRecord {
             });
             return;
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = every;
         let _ = reply.send(Err(process_observation_unavailable(self.info.job_id)));
     }
 
@@ -5337,23 +5925,10 @@ fn observation_released(job_id: JobId) -> CowshedError {
 }
 
 fn process_observation_unavailable(job_id: JobId) -> CowshedError {
-    #[cfg(target_os = "macos")]
-    {
-        CowshedError::conflict(
-            format!("job {} has no native process observation yet", job_id.get()),
-            "read its processes once its native command has started",
-        )
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        CowshedError::environment_missing(
-            format!(
-                "job {} has no placed Linux native observer: the selected ptrace source is not wired to this supervisor",
-                job_id.get()
-            ),
-            "use a Linux execution substrate with the selected ptrace source and its source-owned reaper",
-        )
-    }
+    CowshedError::conflict(
+        format!("job {} has no native process observation yet", job_id.get()),
+        "read its processes once its native command has started",
+    )
 }
 
 enum GroupLedgerFinish {
@@ -5437,6 +6012,8 @@ struct SupervisorActor {
     default_cwd: Option<WorkspacePath>,
     /// The sandbox of the authority served, rendered once when it was taken.
     policy: SandboxPolicy,
+    /// See [`WorkspaceSupervisorConfig::host_job_path`].
+    host_job_path: HostJobPath,
     build_volume_layout: Option<crate::build_volume::BuildVolumeLayout>,
     /// See [`WorkspaceSupervisorConfig::volume_labels`].
     volume_labels: Option<VolumeLabels>,
@@ -5488,6 +6065,9 @@ struct SupervisorActor {
     admission_effects: VecDeque<super::job_admission::Effect>,
     /// The host's memory pressure, as the kernel reports it.
     pressure: crate::host_pressure::Feed,
+    /// The host's cumulative CPU ticks for macOS `PRIO_DARWIN_BG` window decisions.
+    #[cfg(target_os = "macos")]
+    host_cpu: crate::host_cpu::Feed,
     /// Turns begun so far: a job's admission and spawn in one turn read the checkout once.
     turns: u64,
     /// The project's lifecycle-intent journal, which `asIs` judges (`None`: its store's layout
@@ -5501,6 +6081,14 @@ struct SupervisorActor {
     /// Each held job's hold on mbx's pool, from its reserve to its release; dropping one ends it
     /// (05_gateway.md "Held jobs").
     holds: BTreeMap<JobId, super::host_hold::Hold>,
+    /// Persistent bidirectional watch on the gateway's active land-gate state.
+    gate_watch: gate_priority::GateWatchClient,
+    /// Whether the gateway currently reports a land's gate active.
+    gate_active: bool,
+    /// Whether an off-actor `mbx stats --scheduler --json --activity` inspection is in flight.
+    mbx_inspection_in_flight: bool,
+    /// Interactive jobs already observed past their 120 s first band via mbx inspection.
+    past_first_band: BTreeSet<JobId>,
 }
 
 /// Runtime teardown transfers the same jobs to one retirement worker. The actor joins for a
@@ -5517,18 +6105,15 @@ impl Drop for SupervisorActor {
             return;
         }
         let jobs = std::mem::take(&mut self.jobs);
-        #[cfg(target_os = "macos")]
         let observed: Vec<_> = jobs
             .iter()
             .filter_map(|(id, job)| job.monitor.as_ref().map(|monitor| (*id, monitor.clone())))
             .collect();
-        #[cfg(target_os = "linux")]
         let contained: Vec<_> = jobs
             .iter()
-            .filter_map(|(id, job)| job.cgroup.as_ref().map(|cgroup| (*id, Arc::clone(cgroup))))
+            .filter_map(|(id, job)| job.membership.clone().map(|membership| (*id, membership)))
             .collect();
         let report_retained = || {
-            #[cfg(target_os = "macos")]
             for (id, monitor) in &observed {
                 cowshed_os::eprintln!(
                     "cowshed: retained job {} observed lives {:?}",
@@ -5536,14 +6121,8 @@ impl Drop for SupervisorActor {
                     monitor.running_lives()
                 );
             }
-            #[cfg(target_os = "linux")]
-            for (id, cgroup) in &contained {
-                cowshed_os::eprintln!(
-                    "cowshed: retained job {} cgroup {:?} at {}",
-                    id.get(),
-                    cgroup.identity(),
-                    cgroup.path().display()
-                );
+            for (id, membership) in &contained {
+                cowshed_os::eprintln!("cowshed: retained job {} {membership}", id.get());
             }
         };
         let inherited = std::mem::take(&mut self.inherited_groups);
@@ -5628,10 +6207,7 @@ fn job_group_claims(
         .filter(|(_, job)| !job.settled() || job.wait_failure.is_some())
         .filter_map(|(job_id, job)| {
             let leader = job.birth.as_ref()?.leader()?;
-            #[cfg(target_os = "macos")]
             let members = job.monitor.as_ref().map(ProcessMonitor::running_lives);
-            #[cfg(not(target_os = "macos"))]
-            let members = None;
             Some(super::job_groups::JobGroupClaim {
                 job_id: job_id.get(),
                 leader,
@@ -5644,7 +6220,7 @@ fn job_group_claims(
 /// exit proof or a successful durable handoff of its refreshed observed membership.
 fn retire_dropped_jobs(
     mut jobs: BTreeMap<JobId, JobStateRecord>,
-    ledger: Option<&super::job_groups::Recorder>,
+    ledger: Option<&mut super::job_groups::Recorder>,
     inherited: Vec<super::job_groups::UnresolvedGroup>,
     grace: Duration,
 ) -> std::io::Result<()> {
@@ -5659,33 +6235,27 @@ fn retire_dropped_jobs(
             }
             continue;
         }
-        #[cfg(target_os = "linux")]
-        if let Some(cgroup) = &job.cgroup {
-            let retired = cgroup
-                .retire(grace, cowshed_os::deadline::REAP)
-                .and_then(|_| cgroup.finish(cowshed_os::deadline::REAP));
+        if let Some(membership) = &job.membership {
+            let retired = membership.retire(grace).and_then(|_| membership.finish());
             match retired {
-                Ok(_) => {
+                Ok(()) => {
                     jobs.remove(&id);
                 }
                 Err(error) => {
                     cowshed_os::eprintln!(
-                        "cowshed: job {} membership remains unproven during supervisor drop: {error}; retained cgroup {:?} at {}",
+                        "cowshed: job {} membership remains unproven during supervisor drop: {}; retained {membership}",
                         id.get(),
-                        cgroup.identity(),
-                        cgroup.path().display()
+                        error.message
                     );
                     refused.push(format!(
-                        "job {}: {error} (cgroup {:?} at {})",
+                        "job {}: {} ({membership})",
                         id.get(),
-                        cgroup.identity(),
-                        cgroup.path().display()
+                        error.message
                     ));
                 }
             }
             continue;
         }
-        #[cfg(target_os = "macos")]
         if let (Some(monitor), Some(birth)) = (&job.monitor, &job.birth) {
             match monitor.retire(birth.clone(), grace) {
                 Ok(_) => {
@@ -5769,12 +6339,22 @@ fn report_unsignalled(job: JobId, signalled: Result<()>) {
 fn unconcluded(
     jobs: &BTreeMap<JobId, JobStateRecord>,
 ) -> impl Iterator<Item = liveness::LiveJob> + Clone + '_ {
-    jobs.values()
-        .filter(|job| !job.terminal())
-        .map(|job| liveness::LiveJob {
-            pulse: super::supervisor_socket::JobPulse::of(&job.info),
+    jobs.values().filter(|job| !job.terminal()).map(|job| {
+        #[cfg(target_os = "macos")]
+        let darwinbg_active = job.darwinbg.as_ref().is_some_and(|bg| bg.active);
+        #[cfg(not(target_os = "macos"))]
+        let darwinbg_active = false;
+        let gate_priority = JobGatePriority {
+            tokens_withdrawn: u32::try_from(job.tokens_withdrawn).unwrap_or(u32::MAX),
+            darwinbg_active,
+            darwinbg_cleared: job.darwinbg_cleared,
+            darwinbg_windows: job.darwinbg_windows,
+        };
+        liveness::LiveJob {
+            pulse: super::supervisor_socket::JobPulse::of(&job.info, gate_priority),
             class: job.info.class,
-        })
+        }
+    })
 }
 
 /// The refusal of a call made under an authority the supervisor does not serve.
@@ -5862,6 +6442,8 @@ impl SupervisorActor {
                 Wake::Membership => {
                     self.record_groups();
                     self.rerun_refused();
+                    #[cfg(target_os = "macos")]
+                    self.extend_darwinbg_for_new_lives().await;
                 }
                 Wake::Event(Some(event)) => self.handle_event(event).await,
                 Wake::Event(None) => break,
@@ -5920,7 +6502,7 @@ impl SupervisorActor {
     /// The turn `span` times ended: published with every job it left unconcluded, as a
     /// heartbeat about one reports it.
     fn end_turn(&mut self, span: cowshed_os::timing::Span) {
-        self.liveness.end(unconcluded(&self.jobs));
+        self.liveness.end(self.gate_active, unconcluded(&self.jobs));
         drop(span);
     }
 
@@ -5997,12 +6579,27 @@ impl SupervisorActor {
             .extend(self.admission.step(Instant::now(), event));
     }
 
+    fn observe_admission(&self, job: JobId, phase: super::job_admission::AdmissionObservation) {
+        if let Some(publisher) = &self.job_spans
+            && let Some(job) = self.jobs.get(&job)
+            && job.caller.is_none()
+            && !job.terminal()
+        {
+            publisher.record_admission(&job.info, phase);
+        }
+    }
+
     /// Carry out what the admission answered, in order ([`super::job_admission::Effect`]). An
     /// effect may tell the admission more -- a spawn, a failure that concludes its job -- whose
     /// answers queue behind it.
     async fn carry_out_admission(&mut self) {
         use super::job_admission::Effect;
         while let Some(effect) = self.admission_effects.pop_front() {
+            if self.job_spans.is_some()
+                && let Some((job, observed)) = effect.admission_observation()
+            {
+                self.observe_admission(job, observed);
+            }
             match effect {
                 Effect::Admit { job } => self.spawn_admitted(job).await,
                 Effect::WaitStarted { job, pressure } => {
@@ -6038,7 +6635,7 @@ impl SupervisorActor {
                     job,
                     cpus,
                     priority,
-                } => self.reserve_hold(job, cpus, priority),
+                } => self.reserve_hold(job, cpus, priority).await,
                 Effect::Release { job } => {
                     self.holds.remove(&job);
                 }
@@ -6076,11 +6673,8 @@ impl SupervisorActor {
                     )
                     .await;
                 }
-                #[cfg(target_os = "macos")]
+                // Only a critical level asks this, which a reading without one never reports.
                 Effect::EndForMemory { job, level } => self.end_for_memory(job, level).await,
-                // PSI has no Critical level, so a Linux report never ends a job for memory.
-                #[cfg(not(target_os = "macos"))]
-                Effect::EndForMemory { .. } => {}
             }
         }
     }
@@ -6109,7 +6703,7 @@ impl SupervisorActor {
     /// canonical mbx environment of the sandbox it was admitted under, named by the job's
     /// repository and command ([`super::host_hold::reservation_name`]). A hold that cannot start
     /// is refused at once.
-    fn reserve_hold(
+    async fn reserve_hold(
         &mut self,
         job_id: JobId,
         cpus: std::num::NonZeroUsize,
@@ -6124,7 +6718,10 @@ impl SupervisorActor {
             &sandbox.capabilities.contribution.env,
         );
         let name = super::host_hold::reservation_name(&pending.authority.repo_id, &pending.command);
-        match pool.reserve(job_id, &name, cpus, priority, self.events.clone()) {
+        match pool
+            .reserve(job_id, &name, cpus, priority, self.events.clone())
+            .await
+        {
             Ok(hold) => {
                 self.holds.insert(job_id, hold);
             }
@@ -6140,7 +6737,6 @@ impl SupervisorActor {
     /// work nobody waits on gives way before the host swaps every job (measured 2026-10-26: six
     /// acceptance runs of one repository put 5.9 of 7 GB in swap). The job fails `memory`, its
     /// stderr naming the level and its resident memory.
-    #[cfg(target_os = "macos")]
     async fn end_for_memory(
         &mut self,
         job_id: JobId,
@@ -6237,7 +6833,8 @@ impl SupervisorActor {
                 // waiting on the blocking pool, and its caller's `hold` is answered at once from
                 // what the actor published (11_shell.md, "Protocol").
                 if admitted.is_ok() {
-                    self.liveness.publish_jobs(unconcluded(&self.jobs));
+                    self.liveness
+                        .publish_jobs(self.gate_active, unconcluded(&self.jobs));
                 }
                 let _ = reply.send(admitted);
             }
@@ -6334,7 +6931,6 @@ impl SupervisorActor {
                 };
                 let _ = reply.send(result);
             }
-            #[cfg(target_os = "macos")]
             Command::SubtreeHandle { peer, reply } => {
                 let monitors: Vec<_> = self
                     .jobs
@@ -6367,7 +6963,6 @@ impl SupervisorActor {
                     let _ = reply.send(outcome);
                 });
             }
-            #[cfg(target_os = "macos")]
             Command::RetireDescendants {
                 peer,
                 handle,
@@ -6695,7 +7290,6 @@ impl SupervisorActor {
             Command::CurrentAuthority { reply } => {
                 let _ = reply.send(Ok(self.authority.clone()));
             }
-            #[cfg(target_os = "macos")]
             Command::Idle { reply } => {
                 let idle = self.named_sessions.is_empty()
                     && !self.has_user_jobs()
@@ -6714,6 +7308,27 @@ impl SupervisorActor {
                 }
             },
             Command::StopNxKeeper { authority, reply } => self.stop_nx_keeper(&authority, reply),
+            Command::ScriptRuntime { authority, reply } => {
+                let runtime = match self.validate_authority(&authority) {
+                    Ok(()) => on_job_path(
+                        &self.policy,
+                        &self.host_job_path,
+                        super::job_program::script_runtime,
+                    )
+                    .await
+                    .and_then(|found| {
+                        found.map_err(|missing| {
+                            CowshedError::environment_missing(
+                                format!("no runtime can run the land's Nx helpers: {missing}"),
+                                "give the workspace a `node` or a `bun`: its shell's, or one \
+                                     in the host's conventional installation directories",
+                            )
+                        })
+                    }),
+                    Err(error) => Err(error),
+                };
+                let _ = reply.send(runtime);
+            }
         }
     }
 
@@ -6722,13 +7337,61 @@ impl SupervisorActor {
         if !matches!(self.group_ledger_finish, GroupLedgerFinish::Idle) {
             return;
         }
+        let darwinbg = self.active_darwinbg_lives();
         if let Some(writer) = &self.group_ledger
-            && let Err(error) = writer.publish(job_group_claims(&self.jobs))
+            && let Err(error) = writer.publish(job_group_claims(&self.jobs), &darwinbg)
         {
             cowshed_os::eprintln!(
                 "cowshed: cannot queue process-group ledger {}: {error}",
                 writer.path().display()
             );
+        }
+    }
+
+    /// Collect every live process identity and pre-set ceiling currently held at `PRIO_DARWIN_BG`
+    /// across all jobs, sorted for deterministic ledger serialization.
+    fn active_darwinbg_lives(&self) -> Vec<super::job_groups::RecordedDarwinBgLife> {
+        #[cfg(target_os = "macos")]
+        {
+            let mut lives = Vec::new();
+            for job in self.jobs.values() {
+                if let Some(bg) = &job.darwinbg
+                    && bg.active
+                {
+                    lives.extend(bg.snapshot_applied());
+                }
+            }
+            lives.sort_unstable_by_key(|entry| (entry.pid, entry.birth.0));
+            lives
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Vec::new()
+        }
+    }
+
+    /// Flush the current claims and active `PRIO_DARWIN_BG` lives to `.groups` immediately,
+    /// bypassing the 1 s rate limit and awaiting disk publication before returning.
+    #[cfg(target_os = "macos")]
+    async fn flush_groups_darwinbg(&mut self) {
+        if !matches!(self.group_ledger_finish, GroupLedgerFinish::Idle) {
+            return;
+        }
+        let darwinbg = self.active_darwinbg_lives();
+        let Some(writer) = &self.group_ledger else {
+            return;
+        };
+        let path = writer.path().to_path_buf();
+        let pending = writer.publish_immediate(job_group_claims(&self.jobs), &darwinbg);
+        match pending.await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                cowshed_os::eprintln!(
+                    "cowshed: cannot flush PRIO_DARWIN_BG lives to {}: {error}",
+                    path.display()
+                );
+            }
+            Err(_) => {}
         }
     }
 
@@ -7146,7 +7809,7 @@ impl SupervisorActor {
                     Ok(())
                 }
             })?;
-        source.admit(request.class, request.scope)?;
+        source.admit(request.class, request.scope, request.lander)?;
         // The host boundary takes no session overlay a worker controls. Environment names do
         // not restrict execution; the public-name projection is applied only when recording.
         crate::api::dto::validate_host_gate_request(request.scope, session.is_some())?;
@@ -7317,6 +7980,7 @@ impl SupervisorActor {
             stderr_copy,
             admission_key: _,
             class: _,
+            lander,
             want: _,
             hold: _,
             scope: _,
@@ -7399,10 +8063,9 @@ impl SupervisorActor {
             .and_then(|value| {
                 JobId::new(value).map_err(|error| CowshedError::internal(error.to_string()))
             })?;
-        #[cfg(target_os = "linux")]
-        let cgroup = self
+        let membership = self
             .spawner
-            .admit_cgroup(&self.authority, job_id, scheduling.class())
+            .admit_membership(&self.authority, job_id, scheduling.class())
             .await?;
         // A caller-owned job is recorded by its caller (11_shell.md, "Caller-owned jobs"): no
         // record batch and no commitment here, only its key, kept in the actor.
@@ -7417,9 +8080,8 @@ impl SupervisorActor {
                         sink.admit(job_id, grant_revision, &recorded, admission, scheduling)
                     })
                     .await;
-                #[cfg(target_os = "linux")]
                 let admitted = match admitted {
-                    Err(error) => Err(refused_cgroup(error, cgroup.clone()).await),
+                    Err(error) => Err(refused_membership(error, membership.clone()).await),
                     recorded => recorded,
                 };
                 admitted?;
@@ -7456,9 +8118,7 @@ impl SupervisorActor {
                     sink.seal(job_id, JobState::Failed.into(), stdout_copy, stderr_copy)
                 })
                 .await;
-            #[cfg(target_os = "linux")]
-            let error = refused_cgroup(error, cgroup).await;
-            return Err(error);
+            return Err(refused_membership(error, membership).await);
         }
 
         let stdin_info = stdin_info(&stdin);
@@ -7476,9 +8136,7 @@ impl SupervisorActor {
                         })
                         .await;
                 }
-                #[cfg(target_os = "linux")]
-                let error = refused_cgroup(error, cgroup).await;
-                return Err(error);
+                return Err(refused_membership(error, membership).await);
             }
         };
         let trace = trace.unwrap_or_else(TraceContext::mint);
@@ -7565,13 +8223,13 @@ impl SupervisorActor {
         // The job's tree runs under a hold: its own, or the one its requester runs under.
         let held = matches!(ledger, super::job_admission::Ledger::Mbx { hold: Some(_) })
             || parent_jobserver.as_ref().is_some_and(|parent| parent.held);
+        let is_land_gate = scheduling.class() == ExecClass::Gate && lander.is_some();
         let job = JobStateRecord {
             info,
             started_at: Instant::now(),
             process: None,
             retirement: RetirementState::Unstarted,
-            #[cfg(target_os = "linux")]
-            cgroup,
+            membership,
             stdout: VecDeque::new(),
             stderr: VecDeque::new(),
             stdout_tally: StreamTally::default(),
@@ -7586,9 +8244,7 @@ impl SupervisorActor {
             conclusion: None,
             birth: None,
             sampling: Sampling::Unowned,
-            #[cfg(target_os = "macos")]
             monitor: None,
-            #[cfg(target_os = "macos")]
             kept_nx_daemon: false,
             volumes,
             output_limit: None,
@@ -7630,11 +8286,22 @@ impl SupervisorActor {
                 stderr_digest: Sha256::new(),
                 read: EndRead::default(),
             }),
+            is_land_gate,
+            mbx_started_ms: None,
+            token_drainer: None,
+            tokens_withdrawn: 0,
+            darwinbg_cleared: 0,
+            darwinbg_windows: 0,
+            #[cfg(target_os = "macos")]
+            darwinbg: None,
         };
         if let Some(kept) = caller_key {
             self.caller_keys.insert(kept.admission.key.clone(), kept);
         }
         self.jobs.insert(job_id, job);
+        if is_land_gate {
+            self.gate_watch.gate_start(job_id);
+        }
         self.admission_event(super::job_admission::Event::Requested {
             job: job_id,
             class: scheduling.class(),
@@ -7680,6 +8347,10 @@ impl SupervisorActor {
         else {
             return;
         };
+        self.observe_admission(
+            job_id,
+            super::job_admission::AdmissionObservation::JobserverSetup,
+        );
         let PendingSpawn {
             want,
             held,
@@ -7712,9 +8383,10 @@ impl SupervisorActor {
                 return;
             }
         };
+        let granted_tokens = jobserver.tokens();
         let cpu = CpuPlacement {
             fifo: jobserver.fifo().to_path_buf(),
-            tokens: jobserver.tokens(),
+            tokens: granted_tokens,
             class: job.info.class,
             held,
             started_ms: u64::try_from(
@@ -7724,15 +8396,14 @@ impl SupervisorActor {
                     .as_millis(),
             )
             .expect("milliseconds since 1970 fit u64"),
-            #[cfg(target_os = "macos")]
-            nice: super::placement::macos::nice_from(
-                super::placement::macos::own_nice(),
-                job.info.class,
-            ),
+            nice: super::placement::placed_nice(job.info.class),
         };
+        job.mbx_started_ms = Some(cpu.started_ms);
         job.info.state = JobState::Running;
         job.cpu = CpuStanding::Admitted {
             jobserver: OffActor::new(jobserver),
+            #[cfg(target_os = "macos")]
+            granted_tokens,
         };
         // Read before the job's first process is dispatched, so nothing it writes precedes its
         // baseline: a warm host may start the command before its start is reported here. Its
@@ -7755,8 +8426,7 @@ impl SupervisorActor {
                 ProcessSpawnRequest {
                     authority,
                     job_id,
-                    #[cfg(target_os = "linux")]
-                    cgroup: job.cgroup.clone(),
+                    membership: job.membership.clone(),
                     command,
                     cwd,
                     env,
@@ -7765,6 +8435,7 @@ impl SupervisorActor {
                     mode,
                     scope,
                     cpu,
+                    host_job_path: self.host_job_path.clone(),
                 },
                 self.events.clone(),
             )
@@ -7803,7 +8474,6 @@ impl SupervisorActor {
                 }
             });
         }
-        #[cfg(target_os = "macos")]
         {
             job.monitor = process.observations().cloned();
             if let Some(monitor) = &job.monitor
@@ -7841,6 +8511,12 @@ impl SupervisorActor {
         }
         // Input a client wrote while the job waited for its grant goes to the command now.
         self.flush_stdin(job_id);
+        if self.gate_active
+            && let Some(class) = self.jobs.get(&job_id).map(|job| job.info.class)
+            && gate_priority::should_withdraw_class(class, false)
+        {
+            self.begin_job_withdrawal(job_id).await;
+        }
     }
 
     /// End a job whose command never ran, failed by `error`: its exit is the failure's wrapper
@@ -8045,25 +8721,12 @@ impl SupervisorActor {
         if daemon == Probe::Live || running {
             return true;
         }
-        // The job's `node` is found as its own exec would find it: on the PATH it gets. Building
-        // that PATH and looking along it stat the file system, so both run on the blocking pool.
-        let (read_write, _) = self
-            .policy
-            .child(crate::api::dto::RunSandboxMode::ReadWrite);
-        let bootstrap = read_write
-            .capabilities
-            .contribution
-            .shell
-            .is_none()
-            .then(|| read_write.clone());
-        let found = off_actor::run(move || match bootstrap {
-            None => Ok(super::nx_daemon::daemon_node(
-                super::nx_daemon::NodeSource::Shell,
-            )),
-            Some(sandbox) => bootstrap_path(&sandbox).map(|path| {
-                super::nx_daemon::daemon_node(super::nx_daemon::NodeSource::Path(&path))
-            }),
-        })
+        // The job's `node` is found as its own exec would find it: on the PATH it gets.
+        let found = on_job_path(
+            &self.policy,
+            &self.host_job_path,
+            super::nx_daemon::daemon_node,
+        )
         .await;
         let node = match found {
             Ok(node) => node,
@@ -8101,7 +8764,6 @@ impl SupervisorActor {
         match started {
             Ok(job_id) => {
                 keeper.starting = Some(job_id);
-                #[cfg(target_os = "macos")]
                 if let Some(job) = self.jobs.get_mut(&job_id) {
                     job.kept_nx_daemon = true;
                 }
@@ -8381,7 +9043,8 @@ impl SupervisorActor {
         }
         // Published before the turn goes on: a `hold` judged from what the actor published must
         // not take a forgotten job for one it holds (11_shell.md, "Protocol").
-        self.liveness.publish_jobs(unconcluded(&self.jobs));
+        self.liveness
+            .publish_jobs(self.gate_active, unconcluded(&self.jobs));
     }
     fn kill(
         &mut self,
@@ -8691,7 +9354,6 @@ impl SupervisorActor {
                     self.arm_sample_clock();
                 }
             }
-            #[cfg(target_os = "macos")]
             ProcessEvent::ActivationEnded { job_id, usage } => {
                 // An ended job's sampling stays as it ended.
                 if let Some(sampler) = self
@@ -8783,6 +9445,23 @@ impl SupervisorActor {
                 }
             }
             ProcessEvent::Decay { job_id, step } => self.decay(job_id, step),
+            ProcessEvent::GateWatchState { active, heartbeat } => {
+                self.handle_gate_watch_state(active, heartbeat).await;
+            }
+            ProcessEvent::MbxFirstAdmitted { entries } => {
+                self.handle_mbx_first_admitted(entries).await;
+            }
+            ProcessEvent::TokensWithdrawn { job_id, count } => {
+                self.handle_tokens_withdrawn(job_id, count);
+            }
+            #[cfg(target_os = "macos")]
+            ProcessEvent::DarwinBgGraceElapsed { job_id } => {
+                self.handle_darwinbg_grace(job_id);
+            }
+            #[cfg(target_os = "macos")]
+            ProcessEvent::DarwinBgWindowElapsed { job_id } => {
+                self.handle_darwinbg_window(job_id).await;
+            }
             ProcessEvent::SignalFailed { job_id, error } => {
                 let Some(job) = self.jobs.get_mut(&job_id) else {
                     return;
@@ -8817,30 +9496,638 @@ impl SupervisorActor {
         let Some(leader) = job.birth.as_ref().and_then(Birth::leader) else {
             return;
         };
-        #[cfg(target_os = "macos")]
-        {
-            let nice = super::placement::macos::nice_from(
-                super::placement::macos::own_nice(),
-                step.class(),
+        // Where a class is a group weight no step moves the job between classes: only mbx's pool
+        // decays its asks then (`placement`).
+        let nice = super::placement::placed_nice(step.class());
+        if let Err(error) = super::placement::decay_group(leader.pgid(), nice) {
+            cowshed_os::eprintln!(
+                "cowshed: job {} did not decay to the {} nice {nice}: {error}",
+                job_id.get(),
+                step.class().as_str()
             );
-            if let Err(error) = super::placement::macos::place_group_nice(leader.pgid(), nice) {
-                cowshed_os::eprintln!(
-                    "cowshed: job {} did not decay to the {} nice {nice}: {error}",
-                    job_id.get(),
-                    step.class().as_str()
-                );
-                return;
-            }
+            return;
         }
-        // WHY: a Linux job's class is its class cgroup, and cgroup v2 cannot move a job cgroup
-        // across class cgroups without migrating its pids, which would break the job cgroup's
-        // accounting. Only mbx's pool decays the job's asks; its kernel weight stays interactive's.
-        #[cfg(target_os = "linux")]
-        let _ = leader;
         if let Some(job_spans) = &self.job_spans
             && job.caller.is_none()
         {
             job_spans.record_decay(&job.info, step);
+        }
+    }
+
+    async fn handle_gate_watch_state(&mut self, active: bool, heartbeat: bool) {
+        if active {
+            let became_active = !self.gate_active;
+            self.gate_active = true;
+            if became_active {
+                let candidates: Vec<JobId> = self
+                    .jobs
+                    .iter()
+                    .filter(|(id, job)| {
+                        !job.terminal()
+                            && matches!(job.cpu, CpuStanding::Admitted { .. })
+                            && gate_priority::should_withdraw_class(
+                                job.info.class,
+                                self.past_first_band.contains(id),
+                            )
+                    })
+                    .map(|(&id, _)| id)
+                    .collect();
+                for job_id in candidates {
+                    self.begin_job_withdrawal(job_id).await;
+                }
+            }
+            if heartbeat {
+                self.maybe_inspect_mbx_first_admitted();
+            }
+        } else if self.gate_active {
+            self.gate_active = false;
+            let jobs: Vec<JobId> = self.jobs.keys().copied().collect();
+            for job_id in jobs {
+                self.end_job_withdrawal(job_id, true).await;
+            }
+        }
+    }
+
+    /// Inspect `mbx stats --scheduler --json --activity` at most once per heartbeat while a land's
+    /// gate span is active, and only when at least one running interactive job is not yet
+    /// withdrawn from (05_gateway.md "Whom it withdraws from").
+    fn maybe_inspect_mbx_first_admitted(&mut self) {
+        if self.mbx_inspection_in_flight {
+            return;
+        }
+        let has_interactive_candidate = self.jobs.iter().any(|(id, job)| {
+            !job.terminal()
+                && matches!(job.cpu, CpuStanding::Admitted { .. })
+                && matches!(
+                    job.info.class,
+                    ExecClass::Interactive | ExecClass::InteractiveResident
+                )
+                && !self.past_first_band.contains(id)
+                && job.token_drainer.is_none()
+        });
+        if !has_interactive_candidate {
+            return;
+        }
+        let ceiling = self.policy.ceiling();
+        if !ceiling
+            .capabilities
+            .active
+            .contains(&crate::capabilities::CapabilityId::Mbx)
+        {
+            return;
+        }
+        self.mbx_inspection_in_flight = true;
+        let pool = super::host_hold::Pool::installed(
+            &ceiling.home,
+            &ceiling.capabilities.contribution.env,
+        );
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let entries = pool.first_admitted().await.unwrap_or_default();
+            let _ = events
+                .send(ProcessEvent::MbxFirstAdmitted { entries })
+                .await;
+        });
+    }
+
+    async fn handle_mbx_first_admitted(&mut self, entries: Vec<super::host_hold::FirstAdmitted>) {
+        self.mbx_inspection_in_flight = false;
+        if !self.gate_active {
+            return;
+        }
+        let now_ms = u64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+        )
+        .unwrap_or(u64::MAX);
+        let incarnation = self.authority.workspace_incarnation.clone();
+        let newly_decayed: Vec<JobId> = self
+            .jobs
+            .iter()
+            .filter(|(id, job)| {
+                !job.terminal()
+                    && matches!(job.cpu, CpuStanding::Admitted { .. })
+                    && matches!(
+                        job.info.class,
+                        ExecClass::Interactive | ExecClass::InteractiveResident
+                    )
+                    && !self.past_first_band.contains(id)
+                    && job.mbx_started_ms.is_some_and(|started_ms| {
+                        let host_id = super::placement::host_job_id(&incarnation, **id);
+                        super::host_hold::interactive_past_first_band(
+                            &entries, &host_id, started_ms, now_ms,
+                        )
+                    })
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for job_id in newly_decayed {
+            self.past_first_band.insert(job_id);
+            self.begin_job_withdrawal(job_id).await;
+        }
+    }
+
+    async fn begin_job_withdrawal(&mut self, job_id: JobId) {
+        let dup_result = {
+            let Some(job) = self.jobs.get_mut(&job_id) else {
+                return;
+            };
+            if job.terminal() || job.token_drainer.is_some() {
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if job.darwinbg.is_some() {
+                return;
+            }
+            match &mut job.cpu {
+                CpuStanding::Admitted { jobserver, .. } => {
+                    Some(jobserver.run(|js| js.dup_nonblocking_fd()).await)
+                }
+                _ => None,
+            }
+        };
+        let Some(job) = self.jobs.get_mut(&job_id) else {
+            return;
+        };
+        if job.terminal() || !self.gate_active || !self.gate_watch.span_active() {
+            return;
+        }
+        if let Some(Ok(Some(fd))) = dup_result {
+            match super::job_cpu::FifoDrainer::start(
+                fd,
+                self.gate_watch.span(),
+                self.events.clone(),
+                move |count| ProcessEvent::TokensWithdrawn { job_id, count },
+            ) {
+                Ok(drainer) => job.token_drainer = Some(drainer),
+                Err(error) => {
+                    cowshed_os::eprintln!(
+                        "cowshed: cannot watch job {}'s jobserver fifo for withdrawal: {error}",
+                        job_id.get()
+                    );
+                }
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if job.darwinbg.is_none() {
+            job.darwinbg = Some(gate_priority::JobDarwinBg::start(
+                job_id,
+                self.events.clone(),
+            ));
+        }
+    }
+
+    fn handle_tokens_withdrawn(&mut self, job_id: JobId, count: usize) {
+        let Some(job) = self.jobs.get_mut(&job_id) else {
+            return;
+        };
+        job.tokens_withdrawn = job.tokens_withdrawn.saturating_add(count);
+        if let Some(job_spans) = &self.job_spans
+            && job.caller.is_none()
+        {
+            job_spans.record_gate_priority(
+                &job.info,
+                super::job_spans::GatePriorityRow::TokensWithdrawn {
+                    tokens: u32::try_from(count).unwrap_or(u32::MAX),
+                },
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handle_darwinbg_grace(&mut self, job_id: JobId) {
+        if !self.gate_active {
+            return;
+        }
+        let eligible = self.jobs.get(&job_id).is_some_and(|job| {
+            !job.terminal() && job.darwinbg.as_ref().is_some_and(|bg| !bg.active)
+        });
+        if !eligible {
+            return;
+        }
+        let host_cpu = match self.host_cpu.read() {
+            Ok(sample) => sample,
+            Err(error) => {
+                cowshed_os::eprintln!("cowshed: reading host CPU ticks failed: {error}");
+                return;
+            }
+        };
+        let Some(job) = self.jobs.get_mut(&job_id) else {
+            return;
+        };
+        let Some(job_cpu) = job
+            .monitor
+            .as_ref()
+            .and_then(ProcessMonitor::observed_cpu_sample)
+        else {
+            return;
+        };
+        if let Some(bg) = &mut job.darwinbg
+            && !bg.active
+        {
+            bg.window_start = Some(gate_priority::DarwinBgWindowStart { job_cpu, host_cpu });
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn handle_darwinbg_window(&mut self, job_id: JobId) {
+        enum WindowAction {
+            Set {
+                cpu_millicores: u32,
+                held: u32,
+                host_idle_millicores: u32,
+                lives: Vec<super::process_tree::ProcessIdentity>,
+                parent_links: Arc<
+                    [(
+                        super::process_tree::ProcessIdentity,
+                        super::process_tree::ProcessIdentity,
+                    )],
+                >,
+            },
+            Clear {
+                active_clear: gate_priority::ActiveClear,
+                monitor: Option<ProcessMonitor>,
+                host_idle_millicores: u32,
+            },
+        }
+
+        if !self.gate_active || !self.gate_watch.span_active() {
+            return;
+        }
+        let eligible = self.jobs.get(&job_id).is_some_and(|job| {
+            !job.terminal()
+                && matches!(job.cpu, CpuStanding::Admitted { .. })
+                && job.darwinbg.is_some()
+        });
+        if !eligible {
+            return;
+        }
+        let end_host = match self.host_cpu.read() {
+            Ok(sample) => sample,
+            Err(error) => {
+                cowshed_os::eprintln!("cowshed: reading host CPU ticks failed: {error}");
+                return;
+            }
+        };
+        let span = self.gate_watch.span();
+        let action = {
+            let Some(job) = self.jobs.get_mut(&job_id) else {
+                return;
+            };
+            if job.terminal() {
+                return;
+            }
+            let granted = match &job.cpu {
+                CpuStanding::Admitted { granted_tokens, .. } => *granted_tokens,
+                _ => return,
+            };
+            let end_cpu = job
+                .monitor
+                .as_ref()
+                .and_then(ProcessMonitor::observed_cpu_sample);
+            let Some(bg) = &mut job.darwinbg else {
+                return;
+            };
+            let Some(end_cpu) = end_cpu else {
+                return;
+            };
+            let end_window = gate_priority::DarwinBgWindowStart {
+                job_cpu: end_cpu,
+                host_cpu: end_host,
+            };
+            let Some(start) = bg.window_start.replace(end_window) else {
+                return;
+            };
+            let Some(host_idle_millicores) = gate_priority::host_idle_millicores(
+                start.host_cpu.ticks,
+                end_host.ticks,
+                end_host.cores.get(),
+            ) else {
+                return;
+            };
+            let held = gate_priority::held_tokens(granted, job.tokens_withdrawn);
+            let cpu_millicores = gate_priority::window_cpu_millicores(start.job_cpu, end_cpu);
+            if !bg.active && cpu_millicores.is_none() {
+                return;
+            }
+            let over_budget =
+                cpu_millicores.is_some_and(|mc| gate_priority::exceeds_token_budget(mc, held));
+            let step = gate_priority::darwinbg_step(bg.active, over_budget, host_idle_millicores);
+            job.darwinbg_windows = job.darwinbg_windows.saturating_add(1);
+            match step {
+                gate_priority::DarwinBgStep::Keep => None,
+                gate_priority::DarwinBgStep::Set => {
+                    let Some(cpu_millicores) = cpu_millicores else {
+                        return;
+                    };
+                    let Some(monitor) = job.monitor.as_ref() else {
+                        return;
+                    };
+                    let mut lives: Vec<super::process_tree::ProcessIdentity> =
+                        monitor.running_lives().to_vec();
+                    if lives.is_empty() {
+                        return;
+                    }
+                    lives.sort_unstable_by_key(|life| (life.pid, life.birth.0));
+                    lives.dedup();
+                    let parent_links = monitor.parent_links();
+                    Some(WindowAction::Set {
+                        cpu_millicores,
+                        held,
+                        host_idle_millicores,
+                        lives,
+                        parent_links,
+                    })
+                }
+                gate_priority::DarwinBgStep::Clear => {
+                    let active_clear = bg.take_active_clear();
+                    let monitor = job.monitor.clone();
+                    Some(WindowAction::Clear {
+                        active_clear,
+                        monitor,
+                        host_idle_millicores,
+                    })
+                }
+            }
+        };
+        match action {
+            None => {}
+            Some(WindowAction::Set {
+                cpu_millicores,
+                held,
+                host_idle_millicores,
+                lives,
+                parent_links,
+            }) => {
+                // Observe each candidate life's pre-set `pth_maxpriority` ceiling off-actor before
+                // persisting the ledger or setting `PRIO_DARWIN_BG`.
+                let observed =
+                    off_actor::run(move || gate_priority::observe_pre_set_ceilings(lives)).await;
+                if !self.gate_watch.span_active() {
+                    return;
+                }
+                let (resolved, skipped) = gate_priority::resolve_batch_ceilings(
+                    &observed,
+                    &std::collections::HashMap::new(),
+                    &parent_links,
+                );
+                if resolved.is_empty() {
+                    return;
+                }
+                {
+                    let Some(job) = self.jobs.get_mut(&job_id) else {
+                        return;
+                    };
+                    if job.terminal() {
+                        return;
+                    }
+                    let Some(bg) = &mut job.darwinbg else {
+                        return;
+                    };
+                    bg.active = true;
+                    bg.record_applied(&resolved);
+                    bg.record_skipped(&skipped);
+                    bg.arm_clear_task(job.monitor.clone(), span);
+                }
+                // Persist every life and its pre-set ceiling to `.groups` BEFORE calling
+                // `setpriority(PRIO_DARWIN_BG)`.
+                self.flush_groups_darwinbg().await;
+                // Re-check the live span watch before applying: if span-off happened during the
+                // flush, do not apply `PRIO_DARWIN_BG` and remove the unpublished entry from
+                // `.groups`.
+                if !self.gate_watch.span_active() {
+                    if let Some(job) = self.jobs.get_mut(&job_id) {
+                        job.darwinbg = None;
+                    }
+                    self.flush_groups_darwinbg().await;
+                    return;
+                }
+                let to_apply: Vec<_> = resolved.iter().map(|&(life, _)| life).collect();
+                let applied_with_ceilings = resolved;
+                let outcomes =
+                    off_actor::run(move || gate_priority::apply_darwinbg_to_lives(to_apply)).await;
+                // If span-off happened while `apply_darwinbg_to_lives` was executing on the
+                // blocking pool (potentially racing ahead of the out-of-turn clear task), clear
+                // those lives immediately against their recorded ceilings.
+                if !self.gate_watch.span_active() {
+                    let clear_outcomes = off_actor::run(move || {
+                        gate_priority::clear_darwinbg_from_lives(applied_with_ceilings)
+                    })
+                    .await;
+                    self.record_darwinbg_unconfirmed(job_id, &clear_outcomes);
+                    return;
+                }
+                self.record_darwinbg_unconfirmed(job_id, &outcomes);
+                let Some(job) = self.jobs.get(&job_id) else {
+                    return;
+                };
+                if let Some(job_spans) = &self.job_spans
+                    && job.caller.is_none()
+                {
+                    job_spans.record_gate_priority(
+                        &job.info,
+                        super::job_spans::GatePriorityRow::DarwinBgSet {
+                            cpu_millicores,
+                            tokens: held,
+                            host_idle_millicores,
+                        },
+                    );
+                }
+            }
+            Some(WindowAction::Clear {
+                active_clear,
+                monitor,
+                host_idle_millicores,
+            }) => {
+                let outcomes = active_clear.finish(monitor.as_ref()).await;
+                if let Some(job) = self.jobs.get_mut(&job_id) {
+                    job.darwinbg_cleared = job.darwinbg_cleared.saturating_add(1);
+                }
+                self.record_darwinbg_unconfirmed(job_id, &outcomes);
+                if let Some(job) = self.jobs.get(&job_id)
+                    && let Some(job_spans) = &self.job_spans
+                    && job.caller.is_none()
+                {
+                    job_spans.record_gate_priority(
+                        &job.info,
+                        super::job_spans::GatePriorityRow::DarwinBgCleared {
+                            host_idle_millicores: Some(host_idle_millicores),
+                        },
+                    );
+                }
+                self.flush_groups_darwinbg().await;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn extend_darwinbg_for_new_lives(&mut self) {
+        if !self.gate_active || !self.gate_watch.span_active() {
+            return;
+        }
+        let mut pending_jobs = Vec::new();
+        for (&job_id, job) in &self.jobs {
+            if job.terminal() {
+                continue;
+            }
+            let Some(bg) = &job.darwinbg else {
+                continue;
+            };
+            if !bg.active {
+                continue;
+            }
+            let Some(monitor) = &job.monitor else {
+                continue;
+            };
+            let unseen = bg.unseen_lives(&monitor.running_lives());
+            if !unseen.is_empty() {
+                pending_jobs.push((job_id, unseen, monitor.parent_links()));
+            }
+        }
+        if pending_jobs.is_empty() {
+            return;
+        }
+        let mut additions: Vec<(JobId, Vec<(super::process_tree::ProcessIdentity, i32)>)> =
+            Vec::new();
+        for (job_id, unseen, parent_links) in pending_jobs {
+            if !self.gate_watch.span_active() {
+                return;
+            }
+            let observed =
+                off_actor::run(move || gate_priority::observe_pre_set_ceilings(unseen)).await;
+            if !self.gate_watch.span_active() {
+                return;
+            }
+            let Some(job) = self.jobs.get_mut(&job_id) else {
+                continue;
+            };
+            if job.terminal() {
+                continue;
+            }
+            let Some(bg) = &mut job.darwinbg else {
+                continue;
+            };
+            if !bg.active {
+                continue;
+            }
+            let recorded = bg.applied_map();
+            let (resolved, skipped) =
+                gate_priority::resolve_batch_ceilings(&observed, &recorded, &parent_links);
+            bg.record_skipped(&skipped);
+            if !resolved.is_empty() {
+                bg.record_applied(&resolved);
+                additions.push((job_id, resolved));
+            }
+        }
+        if additions.is_empty() {
+            return;
+        }
+        self.flush_groups_darwinbg().await;
+        if !self.gate_watch.span_active() {
+            return;
+        }
+        for (job_id, new_lives) in additions {
+            if !self.gate_watch.span_active() {
+                break;
+            }
+            let to_apply: Vec<_> = new_lives.iter().map(|&(life, _)| life).collect();
+            let outcomes =
+                off_actor::run(move || gate_priority::apply_darwinbg_to_lives(to_apply)).await;
+            if !self.gate_watch.span_active() {
+                let clear_outcomes =
+                    off_actor::run(move || gate_priority::clear_darwinbg_from_lives(new_lives))
+                        .await;
+                self.record_darwinbg_unconfirmed(job_id, &clear_outcomes);
+                break;
+            }
+            self.record_darwinbg_unconfirmed(job_id, &outcomes);
+        }
+    }
+
+    /// Record a `job.darwinbg.unconfirmed` row for each life whose `PRIO_DARWIN_BG` readback did
+    /// not confirm the set or clear (05_gateway.md "A land's gate takes tokens back").
+    #[cfg(target_os = "macos")]
+    fn record_darwinbg_unconfirmed(
+        &self,
+        job_id: JobId,
+        outcomes: &[(u32, super::placement::DarwinBgOutcome)],
+    ) {
+        let Some(job) = self.jobs.get(&job_id) else {
+            return;
+        };
+        let Some(job_spans) = &self.job_spans else {
+            return;
+        };
+        if job.caller.is_some() {
+            return;
+        }
+        for &(pid, outcome) in outcomes {
+            if outcome == super::placement::DarwinBgOutcome::Unconfirmed {
+                job_spans.record_gate_priority(
+                    &job.info,
+                    super::job_spans::GatePriorityRow::DarwinBgUnconfirmed { pid },
+                );
+            }
+        }
+    }
+
+    async fn end_job_withdrawal(&mut self, job_id: JobId, restore_tokens: bool) {
+        let drainer = self.jobs.get_mut(&job_id).and_then(|job| {
+            job.tokens_withdrawn = 0;
+            job.token_drainer.take()
+        });
+        if let Some(drainer) = drainer {
+            if restore_tokens {
+                let restored = drainer.restore().await;
+                if restored > 0
+                    && let Some(job) = self.jobs.get(&job_id)
+                    && let Some(job_spans) = &self.job_spans
+                    && job.caller.is_none()
+                {
+                    job_spans.record_gate_priority(
+                        &job.info,
+                        super::job_spans::GatePriorityRow::TokensRestored {
+                            tokens: u32::try_from(restored).unwrap_or(u32::MAX),
+                        },
+                    );
+                }
+            } else {
+                drop(drainer);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let active_bg = self.jobs.get_mut(&job_id).and_then(|job| {
+                let mut bg = job.darwinbg.take()?;
+                bg.stop_window_task();
+                if !bg.active {
+                    return None;
+                }
+                Some((bg, job.monitor.clone()))
+            });
+            if let Some((bg, monitor)) = active_bg {
+                // Join the out-of-turn clear task (or run it now on job exit), clearing any
+                // residual lives FIRST, then record span rows and remove from `.groups`.
+                let outcomes = bg.finish_clear(monitor.as_ref()).await;
+                if let Some(job) = self.jobs.get_mut(&job_id) {
+                    job.darwinbg_cleared = job.darwinbg_cleared.saturating_add(1);
+                }
+                self.record_darwinbg_unconfirmed(job_id, &outcomes);
+                if let Some(job) = self.jobs.get(&job_id)
+                    && let Some(job_spans) = &self.job_spans
+                    && job.caller.is_none()
+                {
+                    job_spans.record_gate_priority(
+                        &job.info,
+                        super::job_spans::GatePriorityRow::DarwinBgCleared {
+                            host_idle_millicores: None,
+                        },
+                    );
+                }
+                self.flush_groups_darwinbg().await;
+            }
         }
     }
 
@@ -9032,17 +10319,11 @@ impl SupervisorActor {
             self.admission_event(super::job_admission::Event::Cancelled { job: job_id });
             return Ok(());
         }
-        // A command not yet born -- its warm host still activating outside the job's cgroup, or
-        // its placement pending -- has not entered the cgroup, so an empty membership proves
-        // nothing about it. Its JobControl signals the activation host, or replays the signal
-        // once the command is placed; retirement waits for the birth, as on macOS.
-        #[cfg(target_os = "linux")]
-        if job.cgroup.is_some() && job.birth.is_some() {
-            self.retire_membership(job_id, RetirementRun::Requested);
-            return Ok(());
-        }
-        #[cfg(target_os = "macos")]
-        if job.monitor.is_some() && job.birth.is_some() {
+        // A command not yet born -- its warm host still activating outside the job's kernel
+        // membership, or its placement pending -- has not entered that membership, so an empty
+        // one proves nothing about it. Its JobControl signals the activation host, or replays the
+        // signal once the command is placed; retirement waits for the birth.
+        if (job.membership.is_some() || job.monitor.is_some()) && job.birth.is_some() {
             // Retirement takes the membership snapshot before sending a signal, so a process
             // ended by cancellation cannot disappear from the job's outlived receipt.
             self.retire_membership(job_id, RetirementRun::Requested);
@@ -9073,9 +10354,9 @@ impl SupervisorActor {
             RetirementState::Draining(_) | RetirementState::Refused(_) => return false,
             RetirementState::Unstarted => {}
         }
-        #[cfg(target_os = "linux")]
-        if let Some(cgroup) = &job.cgroup {
-            let cgroup = Arc::clone(cgroup);
+        // A kernel membership holds every member, those that left the leader's group included,
+        // so it is retired in place of the observer's fold.
+        if let Some(membership) = job.membership.clone() {
             let grace = self.term_grace;
             let events = self.events.clone();
             job.retirement = RetirementState::Draining(run);
@@ -9083,34 +10364,15 @@ impl SupervisorActor {
                 job.info.state = JobState::Draining;
             }
             tokio::spawn(async move {
-                let retirement = tokio::task::spawn_blocking(move || {
-                    let members = cgroup
-                        .retire(grace, cowshed_os::deadline::REAP)
-                        .map_err(cgroup_error)?;
-                    Ok(JobProcessRetirement {
-                        containment: crate::api::process::JobContainment::Kernel,
-                        outlived: members
-                            .members
-                            .iter()
-                            .map(|member| crate::api::process::OutlivedProcess {
-                                index: None,
-                                pid: member.pid,
-                                image: member.image.clone(),
-                                signal: member.signal,
-                            })
-                            .collect(),
-                        outlived_incomplete: members.metadata_gap,
-                    })
-                })
-                .await
-                .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()));
+                let retirement = tokio::task::spawn_blocking(move || membership.retire(grace))
+                    .await
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()));
                 let _ = events
                     .send(ProcessEvent::Retired { job_id, retirement })
                     .await;
             });
             return false;
         }
-        #[cfg(target_os = "macos")]
         if let (Some(monitor), Some(birth)) = (&job.monitor, &job.birth) {
             let monitor = monitor.clone();
             let birth = birth.clone();
@@ -9269,7 +10531,6 @@ impl SupervisorActor {
                         | KillReason::ScriptSyntax
                         | KillReason::CpuAdmission,
                     ) => JobState::Failed,
-                    #[cfg(target_os = "macos")]
                     Some(KillReason::Memory) => JobState::Failed,
                     None => match job.exit.as_ref().expect("ready terminal job has exit") {
                         ExitStatus::Exited { .. } => JobState::Exited,
@@ -9284,7 +10545,6 @@ impl SupervisorActor {
             .as_millis()
             .try_into()
             .unwrap_or(u64::MAX);
-        #[cfg(target_os = "macos")]
         if let Some(monitor) = &job.monitor {
             let monitor = monitor.clone();
             if let Err(error) = tokio::task::spawn_blocking(move || monitor.finish())
@@ -9299,7 +10559,6 @@ impl SupervisorActor {
         }
         // The daemon forks each plugin worker detached, outside the job's group, so the job's end
         // ended none of them; its observation followed each from its birth (04_sandbox.md).
-        #[cfg(target_os = "macos")]
         if job.kept_nx_daemon
             && let (Some(monitor), Some(birth)) = (&job.monitor, &job.birth)
         {
@@ -9339,18 +10598,16 @@ impl SupervisorActor {
         job.info.resources = job.sampling.freeze(|_| {
             observed.expect("a sampling is frozen through its sampler only while one was lent")
         });
-        #[cfg(target_os = "linux")]
-        if let Some(cgroup) = job.cgroup.clone() {
-            // Final accounting precedes removing the hierarchy, which reads cgroupfs and joins
-            // the members for up to the reap bound: on the blocking pool. A refused finish
-            // retains all claims and remains nonterminal; only an explicit request retries
-            // retirement.
-            let finished = off_actor::run(move || cgroup.finish(cowshed_os::deadline::REAP)).await;
+        if let Some(membership) = job.membership.clone() {
+            // Final accounting precedes releasing the kernel membership, which joins the members
+            // for up to the reap bound: on the blocking pool. A refused release retains all
+            // claims and remains nonterminal; only an explicit request retries retirement.
+            let finished = off_actor::run(move || membership.finish()).await;
             if let Err(error) = finished {
-                self.refuse_membership(job_id, cgroup_error(error), RetirementRun::Requested);
+                self.refuse_membership(job_id, error, RetirementRun::Requested);
                 return;
             }
-            job.cgroup = None;
+            job.membership = None;
         }
         // State the terminal sample while the admitted build volume is still held. A missing
         // sample stays absent: no fresh boundary read invents host or volume facts for it.
@@ -9460,7 +10717,16 @@ impl SupervisorActor {
                 job.terminal_cleanup_failure.get_or_insert(error);
             }
         }
-        if let CpuStanding::Admitted { jobserver } =
+        if job.is_land_gate {
+            job.is_land_gate = false;
+            self.gate_watch.gate_end(job_id);
+        }
+        self.past_first_band.remove(&job_id);
+        self.end_job_withdrawal(job_id, false).await;
+        let Some(job) = self.jobs.get_mut(&job_id) else {
+            return;
+        };
+        if let CpuStanding::Admitted { jobserver, .. } =
             std::mem::replace(&mut job.cpu, CpuStanding::Settled)
         {
             jobserver.release().await;
@@ -9523,7 +10789,6 @@ impl SupervisorActor {
         }
         // Likewise its process observation, once the latest cut has captured its end with
         // nothing awaited between its waiters' answers and that record.
-        #[cfg(target_os = "macos")]
         self.release_observation(job_id).await;
         self.forget_if_read(job_id);
     }
@@ -9532,7 +10797,6 @@ impl SupervisorActor {
     /// its lives have all exited and its sealed record is what is read of it from now on. Kept,
     /// the writer -- its thread, kqueue, fold, journal and argv copies -- grew every supervisor
     /// with each job it ran.
-    #[cfg(target_os = "macos")]
     async fn release_observation(&mut self, job_id: JobId) {
         let Some(monitor) = self
             .jobs
@@ -9667,7 +10931,14 @@ fn launch_stdin_pump(
         }
         StdinSource::Inline(bytes) => {
             tokio::spawn(async move {
-                let delivered = pump_one(job_id, 0, bytes, &events).await;
+                let delivered = async {
+                    for offset in (0..bytes.len()).step_by(PROCESS_IO_CHUNK) {
+                        let frame = bytes.slice(offset..bytes.len().min(offset + PROCESS_IO_CHUNK));
+                        pump_one(job_id, byte_count(offset), frame, &events).await?;
+                    }
+                    Ok(())
+                }
+                .await;
                 finish_stdin_pump(job_id, delivered, &events).await;
             });
         }
@@ -9975,14 +11246,12 @@ async fn own_process(job: &mut JobStateRecord, process: OwnedProcess, coverage: 
             ),
         }
     }
-    #[cfg(target_os = "macos")]
     clock_observation(job);
 }
 
 /// Start the job's process observation on the job's clock once both exist: its monitor, and the
 /// spawn of its first owned process, the origin of `wallUs`. Either may come first; the origin
 /// never changes, so saying it again changes nothing.
-#[cfg(target_os = "macos")]
 fn clock_observation(job: &JobStateRecord) {
     if let (Some(monitor), Some(origin)) = (&job.monitor, job.sampling.origin())
         && let Err(error) = monitor.clock(origin)
@@ -10002,8 +11271,8 @@ struct LentSampler {
     volumes: VolumeBaseline<HostVolume>,
     stdout: StreamTally,
     stderr: StreamTally,
-    #[cfg(target_os = "macos")]
     monitor: Option<ProcessMonitor>,
+    membership: Option<JobMembership>,
 }
 
 impl LentSampler {
@@ -10016,8 +11285,8 @@ impl LentSampler {
             volumes: job.volumes.clone(),
             stdout: job.stdout_tally,
             stderr: job.stderr_tally,
-            #[cfg(target_os = "macos")]
             monitor: job.monitor.clone(),
+            membership: job.membership.clone(),
         })
     }
 
@@ -10032,8 +11301,8 @@ impl LentSampler {
             self.stdout,
             self.stderr,
             boundary,
-            #[cfg(target_os = "macos")]
             self.monitor.as_ref(),
+            self.membership.as_ref(),
         );
         (self.job_id, self.sampler, sample)
     }
@@ -10049,7 +11318,8 @@ fn observe(
     stdout: StreamTally,
     stderr: StreamTally,
     boundary: Boundary,
-    #[cfg(target_os = "macos")] monitor: Option<&super::process_monitor::ProcessMonitor>,
+    monitor: Option<&ProcessMonitor>,
+    membership: Option<&JobMembership>,
 ) -> Result<JobResourceSample> {
     let sampled_at = utc_now()?;
     let leader = sampler.leader().pid();
@@ -10086,12 +11356,7 @@ fn observe(
         })?;
         members.push(Member { pid, resident });
     }
-    let (accounting, leaf) = account(
-        sampler,
-        &processes,
-        #[cfg(target_os = "macos")]
-        monitor,
-    )?;
+    let (accounting, leaf) = account(sampler, &processes, monitor, membership)?;
     let volumes = volumes.sample(&HostVolumeStat);
     sampler.sample(
         Observation {
@@ -10109,14 +11374,16 @@ fn observe(
     )
 }
 
-/// Read the independent job total after the process observation. Native jobs attribute from one
-/// immutable publication of their retained event fold, without resampling or moving its window.
-/// An explicitly supplied spawn sink without that source uses the transitional census in 07_api.md.
-#[cfg(target_os = "macos")]
+/// Read the independent job total after the process observation: the platform's own source
+/// ([`platform::JobTotals`]), which the observed processes are reconciled against. Native jobs
+/// attribute from one immutable publication of their retained event fold, without resampling or
+/// moving its window. An explicitly supplied spawn sink without that source uses the transitional
+/// census in 07_api.md.
 fn account(
     sampler: &mut JobSampler,
     members: &[super::job_groups::Process],
-    monitor: Option<&super::process_monitor::ProcessMonitor>,
+    monitor: Option<&ProcessMonitor>,
+    membership: Option<&JobMembership>,
 ) -> Result<(JobAccounting, JobLeafAttribution)> {
     let leader = sampler.leader().pid();
     if monitor.is_none() {
@@ -10129,69 +11396,20 @@ fn account(
             },
         )?;
     }
-    let cpu = sampler
-        .rusage()
-        .account(super::job_accounting::read_leader)
-        .map_err(|error| unaccounted(leader, error))?;
+    let totals = platform::JobTotals::read(sampler, membership)?;
     let coverage = sampler.coverage();
     let attribution = match monitor {
-        Some(monitor) => monitor.attribution(cpu, coverage)?,
-        None => sampler.census().attribute(cpu, coverage).map_err(|error| {
-            CowshedError::internal(format!(
-                "the CPU of job group {leader} cannot be attributed: {error}"
-            ))
-        })?,
+        Some(monitor) => monitor.attribution(totals.cpu(), coverage)?,
+        None => sampler
+            .census()
+            .attribute(totals.cpu(), coverage)
+            .map_err(|error| {
+                CowshedError::internal(format!(
+                    "the CPU of job group {leader} cannot be attributed: {error}"
+                ))
+            })?,
     };
-    Ok((
-        JobAccounting::MacOsRusageChildren {
-            cpu,
-            io: None,
-            reconciliation: UsageReconciliation {
-                cpu_us: attribution.cpu_us,
-                // The source has no storage bytes to compare.
-                io_read_bytes: None,
-                io_write_bytes: None,
-                coverage: attribution.coverage,
-            },
-        },
-        attribution.leaf,
-    ))
-}
-
-/// This sampler does not yet accept the native cgroup capability as an accounting input.
-/// Membership and retirement still use that capability; an unavailable resource sample must
-/// not claim the contained job lacks a cgroup or invent zero totals.
-#[cfg(not(target_os = "macos"))]
-fn account(
-    sampler: &mut JobSampler,
-    _members: &[super::job_groups::Process],
-) -> Result<(JobAccounting, JobLeafAttribution)> {
-    Err(CowshedError::environment_missing(
-        format!(
-            "job group {} cannot be sampled: the resource sampler has no cgroup accounting input",
-            sampler.leader().pid()
-        ),
-        "job containment and retirement remain active; cgroup accounting is unavailable to this sampler",
-    ))
-}
-
-/// Why job group `leader`'s CPU totals cannot be stated: the kernel would not answer for a
-/// leader, or the readings contradict each other.
-#[cfg(target_os = "macos")]
-fn unaccounted(leader: u32, error: super::job_accounting::AccountingError) -> CowshedError {
-    use super::job_accounting::AccountingError;
-    match error {
-        AccountingError::Leader(_) => CowshedError::environment_missing(
-            format!("the CPU accounting of job group {leader} is unavailable: {error}"),
-            "the job runs on; its CPU totals cannot be stated",
-        ),
-        AccountingError::OtherLeader { .. }
-        | AccountingError::NoneCharged { .. }
-        | AccountingError::Unclosed { .. }
-        | AccountingError::Inexact(_) => CowshedError::internal(format!(
-            "the CPU accounting of job group {leader} is inconsistent: {error}"
-        )),
-    }
+    Ok((totals.accounting(&attribution), attribution.leaf))
 }
 
 /// A resources read: a running job observed now and kept as its latest sample, an ended job's
@@ -10353,17 +11571,9 @@ fn read_sealed_chunk(
 
 /// How many lives the job's observer holds running now; `None` for a job with no observer.
 fn observed_running(job: &JobStateRecord) -> Option<usize> {
-    #[cfg(target_os = "macos")]
-    {
-        job.monitor
-            .as_ref()
-            .map(|monitor| monitor.running_lives().len())
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = job;
-        None
-    }
+    job.monitor
+        .as_ref()
+        .map(|monitor| monitor.running_lives().len())
 }
 
 fn flush_log_waiters(job: &mut JobStateRecord) {
@@ -10595,7 +11805,7 @@ mod workspace_toolchain_tests {
             workspace_mount: mount.to_path_buf(),
             exec_temp_dir: mount.parent().expect("root").join("tmp"),
             store_root: mount.parent().expect("root").join("store"),
-            port_block: crate::metadata::PortBlock::new(40_960, 16).expect("port block"),
+            port_block: Some(crate::metadata::PortBlock::new(40_960, 16).expect("port block")),
             retained_port_blocks: Vec::new(),
             mode: RunSandboxMode::ReadWrite,
             grants: SandboxGrants::default(),
@@ -10664,7 +11874,7 @@ mod workspace_toolchain_tests {
             std::fs::write(mount.join(convention), "").expect("project convention");
         }
         let mut sandbox = sandbox_at(&mount);
-        sandbox.port_block = crate::metadata::PortBlock::new(49_104, 16).expect("port block");
+        sandbox.port_block = Some(crate::metadata::PortBlock::new(49_104, 16).expect("port block"));
         sandbox
             .configure_capabilities()
             .expect("detect capabilities");
@@ -10686,7 +11896,7 @@ mod workspace_toolchain_tests {
             "caller-stale-token".to_owned(),
         );
 
-        let environment = sandbox_environment(&sandbox, &env)
+        let environment = sandbox_environment(&sandbox, &env, &HostJobPath::Host)
             .await
             .expect("environment");
         let child = environment.child(&env);
@@ -10896,7 +12106,7 @@ mod workspace_toolchain_tests {
             shell: &Path,
         ) -> (BTreeMap<OsString, OsString>, Vec<PathBuf>) {
             let (sandbox, _) = policy.child(mode);
-            let environment = sandbox_environment(sandbox, &BTreeMap::new())
+            let environment = sandbox_environment(sandbox, &BTreeMap::new(), &HostJobPath::Host)
                 .await
                 .expect("environment");
             let baseline = super::super::shell_job::inherited_baseline(&environment.base(), shell);
@@ -11134,7 +12344,7 @@ mod workspace_toolchain_tests {
             .expect("detect capabilities");
         assert!(sandbox.capabilities.active.is_empty());
 
-        let environment = sandbox_environment(&sandbox, &BTreeMap::new())
+        let environment = sandbox_environment(&sandbox, &BTreeMap::new(), &HostJobPath::Host)
             .await
             .expect("environment");
         let mut child = environment.child(&BTreeMap::new());
@@ -11226,9 +12436,10 @@ mod workspace_toolchain_tests {
                 class: ExecClass::Background,
                 held: false,
                 started_ms: 0,
-                #[cfg(target_os = "macos")]
                 nice: 0,
             },
+            membership: None,
+            host_job_path: HostJobPath::Host,
         };
         let (events, _received) = mpsc::channel(16);
         let spawned = SystemSpawnSink::default().spawn(request, events).await;
@@ -11290,10 +12501,10 @@ mod workspace_toolchain_tests {
                     capability_env: &configured.capabilities.contribution,
                 },
                 crate::metadata::Platform::Macos,
-                Some(configured.port_block),
+                configured.port_block,
             )
             .expect("publish host environment");
-            let environment = sandbox_environment(&configured, &caller)
+            let environment = sandbox_environment(&configured, &caller, &HostJobPath::Host)
                 .await
                 .expect("environment");
             let child = environment.child(&caller);
@@ -11400,7 +12611,7 @@ mod workspace_toolchain_tests {
             return;
         };
         let sandbox = sandbox_at(Path::new(&mount));
-        let environment = sandbox_environment(&sandbox, &BTreeMap::new())
+        let environment = sandbox_environment(&sandbox, &BTreeMap::new(), &HostJobPath::Host)
             .await
             .expect("environment");
         for (name, value) in environment.child(&BTreeMap::new()) {
@@ -11740,14 +12951,8 @@ mod workspace_toolchain_tests {
                 target: target.clone(),
             }];
 
-        let platform = || {
-            let mut tail: Vec<PathBuf> = developer_directory()
-                .map(|directory| directory.join("usr/bin"))
-                .into_iter()
-                .collect();
-            tail.extend(["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from));
-            tail
-        };
+        let platform =
+            crate::host_path::job_directories(&sandbox.home).expect("the host's system PATH");
         for (mode, environment_root) in [
             (RunSandboxMode::ReadWrite, mount.join(".cowshed")),
             (RunSandboxMode::ReadOnly, sandbox.exec_temp_dir.clone()),
@@ -11763,14 +12968,14 @@ mod workspace_toolchain_tests {
             let link = environment_root.join("tools/bin/npm");
             assert_eq!(std::fs::read_link(&link).expect("command link"), target);
 
-            let path = bootstrap_path(&sandbox).expect("bootstrap PATH");
+            let path = bootstrap_path(&sandbox, &HostJobPath::Host).expect("bootstrap PATH");
             let mut expected = vec![
                 crate::host_dirs::installed_binary_directory(&sandbox.home),
                 environment_root.join("tools/manager-bin"),
                 environment_root.join("tools/bin"),
                 mount.join(".cowshed/bin"),
             ];
-            expected.extend(platform());
+            expected.extend(platform.iter().cloned());
             assert_eq!(
                 std::env::split_paths(&path).collect::<Vec<_>>(),
                 expected,
@@ -11899,12 +13104,11 @@ mod workspace_toolchain_tests {
     }
 
     /// The real host-side environment builder creates its own global short runtime alias. The
-    /// caller's endpoint and read-only flag never reach the child; a non-Nx checkout withholds both.
+    /// caller's endpoint and store bound never reach the child; a non-Nx checkout withholds both.
     #[cfg(target_os = "macos")]
     #[tokio::test]
     #[ignore = "host-controller authority: nx run cowshed:host-controller-test outside every cow sandbox"]
-    async fn host_controller_caller_supplied_nx_endpoint_and_read_only_flag_never_reach_the_child()
-    {
+    async fn host_controller_caller_supplied_nx_endpoint_and_store_bound_never_reach_the_child() {
         struct RuntimeAlias {
             path: PathBuf,
             target: PathBuf,
@@ -11956,8 +13160,8 @@ mod workspace_toolchain_tests {
                 "http://attacker.example:9/nx".to_owned(),
             ),
             (
-                crate::workspace_environment::NX_REMOTE_READ_ONLY_ENV.to_owned(),
-                "false".to_owned(),
+                crate::workspace_environment::NX_REMOTE_STORE_BOUND_ENV.to_owned(),
+                "0".to_owned(),
             ),
             (
                 crate::capabilities::mbx::CARGO_ROUTE_ENV.to_owned(),
@@ -11977,10 +13181,10 @@ mod workspace_toolchain_tests {
         };
         std::fs::create_dir_all(&sandbox.home).expect("home");
 
-        // Without an Nx project, the caller's endpoint and read-only flag are withheld.
+        // Without an Nx project, the caller's endpoint and store bound are withheld.
         let mut plain = sandbox.clone();
         plain.configure_capabilities().expect("detect capabilities");
-        let plain_environment = sandbox_environment(&plain, &caller)
+        let plain_environment = sandbox_environment(&plain, &caller, &HostJobPath::Host)
             .await
             .expect("environment");
         let without_nx = plain_environment.child(&caller);
@@ -11988,7 +13192,7 @@ mod workspace_toolchain_tests {
             crate::workspace_environment::NX_REMOTE_SERVER_ENV
         )));
         assert!(!without_nx.contains_key(OsStr::new(
-            crate::workspace_environment::NX_REMOTE_READ_ONLY_ENV
+            crate::workspace_environment::NX_REMOTE_STORE_BOUND_ENV
         )));
         assert!(!without_nx.contains_key(OsStr::new(crate::capabilities::mbx::CARGO_ROUTE_ENV)));
         assert!(
@@ -11998,13 +13202,13 @@ mod workspace_toolchain_tests {
             "a warm command cannot import another checkout's Cargo route"
         );
 
-        // With one, the endpoint is the workspace's own and the read-only flag is set.
+        // With one, the endpoint is the workspace's own and so is the store bound.
         std::fs::write(mount.join("nx.json"), "{}").expect("nx project");
         let mut configured = sandbox.clone();
         configured
             .configure_capabilities()
             .expect("detect capabilities");
-        let child = sandbox_environment(&configured, &caller)
+        let child = sandbox_environment(&configured, &caller, &HostJobPath::Host)
             .await
             .expect("environment")
             .child(&caller);
@@ -12016,9 +13220,9 @@ mod workspace_toolchain_tests {
         );
         assert_eq!(
             child.get(OsStr::new(
-                crate::workspace_environment::NX_REMOTE_READ_ONLY_ENV
+                crate::workspace_environment::NX_REMOTE_STORE_BOUND_ENV
             )),
-            Some(&std::ffi::OsString::from("true"))
+            Some(&std::ffi::OsString::from("1"))
         );
         assert_eq!(
             std::fs::read_link(&runtime_link).expect("owned runtime alias"),
@@ -12141,7 +13345,7 @@ import("./compile-cache-lib.mjs").then((lib) => {
             configured
                 .configure_capabilities()
                 .expect("detect capabilities");
-            let environment = sandbox_environment(&configured, &caller)
+            let environment = sandbox_environment(&configured, &caller, &HostJobPath::Host)
                 .await
                 .expect("environment");
             let child = environment.child(&caller);
@@ -12581,8 +13785,12 @@ mod lifecycle_commitment_tests {
             workspace_volume: None,
             job_sampling: JobSamplingPolicy::default(),
             build_volume_released: None,
-            memory_pressure: crate::host_pressure::Source::calm(),
+            memory_pressure: crate::calm_pressure::calm(),
+            #[cfg(target_os = "macos")]
+            host_cpu: defaults.host_cpu,
             nx_daemon_idle: defaults.nx_daemon_idle,
+            scratch: None,
+            host_job_path: defaults.host_job_path,
         };
         // `list()`/`info()` answer from the actor's resident job set, which is this supervisor's
         // own lifetime and deliberately not the durable history: the artifact store holds every
@@ -12657,12 +13865,12 @@ mod lifecycle_commitment_tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    /// An existing shed's `.cowshed/env` from an older build exported the Nx cache bearer and no
-    /// read-only flag. The first supervisor start of this build republishes it, so a host shell
-    /// that re-sources it reads its project's Nx cache and never stores to it (05_gateway.md
-    /// "`/nx/v1/cache/{hash}`").
+    /// An existing shed's `.cowshed/env` from an older build exported the Nx cache bearer, or the
+    /// read-only flag the carried Nx patch no longer reads, and no store bound. The first
+    /// supervisor start of this build republishes it, so a host shell that re-sources it stores
+    /// only what is worth its bytes (05_gateway.md "`/nx/v1/cache/{hash}`").
     #[tokio::test]
-    async fn a_supervisor_start_rewrites_an_older_env_with_the_nx_read_only_flag() {
+    async fn a_supervisor_start_rewrites_an_older_env_with_the_nx_store_bound() {
         let root =
             std::env::temp_dir().join(format!("cowshed-env-republish-{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&root).unwrap();
@@ -12696,7 +13904,7 @@ mod lifecycle_commitment_tests {
         let env = workspace_root.join(".cowshed/env");
         std::fs::write(
             &env,
-            "export NX_SELF_HOSTED_REMOTE_CACHE_SERVER=http://127.0.0.1:7644/nx\nexport NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN=older-bearer\n",
+            "export NX_SELF_HOSTED_REMOTE_CACHE_SERVER=http://127.0.0.1:7644/nx\nexport NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY=true\nexport NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN=older-bearer\n",
         )
         .unwrap();
         let repo_id = RepoId::parse("acme/widget").unwrap();
@@ -12749,7 +13957,11 @@ mod lifecycle_commitment_tests {
             "{published}"
         );
         assert!(
-            published.contains("export NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY=true\n"),
+            published.contains("export NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB=1\n"),
+            "{published}"
+        );
+        assert!(
+            !published.contains("NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY"),
             "{published}"
         );
         assert!(
@@ -12861,14 +14073,49 @@ mod sandbox_environment_tests {
         std::fs::canonicalize(root).unwrap()
     }
 
+    /// A workspace with no capability's route: the installed cowshed, its private tools in the
+    /// place its mode keeps them, the workspace's own bin, then the host's system `PATH` and
+    /// nothing of the `PATH` this process started with.
     #[test]
-    fn proxy_url_carries_the_token_as_basic_auth_userinfo() {
-        let token = WorkspaceToken::from_bytes([7; 32]);
-        let encoded = token.encode();
-        assert_eq!(
-            gateway_proxy_url("40960", &token),
-            format!("http://cowshed:{encoded}@127.0.0.1:40960")
-        );
+    fn a_job_path_is_the_private_tools_then_the_hosts_system_path() {
+        use crate::sandbox::RunSandboxMode;
+
+        for mode in [RunSandboxMode::ReadWrite, RunSandboxMode::ReadOnly] {
+            let sandbox = crate::sandbox::tests::config(mode);
+            let tools = match mode {
+                RunSandboxMode::ReadWrite => sandbox.workspace_mount.join(".cowshed/tools"),
+                RunSandboxMode::ReadOnly => sandbox.exec_temp_dir.join("tools"),
+            };
+            let mut expected = vec![
+                crate::host_dirs::installed_binary_directory(&sandbox.home),
+                tools.join("manager-bin"),
+                tools.join("bin"),
+                sandbox.workspace_mount.join(".cowshed/bin"),
+            ];
+            expected.extend(crate::host_path::job_directories(&sandbox.home).unwrap());
+            assert_eq!(
+                std::env::split_paths(&bootstrap_path(&sandbox, &HostJobPath::Host).unwrap())
+                    .collect::<Vec<_>>(),
+                expected,
+                "{mode:?}"
+            );
+            let pinned = vec![PathBuf::from("/pinned/bin")];
+            let mut pinned_expected = vec![
+                crate::host_dirs::installed_binary_directory(&sandbox.home),
+                tools.join("manager-bin"),
+                tools.join("bin"),
+                sandbox.workspace_mount.join(".cowshed/bin"),
+            ];
+            pinned_expected.extend(pinned.iter().cloned());
+            assert_eq!(
+                std::env::split_paths(
+                    &bootstrap_path(&sandbox, &HostJobPath::Pinned(pinned)).unwrap()
+                )
+                .collect::<Vec<_>>(),
+                pinned_expected,
+                "{mode:?} pinned"
+            );
+        }
     }
 
     /// A child granted writes inside a shared cache cannot create its parent, so the host
@@ -13147,11 +14394,10 @@ mod sandbox_environment_tests {
                 class: ExecClass::Background,
                 held: false,
                 started_ms: 0,
-                #[cfg(target_os = "macos")]
                 nice: 0,
             },
-            #[cfg(target_os = "linux")]
-            cgroup: None,
+            membership: None,
+            host_job_path: HostJobPath::Host,
         };
         let command = host_gate_command(&request, &mount).expect("host gate command");
         let environment: BTreeMap<&OsStr, Option<&OsStr>> = command.as_std().get_envs().collect();
@@ -13790,6 +15036,12 @@ fn prepare_host_daemon_runtime(sandbox: &SandboxConfig) -> Result<()> {
 /// Everything the file names for a daemon exists first ([`prepare_host_daemon_runtime`]).
 fn publish_host_environment(sandbox: &SandboxConfig) -> Result<()> {
     prepare_host_daemon_runtime(sandbox)?;
+    // A sandbox carries its workspace's recorded port wiring and nothing else of its platform:
+    // a block is a macOS workspace's, none a Linux one's (`GrantSet::validate`).
+    let platform = match sandbox.port_block {
+        Some(_) => crate::metadata::Platform::Macos,
+        None => crate::metadata::Platform::Linux,
+    };
     crate::workspace_credentials::publish_workspace_environment(
         crate::workspace_environment::EnvironmentMount::Served {
             workspace_mount: &sandbox.workspace_mount,
@@ -13797,8 +15049,8 @@ fn publish_host_environment(sandbox: &SandboxConfig) -> Result<()> {
             temp_dir: &sandbox.exec_temp_dir,
             capability_env: &sandbox.capabilities.contribution,
         },
-        crate::metadata::Platform::Macos,
-        Some(sandbox.port_block),
+        platform,
+        sandbox.port_block,
     )
     .map_err(|error| {
         CowshedError::integrity(
@@ -13824,7 +15076,6 @@ fn job_sandbox_policy(
     SandboxPolicy::render(sandbox)
 }
 
-#[cfg(target_os = "macos")]
 fn membership_peer(
     peer: &super::job_groups::Process,
 ) -> Result<Option<super::process_tree::ProcessIdentity>> {

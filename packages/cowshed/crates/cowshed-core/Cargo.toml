@@ -4,6 +4,11 @@ version = "0.1.0"
 edition.workspace = true
 publish.workspace = true
 
+[[package.metadata.wiring.external]]
+item = "merge_tree_paths"
+consumer = "private"
+why = "a trusted controller probes an uncommitted checkout tree against a newer target without publishing a ref"
+
 # Earlier hosted-CI sizing measured a 3-core macOS runner ~1.85x slower, with three Nx tasks
 # competing for its cores and ~13s of archive extraction per batch. Three shards ran out
 # 101.9s in with 35 tests left; five were chosen for that workload.
@@ -17,7 +22,18 @@ shards = 8
 
 [[bin]]
 name = "apfs-benchmark"
-path = "src/bin/apfs_benchmark.rs"
+path = "src/bin/apfs_benchmark/main.rs"
+test = false
+bench = false
+
+# The sandbox launcher of a program that links this crate and is not the cowshed binary, which
+# is its own (specs/cowshed/04_sandbox.md, "Linux enforcement", "The launcher"): its main is
+# `sandbox::launcher_main` and nothing else. Built from this crate so that such a program has a
+# launcher of exactly the cowshed-core it links; the test binaries of this workspace are such
+# programs, and the Nx target `cowshed:sandbox-exec-bin` builds theirs.
+[[bin]]
+name = "cowshed-sandbox-exec"
+path = "src/bin/sandbox_exec.rs"
 test = false
 bench = false
 
@@ -36,7 +52,11 @@ cowshed-apfs = { path = "../cowshed-apfs" }
 # inventory is a pure function of these values, so the controller has no reason to link the
 # daemon's hyper/rustls closure; `cowshed-cli` owns the wiring to the running daemon.
 cowshed-gateway-types = { path = "../cowshed-gateway-types" }
+# Dataset names with their containment rule, and the kernel's mount-source answer, shared with
+# the root helper every ZFS mutation goes through (specs/cowshed/09_substrates.md).
+cowshed-helper = { path = "../cowshed-helper" }
 cowshed-os = { path = "../cowshed-os" }
+procinfo.workspace = true
 getrandom = "0.3"
 libc = "0.2"
 # DIRENV_WATCHES is zlib-deflated; a pure-Rust inflate, bounded at the call site.

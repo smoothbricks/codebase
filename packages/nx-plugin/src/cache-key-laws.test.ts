@@ -17,6 +17,7 @@ import type { TargetConfiguration } from 'nx/src/devkit-exports.js';
 import { createTaskGraph } from 'nx/src/tasks-runner/create-task-graph.js';
 import typia from 'typia';
 import * as model from './__tests__/cache-key-model.js';
+import * as executor from './__tests__/executor-key-model.js';
 import { REPOSITORY, runInRepositoryNx } from './__tests__/repository-nx.js';
 import { packageNameFromCargoTestTarget } from './cargo-workspace.js';
 import { isRecord } from './type-guards.js';
@@ -27,13 +28,13 @@ const TYPESCRIPT_EMIT = '@smoothbricks/nx-plugin:typescript-emit';
 const CARGO_ZIGBUILD = '@smoothbricks/nx-plugin:cargo-zigbuild';
 
 /**
- * A producer a Rust runner's run reads at run time and whose bytes reach its verdict (the model's `reads`): the target
- * that writes it, the files of it the run reads, the crates whose tests read them, and the file that reads them. A
- * producer the runner keys through the sources it is built from, not through its output (the test archive
- * `cargo-test-build` writes, which the runner keys by the Cargo closure that built it), is not listed: the key names it.
+ * A producer a Rust runner reads and whose bytes reach its verdict (the model's `reads`): the target
+ * that writes it, the files read, the crates or suite targets that read them, and the evidence of the read.
+ * The native test binaries and their invocation-local metadata are not outputs of another task.
  */
 interface RuntimeRead {
   readonly crates: readonly string[];
+  readonly targets?: readonly string[];
   readonly producer: { readonly project: string; readonly target: string };
   readonly glob: string;
   readonly evidence: string;
@@ -44,7 +45,7 @@ const RUNTIME_READS: readonly RuntimeRead[] = [
     // The test takes NAPI_DEBUG_ADDON away, so `addonSearch` names the dev addon `.cache/native-dev`, never `.cache/native-debug`.
     crates: ['cowshed-core', 'cowshed-cli'],
     producer: { project: 'cowshed', target: 'napi-native' },
-    glob: '**/*.node',
+    glob: '**/cowshed.*.node',
     evidence:
       'cowshed-core/tests/support/napi_client.rs:30-55 runs Node on the package, whose loadAddon loads the dev addon',
     // project_runtime.rs:68 builds napi_client only on macOS; the one key that serves Linux too still covers it.
@@ -60,6 +61,27 @@ const RUNTIME_READS: readonly RuntimeRead[] = [
     producer: { project: 'cowshed', target: 'capability-probe' },
     glob: '**/capability-probe/diagnostics.json',
     evidence: 'cowshed-core/tests/public_api_contracts.rs:1501 CAPABILITY_VERDICT_FILE',
+  },
+  {
+    crates: ['cowshed-apfs', 'cowshed-apfs-tests', 'cowshed-core', 'cowshed-cli'],
+    targets: ['cargo-test-group-real-apfs', 'cargo-test-group-real-apfs-host', 'integration-apfs'],
+    producer: { project: 'cowshed', target: 'apfs-test-sweep-bin' },
+    glob: 'packages/cowshed/.cache/apfs-test-sweep/cowshed-test-sweep',
+    evidence: 'cowshed-apfs/tests/support/scratch_apfs.rs keeper_executable and scripts/apfs-test-sweep.ts',
+  },
+  {
+    crates: ['cowshed-core', 'cowshed-cli'],
+    producer: { project: 'cowshed', target: 'sandbox-exec-bin' },
+    glob: '**/sandbox-exec/cowshed-sandbox-exec',
+    evidence:
+      'cowshed-core/tests/support/sandbox_launcher.rs:29-63 runs the lane artifact .cache/sandbox-exec/cowshed-sandbox-exec; ' +
+      'cowshed-core/src/sandbox.rs:1131, tests/landing.rs:53 and cowshed-cli/src/install_basis.rs:350 name it',
+  },
+  {
+    crates: ['cowshed-napi'],
+    producer: { project: 'cowshed', target: 'wire-fixtures' },
+    glob: 'packages/cowshed/crates/cowshed-core/wire-fixtures.json',
+    evidence: 'cowshed-napi/src/wire_contract.rs compiles the generated corpus into its test',
   },
 ];
 
@@ -77,7 +99,12 @@ function commandOf(target: TargetConfiguration): string {
 function languageOf(target: TargetConfiguration): model.Lang {
   const command = commandOf(target);
   if (target.executor === TYPESCRIPT_EMIT || /^(tsc|bun build)\b/.test(command)) return { $: 'Ts' };
-  if (target.executor === CARGO_ZIGBUILD || /\b(cargo|napi build|just wasm)\b/.test(command)) return { $: 'Rust' };
+  if (
+    target.executor === CARGO_ZIGBUILD ||
+    target.options?.nativeTest !== undefined ||
+    /\b(cargo|napi build|just wasm)\b/.test(command)
+  )
+    return { $: 'Rust' };
   return { $: 'Other' };
 }
 
@@ -93,11 +120,21 @@ function writtenFiles(task: Task, target: TargetConfiguration): string[] {
     return [target.options.output.replaceAll('{projectRoot}', task.projectRoot ?? '')];
   }
   const command = commandOf(target);
+  const installedBin = /\bcargo\b.*--artifact-dir\b/.test(command)
+    ? /(?:^|\s)--bin\s+([\w-]+)/.exec(command)?.[1]
+    : undefined;
   let emitted = ['output'];
   if (target.executor === TYPESCRIPT_EMIT || /^tsc\b/.test(command)) emitted = ['index.js', 'index.d.ts'];
-  else if (/\bnapi build\b/.test(command) && !/--bin\b/.test(command)) emitted = ['addon.node'];
+  else if (/\bnapi build\b/.test(command) && !/--bin\b/.test(command)) {
+    // napi names the addon after its declaration file: `--dts <binaryName>.<family>.d.ts` writes `<binaryName>.<family>.node`.
+    const declaration = /--dts\s+(\S+)\.d\.ts\b/.exec(command);
+    if (declaration === null) throw new Error(`${task.id}: a napi addon build names no --dts declaration`);
+    emitted = [`${declaration[1]}.node`];
+  }
   return task.outputs.flatMap((output) =>
-    /\.[A-Za-z0-9]+$/.test(posix.basename(output)) ? [output] : emitted.map((file) => `${output}/${file}`),
+    posix.basename(output) === installedBin || /\.[A-Za-z0-9]+$/.test(posix.basename(output))
+      ? [output]
+      : emitted.map((file) => `${output}/${file}`),
   );
 }
 
@@ -171,7 +208,9 @@ interface Judged {
 function rustRunners(graph: ProjectGraph): Runner[] {
   return Object.values(graph.nodes).flatMap((node) =>
     Object.entries(node.data.targets ?? {}).flatMap(([target, configuration]) =>
-      configuration.executor === BOUNDED_EXEC && /^cargo\b/.test(commandOf(configuration))
+      configuration.executor === BOUNDED_EXEC &&
+      (/^cargo\b/.test(commandOf(configuration)) ||
+        (isRecord(configuration.options?.nativeTest) && configuration.options?.command === undefined))
         ? [{ project: node.name, target, id: `${node.name}:${target}`, crate: packageNameFromCargoTestTarget(target) }]
         : [],
     ),
@@ -241,13 +280,11 @@ function judge(graph: ProjectGraph, runner: Runner, named: NamedInputs, reads: r
       id === runner.id
         ? list(
             selectors.flatMap(({ glob, transitive }) =>
-              matching(glob, names).map(
-                (producer): model.Sel => ({
-                  $: 'Sel',
-                  glob: { $: 'GOf', p: producer },
-                  tr: transitive,
-                }),
-              ),
+              matching(glob, names).map((producer): model.Sel => ({
+                $: 'Sel',
+                glob: { $: 'GOf', p: producer },
+                tr: transitive,
+              })),
             ),
           )
         : model.NIL,
@@ -309,7 +346,10 @@ function judgedRunners(): Promise<readonly Judged[]> {
         graph,
         runner,
         named,
-        RUNTIME_READS.filter(({ crates }) => runner.crate !== null && crates.includes(runner.crate)),
+        RUNTIME_READS.filter(
+          ({ crates, targets }) =>
+            targets?.includes(runner.target) === true || (runner.crate !== null && crates.includes(runner.crate)),
+        ),
       ),
     );
   })();
@@ -373,7 +413,7 @@ describe('the cache keys of the Rust runners of this repository, judged by specs
 });
 
 describe('the judge, on a graph that plants each violation', () => {
-  const lineage = { dependentTasksOutputFiles: '**/dist/lineage/**/*.js', transitive: true };
+  const typescriptOutput = { dependentTasksOutputFiles: '**/dist/ts/**/*.js', transitive: true };
   const addon = { dependentTasksOutputFiles: '**/*.node', transitive: true };
   const owner = (inputs: TargetConfiguration['inputs']): ProjectGraph => ({
     nodes: {
@@ -383,20 +423,20 @@ describe('the judge, on a graph that plants each violation', () => {
         data: {
           root: 'owner',
           targets: {
-            'lineage-js': {
-              executor: 'nx:run-commands',
-              options: { command: 'tsc --build tsconfig.lineage.json' },
-              outputs: ['{projectRoot}/dist/lineage'],
+            'tsc-js': {
+              executor: TYPESCRIPT_EMIT,
+              options: { tsConfig: 'tsconfig.lib.json' },
+              outputs: ['{projectRoot}/dist/ts'],
             },
             'napi-native': {
               executor: 'nx:run-commands',
-              options: { command: 'napi build --platform --no-js' },
+              options: { command: 'napi build --platform --no-js --dts owner.darwin-arm64.d.ts' },
               outputs: ['{projectRoot}/.cache/native-dev/'],
             },
             'cargo-test-owner': {
               executor: BOUNDED_EXEC,
               options: { command: 'cargo --frozen nextest run' },
-              dependsOn: ['napi-native', 'lineage-js'],
+              dependsOn: ['napi-native', 'tsc-js'],
               inputs,
             },
           },
@@ -414,8 +454,8 @@ describe('the judge, on a graph that plants each violation', () => {
   };
 
   it('names the TypeScript output a Rust runner keys without reading it', () => {
-    const judged = judge(owner([addon, lineage]), runner, {}, [readsAddon]);
-    expect([judged.keyedTs, judged.keyedOther, judged.unkeyed]).toEqual([['owner:lineage-js'], [], []]);
+    const judged = judge(owner([addon, typescriptOutput]), runner, {}, [readsAddon]);
+    expect([judged.keyedTs, judged.keyedOther, judged.unkeyed]).toEqual([['owner:tsc-js'], [], []]);
   });
 
   it('is silent when the runner keys only the addon it reads', () => {
@@ -429,7 +469,7 @@ describe('the judge, on a graph that plants each violation', () => {
   });
 
   it('names an addon the runner reads and its key leaves out', () => {
-    const judged = judge(owner([lineage]), runner, {}, [readsAddon]);
+    const judged = judge(owner([typescriptOutput]), runner, {}, [readsAddon]);
     expect(judged.unkeyed).toEqual(['owner:napi-native']);
   });
 
@@ -540,5 +580,39 @@ describe('the cache-key model, on its enumerated corpus and its seeded draws', (
       ),
       ...failures('key_complete_can_fail', model.corpus_key_complete_can_fail(), model.law_key_complete_can_fail),
     ]).toEqual([]);
+  });
+
+  it('stops neutral executor paths without hiding a new keyed path to the same module', () => {
+    const len = executor.PROP_LEN_CUT_DOES_NOT_HIDE_OTHER_PATHS;
+    expect([
+      ...failures(
+        'neutral_stops_path',
+        draws<Parameters<typeof executor.law_neutral_stops_path>>(
+          executor.SEED_NEUTRAL_STOPS_PATH,
+          executor.PROPS_NEUTRAL_STOPS_PATH,
+          (rng) => [executor.gen_ListBool(rng, len), executor.gen_ListBool(rng, len)],
+        ),
+        executor.law_neutral_stops_path,
+      ),
+      ...failures(
+        'cut_does_not_hide_other_paths',
+        draws<Parameters<typeof executor.law_cut_does_not_hide_other_paths>>(
+          executor.SEED_CUT_DOES_NOT_HIDE_OTHER_PATHS,
+          executor.PROPS_CUT_DOES_NOT_HIDE_OTHER_PATHS,
+          (rng) => [
+            executor.gen_ListBool(rng, len),
+            executor.gen_ListBool(rng, len),
+            executor.gen_ListListBool(rng, len),
+          ],
+        ),
+        executor.law_cut_does_not_hide_other_paths,
+      ),
+    ]).toEqual([]);
+
+    const stopped = list([true, false]);
+    const open = list([false, false]);
+    expect(executor.closure_keys(list([stopped]))).toBe(false);
+    expect(executor.closure_keys(list([stopped, open]))).toBe(true);
+    expect(executor.closure_keys(list([open, stopped]))).toBe(true);
   });
 });

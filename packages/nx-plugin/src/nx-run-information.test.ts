@@ -3,7 +3,7 @@ import type { Task } from 'nx/src/config/task-graph';
 import { StoreRunInformationLifeCycle } from 'nx/src/tasks-runner/life-cycles/store-run-information-life-cycle';
 
 /**
- * Guards the run-information hunk of patches/nx@24.0.3.patch. A discrete worker can fail hashing before startTasks:
+ * Guards the run-information hunk of patches/nx@24.0.6.patch. A discrete worker can fail hashing before startTasks:
  * the orchestrator still reports failure through endTasks, with endTime but no startTime. Stock Nx dereferences the
  * absent timing and crashes over the hash error. Keep the failed result, but never invent an execution start.
  * Drop the hunk only when upstream accepts this lifecycle ordering, retaining these regressions.
@@ -87,9 +87,7 @@ it('retains supplied task timing even without a startTasks notification', () => 
 
 it('keeps normal started-task and cached-task timing unchanged', () => {
   for (const status of ['success', 'local-cache', 'remote-cache'] satisfies readonly (
-    | 'success'
-    | 'local-cache'
-    | 'remote-cache'
+    'success' | 'local-cache' | 'remote-cache'
   )[]) {
     const stored: unknown[] = [];
     const cycle = new StoreRunInformationLifeCycle(

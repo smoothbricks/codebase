@@ -2,10 +2,8 @@ import { describe, expect, it } from 'bun:test';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-
 import { readJson, writeJson } from 'nx/src/devkit-exports.js';
 import { createTreeWithEmptyWorkspace } from 'nx/src/devkit-testing-exports.js';
-
 import {
   applyWorkspaceConfig,
   applyWorkspaceConfigPolicy,
@@ -577,6 +575,7 @@ describe('pure core: applyWorkspaceConfig', () => {
         production: [
           '{projectRoot}/src/**/*.py',
           '{projectRoot}/pyproject.toml',
+          { json: '{projectRoot}/package.json', excludeFields: ['nx'] },
           '!{projectRoot}/**/*.test.*',
           MARKDOWN,
         ],
@@ -636,7 +635,7 @@ describe("pure core: Nx 24's list form of a target default", () => {
     return {
       '//': 'An nx:noop build runs nothing.',
       filter: { executor: 'nx:noop' },
-      inputs: ['...', { externalDependencies: [] }],
+      inputs: [{ externalDependencies: [] }],
     };
   }
 
@@ -651,11 +650,12 @@ describe("pure core: Nx 24's list form of a target default", () => {
         test: [
           { '//': 'tests', cache: true, inputs: ['default', '^production'] },
           { filter: { executor: '@smoothbricks/nx-plugin:bounded-exec' }, inputs: ['...', 'nxBoundedExec'] },
+          { filter: { executor: 'nx:noop' }, inputs: [{ externalDependencies: [] }] },
         ],
         lint: [
           { '//': 'type-aware lint', cache: true, inputs: ['...', '^production', 'nxPluginReach'] },
           { '//': 'verdicts', filter: { executor: '@smoothbricks/nx-plugin:all-verdicts' }, inputs: ['...', 'v'] },
-          { '//': 'noop lint', filter: { executor: 'nx:noop' }, inputs: ['...', { externalDependencies: [] }] },
+          { '//': 'noop lint', filter: { executor: 'nx:noop' }, inputs: [{ externalDependencies: [] }] },
         ],
       },
     };
@@ -702,7 +702,7 @@ describe("pure core: Nx 24's list form of a target default", () => {
     const nxJson = listFormNxJson([catchAllBuild(), noopBuild()]);
     const defaults = expectRecord(nxJson.targetDefaults);
     const filteredTest = { filter: { executor: 'nx:noop' }, dependsOn: ['^build'] };
-    const filteredLint = { filter: { executor: 'nx:noop' }, inputs: ['default'] };
+    const filteredLint = { filter: { executor: '@smoothbricks/nx-plugin:all-verdicts' }, inputs: ['default'] };
     defaults.test = [{ cache: true }, filteredTest];
     defaults.lint = [{ cache: true }, filteredLint];
     expect(checkWorkspaceConfig(nxJson).map((issue) => issue.message)).toEqual([
@@ -711,7 +711,34 @@ describe("pure core: Nx 24's list form of a target default", () => {
     ]);
     expect(applyWorkspaceConfig(nxJson)).toBe(true);
     expect(defaults.test).toEqual([{ cache: true }, { filter: { executor: 'nx:noop' } }]);
-    expect(defaults.lint).toEqual([{ cache: true }, { filter: { executor: 'nx:noop' } }]);
+    expect(defaults.lint).toEqual([{ cache: true }, { filter: { executor: '@smoothbricks/nx-plugin:all-verdicts' } }]);
+  });
+
+  it('refuses "..." or leaked inputs on nx:noop build, test, and lint defaults and rewrites them to [{ externalDependencies: [] }]', () => {
+    const leakingNoop = () => ({ filter: { executor: 'nx:noop' }, inputs: ['...', { externalDependencies: [] }] });
+    const nxJson = listFormNxJson([catchAllBuild(), leakingNoop()]);
+    const defaults = expectRecord(nxJson.targetDefaults);
+    defaults.test = [{ cache: true, inputs: ['default', '^production'] }, leakingNoop()];
+    defaults.lint = [{ cache: true }, leakingNoop()];
+    expect(checkWorkspaceConfig(nxJson).map((issue) => issue.message)).toEqual([
+      'targetDefaults.build nx:noop entry inputs must be [{ "externalDependencies": [] }] without "..." or other inputs',
+      'targetDefaults.test nx:noop entry inputs must be [{ "externalDependencies": [] }] without "..." or other inputs',
+      'targetDefaults.lint nx:noop entry inputs must be [{ "externalDependencies": [] }] without "..." or other inputs',
+    ]);
+    expect(applyWorkspaceConfig(nxJson)).toBe(true);
+    expect(defaults.build).toEqual([
+      catchAllBuild(),
+      { filter: { executor: 'nx:noop' }, inputs: [{ externalDependencies: [] }] },
+    ]);
+    expect(defaults.test).toEqual([
+      { cache: true, inputs: ['default', '^production'] },
+      { filter: { executor: 'nx:noop' }, inputs: [{ externalDependencies: [] }] },
+    ]);
+    expect(defaults.lint).toEqual([
+      { cache: true },
+      { filter: { executor: 'nx:noop' }, inputs: [{ externalDependencies: [] }] },
+    ]);
+    expect(checkWorkspaceConfig(nxJson)).toEqual([]);
   });
 
   it('refuses a target default that is neither an object nor a list of objects, and leaves it as written', () => {

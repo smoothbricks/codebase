@@ -1,8 +1,10 @@
-//! The decisions of stopping and reloading a LaunchAgent, and of whether an install may restart
-//! the gateway now, pure over what the shell observed (05_gateway.md "Install order and
-//! rollback", "An install refuses while a land runs"). `gateway_service` is the shell: it runs
-//! `launchctl`, watches the old process's exit in the kernel, and reads the land-turn tickets.
-//! Nothing here does I/O or reads a clock.
+//! The decisions of stopping and reloading a service the host's service manager runs (a
+//! LaunchAgent, a systemd user unit), and of whether an install may restart the gateway now,
+//! pure over what the shell observed (05_gateway.md "Install order and rollback", "An install
+//! refuses while a land runs"). `gateway_service` is the shell: it runs the manager's control
+//! tool, watches the old process's exit in the kernel, and reads the land-turn tickets. Nothing
+//! here does I/O or reads a clock. Only the reading of the manager's status answer differs by
+//! platform (`macos.rs`: `launchctl print`; `linux.rs`: `systemctl show`).
 
 use std::fmt;
 use std::time::Duration;
@@ -11,83 +13,34 @@ use cowshed_core::CowshedError;
 use cowshed_core::api::dto::{LandTurnName, LandTurnQueue};
 use cowshed_core::land_turn::Ticket;
 
-/// A loaded agent as `launchctl print` reports it.
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+
+/// The reading of the manager's status answer for a loaded agent, and why it could not be read.
+pub use platform::{PrintError, parse_print};
+
+/// A loaded agent as the service manager's status reports it (`launchctl print`,
+/// `systemctl show`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LoadedAgent {
-    /// The process launchd runs for the agent; `None` between two runs (exited, or throttled
-    /// before a `KeepAlive` respawn).
+    /// The process the manager runs for the agent; `None` between two runs (exited, or waiting
+    /// out the manager's delay before a `KeepAlive` respawn).
     pub pid: Option<u32>,
-    /// How long launchd lets that process exit after a bootout's SIGTERM before it SIGKILLs it.
-    /// It is the definition launchd *loaded*: a plist an install just rewrote changes it only at
-    /// the bootstrap that follows the bootout.
+    /// How long the manager lets that process exit after a bootout's SIGTERM before it SIGKILLs
+    /// it. It is the definition the manager *loaded*: a definition an install just rewrote
+    /// changes it only at the bootstrap that follows the bootout.
     pub exit_timeout: Duration,
 }
 
-/// Why `launchctl print`'s answer for a loaded agent could not be read.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PrintError {
-    /// No property line `exit timeout = <seconds>`: the bound launchd kills the process at is
-    /// unknown, so no wait for its exit can be bounded by it.
-    NoExitTimeout,
-    /// A `pid` or `exit timeout` property whose value is not a number.
-    Unreadable { line: String },
-}
-
-impl fmt::Display for PrintError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoExitTimeout => {
-                formatter.write_str("launchctl print reports no `exit timeout` for the agent")
-            }
-            Self::Unreadable { line } => {
-                write!(
-                    formatter,
-                    "launchctl print reports an unreadable `{}`",
-                    line.trim()
-                )
-            }
-        }
-    }
-}
-
-/// Read a loaded agent from the stdout of `launchctl print gui/<uid>/<label>`. Only the service's
-/// own properties count, the lines one tab deep: a nested block (`resource coalition = {`, …)
-/// carries keys of its own two tabs deep.
-pub fn parse_print(stdout: &str) -> Result<LoadedAgent, PrintError> {
-    let mut pid = None;
-    let mut exit_timeout = None;
-    for line in stdout.lines() {
-        let Some(property) = line.strip_prefix('\t') else {
-            continue;
-        };
-        if property.starts_with('\t') {
-            continue;
-        }
-        let Some((key, value)) = property.split_once(" = ") else {
-            continue;
-        };
-        let unreadable = || PrintError::Unreadable {
-            line: line.to_owned(),
-        };
-        match key {
-            "pid" => pid = Some(value.parse::<u32>().map_err(|_| unreadable())?),
-            "exit timeout" => {
-                exit_timeout = Some(Duration::from_secs(
-                    value.parse::<u64>().map_err(|_| unreadable())?,
-                ));
-            }
-            _ => {}
-        }
-    }
-    Ok(LoadedAgent {
-        pid,
-        exit_timeout: exit_timeout.ok_or(PrintError::NoExitTimeout)?,
-    })
-}
-
-/// How long launchd's unload of a job may trail its own SIGKILL at the exit timeout: launchd
+/// How long the manager's unload of a job may trail its own SIGKILL at the exit timeout: launchd
 /// reaps the killed process and drops the job in one pass (measured 2026-10-22 on a test label:
-/// unloaded 0.03 s after the kill).
+/// unloaded 0.03 s after the kill), and systemd's stop job ends as it reaps it.
 pub const UNLOAD_GRACE: Duration = Duration::from_secs(1);
 
 /// What still holds a bootout open.
@@ -96,7 +49,7 @@ pub enum Remains {
     /// The agent's process has not exited, and holds every descriptor it had, its listeners
     /// included.
     Process { pid: u32 },
-    /// The process is gone, and launchd still reports the job loaded.
+    /// The process is gone, and the manager still reports the job loaded.
     Job,
 }
 
@@ -104,7 +57,11 @@ impl fmt::Display for Remains {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Process { pid } => write!(formatter, "its process {pid} has not exited"),
-            Self::Job => formatter.write_str("its process exited and launchd still holds the job"),
+            Self::Job => write!(
+                formatter,
+                "its process exited and {} still holds the job",
+                crate::launchd::MANAGER
+            ),
         }
     }
 }
@@ -198,17 +155,21 @@ impl fmt::Display for Busy {
     }
 }
 
-/// Everything a restart of the gateway would cut off now: the holder of each repository's land
-/// turn (its first live ticket; a queued land behind it runs nothing yet, and its first step
-/// waits for the install slot).
+/// Everything a restart of the gateway would cut off now: every unfenced ticket across every
+/// repository's queue (a fenced ticket survives a planned restart and resumes on the replacing
+/// gateway, 05_gateway.md "An install refuses while an unfenced land runs").
 pub fn restart_blockers(turns: &[LandTurnQueue]) -> Vec<Busy> {
     turns
         .iter()
-        .filter_map(|queue| {
-            queue.tickets.first().map(|holder| Busy::LandTurn {
-                repo: queue.repo.clone(),
-                holder: holder.clone(),
-            })
+        .flat_map(|queue| {
+            queue
+                .tickets
+                .iter()
+                .filter(|ticket| !ticket.fenced)
+                .map(|holder| Busy::LandTurn {
+                    repo: queue.repo.clone(),
+                    holder: holder.clone(),
+                })
         })
         .collect()
 }
@@ -221,8 +182,8 @@ pub fn refusal(busy: &[Busy]) -> Option<CowshedError> {
     }
     Some(CowshedError::conflict(
         format!(
-            "this install would restart the gateway under work it cuts off, so it installed and \
-             restarted nothing: {}",
+            "this install would restart the gateway under work it cuts off, so it put no build in \
+             place and restarted nothing (the storage repair setup ran before it stays done): {}",
             busy.iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
@@ -244,7 +205,8 @@ pub fn read_judged(turns: &[LandTurnQueue], fenced: bool) -> Result<(), CowshedE
         (None, true) => Ok(()),
         (None, false) => Err(CowshedError::internal(
             "the gateway read no land turn holder but set no fence on the turns, so a land asking \
-             now would hold a turn this install's restart cuts; it installed and restarted nothing",
+             now would hold a turn this install's restart cuts; it put no build in place and \
+             restarted nothing (the storage repair setup ran before it stays done)",
         )),
     }
 }
@@ -259,6 +221,7 @@ mod tests {
 
     /// A `launchctl print` answer as launchd writes it: the service's properties one tab deep,
     /// and nested blocks whose own `pid`/`exit timeout` keys sit two tabs deep.
+    #[cfg(target_os = "macos")]
     fn print_text(agent: Option<LoadedAgent>, decoy_pid: u32, decoy_timeout: u64) -> String {
         let mut text = String::from("gui/501/dev.cowshed.test = {\n\tactive count = 1\n");
         text.push_str("\tstate = running\n\n\tresource coalition = {\n");
@@ -293,14 +256,17 @@ mod tests {
     }
 
     fn ticket() -> impl Strategy<Value = Ticket> {
-        (any::<u64>(), 1..u32::MAX, "[a-z]{1,8}").prop_map(|(number, pid, workspace)| Ticket {
-            number,
-            pid,
-            workspace,
-            asked_unix_ms: 0,
-            command: "land".to_owned(),
-            bound: Vec::new(),
-        })
+        (any::<u64>(), 1..u32::MAX, "[a-z]{1,8}", any::<bool>()).prop_map(
+            |(number, pid, workspace, fenced)| Ticket {
+                number,
+                pid,
+                workspace,
+                asked_unix_ms: 0,
+                command: "land".to_owned(),
+                bound: Vec::new(),
+                fenced,
+            },
+        )
     }
 
     fn queues() -> impl Strategy<Value = Vec<LandTurnQueue>> {
@@ -322,6 +288,7 @@ mod tests {
 
     proptest! {
         /// The agent's own pid and exit timeout are read, never a nested block's.
+        #[cfg(target_os = "macos")]
         #[test]
         fn print_reads_the_service_properties_only(
             agent in agent(),
@@ -371,17 +338,23 @@ mod tests {
             prop_assert_eq!(reload(Held::TearingDown(remains)), Reload::Blocked(remains));
         }
 
-        /// An install refuses exactly while a land holds a turn, naming each turn's holder once; a
-        /// queued land is not named.
+        /// An install refuses exactly while any unfenced land ticket is live, naming each unfenced
+        /// ticket once; fenced tickets survive restart and never block it.
         #[test]
         fn an_install_refuses_exactly_while_a_land_runs(turns in queues()) {
             let busy = restart_blockers(&turns);
             let holders: Vec<Busy> = turns
                 .iter()
-                .filter_map(|queue| queue.tickets.first().map(|holder| Busy::LandTurn {
-                    repo: queue.repo.clone(),
-                    holder: holder.clone(),
-                }))
+                .flat_map(|queue| {
+                    queue
+                        .tickets
+                        .iter()
+                        .filter(|ticket| !ticket.fenced)
+                        .map(|holder| Busy::LandTurn {
+                            repo: queue.repo.clone(),
+                            holder: holder.clone(),
+                        })
+                })
                 .collect();
             prop_assert_eq!(&busy, &holders);
             match refusal(&busy) {

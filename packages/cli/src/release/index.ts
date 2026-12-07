@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { appendFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -16,7 +16,7 @@ import { assertCollectedOutputsApplied } from '../github-ci/outputs.js';
 import { assertNoConflictMarkers } from '../lib/conflict-markers.js';
 import { withDevenvEnv } from '../lib/devenv.js';
 import { parsePackageJsonText } from '../lib/json.js';
-import { describeRemoteHttpTimeout, RemoteHttpTimeoutError, remoteChild, remoteRequest } from '../lib/remote-http.js';
+import { describeRemoteHttpTimeout, remoteChild, RemoteHttpTimeoutError, remoteRequest } from '../lib/remote-http.js';
 import { decode, run, runInteractiveCapturingStderr, runInteractiveStatus, runResult } from '../lib/run.js';
 import {
   getWorkspacePackages,
@@ -58,20 +58,22 @@ export {
 } from './private-npm.js';
 
 import type { ReleaseVersionMode } from '@smoothbricks/nx-plugin/managed-files/publish-workflow';
-import { PLATFORM_TARGET_GLOBS, RELEASE_CONFIGURATION } from '@smoothbricks/nx-plugin/workspace-config-policy';
+import {
+  LINUX_PLATFORM_TARGET_GLOBS,
+  PLATFORM_TARGET_GLOBS,
+  RELEASE_CONFIGURATION,
+} from '@smoothbricks/nx-plugin/workspace-config-policy';
 import { ciApiContext } from '../github-ci/api.js';
 import { readProjectTargets } from '../nx/index.js';
 import {
-  type BootstrapNpmPackagesOptions,
   bootstrapNpmPackages,
+  type BootstrapNpmPackagesOptions,
   NPM_BOOTSTRAP_DIST_TAG,
   NPM_BOOTSTRAP_VERSION,
 } from './bootstrap-npm-packages.js';
 import { gitRefExists, hasAnyReleaseTag, releaseCandidateShell } from './candidate-shell.js';
-import { parseReleaseProjectSelection, type ReleaseProjectSelection, releaseCandidatePackages } from './candidates.js';
+import { parseReleaseProjectSelection, releaseCandidatePackages, type ReleaseProjectSelection } from './candidates.js';
 import {
-  type ReleaseTagRecord as CoreReleaseTagRecord,
-  type ReleaseTarget as CoreReleaseTarget,
   classifyReleaseBranchPush,
   collectOwnedReleaseTagRecords,
   divergedReleaseBranchMessage,
@@ -80,11 +82,13 @@ import {
   RELEASE_BUMPS,
   RELEASE_COMMIT_SUBJECT,
   type ReleaseBump,
-  type ReleasePackageInfo,
   releaseCommitProjects,
   releasedByCommit,
+  type ReleasePackageInfo,
   releaseTag,
   releaseTagAliases,
+  type ReleaseTagRecord as CoreReleaseTagRecord,
+  type ReleaseTarget as CoreReleaseTarget,
 } from './core.js';
 import { dispatchRelease, publishRunFromDispatchOutput, type ReleaseDispatchShell } from './dispatch.js';
 import {
@@ -108,6 +112,7 @@ import {
   bumpStableReleaseToNext,
   collectRepairPlatformOutputs,
   completeReleaseAtHead as completeReleaseAtHeadWithShell,
+  deferRepairPackagesAwaitingIncomingFirstReleases,
   plannedReleasePackages,
   planReleaseVersion,
   prepareReleaseCandidate,
@@ -125,8 +130,8 @@ import {
   assertPrivatePackage,
   npmPackageExists as npmPackageExistsOnRegistry,
   npmPublishedVersionExists as npmPublishedVersionExistsOnRegistry,
-  type PrivateNpmRegistry,
   privateNpmPublishArgs,
+  type PrivateNpmRegistry,
   privateNpmTokenEnvForMode,
   publishPrivateWithDiagnostics,
   type Result,
@@ -134,7 +139,7 @@ import {
   selectRegistryForPackage,
   withPrivateNpmUserconfig,
 } from './private-npm.js';
-import { type RetagUnpublishedTagUpdate, retagUnpublished } from './retag-unpublished.js';
+import { retagUnpublished, type RetagUnpublishedTagUpdate } from './retag-unpublished.js';
 import {
   type CiForgeContext,
   forgejoAuthHeaders,
@@ -142,9 +147,9 @@ import {
   resolveSourceReleaseEndpoint,
   resolveSourceRepository,
   type SourceReleaseEndpoint,
-  type SourceRepository,
   sourceReleaseTokenEnvNames,
   sourceReleaseUrl,
+  type SourceRepository,
 } from './source-release.js';
 
 export interface ReleaseVersionOptions {
@@ -167,6 +172,8 @@ export interface ReleasePublishOptions {
 
 export interface ReleaseRepairPendingOptions {
   dryRun?: boolean;
+  /** Directory holding release-head and release-state.bundle for the release arriving in this run. */
+  incomingReleaseState?: string;
   /** Comma-separated collected-output roots, one per platform matrix leg. */
   platformOutputs?: string;
   ref?: string;
@@ -332,7 +339,29 @@ export async function releaseRepairPending(root: string, options: ReleaseRepairP
   const repairRef = await fetchReleaseRepairRef(root, REPAIR_LABEL, options.ref);
   const restoreRef = options.ref ? await gitHead(root) : repairRef;
   console.log(`${REPAIR_LABEL}: planning from ${repairRef}.`);
-  const targets = await listPendingReleaseTargets(root, repairRef, REPAIR_LABEL);
+  const discoveredTargets = await listPendingReleaseTargets(root, repairRef, REPAIR_LABEL);
+  const incomingFirstReleases = await readIncomingFirstReleaseNames(root, options.incomingReleaseState);
+  const targets: ReleaseTarget[] = [];
+  for (const target of discoveredTargets) {
+    if (incomingFirstReleases.size === 0) {
+      targets.push(target);
+      continue;
+    }
+    const depsByName = await runtimeDepsAtRef(root, target.sha, target.npmPackages);
+    const { target: remaining, deferred } = deferRepairPackagesAwaitingIncomingFirstReleases(
+      target,
+      depsByName,
+      incomingFirstReleases,
+    );
+    if (deferred.length > 0) {
+      console.log(
+        `${REPAIR_LABEL}: deferring ${packageSummary(deferred)} at ${target.sha.slice(0, 7)} until incoming first release (${[...incomingFirstReleases].sort().join(', ')}) publishes in this run.`,
+      );
+    }
+    if (remaining !== null) {
+      targets.push(remaining);
+    }
+  }
   logPendingReleaseTargets(targets, REPAIR_LABEL);
   const platformOutputs = platformOutputRoots(root, options.platformOutputs);
   const summaries = await repairPendingTargets(
@@ -342,6 +371,53 @@ export async function releaseRepairPending(root: string, options: ReleaseRepairP
     options.dryRun === true,
   );
   await writeRepairSummary(summaries, options.dryRun === true);
+}
+
+async function readIncomingFirstReleaseNames(root: string, stateDir: string | undefined): Promise<ReadonlySet<string>> {
+  if (!stateDir) return new Set();
+  const dir = resolve(root, stateDir);
+  const headPath = join(dir, 'release-head');
+  const bundlePath = join(dir, 'release-state.bundle');
+  let incomingSha: string;
+  try {
+    incomingSha = (await readFile(headPath, 'utf8')).trim();
+  } catch {
+    return new Set();
+  }
+  if (!incomingSha) return new Set();
+  const fetched = await runResult('git', ['fetch', '--no-tags', bundlePath, 'HEAD'], root);
+  if (fetched.exitCode !== 0) return new Set();
+  const names = new Set<string>();
+  for (const pkg of releasePackages(root)) {
+    const version = await packageVersionAtRef(root, pkg.path, incomingSha);
+    if (version && !version.includes('-') && !(await hasAnyReleaseTag(root, pkg.projectName))) {
+      names.add(pkg.name);
+    }
+  }
+  return names;
+}
+
+async function runtimeDepsAtRef(
+  root: string,
+  ref: string,
+  packages: readonly ReleasePackage[],
+): Promise<Map<string, string[]>> {
+  const depsByName = new Map<string, string[]>();
+  for (const pkg of packages) {
+    const result = await $`git show ${`${ref}:${pkg.path}/package.json`}`.cwd(root).quiet().nothrow();
+    if (result.exitCode !== 0) continue;
+    try {
+      const parsed = parsePackageJsonText(decode(result.stdout));
+      if (!parsed) continue;
+      depsByName.set(pkg.name, [
+        ...Object.keys(parsed.dependencies ?? {}),
+        ...Object.keys(parsed.optionalDependencies ?? {}),
+      ]);
+    } catch {
+      // Unreadable manifest: leave empty so packing reports the package error directly.
+    }
+  }
+  return depsByName;
 }
 
 export async function releaseCollectPlatformOutputs(
@@ -1283,7 +1359,15 @@ function releaseNextShell(root: string): { bumpStablePackagesToNext(packages: Re
 
 function releaseTargetCheckoutShell(root: string) {
   return {
-    checkout: (ref: string) => run('git', ['switch', '--detach', ref], root),
+    // A checkout also clears node_modules/.smoo-install. The next devenv entry runs the checked-out tree's own
+    // installer, and before a905a27fc3 that installer kept the stamp of an earlier success when it failed after
+    // rewriting node_modules: the release's entry left node_modules at its pins under the dispatch ref's stamp, so
+    // the entry after restoring found smoo:install current and built tools against the release's Nx. Without a stamp,
+    // every entry after a checkout installs for the tree it enters, whichever installer that tree carries.
+    checkout: async (ref: string) => {
+      await run('git', ['switch', '--detach', ref], root);
+      await rm(join(root, 'node_modules', '.smoo-install'), { force: true });
+    },
     withDevenvEnv: <T>(runWithEnv: () => Promise<T>) => withDevenvEnv(root, runWithEnv),
     beforeRepairTarget: (target: ReleaseTarget) => {
       console.log(`::group::Repair pending release ${target.sha.slice(0, 12)} (${packageSummary(target.packages)})`);
@@ -1326,6 +1410,19 @@ function releaseRepairShell(root: string, platformOutputs: readonly string[]): R
         });
         return;
       }
+
+      // The producer jobs handed over the macOS legs only (build-platform-outputs
+      // selects `*-<arch>-macos`); the Linux legs are this runner's, built after
+      // `build` exactly as publish's supplemental Linux step builds them. A package
+      // whose `build` drops its native edges (cowshed's compiles no Rust) has its
+      // Linux addon and binaries from this step alone.
+      console.log('Repair pending releases: building Linux outputs on this runner.');
+      await githubCiNxRunMany(root, {
+        targets: LINUX_PLATFORM_TARGET_GLOBS.join(','),
+        projects: releasePackageProjects(packages),
+        configuration: RELEASE_CONFIGURATION,
+        allowEmptyProjects: true,
+      });
       console.log(`Repair pending releases: applying cross-platform outputs from ${outputs.join(', ')}.`);
       await githubCiApplyOutputs(root, outputs, sourceSha);
     },

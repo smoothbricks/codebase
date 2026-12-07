@@ -4,7 +4,6 @@ import { DEFAULT_METADATA } from '../../opContext/defineOp.js';
 import { S } from '../../schema/builder.js';
 import { createSpanBuffer, getSpanBufferClass } from '../../spanBuffer.js';
 import { NO_NODE } from '../../traceTopology.js';
-
 import { createBuffer, createTestSchema, createTestTraceRoot, createTraceId } from '../test-helpers.js';
 
 describe('Buffer Foundation', () => {

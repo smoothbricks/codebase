@@ -22,7 +22,9 @@ use crate::storage::recovery::{
     MissingMainBuild, ReAdoptBuild, ReAdoptEmptyBuild, ReAdoptMain, ReAdoptSource,
 };
 use cowshed_apfs::image::ImageCapacity;
-use cowshed_apfs::{ApfsBackend, CommandRunner, DetachIntent, MountAccess, RetainedInput};
+use cowshed_apfs::{
+    ApfsBackend, ApfsError, CommandRunner, DetachIntent, MountAccess, RetainedInput,
+};
 
 /// The files beside a workspace image: its grants sidecar and its CA companion.
 const MAIN_COMPANION_SUFFIXES: [&str; 2] =
@@ -360,45 +362,88 @@ where
         mbx: Option<&Path>,
         retention: &[BuildStatePath],
     ) -> Result<(), ApfsStorageError> {
-        match (&source.main, &source.build, build_claim) {
-            (ReAdoptMain::Missing(missing), None, None) => match &missing.build {
-                Some(MissingMainBuild::Empty(build)) => self.publish_empty_build(
+        use crate::storage::recovery::re_adopt_plan::{
+            MainKind, MissingBuildKind, PublishPlan, retained_build_publication_plan,
+        };
+        let (main_kind, missing_build_kind) = match &source.main {
+            ReAdoptMain::Retained(_) => (MainKind::Retained, MissingBuildKind::None),
+            ReAdoptMain::Missing(missing) => (
+                MainKind::Missing,
+                match &missing.build {
+                    None => MissingBuildKind::None,
+                    Some(MissingMainBuild::Empty(_)) => MissingBuildKind::Empty,
+                    Some(MissingMainBuild::Kept(_)) => MissingBuildKind::Kept,
+                },
+            ),
+        };
+        let claim_matches = match (&source.build, build_claim) {
+            (Some(build), Some(claim)) => claim.id() == &build.id,
+            _ => false,
+        };
+        let (retained_present, published) = match (&source.main, &source.build, claim_matches) {
+            (ReAdoptMain::Retained(_), Some(build), true) => (
+                retained_build(source)?.is_some(),
+                replacement_published(layout, build)?,
+            ),
+            _ => (false, false),
+        };
+        match retained_build_publication_plan(
+            main_kind,
+            missing_build_kind,
+            source.build.is_some(),
+            build_claim.is_some(),
+            claim_matches,
+            retained_present,
+            published,
+        ) {
+            PublishPlan::NothingToPublish => Ok(()),
+            PublishPlan::PublishMissingEmpty => {
+                let ReAdoptMain::Missing(missing) = &source.main else {
+                    unreachable!("PublishMissingEmpty requires Missing main");
+                };
+                let Some(MissingMainBuild::Empty(build)) = &missing.build else {
+                    unreachable!("PublishMissingEmpty requires Empty build");
+                };
+                self.publish_empty_build(
                     layout,
                     source,
                     build,
                     SeedSource::Unclaimed(&build.id),
                     mbx,
                     retention,
-                ),
+                )
+            }
+            PublishPlan::SeedMissingKept => {
+                let ReAdoptMain::Missing(missing) = &source.main else {
+                    unreachable!("SeedMissingKept requires Missing main");
+                };
+                let Some(MissingMainBuild::Kept(build)) = &missing.build else {
+                    unreachable!("SeedMissingKept requires Kept build");
+                };
                 // Main's own volume outlived main's image: preserve it under its own claim.
                 // Non-mbx capture still precedes the live volume's first mount.
-                Some(MissingMainBuild::Kept(build)) => self.seed_replacement(
+                self.seed_replacement(
                     layout,
                     source,
                     SeedSource::Unclaimed(&build.kept),
                     &build.record,
                     mbx,
                     retention,
-                ),
-                None => Ok(()),
-            },
-            (ReAdoptMain::Retained(_), None, None) => Ok(()),
-            (ReAdoptMain::Retained(_), Some(build), Some(claim)) if claim.id() == &build.id => {
+                )
+            }
+            PublishPlan::PublishReplacement => {
+                let (Some(build), Some(claim)) = (&source.build, build_claim) else {
+                    unreachable!("PublishReplacement requires build and matching claim");
+                };
                 let seed = SeedSource::Claimed(claim);
-                // Once published, the replacement no longer reads its retained input: losing
-                // that image afterwards changes nothing, and the replay converges on what it
-                // published.
-                if retained_build(source)?.is_some() || replacement_published(layout, build)? {
-                    self.publish_build_replacement(layout, build, seed.claim_of(&build.id))?;
-                    return self.seed_replacement(
-                        layout,
-                        source,
-                        seed,
-                        &build.owner_record,
-                        mbx,
-                        retention,
-                    );
-                }
+                self.publish_build_replacement(layout, build, seed.claim_of(&build.id))?;
+                self.seed_replacement(layout, source, seed, &build.owner_record, mbx, retention)
+            }
+            PublishPlan::DiscardAndPublishEmpty => {
+                let (Some(build), Some(claim)) = (&source.build, build_claim) else {
+                    unreachable!("DiscardAndPublishEmpty requires build and matching claim");
+                };
+                let seed = SeedSource::Claimed(claim);
                 // Lost before publication. Copy is not run again once main is published, so its
                 // staged copy, which nothing can verify any more, is discarded here too.
                 self.discard_staged_build(build)?;
@@ -412,7 +457,7 @@ where
                 };
                 self.publish_empty_build(layout, source, &lost, seed, mbx, retention)
             }
-            _ => Err(ApfsStorageError::InvalidPlan(
+            PublishPlan::RefuseClaimMismatch => Err(ApfsStorageError::InvalidPlan(
                 "the build claim does not hold the recorded build volume",
             )),
         }
@@ -440,9 +485,6 @@ where
         // The re-adoption's own intent answers for the volume until it completes.
         let registration = Registration::new(build.record.clone(), Registrant::Intent);
         let recorded = layout.read_record_present(&build.id).map_err(host)?;
-        let ours = |found: &BuildVolumeRecord| {
-            found == registration.registered() || *found == registration.published()
-        };
         let create = || match seed.claim_of(&build.id) {
             Some(claim) => self
                 .create_claimed_build_volume(
@@ -461,24 +503,32 @@ where
                 )
                 .map(|(_, creating)| Some(creating)),
         };
-        let created = match (exists(&image)?, recorded) {
-            (false, None) => create()?,
-            (false, Some(found)) if found == *registration.registered() => create()?,
-            (true, Some(found)) if ours(&found) => {
+        use crate::storage::recovery::re_adopt_plan::{
+            EmptySlotPlan, RecordState, empty_build_slot_plan,
+        };
+        let record_state = match recorded {
+            None => RecordState::Absent,
+            Some(found) if found == *registration.registered() => RecordState::RegisteredOurs,
+            Some(found) if found == registration.published() => RecordState::PublishedOurs,
+            Some(_) => RecordState::Foreign,
+        };
+        let created = match empty_build_slot_plan(exists(&image)?, record_state) {
+            EmptySlotPlan::CreateEmpty => create()?,
+            EmptySlotPlan::MountExisting => {
                 self.mount_build_volume(layout, &build.id)?;
                 None
             }
-            (true, None) => {
+            EmptySlotPlan::RefuseUnownedImage => {
                 return Err(ApfsStorageError::InvalidPlan(
                     "main's build volume image has no owner record: its bytes predate their registration; refusing to publish over it",
                 ));
             }
-            (true, Some(_)) => {
+            EmptySlotPlan::RefuseForeignRecord => {
                 return Err(ApfsStorageError::InvalidPlan(
                     "main's build volume image holds another owner record; refusing to publish over it",
                 ));
             }
-            (false, Some(_)) => {
+            EmptySlotPlan::RefuseMissingImage => {
                 return Err(ApfsStorageError::InvalidPlan(
                     "main's build volume record names a missing image; refusing to publish over it",
                 ));
@@ -572,13 +622,14 @@ where
         }
         let registration = Registration::new(build.owner_record.clone(), Registrant::Intent);
         let host = |error: crate::CowshedError| ApfsStorageError::Host(error.to_string());
-        match (exists(&build.replacement_image)?, exists(&published)?) {
-            (true, true) => {
+        use crate::storage::recovery::re_adopt_plan::{SwapPlan, build_swap_plan};
+        match build_swap_plan(exists(&build.replacement_image)?, exists(&published)?) {
+            SwapPlan::RefuseOccupied => {
                 return Err(ApfsStorageError::InvalidPlan(
                     "the build image path is occupied while its replacement is unpublished",
                 ));
             }
-            (true, false) => {
+            SwapPlan::Publish => {
                 // The owner record precedes the bytes at the build image path; the staged
                 // image itself is named by the re-adoption's journaled record until then.
                 // Under the caller's claim on this id when it holds one; a creation hold of its own
@@ -605,23 +656,25 @@ where
                 sync_parent_path(&build.replacement_image)?;
             }
             // Renamed by an earlier attempt, which registered it first.
-            (false, true) => match layout.read_record_present(&build.id).map_err(host)? {
-                Some(found)
-                    if found == *registration.registered() || found == registration.published() => {
+            SwapPlan::AlreadyPublished => {
+                match layout.read_record_present(&build.id).map_err(host)? {
+                    Some(found)
+                        if found == *registration.registered()
+                            || found == registration.published() => {}
+                    Some(_) => {
+                        return Err(ApfsStorageError::InvalidPlan(
+                            "the published build image holds another owner record; refusing to publish over it",
+                        ));
+                    }
+                    None => {
+                        return Err(ApfsStorageError::InvalidPlan(
+                            "the published build image has no owner record: its bytes predate their registration",
+                        ));
+                    }
                 }
-                Some(_) => {
-                    return Err(ApfsStorageError::InvalidPlan(
-                        "the published build image holds another owner record; refusing to publish over it",
-                    ));
-                }
-                None => {
-                    return Err(ApfsStorageError::InvalidPlan(
-                        "the published build image has no owner record: its bytes predate their registration",
-                    ));
-                }
-            },
+            }
             // No payload anywhere: never write a record that names nothing.
-            (false, false) => {
+            SwapPlan::RefuseMissing => {
                 return Err(ApfsStorageError::InvalidPlan(
                     "the build replacement is neither staged nor published; nothing was recorded",
                 ));
@@ -714,8 +767,7 @@ where
         Ok(())
     }
 
-    /// Unmount and detach `image` without force. A refusal of a mounted image names the
-    /// processes that hold it.
+    /// Unmount and detach the image without force. Only device dissent earns the grace.
     fn detach_without_force(&self, image: &Path) -> Result<(), ApfsStorageError> {
         let Some(attachment) = self.backend.existing_attachment(image)? else {
             return Ok(());
@@ -726,20 +778,15 @@ where
             .into_iter()
             .find(|mounted| mounted.source_device == attachment.volume_device())
             .map(|mounted| mounted.mount_point);
-        let released = self
-            .backend
+        self.backend
             .unmount_verified(&attachment, DetachIntent::WhenIdle)
-            .and_then(|()| self.backend.detach(&attachment, DetachIntent::WhenIdle));
-        match (released, mount) {
-            (Ok(()), _) => Ok(()),
-            (Err(refusal), Some(mount)) => Err(self.capture_refusal(image, &mount, refusal)),
-            (Err(refusal), None) => Err(refusal.into()),
-        }
+            .map_err(|refusal| self.capture_unmount_refusal(image, mount.as_deref(), refusal))?;
+        self.backend.detach_after_unmount(&attachment)?;
+        Ok(())
     }
 
     /// Unmount and detach the re-adoption input at `path` (one `source` records) without force,
-    /// through the retained-input attachment API. A refusal of a mounted input names the
-    /// processes that hold it.
+    /// through the retained-input attachment API. Only device dissent earns the grace.
     fn release_retained(
         &self,
         source: &ReAdoptSource,
@@ -755,15 +802,11 @@ where
             .into_iter()
             .find(|mounted| mounted.source_device == attachment.volume_device())
             .map(|mounted| mounted.mount_point);
-        let released = self
-            .backend
+        self.backend
             .unmount_retained_when_idle(&attachment)
-            .and_then(|()| self.backend.detach_retained_when_idle(&attachment));
-        match (released, mount) {
-            (Ok(()), _) => Ok(()),
-            (Err(refusal), Some(mount)) => Err(self.capture_refusal(path, &mount, refusal)),
-            (Err(refusal), None) => Err(refusal.into()),
-        }
+            .map_err(|refusal| self.capture_unmount_refusal(path, mount.as_deref(), refusal))?;
+        self.backend.detach_retained_after_unmount(&attachment)?;
+        Ok(())
     }
 
     /// Attach the retained input at `path` read-only and mount it at `mount`. An exact read-only
@@ -861,6 +904,75 @@ where
             .attach_mounted(image, mount, access, false)
             .map(|_| ())
             .map_err(Into::into)
+    }
+
+    /// The unmount refused: name the processes that hold the volume, if it was mounted.
+    fn capture_unmount_refusal(
+        &self,
+        source: &Path,
+        mount_point: Option<&Path>,
+        refusal: ApfsError,
+    ) -> ApfsStorageError {
+        if !cowshed_apfs::detach_was_dissented(&refusal) {
+            return refusal.into();
+        }
+        let Some(mount_point) = mount_point else {
+            return refusal.into();
+        };
+        let holders = match self.mounted_at(mount_point) {
+            Ok(Some(_)) => match crate::build_volume::nx::volume_holders(&self.census, mount_point)
+            {
+                Ok(holders) => holders,
+                Err(error) => {
+                    return ApfsStorageError::Cleanup {
+                        operation: "name capture source holders",
+                        primary: Box::new(refusal.into()),
+                        cleanup: Box::new(io_error(
+                            "list capture source holders",
+                            mount_point,
+                            error,
+                        )),
+                    };
+                }
+            },
+            Ok(None) => Vec::new(),
+            Err(error) => {
+                return ApfsStorageError::Cleanup {
+                    operation: "inspect refused capture source",
+                    primary: Box::new(refusal.into()),
+                    cleanup: Box::new(error),
+                };
+            }
+        };
+        ApfsError::CaptureSourceBusy {
+            image: source.to_owned(),
+            held: cowshed_apfs::CaptureHold::Volume {
+                mount_point: mount_point.to_owned(),
+                holders,
+            },
+            refusal: Box::new(refusal),
+        }
+        .into()
+    }
+}
+
+impl ReAdoptSource {
+    /// `path` as the retained-input token the disk-image layer's read-only attachment takes: one
+    /// of exactly the images this validated record names.
+    pub(crate) fn retained_input<'a>(
+        &self,
+        path: &'a Path,
+    ) -> crate::Result<cowshed_apfs::RetainedInput<'a>> {
+        self.validate()?;
+        cowshed_apfs::RetainedInput::named_by(self, path).ok_or_else(|| {
+            crate::CowshedError::integrity(
+                format!(
+                    "{} is not an input named by this re-adoption record",
+                    path.display()
+                ),
+                "keep the source images and repair the replacement record",
+            )
+        })
     }
 }
 
@@ -1134,6 +1246,10 @@ mod tests {
         let root = crate::scratch_apfs::ScratchRoot::new("readopt-mbx-seed").unwrap();
         let store = root.path().join("store");
         fs::create_dir_all(&store).unwrap();
+        crate::blank_image::blank_image(
+            root.namespace(),
+            &cowshed_apfs::template::blank_template_path(&store, crate::blank_image::CAPACITY),
+        );
         let mut build = fixture.build();
         let mut source = fixture.source(None);
         let project = ProjectPaths::with_mount_root(
@@ -1173,6 +1289,7 @@ mod tests {
             paths: retention.clone(),
             fingerprint: Some("tracked-input-fingerprint".to_owned()),
             mbx: None,
+            mbx_targets: None,
         };
         // The canonical contribution resolves legacy policy in the seed value only.
         for path in &mut state.paths {
@@ -1215,10 +1332,11 @@ mod tests {
             "publish the seed detached"
         );
         let (seed_mount, _) = host.mount_build_volume(&layout, &seed).unwrap();
-        let mut expected = state.with_seed_retention(&retention);
-        expected.mbx = Some(mbx.clone());
-        assert_eq!(BuildVolumeState::read(&seed_mount).unwrap(), expected);
-        for path in &expected.paths {
+        let seeded = BuildVolumeState::read(&seed_mount).unwrap();
+        assert_eq!(seeded.paths, retention);
+        assert_eq!(seeded.mbx.as_deref(), Some(mbx.as_path()));
+        assert_eq!(seeded.fingerprint, state.fingerprint);
+        for path in &retention {
             assert_eq!(
                 seed_mount
                     .join(path.volume.as_path())

@@ -125,11 +125,23 @@ fn contained(workspace: &Path, path: &Path) -> Result<Option<PathBuf>> {
             component => lexical.push(component),
         }
     }
-    if !lexical.starts_with(workspace) {
+    let canonical_workspace = match std::fs::canonicalize(workspace) {
+        Ok(canonical) => Some(canonical),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(super::detection_error(workspace, error)),
+    };
+    let lexically_inside = lexical.starts_with(workspace)
+        || canonical_workspace
+            .as_deref()
+            .is_some_and(|canonical| lexical.starts_with(canonical));
+    if !lexically_inside {
         return Ok(None);
     }
     match std::fs::canonicalize(&lexical) {
-        Ok(resolved) => Ok(resolved.starts_with(workspace).then_some(resolved)),
+        Ok(resolved) => Ok(canonical_workspace
+            .as_deref()
+            .is_some_and(|canonical| resolved.starts_with(canonical))
+            .then_some(resolved)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Some(lexical)),
         Err(error) => Err(super::detection_error(&lexical, error)),
     }
@@ -380,6 +392,7 @@ mod tests {
     /// A sandbox for the fixture workspace, carrying a Nix project's contribution as a supervisor
     /// detects it. The mount root is a sibling directory, so its deny never covers the fixture's
     /// host home.
+    #[cfg(target_os = "macos")]
     fn nix_sandbox(fixture: &Fixture) -> crate::sandbox::SandboxConfig {
         fixture.files(&["flake.nix"]);
         let contribution = DETECTOR
@@ -393,7 +406,7 @@ mod tests {
             shed_links: Vec::new(),
             exec_temp_dir: fixture.root.join(".cowshed-tmp"),
             store_root: fixture.root.join("store"),
-            port_block: crate::metadata::PortBlock::new(40_960, 16).unwrap(),
+            port_block: Some(crate::metadata::PortBlock::new(40_960, 16).unwrap()),
             retained_port_blocks: Vec::new(),
             cpu_pool_directory: None,
             mode: crate::sandbox::RunSandboxMode::ReadWrite,
@@ -414,7 +427,9 @@ mod tests {
 
     /// Nix stats its configuration files before reading them, optional ones included, so a Nix
     /// project reads `/etc/nix` (both spellings: Seatbelt matches the resolved `/private/etc`)
-    /// and traverses `/etc` without reading the rest of it or writing anything there.
+    /// and traverses `/etc` without reading the rest of it or writing anything there. Read off
+    /// the Seatbelt program's own text, which only macOS renders.
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_nix_project_reads_its_config_tree_and_nothing_else_in_etc() {
         let fixture = Fixture::new();

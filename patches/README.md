@@ -1,10 +1,10 @@
 # Patches
 
 Patches this repository applies to its dependencies. `bun install` applies the root `package.json`'s
-`patchedDependencies`, including `nx@24.0.3.patch`. The root `overrides.nx` pins the registry version `24.0.3`;
+`patchedDependencies`, including `nx@24.0.6.patch`. The root `overrides.nx` pins the registry version `24.0.6`;
 `bun.lock` is written by Bun and records that version, registry integrity and patch path. The root `overrides["@nx/js"]`
-likewise pins `24.0.3`, the version its patch applies to: `@nx/js` 24.0.3 still imports `nx` without declaring it
-([nrwl/nx#34087](https://github.com/nrwl/nx/issues/34087)), and `@nx%2Fjs@24.0.3.patch` declares the peer.
+likewise pins `24.0.6`, the version its patch applies to: `@nx/js` 24.0.6 still imports `nx` without declaring it
+([nrwl/nx#34087](https://github.com/nrwl/nx/issues/34087)), and `@nx%2Fjs@24.0.6.patch` declares the peer.
 
 ## Flechette factory declarations
 
@@ -28,19 +28,6 @@ choice.
 Flechette 2.7 builds Date64 metadata from numeric millisecond inputs. The Compact fixture seeds only that schema with a
 number; its physical payload remains `BigInt64Array`, with the same i64 round-trip assertions.
 
-## scriptc's installed toolchain
-
-`scriptc@0.4.4.patch` records the toolchain sidecar's payload paths from the platform package's canonical absolute
-source directory, not relative to the checkout's installed compiler. Bun's isolated packages live in its shared
-link-target cache (`specs/cowshed/03_caches.md`, "The discriminator"); a warm checkout at another depth must still reach
-that same payload. Bare linker commands stay on PATH, and the upstream installer's copy and executable-mode
-normalization stay unchanged. No consumer overrides the compiler or rewrites its sidecar.
-
-The installer regression in `tooling/direnv/scriptc-install.test.ts` exercises the actual pinned relocator through a
-symlinked cache and two checkout depths. The native targets described in `packages/nx-plugin/README.md` exercise the
-installed compiler. Sidecars remain installed dependencies, never committed source or Nx outputs. Retire this patch when
-the upstream installer publishes depth-independent payload paths.
-
 ## typia output scriptc compiles
 
 scriptc compiles a package's ttsc-emitted JavaScript to a native executable (`scriptc-<arch>-<family>`,
@@ -61,10 +48,10 @@ Retire each when typia or scriptc removes its cause; bump both with typia.
 
 ## Activating a patch change
 
-Prepare Nx changes with `bun patch nx@24.0.3`, then use the registry-index regeneration flow:
+Prepare Nx changes with `bun patch nx@24.0.6`, then use the registry-index regeneration flow:
 
 ```sh
-bun patch nx@24.0.3
+bun patch nx@24.0.6
 python3 tooling/nx_patch.py --check
 # Edit the Bun-prepared node_modules/nx package only after the no-op check passes.
 python3 tooling/nx_patch.py
@@ -97,7 +84,7 @@ installed-product regression runs `node --check` on every patched JavaScript fil
 inactivity policy.
 
 The nx-plugin managed files distribute the same Nx patch to consumers. The root monorepo policy maintains
-`overrides.nx = "24.0.3"` and `patchedDependencies["nx@24.0.3"] = "patches/nx@24.0.3.patch"`. Run `smoo monorepo update`
+`overrides.nx = "24.0.6"` and `patchedDependencies["nx@24.0.6"] = "patches/nx@24.0.6.patch"`. Run `smoo monorepo update`
 and ordinary `bun install` in a consumer to adopt it. Tests import the actual installed Nx package, so a source gate
 covers the currently maintained patch without publishing anything. Drop a carried hunk only when the installed upstream
 version contains its repair, retaining its regression test.
@@ -108,6 +95,12 @@ below. Point the `nx` and `@nx/*` pins and `overrides` at the new version and le
 hunks onto the prepared package, add the entry back naming `patches/nx@<version>.patch`, run
 `python3 tooling/nx_patch.py`, retire the prepared copy and `bun install` as above, and delete the previous version's
 patch and its managed copy. The no-op `--check` then reproduces the new patch byte-identically.
+
+The hunks carry as a three-way merge of the registry packages: commit the pristine old package, the old package with the
+current patch applied and the pristine new package in one scratch Git repository, cherry-pick the patch commit onto the
+new package, and resolve each conflict by its section below. A file the cherry-pick leaves equal to the new package's is
+a repair the new version ships; its section says so and its test stays. The resolved tree is the `--source` of
+`tooling/nx_patch.py`, and the installed `node_modules/nx` must then equal it file for file.
 
 ### Known Bun 1.4.2 deletion-patch bug
 
@@ -204,7 +197,10 @@ and a generator beside it. Neither task reads that command, and both rebuilt byt
 (`hashPlans`, `hashPlansUpfront` and `hashPlansFor`):
 
 - **The task's own project** hashes its root, tags, the task's own target's executor, outputs, options, configurations
-  and parallelism, and the named inputs its `inputs` reach.
+  and parallelism, and the named inputs its `inputs` reach. An `nx:run-script` target's options are hashed with the
+  package.json script it runs (`metadata.scriptContent`), as Nx 24.0.6's native node hashes them
+  ([nrwl/nx#37704](https://github.com/nrwl/nx/pull/37704)): a target whose inputs leave `package.json` out still re-keys
+  when its script changes.
 - **A project its `^` inputs reach** hashes its root, tags and the same named inputs, through which those inputs
   resolve.
 
@@ -231,10 +227,11 @@ A test that reads its own package's targets keys that `package.json` as a file.
 published methods. A sibling target's edit and a reached project's target keep the key. The task's own command,
 executor, outputs, configurations and parallelism, and its project's tags, each re-key it, as does a named input its
 inputs reach, directly or through another named input (a named input no input of the task reaches keeps it, in the
-project and in a reached project), and all three native calls key alike. Upstream:
-[nrwl/nx#37802](https://github.com/nrwl/nx/issues/37802) and [nrwl/nx#37803](https://github.com/nrwl/nx/pull/37803),
-which plans the task's own target into the instruction. Drop the hunk, and keep the test, once the installed Nx keys a
-task's own target only.
+project and in a reached project), and all three native calls key alike. An `nx:run-script` task re-keys when its own
+script body changes, with `package.json` outside its inputs; a sibling script's body and `metadata.scriptContent` on
+another executor keep the key. Upstream: [nrwl/nx#37802](https://github.com/nrwl/nx/issues/37802) and
+[nrwl/nx#37803](https://github.com/nrwl/nx/pull/37803), which plans the task's own target into the instruction. Drop the
+hunk, and keep the test, once the installed Nx keys a task's own target only.
 
 ## Cross-client task output ownership
 
@@ -276,9 +273,11 @@ waiter for a pool slot waits for exactly two events: a release hands it the rele
 and its slot is handed on to fork a successor. A helper leaves the pool on every way it can stop serving: its exit, a
 failed spawn, a failed send, or an error reply, after which the client kills it (its reply came after it unlocked what
 it held). A helper that dies holding a lease fails only that holder's release, with the exit named; a dead idle helper
-is never handed out. Without this, one failed acquire in a one-worker pool (`--parallel=1`) left a live, idle helper
-holding the only slot and every later acquire waiting forever, the client and its helper both idle with no lock wait. No
-deadline stands in for these events.
+is never handed out, even before its exit arrives: the next acquire retires an idle helper whose IPC channel already
+closed, so nothing is sent to it, while a send to an open channel that fails still fails its acquire, never resent.
+Without this, one failed acquire in a one-worker pool (`--parallel=1`) left a live, idle helper holding the only slot
+and every later acquire waiting forever, the client and its helper both idle with no lock wait. No deadline stands in
+for these events.
 
 A released lock does not imply a finished writer. A helper that dies holding a lease releases the kernel lock while the
 task may still be writing its outputs, so another client can take the target then; the task fails only at release time,
@@ -344,6 +343,60 @@ deadline and then answered with a real native artifact leaves the task's own ent
 given the cache directory overwrites it. Drop the hunk, and keep the test, once the pinned upstream version treats an
 unreachable cache as a miss ([nrwl/nx#36651](https://github.com/nrwl/nx/pull/36651) proposes it, unmerged).
 
+## A task's execution hands back its own artifacts
+
+A task's result is its exit code, terminal output and declared outputs. A tool's report about the run itself (a mutation
+report, say) has no custody of its own: a declared output is a file in the workspace that another clone, an earlier run
+or a restore can have written, and reading it back names no execution. Stock Nx has no channel from one execution to its
+result besides those.
+
+A target declares the artifacts its executions produce: `artifacts: ["<name>", ...]`, distinct names matching
+`^[A-Za-z][A-Za-z0-9_-]{0,63}$` (`TargetConfiguration.artifacts`, both JSON schemas). A declaration of anything else
+fails the task's run with its target named. Only an execution of a declaring target gets a fresh private directory
+(`mkdtemp`, mode 0700), named by `NX_TASK_ARTIFACTS_DIR` in that execution's spawn environment only: never an input,
+never in the hash, never shared, and any other execution's environment is unchanged. The orchestrator
+(`tasks-runner/task-artifacts.js`) makes each declared artifact's file in it itself (`O_CREAT | O_EXCL | O_NOFOLLOW`,
+mode 0600) and holds its descriptor; the execution writes into that file. After the execution each artifact is read back
+through the descriptor held since the file was made, never by a path: an entry or the directory swapped under its name,
+even swapped back, cannot turn the read to another file. An empty file is an artifact not produced; a file the execution
+removed or linked elsewhere is refused; all of them together are at most `MAX_ARTIFACT_BYTES` (64 MiB), refused by size
+before a byte is read. Everything not taken (an undeclared entry, a removed file, a file over the bound) is said in one
+warning naming the task and each reason; then the directory is removed. The artifacts ride the task's result to
+`postRunSteps` and `lifeCycle.endTasks` in a map with no prototype.
+
+`DbCache.put` writes a task's artifacts, when it has any, into the entry's `.nx-task-artifacts` sidecar with a manifest
+of sizes and SHA-256 digests, after the native put (which makes the entry's directory afresh, so no earlier sidecar
+survives) and before any remote store, so every transport that moves the entry moves them: the self-hosted HTTP cache
+archives the entry directory and a remote lookup moves its staged entry into place whole; the v1 adapter moves it under
+`outputs/`. The declaration is not part of the task hash (measured: adding `artifacts` keeps the hash), so an entry from
+before it carries the same hash. Only a declaring target's cache hit reads the sidecar (`cachedTaskArtifacts`, from the
+orchestrator's hit check): it bounds the manifest (64 KiB) and every artifact by its stated size before reading,
+verifies each digest and refuses a sidecar that is a link, and the hit stands only when the entry holds every declared
+artifact as its own property; otherwise the task runs. The manifest is written last, so a reader that races the put sees
+no sidecar or one without a manifest, a miss either way. A cached replay hands the entry's artifacts to `endTasks`.
+Restore copies declared outputs only, so the sidecar never reaches the workspace. A target that declares none hits,
+misses, stores and restores as before, without one sidecar call.
+
+Executions of one target in one clone are already serialized by the output lease ("Cross-client task output ownership"),
+held across the execution and its cache write, with the key looked up again under the lease.
+`@smoothbricks/nx-plugin:bounded-exec`'s `mutationReport` is the producer. It strips `NX_TASK_ARTIFACTS_DIR` from its
+command's environment, makes the run's capture directory and holds it open from that moment, and tells the command only
+its path. Once the run's processes are retired its capture reader (`capture-reader.ts`, on the executor's Bun) inherits
+that descriptor and reads the tool's fixed leaf beneath it with openat(2) (`open-beneath.ts`, `bun:ffi`; Node has none):
+each directory `O_DIRECTORY | O_NOFOLLOW` relative to the one before, the leaf `O_NOFOLLOW | O_NONBLOCK`, a regular file
+with one link refused by size before a byte is read. The tool is a closed selector (`stryker`, `cargo-mutants`) and its
+leaf fixed (`capture.ts`); the reader takes no path. Its bytes go into the `mutationReport` file Nx made, and a target
+that does not declare it is refused.
+
+`packages/nx-plugin/src/nx-task-artifacts.test.ts` guards the declaration, collection through held descriptors
+(undeclared entries, a replaced file, a directory swapped under its name holding a forged artifact, the aggregate
+bound), the sidecar (tampered bytes, malformed and oversized manifests, a linked sidecar, inherited names) and real Nx
+runs: a declaring target's artifact enters its cache entry and a self-hosted remote cache carries it to a clone with no
+local cache, a forged or missing artifact executes again, and a target that declares none sees no directory and gets no
+sidecar. `src/executors/bounded-exec/mutation-report.test.ts` guards the capture read: a capture swapped under its name
+holding a forged report is not read, and a linked leaf or directory, a FIFO and an oversized report are refused. Keep
+the hunk while Nx has no task-result channel of its own.
+
 ## A shed stores what is worth its bytes
 
 Stock Nx (23.2.1 through 24.0.3) has no policy on what its self-hosted client stores: after every executed task its
@@ -377,6 +430,19 @@ file package, its consumer and a distinct actual workspace. It requires the exte
 the workspace stays out of the external-node set. Normal nx-plugin test shards enroll the control. Regenerate and
 activate the carried patch through the owning flow above; do not repair graph coverage by weakening a scope check or
 deleting a runtime input.
+
+## Bun patch bytes in external package keys
+
+Bun's text lockfile records a patch path under the exact installed `package@version`, not its bytes. The live Bun node
+projection combines the selected patch bytes with the existing node integrity, including the unversioned and install
+aliases of that version. A path-only rename with identical bytes keeps the key. An unreadable selected patch refuses the
+graph, naming its path and package. Registrations for an uninstalled version read no file.
+
+The parser and default plugin's lock-text caches retain only lockfile facts. Live graph construction projects patch
+bytes on both cache hits and misses; historical lockfile parsing never reads the current checkout's patch files. The
+graph topology is unchanged. `builtOutputPackages` still replaces the hashes of packages keyed by their actual outputs.
+The nx-plugin regression `src/bun-patch-keys.test.ts` measures Nx's task and external-node keys in a live workspace on
+both publication routes. Drop the hunk when upstream keys the live patch bytes equivalently.
 
 ## Dependency-graph resolution cache identity
 
@@ -467,36 +533,60 @@ decides what is published: npm-packlist, resolved from that checkout, reads `fil
 `npm pack` does, so a test the package keeps beside its sources but does not publish never restarts a consumer's daemon.
 A package whose manifest does not parse, or whose checkout installs no npm-packlist, is judged whole, and the daemon log
 says so once. A request resolves each plugin's link, stats the files already known at the link's current target and
-re-hashes only one whose stat moved; a moved link, and at most once per safety interval anyway, starts the full census
-in the background, which finds a file added beside them and restarts the daemon when a file changed. Only changed bytes
-restart the daemon (`LINKED_PLUGIN_CHANGED`), so a rebuild that rewrites identical files, or a link moved to a copy with
-the same bytes, keeps it. A plugin package installed inside the workspace changes only with its lockfile and is not
-watched this way. A local plugin — one whose entry resolves to source inside the checkout, outside `node_modules` —
-reloads its worker instead of the daemon:
+re-hashes only one whose stat moved. It also stats the census tree: every directory of the package (`node_modules` and
+the version-control directories npm-packlist leaves out by default, `.git`, `.svn`, `.hg` and `CVS`, left out), each
+`package.json`, `.npmignore` and `.gitignore` in them, and the checkout's own directory. A file added, removed or
+renamed moves the entries of its directory, so an unmoved tree is an unchanged published set. A path the daemon cannot
+read is recorded by its error, so it moves only when it turns readable or its error changes. A moved link or a moved
+tree entry starts the full census in the background, which finds a file added beside the known ones and restarts the
+daemon when a file changed; nothing else starts it, so its cost follows the package's directory changes (a rebuild that
+creates or removes files, once per request that sees them), not a clock. Only a census that completes adopts its tree
+and link; one that fails is taken again once a safety interval has passed. Taken on the safety interval instead, it
+walked an unchanged package every 5 s for each kept daemon's life: a consumer's kept daemon spent 31.6% of its CPU in
+that walk (1,468 `scandir` and 6,136 `lstat` calls in 45 s). The daemon log names each census and its reason. Only
+changed bytes restart the daemon (`LINKED_PLUGIN_CHANGED`), so a rebuild that rewrites identical files, or a link moved
+to a copy with the same bytes, keeps it. A plugin package installed inside the workspace changes only with its lockfile
+and is not watched this way. A local plugin is one whose entry resolves to source inside the checkout, outside
+`node_modules`. A module loaded into a process cannot be evicted: purging `require.cache` does not unload an ESM module,
+so a local plugin would keep serving the code it first loaded after its source changed. Where it loads decides what a
+change to it replaces:
 
-A local plugin is always loaded in a plugin worker, even under `NX_ISOLATE_PLUGINS=false`, because a module loaded into
-the daemon's own process cannot be evicted: purging `require.cache` does not unload an ESM module, so an in-process
-local plugin would keep serving the code it first loaded after its source changed. Installed plugins keep whatever the
-isolation setting already gives them. For a local plugin there is no in-process fallback: a worker that cannot start or
-be reached fails the load with the existing worker-startup error, because an in-process copy could never be evicted and
-would silently break the reload this section promises. An installed plugin keeps its existing fallback. Before it loads
-the plugin, the worker registers a Node load hook and records every file under the checkout the loader actually loads
-for it — the entry and its transitive static, lazy and computed dynamic imports, CJS and ESM alike, `node_modules`
-excluded — with a digest of each source as loaded. That record is the plugin's closure: no static import walk re-derives
-it, and nothing hashes the repository. When a closure is first registered, the daemon compares each digest against the
-file's current bytes once, so a file changed between the worker loading it and the registration is already stale instead
-of being served until its next change. From then on, every watcher batch reaches the decision already content-filtered,
-the native workspace context having dropped same-byte rewrites when it hashed the batch. The changed paths are
-intersected with each local plugin's closure — a pure decision, which changed paths reload which plugin — and only a
-plugin whose closure they touch has its worker retired and reloaded and the cached plugin set's identity generation
-advanced, so the recompute that batch already schedules builds the graph from the new code. On Nx 24 the retired worker
-leaves Nx's isolated-plugin cache, so that recompute's load starts a new worker for that plugin alone and reuses every
-other plugin's. A closure member under an ignored path never reaches that filtered batch, so an observed member like it
-is judged on the raw watcher stream (the context's watch events) instead: the event's file is compared with the digest
-recorded when the worker loaded it, the same bytes keep the worker, and changed bytes retire it and invalidate the
-graph. Only ignored closure members are judged this way, each against its own recorded digest; no other file is hashed
-for it. The daemon itself is not restarted and keeps its process; every other plugin keeps the worker and state it had.
-Bun has no module customization hooks, so a daemon whose CLI runs under Bun spawns these workers with the `node` on PATH
+- **A Node daemon with isolation off (`NX_ISOLATE_PLUGINS=false`) holds every local plugin in its own process**, as it
+  holds the installed ones, and starts no worker (`holdLocalPlugin`). The daemon registers the Node load hook once and
+  keeps one closure for all of them: every file under the checkout the loader loads, `node_modules` excluded, with a
+  digest of each source as loaded. A watcher batch that touches the closure, or a raw event for an ignored member whose
+  bytes differ from its digest, restarts the daemon (`LOCAL_PLUGIN_CHANGED`) as a lockfile change does: a client waiting
+  on it reconnects to the successor and resends, and a kept daemon stops for its keeper to start the next. A local
+  plugin whose load failed may have left a module behind, so the next source change of any file restarts that daemon
+  too. Each resident worker is a process and its heap for the daemon's whole life, once per checkout and per shed, and a
+  plugin source changes rarely. `nx-daemon-validity.test.ts` starts such a daemon over a CJS and an ESM local plugin,
+  requires that it has no child process, and requires a successor serving the new code after a tracked and after an
+  ignored helper changes.
+- **Every other process loads a local plugin in a plugin worker**, whatever the isolation setting: a daemon with
+  isolation on, a daemon whose CLI runs under Bun (Bun has no module customization hooks, so nothing there can observe
+  what a plugin loaded), and a client with no daemon, which cannot answer a change by restarting. There a local plugin
+  reloads its worker instead of the daemon, as the rest of this section describes.
+
+Installed plugins keep whatever the isolation setting already gives them. For a local plugin in a worker there is no
+in-process fallback: a worker that cannot start or be reached fails the load with the existing worker-startup error,
+because an in-process copy could never be evicted and would silently break the reload this section promises. An
+installed plugin keeps its existing fallback. Before it loads the plugin, the worker registers a Node load hook and
+records every file under the checkout the loader actually loads for it — the entry and its transitive static, lazy and
+computed dynamic imports, CJS and ESM alike, `node_modules` excluded — with a digest of each source as loaded. That
+record is the plugin's closure: no static import walk re-derives it, and nothing hashes the repository. When a closure
+is first registered, the daemon compares each digest against the file's current bytes once, so a file changed between
+the worker loading it and the registration is already stale instead of being served until its next change. From then on,
+every watcher batch reaches the decision already content-filtered, the native workspace context having dropped same-byte
+rewrites when it hashed the batch. The changed paths are intersected with each local plugin's closure — a pure decision,
+which changed paths reload which plugin — and only a plugin whose closure they touch has its worker retired and reloaded
+and the cached plugin set's identity generation advanced, so the recompute that batch already schedules builds the graph
+from the new code. On Nx 24 the retired worker leaves Nx's isolated-plugin cache, so that recompute's load starts a new
+worker for that plugin alone and reuses every other plugin's. A closure member under an ignored path never reaches that
+filtered batch, so an observed member like it is judged on the raw watcher stream (the context's watch events) instead:
+the event's file is compared with the digest recorded when the worker loaded it, the same bytes keep the worker, and
+changed bytes retire it and invalidate the graph. Only ignored closure members are judged this way, each against its own
+recorded digest; no other file is hashed for it. The daemon itself is not restarted and keeps its process; every other
+plugin keeps the worker and state it had. A daemon whose CLI runs under Bun spawns these workers with the `node` on PATH
 rather than its own executable. `nx-daemon-validity.test.ts` walks the reload end to end in one daemon: a CJS and an ESM
 local plugin whose helpers change, and a third local plugin that must not reload.
 
@@ -539,11 +629,19 @@ workspace context starts its watch before its scan itself. That watch reads the 
 content-filtered batches show no change for an ignore file rewritten before the scan read it, so `restart-checks.js`
 stamps the filesystem's clock before the watch starts, keeps the ignore files the scan read that had not changed since,
 and stops the daemon on a watch event for any other ignore file of the workspace or for one whose bytes moved; a
-same-bytes rewrite keeps it. This follows `specs/cowshed/04_sandbox.md`'s fixture ownership and one-state-per- checkout
-contract and `packages/nx-plugin/README.md`'s runtime-state exclusions and daemon policy. `nx-daemon-validity.test.ts`
-exercises the installed product's lockfiles, metadata, ownership and socket lifecycle; the existing claim, ignore-file
-and idle-policy regressions remain required. The opt-in `nx-daemon-idle-cpu.test.ts` measures an owned idle daemon using
-the kernel's cumulative CPU time, without a profiler or writes during the 30-second window. Run it through the host-only
+same-bytes rewrite keeps it. The bytes it keeps are hashed from each file itself, never taken from the scan: Nx reuses a
+files-archive hash on a whole-second mtime match alone (`files_hashing.rs` `selective_files_hash`), so an archive
+adopted with a build volume can prove an older file's hash. A change the context applies to an ignore file, from a
+watcher batch or an explicit `UPDATE_WORKSPACE_CONTEXT` (smoo-nx-exec's ensureBuilt reports files whose bytes differ
+from the daemon's table), is judged the same way: it keeps the daemon when the file and its directory entry are
+unchanged since the watch started, or its bytes are the ones the filter read, and the update then only corrects the
+table and is answered; any other ignore-file change stops the daemon as before. `nx-daemon-ignore-files.test.ts` holds
+such an adopted stale hash: the explicit update is answered by the same daemon, a same-bytes rewrite keeps it, and new
+bytes stop it. This follows `specs/cowshed/04_sandbox.md`'s fixture ownership and one-state-per- checkout contract and
+`packages/nx-plugin/README.md`'s runtime-state exclusions and daemon policy. `nx-daemon-validity.test.ts` exercises the
+installed product's lockfiles, metadata, ownership and socket lifecycle; the existing claim, ignore-file and idle-policy
+regressions remain required. The opt-in `nx-daemon-idle-cpu.test.ts` measures an owned idle daemon using the kernel's
+cumulative CPU time, without a profiler or writes during the 30-second window. Run it through the host-only
 process-census lane:
 
 ```sh
@@ -652,6 +750,27 @@ invocations in one process whose local plugin's pre hook publishes the run's id 
 hunk the second run replayed the first's cache entry (`local-cache-kept-existing`, saw `run-one`). Drop the hunk, and
 keep the test, once the Nx in use scopes the memo to a run.
 
+## A daemon runs a client's runtime inputs with its own scratch
+
+A client sends the daemon its own per-task environment (`perTaskEnvs`, `tasks-runner/task-env.js` and
+`daemon/client/client.js`), and the daemon hands it straight to the hasher (`daemon/server/handle-hash-tasks.js`,
+`handleHashTasks` and `handleHashTasksUpfront`). A `runtime:` input therefore runs inside the daemon's process and
+sandbox with the client's `TMPDIR`. Under cowshed, each exec host and the kept daemon have distinct scratch directories,
+each granted only to its own host's sandbox (`specs/cowshed/04_sandbox.md`): in a consumer's shed, a first run with no
+daemon passed and the second, hashed by the daemon, failed with `EPERM` when a runtime input called `mktemp` under
+`$TMPDIR`, so the wrapper emitted its `0xFF` sentinel and the client failed with
+`Could not hash <task>: invalid utf-8 sequence of 1 bytes from index 0`.
+
+Both `handleHashTasks` and `handleHashTasksUpfront` now pass each task a copy of its environment whose `TMPDIR` is the
+daemon's own `process.env.TMPDIR` (deleting `TMPDIR` when the daemon has none, so the command takes the platform default
+as the daemon itself does), leaving every other variable the client's. The in-process (no-daemon) path is unchanged:
+there the client runs the input in its own sandbox with its own `TMPDIR`. `packages/nx-plugin/src/runtime-input.test.ts`
+("a runtime input hashed by the Nx daemon") starts a real fixture daemon with a writable `TMPDIR`, then hashes a probe
+task whose `runtime:` input creates and removes a temporary file under `$TMPDIR` from a client whose `TMPDIR` does not
+exist; before the hunk the second run fails with
+`Could not hash probe:scratch: invalid utf-8 sequence of 1 bytes from index 0`, and with it the task runs. Drop the
+hunk, and keep the test, once Nx runs a client's runtime inputs with the daemon's temporary directory.
+
 ## Local plugin paths
 
 A plugin nx.json names by a relative path (`./tools/plugin.js`) is that file under the workspace root, and
@@ -681,6 +800,12 @@ some (`shouldCopyOutputsFromCacheBatch`), as the stamps already answer without a
 `packages/nx-plugin/src/nx-cache-linked-output.test.ts` removes such a link outside Nx and runs again, with and without
 a daemon, and then removes its directory too: each time the link comes back and the run says `[local cache]`.
 
+Nx 24.0.6 discards a remote cache result whose entry holds a link that leaves the declared output it sits in
+([nrwl/nx#37661](https://github.com/nrwl/nx/pull/37661)), and `applyRemoteCacheResults` (`tasks-runner/cache.js`) then
+answers a miss, before any restore step of this section runs. A linked output such as `.runtime/bun` is one, so a task
+that declares it runs again instead of restoring it from a remote cache; a local hit restores it as above. The carried
+hunks never restore what Nx refuses.
+
 ## A cache hit keeps the outputs a run left, without a daemon
 
 Stock Nx keeps a cache hit's on-disk outputs only when its daemon recorded them (`outputsHashesMatchBatch`); a client
@@ -703,21 +828,21 @@ Drop the hunk, and keep the test, once the Nx in use verifies on-disk outputs wi
 
 ## Bun's runtime modules are builtins in every runtime
 
-Nx tells a runtime module from a package with `node:module`'s `isBuiltin` (`isBuiltinModuleImport`,
-`plugins/js/project-graph/build-dependencies/target-project-locator.js`). Under Bun that is true for `bun` and `bun:*`;
-under Node, the runtime of an Nx daemon an editor's Nx language server starts, it is false. Such a daemon took every
-`bun:test` import of every test file for a package and resolved it from the importing directory through the external
-package lookup, TypeScript resolution and `require.resolve`: one large Bun workspace's daemon's graph recompute looked
-up `bun:test`, `bun:test.js`, `bun:test.json` and `bun:test.node` 3,738 times each and probed 41,382 missing
-`node_modules` directories in 11 s. The patched `isBuiltinModuleImport` also answers true for `bun` and `bun:*`, as it
-already did for `node:sqlite`. Measured under Node with the installed Nx, one `bun:test` import from a file in
-`packages/nx-plugin/src` took 10 file-system calls and 10 `require.resolve` attempts (90–218 ms) before and none (0.1
-ms) after.
+Nx tells a runtime module from a package with `isBuiltinModuleImport`
+(`plugins/js/project-graph/build-dependencies/target-project-locator.js`). Before Nx 24.0.6 it asked `node:module`'s
+`isBuiltin`, which under Bun is true for `bun` and `bun:*` and under Node, the runtime of an Nx daemon an editor's Nx
+language server starts, false. Such a daemon took every `bun:test` import of every test file for a package and resolved
+it from the importing directory through the external package lookup, TypeScript resolution and `require.resolve`: one
+large Bun workspace's daemon's graph recompute looked up `bun:test`, `bun:test.js`, `bun:test.json` and `bun:test.node`
+3,738 times each and probed 41,382 missing `node_modules` directories in 11 s. Measured under Node with Nx 24.0.3, one
+`bun:test` import from a file in `packages/nx-plugin/src` took 10 file-system calls and 10 `require.resolve` attempts
+(90–218 ms) before this repository's hunk and none (0.1 ms) after.
 
-`nx-bun-builtin-imports.test.ts` asks the installed Nx in Node: `bun` and `bun:*` are builtins, resolve to no project
-and take no package lookup, and `bunyan`, `bun-types`, `@types/bun` and `bun/x` stay packages. Upstream:
-[nrwl/nx#37809](https://github.com/nrwl/nx/issues/37809). Drop the hunk, and keep the test, once the Nx in use knows
-Bun's modules.
+Nx 24.0.6 ships the repair ([nrwl/nx#37810](https://github.com/nrwl/nx/pull/37810), fixing
+[nrwl/nx#37809](https://github.com/nrwl/nx/issues/37809)): its `isBuiltinModuleImport` answers true for `bun` and
+`bun:*` in every runtime, as the hunk did, so no hunk carries it. `nx-bun-builtin-imports.test.ts` still asks the
+installed Nx in Node: `bun` and `bun:*` are builtins, resolve to no project and take no package lookup, and `bunyan`,
+`bun-types`, `@types/bun` and `bun/x` stay packages.
 
 ## The longest chain starts first, past a full slot count
 
@@ -832,16 +957,31 @@ stay, one above the workspace must go while proved absent and stay once a lookup
 <a id="smoo!n/nx-run-endpoint-graph-identity"></a>A run's `preTasksExecution` publishes the endpoint of its tasks' mbx
 reservations in the environment every task inherits
 (`packages/nx-plugin/src/executors/bounded-exec/mbx-reservations.ts`): `MBX_RESERVATIONS_SOCKET`, a fresh socket
-directory per run, or `BOUNDED_EXEC_RESERVATIONS_UNSERVED` when the endpoint did not start. No plugin reads either.
-Stock Nx 24.0.3 counts both as project-graph identity, so the first request carrying a run's endpoint discarded the
-daemon's graph and built it again: 6.1 to 6.7 s of every dev boot of a consumer ("Graph recompute necessary due to env
-variable refresh. Changed keys: MBX_RESERVATIONS_SOCKET"). `normalizeDaemonEnvironmentForGraph` leaves both out beside
-the package-manager scaffolding above. The daemon and its plugin workers still receive them, and `hashDaemonClientEnv`,
-which keys a plugin's cache, follows the identity.
+directory per run, or `BOUNDED_EXEC_RESERVATIONS_UNSERVED` when the endpoint did not start. Beside it, cowshed jobs and
+task processes vary per-invocation runtime variables that no graph plugin reads:
+
+- **Per-job variables:** `MAKEFLAGS`, `CARGO_MAKEFLAGS`, `COWSHED_INSTALL_OBSERVED`, `MBX_SCHEDULER_JOB_STARTED_MS`,
+  `MBX_SCHEDULER_JOB_ID`, `COWSHED_MBX_SCHEDULER_PRIORITY` and `MBX_SCHEDULER_PRIORITY`.
+- **Per-task variables:** `RUST_TEST_THREADS`, `NEXTEST_TEST_THREADS`, `MBX_SCHED_DISABLE`, `MBX_SCHED_DIR`,
+  `MBX_RESERVE_CPUS`, `NX_INVOCATION_ANCESTOR_PIDS`, `LERNA_PACKAGE_NAME`, `NX_WORKSPACE_ROOT` (Nx resolves its
+  workspace root from `NX_WORKSPACE_ROOT_PATH`, never `NX_WORKSPACE_ROOT`) and `DEVENV_TASK_FILE`.
+- **The `bounded-exec` task-time namespace:** every `BOUNDED_EXEC_*` key (including
+  `BOUNDED_EXEC_RESERVATIONS_UNSERVED`), whose contract is strictly task-time — a graph-time read of a `BOUNDED_EXEC_`
+  key would be a defect.
+
+Stock Nx 24.0.3 counts all of them as project-graph identity, so every request carrying a run's endpoint or a fresh
+cowshed job's environment discarded the daemon's graph and built it again: 6.1 to 6.7 s on a consumer's dev boot ("Graph
+recompute necessary due to env variable refresh. Changed keys: MBX_RESERVATIONS_SOCKET"), and measured 2026-11-27 in a
+fresh consumer shed, about 3 s of plugin work and 25–82k file lookups on every command.
+`normalizeDaemonEnvironmentForGraph` (`graphIdentity`) leaves `RUN_NON_GRAPH_ENV` and `RUN_NON_GRAPH_ENV_PREFIXES` out
+beside the package-manager scaffolding above. The daemon and its plugin workers still receive the full runtime
+environment, and `hashDaemonClientEnv`, which keys a plugin's cache, follows the identity.
 
 `packages/nx-plugin/src/nx-run-env-identity.test.ts` requires the installed normalization to give the same identity with
-and without either variable, whatever the socket's path, the daemon's env to still carry the socket, and any other
-variable a client sets to stay identity.
+and without each excluded variable (and `BOUNDED_EXEC_*`), the daemon's env to still carry per-job and run-endpoint
+variables, control variables a client or plugin reads to stay identity, and a real fixture daemon to keep its cached
+graph across per-job changes (`MBX_SCHEDULER_JOB_ID`, `CARGO_MAKEFLAGS`) while recomputing when a variable read by a
+fixture plugin changes.
 
 ## Sync generators run when a client asks
 
@@ -952,6 +1092,24 @@ re-includes `keep.txt` under its parent repository's `*.txt`: a fresh walk index
 target whose input it is once it changes. Drop the probe hunk only when the installed upstream watch reports a stopped
 stream, retaining the regression.
 
+## Isolated graph workers read their host's file index
+
+The graph and its isolated workers read the same checkout index. The worker's host is fixed at launch, not inferred from
+the worker's environment or from which daemon happens to be running when the worker first reads files. A kept daemon's
+watcher changes its in-memory index without rewriting the files archive for each event. Its worker's full file-data
+request uses the daemon's existing nested request for that index, even when the worker would not itself choose a daemon.
+A failed request fails the graph; it cannot return an older archive. The nested request settles no independent watcher
+probe.
+
+When the CLI constructs a graph itself, it hands its workers the generation of the archive it already published for that
+graph. A kept CLI worker reuses its loaded archive while the native file generation is unchanged and loads the next one
+only when a hook reads it; a missing publication is an error. Neither worker walks the checkout to update an ordinary
+stale snapshot, and no task's declared inputs change. The pinned native reader's existing exceptional handling of
+corrupt archives and files-lock errors is unchanged.
+
+The installed-product regression in `packages/nx-plugin/src/nx-daemon-validity.test.ts` adds and removes a tracked Cargo
+member in one daemon or CLI lifecycle, verifies worker reuse and ignore rules, and checks the actual task keys.
+
 ## Can the daemon hunks be dropped?
 
 No. Whether stock Nx could start the daemon itself, with cowshed only stopping the recorded pid at release, is answered
@@ -965,7 +1123,7 @@ lines (`P:727`, `P:766`). A job whose daemon stops would then fail its command, 
 
 Every changed line (+3,133 −676, in 79 files) is counted once, under the purpose that decides whether it can go; a hunk
 that mixes purposes is split by function. `P:n` is line n of `patches/nx@23.2.1.patch` as last changed by `446e01de66`
-(`git show 446e01de66:patches/nx@23.2.1.patch`); the counts are that patch's. `patches/nx@24.0.3.patch` carries the same
+(`git show 446e01de66:patches/nx@23.2.1.patch`); the counts are that patch's. `patches/nx@24.0.6.patch` carries the same
 purposes on Nx 24's modules (the stopped-watcher probe in `daemon/server/file-watching/watch-probe.js`, the validity
 checks merged into Nx 24's own `restart-checks.js`), without the hunks Nx 24 carries itself.
 
@@ -1091,23 +1249,24 @@ log line and no editor run. Stock Nx logs the check and runs all four probes.
 
 ## A command's output is read to its end
 
-Without a terminal, stock Nx 24.0.3 runs an `nx:run-commands` command as a child process and takes its result in the
+Without a terminal, stock Nx 24.0.3 ran an `nx:run-commands` command as a child process and took its result in the
 child's `'exit'` handler, joining the output chunks read so far. Node and Bun can emit `'exit'` before they have read
-the command's last stdout and stderr chunks, so those chunks are missing from the task's terminal output, its cache
+the command's last stdout and stderr chunks, so those chunks were missing from the task's terminal output, its cache
 entry and its output file. A test runner prints its summary last: a consumer workspace's gate read a passing shard as a
 run without a summary this way, under load.
 
-The run-commands hunks backport upstream nrwl/nx 5d440a5fe6 ("keep run-commands output written right before a command
-exits", #37762, fixing #37452): a command's result waits for its stdout and stderr to close, at most 1 second past its
-exit, since a process the command leaves behind can hold the pipes open (`whenStdioClosed` and `hasExited` in
-`utils/child-process.js`). The same commit drains the `nx:run-script` executor's output and a crashed batch worker's,
-stops a serial task killed while a command's output drains, stops parallel siblings at a failed command's exit, and
-keeps ready text from hiding a sibling's failure. Output a leftover process writes more than 1 second after the command
-exits is still not captured; nrwl/nx#36863 tracks that case.
+Nx 24.0.6 contains upstream nrwl/nx 5d440a5fe6 ("keep run-commands output written right before a command exits", #37762,
+fixing #37452), which this repository carried as hunks on 24.0.3: a command's result waits for its stdout and stderr to
+close, at most 1 second past its exit, since a process the command leaves behind can hold the pipes open
+(`whenStdioClosed` and `hasExited` in `utils/child-process.js`). The same commit drains the `nx:run-script` executor's
+output and a crashed batch worker's, stops a serial task killed while a command's output drains, stops parallel siblings
+at a failed command's exit, and keeps ready text from hiding a sibling's failure. The carried files equal 24.0.6's, so
+no hunk carries them. Output a leftover process writes more than 1 second after the command exits is still not captured;
+nrwl/nx#36863 tracks that case.
 
 `packages/nx-plugin/src/nx-run-commands-output-drain.test.ts` drives the installed `SeriallyRunningTasks` under Node and
 Bun with a command whose last line a leftover process writes only once the command's `'exit'` reached the listeners Nx
-registered first. Drop these hunks when the installed upstream version contains 5d440a5fe6, retaining the regression.
+registered first.
 
 ## Run information after a pre-start failure
 
@@ -1200,7 +1359,7 @@ ignore file existed. Drop this section once upstream reads only regular files.
 
 Status: drafted, not opened. Written against nrwl/nx `master` at `a37b5ca4c6630bb9ea5df9ac0546edc3a186bc2f`, whose
 `findCycles`, `filterDummyTasks` and `getNonDummyDeps` have the logic of Nx 23.2.1's. This repository carries the fix as
-the `task-graph-utils` hunk of `nx@24.0.3.patch` (Nx 24's edges are objects, read by `edgeId`);
+the `task-graph-utils` hunk of `nx@24.0.6.patch` (Nx 24's edges are objects, read by `edgeId`);
 `packages/nx-plugin/src/nx-task-graph-cycles.test.ts` guards it here. Drop that patch hunk once the installed Nx
 contains the fix, retaining the regression.
 
@@ -1269,7 +1428,7 @@ const project = (name: string, targets: Record<string, string[]>) => ({
   data: {
     root: name,
     targets: Object.fromEntries(
-      Object.entries(targets).map(([target, dependsOn]) => [target, { executor: 'nx:noop', dependsOn }])
+      Object.entries(targets).map(([target, dependsOn]) => [target, { executor: 'nx:noop', dependsOn }]),
     ),
   },
 });

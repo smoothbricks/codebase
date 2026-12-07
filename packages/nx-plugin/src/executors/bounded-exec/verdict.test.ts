@@ -4,7 +4,6 @@ import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import fc from 'fast-check';
-
 import { onProgressClock } from '../../__tests__/progress-clock.js';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../bounded-test-policy.js';
 import { measuredTimings } from '../../nextest-timings.js';
@@ -14,15 +13,16 @@ import {
   type ProcessTreeKiller,
   runBoundedExec,
 } from './executor.js';
+import { type ExitDiagnosticInput, formatExitDiagnostic } from './exit-diagnostic.js';
 import { readLastPeak } from './peak-charge.js';
 import type { BoundedExecBounds } from './schema.js';
 import {
   type BoundedExecVerdict,
   describeVerdict,
   failedTasksOfRun,
-  JUNIT_FILE,
   judgeOperationalFailure,
   judgeRun,
+  JUNIT_FILE,
   junitCaseTimes,
   junitFailures,
   readRecord,
@@ -149,6 +149,155 @@ describe('bounded-exec verdicts', () => {
     ).toEqual({ outcome: 'failed', exitCode: 1, tests: ['wrong'] });
   });
 
+  it.each([
+    [
+      'native fixture build failure before tests start',
+      {
+        exit: {
+          code: 101,
+          exitCode: 101,
+          exitSignal: null,
+          expired: false,
+          endedByMessage: null,
+          fixtureCommand: 'cargo --frozen nextest list -p alpha',
+          mainStarted: false,
+          command: 'cargo --frozen nextest run -E package(alpha)',
+        },
+        junitXml: null,
+      },
+      {
+        diagnostic: 'Fixture command exited with status 101: cargo --frozen nextest list -p alpha\n',
+        verdict: { outcome: 'failed', exitCode: 101, tests: [] },
+      },
+    ],
+    [
+      'native test failure after fixture succeeds',
+      {
+        exit: {
+          code: 100,
+          exitCode: 100,
+          exitSignal: null,
+          expired: false,
+          endedByMessage: null,
+          fixtureCommand: 'cargo --frozen nextest list -p alpha',
+          mainStarted: true,
+          command: 'cargo --frozen nextest run -E package(alpha)',
+        },
+        junitXml: `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="nextest-run" tests="1" failures="1">
+  <testsuite name="alpha" tests="1" failures="1">
+    <testcase name="alpha_case" classname="alpha" time="0.010">
+      <failure message="thread &apos;alpha_case&apos; panicked: native test failed" type="test failure with exit code 101">native test failed</failure>
+    </testcase>
+  </testsuite>
+</testsuites>`,
+      },
+      {
+        diagnostic: 'Command exited with status 100: cargo --frozen nextest run -E package(alpha)\n',
+        verdict: { outcome: 'failed', exitCode: 100, tests: ['alpha alpha_case'] },
+      },
+    ],
+    [
+      'passing native test run writes no exit diagnostic',
+      {
+        exit: {
+          code: 0,
+          exitCode: 0,
+          exitSignal: null,
+          expired: false,
+          endedByMessage: null,
+          fixtureCommand: 'cargo --frozen nextest list -p alpha',
+          mainStarted: true,
+          command: 'cargo --frozen nextest run -E package(alpha)',
+        },
+        junitXml:
+          '<testsuites name="nextest-run" tests="1" failures="0"><testsuite name="alpha" tests="1" failures="0"><testcase name="alpha_case" classname="alpha" time="0.010"/></testsuite></testsuites>',
+      },
+      {
+        diagnostic: null,
+        verdict: { outcome: 'passed' },
+      },
+    ],
+    [
+      'external signal on fixture names the fixture and signal',
+      {
+        exit: {
+          code: 137,
+          exitCode: null,
+          exitSignal: 'SIGKILL',
+          expired: false,
+          endedByMessage: null,
+          fixtureCommand: 'cargo --frozen nextest list -p alpha',
+          mainStarted: false,
+          command: 'cargo --frozen nextest run -E package(alpha)',
+        },
+        junitXml: null,
+      },
+      {
+        diagnostic: 'Fixture command was killed by SIGKILL (status 137): cargo --frozen nextest list -p alpha\n',
+        verdict: { outcome: 'failed', exitCode: 137, tests: [] },
+      },
+    ],
+    [
+      'executor-ended run names the operational cause without blaming the fixture once main started',
+      {
+        exit: {
+          code: 143,
+          exitCode: null,
+          exitSignal: 'SIGTERM',
+          expired: false,
+          endedByMessage: 'runner lifecycle failed: channel closed',
+          fixtureCommand: 'cargo --frozen nextest list -p alpha',
+          mainStarted: true,
+          command: 'cargo --frozen nextest run -E package(alpha)',
+        },
+        junitXml: null,
+      },
+      {
+        diagnostic:
+          'Command was ended by bounded-exec because runner lifecycle failed: channel closed (SIGTERM, status 143): cargo --frozen nextest run -E package(alpha)\n',
+        verdict: { outcome: 'failed', exitCode: 143, tests: [] },
+      },
+    ],
+    [
+      'bound-expired run writes no non-zero exit diagnostic line',
+      {
+        exit: {
+          code: 143,
+          exitCode: null,
+          exitSignal: 'SIGTERM',
+          expired: true,
+          endedByMessage: null,
+          fixtureCommand: 'cargo --frozen nextest list -p alpha',
+          mainStarted: false,
+          command: 'cargo --frozen nextest run -E package(alpha)',
+        },
+        junitXml: null,
+      },
+      {
+        diagnostic: null,
+        verdict: { outcome: 'bound', bound: 'fixture', limitMs: 600_000, elapsedMs: 600_100 },
+      },
+    ],
+  ] as readonly (readonly [
+    name: string,
+    input: { readonly exit: ExitDiagnosticInput; readonly junitXml: string | null },
+    expected: { readonly diagnostic: string | null; readonly verdict: BoundedExecVerdict },
+  ])[])('classifies %s by phase, exit line and JUnit report', (_name, { exit, junitXml }, expected) => {
+    expect(formatExitDiagnostic(exit)).toBe(expected.diagnostic);
+    expect(
+      judgeRun({
+        exitCode: exit.code,
+        elapsedMs: 600_100,
+        expiry: exit.expired ? { kind: 'fixture', limitMs: 600_000 } : null,
+        report: junitXml === null ? null : junitFailures(junitXml),
+        noSpace: null,
+        lockWaits: [],
+        cpuRising: [],
+      }),
+    ).toEqual(expected.verdict);
+  });
+
   it('records the total bound as a bound and the progress bound as a wedge', async () => {
     // Each command holds on its stdin, which bounded-exec keeps open and never writes: it never exits, so only the
     // bound under test can end it.
@@ -270,7 +419,7 @@ describe('bounded-exec verdicts', () => {
   });
   it('copies the lock waits the snapshot named into the wedged verdict', () => {
     const cache = '/Users/dev/.cargo/.package-cache';
-    const lockWaits = [{ path: cache, waiters: [94769], holders: [{ pid: 51234, command: 'cargo' }] }];
+    const lockWaits = [{ path: cache, inTree: [94769], waiting: [94769], holders: [51234] }];
     expect(
       judgeRun({
         exitCode: 143,
@@ -284,15 +433,15 @@ describe('bounded-exec verdicts', () => {
     ).toEqual({ outcome: 'wedged', idleMs: 180_000, elapsedMs: 180_900, tests: [], lockWaits, cpuRising: [] });
   });
 
-  it('names the process outside the run that holds the file a wedged run waits on', () => {
+  it("names the holder the kernel's lock record names for the file a wedged run waits on", () => {
     const lockWaits = [
-      { path: '/Users/dev/.cargo/.package-cache', waiters: [94769], holders: [{ pid: 51234, command: 'cargo' }] },
+      { path: '/Users/dev/.cargo/.package-cache', inTree: [94769], waiting: [94769], holders: [51234] },
     ];
     expect(
       describeVerdict({ outcome: 'wedged', idleMs: 180_000, elapsedMs: 200_000, tests: [], lockWaits, cpuRising: [] }),
     ).toBe(
       'wedged: no test finished or reported progress for 180000ms after 200000ms; the runner named no test still running; ' +
-        'waiting on a lock: /Users/dev/.cargo/.package-cache held open by pid 51234 (cargo)',
+        'waiting on a lock: /Users/dev/.cargo/.package-cache, open in the run by pid 94769, which waits for it; held by pid 51234',
     );
   });
 
@@ -331,9 +480,26 @@ describe('bounded-exec verdicts', () => {
       writeFile(join(directory, VERDICT_FILE), JSON.stringify({ task: 'app:test', hash: '42', verdict: value }));
     await write(verdict);
     expect((await readRecord(directory))?.verdict).toEqual({ ...verdict, lockWaits: [], cpuRising: [] });
-    const named = [{ path: '/fixture/cache', waiters: [7], holders: [{ pid: 9, command: 'cargo' }] }];
+    const named = [{ path: '/fixture/cache', inTree: [7], waiting: [], holders: [9, null] }];
     await write({ ...verdict, lockWaits: named });
     expect((await readRecord(directory))?.verdict).toEqual({ ...verdict, lockWaits: named, cpuRising: [] });
+    // Records earlier builds wrote still read, so the task is not refused: one naming the outside holders an
+    // open-file census found, and one naming only the tree's processes holding the file.
+    await write({
+      ...verdict,
+      lockWaits: [
+        { path: '/fixture/cache', waiters: [7], holders: [{ pid: 9, command: 'cargo' }] },
+        { path: '/fixture/other', holders: [7, 8] },
+      ],
+    });
+    expect((await readRecord(directory))?.verdict).toEqual({
+      ...verdict,
+      lockWaits: [
+        { path: '/fixture/cache', inTree: [7], waiting: [], holders: [9] },
+        { path: '/fixture/other', inTree: [7, 8], waiting: [], holders: [] },
+      ],
+      cpuRising: [],
+    });
     const rising = [{ pid: 4242, command: 'rustc', gainedMs: 7_000 }];
     await write({ ...verdict, cpuRising: rising });
     expect((await readRecord(directory))?.verdict).toEqual({ ...verdict, lockWaits: [], cpuRising: rising });
@@ -395,8 +561,9 @@ describe('bounded-exec verdicts', () => {
     const verdict = { outcome: 'no-space', exitCode: 1, tests: [], line, volume: lost } as const;
     expect(describeVerdict(verdict)).toBe(
       `ENOSPC (no space left on device): the command printed "${line}"; its TMPDIR ${lost.lease} was no longer on ` +
-        `the RAM temp volume at ${lost.mountpoint} when that line arrived, so no free space of that volume was read: ` +
-        lost.detail,
+        `the RAM temp volume at ${lost.mountpoint} when that line arrived, so no free space of that volume was read: ${
+          lost.detail
+        }`,
     );
 
     const { root } = await workspace();

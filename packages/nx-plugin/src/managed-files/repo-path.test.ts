@@ -1,3 +1,4 @@
+/* eslint-disable no-template-curly-in-string -- Test fixtures assert literal shell or template expressions. */
 import { describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';

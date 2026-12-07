@@ -3,9 +3,9 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { logger } from 'nx/src/devkit-exports.js';
 import type { PostTasksExecutionContext, PreTasksExecutionContext } from 'nx/src/project-graph/plugins/public-api.js';
-import type { CloseOutcome, CpuPool } from './cpu-pool.js';
 import type { CpuPoolThreadData, CpuPoolThreadReport } from './cpu-pool-thread.js';
-import { type RunMemory, type RunMemoryReading, RunMemoryUnreadable, readRunMemory } from './host-memory.js';
+import type { CloseOutcome, CpuPool } from './cpu-pool.js';
+import { readRunMemory, type RunMemory, type RunMemoryReading, RunMemoryUnreadable } from './host-memory.js';
 import { mbxPool } from './mbx-pool.js';
 import { readInheritedCpuPool } from './pool-environment.js';
 import { CPU_TOKENS_ENV, parseInheritedTokens } from './runner-sizing.js';
@@ -160,6 +160,8 @@ function servePoolThread(tokens: number, memory: RunMemory): Promise<ServedPool>
         finish({ ok: false, error: report.error });
         now.served({ ok: false, error: report.error });
       } else if (now.kind === 'closing' && report.kind === 'closed') {
+        // What the run's pool left idle beside starved holds, said with the run's end.
+        if (report.idle !== null) process.stderr.write(report.idle);
         finish(report.outcome);
         now.closed(report.outcome);
       } else {

@@ -248,6 +248,8 @@ static GATEWAY_STATUS: Reader = Reader::Record(&[
     ("scheduling", &HOST_SCHEDULING),
     ("pendingInstall", &LEAF),
     ("landTurns", &SEQ__LAND_TURN_QUEUE),
+    ("waitingInstalls", &SEQ__WAITING_INSTALL),
+    ("parkedAsks", &SEQ__PARKED_LAND_TURN),
     ("landTurnsError", &LEAF),
 ]);
 static GC_CANDIDATE: Reader = Reader::Record(&[
@@ -649,6 +651,7 @@ static LOCK_OPERATION: Reader = Reader::External(&[
     ("land", &LEAF),
     ("move-onto-seed", &LEAF),
     ("clear-nx-state", &LEAF),
+    ("reseed", &LEAF),
     ("repair-ports", &LEAF),
     ("grant", &LEAF),
     ("mint-template", &LEAF),
@@ -707,6 +710,13 @@ static OUTPUT_STORAGE__REDIRECT: Reader =
 static OUTPUT_STORAGE__STREAMED: Reader = Reader::Record(&[]);
 static OUTPUT_SUMMARY: Reader =
     Reader::Record(&[("version", &LEAF), ("text", &LEAF), ("truncated", &LEAF)]);
+static PARKED_LAND_TURN: Reader = Reader::Record(&[
+    ("repo", &LEAF),
+    ("workspace", &LEAF),
+    ("pid", &LEAF),
+    ("askedUnixMs", &LEAF),
+    ("command", &LEAF),
+]);
 static PORT_BLOCK: Reader = Reader::Record(&[("base", &LEAF), ("size", &LEAF)]);
 static PRESERVED_REF: Reader =
     Reader::Record(&[("name", &LEAF), ("tip", &LEAF), ("reference", &LEAF)]);
@@ -804,6 +814,7 @@ static PROJECT_OPENED: Reader = Reader::Record(&[
     ("binding", &REPOSITORY_BINDING),
     ("gitRoot", &LEAF),
     ("storeRoot", &LEAF),
+    ("substrate", &STORE_SUBSTRATE),
 ]);
 static PROJECT_RETIREMENT_REPORT: Reader =
     Reader::Record(&[("repoId", &LEAF), ("archive", &LEAF), ("images", &LEAF)]);
@@ -856,6 +867,22 @@ static REPOSITORY_BINDING: Reader = Reader::Record(&[
     ("identities", &SEQ__BOUND_IDENTITY),
     ("formerIdentities", &LEAF),
 ]);
+static RESEED_RESULT: Reader = Reader::Record(&[
+    ("workspace", &LEAF),
+    ("target", &LEAF),
+    ("missingForkParent", &LEAF),
+    ("clonedFrom", &LEAF),
+    ("previousVolume", &LEAF),
+    ("previousBytes", &LEAF),
+    ("volume", &LEAF),
+    ("sourceMtimes", &RESEED_SOURCE_MTIMES),
+]);
+static RESEED_SOURCE_MTIMES: Reader = Reader::Record(&[
+    ("examined", &LEAF),
+    ("advanced", &LEAF),
+    ("compared", &LEAF),
+    ("republished", &LEAF),
+]);
 static RESIZE_RESULT: Reader = Reader::Record(&[
     ("workspace", &LEAF),
     ("volume", &RESIZE_VOLUME),
@@ -903,6 +930,7 @@ static SEQ__JOB_PROCESS_SAMPLE: Reader = Reader::Seq(&JOB_PROCESS_SAMPLE);
 static SEQ__LAND_TURN_QUEUE: Reader = Reader::Seq(&LAND_TURN_QUEUE);
 static SEQ__LOCK_DESCRIPTOR: Reader = Reader::Seq(&LOCK_DESCRIPTOR);
 static SEQ__OUTLIVED_PROCESS: Reader = Reader::Seq(&OUTLIVED_PROCESS);
+static SEQ__PARKED_LAND_TURN: Reader = Reader::Seq(&PARKED_LAND_TURN);
 static SEQ__PORT_BLOCK: Reader = Reader::Seq(&PORT_BLOCK);
 static SEQ__PRESERVED_REF: Reader = Reader::Seq(&PRESERVED_REF);
 static SEQ__PROCESS_COVERAGE_GAP: Reader = Reader::Seq(&PROCESS_COVERAGE_GAP);
@@ -916,6 +944,7 @@ static SEQ__UNANSWERED_SUPERVISOR: Reader = Reader::Seq(&UNANSWERED_SUPERVISOR);
 static SEQ__UNATTRIBUTED_CHECK: Reader = Reader::Seq(&UNATTRIBUTED_CHECK);
 static SEQ__UNLANDED_PATH: Reader = Reader::Seq(&UNLANDED_PATH);
 static SEQ__UNPROVEN_WORKSPACE: Reader = Reader::Seq(&UNPROVEN_WORKSPACE);
+static SEQ__WAITING_INSTALL: Reader = Reader::Seq(&WAITING_INSTALL);
 static SEQ__WORKSPACE_INFO: Reader = Reader::Seq(&WORKSPACE_INFO);
 static SEQ__WORKSPACE_VIEW: Reader = Reader::Seq(&WORKSPACE_VIEW);
 static SIM_VERB: Reader = Reader::External(&[("openurl", &LEAF), ("install", &LEAF)]);
@@ -947,6 +976,8 @@ static STDIN_KIND: Reader = Reader::External(&[
     ("workspaceFile", &LEAF),
 ]);
 static STORAGE_IO_TOTALS: Reader = Reader::Record(&[("readBytes", &LEAF), ("writeBytes", &LEAF)]);
+static STORE_SUBSTRATE: Reader =
+    Reader::External(&[("apfs", &LEAF), ("zfs", &LEAF), ("directory", &LEAF)]);
 static STREAM_INFO_REF: Reader = Reader::Record(&[
     ("storage", &OUTPUT_STORAGE),
     ("bytes", &LEAF),
@@ -974,6 +1005,7 @@ static TICKET: Reader = Reader::Record(&[
     ("askedUnixMs", &LEAF),
     ("command", &LEAF),
     ("bound", &LEAF),
+    ("fenced", &LEAF),
 ]);
 static TRACE_CONTEXT: Reader = Reader::Record(&[("traceId", &LEAF), ("spanId", &LEAF)]);
 static TREE_HOLDER: Reader = Reader::Record(&[
@@ -1076,6 +1108,7 @@ static VOLUME_USAGE: Reader = Reader::Internal {
 };
 static VOLUME_USAGE__READ: Reader = Reader::Record(&[("deltaBytes", &LEAF)]);
 static VOLUME_USAGE__UNAVAILABLE: Reader = Reader::Record(&[("reason", &VOLUME_UNAVAILABLE)]);
+static WAITING_INSTALL: Reader = Reader::Record(&[("pid", &LEAF), ("waitingUnixMs", &LEAF)]);
 static WORKSPACE_INFO: Reader = Reader::Record(&[
     ("repoId", &LEAF),
     ("workspace", &LEAF),
@@ -1253,6 +1286,10 @@ impl Projected for crate::api::dto::RemoveProjectReport {
 
 impl Projected for crate::api::dto::RemoveReport {
     const READER: &'static Reader = &REMOVE_REPORT;
+}
+
+impl Projected for crate::api::dto::ReseedResult {
+    const READER: &'static Reader = &RESEED_RESULT;
 }
 
 impl Projected for crate::api::dto::ResizeResult {

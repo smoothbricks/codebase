@@ -26,8 +26,8 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
-  type BuildInputRecord,
   buildInputProducer,
+  type BuildInputRecord,
   buildInputRecord,
   cargoBuildInputs,
   cargoLockInputs,

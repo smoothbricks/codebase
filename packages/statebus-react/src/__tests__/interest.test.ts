@@ -1,7 +1,7 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { type ByID, ManualStateBus } from '@smoothbricks/statebus-core';
 import { Window } from 'happy-dom';
-import { act, createElement, StrictMode, Suspense, startTransition } from 'react';
+import { act, createElement, startTransition, StrictMode, Suspense } from 'react';
 import type { Root } from 'react-dom/client';
 import { computedHook, eventPublisher, StatebusProvider, useBus, useSubstate } from '../react.js';
 

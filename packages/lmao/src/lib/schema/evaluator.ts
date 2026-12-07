@@ -189,8 +189,7 @@ type InferFlagContextType<Ctx extends OpContext, T> = T extends boolean
 export type InferFeatureFlagsWithContext<Ctx extends OpContext> = Ctx['flags'] extends FeatureFlagSchema
   ? {
       readonly [K in keyof Ctx['flags']]:
-        | InferFlagContextType<Ctx, import('@smoothbricks/arrow-builder').Output<Ctx['flags'][K]['schema']>>
-        | undefined;
+        InferFlagContextType<Ctx, import('@smoothbricks/arrow-builder').Output<Ctx['flags'][K]['schema']>> | undefined;
     }
   : Record<string, never>;
 
@@ -205,10 +204,7 @@ export type InferFeatureFlagsWithContext<Ctx extends OpContext> = Ctx['flags'] e
  */
 function getOrCreateEvaluatorClass<Ctx extends OpContext>(
   schema: Ctx['flags'],
-): new (
-  spanContext: SpanContextWithoutFf<Ctx>,
-  evaluator: FlagEvaluator<Ctx>,
-) => GeneratedEvaluatorInstance<Ctx> {
+): new (spanContext: SpanContextWithoutFf<Ctx>, evaluator: FlagEvaluator<Ctx>) => GeneratedEvaluatorInstance<Ctx> {
   return createEvaluatorClass(schema, validateFlagValue, ENTRY_TYPE_FF_ACCESS);
 }
 

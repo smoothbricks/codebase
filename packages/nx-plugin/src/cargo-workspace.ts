@@ -813,8 +813,7 @@ export const SERIAL_TEST_GROUP_PLATFORM = 'cfg(target_os="macos")';
  * packages when every clause of the filter is scoped to one, otherwise every member.
  */
 export type SerialTestGroupScope =
-  | { readonly kind: 'packages'; readonly packages: readonly string[] }
-  | { readonly kind: 'workspace' };
+  { readonly kind: 'packages'; readonly packages: readonly string[] } | { readonly kind: 'workspace' };
 
 /**
  * One nextest test group capped at a single thread, and the tests its overrides

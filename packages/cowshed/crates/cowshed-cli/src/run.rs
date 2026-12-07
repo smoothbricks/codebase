@@ -323,7 +323,7 @@ async fn run_command(parsed: args::Cli, interrupts: InterruptPolicy) -> Result<i
     // A disk tool for a caller that is not cowshed: no project and no daemon, so it is answered
     // before anything asks the daemon and works on a host whose daemon runs another build or
     // none at all. It writes the tool's bytes itself; only the runner's own failures are
-    // cowshed's to report.
+    // cowshed's to report, a host that has no disk tool among them.
     if let args::Command::DiskCommand(disk) = &parsed.command {
         return Ok(crate::disk_command::dispatch(disk, &mut output).await);
     }
@@ -336,6 +336,10 @@ async fn run_command(parsed: args::Cli, interrupts: InterruptPolicy) -> Result<i
     // a long time, so like land-turn it is answered before anything asks the daemon.
     if let args::Command::AwaitTurns(wait) = &parsed.command {
         return Ok(crate::await_turns::dispatch(wait, &mut output, interrupts).await);
+    }
+    if let args::Command::WithdrawInstall(withdraw) = &parsed.command {
+        let outcome = crate::await_turns::dispatch_withdraw(withdraw, json, &mut output).await;
+        return Ok(finish(outcome, &mut output, json, &waits));
     }
     // A doc commit edits main under its ref turn alone: no daemon, no gateway, no project open,
     // so a hung gateway never holds it (02_workspaces.md "`cowshed doc-commit`").
@@ -524,7 +528,8 @@ async fn run_command(parsed: args::Cli, interrupts: InterruptPolicy) -> Result<i
             match runtime_dispatch(&parsed.command) {
                 RuntimeDispatch::Host => runtime::run_host_command(parsed, &mut output).await,
                 RuntimeDispatch::Project => {
-                    runtime::run_bridge_command(parsed, prepared, stdin, &mut output).await
+                    runtime::run_bridge_command(parsed, prepared, stdin, step.as_ref(), &mut output)
+                        .await
                 }
             }
             .map(|exit| exit.code)

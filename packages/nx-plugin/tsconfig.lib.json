@@ -10,5 +10,11 @@
     "types": ["node"]
   },
   "include": ["src/**/*.ts", "src/**/*.cts"],
-  "exclude": ["src/**/*.test.ts", "src/**/__tests__/**"]
+  "exclude": ["src/**/*.test.ts", "src/**/__tests__/**", "src/test-suite-tracer.ts"],
+  "references": [
+    { "path": "../build-inputs/tsconfig.lib.json" },
+    { "path": "../cargo-retain/tsconfig.lib.json" },
+    { "path": "../cowshed/tsconfig.lib.json" },
+    { "path": "../procinfo/tsconfig.lib.json" }
+  ]
 }

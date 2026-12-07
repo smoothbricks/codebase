@@ -21,8 +21,8 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { readPackageJsonObject, repositoryInfo } from '../lib/workspace.js';
 import type { CloudflareZone } from './cloudflare.js';
-import { hasExactStageSegment, type PullRequestResourcePlan } from './stage.js';
 import { routeHostname, wildcardDnsRecord } from './stage-labels.js';
+import { hasExactStageSegment, type PullRequestResourcePlan } from './stage.js';
 
 export const STAGE_RECORDS_BUCKET = 'smoo-stage-records';
 

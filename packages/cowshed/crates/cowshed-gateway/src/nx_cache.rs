@@ -54,21 +54,39 @@ pub(crate) fn route_hash(path: &str) -> Option<&str> {
         .filter(|hash| is_task_hash(hash))
 }
 
-/// The status an unavailable Nx backend answers with, before any response head: a read is a miss
-/// and a write is refused. Nothing is staged or sent to a backend that cannot take it.
+/// The methods the route serves (05_gateway.md "`/nx/v1/cache/{hash}`"): `GET` reads an artifact,
+/// a use the backend records as SIEVE's visit; `HEAD` asks whether one is held, which is possession
+/// and records nothing (a land's publish asks this way); `PUT` stores one. Any other is denied
+/// before a backend starts or is waited for.
+pub(crate) fn serves(method: &http::Method) -> bool {
+    matches!(
+        *method,
+        http::Method::GET | http::Method::HEAD | http::Method::PUT
+    )
+}
+
+/// Whether `method` only asks about an artifact (`GET`, `HEAD`): its refusals are a miss.
+fn asks(method: &http::Method) -> bool {
+    matches!(*method, http::Method::GET | http::Method::HEAD)
+}
+
+/// The status an unavailable Nx backend answers with, before any response head: a read or a
+/// membership check is a miss and a write is refused. Nothing is staged or sent to a backend that
+/// cannot take it.
 pub(crate) fn unavailable_status(method: &http::Method) -> http::StatusCode {
-    if *method == http::Method::GET {
+    if asks(method) {
         http::StatusCode::NOT_FOUND
     } else {
         http::StatusCode::FORBIDDEN
     }
 }
 
-/// Whether stock Nx 24.0.3 reads `status` for `method` without failing the task
-/// (`native/cache/http_remote_cache.rs`): `GET` 200/404, `PUT` 200/403/409. Every other status is
-/// its fatal "misconfigured remote cache", so the gateway never forwards one.
+/// Whether the client reads `status` for `method` without failing: stock Nx 24.0.3
+/// (`native/cache/http_remote_cache.rs`) reads `GET` 200/404 and `PUT` 200/403/409, and a land's
+/// publish reads `HEAD` as `GET`. Every other status is Nx's fatal "misconfigured remote cache",
+/// so the gateway never forwards one.
 pub(crate) fn client_reads(method: &http::Method, status: http::StatusCode) -> bool {
-    if *method == http::Method::GET {
+    if asks(method) {
         matches!(status, http::StatusCode::OK | http::StatusCode::NOT_FOUND)
     } else {
         matches!(
@@ -253,8 +271,6 @@ pub(crate) async fn start_backend(
     config: &NxCacheServiceConfig,
     repo_id: &str,
 ) -> Result<(NxCacheBackend, tokio::process::Child), String> {
-    use cowshed_os::fork_lock::Spawn as _;
-    use std::{os::unix::fs::DirBuilderExt as _, process::Stdio};
     use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, BufReader};
 
     cowshed_gateway_types::validate_repo_id(repo_id)
@@ -269,54 +285,65 @@ pub(crate) async fn start_backend(
                 .to_owned(),
         );
     }
-    // A missing interpreter is a setup fault, said as one: nothing beside cowshed stands in.
-    let bun = bun_on_path(&config.path).ok_or_else(|| {
-        format!(
-            "Nx cache backend {repo_id}: no bun on the gateway's PATH {}; run `cowshed setup` from a shell whose PATH has bun (devenv provides it)",
-            std::path::Path::new(&config.path).display()
-        )
-    })?;
-    let project = project_store(&config.directory, repo_id);
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&project)
-        .map_err(|error| format!("create project Nx cache {}: {error}", project.display()))?;
-    for path in [&config.directory, &project] {
-        use std::os::unix::fs::MetadataExt as _;
-        let metadata = std::fs::symlink_metadata(path)
-            .map_err(|error| format!("inspect Nx cache {}: {error}", path.display()))?;
-        if !metadata.is_dir()
-            || metadata.file_type().is_symlink()
-            || metadata.uid() != unsafe { libc::geteuid() }
-            || metadata.mode() & 0o077 != 0
-        {
-            return Err(format!(
-                "Nx cache {} must be a host-owned private directory",
-                path.display()
-            ));
-        }
-    }
-    let mut child = tokio::process::Command::new(&bun)
-        .arg(&config.script)
-        .arg("--exit-on-stdin-eof")
-        .env_clear()
-        .env("NX_CACHE_SERVER_DIR", project.join("entries"))
-        .env("NX_CACHE_SERVER_PORT", "0")
-        .env("NX_CACHE_SERVER_MAX_BYTES", config.max_bytes.to_string())
-        .env("NX_CACHE_SERVER_CAP_BYTES", config.cap_bytes.to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn_locked()
-        .map_err(|error| {
+    let config = config.clone();
+    let repo = repo_id.to_owned();
+    let handle = tokio::runtime::Handle::current();
+    let mut child = tokio::task::spawn_blocking(move || -> Result<tokio::process::Child, String> {
+        use cowshed_os::fork_lock::Spawn as _;
+        use std::{os::unix::fs::DirBuilderExt as _, process::Stdio};
+
+        // A missing interpreter is a setup fault, said as one: nothing beside cowshed stands in.
+        let bun = bun_on_path(&config.path).ok_or_else(|| {
             format!(
-                "start Nx cache {} {}: {error}",
-                bun.display(),
-                config.script.display()
+                "Nx cache backend {repo}: no bun on the gateway's PATH {}; run `cowshed setup` from a shell whose PATH has bun (devenv provides it)",
+                std::path::Path::new(&config.path).display()
             )
         })?;
+        let project = project_store(&config.directory, &repo);
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&project)
+            .map_err(|error| format!("create project Nx cache {}: {error}", project.display()))?;
+        for path in [&config.directory, &project] {
+            use std::os::unix::fs::MetadataExt as _;
+            let metadata = std::fs::symlink_metadata(path)
+                .map_err(|error| format!("inspect Nx cache {}: {error}", path.display()))?;
+            if !metadata.is_dir()
+                || metadata.file_type().is_symlink()
+                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.mode() & 0o077 != 0
+            {
+                return Err(format!(
+                    "Nx cache {} must be a host-owned private directory",
+                    path.display()
+                ));
+            }
+        }
+        let _enter = handle.enter();
+        tokio::process::Command::new(&bun)
+            .arg(&config.script)
+            .arg("--exit-on-stdin-eof")
+            .env_clear()
+            .env("NX_CACHE_SERVER_DIR", project.join("entries"))
+            .env("NX_CACHE_SERVER_PORT", "0")
+            .env("NX_CACHE_SERVER_MAX_BYTES", config.max_bytes.to_string())
+            .env("NX_CACHE_SERVER_CAP_BYTES", config.cap_bytes.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn_locked()
+            .map_err(|error| {
+                format!(
+                    "start Nx cache {} {}: {error}",
+                    bun.display(),
+                    config.script.display()
+                )
+            })
+    })
+    .await
+    .map_err(|error| format!("Nx cache backend {repo_id} spawn task failed: {error}"))??;
     let stdout = child
         .stdout
         .take()
@@ -556,6 +583,42 @@ pub(crate) fn clear_store(project: &Path) -> Result<u64, NxCacheClearRefusal> {
     Ok(deleted)
 }
 
+#[cfg(test)]
+mod method_tests {
+    use super::{client_reads, serves, unavailable_status};
+    use http::{Method, StatusCode};
+
+    #[test]
+    fn head_is_a_membership_check_with_gets_statuses() {
+        assert!(serves(&Method::HEAD));
+        assert_eq!(unavailable_status(&Method::HEAD), StatusCode::NOT_FOUND);
+        for status in [StatusCode::OK, StatusCode::NOT_FOUND] {
+            assert!(client_reads(&Method::HEAD, status), "{status}");
+            assert_eq!(
+                client_reads(&Method::HEAD, status),
+                client_reads(&Method::GET, status)
+            );
+        }
+        for status in [
+            StatusCode::FORBIDDEN,
+            StatusCode::CONFLICT,
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ] {
+            assert!(!client_reads(&Method::HEAD, status), "{status}");
+        }
+    }
+
+    #[test]
+    fn only_get_head_and_put_are_served() {
+        for method in [Method::GET, Method::HEAD, Method::PUT] {
+            assert!(serves(&method), "{method}");
+        }
+        for method in [Method::POST, Method::DELETE, Method::PATCH, Method::OPTIONS] {
+            assert!(!serves(&method), "{method}");
+        }
+        assert_eq!(unavailable_status(&Method::PUT), StatusCode::FORBIDDEN);
+    }
+}
 #[cfg(test)]
 mod startup_wire_tests {
     use super::Startup;

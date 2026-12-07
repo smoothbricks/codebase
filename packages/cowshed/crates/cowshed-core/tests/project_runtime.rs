@@ -64,7 +64,6 @@ mod temp_parent;
 
 #[path = "support/calm_pressure.rs"]
 mod calm_pressure;
-#[cfg(target_os = "macos")]
 #[path = "support/napi_client.rs"]
 mod napi_client;
 #[cfg(target_os = "macos")]
@@ -108,6 +107,7 @@ enum Event {
     /// A write's offset in the job's input, and its bytes.
     StdinWrite(u64, Vec<u8>),
     StdinClose,
+    JobDetach(JobId),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -282,6 +282,7 @@ struct FakeHost {
     /// When set, a stdin write is taken only once this is notified, as a job that has not yet
     /// read its input holds the write that would overfill it.
     stdin_gate: Option<Arc<Notify>>,
+    stdin_write_answers: std::collections::VecDeque<Result<()>>,
     /// When set, a create holds inside its clone step until this is notified.
     create_gate: Option<Arc<Notify>>,
     /// When set, a gc's answer waits for this, as its held-bundle sweep would.
@@ -320,6 +321,7 @@ impl FakeHost {
                     cowshed_core::storage::bootstrap::CanonicalRoots::fixture(
                         TestNamespace::mint().expect("a test namespace"),
                         root.join("store"),
+                        calm_pressure::calm(),
                     ),
                 ),
             },
@@ -336,6 +338,7 @@ impl FakeHost {
             supervisors: std::collections::BTreeMap::new(),
             lanes: cowshed_core::resident::JobLanes::default(),
             stdin_gate: None,
+            stdin_write_answers: std::collections::VecDeque::new(),
             create_gate: None,
             gc_gate: None,
             bundles: Vec::new(),
@@ -825,6 +828,16 @@ impl ProjectRuntimeHost for FakeHost {
             "the fake runtime host keeps no CA identity for {workspace} to rotate"
         )))
     }
+    async fn reseed(
+        &mut self,
+        workspace: WorkspaceName,
+    ) -> Result<cowshed_core::api::dto::ReseedResult> {
+        self.workspace(&workspace)?;
+        Err(CowshedError::environment_missing(
+            "this lifecycle test host has no build-volume storage",
+            "use the directory reseed fixture",
+        ))
+    }
 
     async fn clear_nx_state(
         &mut self,
@@ -1015,6 +1028,9 @@ impl ProjectRuntimeHost for FakeHost {
         Ok(self.removal.unpublished.iter().cloned().collect())
     }
 
+    async fn require_main_unheld(&mut self) -> Result<()> {
+        Ok(())
+    }
     async fn delete_abandon_bundles(&mut self) -> Result<Vec<PathBuf>> {
         Ok(std::mem::take(&mut self.bundles))
     }
@@ -1235,13 +1251,14 @@ impl ProjectRuntimeHost for FakeHost {
             }));
         }
         let gate = self.stdin_gate.clone();
+        let answer = self.stdin_write_answers.pop_front().unwrap_or(Ok(()));
         let events = self.events.clone();
         Ok(Box::pin(async move {
             if let Some(gate) = gate {
                 gate.notified().await;
             }
             events.send(Event::StdinWrite(offset, bytes.to_vec())).ok();
-            Ok(())
+            answer
         }))
     }
 
@@ -1347,9 +1364,11 @@ impl ProjectRuntimeHost for FakeHost {
         &mut self,
         workspace: WorkspaceName,
         incarnation: WorkspaceIncarnation,
-        _job: JobId,
+        job: JobId,
     ) -> Result<()> {
-        self.require_incarnation(&workspace, &incarnation)
+        self.require_incarnation(&workspace, &incarnation)?;
+        self.events.send(Event::JobDetach(job)).ok();
+        Ok(())
     }
 
     async fn read_log(
@@ -2279,6 +2298,7 @@ async fn one_connection_answers_output_and_status_while_a_wait_is_pending() {
             stdout_copy: None,
             stderr_copy: None,
             admission_key: None,
+            lander: None,
             record: JobRecord::Cowshed,
         })
         .await
@@ -2644,7 +2664,6 @@ impl RunningProcess for ScriptedProcess {
         None
     }
 
-    #[cfg(target_os = "macos")]
     fn observations(&self) -> Option<&cowshed_core::runtime::process_monitor::ProcessMonitor> {
         None
     }
@@ -2717,7 +2736,9 @@ fn supervisor_config_of(
             workspace_mount: workspace_root.clone(),
             exec_temp_dir: root.join("tmp"),
             store_root: root.join("store"),
-            port_block: cowshed_core::metadata::PortBlock::new(49_136, 16).expect("port block"),
+            port_block: Some(
+                cowshed_core::metadata::PortBlock::new(49_136, 16).expect("port block"),
+            ),
             retained_port_blocks: Vec::new(),
             cpu_pool_directory: None,
             mode: cowshed_core::sandbox::RunSandboxMode::ReadWrite,
@@ -2750,7 +2771,11 @@ fn supervisor_config_of(
         job_sampling: cowshed_core::runtime::supervisor::JobSamplingPolicy::default(),
         build_volume_released: None,
         memory_pressure: calm_pressure::calm(),
+        #[cfg(target_os = "macos")]
+        host_cpu: cowshed_core::host_cpu::Source::Kernel,
         nx_daemon_idle: cowshed_core::runtime::supervisor::NxDaemonIdle::DEFAULT,
+        scratch: None,
+        host_job_path: cowshed_core::runtime::HostJobPath::Host,
     }
 }
 
@@ -2841,9 +2866,74 @@ fn gated_request(class: ExecClass) -> ExecRequest {
         stdout_copy: None,
         stderr_copy: None,
         admission_key: None,
+        lander: None,
         record: JobRecord::Cowshed,
     }
 }
+
+//#region cowshed!n/structured-stdin
+/// 07_api, Structured stdin: a finite byte source reaches the child before the one EOF.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "host-controller authority: nx run cowshed:host-controller-test outside every cow sandbox"]
+async fn host_controller_a_finite_input_larger_than_the_pipe_budget_reaches_its_child() {
+    use cowshed_core::api::dto::{AdmissionKey, Sha256Digest, StdinKind};
+    use cowshed_core::error::{AdmissionField, AdmissionRefusal};
+    let root = test_root();
+    let supervisor = system_supervisor(&root);
+    let bytes = Bytes::from(
+        (0..414_027)
+            .map(|i| u8::try_from(i % 251).expect("byte"))
+            .collect::<Vec<_>>(),
+    );
+    let digest = Sha256Digest::compute(&bytes);
+    let key = AdmissionKey::new("finite-stdin").expect("key");
+    let request = |stdin| ExecRequest {
+        command: ExecCommand::Argv(vec![CommandArg::from("/bin/cat")]),
+        stdin: StdinSource::Inline(stdin),
+        admission_key: Some(key.clone()),
+        ..gated_request(ExecClass::Background)
+    };
+    let job_id = supervisor
+        .exec(None, None, request(bytes.clone()), AdmissionSource::Worker)
+        .await
+        .expect("admit finite source");
+    let ended = supervisor.wait(job_id).await.expect("cat exits");
+    assert_eq!(
+        ended.stdin.bytes, 414_027,
+        "stdin {:?}, exit {:?}, output {} bytes",
+        ended.stdin, ended.exit, ended.stdout.bytes
+    );
+    assert_eq!(
+        ended.exit,
+        Some(cowshed_core::api::ExitStatus::Exited { code: 0 })
+    );
+    assert_eq!(ended.stdin.kind, StdinKind::Inline);
+    assert!(ended.stdin.complete);
+    assert_eq!(ended.stdout.bytes, ended.stdin.bytes);
+    assert_eq!(ended.stdout.sha256, digest);
+    let same = supervisor
+        .exec(None, None, request(bytes.clone()), AdmissionSource::Worker)
+        .await
+        .expect("identical finite request");
+    assert_eq!(same, job_id);
+    let mut changed = bytes.to_vec();
+    changed[65_536] ^= 1;
+    for other in [Bytes::from(changed), bytes.slice(..bytes.len() - 1)] {
+        let refusal = supervisor
+            .exec(None, None, request(other), AdmissionSource::Worker)
+            .await
+            .expect_err("different stdin conflicts");
+        assert_eq!(
+            refusal.admission_source(),
+            Some(&AdmissionRefusal::KeyConflict {
+                job_id,
+                fields: vec![AdmissionField::Stdin]
+            })
+        );
+    }
+}
+//#endregion cowshed!n/structured-stdin
 
 /// Not a test of its own: the requester process of the drain proofs. Run as this binary with
 /// [`DRAIN_REQUESTER_SOCKET`] set, it admits one gated job of [`DRAIN_REQUESTER_CLASS`] on that
@@ -3460,6 +3550,7 @@ async fn exec_in(
             stdout_copy: None,
             stderr_copy: None,
             admission_key: None,
+            lander: None,
             record: JobRecord::Cowshed,
         })
         .await
@@ -3544,6 +3635,7 @@ async fn a_keyed_lookup_reaches_one_job_or_proven_absence_over_the_controller() 
         stdout_copy: None,
         stderr_copy: None,
         admission_key: Some(key.clone()),
+        lander: None,
         record: JobRecord::Cowshed,
     };
     let job = worker.exec(request()).await.expect("admit the keyed job");
@@ -4842,6 +4934,7 @@ async fn host_controller_a_keyed_job_distinguishes_unnamed_sessions() {
         stdout_copy: None,
         stderr_copy: None,
         admission_key: Some(cowshed_core::api::AdmissionKey::new("session-op").unwrap()),
+        lander: None,
         record: JobRecord::Cowshed,
     };
     let job = supervisor
@@ -5222,6 +5315,7 @@ async fn host_controller_open_stdin_delivers_binary_and_counts_only_written_pipe
             stdout_copy: None,
             stderr_copy: None,
             admission_key: None,
+            lander: None,
             record: JobRecord::Cowshed,
         })
         .await
@@ -5383,6 +5477,7 @@ async fn host_controller_close_waits_for_an_in_progress_pipe_write() {
             stdout_copy: None,
             stderr_copy: None,
             admission_key: None,
+            lander: None,
             record: JobRecord::Cowshed,
         })
         .await
@@ -5678,6 +5773,7 @@ async fn an_attachment_writes_and_ends_open_stdin_and_detaching_keeps_the_job() 
             stdout_copy: None,
             stderr_copy: None,
             admission_key: None,
+            lander: None,
             record: JobRecord::Cowshed,
         })
         .await
@@ -5715,6 +5811,87 @@ async fn an_attachment_writes_and_ends_open_stdin_and_detaching_keeps_the_job() 
             Event::StdinClose,
             Event::StdinClose,
         ]
+    );
+}
+
+/// The JS ABI only: the real controller delivers the Node view's bytes to the typed host and
+/// carries that host's refusal back, through the generated addon and the public error wrapper.
+#[tokio::test]
+#[ignore = "requires the built addon and JS package from cowshed:napi-test"]
+async fn napi_attachment_projects_the_input_view() {
+    let root = TempRoot::new_in(&std::env::temp_dir(), "cowshed-napi-attachment");
+    let (events, mut observed) = mpsc::unbounded_channel();
+    let mut host = FakeHost::new(&root, events, false, Vec::new());
+    host.held_job = Some(HeldJob::new(incarnation(1)));
+    host.stdin_write_answers = [
+        Ok(()),
+        Err(CowshedError::stdin_refusal(
+            cowshed_core::StdinRefusal::Ended { cursor: 3 },
+            "stdin has ended",
+            "do not write after EOF",
+        )),
+    ]
+    .into();
+    let repo = host.descriptor.repo_id.clone();
+    let runtime = ProjectRuntime::start(host).await.expect("start runtime");
+    let router = runtime.router();
+    adopt(&router, &repo).await;
+    let (client, server) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+    let connection = tokio::spawn(serve_controller_connection(
+        server.into(),
+        coordinator(repo),
+        router,
+    ));
+    let (): () = napi_client::answer(
+        client.into(),
+        &root.join("checkout"),
+        r#"
+        const { default: assert } = await import('node:assert/strict');
+        const worker = await coordinator.worker('main');
+        const job = await worker.exec({ argv: ['attachment-oracle'], stdin: { kind: 'open' } });
+        const attachment = await job.attach();
+        const backing = new Uint8Array([0x11, 0, 0xff, 0x80, 0x22]);
+        const writing = attachment.write(backing.subarray(1, 4));
+        backing.fill(0x33);
+        await writing;
+        await attachment.end();
+        await assert.rejects(attachment.write(Uint8Array.of(0x44)), (error) => {
+            assert.ok(error instanceof CowshedError);
+            assert.equal(error.code, 'conflict');
+            assert.ok(error.hint.length > 0);
+            assert.deepEqual(error.stdin, { reason: 'ended', cursor: 3 });
+            assert.ok(error.cause instanceof Error);
+            assert.deepEqual(error.cause.stdin, error.stdin);
+            assert.equal(error.retry, undefined);
+            assert.equal(error.cause.retry, undefined);
+            return true;
+        });
+        await attachment.detach();
+        return null;
+        "#,
+    )
+    .await;
+    connection
+        .await
+        .expect("join the controller")
+        .expect("serve the connection");
+    let attachment_calls: Vec<_> = std::iter::from_fn(|| observed.try_recv().ok())
+        .filter(|event| {
+            matches!(
+                event,
+                Event::StdinWrite(..) | Event::StdinClose | Event::JobDetach(_)
+            )
+        })
+        .collect();
+    assert_eq!(
+        attachment_calls,
+        [
+            Event::StdinWrite(0, vec![0, 0xff, 0x80]),
+            Event::StdinClose,
+            Event::StdinWrite(3, vec![0x44]),
+            Event::JobDetach(JobId::new(1).expect("the fixture job id")),
+        ],
+        "the generated methods reached the typed host with exactly the supplied view",
     );
 }
 
@@ -7088,7 +7265,8 @@ async fn controller_startup_names_exhausted_lifecycle_fact() {
 #[tokio::test]
 async fn production_open_modes_return_typed_environment_error_off_macos() {
     let adopt_error =
-        match ProjectRuntime::open_for_adopt("/tmp/project", None, refusing_gateway::connect).await
+        match ProjectRuntime::open_for_adopt("/tmp/project", None, None, refusing_gateway::connect)
+            .await
         {
             Ok(_) => panic!("non-macOS adopt open must fail"),
             Err(error) => error,

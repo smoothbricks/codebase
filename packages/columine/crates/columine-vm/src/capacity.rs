@@ -55,6 +55,9 @@ pub struct CapacityCounts {
     pub dry_run_fit: u64,
     /// Refused with `NEEDS_GROWTH` before any write.
     pub refused: u64,
+    /// Walks over a reduce program's instructions: one per program
+    /// admission decoded, however many batches and slots read it.
+    pub program_walks: u64,
 }
 
 /// What admission decided without running the batch.
@@ -82,6 +85,15 @@ pub(crate) struct CapacityScratch {
     /// Tier 1's capacity effects of `program` in program order, each with
     /// whether it runs over the whole batch (outside every `FLAT_MAP`).
     effects: Vec<(Effect, bool)>,
+    /// Tier 2's reading of `program`: each effect with the domain and
+    /// operands it runs over, in program order.
+    sites: Vec<Site>,
+    /// The `FOR_EACH` match ids the sites' domains name, end to end.
+    site_ids: Vec<u8>,
+    /// The `FLAT_MAP` offsets columns the sites' domains name, end to end.
+    site_flats: Vec<u32>,
+    /// Each site's instruction operands, end to end.
+    site_operands: Vec<u32>,
     /// Tier 2's `(outer, inner)` keys of one nested slot.
     pairs: Vec<(u32, u32)>,
     pub(crate) counts: CapacityCounts,
@@ -133,20 +145,29 @@ struct Domain<'p> {
     /// `FOR_EACH`'s type column and match ids, or the whole batch.
     for_each: Option<(u32, &'p [u8])>,
     /// Offsets columns of the enclosing `FLAT_MAP`s, outermost first.
-    flat: [u32; MAX_DEPTH],
-    depth: usize,
+    flat: &'p [u32],
 }
 
 impl Domain<'_> {
     const TOP: Domain<'static> = Domain {
         for_each: None,
-        flat: [0; MAX_DEPTH],
-        depth: 0,
+        flat: &[],
     };
 
     fn flat_maps(&self) -> &[u32] {
-        &self.flat[..self.depth]
+        self.flat
     }
+}
+
+/// One capacity effect of a decoded program with what tier 2 reads it over:
+/// its domain's \`FOR_EACH\` type column and match ids, its \`FLAT_MAP\` offsets
+/// columns and its instruction's operands, as ranges of the scratch's pools.
+#[derive(Clone, Debug)]
+struct Site {
+    effect: Effect,
+    for_each: Option<(u32, core::ops::Range<usize>)>,
+    flat: core::ops::Range<usize>,
+    operands: core::ops::Range<usize>,
 }
 
 /// A capacity effect of one instruction, as admission reads it.
@@ -162,6 +183,18 @@ enum Effect {
     Entry { slot: u32 },
     /// One struct-map row per execution plus its array bytes.
     Arena { slot: u32, col: u32 },
+    /// One new pair per execution plus its array bytes.
+    PairArena { slot: u32, col1: u32, col2: u32 },
+    /// A counts fold: one struct-map row per execution whose key the slot
+    /// lacks, and a copy of that execution's init frame (its
+    /// `init_offsets` cell span) for every row whose `field` holds no
+    /// frame yet; a held frame folds in place.
+    Counts {
+        slot: u32,
+        col: u32,
+        field: u32,
+        init_offsets: u32,
+    },
     /// Slot-to-slot bitmap algebra: `source` is `None` for the scratch image.
     Algebra {
         target: u32,
@@ -200,9 +233,11 @@ impl Effect {
         match self {
             Effect::Key { slot, .. }
             | Effect::Pair { slot, .. }
+            | Effect::PairArena { slot, .. }
             | Effect::Remove { slot, .. }
             | Effect::Entry { slot }
             | Effect::Arena { slot, .. }
+            | Effect::Counts { slot, .. }
             | Effect::Routed { slot, .. }
             | Effect::Nested { slot, .. }
             | Effect::Sweep { slot }
@@ -221,8 +256,10 @@ impl Effect {
             Effect::Cut { slot, .. } => Some(SlotWrite::Cut(slot)),
             Effect::Key { slot, .. }
             | Effect::Pair { slot, .. }
+            | Effect::PairArena { slot, .. }
             | Effect::Entry { slot }
             | Effect::Arena { slot, .. }
+            | Effect::Counts { slot, .. }
             | Effect::Routed { slot, .. }
             | Effect::Nested { slot, .. }
             | Effect::Opaque { slot } => Some(SlotWrite::Produce(slot)),
@@ -327,7 +364,13 @@ fn effects(op: Opcode, o: &[u32], out: &mut impl FnMut(Effect)) -> Option<()> {
             }
         }
         // Init frames charged for absent rows and clear fields alike.
-        Opcode::BatchStructMapCountsFold => out(Effect::Opaque { slot: at(0)? }),
+        // slot, key column, VO field, init offsets, init bytes, ...
+        Opcode::BatchStructMapCountsFold => out(Effect::Counts {
+            slot: at(0)?,
+            col: at(1)?,
+            field: at(2)?,
+            init_offsets: at(3)?,
+        }),
         Opcode::StructMapSweep => out(Effect::Sweep { slot: at(0)? }),
         // A removal only shrinks its slot: slot, key (key1) column. Each
         // execution records one cut.
@@ -362,6 +405,16 @@ fn effects(op: Opcode, o: &[u32], out: &mut impl FnMut(Effect)) -> Option<()> {
                 col2: at(2)?,
             });
         }
+        Opcode::BatchStructMap2UpsertLastArrays => {
+            // slot, key1, key2, num_vals, (col, field) × num_vals, num_arrays, ...
+            let (slot, col1, col2) = (at(0)?, at(1)?, at(2)?);
+            let num_vals = usize::try_from(at(3)?).ok()?;
+            if at(4 + 2 * num_vals)? == 0 {
+                out(Effect::Pair { slot, col1, col2 });
+            } else {
+                out(Effect::PairArena { slot, col1, col2 });
+            }
+        }
         // probe_slot, key, miss_mode, out_slot, num_fields, out_key.
         Opcode::BatchStructMapProbe => out(Effect::Key {
             slot: at(3)?,
@@ -392,15 +445,24 @@ fn effects(op: Opcode, o: &[u32], out: &mut impl FnMut(Effect)) -> Option<()> {
             routed(o, 5 + 2 * guards, at(0)?, at(2)?, out)?;
         }
         Opcode::ListAppend | Opcode::ListAppendStruct => out(Effect::Entry { slot: at(0)? }),
-        Opcode::NestedSetInsert | Opcode::NestedMapUpsertLast | Opcode::NestedAggUpdate => {
+        Opcode::NestedSetInsert
+        | Opcode::NestedMapUpsertLast
+        | Opcode::NestedListAppendStruct
+        | Opcode::NestedAggUpdate => {
             out(Effect::Nested {
                 slot: at(0)?,
                 outer_col: at(1)?,
-                inner_col: at(2)?,
+                inner_col: match op {
+                    Opcode::NestedSetInsert | Opcode::NestedMapUpsertLast => at(2)?,
+                    Opcode::NestedListAppendStruct | Opcode::NestedAggUpdate => 0,
+                    _ => unreachable!(),
+                },
                 inner: match op {
                     Opcode::NestedSetInsert => SlotType::HashSet,
                     Opcode::NestedMapUpsertLast => SlotType::HashMap,
-                    _ => SlotType::Aggregate,
+                    Opcode::NestedListAppendStruct => SlotType::OrderedList,
+                    Opcode::NestedAggUpdate => SlotType::Aggregate,
+                    _ => unreachable!(),
                 },
             });
         }
@@ -458,11 +520,11 @@ pub(crate) fn slot_writes(
 }
 
 /// Visit every instruction of `code` with the domain it runs over.
-fn walk<'p>(
-    code: &'p [u8],
-    domain: Domain<'p>,
+fn walk(
+    code: &[u8],
+    domain: Domain<'_>,
     operands: &mut Vec<u32>,
-    visit: &mut impl FnMut(Opcode, &[u32], &Domain<'p>) -> Option<()>,
+    visit: &mut impl FnMut(Opcode, &[u32], &Domain<'_>) -> Option<()>,
 ) -> Option<()> {
     let mut pc = 0;
     while pc < code.len() {
@@ -473,6 +535,7 @@ fn walk<'p>(
         match op {
             Opcode::ForEach | Opcode::FlatMap => {
                 let mut inner = domain;
+                let mut flat = [0u32; MAX_DEPTH];
                 let mut header = Operands::at(code, pc + 1);
                 if op == Opcode::ForEach {
                     let type_col = header.index()?;
@@ -480,11 +543,13 @@ fn walk<'p>(
                     let ids = header.bytes(count.checked_mul(4)?)?;
                     inner.for_each = Some((type_col, ids));
                 } else {
-                    if inner.depth == MAX_DEPTH {
+                    let depth = domain.flat.len();
+                    if depth == MAX_DEPTH {
                         return None;
                     }
-                    inner.flat[inner.depth] = header.index()?;
-                    inner.depth += 1;
+                    flat[..depth].copy_from_slice(domain.flat);
+                    flat[depth] = header.index()?;
+                    inner.flat = &flat[..=depth];
                 }
                 let (body_at, body) = envelope_body(op, code, pc + 1)?;
                 walk(body, inner, operands, visit)?;
@@ -574,8 +639,9 @@ impl CapacityScratch {
                 Effect::Key { col, .. }
                 | Effect::Arena { col, .. }
                 | Effect::Cut { col, .. }
+                | Effect::Counts { col, .. }
                 | Effect::Routed { col, .. } => Some(col),
-                Effect::Pair { col1, .. } => Some(col1),
+                Effect::Pair { col1, .. } | Effect::PairArena { col1, .. } => Some(col1),
                 Effect::Opaque { .. } => None,
                 _ => continue,
             };
@@ -719,7 +785,7 @@ impl CapacityScratch {
             if !d.rows && fits::<I>(state, slot, &meta, &d)? {
                 continue;
             }
-            let probed = self.probe(state, code, cols, batch_len, slot, d, cx)?;
+            let probed = self.probe(state, cols, batch_len, slot, d, cx)?;
             if probed.opaque || !fits::<I>(state, slot, &meta, &probed)? {
                 return Some(Admission::DryRun);
             }
@@ -728,44 +794,77 @@ impl CapacityScratch {
         Some(Admission::Fits)
     }
 
-    /// Decode `code`'s tier-1 effects into `effects` and remember `code`.
-    /// An undecodable program caches nothing, so every batch over it is
-    /// left to the dry run, which reports what execution would.
+    /// Decode \`code\`'s effects once and remember \`code\`: tier 1's effects
+    /// and tier 2's sites. An undecodable program caches nothing, so every
+    /// batch over it is left to the dry run, which reports what execution
+    /// would.
     fn decode(&mut self, code: &[u8]) -> Option<()> {
         self.program.clear();
         self.effects.clear();
+        self.sites.clear();
+        self.site_ids.clear();
+        self.site_flats.clear();
+        self.site_operands.clear();
         // The copy is backed first: a cache whose effects outlive a failed
         // copy would match an empty reduce section.
         Self::room(&mut self.out_of_memory, &mut self.program, code.len())?;
+        self.counts.program_walks += 1;
         let mut operands = core::mem::take(&mut self.operands);
-        let out_of_memory = &mut self.out_of_memory;
-        let decoded = &mut self.effects;
+        let Self {
+            out_of_memory,
+            effects: decoded,
+            sites,
+            site_ids,
+            site_flats,
+            site_operands,
+            ..
+        } = self;
         let walked = walk(code, Domain::TOP, &mut operands, &mut |op, o, domain| {
             let mut ok = Some(());
             effects(op, o, &mut |effect| {
-                if ok.is_some() {
-                    ok = Self::room(out_of_memory, decoded, 1)
-                        .map(|()| decoded.push((effect, domain.depth == 0)));
-                }
+                ok = ok.and_then(|()| {
+                    Self::room(out_of_memory, decoded, 1)?;
+                    decoded.push((effect, domain.flat.is_empty()));
+                    let for_each = match domain.for_each {
+                        Some((type_col, ids)) => {
+                            let at = site_ids.len();
+                            Self::room(out_of_memory, site_ids, ids.len())?;
+                            site_ids.extend_from_slice(ids);
+                            Some((type_col, at..site_ids.len()))
+                        }
+                        None => None,
+                    };
+                    let flat_at = site_flats.len();
+                    Self::room(out_of_memory, site_flats, domain.flat.len())?;
+                    site_flats.extend_from_slice(domain.flat);
+                    let operands_at = site_operands.len();
+                    Self::room(out_of_memory, site_operands, o.len())?;
+                    site_operands.extend_from_slice(o);
+                    Self::room(out_of_memory, sites, 1)?;
+                    sites.push(Site {
+                        effect,
+                        for_each,
+                        flat: flat_at..site_flats.len(),
+                        operands: operands_at..site_operands.len(),
+                    });
+                    Some(())
+                });
             });
             ok
         });
         self.operands = operands;
         if walked.is_none() {
             self.effects.clear();
+            self.sites.clear();
             return None;
         }
         self.program.extend_from_slice(code);
         Some(())
     }
 
-    /// Recount `target`'s demand from the rows. Algebra bounds carry over
-    /// from tier 1: they read slot cardinalities, not rows.
-    #[allow(clippy::too_many_arguments)]
     fn probe<I: KeyIndex, S: InternBytes + ?Sized>(
         &mut self,
         state: &[u8],
-        code: &[u8],
         cols: &[&[u8]],
         batch_len: u32,
         target: u32,
@@ -778,109 +877,148 @@ impl CapacityScratch {
             touched: true,
             ..Demand::default()
         };
-        let mut operands = core::mem::take(&mut self.operands);
         let mut pairs = core::mem::take(&mut self.pairs);
         pairs.clear();
         let mut out_of_memory = false;
         let mut nested_type = None;
-        let walked = walk(code, Domain::TOP, &mut operands, &mut |op, o, domain| {
-            let mut ok = Some(());
-            effects(op, o, &mut |effect| {
-                if ok.is_none() {
-                    return;
-                }
-                ok = match effect {
-                    Effect::Key { slot, col } if slot == target => {
-                        for_rows(domain, cols, batch_len, &mut |row| {
-                            let key = cell(cols, col, row)?;
-                            if !is_sentinel(key) && !lookup.contains(state, key, cx)? {
-                                d.units += 1;
-                                d.touches += 1;
-                            }
-                            Some(())
-                        })
+        let mut walked = Some(());
+        for site in self
+            .sites
+            .iter()
+            .filter(|site| site.effect.slot() == target)
+        {
+            let for_each = site
+                .for_each
+                .as_ref()
+                .map(|(type_col, ids)| (*type_col, &self.site_ids[ids.clone()]));
+            let domain = &Domain {
+                for_each,
+                flat: &self.site_flats[site.flat.clone()],
+            };
+            let o = &self.site_operands[site.operands.clone()];
+            let read = match site.effect {
+                Effect::Key { col, .. } => for_rows(domain, cols, batch_len, &mut |row| {
+                    let key = cell(cols, col, row)?;
+                    if !is_sentinel(key) && !lookup.contains(state, key, cx)? {
+                        d.units += 1;
+                        d.touches += 1;
                     }
-                    Effect::Pair { slot, col1, col2 } if slot == target => {
-                        for_rows(domain, cols, batch_len, &mut |row| {
-                            let (k1, k2) = (cell(cols, col1, row)?, cell(cols, col2, row)?);
-                            if !lookup.contains_pair(state, k1, k2, cx)? {
-                                d.units += 1;
-                            }
-                            Some(())
-                        })
+                    Some(())
+                }),
+                Effect::Pair { col1, col2, .. } => for_rows(domain, cols, batch_len, &mut |row| {
+                    let (k1, k2) = (cell(cols, col1, row)?, cell(cols, col2, row)?);
+                    if !lookup.contains_pair(state, k1, k2, cx)? {
+                        d.units += 1;
                     }
-                    // Present members only: the same deliberate touch margin
-                    // as tier 1.
-                    Effect::Remove { slot, col } if slot == target => {
-                        for_rows(domain, cols, batch_len, &mut |row| {
-                            if lookup.contains(state, cell(cols, col, row)?, cx)? {
-                                d.touches += 1;
-                            }
-                            Some(())
-                        })
+                    Some(())
+                }),
+                // Present members only: the same deliberate touch margin as
+                // tier 1.
+                Effect::Remove { col, .. } => for_rows(domain, cols, batch_len, &mut |row| {
+                    if lookup.contains(state, cell(cols, col, row)?, cx)? {
+                        d.touches += 1;
                     }
-                    Effect::Entry { slot } if slot == target => {
-                        for_rows(domain, cols, batch_len, &mut |_| {
-                            d.units += 1;
-                            Some(())
-                        })
+                    Some(())
+                }),
+                Effect::Entry { .. } => for_rows(domain, cols, batch_len, &mut |_| {
+                    d.units += 1;
+                    Some(())
+                }),
+                Effect::Arena { col, .. } => arena_demand(
+                    state,
+                    &lookup,
+                    o,
+                    domain,
+                    cols,
+                    batch_len,
+                    ArenaKey::One(col),
+                    &mut d,
+                    cx,
+                ),
+                Effect::Counts {
+                    col,
+                    field,
+                    init_offsets,
+                    ..
+                } => counts_demand(
+                    state,
+                    &lookup,
+                    domain,
+                    cols,
+                    batch_len,
+                    CountsCols {
+                        key: col,
+                        field,
+                        init_offsets,
+                    },
+                    &mut d,
+                    cx,
+                ),
+                Effect::PairArena { col1, col2, .. } => arena_demand(
+                    state,
+                    &lookup,
+                    o,
+                    domain,
+                    cols,
+                    batch_len,
+                    ArenaKey::Pair(col1, col2),
+                    &mut d,
+                    cx,
+                ),
+                Effect::Routed {
+                    route_col,
+                    route,
+                    key_col,
+                    col,
+                    ..
+                } => for_rows(domain, cols, batch_len, &mut |row| {
+                    // Execution skips sentinel keys and SKIP or out-of-range
+                    // routes before choosing a slot.
+                    if is_sentinel(cell(cols, key_col, row)?)
+                        || cell(cols, route_col, row)? != route
+                    {
+                        return Some(());
                     }
-                    Effect::Arena { slot, col } if slot == target => {
-                        arena_demand(state, &lookup, o, domain, cols, batch_len, col, &mut d, cx)
+                    let key = cell(cols, col, row)?;
+                    if !is_sentinel(key) && !lookup.contains(state, key, cx)? {
+                        d.units += 1;
+                        d.touches += 1;
                     }
-                    Effect::Routed {
-                        slot,
-                        route_col,
-                        route,
-                        key_col,
-                        col,
-                    } if slot == target => for_rows(domain, cols, batch_len, &mut |row| {
-                        // Execution skips sentinel keys and SKIP or
-                        // out-of-range routes before choosing a slot.
-                        if is_sentinel(cell(cols, key_col, row)?)
-                            || cell(cols, route_col, row)? != route
-                        {
-                            return Some(());
-                        }
-                        let key = cell(cols, col, row)?;
-                        if !is_sentinel(key) && !lookup.contains(state, key, cx)? {
-                            d.units += 1;
-                            d.touches += 1;
-                        }
-                        Some(())
-                    }),
-                    Effect::Nested {
-                        slot,
-                        outer_col,
-                        inner_col,
-                        inner,
-                    } if slot == target => {
-                        if nested_type.is_some_and(|ty| ty != inner) {
-                            d.opaque = true;
-                        }
-                        nested_type = Some(inner);
-                        for_rows(domain, cols, batch_len, &mut |row| {
-                            let outer = cell(cols, outer_col, row)?;
-                            let key = if inner == SlotType::Aggregate {
-                                0
-                            } else {
-                                cell(cols, inner_col, row)?
-                            };
-                            Self::room(&mut out_of_memory, &mut pairs, 1)?;
-                            pairs.push((outer, key));
-                            Some(())
-                        })
-                    }
-                    Effect::Opaque { slot } if slot == target => {
+                    Some(())
+                }),
+                Effect::Nested {
+                    outer_col,
+                    inner_col,
+                    inner,
+                    ..
+                } => {
+                    if nested_type.is_some_and(|ty| ty != inner) {
                         d.opaque = true;
-                        Some(())
                     }
-                    _ => Some(()),
-                };
-            });
-            ok
-        });
-        self.operands = operands;
+                    nested_type = Some(inner);
+                    for_rows(domain, cols, batch_len, &mut |row| {
+                        let outer = cell(cols, outer_col, row)?;
+                        let key = if matches!(inner, SlotType::Aggregate | SlotType::OrderedList) {
+                            0
+                        } else {
+                            cell(cols, inner_col, row)?
+                        };
+                        Self::room(&mut out_of_memory, &mut pairs, 1)?;
+                        pairs.push((outer, key));
+                        Some(())
+                    })
+                }
+                Effect::Opaque { .. } => {
+                    d.opaque = true;
+                    Some(())
+                }
+                Effect::Algebra { .. } | Effect::Sweep { .. } | Effect::Cut { .. } => Some(()),
+            };
+            if read.is_none() {
+                walked = None;
+                break;
+            }
+        }
         let nested = match (walked, nested_type) {
             (Some(()), Some(inner)) if !d.opaque => {
                 crate::nested::batch_demand(state, &meta, inner, &mut pairs)
@@ -982,7 +1120,14 @@ fn fits<I: KeyIndex>(state: &[u8], slot: u32, meta: &SlotMetaView, d: &Demand) -
         }
         SlotType::StructMap2 => {
             let map = state_init::bind_struct_map2_in::<I>(state, slot).ok()?;
-            u64::from(map.size(state)) + d.units <= u64::from(I::max_rows(map.capacity))
+            let rows = u64::from(map.size(state)) + d.units <= u64::from(I::max_rows(map.capacity));
+            let arena = if d.bytes == 0 {
+                true
+            } else {
+                let arena = ArenaRegion::bind(state, map.arena_header_off).ok()?;
+                u64::from(arena.used) + d.bytes <= u64::from(arena.capacity)
+            };
+            rows && arena
         }
         SlotType::Bitmap => {
             let storage = get_bitmap_storage(meta);
@@ -1057,6 +1202,7 @@ impl<'s, I: KeyIndex> Lookup<'s, I> {
 
 /// Rows and exact array bytes of one struct-map upsert. Bytes are charged on
 /// every execution with a non-sentinel key, update or insert, unaligned.
+/// A two-key row charges every execution: a sentinel key1 refuses there.
 #[allow(clippy::too_many_arguments)]
 fn arena_demand<I: KeyIndex, S: InternBytes + ?Sized>(
     state: &[u8],
@@ -1065,29 +1211,43 @@ fn arena_demand<I: KeyIndex, S: InternBytes + ?Sized>(
     domain: &Domain<'_>,
     cols: &[&[u8]],
     batch_len: u32,
-    key_col: u32,
+    key: ArenaKey,
     d: &mut Demand,
     cx: &mut KeyCx<'_, I, S>,
 ) -> Option<()> {
-    let Lookup::Rows(map) = lookup else {
-        return None;
+    // slot, the key column(s), num_vals, (col, field) × num_vals, num_arrays,
+    // (offsets, values, field) × num_arrays.
+    let (rows, vals_at) = match (lookup, key) {
+        (Lookup::Rows(map), ArenaKey::One(_)) => (map.rows(), 2),
+        (Lookup::Pairs(map), ArenaKey::Pair(..)) => (map.rows(), 3),
+        _ => return None,
     };
-    let num_vals = usize::try_from(*o.get(2)?).ok()?;
-    let arrays_at = 3 + 2 * num_vals;
+    let num_vals = usize::try_from(*o.get(vals_at)?).ok()?;
+    let arrays_at = vals_at + 1 + 2 * num_vals;
     let num_arrays = usize::try_from(*o.get(arrays_at)?).ok()?;
     for_rows(domain, cols, batch_len, &mut |row| {
-        let key = cell(cols, key_col, row)?;
-        if is_sentinel(key) {
-            return Some(());
-        }
-        if map.lookup(state, key, cx).ok()?.is_none() {
+        let is_new = match (lookup, key) {
+            (Lookup::Rows(map), ArenaKey::One(col)) => {
+                let key = cell(cols, col, row)?;
+                if is_sentinel(key) {
+                    return Some(());
+                }
+                map.lookup(state, key, cx).ok()?.is_none()
+            }
+            (Lookup::Pairs(map), ArenaKey::Pair(col1, col2)) => {
+                let (key1, key2) = (cell(cols, col1, row)?, cell(cols, col2, row)?);
+                map.lookup(state, key1, key2, cx).ok()?.is_none()
+            }
+            _ => return None,
+        };
+        if is_new {
             d.units += 1;
         }
         for array in 0..num_arrays {
             let base = arrays_at + 1 + 3 * array;
             let (offsets, field) = (*o.get(base)?, *o.get(base + 2)?);
             let kind =
-                StructFieldType::from_u8(map.field_type_byte(state, u8::try_from(field).ok()?))?;
+                StructFieldType::from_u8(rows.field_type_byte(state, u8::try_from(field).ok()?))?;
             let start = cell(cols, offsets, row)?;
             let end = cell(cols, offsets, row.checked_add(1)?)?;
             let len = end.checked_sub(start)?;
@@ -1097,6 +1257,65 @@ fn arena_demand<I: KeyIndex, S: InternBytes + ?Sized>(
         }
         Some(())
     })
+}
+
+/// The operands of a counts fold its tier-2 demand reads.
+#[derive(Clone, Copy)]
+struct CountsCols {
+    key: u32,
+    field: u32,
+    init_offsets: u32,
+}
+
+/// A counts fold's rows and arena bytes from the rows: a row for each key the
+/// slot lacks, and its init frame for each row whose field holds no frame yet
+/// (execution copies the init frame there; a held frame folds in place). A
+/// key absent before the batch is charged once per row naming it, as every
+/// other row-read bound.
+#[allow(clippy::too_many_arguments)]
+fn counts_demand<I: KeyIndex, S: InternBytes + ?Sized>(
+    state: &[u8],
+    lookup: &Lookup<'_, I>,
+    domain: &Domain<'_>,
+    cols: &[&[u8]],
+    batch_len: u32,
+    op: CountsCols,
+    d: &mut Demand,
+    cx: &mut KeyCx<'_, I, S>,
+) -> Option<()> {
+    // Execution refuses a counts fold over another slot kind; the dry run
+    // reports it.
+    let Lookup::Rows(map) = lookup else {
+        d.opaque = true;
+        return Some(());
+    };
+    let field = u8::try_from(op.field).ok()?;
+    for_rows(domain, cols, batch_len, &mut |row| {
+        let key = cell(cols, op.key, row)?;
+        if is_sentinel(key) {
+            return Some(());
+        }
+        let held = match map.lookup(state, key, cx).ok()? {
+            Some(pos) => map.arena_field(state, pos, field).ok()?.is_some(),
+            None => {
+                d.units += 1;
+                false
+            }
+        };
+        if !held {
+            let start = cell(cols, op.init_offsets, row)?;
+            let end = cell(cols, op.init_offsets, row.checked_add(1)?)?;
+            d.bytes = d.bytes.saturating_add(u64::from(end.checked_sub(start)?));
+        }
+        Some(())
+    })
+}
+/// The key columns of an arena-writing upsert: a one-key map's, or a
+/// two-key map's pair.
+#[derive(Clone, Copy)]
+enum ArenaKey {
+    One(u32),
+    Pair(u32, u32),
 }
 
 /// The inputs of the row-count bound.
@@ -1174,7 +1393,9 @@ impl Tier1<'_> {
             Effect::Key { col, .. } | Effect::Routed { col, .. } => {
                 self.executions(whole_batch, Some(col))
             }
-            Effect::Pair { col1, .. } => self.executions(whole_batch, Some(col1)),
+            Effect::Pair { col1, .. } | Effect::PairArena { col1, .. } => {
+                self.executions(whole_batch, Some(col1))
+            }
             _ => self.executions(whole_batch, None),
         };
         let d = &mut demand[usize::try_from(slot).ok()?];
@@ -1189,10 +1410,15 @@ impl Tier1<'_> {
             // because the bound's two bytes per member already cover every
             // shape tried, but the bound's soundness argument is per term.
             (Effect::Remove { .. }, Some(n)) => d.touches = d.touches.saturating_add(n),
-            (Effect::Arena { col, .. }, _) => {
+            (
+                Effect::Arena { col: key, .. }
+                | Effect::PairArena { col1: key, .. }
+                | Effect::Counts { col: key, .. },
+                _,
+            ) => {
                 // Rows are bounded like any key; the array bytes need rows.
                 d.rows = true;
-                if let Some(n) = self.executions(whole_batch, Some(col)) {
+                if let Some(n) = self.executions(whole_batch, Some(key)) {
                     d.units = d.units.saturating_add(n);
                 }
             }

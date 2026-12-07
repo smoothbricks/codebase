@@ -48,6 +48,8 @@ use cowshed_core::runtime::supervisor::{
 
 #[path = "support/calm_pressure.rs"]
 mod calm_pressure;
+#[path = "support/host_process_sink.rs"]
+mod host_process_sink;
 #[path = "support/other_build_supervisor.rs"]
 mod other_build_supervisor;
 #[path = "support/publication.rs"]
@@ -165,7 +167,6 @@ impl RunningProcess for FakeProcess {
         None
     }
 
-    #[cfg(target_os = "macos")]
     fn observations(&self) -> Option<&cowshed_core::runtime::process_monitor::ProcessMonitor> {
         None
     }
@@ -529,7 +530,7 @@ fn config(root: &TempRoot) -> WorkspaceSupervisorConfig {
             workspace_mount: workspace_root,
             exec_temp_dir: PathBuf::from("/tmp/cowshed-exec"),
             store_root: root.join("store"),
-            port_block: PortBlock::new(49_136, 16).unwrap(),
+            port_block: Some(PortBlock::new(49_136, 16).unwrap()),
             retained_port_blocks: Vec::new(),
             mode: cowshed_core::sandbox::RunSandboxMode::ReadWrite,
             grants: SandboxGrants::default(),
@@ -565,7 +566,11 @@ fn config(root: &TempRoot) -> WorkspaceSupervisorConfig {
         job_sampling: cowshed_core::runtime::supervisor::JobSamplingPolicy::default(),
         build_volume_released: None,
         memory_pressure: calm_pressure::calm(),
+        #[cfg(target_os = "macos")]
+        host_cpu: cowshed_core::host_cpu::Source::Kernel,
         nx_daemon_idle: cowshed_core::runtime::supervisor::NxDaemonIdle::DEFAULT,
+        scratch: None,
+        host_job_path: cowshed_core::runtime::HostJobPath::Host,
     }
 }
 
@@ -761,6 +766,7 @@ fn request(stdin: StdinSource) -> ExecRequest {
         stderr_copy: None,
         admission_key: None,
         class: ExecClass::Background,
+        lander: None,
         want: None,
         hold: false,
         scope: ExecScope::Workspace,
@@ -1479,7 +1485,7 @@ async fn each_job_runs_with_the_build_volume_it_was_admitted_with() {
         assert_eq!(granted(&first_spawn, mode), Some(before.clone()));
         assert_eq!(granted(&second_spawn, mode), Some(adopted.clone()));
     }
-    let binding = |volume: &Path| OsString::from(format!("BUILD_VOLUME={}", volume.display()));
+    // What a launch binds as its build volume, beside its file: its identity names both.
     let (_, first_profile) = first_spawn.request.policy.child(RunSandboxMode::ReadWrite);
     let (_, second_profile) = second_spawn.request.policy.child(RunSandboxMode::ReadWrite);
     assert_eq!(
@@ -1487,12 +1493,13 @@ async fn each_job_runs_with_the_build_volume_it_was_admitted_with() {
         second_profile.text(),
         "a pivot binds the new volume to the same profile"
     );
-    let first_args = first_profile.launch().unwrap().args();
-    let second_args = second_profile.launch().unwrap().args();
-    assert!(first_args.contains(&binding(&before)));
-    assert!(!first_args.contains(&binding(&adopted)));
-    assert!(second_args.contains(&binding(&adopted)));
-    assert!(!second_args.contains(&binding(&before)));
+    let first_launch = first_profile.launch().unwrap();
+    let second_launch = second_profile.launch().unwrap();
+    assert_eq!(first_launch.file(), second_launch.file());
+    assert!(first_launch.identity().contains(&before.as_os_str()));
+    assert!(!first_launch.identity().contains(&adopted.as_os_str()));
+    assert!(second_launch.identity().contains(&adopted.as_os_str()));
+    assert!(!second_launch.identity().contains(&before.as_os_str()));
     // A checkout that links no volume grants none.
     let third = h
         .handle
@@ -1667,14 +1674,147 @@ async fn disconnect_does_not_cancel_background_process() {
 /// reported drop spawns the background job, whose stderr names its wait.
 #[tokio::test]
 async fn a_background_start_waits_for_the_reported_drop_and_a_gate_does_not() {
+    use cowshed_core::host_pressure::PSI_SOME_AVG10_LIMIT;
+    use cowshed_gateway_types::host_status::{CentiPercent, DarwinPressureLevel, MemoryPressure};
+
+    verify_pressure_hold(
+        MemoryPressure::Darwin {
+            level: DarwinPressureLevel::Warning,
+        },
+        MemoryPressure::Darwin {
+            level: DarwinPressureLevel::Normal,
+        },
+        "job.admission.memory.darwin.warning",
+        None,
+    )
+    .await;
+    let psi = |centi| MemoryPressure::Psi {
+        some_avg10: CentiPercent::new(centi).expect("fixture PSI in hundredths of a percent"),
+    };
+    verify_pressure_hold(
+        psi(PSI_SOME_AVG10_LIMIT + 1),
+        psi(PSI_SOME_AVG10_LIMIT),
+        "job.admission.memory.psi",
+        Some(PSI_SOME_AVG10_LIMIT + 1),
+    )
+    .await;
+}
+
+/// A follow opened while a background job is queued behind memory pressure must end once the
+/// job is terminal (07_api.md "job.logs").
+#[tokio::test]
+async fn a_follow_opened_while_queued_behind_memory_pressure_ends_at_terminal() {
     use cowshed_core::host_pressure::{Reading, Source};
     use cowshed_gateway_types::host_status::{DarwinPressureLevel, MemoryPressure};
-    let level = |level| Reading::Known(MemoryPressure::Darwin { level });
-    let (pressure, reports) = tokio::sync::watch::channel(level(DarwinPressureLevel::Warning));
-    let root = workspace_root(&temp_parent::scratch_parent(), "test-workspace");
+
+    let (pressure, reports) = tokio::sync::watch::channel(Reading::Known(MemoryPressure::Darwin {
+        level: DarwinPressureLevel::Warning,
+    }));
+    let root = workspace_root(&temp_parent::scratch_parent(), "follow-queued");
     let mut h = harness_with_config(
         WorkspaceSupervisorConfig {
             memory_pressure: Source::Driven(reports),
+            ..config(&root)
+        },
+        1,
+        1024,
+        false,
+        false,
+    );
+    let held = h
+        .handle
+        .exec(
+            None,
+            None,
+            request(StdinSource::Empty),
+            AdmissionSource::Worker,
+        )
+        .await
+        .unwrap();
+
+    let first = h
+        .handle
+        .log_read(held, StreamKind::Stderr, 0, true)
+        .await
+        .unwrap();
+    let first_text = String::from_utf8_lossy(&first.bytes);
+    assert!(
+        first_text.contains("cowshed: jobserver wait start queue=memory pressure=level=warning\n"),
+        "{first_text:?}"
+    );
+    assert!(!first.eof);
+
+    // Start the second follow read while the job is still queued and prove it has reached the
+    // supervisor actor before releasing pressure (one round-trip `info` ordered behind it).
+    let (parked_tx, parked_rx) = tokio::sync::oneshot::channel();
+    let follow_handle = h.handle.clone();
+    let follower = tokio::spawn(async move {
+        let mut offset = first.next_offset;
+        let mut rest = Vec::new();
+        let mut second =
+            std::pin::pin!(follow_handle.log_read(held, StreamKind::Stderr, offset, true));
+        let mut first_chunk = None;
+        tokio::select! {
+            biased;
+            chunk = &mut second => first_chunk = Some(chunk.unwrap()),
+            () = tokio::task::yield_now() => {}
+        }
+        let _ = parked_tx.send(());
+        let mut chunk = match first_chunk {
+            Some(chunk) => chunk,
+            None => second.await.unwrap(),
+        };
+        loop {
+            rest.extend_from_slice(&chunk.bytes);
+            offset = chunk.next_offset;
+            if chunk.eof {
+                return rest;
+            }
+            chunk = follow_handle
+                .log_read(held, StreamKind::Stderr, offset, true)
+                .await
+                .unwrap();
+        }
+    });
+    parked_rx.await.unwrap();
+    assert_eq!(h.handle.info(held).await.unwrap().state, JobState::Queued);
+
+    pressure.send_replace(Reading::Known(MemoryPressure::Darwin {
+        level: DarwinPressureLevel::Normal,
+    }));
+    let spawned = h.spawned.recv().await.unwrap();
+    assert_eq!(spawned.request.job_id, held);
+    complete(&spawned, b"ran\n", b"", ExitStatus::Exited { code: 0 }).await;
+    assert_eq!(h.handle.wait(held).await.unwrap().state, JobState::Exited);
+
+    // A follow that never saw the terminal would never end: the leg's no-progress bound decides it.
+    let rest = follower
+        .await
+        .expect("the follow opened while queued ends once the job is terminal");
+    let rest_text = String::from_utf8_lossy(&rest);
+    assert!(
+        rest_text.contains("cowshed: jobserver wait done elapsed=")
+            && rest_text.contains("status=ok\n"),
+        "{rest_text:?}"
+    );
+}
+
+async fn verify_pressure_hold(
+    held_pressure: cowshed_gateway_types::host_status::MemoryPressure,
+    released_pressure: cowshed_gateway_types::host_status::MemoryPressure,
+    reason: &str,
+    psi_avg10_centi: Option<u16>,
+) {
+    use cowshed_core::host_pressure::{Reading, Source};
+
+    let (pressure, reports) = tokio::sync::watch::channel(Reading::Known(held_pressure));
+    let root = workspace_root(&temp_parent::scratch_parent(), "test-workspace");
+    let telemetry = root.join("telemetry");
+    std::fs::create_dir(&telemetry).expect("create the pressure fixture's observation directory");
+    let mut h = harness_with_config(
+        WorkspaceSupervisorConfig {
+            memory_pressure: Source::Driven(reports),
+            telemetry_root: Some(telemetry.clone()),
             ..config(&root)
         },
         1,
@@ -1712,7 +1852,7 @@ async fn a_background_start_waits_for_the_reported_drop_and_a_gate_does_not() {
         "the background start is held"
     );
 
-    pressure.send_replace(level(DarwinPressureLevel::Normal));
+    pressure.send_replace(Reading::Known(released_pressure));
     let second = h.spawned.recv().await.unwrap();
     assert_eq!(second.request.job_id, held);
     complete(&second, b"", b"", ExitStatus::Exited { code: 0 }).await;
@@ -1729,6 +1869,27 @@ async fn a_background_start_waits_for_the_reported_drop_and_a_gate_does_not() {
             && stderr.contains("cowshed: jobserver wait done elapsed=")
             && stderr.ends_with(" status=ok\n"),
         "{stderr}"
+    );
+    h.handle
+        .trace_health()
+        .await
+        .expect("seal the pressure wait's job span");
+    assert_eq!(
+        admission_notes(&telemetry, held),
+        [
+            (
+                reason.to_owned(),
+                AdmissionFacts {
+                    psi_avg10_centi,
+                    ..AdmissionFacts::default()
+                },
+            ),
+            (
+                "job.admission.jobserver-setup".to_owned(),
+                AdmissionFacts::default()
+            ),
+        ],
+        "one real hold uses the pressure it evaluated, followed by jobserver setup"
     );
 }
 
@@ -1747,7 +1908,13 @@ say() {
 case "$1" in
 settings) exit 0 ;;
 stats)
-  printf '{"version":2,"scheduler":{"activity":[]}}\n'
+  if [ -r "$HOME/stats.json" ]; then
+    while IFS= read -r line; do
+      printf '%s\n' "$line"
+    done < "$HOME/stats.json"
+  else
+    printf '{"version":2,"scheduler":{"activity":[]}}\n'
+  fi
   exit 0
   ;;
 reserve) shift ;;
@@ -1976,6 +2143,14 @@ impl TestMbx {
             .map(str::to_owned)
             .collect()
     }
+
+    /// Replace the JSON payload `stats --scheduler --json --activity` prints.
+    fn set_stats_json(&self, json: &str) {
+        let tmp = self.home.join("stats.json.tmp");
+        let target = self.home.join("stats.json");
+        std::fs::write(&tmp, format!("{json}\n")).expect("write test mbx stats temp");
+        std::fs::rename(&tmp, &target).expect("publish test mbx stats");
+    }
 }
 
 /// A test that lets go of its mbx -- at its end, or as a panic unwinds -- leaves no stand-in
@@ -2087,6 +2262,9 @@ async fn finish(h: &Harness, spawned: &Spawned) {
 async fn a_held_exec_waits_for_its_grant() {
     let (mut supervisor_config, _root) =
         isolated_config(&temp_parent::scratch_parent(), "held-exec");
+    let telemetry = supervisor_config.workspace_root.join("telemetry");
+    std::fs::create_dir(&telemetry).expect("create the pool fixture's observation directory");
+    supervisor_config.telemetry_root = Some(telemetry.clone());
     let mut mbx = TestMbx::install(&mut supervisor_config);
     let mut h = harness_with_config(supervisor_config, 1, 1024, false, false);
     // A hold asks for `min(want, cores)` and mbx grants as many as are free, so on any host the
@@ -2206,6 +2384,48 @@ async fn a_held_exec_waits_for_its_grant() {
         mbx.log(),
         mbx.heard,
         "the program logged exactly what the test heard"
+    );
+    h.handle
+        .trace_health()
+        .await
+        .expect("seal the pool wait's job spans");
+    let request_facts = |asked| AdmissionFacts {
+        pool_cpus: Some(u64::try_from(asked).expect("the requested cores fit their trace column")),
+        pool_priority: Some("low".to_owned()),
+        ..AdmissionFacts::default()
+    };
+    assert_eq!(
+        admission_notes(&telemetry, a),
+        [
+            (
+                "job.admission.pool-reserving".to_owned(),
+                request_facts(asked_a),
+            ),
+            (
+                "job.admission.jobserver-setup".to_owned(),
+                AdmissionFacts::default()
+            ),
+        ],
+        "an empty checkout lane reserves without a fictitious local queue wait"
+    );
+    let reserve = request_facts(asked_b);
+    assert_eq!(
+        admission_notes(&telemetry, b),
+        [
+            (
+                "job.admission.pool-pending".to_owned(),
+                AdmissionFacts {
+                    pool_ahead: Some(1),
+                    ..reserve.clone()
+                },
+            ),
+            ("job.admission.pool-reserving".to_owned(), reserve),
+            (
+                "job.admission.jobserver-setup".to_owned(),
+                AdmissionFacts::default()
+            ),
+        ],
+        "the second hold was queued in checkout, then at the pool, then admitted once"
     );
 }
 
@@ -3653,7 +3873,9 @@ async fn a_supervisor_serves_and_carries_the_groups_its_predecessor_left_unresol
         format!(r#"{{"supervisor":1,"groups":[{{"jobId":9,"pgid":{pgid},"leaderStart":null}}]}}"#),
     )
     .unwrap();
-    let inherited = cowshed_core::runtime::job_groups::take_lost(&ledger, Duration::ZERO).unwrap();
+    let inherited = cowshed_core::runtime::job_groups::take_lost(&ledger, Duration::ZERO)
+        .unwrap()
+        .unresolved;
     assert_eq!(inherited.len(), 1);
     supervisor_config.group_ledger = Some(ledger.clone());
     supervisor_config.inherited_groups = inherited;
@@ -6854,7 +7076,6 @@ impl RunningProcess for WarmProcess {
         None
     }
 
-    #[cfg(target_os = "macos")]
     fn observations(&self) -> Option<&cowshed_core::runtime::process_monitor::ProcessMonitor> {
         None
     }
@@ -8414,6 +8635,9 @@ fn nx_project_with_config(
     // process-table walks, whose cost grows with the host's process count (one ran past a land
     // gate's 180 s progress bound). Sampling at the probe cadence keeps the steps few.
     supervisor_config.job_sampling.cpu_sample_period = NX_PROBES;
+    // Pin the host job PATH empty so the fixture observes only its own `.cowshed` tools and never
+    // a `node` installed in the runner's system profile (e.g. `/run/current-system/sw/bin/node`).
+    supervisor_config.host_job_path = cowshed_core::runtime::HostJobPath::Pinned(Vec::new());
     std::fs::write(supervisor_config.workspace_root.join("nx.json"), "{}").unwrap();
     let node = fixture_node(&supervisor_config.workspace_root);
     std::fs::create_dir_all(node.parent().unwrap()).unwrap();
@@ -8874,7 +9098,7 @@ async fn the_keepers_own_successor_coming_up_is_no_use_of_the_shed() {
     h.handle.wait(successor.request.job_id).await.unwrap();
     pass_idle(&h, NX_IDLE - died_after + NX_PROBES).await;
     assert!(
-        !running_after_probe(&h, &mut daemon).await,
+        stopped_after_probe(&h, &mut daemon).await,
         "the shed's bound runs from its last real use, not from its keeper's successor coming up"
     );
     pass_idle(&h, NX_PROBES).await;
@@ -8952,6 +9176,17 @@ impl LiveDaemon {
     /// Whether the stand-in still runs: stopping it is what the keeper does to an idle daemon.
     fn running(&mut self) -> bool {
         self.process.try_wait().unwrap().is_none()
+    }
+
+    /// Whether the keeper's stop ended the stand-in. The stop waits on kqueue's NOTE_EXIT, and XNU
+    /// posts NOTE_EXIT before the exiting process can be reaped (bsd/kern/kern_exit.c `proc_exit`:
+    /// `proc_knote(p, NOTE_EXIT | …)`, then later `p->p_stat = SZOMB`), so a WNOHANG `try_wait`
+    /// right after the probe can still see it running under load. The bounded reap ends that window,
+    /// and its end says who ended it: the reap closes `cat`'s stdin, which ends a stand-in the keeper
+    /// left alone with a plain exit, so only SIGTERM says the keeper stopped it.
+    fn stopped_by_keeper(&mut self) -> bool {
+        use std::os::unix::process::ExitStatusExt as _;
+        self.process.wait_bounded().unwrap().signal() == Some(libc::SIGTERM)
     }
 }
 
@@ -9031,7 +9266,6 @@ async fn nx_retirement_policy_preserves_foreign_nominees_but_retires_owned_jobs_
             None
         }
 
-        #[cfg(target_os = "macos")]
         fn observations(&self) -> Option<&cowshed_core::runtime::process_monitor::ProcessMonitor> {
             None
         }
@@ -9267,6 +9501,13 @@ async fn running_after_probe(h: &Harness, daemon: &mut LiveDaemon) -> bool {
     daemon.running()
 }
 
+/// Whether the keeper's probe in flight stopped `daemon` ([`running_after_probe`]'s converse,
+/// proven by the reap [`LiveDaemon::stopped_by_keeper`] takes, not by a check that races the exit).
+async fn stopped_after_probe(h: &Harness, daemon: &mut LiveDaemon) -> bool {
+    h.handle.nx_daemon_keeper().await.unwrap();
+    daemon.stopped_by_keeper()
+}
+
 async fn shed_with_live_nx_daemon(name: &str) -> (Harness, LiveDaemon, PathBuf, TempRoot) {
     shed_with_live_nx_daemon_publishing_after(name, Duration::ZERO).await
 }
@@ -9347,7 +9588,7 @@ async fn a_shed_stops_its_idle_nx_daemon_and_starts_another_only_for_a_job() {
     assert!(daemon.running(), "a daemon is kept for the whole interval");
     tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(
-        !running_after_probe(&h, &mut daemon).await,
+        stopped_after_probe(&h, &mut daemon).await,
         "the idle daemon is stopped"
     );
     assert!(
@@ -9413,7 +9654,7 @@ async fn a_shed_keeps_its_nx_daemon_while_a_job_runs() {
     assert!(daemon.running(), "the interval starts when the job ends");
     tokio::time::sleep(Duration::from_secs(10)).await;
     assert!(
-        !running_after_probe(&h, &mut daemon).await,
+        stopped_after_probe(&h, &mut daemon).await,
         "the daemon stops once the shed is idle"
     );
 }
@@ -9446,7 +9687,7 @@ async fn a_jobs_idle_interval_starts_once_its_end_has_concluded() {
     );
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert!(
-        !running_after_probe(&h, &mut daemon).await,
+        stopped_after_probe(&h, &mut daemon).await,
         "the daemon stops once the shed is idle"
     );
 }
@@ -9474,7 +9715,7 @@ async fn a_shed_s_ledger_alone_says_it_is_in_use_and_its_supervisor_answers_thro
     tokio::time::sleep(Duration::from_secs(60)).await;
     let walked = cowshed_core::build_volume::nx::process_table_walks() - walks;
     assert!(
-        !running_after_probe(&h, &mut daemon).await,
+        stopped_after_probe(&h, &mut daemon).await,
         "a client the ledger does not hold keeps no daemon"
     );
     assert_eq!(
@@ -9527,7 +9768,7 @@ async fn a_shed_supervisor_is_idle_only_once_its_nx_daemon_is_gone() {
         "a live daemon is something to come back for"
     );
     tokio::time::sleep(NX_IDLE + Duration::from_secs(60)).await;
-    assert!(!running_after_probe(&h, &mut daemon).await);
+    assert!(stopped_after_probe(&h, &mut daemon).await);
     assert!(
         h.handle.idle().await.unwrap(),
         "no job, no session and no daemon: nothing is left"
@@ -9652,20 +9893,19 @@ async fn nx_daemon_restart_follows_a_build_volume_swap_without_an_exec() {
         assert_eq!(first_config.build_volume_mount.as_ref(), Some(&before));
         assert_eq!(second_config.build_volume_mount.as_ref(), Some(&adopted));
         assert_eq!(first_profile.text(), second_profile.text());
-        let binding = |volume: &Path| OsString::from(format!("BUILD_VOLUME={}", volume.display()));
         assert!(
             first_profile
                 .launch()
                 .unwrap()
-                .args()
-                .contains(&binding(&before))
+                .identity()
+                .contains(&before.as_os_str())
         );
         assert!(
             second_profile
                 .launch()
                 .unwrap()
-                .args()
-                .contains(&binding(&adopted))
+                .identity()
+                .contains(&adopted.as_os_str())
         );
     }
     complete(&second, b"", b"", ExitStatus::Exited { code: 0 }).await;
@@ -9743,6 +9983,38 @@ async fn a_shed_with_no_node_refuses_its_nx_daemon_with_its_enoent_named_until_o
     h.handle.wait(start.request.job_id).await.unwrap();
 }
 
+//#region smoo/cowshed!n/land-helper-runtime
+/// A land's Nx helpers run the runtime the landing workspace's jobs reach (16_build_volumes.md,
+/// Land 5.3). In a shell-less Bun workspace whose tools hold `bun` and no `node`, that is its
+/// `bun`, by its absolute path, where a literal `node` never started; once a `node` lies on the
+/// same PATH, the `node`, as every helper ran before.
+#[tokio::test(start_paused = true)]
+async fn a_shell_less_bun_workspace_runs_its_land_helpers_with_its_bun() {
+    let (supervisor_config, _root) = nx_project("bun-only");
+    let project = supervisor_config.workspace_root.clone();
+    let node = fixture_node(&project);
+    std::fs::remove_file(&node).unwrap();
+    let bun = project.join(".cowshed/tools/manager-bin/bun");
+    let executable = <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755);
+    std::fs::create_dir_all(bun.parent().unwrap()).unwrap();
+    std::fs::write(&bun, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&bun, executable.clone()).unwrap();
+    let h = harness_with_config(supervisor_config, 1, 1024, false, false);
+
+    assert_eq!(
+        h.handle.script_runtime().await.unwrap(),
+        CommandArg::from(bun.into_os_string())
+    );
+
+    std::fs::write(&node, b"#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&node, executable).unwrap();
+    assert_eq!(
+        h.handle.script_runtime().await.unwrap(),
+        CommandArg::from(node.into_os_string())
+    );
+}
+//#endregion smoo/cowshed!n/land-helper-runtime
+
 /// The unattributed-usage cells of a sealed job-span row: null on every row but that one.
 #[derive(Debug, Default, Eq, PartialEq)]
 struct Unattributed {
@@ -9752,6 +10024,14 @@ struct Unattributed {
     source: Option<String>,
     coverage: Option<String>,
     gap_pid: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct AdmissionFacts {
+    psi_avg10_centi: Option<u16>,
+    pool_cpus: Option<u64>,
+    pool_priority: Option<String>,
+    pool_ahead: Option<u64>,
 }
 
 /// One row of a sealed job-span segment, decoded from the columns a reader of lmao's trace
@@ -9771,6 +10051,7 @@ struct JobSpanRow {
     w3c_span_id: u64,
     job_state: Option<String>,
     unattributed: Unattributed,
+    admission: AdmissionFacts,
 }
 
 /// Every job-span segment under `telemetry`, in the order its writer sealed them: its name and its
@@ -9822,6 +10103,11 @@ fn job_spans(telemetry: &Path) -> Vec<(String, JobSpanRow)> {
             };
             let number =
                 |name: &str, row: usize| column(name).as_primitive::<UInt64Type>().value(row);
+            let optional_number = |name: &str, row: usize| {
+                let column = column(name);
+                let values = column.as_primitive::<UInt64Type>();
+                values.is_valid(row).then(|| values.value(row))
+            };
             let entry_types = column("entry_type");
             let entry_types = entry_types.as_dictionary::<UInt8Type>();
             let span_ids = column("span_id");
@@ -9845,6 +10131,9 @@ fn job_spans(telemetry: &Path) -> Vec<(String, JobSpanRow)> {
             };
             let gap_pid = column("unattributed_gap_pid");
             let gap_pid = gap_pid.as_primitive::<UInt32Type>();
+            let admission_psi = column("admission_psi_avg10_centi");
+            let admission_psi = admission_psi.as_primitive::<UInt16Type>();
+            let admission_priority = column("admission_pool_priority");
             (0..batch.num_rows())
                 .map(|row| {
                     let span = JobSpanRow {
@@ -9872,10 +10161,31 @@ fn job_spans(telemetry: &Path) -> Vec<(String, JobSpanRow)> {
                             coverage: enum_text("unattributed_coverage", row),
                             gap_pid: gap_pid.is_valid(row).then(|| gap_pid.value(row)),
                         },
+                        admission: AdmissionFacts {
+                            psi_avg10_centi: admission_psi
+                                .is_valid(row)
+                                .then(|| admission_psi.value(row)),
+                            pool_cpus: optional_number("admission_pool_cpus", row),
+                            pool_priority: admission_priority
+                                .is_valid(row)
+                                .then(|| text("admission_pool_priority", row)),
+                            pool_ahead: optional_number("admission_pool_ahead", row),
+                        },
                     };
                     (name.clone(), span)
                 })
                 .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+fn admission_notes(telemetry: &Path, job: JobId) -> Vec<(String, AdmissionFacts)> {
+    job_spans(telemetry)
+        .into_iter()
+        .filter(|(_, row)| row.job_id == job.get() && row.message.starts_with("job.admission."))
+        .map(|(_, row)| {
+            assert_eq!((row.entry_type.as_str(), row.job_state), ("info", None));
+            (row.message, row.admission)
         })
         .collect()
 }
@@ -9946,6 +10256,7 @@ fn expected_span(
         w3c_span_id: u64::from_str_radix(job.trace.span_id.as_str(), 16).unwrap(),
         job_state: job_state.map(str::to_owned),
         unattributed: Unattributed::default(),
+        admission: AdmissionFacts::default(),
     };
     let unattributed = job
         .resources
@@ -9957,6 +10268,7 @@ fn expected_span(
         });
     [
         Some(row("span-start", "cowshed.job", None)),
+        Some(row("info", "job.admission.jobserver-setup", None)),
         unattributed,
         Some(row(entry_type, "cowshed.job", Some(state))),
     ]
@@ -10161,7 +10473,11 @@ async fn a_refused_job_span_is_counted_and_never_fails_its_job() {
     let info = h.handle.wait(job).await.unwrap();
     assert_eq!(info.state, JobState::Exited);
     let health = h.handle.trace_health().await.unwrap();
-    assert_eq!((health.recorded, health.failed), (0, 2), "{health:?}");
+    assert_eq!(
+        (health.recorded, health.failed),
+        (0, 3),
+        "start, jobserver setup, and end were each refused: {health:?}"
+    );
     assert!(
         health
             .last_failure
@@ -10758,30 +11074,32 @@ async fn a_job_span_states_the_admission_host_and_the_terminal_sample_s_host() {
         .iter()
         .flat_map(|(_, batch)| (0..batch.num_rows()).map(move |row| (batch, row)))
         .collect::<Vec<_>>();
-    assert_eq!(
-        rows.len(),
-        3,
-        "a start row, the unattributed usage its terminal sample states -- a polled census never covers the whole tree -- and an end row"
-    );
+    let [start, setup, unattributed, end] = rows.as_slice() else {
+        panic!(
+            "expected the start, jobserver setup, unattributed census usage, and end; got {} rows",
+            rows.len()
+        );
+    };
     // The start row's host lies between independent reads taken around admission.
     let milli = |host| HostColumns::of(host).expect("a host in range");
     let (low, high) = (
         milli(before).load1_milli.min(milli(after).load1_milli),
         milli(before).load1_milli.max(milli(after).load1_milli),
     );
-    let (start_load, start_cores, start_workspace, start_build) = facts(rows[0]);
+    let (start_load, start_cores, start_workspace, start_build) = facts(*start);
     assert!(
         start_load.is_some_and(|load| (low..=high).contains(&load)),
         "start load {start_load:?} outside {low}..={high}"
     );
     assert_eq!(start_cores, Some(before.cores.get()));
     assert_eq!((start_workspace, start_build), (None, None));
-    // The unattributed-usage row states no host or volume fact of its own.
-    assert_eq!(facts(rows[1]), (None, None, None, None));
+    // Neither info row states a host or volume fact of its own.
+    assert_eq!(facts(*setup), (None, None, None, None));
+    assert_eq!(facts(*unattributed), (None, None, None, None));
     // The end row is the terminal sample's host, and no volume change it did not state.
     let host = milli(terminal.host);
     assert_eq!(
-        facts(rows[2]),
+        facts(*end),
         (Some(host.load1_milli), Some(host.cores), None, None)
     );
 }
@@ -10853,7 +11171,11 @@ async fn cpu_the_observed_processes_never_counted_is_the_job_span_s_unattributed
         "the trace health counts the job segments sealed, not their rows"
     );
     let rows = job_spans(&telemetry);
-    let stated = &rows[1].1;
+    let stated = rows
+        .iter()
+        .map(|(_, row)| row)
+        .find(|row| row.message == "job.unattributed")
+        .expect("the exact job span includes its terminal reconciliation row");
     assert_eq!(
         (stated.entry_type.as_str(), stated.message.as_str()),
         ("info", "job.unattributed")
@@ -12319,4 +12641,3253 @@ fn census() -> cowshed_core::census::CensusScope {
         cowshed_os::namespace::HostNamespace::Test(namespace),
         std::sync::Arc::from(std::path::Path::new("/var/empty")),
     )
+}
+
+/// Land's gate token withdrawal, macOS `PRIO_DARWIN_BG` fallback, recovery, and silence-bound
+/// restoration (05_gateway.md "A land's gate takes tokens back"), tested against the real
+/// `WorkspaceSupervisor` and a stand-in gateway speaking the typed `gate-watch` protocol.
+mod land_gate_priority {
+    use super::*;
+    use cowshed_core::api::JobLander;
+    use cowshed_core::gate_watch::{GATE_WATCH_OP, GateWatchEvent, GateWatchOpen, GateWatchState};
+    use cowshed_core::runtime::supervisor_socket;
+    use cowshed_os::deadline;
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+    use tokio::net::UnixListener;
+    use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
+
+    /// Await `fut` bounded by the test no-progress backstop
+    /// (`cowshed_os::test_backstop::NO_PROGRESS`).
+    async fn within_backstop<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
+        match tokio::time::timeout(cowshed_os::test_backstop::NO_PROGRESS, fut).await {
+            Ok(value) => value,
+            Err(_) => panic!(
+                "{what} did not happen within the test backstop ({:?})",
+                cowshed_os::test_backstop::NO_PROGRESS
+            ),
+        }
+    }
+
+    /// Shared stand-in gateway speaking the typed `gate-watch` wire protocol at
+    /// `<store_root>/gateway.sock`.
+    struct StandInGateway {
+        events: mpsc::UnboundedReceiver<GateWatchEvent>,
+        silent: Arc<std::sync::atomic::AtomicBool>,
+        active_tx: watch::Sender<(bool, u64)>,
+        state: Arc<Mutex<StandInState>>,
+        connections: Arc<std::sync::atomic::AtomicUsize>,
+        shutdown_tx: watch::Sender<bool>,
+        socket_path: PathBuf,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    #[derive(Default)]
+    struct StandInState {
+        next_conn_id: u64,
+        active_jobs: BTreeSet<(u64, u64)>,
+        seq: u64,
+        ledgers: Vec<Option<PathBuf>>,
+    }
+
+    impl StandInGateway {
+        fn start(store_root: &Path) -> Self {
+            std::fs::create_dir_all(store_root).expect("create fixture store root");
+            let socket = store_root.join(cowshed_core::storage::bootstrap::GATEWAY_SOCKET_NAME);
+            let _ = std::fs::remove_file(&socket);
+            let listener = UnixListener::bind(&socket).expect("bind stand-in gateway socket");
+            let (events_tx, events_rx) = mpsc::unbounded_channel();
+            let silent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (active_tx, _active_rx) = watch::channel((false, 0_u64));
+            let state = Arc::new(Mutex::new(StandInState::default()));
+            let connections = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+            let heartbeat_wake = Arc::new(Notify::new());
+
+            let task = {
+                let silent = Arc::clone(&silent);
+                let active_tx = active_tx.clone();
+                let state = Arc::clone(&state);
+                let connections = Arc::clone(&connections);
+                let shutdown_tx_loop = shutdown_tx.clone();
+                let heartbeat_wake = Arc::clone(&heartbeat_wake);
+                tokio::spawn(async move {
+                    loop {
+                        let stream = tokio::select! {
+                            accepted = listener.accept() => {
+                                let Ok((stream, _)) = accepted else {
+                                    break;
+                                };
+                                stream
+                            }
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                                continue;
+                            }
+                        };
+                        connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let events_tx = events_tx.clone();
+                        let silent = Arc::clone(&silent);
+                        let active_tx = active_tx.clone();
+                        let mut active_rx = active_tx.subscribe();
+                        let mut conn_shutdown = shutdown_tx_loop.subscribe();
+                        let state = Arc::clone(&state);
+                        let _wake = Arc::clone(&heartbeat_wake);
+                        tokio::spawn(async move {
+                            let (reader, mut writer) = stream.into_split();
+                            let mut lines = BufReader::new(reader).lines();
+                            let Ok(Some(first)) = lines.next_line().await else {
+                                return;
+                            };
+                            let Ok(open) = serde_json::from_str::<GateWatchOpen>(&first) else {
+                                return;
+                            };
+                            if open.op != GATE_WATCH_OP {
+                                return;
+                            }
+                            let (conn_id, initial) = {
+                                let mut guard = state.lock().await;
+                                guard.next_conn_id += 1;
+                                let conn_id = guard.next_conn_id;
+                                guard.ledgers.push(open.ledger);
+                                (conn_id, (!guard.active_jobs.is_empty(), guard.seq))
+                            };
+                            if !silent.load(std::sync::atomic::Ordering::SeqCst) {
+                                let frame = GateWatchState {
+                                    ok: true,
+                                    active: initial.0,
+                                    seq: initial.1,
+                                };
+                                let mut bytes = serde_json::to_vec(&frame).unwrap();
+                                bytes.push(b'\n');
+                                if writer.write_all(&bytes).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let mut beats = deadline::beats();
+                            loop {
+                                tokio::select! {
+                                    _ = conn_shutdown.changed() => {
+                                        if *conn_shutdown.borrow() {
+                                            break;
+                                        }
+                                    }
+                                    line = lines.next_line() => {
+                                        let Ok(Some(line)) = line else {
+                                            break;
+                                        };
+                                        let Ok(event) = serde_json::from_str::<GateWatchEvent>(&line) else {
+                                            break;
+                                        };
+                                        let _ = events_tx.send(event.clone());
+                                        let changed = {
+                                            let mut guard = state.lock().await;
+                                            let before = !guard.active_jobs.is_empty();
+                                            match event {
+                                                GateWatchEvent::GateStart { job_id } => {
+                                                    guard.active_jobs.insert((conn_id, job_id));
+                                                }
+                                                GateWatchEvent::GateEnd { job_id } => {
+                                                    guard.active_jobs.remove(&(conn_id, job_id));
+                                                }
+                                            }
+                                            let after = !guard.active_jobs.is_empty();
+                                            if before != after {
+                                                guard.seq += 1;
+                                                Some((after, guard.seq))
+                                            } else {
+                                                None
+                                            }
+                                        };
+                                        if let Some(next) = changed {
+                                            let _ = active_tx.send(next);
+                                        }
+                                    }
+                                    changed = active_rx.changed() => {
+                                        if changed.is_err() {
+                                            break;
+                                        }
+                                        let (active, seq) = *active_rx.borrow_and_update();
+                                        if !silent.load(std::sync::atomic::Ordering::SeqCst) {
+                                            let frame = GateWatchState { ok: true, active, seq };
+                                            let mut bytes = serde_json::to_vec(&frame).unwrap();
+                                            bytes.push(b'\n');
+                                            if writer.write_all(&bytes).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    _ = beats.tick() => {
+                                        if !silent.load(std::sync::atomic::Ordering::SeqCst) {
+                                            let (active, seq) = *active_rx.borrow();
+                                            let frame = GateWatchState { ok: true, active, seq };
+                                            let mut bytes = serde_json::to_vec(&frame).unwrap();
+                                            bytes.push(b'\n');
+                                            if writer.write_all(&bytes).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            let changed = {
+                                let mut guard = state.lock().await;
+                                let before = !guard.active_jobs.is_empty();
+                                guard.active_jobs.retain(|(owner, _)| *owner != conn_id);
+                                let after = !guard.active_jobs.is_empty();
+                                if before != after {
+                                    guard.seq += 1;
+                                    Some((after, guard.seq))
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(next) = changed {
+                                let _ = active_tx.send(next);
+                            }
+                        });
+                    }
+                })
+            };
+            Self {
+                events: events_rx,
+                silent,
+                active_tx,
+                state,
+                connections,
+                shutdown_tx,
+                socket_path: socket,
+                task,
+            }
+        }
+
+        async fn recv_event(&mut self, what: &str) -> GateWatchEvent {
+            within_backstop(what, self.events.recv())
+                .await
+                .expect("stand-in gateway event channel closed")
+        }
+
+        fn try_recv_event(&mut self) -> Option<GateWatchEvent> {
+            self.events.try_recv().ok()
+        }
+
+        #[allow(dead_code)]
+        fn go_silent(&self) {
+            self.silent.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        #[allow(dead_code)]
+        fn connection_count(&self) -> usize {
+            self.connections.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        #[allow(dead_code)]
+        async fn close(self) {
+            let _ = self.shutdown_tx.send(true);
+            let _ = self.task.await;
+            let _ = std::fs::remove_file(&self.socket_path);
+        }
+
+        #[allow(dead_code)]
+        async fn push_heartbeat(&self) {
+            let mut guard = self.state.lock().await;
+            guard.seq += 1;
+            let active = !guard.active_jobs.is_empty();
+            let seq = guard.seq;
+            drop(guard);
+            let _ = self.active_tx.send((active, seq));
+        }
+    }
+
+    struct GateFixture {
+        handle: WorkspaceSupervisorHandle,
+        gateway: StandInGateway,
+        store_root: PathBuf,
+        telemetry: PathBuf,
+        #[allow(dead_code)]
+        ledger: PathBuf,
+        mbx: Option<TestMbx>,
+        #[allow(dead_code)]
+        _sink_receivers: Option<(
+            mpsc::UnboundedReceiver<ArtifactObservation>,
+            mpsc::UnboundedReceiver<OrderObservation>,
+        )>,
+        root: TempRoot,
+    }
+
+    fn start_fixture(name: &str, with_mbx: bool) -> GateFixture {
+        let (mut config, root) = isolated_config(&temp_parent::canonical_parent(), name);
+        config.default_cwd = None;
+        config.term_grace = Duration::from_secs(1);
+        #[cfg(target_os = "macos")]
+        {
+            config.host_cpu = driven_host_cpu(0).1;
+        }
+        std::fs::create_dir_all(&config.sandbox.home).unwrap();
+        std::fs::create_dir_all(config.workspace_root.join(".cowshed/bin")).unwrap();
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(
+                    config
+                        .workspace_root
+                        .join(cowshed_core::workspace_credentials::WORKSPACE_TOKEN_PATH),
+                )
+                .unwrap()
+                .write_all(
+                    cowshed_gateway_types::WorkspaceToken::from_bytes([7; 32])
+                        .encode()
+                        .as_bytes(),
+                )
+                .unwrap();
+        }
+        let mbx = with_mbx.then(|| TestMbx::install(&mut config));
+        let telemetry = root.join("telemetry");
+        std::fs::create_dir_all(&telemetry).unwrap();
+        let ledger = root.join("supervisor.groups");
+        config.telemetry_root = Some(telemetry.clone());
+        config.group_ledger = Some(ledger.clone());
+        let store_root = config.sandbox.store_root.clone();
+        let gateway = StandInGateway::start(&store_root);
+        let commitments = cowshed_core::runtime::supervisor::CommitmentPublisher::start(
+            Box::new(cowshed_core::storage::audit::NullAuditSink),
+            8,
+        )
+        .unwrap();
+        let artifacts = ArtifactStoreSink::open(
+            config.workspace_root.clone(),
+            &config.owned_repo_ids,
+            &config.authority,
+            config.artifacts.clone(),
+            config.census.clone(),
+        )
+        .unwrap();
+        let handle = WorkspaceSupervisor::start_with_sinks(
+            config,
+            Box::new(super::host_process_sink::HostProcessSpawnSink),
+            Box::new(artifacts),
+            Box::new(commitments),
+        )
+        .unwrap();
+        handle.gateway_hello();
+        GateFixture {
+            handle,
+            gateway,
+            store_root,
+            telemetry,
+            ledger,
+            mbx,
+            _sink_receivers: None,
+            root,
+        }
+    }
+
+    /// One jobserver client running inside a real supervisor job, controlled over a test-owned
+    /// Unix socket with zero timers.
+    struct JobserverClient {
+        job_id: JobId,
+        reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+        writer: tokio::net::unix::OwnedWriteHalf,
+        mbx_job_id: String,
+        mbx_started_ms: u64,
+    }
+
+    const JOBSERVER_CLIENT_PY: &str = r#"
+import fcntl, os, select, socket, struct, sys
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(sys.argv[1])
+f_in = sock.makefile('r', encoding='utf-8')
+f_out = sock.makefile('w', encoding='utf-8')
+
+flags = os.environ.get('CARGO_MAKEFLAGS', '')
+marker = '--jobserver-auth=fifo:'
+idx = flags.find(marker)
+assert idx >= 0, f'missing jobserver fifo in CARGO_MAKEFLAGS={flags!r}'
+fifo_path = flags[idx + len(marker):].split()[0]
+fd = os.open(fifo_path, os.O_RDWR | os.O_NONBLOCK)
+if sys.platform == 'darwin':
+    kq = select.kqueue()
+    kq.control([select.kevent(fd, filter=select.KQ_FILTER_READ, flags=select.KQ_EV_ADD)], 0, 0)
+    def avail():
+        evs = kq.control([], 1, 0)
+        return evs[0].data if evs else 0
+else:
+    def avail():
+        buf = fcntl.ioctl(fd, 0x541b, struct.pack('I', 0))
+        return struct.unpack('I', buf)[0]
+
+held = bytearray()
+f_out.write(f"ready {os.environ.get('MBX_SCHEDULER_JOB_ID', '')} {os.environ.get('MBX_SCHEDULER_JOB_STARTED_MS', '0')}\n")
+f_out.flush()
+
+for line in f_in:
+    parts = line.strip().split()
+    if not parts:
+        continue
+    cmd = parts[0]
+    if cmd == 'fionread':
+        f_out.write(f"avail {avail()}\n")
+        f_out.flush()
+    elif cmd == 'hold':
+        n = int(parts[1])
+        os.set_blocking(fd, True)
+        got = b''
+        while len(got) < n:
+            got += os.read(fd, n - len(got))
+        os.set_blocking(fd, False)
+        held.extend(got)
+        f_out.write(f"held {len(got)}\n")
+        f_out.flush()
+    elif cmd == 'return':
+        n = int(parts[1])
+        chunk = bytes(held[:n])
+        del held[:n]
+        os.write(fd, chunk)
+        f_out.write(f"returned {len(chunk)}\n")
+        f_out.flush()
+    elif cmd == 'wait_tokens':
+        n = int(parts[1])
+        os.set_blocking(fd, True)
+        got = b''
+        while len(got) < n:
+            got += os.read(fd, n - len(got))
+        os.set_blocking(fd, False)
+        os.write(fd, got)
+        f_out.write(f"restored {len(got)}\n")
+        f_out.flush()
+    elif cmd == 'exit':
+        if held:
+            os.write(fd, bytes(held))
+            held.clear()
+        f_out.write("bye\n")
+        f_out.flush()
+        break
+"#;
+
+    impl JobserverClient {
+        async fn start(
+            handle: &WorkspaceSupervisorHandle,
+            root: &Path,
+            label: &str,
+            class: ExecClass,
+            want: usize,
+        ) -> Self {
+            let sock_path = root.join(format!("{label}.sock"));
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let job_id = handle
+                .exec(
+                    None,
+                    None,
+                    ExecRequest {
+                        command: ExecCommand::Argv(vec![
+                            "/bin/sh".into(),
+                            "-c".into(),
+                            r#"exec python3 -c "$1" "$2""#.into(),
+                            "jobserver-client".into(),
+                            JOBSERVER_CLIENT_PY.into(),
+                            CommandArg::from(sock_path.into_os_string()),
+                        ]),
+                        cwd: None,
+                        scope: ExecScope::HostGate,
+                        class,
+                        lander: None,
+                        want: Some(NonZeroUsize::new(want).unwrap()),
+                        hold: false,
+                        env: [(
+                            "PATH".into(),
+                            std::env::var("PATH").expect("development shell supplies python3"),
+                        )]
+                        .into_iter()
+                        .collect(),
+                        ..request(StdinSource::Empty)
+                    },
+                    AdmissionSource::Coordinator,
+                )
+                .await
+                .unwrap();
+            let (stream, _) = within_backstop("jobserver client connect", listener.accept())
+                .await
+                .unwrap();
+            let (read_half, write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            within_backstop("jobserver client ready", reader.read_line(&mut line))
+                .await
+                .unwrap();
+            let mut parts = line.trim().split(' ');
+            assert_eq!(
+                parts.next(),
+                Some("ready"),
+                "unexpected client line: {line:?}"
+            );
+            let mbx_job_id = parts.next().unwrap_or_default().to_owned();
+            let mbx_started_ms = parts
+                .next()
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            Self {
+                job_id,
+                reader,
+                writer: write_half,
+                mbx_job_id,
+                mbx_started_ms,
+            }
+        }
+
+        async fn cmd(&mut self, command: &str) -> String {
+            self.writer
+                .write_all(format!("{command}\n").as_bytes())
+                .await
+                .unwrap();
+            self.writer.flush().await.unwrap();
+            let mut line = String::new();
+            within_backstop(command, self.reader.read_line(&mut line))
+                .await
+                .unwrap();
+            line.trim().to_owned()
+        }
+
+        async fn fionread(&mut self) -> usize {
+            let reply = self.cmd("fionread").await;
+            reply
+                .strip_prefix("avail ")
+                .unwrap_or_else(|| panic!("unexpected fionread reply: {reply:?}"))
+                .parse()
+                .unwrap()
+        }
+
+        async fn hold(&mut self, n: usize) {
+            assert_eq!(self.cmd(&format!("hold {n}")).await, format!("held {n}"));
+        }
+
+        async fn return_tokens(&mut self, n: usize) {
+            assert_eq!(
+                self.cmd(&format!("return {n}")).await,
+                format!("returned {n}")
+            );
+        }
+
+        async fn wait_tokens(&mut self, n: usize) {
+            assert_eq!(
+                self.cmd(&format!("wait_tokens {n}")).await,
+                format!("restored {n}")
+            );
+        }
+
+        async fn wait_tokens_within(&mut self, n: usize, bound: Duration) {
+            self.writer
+                .write_all(format!("wait_tokens {n}\n").as_bytes())
+                .await
+                .unwrap();
+            self.writer.flush().await.unwrap();
+            let mut line = String::new();
+            match tokio::time::timeout(bound, self.reader.read_line(&mut line)).await {
+                Ok(Ok(_)) => assert_eq!(line.trim(), format!("restored {n}")),
+                Ok(Err(error)) => panic!("wait_tokens_within read error: {error}"),
+                Err(_) => panic!("wait_tokens({n}) did not complete within {bound:?}"),
+            }
+        }
+
+        async fn wait_tokens_backstop(&mut self, n: usize) {
+            self.wait_tokens_within(n, cowshed_os::test_backstop::NO_PROGRESS)
+                .await;
+        }
+
+        async fn exit(mut self, handle: &WorkspaceSupervisorHandle) {
+            assert_eq!(self.cmd("exit").await, "bye");
+            let ended = within_backstop("jobserver client exit", handle.wait(self.job_id))
+                .await
+                .unwrap();
+            assert_eq!(ended.exit, Some(ExitStatus::Exited { code: 0 }));
+        }
+    }
+
+    /// A gate job controlled over a Unix socket: prints `ready` once running and exits cleanly
+    /// when told `exit`.
+    struct GateJob {
+        job_id: JobId,
+        writer: tokio::net::unix::OwnedWriteHalf,
+    }
+
+    impl GateJob {
+        async fn start(
+            handle: &WorkspaceSupervisorHandle,
+            root: &Path,
+            label: &str,
+            lander: Option<JobLander>,
+        ) -> Self {
+            let sock_path = root.join(format!("{label}.sock"));
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let script = r#"
+import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect(sys.argv[1])
+s.sendall(b"ready\n")
+s.recv(16)
+"#;
+            let job_id = handle
+                .exec(
+                    None,
+                    None,
+                    ExecRequest {
+                        command: ExecCommand::Argv(vec![
+                            "/bin/sh".into(),
+                            "-c".into(),
+                            r#"exec python3 -c "$1" "$2""#.into(),
+                            "gate-job".into(),
+                            script.into(),
+                            CommandArg::from(sock_path.into_os_string()),
+                        ]),
+                        cwd: None,
+                        scope: ExecScope::HostGate,
+                        class: ExecClass::Gate,
+                        lander,
+                        want: None,
+                        hold: false,
+                        env: [(
+                            "PATH".into(),
+                            std::env::var("PATH").expect("development shell supplies python3"),
+                        )]
+                        .into_iter()
+                        .collect(),
+                        ..request(StdinSource::Empty)
+                    },
+                    AdmissionSource::Coordinator,
+                )
+                .await
+                .unwrap();
+            let (stream, _) = within_backstop("gate job connect", listener.accept())
+                .await
+                .unwrap();
+            let (read_half, write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            within_backstop("gate job ready", reader.read_line(&mut line))
+                .await
+                .unwrap();
+            assert_eq!(line.trim(), "ready");
+            Self {
+                job_id,
+                writer: write_half,
+            }
+        }
+
+        async fn finish(mut self, handle: &WorkspaceSupervisorHandle) {
+            let _ = self.writer.write_all(b"go\n").await;
+            let _ = self.writer.shutdown().await;
+            let ended = within_backstop("gate job exit", handle.wait(self.job_id))
+                .await
+                .unwrap();
+            assert_eq!(ended.exit, Some(ExitStatus::Exited { code: 0 }));
+        }
+    }
+
+    #[derive(Debug, Eq, PartialEq)]
+    struct GateSpanRow {
+        entry_type: String,
+        message: String,
+        tokens: Option<u32>,
+        cpu_millicores: Option<u32>,
+        host_idle_millicores: Option<u32>,
+        pid: Option<u32>,
+    }
+
+    fn gate_span_rows(telemetry: &Path, job_id: JobId) -> Vec<GateSpanRow> {
+        use arrow_array::Array as _;
+        use arrow_array::cast::AsArray as _;
+        use arrow_array::types::{UInt8Type, UInt32Type, UInt64Type};
+
+        let mut rows = Vec::new();
+        for (_, batch) in job_span_batches(telemetry) {
+            let job_ids = batch
+                .column_by_name("job_id")
+                .expect("job_id")
+                .as_primitive::<UInt64Type>();
+            let entry_types = batch
+                .column_by_name("entry_type")
+                .expect("entry_type")
+                .as_dictionary::<UInt8Type>();
+            let messages = batch
+                .column_by_name("message")
+                .expect("message")
+                .as_dictionary::<UInt32Type>();
+            let opt_u32 = |name: &str, row: usize| {
+                batch.column_by_name(name).and_then(|column| {
+                    let values = column.as_primitive::<UInt32Type>();
+                    values.is_valid(row).then(|| values.value(row))
+                })
+            };
+            for row in 0..batch.num_rows() {
+                if job_ids.value(row) != job_id.get() {
+                    continue;
+                }
+                let entry_type = entry_types
+                    .values()
+                    .as_string::<i32>()
+                    .value(usize::from(entry_types.keys().value(row)))
+                    .to_owned();
+                let message = messages
+                    .values()
+                    .as_string::<i32>()
+                    .value(usize::try_from(messages.keys().value(row)).unwrap())
+                    .to_owned();
+                rows.push(GateSpanRow {
+                    entry_type,
+                    message,
+                    tokens: opt_u32("tokens", row),
+                    cpu_millicores: opt_u32("cpu_millicores", row),
+                    host_idle_millicores: opt_u32("host_idle_millicores", row),
+                    pid: opt_u32("pid", row),
+                });
+            }
+        }
+        rows
+    }
+
+    /// Await the supervisor's published liveness watch until `ready` holds, bounded by `bound`.
+    async fn wait_for_liveness(
+        handle: &WorkspaceSupervisorHandle,
+        what: &str,
+        bound: Duration,
+        ready: impl Fn(&cowshed_core::runtime::Liveness) -> bool,
+    ) {
+        let mut watch = handle.watch_liveness().expect("watch supervisor liveness");
+        let wait = async {
+            loop {
+                if ready(watch.borrow_and_update().as_ref()) {
+                    return;
+                }
+                watch
+                    .changed()
+                    .await
+                    .expect("supervisor liveness watch closed before condition was met");
+            }
+        };
+        match tokio::time::timeout(bound, wait).await {
+            Ok(()) => {}
+            Err(_) => panic!("{what} did not happen within {bound:?}"),
+        }
+    }
+
+    /// Wait on the supervisor's published liveness watch until `job_id` has at least
+    /// `expected_tokens` withdrawn, bounded by the test backstop. Telemetry rows are asserted once
+    /// after the job concludes, never polled.
+    async fn wait_for_withdrawn(
+        handle: &WorkspaceSupervisorHandle,
+        job_id: JobId,
+        expected_tokens: u32,
+    ) {
+        wait_for_liveness(
+            handle,
+            "job tokens withdrawn on published liveness",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                liveness
+                    .job_gate_priority(job_id)
+                    .is_some_and(|state| state.tokens_withdrawn >= expected_tokens)
+            },
+        )
+        .await;
+    }
+
+    /// Red (a): a background jobserver client has its fifo drained while a land's gate runs
+    /// (including a token returned while the gate is running), and gets every token byte back
+    /// within one heartbeat of the gate's end, with `job.tokens.withdrawn` and
+    /// `job.tokens.restored` span rows.
+    #[tokio::test]
+    async fn land_gate_drains_and_restores_background_jobserver_tokens() {
+        let mut fixture = start_fixture("gate-drain-bg", false);
+        let mut bg = JobserverClient::start(
+            &fixture.handle,
+            &fixture.root,
+            "bg",
+            ExecClass::Background,
+            4,
+        )
+        .await;
+        assert_eq!(bg.fionread().await, 3, "want=4 puts 3 token bytes in fifo");
+        bg.hold(1).await;
+        assert_eq!(bg.fionread().await, 2);
+
+        let gate = GateJob::start(
+            &fixture.handle,
+            &fixture.root,
+            "land-gate",
+            Some(JobLander {
+                pid: std::process::id(),
+                start: 1,
+            }),
+        )
+        .await;
+        assert_eq!(
+            fixture
+                .gateway
+                .recv_event("gate-start from supervisor")
+                .await,
+            GateWatchEvent::GateStart {
+                job_id: gate.job_id.get(),
+            }
+        );
+
+        wait_for_withdrawn(&fixture.handle, bg.job_id, 2).await;
+        assert_eq!(
+            bg.fionread().await,
+            0,
+            "the 2 free token bytes are drained from the fifo"
+        );
+
+        // Return the held token while the gate still runs: the server drains it immediately too.
+        bg.return_tokens(1).await;
+        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        assert_eq!(
+            bg.fionread().await,
+            0,
+            "the returned 3rd token byte is drained too"
+        );
+
+        // Wait on fifo readability for all 3 token bytes to come back once the gate ends.
+        let gate_id = gate.job_id;
+        gate.finish(&fixture.handle).await;
+        assert_eq!(
+            fixture.gateway.recv_event("gate-end from supervisor").await,
+            GateWatchEvent::GateEnd {
+                job_id: gate_id.get(),
+            }
+        );
+        bg.wait_tokens(3).await;
+
+        let bg_id = bg.job_id;
+        bg.exit(&fixture.handle).await;
+        let _ = fixture.handle.trace_health().await.unwrap();
+        let rows = gate_span_rows(&fixture.telemetry, bg_id);
+        let withdrawn: u32 = rows
+            .iter()
+            .filter(|row| row.entry_type == "info" && row.message == "job.tokens.withdrawn")
+            .map(|row| row.tokens.expect("tokens column on job.tokens.withdrawn"))
+            .sum();
+        let restored: Vec<u32> = rows
+            .iter()
+            .filter(|row| row.entry_type == "info" && row.message == "job.tokens.restored")
+            .map(|row| row.tokens.expect("tokens column on job.tokens.restored"))
+            .collect();
+        assert_eq!(withdrawn, 3, "all 3 token bytes withdrawn: {rows:?}");
+        assert_eq!(restored, vec![3], "all 3 token bytes restored: {rows:?}");
+
+        fixture
+            .handle
+            .retire(NxDaemonRetirement::Recorded)
+            .await
+            .unwrap();
+    }
+
+    /// Scope cases for land-gate token withdrawal:
+    /// - A train's proof (`ExecClass::Gate`, `lander: None`) starts no gate span.
+    /// - A gate-class job is never drained during a land's gate.
+    /// - An interactive job inside its 120 s first band (per mbx `first_admitted`) is never
+    ///   drained, and once past 120 s it is drained on the next heartbeat.
+    #[tokio::test]
+    async fn land_gate_token_withdrawal_scope() {
+        let mut fixture = start_fixture("gate-drain-scope", true);
+        let mbx = fixture.mbx.as_ref().expect("TestMbx installed");
+        let mut bg = JobserverClient::start(
+            &fixture.handle,
+            &fixture.root,
+            "bg",
+            ExecClass::Background,
+            4,
+        )
+        .await;
+        let mut gate_worker = JobserverClient::start(
+            &fixture.handle,
+            &fixture.root,
+            "gate-worker",
+            ExecClass::Gate,
+            4,
+        )
+        .await;
+        let mut interactive = JobserverClient::start(
+            &fixture.handle,
+            &fixture.root,
+            "interactive",
+            ExecClass::Interactive,
+            4,
+        )
+        .await;
+
+        let now_ms = u64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        // Inside the 120 s first band (10 s ago).
+        mbx.set_stats_json(
+            &serde_json::json!({
+                "version": 2,
+                "scheduler": {
+                    "activity": [],
+                    "first_admitted": [{
+                        "job_id": interactive.mbx_job_id,
+                        "job_started_ms": interactive.mbx_started_ms,
+                        "first_admitted_ms": now_ms.saturating_sub(10_000),
+                    }]
+                }
+            })
+            .to_string(),
+        );
+
+        // 1. Train's proof (`ExecClass::Gate`, `lander: None`): starts no span.
+        let proof = GateJob::start(&fixture.handle, &fixture.root, "proof", None).await;
+        assert_eq!(
+            fixture.gateway.try_recv_event(),
+            None,
+            "a train's proof with lander: None must not send gate-start"
+        );
+        assert_eq!(bg.fionread().await, 3);
+        proof.finish(&fixture.handle).await;
+        assert_eq!(
+            fixture.gateway.try_recv_event(),
+            None,
+            "a train's proof must not send gate-end"
+        );
+
+        // 2. Real land's gate (`lander: Some`): drains bg, leaves gate_worker & interactive alone.
+        let land_gate = GateJob::start(
+            &fixture.handle,
+            &fixture.root,
+            "land-gate",
+            Some(JobLander {
+                pid: std::process::id(),
+                start: 1,
+            }),
+        )
+        .await;
+        assert_eq!(
+            fixture.gateway.recv_event("land gate-start").await,
+            GateWatchEvent::GateStart {
+                job_id: land_gate.job_id.get(),
+            }
+        );
+        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        assert_eq!(bg.fionread().await, 0);
+        assert_eq!(
+            gate_worker.fionread().await,
+            3,
+            "gate-class job is never drained"
+        );
+        assert_eq!(
+            interactive.fionread().await,
+            3,
+            "interactive job inside its 120 s band is never drained"
+        );
+
+        // 3. Interactive job crosses its 120 s band: next heartbeat drains it.
+        mbx.set_stats_json(
+            &serde_json::json!({
+                "version": 2,
+                "scheduler": {
+                    "activity": [],
+                    "first_admitted": [{
+                        "job_id": interactive.mbx_job_id,
+                        "job_started_ms": interactive.mbx_started_ms,
+                        "first_admitted_ms": now_ms.saturating_sub(130_000),
+                    }]
+                }
+            })
+            .to_string(),
+        );
+        fixture.gateway.push_heartbeat().await;
+        wait_for_withdrawn(&fixture.handle, interactive.job_id, 3).await;
+        assert_eq!(
+            interactive.fionread().await,
+            0,
+            "interactive job past its first band is drained on the next heartbeat"
+        );
+        assert_eq!(
+            gate_worker.fionread().await,
+            3,
+            "gate-class job is still never drained"
+        );
+
+        let gate_id = land_gate.job_id;
+        land_gate.finish(&fixture.handle).await;
+        assert_eq!(
+            fixture.gateway.recv_event("land gate-end").await,
+            GateWatchEvent::GateEnd {
+                job_id: gate_id.get(),
+            }
+        );
+        bg.wait_tokens(3).await;
+        interactive.wait_tokens(3).await;
+
+        let gate_worker_id = gate_worker.job_id;
+        bg.exit(&fixture.handle).await;
+        gate_worker.exit(&fixture.handle).await;
+        interactive.exit(&fixture.handle).await;
+        let _ = fixture.handle.trace_health().await.unwrap();
+        let gate_rows = gate_span_rows(&fixture.telemetry, gate_worker_id);
+        assert!(
+            !gate_rows
+                .iter()
+                .any(|row| row.message == "job.tokens.withdrawn"),
+            "gate-class job never records job.tokens.withdrawn: {gate_rows:?}"
+        );
+        fixture
+            .handle
+            .retire(NxDaemonRetirement::Recorded)
+            .await
+            .unwrap();
+    }
+
+    /// A background job that reads no jobserver token and spawns a tree of CPU-burning processes,
+    /// stopped cleanly over a test-owned Unix socket on `stop` or EOF.
+    #[cfg(target_os = "macos")]
+    struct CpuBurner {
+        job_id: JobId,
+        pids: Vec<u32>,
+        writer: tokio::net::unix::OwnedWriteHalf,
+    }
+
+    /// Real macOS `ProcessReads` wrapper for the token-ignoring burner job: delegates every
+    /// kernel read, process-tree fork adoption, group read, and signal to real [`Darwin`], and
+    /// reports deterministic 1.0 core/s CPU growth per live process (3.0 cores/s across the 3 real
+    /// OS processes) so the 1.5-core `PRIO_DARWIN_BG` threshold does not depend on host load
+    /// average or runner nice (`AGENTS.md` Rule 5: no test drives core logic through a load
+    /// generator).
+    #[cfg(target_os = "macos")]
+    struct BurnerReads {
+        origin: Instant,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl BurnerReads {
+        fn new() -> Self {
+            Self {
+                origin: Instant::now(),
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl cowshed_core::runtime::process_events::ProcessReads for BurnerReads {
+        fn record(
+            &self,
+            pid: u32,
+        ) -> std::io::Result<Option<cowshed_core::runtime::job_groups::ProcessRecord>> {
+            cowshed_core::runtime::process_events::Darwin.record(pid)
+        }
+
+        fn image(
+            &self,
+            pid: u32,
+        ) -> std::io::Result<cowshed_core::runtime::process_tree::ProcessImage> {
+            cowshed_core::runtime::process_events::Darwin.image(pid)
+        }
+
+        fn children(&self, pid: u32) -> std::io::Result<Vec<u32>> {
+            cowshed_core::runtime::process_events::Darwin.children(pid)
+        }
+
+        fn reader_uid(&self) -> u32 {
+            cowshed_core::runtime::process_events::Darwin.reader_uid()
+        }
+
+        fn usage(
+            &self,
+            process: cowshed_core::runtime::process_tree::ProcessIdentity,
+            held: Option<std::os::fd::BorrowedFd<'_>>,
+            start: Option<cowshed_core::runtime::process_usage::StartStamp>,
+            at: Instant,
+        ) -> std::result::Result<
+            cowshed_core::runtime::process_usage::Sampled,
+            cowshed_core::runtime::process_usage::SampleError,
+        > {
+            match cowshed_core::runtime::process_events::Darwin.usage(process, held, start, at)? {
+                cowshed_core::runtime::process_usage::Sampled::Read(mut reading) => {
+                    let elapsed_us =
+                        u64::try_from(at.saturating_duration_since(self.origin).as_micros())
+                            .unwrap_or(u64::MAX);
+                    reading.cpu_user = cowshed_core::api::resources::CpuMicros::new(
+                        reading.cpu_user.get().max(elapsed_us),
+                    )
+                    .expect("elapsed micros fit CpuMicros");
+                    Ok(cowshed_core::runtime::process_usage::Sampled::Read(reading))
+                }
+                other => Ok(other),
+            }
+        }
+
+        fn group(
+            &self,
+            leader: &Birth,
+        ) -> std::io::Result<Vec<cowshed_core::runtime::job_groups::ProcessRecord>> {
+            cowshed_core::runtime::process_events::Darwin.group(leader)
+        }
+
+        fn signal(
+            &self,
+            process: cowshed_core::runtime::process_tree::ProcessIdentity,
+            signal: libc::c_int,
+        ) -> std::io::Result<bool> {
+            cowshed_core::runtime::process_events::Darwin.signal(process, signal)
+        }
+    }
+
+    /// Typed `SpawnSink` for macOS `PRIO_DARWIN_BG` tests: spawns real OS processes under
+    /// [`ProcessMonitor`], using [`BurnerReads`] for `cpu-burner` jobs and real [`Darwin`] for
+    /// all other jobs (jobserver clients and land gates).
+    #[cfg(target_os = "macos")]
+    struct BurnerSpawnSink;
+
+    #[cfg(target_os = "macos")]
+    struct BurnerRunningProcess {
+        process: OwnedProcess,
+        monitor: cowshed_core::runtime::process_monitor::ProcessMonitor,
+        pgid: i32,
+        reaped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl RunningProcess for BurnerRunningProcess {
+        fn process(&self) -> Option<&OwnedProcess> {
+            Some(&self.process)
+        }
+
+        fn nice(&self) -> Option<i32> {
+            None
+        }
+
+        fn observations(&self) -> Option<&cowshed_core::runtime::process_monitor::ProcessMonitor> {
+            Some(&self.monitor)
+        }
+
+        fn try_write_stdin(&mut self, _: Bytes) -> Result<bool> {
+            Ok(true)
+        }
+
+        fn close_stdin(&mut self) -> bool {
+            true
+        }
+
+        fn end_stdin(&mut self) {}
+
+        fn signal_process_tree(&mut self, signal: ProcessSignal) -> Result<()> {
+            if !self.reaped.load(std::sync::atomic::Ordering::Acquire) {
+                let sig = match signal {
+                    ProcessSignal::Term => libc::SIGTERM,
+                    ProcessSignal::Kill => libc::SIGKILL,
+                };
+                // SAFETY: `self.pgid` is our live child's process group, held unreaped.
+                let _ = unsafe { libc::kill(-self.pgid, sig) };
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    impl Drop for BurnerRunningProcess {
+        fn drop(&mut self) {
+            if !self.reaped.load(std::sync::atomic::Ordering::Acquire) {
+                // SAFETY: best-effort cleanup on test panic/drop of our owned process group.
+                let _ = unsafe { libc::kill(-self.pgid, libc::SIGKILL) };
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[async_trait]
+    impl SpawnSink for BurnerSpawnSink {
+        async fn spawn(
+            &mut self,
+            request: ProcessSpawnRequest,
+            events: mpsc::Sender<ProcessEvent>,
+        ) -> Result<Box<dyn RunningProcess>> {
+            use std::os::unix::process::CommandExt as _;
+            use std::os::unix::process::ExitStatusExt as _;
+
+            let SpawnCommand::Argv(argv) = &request.command else {
+                return Err(CowshedError::internal("BurnerSpawnSink expects Argv"));
+            };
+            let is_burner = argv.iter().any(|arg| arg.as_os_str() == "cpu-burner");
+            let monitor = if is_burner {
+                cowshed_core::runtime::process_monitor::ProcessMonitor::prepare_with(
+                    cowshed_core::runtime::process_tree::TreeOwner::Job(request.job_id),
+                    BurnerReads::new(),
+                )?
+            } else {
+                cowshed_core::runtime::process_monitor::ProcessMonitor::prepare(
+                    cowshed_core::runtime::process_tree::TreeOwner::Job(request.job_id),
+                )?
+            };
+            let mut command = std::process::Command::new(&argv[0]);
+            command
+                .args(&argv[1..])
+                .env_clear()
+                .envs(&request.env)
+                .env(
+                    "CARGO_MAKEFLAGS",
+                    format!("--jobserver-auth=fifo:{}", request.cpu.fifo.display()),
+                )
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .process_group(0);
+            let (mut child, _) = monitor
+                .spawn_root(command)
+                .map_err(|error| CowshedError::internal(format!("spawn failed: {error}")))?;
+            let pid = child.id();
+            let pgid = i32::try_from(pid).expect("pid fits i32");
+            let birth = Birth::of(pid);
+            let reaped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let reaped_wait = Arc::clone(&reaped);
+            let job_id = request.job_id;
+            tokio::task::spawn_blocking(move || {
+                let exit = match child.wait_bounded() {
+                    Ok(status) => {
+                        reaped_wait.store(true, std::sync::atomic::Ordering::Release);
+                        if let Some(code) = status.code() {
+                            ExitStatus::Exited { code }
+                        } else if let Some(signal) = status.signal() {
+                            ExitStatus::Signaled {
+                                signal,
+                                core_dumped: false,
+                            }
+                        } else {
+                            ExitStatus::Exited { code: 1 }
+                        }
+                    }
+                    Err(_) => {
+                        reaped_wait.store(true, std::sync::atomic::Ordering::Release);
+                        ExitStatus::Exited { code: 1 }
+                    }
+                };
+                let _ = events.blocking_send(ProcessEvent::OutputEof {
+                    job_id,
+                    stream: StreamKind::Stdout,
+                });
+                let _ = events.blocking_send(ProcessEvent::OutputEof {
+                    job_id,
+                    stream: StreamKind::Stderr,
+                });
+                let _ = events.blocking_send(ProcessEvent::Exited { job_id, exit });
+            });
+            Ok(Box::new(BurnerRunningProcess {
+                process: OwnedProcess {
+                    birth,
+                    spawned: Instant::now(),
+                    host: cowshed_core::host_load::read_host_load(),
+                },
+                monitor,
+                pgid,
+                reaped,
+            }))
+        }
+    }
+
+    /// Synthetic `HOST_CPU_LOAD_INFO` step for an 8-core host with `idle_millicores` idle CPU
+    /// (`0..=8000`): 8000 ticks per read so `host_idle_millicores` computes `idle_millicores`
+    /// directly.
+    #[cfg(target_os = "macos")]
+    fn host_cpu_reading(idle_millicores: u32) -> cowshed_core::host_cpu::Reading {
+        let total = 8_000_u64;
+        let idle = u64::from(idle_millicores).min(total);
+        cowshed_core::host_cpu::Reading {
+            ticks_per_sample: procinfo::HostCpuTicks {
+                user: total - idle,
+                system: 0,
+                idle,
+                nice: 0,
+            },
+            cores: std::num::NonZeroU32::new(8).expect("8 online cores"),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn driven_host_cpu(
+        initial_idle_millicores: u32,
+    ) -> (
+        watch::Sender<cowshed_core::host_cpu::Reading>,
+        cowshed_core::host_cpu::Source,
+    ) {
+        let (tx, rx) = watch::channel(host_cpu_reading(initial_idle_millicores));
+        (tx, cowshed_core::host_cpu::Source::Driven(rx))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_burner_fixture(name: &str) -> GateFixture {
+        start_burner_fixture_with_host_cpu(name, driven_host_cpu(0).1)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn start_burner_fixture_with_host_cpu(
+        name: &str,
+        host_cpu: cowshed_core::host_cpu::Source,
+    ) -> GateFixture {
+        let (mut config, root) = isolated_config(&temp_parent::canonical_parent(), name);
+        config.default_cwd = None;
+        config.term_grace = Duration::from_secs(1);
+        config.host_cpu = host_cpu;
+        std::fs::create_dir_all(&config.sandbox.home).unwrap();
+        std::fs::create_dir_all(config.workspace_root.join(".cowshed/bin")).unwrap();
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(
+                    config
+                        .workspace_root
+                        .join(cowshed_core::workspace_credentials::WORKSPACE_TOKEN_PATH),
+                )
+                .unwrap()
+                .write_all(
+                    cowshed_gateway_types::WorkspaceToken::from_bytes([7; 32])
+                        .encode()
+                        .as_bytes(),
+                )
+                .unwrap();
+        }
+        let telemetry = root.join("telemetry");
+        std::fs::create_dir_all(&telemetry).unwrap();
+        let ledger = root.join("supervisor.groups");
+        config.telemetry_root = Some(telemetry.clone());
+        config.group_ledger = Some(ledger.clone());
+        let store_root = config.sandbox.store_root.clone();
+        let gateway = StandInGateway::start(&store_root);
+        let commitments = cowshed_core::runtime::supervisor::CommitmentPublisher::start(
+            Box::new(cowshed_core::storage::audit::NullAuditSink),
+            8,
+        )
+        .unwrap();
+        let (artifact_tx, artifacts_rx) = mpsc::unbounded_channel();
+        let (order_tx, order_rx) = mpsc::unbounded_channel();
+        let artifact_authority = config.authority.clone();
+        let handle = WorkspaceSupervisor::start_with_sinks(
+            config,
+            Box::new(BurnerSpawnSink),
+            Box::new(FakeArtifactSink {
+                sealed_stdout: None,
+                refused: None,
+                next: JobId::new(1).unwrap(),
+                quota: 1024,
+                jobs: BTreeMap::new(),
+                terminals: BTreeMap::new(),
+                authority: artifact_authority,
+                observations: artifact_tx,
+                order: order_tx,
+            }),
+            Box::new(commitments),
+        )
+        .unwrap();
+        handle.gateway_hello();
+        GateFixture {
+            handle,
+            gateway,
+            store_root,
+            telemetry,
+            ledger,
+            mbx: None,
+            _sink_receivers: Some((artifacts_rx, order_rx)),
+            root,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    const CPU_BURNER_PY: &str = r#"
+import os, select, socket, sys
+
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(sys.argv[1])
+count = int(sys.argv[2])
+r_stop, w_stop = os.pipe()
+
+children = []
+for _ in range(count - 1):
+    pid = os.fork()
+    if pid == 0:
+        os.close(w_stop)
+        sock.close()
+        select.select([r_stop], [], [])
+        os._exit(0)
+    children.append(pid)
+
+os.close(r_stop)
+pids = [os.getpid()] + children
+sock.sendall(('pids ' + ' '.join(str(p) for p in pids) + '\n').encode())
+select.select([sock], [], [])
+
+os.close(w_stop)
+for pid in children:
+    os.waitpid(pid, 0)
+"#;
+
+    #[cfg(target_os = "macos")]
+    impl CpuBurner {
+        async fn start(
+            handle: &WorkspaceSupervisorHandle,
+            root: &Path,
+            label: &str,
+            processes: usize,
+        ) -> Self {
+            Self::start_clamped(handle, root, label, processes, None).await
+        }
+
+        async fn start_clamped(
+            handle: &WorkspaceSupervisorHandle,
+            root: &Path,
+            label: &str,
+            processes: usize,
+            qos_clamp: Option<&str>,
+        ) -> Self {
+            let sock_path = root.join(format!("{label}.sock"));
+            let _ = std::fs::remove_file(&sock_path);
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let mut argv: Vec<CommandArg> = Vec::new();
+            if let Some(clamp) = qos_clamp {
+                argv.extend(["/usr/sbin/taskpolicy".into(), "-c".into(), clamp.into()]);
+            }
+            argv.extend([
+                "/bin/sh".into(),
+                "-c".into(),
+                r#"exec python3 -c "$1" "$2" "$3""#.into(),
+                "cpu-burner".into(),
+                CPU_BURNER_PY.into(),
+                CommandArg::from(sock_path.into_os_string()),
+                processes.to_string().into(),
+            ]);
+            let job_id = handle
+                .exec(
+                    None,
+                    None,
+                    ExecRequest {
+                        command: ExecCommand::Argv(argv),
+                        cwd: None,
+                        scope: ExecScope::HostGate,
+                        class: ExecClass::Background,
+                        lander: None,
+                        want: Some(NonZeroUsize::new(4).unwrap()),
+                        hold: false,
+                        env: [(
+                            "PATH".into(),
+                            std::env::var("PATH").expect("development shell supplies python3"),
+                        )]
+                        .into_iter()
+                        .collect(),
+                        ..request(StdinSource::Empty)
+                    },
+                    AdmissionSource::Coordinator,
+                )
+                .await
+                .unwrap();
+            let (stream, _) = within_backstop("cpu burner connect", listener.accept())
+                .await
+                .unwrap();
+            let (read_half, write_half) = stream.into_split();
+            let mut reader = BufReader::new(read_half);
+            let mut line = String::new();
+            within_backstop("cpu burner pids", reader.read_line(&mut line))
+                .await
+                .unwrap();
+            let pids: Vec<u32> = line
+                .trim()
+                .strip_prefix("pids ")
+                .unwrap_or_else(|| panic!("unexpected burner line: {line:?}"))
+                .split_whitespace()
+                .map(|pid| pid.parse().unwrap())
+                .collect();
+            assert_eq!(pids.len(), processes);
+            Self {
+                job_id,
+                pids,
+                writer: write_half,
+            }
+        }
+
+        async fn stop(mut self, handle: &WorkspaceSupervisorHandle) {
+            let _ = self.writer.write_all(b"stop\n").await;
+            let _ = self.writer.shutdown().await;
+            let ended = within_backstop("cpu burner exit", handle.wait(self.job_id))
+                .await
+                .unwrap();
+            assert_eq!(ended.exit, Some(ExitStatus::Exited { code: 0 }));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_tree_max_priority(pids: &[u32], expected: i32, context: &str) {
+        for &pid in pids {
+            let priorities = procinfo::thread_max_priorities(pid.cast_signed())
+                .unwrap_or_else(|error| panic!("read thread max priorities for pid {pid}: {error}"))
+                .unwrap_or_else(|| panic!("pid {pid} exited unexpectedly ({context})"));
+            assert!(
+                !priorities.is_empty() && priorities.iter().all(|&p| p == expected),
+                "{context}: pid {pid} expected all threads pth_maxpriority == {expected}, got {priorities:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn observed_tree_ceiling(pids: &[u32], context: &str) -> i32 {
+        let mut expected = None;
+        for &pid in pids {
+            let priorities = procinfo::thread_max_priorities(pid.cast_signed())
+                .unwrap_or_else(|error| panic!("read thread max priorities for pid {pid}: {error}"))
+                .unwrap_or_else(|| panic!("pid {pid} exited unexpectedly ({context})"));
+            assert!(
+                !priorities.is_empty(),
+                "{context}: pid {pid} returned empty thread max priorities"
+            );
+            let ceiling = *expected.get_or_insert(priorities[0]);
+            assert!(
+                ceiling > 4 && priorities.iter().all(|&p| p == ceiling),
+                "{context}: pid {pid} expected consistent pre-set ceiling > 4 (tree ceiling {ceiling}), got {priorities:?}"
+            );
+        }
+        expected.expect("at least one pid")
+    }
+
+    /// Red (b): a background job that reads no token and burns > 1.5 cores past its 1 s grace and
+    /// 3 s window gets `PRIO_DARWIN_BG` on every process of its tree (read back via
+    /// `PROC_PIDTHREADINFO` `pth_maxpriority == 4`) and loses it at the gate's end (back to its pre-set ceiling),
+    /// with `job.darwinbg.set` and `job.darwinbg.cleared` span rows.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn land_gate_sets_and_clears_darwinbg_on_token_ignoring_burner() {
+        let mut fixture = start_burner_fixture("gate-darwinbg");
+        let burner = CpuBurner::start(&fixture.handle, &fixture.root, "burner", 3).await;
+        let initial_ceiling = observed_tree_ceiling(&burner.pids, "before land gate");
+
+        let land_gate = GateJob::start(
+            &fixture.handle,
+            &fixture.root,
+            "land-gate",
+            Some(JobLander {
+                pid: std::process::id(),
+                start: 1,
+            }),
+        )
+        .await;
+        assert_eq!(
+            fixture.gateway.recv_event("land gate-start").await,
+            GateWatchEvent::GateStart {
+                job_id: land_gate.job_id.get(),
+            }
+        );
+
+        wait_for_liveness(
+            &fixture.handle,
+            "darwinbg active on published liveness",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                liveness
+                    .job_gate_priority(burner.job_id)
+                    .is_some_and(|state| state.darwinbg_active)
+            },
+        )
+        .await;
+        let ledger_value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fixture.ledger).expect("read group ledger"))
+                .expect("parse group ledger");
+        let recorded_lives = ledger_value
+            .get("darwinbg")
+            .and_then(|bg| bg.get("lives"))
+            .and_then(|lives| lives.as_array())
+            .unwrap_or_else(|| panic!("missing darwinbg.lives in ledger: {ledger_value}"));
+        for &pid in &burner.pids {
+            assert!(
+                recorded_lives
+                    .iter()
+                    .any(|life| life["pid"].as_u64() == Some(u64::from(pid))),
+                "pid {pid} missing from darwinbg.lives: {recorded_lives:?}"
+            );
+        }
+        assert_tree_max_priority(&burner.pids, 4, "during land gate");
+
+        let gate_id = land_gate.job_id;
+        land_gate.finish(&fixture.handle).await;
+        assert_eq!(
+            fixture.gateway.recv_event("land gate-end").await,
+            GateWatchEvent::GateEnd {
+                job_id: gate_id.get(),
+            }
+        );
+        wait_for_liveness(
+            &fixture.handle,
+            "darwinbg cleared on published liveness",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                liveness
+                    .job_gate_priority(burner.job_id)
+                    .is_some_and(|state| !state.darwinbg_active && state.darwinbg_cleared >= 1)
+            },
+        )
+        .await;
+        let cleared_ledger: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fixture.ledger).expect("read group ledger"))
+                .expect("parse group ledger");
+        assert!(
+            cleared_ledger.get("darwinbg").is_none(),
+            "darwinbg must be absent from group ledger after clear: {cleared_ledger}"
+        );
+        assert_tree_max_priority(&burner.pids, initial_ceiling, "after land gate");
+
+        let burner_id = burner.job_id;
+        burner.stop(&fixture.handle).await;
+        let _ = fixture.handle.trace_health().await.unwrap();
+        let rows = gate_span_rows(&fixture.telemetry, burner_id);
+        let set_row = rows
+            .iter()
+            .find(|row| row.entry_type == "info" && row.message == "job.darwinbg.set")
+            .unwrap_or_else(|| panic!("missing job.darwinbg.set row: {rows:?}"));
+        assert!(
+            set_row.cpu_millicores.is_some_and(|mc| mc > 1500),
+            "expected cpu_millicores > 1500 on job.darwinbg.set: {set_row:?}"
+        );
+        assert_eq!(
+            set_row.tokens,
+            Some(1),
+            "token-ignoring job holds only the implicit token: {set_row:?}"
+        );
+        assert_eq!(
+            set_row.host_idle_millicores,
+            Some(0),
+            "job.darwinbg.set must carry the host idle reading that decided it: {set_row:?}"
+        );
+        let cleared_row = rows
+            .iter()
+            .find(|row| row.entry_type == "info" && row.message == "job.darwinbg.cleared")
+            .unwrap_or_else(|| panic!("missing job.darwinbg.cleared row: {rows:?}"));
+        assert_eq!(
+            cleared_row.host_idle_millicores, None,
+            "span-off clear must not carry a window host_idle_millicores: {cleared_row:?}"
+        );
+
+        fixture
+            .handle
+            .retire(NxDaemonRetirement::Recorded)
+            .await
+            .unwrap();
+    }
+
+    /// Red (UTILITY clamp): a burner job clamped to UTILITY starts at `pth_maxpriority == 20`,
+    /// records `ceiling: 20` in the ledger when `PRIO_DARWIN_BG` is applied, and returns to `20`
+    /// on clear with zero `job.darwinbg.unconfirmed` warning rows.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn land_gate_sets_and_clears_darwinbg_on_utility_clamped_burner() {
+        let mut fixture = start_burner_fixture("gate-darwinbg-utility");
+        let burner = CpuBurner::start_clamped(
+            &fixture.handle,
+            &fixture.root,
+            "burner-utility",
+            3,
+            Some("utility"),
+        )
+        .await;
+        assert_tree_max_priority(&burner.pids, 20, "before land gate");
+
+        let land_gate = GateJob::start(
+            &fixture.handle,
+            &fixture.root,
+            "land-gate",
+            Some(JobLander {
+                pid: std::process::id(),
+                start: 1,
+            }),
+        )
+        .await;
+        assert_eq!(
+            fixture.gateway.recv_event("land gate-start").await,
+            GateWatchEvent::GateStart {
+                job_id: land_gate.job_id.get(),
+            }
+        );
+
+        wait_for_liveness(
+            &fixture.handle,
+            "darwinbg active on published liveness",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                liveness
+                    .job_gate_priority(burner.job_id)
+                    .is_some_and(|state| state.darwinbg_active)
+            },
+        )
+        .await;
+        let ledger_value: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fixture.ledger).expect("read group ledger"))
+                .expect("parse group ledger");
+        let recorded_lives = ledger_value
+            .get("darwinbg")
+            .and_then(|bg| bg.get("lives"))
+            .and_then(|lives| lives.as_array())
+            .unwrap_or_else(|| panic!("missing darwinbg.lives in ledger: {ledger_value}"));
+        for &pid in &burner.pids {
+            assert!(
+                recorded_lives.iter().any(|life| {
+                    life["pid"].as_u64() == Some(u64::from(pid))
+                        && life["ceiling"].as_i64() == Some(20)
+                }),
+                "pid {pid} missing ceiling 20 in darwinbg.lives: {recorded_lives:?}"
+            );
+        }
+        assert_tree_max_priority(&burner.pids, 4, "during land gate");
+
+        let gate_id = land_gate.job_id;
+        land_gate.finish(&fixture.handle).await;
+        assert_eq!(
+            fixture.gateway.recv_event("land gate-end").await,
+            GateWatchEvent::GateEnd {
+                job_id: gate_id.get(),
+            }
+        );
+        wait_for_liveness(
+            &fixture.handle,
+            "darwinbg cleared on published liveness",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                liveness
+                    .job_gate_priority(burner.job_id)
+                    .is_some_and(|state| !state.darwinbg_active && state.darwinbg_cleared >= 1)
+            },
+        )
+        .await;
+        let cleared_ledger: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fixture.ledger).expect("read group ledger"))
+                .expect("parse group ledger");
+        assert!(
+            cleared_ledger.get("darwinbg").is_none(),
+            "darwinbg must be absent from group ledger after clear: {cleared_ledger}"
+        );
+        assert_tree_max_priority(&burner.pids, 20, "after land gate");
+
+        let burner_id = burner.job_id;
+        burner.stop(&fixture.handle).await;
+        let _ = fixture.handle.trace_health().await.unwrap();
+        let rows = gate_span_rows(&fixture.telemetry, burner_id);
+        assert!(
+            rows.iter()
+                .any(|row| row.entry_type == "info" && row.message == "job.darwinbg.set"),
+            "missing job.darwinbg.set row: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.entry_type == "info" && row.message == "job.darwinbg.cleared"),
+            "missing job.darwinbg.cleared row: {rows:?}"
+        );
+        let unconfirmed: Vec<&GateSpanRow> = rows
+            .iter()
+            .filter(|row| row.message == "job.darwinbg.unconfirmed")
+            .collect();
+        assert!(
+            unconfirmed.is_empty(),
+            "UTILITY-clamped burner must confirm clear at 20 with zero unconfirmed rows: {unconfirmed:?}"
+        );
+
+        fixture
+            .handle
+            .retire(NxDaemonRetirement::Recorded)
+            .await
+            .unwrap();
+    }
+
+    /// Red (idle host): a background job that ignores tokens and burns > 1.5 cores is never set
+    /// `PRIO_DARWIN_BG` while the driven host CPU source reports at least one idle core across
+    /// several 3 s windows (keeps its pre-set ceiling, no ledger entry, no `job.darwinbg.set` row).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_job_past_its_tokens_is_not_backgrounded_while_the_host_has_an_idle_core() {
+        let (_host_cpu_tx, host_cpu) = driven_host_cpu(2_000);
+        let mut fixture = start_burner_fixture_with_host_cpu("gate-darwinbg-idle", host_cpu);
+        let burner = CpuBurner::start(&fixture.handle, &fixture.root, "burner", 3).await;
+        let initial_ceiling = observed_tree_ceiling(&burner.pids, "before land gate");
+
+        let land_gate = GateJob::start(
+            &fixture.handle,
+            &fixture.root,
+            "land-gate",
+            Some(JobLander {
+                pid: std::process::id(),
+                start: 1,
+            }),
+        )
+        .await;
+        assert_eq!(
+            fixture.gateway.recv_event("land gate-start").await,
+            GateWatchEvent::GateStart {
+                job_id: land_gate.job_id.get(),
+            }
+        );
+
+        wait_for_liveness(
+            &fixture.handle,
+            "several darwinbg evaluation windows on published liveness",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                liveness
+                    .job_gate_priority(burner.job_id)
+                    .is_some_and(|state| state.darwinbg_windows >= 2)
+            },
+        )
+        .await;
+        let state = fixture
+            .handle
+            .watch_liveness()
+            .expect("watch supervisor liveness")
+            .borrow()
+            .job_gate_priority(burner.job_id)
+            .expect("burner is live");
+        assert!(
+            !state.darwinbg_active && state.darwinbg_cleared == 0,
+            "burner must never be backgrounded while an idle core exists: {state:?}"
+        );
+        assert_tree_max_priority(
+            &burner.pids,
+            initial_ceiling,
+            "during land gate with idle core",
+        );
+        if let Ok(bytes) = std::fs::read(&fixture.ledger) {
+            let ledger_value: serde_json::Value =
+                serde_json::from_slice(&bytes).expect("parse group ledger");
+            assert!(
+                ledger_value.get("darwinbg").is_none(),
+                "darwinbg must stay absent from ledger while host has idle core: {ledger_value}"
+            );
+        }
+
+        let gate_id = land_gate.job_id;
+        land_gate.finish(&fixture.handle).await;
+        assert_eq!(
+            fixture.gateway.recv_event("land gate-end").await,
+            GateWatchEvent::GateEnd {
+                job_id: gate_id.get(),
+            }
+        );
+
+        let burner_id = burner.job_id;
+        burner.stop(&fixture.handle).await;
+        let _ = fixture.handle.trace_health().await.unwrap();
+        let rows = gate_span_rows(&fixture.telemetry, burner_id);
+        assert!(
+            !rows.iter().any(|row| {
+                row.message == "job.darwinbg.set" || row.message == "job.darwinbg.cleared"
+            }),
+            "no job.darwinbg.set or cleared row while host has an idle core: {rows:?}"
+        );
+
+        fixture
+            .handle
+            .retire(NxDaemonRetirement::Recorded)
+            .await
+            .unwrap();
+    }
+
+    /// Red (busy -> idle -> busy -> span-off): a token-ignoring burner is backgrounded when the
+    /// driven host CPU source shows < 1 idle core (readback 4, `job.darwinbg.set` carries
+    /// `host_idle_millicores`), restored within one window as soon as an idle core returns while
+    /// the gate still runs (back to its pre-set ceiling, ledger cleared, `job.darwinbg.cleared` carries
+    /// `host_idle_millicores`), judged again from its next window when the host loses its idle
+    /// core again (readback 4), and cleared again when the gate ends (`host_idle_millicores` null).
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_job_past_its_tokens_is_backgrounded_without_an_idle_core_and_restored_when_one_returns()
+     {
+        let (host_cpu_tx, host_cpu) = driven_host_cpu(500);
+        let mut fixture = start_burner_fixture_with_host_cpu("gate-darwinbg-toggle", host_cpu);
+        let burner = CpuBurner::start(&fixture.handle, &fixture.root, "burner", 3).await;
+        let initial_ceiling = observed_tree_ceiling(&burner.pids, "before land gate");
+
+        let land_gate = GateJob::start(
+            &fixture.handle,
+            &fixture.root,
+            "land-gate",
+            Some(JobLander {
+                pid: std::process::id(),
+                start: 1,
+            }),
+        )
+        .await;
+        assert_eq!(
+            fixture.gateway.recv_event("land gate-start").await,
+            GateWatchEvent::GateStart {
+                job_id: land_gate.job_id.get(),
+            }
+        );
+
+        // 1. Host has < 1 idle core (500 mcores): burner is backgrounded (pth_maxpriority == 4).
+        wait_for_liveness(
+            &fixture.handle,
+            "darwinbg active when host has < 1 idle core",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                liveness
+                    .job_gate_priority(burner.job_id)
+                    .is_some_and(|state| state.darwinbg_active)
+            },
+        )
+        .await;
+        assert_tree_max_priority(&burner.pids, 4, "backgrounded without an idle core");
+
+        // 2. An idle core returns (2000 mcores) while the gate still runs: cleared within one
+        // window (back to its pre-set ceiling, ledger cleared).
+        host_cpu_tx
+            .send(host_cpu_reading(2_000))
+            .expect("send idle host CPU reading");
+        wait_for_liveness(
+            &fixture.handle,
+            "darwinbg cleared on idle core while land gate still runs",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                liveness
+                    .job_gate_priority(burner.job_id)
+                    .is_some_and(|state| !state.darwinbg_active && state.darwinbg_cleared >= 1)
+            },
+        )
+        .await;
+        let cleared_ledger: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fixture.ledger).expect("read group ledger"))
+                .expect("parse group ledger");
+        assert!(
+            cleared_ledger.get("darwinbg").is_none(),
+            "darwinbg must be absent from group ledger after idle-core clear: {cleared_ledger}"
+        );
+        assert_tree_max_priority(
+            &burner.pids,
+            initial_ceiling,
+            "restored when idle core returns",
+        );
+
+        // 3. Host loses its idle core again (250 mcores) while the gate still runs: the cleared
+        // job is judged again from its next window and backgrounded again.
+        host_cpu_tx
+            .send(host_cpu_reading(250))
+            .expect("send busy host CPU reading");
+        wait_for_liveness(
+            &fixture.handle,
+            "darwinbg re-applied when host loses its idle core again",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                liveness
+                    .job_gate_priority(burner.job_id)
+                    .is_some_and(|state| state.darwinbg_active && state.darwinbg_cleared >= 1)
+            },
+        )
+        .await;
+        assert_tree_max_priority(&burner.pids, 4, "re-backgrounded without an idle core");
+
+        // 4. Gate ends: span-off clears it again.
+        let gate_id = land_gate.job_id;
+        land_gate.finish(&fixture.handle).await;
+        assert_eq!(
+            fixture.gateway.recv_event("land gate-end").await,
+            GateWatchEvent::GateEnd {
+                job_id: gate_id.get(),
+            }
+        );
+        wait_for_liveness(
+            &fixture.handle,
+            "darwinbg cleared on land gate end",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                liveness
+                    .job_gate_priority(burner.job_id)
+                    .is_some_and(|state| !state.darwinbg_active && state.darwinbg_cleared >= 2)
+            },
+        )
+        .await;
+        assert_tree_max_priority(&burner.pids, initial_ceiling, "cleared when land gate ends");
+
+        let burner_id = burner.job_id;
+        burner.stop(&fixture.handle).await;
+        let _ = fixture.handle.trace_health().await.unwrap();
+        let rows = gate_span_rows(&fixture.telemetry, burner_id);
+        let set_rows: Vec<&GateSpanRow> = rows
+            .iter()
+            .filter(|row| row.entry_type == "info" && row.message == "job.darwinbg.set")
+            .collect();
+        let cleared_rows: Vec<&GateSpanRow> = rows
+            .iter()
+            .filter(|row| row.entry_type == "info" && row.message == "job.darwinbg.cleared")
+            .collect();
+        assert_eq!(
+            set_rows.len(),
+            2,
+            "expected two job.darwinbg.set rows: {rows:?}"
+        );
+        assert!(
+            set_rows[0].cpu_millicores.is_some_and(|mc| mc > 1500)
+                && set_rows[0].tokens == Some(1)
+                && set_rows[0].host_idle_millicores == Some(500),
+            "first set row mismatch: {:?}",
+            set_rows[0]
+        );
+        assert!(
+            set_rows[1].cpu_millicores.is_some_and(|mc| mc > 1500)
+                && set_rows[1].tokens == Some(1)
+                && set_rows[1].host_idle_millicores == Some(250),
+            "second set row mismatch: {:?}",
+            set_rows[1]
+        );
+        assert_eq!(
+            cleared_rows.len(),
+            2,
+            "expected two job.darwinbg.cleared rows: {rows:?}"
+        );
+        assert_eq!(
+            cleared_rows[0].host_idle_millicores,
+            Some(2_000),
+            "idle-core clear row must carry host_idle_millicores: {:?}",
+            cleared_rows[0]
+        );
+        assert_eq!(
+            cleared_rows[1].host_idle_millicores, None,
+            "span-off clear row must leave host_idle_millicores null: {:?}",
+            cleared_rows[1]
+        );
+
+        fixture
+            .handle
+            .retire(NxDaemonRetirement::Recorded)
+            .await
+            .unwrap();
+    }
+
+    /// Red (c): a supervisor killed while holding `PRIO_DARWIN_BG` on a recorded job's life.
+    /// Recovery must clear `PRIO_DARWIN_BG` on every recorded life BEFORE ending any group
+    /// (sending `SIGTERM`). Proven without a race by trapping `SIGTERM` in the burner: its
+    /// handler reads its own threads' `pth_maxpriority` through `PROC_PIDTHREADINFO` and writes
+    /// the values to a file before exiting. Today's code sends `SIGTERM` with `PRIO_DARWIN_BG`
+    /// still set so the handler records `4`; fixed, it records the process's pre-set ceiling.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn supervisor_recovery_clears_darwinbg_before_sending_sigterm() {
+        use cowshed_core::runtime::job_groups::GroupLeader;
+        use cowshed_core::runtime::process_events::{Darwin, ProcessReads as _};
+        use std::io::BufRead as _;
+        use std::os::unix::process::CommandExt as _;
+        use std::process::{Command, Stdio};
+
+        let root = TempRoot::new_in(&temp_parent::canonical_parent(), "gate-recovery-c");
+        let result_path = root.join("sigterm-maxprio.txt");
+        let ledger = root.join("supervisor.groups");
+
+        let script = r#"
+import ctypes, os, signal, struct, sys
+
+result_path = sys.argv[1]
+threadinfo_size = int(sys.argv[2])
+maxprio_offset = int(sys.argv[3])
+PROC_PIDLISTTHREADS = int(sys.argv[4])
+PROC_PIDTHREADINFO = int(sys.argv[5])
+
+libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib')
+libc.proc_pidinfo.argtypes = [
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_uint64,
+    ctypes.c_void_p,
+    ctypes.c_int,
+]
+libc.proc_pidinfo.restype = ctypes.c_int
+
+def read_max_priorities():
+    pid = os.getpid()
+    tids = (ctypes.c_uint64 * 64)()
+    nbytes = libc.proc_pidinfo(pid, PROC_PIDLISTTHREADS, 0, tids, ctypes.sizeof(tids))
+    assert nbytes > 0, f'PROC_PIDLISTTHREADS failed: {nbytes}'
+    count = nbytes // 8
+    buf = ctypes.create_string_buffer(threadinfo_size)
+    out = []
+    for i in range(count):
+        got = libc.proc_pidinfo(pid, PROC_PIDTHREADINFO, tids[i], buf, threadinfo_size)
+        if got == threadinfo_size:
+            (prio,) = struct.unpack_from('i', buf, maxprio_offset)
+            out.append(prio)
+    return out
+
+def on_term(_signum, _frame):
+    prios = read_max_priorities()
+    with open(result_path, 'w', encoding='utf-8') as f:
+        f.write(','.join(str(p) for p in prios) + '\n')
+        f.flush()
+    os._exit(0)
+
+signal.signal(signal.SIGTERM, on_term)
+initial = read_max_priorities()
+sys.stdout.write('ready ' + ','.join(str(p) for p in initial) + '\n')
+sys.stdout.flush()
+os.read(0, 1)
+"#;
+        let threadinfo_size = std::mem::size_of::<libc::proc_threadinfo>();
+        let maxprio_offset = std::mem::offset_of!(libc::proc_threadinfo, pth_maxpriority);
+        let mut child = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"exec python3 -c "$1" "$2" "$3" "$4" "$5" "$6""#,
+                "darwinbg-recovery-burner",
+                script,
+                result_path.to_str().unwrap(),
+                &threadinfo_size.to_string(),
+                &maxprio_offset.to_string(),
+                "6",
+                &libc::PROC_PIDTHREADINFO.to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .process_group(0)
+            .spawn_locked()
+            .expect("spawn recovery burner");
+        let pid = child.id();
+        let mut ready = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut ready)
+            .expect("read burner ready line");
+        let initial: Vec<i32> = ready
+            .trim()
+            .strip_prefix("ready ")
+            .unwrap_or_else(|| panic!("unexpected ready line: {ready:?}"))
+            .split(',')
+            .map(|value| value.parse().unwrap())
+            .collect();
+        let initial_ceiling = initial[0];
+        assert!(
+            initial_ceiling > 4 && initial.iter().all(|&p| p == initial_ceiling),
+            "burner self-check must read a non-BG ceiling before PRIO_DARWIN_BG, got {initial:?}"
+        );
+
+        let leader = GroupLeader::observe(pid).expect("observe burner group leader");
+        let record = Darwin
+            .record(pid)
+            .expect("read burner record")
+            .expect("burner is running");
+        let boot_session = cowshed_apfs::attach_budget::boot()
+            .expect("read boot session")
+            .session;
+
+        // SAFETY: `pid` is our live child in its own process group.
+        let set =
+            unsafe { libc::setpriority(libc::PRIO_DARWIN_PROCESS, pid, libc::PRIO_DARWIN_BG) };
+        assert_eq!(
+            set,
+            0,
+            "set PRIO_DARWIN_BG on burner: {}",
+            std::io::Error::last_os_error()
+        );
+        assert_tree_max_priority(&[pid], 4, "burner has PRIO_DARWIN_BG before recovery");
+
+        // Record the dead supervisor's ledger naming this live job and life.
+        let payload = serde_json::json!({
+            "supervisor": 1,
+            "groups": [{
+                "jobId": 1,
+                "pgid": leader.pgid(),
+                "leaderStart": leader.start(),
+                "members": {
+                    "bootSession": boot_session,
+                    "lives": [{
+                        "pid": pid,
+                        "birth": record.unique_id,
+                    }]
+                }
+            }],
+            "darwinbg": {
+                "bootSession": boot_session,
+                "lives": [{
+                    "pid": pid,
+                    "birth": record.unique_id,
+                    "ceiling": initial_ceiling,
+                }]
+            }
+        });
+        std::fs::write(&ledger, serde_json::to_vec(&payload).unwrap()).unwrap();
+
+        let recovered =
+            cowshed_core::runtime::job_groups::take_lost(&ledger, Duration::from_secs(2))
+                .expect("recovery take_lost");
+        let status = child.wait_bounded().expect("reap burner");
+        assert!(
+            status.success(),
+            "burner exited cleanly on SIGTERM: {status:?}"
+        );
+
+        let observed: Vec<i32> = std::fs::read_to_string(&result_path)
+            .expect("burner SIGTERM handler wrote max priorities")
+            .trim()
+            .split(',')
+            .map(|value| value.parse().unwrap())
+            .collect();
+        assert!(
+            !observed.is_empty() && observed.iter().all(|&p| p == initial_ceiling),
+            "SIGTERM handler must observe pth_maxpriority == {initial_ceiling} (darwinbg cleared before TERM), got {observed:?}"
+        );
+        assert!(
+            recovered.darwinbg_cleared.iter().any(|cleared| {
+                cleared.job_id == Some(1)
+                    && cleared.life.pid == pid
+                    && cleared.life.birth.0 == record.unique_id
+                    && cleared.confirmed
+            }),
+            "recovery record must name the cleared darwinbg life: {:?}",
+            recovered.darwinbg_cleared
+        );
+    }
+
+    /// Red (d): a gateway that goes silent while a land's gate runs (without closing the socket).
+    /// Waiting the real 15 s `deadline::HEARTBEAT_SILENCE` bound (no test knob), the supervisor
+    /// treats gate state as off, restores every drained token byte (`job.tokens.restored`), and
+    /// on macOS clears `PRIO_DARWIN_BG` (back to its pre-set ceiling, `job.darwinbg.cleared`).
+    #[tokio::test]
+    async fn gateway_silence_restores_tokens_and_clears_darwinbg_within_silence_bound() {
+        #[cfg(target_os = "macos")]
+        let mut fixture = start_burner_fixture("gate-silence");
+        #[cfg(not(target_os = "macos"))]
+        let mut fixture = start_fixture("gate-silence", false);
+        let mut bg = JobserverClient::start(
+            &fixture.handle,
+            &fixture.root,
+            "bg",
+            ExecClass::Background,
+            4,
+        )
+        .await;
+        #[cfg(target_os = "macos")]
+        let burner = CpuBurner::start(&fixture.handle, &fixture.root, "burner", 3).await;
+        #[cfg(target_os = "macos")]
+        let initial_ceiling = observed_tree_ceiling(&burner.pids, "before gateway silence");
+
+        let land_gate = GateJob::start(
+            &fixture.handle,
+            &fixture.root,
+            "land-gate",
+            Some(JobLander {
+                pid: std::process::id(),
+                start: 1,
+            }),
+        )
+        .await;
+        assert_eq!(
+            fixture.gateway.recv_event("land gate-start").await,
+            GateWatchEvent::GateStart {
+                job_id: land_gate.job_id.get(),
+            }
+        );
+
+        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        assert_eq!(bg.fionread().await, 0);
+
+        #[cfg(target_os = "macos")]
+        {
+            wait_for_liveness(
+                &fixture.handle,
+                "darwinbg active before gateway silence",
+                cowshed_os::test_backstop::NO_PROGRESS,
+                |liveness| {
+                    liveness
+                        .job_gate_priority(burner.job_id)
+                        .is_some_and(|state| state.darwinbg_active)
+                },
+            )
+            .await;
+            assert_tree_max_priority(&burner.pids, 4, "before gateway silence");
+        }
+
+        // Gateway goes silent without closing the socket while the land's gate still runs.
+        fixture.gateway.go_silent();
+
+        // Wait on fifo readability across the real 15 s silence bound.
+        bg.wait_tokens_backstop(3).await;
+
+        #[cfg(target_os = "macos")]
+        {
+            wait_for_liveness(
+                &fixture.handle,
+                "darwinbg cleared after gateway silence",
+                cowshed_os::test_backstop::NO_PROGRESS,
+                |liveness| {
+                    liveness
+                        .job_gate_priority(burner.job_id)
+                        .is_some_and(|state| !state.darwinbg_active && state.darwinbg_cleared >= 1)
+                },
+            )
+            .await;
+            let cleared_ledger: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&fixture.ledger).expect("read group ledger"))
+                    .expect("parse group ledger");
+            assert!(
+                cleared_ledger.get("darwinbg").is_none(),
+                "darwinbg must be absent from ledger after gateway silence: {cleared_ledger}"
+            );
+            assert_tree_max_priority(&burner.pids, initial_ceiling, "after gateway silence");
+            let burner_id = burner.job_id;
+            burner.stop(&fixture.handle).await;
+            let _ = fixture.handle.trace_health().await.unwrap();
+            let burner_rows = gate_span_rows(&fixture.telemetry, burner_id);
+            assert!(
+                burner_rows
+                    .iter()
+                    .any(|row| row.entry_type == "info" && row.message == "job.darwinbg.cleared"),
+                "missing job.darwinbg.cleared after gateway silence: {burner_rows:?}"
+            );
+        }
+
+        land_gate.finish(&fixture.handle).await;
+        let bg_id = bg.job_id;
+        bg.exit(&fixture.handle).await;
+        let _ = fixture.handle.trace_health().await.unwrap();
+        let bg_rows = gate_span_rows(&fixture.telemetry, bg_id);
+        assert!(
+            bg_rows.iter().any(|row| {
+                row.entry_type == "info"
+                    && row.message == "job.tokens.restored"
+                    && row.tokens == Some(3)
+            }),
+            "missing job.tokens.restored(3) after gateway silence: {bg_rows:?}"
+        );
+
+        fixture
+            .handle
+            .retire(NxDaemonRetirement::Recorded)
+            .await
+            .unwrap();
+    }
+
+    /// Red for defect 1: while the gateway is silent, a continuous stream of local `gate-start`
+    /// and `gate-end` commands must NOT reset the gateway silence deadline; the span must end and
+    /// restore tokens once `deadline::HEARTBEAT_SILENCE` elapses from the gateway's last frame.
+    #[tokio::test]
+    async fn land_gate_local_commands_do_not_extend_gateway_silence() {
+        let mut fixture = start_fixture("gate-silence-cmds", false);
+        let mut bg = JobserverClient::start(
+            &fixture.handle,
+            &fixture.root,
+            "bg",
+            ExecClass::Background,
+            4,
+        )
+        .await;
+        let lander = Some(JobLander {
+            pid: std::process::id(),
+            start: 1,
+        });
+        let land_gate = GateJob::start(&fixture.handle, &fixture.root, "land-gate", lander).await;
+        assert_eq!(
+            fixture.gateway.recv_event("initial gate-start").await,
+            GateWatchEvent::GateStart {
+                job_id: land_gate.job_id.get(),
+            }
+        );
+        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        assert_eq!(bg.fionread().await, 0);
+
+        // Gateway stops sending frames without closing the socket.
+        fixture.gateway.go_silent();
+
+        // Concurrently send local `gate-start`/`gate-end` commands driven purely by real job
+        // start/exit events while awaiting the real silence bound (`HEARTBEAT_SILENCE` +
+        // `HEARTBEAT` slack for delivery). The span-off observable is the bg fifo getting its 3
+        // tokens back (not actor-published liveness, which lags behind a stalled turn by design).
+        let handle_ref = &fixture.handle;
+        let root_ref = &fixture.root;
+        let bg_id = bg.job_id;
+        let wait_tokens_back =
+            bg.wait_tokens_within(3, deadline::HEARTBEAT_SILENCE + deadline::HEARTBEAT);
+        let local_commands = async {
+            let mut n = 0_u64;
+            loop {
+                n += 1;
+                let pulse_gate =
+                    GateJob::start(handle_ref, root_ref, &format!("pulse-gate-{n}"), lander).await;
+                pulse_gate.finish(handle_ref).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            () = wait_tokens_back => {}
+            () = local_commands => unreachable!("local gate command stream is endless"),
+        }
+
+        land_gate.finish(&fixture.handle).await;
+        wait_for_liveness(
+            &fixture.handle,
+            "liveness reflects span off after jobs finish",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                !liveness.gate_active()
+                    && liveness
+                        .job_gate_priority(bg_id)
+                        .is_some_and(|state| state.tokens_withdrawn == 0)
+            },
+        )
+        .await;
+        bg.exit(&fixture.handle).await;
+        let _ = fixture.handle.trace_health().await.unwrap();
+        let bg_rows = gate_span_rows(&fixture.telemetry, bg_id);
+        assert!(
+            bg_rows.iter().any(|row| {
+                row.entry_type == "info"
+                    && row.message == "job.tokens.restored"
+                    && row.tokens == Some(3)
+            }),
+            "missing job.tokens.restored(3) after silent gateway with local commands: {bg_rows:?}"
+        );
+        fixture
+            .handle
+            .retire(NxDaemonRetirement::Recorded)
+            .await
+            .unwrap();
+    }
+
+    /// Red for defect 2: when the gateway closes its watch connection, the supervisor gives back
+    /// tokens and waits for the next gateway `Request::Hello` on its supervisor socket rather than
+    /// running a retry timer. A restarted gateway bound on `<store>/gateway.sock` receives no
+    /// connection until it sends `hello`, at which point the supervisor re-establishes the watch
+    /// and replays active local gates.
+    #[tokio::test]
+    async fn land_gate_gateway_restart_reconnects_only_on_hello() {
+        let mut fixture = start_fixture("ghr", false);
+        let sup_sock = fixture.root.join("s.sock");
+        let sup_listener = supervisor_socket::bind(&sup_sock)
+            .await
+            .expect("bind supervisor socket");
+        let serve_task = tokio::spawn(supervisor_socket::serve(
+            sup_listener,
+            fixture.handle.clone(),
+            None,
+            None,
+        ));
+
+        let mut bg = JobserverClient::start(
+            &fixture.handle,
+            &fixture.root,
+            "bg",
+            ExecClass::Background,
+            4,
+        )
+        .await;
+        let lander = Some(JobLander {
+            pid: std::process::id(),
+            start: 1,
+        });
+        let land_gate = GateJob::start(&fixture.handle, &fixture.root, "land-gate", lander).await;
+        assert_eq!(
+            fixture.gateway.recv_event("initial gate-start").await,
+            GateWatchEvent::GateStart {
+                job_id: land_gate.job_id.get(),
+            }
+        );
+        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        assert_eq!(bg.fionread().await, 0);
+
+        // Close gateway #1: supervisor observes EOF, turns span off, and restores tokens.
+        fixture.gateway.close().await;
+        wait_for_liveness(
+            &fixture.handle,
+            "span off after gateway #1 close",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                !liveness.gate_active()
+                    && liveness
+                        .job_gate_priority(bg.job_id)
+                        .is_some_and(|state| state.tokens_withdrawn == 0)
+            },
+        )
+        .await;
+        bg.wait_tokens(3).await;
+
+        // Bind gateway #2 on the same store socket without sending `hello` yet. Run a local
+        // gate job while disconnected: neither a timer nor local commands may reconnect before
+        // the restarted gateway says `hello`.
+        let mut gateway_2 = StandInGateway::start(&fixture.store_root);
+        let between_gate =
+            GateJob::start(&fixture.handle, &fixture.root, "between-gate", lander).await;
+        between_gate.finish(&fixture.handle).await;
+        let _ = fixture.handle.info(bg.job_id).await.unwrap();
+        assert_eq!(
+            gateway_2.connection_count(),
+            0,
+            "supervisor must not reconnect to restarted gateway before Request::Hello"
+        );
+
+        // Restarted gateway sends `Request::Hello` (as SupervisorManager does on re-adoption):
+        // supervisor immediately opens a new `gate-watch`, replays the still-running `land_gate`,
+        // and withdraws `bg`'s tokens again.
+        let _ = supervisor_socket::hello(&sup_sock)
+            .await
+            .expect("gateway hello on supervisor socket");
+        assert_eq!(
+            gateway_2
+                .recv_event("replayed gate-start after hello")
+                .await,
+            GateWatchEvent::GateStart {
+                job_id: land_gate.job_id.get(),
+            }
+        );
+        assert_eq!(gateway_2.connection_count(), 1);
+        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        assert_eq!(bg.fionread().await, 0);
+
+        // Ending `land_gate` restores `bg`'s tokens through gateway #2.
+        let gate_id = land_gate.job_id;
+        land_gate.finish(&fixture.handle).await;
+        assert_eq!(
+            gateway_2.recv_event("gate-end on gateway #2").await,
+            GateWatchEvent::GateEnd {
+                job_id: gate_id.get(),
+            }
+        );
+        bg.wait_tokens(3).await;
+
+        bg.exit(&fixture.handle).await;
+        gateway_2.close().await;
+        serve_task.abort();
+        fixture
+            .handle
+            .retire(NxDaemonRetirement::Recorded)
+            .await
+            .unwrap();
+    }
+
+    const STALL_SPAWN_ENV: &str = "COWSHED_TEST_STALL_SPAWN";
+
+    /// Drops/sends the stall release even if an assertion panics, so a stalled spawn turn always
+    /// finishes cleanly during test teardown.
+    struct StallReleaseGuard(Option<oneshot::Sender<()>>);
+
+    impl StallReleaseGuard {
+        fn release(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl Drop for StallReleaseGuard {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    /// Typed `SpawnSink` wrapper that stalls one marked request (`STALL_SPAWN_ENV`) inside the
+    /// actor's spawn turn after reporting entry on `entered` and until `release` completes.
+    struct StallingSpawnSink<S> {
+        inner: S,
+        entered: Option<oneshot::Sender<()>>,
+        release: Option<oneshot::Receiver<()>>,
+    }
+
+    #[async_trait]
+    impl<S: SpawnSink> SpawnSink for StallingSpawnSink<S> {
+        async fn admit_membership(
+            &mut self,
+            authority: &WorkspaceAuthoritySnapshot,
+            job_id: JobId,
+            class: ExecClass,
+        ) -> Result<Option<cowshed_core::runtime::supervisor::JobMembership>> {
+            self.inner.admit_membership(authority, job_id, class).await
+        }
+
+        async fn spawn(
+            &mut self,
+            request: ProcessSpawnRequest,
+            events: mpsc::Sender<ProcessEvent>,
+        ) -> Result<Box<dyn RunningProcess>> {
+            if request.env.contains_key(STALL_SPAWN_ENV) {
+                if let Some(entered) = self.entered.take() {
+                    let _ = entered.send(());
+                }
+                if let Some(release) = self.release.take() {
+                    let _ = release.await;
+                }
+            }
+            self.inner.spawn(request, events).await
+        }
+
+        fn shell_pool(&self) -> Option<cowshed_core::runtime::shell_pool::PoolCounts> {
+            self.inner.shell_pool()
+        }
+    }
+
+    fn start_stalling_fixture<S: SpawnSink + 'static>(
+        name: &str,
+        inner: S,
+        use_fake_artifacts: bool,
+    ) -> (GateFixture, oneshot::Receiver<()>, StallReleaseGuard) {
+        let (mut config, root) = isolated_config(&temp_parent::canonical_parent(), name);
+        config.default_cwd = None;
+        config.term_grace = Duration::from_secs(1);
+        #[cfg(target_os = "macos")]
+        {
+            config.host_cpu = driven_host_cpu(0).1;
+        }
+        std::fs::create_dir_all(&config.sandbox.home).unwrap();
+        std::fs::create_dir_all(config.workspace_root.join(".cowshed/bin")).unwrap();
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(
+                    config
+                        .workspace_root
+                        .join(cowshed_core::workspace_credentials::WORKSPACE_TOKEN_PATH),
+                )
+                .unwrap()
+                .write_all(
+                    cowshed_gateway_types::WorkspaceToken::from_bytes([7; 32])
+                        .encode()
+                        .as_bytes(),
+                )
+                .unwrap();
+        }
+        let telemetry = root.join("telemetry");
+        std::fs::create_dir_all(&telemetry).unwrap();
+        let ledger = root.join("supervisor.groups");
+        config.telemetry_root = Some(telemetry.clone());
+        config.group_ledger = Some(ledger.clone());
+        let store_root = config.sandbox.store_root.clone();
+        let gateway = StandInGateway::start(&store_root);
+        let commitments = cowshed_core::runtime::supervisor::CommitmentPublisher::start(
+            Box::new(cowshed_core::storage::audit::NullAuditSink),
+            8,
+        )
+        .unwrap();
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let spawner = StallingSpawnSink {
+            inner,
+            entered: Some(entered_tx),
+            release: Some(release_rx),
+        };
+        type SinkReceivers = (
+            mpsc::UnboundedReceiver<ArtifactObservation>,
+            mpsc::UnboundedReceiver<OrderObservation>,
+        );
+        let (artifacts, sink_receivers): (Box<dyn ArtifactSink>, Option<SinkReceivers>) =
+            if use_fake_artifacts {
+                let (artifact_tx, artifacts_rx) = mpsc::unbounded_channel();
+                let (order_tx, order_rx) = mpsc::unbounded_channel();
+                (
+                    Box::new(FakeArtifactSink {
+                        sealed_stdout: None,
+                        refused: None,
+                        next: JobId::new(1).unwrap(),
+                        quota: 1024,
+                        jobs: BTreeMap::new(),
+                        terminals: BTreeMap::new(),
+                        authority: config.authority.clone(),
+                        observations: artifact_tx,
+                        order: order_tx,
+                    }),
+                    Some((artifacts_rx, order_rx)),
+                )
+            } else {
+                let store = cowshed_core::runtime::supervisor::ArtifactStoreSink::open(
+                    config.workspace_root.clone(),
+                    &config.owned_repo_ids,
+                    &config.authority,
+                    config.artifacts.clone(),
+                    config.census.clone(),
+                )
+                .unwrap();
+                (Box::new(store), None)
+            };
+        let handle = WorkspaceSupervisor::start_with_sinks(
+            config,
+            Box::new(spawner),
+            artifacts,
+            Box::new(commitments),
+        )
+        .unwrap();
+        handle.gateway_hello();
+        (
+            GateFixture {
+                handle,
+                gateway,
+                store_root,
+                telemetry,
+                ledger,
+                mbx: None,
+                _sink_receivers: sink_receivers,
+                root,
+            },
+            entered_rx,
+            StallReleaseGuard(Some(release_tx)),
+        )
+    }
+
+    /// Red: span-off on gateway silence must restore withdrawn jobserver tokens without waiting
+    /// behind an actor turn stalled inside `SpawnSink::spawn`.
+    #[tokio::test]
+    async fn land_gate_span_off_does_not_wait_behind_a_stalled_spawn() {
+        let (mut fixture, entered_rx, mut release_guard) = start_stalling_fixture(
+            "gate-stall-tok",
+            super::host_process_sink::HostProcessSpawnSink,
+            false,
+        );
+        let mut bg = JobserverClient::start(
+            &fixture.handle,
+            &fixture.root,
+            "bg",
+            ExecClass::Background,
+            4,
+        )
+        .await;
+        let lander = Some(JobLander {
+            pid: std::process::id(),
+            start: 1,
+        });
+        let land_gate = GateJob::start(&fixture.handle, &fixture.root, "land-gate", lander).await;
+        assert_eq!(
+            fixture.gateway.recv_event("initial gate-start").await,
+            GateWatchEvent::GateStart {
+                job_id: land_gate.job_id.get(),
+            }
+        );
+        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        assert_eq!(bg.fionread().await, 0);
+
+        // Start a marked gate job whose spawn stalls inside the actor's admission turn. Await
+        // `entered_rx` BEFORE `go_silent()` so the actor is proven inside the stalled turn before
+        // the silence bound starts counting.
+        let stall_handle = fixture.handle.clone();
+        let stalled_exec = tokio::spawn(async move {
+            stall_handle
+                .exec(
+                    None,
+                    None,
+                    ExecRequest {
+                        command: ExecCommand::Argv(vec![
+                            "/bin/sh".into(),
+                            "-c".into(),
+                            "true".into(),
+                        ]),
+                        cwd: None,
+                        scope: ExecScope::HostGate,
+                        class: ExecClass::Gate,
+                        lander,
+                        want: None,
+                        hold: false,
+                        env: [
+                            (STALL_SPAWN_ENV.into(), "1".into()),
+                            ("PATH".into(), std::env::var("PATH").expect("PATH supplied")),
+                        ]
+                        .into_iter()
+                        .collect(),
+                        ..request(StdinSource::Empty)
+                    },
+                    AdmissionSource::Coordinator,
+                )
+                .await
+        });
+        within_backstop("stalled spawn entered", entered_rx)
+            .await
+            .expect("stalled spawn entered channel closed");
+
+        // Gateway goes silent while the actor is stalled inside `spawn`. Tokens must come back
+        // within the silence bound without waiting for the stalled turn to end.
+        fixture.gateway.go_silent();
+        bg.wait_tokens_within(3, deadline::HEARTBEAT_SILENCE + deadline::HEARTBEAT)
+            .await;
+
+        // Release the stall, finish all jobs, and verify the actor records `job.tokens.restored`.
+        release_guard.release();
+        let stalled_job_id = within_backstop("stalled exec admission", stalled_exec)
+            .await
+            .expect("stalled exec task")
+            .expect("stalled exec succeeded");
+        let stalled_ended =
+            within_backstop("stalled job exit", fixture.handle.wait(stalled_job_id))
+                .await
+                .unwrap();
+        assert_eq!(stalled_ended.exit, Some(ExitStatus::Exited { code: 0 }));
+        land_gate.finish(&fixture.handle).await;
+        let bg_id = bg.job_id;
+        bg.exit(&fixture.handle).await;
+        let _ = fixture.handle.trace_health().await.unwrap();
+        let bg_rows = gate_span_rows(&fixture.telemetry, bg_id);
+        assert!(
+            bg_rows.iter().any(|row| {
+                row.entry_type == "info"
+                    && row.message == "job.tokens.restored"
+                    && row.tokens == Some(3)
+            }),
+            "missing job.tokens.restored(3) after stalled-spawn silence: {bg_rows:?}"
+        );
+        fixture
+            .handle
+            .retire(NxDaemonRetirement::Recorded)
+            .await
+            .unwrap();
+    }
+
+    /// Red (macOS): span-off on gateway silence must also clear `PRIO_DARWIN_BG` on every live
+    /// process of a backgrounded job without waiting behind a stalled actor spawn turn; once the
+    /// stall releases, the actor flushes `.groups` and records `job.darwinbg.cleared`.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn land_gate_darwinbg_clear_does_not_wait_behind_a_stalled_spawn() {
+        let (mut fixture, entered_rx, mut release_guard) =
+            start_stalling_fixture("gate-stall-bg", BurnerSpawnSink, true);
+        let burner = CpuBurner::start(&fixture.handle, &fixture.root, "burner", 3).await;
+        let initial_ceiling = observed_tree_ceiling(&burner.pids, "before land gate");
+
+        let lander = Some(JobLander {
+            pid: std::process::id(),
+            start: 1,
+        });
+        let land_gate = GateJob::start(&fixture.handle, &fixture.root, "land-gate", lander).await;
+        assert_eq!(
+            fixture.gateway.recv_event("initial gate-start").await,
+            GateWatchEvent::GateStart {
+                job_id: land_gate.job_id.get(),
+            }
+        );
+
+        wait_for_liveness(
+            &fixture.handle,
+            "darwinbg active before stalled spawn",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                liveness
+                    .job_gate_priority(burner.job_id)
+                    .is_some_and(|state| state.darwinbg_active)
+            },
+        )
+        .await;
+        assert_tree_max_priority(&burner.pids, 4, "before stalled spawn");
+
+        // Enter the stalled spawn turn BEFORE `go_silent()`.
+        let stall_handle = fixture.handle.clone();
+        let stalled_exec = tokio::spawn(async move {
+            stall_handle
+                .exec(
+                    None,
+                    None,
+                    ExecRequest {
+                        command: ExecCommand::Argv(vec![
+                            "/bin/sh".into(),
+                            "-c".into(),
+                            "true".into(),
+                        ]),
+                        cwd: None,
+                        scope: ExecScope::HostGate,
+                        class: ExecClass::Gate,
+                        lander,
+                        want: None,
+                        hold: false,
+                        env: [
+                            (STALL_SPAWN_ENV.into(), "1".into()),
+                            ("PATH".into(), std::env::var("PATH").expect("PATH supplied")),
+                        ]
+                        .into_iter()
+                        .collect(),
+                        ..request(StdinSource::Empty)
+                    },
+                    AdmissionSource::Coordinator,
+                )
+                .await
+        });
+        within_backstop("stalled spawn entered", entered_rx)
+            .await
+            .expect("stalled spawn entered channel closed");
+
+        // Gateway goes silent while the actor is stalled. Every process of `burner`'s tree must
+        // read back its pre-set ceiling within the silence bound, BEFORE releasing the stall.
+        fixture.gateway.go_silent();
+        let bound = deadline::HEARTBEAT_SILENCE + deadline::HEARTBEAT;
+        let pids = burner.pids.clone();
+        match tokio::time::timeout(bound, async {
+            loop {
+                let all_cleared = pids.iter().all(|&pid| {
+                    procinfo::thread_max_priorities(pid.cast_signed())
+                        .ok()
+                        .flatten()
+                        .is_some_and(|prios| {
+                            !prios.is_empty() && prios.iter().all(|&p| p == initial_ceiling)
+                        })
+                });
+                if all_cleared {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        {
+            Ok(()) => {}
+            Err(_) => {
+                let current: Vec<_> = burner
+                    .pids
+                    .iter()
+                    .map(|&pid| (pid, procinfo::thread_max_priorities(pid.cast_signed())))
+                    .collect();
+                panic!(
+                    "PRIO_DARWIN_BG was not cleared while actor spawn was stalled within {bound:?}: {current:?}"
+                );
+            }
+        }
+        assert_tree_max_priority(
+            &burner.pids,
+            initial_ceiling,
+            "cleared while actor spawn still stalled",
+        );
+
+        // Release the stall; the actor finishes the turn, flushes `.groups`, and records the row.
+        release_guard.release();
+        let stalled_job_id = within_backstop("stalled exec admission", stalled_exec)
+            .await
+            .expect("stalled exec task")
+            .expect("stalled exec succeeded");
+        let stalled_ended =
+            within_backstop("stalled job exit", fixture.handle.wait(stalled_job_id))
+                .await
+                .unwrap();
+        assert_eq!(stalled_ended.exit, Some(ExitStatus::Exited { code: 0 }));
+        wait_for_liveness(
+            &fixture.handle,
+            "darwinbg cleared on liveness after stall release",
+            cowshed_os::test_backstop::NO_PROGRESS,
+            |liveness| {
+                liveness
+                    .job_gate_priority(burner.job_id)
+                    .is_some_and(|state| !state.darwinbg_active && state.darwinbg_cleared >= 1)
+            },
+        )
+        .await;
+        let cleared_ledger: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&fixture.ledger).expect("read group ledger"))
+                .expect("parse group ledger");
+        assert!(
+            cleared_ledger.get("darwinbg").is_none(),
+            "darwinbg must be absent from ledger after stall release: {cleared_ledger}"
+        );
+
+        land_gate.finish(&fixture.handle).await;
+        let burner_id = burner.job_id;
+        burner.stop(&fixture.handle).await;
+        let _ = fixture.handle.trace_health().await.unwrap();
+        let burner_rows = gate_span_rows(&fixture.telemetry, burner_id);
+        assert!(
+            burner_rows
+                .iter()
+                .any(|row| row.entry_type == "info" && row.message == "job.darwinbg.cleared"),
+            "missing job.darwinbg.cleared after stalled-spawn silence: {burner_rows:?}"
+        );
+        fixture
+            .handle
+            .retire(NxDaemonRetirement::Recorded)
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_workspace_token(workspace_root: &Path) {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(workspace_root.join(cowshed_core::workspace_credentials::WORKSPACE_TOKEN_PATH))
+        .unwrap()
+        .write_all(
+            cowshed_gateway_types::WorkspaceToken::from_bytes([7; 32])
+                .encode()
+                .as_bytes(),
+        )
+        .unwrap();
+}
+
+#[cfg(target_os = "macos")]
+fn write_main_scratch_toml(main: &Path, provider: &[&str]) {
+    let quoted: Vec<String> = provider
+        .iter()
+        .map(|arg| serde_json::to_string(arg).expect("quote toml string"))
+        .collect();
+    std::fs::write(
+        main.join(".cowshed.toml"),
+        format!("[scratch]\nprovider = [{}]\n", quoted.join(", ")),
+    )
+    .unwrap();
+}
+
+/// Main's `.cowshed.toml` declares `[scratch] provider`: a sandboxed job receives the provider's
+/// 0700 directory as `TMPDIR`, can write inside it, and cannot list the parent or read/list a
+/// sibling directory under the same parent.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "host-controller authority: nx run cowshed:host-controller-test outside every cow sandbox"]
+async fn host_controller_scratch_provider_supplies_isolated_tmpdir() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let (mut supervisor_config, root) =
+        isolated_config(&temp_parent::canonical_parent(), "scratch-ok");
+    supervisor_config.default_cwd = None;
+    supervisor_config.artifacts.combined_output_quota_bytes = 64 * 1024;
+    let main = root.join("main");
+    std::fs::create_dir_all(&main).unwrap();
+
+    // Fixture parent outside HOME, store, workspace mount and mount_root, so sibling isolation
+    // must hold by cowshed's own profile rules rather than an accidental enclosing deny.
+    let scratch_parent = TempRoot::new_in(&temp_parent::canonical_parent(), "cowshed-sp");
+    let scratch_parent_path = std::fs::canonicalize(&*scratch_parent).unwrap();
+    let sibling = scratch_parent_path.join("sibling");
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(sibling.join("secret"), b"sibling-secret\n").unwrap();
+
+    let lease_dir = scratch_parent_path.join("h00001");
+    let settled_marker = scratch_parent_path.join("settled");
+    let provider_script = main.join("provider.sh");
+    std::fs::write(
+        &provider_script,
+        format!(
+            "#!/bin/sh\nset -eu\nmkdir -m 0700 \"{}\"\nprintf '{{\"directory\":\"%s\"}}\\n' \"{}\"\n/bin/cat >/dev/null\n/bin/rm -rf \"{}\"\nprintf 'settled\\n' > \"{}\"\n",
+            lease_dir.display(),
+            lease_dir.display(),
+            lease_dir.display(),
+            settled_marker.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_main_scratch_toml(&main, &["/bin/sh", "provider.sh"]);
+
+    supervisor_config.sandbox.main_mount = Some(main.clone());
+    let main_config = cowshed_core::storage::bootstrap::main_cowshed_config(&main).unwrap();
+    let scratch_decl = main_config
+        .scratch()
+        .expect("[scratch] parsed from main's .cowshed.toml");
+    supervisor_config.scratch = Some(cowshed_core::runtime::scratch::ScratchProviderConfig::new(
+        scratch_decl.provider().to_vec(),
+        main.clone(),
+        supervisor_config.authority.workspace.as_str().to_owned(),
+        None,
+        None,
+    ));
+    std::fs::create_dir_all(&supervisor_config.sandbox.home).unwrap();
+    std::fs::create_dir_all(&supervisor_config.sandbox.exec_temp_dir).unwrap();
+    std::fs::create_dir_all(supervisor_config.workspace_root.join(".cowshed/bin")).unwrap();
+    write_workspace_token(&supervisor_config.workspace_root);
+
+    let commitments = cowshed_core::runtime::supervisor::CommitmentPublisher::start(
+        Box::new(cowshed_core::storage::audit::NullAuditSink),
+        8,
+    )
+    .unwrap();
+    let handle = WorkspaceSupervisor::start(supervisor_config, commitments).unwrap();
+
+    let script = format!(
+        r#"
+set -eu
+printf 'TMPDIR=%s\n' "$TMPDIR"
+printf 'written' > "$TMPDIR/probe"
+printf 'READ=%s\n' "$(/bin/cat "$TMPDIR/probe")"
+if /bin/ls "{parent}" >/dev/null 2>&1; then printf 'PARENT_LIST=allowed\n'; else printf 'PARENT_LIST=denied\n'; fi
+if /bin/ls "{sibling}" >/dev/null 2>&1; then printf 'SIBLING_LIST=allowed\n'; else printf 'SIBLING_LIST=denied\n'; fi
+if /bin/cat "{sibling}/secret" >/dev/null 2>&1; then printf 'SIBLING_READ=allowed\n'; else printf 'SIBLING_READ=denied\n'; fi
+"#,
+        parent = scratch_parent_path.display(),
+        sibling = sibling.display(),
+    );
+    let job = handle
+        .exec(
+            None,
+            None,
+            ExecRequest {
+                command: ExecCommand::Argv(vec!["/bin/sh".into(), "-c".into(), script.into()]),
+                cwd: None,
+                ..request(StdinSource::Empty)
+            },
+            AdmissionSource::Worker,
+        )
+        .await
+        .unwrap();
+    let info = handle.wait(job).await.unwrap();
+    let stdout = handle
+        .log_read(job, StreamKind::Stdout, 0, false)
+        .await
+        .unwrap();
+    let stderr = handle
+        .log_read(job, StreamKind::Stderr, 0, false)
+        .await
+        .unwrap();
+    handle.retire(NxDaemonRetirement::Recorded).await.unwrap();
+
+    let stdout_text = String::from_utf8_lossy(&stdout.bytes);
+    let stderr_text = String::from_utf8_lossy(&stderr.bytes);
+    assert_eq!(
+        info.exit,
+        Some(ExitStatus::Exited { code: 0 }),
+        "job failed: stdout={stdout_text} stderr={stderr_text}"
+    );
+    assert!(
+        stdout_text.contains(&format!("TMPDIR={}\n", lease_dir.display())),
+        "expected provider TMPDIR {}, got stdout={stdout_text} stderr={stderr_text}",
+        lease_dir.display()
+    );
+    assert!(stdout_text.contains("READ=written\n"), "{stdout_text}");
+    assert!(
+        stdout_text.contains("PARENT_LIST=denied\n"),
+        "parent directory must not be listable: {stdout_text}"
+    );
+    assert!(
+        stdout_text.contains("SIBLING_LIST=denied\n"),
+        "sibling directory must not be listable: {stdout_text}"
+    );
+    assert!(
+        stdout_text.contains("SIBLING_READ=denied\n"),
+        "sibling file must not be readable: {stdout_text}"
+    );
+    assert!(stderr_text.is_empty(), "unexpected stderr: {stderr_text}");
+    drop((scratch_parent, root));
+}
+
+/// A scratch provider that answers `{"unavailable": ...}` or exits without a directory leaves
+/// `TMPDIR` as the store directory and reports the reason on the job's stderr once per supervisor
+/// per distinct reason; a second job meeting the same reason prints nothing.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+#[ignore = "host-controller authority: nx run cowshed:host-controller-test outside every cow sandbox"]
+async fn host_controller_scratch_provider_fallback_reports_reason_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for (label, body, expected_fragment) in [
+        (
+            "scratch-unavailable",
+            "#!/bin/sh\nprintf '{\"unavailable\":\"volume absent\"}\\n'\n",
+            "volume absent",
+        ),
+        ("scratch-exit", "#!/bin/sh\nexit 1\n", "exited"),
+    ] {
+        let (mut supervisor_config, root) =
+            isolated_config(&temp_parent::canonical_parent(), label);
+        supervisor_config.default_cwd = None;
+        supervisor_config.artifacts.combined_output_quota_bytes = 64 * 1024;
+        let expected_store_tmp = supervisor_config.sandbox.exec_temp_dir.clone();
+
+        let main = root.join("main");
+        std::fs::create_dir_all(&main).unwrap();
+        let provider_script = main.join("provider.sh");
+        std::fs::write(&provider_script, body).unwrap();
+        std::fs::set_permissions(&provider_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_main_scratch_toml(&main, &["/bin/sh", "provider.sh"]);
+
+        supervisor_config.sandbox.main_mount = Some(main.clone());
+        let main_config = cowshed_core::storage::bootstrap::main_cowshed_config(&main).unwrap();
+        let scratch_decl = main_config
+            .scratch()
+            .expect("[scratch] parsed from main's .cowshed.toml");
+        supervisor_config.scratch =
+            Some(cowshed_core::runtime::scratch::ScratchProviderConfig::new(
+                scratch_decl.provider().to_vec(),
+                main.clone(),
+                supervisor_config.authority.workspace.as_str().to_owned(),
+                None,
+                None,
+            ));
+        std::fs::create_dir_all(&supervisor_config.sandbox.home).unwrap();
+        std::fs::create_dir_all(&supervisor_config.sandbox.exec_temp_dir).unwrap();
+        std::fs::create_dir_all(supervisor_config.workspace_root.join(".cowshed/bin")).unwrap();
+        write_workspace_token(&supervisor_config.workspace_root);
+
+        let commitments = cowshed_core::runtime::supervisor::CommitmentPublisher::start(
+            Box::new(cowshed_core::storage::audit::NullAuditSink),
+            8,
+        )
+        .unwrap();
+        let handle = WorkspaceSupervisor::start(supervisor_config, commitments).unwrap();
+
+        let run_tmpdir = |handle: &WorkspaceSupervisorHandle| {
+            let handle = handle.clone();
+            async move {
+                let job = handle
+                    .exec(
+                        None,
+                        None,
+                        ExecRequest {
+                            command: ExecCommand::Argv(vec![
+                                "/bin/sh".into(),
+                                "-c".into(),
+                                "printf '%s' \"$TMPDIR\"".into(),
+                            ]),
+                            cwd: None,
+                            ..request(StdinSource::Empty)
+                        },
+                        AdmissionSource::Worker,
+                    )
+                    .await
+                    .unwrap();
+                let info = handle.wait(job).await.unwrap();
+                let stdout = handle
+                    .log_read(job, StreamKind::Stdout, 0, false)
+                    .await
+                    .unwrap();
+                let stderr = handle
+                    .log_read(job, StreamKind::Stderr, 0, false)
+                    .await
+                    .unwrap();
+                (
+                    info,
+                    String::from_utf8_lossy(&stdout.bytes).into_owned(),
+                    String::from_utf8_lossy(&stderr.bytes).into_owned(),
+                )
+            }
+        };
+
+        let (first_info, first_out, first_err) = run_tmpdir(&handle).await;
+        let (second_info, second_out, second_err) = run_tmpdir(&handle).await;
+        handle.retire(NxDaemonRetirement::Recorded).await.unwrap();
+
+        assert_eq!(
+            first_info.exit,
+            Some(ExitStatus::Exited { code: 0 }),
+            "{label}: {first_err}"
+        );
+        assert_eq!(
+            first_out,
+            expected_store_tmp.display().to_string(),
+            "{label}: fallback must keep store TMPDIR"
+        );
+        let expected_tail = format!("; TMPDIR stays {}", expected_store_tmp.display());
+        assert!(
+            first_err.contains("cowshed: scratch provider ")
+                && first_err.contains(expected_fragment)
+                && first_err.contains(&expected_tail),
+            "{label}: expected fallback notice on first job stderr, got: {first_err:?}"
+        );
+
+        assert_eq!(
+            second_info.exit,
+            Some(ExitStatus::Exited { code: 0 }),
+            "{label}: {second_err}"
+        );
+        assert_eq!(
+            second_out,
+            expected_store_tmp.display().to_string(),
+            "{label}: second fallback must keep store TMPDIR"
+        );
+        assert!(
+            second_err.is_empty(),
+            "{label}: second job with same reason must print nothing, got: {second_err:?}"
+        );
+        drop(root);
+    }
 }

@@ -25,7 +25,7 @@ const SCENARIOS: readonly Scenario[] = [
   },
   {
     label: 'a checkout loads its dev build even through compiled dist/ts',
-    module: `${CHECKOUT}/dist/ts/lib/wasm/wasmAllocator.js`,
+    module: `${CHECKOUT}/dist/ts/src/lib/wasm/wasmAllocator.js`,
     holdsSource: true,
     root: `${CHECKOUT}/`,
     artifact: `${CHECKOUT}/.cache/wasm-dev/allocator.wasm`,
@@ -33,7 +33,7 @@ const SCENARIOS: readonly Scenario[] = [
   },
   {
     label: 'an installed package loads the shipped build',
-    module: `${INSTALLED}/dist/ts/lib/wasm/wasmAllocator.js`,
+    module: `${INSTALLED}/dist/ts/src/lib/wasm/wasmAllocator.js`,
     holdsSource: false,
     root: `${INSTALLED}/`,
     artifact: `${INSTALLED}/dist/allocator.wasm`,
@@ -49,7 +49,7 @@ const SCENARIOS: readonly Scenario[] = [
   },
   {
     label: 'a sealed snapshot at a checkout-shaped path loads the shipping build',
-    module: `${CHECKOUT}/dist/ts/lib/wasm/wasmAllocator.js`,
+    module: `${CHECKOUT}/dist/ts/src/lib/wasm/wasmAllocator.js`,
     holdsSource: false,
     root: `${CHECKOUT}/`,
     artifact: `${CHECKOUT}/dist/allocator.wasm`,

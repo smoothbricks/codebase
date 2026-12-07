@@ -9,13 +9,16 @@
     "types": ["bun", "node"]
   },
   "include": ["src/**/*.ts", "src/**/*.cts"],
-  "exclude": ["src/**/*.test.ts", "src/**/__tests__/**"],
+  "exclude": ["src/**/*.test.ts", "src/**/__tests__/**", "src/test-suite-tracer.ts"],
   "references": [
     {
       "path": "../nx-plugin/tsconfig.lib.json"
     },
     {
       "path": "../validation/tsconfig.lib.json"
-    }
+    },
+    { "path": "../build-inputs/tsconfig.lib.json" },
+    { "path": "../failure-summary/tsconfig.lib.json" },
+    { "path": "../nextest-extract/tsconfig.lib.json" }
   ]
 }

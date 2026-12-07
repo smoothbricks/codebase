@@ -258,14 +258,17 @@ there; they contain the endpoint URL, whose userinfo is the workspace token (bel
   directory outside every root, such as a sibling checkout's package at `<checkouts>/pnpm/store/pkg`, stays a developer
   binding. An unset variable leaves its root inactive, and a present root that is empty or relative is refused.
 
-  **Repository-placed caches.** A cache that no detector names — one a repository's own tooling places, such as a
-  TypeScript compiler plugin cache or a prebuilt runtime store — is declared by the repository in main's
-  `.cowshed.toml`, trusted only from main exactly like `[sandbox] deny`:
+  <a id="smoo/cowshed!n/repository-placed-caches"></a>**Repository-placed caches.** A cache that no detector names — one
+  a repository's own tooling places, such as a TypeScript compiler plugin cache or a prebuilt runtime store — is
+  declared by the repository in main's `.cowshed.toml`, trusted only from main exactly like `[sandbox] deny`:
   `[caches] home = ["<path relative to HOME>", …]`. Each entry shares `<host home>/<path>` read-write into every sandbox
   of the project and links `<private HOME>/<path>` to it, so a tool that resolves `$HOME/<path>` reaches the same bytes
   on the host and in every sandbox. Entries are plain relative paths of normal components, created by the supervisor
   like a detector's, and refused when they reach into a hard deny (credentials, cowshed's controller state, another
-  workspace). Nothing is shared for a repository that declares none.
+  workspace). Nothing is shared for a repository that declares none. A repository whose managed shell names a HOME cache
+  declares it, and `smoo monorepo check` refuses the managed ttsc shell file beside a `.cowshed.toml` that does not
+  share `.cache/ttsc`; a repository cowshed adopts without a `.cowshed.toml` is not judged and gets a per-workspace cold
+  Go build cache for ttsc until it adds `[caches] home = [".cache/ttsc"]`.
 
   **Retiring the caches volume.** Earlier releases kept these caches on a dedicated `cowshed.caches` volume (a
   `<pool>/cowshed/caches` dataset on ZFS) at `/private/cowshed/caches` and linked the host's tool paths into it.
@@ -289,22 +292,15 @@ there; they contain the endpoint URL, whose userinfo is the workspace token (bel
      dropping either copy.
   3. Directories the volume held for no detector — the gateway's `mirror/` and `repo-mirrors/`, repository-placed caches
      such as `ttsc/` — move to their HOME location the same way: the gateway's to cowshed's own cache directory, a
-     repository's to the `[caches] home` path that repository declares. Earlier Nix XDG-root wiring also placed Bun's
-     install cache at `nix/.bun/install/cache` and Bun's runtime transpiler cache at `nix/bun`: those move to
-     `~/.bun/install/cache` and `~/.cache/bun`, respectively, not into the transpiler cache at `nix/bun`: those move to
-     `~/.bun/install/cache` and `~/.cache/bun`, respectively, not into the Nix client cache.
-
-     A legacy toolchain cache whose current owner instead declares checkout build state is placed with that existing
-     build volume, never made into a new shared HOME cache merely to retire this volume. For `ttsc/`, the managed shell
-     writes `TTSC_CACHE_DIR=<checkout>/.cache/ttsc-plugins` and `TTSC_GO_CACHE_DIR=<checkout>/.cache/ttsc/go-build`;
-     main already declares `.cache/ttsc` in `[build] state` (16_build_volumes.md, "Declared build state"). The operator
-     explicitly selects that main and witnesses its existing fixed link before moving the legacy tree with the
-     retirement executor. If several mains declare the same toolchain path, this is a deliberate choice of the main
-     whose build volume will retain the old state, not a global name match: the other mains keep their independently
-     declared caches. No detector, HOME-sharing declaration or configuration knob is added. A legacy tree with divergent
-     mutable lock or usage bookkeeping is preserved whole at `<checkout>/.cache/ttsc/cowshed-retired/ttsc`, within that
-     existing declared build state, rather than merged with the current cache; the retained bytes are reported. Writers
-     of the source and destination must be quiet; bytes are preserved, never discarded as a substitute for placement.
+     repository's to the `[caches] home` path that repository declares. A repository's directory is matched to a
+     declared path by name: it goes to the one declared path, among every adopted main's, whose final component is the
+     directory's name, merged as a content-addressed cache. A directory no declared path names, or one that several
+     name, stays in place and is reported with that reason; nothing is placed by guessing. `ttsc/` is such a directory
+     and has no rule of its own: a main whose tooling keeps ttsc's caches under `$HOME/.cache/ttsc` declares
+     `[caches] home = [".cache/ttsc"]`, and the legacy tree, whose `plugins/` and `go-build/` are that directory's
+     layout, merges into it. Earlier Nix XDG-root wiring also placed Bun's install cache at `nix/.bun/install/cache` and
+     Bun's runtime transpiler cache at `nix/bun`: those move to `~/.bun/install/cache` and `~/.cache/bun`, respectively,
+     not into the Nix client cache.
 
   4. Under `--retire-caches-volume`, and only once steps 1–3 left the volume holding nothing but its marker, setup
      deletes the volume (or destroys the dataset), removes its `/etc/fstab` pin and drops it from the storage mount
@@ -359,13 +355,13 @@ there; they contain the endpoint URL, whose userinfo is the workspace token (bel
   - The in-image `.cowshed/env`, sourced by the workspace's `.envrc`, exports what processes cowshed never spawned need
     and no file can give them: on macOS the dev-server port conventions `COWSHED_PORT_BASE` and
     `COWSHED_PORT_BLOCK_SIZE` (04_sandbox.md, cooperative-sandboxing caveat), and in an Nx checkout the local Nx cache
-    route's server and its read-only flag (`NX_SELF_HOSTED_REMOTE_CACHE_SERVER`,
-    `NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY=true`; the route takes no credential, 05_gateway.md "`/nx/v1/cache/{hash}`").
-    It never exports the bare token as `COWSHED_WORKSPACE_TOKEN`. A served mount of a Cargo project with the mbx
-    capability also publishes the canonical mbx environment (11_shell.md, "Canonical mbx environment"), which names the
-    one store at `<bc>/mbx`, and an Nx mount publishes Nx's `NX_MAX_CACHE_SIZE` default; explicit caller cache-size
-    overrides are preserved. A served mount of a Cargo project also exports the Cargo capability's
-    `CARGO_UNSTABLE_MTIME_ON_USE=true`, so a host shell's cargo records each unit use as a job's does
+    route's server and its store bound (`NX_SELF_HOSTED_REMOTE_CACHE_SERVER`,
+    `NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB=1`; the route takes no credential, 05_gateway.md
+    "`/nx/v1/cache/{hash}`"). It never exports the bare token as `COWSHED_WORKSPACE_TOKEN`. A served mount of a Cargo
+    project with the mbx capability also publishes the canonical mbx environment (11_shell.md, "Canonical mbx
+    environment"), which names the one store at `<bc>/mbx`, and an Nx mount publishes Nx's `NX_MAX_CACHE_SIZE` default;
+    explicit caller cache-size overrides are preserved. A served mount of a Cargo project also exports the Cargo
+    capability's `CARGO_UNSTABLE_MTIME_ON_USE=true`, so a host shell's cargo records each unit use as a job's does
     (16_build_volumes.md, "One Cargo environment on every path"). Linux exports no port values: services use private
     loopback and package/proxy wiring uses `http://127.0.0.1:7644`. No workspace-identity variable is exported; anything
     that needs identity derives it from cwd via `.cowshed/workspace.json` or asks the CLI. A served mount binds
@@ -513,6 +509,29 @@ each path they added; an adoption whose write fails is still done, says so and n
 managed target is collected while main's survives an over-budget sweep; and a cowshed garbage-collection run leaves
 every byte under `<bc>/mbx` untouched.
 
+**A retired workspace's mbx state goes with its retirement.** mbx collects a target whose checkout is gone only when the
+checkout's nearest existing ancestor is on the store's filesystem; a checkout absent elsewhere may be an unmounted
+volume, so mbx keeps it until `target.max_age` or a size sweep takes it. A shed's mount tree is never on the build-cache
+volume, so a retired shed is never gone to mbx. Its retirement therefore asks: before a retirement is recorded finished,
+cowshed runs the installed mbx's `mbx clean --under <the workspace's mount by name>` with a cleared environment, `HOME`,
+and `MBX_CACHE_DIR` naming `<bc>/mbx`. Cowshed names only the path its retirement made absent; mbx selects and removes
+the managed targets and learned incremental state it records at or below it, nested worktrees included, and nothing
+else: store objects, cache claims and every other checkout stay, and a target a running command holds is kept and
+reported. Every retirement finishes through that one step, recovery's included, and so does the source a rename retires,
+so a clean that fails (a host link that does not resolve, an mbx that exits non-zero) leaves the retirement journaled
+and its name unusable: a create, fork or rename onto the name first takes the retirement's last step, its clean
+included, and refuses while that clean fails or while any other step of the retirement is unfinished, naming
+`cowshed rm` (`cowshed unadopt` for main's). A land whose unit is gone but whose retirement failed at its clean reports
+the unit retired with its clean pending and still retires its folds. A host without mbx, or without a build-cache volume
+for its store, has nothing to clean. A slot-bound workspace is mounted at its slot's path, so its named path holds no
+record, and its slot's targets stay for the slot's next tenant by design; main is never retired this way. Enforced by
+`a_retired_checkout_is_cleaned_under_its_mount_by_the_installed_mbx_against_the_shared_store`,
+`a_failed_clean_is_an_error_that_names_what_mbx_said`, `a_host_without_mbx_or_its_store_has_nothing_to_clean`,
+`an_unresolved_mbx_link_refuses_the_clean` and
+`directory_a_retirement_mbx_cannot_clean_stays_unfinished_and_holds_its_name_substrate_lifecycle`; which records the
+clean takes, keeps and spares is the pinned mbx's (`cleans_nested_worktrees_and_keeps_a_sibling_with_a_shared_prefix`,
+`an_active_target_is_kept_while_other_targets_are_removed`).
+
 Collecting a live checkout's managed target leaves mbx's `target` link naming the removed directory, and cowshed repairs
 nothing (16_build_volumes.md, "One link per checkout"): mbx places the target again at the checkout's next Cargo build,
 including a build that names its own `--target-dir` at or below `target/`, as the cross-compile lint gate's
@@ -546,7 +565,7 @@ together (16_build_volumes.md, "Clearing a checkout's Nx state"). Jobs reach bot
 build-volume grant (04_sandbox.md), read-only jobs included: a read-only job's source tree is read-only, its build
 volume is not.
 
-**A shared local content directory is refused**, for two facts read in the pinned Nx 24.0.3's native cache
+**A shared local content directory is refused**, for two facts read in the pinned Nx 24.0.6's native cache
 (`packages/nx/src/native/cache/cache.rs`). First, it buys nothing: a local lookup is a query against the checkout's own
 database — an update-and-return on its `cache_outputs` row for the hash — so an entry another checkout wrote into a
 shared directory, with no row in this database, is a miss; sharing the directory produces no cross-checkout hits at all.
@@ -565,8 +584,17 @@ land publishes.
 not-stored (`PUT` 403), and the task runs or keeps its own result (05_gateway.md "`/nx/v1/cache/{hash}`"). A cache that
 cannot answer at all is a miss on the client too (05_gateway.md "The client half"). The store is per user and served on
 loopback, with no credential: a hash names a task's inputs, so a result stored under it is as trustworthy as the local
-cache (05_gateway.md, "No credential: one user, localhost"). Sheds only read it; a land is its only writer, by
-configuration (05_gateway.md, "Sheds read; a land writes").
+cache (05_gateway.md, "No credential: one user, localhost"). Every checkout reads it and stores what is worth its bytes;
+a land publishes the rest of what its gate ran (05_gateway.md, "Every checkout reads and stores").
+
+**What a checkout stores.** A checkout's Nx stores a result it executed only when the task took at least one second per
+MiB of its outputs, counting at least one MiB: `NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB=1`, which every
+workspace's environment sets and the carried Nx patch reads (patches/README.md, "A shed stores what is worth its
+bytes"). A result below the bound is cheaper to build again than to keep, so it costs no archive, no `PUT` and no bytes
+of the store's cap. Measured over the 38 live checkouts of one project (24 h of task history, 2026-11-10): the bound
+keeps 93.5 % of the re-built task minutes at 25.9 % of the bytes that storing every executed result would write. A
+client that does not carry the patch ignores the variable and stores every result; that is the state of a repository on
+a declared Nx version without the change, and it is said here, not hidden behind a flag such a client also ignores.
 
 Nx's live database and local cache remain private to each checkout/build volume (Nx cache, above). Accepted task
 archives are a separate host-owned store, not a shared `.nx` directory, blob CAS, or Cargo warm volume. Cowshed reuses
@@ -581,19 +609,20 @@ interpreter (the owner's ruling, 2026-10-18). Setup installs a content-addressed
 its invoker's `PATH` finds `bun`, named as a devenv or nix profile and never as a store path (05_gateway.md), so that
 `bun` is the one the gateway runs. One process exclusively owns each entries directory, and binds loopback only; its
 configuration is host-owned, and no repository, workspace child environment, or sandbox receives a filesystem grant to
-the store. Every checkout reads its project's results. Only a land publishes: its gate stores every task result that
-succeeded in it, local hits included, without rebuilding (05_gateway.md, "/nx/v1/cache/{hash}"). A declared land's gate
-stores them whether it passes or is red (the owner's ruling, 2026-11-10): a result is keyed on its task's hash, which
-names every input, so a sibling task's failure says nothing about it, and the next gate of the same tree replays it
-instead of running it again; a task that failed is never stored. `cowshed land`'s own `--check` stores its attributed
-results once every check has passed (16_build_volumes.md, "Land"). It asks the store for each key first, with a `GET`
-whose body it cancels at once: a stored key is counted and never archived. Only a missing key is archived, by the
+the store. Every checkout reads its project's results. A land publishes what the bound left out: its gate stores every
+task result that succeeded in it, local hits included, without rebuilding (05_gateway.md, "/nx/v1/cache/{hash}"). A
+declared land's gate stores them whether it passes or is red (the owner's ruling, 2026-11-10): a result is keyed on its
+task's hash, which names every input, so a sibling task's failure says nothing about it, and the next gate of the same
+tree replays it instead of running it again; a task that failed is never stored. `cowshed land`'s own `--check` stores
+its attributed results once every check has passed (16_build_volumes.md, "Land"). It asks the store for each key first,
+with a `HEAD`, a membership check: a stored key is counted and never archived. Only a missing key is archived, by the
 publisher itself, as the archive the pinned Nx's native `HttpRemoteCache.store` writes
 (`native/cache/http_remote_cache.rs`: tar 0.4.44 entries for `<cache>/<hash>/`, then `terminalOutput` and a four-byte
 big-endian `code`) byte for byte, but gzipped at level 1 rather than Nx's default 6. The store shares the land's disk,
 so compression time is the cost and archive bytes are not, and Nx's restore gunzips any level. One `PUT` with the
-archive's `Content-Length` sends it; a `409`, a key stored after the `GET`, counts as stored. There is no scratch store,
-and a shed's read-only Nx client builds no archive and sends no `PUT`.
+archive's `Content-Length` sends it; a `409`, a key stored after the `GET`, counts as stored. There is no scratch store.
+A shed's Nx client builds an archive and sends a `PUT` only for a result its bound keeps (What a checkout stores,
+above).
 
 The installed gateway starts the backend as `bun <installed bundle> --exit-on-stdin-eof`, `bun` resolved on that
 recorded `PATH` at each start (none found is a start failure said as one), and retains the write end of its stdin pipe
@@ -622,12 +651,20 @@ count; graceful stop drains requests, and hard death leaves only reclaimable sta
 Retention reuses filesystem SIEVE: insertion order is mtime, `atime > mtime` is the visited bit, clearing restores atime
 to mtime, and a sibling `sieve.hand` persists the cursor. Mount access-clock behavior is not relied on; a successful GET
 explicitly marks the opened inode's visited bit when clear so SIEVE does not degrade to FIFO, preserving its
-modification-time cursor through `utimes`; it never retimes a path that could name a replacement inode. No shared live
-cache database is introduced. Streaming stages proceed in parallel. Complete staged values enter one serialized
-publication section: never-replace hard link, then SIEVE sweep, then successful completion. No publication interleaves a
-sweep's listing and cap enforcement. A sweep also runs before listening. Each successful commit restores the configured
-`capBytes` sum of published archive lengths before replying 200. `maxBytes` independently bounds one upload and cannot
-exceed `capBytes`.
+modification-time cursor through `utimes`; it never retimes a path that could name a replacement inode. A `HEAD` is
+possession, not use: it answers from the entry's metadata (an lstat of the key's path, the same miss rule as a read) and
+neither opens the archive nor marks it visited, so asking whether a key is held never keeps it. No shared live cache
+database is introduced. Streaming stages proceed in parallel. Complete staged values enter one serialized publication
+section: never-replace hard link, then SIEVE sweep, then successful completion. No publication interleaves a sweep's cap
+enforcement. A sweep also runs before listening, and it is the one that lists the store: the ring it reads (each
+archive's path, mtime and length in insertion order, their sum, and the hand) is held in the backend's memory under the
+store lease, which excludes every other writer of the directory. A publication adds its one archive to the ring and
+lists nothing. Only when the sum exceeds `capBytes` does its sweep walk from the hand, and it reads the visited bit from
+the inode of each archive it examines, so the filesystem stays the only record of a read and the work of a commit is
+bounded by the archives it evicts or spares. A sweep that fails discards the ring; the next commit lists the store
+again. The ring is derived state, never persisted: a restart rebuilds it from the directory and `sieve.hand`. Each
+successful commit restores the configured `capBytes` sum of published archive lengths before replying 200. `maxBytes`
+independently bounds one upload and cannot exceed `capBytes`.
 
 The sweep never evicts the archive its own commit just published. The protected just-linked key remains in used-byte
 accounting, while other keys undergo SIEVE. Each PUT 200 still has its own archive immediately retrievable. There is no
@@ -825,7 +862,7 @@ the mbx capability's canonical environment for builds no file can configure, `NO
 module compilation, and the per-job private environment and trust anchors only the supervisor can set.
 
 **A shared local Nx content directory rejected.** It reads as free shed-to-shed sharing and is neither shareable nor
-free under the pinned Nx 24.0.3: a local hit is gated on the checkout's own task-database row, so shared bytes yield no
+free under the pinned Nx 24.0.6: a local hit is gated on the checkout's own task-database row, so shared bytes yield no
 hits, and a store removes then rewrites the entry, so siblings destroy each other's payloads (Nx cache, above). Sharing
 travels the route that carries a record with its payload — the accepted-task artifact service.
 

@@ -28,19 +28,42 @@
 mod admission;
 mod array;
 mod bitmap;
+mod codec;
 mod ef;
+#[cfg(kani)]
+mod kani_proofs;
+mod list;
+mod maplet;
 #[cfg(any(test, feature = "bench-internals"))]
 pub mod oracle;
 mod patch;
 mod range;
+mod v2;
 mod wire;
 
+use codec::{
+    cone_guess, cone_inv_scale, cone_window_rank, select64, stride_magic, stride_quotient,
+    stride_quotient_ceil,
+};
+
 pub use admission::{AdmissionClass, AdmissionError};
-pub use bitmap::{BitmapIter, BitmapView, Image, bitmap_len, bitmap_seal, bitmap_set};
-pub use ef::EfView;
+pub use bitmap::{
+    BitmapIter, BitmapRange, BitmapView, bitmap_len, bitmap_seal, bitmap_set, write_bitmap,
+};
+pub use ef::{Ef2Range, Ef2View, EfView, ef2_len, write_ef2};
+pub use list::{
+    ListRange, ListView, SingleRange, SingleView, list_len, single_len, write_list, write_single,
+};
+pub use maplet::{EMPTY_MAPLET_IMAGE, Maplet, MapletInsert, MapletMatch, MapletView};
 pub use patch::{
     BatchOutcome, PatchError, PatchReport, PatchScratch, PreparedPatch, Witness, patch,
     patch_witnessed, prepare_patch_in_witnessed, prepare_patch_witnessed,
+};
+pub use v2::{
+    Dir64V2Range, Dir64V2View, EMPTY_V2_IMAGE, Format, Image, ImageForm, ImageHeaderV2, V2Range,
+    V2View, V264Range, V264View, forest_len_v2, image_header_v2, image_len_v2, patch_v2,
+    patch_v2_witnessed, patched_len_bound_v2, to_v2_bytes_u64, write_forest_into_v2,
+    write_image_into_v2,
 };
 
 /// Same-binary control for sparse patch measurements; absent from shipped builds.
@@ -365,9 +388,12 @@ enum Container {
         magic: u64,
     },
     /// first + (i*scale >> 32) + residual[i]; |residual| <= eps.
+    /// `inv_scale` is the freeze-computed reciprocal of `scale` so probes
+    /// never execute a hardware integer division.
     Cone {
         first: u16,
         scale: u64,
+        inv_scale: u64,
         eps: u8,
         residuals: Box<[i8]>,
     },
@@ -472,19 +498,6 @@ impl Container {
         }
     }
 
-    /// `floor(delta / stride)` from the frozen reciprocal, no division.
-    ///
-    /// 32-bit because the per-chunk domain is u16: with
-    /// `magic = ceil(2^32 / stride)` the identity holds for every
-    /// `delta < 2^16`, since the accumulated reciprocal error
-    /// `delta * ((-2^32) mod stride)` is at most `65535 * 65534 < 2^32`.
-    /// A 64-bit reciprocal cannot express `stride == 1` - `ceil(2^64/1)` is
-    /// unrepresentable - and would force a `u128` multiply on the probe path.
-    #[inline(always)]
-    fn quotient(delta: u32, magic: u64) -> u32 {
-        ((delta as u64 * magic) >> 32) as u32
-    }
-
     #[inline]
     fn cone_value(first: u16, scale: u64, residuals: &[i8], i: usize) -> u16 {
         (first as i64 + ((i as u64 * scale) >> 32) as i64 + residuals[i] as i64) as u16
@@ -510,24 +523,26 @@ impl Container {
                 if v < first {
                     return false;
                 }
-                let q = Container::quotient(v - first, *magic);
+                let q = stride_quotient(v - first, *magic);
                 q <= *len as u32 && first + q * stride == v
             }
             Container::Cone {
                 first,
                 scale,
+                inv_scale,
                 eps,
                 residuals,
             } => {
-                let delta = ((v as u64).saturating_sub(*first as u64)) << 32;
-                // `checked_div` answers the zero-scale arm itself: None maps
-                // to a zero prediction, and a nonzero divisor truncates exactly
-                // like the raw division it replaces.
-                let guess = delta.checked_div(*scale).unwrap_or(0) as i64;
+                let delta = v.saturating_sub(*first);
+                let guess = cone_guess(delta, *scale, *inv_scale) as i64;
                 let margin = 2 + *eps as i64;
-                let lo = (guess - margin).max(0) as usize;
-                let hi = ((guess + margin + 1) as usize).min(residuals.len());
-                (lo..hi).any(|i| Self::cone_value(*first, *scale, residuals, i) == v)
+                let n = residuals.len();
+                let lo = (guess - margin).max(0).min(n as i64) as usize;
+                let hi = ((guess + margin + 1) as usize).min(n);
+                let at = cone_window_rank(lo, hi, v, |i| {
+                    Self::cone_value(*first, *scale, residuals, i)
+                });
+                at < hi && Self::cone_value(*first, *scale, residuals, at) == v
             }
             Container::Array(values) => array::contains(&values[..], v),
             // SAFETY: v: u16 so v >> 6 <= 1023 < CHUNK_WORDS = 1024.
@@ -555,34 +570,27 @@ impl Container {
                 if v <= first {
                     0
                 } else {
-                    (Container::quotient(v - 1 - first, *magic) + 1).min(*len as u32 + 1)
+                    (stride_quotient(v - 1 - first, *magic) + 1).min(*len as u32 + 1)
                 }
             }
             Container::Cone {
                 first,
                 scale,
+                inv_scale,
                 eps,
                 residuals,
             } => {
                 // The eps bound guarantees every ordinal before the window's
-                // start holds a value < v; walk only the window.
-                let delta = ((v as u64).saturating_sub(*first as u64)) << 32;
-                // `checked_div` answers the zero-scale arm itself: None maps
-                // to a zero prediction, and a nonzero divisor truncates exactly
-                // like the raw division it replaces.
-                let guess = delta.checked_div(*scale).unwrap_or(0) as i64;
+                // start holds a value < v; bisect only the window.
+                let delta = v.saturating_sub(*first);
+                let guess = cone_guess(delta, *scale, *inv_scale) as i64;
                 let margin = 2 + *eps as i64;
-                // Clamped at BOTH ends: the model's prediction for a probe
-                // above the chunk's last member runs off the residual plane,
-                // and an unclamped start would report that prediction as the
-                // rank. Every member is then below `v`, so `n` is the answer.
-                let start = (guess - margin).max(0).min(residuals.len() as i64) as usize;
-                let hi = ((guess + margin + 1) as usize).min(residuals.len());
-                let mut at = start;
-                while at < hi && Self::cone_value(*first, *scale, residuals, at) < v {
-                    at += 1;
-                }
-                at as u32
+                let n = residuals.len();
+                let lo = (guess - margin).max(0).min(n as i64) as usize;
+                let hi = ((guess + margin + 1) as usize).min(n);
+                cone_window_rank(lo, hi, v, |i| {
+                    Self::cone_value(*first, *scale, residuals, i)
+                }) as u32
             }
             Container::Array(values) => array::rank(&values[..], v) as u32,
             Container::Words { words, dir, .. } => {
@@ -594,6 +602,69 @@ impl Container {
                     count += words[w].count_ones();
                 }
                 count + (words[word] & ((1u64 << (v & 63)) - 1)).count_ones()
+            }
+        }
+    }
+
+    /// Count of members strictly below `v` iff `v` is present, in one descent.
+    #[inline(always)]
+    fn rank_if_present(&self, v: u16) -> Option<u32> {
+        match self {
+            Container::Runs { runs, .. } => {
+                let i = runs.partition_point(|run| run.end < v);
+                let run = runs.get(i)?;
+                (run.start <= v).then(|| u32::from(run.before) + u32::from(v - run.start))
+            }
+            Container::Stride {
+                first,
+                stride,
+                len,
+                magic,
+            } => {
+                let (first, stride) = (*first as u32, *stride as u32);
+                let v = v as u32;
+                if v < first {
+                    return None;
+                }
+                let q = stride_quotient(v - first, *magic);
+                (q <= *len as u32 && first + q * stride == v).then_some(q)
+            }
+            Container::Cone {
+                first,
+                scale,
+                inv_scale,
+                eps,
+                residuals,
+            } => {
+                let delta = v.saturating_sub(*first);
+                let guess = cone_guess(delta, *scale, *inv_scale) as i64;
+                let margin = 2 + *eps as i64;
+                let n = residuals.len();
+                let lo = (guess - margin).max(0).min(n as i64) as usize;
+                let hi = ((guess + margin + 1) as usize).min(n);
+                let at = cone_window_rank(lo, hi, v, |i| {
+                    Self::cone_value(*first, *scale, residuals, i)
+                });
+                (at < hi && Self::cone_value(*first, *scale, residuals, at) == v)
+                    .then_some(at as u32)
+            }
+            Container::Array(values) => {
+                let r = array::rank(&values[..], v);
+                (values.get(r) == Some(&v)).then_some(r as u32)
+            }
+            Container::Words { words, dir, .. } => {
+                let word = (v >> 6) as usize;
+                // SAFETY: v: u16 so word <= 1023 < CHUNK_WORDS = 1024.
+                let w_bits = unsafe { *words.get_unchecked(word) };
+                if (w_bits >> (v & 63)) & 1 == 0 {
+                    return None;
+                }
+                // SAFETY: word <= 1023, so word / DIR_STRIDE <= 255 < dir.len().
+                let mut count = unsafe { *dir.get_unchecked(word / DIR_STRIDE) } as u32;
+                for w in (word / DIR_STRIDE) * DIR_STRIDE..word {
+                    count += words[w].count_ones();
+                }
+                Some(count + (w_bits & ((1u64 << (v & 63)) - 1)).count_ones())
             }
         }
     }
@@ -632,11 +703,7 @@ impl Container {
                     let word_bits = unsafe { *words.get_unchecked(w) };
                     let ones = word_bits.count_ones();
                     if remaining < ones {
-                        let mut word = word_bits;
-                        for _ in 0..remaining {
-                            word &= word - 1;
-                        }
-                        return ((w as u32) * 64 + word.trailing_zeros()) as u16;
+                        return ((w as u32) * 64 + select64(word_bits, remaining)) as u16;
                     }
                     remaining -= ones;
                     w += 1;
@@ -661,22 +728,31 @@ impl Container {
                 next: u32::from(runs[0].start),
                 remaining: *len,
             },
-            Container::Words { words, len, .. } => ContainerRange::words(words, *len),
+            Container::Words {
+                words, dir, len, ..
+            } => ContainerRange::words(words, dir, *len),
             Container::Stride {
-                first, stride, len, ..
+                first,
+                stride,
+                len,
+                magic,
             } => ContainerRange::Stride {
                 next: *first as u32,
                 stride: *stride as u32,
                 remaining: *len as u32 + 1,
+                magic: *magic,
             },
             Container::Cone {
                 first,
                 scale,
+                inv_scale,
+                eps,
                 residuals,
-                ..
             } => ContainerRange::Cone {
                 first: *first,
+                eps: *eps,
                 scale: *scale,
+                inv_scale: *inv_scale,
                 residuals,
                 at: 0,
             },
@@ -762,7 +838,7 @@ impl Container {
 /// bytes with no decode. The `u16` lanes take at most 16 per iteration, so
 /// the accumulators drain to a `usize` every `NEON_DRAIN` iterations and the
 /// window length is unbounded.
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 #[inline]
 pub fn words_and_count<const N: usize>(windows: [&[u8]; N]) -> usize {
     use core::arch::aarch64::*;
@@ -896,7 +972,7 @@ pub fn words_and_count<const N: usize>(windows: [&[u8]; N]) -> usize {
 }
 
 #[cfg(not(any(
-    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "aarch64", target_feature = "neon", not(miri)),
     all(target_arch = "wasm32", not(feature = "wasm-scalar-portable")),
 )))]
 #[inline]
@@ -1248,15 +1324,19 @@ fn gallop(
     target: u16,
     at: impl Fn(usize) -> u16,
     tally: &mut Probes,
-) -> usize {
+) -> Result<usize, usize> {
+    use core::cmp::Ordering;
     if from >= len {
-        return len;
+        return Err(len);
     }
     tally.bump();
-    if at(from) >= target {
-        return from;
+    match at(from).cmp(&target) {
+        Ordering::Equal => return Ok(from),
+        Ordering::Greater => return Err(from),
+        Ordering::Less => {}
     }
-    // `at(from) < target`: bracket a position that is not below it. `lo`
+    // `at(from) < target`: bracket a position that is strictly above it,
+    // returning immediately on an exact `Equal` hit during lookahead. `lo`
     // and every `probe` stay below `len`, and `step` at most doubles past
     // `len` once before the guard fires, so the sum cannot overflow.
     let (mut lo, mut step) = (from, 1usize);
@@ -1266,23 +1346,26 @@ fn gallop(
             break len;
         }
         tally.bump();
-        if at(probe) >= target {
-            break probe;
+        match at(probe).cmp(&target) {
+            Ordering::Less => {
+                lo = probe;
+                step <<= 1;
+            }
+            Ordering::Equal => return Ok(probe),
+            Ordering::Greater => break probe,
         }
-        lo = probe;
-        step <<= 1;
     };
-    // Invariant: at(lo) < target, and hi == len or at(hi) >= target.
+    // Invariant: at(lo) < target, and hi == len or at(hi) > target.
     while lo + 1 < hi {
         let mid = lo + (hi - lo) / 2;
         tally.bump();
-        if at(mid) < target {
-            lo = mid;
-        } else {
-            hi = mid;
+        match at(mid).cmp(&target) {
+            Ordering::Less => lo = mid,
+            Ordering::Equal => return Ok(mid),
+            Ordering::Greater => hi = mid,
         }
     }
-    hi
+    Err(hi)
 }
 
 /// Members `small` shares with `large`, driven from the small side: one
@@ -1306,16 +1389,18 @@ fn gallop_drive(
     let (mut count, mut cursor) = (0u32, 0usize);
     for i in 0..small_len {
         let target = small_at(i);
-        cursor = gallop(large_len, cursor, target, &large_at, &mut tally);
-        if cursor == large_len {
-            break;
+        match gallop(large_len, cursor, target, &large_at, &mut tally) {
+            Ok(hit) => {
+                count += 1;
+                cursor = hit + 1;
+            }
+            Err(next) => {
+                if next == large_len {
+                    break;
+                }
+                cursor = next;
+            }
         }
-        // `cursor` is the first position not below `target`, so equality is
-        // the only possible hit; a hit consumes the position, because every
-        // later target is strictly greater.
-        let hit = large_at(cursor) == target;
-        count += hit as u32;
-        cursor += hit as usize;
     }
     charge_gallop(tally);
     count
@@ -1340,13 +1425,17 @@ fn gallop_walk(
     let mut cursor = 0usize;
     for i in 0..small_len {
         let key = small_at(i);
-        cursor = gallop(large_len, cursor, key, &large_at, &mut tally);
-        if cursor == large_len {
-            break;
-        }
-        if large_at(cursor) == key {
-            on_match(i, cursor);
-            cursor += 1;
+        match gallop(large_len, cursor, key, &large_at, &mut tally) {
+            Ok(hit) => {
+                on_match(i, hit);
+                cursor = hit + 1;
+            }
+            Err(next) => {
+                if next == large_len {
+                    break;
+                }
+                cursor = next;
+            }
         }
     }
     charge_key_probes(tally);
@@ -1763,7 +1852,8 @@ fn merge_cone_array(fa: u16, sa: u64, ra: &[i8], b: &[u16]) -> u32 {
 #[cfg(all(
     target_arch = "aarch64",
     target_feature = "neon",
-    target_endian = "little"
+    target_endian = "little",
+    not(miri)
 ))]
 fn merge_and_arrays(a: &[u16], b: &[u16]) -> u32 {
     // SAFETY: u16 slices contain initialized bytes for exactly twice their element counts.
@@ -1776,7 +1866,7 @@ fn merge_and_arrays(a: &[u16], b: &[u16]) -> u32 {
     merge_and_array_bytes(a, b)
 }
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
 pub(crate) fn merge_and_array_bytes(a: &[u8], b: &[u8]) -> u32 {
     use core::arch::aarch64::*;
     let (na, nb) = (a.len() / 2, b.len() / 2);
@@ -1809,8 +1899,8 @@ pub(crate) fn merge_and_array_bytes(a: &[u8], b: &[u8]) -> u32 {
             rot = vextq_u16(rot, rot, 1);
             eq = vorrq_u16(eq, vceqq_u16(va, rot));
             count += vaddvq_u16(vandq_u16(eq, vdupq_n_u16(1))) as u32;
-            let amax = wire::read_u16_at(a, 2 * (i + 7));
-            let bmax = wire::read_u16_at(b, 2 * (j + 7));
+            let amax = codec::read_u16_at(a, 2 * (i + 7));
+            let bmax = codec::read_u16_at(b, 2 * (j + 7));
             i += 8 * (amax <= bmax) as usize;
             j += 8 * (bmax <= amax) as usize;
         }
@@ -1820,35 +1910,37 @@ pub(crate) fn merge_and_array_bytes(a: &[u8], b: &[u8]) -> u32 {
         + merge_and_scalar_by(
             na - i,
             nb - j,
-            |at| wire::read_u16_at(a, 2 * (i + at)),
-            |at| wire::read_u16_at(b, 2 * (j + at)),
+            |at| codec::read_u16_at(a, 2 * (i + at)),
+            |at| codec::read_u16_at(b, 2 * (j + at)),
         )
 }
 
 #[cfg(not(all(
     target_arch = "aarch64",
     target_feature = "neon",
-    target_endian = "little"
+    target_endian = "little",
+    not(miri)
 )))]
 #[inline]
 fn merge_and_arrays(a: &[u16], b: &[u16]) -> u32 {
     merge_and_scalar(a, b)
 }
 
-#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
 pub(crate) fn merge_and_array_bytes(a: &[u8], b: &[u8]) -> u32 {
     merge_and_scalar_by(
         a.len() / 2,
         b.len() / 2,
-        |i| wire::read_u16_at(a, 2 * i),
-        |i| wire::read_u16_at(b, 2 * i),
+        |i| codec::read_u16_at(a, 2 * i),
+        |i| codec::read_u16_at(b, 2 * i),
     )
 }
 
 #[cfg(not(all(
     target_arch = "aarch64",
     target_feature = "neon",
-    target_endian = "little"
+    target_endian = "little",
+    not(miri)
 )))]
 fn merge_and_scalar(a: &[u16], b: &[u16]) -> u32 {
     merge_and_scalar_by(a.len(), b.len(), |i| a[i], |i| b[i])
@@ -1860,26 +1952,26 @@ fn merge_and_scalar_by(
     a: impl Fn(usize) -> u16,
     b: impl Fn(usize) -> u16,
 ) -> u32 {
-    // Branchy three-way merge, hoisted lens (bounds checks provably elided).
-    // Speculation beats a csel dependency chain here: the branch breaks the
-    // loop-carried compare->advance latency (measured 1.7 ns/iter branchless
-    // vs 0.7 ns/iter for this shape - the same lesson as the g98 audit).
+    // Branchy three-way merge with cached `va`/`vb` and hoisted lens:
+    // the unadvanced side is not reloaded on each iteration.
     if na == 0 || nb == 0 {
         return 0;
     }
     let (mut i, mut j, mut count) = (0usize, 0usize, 0u32);
+    let (mut va, mut vb) = (a(0), b(0));
     loop {
-        let (x, y) = (a(i), b(j));
-        if x < y {
+        if va < vb {
             i += 1;
             if i == na {
                 break;
             }
-        } else if x > y {
+            va = a(i);
+        } else if va > vb {
             j += 1;
             if j == nb {
                 break;
             }
+            vb = b(j);
         } else {
             count += 1;
             i += 1;
@@ -1887,13 +1979,25 @@ fn merge_and_scalar_by(
             if i == na || j == nb {
                 break;
             }
+            va = a(i);
+            vb = b(j);
         }
     }
     charge_linear(i + j);
     count
 }
 
-fn stride_and_closed(a0: u32, s1: u32, n1: u32, b0: u32, s2: u32, n2: u32) -> u32 {
+/// Closed-form CRT intersection of two finite arithmetic progressions:
+/// `Some((first, step, count))` with `count >= 1`, or `None` if disjoint.
+/// Note: when `count == 1`, `step` may exceed `u16::MAX` (only `first` is used).
+pub(crate) fn stride_and_progression(
+    a0: u32,
+    s1: u32,
+    n1: u32,
+    b0: u32,
+    s2: u32,
+    n2: u32,
+) -> Option<(u32, u32, u32)> {
     fn ext_gcd(a: i64, b: i64) -> (i64, i64, i64) {
         if b == 0 {
             (a, 1, 0)
@@ -1905,7 +2009,7 @@ fn stride_and_closed(a0: u32, s1: u32, n1: u32, b0: u32, s2: u32, n2: u32) -> u3
     let (g, x, _) = ext_gcd(s1 as i64, s2 as i64);
     let diff = b0 as i64 - a0 as i64;
     if diff % g != 0 {
-        return 0;
+        return None;
     }
     let lcm = (s1 as i64 / g) * s2 as i64;
     let mut first = a0 as i64 + ((diff / g) * x).rem_euclid(s2 as i64 / g) * s1 as i64;
@@ -1916,21 +2020,82 @@ fn stride_and_closed(a0: u32, s1: u32, n1: u32, b0: u32, s2: u32, n2: u32) -> u3
     let end =
         (a0 as i64 + (n1 as i64 - 1) * s1 as i64).min(b0 as i64 + (n2 as i64 - 1) * s2 as i64);
     if first > end {
-        0
+        None
     } else {
-        ((end - first) / lcm + 1) as u32
+        let count = ((end - first) / lcm + 1) as u32;
+        Some((first as u32, lcm as u32, count))
     }
+}
+
+pub(crate) fn stride_and_closed(a0: u32, s1: u32, n1: u32, b0: u32, s2: u32, n2: u32) -> u32 {
+    stride_and_progression(a0, s1, n1, b0, s2, n2).map_or(0, |(_, _, count)| count)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
 // The ladder: freeze staged words into the best container by exact bytes.
 // ─────────────────────────────────────────────────────────────────────────
 
+/// Extract every set bit position from a dense chunk plane into `out`
+/// (cleared first, reserving `expected`), unrolled 4-at-a-time per word.
+pub(crate) fn extract_words_into(words: &[u64; CHUNK_WORDS], expected: usize, out: &mut Vec<u16>) {
+    out.clear();
+    out.reserve(expected);
+    for (w, &word) in words.iter().enumerate() {
+        if word == 0 {
+            continue;
+        }
+        let base = (w as u32) * 64;
+        let mut bits = word;
+        let count = bits.count_ones() as usize;
+        out.reserve(count);
+        let old_len = out.len();
+        let dst = &mut out.spare_capacity_mut()[..count];
+        let mut k = 0usize;
+        while k + 4 <= count {
+            let b0 = bits.trailing_zeros();
+            bits &= bits - 1;
+            let b1 = bits.trailing_zeros();
+            bits &= bits - 1;
+            let b2 = bits.trailing_zeros();
+            bits &= bits - 1;
+            let b3 = bits.trailing_zeros();
+            bits &= bits - 1;
+            dst[k].write((base + b0) as u16);
+            dst[k + 1].write((base + b1) as u16);
+            dst[k + 2].write((base + b2) as u16);
+            dst[k + 3].write((base + b3) as u16);
+            k += 4;
+        }
+        while k < count {
+            let b = bits.trailing_zeros();
+            bits &= bits - 1;
+            dst[k].write((base + b) as u16);
+            k += 1;
+        }
+        // SAFETY: `out.reserve(count)` ensured at least `count` spare elements
+        // and the two loops initialized every slot in `0..count`.
+        unsafe {
+            out.set_len(old_len + count);
+        }
+    }
+}
+
 fn freeze_chunk(words: &[u64; CHUNK_WORDS], scratch: &mut Vec<u16>) -> Option<Container> {
+    let n = words_and_count::<1>([words_as_bytes(words)]) as u32;
+    freeze_chunk_with_len(words, n, scratch)
+}
+
+fn freeze_chunk_with_len(
+    words: &[u64; CHUNK_WORDS],
+    n: u32,
+    scratch: &mut Vec<u16>,
+) -> Option<Container> {
+    if n == 0 {
+        return None;
+    }
     // Closed-form capacity: the popcount IS the size (G89) - the scratch is
     // the freeze arena, reused across chunks and freezes, never grown after
     // its high-water mark.
-    let n: u32 = words.iter().map(|w| w.count_ones()).sum();
     if n as usize > ARRAY_MAX {
         let first_word = words
             .iter()
@@ -1942,7 +2107,7 @@ fn freeze_chunk(words: &[u64; CHUNK_WORDS], scratch: &mut Vec<u16>) -> Option<Co
                 first,
                 stride,
                 len: (n - 1) as u16,
-                magic: (1u64 << 32).div_ceil(u64::from(stride)),
+                magic: stride_magic(stride),
             },
             Arm::Runs { count } => Container::Runs {
                 runs: runs_from_words(words, count),
@@ -1952,15 +2117,7 @@ fn freeze_chunk(words: &[u64; CHUNK_WORDS], scratch: &mut Vec<u16>) -> Option<Co
             _ => unreachable!("dense chooser offers only stride, runs and words"),
         });
     }
-    scratch.clear();
-    scratch.reserve(n as usize);
-    for (w, &word) in words.iter().enumerate() {
-        let mut bits = word;
-        while bits != 0 {
-            scratch.push((w as u32 * 64 + bits.trailing_zeros()) as u16);
-            bits &= bits - 1;
-        }
-    }
+    extract_words_into(words, n as usize, scratch);
     freeze_members(scratch, Some(words))
 }
 
@@ -1997,11 +2154,12 @@ fn freeze_members(values: &[u16], plane: Option<&[u64; CHUNK_WORDS]>) -> Option<
             first,
             stride,
             len: (n - 1) as u16,
-            magic: (1u64 << 32).div_ceil(u64::from(stride)),
+            magic: stride_magic(stride),
         },
         Arm::Cone { first, scale, eps } => Container::Cone {
             first,
             scale,
+            inv_scale: cone_inv_scale(scale),
             eps,
             residuals: values
                 .iter()
@@ -2013,19 +2171,50 @@ fn freeze_members(values: &[u16], plane: Option<&[u64; CHUNK_WORDS]>) -> Option<
     })
 }
 
+/// Popcount a 4-word (32-byte) directory stride group.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline(always)]
+fn popcount_4_words(words: &[u64; CHUNK_WORDS], base: usize) -> u32 {
+    use core::arch::aarch64::*;
+    debug_assert!(base + 4 <= CHUNK_WORDS);
+    // SAFETY: `base + 4 <= CHUNK_WORDS`, so 32 bytes from `words[base]` are valid.
+    unsafe {
+        let ptr = words.as_ptr().add(base).cast::<u8>();
+        let c0 = vcntq_u8(vld1q_u8(ptr));
+        let c1 = vcntq_u8(vld1q_u8(ptr.add(16)));
+        let sum16 = vpadalq_u8(vpaddlq_u8(c0), c1);
+        vaddlvq_u16(sum16)
+    }
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+#[inline(always)]
+fn popcount_4_words(words: &[u64; CHUNK_WORDS], base: usize) -> u32 {
+    words[base].count_ones()
+        + words[base + 1].count_ones()
+        + words[base + 2].count_ones()
+        + words[base + 3].count_ones()
+}
+
 fn freeze_words(words: &[u64; CHUNK_WORDS], len: u32) -> Container {
+    const {
+        assert!(DIR_STRIDE == 4 && BLOCK_WORDS == 8);
+    };
     let mut summary = [0u64; SUMMARY_WORDS];
     let mut dir = Vec::with_capacity(CHUNK_WORDS / DIR_STRIDE);
     let mut running = 0u32;
-    for (w, word) in words.iter().enumerate() {
-        if w.is_multiple_of(DIR_STRIDE) {
-            dir.push(running as u16);
-        }
-        if *word != 0 {
-            let block = w / BLOCK_WORDS;
+    for block in 0..(CHUNK_WORDS / BLOCK_WORDS) {
+        let base = block * BLOCK_WORDS;
+        dir.push(running as u16);
+        let c0 = popcount_4_words(words, base);
+        running += c0;
+        dir.push(running as u16);
+        let c1 = popcount_4_words(words, base + DIR_STRIDE);
+        running += c1;
+        // Popcount > 0 proves the block has at least one set bit (zero extra word test).
+        if (c0 | c1) != 0 {
             summary[block / 64] |= 1u64 << (block % 64);
         }
-        running += word.count_ones();
     }
     Container::Words {
         words: Box::new(*words),
@@ -2181,7 +2370,7 @@ fn and_runs(runs: &[Run], other: &Container) -> u32 {
             |i| (u32::from(right[i].start), u32::from(right[i].end) + 1),
         ),
         Container::Stride {
-            first, stride, len, ..
+            first, len, magic, ..
         } => runs
             .iter()
             .map(|run| {
@@ -2189,7 +2378,7 @@ fn and_runs(runs: &[Run], other: &Container) -> u32 {
                     u32::from(run.start),
                     u32::from(run.end) + 1,
                     u32::from(*first),
-                    u32::from(*stride),
+                    *magic,
                     u32::from(*len) + 1,
                 )
             })
@@ -2225,9 +2414,9 @@ fn and_runs(runs: &[Run], other: &Container) -> u32 {
     }
 }
 
-fn progression_in_span(start: u32, end: u32, first: u32, stride: u32, len: u32) -> u32 {
-    let lo = start.saturating_sub(first).div_ceil(stride).min(len);
-    let hi = end.saturating_sub(first).div_ceil(stride).min(len);
+fn progression_in_span(start: u32, end: u32, first: u32, magic: u64, len: u32) -> u32 {
+    let lo = stride_quotient_ceil(start.saturating_sub(first), magic).min(len);
+    let hi = stride_quotient_ceil(end.saturating_sub(first), magic).min(len);
     hi - lo
 }
 
@@ -2262,17 +2451,18 @@ fn runs_sequence_count(
     let mut probes = Probes::zero();
     while r < nr && v < nv {
         let (start, end) = run(r);
-        v = gallop(nv, v, start, &value, &mut probes);
+        v = gallop(nv, v, start, &value, &mut probes).unwrap_or_else(|idx| idx);
         if v == nv {
             break;
         }
-        if value(v) > end {
-            r = gallop(nr, r, value(v), |i| run(i).1, &mut probes);
+        let val = value(v);
+        if val > end {
+            r = gallop(nr, r, val, |i| run(i).1, &mut probes).unwrap_or_else(|idx| idx);
         } else {
             let after = if end == u16::MAX {
                 nv
             } else {
-                gallop(nv, v, end + 1, &value, &mut probes)
+                gallop(nv, v, end + 1, &value, &mut probes).unwrap_or_else(|idx| idx)
             };
             count += (after - v) as u32;
             v = after;
@@ -2480,14 +2670,108 @@ impl StagedChunk {
 /// Mutable staging: a ladder-staged chunk per touched 65,536-value region;
 /// [`BitmosaicBuilder::freeze`] runs the seal-time ladder once — seal-once
 /// semantics.
-#[derive(Default)]
+///
+/// Chunks are stored append-only so out-of-order key insertion never shifts
+/// 72-byte [`StagedChunk`] slots (`O(1)` amortized insert/contains/remove).
+/// Monotonic key arrivals bypass the hash table and preserve `sorted == true`,
+/// keeping `freeze` zero-sort on the sequential fast path.
 pub struct BitmosaicBuilder {
     chunks: Vec<(u16, StagedChunk)>,
+    /// Cached most-recently-accessed `(key, slot)` for `O(1)` clustered hits.
+    last_key: u16,
+    last_slot: u32,
+    /// True while `chunks` keys are strictly ascending.
+    sorted: bool,
+    /// Open-addressed chunk-key index (`slot + 1`, `0` = empty); built lazily
+    /// once `chunks.len() > 8` so small builders allocate no lookup table.
+    /// Chunks are never removed, so no tombstones are ever needed.
+    table: Vec<u32>,
+}
+
+impl Default for BitmosaicBuilder {
+    fn default() -> Self {
+        Self {
+            chunks: Vec::new(),
+            last_key: 0,
+            last_slot: u32::MAX,
+            sorted: true,
+            table: Vec::new(),
+        }
+    }
 }
 
 impl BitmosaicBuilder {
+    const LINEAR_SCAN_LIMIT: usize = 8;
+
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[inline(always)]
+    fn hash_key(key: u16, mask: usize) -> usize {
+        (usize::from(key).wrapping_mul(0x9E37_79B1)) & mask
+    }
+
+    #[inline]
+    fn find_slot(&self, key: u16) -> Option<usize> {
+        let last = self.last_slot as usize;
+        if last < self.chunks.len() && self.last_key == key {
+            return Some(last);
+        }
+        if self.table.is_empty() {
+            if self.sorted {
+                self.chunks.binary_search_by_key(&key, |(k, _)| *k).ok()
+            } else {
+                self.chunks.iter().position(|(k, _)| *k == key)
+            }
+        } else {
+            let mask = self.table.len() - 1;
+            let mut h = Self::hash_key(key, mask);
+            loop {
+                let entry = self.table[h];
+                if entry == 0 {
+                    return None;
+                }
+                let slot = (entry - 1) as usize;
+                if self.chunks[slot].0 == key {
+                    return Some(slot);
+                }
+                h = (h + 1) & mask;
+            }
+        }
+    }
+
+    fn rebuild_table(&mut self, cap: usize) {
+        self.table.clear();
+        self.table.resize(cap, 0);
+        let mask = cap - 1;
+        for (slot, &(key, _)) in self.chunks.iter().enumerate() {
+            let mut h = Self::hash_key(key, mask);
+            while self.table[h] != 0 {
+                h = (h + 1) & mask;
+            }
+            self.table[h] = (slot as u32) + 1;
+        }
+    }
+
+    #[inline]
+    fn insert_into_table(&mut self, key: u16, slot: usize) {
+        if self.table.is_empty() {
+            if self.chunks.len() > Self::LINEAR_SCAN_LIMIT {
+                self.rebuild_table(32);
+            }
+            return;
+        }
+        if self.chunks.len() * 2 >= self.table.len() {
+            self.rebuild_table(self.table.len() * 2);
+            return;
+        }
+        let mask = self.table.len() - 1;
+        let mut h = Self::hash_key(key, mask);
+        while self.table[h] != 0 {
+            h = (h + 1) & mask;
+        }
+        self.table[h] = (slot as u32) + 1;
     }
 
     /// Stage `value`, returning whether it was NEW.
@@ -2500,14 +2784,39 @@ impl BitmosaicBuilder {
     pub fn insert(&mut self, value: u32) -> bool {
         let key = (value >> 16) as u16;
         let low = (value & 0xFFFF) as u16;
-        let at = match self.chunks.binary_search_by_key(&key, |(k, _)| *k) {
-            Ok(at) => at,
-            Err(at) => {
-                self.chunks.insert(at, (key, StagedChunk::default()));
-                at
+        let last = self.last_slot as usize;
+        if last < self.chunks.len() && self.last_key == key {
+            return self.chunks[last].1.insert(low);
+        }
+        // Monotonic append fast path: key strictly exceeds the tail of a sorted builder.
+        if self.sorted
+            && let Some(&(tail_key, _)) = self.chunks.last()
+            && key > tail_key
+        {
+            let slot = self.chunks.len();
+            self.chunks.push((key, StagedChunk::default()));
+            self.insert_into_table(key, slot);
+            self.last_key = key;
+            self.last_slot = slot as u32;
+            return self.chunks[slot].1.insert(low);
+        }
+        let slot = match self.find_slot(key) {
+            Some(slot) => slot,
+            None => {
+                if let Some(&(tail_key, _)) = self.chunks.last()
+                    && key <= tail_key
+                {
+                    self.sorted = false;
+                }
+                let slot = self.chunks.len();
+                self.chunks.push((key, StagedChunk::default()));
+                self.insert_into_table(key, slot);
+                slot
             }
         };
-        self.chunks[at].1.insert(low)
+        self.last_key = key;
+        self.last_slot = slot as u32;
+        self.chunks[slot].1.insert(low)
     }
 
     /// Whether `value` is currently staged.
@@ -2518,9 +2827,8 @@ impl BitmosaicBuilder {
     pub fn contains(&self, value: u32) -> bool {
         let key = (value >> 16) as u16;
         let low = (value & 0xFFFF) as u16;
-        self.chunks
-            .binary_search_by_key(&key, |(k, _)| *k)
-            .is_ok_and(|at| self.chunks[at].1.contains(low))
+        self.find_slot(key)
+            .is_some_and(|slot| self.chunks[slot].1.contains(low))
     }
 
     /// Unstage `value`, returning whether it WAS a member.
@@ -2532,9 +2840,13 @@ impl BitmosaicBuilder {
     pub fn remove(&mut self, value: u32) -> bool {
         let key = (value >> 16) as u16;
         let low = (value & 0xFFFF) as u16;
-        match self.chunks.binary_search_by_key(&key, |(k, _)| *k) {
-            Ok(at) => self.chunks[at].1.remove(low),
-            Err(_) => false,
+        match self.find_slot(key) {
+            Some(slot) => {
+                self.last_key = key;
+                self.last_slot = slot as u32;
+                self.chunks[slot].1.remove(low)
+            }
+            None => false,
         }
     }
 
@@ -2553,12 +2865,30 @@ impl BitmosaicBuilder {
         );
         let mut running = 0u64;
         let mut scratch: Vec<u16> = Vec::new();
-        for (key, chunk) in self.chunks {
-            if let Some(container) = chunk.freeze(&mut scratch) {
-                running += container.cardinality() as u64;
-                keys.push(key);
-                cumulative.push(running);
-                containers.push(container);
+        if self.sorted {
+            for (key, chunk) in self.chunks {
+                if let Some(container) = chunk.freeze(&mut scratch) {
+                    running += container.cardinality() as u64;
+                    keys.push(key);
+                    cumulative.push(running);
+                    containers.push(container);
+                }
+            }
+        } else {
+            let mut order: Vec<(u16, u32)> = self
+                .chunks
+                .iter()
+                .enumerate()
+                .map(|(slot, &(key, _))| (key, slot as u32))
+                .collect();
+            order.sort_unstable_by_key(|&(key, _)| key);
+            for (key, slot) in order {
+                if let Some(container) = self.chunks[slot as usize].1.freeze(&mut scratch) {
+                    running += container.cardinality() as u64;
+                    keys.push(key);
+                    cumulative.push(running);
+                    containers.push(container);
+                }
             }
         }
         Bitmosaic {
@@ -2591,7 +2921,7 @@ impl BitmosaicBuilder {
         for (key, chunk) in &self.chunks {
             let base = usize::from(*key) * CHUNK_WORDS;
             let Some(tail) = dest.get_mut(base..) else {
-                return;
+                continue;
             };
             chunk.blit_into(tail);
         }
@@ -2731,6 +3061,10 @@ impl Bitmosaic {
         &self.keys
     }
 
+    pub(crate) fn cumulative(&self) -> &[u64] {
+        &self.cumulative
+    }
+
     pub(crate) fn containers(&self) -> &[Container] {
         &self.containers
     }
@@ -2827,6 +3161,17 @@ impl Bitmosaic {
                 if at == 0 { 0 } else { self.cumulative[at - 1] }
             }
         }
+    }
+
+    /// Count of members strictly below `value` iff `value` is present, in one
+    /// descent (L0 byproduct: avoids separate `contains` + `rank` probes).
+    #[inline]
+    pub fn rank_if_present(&self, value: u32) -> Option<u64> {
+        let key = (value >> 16) as u16;
+        let at = self.locate(key)?;
+        let low = self.containers[at].rank_if_present((value & 0xFFFF) as u16)?;
+        let before = if at == 0 { 0 } else { self.cumulative[at - 1] };
+        Some(before + u64::from(low))
     }
 
     /// k-th member in ascending order.
@@ -3051,42 +3396,294 @@ impl Bitmosaic {
 
     fn combine(&self, other: &Self, keep: [bool; 3]) -> Self {
         let (mut keys, mut containers, mut cumulative) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut i, mut j, mut total) = (0, 0, 0u64);
+        let mut total = 0u64;
         let mut scratch = None;
+        let combine_pair = |a: &Container,
+                            b: &Container,
+                            scratch: &mut Option<AlgebraScratch>|
+         -> Option<Container> {
+            // O(1) CRT fast path for Stride ∩ Stride: zero scratch allocation.
+            if keep == [false, false, true]
+                && let (
+                    Container::Stride {
+                        first: a0,
+                        stride: s1,
+                        len: n1,
+                        ..
+                    },
+                    Container::Stride {
+                        first: b0,
+                        stride: s2,
+                        len: n2,
+                        ..
+                    },
+                ) = (a, b)
+            {
+                return match stride_and_progression(
+                    u32::from(*a0),
+                    u32::from(*s1),
+                    u32::from(*n1) + 1,
+                    u32::from(*b0),
+                    u32::from(*s2),
+                    u32::from(*n2) + 1,
+                ) {
+                    None => None,
+                    Some((first, _, 1)) => Some(Container::Array(Box::from([first as u16]))),
+                    Some((first, step, count)) => Some(Container::Stride {
+                        first: first as u16,
+                        stride: step as u16,
+                        len: (count - 1) as u16,
+                        magic: stride_magic(step as u16),
+                    }),
+                };
+            }
+            let scratch = scratch.get_or_insert_with(|| AlgebraScratch {
+                runs: Vec::new(),
+                plane: [0; CHUNK_WORDS],
+                members: Vec::new(),
+            });
+            match (a, b) {
+                (Container::Runs { runs, .. }, _) => combine_runs(runs, b, keep, scratch),
+                (_, Container::Runs { runs, .. }) => {
+                    combine_runs(runs, a, [keep[1], keep[0], keep[2]], scratch)
+                }
+                (Container::Words { words: wa, .. }, Container::Words { words: wb, .. }) => {
+                    let n = combine_words_plane(wa, wb, keep, &mut scratch.plane);
+                    freeze_chunk_with_len(&scratch.plane, n, &mut scratch.members)
+                }
+                (Container::Array(xa), Container::Array(xb)) => {
+                    combine_arrays(xa, xb, keep, scratch)
+                }
+                (Container::Array(xa), Container::Words { words, .. })
+                    if keep == [false, false, true] || keep == [true, false, false] =>
+                {
+                    let want = keep[2];
+                    scratch.members.clear();
+                    scratch.members.reserve(xa.len());
+                    for &v in xa.iter() {
+                        // SAFETY: v: u16 so v >> 6 <= 1023 < CHUNK_WORDS.
+                        let present =
+                            (unsafe { *words.get_unchecked((v >> 6) as usize) } >> (v & 63)) & 1
+                                != 0;
+                        if present == want {
+                            scratch.members.push(v);
+                        }
+                    }
+                    freeze_members(&scratch.members, None)
+                }
+                (Container::Words { words, .. }, Container::Array(xb))
+                    if keep == [false, false, true] || keep == [false, true, false] =>
+                {
+                    let want = keep[2];
+                    scratch.members.clear();
+                    scratch.members.reserve(xb.len());
+                    for &v in xb.iter() {
+                        // SAFETY: v: u16 so v >> 6 <= 1023 < CHUNK_WORDS.
+                        let present =
+                            (unsafe { *words.get_unchecked((v >> 6) as usize) } >> (v & 63)) & 1
+                                != 0;
+                        if present == want {
+                            scratch.members.push(v);
+                        }
+                    }
+                    freeze_members(&scratch.members, None)
+                }
+                (Container::Words { words, len, .. }, Container::Array(xb))
+                    if keep == [true, false, false]
+                        || keep == [true, true, true]
+                        || keep == [true, true, false] =>
+                {
+                    scratch.plane.copy_from_slice(&words[..]);
+                    let mut count = *len;
+                    match keep {
+                        [true, false, false] => {
+                            for &v in xb.iter() {
+                                // SAFETY: v: u16 so v >> 6 <= 1023 < CHUNK_WORDS.
+                                let w =
+                                    unsafe { scratch.plane.get_unchecked_mut((v >> 6) as usize) };
+                                let mask = 1u64 << (v & 63);
+                                count -= u32::from(*w & mask != 0);
+                                *w &= !mask;
+                            }
+                        }
+                        [true, true, true] => {
+                            for &v in xb.iter() {
+                                // SAFETY: v: u16 so v >> 6 <= 1023 < CHUNK_WORDS.
+                                let w =
+                                    unsafe { scratch.plane.get_unchecked_mut((v >> 6) as usize) };
+                                let mask = 1u64 << (v & 63);
+                                count += u32::from(*w & mask == 0);
+                                *w |= mask;
+                            }
+                        }
+                        _ => {
+                            for &v in xb.iter() {
+                                // SAFETY: v: u16 so v >> 6 <= 1023 < CHUNK_WORDS.
+                                let w =
+                                    unsafe { scratch.plane.get_unchecked_mut((v >> 6) as usize) };
+                                let mask = 1u64 << (v & 63);
+                                if *w & mask != 0 {
+                                    count -= 1;
+                                } else {
+                                    count += 1;
+                                }
+                                *w ^= mask;
+                            }
+                        }
+                    }
+                    freeze_chunk_with_len(&scratch.plane, count, &mut scratch.members)
+                }
+                (Container::Array(xa), Container::Words { words, len, .. })
+                    if keep == [false, true, false]
+                        || keep == [true, true, true]
+                        || keep == [true, true, false] =>
+                {
+                    scratch.plane.copy_from_slice(&words[..]);
+                    let mut count = *len;
+                    match keep {
+                        [false, true, false] => {
+                            for &v in xa.iter() {
+                                // SAFETY: v: u16 so v >> 6 <= 1023 < CHUNK_WORDS.
+                                let w =
+                                    unsafe { scratch.plane.get_unchecked_mut((v >> 6) as usize) };
+                                let mask = 1u64 << (v & 63);
+                                count -= u32::from(*w & mask != 0);
+                                *w &= !mask;
+                            }
+                        }
+                        [true, true, true] => {
+                            for &v in xa.iter() {
+                                // SAFETY: v: u16 so v >> 6 <= 1023 < CHUNK_WORDS.
+                                let w =
+                                    unsafe { scratch.plane.get_unchecked_mut((v >> 6) as usize) };
+                                let mask = 1u64 << (v & 63);
+                                count += u32::from(*w & mask == 0);
+                                *w |= mask;
+                            }
+                        }
+                        _ => {
+                            for &v in xa.iter() {
+                                // SAFETY: v: u16 so v >> 6 <= 1023 < CHUNK_WORDS.
+                                let w =
+                                    unsafe { scratch.plane.get_unchecked_mut((v >> 6) as usize) };
+                                let mask = 1u64 << (v & 63);
+                                if *w & mask != 0 {
+                                    count -= 1;
+                                } else {
+                                    count += 1;
+                                }
+                                *w ^= mask;
+                            }
+                        }
+                    }
+                    freeze_chunk_with_len(&scratch.plane, count, &mut scratch.members)
+                }
+                // Output is a subset of `xa` (<= ARRAY_MAX): filter directly into
+                // `scratch.members` without touching the 8 KiB dense plane.
+                (Container::Array(xa), other)
+                    if keep == [false, false, true] || keep == [true, false, false] =>
+                {
+                    let want = keep[2];
+                    scratch.members.clear();
+                    scratch.members.reserve(xa.len());
+                    for &v in xa.iter() {
+                        if other.contains(v) == want {
+                            scratch.members.push(v);
+                        }
+                    }
+                    freeze_members(&scratch.members, None)
+                }
+                (other, Container::Array(xb))
+                    if keep == [false, false, true] || keep == [false, true, false] =>
+                {
+                    let want = keep[2];
+                    scratch.members.clear();
+                    scratch.members.reserve(xb.len());
+                    for &v in xb.iter() {
+                        if other.contains(v) == want {
+                            scratch.members.push(v);
+                        }
+                    }
+                    freeze_members(&scratch.members, None)
+                }
+                _ => {
+                    scratch.plane.fill(0);
+                    a.for_each(|v| {
+                        if if b.contains(v) { keep[2] } else { keep[0] } {
+                            scratch.plane[usize::from(v) / 64] |= 1u64 << (v % 64);
+                        }
+                    });
+                    if keep[1] {
+                        b.for_each(|v| {
+                            if !a.contains(v) {
+                                scratch.plane[usize::from(v) / 64] |= 1u64 << (v % 64);
+                            }
+                        });
+                    }
+                    freeze_chunk(&scratch.plane, &mut scratch.members)
+                }
+            }
+        };
+
+        // Skew-adaptive chunk walk for pure intersection (`and`).
+        if keep == [false, false, true] {
+            let (na, nb) = (self.keys.len(), other.keys.len());
+            if drive_from_small(na, nb, DRIVE_RATIO_KEYS) {
+                gallop_walk(
+                    na,
+                    |i| self.keys[i],
+                    nb,
+                    |j| other.keys[j],
+                    |i, j| {
+                        if let Some(c) =
+                            combine_pair(&self.containers[i], &other.containers[j], &mut scratch)
+                        {
+                            total += u64::from(c.cardinality());
+                            keys.push(self.keys[i]);
+                            containers.push(c);
+                            cumulative.push(total);
+                        }
+                    },
+                );
+                return Self {
+                    keys: keys.into_boxed_slice(),
+                    cumulative: cumulative.into_boxed_slice(),
+                    containers: containers.into_boxed_slice(),
+                };
+            }
+            if drive_from_small(nb, na, DRIVE_RATIO_KEYS) {
+                gallop_walk(
+                    nb,
+                    |j| other.keys[j],
+                    na,
+                    |i| self.keys[i],
+                    |j, i| {
+                        if let Some(c) =
+                            combine_pair(&self.containers[i], &other.containers[j], &mut scratch)
+                        {
+                            total += u64::from(c.cardinality());
+                            keys.push(self.keys[i]);
+                            containers.push(c);
+                            cumulative.push(total);
+                        }
+                    },
+                );
+                return Self {
+                    keys: keys.into_boxed_slice(),
+                    cumulative: cumulative.into_boxed_slice(),
+                    containers: containers.into_boxed_slice(),
+                };
+            }
+        }
+
+        let (mut i, mut j) = (0, 0);
         while i < self.keys.len() || j < other.keys.len() {
             let left = self.keys.get(i).copied();
             let right = other.keys.get(j).copied();
             let (key, container) = match (left, right) {
                 (Some(a), Some(b)) if a == b => {
-                    let scratch = scratch.get_or_insert_with(|| AlgebraScratch {
-                        runs: Vec::new(),
-                        plane: [0; CHUNK_WORDS],
-                        members: Vec::new(),
-                    });
-                    let a = &self.containers[i];
-                    let b = &other.containers[j];
-                    let result = match (a, b) {
-                        (Container::Runs { runs, .. }, _) => combine_runs(runs, b, keep, scratch),
-                        (_, Container::Runs { runs, .. }) => {
-                            combine_runs(runs, a, [keep[1], keep[0], keep[2]], scratch)
-                        }
-                        _ => {
-                            scratch.plane.fill(0);
-                            a.for_each(|v| {
-                                if if b.contains(v) { keep[2] } else { keep[0] } {
-                                    scratch.plane[usize::from(v) / 64] |= 1u64 << (v % 64);
-                                }
-                            });
-                            if keep[1] {
-                                b.for_each(|v| {
-                                    if !a.contains(v) {
-                                        scratch.plane[usize::from(v) / 64] |= 1u64 << (v % 64);
-                                    }
-                                });
-                            }
-                            freeze_chunk(&scratch.plane, &mut scratch.members)
-                        }
-                    };
+                    let result =
+                        combine_pair(&self.containers[i], &other.containers[j], &mut scratch);
                     let key = self.keys[i];
                     i += 1;
                     j += 1;
@@ -3421,6 +4018,10 @@ impl Bitmosaic64 {
         &self.highs
     }
 
+    pub(crate) fn cumulative(&self) -> &[u64] {
+        &self.cumulative
+    }
+
     pub(crate) fn forests(&self) -> &[Bitmosaic] {
         &self.forests
     }
@@ -3467,6 +4068,17 @@ impl Bitmosaic64 {
         }
     }
 
+    /// Count of members strictly below `value` iff `value` is present, in one
+    /// descent (L0 byproduct: avoids separate `contains` + `rank` probes).
+    #[inline]
+    pub fn rank_if_present(&self, value: u64) -> Option<u64> {
+        let high = (value >> 32) as u32;
+        let at = self.locate(high)?;
+        let low = self.forests[at].rank_if_present(value as u32)?;
+        let before = if at == 0 { 0 } else { self.cumulative[at - 1] };
+        Some(before + low)
+    }
+
     /// k-th member in ascending order.
     pub fn select(&self, k: u64) -> Option<u64> {
         if k >= self.len() {
@@ -3487,21 +4099,60 @@ impl Bitmosaic64 {
         Some(((self.highs[at] as u64) << 32) | low as u64)
     }
 
-    /// Fused AND cardinality across forests (allocation-free).
+    /// Fused AND cardinality across forests (allocation-free, skew-adaptive).
     pub fn and_len(&self, other: &Bitmosaic64) -> u64 {
+        let (na, nb) = (self.highs.len(), other.highs.len());
+        if na == 0 || nb == 0 {
+            return 0;
+        }
+        if na.saturating_mul(8) <= nb {
+            let mut count = 0u64;
+            let mut cursor = 0usize;
+            for i in 0..na {
+                let target = self.highs[i];
+                match gallop_u32_by(nb, cursor, target, |j| other.highs[j]) {
+                    Ok(hit) => {
+                        count += self.forests[i].and_len(&other.forests[hit]);
+                        cursor = hit + 1;
+                    }
+                    Err(next) => {
+                        if next == nb {
+                            break;
+                        }
+                        cursor = next;
+                    }
+                }
+            }
+            return count;
+        }
+        if nb.saturating_mul(8) <= na {
+            return other.and_len(self);
+        }
         let mut count = 0u64;
         let (mut i, mut j) = (0usize, 0usize);
-        let (na, nb) = (self.highs.len(), other.highs.len());
-        while i < na && j < nb {
-            let (ha, hb) = (self.highs[i], other.highs[j]);
+        let (mut ha, mut hb) = (self.highs[0], other.highs[0]);
+        loop {
             if ha == hb {
                 count += self.forests[i].and_len(&other.forests[j]);
                 i += 1;
                 j += 1;
+                if i == na || j == nb {
+                    break;
+                }
+                ha = self.highs[i];
+                hb = other.highs[j];
             } else if ha < hb {
                 i += 1;
+                if i == na {
+                    break;
+                }
+                ha = self.highs[i];
             } else {
                 j += 1;
+                if j == nb {
+                    break;
+                }
+                hb = other.highs[j];
             }
         }
         count
@@ -3635,24 +4286,580 @@ impl Bitmosaic64 {
         )
     }
 
-    /// Intersect two sorted u64 id slices (the engine's semijoin shape)
-    /// without building anything: chunk-free merged walk reusing the SIMD
-    /// array kernel whenever both runs sit inside one 2^16 block.
+    /// Intersect two strictly ascending u64 id slices (the engine's semijoin
+    /// shape) without building anything: skew-adaptive galloping when
+    /// `min * 8 <= max`, and a block-aligned SIMD array merge whenever both
+    /// runs sit inside one 2^16 block.
     pub fn intersect_sorted(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
         out.clear();
+        let (na, nb) = (a.len(), b.len());
+        if na == 0 || nb == 0 {
+            return;
+        }
+        if na.saturating_mul(8) <= nb {
+            gallop_intersect_u64(a, b, out);
+            return;
+        }
+        if nb.saturating_mul(8) <= na {
+            gallop_intersect_u64(b, a, out);
+            return;
+        }
         let (mut i, mut j) = (0usize, 0usize);
-        while i < a.len() && j < b.len() {
-            let (x, y) = (a[i], b[j]);
-            if x < y {
+        while i < na && j < nb {
+            let (ha, hb) = (a[i] >> 16, b[j] >> 16);
+            if ha < hb {
                 i += 1;
-            } else if x > y {
+                if i < na && (a[i] >> 16) < hb {
+                    i = gallop_u64_slice(a, i, hb << 16).unwrap_or_else(|idx| idx);
+                }
+                continue;
+            }
+            if hb < ha {
                 j += 1;
-            } else {
-                out.push(x);
-                i += 1;
-                j += 1;
+                if j < nb && (b[j] >> 16) < ha {
+                    j = gallop_u64_slice(b, j, ha << 16).unwrap_or_else(|idx| idx);
+                }
+                continue;
+            }
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+            {
+                use core::arch::aarch64::*;
+                // SAFETY: neon is statically enabled; `i + 8 <= na` and
+                // `j + 8 <= nb` guard all four 16-byte loads on each side.
+                unsafe {
+                    while i + 8 <= na
+                        && j + 8 <= nb
+                        && (a[i + 7] >> 16) == ha
+                        && (b[j + 7] >> 16) == ha
+                    {
+                        let ap = a.as_ptr().add(i);
+                        let bp = b.as_ptr().add(j);
+                        let a01 = vld1q_u64(ap);
+                        let a23 = vld1q_u64(ap.add(2));
+                        let a45 = vld1q_u64(ap.add(4));
+                        let a67 = vld1q_u64(ap.add(6));
+                        let va = vcombine_u16(
+                            vmovn_u32(vcombine_u32(vmovn_u64(a01), vmovn_u64(a23))),
+                            vmovn_u32(vcombine_u32(vmovn_u64(a45), vmovn_u64(a67))),
+                        );
+                        let b01 = vld1q_u64(bp);
+                        let b23 = vld1q_u64(bp.add(2));
+                        let b45 = vld1q_u64(bp.add(4));
+                        let b67 = vld1q_u64(bp.add(6));
+                        let vb = vcombine_u16(
+                            vmovn_u32(vcombine_u32(vmovn_u64(b01), vmovn_u64(b23))),
+                            vmovn_u32(vcombine_u32(vmovn_u64(b45), vmovn_u64(b67))),
+                        );
+                        let mut eq = vceqq_u16(va, vb);
+                        let mut rot = vb;
+                        for _ in 0..7 {
+                            rot = vextq_u16(rot, rot, 1);
+                            eq = vorrq_u16(eq, vceqq_u16(va, rot));
+                        }
+                        let mut mask = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(eq)), 0);
+                        while mask != 0 {
+                            let lane = (mask.trailing_zeros() >> 3) as usize;
+                            out.push(*ap.add(lane));
+                            mask &= !(0xFFu64 << (lane * 8));
+                        }
+                        let amax = *ap.add(7);
+                        let bmax = *bp.add(7);
+                        i += 8 * usize::from(amax <= bmax);
+                        j += 8 * usize::from(bmax <= amax);
+                    }
+                }
+            }
+            // Scalar tail within block `ha` (or whole block on non-NEON).
+            if i < na && j < nb {
+                let mut x = a[i];
+                let mut y = b[j];
+                if (x >> 16) == ha && (y >> 16) == ha {
+                    loop {
+                        if x < y {
+                            i += 1;
+                            if i == na {
+                                break;
+                            }
+                            x = a[i];
+                            if (x >> 16) != ha {
+                                break;
+                            }
+                        } else if x > y {
+                            j += 1;
+                            if j == nb {
+                                break;
+                            }
+                            y = b[j];
+                            if (y >> 16) != ha {
+                                break;
+                            }
+                        } else {
+                            out.push(x);
+                            i += 1;
+                            j += 1;
+                            if i == na || j == nb {
+                                break;
+                            }
+                            x = a[i];
+                            y = b[j];
+                            if (x >> 16) != ha || (y >> 16) != ha {
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+/// First index in strictly ascending `from..len` with `at(idx) >= target`,
+/// returning `Ok(idx)` on an exact match (early exit during lookahead or
+/// bisection) or `Err(idx)` for the first index strictly above `target` (or
+/// `len`). Shared across `Bitmosaic64` / `Bitmosaic64View` / `Dir64V2View`
+/// intersections and cursor seeks.
+#[inline(always)]
+pub(crate) fn gallop_u32_by(
+    len: usize,
+    from: usize,
+    target: u32,
+    at: impl Fn(usize) -> u32,
+) -> Result<usize, usize> {
+    use core::cmp::Ordering;
+    if from >= len {
+        return Err(len);
+    }
+    match at(from).cmp(&target) {
+        Ordering::Equal => return Ok(from),
+        Ordering::Greater => return Err(from),
+        Ordering::Less => {}
+    }
+    let (mut lo, mut step) = (from, 1usize);
+    let mut hi = loop {
+        let probe = lo + step;
+        if probe >= len {
+            break len;
+        }
+        match at(probe).cmp(&target) {
+            Ordering::Less => {
+                lo = probe;
+                step <<= 1;
+            }
+            Ordering::Equal => return Ok(probe),
+            Ordering::Greater => break probe,
+        }
+    };
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        match at(mid).cmp(&target) {
+            Ordering::Less => lo = mid,
+            Ordering::Equal => return Ok(mid),
+            Ordering::Greater => hi = mid,
+        }
+    }
+    Err(hi)
+}
+
+#[inline(always)]
+fn gallop_u64_slice(slice: &[u64], from: usize, target: u64) -> Result<usize, usize> {
+    use core::cmp::Ordering;
+    let len = slice.len();
+    if from >= len {
+        return Err(len);
+    }
+    match slice[from].cmp(&target) {
+        Ordering::Equal => return Ok(from),
+        Ordering::Greater => return Err(from),
+        Ordering::Less => {}
+    }
+    let (mut lo, mut step) = (from, 1usize);
+    let mut hi = loop {
+        let probe = lo + step;
+        if probe >= len {
+            break len;
+        }
+        match slice[probe].cmp(&target) {
+            Ordering::Less => {
+                lo = probe;
+                step <<= 1;
+            }
+            Ordering::Equal => return Ok(probe),
+            Ordering::Greater => break probe,
+        }
+    };
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        match slice[mid].cmp(&target) {
+            Ordering::Less => lo = mid,
+            Ordering::Equal => return Ok(mid),
+            Ordering::Greater => hi = mid,
+        }
+    }
+    Err(hi)
+}
+
+fn gallop_intersect_u64(small: &[u64], large: &[u64], out: &mut Vec<u64>) {
+    let mut cursor = 0usize;
+    for &x in small {
+        match gallop_u64_slice(large, cursor, x) {
+            Ok(hit) => {
+                out.push(x);
+                cursor = hit + 1;
+            }
+            Err(next) => {
+                if next == large.len() {
+                    break;
+                }
+                cursor = next;
+            }
+        }
+    }
+}
+
+/// Fused single-pass NEON bitwise plane combine + `vcntq_u8`/`vpadalq_u8` popcount.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+#[inline]
+fn combine_words_plane_neon(
+    wa: &[u64; CHUNK_WORDS],
+    wb: &[u64; CHUNK_WORDS],
+    out: &mut [u64; CHUNK_WORDS],
+    op: impl Fn(
+        core::arch::aarch64::uint8x16_t,
+        core::arch::aarch64::uint8x16_t,
+    ) -> core::arch::aarch64::uint8x16_t,
+) -> u32 {
+    use core::arch::aarch64::*;
+    const {
+        assert!(CHUNK_WORDS * 8 == 8192);
+    };
+    // 128 iterations * 64 B = 8192 B. Each u16 lane accumulates at most
+    // 128 * 16 = 2048 <= u16::MAX, so no intermediate drain is required.
+    // SAFETY: neon is statically enabled; `wa`, `wb`, and `out` are each 8192 bytes.
+    unsafe {
+        let mut pa = wa.as_ptr().cast::<u8>();
+        let mut pb = wb.as_ptr().cast::<u8>();
+        let mut po = out.as_mut_ptr().cast::<u8>();
+        let mut chains = [vdupq_n_u16(0); 4];
+        for _ in 0..128 {
+            for (lane, chain) in chains.iter_mut().enumerate() {
+                let at = lane * 16;
+                let v = op(vld1q_u8(pa.add(at)), vld1q_u8(pb.add(at)));
+                vst1q_u8(po.add(at), v);
+                *chain = vpadalq_u8(*chain, vcntq_u8(v));
+            }
+            pa = pa.add(64);
+            pb = pb.add(64);
+            po = po.add(64);
+        }
+        chains.iter().map(|&c| vaddlvq_u16(c)).sum()
+    }
+}
+
+/// Direct bitwise combine of two `Words` planes into `out`, returning popcount.
+/// Overwrites every word of `out`, so the caller need not zero `out` first.
+fn combine_words_plane(
+    wa: &[u64; CHUNK_WORDS],
+    wb: &[u64; CHUNK_WORDS],
+    keep: [bool; 3],
+    out: &mut [u64; CHUNK_WORDS],
+) -> u32 {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        use core::arch::aarch64::*;
+        match keep {
+            [false, false, true] => {
+                // SAFETY: neon is statically enabled.
+                combine_words_plane_neon(wa, wb, out, |a, b| unsafe { vandq_u8(a, b) })
+            }
+            [true, true, true] => {
+                // SAFETY: neon is statically enabled.
+                combine_words_plane_neon(wa, wb, out, |a, b| unsafe { vorrq_u8(a, b) })
+            }
+            [true, true, false] => {
+                // SAFETY: neon is statically enabled.
+                combine_words_plane_neon(wa, wb, out, |a, b| unsafe { veorq_u8(a, b) })
+            }
+            [true, false, false] => {
+                // SAFETY: neon is statically enabled.
+                combine_words_plane_neon(wa, wb, out, |a, b| unsafe { vbicq_u8(a, b) })
+            }
+            [false, true, false] => {
+                // SAFETY: neon is statically enabled.
+                combine_words_plane_neon(wa, wb, out, |a, b| unsafe { vbicq_u8(b, a) })
+            }
+            [true, false, true] => {
+                out.copy_from_slice(wa);
+                words_and_count::<1>([words_as_bytes(wa)]) as u32
+            }
+            [false, true, true] => {
+                out.copy_from_slice(wb);
+                words_and_count::<1>([words_as_bytes(wb)]) as u32
+            }
+            [false, false, false] => 0,
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon", not(miri))))]
+    {
+        let mut count = 0u32;
+        match keep {
+            [false, false, true] => {
+                for w in 0..CHUNK_WORDS {
+                    let v = wa[w] & wb[w];
+                    out[w] = v;
+                    count += v.count_ones();
+                }
+            }
+            [true, true, true] => {
+                for w in 0..CHUNK_WORDS {
+                    let v = wa[w] | wb[w];
+                    out[w] = v;
+                    count += v.count_ones();
+                }
+            }
+            [true, true, false] => {
+                for w in 0..CHUNK_WORDS {
+                    let v = wa[w] ^ wb[w];
+                    out[w] = v;
+                    count += v.count_ones();
+                }
+            }
+            [true, false, false] => {
+                for w in 0..CHUNK_WORDS {
+                    let v = wa[w] & !wb[w];
+                    out[w] = v;
+                    count += v.count_ones();
+                }
+            }
+            [false, true, false] => {
+                for w in 0..CHUNK_WORDS {
+                    let v = wb[w] & !wa[w];
+                    out[w] = v;
+                    count += v.count_ones();
+                }
+            }
+            [true, false, true] => {
+                out.copy_from_slice(wa);
+                return words_and_count::<1>([words_as_bytes(wa)]) as u32;
+            }
+            [false, true, true] => {
+                out.copy_from_slice(wb);
+                return words_and_count::<1>([words_as_bytes(wb)]) as u32;
+            }
+            [false, false, false] => return 0,
+        }
+        count
+    }
+}
+
+/// Direct sorted merge of two `Array` containers into `scratch.members`,
+/// bypassing the 8 KiB `scratch.plane` unless a union/xor exceeds `ARRAY_MAX`.
+fn combine_arrays(
+    xa: &[u16],
+    xb: &[u16],
+    keep: [bool; 3],
+    scratch: &mut AlgebraScratch,
+) -> Option<Container> {
+    scratch.members.clear();
+    match keep {
+        [false, false, true] => {
+            let (na, nb) = (xa.len(), xb.len());
+            if drive_from_small(na, nb, DRIVE_RATIO_MEMBERS) {
+                let mut tally = Probes::zero();
+                let mut cursor = 0usize;
+                for &v in xa {
+                    match gallop(nb, cursor, v, |j| xb[j], &mut tally) {
+                        Ok(hit) => {
+                            scratch.members.push(v);
+                            cursor = hit + 1;
+                        }
+                        Err(next) => {
+                            if next == nb {
+                                break;
+                            }
+                            cursor = next;
+                        }
+                    }
+                }
+            } else if drive_from_small(nb, na, DRIVE_RATIO_MEMBERS) {
+                let mut tally = Probes::zero();
+                let mut cursor = 0usize;
+                for &v in xb {
+                    match gallop(na, cursor, v, |i| xa[i], &mut tally) {
+                        Ok(hit) => {
+                            scratch.members.push(v);
+                            cursor = hit + 1;
+                        }
+                        Err(next) => {
+                            if next == na {
+                                break;
+                            }
+                            cursor = next;
+                        }
+                    }
+                }
+            } else {
+                let (mut i, mut j) = (0usize, 0usize);
+                #[cfg(all(
+                    target_arch = "aarch64",
+                    target_feature = "neon",
+                    target_endian = "little",
+                    not(miri)
+                ))]
+                {
+                    use core::arch::aarch64::*;
+                    // SAFETY: neon is statically enabled; loop bounds guarantee 8 u16s (16 bytes).
+                    unsafe {
+                        while i + 8 <= na && j + 8 <= nb {
+                            let va = vld1q_u16(xa.as_ptr().add(i));
+                            let vb = vld1q_u16(xb.as_ptr().add(j));
+                            let mut eq = vceqq_u16(va, vb);
+                            let mut rot = vb;
+                            for _ in 0..7 {
+                                rot = vextq_u16(rot, rot, 1);
+                                eq = vorrq_u16(eq, vceqq_u16(va, rot));
+                            }
+                            let mut mask = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(eq)), 0);
+                            while mask != 0 {
+                                let lane = (mask.trailing_zeros() >> 3) as usize;
+                                scratch.members.push(*xa.get_unchecked(i + lane));
+                                mask &= !(0xFFu64 << (lane * 8));
+                            }
+                            let amax = *xa.get_unchecked(i + 7);
+                            let bmax = *xb.get_unchecked(j + 7);
+                            i += 8 * usize::from(amax <= bmax);
+                            j += 8 * usize::from(bmax <= amax);
+                        }
+                    }
+                }
+                if i < na && j < nb {
+                    let (mut va, mut vb) = (xa[i], xb[j]);
+                    loop {
+                        if va < vb {
+                            i += 1;
+                            if i == na {
+                                break;
+                            }
+                            va = xa[i];
+                        } else if va > vb {
+                            j += 1;
+                            if j == nb {
+                                break;
+                            }
+                            vb = xb[j];
+                        } else {
+                            scratch.members.push(va);
+                            i += 1;
+                            j += 1;
+                            if i == na || j == nb {
+                                break;
+                            }
+                            va = xa[i];
+                            vb = xb[j];
+                        }
+                    }
+                }
+            }
+            freeze_members(&scratch.members, None)
+        }
+        [true, false, false] => {
+            let (na, nb) = (xa.len(), xb.len());
+            if drive_from_small(na, nb, DRIVE_RATIO_MEMBERS) {
+                let mut tally = Probes::zero();
+                let mut cursor = 0usize;
+                for &v in xa {
+                    match gallop(nb, cursor, v, |j| xb[j], &mut tally) {
+                        Ok(hit) => cursor = hit + 1,
+                        Err(next) => {
+                            scratch.members.push(v);
+                            cursor = next;
+                        }
+                    }
+                }
+            } else {
+                let (mut i, mut j) = (0usize, 0usize);
+                if i < na && j < nb {
+                    let (mut va, mut vb) = (xa[i], xb[j]);
+                    loop {
+                        if va < vb {
+                            scratch.members.push(va);
+                            i += 1;
+                            if i == na {
+                                break;
+                            }
+                            va = xa[i];
+                        } else if va > vb {
+                            j += 1;
+                            if j == nb {
+                                break;
+                            }
+                            vb = xb[j];
+                        } else {
+                            i += 1;
+                            j += 1;
+                            if i == na || j == nb {
+                                break;
+                            }
+                            va = xa[i];
+                            vb = xb[j];
+                        }
+                    }
+                }
+                scratch.members.extend_from_slice(&xa[i..]);
+            }
+            freeze_members(&scratch.members, None)
+        }
+        [true, true, true] | [true, true, false] => {
+            let emit_both = keep[2];
+            let (na, nb) = (xa.len(), xb.len());
+            let (mut i, mut j) = (0usize, 0usize);
+            if i < na && j < nb {
+                let (mut va, mut vb) = (xa[i], xb[j]);
+                loop {
+                    if va < vb {
+                        scratch.members.push(va);
+                        i += 1;
+                        if i == na {
+                            break;
+                        }
+                        va = xa[i];
+                    } else if va > vb {
+                        scratch.members.push(vb);
+                        j += 1;
+                        if j == nb {
+                            break;
+                        }
+                        vb = xb[j];
+                    } else {
+                        if emit_both {
+                            scratch.members.push(va);
+                        }
+                        i += 1;
+                        j += 1;
+                        if i == na || j == nb {
+                            break;
+                        }
+                        va = xa[i];
+                        vb = xb[j];
+                    }
+                }
+            }
+            scratch.members.extend_from_slice(&xa[i..]);
+            scratch.members.extend_from_slice(&xb[j..]);
+            if scratch.members.len() <= ARRAY_MAX {
+                freeze_members(&scratch.members, None)
+            } else {
+                scratch.plane.fill(0);
+                for &v in &scratch.members {
+                    scratch.plane[usize::from(v) / 64] |= 1u64 << (v % 64);
+                }
+                let n = scratch.members.len() as u32;
+                freeze_chunk_with_len(&scratch.plane, n, &mut scratch.members)
+            }
+        }
+        [false, true, false] => combine_arrays(xb, xa, [true, false, false], scratch),
+        [true, false, true] => freeze_members(xa, None),
+        [false, true, true] => freeze_members(xb, None),
+        [false, false, false] => None,
     }
 }
 
@@ -3768,6 +4975,40 @@ mod tests {
 
     fn shapes() -> Vec<(&'static str, Vec<u32>)> {
         let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        if cfg!(miri) {
+            return vec![
+                (
+                    "uniform-sparse",
+                    (0..256)
+                        .map(|_| xorshift(&mut state) as u32 % 500_000)
+                        .collect(),
+                ),
+                ("strided", (0..300u32).map(|i| i * 13).collect()),
+                (
+                    "jittered-stride",
+                    (0..300u32)
+                        .map(|i| i * 11 + (xorshift(&mut state) % 3) as u32)
+                        .collect(),
+                ),
+                (
+                    "clustered",
+                    (0..4u32)
+                        .flat_map(|c| {
+                            let base = c * 100_000;
+                            (0..128u32).map(move |i| base + i * 2)
+                        })
+                        .collect(),
+                ),
+                (
+                    "dense-chunk",
+                    (0..4_200u32)
+                        .map(|i| i.wrapping_mul(2_654_435_761) % 65_536)
+                        .collect(),
+                ),
+                ("empty", Vec::new()),
+                ("single", vec![42]),
+            ];
+        }
         vec![
             (
                 "uniform-sparse",
@@ -4547,5 +5788,89 @@ mod tests {
         let mut walked = Vec::new();
         frozen.iter().for_each(|v| walked.push(v));
         assert_eq!(walked, oracle.iter().copied().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn perfloop_fast_paths_match_btreeset_oracle() {
+        // 1. Out-of-order BitmosaicBuilder (> 16 chunks, triggers hash table + unsorted freeze + blit_into).
+        let mut b = BitmosaicBuilder::new();
+        let mut ref_set = BTreeSet::new();
+        let mut state = 0xCAFE_BABE_1234_5678u64;
+        let chunk_count = if cfg!(miri) { 24u32 } else { 128u32 };
+        for round in 0..4u32 {
+            for k in (0..chunk_count).rev() {
+                let chunk = (k.wrapping_mul(17) + round * 5) % chunk_count;
+                let v = (chunk << 16) | ((xorshift(&mut state) as u32) & 0xFFFF);
+                assert_eq!(b.insert(v), ref_set.insert(v));
+                assert!(b.contains(v));
+            }
+        }
+        let to_remove: Vec<u32> = ref_set.iter().step_by(5).copied().collect();
+        for v in to_remove {
+            assert_eq!(b.remove(v), ref_set.remove(&v));
+            assert!(!b.contains(v));
+        }
+        let mut dest = vec![0u64; 2 * CHUNK_WORDS];
+        b.blit_into(&mut dest);
+        for &v in &ref_set {
+            if (v >> 16) < 2 {
+                let w = (v >> 6) as usize;
+                assert_ne!(dest[w] & (1u64 << (v & 63)), 0);
+            }
+        }
+        let frozen = b.freeze();
+        assert_eq!(
+            frozen.iter().collect::<Vec<_>>(),
+            ref_set.iter().copied().collect::<Vec<_>>()
+        );
+
+        // 2. Array vs Words / Cone / Stride across all 4 binary ops (both operand orders).
+        let arr_vals: BTreeSet<u32> = (0..180u32)
+            .map(|_| (xorshift(&mut state) as u32) & 0xFFFF)
+            .collect();
+        let words_vals: BTreeSet<u32> = (0..4_500u32)
+            .map(|i| i.wrapping_mul(2_654_435_761) & 0xFFFF)
+            .collect();
+        let stride_vals: BTreeSet<u32> = (0..200u32).map(|i| 17 + i * 29).collect();
+        let cone_vals: BTreeSet<u32> = (0..200u32)
+            .map(|i| 11 + i * 31 + (xorshift(&mut state) % 3) as u32)
+            .collect();
+
+        let sets = [
+            ("array", arr_vals),
+            ("words", words_vals),
+            ("stride", stride_vals),
+            ("cone", cone_vals),
+        ];
+        for (na, sa) in &sets {
+            let ba = Bitmosaic::from_sorted(sa.iter().copied());
+            for (nb, sb) in &sets {
+                let bb = Bitmosaic::from_sorted(sb.iter().copied());
+                let want_and: Vec<u32> = sa.intersection(sb).copied().collect();
+                let want_or: Vec<u32> = sa.union(sb).copied().collect();
+                let want_xor: Vec<u32> = sa.symmetric_difference(sb).copied().collect();
+                let want_andnot: Vec<u32> = sa.difference(sb).copied().collect();
+                assert_eq!(
+                    ba.and(&bb).iter().collect::<Vec<_>>(),
+                    want_and,
+                    "{na} & {nb}"
+                );
+                assert_eq!(
+                    ba.or(&bb).iter().collect::<Vec<_>>(),
+                    want_or,
+                    "{na} | {nb}"
+                );
+                assert_eq!(
+                    ba.xor(&bb).iter().collect::<Vec<_>>(),
+                    want_xor,
+                    "{na} ^ {nb}"
+                );
+                assert_eq!(
+                    ba.andnot(&bb).iter().collect::<Vec<_>>(),
+                    want_andnot,
+                    "{na} \\ {nb}"
+                );
+            }
+        }
     }
 }

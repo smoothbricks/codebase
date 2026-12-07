@@ -2,6 +2,7 @@ import type { tags } from 'typia';
 
 /** Peer wait classes from specs/cowshed/05_gateway.md, "Deadlines". */
 export const CONTROL_MS = 5_000;
+export const REAP_MS = 5_000;
 export const HEARTBEAT_MS = 5_000;
 export const HEARTBEAT_SILENCE_MS = 15_000;
 
@@ -22,8 +23,7 @@ export interface CpuLeaseQueued {
 }
 
 type CpuWaitState =
-  | { kind: 'sending' }
-  | { kind: 'waiting'; at: number; last: string; sequence: number; server: number | null };
+  { kind: 'sending' } | { kind: 'waiting'; at: number; last: string; sequence: number; server: number | null };
 
 /** A failed wait, not a failed command: expiry ends this client's admission only. */
 export interface CpuWaitFailure {

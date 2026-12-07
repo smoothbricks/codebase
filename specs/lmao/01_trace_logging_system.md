@@ -461,7 +461,7 @@ const SpanLoggerClass = new Function(
   'return class SpanLogger { ' +
     'userId(v) { this._buffer.userId(this._idx, v); return this; } ' +
     'requestId(v) { this._buffer.requestId(this._idx, v); return this; } ' +
-    '}'
+    '}',
 )();
 
 // At runtime (warmed fixed-capacity path): generated direct stores; allocation behavior is benchmark-enforced.

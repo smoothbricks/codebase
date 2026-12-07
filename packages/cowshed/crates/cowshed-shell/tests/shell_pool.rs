@@ -38,8 +38,11 @@ use cowshed_core::sandbox::{EgressGrant, SandboxConfig, SandboxGrants};
 use cowshed_core::storage::job_artifact::{ArtifactConfig, StreamKind};
 use cowshed_core::workspace_credentials::WORKSPACE_TOKEN_PATH;
 use cowshed_gateway_types::WorkspaceToken;
-use cowshed_os::host_load::HostLoad;
 use cowshed_os::process::ExitWatch;
+use procinfo::HostLoad;
+
+#[path = "../../cowshed-core/tests/support/calm_pressure.rs"]
+mod calm_pressure;
 
 const COUNT: &str = "printf 'activation\\n' >> \"$TMPDIR/activations\"\n";
 
@@ -103,7 +106,7 @@ impl Workspace {
             mount_root,
             exec_temp_dir: root.join("tmp"),
             store_root: root.join("store"),
-            port_block: PortBlock::new(port_base, 16).expect("port block"),
+            port_block: Some(PortBlock::new(port_base, 16).expect("port block")),
             retained_port_blocks: Vec::new(),
             mode: cowshed_core::sandbox::RunSandboxMode::ReadWrite,
             grants: SandboxGrants::default(),
@@ -189,7 +192,10 @@ impl Workspace {
     }
 
     fn supervisor(&self, prewarm: bool) -> WorkspaceSupervisorHandle {
-        self.supervisor_hosted_by(ShellHostProgram::dedicated(shell_host()), prewarm)
+        self.supervisor_hosted_by(
+            ShellHostProgram::dedicated(shell_host()).expect("the shell host binary"),
+            prewarm,
+        )
     }
 
     fn supervisor_hosted_by(
@@ -229,8 +235,12 @@ impl Workspace {
             workspace_volume: None,
             job_sampling: cowshed_core::runtime::supervisor::JobSamplingPolicy::default(),
             build_volume_released: None,
-            memory_pressure: cowshed_core::host_pressure::Source::Kernel,
+            memory_pressure: calm_pressure::calm(),
+            #[cfg(target_os = "macos")]
+            host_cpu: cowshed_core::host_cpu::Source::Kernel,
             nx_daemon_idle: cowshed_core::runtime::supervisor::NxDaemonIdle::DEFAULT,
+            scratch: None,
+            host_job_path: cowshed_core::runtime::HostJobPath::Host,
         };
         let artifacts = ArtifactStoreSink::open(
             config.workspace_root.clone(),
@@ -254,6 +264,55 @@ impl Workspace {
             Box::new(DiscardedCommitments),
         )
         .expect("start supervisor")
+    }
+
+    fn supervisor_with_scratch(
+        &self,
+        prewarm: bool,
+        scratch: cowshed_core::runtime::scratch::ScratchProviderConfig,
+    ) -> WorkspaceSupervisorHandle {
+        let config = WorkspaceSupervisorConfig {
+            census: census(),
+            authority: authority(1),
+            owned_repo_ids: OwnedRepoIds::sole(authority(1).repo_id),
+            workspace_root: self.sandbox.workspace_mount.clone(),
+            default_cwd: None,
+            sandbox: self.sandbox.clone(),
+            build_volume_layout: None,
+            artifacts: ArtifactConfig::default(),
+            term_grace: Duration::from_millis(300),
+            actor_capacity: 16,
+            event_capacity: 16,
+            credential_env_names: std::collections::BTreeSet::new(),
+            shell_host: Some(
+                ShellHostProgram::dedicated(shell_host()).expect("the shell host binary"),
+            ),
+            shell_pool: ShellPoolConfig {
+                prewarm,
+                ..ShellPoolConfig::default()
+            },
+            group_ledger: None,
+            group_ledger_lease: None,
+            membership_socket: None,
+            telemetry_root: None,
+            inherited_groups: Vec::new(),
+            volume_labels: None,
+            workspace_volume: None,
+            job_sampling: cowshed_core::runtime::supervisor::JobSamplingPolicy::default(),
+            build_volume_released: None,
+            memory_pressure: calm_pressure::calm(),
+            #[cfg(target_os = "macos")]
+            host_cpu: cowshed_core::host_cpu::Source::Kernel,
+            nx_daemon_idle: cowshed_core::runtime::supervisor::NxDaemonIdle::DEFAULT,
+            scratch: Some(scratch),
+            host_job_path: cowshed_core::runtime::HostJobPath::Host,
+        };
+        let commitments = cowshed_core::runtime::supervisor::CommitmentPublisher::start(
+            Box::new(cowshed_core::storage::audit::NullAuditSink),
+            8,
+        )
+        .expect("commitment publisher");
+        WorkspaceSupervisor::start(config, commitments).expect("start supervisor")
     }
 }
 
@@ -290,6 +349,7 @@ fn request(argv: &[&str]) -> ExecRequest {
         hold: false,
         scope: ExecScope::Workspace,
         record: JobRecord::Cowshed,
+        lander: None,
     }
 }
 
@@ -476,13 +536,17 @@ async fn host_controller_commands_reuse_one_activation_until_a_watched_file_chan
 #[ignore = "host-controller authority: nx run cowshed:host-controller-test outside every cow sandbox"]
 async fn host_controller_warm_commands_take_an_idle_host_within_their_bound() {
     const COMMANDS: usize = 20;
-    // Measured 2026-10-30: the warm path takes about 6 ms in a debug build; a command that
-    // spawns per exec again (mbx, git) or lists every package tree lands well above this.
-    const BOUND: Duration = Duration::from_millis(60);
+    // The work is the pool's counts. The clock is only a backstop against a warm path that
+    // spawns per exec again (mbx, git) or lists every package tree: measured 2026-10-30 at about
+    // 6 ms in a debug build, and 2026-11-25 at a p50 of 15-89 ms on SB main itself at host load
+    // ~80, where the old 60 ms p50 bound failed with nothing wrong. Ten times that bound still
+    // catches a per-exec spawn of seconds.
+    const BACKSTOP: Duration = Duration::from_millis(600);
     let workspace = Workspace::new("warm-bound", 41_904);
     workspace.envrc("export FROM_ENVRC=loaded\n");
     let handle = workspace.supervisor(false);
     run(&handle, request(&["/usr/bin/true"])).await.ok();
+    let before = handle.shell_pool().await.expect("pool counts");
     let mut elapsed = Vec::with_capacity(COMMANDS);
     for _ in 0..COMMANDS {
         let started = std::time::Instant::now();
@@ -496,17 +560,27 @@ async fn host_controller_warm_commands_take_an_idle_host_within_their_bound() {
         p50.as_secs_f64() * 1e3,
         p90.as_secs_f64() * 1e3
     );
-    let counts = handle.shell_pool().await.expect("pool counts");
+    let after = handle.shell_pool().await.expect("pool counts");
     assert_eq!(
-        counts.activated, 1,
-        "only the first command activates: {counts:?}"
+        (before.activated, before.pools),
+        (1, 1),
+        "only the first command activates, in one pool: {before:?}"
     );
     assert_eq!(
-        usize::try_from(counts.idle).unwrap(),
-        COMMANDS,
-        "every later command reaches an idle host: {counts:?}"
+        (
+            after.idle - before.idle,
+            after.activated - before.activated,
+            after.spare - before.spare,
+            after.pools - before.pools,
+        ),
+        (u64::try_from(COMMANDS).unwrap(), 0, 0, 0),
+        "every warm command took an idle host; none activated one, took the spare or replaced \
+         the pool: before {before:?}, after {after:?}"
     );
-    assert!(p50 <= BOUND, "warm p50 {p50:?} above {BOUND:?}");
+    assert!(
+        p50 <= BACKSTOP,
+        "warm p50 {p50:?} above the backstop {BACKSTOP:?}"
+    );
     assert_eq!(workspace.activations(), 1);
 }
 
@@ -1679,7 +1753,15 @@ async fn host_controller_killing_a_script_job_ends_every_process_it_started() {
 #[ignore = "host-controller authority: nx run cowshed:host-controller-test outside every cow sandbox"]
 async fn host_controller_a_revoke_binds_every_later_command_and_no_running_one() {
     let mut workspace = Workspace::new("shell-pool-revoke", 41_312);
-    workspace.envrc("");
+    // `.envrc-local` is sourced during the first evaluation and again by every adopting host
+    // (11_shell.md, "Inherited shells"), so `$TMPDIR/tails` observes the prewarmed spare without
+    // requiring it to re-evaluate `.envrc`.
+    std::fs::write(
+        workspace.mount().join(".envrc-local"),
+        "printf 'tail\\n' >> \"$TMPDIR/tails\"\n",
+    )
+    .expect(".envrc-local");
+    workspace.envrc("source_env_if_exists .envrc-local\n");
     let granted = workspace
         .root
         .parent()
@@ -1706,16 +1788,25 @@ async fn host_controller_a_revoke_binds_every_later_command_and_no_running_one()
         )
         .await
         .expect("admit the running job");
-    // The spare built ahead of demand under revision 1 exists before the revoke (it adopts the
-    // export the first command's evaluation left, so its activation is what shows it).
-    let spare = tokio::time::timeout(Duration::from_secs(60), async {
-        while workspace.activations() < 2 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
-    assert!(spare.is_ok(), "a spare activates under revision 1");
-    let before = workspace.activations();
+    // The spare built ahead of demand under revision 1 adopts the export the first command's
+    // evaluation left (without re-evaluating `.envrc`), sourcing `.envrc-local` as it does.
+    let tails = workspace.sandbox.exec_temp_dir.join("tails");
+    while std::fs::read_to_string(&tails)
+        .map(|text| text.lines().count())
+        .unwrap_or(0)
+        < 2
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        workspace.activations(),
+        1,
+        "the revision 1 spare adopts the checkout's export without re-evaluating .envrc"
+    );
+    let before = handle
+        .shell_pool()
+        .await
+        .expect("pool counts before revoke");
 
     let mut revoked = workspace.sandbox.clone();
     revoked.grants.write.clear();
@@ -1731,9 +1822,28 @@ async fn host_controller_a_revoke_binds_every_later_command_and_no_running_one()
         "the first command after the revoke is refused the revoked path"
     );
     assert!(!granted.join("after").exists());
-    assert!(
-        workspace.activations() > before,
-        "no host built under revision 1, the spare included, serves revision 2"
+    let after = advanced
+        .shell_pool()
+        .await
+        .expect("pool counts after revoke");
+    assert_eq!(
+        after.pools,
+        before.pools + 1,
+        "revision 2 starts a fresh pool: before={before:?} after={after:?}"
+    );
+    assert_eq!(
+        after.activated,
+        before.activated + 1,
+        "no host built under revision 1, the spare included, serves revision 2: before={before:?} after={after:?}"
+    );
+    assert_eq!(
+        after.spare, before.spare,
+        "revision 1's spare never serves revision 2: before={before:?} after={after:?}"
+    );
+    assert_eq!(
+        workspace.activations(),
+        1,
+        "revision 2 adopts the checkout's export without re-evaluating .envrc"
     );
 
     std::fs::write(&gate, b"go").expect("release the running job");
@@ -1758,7 +1868,11 @@ async fn host_controller_a_host_that_breaks_while_activating_fails_the_job_with_
     std::fs::write(&broken, "#!/bin/sh\nexit 3\n").expect("broken host");
     std::fs::set_permissions(&broken, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .expect("executable");
-    let handle = workspace.supervisor_hosted_by(ShellHostProgram::dedicated(&broken), false);
+
+    let handle = workspace.supervisor_hosted_by(
+        ShellHostProgram::dedicated(&broken).expect("broken host"),
+        false,
+    );
     let ran = run(&handle, sh("printf never")).await;
     assert_eq!(
         ran.info.state,
@@ -2685,6 +2799,238 @@ async fn host_controller_each_selected_envrc_has_its_own_activation() {
     );
 }
 
+/// When something outside cowshed lowers a warm shell host's nice below the supervisor's own,
+/// macOS refuses `setpriority(PRIO_PROCESS)` for an interactive command with EACCES because a
+/// child cannot be raised above its parent host's nice (05_gateway.md "Classes"; 11_shell.md
+/// "Job admission and class placement"). The job's `priority` failure must name the host's pid,
+/// its observed nice, its parent pid and this supervisor's own nice so an external re-nice is
+/// self-explaining rather than only `observed None, errno Some(13)`.
+#[tokio::test]
+#[ignore = "host-controller authority: nx run cowshed:host-controller-test outside every cow sandbox"]
+async fn host_controller_a_priority_refusal_on_a_lowered_warm_host_names_the_host_and_supervisor_nice()
+ {
+    use cowshed_core::runtime::placement::macos::{nice_from, own_nice};
+
+    let workspace = Workspace::new("shell-pool-lowered-host", 41_680);
+    workspace.envrc("");
+    let handle = workspace.supervisor(false);
+
+    // Warm one host and read its pid: the host forks `/bin/sh` directly, so `$PPID` is the host.
+    let warmed = run(&handle, sh("printf %s \"$PPID\"")).await.ok();
+    let host_pid: u32 = warmed
+        .stdout
+        .trim()
+        .parse()
+        .expect("warm command prints its shell host pid");
+    let supervisor_pid = std::process::id();
+    let supervisor_nice = own_nice();
+    let host_nice = nice_from(supervisor_nice, ExecClass::Background);
+    assert!(
+        host_nice > supervisor_nice,
+        "test supervisor at nice {supervisor_nice} cannot lower a warm host further"
+    );
+
+    // Lower the warm host externally, as `renice` on a shed's shell host did.
+    // SAFETY: plain setpriority on a live warm host owned by this test's supervisor.
+    assert_eq!(
+        unsafe { libc::setpriority(libc::PRIO_PROCESS, host_pid, host_nice) },
+        0,
+        "lower warm host {host_pid} to nice {host_nice}: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: Darwin's thread-local errno pointer and plain getpriority read on the live host.
+    let observed_host_nice = unsafe {
+        *libc::__error() = 0;
+        libc::getpriority(libc::PRIO_PROCESS, host_pid)
+    };
+    assert_eq!(
+        observed_host_nice, host_nice,
+        "warm host {host_pid} should run at nice {host_nice}"
+    );
+
+    let interactive = ExecRequest {
+        class: ExecClass::Interactive,
+        ..sh("printf never")
+    };
+    let failed = run(&handle, interactive).await;
+    let counts = handle.shell_pool().await.expect("pool counts");
+    assert_eq!(
+        (counts.activated, counts.idle),
+        (1, 1),
+        "the interactive job must reuse the lowered warm host: {counts:?}"
+    );
+    assert_eq!(
+        (failed.info.state, failed.info.failure),
+        (JobState::Failed, Some(JobFailure::Priority)),
+        "stderr: {:?}",
+        failed.stderr
+    );
+    assert!(
+        failed.stdout.is_empty(),
+        "command never ran: {:?}",
+        failed.stdout
+    );
+    assert!(
+        failed
+            .stderr
+            .contains(&format!("errno Some({})", libc::EACCES)),
+        "expected EACCES in priority failure: {:?}",
+        failed.stderr
+    );
+    assert!(
+        failed
+            .stderr
+            .contains(&format!("shell host {host_pid} (parent {supervisor_pid})")),
+        "priority failure must name host pid {host_pid} and parent {supervisor_pid}: {:?}",
+        failed.stderr
+    );
+    assert!(
+        failed.stderr.contains(&format!(
+            "runs at nice {host_nice}, above this supervisor's nice {supervisor_nice}"
+        )),
+        "priority failure must name host nice {host_nice} and supervisor nice {supervisor_nice}: {:?}",
+        failed.stderr
+    );
+}
+
+/// Cold-spawning a warm shell host must never silence the supervisor's `current_thread` runtime:
+/// while another thread holds the fork lock exclusive across two heartbeat intervals during the
+/// cold host spawn, a client `wait` call over the supervisor's Unix socket still receives
+/// `Response::Progress` heartbeats (specs/cowshed/05_gateway.md "Deadlines", 11_shell.md
+/// "Supervisor").
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "host-controller authority: nx run cowshed:host-controller-test outside every cow sandbox"]
+async fn host_controller_cold_shell_host_spawn_does_not_block_runtime_thread() {
+    let workspace = Workspace::new("shell-spawn-off-runtime", 41_680);
+    workspace.envrc("export FROM_ENVRC=root\n");
+    std::fs::create_dir(workspace.mount().join("nested")).expect("nested shell directory");
+    std::fs::write(
+        workspace.mount().join("nested/.envrc"),
+        format!("{COUNT}export FROM_ENVRC=nested\n"),
+    )
+    .expect("nested envrc");
+    let handle = workspace.supervisor(false);
+    // Warm the root pool first so the shell-host binary is already staged on disk; the nested
+    // command below selects a distinct pool and goes straight to a cold host spawn.
+    assert_eq!(
+        run(&handle, sh("printf %s \"$FROM_ENVRC\""))
+            .await
+            .ok()
+            .stdout,
+        "root"
+    );
+    let (server, socket) = FixtureServer::start(handle.clone()).await;
+
+    // Admit the nested job first so ArtifactStoreSink::admit (which drops a Fenced<File> on the
+    // blocking pool) completes before the fork lock is held. On this current_thread runtime,
+    // handle.exec returns before the actor's next turn starts spawn_admitted -> spawn_host.
+    let mut nested = sh("printf %s \"$FROM_ENVRC\"");
+    nested.cwd = Some(cowshed_core::api::dto::WorkspacePath::new("nested").expect("nested cwd"));
+    let job = handle
+        .exec(None, None, nested, AdmissionSource::Worker)
+        .await
+        .expect("admit pooled job");
+
+    // Hold the fork lock exclusive across two 5 s heartbeat intervals (12 s ceiling) before
+    // yielding back to the runtime so spawn_admitted -> spawn_host runs under the hold.
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let _hold = cowshed_os::fork_lock::hold_exclusive();
+        held_tx.send(()).expect("signal fork lock held");
+        let _ = release_rx.recv_timeout(Duration::from_secs(12));
+    });
+    held_rx.recv().expect("fork lock acquired");
+
+    // Independent client thread speaking the supervisor socket protocol so a wedged supervisor
+    // runtime cannot mask the client's observation of missing heartbeats.
+    let (client_tx, client_rx) = tokio::sync::oneshot::channel();
+    let client_socket = socket.clone();
+    let client = std::thread::spawn(move || {
+        use cowshed_os::test_backstop::UnixStreamBackstop as _;
+        use std::io::{Read as _, Write as _};
+
+        let mut stream =
+            std::os::unix::net::UnixStream::connect_bounded(&client_socket).expect("connect wait");
+        let auth = authority(1);
+        let wait_request = serde_json::json!({
+            "call": {
+                "authority": {
+                    "repoId": auth.repo_id,
+                    "workspace": auth.workspace,
+                    "workspaceIncarnation": auth.workspace_incarnation,
+                    "grantRevision": auth.grant_revision,
+                    "lifecycleRevision": auth.lifecycle_revision,
+                },
+                "call": {
+                    "call": "wait",
+                    "jobId": job,
+                },
+                "bytes": 0,
+            }
+        });
+        let payload = serde_json::to_vec(&wait_request).expect("encode wait request");
+        let length = u32::try_from(payload.len())
+            .expect("wait request fits u32")
+            .to_be_bytes();
+        stream.write_all(&length).expect("write wait frame length");
+        stream.write_all(&payload).expect("write wait frame");
+
+        let mut progress_during_hold = 0_usize;
+        let answer = loop {
+            let mut header = [0_u8; 4];
+            stream
+                .read_exact(&mut header)
+                .expect("read supervisor response length");
+            let frame_len = usize::try_from(u32::from_be_bytes(header)).expect("frame len");
+            let mut body = vec![0_u8; frame_len];
+            stream
+                .read_exact(&mut body)
+                .expect("read supervisor response body");
+            let frame: serde_json::Value =
+                serde_json::from_slice(&body).expect("decode supervisor response frame");
+            if frame.get("progress").is_some() {
+                if cowshed_os::fork_lock::held_exclusive() {
+                    progress_during_hold += 1;
+                    if progress_during_hold >= 2 {
+                        let _ = release_tx.send(());
+                    }
+                }
+                continue;
+            }
+            break frame;
+        };
+        let _ = client_tx.send((progress_during_hold, answer));
+    });
+
+    let (progress_during_hold, answer) = client_rx.await.expect("wait client finished");
+    client.join().expect("wait client thread");
+    holder.join().expect("fork lock holder thread");
+
+    let info: JobInfo = serde_json::from_value(
+        answer
+            .get("ok")
+            .and_then(|ok| ok.get("value"))
+            .cloned()
+            .unwrap_or_else(|| panic!("expected ok wait response, got {answer}")),
+    )
+    .expect("decode JobInfo from wait answer");
+    assert_eq!(info.exit, Some(ExitStatus::Exited { code: 0 }), "{info:?}");
+    let stdout = read_stream(&handle, &info, StreamKind::Stdout).await;
+    assert_eq!(String::from_utf8_lossy(&stdout), "nested");
+    assert_eq!(
+        workspace.activations(),
+        2,
+        "nested shell performed a cold host spawn and activation"
+    );
+    assert!(
+        progress_during_hold >= 2,
+        "wait client received only {progress_during_hold} Response::Progress heartbeats while \
+         fork lock was held exclusive during cold shell-host spawn (expected at least 2)"
+    );
+    drop(server);
+}
+
 /// This test process's census, as a fixture store's census reaches it, over a store that holds no
 /// lease.
 fn census() -> cowshed_core::census::CensusScope {
@@ -2694,4 +3040,143 @@ fn census() -> cowshed_core::census::CensusScope {
         cowshed_os::namespace::HostNamespace::Test(namespace),
         std::sync::Arc::from(std::path::Path::new("/var/empty")),
     )
+}
+
+/// Warm exec hosts receive their per-host scratch directory via the per-command `TMPDIR` overlay,
+/// enforce parent/sibling isolation, keep `inherited_baseline` keyed by the store `TMPDIR` so a
+/// second supervisor adopts `activation.json` without re-evaluating, and settle the provider on
+/// retirement.
+#[tokio::test]
+#[ignore = "host-controller authority: nx run cowshed:host-controller-test outside every cow sandbox"]
+async fn host_controller_warm_exec_host_uses_scratch_provider_without_rekeying_activation() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let workspace = Workspace::new("warm-scratch", 49_280);
+    workspace.envrc("export WARM_MARK=activated\n");
+
+    let main = workspace.root.join("main");
+    std::fs::create_dir_all(&main).unwrap();
+
+    // Isolated parent outside HOME/store/mount_root so sibling isolation relies on cowshed's rules.
+    struct RemoveDir(PathBuf);
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let raw_parent = std::fs::canonicalize("/tmp")
+        .unwrap()
+        .join(format!("cowshed-warm-sp-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&raw_parent).unwrap();
+    let parent = std::fs::canonicalize(&raw_parent).unwrap();
+    let _cleanup = RemoveDir(parent.clone());
+    let sibling = parent.join("sibling");
+    std::fs::create_dir(&sibling).unwrap();
+    std::fs::set_permissions(&sibling, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(sibling.join("secret"), b"nope\n").unwrap();
+
+    let counter = parent.join("counter");
+    std::fs::write(&counter, b"0").unwrap();
+    let provider_script = main.join("provider.sh");
+    std::fs::write(
+        &provider_script,
+        format!(
+            "#!/bin/sh\nset -eu\nn=$(($(/bin/cat \"{counter}\") + 1))\nprintf '%s' \"$n\" > \"{counter}\"\ndir=\"{parent}/h0000$n\"\nmkdir -m 0700 \"$dir\"\nprintf '{{\"directory\":\"%s\"}}\\n' \"$dir\"\n/bin/cat >/dev/null\n/bin/rm -rf \"$dir\"\n",
+            counter = counter.display(),
+            parent = parent.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&provider_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let scratch_config = cowshed_core::runtime::scratch::ScratchProviderConfig::new(
+        vec!["/bin/sh".into(), "provider.sh".into()],
+        main.clone(),
+        "main".into(),
+        None,
+        None,
+    );
+
+    let handle = workspace.supervisor_with_scratch(false, scratch_config.clone());
+    let probe = format!(
+        "printf 'MARK=%s TMPDIR=%s\\n' \"$WARM_MARK\" \"$TMPDIR\" && printf ok > \"$TMPDIR/f\" && if /bin/cat \"{}/secret\" >/dev/null 2>&1; then printf 'SIB=allowed\\n'; else printf 'SIB=denied\\n'; fi",
+        sibling.display()
+    );
+    let first = handle
+        .exec(None, None, sh(&probe), AdmissionSource::Worker)
+        .await
+        .unwrap();
+    let first_info = handle.wait(first).await.unwrap();
+    let first_out =
+        String::from_utf8_lossy(&read_stream(&handle, &first_info, StreamKind::Stdout).await)
+            .into_owned();
+    let first_err =
+        String::from_utf8_lossy(&read_stream(&handle, &first_info, StreamKind::Stderr).await)
+            .into_owned();
+    assert_eq!(
+        first_info.exit,
+        Some(ExitStatus::Exited { code: 0 }),
+        "stdout={first_out} stderr={first_err}"
+    );
+    let first_dir = parent.join("h00001");
+    assert!(
+        first_out.contains(&format!("MARK=activated TMPDIR={}\n", first_dir.display())),
+        "stdout={first_out} stderr={first_err}"
+    );
+    assert!(first_out.contains("SIB=denied\n"), "{first_out}");
+    assert!(
+        !first_err.contains("scratch provider"),
+        "unexpected scratch fallback on stderr: {first_err}"
+    );
+    assert_eq!(workspace.activations(), 1);
+
+    // Second command reuses the same warm host and same scratch directory.
+    let second = handle
+        .exec(
+            None,
+            None,
+            sh("printf '%s' \"$TMPDIR\""),
+            AdmissionSource::Worker,
+        )
+        .await
+        .unwrap();
+    let second_info = handle.wait(second).await.unwrap();
+    let second_out =
+        String::from_utf8_lossy(&read_stream(&handle, &second_info, StreamKind::Stdout).await)
+            .into_owned();
+    assert_eq!(second_out, first_dir.display().to_string());
+    assert_eq!(workspace.activations(), 1);
+
+    handle
+        .retire(cowshed_core::runtime::supervisor::NxDaemonRetirement::Recorded)
+        .await
+        .unwrap();
+
+    // A second supervisor with a fresh host lease adopts `activation.json` without re-evaluating
+    // `.envrc`, proving the per-host scratch path never entered `inherited_baseline`.
+    let second_supervisor = workspace.supervisor_with_scratch(false, scratch_config);
+    let third = second_supervisor
+        .exec(None, None, sh(&probe), AdmissionSource::Worker)
+        .await
+        .unwrap();
+    let third_info = second_supervisor.wait(third).await.unwrap();
+    let third_out = String::from_utf8_lossy(
+        &read_stream(&second_supervisor, &third_info, StreamKind::Stdout).await,
+    )
+    .into_owned();
+    let second_dir = parent.join("h00002");
+    assert!(
+        third_out.contains(&format!("MARK=activated TMPDIR={}\n", second_dir.display())),
+        "{third_out}"
+    );
+    assert!(third_out.contains("SIB=denied\n"), "{third_out}");
+    assert_eq!(
+        workspace.activations(),
+        1,
+        "second supervisor must adopt activation.json without re-evaluating"
+    );
+    second_supervisor
+        .retire(cowshed_core::runtime::supervisor::NxDaemonRetirement::Recorded)
+        .await
+        .unwrap();
 }

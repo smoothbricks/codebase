@@ -23,7 +23,7 @@ inference.
    `@nx/devkit` publishes). A plugin carries no traversal of its own and no second `dependsOn` parser, and checks what
    Nx already ships before adding a dependency. `dependsOn` takes `^`, wildcards such as `^*-js`, `project:target` and
    object forms; a copy answers for the spellings its author thought of and drifts from the Nx that schedules the task,
-   and it never receives a repair of the pinned Nx ([Nx 24.0.3 Runtime Patch](#nx-2403-runtime-patch)).
+   and it never receives a repair of the pinned Nx ([Nx 24.0.6 Runtime Patch](#nx-2406-runtime-patch)).
 2. **Put each decision in the hook that sees its data.** `createNodesV2` infers targets for each project file it
    matches, before any graph exists. `createDependencies` adds project edges and has no dependency graph yet.
    `createMetadata` runs after both, with every project's merged targets and the edges the plugins added (Nx adds a
@@ -45,11 +45,20 @@ inference.
 6. **Test through devkit values, never an Nx process.** The plugin's contract is the value its hook returns; Nx's
    behavior is Nx's to test (AGENTS.md, Proof). A wiring gets at most one `nx show project` smoke.
    [Test Fixtures That Run Nx](#test-fixtures-that-run-nx) owns the rule and its fixtures.
+7. **A change to inferred targets runs the workspace policy.** Its unit's checks include
+   `@smoothbricks/codebase:monorepo-check` beside this package's tests. The policy judges each target as Nx resolves it,
+   the inferred value merged with `nx.json`'s `targetDefaults`, and a test of the hook's returned value never sees that
+   merge: typecheck-once inferred a noop `typecheck` with no `inputs`, its tests asserted that shape, and only the batch
+   gate found that `targetDefaults` cached it, so Nx hashed every file under each project root.
 
 ## Target Ownership
 
 Official `@nx/js/typescript` inference is disabled because it cannot run the workspace's source transformers. A package
-with `tsconfig.lib.json` receives transformer-aware `tsc-js` and native `typecheck` targets from this plugin.
+
+with `tsconfig.lib.json` receives transformer-aware `tsc-js` and `typecheck` targets from this plugin. Where the
+inferred `tsc-js` runs, `typecheck` is an `nx:noop` target depending on it, so library sources are type-checked once, by
+the emitting compile; where a declaration replaces `tsc-js`'s command or tsconfig, `typecheck` runs the standalone
+check.
 
 `@smoothbricks/nx-plugin` also owns inferred targets Nx does not provide here:
 
@@ -78,23 +87,51 @@ ships one to document the Durable Object binding it implements, and that manifes
 published package that really is deployed declares `deploy` itself. Whether CI deploys any of them is a separate
 question, answered only by the deploy tags the CLI reads (`stage-deploy-target` and its three siblings).
 
-Lint commands are inferred per project. A workspace Biome configuration enables the project-wide Biome check; an ESLint
-flat configuration enables ESLint for existing JavaScript/TypeScript files under that project's `src` and the files its
-`tsconfig.test.json` declares, wherever they live. TypeScript resolves inherited `include`, `files` and `exclude`. Only
-files in Nx's workspace file index (.gitignore and .nxignore applied) count, so a gitignored generated module that a
-build left on disk is neither linted nor keyed, and the lint target is the same in every checkout of one tree. Rust-only
-source trees keep their Cargo validation and manifest checks without invoking ESLint on nonexistent JavaScript inputs.
-Test-config diagnostics retain TypeScript's parsed-command-line types through bootstrap emit; invalid declarations fail
-with their diagnostic code and message, while an empty test program (TS18003) contributes no test files.
+Lint commands are inferred per project. A workspace `tidy` configuration (`tidy.json`, `tidy.jsonc` or `tidy.toml`)
+enables the project-wide `tidy check` (keyed by `{ "env": "SMOO_TIDY" }` and filtered through `.git-format-staged.yml`'s
+`tidy` patterns when present); an ESLint flat configuration enables `bun lint` for existing JavaScript/TypeScript files
+under that project's `src` and the files its `tsconfig.test.json` declares, wherever they live. TypeScript resolves
+inherited `include`, `files` and `exclude`. Only files in Nx's workspace file index (.gitignore and .nxignore applied)
+count, so a gitignored generated module that a build left on disk is neither linted nor keyed, and the lint target is
+the same in every checkout of one tree. Rust-only source trees keep their Cargo validation and manifest checks without
+invoking a linter on nonexistent JavaScript inputs. Test-config diagnostics retain TypeScript's parsed-command-line
+types through bootstrap emit; invalid declarations fail with their diagnostic code and message, while an empty test
+program (TS18003) contributes no test files.
 
-The ESLint command names no file. It is `eslint {eslintSources}`, and the target's `eslintProjectRoot` option names the
-project whose sources the placeholder stands for. A graph holds the files of the moment it was computed, and the daemon
-serves it past a deletion or an addition its watcher never reported: a list in the command made ESLint refuse a pattern
-no file matches, and left a new file unlinted, until the graph recomputed. The `all-verdicts` executor replaces the
-placeholder when the command runs, with the files the rules above select out of a fresh workspace file index: a new
-native context over the filesystem, never the table of the process or of the daemon, which learn of a write only when a
-watcher event reaches them. A project with none passes without starting ESLint. Adding JavaScript/TypeScript sources or
-changing the declared test program changes what the next run lints, with no graph computation in between.
+The command names no file. It is
+`"$SMOO_LINT_BUN" lint --no-script --type-aware --no-warn-ignored -f stylish {eslintSources}`, and the target's
+`eslintProjectRoot` option names the project whose sources the placeholder stands for. `SMOO_LINT_BUN` names the managed
+Bun that `devenv.smoo.nix` pins for every repository (a Bun 1.4.6 canary, the first with `bun lint`). It is the shell's
+own `bun` unless a repository builds its runtime Bun itself, and then it stays the managed one, so a repository's
+runtime Bun never decides whether or how it lints; the command refuses an unset variable. A graph holds the files of the
+moment it was computed, and the daemon serves it past a deletion or an addition its watcher never reported: a list in
+the command made ESLint refuse a pattern no file matches, and left a new file unlinted, until the graph recomputed. The
+`all-verdicts` executor replaces the placeholder when the command runs, with the files the rules above select out of a
+fresh workspace file index: a new native context over the filesystem, never the table of the process or of the daemon,
+which learn of a write only when a watcher event reaches them. A project with none passes without starting a linter.
+Adding JavaScript/TypeScript sources or changing the declared test program changes what the next run lints, with no
+graph computation in between.
+
+`bun lint` reads the workspace's `eslint.config.*` itself, the nearest one above each file as ESLint's lookup does, and
+builds its own types for the type-aware rules. `--no-script` keeps a root `lint` script from running in its place, and
+`-f stylish` prints ESLint's own report. It hands a rule written in JavaScript no TypeScript program, so a type-directed
+custom rule cannot run in it. Such rules are configured in a typed config, a file named
+`eslint.typed.config.{js,mjs,cjs,ts,mts,cts}` that neither linter's lookup reaches. The typed config in the nearest
+directory at or above a project's root applies to it (the project's own, else the workspace root's), and the project's
+`lint` then also runs `eslint --no-config-lookup --no-warn-ignored -c <that config> {eslintSources}`: one ESLint pass,
+over that config alone, since each pass builds the project's type program. A project config that wants the workspace's
+typed blocks imports them. The config's own `files` blocks decide what the pass reads; `--no-warn-ignored` because the
+placeholder also names sources no typed block matches. A lint is keyed by every path a typed config of its project can
+have, each name in each directory from the project root up to the workspace root, whether or not a file is there: a
+typed config added, removed or moved nearer re-keys the lints it applies to, and a sibling project's typed config keys
+nothing else. The pass itself is keyed by the workspace files its config loads and the lock scopes of the packages it
+loads by name, on the projects it applies to and no other. A lint that runs `bun lint` is also keyed by
+`{ "env": "SMOO_LINT_BUN" }` (the store path): the linter and its built-in rules are that pinned Bun binary, which no
+lockfile names, so moving the pin re-runs every lint without coupling to the repository's runtime Bun. Because
+`bun lint --type-aware` types each linted file with the nearest `tsconfig.json` above it, a lint also keys every
+`tsconfig.json` path outside the project root from each linted file's directory up to and including its nearest existing
+one, plus the `extends` chain of each such existing config. A typed config applies only in a workspace whose root ESLint
+configuration enables the lint, and two typed configs in one directory are refused.
 
 The lint inputs key the same program without naming each file: the test declaration and its existing `extends` chain,
 one glob over the JavaScript and TypeScript kinds for each directory the declaration's include patterns walk (none for a
@@ -112,9 +149,9 @@ command's output prints as one block when it closes, then every command's verdic
 `UNJUDGED` with its cause when a signal ended it, it never started, or the run itself was signalled. A signal to the run
 ends each command's process group, and the run then ends by the same signal. The target passes only when every command
 passed; an empty command list is refused, since it could never fail. The options are `commands`, `cwd` and, for a
-project with an ESLint command, `eslintProjectRoot`; a command's block and verdict name it as it ran.
+project with a command that names the placeholder, `eslintProjectRoot`; a command's block and verdict name it as it ran.
 
-Lint inputs include dependency production inputs because type-aware ESLint reads dependencies' declarations. This uses
+Lint inputs include dependency production inputs because the type-aware lint reads dependencies' declarations. This uses
 `^production` unless the workspace opts into the versionless production input described below. Keep
 `targetDefaults.lint` limited to shared cache policy or additive inputs such as `["...", "^production"]`. Smoo's
 workspace policy removes static lint executors, commands, dependencies, outputs and replacement input lists because they
@@ -174,15 +211,15 @@ whose it is (`specs/cowshed/11_shell.md`, "Process identity and signal ownership
 tree (a child its last act started, reparented when it exited) stays in the tree the job's supervisor observes, and is
 retired with the test command's subtree when that command ends (`bounded-exec`, below). No fixture helper reads a
 process it was not given: each starts from pids its caller holds (a child it spawned, a daemon's record, the test
-process itself) and walks down their children (`pgrep -P` on macOS, each parent's `/proc/<pid>/task/*/children` on
-Linux), then lists exactly those with `ps -p`, each under a deadline. A census of the user's processes by working
-directory or `TMPDIR` (`lsof -d cwd`, `ps -E`) asked every one of them, and one caught in an uninterruptible kernel wait
-held the census with it: measured 2026-10-25, `lsof -d cwd` slept 77.8 s on a `cowshed fork`'s first write to its build
-image. What a signalled test process still runs of its own tree is named on stderr (`descendantsDiagnostic`) when it
-deletes its runs. Fixtures that intentionally strip caller directory overrides declare `cacheDirectory: ".nx/cache"` in
-their own `nx.json`; this keeps the native task database local too, rather than leaving a new `~/.nx/<repoKey>` behind.
-Offline, path-only Cargo fixtures likewise own a temporary `CARGO_HOME`; production commands still keep the caller's
-Cargo home.
+process itself) and walks down their children (procinfo's `childPids`: `proc_listchildpids` on macOS, each parent's
+`/proc/<pid>/task/*/children` on Linux), then lists exactly those with `ps -p`, each under a deadline. A census of the
+user's processes by working directory or `TMPDIR` (`lsof -d cwd`, `ps -E`) asked every one of them, and one caught in an
+uninterruptible kernel wait held the census with it: measured 2026-10-25, `lsof -d cwd` slept 77.8 s on a
+`cowshed fork`'s first write to its build image. What a signalled test process still runs of its own tree is named on
+stderr (`descendantsDiagnostic`) when it deletes its runs. Fixtures that intentionally strip caller directory overrides
+declare `cacheDirectory: ".nx/cache"` in their own `nx.json`; this keeps the native task database local too, rather than
+leaving a new `~/.nx/<repoKey>` behind. Offline, path-only Cargo fixtures likewise own a temporary `CARGO_HOME`;
+production commands still keep the caller's Cargo home.
 
 Fixtures the suite infers in its own process own their Nx state the same way. The package's test preload
 (`src/__tests__/isolate-nx-state.ts`) drops the `NX_WORKSPACE_DATA_DIRECTORY`, `NX_PROJECT_GRAPH_CACHE_DIRECTORY` and
@@ -236,10 +273,9 @@ last 60 lines before fixture retirement removes them. The record-change and rest
 
 The plugin discovers Cargo workspaces beside Nx project manifests at any depth:
 
-- **Workspace owner:** the project beside a workspace `Cargo.toml` owns one `cargo-fetch`, `cargo-test-build`,
-  `cargo-lint`, cross-check, mutation and bench target. Its `cargo-lint` and `cargo-test` aggregates reach all workspace
-  crates, including a root `[package]`; `cargo-test` is the ordinary suite, and the project's `test` also reaches the
-  serial test groups (below).
+- **Workspace owner:** the project beside a workspace `Cargo.toml` owns one `cargo-fetch`, `cargo-lint`, cross-check,
+  mutation and bench target. Its `cargo-lint` and `cargo-test` aggregates reach all workspace crates, including a root
+  `[package]`; `cargo-test` is the ordinary suite, and the project's `test` also reaches the serial test groups (below).
 - **Crate owner:** the deepest Nx project directory containing a crate owns `cargo-test-<crate>` targets. Its
   `cargo-lint` delegates to the workspace owner's one verdict, and `lint` never depends on the workspace test suite.
   Projects can own multiple crates. A nested independent workspace has its own prerequisites and does not inherit those
@@ -259,7 +295,7 @@ The plugin discovers Cargo workspaces beside Nx project manifests at any depth:
   lock serializes the invocations that share a directory.
 - **Retention:** Cargo never deletes a unit generation a later build superseded, so a busy checkout's target directory
   only grows. After each Nx run that executed a Cargo producer (an inferred target that builds, checks or tests into the
-  target directory, marked by its `cargoProducer` metadata: `cargo-test-build`, `cargo-test`, `cargo-lint`,
+  target directory, marked by its `cargoProducer` metadata: native `cargo-test-<package>` leaves, `cargo-lint`,
   `cargo-lint-cross`, mutation, bench, and the napi and wasm builds), the plugin's `postTasksExecution` runs its Cargo
   retention hook, which starts a pass of `@smoothbricks/cargo-retain` for each Cargo workspace that is due for
   maintenance, in a process of its own (below). In an mbx project, whose canonical environment names `MBX_CACHE_DIR`
@@ -392,16 +428,18 @@ workspace's cached test build hashes that variable too, because it compiles the 
 
 Every inferred cargo target that runs work is cached, `cargo-fetch` included. Its download lands in `CARGO_HOME`,
 outside Nx outputs, so its key names the registry's state instead: the manifests, the lock and the Cargo configuration
-it reads, and a runtime input that is `fetched` when an offline `cargo fetch --locked` of each manifest succeeds. A
-registry missing a locked crate gives a value of its own run, which no cached run matches, so the fetch runs; a complete
-one makes an unchanged lock a cache hit. `cargo-test-build` is the one cached cargo build, and it is the step that
-compiles the test binaries ahead of the bounded runners; there is no separate `cargo test --no-run` warm-up, since it
-compiled the same units the test build does. Cargo's own incremental cache avoids recompiling unchanged code. Nx never
-restores or collects shared Cargo build directories; lint and test **results**, and dedicated Wasm/N-API **outputs**,
-remain cacheable. `mutation` and `bench` key on the workspace's crates and toolchain like `cargo-lint`, `mutation` also
-on `.cargo/mutants.toml` and `cargo mutants --version` with `mutants.out` as its output: an unchanged tree measures
-nothing new. A cross-triple test runner keys on its archive's own bytes, the binaries it runs, since the machine that
-runs it did not build them.
+it reads, and a runtime input that is `fetched` when an offline `cargo fetch --locked` of each manifest succeeds. The
+input reads `CARGO_HOME` of the environment, and `XDG_CACHE_HOME` or `HOME` for where the stamp lies. Where the managed
+shell's fetch stamp for the workspace is current (below), the input answers `fetched` from the stamp and starts no
+Cargo, because an offline fetch takes Cargo's package-cache lock and every checkout's hash would queue on it; a crate
+deleted from an unchanged `CARGO_HOME` is then found by the offline build that needs it, which names it, and not by the
+hash. A registry missing a locked crate gives a value of its own run, which no cached run matches, so the fetch runs; a
+complete one makes an unchanged lock a cache hit. Native tests compile selected packages in their separately bounded
+fixture only when their test result misses Nx. Cargo and mbx reuse unchanged units. Nx never restores or collects shared
+Cargo build directories; lint and test **results**, and dedicated Wasm/N-API **outputs**, remain cacheable. `mutation`
+and `bench` key on the workspace's crates and toolchain like `cargo-lint`, `mutation` also on `.cargo/mutants.toml` and
+`cargo mutants --version` with `mutants.out` as its output: an unchanged tree measures nothing new. A cross-triple test
+runner keys on its archive's own bytes, the binaries it runs, since the machine that runs it did not build them.
 
 Validation inputs include the crate's files, every file its sources compile in through a literal `include_str!` or
 `include_bytes!` path outside the crate's directory (a shipped skill or a shared corpus beside the crates), the crates
@@ -488,7 +526,7 @@ reads one. Every new executor, this plugin's or one a consumer adopts, gets a ro
 | `@smoothbricks/nx-plugin:bounded-exec`     | its options, the workspace root, its own task's id and hash          | own only | `src/executors/bounded-exec/executor.ts:266-271`, `:337`                                             |
 | `@smoothbricks/nx-plugin:all-verdicts`     | its options and the workspace root                                   | own only | `src/executors/all-verdicts/executor.ts:157-166`                                                     |
 | `@smoothbricks/nx-plugin:typescript-emit`  | its options and the tsconfig they name                               | own only | `src/executors/typescript-emit/executor.ts:66-68`                                                    |
-| `@smoothbricks/nx-plugin:scriptc-native`   | its options and the workspace root                                   | own only | `src/executors/scriptc-native/executor.ts:101`                                                       |
+| `@smoothbricks/nx-plugin:scriptc-native`   | its options and the workspace root                                   | own only | `src/executors/scriptc-native/executor.ts:99`                                                        |
 | `@smoothbricks/nx-plugin:cargo-zigbuild`   | its options and the workspace root                                   | own only | `src/executors/cargo-zigbuild/executor.ts:226-227`                                                   |
 | `@smoothbricks/nx-plugin:shard-timings`    | its options, its project's name and the workspace root               | own only | `src/executors/shard-timings/executor.ts:19-23`                                                      |
 | `@smoothbricks/nx-plugin:wrangler-deploy`  | its project's root; its hasher reads its own target's `stage` option | own only | `src/executors/wrangler-deploy/executor.ts:25-39`, `src/executors/wrangler-deploy/hasher.ts:102-103` |
@@ -537,11 +575,15 @@ source replacement, credentials, and toolchain settings; forwarding it with `--c
 access may consequently wait on Cargo's package-cache lock, which Cargo arbitrates itself; Nx adds no ordering for it.
 
 Graph inference persists locked, offline Cargo resolution in Nx's workspace-data directory. Its content key includes the
-canonical workspace and manifest paths, the complete indexed manifest set, local path-dependency and governing
-manifests, lockfiles, Cargo configuration (including ancestor and `CARGO_HOME` configuration), toolchain pins, the
-resolved Cargo executable, and explicit rustup toolchain selection. Changing only Rust sources, other files, or file
-timestamps reuses the resolved closure without starting Cargo. The configuration identity here is a local
-resolution-cache key, not a machine-specific task input.
+canonical workspace and manifest paths, the complete indexed manifest set, the indexed set of Rust sources Cargo makes
+targets of by layout (`src/main.rs`, `src/lib.rs`, `build.rs`, `src/bin`, `examples`, `tests` and `benches`), by name,
+local path-dependency and governing manifests, lockfiles, Cargo configuration (including ancestor and `CARGO_HOME`
+configuration), toolchain pins, the resolved Cargo executable, and explicit rustup toolchain selection. The rustup home
+is keyed as the home in effect: `RUSTUP_HOME` unset, empty or naming `~/.rustup` is one selection, so a host job and a
+sandbox lent the same home share the entry; any other selected home is a distinct input, existing or not. Adding or
+removing a discovered target resolves again, since `cargo metadata` lists it; changing only the contents of Rust
+sources, other files, or file timestamps reuses the resolved closure without starting Cargo. The configuration identity
+here is a local resolution-cache key, not a machine-specific task input.
 
 Concurrent graph computations share one in-flight resolution per workspace. A native Nx file lock serializes workers;
 after acquiring it, a worker checks the persisted result again before starting Cargo. A caller with changed inputs waits
@@ -911,10 +953,11 @@ change re-keys the tasks that can load what changed and no other.
     the root's by the package itself, since the root's node would key all of the root's tooling. Every inferred
     TypeScript target (`tsc-js`, `typecheck`, `typecheck-tests`, `lint`) names its project's node, the `@types` packages
     the manifests above it declare and `tslib` (TypeScript loads both by ancestry), and the packages holding the
-    installed configs its `tsconfig` chain extends. `tsc-js` adds `typescript` (ttsc loads the project's compiler API),
-    `ttsc` and `@typescript/native` (run from the root's `node_modules/.bin`), and each transform plugin its configs
-    name. `lint` adds `eslint` and `@biomejs/biome` when it runs them, and every package the ESLint configs load by
-    name.
+    installed configs its `tsconfig` chain extends. `tsc-js` runs the one pinned compiler from `devenv.smoo.nix` (keyed
+    through `SMOO_TYPECHECK_TSC`) and adds `typescript` (ttsc loads the project's compiler API), `ttsc` (run from the
+    root's `node_modules/.bin`), `@typescript/native` (still keyed from the root manifest, though declared only as the
+    npm alias for editors and TypeScript-7-API consumers), and each transform plugin its configs name. `lint` adds
+    `eslint` when it runs it, and every package the ESLint configs load by name.
 
   An edit to a package only the root's tooling reaches, such as a dependency of an Nx generator, re-keys the root's
   targets and no member's.
@@ -978,10 +1021,13 @@ integrity. Nx merges its default plugin's lockfile nodes after every configured 
 on they would replace these: the plugin refuses the option then, and refuses a name the lockfile installs nowhere
 (`src/built-output-packages.ts`, `src/built-output-packages.test.ts`).
 
-The option covers the lockfile only. A member manifest that declares a named package's version is still an input
-wherever its project's files are; a workspace keeps the version out of member manifests by declaring it once, in the
-root manifest's `catalog`, and `catalog:` in each member. Inferred validation inputs omit the root's install-only pins
-as described below; targets producing shipped artifacts retain the raw manifests.
+For a Bun text lockfile the pinned parser also keys each installed node on the selected patch bytes. The plugin
+refreshes that projection even when the lock text is unchanged. A named built-output package still uses its
+`built-output:<name>` identity: its actual output bytes are the task's input. Its dependencies keep their own keys,
+including any patches they use. The option covers the lockfile only. A member manifest that declares a named package's
+version is still an input wherever its project's files are; a workspace keeps the version out of member manifests by
+declaring it once, in the root manifest's `catalog`, and `catalog:` in each member. Inferred validation inputs omit the
+root's install-only pins as described below; targets producing shipped artifacts retain the raw manifests.
 
 ### Manifest versions and validation inputs
 
@@ -1093,17 +1139,19 @@ configuration, output, and contributed path. Keep cacheable artifacts under sour
 
 `refuseOverlappingOutputs(graph, workspaceRoot)` from the same module gives each output path one producing task. The
 plugin calls it during its final-graph `createMetadata` hook, so every Nx command, including `nx show project`, refuses
-an overlap without additional workspace configuration. Two configurations of one target are distinct producers too. It
-refuses an output at, under or above another task's output: Nx restores a directory output as one tree, so a second
-target writing inside it leaves the first target's tree unlike its cache artifact after every build, and the two restore
-over each other without either ever being a cache hit. Each declaration states its kind: one ending in `/` names a
-directory, any other a file (`{projectRoot}/dist/`, `{options.out}/`). A pattern conflicts with a path at or above its
-static prefix (it writes beneath that path, so a file there collides by kind), a path it matches, or a directory it can
-reach inside under Nx's own minimatch, which expands brace alternatives before splitting segments; a file below its
-prefix that it does not match is not written by it. Identical patterns from distinct producing tasks are the same claim
-and are refused; different patterns are not judged, since only a file both match collides. `OutputOverlapError.overlaps`
-names both task/configuration identities and outputs. Both validators interpolate the declarations themselves, so a
-declaration Nx refuses to interpolate raises `OutputDeclarationError` naming its target.
+an overlap without additional workspace configuration. The hook judges final graphs only: when this plugin's own node
+pass failed, Nx keeps a partial graph whose targets take Nx's fallback outputs, and the hook leaves that pass's error as
+the only report. Two configurations of one target are distinct producers too. It refuses an output at, under or above
+another task's output: Nx restores a directory output as one tree, so a second target writing inside it leaves the first
+target's tree unlike its cache artifact after every build, and the two restore over each other without either ever being
+a cache hit. Each declaration states its kind: one ending in `/` names a directory, any other a file
+(`{projectRoot}/dist/`, `{options.out}/`). A pattern conflicts with a path at or above its static prefix (it writes
+beneath that path, so a file there collides by kind), a path it matches, or a directory it can reach inside under Nx's
+own minimatch, which expands brace alternatives before splitting segments; a file below its prefix that it does not
+match is not written by it. Identical patterns from distinct producing tasks are the same claim and are refused;
+different patterns are not judged, since only a file both match collides. `OutputOverlapError.overlaps` names both
+task/configuration identities and outputs. Both validators interpolate the declarations themselves, so a declaration Nx
+refuses to interpolate raises `OutputDeclarationError` naming its target.
 
 Raw project output declarations, including collect/apply fixtures, retain the directory suffix. Already-resolved Nx
 `Task.outputs` paths are normalized paths, not declarations, and need no trailing `/`.
@@ -1295,26 +1343,24 @@ Concrete targets come from concrete files:
   that bootstraps the plugin (`tooling/direnv/enter-shell.ts`) keeps its build marker under `node_modules/.cache`, not
   under `outDir`, where the executor would remove it as a file its emit did not write.
 - `scriptc-<arch>-<family>` (`scriptc-arm64-macos`, `scriptc-x64-macos`, `scriptc-arm64-linux`, `scriptc-x64-linux`) are
-  inferred for a package that lists `scriptc` in `devDependencies` (that pin is the compiler the targets run; the
-  workspace root lists `scriptc` in `trustedDependencies` so its install links the platform compiler) together with each
-  platform's runtime pack at the same version (`@scriptc/runtime-darwin-arm64`, `-darwin-x64`, `-linux-arm64-musl`,
-  `-linux-x64-musl`); inference refuses a missing or mismatched pack by name. Each run emits the package's transformed
-  JavaScript from `tsconfig.lib.json` with ttsc into private staging under `.cache/scriptc/` (removed when it ends) and
-  compiles every executable declared in `package.json#bin` with `scriptc build --strip --no-keep-llvm` into
-  `dist/bin/<platform>/<name>` (`darwin-arm64`, `darwin-x64`, `linux-arm64`, `linux-x64`, the directories
-  `@smoothbricks/cowshed`'s launcher reads); a failed run removes the executables it wrote. Bin names, coverage and
-  output paths always come from `bin`. By default each native executable compiles its public bin module. Optional
-  `package.json#scriptc.entries` maps an already-declared bin name to a different emitted JavaScript module, for example
-  `{ "tool": "./dist/ts/native-cli.js" }` when `bin.tool` names `./dist/ts/node-cli.js`. Values use the same
-  package-root-relative spelling as `bin` and must name `.js` modules under the same declared `outDir`; inference
-  converts them to paths relative to the emitted JavaScript's root for every platform. Unlisted bins keep their default
-  module. Unknown names, malformed maps or values, and paths outside that root or not ending in `.js` are refused. Entry
-  overrides require no FFI declaration; when `scriptc.ffi` is present, staging and native inputs are unchanged. Every
-  host builds every platform the same way, `SCRIPTC_TARGET=<triple>` with `SCRIPTC_CC=zigcc` (zig from the devenv
-  shell): the triples are `aarch64-macos`, `x86_64-macos`, `aarch64-linux-musl` and `x86_64-linux-musl`, so the Linux
-  executables are static musl, as cowshed's CLI is. Like every platform target, the host's own joins `build` and the
-  publish legs build and collect the others by family (`*-linux` on the Linux runner, `*-<arch>-macos` on each macOS
-  leg), so a published tarball carries all four. A platform target's closure stays in its family and the four are
+  inferred for a package that declares `package.json#scriptc` (an object; `{}` for default bins without FFI). Every
+  platform runs the devenv-pinned `scriptc` on `PATH`, keyed by `devenv.lock` and `scriptc --version`. Each run emits
+  the package's transformed JavaScript from `tsconfig.lib.json` with ttsc into private staging under `.cache/scriptc/`
+  (removed when it ends) and compiles every executable declared in `package.json#bin` with
+  `scriptc build --strip --no-keep-llvm` into `dist/bin/<platform>/<name>` (`darwin-arm64`, `darwin-x64`, `linux-arm64`,
+  `linux-x64`, the directories `@smoothbricks/cowshed`'s launcher reads); a failed run removes the executables it wrote.
+  Bin names, coverage and output paths always come from `bin`. By default each native executable compiles its public bin
+  module. Optional `package.json#scriptc.entries` maps an already-declared bin name to a different emitted JavaScript
+  module, for example `{ "tool": "./dist/ts/native-cli.js" }` when `bin.tool` names `./dist/ts/node-cli.js`. Values use
+  the same package-root-relative spelling as `bin` and must name `.js` modules under the same declared `outDir`;
+  inference converts them to paths relative to the emitted JavaScript's root for every platform. Unlisted bins keep
+  their default module. Unknown names, malformed maps or values, and paths outside that root or not ending in `.js` are
+  refused. Entry overrides require no FFI declaration; when `scriptc.ffi` is present, staging and native inputs are
+  unchanged. Every host builds every platform the same way, `SCRIPTC_TARGET=<triple>` with `SCRIPTC_CC=zigcc` (zig from
+  the devenv shell): the triples are `aarch64-macos`, `x86_64-macos`, `aarch64-linux-musl` and `x86_64-linux-musl`, so
+  the Linux executables are static musl, as cowshed's CLI is. Like every platform target, the host's own joins `build`
+  and the publish legs build and collect the others by family (`*-linux` on the Linux runner, `*-<arch>-macos` on each
+  macOS leg), so a published tarball carries all four. A platform target's closure stays in its family and the four are
   collected on different hosts, so each emits on its own rather than depending on `tsc-js` or sharing its output;
   scriptc type-checks the staged JavaScript under a strict `tsconfig.json` the run writes beside it, with a
   `package.json` naming it ES modules. Such a package still emits its `tsc-js` JavaScript into `dist/ts` (`outDir`;
@@ -1339,92 +1385,126 @@ Concrete targets come from concrete files:
   `scriptc-<arch>-<family>` for the host, so the executable exists before it runs; an installed tool package carries
   every platform's executable already. A host no scriptc platform covers has no executable to run, and inference names
   it.
-- `typecheck` is inferred from `tsconfig.lib.json` and runs the native compiler `SMOO_TYPECHECK_TSC` names (built by
-  `devenv.smoo.nix` from a pinned TypeScript revision) as `-p tsconfig.lib.json --noEmit`, directly rather than through
-  `ttsc`. Transform plugins' diagnostics are enforced by `tsc-js`, which runs them. A project whose direct dependency
-  (`dependencies` or `devDependencies`, the ones ttsc discovers plugins on) declares a dialect runs
-  `ttsc -p tsconfig.lib.json --noEmit` instead. A dialect is a construct the stock checker refuses and the package's
-  ttsc plugin lowers before emit; its refusal is withdrawn through the driver's `DiagnosticPlugin` seam (the managed
-  ttsc patch: `LoweredDiagnostics` names the checker diagnostics whose cause the plugin's `ProgramPlugin` removes, and
-  every lane that gates on the program's diagnostics drops exactly those). When a transform host fails, stock ttsc
-  checks the project again with the stock compiler, which loads no plugin and reads each referenced project's
-  declaration outputs where the host read its sources, and appends whatever the host had not printed. The managed patch
-  limits that pass in two ways. A host that printed an error diagnostic of its own has reported its program, so ttsc
-  skips the pass (`PluginFailureDiagnostics.transformHostReported`): no withdrawn refusal and no error of a reference
-  that is not built yet comes back after the real error. A host that printed none (a panic, or a hook or write error
-  after a program that came out clean once its refusals were withdrawn) still gets the pass, and there the host's record
-  of what it withdrew, in the file `TTSC_WITHDRAWN_DIAGNOSTICS_PATH` names, keeps the refusal out of it. The pinned
-  compiler cannot judge such a project. The declaring package says so in its manifest,
-  `"smoo": { "typecheck": { "compiler": "ttsc", "dependsOn": ["<project>:<target>"] } }`, where `dependsOn` names the
-  targets that prepare the plugin binaries ttsc loads. The routed typecheck depends on them, so it loads built plugins
-  and never compiles one, and the inference guesses no workspace target. A declaration of another shape refuses the
-  inference by its manifest path. Its compiler is the installed ttsc, which `bun.lock` and the patches in the check
-  inputs already key. A project that depends only on typia stays on the pinned compiler.
+- `devenv.smoo.nix` builds one native TypeScript compiler from a single pinned source revision for `typecheck`,
+  `typecheck-tests`, `tsc-js` emit, and the `ttsc` plugin hosts. It exports `SMOO_TYPECHECK_TSC` in the shell and places
+  both the compiler (`profile/bin/tsc`) and its Go module source (`profile/tsc`) into the checkout's devenv profile;
+  `tooling/direnv/ttsc-env.sh` exports `TTSC_TSGO_BINARY` and `TTSC_TSGO_SOURCE` from those checkout profile paths and
+  never reads inherited `SMOO_*` variables, so git hooks running outside the devenv shell resolve this checkout's own
+  compiler and source rather than another workspace's.
+- `typecheck` is inferred from `tsconfig.lib.json`. Where the inferred `tsc-js` runs, `typecheck` is
+  `{ "executor": "nx:noop", "inputs": [], "dependsOn": ["tsc-js"] }`, with no command of its own and an empty input list
+  rather than none (Nx hashes a cached target that names no inputs over every file under its project root): running it
+  runs `tsc-js`, which already checks `tsconfig.lib.json` (transform plugins included) and fails on type errors, so
+  library sources are type-checked once. A `tsc-js` declaration in `package.json#nx.targets` that only adds `dependsOn`
+  or `inputs` keeps the inferred emit, as Nx merges the two. Where a declaration replaces it (another executor, a
+  top-level `command`, `options.command`/`options.commands`, or `options.tsConfig` naming another tsconfig), `typecheck`
+  runs `SMOO_TYPECHECK_TSC` as `-p tsconfig.lib.json --noEmit`, directly rather than through `ttsc`. Every TypeScript
+  source file of a project belongs to at most one inferred checking target: `smoo monorepo check` resolves
+  `tsconfig.lib.json` and `tsconfig.test.json` through TypeScript's config loader and fails on any project whose two
+  configs include the same file, naming the project, each shared file, both configs, and the fix. It is the check's
+  finding rather than a graph-time refusal so that a consuming workspace whose configs still overlap keeps a project
+  graph to fix them in; inference infers both checking targets there, and the shared file is checked twice.
+  `src/test-suite-tracer.ts` is test-only and excluded from `tsconfig.lib.json`. Transform plugins' diagnostics are
+  enforced by `tsc-js`, which runs them. A project whose direct dependency (`dependencies` or `devDependencies`, the
+  ones ttsc discovers plugins on) declares a dialect runs `ttsc` instead of `SMOO_TYPECHECK_TSC` on `typecheck-tests`,
+  `typecheck-tests:watch`, and (where `tsc-js` is declared) `typecheck`. A dialect is a construct the stock checker
+  refuses and the package's ttsc plugin lowers before emit; its refusal is withdrawn through the driver's
+  `DiagnosticPlugin` seam (the managed ttsc patch: `LoweredDiagnostics` names the checker diagnostics whose cause the
+  plugin's `ProgramPlugin` removes, and every lane that gates on the program's diagnostics drops exactly those). When a
+  transform host fails, stock ttsc checks the project again with the stock compiler, which loads no plugin and reads
+  each referenced project's declaration outputs where the host read its sources, and appends whatever the host had not
+  printed. The managed patch limits that pass in two ways. A host that printed an error diagnostic of its own has
+  reported its program, so ttsc skips the pass (`PluginFailureDiagnostics.transformHostReported`; ttsc 0.38's own
+  acknowledgement of a complete report comes from its utility host only, not from typia's): no withdrawn refusal and no
+  error of a reference that is not built yet comes back after the real error. A host that printed none (a panic, or a
+  hook or write error after a program that came out clean once its refusals were withdrawn) still gets the pass, and
+  there the host's record of what it withdrew, in the file `TTSC_WITHDRAWN_DIAGNOSTICS_PATH` names, keeps the refusal
+  out of it. The standalone compiler cannot judge such a project without the plugin. The declaring package says so in
+  its manifest, `"smoo": { "typecheck": { "compiler": "ttsc", "dependsOn": ["<project>:<target>"] } }`, where
+  `dependsOn` names the targets that prepare the plugin binaries ttsc loads. The routed typecheck depends on them, so it
+  loads built plugins and never compiles one, and the inference guesses no workspace target. A declaration of another
+  shape refuses the inference by its manifest path. The routed `ttsc` runs the same pinned native compiler and builds
+  its plugin hosts against the same compiler source (`TTSC_TSGO_BINARY` and `TTSC_TSGO_SOURCE`), alongside `ttsc` in
+  `bun.lock` and the managed patch. A project that depends only on typia stays on the direct `SMOO_TYPECHECK_TSC`
+  invocation.
+- Every target that runs the pinned native compiler or a `ttsc` plugin host built from it is keyed on
+  `{ "env": "SMOO_TYPECHECK_TSC" }`: inferred `tsc-js`, every `scriptc-<arch>-<family>` target, `typecheck-tests`
+  (direct or ttsc-routed), a `typecheck` that runs a command (direct or ttsc-routed; the noop that delegates to `tsc-js`
+  has no inputs of its own), and explicit host-build and host-consuming targets declared in package manifests (such as
+  `nx-plugin:ttsc-plugin-hosts` and the `nx-plugin` test shards that read its `TTSC_CACHE_DIR`). `TTSC_TSGO_SOURCE`
+  needs no second input because it comes from the same `devenv.smoo.nix` derivation as the binary, so the one store path
+  moves with both.
+- Inferred targets embed `{ "env": "SMOO_TYPECHECK_TSC" }` directly so a workspace fallback or custom `typecheck`
+  declaration can never silently resolve the key to empty. A project whose inferred `typecheck` runs the inferred
+  command (direct or ttsc-routed) also defines the named input `typecheckCompiler` as
+  `[{ "env": "SMOO_TYPECHECK_TSC" }]`; a noop `typecheck` delegating to `tsc-js`, a project with no inferred
+  `typecheck`, and one whose declared `typecheck` replaces the command (another executor, a top-level `command`, or
+  `options.command`/`options.commands`) define none. A workspace whose `targetDefaults.typecheck` replaces the inferred
+  inputs names `typecheckCompiler` to key the compiler that command runs, and defines the fallback in `nx.json` empty
+  for the projects that define none: `{ "namedInputs": { "typecheckCompiler": [] } }`.
 - A direct dependency whose ttsc plugin lowers by environment variables declares them in its manifest,
   `"smoo": { "compileEnv": ["NODE_ENV"] }` (`@smoothbricks/lmao-ttsc` does: it compiles trace statements away unless
   `NODE_ENV` is `test`). The transformed JavaScript is then a function of those variables, so `tsc-js` and every scriptc
   target hash each as an `{ "env": … }` input; `typecheck` does not, as no check reads them. A declaration of another
   shape refuses the inference by its manifest path. Targets a project declares itself, and test targets, list the input
   in their own `inputs`.
-- `typecheck-tests` is inferred from `tsconfig.test.json` and runs the same compiler on
-  `-p tsconfig.test.json --noEmit`. It first rebuilds the current package's `tsc-js` output (or its non-TypeScript
-  `build`) so self-imports resolve from its own outputs. Transform calls in test files are checked when the test runner
-  transforms them.
+- `typecheck-tests` is inferred from `tsconfig.test.json` and runs the native compiler `SMOO_TYPECHECK_TSC` names (or
+  `ttsc` for a dialect project) on `-p tsconfig.test.json --noEmit`. It checks only the test config's files (disjoint
+  from `tsconfig.lib.json`, reaching library types through project references) and first rebuilds the current package's
+  `tsc-js` output (or its non-TypeScript `build`) so self-imports resolve from its own outputs. Transform calls in test
+  files are checked when the test runner transforms them.
 - `typecheck-tests:watch` is inferred from `tsconfig.test.json` and runs the same typecheck in watch mode.
 - `test-watch` is inferred when the package already defines an explicit Bun or Vitest `test` command. The plugin derives
   the corresponding watch command and makes it depend on `typecheck-tests`.
 - A workspace-root `Cargo.toml` provides `cargo-test`, `test`, `cargo-lint`, `mutation`, and `bench`. Build targets
-  compile build outputs only: compiling every test binary makes every build a test build. Test runners depend on their
-  workspace's `cargo-test-build` themselves, and a test that executes a CLI or loads an addon names its producer.
-  `cargo-test-build` runs one `cargo --frozen nextest list --workspace --list-type binaries-only --message-format json`
-  into `.cache/nextest/binaries-metadata.json` and `cargo --frozen metadata --format-version 1 --all-features` into
-  `.cache/nextest/cargo-metadata.json`, and is the only cached Cargo compilation of test binaries: mbx caches the build,
-  and its Nx outputs are nextest's reuse-build metadata and the build's key (`.cache/nextest/build.key`, the task's
-  hash), files outside the build-volume links, never the mutable build tree the binaries stay in. Its last step records
-  that key in the target directory it built. Nx cache restoration must never replace Cargo's `target` link. Its inputs,
-  like every cargo-derived fileset, are anchored at `{workspaceRoot}`: Nx resolves a `{projectRoot}` glob against only
-  the files its project owns, and a nested package owns the crates under it, so a root workspace's test build spelled
-  that way hashes none of its members and replays stale binaries against edited crates. The test build, `cargo-lint`,
-  the cross check and archives, mutation and bench also hash the outputs of the producers a repository adds to their
-  `dependsOn` that a compile can read: one `{dependentTasksOutputFiles: "<fileset>", transitive: false}` per positive
-  file set of that union, its `{workspaceRoot}/` anchor dropped because Nx matches the glob against each output's
-  workspace-relative path. A generated crate source, a compiled-in file or a manifest a producer writes keys them; a
-  producer's output anywhere else, such as a TypeScript package's `dist`, keys none of them. The test build (`record`)
-  and every runner, each crate's pieces and the serial groups (`target-dir` in the command, `ensure` in the fixture),
-  key the local nextest helper they run (`**/dist/bin/<platform>/smoo-nx-nextest-binaries`) where the workspace builds
-  it. Each member crate gets a cached `cargo-test-<package>` run (30s slow-test warning, no per-test kill) whose inputs
-  include the crates Cargo builds for that crate's tests (from Cargo's locked resolve: its dependencies and its own
-  dev-dependencies, never the dev-dependencies of the crates below it), and whose command runs
-  `cargo --frozen nextest run --binaries-metadata … --cargo-metadata … --target-dir-remap … --workspace-remap . -E 'package(<crate>)'`
-  in place, against the binaries the build left in Cargo's target directory. Runners therefore execute rather than
-  build: they compile nothing in cargo's build tree, copy nothing, and fan out instead of chaining. A test archive
-  exists only for a cross build, whose binaries are built on one platform and run on another (`cross-targets`, below); a
-  same-platform run reuses the build in place, where an archive made every run pay for a copy of the workspace's
-  binaries before its first test (measured: 290 binaries, 678 MB, 4.6s on a quiet host and 21s in a gate, per archive).
-  `--target-dir-remap` names this checkout's target directory, which the host's native `smoo-nx-nextest-binaries`
-  (`@smoothbricks/nextest-extract`) reads from `cargo metadata`, so a `build.target-dir` setting is honoured. The
-  binaries are not Nx outputs, and a binary's path is cargo's `-C metadata` hash, which ignores source content: a
-  checkout whose build was a cache hit holds the metadata without the binaries, or with an older tree's at the very
-  paths it names. Each runner's `bounded-exec` fixture (`smoo-nx-nextest-binaries ensure`) therefore compares the key
-  the target directory records with the build's and stats every binary the metadata names; on any difference it rebuilds
-  with the build's own command through mbx, once for the checkout's runners under a lock of its own, and records the
-  key, inside the fixture's build interval and never the progress-bounded test window. The key output is also what lets
-  a dependent that hashes the build's outputs see a source change the metadata alone would hide. The fixture reports its
-  own duration and mbx's hits and misses apart from the run's, and says `CACHE MISS` naming the crates when mbx
-  compiled. A repository's own target that runs the workspace's test binaries itself ensures them the same way
-  (`ensureInPlace`) and passes the same reuse flags. A cross lane's runner, `nextest run --archive-file`, unpacks the
-  whole archive into a fresh directory under its `TMPDIR`, which for a `bounded-exec` task on macOS is a lease on the
-  shared RAM volume (measured: a 548 MB archive unpacks to 1.97 GiB, and four such tasks filled the 8 GiB volume).
-  `--workspace-remap` is required — the metadata records the producing tree's absolute paths, and without it metadata
-  restored from another checkout hands tests that checkout's `CARGO_MANIFEST_DIR`. With it the metadata is relocatable,
-  so one cache entry serves every checkout of the same commit; nextest re-points
-  `CARGO_BIN_EXE_<name>`/`NEXTEST_BIN_EXE_<name>` at the remapped binaries at runtime, but a test that reads them
-  through the compile-time `env!` macro keeps the producing tree's path. Per-crate runners accept an empty nextest
-  selection because a valid workspace member may have no tests and a hash partition may legitimately be empty. No Rust
+  compile build outputs only. Each crate's inferred `cargo-test-<package>` caches its verdict and any declared report
+  outputs. A hit does not start Cargo's test build or nextest's run, even when the checkout has no test binaries. On a
+  miss, bounded-exec first uses the Cargo shim to build the crate's test binaries with
+  `nextest list -p <package> --list-type binaries-only`. The fixture has its own ceiling, before the reservation and
+  180-second test idle bound. The fixture reads the workspace's Cargo metadata from a content-keyed store in Nx's
+  workspace data (`BOUNDED_EXEC_FIXTURE_STORE_DIR`, never an Nx output), keyed by the Cargo identity, environment,
+  manifests, lockfile, configuration and target-discovery inputs Cargo reads. An unchanged repeat starts no
+  `cargo metadata` process and concurrent cold fixtures share one flight under a kernel file lock, while each invocation
+  still writes its private `cargo-metadata.json` to `BOUNDED_EXEC_FIXTURE_DIR`. Cargo and mbx reuse unchanged units
+  among shards and crates in the workspace's target directory; nothing copies it or scans it for binaries. An invocation
+  that needs Cargo's final artifacts gives Cargo a private final target in its existing fixture scratch: another build
+  can replace the shared executable alias without unlinking this invocation's selected file. Only final artifacts are
+  exported, not compiled units; Cargo can copy these bytes when the filesystem cannot share them. The ordinary nextest
+  version check lets mbx place this invocation's build view before selecting a private export, even when a warm target
+  link belongs to a different store. The executor retires the private exports with the invocation, after its command
+  subtree. Repositories that need the same feature resolution as `--workspace` use their existing Cargo workspace
+  feature unification policy. The run feeds the invocation's Cargo and nextest metadata back to nextest without
+  relocation, under the same filter, partition and nextest configuration. Valid inferred empty suites and partitions can
+  pass. Cross archives remain separate: the archive runner receives its binaries from another platform.
+
+  An explicit `@smoothbricks/nx-plugin:bounded-exec` target supplies `options.nativeTest` with literal argv arrays:
+  `cargoArgs` selects packages, binary targets, Cargo profile, target triple and features; `selectionArgs` supplies
+  nextest profile, filter, partition or ignored-test selection to both run and count; `runArgs` supplies run-only flags.
+  By default the generated run refuses an empty selection. A target that supplies `options.command` runs that launcher
+  instead: it reads `binaries-metadata.json` and `cargo-metadata.json` from the absolute `BOUNDED_EXEC_FIXTURE_DIR` the
+  executor supplies. This directory is private even to concurrent invocations of one target, retired with the task, and
+  never an Nx output. Custom targets retain their normal `cwd`, `env`, declared producer edges, source/toolchain/config
+  inputs and any runtime reports or outputs. An explicit `inputs` array uses `"..."` to retain inference. A binary that
+  is an input to another task remains a declared artifact of its own producer. The Cargo version input runs in the same
+  directory as the fixture, after Nx resolves any `cwd` tokens.
+
+  A target with `options.templateClones` (refused without a fixture) also gets `BOUNDED_EXEC_TEMPLATE_DIR`: a directory
+  the executor makes in `/tmp` (`/private/tmp` on Darwin), where fixtures are cloned, so its test templates clone within
+  one volume. It is named `cowshed-dtest-<executor pid>-templates-…`, the form cowshed's lane sweep reads the owner's
+  pid from, and removed with the fixture scratch when the task ends, once the command subtree is retired.
+
+  Cargo sources are keyed from each selected package's locked closure, including its test dev-dependencies but not the
+  dependency crates' dev-dependencies, and the Cargo and nextest settings it uses. Cargo-derived filesets are anchored
+  at `{workspaceRoot}` because a member's source can belong to a different Nx project. Generated source prerequisites
+  must be ordered ahead of the leaf; inferred runners hash producer outputs under the closure's input globs. A workspace
+  whose native tests read generated files can name its existing aggregate as the plugin option
+  `cargoTestGeneratedBy: "<project>:<target>"`. Only the aggregate's declared artifact producers whose outputs match the
+  selected crate's Cargo closure are added. A workspace that reads no generated source needs no such option. No Rust
   test runner waits on `napi-debug`: a test binary loads no debug addon, and a test that runs the package's JavaScript
   loads the host addon `napi-native` writes, which the runner names itself; only a target that sets `NAPI_DEBUG_ADDON=1`
   reads `napi-debug`'s (below). A crate declaring `[package.metadata.smoothbricks.wasm-bindgen]` also receives the
   cacheable `cargo-wasm` output target in its owning project.
+
 - The plugin's own `nextest.toml` is passed as
   `--tool-config-file "smoo:$PWD/<to workspace root>/node_modules/@smoothbricks/nx-plugin/nextest.toml"`, so it is a
   layer BENEATH the repository's `<cargo-workspace>/.config/nextest.toml` rather than a replacement for it: a repository
@@ -1477,8 +1557,8 @@ Concrete targets come from concrete files:
   may time only a member that declares `shards`, by test paths a `test(=…)` filter matches literally; anything else
   fails graph construction.
 - A repository's serial test groups each run in one runner, `cargo-test-group-<group>`, owned by the cargo workspace
-  root beside `cargo-test-build`. A group is declared once, in `<cargo-workspace>/.config/nextest.toml`: a
-  `[test-groups.<group>]` table with `max-threads = 1`, and default-profile overrides that name it with `test-group` and
+  root. A group is declared once, in `<cargo-workspace>/.config/nextest.toml`: a `[test-groups.<group>]` table with
+  `max-threads = 1`, and default-profile overrides that name it with `test-group` and
   `platform = 'cfg(target_os="macos")'`. The runner's filter is the union of those overrides, so the runner and the
   per-crate exclusions cannot drift; every crate piece excludes it with `not (…)`, so each test is selected by exactly
   one target. The runner is not inferred off macOS, where nextest applies the group nowhere and no piece excludes its
@@ -1550,30 +1630,38 @@ A wildcard without a caret selects the current project instead. For example, a w
 this local relationship explicit for inferred `tsc-js` targets that also have inferred `cargo-wasm`. Package-managed
 JavaScript targets with another platform prerequisite must likewise declare that local edge themselves.
 
-A self-hosted workspace that owns the plugin's cowshed dependency builds its declared `napi-native` and independent
-`lineage-js` producers before **every bounded-exec task that runs as an mbx Cargo leaf**: a command whose runner Cargo
-builds (`cargo test`, `cargo nextest run` without `--binaries-metadata` or `--archive-file`, `cargo mutants`), as the
-executor classifies it (`runsAsCargoLeaf`, from the command line `boundedCommand` composes, in the declaration's or the
-inference's options or any configuration's). Only such a leaf's admission wait is read from mbx's activity report and
-its waiters' native lineage, the one load of cowshed's `process-lineage` entry and its addon (specs/cowshed/11_shell.md,
-"Cargo test-runner boundaries"); a Bun suite, a script or a nextest run of prebuilt binaries is reserved instead and
-never loads them, so it takes no edge. What the observer reads decides only whether that wait is credited against the
-idle bound (Bounded exec key, below), so no bounded target keys the addon or lineage bytes for it: a command that itself
-reads a producer's output depends on that producer and keys its output, as cowshed's Cargo runners do for the `dist/ts`
-entry and host addon their Node embedder loads (`nx.json` `targetDefaults`). Native tool discovery resolves the local
-owner from the linked package manifest, not a repository path or project-name alias; an installed consumer takes no
-local producer edge because its package ships the addon and lineage entry. The plugin's compile and typecheck targets
-require only `lineage-js`, never the addon or cowshed's full API build. Its runtime-only cowshed project dependency is
-excluded from ordinary caret build edges, avoiding the executor bootstrap cycle. Declarations that replace `dependsOn`
-keep the inferred preconditions with Nx’s `"..."` token. When a declaration changes an inferred executor to
-bounded-exec, its compatible inferred base contains only these runtime prerequisites; the incompatible executor’s
-command and inputs do not leak across the normal Nx override. The canonical dependency-free `release-check` is the
-exception: it judges already assembled shipping artifacts and verifies the addon is present, without compiling at
-runtime or disabling the observer (specs/cowshed/06_cli.md, `release-check`).
+A self-hosted workspace that owns the plugin's `@smoothbricks/procinfo` dependency builds its `napi-native` producer
+before every `bounded-exec` task with an idle bound: its pre-expiry hang snapshot reads the runner's tree through
+procinfo on both platforms, and on Darwin Node's awake clock (`awakeTimeMs`) is procinfo's too
+(specs/cowshed/08_testing.md, "Integration tests (real substrate)"). On Linux it builds it before every bounded task,
+whose leaf's peak waiter walks the tree through procinfo's `childPids`. On both Darwin and Linux it also builds it
+before a bounded task that runs as an mbx Cargo leaf: `cargo test`, `cargo nextest run` without `--binaries-metadata` or
+`--archive-file`, or `cargo mutants`, as the executor classifies the command in the declaration, inference, or any
+configuration. Only those leaves read mbx's activity report and its waiters' native lineage (`processLineages`;
+specs/cowshed/11_shell.md, "Cargo test-runner boundaries"; what it reads is in
+[specs/procinfo/01_procinfo.md](../../specs/procinfo/01_procinfo.md)). Neither reading changes a passing run, so no
+bounded target keys these bytes for those reads (Bounded exec key, below); a command that itself reads a producer's
+output depends on that producer and keys its output, as cowshed's Cargo runners do for the `dist/ts` entry and host
+addon their Node embedder loads (`nx.json` `targetDefaults`). Native tool discovery resolves the local owner from the
+linked package manifest, not a repository path or project-name alias; an installed consumer takes no local producer edge
+because its package ships the addon. The plugin compiles against procinfo's ordinary `dist/ts` through the normal
+package edge: procinfo's `build` is `["^build", "tsc-js"]`, with no native producer in its JavaScript build, so that
+edge is acyclic and nothing excludes it from caret builds. The plugin's compile and typecheck targets take no producer
+of their own and never the addon. Declarations that replace `dependsOn` keep the inferred preconditions with Nx’s
+`"..."` token. When a declaration changes an inferred executor to bounded-exec, its compatible inferred base contains
+only these runtime prerequisites; the incompatible executor’s command and inputs do not leak across the normal Nx
+override. The canonical dependency-free `release-check` is the exception: it judges already assembled shipping artifacts
+and verifies the addon is present, without compiling at runtime or disabling the observer (specs/cowshed/06_cli.md,
+`release-check`).
 
 A target of a napi package whose run sets `NAPI_DEBUG_ADDON=1`, in its declaration or inference, loads the package's
 dev-profile addon from `napi-debug`'s `.cache/native-debug`: it depends on `napi-debug` and keys
 `{dependentTasksOutputFiles: "**/*.node", transitive: false}`.
+
+<a id="smoo/nx-plugin!n/debug-addon-staging"></a>When the package declares this host's platform addon, `napi-debug`
+copies that producer's development `.node` to `.cache/native-debug` as a separate file. It keys only on the selected
+producer's addon bytes, never on its receipt, declarations or Cargo sources, and never depends on a release build.
+Without a declared host platform addon, `napi-debug` builds its own addon as before.
 
 <a id="smoo/nx-plugin!n/executor-build-edge"></a>A self-hosted workspace that owns this plugin's package also orders
 **every target that runs one of the plugin's executors**, in every project but the plugin, after the plugin's own
@@ -1597,7 +1685,9 @@ target such as `nx run pkg:cargo-wasm`.
 There is no Nx `lint:fix` target; repository formatting is handled by the root `lint:fix` script.
 
 `typecheck-tests` and `typecheck-tests:watch` are inferred only when `tsconfig.test.json` exists. Test typechecking must
-not emit `dist-test`. `test-watch` is continuous and depends on `typecheck-tests` before entering Bun or Vitest watch
+not emit `dist-test`. `tsconfig.lib.json` and `tsconfig.test.json` must resolve disjoint file sets; graph inference
+refuses any file included by both configs (`src/test-suite-tracer.ts` is test-only and excluded from
+`tsconfig.lib.json`). `test-watch` is continuous and depends on `typecheck-tests` before entering Bun or Vitest watch
 mode. Smoo validation creates/requires this config for test runners that do not typecheck test files by default.
 
 `tsconfig.test.json` is not a TypeScript build-mode project. It should reference library tsconfigs it needs to typecheck
@@ -1637,6 +1727,14 @@ nx.json, project/package manifests and lockfiles have no output exclusions; outp
 conservative graph witness too. Only Nx's current task hashes and matching artifacts decide whether anything runs: an
 unrelated edit does not force cached-log replay, and an actual input edit cannot hit an old source snapshot. Argument
 normalization, per-task environments and plugin pre/post hooks still run.
+
+`ensureBuiltWithInputs` is the entry point for a caller that has already armed its Nx subscription. It passes the
+validated file table and Nx's structured declared task plans to the observer before the normal cache probe or runner.
+The build's prepared graph and native workspace context produce this view; the observer need not walk or hash the
+workspace again. An additional target contributes to the observed plans only; the caller may defer execution when an
+input set cannot be observed. Its stamp check reuses the workspace snapshot's read-time node identities to reject a
+same-content move before composition. Accepting the observation does not bypass normal task hashing, cache or output
+checks.
 
 A local graph plugin can declare `options.graphInputContract` with `version: 1`, one explicit `kind` (`native-only`,
 `tsconfig-extends` or `reference-scan`), `modules: [{ path, sha256 }]` and `packages: [name]`. Module paths are
@@ -1781,14 +1879,16 @@ tree invalidates the receipt. Multi-target consumers require one tree and retain
 The consumer validates this stored receipt against its declared target, committed-tree/configuration identity, declared
 environment/tool inputs and actual output census. It never re-hashes the provider's task graph in its own environment.
 Its read of the recorded tools must stay stable through that census on the same terms as the producer's: a tool node
-whose ctime alone moved is re-read and compared with the receipt, and a refusal names the nodes that moved. A valid
-receipt is the hit. A missing, mismatched, stale or unbound receipt requires the authoritative graph RPC, then a loud
-miss/refusal without running a target or writing provider outputs. That RPC goes only to a daemon already serving the
-provider: the probe never starts one, since a start writes the provider's workspace data and a sandboxed consumer may
-only read its provider, so with none serving the refusal names `no-daemon`. A managed consumer requires the installed
-`probeBuilt` operation and the complete producer-receipt contract; an old receipt lacking it refuses, never falls back
-to `ensureBuilt` or a producer writer. `ensureBuilt` remains the normal build/stream operation with its existing
-hit/built/failed results and Nx's current source/cache/artifact verdict.
+whose ctime alone moved is re-read and compared with the receipt, and a refusal names the nodes that moved. During that
+validation, a tool file whose current stamp equals the proven stamp recorded in the receipt takes its SHA-256 from the
+receipt by the producer's rule, while any moved or unproven node is re-read. A valid receipt is the hit. A missing,
+mismatched, stale or unbound receipt requires the authoritative graph RPC, then a loud miss/refusal without running a
+target or writing provider outputs. That RPC goes only to a daemon already serving the provider: the probe never starts
+one, since a start writes the provider's workspace data and a sandboxed consumer may only read its provider, so with
+none serving the refusal names `no-daemon`. A managed consumer requires the installed `probeBuilt` operation and the
+complete producer-receipt contract; an old receipt lacking it refuses, never falls back to `ensureBuilt` or a producer
+writer. `ensureBuilt` remains the normal build/stream operation with its existing hit/built/failed results and Nx's
+current source/cache/artifact verdict.
 
 **A refusal never replaces a receipt.** A run whose products the hooks cannot prove publishes a refusal instead: its
 detail, in its own `producer-refusal-<sha>.json` beside `producer-receipt-<sha>.json`. A refusal says only that this run
@@ -1812,8 +1912,8 @@ an unbounded runtime source closure. `ensure-built-receipt.test.ts` judges this 
 graph.
 
 A tracked public output stays in the source basis while it holds HEAD's bytes, so a later task can read it as a FILE
-input: the root `cargo-test-build` reads the corpus `cowshed:wire-fixtures` regenerates, a tracked file that is both.
-Only its stamp is the run's to move (a cache restore or a regeneration moves it). A run that leaves it other bytes
+input: the `cowshed-napi` test fixture reads the corpus `cowshed:wire-fixtures` regenerates, a tracked file that is
+both. Only its stamp is the run's to move (a cache restore or a regeneration moves it). A run that leaves it other bytes
 refuses the receipt, and one that differs from HEAD when the run starts binds no input, so a task that reads it is
 unbound.
 
@@ -1881,15 +1981,15 @@ smoo-nx-exec my-cli:build --workspace-root "$root"
 A hit prints nothing, where `nx run` would replay every task's cached log. A miss prints Nx's run of the target on
 stderr.
 
-## Nx 24.0.3 Runtime Patch
+## Nx 24.0.6 Runtime Patch
 
-The repository installs Nx 24.0.3 as an ordinary Bun `patchedDependencies` entry: the root `package.json` lists
-`nx@24.0.3` and `@nx/js@24.0.3`, and applies [`patches/nx@24.0.3.patch`](../../patches/nx@24.0.3.patch) to the registry
+The repository installs Nx 24.0.6 as an ordinary Bun `patchedDependencies` entry: the root `package.json` lists
+`nx@24.0.6` and `@nx/js@24.0.6`, and applies [`patches/nx@24.0.6.patch`](../../patches/nx@24.0.6.patch) to the registry
 `nx` package. Bun installs a patched package project-local under `node_modules/.bun/`, so the `nx` the repository runs
 is the patched one.
 
-`@nx/js` 24.0.3 still imports `nx` (`nx/release`, `nx/src/…`) without declaring it
-([nrwl/nx#34087](https://github.com/nrwl/nx/issues/34087)). `patches/@nx%2Fjs@24.0.3.patch` declares the peer, so Bun
+`@nx/js` 24.0.6 still imports `nx` (`nx/release`, `nx/src/…`) without declaring it
+([nrwl/nx#34087](https://github.com/nrwl/nx/issues/34087)). `patches/@nx%2Fjs@24.0.6.patch` declares the peer, so Bun
 binds the same pinned Nx through the package's normal dependency namespace.
 
 Native APFS fixtures install this same pinned package and patch offline into their own checkout, using Bun's local
@@ -2076,19 +2176,19 @@ build-volume capacity divided by ten for host shells and jobs; the hosted setup 
 `20GB` ceiling.
 
 Publishing or installing `@smoothbricks/nx-plugin` alone does **not** change a consumer's Nx. `smoo monorepo update`
-distributes the managed `patches/nx@24.0.3.patch` and maintains the root registry override `nx = "24.0.3"` plus its
+distributes the managed `patches/nx@24.0.6.patch` and maintains the root registry override `nx = "24.0.6"` plus its
 matching `patchedDependencies` entry. Run ordinary `bun install`, commit its lock changes, then prove a frozen install
 and the affected normal Nx gates. Do not replace the registry dependency with a local link or hide a failure by
 resetting the database or disabling the daemon.
 
-The patch is keyed to `nx@24.0.3`; a different Nx version needs its own patch file, carried as
+The patch is keyed to `nx@24.0.6`; a different Nx version needs its own patch file, carried as
 [Activating a patch change](../../patches/README.md#activating-a-patch-change) describes. On an Nx upgrade, remove each
 hunk only when the installed upstream release contains that repair and the task-history namespace, cache-bound,
 resident-worker, store-resolution, task-graph, restore-time, racy-archive, skipped-task exit, daemon-claim,
 incomplete-run summary, foreign-environment, ignore-file and run-information regressions pass; preserve any repair not
 yet released. The restore-time regression fails without its hunk only on macOS, where the copy clones (on Linux
 `std::fs::copy` writes a fresh mtime), so run it on macOS before dropping the hunk. When every hunk is upstream, remove
-the `nx@24.0.3` and `@nx/js@24.0.3` entries from `patchedDependencies` and delete their patch files.
+the `nx@24.0.6` and `@nx/js@24.0.6` entries from `patchedDependencies` and delete their patch files.
 
 ## Bun Test Tracing Generator
 
@@ -2138,24 +2238,28 @@ line or dot, or a Vitest default-reporter file/test result. Timed Vitest `✓` a
 duration for skipped files. Reporter headers, failure stack locations and final summary counts do not count. Output that
 finishes no test is not progress: the nextest `SLOW` warning, repeated every slow-timeout period for a test still
 running, and a hung test heartbeat both keep printing. A suite that keeps finishing tests therefore runs as long as it
-needs, however slow the host, and a test that never returns ends the run 180 s after the last test that finished.
+needs, however slow the host, and a test that never returns ends the run after 180 s of awake idle time following the
+last test that finished.
 
-A running test may also report its own progress. Each run with an idle bound is served a progress channel, a Unix socket
-in a fresh 0700 directory named in the command's environment as `BOUNDED_EXEC_PROGRESS_SOCKET` (`progress-channel.ts`).
-Each line a client writes there is one record and must be `moved`; the record restarts the bound exactly as a finished
-test does, and anything else fails the run as a broken reporter. The executor ends its side of a connection when the
-client ends its own, after reading every record on it, so a client that waits for that end knows its records counted. An
-agent harness that enforces its own no-progress bound over what its run does reports each movement that check sees, so a
-long test that keeps moving is not ended for being the last one running. The run's CPU is never a record: a compile
-inside a test reports nothing and still ends at the bound, where the snapshot names it. bun prints nothing per passing
-test when it believes an agent runs it, so the executor asks a lone `bun test` for `--dots`, one dot per finished test.
-Without a recognised execution lifecycle, the clock starts at command spawn; a command that reports no tests makes
-progress only by exiting. nextest's slow-timeout and the serial groups' code-time classes only warn; no per-test bound
-kills a test or fails one that passed. Bun has a per-test deadline of its own, 5000 ms unless the command sets one, and
-it reads no bunfig for it, so every bun leg deletes it with `bun test --timeout=0` (`BUN_TEST_TIMEOUT_FLAG`; `0` means
-no deadline, measured on the pinned Bun 1.4.2). A test waits for the event it is waiting for, however long a loaded host
-makes the work take; one that never returns still ends the run through `idleTimeoutMs`. `timeoutMs`, an absolute
-ceiling, is for commands that report no tests; a target names at least one of the two.
+On macOS and Linux the idle clock excludes host suspension, including for its final ten-second diagnostic window. An
+early timer notification is not an expiry: the executor arms the remaining awake budget. Wall timestamps and the
+explicit fixture and total ceilings still use wall time. A running test may also report its own progress. Each run with
+an idle bound is served a progress channel, a Unix socket in a fresh 0700 directory named in the command's environment
+as `BOUNDED_EXEC_PROGRESS_SOCKET` (`progress-channel.ts`). Each line a client writes there is one record and must be
+`moved`; the record restarts the bound exactly as a finished test does, and anything else fails the run as a broken
+reporter. The executor ends its side of a connection when the client ends its own, after reading every record on it, so
+a client that waits for that end knows its records counted. An agent harness that enforces its own no-progress bound
+over what its run does reports each movement that check sees, so a long test that keeps moving is not ended for being
+the last one running. The run's CPU is never a record: a compile inside a test reports nothing and still ends at the
+bound, where the snapshot names it. bun prints nothing per passing test when it believes an agent runs it, so the
+executor asks a lone `bun test` for `--dots`, one dot per finished test. Without a recognised execution lifecycle, the
+clock starts at command spawn; a command that reports no tests makes progress only by exiting. nextest's slow-timeout
+and the serial groups' code-time classes only warn; no per-test bound kills a test or fails one that passed. Bun has a
+per-test deadline of its own, 5000 ms unless the command sets one, and it reads no bunfig for it, so every bun leg
+deletes it with `bun test --timeout=0` (`BUN_TEST_TIMEOUT_FLAG`; `0` means no deadline, measured on the pinned Bun
+1.4.2). A test waits for the event it is waiting for, however long a loaded host makes the work take; one that never
+returns still ends the run through `idleTimeoutMs`. `timeoutMs`, an absolute ceiling, is for commands that report no
+tests; a target names at least one of the two.
 
 With mbx admission, a supported Cargo/nextest test leaf inherits a private grant pipe: mbx writes `g` on every admission
 and `r` on permit drop (`MBX_GRANT_FD=5`). The executor counts overlapping holds: while no hold exists it pauses the
@@ -2169,43 +2273,44 @@ own (specs/cowshed/05_gateway.md, "An Nx run serves its leaves one reservation e
 `MBX_RESERVATIONS_SOCKET`; its `postTasksExecution` ends it. The leaf's shell writes the count it asks for on descriptor
 5 and reads back the cores granted. The executor asks the endpoint over its process's one connection, says
 `cowshed: mbx reserve wait start cpus=<asked> priority=<p>` (with ` min=<m>` after the count when the leaf names a
-minimum: the fewest threads at which the walls its last run recorded keep a test finishing within its `idleTimeoutMs`)
-and then `cowshed: mbx reserve granted elapsed=<ms> priority=<p>`, and gives the grant back once the leaf's subtree is
-retired; the grant starts the leaf's total and fixture ceilings as a first `g` does. The shell runs the command with
+minimum: the larger of the fewest threads at which its last recorded test walls keep a test finishing within its
+`idleTimeoutMs`, and, when the run's endpoint states the pool's aging bound `aging_ms`, the fewest threads whose LPT
+wall stays within one aging bound of its LPT wall on the full ask) and then
+`cowshed: mbx reserve granted elapsed=<ms> priority=<p>`, and gives the grant back once the leaf's subtree is retired;
+the grant starts the leaf's total and fixture ceilings as a first `g` does. The shell runs the command with
 `MBX_RESERVE_CPUS`, `MBX_SCHED_DISABLE=1` and an empty `MBX_SCHED_DIR`. A refusal fails the leaf, naming mbx's error,
 and a run with no endpoint refuses its reserved leaves.
 
 Independently of that spawn-time zero-hold rule, **any live process of a Cargo leaf explicitly queued for mbx admission
 pauses idle**, even while another of its processes holds capacity or the runner is otherwise unsupported. The executor
 polls public `mbx stats --scheduler --json --activity` activity, accepting only `kind: "waiter"`, `live: true` rows
-whose PID is corroborated by bounded, scoped per-PID lineage reads through cowshed's native `processLineages` owner
-(libproc on macOS, procfs on Linux), never a spawned ps or a process-table census. Names, private waiter files and
-decision logs prove nothing. Public `queue_position` is preserved, never recomputed by the consumer. A successful
-snapshot with no task waiters resumes the remaining budget when the lifecycle and hold count permit it; a finished test
-resets the paused budget. An idle callback drains any in-flight poll and takes a fresh bounded snapshot before expiring.
-The stats read and every native lineage batch share one five-second monotonic control-plane budget, independent of the
-idle clock; late or cancelled snapshots never become queue or empty-membership evidence. Snapshot failures are reported
-operational failures, never manufactured queue/admission evidence or an idle wedge; an unidentifiable foreign legacy row
-is diagnosed without claiming task membership. Live diagnostics say `queued for admission N s` with the mbx queue
-position. A command that fails or is cancelled before its first admission records a distinct `queued` verdict with
-observed wait duration and its last public PID/ticket/position rows, or, for a reserved leaf, its wait on its run's
-endpoint and no rows. Queue observation adds no deadline and changes neither total nor fixture ceilings. Queue
-observations take effect at snapshot completion, never backdated across a finished test's budget reset. Observed wait
-duration freezes when the command settles or cancellation stops observation, before teardown or report reading. The
-observer requires the version-2 activity-only report; the full statistics document's cache, savings and memory histories
-are not polling input. The activity projection omits those walks and encodings instead of raising the observer's output
-or control-plane limits.
+whose PID is corroborated by bounded, scoped per-PID lineage reads through procinfo's native `processLineages` owner
+(libproc on macOS, procfs on Linux; [specs/procinfo/01_procinfo.md](../../specs/procinfo/01_procinfo.md)), never a
+spawned ps or a process-table census. Names, private waiter files and decision logs prove nothing. Public
+`queue_position` is preserved, never recomputed by the consumer. A successful snapshot with no task waiters resumes the
+remaining budget when the lifecycle and hold count permit it; a finished test resets the paused budget. An idle callback
+drains any in-flight poll and takes a fresh bounded snapshot before expiring. The stats read and every native lineage
+batch share one five-second monotonic control-plane budget, independent of the idle clock; late or cancelled snapshots
+never become queue or empty-membership evidence. Snapshot failures are reported operational failures, never manufactured
+queue/admission evidence or an idle wedge; an unidentifiable foreign legacy row is diagnosed without claiming task
+membership. Live diagnostics say `queued for admission N s` with the mbx queue position. A command that fails or is
+cancelled before its first admission records a distinct `queued` verdict with observed wait duration and its last public
+PID/ticket/position rows, or, for a reserved leaf, its wait on its run's endpoint and no rows. Queue observation adds no
+deadline and changes neither total nor fixture ceilings. Queue observations take effect at snapshot completion, never
+backdated across a finished test's budget reset. Observed wait duration freezes when the command settles or cancellation
+stops observation, before teardown or report reading. The observer requires the version-2 activity-only report; the full
+statistics document's cache, savings and memory histories are not polling input. The activity projection omits those
+walks and encodings instead of raising the observer's output or control-plane limits.
 
 The decision to use zero-hold pausing is made before spawn, from the canonical scheduling switch and the supported
-command, never from silence on the pipe. The inferred in-place
-`cargo --frozen nextest run --binaries-metadata … --target-dir-remap "$(…/smoo-nx-nextest-binaries target-dir)" …`,
-whose one substitution prints this checkout's target directory, is hold-gated, including chains joined by `&&`, `||`, or
-`;` when every leg is a supported scheduled Cargo test execution. Each leg is checked separately; a later unscheduled
-command, pipeline or background command retains conservative idle protection. Plain `cargo test` can also run
-unscheduled doctests, so it retains its lifecycle idle clock, as do unknown runners, direct binaries, test listings,
-configuration/toolchain/directory overrides, and `--archive-file` whose target is not known at spawn. Explicit non-doc
-Cargo target selections can be hold-gated. These conservative cases remain bounded even when they never hold an mbx
-permit (specs/cowshed/11_shell.md, "Cargo test-runner boundaries").
+command, never from silence on the pipe. Native nextest uses the invocation's binaries metadata and reserves cores only
+after the fixture succeeds. For a chain of Cargo test invocations joined by `&&`, `||`, or `;`, each leg must be a
+supported scheduled Cargo test execution. A later unscheduled command, pipeline or background command retains
+conservative idle protection. Plain `cargo test` can also run unscheduled doctests, so it retains its lifecycle idle
+clock, as do unknown runners, direct binaries, test listings, configuration/toolchain/directory overrides, and
+`--archive-file` whose target is not known at spawn. Explicit non-doc Cargo target selections can be hold-gated. These
+conservative cases remain bounded even when they never hold an mbx permit (specs/cowshed/11_shell.md, "Cargo test-runner
+boundaries").
 
 On POSIX hosts, direct Go and Cargo test commands (including chains joined by `&&`, `||`, or `;`) share one private
 runner lifecycle: `build`, `active`, and `terminal`. A per-command Node supervisor reports phases over an acknowledged
@@ -2314,8 +2419,35 @@ other job's lease, whose open files then read EIO. The helper belongs to the gat
 The gateway holds the disk until the creating task keeps it, once the volume is mounted and marked at its mountpoint, or
 releases it, which detaches it. A task that dies, fails or misses its deadline first leaves the detach to the gateway,
 and a gateway restart leaves it to the next gateway's startup scan. A target's own `env.TMPDIR` wins over the lease.
-Inside a cowshed sandbox, which refuses the volume's own paths (its mountpoint and marker, and the lock in
-`/private/tmp`), the task keeps its inherited `TMPDIR` and says so once, whichever refusal it meets first.
+Inside a cowshed sandbox, which refuses the volume's own paths (its mountpoint listing, its marker, and the lock in
+`/private/tmp`), sandboxed scratch used to fall back to the store directory and accounted for the bulk of the host's SSD
+write traffic. Instead, cowshed's host-side `[scratch]` provider
+(`provider = ["bun", "packages/nx-plugin/dist/executors/bounded-exec/scratch-provider.js"]` in main's `.cowshed.toml`,
+running main's built copy produced by `[land] after` under the declared host bootstrap PATH
+`declared_land::bootstrap_path`, implemented by `scratch-provider.ts` driving `RamTempVolume`) takes one host lease per
+exec host (`<mount>/h<5>`, mode 0700) on the same RAM volume with a sibling `<mount>/h<5>.holder` sidecar (version-1
+JSON naming the provider pid, outside the sandbox's grant), and cowshed gives the exec host read/write access to
+`<mount>/h<5>` plus metadata-only access to `<mount>`. A sandboxed `bounded-exec` task recognizes its inherited `TMPDIR`
+as a host lease by its mountpoint parent, `h<5>` name and matching `st_dev` — touching neither `.smoo-ram` nor the lock
+— sweeps dead-owner `<lease>/<5>` orphans and excess retired failures in that host lease, and makes an exclusive
+`<lease>/<5>` directory with a sibling `<lease>/<5>.owner` (`{"version":1,"pid":…}`) sidecar as the command's temp
+directory (`TMPDIR`, `GOTMPDIR`, `TEMP`, `TMP`, leaving `GOCACHE` untouched; unless the target declared its own
+`env.TMPDIR`, which still wins as target-provided). On supervisor admission it records `<lease>/<5>.subtree` beside it
+so a killed task's orphaned subtree is retired before its directory is swept. On pass, refusal, pre-spawn signal, or
+exception the task deletes `<lease>/<5>` and its sidecars; on failure, timeout, or signal (with a retired subtree) it
+deletes `<lease>/<5>` immediately when the volume has less than half free or the scratch exceeds
+`HOST_TASK_RETAIN_MAX_BYTES` (32 MiB, preventing large compiler `$WORK` trees such as `go-build*` from accumulating
+across live exec hosts), and otherwise writes `<lease>/<5>.failed` (`{"version":1,"verdict":…,"at":…}`), prunes older
+retired failures in the host lease past `ARCHIVES_KEPT`, and reports the path. An unretired subtree always keeps
+`<lease>/<5>` with `verdict: "unretired"`. While the exec host runs, the host-side provider watches `<mount>/h<5>` and
+harvests retired `<5>.failed` directories into `.archive` under the volume's global retention (`ARCHIVES_KEPT`, zero
+below half free); when the exec host retires and cowshed closes the provider's stdin, the provider settles the host
+lease through `RamTempVolume`: any remaining `<5>` directory with a `<5>.failed` marker is renamed whole into `.archive`
+through the existing retention rules (logging its verdict), the rest of `<mount>/h<5>` and `<mount>/h<5>.holder` are
+deleted, and the volume detaches if that was the last live lease. Reclaim reads a host lease's holder pid from
+`.holder`: a live holder's lease is never claimed (nor does a host task's release detach the volume under it), and a
+dead holder's host lease is archived whole with its sidecar removed. When no host lease is present inside a sandbox, the
+task keeps its inherited `TMPDIR` and says so once, whichever refusal it meets first.
 
 Every owned `bounded-exec` target attempts the lease, test targets included. Explicit RAM unavailability uses a unique
 owned ordinary directory beside the RAM lock that answer was taken under, in the system temp directory `/private/tmp`.
@@ -2702,15 +2834,16 @@ task id and the hash it ran at:
   time. This proves the completion interval was exceeded, not that every process stopped: an oversized fixture can
   exceed it too. Its `tests` name those the runner reported running (nextest's `SLOW`, libtest's
   `has been running for over`) and never finished, and those the JUnit report says it aborted when the bound stopped it.
-  Its `lockWaits` lists only regular files the run holds on numbered descriptors that processes outside the run also
-  hold open, naming those holders' pids and commands. This is open-handle evidence, not kernel lock-owner proof; the
-  snapshot also stack-samples each named waiter its leaf samples left out, so its text shows the call that waiter blocks
-  in. The open-file census runs only on macOS, so on every other platform `lockWaits` is always empty. An incomplete or
-  raced capture records none. Its `cpuRising` lists each process of the run's tree whose CPU time rose between the
-  snapshot's two process censuses by at least the larger of 0.5 s and twice the coarser resolution of its two readings
-  (2 s at whole seconds, 0.5 s at centiseconds), with its pid, command and gain: a build inside the test, which is a
-  defect and not a hang. It is empty when no process rose or the closing census did not complete, and a record written
-  before it carries none.
+  Its `lockWaits` lists each regular file the run holds on numbered descriptors whose lock the kernel's own lock record
+  (procinfo's `lockHolders`) shows a process of the run waiting for (Linux), or held by a holder outside the run, or by
+  one the record does not name (Darwin, whose record names a flock(2) holder by no pid and no waiter), naming the run's
+  processes holding and waiting and the holder. The record is asked once per file, never a census of every process's
+  open files; the snapshot also stack-samples each named waiter its leaf samples left out, so its text shows the call
+  that waiter blocks in. The open-file census runs only on macOS, so on every other platform `lockWaits` is always
+  empty. An incomplete or raced capture records none. Its `cpuRising` lists each process of the run's tree whose CPU
+  time, as procinfo reads it, rose by at least 0.5 s between the snapshot's two readings of the tree, with its pid,
+  command and gain: a build inside the test, which is a defect and not a hang. It is empty when no process rose or the
+  closing reading did not complete, and a record written before it carries none.
 - `no-space`: the command failed after its output said a write found no space (`ENOSPC` or `No space left on device`).
   Its tests failed on the disk, not on their own, whatever bound or hang followed: it records that line and, when the
   task held a RAM lease, the lease, the volume and its free bytes when the line arrived, or why none were read: the
@@ -2940,8 +3073,9 @@ decides what a token count does to the command's parallelism flags and test-thre
 writes the pool endpoint, its count and the jobserver flags into `MAKEFLAGS` and `CARGO_MAKEFLAGS` (`cpu-pool.js` serves
 the pool and writes none of them), and `withProgressReport` adds `--dots` to `bun test` and `-json` to `go test`. They
 stay keyed until those functions move into modules of their own. A module that comes to decide what a value does to the
-command, its environment or a passing verdict leaves `outputNeutral` in the same commit; `executor-key.test.ts` names
-the keyed modules and refuses a neutral one that writes those variables.
+command, its environment or a passing verdict leaves `outputNeutral` in the same commit. The
+[executor-key law](../../specs/cowshed/laws/executor_key.bend) shows when a module is keyed: a neutral boundary stops
+its path, not a separate path that reaches the same module without crossing it.
 
 ## Test Fixtures That Run Nx
 
@@ -3008,9 +3142,10 @@ tests) owns those roots:
   `<workspace>/.nx/workspace-data/d/server-process.json`, and its descendants, has exited. A workspace with no live
   record has nothing of a daemon to stop here.
 - `processesOf(pids)` lists exactly the named processes that still exist (`ps -p`); `processTree(roots)` adds every
-  process descending from them, roots first, by walking down their children (`process-children.ts`; the walk itself is
-  `walkTree`). `descendantsDiagnostic(subject)` names the test process's own running descendants for a failure report.
-  Each listing waits at most the leg's no-progress backstop and then fails naming its command rather than answer empty.
+  process descending from them, roots first, by walking down their children (procinfo's `childPids`,
+  `process-children.ts`; the walk itself is `walkTree`). `descendantsDiagnostic(subject)` names the test process's own
+  running descendants for a failure report. Each listing waits at most the leg's no-progress backstop and then fails
+  naming its command rather than answer empty.
 
 A fixture retires on every exit path, a throwing body included: stop its daemon, unlink its socket alias, then delete
 its root. A daemon that outlives the stop keeps the alias and the root, so the next run's sweep still finds both.

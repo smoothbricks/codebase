@@ -1,5 +1,3 @@
-/* biome-ignore-all lint/complexity/noArguments: hot-path overload dispatch avoids rest-arg allocations */
-
 /**
  * SpanContext - Context provided to op functions during span execution
  *
@@ -40,8 +38,8 @@ import type { CallsitePlan, PhysicalLayoutPlan } from './physicalLayoutPlan.js';
 import { resolveMessage } from './resolveMessage.js';
 import {
   Err,
-  type ErrResult,
   errorCodeOf,
+  type ErrResult,
   Ok,
   type OkResult,
   type Result,

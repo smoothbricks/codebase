@@ -231,9 +231,12 @@ mod kernel_unmount {
             owned_id
         );
         for _ in 0..2 {
-            backend
-                .unmount_verified(&owned, DetachIntent::WhenIdle)
-                .expect("fresh kernel namespace unmount and repeated no-effect unmount");
+            assert_eq!(
+                backend
+                    .unmount_within_grace(&owned)
+                    .expect("fresh kernel namespace unmount and repeated no-effect unmount"),
+                cowshed_apfs::Unmounted::Unforced,
+            );
             assert!(kernel_mount_at(&mount).is_none());
             let retained = backend
                 .existing_attachment(&image)
@@ -299,24 +302,4 @@ mod kernel_unmount {
         assert!(!attached(&image));
         assert!(!attached(&foreign_image));
     }
-}
-
-#[cfg(not(target_os = "macos"))]
-#[tokio::test]
-async fn native_apfs_bootstrap_refuses_unsupported_platform() {
-    use cowshed_core::storage::bootstrap::native::{
-        NativeBootstrapError, NativeBootstrapMode, bootstrap_system_storage,
-    };
-    use std::path::Path;
-
-    let result = bootstrap_system_storage(
-        Path::new("/unused"),
-        Path::new("/tmp"),
-        NativeBootstrapMode::ExistingOnly,
-    )
-    .await;
-    assert!(
-        matches!(result, Err(NativeBootstrapError::UnsupportedPlatform(_))),
-        "a host without APFS must not claim a successful native bootstrap"
-    );
 }

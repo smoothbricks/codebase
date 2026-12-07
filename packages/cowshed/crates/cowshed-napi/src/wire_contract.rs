@@ -44,8 +44,8 @@ use super::canonical_json;
 
 /// `include_str!` makes the corpus a compile input of this crate, so editing the file alone
 /// cannot leave this assertion unrun behind an up-to-date build.
-const GOLDEN: &str = include_str!("../../../src/wire-fixtures.json");
-const GOLDEN_PATH: &str = "packages/cowshed/src/wire-fixtures.json";
+const GOLDEN: &str = include_str!("../../cowshed-core/wire-fixtures.json");
+const GOLDEN_PATH: &str = "packages/cowshed/crates/cowshed-core/wire-fixtures.json";
 const WRITE_ENV: &str = "COWSHED_WIRE_FIXTURES";
 
 /// One JSON document exactly as a napi export would resolve it.

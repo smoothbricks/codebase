@@ -6,7 +6,6 @@ import {
   type Tree,
   updateJson,
 } from 'nx/src/devkit-exports.js';
-
 import {
   applyBoundedTestTargetPolicy,
   type BoundedTestPolicyPackageJson,

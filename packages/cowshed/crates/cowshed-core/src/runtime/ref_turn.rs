@@ -8,7 +8,7 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::api::dto::LandTurnName;
-use crate::land_turn::{self, OutsideHolders, Turn, TurnAsk, TurnGateway, Wait};
+use crate::land_turn::{self, OutsideHolders, Turn, TurnAsk, TurnClass, TurnGateway, Wait};
 use crate::{CowshedError, Result};
 
 /// Who takes a ref turn: a land's ref fence, for its workspace, or a doc commit. It names the
@@ -67,6 +67,11 @@ impl RefTurn {
             repo: queue.clone(),
             workspace: writer.workspace(),
             command: writer.command(),
+            class: match writer {
+                RefWriter::DocCommit => Some(TurnClass::Bounded),
+                RefWriter::Land { .. } => None,
+            },
+            resumable: false,
         };
         let verb = writer.verb();
         let started = Instant::now();
@@ -113,6 +118,12 @@ impl RefTurn {
         })
     }
 
+    /// Return the turn's loss reason if the turn is already lost, draining any unread answer or
+    /// EOF from the connection without blocking ([`Turn::loss`]).
+    pub fn loss(&mut self) -> Option<std::io::Error> {
+        self.turn.loss()
+    }
+
     /// Resolves once the gateway has closed the connection that holds the turn ([`Turn::lost`]).
     /// Cancel-safe, so a holder waits on it beside its git.
     pub async fn lost(&mut self) -> std::io::Error {
@@ -120,8 +131,8 @@ impl RefTurn {
     }
 
     /// End the turn, recording `outcome` (how the fence ended) with the gateway.
-    pub fn end(self, outcome: String) {
-        self.turn.end(outcome);
+    pub fn end(self, outcome: String) -> std::io::Result<()> {
+        self.turn.end(outcome)
     }
 }
 

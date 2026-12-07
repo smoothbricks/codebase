@@ -36,7 +36,8 @@ export interface NativeEvents {
 
 /** The operations a `Host` serves: exactly those its authority admits. */
 export interface NativeHostOperations
-  extends NativeHostListProjects,
+  extends
+    NativeHostListProjects,
     NativeHostAttachAll,
     NativeHostDetachAll,
     NativeHostForgetAbandoned,
@@ -59,21 +60,16 @@ export interface NativeHostOperations
 
 /** The operations a `Project` serves: exactly those its authority admits. */
 export interface NativeProjectOperations
-  extends NativeProjectWorkspace,
-    NativeProjectWorkspaceAt,
-    NativeProjectList,
-    NativeProjectWorkspaceInSlot {}
+  extends NativeProjectWorkspace, NativeProjectWorkspaceAt, NativeProjectList, NativeProjectWorkspaceInSlot {}
 
 /** The operations a `WorkspaceRef` serves: exactly those its authority admits. */
 export interface NativeWorkspaceRefOperations
-  extends NativeWorkspaceInfo,
-    NativeWorkspaceAttach,
-    NativeWorkspaceGrants,
-    NativeWorkspaceBuildVolume {}
+  extends NativeWorkspaceInfo, NativeWorkspaceAttach, NativeWorkspaceGrants, NativeWorkspaceBuildVolume {}
 
 /** The operations a `Coordinator` serves: exactly those its authority admits. */
 export interface NativeCoordinatorOperations
-  extends NativeCoordinatorRename,
+  extends
+    NativeCoordinatorRename,
     NativeCoordinatorAdopt,
     NativeCoordinatorFork,
     NativeCoordinatorMoveCheckout,
@@ -89,6 +85,7 @@ export interface NativeCoordinatorOperations
     NativeCoordinatorDefragment,
     NativeCoordinatorRekey,
     NativeCoordinatorClearNxState,
+    NativeCoordinatorReseed,
     NativeCoordinatorDetach,
     NativeCoordinatorAssignSlot,
     NativeCoordinatorDestroy,
@@ -101,7 +98,8 @@ export interface NativeCoordinatorOperations
 
 /** The operations a `WorkspaceHandle` serves: exactly those its authority admits. */
 export interface NativeWorkspaceHandleOperations
-  extends NativeWorkspaceGrants,
+  extends
+    NativeWorkspaceGrants,
     NativeWorkerExec,
     NativeWorkerStdinChunk,
     NativeWorkerStdinClose,
@@ -114,7 +112,8 @@ export interface NativeWorkspaceHandleOperations
 
 /** The operations a `JobHandle` serves: exactly those its authority admits. */
 export interface NativeJobHandleOperations
-  extends NativeJobStatus,
+  extends
+    NativeJobStatus,
     NativeJobResources,
     NativeJobSealed,
     NativeJobLogs,
@@ -299,6 +298,7 @@ export type CoordinatorExecArguments = Pick<
   | 'stderrCopy'
   | 'admissionKey'
   | 'class'
+  | 'lander'
   | 'want'
   | 'hold'
   | 'scope'
@@ -533,6 +533,24 @@ export async function coordinatorRepoMirror(
   args: CoordinatorRepoMirrorArguments,
 ): Promise<Api.MirrorInfo> {
   return R.readMirrorInfo(await handle.repoMirror(JSON.stringify(args)));
+}
+
+/** A handle that serves `coordinator.reseed`. */
+export interface NativeCoordinatorReseed {
+  reseed(argumentsJson: string): Promise<string>;
+}
+
+/** The request fields a `coordinator.reseed` caller names; its handle binds the rest. */
+export type CoordinatorReseedArguments = Pick<Api.WorkspaceRequest, 'workspace'>;
+
+/**
+ * Replaces a workspace's build volume with a clone of its target's seed.
+ */
+export async function coordinatorReseed(
+  handle: NativeCoordinatorReseed,
+  args: CoordinatorReseedArguments,
+): Promise<Api.ReseedResult> {
+  return R.readReseedResult(await handle.reseed(JSON.stringify(args)));
 }
 
 /** A handle that serves `coordinator.resize`. */
@@ -1328,6 +1346,7 @@ export type WorkerExecArguments = Pick<
   | 'stderrCopy'
   | 'admissionKey'
   | 'class'
+  | 'lander'
   | 'want'
   | 'hold'
   | 'scope'

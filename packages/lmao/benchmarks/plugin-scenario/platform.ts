@@ -61,9 +61,7 @@ export interface DiagnosticPlatformScenarioResult extends PlatformScenarioResult
 }
 
 export type PlatformScenarioResult =
-  | ColdPlatformScenarioResult
-  | SteadyPlatformScenarioResult
-  | DiagnosticPlatformScenarioResult;
+  ColdPlatformScenarioResult | SteadyPlatformScenarioResult | DiagnosticPlatformScenarioResult;
 
 function elapsedMilliseconds(now: () => number, startedAt: number, label: string): number {
   const elapsed = now() - startedAt;

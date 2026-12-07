@@ -319,7 +319,7 @@ interface SpanBufferStats {
 }
 
 function defineOpContext<T, FF, Deps, UserCtx>(
-  config: OpContextConfig<T, FF, Deps, UserCtx>
+  config: OpContextConfig<T, FF, Deps, UserCtx>,
 ): OpContextFactory<LogSchema<EffectiveSchema<T, Deps>>, FF, Deps, UserCtx> {
   // One LogBinding (schema + optional remap descriptor) shared by every op of this context.
   // defineOp(name, fn, metadata?) builds one OpMetadata and one frozen callsite plan per op.
@@ -395,14 +395,14 @@ function generateFixedPositionWriterClass(
   className: string,
   extension?: FixedPositionWriterExtension, // Extra methods, e.g. the ResultWriter's message()/line()
   eagerColumns?: readonly string[],
-  enumLookup?: SchemaEnumLookupDescriptor
+  enumLookup?: SchemaEnumLookupDescriptor,
 ): string;
 
 // Cached per schema and eager-column set
 function getTagWriterClass<T extends LogSchema>(
   schema: T,
   eagerColumns?: readonly string[],
-  enumLookup?: SchemaEnumLookupDescriptor
+  enumLookup?: SchemaEnumLookupDescriptor,
 ): TagWriterConstructor<T>;
 ```
 
@@ -492,7 +492,7 @@ function createSpanLoggerClass<T extends LogSchema>(
   messageLayoutFamily: MessageLayoutFamily = 'mixed',
   messagePhysicalLayout: MessagePhysicalLayout = 'current',
   eagerColumns: readonly string[] = [],
-  enumLookup: SchemaEnumLookupDescriptor = resolveEnumLookupDescriptor(schema)
+  enumLookup: SchemaEnumLookupDescriptor = resolveEnumLookupDescriptor(schema),
 ): SpanLoggerConstructor<T>;
 ```
 
@@ -560,7 +560,7 @@ type SpanFn<Ctx extends OpContext> = {
   <S, E>(
     line: number,
     name: string,
-    fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>
+    fn: (ctx: SpanContext<Ctx>) => Result<S, E> | Promise<Result<S, E>>,
   ): Promise<Result<S, E>>;
 
   // Op: span(name, op, ...args)

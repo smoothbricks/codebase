@@ -1,10 +1,21 @@
-import { type Dirent, lstatSync, readdirSync, statSync } from 'node:fs';
-import { posix } from 'node:path';
+import {
+  type Dirent,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  statSync,
+} from 'node:fs';
+import { isAbsolute, join, posix, relative } from 'node:path';
 import { Minimatch } from 'minimatch';
 import type { ProjectGraph, ProjectGraphProjectNode } from 'nx/src/config/project-graph';
-import type { TargetConfiguration } from 'nx/src/devkit-exports.js';
+import { readJsonFile, type TargetConfiguration } from 'nx/src/devkit-exports.js';
 import type { expandOutputs } from 'nx/src/native';
 import { getOutputsForTargetAndConfiguration, interpolate } from 'nx/src/tasks-runner/utils';
+import { emitOutputDirectory } from './executors/typescript-emit/executor.js';
+import { isRecord } from './type-guards.js';
 
 /** The read-only path records returned by `cowshed build-state --json`. */
 export interface BuildStatePath {
@@ -511,4 +522,188 @@ export function existingOutputFiles(
     }
   }
   return [...files].sort();
+}
+
+/** The build-state paths of a checkout, read from the record cowshed keeps at the root of its build volume. */
+export type BuildState =
+  | { readonly kind: 'paths'; readonly paths: readonly BuildStatePath[] }
+  /** The checkout has no `.cowshed/build`: no build volume, so no path to cover (for example on a CI runner). */
+  | { readonly kind: 'no-volume'; readonly message: string };
+
+function isBuildStatePath(value: unknown): value is BuildStatePath {
+  return (
+    isRecord(value) && typeof value.checkout === 'string' && value.checkout !== '' && typeof value.volume === 'string'
+  );
+}
+
+/**
+ * Forward-compatible reader of `.cowshed/build/cowshed-build-state.json`: validates only `paths`, ignoring any newer
+ * fields a host cowshed may add. Refuses a missing or malformed `paths` list rather than returning an empty list.
+ */
+export function parseBuildStateRecord(text: string): BuildState {
+  const record: unknown = JSON.parse(text);
+  if (isRecord(record) && Array.isArray(record.paths)) {
+    const paths: unknown[] = record.paths;
+    if (paths.every(isBuildStatePath)) return { kind: 'paths', paths };
+  }
+  throw new Error(`cowshed build-state record has no well-formed paths list: ${text.slice(0, 200)}`);
+}
+
+/** Read this checkout's cowshed build-state record, or report `no-volume` when `.cowshed/build` does not exist. */
+export function readBuildState(root: string): BuildState {
+  const volume = join(root, '.cowshed', 'build');
+  if (!existsSync(volume)) return { kind: 'no-volume', message: `${volume} does not exist` };
+  return parseBuildStateRecord(readFileSync(join(volume, 'cowshed-build-state.json'), 'utf8'));
+}
+
+const TYPESCRIPT_EMIT_EXECUTOR = '@smoothbricks/nx-plugin:typescript-emit';
+
+function resolvedEmitDirectory(root: string, task: string, options: unknown): string | null {
+  const { tsConfig, cwd }: Record<string, unknown> = isRecord(options) ? options : {};
+  if (typeof tsConfig !== 'string' || typeof cwd !== 'string') {
+    throw new Error(`${task} runs typescript-emit without string tsConfig and cwd options: ${JSON.stringify(options)}`);
+  }
+  const configPath = isAbsolute(tsConfig) ? tsConfig : join(isAbsolute(cwd) ? cwd : join(root, cwd), tsConfig);
+  const raw: unknown = readJsonFile(configPath);
+  const config = isRecord(raw)
+    ? {
+        compilerOptions: isRecord(raw.compilerOptions) ? { outDir: raw.compilerOptions.outDir } : undefined,
+      }
+    : {};
+  const directory = emitOutputDirectory(configPath, config);
+  return directory === null ? null : relative(root, directory);
+}
+
+function emitOutputDirectories(root: string, task: string, target: TargetConfiguration): readonly string[] {
+  const runs: unknown[] = [
+    target.options,
+    ...Object.values(target.configurations ?? {}).map((configuration) => ({ ...target.options, ...configuration })),
+  ];
+  return [
+    ...new Set(runs.map((options) => resolvedEmitDirectory(root, task, options)).filter((path) => path !== null)),
+  ];
+}
+
+/**
+ * Augment `graph` so every `@smoothbricks/nx-plugin:typescript-emit` target explicitly claims its tsconfig's whole
+ * `outDir` directory (since the executor prunes unproduced files in `outDir` on every successful emit).
+ */
+export function claimEmitDirectories(
+  graph: ProjectGraph,
+  root: string,
+): { readonly graph: ProjectGraph; readonly emitting: ReadonlySet<string> } {
+  const emitting = new Set<string>();
+  const nodes: ProjectGraph['nodes'] = {};
+  for (const [project, node] of Object.entries(graph.nodes)) {
+    const targets: Record<string, TargetConfiguration> = {};
+    for (const [name, target] of Object.entries(node.data.targets ?? {})) {
+      const task = `${project}:${name}`;
+      const directories = target.executor === TYPESCRIPT_EMIT_EXECUTOR ? emitOutputDirectories(root, task, target) : [];
+      if (directories.length === 0) {
+        targets[name] = target;
+        continue;
+      }
+      emitting.add(task);
+      const claims = directories.map((directory) => `{projectRoot}/${relative(node.data.root, directory)}/`);
+      targets[name] = { ...target, outputs: [...(target.outputs ?? []), ...claims] };
+    }
+    nodes[project] = { ...node, data: { ...node.data, targets } };
+  }
+  return { graph: { ...graph, nodes }, emitting };
+}
+
+function emitOverlapExplanation({ overlaps }: OutputOverlapError, emitting: ReadonlySet<string>): string {
+  const tasks = new Set(
+    overlaps
+      .flatMap(({ left, right }) => [left, right])
+      .map(({ project, target }) => `${project}:${target}`)
+      .filter((task) => emitting.has(task)),
+  );
+  if (tasks.size === 0) return '';
+  return `\n${[...tasks].join(', ')} run the typescript-emit executor, which owns its tsconfig's outDir whole and deletes every file there that its emit did not write, whatever outputs the target declares: give the other producer its own directory (e.g. {projectRoot}/dist-<producer>/).`;
+}
+
+/** Run the graph-wide output overlap (with `typescript-emit` whole-`outDir` claims) and output-kind guards. */
+export function outputGraphRefusals(graph: ProjectGraph, root: string): readonly string[] {
+  const refusals: string[] = [];
+  const claimed = claimEmitDirectories(graph, root);
+  for (const policy of [
+    () => refuseOverlappingOutputs(claimed.graph, root),
+    () => refuseMisdeclaredOutputKinds(graph, root),
+  ]) {
+    try {
+      policy();
+    } catch (error) {
+      if (error instanceof OutputOverlapError) {
+        refusals.push(`${error.message}${emitOverlapExplanation(error, claimed.emitting)}`);
+      } else if (error instanceof OutputKindError) {
+        refusals.push(error.message);
+      } else {
+        throw error;
+      }
+    }
+  }
+  return refusals;
+}
+
+function diskEntryState(path: string): string {
+  try {
+    const stats = lstatSync(path);
+    if (!stats.isSymbolicLink()) return stats.isDirectory() ? 'directory' : 'file';
+    let destination: string | null = null;
+    try {
+      destination = realpathSync(path);
+    } catch {
+      // A dangling link has no destination; its text is still part of the judged state.
+    }
+    return `symlink ${readlinkSync(path)} ${destination ?? 'dangling'}`;
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) {
+      return 'absent';
+    }
+    throw error;
+  }
+}
+
+function attempt<T>(compute: () => T): { readonly value: T } | { readonly error: string } {
+  try {
+    return { value: compute() };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Canonical snapshot of everything the build-state output checks judge (resolved targets, emit directories, on-disk
+ * output kinds/symlinks, and cowshed build-state paths), suitable for hashing as an Nx runtime input (`--key`).
+ */
+export function judgedBuildState(graph: ProjectGraph, root: string): unknown {
+  const targets = Object.entries(graph.nodes)
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .flatMap(([project, node]) =>
+      Object.entries(node.data.targets ?? {})
+        .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+        .map(([name, target]) => {
+          const task = `${project}:${name}`;
+          const outputs = attempt(() => {
+            const resolved = new Set<string>();
+            for (const configuration of [undefined, ...Object.keys(target.configurations ?? {})]) {
+              for (const output of getOutputsForTargetAndConfiguration(
+                { project, target: name, configuration },
+                {},
+                node,
+              )) {
+                resolved.add(output);
+              }
+            }
+            return [...resolved].sort().map((output) => [output, diskEntryState(join(root, output))]);
+          });
+          const emit =
+            target.executor === TYPESCRIPT_EMIT_EXECUTOR
+              ? attempt(() => emitOutputDirectories(root, task, target))
+              : null;
+          return [task, node.data.root, target.executor ?? null, target.outputs ?? [], emit, outputs];
+        }),
+    );
+  return { targets, buildState: attempt(() => readBuildState(root)) };
 }

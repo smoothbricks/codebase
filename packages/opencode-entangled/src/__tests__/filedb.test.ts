@@ -4,7 +4,7 @@ import { FileDB, type FileDBData } from '../filedb.js';
 // WHY: mock readFile so tests are pure and don't touch the filesystem
 function mockReader(contents: Record<string, string>): (path: string) => Promise<string> {
   return async (path: string) => {
-    // biome-ignore lint/style/noNonNullAssertion: `path in contents` guarantees the key exists
+    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- `path in contents` guarantees the key exists
     if (path in contents) return contents[path]!;
     throw new Error(`ENOENT: ${path}`);
   };

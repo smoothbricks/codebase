@@ -53,6 +53,10 @@ struct FakeHost {
     fail_reclaim_once: Arc<AtomicBool>,
     fail_credentials_once: Arc<AtomicBool>,
     fail_extent_proof_once: Arc<AtomicBool>,
+    /// The next heal mounts the workspace it heals, as a dataset's lost mount is mounted again.
+    heal_remounts_once: Arc<AtomicBool>,
+    /// The workspace's mount reads as unproven until the next heal repairs and mounts it.
+    unproven_until_heal: Arc<AtomicBool>,
     mounted_paths: Arc<Mutex<BTreeSet<PathBuf>>>,
     census: cowshed_core::census::CensusScope,
 }
@@ -65,6 +69,8 @@ impl Default for FakeHost {
             fail_credentials_once: Arc::default(),
             fail_reclaim_once: Arc::default(),
             fail_extent_proof_once: Arc::default(),
+            heal_remounts_once: Arc::default(),
+            unproven_until_heal: Arc::default(),
             mounted_paths: Arc::default(),
             census: cowshed_core::census::CensusScope::new(
                 HostNamespace::Test(TestNamespace::mint().expect("a test namespace")),
@@ -105,6 +111,16 @@ impl FakeHost {
             .expect("fake state")
             .paths
             .push(path.to_owned());
+    }
+
+    /// The identity `workspace`'s name is published under now, as the fake's record holds it.
+    fn published(&self, workspace: &LifecycleWorkspace) -> Option<LifecycleWorkspace> {
+        self.state
+            .lock()
+            .expect("fake state")
+            .published
+            .get(&(workspace.repo().clone(), workspace.name().clone()))
+            .map(|fact| fact.workspace.clone())
     }
 
     fn seed(&self, workspace: &LifecycleWorkspace) {
@@ -182,6 +198,12 @@ impl FakeHost {
 
     fn fail_next_credentials(&self) {
         self.fail_credentials_once.store(true, Ordering::SeqCst);
+    }
+    fn unproven_until_next_heal(&self) {
+        self.unproven_until_heal.store(true, Ordering::SeqCst);
+    }
+    fn remount_on_next_heal(&self) {
+        self.heal_remounts_once.store(true, Ordering::SeqCst);
     }
     fn fail_next_reclaim(&self) {
         self.fail_reclaim_once.store(true, Ordering::SeqCst);
@@ -550,8 +572,44 @@ impl ApfsExecutionHost for FakeHost {
         Ok(())
     }
 
-    fn heal_mount(&self, _: &LifecycleWorkspace, _: &Path) -> Result<(), ApfsStorageError> {
-        Ok(())
+    fn heal_mount(
+        &self,
+        workspace: &LifecycleWorkspace,
+        _: &Path,
+    ) -> Result<bool, ApfsStorageError> {
+        if self.heal_remounts_once.swap(false, Ordering::SeqCst)
+            | self.unproven_until_heal.swap(false, Ordering::SeqCst)
+        {
+            self.record("heal-remount");
+            let mut state = self.state.lock().expect("fake state");
+            let key = (workspace.repo().clone(), workspace.name().clone());
+            // The heal advances the revision before it mounts, as the host's own remount does.
+            let published = state
+                .published
+                .get(&key)
+                .expect("published")
+                .workspace
+                .clone();
+            let advanced = advanced_to(&published, Revision::new(published.revision().get() + 1));
+            state.published.insert(
+                key,
+                StorageFact {
+                    volume_key: volume_key(advanced.repo(), advanced.name()),
+                    workspace: advanced,
+                },
+            );
+            state.next_mount_id += 1;
+            let mount_id = state.next_mount_id;
+            state.mounted.insert(
+                (workspace.repo().clone(), workspace.name().clone()),
+                KernelMountFact {
+                    mount_id,
+                    volume_key: volume_key(workspace.repo(), workspace.name()),
+                },
+            );
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn mount_settled(
@@ -560,10 +618,14 @@ impl ApfsExecutionHost for FakeHost {
         _: &Path,
     ) -> Result<bool, ApfsStorageError> {
         self.record("mount-settled");
-        Ok(matches!(
-            self.workspace_mount_state(workspace)?,
-            MountState::Mounted { .. }
-        ))
+        let state = self.state.lock().expect("fake state");
+        let key = (workspace.repo().clone(), workspace.name().clone());
+        // The mount is proven by incarnation: a revision the record advanced is the same volume.
+        Ok(state
+            .published
+            .get(&key)
+            .is_some_and(|fact| fact.workspace.incarnation() == workspace.incarnation())
+            && state.mounted.contains_key(&key))
     }
 
     fn lost_mount(
@@ -616,6 +678,10 @@ impl ApfsExecutionHost for FakeHost {
         Ok(())
     }
 
+    fn release_project_containers(&self, repo: &RepoId) -> Result<(), ApfsStorageError> {
+        self.record(format!("release-project-containers:{repo}"));
+        Ok(())
+    }
     fn detach_owned_build_volumes(
         &self,
         workspace: &LifecycleWorkspace,
@@ -760,7 +826,9 @@ impl ApfsExecutionHost for FakeHost {
                 .staged
                 .insert(image.to_owned(), fact);
         } else {
-            self.seed(workspace);
+            // The record carries the revision it is published at, whatever the identity it was
+            // asked under.
+            self.seed(&advanced_to(workspace, revision));
         }
         Ok(())
     }
@@ -863,10 +931,29 @@ impl ApfsExecutionHost for FakeHost {
             .collect())
     }
 
+    fn published_workspace(
+        &self,
+        repo: &RepoId,
+        name: &WorkspaceName,
+    ) -> Result<Option<LifecycleWorkspace>, ApfsStorageError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("fake state")
+            .published
+            .get(&(repo.clone(), name.clone()))
+            .map(|fact| fact.workspace.clone()))
+    }
+
     fn workspace_mount_state(
         &self,
         workspace: &LifecycleWorkspace,
     ) -> Result<MountState, ApfsStorageError> {
+        if self.unproven_until_heal.load(Ordering::SeqCst) {
+            return Err(ApfsStorageError::Host(
+                "an empty mountpoint carries no marker".to_owned(),
+            ));
+        }
         let state = self.state.lock().expect("fake state");
         let key = (workspace.repo().clone(), workspace.name().clone());
         if !state
@@ -1043,6 +1130,24 @@ fn workspace(name: &str, revision: u64) -> LifecycleWorkspace {
         },
     )
     .expect("workspace ref")
+}
+
+/// `workspace` one grant revision later: the same incarnation, so the same volume.
+fn advanced(workspace: &LifecycleWorkspace) -> LifecycleWorkspace {
+    advanced_to(workspace, Revision::new(workspace.revision().get() + 1))
+}
+
+/// `workspace` at `revision`, the same incarnation.
+fn advanced_to(workspace: &LifecycleWorkspace, revision: Revision) -> LifecycleWorkspace {
+    LifecycleWorkspace::new(
+        workspace.repo().clone(),
+        workspace.name().clone(),
+        workspace.incarnation().clone(),
+        revision,
+        revision,
+        workspace.role(),
+    )
+    .expect("workspace ref at a revision")
 }
 
 fn substrate(host: FakeHost, lane: CountingLane) -> ApfsSubstrate<FakeHost, CountingLane> {
@@ -1825,6 +1930,155 @@ async fn ensure_mounted_is_idempotent_for_an_already_mounted_workspace() {
         "an already-mounted image must not be attached a second time"
     );
 }
+
+//#region smoo/cowshed!n/lock-reread-revalidate
+/// A verb reads its workspace, then waits for the image lock. While it waits, a grant change or
+/// another process's attach advances the workspace's revision: the incarnation, and so the volume,
+/// is the one it asked for, and the settle under the lock acts on what is published then.
+#[tokio::test]
+async fn a_mount_settles_the_incarnation_published_when_its_lock_is_taken() {
+    let host = FakeHost::default();
+    let substrate = substrate(host.clone(), CountingLane::default());
+    let read_before_the_wait = workspace("raven", 5);
+    host.seed(&advanced(&read_before_the_wait));
+
+    substrate
+        .ensure_mounted(&read_before_the_wait, MountIntent { browse: false })
+        .await
+        .expect("the published incarnation mounts");
+
+    assert!(
+        host.events()
+            .iter()
+            .any(|event| event == "attach-mounted+checked"),
+        "the detached image is attached"
+    );
+}
+
+/// Another incarnation published under the name is another volume: the settle refuses it and
+/// attaches nothing.
+#[tokio::test]
+async fn a_mount_of_a_replaced_incarnation_attaches_nothing() {
+    let host = FakeHost::default();
+    let substrate = substrate(host.clone(), CountingLane::default());
+    let read_before_the_wait = workspace("raven", 5);
+    host.seed(&workspace("raven", 6));
+
+    substrate
+        .ensure_mounted(&read_before_the_wait, MountIntent { browse: false })
+        .await
+        .expect_err("a replaced incarnation is not the workspace asked for");
+
+    assert!(
+        !host
+            .events()
+            .iter()
+            .any(|event| event.starts_with("attach-")),
+        "nothing is attached for a replaced incarnation"
+    );
+}
+//#endregion smoo/cowshed!n/lock-reread-revalidate
+
+//#region smoo/cowshed!n/every-attach-advances
+/// An attach advances the workspace's grant revision once, under the lock it attached under; a
+/// waiter that finds the workspace mounted attached nothing and advances nothing, whatever its
+/// earlier read said (02_workspaces.md, "an attach of a mounted workspace attaches nothing").
+#[tokio::test]
+async fn only_the_attach_advances_the_revision() {
+    let host = FakeHost::default();
+    let substrate = substrate(host.clone(), CountingLane::default());
+    let detached = workspace("raven", 5);
+    host.seed(&detached);
+
+    substrate
+        .ensure_mounted(&detached, MountIntent { browse: false })
+        .await
+        .expect("the attach");
+    assert_eq!(host.published(&detached), Some(advanced(&detached)));
+
+    substrate
+        .ensure_mounted(&detached, MountIntent { browse: false })
+        .await
+        .expect("the waiter that read it detached settles the standing mount");
+    assert_eq!(
+        host.published(&detached),
+        Some(advanced(&detached)),
+        "a settled mount advances nothing"
+    );
+}
+/// The record is advanced before the image is attached: a process that dies between the two
+/// leaves an advance nothing attached for, never a mount no revision recorded.
+#[tokio::test]
+async fn the_revision_advances_before_the_attach() {
+    let host = FakeHost::default();
+    let substrate = substrate(host.clone(), CountingLane::default());
+    let detached = workspace("raven", 5);
+    host.seed(&detached);
+    host.clear_events();
+
+    substrate
+        .ensure_mounted(&detached, MountIntent { browse: false })
+        .await
+        .expect("the attach");
+
+    let events = host.events();
+    let advanced = events
+        .iter()
+        .position(|event| event == "atomic-metadata+parent-fsync:Preserve")
+        .expect("the revision advanced");
+    let attached = events
+        .iter()
+        .position(|event| event == "attach-mounted+checked")
+        .expect("the image attached");
+    assert!(advanced < attached, "advanced after the attach: {events:?}");
+}
+
+/// A heal that mounts a detached workspace, as a dataset whose mount was lost is mounted again,
+/// is its attach: the revision advances once, before it, and the settle attaches nothing more.
+#[tokio::test]
+async fn a_heal_that_mounts_a_detached_workspace_advances_it() {
+    let host = FakeHost::default();
+    let substrate = substrate(host.clone(), CountingLane::default());
+    let detached = workspace("raven", 5);
+    host.seed(&detached);
+    host.remount_on_next_heal();
+    host.clear_events();
+
+    substrate
+        .ensure_mounted(&detached, MountIntent { browse: false })
+        .await
+        .expect("the heal mounts it");
+
+    assert_eq!(host.published(&detached), Some(advanced(&detached)));
+    assert!(
+        !host
+            .events()
+            .iter()
+            .any(|event| event.starts_with("attach-")),
+        "the heal mounted it, so nothing is attached on top"
+    );
+}
+
+/// A posture the read cannot prove before the heal (a dataset's lost mount leaves an empty
+/// mountpoint) is the heal's to repair, not the read's to refuse, and the heal that mounts it is
+/// its attach: the revision advances once, before it (05_gateway.md, "Lost mounts").
+#[tokio::test]
+async fn a_posture_only_the_heal_can_prove_is_healed_not_refused() {
+    let host = FakeHost::default();
+    let substrate = substrate(host.clone(), CountingLane::default());
+    let unproven = workspace("raven", 5);
+    host.seed(&unproven);
+    host.unproven_until_next_heal();
+
+    substrate
+        .ensure_mounted(&unproven, MountIntent { browse: false })
+        .await
+        .expect("the heal repairs what the read could not prove");
+
+    assert_eq!(host.published(&unproven), Some(advanced(&unproven)));
+}
+//#endregion smoo/cowshed!n/every-attach-advances
+
 #[tokio::test]
 async fn marker_mismatch_detaches_and_reclaims_staging_before_publication() {
     let host = FakeHost::default();

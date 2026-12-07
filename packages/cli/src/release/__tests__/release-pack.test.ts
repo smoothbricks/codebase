@@ -1,4 +1,4 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: Workflow expressions in packed fixtures are literal. */
+/* eslint-disable no-template-curly-in-string -- Workflow expressions in packed fixtures are literal. */
 import { describe, expect, it } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
@@ -13,14 +13,14 @@ import {
 import {
   assertPackedArtifact,
   packReleaseTarball,
-  type ReleasePackManifest,
-  type ReleasePackNx,
   releaseCheckGateRefusal,
   releasePack,
+  type ReleasePackManifest,
+  type ReleasePackNx,
   verifyReleasePackManifest,
 } from '../pack.js';
 import { git, gitOutput } from './helpers/fixture-repo.js';
-import { type PackWorkspacePackage, packedManifestJson, withPackWorkspace } from './helpers/pack-workspace.js';
+import { packedManifestJson, type PackWorkspacePackage, withPackWorkspace } from './helpers/pack-workspace.js';
 import { FIXTURE_SCOPE, withPrivateNpmFixture } from './helpers/private-registry.js';
 
 describe('release pack', () => {

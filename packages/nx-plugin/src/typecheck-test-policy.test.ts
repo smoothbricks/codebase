@@ -2,14 +2,12 @@ import { describe, expect, it } from 'bun:test';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-
 import { addProjectConfiguration, parseJson, readJson, type Tree, writeJson } from 'nx/src/devkit-exports.js';
 import { createTreeWithEmptyWorkspace } from 'nx/src/devkit-testing-exports.js';
-import { FsTree, flushChanges } from 'nx/src/generators/tree.js';
+import { flushChanges, FsTree } from 'nx/src/generators/tree.js';
 import { inspectManagedPaths } from './managed-files/paths.js';
 import { assertNoManagedConflicts, stageManagedFiles } from './managed-files/tree.js';
 import type { TestProgram } from './test-program.js';
-
 import {
   applyTypecheckTestDefaults,
   checkTsconfigTestReference,
@@ -690,11 +688,11 @@ describe('typecheck test policy', () => {
   });
 
   describe('a documented config that drifts from the policy', () => {
-    const BIOME_SPACES = '{"formatter":{"indentStyle":"space","indentWidth":2,"lineWidth":120}}\n';
+    const TIDY_SPACES = '{"width":120,"indent":2,"eol":"lf"}\n';
 
     /** An app that depends on a composite lib, so the policy wants a reference its tsconfig.test.json lacks. */
     async function appWithCompositeDependency(root: string): Promise<void> {
-      await writeFile(join(root, 'biome.json'), BIOME_SPACES);
+      await writeFile(join(root, 'tidy.json'), TIDY_SPACES);
       await writeJsonFs(join(root, 'package.json'), { workspaces: ['packages/*'] });
       await writeJsonFs(join(root, 'tsconfig.base.json'), { compilerOptions: { composite: true } });
       await writeJsonFs(join(root, 'packages/lib/package.json'), { name: '@scope/lib' });

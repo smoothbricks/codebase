@@ -10,8 +10,8 @@ import { BunProcessRunner, type ProcessRunner, type ProcessRunOptions, wranglerJ
 import { parseFlatWranglerConfig } from './flat-config.js';
 import {
   LIVE_VERSION_CACHE_TTL_MS,
-  type LiveVersionProbe,
   liveVersionCacheDirectory,
+  type LiveVersionProbe,
   readCachedLiveVersion,
   readLiveVersion,
   writeCachedLiveVersion,

@@ -9,15 +9,16 @@
 //! for the N-API and TypeScript projections. Adding a field to a request record or a row to the
 //! table changes every projection together; no adapter restates a field list.
 
+use super::dto::StoreSubstrate;
 use super::dto::{
     AdmissionKey, AdoptOptions, AttachOptions, CommandArg, DefragmentResult, DoctorReport,
     EmptyResult, ExecClass, ExecScope, ForkOptions, GcOptions, GcReport, GrantDelta, GrantSet,
-    JobId, JobInfo, JobJournalCursor, JobListeningPorts, JobRecord, JobTail, JobTailLimits,
-    LandOptions, LandReport, MirrorInfo, NxStateClearResult, OutputPublication, ProjectGrantDelta,
-    PushOptions, PushReport, RebaseOptions, RebaseReport, RekeyResult, RemoveOptions,
-    RemoveProjectOptions, RemoveProjectReport, RemoveReport, ResizeResult, ResizeVolume,
-    RunSandboxMode, ScriptCommand, SealedJob, TraceContext, UnprovenWorkspace,
-    WorkspaceIncarnation, WorkspaceInfo, WorkspacePath, WorkspaceTarget,
+    JobId, JobInfo, JobJournalCursor, JobLander, JobListeningPorts, JobRecord, JobTail,
+    JobTailLimits, LandOptions, LandReport, MirrorInfo, NxStateClearResult, OutputPublication,
+    ProjectGrantDelta, PushOptions, PushReport, RebaseOptions, RebaseReport, RekeyResult,
+    RemoveOptions, RemoveProjectOptions, RemoveProjectReport, RemoveReport, ReseedResult,
+    ResizeResult, ResizeVolume, RunSandboxMode, ScriptCommand, SealedJob, TraceContext,
+    UnprovenWorkspace, WorkspaceIncarnation, WorkspaceInfo, WorkspacePath, WorkspaceTarget,
 };
 use super::dto::{
     BinaryData, BuildStateListing, CredentialReport, DiskCommandEvent, DiskCommandTool,
@@ -323,6 +324,8 @@ operations! {
     coordinator json "coordinator.rekey" CoordinatorRekey(WorkspaceRequest) -> RekeyResult;
     /// Deletes a workspace's Nx cache and task database contents on its build volume.
     coordinator json "coordinator.clearNxState" CoordinatorClearNxState(WorkspaceRequest) -> NxStateClearResult;
+    /// Replaces a workspace's build volume with a clone of its target's seed.
+    coordinator json "coordinator.reseed" CoordinatorReseed(WorkspaceRequest) -> ReseedResult;
     /// Detaches a workspace.
     coordinator json "coordinator.detach" CoordinatorDetach(WorkspaceRequest) -> EmptyResult;
     /// Assigns a workspace's gateway port slot.
@@ -460,6 +463,10 @@ pub struct ProjectOpened {
     pub binding: Arc<RepositoryBinding>,
     pub git_root: Arc<Path>,
     pub store_root: Arc<Path>,
+    /// What the store keeps each payload as. Absent only from a controller of a build that
+    /// predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substrate: Option<StoreSubstrate>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -781,6 +788,10 @@ pub struct ExecParams {
     /// coordinator.exec route admits the gate class.
     #[serde(default, skip_serializing_if = "is_background")]
     pub class: ExecClass,
+    /// The land process running this gate job (05_gateway.md "A land's gate takes tokens back");
+    /// omitted when absent. Only `coordinator.exec` may carry it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lander: Option<JobLander>,
     /// The count the job's jobserver holds, at most the host's cores; omitted for the host's cores
     /// (05_gateway.md "Parallelism inside a job").
     #[serde(default, skip_serializing_if = "Option::is_none")]

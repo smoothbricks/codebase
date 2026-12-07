@@ -1,16 +1,16 @@
 import {
-  type ComposedRuntime,
   captureViewProps,
+  type ComposedRuntime,
   type EventHandle,
   type ExternalStore,
   type KeyedHandle,
   type LibraryDefinition,
   type MountedLibrary,
   type ReadableHandle,
+  sameViewProps,
   type StateBusComposition,
   type StateInterestHandle,
   type StateReader,
-  sameViewProps,
   type ViewProps,
 } from '@smoothbricks/statebus-core';
 import {

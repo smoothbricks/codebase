@@ -1,6 +1,6 @@
 {
   "name": "@smoothbricks/statebus-core",
-  "version": "0.1.7",
+  "version": "0.1.9",
   "author": "SmoothBricks Contributors",
   "repository": {
     "type": "git",
@@ -207,6 +207,7 @@
               "statebus-navigation-core",
               "statebus-navigation-browser",
               "lmao",
+              "aspects",
               "arrow-builder",
               "time",
               "duration",
@@ -220,7 +221,10 @@
         },
         "inputs": [
           "verifyPackages",
-          "^dependencyDefault"
+          "^dependencyDefault",
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
         ],
         "outputs": [
           "{workspaceRoot}/.cache/statebus-packages/"

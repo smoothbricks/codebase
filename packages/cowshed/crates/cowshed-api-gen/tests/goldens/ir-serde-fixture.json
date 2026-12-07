@@ -396,7 +396,10 @@
                       "value": {
                         "kind": "named",
                         "name": "qualified::Token",
-                        "arguments": [{ "kind": "lifetime", "name": "static" }, { "kind": "const", "expression": "32" }]
+                        "arguments": [
+                          { "kind": "lifetime", "name": "static" },
+                          { "kind": "const", "expression": "32" }
+                        ]
                       }
                     }
                   ]

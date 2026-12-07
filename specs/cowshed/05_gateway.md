@@ -24,6 +24,11 @@ naturally; child-spawn code does not change them. Kernel-wide descriptor capacit
 reconciles the generated plist as well as the installed cowshed (below), including on hosts whose installed copy already
 matches.
 
+On Linux the gateway runs as the systemd user unit `dev.cowshed.gateway.service`, started at login
+(`WantedBy=default.target`). Its `LimitNOFILE=245760:infinity` states the same finite soft limit and asks for whatever
+hard limit the user manager has: a user manager cannot raise its own, and gives the closest it has rather than refuse
+the start. The unit, and each launchd step as systemd takes it, are in "The installed cowshed" ("On Linux").
+
 The host-only control plane is host-netns `127.0.0.1:7644` (override `COWSHED_GATEWAY_PORT`) plus the store's
 `<store>/gateway.sock`, production's `/private/cowshed/store/gateway.sock`, for status, audit tail, and coordinator
 verbs; every client derives the socket from the store it was given, so a test namespace's gateway binds and answers only
@@ -45,21 +50,32 @@ connector; namespace separation makes it a different listener. Data-plane topolo
   workspace's and not the newer one's, at startup and in every per-project reconcile, with
   `next: cowshed doctor --repair`, serving every other session (04_sandbox.md, `portBlock` collisions); neither startup
   nor a reconcile fails over a collision.
-- **Linux — Unix socket, private netns, and trusted connector.** No `portBlock` is allocated. The controller creates
-  `/private/cowshed/store/run/gateway/<workspaceIncarnation>.sock` under a 0700 directory with mode 0600 and bind-mounts
-  that one socket as `/run/cowshed/gateway.sock` inside the workspace's private network namespace. The namespace has
-  loopback up but no veth, routed interface, or default route. For ordinary package/proxy clients, the controller
-  launches exactly one trusted minimal connector in that netns under a controller-owned process identity and dedicated
-  cgroup that workspace processes cannot signal, ptrace, inspect, or join. It binds only IPv4 `127.0.0.1:7644`, accepts
-  no non-loopback traffic, and forwards bytes bidirectionally and unchanged only to `/run/cowshed/gateway.sock`. It
-  parses no protocol, owns no policy, token, CA key, registry credential, or upstream-network authority, and cannot
-  select a different Unix socket. The socket inode plus private netns is the primary workspace identity;
-  `127.0.0.1:7644` is only a namespace-local compatibility endpoint, so fixed service ports neither collide nor reach
-  siblings.
+- **Linux — Unix socket, private netns, and trusted connector.** No `portBlock` is allocated, and a Linux workspace's
+  metadata records none. The gateway serves each session on its own Unix stream socket,
+  `/private/cowshed/store/run/gateway/<workspaceIncarnation>.sock`, in the data socket root of the store it serves. A
+  gateway start makes `run/gateway` at mode 0700 when it is absent and never repairs one that is there: a root that is
+  another user's, a link, or that group or others may enter refuses the start. Installing a session binds its socket,
+  removing a stale socket of the user's at that path first, and sets it to mode 0600; removing the session, moving it to
+  another endpoint, or draining the gateway unlinks it. A session is refused unless its endpoint is `<name>.sock`
+  directly inside the root and is not the control socket, so no controller can have the gateway bind anywhere else. The
+  controller derives the same path from the workspace's store and incarnation that the gateway is configured with and
+  that a job's connector dials; the socket is one spelling in all three. The socket serves exactly the protocol a macOS
+  workspace's TCP listener serves. A job's private network namespace has loopback up but no veth, routed interface, or
+  default route, and exactly one trusted minimal connector in it, which binds only IPv4 `127.0.0.1:7644`, accepts no
+  non-loopback traffic, and forwards bytes bidirectionally and unchanged only to the workspace's socket. It parses no
+  protocol, owns no policy, token, CA key, registry credential, or upstream-network authority, and cannot select a
+  different Unix socket. The socket a connection arrived on is the primary workspace identity: two workspaces' sockets
+  are two listeners with two sessions, so a connection is attributed before any byte of it is read. `127.0.0.1:7644` is
+  only a namespace-local compatibility endpoint, so fixed service ports neither collide nor reach siblings. What the
+  namespace and connector are scoped to today (a launch, not an attached workspace), and that the socket is not
+  bind-mounted at `/run/cowshed/gateway.sock`, are stated in 04_sandbox.md, "Linux enforcement".
 
-Port-block inventory is macOS data even when a pure inventory test runs on another host. Its session conversion
-validates the recorded macOS block; actual gateway installation always validates the current host's topology and rejects
-TCP sessions on Linux. A namespace-local connector is never a TCP gateway-session endpoint.
+A session's endpoint follows the topology its workspace's metadata records, on whatever host reads it: a recorded
+`portBlock` is a macOS workspace's TCP listener, validated as a macOS block, and a workspace recording none is a Linux
+one, served on its incarnation's socket. Port-block inventory is therefore macOS data even when a pure inventory test
+runs on another host, a Linux workspace reserves no block, and nothing refuses it for holding none. Actual gateway
+installation always validates the current host's topology: macOS rejects Unix sessions and Linux rejects TCP sessions. A
+namespace-local connector is never a TCP gateway-session endpoint.
 
 The allocator's publication marker excludes other cowshed creators while it binds all ports in the candidate block.
 Those listeners are released only after the image and grant are published. A separate host process can still claim a
@@ -96,14 +112,18 @@ separate uid for the gateway and its workspaces. The token is never exported bar
 `.cowshed/env` carries `COWSHED_WORKSPACE_TOKEN` (03_caches.md), and `.cowshed/workspace.json` is what marks a
 workspace.
 
-Create and fork mint a token. Detach drains the Linux connector and gateway connections, kills the connector cgroup and
-unlinks the socket without rotating persistent authority; attach creates the socket and connector before admitting
-execs. Remove uninstalls the session with its listener, so the removed workspace's token authenticates nowhere,
-including at a later workspace given the freed block, which mints its own. A policy miss after successful endpoint and
-token authentication is 403 with a machine-parsable grant hint naming both remedies, the standing one first:
-`cowshed grant --project-wide --egress <host>` (every workspace of the project) or `cowshed grant <ws> --egress <host>`
-(that workspace). The hint names the bare canonical DNS name or IP address, never a CONNECT authority: the grant host
-grammar is shared with grant admission and exec (04_sandbox.md).
+Create and fork mint a token. On Linux, as on macOS, a detached workspace's session is removed by its project's next
+reconcile and installed again by the reconcile that precedes an attached workspace's exec; there the removal closes the
+session's gateway connections and unlinks its socket without rotating persistent authority, and the install binds the
+socket again. Between the two a job's connector finds a gateway that is not listening, exactly as a client finds a proxy
+that is down. A socket file a gateway that did not exit cleanly left behind answers nothing (`ECONNREFUSED`) and is
+replaced by the next install at its path; one whose workspace has since been detached stays as an unanswered file until
+that incarnation attaches again [open]. Remove uninstalls the session with its listener, so the removed workspace's
+token authenticates nowhere, including at a later workspace given the freed block, which mints its own. A policy miss
+after successful endpoint and token authentication is 403 with a machine-parsable grant hint naming both remedies, the
+standing one first: `cowshed grant --project-wide --egress <host>` (every workspace of the project) or
+`cowshed grant <ws> --egress <host>` (that workspace). The hint names the bare canonical DNS name or IP address, never a
+CONNECT authority: the grant host grammar is shared with grant admission and exec (04_sandbox.md).
 
 Main is a first-class data-plane client with identical platform wiring and policy. Gateway startup and absence are
 covered under "Availability and offline behavior".
@@ -120,6 +140,7 @@ reaches it after a reboot whatever volume the build came from (a workspace image
 | `cowshed-<sha256>`       | A stored copy, named for the SHA-256 of its bytes (64 lowercase hex digits), mode 0755.        |
 | `cowshed-<sha256>.build` | That copy's build record, JSON `{"commit","commitTime"}`, written by a build that records one. |
 | `nx-cache-server`        | The Nx cache server's stable name, a link to its own stored copy `nx-cache-server-<sha256>`.   |
+| `cowshed-helper`         | The ZFS root helper's stable name, a link to its own stored copy `cowshed-helper-<sha256>`.    |
 | `cowshed-gateway-host`   | The program launchd runs for the gateway: a copy of the build, signed ("The gateway host").    |
 
 `cowshed-source`, one level up beside `bin`, records the path the current install came from and its package version.
@@ -127,6 +148,13 @@ reaches it after a reboot whatever volume the build came from (a workspace image
 answers to `cargo`: the project shell owns Cargo routing (11_shell.md, "Canonical mbx environment"). An install removes
 only a `cargo` link owned by cowshed, one naming the stable cowshed or a stored cowshed copy. A foreign file or link
 there is refused by name and left untouched.
+
+**The root helper is installed with the build, never made root's by it.** Every install (`setup`, `gateway start`)
+copies the `cowshed-helper` beside the build into `bin` the same content-addressed way, as the user's own file at mode
+0755, and a build with none beside it is refused by name before the stable name moves. No install sets a setuid bit or
+writes sudoers on any platform: what lets the helper act as root is one root step, which `setup` names and proves for
+every ZFS root the host serves (09_substrates.md, "Install and privilege"): on Linux a command the operator runs as
+root, on macOS an action of setup's own administrator authorization. A host that serves no ZFS root never runs it.
 
 **The Nx cache server is JavaScript run by the shell's `bun`** (the owner's rulings, 2026-10-17 and 2026-10-18). Neither
 `@smoothbricks/cowshed` nor `@smoothbricks/nx-cache-server` ships a compiled server or an interpreter. An install copies
@@ -254,27 +282,75 @@ none, so a bootout SIGKILLed a draining gateway 5.03 s after its SIGTERM, while 
 gave up 0.03 s earlier and reported the bootout stuck; its restore then kickstarted the job still in teardown (launchctl
 37), and launchd dropped it a moment later, leaving the host with no gateway.
 
-**An install refuses while a land runs.** Activating the agent restarts a gateway that runs, and so does the host move
-inside `setup`, and a restart refuses a land's next command its connection to the daemon ("A land step waits for an
-install in progress"). So an install — holding the slot, after its build refusals and before it installs anything that
-would restart a gateway that answers `status` — refuses with `Conflict`, naming each blocker, while a land holds its
-repository's turn (the first ticket of its queue as that gateway lists it, "Land turns": its workspace, ticket and pid).
-It never waits for them under the slot: an install that waits for the land turns does so before it takes the slot, in
-its order among the lands, and runs `setup` once the gateway has fenced the turns for it ("The read fences the turns").
-The refused install copies, moves and restarts nothing, so the installed cowshed and the running gateway stay as they
-were; `setup`'s storage repair, which runs before its install (setup_service order: volumes, owner markers, mains, git
-identity, then the service refresh), stays done. The hint is to rerun once the land has ended, and
-`cowshed gateway status` lists the turns. A land queued behind the turn's holder runs nothing yet and is not named: its
-holder already refuses the install, since no queue holds a ticket without a holder (`one_holder`, "Land-turn laws"), so
-a queued turn refuses an install as surely as a held one, and the read fences only when no queue holds a ticket
-(`fence_only_when_free`). A land that has no ticket yet — between two of its invocations, or in its preflight — is in no
-queue, and nothing here sees it. A land that asks after the read is fenced ("The read fences the turns", below). The
-land turns are that gateway's own state, gone with it: one that does not answer `land-turns`, a build from before them,
-names no land turn, and the install says so. A gate job that is no land's — a train's proof, an operator's run — is no
-blocker: it lives in its workspace supervisor, which a gateway restart leaves running. An install that restarts nothing
-(no daemon answers, or the refresh finds the agent current) checks nothing. This replaces a wait with no deadline for
-the gates in flight: measured 2026-10-21, it held an install behind a gate of 2 h 26 min until the gate was killed, and
-operators took to granting installs a window by hand.
+**On Linux the service manager is systemd's user manager.** The installed cowshed, its `bin` and the daemon's log are at
+the same paths under the home, and everything above holds with these substitutions. The definition is the unit
+`~/.config/systemd/user/<label>.service` (mode 0600, published through the same temporary-file rename); that directory
+is made 0755 with its parents when missing and is otherwise left as it is. Nothing is signed: there is no keychain, no
+identity and no `codesign`, the gateway host is a plain copy of the build, rewritten when the stable name moves to
+another build or the host is gone, and no first-launch probe runs — the daemon serves none, and `cowshed doctor`
+launches nothing and asks the gateway for nothing, so its reading is that of an exempt host. The unit:
+
+| Unit key                                                     | Why                                                                                                                                                                                                                                                                                                                                                          |
+| ------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ExecStart=`                                                 | The argv launchd's `ProgramArguments` is: the gateway host, `__gateway-host`, the stable name, `gateway run`. Each argument is double-quoted, with `\`, `"`, `%` (as `%%`) and `$` (as `$$`) escaped.                                                                                                                                                        |
+| `Type=exec`                                                  | A start has succeeded once the host runs, so a bootstrap reports a host that cannot be executed.                                                                                                                                                                                                                                                             |
+| `Restart=always`, `RestartSec=1`, `StartLimitIntervalSec=0`  | `KeepAlive`: the manager starts the pair again whenever it exits, however often.                                                                                                                                                                                                                                                                             |
+| `TimeoutStopSec=30`                                          | `ExitTimeOut` (`GATEWAY_EXIT_TIMEOUT`): the manager SIGKILLs the host that long after a stop's SIGTERM, so the drain's 20 s force stop finishes first.                                                                                                                                                                                                       |
+| `KillMode=process`                                           | A stop signals the host only, which passes SIGTERM to the daemon. The workspace supervisors and their jobs live in the unit's cgroup and outlast a gateway restart, as they do under launchd; `mixed` and `control-group` SIGKILL everything left in the cgroup the moment the host has exited. The kernel ends the daemon of a host killed at that timeout. |
+| `Delegate=cpu memory io pids`, `DelegateSubgroup=controller` | The unit's cgroup subtree and those controllers are the service's, and the service starts in the `controller` leaf, so the unit's own cgroup holds no process and distributes the controllers to the class cgroups the job cgroups sit in ("Classes"; 07_api.md).                                                                                            |
+| `Environment="PATH=…"`                                       | The `bun` directory setup found, then the user manager's own default (`/run/wrappers/bin`, the user's and the default nix profiles spelt with the specifiers `%h` and `%u`, `/run/current-system/sw/bin`), then `/usr/local/bin:/usr/bin:/bin`. A unit that states `PATH` replaces the manager's.                                                            |
+| `Environment="CREDENTIALS_DIRECTORY=…"`                      | `~/Library/Application Support/dev.cowshed/credentials`, where the gateway's credential provider reads its records; it refuses to start without the variable.                                                                                                                                                                                                |
+| `StandardError=append:…`                                     | `StandardErrorPath`: `~/Library/Logs/cowshed/daemon-stderr.log`.                                                                                                                                                                                                                                                                                             |
+| `LimitNOFILE=245760:infinity`                                | "Placement and identity".                                                                                                                                                                                                                                                                                                                                    |
+
+The daemon is the host's child, and between fork and exec it asks the kernel for SIGKILL at its parent's death
+(`PR_SET_PDEATHSIG`). The manager's SIGKILL of the host at the stop timeout therefore ends the pair, as launchd's kill
+of the job's process group does, and no daemon outlives its host holding the control socket.
+
+systemd makes neither the log's directory (a unit whose `append:` path has no parent fails every start) nor the
+credentials directory, so an install makes both, mode 0700, before it activates the agent, and a setup that finds one
+missing makes it without a restart. Each lifecycle step is one `systemctl --user` call on the unit, under the bound of
+the launchctl call it stands for ("Deadlines"):
+
+| Step      | Call                                                                                          | What it guarantees                                                                                                                                                                             |
+| --------- | --------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| bootstrap | `enable --now <unit>`                                                                         | The manager reloads, so it reads the unit just written; it starts the unit, and starts it at every login.                                                                                      |
+| bootout   | `disable --now <unit>`                                                                        | The unit is no longer started at login, and the call returns once its stop job has ended. The install still watches the host's exit in the kernel and reads the status until the unit is gone. |
+| kickstart | `restart <unit>`                                                                              | The definition the manager loaded is stopped and started again; a rewritten unit is read only by a bootstrap.                                                                                  |
+| print     | `show <unit> --property=LoadState,ActiveState,SubState,UnitFileState,MainPID,TimeoutStopUSec` | Exit 0 whatever the unit's state, which the properties say.                                                                                                                                    |
+
+The manager holds the unit — launchd's "loaded" — while `ActiveState` is `active`, `activating`, `deactivating`,
+`reloading` or `refreshing`, or `UnitFileState` is `enabled`: a unit that is enabled and stopped is still booted out, so
+its `default.target.wants` link never outlives its file. Any other exit of `systemctl`, and an answer with no
+`ActiveState`, is an error and never "not loaded". `MainPID` is the gateway host (`0` between two runs) and
+`TimeoutStopUSec` the exit timeout of the definition the manager loaded; `infinity` there is refused, since a stop with
+no bound has no deadline to wait within. `gateway stop` and `setup --uninstall` boot the unit out and then remove its
+file.
+
+**An install refuses while an unfenced land runs.** Activating the agent restarts a gateway that runs, and so does the
+host move inside `setup`, and `cowshed gateway stop` ends it altogether. A resumable land turn survives a planned
+restart by fencing within one heartbeat (`HEARTBEAT`, 5 s) before the gateway drains ("The read fences the turns", "Land
+turns"), so an install never waits for a land's gate to end (the owner's ruling, 2026-11-25; recorded 2026-11-25: two
+post-land installs each waited 50+ minutes for another repository's land gate). Only an **unfenced** turn — a legacy
+caller predating resumable turns, or a resumable holder that did not acknowledge its fence within one heartbeat — would
+be cut by a restart. So an install — holding the slot, after its build refusals and before it installs anything that
+would restart a gateway that answers `status` — refuses with `Conflict`, naming each unfenced blocker (its workspace,
+ticket and pid). It never waits for them under the slot: an install that waits for the land turns to fence does so
+before it takes the slot, in its order among the lands, and runs `setup` once the gateway has fenced the turns for it
+("The read fences the turns"). `cowshed gateway stop`, which stops the gateway instead of restarting it, still refuses
+while any land holds a turn, fenced or not. The refused install copies, moves and restarts nothing, so the installed
+cowshed and the running gateway stay as they were; `setup`'s storage repair, which runs before its install
+(setup_service order: volumes, owner markers, mains, git identity, then the service refresh), stays done. The hint is to
+rerun once the unfenced land has ended, and `cowshed gateway status` lists the turns. A queued land behind an unfenced
+holder runs nothing yet and is not named: its unfenced holder already refuses the install (`one_holder`, "Land-turn
+laws"), and the read fences only when every ticket in every queue is fenced (`fence_only_when_all_fenced`). A land that
+has no ticket yet — between two of its invocations, or in its preflight — is in no queue, and nothing here sees it. A
+land that asks after the read is fenced ("The read fences the turns", below). A gateway that does not answer
+`land-turns`, a build from before them, names no land turn, and the install says so. A gate job that is no land's — a
+train's proof, an operator's run — is no blocker: it lives in its workspace supervisor, which a gateway restart leaves
+running. An install that restarts nothing (no daemon answers, or the refresh finds the agent current) checks nothing.
+This replaces a wait with no deadline for the gates in flight: measured 2026-10-21, it held an install behind a gate of
+2 h 26 min until the gate was killed, and operators took to granting installs a window by hand.
 
 <a id="smoo/cowshed!n/read-fences-turns"></a>**The read fences the turns.** The install's read of the land turns and its
 restart are two steps, and a land's ask between them is a turn the restart cuts. Recorded 2026-10-28 13:52:39Z
@@ -283,44 +359,80 @@ turn holder, the land asked its turn and bound its gate, and the install restart
 turn's connection; the land had lost its turn, and sent its gate SIGTERM. A land asks its turn without waiting for the
 slot, so no check before the ask closes the gap. So the install reads the turns with the fence,
 `{"op":"land-turns","abandonedSinceUnixMs","fence":true}`, over a connection it keeps open, and the gateway's one
-land-turn actor answers it in one step: every queue, and, when no queue has a ticket, `"fenced":true`, every queue then
-fenced until that connection closes. A read that finds a holder sets no fence (`"fenced":false`), and the install
-refuses. An install may wait for the turns instead: `cowshed gateway await-turns -- <cmd…>` asks
-`{"op":"land-turns","abandonedSinceUnixMs","fence":"wait"}` over a connection it keeps open. With no ticket in any queue
-the actor fences at once and answers as it answers the read; otherwise it answers every queue with `"fenced":false`,
-records the install as waiting and heartbeats while it waits ("Deadlines"), and in the step that ends the last ticket it
-fences every waiting install and answers each every queue with `"fenced":true`. While any install waits or any fence
-holds, an ask is parked: it is answered `{"turn":"fenced"}`, never numbered, and its connection is kept open. One ask is
-not parked: an ask made inside a held turn, by that turn's asker before it ends its hold or by a command bound to it, as
-a land asks its ref turn inside its land turn ("A ref turn"). The install waits for that turn to end, and the turn ends
-only after the ask made inside it is served, so the gateway numbers that ask at once, whatever install waits
-(`held_turn_ask_numbered`); parked, the land and the install would each wait for the other with no end. Recorded
-2026-11-16: a land that asked its turn during the gate of the land before it held that turn when the earlier land's
-install began to wait, its ask for the ref turn was parked behind that install, and neither moved for 24 minutes, until
-the land was ended by hand; the install then ran in 40 s. No fence meets such an ask, since a fence is set only when no
-queue holds a ticket. A process a bound command starts holds no turn ("Land turns"), so its ask comes from outside and
-is parked. So no ask from outside lengthens an install's wait: it is fenced once the tickets queued when it asked, and
-the turns their holders took inside them, have ended, however many lands ask meanwhile
-(`waiting_install_numbers_no_ask`, `install_fenced_when_queue_empties`, "Land-turn laws"). Its command runs under that
-fence and holds it until it exits: the after-land install runs `setup` that way, and setup's own read under the slot
-finds no ticket, since a parked ask is none, and fences again. A waiting install whose connection closes leaves the
-wait. A gateway that refuses the waiting form, a build from before it, is said, and the command runs unfenced, its
-`setup` reading the turns as before. Recorded 2026-11-10: land 124380eca9's after-land install, which deferred whenever
-it found a turn held or queued, deferred at 12:16, 12:48 and 13:17Z, each rerun losing the gap to the next land's ask
-(`laws/land_turn_open.bend`). Once no install waits and no fence holds, the parked asks are numbered in the order they
-arrived, and each asker is told its turn on the connection it asked on (`parked_asks_enter_in_order`). A parked asker —
+land-turn actor answers it in one step: every queue, and, when every ticket in every queue is fenced (including when no
+queue has a ticket), `"fenced":true`, every queue then fenced until that connection closes
+(`fence_only_when_all_fenced`, `free_read_fences`). A read that finds any unfenced ticket sets no fence
+(`"fenced":false`), and the install refuses naming each unfenced holder. An install may instead ask the gateway to fence
+live turns for it: `cowshed gateway await-turns -- <cmd…>` asks
+`{"op":"land-turns","abandonedSinceUnixMs","fence":"wait"}` over a connection it keeps open. When every ticket in every
+queue is already fenced (or no queue has a ticket), the actor fences at once and answers as it answers the read;
+otherwise it answers every queue with `"fenced":false`, records the install as waiting and heartbeats while it waits
+("Deadlines"), and immediately sends `{"turn":"fence"}` on the connection of every unfenced resumable ticket whose asker
+is still live (held and queued alike). A ticket whose asker has already ended or exited (held only by bound commands)
+has no live asker to acknowledge and is already fenced. A legacy ticket (asked without `"resumable":true`) is never sent
+`{"turn":"fence"}` — an older client treats any unexpected line on a held turn as a lost turn and signals its gate — so
+the install still waits for any legacy ticket to end. Each resumable asker finishes any in-flight `bind` or `end` step
+and replies `{"step":"fenced"}` within one heartbeat (`HEARTBEAT`, 5 s, "Deadlines"), leaving its running gate or
+command untouched; a resumable asker that does not acknowledge within one heartbeat is logged on stderr and stays
+unfenced (never restarted under). In the step that leaves every ticket in every queue fenced — the last live asker's
+`{"step":"fenced"}`, a departure, or the last unfenced ticket's last bound command exiting — the actor fences every
+waiting install and answers each every queue with `"fenced":true`, without waiting for fenced tickets to end
+(`install_fenced_when_all_turns_fence`).
+
+While an install waits or a fence holds, an ask follows three cases:
+
+1. **Fence held (`f > 0`).** Every ask from outside every unfenced held turn — bounded or non-bounded — is parked: it is
+   answered `{"turn":"fenced"}`, never numbered, and its connection is kept open (`fenced_ask_parked`).
+2. **Install waiting with no fence held (`w > 0, f = 0`).** Every non-bounded ask from outside every unfenced held turn
+   is parked (`waiting_install_numbers_no_ask`), while a bounded ask (`"class":"bounded"`, "Land turns") from outside is
+   numbered at once when some queue (unfenced or fenced) still holds a non-bounded ticket
+   (`waiting_install_numbers_a_bounded_ask_behind_a_land`) and parked once only bounded tickets remain, so a waiting
+   install waits at most one bound past the last non-bounded ticket (`install_delay_is_one_bound`).
+3. **Inside an unfenced held turn.** An ask made inside an unfenced held turn — by that turn's asker before it fences or
+   ends its hold, or by a command bound to an unfenced turn, as a land asks its ref turn inside its land turn ("A ref
+   turn") — is numbered at once whatever installs wait or fences hold (`held_turn_ask_numbered`); parked, the land and
+   the install would each wait for the other with no end. A fenced ticket asks from outside
+   (`a_fenced_ticket_asks_from_outside`), and a process a bound command starts holds no turn ("Land turns"), so its ask
+   comes from outside and follows cases 1 and 2.
+
+Recorded 2026-11-16: a land that asked its turn during the gate of the land before it held that turn when the earlier
+land's install began to wait, its ask for the ref turn was parked behind that install, and neither moved for 24 minutes,
+until the land was ended by hand; the install then ran in 40 s. So no non-bounded ask from outside lengthens an
+install's wait, and no bounded ask enters once the last non-bounded ticket has left: the install is fenced once every
+resumable ticket has fenced within one heartbeat and any legacy ticket (plus any bounded tickets admitted while a
+non-bounded ticket remained) has ended (`waiting_install_numbers_no_ask`, `install_delay_is_one_bound`,
+`install_fenced_when_all_turns_fence`, "Land-turn laws"). Its command runs under that fence and holds it until it exits:
+the after-land install runs `setup` that way, and setup's own read under the slot finds every ticket fenced (a parked
+ask is no ticket) and fences again. A waiting install whose connection closes leaves the wait (`TWaitLeave`), and
+`{"op":"land-turns-withdraw"}` (`cowshed gateway withdraw-install`) withdraws every install still waiting in the same
+actor turn (`TWaitLeave` per waiting install, never touching an install that already holds a fence): the op answers
+`{"ok":true,"withdrawnInstalls":[{pid?,waitingUnixMs,waitedMs}]}`, tells each withdrawn waiting install
+`{"ok":true,"withdrawn":true,"withdrawnByPid":<pid>}` and closes its connection, and admits parked asks in arrival order
+at once once no install waits and no fence holds. A withdrawn `await-turns` runs nothing, writes nothing to stdout,
+reports `"the install's wait for the land turns was withdrawn by <pid>; nothing ran"` on stderr and exits 103
+(`Conflict` wrapper code); `tooling/land-install.sh` classifies exit 103 with empty stdout as withdrawn and records
+`deferred` with its rerun command, exiting 0, so a later rerun re-judges readiness and waits in order again. A gateway
+that refuses the waiting form, a build from before it, is said, and the command runs unfenced, its `setup` reading the
+turns as before. Recorded 2026-11-10: land 124380eca9's after-land install, which deferred whenever it found a turn held
+or queued, deferred at 12:16, 12:48 and 13:17Z, each rerun losing the gap to the next land's ask
+(`laws/land_turn_open.bend`). Once no install waits and no fence holds without a restart, the gateway sends
+`{"turn":"unfenced"}` to each fenced ticket whose connection is still open so it resumes in place without reconnecting
+(`unfence_clears_fenced`), and the parked asks are numbered in the order they arrived, behind every ticket already
+queued, each asker told its turn on the connection it asked on (`parked_asks_enter_in_order`). A parked asker —
 `land-turn`, a declared land, a ref-turn writer — says it waits behind an install and keeps reading; one whose
 connection the gateway closes, as the install's restart drains it, waits for the install slot, as a land step does, and
 asks again of the gateway the install leaves, and a fence it meets again is waited for the same way, since only an
 install's open connection holds one. An ask whose connection is refused while an install holds the slot waits the same
 way. The install holds the read's connection until the restart's drain closes it, which lifts the fence with the gateway
-that held it. An install that restarts nothing after its read lifts the fence before it lets the slot go: it ends the
-read and waits for the gateway's end of file, which the gateway writes once the fence is lifted, so no ask made after
-the slot is free meets it. `cowshed gateway status` reads the turns without the fence. The model is
-`laws/install_restart.bend` with `fenced` set, where no restart cuts a turn (`fenced_restart_never_cuts_a_turn`), kills
-an admitted gate (`fenced_restart_never_kills_an_admitted_gate`) or refuses an ask
-(`fenced_restart_never_refuses_an_ask`) in any interleaving, and its unfenced counterexamples
-(`laws/install_restart_open.bend`) are this schedule; the queue's side is in "Land-turn laws".
+that held it while the drain's handoff snapshot carries every fenced ticket to the replacing gateway ("Land turns"). An
+install that restarts nothing after its read lifts the fence before it lets the slot go: it ends the read and waits for
+the gateway's end of file, which the gateway writes once the fence is lifted, so no ask made after the slot is free
+meets it. `cowshed gateway status` reads the turns without the fence. The model is `laws/install_restart.bend` with
+`fenced` set, where fenced tickets survive the restart (`restart_keeps_fenced_tickets`) and resume once the new gateway
+serves (`a_fenced_gate_survives_restart_and_resumes`), and no restart cuts a turn (`fenced_restart_never_cuts_a_turn`),
+kills an admitted gate (`fenced_restart_never_kills_an_admitted_gate`) or refuses an ask
+(`fenced_restart_never_refuses_an_ask`) in any interleaving; its unfenced counterexamples
+(`laws/install_restart_open.bend`) are the 2026-10-28 schedule, and the queue's side is in "Land-turn laws".
 
 **A land step waits for an install in progress.** A land is several cowshed commands with none running between them:
 measured 2026-10-20, an install found no gate running as a land's first gate ended and restarted the gateway as its host
@@ -335,13 +447,20 @@ the install is done, with its own arguments, keeping its pid, working directory,
 so on stderr. A step that did not wait, or a refusal of any other kind, is returned as it is. That covers more than the
 wait: what the stable name names is read as a land step begins, and any land step refused as another build once an
 install has replaced that copy goes on as the installed cowshed the same way; one that goes on reads the stable name
-afresh, so it never goes on as the same copy twice. The one stretch of a declared land an install can restart the
-gateway in is before its turn, from the step's start to its ask, since no install restarts the gateway while any queue
-holds a ticket ("The read fences the turns", `fence_only_when_free`). A daemon that became another build there would
-refuse the land at its first supervisor, after its fast-forward, so a declared land asks the daemon's build once it
-holds its turn (`require_same_build`) and, when it is another, ends its turn before anything moves and goes on as the
-installed cowshed, which lands from its preflight again
-(`directory_a_declared_land_whose_daemon_became_another_build_before_its_turn_moves_nothing_substrate_lifecycle`). A
+afresh, so it never goes on as the same copy twice. The stretch of a declared land before its turn — from the step's
+start to its ask — may meet a daemon that became another build: a daemon of another build would refuse the land at its
+first supervisor, after its fast-forward, so a declared land asks the daemon's build once it holds its turn
+(`require_same_build`) and, when it is another, ends its turn before anything moves and goes on as the installed
+cowshed, which lands from its preflight again
+(`directory_a_declared_land_whose_daemon_became_another_build_before_its_turn_moves_nothing_substrate_lifecycle`). An
+install can also restart the gateway onto another build _during_ a held turn once the turn has fenced ("The read fences
+the turns"). **Throughput first:** the declared gate proved the repository's tree, and the cowshed build that runs step
+5 (fast-forward, build-volume adoption, target shell refresh and retire) does not change what was proven, so re-running
+a full gate for a daemon upgrade is redone work. Therefore, after a resume that crossed a build change (discovered once
+the gate passes and before step 5's fast-forward), the land runs the installed cowshed's step 5 as a **bound child of
+its held turn** (`bind_at_exec`), passing the land's recorded proof (the gated head and its verdict) explicitly; that
+child never re-derives the proof. If the installed build refuses that proof's format, it refuses by name and the land
+fails closed through the lost-turn path; it never silently re-gates (02_workspaces.md "A declared land", step 5). A
 daemon connection refused later in the step, while an install holds the slot, is that install restarting the daemon — a
 positive signal — so it waits for the install and connects once more to the daemon the install started; a refusal with
 no install holding the slot is returned as it is. An install that restarted the gateway — `gateway start` and `setup`'s
@@ -356,46 +475,49 @@ supervisor's socket alone once the job is admitted, and the manager starts the s
 exec running across a restart ends with its output and status delivered, and the next gateway recovers the supervisor
 and serves its next ensure from it
 (`host_controller_an_exec_runs_across_a_gateway_restart_and_its_end_reaches_its_client`, which also drains it as an
-install's gateway of another build does). The guard against a restart between two of a land's commands is the land's
-turn, and the guard against a restart between an install's read of the turns and a land's ask is the read's fence ("The
-read fences the turns"). Status reads the slot without taking it.
+install's gateway of another build does). The guard against a restart cutting a land between its commands is the land's
+fenced, resumable turn, and the guard against a restart between an install's read of the turns and a land's ask is the
+read's fence ("The read fences the turns"). Status reads the slot without taking it.
 
-**An install needs no manual pause.** The fence keeps a restart out of every held or queued turn, an exec in flight
-survives a restart with its result delivered, and a land the install overtook before its turn ends its turn unmoved and
-goes on as the installed cowshed ("A land step waits for an install in progress"). So the after-land install waits for
-the turns in its order, before the slot, and runs once the gateway has fenced them for it ("The read fences the turns"),
-with no announcement, and records itself as an `installed` event in the land's `lands.log` (02_workspaces.md, "A
-declared land", step 6). The one window left, between a land's turn and its after-land job, is named in that job's
-`push-failed` record with the command to run by hand.
+**An install needs no manual pause.** Resumable held and queued turns fence within one heartbeat and survive the restart
+with their gates running, an exec in flight survives a restart with its result delivered, and a land the install
+overtook before its turn ends its turn unmoved and goes on as the installed cowshed ("A land step waits for an install
+in progress"). So the after-land install waits for the turns to fence in its order, before the slot, and runs once the
+gateway has fenced them for it ("The read fences the turns"), with no announcement, and records itself as an `installed`
+event in the land's `lands.log` (02_workspaces.md, "A declared land", step 6). An after-land submit refused as another
+build after an install replaced the stable name goes on as the installed cowshed over the written request ("A land step
+waits for an install in progress"); any other refusal, or a failed hand-off, is named in `push-failed` with the command
+to run by hand.
 
 `land --preflight` only reads the pre-check fences (02_workspaces.md): it is not a land step, waits for no install,
 requires no matching daemon build and never re-execs the installed cowshed.
 
 <a id="smoo/cowshed!n/land-installs-after-turn"></a>**A land installs its own cowshed after its turn.** A land that
 changed cowshed, or a project it depends on (Nx's affected set over the land's commits, and the root `Cargo.lock`, which
-Nx attributes to the root project alone), leaves the host running the build before it, and cannot install that build
-from inside its own turn: an install refuses while any land holds its turn, the installing land's included.
-`tooling/land-install.sh <before> <head>` therefore runs once the turn has ended, and takes no land turn of its own: the
-land never waits for its after commands, so an install that held the turn would make the next land wait for its build
-(02_workspaces.md "A declared land", step 6). It builds the release CLI (`cli-arm64-macos` or `cli-x64-macos`,
-`production`) and the Nx cache server bundle in the stable build shed `land-install`, through `cowshed exec --host`. The
-shed is forked once (`cowshed fork --ref`), and every later install re-points it to `<head>` with
-`cowshed rebase land-install --onto <head>`, which refuses a dirty tree by name; the install is then recorded `failed`
-naming why, and so is a head the shed already stands past, because a rebase never moves a shed back. A re-point can
-change the shed's `.envrc`, which direnv trusts by path and content, so before the build the install applies the rule
-the land gate applies to a workspace's (`tooling/land-envrc.sh`): an `.envrc` byte-identical to main's approved one is
-approved with `direnv allow`, one the operator already approved by hand runs as it is, and any other is recorded
-`failed` naming the file and the `direnv allow` that approves it, and nothing is built. The shed is never removed, so
-its build volume stays warm and every release build after the first is incremental, and an install needs neither a fork
-nor an `rm`. Building there, main stands still, no land's fast-forward or build races it, and no land waits for it.
-Readiness, which is no other install holding the install slot, is judged before the build, by the installed cowshed's
-`gateway status`, and again before `setup`: an install that is not ready builds nothing, and is deferred (unverified,
-when the status cannot be read) with the command that reruns the script. A land turn held or queued is no reason to
-defer: the install waits for it in order (below). It stages both from the shed's outputs in
-`.cache/cowshed-release/<head>/` laid out as a distribution (`<package>/dist/bin/<platform>/cowshed`, the server under
-`<package>/node_modules`, where setup looks for it): the debug build every land replays into `dist/bin` replaces the
-release binary there, and a stage is the copy whose path an operator is told to run until three newer stages exist, each
-newer install superseding it. The shed's re-point, build and stage run under the release lock
+Nx attributes to the root project alone), leaves the host running the build before it, and installs that build after its
+own turn ends rather than inside it: an install refuses while an unfenced land holds its turn, and running the build
+outside the turn ensures the next land does not wait for it. `tooling/land-install.sh <before> <head>` therefore runs
+once the turn has ended, and takes no land turn of its own: the land never waits for its after commands, so an install
+that held the turn would make the next land wait for its build (02_workspaces.md "A declared land", step 6). It builds
+the release CLI (`cli-arm64-macos` or `cli-x64-macos`, `production`) and the Nx cache server bundle in the stable build
+shed `land-install`, through `cowshed exec --host`. The shed is forked once (`cowshed fork --ref`), and every later
+install re-points it to `<head>` with `cowshed rebase land-install --onto <head>`, which refuses a dirty tree by name;
+the install is then recorded `failed` naming why, and so is a head the shed already stands past, because a rebase never
+moves a shed back. A re-point can change the shed's `.envrc`, which direnv trusts by path and content, so before the
+build the install applies the rule the land gate applies to a workspace's (`tooling/land-envrc.sh`): an `.envrc`
+byte-identical to main's approved one is approved with `direnv allow`, one the operator already approved by hand runs as
+it is, and any other is recorded `failed` naming the file and the `direnv allow` that approves it, and nothing is built.
+The shed is never removed, so its build volume stays warm and every release build after the first is incremental, and an
+install needs neither a fork nor an `rm`. Building there, main stands still, no land's fast-forward or build races it,
+and no land waits for it. Readiness, which is no other install holding the install slot, is judged before the build, by
+the installed cowshed's `gateway status`, and again before `setup`: an install that is not ready builds nothing, and is
+deferred (unverified, when the status cannot be read) with the command that reruns the script. A land turn held or
+queued is no reason to defer: the install waits for it in order (below). It stages both from the shed's outputs in
+`.cache/cowshed-release/<head>/` laid out as a distribution (`<package>/dist/bin/<platform>/cowshed` with the root
+helper `cowshed-helper` beside it, without which setup installs nothing (09_substrates.md, "Install and privilege"), the
+server under `<package>/node_modules`, where setup looks for it): the debug build every land replays into `dist/bin`
+replaces the release binary there, and a stage is the copy whose path an operator is told to run until three newer
+stages exist, each newer install superseding it. The shed's re-point, build and stage run under the release lock
 (`.cache/cowshed-release.lock`), which orders installs as the install slot does: no land turn orders two after-jobs, so
 a second install waits in line for the first, never moves the shared shed under its build, and finds the stage already
 whole when the first built its head; only after-jobs take it, so no land waits on it, and removing the `*.partial` a
@@ -403,20 +525,24 @@ crashed run left is safe only under that lock. It asks the staged build's `docto
 administrator authorization (its host-storage findings come from the plan setup executes, and it errs toward asking) and
 `gateway status` whether another install holds the install slot. It runs the staged `setup` once, in main's devenv
 (setup installs the PATH it runs under, and its discovery runs cargo), only when neither says otherwise, under
-`cowshed gateway await-turns`: every land queued when the install asked ends its turn first, a land that asks meanwhile
-waits behind the install, and `setup` runs once the gateway has fenced the turns for it ("The read fences the turns"),
-so a busy land queue cannot starve it. A refusal `setup` still answers is an install that took the slot first: the
-install waits in order once more, and a second refusal is classified by a fresh status, which names a land turn's holder
-or another install holding the slot. Every outcome is one line on stdout,
+`cowshed gateway await-turns`: every resumable land queued when the install asked fences within one heartbeat (and any
+legacy non-resumable ticket ends first), a land that asks meanwhile waits behind the install, and `setup` runs once the
+gateway has fenced the turns for it ("The read fences the turns"), so a busy land queue cannot starve it and a long gate
+does not stall it. A refusal `setup` still answers is an install that took the slot first: the install waits in order
+once more, and a second refusal is classified by a fresh status, which names a land turn's holder or another install
+holding the slot. Every outcome is one line on stdout,
 `<UTC time> <commit> install attended|unverified|deferred|installed|failed|skipped`, and the first three carry the exact
 command, which enters that devenv too: to run by hand (`attended`, `unverified`) or to rerun once the named work has
-ended (`deferred`). An install is deferred only for another install holding the slot or a status it cannot read; it
-waits for the land turns in order, before the slot and never under it; the operator's land-status record holds a
-deferred install for whoever watches that record. An install the after-step makes is said in the land's own `lands.log`
-as well: the after-land job reads the stable name it runs as before and after each after command, and records an
-`installed` line carrying the new copy's SHA-256 and its build record's commit (02_workspaces.md "A declared land", step
-6), through the writer of the land's other events. Recorded 2026-11-10 03:14:20Z: a land's after-step installed cowshed
-and restarted the gateway, and only that after-step's own log said so.
+ended (`deferred`); a `failed` setup names the same rerun, whose stage is already whole. The script exits 1 after a
+`failed` line and 0 after every other, so the after-land job's `after-exited` record (02_workspaces.md "A declared
+land", step 6) says a failed install as failed beside the landed head, which stays landed, and the job runs its next
+command and push as it would anyway. An install is deferred only for another install holding the slot or a status it
+cannot read; it waits for the land turns in order, before the slot and never under it; the operator's land-status record
+holds a deferred install for whoever watches that record. An install the after-step makes is said in the land's own
+`lands.log` as well: the after-land job reads the stable name it runs as before and after each after command, and
+records an `installed` line carrying the new copy's SHA-256 and its build record's commit (02_workspaces.md "A declared
+land", step 6), through the writer of the land's other events. Recorded 2026-11-10 03:14:20Z: a land's after-step
+installed cowshed and restarted the gateway, and only that after-step's own log said so.
 
 **An install never refuses a client connection.** A restart closes every workspace listener until the next gateway's
 startup pass restores its session (5 s and more), and a stock client cannot wait for that: measured 2026-10-20, an
@@ -471,47 +597,97 @@ minutes; the train's only output meanwhile was watchdog `QUEUED` records. So
 exits with the command's status (128 plus the signal for a signalled one; SIGINT, SIGTERM and SIGHUP are passed on to
 the command, and the turn is held until the command really ends).
 
-The queues are the gateway's state, never files (2026-10-26). Measured 2026-10-25 and 2026-10-26: with each ticket a
-file held through an inherited `flock(2)` description, the image cleanup's deletion children inherited a land's ticket
-and kept its turn held after the land had ended, `gateway status` listed tickets whose pids had exited, still locked by
-whatever had inherited them, and a second land waited 19 s for a `sleep 20` the first land's command had left running.
-So a land asks the gateway over a connection of its own to the control socket,
-`{"op":"land-turn","repo","workspace","command"}`. One actor keeps every repository's queue: it names the asker by the
-kernel's identity of the connection's peer, and numbers each ticket itself as the ask reaches it, so a ticket's number
-is its place and no ask that arrived later takes the turn ahead of one that arrived first. The first ticket of a
-repository holds its turn. A waiting land is answered `{"turn":"queued","ticket","holder","ahead"}` when it asks and
-whenever its queue changes, and `{"turn":"held","ticket"}` once the turn is its own; an ask from outside every held turn
-that meets an install waiting for the turns or fencing them is answered `{"turn":"fenced"}` and parked, then told its
-turn on that same connection once the gateway numbers it ("The read fences the turns"). A turn is held by processes,
-never by descriptors: by its asker until the asker ends its hold (`{"step":"end","outcome"}`), closes the connection or
-exits, and by each command bound to it (`{"step":"bind","pid"}`, answered `{"turn":"bound","pid"}`) until that command
-exits. A command binds itself: its asker arms it so that, between its fork and its exec, the child writes the bind step
-naming its own pid on the asker's connection, which it shares until its exec closes it, and the asker reads the answer
-once the spawn has returned. The gateway reads that step before the asker's end, which follows it on the connection, and
-after the asker's exit it reads the connection on to its end of file, which comes once every copy is closed: so a land
-killed at any moment after the fork leaves its command holding the turn, and one killed before it started none (measured
-2026-10-26 in review: a land killed between spawning its gate and binding it left the gate running outside the turn).
-The gateway watches every one of those exits (`ExitWatch`: `NOTE_EXIT`, a pidfd), never polls, and follows a bound
-command across its execs by the kernel's identity of the process (Darwin's unique id, which an exec keeps while it
-renews the pid version). A watch that fails is armed again once, on that same life, never on its bare pid, so a later
-process given the pid holds nothing; one that fails again leaves the command holding the turn until the gateway
-restarts, said on stderr, since a command that may still run is never taken for exited. The turn passes on once the last
-holder has ended: the next ticket is told at once that it holds the turn, each other how many are ahead and who holds
-it. Nothing a bound command starts holds the turn, whatever descriptors it inherits. A waiter that leaves, closed or
-killed, leaves the queue, and nobody behind it waits for it. A turn is asked only over the Unix control socket, whose
-peer the kernel names; the gateway refuses one asked over TCP. A waiting land says on stderr how many lands are ahead
-and who holds the turn — its workspace, its pid, the pids of the commands bound to it and when it asked — when it starts
-waiting, whenever the land ahead changes, and every 90 s between (the land watchdog's cadence), from the gateway's
-answers alone, and how long it waited once the turn is its own. `--gateway-socket <path>` names another gateway's queue
-than the host's, as for `disk-command`.
+The live queues are the gateway's state, never `flock(2)` lock files (2026-10-26); across a planned gateway drain,
+fenced tickets survive in one atomic handoff snapshot beside the control socket (below). Measured 2026-10-25 and
+2026-10-26: with each ticket a file held through an inherited `flock(2)` description, the image cleanup's deletion
+children inherited a land's ticket and kept its turn held after the land had ended, `gateway status` listed tickets
+whose pids had exited, still locked by whatever had inherited them, and a second land waited 19 s for a `sleep 20` the
+first land's command had left running. So a land asks the gateway over a connection of its own to the control socket,
+`{"op":"land-turn","repo","workspace","command","class"?,"resumable"?}`. `class`, when present, is `"bounded"`:
+`cowshed doc-commit` asks bounded, while a declared land, its ref fence (numbered inside its unfenced held land turn by
+`held_turn_ask_numbered`), and `cowshed land-turn` never do. `"resumable":true` opts into fencing and restart survival
+(an older client that omits `"resumable"` is treated as `false`: never sent `{"turn":"fence"}`, so an upgrade never
+breaks an in-flight legacy land). One actor keeps every repository's queue: it names the asker by the kernel's identity
+of the connection's peer (`Life`: pid plus Darwin `p_uniqueid`, or pid plus Linux `/proc/<pid>/stat` `starttime`
+verified under its `pidfd`, fenced by the host's boot session), and numbers each ticket itself as the ask reaches it, so
+a ticket's number is its place and no ask that arrived later takes the turn ahead of one that arrived first. When a
+resumable ticket is numbered, the actor mints a 32-byte cryptographically random resume token (encoded as unpadded
+base64url), delivers it once on the asker's first numbered answer (`Held` or `Queued`), and stores only `SHA-256(token)`
+in memory and in the handoff snapshot — never on `Ticket`, so neither waiters nor `gateway status` ever see another
+land's token. The first ticket of a repository holds its turn. A waiting land is answered
+`{"turn":"queued","ticket","holder","ahead"}` when it asks and whenever its queue changes, and
+`{"turn":"held","ticket"}` once the turn is its own; an ask from outside every unfenced held turn that meets a fence, or
+meets a waiting install without a non-bounded ticket ahead of a bounded ask, is answered `{"turn":"fenced"}` and parked,
+then told its turn on that same connection once the gateway numbers it ("The read fences the turns"). A bounded ticket
+may stay held for at most the bounded-turn deadline (120 s, "Deadlines") once it takes the turn: at the deadline the
+gateway answers `{"turn":"expired","boundMs"}`, closes the connection, and ends the ticket through the lost-turn path
+below, so its bound commands receive SIGTERM and are reaped within the reap bound and `cowshed doc-commit` fails naming
+the bound. An asker that lies about its class gains at most one bound; its identity stays the kernel peer. A turn is
+held by processes, never by descriptors, and for a resumable turn by its asker's kernel identity plus its resume token
+rather than by one connection: by its asker until the asker ends its hold (`{"step":"end","outcome"}`), closes an
+**unfenced** connection or exits, and by each command bound to it (`{"step":"bind","pid"}`, answered
+`{"turn":"bound","pid"}`) until that command exits. A command binds itself: its asker arms it so that, between its fork
+and its exec, the child writes the bind step naming its own pid on the asker's connection, which it shares until its
+exec closes it, and the asker reads the answer once the spawn has returned. The gateway reads that step before the
+asker's end, which follows it on the connection, and after the asker's exit it reads the connection on to its end of
+file, which comes once every copy is closed: so a land killed at any moment after the fork leaves its command holding
+the turn, and one killed before it started none (measured 2026-10-26 in review: a land killed between spawning its gate
+and binding it left the gate running outside the turn). The gateway watches every one of those exits (`ExitWatch`:
+`NOTE_EXIT`, a pidfd), never polls, and follows a bound command across its execs by the kernel's identity of the process
+(Darwin's unique id, which an exec keeps while it renews the pid version; Linux's pidfd and `starttime`). A watch that
+fails is armed again once, on that same life, never on its bare pid, so a later process given the pid holds nothing; one
+that fails again leaves the command holding the turn until the gateway restarts, said on stderr, since a command that
+may still run is never taken for exited. The turn passes on once the last holder has ended: the next ticket is told at
+once that it holds the turn, each other how many are ahead and who holds it. Nothing a bound command starts holds the
+turn, whatever descriptors it inherits. A waiter that leaves, closed unfenced or killed, leaves the queue, and nobody
+behind it waits for it. A turn and its resume are asked only over the Unix control socket, whose peer the kernel names;
+the gateway refuses either over TCP. A waiting land says on stderr how many lands are ahead and who holds the turn — its
+workspace, its pid, the pids of the commands bound to it and when it asked — when it starts waiting, whenever the land
+ahead changes, and every 90 s between (the land watchdog's cadence), from the gateway's answers alone, and how long it
+waited once the turn is its own. `--gateway-socket <path>` names another gateway's queue than the host's, as for
+`disk-command`.
 
-The queues live as long as the gateway: an install refuses while a turn is held (below), so only a crash loses them. A
-land whose gateway connection closes while it holds the turn has lost it, since not knowing whether another land runs is
-no permission to run beside it. Every holder waits on that loss beside each command bound to it: `land-turn`, a declared
-land's gate, `cowshed doc-commit`'s commands and the ref fence's git are sent SIGTERM and reaped within the reap bound
-("Deadlines"), and the step fails with a wrapper exit code, saying whether the signal reached the command and how it
-ended. A declared land whose turn is lost starts no further rebase or gate, stops once a rebase during which it was lost
-has ended, and one that finds it lost before its fast-forward never fast-forwards.
+**Fencing, handoff snapshot and resume.** When an install waits for the turns ("The read fences the turns"), the gateway
+sends `{"turn":"fence"}` on every unfenced resumable ticket's connection (held and queued). The asker's `Turn` driver
+reads the connection continuously — even while a land runs a step such as `service.land` that does not poll `lost()` —
+finishes any in-flight `bind` or `end`, replies `{"step":"fenced"}` within one heartbeat (`HEARTBEAT`, 5 s), and leaves
+its running gate or command untouched; any later `bind` or `end` waits until the turn resumes or unfences, and the
+gateway refuses a `bind` on a fenced ticket (`fenced_bind_refused`). While fenced on an open connection, the old gateway
+heartbeats every `HEARTBEAT` (5 s); if the install lifts its fence without restarting, the old gateway sends
+`{"turn":"unfenced"}` and the turn continues on that connection. On a planned gateway drain (`Gateway::drain`), before
+control connections are aborted, the land-turn actor freezes — so aborted fenced sockets never trigger `Left` departures
+— and writes one atomic handoff snapshot beside the control socket (`<control-socket-dir>/land-turns-handoff.json`, mode
+0600 inside the 0700 store directory sandboxes cannot reach, written via temp, `sync_all`, and rename). That snapshot is
+the sole authority for re-adoption and records `boot_session`, `numbered`, recent `abandoned`, and every **fenced**
+ticket (held and queued) with its `asker_life`, every bound command's `Life`, and `token_sha256`; unfenced tickets are
+never snapshotted, so an unexpected crash (SIGKILL) writes nothing. Before accepting on the control socket ("Startup
+contract" step 2), the replacing gateway reads the snapshot, discards it if `boot_session` does not match this boot,
+unlinks the file immediately after adoption (so a later crash cannot resurrect old tickets), and re-arms `ExitWatch` on
+every adopted asker's `Life` and every bound command's `Life` (`Life::exit`, with no spawn and no polling). Any bound
+command that exited during the gap (`ProcessExit::Before`) is settled as exited at once; any asker that died during the
+gap has its asker hold cleared (`asker = false`), leaving any live bound command holding the turn until its re-armed
+`ExitWatch` fires, and abandoning/advancing the queue immediately if none remains.
+
+On the asker's side, when the old gateway closes a fenced connection (EOF), the asker waits for the install slot
+(`install.lock`, queued-not-silent, "Deadlines"), then connects to the control socket within `HANDSHAKE` (10 s) and
+sends `{"op":"land-turn-resume","ticket":<number>,"token":"<base64url>"}` within `CONTROL` (5 s). The new gateway proves
+the presenter is the asker by checking both the Unix socket peer's kernel `Life` against the adopted ticket's
+`asker_life` and `SHA-256(token)` against `token_sha256` in constant time; on match it re-attaches the connection,
+clears the ticket's fenced state, and answers `{"turn":"resumed","ticket"}` (or `Held`/`Queued` when its queue place
+changed during the gap), after which normal `bind`, `end`, and future `fence` steps continue.
+
+**What still counts as a lost turn.** Only a fenced restart preserves a turn: a land loses its turn on an **unfenced**
+connection close (a gateway crash or SIGKILL), on a fenced connection whose old gateway falls silent for
+`HEARTBEAT_SILENCE` (15 s) before closing or unfencing, on a reconnect that fails once `install.lock` is free
+(`BLOCKED`, `HANDSHAKE` 10 s expiry, or `CONTROL`/`HEARTBEAT_SILENCE` expiry), on a `land-turn-resume` refused by the
+replacing gateway (missing snapshot, unknown ticket, wrong peer identity, or bad token), or on an installed build
+refusing the explicit step-5 proof format after a build-crossing resume ("A land step waits for an install in
+progress"). Not knowing whether another land runs is no permission to run beside it. Every holder waits on that loss
+beside each command bound to it: `land-turn`, a declared land's gate, `cowshed doc-commit`'s commands and the ref
+fence's git are sent SIGTERM and reaped within the reap bound ("Deadlines"), and the step fails with a wrapper exit
+code, saying whether the signal reached the command and how it ended. A declared land whose turn is lost starts no
+further rebase or gate, stops once a rebase during which it was lost has ended, and one that finds it lost before its
+fast-forward never fast-forwards.
 
 `--outside-lock <file>` names the lock file lands took before every caller asked for turns: the head takes it too, as a
 held lock (02_workspaces.md "Held locks"), keeping the file, so it excludes a land started that way. A legacy process
@@ -552,32 +728,49 @@ waits (`--verdict`):
   queued; nothing asked after it lengthens that wait.
 - **A waiting ticket binds nothing** (`waiting_bind_refused`): a bind of a ticket that does not hold its turn is refused
   and changes no queue.
-- **A fenced ask is parked** (`fenced_ask_parked`): an ask from outside every held turn that meets a fence changes no
-  queue, numbers nothing and keeps the fence.
-- **A waiting install numbers no ask from outside** (`waiting_install_numbers_no_ask`): an ask from outside every held
-  turn that meets a waiting install is parked and changes no queue, so no such ask lengthens the install's wait.
-- **An ask inside a held turn is numbered** (`held_turn_ask_numbered`): an ask whose asker is inside a held turn enters
-  its queue last, numbered one past the last number given, whatever installs wait, and changes neither the waiting
-  installs nor the parked asks. The asker of a ticket that holds its turn is inside it until it ends its hold
-  (`the_holder_asks_inside_its_turn`), and so is a command bound to a turn (`a_bound_command_asks_inside_its_turn`); the
-  asker of a ticket that waits, and every other process, asks from outside.
-- **An install is fenced when the queue empties** (`install_fenced_when_queue_empties`,
-  `install_fenced_when_the_last_command_exits`): the step that ends the last ticket, a departure or a bound command's
-  exit, fences every waiting install. With the two laws before it, an install waits for the tickets queued when it asked
-  and the turns their holders take inside them, and no others, however many lands ask meanwhile.
+- **A fenced ticket binds nothing** (`fenced_bind_refused`): a bind of a ticket that has fenced for an install is
+  refused and changes no queue until the ticket resumes or unfences.
+- **A fenced ask is parked** (`fenced_ask_parked`): an ask from outside every unfenced held turn that meets a fence
+  changes no queue, numbers nothing and keeps the fence.
+- **A waiting install numbers no non-bounded ask, nor a bounded ask once only bounded tickets remain**
+  (`waiting_install_numbers_no_ask`): while an install waits, any non-bounded ask from outside every unfenced held turn
+  — and any bounded ask from outside once no non-bounded ticket remains in the queue — is parked and changes no queue.
+- **A bounded ask enters behind a land while an install waits** (`waiting_install_numbers_a_bounded_ask_behind_a_land`):
+  while an install waits with no fence held and at least one non-bounded ticket (unfenced or fenced) is queued, a
+  bounded ask from outside is numbered at once at the back of its queue, leaving the waiting installs and parked asks
+  unchanged.
+- **An install's remaining wait is at most one bound** (`install_delay_is_one_bound`): once no non-bounded ticket
+  remains while an install waits, no ask from outside — bounded or non-bounded — is numbered before the install fences,
+  so the install waits at most one bound past the last land ticket.
+- **An ask inside an unfenced held turn is numbered** (`held_turn_ask_numbered`): an ask whose asker is inside an
+  unfenced held turn enters its queue last, numbered one past the last number given, whatever installs wait or fences
+  hold, and changes neither the waiting installs nor the parked asks. The asker of an unfenced ticket that holds its
+  turn is inside it until it fences or ends its hold (`the_holder_asks_inside_its_turn`), and so is a command bound to
+  an unfenced turn (`a_bound_command_asks_inside_its_turn`); a fenced ticket (`a_fenced_ticket_asks_from_outside`), a
+  waiting ticket, and every other process ask from outside.
+- **An install is fenced when every live turn has fenced** (`install_fenced_when_all_turns_fence`,
+  `install_fenced_when_queue_empties`, `install_fenced_when_the_last_command_exits`): the step that leaves every live
+  ticket in every queue fenced — the last live asker's `TFenced`, a departure, or a bound command's exit (including
+  emptying the queues) — fences every waiting install without waiting for fenced tickets to end. With
+  `waiting_install_numbers_no_ask` and `install_delay_is_one_bound`, an install waits at most one heartbeat for
+  resumable tickets to fence (plus any legacy non-resumable ticket and at most one bound past the last legacy land for
+  bounded tickets admitted behind it), however many lands ask meanwhile.
 - **Parked asks enter in order** (`parked_asks_enter_in_order`): on the lift of the last fence, with no install waiting,
-  the parked asks are numbered in the order they arrived, each one past the last, behind every ticket already queued.
-- **A fence only on a free queue** (`fence_only_when_free`): a fenced read that finds a ticket sets no fence and changes
-  nothing; one that finds none fences (`free_read_fences`).
+  fenced tickets unmark in place (`unfence_clears_fenced`) and the parked asks are numbered in the order they arrived,
+  each one past the last, behind every ticket already queued.
+- **A fence only when every turn is fenced** (`fence_only_when_all_fenced`): a fenced read that finds any unfenced
+  ticket sets no fence and changes nothing; one that finds every ticket fenced (including an empty queue,
+  `free_read_fences`) fences.
 - **Definedness** (`ask_enters`): an ask with no install waiting and no fence held enters its queue last, numbered one
   past the last number given.
 
 The open twin is `laws/land_turn_open.bend`: `install_read_holds_back_later_asks`, which an install held back only by
 its own read refutes, since the ask after a read that found a ticket is numbered ahead of the install's next read.
 `a_reading_install_is_overtaken_by_every_later_ask` computes the recorded schedule of 2026-11-10, three reads none of
-which fenced, and `a_waiting_install_is_fenced_after_the_ticket_before_it` the same lands meeting a waiting install.
+which fenced, and `a_waiting_install_is_fenced_after_the_ticket_before_it` the same lands meeting a waiting install
+(with `a_held_turn_fences_a_waiting_install_without_ending` showing the turn fencing in place without ending).
 `a_land_takes_its_ref_turn_under_a_waiting_install` computes the schedule recorded 2026-11-16 as the queue meets it now:
-the land's ask inside its turn is numbered, the land ends both turns, and that step fences the install.
+the land's ask inside its unfenced turn is numbered, the land ends both turns, and that step fences the install.
 
 The gateway's `land_turn::laws` runs the model, emitted to Rust, and `Turns` on the same inputs: the model's enumerated
 corpus, its seeded draws and the six repositories' queues recorded from 2026-10-21 to 2026-10-27. After every input it
@@ -615,16 +808,26 @@ run, so its caller starts it in a session of its own, as a land's (above).
 
 **A ticket's life is said.** Measured 2026-10-21: a land queued for 635 s vanished with its agent's session, its log
 stopping mid-wait, and nothing recorded it, so it read as running for half an hour while it did not exist. The gateway
-says each ticket's life on its stderr log, one line per event: asked (with the workspace, pid and command), held (after
-how long), each command bound, and its end: `finished: <outcome>` once its asker ended its hold with how the command
-ended (`exited <code>`, `killed by signal <n>`, `did not start: <reason>`) and every bound command has exited, or
-`abandoned` when its asker went without an end: `it left the queue before its turn`, or
-`it held the turn, and its asker went without ending it` (cowshed failed, was killed or crashed, its session gone). The
-gateway keeps the last 256 abandonments. `cowshed gateway status` asks it, `{"op":"land-turns","abandonedSinceUnixMs"}`,
-and lists each repository's tickets, the holder first, and the tickets abandoned in the last day, as
-`landTurns: [{ repo, tickets: [{ number, pid, workspace, askedUnixMs, command, bound? }], abandoned?: [{ atUnixMs, ticket, reason }] }]`,
-read without taking a turn; a gateway that does not answer `land-turns` lists none, and status says why
-(`landTurnsError`). A gateway that is not running holds no turn.
+says each ticket's life on its stderr log, one line per event: asked (with the workspace, pid, command, and
+`, class bounded` when bounded), held (after how long), each command bound, fenced (for an install), adopted (by a
+replacing gateway, naming any bound command or asker found already gone), resumed (once its asker re-attached with its
+token), unfenced (when an install lifted its fence without restarting), and its end:
+`finished: <outcome> after holding the turn <ms> ms` (plus `, class bounded` when bounded) once its asker ended its hold
+with how the command ended (`exited <code>`, `killed by signal <n>`, `did not start: <reason>`,
+`expired: exceeded bounded-turn deadline (<bound>)`) and every bound command has exited, or `abandoned` (with hold
+duration when it had held the turn, and `, class bounded` when bounded) when its asker went without an end:
+`it left the queue before its turn`, or `it held the turn, and its asker went without ending it` (cowshed failed, was
+killed or crashed, its session gone). The gateway keeps the last 256 abandonments (carried across a planned drain in the
+handoff snapshot). `cowshed gateway status` asks it, `{"op":"land-turns","abandonedSinceUnixMs"}`, without setting a
+fence, and lists each repository's tickets (the holder first), the tickets abandoned in the last day, every install
+currently waiting for the turns to fence (`waitingInstalls?: [{ pid?, waitingUnixMs }]`) and every ask currently parked
+behind a waiting install or a fence (`parkedAsks?: [{ repo, workspace, pid, askedUnixMs, command }]`), as
+`landTurns: [{ repo, tickets: [{ number, pid, workspace, askedUnixMs, command, bound?, fenced? }], abandoned?: [{ atUnixMs, ticket, reason }] }]`
+beside `waitingInstalls?` and `parkedAsks?`, read without taking a turn (never exposing any resume token); in text mode
+it prints each waiting install's pid, since when it has waited, how many tickets it waits for and who holds them (with
+the `cowshed gateway withdraw-install` hint) and each parked ask's repo, workspace, pid, command and asked time. A
+gateway that does not answer `land-turns` lists none, and status says why (`landTurnsError`). A gateway that is not
+running holds no turn.
 
 **Build records and the basis.** A release distribution carries its record beside its binary, `<binary>.build`: the JSON
 `{"commit","commitTime","sha256"}`, the commit `HEAD` names, that commit's committer time (read from that one commit, so
@@ -707,8 +910,15 @@ The HTTP URL base is `http://127.0.0.1:<portBlock.base>` on macOS and exactly `h
 workspace client is configured for a mirror route: bun (its repository's registry), cargo and Go reach their public
 registries through the generic `HTTP_PROXY`/`HTTPS_PROXY` variables (and lowercase equivalents) on `<base>`
 (03_caches.md) — intercepted for npm and crates.io, an opaque tunnel for Go, which sends no credential to plain HTTP. On
-Linux the trusted connector carries these byte streams to the mounted Unix socket; clients never speak HTTP over Unix
-sockets. Endpoint selection and the token still authenticate every request.
+Linux the trusted connector carries these byte streams to the workspace's Unix socket; clients never speak HTTP over
+Unix sockets. Endpoint selection and the token still authenticate every request. A job's environment is one derivation
+on both platforms (`workspace_environment`): the four proxy variables are `http://cowshed:<token>@127.0.0.1:<port>` and
+`NO_PROXY`/`no_proxy` keep loopback direct, where `<port>` is the base of the workspace's recorded block, or 7644 for a
+workspace that records none. `COWSHED_PORT_BASE` and `COWSHED_PORT_BLOCK_SIZE` are exported only for a workspace with a
+block; a Linux job has neither, and a value its caller sourced from another workspace's `.cowshed/env` is withheld from
+it. `.cowshed/env` follows the same rule, so a Linux workspace's file names `http://127.0.0.1:7644/nx` and no port
+block; that address answers only inside a job's namespace, so a host shell outside a job has no Nx remote cache on Linux
+[open].
 
 ### npm registry mirror — eligible requests to an admitted registry
 
@@ -746,7 +956,7 @@ or the checksum database and verifies the database's signed tree.
 
 **This cache is an optimization for cross-shed reuse and never blocks a build.** Every refusal or failure on this route
 reaches the client as a miss (`GET` 404) or not-stored (`PUT` 403). The task then runs, or keeps the result it already
-produced, exactly as it would with no cache. Stock Nx 24.0.3 fails a task on any other status (Busy gateway, below), so
+produced, exactly as it would with no cache. Stock Nx 24.0.6 fails a task on any other status (Busy gateway, below), so
 the gateway never answers or forwards one: drain, a closed audit sink, a stopped actor, a queue bound, a body timeout
 and a backend response head that Nx cannot read are all the method's 404/403. The audit and the log record the cause.
 
@@ -765,18 +975,20 @@ nothing, and no token, principal, transaction or receipt guards it. What it keep
 namespacing, the key charset, atomic first-writer-wins writes, and the eviction bound (03_caches.md, "Nx accepted-task
 artifact service").
 
-**Sheds read; a land writes** (the owner's rulings, 2026-10-10). Every checkout reads its project's results, during
-ordinary iteration as well as adoption. Nx keeps its local artifact cache and task database private to that checkout
-(16_build_volumes.md); this route shares neither path nor live database. The controller wires stock Nx's
-`NX_SELF_HOSTED_REMOTE_CACHE_SERVER` to `<base>/nx`, without a trailing slash, beside
-`NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY=true`, in `.cowshed/env` and in every job's environment (03_caches.md), and no
-access token. The read-only flag is configuration, not authority: the carried Nx 24.0.3 patch makes a read-only client
-answer every store `false` before it builds an archive (patches/README.md, "A shed reads the remote cache and never
-stores"), so work in progress is never stored and never costs an upload; a repository on another declared Nx version is
-read-only only if it carries the same change. The gateway itself would store a shed's `PUT`; nothing configured sends
-one. Every supervisor start rewrites `.cowshed/env` whole, so an existing shed's older file, which exported the retired
-bearer and no flag, carries the flag from the first supervisor start of a build that sets it, and direnv reloads it in
-the shed's host shells.
+**Every checkout reads and stores** (the owner's rulings, 2026-10-25 and 2026-11-10). Every checkout reads its project's
+results, during ordinary iteration as well as adoption, and stores each result it executed that is worth its bytes. Nx
+keeps its local artifact cache and task database private to that checkout (16_build_volumes.md); this route shares
+neither path nor live database. The controller wires stock Nx's `NX_SELF_HOSTED_REMOTE_CACHE_SERVER` to `<base>/nx`,
+without a trailing slash, beside `NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB=1`, in `.cowshed/env` and in every
+job's environment (03_caches.md), and no access token. The bound is configuration, not authority: the carried Nx 24.0.6
+patch makes the client answer a store `false`, before it builds an archive, unless the task took at least that many
+seconds per MiB of its outputs, counting at least one MiB (patches/README.md, "A shed stores what is worth its bytes";
+03_caches.md, "What a checkout stores"). A client without that change does not read the variable and stores every result
+it executes, as stock Nx does: a repository on another declared Nx version is bounded only if it carries the same
+change, and until it does its workspaces store without a bound. The gateway stores any `PUT` the route admits. Every
+supervisor start rewrites `.cowshed/env` whole, so an existing shed's older file, which exported the retired bearer or
+the retired `NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY` flag and no bound, carries the bound from the first supervisor start
+of a build that sets it, and direnv reloads it in the shed's host shells.
 
 The listener or Linux socket selects the workspace, its session selects the project, and only the exact, query-free
 `/nx/v1/cache/{hash}` route reaches that project's backend, so a hash in one project never names another project's
@@ -784,18 +996,22 @@ archive. A hash is one validated Nx task key: 1-128 characters of `[A-Za-z0-9_-]
 uses a task's hash verbatim as its cache key, so this admits stock Nx's decimal hash and any hex, decimal or base64url
 value an executor's custom hasher returns; it excludes `/`, `\`, `.` and `%`, so a key is never a filesystem path or an
 escaped one. A final segment outside it does not name this route and is a 400 `invalid-target`. The gateway forwards
-`GET` and `PUT` to the selected project's backend as `GET`/`PUT /v1/cache/{hash}`; any other method is denied before a
-backend starts or is waited for.
+`GET`, `HEAD` and `PUT` to the selected project's backend as the same method on `/v1/cache/{hash}`; any other method is
+denied before a backend starts or is waited for. `GET` reads an archive, a use; `HEAD` asks only whether one is held,
+possession, which the backend answers from the entry's metadata without reading it or counting it as a use
+(03_caches.md, "Nx accepted-task artifact service"). Stock Nx sends only `GET` and `PUT`; a land's publish sends `HEAD`.
 
 **Publication.** `cowshed land`'s own `--check` publishes after every check passes: it attributes each passed check's Nx
 run from the run summary the check's Nx wrote (16_build_volumes.md, "Land step 7 source capture"), then runs
-`node - <root> <hashes>` with `build_volume/nx_publish.js` on stdin as a gate-class job of the landing workspace. The
-job stores every attributed task result from that checkout's own Nx cache through the workspace's own route: local hits
-as well as executed tasks, since stock Nx stores only what it executed. It first asks for each key with a `GET` whose
-body it cancels at once; a key already stored is counted, never archived or replaced. A missing key's archive is built
-by the job itself, in the layout the stock native `HttpRemoteCache.store` writes but at gzip level 1 (03_caches.md, "Nx
-accepted-task artifact service"), and sent in one plain `PUT`; a `409` counts as already stored. Nx's own client, which
-the read-only flag the job also carries governs, stores nothing here. A task Nx does not cache, or one that failed, is
+`<runtime> - <root> <hashes>`, the runtime of the land's helpers (16_build_volumes.md, Land step 5.3), with
+`build_volume/nx_publish.js` on stdin as a gate-class job of the landing workspace. The job stores every attributed task
+result from that checkout's own Nx cache through the workspace's own route: local hits as well as executed tasks, since
+stock Nx stores only what it executed. It looks the keys up in that cache in chunks of Nx's own batch lookup, then first
+asks the store for each key with a `HEAD`, a membership check that is no use of the archive; a key already stored is
+counted, never archived or replaced. A missing key's archive is built by the job itself, in the layout the stock native
+`HttpRemoteCache.store` writes but at gzip level 1 (03_caches.md, "Nx accepted-task artifact service"), and sent in one
+plain `PUT`; a `409` counts as already stored. Nx's own client, under the bound the job also carries, has stored the
+results worth their bytes by then, and the publish finds those stored. A task Nx does not cache, or one that failed, is
 skipped. The cache never blocks a land: a failed publish is said on stderr with its cause, and the land goes on. A
 declared land's gate (02_workspaces.md, "A declared land") uses `@smoothbricks/nx-plugin`'s emitted `smoo-nx-publish`
 executable, not a repository-local publisher. It captures each invocation's succeeded hashes before another can
@@ -803,13 +1019,13 @@ overwrite the summary, whatever the invocation's verdict, and publishes every li
 its verdict: a red gate publishes each task that succeeded in it as a green gate does, and never one that failed (the
 owner's ruling, 2026-11-10; 03_caches.md, "Nx accepted-task artifact service"). The plugin's cached asset producer
 packages unchanged bytes from the canonical `build_volume/{cache_adapter.js,nx_publish.js}` sources in its own disjoint
-runtime output. Sheds remain read-only. A failed publication is a distinct diagnostic with the cause, never a claim that
-results were stored. `cache_adapter.js` is the one boundary to the checkout's local Nx cache, whose `DbCache` and native
-cache are Nx internals: it declares each Nx version it was read against (23.2.1 and 24.0.3) with the layout it relies on
-— the checkout's `.nx/workspace-data` and `.nx/cache`, and the archive its native `HttpRemoteCache` stores and restores
-— opens the cache through the installed version's entry and checks Nx resolved that layout, and refuses any other
-version by name before it loads Nx. So a land publishes from a repository on either version, and an upgrade requalifies
-the adapter first.
+runtime output. A failed publication is a distinct diagnostic with the cause, never a claim that results were stored.
+`cache_adapter.js` is the one boundary to the checkout's local Nx cache, whose `DbCache` and native cache are Nx
+internals: it declares each Nx version it was read against (23.2.1, 24.0.3 and 24.0.6) with the layout it relies on —
+the checkout's `.nx/workspace-data` and `.nx/cache`, and the archive its native `HttpRemoteCache` stores and restores —
+opens the cache through the installed version's entry and checks Nx resolved that layout, and refuses any other version
+by name before it loads Nx. So a land publishes from a repository on either version, and an upgrade requalifies the
+adapter first.
 
 The existing artifact server is a controller-owned foreground child. The gateway passes `--exit-on-stdin-eof` and
 retains the write end of its stdin pipe; EOF drains the server and releases its store lock. A gateway SIGKILL closes
@@ -825,28 +1041,30 @@ and unavailable FFI has no fallback. A second process must refuse before staging
 proofs pin exclusion and lifetime. Report native macOS proof separately from Linux compile/typecheck coverage.
 
 The gateway preserves the existing self-hosted cache protocol and artifact bytes. `GET` returns 200 for a complete
-artifact or 404 for a miss; `PUT` returns 200 for a stored archive, 409 for an existing key, or 403 for a refusal (the
-backend's full staging budget, or an outage below). An incomplete, interrupted, or evicted artifact is never a
-successful empty restore. Project backend lifecycle and bounded eviction belong to 03_caches.md.
+artifact or 404 for a miss; `HEAD` returns the same 200 (with the archive's length and no body) or 404, and an
+unavailable backend's `HEAD` is a miss as its `GET` is; `PUT` returns 200 for a stored archive, 409 for an existing key,
+or 403 for a refusal (the backend's full staging budget, or an outage below). An incomplete, interrupted, or evicted
+artifact is never a successful empty restore. Project backend lifecycle and bounded eviction belong to 03_caches.md.
 
 **Backend outage.** Before committing a response head, the gateway maps a project's backend startup, health, connect,
-handshake or response-head failure, and any upstream status Nx cannot read (5xx, or anything but `GET` 200/404 and `PUT`
-200/403/409), to a miss (404) for `GET` and a refusal (403) for `PUT`. It audits each as `failed` with classification
-`nx-backend-unavailable` and logs the cause loudly, naming the upstream status. A startup or connection refusal forwards
-no artifact, but an upstream status may arrive after request bytes have already been sent. An outage is never a
-successful read: its 404 is not evidence that a hash is absent and never counts as a hit.
+handshake or response-head failure, and any upstream status the client cannot read (5xx, or anything but `GET`/`HEAD`
+200/404 and `PUT` 200/403/409), to a miss (404) for `GET` and `HEAD` and a refusal (403) for `PUT`. It audits each as
+`failed` with classification `nx-backend-unavailable` and logs the cause loudly, naming the upstream status. A startup
+or connection refusal forwards no artifact, but an upstream status may arrive after request bytes have already been
+sent. An outage is never a successful read: its 404 is not evidence that a hash is absent and never counts as a hit.
 
 **Busy gateway.** Nx requests wait under the gateway's queued-request bounds whether their backend is starting or
 `Ready`. A full queue is an audited `limited` `nx-queue-limited` 404/403 and an expired queue wait an audited
-`timed-out` `queue-timeout` 404/403, never a 429 or 504. Stock Nx 24.0.3 retries no `GET`, ignores `Retry-After`, and
-reads every status but `GET` 200/404 and `PUT` 200/403/409 as a fatal misconfiguration (`native/cache/errors.rs`
-`convert_response_to_error`). The carried patch reads only a 5xx among them as the client's own outage ("The client
-half", above); every other status stays fatal. So a busy gateway answers what a cache may always answer, not served now,
-and records why in its audit. Like an outage, that 404 is not evidence of absence and never counts as a hit. The price
-is work, not failure: a lookup wave wider than the queue re-runs its refused tasks, even ones the cache holds, and a
-refused `PUT` is not stored. That extra work is the designed cost of a busy gateway, not a regression. Drain and audit
-fail-closed keep their own audit status and classification, not a backend outage's, but answer the same 404/403.
-Unsupported Nx methods are denied before starting or waiting for a backend.
+`timed-out` `queue-timeout` 404/403, never a 429 or 504. Stock Nx 24.0.6 retries no `GET`, ignores `Retry-After`, and
+reads every status but `GET` 200/404 and `PUT` 200/403/409 (a land's publish reads `HEAD` as `GET`) as a fatal
+misconfiguration (`native/cache/errors.rs` `convert_response_to_error`). The carried patch reads only a 5xx among them
+as the client's own outage ("The client half", above); every other status stays fatal. So a busy gateway answers what a
+cache may always answer, not served now, and records why in its audit. Like an outage, that 404 is not evidence of
+absence and never counts as a hit. The price is work, not failure: a lookup wave wider than the queue re-runs its
+refused tasks, even ones the cache holds, and a refused `PUT` is not stored. That extra work is the designed cost of a
+busy gateway, not a regression. Drain and audit fail-closed keep their own audit status and classification, not a
+backend outage's, but answer the same 404/403. Unsupported Nx methods are denied before starting or waiting for a
+backend.
 
 **Backend lifecycle isolation.** Each repository's backend is supervised by a per-repository lifecycle state
 (`Starting`, `Ready`, `Failed { retry_after }`, or `Clearing`) held by the actor; backend startup, readiness waiting and
@@ -875,10 +1093,11 @@ commits a success head, the gateway keeps `200` and cannot change it. A body tha
 ends early, and its audit event is `failed` with classification `nx-transfer-failed`, never a hit or a completed read. A
 client must treat a short body as a failed read; the gateway stages and buffers nothing to hide the cut.
 
-**A shed never uploads.** Stock Nx 24.0.3's `native/cache/http_remote_cache.rs` has no read-only option: its `store`
-first builds an in-memory gzip tar archive, then attempts `PUT`, and `skipRemoteCache` disables reads too. The carried
-patch's read-only client (Sheds read; a land writes, above) answers every store before that archive exists, so a shed's
-run costs its project cache lookups only. Measure lookups and a land's publication separately (13_telemetry.md).
+**A shed uploads only what is worth its bytes.** Stock Nx 24.0.6's `native/cache/http_remote_cache.rs` has no store
+policy: its `store` first builds an in-memory gzip tar archive, then attempts `PUT`, and `skipRemoteCache` disables
+reads too. The carried patch's bounded client (Every checkout reads and stores, above) answers a store it refuses before
+that archive exists, so a shed's run costs its project cache lookups and one archive and `PUT` per result the bound
+keeps. Measure lookups, a checkout's own stores and a land's publication separately (13_telemetry.md).
 
 ### `/sim/` — personal-session simulator broker (posture B)
 
@@ -982,8 +1201,13 @@ on the control plane. The Unix accept loop records listener failure, unreadable 
 connection-capacity refusal, connection-task failure and shutdown; an admission refusal is never a silent return.
 
 Workspace sessions are installed and removed over the control plane, and the gateway's session table is a cache of host
-inventory, never an authority. Each session carries its workspace's effective grant revision, which every grant change
-and every attach advances. An install must exceed the revision of its identity's installed session or tombstone — a
+inventory, never an authority. <a id="smoo/cowshed!n/every-attach-advances"></a>Each session carries its workspace's
+effective grant revision, which every grant change and every attach advances. The process that attaches advances it,
+under the workspace's image lock and before it mounts, from the record as it stands then: one that dies between the two
+leaves an advance nothing attached for, which costs a reinstall, where the other order would leave a mount no revision
+recorded, fenced by its session's tombstone. A verb that finds the workspace mounted under the lock attached nothing and
+advances nothing, whatever it read before it waited, and a defragment or resize that puts a workspace back on its mount
+attaches it like any other. An install must exceed the revision of its identity's installed session or tombstone — a
 removal leaves its revision behind as a tombstone — and a removal must name the installed revision; either refusal is
 `revision-fence`, and a removal of a session that is already gone is `not-installed`. Only installed sessions count
 against `max_sessions`; tombstones count against no limit and live until the gateway process ends, as every fork,
@@ -1067,17 +1291,18 @@ read or write clipped to the wait's bound, and no socket timeout option, since D
 has shut down and a kernel timeout restarts on every partial read. Both name the peer by the pid the kernel reports for
 the connection (`peer_pid`: `LOCAL_PEERPID` on Darwin, `SO_PEERCRED` on Linux), never by who owns the socket path.
 
-| class       | covers                                                                                                                                                                                             | bound |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
-| control     | connecting to a running daemon and sending it one request                                                                                                                                          | 5 s   |
-| handshake   | connecting to a peer that should be running, and its hello                                                                                                                                         | 10 s  |
-| reap        | a child's exit once its pipes closed or it was killed                                                                                                                                              | 5 s   |
-| ffi         | the image lease a disk-image command holds for its run                                                                                                                                             | 120 s |
-| ffi         | one launchctl print or bootstrap                                                                                                                                                                   | 10 s  |
-| ffi         | a launchctl bootout of an agent whose exit timeout is ET                                                                                                                                           | ET+1  |
-| ffi         | a launchctl kickstart -k of that agent                                                                                                                                                             | ET+11 |
-| ffi         | one codesign signature or verification of the host binary                                                                                                                                          | 10 s  |
-| remote-http | one request to GitHub, Forgejo or the npm registry, or one `gh` command that makes one, through its whole answer; a stream read as it arrives waits at most this long for each read, with no total | 17 s  |
+| class        | covers                                                                                                                                                                                             | bound |
+| ------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----- |
+| control      | connecting to a running daemon and sending it one request                                                                                                                                          | 5 s   |
+| handshake    | connecting to a peer that should be running, and its hello                                                                                                                                         | 10 s  |
+| reap         | a child's exit once its pipes closed or it was killed                                                                                                                                              | 5 s   |
+| ffi          | the image lease a disk-image command holds for its run                                                                                                                                             | 120 s |
+| ffi          | one launchctl print or bootstrap                                                                                                                                                                   | 10 s  |
+| ffi          | a launchctl bootout of an agent whose exit timeout is ET                                                                                                                                           | ET+1  |
+| ffi          | a launchctl kickstart -k of that agent                                                                                                                                                             | ET+11 |
+| ffi          | one codesign signature or verification of the host binary                                                                                                                                          | 10 s  |
+| remote-http  | one request to GitHub, Forgejo or the npm registry, or one `gh` command that makes one, through its whole answer; a stream read as it arrives waits at most this long for each read, with no total | 17 s  |
+| bounded-turn | how long a `"class":"bounded"` land or ref turn (`cowshed doc-commit`) may stay held once taken; at expiry the gateway answers `{"turn":"expired","boundMs"}` and closes the turn's connection     | 120 s |
 
 The remote-http bound is measured, not chosen: the slowest kind's p99 × 20, rounded up to the second. Measured
 2026-10-25 23:10–23:14 UTC from the macOS development host (18 CPUs, load average 15–28 while other gates ran), each
@@ -1086,6 +1311,12 @@ samples): GitHub REST `GET /repos/…/releases` p99 0.59 s, npm registry abbrevi
 project's own instance) `GET /api/v1/repos/search` p99 0.22 s, `gh api` one request p99 0.78 s, and `gh secret list` p99
 0.82 s, the slowest, which gives 16.4 s. Only reads were measured; a write (a release's create or update, a workflow
 dispatch, `gh secret set`'s key read and write) is held to the same bound. A new bound needs a new measurement here.
+
+The bounded-turn bound (`BOUNDED_TURN_DEADLINE = 120 s`, the owner's ruling, 2026-11-25) is measured against loaded
+`cowshed doc-commit` runs on 2026-11-25 at host load ~80: a ref-turn hold of 29.1 s and holds of 10 s, 15.5 s and ≤22 s
+on three doc commits that day. At roughly 4× the worst observed hold, a loaded `[doc] check` still completes while
+bounding the delay a bounded ask can add to a waiting install past the last land ticket. Each ticket's finish line on
+the gateway's stderr logs its hold in milliseconds (`after holding the turn <ms> ms`) for ongoing calibration.
 
 A control or handshake bound covers establishing the connection and sending the request, which the kernel completes
 whatever the peer's load. The answer itself is bounded by the heartbeat silence below, never by a total, so a saturated
@@ -1100,28 +1331,28 @@ the handshake bound.
 - **A long wait has no total ceiling; its holder heartbeats.** Some answers take as long as their work: a job's
   terminal, a log follow, a commitments read, an advance, a process event. While such an answer is not ready, the
   workspace supervisor writes
-  `{"progress":{"seq":n,"job":{jobId,state,members}|null,"actor":{turns,busy:{turn,forMs}|null}}}` on the call's
-  connection every 5 s. The job field is present for a call about a job the supervisor holds and has not concluded. The
-  client connects and sends within the control bound, then reads past the heartbeats under a silence bound of 15 s
-  (three heartbeats). A heartbeat is never a round trip through the supervisor's actor: it reads what the actor last
-  published, as a controller's heartbeat reads its router's `busy` (below). The actor is the one writer of that state:
-  as each of its turns, one command or event handled, starts and ends, it swaps an immutable snapshot of the authority
-  it serves, the turns it has completed, the turn it is in and when that started, and each job it has not concluded as
-  of its last completed turn or admitted since, an admitted job published before its id is answered; a heartbeat loads
-  the latest without a lock (11_shell.md, "Supervisor"). A grant advance during the wait therefore changes nothing: the
-  advance publishes its authority before it answers. A turn waiting on the blocking pool keeps the heartbeats coming and
-  names itself in them as `busy`, its `forMs` rising while `turns` stays put; as with a controller, a heartbeat proves
-  that the process serves, not that its actor is not stuck inside one turn. A supervisor that is alive but silent, its
-  process wedged, or whose actor has stopped, writes no heartbeat and fails `SILENT`, naming its socket and pid. A
-  heartbeat about a job that is running or draining with no process of its group left is not progress. Only a silence
-  the waiter was there to see is judged: a waiter whose own turn comes later than the silence bound plus one heartbeat
-  after its last one (its thread was blocked, its process stopped, as an in-process controller and its client stall
-  together) did not run to read what the holder sent meanwhile, so it gives the holder one heartbeat more from then
-  before it judges. That is a liveness rule, not a wider bound: a waiter that runs in time judges the holder at the
-  bound, and a SILENT still names the holder's whole silence since its last progress. If that state persists for the
-  silence bound, the wait fails `SILENT`, naming the job as stuck between its last process and its end, and the turn its
-  actor is in, if any: that turn may be the one ending it. A queued job is progress: resource admission has no total
-  queue-age deadline ("Host scheduling").
+  `{"progress":{"seq":n,"job":{jobId,state,members}|null,"actor":{turns,busy:{turn,forMs}|null,gateActive?}}}` on the
+  call's connection every 5 s. The job field is present for a call about a job the supervisor holds and has not
+  concluded; `gateActive` is present, and true, only while a land's gate runs. The client connects and sends within the
+  control bound, then reads past the heartbeats under a silence bound of 15 s (three heartbeats). A heartbeat is never a
+  round trip through the supervisor's actor: it reads what the actor last published, as a controller's heartbeat reads
+  its router's `busy` (below). The actor is the one writer of that state: as each of its turns, one command or event
+  handled, starts and ends, it swaps an immutable snapshot of the authority it serves, the turns it has completed, the
+  turn it is in and when that started, and each job it has not concluded as of its last completed turn or admitted
+  since, an admitted job published before its id is answered; a heartbeat loads the latest without a lock (11_shell.md,
+  "Supervisor"). A grant advance during the wait therefore changes nothing: the advance publishes its authority before
+  it answers. A turn waiting on the blocking pool keeps the heartbeats coming and names itself in them as `busy`, its
+  `forMs` rising while `turns` stays put; as with a controller, a heartbeat proves that the process serves, not that its
+  actor is not stuck inside one turn. A supervisor that is alive but silent, its process wedged, or whose actor has
+  stopped, writes no heartbeat and fails `SILENT`, naming its socket and pid. A heartbeat about a job that is running or
+  draining with no process of its group left is not progress. Only a silence the waiter was there to see is judged: a
+  waiter whose own turn comes later than the silence bound plus one heartbeat after its last one (its thread was
+  blocked, its process stopped, as an in-process controller and its client stall together) did not run to read what the
+  holder sent meanwhile, so it gives the holder one heartbeat more from then before it judges. That is a liveness rule,
+  not a wider bound: a waiter that runs in time judges the holder at the bound, and a SILENT still names the holder's
+  whole silence since its last progress. If that state persists for the silence bound, the wait fails `SILENT`, naming
+  the job as stuck between its last process and its end, and the turn its actor is in, if any: that turn may be the one
+  ending it. A queued job is progress: resource admission has no total queue-age deadline ("Host scheduling").
 - **Cowshed CPU-pool admission has its own policy when that pool is used.** This is the existing non-mbx protocol, not a
   protocol imposed on mbx. Connecting and writing the complete request share the 5 s control bound. After the write
   completes, the client keeps its connection open and reads the queue acknowledgement and grant under the 15 s
@@ -1150,9 +1381,9 @@ the handshake bound.
   request (`disk-lease`, `task-admit`, `ram-lease`) keeps its own protocol above.
   - **A child's exit and its output are reap-class waits.** A child cowshed has signalled to end is waited for within
     the reap bound (`cowshed-os::deadline::reap`), its exit watched (`ExitWatch`: `NOTE_EXIT`, a pidfd), never polled.
-    Past the bound the wait fails `TIMEOUT` naming the child's pid and the state the kernel shows it in
-    (`cowshed-os::process::run_state`), so a child stuck in an uninterruptible kernel call, which no signal ends, is
-    named as such. Once a child has exited, its piped stdout and stderr are read to their end within the reap bound
+    Past the bound the wait fails `TIMEOUT` naming the child's pid and the state the kernel shows it in (procinfo
+    `run_state`, ../procinfo/01_procinfo.md), so a child stuck in an uninterruptible kernel call, which no signal ends,
+    is named as such. Once a child has exited, its piped stdout and stderr are read to their end within the reap bound
     (`OutputPumps`): a pipe still open then is held by a process the child started, and the run fails `TIMEOUT` naming
     the child and the stream. A failed read of either stream is a typed failure, never empty output. In both cases the
     child, and whatever holds its pipe, is left as it is. A disk child's run (`SystemCommandRunner`) takes the exit
@@ -1219,7 +1450,12 @@ the handshake bound.
   s (`HOLDER_REPORT`), and for the image lifecycle lock once per `DISK_CHILD_DEADLINE`, the bound of each disk command
   its holder runs. The holder's release at its work's end, or the kernel's at its exit, ends the wait; nothing signals
   the holder. The shell is `cowshed-os::flock::queued`. A land or ref turn is no lock: it is the gateway's state, waited
-  for on its answers ("Land turns"), and the wait names the holder at the same 10 s cadence.
+  for on its answers ("Land turns"), and the wait names the holder at the same 10 s cadence. Fencing a resumable turn
+  for an install uses no new bound — the asker acknowledges `{"turn":"fence"}` with `{"step":"fenced"}` within one
+  **`HEARTBEAT`** (5 s), and while fenced on an open connection the gateway heartbeats under **`HEARTBEAT_SILENCE`** (15
+  s). Once the old gateway closes a fenced connection on drain, the asker waits out the restart behind the queued
+  **`install.lock`** above (`HOLDER_REPORT`, 10 s), then reconnects to `gateway.sock` within **`HANDSHAKE`** (10 s) and
+  exchanges `land-turn-resume` within **`CONTROL`** (5 s) / **`HEARTBEAT_SILENCE`** (15 s).
 - **A launchctl or codesign call is an ffi call.** Every `launchctl` call cowshed runs as the user (the CLI's
   `LaunchctlCommand` and setup's mount-service probe) and every `codesign` of the gateway host runs to its end within
   its row's bound (`cowshed-os::deadline::output_within`). The calls setup makes through its privileged session
@@ -1270,8 +1506,20 @@ the handshake bound.
   controller's pid and the sample of its last recorded silence, and closes the connection, which ends a
   `cowshed controller` serving it. A heartbeat proves that the controller process and its connection serve, and names
   the op the actor is busy with. It does not prove the actor is not deadlocked: an actor stuck inside one op keeps the
-  heartbeats coming, and their `forMs` keeps rising. A version 1 connection, an older client's, hears none (07_api.md,
-  "Controller handshake").
+  heartbeats coming, and their `forMs` keeps rising. <a id="smoo/cowshed!n/controller-connection-own-thread"></a>A
+  process-external controller (`cowshed controller`, `cowshed host`) serves its connection on a thread of its own, apart
+  from its router actor's, so an op that waits in a kernel call on the actor's thread (a disk lease, a disk command, a
+  queued image lock, a slow file-system call) keeps those heartbeats coming and is named in them, while each of those
+  waits keeps its own bound. Measured 2026-11-23: six controllers of one host test gate, each forking on the one thread
+  that also wrote its heartbeats, fell silent within 4 s of each other and failed their calls `SILENT`. An in-process
+  pair shares its client's thread, as above. A version 1 connection, an older client's, hears none (07_api.md,
+  "Controller handshake"). On that thread the peer's close and an answer's end may be ready together, and the connection
+  reads either first. Its result does not depend on which: at the close it reads every answer that has already ended and
+  ends in a fatal one's error, and waits for none still running. That is the Bend model `laws/connection_close.bend`,
+  proven for every order of answers ending and arms taken (`--verdict`, `close_reports_every_ended_answer`): the
+  connection ends in error exactly when a fatal answer has ended, and an Ok end has read every ended answer. The open
+  twin `laws/connection_close_open.bend` is the same law over a close that returns at once, which
+  `the_old_loop_loses_an_ended_fatal` refutes: one fatal answer ended, the reader taken, Ok.
 - **Spans.** A failure reaches the boundary that owns the wait as a value. A `TIMEOUT`, `SILENT` or `PEER_LOST` failure
   carries its facts (`WaitFailure`: code, op, peer and its pid, class, bound, time waited, last progress) on the
   caller's error, inside the process only. An owner that has a span ends it `span-err` with the failure's message. The
@@ -1629,7 +1877,10 @@ mbx's machine-wide pool is the CPU and measured-memory ledger; without it, cowsh
 per-job jobservers and the Nx/bounded-exec cpu-pool, not a host token ledger. Class placement still tells the kernel
 whose runnable threads take precedence ("Classes"). The owner's ruling, 2026-10-27, selects this boundary. A job that
 declares its parallelism is admitted against that same pool as one hold for its life ("Held jobs"); that is no second
-ledger.
+ledger. Nor is what a land's gate takes while it runs ("A land's gate takes tokens back"): the supervisors read back the
+jobserver tokens of running jobs and give them back when the gate ends. That decides no admission, since mbx still
+admits every compile, lease and hold, and it keeps no count of its own, since a fifo's token bytes are the count (the
+owner's ruling, 2026-11-25).
 
 ### Pool selection and revision
 
@@ -1684,19 +1935,30 @@ and its nice, never its class, its cgroup or its record's class). The table owns
 pressure policy. With mbx selected, all classes use its admission and pressure policy ("Memory pressure"). mbx's pool
 has three bands, `interactive` before `normal` before `low`, each ordered shortest predicted first with aging ("Held
 jobs", Order). The land gate has `MBX_SCHEDULER_PRIORITY=normal`; background and resident work has `low`; interactive
-work has `interactive` and decays by how long its job has run when it asks: its asks are `interactive` for its job's
-first 120 s, then `normal`, the gate's band, until 240 s, then `low`. So a check, lint or test an agent waits on after
-an edit runs ahead of the gate's waiting leaves, and a run that turns out long stops crowding interactive work and then
-gates. The decay is stateless: the supervisor exports an interactive job's start as `MBX_SCHEDULER_JOB_STARTED_MS`
-(every other job exports it empty, so a job started inside an interactive one never inherits its clock), mbx computes
-each ask's band from it when the ask enters the queue and names a decayed band in its decision record, and nothing
-already granted is re-ranked, since nothing is preempted. The kernel follows at the same bounds: the supervisor re-nices
-the job's process group to the gate's nice at 120 s and to background's at 240 s. A step writes nothing to the job's
-output: it is one `info` row of the job's span (`job.decayed.gate`, `job.decayed.background`; 13_telemetry.md, "Job span
-segments"), a transition recorded for its own reason, and mbx's decision row names each decayed ask (on Linux, where a
-job's cgroup cannot move between class cgroups, the nice step is skipped, its row still recorded, and the pool band
-alone decays). An interactive-resident serves many short requests and does not decay. Interactive work is never held:
-like a gate, its leaves are admitted one by one (`cowshed exec --class interactive` refuses `--want`). The owner's
+work has `interactive` and decays by how long its job has run since its first admitted ask: its asks are `interactive`
+for 120 s from that first admission, then `normal`, the gate's band, until 240 s, then `low`. So a check, lint or test
+an agent waits on after an edit runs ahead of the gate's waiting leaves, and a run that turns out long stops crowding
+interactive work and then gates — and crowding needs cores, so time spent before a job's first grant does not count
+against it (measured: a job 274 s old at its first ask entered at `low` and waited 13 min; replaying the 2026-11-10
+calibration with the first-admission clock moves gate span +0.1 % and edit-to-result p95 +0.1 s, within noise). Given
+that recorded first admission, the decay is stateless per ask: the supervisor exports an interactive job's start as
+`MBX_SCHEDULER_JOB_STARTED_MS` and its incarnation-qualified id (`job-<incarnation>-<id>`, unique across the host's
+supervisors) as `MBX_SCHEDULER_JOB_ID` (every other job exports both empty, so a job started inside an interactive one
+never inherits its clock); mbx records the job's first admission in its pool state keyed by `(id, start)`, computes each
+ask's band from it when the ask enters the queue, and names a decayed band in its decision record, and nothing already
+granted is re-ranked, since nothing is preempted. That record expires with the last lease or waiter carrying the job's
+key, and a restart of mbx's pool state loses nothing but the band of jobs already running past their bound. The
+supervisor's kernel nice step stays on the job's start, since the supervisor sees no mbx grant: it re-nices the job's
+process group to the gate's nice at 120 s and to background's at 240 s. A step writes nothing to the job's output: it is
+one `info` row of the job's span (`job.decayed.gate`, `job.decayed.background`; 13_telemetry.md, "Job span segments"), a
+transition recorded for its own reason, and mbx's decision row names each decayed ask (on Linux, where a job's cgroup
+cannot move between class cgroups, the nice step is skipped, its row still recorded, and the pool band alone decays). An
+interactive-resident's age says nothing of any one request it serves, so its requests decay, each from its own first
+admitted ask: it names a request's start and id to the work that request starts, as `MBX_SCHEDULER_JOB_STARTED_MS` and
+`MBX_SCHEDULER_JOB_ID`, and mbx decays that request's asks as it decays an interactive job's, so a long check a live
+turn awaits stops outranking a land's gate at the same bounds. Its process's nice does not step, since it goes on to
+serve later requests and a nice is never raised again: its decay is the pool band's alone. Interactive work is never
+held: like a gate, its leaves are admitted one by one (`cowshed exec --class interactive` refuses `--want`). The owner's
 rulings, 2026-11-10: "a coding agent must be able to execute 1 test under interactive, above background", with the decay
 through the gate's band to background, at bounds the measurements choose. Measured 2026-11-10 (edit-feedback runs from
 agent transcripts replayed through the lane model, 12 configurations of 24 paired seeds): against 30 s and 120 s, 120 s
@@ -1756,15 +2018,55 @@ supervisor cannot write, refuses the job's admission with a typed error naming i
 job never runs unplaced (07_api.md). No per-process nice is placed on Linux: inside a cgroup it would order only threads
 within that group, and the class cgroup's weight is what the host sees.
 
-**macOS.** macOS has no cgroups, so the class is the job's nice, `setpriority(PRIO_PROCESS)` alone, placed on the job's
-first process and read back before the command runs (11_shell.md, "Job admission and class placement"). The Clutch
-scheduler runs threads of a higher base priority first and bounds a lower bucket's lateness, so a background thread at
-+10 is late but never starved, and +10 (base priority 21) stays in the non-UI band, eligible for performance cores.
+What the code establishes on Linux is the static order above: class cgroups as siblings under the delegated root, each
+with its class's `cpu.weight.nice`, written once when the delegation opens. A cgroup's weight governs every thread in it
+whatever that thread's own nice or policy, so Linux has no counterpart of macOS's QoS-tagged threads. **Open, to be
+measured on a delegated Linux host:** whether changing the background class while a gate holds work, by lowering its
+`cpu.weight` live or by writing its `cpu.idle` 1 (kernel 5.15 and later), and restoring it when no gate does, gives the
+gate more of the contended cores than the static 3:1 without stranding idle cycles, and how fast each change takes
+effect on threads already running. Both files are writable inside the delegation without privilege; neither touches I/O.
+Until that is measured, the static weights stand.
 
-**On macOS nothing cowshed starts is throttled for I/O.** No process cowshed spawns that opens a path under the store or
-a workspace runs under `PRIO_DARWIN_BG`, a QoS clamp (`taskpolicy -b`, `taskpolicy -c utility|background`) or a disk I/O
-policy below IMPORTANT, and every cowshed launchd agent is `ProcessType=Interactive`. Those mechanisms throttle the
-process's disk I/O along with its CPU, and a throttled thread sleeps while it holds work other writers wait behind:
+**macOS.** macOS has no cgroups, so the class is the job's nice, `setpriority(PRIO_PROCESS)` alone, placed on the job's
+first process and read back before the command runs (11_shell.md, "Job admission and class placement"). Nice orders only
+threads without a QoS class: XNU derives a QoS-tagged thread's priority from its QoS alone (`thread_recompute_priority`,
+`osfmk/kern/thread_policy.c`), and every thread measured in a job's processes, main and worker, carried QoS `DEFAULT`,
+base priority 31, whatever its process's nice. For a thread without one, the Clutch scheduler runs a higher base
+priority first and bounds a lower bucket's lateness, so a background thread at +10 is late but never starved, and +10
+(base priority 21) stays in the non-UI band, eligible for performance cores.
+
+**On macOS the order between classes is admission, not OS priority.** Where threads contend, what a gate gets over
+background work is decided by who holds capacity: mbx's pool bands where mbx is selected, a job's jobserver tokens where
+it is not ("Host scheduling"). No lever the supervisor can apply to another process orders their CPU without throttling
+their I/O, which the next paragraph forbids. Measured 2026-11-25 (edb4ffaaa4) at host load 40 to 110: each lever's
+effect read first from the kernel (each thread's priority, ceiling and QoS from `PROC_PIDTHREADINFO`, and the effective
+disk tier), then a gate's CPU against a background child's, and the child's unlink phase, timed in interleaved pairs
+against a baseline, with each arm's host load recorded:
+
+- nice +5 against +10: priority 31 for both threads, CPU 1.0 : 1;
+- a `utility` QoS clamp at spawn with disk policy IMPORTANT: priority 20 and CPU 15 : 1, but the clamp's disk tier
+  overrides IMPORTANT (`qos_iotier`, `osfmk/kern/task_policy.c`) and the child's unlinks took 26 times as long per file;
+- `PRIO_DARWIN_BG` set on a running process: priority 31 to 4 within 0.1 ms and back as fast when cleared, CPU 25 : 1,
+  unlinks 105 times as long per file, and 79 times with its I/O at UTILITY, the mildest `IOPOL_SCOPE_DARWIN_BG` accepts
+  (IMPORTANT is `EINVAL`);
+- throughput and latency tiers (`taskpolicy -t -l`) on a running process: no priority change, CPU 1.0 : 1;
+- `PRIO_DARWIN_ROLE`: `ENOTSUP` for a process that is not an application.
+
+A thread can opt itself out of its QoS: `setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_THREAD, IOPOL_IMPORTANT)` strips
+it, the thread keeps disk tier 0 and then honours nice (priority 21, CPU 2.7 : 1). Only the process itself can do that.
+Two readbacks do not report what the kernel applies, so neither verifies a lever:
+`getpriority(PRIO_DARWIN_PROCESS, pid)` reads the caller's own task policy rather than the target process and returns 0
+for a process another one backgrounded, and `getiopolicy_np` reports the requested disk policy, not the tier a QoS clamp
+imposes. A thread's priority and ceiling from `PROC_PIDTHREADINFO` show both.
+
+**On macOS nothing cowshed starts is throttled for I/O, but for one case.** No process cowshed spawns that opens a path
+under the store or a workspace runs under `PRIO_DARWIN_BG`, a QoS clamp (`taskpolicy -b`,
+`taskpolicy -c utility|background`) or a disk I/O policy below IMPORTANT, and every cowshed launchd agent is
+`ProcessType=Interactive`, except a job that runs on past the tokens a land's gate left it while the host has no idle
+core, which is set `PRIO_DARWIN_BG` until a core is idle again or that gate ends ("A land's gate takes tokens back").
+Its disk I/O is throttled for that span, 79 to 105 times its unlink wall per file as measured above, and no other job's
+is: the cost falls on the job that would not give the gate its cores. Those mechanisms throttle a process's disk I/O
+along with its CPU, and a throttled thread sleeps while it holds work other writers wait behind:
 
 - 2026-10-22 (57b1c81bc0): the image-freeing thread under `IOPOL_THROTTLE` slept on 1,213 of 1,963 metadata reads at a
   20.1 ms median; an unlink took 53.1 s against 7.6 s at normal policy, and a probe writer's p50 rose from 0.2 ms to
@@ -1783,6 +2085,91 @@ process's disk I/O along with its CPU, and a throttled thread sleeps while it ho
   flushes the whole device. [laws/io_tier.bend](laws/io_tier.bend) models the tiers: under `Tier`, a low request holding
   a lock a gate waits on does not move while the window runs (`throttled_holder_stalls_the_gate`).
 
+<a id="smoo/cowshed!n/a-lands-gate-takes-tokens-back"></a>**A land's gate takes tokens back.** While a land's gate runs,
+every supervisor takes the jobserver tokens of the jobs it withdraws from back out of their fifos, and gives them back
+when the gate ends. A job that runs on past what it was left is set `PRIO_DARWIN_BG` on macOS, but only while the host
+has no idle core, and returns to its class as soon as a core is idle again. Every other job keeps running on what it
+has: none waits, is held back, stops or loses its class, and every mbx lease and hold stays as admitted ("Landing gets
+priority, never exclusivity"). Why: the gate must finish quickly, so a job that will not give it its cores is
+backgrounded while it takes cores the gate needs; and idle cores must never starve other work, so a host with a core to
+spare backgrounds nothing. The background tier is starved by any foreground work whatever the idle cores, and a starved
+test is killed as wedged at its no-progress bound: measured 2026-11-26, during two land gates on a host about 38 % idle,
+about 30 nice-10 test, compile and plugin processes ran at priority 4, and test targets hit their 180 s bound. Class
+placement alone does not give the gate the host on macOS ("On macOS the order between classes is admission, not OS
+priority"), and the pool admits but never takes back what it admitted.
+
+- **A land's gate, and only a land's.** The span is a gate-class job named by its lander (`COWSHED_LANDER`, which only
+  `cowshed land` sets, "Gates and lands"), from its admission to its end, whatever its verdict; a land whose gate runs
+  several such jobs has one span while any of them runs. A train's proof, an operator's gate-class run and a land's
+  `--check` command carry no lander and start nothing. The supervisor that admits such a job tells the gateway, which
+  owns the land turns, at its admission and at its end; the gateway holds the span while any registered job lives, and a
+  supervisor whose connection ends drops its registrations with it.
+- **Every supervisor hears it.** Each served supervisor holds one watch on the gateway's gate state, a long answer under
+  the heartbeats of "A long wait has no total ceiling": a state change is written when it happens, and the state again
+  every 5 s. A supervisor that hears no state for the silence bound (15 s), or whose watch ends, takes the state to be
+  off. So a gate's end, or the gateway's, gives every token back within one heartbeat of it.
+- **Whom it withdraws from.** Every job that is not gate-class: `background` and `resident`, and an `interactive` or
+  `interactive-resident` job once its asks have left the `interactive` band. That is the decay's own clock, 120 s from
+  the job's first admitted ask (above), read from mbx's record of that admission through its published inspection
+  (`mbx stats --scheduler --json` names each job key's first admission); a job mbx has not yet admitted is still inside
+  it. A supervisor reads that inspection only during a span, once per heartbeat for all its jobs, never per job, so a
+  host with no land's gate running pays nothing for it. An interactive job inside its first band is above the gate in
+  §Classes' order and keeps its tokens; one that has decayed is crowding the gate, as the decay itself says, and is
+  withdrawn from like background. A gate-class job is never withdrawn from, a train's proof included.
+- **The fifo drained by its server, no count beside it.** The supervisor already holds each job's fifo open read-write
+  ("The fifo is the job's free count"). To withdraw, it reads every token byte the fifo holds and every one a holder
+  returns, and keeps them; at the span's end it writes them all back. Only the implicit first token cannot be taken, so
+  a job that respects tokens runs on one core. A count the server checks before refilling would stop only refills: a
+  tool gives its tokens back at its own pace either way, and the drain takes each one the moment it comes back, with no
+  state but the bytes it holds. Measured 2026-11-24 (1ba9b6448a, a rustc-shaped client of 18 tokens and 36 workers on an
+  18-core host): the fifo drained in 84 to 430 ms; with all tokens taken the gate got CPU 162 to 207 : 1 over it, and 1
+  : 1 before; given back, the client recovered within 0.52 s; and its unlink phase took at most 1.2 times its time
+  untouched (8a11a9bbb4), so the drain throttles no I/O. A nested exec shares its parent's fifo and is withdrawn from
+  with it. With mbx, a Cargo leaf reads its job's fifo, so the drain bounds its compiler fan-out too.
+- **A job that does not respect tokens, by what it does, while the gate is short of cores.** A tool's use of the
+  jobserver is its behaviour, not its name, so it is measured. After a grace of 1 s from the drain's start, over each
+  window of 3 s, the job's CPU is the rusage its process tree gained between the supervisor's process-tree samples at
+  the window's ends (07_api.md, "Process-tree observations"), never one sample, and the host's idle CPU is the idle time
+  the kernel counted across all cores between the same two instants (`HOST_CPU_LOAD_INFO` ticks on macOS), never a load
+  average. A job whose CPU over a window exceeds 1.5 cores per token it still holds, the implicit one counted, is set
+  `PRIO_DARWIN_BG` if over that same window the host had less than one core idle. A job that never read a token, its
+  fifo never below `g − 1` bytes since it started (the server's own descriptor answers how many it holds), holds only
+  the implicit one and is judged by the same rule from the span's start. A non-Cargo leaf under an mbx reservation,
+  whose runner reads no jobserver, is such a job: its job is set `PRIO_DARWIN_BG` if it runs on its grant while the host
+  has less than one core idle, and its lease is untouched. The grace and the window are the measured drain (at most 0.52
+  s in five of six runs, 1.5 s in the sixth) with room.
+- **`PRIO_DARWIN_BG` on the whole tree, and off again.** The supervisor sets it on each live process of the job's tree,
+  and on each process its observer sees start while it holds, since a process spawned before keeps its own policy. Its
+  windows go on while it holds, and it clears it on each process of the tree at the end of the first window over which
+  the host had at least one core idle, at the span's end, when the job ends, and when the supervisor stops hearing the
+  gate state: a process spawned while it was set inherits it and keeps it after its parent's is cleared, so no clear is
+  of one process. A job cleared while the span still runs is judged again from its next window. On Linux a job's class
+  cgroup weight is unchanged and nothing is set; whether a cgroup's `cpu.idle` should serve there is open with the Linux
+  question above.
+- **What a crash leaves.** `PRIO_DARWIN_BG` outlives the process that set it. Before setting it on a process, the
+  supervisor reads its threads' pre-set priority ceiling from `PROC_PIDTHREADINFO` and appends that life (its pid,
+  `p_uniqueid` under `kern.bootsessionuuid`, and pre-set ceiling) to its group ledger (11_shell.md, "Supervisor
+  recovery"). A process already reading 4 before any set is not one cowshed backgrounded and is never set, recorded or
+  cleared; a child first seen at 4 while its job is backgrounded takes its nearest recorded ancestor's ceiling, or is
+  skipped if it has none. A supervisor's start clears it on every recorded `darwinbg` life still running before it
+  serves anything, as it reads the same ledger to end a dead supervisor's groups; and the gateway, which sees a dead
+  supervisor's watch end, clears those recorded lives at once, so no job of a supervisor that is not started again stays
+  backgrounded until it ends. The taken tokens need no recovery: they are bytes the dead supervisor held, its jobs'
+  fifos go with it, and its next start ends those jobs.
+- **Read back, never assumed.** A set or a clear is checked on each process by its threads' priority ceiling from
+  `PROC_PIDTHREADINFO` (`pth_maxpriority` 4 while set, and back at its recorded pre-set ceiling after clearing — not 63,
+  because a QoS-clamped process returns to its clamp's ceiling, e.g. 20 under `UTILITY` — or every thread above 4 for a
+  ledger life written without a ceiling); `getpriority(PRIO_DARWIN_PROCESS)` and `getiopolicy_np` misreport it (above).
+  One that does not read back is a `warn` row of the job's span. The job's span records the span's effects as `info`
+  rows: `job.tokens.withdrawn` and `job.tokens.restored` with the bytes taken and given back, `job.darwinbg.set` with
+  the window's CPU and the tokens it held, and `job.darwinbg.cleared` (13_telemetry.md, "Job span segments").
+- **Enforced by** reds of a background jobserver client whose CPU falls while a land's gate runs and recovers within a
+  heartbeat of its end; of a job that reads no token and runs past its share, never set while the host has an idle core,
+  and set after its window while the host has none, then cleared at the first window with an idle core and at the gate's
+  end, each read back; the same pair for a non-Cargo leaf on its mbx grant; of a supervisor killed while a gate runs,
+  whose successor clears every recorded life; and of a gateway gone silent while a gate runs, after which every
+  supervisor gives the tokens back and clears.
+
 ### Memory pressure
 
 **With mbx, mbx owns memory admission.** Compilers charge CPU and predicted memory independently, using mbx's measured
@@ -1796,8 +2183,9 @@ cowshed implementation.
 **Without mbx, a background start waits while the host reports memory pressure**: on Linux while `/proc/pressure/memory`
 reads `some avg10` above 10.00%, on macOS while `kern.memorystatus_vm_pressure_level` reads Warning or Critical. The
 supervisor is told the pressure by the kernel, never polls it ("Admission"): it keeps the job `queued` until the
-kernel's report lets it start. The wait has no deadline and is never a refusal: it ends when a report drops below the
-threshold or the requester kills the job. The job's stderr says so, with the reading, as
+kernel's report lets it start. A test fixture's supervisor is told by the pressure source its fixture injects
+(`CanonicalRoots::fixture`), never the real host's kernel. The wait has no deadline and is never a refusal: it ends when
+a report drops below the threshold or the requester kills the job. The job's stderr says so, with the reading, as
 `cowshed: jobserver wait start queue=memory pressure=<reading>` and then
 `cowshed: jobserver wait done elapsed=<waited> status=ok|err`. A reading that cannot be taken fails the job (`failed`,
 failure `cpuAdmission`, naming the file or sysctl and its error): a host whose pressure cannot be read is not shown to
@@ -1856,14 +2244,16 @@ The policy it holds:
   back as each one exits. A non-Cargo leaf's reservation, and so a nextest run of prebuilt test binaries ("Parallelism
   inside a job"), holds its grant, at most `g` cores, until the leaf concludes ("Tradeoff" under "Status"). Such a
   holder no longer convoys the pool: mbx starts a waiting reservation on whatever cores are free, and lets later
-  requests pass one that cannot start until it has waited 30 s (mbx's pool rule,
+  requests pass one that cannot start until it has waited its aging bound (30 s in the mbx cowshed pins, which its
+  endpoint states; mbx's pool rule,
   [Machine-wide compile scheduling](https://mr-boxington.jdx.dev/scheduling#machine-wide-compile-scheduling)). A held
   job keeps its grant for its life on purpose, bounded by its own declared `g` ("Held jobs", Tradeoff).
 
-**The kernel tells the supervisor the pressure.** Each supervisor opens one feed (`host_pressure::Feed`) when it starts:
-one reading, then a new reading each time the kernel notifies a change. On macOS the notification is libdispatch's
-memory-pressure source (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, every level), and each notification reads
-`kern.memorystatus_vm_pressure_level` again. On Linux it is a PSI trigger on `/proc/pressure/memory`,
+**The kernel tells the supervisor the pressure.** Each production supervisor opens one kernel feed
+(`host_pressure::Feed`) when it starts: one reading, then a new reading each time the kernel notifies a change; a test
+fixture's supervisor opens the feed its fixture injected into its `CanonicalRoots::fixture` store instead. On macOS the
+notification is libdispatch's memory-pressure source (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, every level), and each
+notification reads `kern.memorystatus_vm_pressure_level` again. On Linux it is a PSI trigger on `/proc/pressure/memory`,
 `some 1000000 10000000` (1 s of stall in a 10 s window, the 10% threshold above). PSI notifies a rise only, so while the
 last reading holds a start the feed reads again at each window's end, the first moment a drop can show; an unpressured
 host is read again only when the trigger fires. A kernel that refuses the subscription leaves a feed whose one reading
@@ -2022,17 +2412,27 @@ host's load.
   checkout's background job. An admitted hold is never preempted, and its count never grows: a job granted fewer cores
   than it asked runs on those to its end.
 
-- **A minimum for a whole suite.** A reservation may name a minimum (`min` on the run endpoint's request,
-  `mbx reserve --min`): until it has waited the aging bound it starts only once that many cores are free, then takes
-  what is free up to its ask, and while it gathers, low work and the later requests of its own party (one run endpoint,
-  or one Cargo build's `mbx reserve`) wait behind it; every other request passes it, and two gatherers wait for each
-  other only in the pass order, so none deadlocks. At the aging bound it starts on what is free. A whole-suite test leaf
-  names as its minimum the fewest threads at which its last recorded test walls, longest first, never leave its
-  no-progress bound (180 s on the gates measured) without a test finishing. The walls are the durations its last run's
-  test results recorded; a leaf with none, or with no such bound, names no minimum, and a leaf no count satisfies names
-  its ask or its number of tests, whichever is fewer. Measured 2026-11-10 (the land gate of 07:13-07:32 replayed): a
-  suite started on 2 of its 18 cores ran 693-926 s; with its measured minimum of 3-4 it gathered 4 within 0.2 s from its
-  own run's short leaves and ran 349-517 s, and no other request waited longer.
+- <a id="smoo/cowshed!n/a-minimum-for-a-whole-suite"></a>**A minimum for a whole suite.** A reservation may name a
+  minimum (`min` on the run endpoint's request, `mbx reserve --min`): until it has waited the aging bound it starts only
+  once that many cores are free, then takes what is free up to its ask, and while it gathers, low work and the later
+  requests of its own party (one run endpoint, or one Cargo build's `mbx reserve`) wait behind it; every other request
+  passes it, and two gatherers wait for each other only in the pass order, so none deadlocks. At the aging bound it
+  starts on what is free (`gather_ends_at_the_bound`). A whole-suite test leaf names as its minimum the larger of two
+  counts over its last recorded test walls, scheduled longest first onto the thread that frees first:
+  - **Liveness:** the fewest threads at which no gap longer than its no-progress bound (180 s on the gates measured)
+    passes without a test finishing, or its ask or number of tests (whichever is fewer) when no count satisfies it; one
+    for a leaf with no such bound.
+  - **Wall floor:** when the run's endpoint states the pool's aging bound, the fewest threads at which the suite's LPT
+    wall stays within one aging bound of its LPT wall on the full ask (or the fewest threads that achieve the least wall
+    within the ask when no count reaches it); one when the endpoint does not state that bound. A repository's land turn
+    serializes its lands, so a gate's wall is the land pipeline's bottleneck; a grant never grows, so a suite started
+    short stays short; and a gather costs at most one aging bound. Fewer threads than this floor cost more land
+    throughput than gathering can cost, while more threads add no throughput beyond that bound.
+
+  The walls are the durations its last run's test results recorded; a leaf with none names no minimum. Measured
+  2026-11-10 (the land gate of 07:13-07:32 replayed): a suite started on 2 of its 18 cores ran 693-926 s; with its
+  measured minimum of 3-4 it gathered 4 within 0.2 s from its own run's short leaves and ran 349-517 s, and no other
+  request waited longer.
 
 - **The fence is admission.** A gate's priority in the pool replaces the fence. A gate, the land gate and a train's
   proof alike, is never held ("Declaration"): its leaves are admitted at `normal` ("A land is a gate job") and pass
@@ -2061,42 +2461,62 @@ the job's `--want`, or `cores` when absent; every class uses the same rule and a
 **With mbx, Cargo and non-Cargo leaves enter the same pool once.** A Cargo leaf that builds runs through mbx under its
 job's priority, with `CARGO_BUILD_JOBS=g` as that build's CPU ceiling, not an enclosing resource reservation. It takes
 no cowshed host grant; mbx admits the actual compiler and supported test work. It keeps its job's jobserver fifo: the
-fifo bounds one build tree's own fan-out at the same `g`, never host capacity, so it is no second ledger, and Cargo
-reads `MAKEFLAGS` as well as `CARGO_MAKEFLAGS`, so withholding one would bound nothing. A non-Cargo leaf reserves at
-most `g` cores at its job's priority from its Nx run's mbx reservation endpoint, `g` being the job's own count from its
-`--want`, never a host figure. The grant is the leaf's admission: its command stays queued until mbx grants it, as soon
-as one core is free, as many of the `g` cores as are free then, and bounded-exec sizes the leaf's runner flags and
-thread variables to that count as the command starts, so the runner runs on what it holds; a nextest leaf whose cases
-each start on a core ("A case starts on a core") is told its ask instead. The memory request is the same task identity's
-last recorded resource peak from existing LMAO job/process spans (13_telemetry.md, "Job resource peaks"), passed as the
-request's `memory`; no cowshed peak ledger or prediction table exists. [INFERENCE] The task-identity key needed to
-select that span is not verified for Nx leaves; until the span carries it, or when no prior peak exists, `memory` is
-omitted. mbx defines an omitted memory request as a zero-byte charge, not a measurement or a memory guarantee. This open
-keying question does not authorize a second store (AGENTS.md, rule 8).
+fifo bounds one build tree's own fan-out at the same `g`, never host capacity, so it is no second ledger, and its bytes
+are what a land's gate takes back ("A land's gate takes tokens back"); Cargo reads `MAKEFLAGS` as well as
+`CARGO_MAKEFLAGS`, so withholding one would bound nothing. A non-Cargo leaf reserves at most `g` cores at its job's
+priority from its Nx run's mbx reservation endpoint, `g` being the job's own count from its `--want`, never a host
+figure. The grant is the leaf's admission: its command stays queued until mbx grants it, as soon as one core is free, as
+many of the `g` cores as are free then, and bounded-exec sizes the leaf's runner flags and thread variables to that
+count as the command starts, so the runner runs on what it holds; a nextest leaf whose cases each start on a core ("A
+case starts on a core") is told its ask instead. The memory request is the same task identity's last recorded resource
+peak from existing LMAO job/process spans (13_telemetry.md, "Job resource peaks"), passed as the request's `memory`; no
+cowshed peak ledger or prediction table exists. [INFERENCE] The task-identity key needed to select that span is not
+verified for Nx leaves; until the span carries it, or when no prior peak exists, `memory` is omitted. mbx defines an
+omitted memory request as a zero-byte charge, not a measurement or a memory guarantee. This open keying question does
+not authorize a second store (AGENTS.md, rule 8).
 
-**An Nx run serves its leaves one reservation endpoint.** The admission is `mbx reserve`'s: the same pool, priority and
-order, and each grant held until its leaf concludes. What changes is the process count. Run as
-`mbx reserve --cpus g -- /bin/sh -c <command>`, each leaf started two mbx processes, the CLI and the worker that held
-its lease; measured 2026-11-01 with `fs_usage`, mbx made 1.15M filesystem operations in 3 s, nearly all dynamic loading
-for those starts, and kept the host's vnode table recycling. So the plugin's `preTasksExecution`, in a run with mbx's
-pool (`MBX_SCHEDULER=1`, no enclosing reservation), starts one `mbx reservations <socket>`
+<a id="smoo/cowshed!n/an-nx-run-serves-its-leaves-one-reservation-endpoint"></a> **An Nx run serves its leaves one
+reservation endpoint.** The admission is `mbx reserve`'s: the same pool, priority and order, and each grant held until
+its leaf concludes. What changes is the process count. Run as `mbx reserve --cpus g -- /bin/sh -c <command>`, each leaf
+started two mbx processes, the CLI and the worker that held its lease; measured 2026-11-01 with `fs_usage`, mbx made
+1.15M filesystem operations in 3 s, nearly all dynamic loading for those starts, and kept the host's vnode table
+recycling. So the plugin's `preTasksExecution`, in a run with mbx's pool (`MBX_SCHEDULER=1`, no enclosing reservation),
+starts one `mbx reservations <socket>`
 ([Serve reservations to many commands](https://mr-boxington.jdx.dev/scheduling#serve-reservations-to-many-commands)) by
 its PATH name, the canonical mbx environment's, which leads with the installed mbx (14_nix.md, "mbx"), on a socket in an
-owned directory of the job's socket namespace, waits up to the control-plane bound for its `listening` line, and
-publishes the socket in `MBX_RESERVATIONS_SOCKET`, which every task inherits. Its `postTasksExecution` closes the
-endpoint's standard input, which ends it with every grant it still serves. The endpoint lives as long as the run's
-client: Nx runs the plugin's task hooks in the process that runs the tasks, never in a daemon (`patches/README.md`, "A
-run's task hooks run in its own process"), so the endpoint is a child of that run that ends with it (14_nix.md, "mbx"),
-and a daemon that stops under the run (`patches/README.md`, "A job's client never starts a daemon") takes no endpoint
-along. Run in the daemon, the endpoint was the daemon's child and ended with it: a land gate whose daemon stopped
-mid-run on 2026-11-09 failed each later reserved leaf with `connect ENOENT …/mbx-r-*/r.sock`. Each task's `bounded-exec`
-opens one connection to it per process and asks on it for each reserved leaf,
-`{"type":"reserve","id":n,"cpus":c,"priority":p}`; the answer is the cores granted, and the leaf's end releases them
-(`{"type":"release","id":n}`) once its subtree is retired (11_shell.md, "Job admission and class placement"). A request
-carries only the fields the host's installed mbx accepts, since the endpoint is the host's mbx ("Pool selection and
-revision"): a field a newer mbx adds enters the plugin's requests once that mbx is the host's. A connection that closes,
-its executor dead, releases everything it held and withdraws what still waits. The leaf's shell asks its executor on
-descriptor 5, one line naming its count (`c`, at most `g`, the units below), says
+owned directory of the job's socket namespace, waits for its `listening` line or its end, with no bound on its start,
+since a process's start takes what the host's load makes it take and "Deadlines" bounds only what the kernel completes
+whatever the peer's load, asks it `{"type":"capabilities"}` (learning whether the installed mbx's shim gates test cases,
+"A case starts on a core", and the pool's aging bound `aging_ms`, "A minimum for a whole suite"), and publishes the
+socket in `MBX_RESERVATIONS_SOCKET`, along with those capabilities, which every task inherits; a leaf whose mbx does not
+state `aging_ms` names no wall floor. The endpoint's life in its run is one pure state machine (`endpoint-life.ts`) over
+what the run observes of its child and of that question's connection; the run's shell maps those events in and executes
+what the machine answers, and decides nothing. Every wait of it ends on an event. The start waits for the child's first
+line, the end of its standard output, or its end: `listening` asks the question, any other line is refused and the child
+killed, and a child that closes its standard output without a line can say none, so it is refused too. The question
+waits for its answer, its connection's end, or the child's end, with no bound on the answer ("Deadlines": an answer is
+never bounded by a total): the endpoint is the run's child, whose death the run reads. A child that ends before the
+question is answered was never published: the run refuses it by how it ended, as it does one that did not start. The
+machine's one timer is the reap bound ("Deadlines"), armed only while the child's end is awaited: once its standard
+output ended without a line, once it was killed for its first line, and once the run's `postTasksExecution` closed its
+standard input, which ends it with every grant it still serves. A child that outlives the bound is killed and given the
+bound once more; one a kill does not end is left as it is, but neither it nor its pipes keep the run alive. The start's
+refusal or the run's closing warning names its pid.
+
+A leaf's connection is a second pure machine (`reservation-connection.ts`): every request is answered once, by the pool,
+by its own release or by the connection's end, which also loses every grant still held; an answer that is no reply ends
+the connection saying so. The endpoint lives as long as the run's client: Nx runs the plugin's task hooks in the process
+that runs the tasks, never in a daemon (`patches/README.md`, "A run's task hooks run in its own process"), so the
+endpoint is a child of that run that ends with it (14_nix.md, "mbx"), and a daemon that stops under the run
+(`patches/README.md`, "A job's client never starts a daemon") takes no endpoint along. Run in the daemon, the endpoint
+was the daemon's child and ended with it: a land gate whose daemon stopped mid-run on 2026-11-09 failed each later
+reserved leaf with `connect ENOENT …/mbx-r-*/r.sock`. Each task's `bounded-exec` opens one connection to it per process
+and asks on it for each reserved leaf, `{"type":"reserve","id":n,"cpus":c,"priority":p}`; the answer is the cores
+granted, and the leaf's end releases them (`{"type":"release","id":n}`) once its subtree is retired (11_shell.md, "Job
+admission and class placement"). A request carries only the fields the host's installed mbx accepts, since the endpoint
+is the host's mbx ("Pool selection and revision"): a field a newer mbx adds enters the plugin's requests once that mbx
+is the host's. A connection that closes, its executor dead, releases everything it held and withdraws what still waits.
+The leaf's shell asks its executor on descriptor 5, one line naming its count (`c`, at most `g`, the units below), says
 `cowshed: mbx reserve wait start cpus=<c> priority=<p>`, with ` min=<m>` after the count when its reservation names a
 minimum ("A minimum for a whole suite"), reads back the cores granted, closes the descriptor, and runs its command in
 the same shell with `MBX_RESERVE_CPUS` set to that count, `MBX_SCHED_DISABLE=1` and an empty `MBX_SCHED_DIR`, what
@@ -2110,10 +2530,11 @@ published neither says so, since then its run's `preTasksExecution` never served
 task. No reserved leaf runs beside the pool. A leaf ended before its grant records a `queued` verdict with its wait on
 the endpoint. Enforced by the stand-in endpoint cases of `executor.test.ts` (a run of reserved leaves starts no mbx
 process and asks over one connection, each runner on its grant; a leaf whose run serves none names why),
-`mbx-reservations.test.ts` (the client and the run hook), `mbx-reservations-run.test.ts` (a real Nx run of the compiled
-plugin whose daemon is killed while its first reserved leaf holds a grant: the next leaf is granted by the same
-endpoint, and the endpoint has ended once the run has) and `mbx-pool.test.ts` (the leaf's shell), and by mbx's own suite
-for the endpoint.
+`endpoint-life.test.ts` and `reservation-connection.test.ts` (the endpoint's life in its run and a leaf's connection,
+each judged over generated orders of the events its shell observes), `mbx-reservations.test.ts` (the client and the run
+hook over real processes and sockets), `mbx-reservations-run.test.ts` (a real Nx run of the compiled plugin whose daemon
+is killed while its first reserved leaf holds a grant: the next leaf is granted by the same endpoint, and the endpoint
+has ended once the run has) and `mbx-pool.test.ts` (the leaf's shell), and by mbx's own suite for the endpoint.
 
 **A Vitest or Go test leaf enters no pool.** It reserves nothing and runs with its own default workers, uncapped
 (owner's ruling, 2026-10-31). Reserved at that default, which sizes to the host (Vitest one worker per core but one, Go
@@ -2121,13 +2542,13 @@ one package per core), each held 17 or 18 of an 18-core pool, and mbx's ordered 
 behind it waiting while the pool drained: a downstream gate on 2026-10-31 ran 4.9 of 18 cores busy while 25 of its tasks
 queued a minute or more, and a gate's Go test leaf waited 401 s for all 18 cores. Every other leaf keeps the rule above.
 
-**A nextest run of prebuilt test binaries is a reserved leaf.** The inferred extracted-archive run
-(`--binaries-metadata`), or one from `--archive-file`, builds nothing, so it enters the pool as a non-Cargo leaf does:
-its run's endpoint admits it once for its whole grant, and its test processes run inside that grant or on a core each
-takes for itself ("A case starts on a core"), mbx scheduling none of them beneath the reservation. Admitted one test
-process at a time under `MBX_SCHEDULER_TESTS=1`, each queued for a ticket of its own: a downstream gate on 2026-10-30
-measured 73.5 s apiece for codec tests of at most 0.25 s, whose 121 tests run in 1.18 s unqueued (owner's ruling,
-2026-10-30).
+**A nextest run of prebuilt test binaries is a reserved leaf.** A native run using its invocation's binaries metadata
+(`--binaries-metadata`), or a cross run from `--archive-file`, builds nothing, so it enters the pool as a non-Cargo leaf
+does: its run's endpoint admits it once for its whole grant, and its test processes run inside that grant or on a core
+each takes for itself ("A case starts on a core"), mbx scheduling none of them beneath the reservation. Admitted one
+test process at a time under `MBX_SCHEDULER_TESTS=1`, each queued for a ticket of its own: a downstream gate on
+2026-10-30 measured 73.5 s apiece for codec tests of at most 0.25 s, whose 121 tests run in 1.18 s unqueued (owner's
+ruling, 2026-10-30).
 
 <a id="smoo/cowshed!n/a-case-starts-on-a-core"></a>**A case starts on a core.** A grant never grows, and a runner's
 thread count is fixed when it starts, so a suite granted one core beside its run's short leaves ran its cases in turn
@@ -2163,42 +2584,71 @@ core before it runs:
 - **A case's wall is its run.** nextest times a case from the shim's start, so its own duration includes the wait. The
   result bounded-exec records for the case (`test-results.jsonl`) subtracts the wait its gate measured and names it as
   `waitMs`; the walls that order the cases above, and a suite's minimum, are therefore runs alone.
+- **A run that ends early ends its gate first.** When the leaf's run begins to end before its cases have (a bound, a
+  failure, a stop), the gate takes its state before the teardown frees any core: a case running then ran, and a case
+  still waiting never starts, so no core the teardown frees is handed to it. Its result names its whole wait as `waitMs`
+  and no wall (`durationMs` null), so it is never read as a run of the case. Measured 2026-11-21: a land gate's leaf of
+  one core ended at its bound with one case on that core and fifteen waiting; the SIGTERM's freed core went to a waiting
+  case, recorded as a run of 0.1 s after a 181.6 s wait, and the fifteen others as runs of 180-184 s.
 - **Progress.** A case waiting at the gate is not progress and stops no clock: the leaf's no-progress bound runs while
   any case holds a core, as it does for a leaf without a gate, and at least one always does while any waits.
 - **Without a gate.** A run whose endpoint does not answer `{"type":"capabilities"}` with `test_gate` (an mbx whose shim
   does not gate) sizes the leaf's runner to its grant, as every other reserved leaf is sized. A shim that is named a
   gate it cannot reach, or whose gate closes before it answers, fails its case by name and starts nothing: a runner
   started on every thread never runs a case no core was taken for.
+- **Inside a hold.** A held job's Nx run sees no mbx pool and serves a run pool of the job's `k` cores ("Held jobs",
+  Inside the hold; "Without mbx, every Nx run budgets itself"), whose grants are whole and never grow either. Measured
+  2026-11-19 in a downstream workspace under `cowshed exec --host --want 8`: a host suite of about 75 cases, 7 min 28 s
+  run alone, started beside 28 sibling test targets of one Nx run, was granted 1 of the pool's 8 tokens and ran its
+  cases one after another to its end; its siblings had finished minutes earlier and 83% of the host stood idle. So a
+  nextest leaf of a run pool that is granted fewer tokens than it asked takes the same gate, decided by the same rule:
+  its runner starts every thread of its ask, as many cases run on its grant as it holds tokens, and a waiting case's
+  request is one lent token of the pool its leaf's grant came from, released when the case ends or withdrawn when a
+  token of the grant frees for it. A lent request waits behind every leaf's request, so a leaf never waits behind a
+  case; a leaf that arrives when cases hold every free token waits until the first of them ends, as it waits for any
+  holder. A leaf granted its whole ask is served no gate. The run learns that the installed mbx's shim gates as a run
+  with mbx's pool does: before its tasks it starts `mbx reservations` once without the hold's `MBX_SCHED_DISABLE` and
+  `MBX_SCHED_DIR`, asks `{"type":"capabilities"}`, and ends it; nothing is reserved through it. A run with no mbx, or
+  one whose mbx does not answer `test_gate`, sizes the leaf to its grant.
 - **What the caller sees.** At its end the leaf says
-  `cowshed: mbx reserve cases own=<n> lent=<n> lent_core_s=<s> waited_case_s=<s>`: the cases that ran on its grant and
-  on a core of their own, the core-seconds those held, and the seconds its cases waited at the gate.
+  `cowshed: mbx reserve cases own=<n> lent=<n> queued=<n> running_at_end=<n> lent_core_s=<s> waited_case_s=<s>`, or
+  `cowshed: cpu-pool cases …` with the same fields for a leaf of a run pool: the cases that ran on its grant and on a
+  core of their own, those that never started, those running when its run began to end, the core-seconds the cases on a
+  core of their own held, and the seconds its cases waited at the gate, each case's wait counted once.
 - **Enforced by** `case-gate.test.ts` (the gate's decisions and its socket), the gated-leaf cases of `executor.test.ts`
   (a leaf granted one of six cores starts six threads, its second case on a core reserved in its name; without the
-  capability it is sized to its grant), `mbx-reservations.test.ts` (the capability), the replay above, and mbx's own
-  suite for the shim.
+  capability it is sized to its grant; a leaf granted one of a run pool's eight tokens starts a second case on a lent
+  token once its siblings release theirs, and a leaf that asks afterwards is granted before any further case),
+  `cpu-pool.test.ts` (a lent request waits behind a leaf that asks after it), `endpoint-life.test.ts` (the capability's
+  answer), `mbx-reservations.test.ts` (a run under a hold asks it), the replay above, and mbx's own suite for the shim.
 
 <a id="smoo/cowshed!n/build-precedes-reservation"></a>**A leaf's build precedes its reservation.** A reservation holds
-cores only while its command can use them. A reserved leaf's fixture (`fixtureCommand`; for the plugin's nextest runners
-the workspace's test binaries build, the command of `cargo-test-build`) therefore runs first and outside any
-reservation, as pooled work like any other build: mbx's scheduler is on for it and admits its compilers one by one, and
-while it waits on Cargo's build-directory lock it holds no core. Only once the fixture has exited 0 does the leaf ask
-its run's endpoint for cores, and what runs under the grant is the command alone. A fixture that fails, or that outlives
-its own ceiling, which starts at spawn, fails the leaf before anything is reserved. Run inside the reservation, a
-fixture locks the pool up: the leaf holds its grant while its Cargo call waits on the build-directory lock, the lock's
-holder is a pooled build whose compiler waits for one core, and reserved leaves hold every core. A downstream land gate
-stood so for 14 minutes at load 1.5, with 864 of its 1,030 tasks done, until it was ended by hand. Enforced by
-`mbx-pool.test.ts` (the leaf's shell runs its fixture with the scheduler on before it asks) and `executor.test.ts` (the
-endpoint hears no request before the fixture has run, and none from a leaf whose fixture never ends). **A reserved leaf
-asks for no more than its units.** A leaf whose target names a `unitsCommand` (the plugin's nextest pieces: the same
-`nextest list` of the piece's selection and partition, one line per test) runs that command at the end of its fixture
-segment, under the fixture's ceiling, before any reservation as every fixture runs ("A leaf's build precedes its
-reservation"), then asks for `min(units, g)` cores, at least one. A piece of two slow tests reserves two cores, not
-every core its runner could use, so a grant mbx makes from the free cores is not held idle for the piece's whole run.
-Units count tests, not nextest's per-test thread slots, so a test with `threads-required` above one runs on fewer cores
-than it could use. A count that fails fails the leaf before anything is reserved. A leaf with no units command, such as
-a cross-target archive run, asks for its runner's own count `g`, after its fixture all the same.
+cores only while its command can use them. A reserved leaf's fixture (for a native nextest runner, the selected
+packages' test build) therefore runs first and outside any reservation, as pooled work like any other build: mbx's
+scheduler is on for it and admits its compilers one by one, and while it waits on Cargo's build-directory lock it holds
+no core. Only once the fixture has exited 0 does the leaf ask its run's endpoint for cores, and what runs under the
+grant is the command alone. A fixture that fails, or that outlives its own ceiling, which starts at spawn, fails the
+leaf before anything is reserved. Run inside the reservation, a fixture locks the pool up: the leaf holds its grant
+while its Cargo call waits on the build-directory lock, the lock's holder is a pooled build whose compiler waits for one
+core, and reserved leaves hold every core. A downstream land gate stood so for 14 minutes at load 1.5, with 864 of its
+1,030 tasks done, until it was ended by hand. Enforced by `mbx-pool.test.ts` (the leaf's shell runs its fixture with the
+scheduler on before it asks) and `executor.test.ts` (the endpoint hears no request before the fixture has run, and none
+from a leaf whose fixture never ends). **A reserved leaf asks for no more than its units.** A leaf whose target names a
+`unitsCommand` (the plugin's nextest pieces: the same `nextest list` of the piece's selection and partition, one line
+per test) runs that command at the end of its fixture segment, under the fixture's ceiling, before any reservation as
+every fixture runs ("A leaf's build precedes its reservation"), then asks for `min(units, g)` cores, at least one. A
+piece of two slow tests reserves two cores, not every core its runner could use, so a grant mbx makes from the free
+cores is not held idle for the piece's whole run. Units count tests, not nextest's per-test thread slots, so a test with
+`threads-required` above one runs on fewer cores than it could use. A count that fails fails the leaf before anything is
+reserved. A leaf with no units command, such as a cross-target archive run, asks for its runner's own count `g`, after
+its fixture all the same.
 
-The boundary of an unheld job is the actual leaf runner (`bounded-exec` and equivalent direct runners), not an enclosing
+<a id="smoo/cowshed!n/native-test-verdicts"></a>**Cache native test verdicts, not test binaries.** The native test leaf
+owns the build and run phases. A result hit starts neither phase. On a miss the fixture materializes the selected
+packages, Cargo targets and features through mbx in the shared Cargo target directory. Its reuse-build metadata is
+private to the invocation and never an Nx output. The nextest phase consumes that metadata and runs the selected cases,
+without building or changing the test idle bound. A cross archive remains a separate artifact for another platform. The
+boundary of an unheld job is the actual leaf runner (`bounded-exec` and equivalent direct runners), not an enclosing
 orchestration command; a held job's boundary is the job itself ("Held jobs"). An Nx run mixing Cargo and non-Cargo
 leaves outside a hold holds no reservation of its own: Cargo leaves use mbx, non-Cargo leaves reserve, and local fan-out
 consumes only the admitted leaf's grant. A reservation does not discover Cargo children. Reserving around an
@@ -2209,11 +2659,11 @@ test-runner boundaries" and "Open questions"). The external-work interface belon
 [mbx reserve](https://mr-boxington.jdx.dev/scheduling#reserve-capacity-for-external-work) for one command,
 [mbx reservations](https://mr-boxington.jdx.dev/scheduling#serve-reservations-to-many-commands) for many.
 
-**Without mbx, every job receives its own GNU make jobserver fifo**, served by its supervisor at the constant count `g`.
-The fifo bounds the compiler and test threads one build tree starts, not host-wide capacity. Two jobs may each hold
-`cores` tokens, and the kernel weighs their runnable threads by class. This non-mbx mechanism remains unchanged. The
-remaining bullets specify that mechanism and the local sizing inside an external reservation; they do not add another
-host grant around mbx Cargo work.
+**Without mbx, every job receives its own GNU make jobserver fifo**, served by its supervisor at the count `g`, which
+only a land's gate lowers, for its span ("A land's gate takes tokens back"). The fifo bounds the compiler and test
+threads one build tree starts, not host-wide capacity. Two jobs may each hold `cores` tokens, and the kernel weighs
+their runnable threads by class. This non-mbx mechanism remains unchanged. The remaining bullets specify that mechanism
+and the local sizing inside an external reservation; they do not add another host grant around mbx Cargo work.
 
 Measured 2026-10-21 under a default of one token: an `nx run-many` under `cowshed exec` handed that one token to its
 runners in turn, which waited 261, 473, 664 and 887 s for it, and the run took 21m19s against 5m54s on the host route.
@@ -2235,11 +2685,13 @@ runners in turn, which waited 261, 473, 664 and 887 s for it, and the run took 2
   `<store>/run/cpu/<base64url-incarnation>/job-<id>.fifo`, mode `0600`, in the workspace's pool directory, which the
   sandbox opens for reading and writing fifos and nothing else (04_sandbox.md). It opens it `O_RDWR`, keeps that
   descriptor for the job's life, so the bytes survive while no reader has it open, and writes `g − 1` token bytes: the
-  command holds the implicit first token, as make's protocol has it. At the job's end it closes and unlinks the fifo,
-  and a supervisor's start removes every fifo left in its pool directory. A Cargo that outlives the fifo keeps its open
-  descriptor and runs on unbounded until it ends; one started after finds no fifo and runs unconfigured. The incarnation
-  component is the unpadded 22-byte base64url encoding of all 128 bits of the validated workspace incarnation, never a
-  digest or prefix; the sandbox builder and the supervisor derive this one layout through the same helper.
+  command holds the implicit first token, as make's protocol has it. While a land's gate runs it reads back the token
+  bytes the fifo holds and those returned to it, and writes them back when the gate ends ("A land's gate takes tokens
+  back"). At the job's end it closes and unlinks the fifo, and a supervisor's start removes every fifo left in its pool
+  directory. A Cargo that outlives the fifo keeps its open descriptor and runs on unbounded until it ends; one started
+  after finds no fifo and runs unconfigured. The incarnation component is the unpadded 22-byte base64url encoding of all
+  128 bits of the validated workspace incarnation, never a digest or prefix; the sandbox builder and the supervisor
+  derive this one layout through the same helper.
 - **A nested exec shares its parent's fifo.** A `cowshed exec` from inside a job whose inherited `CARGO_MAKEFLAGS` fifo
   lies in the new job's own workspace pool directory reuses that fifo and its `BOUNDED_EXEC_CPU_TOKENS` count, so a
   test's child build reads the test run's tokens and waits only for a sibling's thread, which is the jobserver's
@@ -2264,17 +2716,32 @@ runners in turn, which waited 261, 473, 664 and 887 s for it, and the run took 2
   budgeting the run: Stryker started 31 workers per package and cargo-mutants a jobserver of one task per core, side by
   side, and Stryker for three packages and a fourth target were SIGKILLed within 20 seconds. The pool serves its own
   FIFO queue, granting the head `min(want, free)` once one token is free, every grant whole: no request holds part of a
-  grant while it waits for more, so no two deadlock on each other's tokens. Its fifo holds the free count: a socket
-  child takes the fifo's bytes first and the implicit token last, and its close writes them back, so a Cargo reading the
-  fifo and a nested runner holding a grant never count one token twice. A granted `bounded-exec` serves its grant the
-  same way, as a pool its own nested runners take from; no runner asks the gateway. A pool's end ends accounting, never
-  work: a command whose lending parent exits runs on to its own exit and is judged by that exit alone. The run's pool
-  runs on a thread of its own ("Deadlines"); the run's `postTasksExecution` closes it, and a run that dies first takes
-  it with its process. The plugin's `run-cpu-pool.test.ts` holds that shape over a real socket: two sweeps each asking
-  31 of a 4-token run pool, the first granted 4 and the second queued until the first returned them. Its
-  `cpu-pool.silence.ts`, which the `test-pool-silence` target runs, queues a runner in another process on a 1-token run
-  pool and blocks the thread that served the run for the silence bound plus a heartbeat (20 s): the runner stays queued
-  and is granted once the holder returns its token.
+  grant while it waits for more, so no two deadlock on each other's tokens. A request may ask as lent (`lend`, one token
+  for one test case; "A case starts on a core", Inside a hold) and names its leaf's predicted work left (`left`: the sum
+  of the last recorded walls of the leaf's cases, less those of the cases that finished running). Lent requests queue
+  behind every other request, the one whose leaf has the most work left first and arrival order among equals, so the
+  tokens nobody asks for go to the suite that would otherwise end last. The pool grants a lent request only when no
+  leaf's request waits and no leaf's grant has returned within the settle time (3 s): Nx starts a run's next task when
+  one ends, and that task's leaf takes what its predecessor freed before any case does; a token a case returns is lent
+  again at once. A lent token is charged no memory. A leaf whose cases ask for themselves says so in its own request
+  (`gated`). When it closes, a run's pool that granted a leaf fewer tokens than it asked, or lent any, says
+  `cowshed: cpu-pool idle beside_starved_core_s=<s> starved=<n> lent=<n>`: the token-seconds no socket grant held while
+  an ungated leaf held fewer tokens than it asked or a lent request waited, the count of leaves granted fewer than they
+  asked (including gated leaves), and the lent tokens granted. Tokens a Cargo holds from the fifo are not seen and count
+  as idle. The rule is `pool-admission.ts` (`place`, `admit`, `IdleBesideStarved`), held by `pool-admission.test.ts` as
+  tables and as a property over random arrivals: no lent request is granted while a leaf's request waits or inside the
+  settle time, and a granted lent request never has less work left than one left waiting; `cpu-pool.test.ts` holds the
+  same over a real socket on a clock the test moves. Its fifo holds the free count: a socket child takes the fifo's
+  bytes first and the implicit token last, and its close writes them back, so a Cargo reading the fifo and a nested
+  runner holding a grant never count one token twice. A granted `bounded-exec` serves its grant the same way, as a pool
+  its own nested runners take from; no runner asks the gateway. A pool's end ends accounting, never work: a command
+  whose lending parent exits runs on to its own exit and is judged by that exit alone. The run's pool runs on a thread
+  of its own ("Deadlines"); the run's `postTasksExecution` closes it, and a run that dies first takes it with its
+  process. The plugin's `run-cpu-pool.test.ts` holds that shape over a real socket: two sweeps each asking 31 of a
+  4-token run pool, the first granted 4 and the second queued until the first returned them. Its `cpu-pool.silence.ts`,
+  which the `test-pool-silence` target runs, queues a runner in another process on a 1-token run pool and blocks the
+  thread that served the run for the silence bound plus a heartbeat (20 s): the runner stays queued and is granted once
+  the holder returns its token.
 
   The run's pool also charges memory, since leaves whose peaks together exceed the run's memory must not start side by
   side. Each leaf is charged its task's last recorded memory peak, and a leaf is granted only while the charged peaks of
@@ -2362,27 +2829,27 @@ runners in turn, which waited 261, 473, 664 and 887 s for it, and the run took 2
   macOS. The command runs under a Bun waiter (`peak-waiter.ts`). Every 250 ms while the command runs, the waiter sums
   what the command and each descendant the kernel links to it hold: on macOS each process's `ri_phys_footprint` from
   `proc_pid_rusage`, which counts its compressed pages, the tree walked by `proc_listchildpids`; on Linux each process's
-  `VmRSS` from `/proc/<pid>/status`, the tree walked by each task's `children`. It keeps the largest sum. At the exit it
-  takes the larger of that and `Subprocess.resourceUsage().maxRSS` (in bytes from Bun 1.4.0, in the kernel's KiB on
-  Linux before it), which a spike between two samples still reaches; Node, which runs the executor, reaps a child
-  without its rusage. A tree it could not read is said on the command's stderr, and its peak is then the larger of what
-  was read and `ru_maxrss`. The waiter reports the peak on its own descriptor, passes the command its stdio and
-  descriptors 3 to 5, and ends as the command did. It leads the leaf's process group and names the command's pid on that
-  descriptor when it starts it: the command is the leaf's runner, the one a hang snapshot samples (08_testing.md), never
-  the waiter. Measured on macOS arm64 with Bun 1.4.4: 17.4 MB resident and 10 to 20 ms per leaf. A descendant that
-  leaves the tree (a daemon that reparents itself) is no longer the leaf's. `ru_maxrss` alone is the largest resident
-  set any one process of the tree reached, which charged a leaf whose processes held memory side by side less than it
-  took: measured on macOS arm64, a shell whose four `node` children each held 64 MiB at once recorded 123.7 MB by
-  `ru_maxrss` and records 357.2 MB by the sampled sum. Measured on a downstream Linux CI runner (32 vCPU, cgroup
-  `memory.max` 32 GiB, no mbx, no supervisor): a test run across the repository with every target side by side started
-  about 32 `bun test` leaves of 3 to 4 GB peak each on CPU tokens alone, and the kernel OOM-killed them (exit 137) every
-  run. `pool-admission.test.ts` holds the admission rule in a table, `host-memory.linux.test.ts` the Linux reading,
-  `host-memory.test.ts` a tree's sum, `run-cpu-pool.test.ts` a leaf held until a holder returns its memory and a leaf
-  lent fewer workers than it asked for when its peak, measured on one worker, is charged per worker, `executor.test.ts`
-  a leaf that records its measured peak and whose next run is charged it, and one whose four children held memory side
-  by side, recorded at their sum, and `setup-devenv-task-records.test.ts` a pull request's and a release workflow's
-  first run starting from the records of the pushes they start from, and a later run taking the record of each task its
-  scope lacks.
+  `VmRSS` from `/proc/<pid>/status`, the tree walked by procinfo's `childPids` (each task's `children`). It keeps the
+  largest sum. At the exit it takes the larger of that and `Subprocess.resourceUsage().maxRSS` (in bytes from Bun 1.4.0,
+  in the kernel's KiB on Linux before it), which a spike between two samples still reaches; Node, which runs the
+  executor, reaps a child without its rusage. A tree it could not read is said on the command's stderr, and its peak is
+  then the larger of what was read and `ru_maxrss`. The waiter reports the peak on its own descriptor, passes the
+  command its stdio and descriptors 3 to 5, and ends as the command did. It leads the leaf's process group and names the
+  command's pid on that descriptor when it starts it: the command is the leaf's runner, the one a hang snapshot samples
+  (08_testing.md), never the waiter. Measured on macOS arm64 with Bun 1.4.4: 17.4 MB resident and 10 to 20 ms per leaf.
+  A descendant that leaves the tree (a daemon that reparents itself) is no longer the leaf's. `ru_maxrss` alone is the
+  largest resident set any one process of the tree reached, which charged a leaf whose processes held memory side by
+  side less than it took: measured on macOS arm64, a shell whose four `node` children each held 64 MiB at once recorded
+  123.7 MB by `ru_maxrss` and records 357.2 MB by the sampled sum. Measured on a downstream Linux CI runner (32 vCPU,
+  cgroup `memory.max` 32 GiB, no mbx, no supervisor): a test run across the repository with every target side by side
+  started about 32 `bun test` leaves of 3 to 4 GB peak each on CPU tokens alone, and the kernel OOM-killed them
+  (exit 137) every run. `pool-admission.test.ts` holds the admission rule in a table, `host-memory.linux.test.ts` the
+  Linux reading, `host-memory.test.ts` a tree's sum, `run-cpu-pool.test.ts` a leaf held until a holder returns its
+  memory and a leaf lent fewer workers than it asked for when its peak, measured on one worker, is charged per worker,
+  `executor.test.ts` a leaf that records its measured peak and whose next run is charged it, and one whose four children
+  held memory side by side, recorded at their sum, and `setup-devenv-task-records.test.ts` a pull request's and a
+  release workflow's first run starting from the records of the pushes they start from, and a later run taking the
+  record of each task its scope lacks.
 
 - **Runners are sized to the count.** The `bounded-exec` executor reads each runner's requested parallelism from the
   runner's own flag rather than assuming the core count, since a runner's flag and its actual concurrency can disagree:
@@ -2442,7 +2909,10 @@ runners in turn, which waited 261, 473, 664 and 887 s for it, and the run took 2
   waits or runs: every permit that frees goes to waiting interactive work first, then to waiting gate work, and to low
   work whenever both need none ("Held jobs", Order; the laws `lanes_in_order` and `work_conserving`). The admission
   policy belongs to mbx and never preempts an admitted reservation or hold. Without mbx, the existing class placement
-  applies. A gate has no quiet window and creates no additional hold.
+  applies. A gate has no quiet window and creates no additional hold. What a land's gate does take, for its span, is CPU
+  from work already running: the jobserver tokens of every job it withdraws from, and `PRIO_DARWIN_BG` on macOS for a
+  job that runs on past them while the host has no idle core ("A land's gate takes tokens back"). No job waits for it,
+  and every lease and hold stays as admitted.
 - **A job lives with its requester.** A foreground job's only consumer is the process that asked for it, so when that
   process is gone the job stops. A gate job's verdict moves main only through the `cowshed land` its lander runs next,
   so a gate whose lander is gone authorizes nothing and only loads the host. Measured 2026-10-18: a land of another
@@ -2633,15 +3103,27 @@ pressure (it changes who is selectable, never who comes first) and `priority`, w
 
 ## Credentials
 
-- Secrets use macOS Keychain generic passwords under service `dev.cowshed.gateway`; Linux runner credentials use the
-  platform mechanism specified in 10_ci.md. Records carry protocol, exact HTTPS origin, admitted methods, normalized
-  path/package/module scopes, and project `repo_id` where applicable; a bare host-only secret record is invalid.
+- Secrets use macOS Keychain generic passwords under service `dev.cowshed.gateway`. Records carry protocol, exact HTTPS
+  origin, admitted methods, normalized path/package/module scopes, and project `repo_id` where applicable; a bare
+  host-only secret record is invalid.
+- On Linux the credential store is the directory `credentials` in cowshed's support directory, owned by the user at mode
+  0700, holding one record file per binding at mode 0600. `cowshed credential` verbs write it. Enrolment creates the
+  directory when it is absent, writes the record to an exclusively created temporary file in that directory, syncs it
+  and renames it over the record's name, so a reader sees the old record or the new one; removal unlinks the record. The
+  gateway reads the store through `$CREDENTIALS_DIRECTORY`, which its unit sets to that directory, and judges the
+  directory and the record again at every lookup. Writer and reader alike refuse a directory that is a symlink, belongs
+  to another user, or grants group or other any permission; the reader also refuses a record that is not that user's
+  regular file at mode 0600 or 0400. A record's file name is its account key
+  `v1|<repo_id>|<protocol>|<base64url exact origin>` with the `/` of `repo_id` written `%2F` and a `%` written `%25`,
+  which makes it one file-name component. A binding whose name would exceed 255 bytes is refused at enrolment, never
+  truncated; nothing is enrolled under it, so lookup, status and removal find it absent.
 - Credential lookup happens only after endpoint identity, token, project admission, CONNECT authority/SNI, method, and
   normalized path checks. Rotation is observed on next use. Values are never logged, cached in telemetry, placed in
   URLs, or returned to clients.
 - Each workspace CA private key is controller-owned mode 0600 outside every mount. The matching public certificate is an
   in-image server trust anchor only. Create/fork mint a key; destroy removes it.
-- The gateway process is host-side and credential-store access is restricted to that executable identity.
+- The gateway process is host-side and credential-store access is restricted to that executable identity on macOS; on
+  Linux it is restricted to the user that owns the store, by the modes above.
 
 ## Startup contract: mains eagerly, sessions on use
 
@@ -2651,12 +3133,15 @@ mounts are restored. In order:
 1. Validate the host store — both dedicated volumes present, mounted, marked, and with canonical flags (01a_apfs.md). A
    store that fails validation stops here and reports; nothing below can be meaningful without it.
 2. Take the workspace listeners an install carried across the restart ("An install never refuses a client connection"),
-   before anything binds. Then count the recorded projects and list the workspace supervisors still serving from before
-   this daemon, then serve: the control socket and the supervisor manager answer from the first moment. Status answers
-   throughout, and so do the audit, mirror, and simulator requests, none of which reads a workspace mount. Once it
-   serves, the daemon starts the `image-cleanup` thread, which lists the released images a restart or a crash left, then
-   frees them one at a time, and lists again at every release's nudge for as long as the gateway runs ("Deleting
-   released images", below). It reads no mount and waits for neither step 3 nor step 4.
+   before anything binds. Adopt any land-turns handoff snapshot beside the control socket matching this boot session —
+   re-arming `ExitWatch` on every adopted asker and bound command (`Life::exit`), settling any that exited during the
+   gap, and unlinking the snapshot file immediately after adoption ("Land turns") — and sweep any leftover RAM-disk
+   leases, all before the control socket accepts. Then count the recorded projects and list the workspace supervisors
+   still serving from before this daemon, then serve: the control socket and the supervisor manager answer from the
+   first moment. Status answers throughout, and so do the audit, mirror, and simulator requests, none of which reads a
+   workspace mount. Once it serves, the daemon starts the `image-cleanup` thread, which lists the released images a
+   restart or a crash left, then frees them one at a time, and lists again at every release's nudge for as long as the
+   gateway runs ("Deleting released images", below). It reads no mount and waits for neither step 3 nor step 4.
 3. Eagerly heal every recorded project's main: attached and mounted at its checkout path. Each step is a lifecycle span
    of its own — `startup-heal discover`, `startup-heal open <repo>`, `startup-heal mount <repo>/main` — so a slow pass
    reads as the step that spent the time. Session workspaces are not attached by the pass: a session the kernel still
@@ -2754,6 +3239,21 @@ is released (02_workspaces.md, `rm` step 4), so the watch mounts nothing of a wo
 one owner of those waits, one per workspace. When it starts, it makes one pass over every workspace of every recorded
 project, for a mount lost while no gateway watched.
 
+On Linux the watch's table and signal are both `/proc/self/mountinfo` (`lost_mounts/linux.rs`): the table is the file's
+text, and the signal is its poll readiness, since the kernel raises `POLLPRI | POLLERR` on an open `mountinfo` whenever
+a mount or unmount changed the namespace since that descriptor's last poll. The inventory, the startup pass and this
+watch all run on the platform's native execution host (`runtime::native_host`): the APFS image host on macOS, and on
+Linux the directory host, which keeps each payload as a ZFS dataset when the store is a cowshed `store` dataset and as a
+plain directory otherwise. A plain directory is no kernel mount, so it has none to lose
+(`DirectoryExecutionHost::lost_mount`). A dataset has one: a pool import that mounted nothing, or a `zfs unmount` no
+cowshed verb made, leaves its mount record (the symlink at its image path, naming the mountpoint) standing while the
+kernel has nothing of the cowshed root mounted there. `lost_mount` answers that dataset, the one `zfs list` shows with
+that `mountpoint`, for the workspace's own dataset and for the build volume its checkout links; it reads the record, the
+kernel and `zfs list` and changes nothing. The settle then mounts the dataset again from its own `mountpoint` through
+the helper's `mount` verb (`ZfsPayloads::settle`, which `heal_mount` runs before the tree at the mountpoint is judged,
+since an unmounted mountpoint is an empty directory that carries no marker), and the stderr line below names the dataset
+where an image's device stands.
+
 A workspace whose image lock is gone has nothing to remount: the remount, and the wait for a holder, take only a lock
 that exists (01_storage.md, "Lock order"), so a pass that runs after `unadopt` unbound the project recreates neither the
 lock nor the project's directory. The mount table decides, because it is the authority for what is mounted where
@@ -2774,9 +3274,10 @@ mount then waits for a verb or the next start.
 A RAM temp volume is no held workspace: its disk is its keeping caller's ("RAM disks"), and a lost mount of it is
 settled through its leases (`packages/nx-plugin/README.md`, RAM temp).
 
-The regression is `cowshed-cli`'s `real_apfs_the_gateway_remounts_a_held_volume_that_lost_its_mount`: a real fixture
-adopts main and forks a shed, arms the watch on its own store, unmounts both with `diskutil unmount`, and hears both
-remounted at their mountpoints, `nobrowse` with owners honoured and their markers in place.
+The regression is `cowshed-cli`'s `real_apfs_a_removal_under_the_lost_mount_watch_leaves_a_held_build_detach_unpinned`.
+One real fixture proves that the watch remounts its independently unmounted shed at the recorded path, leaves the shed's
+build volume alone while removal holds the image lock across a raw-device dissent, and heals an independently unmounted
+main after the removal. Both remounts are `nobrowse` with owners honoured and their markers in place.
 
 ## Deleting released images
 

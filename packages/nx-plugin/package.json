@@ -1,6 +1,6 @@
 {
   "name": "@smoothbricks/nx-plugin",
-  "version": "0.7.19-next.0",
+  "version": "0.7.25",
   "type": "module",
   "sideEffects": false,
   "main": "./loader.js",
@@ -13,7 +13,6 @@
       "import": "./loader.js",
       "default": "./loader.js"
     },
-
     "./version-actions": {
       "types": "./dist/version-actions.d.cts",
       "require": "./dist/version-actions.cjs",
@@ -173,6 +172,12 @@
       "import": "./dist/workspace-package-policy.js",
       "default": "./dist/workspace-package-policy.js"
     },
+    "./tsconfig-overlap": {
+      "types": "./dist/tsconfig-overlap.d.ts",
+      "development": "./src/tsconfig-overlap.ts",
+      "import": "./dist/tsconfig-overlap.js",
+      "default": "./dist/tsconfig-overlap.js"
+    },
     "./deploy-policy": {
       "types": "./dist/deploy-policy.d.ts",
       "development": "./src/deploy-policy.ts",
@@ -257,6 +262,90 @@
       "import": "./dist/managed-files/private-npm-policy.js",
       "default": "./dist/managed-files/private-npm-policy.js"
     },
+    "./cargo-lock-slice": {
+      "types": "./dist/cargo-lock-slice.d.ts",
+      "development": "./src/cargo-lock-slice.ts",
+      "import": "./dist/cargo-lock-slice.js",
+      "default": "./dist/cargo-lock-slice.js"
+    },
+    "./dependson-overrides-policy": {
+      "types": "./dist/dependson-overrides-policy.d.ts",
+      "development": "./src/dependson-overrides-policy.ts",
+      "import": "./dist/dependson-overrides-policy.js",
+      "default": "./dist/dependson-overrides-policy.js"
+    },
+    "./dot-inputs-policy": {
+      "types": "./dist/dot-inputs-policy.d.ts",
+      "development": "./src/dot-inputs-policy.ts",
+      "import": "./dist/dot-inputs-policy.js",
+      "default": "./dist/dot-inputs-policy.js"
+    },
+    "./generated-outputs-policy": {
+      "types": "./dist/generated-outputs-policy.d.ts",
+      "development": "./src/generated-outputs-policy.ts",
+      "import": "./dist/generated-outputs-policy.js",
+      "default": "./dist/generated-outputs-policy.js"
+    },
+    "./git-index-key": {
+      "types": "./dist/git-index-key.d.ts",
+      "development": "./src/git-index-key.ts",
+      "import": "./dist/git-index-key.js",
+      "default": "./dist/git-index-key.js"
+    },
+    "./linked-package-policy": {
+      "types": "./dist/linked-package-policy.d.ts",
+      "development": "./src/linked-package-policy.ts",
+      "import": "./dist/linked-package-policy.js",
+      "default": "./dist/linked-package-policy.js"
+    },
+    "./output-closure-policy": {
+      "types": "./dist/output-closure-policy.d.ts",
+      "development": "./src/output-closure-policy.ts",
+      "import": "./dist/output-closure-policy.js",
+      "default": "./dist/output-closure-policy.js"
+    },
+    "./project-graph": {
+      "types": "./dist/project-graph.d.ts",
+      "development": "./src/project-graph.ts",
+      "import": "./dist/project-graph.js",
+      "default": "./dist/project-graph.js"
+    },
+    "./root-ignore-scope-policy": {
+      "types": "./dist/root-ignore-scope-policy.d.ts",
+      "development": "./src/root-ignore-scope-policy.ts",
+      "import": "./dist/root-ignore-scope-policy.js",
+      "default": "./dist/root-ignore-scope-policy.js"
+    },
+    "./runtime-input-runs-policy": {
+      "types": "./dist/runtime-input-runs-policy.d.ts",
+      "development": "./src/runtime-input-runs-policy.ts",
+      "import": "./dist/runtime-input-runs-policy.js",
+      "default": "./dist/runtime-input-runs-policy.js"
+    },
+    "./test-arguments-policy": {
+      "types": "./dist/test-arguments-policy.d.ts",
+      "development": "./src/test-arguments-policy.ts",
+      "import": "./dist/test-arguments-policy.js",
+      "default": "./dist/test-arguments-policy.js"
+    },
+    "./test-reads": {
+      "types": "./dist/test-reads.d.ts",
+      "development": "./src/test-reads.ts",
+      "import": "./dist/test-reads.js",
+      "default": "./dist/test-reads.js"
+    },
+    "./tsconfig-inputs-policy": {
+      "types": "./dist/tsconfig-inputs-policy.d.ts",
+      "development": "./src/tsconfig-inputs-policy.ts",
+      "import": "./dist/tsconfig-inputs-policy.js",
+      "default": "./dist/tsconfig-inputs-policy.js"
+    },
+    "./tsconfig-sources": {
+      "types": "./dist/tsconfig-sources.d.ts",
+      "development": "./src/tsconfig-sources.ts",
+      "import": "./dist/tsconfig-sources.js",
+      "default": "./dist/tsconfig-sources.js"
+    },
     "./managed-files/context": {
       "types": "./dist/managed-files/context.d.ts",
       "development": "./src/managed-files/context.ts",
@@ -269,13 +358,25 @@
     "smoo-nx-cargo-hash": "./dist/bin/smoo-nx-cargo-hash.js",
     "smoo-nx-cargo-toolchain": "./dist/bin/smoo-nx-cargo-toolchain.js",
     "smoo-nx-nextest-timings": "./dist/bin/smoo-nx-nextest-timings.js",
+    "smoo-nx-suite-minimum": "./dist/bin/smoo-nx-suite-minimum.js",
     "smoo-nx-bound-failures": "./dist/bin/smoo-nx-bound-failures.js",
     "smoo-nx-test-walks": "./dist/bin/smoo-nx-test-walks.js",
     "smoo-nx-test-clocks": "./dist/bin/smoo-nx-test-clocks.js",
     "smoo-nx-publish": "./dist/bin/smoo-nx-publish.js",
     "smoo-nx-forbidden-spellings": "./dist/bin/smoo-nx-forbidden-spellings.js",
     "smoo-nx-go-test-build": "./dist/bin/smoo-nx-go-test-build.js",
-    "smoo-nx-go-test-run": "./dist/bin/smoo-nx-go-test-run.js"
+    "smoo-nx-go-test-run": "./dist/bin/smoo-nx-go-test-run.js",
+    "smoo-nx-build-state-outputs": "./dist/bin/smoo-nx-build-state-outputs.js",
+    "smoo-nx-cargo-lock-slice": "./dist/bin/smoo-nx-cargo-lock-slice.js",
+    "smoo-nx-dependson-overrides": "./dist/bin/smoo-nx-dependson-overrides.js",
+    "smoo-nx-dot-inputs": "./dist/bin/smoo-nx-dot-inputs.js",
+    "smoo-nx-git-index-key": "./dist/bin/smoo-nx-git-index-key.js",
+    "smoo-nx-linked-package-files": "./dist/bin/smoo-nx-linked-package-files.js",
+    "smoo-nx-output-closure": "./dist/bin/smoo-nx-output-closure.js",
+    "smoo-nx-root-ignore-scope": "./dist/bin/smoo-nx-root-ignore-scope.js",
+    "smoo-nx-runtime-input-runs": "./dist/bin/smoo-nx-runtime-input-runs.js",
+    "smoo-nx-runtime-inputs": "./dist/bin/smoo-nx-runtime-inputs.js",
+    "smoo-nx-tsconfig-inputs": "./dist/bin/smoo-nx-tsconfig-inputs.js"
   },
   "generators": "./generators.json",
   "executors": "./executors.json",
@@ -284,9 +385,39 @@
   },
   "nx": {
     "targets": {
+      "tsc-js": {
+        "//": "The Cowshed backstop export is checked-in JavaScript and declarations, not a Cowshed emit output.",
+        "dependsOn": [
+          {
+            "projects": [
+              "build-inputs",
+              "cargo-retain",
+              "lmao",
+              "procinfo",
+              "validation"
+            ],
+            "target": "*-js"
+          }
+        ],
+        "inputs": [
+          "...",
+          "{workspaceRoot}/packages/cowshed/crates/cowshed-os/test-backstop.js",
+          "{workspaceRoot}/packages/cowshed/crates/cowshed-os/test-backstop.d.ts"
+        ]
+      },
       "build": {
         "dependsOn": [
-          "...",
+          {
+            "projects": [
+              "build-inputs",
+              "cargo-retain",
+              "lmao",
+              "procinfo",
+              "validation"
+            ],
+            "target": "build"
+          },
+          "tsc-js",
           "copy-nx-publish-assets"
         ]
       },
@@ -532,6 +663,9 @@
           "bunToolchain",
           {
             "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh go version"
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
           }
         ],
         "outputs": [
@@ -543,6 +677,29 @@
           "env": {
             "TTSC_CACHE_DIR": ".cache/ttsc-plugin-hosts"
           }
+        }
+      },
+      "go-progress-stdlib-cache": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "smooTaskKind": "test"
+        },
+        "inputs": [
+          "{projectRoot}/src/executors/bounded-exec/__tests__/go-link-barrier-toolexec.cjs",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh sh -c 'go version && go env CGO_ENABLED GOFLAGS GOARM64 GOAMD64'"
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/.cache/go-progress-stdlib-cache/"
+        ],
+        "options": {
+          "command": "sh -eu -c 'out=\"$PWD/.cache/go-progress-stdlib-cache\"; stage=\"$out.tmp.$$\"; seed=$(mktemp -d); trap \"rm -rf \\\"$seed\\\" \\\"$stage\\\"\" EXIT; mkdir -p \"$stage\"; printf \"module seed\\n\\ngo 1.24\\n\" > \"$seed/go.mod\"; printf \"package seed\\nimport (\\\"runtime\\\"; \\\"testing\\\")\\nfunc TestSeed(t *testing.T) { runtime.Gosched() }\\n\" > \"$seed/seed_test.go\"; wrapper=\"$PWD/src/executors/bounded-exec/__tests__/go-link-barrier-toolexec.cjs\"; (cd \"$seed\" && GOCACHE=\"$stage\" GOWORK=off GOTOOLCHAIN=local GOPROXY=off go test -p=1 -count=1 -c -o /dev/null -toolexec=\"node $wrapper\" .); rm -rf \"$out\"; mv \"$stage\" \"$out\"'",
+          "cwd": "{projectRoot}"
         }
       },
       "test-shard1": {
@@ -558,6 +715,9 @@
           {
             "dependentTasksOutputFiles": "**/test-stream/archive.tar.zst",
             "transitive": false
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
           }
         ],
         "dependsOn": [
@@ -590,6 +750,9 @@
           {
             "dependentTasksOutputFiles": "**/test-stream/archive.tar.zst",
             "transitive": false
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
           }
         ],
         "dependsOn": [
@@ -622,6 +785,9 @@
           {
             "dependentTasksOutputFiles": "**/test-stream/archive.tar.zst",
             "transitive": false
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
           }
         ],
         "dependsOn": [
@@ -654,6 +820,9 @@
           {
             "dependentTasksOutputFiles": "**/test-stream/archive.tar.zst",
             "transitive": false
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
           }
         ],
         "dependsOn": [
@@ -676,6 +845,7 @@
       "test-host": {
         "executor": "@smoothbricks/nx-plugin:bounded-exec",
         "cache": true,
+        "//": "Keyed on every upstream output but the cowshed release record (<binary>.build), which names HEAD and moves with every commit; no host test reads it.",
         "inputs": [
           "...",
           "default",
@@ -685,7 +855,7 @@
           "{workspaceRoot}/tooling/direnv/devenv.lock",
           "{workspaceRoot}/packages/cowshed/bin/**/*",
           {
-            "dependentTasksOutputFiles": "**/*",
+            "dependentTasksOutputFiles": "**/!(*.build)",
             "transitive": true
           }
         ],
@@ -702,7 +872,8 @@
               "cowshed"
             ],
             "target": "ram-fixture"
-          }
+          },
+          "go-progress-stdlib-cache"
         ],
         "options": {
           "command": "bun test --timeout=0 ./src/executors/bounded-exec/ram-temp-host.test.ts ./src/executors/bounded-exec/executor-host.test.ts ./src/executors/bounded-exec/go-progress-host.test.ts ./src/executors/bounded-exec/cargo-progress-host.test.ts ./src/nx-daemon-stop-host.test.ts ./src/nx-daemon-watch-stream-host.test.ts ./src/executors/bounded-exec/hang-diagnostics-host.test.ts",
@@ -717,9 +888,6 @@
     },
     "tags": [
       "npm:public"
-    ],
-    "implicitDependencies": [
-      "!cowshed"
     ],
     "name": "nx-plugin"
   },
@@ -749,15 +917,14 @@
     "directory": "packages/nx-plugin"
   },
   "dependencies": {
-    "@nx/js": "24.0.3",
+    "@nx/js": "24.0.6",
     "@smoothbricks/build-inputs": "workspace:*",
     "@smoothbricks/cargo-retain": "workspace:*",
     "@smoothbricks/cowshed": "workspace:*",
-    "@smoothbricks/nextest-extract": "workspace:*",
+    "@smoothbricks/procinfo": "workspace:*",
     "jsonc-parser": "^3.3.1",
     "minimatch": "10.2.5",
     "nx": "latest",
-    "prettier": "^3.9.8",
     "smol-toml": "^1.6.1",
     "tslib": "^2.8.1",
     "typescript": "^6.0.3",

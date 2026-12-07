@@ -191,6 +191,13 @@ describe('setupPrompt', () => {
     });
   });
 
+  it('needs a prompt when setup would install the ZFS root helper, as doctor reports it', () => {
+    const report = doctor(finding('host-root-helper', 'error', 'cowshed setup'), finding('gateway', 'info'));
+    expect(setupPrompt(report)).toEqual({
+      kind: 'needed',
+      reasons: ['host-root-helper: host-root-helper message'],
+    });
+  });
   const storage = [
     'host-storage',
     'host-volume-absent',
@@ -399,6 +406,17 @@ describe('setupOutcome', () => {
     expect(setupOutcome(6, JSON.stringify({ ok: false }))).toEqual({
       kind: 'failed',
       why: 'setup exited 6 without an error envelope',
+    });
+  });
+
+  it('is withdrawn when await-turns exits 103 without running setup', () => {
+    expect<unknown>(setupOutcome(103, '')).toEqual({
+      kind: 'withdrawn',
+      why: "the install's wait for the land turns was withdrawn",
+    });
+    expect<unknown>(setupOutcome(103, '  \n')).toEqual({
+      kind: 'withdrawn',
+      why: "the install's wait for the land turns was withdrawn",
     });
   });
 });
@@ -618,6 +636,8 @@ run)
     mkdir -p "packages/cowshed/dist/bin/darwin-$arch"
     cp "$FIX_STATE/staged.sh" "packages/cowshed/dist/bin/darwin-$arch/cowshed"
     chmod +x "packages/cowshed/dist/bin/darwin-$arch/cowshed"
+    cp "$FIX_STATE/staged.sh" "packages/cowshed/dist/bin/darwin-$arch/cowshed-helper"
+    chmod +x "packages/cowshed/dist/bin/darwin-$arch/cowshed-helper"
     echo "release record" >"packages/cowshed/dist/bin/darwin-$arch/cowshed.build"
     ;;
   *) exit 97 ;;
@@ -638,6 +658,9 @@ gateway)
   # The install's waited fence: the stand-in takes it at once and runs the command under it.
   if [ "$2" = await-turns ]; then
     [ "$3" = -- ] || exit 64
+    if [ -f "$FIX_STATE/await-turns-exit" ]; then
+      exit "$(cat "$FIX_STATE/await-turns-exit")"
+    fi
     shift 3
     exec "$@"
   fi
@@ -936,6 +959,8 @@ describe('land-install.sh', () => {
     expect(statSync(binary).mode & 0o111).not.toBe(0);
     // Setup judges the install by the release record beside the binary, so the stage carries it.
     expect(readFileSync(`${binary}.build`, 'utf8')).toBe('release record\n');
+    // Setup installs nothing from a build with no root helper beside it, so the stage carries that too.
+    expect(statSync(`${binary}-helper`).mode & 0o111).not.toBe(0);
     expect(
       readFileSync(
         join(install.stage, 'node_modules/@smoothbricks/nx-cache-server/dist/server/nx-cache-server.js'),
@@ -1130,12 +1155,25 @@ describe('land-install.sh', () => {
     );
     install.set('setup.exit', '4');
     const run = install.run();
-    expect(run.status, run.stderr).toBe(0);
-    expect(onlyLine(run.stdout).text).toBe('failed: setup exited 4: conflict: the build lacks an installed commit');
+    expect(run.status, run.stderr).toBe(1);
+    expect(onlyLine(run.stdout).text).toBe(
+      `failed: setup exited 4: conflict: the build lacks an installed commit, then rerun ${RERUN(install)}`,
+    );
     // Refused twice, each after its own wait in order, then classified by a fresh status.
     expect(install.log('staged.log')).toHaveLength(7);
   });
 
+  it('fails the install when the setup child exits without an answer, naming the rerun its whole stage resumes at', () => {
+    const install = fixture();
+    // As cb32b5431a's install: the devenv that runs setup exits 1 before setup answers anything.
+    install.set('setup.json', '');
+    install.set('setup.exit', '1');
+    const run = install.run();
+    expect(run.status, run.stderr).toBe(1);
+    expect(onlyLine(run.stdout).text).toBe(
+      `failed: setup exited 1 without an error envelope, then rerun ${RERUN(install)}`,
+    );
+  });
   it('records a failure that is not a refusal as failed, and reads no second status', () => {
     const install = fixture();
     install.set(
@@ -1147,9 +1185,9 @@ describe('land-install.sh', () => {
     );
     install.set('setup.exit', '6');
     const run = install.run();
-    expect(run.status, run.stderr).toBe(0);
+    expect(run.status, run.stderr).toBe(1);
     expect(onlyLine(run.stdout).text).toBe(
-      'failed: setup exited 6: sandbox-denied: administrator authorization was declined',
+      `failed: setup exited 6: sandbox-denied: administrator authorization was declined, then rerun ${RERUN(install)}`,
     );
     expect(install.log('staged.log')).toHaveLength(4);
   });
@@ -1193,6 +1231,26 @@ describe('land-install.sh', () => {
     expect(install.log('staged.log')).toHaveLength(2);
   });
 
+  it('defers with the rerun command and runs no setup when await-turns is withdrawn', () => {
+    const install = fixture();
+    install.set('installed-status.json', BUSY_STATUS);
+    install.set('status.json', BUSY_STATUS);
+    install.set('await-turns-exit', '103');
+    const run = install.run();
+    expect(run.status, run.stderr).toBe(0);
+    const line = onlyLine(run.stdout).text;
+    expect(line).toStartWith('deferred: ');
+    expect(line).toContain('withdrawn');
+    expect(line).toEndWith(`; rerun ${RERUN(install)}`);
+    // Withdrawn await-turns must not be retried and must not run setup.
+    const binary = join(install.stage, 'dist/bin/darwin-arm64/cowshed');
+    expect(install.log('staged.log')).toEqual([
+      '--json doctor [cwd /]',
+      '--json gateway status [cwd /]',
+      `gateway await-turns -- ${binary} --json setup [cwd elsewhere]`,
+    ]);
+  });
+
   it('removes the partial stages a crashed run left, whatever land they were for, under the stage lock', () => {
     const install = fixture();
     const root = dirname(install.stage);
@@ -1212,7 +1270,7 @@ describe('land-install.sh', () => {
     const install = fixture();
     install.set('build-fails', '');
     const run = install.run();
-    expect(run.status, run.stderr).toBe(0);
+    expect(run.status, run.stderr).toBe(1);
     expect(onlyLine(run.stdout).text).toBe('failed: the production build of cowshed:cli-record-arm64-macos exited 1');
     expect(existsSync(join(install.main, '.cache', 'cowshed-release'))).toBe(false);
     expect(install.log('staged.log')).toEqual([]);
@@ -1234,7 +1292,7 @@ describe('land-install.sh', () => {
     const install = fixture();
     install.set('bundle-fails', '');
     const run = install.run();
-    expect(run.status, run.stderr).toBe(0);
+    expect(run.status, run.stderr).toBe(1);
     expect(onlyLine(run.stdout).text).toBe('failed: the production build of cowshed:cli-record-arm64-macos exited 1');
     expect(install.log('nx.log')).toEqual([NX_SHOW(install), NX_BUNDLE(install)]);
     const calls = cowshedCalls(install);
@@ -1254,7 +1312,7 @@ describe('land-install.sh', () => {
     const install = fixture();
     install.set('fork-fails', '');
     const run = install.run();
-    expect(run.status, run.stderr).toBe(0);
+    expect(run.status, run.stderr).toBe(1);
     expect(onlyLine(run.stdout).text).toBe(`failed: cowshed fork ${install.shed} --ref ${install.head} exited 5`);
     const calls = cowshedCalls(install);
     expect(install.log('cowshed.log')).toEqual([
@@ -1311,7 +1369,7 @@ describe('land-install.sh', () => {
     const built = install.log('nx.log').length;
     const second = landAnother(install);
     const run = install.run({ args: [install.head, second] });
-    expect(run.status, run.stderr).toBe(0);
+    expect(run.status, run.stderr).toBe(1);
     expect(onlyLine(run.stdout).text).toBe(
       `failed: the shed ${install.shed} cannot be re-pointed to ${second} (cowshed rebase exited 4): ` +
         `cowshed: workspace ${install.shed} has uncommitted work: stray.txt`,
@@ -1339,7 +1397,7 @@ describe('land-install.sh', () => {
     const built = install.log('nx.log').length;
     const second = landAnother(install);
     const run = install.run({ args: [install.head, second] });
-    expect(run.status, run.stderr).toBe(0);
+    expect(run.status, run.stderr).toBe(1);
     expect(onlyLine(run.stdout).text).toBe(
       `failed: the shed ${install.shed} cannot be re-pointed to ${second} (cowshed rebase exited 4): ` +
         `cowshed: the replay onto ${second} conflicts`,
@@ -1355,6 +1413,7 @@ describe('land-install.sh', () => {
     const newer = install.run({ args: [install.head, second] });
     expect(newer.status, newer.stderr).toBe(0);
     const run = install.run();
+    expect(run.status, run.stderr).toBe(1);
     expect(onlyLine(run.stdout).text).toBe(
       `failed: the shed ${install.shed} stands at ${second} after cowshed rebase --onto ${install.head}: ` +
         'it is never moved back to an older commit',
@@ -1401,7 +1460,7 @@ describe('land-install.sh', () => {
     const asked = install.log('direnv.log').length;
     const built = install.log('nx.log').length;
     const run = install.run({ args: [install.head, second] });
-    expect(run.status, run.stderr).toBe(0);
+    expect(run.status, run.stderr).toBe(1);
     const refusal = `${shed}/.envrc differs from main's approved .envrc; review it and run 'direnv allow ${shed}'`;
     expect(onlyLine(run.stdout).text).toBe(
       `failed: ${refusal}, then rerun direnv exec ${install.main} sh ${install.main}/tooling/land-install.sh ${install.head} ${second}`,
@@ -1513,6 +1572,9 @@ describe('land-install.sh', () => {
     mkdirSync(dirname(binary), { recursive: true });
     writeFileSync(binary, STAGED_STUB);
     chmodSync(binary, 0o755);
+    // A stage is whole only with the root helper beside the binary.
+    writeFileSync(`${binary}-helper`, STAGED_STUB);
+    chmodSync(`${binary}-helper`, 0o755);
     // A stage is whole only with the release record setup judges the binary by.
     writeFileSync(`${binary}.build`, 'staged earlier\n');
     const server = join(install.stage, 'node_modules/@smoothbricks/nx-cache-server/dist/server/nx-cache-server.js');

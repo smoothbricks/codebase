@@ -6,8 +6,7 @@ import { useFixtureCargoHome } from '@smoothbricks/cargo-retain/testing/fixture-
 import { Glob } from 'bun';
 import { prepareCargoFixture } from './__tests__/cargo-fixture.js';
 import { indexedCargoSources } from './cargo-closure-input.js';
-import { readCargoResolve } from './cargo-source-hash.js';
-
+import { readCargoResolve, resolutionIndexOf } from './cargo-source-hash.js';
 import {
   attributeCargoWorkspacePackages,
   cargoPackageTestInputs,
@@ -291,11 +290,9 @@ describe('Cargo workspace layouts', () => {
       await write(
         root,
         'crates/app/Cargo.toml',
-        '[package]\nname="app"\nbuild="../../../build.rs"\n[dependencies]\nexternal={workspace=true}\nlocal={package="base",path=' +
-          JSON.stringify(join(root, 'crates/base')) +
-          "}\n[target.'cfg(unix)'.dependencies]\nabsolute={path=" +
-          JSON.stringify(join(outside, 'absolute')) +
-          '}\n',
+        `[package]\nname="app"\nbuild="../../../build.rs"\n[dependencies]\nexternal={workspace=true}\nlocal={package="base",path=${JSON.stringify(
+          join(root, 'crates/base'),
+        )}}\n[target.'cfg(unix)'.dependencies]\nabsolute={path=${JSON.stringify(join(outside, 'absolute'))}}\n`,
       );
       await write(root, 'crates/base/Cargo.toml', '[package]\nname="base"\n');
       await write(outside, 'build.rs', 'fn main() {}\n');
@@ -380,11 +377,7 @@ function matches(inputs: readonly string[], path: string): boolean {
  */
 async function testInputs(root: string, memberDir: string, cargoRoot = root): Promise<string[]> {
   await prepareCargoFixture(root);
-  const indexed = new Set(
-    [...new Glob('**/Cargo.toml').scanSync({ cwd: root })].filter(
-      (path) => !path.split('/').some((part) => ['node_modules', 'target', '.nx'].includes(part)),
-    ),
-  );
+  const indexed = resolutionIndexOf(root);
   const cargo = await readCargoResolve(join(cargoRoot, 'Cargo.toml'), root, indexed);
   return cargoPackageTestInputs({
     workspaceRoot: root,

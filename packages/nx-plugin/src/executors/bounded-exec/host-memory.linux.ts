@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { posix } from 'node:path';
-import { childPids } from '../../process-children.linux.js';
+import { childPids } from '../../process-children.js';
 import type {
   HostMemory,
   LiveUsageReading,
@@ -80,7 +80,7 @@ export async function linuxRunMemory(read: (path: string) => Promise<FileRead>):
   if (own !== top && !own.startsWith(`${top}/`)) {
     return failed('unmounted', path, `the run's cgroup lies outside the cgroup2 mount at ${top}`);
   }
-  for (let directory = own; ; ) {
+  for (let directory = own; ;) {
     const file = posix.join(directory, 'memory.max');
     const limit = await read(file);
     if (limit.ok) {

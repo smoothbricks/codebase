@@ -187,12 +187,14 @@ fn descriptor_exhaustion_reports_the_diagnostics_clone_failure() {
             Arc::new(HostActivator {
                 program: ShellHostProgram::dedicated(
                     std::env::current_exe().expect("test executable"),
-                ),
+                )
+                .expect("the test executable as host program"),
                 workspace_mount: PathBuf::from("/"),
                 profile: crate::runtime::supervisor::ChildProfile::unbound(
                     "",
                     &std::env::temp_dir().join("cowshed-diagnostics-profiles"),
                 ),
+                scratch: None,
                 read_only: false,
                 environment: BTreeMap::new(),
                 shared_daemons: Vec::new(),
@@ -221,16 +223,18 @@ fn descriptor_exhaustion_reports_the_diagnostics_clone_failure() {
                     .expect("admit before descriptor exhaustion"),
             )
         };
+        #[cfg(target_os = "linux")]
+        let placement = CommandPlacement::from(JobMembership::from(Arc::clone(&cgroup)));
+        #[cfg(not(target_os = "linux"))]
+        let placement = CommandPlacement::at_nice(10);
+        let handoff = platform::Handoff::prepare(&placement)
+            .expect("prepare handoff before exhausting descriptors");
         let (stdin, stdin_writer) = pipe().expect("job stdin");
         let (stdout_reader, stdout) = pipe().expect("job stdout");
         let (stderr_reader, stderr) = pipe().expect("job stderr");
-        let control = Arc::new(JobControl::new(
-            #[cfg(target_os = "linux")]
-            Arc::clone(&cgroup),
-        ));
+        let control = Arc::new(JobControl::new(placement.membership().cloned()));
         let (_release, released) = oneshot::channel();
         let (events, mut observed) = mpsc::channel(4);
-        #[cfg(target_os = "macos")]
         let monitor = super::super::process_monitor::ProcessMonitor::prepare(
             super::super::process_tree::TreeOwner::Job(job_id),
         )
@@ -245,16 +249,13 @@ fn descriptor_exhaustion_reports_the_diagnostics_clone_failure() {
                 stdin,
                 stdout,
                 stderr,
+                handoff,
             },
             RunCommand {
                 command: HostCommand::Argv(vec![OsString::from("true")]),
                 cwd: PathBuf::from("/"),
                 overlay: Vec::new(),
-                #[cfg(target_os = "macos")]
-                nice: 10,
-                #[cfg(target_os = "linux")]
-                cgroup: Arc::clone(&cgroup),
-                #[cfg(target_os = "macos")]
+                placement,
                 monitor,
             },
             Arc::clone(&control),
@@ -296,10 +297,17 @@ fn descriptor_exhaustion_reports_the_diagnostics_clone_failure() {
         ));
         assert!(observed.recv().await.is_none(), "no process was started");
 
-        let mut diagnostics = String::new();
-        std::fs::File::from(stderr_reader)
-            .read_to_string(&mut diagnostics)
-            .expect("stderr closes after reporting the clone failure");
+        // Read on a blocking thread so the `current_thread` runtime stays free to run the
+        // `JobStderr` writer task to EOF, as the supervisor drains job stderr asynchronously.
+        let diagnostics = tokio::task::spawn_blocking(move || {
+            let mut diagnostics = String::new();
+            std::fs::File::from(stderr_reader)
+                .read_to_string(&mut diagnostics)
+                .expect("stderr closes after reporting the clone failure");
+            diagnostics
+        })
+        .await
+        .expect("read diagnostics stderr");
         assert_eq!(diagnostics, format!("cowshed: {}\n", error.message));
         let mut stdout_bytes = Vec::new();
         std::fs::File::from(stdout_reader)

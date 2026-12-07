@@ -12,6 +12,7 @@ mod cleanup;
 mod config;
 mod control;
 mod disk_lease;
+mod gate_watch;
 mod interfaces;
 mod land_turn;
 #[cfg(target_os = "macos")]
@@ -27,6 +28,7 @@ mod repo_mirror;
 #[cfg(test)]
 #[path = "../../cowshed-core/tests/support/sealed_segments.rs"]
 mod sealed_segments;
+mod session_endpoint;
 mod sim_broker;
 mod task_server;
 mod telemetry;
@@ -42,7 +44,8 @@ pub use config::{
     MirrorCacheConfig, StartupProbe,
 };
 pub use control::{
-    ControlError, ControlFailureCode, FencedLandTurns, GatewayControlClient, TurnFence,
+    ControlError, ControlFailureCode, FencedLandTurns, GatewayControlClient, LandTurnsStatus,
+    TurnFence, TurnWait,
 };
 /// The control-plane data model is re-exported at this root so `cowshed_gateway::WorkspaceSession`
 /// and friends name the same items whether a caller links the daemon or only the types crate.
@@ -81,6 +84,7 @@ pub use repo_mirror::{
     GATEWAY_GIT_FETCH_HELPER_ARG, GitFetchHelperError, MirrorInfo, RepoFetchOutcome, RepoFetchPlan,
     RepoMirrorError, RepoMirrorRequest, RepoTransport, run_gateway_git_fetch_helper,
 };
+pub use session_endpoint::data_socket_root;
 pub use sim_broker::{
     SimBrokerError, SimCommand, SimCommandOutput, SimDevice, SimGrant, SimInstallApproval,
     SimProjectConfig, SimRequest, SimResult, SimRunner,

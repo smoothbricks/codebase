@@ -2,8 +2,9 @@
  * Utility functions for Arrow conversion
  */
 
-import { copyBits, countNulls } from '@smoothbricks/arrow-builder';
+import { copyBits } from '@smoothbricks/arrow-builder';
 import { Column } from '@uwdata/flechette';
+import { bitmapByteLenKernel, countNullsKernel, setValidityBitKernel } from '../../arrow/kernels.js';
 import type { AnySpanBuffer } from '../types.js';
 
 const UTF8_ENCODER = new TextEncoder();
@@ -86,7 +87,7 @@ export function concatenateNullBitmaps(buffers: AnySpanBuffer[], columnName: str
   if (!hasAnyNulls) return { nullBitmap: undefined, nullCount: 0 };
 
   const totalRows = buffers.reduce((sum, buf) => sum + buf._writeIndex, 0);
-  const bitmapBytes = Math.ceil(totalRows / 8);
+  const bitmapBytes = bitmapByteLenKernel(totalRows);
   const nullBitmap = new Uint8Array(bitmapBytes);
   nullBitmap.fill(0xff); // Default all valid
 
@@ -99,10 +100,10 @@ export function concatenateNullBitmaps(buffers: AnySpanBuffer[], columnName: str
 
     if (sourceBitmap) {
       copyBits(nullBitmap, rowOffset, sourceBitmap, 0, rowCount);
-      nullCount += countNulls(sourceBitmap, rowCount);
+      nullCount += countNullsKernel(sourceBitmap, rowCount);
     } else if (buf.getColumnIfAllocated(columnName) === undefined) {
       for (let row = rowOffset; row < rowOffset + rowCount; row++) {
-        nullBitmap[row >>> 3] &= ~(1 << (row & 7));
+        setValidityBitKernel(nullBitmap, row, 0);
       }
       nullCount += rowCount;
     }

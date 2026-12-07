@@ -25,9 +25,7 @@
 //! stop and wait for that job; the supervisor also releases any daemon its keeper watched.
 
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::io;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -38,10 +36,21 @@ use crate::api::dto::{
     CommandArg, ExecCommand, ExecRequest, ExitStatus, JobId, JobInfo, RunSandboxMode, StdinSource,
     WorkspacePath,
 };
+
+use super::job_program::{JobPath, Lookup};
 use crate::capabilities::nx;
 use crate::error::{CowshedError, Result};
 use crate::metadata::WorkspaceRole;
 use crate::sandbox::SandboxConfig;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
 
 /// How often a shed's supervisor probes its Nx daemon. Short, because from the daemon's death to
 /// the next probe a host client finds no daemon and starts its own outside the sandbox, and a
@@ -154,7 +163,6 @@ pub(crate) fn live_pid(record: &Path) -> Option<libc::pid_t> {
 }
 
 /// A live daemon's record, as the one read that verified it holds it.
-#[cfg(target_os = "macos")]
 pub(crate) struct LiveRecord {
     pub pid: libc::pid_t,
     pub bytes: Vec<u8>,
@@ -162,7 +170,6 @@ pub(crate) struct LiveRecord {
 
 /// The record `record` holds when the daemon it names is live: its bytes and pid, from the one
 /// read that verified the daemon, so a copy of it can only ever name that daemon.
-#[cfg(target_os = "macos")]
 pub(crate) fn live_record(record: &Path) -> Option<LiveRecord> {
     match read_and_probe(record) {
         (Probe::Live, Some((pid, bytes))) => Some(LiveRecord { pid, bytes }),
@@ -172,7 +179,6 @@ pub(crate) fn live_record(record: &Path) -> Option<LiveRecord> {
 
 /// What stopping the daemon a record names may do. The record only nominates a pid: the job's
 /// trusted ledger decides whether that pid is the job's own, and only then is it signalled.
-#[cfg(target_os = "macos")]
 pub(crate) enum DaemonStopPlan {
     /// No process runs the record's pid, or no record exists: there is nothing to stop.
     NotRunning,
@@ -192,7 +198,6 @@ pub(crate) enum DaemonStopPlan {
 /// it names, which a stale record does; that is a supplementary refusal only. Authority is the
 /// ledger's alone: [`super::job_groups::owned_process`]. Unreadable or malformed records or ledgers,
 /// and a pid below one, skip adoption before quiesce without signalling any nominee.
-#[cfg(target_os = "macos")]
 pub(crate) fn prepare_daemon_stop(
     record: &Path,
     ledger: &Path,
@@ -205,7 +210,6 @@ pub(crate) fn prepare_daemon_stop(
     })
 }
 
-#[cfg(target_os = "macos")]
 fn read_daemon_stop_plan(record: &Path, ledger: &Path) -> io::Result<DaemonStopPlan> {
     let record_error = |error: io::Error| {
         io::Error::new(
@@ -278,18 +282,11 @@ fn read_daemon_stop_plan(record: &Path, ledger: &Path) -> io::Result<DaemonStopP
             ),
         });
     }
-    // A job's daemon runs inside its sandbox. Unsandboxed is refused here, but a sandboxed pid
-    // still needs the ledger's proof: this guard only refuses, it never grants.
-    if !cowshed_os::process::sandboxed(pid).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("cannot inspect sandbox of process {pid}: {error}"),
-        )
-    })? {
-        return Ok(DaemonStopPlan::Unproven {
-            pid,
-            reason: format!("process {pid} is not sandboxed, so it is not a job's daemon"),
-        });
+    // A job's daemon runs where its supervisor placed the job. One that provably runs elsewhere
+    // is refused here, but one that may run there still needs the ledger's proof: this guard
+    // only refuses, it never grants.
+    if let Some(reason) = platform::not_a_jobs_daemon(pid)? {
+        return Ok(DaemonStopPlan::Unproven { pid, reason });
     }
     let Some(process) = super::job_groups::owned_process(ledger, pid).map_err(|error| {
         io::Error::new(
@@ -348,11 +345,11 @@ fn read_and_probe(record: &Path) -> (Probe, Option<(libc::pid_t, Vec<u8>)>) {
     }
 }
 
-/// Whether the process `pid` has not exited ([`cowshed_os::process::running`]): a daemon that exited
+/// Whether the process `pid` has not exited ([`procinfo::running`]): a daemon that exited
 /// and is still a zombie awaiting its reaper is gone. A process whose state cannot be read is
 /// left for the socket to judge.
 fn running(pid: libc::pid_t) -> bool {
-    cowshed_os::process::running(pid).unwrap_or(true)
+    procinfo::running(pid).unwrap_or(true)
 }
 
 /// The Nx project whose daemon a supervisor keeps: the project Nx is rooted at under the
@@ -430,6 +427,7 @@ fn start_request(
         hold: false,
         scope: crate::api::dto::ExecScope::Workspace,
         record: crate::api::dto::JobRecord::Cowshed,
+        lander: None,
     })
 }
 
@@ -475,59 +473,25 @@ enum Hold {
     },
 }
 
-/// Where a start job's `node` comes from.
-#[derive(Clone, Copy, Debug)]
-pub(crate) enum NodeSource<'a> {
-    /// The shed activates a shell, which declares its own toolchain (15_capabilities.md,
-    /// "Bootstrap executables"): `node` is whatever the activated PATH names, which only the job
-    /// can tell.
-    Shell,
-    /// The shed activates none: the job's PATH is this bootstrap PATH and nothing else.
-    Path(&'a OsStr),
-}
-
-/// The `node` a start job runs, or why none can run. In a shed that activates a shell, `node`.
-/// In one that activates none, `node` as `execvp` would find it on the job's own bootstrap
-/// `path`, by its absolute path: the first executable `node` along it, past ones that cannot
-/// execute. When the lookup cannot tell -- a directory it may not read -- the job runs `node`
-/// and its start is a failure bounded by [`START_ATTEMPTS`]. When the lookup proves no `node`
-/// along the PATH can run, its `ENOENT`, or `EACCES` when one exists but cannot execute, is named
-/// here rather than met as `sandbox-exec`'s exit 71 at every probe.
-pub(crate) fn daemon_node(node: NodeSource<'_>) -> std::result::Result<CommandArg, String> {
-    let path = match node {
-        NodeSource::Shell => return Ok(CommandArg::from("node")),
-        NodeSource::Path(path) => path,
-    };
-    let mut unexecutable = false;
-    let mut undecided = false;
-    for candidate in std::env::split_paths(path).map(|directory| directory.join("node")) {
-        match std::fs::metadata(&candidate) {
-            Ok(metadata) if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 => {
-                return Ok(CommandArg::new(candidate));
-            }
-            Ok(_) => unexecutable = true,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => unexecutable = true,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) => {}
-            Err(_) => undecided = true,
-        }
+/// The `node` a start job runs, or why none can run (04_sandbox.md, the Nx daemon keeper). In a
+/// shed that activates a shell, `node`. In one that activates none, `node` as `execvp` would find
+/// it on the job's own bootstrap `path`, by its absolute path ([`Lookup::along`]). When the lookup
+/// cannot tell -- a directory it may not read -- the job runs `node` and its start is a failure
+/// bounded by [`START_ATTEMPTS`]. When the lookup proves no `node` along the PATH can run, its
+/// `ENOENT`, or `EACCES` when one exists but cannot execute, is named here rather than met as
+/// `sandbox-exec`'s exit 71 at every probe.
+pub(crate) fn daemon_node(job: JobPath<'_>) -> std::result::Result<CommandArg, String> {
+    match job {
+        JobPath::Shell => Ok(CommandArg::from("node")),
+        JobPath::Bootstrap(path) => Lookup::along(path, "node")
+            .runnable("node")
+            .map_err(|errno| {
+                format!(
+                    "no executable `node` on its PATH {}: {errno}",
+                    path.display()
+                )
+            }),
     }
-    if undecided {
-        return Ok(CommandArg::from("node"));
-    }
-    let errno = if unexecutable {
-        libc::EACCES
-    } else {
-        libc::ENOENT
-    };
-    Err(format!(
-        "no executable `node` on its PATH {}: {}",
-        path.display(),
-        io::Error::from_raw_os_error(errno)
-    ))
 }
 
 /// How the start job `job` ended, as the keeper says it; `None` for an exit 0.
@@ -1070,7 +1034,6 @@ pub(crate) async fn next_probe(
 
 /// What stopping one ledger-owned landing daemon did. Every failure is a diagnostic here, never an
 /// error: a failed stop cannot abort a land whose HEAD has already moved.
-#[cfg(target_os = "macos")]
 #[derive(Debug)]
 pub(crate) struct OwnedStopOutcome {
     pub(crate) pid: i32,
@@ -1083,12 +1046,11 @@ pub(crate) struct OwnedStopOutcome {
 /// take the forks it made since the plan while it still runs, `SIGTERM` the exact identity the
 /// ledger proved, then wait on the exit watch registered before any signal for the shared grace
 /// and end the plugin workers it forked ([`super::daemon_watch::Orphans::end`]). The daemon's own
-/// `SIGTERM` handler closes its socket and deletes its record (pinned Nx 24.0.3,
+/// `SIGTERM` handler closes its socket and deletes its record (pinned Nx 24.0.6,
 /// `daemon/server/shutdown-utils.js`), so nothing is left to clean, and no command, nor the shell
 /// activation it would enter through, can hold the stop past the grace (16_build_volumes.md,
 /// Land 4). A daemon already gone is stopped: a signal it no longer accepts is said only when it
 /// still runs. Only a join failure of the wait is an error.
-#[cfg(target_os = "macos")]
 pub(crate) async fn stop_owned_daemon(
     process: super::job_groups::OwnedGroupProcess,
     mut watch: super::daemon_watch::DaemonWatch,
@@ -1149,8 +1111,8 @@ pub(crate) async fn stop_owned_daemon(
 #[cfg(test)]
 mod tests {
     use cowshed_os::test_backstop::ChildBackstop as _;
-    #[cfg(target_os = "macos")]
     use cowshed_os::test_backstop::CommandBackstop as _;
+    use std::os::unix::fs::PermissionsExt as _;
     use std::os::unix::net::UnixListener;
 
     use proptest::prelude::*;
@@ -1604,7 +1566,7 @@ mod tests {
     fn probe_and_start(
         keeper: &mut NxDaemonKeeper,
         root: &Path,
-        node: NodeSource<'_>,
+        node: JobPath<'_>,
     ) -> Option<ExecRequest> {
         keeper.observe(Probe::Unrecorded, root);
         keeper.start(root, root, daemon_node(node))
@@ -1625,7 +1587,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_start_with_no_node_on_its_path_is_refused_without_a_job_until_one_appears() {
         let (root, path) = scratch();
-        let node = NodeSource::Path(&path);
+        let node = JobPath::Bootstrap(&path);
         let mut keeper = keeper();
 
         assert!(probe_and_start(&mut keeper, &root, node).is_none());
@@ -1655,7 +1617,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_start_whose_only_node_cannot_execute_is_refused_with_its_eacces_named() {
         let (root, path) = scratch();
-        let node = NodeSource::Path(&path);
+        let node = JobPath::Bootstrap(&path);
         plant(&root.join("a/node"), 0o644);
         plant(&root.join("b/node"), 0o755);
         let request = keeper()
@@ -1680,7 +1642,7 @@ mod tests {
     async fn an_activated_shell_names_its_own_node() {
         let (root, _) = scratch();
         let request = keeper()
-            .start(&root, &root, daemon_node(NodeSource::Shell))
+            .start(&root, &root, daemon_node(JobPath::Shell))
             .expect("an activated shed starts");
         assert_eq!(program(&request), "node");
         std::fs::remove_dir_all(&root).expect("remove scratch");
@@ -1691,7 +1653,7 @@ mod tests {
     fn one_start(keeper: &mut NxDaemonKeeper, served: bool, ending: Option<&str>, daemon: Probe) {
         let root = Path::new(NO_PROJECT);
         keeper
-            .start(root, root, daemon_node(NodeSource::Shell))
+            .start(root, root, daemon_node(JobPath::Shell))
             .expect("a start is admitted");
         let job = JobId::new(1).expect("job id");
         keeper.starting = Some(job);
@@ -1746,7 +1708,7 @@ mod tests {
             tokio::time::advance(pause - Duration::from_secs(1)).await;
             assert!(
                 keeper
-                    .start(root, root, daemon_node(NodeSource::Shell))
+                    .start(root, root, daemon_node(JobPath::Shell))
                     .is_none(),
                 "no start while the pause runs"
             );
@@ -1807,10 +1769,9 @@ mod tests {
         assert!(keeper.may_stop(), "the daemon is gone");
     }
 
-    #[cfg(target_os = "macos")]
     fn sleeper() -> std::process::Child {
         use cowshed_os::fork_lock::Spawn as _;
-        std::process::Command::new("/bin/cat")
+        std::process::Command::new("cat")
             .stdin(std::process::Stdio::piped())
             .spawn_locked()
             .expect("a process reading its stdin")
@@ -1818,7 +1779,6 @@ mod tests {
 
     /// A process whose exit a watch reports only once it has ended, and whose pid observes nothing
     /// once it is reaped. Observing a pid below one is refused rather than read as a group.
-    #[cfg(target_os = "macos")]
     #[test]
     fn an_observed_process_is_watched_to_its_exit_and_a_reaped_pid_observes_nothing() {
         let mut child = sleeper();
@@ -1844,11 +1804,10 @@ mod tests {
 
     /// A process blocked reading its stdin, a pipe the returned child holds, that leads its own
     /// group, as a job's leader does.
-    #[cfg(target_os = "macos")]
     fn group_sleeper() -> std::process::Child {
         use cowshed_os::fork_lock::Spawn as _;
         use std::os::unix::process::CommandExt as _;
-        std::process::Command::new("/bin/cat")
+        std::process::Command::new("cat")
             .stdin(std::process::Stdio::piped())
             .process_group(0)
             .spawn_locked()
@@ -1856,7 +1815,6 @@ mod tests {
     }
 
     /// A ledger that names `child`'s group as one admitted job's, the way the supervisor records it.
-    #[cfg(target_os = "macos")]
     fn ledger_naming(scratch: &Path, child: &std::process::Child) -> PathBuf {
         let leader = super::super::job_groups::GroupLeader::observe(child.id()).unwrap();
         let ledger = scratch.join("supervisor.groups");
@@ -2148,11 +2106,17 @@ mod tests {
         write_record(&forged, foreign.id(), &scratch.join("refusing.sock"));
         std::fs::rename(&forged, &record).unwrap();
         let outcome = stop_owned_daemon(process, watch).await.unwrap();
-        let owned_exited = owned.try_wait().unwrap().is_some();
-        if !owned_exited {
-            owned.kill().unwrap();
-        }
-        owned.wait_bounded().unwrap();
+        // The stop wakes on kqueue's NOTE_EXIT, and XNU posts NOTE_EXIT before the exiting process
+        // can be reaped: bsd/kern/kern_exit.c `proc_exit` calls `proc_knote(p, NOTE_EXIT | …)` and
+        // only later sets `p->p_stat = SZOMB`. A WNOHANG `try_wait` right after the stop can still
+        // find the owned leader exiting, which failed loaded gates. So the bounded wait reaps it, and
+        // its end proves the stop: that wait closes the leader's stdin, which ends `read _` with a
+        // plain exit, so only a signal says the stop's SIGTERM reached it.
+        let owned_status = {
+            use std::os::unix::process::ExitStatusExt as _;
+            owned.wait_bounded().unwrap().signal()
+        };
+        let owned_exited = owned_status == Some(libc::SIGTERM);
         let foreign_alive = foreign.try_wait().unwrap().is_none();
         if foreign_alive {
             foreign.kill().unwrap();
@@ -2161,7 +2125,7 @@ mod tests {
         assert_eq!(outcome.pid, owned_pid);
         assert!(
             outcome.exited && owned_exited,
-            "the owned process exits: {outcome:?}"
+            "the owned process exits on the stop's SIGTERM: {outcome:?}, its end signal {owned_status:?}"
         );
         assert!(
             foreign_alive,
@@ -2170,7 +2134,6 @@ mod tests {
     }
     /// A record written before the process it names started is stale: it names another process
     /// than the one it describes, and is refused even when the ledger proves the pid.
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_record_older_than_its_process_is_unproven_even_when_the_ledger_proves_it() {
         let scratch = crate::temp_root::TempRoot::new_in(
@@ -2201,7 +2164,6 @@ mod tests {
 
     /// A reaped leader names no process and proves nothing: its group id may belong to a later
     /// process, so the record is nothing to stop and the ledger no longer owns anything.
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_reaped_leader_proves_nothing_and_its_record_names_nothing() {
         let scratch = crate::temp_root::TempRoot::new_in(
@@ -2229,7 +2191,6 @@ mod tests {
     /// A leader reaped while a member of its group still runs leaves the group unidentified: the
     /// ledger proves nothing about the survivor, and the record that names the reaped pid is not
     /// renewed as the job's. The survivor is stopped by its own group id, after the assertions.
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_reaped_leader_with_a_live_member_leaves_the_group_unproven() {
         use cowshed_os::fork_lock::Spawn as _;
@@ -2268,7 +2229,7 @@ mod tests {
             prepare_daemon_stop(&record, &ledger).unwrap(),
             DaemonStopPlan::NotRunning
         ));
-        std::process::Command::new("/bin/kill")
+        std::process::Command::new("kill")
             .args(["-KILL", &format!("-{pid}")])
             .status_bounded()
             .expect("kill the survivor's group");
@@ -2601,7 +2562,11 @@ mod lifecycle_authority_tests {
         }
     }
 
-    fn nx_environment(root: &Path) -> [(&'static str, PathBuf); 3] {
+    /// The Nx environment of a fixture workspace at `root`: its data, its cache and its sockets
+    /// beside it in the fixture's scratch. Without `NX_SOCKET_DIR` the daemon binds under the
+    /// host's shared `/tmp/.nx/<uid>/sockets`, which any other Nx on the host may clear while the
+    /// fixture's daemon lives (sb-batch-6 gate 1).
+    fn nx_environment(root: &Path) -> [(&'static str, PathBuf); 4] {
         [
             ("NX_WORKSPACE_ROOT_PATH", root.to_owned()),
             (
@@ -2609,7 +2574,13 @@ mod lifecycle_authority_tests {
                 root.join(".nx/workspace-data"),
             ),
             ("NX_CACHE_DIRECTORY", root.join(".nx/cache")),
+            ("NX_SOCKET_DIR", nx_sockets(root)),
         ]
+    }
+
+    /// The fixture's own socket directory, a sibling of its workspace in the same scratch.
+    fn nx_sockets(root: &Path) -> PathBuf {
+        root.with_file_name("nx-sockets")
     }
 
     /// The real Nx daemon server, started by its own entry point under the same-pid signal profile
@@ -2714,6 +2685,26 @@ mod lifecycle_authority_tests {
             recorded["socketPath"]
                 .as_str()
                 .expect("the record names its socket"),
+        );
+        // Another Nx on the host clears the shared socket root's directory for this workspace,
+        // as one did while this test ran in sb-batch-6 gate 1; the fixture's daemon is not there.
+        // SAFETY: getuid has no preconditions.
+        let uid = unsafe { libc::getuid() };
+        if let Some(name) = socket.parent().and_then(Path::file_name) {
+            let shared = Path::new("/tmp/.nx")
+                .join(uid.to_string())
+                .join("sockets")
+                .join(name);
+            match std::fs::remove_dir_all(&shared) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => panic!("clear {}: {error}", shared.display()),
+            }
+        }
+        assert!(
+            socket.starts_with(nx_sockets(&root)),
+            "the daemon binds in the fixture's own socket directory, not {}",
+            socket.display()
         );
         assert!(
             socket.exists(),

@@ -40,7 +40,7 @@ export const membersLibrary = defineBusLibrary({
 
   computed: ({ computed, state, ff }) => ({
     screen: computed({ orgId: orgIdCodec }, ({ orgId }) =>
-      membersScreenModel(state.byOrg.read(orgId), state.invite.read(orgId), ff.members.invites)
+      membersScreenModel(state.byOrg.read(orgId), state.invite.read(orgId), ff.members.invites),
     ),
   }),
 });
@@ -91,7 +91,7 @@ export const appBus = defineBus(
     flags: appFlagBundles,
     lmao: appOpContext,
     replay: appReplayPolicy,
-  }
+  },
 );
 ```
 

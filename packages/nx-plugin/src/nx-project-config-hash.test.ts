@@ -8,7 +8,7 @@ import { NativeTaskHasherImpl } from 'nx/src/hasher/native-task-hasher-impl';
 import type { HashDetails } from 'nx/src/native';
 
 /**
- * Guards the project-configuration hunk of `patches/nx@24.0.3.patch`. Nx 24.0.3 adds a `<project>:ProjectConfiguration`
+ * Guards the project-configuration hunk of `patches/nx@24.0.6.patch`. Nx 24.0.3 adds a `<project>:ProjectConfiguration`
  * node to a task's key for its own project and every project its `^` inputs reach (`hash_planner.rs`
  * `gather_self_inputs`), and `hash_project_config.rs` hashes the executor, outputs, options, configurations and
  * parallelism of every target of that project: one target's edit re-keyed every task of the project. The patched
@@ -137,6 +137,10 @@ function edited(edit: (graph: ProjectGraph) => void): ProjectGraph {
 
 const app = (graph: ProjectGraph) => graph.nodes.app.data;
 const lib = (graph: ProjectGraph) => graph.nodes.lib.data;
+const targets = (project: ReturnType<typeof app>) => {
+  if (project.targets === undefined) throw new Error('expected project targets');
+  return project.targets;
+};
 
 describe("a task's ProjectConfiguration node", () => {
   it("keys the task's own target, its project's root, tags and named inputs, and no sibling target", async () => {
@@ -145,50 +149,54 @@ describe("a task's ProjectConfiguration node", () => {
       {
         edit: "a sibling target's command",
         graph: edited((g) => {
-          app(g).targets!.refresh.options = { command: 'bash refresh.sh --all' };
+          targets(app(g)).refresh.options = { command: 'bash refresh.sh --all' };
         }),
         rekeys: false,
       },
-      { edit: 'a sibling target removed', graph: edited((g) => void delete app(g).targets!.refresh), rekeys: false },
+      {
+        edit: 'a sibling target removed',
+        graph: edited((g) => void delete targets(app(g)).refresh),
+        rekeys: false,
+      },
       {
         edit: "a reached project's target",
         graph: edited((g) => {
-          lib(g).targets!.build.options = { command: 'tsc -b' };
+          targets(lib(g)).build.options = { command: 'tsc -b' };
         }),
         rekeys: false,
       },
       {
         edit: "the task's own command",
         graph: edited((g) => {
-          app(g).targets!.build.options = { command: 'bun build.ts --sourcemap' };
+          targets(app(g)).build.options = { command: 'bun build.ts --sourcemap' };
         }),
         rekeys: true,
       },
       {
         edit: "the task's own executor",
         graph: edited((g) => {
-          app(g).targets!.build.executor = 'nx:noop';
+          targets(app(g)).build.executor = 'nx:noop';
         }),
         rekeys: true,
       },
       {
         edit: "the task's own outputs",
         graph: edited((g) => {
-          app(g).targets!.build.outputs = ['{projectRoot}/out'];
+          targets(app(g)).build.outputs = ['{projectRoot}/out'];
         }),
         rekeys: true,
       },
       {
         edit: "the task's own configurations",
         graph: edited((g) => {
-          app(g).targets!.build.configurations = {};
+          targets(app(g)).build.configurations = {};
         }),
         rekeys: true,
       },
       {
         edit: "the task's own parallelism",
         graph: edited((g) => {
-          app(g).targets!.build.parallelism = false;
+          targets(app(g)).build.parallelism = false;
         }),
         rekeys: true,
       },
@@ -258,12 +266,34 @@ describe("a task's ProjectConfiguration node", () => {
   it('keys every named input of the project of a task that declares no inputs', async () => {
     const keyed = async (unreferenced: string): Promise<string> => {
       const graph = edited((g) => {
-        delete app(g).targets!.build.inputs;
+        delete targets(app(g)).build.inputs;
         app(g).namedInputs = { ...app(g).namedInputs, unreferenced: [unreferenced] };
       });
       return (await hashed(graph)).value;
     };
     expect(await keyed('{projectRoot}/a/**/*')).not.toBe(await keyed('{projectRoot}/b/**/*'));
+  });
+  it("keys an nx:run-script task's own script body and no other", async () => {
+    const scripted = (build: string, refresh: string, executor = 'nx:run-script'): ProjectGraph =>
+      edited((g) => {
+        targets(app(g)).build = {
+          executor,
+          options: { script: 'build' },
+          inputs: ['production', '!{projectRoot}/package.json'],
+          metadata: { scriptContent: build },
+        };
+        targets(app(g)).refresh = {
+          executor: 'nx:run-script',
+          options: { script: 'refresh' },
+          metadata: { scriptContent: refresh },
+        };
+      });
+    const key = async (graph: ProjectGraph): Promise<string> => (await hashed(graph)).value;
+    const base = await key(scripted('bun build.ts', 'bash refresh.sh'));
+    expect(await key(scripted('bun build.ts --minify', 'bash refresh.sh'))).not.toBe(base);
+    expect(await key(scripted('bun build.ts', 'bash refresh.sh --all'))).toBe(base);
+    const commands = await key(scripted('bun build.ts', 'bash refresh.sh', 'nx:run-commands'));
+    expect(await key(scripted('bun build.ts --minify', 'bash refresh.sh', 'nx:run-commands'))).toBe(commands);
   });
   it('replaces only ProjectConfiguration nodes and folds the details in key order', async () => {
     const result = await hashed(workspace());

@@ -60,162 +60,173 @@ function seed(filename, task, seconds, cached) {
   db.close();
 }
 
-test('real Nx: no candidate writes or daemon stop; asymmetric hits, deferred identities and deduplicated means', {
-  skip: process.platform !== 'darwin',
-}, () => {
-  const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'nx-advisor-test-')));
-  const workspace = path.join(temp, 'own');
-  const main = path.join(temp, 'main');
-  fs.mkdirSync(workspace);
-  fs.mkdirSync(main);
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) if (key.startsWith('NX_')) delete env[key];
-  env.NX_SOCKET_DIR = path.join(temp, 's');
-  env.NX_NATIVE_FILE_CACHE_DIRECTORY = path.join(temp, 'native');
-  env.NX_ISOLATE_PLUGINS = 'false';
-  const nxCommand = (args) => spawnSync(process.execPath, [nx, ...args], { cwd: workspace, env, encoding: 'utf8' });
-  try {
-    fs.mkdirSync(path.join(workspace, 'node_modules/@smoothbricks'), { recursive: true });
-    fs.symlinkSync(path.join(repo, 'node_modules/nx'), path.join(workspace, 'node_modules/nx'));
-    fs.symlinkSync(path.join(repo, 'packages/nx-plugin'), path.join(workspace, 'node_modules/@smoothbricks/nx-plugin'));
-    json(path.join(workspace, 'package.json'), { name: 'advisor-fixture', private: true });
-    json(path.join(workspace, 'nx.json'), {
-      cacheDirectory: '.nx/cache',
-      namedInputs: { default: ['{projectRoot}/input.txt'] },
-    });
-    fs.writeFileSync(path.join(workspace, 'input.txt'), 'current tree');
-    const task = {
-      executor: 'nx:run-commands',
-      cache: true,
-      inputs: ['default'],
-      options: { command: 'touch TARGET_EXECUTED' },
-    };
-    json(path.join(workspace, 'project.json'), {
-      name: 'fixture',
-      targets: {
-        own: task,
-        main: task,
-        missing: task,
-        deferred: { ...task, dependsOn: ['own'], inputs: ['default', { dependentTasksOutputFiles: '**/output.txt' }] },
-        runtime: {
-          ...task,
-          inputs: [
-            {
-              runtime:
-                "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh node -e \"require('fs').writeFileSync('RUNTIME_WROTE', 'bad')\"",
-            },
-          ],
+test(
+  'real Nx: no candidate writes or daemon stop; asymmetric hits, deferred identities and deduplicated means',
+  {
+    skip: process.platform !== 'darwin',
+  },
+  () => {
+    const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'nx-advisor-test-')));
+    const workspace = path.join(temp, 'own');
+    const main = path.join(temp, 'main');
+    fs.mkdirSync(workspace);
+    fs.mkdirSync(main);
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) if (key.startsWith('NX_')) delete env[key];
+    env.NX_SOCKET_DIR = path.join(temp, 's');
+    env.NX_NATIVE_FILE_CACHE_DIRECTORY = path.join(temp, 'native');
+    env.NX_ISOLATE_PLUGINS = 'false';
+    const nxCommand = (args) => spawnSync(process.execPath, [nx, ...args], { cwd: workspace, env, encoding: 'utf8' });
+    try {
+      fs.mkdirSync(path.join(workspace, 'node_modules/@smoothbricks'), { recursive: true });
+      fs.symlinkSync(path.join(repo, 'node_modules/nx'), path.join(workspace, 'node_modules/nx'));
+      fs.symlinkSync(
+        path.join(repo, 'packages/nx-plugin'),
+        path.join(workspace, 'node_modules/@smoothbricks/nx-plugin'),
+      );
+      json(path.join(workspace, 'package.json'), { name: 'advisor-fixture', private: true });
+      json(path.join(workspace, 'nx.json'), {
+        cacheDirectory: '.nx/cache',
+        namedInputs: { default: ['{projectRoot}/input.txt'] },
+      });
+      fs.writeFileSync(path.join(workspace, 'input.txt'), 'current tree');
+      const task = {
+        executor: 'nx:run-commands',
+        cache: true,
+        inputs: ['default'],
+        options: { command: 'touch TARGET_EXECUTED' },
+      };
+      json(path.join(workspace, 'project.json'), {
+        name: 'fixture',
+        targets: {
+          own: task,
+          main: task,
+          missing: task,
+          deferred: {
+            ...task,
+            dependsOn: ['own'],
+            inputs: ['default', { dependentTasksOutputFiles: '**/output.txt' }],
+          },
+          runtime: {
+            ...task,
+            inputs: [
+              {
+                runtime:
+                  "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh node -e \"require('fs').writeFileSync('RUNTIME_WROTE', 'bad')\"",
+              },
+            ],
+          },
+          gate: { executor: 'nx:noop', cache: false, dependsOn: ['own', 'main', 'missing', 'deferred', 'runtime'] },
         },
-        gate: { executor: 'nx:noop', cache: false, dependsOn: ['own', 'main', 'missing', 'deferred', 'runtime'] },
-      },
-    });
-    const ownDb = database(workspace);
-    const mainDb = database(main);
-    fs.mkdirSync(path.join(workspace, '.nx/cache'), { recursive: true });
-    fs.mkdirSync(path.join(main, '.nx/cache'), { recursive: true });
-    const daemon = nxCommand(['daemon', '--start']);
-    assert.equal(daemon.status, 0, daemon.stderr);
-    const record = path.join(workspace, '.nx/workspace-data/d/server-process.json');
-    const beforeRecord = fs.readFileSync(record, 'utf8');
-    const pid = JSON.parse(beforeRecord).processId;
-    process.kill(pid, 0);
-    const options = { workspace, main, runtime: 'deny', command: ['-t', 'gate', '--parallel=2', '--nx-bail=false'] };
-    const first = run(options);
-    const byId = Object.fromEntries(first.tasks.map((row) => [row.id, row]));
-    assert.equal(first.tasks.length, 5);
-    assert.equal(byId['fixture:deferred'].hash, null);
-    assert.match(byId['fixture:deferred'].reason, /dependency outputs/);
-    assert.equal(byId['fixture:runtime'].hash, null);
-    const a = byId['fixture:own'];
-    const b = byId['fixture:main'];
-    const c = byId['fixture:missing'];
-    assert.match(a.hash, /^\d+$/);
-    seed(ownDb, a, [1, 1, 10], true);
-    seed(mainDb, a, [1, 1, 10], false); // inherited histories count once; mean 4 differs from median 1
-    seed(ownDb, b, [2, 4], false);
-    seed(mainDb, b, [2, 4], true);
-    seed(ownDb, c, [7], false);
-    seed(ownDb, { ...byId['fixture:deferred'], hash: '123456789012345' }, [2, 14], true);
-    seed(ownDb, { ...byId['fixture:runtime'], hash: '123456789012346' }, [6], false);
-    seed(mainDb, { ...byId['fixture:runtime'], hash: '123456789012346' }, [6], true);
-    fs.mkdirSync(path.join(workspace, '.nx/cache', a.hash));
-    fs.mkdirSync(path.join(main, '.nx/cache', b.hash));
-    fs.mkdirSync(path.join(workspace, '.nx/cache/123456789012345'));
-    fs.mkdirSync(path.join(main, '.nx/cache/123456789012346'));
-    const beforeOwn = snapshot(path.join(workspace, '.nx'));
-    const beforeMain = snapshot(path.join(main, '.nx'));
-    const result = run(options);
-    const rows = Object.fromEntries(result.tasks.map((row) => [row.id, row]));
-    assert.equal(rows['fixture:own'].classification, 'HIT_OWN');
-    assert.equal(rows['fixture:main'].classification, 'HIT_MAIN');
-    assert.equal(rows['fixture:missing'].classification, 'MISS_BOTH');
-    assert.deepEqual(rows['fixture:own'].weight, { meanSeconds: 4, samples: 3, minSeconds: 1, maxSeconds: 10 });
-    assert.equal(result.totals.ownMeasuredMissWorkSeconds, 16);
-    assert.equal(result.totals.mainMeasuredMissWorkSeconds, 19);
-    assert.equal(result.totals.ownAssumedMissWorkSeconds, 8);
-    assert.equal(result.totals.mainAssumedMissWorkSeconds, 6);
-    assert.equal(result.totals.assumedDifferenceSeconds, 2);
-    assert.equal(result.totals.keylessWorstCaseSeconds, 0);
-    assert.equal(result.totals.weightedKeylessTasks, 0);
-    assert.deepEqual(result.totals.differenceRange, {
-      minSeconds: -9,
-      maxSeconds: 5,
-      downwardSwingSeconds: 8,
-      upwardSwingSeconds: 6,
-      maxSwingSeconds: 8,
-      scope: 'all selected tasks',
-    });
-    assert.equal(result.totals.ownMissWorkSeconds, 24);
-    assert.equal(result.totals.mainMissWorkSeconds, 25);
-    assert.equal(result.totals.ownMinusMainSeconds, -1);
-    assert.equal(result.coverage.withDuration, 5);
-    assert.equal(result.coverage.resolvedWithDuration, 3);
-    assert.equal(rows['fixture:deferred'].classification, 'UNRESOLVED');
-    assert.equal(rows['fixture:deferred'].own, 'ASSUMED_MISS');
-    assert.equal(rows['fixture:deferred'].main, 'MISS');
-    assert.equal(rows['fixture:deferred'].assessment.own.status, 'UNKNOWN');
-    assert.equal(rows['fixture:deferred'].assessment.main.basis, 'identity-absence');
-    assert.equal(rows['fixture:runtime'].assessment.own.basis, 'identity-absence');
-    assert.equal(rows['fixture:runtime'].assessment.main.status, 'UNKNOWN');
-    assert.deepEqual(rows['fixture:deferred'].cost, {
-      ownAssumed: true,
-      mainAssumed: false,
-      label: 'unpriced key in own, worst case: miss in own',
-      ownSeconds: 8,
-      mainSeconds: 8,
-    });
-    assert.equal(result.decision.timeDecisionAvailable, true);
-    assert.equal(result.decision.basis, 'time');
-    assert.equal(result.decision.workScoreSeconds, -1);
-    assert.equal(result.totals.complete, true);
-    assert.deepEqual(
-      snapshot(path.join(workspace, '.nx')),
-      beforeOwn,
-      'no rows, graph, cache, lock or SHM bytes changed',
-    );
-    assert.deepEqual(snapshot(path.join(main, '.nx')), beforeMain);
-    assert.equal(fs.readFileSync(record, 'utf8'), beforeRecord);
-    process.kill(pid, 0);
-    assert.equal(fs.existsSync(path.join(workspace, 'TARGET_EXECUTED')), false);
-    assert.equal(fs.existsSync(path.join(workspace, 'RUNTIME_WROTE')), false);
-    const confinedRuntime = run({ ...options, runtime: 'read-only' });
-    assert.ok(confinedRuntime.tasks.filter((row) => row.id !== 'fixture:deferred').every((row) => row.hash === null));
-    assert.match(confinedRuntime.tasks.find((row) => row.id === 'fixture:runtime').reason, /hash pass failed/);
-    assert.equal(
-      fs.existsSync(path.join(workspace, 'RUNTIME_WROTE')),
-      false,
-      'runtime descendant inherits write denial',
-    );
-    assert.deepEqual(snapshot(path.join(main, '.nx')), beforeMain);
-    const verify = new DatabaseSync(ownDb, { readOnly: true });
-    assert.equal(verify.prepare('SELECT count(*) AS count FROM task_details').get().count, 5);
-    verify.close();
-  } finally {
-    const stopped = nxCommand(['daemon', '--stop']);
-    fs.rmSync(temp, { recursive: true, force: true });
-    assert.equal(stopped.status, 0, stopped.stderr);
-  }
-});
+      });
+      const ownDb = database(workspace);
+      const mainDb = database(main);
+      fs.mkdirSync(path.join(workspace, '.nx/cache'), { recursive: true });
+      fs.mkdirSync(path.join(main, '.nx/cache'), { recursive: true });
+      const daemon = nxCommand(['daemon', '--start']);
+      assert.equal(daemon.status, 0, daemon.stderr);
+      const record = path.join(workspace, '.nx/workspace-data/d/server-process.json');
+      const beforeRecord = fs.readFileSync(record, 'utf8');
+      const pid = JSON.parse(beforeRecord).processId;
+      process.kill(pid, 0);
+      const options = { workspace, main, runtime: 'deny', command: ['-t', 'gate', '--parallel=2', '--nx-bail=false'] };
+      const first = run(options);
+      const byId = Object.fromEntries(first.tasks.map((row) => [row.id, row]));
+      assert.equal(first.tasks.length, 5);
+      assert.equal(byId['fixture:deferred'].hash, null);
+      assert.match(byId['fixture:deferred'].reason, /dependency outputs/);
+      assert.equal(byId['fixture:runtime'].hash, null);
+      const a = byId['fixture:own'];
+      const b = byId['fixture:main'];
+      const c = byId['fixture:missing'];
+      assert.match(a.hash, /^\d+$/);
+      seed(ownDb, a, [1, 1, 10], true);
+      seed(mainDb, a, [1, 1, 10], false); // inherited histories count once; mean 4 differs from median 1
+      seed(ownDb, b, [2, 4], false);
+      seed(mainDb, b, [2, 4], true);
+      seed(ownDb, c, [7], false);
+      seed(ownDb, { ...byId['fixture:deferred'], hash: '123456789012345' }, [2, 14], true);
+      seed(ownDb, { ...byId['fixture:runtime'], hash: '123456789012346' }, [6], false);
+      seed(mainDb, { ...byId['fixture:runtime'], hash: '123456789012346' }, [6], true);
+      fs.mkdirSync(path.join(workspace, '.nx/cache', a.hash));
+      fs.mkdirSync(path.join(main, '.nx/cache', b.hash));
+      fs.mkdirSync(path.join(workspace, '.nx/cache/123456789012345'));
+      fs.mkdirSync(path.join(main, '.nx/cache/123456789012346'));
+      const beforeOwn = snapshot(path.join(workspace, '.nx'));
+      const beforeMain = snapshot(path.join(main, '.nx'));
+      const result = run(options);
+      const rows = Object.fromEntries(result.tasks.map((row) => [row.id, row]));
+      assert.equal(rows['fixture:own'].classification, 'HIT_OWN');
+      assert.equal(rows['fixture:main'].classification, 'HIT_MAIN');
+      assert.equal(rows['fixture:missing'].classification, 'MISS_BOTH');
+      assert.deepEqual(rows['fixture:own'].weight, { meanSeconds: 4, samples: 3, minSeconds: 1, maxSeconds: 10 });
+      assert.equal(result.totals.ownMeasuredMissWorkSeconds, 16);
+      assert.equal(result.totals.mainMeasuredMissWorkSeconds, 19);
+      assert.equal(result.totals.ownAssumedMissWorkSeconds, 8);
+      assert.equal(result.totals.mainAssumedMissWorkSeconds, 6);
+      assert.equal(result.totals.assumedDifferenceSeconds, 2);
+      assert.equal(result.totals.keylessWorstCaseSeconds, 0);
+      assert.equal(result.totals.weightedKeylessTasks, 0);
+      assert.deepEqual(result.totals.differenceRange, {
+        minSeconds: -9,
+        maxSeconds: 5,
+        downwardSwingSeconds: 8,
+        upwardSwingSeconds: 6,
+        maxSwingSeconds: 8,
+        scope: 'all selected tasks',
+      });
+      assert.equal(result.totals.ownMissWorkSeconds, 24);
+      assert.equal(result.totals.mainMissWorkSeconds, 25);
+      assert.equal(result.totals.ownMinusMainSeconds, -1);
+      assert.equal(result.coverage.withDuration, 5);
+      assert.equal(result.coverage.resolvedWithDuration, 3);
+      assert.equal(rows['fixture:deferred'].classification, 'UNRESOLVED');
+      assert.equal(rows['fixture:deferred'].own, 'ASSUMED_MISS');
+      assert.equal(rows['fixture:deferred'].main, 'MISS');
+      assert.equal(rows['fixture:deferred'].assessment.own.status, 'UNKNOWN');
+      assert.equal(rows['fixture:deferred'].assessment.main.basis, 'identity-absence');
+      assert.equal(rows['fixture:runtime'].assessment.own.basis, 'identity-absence');
+      assert.equal(rows['fixture:runtime'].assessment.main.status, 'UNKNOWN');
+      assert.deepEqual(rows['fixture:deferred'].cost, {
+        ownAssumed: true,
+        mainAssumed: false,
+        label: 'unpriced key in own, worst case: miss in own',
+        ownSeconds: 8,
+        mainSeconds: 8,
+      });
+      assert.equal(result.decision.timeDecisionAvailable, true);
+      assert.equal(result.decision.basis, 'time');
+      assert.equal(result.decision.workScoreSeconds, -1);
+      assert.equal(result.totals.complete, true);
+      assert.deepEqual(
+        snapshot(path.join(workspace, '.nx')),
+        beforeOwn,
+        'no rows, graph, cache, lock or SHM bytes changed',
+      );
+      assert.deepEqual(snapshot(path.join(main, '.nx')), beforeMain);
+      assert.equal(fs.readFileSync(record, 'utf8'), beforeRecord);
+      process.kill(pid, 0);
+      assert.equal(fs.existsSync(path.join(workspace, 'TARGET_EXECUTED')), false);
+      assert.equal(fs.existsSync(path.join(workspace, 'RUNTIME_WROTE')), false);
+      const confinedRuntime = run({ ...options, runtime: 'read-only' });
+      assert.ok(confinedRuntime.tasks.filter((row) => row.id !== 'fixture:deferred').every((row) => row.hash === null));
+      assert.match(confinedRuntime.tasks.find((row) => row.id === 'fixture:runtime').reason, /hash pass failed/);
+      assert.equal(
+        fs.existsSync(path.join(workspace, 'RUNTIME_WROTE')),
+        false,
+        'runtime descendant inherits write denial',
+      );
+      assert.deepEqual(snapshot(path.join(main, '.nx')), beforeMain);
+      const verify = new DatabaseSync(ownDb, { readOnly: true });
+      assert.equal(verify.prepare('SELECT count(*) AS count FROM task_details').get().count, 5);
+      verify.close();
+    } finally {
+      const stopped = nxCommand(['daemon', '--stop']);
+      fs.rmSync(temp, { recursive: true, force: true });
+      assert.equal(stopped.status, 0, stopped.stderr);
+    }
+  },
+);
 
 test('command parsing preserves gate arguments and refuses shell indirection', () => {
   const root = fs.realpathSync(repo);

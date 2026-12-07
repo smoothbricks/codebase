@@ -3,7 +3,6 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Tree } from 'nx/src/devkit-exports.js';
 import { readJson, updateJson } from 'nx/src/devkit-exports.js';
-
 import { writeJsonFile } from './managed-files/managed-format.js';
 import type { NxPolicyIssue } from './workspace-config-policy.js';
 

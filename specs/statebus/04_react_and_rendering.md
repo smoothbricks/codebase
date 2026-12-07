@@ -267,7 +267,7 @@ const runtime = app.createRuntime(testRuntimeConfig);
 render(
   <app.Provider runtime={runtime}>
     <MembersScreen orgId={orgId} />
-  </app.Provider>
+  </app.Provider>,
 );
 ```
 

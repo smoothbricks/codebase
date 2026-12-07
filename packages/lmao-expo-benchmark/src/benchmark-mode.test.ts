@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'bun:test';
-
 import type { BenchmarkMode } from '../../lmao/benchmarks/plugin-scenario/platform.js';
 import { getBenchmarkMode } from './benchmark-mode.js';
 

@@ -91,13 +91,12 @@ export async function ensureCiPullRequest(options: {
   const { repository } = ciApiContext();
   for (let page = 1; ; page += 1) {
     const listing = await ciApiRequest(`/pulls?state=open&limit=50&per_page=50&page=${page}`, 'GET');
-    const pulls =
-      typia.json.assertParse<
-        Array<{
-          head: { ref: string; repo: { full_name: string } | null };
-          base: { ref: string };
-        }>
-      >(listing);
+    const pulls = typia.json.assertParse<
+      Array<{
+        head: { ref: string; repo: { full_name: string } | null };
+        base: { ref: string };
+      }>
+    >(listing);
     if (
       pulls.some(
         (pull) =>

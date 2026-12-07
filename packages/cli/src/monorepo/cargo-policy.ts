@@ -4,8 +4,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import {
   CARGO_DEV_PROFILE_REQUIREMENTS,
   type CargoLocalProfile,
-  type CargoProfileScope,
   cargoProfileAssignment,
+  type CargoProfileScope,
   cargoProfileTable,
 } from '@smoothbricks/nx-plugin/cargo-dev-profile';
 import {
@@ -432,12 +432,12 @@ function featureUnificationPolicy(
     }
     failures += report(
       root.path,
-      `workspace of ${crates.length} crates has no workspace-wide feature unification: ` +
-        (nightly
+      `workspace of ${crates.length} crates has no workspace-wide feature unification: ${
+        nightly
           ? 'add [unstable] feature-unification = true and [resolver] feature-unification = "workspace" to .cargo/config.toml'
           : 'the [resolver] feature-unification key needs the nightly channel, so this stable toolchain needs a ' +
-            'cargo-hakari workspace-hack (.config/hakari.toml)') +
-        `. Every per-crate cargo invocation otherwise recompiles the shared graph for its own feature selection. ${FEATURE_UNIFICATION_FIX}`,
+            'cargo-hakari workspace-hack (.config/hakari.toml)'
+      }. Every per-crate cargo invocation otherwise recompiles the shared graph for its own feature selection. ${FEATURE_UNIFICATION_FIX}`,
     );
   }
   return failures;

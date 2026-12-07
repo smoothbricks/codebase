@@ -119,7 +119,7 @@ class FlushScheduler {
     // One leased table (one record batch with its own dictionaries) per root buffer, i.e. per request;
     // capacity-stats rows ride on the first root only
     const leases = buffersToFlush.map((root, i) =>
-      convertSpanTreeToLeasedArrowTable(root, i === 0 ? statsToLog : undefined, periodStartNs)
+      convertSpanTreeToLeasedArrowTable(root, i === 0 ? statsToLog : undefined, periodStartNs),
     );
     try {
       const [first, ...rest] = leases.map((lease) => lease.table);
@@ -533,7 +533,7 @@ describe('Lazy-to-eager column promotion', () => {
       defineLogSchema({
         userId: S.category(),
         sessionId: S.category(),
-      })
+      }),
     );
 
     // 100 buffers (the constructor counts each one) with userId used 90% of the time
@@ -560,7 +560,7 @@ describe('Lazy-to-eager column promotion', () => {
       defineLogSchema({
         userId: S.category(),
         sessionId: S.category(),
-      })
+      }),
     );
 
     // 100 buffers with userId used 75% of the time (below threshold)
@@ -582,7 +582,7 @@ describe('Lazy-to-eager column promotion', () => {
     const SpanBufferClass = getSpanBufferClass(
       defineLogSchema({
         userId: S.category(),
-      })
+      }),
     );
 
     // Only 50 buffers (below minimum)

@@ -1,0 +1,66 @@
+{
+  "name": "@smoothbricks/bend-emit",
+  "version": "0.0.7",
+  "type": "module",
+  "sideEffects": false,
+  "engines": {
+    "bun": ">=1.4.4"
+  },
+  "main": "./src/emit.ts",
+  "types": "./dist/ts/src/emit.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/ts/src/emit.d.ts",
+      "default": "./src/emit.ts"
+    },
+    "./mbt": {
+      "types": "./dist/ts/src/mbt.d.ts",
+      "default": "./src/mbt.ts"
+    },
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "bend-emit": "./bin/bend-emit.ts"
+  },
+  "files": [
+    "bin",
+    "src",
+    "vendor/bend2",
+    "dist/ts/src/*.d.ts",
+    "dist/ts/vendor/bend2/*.d.ts",
+    "!src/**/*.test.ts"
+  ],
+  "scripts": {
+    "test": "nx run bend-emit:test --outputStyle=stream"
+  },
+  "nx": {
+    "name": "bend-emit",
+    "tags": [
+      "npm:public"
+    ],
+    "targets": {
+      "lint": {},
+      "test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "options": {
+          "command": "bun test --timeout=0",
+          "cwd": "{projectRoot}/src",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      }
+    }
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3"
+  },
+  "license": "MIT AND Apache-2.0",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smoothbricks/codebase.git",
+    "directory": "packages/bend-emit"
+  }
+}

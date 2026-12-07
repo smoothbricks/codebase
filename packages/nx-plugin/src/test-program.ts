@@ -21,8 +21,7 @@ export interface TestProgram {
 
 /** Why a test program typechecks none of what it exists to typecheck. */
 export type TestProgramFault =
-  | { readonly kind: 'no-tests' }
-  | { readonly kind: 'tests-unselected'; readonly tests: readonly string[] };
+  { readonly kind: 'no-tests' } | { readonly kind: 'tests-unselected'; readonly tests: readonly string[] };
 
 const TYPESCRIPT_SOURCE = /\.(?:[cm]?ts|tsx)$/;
 const TEST_FILE = /\.(?:test|spec)\.tsx?$/;

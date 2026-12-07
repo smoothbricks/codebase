@@ -391,13 +391,28 @@ async function discoverSiblingProjects(
       await stat(join(sibling, '.git'));
     } catch (error) {
       if (errorCode(error) === 'ENOENT') continue;
+      if (withheldFromView(error)) return { withheld: `${sibling}/.git: ${errorReason(error)}` };
       return { failure: `${sibling}/.git: ${errorReason(error)}` };
     }
-    const probe = git(sibling, ['rev-parse', '--show-toplevel'], probeEnv);
+    let probe: { exitCode: number; stdout: string; stderr: string };
+    try {
+      probe = git(sibling, ['rev-parse', '--show-toplevel'], probeEnv);
+    } catch (error) {
+      if (withheldFromView(error)) return { withheld: `${sibling}: ${errorReason(error)}` };
+      return { failure: `${sibling}: ${errorReason(error)}` };
+    }
     if (probe.exitCode !== 0) {
       return { failure: `${sibling}: git rev-parse --show-toplevel: ${probe.stderr}` };
     }
-    if ((await realpath(probe.stdout.trimEnd())) !== (await realpath(sibling))) {
+    let probeRoot: string;
+    let siblingRoot: string;
+    try {
+      [probeRoot, siblingRoot] = await Promise.all([realpath(probe.stdout.trimEnd()), realpath(sibling)]);
+    } catch (error) {
+      if (withheldFromView(error)) return { withheld: `${sibling}: ${errorReason(error)}` };
+      return { failure: `${sibling}: ${errorReason(error)}` };
+    }
+    if (probeRoot !== siblingRoot) {
       return { failure: `${sibling}: .git does not identify this sibling as a repository root` };
     }
     names.push(entry.name);

@@ -16,7 +16,7 @@
  */
 
 import { type CacheServerConfig, HOST } from './config.js';
-import { sweepDirectory } from './gc.js';
+import { openRetention } from './gc.js';
 import { logLine, logValue } from './log.js';
 import {
   type CacheStore,
@@ -24,11 +24,12 @@ import {
   type CompleteUpload,
   describe,
   isCacheKey,
+  memberEntry,
   openCacheStore,
   publishEntry,
   readEntry,
-  type StoreOutcome,
   stageEntry,
+  type StoreOutcome,
 } from './store.js';
 
 const CACHE_ROUTE = '/v1/cache/:hash';
@@ -40,6 +41,15 @@ const OCTET_STREAM: Readonly<Record<string, string>> = {
 /** Plain-text bodies: exactly `text/plain`, no charset. */
 const PLAIN: Readonly<Record<string, string>> = {
   'content-type': 'text/plain',
+};
+/**
+ * Plain-text early refusal: close the connection when `handlePut` rejects a request before reading
+ * its body (RFC 9112 §9.6). Without `Connection: close`, a chunked or large unread PUT body can
+ * keep the connection open and stall graceful `server.stop(false)` under `idleTimeout: 0`.
+ */
+const PLAIN_CLOSE: Readonly<Record<string, string>> = {
+  'content-type': 'text/plain',
+  connection: 'close',
 };
 
 const MISS_BODY = 'No cache entry for that key.\n';
@@ -109,23 +119,24 @@ export async function startCacheServer(config: CacheServerConfig): Promise<Cache
     };
   }
   const store = opened.store;
-  const initial = await sweepDirectory(store, config.capBytes);
-  if (!initial.ok) {
+  const retained = await openRetention(store, config.capBytes);
+  if (!retained.ok) {
     await store.close();
-    return { ok: false, stage: 'gc', directory: config.directory, reason: initial.reason };
+    return { ok: false, stage: 'gc', directory: config.directory, reason: retained.reason };
   }
+  const { retention } = retained;
   const admission: UploadAdmission = { reservedBytes: 0 };
   let publishing = Promise.resolve();
   function publish(upload: CompleteUpload): Promise<StoreOutcome> {
     const next = publishing.then(async () => {
       const outcome = await publishEntry(store, upload);
       if (outcome.kind !== 'stored') return outcome;
-      const retained = await sweepDirectory(store, config.capBytes, upload.key);
-      return retained.ok
+      const swept = await retention.admit(upload.key);
+      return swept.ok
         ? outcome
         : ({
             kind: 'failed',
-            reason: retained.reason,
+            reason: swept.reason,
             stagingRetained: outcome.stagingRetained,
           } satisfies StoreOutcome);
     });
@@ -138,13 +149,14 @@ export async function startCacheServer(config: CacheServerConfig): Promise<Cache
       port: config.port,
       maxRequestBodySize: FRAMING_CEILING,
       // A paused upload keeps its connection. Bun's default closes a request idle for 10 s: an Nx upload
-      // stalled on a loaded host lost its bytes with a 500, and process.test.ts's drain case, whose
+      // stalled on a loaded host lost its bytes with a 500, and process-host.test.ts's drain case, whose
       // upload waits on purpose, hung on the staged file that close removed. The listener is
       // loopback-only, so a client that dies closes its socket in the kernel and frees its reservation.
       idleTimeout: 0,
       routes: {
         [CACHE_ROUTE]: {
           GET: (request) => handleGet(store, request),
+          HEAD: (request) => handleHead(store, request),
           PUT: (request) => handlePut(store, config, request, admission, publish),
         },
       },
@@ -215,6 +227,31 @@ async function handleGet(store: CacheStore, request: Bun.BunRequest<typeof CACHE
   }
 }
 
+/** A membership check: the entry's length, or a miss, with no body and no read of its recency. */
+async function handleHead(store: CacheStore, request: Bun.BunRequest<typeof CACHE_ROUTE>): Promise<Response> {
+  const startedNs = Bun.nanoseconds();
+  const key = request.params.hash;
+  if (!isCacheKey(key)) {
+    record('head', key, 404, 0, startedNs, 'invalid-key');
+    return new Response(null, { status: 404, headers: PLAIN });
+  }
+  const member = await memberEntry(store, key);
+  switch (member.kind) {
+    case 'missing':
+      record('head', key, 404, 0, startedNs, 'miss');
+      return new Response(null, { status: 404, headers: PLAIN });
+    case 'failed':
+      record('head', key, 500, 0, startedNs, member.reason);
+      return new Response(null, { status: 500, headers: PLAIN });
+    case 'found':
+      record('head', key, 200, member.bytes, startedNs, undefined);
+      return new Response(null, {
+        status: 200,
+        headers: { ...OCTET_STREAM, 'content-length': String(member.bytes) },
+      });
+  }
+}
+
 async function handlePut(
   store: CacheStore,
   config: CacheServerConfig,
@@ -230,7 +267,7 @@ async function handlePut(
     record('put', key, 400, 0, startedNs, 'invalid-key');
     return new Response('A cache key is 1-128 characters of [A-Za-z0-9_-].\n', {
       status: 400,
-      headers: PLAIN,
+      headers: PLAIN_CLOSE,
     });
   }
 
@@ -242,7 +279,7 @@ async function handlePut(
   const header = request.headers.get('content-length');
   if (header === null) {
     record('put', key, 411, 0, startedNs, 'no-declared-length');
-    return new Response('A cache artifact must arrive with a content-length.\n', { status: 411, headers: PLAIN });
+    return new Response('A cache artifact must arrive with a content-length.\n', { status: 411, headers: PLAIN_CLOSE });
   }
   const declared = Number(header);
   if (!Number.isInteger(declared) || declared < 1) {
@@ -251,7 +288,7 @@ async function handlePut(
     record('put', key, 400, 0, startedNs, 'bad-declared-length');
     return new Response('content-length must be a positive integer.\n', {
       status: 400,
-      headers: PLAIN,
+      headers: PLAIN_CLOSE,
     });
   }
   if (declared > config.maxBytes) {
@@ -260,7 +297,7 @@ async function handlePut(
     record('put', key, 403, declared, startedNs, 'over-max-bytes');
     return new Response(`This artifact exceeds the server's ${config.maxBytes}-byte limit.\n`, {
       status: 403,
-      headers: PLAIN,
+      headers: PLAIN_CLOSE,
     });
   }
 
@@ -268,7 +305,7 @@ async function handlePut(
     record('put', key, 403, declared, startedNs, 'staging-capacity');
     return new Response('The staging byte budget is full; nothing was stored.\n', {
       status: 403,
-      headers: PLAIN,
+      headers: PLAIN_CLOSE,
     });
   }
   admission.reservedBytes += declared;
@@ -326,7 +363,7 @@ async function handlePut(
 }
 
 function record(
-  event: 'get' | 'put',
+  event: 'get' | 'head' | 'put',
   key: string,
   status: number,
   bytes: number,

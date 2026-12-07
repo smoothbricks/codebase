@@ -26,13 +26,18 @@
 //! plane already answers it by subtraction, so `Stride` costs 4 payload
 //! bytes, `Cone` 11 + n, and `Array` exactly 2n.
 
+use crate::codec::{
+    PatchError, cone_guess, cone_inv_scale, cone_window_rank, read_u16_at, read_u32_at,
+    read_u64_at, read_uleb, read_uleb_checked, select64, stride_magic, stride_quotient,
+    stride_quotient_ceil, uleb_len, write_uleb,
+};
 use crate::ef::{self, EfLayout, EfRange, EfView};
-use crate::patch::PatchError;
 use crate::{AdmissionClass, AdmissionError};
 use crate::{
     BLOCK_WORDS, Bitmosaic, Bitmosaic64, CHUNK_WORDS, Container, DIR_STRIDE, DRIVE_RATIO_KEYS,
     DRIVE_RATIO_MEMBERS, Range, SUMMARY_WORDS, charge_key_positions, charge_linear,
-    drive_from_small, gallop_drive, merge_and_array_bytes, select_group, stride_and_closed,
+    drive_from_small, gallop_drive, gallop_u32_by, merge_and_array_bytes, select_group,
+    stride_and_closed, stride_and_progression,
 };
 
 /// Bytes identifying a native bitmap image.
@@ -126,78 +131,6 @@ fn parse_header(bytes: &[u8]) -> Result<ImageHeader, AdmissionError> {
     })
 }
 
-// Queries that inspect framing without certifying it retain nullable probe semantics;
-// every parser uses the same canonical ULEB reader as full admission.
-pub(crate) fn read_uleb(bytes: &[u8], at: &mut usize, max: u32) -> Option<u32> {
-    read_uleb_checked(bytes, at, max, AdmissionClass::Count).ok()
-}
-
-pub(crate) fn read_uleb_checked(
-    bytes: &[u8],
-    at: &mut usize,
-    max: u32,
-    class: AdmissionClass,
-) -> Result<u32, AdmissionError> {
-    let start = *at;
-    let mut value = 0u32;
-    for index in 0..5 {
-        let Some(&byte) = bytes.get(*at) else {
-            return Err(AdmissionError::new(
-                class,
-                start,
-                "unsigned LEB128 is truncated",
-            ));
-        };
-        *at += 1;
-        if index == 4 && byte > 0x0f {
-            return Err(AdmissionError::new(
-                class,
-                start,
-                "unsigned LEB128 overflows u32",
-            ));
-        }
-        value |= u32::from(byte & 0x7f) << (index * 7);
-        if byte & 0x80 == 0 {
-            if value > max {
-                return Err(AdmissionError::new(
-                    class,
-                    start,
-                    "unsigned LEB128 exceeds its declared bound",
-                ));
-            }
-            if index != 0 && byte == 0 {
-                return Err(AdmissionError::new(
-                    class,
-                    start,
-                    "unsigned LEB128 is not shortest form",
-                ));
-            }
-            return Ok(value);
-        }
-    }
-    Err(AdmissionError::new(
-        class,
-        start,
-        "unsigned LEB128 has no terminator",
-    ))
-}
-
-pub(crate) const fn uleb_len(value: u32) -> usize {
-    ((32 - (value | 1).leading_zeros()) as usize).div_ceil(7)
-}
-
-pub(crate) fn write_uleb(out: &mut [u8], at: &mut usize, mut value: u32) {
-    loop {
-        let low = (value & 0x7f) as u8;
-        value >>= 7;
-        out[*at] = low | if value == 0 { 0 } else { 0x80 };
-        *at += 1;
-        if value == 0 {
-            break;
-        }
-    }
-}
-
 pub(crate) fn frame_len(body_bytes: usize) -> usize {
     let body = u32::try_from(body_bytes).expect("native body exceeds u32 offset domain");
     let total = IMAGE_ID_LEN + uleb_len(body) + body_bytes;
@@ -256,34 +189,6 @@ pub(crate) const K_ARRAY: u32 = 3;
 /// hashed probe; above it, binary search starts paying log2(C) dependent
 /// loads and the tagged slot plane replaces them with one.
 const SLOT_MIN_CHUNKS: u32 = 64;
-
-// ── unaligned little-endian reads ────────────────────────────────────────
-//
-// Mapped planes carry no alignment guarantee, so every scalar field is read
-// through `from_le_bytes`. On aarch64 and x86-64 that is one load; the kernels
-// that need real alignment ask for it explicitly via `align_to` and fall back
-// to scalar when the mapping does not provide it.
-
-#[inline(always)]
-pub(crate) fn read_u16_at(bytes: &[u8], at: usize) -> u16 {
-    let mut buf = [0u8; 2];
-    buf.copy_from_slice(&bytes[at..at + 2]);
-    u16::from_le_bytes(buf)
-}
-
-#[inline(always)]
-pub(crate) fn read_u32_at(bytes: &[u8], at: usize) -> u32 {
-    let mut buf = [0u8; 4];
-    buf.copy_from_slice(&bytes[at..at + 4]);
-    u32::from_le_bytes(buf)
-}
-
-#[inline(always)]
-pub(crate) fn read_u64_at(bytes: &[u8], at: usize) -> u64 {
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&bytes[at..at + 8]);
-    u64::from_le_bytes(buf)
-}
 
 // ── geometry ─────────────────────────────────────────────────────────────
 
@@ -617,6 +522,7 @@ fn write_payload(container: &Container, out: &mut [u8]) {
             scale,
             eps,
             residuals,
+            ..
         } => emit_cone(out, *first, *scale, *eps, residuals),
         Container::Array(values) => emit_array(out, values),
         Container::Words { words, .. } => emit_words(out, words),
@@ -840,7 +746,7 @@ impl Bitmosaic {
         self.write_body(plan, &mut out[at..]);
     }
 
-    fn forest_body_bytes(&self) -> usize {
+    pub(crate) fn forest_body_bytes(&self) -> usize {
         if self.is_empty() {
             return 0;
         }
@@ -852,6 +758,16 @@ impl Bitmosaic {
         self.containers()
             .iter()
             .fold(geometry.payload_at, |at, c| at + payload_len(c))
+    }
+
+    /// Write the Format 1/2 shared forest body (without frame header) into `out`.
+    pub(crate) fn write_forest_body(&self, out: &mut [u8]) {
+        self.write_body(
+            Plan::Forest {
+                body_bytes: out.len(),
+            },
+            out,
+        );
     }
 
     fn forest_bytes(&self) -> usize {
@@ -1075,10 +991,12 @@ pub(crate) enum CView<'a> {
         first: u16,
         stride: u16,
         len: u16,
+        magic: u64,
     },
     Cone {
         first: u16,
         scale: u64,
+        inv_scale: u64,
         eps: u8,
         residuals: &'a [u8],
     },
@@ -1238,13 +1156,15 @@ fn and_runs_view(runs: RunsView<'_>, other: &CView<'_>) -> u32 {
             right.count(),
             |i| (right.start(i), right.end(i) + 1),
         ),
-        CView::Stride { first, stride, len } => (0..runs.count())
+        CView::Stride {
+            first, len, magic, ..
+        } => (0..runs.count())
             .map(|i| {
                 crate::progression_in_span(
                     runs.start(i),
                     runs.end(i) + 1,
                     u32::from(*first),
-                    u32::from(*stride),
+                    *magic,
                     u32::from(*len) + 1,
                 )
             })
@@ -1319,6 +1239,7 @@ impl<'a> CView<'a> {
                     first,
                     stride,
                     len: (card - 1) as u16,
+                    magic: stride_magic(stride),
                 }
             }
             K_CONE => {
@@ -1341,6 +1262,7 @@ impl<'a> CView<'a> {
                     first: read_u16_at(head, 0),
                     eps: head[2],
                     scale,
+                    inv_scale: cone_inv_scale(scale),
                     residuals: &head[11..],
                 }
             }
@@ -1409,17 +1331,25 @@ impl<'a> CView<'a> {
                 word_count: u32::from(read_u16_at(payload, 18)),
                 len: card,
             },
-            K_STRIDE => Self::Stride {
-                first: read_u16_at(payload, 0),
-                stride: read_u16_at(payload, 2),
-                len: (card - 1) as u16,
-            },
-            K_CONE => Self::Cone {
-                first: read_u16_at(payload, 0),
-                scale: read_u64_at(payload, 3),
-                eps: payload[2],
-                residuals: &payload[11..],
-            },
+            K_STRIDE => {
+                let stride = read_u16_at(payload, 2);
+                Self::Stride {
+                    first: read_u16_at(payload, 0),
+                    stride,
+                    len: (card - 1) as u16,
+                    magic: stride_magic(stride),
+                }
+            }
+            K_CONE => {
+                let scale = read_u64_at(payload, 3);
+                Self::Cone {
+                    first: read_u16_at(payload, 0),
+                    scale,
+                    inv_scale: cone_inv_scale(scale),
+                    eps: payload[2],
+                    residuals: &payload[11..],
+                }
+            }
             K_ARRAY => Self::Array(payload),
             K_RUNS => Self::Runs(RunsView::from_validated(payload, card)),
             _ => unreachable!("attachment proved the container tag"),
@@ -1444,6 +1374,7 @@ impl<'a> CView<'a> {
             CView::Cone {
                 first,
                 scale,
+                inv_scale,
                 residuals,
                 eps,
             } => {
@@ -1467,7 +1398,8 @@ impl<'a> CView<'a> {
                             "Cone members are not strictly ascending",
                         ));
                     }
-                    let (lo, hi) = cone_window(*first, *scale, *eps, residuals.len(), v);
+                    let (lo, hi) =
+                        cone_window(*first, *scale, *inv_scale, *eps, residuals.len(), v);
                     if i < lo || i >= hi {
                         return Err(error(
                             AdmissionClass::PlaneRange,
@@ -1563,6 +1495,15 @@ impl<'a> CView<'a> {
                         "Words upper bound differs from its last member",
                     ));
                 }
+                let want_base = (usize::from(lo) >> 6) & !(BLOCK_WORDS - 1);
+                let want_end = ((usize::from(hi) >> 6) & !(BLOCK_WORDS - 1)) + BLOCK_WORDS;
+                if base != want_base || base + wc != want_end {
+                    return Err(error(
+                        AdmissionClass::PlaneRange,
+                        16,
+                        "Words window has an empty leading or trailing block",
+                    ));
+                }
                 Ok(())
             }
         }
@@ -1627,23 +1568,30 @@ impl<'a> CView<'a> {
     fn contains(&self, v: u16) -> bool {
         match self {
             CView::Runs(runs) => runs.contains(v),
-            CView::Stride { first, stride, len } => {
+            CView::Stride {
+                first,
+                stride,
+                len,
+                magic,
+            } => {
                 let (first, stride) = (u32::from(*first), u32::from(*stride));
                 let v = u32::from(v);
                 if v < first || stride == 0 {
                     return v == first;
                 }
-                let q = (v - first) / stride;
+                let q = stride_quotient(v - first, *magic);
                 q <= u32::from(*len) && first + q * stride == v
             }
             CView::Cone {
                 first,
                 scale,
+                inv_scale,
                 eps,
                 residuals,
             } => {
-                let (lo, hi) = cone_window(*first, *scale, *eps, residuals.len(), v);
-                (lo..hi).any(|i| cone_value(*first, *scale, residuals, i) == v)
+                let (lo, hi) = cone_window(*first, *scale, *inv_scale, *eps, residuals.len(), v);
+                let at = cone_window_rank(lo, hi, v, |i| cone_value(*first, *scale, residuals, i));
+                at < hi && cone_value(*first, *scale, residuals, at) == v
             }
             CView::Array(values) => array_search(values, v).is_ok(),
             CView::Words { .. } => self.word(usize::from(v >> 6)) >> (v & 63) & 1 == 1,
@@ -1654,32 +1602,26 @@ impl<'a> CView<'a> {
     fn rank_below(&self, v: u16) -> u32 {
         match self {
             CView::Runs(runs) => runs.rank_below(v),
-            CView::Stride { first, stride, len } => {
-                let (first, stride) = (u32::from(*first), u32::from(*stride));
+            CView::Stride {
+                first, len, magic, ..
+            } => {
+                let first = u32::from(*first);
                 let v = u32::from(v);
                 if v <= first {
                     0
-                // A zero stride holds one value; a nonzero divisor makes the
-                // checked division identical to the raw form it replaces.
                 } else {
-                    (v - 1 - first)
-                        .checked_div(stride.max(1))
-                        .map_or(1, |steps| steps + 1)
-                        .min(u32::from(*len) + 1)
+                    (stride_quotient(v - 1 - first, *magic) + 1).min(u32::from(*len) + 1)
                 }
             }
             CView::Cone {
                 first,
                 scale,
+                inv_scale,
                 eps,
                 residuals,
             } => {
-                let (lo, hi) = cone_window(*first, *scale, *eps, residuals.len(), v);
-                let mut at = lo;
-                while at < hi && cone_value(*first, *scale, residuals, at) < v {
-                    at += 1;
-                }
-                at as u32
+                let (lo, hi) = cone_window(*first, *scale, *inv_scale, *eps, residuals.len(), v);
+                cone_window_rank(lo, hi, v, |i| cone_value(*first, *scale, residuals, i)) as u32
             }
             CView::Array(values) => match array_search(values, v) {
                 Ok(at) | Err(at) => at as u32,
@@ -1712,6 +1654,67 @@ impl<'a> CView<'a> {
                 // open already paid for.
                 charge!(RANK_WORDS, (2 + word - (base + group * DIR_STRIDE)) as u64);
                 count + (self.word(word) & ((1u64 << (v & 63)) - 1)).count_ones()
+            }
+        }
+    }
+
+    /// Members strictly below `v` iff `v` is present, in one descent.
+    #[inline(always)]
+    fn rank_if_present(&self, v: u16) -> Option<u32> {
+        match self {
+            CView::Runs(runs) => {
+                let i = runs.lower_bound(0, v);
+                (i < runs.count() && runs.start(i) <= u32::from(v))
+                    .then(|| runs.before(i) + u32::from(v) - runs.start(i))
+            }
+            CView::Stride {
+                first,
+                stride,
+                len,
+                magic,
+            } => {
+                let (first, stride) = (u32::from(*first), u32::from(*stride));
+                let v = u32::from(v);
+                if v < first || stride == 0 {
+                    return (v == first).then_some(0);
+                }
+                let q = stride_quotient(v - first, *magic);
+                (q <= u32::from(*len) && first + q * stride == v).then_some(q)
+            }
+            CView::Cone {
+                first,
+                scale,
+                inv_scale,
+                eps,
+                residuals,
+            } => {
+                let (lo, hi) = cone_window(*first, *scale, *inv_scale, *eps, residuals.len(), v);
+                let at = cone_window_rank(lo, hi, v, |i| cone_value(*first, *scale, residuals, i));
+                (at < hi && cone_value(*first, *scale, residuals, at) == v).then_some(at as u32)
+            }
+            CView::Array(values) => array_search(values, v).ok().map(|at| at as u32),
+            CView::Words {
+                payload,
+                base_word,
+                word_count,
+                ..
+            } => {
+                let word = usize::from(v >> 6);
+                let base = *base_word as usize;
+                let rel = word.checked_sub(base)?;
+                if rel >= *word_count as usize {
+                    return None;
+                }
+                let w_bits = read_u64_at(payload, WORDS_AT + rel * 8);
+                if (w_bits >> (v & 63)) & 1 == 0 {
+                    return None;
+                }
+                let group = rel / DIR_STRIDE;
+                let mut count = u32::from(Self::dir_entry(payload, *word_count, group));
+                for w in group * DIR_STRIDE..rel {
+                    count += read_u64_at(payload, WORDS_AT + w * 8).count_ones();
+                }
+                Some(count + (w_bits & ((1u64 << (v & 63)) - 1)).count_ones())
             }
         }
     }
@@ -1789,11 +1792,7 @@ impl<'a> CView<'a> {
                     let bits = self.word(w);
                     let ones = bits.count_ones();
                     if remaining < ones {
-                        let mut word = bits;
-                        for _ in 0..remaining {
-                            word &= word - 1;
-                        }
-                        return ((w as u32) * 64 + word.trailing_zeros()) as u16;
+                        return ((w as u32) * 64 + select64(bits, remaining)) as u16;
                     }
                     remaining -= ones;
                     w += 1;
@@ -1812,7 +1811,9 @@ impl<'a> CView<'a> {
                     }
                 }
             }
-            CView::Stride { first, stride, len } => {
+            CView::Stride {
+                first, stride, len, ..
+            } => {
                 let mut v = u32::from(*first);
                 for _ in 0..=u32::from(*len) {
                     f(v as u16);
@@ -1865,10 +1866,16 @@ pub(crate) fn cone_value(first: u16, scale: u64, residuals: &[u8], i: usize) -> 
 /// prediction runs off the residual plane, and an unclamped start would be
 /// returned verbatim as the rank.
 #[inline(always)]
-fn cone_window(first: u16, scale: u64, eps: u8, n: usize, v: u16) -> (usize, usize) {
-    let delta = (u64::from(v).saturating_sub(u64::from(first))) << 32;
-    // Zero scale means "no model": predict 0 (checked_div's None arm).
-    let guess = delta.checked_div(scale).unwrap_or(0) as i64;
+fn cone_window(
+    first: u16,
+    scale: u64,
+    inv_scale: u64,
+    eps: u8,
+    n: usize,
+    v: u16,
+) -> (usize, usize) {
+    let delta = v.saturating_sub(first);
+    let guess = cone_guess(delta, scale, inv_scale) as i64;
     let margin = 2 + i64::from(eps);
     (
         (guess - margin).max(0).min(n as i64) as usize,
@@ -1906,11 +1913,13 @@ fn and_count(a: &CView<'_>, b: &CView<'_>) -> u32 {
                 first: a0,
                 stride: s1,
                 len: n1,
+                ..
             },
             CView::Stride {
                 first: b0,
                 stride: s2,
                 len: n2,
+                ..
             },
         ) => stride_and_closed(
             u32::from(*a0),
@@ -2049,6 +2058,554 @@ fn words_and(
     count
 }
 
+/// Fused 3-way chunk AND cardinality: const-`N = 3` word kernel for `Words`,
+/// two O(1) CRT steps for `Stride`, smallest-card probe otherwise.
+fn and_count_three(a: &CView<'_>, b: &CView<'_>, c: &CView<'_>) -> u32 {
+    match (a, b, c) {
+        (
+            CView::Words {
+                payload: pa,
+                base_word: ba,
+                word_count: ca,
+                ..
+            },
+            CView::Words {
+                payload: pb,
+                base_word: bb,
+                word_count: cb,
+                ..
+            },
+            CView::Words {
+                payload: pc,
+                base_word: bc,
+                word_count: cc,
+                ..
+            },
+        ) => {
+            let lo = (*ba).max(*bb).max(*bc) as usize;
+            let hi = (*ba as usize + *ca as usize)
+                .min(*bb as usize + *cb as usize)
+                .min(*bc as usize + *cc as usize);
+            if lo >= hi {
+                return 0;
+            }
+            let (sa, sb, sc) = (CView::summary(pa), CView::summary(pb), CView::summary(pc));
+            let sm = [sa[0] & sb[0] & sc[0], sa[1] & sb[1] & sc[1]];
+            let live = sm[0].count_ones() + sm[1].count_ones();
+            if live == 0 {
+                return 0;
+            }
+            let wa = CView::words(pa, *ca);
+            let wb = CView::words(pb, *cb);
+            let wc = CView::words(pc, *cc);
+            let xa = &wa[(lo - *ba as usize) * 8..(hi - *ba as usize) * 8];
+            let xb = &wb[(lo - *bb as usize) * 8..(hi - *bb as usize) * 8];
+            let xc = &wc[(lo - *bc as usize) * 8..(hi - *bc as usize) * 8];
+            if live >= 32 {
+                return crate::words_and_count::<3>([xa, xb, xc])
+                    .try_into()
+                    .unwrap_or(u32::MAX);
+            }
+            let mut count = 0u32;
+            for (half, &word_mask) in sm.iter().enumerate() {
+                let mut mask = word_mask;
+                while mask != 0 {
+                    let block = half * 64 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    let base = block * BLOCK_WORDS;
+                    if base < lo || base >= hi {
+                        continue;
+                    }
+                    for w in 0..BLOCK_WORDS {
+                        let at = (base - lo + w) * 8;
+                        count += (read_u64_at(xa, at) & read_u64_at(xb, at) & read_u64_at(xc, at))
+                            .count_ones();
+                    }
+                }
+            }
+            count
+        }
+        (
+            CView::Stride {
+                first: a0,
+                stride: s1,
+                len: n1,
+                ..
+            },
+            CView::Stride {
+                first: b0,
+                stride: s2,
+                len: n2,
+                ..
+            },
+            CView::Stride {
+                first: c0,
+                stride: s3,
+                len: n3,
+                ..
+            },
+        ) => {
+            let Some((f12, s12, n12)) = stride_and_progression(
+                u32::from(*a0),
+                u32::from((*s1).max(1)),
+                u32::from(*n1) + 1,
+                u32::from(*b0),
+                u32::from((*s2).max(1)),
+                u32::from(*n2) + 1,
+            ) else {
+                return 0;
+            };
+            if n12 == 1 {
+                u32::from(c.contains(f12 as u16))
+            } else {
+                stride_and_closed(
+                    f12,
+                    s12,
+                    n12,
+                    u32::from(*c0),
+                    u32::from((*s3).max(1)),
+                    u32::from(*n3) + 1,
+                )
+            }
+        }
+        _ => {
+            let mut ordered = [*a, *b, *c];
+            ordered.sort_unstable_by_key(CView::cardinality);
+            let mut count = 0u32;
+            ordered[0].for_each(|v| {
+                if ordered[1].contains(v) && ordered[2].contains(v) {
+                    count += 1;
+                }
+            });
+            count
+        }
+    }
+}
+
+/// Fused k-way word-AND popcount across up to 8 `CView::Words` chunks.
+fn words_and_k(chunks: &[CView<'_>]) -> u32 {
+    debug_assert!(!chunks.is_empty() && chunks.len() <= 8);
+    let mut lo = 0usize;
+    let mut hi = CHUNK_WORDS;
+    let mut sm = [u64::MAX; SUMMARY_WORDS];
+    for chunk in chunks {
+        let CView::Words {
+            payload,
+            base_word,
+            word_count,
+            ..
+        } = *chunk
+        else {
+            unreachable!("words_and_k requires Words chunks");
+        };
+        lo = lo.max(base_word as usize);
+        hi = hi.min(base_word as usize + word_count as usize);
+        let s = CView::summary(payload);
+        sm[0] &= s[0];
+        sm[1] &= s[1];
+    }
+    if lo >= hi {
+        return 0;
+    }
+    let live = sm[0].count_ones() + sm[1].count_ones();
+    if live == 0 {
+        return 0;
+    }
+    let mut slices: [&[u8]; 8] = [&[]; 8];
+    let k = chunks.len();
+    for (slot, chunk) in chunks.iter().enumerate() {
+        let CView::Words {
+            payload,
+            base_word,
+            word_count,
+            ..
+        } = *chunk
+        else {
+            unreachable!();
+        };
+        let w = CView::words(payload, word_count);
+        slices[slot] = &w[(lo - base_word as usize) * 8..(hi - base_word as usize) * 8];
+    }
+    #[inline]
+    fn words_and_count_k(slices: &[&[u8]; 8], k: usize, off: usize, end: usize) -> usize {
+        match k {
+            2 => crate::words_and_count::<2>([&slices[0][off..end], &slices[1][off..end]]),
+            3 => crate::words_and_count::<3>([
+                &slices[0][off..end],
+                &slices[1][off..end],
+                &slices[2][off..end],
+            ]),
+            4 => crate::words_and_count::<4>([
+                &slices[0][off..end],
+                &slices[1][off..end],
+                &slices[2][off..end],
+                &slices[3][off..end],
+            ]),
+            5 => crate::words_and_count::<5>([
+                &slices[0][off..end],
+                &slices[1][off..end],
+                &slices[2][off..end],
+                &slices[3][off..end],
+                &slices[4][off..end],
+            ]),
+            6 => crate::words_and_count::<6>([
+                &slices[0][off..end],
+                &slices[1][off..end],
+                &slices[2][off..end],
+                &slices[3][off..end],
+                &slices[4][off..end],
+                &slices[5][off..end],
+            ]),
+            7 => crate::words_and_count::<7>([
+                &slices[0][off..end],
+                &slices[1][off..end],
+                &slices[2][off..end],
+                &slices[3][off..end],
+                &slices[4][off..end],
+                &slices[5][off..end],
+                &slices[6][off..end],
+            ]),
+            8 => crate::words_and_count::<8>([
+                &slices[0][off..end],
+                &slices[1][off..end],
+                &slices[2][off..end],
+                &slices[3][off..end],
+                &slices[4][off..end],
+                &slices[5][off..end],
+                &slices[6][off..end],
+                &slices[7][off..end],
+            ]),
+            _ => unreachable!("words_and_k handles k in 2..=8"),
+        }
+    }
+    let byte_len = (hi - lo) * 8;
+    if live >= 32 {
+        return words_and_count_k(&slices, k, 0, byte_len)
+            .try_into()
+            .unwrap_or(u32::MAX);
+    }
+    let mut count = 0usize;
+    for (half, &word_mask) in sm.iter().enumerate() {
+        let mut mask = word_mask;
+        while mask != 0 {
+            let block = half * 64 + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let base = block * BLOCK_WORDS;
+            if base < lo || base >= hi {
+                continue;
+            }
+            let off = (base - lo) * 8;
+            let end = off + BLOCK_WORDS.min(hi - base) * 8;
+            count += words_and_count_k(&slices, k, off, end);
+        }
+    }
+    count.try_into().unwrap_or(u32::MAX)
+}
+
+/// Chunk-level ascending intersection emitter for [`BitmosaicView::and_into`]:
+/// avoids per-element directory `locate()` and container decode.
+fn chunk_and_into(a: &CView<'_>, b: &CView<'_>, high: u32, emit: &mut impl FnMut(u32)) {
+    match (a, b) {
+        (
+            CView::Words {
+                payload: pa,
+                base_word: ba,
+                word_count: ca,
+                ..
+            },
+            CView::Words {
+                payload: pb,
+                base_word: bb,
+                word_count: cb,
+                ..
+            },
+        ) => {
+            let lo = (*ba).max(*bb) as usize;
+            let hi = (*ba as usize + *ca as usize).min(*bb as usize + *cb as usize);
+            if lo >= hi {
+                return;
+            }
+            let (sa, sb) = (CView::summary(pa), CView::summary(pb));
+            let sm = [sa[0] & sb[0], sa[1] & sb[1]];
+            let live = sm[0].count_ones() + sm[1].count_ones();
+            if live == 0 {
+                return;
+            }
+            let wa = CView::words(pa, *ca);
+            let wb = CView::words(pb, *cb);
+            let xa = &wa[(lo - *ba as usize) * 8..(hi - *ba as usize) * 8];
+            let xb = &wb[(lo - *bb as usize) * 8..(hi - *bb as usize) * 8];
+            if live >= 32 {
+                for w in 0..(hi - lo) {
+                    let at = w * 8;
+                    let mut bits = read_u64_at(xa, at) & read_u64_at(xb, at);
+                    let base = high | (((lo + w) as u32) * 64);
+                    while bits != 0 {
+                        emit(base + bits.trailing_zeros());
+                        bits &= bits - 1;
+                    }
+                }
+            } else {
+                for (half, &word_mask) in sm.iter().enumerate() {
+                    let mut mask = word_mask;
+                    while mask != 0 {
+                        let block = half * 64 + mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        let block_base = block * BLOCK_WORDS;
+                        if block_base < lo || block_base >= hi {
+                            continue;
+                        }
+                        for w in 0..BLOCK_WORDS {
+                            let at = (block_base - lo + w) * 8;
+                            let mut bits = read_u64_at(xa, at) & read_u64_at(xb, at);
+                            let base = high | (((block_base + w) as u32) * 64);
+                            while bits != 0 {
+                                emit(base + bits.trailing_zeros());
+                                bits &= bits - 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (CView::Array(xa), CView::Array(xb)) => {
+            array_bytes_and_into(xa, xb, high, emit);
+        }
+        (
+            CView::Stride {
+                first: a0,
+                stride: s1,
+                len: n1,
+                ..
+            },
+            CView::Stride {
+                first: b0,
+                stride: s2,
+                len: n2,
+                ..
+            },
+        ) => {
+            if let Some((first, step, count)) = stride_and_progression(
+                u32::from(*a0),
+                u32::from((*s1).max(1)),
+                u32::from(*n1) + 1,
+                u32::from(*b0),
+                u32::from((*s2).max(1)),
+                u32::from(*n2) + 1,
+            ) {
+                let mut v = first;
+                for _ in 0..count {
+                    emit(high | v);
+                    v = v.wrapping_add(step);
+                }
+            }
+        }
+        (CView::Runs(ra), CView::Runs(rb)) => {
+            let (na, nb) = (ra.count(), rb.count());
+            let (mut i, mut j) = (0usize, 0usize);
+            while i < na && j < nb {
+                let (alo, ahi) = (ra.start(i), ra.end(i));
+                let (blo, bhi) = (rb.start(j), rb.end(j));
+                let lo = alo.max(blo);
+                let hi = ahi.min(bhi);
+                if lo <= hi {
+                    for v in lo..=hi {
+                        emit(high | v);
+                    }
+                }
+                if ahi <= bhi {
+                    i += 1;
+                }
+                if bhi <= ahi {
+                    j += 1;
+                }
+            }
+        }
+        (
+            CView::Runs(runs),
+            CView::Stride {
+                first,
+                stride,
+                len,
+                magic,
+            },
+        )
+        | (
+            CView::Stride {
+                first,
+                stride,
+                len,
+                magic,
+            },
+            CView::Runs(runs),
+        ) => {
+            let first = u32::from(*first);
+            let step = u32::from((*stride).max(1));
+            let count = u32::from(*len) + 1;
+            let magic = *magic;
+            for i in 0..runs.count() {
+                let lo =
+                    stride_quotient_ceil(runs.start(i).saturating_sub(first), magic).min(count);
+                let hi =
+                    stride_quotient_ceil((runs.end(i) + 1).saturating_sub(first), magic).min(count);
+                for k in lo..hi {
+                    emit(high | (first + k * step));
+                }
+            }
+        }
+        _ => {
+            if a.cardinality() <= b.cardinality() {
+                a.for_each(|v| {
+                    if b.contains(v) {
+                        emit(high | u32::from(v));
+                    }
+                });
+            } else {
+                b.for_each(|v| {
+                    if a.contains(v) {
+                        emit(high | u32::from(v));
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// Sorted intersection emitter over two unaligned little-endian `u16` byte slices.
+fn array_bytes_and_into(xa: &[u8], xb: &[u8], high: u32, emit: &mut impl FnMut(u32)) {
+    let (na, nb) = (xa.len() / 2, xb.len() / 2);
+    if na == 0 || nb == 0 {
+        return;
+    }
+    if drive_from_small(na, nb, DRIVE_RATIO_MEMBERS) {
+        gallop_array_bytes_into(xa, na, xb, nb, high, emit);
+        return;
+    }
+    if drive_from_small(nb, na, DRIVE_RATIO_MEMBERS) {
+        gallop_array_bytes_into(xb, nb, xa, na, high, emit);
+        return;
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon", not(miri)))]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: neon is statically enabled; loop bounds guarantee 16 bytes on each side.
+        unsafe {
+            while i + 8 <= na && j + 8 <= nb {
+                let va = vreinterpretq_u16_u8(vld1q_u8(xa.as_ptr().add(2 * i)));
+                let vb = vreinterpretq_u16_u8(vld1q_u8(xb.as_ptr().add(2 * j)));
+                let mut eq = vceqq_u16(va, vb);
+                let mut rot = vb;
+                for _ in 0..7 {
+                    rot = vextq_u16(rot, rot, 1);
+                    eq = vorrq_u16(eq, vceqq_u16(va, rot));
+                }
+                let mut mask = vget_lane_u64(vreinterpret_u64_u8(vmovn_u16(eq)), 0);
+                while mask != 0 {
+                    let lane = (mask.trailing_zeros() >> 3) as usize;
+                    emit(high | u32::from(read_u16_at(xa, 2 * (i + lane))));
+                    mask &= !(0xFFu64 << (lane * 8));
+                }
+                let amax = read_u16_at(xa, 2 * (i + 7));
+                let bmax = read_u16_at(xb, 2 * (j + 7));
+                i += 8 * usize::from(amax <= bmax);
+                j += 8 * usize::from(bmax <= amax);
+            }
+        }
+    }
+    if i < na && j < nb {
+        let mut va = read_u16_at(xa, 2 * i);
+        let mut vb = read_u16_at(xb, 2 * j);
+        loop {
+            if va < vb {
+                i += 1;
+                if i == na {
+                    break;
+                }
+                va = read_u16_at(xa, 2 * i);
+            } else if va > vb {
+                j += 1;
+                if j == nb {
+                    break;
+                }
+                vb = read_u16_at(xb, 2 * j);
+            } else {
+                emit(high | u32::from(va));
+                i += 1;
+                j += 1;
+                if i == na || j == nb {
+                    break;
+                }
+                va = read_u16_at(xa, 2 * i);
+                vb = read_u16_at(xb, 2 * j);
+            }
+        }
+    }
+}
+
+fn gallop_array_bytes_into(
+    small: &[u8],
+    ns: usize,
+    large: &[u8],
+    nl: usize,
+    high: u32,
+    emit: &mut impl FnMut(u32),
+) {
+    use core::cmp::Ordering;
+    let mut cursor = 0usize;
+    'outer: for i in 0..ns {
+        if cursor >= nl {
+            break;
+        }
+        let target = read_u16_at(small, 2 * i);
+        match read_u16_at(large, 2 * cursor).cmp(&target) {
+            Ordering::Equal => {
+                emit(high | u32::from(target));
+                cursor += 1;
+                continue;
+            }
+            Ordering::Greater => continue,
+            Ordering::Less => {}
+        }
+        let (mut lo, mut step) = (cursor, 1usize);
+        let mut hi = loop {
+            let probe = lo + step;
+            if probe >= nl {
+                break nl;
+            }
+            match read_u16_at(large, 2 * probe).cmp(&target) {
+                Ordering::Less => {
+                    lo = probe;
+                    step <<= 1;
+                }
+                Ordering::Equal => {
+                    emit(high | u32::from(target));
+                    cursor = probe + 1;
+                    continue 'outer;
+                }
+                Ordering::Greater => break probe,
+            }
+        };
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            match read_u16_at(large, 2 * mid).cmp(&target) {
+                Ordering::Less => lo = mid,
+                Ordering::Equal => {
+                    emit(high | u32::from(target));
+                    cursor = mid + 1;
+                    continue 'outer;
+                }
+                Ordering::Greater => hi = mid,
+            }
+        }
+        // Invariant: hi == nl or large[hi] > target (strictly greater, no re-read needed).
+        cursor = hi;
+        if cursor == nl {
+            break;
+        }
+    }
+}
+
 // ── the view ─────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug)]
@@ -2057,6 +2614,14 @@ pub(crate) struct Forest<'a> {
     pub(crate) len: u64,
     pub(crate) chunks: u32,
     pub(crate) geometry: Geometry,
+}
+
+/// Outcome of one bounded linear probe in a directory slot plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotProbe {
+    Found(usize),
+    Absent,
+    Exhausted,
 }
 
 impl<'a> Forest<'a> {
@@ -2201,23 +2766,38 @@ impl<'a> Forest<'a> {
             return None;
         }
         if self.geometry.slot_bits != 0 {
-            let mask = (1usize << self.geometry.slot_bits) - 1;
-            let mut s = slot_of(key, self.geometry.slot_bits);
-            loop {
-                let slot = read_u64_at(self.bytes, self.geometry.slot_at + s * 8);
-                if slot == 0 {
-                    return None;
-                }
-                if (slot >> 32) as u16 == key {
-                    // The index is the LOW 32 bits; the tag occupies the
-                    // high half of the same word.
-                    return Some((slot as u32) as usize - 1);
-                }
-                s = (s + 1) & mask;
-            }
+            return match self.locate_slot(key) {
+                SlotProbe::Found(at) => Some(at),
+                SlotProbe::Absent | SlotProbe::Exhausted => None,
+            };
         }
         let at = self.walk(key);
         (at < n && self.key(at) == key).then_some(at)
+    }
+
+    /// Bounded `1 << slot_bits` linear probe over the tagged slot plane, distinguishing a
+    /// genuine hole (`Absent`) from a corrupted full table (`Exhausted`).
+    #[inline(always)]
+    fn locate_slot(&self, key: u16) -> SlotProbe {
+        let slots = 1usize << self.geometry.slot_bits;
+        let mask = slots - 1;
+        let mut s = slot_of(key, self.geometry.slot_bits);
+        for _ in 0..slots {
+            let slot = read_u64_at(self.bytes, self.geometry.slot_at + s * 8);
+            if slot == 0 {
+                return SlotProbe::Absent;
+            }
+            if (slot >> 32) as u16 == key {
+                // The index is the LOW 32 bits; the tag occupies the
+                // high half of the same word.
+                return match (slot as u32 as usize).checked_sub(1) {
+                    Some(at) if at < self.chunks as usize => SlotProbe::Found(at),
+                    _ => SlotProbe::Exhausted,
+                };
+            }
+            s = (s + 1) & mask;
+        }
+        SlotProbe::Exhausted
     }
 
     /// Insertion point for `key` — the answer `rank` needs on a miss.
@@ -2297,9 +2877,17 @@ impl<'a> Forest<'a> {
                         "key probe reaches a hole before its tagged chunk",
                     ));
                 }
-                if (slot >> 32) as u16 == key {
+                let at = slot as u32 as usize;
+                if at == i + 1 {
                     found = true;
                     break;
+                }
+                if at > i + 1 {
+                    return Err(AdmissionError::new(
+                        AdmissionClass::Placement,
+                        slot_at,
+                        "key-probe entry is not at its chunk's first free probe",
+                    ));
                 }
                 s = (s + 1) & mask;
             }
@@ -2387,6 +2975,32 @@ impl<'a> BitmosaicView<'a> {
         Self::open_with(bytes, true)
     }
 
+    /// O(1) attach for bytes an earlier certifying pass already admitted.
+    ///
+    /// Checks framing, key width, root tag, and directory geometry bounds so
+    /// no header/directory read can panic, while skipping the per-chunk walk
+    /// and `verify_slot_plane()`. Mirrors [`crate::BitmapView::open_admitted`].
+    #[inline]
+    pub fn open_admitted(bytes: &'a [u8]) -> Option<BitmosaicView<'a>> {
+        let header = parse_header(bytes).ok()?;
+        if header.width != KeyWidth::U32 {
+            return None;
+        }
+        let bytes = &bytes[..header.encoded_len];
+        if header.encoded_len == IMAGE_ID_LEN {
+            return Some(Self {
+                root: Root::Forest(Forest {
+                    bytes,
+                    len: 0,
+                    chunks: 0,
+                    geometry: Geometry::new(0, 0, IMAGE_ID_LEN),
+                }),
+                encoded_len: IMAGE_ID_LEN,
+            });
+        }
+        Self::open_body::<false>(bytes, header.body_offset, header.root, false).ok()
+    }
+
     fn open_with(bytes: &'a [u8], verify: bool) -> Result<BitmosaicView<'a>, AdmissionError> {
         let header = parse_header(bytes)?;
         if header.width != KeyWidth::U32 {
@@ -2409,6 +3023,303 @@ impl<'a> BitmosaicView<'a> {
             });
         }
         Self::open_body::<true>(bytes, header.body_offset, header.root, verify)
+    }
+
+    /// Attach a Format 2 `u32` directory (`0x01`, `body_bytes` varint, forest body) without
+    /// altering Format 1's `Root`, `ViewCursor`, or hot directory functions.
+    pub(crate) fn open_forest_v2<const CHECK: bool>(
+        bytes: &'a [u8],
+        body_offset: usize,
+        verify: bool,
+    ) -> Result<Self, AdmissionError> {
+        Self::open_body::<CHECK>(bytes, body_offset, ROOT_FOREST, verify)
+    }
+
+    /// Verify that every chunk in a Format 2 forest directory uses §8.4's canonical container
+    /// and exact Cone `(scale, eps)`. Zero heap allocation.
+    pub(crate) fn verify_forest_canonical(&self) -> Result<(), AdmissionError> {
+        let Root::Forest(f) = &self.root else {
+            return Ok(());
+        };
+        for i in 0..f.chunks as usize {
+            let Some(container) = f.container(i) else {
+                continue;
+            };
+            let origin = f.payload_at(i);
+            let card = container.cardinality() as usize;
+            match container {
+                CView::Stride { .. } => {
+                    if card < 2 {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin,
+                            "singleton chunk must be Array, not Stride",
+                        ));
+                    }
+                }
+                CView::Words {
+                    payload,
+                    base_word,
+                    word_count,
+                    ..
+                } => {
+                    if card <= crate::ARRAY_MAX {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin,
+                            "Words chunk is below the dense threshold",
+                        ));
+                    }
+                    let (lo, hi) = CView::member_bounds(payload);
+                    let base = base_word as usize;
+                    let wc = word_count as usize;
+                    let want_base = (usize::from(lo) >> 6) & !(BLOCK_WORDS - 1);
+                    let want_end = ((usize::from(hi) >> 6) & !(BLOCK_WORDS - 1)) + BLOCK_WORDS;
+                    if base != want_base || base + wc != want_end {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin + 16,
+                            "Words window is not minimal under §8.3",
+                        ));
+                    }
+                    let span = usize::from(hi.saturating_sub(lo));
+                    let gaps = card - 1;
+                    if gaps > 0 && span.is_multiple_of(gaps) {
+                        let step = span / gaps;
+                        if (1..=15).contains(&step) {
+                            let is_stride = (0..card).all(|j| {
+                                let v = usize::from(lo) + j * step;
+                                let rel = (v >> 6) - base;
+                                (read_u64_at(payload, WORDS_AT + rel * 8) >> (v & 63)) & 1 != 0
+                            });
+                            if is_stride {
+                                return Err(AdmissionError::new(
+                                    AdmissionClass::Canonical,
+                                    origin,
+                                    "arithmetic progression chunk must be Stride, not Words",
+                                ));
+                            }
+                        }
+                    }
+                    let mut prev = 0u64;
+                    let mut runs = 0usize;
+                    for w in 0..word_count as usize {
+                        let word = read_u64_at(payload, WORDS_AT + w * 8);
+                        runs += (word & !((word << 1) | prev)).count_ones() as usize;
+                        prev = word >> 63;
+                    }
+                    if 6 * runs < crate::WORDS_HEAP_BYTES {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin,
+                            "Words chunk should be Runs under §8.4",
+                        ));
+                    }
+                }
+                CView::Runs(runs) => {
+                    let r = runs.count();
+                    if card == 1 {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin,
+                            "singleton chunk must be Array, not Runs",
+                        ));
+                    }
+                    if r == 1 {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin,
+                            "single-run chunk must be Stride, not Runs",
+                        ));
+                    }
+                    if r == card {
+                        let step = runs.start(1) - runs.start(0);
+                        if (2..r).all(|j| runs.start(j) - runs.start(j - 1) == step) {
+                            return Err(AdmissionError::new(
+                                AdmissionClass::Canonical,
+                                origin,
+                                "arithmetic progression chunk must be Stride, not Runs",
+                            ));
+                        }
+                    }
+                    if card > crate::ARRAY_MAX {
+                        if 6 * r >= crate::WORDS_HEAP_BYTES {
+                            return Err(AdmissionError::new(
+                                AdmissionClass::Canonical,
+                                origin,
+                                "Runs chunk should be Words under §8.4",
+                            ));
+                        }
+                    } else {
+                        if 6 * r >= 2 * card {
+                            return Err(AdmissionError::new(
+                                AdmissionClass::Canonical,
+                                origin,
+                                "Runs chunk should be Array under §8.4",
+                            ));
+                        }
+                        if card <= crate::CONE_MAX_LEN && 16 + card <= 6 * r {
+                            let first = runs.start(0) as u16;
+                            let last = runs.end(r - 1) as u16;
+                            let scale = (u64::from(last - first) << 32) / (card as u64 - 1);
+                            let mut idx = 0usize;
+                            let mut fits = true;
+                            'runs_cone: for j in 0..r {
+                                for v in runs.start(j)..=runs.end(j) {
+                                    let pred =
+                                        i64::from(first) + ((idx as u64 * scale) >> 32) as i64;
+                                    if (i64::from(v) - pred).abs() > crate::CONE_MAX_EPS {
+                                        fits = false;
+                                        break 'runs_cone;
+                                    }
+                                    idx += 1;
+                                }
+                            }
+                            if fits {
+                                return Err(AdmissionError::new(
+                                    AdmissionClass::Canonical,
+                                    origin,
+                                    "Runs chunk should be Cone under §8.4",
+                                ));
+                            }
+                        }
+                    }
+                }
+                CView::Array(values) => {
+                    if card == 1 {
+                        continue;
+                    }
+                    if card > crate::ARRAY_MAX {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin,
+                            "Array chunk exceeds ARRAY_MAX",
+                        ));
+                    }
+                    let first = read_u16_at(values, 0);
+                    let second = read_u16_at(values, 2);
+                    let step = u32::from(second - first);
+                    let mut is_stride = true;
+                    let mut runs = 1usize;
+                    let mut prev = first;
+                    for j in 1..card {
+                        let v = read_u16_at(values, 2 * j);
+                        let d = u32::from(v - prev);
+                        if d != step {
+                            is_stride = false;
+                        }
+                        if d != 1 {
+                            runs += 1;
+                        }
+                        prev = v;
+                    }
+                    if is_stride {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin,
+                            "arithmetic progression chunk must be Stride, not Array",
+                        ));
+                    }
+                    if 6 * runs < 2 * card {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin,
+                            "Array chunk should be Runs under §8.4",
+                        ));
+                    }
+                    if card <= crate::CONE_MAX_LEN && 16 + card <= 2 * card {
+                        let scale = (u64::from(prev - first) << 32) / (card as u64 - 1);
+                        let mut fits = true;
+                        for j in 0..card {
+                            let v = read_u16_at(values, 2 * j);
+                            let pred = i64::from(first) + ((j as u64 * scale) >> 32) as i64;
+                            if (i64::from(v) - pred).abs() > crate::CONE_MAX_EPS {
+                                fits = false;
+                                break;
+                            }
+                        }
+                        if fits {
+                            return Err(AdmissionError::new(
+                                AdmissionClass::Canonical,
+                                origin,
+                                "Array chunk should be Cone under §8.4",
+                            ));
+                        }
+                    }
+                }
+                CView::Cone {
+                    first,
+                    scale,
+                    eps,
+                    residuals,
+                    ..
+                } => {
+                    if !(16..=crate::CONE_MAX_LEN).contains(&card) {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin,
+                            "Cone chunk cardinality is outside §8.4's Cone range",
+                        ));
+                    }
+                    let v0 = cone_value(first, scale, residuals, 0);
+                    let v1 = cone_value(first, scale, residuals, 1);
+                    let step = u32::from(v1 - v0);
+                    let mut is_stride = true;
+                    let mut runs = 1usize;
+                    let mut prev = v0;
+                    let mut max_abs = (residuals[0] as i8).unsigned_abs();
+                    for j in 1..card {
+                        let v = cone_value(first, scale, residuals, j);
+                        let d = u32::from(v - prev);
+                        if d != step {
+                            is_stride = false;
+                        }
+                        if d != 1 {
+                            runs += 1;
+                        }
+                        max_abs = max_abs.max((residuals[j] as i8).unsigned_abs());
+                        prev = v;
+                    }
+                    if is_stride {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin,
+                            "arithmetic progression chunk must be Stride, not Cone",
+                        ));
+                    }
+                    if 6 * runs < 16 + card {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin,
+                            "Cone chunk should be Runs under §8.4",
+                        ));
+                    }
+                    if first != v0 {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin,
+                            "Cone first differs from its least member",
+                        ));
+                    }
+                    let want_scale = (u64::from(prev - v0) << 32) / (card as u64 - 1);
+                    if scale != want_scale {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin + 3,
+                            "Cone scale differs from §8.4",
+                        ));
+                    }
+                    if i64::from(max_abs) > crate::CONE_MAX_EPS || eps != max_abs {
+                        return Err(AdmissionError::new(
+                            AdmissionClass::Canonical,
+                            origin + 2,
+                            "Cone eps differs from §8.4",
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Attach one bounded body; trusted child probes skip already-admitted directory checks.
@@ -2575,6 +3486,20 @@ impl<'a> BitmosaicView<'a> {
         }
     }
 
+    /// Members strictly below `value` iff `value` is present, in one descent
+    /// (L0 byproduct: avoids separate `contains` + `rank` lookups).
+    #[inline]
+    pub fn rank_if_present(&self, value: u32) -> Option<u64> {
+        match &self.root {
+            Root::Ef(e) => e.rank_if_present(value),
+            Root::Forest(f) => {
+                let at = f.locate((value >> 16) as u16)?;
+                let low = f.container(at)?.rank_if_present((value & 0xFFFF) as u16)?;
+                Some(u64::from(f.before(at)) + u64::from(low))
+            }
+        }
+    }
+
     /// `k`-th member ascending.
     #[inline]
     pub fn select(&self, k: u64) -> Option<u32> {
@@ -2625,16 +3550,216 @@ impl<'a> BitmosaicView<'a> {
                 charge_key_positions(i + j);
                 count
             }
-            // An EF root is a sparse set by construction — it was published
-            // only because the forest was mostly directory — so enumerating
-            // it against the other side's O(1) probe is the cheap direction.
-            _ => {
+            // Advance a forward/galloping cursor over any EF target instead of
+            // restarting `select_zero` from scratch per element.
+            (Root::Ef(a), Root::Ef(b)) => {
+                let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+                let mut cursor = large.probe_cursor();
                 let mut count = 0u64;
-                if self.len() <= other.len() {
-                    self.for_each(|v| count += u64::from(other.contains(v)));
+                small.for_each(|v| count += u64::from(cursor.contains_ascending(v)));
+                count
+            }
+            (Root::Ef(ef), Root::Forest(f)) | (Root::Forest(f), Root::Ef(ef)) => {
+                let mut count = 0u64;
+                if ef.len() <= f.len {
+                    ef.for_each(|v| {
+                        let key = (v >> 16) as u16;
+                        if let Some(at) = f.locate(key)
+                            && f.container(at)
+                                .is_some_and(|c| c.contains((v & 0xFFFF) as u16))
+                        {
+                            count += 1;
+                        }
+                    });
                 } else {
-                    other.for_each(|v| count += u64::from(self.contains(v)));
+                    let mut cursor = ef.probe_cursor();
+                    let min_key = (ef.base >> 16) as u16;
+                    let max_key = (ef.base.saturating_add(ef.span) >> 16) as u16;
+                    let start = f.walk(min_key);
+                    for i in start..f.chunks as usize {
+                        let key = f.key(i);
+                        if key > max_key {
+                            break;
+                        }
+                        let high = u32::from(key) << 16;
+                        if let Some(c) = f.container(i) {
+                            c.for_each(|v| {
+                                count += u64::from(cursor.contains_ascending(high | u32::from(v)));
+                            });
+                        }
+                    }
                 }
+                count
+            }
+        }
+    }
+
+    /// Fused 3-way AND cardinality using the const-`N = 3` word kernel when
+    /// all three chunks are `Words`, with zero heap allocation.
+    pub fn and_len_three(&self, b: &BitmosaicView<'_>, c: &BitmosaicView<'_>) -> u64 {
+        if self.is_empty() || b.is_empty() || c.is_empty() {
+            return 0;
+        }
+        match (&self.root, &b.root, &c.root) {
+            (Root::Forest(fa), Root::Forest(fb), Root::Forest(fc)) => {
+                // Drive from the forest with the fewest chunks.
+                let (driver, p1, p2) = if fa.chunks <= fb.chunks && fa.chunks <= fc.chunks {
+                    (fa, fb, fc)
+                } else if fb.chunks <= fc.chunks {
+                    (fb, fa, fc)
+                } else {
+                    (fc, fa, fb)
+                };
+                let mut count = 0u64;
+                for i in 0..driver.chunks as usize {
+                    let key = driver.key(i);
+                    let Some(j1) = p1.locate(key) else {
+                        continue;
+                    };
+                    let Some(j2) = p2.locate(key) else {
+                        continue;
+                    };
+                    let (Some(c0), Some(c1), Some(c2)) =
+                        (driver.container(i), p1.container(j1), p2.container(j2))
+                    else {
+                        continue;
+                    };
+                    count += u64::from(and_count_three(&c0, &c1, &c2));
+                }
+                count
+            }
+            _ => {
+                let mut ordered = [*self, *b, *c];
+                ordered.sort_unstable_by_key(|v| v.len());
+                let mut count = 0u64;
+                match (&ordered[1].root, &ordered[2].root) {
+                    (Root::Ef(e1), Root::Ef(e2)) => {
+                        let (mut cur1, mut cur2) = (e1.probe_cursor(), e2.probe_cursor());
+                        ordered[0].for_each(|v| {
+                            if cur1.contains_ascending(v) && cur2.contains_ascending(v) {
+                                count += 1;
+                            }
+                        });
+                    }
+                    (Root::Ef(e1), _) => {
+                        let mut cur1 = e1.probe_cursor();
+                        ordered[0].for_each(|v| {
+                            if cur1.contains_ascending(v) && ordered[2].contains(v) {
+                                count += 1;
+                            }
+                        });
+                    }
+                    (_, Root::Ef(e2)) => {
+                        let mut cur2 = e2.probe_cursor();
+                        ordered[0].for_each(|v| {
+                            if ordered[1].contains(v) && cur2.contains_ascending(v) {
+                                count += 1;
+                            }
+                        });
+                    }
+                    _ => {
+                        ordered[0].for_each(|v| {
+                            if ordered[1].contains(v) && ordered[2].contains(v) {
+                                count += 1;
+                            }
+                        });
+                    }
+                }
+                count
+            }
+        }
+    }
+
+    /// Fused k-way AND cardinality across an arbitrary slice of views,
+    /// allocation-free and using const-`N` word kernels for `Words` chunks.
+    pub fn and_len_k(views: &[BitmosaicView<'_>]) -> u64 {
+        match views {
+            [] => 0,
+            [a] => a.len(),
+            [a, b] => a.and_len(b),
+            [a, b, c] => a.and_len_three(b, c),
+            _ => {
+                if views.iter().any(BitmosaicView::is_empty) {
+                    return 0;
+                }
+                let all_forests = views.iter().all(|v| matches!(v.root, Root::Forest(_)));
+                if all_forests && views.len() <= 8 {
+                    let mut driver_idx = 0usize;
+                    let mut min_chunks = u32::MAX;
+                    for (idx, v) in views.iter().enumerate() {
+                        if let Root::Forest(f) = v.root
+                            && f.chunks < min_chunks
+                        {
+                            min_chunks = f.chunks;
+                            driver_idx = idx;
+                        }
+                    }
+                    let Root::Forest(driver) = views[driver_idx].root else {
+                        unreachable!()
+                    };
+                    let k = views.len();
+                    let mut count = 0u64;
+                    let mut chunk_buf = [CView::Array(&[]); 8];
+                    'chunks: for i in 0..driver.chunks as usize {
+                        let key = driver.key(i);
+                        let mut all_words = true;
+                        for (slot, v) in views.iter().enumerate() {
+                            let Root::Forest(f) = v.root else {
+                                unreachable!()
+                            };
+                            let Some(at) = (if slot == driver_idx {
+                                Some(i)
+                            } else {
+                                f.locate(key)
+                            }) else {
+                                continue 'chunks;
+                            };
+                            let Some(cv) = f.container(at) else {
+                                continue 'chunks;
+                            };
+                            if !matches!(cv, CView::Words { .. }) {
+                                all_words = false;
+                            }
+                            chunk_buf[slot] = cv;
+                        }
+                        if all_words {
+                            count += u64::from(words_and_k(&chunk_buf[..k]));
+                        } else {
+                            let mut min_slot = 0usize;
+                            let mut min_card = chunk_buf[0].cardinality();
+                            for (slot, cv) in chunk_buf[..k].iter().enumerate().skip(1) {
+                                let c = cv.cardinality();
+                                if c < min_card {
+                                    min_card = c;
+                                    min_slot = slot;
+                                }
+                            }
+                            chunk_buf[min_slot].for_each(|v| {
+                                for (slot, cv) in chunk_buf[..k].iter().enumerate() {
+                                    if slot != min_slot && !cv.contains(v) {
+                                        return;
+                                    }
+                                }
+                                count += 1;
+                            });
+                        }
+                    }
+                    return count;
+                }
+                let (min_idx, _) = views
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, v)| v.len())
+                    .expect("non-empty views");
+                let mut count = 0u64;
+                views[min_idx].for_each(|v| {
+                    for (idx, other) in views.iter().enumerate() {
+                        if idx != min_idx && !other.contains(v) {
+                            return;
+                        }
+                    }
+                    count += 1;
+                });
                 count
             }
         }
@@ -2653,22 +3778,102 @@ impl<'a> BitmosaicView<'a> {
     /// `dest` shorter than the intersection is a caller sizing error, not a
     /// truncation mode: the surplus is dropped and `debug_assert` fires.
     pub fn and_into(&self, other: &BitmosaicView<'_>, dest: &mut [u32]) -> usize {
-        // Enumerate the smaller side against the larger side's O(1) probe.
-        let (small, large) = if self.len() <= other.len() {
-            (self, other)
-        } else {
-            (other, self)
-        };
         let (mut written, mut hits) = (0usize, 0usize);
-        small.for_each(|v| {
-            if large.contains(v) {
-                hits += 1;
-                if let Some(slot) = dest.get_mut(written) {
-                    *slot = v;
-                    written += 1;
+        let mut emit = |v: u32| {
+            hits += 1;
+            if let Some(slot) = dest.get_mut(written) {
+                *slot = v;
+                written += 1;
+            }
+        };
+        match (&self.root, &other.root) {
+            (Root::Forest(a), Root::Forest(b)) => {
+                let (na, nb) = (a.chunks as usize, b.chunks as usize);
+                if drive_from_small(na, nb, DRIVE_RATIO_KEYS) {
+                    crate::gallop_walk(
+                        na,
+                        |i| a.key(i),
+                        nb,
+                        |j| b.key(j),
+                        |i, j| {
+                            if let (Some(ca), Some(cb)) = (a.container(i), b.container(j)) {
+                                chunk_and_into(&ca, &cb, u32::from(a.key(i)) << 16, &mut emit);
+                            }
+                        },
+                    );
+                } else if drive_from_small(nb, na, DRIVE_RATIO_KEYS) {
+                    crate::gallop_walk(
+                        nb,
+                        |j| b.key(j),
+                        na,
+                        |i| a.key(i),
+                        |j, i| {
+                            if let (Some(ca), Some(cb)) = (a.container(i), b.container(j)) {
+                                chunk_and_into(&ca, &cb, u32::from(a.key(i)) << 16, &mut emit);
+                            }
+                        },
+                    );
+                } else {
+                    let (mut i, mut j) = (0usize, 0usize);
+                    while i < na && j < nb {
+                        let (ka, kb) = (a.key(i), b.key(j));
+                        if ka == kb {
+                            if let (Some(ca), Some(cb)) = (a.container(i), b.container(j)) {
+                                chunk_and_into(&ca, &cb, u32::from(ka) << 16, &mut emit);
+                            }
+                            i += 1;
+                            j += 1;
+                        } else if ka < kb {
+                            i += 1;
+                        } else {
+                            j += 1;
+                        }
+                    }
                 }
             }
-        });
+            (Root::Ef(a), Root::Ef(b)) => {
+                let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+                let mut cursor = large.probe_cursor();
+                small.for_each(|v| {
+                    if cursor.contains_ascending(v) {
+                        emit(v);
+                    }
+                });
+            }
+            (Root::Ef(ef), Root::Forest(f)) | (Root::Forest(f), Root::Ef(ef)) => {
+                if ef.len() <= f.len {
+                    ef.for_each(|v| {
+                        let key = (v >> 16) as u16;
+                        if let Some(at) = f.locate(key)
+                            && f.container(at)
+                                .is_some_and(|c| c.contains((v & 0xFFFF) as u16))
+                        {
+                            emit(v);
+                        }
+                    });
+                } else {
+                    let mut cursor = ef.probe_cursor();
+                    let min_key = (ef.base >> 16) as u16;
+                    let max_key = (ef.base.saturating_add(ef.span) >> 16) as u16;
+                    let start = f.walk(min_key);
+                    for i in start..f.chunks as usize {
+                        let key = f.key(i);
+                        if key > max_key {
+                            break;
+                        }
+                        let high = u32::from(key) << 16;
+                        if let Some(c) = f.container(i) {
+                            c.for_each(|v| {
+                                let full = high | u32::from(v);
+                                if cursor.contains_ascending(full) {
+                                    emit(full);
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
         debug_assert_eq!(hits, written, "dest must be sized from and_len");
         written
     }
@@ -2708,7 +3913,10 @@ impl<'a> BitmosaicView<'a> {
         }
         let mut expect: Option<(u32, u32, u64, u32)> = None;
         for i in 0..f.chunks as usize {
-            let CView::Stride { first, stride, len } = f.container(i)? else {
+            let CView::Stride {
+                first, stride, len, ..
+            } = f.container(i)?
+            else {
                 return None;
             };
             let base = u32::from(f.key(i)) << 16;
@@ -2761,6 +3969,62 @@ impl<'a> Bitmosaic64View<'a> {
 
     pub fn open_verified(bytes: &'a [u8]) -> Result<Bitmosaic64View<'a>, AdmissionError> {
         Self::open_with(bytes, true)
+    }
+
+    /// O(1) attach for bytes an earlier certifying pass already admitted.
+    ///
+    /// Validates framing, width, directory bounds, and computes `len` /
+    /// `last_before` (plus `single` when `forests == 1`) by touching at most
+    /// the last two child headers — zero full-directory scan and zero chunk
+    /// verification.
+    #[inline]
+    pub fn open_admitted(bytes: &'a [u8]) -> Option<Bitmosaic64View<'a>> {
+        let header = parse_header(bytes).ok()?;
+        if header.width != KeyWidth::U64 {
+            return None;
+        }
+        let bytes = &bytes[..header.encoded_len];
+        let mut at = header.body_offset;
+        let forests = if header.encoded_len == IMAGE_ID_LEN {
+            0
+        } else {
+            read_uleb_checked(bytes, &mut at, u32::MAX, AdmissionClass::Count)
+                .ok()?
+                .checked_add(1)?
+        };
+        let n = forests as usize;
+        let geometry = Geometry64::new(n, at)?;
+        bytes.get(..geometry.payload_at)?;
+        let mut view = Self {
+            bytes,
+            forests,
+            len: 0,
+            geometry,
+            last_before: 0,
+            single: None,
+        };
+        match n {
+            0 => {}
+            1 => {
+                let child = view.forest(0)?;
+                view.len = child.len();
+                view.single = Some(child);
+            }
+            2 => {
+                let c0 = view.forest(0)?;
+                let c1 = view.forest(1)?;
+                view.last_before = c0.len();
+                view.len = view.last_before.checked_add(c1.len())?;
+            }
+            _ => {
+                let prev_before = read_u64_at(bytes, geometry.before_at + 8 * (n - 3));
+                let c_prev = view.forest(n - 2)?;
+                let c_last = view.forest(n - 1)?;
+                view.last_before = prev_before.checked_add(c_prev.len())?;
+                view.len = view.last_before.checked_add(c_last.len())?;
+            }
+        }
+        Some(view)
     }
 
     fn open_with(bytes: &'a [u8], verify: bool) -> Result<Self, AdmissionError> {
@@ -2869,13 +4133,16 @@ impl<'a> Bitmosaic64View<'a> {
         }
     }
 
-    fn child_at(&self, i: usize) -> usize {
-        self.geometry.payload_at
-            + if i == 0 {
-                0
-            } else {
-                read_u32_at(self.bytes, self.geometry.offsets_at + 4 * (i - 1)) as usize
-            }
+    fn child_at(&self, i: usize) -> Option<usize> {
+        if i == 0 {
+            Some(self.geometry.payload_at)
+        } else {
+            self.geometry
+                .payload_at
+                .checked_add(
+                    read_u32_at(self.bytes, self.geometry.offsets_at + 4 * (i - 1)) as usize,
+                )
+        }
     }
 
     fn forest_with(&self, i: usize, verify: bool) -> Result<BitmosaicView<'a>, AdmissionError> {
@@ -2930,11 +4197,11 @@ impl<'a> Bitmosaic64View<'a> {
         if let Some(child) = self.single {
             return (i == 0).then_some(child);
         }
-        let at = self.child_at(i);
+        let at = self.child_at(i)?;
         let end = if i + 1 == self.forests as usize {
             self.bytes.len()
         } else {
-            self.child_at(i + 1)
+            self.child_at(i + 1)?
         };
         let root = (self.bytes[self.geometry.roots_at + i / 8] >> (i % 8)) & 1;
         BitmosaicView::open_body::<false>(self.bytes.get(at..end)?, 0, root, false).ok()
@@ -2950,8 +4217,8 @@ impl<'a> Bitmosaic64View<'a> {
         self.len == 0
     }
 
-    /// Predict-verify over the prefix plane: dense-ordinal populations have
-    /// exactly one forest (high32 = 0), so this resolves in one load.
+    /// Predict-verify over the prefix plane, then O(log n) binary search.
+    /// Dense-ordinal populations have one forest (high32 = 0), resolving in one load.
     #[inline(always)]
     fn locate(&self, high: u32) -> Option<usize> {
         let n = self.forests as usize;
@@ -2966,20 +4233,31 @@ impl<'a> Bitmosaic64View<'a> {
         if high < first {
             return None;
         }
-        (0..n).find(|&i| self.high(i) == high)
+        let at = self.walk(high);
+        (at < n && self.high(at) == high).then_some(at)
     }
 
-    /// Insertion point for `high`: occupied forests strictly below it.
-    ///
-    /// The miss half of [`Self::locate`], which a cursor seek needs and a
-    /// probe does not. Linear for the same reason [`Self::rank`]'s miss path
-    /// is: the directory holds one entry per occupied high-32 region, so it
-    /// is short by construction and never assumed sorted.
+    /// Insertion point for `high`: occupied forests strictly below it, in O(log n).
     #[inline]
     fn walk(&self, high: u32) -> usize {
-        (0..self.forests as usize)
-            .filter(|&i| self.high(i) < high)
-            .count()
+        let n = self.forests as usize;
+        if n <= 16 {
+            let mut at = 0usize;
+            for i in 0..n {
+                at += usize::from(self.high(i) < high);
+            }
+            return at;
+        }
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.high(mid) < high {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
     #[inline]
@@ -2991,21 +4269,39 @@ impl<'a> Bitmosaic64View<'a> {
 
     #[inline]
     pub fn rank(&self, value: u64) -> u64 {
-        let high = (value >> 32) as u32;
-        match self.locate(high) {
-            Some(i) => self.before(i) + self.forest(i).map_or(0, |f| f.rank(value as u32)),
-            None => {
-                let forests = self.forests as usize;
-                let at = (0..forests).filter(|&i| self.high(i) < high).count();
-                if at == 0 {
-                    0
-                } else if at == forests {
-                    self.len
-                } else {
-                    self.before(at)
-                }
-            }
+        let n = self.forests as usize;
+        if n == 0 {
+            return 0;
         }
+        let high = (value >> 32) as u32;
+        // Predict-verify first (single load on dense-ordinal populations).
+        let first = self.high(0);
+        let guess = (high.wrapping_sub(first) as usize).min(n - 1);
+        if self.high(guess) == high {
+            return self.before(guess) + self.forest(guess).map_or(0, |f| f.rank(value as u32));
+        }
+        if high < first {
+            return 0;
+        }
+        let at = self.walk(high);
+        if at < n && self.high(at) == high {
+            self.before(at) + self.forest(at).map_or(0, |f| f.rank(value as u32))
+        } else if at == 0 {
+            0
+        } else if at == n {
+            self.len
+        } else {
+            self.before(at)
+        }
+    }
+
+    /// Members strictly below `value` iff `value` is present, in one descent
+    /// (L0 byproduct: avoids separate `contains` + `rank` probes).
+    #[inline]
+    pub fn rank_if_present(&self, value: u64) -> Option<u64> {
+        let i = self.locate((value >> 32) as u32)?;
+        let low = self.forest(i)?.rank_if_present(value as u32)?;
+        Some(self.before(i) + low)
     }
 
     #[inline]
@@ -3014,18 +4310,63 @@ impl<'a> Bitmosaic64View<'a> {
             return None;
         }
         let n = self.forests as usize;
-        let mut at = 0usize;
-        while at + 1 < n && self.before(at + 1) <= k {
-            at += 1;
-        }
+        let at = if n <= 16 {
+            let mut at = 0usize;
+            while at + 1 < n && self.before(at + 1) <= k {
+                at += 1;
+            }
+            at
+        } else {
+            let (mut lo, mut hi) = (0usize, n);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if self.before(mid) <= k {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            lo - 1
+        };
         let low = self.forest(at)?.select(k - self.before(at))?;
         Some((u64::from(self.high(at)) << 32) | u64::from(low))
     }
 
+    /// Fused AND cardinality across high-32 forests, skew-adaptive via
+    /// galloping when `min * 8 <= max`.
     pub fn and_len(&self, other: &Bitmosaic64View<'_>) -> u64 {
+        let (na, nb) = (self.forests as usize, other.forests as usize);
+        if na == 0 || nb == 0 {
+            return 0;
+        }
+        if na.saturating_mul(8) <= nb {
+            let mut count = 0u64;
+            let mut cursor = 0usize;
+            for i in 0..na {
+                let target = self.high(i);
+                match gallop_u32_by(nb, cursor, target, |j| other.high(j)) {
+                    Ok(hit) => {
+                        if let (Some(a), Some(b)) = (self.forest(i), other.forest(hit)) {
+                            count += a.and_len(&b);
+                        }
+                        cursor = hit + 1;
+                    }
+                    Err(next) => {
+                        if next == nb {
+                            break;
+                        }
+                        cursor = next;
+                    }
+                }
+            }
+            return count;
+        }
+        if nb.saturating_mul(8) <= na {
+            return other.and_len(self);
+        }
         let mut count = 0u64;
         let (mut i, mut j) = (0usize, 0usize);
-        while i < self.forests as usize && j < other.forests as usize {
+        while i < na && j < nb {
             let (ha, hb) = (self.high(i), other.high(j));
             if ha == hb {
                 if let (Some(a), Some(b)) = (self.forest(i), other.forest(j)) {
@@ -3040,6 +4381,96 @@ impl<'a> Bitmosaic64View<'a> {
             }
         }
         count
+    }
+
+    /// Fused 3-way AND cardinality across u64 views, allocation-free.
+    pub fn and_len_three(&self, b: &Bitmosaic64View<'_>, c: &Bitmosaic64View<'_>) -> u64 {
+        if self.is_empty() || b.is_empty() || c.is_empty() {
+            return 0;
+        }
+        let (driver, p1, p2) = if self.forests <= b.forests && self.forests <= c.forests {
+            (self, b, c)
+        } else if b.forests <= c.forests {
+            (b, self, c)
+        } else {
+            (c, self, b)
+        };
+        let mut count = 0u64;
+        for i in 0..driver.forests as usize {
+            let high = driver.high(i);
+            let Some(j1) = p1.locate(high) else {
+                continue;
+            };
+            let Some(j2) = p2.locate(high) else {
+                continue;
+            };
+            if let (Some(f0), Some(f1), Some(f2)) = (driver.forest(i), p1.forest(j1), p2.forest(j2))
+            {
+                count += f0.and_len_three(&f1, &f2);
+            }
+        }
+        count
+    }
+
+    /// Fused k-way AND cardinality across u64 views, allocation-free.
+    pub fn and_len_k(views: &[Bitmosaic64View<'_>]) -> u64 {
+        match views {
+            [] => 0,
+            [a] => a.len(),
+            [a, b] => a.and_len(b),
+            [a, b, c] => a.and_len_three(b, c),
+            _ => {
+                if views.iter().any(Bitmosaic64View::is_empty) {
+                    return 0;
+                }
+                if views.len() <= 8 {
+                    let (driver_idx, _) = views
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, v)| v.forests)
+                        .expect("non-empty views");
+                    let driver = &views[driver_idx];
+                    let k = views.len();
+                    let empty = BitmosaicView::open_admitted(&EMPTY_U32_IMAGE)
+                        .expect("EMPTY_U32_IMAGE is valid");
+                    let mut buf = [empty; 8];
+                    let mut count = 0u64;
+                    'highs: for i in 0..driver.forests as usize {
+                        let high = driver.high(i);
+                        for (slot, v) in views.iter().enumerate() {
+                            let Some(at) = (if slot == driver_idx {
+                                Some(i)
+                            } else {
+                                v.locate(high)
+                            }) else {
+                                continue 'highs;
+                            };
+                            let Some(f) = v.forest(at) else {
+                                continue 'highs;
+                            };
+                            buf[slot] = f;
+                        }
+                        count += BitmosaicView::and_len_k(&buf[..k]);
+                    }
+                    return count;
+                }
+                let (min_idx, _) = views
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, v)| v.len())
+                    .expect("non-empty views");
+                let mut count = 0u64;
+                views[min_idx].for_each(|v| {
+                    for (idx, other) in views.iter().enumerate() {
+                        if idx != min_idx && !other.contains(v) {
+                            return;
+                        }
+                    }
+                    count += 1;
+                });
+                count
+            }
+        }
     }
 
     /// Ascending walk over every member, high-32 prefixes restored.
@@ -3115,15 +4546,20 @@ enum CRange<'a> {
         /// `remaining > 0` — the idempotent-`front` invariant.
         bits: u64,
         remaining: u32,
+        /// Total chunk cardinality (for O(1) directory jumps on long seeks).
+        len: u32,
     },
     Stride {
         next: u32,
         stride: u32,
         remaining: u32,
+        magic: u64,
     },
     Cone {
         first: u16,
+        eps: u8,
         scale: u64,
+        inv_scale: u64,
         residuals: &'a [u8],
         at: usize,
     },
@@ -3189,22 +4625,31 @@ impl<'a> CRange<'a> {
                     remaining: view.len - k,
                 }
             }
-            CView::Stride { first, stride, len } => {
+            CView::Stride {
+                first,
+                stride,
+                len,
+                magic,
+            } => {
                 let stride = u32::from(stride).max(1);
                 CRange::Stride {
                     next: u32::from(first) + k * stride,
                     stride,
                     remaining: u32::from(len) + 1 - k,
+                    magic,
                 }
             }
             CView::Cone {
                 first,
+                eps,
                 scale,
+                inv_scale,
                 residuals,
-                ..
             } => CRange::Cone {
                 first,
+                eps,
                 scale,
+                inv_scale,
                 residuals,
                 at: k as usize,
             },
@@ -3236,6 +4681,7 @@ impl<'a> CRange<'a> {
                     bits: read_u64_at(payload, WORDS_AT + w as usize * 8)
                         & !((1u64 << (v & 63)) - 1),
                     remaining: len - k,
+                    len,
                 }
             }
         }
@@ -3277,6 +4723,7 @@ impl Range for CRange<'_> {
                 scale,
                 residuals,
                 at,
+                ..
             } => cone_value(*first, *scale, residuals, *at),
             CRange::Array { values, at } => read_u16_at(values, *at * 2),
         }
@@ -3324,6 +4771,7 @@ impl Range for CRange<'_> {
                 next,
                 stride,
                 remaining,
+                ..
             } => {
                 *next += *stride;
                 *remaining -= 1;
@@ -3372,6 +4820,7 @@ impl Range for CRange<'_> {
                 word_count,
                 bits,
                 remaining,
+                len,
             } => {
                 // `bits` belongs to the absolute word `base_word + word - 1`.
                 let here = base_word.wrapping_add(*word).wrapping_sub(1);
@@ -3404,11 +4853,6 @@ impl Range for CRange<'_> {
                             return;
                         }
                     }
-                    // Leave the current word, then skip whole words. Each
-                    // skipped word costs one load and one popcount, so the
-                    // walk is bounded by the DISTANCE and not by the members.
-                    *remaining = remaining.saturating_sub(bits.count_ones());
-                    *bits = 0;
                     let Some(rel) = goal.checked_sub(*base_word) else {
                         return;
                     };
@@ -3416,15 +4860,35 @@ impl Range for CRange<'_> {
                         *remaining = 0;
                         return;
                     }
-                    while *word < rel {
-                        let skipped = read_u64_at(payload, WORDS_AT + *word as usize * 8);
-                        *remaining = remaining.saturating_sub(skipped.count_ones());
-                        *word += 1;
+                    if rel.saturating_sub(*word) > DIR_STRIDE as u32 {
+                        // Long in-chunk jump: compute exact remaining via the
+                        // rank directory in at most 1 dir load + (DIR_STRIDE - 1)
+                        // words rather than scanning every intermediate word.
+                        let group = rel as usize / DIR_STRIDE;
+                        let mut rank = u32::from(CView::dir_entry(payload, *word_count, group));
+                        for w in group * DIR_STRIDE..rel as usize {
+                            rank += read_u64_at(payload, WORDS_AT + w * 8).count_ones();
+                        }
+                        let landing = read_u64_at(payload, WORDS_AT + rel as usize * 8);
+                        rank += (landing & !mask).count_ones();
+                        *remaining = len.saturating_sub(rank);
+                        *bits = landing & mask;
+                        *word = rel + 1;
+                    } else {
+                        // Short jump (<= DIR_STRIDE words): walk words directly
+                        // without pulling the directory cache line.
+                        *remaining = remaining.saturating_sub(bits.count_ones());
+                        *bits = 0;
+                        while *word < rel {
+                            let skipped = read_u64_at(payload, WORDS_AT + *word as usize * 8);
+                            *remaining = remaining.saturating_sub(skipped.count_ones());
+                            *word += 1;
+                        }
+                        let landing = read_u64_at(payload, WORDS_AT + rel as usize * 8);
+                        *remaining = remaining.saturating_sub((landing & !mask).count_ones());
+                        *bits = landing & mask;
+                        *word = rel + 1;
                     }
-                    let landing = read_u64_at(payload, WORDS_AT + rel as usize * 8);
-                    *remaining = remaining.saturating_sub((landing & !mask).count_ones());
-                    *bits = landing & mask;
-                    *word = rel + 1;
                 }
                 // Same refill the step path runs, for the same reason: the
                 // head must be materialised before `front` is asked for it.
@@ -3441,9 +4905,10 @@ impl Range for CRange<'_> {
                 next,
                 stride,
                 remaining,
+                magic,
             } => {
-                // Closed form: no words, no members, no directory.
-                let steps = (u32::from(target) - *next).div_ceil(*stride);
+                // Closed form via Lemire reciprocal: zero hardware division.
+                let steps = stride_quotient_ceil(u32::from(target) - *next, *magic);
                 if steps >= *remaining {
                     *remaining = 0;
                     return;
@@ -3453,36 +4918,26 @@ impl Range for CRange<'_> {
             }
             CRange::Cone {
                 first,
+                eps,
                 scale,
+                inv_scale,
                 residuals,
                 at,
             } => {
-                // Ascending by construction, and `cone_value` is O(1) at any
-                // index, so the landing ordinal is a bisection of the tail.
-                let mut lo = *at;
-                let mut hi = residuals.len();
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    if cone_value(*first, *scale, residuals, mid) < target {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                *at = lo;
+                let (lo, hi) =
+                    cone_window(*first, *scale, *inv_scale, *eps, residuals.len(), target);
+                let lo = lo.max(*at);
+                *at = if lo >= hi {
+                    hi.max(*at)
+                } else {
+                    cone_window_rank(lo, hi, target, |i| cone_value(*first, *scale, residuals, i))
+                };
             }
             CRange::Array { values, at } => {
-                let mut lo = *at;
-                let mut hi = values.len() / 2;
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    if read_u16_at(values, mid * 2) < target {
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                *at = lo;
+                *at = gallop_u32_by(values.len() / 2, *at, u32::from(target), |i| {
+                    u32::from(read_u16_at(values, i * 2))
+                })
+                .unwrap_or_else(|idx| idx);
             }
         }
     }
@@ -3834,23 +5289,26 @@ impl<'a> Bitmosaic64ViewRange<'a> {
             self.open_next();
             return;
         }
-        let mut at = self.view.walk(high);
-        if at < n && self.view.high(at) == high {
-            if let Some(forest) = self.view.forest(at) {
-                let mut inner = forest.range();
-                inner.seek(value as u32);
-                if !Range::empty(&inner) {
-                    self.high = u64::from(high) << 32;
-                    self.remaining =
-                        self.view.len - self.view.before(at) - (forest.len() - inner.remaining());
-                    self.inner = inner;
-                    self.forest = at as u32 + 1;
-                    return;
+        let at = match gallop_u32_by(n, self.forest as usize, high, |i| self.view.high(i)) {
+            Ok(hit) => {
+                if let Some(forest) = self.view.forest(hit) {
+                    let mut inner = forest.range();
+                    inner.seek(value as u32);
+                    if !Range::empty(&inner) {
+                        self.high = u64::from(high) << 32;
+                        self.remaining = self.view.len
+                            - self.view.before(hit)
+                            - (forest.len() - inner.remaining());
+                        self.inner = inner;
+                        self.forest = hit as u32 + 1;
+                        return;
+                    }
                 }
+                // Every member of this forest is below `value`.
+                hit + 1
             }
-            // Every member of this forest is below `value`.
-            at += 1;
-        }
+            Err(next) => next,
+        };
         self.inner = BitmosaicViewRange::done();
         if at >= n {
             self.remaining = 0;
@@ -4318,6 +5776,413 @@ mod admission_tests {
         assert_eq!(
             (error.class, error.offset),
             (AdmissionClass::PlaneRange, eps_at)
+        );
+    }
+
+    #[test]
+    fn wire_cone_seek_never_rewinds_when_window_lies_below_cursor() {
+        let first = 100u16;
+        let eps = 0u8;
+        let scale = 1u64 << 32;
+        let inv_scale = crate::codec::cone_inv_scale(scale);
+        let residuals: [u8; 20] = [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            (-8i8) as u8,
+            (-6i8) as u8,
+            (-4i8) as u8,
+            (-2i8) as u8,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let mut cursor = super::CRange::Cone {
+            first,
+            eps,
+            scale,
+            inv_scale,
+            residuals: &residuals,
+            at: 10,
+        };
+        assert_eq!(super::Range::front(&cursor), 102);
+        let before = cursor.remaining();
+        super::Range::seek(&mut cursor, 103);
+        let super::CRange::Cone { at, .. } = cursor else {
+            unreachable!();
+        };
+        assert!(
+            at >= 10,
+            "CRange::Cone::seek rewound cursor from 10 to {at}"
+        );
+        assert!(cursor.remaining() <= before);
+    }
+
+    fn build_single_chunk_words_body(members: &[u16], base_word: u16, word_count: u16) -> Vec<u8> {
+        let wc = usize::from(word_count);
+        let payload_len = words_payload_len(wc);
+        let mut payload = vec![0u8; payload_len];
+        payload[16..18].copy_from_slice(&base_word.to_le_bytes());
+        payload[18..20].copy_from_slice(&word_count.to_le_bytes());
+        let lo = *members.first().expect("nonempty members");
+        let hi = *members.last().expect("nonempty members");
+        payload[BOUNDS_AT..BOUNDS_AT + 2].copy_from_slice(&lo.to_le_bytes());
+        payload[BOUNDS_AT + 2..BOUNDS_AT + 4].copy_from_slice(&hi.to_le_bytes());
+
+        let base = usize::from(base_word);
+        for &m in members {
+            let block = usize::from(m) >> 9;
+            payload[block >> 3] |= 1u8 << (block & 7);
+            let rel_word = (usize::from(m) >> 6) - base;
+            let byte_at = WORDS_AT + rel_word * 8 + ((usize::from(m) & 63) >> 3);
+            payload[byte_at] |= 1u8 << (m & 7);
+        }
+        let mut running = 0u32;
+        for w in 0..wc {
+            if w > 0 && w.is_multiple_of(DIR_STRIDE) {
+                let g = w / DIR_STRIDE;
+                let dir_at = WORDS_AT + wc * 8 + (g - 1) * 2;
+                payload[dir_at..dir_at + 2].copy_from_slice(&(running as u16).to_le_bytes());
+            }
+            running += read_u64_at(&payload, WORDS_AT + w * 8).count_ones();
+        }
+
+        let count_minus_1 = (members.len() - 1) as u32;
+        let count_len = uleb_len(count_minus_1);
+        let mut body = vec![0u8; count_len + 1 + 2 + 1 + payload_len];
+        let mut at = 0;
+        write_uleb(&mut body, &mut at, count_minus_1);
+        body[at] = 0; // chunks - 1 = 0
+        at += 1;
+        body[at..at + 2].copy_from_slice(&0u16.to_le_bytes()); // chunk key 0
+        at += 2;
+        body[at] = K_WORDS as u8;
+        at += 1;
+        body[at..].copy_from_slice(&payload);
+        body
+    }
+
+    fn wrap_v2_dir(body: &[u8]) -> (Vec<u8>, usize) {
+        let len_u32 = u32::try_from(body.len()).expect("body fits u32");
+        let hdr_len = 1 + uleb_len(len_u32);
+        let mut out = vec![0u8; hdr_len + body.len()];
+        out[0] = 0x01;
+        let mut at = 1;
+        write_uleb(&mut out, &mut at, len_u32);
+        out[at..].copy_from_slice(body);
+        (out, at)
+    }
+
+    fn wrap_f1_forest(body: &[u8]) -> (Vec<u8>, usize) {
+        let mut out = vec![0u8; frame_len(body.len())];
+        let at = write_frame(&mut out, KeyWidth::U32, ROOT_FOREST, body.len());
+        out[at..].copy_from_slice(body);
+        (out, at)
+    }
+
+    fn colliding_65_chunk_members() -> (Vec<u32>, u16, u16, usize, usize) {
+        let slot_bits = 7u8;
+        let mut by_home: [Option<u16>; 128] = [None; 128];
+        let (mut k1, mut k2) = (None, None);
+        for k in 0..2000u16 {
+            let h = slot_of(k, slot_bits);
+            if let Some(first) = by_home[h] {
+                k1 = Some(first);
+                k2 = Some(k);
+                break;
+            }
+            by_home[h] = Some(k);
+        }
+        let (k1, k2) = (k1.expect("collision"), k2.expect("collision"));
+        let mut keys = vec![k1, k2];
+        let mut cand = 0u16;
+        while keys.len() < 65 {
+            if cand != k1 && cand != k2 {
+                keys.push(cand);
+            }
+            cand += 1;
+        }
+        keys.sort_unstable();
+        let i1 = keys.iter().position(|&k| k == k1).expect("k1 index");
+        let i2 = keys.iter().position(|&k| k == k2).expect("k2 index");
+        let members = keys
+            .into_iter()
+            .flat_map(|k| (0..100u32).map(move |j| (u32::from(k) << 16) | j))
+            .collect();
+        (members, k1, k2, i1, i2)
+    }
+
+    #[test]
+    fn loose_words_window_is_refused_under_verified_and_canonical() {
+        let members: Vec<u16> = (512..10_000u16).filter(|v| v % 3 != 0).collect();
+        // Tight window for 512..10_000: base_word = 8, word_count = 152 (end_word = 160).
+        let tight_body = build_single_chunk_words_body(&members, 8, 152);
+        let (tight_v2, _) = wrap_v2_dir(&tight_body);
+        assert!(crate::V2View::open_verified(&tight_v2).is_ok());
+        assert!(crate::V2View::open_canonical(&tight_v2).is_ok());
+
+        for (label, base_word, wc) in [
+            ("empty leading block", 0u16, 160u16),
+            ("empty trailing block", 8u16, 160u16),
+        ] {
+            let loose_body = build_single_chunk_words_body(&members, base_word, wc);
+            let (loose_v2, _) = wrap_v2_dir(&loose_body);
+            let payload_at = {
+                let crate::V2View::Directory(dir) =
+                    crate::V2View::open(&loose_v2).expect("structural open accepts loose Words")
+                else {
+                    panic!("expected directory");
+                };
+                let Root::Forest(f) = dir.root else {
+                    panic!("expected forest");
+                };
+                f.payload_at(0)
+            };
+            let v_err = crate::V2View::open_verified(&loose_v2)
+                .expect_err("open_verified must refuse loose Words window");
+            assert_eq!(
+                (v_err.class, v_err.offset),
+                (AdmissionClass::PlaneRange, payload_at + 16),
+                "{label}: open_verified refusal"
+            );
+            let c_err = crate::V2View::open_canonical(&loose_v2)
+                .expect_err("open_canonical must refuse loose Words window");
+            assert_eq!(
+                (c_err.class, c_err.offset),
+                (AdmissionClass::PlaneRange, payload_at + 16),
+                "{label}: open_canonical refusal"
+            );
+
+            let (loose_f1, _) = wrap_f1_forest(&loose_body);
+            let f1_payload_at = {
+                let Root::Forest(f) = BitmosaicView::open(&loose_f1).expect("f1 open").root else {
+                    panic!("expected forest");
+                };
+                f.payload_at(0)
+            };
+            let f1_err = BitmosaicView::open_verified(&loose_f1)
+                .expect_err("Format 1 open_verified must refuse loose Words window");
+            assert_eq!(
+                (f1_err.class, f1_err.offset),
+                (AdmissionClass::PlaneRange, f1_payload_at + 16),
+                "{label}: f1 open_verified refusal"
+            );
+        }
+    }
+
+    #[test]
+    fn arithmetic_progression_words_chunk_is_refused_as_canonical() {
+        // Case 1: step = 2, card = 32768 ({0, 2, ..., 65534}).
+        let evens: Vec<u16> = (0..32_768u16).map(|i| i * 2).collect();
+        let (evens_v2, _) = wrap_v2_dir(&build_single_chunk_words_body(&evens, 0, 1024));
+        assert!(crate::V2View::open(&evens_v2).is_ok());
+        let err = crate::V2View::open_verified(&evens_v2)
+            .expect_err("AP step=2 as K_WORDS must fail open_verified");
+        assert_eq!(err.class, AdmissionClass::Canonical);
+        let err = crate::V2View::open_canonical(&evens_v2)
+            .expect_err("AP step=2 as K_WORDS must fail open_canonical");
+        assert_eq!(err.class, AdmissionClass::Canonical);
+
+        // Case 2: step = 15 (max step for card > ARRAY_MAX), card = 4097 ({0, 15, ..., 61440}).
+        let step15: Vec<u16> = (0..4097u16).map(|i| i * 15).collect();
+        let (step15_v2, _) = wrap_v2_dir(&build_single_chunk_words_body(&step15, 0, 968));
+        assert!(crate::V2View::open(&step15_v2).is_ok());
+        let err = crate::V2View::open_canonical(&step15_v2)
+            .expect_err("AP step=15 as K_WORDS must fail open_canonical");
+        assert_eq!(err.class, AdmissionClass::Canonical);
+
+        // Control: same lo, hi, card (so (hi - lo) % (card - 1) == 0), but NOT an AP (2 -> 1).
+        let mut non_ap = evens;
+        non_ap[1] = 1;
+        let (non_ap_v2, _) = wrap_v2_dir(&build_single_chunk_words_body(&non_ap, 0, 1024));
+        assert!(crate::V2View::open_verified(&non_ap_v2).is_ok());
+        assert!(crate::V2View::open_canonical(&non_ap_v2).is_ok());
+    }
+
+    #[test]
+    fn permuted_and_duplicate_colliding_slot_planes_are_refused() {
+        let (members, k1, _k2, i1, i2) = colliding_65_chunk_members();
+        let mut v2_img = vec![0u8; crate::forest_len_v2(&members)];
+        crate::write_forest_into_v2(&members, &mut v2_img).expect("write forest");
+        let (slot_at, slot_bits) = {
+            let crate::V2View::Directory(dir) =
+                crate::V2View::open_canonical(&v2_img).expect("valid colliding v2 table")
+            else {
+                panic!("expected directory");
+            };
+            let Root::Forest(f) = dir.root else {
+                panic!("expected forest");
+            };
+            (f.geometry.slot_at, f.geometry.slot_bits)
+        };
+        assert_eq!(slot_bits, 7);
+
+        let slots = 1usize << slot_bits;
+        let mask = slots - 1;
+        let home = slot_of(k1, slot_bits);
+        let (mut s1, mut s2) = (None, None);
+        for step in 0..slots {
+            let s = (home + step) & mask;
+            let slot = read_u64_at(&v2_img, slot_at + s * 8);
+            if slot == 0 {
+                break;
+            }
+            let idx = slot as u32 as usize;
+            if idx == i1 + 1 {
+                s1 = Some(s);
+            } else if idx == i2 + 1 {
+                s2 = Some(s);
+            }
+        }
+        let (s1, s2) = (s1.expect("s1"), s2.expect("s2"));
+
+        // Permute s1 and s2: both remain reachable with no hole, yet k2 precedes k1.
+        let mut swapped = v2_img.clone();
+        let e1 = read_u64_at(&swapped, slot_at + s1 * 8);
+        let e2 = read_u64_at(&swapped, slot_at + s2 * 8);
+        swapped[slot_at + s1 * 8..slot_at + s1 * 8 + 8].copy_from_slice(&e2.to_le_bytes());
+        swapped[slot_at + s2 * 8..slot_at + s2 * 8 + 8].copy_from_slice(&e1.to_le_bytes());
+        assert_eq!(
+            crate::V2View::open(&swapped)
+                .expect_err("open refuses permuted slot plane")
+                .class,
+            AdmissionClass::Placement
+        );
+        assert_eq!(
+            crate::V2View::open_verified(&swapped)
+                .expect_err("open_verified refuses permuted slot plane")
+                .class,
+            AdmissionClass::Placement
+        );
+        assert_eq!(
+            crate::V2View::open_canonical(&swapped)
+                .expect_err("open_canonical refuses permuted slot plane")
+                .class,
+            AdmissionClass::Placement
+        );
+
+        // Duplicate s1 into s2: occupancy stays 65 and tags match key(idx-1), yet i2 is missing.
+        let mut dup = v2_img;
+        dup[slot_at + s2 * 8..slot_at + s2 * 8 + 8].copy_from_slice(&e1.to_le_bytes());
+        assert_eq!(
+            crate::V2View::open(&dup)
+                .expect_err("open refuses duplicate slot entry")
+                .class,
+            AdmissionClass::Placement
+        );
+        assert_eq!(
+            crate::V2View::open_canonical(&dup)
+                .expect_err("open_canonical refuses duplicate slot entry")
+                .class,
+            AdmissionClass::Placement
+        );
+
+        // Also check Format 1 forest admission refuses the same permuted slot plane.
+        let f1_img = Bitmosaic::from_sorted(members.iter().copied()).to_forest_bytes();
+        let f1_slot_at = {
+            let Root::Forest(f) = BitmosaicView::open_verified(&f1_img)
+                .expect("valid colliding f1 forest")
+                .root
+            else {
+                panic!("expected forest");
+            };
+            f.geometry.slot_at
+        };
+        let mut f1_swapped = f1_img;
+        let fe1 = read_u64_at(&f1_swapped, f1_slot_at + s1 * 8);
+        let fe2 = read_u64_at(&f1_swapped, f1_slot_at + s2 * 8);
+        f1_swapped[f1_slot_at + s1 * 8..f1_slot_at + s1 * 8 + 8]
+            .copy_from_slice(&fe2.to_le_bytes());
+        f1_swapped[f1_slot_at + s2 * 8..f1_slot_at + s2 * 8 + 8]
+            .copy_from_slice(&fe1.to_le_bytes());
+        assert_eq!(
+            BitmosaicView::open_verified(&f1_swapped)
+                .expect_err("f1 open_verified refuses permuted slot plane")
+                .class,
+            AdmissionClass::Placement
+        );
+    }
+
+    #[test]
+    fn corrupted_full_slot_plane_probe_terminates() {
+        let (members, _, _, _, _) = colliding_65_chunk_members();
+        let mut v2_img = vec![0u8; crate::forest_len_v2(&members)];
+        crate::write_forest_into_v2(&members, &mut v2_img).expect("write forest");
+        let (slot_at, slot_bits, missing_key) = {
+            let crate::V2View::Directory(dir) =
+                crate::V2View::open_canonical(&v2_img).expect("valid v2 dir")
+            else {
+                panic!("expected directory");
+            };
+            let Root::Forest(f) = dir.root else {
+                panic!("expected forest");
+            };
+            let last_key = f.key(f.chunks as usize - 1);
+            (f.geometry.slot_at, f.geometry.slot_bits, last_key + 1)
+        };
+        let slots = 1usize << slot_bits;
+        let filler = read_u64_at(&v2_img, slot_at + slot_of(0, slot_bits) * 8).max(1);
+        for s in 0..slots {
+            let off = slot_at + s * 8;
+            if read_u64_at(&v2_img, off) == 0 {
+                v2_img[off..off + 8].copy_from_slice(&filler.to_le_bytes());
+            }
+        }
+        let v2 = crate::V2View::open_admitted(&v2_img).expect("open_admitted attaches");
+        let missing_val = (u32::from(missing_key) << 16) | 1;
+        assert!(!v2.contains(missing_val));
+        let crate::V2View::Directory(dir) = v2 else {
+            panic!("expected directory");
+        };
+        assert_eq!(dir.rank_if_present(missing_val), None);
+        let Root::Forest(f) = dir.root else {
+            panic!("expected forest");
+        };
+        assert_eq!(f.locate_slot(missing_key), SlotProbe::Exhausted);
+        assert_eq!(f.locate(missing_key), None);
+
+        // Verify uncorrupted table reports Absent for missing_key and Found for an existing key,
+        // while corrupted Format 1 open_admitted also terminates with Exhausted / false.
+        let f1_valid = Bitmosaic::from_sorted(members.iter().copied()).to_forest_bytes();
+        let (f1_slot_at, existing_key, existing_idx) = {
+            let Root::Forest(f) = BitmosaicView::open_verified(&f1_valid)
+                .expect("valid f1 forest")
+                .root
+            else {
+                panic!("expected forest");
+            };
+            assert_eq!(f.locate_slot(missing_key), SlotProbe::Absent);
+            let k = f.key(10);
+            assert_eq!(f.locate_slot(k), SlotProbe::Found(10));
+            (f.geometry.slot_at, k, 10usize)
+        };
+        let mut f1_full = f1_valid;
+        for s in 0..slots {
+            let off = f1_slot_at + s * 8;
+            if read_u64_at(&f1_full, off) == 0 {
+                f1_full[off..off + 8].copy_from_slice(&filler.to_le_bytes());
+            }
+        }
+        let f1 = BitmosaicView::open_admitted(&f1_full).expect("f1 open_admitted attaches");
+        assert!(!f1.contains(missing_val));
+        assert_eq!(f1.rank_if_present(missing_val), None);
+        let Root::Forest(f1_forest) = f1.root else {
+            panic!("expected forest");
+        };
+        assert_eq!(f1_forest.locate_slot(missing_key), SlotProbe::Exhausted);
+        assert_eq!(
+            f1_forest.locate_slot(existing_key),
+            SlotProbe::Found(existing_idx)
         );
     }
 }

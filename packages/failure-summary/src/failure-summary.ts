@@ -85,18 +85,18 @@ export function summarizeFailures(output: string): string {
   for (const task of failed) {
     const messages = diagnostics(bodies.get(task) ?? []);
     sections.push(
-      'failed ' +
-        task +
-        '\n' +
-        (messages.length > 0 ? messages.join('\n\n') : 'diagnostic unavailable: this run printed no task output'),
+      `failed ${task}\n${
+        messages.length > 0 ? messages.join('\n\n') : 'diagnostic unavailable: this run printed no task output'
+      }`,
     );
   }
   for (const task of stopped) sections.push(`stopped ${task}: Nx stopped it before it finished`);
   for (const task of unfinished) sections.push(`unfinished ${task}: the run ended without finishing it`);
   if (sections.length === 0) {
     sections.push(
-      'Gate failed without a task-level failure summary:\n' +
-        (diagnostics(lines).join('\n\n') || 'diagnostic unavailable: this run printed no output'),
+      `Gate failed without a task-level failure summary:\n${
+        diagnostics(lines).join('\n\n') || 'diagnostic unavailable: this run printed no output'
+      }`,
     );
   }
   return `${sections.join('\n\n')}\n`;

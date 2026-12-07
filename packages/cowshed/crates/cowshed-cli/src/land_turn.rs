@@ -84,6 +84,8 @@ where
             repo: args.repo.clone(),
             workspace: args.workspace.clone(),
             command: description,
+            class: None,
+            resumable: true,
         },
         args.outside_lock.clone(),
         output,
@@ -93,19 +95,40 @@ where
     // on reaches the child, and the turn is held until the child ends.
     let mut interrupts = policy.arm_forwarding();
 
+    // Ensure the turn is active (not mid-fence/restart) and defer any fence ack until bound.
+    let _bind_guard = match turn.prepare_bind().await {
+        Ok(guard) => guard,
+        Err(loss) => {
+            let _ = turn.end(format!("did not start: {loss}"));
+            return Err(CowshedError::environment_missing(
+                format!("land turn {} was lost: {loss}", args.repo),
+                "check the host gateway (`cowshed gateway status`), then land again",
+            ));
+        }
+    };
+
     // The child inherits the outside lock's descriptor and binds itself to the turn as it starts.
     let held = match command.spawn(turn.outside_descriptor().into_iter().collect(), Some(&turn)) {
         Ok(held) => held,
         Err(error) => {
-            turn.end(format!("did not start: {}", error.message));
+            drop(_bind_guard);
+            if let Some(loss) = turn.loss() {
+                let _ = turn.end(format!("did not start: {loss}"));
+                return Err(CowshedError::environment_missing(
+                    format!("land turn {} was lost: {loss}", args.repo),
+                    "check the host gateway (`cowshed gateway status`), then land again",
+                ));
+            }
+            let _ = turn.end(format!("did not start: {}", error.message));
             return Err(error);
         }
     };
     let program_name = held.name.clone();
     if let Err(error) = turn.bound(held.pid.unsigned_abs()).await {
+        drop(_bind_guard);
         // A command the turn does not hold must not run beside the next land: it is stopped.
         let (stopped, ended) = held.stop().await;
-        turn.end(format!("stopped: the gateway did not bind it: {error}"));
+        let _ = turn.end(format!("stopped: the gateway did not bind it: {error}"));
         return Err(CowshedError::environment_missing(
             format!(
                 "the gateway did not bind {program_name} to land turn {}: {error}; {}; it {ended}",
@@ -115,6 +138,7 @@ where
             "start the host gateway (`cowshed gateway start`), then run it again",
         ));
     }
+    drop(_bind_guard);
     let (ended, relay) = held.wait_holding(&mut interrupts, &mut turn).await;
     // The turn ends with the child, never before it, recording how the child ended.
     let status = match ended {
@@ -151,7 +175,7 @@ where
         (None, Some(signal)) => format!("killed by signal {signal}"),
         (None, None) => "ended with neither an exit code nor a signal".to_owned(),
     };
-    turn.end(outcome);
+    let _ = turn.end(outcome);
     relay?;
     exit_code(status)
 }
@@ -220,7 +244,7 @@ where
         Ok(())
     });
     if let Err(error) = reported {
-        turn.end(format!("did not start: {}", error.message));
+        let _ = turn.end(format!("did not start: {}", error.message));
         return Err(error);
     }
     Ok(turn)

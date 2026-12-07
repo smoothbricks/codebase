@@ -1,14 +1,12 @@
 import { beforeEach, describe, expect, it } from 'bun:test';
 import { addProjectConfiguration, readJson, type Tree } from 'nx/src/devkit-exports.js';
 import { createTreeWithEmptyWorkspace } from 'nx/src/devkit-testing-exports.js';
-
 import {
   BOUNDED_TEST_EXECUTOR,
   BOUNDED_TEST_IDLE_TIMEOUT_MS,
   BOUNDED_TEST_KILL_AFTER_MS,
   BUN_TEST_TIMEOUT_FLAG as TIMEOUT_FLAG,
 } from '../../bounded-test-policy.js';
-
 import generator from './generator.js';
 
 describe('bounded-test-targets generator', () => {

@@ -7,7 +7,6 @@ import { S } from '../schema/builder.js';
 import { LogSchema } from '../schema/LogSchema.js';
 import { mergeWithSystemSchema } from '../schema/systemSchema.js';
 import { createSpanBuffer, getSpanBufferClass, type SpanBufferConstructor } from '../spanBuffer.js';
-
 import type { AnySpanBuffer, SpanBuffer } from '../types.js';
 import { createBuffer, createTestSpanContext, createTestTraceRoot } from './test-helpers.js';
 

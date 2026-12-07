@@ -2,9 +2,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PluginConfiguration } from 'nx/src/config/nx-json.js';
 import type { Tree } from 'nx/src/devkit-exports.js';
-import { readJson, writeJson } from 'nx/src/devkit-exports.js';
+import { readJson, writeJson } from 'nx/src/generators/utils/json.js';
 import typia from 'typia';
-
 import { CARGO_TEST_TARGET } from './cargo-workspace.js';
 import { cargoCrossTestTargetName } from './cross-check-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
@@ -109,7 +108,7 @@ const impreciseProductionInputs = new Set(['default', '{projectRoot}/**/*', '{pr
 
 /**
  * Every checkout keeps its Nx state in its own `.nx` (specs/cowshed/16_build_volumes.md, "Every checkout has exactly
- * one Nx state"). With no `NX_*_DIRECTORY` set, as in a host shell, the pinned Nx 24.0.3 otherwise moves the task cache
+ * one Nx state"). With no `NX_*_DIRECTORY` set, as in a host shell, the pinned Nx 24.0.6 otherwise moves the task cache
  * and its database to a per-user `~/.nx/<id>` keyed by the repository's remote (`utils/cache-directory.js`,
  * `computeSharedDataLocation`), shared by every checkout of the repository. A configured `cacheDirectory` keeps both
  * local: the cache here, the task database in Nx's default `.nx/workspace-data`. nx.json has no key for the latter.
@@ -294,6 +293,56 @@ export function applyWorkspaceConfigPolicy(root: string): boolean {
   return changed;
 }
 
+/**
+ * The exact inputs an `nx:noop` aggregate takes: none of its project's files and no external dependencies.
+ * Spreading `"..."` on an `nx:noop` entry leaks `default` / `^production` / all external dependencies onto an
+ * aggregate that runs nothing.
+ */
+export const NOOP_TARGET_INPUTS = [{ externalDependencies: [] }] as const;
+
+function isNoopFilterEntry(entry: Record<string, unknown>): boolean {
+  const filter = recordProperty(entry, 'filter');
+  return filter !== null && filter.executor === 'nx:noop';
+}
+
+function isExactNoopTargetInputs(inputs: unknown): boolean {
+  if (!Array.isArray(inputs) || inputs.length !== 1) return false;
+  const only: unknown = inputs[0];
+  return (
+    isRecord(only) &&
+    Object.keys(only).length === 1 &&
+    Array.isArray(only.externalDependencies) &&
+    only.externalDependencies.length === 0
+  );
+}
+
+function validateNoopTargetDefaultInputs(
+  entries: readonly Record<string, unknown>[],
+  targetName: string,
+  nxJsonPath: string,
+  issues: NxPolicyIssue[],
+): void {
+  if (
+    entries.some((entry) => isNoopFilterEntry(entry) && 'inputs' in entry && !isExactNoopTargetInputs(entry.inputs))
+  ) {
+    issues.push({
+      path: nxJsonPath,
+      message: `targetDefaults.${targetName} nx:noop entry inputs must be [{ "externalDependencies": [] }] without "..." or other inputs`,
+    });
+  }
+}
+
+function applyNoopTargetDefaultInputs(entries: readonly Record<string, unknown>[]): boolean {
+  let changed = false;
+  for (const entry of entries) {
+    if (isNoopFilterEntry(entry) && 'inputs' in entry && !isExactNoopTargetInputs(entry.inputs)) {
+      entry.inputs = [{ externalDependencies: [] }];
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 function validateBuildTargetDefault(
   nxJson: Record<string, unknown>,
   nxJsonPath: string,
@@ -344,6 +393,7 @@ function validateBuildTargetDefault(
       });
     }
   }
+  validateNoopTargetDefaultInputs(entries, 'build', nxJsonPath, issues);
 }
 
 function validateNamedInputDefaults(
@@ -442,6 +492,7 @@ function applyBuildTargetDefault(nxJson: Record<string, unknown>): boolean {
       changed = true;
     }
   }
+  changed = applyNoopTargetDefaultInputs(build.entries) || changed;
   return deleteMembers(build.entries, ['dependsOn', 'outputs']) || changed;
 }
 
@@ -449,25 +500,31 @@ function validateTestTargetDefault(nxJson: Record<string, unknown>, nxJsonPath: 
   // Same clobber as targetDefaults.build.dependsOn: Nx replaces an inferred
   // list rather than merging, so a workspace-wide [^build, build] unwires
   // cargo-test from every Rust test aggregate. Cache stays allowed.
-  if (targetDefaultEntries(nxJson, 'test').some((entry) => 'dependsOn' in entry)) {
+  const entries = targetDefaultEntries(nxJson, 'test');
+  if (entries.some((entry) => 'dependsOn' in entry)) {
     issues.push({
       path: nxJsonPath,
       message: 'targetDefaults.test.dependsOn must not be set; @smoothbricks/nx-plugin infers the test aggregate',
     });
   }
+  validateNoopTargetDefaultInputs(entries, 'test', nxJsonPath, issues);
 }
 
 function applyTestTargetDefault(nxJson: Record<string, unknown>): boolean {
-  return deleteMembers(targetDefaultEntries(nxJson, 'test'), ['dependsOn']);
+  const entries = targetDefaultEntries(nxJson, 'test');
+  const fixedNoop = applyNoopTargetDefaultInputs(entries);
+  return deleteMembers(entries, ['dependsOn']) || fixedNoop;
 }
 
 const inferredLintProperties = ['executor', 'options', 'dependsOn', 'outputs', 'inputs'] as const;
 
 /**
- * Whether an entry's inputs keep what lint infers. Every entry spreads what came before it (`...`); an entry for every
- * lint target also keeps the dependency declarations (`^production`), which a filtered entry inherits by spreading it.
+ * Whether an entry's inputs keep what lint infers. Every non-noop entry spreads what came before it (`...`); an entry
+ * for every lint target also keeps the dependency declarations (`^production`), which a filtered entry inherits by
+ * spreading it. An `nx:noop` entry runs nothing and is validated separately to keep `[{ externalDependencies: [] }]`.
  */
 function preservesInferredLintInputs(entry: Record<string, unknown>): boolean {
+  if (isNoopFilterEntry(entry)) return true;
   const inputs = entry.inputs;
   return Array.isArray(inputs) && inputs.includes('...') && ('filter' in entry || inputs.includes('^production'));
 }
@@ -479,7 +536,8 @@ function offendingLintProperties(entry: Record<string, unknown>): string[] {
 }
 
 function validateLintTargetDefault(nxJson: Record<string, unknown>, nxJsonPath: string, issues: NxPolicyIssue[]): void {
-  const offending = new Set(targetDefaultEntries(nxJson, 'lint').flatMap(offendingLintProperties));
+  const entries = targetDefaultEntries(nxJson, 'lint');
+  const offending = new Set(entries.flatMap(offendingLintProperties));
   for (const property of inferredLintProperties) {
     if (offending.has(property)) {
       issues.push({
@@ -488,14 +546,16 @@ function validateLintTargetDefault(nxJson: Record<string, unknown>, nxJsonPath: 
       });
     }
   }
+  validateNoopTargetDefaultInputs(entries, 'lint', nxJsonPath, issues);
 }
 
 function applyLintTargetDefault(nxJson: Record<string, unknown>): boolean {
   let changed = false;
-  for (const entry of targetDefaultEntries(nxJson, 'lint')) {
+  const entries = targetDefaultEntries(nxJson, 'lint');
+  for (const entry of entries) {
     changed = deleteMembers([entry], offendingLintProperties(entry)) || changed;
   }
-  return changed;
+  return applyNoopTargetDefaultInputs(entries) || changed;
 }
 
 function applyNamedInputDefaults(nxJson: Record<string, unknown>): boolean {
@@ -569,6 +629,16 @@ function retiredCleanEntries(targetDefaults: Record<string, unknown>, targetName
 function isPreciseProductionNamedInput(production: unknown[]): boolean {
   let hasPositiveProjectInput = false;
   for (const input of production) {
+    if (
+      isRecord(input) &&
+      input.json === '{projectRoot}/package.json' &&
+      Array.isArray(input.excludeFields) &&
+      input.excludeFields.every((field) => typeof field === 'string' && field.length > 0) &&
+      Object.keys(input).every((key) => key === 'json' || key === 'excludeFields')
+    ) {
+      hasPositiveProjectInput = true;
+      continue;
+    }
     if (typeof input !== 'string') {
       return false;
     }

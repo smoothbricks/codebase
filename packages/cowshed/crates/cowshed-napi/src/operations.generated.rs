@@ -385,6 +385,16 @@ impl Coordinator {
         )
     }
 
+    /// Replaces a workspace's build volume with a clone of its target's seed.
+    #[napi(js_name = "reseed")]
+    pub fn reseed(&self, env: Env, arguments: String) -> napi::Result<JsObject> {
+        super::json_call::<operations::CoordinatorReseed, _>(
+            env,
+            Arc::clone(&self.inner),
+            arguments,
+        )
+    }
+
     /// Detaches a workspace.
     #[napi(js_name = "detach")]
     pub fn detach(&self, env: Env, arguments: String) -> napi::Result<JsObject> {
@@ -709,7 +719,7 @@ impl JobHandle {
         let inner = Arc::clone(&self.inner);
         super::spawn_promise(env, async move {
             let result = inner
-                .attach(super::optional_argument::<
+                .attach_stdin(super::optional_argument::<
                     cowshed_core::api::JobJournalCursor,
                 >("JobHandle.attach", cursor.as_deref())?)
                 .await?;

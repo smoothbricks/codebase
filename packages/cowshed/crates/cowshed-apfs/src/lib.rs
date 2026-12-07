@@ -4,6 +4,7 @@
 //! as an executable plus an argument vector; this crate never invokes a shell.
 
 pub mod attach_budget;
+pub(crate) mod detach_policy;
 pub mod device;
 pub mod disk_image_helpers;
 pub mod disk_lease;
@@ -20,10 +21,10 @@ use crate::image::{IMAGE_EXTENSION, ImageCapacity, is_image_path};
 use crate::mounts::{NativeUnmountError, PostUnmountFd, UnmountEffect, UnmountMode};
 use cowshed_os::deadline::{Bound, LatencyClass};
 use cowshed_os::fork_lock::{Fenced, Spawn as _};
-use cowshed_os::host_load::HostLoad;
 use cowshed_os::namespace::HostNamespace;
 pub use cowshed_os::process::{CommandOutput, ProcessStatus};
 use cowshed_os::process::{fmt_command, fmt_command_failure, fmt_command_spawn};
+use procinfo::HostLoad;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt;
@@ -1190,8 +1191,8 @@ fn warn_overdue(request: &CommandRequest, deadline: Duration, pid: u32, elapsed:
 fn warn_waited(request: &CommandRequest, pid: u32, elapsed: Duration) {
     use std::io::Write;
     let state = libc::pid_t::try_from(pid).map_or_else(
-        |error| cowshed_os::process::RunState::Unread(error.to_string()),
-        cowshed_os::process::run_state,
+        |error| procinfo::RunState::Unread(error.to_string()),
+        procinfo::run_state,
     );
     let mount = MountArgs::of(request).map(|args| {
         let image = image_of_device(args.device);
@@ -1211,7 +1212,7 @@ fn warn_waited(request: &CommandRequest, pid: u32, elapsed: Duration) {
 fn waited_line(
     request: &CommandRequest,
     pid: u32,
-    state: &cowshed_os::process::RunState,
+    state: &procinfo::RunState,
     mount: Option<(MountArgs<'_>, io::Result<Option<DiskImageSource>>)>,
     elapsed: Duration,
 ) -> String {
@@ -1935,7 +1936,7 @@ impl DetachGrace {
     /// Command and lease waits spend the real grace too. Requested polls also advance the
     /// injected sleeper's logical clock, without counting a real sleep twice.
     fn expired(self, polled: Duration, elapsed: Duration) -> bool {
-        polled.max(elapsed) >= self.total
+        detach_policy::grace_expired(polled, elapsed, self.total)
     }
 }
 
@@ -2597,7 +2598,6 @@ pub enum ApfsError {
     /// refused unmount or detach itself.
     CaptureSourceBusy {
         image: PathBuf,
-        mount_point: PathBuf,
         held: CaptureHold,
         refusal: Box<ApfsError>,
     },
@@ -2609,7 +2609,10 @@ pub enum CaptureHold {
     /// The unmount was refused: each process of this user that had the volume open when it was
     /// refused (empty when none of them is visible: the kernel or another user's process holds
     /// it).
-    Volume(Vec<cowshed_os::process::Holder>),
+    Volume {
+        mount_point: PathBuf,
+        holders: Vec<cowshed_os::process::Holder>,
+    },
     /// The unmount was accepted, so no file on the volume was open, but the image's device
     /// still refused its unforced detach when the detach grace ended.
     Device,
@@ -2797,8 +2800,11 @@ impl fmt::Display for ApfsError {
             }
             Self::CaptureSourceBusy {
                 image,
-                mount_point,
-                held: CaptureHold::Volume(holders),
+                held:
+                    CaptureHold::Volume {
+                        mount_point,
+                        holders,
+                    },
                 refusal,
             } => {
                 write!(
@@ -2823,14 +2829,12 @@ impl fmt::Display for ApfsError {
             }
             Self::CaptureSourceBusy {
                 image,
-                mount_point,
                 held: CaptureHold::Device,
                 refusal,
             } => write!(
                 f,
-                "{} must be detached to be cloned; its volume at {} unmounted with no file open, but the image's device still refused the unforced detach when the detach grace ended, held by something this user cannot see; nothing was forced: run the command again (detach refused: {refusal})",
-                image.display(),
-                mount_point.display()
+                "{}: its volume is unmounted with no file open, but the image's device still refused the unforced detach when the detach grace ended, held by something this user cannot see; nothing was forced: run the command again (detach refused: {refusal})",
+                image.display()
             ),
         }
     }
@@ -3385,21 +3389,25 @@ impl<R: CommandRunner, S: Sleeper> MacOsApfsBackend<R, S> {
                         UnmountMode::ForceAfterGrace => Unmounted::Forced,
                     });
                 }
-                Err(error) if mode == UnmountMode::Normal && detach_was_dissented(&error) => {
-                    let started = started.get_or_insert_with(std::time::Instant::now);
-                    let expired = self.grace.expired(waited, self.sleeper.elapsed(*started));
-                    match (intent, expired) {
-                        (DetachIntent::WhenIdle, _) | (DetachIntent::WithinGrace, true) => {
-                            return Err(error);
+                Err(error) => {
+                    let dissented = detach_was_dissented(&error);
+                    let expired = if dissented && mode == UnmountMode::Normal {
+                        let started = started.get_or_insert_with(std::time::Instant::now);
+                        self.grace.expired(waited, self.sleeper.elapsed(*started))
+                    } else {
+                        false
+                    };
+                    match detach_policy::decide_dissent(intent, mode, dissented, expired) {
+                        detach_policy::DissentAction::ReturnError => return Err(error),
+                        detach_policy::DissentAction::ForceOnce => {
+                            mode = UnmountMode::ForceAfterGrace;
                         }
-                        (DetachIntent::Release, true) => mode = UnmountMode::ForceAfterGrace,
-                        (DetachIntent::Release | DetachIntent::WithinGrace, false) => {
+                        detach_policy::DissentAction::SleepAndRetry => {
                             self.sleeper.sleep(self.grace.poll);
                             waited = waited.saturating_add(self.grace.poll);
                         }
                     }
                 }
-                Err(error) => return Err(error),
             }
         }
     }
@@ -4109,7 +4117,7 @@ impl<R: CommandRunner, S: Sleeper> MacOsApfsBackend<R, S> {
         self.mount(&attachment.0, mount, MountAccess::ReadOnly, false)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     pub fn unmount_retained_when_idle(
         &self,
         attachment: &RetainedAttachment,
@@ -4123,6 +4131,32 @@ impl<R: CommandRunner, S: Sleeper> MacOsApfsBackend<R, S> {
         attachment: &RetainedAttachment,
     ) -> Result<(), ApfsError> {
         self.detach(&attachment.0, DetachIntent::WhenIdle)
+    }
+
+    /// After an accepted unforced unmount of a capture source, wait out a device dissent
+    /// without forcing. A dissent still standing at grace expiry is not a volume holder.
+    pub fn detach_after_unmount(&self, attachment: &AttachedImage) -> Result<(), ApfsError> {
+        self.detach(attachment, DetachIntent::WithinGrace)
+            .map_err(|refusal| {
+                if detach_was_dissented(&refusal) {
+                    ApfsError::CaptureSourceBusy {
+                        image: attachment.image().to_owned(),
+                        held: CaptureHold::Device,
+                        refusal: Box::new(refusal),
+                    }
+                } else {
+                    refusal
+                }
+            })
+    }
+
+    /// Apply the same unforced device release to a retained re-adoption input.
+    #[cfg(any(target_os = "macos", test))]
+    pub fn detach_retained_after_unmount(
+        &self,
+        attachment: &RetainedAttachment,
+    ) -> Result<(), ApfsError> {
+        self.detach_after_unmount(&attachment.0)
     }
 
     /// Detach an owned whole device under `intent`.
@@ -4146,23 +4180,30 @@ impl<R: CommandRunner, S: Sleeper> MacOsApfsBackend<R, S> {
         loop {
             match self.detach_once(image, target, false) {
                 Ok(detached) => return Ok(detached),
-                Err(error) if detach_was_dissented(&error) => {
-                    let started = started.get_or_insert_with(std::time::Instant::now);
-                    let expired = self.grace.expired(waited, self.sleeper.elapsed(*started));
-                    match (intent, expired) {
-                        (DetachIntent::WhenIdle, _) | (DetachIntent::WithinGrace, true) => {
-                            return Err(error);
-                        }
-                        (DetachIntent::Release, true) => {
+                Err(error) => {
+                    let dissented = detach_was_dissented(&error);
+                    let expired = if dissented {
+                        let started = started.get_or_insert_with(std::time::Instant::now);
+                        self.grace.expired(waited, self.sleeper.elapsed(*started))
+                    } else {
+                        false
+                    };
+                    match detach_policy::decide_dissent(
+                        intent,
+                        UnmountMode::Normal,
+                        dissented,
+                        expired,
+                    ) {
+                        detach_policy::DissentAction::ReturnError => return Err(error),
+                        detach_policy::DissentAction::ForceOnce => {
                             return self.detach_once(image, target, true);
                         }
-                        (DetachIntent::Release | DetachIntent::WithinGrace, false) => {
+                        detach_policy::DissentAction::SleepAndRetry => {
                             self.sleeper.sleep(self.grace.poll);
                             waited = waited.saturating_add(self.grace.poll);
                         }
                     }
                 }
-                Err(error) => return Err(error),
             }
         }
     }
@@ -8648,7 +8689,7 @@ mod tests {
     /// its process, and claims no extent copy.
     #[test]
     fn a_waited_mount_names_its_device_image_and_the_extents_its_wait_copies() {
-        use cowshed_os::process::RunState;
+        use procinfo::RunState;
         let mount = CommandRequest::new(
             MOUNT_APFS,
             [
@@ -10698,25 +10739,79 @@ mod tests {
         assert_eq!(*backend.sleeper.waits(), [Duration::from_millis(10)]);
     }
 
+    //#region smoo/cowshed!n/re-adoption-device-grace
+    /// A re-adoption releases its source without force. Once the unforced unmount is accepted
+    /// no file on the volume is open, and what still refuses the image's detach is a holder of
+    /// the device (a system daemon reading the container the unmount just changed), which lets
+    /// go by itself: the release waits it out within the grace and never forces.
+    #[test]
+    fn an_unforced_release_waits_out_a_device_holder_that_lets_go_within_the_grace() {
+        let attachment = RetainedAttachment(unmount_test_attachment());
+        let image = attachment.0.image.clone();
+        let backend = graced_backend([
+            holding_verified_volume(&image),
+            unmount_ok(),
+            holding_verified_volume(&image),
+            dissent(),
+            holding_verified_volume(&image),
+            dissent(),
+            holding_verified_volume(&image),
+            ok([]),
+            no_images(),
+        ]);
+
+        backend
+            .unmount_retained_when_idle(&attachment)
+            .and_then(|()| backend.detach_retained_after_unmount(&attachment))
+            .expect("the holder let go inside the grace");
+
+        let requests = backend.runner().requests();
+        assert_eq!(requests.len(), 3, "two dissents, then the accepted retry");
+        for request in requests.iter() {
+            assert_eq!(argv(request), ["detach", "-verbose", "/dev/disk4"]);
+        }
+        assert_eq!(
+            unmounts(backend.runner())
+                .iter()
+                .map(|(_, _, mode)| *mode)
+                .collect::<Vec<_>>(),
+            [UnmountMode::Normal]
+        );
+        assert_eq!(
+            *backend.sleeper.waits(),
+            [Duration::from_millis(10), Duration::from_millis(10)]
+        );
+    }
+
     /// A dissent that outlasts the grace is handed back as the dissent itself, never forced: the
     /// seal refuses rather than tearing the device away from whatever holds it.
     #[test]
     fn a_within_grace_detach_answers_the_dissent_standing_when_the_grace_ends() {
-        let image = temp_path("detach-within-grace-busy", IMAGE_EXTENSION);
+        let attachment = unmount_test_attachment();
+        let image = attachment.image();
         let backend = graced_backend([
-            holding(&image, "/dev/disk4"),
+            holding_verified_volume(image),
+            unmount_ok(),
+            holding_verified_volume(image),
             dissent(),
-            holding(&image, "/dev/disk4"),
+            holding_verified_volume(image),
             dissent(),
-            holding(&image, "/dev/disk4"),
+            holding_verified_volume(image),
             dissent(),
         ]);
 
-        let error = backend
-            .detach_device_checked(&image, "/dev/disk4", DetachIntent::WithinGrace)
-            .unwrap_err();
-
-        assert!(detach_was_dissented(&error), "{error}");
+        backend
+            .unmount_verified(&attachment, DetachIntent::WhenIdle)
+            .expect("the unmount is accepted");
+        let error = backend.detach_after_unmount(&attachment).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                ApfsError::CaptureSourceBusy { image: source, held: CaptureHold::Device, refusal }
+                    if source == image && detach_was_dissented(refusal)
+            ),
+            "{error}"
+        );
         let requests = backend.runner().requests();
         assert_eq!(requests.len(), 3, "three unforced attempts and no force");
         for request in requests.iter() {
@@ -10727,16 +10822,7 @@ mod tests {
             [Duration::from_millis(10), Duration::from_millis(10)]
         );
 
-        // The seal reports it as the device's refusal: the unmount already proved no file open,
-        // so it names no holders and does not claim the volume is in use.
-        let busy = ApfsError::CaptureSourceBusy {
-            image: image.clone(),
-            mount_point: PathBuf::from("/tmp/cowshed-build-mount"),
-            held: CaptureHold::Device,
-            refusal: Box::new(error),
-        };
-        assert!(detach_was_dissented(&busy));
-        let said = busy.to_string();
+        let said = error.to_string();
         assert!(
             said.contains("unmounted with no file open")
                 && said.contains("refused the unforced detach when the detach grace ended")
@@ -10745,6 +10831,7 @@ mod tests {
             "{said}"
         );
     }
+    //#endregion smoo/cowshed!n/re-adoption-device-grace
 
     /// Only a dissent is transient. A tool that failed for any other reason is failing now and
     /// will fail in ten seconds, so waiting on it would only delay the report.

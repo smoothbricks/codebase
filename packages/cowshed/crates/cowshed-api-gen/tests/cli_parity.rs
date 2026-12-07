@@ -5,7 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use cowshed_api_gen::cli_parity::{self, Counterpart, Facade, PARITY, Row, read_cli};
-use cowshed_api_gen::{collect_api, ir::Api, operations::Operation};
+use cowshed_api_gen::{OwnerCrates, collect_api, ir::Api, operations::Operation};
 
 fn project() -> PathBuf {
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
@@ -19,7 +19,7 @@ fn declarations() -> (Vec<Operation>, Api) {
         .expect("the operation table");
     let operations =
         cowshed_api_gen::operations::parse(&table).expect("the operation table parses");
-    let api = collect_api(&project).expect("the declarations collect");
+    let api = collect_api(&OwnerCrates::in_project(&project)).expect("the declarations collect");
     (operations, api)
 }
 

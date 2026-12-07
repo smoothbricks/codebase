@@ -1,3 +1,4 @@
+/* eslint-disable no-template-curly-in-string -- Test fixtures assert literal shell or template expressions. */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -111,7 +112,7 @@ function git(directory: string, args: string[]): string {
   const result = Bun.spawnSync([realGit ?? 'git', '-C', directory, ...args], {
     env: { ...process.env, ...hermeticGit },
   });
-  if (result.exitCode !== 0) throw new Error('git ' + args.join(' ') + ': ' + result.stderr.toString());
+  if (result.exitCode !== 0) throw new Error(`git ${args.join(' ')}: ${result.stderr.toString()}`);
   return result.stdout.toString().trim();
 }
 
@@ -154,7 +155,7 @@ interface RunOptions {
 
 function run(options: RunOptions = {}): Outcome {
   caseNumber += 1;
-  const directory = join(scratch, 'case-' + caseNumber);
+  const directory = join(scratch, `case-${caseNumber}`);
   const runnerTemp = join(directory, 'runner-temp');
   const workspace = join(directory, 'workspace');
   const output = join(directory, 'github-output');
@@ -172,7 +173,7 @@ function run(options: RunOptions = {}): Outcome {
     ...options.environment,
   };
   if (options.withoutRunnerTemp) delete environment.RUNNER_TEMP;
-  const pin: Pin = { repository: 'file://' + upstream, commit: pinnedCommit, entry: 'dist/index.js', ...options.pin };
+  const pin: Pin = { repository: `file://${upstream}`, commit: pinnedCommit, entry: 'dist/index.js', ...options.pin };
   const command =
     options.entryFile === undefined
       ? [node ?? 'node', join(scratch, 'driver.cjs'), helper, JSON.stringify(pin)]
@@ -222,7 +223,7 @@ describe('forgejo artifact bootstrap', () => {
     expect(outcome.status).toBe(0);
     expect(outcome.record?.inputs).toEqual(
       Object.entries(inputs)
-        .map(([name, value]) => name + '=' + value)
+        .map(([name, value]) => `${name}=${value}`)
         .sort(),
     );
     expect(outcome.record?.marker).toBe('passed through');
@@ -235,7 +236,7 @@ describe('forgejo artifact bootstrap', () => {
     const outcome = run({ environment: { FIXTURE_MODE: 'exit' } });
     expect(outcome.status).toBe(7);
     expect(outcome.stderr).toContain(
-      'forgejo-artifact: file://' + upstream + '@' + pinnedCommit + ' dist/index.js exited with status 7',
+      `forgejo-artifact: file://${upstream}@${pinnedCommit} dist/index.js exited with status 7`,
     );
     expect(readdirSync(outcome.runnerTemp)).toEqual([]);
   });
@@ -252,7 +253,7 @@ describe('forgejo artifact bootstrap', () => {
     const outcome = run({ pin: { commit: missing } });
     expect(outcome.status).toBe(1);
     expect(outcome.stderr).toContain(
-      'forgejo-artifact: git fetch --quiet --depth=1 --no-tags file://' + upstream + ' ' + missing,
+      `forgejo-artifact: git fetch --quiet --depth=1 --no-tags file://${upstream} ${missing}`,
     );
     expect(outcome.record).toBeUndefined();
     expect(readdirSync(outcome.runnerTemp)).toEqual([]);
@@ -263,18 +264,14 @@ describe('forgejo artifact bootstrap', () => {
     mkdirSync(bin, { recursive: true });
     writeFileSync(
       join(bin, 'git'),
-      '#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = rev-parse ]; then echo ' +
-        '0'.repeat(40) +
-        '; exit 0; fi\ndone\nexec "' +
-        realGit +
-        '" "$@"\n',
+      `#!/bin/sh\nfor arg in "$@"; do\n  if [ "$arg" = rev-parse ]; then echo ${'0'.repeat(
+        40,
+      )}; exit 0; fi\ndone\nexec "${realGit}" "$@"\n`,
       { mode: 0o755 },
     );
-    const outcome = run({ path: bin + ':' + (process.env.PATH ?? '') });
+    const outcome = run({ path: `${bin}:${process.env.PATH ?? ''}` });
     expect(outcome.status).toBe(1);
-    expect(outcome.stderr).toContain(
-      'checked out HEAD ' + '0'.repeat(40) + ' is not the pinned commit ' + pinnedCommit,
-    );
+    expect(outcome.stderr).toContain(`checked out HEAD ${'0'.repeat(40)} is not the pinned commit ${pinnedCommit}`);
     expect(outcome.record).toBeUndefined();
     expect(readdirSync(outcome.runnerTemp)).toEqual([]);
   });
@@ -289,7 +286,7 @@ describe('forgejo artifact bootstrap', () => {
   test('reports a cleanup failure instead of swallowing it', () => {
     const outcome = run({ environment: { FIXTURE_MODE: 'cleanup-error' } });
     expect(outcome.status).toBe(1);
-    expect(outcome.stderr).toContain('forgejo-artifact: could not remove ' + outcome.record?.root);
+    expect(outcome.stderr).toContain(`forgejo-artifact: could not remove ${outcome.record?.root}`);
     expect(outcome.stderr).toContain('fixture cleanup failure');
   });
 });
@@ -340,7 +337,7 @@ describe('managed Forgejo artifact actions', () => {
   function section(manifest: unknown, key: string): Record<string, unknown> {
     if (!isRecord(manifest)) throw new Error('The action manifest must be a mapping');
     const value = manifest[key];
-    if (!isRecord(value)) throw new Error('The action manifest must have a ' + key + ' mapping');
+    if (!isRecord(value)) throw new Error(`The action manifest must have a ${key} mapping`);
     return value;
   }
 
@@ -352,7 +349,7 @@ describe('managed Forgejo artifact actions', () => {
         const inputs = Object.fromEntries(
           Object.entries(section(manifest, 'inputs')).map(([name, input]) => {
             if (!isRecord(input) || typeof input.description !== 'string' || input.description === '') {
-              throw new Error('Input ' + name + ' must keep its description');
+              throw new Error(`Input ${name} must keep its description`);
             }
             return [name, Object.fromEntries(Object.entries(input).filter(([key]) => key !== 'description'))];
           }),
@@ -371,9 +368,9 @@ describe('managed Forgejo artifact actions', () => {
       test('calls the shared bootstrap with only its exact pinned repository, commit and entry', () => {
         const entry = readFileSync(join(actions, wrapper.directory, 'index.cjs'), 'utf8');
         expect(entry).toContain("require('../forgejo-artifact.cjs').run({");
-        expect(entry).toContain("repository: '" + wrapper.repository + "'");
-        expect(entry).toContain("commit: '" + wrapper.commit + "'");
-        expect(entry).toContain("entry: '" + wrapper.entry + "'");
+        expect(entry).toContain(`repository: '${wrapper.repository}'`);
+        expect(entry).toContain(`commit: '${wrapper.commit}'`);
+        expect(entry).toContain(`entry: '${wrapper.entry}'`);
       });
 
       test('fails closed naming its pin when the upstream cannot serve that commit', () => {
@@ -381,12 +378,12 @@ describe('managed Forgejo artifact actions', () => {
           entryFile: join(actions, wrapper.directory, 'index.cjs'),
           environment: {
             GIT_CONFIG_COUNT: '2',
-            GIT_CONFIG_KEY_1: 'url.file://' + upstream + '.insteadOf',
+            GIT_CONFIG_KEY_1: `url.file://${upstream}.insteadOf`,
             GIT_CONFIG_VALUE_1: wrapper.repository,
           },
         });
         expect(outcome.status).toBe(1);
-        expect(outcome.stderr).toContain(wrapper.repository + ' ' + wrapper.commit);
+        expect(outcome.stderr).toContain(`${wrapper.repository} ${wrapper.commit}`);
         expect(outcome.record).toBeUndefined();
         expect(readdirSync(outcome.runnerTemp)).toEqual([]);
       });

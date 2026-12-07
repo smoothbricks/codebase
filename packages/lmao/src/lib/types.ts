@@ -516,13 +516,13 @@ export type SpanBuffer<T extends LogSchema> = AnySpanBuffer & {
   [key: `${string}_nulls`]: Uint8Array | undefined;
 } & {
   // Schema-specific column data
-  readonly [K in keyof FilterSchemaFields<T['fields']> as K extends 'message'
-    ? never
-    : `${K & string}_values`]: ValuesArrayType<FilterSchemaFields<T['fields']>[K]>;
+  readonly [
+    K in keyof FilterSchemaFields<T['fields']> as K extends 'message' ? never : `${K & string}_values`
+  ]: ValuesArrayType<FilterSchemaFields<T['fields']>[K]>;
 } & {
-  readonly [K in keyof FilterSchemaFields<T['fields']> as K extends 'message'
-    ? never
-    : `${K & string}_nulls`]: Uint8Array;
+  readonly [
+    K in keyof FilterSchemaFields<T['fields']> as K extends 'message' ? never : `${K & string}_nulls`
+  ]: Uint8Array;
 } & {
   // Schema-specific setter methods (return this for method chaining)
   [K in keyof FilterSchemaFields<T['fields']>]: (

@@ -5,9 +5,12 @@ use std::path::{Path, PathBuf};
 use cowshed_apfs::DetachIntent;
 
 use super::{
-    MountPointState, Payload, bind, mount_point_state, move_sibling, observed_mount, settle,
-    tree_usage, unbind,
+    MountPointState, Payload, Payloads, bind, mount_point_state, move_sibling, observed_mount,
+    settle, tree_usage, unbind,
 };
+
+/// Every test here is of the directory payload kind; `zfs_tests.rs` holds the dataset kind.
+const DIRECTORIES: &Payloads = &Payloads::Directories;
 
 const SOURCE: &[u8] = b"pub fn answer() -> u8 { 42 }\n";
 
@@ -54,7 +57,7 @@ fn a_mounted_payload_resolves_to_its_mountpoint_not_the_store() {
     let mount = scratch.path().join("checkout");
     fs::create_dir(&mount).unwrap();
 
-    bind(&image, &mount).unwrap();
+    bind(&Payloads::Directories, &image, &mount).unwrap();
     // The tree physically lives at the mountpoint: realpath (what getcwd, git and Seatbelt
     // see) is the mountpoint itself.
     assert_eq!(
@@ -65,12 +68,16 @@ fn a_mounted_payload_resolves_to_its_mountpoint_not_the_store() {
     assert_eq!(fs::read(mount.join("src/lib.rs")).unwrap(), SOURCE);
     // The image path is the mount record naming it.
     assert_eq!(fs::read_link(&image).unwrap(), mount);
-    assert_eq!(settle(&image).unwrap(), Payload::Mounted(mount.clone()));
+    assert_eq!(
+        settle(DIRECTORIES, &image).unwrap(),
+        Payload::Mounted(mount.clone())
+    );
     assert_eq!(observed_mount(&image).unwrap(), Some(mount.clone()));
     // Idempotent where it already is.
-    bind(&image, &mount).unwrap();
+    bind(&Payloads::Directories, &image, &mount).unwrap();
 
     unbind(
+        &Payloads::Directories,
         &crate::census::this_test(),
         &image,
         &mount,
@@ -89,9 +96,12 @@ fn mounting_creates_an_absent_mountpoint() {
     let image = scratch.payload("feature.dmg");
     let mount = scratch.path().join("mnt/owner/repo/feature");
 
-    bind(&image, &mount).unwrap();
+    bind(&Payloads::Directories, &image, &mount).unwrap();
     assert_eq!(fs::read(mount.join("src/lib.rs")).unwrap(), SOURCE);
-    assert_eq!(settle(&image).unwrap(), Payload::Mounted(mount));
+    assert_eq!(
+        settle(DIRECTORIES, &image).unwrap(),
+        Payload::Mounted(mount)
+    );
 }
 
 #[test]
@@ -101,16 +111,17 @@ fn mounting_refuses_an_occupied_mountpoint_and_a_second_mountpoint() {
     let occupied = scratch.path().join("occupied");
     fs::create_dir(&occupied).unwrap();
     fs::write(occupied.join("work.txt"), b"unsaved").unwrap();
-    assert!(bind(&image, &occupied).is_err());
+    assert!(bind(DIRECTORIES, &image, &occupied).is_err());
     assert_eq!(fs::read(occupied.join("work.txt")).unwrap(), b"unsaved");
-    assert_eq!(settle(&image).unwrap(), Payload::Home);
+    assert_eq!(settle(DIRECTORIES, &image).unwrap(), Payload::Home);
 
     let mount = scratch.path().join("mount");
-    bind(&image, &mount).unwrap();
+    bind(&Payloads::Directories, &image, &mount).unwrap();
     let elsewhere = scratch.path().join("elsewhere");
-    assert!(bind(&image, &elsewhere).is_err());
+    assert!(bind(DIRECTORIES, &image, &elsewhere).is_err());
     assert!(
         unbind(
+            DIRECTORIES,
             &crate::census::this_test(),
             &image,
             &elsewhere,
@@ -119,7 +130,10 @@ fn mounting_refuses_an_occupied_mountpoint_and_a_second_mountpoint() {
         .is_err(),
         "unmounting names its own mountpoint"
     );
-    assert_eq!(settle(&image).unwrap(), Payload::Mounted(mount));
+    assert_eq!(
+        settle(DIRECTORIES, &image).unwrap(),
+        Payload::Mounted(mount)
+    );
 }
 
 #[test]
@@ -138,7 +152,10 @@ fn a_mount_interrupted_between_its_steps_is_finished() {
         "a fact pass sees no mount yet"
     );
 
-    assert_eq!(settle(&image).unwrap(), Payload::Mounted(mount.clone()));
+    assert_eq!(
+        settle(DIRECTORIES, &image).unwrap(),
+        Payload::Mounted(mount.clone())
+    );
     assert_eq!(fs::read(mount.join("src/lib.rs")).unwrap(), SOURCE);
     assert!(!sibling.exists());
 }
@@ -149,6 +166,7 @@ fn unmounting_nothing_mounted_changes_nothing() {
     let image = scratch.payload("a.dmg");
     let tree = scratch.payload("user-checkout");
     unbind(
+        &Payloads::Directories,
         &crate::census::this_test(),
         &image,
         &tree,
@@ -256,6 +274,40 @@ pub(crate) fn published_directory(
     )
 }
 
+//#region smoo/cowshed!n/lock-reread-revalidate
+/// A mount read without the image lock is proven by its incarnation: a revision the record has
+/// moved past since names the same settled volume (07_api.md, "served as it stands"), and which
+/// revision is served is the reader's own reread.
+#[test]
+fn a_mount_read_at_a_revision_the_record_moved_past_is_still_settled() {
+    use super::*;
+    let scratch = Scratch::new("settled-revision");
+    let (host, image, metadata) = published_directory(&scratch, "selected", 1);
+    let mount =
+        main_aware_mount_point(&host.config, &metadata.repo_id, &metadata.workspace).unwrap();
+    bind(&Payloads::Directories, &image, &mount).unwrap();
+    let (read_before, _) = host
+        .workspace_snapshot(&metadata.repo_id, &metadata.workspace)
+        .unwrap()
+        .unwrap();
+    assert!(host.mount_settled(&read_before.workspace, &mount).unwrap());
+
+    let mut advanced = metadata.clone();
+    advanced.grants.revision += 1;
+    advanced.write_for_image(&image).unwrap();
+
+    assert!(
+        host.mount_settled(&read_before.workspace, &mount).unwrap(),
+        "a revision behind the record names the same settled volume"
+    );
+    let (current, _) = host
+        .workspace_snapshot(&metadata.repo_id, &metadata.workspace)
+        .unwrap()
+        .unwrap();
+    assert!(host.mount_settled(&current.workspace, &mount).unwrap());
+}
+//#endregion smoo/cowshed!n/lock-reread-revalidate
+
 #[test]
 fn directory_named_snapshot_and_mount_fence_ignore_broken_siblings() {
     use super::*;
@@ -272,7 +324,7 @@ fn directory_named_snapshot_and_mount_fence_ignore_broken_siblings() {
     assert_eq!(detached.mount_state, MountState::Detached);
     let mount =
         main_aware_mount_point(&host.config, &metadata.repo_id, &metadata.workspace).unwrap();
-    bind(&image, &mount).unwrap();
+    bind(&Payloads::Directories, &image, &mount).unwrap();
     let (mounted, current) = host
         .workspace_snapshot(&metadata.repo_id, &metadata.workspace)
         .unwrap()
@@ -302,6 +354,7 @@ fn directory_named_snapshot_and_mount_fence_ignore_broken_siblings() {
         .is_err()
     );
     unbind(
+        &Payloads::Directories,
         &crate::census::this_test(),
         &image,
         &mount,
@@ -920,7 +973,6 @@ fn directory_retirement_retry_and_held_recovery_keep_complete_authority() {
     assert!(host.recover_pending(&host.config, &[]).is_err());
 }
 
-#[cfg(target_os = "macos")]
 #[test]
 fn directory_fixture_retirement_moves_the_inode_once_for_every_payload_size() {
     use crate::scratch_directory::{retire_directory_tree, retirement_rename_attempts};
@@ -963,4 +1015,31 @@ fn directory_fixture_retirement_moves_the_inode_once_for_every_payload_size() {
     );
     assert_eq!(fs::read(source.join("kept")).unwrap(), b"kept");
     retire_directory_tree(&scratch.join("already-gone"), &missing_destination).unwrap();
+}
+
+#[test]
+fn a_command_name_is_spelled_for_sudoers_or_refused() {
+    for (path, expected) in [
+        ("/usr/bin/cowshed-helper", Some("/usr/bin/cowshed-helper")),
+        (
+            "/home/u/Library/Application Support/dev.cowshed/bin/cowshed-helper",
+            Some("/home/u/Library/Application\\ Support/dev.cowshed/bin/cowshed-helper"),
+        ),
+        ("/h/a,b:c=d#e/x", Some("/h/a\\,b\\:c\\=d\\#e/x")),
+        ("/h/ü/x", Some("/h/ü/x")),
+        ("/h/a\\b/x", None),
+        ("/h/a\"b/x", None),
+        ("/h/a!b/x", None),
+        ("/h/a*b/x", None),
+        ("/h/a?b/x", None),
+        ("/h/a[b]/x", None),
+        ("/h/a\tb/x", None),
+        ("/h/a\nb/x", None),
+    ] {
+        assert_eq!(
+            super::sudoers_command(Path::new(path)).as_deref(),
+            expected,
+            "{path:?}"
+        );
+    }
 }

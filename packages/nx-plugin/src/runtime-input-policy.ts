@@ -1,4 +1,6 @@
+import { execFileSync } from 'node:child_process';
 import { accessSync, constants, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { RUNTIME_INPUT_SCRIPT } from './runtime-input.js';
 
@@ -74,9 +76,7 @@ const SHELLS: ReadonlySet<string> = new Set(['sh', 'bash']);
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
 
 type Token =
-  | { readonly kind: 'word'; readonly text: string }
-  | { readonly kind: 'separator' }
-  | { readonly kind: 'redirect' };
+  { readonly kind: 'word'; readonly text: string } | { readonly kind: 'separator' } | { readonly kind: 'redirect' };
 
 /** The index of the character that closes the quote opened before `from`, or the end of `text` when none does. */
 function closingQuote(text: string, from: number, quote: string): number {
@@ -392,4 +392,87 @@ export function runtimeInputFailureReports(root: string, sinceMs: number): strin
       const text = absentAsUndefined(() => readFileSync(report, 'utf8'));
       return text === undefined ? `${record}: no report; its evidence is incomplete\n` : `${report}:\n${text}`;
     });
+}
+
+/** The mandatory wrapper prefix for every declared Nx runtime input. */
+export const RUNTIME_INPUT_PREFIX = `sh ${RUNTIME_INPUT_SCRIPT} `;
+
+/** One string `"runtime"` input entry found in a workspace manifest (`nx.json`, `package.json`, `project.json`). */
+export interface DeclaredRuntimeInput {
+  readonly file: string;
+  readonly command: string;
+}
+
+/** Collect every string `"runtime"` input declared anywhere in a parsed JSON manifest document. */
+export function runtimeInputsInDocument(file: string, value: unknown): DeclaredRuntimeInput[] {
+  if (Array.isArray(value)) return value.flatMap((entry) => runtimeInputsInDocument(file, entry));
+  if (typeof value !== 'object' || value === null) return [];
+  const found: DeclaredRuntimeInput[] = [];
+  for (const [key, entry] of Object.entries(value)) {
+    if (key === 'runtime' && typeof entry === 'string') found.push({ file, command: entry });
+    else found.push(...runtimeInputsInDocument(file, entry));
+  }
+  return found;
+}
+
+/** Declared runtime inputs that do not invoke `runtime-input.sh`. */
+export function unwrappedRuntimeInputs(inputs: readonly DeclaredRuntimeInput[]): DeclaredRuntimeInput[] {
+  return inputs.filter(({ command }) => !command.startsWith(RUNTIME_INPUT_PREFIX));
+}
+
+/** Declared runtime inputs that invoke undeclared host or workspace-bin programs. */
+export function hostProgramRuntimeInputs(
+  inputs: readonly DeclaredRuntimeInput[],
+  search: ProgramSearch,
+): Array<DeclaredRuntimeInput & { readonly program: HostProgram }> {
+  return inputs.flatMap((input) => hostPrograms(input.command, search).map((program) => ({ ...input, program })));
+}
+
+/** List git-visible `nx.json`, `package.json`, and `project.json` manifests under `workspaceRoot`. */
+export function workspaceRuntimeInputManifests(workspaceRoot: string): string[] {
+  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: a local git file listing with no remote access; a held index.lock fails at once
+  const stdout = execFileSync(
+    'git',
+    ['ls-files', '--cached', '--others', '--exclude-standard', '-z', '--', 'nx.json', '*package.json', '*project.json'],
+    { cwd: workspaceRoot, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+  );
+  return stdout
+    .split('\0')
+    .filter(
+      (file) =>
+        file === 'nx.json' ||
+        file === 'package.json' ||
+        file === 'project.json' ||
+        file.endsWith('/package.json') ||
+        file.endsWith('/project.json'),
+    )
+    .sort();
+}
+
+/** Scan workspace manifests and return formatted `RUNTIME-INPUT` findings (empty when clean). */
+export function checkWorkspaceRuntimeInputs(
+  workspaceRoot: string,
+  search: ProgramSearch = {
+    path: process.env.PATH ?? '',
+    root: workspaceRoot,
+    home: homedir(),
+  },
+): string[] {
+  const inputs: DeclaredRuntimeInput[] = [];
+  for (const file of workspaceRuntimeInputManifests(workspaceRoot)) {
+    const parsed: unknown = JSON.parse(readFileSync(join(workspaceRoot, file), 'utf8'));
+    inputs.push(...runtimeInputsInDocument(file, parsed));
+  }
+  const findings: string[] = [];
+  for (const { file, command } of unwrappedRuntimeInputs(inputs)) {
+    findings.push(
+      `error[RUNTIME-INPUT]: ${file}: runtime input must start with "${RUNTIME_INPUT_PREFIX}", got ${JSON.stringify(command)}`,
+    );
+  }
+  for (const { file, command, program } of hostProgramRuntimeInputs(inputs, search)) {
+    findings.push(
+      `error[RUNTIME-INPUT]: ${file}: ${hostProgramReason(program)} in runtime input ${JSON.stringify(command)}`,
+    );
+  }
+  return findings;
 }

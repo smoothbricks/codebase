@@ -46,13 +46,14 @@ export async function autoReleaseCandidatePackages<Package extends ReleasePackag
   shell: AutoReleaseCandidateShell,
   packages: Package[],
 ): Promise<Package[]> {
-  const candidates: Package[] = [];
+  const selected = new Set<string>();
   for (const pkg of packages) {
     if (await isAutoReleaseCandidate(shell, pkg)) {
-      candidates.push(pkg);
+      selected.add(pkg.projectName);
     }
   }
-  return candidates;
+  await closeOverWorkspaceDependencies(shell, packages, selected);
+  return packages.filter((pkg) => selected.has(pkg.projectName));
 }
 
 export type ReleaseProjectSelection = { mode: 'changed' } | { mode: 'named'; projects: string[] } | { mode: 'all' };
@@ -108,7 +109,7 @@ export async function releaseCandidatePackages<Package extends ReleasePackageInf
   }
   if (selection.mode === 'named') {
     const named = new Set(selection.projects);
-    await closeOverChangedWorkspaceDependencies(shell, packages, named);
+    await closeOverWorkspaceDependencies(shell, packages, named);
     return packages.filter((pkg) => named.has(pkg.projectName));
   }
   return autoReleaseCandidatePackages(shell, packages);
@@ -116,8 +117,12 @@ export async function releaseCandidatePackages<Package extends ReleasePackageInf
 
 const workspaceDependencyFields = ['dependencies', 'optionalDependencies'] as const;
 
-/** Adds to `selected` every workspace dependency (transitively) of a selected package that is an auto-release candidate. */
-async function closeOverChangedWorkspaceDependencies<Package extends ReleasePackageInfo>(
+/**
+ * Adds to `selected` every workspace runtime dependency (transitively) of a selected package that either is an
+ * auto-release candidate or has no stable release yet (an unreleased `-next` package cannot be pinned in a published
+ * manifest until it ships alongside its dependent).
+ */
+async function closeOverWorkspaceDependencies<Package extends ReleasePackageInfo>(
   shell: AutoReleaseCandidateShell,
   packages: Package[],
   selected: Set<string>,
@@ -135,12 +140,23 @@ async function closeOverChangedWorkspaceDependencies<Package extends ReleasePack
       for (const name of Object.keys(declared)) {
         const dependency = byName.get(name);
         if (dependency === undefined || selected.has(dependency.projectName)) continue;
-        if (await isAutoReleaseCandidate(shell, dependency)) selected.add(dependency.projectName);
-        // Walk the dependency either way: an unchanged link can sit in front of a changed one.
+        if ((await isAutoReleaseCandidate(shell, dependency)) || (await hasNoStableRelease(shell, dependency))) {
+          selected.add(dependency.projectName);
+        }
+        // Walk the dependency either way: an unchanged link can sit in front of a changed or unreleased one.
         queue.push(dependency);
       }
     }
   }
+}
+
+async function hasNoStableRelease<Package extends ReleasePackageInfo>(
+  shell: AutoReleaseCandidateShell,
+  pkg: Package,
+): Promise<boolean> {
+  if (!pkg.version.includes('-')) return false;
+  if (await shell.gitRefExists(`refs/tags/${releaseTag(pkg)}`)) return false;
+  return (await shell.latestStableReleaseRef(pkg.projectName)) === null;
 }
 
 async function isAutoReleaseCandidate<Package extends ReleasePackageInfo>(

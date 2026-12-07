@@ -1,11 +1,14 @@
 /**
- * Lock-wait evidence from open-file tables. Pure: no I/O and no clock. `hang-diagnostics.ts` runs `lsof` and hands its
- * output here, so every decision is a function of the rows it was given.
+ * Lock-wait evidence: the open-file table of the runner's tree (`lsof -p` on its pids) and the kernel's own lock record
+ * of each lockable file in it (procinfo's `lockHolders`). Pure: no I/O and no clock; `hang-diagnostics.ts` reads both
+ * and hands them here, so every decision is a function of what it was given.
  *
- * A wait is open-handle evidence, not a kernel lock owner. flock(2) and fcntl(2) name no holder, so a regular file the
- * run holds on a numbered descriptor, and that another process also holds open, is the only candidate for the lock a
- * run blocks on. Nothing here observes the lock call itself.
+ * The holder comes from the lock record, never from a walk of the processes that might hold the file open: such a
+ * census asks every process on the host, and one stalled in the kernel stalls it, while the lock record answers for
+ * the file alone. Linux's record names every lock's process and the processes waiting for it. Darwin's names the first
+ * conflicting lock alone, a POSIX holder by its pid and a flock(2) holder by none.
  */
+import type { FileLock, LockHolders } from '@smoothbricks/procinfo';
 
 /** One row of an `lsof -nP -p ...` table: a file a process holds open. */
 export interface OpenFile {
@@ -15,25 +18,18 @@ export interface OpenFile {
   readonly path: string;
 }
 
-/** A process that holds a file open. */
-export interface Opener {
-  readonly pid: number;
-  readonly command: string;
-}
-
-/** An opener that `lsof -F` named for one path. */
-export interface PathOpener extends Opener {
-  readonly path: string;
-}
-
 /**
- * A regular file the run holds on a numbered descriptor while processes outside the run also hold it open. `waiters`
- * are the run's pids holding it; `holders` are the outside processes, never a run pid.
+ * A lockable file of the run whose lock the kernel's record shows a process of the run waiting for (Linux), or held by
+ * a process outside the run or shared among two or more of its processes (Darwin, whose record names no waiter).
  */
 export interface LockWait {
   readonly path: string;
-  readonly waiters: readonly number[];
-  readonly holders: readonly Opener[];
+  /** The runner's tree's pids that hold the file open on numbered descriptors, ascending. */
+  readonly inTree: readonly number[];
+  /** The tree's pids the record shows waiting for the lock, ascending; empty where it names no waiter. */
+  readonly waiting: readonly number[];
+  /** The record's holders: a pid, or `null` for a lock whose holder the record does not name on this platform. */
+  readonly holders: readonly (number | null)[];
 }
 
 /** COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME; NAME is everything from the ninth column on, spaces included. */
@@ -69,73 +65,52 @@ export function lockCandidates(tree: readonly OpenFile[]): string[] {
   return [...new Set(tree.filter(isLockable).map((row) => row.path))].sort();
 }
 
+/** The distinct pids of `locks`, ascending, `null` (an unnamed holder) last. */
+function pidsOf(locks: readonly FileLock[]): (number | null)[] {
+  const named = [...new Set(locks.flatMap((entry) => (entry.pid === null ? [] : [entry.pid])))].sort((a, b) => a - b);
+  return locks.some((entry) => entry.pid === null) ? [...named, null] : named;
+}
+
 /**
- * The lock waits in `tree`, the open files of the run's processes. A path is a wait only when some process outside
- * the run (`treePids` excludes the run) also holds it open. Sorted by path; holders deduplicated by pid and sorted.
+ * The lock waits of the run: for each lockable path in `tree` whose lock `records` shows held. Where the record names
+ * waiters (Linux, whose every lock has a kind), a wait is a process of the tree waiting, and the holders are the
+ * record's other entries. Where it names none (Darwin), a wait is a holder outside the tree, or unnamed, or a lock two
+ * or more of the tree's processes hold the file for. An unlocked file, or one whose locks were not read, is no wait.
+ * Sorted by path.
  */
-export function lockWaits(
-  tree: readonly OpenFile[],
-  treePids: ReadonlySet<number>,
-  openers: readonly PathOpener[],
-): LockWait[] {
+export function lockWaits(tree: readonly OpenFile[], records: ReadonlyMap<string, LockHolders>): LockWait[] {
   const waits: LockWait[] = [];
   for (const path of lockCandidates(tree)) {
-    const holders = new Map<number, Opener>();
-    for (const opener of openers) {
-      if (opener.path === path && !treePids.has(opener.pid) && !holders.has(opener.pid)) {
-        holders.set(opener.pid, { pid: opener.pid, command: opener.command });
-      }
+    const record = records.get(path);
+    if (record?.state !== 'locked') continue;
+    const inTree = [...new Set(tree.filter((row) => isLockable(row) && row.path === path).map((row) => row.pid))].sort(
+      (a, b) => a - b,
+    );
+    if (record.locks.some((entry) => entry.kind !== null)) {
+      const waiting = pidsOf(record.locks.filter((entry) => entry.waiting)).filter(
+        (pid): pid is number => pid !== null && inTree.includes(pid),
+      );
+      if (waiting.length === 0) continue;
+      waits.push({ path, inTree, waiting, holders: pidsOf(record.locks.filter((entry) => !entry.waiting)) });
+      continue;
     }
-    if (holders.size === 0) continue;
-    const waiters = [...new Set(tree.filter((row) => isLockable(row) && row.path === path).map((row) => row.pid))];
-    waits.push({
-      path,
-      waiters: waiters.sort((a, b) => a - b),
-      holders: [...holders.values()].sort((a, b) => a.pid - b.pid),
-    });
+    const holders = pidsOf(record.locks);
+    if (holders.every((pid) => pid !== null && inTree.includes(pid)) && inTree.length < 2) continue;
+    waits.push({ path, inTree, waiting: [], holders });
   }
   return waits;
 }
 
-/**
- * Parse `lsof -F pcn` output: `p<pid>` opens a process, `c<command>` names it, `f<fd>` opens a file (lsof always
- * emits one), and `n<path>` names the file. `null` for any other shape: the caller must then call the census
- * incomplete, never empty.
- */
-export function parseLsofFields(text: string): PathOpener[] | null {
-  const openers: PathOpener[] = [];
-  let pid: number | null = null;
-  let command: string | null = null;
-  for (const line of text.split('\n')) {
-    if (line === '') continue;
-    const value = line.slice(1);
-    switch (line.charAt(0)) {
-      case 'p': {
-        const next = Number(value);
-        if (!Number.isSafeInteger(next) || next <= 0) return null;
-        pid = next;
-        command = null;
-        break;
-      }
-      case 'c':
-        if (pid === null || command !== null) return null;
-        command = value;
-        break;
-      case 'f':
-        if (pid === null) return null;
-        break;
-      case 'n':
-        if (pid === null || command === null) return null;
-        openers.push({ pid, command, path: value });
-        break;
-      default:
-        return null;
-    }
-  }
-  return openers;
-}
-
-/** The holders as a reader names them: `pid 51234 (cargo), pid 9 (rustc)`. */
-export function describeHolders(holders: readonly Opener[]): string {
-  return holders.map(({ pid, command }) => `pid ${pid} (${command})`).join(', ');
+/** A wait as a reader names it: the file, the run's processes holding and waiting, and its holder. */
+export function describeLockWait(wait: LockWait): string {
+  const named = wait.holders.filter((pid): pid is number => pid !== null);
+  const held = [
+    ...(named.length > 0 ? [`held by pid ${named.join(', ')}`] : []),
+    ...(wait.holders.includes(null)
+      ? [`locked, and the holder is not named by the kernel's lock record on this platform`]
+      : []),
+  ].join('; ');
+  const waits = wait.waiting.length > 0 ? `, which ${wait.waiting.length > 1 ? 'wait' : 'waits'} for it` : '';
+  const run = wait.waiting.length > 0 ? wait.waiting : wait.inTree;
+  return `${wait.path}, open in the run by pid ${run.join(', ')}${waits}${held === '' ? '' : `; ${held}`}`;
 }

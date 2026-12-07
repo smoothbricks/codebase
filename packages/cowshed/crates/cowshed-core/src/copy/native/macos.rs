@@ -4,13 +4,13 @@
 //! 2026-10-21: a sibling test's `tail -f` kept a copied workspace's `.git/logs/refs/heads` open
 //! and land kept that workspace as in use. So every copy here names descriptors this process
 //! opened, which `std` opens close-on-exec, through `fcopyfile(3)`. Only a clone names paths:
-//! `COPYFILE_CLONE_FORCE` is one `clonefileat(2)` on the two paths and opens no descriptor.
+//! one `clonefileat(2)` on the two paths, which opens no descriptor.
 
 use super::LeafMaterialization;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd as _;
+use std::os::fd::{AsRawFd as _, RawFd};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::Path;
 
@@ -27,21 +27,25 @@ fn c_path(path: &Path) -> io::Result<CString> {
     })
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "COPYFILE_CLONE_FORCE is one clonefileat(2) on the two paths and opens no descriptor"
-)]
+/// `<sys/clonefile.h>`: clone a symlink itself rather than its target.
+const CLONE_NOFOLLOW: u32 = 0x0001;
+/// `<sys/clonefile.h>`: carry the source's access control list.
+const CLONE_ACL: u32 = 0x0004;
+
+/// One metadata clone of the leaf `source` to the absent `destination`: `clonefileat(2)` with the
+/// flags `copyfile(3)`'s `COPYFILE_CLONE_FORCE | COPYFILE_NOFOLLOW` passes it (measured), without
+/// the source `lstat` and destination `stat` copyfile spends first.
 fn clone(source: &Path, destination: &Path) -> io::Result<()> {
     let source = c_path(source)?;
     let destination = c_path(destination)?;
-    // SAFETY: both C strings outlive the call, and a null state requests the
-    // default one-shot copy rather than a caller-managed one.
+    // SAFETY: both C strings outlive the call; AT_FDCWD names no descriptor.
     let status = unsafe {
-        libc::copyfile(
+        libc::clonefileat(
+            libc::AT_FDCWD,
             source.as_ptr(),
+            libc::AT_FDCWD,
             destination.as_ptr(),
-            std::ptr::null_mut(),
-            COPYFILE_ALL | libc::COPYFILE_CLONE_FORCE | libc::COPYFILE_NOFOLLOW,
+            CLONE_NOFOLLOW | CLONE_ACL,
         )
     };
     if status == 0 {
@@ -126,7 +130,7 @@ fn copy_regular(input: &File, output: &File) -> io::Result<()> {
         COPYFILE_ALL
     };
     fcopyfile(input, output, flags)
-        .map_err(|error| super::metadata_error(output, "copy data and metadata", None, error))
+        .map_err(|error| metadata_error(output, "copy data and metadata", None, error))
 }
 
 fn copy_symlink_from(input: &File, source: &Path, destination: &Path) -> io::Result<()> {
@@ -141,6 +145,46 @@ pub fn directory_metadata(source: &Path, destination: &Path) -> io::Result<()> {
         &open_object(source)?,
         &open_object(destination)?,
         libc::COPYFILE_METADATA,
+    )
+}
+
+/// Keep this descriptor's transfers out of the page cache. A copy or a verification passes each
+/// byte through once, so caching it only evicts what the rest of the host is using: a 300 GB
+/// recovery image copied through the cache left 56 GiB in it and swapped the host. macOS
+/// `F_NOCACHE` is a per-descriptor policy that later reads and writes on it follow.
+pub(crate) fn bypass_cache(file: &File) -> io::Result<()> {
+    // SAFETY: `F_NOCACHE` takes an int flag and only changes the descriptor's caching policy.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Retain the native cause and descriptor context.
+#[derive(Debug, thiserror::Error)]
+#[error("{operation} on descriptor {descriptor}, attribute {attribute:?}: {source}")]
+struct MetadataError {
+    operation: &'static str,
+    descriptor: RawFd,
+    attribute: Option<CString>,
+    #[source]
+    source: io::Error,
+}
+
+fn metadata_error(
+    file: &File,
+    operation: &'static str,
+    attribute: Option<&CStr>,
+    source: io::Error,
+) -> io::Error {
+    io::Error::new(
+        source.kind(),
+        MetadataError {
+            operation,
+            descriptor: file.as_raw_fd(),
+            attribute: attribute.map(CStr::to_owned),
+            source,
+        },
     )
 }
 

@@ -10,10 +10,10 @@ import {
   type HostCommands,
   RAM_TEMP_CAPACITY_BYTES,
   type RamDisk,
-  type RamTempPaths,
-  RamTempVolume,
   ramDisksIn,
+  type RamTempPaths,
   ramTempPaths,
+  RamTempVolume,
   type TestNamespace,
   testNamespace,
 } from './ram-temp.js';

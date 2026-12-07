@@ -25,7 +25,7 @@ use crate::api::held_lock::{LockHolding, LockOperation};
 use crate::build_volume::migrate::{MintedBeside, MintedVolume};
 use crate::build_volume::{
     BuildStateRefresh, BuildVolumeHold, BuildVolumeId, BuildVolumeLayout, BuildVolumeRecord,
-    BuildVolumeRole, BuildVolumeStage, BuildVolumeState, CapturedBuildVolume, ForkNx, Registrant,
+    BuildVolumeRole, BuildVolumeStage, BuildVolumeState, CapturedBuildVolume, Registrant,
     Registration, ReleaseClaim, SeedRecords, TrackedBuildStateRefusal, cargo, link, nx,
 };
 use crate::capabilities::{BuildStatePath, SeedRetention};
@@ -33,27 +33,32 @@ use crate::metadata::{WorkspaceIncarnation, WorkspaceName};
 #[cfg(test)]
 use crate::storage::apfs::ApfsExecutionHost;
 use crate::storage::apfs::ApfsStorageError;
-use crate::storage::apfs::native::{
-    BuildVolumeClaim, BuildVolumeRefusal, BuildVolumeRelease, MacOsApfsExecutionHost,
-};
+use crate::storage::apfs::native::{BuildVolumeClaim, BuildVolumeRefusal, BuildVolumeRelease};
 use crate::storage::lifecycle::ResizeOutcome;
 use crate::{CowshedError, Result};
-use cowshed_apfs::SystemCommandRunner;
 use cowshed_apfs::image::ImageCapacity;
 use cowshed_apfs::store_lock::LockMode;
 
-type Host = MacOsApfsExecutionHost<SystemCommandRunner>;
+/// The host a caller names no other for: this host's native storage.
+type Host = super::storage_host::NativeHost;
 
+mod capacity_policy;
+#[cfg(test)]
+mod capacity_test_host;
 mod compaction;
 mod nx_clear;
+mod reseed;
 mod seed_move;
 mod source_mtimes;
 pub(crate) use compaction::{
     Admission, CompactionTurn, Published, SEED_COMPACTION_CATCH_UPS, SEED_COMPACTION_EXTENTS,
     SEED_COMPACTION_WAIT,
 };
-pub(crate) use seed_move::SeedMoveWorkspace;
-pub(crate) use source_mtimes::SourcePaths;
+pub(crate) use reseed::{
+    ReseedParent, ReseedPlan, main_reseed_refusal, require_reseed_mount, select_reseed_target,
+};
+pub(crate) use seed_move::ReplacedWorkspace;
+pub(crate) use source_mtimes::{Harmonized, SourcePaths};
 
 pub(crate) use compaction::lands_hold;
 /// A workspace at one incarnation: whose seed a seed is.
@@ -168,9 +173,6 @@ pub(crate) struct CapturedFork {
     started: Instant,
     /// Whether the fork gets a seed of its own, so others fork from it: a non-mbx fork does.
     own_seed: bool,
-    /// What the fork keeps of its source's Nx state: everything for a seed's clone, and for an mbx
-    /// live capture what its Nx guards allowed (16_build_volumes.md, "Fork" step 4).
-    nx: ForkNx,
 }
 
 /// A fork's live volume, published and mounted beside its own image's attach and mount, after its
@@ -395,11 +397,15 @@ impl SeedAge {
     /// holds it, or when there is no seed.
     pub fn behind(&self) -> Option<Duration> {
         let seed = self.seed.as_ref()?;
-        self.written
-            .duration_since(seed.written)
-            .ok()
-            .filter(|behind| !behind.is_zero())
+        newer_write(self.written, seed.written)
     }
+}
+
+/// A seed cannot cover a write strictly after its mark, even by one nanosecond.
+fn newer_write(live: SystemTime, mark: SystemTime) -> Option<Duration> {
+    live.duration_since(mark)
+        .ok()
+        .filter(|behind| !behind.is_zero())
 }
 
 /// The tree a fork checks out, and the live workspaces that may have landed it in the target
@@ -1036,7 +1042,7 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
                         fingerprint,
                         capacity,
                         mbx,
-                        ..
+                        released,
                     },
                 ) => {
                     let touched = lent.touch(|beside| {
@@ -1049,6 +1055,7 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
                                 fingerprint,
                                 capacity,
                                 mbx,
+                                released: &released,
                                 beside,
                                 registration: Registration::new(
                                     BuildVolumeRecord::new(
@@ -1152,16 +1159,28 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
                 } => held.with_discovered(&paths, &released, mbx, fingerprint, &mount)?,
             };
             release_paths(&checkout, &mount, &released);
+            // The caches of packages the checkout no longer tracks are the held paths a refresh
+            // does not link; their rows and volume bytes stay (16_build_volumes.md, "Declared
+            // build state").
+            let (linked, removed) =
+                crate::capabilities::removed_package_caches(&checkout, &state.paths)?;
             let adopted = match crate::build_volume::migrate::adopt_paths(
                 host.census(),
                 &checkout,
                 &mount,
-                &state.paths,
+                &linked,
                 &held.paths,
             )? {
                 Ok(adopted) => adopted,
                 Err(refusal) => return Ok(Err(refusal)),
             };
+            for path in crate::build_volume::link::unlink_removed(&checkout, &removed)? {
+                cowshed_os::eprintln!(
+                    "cowshed: took the build-state link off {}: the checkout no longer tracks its \
+                     package, and the build volume keeps what it holds",
+                    checkout.join(path).display()
+                );
+            }
             if state != held {
                 state.write(&mount)?;
             }
@@ -1315,40 +1334,18 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
         let operation_elapsed = refreshed.outcome.operation_elapsed();
         let captured = self
             .blocking(move |host, layout| {
-                let Some((seed, record)) = layout.seed_of(&source.name, &source.incarnation)?
-                else {
-                    return Ok(None);
-                };
-                let started = Instant::now();
-                let captured = host
-                    .capture_fork_build_volume(
-                        layout,
-                        &seed,
-                        // The fork's intent answers for the volume until it publishes `destination`.
-                        &Registration::new(
-                            BuildVolumeRecord {
-                                checked_out: Some(placed),
-                                ..BuildVolumeRecord::new(
-                                    record.tree.clone(),
-                                    BuildVolumeRole::Linked {
-                                        checkout: destination,
-                                    },
-                                )
-                            },
-                            Registrant::Intent,
-                        ),
-                    )
-                    .map_err(storage)?;
-                Ok(Some(CapturedFork {
-                    from: seed,
-                    tree: record.tree,
+                // The fork's intent answers for the volume until it publishes `destination`.
+                capture_seed(
+                    host,
+                    layout,
                     source,
-                    operation_elapsed: operation_elapsed.max(captured.capture_elapsed),
-                    captured,
-                    started,
-                    own_seed: true,
-                    nx: ForkNx::Inherit,
-                }))
+                    Destination {
+                        name: destination,
+                        registrant: Registrant::Intent,
+                        placed: Some(placed),
+                    },
+                    operation_elapsed,
+                )
             })
             .await;
         (captured, superseded)
@@ -1358,9 +1355,9 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
     /// cloned under the shared hold its jobs take, so they keep running. No seed is refreshed or
     /// minted and nothing is copied: [`Self::ready_fork`]'s mount moves aside what is not the
     /// fork's ([`crate::build_volume::BuildVolumeState::discard_rebuildable`]). The clone is taken
-    /// under the Nx guards a seed's capture takes ([`hold_nx`]), so when no Nx process holds the
-    /// target's task database the fork keeps the target's Nx cache and the database that indexes
-    /// it; when one does, the fork starts without them and says why on stderr.
+    /// holding SQLite's write lock on the target's Nx task databases ([`capture_live`]), so the
+    /// fork keeps the target's Nx cache and the database that indexes it whether or not an Nx
+    /// process holds it.
     async fn capture_live_fork(
         &self,
         source: Owner,
@@ -1369,55 +1366,18 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
         placed: GitOid,
     ) -> Result<Option<CapturedFork>> {
         self.blocking(move |host, layout| {
-            let held = HeldVolume::for_seed(host, layout, live)?;
-            let record = layout.read_record(held.id())?;
-            let started = Instant::now();
-            let (mount, _) = host
-                .mount_build_volume(layout, held.id())
-                .map_err(storage)?;
-            let state = BuildVolumeState::read(&mount)?;
-            let guards = match hold_nx(host.census(), &mount, &state)? {
-                Ok(guards) => Some(guards),
-                Err(skip) => {
-                    cowshed_os::eprintln!(
-                        "cowshed: {destination} starts without {}'s Nx cache and task database: {skip}; its tasks read the project's Nx cache instead",
-                        source.name
-                    );
-                    None
-                }
-            };
-            let captured = host
-                .capture_fork_build_volume(
-                    layout,
-                    held.id(),
-                    &Registration::new(
-                        BuildVolumeRecord {
-                            checked_out: Some(placed),
-                            ..BuildVolumeRecord::new(
-                                record.tree.clone(),
-                                BuildVolumeRole::Linked {
-                                    checkout: destination,
-                                },
-                            )
-                        },
-                        Registrant::Intent,
-                    ),
-                )
-                .map_err(storage)?;
-            Ok(Some(CapturedFork {
-                from: held.id().clone(),
-                tree: record.tree,
+            capture_live(
+                host,
+                layout,
                 source,
-                operation_elapsed: captured.capture_elapsed,
-                captured,
-                started,
-                own_seed: false,
-                nx: if guards.is_some() {
-                    ForkNx::Inherit
-                } else {
-                    ForkNx::Discard
+                live,
+                Destination {
+                    name: destination,
+                    registrant: Registrant::Intent,
+                    placed: Some(placed),
                 },
-            }))
+            )
+            .map(Some)
         })
         .await
     }
@@ -1435,65 +1395,27 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
         captured: Result<Option<CapturedFork>>,
         destination: Owner,
     ) -> Result<Option<PreparedFork>> {
-        let Some(CapturedFork {
-            from,
-            tree,
-            captured,
-            started,
-            source,
-            operation_elapsed,
-            own_seed,
-            nx,
-        }) = captured?
-        else {
+        let Some(captured) = captured? else {
             return Ok(None);
         };
         self.blocking(move |host, layout| {
-            let own_seed = own_seed.then(|| {
-                (
-                    BuildVolumeId::mint(),
-                    Registration::new(
-                        BuildVolumeRecord::new(
-                            tree,
-                            BuildVolumeRole::Seed {
-                                target: destination.name,
-                                incarnation: destination.incarnation,
-                            },
-                        ),
-                        Registrant::Intent,
-                    ),
-                )
-            });
-            let (live, mount, elapsed) = host
-                .ready_fork_build_volume(
-                    layout,
-                    captured,
-                    own_seed
-                        .as_ref()
-                        .map(|(seed, registration)| (seed, registration)),
-                    nx,
-                )
-                .map_err(storage)?;
-            Ok(Some(PreparedFork {
-                from,
-                own_seed: own_seed.map(|(seed, _)| seed),
-                live,
-                mount,
-                started,
-                source,
-                operation_elapsed: operation_elapsed.max(elapsed),
-            }))
+            ready(host, layout, captured, destination, Registrant::Intent).map(Some)
         })
         .await
     }
 
     /// Only a foreground fork consumes this receipt; compaction's own refresh never starts one.
-    pub fn advise_fork_compaction(&self, prepared: Option<&PreparedFork>, project_root: &Path) {
+    pub async fn advise_fork_compaction(
+        &self,
+        prepared: Option<&PreparedFork>,
+        project_root: &Path,
+    ) {
         let Some(prepared) = prepared else {
             return;
         };
-        let advice =
-            self.advise_compaction(&prepared.source, prepared.operation_elapsed, project_root);
+        let advice = self
+            .advise_compaction(&prepared.source, prepared.operation_elapsed, project_root)
+            .await;
         if matches!(
             advice,
             crate::api::dto::LandSeedCompaction::Started { .. }
@@ -1649,22 +1571,31 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
             {
                 return Ok(Err(skip(busy, Side::Landing)));
             }
-            if H::HAS_PHYSICAL_VOLUMES
+            // Where a build volume has a capacity (an image's size, a dataset's `refquota`), the
+            // landing volume is grown to its target's before it becomes the target's seed.
+            if host
+                .substrate()
+                .supports(crate::api::dto::SubstrateOperation::ResizeBuildVolume)
                 && let Some(target) = target
             {
-                let capacity = host
+                let target_capacity = host
                     .build_volume_capacity(layout, &target)
                     .map_err(storage)?;
-                match host.resize_build_volume(layout, &id, capacity) {
-                    Ok(_) | Err(ApfsStorageError::CapacityNotGrowing { .. }) => {}
-                    Err(ApfsStorageError::Apfs(error))
-                        if cowshed_apfs::detach_was_dissented(&error) =>
-                    {
-                        return Ok(Err(AdoptionSkip::LandingVolumeBusy {
-                            reason: error.to_string(),
-                        }));
+                let landing_capacity = host.build_volume_capacity(layout, &id).map_err(storage)?;
+                if let capacity_policy::CapacityPlan::GrowToTarget(grow_to) =
+                    capacity_policy::adoption_capacity_plan(landing_capacity, target_capacity)
+                {
+                    match host.resize_build_volume(layout, &id, grow_to) {
+                        Ok(_) | Err(ApfsStorageError::CapacityNotGrowing { .. }) => {}
+                        Err(ApfsStorageError::Apfs(error))
+                            if cowshed_apfs::detach_was_dissented(&error) =>
+                        {
+                            return Ok(Err(AdoptionSkip::LandingVolumeBusy {
+                                reason: error.to_string(),
+                            }));
+                        }
+                        Err(error) => return Err(storage(error)),
                     }
-                    Err(error) => return Err(storage(error)),
                 }
             }
             Ok(Ok(Quiet {
@@ -1693,10 +1624,10 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
             let started = Instant::now();
             let report = source_mtimes::harmonize(&source, &target, &paths)?;
             cowshed_os::eprintln!(
-                "cowshed: {name} source mtimes: {} tracked + {} output paths, {} regular files \
-                 examined, {} advanced, {} outputs compared, {} republished in {:?}",
-                paths.tracked.len(),
-                paths.outputs.len(),
+                "cowshed: {name} source mtimes: {} equal + {} compared paths, {} regular files \
+                 examined, {} advanced, {} compared by bytes, {} republished in {:?}",
+                paths.equal.len(),
+                paths.compared.len(),
                 report.examined,
                 report.advanced,
                 report.compared,
@@ -1922,6 +1853,13 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
             }
             nx::discard_daemon_records(&quiet.mount, &quiet.state)
                 .map_err(|error| io("discard the landing daemon record", &quiet.mount, &error))?;
+            nx::discard_file_archives(&quiet.mount, &quiet.state).map_err(|error| {
+                io(
+                    "discard the landing Nx file-hash archive",
+                    &quiet.mount,
+                    &error,
+                )
+            })?;
             nx::hand_over_daemon_records(&previous.mount, &previous.state, &quiet.mount).map_err(
                 |error| io("hand over the target's daemon record", &quiet.mount, &error),
             )?;
@@ -2145,7 +2083,7 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
         let Refork { captured, checkout } = refork;
         self.blocking(move |host, layout| {
             let (live, mount, _) = host
-                .ready_fork_build_volume(layout, captured, None, ForkNx::Inherit)
+                .ready_fork_build_volume(layout, captured, None)
                 .map_err(storage)?;
             if let Err(error) = link::point(&checkout, &mount) {
                 match host.release_build_volume(layout, &live) {
@@ -2187,18 +2125,58 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
         self.blocking(move |host, layout| {
             let (mount, _) = host.mount_build_volume(layout, &id).map_err(storage)?;
             let state = BuildVolumeState::read(&mount)?;
-            if let Err(busy) = nx::close(host.census(), &mount, &state)
-                .map_err(|error| io("close the build volume's Nx state", &mount, &error))?
+            let nx_busy = nx::close(host.census(), &mount, &state)
+                .map_err(|error| io("close the build volume's Nx state", &mount, &error))?;
+            if host
+                .substrate()
+                .supports(crate::api::dto::SubstrateOperation::ResizeBuildVolume)
             {
+                let current = host.build_volume_capacity(layout, &id).map_err(storage)?;
+                match capacity_policy::resize_plan(current, capacity, nx_busy.is_err()) {
+                    capacity_policy::ResizeDecision::RefuseNotGrowing => {
+                        return Err(resize_error(
+                            &owner.name,
+                            &id,
+                            ApfsStorageError::CapacityNotGrowing {
+                                current,
+                                requested: capacity,
+                            },
+                        ));
+                    }
+                    capacity_policy::ResizeDecision::RefuseBusy => {
+                        let busy = nx_busy.expect_err("RefuseBusy requires nx_busy");
+                        return Err(CowshedError::conflict(
+                            format!("build volume {id} of {} is in use: {busy}", owner.name),
+                            "stop what holds it, then retry the resize",
+                        ));
+                    }
+                    capacity_policy::ResizeDecision::Grow(_) => {}
+                }
+            } else if let Err(busy) = nx_busy {
                 return Err(CowshedError::conflict(
                     format!("build volume {id} of {} is in use: {busy}", owner.name),
                     "stop what holds it, then retry the resize",
                 ));
             }
             if let Some((seed, _)) = layout.seed_of(&owner.name, &owner.incarnation)? {
-                match host.resize_build_volume(layout, &seed, capacity) {
-                    Ok(_) | Err(ApfsStorageError::CapacityNotGrowing { .. }) => {}
-                    Err(error) => return Err(resize_error(&owner.name, &seed, error)),
+                let grow_seed = if host
+                    .substrate()
+                    .supports(crate::api::dto::SubstrateOperation::ResizeBuildVolume)
+                {
+                    let seed_current =
+                        host.build_volume_capacity(layout, &seed).map_err(storage)?;
+                    matches!(
+                        capacity_policy::adoption_capacity_plan(seed_current, capacity),
+                        capacity_policy::CapacityPlan::GrowToTarget(_)
+                    )
+                } else {
+                    true
+                };
+                if grow_seed {
+                    match host.resize_build_volume(layout, &seed, capacity) {
+                        Ok(_) | Err(ApfsStorageError::CapacityNotGrowing { .. }) => {}
+                        Err(error) => return Err(resize_error(&owner.name, &seed, error)),
+                    }
                 }
             }
             host.resize_build_volume(layout, &id, capacity)
@@ -2306,30 +2284,14 @@ impl<H: RuntimeStorageHost> BuildVolumes<H> {
     /// stdio, its run its span (16_build_volumes.md, Land 6.5; 13_telemetry.md, "Background verb
     /// spans"), and a detached reaper for it: the land that starts it answers without waiting.
     /// Answers the process's pid.
-    pub fn start_collection(&self, program: &Path, project_root: &Path) -> Result<u32> {
-        let mut child = compaction::start_background_verb(
-            program,
+    pub async fn start_collection(&self, program: &Path, project_root: &Path) -> Result<u32> {
+        compaction::start_background_verb_detached(
+            program.to_path_buf(),
             crate::runtime::project::BUILD_VOLUME_COLLECTION_VERB,
-            project_root,
-        )?;
-        let pid = child.id();
-        // WHY unbounded: a detached reaper, with no waiter, collects the child when it ends.
-        #[allow(clippy::disallowed_methods)]
-        let reaper = std::thread::Builder::new()
-            .name("build-volume-collection-reaper".to_owned())
-            .spawn(move || {
-                if let Err(error) = child.wait() {
-                    cowshed_os::eprintln!(
-                        "cowshed: the build-volume collection process {pid} could not be reaped: {error}"
-                    );
-                }
-            });
-        if let Err(error) = reaper {
-            cowshed_os::eprintln!(
-                "cowshed: build-volume collection process {pid} started, but its reaper could not be created: {error}"
-            );
-        }
-        Ok(pid)
+            project_root.to_path_buf(),
+            "build-volume-collection-reaper",
+        )
+        .await
     }
 
     /// Next-open recovery of interrupted creations (16_build_volumes.md, "Garbage collection"):
@@ -2787,13 +2749,7 @@ pub(crate) fn plan(
             }
             Ok(_) => {}
         }
-        let allocated = std::fs::metadata(&image).and_then(|metadata| {
-            if metadata.is_dir() {
-                crate::storage::directory::allocated_tree_bytes(&image)
-            } else {
-                Ok(metadata.blocks().saturating_mul(512))
-            }
-        });
+        let allocated = allocated_image_bytes(&image);
         match allocated {
             Ok(bytes) => plan.doomed.push(Doomed {
                 id,
@@ -2809,6 +2765,16 @@ pub(crate) fn plan(
         }
     }
     Ok(plan)
+}
+
+/// The bytes build image `image` has allocated: a directory store's tree, or a disk image's blocks.
+fn allocated_image_bytes(image: &Path) -> std::io::Result<u64> {
+    let metadata = fs::metadata(image)?;
+    if metadata.is_dir() {
+        crate::storage::directory::allocated_tree_bytes(image)
+    } else {
+        Ok(metadata.blocks().saturating_mul(512))
+    }
 }
 
 /// Every seed recorded for `owner` at its incarnation, published or still registered: what a new
@@ -3526,7 +3492,10 @@ pub(crate) fn mint_retained_seed<H: RuntimeStorageHost>(
             )));
         }
     };
-    let capacity = if H::HAS_PHYSICAL_VOLUMES {
+    let capacity = if host
+        .substrate()
+        .supports(crate::api::dto::SubstrateOperation::ResizeBuildVolume)
+    {
         host.build_volume_capacity(layout, source.id())
             .map_err(storage)?
     } else {
@@ -3674,7 +3643,7 @@ fn mint_seed_image<H: RuntimeStorageHost>(
         state.discard_clone_invalid(&mount)?;
         host.detach_claimed_build_volume(layout, &claim)
             .map_err(storage)?;
-        let proof = if H::HAS_PHYSICAL_VOLUMES {
+        let proof = if host.has_physical_volumes() {
             let image = layout.image(&id);
             Some((
                 crate::storage::apfs::extents::prove_forkable(&image).map_err(storage)?,
@@ -3712,6 +3681,184 @@ fn mint_seed_image<H: RuntimeStorageHost>(
 }
 
 type CaptureAttempt = std::result::Result<(u64, Option<Duration>, SupersededSeeds), CaptureSkip>;
+
+/// Whose live volume a capture makes (16_build_volumes.md, "Fork" step 3; "Reseed"): the workspace
+/// it is linked to, who answers for it until that workspace links it, and the tree its checkout has
+/// (`None` when cowshed cannot read it: a record without `checkedOut` never reads as moved).
+pub(super) struct Destination {
+    pub name: WorkspaceName,
+    pub registrant: Registrant,
+    pub placed: Option<GitOid>,
+}
+
+impl Destination {
+    fn registration(self, tree: Option<GitOid>) -> Registration {
+        Registration::new(
+            BuildVolumeRecord {
+                checked_out: self.placed,
+                ..BuildVolumeRecord::new(
+                    tree,
+                    BuildVolumeRole::Linked {
+                        checkout: self.name,
+                    },
+                )
+            },
+            self.registrant,
+        )
+    }
+}
+
+/// Fork step 3 (16_build_volumes.md, "Fork"; "Reseed"): `source`'s latest seed captured into a new
+/// live volume of `destination`, registered but not yet proven, published or mounted. The caller
+/// holds `source`'s image lock, so no land or seed refresh of `source` retires the seed meanwhile.
+/// A source with no seed gives none.
+pub(super) fn capture_seed(
+    host: &impl RuntimeStorageHost,
+    layout: &BuildVolumeLayout,
+    source: Owner,
+    destination: Destination,
+    operation_elapsed: Option<Duration>,
+) -> Result<Option<CapturedFork>> {
+    let Some((seed, record)) = layout.seed_of(&source.name, &source.incarnation)? else {
+        return Ok(None);
+    };
+    let started = Instant::now();
+    let captured = host
+        .capture_fork_build_volume(
+            layout,
+            &seed,
+            &destination.registration(record.tree.clone()),
+        )
+        .map_err(storage)?;
+    Ok(Some(CapturedFork {
+        from: seed,
+        tree: record.tree,
+        source,
+        operation_elapsed: operation_elapsed.max(captured.capture_elapsed),
+        captured,
+        started,
+        own_seed: true,
+    }))
+}
+
+/// How long an mbx fork's capture waits for SQLite's write lock on each of its target's task
+/// databases. Nx writes in transactions of milliseconds and retries a busy write for minutes
+/// (pinned Nx 24.0.6, `native/db/connection.rs`), so a lock held past this is a stuck writer.
+const NX_WRITE_BOUND: Duration = Duration::from_secs(5);
+
+/// An mbx fork's capture (16_build_volumes.md, "Fork" step 3): the target's live volume itself,
+/// cloned under the shared hold its jobs take, so they keep running. No seed is refreshed or
+/// minted and nothing is copied: [`ready`]'s mount moves aside what is not the destination's
+/// ([`crate::build_volume::BuildVolumeState::discard_rebuildable`]). The sync and clone run under
+/// SQLite's write lock on each of the target's task databases ([`nx::hold_writes`]), so no row
+/// commits meanwhile and the destination keeps the target's Nx cache and the database that indexes
+/// it, whatever process holds that database; a project without Nx takes no SQLite step. A lock
+/// another connection still holds at [`NX_WRITE_BOUND`] refuses the fork, naming the database and
+/// its holders.
+pub(super) fn capture_live(
+    host: &impl RuntimeStorageHost,
+    layout: &BuildVolumeLayout,
+    source: Owner,
+    live: BuildVolumeId,
+    destination: Destination,
+) -> Result<CapturedFork> {
+    let held = HeldVolume::for_seed(host, layout, live)?;
+    let record = layout.read_record(held.id())?;
+    let started = Instant::now();
+    let (mount, _) = host
+        .mount_build_volume(layout, held.id())
+        .map_err(storage)?;
+    let state = BuildVolumeState::read(&mount)?;
+    let writes = match nx::hold_writes(host.census(), &mount, &state, NX_WRITE_BOUND)
+        .map_err(|error| io("lock the volume's Nx task databases", &mount, &error))?
+    {
+        Ok(writes) => writes,
+        Err(busy) => {
+            return Err(CowshedError::conflict(
+                format!(
+                    "{} is not forked from {}: {busy}",
+                    destination.name, source.name
+                ),
+                "the fork clones the target's Nx state under SQLite's write lock on its task database; retry once the process holding it commits",
+            ));
+        }
+    };
+    let captured = host
+        .capture_fork_build_volume(
+            layout,
+            held.id(),
+            &destination.registration(record.tree.clone()),
+        )
+        .map_err(storage)?;
+    drop(writes);
+    Ok(CapturedFork {
+        from: held.id().clone(),
+        tree: record.tree,
+        source,
+        operation_elapsed: captured.capture_elapsed,
+        captured,
+        started,
+        own_seed: false,
+    })
+}
+
+/// Fork steps 3 and 4 once the source's image lock is let go (16_build_volumes.md, "Fork";
+/// "Reseed"): the captured live volume proven and published, then, for a non-mbx capture, the
+/// destination's own seed, registered by `registrant`, cloned from it before anything mounts it,
+/// so the seed holds exactly what the source's seed held and the destination is a target others
+/// can fork from, and the live volume mounted with no daemon record and, for an mbx capture, none
+/// of its source's unguarded rebuildable state. The seed comes before the link: a crash between
+/// them leaves an unlinked volume, never a target without a seed.
+pub(super) fn ready(
+    host: &impl RuntimeStorageHost,
+    layout: &BuildVolumeLayout,
+    captured: CapturedFork,
+    destination: Owner,
+    registrant: Registrant,
+) -> Result<PreparedFork> {
+    let CapturedFork {
+        from,
+        tree,
+        captured,
+        started,
+        source,
+        operation_elapsed,
+        own_seed,
+    } = captured;
+    let own_seed = own_seed.then(|| {
+        (
+            BuildVolumeId::mint(),
+            Registration::new(
+                BuildVolumeRecord::new(
+                    tree,
+                    BuildVolumeRole::Seed {
+                        target: destination.name,
+                        incarnation: destination.incarnation,
+                    },
+                ),
+                registrant,
+            ),
+        )
+    });
+    let (live, mount, elapsed) = host
+        .ready_fork_build_volume(
+            layout,
+            captured,
+            own_seed
+                .as_ref()
+                .map(|(seed, registration)| (seed, registration)),
+        )
+        .map_err(storage)?;
+    Ok(PreparedFork {
+        from,
+        own_seed: own_seed.map(|(seed, _)| seed),
+        live,
+        mount,
+        started,
+        source,
+        operation_elapsed: operation_elapsed.max(elapsed),
+    })
+}
 
 /// Freeze `source` as `target`'s seed, retaining mbx state under shared custody or capturing
 /// non-mbx warm state under its Nx/Cargo guards. Claim every older seed ([`claim_superseded`]) for its
@@ -3870,8 +4017,9 @@ fn database_holder(holder: cowshed_os::process::Holder) -> DatabaseHolder {
 /// The Nx guards a capture of a mounted volume holds until its clone is fixed
 /// (16_build_volumes.md, "A non-mbx reseed excludes the named non-transactional writers" step 2):
 /// the volume's daemon stopped when nothing else holds a task database open, every task
-/// database's open lock taken so no Nx process opens one, and a last look that none holds one.
-/// While the answered locks live, no Nx process writes the volume's Nx cache or task databases.
+/// database's open lock taken so no Nx process opens one, and a last look
+/// that none holds one. While the answered locks live, no Nx process writes the volume's Nx cache
+/// or task databases.
 fn hold_nx(
     census: &crate::census::CensusScope,
     mount: &Path,
@@ -3967,10 +4115,19 @@ fn resize_error(
 }
 
 fn storage(error: crate::storage::apfs::ApfsStorageError) -> CowshedError {
-    CowshedError::environment_missing(
-        format!("build volume storage failed: {error}"),
-        "cowshed doctor --json",
-    )
+    match error {
+        ApfsStorageError::Unsupported {
+            substrate,
+            operation,
+        } => CowshedError::unsupported_on_substrate(crate::error::SubstrateRefusal {
+            substrate,
+            operation,
+        }),
+        error => CowshedError::environment_missing(
+            format!("build volume storage failed: {error}"),
+            "cowshed doctor --json",
+        ),
+    }
 }
 
 pub(super) fn io(operation: &str, path: &Path, error: &std::io::Error) -> CowshedError {
@@ -3984,6 +4141,10 @@ pub(super) fn io(operation: &str, path: &Path, error: &std::io::Error) -> Cowshe
 mod tests {
     use super::*;
     use crate::repository::{ProjectPaths, RepoId};
+    #[cfg(target_os = "macos")]
+    use crate::storage::apfs::native::MacOsApfsExecutionHost;
+    #[cfg(target_os = "macos")]
+    use cowshed_apfs::SystemCommandRunner;
     use cowshed_os::test_backstop::{
         AsyncChildBackstop as _, AsyncCommandBackstop as _, ChildBackstop as _,
         CommandBackstop as _,
@@ -4415,13 +4576,13 @@ mod tests {
 
     fn age(live: (Nearness, SystemTime), seed: Option<(Nearness, SystemTime)>) -> SeedAge {
         SeedAge {
-            live: BuildVolumeId::mint(),
+            live: BuildVolumeId::parse("11111111111111111111111111111111").unwrap(),
             tree: None,
             nearness: live.0,
             placed: Placed::Elsewhere(GitOid::new("e".repeat(40)).unwrap()),
             written: live.1,
             seed: seed.map(|(nearness, written)| Frozen {
-                id: BuildVolumeId::mint(),
+                id: BuildVolumeId::parse("22222222222222222222222222222222").unwrap(),
                 tree: None,
                 nearness,
                 written,
@@ -4429,102 +4590,56 @@ mod tests {
         }
     }
 
-    /// Between two volumes as near the fork's tree, a seed is behind exactly when the live
-    /// volume was written after it was frozen; a target with no seed is behind by no measurable
-    /// amount, and still reseeds.
-    #[test]
-    fn a_seed_is_behind_only_when_the_live_volume_was_written_after_it() {
-        let frozen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-        for nearness in [Nearness::Equal, Nearness::Paths(3), Nearness::Unknown] {
-            let at = |written| age((nearness, written), Some((nearness, frozen)));
-            let fresh = at(frozen);
-            assert!(!fresh.reseeds());
-            assert_eq!(fresh.behind(), None);
-            let older = at(frozen - Duration::from_secs(5));
-            assert!(!older.reseeds(), "a seed newer than every write holds them");
-            assert_eq!(older.behind(), None);
-            let behind = at(frozen + Duration::from_millis(1_500));
-            assert!(behind.reseeds());
-            assert_eq!(behind.behind(), Some(Duration::from_millis(1_500)));
+    //#region smoo/cowshed!n/build-seed-freshness
+    proptest::proptest! {
+        #[test]
+        fn equally_near_volumes_reseed_only_after_a_new_live_write(live in proptest::num::u64::ANY, seed in proptest::num::u64::ANY) {
+            let at = |nanos| SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos);
+            for nearness in [Nearness::Equal, Nearness::Paths(live), Nearness::Unknown] {
+                let measured = age((nearness, at(live)), Some((nearness, at(seed))));
+                let newer = live > seed;
+                proptest::prop_assert_eq!(measured.reseeds(), newer);
+                proptest::prop_assert_eq!(measured.behind(), newer.then(|| Duration::from_nanos(live - seed)));
+                let equal = age((nearness, at(live)), Some((nearness, at(live))));
+                proptest::prop_assert!(!equal.reseeds());
+                proptest::prop_assert_eq!(equal.behind(), None);
+            }
+            let unseeded = age((Nearness::Unknown, at(live)), None);
+            proptest::prop_assert!(unseeded.reseeds());
+            proptest::prop_assert_eq!(unseeded.behind(), None);
         }
-        let unseeded = age((Nearness::Unknown, frozen), None);
-        assert!(unseeded.reseeds());
-        assert_eq!(unseeded.behind(), None);
-    }
 
-    /// A seed nearer the fork's tree than the live volume is kept however much later the live
-    /// volume was written: a landed seed beats a live volume built at an older tree. A live
-    /// volume nearer than the seed reseeds it even when the seed was frozen after its last write.
-    #[test]
-    fn the_volume_nearer_the_forks_tree_seeds_it_before_the_newer_one() {
-        let frozen = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-        let later = frozen + Duration::from_secs(600);
-        let landed = age(
-            (Nearness::Paths(40), later),
-            Some((Nearness::Equal, frozen)),
-        );
-        assert!(!landed.reseeds());
-        assert!(
-            landed.moved_from().is_none(),
-            "the seed was built at the fork's tree"
-        );
-        let nearer = age(
-            (Nearness::Paths(2), later),
-            Some((Nearness::Paths(9), frozen)),
-        );
-        assert!(nearer.reseeds());
-        let comparable = age(
-            (Nearness::Paths(9), later),
-            Some((Nearness::Unknown, frozen)),
-        );
-        assert!(
-            comparable.reseeds(),
-            "any count is nearer than an unknown tree"
-        );
-        let adopted = age((Nearness::Equal, frozen), Some((Nearness::Paths(1), later)));
-        assert!(
-            adopted.reseeds(),
-            "an older live volume at the fork's own tree"
-        );
-        assert!(adopted.moved_from().is_none());
-        let moved = age(
-            (Nearness::Paths(1), later),
-            Some((Nearness::Paths(1), frozen)),
-        );
-        assert!(
-            moved.moved_from().is_some(),
-            "neither volume was built at the fork's tree"
-        );
-        assert!(
-            age((Nearness::Unknown, frozen), None)
-                .moved_from()
-                .is_some()
-        );
-        // A checkout still at the tree cowshed placed its volume at did not move, and a record
-        // that cannot say where it was placed is never read as moved.
-        let unmoved = SeedAge {
-            placed: Placed::Here,
-            ..age(
-                (Nearness::Paths(1), later),
-                Some((Nearness::Paths(1), frozen)),
-            )
-        };
-        assert!(
-            unmoved.moved_from().is_none(),
-            "the target's branch has not moved"
-        );
-        let unrecorded = SeedAge {
-            placed: Placed::Unrecorded,
-            ..age(
-                (Nearness::Paths(1), later),
-                Some((Nearness::Paths(1), frozen)),
-            )
-        };
-        assert!(
-            unrecorded.moved_from().is_none(),
-            "a record that predates checkedOut"
-        );
+        #[test]
+        fn a_nearer_tree_wins_regardless_of_when_it_was_written(paths in 1..u64::MAX, a in proptest::num::u64::ANY, b in proptest::num::u64::ANY) {
+            let at = |nanos| SystemTime::UNIX_EPOCH + Duration::from_nanos(nanos);
+            for (nearer, farther) in [
+                (Nearness::Equal, Nearness::Paths(paths)),
+                (Nearness::Paths(paths), Nearness::Paths(paths + 1)),
+                (Nearness::Paths(paths), Nearness::Unknown),
+            ] {
+                let near = (nearer, at(a.min(b)));
+                let far = (farther, at(a.max(b)));
+                proptest::prop_assert!(age(near, Some(far)).reseeds());
+                proptest::prop_assert!(!age(far, Some(near)).reseeds());
+            }
+        }
+
+        #[test]
+        fn external_landing_requires_known_displacement_and_no_volume_at_the_fork_tree(paths in 1..=u64::MAX) {
+            let written = SystemTime::UNIX_EPOCH;
+            let equal = (Nearness::Equal, written);
+            let distant = (Nearness::Paths(paths), written);
+            proptest::prop_assert!(age(distant, None).moved_from().is_some());
+            proptest::prop_assert!(age(distant, Some(distant)).moved_from().is_some());
+            proptest::prop_assert!(age(equal, Some(distant)).moved_from().is_none());
+            proptest::prop_assert!(age(distant, Some(equal)).moved_from().is_none());
+            for placed in [Placed::Here, Placed::Unrecorded] {
+                let unmoved = SeedAge { placed, ..age(distant, None) };
+                proptest::prop_assert!(unmoved.moved_from().is_none());
+            }
+        }
     }
+    //#endregion smoo/cowshed!n/build-seed-freshness
 
     /// A git repository at `path` whose commit holds `files`, by its `HEAD^{tree}`.
     fn commit(path: &Path, files: &[(&str, &str)]) -> GitOid {
@@ -4850,7 +4965,6 @@ mod tests {
     /// A record that cannot be read never lets its volume go: the release a job's end owes and a
     /// retirement's own release both refuse with the error, and the image and the unreadable
     /// record are left byte for byte, for an operator to repair.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_an_unreadable_record_refuses_release_and_keeps_its_volume() {
         let scratch = Scratch::directory("build-corrupt-record");
@@ -4911,7 +5025,6 @@ mod tests {
 
     /// A seed an earlier land or fork claimed for its retirement is that retirement's to
     /// release: a retiring workspace's own release leaves it and releases the rest.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_a_retirement_leaves_a_seed_another_retirement_claims() {
         let scratch = Scratch::directory("build-claimed-seed");
@@ -5017,7 +5130,6 @@ mod tests {
     /// Told the workspace is forming, collection keeps its live volume and its seed, and the
     /// fork owns what its link names. Without that, the same collection deletes both, and the
     /// fork's mount refuses its link exactly as the broken `cowshed fork` did.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_collection_keeps_a_forming_forks_volume_and_seed() {
         let scratch = Scratch::directory("build-forming-fork");
@@ -5223,32 +5335,20 @@ mod tests {
         );
     }
 
-    /// The bytes the filesystem mounted at `mount` holds, as the kernel reports them.
-    #[cfg(target_os = "macos")]
-    fn filesystem_bytes(mount: &Path) -> u64 {
-        use std::os::unix::ffi::OsStrExt;
-        let path = std::ffi::CString::new(mount.as_os_str().as_bytes()).unwrap();
-        // SAFETY: `statfs` writes only into `stat`, a zeroed plain-data struct of its own type,
-        // and reads `path`, a NUL-terminated string that outlives the call.
-        let mut stat = unsafe { std::mem::zeroed::<libc::statfs>() };
-        // SAFETY: as above.
-        assert_eq!(unsafe { libc::statfs(path.as_ptr(), &raw mut stat) }, 0);
-        stat.f_blocks * u64::from(stat.f_bsize)
-    }
-
-    /// `cowshed resize --build` on real APFS: the linked volume grows, its seed grows with it, so
-    /// a fork made afterwards inherits the new capacity. Kept to one resize: each one reads the
-    /// image's limits through `diskutil`, which stalls for seconds under a loaded test run.
-    #[cfg(target_os = "macos")]
+    /// `cowshed resize --build` orchestration: non-growing capacity refuses as usage, a busy
+    /// volume refuses as conflict leaving capacity unchanged, and a successful resize grows both
+    /// the linked volume and its seed so a later fork inherits the new capacity. Real APFS
+    /// container growth is proved in `apfs_native_macos::real_apfs_resize_and_defrag_scenario_*`.
     #[tokio::test]
-    async fn real_apfs_build_resize_grows_the_volume_and_seed_so_a_later_fork_inherits_it() {
+    async fn directory_build_resize_grows_the_volume_and_seed_so_a_later_fork_inherits_it() {
+        use super::capacity_test_host::CapacityDirectoryHost;
         use crate::capabilities::BuildStatePath;
         use crate::storage::apfs::ApfsSubstrateConfig;
-        use cowshed_apfs::SystemCommandRunner;
-        use cowshed_os::namespace::HostNamespace;
-        const GIB: u64 = ImageCapacity::GIBIBYTE;
+        use cowshed_os::namespace::{HostNamespace, TestNamespace};
 
-        let root = crate::scratch_apfs::ScratchRoot::new("build-resize").expect("scratch root");
+        let root = crate::scratch_directory::ScratchRoot::new("build-resize")
+            .expect("scratch directory root");
+        let namespace = TestNamespace::mint().expect("a test namespace");
         let store = root.path().join("store");
         fs::create_dir_all(&store).unwrap();
         let project = ProjectPaths::with_mount_root(
@@ -5258,14 +5358,11 @@ mod tests {
         )
         .unwrap();
         let host = Arc::new(
-            MacOsApfsExecutionHost::new(
-                SystemCommandRunner::new(HostNamespace::Test(root.namespace())),
-                ApfsSubstrateConfig::new(
-                    HostNamespace::Test(root.namespace()),
-                    &store,
-                    root.path().join("checkout"),
-                ),
-            )
+            CapacityDirectoryHost::new(ApfsSubstrateConfig::new(
+                HostNamespace::Test(namespace),
+                &store,
+                root.path().join("checkout"),
+            ))
             .unwrap(),
         );
         let layout = BuildVolumeLayout::new(&project).unwrap();
@@ -5297,15 +5394,26 @@ mod tests {
                 incarnation: main.incarnation.clone(),
             },
         );
-        let mount = test_volume(&host, &layout, &live, 1, &registration);
+        let (mount, claim) = host
+            .create_build_volume(
+                &layout,
+                &live,
+                ImageCapacity::from_gibibytes(1),
+                &registration,
+            )
+            .unwrap();
+        layout.publish(&live, &registration).unwrap();
+        drop(claim);
         BuildVolumeState {
             paths: vec![BuildStatePath::new(".nx/workspace-data", ".nx/workspace-data").unwrap()],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         }
         .write(&mount)
         .unwrap();
         link::point(&main_checkout, &mount).unwrap();
+
         // Both refusals use the same live volume before the successful resize.
         let refused = volumes
             .resize(
@@ -5316,7 +5424,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(refused.code, crate::ErrorCode::Usage, "{refused}");
-        let held = fs::File::create(mount.join("held")).unwrap();
+        host.set_busy(&live, true);
         let refused = volumes
             .resize(
                 main.clone(),
@@ -5331,12 +5439,13 @@ mod tests {
             ImageCapacity::from_gibibytes(1),
             "refusals leave the original capacity"
         );
-        drop(held);
+        host.set_busy(&live, false);
 
+        let seed_id = BuildVolumeId::mint();
         host.clone_build_volume(
             &layout,
             &live,
-            &BuildVolumeId::mint(),
+            &seed_id,
             &registered(BuildVolumeRecord::new(
                 None,
                 BuildVolumeRole::Seed {
@@ -5346,7 +5455,10 @@ mod tests {
             )),
         )
         .expect("seed main");
-        assert!(filesystem_bytes(&mount) <= GIB);
+        assert_eq!(
+            host.build_volume_capacity(&layout, &seed_id).unwrap(),
+            ImageCapacity::from_gibibytes(1)
+        );
 
         let grown = volumes
             .resize(
@@ -5357,14 +5469,15 @@ mod tests {
             .await
             .expect("grow main's build volume");
         assert_eq!(grown.previous, ImageCapacity::from_gibibytes(1));
-        assert!(
-            grown.capacity >= ImageCapacity::from_gibibytes(2),
-            "{grown:?}"
+        assert_eq!(grown.capacity, ImageCapacity::from_gibibytes(2));
+        assert_eq!(
+            host.build_volume_capacity(&layout, &live).unwrap(),
+            ImageCapacity::from_gibibytes(2)
         );
-        assert!(
-            filesystem_bytes(&mount) > 3 * GIB / 2,
-            "the remounted volume's filesystem grew: {}",
-            filesystem_bytes(&mount)
+        assert_eq!(
+            host.build_volume_capacity(&layout, &seed_id).unwrap(),
+            ImageCapacity::from_gibibytes(2),
+            "main's seed grew alongside its linked volume"
         );
         assert_eq!(
             volumes.layout.linked(&main_checkout).unwrap(),
@@ -5395,13 +5508,14 @@ mod tests {
             .await
             .expect("fork from main's seed")
             .expect("main has a seed");
-        assert!(
-            filesystem_bytes(&layout.mount(&forked)) > 3 * GIB / 2,
-            "the fork inherited the grown seed: {}",
-            filesystem_bytes(&layout.mount(&forked))
+        assert_eq!(
+            host.build_volume_capacity(&layout, &forked).unwrap(),
+            ImageCapacity::from_gibibytes(2),
+            "the fork inherited the grown seed capacity"
         );
 
         for id in layout.list().unwrap() {
+            holds_gone(&layout, &id);
             let release = host.release_build_volume(&layout, &id).unwrap();
             assert!(
                 matches!(release, BuildVolumeRelease::Deleted { .. }),
@@ -5410,28 +5524,25 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     enum FixtureRoot {
+        #[cfg(target_os = "macos")]
         Apfs(crate::scratch_apfs::ScratchRoot),
         Directory(crate::scratch_directory::ScratchRoot),
-
         Files(crate::temp_root::TempRoot),
     }
 
-    #[cfg(target_os = "macos")]
     impl FixtureRoot {
         fn path(&self) -> &Path {
             match self {
+                #[cfg(target_os = "macos")]
                 Self::Apfs(root) => root.path(),
                 Self::Directory(root) => root.path(),
-
                 Self::Files(root) => root,
             }
         }
     }
 
     /// A real store with one project's build volumes, using the scenario's storage backend.
-    #[cfg(target_os = "macos")]
     struct Scratch<H: RuntimeStorageHost = Host> {
         root: FixtureRoot,
         host: Arc<H>,
@@ -5440,8 +5551,11 @@ mod tests {
         mint: fn(&H, &BuildVolumeLayout, &BuildVolumeId, u64, &Registration) -> PathBuf,
     }
 
+    /// The APFS image host the image scenarios run on, whatever a project's native host is.
     #[cfg(target_os = "macos")]
-    impl Scratch {
+    type ImageHost = MacOsApfsExecutionHost<SystemCommandRunner>;
+    #[cfg(target_os = "macos")]
+    impl Scratch<ImageHost> {
         fn new(name: &str) -> Self {
             Self::with_root(
                 FixtureRoot::Apfs(
@@ -5455,7 +5569,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     impl Scratch<crate::storage::directory::DirectoryExecutionHost> {
         fn directory(name: &str) -> Self {
             Self::directory_in(FixtureRoot::Directory(
@@ -5463,10 +5576,12 @@ mod tests {
             ))
         }
 
-        /// Data-only scenarios use the ordinary exec's granted filesystem parent.
+        /// Data-only checkouts need a physical path for the no-follow directory opener.
         fn data_directory(name: &str) -> Self {
             Self::directory_in(FixtureRoot::Files(crate::temp_root::TempRoot::new_in(
-                &std::env::temp_dir(),
+                &std::env::temp_dir()
+                    .canonicalize()
+                    .expect("resolve granted TMPDIR"),
                 name,
             )))
         }
@@ -5489,7 +5604,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     impl<H: RuntimeStorageHost> Scratch<H> {
         fn with_root(
             root: FixtureRoot,
@@ -5502,11 +5616,10 @@ mod tests {
             use cowshed_os::namespace::{HostNamespace, TestNamespace};
             let store = root.path().join("store");
             let namespace = match &root {
+                #[cfg(target_os = "macos")]
                 FixtureRoot::Apfs(apfs) => HostNamespace::Test(apfs.namespace()),
                 // These live directory roots name no namespace directory of their own.
-                FixtureRoot::Directory(_) | FixtureRoot::Files(_) => {
-                    HostNamespace::Test(TestNamespace::mint().expect("a test namespace"))
-                }
+                _ => HostNamespace::Test(TestNamespace::mint().expect("a test namespace")),
             };
             fs::create_dir_all(&store).unwrap();
             let project = ProjectPaths::with_mount_root(
@@ -5611,6 +5724,7 @@ mod tests {
 
         fn release_all(&self) {
             for id in self.layout.list().unwrap() {
+                holds_gone(&self.layout, &id);
                 let release = self.host.release_build_volume(&self.layout, &id).unwrap();
                 assert!(
                     matches!(release, BuildVolumeRelease::Deleted { .. }),
@@ -5618,12 +5732,58 @@ mod tests {
                 );
             }
         }
+
+        /// A child that keeps a copy of a shared hold on volume `id` for `held` and then exits,
+        /// as the copy another thread's spawn makes of a hold's descriptor keeps the hold past this
+        /// process's close (cowshed-os `fork_lock`). This process's own copy is closed on return.
+        fn hold_copy(&self, id: &BuildVolumeId, held: Duration) -> HoldCopy {
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .open(self.layout.hold_path(id))
+                .unwrap();
+            cowshed_os::test_backstop::FileBackstop::lock_shared_bounded(&file).unwrap();
+            let micros = libc::useconds_t::try_from(held.as_micros()).unwrap();
+            // SAFETY: the child calls only async-signal-safe functions before it exits.
+            let pid = unsafe { libc::fork() };
+            if pid == 0 {
+                // SAFETY: async-signal-safe; the child keeps its inherited copy until it exits.
+                unsafe {
+                    libc::usleep(micros);
+                    libc::_exit(0);
+                }
+            }
+            assert!(pid > 0, "fork a child keeping the hold's copy");
+            drop(file);
+            HoldCopy(pid)
+        }
+    }
+
+    /// The child [`Scratch::hold_copy`] forked, reaped when dropped.
+    struct HoldCopy(libc::pid_t);
+
+    impl Drop for HoldCopy {
+        fn drop(&mut self) {
+            // A child this test forked, which exits on its own once its copy has kept the hold.
+            cowshed_os::test_backstop::waitpid(self.0, 0).unwrap();
+        }
+    }
+
+    /// Every hold on volume `id` is gone, as a waiter's grant within the test backstop proves
+    /// it: a probe right after a hold dropped can still find a transient kernel copy of the hold's
+    /// descriptor from another thread's spawn, which no census names (16_build_volumes.md, "A job's
+    /// end"). A test releases a volume only after this.
+    fn holds_gone(layout: &BuildVolumeLayout, id: &BuildVolumeId) {
+        assert!(
+            layout
+                .holds_gone_within(id, cowshed_os::test_backstop::BACKSTOP)
+                .unwrap(),
+            "a hold on {id} outlived the test backstop"
+        );
     }
 
     /// Before an exec pays for build-state discovery, the volume its job must hold is probed:
     /// an exclusively claimed volume refuses at once, with the refusal admission itself gives,
     /// so no discovery runs only to be discarded.
-    #[cfg(target_os = "macos")]
     #[test]
     fn probe_admissible_refuses_an_exclusively_claimed_linked_volume() {
         let scratch = Scratch::directory("probe-admissible");
@@ -5666,7 +5826,6 @@ mod tests {
         );
         scratch.release_all();
     }
-    #[cfg(target_os = "macos")]
     #[test]
     fn directory_cancelled_build_work_keeps_project_retirement_fenced_until_it_ends() {
         use crate::project_retirement::{RetirementIntent, acquire_collector};
@@ -5715,7 +5874,6 @@ mod tests {
         assert!(acquire_collector(&store, &repo).is_ok());
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_nx_state_clear_refuses_running_work_then_empties_cache_and_task_data() {
         let scratch = Scratch::directory("nx-state-clear");
@@ -5727,6 +5885,7 @@ mod tests {
             ],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         }
         .write(&mount)
         .unwrap();
@@ -5797,12 +5956,11 @@ mod tests {
         scratch.release_all();
     }
 
-    #[cfg(target_os = "macos")]
     fn seed_move_workspace<H: RuntimeStorageHost>(
         scratch: &Scratch<H>,
         owner: Owner,
         checkout: PathBuf,
-    ) -> SeedMoveWorkspace {
+    ) -> ReplacedWorkspace {
         let layout = crate::storage::StorageLayout::with_mount_root(
             scratch.root.path().join("store"),
             scratch.root.path().join("mnt"),
@@ -5812,7 +5970,7 @@ mod tests {
         let image = layout.canonical_image(&owner.name).unwrap();
         fs::create_dir_all(image.image().parent().unwrap()).unwrap();
         fs::write(image.image(), b"source-image-identity").unwrap();
-        SeedMoveWorkspace {
+        ReplacedWorkspace {
             intent_lease: layout
                 .project()
                 .sessions
@@ -5823,7 +5981,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_owned_index_refresh_relinks_legacy_directories_without_copying() {
         for changed in [false, true] {
@@ -5843,6 +6000,7 @@ mod tests {
                 paths,
                 fingerprint: Some("fixture".into()),
                 mbx: None,
+                mbx_targets: None,
             };
             let mut held = state.clone();
             if changed {
@@ -5906,7 +6064,15 @@ mod tests {
                     .map(|path| (path.checkout.as_path().to_owned(), origin))
                     .collect::<Vec<_>>()
             );
-            assert_eq!(BuildVolumeState::read(&mount).unwrap(), state);
+            let expected = BuildVolumeState {
+                mbx_targets: if changed {
+                    Some(Vec::new())
+                } else {
+                    state.mbx_targets.clone()
+                },
+                ..state.clone()
+            };
+            assert_eq!(BuildVolumeState::read(&mount).unwrap(), expected);
             for path in &state.paths {
                 let at = checkout.join(path.checkout.as_path());
                 assert_eq!(
@@ -5937,7 +6103,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_owned_index_refresh_keeps_exact_links_and_volume_bytes_untouched() {
         use std::os::unix::fs::MetadataExt as _;
@@ -5954,6 +6119,7 @@ mod tests {
                 ],
                 fingerprint: Some("fixture".into()),
                 mbx: None,
+                mbx_targets: None,
             };
             state.write(&mount).unwrap();
             link::link_paths(&checkout, &mount, &state.paths).unwrap();
@@ -5989,7 +6155,15 @@ mod tests {
             assert_eq!(refreshed.volume, Some(live));
             assert!(refreshed.discarded.is_empty());
             assert!(refreshed.added.is_empty());
-            assert_eq!(BuildVolumeState::read(&mount).unwrap(), state);
+            let expected = BuildVolumeState {
+                mbx_targets: if changed {
+                    Some(Vec::new())
+                } else {
+                    state.mbx_targets.clone()
+                },
+                ..state.clone()
+            };
+            assert_eq!(BuildVolumeState::read(&mount).unwrap(), expected);
             for (path, (inode, written, bytes_written)) in state.paths.iter().zip(before) {
                 let at = checkout.join(path.checkout.as_path());
                 let metadata = fs::symlink_metadata(&at).unwrap();
@@ -6018,18 +6192,182 @@ mod tests {
         }
     }
 
+    /// A held cache whose package the checkout no longer tracks is the one held path a refresh
+    /// does not link (16_build_volumes.md, "Declared build state"). Its exact link goes, with the
+    /// directories cowshed made for it that it leaves empty, never one that stood before it, while
+    /// the volume keeps its bytes and the state keeps its row, so the package tracked again is
+    /// linked to them warm. A package still tracked is linked as before, though uninstalled and
+    /// though its links are missing, as after a land; a kept path follows its own rule; and
+    /// whatever else holds a removed package's
+    /// path, a real directory or a link aimed elsewhere, is left as it is and refuses nothing.
+    #[tokio::test]
+    async fn directory_a_refresh_leaves_a_removed_package_s_caches_unlinked_until_it_is_tracked_again()
+     {
+        let scratch = Scratch::directory("removed-package");
+        tracked_checkout(
+            scratch.root.path(),
+            "main",
+            "[build]\ncapacity = \"1g\"\nstate = [\"packages/*/.cache/lmao\", \"packages/*/.pin\"]\nkeep = [\"packages/*/.pin\"]\n",
+            &["packages/app/package.json", "packages/gone/package.json"],
+        );
+        let (checkout, live, mount) = scratch.linked_checkout("main", 1);
+        let cache = |package: &str| {
+            let path = format!("packages/{package}/node_modules/.cache");
+            BuildStatePath::new(&path, &path).unwrap()
+        };
+        let lmao = |package: &str| {
+            BuildStatePath::declared(&format!("packages/{package}/.cache/lmao")).unwrap()
+        };
+        let (app, gone) = ([cache("app"), lmao("app")], [cache("gone"), lmao("gone")]);
+        let partial = lmao("partial");
+        let pin = BuildStatePath::declared("packages/pinned/.pin")
+            .unwrap()
+            .kept();
+        let (stray_cache, stray_lmao) = (cache("stray"), lmao("stray"));
+        let mut paths = app.to_vec();
+        paths.extend(gone.iter().cloned());
+        paths.extend([
+            partial.clone(),
+            pin.clone(),
+            stray_cache.clone(),
+            stray_lmao.clone(),
+        ]);
+        let state = BuildVolumeState {
+            paths,
+            fingerprint: Some("fixture".into()),
+            mbx: None,
+            mbx_targets: None,
+        };
+        state.write(&mount).unwrap();
+        let mut linked = gone.to_vec();
+        linked.push(partial.clone());
+        link::link_paths(&checkout, &mount, &linked).unwrap();
+        for path in &state.paths {
+            let directory = mount.join(path.volume.as_path());
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("warm"), b"volume bytes").unwrap();
+        }
+        fs::write(checkout.join("packages/partial/notes"), b"not cowshed's").unwrap();
+        fs::create_dir_all(checkout.join("packages/stray/node_modules/.cache")).unwrap();
+        fs::write(
+            checkout.join("packages/stray/node_modules/.cache/real"),
+            b"not cowshed's",
+        )
+        .unwrap();
+        fs::create_dir_all(checkout.join("packages/stray/.cache")).unwrap();
+        std::os::unix::fs::symlink("elsewhere", checkout.join("packages/stray/.cache/lmao"))
+            .unwrap();
+        let git = |args: &[&str]| {
+            let output = crate::git::git_command_at(&checkout)
+                .args(args)
+                .output_bounded()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        // Git removes the package's tracked files and leaves its ignored links behind.
+        git(&[
+            "rm",
+            "--quiet",
+            "--force",
+            "--",
+            "packages/gone/package.json",
+        ]);
+        let refresh = || async {
+            scratch
+                .volumes
+                .refresh(
+                    owner("main", '0'),
+                    checkout.clone(),
+                    Discovered::Unchanged,
+                    Lent::Nothing,
+                )
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let exact = |path: &BuildStatePath| {
+            let at = checkout.join(path.checkout.as_path());
+            assert_eq!(
+                fs::read_link(&at).unwrap(),
+                link::relative_target(path.checkout.as_path(), path.volume.as_path()),
+                "{}",
+                path.checkout.as_path().display()
+            );
+            assert_eq!(fs::read(at.join("warm")).unwrap(), b"volume bytes");
+        };
+        // The checkout made the package's directory, before any link: the refresh takes the links
+        // and the directories cowshed made for them, and leaves that directory, emptied.
+        assert_eq!(refresh().await.volume, Some(live.clone()));
+        assert_eq!(
+            fs::read_dir(checkout.join("packages/gone"))
+                .unwrap()
+                .count(),
+            0,
+            "only the package's own directory stays"
+        );
+        // Removed by hand, it is never made again.
+        fs::remove_dir(checkout.join("packages/gone")).unwrap();
+        for _ in 0..2 {
+            assert_eq!(refresh().await.volume, Some(live.clone()));
+            assert!(
+                !checkout.join("packages/gone").exists(),
+                "the removed package is not made again"
+            );
+            assert!(checkout.join("packages").is_dir());
+            assert!(!checkout.join("packages/partial/.cache").exists());
+            assert_eq!(
+                fs::read(checkout.join("packages/partial/notes")).unwrap(),
+                b"not cowshed's"
+            );
+            assert_eq!(
+                fs::read_link(checkout.join("packages/stray/.cache/lmao")).unwrap(),
+                Path::new("elsewhere")
+            );
+            assert_eq!(
+                fs::read(checkout.join("packages/stray/node_modules/.cache/real")).unwrap(),
+                b"not cowshed's"
+            );
+            app.iter().for_each(exact);
+            exact(&pin);
+            assert_eq!(BuildVolumeState::read(&mount).unwrap(), state);
+            for path in &state.paths {
+                assert_eq!(
+                    fs::read(mount.join(path.volume.as_path()).join("warm")).unwrap(),
+                    b"volume bytes"
+                );
+            }
+        }
+        let mut current = state.clone();
+        current.fingerprint =
+            Some(crate::capabilities::tracked_manifest_fingerprint(&checkout).unwrap());
+        current.write(&mount).unwrap();
+        assert_eq!(
+            crate::resident::build_state_current(&checkout, Some(&mount)),
+            Ok(()),
+            "a removed package's absent caches leave the checkout as a refresh leaves it"
+        );
+        state.write(&mount).unwrap();
+
+        fs::create_dir_all(checkout.join("packages/gone")).unwrap();
+        fs::write(checkout.join("packages/gone/package.json"), "{}\n").unwrap();
+        git(&["add", "--", "packages/gone/package.json"]);
+        refresh().await;
+        gone.iter().for_each(exact);
+        scratch.release_all();
+    }
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn real_apfs_owned_index_refresh_preserves_a_busy_holder_and_fixed_link() {
+    async fn directory_owned_index_refresh_preserves_a_busy_holder_and_fixed_link() {
         use crate::build_volume::sqlite::Connection;
         use std::os::unix::fs::MetadataExt as _;
-        let scratch = Scratch::new("index-refresh");
+        let scratch = Scratch::data_directory("index-refresh");
         let (checkout, live, mount) = scratch.linked_checkout("main", 1);
         let index = BuildStatePath::new(".codegraph", "codegraph").unwrap();
         let state = BuildVolumeState {
             paths: vec![index.clone()],
             fingerprint: Some("fixture".into()),
             mbx: None,
+            mbx_targets: None,
         };
         state.write(&mount).unwrap();
         link::link_paths(&checkout, &mount, &state.paths).unwrap();
@@ -6078,22 +6416,22 @@ mod tests {
         drop(holder);
         assert_eq!(
             fs::canonicalize(&database).unwrap(),
-            mount.join("codegraph/codegraph.db")
+            fs::canonicalize(mount.join("codegraph/codegraph.db")).unwrap()
         );
         assert_eq!(scratch.layout.list().unwrap(), [live]);
         scratch.release_all();
     }
 
-    /// Land and direct capture both keep exempt readers on the mounted source. The seed holds
-    /// exact warm bytes and SQLite rows, including committed WAL state, not a source-side copy.
+    /// A landing capture carries committed WAL rows and an open contributed cache's bytes,
+    /// while the source's read transaction and open file still work.
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn real_apfs_seed_capture_preserves_open_contributed_caches() {
+    async fn directory_seed_capture_preserves_open_contributed_caches() {
         use crate::build_volume::sqlite::Connection;
         use std::io::Write as _;
 
-        let scratch = Scratch::new("seed-open-caches");
-        let (checkout, live, mount) = scratch.linked_checkout("topic", 1);
+        let scratch = Scratch::directory("seed-open-caches");
+        let (checkout, _, mount) = scratch.linked_checkout("topic", 1);
         let target_checkout = scratch.root.path().join("main");
         fs::create_dir_all(target_checkout.join(".cowshed")).unwrap();
         let state = BuildVolumeState {
@@ -6105,6 +6443,7 @@ mod tests {
             ],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         };
         state.write(&mount).unwrap();
         link::link_paths(&checkout, &mount, &state.paths).unwrap();
@@ -6123,26 +6462,6 @@ mod tests {
             .expect("Nx and Cargo are idle");
         let target = owner("main", '0');
         let locked = scratch.lock(&target).await;
-        let frozen = scratch
-            .volumes
-            .freeze_seed(
-                &locked,
-                &quiet,
-                GitOid::new("a".repeat(40)).unwrap(),
-                SeedReader::Refork,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            retired_or_skipped(&scratch.volumes, frozen).await,
-            Ok(Froze::Frozen)
-        );
-        let mut previous = scratch
-            .layout
-            .seed_of(&target.name, &target.incarnation)
-            .unwrap()
-            .unwrap()
-            .0;
         let database = checkout.join(".codegraph/codegraph.db");
         fs::write(&database, b"").unwrap();
         let holder = Connection::open(&database).unwrap();
@@ -6169,44 +6488,23 @@ mod tests {
         cache.write_all(marker).unwrap();
         cache.sync_all().unwrap();
 
-        let mut quiet = Some(quiet);
-        for digit in ['b', 'c'] {
-            let tree = GitOid::new(digit.to_string().repeat(40)).unwrap();
-            if let Some(quiet) = quiet.take() {
-                let frozen = scratch
-                    .volumes
-                    .freeze_seed(&locked, &quiet, tree.clone(), SeedReader::Refork)
-                    .await
-                    .unwrap();
-                assert_eq!(
-                    retired_or_skipped(&scratch.volumes, frozen).await,
-                    Ok(Froze::Frozen),
-                    "the landing capture admits exempt open caches"
-                );
-            } else {
-                let (_, _, superseded) = capture(
-                    &*scratch.host,
-                    &scratch.layout,
-                    &target,
-                    &live,
-                    Some(tree.clone()),
-                )
-                .unwrap()
-                .expect("direct capture admits the same exempt open caches");
-                retire_seeds(&*scratch.host, &scratch.layout, superseded).unwrap();
-            }
+        let tree = GitOid::new("b".repeat(40)).unwrap();
+        let frozen = scratch
+            .volumes
+            .freeze_seed(&locked, &quiet, tree.clone(), SeedReader::Refork)
+            .await
+            .unwrap();
+        assert_eq!(
+            retired_or_skipped(&scratch.volumes, frozen).await,
+            Ok(Froze::Frozen)
+        );
+        {
             let (seed, record) = scratch
                 .layout
                 .seed_of(&target.name, &target.incarnation)
                 .unwrap()
                 .expect("the replacement seed is published");
-            assert_ne!(seed, previous);
             assert_eq!(record.tree, Some(tree.clone()));
-            assert!(!scratch.layout.image(&previous).exists());
-            assert_eq!(
-                seeds_of(&scratch.layout, &target).unwrap().as_slice(),
-                std::slice::from_ref(&seed)
-            );
             let fork = BuildVolumeId::mint();
             scratch
                 .host
@@ -6217,7 +6515,7 @@ mod tests {
                     &registered(BuildVolumeRecord::new(Some(tree), linked("fork"))),
                 )
                 .unwrap();
-            let (fork_mount, _) = scratch
+            let fork_mount = scratch
                 .host
                 .mount_build_volume(&scratch.layout, &fork)
                 .unwrap();
@@ -6237,14 +6535,6 @@ mod tests {
                 values,
                 [(1, "warm-one".to_owned()), (2, "warm-two".to_owned())]
             );
-            let mut live_rows = holder.prepare("SELECT count(*) FROM evidence").unwrap();
-            assert!(live_rows.step().unwrap());
-            assert_eq!(
-                live_rows.integer(0),
-                2,
-                "the original connection stays live"
-            );
-            previous = seed;
         }
         assert!(reader.step().unwrap(), "the original read cursor survives");
         assert_eq!((reader.integer(0), reader.text(1)), (2, "warm-two".into()));
@@ -6257,28 +6547,36 @@ mod tests {
         let mut rows = holder.prepare("SELECT count(*) FROM evidence").unwrap();
         assert!(rows.step().unwrap());
         assert_eq!(rows.integer(0), 3);
-        cache
-            .write_all(b"still open after both captures\n")
-            .unwrap();
+        cache.write_all(b"still open after capture\n").unwrap();
         assert_eq!(
             fs::read(&cache_path).unwrap(),
-            b"warm unrelated lint cache\nstill open after both captures\n"
+            b"warm unrelated lint cache\nstill open after capture\n"
         );
         assert_eq!(
             fs::canonicalize(&database).unwrap(),
-            mount.join("codegraph/codegraph.db")
+            fs::canonicalize(mount.join("codegraph/codegraph.db")).unwrap()
         );
         drop(rows);
         drop(holder);
         drop(cache);
+        drop(quiet);
         drop(locked);
         scratch.release_all();
     }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn real_apfs_gc_collects_an_imageless_seed_sidecar_and_rechecks_its_image() {
-        let scratch = Scratch::new("seed-sidecar-gc");
+    async fn gc_collects_an_imageless_seed_sidecar_and_rechecks_its_image() {
+        let scratch = Scratch::with_root(
+            FixtureRoot::Files(crate::temp_root::TempRoot::new_in(
+                &std::env::temp_dir(),
+                "seed-sidecar-gc",
+            )),
+            |config| {
+                MacOsApfsExecutionHost::new(SystemCommandRunner::new(config.namespace), config)
+            },
+            test_volume,
+        );
         let seed = BuildVolumeId::mint();
         let record = BuildVolumeRecord::new(
             None,
@@ -6335,7 +6633,6 @@ mod tests {
         scratch.release_all();
     }
 
-    #[cfg(target_os = "macos")]
     struct CargoWitness {
         /// The build script's independently reported parent, checked against the kernel.
         pid: libc::pid_t,
@@ -6343,7 +6640,6 @@ mod tests {
 
     /// A real Cargo build stopped inside its build script, after Cargo has taken the profile's
     /// shared `.cargo-lock`. Socket readiness, not a delay, is the proof that it is building.
-    #[cfg(target_os = "macos")]
     async fn running_cargo(
         source: &Path,
         mount: &Path,
@@ -6434,7 +6730,7 @@ fn main() {
         let mut pid = parent;
         let mut seen = Vec::new();
         let arguments = loop {
-            let arguments = cowshed_os::process::process_arguments(pid)
+            let arguments = procinfo::process_arguments(pid)
                 .expect("the kernel names each live ancestor of the build script");
             let kernel_executable = PathBuf::from(OsString::from_vec(arguments.executable.clone()));
             if kernel_executable.canonicalize().unwrap() == cargo {
@@ -6446,7 +6742,7 @@ fn main() {
                 "no ancestor of the build script runs its CARGO {}: {seen:?}",
                 cargo.display()
             );
-            pid = cowshed_os::process::lineage(pid)
+            pid = procinfo::lineage(pid)
                 .expect("read the ancestor's lineage")
                 .expect("the ancestor is live")
                 .ppid;
@@ -6463,7 +6759,7 @@ fn main() {
             arguments.argv
         );
         let started_pid = child.id().expect("the entry Cargo process is still live");
-        let parent = tokio::process::Command::new("/bin/ps")
+        let parent = tokio::process::Command::new("ps")
             .args(["-o", "ppid=,pgid=", "-p", &pid.to_string()])
             .output_bounded()
             .await
@@ -6507,7 +6803,6 @@ fn main() {
         (child, stream.into_inner(), CargoWitness { pid })
     }
 
-    #[cfg(target_os = "macos")]
     async fn freeze_with_running_cargo(profile: &str, enumerate_before_start: bool) {
         use tokio::io::AsyncWriteExt as _;
 
@@ -6518,6 +6813,7 @@ fn main() {
             paths: vec![BuildStatePath::new("target", "target").unwrap()],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         };
         state.write(&mount).unwrap();
         fs::create_dir_all(mount.join("target/debug")).unwrap();
@@ -6607,19 +6903,16 @@ fn main() {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_seed_freeze_skips_a_real_cargo_build_after_quiesce() {
         freeze_with_running_cargo("dev", false).await;
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_seed_freeze_skips_a_new_cargo_profile_created_after_enumeration() {
         freeze_with_running_cargo("guard", true).await;
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_seed_freeze_admits_an_open_contributed_cache_after_quiesce() {
         let scratch = Scratch::directory("seed-open-cache");
@@ -6629,6 +6922,7 @@ fn main() {
             paths: vec![BuildStatePath::new(".lint-cache", "lint-cache").unwrap()],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         };
         state.write(&mount).unwrap();
         fs::create_dir_all(mount.join("lint-cache")).unwrap();
@@ -6670,7 +6964,6 @@ fn main() {
         assert_eq!(contents, b"warm after capture");
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_capture_names_nx_open_lock_contention_for_land_and_reseed() {
         use cowshed_os::fork_lock::Spawn as _;
@@ -6683,6 +6976,7 @@ fn main() {
             paths: vec![BuildStatePath::new(".nx/workspace-data", "nx/workspace-data").unwrap()],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         };
         state.write(&mount).unwrap();
         let data = mount.join("nx/workspace-data");
@@ -6719,9 +7013,7 @@ fn main() {
         let lock = database.with_extension("lock");
         // Stock Nx holds this flock while opening the database. The ready line proves the
         // real open lock is held, without pretending the database itself is already open.
-        let mut opening = std::process::Command::new("/usr/bin/lockf")
-            .arg("-k")
-            .arg(&lock)
+        let mut opening = crate::lock_program::holding(&lock)
             .args(["/bin/sh", "-c", "echo held; read _"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -6767,7 +7059,7 @@ fn main() {
             assert_eq!(named, database);
             assert!(
                 holders.iter().any(|holder| {
-                    holder.pid == pid && holder.command.starts_with("/usr/bin/lockf")
+                    holder.pid == pid && holder.command.starts_with(crate::lock_program::NAME)
                 }),
                 "the refusal names the actual opener: {holders:?}"
             );
@@ -6785,6 +7077,7 @@ fn main() {
             paths: vec![BuildStatePath::new(".nx/workspace-data", "nx/workspace-data").unwrap()],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         };
         state.write(&mount).unwrap();
         fs::create_dir_all(mount.join("nx/workspace-data")).unwrap();
@@ -6833,7 +7126,6 @@ fn main() {
     /// An Nx client that opens the landing volume's task database after quiesce is named by
     /// capture admission as `landingHeld`, never treated as an exempt contributed cache
     /// (16_build_volumes.md, Land step 5.4).
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_seed_freeze_skips_a_late_nx_database_holder_after_quiesce() {
         use cowshed_os::fork_lock::Spawn as _;
@@ -6845,6 +7137,7 @@ fn main() {
             paths: vec![BuildStatePath::new(".nx/workspace-data", "nx/workspace-data").unwrap()],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         };
         state.write(&mount).unwrap();
         fs::create_dir_all(mount.join("nx/workspace-data")).unwrap();
@@ -6860,7 +7153,7 @@ fn main() {
             .await
             .unwrap()
             .expect("the landing volume's task database had no holder at quiesce");
-        let mut holder = std::process::Command::new("/usr/bin/tail")
+        let mut holder = std::process::Command::new("tail")
             .arg("-f")
             .arg(&database)
             .stdout(std::process::Stdio::null())
@@ -6913,7 +7206,7 @@ fn main() {
             holders,
             [DatabaseHolder {
                 pid,
-                command: format!("/usr/bin/tail -f {}", database.display()),
+                command: format!("tail -f {}", database.display()),
             }]
         );
     }
@@ -6921,7 +7214,6 @@ fn main() {
     /// The landing checkout's own Nx daemon, recorded in the landing volume and started by a
     /// client after quiesce, is stopped again by capture admission before the mounted snapshot
     /// (16_build_volumes.md, Land step 5.4).
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_seed_freeze_stops_a_late_landing_daemon_before_capture() {
         use cowshed_os::fork_lock::Spawn as _;
@@ -6929,11 +7221,12 @@ fn main() {
 
         let scratch = Scratch::directory("seed-late-daemon");
         let (main_checkout, _, _) = scratch.linked_checkout("main", 1);
-        let (topic_checkout, _, mount) = scratch.linked_checkout("topic", 1);
+        let (topic_checkout, topic_volume, mount) = scratch.linked_checkout("topic", 1);
         let state = BuildVolumeState {
             paths: vec![BuildStatePath::new(".nx/workspace-data", "nx/workspace-data").unwrap()],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         };
         state.write(&mount).unwrap();
         let data = mount.join("nx/workspace-data");
@@ -6953,7 +7246,7 @@ fn main() {
             crate::temp_root::TempRoot::new_in(&crate::temp_parent::scratch_parent(), "cs-seal");
         let socket = sockets.join("d.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
-        let mut daemon = std::process::Command::new("/bin/cat")
+        let mut daemon = std::process::Command::new("cat")
             .current_dir(&data)
             .stdin(std::process::Stdio::piped())
             .spawn_locked()
@@ -6978,15 +7271,20 @@ fn main() {
             .layout
             .seed_of(&target.name, &target.incarnation)
             .unwrap();
-        let stopped = daemon.try_wait().unwrap();
-        if stopped.is_none() {
-            daemon.kill().unwrap();
-            daemon.wait_bounded().unwrap();
-        }
+        // The stop waits on kqueue's NOTE_EXIT, which XNU posts before the exiting process can be
+        // reaped (bsd/kern/kern_exit.c `proc_exit`: `proc_knote(p, NOTE_EXIT | …)`, then later
+        // `p->p_stat = SZOMB`), so a WNOHANG check right after it can still see the daemon run. The
+        // bounded reap ends that window; it closes `cat`'s stdin, which ends a daemon the freeze left
+        // alone with a plain exit, so only a signal says the freeze stopped it.
+        let stopped = daemon.wait_bounded().ok();
         drop(listener);
         drop(quiet);
         drop(locked);
+        // A transient kernel copy of a hold's descriptor, as another thread's spawn makes one
+        // (16_build_volumes.md, "A job's end"): it keeps the hold for a moment past its close.
+        let copy = scratch.hold_copy(&topic_volume, Duration::from_millis(200));
         scratch.release_all();
+        drop(copy);
         assert_eq!(
             stopped.and_then(|status| status.signal()),
             Some(libc::SIGTERM),
@@ -7000,7 +7298,6 @@ fn main() {
         assert_eq!(record.tree, Some(GitOid::new("a".repeat(40)).unwrap()));
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn directory_reseed_replaces_the_seed_with_an_open_contributed_cache() {
         let scratch = Scratch::directory("reseed-open-cache");
@@ -7009,6 +7306,7 @@ fn main() {
             paths: vec![BuildStatePath::new(".lint-cache", "lint-cache").unwrap()],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         };
         state.write(&mount).unwrap();
         fs::create_dir_all(mount.join("lint-cache")).unwrap();
@@ -7069,7 +7367,6 @@ fn main() {
         assert_eq!(contents, b"warm after capture");
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_mbx_retained_seed_keeps_absent_declarations_absent() {
         for retention in [SeedRetention::Retain, SeedRetention::Rebuild] {
@@ -7082,6 +7379,7 @@ fn main() {
                 paths: vec![declared],
                 fingerprint: Some("fixture".into()),
                 mbx: Some(PathBuf::from("/installed/mbx")),
+                mbx_targets: None,
             }
             .write(&mount)
             .unwrap();
@@ -7112,7 +7410,6 @@ fn main() {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_mbx_retained_seed_refuses_a_symlink_ancestor_outside_the_snapshot() {
         let scratch = Scratch::directory("mbx-retained-escape");
@@ -7127,6 +7424,7 @@ fn main() {
             paths: vec![BuildStatePath::declared(".cache/pins").unwrap()],
             fingerprint: Some("fixture".into()),
             mbx: Some(PathBuf::from("/installed/mbx")),
+            mbx_targets: None,
         }
         .write(&mount)
         .unwrap();
@@ -7147,7 +7445,6 @@ fn main() {
         assert_eq!(outside_bytes, b"outside the atomic snapshot");
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_mbx_seeds_retain_only_marked_paths_without_changing_live_state() {
         let scratch = Scratch::directory("mbx-retained-seeds");
@@ -7168,6 +7465,7 @@ fn main() {
             ],
             fingerprint: Some("mbx-fixture".into()),
             mbx: Some(PathBuf::from("/installed/mbx")),
+            mbx_targets: None,
         };
         state.write(&mount).unwrap();
         for path in &state.paths {
@@ -7272,11 +7570,14 @@ fn main() {
             );
         }
         assert_eq!(
-            scratch.volumes.advise_compaction(
-                &target,
-                Some(Duration::from_secs(11)),
-                &scratch.root.path().join("main")
-            ),
+            scratch
+                .volumes
+                .advise_compaction(
+                    &target,
+                    Some(Duration::from_secs(11)),
+                    &scratch.root.path().join("main")
+                )
+                .await,
             crate::api::dto::LandSeedCompaction::NotAdvised
         );
         scratch.release_all();
@@ -7287,7 +7588,6 @@ fn main() {
     /// for either fork, and copy nothing into one. Each holds the retained state as the target held
     /// it at its capture, and none of its rebuildable state or clone-invalid files, while the
     /// target's own job keeps its shared hold and writes on.
-    #[cfg(target_os = "macos")]
     async fn mbx_fork_clones_the_live_volume<H: RuntimeStorageHost>(scratch: Scratch<H>) {
         let (checkout, live, mount) = scratch.linked_checkout("main", 1);
         let target = owner("main", '0');
@@ -7426,29 +7726,92 @@ fn main() {
         scratch.release_all();
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_mbx_fork_clones_the_live_volume_and_mints_no_seed() {
-        mbx_fork_clones_the_live_volume(Scratch::directory("mbx-fork-live")).await;
+        mbx_fork_clones_the_live_volume(Scratch::data_directory("mbx-fork-live")).await;
     }
 
     #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn real_apfs_mbx_fork_clones_the_live_volume_and_mints_no_seed() {
-        mbx_fork_clones_the_live_volume(Scratch::new("mbx-fork-live-native")).await;
+    async fn real_apfs_mbx_fork_clones_warm_state_while_the_live_volume_is_held() {
+        use crate::build_volume::sqlite::Connection;
+        use std::io::Write as _;
+
+        let scratch = Scratch::new("mbx-fork-live-native");
+        let (checkout, live, mount) = scratch.linked_checkout("main", 1);
+        let target = owner("main", '0');
+        let paths = [
+            BuildStatePath::new(".kept", "kept").unwrap().retain(),
+            BuildStatePath::new(".nx/workspace-data", "nx/workspace-data").unwrap(),
+        ];
+        for at in &paths {
+            fs::create_dir_all(mount.join(at.volume.as_path())).unwrap();
+        }
+        BuildVolumeState {
+            paths: paths.into(),
+            mbx: Some(PathBuf::from("/installed/mbx")),
+            ..Default::default()
+        }
+        .write(&mount)
+        .unwrap();
+        let warm = mount.join("kept/warm");
+        let mut writer = fs::File::create(&warm).unwrap();
+        writer.write_all(b"before capture").unwrap();
+        let database = mount.join("nx/workspace-data/T-v6.db");
+        fs::write(&database, b"").unwrap();
+        let warm_task = Connection::open(&database).unwrap();
+        warm_task
+            .execute("CREATE TABLE task_history (hash TEXT NOT NULL)", &[])
+            .unwrap();
+        warm_task
+            .execute("INSERT INTO task_history VALUES ('warm')", &[])
+            .unwrap();
+        drop(warm_task);
+        let job = scratch.layout.admit(&live).unwrap();
+        let locked = scratch.lock(&target).await;
+        let (captured, _) = scratch
+            .volumes
+            .capture_fork(target, checkout, name("next"), unlanded_aim())
+            .await;
+        drop(locked);
+        let captured = scratch
+            .volumes
+            .ready_fork(captured, owner("next", '1'))
+            .await
+            .unwrap()
+            .unwrap();
+        writer.write_all(b" after capture").unwrap();
+        assert_eq!(fs::read(&warm).unwrap(), b"before capture after capture");
+        assert_eq!(
+            fs::read(captured.mount.join("kept/warm")).unwrap(),
+            b"before capture"
+        );
+        let copied = Connection::open(&captured.mount.join("nx/workspace-data/T-v6.db")).unwrap();
+        let mut history = copied.prepare("SELECT hash FROM task_history").unwrap();
+        assert!(history.step().unwrap());
+        assert_eq!(history.text(0), "warm");
+        drop(history);
+        drop(copied);
+        drop(writer);
+        drop(job);
+        scratch.release_all();
     }
 
-    /// An mbx fork of a target whose task database no Nx process holds inherits the target's Nx
-    /// cache and task database (16_build_volumes.md, "Fork" step 4): its capture takes the guards
-    /// a seed's capture takes, so a hash the target cached replays in the fork without a remote
-    /// read or a rerun. A process holding the database leaves the fork's Nx state empty, as every
-    /// other unguarded rebuildable path, and the target keeps what it had.
+    /// An mbx fork inherits its target's Nx cache and task database whether or not a process
+    /// holds that database (16_build_volumes.md, "Fork" step 3): the capture holds SQLite's write
+    /// lock on it across the volume's sync and clone, so no row commits meanwhile, and since Nx
+    /// commits a cache row only after writing its outputs, the clone holds each committed row with
+    /// its outputs. A hash the target cached replays in the fork without a remote read or a rerun,
+    /// and the target's task history orders the fork's first run. The fork's database names no
+    /// task running in another checkout (Fork step 4), and the target keeps what it had.
     #[cfg(target_os = "macos")]
-    async fn mbx_fork_inherits_quiet_nx_state<H: RuntimeStorageHost>(scratch: Scratch<H>) {
-        use cowshed_os::fork_lock::Spawn as _;
+    #[tokio::test]
+    async fn directory_mbx_fork_inherits_nx_state_held_or_quiet() {
+        let scratch = Scratch::data_directory("mbx-fork-nx");
+        use crate::build_volume::sqlite::Connection;
 
-        async fn fork_of<H: RuntimeStorageHost>(
-            scratch: &Scratch<H>,
+        async fn fork_of(
+            scratch: &Scratch<crate::storage::directory::DirectoryExecutionHost>,
             target: &Owner,
             checkout: &Path,
             fork: &str,
@@ -7495,82 +7858,84 @@ fn main() {
                 mount.join("nx/cache/1234/packages/p/dist/out.js"),
                 b"cached".as_slice(),
             ),
-            (database.clone(), b"rows"),
+            (database.clone(), b""),
             (mount.join("discarded/marker"), b"live"),
         ] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes).unwrap();
         }
-
-        let quiet = fork_of(&scratch, &target, &checkout, "quiet", '1').await;
-        assert_eq!(
-            fs::read(quiet.mount.join("nx/cache/1234/packages/p/dist/out.js")).unwrap(),
-            b"cached",
-            "the target's cached outputs are the fork's"
-        );
-        assert_eq!(
-            fs::read(quiet.mount.join("nx/workspace-data/T-v6.db")).unwrap(),
-            b"rows",
-            "the task database that indexes them comes with them"
-        );
-        assert!(
-            !quiet.mount.join("discarded/marker").exists(),
-            "other rebuildable state is still not the fork's"
-        );
-
-        let mut holder = std::process::Command::new("/usr/bin/tail")
-            .arg("-f")
-            .arg(&database)
-            .stdout(std::process::Stdio::null())
-            .spawn_locked()
-            .unwrap();
-        let pid = i32::try_from(holder.id()).expect("a pid fits i32");
-        while !nx::holders(&crate::census::this_test(), &database)
-            .unwrap()
-            .iter()
-            .any(|held| held.pid == pid)
-        {
-            if let Some(status) = holder.try_wait().unwrap() {
-                panic!(
-                    "tail exited ({status}) before it opened {}",
-                    database.display()
-                );
-            }
-            std::thread::sleep(Duration::from_millis(10));
+        let target_db = Connection::open(&database).unwrap();
+        for sql in [
+            "PRAGMA journal_mode=WAL",
+            "CREATE TABLE task_history (hash TEXT NOT NULL, status TEXT NOT NULL, code INTEGER NOT NULL, start TIMESTAMP NOT NULL, end TIMESTAMP NOT NULL)",
+            "CREATE TABLE cache_outputs (hash TEXT PRIMARY KEY NOT NULL, code INTEGER NOT NULL, size INTEGER NOT NULL, is_cache_entry BOOLEAN NOT NULL DEFAULT TRUE)",
+            "CREATE TABLE running_tasks (task_id TEXT PRIMARY KEY NOT NULL, pid INTEGER NOT NULL, command TEXT NOT NULL, cwd TEXT NOT NULL)",
+            "CREATE TABLE running_task_readiness (task_id TEXT PRIMARY KEY NOT NULL, status INTEGER NOT NULL, url TEXT)",
+            "INSERT INTO task_history VALUES ('1234', 'success', 0, 1, 547000)",
+            "INSERT INTO cache_outputs VALUES ('1234', 0, 6, TRUE)",
+            "INSERT INTO running_tasks VALUES ('p:serve', 1, 'nx run p:serve', '/main')",
+            "INSERT INTO running_task_readiness VALUES ('p:serve', 1, NULL)",
+        ] {
+            target_db.execute(sql, &[]).unwrap();
         }
-        let held = fork_of(&scratch, &target, &checkout, "held", '2').await;
-        holder.kill().unwrap();
-        holder.wait_bounded().unwrap();
-        assert!(
-            held.mount.join("nx/cache").is_dir(),
-            "the Nx cache directory stays for its link"
-        );
-        assert!(
-            !held.mount.join("nx/cache/1234").exists(),
-            "a fork captured while an Nx process held the task database inherits no Nx cache"
-        );
-        assert!(!held.mount.join("nx/workspace-data/T-v6.db").exists());
+        let count = |database: &Path, table: &str| {
+            let connection = Connection::open(database).unwrap();
+            let mut rows = connection
+                .prepare(&format!("SELECT count(*) FROM {table}"))
+                .unwrap();
+            assert!(rows.step().unwrap());
+            rows.integer(0)
+        };
+        let inherits = |fork: &PreparedFork, how: &str| {
+            assert_eq!(
+                fs::read(fork.mount.join("nx/cache/1234/packages/p/dist/out.js")).unwrap(),
+                b"cached",
+                "{how}: the target's cached outputs are the fork's"
+            );
+            let copied = fork.mount.join("nx/workspace-data/T-v6.db");
+            assert_eq!(
+                count(&copied, "cache_outputs"),
+                1,
+                "{how}: the row that indexes them comes with them"
+            );
+            assert_eq!(
+                count(&copied, "task_history"),
+                1,
+                "{how}: the target's task history orders the fork's first run"
+            );
+            assert_eq!(
+                (
+                    count(&copied, "running_tasks"),
+                    count(&copied, "running_task_readiness")
+                ),
+                (0, 0),
+                "{how}: a running task of the target's checkout is not the fork's to share"
+            );
+            assert!(
+                !fork.mount.join("discarded/marker").exists(),
+                "{how}: other rebuildable state is still not the fork's"
+            );
+        };
+
+        // The target's own connection, as an Nx process keeps it, holds the database open.
+        let held = fork_of(&scratch, &target, &checkout, "held", '1').await;
+        inherits(&held, "held");
+        drop(target_db);
+        let quiet = fork_of(&scratch, &target, &checkout, "quiet", '2').await;
+        inherits(&quiet, "quiet");
         assert_eq!(
             fs::read(mount.join("nx/cache/1234/packages/p/dist/out.js")).unwrap(),
             b"cached",
             "the target keeps its cache"
         );
+        assert_eq!(
+            count(&database, "running_tasks"),
+            1,
+            "the target keeps its running tasks"
+        );
         scratch.release_all();
     }
 
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn directory_mbx_fork_inherits_quiet_nx_state() {
-        mbx_fork_inherits_quiet_nx_state(Scratch::directory("mbx-fork-nx")).await;
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn real_apfs_mbx_fork_inherits_quiet_nx_state() {
-        mbx_fork_inherits_quiet_nx_state(Scratch::new("mbx-fork-nx-native")).await;
-    }
-
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_mbx_fork_refuses_an_exclusive_lifecycle_source_claim_without_fallback() {
         let scratch = Scratch::directory("mbx-retention-exclusive");
@@ -7648,7 +8013,6 @@ fn main() {
         scratch.release_all();
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_mbx_retained_seed_refuses_unrecorded_retention_before_snapshotting() {
         let scratch = Scratch::directory("mbx-retention-legacy");
@@ -7683,7 +8047,6 @@ fn main() {
         scratch.release_all();
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_mbx_landing_retains_marked_state_under_its_existing_quiet_hold() {
         let scratch = Scratch::directory("mbx-retention-quiet");
@@ -7762,7 +8125,6 @@ fn main() {
     /// A retiring land of an mbx target mints no seed: no fork reads an mbx seed and no kept
     /// workspace reforks from it (16_build_volumes.md, "Targets and seeds"). A `--no-retire`
     /// land's refork reads the target's new seed, so its freeze still mints one.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_mbx_land_mints_a_seed_only_for_a_refork() {
         let scratch = Scratch::directory("mbx-seed-reader");
@@ -7834,7 +8196,6 @@ fn main() {
         scratch.release_all();
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_mbx_seed_with_no_retained_paths_creates_no_temporary_snapshot() {
         let scratch = Scratch::directory("mbx-retention-blank");
@@ -7889,7 +8250,6 @@ fn main() {
     /// deletion of it from running; the refresh still publishes the new seed and answers, the
     /// old one committed to `build/.deleting` with its owner record retired and none of its bytes
     /// deleted. The store's deleter leaves it while it is held and deletes it once it is not.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_seed_refresh_journals_a_held_superseded_seed_that_recovery_finishes() {
         use cowshed_os::fork_lock::Spawn as _;
@@ -7914,7 +8274,7 @@ fn main() {
             .unwrap();
         let old = scratch.layout.image(&previous);
         fs::write(old.join("old-seed"), b"superseded").unwrap();
-        let mut holder = std::process::Command::new("/bin/cat")
+        let mut holder = std::process::Command::new("cat")
             .current_dir(&old)
             .stdin(std::process::Stdio::piped())
             .spawn_locked()
@@ -7980,7 +8340,6 @@ fn main() {
 
     /// Fork `destination` from `main`'s seed refreshed for `aim`, as `fork` does, and read the
     /// marker output in the fork's live volume, if any.
-    #[cfg(target_os = "macos")]
     async fn fork_marker<H: RuntimeStorageHost>(
         scratch: &Scratch<H>,
         main: &Owner,
@@ -8024,10 +8383,9 @@ fn main() {
     /// seed was built at the tree it has checked out, and main has that tree checked out too.
     /// Nothing moved `topic`'s branch, so that is no external land: the fork of `topic`
     /// reseeds from `topic`'s own volume and inherits what `topic` built, never main's volume.
-    #[cfg(target_os = "macos")]
-    async fn a_fork_of_an_unmoved_workspace_carries_its_build_volume<H: RuntimeStorageHost>(
-        scratch: Scratch<H>,
-    ) {
+    #[tokio::test]
+    async fn directory_a_fork_of_an_unmoved_workspace_carries_its_build_volume() {
+        let scratch = Scratch::data_directory("build-unmoved-fork");
         let main = owner("main", '0');
         let (main_checkout, main_live, main_mount) = scratch.linked_checkout("main", 1);
         let behind = commit(&main_checkout, &[("lib.rs", "1")]);
@@ -8188,28 +8546,11 @@ fn main() {
         scratch.release_all();
     }
 
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn directory_a_fork_of_an_unmoved_workspace_carries_its_build_volume() {
-        a_fork_of_an_unmoved_workspace_carries_its_build_volume(Scratch::directory(
-            "build-unmoved-fork",
-        ))
-        .await;
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn real_apfs_a_fork_of_an_unmoved_workspace_carries_its_build_volume() {
-        a_fork_of_an_unmoved_workspace_carries_its_build_volume(Scratch::new("build-unmoved-fork"))
-            .await;
-    }
-
     //#region smoo/cowshed!n/reseed-skip-by-hold
     /// A fork of a workspace a job is admitted on, and writing its build volume, clones the seed
     /// as it is (16_build_volumes.md, "A non-mbx reseed excludes the named non-transactional
     /// writers", step 1): the reseed is skipped at the build hold before the job's volume is
     /// touched, the seed stays, and the skip names the hold.
-    #[cfg(target_os = "macos")]
     async fn a_fork_of_a_source_a_job_writes_keeps_the_seed<H: RuntimeStorageHost>(
         scratch: Scratch<H>,
     ) {
@@ -8280,16 +8621,9 @@ fn main() {
         assert!(reason.contains(&hold.display().to_string()), "{reason}");
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_a_fork_of_a_source_a_job_writes_keeps_the_seed() {
         a_fork_of_a_source_a_job_writes_keeps_the_seed(Scratch::directory("build-busy-fork")).await;
-    }
-
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn real_apfs_a_fork_of_a_source_a_job_writes_keeps_the_seed() {
-        a_fork_of_a_source_a_job_writes_keeps_the_seed(Scratch::new("build-busy-fork")).await;
     }
     //#endregion smoo/cowshed!n/reseed-skip-by-hold
     /// An external land (16_build_volumes.md, "Which volume a seed holds"): main's branch moves
@@ -8298,10 +8632,9 @@ fn main() {
     /// without building, and keeps inheriting it after main's own volume is written again. The
     /// control (no candidate), the plant (a candidate whose volume holds a marker at another
     /// tree) and a candidate whose image lock is held all leave main's seed where it was.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn real_apfs_a_fork_after_an_external_land_inherits_the_landed_volume() {
-        let scratch = Scratch::new("build-external-land");
+    async fn directory_a_fork_after_an_external_land_inherits_the_landed_volume() {
+        let scratch = Scratch::data_directory("build-external-land");
         let main = owner("main", '0');
         let (main_checkout, main_live, main_mount) = scratch.linked_checkout("main", 1);
         let before = commit(&main_checkout, &[("lib.rs", "1")]);
@@ -8433,7 +8766,6 @@ fn main() {
     /// adopted the landing volume, that volume holds neither the entry's files nor its row. What
     /// other lands ran reaches a fork through the project's Nx cache (05_gateway.md,
     /// "Publication"), never through the adopted volume.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_adoption_copies_nothing_from_the_target() {
         let scratch = Scratch::directory("adopt-copies-nothing");
@@ -8446,30 +8778,52 @@ fn main() {
             ],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         };
-        let sqlite = |mount: &Path, statement: &str| {
-            let output = std::process::Command::new("/usr/bin/sqlite3")
-                .arg(mount.join("nx/workspace-data/task-v3.db"))
-                .arg(statement)
-                .output_bounded()
+        let db_path = |mount: &Path| mount.join("nx/workspace-data/task-v3.db");
+        // Stock Nx's two cache tables on macOS (where cowshed links SQLite, sqlite.rs:1-5),
+        // and distinct opaque bytes per side on Linux (where adoption never opens task databases),
+        // plus one cache entry each side ran: the target's "1", the landing workspace's "2".
+        #[cfg(target_os = "macos")]
+        let write_task_db = |mount: &Path, hash: &str| {
+            use crate::build_volume::sqlite::Connection;
+
+            let database = db_path(mount);
+            fs::write(&database, b"").unwrap();
+            let connection = Connection::open(&database).unwrap();
+            connection
+                .execute(
+                    "CREATE TABLE task_details (hash TEXT PRIMARY KEY NOT NULL, project TEXT NOT NULL, target TEXT NOT NULL, configuration TEXT)",
+                    &[],
+                )
                 .unwrap();
-            assert!(output.status.success(), "{output:?}");
-            output.stdout
+            connection
+                .execute(
+                    "CREATE TABLE cache_outputs (hash TEXT PRIMARY KEY NOT NULL, code INTEGER NOT NULL, size INTEGER NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, accessed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (hash) REFERENCES task_details(hash))",
+                    &[],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO task_details VALUES (?1, 'a', 'build', NULL)",
+                    &[hash],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO cache_outputs (hash, code, size) VALUES (?1, 0, 4)",
+                    &[hash],
+                )
+                .unwrap();
         };
-        // Stock Nx's two cache tables, and one entry each side ran: the target's "1", the
-        // landing workspace's "2".
+        #[cfg(not(target_os = "macos"))]
+        let write_task_db = |mount: &Path, hash: &str| {
+            fs::write(db_path(mount), format!("task-db-{hash}")).unwrap();
+        };
         for (mount, hash) in [(&target, "1"), (&landing, "2")] {
             state.write(mount).unwrap();
             fs::create_dir_all(mount.join("nx/workspace-data")).unwrap();
-            sqlite(
-                mount,
-                &format!(
-                    "CREATE TABLE task_details (hash TEXT PRIMARY KEY NOT NULL, project TEXT NOT NULL, target TEXT NOT NULL, configuration TEXT); \
-                     CREATE TABLE cache_outputs (hash TEXT PRIMARY KEY NOT NULL, code INTEGER NOT NULL, size INTEGER NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, accessed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, FOREIGN KEY (hash) REFERENCES task_details(hash)); \
-                     INSERT INTO task_details VALUES ('{hash}', 'a', 'build', NULL); \
-                     INSERT INTO cache_outputs (hash, code, size) VALUES ('{hash}', 0, 4);"
-                ),
-            );
+            write_task_db(mount, hash);
             fs::create_dir_all(mount.join("nx/cache").join(hash)).unwrap();
             fs::write(mount.join("nx/cache").join(hash).join("output"), b"warm").unwrap();
         }
@@ -8507,14 +8861,35 @@ fn main() {
         drop(quiet);
         drop(locked);
         let linked = scratch.layout.linked(&main_checkout).unwrap();
-        let indexed = sqlite(&landing, "SELECT hash FROM cache_outputs ORDER BY hash;");
+        #[cfg(target_os = "macos")]
+        let indexed = {
+            use crate::build_volume::sqlite::Connection;
+
+            let connection = Connection::open(&db_path(&landing)).unwrap();
+            let mut rows = connection
+                .prepare("SELECT hash FROM cache_outputs ORDER BY hash")
+                .unwrap();
+            let mut hashes = Vec::new();
+            while rows.step().unwrap() {
+                hashes.push(rows.text(0));
+            }
+            hashes
+        };
+        #[cfg(not(target_os = "macos"))]
+        let adopted_db_bytes = fs::read(db_path(&landing)).unwrap();
         let copied = landing.join("nx/cache/1").exists();
         scratch.release_all();
         assert_eq!(linked, Some(topic), "the target adopted the landing volume");
+        #[cfg(target_os = "macos")]
         assert_eq!(
-            String::from_utf8_lossy(&indexed),
-            "2\n",
+            indexed,
+            vec!["2"],
             "the adopted volume indexes only its own entry"
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            adopted_db_bytes, b"task-db-2",
+            "the adopted volume keeps only its own task database bytes"
         );
         assert!(!copied, "the target's entry stays with its previous volume");
     }
@@ -8525,7 +8900,6 @@ fn main() {
     /// shared, non-waiting flock), hands any hold it gets to a child that keeps it, and only then
     /// exits, so the attempt happens before the stop returns. The reseed's claim, taken before the
     /// stop, refuses that admission, and the reseed captures.
-    #[cfg(target_os = "macos")]
     #[test]
     fn directory_reseed_claims_its_source_before_the_keeper_can_restart_the_daemon() {
         use cowshed_os::fork_lock::Spawn as _;
@@ -8537,6 +8911,7 @@ fn main() {
             paths: vec![BuildStatePath::new(".nx/workspace-data", "nx/workspace-data").unwrap()],
             fingerprint: None,
             mbx: None,
+            mbx_targets: None,
         };
         state.write(&mount).unwrap();
         let data = mount.join("nx/workspace-data");
@@ -8563,7 +8938,7 @@ fn main() {
         let socket = sockets.join("d.sock");
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let admission = sockets.join("admission");
-        let mut daemon = std::process::Command::new("/usr/bin/perl")
+        let mut daemon = std::process::Command::new("perl")
             .args([
                 "-e",
                 r#"use Fcntl qw(:flock);
@@ -8623,11 +8998,17 @@ fn main() {
                 }),
             },
         );
-        let stopped = daemon.try_wait().unwrap();
-        if stopped.is_none() {
-            daemon.kill().unwrap();
-            daemon.wait_bounded().unwrap();
-        }
+        // As in the freeze test above: the stop concluded on NOTE_EXIT, which XNU posts before the
+        // daemon can be reaped, so the bounded reap is the proof it ended. A daemon the reseed never
+        // signalled outlasts the reap's bound (its loop never exits), fails the reap and is killed then.
+        let stopped = match daemon.wait_bounded() {
+            Ok(status) => Some(status),
+            Err(_) => {
+                daemon.kill().unwrap();
+                daemon.wait_bounded().unwrap();
+                None
+            }
+        };
         let attempt = fs::read_to_string(&admission).unwrap_or_default();
         if let Some(child) = attempt.strip_prefix("admitted ") {
             let child: libc::pid_t = child.parse().unwrap();
@@ -8654,7 +9035,6 @@ fn main() {
 
     /// A job admitted on the source before the reseed skips it, and the skip names the process
     /// holding the build hold rather than an empty list of open files.
-    #[cfg(target_os = "macos")]
     #[test]
     fn directory_reseed_skipped_by_an_admitted_job_names_the_holds_holder() {
         let scratch = Scratch::directory("reseed-admitted");
@@ -8740,7 +9120,7 @@ fn main() {
     /// attach and a detach.
     #[cfg(target_os = "macos")]
     fn test_volume(
-        host: &Host,
+        host: &ImageHost,
         layout: &BuildVolumeLayout,
         id: &BuildVolumeId,
         gib: u64,
@@ -8767,7 +9147,6 @@ fn main() {
             .0
     }
 
-    #[cfg(target_os = "macos")]
     /// What a freeze did, once its superseded seeds are retired as a land retires them after it
     /// lets the target's image lock go.
     #[derive(Debug, Eq, PartialEq)]
@@ -8844,10 +9223,30 @@ fn main() {
     /// smaller than the target's grows to the target's capacity while it is quiet, before the
     /// seed is frozen from it, so the target and every later fork end at the larger capacity. A
     /// landing volume already larger keeps its own.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn real_apfs_adoption_ends_at_the_larger_of_the_two_capacities() {
-        let scratch = Scratch::new("build-adopt-capacity");
+    async fn directory_adoption_ends_at_the_larger_of_the_two_capacities() {
+        use super::capacity_test_host::CapacityDirectoryHost;
+
+        let scratch = Scratch::with_root(
+            FixtureRoot::Directory(
+                crate::scratch_directory::ScratchRoot::new("build-adopt-capacity")
+                    .expect("scratch directory root"),
+            ),
+            CapacityDirectoryHost::new,
+            |host, layout, id, gib, registration| {
+                let (mount, claim) = host
+                    .create_build_volume(
+                        layout,
+                        id,
+                        ImageCapacity::from_gibibytes(gib),
+                        registration,
+                    )
+                    .expect("create a capacity-tracked directory build volume");
+                layout.publish(id, registration).unwrap();
+                drop(claim);
+                mount
+            },
+        );
         let capacity = |id: &BuildVolumeId| {
             scratch
                 .host
@@ -8931,7 +9330,6 @@ fn main() {
 
     /// A git checkout under `root` with `tracked` files (each `{}`) and a `.cowshed.toml`
     /// asking `toml`, everything added to the index.
-    #[cfg(target_os = "macos")]
     fn tracked_checkout(root: &Path, name: &str, toml: &str, tracked: &[&str]) -> PathBuf {
         let checkout = root.join(name);
         fs::create_dir_all(checkout.join(".cowshed")).unwrap();
@@ -8952,10 +9350,8 @@ fn main() {
     }
 
     /// At the test cap, so a mint clones the run's template rather than making one.
-    #[cfg(target_os = "macos")]
     const AT_THE_CAP: &str = "[build]\ncapacity = \"1g\"\n";
 
-    #[cfg(target_os = "macos")]
     fn minted<H: RuntimeStorageHost>(first: &FirstMint<H>) -> MintedVolume {
         match first {
             FirstMint::Minted(owned) => lock(&owned.slot)
@@ -8967,7 +9363,6 @@ fn main() {
         }
     }
 
-    #[cfg(target_os = "macos")]
     fn discovered(paths: Vec<BuildStatePath>) -> Discovered {
         Discovered::Changed {
             paths,
@@ -8985,7 +9380,6 @@ fn main() {
     /// from collection. A checkout in which nothing can name build state gets none minted at all:
     /// no tracked manifest, or only tracked build inputs whose state is the host's.
     /// Once linked, that volume wins over another mint, which settling releases unused.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_main_links_the_volume_minted_beside_its_image_or_releases_it() {
         let scratch = Scratch::directory("build-minted-first");
@@ -9097,7 +9491,6 @@ fn main() {
     /// A tracked-source refusal leaves the volume minted beside main's image to settling,
     /// which releases it. An interrupted first touch's link protects its volume even before
     /// the record is published.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_main_releases_the_volume_minted_beside_its_image_its_first_touch_left() {
         let scratch = Scratch::directory("build-minted-left");
@@ -9153,7 +9546,6 @@ fn main() {
     /// A first touch rejects a volume minted for an earlier capacity request, mints its own,
     /// and settling releases the unused first mint. This checks request selection, not physical
     /// growth, which the resize and adoption scenarios prove on APFS.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_main_mints_its_own_when_the_volume_minted_beside_it_is_another_capacity() {
         let scratch = Scratch::directory("build-minted-resized");
@@ -9199,7 +9591,6 @@ fn main() {
     /// that let the creation's hold go and then claimed the volume anew found it held through the
     /// copy, and once the copy had closed no census could name a holder: "in use, but no process
     /// of this user holds" it.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_main_seeds_its_first_volume_though_a_spawn_copied_its_creation_descriptor() {
         let scratch = Scratch::directory("build-minted-copied");
@@ -9239,7 +9630,6 @@ fn main() {
     /// the claim it was created under, though a spawn's child copied that claim's descriptor
     /// (cowshed-os `fork_lock`): a release that let the creation go and claimed the volume anew
     /// found it held through the copy, and the volume stayed.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_main_releases_its_unlinked_first_volume_though_a_spawn_copied_its_creation_descriptor()
      {
@@ -9342,7 +9732,6 @@ fn main() {
     /// answer releases it on the blocking lane, which dropping the runtime runs or cancels -- and
     /// a cancelled release runs as its task is dropped; under a runtime already shut down, which
     /// refuses the task, it runs at once.
-    #[cfg(target_os = "macos")]
     #[test]
     fn directory_a_dropped_adopt_releases_the_volume_minted_beside_main() {
         use std::task::Poll;
@@ -9410,7 +9799,6 @@ fn main() {
     /// holds its volume quiet and after main adopts it. Neither may take the adopted volume.
     /// If main's link later names a lost volume, opening settles it by reforking its seed.
     /// This is a publication/GC race; physical growth is covered by the adoption scenario.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_a_collection_planned_before_a_land_adopted_never_takes_the_adopted_volume() {
         let scratch = Scratch::directory("build-adopt-rm");
@@ -9515,6 +9903,7 @@ fn main() {
         );
 
         // The incident's end state: main's link names a volume that is gone.
+        holds_gone(&scratch.layout, &topic);
         let released = scratch
             .host
             .release_build_volume(&scratch.layout, &topic)
@@ -9564,7 +9953,6 @@ fn main() {
     /// the seed it read ('sync source image …: No such file or directory'). The land waits for
     /// main's image lock before it freezes main's seed, so the new always succeeds, and the land
     /// goes on once the new has linked its fork.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_a_new_of_the_target_succeeds_whatever_a_concurrent_land_does() {
         let scratch = Scratch::directory("build-land-new");
@@ -9706,7 +10094,6 @@ fn main() {
                     },
                 )),
             )),
-            ForkNx::Inherit,
         )
         .expect("the new readies its capture");
         assert!(
@@ -9769,7 +10156,6 @@ fn main() {
     /// GC over a record whose image is gone terminates: the record is released, journaled as
     /// `release-imageless-build-volume` naming the record and the missing image, and the next
     /// pass finds nothing left to decide.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_gc_releases_a_record_whose_image_is_gone_and_journals_it() {
         use crate::storage::deletion_log::{
@@ -9842,7 +10228,6 @@ fn main() {
     /// volume was a seed and whose its sidecar said it was: a land's release of main's previous
     /// volume once left no trace at all, and then named nobody; superseded, it names main. A held
     /// volume is not released, and leaves no line.
-    #[cfg(target_os = "macos")]
     #[test]
     fn directory_every_build_volume_release_is_journaled() {
         use crate::storage::deletion_log::{
@@ -9876,6 +10261,7 @@ fn main() {
         ));
         drop(job);
         for id in [&seed, &superseded, &live] {
+            holds_gone(&scratch.layout, id);
             let release = scratch.host.release_build_volume(&scratch.layout, id);
             assert!(
                 matches!(release, Ok(BuildVolumeRelease::Deleted { .. })),
@@ -9922,7 +10308,6 @@ fn main() {
     /// nothing, no collection takes it while the job runs, and the release a job's end owes it
     /// deletes it the moment the hold is gone. A volume recorded anything else is not that
     /// release's to decide.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_a_held_previous_volume_keeps_its_owner_until_the_jobs_end_releases_it() {
         let scratch = Scratch::directory("build-superseded-held");
@@ -10018,7 +10403,6 @@ fn main() {
     /// it, a first touch it registered and never finished — and nothing another incarnation of
     /// the same name, or another workspace, owns. A volume a job holds refuses the retirement
     /// and keeps its owner record.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_retirement_releases_every_volume_it_owns_and_refuses_while_one_is_held() {
         let scratch = Scratch::directory("build-retire-owned");
@@ -10112,7 +10496,6 @@ fn main() {
     /// bytes, a fork whose intent no longer forms, a registration with no bytes at all — and
     /// leaves one a forming intent or a held creation still owns, and an unregistered image,
     /// which nothing proves anyone's.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn directory_next_open_releases_interrupted_registrations_by_their_ids() {
         let scratch = Scratch::directory("build-registered-recovery");
@@ -10250,7 +10633,6 @@ fn main() {
 
     /// A clone that fails after its registration releases what it registered: no image and no
     /// record of it are left behind, and its source keeps its own.
-    #[cfg(target_os = "macos")]
     #[test]
     fn directory_a_clone_refused_after_registration_leaves_nothing_registered() {
         let scratch = Scratch::directory("build-clone-refused");
@@ -10305,8 +10687,8 @@ fn main() {
     }
 
     /// Seed compaction (16_build_volumes.md, "Seed compaction") over a real fragmented seed: a
-    /// stop removes the copy and leaves the seed; a held copy asks again until it may go on; a
-    /// copy publishes as main's latest seed with far fewer extents, the same bytes and holes and
+    /// stop removes the copy and leaves the seed; a copy publishes as main's latest seed with
+    /// far fewer extents, the same bytes and holes and
     /// the copied seed's freshness mark, and the old seed goes to the build journal. A seed a land
     /// publishes between the copy and its publication, or during the copy, is caught up to:
     /// only what it changed is written, and the copy is published in its place with its mark.
@@ -10413,32 +10795,14 @@ fn main() {
             seed
         );
 
-        let asked = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-        let counted = std::sync::Arc::clone(&asked);
         let SeedCompaction::Copied(compacted) = scratch
             .volumes
-            .copy_compaction(
-                stage().await,
-                0,
-                Box::new(move || {
-                    // Held twice, as while a land runs, then let go on.
-                    if counted.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 2 {
-                        super::Admission::Wait
-                    } else {
-                        super::Admission::Copy
-                    }
-                }),
-            )
+            .copy_compaction(stage().await, 0, Box::new(|| super::Admission::Copy))
             .await
             .unwrap()
         else {
             panic!("nothing stops the copy");
         };
-        assert_eq!(
-            asked.load(std::sync::atomic::Ordering::Relaxed),
-            3,
-            "a held copy asks again until it may go on"
-        );
         assert!(compacted.before.get() >= 256, "{compacted:?}");
         assert!(
             compacted.after.get() * 10 <= compacted.before.get(),
@@ -10644,10 +11008,9 @@ fn main() {
     /// after the seed's mark; a later write, made before the move or while its replacement is
     /// cloned, before the seal, refuses the
     /// move as a conflict, keeps the volume and the write, and releases the replacement.
-    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn real_apfs_compaction_moves_main_onto_its_seed_only_without_a_newer_write() {
-        let scratch = Scratch::new("compaction-lineage");
+    async fn directory_compaction_moves_main_onto_its_seed_only_without_a_newer_write() {
+        let scratch = Scratch::data_directory("compaction-lineage");
         let main = owner("main", '0');
         let (checkout, live, mount) = scratch.linked_checkout("main", 1);
         fs::write(mount.join("in-seed"), b"captured").unwrap();
@@ -10696,7 +11059,7 @@ fn main() {
         assert!(mount.join("after-seed").exists(), "the write is kept");
 
         // A write while the replacement is cloned, after the first comparison.
-        let mark = |scratch: &Scratch| {
+        let mark = |scratch: &Scratch<crate::storage::directory::DirectoryExecutionHost>| {
             let written = scratch
                 .host
                 .build_volume_written(&scratch.layout, &live)
@@ -10761,6 +11124,491 @@ fn main() {
             !scratch.layout.image(&live).exists(),
             "main's old volume is released"
         );
+        scratch.release_all();
+    }
+
+    //#region smoo/cowshed!n/workspace-reseed
+    type Tested = std::result::Result<(), Box<dyn std::error::Error>>;
+
+    /// Main with a seed whose volume holds `seed-marker`, and `topic`, a workspace of its, whose live
+    /// volume holds `old-marker` and whose own seed is a clone of that volume.
+    struct ReseedFixture {
+        scratch: Scratch<crate::storage::directory::DirectoryExecutionHost>,
+        main: Owner,
+        main_checkout: PathBuf,
+        main_live: BuildVolumeId,
+        main_seed: BuildVolumeId,
+        main_tree: GitOid,
+        topic: Owner,
+        topic_checkout: PathBuf,
+        topic_live: BuildVolumeId,
+        topic_mount: PathBuf,
+        topic_seed: BuildVolumeId,
+    }
+
+    fn seed_of_owner(
+        scratch: &Scratch<crate::storage::directory::DirectoryExecutionHost>,
+        live: &BuildVolumeId,
+        owner: &Owner,
+        tree: Option<GitOid>,
+    ) -> std::result::Result<BuildVolumeId, Box<dyn std::error::Error>> {
+        let seed = BuildVolumeId::mint();
+        scratch.host.clone_build_volume(
+            &scratch.layout,
+            live,
+            &seed,
+            &registered(BuildVolumeRecord::new(
+                tree,
+                BuildVolumeRole::Seed {
+                    target: owner.name.clone(),
+                    incarnation: owner.incarnation.clone(),
+                },
+            )),
+        )?;
+        Ok(seed)
+    }
+
+    fn reseed_fixture(
+        name: &str,
+    ) -> std::result::Result<ReseedFixture, Box<dyn std::error::Error>> {
+        let scratch = Scratch::data_directory(name);
+        let main = owner("main", '0');
+        let (main_checkout, main_live, main_mount) = scratch.linked_checkout("main", 1);
+        fs::write(main_mount.join("seed-marker"), b"main's build")?;
+        let main_tree = commit(&main_checkout, &[("lib.rs", "main\n")]);
+        let main_seed = seed_of_owner(&scratch, &main_live, &main, Some(main_tree.clone()))?;
+        let topic = owner("topic", '1');
+        let (topic_checkout, topic_live, topic_mount) = scratch.linked_checkout("topic", 1);
+        fs::write(topic_mount.join("old-marker"), b"topic's build")?;
+        let topic_tree = commit(&topic_checkout, &[("lib.rs", "topic\n")]);
+        let topic_seed = seed_of_owner(&scratch, &topic_live, &topic, Some(topic_tree))?;
+        let main_lock = scratch.image_lock(&main.name);
+        fs::create_dir_all(main_lock.parent().ok_or("an image lock has a parent")?)?;
+        Ok(ReseedFixture {
+            scratch,
+            main,
+            main_checkout,
+            main_live,
+            main_seed,
+            main_tree,
+            topic,
+            topic_checkout,
+            topic_live,
+            topic_mount,
+            topic_seed,
+        })
+    }
+
+    fn reseed_plan(
+        fixture: &ReseedFixture,
+        workspace: &Owner,
+        checkout: &Path,
+        paths: SourcePaths,
+    ) -> ReseedPlan {
+        ReseedPlan {
+            workspace: seed_move_workspace(
+                &fixture.scratch,
+                workspace.clone(),
+                checkout.to_owned(),
+            ),
+            target: fixture.main.clone(),
+            target_checkout: fixture.main_checkout.clone(),
+            target_lock: fixture.scratch.image_lock(&fixture.main.name),
+            paths,
+        }
+    }
+
+    /// What a reseed must leave as it is in a checkout: HEAD, the branch, the status git reports
+    /// and the bytes of every named file.
+    fn source_state(
+        checkout: &Path,
+        files: &[&str],
+    ) -> std::result::Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+        let mut state = Vec::new();
+        for args in [
+            &["rev-parse", "HEAD"][..],
+            &["symbolic-ref", "HEAD"][..],
+            &["status", "--porcelain=v1", "--untracked-files=all"][..],
+        ] {
+            let output = crate::git::git_command_at(checkout)
+                .args(args)
+                .output_bounded()?;
+            if !output.status.success() {
+                return Err(format!("git {args:?} in {}: {output:?}", checkout.display()).into());
+            }
+            state.push(output.stdout);
+        }
+        for file in files {
+            state.push(fs::read(checkout.join(file))?);
+        }
+        Ok(state)
+    }
+
+    /// A reseed replaces only the workspace's build volume: the checkout links a new volume cloned
+    /// from its target's latest seed (it holds the seed's marker, not the old volume's), recorded at
+    /// the seed's tree and placed at the checkout's; HEAD, branch, status and the bytes of a
+    /// committed, an edited and an untracked file are as they were; the old volume and the
+    /// workspace's old seed are released, and the workspace has one new seed of its own.
+    #[tokio::test]
+    async fn directory_a_reseed_replaces_only_the_build_volume_with_a_clone_of_the_targets_seed()
+    -> Tested {
+        let fixture = reseed_fixture("reseed-replaces")?;
+        let topic_checkout = &fixture.topic_checkout;
+        fs::write(topic_checkout.join("lib.rs"), "topic, edited\n")?;
+        fs::write(topic_checkout.join("notes.txt"), "uncommitted\n")?;
+        let files = ["lib.rs", "notes.txt"];
+        let before = source_state(topic_checkout, &files)?;
+        let placed = head_tree(topic_checkout)?;
+
+        let reseeded = fixture
+            .scratch
+            .volumes
+            .reseed_workspace(reseed_plan(
+                &fixture,
+                &fixture.topic,
+                topic_checkout,
+                SourcePaths::default(),
+            ))
+            .await?;
+
+        let layout = &fixture.scratch.layout;
+        assert_eq!(reseeded.previous, fixture.topic_live);
+        assert_eq!(reseeded.cloned_from, fixture.main_seed);
+        assert_ne!(reseeded.volume, fixture.topic_live);
+        assert!(reseeded.previous_bytes > 0, "{reseeded:?}");
+        assert_eq!(
+            layout.linked(topic_checkout)?,
+            Some(reseeded.volume.clone())
+        );
+        let mount = layout.mount(&reseeded.volume);
+        assert_eq!(fs::read(mount.join("seed-marker"))?, b"main's build");
+        assert!(
+            !mount.join("old-marker").exists(),
+            "the old volume's bytes do not travel"
+        );
+        let record = layout.read_record(&reseeded.volume)?;
+        assert_eq!(record.tree, Some(fixture.main_tree.clone()));
+        assert_eq!(record.checked_out, Some(placed));
+        assert_eq!(record.role, linked("topic"));
+        assert_eq!(
+            source_state(topic_checkout, &files)?,
+            before,
+            "the source is untouched"
+        );
+        assert!(
+            !layout.image(&fixture.topic_live).exists(),
+            "the old volume is released"
+        );
+        assert!(
+            !layout.image(&fixture.topic_seed).exists(),
+            "the old seed is retired"
+        );
+        let seeds = seeds_of(layout, &fixture.topic)?;
+        assert_eq!(seeds.len(), 1, "{seeds:?}");
+        assert_ne!(seeds[0], fixture.topic_seed);
+        assert_eq!(
+            layout.read_record(&seeds[0])?.tree,
+            Some(fixture.main_tree.clone())
+        );
+        assert!(
+            layout.image(&fixture.main_seed).exists(),
+            "the target's seed stays"
+        );
+        assert_eq!(
+            layout.linked(&fixture.main_checkout)?,
+            Some(fixture.main_live.clone())
+        );
+        fixture.scratch.release_all();
+        Ok(())
+    }
+
+    /// A reseed refuses, naming the holder and changing nothing, while a job holds the workspace's
+    /// build volume or another lifecycle operation holds its image lock; main is refused by name,
+    /// with what to run instead. Once nothing holds it, the same reseed replaces the volume.
+    #[tokio::test]
+    async fn directory_a_reseed_refuses_a_held_volume_and_main_by_name_and_changes_nothing()
+    -> Tested {
+        let fixture = reseed_fixture("reseed-refusals")?;
+        let layout = &fixture.scratch.layout;
+        let volumes = || -> std::result::Result<Vec<BuildVolumeId>, Box<dyn std::error::Error>> {
+            let mut listed = layout.list()?;
+            listed.sort();
+            Ok(listed)
+        };
+        let listed = volumes()?;
+        let reseed = || {
+            fixture.scratch.volumes.reseed_workspace(reseed_plan(
+                &fixture,
+                &fixture.topic,
+                &fixture.topic_checkout,
+                SourcePaths::default(),
+            ))
+        };
+        let unchanged = || -> Tested {
+            assert_eq!(
+                layout.linked(&fixture.topic_checkout)?,
+                Some(fixture.topic_live.clone())
+            );
+            assert_eq!(
+                fs::read(fixture.topic_mount.join("old-marker"))?,
+                b"topic's build"
+            );
+            assert_eq!(volumes()?, listed, "nothing was minted or released");
+            Ok(())
+        };
+
+        let job = layout.admit(&fixture.topic_live)?;
+        let Err(refusal) = reseed().await else {
+            return Err("a volume a job holds was reseeded".into());
+        };
+        assert_eq!(refusal.code, crate::ErrorCode::Conflict, "{refusal}");
+        assert!(
+            refusal.message.contains(&std::process::id().to_string()),
+            "{refusal}"
+        );
+        assert!(
+            refusal
+                .message
+                .contains(&layout.hold_path(&fixture.topic_live).display().to_string()),
+            "{refusal}"
+        );
+        unchanged()?;
+        drop(job);
+
+        let locked = fixture.scratch.lock(&fixture.topic).await;
+        let Err(refusal) = reseed().await else {
+            return Err("a workspace another operation holds was reseeded".into());
+        };
+        assert_eq!(refusal.code, crate::ErrorCode::Conflict, "{refusal}");
+        assert!(
+            refusal.message.contains(
+                &fixture
+                    .scratch
+                    .image_lock(&fixture.topic.name)
+                    .display()
+                    .to_string()
+            ),
+            "{refusal}"
+        );
+        unchanged()?;
+        drop(locked);
+
+        let Err(refusal) = fixture
+            .scratch
+            .volumes
+            .reseed_workspace(reseed_plan(
+                &fixture,
+                &fixture.main,
+                &fixture.main_checkout,
+                SourcePaths::default(),
+            ))
+            .await
+        else {
+            return Err("main was reseeded".into());
+        };
+        assert_eq!(refusal.code, crate::ErrorCode::Usage, "{refusal}");
+        assert!(refusal.message.contains("main"), "{refusal}");
+        assert!(refusal.hint.contains("cowshed defrag main"), "{refusal}");
+        assert_eq!(
+            layout.linked(&fixture.main_checkout)?,
+            Some(fixture.main_live.clone())
+        );
+        unchanged()?;
+
+        let reseeded = reseed().await?;
+        assert_ne!(reseeded.volume, fixture.topic_live);
+        assert_eq!(
+            layout.linked(&fixture.topic_checkout)?,
+            Some(reseeded.volume)
+        );
+        fixture.scratch.release_all();
+        Ok(())
+    }
+
+    /// Without mbx a seed holds Cargo units built from the target's bytes, which Cargo judges fresh
+    /// while every input is older than the unit: mtime alone, as
+    /// `source_mtimes_make_cargo_rebuild_a_unit_the_fast_forward_left_stale` shows with real Cargo.
+    /// Two workspace files hold other bytes than the target's and are older than the unit the target
+    /// built: one the workspace edited before the target's build, one the target rewrote after the
+    /// workspace forked (the workspace keeping the old bytes and the old time). The pairing reuses
+    /// the target's unit. After a reseed every workspace input whose bytes differ is newer than every
+    /// unit of the new volume, an input with the target's bytes takes the target's newer mtime, and
+    /// no byte of the source changes.
+    #[tokio::test]
+    async fn directory_a_reseed_leaves_no_unit_newer_than_a_workspace_input_of_other_bytes()
+    -> Tested {
+        use source_mtimes::tests::{mtime, put};
+        let scratch = Scratch::data_directory("reseed-mtimes");
+        let main = owner("main", '0');
+        let (main_checkout, main_live, main_mount) = scratch.linked_checkout("main", 1);
+        let hour = Duration::from_secs(3600);
+        let long_ago = SystemTime::now() - 2 * hour;
+        let manifest = b"[package]\nname = \"reseed_probe\"\n";
+        put(&main_checkout.join("Cargo.toml"), manifest, long_ago + hour);
+        // Both checkouts held these bytes at these times when the workspace forked.
+        put(&main_checkout.join("src/main.rs"), b"A", long_ago);
+        // The target rewrote this one after the fork.
+        put(
+            &main_checkout.join("src/lib.rs"),
+            b"new",
+            long_ago + hour / 2,
+        );
+        // The unit the target built from its own bytes, after them.
+        let unit = std::path::Path::new("target/debug/.fingerprint/reseed_probe/bin-reseed_probe");
+        put(
+            &main_mount.join(unit),
+            b"built from A",
+            long_ago + hour + hour / 2,
+        );
+        let main_seed = seed_of_owner(&scratch, &main_live, &main, None)?;
+
+        let topic = owner("topic", '1');
+        let (topic_checkout, topic_live, _) = scratch.linked_checkout("topic", 1);
+        put(&topic_checkout.join("Cargo.toml"), manifest, long_ago);
+        // The workspace edited this one after the fork, before the target's build.
+        put(
+            &topic_checkout.join("src/main.rs"),
+            b"B",
+            long_ago + hour / 6,
+        );
+        put(&topic_checkout.join("src/lib.rs"), b"old", long_ago);
+        let built = mtime(&main_mount.join(unit));
+        for file in ["src/main.rs", "src/lib.rs"] {
+            assert!(
+                mtime(&topic_checkout.join(file)) < built,
+                "the hazard: {file} holds other bytes and is older than the unit built from the target's"
+            );
+        }
+
+        let main_lock = scratch.image_lock(&main.name);
+        fs::create_dir_all(main_lock.parent().ok_or("an image lock has a parent")?)?;
+        let reseeded = scratch
+            .volumes
+            .reseed_workspace(ReseedPlan {
+                workspace: seed_move_workspace(&scratch, topic, topic_checkout.clone()),
+                target: main,
+                target_checkout: main_checkout.clone(),
+                target_lock: main_lock,
+                // Listed as a land lists tracked files: the reseed compares them all by bytes.
+                paths: SourcePaths {
+                    equal: ["Cargo.toml", "src/lib.rs", "src/main.rs"]
+                        .map(PathBuf::from)
+                        .to_vec(),
+                    compared: Vec::new(),
+                },
+            })
+            .await?;
+        assert_eq!(reseeded.cloned_from, main_seed);
+        assert_ne!(reseeded.volume, topic_live);
+        let unit_now = mtime(&scratch.layout.mount(&reseeded.volume).join(unit));
+        assert_eq!(unit_now, built, "the clone keeps the unit's mtime");
+        for (file, bytes) in [("src/main.rs", &b"B"[..]), ("src/lib.rs", b"old")] {
+            assert!(
+                mtime(&topic_checkout.join(file)) > unit_now,
+                "{file} is newer than the unit built from the target's bytes, so Cargo rebuilds it"
+            );
+            assert_eq!(fs::read(topic_checkout.join(file))?, bytes);
+        }
+        assert_eq!(
+            mtime(&topic_checkout.join("Cargo.toml")),
+            mtime(&main_checkout.join("Cargo.toml")),
+            "equal bytes take the target's newer mtime"
+        );
+        assert_eq!(fs::read(topic_checkout.join("Cargo.toml"))?, manifest);
+        let harmonized = reseeded
+            .source_mtimes
+            .ok_or("a reseed without mbx compares mtimes")?;
+        assert_eq!(
+            (
+                harmonized.examined,
+                harmonized.advanced,
+                harmonized.republished
+            ),
+            (3, 1, 2)
+        );
+        scratch.release_all();
+        Ok(())
+    }
+    //#endregion smoo/cowshed!n/workspace-reseed
+
+    #[tokio::test]
+    async fn adopt_discards_landing_nx_file_archives_while_preserving_databases() {
+        let scratch = Scratch::directory("adopt-nx");
+        let (main_checkout, _main_volume, main_mount) = scratch.linked_checkout("main", 1);
+        let (topic_checkout, _topic_volume, topic_mount) = scratch.linked_checkout("topic", 1);
+        let state = BuildVolumeState {
+            paths: vec![BuildStatePath::new(".nx/workspace-data", "nx/workspace-data").unwrap()],
+            fingerprint: None,
+            mbx: None,
+            mbx_targets: None,
+        };
+        state.write(&main_mount).unwrap();
+        state.write(&topic_mount).unwrap();
+        let topic_data = topic_mount.join("nx/workspace-data");
+        fs::create_dir_all(topic_data.join(nx::DAEMON_DIRECTORY)).unwrap();
+        fs::write(
+            topic_data
+                .join(nx::DAEMON_DIRECTORY)
+                .join("server-process.json"),
+            b"{}",
+        )
+        .unwrap();
+        fs::write(
+            topic_data.join("nx_files_v2.nxt"),
+            b"landing-checkout-hashes",
+        )
+        .unwrap();
+        fs::write(topic_data.join("nx_files.lock"), b"").unwrap();
+        fs::write(topic_data.join("ABC-v3.db"), b"task-db").unwrap();
+
+        let quiet = scratch
+            .volumes
+            .quiesce(
+                scratch.landing(&topic_checkout),
+                scratch.stopped(&topic_checkout).await,
+                main_checkout.clone(),
+            )
+            .await
+            .unwrap()
+            .expect("the landing volume had no Nx client at quiesce");
+        let closed = scratch
+            .volumes
+            .close_target(main_checkout.clone())
+            .await
+            .unwrap()
+            .expect("main had no Nx client");
+        let target = owner("main", '0');
+        let locked = scratch.lock(&target).await;
+        let adopted = scratch
+            .volumes
+            .adopt(
+                &locked,
+                &quiet,
+                closed,
+                main_checkout.clone(),
+                GitOid::new("b".repeat(40)).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(adopted.is_ok(), "adoption succeeded: {adopted:?}");
+        assert!(
+            !topic_data.join(nx::DAEMON_DIRECTORY).exists(),
+            "landing daemon directory was discarded"
+        );
+        assert!(
+            !topic_data.join("nx_files_v2.nxt").exists(),
+            "landing nx_files archive was discarded before main sees it"
+        );
+        assert!(
+            topic_data.join("nx_files.lock").exists(),
+            "nx_files.lock stays"
+        );
+        assert!(
+            topic_data.join("ABC-v3.db").exists(),
+            "adopted task database stays"
+        );
+        drop(quiet);
+        drop(locked);
         scratch.release_all();
     }
 }

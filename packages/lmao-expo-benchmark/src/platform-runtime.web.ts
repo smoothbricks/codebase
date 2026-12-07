@@ -5,7 +5,6 @@ import {
   createWasmAllocatorSync,
   type WasmAllocator,
 } from '@smoothbricks/lmao/wasm';
-
 import type { ScenarioRuntime, ScenarioSchema } from '../../lmao/benchmarks/plugin-scenario/scenario';
 import { runSuperblockBenchmark, type SuperblockBenchmarkResult } from './superblock-benchmark';
 

@@ -7,7 +7,7 @@
     "declaration": false,
     "declarationMap": false,
     "emitDeclarationOnly": false,
-    "rootDir": ".",
+    "rootDir": "..",
     "outDir": null,
     "tsBuildInfoFile": null
   },

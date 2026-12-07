@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'bun:test';
 import {
-  type BootstrapNpmPackagesShell,
   bootstrapNpmPackages,
+  type BootstrapNpmPackagesShell,
   NPM_BOOTSTRAP_VERSION,
   NPM_BOOTSTRAP_VISIBILITY_TIMEOUT_MS,
 } from '../bootstrap-npm-packages.js';

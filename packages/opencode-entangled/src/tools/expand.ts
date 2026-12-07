@@ -1,5 +1,5 @@
 import type { BlockIndex } from '../block-index.js';
-import { defineTool, type InternalTool, type ZString, z } from '../tool-schema.js';
+import { defineTool, type InternalTool, z, type ZString } from '../tool-schema.js';
 
 export function createExpandTool(index: BlockIndex): InternalTool<{ blockName: ZString }> {
   return defineTool({

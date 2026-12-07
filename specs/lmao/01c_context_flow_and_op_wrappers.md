@@ -634,7 +634,7 @@ app.post('/users', async (req, res) => {
       userId: req.user?.id,
     },
     createUser,
-    req.body
+    req.body,
   );
 
   if (result.success) {

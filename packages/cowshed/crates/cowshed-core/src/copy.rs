@@ -203,6 +203,30 @@ pub fn copy_with_budget_blocking(
     let (source, destination) = validate_copy_roots(source, destination)?;
     converge(&source, &destination, pass_budget, &mut snapshot)
 }
+/// Copy `source` onto `destination` until quiescent, then verify the copy (`verify_tree_blocking`)
+/// against the source snapshot the last copy pass observed unchanged rather than a fresh walk of
+/// the same quiescent tree. Verification still re-observes both trees once it has read them, so a
+/// source that moves after that pass is refused as before.
+pub(crate) fn copy_and_verify_blocking(
+    source: &Path,
+    destination: &Path,
+) -> Result<CopyVerification> {
+    copy_and_verify_observing(source, destination, snapshot)
+}
+
+/// [`copy_and_verify_blocking`] over an injected tree observation.
+fn copy_and_verify_observing(
+    source: &Path,
+    destination: &Path,
+    observe: impl Fn(&Path) -> Result<Snapshot>,
+) -> Result<CopyVerification> {
+    let (source, destination) = validate_copy_roots(source, destination)?;
+    let (_, quiescent) =
+        converge_observed(&source, &destination, DEFAULT_PASS_BUDGET, &mut |root| {
+            observe(root)
+        })?;
+    verify_observed(&source, &destination, quiescent, &observe)
+}
 
 /// Copy a live repository into an attached image until a pass observes no changes.
 pub async fn copy_until_quiescent(source: &Path, destination: &Path) -> Result<CopyReport> {
@@ -400,7 +424,6 @@ impl FileComparison {
 
     /// Compare `length` logical bytes positionally. Callers match lengths and recheck identities.
     /// Its one caller, the land's source-mtime harmonization, runs on macOS.
-    #[cfg(target_os = "macos")]
     pub(crate) fn equal(
         &mut self,
         source: &fs::File,
@@ -497,7 +520,6 @@ pub(crate) fn verify_tree_blocking(source: &Path, destination: &Path) -> Result<
 
 /// Compare raw Git-listed paths without running attributes or external filters. A listed
 /// directory (a Git link/submodule) includes its complete subtree, including ignored bytes.
-#[cfg(any(target_os = "macos", test))]
 pub(crate) fn verify_relative_paths_blocking(
     source: &Path,
     destination: &Path,
@@ -506,7 +528,6 @@ pub(crate) fn verify_relative_paths_blocking(
     verify_with_snapshot(source, destination, |root| selected_snapshot(root, paths)).map(|_| ())
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn selected_snapshot(root: &Path, paths: &[PathBuf]) -> Result<Snapshot> {
     let mut entries = Snapshot::new();
     for relative in paths {
@@ -581,11 +602,20 @@ fn verify_with_snapshot(
     destination: &Path,
     observe: impl Fn(&Path) -> Result<Snapshot>,
 ) -> Result<CopyVerification> {
+    verify_observed(source, destination, observe(source)?, observe)
+}
+
+/// [`verify_with_snapshot`] from a source snapshot `before` already observed.
+fn verify_observed(
+    source: &Path,
+    destination: &Path,
+    before: Snapshot,
+    observe: impl Fn(&Path) -> Result<Snapshot>,
+) -> Result<CopyVerification> {
     use sha2::{Digest, Sha256};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::OpenOptionsExt;
 
-    let before = observe(source)?;
     let copied = observe(destination)?;
     let mismatch = |relative: &Path, reason: &str| {
         CowshedError::integrity(
@@ -728,6 +758,16 @@ fn converge(
     pass_budget: usize,
     observe: &mut dyn FnMut(&Path) -> Result<Snapshot>,
 ) -> Result<CopyReport> {
+    converge_observed(source, destination, pass_budget, observe).map(|(report, _)| report)
+}
+
+/// [`converge`], answering also the source snapshot its last pass observed unchanged.
+fn converge_observed(
+    source: &Path,
+    destination: &Path,
+    pass_budget: usize,
+    observe: &mut dyn FnMut(&Path) -> Result<Snapshot>,
+) -> Result<(CopyReport, Snapshot)> {
     let mut mirrored: MirrorState = snapshot(destination)?
         .iter()
         .map(|(path, entry)| (path.clone(), Mirrored::from_destination(entry)))
@@ -748,12 +788,15 @@ fn converge(
         let current = observe(source)?;
         let changes = describe_churn(&observed, &current);
         if changes.is_empty() {
-            return Ok(CopyReport {
-                passes: pass,
-                changed_entries,
-                cloned_files: materialized.cloned_files,
-                copied_files: materialized.copied_files,
-            });
+            return Ok((
+                CopyReport {
+                    passes: pass,
+                    changed_entries,
+                    cloned_files: materialized.cloned_files,
+                    copied_files: materialized.copied_files,
+                },
+                current,
+            ));
         }
         changed_entries = changed_entries.saturating_add(changes.len());
         observed = current;
@@ -819,6 +862,7 @@ fn reconcile(
                         primary: primary.clone(),
                         relative: relative.clone(),
                         state: Mirrored::from(entry),
+                        occupied: mirrored.contains_key(relative),
                     });
                 }
                 continue;
@@ -829,6 +873,7 @@ fn reconcile(
             leaf_copies.push(LeafCopy {
                 relative: relative.clone(),
                 state: Mirrored::from(entry),
+                occupied: mirrored.contains_key(relative),
             });
         }
     }
@@ -854,8 +899,11 @@ fn reconcile(
             continue;
         }
         let path = destination.join(relative);
-        let materialized =
-            relative.as_os_str().is_empty() || path.is_dir() || create_directory(&path)?;
+        // A directory the mirror never held is created directly; one it holds is checked on disk
+        // first, since something outside the copier may have removed it after the snapshot.
+        let materialized = relative.as_os_str().is_empty()
+            || (mirrored.contains_key(relative) && path.is_dir())
+            || create_directory(&path)?;
         if materialized {
             mirrored.insert(
                 relative.clone(),
@@ -886,6 +934,7 @@ fn reconcile(
         if link_leaf(
             &destination.join(&alias.primary),
             &destination.join(&alias.relative),
+            alias.occupied,
         )? {
             let identity = match mirrored
                 .get(&alias.primary)
@@ -931,6 +980,8 @@ fn reconcile(
 struct LeafCopy {
     relative: PathBuf,
     state: Mirrored,
+    /// The mirror holds this path: the destination has something there to replace.
+    occupied: bool,
 }
 
 struct LeafCopyOutcome {
@@ -943,6 +994,8 @@ struct HardLinkAlias {
     primary: PathBuf,
     relative: PathBuf,
     state: Mirrored,
+    /// The mirror holds this path: the destination has something there to replace.
+    occupied: bool,
 }
 
 fn copy_worker_count(job_count: usize) -> usize {
@@ -981,6 +1034,7 @@ fn copy_leaves_parallel(
                         materialization: copy_leaf(
                             &source.join(&leaf.relative),
                             &destination.join(&leaf.relative),
+                            leaf.occupied,
                         )?,
                     });
                 }
@@ -1260,23 +1314,40 @@ fn create_directory(path: &Path) -> Result<bool> {
     }
 }
 
-/// Replace `destination` with a hard link to `primary`. Reports `false` if the
-/// link target vanished.
-fn link_leaf(primary: &Path, destination: &Path) -> Result<bool> {
-    remove(destination, EntryKind::File)?;
+/// Replace `destination` with a hard link to `primary`, removing what is there first only when
+/// the mirror says something is (`occupied`). Reports `false` if the link target vanished.
+fn link_leaf(primary: &Path, destination: &Path, occupied: bool) -> Result<bool> {
+    if occupied {
+        remove(destination, EntryKind::File)?;
+    }
     match fs::hard_link(primary, destination) {
         Ok(()) => Ok(true),
+        // Something the mirror did not record holds the path: replace it, as an occupied one is.
+        Err(error) if !occupied && error.kind() == io::ErrorKind::AlreadyExists => {
+            link_leaf(primary, destination, true)
+        }
         Err(error) if vanished(&error) => Ok(false),
         Err(error) => Err(write_error(destination, &error)),
     }
 }
 
-/// Copy one file or symlink with every attribute it carries. `None` means the source vanished
-/// mid-pass.
-fn copy_leaf(source: &Path, destination: &Path) -> Result<Option<native::LeafMaterialization>> {
-    remove(destination, EntryKind::File)?;
+/// Copy one file or symlink with every attribute it carries, removing what is at `destination`
+/// first only when the mirror says something is (`occupied`): a fresh destination path costs the
+/// clone alone. `None` means the source vanished mid-pass.
+fn copy_leaf(
+    source: &Path,
+    destination: &Path,
+    occupied: bool,
+) -> Result<Option<native::LeafMaterialization>> {
+    if occupied {
+        remove(destination, EntryKind::File)?;
+    }
     match copy_leaf_native(source, destination) {
         Ok(materialization) => Ok(Some(materialization)),
+        // Something the mirror did not record holds the path: replace it, as an occupied one is.
+        Err(error) if !occupied && error.kind() == io::ErrorKind::AlreadyExists => {
+            copy_leaf(source, destination, true)
+        }
         Err(error) if vanished(&error) => Ok(None),
         Err(error) => Err(copy_error(source, destination, &error)),
     }
@@ -1336,10 +1407,191 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::{
-        CopyReport, DIRECTORY_STAGING_MODE, EntryKind, Snapshot, converge, copy_with_budget,
-        describe_churn, render_path, snapshot, validate_copy_roots,
+        CopyReport, DIRECTORY_STAGING_MODE, EntryKind, Snapshot, converge,
+        copy_and_verify_blocking, copy_and_verify_observing, copy_leaf, copy_with_budget,
+        describe_churn, link_leaf, render_path, snapshot, validate_copy_roots,
     };
+    #[cfg(target_os = "macos")]
+    use cowshed_os::test_backstop::CommandBackstop as _;
 
+    /// A file's extended ACL as `ls -le` prints it: the lines after the first, `N: <entry>`.
+    #[cfg(target_os = "macos")]
+    fn acl_entries(path: &Path) -> Vec<String> {
+        let output = std::process::Command::new("/bin/ls")
+            .arg("-led")
+            .arg(path)
+            .output_bounded()
+            .expect("run ls -le");
+        assert!(output.status.success(), "ls -le {}", path.display());
+        String::from_utf8(output.stdout)
+            .expect("ls prints UTF-8")
+            .lines()
+            .skip(1)
+            .map(|line| line.trim().to_owned())
+            .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_cloned_leaf_keeps_its_acl_and_symlinks_stay_links() {
+        let root = temp_root("clone-acl-links");
+        let (source, destination) = (root.join("source"), root.join("destination"));
+        fs::create_dir_all(source.join("directory")).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("guarded"), b"guarded bytes").unwrap();
+        let user = std::env::var("USER").expect("USER names the test's user");
+        let granted = std::process::Command::new("/bin/chmod")
+            .arg("+a")
+            .arg(format!("user:{user} allow read"))
+            .arg(source.join("guarded"))
+            .status_bounded()
+            .expect("run chmod +a");
+        assert!(granted.success(), "chmod +a on the source leaf");
+        std::os::unix::fs::symlink("directory", source.join("to-directory")).unwrap();
+        std::os::unix::fs::symlink("nowhere", source.join("dangling")).unwrap();
+
+        copy_and_verify_blocking(&source, &destination).expect("copy and verify");
+
+        let acl = acl_entries(&source.join("guarded"));
+        assert!(!acl.is_empty(), "the fixture's ACL is in place: {acl:?}");
+        assert_eq!(acl_entries(&destination.join("guarded")), acl);
+        for (link, target) in [("to-directory", "directory"), ("dangling", "nowhere")] {
+            let copied = destination.join(link);
+            assert!(
+                fs::symlink_metadata(&copied)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "{link} is copied as a link, not followed"
+            );
+            assert_eq!(fs::read_link(&copied).unwrap(), Path::new(target));
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_destination_entry_of_another_kind_is_replaced_by_the_source_kind() {
+        let root = temp_root("kind-replacement");
+        let (source, destination) = (root.join("source"), root.join("destination"));
+        fs::create_dir_all(source.join("was-file")).unwrap();
+        fs::write(source.join("was-file/leaf"), b"under a directory").unwrap();
+        fs::write(source.join("was-directory"), b"now a file").unwrap();
+        fs::create_dir_all(destination.join("was-directory/inner")).unwrap();
+        fs::write(destination.join("was-directory/inner/stale"), b"stale").unwrap();
+        fs::write(destination.join("was-file"), b"stale file").unwrap();
+
+        copy_and_verify_blocking(&source, &destination).expect("copy and verify");
+
+        assert!(
+            fs::symlink_metadata(destination.join("was-file"))
+                .unwrap()
+                .is_dir()
+        );
+        assert_eq!(
+            fs::read(destination.join("was-file/leaf")).unwrap(),
+            b"under a directory"
+        );
+        assert!(
+            fs::symlink_metadata(destination.join("was-directory"))
+                .unwrap()
+                .is_file()
+        );
+        assert_eq!(
+            fs::read(destination.join("was-directory")).unwrap(),
+            b"now a file"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_occupied_directory_removed_after_the_destination_snapshot_is_created_again() {
+        use std::cell::Cell;
+
+        let root = temp_root("occupied-directory-removed");
+        let (source, destination) = (root.join("source"), root.join("destination"));
+        fs::create_dir_all(source.join("directory")).unwrap();
+        fs::set_permissions(source.join("directory"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::write(source.join("directory/leaf"), b"leaf bytes").unwrap();
+        // The destination holds the directory, out of date by its mode, when the copy snapshots it.
+        fs::create_dir_all(destination.join("directory")).unwrap();
+        fs::set_permissions(
+            destination.join("directory"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        // Something outside the copier removes it on the copy's first look at the source, after
+        // the destination snapshot recorded it.
+        let looks = Cell::new(0_usize);
+        let mut observe = |path: &Path| {
+            looks.set(looks.get() + 1);
+            if looks.get() == 1 {
+                fs::remove_dir(destination.join("directory")).unwrap();
+            }
+            snapshot(path)
+        };
+        let (source, destination) = validate_copy_roots(&source, &destination).unwrap();
+        converge(&source, &destination, 6, &mut observe).expect("the copy converges");
+
+        assert_eq!(
+            fs::read(destination.join("directory/leaf")).unwrap(),
+            b"leaf bytes"
+        );
+        assert_eq!(mode_of(&destination.join("directory")), 0o750);
+        fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn a_source_moving_after_the_quiescent_pass_fails_verification() {
+        use std::cell::Cell;
+
+        let root = temp_root("moves-after-pass");
+        let (source, destination) = (root.join("source"), root.join("destination"));
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("file"), b"settled").unwrap();
+        // Two source observations end the copy (its first look and the pass that found it
+        // unchanged); the writer moves the source on the next look, the verification's first.
+        let looks = Cell::new(0_usize);
+        let observe = |path: &Path| {
+            looks.set(looks.get() + 1);
+            if looks.get() == 3 {
+                fs::write(source.join("file"), b"moved on").unwrap();
+            }
+            snapshot(path)
+        };
+        let refused = copy_and_verify_observing(&source, &destination, observe)
+            .expect_err("a source that moved after the copy is never verified");
+        assert!(
+            refused.message.contains("changed during verification")
+                || refused.message.contains("copied tree differs"),
+            "{}",
+            refused.message
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
+    fn a_leaf_the_mirror_thought_vacant_replaces_an_unrecorded_occupant() {
+        let root = temp_root("unrecorded-occupant");
+        let (source, destination) = (root.join("source"), root.join("destination"));
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("leaf"), b"source bytes").unwrap();
+        fs::write(destination.join("leaf"), b"unrecorded occupant").unwrap();
+        copy_leaf(&source.join("leaf"), &destination.join("leaf"), false)
+            .expect("copy over an unrecorded occupant")
+            .expect("the source is still there");
+        assert_eq!(fs::read(destination.join("leaf")).unwrap(), b"source bytes");
+
+        fs::write(destination.join("alias"), b"unrecorded occupant").unwrap();
+        assert!(
+            link_leaf(&destination.join("leaf"), &destination.join("alias"), false)
+                .expect("link over an unrecorded occupant")
+        );
+        assert_eq!(
+            fs::metadata(destination.join("alias")).unwrap().ino(),
+            fs::metadata(destination.join("leaf")).unwrap().ino()
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
     #[test]
     fn region_probes_follow_regions_not_extents() {
         use std::cell::Cell;
@@ -1633,6 +1885,7 @@ mod tests {
         )
         .expect("set source file mode");
         std::os::unix::fs::symlink("nested/file", source.join("link")).expect("create symlink");
+        // The clone carries extended attributes on macOS.
         #[cfg(target_os = "macos")]
         write_xattr(&source.join("nested/file"), TEST_XATTR, b"warm");
 
@@ -2062,7 +2315,6 @@ mod tests {
             original.digest
         );
 
-        #[cfg(target_os = "macos")]
         {
             fs::remove_file(destination.join("link")).unwrap();
             symlink("changed", destination.join("link")).unwrap();

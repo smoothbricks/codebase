@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'bun:test';
-
 import { assertDefined, assertNever, assertRecord, expectDefined } from '../assert.js';
 
 // ---------------------------------------------------------------------------

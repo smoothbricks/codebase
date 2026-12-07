@@ -439,8 +439,8 @@ const WASM_ARTIFACT_NAME = 'allocator.wasm';
 const SOURCE_ENTRY = 'crates/lmao-wasm/src/lib.rs';
 
 export function wasmPackageRoot(moduleUrl: string): URL {
-  // Source modules sit at src/lib/wasm/ and built ones at dist/ts/lib/wasm/.
-  return new URL(moduleUrl.includes('/dist/ts/') ? '../../../../' : '../../../', moduleUrl);
+  // The emitter preserves src/ and the shared crate inputs under dist/ts/.
+  return new URL(moduleUrl.includes('/dist/ts/src/') ? '../../../../../' : '../../../', moduleUrl);
 }
 
 /** Only an absent source entry selects the shipping profile; other HTTP failures remain failures. */

@@ -286,11 +286,17 @@ function buildProgram(): Command {
     .option('--dry-run [dryRun]', 'run without pushing, publishing, or writing GitHub Releases', dryRunOption)
     .option('--ref <ref>', 'fixed release graph ref to inspect')
     .option('--platform-outputs <paths>', 'comma-separated cross-platform repair output roots grouped by release SHA')
-    .action(async (options: { dryRun?: boolean; platformOutputs?: string; ref?: string }) => {
-      // The source self-hosting shim has no Typia transform; release commands import transformed output validators.
-      const { releaseRepairPending } = await import('./release/index.js');
-      await releaseRepairPending(await findRepoRoot(), { ...options, dryRun: options.dryRun === true });
-    });
+    .option(
+      '--incoming-release-state <path>',
+      'directory holding release-head and release-state.bundle for the release arriving in this run',
+    )
+    .action(
+      async (options: { dryRun?: boolean; incomingReleaseState?: string; platformOutputs?: string; ref?: string }) => {
+        // The source self-hosting shim has no Typia transform; release commands import transformed output validators.
+        const { releaseRepairPending } = await import('./release/index.js');
+        await releaseRepairPending(await findRepoRoot(), { ...options, dryRun: options.dryRun === true });
+      },
+    );
   release
     .command('build-platform-outputs')
     .description('Build selected current and pending-release platform outputs')
@@ -759,9 +765,8 @@ function buildProgram(): Command {
     .option('--dry-run', 'list what cleanup would delete and delete nothing')
     .option('--json', 'write the result as JSON instead of a sentence')
     .action(async (options: { pr: number; dryRun?: boolean; json?: boolean }) => {
-      const { cleanupPullRequest, describeCleanup, describeInventory, inventoryPullRequest } = await import(
-        './wrangler/deploy-stage.js'
-      );
+      const { cleanupPullRequest, describeCleanup, describeInventory, inventoryPullRequest } =
+        await import('./wrangler/deploy-stage.js');
       const root = await findRepoRoot();
       const { pr } = options;
       const json = options.json === true;

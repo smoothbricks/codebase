@@ -152,9 +152,9 @@ function readLockedDevenv(root: string): LockedDevenvRead {
       remote.kind === 'none' ? `no remote (${remote.reason})` : `no commit hash (rev: ${rev ?? 'absent'})`;
     return {
       kind: 'refused',
-      message:
-        `${DEVENV_LOCK_PATH} locks devenv with ${missing}, so nothing can tell whether it is a release.\n` +
-        RELOCK_DEVENV_AT_A_RELEASE,
+      message: `${DEVENV_LOCK_PATH} locks devenv with ${missing}, so nothing can tell whether it is a release.\n${
+        RELOCK_DEVENV_AT_A_RELEASE
+      }`,
     };
   }
   return { kind: 'locked', locked: { remote: remote.url, rev } };
@@ -187,28 +187,31 @@ function judgeRecord(root: string, locked: LockedDevenv): RecordJudgment {
   switch (read.kind) {
     case 'missing':
       return fails(
-        `${DEVENV_LOCK_PATH} locks devenv at ${locked.rev} from ${locked.remote}, and ${DEVENV_RELEASE_RECORD_PATH} holds no verdict for it.\n` +
-          RECORD_THE_VERDICT,
+        `${DEVENV_LOCK_PATH} locks devenv at ${locked.rev} from ${locked.remote}, and ${DEVENV_RELEASE_RECORD_PATH} holds no verdict for it.\n${
+          RECORD_THE_VERDICT
+        }`,
       );
     case 'unreadable':
       return fails(
-        `${DEVENV_RELEASE_RECORD_PATH} is not a devenv release record: it must be JSON with remote, rev and tag strings.\n` +
-          RECORD_THE_VERDICT,
+        `${DEVENV_RELEASE_RECORD_PATH} is not a devenv release record: it must be JSON with remote, rev and tag strings.\n${
+          RECORD_THE_VERDICT
+        }`,
       );
     case 'read': {
       const { record } = read;
       if (record.rev !== locked.rev || record.remote !== locked.remote) {
         return fails(
-          `${DEVENV_RELEASE_RECORD_PATH} records ${record.tag} for ${record.rev} from ${record.remote}, but ${DEVENV_LOCK_PATH} locks devenv at ${locked.rev} from ${locked.remote}.\n` +
-            RECORD_THE_VERDICT,
+          `${DEVENV_RELEASE_RECORD_PATH} records ${record.tag} for ${record.rev} from ${record.remote}, but ${DEVENV_LOCK_PATH} locks devenv at ${locked.rev} from ${locked.remote}.\n${
+            RECORD_THE_VERDICT
+          }`,
         );
       }
       const version = RECORDED_TAG.exec(record.tag)?.[1];
       if (version === undefined || !isPinnedRelease(version)) {
         return fails(
-          `${DEVENV_RELEASE_RECORD_PATH} records ${record.tag} for ${record.rev} from ${record.remote}, not a release from ${OLDEST_PINNED_DEVENV_TAG} on.\n` +
-            WHY_A_RELEASE +
-            RELOCK_DEVENV_AT_A_RELEASE,
+          `${DEVENV_RELEASE_RECORD_PATH} records ${record.tag} for ${record.rev} from ${record.remote}, not a release from ${OLDEST_PINNED_DEVENV_TAG} on.\n${
+            WHY_A_RELEASE
+          }${RELOCK_DEVENV_AT_A_RELEASE}`,
         );
       }
       return { kind: 'holds', record };
@@ -323,10 +326,9 @@ export async function recordDevenvRelease(root: string): Promise<DevenvReleaseRe
         : `which only ${listed.tags.map(({ tag }) => tag).join(' and ')} name${listed.tags.length === 1 ? 's' : ''}`;
     return {
       kind: 'refused',
-      message:
-        `${DEVENV_LOCK_PATH} locks devenv at ${rev} from ${remote}, ${named}, not a release from ${OLDEST_PINNED_DEVENV_TAG} on.\n` +
-        WHY_A_RELEASE +
-        RELOCK_DEVENV_AT_A_RELEASE,
+      message: `${DEVENV_LOCK_PATH} locks devenv at ${rev} from ${remote}, ${named}, not a release from ${OLDEST_PINNED_DEVENV_TAG} on.\n${
+        WHY_A_RELEASE
+      }${RELOCK_DEVENV_AT_A_RELEASE}`,
     };
   }
   const record: DevenvReleaseRecord = { remote, rev, tag: pinned.tag };

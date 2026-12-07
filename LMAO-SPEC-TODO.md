@@ -60,7 +60,7 @@ This one is a gem: https://github.com/dew-labs/wolfy-interface/blob/dev/AGENTS.M
 ```ts
 export function orElse<O extends UnknownOptional, const O2 extends UnknownOptional>(
   optional: O,
-  alternative: O2
+  alternative: O2,
 ): O | O2;
 
 // Curried version
@@ -94,6 +94,7 @@ export function orElse<O extends UnknownOptional, const O2 extends UnknownOption
   - [ ] Compare to: https://github.com/noshiro-pf/ts-type-forge
 
 - https://github.com/noshiro-pf/ts-data-forge
+
   ```ts
   expectType<Admin, User>('<='); // Admin is a subtype of User
   ```

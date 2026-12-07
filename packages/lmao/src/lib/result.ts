@@ -420,7 +420,7 @@ export type Result<V, E, T extends LogSchema = LogSchema> = Ok<V, T> | Err<E, T>
  * where the LogSchema brand must not participate in constraint solving. Same rationale as
  * AnyResult: the `any` keeps variance open so per-op success/error types flow through.
  */
-// biome-ignore lint/suspicious/noExplicitAny: inference wildcard by design; see doc above.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- inference wildcard by design; see doc above.
 export type InferResult<S, E> = Result<S, E, any>;
 
 /**
@@ -428,7 +428,7 @@ export type InferResult<S, E> = Result<S, E, any>;
  * schema brand must not participate in constraint solving. The `any`s are the point:
  * they keep variance open so per-op success/error types flow through untouched.
  */
-// biome-ignore lint/suspicious/noExplicitAny: inference wildcard by design; see doc above.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- inference wildcard by design; see doc above.
 export type AnyResult = Result<any, any, any>;
 
 // =============================================================================
@@ -437,7 +437,7 @@ export type AnyResult = Result<any, any, any>;
 
 //#region smoo/lmao!n/lmao-entry-result-row-setters
 /** Result members and JavaScript protocols must never become schema setters. */
-// biome-ignore lint/complexity/noBannedTypes: Enumerate Object protocol keys, not wrapper values.
+// eslint-disable-next-line @typescript-eslint/no-empty-object-type, @typescript-eslint/no-wrapper-object-types -- Enumerate Object protocol keys, not wrapper values.
 type ResultMember = keyof Ok<unknown> | keyof Err<unknown> | keyof Object | 'then' | `_${string}`;
 
 /**

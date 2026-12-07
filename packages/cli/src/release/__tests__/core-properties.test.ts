@@ -4,10 +4,10 @@ import {
   firstReleaseVersion,
   groupReleaseTargets,
   pendingReleaseTargets,
-  type ReleasePackageInfo,
-  type ReleaseTagRecord,
   releaseCommitParagraphs,
   releaseCommitProjects,
+  type ReleasePackageInfo,
+  type ReleaseTagRecord,
 } from '../core.js';
 import { planPublishActions } from '../publish-plan.js';
 

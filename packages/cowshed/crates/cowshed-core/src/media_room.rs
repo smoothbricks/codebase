@@ -16,6 +16,10 @@
 //! supervisor socket's lease, so none can start on it meanwhile, and asks the kernel for an
 //! unforced unmount, which a process that holds the mount refuses. A detached workspace attaches
 //! again on its next use, as any detached workspace does.
+//!
+//! The ceiling is macOS's. Linux has no IOKit and so no match-notification queue: its media
+//! reading answers [`std::io::ErrorKind::Unsupported`], which making room reads as no cap, and
+//! nothing is counted or detached there.
 
 use std::collections::BTreeSet;
 use std::time::SystemTime;
@@ -222,6 +226,7 @@ pub fn attach_demand(operation: &OperationRequest) -> AttachDemand {
         Op::CoordinatorDefragment(request)
         | Op::CoordinatorRekey(request)
         | Op::CoordinatorClearNxState(request)
+        | Op::CoordinatorReseed(request)
         | Op::CoordinatorWorker(request)
         | Op::CoordinatorRefreshBuildState(request) => one(&request.workspace),
         Op::CoordinatorExec(params) | Op::WorkerExec(params) => one(&params.workspace),
@@ -316,7 +321,6 @@ mod native {
     use std::path::Path;
     use std::time::SystemTime;
 
-    use cowshed_apfs::SystemCommandRunner;
     use cowshed_apfs::media_cap::MediaReading;
 
     use super::{Busy, Candidate, Demand, Key, Made, Occupancy, Plan, plan};
@@ -327,16 +331,16 @@ mod native {
     };
     use crate::runtime::land_lease::{self, Holding};
     use crate::runtime::supervisor_socket;
+    use crate::runtime::{NativeHost, native_host};
     use crate::storage::StorageLayout;
-    use crate::storage::apfs::native::MacOsApfsExecutionHost;
-    use crate::storage::apfs::{ApfsStorageError, ApfsSubstrate, ApfsSubstrateConfig};
+    use crate::storage::apfs::{
+        ApfsExecutionHost as _, ApfsStorageError, ApfsSubstrate, ApfsSubstrateConfig,
+    };
     use crate::storage::bootstrap::ValidatedHostStorage;
     use crate::storage::lifecycle::{
         LifecycleWorkspace, MountState, Substrate as _, dispatch_blocking,
     };
     use crate::{AdoptedProject, CowshedError, ErrorCode, NativeGatewayInventory, Result};
-
-    type Host = MacOsApfsExecutionHost<SystemCommandRunner>;
 
     /// One adopted project's handles: its substrate, which detaches a workspace with its build
     /// volume.
@@ -344,7 +348,7 @@ mod native {
         repo: AdoptedProject,
         /// The project's session directory, where each workspace's land lease lives.
         sessions: std::path::PathBuf,
-        substrate: ApfsSubstrate<Host>,
+        substrate: ApfsSubstrate<NativeHost>,
     }
 
     /// An attached session workspace.
@@ -531,7 +535,8 @@ mod native {
         Ok((projects, candidates, attached))
     }
 
-    /// One project's attached workspaces.
+    /// One project's attached workspaces. A project whose workspaces are not images (a ZFS
+    /// dataset project) offers none: they register no IOMedia, so detaching one frees no room.
     async fn list_project(
         storage: &ValidatedHostStorage,
         repo: &AdoptedProject,
@@ -542,11 +547,20 @@ mod native {
         let config = ApfsSubstrateConfig::for_storage(storage, &repo.project_root);
         let substrate = ApfsSubstrate::new(
             config.clone(),
-            Host::new(SystemCommandRunner::new(config.namespace), config.clone())
-                .map_err(|error| text(&error))?,
+            native_host(config.clone(), &repo.repo_id, None).map_err(|error| text(&error))?,
         );
         let layout =
             StorageLayout::new(storage.store(), &repo.repo_id).map_err(|error| text(&error))?;
+        if !substrate.host().has_physical_volumes() {
+            return Ok((
+                Project {
+                    repo: repo.clone(),
+                    sessions: layout.project().sessions.clone(),
+                    substrate,
+                },
+                Vec::new(),
+            ));
+        }
         let builds = BuildVolumeLayout::new(layout.project()).map_err(|error| text(&error))?;
         let derived = substrate
             .list(&repo.repo_id)

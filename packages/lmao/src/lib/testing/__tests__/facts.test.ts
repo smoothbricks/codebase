@@ -18,13 +18,13 @@ import {
   logInfo,
   metricFact,
   parseFact,
-  type SpanFact,
   scopeFact,
   spanErr,
+  type SpanFact,
   spanOk,
   spanStarted,
-  type TraceFact,
   tagFact,
+  type TraceFact,
 } from '../facts.js';
 
 describe('facts', () => {

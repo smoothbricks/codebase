@@ -1,7 +1,7 @@
 // One version-sensitive boundary for the checkout's own Nx cache (05_gateway.md, "Publication").
 // DbCache and its native cache field are INTERNAL Nx APIs, not a public stable adapter: each Nx version
 // it was read against is declared in openNxCache with the layout it relies on, and any other is refused.
-// biome-ignore lint/correctness/noUnusedVariables: invoked by the bodies cache_adapter::script prefixes (cache_adapter.rs), not from this file.
+// eslint-disable-next-line no-unused-vars -- invoked by the bodies cache_adapter::script prefixes (cache_adapter.rs), not from this file.
 function openNxCache(root) {
   const path = require('node:path');
   const { createRequire } = require('node:module');
@@ -9,16 +9,18 @@ function openNxCache(root) {
     throw new Error(`Nx cache adapter requires an absolute checkout root, got ${JSON.stringify(root)}`);
   }
   // What each qualified Nx version fixes for this adapter, read in nrwl/nx at that tag: the checkout's
-  // task-database and cache directories (`utils/cache-directory.ts`). In both, the task database is
-  // `<machine>-v<DB_VERSION>.db` there (v3 in 23.2.1, v6 in 24.0.3: `native/db/mod.rs`, `initialize.rs`),
+  // task-database and cache directories (`utils/cache-directory.ts`). In each, the task database is
+  // `<machine>-v<DB_VERSION>.db` there (v3 in 23.2.1, v6 in 24.0.3 and 24.0.6: `native/db/mod.rs`, `initialize.rs`),
   // reached only through Nx's own `NxCache.get`; an entry is `<cache>/<hash>/` with its terminal output in
   // `<cache>/terminalOutputs/<hash>` (`native/cache/cache.rs`); `CachedResult` is `{ code, terminalOutput,
   // outputsPath, size }`; and `HttpRemoteCache` stores and restores an entry as the archive nxArchive (below) writes
-  // (`native/cache/http_remote_cache.rs`, the same source at both tags, built with tar 0.4.44 and flate2 1.1.9 in each
-  // tag's Cargo.lock). 23.2.1's `get` answers a row whose entry directory is gone; 24.0.3's does not.
+  // (`native/cache/http_remote_cache.rs`, the same source outside its tests at each tag, built with tar 0.4.44 and
+  // flate2 1.1.9 in each tag's Cargo.lock). 23.2.1's `get` answers a row whose entry directory is gone; 24.0.3's and
+  // 24.0.6's do not.
   const layouts = new Map([
     ['23.2.1', { workspaceData: '.nx/workspace-data', cache: '.nx/cache' }],
     ['24.0.3', { workspaceData: '.nx/workspace-data', cache: '.nx/cache' }],
+    ['24.0.6', { workspaceData: '.nx/workspace-data', cache: '.nx/cache' }],
   ]);
   const requireNx = createRequire(path.join(root, 'package.json'));
   const version = requireNx('nx/package.json').version;
@@ -60,6 +62,9 @@ function openNxCache(root) {
     cache,
     cacheDir: native.cacheDirectory,
     getLocal: (hash) => native.get(hash),
+    // Nx's own batch lookup (both qualified versions declare `getBatch`): one query, index-aligned with `hashes`,
+    // where `get` commits each key's access time in a transaction of its own.
+    getLocalBatch: (hashes) => native.getBatch(hashes),
     archive: (hash, terminalOutput, code) => nxArchive(path.join(native.cacheDirectory, hash), terminalOutput, code),
   };
 }

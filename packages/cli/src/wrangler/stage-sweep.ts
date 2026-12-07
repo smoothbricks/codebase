@@ -8,8 +8,8 @@
 import typia from 'typia';
 import { ciApiContext, ciApiRequest } from '../github-ci/api.js';
 import { type CloudflareClient, CloudflareRestClient } from './cloudflare.js';
-import { type CleanupResult, cleanupPullRequest, type WranglerCommandDependencies } from './deploy-stage.js';
-import { recordedPullRequests, STAGE_RECORDS_BUCKET, scopeRecordPrefix, stageRecordScope } from './stage-records.js';
+import { cleanupPullRequest, type CleanupResult, type WranglerCommandDependencies } from './deploy-stage.js';
+import { recordedPullRequests, scopeRecordPrefix, STAGE_RECORDS_BUCKET, stageRecordScope } from './stage-records.js';
 
 /** Cloudflare's per-account Durable Object namespace limit; the next namespace fails with 10067. */
 export const DURABLE_OBJECT_NAMESPACE_LIMIT = 500;

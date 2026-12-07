@@ -3,24 +3,28 @@
 //! `setup` is the one command a stranded host can always run. It takes no project, because a host
 //! whose volumes are absent has no adopted checkout to name, and it dispatches beside `gateway`
 //! at the host-service layer rather than through the project runtime bridge
-//! (01a_apfs.md, "`cowshed setup` owns this transaction").
+//! (01a_apfs.md, "`cowshed setup` owns this transaction"). What the host's storage is, and what
+//! provisioning it needs, is the platform's (`cowshed_core::storage::bootstrap::native`): APFS
+//! volumes on macOS, a directory store or the datasets of a ZFS root on Linux. This module sees
+//! only the plan and the report.
 //!
 //! The verb is two phases on purpose. The plan is gathered *before* anything is executed so the
-//! authorization announcement required by 06_cli.md rule 3 can be printed before the dialog
+//! authorization announcement required by 06_cli.md rule 3 can be printed before the prompt
 //! appears rather than alongside it; a plan with nothing to escalate raises no prompt at all.
 //!
 //! `--uninstall` runs the same transaction backwards and is deliberately narrower: it removes
-//! cowshed's machine presence — the tagged `/etc/fstab` pins, the two LaunchAgents, the binaries
-//! they ran — and no volume, image, or workspace. Everything it removes is rebuildable;
-//! everything that holds data it leaves alone. That asymmetry is why teardown needs a census
-//! rather than a confirmation prompt: cowshed has no prompts (06_cli.md), so the refusal is the
-//! prompt and `--force` is the answer.
+//! cowshed's machine presence — the tagged `/etc/fstab` pins, the gateway's service definition,
+//! the binaries it ran — and no volume, image, or workspace. Everything it removes is
+//! rebuildable; everything that holds data it leaves alone. That asymmetry is why teardown needs
+//! a census rather than a confirmation prompt: cowshed has no prompts (06_cli.md), so the refusal
+//! is the prompt and `--force` is the answer.
 
 use crate::args::SetupArgs;
-use crate::capabilities::mbx::{MbxInstall, TargetCollection};
+use crate::capabilities::mbx::{MbxInstall, ShippedFlake, TargetCollection};
 use crate::gateway_service::{
-    CliInstall, Downgrade, ServiceBinaryRefresh, canonical_home, gateway_launch_agent,
-    output_error, remove_host_stable_executable, remove_launch_agent, remove_path_entries,
+    CliInstall, Downgrade, HELPER_NAME, ServiceBinaryRefresh, canonical_home, effective_uid,
+    gateway_launch_agent, output_error, remove_host_stable_executable, remove_launch_agent,
+    remove_path_entries,
 };
 use crate::install_basis::InstallSlot;
 use crate::launchd::RemovalOutcome;
@@ -41,8 +45,8 @@ use cowshed_core::storage::bootstrap::{
     CachesVolume, CanonicalRoots, FstabOutcome, HostAction, HostActionOutcome, HostActionResult,
     HostSetupPlan, HostSetupReport, HostUninstallPlan, RETIRED_CACHES_MOUNTPOINT,
     UninstallFstabOutcome, UninstallReport, UninstallServiceOutcome, VOLUME_MARKER_FILE,
-    VolumeOutcome, VolumeState, execute_host_setup, execute_host_uninstall, main_cowshed_config,
-    plan_host_setup, plan_host_uninstall,
+    VolumeOutcome, VolumeState, ZfsRootSetup, execute_host_setup, execute_host_uninstall,
+    main_cowshed_config, plan_host_setup, plan_host_uninstall,
 };
 use cowshed_core::storage::{StorageLayout, discover_session_images};
 use cowshed_core::{
@@ -183,9 +187,9 @@ impl HostArtifactRemoval {
 
 /// Everything `setup` does to a host, as the seam this verb is tested through.
 ///
-/// Injectable because the real implementation provisions APFS volumes, edits `/etc/fstab`, and
-/// drives launchd: the rendering and the refusal logic — which is all this module owns — have to
-/// be provable without any of them.
+/// Injectable because the real implementation provisions host storage, escalates to do it, and
+/// drives the service manager: the rendering and the refusal logic — which is all this module
+/// owns — have to be provable without any of them.
 #[async_trait]
 pub trait HostSetup: Send {
     async fn plan(&mut self, caches_volume: CachesVolume) -> Result<HostSetupPlan>;
@@ -196,6 +200,14 @@ pub trait HostSetup: Send {
     async fn census(&mut self) -> Result<WorkspaceCensus>;
     /// Which adopted projects have no mounted main, for the readiness sentence.
     async fn unmounted_mains(&mut self) -> Result<MainMounts>;
+    /// Prove that the installed cowshed's root helper can change the ZFS roots this host serves
+    /// ([`crate::zfs_helper::prove`]), writing the root entry that lets it when that is missing
+    /// and a terminal can authorize it: the refusal, carrying the one root command that mends
+    /// it, when it still cannot. `None` for a host with no such root, and for a test host,
+    /// which must never run `sudo`.
+    async fn zfs_helper(&mut self) -> Result<Option<CowshedError>> {
+        Ok(None)
+    }
     /// Probe every adopted checkout's git identity at the workspace mount root.
     async fn git_identity(&mut self) -> Result<GitIdentity>;
     /// Deactivate and delete the host services and the binaries they ran.
@@ -210,7 +222,7 @@ pub trait HostSetup: Send {
     /// a build that cannot install its mbx installs nothing, rather than restarting the gateway on
     /// it and installing it as the CLI before failing. `None` for a test host, which must never
     /// build or link into a real home.
-    fn mbx_flake(&mut self) -> Result<Option<PathBuf>> {
+    fn mbx_flake(&mut self) -> Result<Option<ShippedFlake>> {
         Ok(None)
     }
     /// Install cowshed's pinned mbx beside the installed cowshed (14_nix.md, "mbx"): build the
@@ -218,7 +230,7 @@ pub trait HostSetup: Send {
     ///
     /// `None` for a test host, which must never build or link into a real home; the native host
     /// answers always.
-    async fn install_mbx(&mut self, _flake: &Path) -> Result<Option<MbxInstall>> {
+    async fn install_mbx(&mut self, _flake: &ShippedFlake) -> Result<Option<MbxInstall>> {
         Ok(None)
     }
     /// Name every adopted main in the host mbx's `target.keep` and every shed mount tree in its
@@ -275,6 +287,8 @@ pub struct NativeHostSetup {
     slot: InstallSlot,
     /// Whether this run may install a build that does not contain the installed cowshed.
     downgrade: Downgrade,
+    /// The ZFS root's parent this run was named on the command line (`--zfs-parent`).
+    zfs_parent: Option<String>,
 }
 
 impl NativeHostSetup {
@@ -284,18 +298,32 @@ impl NativeHostSetup {
             roots: CanonicalRoots::global(),
             slot,
             downgrade,
+            zfs_parent: None,
         })
+    }
+
+    /// This setup run, set up for the ZFS root below `parent` when one is named.
+    fn zfs_root(&self) -> ZfsRootSetup {
+        ZfsRootSetup::Setup {
+            parent: self.zfs_parent.clone(),
+        }
+    }
+    pub fn with_zfs_parent(self, parent: Option<String>) -> Self {
+        Self {
+            zfs_parent: parent,
+            ..self
+        }
     }
 }
 
 #[async_trait]
 impl HostSetup for NativeHostSetup {
     async fn plan(&mut self, caches_volume: CachesVolume) -> Result<HostSetupPlan> {
-        plan_host_setup(&self.home, caches_volume).await
+        plan_host_setup(&self.home, caches_volume, &self.zfs_root()).await
     }
 
     async fn execute(&mut self, caches_volume: CachesVolume) -> Result<HostSetupReport> {
-        execute_host_setup(&self.home, caches_volume).await
+        execute_host_setup(&self.home, caches_volume, &self.zfs_root()).await
     }
 
     async fn plan_uninstall(&mut self) -> Result<HostUninstallPlan> {
@@ -323,6 +351,42 @@ impl HostSetup for NativeHostSetup {
         crate::gateway_service::install_cli(&self.home, self.downgrade, &path)
             .await
             .map(Some)
+    }
+
+    async fn zfs_helper(&mut self) -> Result<Option<CowshedError>> {
+        use std::io::IsTerminal as _;
+        let storage = validate_existing_host_storage(&self.home).await?;
+        if !cowshed_core::storage::directory::zfs_installed()
+            && let Some(note) = crate::zfs_helper::WITHOUT_ZFS
+        {
+            cowshed_os::eprintln!("cowshed: {note}");
+        }
+        if self.zfs_parent.is_none()
+            && cowshed_core::storage::directory::zfs_installed()
+            && cowshed_core::storage::directory::roots_naming_caller()
+                .map_err(|error| {
+                    CowshedError::environment_missing(error.to_string(), "cowshed setup")
+                })?
+                .is_empty()
+        {
+            cowshed_os::eprintln!("cowshed: {}", crate::zfs_helper::NAME_A_PARENT);
+        }
+        let setup = crate::gateway_service::running_executable()?;
+        let prove =
+            || crate::zfs_helper::prove(storage.store(), &self.home, effective_uid(), &setup);
+        let Some(unproven) = prove()? else {
+            return Ok(None);
+        };
+        if !crate::zfs_helper::TERMINAL_REMEDY || !std::io::stdin().is_terminal() {
+            return Ok(Some(unproven.refusal));
+        }
+        cowshed_os::eprintln!(
+            "cowshed: installing the root helper where no user can replace it, with the sudoers entry that admits it (sudo may ask for your password)"
+        );
+        match crate::zfs_helper::mend(&unproven.command) {
+            Ok(true) => Ok(prove()?.map(|still| still.refusal)),
+            Ok(false) | Err(_) => Ok(Some(unproven.refusal)),
+        }
     }
 
     async fn install_skill(&mut self) -> Result<Option<SkillInstallReport>> {
@@ -509,7 +573,7 @@ impl HostSetup for NativeHostSetup {
     /// an earlier cowshed installed for sccache.
     ///
     /// Order is load-bearing: the gateway agent is `KeepAlive`, so deleting the binary while its
-    /// agent is still loaded leaves launchd respawning a path that no longer resolves.
+    /// agent is still loaded leaves the service manager respawning a path that no longer resolves.
     async fn remove_host_services(&mut self) -> Result<Vec<HostArtifactRemoval>> {
         let namespace = self.roots.namespace();
         let (gateway_binary, gateway_agent) = gateway_launch_agent(namespace, &self.home)?;
@@ -526,6 +590,14 @@ impl HostSetup for NativeHostSetup {
             HostArtifactRemoval::new(
                 "installed cowshed binary",
                 remove_host_stable_executable(&gateway_binary)?,
+            ),
+            HostArtifactRemoval::new(
+                format!("installed {HELPER_NAME}"),
+                remove_host_stable_executable(
+                    &crate::launchd::HostStableExecutable::new(&self.home, HELPER_NAME).map_err(
+                        |error| CowshedError::internal(format!("{HELPER_NAME}: {error}")),
+                    )?,
+                )?,
             ),
             HostArtifactRemoval::new("mbx beside the installed cowshed", mbx_link),
             HostArtifactRemoval::new("mbx nix GC root", mbx_root),
@@ -582,11 +654,19 @@ impl HostSetup for NativeHostSetup {
     }
 
     /// Nix's build runs on this task: setup's own work, which the operator's interrupt ends.
-    fn mbx_flake(&mut self) -> Result<Option<PathBuf>> {
-        crate::capabilities::mbx::flake_directory().map(Some)
+    fn mbx_flake(&mut self) -> Result<Option<ShippedFlake>> {
+        let installed = crate::launchd::HostStableExecutable::new(
+            &self.home,
+            crate::launchd::COWSHED_BINARY_NAME,
+        )
+        .map_err(crate::gateway_service::launchd_error)?;
+        crate::capabilities::mbx::flake_for_setup(
+            &crate::gateway_service::running_executable()?,
+            &installed,
+        )
     }
 
-    async fn install_mbx(&mut self, flake: &Path) -> Result<Option<MbxInstall>> {
+    async fn install_mbx(&mut self, flake: &ShippedFlake) -> Result<Option<MbxInstall>> {
         crate::capabilities::mbx::install(&self.home, flake).map(Some)
     }
 
@@ -749,7 +829,8 @@ where
         } else {
             Downgrade::Refuse
         },
-    )?;
+    )?
+    .with_zfs_parent(args.zfs_parent.clone());
     dispatch(&mut host, args, json, output).await
 }
 
@@ -856,6 +937,13 @@ where
     let cli = match &failure {
         Some(_) => None,
         None => setup.install_cli().await?,
+    };
+    // Every mutation of a ZFS store goes through the helper this run installed beside cowshed.
+    // It is proven able to act as root here, once it is installed: nothing else says so until a
+    // daemon with no terminal fails on it.
+    let helper = match (&failure, &cli) {
+        (None, Some(CliInstall::Installed { .. })) => setup.zfs_helper().await?,
+        _ => None,
     };
     // After the cowshed it sits beside: the host's mbx is that build's own pin.
     let mbx = match &failure {
@@ -969,6 +1057,9 @@ where
     // Last, after every row and every hint: the operator sees the whole host before the reason
     // this exits non-zero. An mbx build that failed, or a foreign file where its link goes, must not
     // read as installed; the storage transaction succeeded, and that is exactly what the rows say.
+    if let Some(refusal) = helper {
+        return Err(refusal);
+    }
     if let Some(failure) = mbx.as_ref().and_then(MbxInstall::failure) {
         return Err(failure);
     }
@@ -1413,6 +1504,21 @@ fn action_intent(action: &HostAction) -> String {
         } => format!(
             "{name} (UUID {uuid}) at {} holds nothing but its marker and will be deleted; its /etc/fstab pin and mount-service entry are rewritten without it",
             mounted_at.display()
+        ),
+        HostAction::CreateRoot { root, command } => format!(
+            "the ZFS root {root} will be created with `{}`, and read back before the root helper is installed for it",
+            command.join(" ")
+        ),
+        HostAction::InstallRootHelper {
+            roots,
+            helper,
+            sha256,
+            uid,
+        } => format!(
+            "the ZFS root helper {} (sha256 {sha256}) will be installed as root's, read-only, in {}, and /etc/sudoers.d will admit exactly those bytes for uid {uid}, for {}",
+            helper.display(),
+            cowshed_helper::host::SYSTEM_DIRECTORY,
+            roots.join(", ")
         ),
         HostAction::InstallMountService { label } => format!(
             "system LaunchDaemon {label} and encrypted-volume discovery credentials will be converged; current service files remain unchanged"

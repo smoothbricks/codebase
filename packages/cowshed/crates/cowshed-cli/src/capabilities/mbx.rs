@@ -11,6 +11,8 @@
 use cowshed_core::capabilities::mbx::{self, LinkPlan};
 use cowshed_core::{CowshedError, Result};
 use cowshed_os::fork_lock::Run as _;
+use std::ffi::OsStr;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -19,6 +21,54 @@ const FLAKE_DIRECTORY: [&str; 2] = ["nix", "mbx"];
 
 /// The file that identifies [`FLAKE_DIRECTORY`] as the real thing rather than an empty namesake.
 const FLAKE_MANIFEST: &str = "flake.nix";
+
+/// The lock beside [`FLAKE_MANIFEST`] that decides every input's revision.
+const FLAKE_LOCK: &str = "flake.lock";
+
+/// The flake of the sources this build was compiled from, which the build carries: both files
+/// are compiled in from the crate's own sources and Cargo fingerprints them, so wherever the
+/// checkout that built it is now, these are its bytes, and no build-time path is kept.
+const SOURCE_FLAKE: [(&str, &str); 2] = [
+    (
+        FLAKE_MANIFEST,
+        include_str!("../../../../nix/mbx/flake.nix"),
+    ),
+    (FLAKE_LOCK, include_str!("../../../../nix/mbx/flake.lock")),
+];
+
+/// The flake setup builds mbx from (14_nix.md, "mbx").
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ShippedFlake {
+    /// The `nix/mbx` above the running executable: a package's.
+    Directory(PathBuf),
+    /// The flake of the sources a build run from its Cargo profile directory was compiled from
+    /// ([`SOURCE_FLAKE`]).
+    Sources,
+}
+
+impl ShippedFlake {
+    /// The pin the flake's `flake.nix` names, read from its own bytes.
+    fn fork(&self) -> Option<ForkPin> {
+        match self {
+            Self::Directory(directory) => std::fs::read_to_string(directory.join(FLAKE_MANIFEST))
+                .ok()
+                .as_deref()
+                .and_then(ForkPin::parse),
+            Self::Sources => ForkPin::parse(SOURCE_FLAKE[0].1),
+        }
+    }
+}
+
+impl std::fmt::Display for ShippedFlake {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Directory(directory) => write!(formatter, "{}", directory.display()),
+            Self::Sources => {
+                formatter.write_str("the mbx flake this Cargo build carries from its sources")
+            }
+        }
+    }
+}
 
 /// The flake output setup installs.
 const FLAKE_ATTRIBUTE: &str = "mbx";
@@ -35,8 +85,12 @@ pub enum MbxInstall {
         link: PathBuf,
         changed: bool,
     },
-    /// No `nix` on PATH: nothing was built, and the host keeps no mbx.
-    NixMissing { flake: PathBuf },
+    /// No `nix` on PATH and no `mbx` there either: nothing was built or linked, and the host
+    /// keeps no mbx. `fork` is the source `flake` pins, for the operator to install by Cargo.
+    NixMissing {
+        flake: ShippedFlake,
+        fork: Option<ForkPin>,
+    },
     /// `nix build` ran and failed; `stderr` is nix's, verbatim.
     BuildFailed {
         flake: PathBuf,
@@ -65,10 +119,18 @@ impl MbxInstall {
                 link.display(),
                 program.display()
             ),
-            Self::NixMissing { flake } => format!(
-                "mbx: nix is not on PATH, so {} could not be built; this host keeps no mbx and schedules Cargo without it",
-                flake.display()
-            ),
+            Self::NixMissing { flake, fork } => {
+                let install = match fork {
+                    Some(pin) => format!(
+                        "; to use it, install cowshed's mbx fork with `{}` and rerun cowshed setup, which links the mbx on PATH",
+                        pin.cargo_install()
+                    ),
+                    None => String::new(),
+                };
+                format!(
+                    "mbx: nix is not on PATH, so {flake} could not be built; this host keeps no mbx and schedules Cargo without it{install}"
+                )
+            }
             Self::BuildFailed {
                 flake,
                 status,
@@ -113,6 +175,45 @@ impl MbxInstall {
     }
 }
 
+/// The mbx source the shipped flake pins: `inputs.mbx.url = "github:<repository>/<revision>"`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ForkPin {
+    /// `<owner>/<repo>` on GitHub.
+    pub repository: String,
+    pub revision: String,
+}
+
+impl ForkPin {
+    /// The pin `flake_nix` (the text of the flake's `flake.nix`) names, when it names one.
+    pub fn parse(flake_nix: &str) -> Option<Self> {
+        let (_, url) = flake_nix.split_once("inputs.mbx.url")?;
+        let (_, quoted) = url.split_once('"')?;
+        let (url, _) = quoted.split_once('"')?;
+        let (repository, revision) = url.strip_prefix("github:")?.rsplit_once('/')?;
+        let hex = !revision.is_empty() && revision.bytes().all(|byte| byte.is_ascii_hexdigit());
+        (hex && repository.split('/').count() == 2).then(|| Self {
+            repository: repository.to_owned(),
+            revision: revision.to_owned(),
+        })
+    }
+
+    /// The command that builds this pin's `mbx` without nix.
+    pub fn cargo_install(&self) -> String {
+        format!(
+            "cargo install --locked --git https://github.com/{} --rev {} mbx",
+            self.repository, self.revision
+        )
+    }
+}
+
+/// The first `mbx` a `search` path (a `PATH` value) holds, other than cowshed's own `link`.
+fn mbx_on(search: &std::ffi::OsStr, link: &Path) -> Option<PathBuf> {
+    std::env::split_paths(search)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join("mbx"))
+        .find(|candidate| candidate != link && candidate.is_file())
+}
+
 /// A process outcome in words; `None` is a signal, which has no exit code.
 fn exit_phrase(status: Option<i32>) -> String {
     match status {
@@ -127,7 +228,26 @@ fn exit_phrase(status: Option<i32>) -> String {
 /// the same lock a published package does. With `--no-update-lock-file` the build reads that lock and
 /// never rewrites it: a lock that no longer matches the revision `flake.nix` names fails the build
 /// instead of relocking.
-pub fn install(home: &Path, flake: &Path) -> Result<MbxInstall> {
+pub fn install(home: &Path, flake: &ShippedFlake) -> Result<MbxInstall> {
+    install_searching(home, flake, &std::env::var_os("PATH").unwrap_or_default())
+}
+
+/// [`install`] with `search` as the `PATH` that finds `nix`, or else an operator's `mbx`.
+fn install_searching(home: &Path, flake: &ShippedFlake, search: &OsStr) -> Result<MbxInstall> {
+    let Some(nix) = program_on(search, NIX_EXECUTABLE) else {
+        // A host without nix runs the mbx its operator installed from the same pin.
+        let Some(program) = mbx_on(search, &mbx::host_link(home)) else {
+            return Ok(MbxInstall::NixMissing {
+                flake: flake.clone(),
+                fork: flake.fork(),
+            });
+        };
+        let installed = link(home, &program)?;
+        if matches!(installed, MbxInstall::Installed { .. }) {
+            install_cargo_route(home)?;
+        }
+        return Ok(installed);
+    };
     let root = mbx::gc_root(home);
     let parent = root
         .parent()
@@ -135,35 +255,43 @@ pub fn install(home: &Path, flake: &Path) -> Result<MbxInstall> {
     std::fs::create_dir_all(parent).map_err(|error| {
         CowshedError::internal(format!("could not create {}: {error}", parent.display()))
     })?;
+    // Nix reads a flake only from a directory: a Cargo build's own is written for this build.
+    let (directory, written) = match flake {
+        ShippedFlake::Directory(directory) => (directory.clone(), false),
+        ShippedFlake::Sources => (write_source_flake(parent)?, true),
+    };
     // WHY unbounded: the nix build is setup's own work, network-bound on a cold host; the
     // operator's interrupt ends it.
     #[allow(clippy::disallowed_methods)]
-    let output = match Command::new(NIX_EXECUTABLE)
+    let output = match Command::new(&nix)
         .arg("build")
         .arg("--no-update-lock-file")
-        .arg(format!("path:{}#{FLAKE_ATTRIBUTE}", flake.display()))
+        .arg(format!("path:{}#{FLAKE_ATTRIBUTE}", directory.display()))
         .arg("--out-link")
         .arg(&root)
         .output_locked()
     {
         Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(MbxInstall::NixMissing {
-                flake: flake.to_owned(),
-            });
-        }
         Err(error) => {
+            if written {
+                remove_source_flake(&directory)?;
+            }
             return Err(CowshedError::internal(format!(
-                "could not run {NIX_EXECUTABLE} build: {error}"
+                "could not run {} build: {error}",
+                nix.display()
             )));
         }
     };
     if !output.status.success() {
+        // A written flake stays: the retry this failure prints builds it.
         return Ok(MbxInstall::BuildFailed {
-            flake: flake.to_owned(),
+            flake: directory,
             status: output.status.code(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
         });
+    }
+    if written {
+        remove_source_flake(&directory)?;
     }
     let installed = link(home, &rooted_program(&root)?)?;
     if matches!(installed, MbxInstall::Installed { .. }) {
@@ -329,10 +457,71 @@ fn link(home: &Path, program: &Path) -> Result<MbxInstall> {
     })
 }
 
-/// The flake directory this build ships, found by walking up from the running executable:
-/// `dist/bin/<platform>/cowshed` in a package and `target/<profile>/cowshed` in a checkout are
-/// both below the package root that carries `nix/mbx`.
-pub fn flake_directory() -> Result<PathBuf> {
+/// The file Cargo keeps in every profile directory it builds into (`target/<profile>`, and
+/// `target/<triple>/<profile>`): an executable beside one is a build run from where Cargo left it.
+const CARGO_PROFILE_LOCK: &str = ".cargo-lock";
+
+/// `name` in the first absolute directory of `search` that holds it.
+fn program_on(search: &OsStr, name: &str) -> Option<PathBuf> {
+    std::env::split_paths(search)
+        .filter(|directory| directory.is_absolute())
+        .map(|directory| directory.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+/// Write [`SOURCE_FLAKE`] into a fresh directory of this user's alone below `parent`, for one
+/// `nix build`.
+fn write_source_flake(parent: &Path) -> Result<PathBuf> {
+    let started = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let directory = parent.join(format!(".mbx-flake-{}-{started}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .map_err(|error| {
+            CowshedError::internal(format!("could not create {}: {error}", directory.display()))
+        })?;
+    for (name, bytes) in SOURCE_FLAKE {
+        let file = directory.join(name);
+        if let Err(error) = std::fs::write(&file, bytes) {
+            remove_source_flake(&directory)?;
+            return Err(CowshedError::internal(format!(
+                "could not write {}: {error}",
+                file.display()
+            )));
+        }
+    }
+    Ok(directory)
+}
+
+/// Remove a directory [`write_source_flake`] wrote.
+fn remove_source_flake(directory: &Path) -> Result<()> {
+    std::fs::remove_dir_all(directory).map_err(|error| {
+        CowshedError::internal(format!("could not remove {}: {error}", directory.display()))
+    })
+}
+
+/// The flake this build ships (14_nix.md, "mbx"): the first `nix/mbx` that holds a `flake.nix`
+/// above the running executable, which is the package root for a packaged build
+/// (`dist/bin/<platform>/cowshed`). A build run from its Cargo profile directory has no package
+/// above it, because the target directory is the workspace's, or a link to one outside the
+/// checkout, so it builds the flake of the sources it was compiled from, which it carries
+/// ([`SOURCE_FLAKE`]). An installed package never does.
+/// The flake a setup run from `executable` builds mbx from, or `None` when it has nothing to
+/// build: the installed copy (`installed` holds it) installs nothing, its mbx being the one the
+/// install that put it there built (06_cli.md, "Onboarding and repair"), and it has no package
+/// around it to find a flake in. Any other build is [`flake_directory_from`]'s.
+pub fn flake_for_setup(
+    executable: &Path,
+    installed: &crate::launchd::HostStableExecutable,
+) -> Result<Option<ShippedFlake>> {
+    if installed.holds_copy(executable) {
+        return Ok(None);
+    }
+    flake_directory_from(executable).map(Some)
+}
+pub fn flake_directory() -> Result<ShippedFlake> {
     let executable = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .map_err(|error| {
@@ -344,22 +533,25 @@ pub fn flake_directory() -> Result<PathBuf> {
     flake_directory_from(&executable)
 }
 
-fn flake_directory_from(search_from: &Path) -> Result<PathBuf> {
+/// [`flake_directory`] for `executable`. The filesystem is read and nothing else: every directory
+/// above `executable`, then whether `executable` lies in a Cargo profile directory. The error
+/// names every candidate the walk took.
+fn flake_directory_from(executable: &Path) -> Result<ShippedFlake> {
     let mut searched = Vec::new();
-    for ancestor in search_from.ancestors().skip(1) {
-        let candidate = FLAKE_DIRECTORY
-            .iter()
-            .fold(ancestor.to_path_buf(), |path, part| path.join(part));
-        if candidate.join(FLAKE_MANIFEST).is_file() {
-            return Ok(candidate);
-        }
-        searched.push(candidate);
+    if let Some(flake) = flake_above(executable.ancestors().skip(1), &mut searched) {
+        return Ok(ShippedFlake::Directory(flake));
+    }
+    if executable
+        .parent()
+        .is_some_and(|profile| profile.join(CARGO_PROFILE_LOCK).is_file())
+    {
+        return Ok(ShippedFlake::Sources);
     }
     Err(CowshedError::environment_missing(
         format!(
             "could not find the mbx flake ({}/{FLAKE_MANIFEST}) above {}; looked in {}",
             FLAKE_DIRECTORY.join("/"),
-            search_from.display(),
+            executable.display(),
             searched
                 .iter()
                 .map(|path| path.display().to_string())
@@ -368,6 +560,24 @@ fn flake_directory_from(search_from: &Path) -> Result<PathBuf> {
         ),
         "reinstall cowshed; the npm package ships nix/mbx and this install is missing it",
     ))
+}
+
+/// The first of `roots` whose [`FLAKE_DIRECTORY`] holds a [`FLAKE_MANIFEST`]; every candidate
+/// that does not is added to `searched`.
+fn flake_above<'a>(
+    roots: impl Iterator<Item = &'a Path>,
+    searched: &mut Vec<PathBuf>,
+) -> Option<PathBuf> {
+    for root in roots {
+        let candidate = FLAKE_DIRECTORY
+            .iter()
+            .fold(root.to_path_buf(), |path, part| path.join(part));
+        if candidate.join(FLAKE_MANIFEST).is_file() {
+            return Some(candidate);
+        }
+        searched.push(candidate);
+    }
+    None
 }
 
 /// What setup or adopt added to mbx's two target-collection lists (03_caches.md, "mbx"): the
@@ -541,6 +751,44 @@ mod tests {
         root
     }
 
+    /// A host without nix is told the Cargo command for the pin the shipped flake itself names,
+    /// and its own `mbx` on PATH is the one linked: never cowshed's link naming itself.
+    #[test]
+    fn a_host_without_nix_installs_the_flakes_pin_by_cargo() {
+        let shipped = include_str!("../../../../nix/mbx/flake.nix");
+        let pin = ForkPin::parse(shipped).expect("the shipped flake names its pin");
+        assert_eq!(pin.repository, "smoothbricks/mr-boxington");
+        assert!(shipped.contains(&format!("github:{}/{}", pin.repository, pin.revision)));
+        assert_eq!(
+            pin.cargo_install(),
+            format!(
+                "cargo install --locked --git https://github.com/smoothbricks/mr-boxington --rev {} mbx",
+                pin.revision
+            )
+        );
+        for unpinned in [
+            "",
+            "inputs.mbx.url = \"github:smoothbricks/mr-boxington\";",
+            "inputs.mbx.url = \"github:smoothbricks/mr-boxington/main\";",
+            "inputs.mbx.url = \"path:/src/mbx\";",
+        ] {
+            assert_eq!(ForkPin::parse(unpinned), None, "{unpinned}");
+        }
+
+        let home = scratch("path-mbx");
+        let (own, cargo) = (home.join("own"), home.join("cargo"));
+        for directory in [&own, &cargo] {
+            std::fs::create_dir_all(directory).unwrap();
+            std::fs::write(directory.join("mbx"), b"#!/bin/sh\n").unwrap();
+        }
+        let search =
+            std::env::join_paths([home.join("empty"), own.clone(), cargo.clone()]).unwrap();
+        assert_eq!(mbx_on(&search, &own.join("mbx")), Some(cargo.join("mbx")));
+        let search = std::env::join_paths([own.clone()]).unwrap();
+        assert_eq!(mbx_on(&search, &own.join("mbx")), None);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     /// The host's `mbx` is a link to the rooted executable, never a copied inode, retargeted to a
     /// new pin, never put over a file cowshed did not make; uninstall removes only what install
     /// made, and nothing else is written beside it.
@@ -603,22 +851,283 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// Setup run from the installed copy looks for no flake and so is not refused for want of
+    /// one; a packaged build that lacks its flake is still refused.
     #[test]
-    fn the_flake_is_found_from_both_shipped_binary_layouts() {
-        let package = scratch("layouts");
-        let flake = package.join("nix").join("mbx");
-        std::fs::create_dir_all(&flake).unwrap();
-        std::fs::write(flake.join(FLAKE_MANIFEST), b"{}").unwrap();
-        for relative in [
-            ["dist", "bin", "darwin-arm64", "cowshed"].as_slice(),
-            ["target", "release", "cowshed"].as_slice(),
-        ] {
-            let executable = relative
+    fn the_installed_copy_needs_no_flake_and_a_package_without_one_is_refused() {
+        let home = std::fs::canonicalize(scratch("installed-copy")).unwrap();
+        let installed =
+            crate::launchd::HostStableExecutable::new(&home, crate::launchd::COWSHED_BINARY_NAME)
+                .unwrap();
+        std::fs::create_dir_all(installed.directory()).unwrap();
+        let copy = installed
+            .directory()
+            .join(format!("cowshed-{}", "a".repeat(64)));
+        std::fs::write(&copy, b"#!/bin/sh\n").unwrap();
+        assert_eq!(flake_for_setup(&copy, &installed).unwrap(), None);
+
+        let packaged = home.join("pkg/dist/bin/darwin-arm64/cowshed");
+        std::fs::create_dir_all(packaged.parent().unwrap()).unwrap();
+        std::fs::write(&packaged, b"#!/bin/sh\n").unwrap();
+        let refused = flake_for_setup(&packaged, &installed).unwrap_err();
+        assert_eq!(refused.code, cowshed_core::ErrorCode::EnvironmentMissing);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// What a Cargo build carries is its own sources' `nix/mbx`, byte for byte.
+    #[test]
+    fn the_carried_flake_is_the_crates_own_sources() {
+        let sources = PathBuf::from(
+            std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets the crate directory"),
+        )
+        .join("../../nix/mbx");
+        for (name, bytes) in SOURCE_FLAKE {
+            assert_eq!(
+                std::fs::read_to_string(sources.join(name)).unwrap(),
+                bytes,
+                "{name}"
+            );
+        }
+    }
+
+    /// Where setup finds its flake, by the layout the executable runs from (14_nix.md, "mbx"):
+    /// above the executable wherever one is there, else, only for an executable in a Cargo
+    /// profile directory, the flake its own sources held, wherever that checkout is now and with
+    /// no Cargo environment; an installed package without one is refused, naming every candidate.
+    #[test]
+    fn the_flake_is_found_above_the_executable_or_carried_by_a_cargo_build() {
+        /// Which flake answers, or that none does.
+        enum Found {
+            AbovePackage,
+            Carried,
+            Nowhere,
+        }
+        struct Case {
+            name: &'static str,
+            /// The executable, below the package root.
+            executable: &'static [&'static str],
+            /// Whether Cargo's lock lies beside the executable.
+            cargo_profile: bool,
+            /// Whether the package root above the executable carries the flake.
+            package_flake: bool,
+            found: Found,
+        }
+        let cases = [
+            Case {
+                name: "packaged",
+                executable: &["dist", "bin", "linux-x64", "cowshed"],
+                cargo_profile: false,
+                package_flake: true,
+                found: Found::AbovePackage,
+            },
+            Case {
+                name: "package-target",
+                executable: &["target", "release", "cowshed"],
+                cargo_profile: true,
+                package_flake: true,
+                found: Found::AbovePackage,
+            },
+            Case {
+                name: "cargo-profile",
+                executable: &["target", "debug", "cowshed"],
+                cargo_profile: true,
+                package_flake: false,
+                found: Found::Carried,
+            },
+            Case {
+                name: "cargo-triple-profile",
+                executable: &["target", "x86_64-unknown-linux-gnu", "release", "cowshed"],
+                cargo_profile: true,
+                package_flake: false,
+                found: Found::Carried,
+            },
+            Case {
+                name: "installed-without-flake",
+                executable: &["dist", "bin", "linux-x64", "cowshed"],
+                cargo_profile: false,
+                package_flake: false,
+                found: Found::Nowhere,
+            },
+        ];
+        for case in cases {
+            let name = case.name;
+            let root = scratch(&format!("flake-{name}"));
+            // No directory above the executable is a checkout or holds a flake but the package's.
+            let package = root.join("built");
+            let executable = case
+                .executable
                 .iter()
                 .fold(package.clone(), |path, part| path.join(part));
-            assert_eq!(flake_directory_from(&executable).unwrap(), flake);
+            let profile = executable.parent().unwrap();
+            std::fs::create_dir_all(profile).unwrap();
+            if case.cargo_profile {
+                std::fs::write(profile.join(CARGO_PROFILE_LOCK), b"").unwrap();
+            }
+            let package_flake = FLAKE_DIRECTORY
+                .iter()
+                .fold(package.clone(), |path, part| path.join(part));
+            if case.package_flake {
+                std::fs::create_dir_all(&package_flake).unwrap();
+                std::fs::write(package_flake.join(FLAKE_MANIFEST), b"{}").unwrap();
+            }
+
+            let found = flake_directory_from(&executable);
+            match case.found {
+                Found::AbovePackage => {
+                    assert_eq!(
+                        found.unwrap(),
+                        ShippedFlake::Directory(package_flake),
+                        "{name}"
+                    );
+                }
+                Found::Carried => assert_eq!(found.unwrap(), ShippedFlake::Sources, "{name}"),
+                Found::Nowhere => {
+                    let error = found.expect_err(name);
+                    assert_eq!(
+                        error.code,
+                        cowshed_core::ErrorCode::EnvironmentMissing,
+                        "{name}"
+                    );
+                    let message = &error.message;
+                    let looked_in = |candidate: &Path| {
+                        message
+                            .split_once("; looked in ")
+                            .expect("the candidates")
+                            .1
+                            .split(", ")
+                            .any(|listed| Path::new(listed) == candidate)
+                    };
+                    assert!(
+                        message.starts_with(&format!(
+                            "could not find the mbx flake (nix/mbx/flake.nix) above {}; looked in ",
+                            executable.display()
+                        )),
+                        "{name}: {message}"
+                    );
+                    assert!(looked_in(&package_flake), "{name}: {message}");
+                    let nearest = FLAKE_DIRECTORY
+                        .iter()
+                        .fold(profile.to_path_buf(), |path, part| path.join(part));
+                    assert!(
+                        looked_in(&nearest),
+                        "{name}: the walk starts at the executable's directory: {message}"
+                    );
+                }
+            }
+            std::fs::remove_dir_all(&root).unwrap();
         }
-        let _ = std::fs::remove_dir_all(&package);
+    }
+
+    /// A Cargo build's carried flake reaches nix as a directory of this user's alone, written only
+    /// when nix runs: removed once the build succeeds, kept when it fails for the retry the
+    /// failure prints, and never written on a host without nix, which is told the carried pin.
+    #[test]
+    fn a_cargo_builds_flake_is_written_only_for_nix_and_kept_only_for_a_failed_builds_retry() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let written = |home: &Path| -> Vec<PathBuf> {
+            let parent = mbx::gc_root(home).parent().unwrap().to_path_buf();
+            std::fs::read_dir(&parent)
+                .map(|entries| {
+                    entries
+                        .map(|entry| entry.unwrap().path())
+                        .filter(|path| {
+                            path.file_name()
+                                .unwrap()
+                                .to_string_lossy()
+                                .starts_with(".mbx-flake-")
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let script = |path: &Path, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        // No nix and no mbx on PATH: nothing is written, and the pin is the carried flake's.
+        let home = scratch("carried-no-nix");
+        let empty = home.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let outcome = install_searching(&home, &ShippedFlake::Sources, empty.as_os_str()).unwrap();
+        let MbxInstall::NixMissing { flake, fork } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(flake, &ShippedFlake::Sources);
+        assert_eq!(fork, &ForkPin::parse(SOURCE_FLAKE[0].1));
+        assert!(fork.is_some());
+        assert!(
+            !outcome.phrase().contains(".mbx-flake-"),
+            "{}",
+            outcome.phrase()
+        );
+        assert_eq!(written(&home), Vec::<PathBuf>::new());
+        std::fs::remove_dir_all(&home).unwrap();
+
+        // nix fails: the flake it was given stays, private, and the retry names it.
+        let home = scratch("carried-failed");
+        let bin = home.join("bin");
+        script(
+            &bin.join("nix"),
+            "#!/bin/sh\necho 'cannot fetch' >&2\nexit 1\n",
+        );
+        let outcome = install_searching(&home, &ShippedFlake::Sources, bin.as_os_str()).unwrap();
+        let MbxInstall::BuildFailed { flake, .. } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(written(&home), vec![flake.clone()]);
+        assert_eq!(
+            std::fs::metadata(flake).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        for (name, bytes) in SOURCE_FLAKE {
+            assert_eq!(
+                std::fs::read_to_string(flake.join(name)).unwrap(),
+                bytes,
+                "{name}"
+            );
+        }
+        let retry = outcome
+            .failure()
+            .expect("a failed build fails the run")
+            .hint;
+        assert!(
+            retry.contains(&format!("path:{}#{FLAKE_ATTRIBUTE}", flake.display())),
+            "{retry:?}"
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+
+        // nix succeeds: it read the carried flake from a directory that is gone afterwards.
+        let home = scratch("carried-built");
+        let bin = home.join("bin");
+        let seen = home.join("seen-flake.nix");
+        let store = home.join("store/mbx");
+        let test_path = std::env::var("PATH")
+            .expect("the test PATH supplies mkdir")
+            .replace('\'', "'\\''");
+        script(
+            &store.join("bin/mbx"),
+            &format!(
+                "#!/bin/sh\nexport PATH='{test_path}'\nmkdir -p \"$XDG_DATA_HOME/mbx/bin\" && printf '#!/bin/sh\\n' > \"$XDG_DATA_HOME/mbx/bin/cargo\" && printf 'target\\n' > \"$XDG_DATA_HOME/mbx/bin/mbx-target\"\n"
+            ),
+        );
+        script(
+            &bin.join("nix"),
+            &format!(
+                "#!/bin/sh\nflake=${{3#path:}}\ncp \"${{flake%#mbx}}/flake.nix\" {seen} && ln -s {store} \"$5\"\n",
+                seen = seen.display(),
+                store = store.display()
+            ),
+        );
+        let outcome = install_searching(&home, &ShippedFlake::Sources, bin.as_os_str()).unwrap();
+        assert!(
+            matches!(outcome, MbxInstall::Installed { .. }),
+            "{outcome:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&seen).unwrap(), SOURCE_FLAKE[0].1);
+        assert_eq!(written(&home), Vec::<PathBuf>::new());
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]

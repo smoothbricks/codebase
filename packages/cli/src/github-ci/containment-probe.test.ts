@@ -103,13 +103,11 @@ function stagedTree(name: string, claims: readonly OutputClaim[]): CollectedTree
     manifestPath: `/collected/${name}/manifest.json`,
     manifest: { sourceSha: SOURCE_SHA, packageVersions: { cowshed: '1.0.0' } },
     workspacePath,
-    files: claims.map(
-      (claim): StagedOutputFile => ({
-        entry: { ...claim, sha256: DIGEST },
-        source: `${workspacePath}/${claim.path}`,
-        observed: { kind: 'regular', size: claim.size, sha256: DIGEST },
-      }),
-    ),
+    files: claims.map((claim): StagedOutputFile => ({
+      entry: { ...claim, sha256: DIGEST },
+      source: `${workspacePath}/${claim.path}`,
+      observed: { kind: 'regular', size: claim.size, sha256: DIGEST },
+    })),
     workspace: { kind: 'directory', regularFiles: claims.map((claim) => claim.path) },
   };
 }

@@ -1,4 +1,3 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: Shell fixture scripts are literal shell text. */
 import { describe, expect, it } from 'bun:test';
 import { readFileSync, readlinkSync } from 'node:fs';
 import { chmod, cp, mkdir, writeFile } from 'node:fs/promises';

@@ -20,8 +20,8 @@ import {
   PeerLostError,
   type Progress,
   received,
-  SilentError,
   sent,
+  SilentError,
   TimeoutError,
   type Timers,
 } from '../Deadline.js';

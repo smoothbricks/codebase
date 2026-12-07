@@ -4,9 +4,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   assertPrivatePackage,
-  type NpmStatusShell,
   npmProcessStatusShell,
   npmPublishedVersionExists,
+  type NpmStatusShell,
   type PrivateNpmRegistry,
   privateNpmUserconfigContent,
   requirePrivateNpmRegistry,

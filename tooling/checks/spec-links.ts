@@ -488,40 +488,20 @@ export function formatViolation(violation: SpecLinkViolation): string {
   switch (violation.kind) {
     case 'unledgered': {
       const f = violation.finding;
-      return (
-        f.ref.spec +
-        ':' +
-        f.ref.line +
-        ': ' +
-        f.reason +
-        ': ' +
-        f.ref.raw +
-        (f.symbol === undefined ? '' : ` (${f.symbol})`) +
-        ' — ' +
-        f.detail
-      );
+      return `${f.ref.spec}:${f.ref.line}: ${f.reason}: ${f.ref.raw}${
+        f.symbol === undefined ? '' : ` (${f.symbol})`
+      } — ${f.detail}`;
     }
     case 'count':
-      return (
-        violation.row.spec +
-        ': ledger row ' +
-        violation.row.raw +
-        ' counts ' +
-        violation.row.count +
-        ' occurrence(s) but the spec has ' +
-        violation.found
-      );
+      return `${violation.row.spec}: ledger row ${violation.row.raw} counts ${
+        violation.row.count
+      } occurrence(s) but the spec has ${violation.found}`;
     case 'duplicate-row':
       return `${violation.row.spec}: two ledger rows claim ${violation.row.raw}`;
     case 'unowned':
-      return (
-        violation.row.spec +
-        ': ledger row ' +
-        violation.row.raw +
-        ' needs a reason and a tracked defect brief (has ' +
-        JSON.stringify(violation.row.defect) +
-        ')'
-      );
+      return `${violation.row.spec}: ledger row ${
+        violation.row.raw
+      } needs a reason and a tracked defect brief (has ${JSON.stringify(violation.row.defect)})`;
   }
 }
 
@@ -543,13 +523,9 @@ if (import.meta.main) {
   if (violations.length === 0) {
     const sites = SPEC_LINKS.reduce((total, row) => total + row.count, 0);
     console.log(
-      'Spec-link check passed: ' +
-        checked +
-        ' code reference(s) in specs checked; ' +
-        SPEC_LINKS.length +
-        ' ledger row(s) hold ' +
-        sites +
-        ' broken reference(s).',
+      `Spec-link check passed: ${checked} code reference(s) in specs checked; ${SPEC_LINKS.length} ledger row(s) hold ${
+        sites
+      } broken reference(s).`,
     );
     process.exit(0);
   }

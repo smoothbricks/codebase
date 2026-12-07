@@ -14,19 +14,29 @@
 //! foreign holder: the operation's own leases and image locks already refuse the operations a
 //! census guards.
 
-#[cfg(target_os = "macos")]
 use std::collections::BTreeSet;
-#[cfg(target_os = "macos")]
 use std::fs;
 use std::fs::File;
 use std::io;
 use std::os::unix::fs::FileExt as _;
 use std::path::Path;
-#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+
+// The kernel's unique id of the running process `pid` where the kernel gives one: `None` once
+// it has exited, and always on Linux, which records none.
+use platform::unique_id;
 
 /// The process a lease file names. Read from either lease, so a land lease's `holding` is not one
 /// of its fields.
@@ -74,20 +84,6 @@ fn display_command(arguments: impl IntoIterator<Item = std::ffi::OsString>) -> S
     command
 }
 
-/// The kernel's unique id of the running process `pid`; `None` once it has exited.
-#[cfg(target_os = "macos")]
-fn unique_id(pid: u32) -> io::Result<Option<crate::api::held_lock::DecimalU64>> {
-    let pid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
-    Ok(crate::runtime::job_groups::process_record(pid)?
-        .map(|record| crate::api::held_lock::DecimalU64::new(record.unique_id)))
-}
-
-/// Linux records no unique id: its census asks every process (`procfs_census`).
-#[cfg(not(target_os = "macos"))]
-fn unique_id(_pid: u32) -> io::Result<Option<crate::api::held_lock::DecimalU64>> {
-    Ok(None)
-}
-
 /// Write `holder` into the lease `file` this process has just locked, replacing whatever an
 /// earlier holder left: the record's bytes are truncated and rewritten on the locked inode itself,
 /// which is never unlinked or replaced, so the lock and every waiter queued on it stay with it.
@@ -111,21 +107,28 @@ pub fn clear(file: &File, path: &Path) {
 /// Every process other than this one that a lease of the store at `store` names, with the unique id
 /// it has now: the life that wrote the record, which empties it before it lets go of the lease.
 /// A record whose pid names no process, or one with another unique id, names nothing; so does
-/// one without a unique id. One directory listing per project of the store and one `read` per
-/// lease file, and no process-table walk. The store is the census's own
+/// one without a unique id. The store's owners are its one owner enumeration's
+/// ([`crate::storage::bootstrap::project_owner_directories`]: one listing of the store root and one
+/// `lstat` per entry), never every store-root directory, so the controller's own namespaces
+/// (`run/`, whose socket leases a long-lived host holds by the tens of thousands) and an unmarked
+/// directory are never listed (01_storage.md, "Owners are marked, never inferred"). Then one
+/// listing per owner and per project's `sessions` and one `read` per lease file, and no
+/// process-table walk. The store is the census's own
 /// ([`crate::census::CensusScope::store`]): the host's for the host store's census, a fixture's
 /// for a fixture's, and no other store's leases are read. A store, project or lease this user
-/// cannot read names nothing: the census then asks those processes, as it asks any other. This
+/// cannot read names nothing, and so does a store the owner enumeration refuses (a layout that
+/// predates owner markers): the census then asks those processes, as it asks any other. This
 /// process is always asked, lease or not (02_workspaces.md: genuine holders, including the
-/// controller's own pid, refuse).
-#[cfg(target_os = "macos")]
+/// controller's own pid, refuse). Only Darwin's census consults it: Linux's asks every process,
+/// and no lease there carries a unique id, so it would name none.
+#[allow(dead_code)]
 pub(crate) fn running_lifecycle(
     store: &Path,
     mut read: impl FnMut(&Path) -> io::Result<Vec<u8>>,
 ) -> BTreeSet<libc::pid_t> {
     let own = std::process::id();
     let mut running = BTreeSet::new();
-    for owner in directories(store) {
+    for owner in crate::storage::bootstrap::project_owner_directories(store).unwrap_or_default() {
         for project in directories(&owner) {
             for lease in leases(&project.join(crate::repository::SESSIONS_DIRECTORY)) {
                 let Ok(bytes) = read(&lease) else {
@@ -150,7 +153,6 @@ pub(crate) fn running_lifecycle(
 }
 
 /// The subdirectories of `directory`; none when it cannot be listed.
-#[cfg(target_os = "macos")]
 fn directories(directory: &Path) -> Vec<PathBuf> {
     fs::read_dir(directory).map_or_else(
         |_| Vec::new(),
@@ -173,7 +175,6 @@ pub fn is_lease(name: &str) -> bool {
 }
 
 /// The intent and land lease files in a project's `sessions` directory ([`is_lease`]).
-#[cfg(target_os = "macos")]
 fn leases(sessions: &Path) -> Vec<PathBuf> {
     fs::read_dir(sessions).map_or_else(
         |_| Vec::new(),
@@ -228,26 +229,5 @@ mod tests {
             current.unique_id,
             Some(crate::api::held_lock::DecimalU64::new(42))
         );
-    }
-
-    /// A lease names this process with its unique id from the moment it is recorded, and records
-    /// nothing once cleared.
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn a_recorded_holder_names_this_life_and_a_cleared_lease_names_nothing() {
-        let root = crate::temp_root::TempRoot::new("lease-holder");
-        let path = root.join("topic.intent.lock");
-        let file = File::create(&path).expect("lease file");
-        record(&file, &Process::this().expect("this process")).expect("record");
-        let written: Process =
-            serde_json::from_slice(&fs::read(&path).expect("read")).expect("parse");
-        assert_eq!(written.pid, std::process::id());
-        assert_eq!(
-            written.unique_id,
-            unique_id(std::process::id()).expect("own record")
-        );
-        assert!(written.unique_id.is_some());
-        clear(&file, &path);
-        assert!(fs::read(&path).expect("read").is_empty());
     }
 }

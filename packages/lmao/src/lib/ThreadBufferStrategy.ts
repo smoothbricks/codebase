@@ -51,8 +51,7 @@ function statsFor(schema: LogSchema, capacity: number): SpanBufferStats {
 export class ThreadBufferStrategy<
   T extends LogSchema = LogSchema,
   P extends ThreadSpanBufferProvider = ThreadSpanBufferProvider,
-> implements BufferStrategy<T>
-{
+> implements BufferStrategy<T> {
   readonly provider: P;
   readonly capacity: number;
   readonly threadId: bigint;

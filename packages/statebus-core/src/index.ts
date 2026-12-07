@@ -6,9 +6,8 @@ export type { Computed } from '@tldraw/state';
 declare const _byID_: unique symbol;
 
 declare module '@smoothbricks/statebus-core' {
-  export interface States {
-    // User defined mapping of state-key to state-value type (primitive or object shape)
-  }
+  export interface States {}
+  // User defined mapping of state-key to state-value type (primitive or object shape)
 
   /**
    * ByID is a marker type that indicates that every Substate should be indexed by an id.

@@ -15,8 +15,9 @@ use columine_vm::logical_export::Interner;
 use columine_vm::meta::SlotMetaView;
 use columine_vm::row_exprs::BatchView;
 use columine_vm::row_exprs::{
-    Binding, EntryReads, LANED_ROW_EXPRESSIONS_MAGIC, LiveColumns, ROW_EXPRESSIONS_MAGIC, RowCell,
-    RowColumns, RowExpression, RowPlan, StoredRow, bind_row_columns,
+    BatchBody, BatchCall, Binding, BoundEntry, EntryReads, LANED_ROW_EXPRESSIONS_MAGIC,
+    LiveColumns, ROW_EXPRESSIONS_MAGIC, RowCell, RowColumns, RowExpression, RowPlan, StoredRow,
+    bind_row_columns,
 };
 use columine_vm::state_init::{DEFAULT_ACCEPTED_PROGRAM_MAGICS, calculate_state_size, init_state};
 use columine_vm::vm::{CheckedMap, Vm, col_i64_exact, col_u32_exact, i64s_as_bytes, u32s_as_bytes};
@@ -390,6 +391,123 @@ fn a_later_entry_reads_an_earlier_wide_column_at_its_lane() {
     );
     let sum = agg_value_i64(&state, SlotMetaView::read(&state, 0).offset);
     assert_eq!(sum, 2 * TWO_53 + 5);
+}
+
+/// [`Wide`], whose i64 entries answer through batch bodies: one call per entry per batch, the row evaluator never.
+struct WideBodies;
+
+fn wide_body(mut call: BatchCall<'_, '_>) -> Result<(), ErrorCode> {
+    let batch = call.batch;
+    let types = call.types;
+    let (op, col) = (call.expression[0], u32::from(call.expression[1]));
+    let column = batch.column(col);
+    let len = batch.batch_len;
+    let out = call.out_bytes();
+    for (row, &ty) in types.iter().enumerate() {
+        if ty != ORDER_TYPE {
+            continue;
+        }
+        let cell = match op {
+            PAST_F64 => {
+                TWO_53
+                    + i64::from(col_u32_exact(column, len).ok_or(ErrorCode::ColumnUnderrun)?[row])
+            }
+            NEXT => col_i64_exact(column, len).ok_or(ErrorCode::ColumnUnderrun)?[row] + 1,
+            _ => return Err(ErrorCode::InvalidProgram),
+        };
+        out[row * 8..row * 8 + 8].copy_from_slice(&cell.to_le_bytes());
+    }
+    Ok(())
+}
+
+impl RowExpression for WideBodies {
+    fn admit(
+        &mut self,
+        expr: &[u8],
+        lane: CmpType,
+        reads: &mut EntryReads<'_>,
+    ) -> Result<Binding, ErrorCode> {
+        Wide.admit(expr, lane, reads)
+    }
+
+    fn admit_batch(&mut self, entry: BoundEntry<'_>) -> Result<Option<BatchBody>, ErrorCode> {
+        assert_eq!(entry.lane, CmpType::I64);
+        assert_eq!(entry.match_ids, ORDER_TYPE.to_le_bytes());
+        let body: BatchBody = wide_body;
+        Ok(Some(body))
+    }
+
+    fn eval(
+        &mut self,
+        _: &[u8],
+        _: CmpType,
+        _: &BatchView<'_>,
+        _: u32,
+        _: &mut dyn columine_vm::logical_export::Interner,
+    ) -> Result<RowCell, ErrorCode> {
+        unreachable!("a bound entry with a batch body never reaches the row evaluator")
+    }
+}
+
+/// columine 07 §3: a batch body answers any bound entry, in any lane, reading host and earlier derived columns.
+#[test]
+fn i64_entries_bind_through_their_batch_bodies_as_the_row_evaluator_would() {
+    let init_section = [0x10, 0, 2, AggType::SumI64 as u8, 0, 0];
+    let prog = program(
+        1,
+        &init_section,
+        &[0x49, 0, DERIVED_2, 0],
+        &table(
+            LANED_ROW_EXPRESSIONS_MAGIC,
+            &[
+                laned(DERIVED, CmpType::I64, [PAST_F64, N_COL]),
+                laned(DERIVED_2, CmpType::I64, [NEXT, DERIVED]),
+            ],
+        ),
+    );
+    let mut state = init(&prog);
+    let (types, keys, ns) = (
+        [ORDER_TYPE, ORDER_TYPE + 1, ORDER_TYPE],
+        [1u32, 2, 3],
+        [1u32, 9, 2],
+    );
+    let mut cols: Vec<&[u8]> = vec![
+        u32s_as_bytes(&types),
+        u32s_as_bytes(&keys),
+        u32s_as_bytes(&ns),
+        &[],
+        &[],
+    ];
+    let mut rows = RowColumns::new();
+    let mut eval = WideBodies;
+    let mut live = plan_and_bind(
+        &prog,
+        &ReduceReads::of(&prog).expect("the reduce reads derive"),
+        &state,
+        &mut cols,
+        3,
+        &mut eval,
+        &mut NoStrings,
+        &mut rows,
+    )
+    .expect("bind");
+    assert_eq!(live.bodies(), 2, "both entries answered by their bodies");
+    assert_eq!(
+        cols[usize::from(DERIVED)],
+        i64s_as_bytes(&[TWO_53 + 1, 0, TWO_53 + 2])
+    );
+    assert_eq!(
+        cols[usize::from(DERIVED_2)],
+        i64s_as_bytes(&[TWO_53 + 2, 0, TWO_53 + 3])
+    );
+    assert_eq!(
+        Vm::default().execute_batch_live(&mut state, &prog, &cols, 3, &mut live),
+        OK
+    );
+    assert_eq!(
+        agg_value_i64(&state, SlotMetaView::read(&state, 0).offset),
+        2 * TWO_53 + 5
+    );
 }
 
 #[test]

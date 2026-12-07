@@ -7,9 +7,9 @@ import {
   captureHeldVerdict,
   type HeldCandidate,
   type HeldContext,
+  heldProverOn,
   type HeldVerdict,
   type HolderStats,
-  heldProverOn,
   parseHeldVerdict,
   validateHeldVerdict,
 } from './ram-temp-held.js';

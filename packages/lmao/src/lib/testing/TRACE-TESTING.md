@@ -38,8 +38,8 @@ when its facts are read (a test's own span) states `started` and no outcome.
 ## Usage
 
 ```typescript
-import { TestTracer, defineOpContext } from '@smoothbricks/lmao';
-import { extractFacts, spanStarted, spanOk, spanErr, tagFact, logInfo } from '@smoothbricks/lmao/testing';
+import { defineOpContext, TestTracer } from '@smoothbricks/lmao';
+import { extractFacts, logInfo, spanErr, spanOk, spanStarted, tagFact } from '@smoothbricks/lmao/testing';
 
 // 1. Run traced code
 const tracer = new TestTracer(opContext);
@@ -57,7 +57,7 @@ const facts = extractFacts(tracer.rootBuffers[0]);
 expect(facts.has(spanOk('process-order'))).toBe(true);
 expect(facts.has(tagFact('orderId', 'ord-123'))).toBe(true);
 expect(facts.hasInOrder([spanStarted('validate'), spanOk('validate'), spanStarted('charge'), spanOk('charge')])).toBe(
-  true
+  true,
 );
 expect(facts.hasMatch('span:*: err(*)')).toBe(false);
 ```
@@ -75,6 +75,12 @@ expect(facts.hasMatch('span:*: err(*)')).toBe(false);
 
 `querySpan(buffer).ownFacts()` reads one span's own facts (its lifecycle, retries, tags and logs), never a descendant's,
 so a tag or outcome selects that span alone: `spans.filter((s) => s.ownFacts().has(tagFact('result', 'done')))`.
+
+## Bun Harness Identity
+
+`currentTestName()` from `@smoothbricks/lmao/testing/bun` returns the running traced test's identity as
+`describePath > label` (or `label` alone at top level), reading from the active test span's row 0. Outside a traced
+`it()`, it returns `undefined` without throwing.
 
 ## Buffer Layout (Why This Works)
 

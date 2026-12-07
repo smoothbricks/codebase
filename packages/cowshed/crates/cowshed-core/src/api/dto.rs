@@ -1884,7 +1884,9 @@ pub enum ExitStatus {
     Signaled { signal: i32, core_dumped: bool },
 }
 
-/// The disk tool `host.diskCommand` runs, as `disk-command` names it: never a path.
+/// The disk tool `host.diskCommand` runs, as `disk-command` names it: never a path. Both are
+/// macOS's own tools. A Linux host has neither, so the call is refused there as
+/// `environment-missing`: its store's datasets and directories are managed by cowshed itself.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiskCommandTool {
@@ -3172,6 +3174,10 @@ pub struct ExecRequest {
     /// interactive when its requester awaits its result, a gate when a trusted coordinator route
     /// asks for one, or a resident.
     pub class: ExecClass,
+    /// The land process running this gate job (05_gateway.md "A land's gate takes tokens back").
+    /// Only the trusted coordinator route that grants `ExecClass::Gate` may carry it; `None` for
+    /// trains, operators and non-gate jobs.
+    pub lander: Option<JobLander>,
     /// The most compiler and test threads the command's jobserver holds; `None` holds the host's
     /// cores, and a larger want is held to them (`JobScheduling::requested`, 05_gateway.md
     /// "Parallelism inside a job").
@@ -3185,6 +3191,15 @@ pub struct ExecRequest {
     /// Who keeps the job's record: cowshed, in the workspace's protected records, or the caller,
     /// in its own log, with no disk record kept here (11_shell.md, "Caller-owned jobs").
     pub record: JobRecord,
+}
+
+/// The land process (`COWSHED_LANDER=<pid>:<start>`) whose declared gate submitted an exec
+/// (05_gateway.md "Gates and lands", "A land's gate takes tokens back").
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct JobLander {
+    pub pid: u32,
+    pub start: u64,
 }
 
 /// Where an exec's command runs (07_api.md "Exec and grants").
@@ -3480,12 +3495,23 @@ pub struct AdoptOptions {
     pub path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repo_id: Option<RepoId>,
+    /// The capacity main is created with, as `resize` spells one (`20g`). An APFS store makes
+    /// the sparse image that size, a ZFS store sets it as the dataset's `refquota`, and a
+    /// plain-directory store has no capacity to set: it reads the value and caps nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capacity: Option<String>,
     pub quarantine: bool,
     /// Explicitly replace an adopted main through verified, retained-source re-adoption.
-    /// False keeps ordinary adoption idempotent.
+    /// False keeps ordinary adoption idempotent. Re-adoption returns the space of a sparse image
+    /// that only grew, so only an APFS store has it: a ZFS or plain-directory store, which frees
+    /// space as files are deleted, refuses it as [`SubstrateOperation::ReAdopt`].
     pub re_adopt: bool,
+    /// What the adopted project is kept on. Omitted, it is the host's default: APFS images on
+    /// macOS, and on Linux the one substrate the store is. A value the host does not keep a
+    /// project on, or another than an already adopted project has, is refused as a usage error
+    /// before anything changes; an adoption never moves a project between substrates.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filesystem: Option<StoreSubstrate>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -3494,6 +3520,8 @@ pub struct ForkOptions {
     #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
     pub revision: Option<RevisionTarget>,
     pub clean: bool,
+    /// Show the workspace's volume in Finder. A presentation flag of an APFS mount: a ZFS or
+    /// plain-directory store accepts it and has nothing to show it in.
     pub browse: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slot: Option<u32>,
@@ -3512,16 +3540,124 @@ pub struct ForkOptions {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct AttachOptions {
+    /// As [`ForkOptions::browse`]: Finder presentation, with no effect off an APFS store.
     pub browse: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observed_path: Option<PathBuf>,
     /// One attach of an aggregate (`attach` with no name, `attach --all`): it makes no room under
     /// IOKit's IOMedia ceiling, since detaching some sessions to attach others frees nothing
-    /// (02_workspaces.md, "Making room for an attach").
+    /// (02_workspaces.md, "Making room for an attach"). The ceiling is macOS's; a Linux host has
+    /// none, and no attach there makes room.
     pub aggregate: bool,
 }
 
-/// Which of a workspace's volumes `cowshed resize` grows: its image, or its build volume and the
+/// What a project's workspaces and build volumes are kept as (09_substrates.md). A Linux store
+/// is one substrate and keeps every project on it; a macOS store keeps each project on APFS
+/// images or on ZFS datasets, as its adoption chose (`AdoptOptions::filesystem`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StoreSubstrate {
+    /// One APFS sparse image per payload, attached and mounted as a volume (macOS).
+    Apfs,
+    /// One ZFS dataset per payload, mounted where the store has the payload's directory and
+    /// capped by its `refquota`.
+    Zfs,
+    /// One real directory per payload on whatever filesystem holds the store: no volume, no
+    /// capacity and no block statistics of its own.
+    Directory,
+}
+
+impl StoreSubstrate {
+    /// Whether a store on this substrate has `operation`: the one table a verb is refused by.
+    /// An APFS image has every one; a ZFS dataset has a capacity, its `refquota`, and nothing
+    /// else an image file has; a plain directory has none.
+    pub const fn supports(self, operation: SubstrateOperation) -> bool {
+        match self {
+            Self::Apfs => true,
+            Self::Zfs => matches!(
+                operation,
+                SubstrateOperation::ResizeWorkspace | SubstrateOperation::ResizeBuildVolume
+            ),
+            Self::Directory => false,
+        }
+    }
+
+    /// Whether a payload is a volume of its own, mounted at its root with used-byte statistics
+    /// a job's volume samples read (`JobVolumeUsage`). A plain directory shares its filesystem
+    /// with everything else on it.
+    pub const fn has_volumes(self) -> bool {
+        match self {
+            Self::Apfs | Self::Zfs => true,
+            Self::Directory => false,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Apfs => "apfs",
+            Self::Zfs => "zfs",
+            Self::Directory => "directory",
+        }
+    }
+}
+
+impl fmt::Display for StoreSubstrate {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A physical-volume operation some substrate does not have. A verb that needs one on a store
+/// without it is refused before anything is changed, as `unsupported` on the error
+/// ([`crate::error::SubstrateRefusal`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SubstrateOperation {
+    /// `resize` of a workspace. A plain directory has no capacity; a ZFS dataset's is its
+    /// `refquota`, which `resize` raises.
+    ResizeWorkspace,
+    /// `resize --build`, and reading a build volume's capacity. A plain directory has none.
+    ResizeBuildVolume,
+    /// `defrag` of a workspace: only an image file has extents to rewrite contiguously.
+    DefragmentWorkspace,
+    /// `defrag` of the build volumes a workspace owns.
+    DefragmentBuildVolume,
+    /// `adopt --re-adopt`: only a sparse image keeps space its files no longer use.
+    ReAdopt,
+    /// Compacting a seed image by copying it.
+    CompactSeed,
+    /// Proving an image's extent count within the fork budget.
+    ExtentBudget,
+    /// Naming a volume in the file system's own label.
+    VolumeLabel,
+    /// Mounting a payload read-only.
+    ReadOnlyMount,
+}
+
+impl SubstrateOperation {
+    /// The operation as a sentence names it, after "does not support".
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::ResizeWorkspace => "resizing a workspace",
+            Self::ResizeBuildVolume => "build volume capacities",
+            Self::DefragmentWorkspace => "defragmenting a workspace",
+            Self::DefragmentBuildVolume => "defragmenting a build volume",
+            Self::ReAdopt => "re-adoption",
+            Self::CompactSeed => "compacting a seed",
+            Self::ExtentBudget => "proving a physical image's extent budget",
+            Self::VolumeLabel => "volume labels",
+            Self::ReadOnlyMount => "read-only mounts",
+        }
+    }
+}
+
+impl fmt::Display for SubstrateOperation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.describe())
+    }
+}
+
+/// Which of a workspace's volumes `cowshed resize` grows: its own, or its build volume and the
 /// workspace's seed with it (16_build_volumes.md, "Substrate").
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3530,7 +3666,10 @@ pub enum ResizeVolume {
     Build,
 }
 
-/// What `cowshed resize` changed, with both capacities as the image itself reports them.
+/// What `cowshed resize` changed, with both capacities as the volume itself reports them: an
+/// APFS image's size, or a ZFS dataset's `refquota`. A plain-directory store has no capacity and
+/// refuses the verb ([`SubstrateOperation::ResizeWorkspace`],
+/// [`SubstrateOperation::ResizeBuildVolume`]).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ResizeResult {
@@ -3541,7 +3680,9 @@ pub struct ResizeResult {
 }
 
 /// What `cowshed defrag` changed: the image's extents before and after its data was rewritten
-/// contiguously, and the data bytes the rewrite copied.
+/// contiguously, and the data bytes the rewrite copied. Only an APFS store has an image to
+/// rewrite: a ZFS or plain-directory store refuses the verb
+/// ([`SubstrateOperation::DefragmentWorkspace`]).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DefragmentResult {
@@ -3564,6 +3705,37 @@ pub struct NxStateClearResult {
     pub workspace_data_entries: u64,
 }
 
+/// What `cowshed reseed` did (16_build_volumes.md, "Reseed"): the workspace's build volume
+/// replaced by a clone of `clonedFrom` (its target's latest seed, or an mbx target's live volume),
+/// the bytes the previous volume's image had allocated (shared with its clones, so not all freed),
+/// and, in a project without mbx, what the source mtime pass changed.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReseedResult {
+    pub workspace: WorkspaceName,
+    pub target: WorkspaceName,
+    /// The recorded non-main fork parent whose canonical image was absent, if main was used instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub missing_fork_parent: Option<WorkspaceName>,
+    pub cloned_from: String,
+    pub previous_volume: String,
+    pub previous_bytes: u64,
+    pub volume: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_mtimes: Option<ReseedSourceMtimes>,
+}
+
+/// The source mtime pass of a reseed without mbx (16_build_volumes.md, "Reseed"): the workspace's
+/// files that are regular files in both checkouts, those given the target's newer mtime for equal
+/// bytes, those compared by bytes, and those whose bytes differ, given the time of the pass.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReseedSourceMtimes {
+    pub examined: u64,
+    pub advanced: u64,
+    pub compared: u64,
+    pub republished: u64,
+}
 /// What `cowshed cache clear` deleted from the project's accepted-task store the gateway serves
 /// (03_caches.md, "Nx accepted-task artifact service"): the archives in its entries directory.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -3660,9 +3832,13 @@ pub struct RebaseOptions {
     pub expected_source_head: Option<GitOid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_onto_head: Option<GitOid>,
-    /// Finish or undo the rebase this verb stopped at a conflict (`--continue`, `--abort`).
+    /// Finish, undo or close the rebase this verb stopped at a conflict (`--continue`, `--abort`,
+    /// `--finalize`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume: Option<RebaseResume>,
+    /// The head the finished replay left, which `resume: finalize` requires the branch to stand at.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_head: Option<GitOid>,
 }
 
 /// The rebase a conflict stopped, carried on (02_workspaces.md, "`cowshed rebase`").
@@ -3673,6 +3849,11 @@ pub enum RebaseResume {
     Continue,
     /// Put the branch back at the head the rebase started from.
     Abort,
+    /// Close a stopped rebase that was finished in the workspace: only cowshed's record of it is
+    /// removed, and only when that record names `expected_source_head` and `expected_onto_head`,
+    /// no Git operation is in progress, no path is unmerged and the branch the rebase started on
+    /// stands at `expected_head`. It stages nothing and continues nothing.
+    Finalize,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -4525,7 +4706,8 @@ pub struct MirrorInfo {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GatewayStatus {
-    /// Whether launchd has the gateway agent loaded.
+    /// Whether the user's service manager (launchd on macOS, systemd on Linux) has the gateway
+    /// service loaded.
     pub installed: bool,
     /// Whether the control socket answered a status request.
     pub running: bool,
@@ -4564,6 +4746,14 @@ pub struct GatewayStatus {
     /// turn. Read without taking a turn; empty when no land is queued or the queues could not be read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub land_turns: Vec<LandTurnQueue>,
+    /// Installs currently waiting for the queued land turns to empty (`fence: "wait"`), in wait
+    /// order; absent on the wire when none waits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waiting_installs: Vec<WaitingInstall>,
+    /// Land-turn asks currently parked behind a waiting install or an install fence, in arrival
+    /// order; absent on the wire when none is parked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parked_asks: Vec<ParkedLandTurn>,
     /// Why `land_turns` could not be read, when reading it failed; the rest of the status is still
     /// served.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4579,6 +4769,45 @@ pub struct LandTurnQueue {
     pub tickets: Vec<Ticket>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub abandoned: Vec<crate::land_turn::Abandonment>,
+}
+
+/// An install currently waiting for the gateway's land turns to empty (`fence: "wait"`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WaitingInstall {
+    /// The waiting install's pid, as the kernel named its Unix control-socket peer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// When the install began waiting, in milliseconds since the Unix epoch.
+    pub waiting_unix_ms: u64,
+}
+
+/// A land-turn ask currently parked behind a waiting install or an install fence.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ParkedLandTurn {
+    pub repo: LandTurnName,
+    pub workspace: String,
+    pub pid: u32,
+    pub asked_unix_ms: u64,
+    pub command: String,
+}
+
+/// One waiting install withdrawn by `land-turns-withdraw` (`cowshed gateway withdraw-install`).
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WithdrawnInstall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    pub waiting_unix_ms: u64,
+    pub waited_ms: u64,
+}
+
+/// The result of `cowshed gateway withdraw-install --json`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WithdrawInstallReport {
+    pub withdrawn_installs: Vec<WithdrawnInstall>,
 }
 
 /// The daemon and CLI executables, when their contents differ.
@@ -4784,6 +5013,7 @@ result_bodies!(
     ResizeResult,
     DefragmentResult,
     NxStateClearResult,
+    ReseedResult,
     CacheClearReport,
     SlotResult,
     WorkspaceInfo,
@@ -4797,6 +5027,7 @@ result_bodies!(
     GrantSet,
     ProjectGrants,
     GatewayStatus,
+    WithdrawInstallReport,
     MirrorInfo,
     AuditEvent,
     SkillInstallReport,

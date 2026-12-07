@@ -1191,13 +1191,53 @@ impl LocalWaitCauses {
 ///
 /// Dropping this future owns only connection state: its unanswered requests are abandoned, its
 /// streams end, and routed jobs remain owned by the router actor.
+///
 /// Serve a process-external controller connection; private error causes never cross its wire.
+/// The connection runs on a thread of its own, under a current-thread runtime of its own, apart
+/// from the router actor's: a route that waits in a kernel call on the actor's thread (a disk
+/// lease, a disk command, a queued image lock, a slow file-system call) then keeps the
+/// connection's heartbeats coming, naming that op as `busy` with its `forMs` rising, instead of
+/// silencing every call on it (05_gateway.md, "Deadlines";
+/// smoo/cowshed!n/controller-connection-own-thread). An in-process pair stays on its caller's
+/// runtime ([`serve_controller_connection_in_process`]).
 pub async fn serve_controller_connection(
     descriptor: OwnedFd,
     authority: ConnectionAuthority,
     router: RouterHandle,
 ) -> Result<()> {
-    serve_controller_connection_inner(descriptor, authority, router, None).await
+    // Held until this future ends: dropping it ends the connection on its thread.
+    let (_dropped, dropping) = oneshot::channel::<()>();
+    let (done, finished) = oneshot::channel();
+    std::thread::Builder::new()
+        .name("cowshed-controller-connection".to_owned())
+        .spawn(move || {
+            let served = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| {
+                    connection_error(format!(
+                        "the controller connection's runtime failed to start: {error}"
+                    ))
+                })
+                .and_then(|runtime| {
+                    runtime.block_on(async move {
+                        tokio::select! {
+                            served = serve_controller_connection_inner(descriptor, authority, router, None) => served,
+                            _ = dropping => Ok(()),
+                        }
+                    })
+                });
+            // Nobody hears an answer once this future was dropped.
+            let _ = done.send(served);
+        })
+        .map_err(|error| {
+            connection_error(format!(
+                "the controller connection's thread failed to start: {error}"
+            ))
+        })?;
+    finished.await.map_err(|_| {
+        CowshedError::internal("the controller connection's thread ended without an answer")
+    })?
 }
 
 /// Serve the server end of an in-process pair with its connection-local wait custody.
@@ -1311,7 +1351,7 @@ async fn serve_connection_with_waits<W: AsyncWrite + Unpin + Send + 'static>(
         tokio::select! {
             (reader, frame) = incoming.as_mut(), if !closing => {
                 let Some(frame) = frame? else {
-                    return Ok(());
+                    return ended_answers(&mut answers);
                 };
                 incoming.set(next_frame(reader));
                 let (request, upload) = match frame {
@@ -1445,6 +1485,21 @@ async fn serve_connection_with_waits<W: AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
+/// How the connection ends when its peer closes: the error of the first answer that has
+/// already ended in one, else `Ok` with every ended answer read. An answer still running is not
+/// waited for. The connection runs on a thread of its own, so the close and a fatal refusal's
+/// end may be ready together and the loop's select takes either; reading the ended answers here
+/// is what makes the result the same both ways (specs/cowshed/laws/connection_close.bend,
+/// `close_reports_every_ended_answer`).
+fn ended_answers(answers: &mut tokio::task::JoinSet<(u64, Result<()>)>) -> Result<()> {
+    while let Some(outcome) = answers.try_join_next() {
+        let (_, outcome) = outcome.map_err(|error| {
+            CowshedError::internal(format!("controller RPC answer task failed: {error}"))
+        })?;
+        outcome?;
+    }
+    Ok(())
+}
 /// A validated call, ready to route: its id, whether it asked for its steps, its decoded request
 /// and upload frame, for a stream-lane call where its demands arrive, and for any other call
 /// where its caller's close arrives.
@@ -2284,3 +2339,54 @@ mod heartbeat_tests {
         }
     }
 }
+
+//#region smoo/cowshed!n/controller-connection-own-thread
+/// The peer's close as specs/cowshed/laws/connection_close.bend proves it
+/// (`close_reports_every_ended_answer`), on the two queues the model tells apart. The tasks hold
+/// no wait, so one yield of the test's own thread runs each to its end; the running one never ends.
+#[cfg(test)]
+mod close_tests {
+    use super::*;
+
+    type Answers = tokio::task::JoinSet<(u64, Result<()>)>;
+
+    async fn ended(outcomes: Vec<Result<()>>) -> Answers {
+        let mut answers = Answers::new();
+        let mut handles = Vec::with_capacity(outcomes.len());
+        for (id, outcome) in (1_u64..).zip(outcomes) {
+            handles.push(answers.spawn(async move { (id, outcome) }));
+        }
+        answers.spawn(std::future::pending());
+        tokio::task::yield_now().await;
+        assert!(
+            handles.iter().all(tokio::task::AbortHandle::is_finished),
+            "every answer but the running one has ended"
+        );
+        answers
+    }
+
+    #[tokio::test]
+    async fn a_close_returns_the_error_of_a_fatal_answer_that_has_ended() {
+        let mut answers = ended(vec![
+            Ok(()),
+            Err(protocol_error("an unsolicited second raw lane")),
+            Ok(()),
+        ])
+        .await;
+        assert_eq!(
+            ended_answers(&mut answers).map_err(|error| error.code),
+            Err(ErrorCode::Integrity)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_close_with_no_fatal_answer_reads_every_ended_one_and_waits_for_none() {
+        let mut answers = ended(vec![Ok(()), Ok(())]).await;
+        assert_eq!(
+            ended_answers(&mut answers).map_err(|error| error.code),
+            Ok(())
+        );
+        assert_eq!(answers.len(), 1, "only the running answer is left unread");
+    }
+}
+//#endregion smoo/cowshed!n/controller-connection-own-thread

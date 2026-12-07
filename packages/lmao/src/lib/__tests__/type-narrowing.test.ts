@@ -23,6 +23,7 @@ const testSchema = defineLogSchema({
   customField: S.category(),
 });
 
+// eslint-disable-next-line @typescript-eslint/no-unused-vars -- referenced via typeof
 const inlineEnumSchema = defineLogSchema({
   outcome: S.enum(['failure', 'success']),
   category: S.category(),

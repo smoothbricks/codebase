@@ -23,21 +23,26 @@ gateway's request spans, the supervisor's job spans, the native image observatio
 background verbs' run spans all use that module; none keeps a copy. Nothing in cowshed queries traces with `lmao-query`.
 
 **Job span segments.** The workspace supervisor writes each job's span with the trace context the controller minted or
-adopted for it (`JobInfo.trace`): a `span-start` row at admission, the `job.unattributed` row below when its terminal
-sample states unattributed usage, an `info` row `job.decayed.gate` or `job.decayed.background` at each step of an
-interactive job's decay (05_gateway.md, "Classes"), and a `span-ok`/`span-err` row at its terminal state. The
-supervisor's writer gathers these rows and seals them on the same interval as process rows ("Process segments"): the
-first row of either kind it gathers arms the interval, and when the interval ends, the job rows of every job gathered in
-it seal as one segment `job-<order:020>-<writer>.arrow`, in queue order, under `<host-telemetry-root>/<yyyy-mm-dd>/`
-(the date of its first row), sealed like the gateway's (create-new `0600` temporary, rename, no sync: "Unsynced seals");
-the writer also seals them before answering a trace-health read, and a retiring supervisor has them sealed, and each
-partition its writer wrote flushed once, before it is answered. One segment per interval, not one per row: a job row is
-telemetry, not a durability event (11_shell.md, "Durability of a job's own records"), and sealing each row as its own
-segment, each a full flush of the segment and of its directory, cost 22.9 ms of flushing per exec in a supervisor sample
-of 203 back-to-back execs on 2026-10-30 (load about 10), competing with the job's own record writes. Rows still gathered
-when the writer's process dies are lost, as process rows are. No count of rows seals early: rows past the writer's bound
-in one interval (16,384 job rows, `JOB_GATHER_ROWS`) are refused and counted in the trace health. A row no column can
-state is refused and counted alone; the rest of its interval still seals. The trace health's `recorded` counts segments
+adopted for it (`JobInfo.trace`): a `span-start` row at admission, the admission notes below, the `job.unattributed` row
+when its terminal sample states unattributed usage, an `info` row `job.decayed.gate` or `job.decayed.background` at each
+step of an interactive job's decay (05_gateway.md, "Classes"), the land-gate priority rows (`info` rows
+`job.tokens.withdrawn` and `job.tokens.restored` with `tokens` (`u32`), `job.darwinbg.set` with `cpu_millicores`
+(`u32`), `tokens` (`u32`) and `host_idle_millicores` (`u32`, the host's idle CPU over the window that decided it),
+`job.darwinbg.cleared` with `host_idle_millicores` when a window with an idle core cleared it, and `warn` row
+`job.darwinbg.unconfirmed` with `pid` (`u32`) when a `PROC_PIDTHREADINFO` readback disagrees; 05_gateway.md, "A land's
+gate takes tokens back"), and a `span-ok`/`span-err` row at its terminal state. The supervisor's writer gathers these
+rows and seals them on the same interval as process rows ("Process segments"): the first row of either kind it gathers
+arms the interval, and when the interval ends, the job rows of every job gathered in it seal as one segment
+`job-<order:020>-<writer>.arrow`, in queue order, under `<host-telemetry-root>/<yyyy-mm-dd>/` (the date of its first
+row), sealed like the gateway's (create-new `0600` temporary, rename, no sync: "Unsynced seals"); the writer also seals
+them before answering a trace-health read, and a retiring supervisor has them sealed, and each partition its writer
+wrote flushed once, before it is answered. One segment per interval, not one per row: a job row is telemetry, not a
+durability event (11_shell.md, "Durability of a job's own records"), and sealing each row as its own segment, each a
+full flush of the segment and of its directory, cost 22.9 ms of flushing per exec in a supervisor sample of 203
+back-to-back execs on 2026-10-30 (load about 10), competing with the job's own record writes. Rows still gathered when
+the writer's process dies are lost, as process rows are. No count of rows seals early: rows past the writer's bound in
+one interval (16,384 job rows, `JOB_GATHER_ROWS`) are refused and counted in the trace health. A row no column can state
+is refused and counted alone; the rest of its interval still seals. The trace health's `recorded` counts segments
 sealed, not rows. The rows carry `repo_id`, `workspace_incarnation`, `job_id`, `grant_revision`, the job's W3C span id
 and, on the terminal row, its state. The span's lmao address is span 1 of the thread derived from the durable key
 `(repo_id, workspace_incarnation, job_id)` (the first eight bytes of a domain-separated BLAKE3), never the
@@ -46,6 +51,17 @@ run off the supervisor's actor; a refused write is counted in the supervisor's t
 handle reads, in process or over its socket, and never fails or delays the job. This job span is the anchor
 `process.run` spans parent from. The terminal row carries the job's `env_hash` (the same environment identity as the job
 record's `envHash`, 11_shell.md).
+
+**Job admission notes.** `Queued` alone does not name a cause. A job span with a start but no admission note has no
+classified transition recorded; this is not evidence of a pressure hold. The supervisor already reads pressure before
+receiving requests. It writes an `info` row on the job span when a job starts a memory hold
+(`job.admission.memory.darwin.<level>` or `job.admission.memory.psi`), enters its checkout's pool queue
+(`job.admission.pool-pending`), asks the host pool (`job.admission.pool-reserving`), or begins post-admission jobserver
+setup (`job.admission.jobserver-setup`). The PSI row carries `admission_psi_avg10_centi` (`u16`); pool rows carry the
+requested `admission_pool_cpus` (`u64`) and `admission_pool_priority` (the pool's priority name, `utf8`), with
+`admission_pool_ahead` (`u64`) on the checkout queue row only. These columns are null elsewhere. The notes share the
+span's durable job identity, do not claim a process or an exit, and describe transitions, never polls or periodic
+keepalives. Caller-owned jobs keep the same exclusion as their job spans.
 
 <a id="smoo/cowshed!n/unsynced-seals"></a>**Unsynced seals.** Every segment this module seals (job, process, wait, verb,
 native image and gateway segments) is a create-new `0600` temporary renamed without replace to its sealed name, with no
@@ -440,8 +456,8 @@ audit records authorize nothing.
 
 Report the following independently, with unavailable measurements explicitly absent rather than zero:
 
-- ordinary WIP lookups: local and remote hit counts, misses, and bytes and time (a shed's read-only client sends no
-  `PUT` and builds no archive);
+- ordinary WIP lookups: local and remote hit counts, misses, and bytes and time, and separately the results a checkout's
+  own client stored under its bound (archive bytes and `PUT` time);
 - a land's publication: the `published`, `existing` and `skipped` counts of `build_volume::nx::Published`, and each
   failed entry's cause on stderr;
 - client archive construction, land publication transfer, target download/extraction, and — in a project without the mbx
@@ -452,10 +468,11 @@ Report the following independently, with unavailable measurements explicitly abs
 - the target's exact landed head and the same successful cacheable task/hash set before and after adoption, every
   hit/miss/exit status, the check timings, and its no-remote control.
 
-A shed's read-only client builds no archive and sends no `PUT` (05_gateway.md, "A shed never uploads"), so its lookups
-are its whole Nx cost; a land's publish pays archive construction and `PUT` per stored result, measured there. Task-hash
-archives are not a per-file content-addressed store, and transferred bytes are not filesystem allocation. A successful
-server-only HTTP smoke proves neither the gateway's route nor a two-workspace adoption.
+A shed's bounded client builds an archive and sends a `PUT` only for a result worth its bytes (05_gateway.md, "A shed
+uploads only what is worth its bytes"), so its lookups and those stores are its whole Nx cost; a land's publish pays
+archive construction and `PUT` per result it stores, measured there. Task-hash archives are not a per-file
+content-addressed store, and transferred bytes are not filesystem allocation. A successful server-only HTTP smoke proves
+neither the gateway's route nor a two-workspace adoption.
 
 ### Automated Nx proof surfaces
 
@@ -463,9 +480,9 @@ These are process and API fixtures. They are not protected authorized-land, inst
 or normal-client missing-artifact proofs, and they do not measure a stock client against a real land.
 
 - `cowshed-gateway` `tests/gateway/nx_land_publish.rs`, ignored host case
-  `host_controller_a_landed_gate_publishes_and_another_shed_restores_it`: shed A's read-only run stores nothing; the
-  land's gate publish stores the attributed result once, and a second publish finds it already stored; shed B restores
-  it with nothing executed.
+  `host_controller_a_landed_gate_publishes_and_another_shed_restores_it`: under the workspace's bound, shed A's cheap
+  result is not stored by its own run and its slow one is, once; the land's gate publish stores the cheap result once
+  and finds the slow one stored, and a second publish finds both; shed B restores the cheap task with nothing executed.
 - `cowshed-gateway` `tests/gateway/nx_process.rs`, ignored host case: a real `Gateway` is SIGKILLed, the kernel reports
   its server's exit, a fresh server on the same store acquires the lock, and two sessions read through the route.
 
@@ -503,7 +520,7 @@ task-result restoration or cutover evidence.
 Governing sections: `specs/cowshed/05_gateway.md`, “`/nx/v1/cache/{hash}` — accepted-project Nx artifacts”;
 `specs/cowshed/13_telemetry.md`, “Accepted-project Nx cache measurements”.
 
-Nx 24.0.3's native HTTP cache has a zero-argument constructor configured by `NX_SELF_HOSTED_REMOTE_CACHE_SERVER`.
+Nx 24.0.6's native HTTP cache has a zero-argument constructor configured by `NX_SELF_HOSTED_REMOTE_CACHE_SERVER`.
 `DbCache` checks its local cache first. On a local miss, it can retrieve an accepted artifact through HTTP. After an
 executed task, it stores the result locally and then calls the remote store operation.
 
@@ -522,9 +539,9 @@ evidence alone does not prove the artifact service, gateway or installed cutover
 Primary sources:
 
 - [Nx self-hosted cache protocol and configuration](https://nx.dev/docs/kb/self-hosted-caching.md)
-- [Pinned native HTTP cache constructor/retrieve/store implementation](https://raw.githubusercontent.com/nrwl/nx/24.0.3/packages/nx/src/native/cache/http_remote_cache.rs)
-- [Pinned DbCache local-first flow and fixed provider discovery](https://raw.githubusercontent.com/nrwl/nx/24.0.3/packages/nx/src/tasks-runner/cache.ts)
-- [Pinned native allocator definition](https://raw.githubusercontent.com/nrwl/nx/24.0.3/packages/nx/src/lib.rs)
+- [Pinned native HTTP cache constructor/retrieve/store implementation](https://raw.githubusercontent.com/nrwl/nx/24.0.6/packages/nx/src/native/cache/http_remote_cache.rs)
+- [Pinned DbCache local-first flow and fixed provider discovery](https://raw.githubusercontent.com/nrwl/nx/24.0.6/packages/nx/src/tasks-runner/cache.ts)
+- [Pinned native allocator definition](https://raw.githubusercontent.com/nrwl/nx/24.0.6/packages/nx/src/lib.rs)
 - [Supported task lifecycle hooks](https://nx.dev/docs/kb/task-running-lifecycle.md)
 
 ## Storage: one authority tier, one audit trail, one Arrow substrate

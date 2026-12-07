@@ -17,9 +17,11 @@ use std::sync::Arc;
 use crate::api::dto::{
     CommandArg, ExitStatus, JobId, MAX_ARGV_BYTES, MAX_COMMAND_ARG_BYTES, UtcTimestamp,
 };
+#[cfg(test)]
+use crate::api::process::JobProcessTree;
 use crate::api::process::{
-    JobProcessSample, JobProcessTree, ProcessBlockedOn, ProcessCoverage, ProcessCoverageGap,
-    ProcessExit, ProcessUsage,
+    JobProcessSample, ProcessBlockedOn, ProcessCoverage, ProcessCoverageGap, ProcessExit,
+    ProcessUsage,
 };
 
 /// A value the kernel never gives two lives of the same pid: macOS's `p_uniqueid`
@@ -157,7 +159,6 @@ pub struct ProcessNode<'a> {
     pub exit: Option<&'a ProcessExit>,
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Debug)]
 struct IssuedSubtree {
     nonce: String,
@@ -169,7 +170,6 @@ struct Life {
     identity: ProcessIdentity,
     parent: Option<usize>,
     /// Issued once for this retained root, never copied to a sibling or a reused pid.
-    #[cfg(target_os = "macos")]
     subtree: Option<IssuedSubtree>,
     ppid: u32,
     /// Shared with the parent until this life execs: a fork copies no argv.
@@ -355,7 +355,6 @@ impl ProcessTreeFold {
     }
 
     /// A root's opaque capability stays attached to its retained life after exec or exit.
-    #[cfg(target_os = "macos")]
     pub(crate) fn subtree_nonce(&self, index: usize) -> Option<&str> {
         self.lives
             .get(index)?
@@ -365,7 +364,6 @@ impl ProcessTreeFold {
     }
 
     /// Only the native writer issues capabilities, after authenticating this live index.
-    #[cfg(target_os = "macos")]
     pub(crate) fn issue_subtree(&mut self, index: usize, nonce: String) {
         self.lives[index].subtree.get_or_insert(IssuedSubtree {
             nonce,
@@ -373,7 +371,6 @@ impl ProcessTreeFold {
         });
     }
 
-    #[cfg(target_os = "macos")]
     pub(crate) fn subtree_spent(&self, index: usize) -> bool {
         self.lives
             .get(index)
@@ -382,7 +379,6 @@ impl ProcessTreeFold {
     }
 
     /// Native success alone consumes the capability. Operational errors leave it retryable.
-    #[cfg(target_os = "macos")]
     pub(crate) fn spend_subtree(&mut self, index: usize) {
         self.lives[index]
             .subtree
@@ -431,6 +427,17 @@ impl ProcessTreeFold {
             .map(|&index| self.lives[index].identity)
     }
 
+    /// Every retained life with a parent inside this job's tree (exited lives included), so an
+    /// ancestor walk can still reach a recorded ancestor past an exited intermediate parent.
+    #[cfg(target_os = "macos")]
+    pub fn parent_links(&self) -> impl Iterator<Item = (ProcessIdentity, ProcessIdentity)> + '_ {
+        self.lives.iter().filter_map(|life| {
+            let parent = self.lives[life.parent?].identity;
+            Some((life.identity, parent))
+        })
+    }
+
+    #[cfg(test)]
     pub fn tree(
         &self,
         job_id: JobId,
@@ -476,7 +483,6 @@ impl ProcessTreeFold {
             parent,
             ppid,
             image,
-            #[cfg(target_os = "macos")]
             subtree: None,
             image_known,
             born_at: at,
@@ -689,7 +695,6 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn subtree_capability_stays_on_its_life_and_spending_cannot_be_reissued() {
         let mut fold = ProcessTreeFold::default();

@@ -137,13 +137,27 @@ export type AdmissionRefusal =
 export type AdoptOptions = {
   readonly path?: string;
   readonly repoId?: RepoId;
+  /**
+   * The capacity main is created with, as `resize` spells one (`20g`). An APFS store makes
+   * the sparse image that size, a ZFS store sets it as the dataset's `refquota`, and a
+   * plain-directory store has no capacity to set: it reads the value and caps nothing.
+   */
   readonly capacity?: string;
   readonly quarantine?: boolean;
   /**
    * Explicitly replace an adopted main through verified, retained-source re-adoption.
-   * False keeps ordinary adoption idempotent.
+   * False keeps ordinary adoption idempotent. Re-adoption returns the space of a sparse image
+   * that only grew, so only an APFS store has it: a ZFS or plain-directory store, which frees
+   * space as files are deleted, refuses it as [`SubstrateOperation::ReAdopt`].
    */
   readonly reAdopt?: boolean;
+  /**
+   * What the adopted project is kept on. Omitted, it is the host's default: APFS images on
+   * macOS, and on Linux the one substrate the store is. A value the host does not keep a
+   * project on, or another than an already adopted project has, is refused as a usage error
+   * before anything changes; an adoption never moves a project between substrates.
+   */
+  readonly filesystem?: StoreSubstrate;
 };
 
 export type AdoptRequest = {
@@ -230,12 +244,16 @@ export type AdoptionSkip =
   | { readonly kind: 'ungated' };
 
 export type AttachOptions = {
+  /**
+   * As [`ForkOptions::browse`]: Finder presentation, with no effect off an APFS store.
+   */
   readonly browse?: boolean;
   readonly observedPath?: string;
   /**
    * One attach of an aggregate (`attach` with no name, `attach --all`): it makes no room under
    * IOKit's IOMedia ceiling, since detaching some sessions to attach others frees nothing
-   * (02_workspaces.md, "Making room for an attach").
+   * (02_workspaces.md, "Making room for an attach"). The ceiling is macOS's; a Linux host has
+   * none, and no attach there makes room.
    */
   readonly aggregate?: boolean;
 };
@@ -474,6 +492,8 @@ export type CowshedError = {
   readonly priority?: PriorityFailure;
 } & {
   readonly removal?: RemovalRefusal;
+} & {
+  readonly unsupported?: SubstrateRefusal;
 };
 
 /**
@@ -608,7 +628,9 @@ export type DecimalU64 = string &
 
 /**
  * What `cowshed defrag` changed: the image's extents before and after its data was rewritten
- * contiguously, and the data bytes the rewrite copied.
+ * contiguously, and the data bytes the rewrite copied. Only an APFS store has an image to
+ * rewrite: a ZFS or plain-directory store refuses the verb
+ * ([`SubstrateOperation::DefragmentWorkspace`]).
  */
 export type DefragmentResult = {
   readonly workspace: WorkspaceName;
@@ -666,7 +688,9 @@ export type DiskCommandRequest = {
 };
 
 /**
- * The disk tool `host.diskCommand` runs, as `disk-command` names it: never a path.
+ * The disk tool `host.diskCommand` runs, as `disk-command` names it: never a path. Both are
+ * macOS's own tools. A Linux host has neither, so the call is refused there as
+ * `environment-missing`: its store's datasets and directories are managed by cowshed itself.
  */
 export type DiskCommandTool = 'diskutil' | 'hdiutil';
 
@@ -698,13 +722,7 @@ export type EmptyResult = { readonly [key in string]: never };
  * Stable cowshed outcome taxonomy shared by the core API and CLI.
  */
 export type ErrorCode =
-  | 'internal'
-  | 'usage'
-  | 'not-found'
-  | 'conflict'
-  | 'environment-missing'
-  | 'sandbox-denied'
-  | 'integrity';
+  'internal' | 'usage' | 'not-found' | 'conflict' | 'environment-missing' | 'sandbox-denied' | 'integrity';
 
 /**
  * The class an exec is admitted under (05_gateway.md "Classes"), fixed at the job's birth. It
@@ -744,6 +762,11 @@ export type ExecParams = {
    * coordinator.exec route admits the gate class.
    */
   readonly class?: ExecClass;
+  /**
+   * The land process running this gate job (05_gateway.md "A land's gate takes tokens back");
+   * omitted when absent. Only `coordinator.exec` may carry it.
+   */
+  readonly lander?: JobLander;
   /**
    * The count the job's jobserver holds, at most the host's cores; omitted for the host's cores
    * (05_gateway.md "Parallelism inside a job").
@@ -988,6 +1011,10 @@ export type ForkCommitment = {
 export type ForkOptions = {
   readonly ref?: RevisionTarget;
   readonly clean?: boolean;
+  /**
+   * Show the workspace's volume in Finder. A presentation flag of an APFS mount: a ZFS or
+   * plain-directory store accepts it and has nothing to show it in.
+   */
   readonly browse?: boolean;
   readonly slot?: number & tags.Type<'uint32'>;
   /**
@@ -1016,7 +1043,8 @@ export type ForkRequest = {
 
 export type GatewayStatus = {
   /**
-   * Whether launchd has the gateway agent loaded.
+   * Whether the user's service manager (launchd on macOS, systemd on Linux) has the gateway
+   * service loaded.
    */
   readonly installed: boolean;
   /**
@@ -1064,6 +1092,16 @@ export type GatewayStatus = {
    * turn. Read without taking a turn; empty when no land is queued or the queues could not be read.
    */
   readonly landTurns?: ReadonlyArray<LandTurnQueue>;
+  /**
+   * Installs currently waiting for the queued land turns to empty (`fence: "wait"`), in wait
+   * order; absent on the wire when none waits.
+   */
+  readonly waitingInstalls?: ReadonlyArray<WaitingInstall>;
+  /**
+   * Land-turn asks currently parked behind a waiting install or an install fence, in arrival
+   * order; absent on the wire when none is parked.
+   */
+  readonly parkedAsks?: ReadonlyArray<ParkedLandTurn>;
   /**
    * Why `land_turns` could not be read, when reading it failed; the rest of the status is still
    * served.
@@ -1220,7 +1258,7 @@ export type HeldBirth =
 
 /**
  * The kernel's name of one descriptor the leader was handed, read from the holder's own copy,
- * as `lsof -F di` prints it ([`cowshed_os::process::DescriptorName`]).
+ * as `lsof -F di` prints it ([`procinfo::DescriptorName`]).
  */
 export type HeldDescriptor =
   | ({ readonly kind: 'device' } & {
@@ -1480,13 +1518,7 @@ export type JobCount = {
  * Why a job failed when no command's own status explains it.
  */
 export type JobFailure =
-  | 'scriptSyntax'
-  | 'supervisorLost'
-  | 'cpuAdmission'
-  | 'priority'
-  | 'memory'
-  | 'unlaunched'
-  | 'outputUnrecorded';
+  'scriptSyntax' | 'supervisorLost' | 'cpuAdmission' | 'priority' | 'memory' | 'unlaunched' | 'outputUnrecorded';
 
 export type JobId = number & tags.Type<'uint64'> & tags.Minimum<1> & tags.Maximum<9007199254740991>;
 
@@ -1528,6 +1560,15 @@ export type JobInfoRef = {
 export type JobJournalCursor = {
   readonly stdout: number & tags.Type<'uint64'>;
   readonly stderr: number & tags.Type<'uint64'>;
+};
+
+/**
+ * The land process (`COWSHED_LANDER=<pid>:<start>`) whose declared gate submitted an exec
+ * (05_gateway.md "Gates and lands", "A land's gate takes tokens back").
+ */
+export type JobLander = {
+  readonly pid: number & tags.Type<'uint32'>;
+  readonly start: number & tags.Type<'uint64'>;
 };
 
 /**
@@ -2274,6 +2315,7 @@ export type LockOperation =
   | 'land'
   | 'move-onto-seed'
   | 'clear-nx-state'
+  | 'reseed'
   | 'repair-ports'
   | 'grant'
   | 'mint-template';
@@ -2500,6 +2542,17 @@ export type OutputSummary = {
   readonly version: number & tags.Type<'uint32'> & tags.Maximum<65535>;
   readonly text: string;
   readonly truncated: boolean;
+};
+
+/**
+ * A land-turn ask currently parked behind a waiting install or an install fence.
+ */
+export type ParkedLandTurn = {
+  readonly repo: LandTurnName;
+  readonly workspace: string;
+  readonly pid: number & tags.Type<'uint32'>;
+  readonly askedUnixMs: number & tags.Type<'uint64'>;
+  readonly command: string;
 };
 
 export type PortBlock = {
@@ -2741,6 +2794,11 @@ export type ProjectOpened = {
   readonly binding: RepositoryBinding;
   readonly gitRoot: string;
   readonly storeRoot: string;
+  /**
+   * What the store keeps each payload as. Absent only from a controller of a build that
+   * predates the field.
+   */
+  readonly substrate?: StoreSubstrate;
 };
 
 /**
@@ -2832,9 +2890,14 @@ export type RebaseOptions = {
   readonly expectedSourceHead?: GitOid;
   readonly expectedOntoHead?: GitOid;
   /**
-   * Finish or undo the rebase this verb stopped at a conflict (`--continue`, `--abort`).
+   * Finish, undo or close the rebase this verb stopped at a conflict (`--continue`, `--abort`,
+   * `--finalize`).
    */
   readonly resume?: RebaseResume;
+  /**
+   * The head the finished replay left, which `resume: finalize` requires the branch to stand at.
+   */
+  readonly expectedHead?: GitOid;
 };
 
 /**
@@ -2862,7 +2925,7 @@ export type RebaseRequest = {
 /**
  * The rebase a conflict stopped, carried on (02_workspaces.md, "`cowshed rebase`").
  */
-export type RebaseResume = 'continue' | 'abort';
+export type RebaseResume = 'continue' | 'abort' | 'finalize';
 
 /**
  * The absolute host path of the lock file that orders every move of a land target's branch: the
@@ -2977,6 +3040,38 @@ export type RepositoryBinding = {
 };
 
 /**
+ * What `cowshed reseed` did (16_build_volumes.md, "Reseed"): the workspace's build volume
+ * replaced by a clone of `clonedFrom` (its target's latest seed, or an mbx target's live volume),
+ * the bytes the previous volume's image had allocated (shared with its clones, so not all freed),
+ * and, in a project without mbx, what the source mtime pass changed.
+ */
+export type ReseedResult = {
+  readonly workspace: WorkspaceName;
+  readonly target: WorkspaceName;
+  /**
+   * The recorded non-main fork parent whose canonical image was absent, if main was used instead.
+   */
+  readonly missingForkParent?: WorkspaceName;
+  readonly clonedFrom: string;
+  readonly previousVolume: string;
+  readonly previousBytes: number & tags.Type<'uint64'>;
+  readonly volume: string;
+  readonly sourceMtimes?: ReseedSourceMtimes;
+};
+
+/**
+ * The source mtime pass of a reseed without mbx (16_build_volumes.md, "Reseed"): the workspace's
+ * files that are regular files in both checkouts, those given the target's newer mtime for equal
+ * bytes, those compared by bytes, and those whose bytes differ, given the time of the pass.
+ */
+export type ReseedSourceMtimes = {
+  readonly examined: number & tags.Type<'uint64'>;
+  readonly advanced: number & tags.Type<'uint64'>;
+  readonly compared: number & tags.Type<'uint64'>;
+  readonly republished: number & tags.Type<'uint64'>;
+};
+
+/**
  * Bytes of memory resident in RAM: what processes hold now, never memory charged to them
  * elsewhere (a cgroup's `memory.current` counts page cache and kernel charges too).
  */
@@ -2990,7 +3085,10 @@ export type ResizeRequest = {
 };
 
 /**
- * What `cowshed resize` changed, with both capacities as the image itself reports them.
+ * What `cowshed resize` changed, with both capacities as the volume itself reports them: an
+ * APFS image's size, or a ZFS dataset's `refquota`. A plain-directory store has no capacity and
+ * refuses the verb ([`SubstrateOperation::ResizeWorkspace`],
+ * [`SubstrateOperation::ResizeBuildVolume`]).
  */
 export type ResizeResult = {
   readonly workspace: WorkspaceName;
@@ -3000,7 +3098,7 @@ export type ResizeResult = {
 };
 
 /**
- * Which of a workspace's volumes `cowshed resize` grows: its image, or its build volume and the
+ * Which of a workspace's volumes `cowshed resize` grows: its own, or its build volume and the
  * workspace's seed with it (16_build_volumes.md, "Substrate").
  */
 export type ResizeVolume = 'workspace' | 'build';
@@ -3321,6 +3419,13 @@ export type StorageIoTotals = {
 };
 
 /**
+ * What a project's workspaces and build volumes are kept as (09_substrates.md). A Linux store
+ * is one substrate and keeps every project on it; a macOS store keeps each project on APFS
+ * images or on ZFS datasets, as its adoption chose (`AdoptOptions::filesystem`).
+ */
+export type StoreSubstrate = 'apfs' | 'zfs' | 'directory';
+
+/**
  * Bytes of one output stream the supervisor admitted: also the stream's next read cursor.
  */
 export type StreamBytes = number & tags.Type<'uint64'> & tags.Maximum<9007199254740991>;
@@ -3339,6 +3444,35 @@ export type StreamInfoRef = {
  * no `\n` ended.
  */
 export type StreamLines = number & tags.Type<'uint64'> & tags.Maximum<9007199254740991>;
+
+/**
+ * A physical-volume operation some substrate does not have. A verb that needs one on a store
+ * without it is refused before anything is changed, as `unsupported` on the error
+ * ([`crate::error::SubstrateRefusal`]).
+ */
+export type SubstrateOperation =
+  | 'resizeWorkspace'
+  | 'resizeBuildVolume'
+  | 'defragmentWorkspace'
+  | 'defragmentBuildVolume'
+  | 'reAdopt'
+  | 'compactSeed'
+  | 'extentBudget'
+  | 'volumeLabel'
+  | 'readOnlyMount';
+
+/**
+ * Why a verb refused on this store (09_substrates.md): it needs a physical-volume operation
+ * the store's substrate does not have. Always a `Usage` refusal decided before anything was
+ * stopped or changed, so a caller branches on the two values and never on the message.
+ *
+ * Unknown fields are ignored and a substrate or operation a later build added decodes as no
+ * refusal (`CowshedError::substrate_source` answers `None`), like [`RemovalRefusal`].
+ */
+export type SubstrateRefusal = {
+  readonly substrate: StoreSubstrate;
+  readonly operation: SubstrateOperation;
+};
 
 /**
  * The workspace supervisors that served before the daemon started and that it has not finished
@@ -3446,6 +3580,11 @@ export type Ticket = {
    * exits, and nothing it starts holds it.
    */
   readonly bound?: ReadonlyArray<number & tags.Type<'uint32'>>;
+  /**
+   * Whether this ticket's asker has acknowledged a fence for a planned gateway restart (or has
+   * already departed, leaving only bound commands).
+   */
+  readonly fenced?: boolean;
 };
 
 export type TraceContext = {
@@ -3630,6 +3769,20 @@ export type VolumeUsedBytesDelta = number &
   tags.Maximum<9007199254740991>;
 
 /**
+ * An install currently waiting for the gateway's land turns to empty (`fence: "wait"`).
+ */
+export type WaitingInstall = {
+  /**
+   * The waiting install's pid, as the kernel named its Unix control-socket peer.
+   */
+  readonly pid?: number & tags.Type<'uint32'>;
+  /**
+   * When the install began waiting, in milliseconds since the Unix epoch.
+   */
+  readonly waitingUnixMs: number & tags.Type<'uint64'>;
+};
+
+/**
  * Elapsed wall time since the job's first owned process spawned, in microseconds.
  */
 export type WallMicros = number & tags.Type<'uint64'> & tags.Maximum<9007199254740991>;
@@ -3638,6 +3791,22 @@ export type WallMicros = number & tags.Type<'uint64'> & tags.Maximum<90071992547
  * Elapsed wall time in whole milliseconds; only [`WallMicros::millis`] makes one.
  */
 export type WallMillis = number & tags.Type<'uint64'> & tags.Maximum<9007199254740991>;
+
+/**
+ * The result of `cowshed gateway withdraw-install --json`.
+ */
+export type WithdrawInstallReport = {
+  readonly withdrawnInstalls: ReadonlyArray<WithdrawnInstall>;
+};
+
+/**
+ * One waiting install withdrawn by `land-turns-withdraw` (`cowshed gateway withdraw-install`).
+ */
+export type WithdrawnInstall = {
+  readonly pid?: number & tags.Type<'uint32'>;
+  readonly waitingUnixMs: number & tags.Type<'uint64'>;
+  readonly waitedMs: number & tags.Type<'uint64'>;
+};
 
 /**
  * One workspace incarnation: the fence every worker request carries.

@@ -20,6 +20,10 @@
     "eslintProjectRoot": {
       "type": "string",
       "description": "The project, by workspace-relative root, whose ESLint sources replace {eslintSources} in a command when it runs."
+    },
+    "tidyProjectRoot": {
+      "type": "string",
+      "description": "The project, by workspace-relative root, whose tidy sources replace {tidySources} in a command when it runs."
     }
   },
   "additionalProperties": false

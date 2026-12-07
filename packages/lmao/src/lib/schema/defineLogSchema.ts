@@ -31,8 +31,7 @@ export type DefinedLogSchema<T extends SchemaFields> = LogSchema<T> & {
 };
 
 type SafeParseResult<T extends SchemaFields> =
-  | { success: true; value: InferSchema<T> }
-  | { success: false; error: Error };
+  { success: true; value: InferSchema<T> } | { success: false; error: Error };
 
 /**
  * Options for defineLogSchema

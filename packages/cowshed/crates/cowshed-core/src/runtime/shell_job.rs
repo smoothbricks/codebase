@@ -1,19 +1,21 @@
 //! Commands that run in warm exec hosts: the supervisor's side of [`super::shell_host`].
 //!
 //! A job keeps its own anonymous stdin/stdout/stderr pipes, pumped and quota-accounted by the
-//! supervisor exactly as for a one-shot child, and its exact exit. On Linux each command enters
-//! its controller-owned cgroup before argv exec or script interpretation; TERM uses retained
-//! cgroup members and KILL uses `cgroup.kill`, never the warm host's group. The capability survives
-//! host loss. On macOS the host retains the command's group leader until the job concludes, so
-//! signals still reach descendants that outlive it. Cold activation remains owned by its host.
+//! supervisor exactly as for a one-shot child, and its exact exit. Cold activation remains owned
+//! by its host. How a command's start is handed to its host and observed is the platform's
+//! (`shell_job/linux.rs`, `shell_job/macos.rs`): where a job has a kernel membership, each
+//! command enters it before argv exec or script interpretation, and its signals go to that
+//! membership, never the warm host's group, a capability that survives host loss. Where it has
+//! none, the host retains the command's group leader until the job concludes, so signals still
+//! reach descendants that outlive it.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
-use std::os::unix::process::ExitStatusExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicI32, Ordering};
@@ -26,8 +28,6 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, Interest};
 use tokio::sync::{mpsc, oneshot};
 
 use super::child_fence::{ChildFence, NotSignalled};
-#[cfg(target_os = "linux")]
-use super::job_cgroup::JobCgroup;
 use super::job_groups::Birth;
 use super::shell_host::{
     BINDING_ARRAY, BINDING_SCALAR, FrameReader, FrameWriter, Inherited, MAX_FRAME_BYTES,
@@ -44,20 +44,30 @@ use super::shell_watch::{
     decode_direnv_watches,
 };
 use super::supervisor::{
-    OwnedProcess, ProcessEvent, ProcessSignal, RunningProcess, SandboxEnvironment, StdinLane,
-    process_termination_from_wait, run_system_output, run_system_stdin,
+    CommandPlacement, JobMembership, OwnedProcess, ProcessEvent, ProcessSignal, RunningProcess,
+    SandboxEnvironment, StdinLane, process_termination_from_wait, run_system_output,
+    run_system_stdin,
 };
 use crate::api::dto::{ExitStatus, JobId, Sha256Digest};
 use crate::error::{CowshedError, Result};
-use crate::exec::{
-    ExecError, ProfileLaunch, SANDBOX_EXEC, classify_spawn_error, prepare_child_descriptors,
-};
+use crate::exec::{ExecError, ProfileLaunch, classify_spawn_error, prepare_child_descriptors};
 use crate::storage::job_artifact::StreamKind;
 use cowshed_os::fork_lock::Spawn as _;
 
 #[path = "shell_evaluation.rs"]
 mod evaluation;
 use evaluation::{ActivationGate, Tee};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+
+use platform::pipe_with;
 
 /// Everything that makes one warm shell interchangeable with another: the same profile (mode
 /// and grants) bound to the same build volume, the same sandbox environment, the same `.envrc`
@@ -86,6 +96,8 @@ fn pool_key(
     }
     field(&grant_revision.to_le_bytes());
     field(program.executable().as_os_str().as_bytes());
+    field(&program.identity().0.to_le_bytes());
+    field(&program.identity().1.to_le_bytes());
     for argument in program.arguments() {
         field(argument.as_bytes());
     }
@@ -100,6 +112,8 @@ fn pool_key(
 pub(super) struct WorkspaceShells {
     program: ShellHostProgram,
     config: ShellPoolConfig,
+    /// Per-supervisor scratch provider, if declared in main's `.cowshed.toml`.
+    scratch: Option<Arc<super::scratch::ScratchClient>>,
     /// Cold hosts share publication, not command execution or mutable shell state; waiters see
     /// the holder's evaluation, and one that stalls is ended.
     activation: Arc<ActivationGate>,
@@ -116,15 +130,50 @@ pub(super) enum HostCommand {
     Script(crate::script::RenderedScript),
 }
 
+/// The job's stdio pipes and pre-exec handoff prepared on the blocking pool inside
+/// `prepare_spawn`, keeping every Darwin `fork_lock::create` and Linux `cgroup.procs` open off
+/// the supervisor's runtime thread without adding a blocking-pool hop to the warm path.
+pub(super) struct PreparedWarmIo {
+    stdin_read: OwnedFd,
+    stdin_write: OwnedFd,
+    stdout_read: OwnedFd,
+    stdout_write: OwnedFd,
+    stderr_read: OwnedFd,
+    stderr_write: OwnedFd,
+    handoff: platform::Handoff,
+}
+
+impl PreparedWarmIo {
+    pub(super) fn prepare(placement: &CommandPlacement) -> Result<Self> {
+        let (stdin_read, stdin_write) = pipe().map_err(pipe_error)?;
+        let (stdout_read, stdout_write) = pipe().map_err(pipe_error)?;
+        let (stderr_read, stderr_write) = pipe().map_err(pipe_error)?;
+        let handoff = platform::Handoff::prepare(placement)?;
+        Ok(Self {
+            stdin_read,
+            stdin_write,
+            stdout_read,
+            stdout_write,
+            stderr_read,
+            stderr_write,
+            handoff,
+        })
+    }
+}
+
 /// One command admitted to run in a warm shell.
 pub(super) struct PooledSpawn<'a> {
     pub job_id: JobId,
-    #[cfg(target_os = "linux")]
-    pub cgroup: Arc<JobCgroup>,
+    pub incarnation: &'a crate::metadata::WorkspaceIncarnation,
+    /// Where the command is placed before it runs anything of the job's.
+    pub placement: CommandPlacement,
     pub command: HostCommand,
     pub cwd: PathBuf,
     /// The executed-child profile the supervisor rendered once for its authority.
     pub profile: &'a super::supervisor::ChildProfile,
+    /// The effective sandbox configuration (used to validate a scratch provider's directory and
+    /// format the store `TMPDIR` fallback notice).
+    pub sandbox: crate::sandbox::SandboxConfig,
     pub read_only: bool,
     pub workspace_mount: PathBuf,
     /// The `.envrc` a host activates, or `None` for a workspace with no shell configuration.
@@ -132,20 +181,24 @@ pub(super) struct PooledSpawn<'a> {
     pub environment: SandboxEnvironment,
     pub caller: &'a BTreeMap<String, String>,
     pub grant_revision: u64,
-    /// The job's jobserver and, on macOS, its class nice, which the command alone runs under, never
-    /// its host.
+    /// The job's jobserver and count, which the command alone runs under, never its host.
     pub cpu: &'a super::supervisor::CpuPlacement,
     /// Whether the project has the mbx capability, which names the job's pool priority.
     pub mbx: bool,
-    #[cfg(target_os = "macos")]
     pub monitor: super::process_monitor::ProcessMonitor,
+    pub io: PreparedWarmIo,
 }
 
 impl WorkspaceShells {
-    pub(super) fn new(program: ShellHostProgram, config: ShellPoolConfig) -> Self {
+    pub(super) fn new(
+        program: ShellHostProgram,
+        config: ShellPoolConfig,
+        scratch: Option<Arc<super::scratch::ScratchClient>>,
+    ) -> Self {
         Self {
             program,
             config,
+            scratch,
             activation: Arc::new(ActivationGate::system()),
             pools: BTreeMap::new(),
             retired: PoolCounts::default(),
@@ -164,27 +217,56 @@ impl WorkspaceShells {
         spawn: PooledSpawn<'_>,
         events: mpsc::Sender<ProcessEvent>,
     ) -> Result<Box<dyn RunningProcess>> {
-        let base = spawn.environment.base();
+        let PooledSpawn {
+            incarnation,
+            job_id,
+            command,
+            cwd,
+            profile,
+            sandbox,
+            read_only,
+            workspace_mount,
+            envrc_directory,
+            environment,
+            caller,
+            grant_revision,
+            cpu,
+            mbx,
+            placement,
+            monitor,
+            io:
+                PreparedWarmIo {
+                    stdin_read,
+                    stdin_write,
+                    stdout_read,
+                    stdout_write,
+                    stderr_read,
+                    stderr_write,
+                    handoff,
+                },
+        } = spawn;
+        let base = environment.base();
         let key = pool_key(
-            spawn.profile.planned(),
+            profile.planned(),
             &base,
-            spawn.envrc_directory.as_deref(),
-            spawn.grant_revision,
+            envrc_directory.as_deref(),
+            grant_revision,
             &self.program,
         );
-        let family = (spawn.read_only, spawn.envrc_directory.clone());
+        let family = (read_only, envrc_directory.clone());
         let pool = match self.pools.get(&family) {
             Some((current, pool)) if *current == key => pool.clone(),
             _ => {
                 let pool = ShellPool::start(
                     Arc::new(HostActivator {
                         program: self.program.clone(),
-                        workspace_mount: spawn.workspace_mount.clone(),
-                        profile: spawn.profile.clone(),
-                        read_only: spawn.read_only,
+                        workspace_mount,
+                        profile: profile.clone(),
+                        scratch: self.scratch.clone().map(|client| (client, sandbox)),
+                        read_only,
                         environment: base,
-                        shared_daemons: spawn.environment.shared_daemons.clone(),
-                        envrc_directory: spawn.envrc_directory.clone(),
+                        shared_daemons: environment.shared_daemons.clone(),
+                        envrc_directory,
                         activation: Arc::clone(&self.activation),
                     }),
                     self.config,
@@ -197,12 +279,8 @@ impl WorkspaceShells {
             }
         };
         // The job's jobserver and count are its supervisor's, laid over whatever the caller named.
-        let mut overlay = spawn.environment.overlay(spawn.caller);
-        overlay.extend(spawn.cpu.environment(spawn.caller, spawn.mbx));
-        let (stdin_read, stdin_write) = pipe().map_err(pipe_error)?;
-        let (stdout_read, stdout_write) = pipe().map_err(pipe_error)?;
-        let (stderr_read, stderr_write) = pipe().map_err(pipe_error)?;
-        let job_id = spawn.job_id;
+        let mut overlay = environment.overlay(caller);
+        overlay.extend(cpu.environment(incarnation, job_id, caller, mbx));
         let stdout =
             tokio::net::unix::pipe::Receiver::from_owned_fd(stdout_read).map_err(pipe_error)?;
         let stderr =
@@ -228,10 +306,7 @@ impl WorkspaceShells {
             stderr,
             events.clone(),
         ));
-        let control = Arc::new(JobControl::new(
-            #[cfg(target_os = "linux")]
-            Arc::clone(&spawn.cgroup),
-        ));
+        let control = Arc::new(JobControl::new(placement.membership().cloned()));
         let (release, released) = oneshot::channel();
         tokio::spawn(drive(
             pool,
@@ -239,17 +314,14 @@ impl WorkspaceShells {
                 stdin: stdin_read,
                 stdout: stdout_write,
                 stderr: stderr_write,
+                handoff,
             },
             RunCommand {
-                command: spawn.command,
-                cwd: spawn.cwd,
+                command,
+                cwd,
                 overlay,
-                #[cfg(target_os = "macos")]
-                nice: spawn.cpu.nice,
-                #[cfg(target_os = "linux")]
-                cgroup: spawn.cgroup,
-                #[cfg(target_os = "macos")]
-                monitor: spawn.monitor.clone(),
+                placement,
+                monitor: monitor.clone(),
             },
             Arc::clone(&control),
             released,
@@ -260,8 +332,7 @@ impl WorkspaceShells {
             stdin: StdinLane::new(stdin_sender),
             control,
             _release: release,
-            #[cfg(target_os = "macos")]
-            monitor: spawn.monitor,
+            monitor,
         }))
     }
 }
@@ -280,46 +351,6 @@ pub(super) fn pipe() -> io::Result<(OwnedFd, OwnedFd)> {
     pipe_with(|| ())
 }
 
-/// [`pipe`], running `between` once the pair exists and before it is handed out. `pipe2` makes
-/// the pair close-on-exec in the one system call, so no spawn can come between.
-#[cfg(target_os = "linux")]
-fn pipe_with(between: impl FnOnce()) -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut ends = [0; 2];
-    // SAFETY: `ends` has room for the two descriptors pipe2(2) writes.
-    if unsafe { libc::pipe2(ends.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: both descriptors were just created and are owned here alone.
-    let ends = unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
-    between();
-    Ok(ends)
-}
-
-/// [`pipe`], running `between` after creating the pair and before marking it close-on-exec.
-/// Darwin has no `pipe2`: the two steps run under the exclusive fork lock, so no spawn forks
-/// between them ([`cowshed_os::fork_lock::create`]).
-#[cfg(not(target_os = "linux"))]
-fn pipe_with(between: impl FnOnce()) -> io::Result<(OwnedFd, OwnedFd)> {
-    cowshed_os::fork_lock::create(|| {
-        let mut ends = [0; 2];
-        // SAFETY: `ends` has room for the two descriptors pipe(2) writes.
-        if unsafe { libc::pipe(ends.as_mut_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: both descriptors were just created and are owned here alone.
-        let (read, write) =
-            unsafe { (OwnedFd::from_raw_fd(ends[0]), OwnedFd::from_raw_fd(ends[1])) };
-        between();
-        for end in [&read, &write] {
-            // SAFETY: plain fcntl on an owned descriptor.
-            if unsafe { libc::fcntl(end.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-        }
-        Ok((read, write))
-    })
-}
-
 fn null_device() -> io::Result<OwnedFd> {
     Ok(OwnedFd::from(
         std::fs::OpenOptions::new().write(true).open("/dev/null")?,
@@ -331,22 +362,22 @@ fn null_device() -> io::Result<OwnedFd> {
 
 /// Where a job's signals go now, retaining requests until a command has been placed.
 ///
-/// A cold activation is signalled through its host's reap fence. Once activation ends, Linux
-/// signals use the job cgroup directly; macOS forwards them to the command's parent host. A
-/// request while placement is pending is replayed when the command starts, so signalling an
-/// initially empty cgroup cannot lose a cancellation. Linux keeps that authority after host loss.
+/// A cold activation is signalled through its host's reap fence. Once activation ends, a job
+/// with a kernel membership is signalled through it directly, and one without through the
+/// command's parent host. A request while placement is pending is replayed when the command
+/// starts, so signalling an initially empty membership cannot lose a cancellation. A kernel
+/// membership keeps that authority after host loss.
 pub(super) struct JobControl {
     target: Mutex<Target>,
     requested: AtomicI32,
-    #[cfg(target_os = "linux")]
-    cgroup: Arc<JobCgroup>,
+    membership: Option<JobMembership>,
 }
 
 #[derive(Default)]
 enum Target {
     #[default]
     Pending,
-    Host(Arc<ChildFence>),
+    Host(ChildFence),
     /// The command's host, through the run that forwards signals to it.
     Command(mpsc::UnboundedSender<i32>),
     /// The run ended: the command was released, or never started, or its host is gone.
@@ -354,15 +385,15 @@ enum Target {
 }
 
 impl Target {
-    fn deliver(&self, signal: i32, #[cfg(target_os = "linux")] cgroup: &JobCgroup) -> Result<()> {
-        #[cfg(target_os = "linux")]
-        if !matches!(self, Self::Host(_)) {
-            return match signal {
-                libc::SIGTERM => cgroup.terminate(),
-                libc::SIGKILL => cgroup.kill(),
+    fn deliver(&self, signal: i32, membership: Option<&JobMembership>) -> Result<()> {
+        if let Some(membership) = membership
+            && !matches!(self, Self::Host(_))
+        {
+            return membership.signal(match signal {
+                libc::SIGTERM => ProcessSignal::Term,
+                libc::SIGKILL => ProcessSignal::Kill,
                 _ => unreachable!("job control only requests TERM or KILL"),
-            }
-            .map_err(super::supervisor::cgroup_error);
+            });
         }
         match self {
             Self::Host(fence) => fence.signal(signal).map_err(NotSignalled::into_error),
@@ -385,12 +416,11 @@ impl Target {
 
 impl JobControl {
     /// A job's control before any target exists: nothing requested, nothing stopped.
-    pub(super) fn new(#[cfg(target_os = "linux")] cgroup: Arc<JobCgroup>) -> Self {
+    pub(super) fn new(membership: Option<JobMembership>) -> Self {
         Self {
             target: Mutex::new(Target::Pending),
             requested: AtomicI32::new(0),
-            #[cfg(target_os = "linux")]
-            cgroup,
+            membership,
         }
     }
     /// Publish where signals go from now on, delivering the one already requested, if any.
@@ -400,11 +430,7 @@ impl JobControl {
         let delivered = if requested == 0 {
             Ok(())
         } else {
-            published.deliver(
-                requested,
-                #[cfg(target_os = "linux")]
-                &self.cgroup,
-            )
+            published.deliver(requested, self.membership.as_ref())
         };
         *target = published;
         delivered
@@ -419,18 +445,13 @@ impl JobControl {
         self.target
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .deliver(
-                signal,
-                #[cfg(target_os = "linux")]
-                &self.cgroup,
-            )
+            .deliver(signal, self.membership.as_ref())
     }
 }
 
 struct PooledProcess {
     stdin: StdinLane,
     control: Arc<JobControl>,
-    #[cfg(target_os = "macos")]
     monitor: super::process_monitor::ProcessMonitor,
     /// Dropped with the handle, once the job concluded or its supervisor went away: the run then
     /// has the host reap the command.
@@ -438,9 +459,8 @@ struct PooledProcess {
 }
 
 impl RunningProcess for PooledProcess {
-    #[cfg(target_os = "linux")]
-    fn cgroup(&self) -> Option<&Arc<JobCgroup>> {
-        Some(&self.control.cgroup)
+    fn membership(&self) -> Option<&JobMembership> {
+        self.control.membership.as_ref()
     }
 
     fn process(&self) -> Option<&OwnedProcess> {
@@ -453,7 +473,6 @@ impl RunningProcess for PooledProcess {
         None
     }
 
-    #[cfg(target_os = "macos")]
     fn observations(&self) -> Option<&super::process_monitor::ProcessMonitor> {
         Some(&self.monitor)
     }
@@ -485,19 +504,87 @@ struct JobIo {
     stdin: OwnedFd,
     stdout: OwnedFd,
     stderr: OwnedFd,
+    handoff: platform::Handoff,
+}
+
+/// Chunks buffered ahead of a job's stderr writer task: at 4 KiB per tee read, one pipe's
+/// capacity (64 KiB) of backpressure before the tee yields on `reserve`.
+const JOB_STDERR_QUEUE_CHUNKS: usize = 16;
+
+/// One ordered writer lane for everything the supervisor writes to a job's stderr: the tee's
+/// forwarding, waiting and evaluating lines, and why no command ran.
+///
+/// The supervisor drains the job's stderr pipe on its one runtime thread, so a `write(2)` made
+/// there into a full pipe waits on a reader that cannot run and wedges every `hello` behind it
+/// (11_shell.md, "Cold activation is single-flight per workspace"). One task owns the `File`,
+/// wraps it in [`cowshed_os::stdio::Blocking`] so `O_NONBLOCK` is never mutated on a description
+/// shared with the host or command, and writes each chunk on tokio's blocking pool. Once every
+/// sender drops, the task ends and drops its `File`, letting the job's stderr reach EOF.
+#[derive(Clone)]
+pub(super) struct JobStderr {
+    chunks: mpsc::Sender<Box<[u8]>>,
+}
+
+impl JobStderr {
+    /// Start the job's stderr writer owning `file` directly, without cloning its descriptor.
+    pub(super) fn from_file(file: std::fs::File) -> Self {
+        use std::io::Write as _;
+        let (chunks, mut received) = mpsc::channel::<Box<[u8]>>(JOB_STDERR_QUEUE_CHUNKS);
+        tokio::spawn(async move {
+            let mut sink = Some(cowshed_os::stdio::Blocking::new(file));
+            while let Some(chunk) = received.recv().await {
+                let Some(mut writer) = sink.take() else {
+                    continue;
+                };
+                match tokio::task::spawn_blocking(move || {
+                    let result = writer.write_all(&chunk);
+                    (writer, result)
+                })
+                .await
+                {
+                    Ok((writer, Ok(()))) => sink = Some(writer),
+                    Ok((_writer, Err(error))) => {
+                        cowshed_os::eprintln!(
+                            "cowshed: the job's stderr refused supervisor output: {error}"
+                        );
+                    }
+                    Err(error) => {
+                        cowshed_os::eprintln!(
+                            "cowshed: the job's stderr writer task failed: {error}"
+                        );
+                    }
+                }
+            }
+        });
+        Self { chunks }
+    }
+
+    /// Clone `stderr` once and start the job's stderr writer on that clone.
+    pub(super) fn try_clone_from(stderr: &OwnedFd) -> io::Result<Self> {
+        let clone = stderr.try_clone()?;
+        Ok(Self::from_file(std::fs::File::from(clone)))
+    }
+
+    /// Reserve one slot before reading a source pipe so a cancelled read loses no bytes.
+    pub(super) async fn reserve(&self) -> Option<mpsc::Permit<'_, Box<[u8]>>> {
+        self.chunks.reserve().await.ok()
+    }
+
+    /// Enqueue one diagnostic line with a trailing newline, in order with all other writes.
+    pub(super) async fn write_line(&self, line: &str) {
+        let mut bytes = Vec::with_capacity(line.len() + 1);
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+        let _ = self.chunks.send(bytes.into_boxed_slice()).await;
+    }
 }
 
 struct RunCommand {
     command: HostCommand,
     cwd: PathBuf,
     overlay: Vec<(OsString, OsString)>,
-    /// The nice the command runs at, its class's (macOS); on Linux the job's cgroup carries its
-    /// class.
-    #[cfg(target_os = "macos")]
-    nice: i32,
-    #[cfg(target_os = "linux")]
-    cgroup: Arc<JobCgroup>,
-    #[cfg(target_os = "macos")]
+    /// Where the command is placed before it runs anything of the job's.
+    placement: CommandPlacement,
     monitor: super::process_monitor::ProcessMonitor,
 }
 
@@ -530,17 +617,21 @@ async fn drive(
     job_id: JobId,
     events: mpsc::Sender<ProcessEvent>,
 ) {
-    // A copy of the job's stderr, for saying why no command ran. It is closed the moment the
-    // command starts: while this process holds a writer, the job's stderr never ends, and the
-    // job never concludes.
-    let mut diagnostics = match io.stderr.try_clone() {
-        Ok(stderr) => Some(std::fs::File::from(stderr)),
+    // One writer lane over a copy of the job's stderr, for activation output and saying why no
+    // command ran. Its handle is dropped the moment the command starts: while this process holds
+    // a writer, the job's stderr never ends, and the job never concludes.
+    let mut diagnostics = match JobStderr::try_clone_from(&io.stderr) {
+        Ok(stderr) => Some(stderr),
         Err(cause) => {
             let error = CowshedError::environment_missing(
                 format!("cannot clone the job's stderr for diagnostics: {cause}"),
                 "retry the command; check the supervisor's descriptor limit",
             );
-            note(&Some(std::fs::File::from(io.stderr)), &error);
+            note(
+                Some(&JobStderr::from_file(std::fs::File::from(io.stderr))),
+                &error,
+            )
+            .await;
             control.finish();
             let _ = events
                 .send(ProcessEvent::LaunchFailed { job_id, error })
@@ -565,19 +656,21 @@ async fn drive(
         Outcome::Reported => return,
         Outcome::Unobserved(error) => ProcessEvent::WaitFailed { job_id, error },
         Outcome::NotLaunched(error) => {
-            note(&diagnostics, &error);
+            note(diagnostics.as_ref(), &error).await;
             ProcessEvent::LaunchFailed { job_id, error }
         }
         Outcome::ScriptSyntax => ProcessEvent::ScriptSyntax { job_id },
     };
+    drop(diagnostics);
     let _ = events.send(event).await;
 }
 
 /// Tell the job, on its own stderr, why its command did not run.
-fn note(stderr: &Option<std::fs::File>, error: &CowshedError) {
-    use std::io::Write as _;
-    if let Some(mut stderr) = stderr.as_ref() {
-        let _ = writeln!(stderr, "cowshed: {}", error.message);
+async fn note(stderr: Option<&JobStderr>, error: &CowshedError) {
+    if let Some(stderr) = stderr {
+        stderr
+            .write_line(&format!("cowshed: {}", error.message))
+            .await;
     }
 }
 
@@ -592,7 +685,7 @@ async fn signal_failed(events: &mpsc::Sender<ProcessEvent>, job_id: JobId, deliv
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "one job's run: its pool, streams, command, control, release and event lane"
+    reason = "one job's run: its pool, streams, command, control, release, diagnostics and event lane"
 )]
 async fn run_pooled(
     pool: ShellPool<HostActivator>,
@@ -600,7 +693,7 @@ async fn run_pooled(
     command: RunCommand,
     control: &JobControl,
     mut released: oneshot::Receiver<()>,
-    diagnostics: &mut Option<std::fs::File>,
+    diagnostics: &mut Option<JobStderr>,
     job_id: JobId,
     events: &mpsc::Sender<ProcessEvent>,
 ) -> Outcome {
@@ -609,17 +702,23 @@ async fn run_pooled(
         Err(error) => return Outcome::NotLaunched(error),
     };
     let mut checkout = match acquired {
-        Acquired::Warm(checkout) => checkout,
+        Acquired::Warm(mut checkout) => {
+            if let Some(reason) = checkout.host_mut().fallback_reason.take() {
+                pool.activator()
+                    .report_fallback(&reason, diagnostics.as_ref())
+                    .await;
+            }
+            checkout
+        }
         Acquired::Activate(ticket) => {
             let activator = ticket.activator();
-            let mut host = match activator.spawn_host().await {
+            let mut host = match activator.spawn_host(diagnostics.as_ref()).await {
                 Ok(host) => host,
                 Err(error) => return Outcome::NotLaunched(error),
             };
             // The cold activation is owned work, but the reusable host is not this command's
             // retained root. Keep that unobserved birth explicit rather than inventing an exit
             // when the host becomes reusable.
-            #[cfg(target_os = "macos")]
             {
                 let monitor = command.monitor.clone();
                 let pid = host.process.birth.pid();
@@ -642,7 +741,7 @@ async fn run_pooled(
             signal_failed(
                 events,
                 job_id,
-                control.publish(Target::Host(Arc::clone(&host.fence))),
+                control.publish(Target::Host(host.fence.clone())),
             )
             .await;
             let activation = match (io.stdout.try_clone(), io.stderr.try_clone()) {
@@ -652,6 +751,7 @@ async fn run_pooled(
                         TreeOwner::Job(job_id),
                         ticket.predicted(),
                         (stdout, stderr),
+                        diagnostics.clone(),
                     )
                     .await),
                 (Err(error), _) | (_, Err(error)) => Err(pipe_error(error)),
@@ -659,7 +759,6 @@ async fn run_pooled(
             // The activation is over, however it ended, and the host is still held here: its
             // interval's cost is read now, before anything can reap the host or it serves
             // the command, so the job counts it once and nothing the host does later.
-            #[cfg(target_os = "macos")]
             let _ = events
                 .send(ProcessEvent::ActivationEnded {
                     job_id,
@@ -678,7 +777,7 @@ async fn run_pooled(
                     // here, is a launch that failed.
                     return match host.end().await {
                         HostEnd::Own(status) if libc::WIFSIGNALED(status) => {
-                            note(diagnostics, &error);
+                            note(diagnostics.as_ref(), &error).await;
                             decode(status)
                         }
                         HostEnd::Own(_) | HostEnd::Killed => Outcome::NotLaunched(error),
@@ -695,10 +794,11 @@ async fn run_pooled(
         stdin,
         stdout,
         stderr,
+        handoff,
     } = io;
     // The descriptors travel to the host and are closed here once sent, so end of output is
     // decided by the command's process tree alone.
-    let started = host.run(&command, [stdin, stdout, stderr]).await;
+    let started = host.run(&command, [stdin, stdout, stderr], handoff).await;
     // The host forked the command just before it replied: this is the first moment this
     // process knows of it.
     let spawned = Instant::now();
@@ -760,12 +860,17 @@ async fn run_pooled(
 
 pub(super) struct ExecHost {
     /// This process is the host's parent and reaps it only inside this fence.
-    fence: Arc<ChildFence>,
+    fence: ChildFence,
     /// The host as this process observed it right after spawning it.
     process: OwnedProcess,
     control: tokio::net::UnixStream,
     /// Set once the host closed its end of the control socket, or announced that it exits.
     closed: bool,
+    /// Scratch directory lease owned by this host; settled only after `fence` exits and is reaped.
+    scratch: Option<super::scratch::ScratchLease>,
+    /// Unreported fallback reason from a spare host whose scratch provider failed; reported once
+    /// on the first job served by this host if this supervisor has not yet reported that reason.
+    fallback_reason: Option<String>,
 }
 
 /// A dropped host's control socket closes with it. An idle host then exits; one activating ends
@@ -778,11 +883,15 @@ pub(super) struct ExecHost {
 /// ([`super::shell_host::DroppedHostEnd`]).
 impl Drop for ExecHost {
     fn drop(&mut self) {
+        let scratch = self.scratch.take();
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             if self.fence.reaped() {
+                if let Some(scratch) = scratch {
+                    runtime.spawn(scratch.settle());
+                }
                 return;
             }
-            let fence = Arc::clone(&self.fence);
+            let fence = self.fence.clone();
             runtime.spawn(async move {
                 let pid = fence.birth().pid();
                 match fence.wait().await {
@@ -804,6 +913,11 @@ impl Drop for ExecHost {
                             "cowshed: cannot reap dropped exec host {pid}: {error}"
                         );
                     }
+                }
+                // Settle the host's scratch lease only after the host (and its process group) has
+                // exited and been reaped.
+                if let Some(scratch) = scratch {
+                    scratch.settle().await;
                 }
             });
         }
@@ -887,19 +1001,25 @@ impl ExecHost {
         receive_frame(&mut self.control, &mut self.closed).await
     }
 
-    async fn run(&mut self, command: &RunCommand, descriptors: [OwnedFd; 3]) -> Result<Started> {
+    async fn run(
+        &mut self,
+        command: &RunCommand,
+        descriptors: [OwnedFd; 3],
+        handoff: platform::Handoff,
+    ) -> Result<Started> {
         let frame = match &command.command {
             HostCommand::Argv(argv) => {
                 FrameWriter::new(REQUEST_RUN).list(argv.iter().map(|argument| argument.as_bytes()))
             }
             HostCommand::Script(script) => script_request(script),
         };
+        let mut overlay = command.overlay.clone();
+        super::scratch::push_tmpdir_overlay(&mut overlay, self.scratch.as_ref());
         let frame = frame
             .and_then(|frame| frame.bytes(command.cwd.as_os_str().as_bytes()))
             .and_then(|frame| {
                 frame.list(
-                    command
-                        .overlay
+                    overlay
                         .iter()
                         .flat_map(|(name, value)| [name.as_bytes(), value.as_bytes()])
                         .collect::<Vec<_>>()
@@ -908,84 +1028,24 @@ impl ExecHost {
             })
             .and_then(FrameWriter::finish)
             .map_err(|error| protocol_error("request", error))?;
-        #[cfg(target_os = "macos")]
-        let (gate, held) = super::process_fence::leader_gate().map_err(pipe_error)?;
-        #[cfg(target_os = "macos")]
-        let raw = [
-            descriptors[0].as_raw_fd(),
-            descriptors[1].as_raw_fd(),
-            descriptors[2].as_raw_fd(),
-            held.ready.as_raw_fd(),
-            held.go.as_raw_fd(),
-        ];
-        #[cfg(target_os = "linux")]
-        let placement = command
-            .cgroup
-            .placement()
-            .map_err(super::supervisor::cgroup_error)?
-            .into_descriptor();
-        #[cfg(target_os = "linux")]
-        let raw = [
-            descriptors[0].as_raw_fd(),
-            descriptors[1].as_raw_fd(),
-            descriptors[2].as_raw_fd(),
-            placement.as_raw_fd(),
-        ];
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        let raw = descriptors.each_ref().map(AsRawFd::as_raw_fd);
+        let raw = handoff.descriptors(descriptors.each_ref().map(AsRawFd::as_raw_fd));
         self.send(frame, &raw).await?;
         drop(descriptors);
-        #[cfg(target_os = "linux")]
-        drop(placement);
-        // The nice the command was observed at while the fence held it, before it ran anything.
-        // A refusal fails the launch; this host is then dropped, which ends the held command.
-        #[cfg(target_os = "macos")]
-        let placed = {
-            drop(held);
-            let monitor = command.monitor.clone();
-            let nice = command.nice;
-            let (observed, placed) = tokio::task::spawn_blocking(move || {
-                let mut placed = None;
-                let observed = gate.observe(|pid| {
-                    monitor.watch(pid).map_err(io::Error::other)?;
-                    let placement = super::placement::macos::place_nice(pid, nice);
-                    let refused = placement
-                        .as_ref()
-                        .err()
-                        .map(|failure| io::Error::other(format!("{failure:?}")));
-                    placed = Some(placement);
-                    refused.map_or(Ok(()), Err)
-                });
-                (observed, placed)
-            })
-            .await
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic.into_panic()));
-            let placed = match placed {
-                Some(Err(failure)) => return Err(CowshedError::priority(failure)),
-                Some(Ok(nice)) => Some(nice),
-                None => None,
-            };
-            observed.map_err(pipe_error)?;
-            placed
-        };
-        // On Linux the job's cgroup carries its class: no nice is placed.
-        #[cfg(not(target_os = "macos"))]
-        let placed: Option<i32> = None;
+        // What the handoff placed and observed of the command before it ran anything. A refusal
+        // fails the launch; this host is then dropped, which ends the held command.
+        let placed = handoff
+            .sent(self.fence.pid(), &command.placement, &command.monitor)
+            .await?;
         let payload = self.receive().await?;
         let (tag, mut fields) =
             FrameReader::new(&payload).map_err(|error| protocol_error("reply", error))?;
         let started = match tag {
             REPLY_STARTED => {
-                #[cfg(target_os = "macos")]
-                if placed.is_none() {
-                    return Err(protocol_error(
-                        "reply",
-                        "a command started that its fence never held",
-                    ));
-                }
+                placed.fenced()?;
+                let birth = fields.birth().map_err(|e| protocol_error("reply", e))?;
                 Started::Running {
-                    birth: fields.birth().map_err(|e| protocol_error("reply", e))?,
-                    nice: placed,
+                    nice: placed.started(&birth, &command.monitor).await,
+                    birth,
                 }
             }
             REPLY_EXITED => {
@@ -1223,6 +1283,12 @@ pub(super) struct HostActivator {
     workspace_mount: PathBuf,
     /// Made sure of at each host start: `cowshed gc` may have removed its file since the last.
     profile: super::supervisor::ChildProfile,
+    /// Per-supervisor scratch provider and the effective sandbox configuration for validation and
+    /// fallback notices, if `[scratch] provider` is declared in main's `.cowshed.toml`.
+    scratch: Option<(
+        Arc<super::scratch::ScratchClient>,
+        crate::sandbox::SandboxConfig,
+    )>,
     read_only: bool,
     environment: BTreeMap<OsString, OsString>,
     shared_daemons: Vec<PathBuf>,
@@ -1261,72 +1327,116 @@ impl HostActivator {
             .unwrap_or(&self.workspace_mount)
     }
 
-    async fn spawn_host(&self) -> Result<ExecHost> {
+    /// Report a scratch provider fallback reason to `stderr_lane` if this supervisor has not yet
+    /// reported it to any job.
+    async fn report_fallback(&self, reason: &str, stderr_lane: Option<&JobStderr>) {
+        if let (Some((client, sandbox)), Some(stderr)) = (&self.scratch, stderr_lane)
+            && let Some(notice) = client.take_notice(reason, &sandbox.exec_temp_dir)
+        {
+            stderr.write_line(&notice).await;
+        }
+    }
+
+    async fn spawn_host(&self, stderr_lane: Option<&JobStderr>) -> Result<ExecHost> {
+        let (scratch_lease, fallback_reason) = match &self.scratch {
+            Some((client, sandbox)) => match client.acquire(sandbox).await {
+                super::scratch::ScratchOutcome::Lease(lease) => (Some(lease), None),
+                super::scratch::ScratchOutcome::Fallback { reason } => {
+                    if let Some(stderr) = stderr_lane {
+                        if let Some(notice) = client.take_notice(&reason, &sandbox.exec_temp_dir) {
+                            stderr.write_line(&notice).await;
+                        }
+                        (None, None)
+                    } else {
+                        // A spare host has no job stderr yet; carry the reason so the first job it
+                        // serves prints the notice if this supervisor has not reported it yet.
+                        (None, Some(reason))
+                    }
+                }
+            },
+            None => (None, None),
+        };
+        let scratch_dir = scratch_lease
+            .as_ref()
+            .map(|lease| lease.directory().to_path_buf());
         let mount = self.workspace_mount.clone();
         let program = self.program.clone();
-        let staged = tokio::task::spawn_blocking(move || stage_host_executable(&mount, &program))
-            .await
-            .map_err(|error| CowshedError::internal(format!("staging task failed: {error}")))??;
-        let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(pipe_error)?;
-        let theirs_raw = theirs.as_raw_fd();
-        let mut command = tokio::process::Command::new(SANDBOX_EXEC);
-        command
-            .args(self.profile.launch()?.args())
-            .arg(&staged)
-            .args(self.program.arguments())
-            .env_clear()
-            .envs(&self.environment)
-            .env("PWD", self.home())
-            .current_dir(self.home())
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        prepare_child_descriptors(command.as_std_mut())
-            .map_err(ExecError::from)
-            .map_err(super::supervisor::map_exec_error)?;
-        // SAFETY: runs between fork and exec; setpgid, dup2 and fcntl are async-signal-safe and
-        // touch no memory the closure captures beyond one integer. The host leads its own group
-        // so a command's group kill never reaches it, and a kill during activation reaches the
-        // direnv/nix processes it started. `prepare_child_descriptors` above marked every
-        // non-stdio descriptor close-on-exec; dup2 yields a descriptor 3 without that flag.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::setpgid(0, 0) == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                let installed = if theirs_raw == super::shell_host::CONTROL_DESCRIPTOR {
-                    libc::fcntl(theirs_raw, libc::F_SETFD, 0)
-                } else {
-                    libc::dup2(theirs_raw, super::shell_host::CONTROL_DESCRIPTOR)
-                };
-                if installed == -1 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        // Through `std`: this process alone reaps the host, inside its fence ([`ChildFence`]).
-        let child = command
-            .into_std()
-            .spawn_locked()
-            .map_err(classify_spawn_error)
-            .map_err(ExecError::from)
-            .map_err(super::supervisor::map_exec_error)?;
-        drop(theirs);
-        let spawned = Instant::now();
-        let fence = Arc::new(ChildFence::new(child.id())?);
-        let process = OwnedProcess {
-            birth: fence.birth().clone(),
-            spawned,
-            host: crate::host_load::read_host_load(),
-        };
-        ours.set_nonblocking(true).map_err(pipe_error)?;
+        let profile = self.profile.clone();
+        let environment = self.environment.clone();
+        let home = self.home().to_path_buf();
+        let (ours, spawned, process) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let staged = stage_host_executable(&mount, &program)?;
+            let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(pipe_error)?;
+            let theirs_raw = theirs.as_raw_fd();
+            let launcher = crate::sandbox::launcher().map_err(|error| error.report())?;
+            let launch = match scratch_dir.as_deref() {
+                Some(directory) => profile.launch_with_scratch(directory)?,
+                None => profile.launch()?,
+            };
+            let mut command = std::process::Command::new(launcher.program());
+            command
+                .args(launch.args(launcher))
+                .arg(&staged)
+                .args(program.arguments())
+                .env_clear()
+                .envs(&environment)
+                .env("PWD", &home)
+                .current_dir(&home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            prepare_child_descriptors(&mut command)
+                .map_err(ExecError::from)
+                .map_err(super::supervisor::map_exec_error)?;
+            // SAFETY: runs between fork and exec; setpgid, dup2 and fcntl are async-signal-safe
+            // and touch no memory the closure captures beyond one integer. The host leads its own
+            // group so a command's group kill never reaches it, and a kill during activation
+            // reaches the direnv/nix processes it started. `prepare_child_descriptors` above
+            // marked every non-stdio descriptor close-on-exec; dup2 yields a descriptor 3 without
+            // that flag.
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::setpgid(0, 0) == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    let installed = if theirs_raw == super::shell_host::CONTROL_DESCRIPTOR {
+                        libc::fcntl(theirs_raw, libc::F_SETFD, 0)
+                    } else {
+                        libc::dup2(theirs_raw, super::shell_host::CONTROL_DESCRIPTOR)
+                    };
+                    if installed == -1 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            // Through `std`: this process alone reaps the host, inside its fence ([`ChildFence`]).
+            let child = command
+                .spawn_locked()
+                .map_err(classify_spawn_error)
+                .map_err(ExecError::from)
+                .map_err(super::supervisor::map_exec_error)?;
+            drop(theirs);
+            let spawned = super::supervisor::Spawned::new(child, None)?;
+            let process = OwnedProcess {
+                birth: spawned.fence().birth().clone(),
+                spawned: spawned.at,
+                host: crate::host_load::read_host_load(),
+            };
+            ours.set_nonblocking(true).map_err(pipe_error)?;
+            Ok((ours, spawned, process))
+        })
+        .await
+        .map_err(|error| CowshedError::internal(format!("host spawn task failed: {error}")))??;
         let control = tokio::net::UnixStream::from_std(ours).map_err(pipe_error)?;
+        let fence = spawned.adopt();
         Ok(ExecHost {
             fence,
             process,
             control,
             closed: false,
+            scratch: scratch_lease,
+            fallback_reason,
         })
     }
 
@@ -1337,6 +1447,7 @@ impl HostActivator {
         owner: TreeOwner,
         predicted: Vec<PathBuf>,
         (stdout, stderr): (OwnedFd, OwnedFd),
+        stderr_lane: Option<JobStderr>,
     ) -> HostActivation {
         let Some(envrc_directory) = &self.envrc_directory else {
             // Nothing to evaluate and nothing to watch: the generation never goes stale.
@@ -1353,7 +1464,7 @@ impl HostActivator {
         let claim = match self.activation.try_claim() {
             Some(claim) => claim,
             None => tokio::select! {
-                claim = self.activation.claim(&stderr) => claim,
+                claim = self.activation.claim(stderr_lane.as_ref()) => claim,
                 ended = host.fence.exited() => {
                     return HostActivation::Broken(match ended {
                         Ok(_) => CowshedError::conflict(
@@ -1400,9 +1511,10 @@ impl HostActivator {
             ));
         }
         report_on(
-            &stderr,
+            stderr_lane.as_ref(),
             &format!("cowshed: evaluating the workspace shell: {miss}"),
-        );
+        )
+        .await;
         let envrc = envrc_directory.join(".envrc");
         let request = FrameWriter::new(REQUEST_APPROVE)
             .bytes(envrc.as_os_str().as_bytes())
@@ -1412,7 +1524,7 @@ impl HostActivator {
             Err(error) => return HostActivation::Broken(protocol_error("request", error)),
         };
         // The evaluation writes to the job's stderr through a tee that keeps its last line.
-        let (evaluation_stderr, mut tee) = match Tee::new(&stderr) {
+        let (evaluation_stderr, mut tee) = match Tee::new(stderr_lane).await {
             Ok(tee) => tee,
             Err(error) => return HostActivation::Broken(pipe_error(error)),
         };
@@ -1458,7 +1570,7 @@ impl HostActivator {
         drop(evaluation_stderr);
         let payload = match claim.watch(&evaluation, &mut tee, host.receive()).await {
             Ok(received) => {
-                tee.finish();
+                tee.finish().await;
                 match received {
                     Ok(payload) => payload,
                     Err(error) => return HostActivation::Broken(error),
@@ -1469,7 +1581,7 @@ impl HostActivator {
                     HostEnd::Killed => "was ended".to_owned(),
                     HostEnd::Own(status) => format!("had already exited with wait status {status}"),
                 };
-                tee.finish();
+                tee.finish_stalled().await;
                 return HostActivation::Broken(stall.into_error(&ended));
             }
         };
@@ -1646,12 +1758,10 @@ impl HostActivator {
     }
 }
 
-/// Write one diagnostic line to a job's stderr. A stream the job already closed loses it.
-fn report_on(stderr: &OwnedFd, line: &str) {
-    use std::io::Write as _;
-    if let Ok(clone) = stderr.try_clone() {
-        let mut stream = std::fs::File::from(clone);
-        let _ = writeln!(stream, "{line}");
+/// Write one diagnostic line to a job's stderr through its off-runtime writer lane.
+async fn report_on(stderr: Option<&JobStderr>, line: &str) {
+    if let Some(stderr) = stderr {
+        stderr.write_line(line).await;
     }
 }
 
@@ -1680,7 +1790,7 @@ async fn expect_status(host: &mut ExecHost, expected: u8) -> Result<RawWaitStatu
 #[async_trait]
 impl Activator for HostActivator {
     type Host = ExecHost;
-    type Output = (JobId, (OwnedFd, OwnedFd));
+    type Output = (JobId, (OwnedFd, OwnedFd), JobStderr);
 
     /// A spare's activation output has no job to belong to and is discarded; its failure only
     /// means no spare exists, and the next command activates for itself.
@@ -1689,10 +1799,10 @@ impl Activator for HostActivator {
         predicted: Vec<PathBuf>,
         output: Option<Self::Output>,
     ) -> Activation<ExecHost> {
-        let (owner, output) = match output {
-            Some((job_id, output)) => (TreeOwner::Job(job_id), output),
+        let (owner, output, stderr_lane) = match output {
+            Some((job_id, output, lane)) => (TreeOwner::Job(job_id), output, Some(lane)),
             None => match (null_device(), null_device()) {
-                (Ok(stdout), Ok(stderr)) => (TreeOwner::Spare, (stdout, stderr)),
+                (Ok(stdout), Ok(stderr)) => (TreeOwner::Spare, (stdout, stderr), None),
                 (Err(error), _) | (_, Err(error)) => {
                     return Activation::Broken {
                         error: pipe_error(error),
@@ -1700,12 +1810,12 @@ impl Activator for HostActivator {
                 }
             },
         };
-        let mut host = match self.spawn_host().await {
+        let mut host = match self.spawn_host(stderr_lane.as_ref()).await {
             Ok(host) => host,
             Err(error) => return Activation::Broken { error },
         };
         match self
-            .activate_host(&mut host, owner, predicted, output)
+            .activate_host(&mut host, owner, predicted, output, stderr_lane)
             .await
         {
             HostActivation::Ready(evidence) => Activation::Ready { host, evidence },
@@ -1715,8 +1825,61 @@ impl Activator for HostActivator {
     }
 }
 
+/// Write the first `length` bytes of the bound program `source` to a new file at `destination`:
+/// a clone of the descriptor's file where its volume allows (`platform::clone_bound`), else
+/// [`copy_at_offsets`]. Neither reads the descriptor's offset, which every staging of the program
+/// shares, so concurrent stagings each copy the whole file.
+fn copy_bound(source: &std::fs::File, length: u64, destination: &Path) -> io::Result<()> {
+    if platform::clone_bound(source, destination)? {
+        let copied = std::fs::symlink_metadata(destination)?.len();
+        if copied != length {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the clone holds {copied} bytes of the program's {length}"),
+            ));
+        }
+        return Ok(());
+    }
+    copy_at_offsets(source, length, destination)
+}
+
+/// Write the first `length` bytes of `source` to a new file at `destination` by positioned reads
+/// (`pread`), which leave the descriptor's shared offset alone. A file that ends short of
+/// `length` fails the copy.
+fn copy_at_offsets(source: &std::fs::File, length: u64, destination: &Path) -> io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::FileExt as _;
+    let mut written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let mut buffer = vec![0_u8; 1 << 20];
+    let mut offset = 0_u64;
+    while offset < length {
+        let want = usize::try_from(length - offset)
+            .unwrap_or(usize::MAX)
+            .min(buffer.len());
+        let read = match source.read_at(&mut buffer[..want], offset) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("the program ended after {offset} of its {length} bytes"),
+                ));
+            }
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        written.write_all(&buffer[..read])?;
+        offset += read as u64;
+    }
+    Ok(())
+}
+
 /// Copy the host program into the workspace's protected host directory, content-addressed by
-/// the source file's identity, and drop every other version there.
+/// the bound file's identity, and drop every other version there. The bytes come from the file
+/// the program was bound to ([`ShellHostProgram`]), never from its path, which a build or an
+/// install may have unlinked or published another file at since.
 ///
 /// The program is copied rather than run in place because the executed-child profile may deny
 /// reading where the controller's binary lives (the project root and every workspace mount are
@@ -1729,8 +1892,10 @@ pub(super) fn stage_host_executable(mount: &Path, program: &ShellHostProgram) ->
             "check the controller's cowshed binary and the workspace metadata directory",
         )
     };
-    let source = program.executable();
-    let metadata = std::fs::metadata(source).map_err(|error| staging_error("inspect", error))?;
+    let source = program.file();
+    let metadata = source
+        .metadata()
+        .map_err(|error| staging_error("inspect", error))?;
     let name = staged_name(&metadata);
     let directory = mount.join(SHELL_HOST_DIRECTORY);
     crate::storage::verify_no_symlinks(mount, &mount.join(".cowshed")).map_err(|error| {
@@ -1747,7 +1912,7 @@ pub(super) fn stage_host_executable(mount: &Path, program: &ShellHostProgram) ->
         return Ok(target);
     }
     let temporary = directory.join(format!(".{name}.{}", uuid::Uuid::new_v4().simple()));
-    std::fs::copy(source, &temporary).map_err(|error| staging_error("copy", error))?;
+    copy_bound(source, metadata.len(), &temporary).map_err(|error| staging_error("copy", error))?;
     std::fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o555))
         .map_err(|error| staging_error("mode", error))?;
     std::fs::rename(&temporary, &target).map_err(|error| staging_error("publish", error))?;
@@ -1995,11 +2160,13 @@ mod tests {
         std::fs::create_dir_all(mount.join(".cowshed")).unwrap();
         let program = root.join("host");
         std::fs::write(&program, b"first").unwrap();
-        let first = stage_host_executable(&mount, &ShellHostProgram::dedicated(&program)).unwrap();
+        let first =
+            stage_host_executable(&mount, &ShellHostProgram::dedicated(&program).unwrap()).unwrap();
         std::fs::write(mount.join(SHELL_HOST_DIRECTORY).join(RECORD_FILE), b"{}").unwrap();
         std::fs::remove_file(&program).unwrap();
         std::fs::write(&program, b"second build").unwrap();
-        let second = stage_host_executable(&mount, &ShellHostProgram::dedicated(&program)).unwrap();
+        let second =
+            stage_host_executable(&mount, &ShellHostProgram::dedicated(&program).unwrap()).unwrap();
         assert_ne!(first, second);
         assert!(!first.exists(), "the superseded program is swept");
         assert!(second.exists());
@@ -2007,6 +2174,94 @@ mod tests {
             mount.join(SHELL_HOST_DIRECTORY).join(RECORD_FILE).exists(),
             "the activation record survives staging"
         );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A scratch mount with its `.cowshed` directory, and the path a host program is written at.
+    fn staging_fixture(
+        label: &str,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "cowshed-stage-{label}-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let mount = root.join("mount");
+        std::fs::create_dir_all(mount.join(".cowshed")).unwrap();
+        let program = root.join("host");
+        (root, mount, program)
+    }
+
+    /// The host program is the file its registration named: staging copies that file though its
+    /// path has since been removed, as a build that re-links its output removes it for a moment
+    /// (11_shell.md, "Exec hosts").
+    #[test]
+    fn staging_copies_the_registered_program_after_its_path_is_removed() {
+        use super::super::shell_host::ShellHostProgram;
+        use super::stage_host_executable;
+        let (root, mount, program) = staging_fixture("removed");
+        std::fs::write(&program, b"registered bytes").unwrap();
+        let registered = ShellHostProgram::dedicated(&program).unwrap();
+        std::fs::remove_file(&program).unwrap();
+        let staged = stage_host_executable(&mount, &registered).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"registered bytes");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Another file published over the registered program's path, by rename as an install or a
+    /// build does, is not the host: staging still copies the file the registration named.
+    #[test]
+    fn staging_copies_the_registered_program_after_another_replaces_its_path() {
+        use super::super::shell_host::ShellHostProgram;
+        use super::stage_host_executable;
+        let (root, mount, program) = staging_fixture("replaced");
+        std::fs::write(&program, b"registered bytes").unwrap();
+        let registered = ShellHostProgram::dedicated(&program).unwrap();
+        let next = root.join("host.next");
+        std::fs::write(&next, b"another build").unwrap();
+        std::fs::rename(&next, &program).unwrap();
+        let staged = stage_host_executable(&mount, &registered).unwrap();
+        assert_eq!(std::fs::read(&staged).unwrap(), b"registered bytes");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Concurrent stagings of one program each publish the whole of it, and so do concurrent
+    /// positioned copies of its one descriptor: none reads an offset another moves.
+    #[test]
+    fn concurrent_stagings_of_one_program_each_copy_all_of_it() {
+        use super::super::shell_host::ShellHostProgram;
+        use super::{copy_at_offsets, stage_host_executable};
+        let (root, _, program) = staging_fixture("concurrent");
+        // Several reads' worth, so an interleaving would show.
+        let bytes: Vec<u8> = (0..3_u32 << 20).map(|index| (index % 251) as u8).collect();
+        std::fs::write(&program, &bytes).unwrap();
+        let registered = ShellHostProgram::dedicated(&program).unwrap();
+        let length = u64::try_from(bytes.len()).unwrap();
+        let copies: Vec<std::path::PathBuf> = std::thread::scope(|scope| {
+            let mut handles = Vec::new();
+            for index in 0..8 {
+                let registered = &registered;
+                let mount = root.join(format!("mount-{index}"));
+                std::fs::create_dir_all(mount.join(".cowshed")).unwrap();
+                handles
+                    .push(scope.spawn(move || stage_host_executable(&mount, registered).unwrap()));
+                let destination = root.join(format!("copy-{index}"));
+                handles.push(scope.spawn(move || {
+                    copy_at_offsets(registered.file(), length, &destination).unwrap();
+                    destination
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        for copy in copies {
+            assert!(
+                std::fs::read(&copy).unwrap() == bytes,
+                "{} is the whole program",
+                copy.display()
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -2061,7 +2316,12 @@ mod identity_tests {
             &identity.environment,
             envrc.as_deref(),
             identity.grant_revision,
-            &ShellHostProgram::dedicated(format!("/bin/host-{}", identity.program)),
+            &ShellHostProgram::dedicated(if identity.program == 0 {
+                PathBuf::from("/bin/sh")
+            } else {
+                std::env::current_exe().unwrap()
+            })
+            .unwrap(),
         )
     }
 

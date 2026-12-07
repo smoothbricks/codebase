@@ -1,4 +1,4 @@
-import { type Dirent, readdirSync, readFileSync, statSync } from 'node:fs';
+import { type Dirent, existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join, relative, sep } from 'node:path';
 import {
   applyWorkspaceBoundedTestTargetPolicy,
@@ -23,6 +23,7 @@ import {
   SMOO_NX_RELEASE_TAG_PATTERN,
   SMOO_NX_VERSION_ACTIONS,
 } from '@smoothbricks/nx-plugin/release-config-policy';
+import { resolveTsconfigFileNames, tsconfigOverlap } from '@smoothbricks/nx-plugin/tsconfig-overlap';
 import { checkTypecheckTestPolicy } from '@smoothbricks/nx-plugin/typecheck-test-policy';
 import {
   applyWorkspaceConfigPolicy,
@@ -39,13 +40,13 @@ import {
   type PackageJson,
   readJsonObject,
   requiredJsonObject,
-  type StringMap,
   setMissingPackageStringField,
   setMissingRepositoryField,
   setNxName,
   setPublishAccess,
   setRepositoryField,
   setStringProperty,
+  type StringMap,
   writeJsonObject,
 } from '../lib/json.js';
 import {
@@ -341,9 +342,20 @@ export function validateRootPackagePolicy(root: string): number {
   }
   const bunVersion = packageManager?.startsWith('bun@') ? packageManager.slice('bun@'.length) : null;
   const typesBun = dependencyVersion(rootPackage, 'devDependencies', rootPackage.devDependencies, '@types/bun');
-  if (!bunVersion || typesBun?.version !== bunVersion) {
+  const typesBunVersion = typesBun?.version;
+  // `@types/bun` is published with a Bun release, and the shell's Bun can be ahead of the newest one (a canary, or a
+  // release whose types are not out yet). Runtime sync then writes the newest published types, so an exact version
+  // older than the Bun is right; a range, or types of a Bun newer than the shell's, is not.
+  const exactVersion = /^\d+\.\d+\.\d+$/;
+  if (
+    !bunVersion ||
+    !typesBunVersion ||
+    !exactVersion.test(bunVersion) ||
+    !exactVersion.test(typesBunVersion) ||
+    Bun.semver.order(typesBunVersion, bunVersion) > 0
+  ) {
     console.error(
-      `package.json ${typesBun?.path ?? 'devDependencies.@types/bun'} must match packageManager bun version`,
+      `package.json ${typesBun?.path ?? 'devDependencies.@types/bun'} must be an exact version no newer than the packageManager bun version`,
     );
     failures++;
   }
@@ -533,6 +545,34 @@ export function validateTestFileLocations(root: string): number {
       );
       failures++;
     }
+  }
+  return failures;
+}
+
+/**
+ * Every TypeScript source file of a package belongs to at most one of its checking tsconfigs: a file that both
+ * `tsconfig.lib.json` and `tsconfig.test.json` include is type-checked twice, by `tsc-js`/`typecheck` and by
+ * `typecheck-tests`. Each config resolves through TypeScript's own loader. The finding lives here rather than in graph
+ * inference, so a consuming workspace whose configs still overlap keeps a project graph to fix them in.
+ */
+export function validateDisjointTsconfigs(root: string): number {
+  let failures = 0;
+  for (const pkg of getWorkspacePackages(root)) {
+    const projectRoot = join(root, pkg.path);
+    const libConfig = join(projectRoot, 'tsconfig.lib.json');
+    const testConfig = join(projectRoot, 'tsconfig.test.json');
+    if (!existsSync(libConfig) || !existsSync(testConfig)) continue;
+    const overlap = tsconfigOverlap({
+      projectName: pkg.projectName,
+      projectRoot,
+      libConfig: 'tsconfig.lib.json',
+      testConfig: 'tsconfig.test.json',
+      libFiles: resolveTsconfigFileNames(libConfig),
+      testFiles: resolveTsconfigFileNames(testConfig),
+    });
+    if (overlap === undefined) continue;
+    console.error(overlap.message);
+    failures++;
   }
   return failures;
 }

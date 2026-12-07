@@ -39,9 +39,9 @@ preload = ["./test-trace-setup.ts"]
 3. Write tests — import from `bun:test` as normal, `mock.module` intercepts transparently:
 
 ```typescript
-import { describe, it, expect } from 'bun:test';
+import { describe, expect, it } from 'bun:test';
+import { findSpan, querySpan } from '@smoothbricks/lmao/testing';
 import { useTestSpan } from '@smoothbricks/lmao/testing/bun';
-import { querySpan, findSpan } from '@smoothbricks/lmao/testing';
 
 describe('Order Processing', () => {
   it('validates and saves order', async () => {
@@ -80,9 +80,9 @@ export default defineConfig({
 2. Create the setup file with `vi.mock` for transparent interception:
 
 ```typescript
+import { createNodeSQLiteDatabase } from '@smoothbricks/lmao/sqlite/node';
 // test-setup.ts
 import { vi } from 'vitest';
-import { createNodeSQLiteDatabase } from '@smoothbricks/lmao/sqlite/node';
 import { myOpContext } from './src/opContext.js';
 
 vi.mock('vitest', async (importOriginal) => {
@@ -102,9 +102,9 @@ initTraceTestRun(myOpContext, {
 3. Write tests — import from `vitest` as normal, `vi.mock` intercepts transparently:
 
 ```typescript
-import { describe, it, expect } from 'vitest';
+import { findSpan, querySpan } from '@smoothbricks/lmao/testing';
 import { useTestSpan } from '@smoothbricks/lmao/testing/vitest';
-import { querySpan, findSpan } from '@smoothbricks/lmao/testing';
+import { describe, expect, it } from 'vitest';
 
 describe('Order Processing', () => {
   it('validates and saves order', async () => {
@@ -258,7 +258,7 @@ q.names(); // all descendant span names
 **Standalone functions** (tree-shakable):
 
 ```typescript
-import { findSpan, extractFactsFor, spanNames } from '@smoothbricks/lmao/testing';
+import { extractFactsFor, findSpan, spanNames } from '@smoothbricks/lmao/testing';
 
 const span = findSpan(rootBuffer, 'validate');
 const facts = extractFactsFor(rootBuffer, 'save');

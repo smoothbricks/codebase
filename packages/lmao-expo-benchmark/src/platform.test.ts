@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'bun:test';
 import { createTraceRoot } from '@smoothbricks/lmao/node';
-
 import {
   type PlatformScenarioOptions,
   type PlatformScenarioResult,

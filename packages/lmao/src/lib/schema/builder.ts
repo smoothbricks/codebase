@@ -9,12 +9,12 @@
 
 import { decode, encode } from '@msgpack/msgpack';
 import {
-  S as ArrowS,
   defineFieldKind,
   extendField,
   type Field,
   type LazyField,
   lazyField,
+  S as ArrowS,
   type Schema,
 } from '@smoothbricks/arrow-builder';
 import type { FeatureFlagDefinition, FlagBuilder, FlagBuilderWithDefault, SchemaBuilder } from './types.js';

@@ -1,5 +1,5 @@
 import { expect, it } from 'bun:test';
-import { type ChildProcess, spawn, spawnSync } from 'node:child_process';
+import { type ChildProcess, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { chmodSync, existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readdir, readFile, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises';
@@ -18,14 +18,15 @@ import { whenFound } from './__tests__/path-change.js';
 import { awaitExit, isRunning, type ProcessEntry, processesOf, processTree, terminate } from './testing.js';
 
 /**
- * Guards the event-driven validity hunk of `patches/nx@24.0.3.patch` (upstream nrwl/nx#37113, fixing nrwl/nx#37112).
+ * Guards the event-driven validity hunk of `patches/nx@24.0.6.patch` (upstream nrwl/nx#37113, fixing nrwl/nx#37112).
  * The installed daemon judged its root lockfiles and installed nx version on a 20 ms timer. These regressions preserve
  * the existing socket and process ownership guards while moving lockfile checks to applied watcher events, request
  * boundaries, and a 5 s safety poll for events the watcher ignores or drops.
  *
  * Each test runs a real daemon in a fixture workspace and asserts only what a client, a watcher, or the filesystem can
  * observe. Restarts are awaited on the record directory, and readiness on an actual PING answer, not a filesystem event.
- * The one real-clock observation window is the idle walk in the last test.
+ * The real-clock observation windows are the idle walk in the last test and the unchanged linked plugin's safety
+ * interval.
  */
 
 const repositoryRoot = join(import.meta.dir, '../../..');
@@ -43,6 +44,8 @@ const FIXTURE_WORKSPACE = 'workspace';
 const OBSERVATION_MS = 6_000;
 /** How long a client waits for its daemon's successor: `WAIT_FOR_SERVER_CONFIG` in `daemon/client/client.js`. */
 const RECONNECT_WINDOW_MS = 60_000;
+/** What the daemon logs once it has judged a full census of a linked plugin's published files. */
+const LINKED_CENSUS = '[Server] linked plugin census';
 
 interface DaemonRecord {
   readonly processId: number;
@@ -66,8 +69,7 @@ interface DaemonRequest {
 
 /** A served answer, or the reason the daemon did not answer on this connection. */
 type Answer =
-  | { readonly answered: true; readonly message: unknown }
-  | { readonly answered: false; readonly reason: string };
+  { readonly answered: true; readonly message: unknown } | { readonly answered: false; readonly reason: string };
 
 interface RawClient {
   request(message: DaemonRequest, what: string): Promise<Answer>;
@@ -198,6 +200,13 @@ async function installedManifest(): Promise<Manifest> {
 function nx(workspace: string, env: Record<string, string>, ...args: string[]): string {
   const result = spawnSync('bun', [nxEntry, ...args], { cwd: workspace, env, encoding: 'utf8' });
   expect(result.status, `nx ${args.join(' ')} failed:\n${result.stdout}\n${result.stderr}`).toBe(0);
+  return result.stdout;
+}
+
+/** Runs the installed nx under Node, as a consumer's shell does: a daemon this client starts is a Node process. */
+function nodeNx(workspace: string, env: Record<string, string>, ...args: string[]): string {
+  const result = spawnSync('node', [nxEntry, ...args], { cwd: workspace, env, encoding: 'utf8' });
+  expect(result.status, `node nx ${args.join(' ')} failed:\n${result.stdout}\n${result.stderr}`).toBe(0);
   return result.stdout;
 }
 
@@ -908,6 +917,164 @@ it('stops a kept daemon on a lockfile change instead of spawning a successor its
   );
 });
 
+const CARGO_INDEX_PLUGIN = String.raw`
+const { dirname } = require('node:path');
+const assert = require('node:assert/strict');
+const nxIndex = require.resolve('nx/src/utils/workspace-context');
+const first = require(nxIndex);
+// A developer-linked plugin can import another installation's Nx. Load the same installed bytes into
+// a second CommonJS module instance to exercise separate module caches without copying Nx's dependencies.
+delete require.cache[nxIndex];
+const linked = require(nxIndex);
+assert.notEqual(first, linked);
+exports.preTasksExecution = async () => {};
+async function cargoManifests(index, workspaceRoot) {
+  return (await index.getAllFileDataInContext(workspaceRoot))
+    .map(({ file }) => file)
+    .filter((file) => /^crates\/[^/]+\/Cargo\.toml$/.test(file))
+    .sort();
+}
+exports.createNodesV2 = ['**/project.json', async (configFiles, _options, { workspaceRoot }) => {
+  const manifests = await cargoManifests(first, workspaceRoot);
+  assert.deepEqual(await cargoManifests(linked, workspaceRoot), manifests, 'both loaded Nx copies read the graph host');
+  return configFiles.map((file) => [file, { projects: { p: {
+    metadata: { worker: process.pid, manifests },
+    targets: {
+      stable: { command: 'echo stable', inputs: ['{projectRoot}/stable.txt'] },
+      closure: {
+        command: 'echo closure',
+        inputs: manifests.map((manifest) => '{workspaceRoot}/' + dirname(manifest) + '/**/*'),
+      },
+    },
+  } } }]);
+}];
+`;
+
+// Each graph query uses the same client in the same process. The CLI-hosted plugin also has a task hook, so its
+// worker survives graph completion. Use both an index-dependent task and a task that reads none of these files.
+const CARGO_INDEX_CLIENT = String.raw`
+const assert = require('node:assert/strict');
+const { execFileSync } = require('node:child_process');
+const { mkdir, rename, writeFile } = require('node:fs/promises');
+const { join } = require('node:path');
+const { daemonClient } = require('nx/src/daemon/client/client');
+const { createTaskHasher } = require('nx/src/hasher/create-task-hasher');
+const { createProjectGraphAsync } = require('nx/src/project-graph/project-graph');
+const { createTaskGraph } = require('nx/src/tasks-runner/create-task-graph');
+const { readNxJson } = require('nx/src/config/nx-json');
+const kept = process.argv[1] === 'kept';
+const extraManifest = 'crates/extra/Cargo.toml';
+const base = ['crates/base/Cargo.toml'];
+const add = [...base, extraManifest];
+const run = (cmd, args) => execFileSync(cmd, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const workspaceManifest = (names) => '[workspace]\nresolver="2"\nmembers=[' +
+  names.map((name) => JSON.stringify('crates/' + name)).join(',') + ']\n';
+async function graph(expected, step) {
+  const cargo = JSON.parse(run('cargo', ['metadata', '--locked', '--offline', '--no-deps', '--format-version=1']));
+  assert.deepEqual(cargo.packages.map(({ name }) => name).sort(),
+    expected === add ? ['base', 'extra', 'ignored'] : ['base', 'ignored'], step + ': Cargo workspace members');
+  const projectGraph = kept
+    ? (await daemonClient.getProjectGraphAndSourceMaps()).projectGraph
+    : await createProjectGraphAsync({ exitOnError: false });
+  const { worker, manifests } = projectGraph.nodes.p.data.metadata;
+  assert.notEqual(worker, process.pid, step + ': graph ran in an isolated worker');
+  assert.deepEqual(manifests, expected, step + ': the graph reads actual indexed Cargo manifests');
+  const taskGraph = createTaskGraph(projectGraph, {}, ['p'], ['stable', 'closure'], undefined, {});
+  const tasks = Object.values(taskGraph.tasks);
+  const perTaskEnvs = Object.fromEntries(tasks.map(({ id }) => [id, process.env]));
+  const hashes = kept
+    ? await daemonClient.hashTasks({}, tasks, taskGraph, perTaskEnvs, process.cwd())
+    : await createTaskHasher(projectGraph, readNxJson()).hashTasks(tasks, taskGraph, perTaskEnvs);
+  const keys = Object.fromEntries(tasks.map(({ target }, index) => [target.target, hashes[index].value]));
+  return { worker, stable: keys.stable, closure: keys.closure };
+}
+(async () => {
+  const initial = await graph(base, 'initial');
+  assert.deepEqual(await graph(base, 'initial warm'), initial);
+  await mkdir('crates/extra/src', { recursive: true });
+  await writeFile(extraManifest, '[package]\nname="extra"\nversion="0.1.0"\nedition="2021"\n');
+  await writeFile('crates/extra/src/lib.rs', 'pub fn extra() {}\n');
+  await writeFile('Cargo.toml', workspaceManifest(['base', 'extra', 'ignored']));
+  run('cargo', ['generate-lockfile', '--offline']);
+  run('git', ['add', '--', 'Cargo.toml', 'Cargo.lock', 'crates/extra']);
+  assert.equal(run('git', ['ls-files', '--', extraManifest]).trim(), extraManifest);
+  const added = await graph(add, 'tracked member added');
+  assert.equal(added.worker, initial.worker, 'kept the worker through addition');
+  assert.equal(added.stable, initial.stable, 'a target unconnected to Cargo kept its key');
+  assert.notEqual(added.closure, initial.closure, 'the inferred input set re-keyed');
+  assert.deepEqual(await graph(add, 'added warm'), added);
+  await rename('crates/extra', join('.git', 'retired-crate'));
+  await writeFile('Cargo.toml', workspaceManifest(['base', 'ignored']));
+  run('cargo', ['generate-lockfile', '--offline']);
+  run('git', ['add', '-u', '--', 'Cargo.toml', 'Cargo.lock', 'crates/extra']);
+  assert.deepEqual(await graph(base, 'tracked member removed'), initial);
+  assert.deepEqual(await graph(base, 'removed warm'), initial);
+})().catch((error) => {
+  console.error(error);
+  process.exitCode = 1;
+}).finally(() => daemonClient.reset());
+`;
+
+for (const host of ['kept', 'cli']) {
+  it(`a ${host} graph worker sees tracked Cargo membership changes without re-keying unrelated targets`, async () => {
+    await withNxFixture('nx-worker-cargo-index-', async ({ socketDirectory, workspace }) => {
+      await fixtureWorkspace(workspace);
+      await writeFile(
+        join(workspace, 'nx.json'),
+        JSON.stringify({ cacheDirectory: '.nx/cache', plugins: ['./cargo-index.cjs'] }),
+      );
+      await writeFile(join(workspace, 'cargo-index.cjs'), CARGO_INDEX_PLUGIN);
+      await writeFile(join(workspace, 'p', 'stable.txt'), 'unchanged\n');
+      await writeFile(join(workspace, '.gitignore'), '/crates/ignored/\n');
+      await writeFile(
+        join(workspace, 'Cargo.toml'),
+        '[workspace]\nresolver="2"\nmembers=["crates/base","crates/ignored"]\n',
+      );
+      for (const name of ['base', 'ignored']) {
+        const crate = join(workspace, 'crates', name);
+        await mkdir(join(crate, 'src'), { recursive: true });
+        await writeFile(join(crate, 'Cargo.toml'), `[package]\nname="${name}"\nversion="0.1.0"\nedition="2021"\n`);
+        await writeFile(join(crate, 'src', 'lib.rs'), 'pub fn fixture() {}\n');
+      }
+      execFileSync('git', ['init', '--quiet'], { cwd: workspace });
+      execFileSync('cargo', ['generate-lockfile', '--offline'], { cwd: workspace });
+      execFileSync('git', ['add', '--', 'Cargo.toml', 'Cargo.lock', 'crates/base'], { cwd: workspace });
+      // A kept server owns the current index even when its worker's client environment is daemon-ineligible.
+      const env = {
+        ...fixtureNxEnv(workspace, socketDirectory),
+        PWD: workspace,
+        NX_DAEMON_START: 'never',
+        NX_ISOLATE_PLUGINS: 'true',
+      };
+      const kept = host === 'kept' ? await startKeptDaemon(workspace, env) : undefined;
+      const client = spawn('node', ['-e', CARGO_INDEX_CLIENT, host], {
+        cwd: workspace,
+        env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      let diagnostic = '';
+      for (const stream of [client.stdout, client.stderr]) {
+        stream.setEncoding('utf8').on('data', (text: string) => {
+          diagnostic += text;
+        });
+      }
+      try {
+        const [code] = await guardEvent(
+          once(client, 'close'),
+          `${host} Cargo graph client to finish`,
+          () => diagnostic,
+        );
+        expect(code, diagnostic).toBe(0);
+        if (kept !== undefined) {
+          expect((await daemonRecord(workspace))?.processId).toBe(kept.daemon.record.processId);
+        }
+      } finally {
+        await stopChild(client);
+        await kept?.stop();
+      }
+    });
+  });
+}
 it('stops each daemon as its state changes: an ignored lockfile, a replaced or removed socket, a taken record, and emptied workspace files', async () => {
   // Each step's messages keep the title of the original case it came from.
   const ignored =
@@ -1141,11 +1308,125 @@ it('restarts a daemon once a file a linked plugin publishes changes its bytes, i
   );
 });
 
+/** The number of lines of `log` that hold `needle`, once it exceeds `taken`: each write to the log is judged. */
+async function logLinesAfter(log: string, needle: string, taken: number, what: string): Promise<number> {
+  const stop = new AbortController();
+  const lines = async () => (await readFile(log, 'utf8')).split('\n').filter((line) => line.includes(needle)).length;
+  const found = whenFound(
+    log,
+    async () => {
+      const count = await lines();
+      return count > taken ? count : null;
+    },
+    stop.signal,
+  );
+  try {
+    return await guardEvent(found, what, () => `${log} holds no more than ${taken} lines naming ${needle}`);
+  } finally {
+    stop.abort();
+    await found.catch((error: unknown) => {
+      if (error !== stop.signal.reason) throw error;
+    });
+  }
+}
+
+/**
+ * A linked plugin's full census (npm-packlist's walk of the package, then the stat of every file it publishes) is what
+ * finds a published file added beside the known ones; a request judges the known ones by their stats. Taken on the
+ * safety interval, it walked an unchanged package every 5 s for each kept daemon's whole life: a consumer's daemon spent
+ * 31.6% of its CPU in that walk (1,468 scandir and 6,136 lstat calls in 45 s) while nothing in the package changed. A
+ * file added or removed changes the entries of its directory, so the census runs once a directory of the package, or
+ * the checkout holding its lockfiles, has moved, and every published change still restarts the daemon.
+ */
+it('takes a linked plugin census only once its package directories move, and restarts for every published change', async () => {
+  await withNxFixture(
+    'nx-daemon-validity-census-',
+    async ({ root, socketDirectory, workspace }) => {
+      const checkout = await linkedPluginCheckout(root, 'checkout');
+      await fixtureWorkspace(workspace, join(repositoryRoot, 'node_modules', 'nx'));
+      await symlink(checkout.plugin, join(workspace, 'node_modules', 'linked-plugin'), 'dir');
+      await writeFile(join(workspace, 'nx.json'), JSON.stringify({ plugins: ['linked-plugin'] }));
+      const env = fixtureNxEnv(workspace, socketDirectory);
+      const log = join(dirname(recordPath(workspace)), 'daemon.log');
+      const censuses = async () =>
+        (await readFile(log, 'utf8')).split('\n').filter((line) => line.includes(LINKED_CENSUS)).length;
+      const serves = async (daemon: Daemon, what: string) => {
+        expect(
+          await requestOnce(daemon.record.socketPath, ping(workspace), `a PING after ${what}`),
+          `${what} was refused`,
+        ).toEqual({ answered: true, message: true });
+        expect(await recordedPid(workspace), `${what} replaced the daemon`).toBe(daemon.record.processId);
+      };
+      // The census that finds an added file runs beside the request that saw its directory move, so the daemon's
+      // replacement is awaited, not that request's refusal.
+      const replaced = async (daemon: Daemon, what: string, change: () => Promise<void>) => {
+        const record = await replacementAfter({
+          workspace,
+          previous: daemon.record.processId,
+          what: `a successor after ${what}`,
+          action: async () => {
+            await change();
+            await requestOnce(daemon.record.socketPath, ping(workspace), `a PING after ${what}`);
+          },
+        });
+        await awaitExit([daemon.entry], `daemon ${daemon.record.processId} after ${what}`);
+        return readyDaemon(workspace, record);
+      };
+      let daemon = await startDaemon(workspace, env);
+      const baseline = await censuses();
+      expect(baseline, 'the daemon judged no baseline census of its linked plugin').toBe(1);
+      // npm leaves version-control metadata out: a .git directory appearing moves the package root once, and the
+      // writes inside it move nothing.
+      await mkdir(join(checkout.plugin, '.git'));
+      await serves(daemon, 'a .git directory appearing in the linked plugin');
+      expect(
+        await logLinesAfter(log, LINKED_CENSUS, baseline, 'the census of the package that gained a .git directory'),
+      ).toBe(baseline + 1);
+      await writeFile(join(checkout.plugin, '.git', 'index'), 'one\n');
+      await writeFile(join(checkout.plugin, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+      // A census logs only once its walk ends, so absence is judged a safety interval later: the requests on either
+      // side of it judge the known files alone, and any census they or the interval started has logged by then.
+      await serves(daemon, "writes inside the linked plugin checkout's .git");
+      await sleep(OBSERVATION_MS);
+      await serves(daemon, 'an unchanged linked plugin, a safety interval later');
+      expect(await censuses(), 'the unchanged linked plugin was walked again').toBe(baseline + 1);
+      // A file the package does not publish moves its directory: one census, which finds nothing of the plugin's.
+      await writeFile(join(checkout.plugin, 'dist', 'added.test.js'), '// another test, never published\n');
+      await serves(daemon, 'a file the linked plugin does not publish appearing');
+      expect(
+        await logLinesAfter(
+          log,
+          LINKED_CENSUS,
+          baseline + 1,
+          'the census of a directory that gained an unpublished file',
+        ),
+      ).toBe(baseline + 2);
+      await serves(daemon, 'the census of a file the linked plugin does not publish');
+      // Every file the package publishes is the plugin's: added, added under a new directory, or removed.
+      daemon = await replaced(daemon, 'a published file added to the linked plugin', () =>
+        writeFile(join(checkout.plugin, 'dist', 'added.js'), '// added\n'),
+      );
+      // One census at a time: a census the request after the unpublished file's census had started would have logged
+      // before the one that found added.js, so the total holds exactly the baseline, .git, the unpublished file,
+      // added.js and the successor's baseline.
+      expect(await censuses(), 'a census ran for a change no published file made').toBe(baseline + 4);
+      daemon = await replaced(daemon, 'a published file added under a new directory', async () => {
+        await mkdir(join(checkout.plugin, 'dist', 'nested'));
+        await writeFile(join(checkout.plugin, 'dist', 'nested', 'deep.js'), '// nested\n');
+      });
+      await replaced(daemon, 'a published file removed from the linked plugin', () =>
+        unlink(join(checkout.plugin, 'dist', 'added.js')),
+      );
+    },
+    FIXTURE_WORKSPACE,
+  );
+});
+
 /**
  * A plugin that lives in the checkout is part of the graph's identity: once a file it loaded changes, the same daemon
  * must serve a graph from the new code, with no reset and no restart, and a local plugin none of whose files changed
- * must not be reloaded either. The fixture environment sets NX_ISOLATE_PLUGINS=false, so the walk also proves a local
- * plugin is never kept in the daemon's own process, where a loaded ESM module cannot be evicted at all. The ESM plugin's
+ * must not be reloaded either. The fixture's daemon runs under Bun, which cannot observe a process's module loads, so
+ * it keeps its local plugins in workers although the fixture environment sets NX_ISOLATE_PLUGINS=false. The ESM plugin's
  * helper sits under an ignored directory: no content-filtered watcher batch ever reports it, so its change can only
  * be judged on the raw watcher stream, against the digest recorded when the worker loaded it.
  */
@@ -1212,10 +1493,9 @@ it('reloads only the local plugins whose loaded files changed, in the same daemo
           const event = await client.next('the file watcher reporting the changed local helpers');
           expect(
             event.kind,
-            'a changed local plugin stopped the daemon: ' +
-              JSON.stringify(client.seen) +
-              ' daemon log tail: ' +
-              (event.kind === 'changed' ? '' : await daemonLog()),
+            `a changed local plugin stopped the daemon: ${JSON.stringify(client.seen)} daemon log tail: ${
+              event.kind === 'changed' ? '' : await daemonLog()
+            }`,
           ).toBe('changed');
           for (const path of event.details) seen.add(path);
         }
@@ -1241,10 +1521,9 @@ it('reloads only the local plugins whose loaded files changed, in the same daemo
           const event = await watcher.next(what);
           expect(
             event.kind,
-            'a changed local plugin stopped the daemon: ' +
-              JSON.stringify(watcher.seen) +
-              ' daemon log tail: ' +
-              (event.kind === 'changed' ? '' : await daemonLog()),
+            `a changed local plugin stopped the daemon: ${JSON.stringify(watcher.seen)} daemon log tail: ${
+              event.kind === 'changed' ? '' : await daemonLog()
+            }`,
           ).toBe('changed');
           if (event.details.includes('tooling/source-change-marker.txt')) return;
         }
@@ -1284,6 +1563,85 @@ it('reloads only the local plugins whose loaded files changed, in the same daemo
   );
 });
 
+/**
+ * With isolation off, a Node daemon holds its local plugins in its own process: each plugin records the pid of the
+ * process that loaded it, and that pid is the daemon's, so no worker loaded it. A module the daemon loaded cannot be
+ * evicted, so a change to a file a local plugin loaded, tracked or ignored, restarts the daemon, and the next graph
+ * request is answered by a successor that runs the new code.
+ */
+it('holds local plugins in a Node daemon whose isolation is off, and restarts it when a file they loaded changes', async () => {
+  await withNxFixture(
+    'nx-daemon-validity-held-plugin-',
+    async ({ socketDirectory, workspace }) => {
+      await fixtureWorkspace(workspace);
+      const tooling = join(workspace, 'tooling');
+      await mkdir(tooling);
+      await mkdir(join(tooling, 'ignored'));
+      await writeFile(join(workspace, '.gitignore'), 'tooling/ignored/\n');
+      await writeFile(
+        join(tooling, 'cjs-plugin.cjs'),
+        `${cjsLocalPlugin(
+          'local-cjs-plugin',
+          './cjs-helper.cjs',
+          'cjs-evals.log',
+        )}require('node:fs').writeFileSync(require('node:path').join(__dirname, 'cjs-loader.pid'), String(process.pid));\n`,
+      );
+      await writeFile(
+        join(tooling, 'esm-plugin.mjs'),
+        `${ESM_LOCAL_PLUGIN}import { writeFileSync } from 'node:fs';\n` +
+          `writeFileSync(join(dirname(fileURLToPath(import.meta.url)), 'esm-loader.pid'), String(process.pid));\n`,
+      );
+      await writeFile(join(tooling, 'bridge.mjs'), ESM_BRIDGE);
+      await writeFile(join(tooling, 'cjs-helper.cjs'), cjsLocalHelper('cjs-one'));
+      await writeFile(join(tooling, 'ignored', 'esm-helper.mjs'), esmLocalHelper('esm-one'));
+      await writeFile(
+        join(workspace, 'nx.json'),
+        JSON.stringify({ plugins: ['./tooling/cjs-plugin.cjs', './tooling/esm-plugin.mjs'] }),
+      );
+      const env = { ...fixtureNxEnv(workspace, socketDirectory), NX_DAEMON: 'true', NX_ISOLATE_PLUGINS: 'false' };
+      const targets = (): string[] => {
+        const shown = nodeNx(workspace, env, 'show', 'project', 'p', '--json');
+        const json = shown.trim().split('\n').at(-1) ?? '';
+        return Object.keys(typia.json.assertParse<ShownProject>(json).targets).sort();
+      };
+      const loaders = async (): Promise<number[]> =>
+        Promise.all(
+          ['cjs-loader.pid', 'esm-loader.pid'].map(async (file) => Number(await readFile(join(tooling, file), 'utf8'))),
+        );
+
+      nodeNx(workspace, env, 'daemon', '--start');
+      const record = await daemonRecord(workspace);
+      if (record === null) throw new Error('nx daemon --start left no daemon record');
+      const first = await readyDaemon(workspace, record);
+      expect(targets(), 'the first graph does not come from the two local plugins').toEqual(['cjs-one', 'esm-one']);
+      expect(await loaders(), 'a daemon whose isolation is off loaded a local plugin in another process').toEqual([
+        first.record.processId,
+        first.record.processId,
+      ]);
+
+      const second = await restarted(workspace, first, "a held CJS plugin's helper changing", () =>
+        writeFile(join(tooling, 'cjs-helper.cjs'), cjsLocalHelper('cjs-two')),
+      );
+      expect(targets(), 'the graph after the CJS helper changed still comes from the old plugin code').toEqual([
+        'cjs-two',
+        'esm-one',
+      ]);
+      expect(await loaders(), 'the successor loaded a local plugin in another process').toEqual([
+        second.record.processId,
+        second.record.processId,
+      ]);
+
+      await restarted(workspace, second, "a held ESM plugin's ignored helper changing", () =>
+        writeFile(join(tooling, 'ignored', 'esm-helper.mjs'), esmLocalHelper('esm-two')),
+      );
+      expect(targets(), 'the graph after the ignored ESM helper changed still comes from the old module').toEqual([
+        'cjs-two',
+        'esm-two',
+      ]);
+    },
+    FIXTURE_WORKSPACE,
+  );
+});
 it('keeps an idle daemon off the lockfiles, record, and socket between its safety polls', async () => {
   await withNxFixture(
     'nx-daemon-validity-idle-',
@@ -1329,6 +1687,38 @@ it('keeps an idle daemon off the lockfiles, record, and socket between its safet
 });
 
 /**
+ * A fixture-only hold on daemon boot, before a daemon claims the workspace, set by
+ * TEST_DAEMON_SUCCESSOR_BOOT_DELAY_MS: the first client-started daemon boots at once, every later one (a successor it
+ * spawns itself) waits that long, and a kept daemon waits five seconds more. It orders a successor's claim against the
+ * test's next daemon by construction, so a handoff that races them fails every time instead of under load. Unset, it
+ * adds nothing to the environment.
+ */
+async function daemonBootDelay(root: string): Promise<Record<string, string>> {
+  const delayMs = process.env.TEST_DAEMON_SUCCESSOR_BOOT_DELAY_MS;
+  if (delayMs === undefined || delayMs === '') return {};
+  const preload = join(root, 'daemon-boot-delay.cjs');
+  await writeFile(
+    preload,
+    `const { existsSync, writeFileSync } = require('node:fs');
+if ((process.argv[1] ?? '').endsWith('/daemon/server/start.js')) {
+  const kept = process.argv.includes('--kept');
+  const mark = process.env.TEST_DAEMON_BOOT_MARK;
+  const first = !kept && !existsSync(mark);
+  if (first) writeFileSync(mark, String(process.pid));
+  const successorMs = Number(process.env.TEST_DAEMON_SUCCESSOR_BOOT_DELAY_MS);
+  const ms = kept ? successorMs + 5000 : first ? 0 : successorMs;
+  if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+`,
+  );
+  return {
+    TEST_DAEMON_SUCCESSOR_BOOT_DELAY_MS: delayMs,
+    TEST_DAEMON_BOOT_MARK: join(root, 'daemon-boot-mark'),
+    BUN_OPTIONS: `--preload ${preload}`,
+    NODE_OPTIONS: `--require ${preload}`,
+  };
+}
+/**
  * The code that computed a run's project graph is the code its tasks were planned and keyed by. A plugin linked from
  * another checkout that changes under the run (a land there rebuilds it mid-gate) leaves the run's remaining requests
  * no daemon that computes that graph: a successor loads the new plugin, and so would the client's own process. The run
@@ -1358,7 +1748,7 @@ it('fails a run at once, naming LINKED_PLUGIN_CHANGED, when its linked plugin ch
           },
         }),
       );
-      const env = fixtureNxEnv(workspace, socketDirectory);
+      const env = { ...fixtureNxEnv(workspace, socketDirectory), ...(await daemonBootDelay(root)) };
       // `p:build` rebuilds the linked plugin with other bytes. Each step's bytes differ, so its command does, and the
       // task misses the cache. The run's next daemon request, recording p's outputs or hashing q, finds the change.
       const failsNamingTheChange = async (title: string, version: string, client: Record<string, string>) => {
@@ -1390,9 +1780,14 @@ it('fails a run at once, naming LINKED_PLUGIN_CHANGED, when its linked plugin ch
         expect(existsSync(join(workspace, 'q', 'dist', 'q.txt')), `${title}: q:build ran:\n${printed}`).toBe(false);
       };
       // A daemon a client started restarts itself, and a host shell's client (no NX_DAEMON_START) could resume on it.
-      await startDaemon(workspace, env);
-      await failsNamingTheChange('a self-restarting daemon under a host client', 'two', {});
+      // It spawns its successor itself, so the phase ends with that successor serving: the kept phase starts once it
+      // has been stopped and has exited, or it would find the workspace still served and exit unrecorded.
+      const restarting = await startDaemon(workspace, env);
+      const successor = await restarted(workspace, restarting, 'its linked plugin changing', () =>
+        failsNamingTheChange('a self-restarting daemon under a host client', 'two', {}),
+      );
       nx(workspace, env, 'daemon', '--stop');
+      await awaitExit([successor.entry], `the restarted daemon ${successor.record.processId} before the kept phase`);
       // A kept daemon stops for its keeper to start the successor; the client is a cowshed job's.
       const kept = await startKeptDaemon(workspace, env);
       try {
@@ -1438,7 +1833,8 @@ it('fails every later request at once once the daemon is lost under a request an
       await fixtureWorkspace(workspace);
       // Where the fixture's own daemon would bind: the job profile admits Unix sockets by literal path.
       const socketPath = join(socketDirectory, 'd.sock');
-      await mkdir(socketDirectory, { recursive: true });
+      // Owner-only, as Nx makes its own leaf: Nx 24.0.6 dials a recorded socket only in a private directory (#37660).
+      await mkdir(socketDirectory, { recursive: true, mode: 0o700 });
       // Stands in for a daemon stopped under the client's first request: it ends that request's connection and closes
       // its socket. What binds the path next refuses the client (EACCES), which ends the client's wait for a successor
       // at once rather than after its 60 s.
@@ -1522,7 +1918,8 @@ it('fails a request naming the pid and socket when the recorded daemon is gone a
     async ({ socketDirectory, workspace }) => {
       await fixtureWorkspace(workspace);
       const socketPath = join(socketDirectory, 'd.sock');
-      await mkdir(socketDirectory, { recursive: true });
+      // Owner-only, as Nx makes its own leaf: Nx 24.0.6 dials a recorded socket only in a private directory (#37660).
+      await mkdir(socketDirectory, { recursive: true, mode: 0o700 });
       // The listener a surviving process kept: it takes every connection and never answers.
       const closeLeftover = await listenInProcess(socketPath);
       // The daemon the record names: a process that has ended.

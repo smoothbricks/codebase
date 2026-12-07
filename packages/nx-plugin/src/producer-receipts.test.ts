@@ -1,3 +1,4 @@
+/* eslint-disable no-template-curly-in-string -- Test fixtures assert literal shell or template expressions. */
 import { describe, expect, it } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
@@ -9,7 +10,6 @@ import { expandOutputs } from 'nx/src/native';
 import type { TaskResults } from 'nx/src/tasks-runner/life-cycle';
 import { readModulePackageJson } from 'nx/src/utils/package-json';
 import { pastTick } from './__tests__/past-tick.js';
-import type { EnsureBuiltProducerReceipt } from './ensure-built.js';
 import {
   censusStart,
   type GraphInstallationCensus,
@@ -17,13 +17,14 @@ import {
   type NodeWitness,
   readInstallationCensus,
 } from './ensure-built-witness.js';
+import type { EnsureBuiltProducerReceipt } from './ensure-built.js';
 import {
   completedProducerTasks,
   installedClosureTool,
   movedToolNodes,
-  PRODUCER_RECORDS,
   postTasksExecution,
   preTasksExecution,
+  PRODUCER_RECORDS,
   producerEnvironmentIdentity,
   readProducerReceipt,
 } from './producer-receipts.js';
@@ -237,6 +238,29 @@ describe('actual producer completion evidence', () => {
       const denied = readProducerReceipt(root, task.id);
       expect(denied.ok ? 'hit' : denied.detail).toStartWith('Cannot read producer completion receipt: EACCES');
       expect(denied.ok ? 'hit' : denied.detail).toContain(receiptPath);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it('refuses a version 1 receipt cleanly, naming that it predates tool stamps', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'producer-v1-refusal-')));
+    try {
+      const records = join(root, PRODUCER_RECORDS);
+      await mkdir(records, { recursive: true });
+      const name = createHash('sha256').update(JSON.stringify(task.id)).digest('hex');
+      const receiptPath = join(records, `producer-receipt-${name}.json`);
+      await writeFile(
+        receiptPath,
+        JSON.stringify({
+          version: 1,
+          disposition: 'published',
+          receipt: { producer: { version: 1, target: task.id } },
+        }),
+      );
+      expect(readProducerReceipt(root, task.id)).toEqual({
+        ok: false,
+        detail: `Producer completion receipt at ${receiptPath} is version 1, which predates tool stamps; rebuild the producer to publish a version 2 receipt`,
+      });
     } finally {
       await rm(root, { recursive: true, force: true });
     }

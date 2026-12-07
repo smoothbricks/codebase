@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { applyEdits, type Edit, type JSONPath, type Node, type ParseError, parse, parseTree } from 'jsonc-parser';
+import { applyEdits, type Edit, type JSONPath, type Node, parse, type ParseError, parseTree } from 'jsonc-parser';
 import { isRecord } from '../type-guards.js';
 
 /**

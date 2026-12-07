@@ -7,7 +7,7 @@ import { guardEvent } from './__tests__/counted-cargo.js';
 import { fixtureNxEnv, stopFixtureNxDaemon, withNxFixture } from './__tests__/fixture-nx-env.js';
 
 /**
- * Guards `patches/nx@24.0.3.patch`, the local build of nrwl/nx#37268 (issue
+ * Guards `patches/nx@24.0.6.patch`, the local build of nrwl/nx#37268 (issue
  * nrwl/nx#37118): stock Nx 24.0.3 forwards task history to its daemon, whose database
  * scope can differ from the client's, and a run then exits 1 with SQLite
  * FOREIGN KEY 787 after its tasks succeed. Drop the patch, and keep this test,
@@ -73,14 +73,16 @@ async function recordedRuns(directory: string) {
   const database = new Database(join(directory, file), { readwrite: true });
   try {
     return database
-      .query<{ configuration: string; status: string; code: number; cacheCode: number }, []>(`
+      .query<{ configuration: string; status: string; code: number; cacheCode: number }, []>(
+        `
       SELECT details.configuration, history.status, history.code, cache.code AS cacheCode
       FROM task_history history
       JOIN task_details details ON details.hash = history.hash
       JOIN cache_outputs cache ON cache.hash = history.hash
       WHERE history.status = 'success'
       ORDER BY history.id
-    `)
+    `,
+      )
       .all();
   } finally {
     database.close();

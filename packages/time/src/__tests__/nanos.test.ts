@@ -1,18 +1,17 @@
 import { describe, expect, it } from 'bun:test';
-
 import {
   computeTimeBoundary,
   computeTimeBoundaryNanos,
   dateToNanos,
   EpochMicros,
-  EpochMillis,
-  EpochNanos,
-  EpochSeconds,
   epochMicrosToMillis,
   epochMicrosToNanos,
+  EpochMillis,
   epochMillisToNanos,
+  EpochNanos,
   epochNanosToMicros,
   epochNanosToMillis,
+  EpochSeconds,
   nanosToDate,
   nanosToISODate,
   nanosToISOString,

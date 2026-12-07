@@ -139,8 +139,9 @@ const fn row(command: &'static str, argument: &'static str, counterpart: Counter
     }
 }
 
-const SETUP_DIALOG: &str = "setup's administrator authorization dialog is a human step a library \
-                            caller cannot provide (06_cli.md, rule 3)";
+const SETUP_DIALOG: &str = "setup's administrator authorization (the macOS dialog, sudo's prompt \
+                            on Linux) is a human step a library caller cannot provide (06_cli.md, \
+                            rule 3)";
 
 /// Every leaf verb and argument of the CLI, and its counterpart.
 #[rustfmt::skip]
@@ -152,18 +153,21 @@ pub const PARITY: &[Row] = &[
     row("adopt", "", field(&[("coordinator.adopt", "")], &[member("Coordinator.adopt")])),
     row("adopt", "path", field(&[("coordinator.adopt", "options.path")], &[argument("Coordinator.adopt", 0, "path")])),
     row("adopt", "capacity", field(&[("coordinator.adopt", "options.capacity")], &[argument("Coordinator.adopt", 0, "capacity")])),
+    row("adopt", "filesystem", field(&[("coordinator.adopt", "options.filesystem")], &[argument("Coordinator.adopt", 0, "filesystem")])),
     row("adopt", "repo-id", field(&[("coordinator.adopt", "options.repoId")], &[argument("Coordinator.adopt", 0, "repoId")])),
     row("adopt", "quarantine", field(&[("coordinator.adopt", "options.quarantine")], &[argument("Coordinator.adopt", 0, "quarantine")])),
     row("adopt", "re-adopt", field(&[("coordinator.adopt", "options.reAdopt")], &[argument("Coordinator.adopt", 0, "reAdopt")])),
     row("unadopt", "", field(&[("coordinator.removeProject", "")], &[member("Coordinator.removeProject")])),
     row("unadopt", "abandon", field(&[("coordinator.removeProject", "options.abandon")], &[argument("Coordinator.removeProject", 0, "abandon")])),
     row("unadopt", "force", field(&[("coordinator.removeProject", "options.force")], &[argument("Coordinator.removeProject", 0, "force")])),
+    row("unadopt", "repo-id", Counterpart::CliOnly { reason: "intent-only adoption discard runs before opening a project, where no Coordinator exists yet because opening resumes the adopt (02_workspaces.md, \"Checkout layouts\")" }),
 
     row("setup", "", Counterpart::CliOnly { reason: SETUP_DIALOG }),
     row("setup", "uninstall", Counterpart::CliOnly { reason: SETUP_DIALOG }),
     row("setup", "force", Counterpart::CliOnly { reason: SETUP_DIALOG }),
     row("setup", "retire-caches-volume", Counterpart::CliOnly { reason: SETUP_DIALOG }),
     row("setup", "downgrade", Counterpart::CliOnly { reason: SETUP_DIALOG }),
+    row("setup", "zfs-parent", Counterpart::CliOnly { reason: SETUP_DIALOG }),
 
     row("fork", "", field(&[("coordinator.fork", "")], &[member("Coordinator.fork")])),
     row("fork", "workspaces", field(&[("coordinator.fork", "workspace"), ("coordinator.fork", "source")], &[argument("Coordinator.fork", 0, ""), argument("Coordinator.fork", 1, "source")])),
@@ -263,6 +267,9 @@ pub const PARITY: &[Row] = &[
     row("defrag", "", field(&[("coordinator.defragment", "")], &[member("Coordinator.defragment")])),
     row("defrag", "workspace", field(&[("coordinator.defragment", "workspace")], &[argument("Coordinator.defragment", 0, "")])),
 
+    row("reseed", "", field(&[("coordinator.reseed", "")], &[member("Coordinator.reseed")])),
+    row("reseed", "workspace", field(&[("coordinator.reseed", "workspace")], &[argument("Coordinator.reseed", 0, "")])),
+
 
     row("rekey", "", field(&[("coordinator.rekey", "")], &[member("Coordinator.rekey")])),
     row("rekey", "workspace", field(&[("coordinator.rekey", "workspace")], &[argument("Coordinator.rekey", 0, "")])),
@@ -290,6 +297,8 @@ pub const PARITY: &[Row] = &[
     row("rebase", "expected-onto-head", field(&[("coordinator.rebase", "options.expectedOntoHead")], &[argument("Coordinator.rebase", 1, "expectedOntoHead")])),
     row("rebase", "continue", field(&[("coordinator.rebase", "options.resume")], &[argument("Coordinator.rebase", 1, "resume")])),
     row("rebase", "abort", field(&[("coordinator.rebase", "options.resume")], &[argument("Coordinator.rebase", 1, "resume")])),
+    row("rebase", "finalize", field(&[("coordinator.rebase", "options.resume")], &[argument("Coordinator.rebase", 1, "resume")])),
+    row("rebase", "expected-head", field(&[("coordinator.rebase", "options.expectedHead")], &[argument("Coordinator.rebase", 1, "expectedHead")])),
     
 
     row("land", "", field(&[("coordinator.land", "")], &[member("Coordinator.land")])),
@@ -363,10 +372,12 @@ pub const PARITY: &[Row] = &[
     row("gateway stop", "", field(&[("host.gatewayStop", "")], &[member("Host.gatewayStop")])),
     row("gateway stop", "purge", field(&[("host.gatewayStop", "purge")], &[argument("Host.gatewayStop", 0, "purge")])),
     row("gateway status", "", field(&[("host.gatewayStatus", "")], &[member("Host.gatewayStatus")])),
-    row("gateway run", "", Counterpart::CliOnly { reason: "process entrypoint: the daemon launchd execs; a library call never becomes it and no host connection runs it (07_api.md, Host operations)" }),
+    row("gateway run", "", Counterpart::CliOnly { reason: "process entrypoint: the daemon the user's service manager (launchd, systemd) execs; a library call never becomes it and no host connection runs it (07_api.md, Host operations)" }),
     row("gateway await-turns", "", input(member("spawnAwaitTurns"))),
     row("gateway await-turns", "gateway-socket", input(argument("spawnAwaitTurns", 0, "gatewaySocket"))),
     row("gateway await-turns", "argv", input(argument("spawnAwaitTurns", 0, "argv"))),
+    row("gateway withdraw-install", "", input(member("spawnWithdrawInstall"))),
+    row("gateway withdraw-install", "gateway-socket", input(argument("spawnWithdrawInstall", 0, "gatewaySocket"))),
 
     row("controller", "", Counterpart::Composed { recipe: "an embedding process starts `cowshed controller` on one end of a socketpair and passes the other to coordinatorEndpoint (07_api.md, \"cowshed-napi\")", facade: &[member("coordinatorEndpoint")] }),
     row("host", "", Counterpart::Composed { recipe: "an embedding process calls openHost, which starts `cowshed host` through the package launcher on a socketpair and connects to it (07_api.md, Host operations)", facade: &[member("openHost")] }),

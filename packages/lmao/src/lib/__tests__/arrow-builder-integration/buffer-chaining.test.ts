@@ -11,7 +11,6 @@ import {
   type SpanBufferConstructor,
 } from '../../spanBuffer.js';
 import { iterateSpanChildren, NO_NODE } from '../../traceTopology.js';
-
 import type { SpanBuffer } from '../../types.js';
 import { createBuffer, createTestSchema, createTestTraceRoot, createTraceId } from '../test-helpers.js';
 

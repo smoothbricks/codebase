@@ -141,6 +141,7 @@ function constructorOf(value: object): (...args: never[]) => unknown {
 
 async function captureRoot(runtimeHint: number, name: string): Promise<CapturedContext> {
   let captured: CapturedContext | undefined;
+  // eslint-disable-next-line prefer-const -- assigned once from op.callsitePlan after defineOp returns
   let ContextClass: SpanContextClass<Context> | undefined;
   const op = context.defineOp(
     name,

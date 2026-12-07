@@ -1,5 +1,4 @@
 import { computed as computedSignal } from '@tldraw/state';
-
 import type { ReadonlyState, StateBusReader, StateKeys } from './types.js';
 
 export type ViewPrimitiveProp = undefined | null | boolean | string | number;

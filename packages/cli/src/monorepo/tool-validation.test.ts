@@ -11,20 +11,20 @@ import {
   applyToolConfigDefaults,
   applyToolingPackageDefaults,
   readToolContext,
+  ttscCowshedCacheFailure,
   validateDevenvPackages,
   validateToolConfig,
   validateToolingPackage,
+  validateTtscCowshedCache,
 } from './tool-validation.js';
 
 const registryVersions: Record<string, string[]> = {
-  '@biomejs/biome': ['2.3.5'],
-  '@nx/js': ['24.0.3'],
+  '@nx/js': ['24.0.6'],
   '@smoothbricks/cli': ['0.10.3', '0.10.4'],
   '@smoothbricks/nx-plugin': ['0.3.0'],
-  eslint: ['9.39.1'],
+  eslint: ['10.15.0'],
   'eslint-stdout': ['1.1.1', '1.1.2'],
-  nx: ['24.0.3'],
-  prettier: ['3.6.1'],
+  nx: ['24.0.6'],
   ttsc: ['0.25.0'],
   typescript: ['6.0.3'],
   // alias package is not fetched from registry under this name when using fallback
@@ -87,7 +87,7 @@ describe('tool configuration validation', () => {
       expect(rootPackage.devDependencies['@smoothbricks/cli']).toBeUndefined();
       expect(rootPackage.devDependencies['@smoothbricks/nx-plugin']).toBe('workspace:*');
       expect(rootPackage.devDependencies['eslint-stdout']).toBe('workspace:*');
-      expect(rootPackage.devDependencies.nx).toBe('24.0.3');
+      expect(rootPackage.devDependencies.nx).toBe('24.0.6');
       expect(rootPackage.devDependencies.ttsc).toBe('9.9.9');
       expect(rootPackage.devDependencies.typescript).toBe('^6.0.3');
       expect(rootPackage.devDependencies['@typescript/native']).toBe('npm:typescript@^7.0.2');
@@ -107,6 +107,22 @@ describe('tool configuration validation', () => {
     }
   });
 
+  it('leaves Bun to the managed module: a package list without it is complete and gains none', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'smoo-managed-bun-'));
+    try {
+      const path = join(root, 'tooling/direnv/devenv.nix');
+      const content =
+        '{pkgs, ...}: {\n  imports = [./devenv.smoo.nix];\n  packages = with pkgs; [\n    git\n    git-format-staged\n    jq\n    alejandra\n    coreutils\n    gnutar\n  ];\n}\n';
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, content);
+
+      expect(validateDevenvPackages(root)).toBe(0);
+      applyDevenvPackageDefaults(root);
+      expect(await readFile(path, 'utf8')).toBe(content);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
   describe('complete coreutils providers', () => {
     const packageList = (provider: string) => `{
   pkgs,
@@ -272,14 +288,12 @@ ${extra}  ];
         private: true,
         workspaces: ['packages/*', 'tooling'],
         devDependencies: {
-          '@biomejs/biome': '^3.0.0',
-          '@nx/js': '24.0.3',
+          '@nx/js': '24.0.6',
           '@smoothbricks/nx-plugin': '^0.4.0',
           '@types/bun': '1.3.99',
-          eslint: '^10.0.0',
+          eslint: '^10.15.0',
           'eslint-stdout': await currentEslintStdoutRange(),
           nx: '24.1.0',
-          prettier: '^3.7.0',
           ttsc: '0.25.0',
           typescript: '^6.0.0',
           '@typescript/native': 'npm:typescript@^7.0.2',
@@ -335,14 +349,12 @@ ${extra}  ];
         private: true,
         workspaces: ['packages/*', 'tooling'],
         devDependencies: {
-          '@biomejs/biome': '^3.0.0',
-          '@nx/js': '24.0.3',
+          '@nx/js': '24.0.6',
           '@smoothbricks/nx-plugin': '^0.4.0',
           '@types/bun': '1.3.99',
-          eslint: '^10.0.0',
+          eslint: '^10.15.0',
           'eslint-stdout': await currentEslintStdoutRange(),
           nx: '24.1.0',
-          prettier: '^3.7.0',
           ttsc: managedTtscPatch.version,
           typescript: '^6.0.0',
           '@typescript/native': 'npm:typescript@^7.0.2',
@@ -404,17 +416,15 @@ ${extra}  ];
         private: true,
         workspaces: {
           packages: ['packages/*', 'tooling'],
-          // nx is below the 24.0.0 minimum, prettier has no entry: both fail, and both are repaired here.
+          // nx is below the 24.0.0 minimum, eslint has no entry: both fail, and both are repaired here.
           catalog: { nx: '23.2.1', ttsc: '0.25.0', typescript: '^6.0.0' },
         },
         devDependencies: {
-          '@biomejs/biome': '^3.0.0',
-          '@nx/js': '24.0.3',
+          '@nx/js': '24.0.6',
           '@smoothbricks/nx-plugin': '^0.4.0',
-          eslint: '^10.0.0',
+          eslint: 'catalog:',
           'eslint-stdout': await currentEslintStdoutRange(),
           nx: 'catalog:',
-          prettier: 'catalog:',
           ttsc: 'catalog:',
           typescript: 'catalog:',
           '@typescript/native': 'npm:typescript@^7.0.2',
@@ -439,13 +449,13 @@ ${extra}  ];
       const rootPackage = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
       expect(rootPackage.devDependencies).toMatchObject({
         nx: 'catalog:',
-        prettier: 'catalog:',
+        eslint: 'catalog:',
         ttsc: 'catalog:',
         typescript: 'catalog:',
       });
       expect(rootPackage.workspaces).toEqual({
         packages: ['packages/*', 'tooling'],
-        catalog: { nx: '24.0.3', prettier: '^3.6.1', ttsc: '0.25.0', typescript: '^6.0.0' },
+        catalog: { nx: '24.0.6', eslint: '^10.15.0', ttsc: '0.25.0', typescript: '^6.0.0' },
       });
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -550,11 +560,9 @@ ${extra}  ];
         private: true,
         workspaces: ['packages/*', 'tooling'],
         devDependencies: {
-          '@biomejs/biome': '^3.0.0',
-          '@nx/js': '24.0.3',
-          eslint: '^10.0.0',
+          '@nx/js': '24.0.6',
+          eslint: '^10.15.0',
           nx: '24.1.0',
-          prettier: '^3.7.0',
           ttsc: '0.25.0',
           typescript: '^6.0.0',
         },
@@ -642,6 +650,122 @@ it('smoo monorepo check refuses a root @smoothbricks package bun.lock resolves t
     await rm(root, { recursive: true, force: true });
   }
 });
+
+//#region smoo/cowshed!n/repository-placed-caches
+describe('ttsc cowshed cache declaration', () => {
+  it('refuses the managed ttsc shell beside a .cowshed.toml without [caches] home and names the line to add', () => {
+    const failure = ttscCowshedCacheFailure('[build]\nstate = [".cache/ttsc-plugins"]\n', true);
+    expect(failure).not.toBeNull();
+    expect(failure).toContain('.cowshed.toml');
+    expect(failure).toContain('[caches] home = [".cache/ttsc"]');
+    expect(failure).toContain('$HOME/.cache/ttsc');
+
+    const emptyHome = ttscCowshedCacheFailure('[caches]\nhome = []\n', true);
+    expect(emptyHome).not.toBeNull();
+    expect(emptyHome).toContain('.cowshed.toml');
+    expect(emptyHome).toContain('".cache/ttsc"');
+  });
+
+  it.each([
+    ['exact path', '.cache/ttsc'],
+    ['parent directory', '.cache'],
+    ['leading dot-slash', './.cache/ttsc'],
+    ['trailing slash', '.cache/ttsc/'],
+    ['dot components', './.cache/./ttsc/'],
+  ])('accepts a [caches] home entry that shares .cache/ttsc (%s: %s)', (_label, entry) => {
+    expect(ttscCowshedCacheFailure(`[caches]\nhome = ["${entry}"]\n`, true)).toBeNull();
+  });
+
+  it.each(['.cache/ttsc-plugins', '.cache/other'])(
+    'refuses a [caches] home entry that only shares a sibling (%s)',
+    (entry) => {
+      const failure = ttscCowshedCacheFailure(`[caches]\nhome = ["${entry}"]\n`, true);
+      expect(failure).not.toBeNull();
+      expect(failure).toContain('.cowshed.toml');
+      expect(failure).toContain('".cache/ttsc"');
+    },
+  );
+
+  it('does not judge checkouts without .cowshed.toml or without tooling/direnv/ttsc-env.sh', () => {
+    expect(ttscCowshedCacheFailure(null, true)).toBeNull();
+    expect(ttscCowshedCacheFailure('[build]\nstate = [".cache/ttsc-plugins"]\n', false)).toBeNull();
+    expect(ttscCowshedCacheFailure('[caches\n', false)).toBeNull();
+  });
+
+  it('refuses an unparseable .cowshed.toml or non-string-array [caches] home as unreadable rather than undeclared', () => {
+    const syntax = ttscCowshedCacheFailure('[caches\nhome = [".cache/ttsc"]\n', true);
+    expect(syntax).not.toBeNull();
+    expect(syntax).toContain('.cowshed.toml');
+    expect(syntax).toMatch(/parse|syntax/i);
+    expect(syntax).not.toContain('[caches] home = [".cache/ttsc"]');
+
+    const notArray = ttscCowshedCacheFailure('[caches]\nhome = ".cache/ttsc"\n', true);
+    expect(notArray).not.toBeNull();
+    expect(notArray).toContain('.cowshed.toml');
+    expect(notArray).toMatch(/array of strings/i);
+    expect(notArray).not.toContain('[caches] home = [".cache/ttsc"]');
+
+    const nonStringElement = ttscCowshedCacheFailure('[caches]\nhome = [7]\n', true);
+    expect(nonStringElement).not.toBeNull();
+    expect(nonStringElement).toContain('.cowshed.toml');
+    expect(nonStringElement).toMatch(/array of strings/i);
+    expect(nonStringElement).not.toContain('[caches] home = [".cache/ttsc"]');
+  });
+
+  it('reports the refusal through validateTtscCowshedCache, smoo monorepo check, and smoo monorepo validate', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'smoo-tool-validation-'));
+    const errors = spyOn(console, 'error').mockImplementation(() => {});
+    const cowshedFindings = (run: () => void | Promise<void>): Promise<string[]> =>
+      Promise.resolve()
+        .then(() => {
+          errors.mockClear();
+          return run();
+        })
+        .then(() => errors.mock.calls.map((call) => String(call[0])).filter((line) => line.includes('.cowshed.toml')));
+    try {
+      const shellPath = join(root, 'tooling/direnv/ttsc-env.sh');
+      await mkdir(dirname(shellPath), { recursive: true });
+      await writeFile(shellPath, '# managed ttsc shell\n');
+      await writeFile(join(root, '.cowshed.toml'), '[build]\nstate = [".cache/ttsc-plugins"]\n');
+
+      errors.mockClear();
+      expect(validateTtscCowshedCache(root)).toBe(1);
+      expect(errors.mock.calls.map((call) => String(call[0]))).toEqual([
+        expect.stringContaining('[caches] home = [".cache/ttsc"]'),
+      ]);
+
+      expect(
+        await cowshedFindings(async () => {
+          await checkPolicyFailures(root, []);
+        }),
+      ).toEqual([expect.stringContaining('[caches] home = [".cache/ttsc"]')]);
+      expect(
+        await cowshedFindings(() => {
+          validateToolConfig(root);
+        }),
+      ).toEqual([expect.stringContaining('[caches] home = [".cache/ttsc"]')]);
+
+      await writeFile(join(root, '.cowshed.toml'), '[caches]\nhome = [".cache/ttsc"]\n');
+      errors.mockClear();
+      expect(validateTtscCowshedCache(root)).toBe(0);
+      expect(errors.mock.calls).toEqual([]);
+      expect(
+        await cowshedFindings(async () => {
+          await checkPolicyFailures(root, []);
+        }),
+      ).toEqual([]);
+      expect(
+        await cowshedFindings(() => {
+          validateToolConfig(root);
+        }),
+      ).toEqual([]);
+    } finally {
+      errors.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
+//#endregion smoo/cowshed!n/repository-placed-caches
 
 async function currentCliRange(): Promise<string> {
   return `^${registryLatestTags['@smoothbricks/cli']}`;

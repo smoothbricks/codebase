@@ -6,12 +6,26 @@
   "cli": "nx",
   "outputCapture": "pipe",
   "additionalProperties": true,
-  "required": ["command"],
-  "anyOf": [{ "required": ["timeoutMs"] }, { "required": ["idleTimeoutMs"] }],
+  "anyOf": [
+    { "required": ["nativeTest"] },
+    { "required": ["command", "timeoutMs"] },
+    { "required": ["command", "idleTimeoutMs"] }
+  ],
   "properties": {
     "command": {
       "type": "string",
       "description": "Shell command to run."
+    },
+    "nativeTest": {
+      "type": "object",
+      "description": "Materialize selected Cargo test binaries in the bounded fixture, then run nextest or the named custom command. The 180s test idle bound is the default.",
+      "required": ["cargoArgs"],
+      "additionalProperties": false,
+      "properties": {
+        "cargoArgs": { "type": "array", "minItems": 1, "items": { "type": "string" } },
+        "selectionArgs": { "type": "array", "items": { "type": "string" } },
+        "runArgs": { "type": "array", "items": { "type": "string" } }
+      }
     },
     "cwd": {
       "type": "string",
@@ -49,9 +63,18 @@
       "minimum": 1,
       "description": "The fixture segment's own wall-clock ceiling in milliseconds: a build budget bounding only the fixture interval, never the command it prepares. Required with fixtureCommand."
     },
+    "mutationReport": {
+      "type": "string",
+      "enum": ["stryker", "cargo-mutants"],
+      "description": "The mutation tool whose report this run captures in a run-private directory inside the executor's scratch (BOUNDED_EXEC_MUTATION_REPORT_DIR, in the spawn's environment only) and hands to Nx as the execution's mutationReport task-result artifact (NX_TASK_ARTIFACTS_DIR) once its processes are retired; no declared output is written."
+    },
     "unitsCommand": {
       "type": "string",
       "description": "A shell command that prints one line per unit command runs (a test, a file), run at the end of the fixture segment, under its ceiling; refused without fixtureCommand. A leaf mbx's pool reserves for asks for no more cores than it prints lines, at least one. Its failure fails the run before anything is reserved."
+    },
+    "templateClones": {
+      "type": "boolean",
+      "description": "The command's tests clone templates into fixtures under the system temporary directory: the executor makes the task's template directory there, names it in BOUNDED_EXEC_TEMPLATE_DIR, and removes it when the task ends, as it does the fixture scratch. Refused without fixtureCommand."
     },
     "parallelism": {
       "type": "integer",

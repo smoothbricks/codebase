@@ -161,6 +161,52 @@ pub enum Effect {
     RefuseHold { job: JobId, error: String },
 }
 
+/// A job's observed state before the supervisor dispatches its first process.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AdmissionObservation {
+    MemoryHeld(MemoryPressure),
+    PoolPending {
+        cpus: NonZeroUsize,
+        priority: PoolPriority,
+        ahead: usize,
+    },
+    PoolReserving {
+        cpus: NonZeroUsize,
+        priority: PoolPriority,
+    },
+    JobserverSetup,
+}
+
+impl Effect {
+    /// A transition into a wait, never a repeated report of the same wait.
+    pub(crate) fn admission_observation(&self) -> Option<(JobId, AdmissionObservation)> {
+        match *self {
+            Self::WaitStarted { job, pressure } => {
+                Some((job, AdmissionObservation::MemoryHeld(pressure)))
+            }
+            Self::HoldWaitStarted {
+                job,
+                cpus,
+                priority,
+                ahead,
+            } if ahead != 0 => Some((
+                job,
+                AdmissionObservation::PoolPending {
+                    cpus,
+                    priority,
+                    ahead,
+                },
+            )),
+            Self::Reserve {
+                job,
+                cpus,
+                priority,
+            } => Some((job, AdmissionObservation::PoolReserving { cpus, priority })),
+            _ => None,
+        }
+    }
+}
+
 /// Where a job stands. A concluded job is no longer in the ledger.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {

@@ -15,10 +15,29 @@ pub struct GeneratedFile {
     pub contents: String,
 }
 
+/// The crates the owner declarations live in, each by its own root: the directory its `Cargo.toml`
+/// is in. A declaration's module comes from its crate's name and its file's path inside that crate,
+/// never from where the crate sits, so a cowshed checkout, Cargo's git checkout and a vendored copy
+/// of the same crates collect the same model.
+pub struct OwnerCrates {
+    pub core: PathBuf,
+    pub gateway_types: PathBuf,
+}
+
+impl OwnerCrates {
+    /// The owner crates where the cowshed project keeps them.
+    pub fn in_project(project: &Path) -> Self {
+        Self {
+            core: project.join("crates/cowshed-core"),
+            gateway_types: project.join("crates/cowshed-gateway-types"),
+        }
+    }
+}
+
 /// Collect the actual owner declarations and their Rust module bindings. Each binding is the
 /// module its record carries, so the map cannot disagree with the declarations.
-pub fn collect(project: &Path) -> Result<ir::DeclarationModel, String> {
-    let api = collect_api(project)?;
+pub fn collect(crates: &OwnerCrates) -> Result<ir::DeclarationModel, String> {
+    let api = collect_api(crates)?;
     let modules = api
         .records
         .iter()
@@ -29,8 +48,8 @@ pub fn collect(project: &Path) -> Result<ir::DeclarationModel, String> {
 
 /// The owner declarations the generator reads. Each record keeps the module its source defines:
 /// an API source by the module declarations that reach it, every other source by its file path.
-pub fn collect_api(project: &Path) -> Result<ir::Api, String> {
-    let core = project.join("crates/cowshed-core/src");
+pub fn collect_api(crates: &OwnerCrates) -> Result<ir::Api, String> {
+    let core = crates.core.join("src");
     let mut api = ir::Api::default();
     for source in api_sources(&core)? {
         parse_api_source(source, &mut api)?;
@@ -51,7 +70,7 @@ pub fn collect_api(project: &Path) -> Result<ir::Api, String> {
         parse_module(&core.join(name), &module, true, &mut api)?;
     }
     for name in ["host_status.rs", "status.rs"] {
-        let source = project.join("crates/cowshed-gateway-types/src").join(name);
+        let source = crates.gateway_types.join("src").join(name);
         let module = module_of("cowshed_gateway_types", name)?;
         parse_module(&source, &module, true, &mut api)?;
     }
@@ -269,8 +288,9 @@ pub fn ir_types(types_module: &str) -> Result<typescript::Output, String> {
 }
 
 pub fn generate(project: &Path) -> Result<Vec<GeneratedFile>, String> {
-    let core = project.join("crates/cowshed-core/src");
-    let mut api = collect_api(project)?;
+    let crates = OwnerCrates::in_project(project);
+    let core = crates.core.join("src");
+    let mut api = collect_api(&crates)?;
     let table = core.join("api/operations.rs");
     let operations = operations::parse(&read_source(&table)?)
         .map_err(|error| format!("{}: {error}", table.display()))?;
@@ -368,7 +388,8 @@ mod layout_collection_tests {
             .expect("cargo and nextest export the executing checkout's manifest path");
         let project = Path::new(&manifest).join("../..");
         ir::layout_counts::take();
-        let api = collect_api(&project).expect("complete owner declarations");
+        let api =
+            collect_api(&OwnerCrates::in_project(&project)).expect("complete owner declarations");
         let counts = ir::layout_counts::take();
         assert!(
             !api.records.is_empty(),

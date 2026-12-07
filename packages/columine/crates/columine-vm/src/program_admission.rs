@@ -10,7 +10,9 @@
 //! [`declares_vo`] is the capability-free question an owner asks first.
 
 use columine_types::operand::Operands;
-use columine_types::types::{ErrorCode, Opcode, ProgramHeader, SlotTypeFlags, StructFieldType};
+use columine_types::types::{
+    ErrorCode, Opcode, ProgramHeader, SlotType, SlotTypeFlags, StructFieldType,
+};
 use columine_types::vo::{
     VoCountsProof, VoPreparationError, VoProgramAdmission, VoProgramMetadata, VoProgramRefusal,
     certify_counts, prepare_each,
@@ -576,9 +578,18 @@ fn visit_fields(
                 }
             }
             Opcode::SlotNested => {
-                r.bytes(4).ok_or(ProgramAdmissionError::InvalidProgram(
+                let nested = r.bytes(4).ok_or(ProgramAdmissionError::InvalidProgram(
                     state_init::ProgramInvalidCause::MalformedProgram,
                 ))?;
+                if SlotType::from_u8(nested[0] & 0x0f) == Some(SlotType::OrderedList) {
+                    let count = r.byte().ok_or(ProgramAdmissionError::InvalidProgram(
+                        state_init::ProgramInvalidCause::MalformedProgram,
+                    ))?;
+                    r.bytes(usize::from(count))
+                        .ok_or(ProgramAdmissionError::InvalidProgram(
+                            state_init::ProgramInvalidCause::MalformedProgram,
+                        ))?;
+                }
             }
             _ => {
                 return Err(ProgramAdmissionError::InvalidProgram(
@@ -648,8 +659,8 @@ mod tests {
     use crate::key_index::NoStrings;
     use crate::program_inputs::InputPlan;
     use crate::row_exprs::{
-        BatchView, Binding, EntryReads, LiveColumns, ROW_EXPRESSIONS_MAGIC, RowCell, RowColumns,
-        RowExpression,
+        BatchBody, BatchCall, BatchView, Binding, BoundEntry, EntryReads, LiveColumns,
+        ROW_EXPRESSIONS_MAGIC, RowCell, RowColumns, RowExpression,
     };
 
     /// The derived column the FOR_EACH reads its type from.
@@ -803,6 +814,124 @@ mod tests {
             .iter()
             .flat_map(|value| value.to_le_bytes())
             .collect()
+    }
+
+    #[test]
+    fn resume_keeps_native_bound_cells_without_calling_the_body_again() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+
+        fn project(mut call: BatchCall<'_, '_>) -> Result<(), ErrorCode> {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            let len = call.batch.batch_len;
+            let values = crate::vm::col_f64_exact(call.batch.column(u32::from(LIVE)), len)
+                .ok_or(ErrorCode::ColumnUnderrun)?;
+            let types = call.types;
+            let output = call.out_u32()?;
+            for ((&kind, &value), cell) in types.iter().zip(values).zip(output) {
+                if kind == EVENT {
+                    *cell = if value == 1.0 { 8 } else { 9 };
+                }
+            }
+            Ok(())
+        }
+
+        struct Prelinked;
+        impl RowExpression for Prelinked {
+            fn admit(
+                &mut self,
+                _: &[u8],
+                _: CmpType,
+                reads: &mut EntryReads<'_>,
+            ) -> Result<Binding, ErrorCode> {
+                reads.read(u32::from(LIVE), CmpType::F64)?;
+                Ok(Binding::Bound)
+            }
+
+            fn admit_batch(
+                &mut self,
+                entry: BoundEntry<'_>,
+            ) -> Result<Option<BatchBody>, ErrorCode> {
+                if entry.target_column != u32::from(DERIVED) {
+                    return Ok(None);
+                }
+                assert_eq!(
+                    entry.reads,
+                    [crate::row_exprs::ColumnRead {
+                        column: u32::from(LIVE),
+                        lane: CmpType::F64
+                    }]
+                );
+                Ok(Some(project))
+            }
+
+            fn eval(
+                &mut self,
+                _: &[u8],
+                _: CmpType,
+                _: &BatchView<'_>,
+                _: u32,
+                _: &mut dyn crate::logical_export::Interner,
+            ) -> Result<RowCell, ErrorCode> {
+                unreachable!("a bound native cell does not evaluate through the scalar lane")
+            }
+        }
+
+        let program = admitted(&[0]);
+        let types = crate::vm::u32s_as_bytes(&[EVENT]);
+        let offsets = cells(&[0, 2]);
+        let key = cells(&[5]);
+        let mut scratch = ProgramScratch::default();
+        let mut rows = RowColumns::new();
+        let mut cols = [
+            types,
+            &offsets,
+            b"ab",
+            &key,
+            &[],
+            crate::vm::f64s_as_bytes(&[1.0]),
+        ];
+        assert_eq!(
+            program.execute_bound(
+                &mut [],
+                &mut cols,
+                1,
+                &mut scratch,
+                &mut Prelinked,
+                &mut NoStrings,
+                &mut rows,
+                |_, _, cols, _, _| {
+                    assert_eq!(cols[usize::from(DERIVED)], &8u32.to_le_bytes());
+                    0
+                }
+            ),
+            Ok(0)
+        );
+
+        let mut cols = [
+            types,
+            &offsets,
+            b"ab",
+            &key,
+            &[],
+            crate::vm::f64s_as_bytes(&[2.0]),
+        ];
+        assert_eq!(
+            program.execute_spliced(
+                &mut [],
+                &mut cols,
+                1,
+                &mut scratch,
+                &mut Prelinked,
+                &rows,
+                |_, _, cols, _| {
+                    assert_eq!(cols[usize::from(DERIVED)], &8u32.to_le_bytes());
+                    0
+                }
+            ),
+            Ok(0)
+        );
+        assert_eq!(CALLS.load(Ordering::Relaxed), 1);
     }
 
     /// Admission reads the derived type column as bound, not the host's

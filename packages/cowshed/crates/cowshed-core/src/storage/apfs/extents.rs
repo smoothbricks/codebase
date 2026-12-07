@@ -20,11 +20,20 @@ use std::path::{Path, PathBuf};
 
 use super::ApfsStorageError;
 use crate::copy::RegionCursor;
-#[cfg(target_os = "macos")]
-use crate::copy::native::bypass_cache;
 use crate::copy::native::next_data_region;
 use crate::storage::lifecycle::ExtentCount;
 use cowshed_apfs::SECTOR_BYTES;
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+
+use platform::{available_bytes, bypass_cache, physical_run, punch_hole, run_bytes};
 
 /// The rewrite's read/write unit: large enough that the allocator lays each write out as one run,
 /// small enough to stay one reusable buffer.
@@ -558,9 +567,7 @@ fn io_error(operation: &'static str, path: &Path, source: io::Error) -> ApfsStor
 }
 
 /// Call `run` with the start of every physically contiguous run of the file's data, ascending,
-/// skipping holes, until `run` breaks: one `F_LOG2PHYS_EXT` query per run. Elsewhere than macOS
-/// nothing maps a file to the device and no RAW image lives there, so each data region counts as
-/// one run.
+/// skipping holes, until `run` breaks: one platform query per run (`platform::run_bytes`).
 pub(super) fn for_each_run(
     file: &File,
     length: u64,
@@ -580,131 +587,10 @@ pub(super) fn for_each_run(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
-fn run_bytes(file: &File, offset: u64, length: u64) -> io::Result<u64> {
-    physical_run(file, offset, length).map(|run| run.bytes)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn run_bytes(_: &File, _: u64, length: u64) -> io::Result<u64> {
-    Ok(length)
-}
-
 /// One physically contiguous run of a file: where it starts on the device and how many bytes long.
 struct PhysicalRun {
     device: u64,
     bytes: u64,
-}
-
-/// The physically contiguous run from `offset` on, at most `length` bytes.
-#[cfg(target_os = "macos")]
-fn physical_run(file: &File, offset: u64, length: u64) -> io::Result<PhysicalRun> {
-    use std::os::fd::AsRawFd;
-
-    let mut query = libc::log2phys {
-        l2p_flags: 0,
-        l2p_contigbytes: libc::off_t::try_from(length).map_err(io::Error::other)?,
-        l2p_devoffset: libc::off_t::try_from(offset).map_err(io::Error::other)?,
-    };
-    // SAFETY: `query` is a live, writable `log2phys` for the duration of the call, which is the
-    // argument `F_LOG2PHYS_EXT` reads the file range from and writes the device run into.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_LOG2PHYS_EXT, &raw mut query) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    let contiguous = query.l2p_contigbytes;
-    let device = query.l2p_devoffset;
-    let device = u64::try_from(device).map_err(|_| {
-        io::Error::other(format!(
-            "F_LOG2PHYS_EXT reported device offset {device} at offset {offset}"
-        ))
-    })?;
-    match u64::try_from(contiguous) {
-        Ok(0) | Err(_) => Err(io::Error::other(format!(
-            "F_LOG2PHYS_EXT reported {contiguous} contiguous bytes at offset {offset}"
-        ))),
-        Ok(contiguous) => Ok(PhysicalRun {
-            device,
-            bytes: contiguous.min(length),
-        }),
-    }
-}
-
-/// Deallocate `[offset, offset + length)`, leaving a hole that reads as zeros.
-#[cfg(target_os = "macos")]
-fn punch_hole(file: &File, offset: u64, length: u64) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let mut hole = libc::fpunchhole_t {
-        fp_flags: 0,
-        reserved: 0,
-        fp_offset: libc::off_t::try_from(offset).map_err(io::Error::other)?,
-        fp_length: libc::off_t::try_from(length).map_err(io::Error::other)?,
-    };
-    // SAFETY: `hole` is a live `fpunchhole_t` for the duration of the call; `F_PUNCHHOLE` reads
-    // the range from it and changes nothing but the file's allocation.
-    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_PUNCHHOLE, &raw mut hole) } == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn available_bytes(directory: &Path) -> Result<u64, ApfsStorageError> {
-    use std::os::unix::ffi::OsStrExt;
-
-    let path = std::ffi::CString::new(directory.as_os_str().as_bytes()).map_err(|_| {
-        ApfsStorageError::Host(format!("path contains NUL: {}", directory.display()))
-    })?;
-    let mut stats = std::mem::MaybeUninit::<libc::statfs>::uninit();
-    // SAFETY: `path` is NUL-terminated and `stats` is writable storage `statfs` fills on success.
-    if unsafe { libc::statfs(path.as_ptr(), stats.as_mut_ptr()) } != 0 {
-        return Err(io_error(
-            "read free space",
-            directory,
-            io::Error::last_os_error(),
-        ));
-    }
-    // SAFETY: `statfs` returned 0, so it initialized every field.
-    let stats = unsafe { stats.assume_init() };
-    Ok(stats.f_bavail.saturating_mul(u64::from(stats.f_bsize)))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn physical_run(_: &File, _: u64, _: u64) -> io::Result<PhysicalRun> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "image extents are read with macOS F_LOG2PHYS_EXT",
-    ))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn punch_hole(_: &File, _: u64, _: u64) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "image holes are punched with macOS F_PUNCHHOLE",
-    ))
-}
-
-/// A rewrite copies a whole image, and the recovery copy's Linux pass-through would put every byte
-/// of it in the page cache: refuse, as every other rewrite primitive here does off macOS.
-#[cfg(not(target_os = "macos"))]
-fn bypass_cache(_: &File) -> io::Result<()> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "image rewrites bypass the cache with macOS F_NOCACHE",
-    ))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn available_bytes(directory: &Path) -> Result<u64, ApfsStorageError> {
-    Err(io_error(
-        "read free space",
-        directory,
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "free space is read with macOS statfs",
-        ),
-    ))
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -974,6 +860,61 @@ pub(crate) mod tests {
         );
     }
 
+    /// The rate a defrag's copy runs at (01a_apfs.md, "Clone cost follows extents, not size":
+    /// 3.1–5.4 GB/s on the store volume), measured on a scratch image shaped like one: 64 MiB data
+    /// runs with a 1 MiB hole after each, written past the cache so the copy reads the device.
+    /// Ignored: it writes `COWSHED_COPY_RATE_GIB` GiB (4 by default) under `COWSHED_COPY_RATE_DIR`
+    /// (the temp directory by default, which is on the store's container) and prints the rate.
+    #[test]
+    #[ignore = "writes gigabytes of scratch data to measure the copy rate"]
+    fn the_contiguous_copy_rate_on_a_scratch_image() {
+        const RUN: u64 = 64 * MIB;
+        const CHUNK: u64 = 8 * MIB;
+        let gib: u64 = std::env::var("COWSHED_COPY_RATE_GIB")
+            .ok()
+            .map_or(4, |value| value.parse().expect("COWSHED_COPY_RATE_GIB"));
+        let parent = std::env::var_os("COWSHED_COPY_RATE_DIR")
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        let root = parent.join(format!("cowshed-copy-rate-{}", std::process::id()));
+        fs::create_dir_all(&root).expect("scratch root");
+        let root = Scratch(root);
+        let image = root.0.join("image.dmg");
+        let file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&image)
+            .expect("create");
+        super::bypass_cache(&file).expect("bypass the cache writing");
+        let data = vec![0xa5_u8; usize::try_from(CHUNK).expect("chunk")];
+        let mut offset = 0;
+        while offset < gib * 1024 * MIB {
+            for chunk in (offset..offset + RUN).step_by(usize::try_from(CHUNK).expect("chunk")) {
+                file.write_all_at(&data, chunk).expect("write data");
+            }
+            offset += RUN + MIB;
+            file.set_len(offset).expect("size");
+            punch_hole(&file, offset - MIB, MIB).expect("hole");
+        }
+        file.sync_all().expect("flush");
+        drop(file);
+
+        let copy = root.0.join("copy.dmg");
+        let started = std::time::Instant::now();
+        let copied = super::copy_contiguously(&image, &copy, |_| {
+            std::ops::ControlFlow::<std::convert::Infallible>::Continue(())
+        })
+        .expect("copy");
+        let elapsed = started.elapsed();
+
+        let super::Copied::Complete { bytes } = copied;
+        let millis = u64::try_from(elapsed.as_millis()).expect("elapsed").max(1);
+        let rate = bytes / 1_000 / millis;
+        cowshed_os::eprintln!(
+            "copy rate: {bytes} bytes in {:.3} s = {rate} MB/s ({} runs of {RUN} bytes)",
+            elapsed.as_secs_f64(),
+            bytes / RUN
+        );
+    }
     /// A catch-up (16_build_volumes.md, "Seed compaction") writes only what the next seed does
     /// not share with the copied one: nothing for a plain clone of it; for a clone with a range
     /// rewritten, data written into a hole and a data range punched, exactly its unshared data,

@@ -14,27 +14,26 @@ import {
 import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path';
 import type { Readable } from 'node:stream';
 import {
   buildClosure,
   type CargoClosure,
   type CargoEdge,
-  type CargoMetadata,
   cargoEdges,
+  type CargoMetadata,
   localPackagesUnder,
-  type PinnedCargoPackage,
   parseCargoMetadata,
+  type PinnedCargoPackage,
   pinnedPackages,
 } from '@smoothbricks/build-inputs/cargo-closure';
 import { CARGO_ANCESTOR_INPUTS } from '@smoothbricks/cargo-retain/cargo-ancestor-inputs';
-import native, { type FileData } from 'nx/src/native/index.js';
+import type { FileData } from 'nx/src/native/index.js';
 import { workspaceDataDirectoryForWorkspace } from 'nx/src/utils/cache-directory.js';
 import { CARGO_TOOLCHAIN_PIN_INPUTS } from './cargo-toolchain-policy.js';
 import { describeTeardown, killProcessGroupNow, TEARDOWN_PATIENCE } from './process-group.js';
 import { rustTokens } from './rust-tokens.js';
-
-const { IS_WASM, WorkspaceContext, hashArray } = native;
+import { loadWorkspaceNx } from './workspace-index.js';
 
 const cargoResolveEvents = channel('@smoothbricks/nx-plugin:cargo-resolve');
 
@@ -334,6 +333,18 @@ const resolves = new Map<string, ResolveState>();
 const RESOLVE_CACHE_SCHEMA = 'cargo-resolve-v3';
 
 /**
+ * Where one Cargo workspace's resolution is cached: `identity` keys it among this process's flights, and `directory`
+ * (under Nx's workspace data) holds its `entry.cache` and its lock. `root` and `manifest` are canonical.
+ */
+export function cargoResolveCache(
+  root: string,
+  manifest: string,
+): { readonly identity: string; readonly directory: string } {
+  const identity = createHash('sha256').update(`${RESOLVE_CACHE_SCHEMA}\0${root}\0${manifest}`).digest('hex');
+  return { identity, directory: join(workspaceDataDirectoryForWorkspace(root), 'cargo-resolve', identity) };
+}
+
+/**
  * The longest one Cargo child, or one wait for a foreign resolve flight's lock, may take.
  * Both waits sit on every project-graph construction, so an unbounded one is a silent,
  * output-free hang of every gate that resolves the graph (a stopped lock holder, a Cargo
@@ -346,16 +357,18 @@ export const CARGO_RESOLVE_BOUND_MS = 300_000;
  * member must invalidate resolution even when Cargo.lock did not change.
  * Graph callers supply Nx's already-current index; standalone hash callers
  * take a fresh native snapshot. File contents below are read directly so an
- * edit within Nx's mtime granularity cannot reuse a stale resolution.
+ * edit within Nx's mtime granularity cannot reuse a stale resolution. Only the
+ * index's manifests are read here: its discovered targets key by membership
+ * ({@link resolutionKey}).
  */
-function resolutionFiles(
+export function resolutionFiles(
   root: string,
   manifest: string,
   cargo: CargoResolve | null,
   indexed: ReadonlySet<string>,
 ): ReadonlySet<string> {
   const paths = new Set<string>([manifest]);
-  for (const file of indexed) paths.add(resolve(root, file));
+  for (const file of indexed) if (isManifest(file)) paths.add(resolve(root, file));
   for (const pkg of cargo?.local ?? []) {
     paths.add(pkg.manifest);
     paths.add(pkg.governingManifest);
@@ -390,20 +403,32 @@ function cargoExecutable(): string {
       accessSync(executable, constants.X_OK);
       return realpathSync.native(executable);
     } catch (error) {
-      if (
-        !(
-          error instanceof Error &&
-          'code' in error &&
-          (error.code === 'ENOENT' || error.code === 'EACCES' || error.code === 'ENOTDIR')
-        )
-      )
+      if (!(
+        error instanceof Error &&
+        'code' in error &&
+        (error.code === 'ENOENT' || error.code === 'EACCES' || error.code === 'ENOTDIR')
+      ))
         throw error;
     }
   }
   return '<cargo-not-on-PATH>';
 }
 
-function resolutionKey(
+/**
+ * The rustup home in effect, as the resolution key reads it. `RUSTUP_HOME` unset or empty selects the default,
+ * `~/.rustup`, as rustup reads it, so naming the default and leaving it unset are one selection and one key: a
+ * sandbox lends the host's home through the variable (its own HOME is private) while a host job sets nothing. With
+ * the default selected and no such home on disk there is no rustup home to key, wherever HOME points. Any other
+ * selected home is a distinct input whether or not it exists yet: rustup may create and use it.
+ */
+function rustupHome(): string {
+  const home = join(homedir(), '.rustup');
+  const selected = process.env.RUSTUP_HOME;
+  if (selected && resolve(selected) !== home) return resolve(selected);
+  return existsSync(home) ? home : '';
+}
+
+export function resolutionKey(
   root: string,
   manifest: string,
   cargo: CargoResolve | null,
@@ -412,7 +437,7 @@ function resolutionKey(
   const cargoHome = resolve(process.env.CARGO_HOME ?? join(homedir(), '.cargo'));
   const executable = cargoExecutable();
   const hash = createHash('sha256').update(
-    `${RESOLVE_CACHE_SCHEMA}\0${root}\0${manifest}\0${cargoHome}\0${executable}\0${process.env.RUSTUP_TOOLCHAIN ?? ''}\0${process.env.RUSTUP_HOME ?? ''}\0`,
+    `${RESOLVE_CACHE_SCHEMA}\0${root}\0${manifest}\0${cargoHome}\0${executable}\0${process.env.RUSTUP_TOOLCHAIN ?? ''}\0${rustupHome()}\0`,
   );
   for (const file of [...resolutionFiles(root, manifest, cargo, indexed)].sort()) {
     hash.update(file).update('\0');
@@ -428,10 +453,22 @@ function resolutionKey(
     }
     hash.update('\0');
   }
+  // Which targets Cargo makes of the tree is part of what it resolves (`cargo metadata` lists each with its `src_path`),
+  // and what they hold is not: each target path keys by whether it exists, never by its bytes. The paths are the
+  // union of the inventory's discovered targets and Cargo's answer, so a target added or removed while Cargo read the
+  // tree, or an explicitly declared path that comes or goes, keys an answer apart from the tree it did not see.
+  const targets = new Set<string>((cargo?.local ?? []).flatMap((pkg) => pkg.sources));
+  for (const file of indexed) if (!isManifest(file)) targets.add(resolve(root, file));
+  for (const target of [...targets].sort()) {
+    hash
+      .update('target\0')
+      .update(target)
+      .update(existsSync(target) ? '\0present\0' : '\0missing\0');
+  }
   return hash.digest('hex');
 }
 
-function cargoFromMetadata(metadata: CargoMetadata): CargoResolve {
+export function cargoFromMetadata(metadata: CargoMetadata): CargoResolve {
   return {
     root: metadata.workspace_root,
     members: new Set(metadata.workspace_members),
@@ -492,10 +529,8 @@ export async function readCargoResolve(
   try {
     const root = await realpath(cwd);
     manifest = await realpath(manifest);
-    const index =
-      indexed ?? new Set(new WorkspaceContext(root, workspaceDataDirectoryForWorkspace(root)).glob(['**/Cargo.toml']));
-    const identity = createHash('sha256').update(`${RESOLVE_CACHE_SCHEMA}\0${root}\0${manifest}`).digest('hex');
-    const directory = join(workspaceDataDirectoryForWorkspace(root), 'cargo-resolve', identity);
+    const index = indexed ?? resolutionIndexOf(root);
+    const { identity, directory } = cargoResolveCache(root, manifest);
     const file = join(directory, 'entry.cache');
     let state = resolves.get(identity);
     if (state === undefined) {
@@ -574,7 +609,7 @@ async function resolveAndCache(
   state: ResolveState,
   boundMs: number = CARGO_RESOLVE_BOUND_MS,
 ): Promise<CargoResolve> {
-  if (IS_WASM)
+  if (loadWorkspaceNx(root, 'nx/src/native').IS_WASM)
     throw new Error('Cargo resolution requires the native Nx file lock; a WASM Nx host cannot own Cargo children');
   await mkdir(directory, { recursive: true });
   // A warm cache answers with no lock: reading it and keying it spawns nothing and
@@ -611,6 +646,22 @@ async function resolveAndCache(
         } catch (error) {
           if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
         }
+      }
+      // A target that appeared or vanished while Cargo read the tree, and was back as it was before the key was
+      // taken, leaves no trace in the key: the directory that holds it does. Each directory Cargo discovers targets
+      // in, and each that holds a known target path, changed during the flight replays it.
+      for (const directory of targetDirectories(root, cargo, indexed)) {
+        try {
+          if ((await stat(directory)).mtimeMs >= started) changed = true;
+        } catch (error) {
+          if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+        }
+      }
+      // A target Cargo answered with that is gone before the key is taken (a root `build.rs` or `src/lib.rs` that came
+      // and went) would key its answer under the tree without it: answered again, it leaves the new answer.
+      const answered = new Set((inputs?.local ?? []).flatMap((pkg) => pkg.sources));
+      for (const source of cargo.local.flatMap((pkg) => pkg.sources)) {
+        if (!answered.has(source) && !existsSync(source)) changed = true;
       }
       if (changed) {
         inputs = cargo;
@@ -795,6 +846,16 @@ export async function hashCargoPathInputs(
 ): Promise<string> {
   const root = await realpath(workspaceRoot);
   const cargo = await readCargoResolve(manifestPath, root);
+  return hashCargoInputs(cargo, root, options);
+}
+
+/** Computes the `cargo-path-inputs-v2` digest over a resolved Cargo workspace without running Cargo. */
+export async function hashCargoInputs(
+  cargo: CargoResolve,
+  workspaceRoot: string,
+  options?: CargoPathInputsOptions,
+): Promise<string> {
+  const root = await realpath(workspaceRoot);
   const members = options?.closure === undefined ? undefined : await dependencyClosure(cargo, resolve(options.closure));
   type InputRole = 'manifest' | 'workspace' | 'ancestor' | 'target' | 'file' | 'link' | 'include';
   const inputKey = (pkg: LocalCargoPackage, role: InputRole, path: string) =>
@@ -1167,6 +1228,87 @@ export interface CargoSourceIndex {
   readonly packageDirectories: ReadonlySet<string>;
   /** Nx's content hash of every indexed `.rs` file. */
   readonly rustSources: ReadonlyMap<string, string>;
+  /**
+   * What Cargo resolution is keyed on from the index: every manifest, and every `.rs` file Cargo makes a target of by
+   * its place in a package (`discoveredTargets`), relative to the workspace root.
+   */
+  readonly resolution: ReadonlySet<string>;
+}
+
+/**
+ * The directories whose listing decides which targets Cargo discovers or answered with: each local package's
+ * `src/bin`, `examples`, `tests` and `benches`, and the directory of every known target path below them. A package
+ * root and its `src` hold a fixed set of target names (`build.rs`, `src/main.rs`, `src/lib.rs`) beside files every
+ * edit rewrites, so they are left to the key's existence check.
+ */
+function targetDirectories(root: string, cargo: CargoResolve, indexed: ReadonlySet<string>): ReadonlySet<string> {
+  const listed = new Set<string>();
+  for (const pkg of cargo.local) {
+    for (const directory of ['src/bin', 'examples', 'tests', 'benches']) listed.add(join(pkg.directory, directory));
+  }
+  const directories = new Set<string>(listed);
+  const known = [
+    ...cargo.local.flatMap((pkg) => pkg.sources),
+    ...[...indexed].filter((file) => !isManifest(file)).map((file) => resolve(root, file)),
+  ];
+  for (const source of known) {
+    const directory = dirname(source);
+    if (isBelowAny(directory, listed)) {
+      directories.add(directory);
+    }
+  }
+  return directories;
+}
+
+/** Whether `directory` is one of `tops` or below one, by walking its ancestors once. */
+function isBelowAny(directory: string, tops: ReadonlySet<string>): boolean {
+  for (let current = directory; ; current = dirname(current)) {
+    if (tops.has(current)) return true;
+    if (dirname(current) === current) return false;
+  }
+}
+function isManifest(file: string): boolean {
+  return file === 'Cargo.toml' || file.endsWith('/Cargo.toml');
+}
+
+/**
+ * A path, relative to its package's directory, that Cargo makes a target of by layout alone (autobins, autotests,
+ * autoexamples, autobenches, the build script): adding or removing such a file changes what `cargo metadata` answers
+ * even though no manifest changed.
+ */
+const DISCOVERED_TARGET =
+  /^(?:src\/(?:main|lib)\.rs|build\.rs|src\/bin\/[^/]+(?:\.rs|\/main\.rs)|(?:examples|tests|benches)\/[^/]+(?:\.rs|\/main\.rs))$/;
+
+/**
+ * The indexed `.rs` files of `sources` (workspace-relative) that Cargo discovers as targets of a package by layout.
+ * Cargo scans a package's `src/bin`, `examples`, `tests` and `benches` without regard to manifests nested below, so a
+ * file is a target candidate of every package above it, not only of the nearest.
+ */
+export function discoveredTargets(manifests: ReadonlySet<string>, sources: Iterable<string>): ReadonlySet<string> {
+  const packages = new Set<string>();
+  for (const manifest of manifests) packages.add(posix.dirname(manifest));
+  const targets = new Set<string>();
+  for (const source of sources) {
+    for (let directory = posix.dirname(source); ; directory = posix.dirname(directory)) {
+      if (packages.has(directory)) {
+        const relative = directory === '.' ? source : source.slice(directory.length + 1);
+        if (DISCOVERED_TARGET.test(relative)) {
+          targets.add(source);
+          break;
+        }
+      }
+      if (directory === '.') break;
+    }
+  }
+  return targets;
+}
+
+/** The resolution index of a fresh native snapshot, for callers that hold no graph's index. */
+export function resolutionIndexOf(root: string): ReadonlySet<string> {
+  const { WorkspaceContext } = loadWorkspaceNx(root, 'nx/src/native');
+  const context = new WorkspaceContext(root, workspaceDataDirectoryForWorkspace(root));
+  const manifests: ReadonlySet<string> = new Set<string>(context.glob(['**/Cargo.toml']));
+  return new Set<string>([...manifests, ...discoveredTargets(manifests, context.glob(['**/*.rs']))]);
 }
 
 /** {@link CargoSourceIndex} of Nx's file data (workspace-relative paths and content hashes) under the canonical `root`. */
@@ -1174,15 +1316,18 @@ export function cargoSourceIndex(root: string, files: Iterable<FileData>): Cargo
   const manifests = new Set<string>();
   const packageDirectories = new Set<string>();
   const rustSources = new Map<string, string>();
+  const rustFiles: string[] = [];
   for (const { file, hash } of files) {
-    if (file === 'Cargo.toml' || file.endsWith('/Cargo.toml')) {
+    if (isManifest(file)) {
       manifests.add(file);
       packageDirectories.add(dirname(join(root, file)));
     } else if (file.endsWith('.rs')) {
       rustSources.set(join(root, file), hash);
+      rustFiles.push(file);
     }
   }
-  return { manifests, packageDirectories, rustSources };
+  const resolution = new Set([...manifests, ...discoveredTargets(manifests, rustFiles)]);
+  return { manifests, packageDirectories, rustSources, resolution };
 }
 
 /**
@@ -1199,12 +1344,12 @@ export function retainIncludeScans(index: CargoSourceIndex): void {
   for (const hash of includeScans.keys()) if (!held.has(hash)) includeScans.delete(hash);
 }
 
-function includeSpellingsOf(source: string, hash: string): readonly string[] {
+function includeSpellingsOf(root: string, source: string, hash: string): readonly string[] {
   const known = includeScans.get(hash);
   if (known !== undefined) return known;
   const text = readFileSync(source, 'utf8');
   const spellings = includeSpellings(text);
-  if (hashArray([text]) === hash) includeScans.set(hash, spellings);
+  if (loadWorkspaceNx(root, 'nx/src/native').hashArray([text]) === hash) includeScans.set(hash, spellings);
   return spellings;
 }
 
@@ -1237,7 +1382,7 @@ export function compiledInFiles(
   if (cached !== undefined) return cached;
   const found = new Map<string, CompiledCargoInput>();
   for (const [source, hash] of packageRustSources(root, index)) {
-    collectCompiledInputs(source, includeSpellingsOf(source, hash), found);
+    collectCompiledInputs(source, includeSpellingsOf(root, source, hash), found);
   }
   const files = [...found.values()].sort((left, right) =>
     left.file < right.file ? -1 : left.file > right.file ? 1 : 0,

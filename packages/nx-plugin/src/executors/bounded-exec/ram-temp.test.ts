@@ -6,6 +6,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -16,6 +17,7 @@ import { createServer, type Socket } from 'node:net';
 import { tmpdir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { PassThrough } from 'node:stream';
 import { churnScript, openForProbe, writerRemains } from '../../__tests__/churn-group.js';
 import { whenChanged } from '../../__tests__/path-change.js';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../bounded-test-policy.js';
@@ -23,14 +25,17 @@ import { awaitExit, ownedSocketDirectory } from '../../testing.js';
 import { GATEWAY_SOCKET } from './gateway-lease.js';
 import { COWSHED_EXECUTABLE_ENV } from './owned-subtree.js';
 import { attachRamDisk } from './ram-attach.js';
+import { registryDevice, stepOf } from './ram-temp-fixtures.js';
 import {
   type AttachedRamDisk,
   type CommandOutput,
   createHostCommands,
+  createHostTaskDirectory,
   describeRamTempError,
   detachRamDisk,
   diskCommand,
   type HostCommands,
+  hostTaskDirectoryBytes,
   imagesBackedUnder,
   leaseDirectoryBytes,
   mountsBelow,
@@ -40,16 +45,21 @@ import {
   RAM_TMPDIR_MAX_BYTES,
   RAM_TMPDIR_SOCKET_BUDGET_BYTES,
   type RamDisk,
+  ramDisksIn,
   type RamTempError,
   type RamTempPaths,
-  RamTempVolume,
-  type Result,
-  ramDisksIn,
   ramTempPaths,
+  RamTempVolume,
+  recognizeHostLease,
+  recordHostTaskSubtree,
+  type Result,
+  settleHostTaskFailure,
+  sweepHostLease,
   testNamespace,
   volumeDisks,
+  writeHostTaskFailure,
 } from './ram-temp.js';
-import { registryDevice, stepOf } from './ram-temp-fixtures.js';
+import { runScratchProvider } from './scratch-provider.js';
 
 /**
  * The namespace the cases that run fake host commands name their volumes by. They make nothing below it: each case's
@@ -188,6 +198,10 @@ describe('RAM temp volume output parsing', () => {
     expect(leaseDirectoryBytes(worst.mountpoint, pid)).toBe(RAM_TMPDIR_MAX_BYTES);
     expect(Buffer.byteLength(`${worst.mountpoint}/${pid}-aBcDeF`)).toBe(65);
     expect(leaseDirectoryBytes(ramTempPaths({ uid }, PRODUCTION).mountpoint, pid)).toBe(57);
+    // A task directory under a host lease (`<mount>/h<5>/<5>`) spends the same 13 bytes past the mountpoint.
+    expect(hostTaskDirectoryBytes(worst.mountpoint)).toBe(RAM_TMPDIR_MAX_BYTES);
+    expect(Buffer.byteLength(`${worst.mountpoint}/h12345/aBcDe`)).toBe(65);
+    expect(hostTaskDirectoryBytes(ramTempPaths({ uid }, PRODUCTION).mountpoint)).toBe(57);
     expect(RAM_TMPDIR_SOCKET_BUDGET_BYTES).toBe(38);
   });
 
@@ -343,6 +357,40 @@ describe('the RAM temp path budget', () => {
     expect(describeRamTempError(error)).toBe(
       `RAM temp volume: a lease below ${paths.mountpoint} for pid 99999 would be 86 bytes, past the 65 its layout admits, leaving 38 below it for a socket's names within sun_path (specs/cowshed/01_storage.md, "RAM temp path budget")`,
     );
+  });
+
+  it('refuses a host lease whose task directory would exceed the 65-byte budget before touching the host', async () => {
+    const paths = {
+      ...ramTempPaths({ uid: 501 }, NAMESPACE),
+      root: '/private/var/folders/cowshed/501',
+      mountpoint: `/private/var/folders/cowshed/501/${'x'.repeat(21)}`,
+    };
+    const volume = new RamTempVolume(
+      paths,
+      512,
+      {
+        async run(file) {
+          throw new Error(`${file} ran before the host lease path budget was checked`);
+        },
+        async detachRam() {
+          throw new Error('no disk exists');
+        },
+        async attachRam() {
+          throw new Error('a RAM disk was attached before the host lease path budget was checked');
+        },
+      },
+      12_345,
+    );
+    expect(await volume.acquireHostLease(noSubtrees)).toEqual({
+      ok: false,
+      error: {
+        kind: 'lease-path-budget',
+        mountpoint: paths.mountpoint,
+        pid: 12_345,
+        bytes: hostTaskDirectoryBytes(paths.mountpoint),
+        most: 65,
+      },
+    });
   });
 });
 
@@ -2200,6 +2248,396 @@ if (ended !== null) {
       expect(fixture.ledger()).toEqual({ version: 1, lifecycle: null, claims: [], held: [] });
     } finally {
       await fixture.cleanup();
+    }
+  });
+
+  it('accepts host lease names in ledger claims without rejecting the ledger', async () => {
+    const fixture = await detachCustodyFixture();
+    const claim = {
+      name: 'hAb12c',
+      identity: 'owned-host-lease-identity',
+      owner: { pid: process.pid, token: 'live-host-reclaim' },
+    };
+    try {
+      await writeFile(fixture.registry, '');
+      await writeFile(
+        `${fixture.paths.lockFile}.ledger`,
+        JSON.stringify({
+          version: 2,
+          lifecycle: {
+            kind: 'detach',
+            owner: { pid: process.pid, token: 'original-detach' },
+            pending: { physical: '/dev/disk7', registryEntry: fixture.entry, phase: 'reported', facadePid: null },
+          },
+          claims: [claim],
+          held: [],
+        }),
+      );
+      expect(JSON.stringify(await fixture.volume().acquire(fixture.subtrees))).toContain(
+        'owned attach admission reached',
+      );
+      expect(fixture.ledger()).toEqual({ version: 1, lifecycle: null, claims: [claim], held: [] });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+});
+
+describe('host lease recognition and scratch provider protocol', () => {
+  it('recognizes a host lease by mountpoint parent, h<5> name and matching device without reading marker or lock', async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), 'rt-host-recognize-'));
+    const mountpoint = join(root, 'ram3');
+    const lease = join(mountpoint, 'hAb12c');
+    const badName = join(mountpoint, '12345-abcdef');
+    const outside = join(root, 'hAb12c');
+    mkdirSync(lease, { recursive: true, mode: 0o700 });
+    mkdirSync(badName, { mode: 0o700 });
+    mkdirSync(outside, { mode: 0o700 });
+    try {
+      const recognized = await recognizeHostLease(lease, mountpoint);
+      expect(recognized).not.toBeNull();
+      expect(recognized?.directory).toBe(lease);
+      expect(recognized?.mountpoint).toBe(mountpoint);
+      expect(await recognizeHostLease(badName, mountpoint)).toBeNull();
+      expect(await recognizeHostLease(outside, mountpoint)).toBeNull();
+      expect(await recognizeHostLease(join(mountpoint, 'h1234'), mountpoint)).toBeNull();
+      expect(await recognizeHostLease(join(mountpoint, 'h123456'), mountpoint)).toBeNull();
+      expect(await recognizeHostLease(undefined, mountpoint)).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('prints {"directory":...} for an acquired host lease and settles on stdin EOF', async () => {
+    const stdin = new PassThrough();
+    const out: string[] = [];
+    const err: string[] = [];
+    const lease = {
+      directory: '/private/var/folders/cowshed/501/ram3/hAb12c',
+      mountpoint: '/private/var/folders/cowshed/501/ram3',
+      attach: 'attach-1',
+      registryEntry: '0x1',
+    };
+    const settled: string[] = [];
+    const provider = runScratchProvider({
+      platform: 'darwin',
+      stdin,
+      stdout: {
+        write(chunk: string) {
+          out.push(chunk);
+          return true;
+        },
+      },
+      stderr: {
+        write(chunk: string) {
+          err.push(chunk);
+          return true;
+        },
+      },
+      workspace: 'job-scratch',
+      subtrees: noSubtrees,
+      volume: {
+        async acquireHostLease() {
+          return {
+            ok: true,
+            value: { kind: 'leased', lease, held: [], reaped: [], gaps: [], retained: [] },
+          };
+        },
+        async settleHostLease(held) {
+          settled.push(held.directory);
+          return { ok: true, value: [`${held.directory}/t1234 archived at .archive/...`] };
+        },
+      },
+    });
+    // Wait a tick for the directory line to be written before closing stdin.
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(out.join('')).toBe(`${JSON.stringify({ directory: lease.directory })}\n`);
+    expect(settled).toEqual([]);
+    stdin.end();
+    expect(await provider).toBe(0);
+    expect(settled).toEqual([lease.directory]);
+    expect(err.join('')).toContain('archived');
+  });
+
+  it('prints {"unavailable":...} and exits 0 when the volume is unavailable or refused', async () => {
+    const cases: readonly (readonly [
+      string,
+      NodeJS.Platform,
+      Result<{ kind: 'unavailable'; reason: 'gateway-absent'; detail: string }, RamTempError> | null,
+    ])[] = [
+      ['non-darwin', 'linux', null],
+      [
+        'unavailable',
+        'darwin',
+        {
+          ok: true,
+          value: { kind: 'unavailable', reason: 'gateway-absent', detail: 'no sock' },
+        },
+      ],
+      ['error', 'darwin', { ok: false, error: { kind: 'root-unready', root: '/r', detail: 'is missing' } }],
+    ];
+    for (const [label, platform, answer] of cases) {
+      const stdin = new PassThrough();
+      const out: string[] = [];
+      let settled = false;
+      const code = await runScratchProvider({
+        platform,
+        stdin,
+        stdout: {
+          write(chunk: string) {
+            out.push(chunk);
+            return true;
+          },
+        },
+        stderr: { write: () => true },
+        subtrees: noSubtrees,
+        volume: {
+          async acquireHostLease() {
+            if (answer === null) throw new Error(`${label} should not acquire`);
+            return answer;
+          },
+          async settleHostLease() {
+            settled = true;
+            return { ok: true, value: [] };
+          },
+        },
+      });
+      expect(code, label).toBe(0);
+      expect(settled, label).toBe(false);
+      const parsed: unknown = JSON.parse(out.join('').trim());
+      expect(parsed, label).toMatchObject({ unavailable: expect.any(String) });
+    }
+  });
+
+  it('deletes oversized or low-space failed host task dirs (simulating leaked go-build* $WORK) and bounds small failures', async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), 'rt-host-settle-'));
+    const mountpoint = join(root, 'ram3');
+    const leasePath = join(mountpoint, 'hSt12k');
+    mkdirSync(leasePath, { recursive: true, mode: 0o700 });
+    try {
+      const recognized = await recognizeHostLease(leasePath, mountpoint);
+      if (recognized === null) throw new Error('expected recognized host lease');
+      const plentyFree = async () => ({ freeBytes: 6 * 1024 ** 3, totalBytes: 8 * 1024 ** 3 });
+      const lowFree = async () => ({ freeBytes: 2 * 1024 ** 3, totalBytes: 8 * 1024 ** 3 });
+
+      // 1. Oversized failed dir (simulating a leaked go-build* $WORK tree) is removed immediately with its sidecars.
+      const bigTask = await createHostTaskDirectory(recognized, 1001);
+      const goBuild = join(bigTask, 'go-build999999');
+      mkdirSync(goBuild, { recursive: true, mode: 0o700 });
+      writeFileSync(join(goBuild, 'pkg.a'), 'x'.repeat(2048));
+      const oversized = await settleHostTaskFailure(recognized, bigTask, 'failed', {
+        maxRetainBytes: 1024,
+        statVolume: plentyFree,
+      });
+      expect(oversized.kind).toBe('deleted-oversized');
+      expect(readdirSync(leasePath)).toEqual([]);
+
+      // 2. Small failures within cap are retained up to keepCount=2; a 3rd prunes the oldest while leaving unretired intact.
+      const unretiredDir = await createHostTaskDirectory(recognized, 1002);
+      writeFileSync(join(unretiredDir, 'keep'), 'still running');
+      const unretiredOutcome = await settleHostTaskFailure(recognized, unretiredDir, 'unretired', {
+        maxRetainBytes: 1024,
+        statVolume: plentyFree,
+      });
+      expect(unretiredOutcome.kind).toBe('retained');
+
+      const smallDirs: string[] = [];
+      for (const idx of [0, 1, 2]) {
+        const dir = await createHostTaskDirectory(recognized, 1010 + idx);
+        writeFileSync(join(dir, 'trace'), `fail-${idx}`);
+        const outcome = await settleHostTaskFailure(recognized, dir, 'failed', {
+          now: () => 1_700_000_000_000 + idx * 1000,
+          maxRetainBytes: 1024,
+          keepCount: 2,
+          statVolume: plentyFree,
+        });
+        expect(outcome.kind).toBe('retained');
+        smallDirs.push(dir);
+      }
+      expect(existsSync(unretiredDir)).toBe(true);
+      expect(existsSync(smallDirs[0] ?? '')).toBe(false);
+      expect(existsSync(smallDirs[1] ?? '')).toBe(true);
+      expect(existsSync(smallDirs[2] ?? '')).toBe(true);
+
+      // 3. When volume free space drops below 50%, the newly failed dir AND all prior retired failures are deleted immediately.
+      const tightDir = await createHostTaskDirectory(recognized, 1020);
+      writeFileSync(join(tightDir, 'trace'), 'tight');
+      const tightOutcome = await settleHostTaskFailure(recognized, tightDir, 'timed-out', {
+        maxRetainBytes: 1024,
+        statVolume: lowFree,
+      });
+      expect(tightOutcome.kind).toBe('deleted-low-space');
+      expect(existsSync(tightDir)).toBe(false);
+      expect(existsSync(smallDirs[1] ?? '')).toBe(false);
+      expect(existsSync(smallDirs[2] ?? '')).toBe(false);
+      // Unretired dir is never touched because a live process may still write there.
+      expect(existsSync(unretiredDir)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('sweeps dead-owner host task orphans without clobbering live concurrent tasks or unrelated files', async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), 'rt-host-sweep-'));
+    const mountpoint = join(root, 'ram3');
+    const leasePath = join(mountpoint, 'hSw12p');
+    mkdirSync(leasePath, { recursive: true, mode: 0o700 });
+    try {
+      const recognized = await recognizeHostLease(leasePath, mountpoint);
+      if (recognized === null) throw new Error('expected recognized host lease');
+      const livePids = new Set([4001]);
+
+      // Unrelated host-lease file must stay untouched.
+      writeFileSync(join(leasePath, 'xcrun_db'), 'keep');
+
+      // Live concurrent task directory must stay completely untouched.
+      const liveDir = await createHostTaskDirectory(recognized, 4001);
+      writeFileSync(join(liveDir, 'work'), 'in-flight');
+
+      // Dead orphan with no subtree handle (e.g., SIGKILLed before spawn) and readonly subdir inside go-build*.
+      const deadNoSubtree = await createHostTaskDirectory(recognized, 4002);
+      const leakedGoBuild = join(deadNoSubtree, 'go-build12345', 'ro');
+      mkdirSync(leakedGoBuild, { recursive: true, mode: 0o700 });
+      writeFileSync(join(leakedGoBuild, 'artifact'), 'bytes');
+      // Dead orphan with a subtree handle retired cleanly by the supervisor.
+      const deadRetired = await createHostTaskDirectory(recognized, 4003);
+      await recordHostTaskSubtree(deadRetired, {
+        job_id: 'j1',
+        root_pid: 9001,
+        root_start_time_ns: 1,
+        handle: 'h-ret',
+      });
+      // Dead orphan with a foreign subtree handle must NOT be removed while its job is foreign.
+      const deadForeign = await createHostTaskDirectory(recognized, 4004);
+      await recordHostTaskSubtree(deadForeign, {
+        job_id: 'j2',
+        root_pid: 9002,
+        root_start_time_ns: 2,
+        handle: 'h-for',
+      });
+
+      const retiredHandles: string[] = [];
+      const subtrees = {
+        rootArgv() {
+          throw new Error('unused');
+        },
+        async retire(handle: { readonly handle: string }) {
+          retiredHandles.push(handle.handle);
+          if (handle.handle === 'h-ret') {
+            return { kind: 'retired' as const, signalled: [], signalledIncomplete: false, gaps: [] };
+          }
+          return { kind: 'refused' as const, reason: 'foreignHandle' as const };
+        },
+      };
+
+      const swept = await sweepHostLease(recognized, subtrees, (pid) => livePids.has(pid), {
+        statVolume: async () => ({ freeBytes: 6 * 1024 ** 3, totalBytes: 8 * 1024 ** 3 }),
+      });
+      expect([...swept.reclaimedOrphans].sort()).toEqual([deadNoSubtree, deadRetired].sort());
+      expect(retiredHandles.sort()).toEqual(['h-for', 'h-ret']);
+      expect(existsSync(deadNoSubtree)).toBe(false);
+      expect(existsSync(`${deadNoSubtree}.owner`)).toBe(false);
+      expect(existsSync(deadRetired)).toBe(false);
+      expect(existsSync(`${deadRetired}.owner`)).toBe(false);
+      expect(existsSync(`${deadRetired}.subtree`)).toBe(false);
+      expect(existsSync(deadForeign)).toBe(true);
+      expect(existsSync(liveDir)).toBe(true);
+      expect(readFileSync(join(liveDir, 'work'), 'utf8')).toBe('in-flight');
+      expect(readFileSync(join(leasePath, 'xcrun_db'), 'utf8')).toBe('keep');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('harvests failed task dirs live while scratch provider holds a host lease and settles cleanly on shutdown', async () => {
+    const root = mkdtempSync(join(realpathSync(tmpdir()), 'rt-provider-live-'));
+    const mountpoint = join(root, 'ram3');
+    const leasePath = join(mountpoint, 'hLv12h');
+    mkdirSync(leasePath, { recursive: true, mode: 0o700 });
+    const stdin = new PassThrough();
+    let provider: Promise<number> | null = null;
+    try {
+      const out: string[] = [];
+      const err: string[] = [];
+      const lease = {
+        directory: leasePath,
+        mountpoint,
+        attach: 'attach-live',
+        registryEntry: '0x2',
+      };
+      const ready = Promise.withResolvers<void>();
+      const harvested = Promise.withResolvers<void>();
+      let harvestCalls = 0;
+      let settledCalls = 0;
+      provider = runScratchProvider({
+        platform: 'darwin',
+        stdin,
+        stdout: {
+          write(chunk: string) {
+            out.push(chunk);
+            if (out.join('').includes('\n')) ready.resolve();
+            return true;
+          },
+        },
+        stderr: {
+          write(chunk: string) {
+            err.push(chunk);
+            return true;
+          },
+        },
+        workspace: 'live-harvest',
+        subtrees: noSubtrees,
+        volume: {
+          async acquireHostLease() {
+            return {
+              ok: true,
+              value: { kind: 'leased', lease, held: [], reaped: [], gaps: [], retained: [] },
+            };
+          },
+          async harvestHostLease(held) {
+            harvestCalls += 1;
+            const entries = readdirSync(held.directory);
+            const failed = entries.filter((name) => name.endsWith('.failed'));
+            for (const marker of failed) {
+              const id = marker.slice(0, -'.failed'.length);
+              rmSync(join(held.directory, id), { recursive: true, force: true });
+              rmSync(join(held.directory, marker), { force: true });
+            }
+            if (failed.length > 0) harvested.resolve();
+            return { ok: true, value: failed.map((marker) => `${held.directory}/${marker} harvested`) };
+          },
+          async settleHostLease(held) {
+            settledCalls += 1;
+            rmSync(held.directory, { recursive: true, force: true });
+            return { ok: true, value: [] };
+          },
+        },
+      });
+      await ready.promise;
+      // Write a failed task dir while the provider is still alive (before stdin EOF).
+      const failedDir = join(leasePath, 'ab12C');
+      mkdirSync(join(failedDir, 'go-build777'), { recursive: true, mode: 0o700 });
+      writeFileSync(join(failedDir, 'go-build777', 'work.a'), 'data');
+      await writeHostTaskFailure(failedDir, 'failed');
+      await harvested.promise;
+      expect(harvestCalls).toBeGreaterThanOrEqual(1);
+      expect(existsSync(failedDir)).toBe(false);
+      expect(settledCalls).toBe(0);
+      // Shutdown closes the watcher, drains harvest, and settles the host lease cleanly.
+      stdin.end();
+      expect(await provider).toBe(0);
+      expect(settledCalls).toBe(1);
+      expect(existsSync(leasePath)).toBe(false);
+      expect(err.join('')).toContain('harvested');
+    } finally {
+      if (!stdin.writableEnded) {
+        stdin.end();
+      }
+      if (provider !== null) {
+        await provider.catch(() => undefined);
+      }
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

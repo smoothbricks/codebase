@@ -88,9 +88,11 @@ describe('standalone native runner hook', () => {
       'custom harness teardown without newline',
     ];
     const stderr = '{"reason":"build-finished","success":true}\ncompiler diagnostic\n';
-    const program =
-      "require('node:fs').writeSync(1, Buffer.from([0, 255, 128, 10]));\n" +
-      emit(stdout, stderr, 'process.exitCode = 37;');
+    const program = `require('node:fs').writeSync(1, Buffer.from([0, 255, 128, 10]));\n${emit(
+      stdout,
+      stderr,
+      'process.exitCode = 37;',
+    )}`;
     const result = await runHook('cargo', process.execPath, ['-e', program]);
     expect(result.code).toBe(37);
     expect(result.signal).toBeNull();

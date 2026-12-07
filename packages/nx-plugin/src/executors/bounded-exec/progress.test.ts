@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'bun:test';
-
 import { createRunProgress, withProgressReport, withTestResultReport } from './progress.js';
 import type { NativeTestResult } from './test-result-writer.js';
 

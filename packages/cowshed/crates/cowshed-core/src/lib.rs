@@ -12,26 +12,29 @@ pub mod developer_links;
 pub mod doctor;
 pub mod error;
 pub mod exec;
+pub mod gate_watch;
 mod gateway_inventory;
 pub mod gateway_sessions;
 pub mod git;
 mod git_preservation;
 mod held_change;
 pub mod held_lock;
+#[cfg(target_os = "macos")]
+pub mod host_cpu;
 pub mod host_dirs;
 pub mod host_load;
+pub mod host_path;
 pub mod host_pressure;
 pub mod host_readings;
 mod inherited_daemons;
-#[cfg(target_os = "macos")]
 mod inherited_git_locks;
 pub mod inherited_links;
 mod input_memo;
 pub mod land_turn;
 pub mod landing;
 pub mod lease_holder;
-#[cfg(target_os = "macos")]
 pub mod lost_mounts;
+pub mod manifest_prune;
 pub mod media_room;
 pub mod metadata;
 pub mod port_zero;
@@ -62,15 +65,26 @@ use cowshed_apfs::{
     SystemCommandRunner,
 };
 #[cfg(test)]
+extern crate self as cowshed_core;
+#[cfg(test)]
 #[path = "../tests/support/alloc_census.rs"]
 mod alloc_census;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "../../cowshed-apfs/tests/support/blank_image.rs"]
 mod blank_image;
+#[cfg(test)]
+#[path = "../tests/support/calm_pressure.rs"]
+pub(crate) mod calm_pressure;
+#[cfg(test)]
+#[path = "../tests/support/lock_program.rs"]
+mod lock_program;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../tests/support/sandbox_launcher.rs"]
+mod sandbox_launcher;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "../../cowshed-apfs/tests/support/scratch_apfs.rs"]
 mod scratch_apfs;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 #[path = "../tests/support/scratch_directory.rs"]
 mod scratch_directory;
 #[cfg(all(test, target_os = "macos"))]

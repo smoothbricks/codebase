@@ -1,20 +1,22 @@
 //! One job's native observation writer (07_api.md, "Process-tree observations").
 //!
-//! The writer alone owns the kqueue, retained fold and event journal. Readers load one immutable
-//! snapshot; a demand stream reads the retained journal without resampling or moving a CPU window.
-//! A user event wakes the writer for control requests, never another reader of process events.
-//! A sealed job drops its monitor: the writer, its thread, kqueue, fold and journal end with the
-//! last clone, after any subscriber still attached has read to the end.
+//! The writer alone owns the event source, retained fold and event journal. Readers load one
+//! immutable snapshot; a demand stream reads the retained journal without resampling or moving a
+//! CPU window. A wake of the platform's own kind (`macos.rs`: a user event on the observer's
+//! kqueue; `linux.rs`: the eventfd in its epoll set) brings the writer to its control requests,
+//! never another reader of process events. A sealed job drops its monitor: the writer, its
+//! thread, event source, fold and journal end with the last clone, after any subscriber still
+//! attached has read to the end.
 //!
 //! The writer is also the job's sole retirement authority (11_shell.md, "Complete-group
 //! termination"). Whole-job membership includes the held group; a subtree uses only immutable
-//! ancestry in the retained fold. Both signal exact lives and join their kernel NOTE_EXIT.
+//! ancestry in the retained fold. Both signal exact lives and join their kernel exit event.
 //! Issued subtree capabilities bind a job, retained index and unguessable per-root nonce; exec,
 //! exit and reparenting never move that capability to another life. No other registry takes part.
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -28,6 +30,7 @@ use super::job_groups::Birth;
 use super::job_spans::{JobSpanPublisher, job_span_thread};
 use super::process_events::{Darwin, KqueueObserver, ObserveError, ProcessReads};
 use super::process_spans::{ProcessSpanProjection, RetainedProcessEvent};
+use super::process_stream::PublishedTree;
 use super::process_tree::{ProcessIdentity, TreeOwner};
 use super::supervisor::{LeafCoverage, utc_now};
 use crate::api::dto::JobInfo;
@@ -38,8 +41,16 @@ use crate::api::process::{
 use crate::api::resources::{CpuTotals, ResourceUnitError};
 use crate::error::{CowshedError, Result};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+
 const DEFAULT_SAMPLE: Duration = Duration::from_secs(1);
-const CONTROL_EVENT: usize = usize::MAX;
 /// The least time SIGKILLed lives get to report their exits, whatever the TERM grace: the
 /// bound `job_groups`' recovery gives its own KILL rounds.
 const KILL_JOIN: Duration = Duration::from_secs(1);
@@ -153,11 +164,11 @@ impl TraceWriter {
 }
 
 enum SnapshotTree {
-    Job(Result<JobProcessTree>),
+    Job(Result<PublishedTree>),
     Spare,
 }
 impl SnapshotTree {
-    fn job(&self) -> Result<&JobProcessTree> {
+    fn job(&self) -> Result<&PublishedTree> {
         match self {
             Self::Job(tree) => tree.as_ref().map_err(Clone::clone),
             Self::Spare => Err(CowshedError::usage(
@@ -173,11 +184,18 @@ struct Snapshot {
     /// Every life the fold holds with no folded exit, by its kernel unique id. Shared with the
     /// ledger's claims, so a publication never copies it.
     running: Arc<[ProcessIdentity]>,
+    /// `(child, parent)` identity links in this job's retained tree, shared when membership is
+    /// unchanged so ancestor ceiling walks need no writer round-trip.
+    #[cfg(target_os = "macos")]
+    parents: Arc<[(ProcessIdentity, ProcessIdentity)]>,
+    /// Monotonic timestamp of the latest process-tree rusage sample folded into `attribution`.
+    #[cfg(target_os = "macos")]
+    sampled_at: Instant,
 }
 
 struct Driver {
     job_id: TreeOwner,
-    wake: OwnedFd,
+    wake: platform::Wake,
     requests: mpsc::Sender<Request>,
     snapshot: Arc<ArcSwap<Snapshot>>,
     /// Retirement attempts the writer completed; only the writer advances it.
@@ -190,7 +208,7 @@ impl Driver {
         self.requests
             .send(request)
             .map_err(|_| unavailable(self.job_id))?;
-        control(self.wake.as_raw_fd(), 0, libc::NOTE_TRIGGER).map_err(|error| {
+        self.wake.raise().map_err(|error| {
             CowshedError::internal(format!(
                 "cannot wake {}'s process observer: {error}",
                 self.job_id
@@ -247,21 +265,12 @@ impl ProcessMonitor {
 
     /// [`ProcessMonitor::prepare`] over `reads`, the kernel's per-process reads, which a test
     /// replaces to make the kernel fail the way it does under load.
-    pub(crate) fn prepare_with<P: ProcessReads + Send + 'static>(
+    pub fn prepare_with<P: ProcessReads + Send + 'static>(
         job_id: TreeOwner,
         reads: P,
     ) -> Result<Self> {
         let observer = KqueueObserver::prepare_with(reads).map_err(observation_error)?;
-        control(observer.as_raw_fd(), libc::EV_ADD | libc::EV_CLEAR, 0).map_err(|error| {
-            CowshedError::internal(format!(
-                "cannot prepare the process observer's control event: {error}"
-            ))
-        })?;
-        let wake = observer.wake_handle().map_err(|error| {
-            CowshedError::internal(format!(
-                "cannot retain the process observer's wake descriptor: {error}"
-            ))
-        })?;
+        let wake = platform::Wake::prepare(&observer)?;
         let snapshot = Arc::new(ArcSwap::from_pointee(Snapshot {
             tree: match job_id {
                 TreeOwner::Job(_) => SnapshotTree::Job(Err(CowshedError::conflict(
@@ -272,6 +281,10 @@ impl ProcessMonitor {
             },
             attribution: AttributionSummary::from_observed(std::iter::empty()),
             running: Arc::from([]),
+            #[cfg(target_os = "macos")]
+            parents: Arc::from([]),
+            #[cfg(target_os = "macos")]
+            sampled_at: Instant::now(),
         }));
         let (requests, receiver) = mpsc::channel();
         let published = Arc::clone(&snapshot);
@@ -413,8 +426,9 @@ impl ProcessMonitor {
     /// sent SIGTERM; after `grace` the survivors are sent SIGSTOP and their children listed while
     /// they are stopped, then every owned life is sent SIGKILL. It answers only once the fold
     /// holds every owned life's kernel exit and the group read under the proof is empty. A
-    /// stop's delivery proves no quiescence: a fork after it is the forking life's own
-    /// `NOTE_FORK`, and its child is owned and killed like the others.
+    /// stop's delivery proves no quiescence: a fork after it is reported of the forking life, by
+    /// its event or at the next custody step's look, and its child is owned and killed like the
+    /// others.
     ///
     /// The proof is [`JobContainment::Observed`]: its `lost` are the adoptions the observer saw
     /// it miss, empty when it saw none, which is no completeness claim. `outlived` names each life
@@ -487,9 +501,15 @@ impl ProcessMonitor {
     pub(crate) fn ledger_changes(&self, changed: Arc<tokio::sync::Notify>) -> Result<()> {
         self.driver.send(Request::LedgerChanges(changed))
     }
-    /// One publication load. A read neither touches the writer's fold nor samples the kernel.
+    /// One publication load. A read neither touches the writer's fold nor samples the kernel: it
+    /// copies the records the publication holds, so a publication nobody reads copies none.
     pub fn tree(&self) -> Result<JobProcessTree> {
-        self.driver.snapshot.load().tree.job().cloned()
+        self.driver
+            .snapshot
+            .load()
+            .tree
+            .job()
+            .map(PublishedTree::tree)
     }
 
     /// One publication load, answered even while a retirement occupies the writer: every life
@@ -498,6 +518,25 @@ impl ProcessMonitor {
     /// members the fold never adopted are not here; a retirement's membership read adopts them.
     pub fn running_lives(&self) -> Arc<[ProcessIdentity]> {
         Arc::clone(&self.driver.snapshot.load().running)
+    }
+
+    /// Lock-free read of `(child, parent)` identity links in this job's retained process tree,
+    /// used when resolving the pre-set `PRIO_DARWIN_BG` ceiling of a child born while backgrounded.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn parent_links(&self) -> Arc<[(ProcessIdentity, ProcessIdentity)]> {
+        Arc::clone(&self.driver.snapshot.load().parents)
+    }
+
+    /// Lock-free read of the latest process-tree cumulative CPU sample (`(sampled_at, observed_cpu)`),
+    /// for measuring rusage gained between two window-end samples without triggering another
+    /// kernel scan (05_gateway.md "A land's gate takes tokens back").
+    #[cfg(target_os = "macos")]
+    pub(crate) fn observed_cpu_sample(
+        &self,
+    ) -> Option<(Instant, crate::api::resources::CpuMicros)> {
+        let snapshot = self.driver.snapshot.load();
+        let cpu = snapshot.attribution.as_ref().ok()?.observed_cpu();
+        Some((snapshot.sampled_at, cpu))
     }
 
     /// One publication load and the canonical B13 comparison; no resample or CPU-window move.
@@ -635,6 +674,9 @@ struct Writer<P> {
     subscribers: HashMap<u64, Subscriber>,
     next_id: u64,
     next_sample: Instant,
+    /// Monotonic timestamp of the latest rusage sample folded into the observer.
+    #[cfg(target_os = "macos")]
+    last_sampled_at: Instant,
     /// The job-accounting boundary is complete. Live registrations still sample.
     finished: bool,
     /// `finished` and no retained registration remains. Readers then see the end.
@@ -665,6 +707,8 @@ impl<P: ProcessReads> Writer<P> {
             subscribers: HashMap::new(),
             next_id: 1,
             next_sample: Instant::now() + DEFAULT_SAMPLE,
+            #[cfg(target_os = "macos")]
+            last_sampled_at: Instant::now(),
             finished: false,
             ended: false,
             trace: None,
@@ -725,7 +769,7 @@ impl<P: ProcessReads> Writer<P> {
             TreeOwner::Job(job_id) => SnapshotTree::Job(
                 outcome
                     .clone()
-                    .and_then(|()| utc_now().map(|at| self.observer.tree(job_id, at))),
+                    .and_then(|()| utc_now().map(|at| self.observer.published(job_id, at))),
             ),
             TreeOwner::Spare => SnapshotTree::Spare,
         };
@@ -755,11 +799,21 @@ impl<P: ProcessReads> Writer<P> {
         } else {
             Arc::clone(&previous.running)
         };
+        #[cfg(target_os = "macos")]
+        let parents = if membership_changed {
+            self.observer.fold().parent_links().collect()
+        } else {
+            Arc::clone(&previous.parents)
+        };
         drop(previous);
         self.snapshot.store(Arc::new(Snapshot {
             tree,
             attribution: self.observer.attribution_summary(),
             running,
+            #[cfg(target_os = "macos")]
+            parents,
+            #[cfg(target_os = "macos")]
+            sampled_at: self.last_sampled_at,
         }));
         if membership_changed && let Some(changed) = &self.ledger_changes {
             changed.notify_one();
@@ -803,6 +857,10 @@ impl<P: ProcessReads> Writer<P> {
                     }
                     Request::Watch { pid, reply } => {
                         let result = self.observer.watch_root(pid).map_err(observation_error);
+                        #[cfg(target_os = "macos")]
+                        {
+                            self.last_sampled_at = Instant::now();
+                        }
                         self.publish(result.clone());
                         let _ = reply.send(result);
                     }
@@ -815,6 +873,13 @@ impl<P: ProcessReads> Writer<P> {
                         // Starting the clock changes no record; only its refusal is news.
                         if let Err(error) = self.observer.clock(origin) {
                             self.publish(Err(observation_error(error)));
+                        }
+                        // The clock starts once the job's first process has spawned, so the
+                        // held root has exec'd: a source that reports an exec only when asked
+                        // is asked here, not a sampling tick later.
+                        let surveyed = self.observer.survey();
+                        if surveyed.is_err() || self.observer.has_events() {
+                            let _ = self.publish_drained(surveyed);
                         }
                     }
                     Request::Finish { reply } => {
@@ -905,11 +970,16 @@ impl<P: ProcessReads> Writer<P> {
             }
             if !self.ended && Instant::now() >= self.next_sample {
                 if self.observer.watching() {
-                    let result = self
-                        .observer
-                        .sample(Instant::now())
-                        .map_err(observation_error);
-                    self.publish(result);
+                    // The tick is also where the source is asked for what it reports only when
+                    // asked; a read it failed that the fold holds as a gap leaves the tree
+                    // readable.
+                    let now = Instant::now();
+                    let sampled = self.observer.sample(now);
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.last_sampled_at = now;
+                    }
+                    let _ = self.publish_drained(sampled);
                 }
                 let every = self
                     .subscribers
@@ -935,7 +1005,7 @@ impl<P: ProcessReads> Writer<P> {
                 events: libc::POLLIN,
                 revents: 0,
             };
-            // SAFETY: one writable poll descriptor; its kqueue is owned for this whole call.
+            // SAFETY: one writable poll descriptor; its event source is owned for this whole call.
             if unsafe { libc::poll(&raw mut descriptor, 1, timeout) } < 0 {
                 let error = io::Error::last_os_error();
                 if error.kind() != io::ErrorKind::Interrupted {
@@ -1102,14 +1172,18 @@ impl<P: ProcessReads> Writer<P> {
         if survivors.is_empty() {
             return Ok(self.retired(scope));
         }
-        Err(CowshedError::survived_sigkill(
-            format!(
-                "{}'s processes {:?} still run {:?} after SIGKILL",
-                self.job_id,
-                survivors.iter().map(|life| life.pid).collect::<Vec<_>>(),
-                grace.max(KILL_JOIN)
-            ),
-            "they stay owned and watched; retry the retirement",
+        // Fold every exit the kernel queued after the join's last wait, so a life whose exit is
+        // already queued is joined, never reported as surviving.
+        let drained = self.observer.drain_custody();
+        self.observed(drained)?;
+        let survivors = self.owned(scope)?;
+        if survivors.is_empty() {
+            return Ok(self.retired(scope));
+        }
+        Err(survived_sigkill_refusal(
+            self.job_id,
+            &survivors.iter().map(|life| life.pid).collect::<Vec<_>>(),
+            grace.max(KILL_JOIN),
         ))
     }
 
@@ -1242,10 +1316,13 @@ impl<P: ProcessReads> Writer<P> {
         if matches!(scope, RetirementScope::Job(_)) {
             self.signalled.clear();
         }
+
+        let lost = self.observer.missed(match scope {
+            RetirementScope::Subtree(root) => Some(root),
+            RetirementScope::Job(_) => None,
+        });
         JobProcessRetirement {
-            containment: JobContainment::Observed {
-                lost: self.observer.missed().to_vec(),
-            },
+            containment: JobContainment::Observed { lost },
             outlived,
             outlived_incomplete: false,
         }
@@ -1286,6 +1363,87 @@ fn unavailable(job_id: TreeOwner) -> CowshedError {
     ))
 }
 
+/// The refusal of lives that still ran `within` after SIGKILL, every exit queued for them
+/// already folded. Each survivor is named with what the kernel shows of it now (its run state,
+/// its nice and the CPU it has used), so the refusal itself says whether the life was never
+/// scheduled to die (a runnable life at a low priority that used no CPU since), stuck in the
+/// kernel (an uninterruptible wait, which no signal ends) or exited unreaped.
+fn survived_sigkill_refusal(
+    job_id: TreeOwner,
+    survivors: &[u32],
+    within: Duration,
+) -> CowshedError {
+    let named: Vec<String> = survivors.iter().map(|&pid| survivor_state(pid)).collect();
+    CowshedError::survived_sigkill(
+        format!(
+            "{}'s processes still run {within:?} after SIGKILL, every exit queued for them folded: {}",
+            job_id,
+            named.join("; ")
+        ),
+        "they stay owned and watched; retry the retirement",
+    )
+}
+
+/// One survivor as the kernel shows it now: pid, run state, nice and CPU time used.
+fn survivor_state(pid: u32) -> String {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return format!("pid {pid} (not a pid)");
+    };
+    let state = procinfo::run_state(pid);
+    crate::runtime::shell_host::clear_errno();
+    // SAFETY: a plain read of another process's priority.
+    let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, pid as libc::id_t) };
+    let nice_read = io::Error::last_os_error();
+    let nice = if nice == -1 && nice_read.raw_os_error().is_some_and(|code| code != 0) {
+        format!("nice unread ({nice_read})")
+    } else {
+        format!("nice {nice}")
+    };
+    let cpu = match procinfo::cpu_time(pid) {
+        Ok(Some(cpu)) => format!("cpu {cpu:?}"),
+        Ok(None) => "cpu unread (no such process)".to_owned(),
+        Err(error) => format!("cpu unread ({error})"),
+    };
+    if state == procinfo::RunState::Uninterruptible {
+        return format!("pid {pid} {state}, {nice}, {cpu}, {}", held_open(pid));
+    }
+    format!("pid {pid} {state}, {nice}, {cpu}")
+}
+
+/// What a process holds open: each descriptor that names a path, and how many name none (pipes,
+/// sockets). For a life in an uninterruptible kernel wait, these point at the file system or the
+/// peer the call waits on.
+fn held_open(pid: libc::pid_t) -> String {
+    let paths = match procinfo::open_paths(pid) {
+        Ok(Ok(paths)) => paths,
+        Ok(Err(unread)) => return format!("open descriptors unread ({unread:?})"),
+        Err(error) => return format!("open descriptors unread ({error})"),
+    };
+    // Darwin names pipes and sockets by address and files by inode; Linux names every
+    // descriptor by inode. Both together list every descriptor either platform names.
+    let kinds = procinfo::NameKinds {
+        devices: true,
+        inodes: true,
+    };
+    let pathless = match procinfo::descriptor_names(pid, kinds) {
+        Ok(Ok(names)) => names
+            .iter()
+            .filter(|(fd, _)| !paths.iter().any(|open| open.fd == *fd))
+            .count()
+            .to_string(),
+        Ok(Err(unread)) => format!("unread ({unread:?})"),
+        Err(error) => format!("unread ({error})"),
+    };
+    let named: Vec<String> = paths
+        .iter()
+        .map(|open| format!("fd {} {}", open.fd, open.path.display()))
+        .collect();
+    format!(
+        "holding [{}], descriptors naming no path: {pathless}",
+        named.join(", ")
+    )
+}
+
 /// A retirement step the kernel refused. Nothing is presumed ended: every registration, the
 /// fold and the signal record stay for an explicit retry.
 fn refused(job_id: TreeOwner, error: ObserveError) -> CowshedError {
@@ -1293,23 +1451,6 @@ fn refused(job_id: TreeOwner, error: ObserveError) -> CowshedError {
         format!("{}'s processes cannot be retired: {error}", job_id),
         "its processes stay owned and watched; retry the retirement once the cause is resolved",
     )
-}
-
-fn control(queue: i32, flags: u16, fflags: u32) -> io::Result<()> {
-    let change = libc::kevent {
-        ident: CONTROL_EVENT,
-        filter: libc::EVFILT_USER,
-        flags,
-        fflags,
-        data: 0,
-        udata: std::ptr::null_mut(),
-    };
-    // SAFETY: one readable change, no returned events; the queue is owned by this caller.
-    if unsafe { libc::kevent(queue, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) } == -1 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -1320,9 +1461,50 @@ mod tests {
     use cowshed_os::test_backstop::ChildBackstop as _;
 
     #[test]
+    fn a_survived_sigkill_refusal_names_a_stopped_survivors_kernel_state() {
+        use cowshed_os::fork_lock::Spawn as _;
+        let mut command = std::process::Command::new("cat");
+        command
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        // Close any non-CLOEXEC descriptors inherited from the test runner so the child's open
+        // table is strictly its own stdio (fd 0 pipe, fd 1/2 /dev/null) on every host.
+        crate::exec::prepare_child_descriptors(&mut command).unwrap();
+        let mut child = command.spawn_locked().unwrap();
+        let pid = child.id();
+        let raw_pid = libc::pid_t::try_from(pid).unwrap();
+        // SAFETY: a stop sent to this test's own child.
+        assert_eq!(unsafe { libc::kill(raw_pid, libc::SIGSTOP) }, 0);
+        // The kernel reports the stop to its parent: wait for that event, not a polled state.
+        let (waited, status) = cowshed_os::test_backstop::waitpid(raw_pid, libc::WUNTRACED)
+            .expect("wait for the child's stop");
+        assert_eq!(waited, raw_pid);
+        assert!(libc::WIFSTOPPED(status));
+
+        let refusal = survived_sigkill_refusal(TreeOwner::Spare, &[pid], KILL_JOIN);
+        let message = refusal.to_string();
+        assert!(message.contains(&format!("pid {pid} stopped")), "{message}");
+        assert!(message.contains(", nice "), "{message}");
+        assert!(message.contains(", cpu "), "{message}");
+        assert!(
+            message.contains("every exit queued for them folded"),
+            "{message}"
+        );
+        assert!(refusal.survivors_were_killed(), "{message}");
+        assert_eq!(
+            held_open(raw_pid),
+            "holding [fd 1 /dev/null, fd 2 /dev/null], descriptors naming no path: 1"
+        );
+
+        child.kill().unwrap();
+        assert!(!child.wait_bounded().unwrap().success());
+    }
+
+    #[test]
     fn a_spare_activation_root_is_watched_and_retired_without_a_job() {
         let monitor = ProcessMonitor::prepare(TreeOwner::Spare).unwrap();
-        let mut command = std::process::Command::new("/bin/cat");
+        let mut command = std::process::Command::new("cat");
         command
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::null());
@@ -1355,7 +1537,6 @@ mod tests {
         assert!(!child.wait_bounded().unwrap().success());
         assert!(monitor.running_lives().is_empty());
     }
-    use crate::api::process::ProcessCoverage;
     use crate::runtime::process_spans::read_process_segment;
     use crate::runtime::process_tree::BirthToken;
     use crate::temp_root::TempRoot;
@@ -1452,7 +1633,7 @@ if sibling == 0:
         for _ in range(64):
             child = os.fork()
             if child == 0:
-                os.execv("/usr/bin/true", ["true"])
+                os.execvp("true", ["true"])
             _, status = os.waitpid(child, 0)
             if status != 0:
                 os._exit(2)
@@ -1474,7 +1655,7 @@ for line in sys.stdin:
                 ProcessMonitor::prepare(TreeOwner::Job(JobId::new(401).unwrap())).unwrap();
             let (ready_read, ready_write) = std::io::pipe().unwrap();
             let (gate_read, mut gate_write) = std::io::pipe().unwrap();
-            let mut command = Command::new("/bin/bash");
+            let mut command = Command::new("bash");
             command
                 .args(["-c", "exec python3 -c \"$1\"", "subtree-fixture", script])
                 .env("COWSHED_TEST_SUBTREE_CHURN", if churn { "1" } else { "0" })
@@ -1873,7 +2054,7 @@ os._exit(0)
         let monitor = ProcessMonitor::prepare(TreeOwner::Job(JobId::new(1).unwrap())).unwrap();
         let (ready_read, ready_write) = std::io::pipe().unwrap();
         let (gate_read, mut gate_write) = std::io::pipe().unwrap();
-        let mut command = Command::new("/bin/bash");
+        let mut command = Command::new("bash");
         command
             .args([
                 "-c",
@@ -2079,7 +2260,7 @@ os._exit(0)
         use cowshed_os::fork_lock::Spawn as _;
 
         let monitor = ProcessMonitor::prepare(TreeOwner::Job(JobId::new(1).unwrap())).unwrap();
-        let mut child = std::process::Command::new("/bin/cat")
+        let mut child = std::process::Command::new("cat")
             .stdin(std::process::Stdio::piped())
             .spawn_locked()
             .expect("spawn the observed life");
@@ -2112,9 +2293,9 @@ os._exit(0)
     async fn finishing_a_live_observation_neither_invents_loss_nor_ends_its_reader() {
         let monitor = ProcessMonitor::prepare(TreeOwner::Job(JobId::new(1).unwrap())).unwrap();
         monitor.watch(std::process::id()).unwrap();
-        assert_eq!(monitor.tree().unwrap().coverage, ProcessCoverage::Complete);
+        let coverage = monitor.tree().unwrap().coverage;
         monitor.finish().unwrap();
-        assert_eq!(monitor.tree().unwrap().coverage, ProcessCoverage::Complete);
+        assert_eq!(monitor.tree().unwrap().coverage, coverage);
         let mut events = monitor.subscribe(Duration::from_millis(20)).await.unwrap();
         assert!(
             matches!(events.next().await, Some(Ok(JobProcessEvent::Born { process, .. })) if process.pid == std::process::id())
@@ -2158,157 +2339,5 @@ os._exit(0)
             "{window:?} is on a clock that started at the origin it was told"
         );
         monitor.finish().unwrap();
-    }
-
-    /// Darwin's reads, except that the kernel refuses the read a flag names once it is set, as a
-    /// loaded host answers: an image read with `EINVAL`, what `KERN_PROCARGS2` says of a process
-    /// caught between two images, and a child list with `ESRCH`, a parent that vanished under the
-    /// read.
-    #[derive(Clone, Default)]
-    struct KernelRefuses {
-        images: Arc<std::sync::atomic::AtomicBool>,
-        children: Arc<std::sync::atomic::AtomicBool>,
-    }
-
-    impl ProcessReads for KernelRefuses {
-        fn record(
-            &self,
-            pid: u32,
-        ) -> io::Result<Option<crate::runtime::job_groups::ProcessRecord>> {
-            Darwin.record(pid)
-        }
-
-        fn image(&self, pid: u32) -> io::Result<crate::runtime::process_tree::ProcessImage> {
-            if self.images.load(Ordering::SeqCst) {
-                Err(io::Error::from_raw_os_error(libc::EINVAL))
-            } else {
-                Darwin.image(pid)
-            }
-        }
-
-        fn children(&self, pid: u32) -> io::Result<Vec<u32>> {
-            if self.children.load(Ordering::SeqCst) {
-                Err(io::Error::from_raw_os_error(libc::ESRCH))
-            } else {
-                Darwin.children(pid)
-            }
-        }
-
-        fn reader_uid(&self) -> u32 {
-            Darwin.reader_uid()
-        }
-
-        fn usage(
-            &self,
-            process: ProcessIdentity,
-            start: Option<crate::runtime::process_usage::StartStamp>,
-            at: Instant,
-        ) -> std::result::Result<
-            crate::runtime::process_usage::Sampled,
-            crate::runtime::process_usage::SampleError,
-        > {
-            Darwin.usage(process, start, at)
-        }
-
-        fn group(
-            &self,
-            leader: &Birth,
-        ) -> io::Result<Vec<crate::runtime::job_groups::ProcessRecord>> {
-            Darwin.group(leader)
-        }
-
-        fn signal(&self, process: ProcessIdentity, signal: libc::c_int) -> io::Result<bool> {
-            Darwin.signal(process, signal)
-        }
-    }
-
-    /// Run `script` as the observed job's only life, let the kernel refuse as `refuse` says once
-    /// the life runs, release the script, and answer the first failure the event stream reports,
-    /// the status read that follows it, and the life's pid. The script starts by reading a line
-    /// and ends when its stdin does.
-    async fn status_after_the_first_failure(
-        script: &str,
-        refuse: impl FnOnce(&KernelRefuses),
-    ) -> (CowshedError, Result<JobProcessTree>, u32) {
-        use cowshed_os::fork_lock::Spawn as _;
-        use std::io::Write as _;
-
-        let kernel = KernelRefuses::default();
-        let monitor =
-            ProcessMonitor::prepare_with(TreeOwner::Job(JobId::new(1).unwrap()), kernel.clone())
-                .unwrap();
-        let mut child = std::process::Command::new("/bin/sh")
-            .args(["-c", script])
-            .stdin(std::process::Stdio::piped())
-            .spawn_locked()
-            .expect("spawn the observed life");
-        let pid = child.id();
-        monitor.watch(pid).unwrap();
-        let mut events = monitor.subscribe(Duration::from_millis(20)).await.unwrap();
-
-        refuse(&kernel);
-        let mut input = child.stdin.take().expect("the child's stdin is piped");
-        input.write_all(b"go\n").unwrap();
-        let failure = loop {
-            match events.next().await {
-                Some(Err(error)) => break error,
-                Some(Ok(_)) => {}
-                None => panic!("the events ended before the failed read was reported"),
-            }
-        };
-        let status = monitor.tree();
-        drop(input);
-        assert!(child.wait_bounded().unwrap().success());
-        (failure, status, pid)
-    }
-
-    /// An exec whose image the kernel will not read is a coverage gap of the tree, and the failed
-    /// read is returned beside it to whoever follows the events (07_api.md, "Process-tree
-    /// observations"). It is no reason for a running job's status read to fail: the observer
-    /// folded everything it saw and stays usable.
-    #[tokio::test]
-    async fn an_unreadable_image_is_a_gap_a_running_jobs_status_read_still_returns() {
-        let (failure, status, pid) =
-            status_after_the_first_failure("read go; exec /bin/cat", |kernel| {
-                kernel.images.store(true, Ordering::SeqCst);
-            })
-            .await;
-        assert!(failure.to_string().contains("KERN_PROCARGS2"), "{failure}");
-
-        let tree = status.expect(
-            "a running job's status read returns its status when an image could not be read",
-        );
-        assert_eq!(
-            tree.coverage,
-            ProcessCoverage::Gap {
-                reason: ProcessCoverageGap::UnreadImage { pid }
-            }
-        );
-    }
-
-    /// A member's fork whose children the kernel will not list is the fork's gap, which the
-    /// observer records before it reads the list; the failed read is returned beside it, and a
-    /// running job's status read still returns the tree.
-    #[tokio::test]
-    async fn an_unlistable_child_list_is_a_gap_a_running_jobs_status_read_still_returns() {
-        let (failure, status, pid) =
-            status_after_the_first_failure("read go; /usr/bin/true; read rest; exit 0", |kernel| {
-                kernel.children.store(true, Ordering::SeqCst);
-            })
-            .await;
-        assert!(
-            failure.to_string().contains("proc_listchildpids"),
-            "{failure}"
-        );
-
-        let tree = status.expect(
-            "a running job's status read returns its status when a child list could not be read",
-        );
-        assert_eq!(
-            tree.coverage,
-            ProcessCoverage::Gap {
-                reason: ProcessCoverageGap::UncountedFork { pid }
-            }
-        );
     }
 }

@@ -4,12 +4,12 @@
 
 ```typescript
 import {
-  defineOpContext,
-  defineLogSchema,
-  S,
   defineFeatureFlags,
+  defineLogSchema,
+  defineOpContext,
   InMemoryFlagEvaluator,
   JsBufferStrategy,
+  S,
   TestTracer,
 } from '@smoothbricks/lmao';
 import { createTraceRoot } from '@smoothbricks/lmao/node';
@@ -322,7 +322,7 @@ class NotFound implements TaggedError<'NotFound'> {
 
   constructor(
     readonly resource: string,
-    readonly id: string
+    readonly id: string,
   ) {}
 }
 
@@ -573,7 +573,7 @@ without overrides is valid, so required dependencies belong in the setup functio
 **Basic usage with TestTracer:**
 
 ```typescript
-import { defineOpContext, defineLogSchema, S, JsBufferStrategy, TestTracer } from '@smoothbricks/lmao';
+import { defineLogSchema, defineOpContext, JsBufferStrategy, S, TestTracer } from '@smoothbricks/lmao';
 import { createTraceRoot } from '@smoothbricks/lmao/node';
 
 const opContext = defineOpContext({
@@ -637,7 +637,7 @@ export default {
           const table = convertSpanTreeToArrowTable(buf);
           await env.TRACES_QUEUE.send(table);
         }
-      })()
+      })(),
     );
 
     return result.isOk() ? result.value : new Response('Internal error', { status: 500 });
@@ -699,9 +699,9 @@ export const httpOps = defineOps({ request, get, post, put, delete: del });
 ### App Wiring Libraries
 
 ```typescript
+import { dbOps } from 'my-db-lib';
 // app/index.ts
 import { httpOps } from 'my-http-lib';
-import { dbOps } from 'my-db-lib';
 
 const { defineOp } = defineOpContext({
   logSchema: defineLogSchema({ request_id: S.category() }),
@@ -798,7 +798,7 @@ Ops support automatic retry for transient failures. Retry policy is embedded in 
 Use the `Transient()` factory with a default retry policy:
 
 ```typescript
-import { Transient, exponentialBackoff, fixedDelay } from '@smoothbricks/lmao/errors/Transient';
+import { exponentialBackoff, fixedDelay, Transient } from '@smoothbricks/lmao/errors/Transient';
 
 // Define transient error codes with retry policies
 const SERVICE_UNAVAILABLE = Transient<{ service: string }>('SERVICE_UNAVAILABLE', exponentialBackoff(5));

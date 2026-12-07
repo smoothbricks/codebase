@@ -16,32 +16,36 @@ use tokio::sync::oneshot;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod created_volume;
 mod keychain;
+
+use created_volume::{CreatedMountState, attest_created_apfs_info, parse_created_apfs_identifier};
 
 use super::super::{
     APFS_BUILD_CACHE_VOLUME, APFS_CACHES_VOLUME, APFS_STORE_VOLUME, ApfsProvisionKind,
     ApfsVolumeProvision, BUILD_CACHE_MOUNTPOINT, BlockingLane, BootstrapEvidence,
     BootstrapExecutionError, BootstrapHost, BootstrapPlan, BuildCacheAdoption, CanonicalRoots,
-    CreatedMountState, DISKUTIL, ExistingStorage, HostCommand, HostCommandFailure,
-    HostCommandOutput, HostError, HostOperation, MOUNT_SERVICE_PLIST, MountpointState,
-    RETIRED_CACHES_MOUNTPOINT, SelectedSubstrate, StatFsEvidence, SubstrateKind, TokioBlockingLane,
-    VOLUME_MARKER_FILE, ValidatedHostStorage, VolumeMarker, VolumeRole, attest_created_apfs_info,
-    execute_bootstrap_operation, parse_created_apfs_identifier, plan_apfs_build_cache,
-    plan_bootstrap, require_mounted_marker, select_substrate,
+    DISKUTIL, ExistingStorage, HostCommand, HostCommandFailure, HostCommandOutput, HostError,
+    HostOperation, MOUNT_SERVICE_PLIST, MountpointState, RETIRED_CACHES_MOUNTPOINT,
+    SelectedSubstrate, StatFsEvidence, SubstrateKind, TokioBlockingLane, VOLUME_MARKER_FILE,
+    ValidatedHostStorage, VolumeMarker, VolumeRole, execute_bootstrap_operation,
+    plan_apfs_build_cache, plan_bootstrap, require_mounted_marker, select_substrate,
 };
 use super::shared::{
     CachesVolume, FstabOutcome, HostAction, HostActionOutcome, HostActionResult, HostSetupPlan,
     HostSetupReport, HostUninstallPlan, NativeBootstrapError, NativeBootstrapMode,
     PIN_FSTAB_ACTION, SystemBootstrapHost, UninstallFstabOutcome, UninstallReport,
-    UninstallServiceOutcome, VolumeOutcome, VolumeState, execute_native_bootstrap_plan,
-    existing_host_storage_error, platform_host_error, provision_volumes_action,
-    setup_execution_error, write_marker_action,
+    UninstallServiceOutcome, VolumeOutcome, VolumeState, ZfsRootSetup,
+    execute_native_bootstrap_plan, existing_host_storage_error, platform_host_error,
+    provision_volumes_action, setup_execution_error, working_directory_declaration,
+    write_marker_action,
 };
 use crate::error::CowshedError;
 use crate::storage::apfs::native::{KernelMountSource, SystemKernelMountSource};
 use crate::storage::fstab::{COWSHED_FSTAB_TAG, FstabPin, build_fstab};
-use crate::storage::host_config::{
-    BUILD_CACHE_PARENT, HostConfig, MACOS_MOUNT_PREFIX, macos_mount_root,
+use crate::storage::host_config::HostConfig;
+use crate::storage::host_config::macos::{
+    BUILD_CACHE_PARENT, MACOS_MOUNT_PREFIX, macos_mount_root,
 };
 use cowshed_apfs::mounts::KernelMountSnapshot;
 use cowshed_apfs::{
@@ -58,6 +62,13 @@ const MKDIR: &str = "/bin/mkdir";
 const RM: &str = "/bin/rm";
 const RMDIR: &str = "/bin/rmdir";
 const CHOWN: &str = "/usr/sbin/chown";
+const MV: &str = "/bin/mv";
+const CHMOD: &str = "/bin/chmod";
+const VISUDO: &str = "/usr/sbin/visudo";
+/// The root helper's file name, in the build and in the system directory.
+const ROOT_HELPER: &str = "cowshed-helper";
+/// The `zfs` OpenZFS for macOS installs, run by setup's authorization session to create a root.
+const ZFS_EXECUTABLE: &str = "/usr/local/zfs/bin/zfs";
 const AUTHORIZED_OUTPUT_LIMIT: usize = 1024 * 1024;
 const PRIVILEGED_SHELL: &str = "/bin/sh";
 /// POSIX `sh -c` body. `$0` is the absolute tool, `$@` its argv.
@@ -272,7 +283,19 @@ impl BootstrapHost for AuthorizedBootstrapHost {
             // that owned command, never authority to signal a system daemon.
             arbitration_probe(HostNamespace::Production, device)?;
         }
-        if [DISKUTIL, INSTALL, LAUNCHCTL, RM, SECURITY].contains(&command.program()) {
+        if [
+            CHMOD,
+            DISKUTIL,
+            INSTALL,
+            LAUNCHCTL,
+            MV,
+            RM,
+            SECURITY,
+            VISUDO,
+            ZFS_EXECUTABLE,
+        ]
+        .contains(&command.program())
+        {
             return self.session()?.execute(command);
         }
         SystemBootstrapHost.run_command(command)
@@ -1237,6 +1260,8 @@ fn setup_requires_authorization(snapshot: &SetupSnapshot) -> bool {
             action,
             HostAction::EncryptVolume { .. }
                 | HostAction::InstallMountService { .. }
+                | HostAction::InstallRootHelper { .. }
+                | HostAction::CreateRoot { .. }
                 | HostAction::DeleteVolume { .. }
         )
     }) || snapshot
@@ -1269,7 +1294,9 @@ fn action_volume_name(action: &HostAction) -> Option<&str> {
         HostAction::PinFstab { .. }
         | HostAction::EnsureMountRoot { .. }
         | HostAction::ReclaimStubs { .. }
-        | HostAction::InstallMountService { .. } => None,
+        | HostAction::InstallMountService { .. }
+        | HostAction::InstallRootHelper { .. }
+        | HostAction::CreateRoot { .. } => None,
     }
 }
 
@@ -1679,6 +1706,421 @@ fn install_mount_service_with(
     result
 }
 
+/// Where the root helper and its sudoers entry are installed, and the owner they must have once
+/// installed: the root-owned system directory, the drop-in directory `sudo` reads, and root.
+struct RootHelperTarget {
+    directory: PathBuf,
+    sudoers: PathBuf,
+    owner: u32,
+    /// Where this user writes the entry before root installs it: root reads it from there.
+    scratch: PathBuf,
+}
+
+impl RootHelperTarget {
+    fn system() -> Self {
+        Self {
+            directory: PathBuf::from(cowshed_helper::host::SYSTEM_DIRECTORY),
+            sudoers: PathBuf::from(crate::storage::directory::SUDOERS_DROP_INS),
+            owner: 0,
+            scratch: PathBuf::from("/private/tmp"),
+        }
+    }
+}
+
+/// The action that installs the build's root helper for the roots in `roots`, when there are any:
+/// a host whose helper is proven plans nothing, so its setup asks for no authorization.
+fn root_helper_action(
+    roots: Vec<String>,
+    helper: PathBuf,
+    sha256: String,
+    uid: u32,
+) -> Option<HostAction> {
+    (!roots.is_empty()).then_some(HostAction::InstallRootHelper {
+        roots,
+        helper,
+        sha256,
+        uid,
+    })
+}
+
+/// Plan the root helper's install (09_substrates.md, "Install and privilege"): only for a build
+/// that carries a helper, and only when a ZFS root that names the user is not yet served by the
+/// system directory's copy of exactly that helper, admitted by `sudo -n -k`. Reads only.
+/// Set up the ZFS root that serves the user (01b_zfs.md, "One pool, one root"), as
+/// [`crate::storage::bootstrap::zfs_root::root_steps`] decides from what is read: a named root
+/// that does not exist is planned as [`HostAction::CreateRoot`] in setup's authorization, an
+/// existing one is taken, and a wrong one refuses with its remedy before anything changes.
+/// Answers the roots it plans to create.
+fn add_zfs_root_actions(
+    snapshot: &mut SetupSnapshot,
+    zfs_root: &ZfsRootSetup,
+) -> Result<Vec<String>, NativeBootstrapError> {
+    use crate::storage::bootstrap::zfs_root::{named_parent, root_steps};
+    let ZfsRootSetup::Setup { parent } = zfs_root else {
+        return Ok(Vec::new());
+    };
+    if !crate::storage::directory::zfs_installed() {
+        return Ok(Vec::new());
+    }
+    let declared = working_directory_declaration()?;
+    let named = named_parent(
+        parent.as_deref(),
+        declared
+            .as_ref()
+            .map(crate::storage::bootstrap::SubstrateConfig::parent),
+    )?;
+    let serving = match named {
+        Some(_) => Vec::new(),
+        None => crate::storage::directory::roots_naming_caller().map_err(zfs_read_error)?,
+    };
+    // SAFETY: reads this process's real uid.
+    let uid = unsafe { libc::getuid() };
+    let steps = root_steps(true, named.as_ref(), &serving, uid, true, |root| {
+        crate::storage::directory::root_evidence(root, true)
+    })
+    .map_err(zfs_read_error)?;
+    let (actions, created) = root_actions(steps)?;
+    snapshot.actions.extend(actions);
+    Ok(created)
+}
+
+fn zfs_read_error(error: crate::storage::apfs::ApfsStorageError) -> NativeBootstrapError {
+    NativeBootstrapError::Host(HostError::new(error.to_string()))
+}
+
+/// The actions setup takes for the root decision's `steps`, and the roots they create: a create
+/// step is its [`HostAction::CreateRoot`], a refusal ends setup with its remedy before anything
+/// changes, and every other step plans nothing.
+fn root_actions(
+    steps: Vec<crate::storage::bootstrap::zfs_root::RootStep>,
+) -> Result<(Vec<HostAction>, Vec<String>), NativeBootstrapError> {
+    use crate::storage::bootstrap::zfs_root::{RootStep, create_command};
+    let mut actions = Vec::new();
+    let mut created = Vec::new();
+    for step in &steps {
+        match step {
+            RootStep::Nothing | RootStep::NameAPool | RootStep::Take { .. } => {}
+            RootStep::Create { root, .. } => {
+                let command = create_command(step).expect("a create step spells its command");
+                actions.push(HostAction::CreateRoot {
+                    root: root.clone(),
+                    command,
+                });
+                created.push(root.clone());
+            }
+            RootStep::Refuse { root, why, remedy } => {
+                return Err(NativeBootstrapError::ZfsRoot {
+                    root: root.clone(),
+                    why: why.clone(),
+                    remedy: remedy.clone(),
+                });
+            }
+        }
+    }
+    Ok((actions, created))
+}
+
+/// Create the root `root` with `command`, `zfs create -o … <root>` as the decision spelled it, run
+/// by `host`, setup's authorization session, as the `zfs` OpenZFS for macOS installs; then read it
+/// back with `evidence` as `uid`'s: nothing trusts a root the decision would not take.
+fn create_zfs_root_with<E: std::fmt::Display>(
+    host: &dyn BootstrapHost,
+    root: &str,
+    command: &[String],
+    uid: u32,
+    evidence: impl FnMut(
+        &cowshed_helper::name::Root,
+    ) -> Result<crate::storage::bootstrap::zfs_root::RootEvidence, E>,
+) -> Result<(), HostError> {
+    use crate::storage::bootstrap::zfs_root::{RootStep, root_steps};
+    let parsed = cowshed_helper::name::Root::parse(root)
+        .map_err(|error| HostError::new(format!("{root}: {error}")))?;
+    let arguments = command
+        .get(1..)
+        .filter(|arguments| arguments.last().map(String::as_str) == Some(root))
+        .ok_or_else(|| HostError::new(format!("{command:?} does not create {root}")))?;
+    required_host_command(
+        host,
+        HostCommand::new(ZFS_EXECUTABLE, arguments.iter().map(String::as_str)),
+    )?;
+    let steps = root_steps(true, Some(&parsed), &[], uid, true, evidence)
+        .map_err(|error| HostError::new(format!("read back {root}: {error}")))?;
+    match steps.as_slice() {
+        [RootStep::Take { .. }] => Ok(()),
+        [RootStep::Refuse { why, .. }] => Err(HostError::new(format!(
+            "the root {root} setup created reads back wrong: {why}"
+        ))),
+        other => Err(HostError::new(format!(
+            "the root {root} setup created reads back as {other:?}"
+        ))),
+    }
+}
+
+async fn create_zfs_root(
+    host: Arc<dyn BootstrapHost>,
+    root: String,
+    command: Vec<String>,
+) -> Result<(), CowshedError> {
+    tokio::task::spawn_blocking(move || {
+        // SAFETY: reads this process's real uid.
+        let uid = unsafe { libc::getuid() };
+        create_zfs_root_with(host.as_ref(), &root, &command, uid, |root| {
+            crate::storage::directory::root_evidence(root, true)
+        })
+    })
+    .await
+    .map_err(|error| {
+        setup_execution_error(
+            NativeBootstrapError::Execution(BootstrapExecutionError::BlockingLane(
+                error.to_string(),
+            )),
+            "cowshed setup",
+        )
+    })?
+    .map_err(NativeBootstrapError::Host)
+    .map_err(|error| setup_execution_error(error, "cowshed setup"))
+}
+fn add_root_helper_action(
+    snapshot: &mut SetupSnapshot,
+    created: &[String],
+) -> Result<(), NativeBootstrapError> {
+    let Some(helper) = crate::storage::directory::build_root_helper() else {
+        return Ok(());
+    };
+    let sha256 = crate::storage::directory::file_sha256(&helper).map_err(|source| {
+        NativeBootstrapError::Host(host_io_error(
+            "hash the build's root helper",
+            &helper,
+            source,
+        ))
+    })?;
+    let roots = crate::storage::directory::roots_awaiting_root_helper(&sha256, created)
+        .map_err(|error| NativeBootstrapError::Host(HostError::new(error.to_string())))?;
+    // SAFETY: reads this process's real uid.
+    let uid = unsafe { libc::getuid() };
+    snapshot
+        .actions
+        .extend(root_helper_action(roots, helper, sha256, uid));
+    Ok(())
+}
+
+/// `path` is a regular file, not a link, owned by `owner` with exactly `mode`: what a root-owned
+/// install leaves, which no user can change after it.
+fn require_installed_file(path: &Path, owner: u32, mode: u32) -> Result<(), HostError> {
+    let metadata =
+        fs::symlink_metadata(path).map_err(|source| host_io_error("inspect", path, source))?;
+    if !metadata.file_type().is_file()
+        || metadata.uid() != owner
+        || metadata.mode() & 0o7777 != mode
+    {
+        return Err(HostError::new(format!(
+            "{} is not a regular file owned by uid {owner} with mode {mode:o} (uid {}, mode {:o})",
+            path.display(),
+            metadata.uid(),
+            metadata.mode() & 0o7777
+        )));
+    }
+    Ok(())
+}
+
+/// Install the build's root helper and the sudoers entry that admits exactly its bytes for `uid`
+/// (09_substrates.md, "Install and privilege"), each through `host`'s privileged commands. Nothing
+/// a user can write after the authorization is trusted: each file is staged under a name the
+/// system ignores, read back once it is root's and refused unless it is exactly what was planned
+/// (the helper by `sha256`, the entry byte for byte), and only then renamed into effect. `visudo`
+/// checks the entry's syntax before that rename.
+fn install_root_helper_with(
+    host: &dyn BootstrapHost,
+    target: &RootHelperTarget,
+    helper: &Path,
+    sha256: &str,
+    uid: u32,
+) -> Result<(), HostError> {
+    let directory = path_argument(&target.directory)?;
+    required_host_command(
+        host,
+        HostCommand::new(
+            INSTALL,
+            [
+                "-d",
+                "-o",
+                "root",
+                "-g",
+                "wheel",
+                "-m",
+                "755",
+                directory.as_str(),
+            ],
+        ),
+    )?;
+    let installed = target.directory.join(ROOT_HELPER);
+    let staged = target.directory.join(format!("{ROOT_HELPER}.new"));
+    let staged_argument = path_argument(&staged)?;
+    required_host_command(
+        host,
+        HostCommand::new(
+            INSTALL,
+            [
+                "-o",
+                "root",
+                "-g",
+                "wheel",
+                "-m",
+                "555",
+                path_argument(helper)?.as_str(),
+                staged_argument.as_str(),
+            ],
+        ),
+    )?;
+    let verified = require_installed_file(&staged, target.owner, 0o555).and_then(|()| {
+        let digest = crate::storage::directory::file_sha256(&staged)
+            .map_err(|source| host_io_error("hash the staged root helper", &staged, source))?;
+        if digest == sha256 {
+            Ok(())
+        } else {
+            Err(HostError::new(format!(
+                "the root helper staged at {} hashes to {digest}, not the {sha256} setup was authorized for",
+                staged.display()
+            )))
+        }
+    });
+    if let Err(error) = verified {
+        required_host_command(host, HostCommand::new(RM, ["-f", staged_argument.as_str()]))?;
+        return Err(error);
+    }
+    required_host_command(
+        host,
+        HostCommand::new(
+            MV,
+            [
+                "-f",
+                staged_argument.as_str(),
+                path_argument(&installed)?.as_str(),
+            ],
+        ),
+    )?;
+
+    let entry =
+        crate::storage::directory::sudoers_entry(uid, sha256, &installed).ok_or_else(|| {
+            HostError::new(format!(
+                "{} cannot be spelled as a sudoers command",
+                installed.display()
+            ))
+        })?;
+    let entry = format!("{entry}\n");
+    let drop_in = target.sudoers.join(format!("{ROOT_HELPER}-{uid}"));
+    // A name with a `.` is one `sudo` passes over, so the staged entry is in force only once renamed.
+    let staged = target.sudoers.join(format!("{ROOT_HELPER}-{uid}.new"));
+    let staged_argument = path_argument(&staged)?;
+    let temporary = target
+        .scratch
+        .join(format!("cowshed-sudoers-{}", Uuid::new_v4()));
+    let written = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&temporary)
+            .map_err(|source| {
+                host_io_error("create temporary sudoers entry", &temporary, source)
+            })?;
+        file.write_all(entry.as_bytes())
+            .map_err(|source| host_io_error("write temporary sudoers entry", &temporary, source))?;
+        file.sync_all()
+            .map_err(|source| host_io_error("sync temporary sudoers entry", &temporary, source))?;
+        // Readable while staged, so the read-back needs no privilege; 0440 once checked.
+        required_host_command(
+            host,
+            HostCommand::new(
+                INSTALL,
+                [
+                    "-o",
+                    "root",
+                    "-g",
+                    "wheel",
+                    "-m",
+                    "444",
+                    path_argument(&temporary)?.as_str(),
+                    staged_argument.as_str(),
+                ],
+            ),
+        )
+    })();
+    let removed = fs::remove_file(&temporary);
+    written?;
+    removed
+        .map_err(|source| host_io_error("remove temporary sudoers entry", &temporary, source))?;
+    let activated = require_installed_file(&staged, target.owner, 0o444)
+        .and_then(|()| {
+            let staged_bytes = fs::read(&staged).map_err(|source| {
+                host_io_error("read the staged sudoers entry", &staged, source)
+            })?;
+            if staged_bytes == entry.as_bytes() {
+                Ok(())
+            } else {
+                Err(HostError::new(format!(
+                    "the sudoers entry staged at {} is not the one setup was authorized for",
+                    staged.display()
+                )))
+            }
+        })
+        .and_then(|()| {
+            required_host_command(
+                host,
+                HostCommand::new(VISUDO, ["-cf", staged_argument.as_str()]),
+            )
+        })
+        .and_then(|()| {
+            required_host_command(
+                host,
+                HostCommand::new(CHMOD, ["440", staged_argument.as_str()]),
+            )
+        });
+    if let Err(error) = activated {
+        required_host_command(host, HostCommand::new(RM, ["-f", staged_argument.as_str()]))?;
+        return Err(error);
+    }
+    required_host_command(
+        host,
+        HostCommand::new(
+            MV,
+            [
+                "-f",
+                staged_argument.as_str(),
+                path_argument(&drop_in)?.as_str(),
+            ],
+        ),
+    )
+}
+
+async fn install_root_helper(
+    host: Arc<dyn BootstrapHost>,
+    helper: PathBuf,
+    sha256: String,
+    uid: u32,
+) -> Result<(), CowshedError> {
+    tokio::task::spawn_blocking(move || {
+        install_root_helper_with(
+            host.as_ref(),
+            &RootHelperTarget::system(),
+            &helper,
+            &sha256,
+            uid,
+        )
+    })
+    .await
+    .map_err(|error| {
+        setup_execution_error(
+            NativeBootstrapError::Execution(BootstrapExecutionError::BlockingLane(
+                error.to_string(),
+            )),
+            "cowshed setup",
+        )
+    })?
+    .map_err(NativeBootstrapError::Host)
+    .map_err(|error| setup_execution_error(error, "cowshed setup"))
+}
+
 async fn install_mount_service(
     snapshot: &SetupSnapshot,
     host: Arc<dyn BootstrapHost>,
@@ -1774,6 +2216,15 @@ async fn execute_snapshot_actions(
                     .collect::<Vec<_>>();
                 execute_setup_operations(&operations, Arc::clone(&host)).await
             }
+            HostAction::CreateRoot { root, command } => {
+                create_zfs_root(Arc::clone(&host), root.clone(), command.clone()).await
+            }
+            HostAction::InstallRootHelper {
+                helper,
+                sha256,
+                uid,
+                ..
+            } => install_root_helper(Arc::clone(&host), helper.clone(), sha256.clone(), *uid).await,
             HostAction::InstallMountService { .. } => {
                 install_mount_service(snapshot, Arc::clone(&host)).await
             }
@@ -1886,8 +2337,10 @@ async fn gather_setup_snapshot(
     home: &Path,
     host: Arc<dyn BootstrapHost>,
     caches_volume: CachesVolume,
+    zfs_root: &ZfsRootSetup,
 ) -> Result<SetupSnapshot, NativeBootstrapError> {
     let home = home.to_owned();
+    let zfs_root = zfs_root.clone();
     tokio::task::spawn_blocking(move || {
         let existing_fstab = read_fstab_text().map_err(NativeBootstrapError::Host)?;
         let mut source = SystemEvidenceSource {
@@ -1897,6 +2350,8 @@ async fn gather_setup_snapshot(
             prepare_setup_snapshot(&mut source, &home, &existing_fstab, caches_volume)?;
         add_mount_root_action(&mut snapshot)?;
         add_mount_service_action(&mut snapshot)?;
+        let created = add_zfs_root_actions(&mut snapshot, &zfs_root)?;
+        add_root_helper_action(&mut snapshot, &created)?;
         Ok(snapshot)
     })
     .await
@@ -1908,11 +2363,13 @@ async fn gather_setup_snapshot(
 pub async fn plan_host_setup(
     home: &Path,
     caches_volume: CachesVolume,
+    zfs_root: &ZfsRootSetup,
 ) -> crate::Result<HostSetupPlan> {
     {
-        let snapshot = gather_setup_snapshot(home, Arc::new(SystemBootstrapHost), caches_volume)
-            .await
-            .map_err(existing_host_storage_error)?;
+        let snapshot =
+            gather_setup_snapshot(home, Arc::new(SystemBootstrapHost), caches_volume, zfs_root)
+                .await
+                .map_err(existing_host_storage_error)?;
         Ok(HostSetupPlan::new(
             host_setup_actions(&snapshot),
             snapshot.volumes.clone(),
@@ -1924,11 +2381,13 @@ pub async fn plan_host_setup(
 pub async fn execute_host_setup(
     home: &Path,
     caches_volume: CachesVolume,
+    zfs_root: &ZfsRootSetup,
 ) -> crate::Result<HostSetupReport> {
     {
-        let initial = gather_setup_snapshot(home, Arc::new(SystemBootstrapHost), caches_volume)
-            .await
-            .map_err(existing_host_storage_error)?;
+        let initial =
+            gather_setup_snapshot(home, Arc::new(SystemBootstrapHost), caches_volume, zfs_root)
+                .await
+                .map_err(existing_host_storage_error)?;
         let authorized = setup_requires_authorization(&initial);
         let host: Arc<dyn BootstrapHost> = if authorized {
             let session = tokio::task::spawn_blocking(MacAuthorizationSession::acquire)
@@ -1971,7 +2430,9 @@ pub async fn execute_host_setup(
         let fstab = if needs_post_evidence {
             // A retired volume is gone by now; the host is re-read as it stands.
             let post =
-                match gather_setup_snapshot(home, Arc::clone(&host), CachesVolume::Keep).await {
+                match gather_setup_snapshot(home, Arc::clone(&host), CachesVolume::Keep, zfs_root)
+                    .await
+                {
                     Ok(post) => post,
                     Err(error) => {
                         let error = setup_execution_error(error, "cowshed setup");
@@ -8677,6 +9138,563 @@ UUID=CACHES /private/cowshed/caches apfs rw # cowshed created volume labelled co
         assert!(matches!(snapshot.fstab, PlannedFstab::AlreadyCurrent));
     }
 
+    //#region smoo/cowshed!n/macos-root-helper-authorization
+    /// A host whose root helper is proven plans no helper action, so a second setup asks for no
+    /// authorization; one awaiting the helper plans exactly that action, and it alone asks.
+    #[test]
+    fn the_root_helper_is_planned_and_authorized_only_while_it_is_unproven() {
+        let mut first_source = healthy_existing_source();
+        let first = prepare_setup_snapshot(
+            &mut first_source,
+            Path::new("/Users/alice"),
+            "",
+            CachesVolume::Keep,
+        )
+        .expect("pin plan");
+        let PlannedFstab::NeedsPin(pins) = first.fstab else {
+            panic!("empty fstab must need pins");
+        };
+        let current = build_fstab("", &pins).expect("desired fstab");
+        let mut source = healthy_existing_source();
+        let mut snapshot = prepare_setup_snapshot(
+            &mut source,
+            Path::new("/Users/alice"),
+            &current,
+            CachesVolume::Keep,
+        )
+        .expect("healthy setup plan");
+        let helper = PathBuf::from("/build/cowshed-helper");
+
+        snapshot.actions.extend(root_helper_action(
+            Vec::new(),
+            helper.clone(),
+            "ab".into(),
+            501,
+        ));
+        assert_eq!(host_setup_actions(&snapshot), Vec::<HostAction>::new());
+        assert!(!setup_requires_authorization(&snapshot));
+
+        let roots = vec![String::from("tank/cowshed")];
+        snapshot.actions.extend(root_helper_action(
+            roots.clone(),
+            helper.clone(),
+            "ab".into(),
+            501,
+        ));
+        assert_eq!(
+            host_setup_actions(&snapshot),
+            vec![HostAction::InstallRootHelper {
+                roots,
+                helper,
+                sha256: "ab".into(),
+                uid: 501,
+            }]
+        );
+        assert!(setup_requires_authorization(&snapshot));
+    }
+
+    /// Runs the helper install's privileged commands as this user in a scratch tree: `install`
+    /// without root's owner and group, `visudo` answering as told, and `tamper` overwriting a
+    /// file the moment `install` puts it at that path, as a writer racing the install would.
+    struct RootHelperInstallHost {
+        commands: Mutex<Vec<HostCommand>>,
+        visudo_accepts: bool,
+        declined: bool,
+        tamper: Option<(PathBuf, Vec<u8>)>,
+    }
+
+    impl RootHelperInstallHost {
+        fn new() -> Self {
+            Self {
+                commands: Mutex::new(Vec::new()),
+                visudo_accepts: true,
+                declined: false,
+                tamper: None,
+            }
+        }
+
+        fn programs(&self) -> Vec<String> {
+            self.commands
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|command| command.program().to_owned())
+                .collect()
+        }
+    }
+
+    impl BootstrapHost for RootHelperInstallHost {
+        fn verify_zfs_delegation(&self, _pool: &str, _root: &str) -> Result<(), HostError> {
+            unreachable!("the helper install reads no dataset")
+        }
+
+        fn inspect_mountpoint(&self, _path: &Path) -> Result<MountpointState, HostError> {
+            unreachable!("the helper install inspects no mountpoint")
+        }
+
+        fn create_dir_all(&self, _path: &Path) -> Result<(), HostError> {
+            unreachable!("the helper install makes its directory with privileged install")
+        }
+
+        fn reclaim_mountpoint(&self, _path: &Path) -> Result<(), HostError> {
+            unreachable!("the helper install reclaims nothing")
+        }
+
+        fn run_command(&self, command: &HostCommand) -> Result<HostCommandOutput, HostError> {
+            self.commands.lock().unwrap().push(command.clone());
+            if self.declined {
+                return Err(HostError::authorization_denied(
+                    "preauthorize privileged execution was declined",
+                ));
+            }
+            if command.program() == VISUDO {
+                return Ok(if self.visudo_accepts {
+                    HostCommandOutput::default()
+                } else {
+                    HostCommandOutput::failure_with_streams(
+                        cowshed_os::process::ProcessStatus::Exit(1),
+                        Vec::new(),
+                        b">>> sudoers: syntax error".to_vec(),
+                    )
+                });
+            }
+            let mut arguments = command.args().to_vec();
+            if command.program() == INSTALL {
+                arguments
+                    .retain(|argument| !["-o", "root", "-g", "wheel"].contains(&argument.as_str()));
+            }
+            use cowshed_os::test_backstop::CommandBackstop as _;
+            let output = Command::new(command.program())
+                .args(&arguments)
+                .output_bounded()
+                .expect("the command runs");
+            if command.program() == INSTALL
+                && let Some((path, bytes)) = &self.tamper
+                && arguments.last().map(PathBuf::from).as_ref() == Some(path)
+            {
+                let mode = fs::metadata(path).unwrap().permissions();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+                fs::write(path, bytes).unwrap();
+                fs::set_permissions(path, mode).unwrap();
+            }
+            Ok(if output.status.success() {
+                HostCommandOutput::success(output.stdout)
+            } else {
+                HostCommandOutput::failure_with_streams(
+                    cowshed_os::process::ProcessStatus::Exit(output.status.code().unwrap_or(1)),
+                    output.stdout,
+                    output.stderr,
+                )
+            })
+        }
+
+        fn provision_apfs_volumes(
+            &self,
+            _container: &str,
+            _volumes: &[ApfsVolumeProvision],
+        ) -> Result<(), HostError> {
+            unreachable!("the helper install provisions no volume")
+        }
+
+        fn write_file_atomic(&self, _path: &Path, _contents: &[u8]) -> Result<(), HostError> {
+            unreachable!("the helper install writes through privileged install")
+        }
+
+        fn pin_volumes_in_fstab(&self, _pins: &[FstabPin]) -> Result<(), HostError> {
+            unreachable!("the helper install pins nothing")
+        }
+    }
+
+    /// A build's helper and a scratch system directory and drop-in directory owned by this user.
+    struct RootHelperScene {
+        root: PathBuf,
+        helper: PathBuf,
+        sha256: String,
+        target: RootHelperTarget,
+        uid: u32,
+    }
+
+    impl RootHelperScene {
+        fn new(name: &str) -> Self {
+            let root = std::env::temp_dir()
+                .join(format!("cowshed-root-helper-{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("build")).unwrap();
+            fs::create_dir_all(root.join("sudoers.d")).unwrap();
+            let helper = root.join("build").join(ROOT_HELPER);
+            fs::write(&helper, b"#!/bin/sh\n# the authorized helper\n").unwrap();
+            let sha256 = crate::storage::directory::file_sha256(&helper).unwrap();
+            // SAFETY: reads this process's real uid.
+            let uid = unsafe { libc::getuid() };
+            let target = RootHelperTarget {
+                directory: root.join("system"),
+                sudoers: root.join("sudoers.d"),
+                owner: uid,
+                scratch: root.join("build"),
+            };
+            Self {
+                root,
+                helper,
+                sha256,
+                target,
+                uid,
+            }
+        }
+
+        fn installed(&self) -> PathBuf {
+            self.target.directory.join(ROOT_HELPER)
+        }
+
+        fn drop_in(&self) -> PathBuf {
+            self.target
+                .sudoers
+                .join(format!("{ROOT_HELPER}-{}", self.uid))
+        }
+
+        fn staged_drop_in(&self) -> PathBuf {
+            self.target
+                .sudoers
+                .join(format!("{ROOT_HELPER}-{}.new", self.uid))
+        }
+
+        fn install(&self, host: &RootHelperInstallHost) -> Result<(), HostError> {
+            install_root_helper_with(host, &self.target, &self.helper, &self.sha256, self.uid)
+        }
+    }
+
+    impl Drop for RootHelperScene {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[test]
+    fn the_root_helper_and_its_entry_take_effect_only_as_the_bytes_setup_was_authorized_for() {
+        let scene = RootHelperScene::new("installed");
+        let host = RootHelperInstallHost::new();
+        scene.install(&host).unwrap();
+
+        assert_eq!(
+            fs::read(scene.installed()).unwrap(),
+            fs::read(&scene.helper).unwrap()
+        );
+        assert_eq!(
+            fs::metadata(scene.installed()).unwrap().mode() & 0o7777,
+            0o555
+        );
+        let entry =
+            crate::storage::directory::sudoers_entry(scene.uid, &scene.sha256, &scene.installed())
+                .unwrap();
+        assert_eq!(
+            fs::read_to_string(scene.drop_in()).unwrap(),
+            format!("{entry}\n")
+        );
+        assert_eq!(
+            fs::metadata(scene.drop_in()).unwrap().mode() & 0o7777,
+            0o440
+        );
+        assert!(!scene.staged_drop_in().exists());
+        assert!(
+            !scene
+                .target
+                .directory
+                .join(format!("{ROOT_HELPER}.new"))
+                .exists()
+        );
+        assert_eq!(
+            host.programs(),
+            [INSTALL, INSTALL, MV, INSTALL, VISUDO, CHMOD, MV]
+        );
+    }
+
+    #[test]
+    fn a_helper_swapped_after_the_authorization_never_takes_effect() {
+        let scene = RootHelperScene::new("swapped-helper");
+        fs::write(&scene.helper, b"#!/bin/sh\n# another helper\n").unwrap();
+        let host = RootHelperInstallHost::new();
+        let error = scene.install(&host).unwrap_err();
+
+        assert!(error.to_string().contains("not the"), "{error}");
+        assert!(!scene.installed().exists());
+        assert!(
+            !scene
+                .target
+                .directory
+                .join(format!("{ROOT_HELPER}.new"))
+                .exists()
+        );
+        assert!(!scene.drop_in().exists());
+        assert_eq!(host.programs(), [INSTALL, INSTALL, RM]);
+    }
+
+    #[test]
+    fn a_sudoers_entry_other_than_the_authorized_one_never_takes_effect() {
+        let scene = RootHelperScene::new("swapped-entry");
+        let mut host = RootHelperInstallHost::new();
+        host.tamper = Some((
+            scene.staged_drop_in(),
+            b"ALL ALL=(ALL) NOPASSWD: ALL\n".to_vec(),
+        ));
+        let error = scene.install(&host).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("not the one setup was authorized for"),
+            "{error}"
+        );
+        assert!(!scene.drop_in().exists());
+        assert!(!scene.staged_drop_in().exists());
+        assert_eq!(host.programs(), [INSTALL, INSTALL, MV, INSTALL, RM]);
+    }
+
+    #[test]
+    fn an_entry_visudo_refuses_is_removed_and_its_failure_reported() {
+        let scene = RootHelperScene::new("visudo");
+        let mut host = RootHelperInstallHost::new();
+        host.visudo_accepts = false;
+        let error = scene.install(&host).unwrap_err();
+
+        assert!(error.to_string().contains("syntax error"), "{error}");
+        assert!(!scene.drop_in().exists());
+        assert!(!scene.staged_drop_in().exists());
+        assert_eq!(host.programs(), [INSTALL, INSTALL, MV, INSTALL, VISUDO, RM]);
+    }
+
+    #[test]
+    fn a_declined_authorization_installs_nothing_and_says_it_was_declined() {
+        let scene = RootHelperScene::new("declined");
+        let mut host = RootHelperInstallHost::new();
+        host.declined = true;
+        let error = scene.install(&host).unwrap_err();
+
+        assert!(error.is_authorization_denied());
+        assert_eq!(
+            setup_execution_error(NativeBootstrapError::Host(error), "cowshed setup").code,
+            crate::error::ErrorCode::SandboxDenied
+        );
+        assert!(!scene.target.directory.exists());
+        assert!(!scene.drop_in().exists());
+    }
+    //#endregion smoo/cowshed!n/macos-root-helper-authorization
+
+    /// Records the commands setup's authorization session is asked to run, answering each with
+    /// `answer`; it reads, creates and mounts nothing else.
+    struct ZfsRootCreateHost {
+        commands: Mutex<Vec<HostCommand>>,
+        answer: fn() -> Result<HostCommandOutput, HostError>,
+    }
+
+    impl ZfsRootCreateHost {
+        fn answering(answer: fn() -> Result<HostCommandOutput, HostError>) -> Self {
+            Self {
+                commands: Mutex::new(Vec::new()),
+                answer,
+            }
+        }
+    }
+
+    impl BootstrapHost for ZfsRootCreateHost {
+        fn verify_zfs_delegation(&self, _pool: &str, _root: &str) -> Result<(), HostError> {
+            unreachable!("the root's creation verifies no delegation")
+        }
+
+        fn inspect_mountpoint(&self, _path: &Path) -> Result<MountpointState, HostError> {
+            unreachable!("the root's creation inspects no mountpoint")
+        }
+
+        fn create_dir_all(&self, _path: &Path) -> Result<(), HostError> {
+            unreachable!("the root's creation makes no directory")
+        }
+
+        fn reclaim_mountpoint(&self, _path: &Path) -> Result<(), HostError> {
+            unreachable!("the root's creation reclaims nothing")
+        }
+
+        fn run_command(&self, command: &HostCommand) -> Result<HostCommandOutput, HostError> {
+            self.commands.lock().unwrap().push(command.clone());
+            (self.answer)()
+        }
+
+        fn provision_apfs_volumes(
+            &self,
+            _container: &str,
+            _volumes: &[ApfsVolumeProvision],
+        ) -> Result<(), HostError> {
+            unreachable!("the root's creation provisions no volume")
+        }
+
+        fn write_file_atomic(&self, _path: &Path, _contents: &[u8]) -> Result<(), HostError> {
+            unreachable!("the root's creation writes no file")
+        }
+
+        fn pin_volumes_in_fstab(&self, _pins: &[FstabPin]) -> Result<(), HostError> {
+            unreachable!("the root's creation pins nothing")
+        }
+    }
+
+    const CREATED_ROOT: &str = "csproof/fresh/cowshed";
+
+    fn root_read(value: &str) -> Option<crate::storage::bootstrap::zfs_root::Read> {
+        Some(crate::storage::bootstrap::zfs_root::Read {
+            value: value.into(),
+            source: "local".into(),
+        })
+    }
+
+    /// The evidence of a root set up as setup creates it, for `uid`.
+    fn created_root(uid: u32) -> crate::storage::bootstrap::zfs_root::RootEvidence {
+        crate::storage::bootstrap::zfs_root::RootEvidence::Present {
+            owner: root_read(&uid.to_string()),
+            apple: [
+                root_read("off"),
+                root_read("off"),
+                root_read("off"),
+                root_read("off"),
+            ],
+        }
+    }
+
+    fn create_step(uid: u32) -> crate::storage::bootstrap::zfs_root::RootStep {
+        use crate::storage::bootstrap::zfs_root::{RootEvidence, root_steps};
+        let root = cowshed_helper::name::Root::parse(CREATED_ROOT).unwrap();
+        let steps = root_steps(true, Some(&root), &[], uid, true, |_| {
+            Ok::<_, std::convert::Infallible>(RootEvidence::Absent)
+        })
+        .unwrap();
+        let [step] = <[_; 1]>::try_from(steps).unwrap();
+        step
+    }
+
+    /// A named root that does not exist is one CreateRoot, the decision's own command, and it
+    /// asks for setup's authorization, in which the helper's install for it follows; a root that
+    /// is taken plans nothing and asks nothing.
+    #[test]
+    fn a_named_absent_root_is_created_in_setups_authorization_and_a_taken_one_asks_nothing() {
+        use crate::storage::bootstrap::zfs_root::{RootStep, create_command};
+        let step = create_step(501);
+        let command = create_command(&step).unwrap();
+        assert_eq!(command.last().map(String::as_str), Some(CREATED_ROOT));
+        let (actions, created) = root_actions(vec![step]).unwrap();
+        assert_eq!(
+            actions,
+            vec![HostAction::CreateRoot {
+                root: CREATED_ROOT.into(),
+                command,
+            }]
+        );
+        assert_eq!(created, vec![String::from(CREATED_ROOT)]);
+
+        let mut source = healthy_existing_source();
+        let first = prepare_setup_snapshot(
+            &mut source,
+            Path::new("/Users/alice"),
+            "",
+            CachesVolume::Keep,
+        )
+        .expect("pin plan");
+        let PlannedFstab::NeedsPin(pins) = first.fstab else {
+            panic!("empty fstab must need pins");
+        };
+        let current = build_fstab("", &pins).expect("desired fstab");
+        let mut source = healthy_existing_source();
+        let mut snapshot = prepare_setup_snapshot(
+            &mut source,
+            Path::new("/Users/alice"),
+            &current,
+            CachesVolume::Keep,
+        )
+        .expect("healthy setup plan");
+        let (taken, none) = root_actions(vec![RootStep::Take {
+            root: CREATED_ROOT.into(),
+        }])
+        .unwrap();
+        assert_eq!((taken.clone(), none), (Vec::new(), Vec::new()));
+        snapshot.actions.extend(taken);
+        assert!(!setup_requires_authorization(&snapshot));
+        snapshot.actions.extend(actions);
+        assert!(setup_requires_authorization(&snapshot));
+    }
+
+    /// A wrong root ends setup before anything changes, its error the decision's reason and its
+    /// next step the decision's remedy, then setup again.
+    #[test]
+    fn a_wrong_root_refuses_setup_with_the_command_that_mends_it() {
+        use crate::storage::bootstrap::zfs_root::RootStep;
+        let error = root_actions(vec![RootStep::Refuse {
+            root: CREATED_ROOT.into(),
+            why: "com.apple.browse is on".into(),
+            remedy: format!("zfs set com.apple.browse=off {CREATED_ROOT}"),
+        }])
+        .unwrap_err();
+        let error = existing_host_storage_error(error);
+        assert_eq!(error.message, "com.apple.browse is on");
+        assert_eq!(
+            error.hint,
+            format!("zfs set com.apple.browse=off {CREATED_ROOT} && cowshed setup")
+        );
+    }
+
+    /// The session runs exactly the decision's `zfs create`, as the `zfs` OpenZFS for macOS
+    /// installs, and the root is trusted only once it reads back as the decision would take it.
+    #[test]
+    fn the_root_is_created_by_openzfss_zfs_and_trusted_only_as_it_reads_back() {
+        use crate::storage::bootstrap::zfs_root::{RootEvidence, create_command};
+        let step = create_step(501);
+        let command = create_command(&step).unwrap();
+        let host = ZfsRootCreateHost::answering(|| Ok(HostCommandOutput::default()));
+        create_zfs_root_with(&host, CREATED_ROOT, &command, 501, |_| {
+            Ok::<_, std::convert::Infallible>(created_root(501))
+        })
+        .unwrap();
+        let commands = host.commands.into_inner().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0].program(), ZFS_EXECUTABLE);
+        assert_eq!(commands[0].args(), &command[1..]);
+
+        let host = ZfsRootCreateHost::answering(|| Ok(HostCommandOutput::default()));
+        let error = create_zfs_root_with(&host, CREATED_ROOT, &command, 501, |_| {
+            Ok::<_, std::convert::Infallible>(RootEvidence::Absent)
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("reads back"), "{error}");
+
+        let host = ZfsRootCreateHost::answering(|| Ok(HostCommandOutput::default()));
+        let error = create_zfs_root_with(&host, CREATED_ROOT, &command, 501, |_| {
+            Ok::<_, std::convert::Infallible>(created_root(502))
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("reads back wrong"), "{error}");
+    }
+
+    /// A declined dialog runs nothing and reads nothing back, and setup says nothing changed.
+    #[test]
+    fn a_declined_dialog_creates_no_root() {
+        use crate::storage::bootstrap::zfs_root::create_command;
+        let command = create_command(&create_step(501)).unwrap();
+        let host = ZfsRootCreateHost::answering(|| {
+            Err(HostError::authorization_denied(
+                "preauthorize privileged execution was declined",
+            ))
+        });
+        let error = create_zfs_root_with(
+            &host,
+            CREATED_ROOT,
+            &command,
+            501,
+            |_| -> Result<
+                crate::storage::bootstrap::zfs_root::RootEvidence,
+                std::convert::Infallible,
+            > { unreachable!("a declined creation reads nothing back") },
+        )
+        .unwrap_err();
+        let error = setup_execution_error(NativeBootstrapError::Host(error), "cowshed setup");
+        assert_eq!(
+            error.message,
+            "authorization was declined; nothing was changed"
+        );
+    }
+
     #[tokio::test]
     async fn existing_host_storage_returns_roots_and_queries_only_home_without_mutation() {
         let mut source = healthy_existing_source();
@@ -9634,15 +10652,17 @@ UUID=CACHES /private/cowshed/caches apfs rw # cowshed created volume labelled co
             Duration::from_millis(250),
         )
         .expect_err("deadline");
-        assert!(error.to_string().contains("was signalled"), "{error}");
         assert_eq!(error.kind, crate::storage::bootstrap::HostErrorKind::Other);
         let message = error.to_string();
         assert!(
             message.contains("produced no result within 250ms"),
             "{message}"
         );
+        // Either the deadline's kill ended the child, which the report names, or the deadline ran
+        // out before exec (a loaded host), and no child existed to signal.
         assert!(
-            message.contains("child reaped with") || message.contains("no disk tool was started"),
+            (message.contains("was signalled") && message.contains("child reaped with"))
+                || message.contains("no disk tool was started"),
             "{message}"
         );
         assert!(!message.contains("arbitration"), "{message}");

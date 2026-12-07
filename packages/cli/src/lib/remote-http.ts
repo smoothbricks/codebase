@@ -44,8 +44,7 @@ export interface RemoteHttpTimeout {
 }
 
 export type RemoteResult<T> =
-  | { readonly ok: true; readonly value: T }
-  | { readonly ok: false; readonly error: RemoteHttpTimeout };
+  { readonly ok: true; readonly value: T } | { readonly ok: false; readonly error: RemoteHttpTimeout };
 
 /** A whole answer: its status and its body, read to its end within the bound. */
 export interface RemoteAnswer {

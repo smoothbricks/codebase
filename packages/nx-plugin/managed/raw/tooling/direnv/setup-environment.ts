@@ -172,8 +172,9 @@ const projectRoot = rootResult.root;
 // AND 1.4.0 — the #33834 alias-resolution fix did not cover it), so packages resolved
 // from the .bun store (nx) sometimes get version.cjs without readConfigFile.
 // After every install, force both unscoped typescript slots onto typescript@6.0.3.
-// Keep @typescript/native for ttsc via TTSC_TSGO_BINARY. Do not retire this on a bun
-// bump until https://github.com/oven-sh/bun/issues/40355 is fixed and re-verified.
+// Typecheck, emit, and ttsc plugin hosts run the pinned compiler from devenv.smoo.nix;
+// while @typescript/native remains declared in package.json, keep this hoist repair
+// across Bun bumps until https://github.com/oven-sh/bun/issues/40355 is fixed and re-verified.
 const TYPESCRIPT_API_VERSION = '6.0.3';
 
 // post-commit is the one hook slot smoo shares. Tools that nudge a backup or a
@@ -207,6 +208,8 @@ const POST_COMMIT_BLOCK = [
 // CARGO_HOME (cargo-fetch-bound.ts). Their stamps (cargoFetcher) live in smoo's
 // user cache and count only while CARGO_HOME names the directory they were
 // fetched into, which no checkout-relative change detection can see.
+// `--cargo --check --workspace <dir>` is the same question about one workspace, whether shell entry lists it or not:
+// the Nx plugin's cargo-fetch registry input asks it on every hash instead of running an offline fetch.
 // `--links` repairs stale install links (including external Nx aliases and
 // store links whose install-cache entry is gone), then
 // points the packages `smoo.developerLinks` declares at their local checkouts.
@@ -222,6 +225,7 @@ const { values: flags } = parseArgs({
     cargo: { type: 'boolean' },
     links: { type: 'boolean' },
     check: { type: 'boolean' },
+    workspace: { type: 'string' },
     refusal: { type: 'boolean' },
     'repair-missing-payload': { type: 'string' },
   },
@@ -311,6 +315,9 @@ try {
   // and package resolution/Typia transforms are not available yet.
   const bunInputs = bunInstallInputs();
   const cargoFetches = cargoMode ? cargoWorkspaces(bunInputs).map(cargoFetcher) : [];
+  if (flags.check === true && cargoMode && flags.workspace !== undefined) {
+    process.exit(cargoFetcher(path.posix.normalize(flags.workspace)).isCurrent() ? 0 : 1);
+  }
   if (flags.check === true && cargoMode) {
     process.exit(cargoFetches.every((fetch) => fetch.isCurrent()) ? 0 : 1);
   }
@@ -335,6 +342,10 @@ try {
     // skip the git-diff diagnostic that follows a frozen-lockfile miss. The
     // exits inside the install lock are safe: the kernel releases it.
     await withInstallLock(async () => {
+      // Before anything touches node_modules: an install that fails past this point leaves no stamp naming the
+      // tree it changed, so the next entry reinstalls (bunInstallStamp).
+      const stamp = bunInstallStamp(bunInputs);
+      stamp.clear();
       let frozenError: unknown;
       let fallbackError: unknown;
       try {
@@ -380,7 +391,7 @@ try {
       // ephemeral one restores it from the Actions cache). node_modules/.smoo-install is the one input that
       // goes with node_modules: without it a fresh checkout of the same lockfile found the task current,
       // installed nothing, and the shell's `ttsc` was not there.
-      const integrityError = bunInstallStamp(bunInputs).record();
+      const integrityError = stamp.record();
       if (integrityError !== undefined) reportSetupFailure(integrityError);
       if (uv !== null) {
         const error = await uv.install({ quiet: false });
@@ -895,8 +906,13 @@ function exchangePayloadDirectories(source: string, destination: string): Error 
  * workspace that is most of an unchanged shell entry. So each installer
  * records the digest of its inputs after a successful run, in a stamp that
  * lives inside what it installed (deleting node_modules or the uv environment
- * deletes the stamp with it), and runs again only when the digest moved. A
- * failed run records nothing, so the next entry retries it.
+ * deletes the stamp with it), and runs again only when the digest moved. It
+ * removes the stamp before it touches what it installs and a failed run records
+ * nothing, so the next entry retries it: a run that failed halfway (a historical
+ * checkout's install that rewrote node_modules, then failed) must not leave the
+ * previous success's stamp claiming the tree it changed. devenv records its
+ * smoo:install inputs only after a success too, so with that stamp in place
+ * every input matched the last success and the next entry installed nothing.
  */
 interface Installer {
   isCurrent(): boolean;
@@ -914,11 +930,13 @@ interface InstallStamp {
  * What every successful install of node_modules leaves in it, a CI runner's frozen install as well as a
  * developer's: the digest of what it ran on, in `node_modules/.smoo-install`. A developer entry skips the install
  * while the stamp matches and no developer link is stale (bunInstaller), and devenv's smoo:install task lists the file
- * among its inputs, so a checkout without node_modules reads as changed there.
+ * among its inputs, so a checkout without node_modules, or with a cleared stamp, reads as changed there.
  */
 function bunInstallStamp(inputs: readonly string[]): {
   isCurrent(): boolean;
   record(): BunInstallIntegrityError | undefined;
+  /** Removes the stamp; every install calls it before touching node_modules. */
+  clear(): void;
 } {
   const stampPath = path.join(projectRoot, 'node_modules', '.smoo-install');
   const identity = ['bun install', Bun.version, Bun.revision];
@@ -942,6 +960,7 @@ function bunInstallStamp(inputs: readonly string[]): {
         Object.entries(locks).every(([name, digest]) => stamp.lockfiles?.[name] === digest)
       );
     },
+    clear: () => rmSync(stampPath, { force: true }),
     record: () => {
       const error = verifyInstalledBunLinks(projectRoot, workspaceMemberModules(projectRoot));
       if (error !== undefined) return error;
@@ -995,6 +1014,7 @@ function bunInstaller(inputs: readonly string[]): Installer {
       !hasStaleDeveloperLinks(projectRoot, ['nx']) &&
       danglingStoreLinks(projectRoot, () => workspaceMemberModules(projectRoot)).length === 0,
     install: async ({ quiet }) => {
+      stamp.clear();
       await keepDeveloperLinks(
         projectRoot,
         () =>
@@ -1362,7 +1382,8 @@ function ensureTypeScriptApiPackage(root: string): void {
   if (declaresNativeTypeScript(root) && !existsSync(nativeBin)) {
     throw new Error(
       `Missing ${nativeBin}. package.json declares @typescript/native but it is not installed. ` +
-        'Run bun install (or direnv reload). @typescript/native is the TypeScript 7 native compiler for ttsc.',
+        'Run bun install (or direnv reload). @typescript/native is the npm alias resolved by editors and ' +
+        'TypeScript 7 API consumers (typecheck, emit, and ttsc plugin hosts use the pinned devenv.smoo.nix compiler).',
     );
   }
 }

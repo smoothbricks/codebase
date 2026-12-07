@@ -1,14 +1,12 @@
 import { describe, expect, it } from 'bun:test';
+import type { LockHolders } from '@smoothbricks/procinfo';
 import fc from 'fast-check';
-import {
-  describeHolders,
-  lockCandidates,
-  lockWaits,
-  type OpenFile,
-  type PathOpener,
-  parseLsofFields,
-  parseLsofTable,
-} from './lock-wait.js';
+import { describeLockWait, lockCandidates, lockWaits, type OpenFile, parseLsofTable } from './lock-wait.js';
+
+/** What the kernel's lock record says of each path, as procinfo's `lockHolders` answers it. */
+const records = (entries: Record<string, LockHolders>): ReadonlyMap<string, LockHolders> =>
+  new Map(Object.entries(entries));
+const lock = (pid: number | null, kind: string | null, waiting = false) => ({ pid, kind, exclusive: true, waiting });
 
 // The rows of the 2026-10-21 cargo case: `cargo --frozen test` blocked on the package cache while another cargo held
 // it open. The cwd and txt rows are never lock candidates; the numbered REG row is the only one.
@@ -65,75 +63,55 @@ describe('lockCandidates', () => {
 });
 
 describe('lockWaits', () => {
-  it('names the outside process that holds the incident cache open', () => {
-    const openers: PathOpener[] = [{ pid: 51234, command: 'cargo', path: CACHE }];
-    expect(lockWaits(incidentRows, new Set([94769]), openers)).toEqual([
-      { path: CACHE, waiters: [94769], holders: [{ pid: 51234, command: 'cargo' }] },
+  it('names the 2026-10-21 holder outside the run from the Linux lock record, and the run waiting for it', () => {
+    const record = records({
+      [CACHE]: { state: 'locked', locks: [lock(51234, 'flock'), lock(94769, 'flock', true)] },
+    });
+    expect(lockWaits(incidentRows, record)).toEqual([
+      { path: CACHE, inTree: [94769], waiting: [94769], holders: [51234] },
     ]);
   });
 
-  it('names no wait when only processes of the run hold the file', () => {
-    const openers: PathOpener[] = [{ pid: 94769, command: 'cargo', path: CACHE }];
-    expect(lockWaits(incidentRows, new Set([94769]), openers)).toEqual([]);
-  });
-
-  it('names no wait for a file the run holds only through an unnumbered descriptor', () => {
-    const openers: PathOpener[] = [{ pid: 51234, command: 'cargo', path: '/usr/lib/libobjc.A.dylib' }];
-    expect(lockWaits(incidentRows, new Set([94769]), openers)).toEqual([]);
-  });
-
-  it('deduplicates holders by pid and lists every waiter of the path', () => {
+  it('names no wait on Linux where no process of the tree waits on the record, however many hold the file', () => {
     const tree: OpenFile[] = [...incidentRows, { pid: 94770, fd: '4u', type: 'REG', path: CACHE }];
-    const openers: PathOpener[] = [
-      { pid: 51234, command: 'cargo', path: CACHE },
-      { pid: 51234, command: 'cargo', path: CACHE },
-      { pid: 60000, command: 'rustc', path: CACHE },
-    ];
-    expect(lockWaits(tree, new Set([94769, 94770]), openers)).toEqual([
-      {
-        path: CACHE,
-        waiters: [94769, 94770],
-        holders: [
-          { pid: 51234, command: 'cargo' },
-          { pid: 60000, command: 'rustc' },
-        ],
-      },
-    ]);
-  });
-});
-
-describe('parseLsofFields', () => {
-  it('reads the holders of a path from lsof -F pcn output, file records included', () => {
-    const text = 'p63368\ncperl\nf3\nn/private/tmp/held\np63372\ncperl\nf3\nn/private/tmp/held\n';
-    expect(parseLsofFields(text)).toEqual([
-      { pid: 63368, command: 'perl', path: '/private/tmp/held' },
-      { pid: 63372, command: 'perl', path: '/private/tmp/held' },
-    ]);
-    expect(parseLsofFields('')).toEqual([]);
+    const record = records({ [CACHE]: { state: 'locked', locks: [lock(94769, 'flock')] } });
+    expect(lockWaits(tree, record)).toEqual([]);
   });
 
-  it('refuses any output that is not that shape', () => {
-    for (const text of [
-      'n/x\n',
-      'p12\nn/x\n',
-      'pnope\ncsh\nn/x\n',
-      'p12\ncsh\nq1\n',
-      'p12\ncsh\nc sh\nn/x\n',
-      'p0\ncsh\nn/x\n',
-    ]) {
-      expect(parseLsofFields(text), JSON.stringify(text)).toBeNull();
+  it('names a Darwin holder outside the tree, and one Darwin does not name, as a wait with its holder', () => {
+    for (const holder of [51234, null]) {
+      const record = records({ [CACHE]: { state: 'locked', locks: [lock(holder, null)] } });
+      expect(lockWaits(incidentRows, record)).toEqual([
+        { path: CACHE, inTree: [94769], waiting: [], holders: [holder] },
+      ]);
     }
   });
+
+  it('names a Darwin lock two processes of the tree hold open, its holder one of them', () => {
+    const tree: OpenFile[] = [...incidentRows, { pid: 94770, fd: '4u', type: 'REG', path: CACHE }];
+    const record = records({ [CACHE]: { state: 'locked', locks: [lock(94770, null)] } });
+    expect(lockWaits(tree, record)).toEqual([{ path: CACHE, inTree: [94769, 94770], waiting: [], holders: [94770] }]);
+    const own = records({ [CACHE]: { state: 'locked', locks: [lock(94769, null)] } });
+    expect(lockWaits(incidentRows, own)).toEqual([]);
+  });
+
+  it('names no wait for an unlocked file, one whose locks were not read, or one held through an unnumbered descriptor', () => {
+    const tree: OpenFile[] = [...incidentRows, { pid: 94770, fd: '4u', type: 'REG', path: CACHE }];
+    expect(lockWaits(tree, records({ [CACHE]: { state: 'unlocked' } }))).toEqual([]);
+    expect(lockWaits(tree, records({ [CACHE]: { state: 'unread', reason: 'not read within 250ms' } }))).toEqual([]);
+    const library = records({ '/usr/lib/libobjc.A.dylib': { state: 'locked', locks: [lock(51234, null)] } });
+    expect(lockWaits(incidentRows, library)).toEqual([]);
+  });
 });
 
-describe('describeHolders', () => {
-  it('names each holder by pid and command', () => {
-    expect(
-      describeHolders([
-        { pid: 51234, command: 'cargo' },
-        { pid: 9, command: 'rustc' },
-      ]),
-    ).toBe('pid 51234 (cargo), pid 9 (rustc)');
+describe('describeLockWait', () => {
+  it('names the holder the lock record names, and says so where it names none', () => {
+    expect(describeLockWait({ path: CACHE, inTree: [94769], waiting: [94769], holders: [51234] })).toBe(
+      `${CACHE}, open in the run by pid 94769, which waits for it; held by pid 51234`,
+    );
+    expect(describeLockWait({ path: CACHE, inTree: [94769], waiting: [], holders: [null] })).toBe(
+      `${CACHE}, open in the run by pid 94769; locked, and the holder is not named by the kernel's lock record on this platform`,
+    );
   });
 });
 
@@ -154,31 +132,7 @@ describe('lsof reading properties', () => {
     fc.assert(fc.property(rows, (generated) => expect(parseLsofTable(renderTable(generated))).toEqual(generated)));
   });
 
-  it('reads back every process and path that renders as lsof -F prints it', () => {
-    const processes = fc.array(
-      fc.record({
-        pid: fc.integer({ min: 1, max: 99_999 }),
-        command: fc.stringMatching(/^[a-z][a-z0-9_.-]{0,15}$/),
-        paths: fc.array(paths, { minLength: 1, maxLength: 4 }),
-      }),
-      { maxLength: 8 },
-    );
-    fc.assert(
-      fc.property(processes, (generated) => {
-        const text = generated
-          .map(({ pid, command, paths: names }) =>
-            [`p${pid}`, `c${command}`, ...names.flatMap((name) => ['f3', `n${name}`])].join('\n'),
-          )
-          .join('\n');
-        const expected = generated.flatMap(({ pid, command, paths: names }) =>
-          names.map((path) => ({ pid, command, path })),
-        );
-        expect(parseLsofFields(`${text}\n`)).toEqual(expected);
-      }),
-    );
-  });
-
-  it('names a wait for exactly the paths an outside process holds, and never a process of the run', () => {
+  it('names a wait only for a locked lockable path the run holds, never a holder the record does not hold', () => {
     const samplePaths = ['/a/x', '/a/y', '/b z'];
     const row = fc.record({
       pid: fc.integer({ min: 1, max: 12 }),
@@ -186,33 +140,34 @@ describe('lsof reading properties', () => {
       type: types,
       path: fc.constantFrom(...samplePaths),
     });
-    const opener = fc.record({
-      pid: fc.integer({ min: 1, max: 12 }),
-      command: fc.constantFrom('cargo', 'rustc', 'perl'),
-      path: fc.constantFrom(...samplePaths),
+    const held = fc.record({
+      pid: fc.option(fc.integer({ min: 1, max: 20 }), { nil: null }),
+      kind: fc.constantFrom('flock', 'posix', null),
+      exclusive: fc.boolean(),
+      waiting: fc.boolean(),
     });
-    const treePids = fc.uniqueArray(fc.integer({ min: 1, max: 12 }), { maxLength: 12 });
+    const record = fc.oneof(
+      fc.constant<LockHolders>({ state: 'unlocked' }),
+      fc.array(held, { minLength: 1, maxLength: 4 }).map((locks): LockHolders => ({ state: 'locked', locks })),
+    );
     fc.assert(
       fc.property(
         fc.array(row, { maxLength: 12 }),
-        treePids,
-        fc.array(opener, { maxLength: 12 }),
-        (tree, pidList, openers) => {
-          const pids = new Set(pidList);
-          const waits = lockWaits(tree, pids, openers);
+        fc.dictionary(fc.constantFrom(...samplePaths), record),
+        (tree, kept) => {
+          const read = records(kept);
+          const waits = lockWaits(tree, read);
           const names = waits.map((wait) => wait.path);
           expect(names).toEqual([...names].sort());
           expect(new Set(names).size).toBe(names.length);
+          const candidates = lockCandidates(tree);
           for (const wait of waits) {
-            expect(wait.holders.length).toBeGreaterThan(0);
-            expect(wait.holders.some((holder) => pids.has(holder.pid))).toBe(false);
-            expect(new Set(wait.holders.map((holder) => holder.pid)).size).toBe(wait.holders.length);
-            expect(wait.waiters.length).toBeGreaterThan(0);
-            expect(wait.waiters.every((pid) => tree.some((file) => file.pid === pid))).toBe(true);
-          }
-          for (const path of lockCandidates(tree)) {
-            const outside = openers.some((opener) => opener.path === path && !pids.has(opener.pid));
-            expect(names.includes(path)).toBe(outside);
+            expect(candidates).toContain(wait.path);
+            const locked = read.get(wait.path);
+            expect(locked?.state).toBe('locked');
+            const pids = locked?.state === 'locked' ? locked.locks.map((entry) => entry.pid) : [];
+            for (const holder of wait.holders) expect(pids).toContain(holder);
+            for (const pid of wait.waiting) expect(wait.inTree).toContain(pid);
           }
         },
       ),

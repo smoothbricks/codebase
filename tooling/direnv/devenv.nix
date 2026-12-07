@@ -31,29 +31,10 @@ let
 in {
   # The SmoothBricks shell contract: PATH, toolchain, compiler-cache policy, and
   # the enterShell prologue/epilogue every repo shares. Managed by `smoo monorepo`.
-  imports = [
-    ./devenv.smoo.nix
-    {
-      # Apply after devenv assembles the pinned components: changing component
-      # pins or PATH would create a second toolchain instead of removing its cc.
-      options.languages.rust.toolchainPackage = lib.mkOption {
-        apply = toolchain:
-          if pkgs.stdenv.isDarwin
-          then
-            toolchain.overrideAttrs (previous: {
-              propagatedBuildInputs = lib.remove pkgs.stdenv.cc (previous.propagatedBuildInputs or []);
-              depsHostHostPropagated = lib.remove pkgs.stdenv.cc (previous.depsHostHostPropagated or []);
-            })
-          else toolchain;
-      };
-    }
-  ];
+  imports = [./devenv.smoo.nix];
 
   # https://devenv.sh/overlays/
   overlays = [
-    # Import the live owner source: a flake input evaluates its overlay outside
-    # devenv's file-read tracing, leaving generated pins absent from the eval cache.
-    ((import ./nixpkgs-overlay/flake.nix).outputs {}).overlays.default
     inputs.rust-overlay.overlays.default
     # https://bugs.gnu.org/81060: tee 9.11 spins at close after a nonblocking write sets EAGAIN.
     # Keep stdenv's coreutils unchanged; only the shell selects the patched package.
@@ -81,8 +62,6 @@ in {
       git # Git hooks and repository inspection
       gh # GitHub Actions and release inspection
       direnv # Cowshed .envrc activation; hosted CI has no ambient direnv
-      # Bun.sh for javascript dependencies
-      bun
       # The managed shell's uv installer is exercised against the real producer in
       # packages/cli's shell-entry tests; those tests must find uv on PATH in CI,
       # where no ambient profile provides it.
@@ -96,6 +75,8 @@ in {
       # Cargo's cache in managed CI: setup-devenv puts this mbx's Cargo shim first on PATH when smoo.mbxRemote
       # is declared. On a cowshed host the installed mbx serves Cargo instead (specs/cowshed/05_gateway.md).
       inputs.mbx.packages.${pkgs.stdenv.hostPlatform.system}.mbx
+      # Pinned SmoothBricks scriptc fork (provides `scriptc` with wasm32-wasi & --keep-exports).
+      inputs.scriptc.packages.${pkgs.stdenv.hostPlatform.system}.default
       # Go comes from ./devenv.smoo.nix (languages.go), one version for every
       # repository for the same reason as the Rust toolchain: a compiler is part
       # of a cache key. packages/lmao-ttsc/plugin builds against it.
@@ -162,6 +143,8 @@ in {
     lsp.enable = false;
     debugger = null;
   };
+  # Keep Nix's stdenv.cc out of the Darwin Rust toolchain's propagated inputs too.
+  smoo.rust.stripStdenvCc = true;
 
   # The managed module supplies fleet-wide WASM and Linux targets, including
   # every Linux artifact triple (its linux toolchain). Add only the macOS

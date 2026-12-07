@@ -1,4 +1,4 @@
-import { type ReleasePackageInfo, releasePackageForTag } from './core.js';
+import { releasePackageForTag, type ReleasePackageInfo } from './core.js';
 
 export interface RetagUnpublishedOptions {
   tags: string[];

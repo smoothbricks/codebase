@@ -1,8 +1,7 @@
 import { type ChildProcessByStdio, spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import type { Readable } from 'node:stream';
-
-import { type AllVerdictsOptions, ESLINT_SOURCES_TOKEN } from './schema.js';
+import { type AllVerdictsOptions, ESLINT_SOURCES_TOKEN, TIDY_SOURCES_TOKEN } from './schema.js';
 
 /**
  * A command's verdict. Only a command that exited reached one. A command a signal ended, one that never started and
@@ -120,27 +119,70 @@ interface Planned {
 }
 
 /**
- * The commands as they run now. A command that names {@link ESLINT_SOURCES_TOKEN} gets the files ESLint is handed for
- * `eslintProjectRoot` as the filesystem holds them at this moment, read through a fresh workspace file index: a graph the
- * daemon serves past a deletion or an addition its watcher never reported still lints the files that exist. A project
- * with none has nothing to lint, and no ESLint process starts for it.
+ * The commands as they run now. A command that names {@link ESLINT_SOURCES_TOKEN} or {@link TIDY_SOURCES_TOKEN} gets
+ * the files handed to that tool for its project root as the filesystem holds them at this moment, read through a fresh
+ * workspace file index: a graph the daemon serves past a deletion or an addition its watcher never reported still
+ * checks the files that exist. A project with none has nothing to check, and no process starts for it.
  */
 async function planCommands(options: AllVerdictsOptions, root: string): Promise<readonly Planned[]> {
-  if (!options.commands.some((command) => command.includes(ESLINT_SOURCES_TOKEN))) {
+  const needsEslint = options.commands.some((command) => command.includes(ESLINT_SOURCES_TOKEN));
+  const needsTidy = options.commands.some((command) => command.includes(TIDY_SOURCES_TOKEN));
+  if (!needsEslint && !needsTidy) {
     return options.commands.map((command) => ({ command }));
   }
-  const projectRoot = options.eslintProjectRoot;
-  if (projectRoot === undefined) {
-    throw new Error(
-      `a command names ${ESLINT_SOURCES_TOKEN}, and the target names no eslintProjectRoot to resolve it for`,
-    );
+
+  let eslintFiles: readonly string[] | undefined;
+  let expandEslint: ((command: string, files: readonly string[]) => string) | undefined;
+  if (needsEslint) {
+    const projectRoot = options.eslintProjectRoot;
+    if (projectRoot === undefined) {
+      throw new Error(
+        `a command names ${ESLINT_SOURCES_TOKEN}, and the target names no eslintProjectRoot to resolve it for`,
+      );
+    }
+    const eslintSources = await import('../../eslint-sources.js');
+    eslintFiles = eslintSources.freshEslintSources(root, projectRoot).files;
+    expandEslint = eslintSources.expandEslintSources;
   }
-  const { expandEslintSources, freshEslintSources } = await import('../../eslint-sources.js');
-  const { files } = freshEslintSources(root, projectRoot);
+
+  let tidyFiles: readonly string[] | null | undefined;
+  let expandTidy: ((command: string, files: readonly string[]) => string) | undefined;
+  if (needsTidy) {
+    const projectRoot = options.tidyProjectRoot;
+    if (projectRoot === undefined) {
+      throw new Error(
+        `a command names ${TIDY_SOURCES_TOKEN}, and the target names no tidyProjectRoot to resolve it for`,
+      );
+    }
+    const tidySources = await import('../../tidy-sources.js');
+    tidyFiles = tidySources.freshTidySources(root, projectRoot);
+    expandTidy = tidySources.expandTidySources;
+  }
+
   return options.commands.map((command): Planned => {
-    if (!command.includes(ESLINT_SOURCES_TOKEN)) return { command };
-    if (files.length === 0) return { command, noRun: `no ESLint sources under ${projectRoot}: nothing to lint` };
-    return { command: expandEslintSources(command, files) };
+    let resolved = command;
+    if (resolved.includes(ESLINT_SOURCES_TOKEN)) {
+      if (eslintFiles === undefined || expandEslint === undefined) {
+        throw new Error(`internal error: ${ESLINT_SOURCES_TOKEN} was not resolved`);
+      }
+      if (eslintFiles.length === 0) {
+        return { command, noRun: `no ESLint sources under ${options.eslintProjectRoot}: nothing to lint` };
+      }
+      resolved = expandEslint(resolved, eslintFiles);
+    }
+    if (resolved.includes(TIDY_SOURCES_TOKEN)) {
+      if (expandTidy === undefined || options.tidyProjectRoot === undefined) {
+        throw new Error(`internal error: ${TIDY_SOURCES_TOKEN} was not resolved`);
+      }
+      if (tidyFiles === null || tidyFiles === undefined) {
+        resolved = expandTidy(resolved, [options.tidyProjectRoot]);
+      } else if (tidyFiles.length === 0) {
+        return { command, noRun: `no tidy sources under ${options.tidyProjectRoot}: nothing to check` };
+      } else {
+        resolved = expandTidy(resolved, tidyFiles);
+      }
+    }
+    return { command: resolved };
   });
 }
 
@@ -170,14 +212,12 @@ export default async function allVerdictsExecutor(
     );
     return { success: false };
   }
-  const runs = planned.map(
-    ({ command, noRun }): Run => ({
-      command,
-      output: noRun === undefined ? [] : [`${noRun}\n`],
-      pid: undefined,
-      verdict: noRun === undefined ? null : { kind: 'pass' },
-    }),
-  );
+  const runs = planned.map(({ command, noRun }): Run => ({
+    command,
+    output: noRun === undefined ? [] : [`${noRun}\n`],
+    pid: undefined,
+    verdict: noRun === undefined ? null : { kind: 'pass' },
+  }));
   const onExit = (): void => {
     for (const run of runs) {
       if (run.verdict === null && run.pid !== undefined) signalCommand(run.pid, 'SIGTERM');
@@ -206,12 +246,10 @@ export default async function allVerdictsExecutor(
   for (const run of runs) if (run.verdict !== null) process.stdout.write(block(run));
 
   const verdicts = await Promise.all(
-    runs.map(
-      async (run): Promise<CommandVerdict> => ({
-        command: run.command,
-        verdict: run.verdict ?? (await judge(run, cwd)),
-      }),
-    ),
+    runs.map(async (run): Promise<CommandVerdict> => ({
+      command: run.command,
+      verdict: run.verdict ?? (await judge(run, cwd)),
+    })),
   );
   detach();
   process.stdout.write(verdictReport(verdicts));

@@ -4,9 +4,9 @@ import {
   initialLoadState,
   type LoaderChannel,
   type LoaderEvent,
-  type LoadState,
   loadFingerprint,
   loadRequestId,
+  type LoadState,
   reduceByteProgress,
   reduceLoadState,
   statebusInterestSource,
@@ -18,8 +18,8 @@ import {
   initialNavigationState,
   type NavigationChannel,
   type NavigationEvent,
-  type NavigationState,
   navigationRequestId,
+  type NavigationState,
   reduceNavigation,
 } from '@smoothbricks/statebus-navigation-core';
 import * as react from '@smoothbricks/statebus-react';

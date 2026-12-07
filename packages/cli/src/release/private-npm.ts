@@ -34,10 +34,7 @@ export interface PrivateNpmRegistry {
 }
 
 export type PrivateNpmRegistryConfigErrorKind =
-  | 'MissingConfiguration'
-  | 'MissingRegistry'
-  | 'InvalidRegistry'
-  | 'ScopeMismatch';
+  'MissingConfiguration' | 'MissingRegistry' | 'InvalidRegistry' | 'ScopeMismatch';
 
 export interface PrivateNpmRegistryConfigError {
   kind: PrivateNpmRegistryConfigErrorKind;

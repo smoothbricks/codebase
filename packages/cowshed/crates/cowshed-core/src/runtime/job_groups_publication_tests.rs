@@ -25,6 +25,7 @@ where
             .collect(),
         ended: false,
         unresolved: carried.clone(),
+        darwinbg: None,
     };
     replace(path, &ledger)
 }
@@ -126,6 +127,7 @@ fn borrowed_publication_is_byte_identical_to_the_owned_ledger() {
                         .collect(),
                     ended,
                     unresolved: carried.to_vec(),
+                    darwinbg: None,
                 };
                 let borrowed = Publication {
                     supervisor: u32::MAX,
@@ -135,6 +137,7 @@ fn borrowed_publication_is_byte_identical_to_the_owned_ledger() {
                     },
                     ended,
                     unresolved: carried,
+                    darwinbg: None,
                 };
                 let old = serde_json::to_vec(&owned).unwrap();
                 let new = serde_json::to_vec(&borrowed).unwrap();
@@ -161,7 +164,7 @@ fn ordinary_publication_allocates_only_its_json_output_buffer() {
     );
     let scratch = Scratch::new();
     let path = scratch.0.join("groups");
-    let recorder = Recorder::new(path.clone());
+    let mut recorder = Recorder::new(path.clone());
     let leader = GroupLeader::from_parts(42, 1, 1).unwrap();
     for (retained, active) in [(16, 0), (16, 1), (17, 1), (1_024, 1), (1_024, 1_024)] {
         let jobs: BTreeMap<_, _> = (1..=retained)
@@ -189,6 +192,7 @@ fn ordinary_publication_allocates_only_its_json_output_buffer() {
                 },
                 ended: false,
                 unresolved: &[],
+                darwinbg: None,
             })
             .unwrap()
         });

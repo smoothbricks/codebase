@@ -22,8 +22,8 @@ The package exposes a Bun-native executable:
 smoo --help
 ```
 
-SmoothBricks' PATH entry `tooling/smoo` and the published `bin/smoo` both import built JavaScript from `dist`. Shell
-entry builds the CLI before it can be called; the launcher loads no source transformer and has no source fallback.
+SmoothBricks' PATH entry `tooling/smoo` and the published `bin/smoo` both import built JavaScript from `dist`.
+Shell entry builds the CLI before it can be called; the launcher loads no source transformer and has no source fallback.
 
 ## Core Commands
 
@@ -127,10 +127,14 @@ the same binaries shell entry probes for drift; no checkout path is consulted, b
 `tooling/direnv/.devenv/profile` link is re-pointed by every activation of that checkout and once wrote another
 evaluation's Bun over the shell's.
 
-Bun types are also a root runtime policy. The root `@types/bun` version follows the exact `packageManager` Bun version,
-while package manifests are not forced to depend on Bun just because a test tsconfig opts into Bun globals. If a package
-does explicitly declare `@types/bun`, it names the root's catalog entry for it (below), and `smoo` owns the semantic
-root `bun@x.y.z` to `@types/bun x.y.z` relationship.
+Bun types are also a root runtime policy. The root `@types/bun` is one exact version: the `packageManager` Bun version
+when the registry has published it, and otherwise the newest published one, which runtime synchronization selects.
+`@types/bun` is published with a Bun release, and the managed shell's Bun can precede its release (the canary in
+[managed-files.md](docs/managed-files.md) reports 1.4.6 while 1.4.5 is the newest `@types/bun`). Validation is offline,
+so it refuses what can never be right: a range, or types newer than the `packageManager` Bun. Package manifests are not
+forced to depend on Bun just because a test tsconfig opts into Bun globals. If a package does explicitly declare
+`@types/bun`, it names the root's catalog entry for it (below), and `smoo` owns the root `bun@x.y.z` to `@types/bun`
+relationship.
 
 A root dependency these policies check (the tool devDependencies, `@types/bun`, `@types/node`, `ttsc`) may be a Bun
 catalog reference, `catalog:` or `catalog:<name>`. smoo then judges the catalog entry Bun installs, names that entry in
@@ -390,18 +394,18 @@ Nx-backed CLI fixtures declare `cacheDirectory: ".nx/cache"` in their own `nx.js
 workspace-data database under the temporary workspace even when caller environment overrides are cleared. Their teardown
 stops the fixture daemon and removes that workspace; it must not leave one `~/.nx/<repoKey>` per fixture run.
 
-The root `@typescript/native` dependency follows TypeScript's documented side-by-side pattern: it aliases TypeScript 7
-and supplies the native compiler used by `ttsc`. Because `ttsc` resolves only the unscoped package by default, the
-managed devenv shell selects `node_modules/@typescript/native/bin/tsc` by default. A repository declaring
-`tooling/direnv/typescript-go.nix` instead requires its own `tooling/direnv/.devenv/profile/bin/tsgo`; a missing
-executable is a named refusal, never a stock-compiler fallback. The GitHub setup action persists that absolute path
-through `GITHUB_ENV`. Nx and other JavaScript tooling still require the full TypeScript compiler API, so workspace
-`typescript` stays on TypeScript 6. After install, setup-environment forces Bun's shared `.bun/node_modules/typescript`
-hoist onto that API package so Nx does not load `@typescript/native` (TS7) via the store
-([oven-sh/bun#33834](https://github.com/oven-sh/bun/issues/33834)). Both dependencies and the environment binding are
-required: TypeScript 7 under the unscoped name breaks Nx API calls such as `readConfigFile`.
+`devenv.smoo.nix` builds one pinned native TypeScript 7 compiler and links its Go module source into the checkout's
+devenv profile (`tooling/direnv/.devenv/profile/bin/tsc` and `tooling/direnv/.devenv/profile/tsc`) for typecheck, emit,
+and the `ttsc` plugin hosts. `tooling/direnv/ttsc-env.sh` always exports `TTSC_TSGO_BINARY` and `TTSC_TSGO_SOURCE` from
+those checkout profile paths (never from inherited `SMOO_*` variables) and refuses by name when either entry is absent;
+the GitHub setup action persists both through `GITHUB_ENV`. Nx and other JavaScript tooling require the full TypeScript
+compiler API, so workspace `typescript` stays on TypeScript 6. Because the root manifest still carries the
+`@typescript/native` (`npm:typescript@^7`) alias alongside it, `setup-environment` forces Bun's shared
+`.bun/node_modules/typescript` hoist onto the TypeScript 6 API package so Nx does not load TypeScript 7 via the store
+([oven-sh/bun#33834](https://github.com/oven-sh/bun/issues/33834)): TypeScript 7 under the unscoped name breaks Nx API
+calls such as `readConfigFile`.
 
-For `ttsc@0.37.1`, smoo temporarily distributes `patches/ttsc@0.37.1.patch` and registers it in the root
+For `ttsc@0.38.1`, smoo temporarily distributes `patches/ttsc@0.38.1.patch` and registers it in the root
 `patchedDependencies` before `smoo monorepo update` runs Bun installation; it removes every other `ttsc@` registration.
 The patch repairs import-extension handling during the compiler's internal forced-emission diagnostic pass; user
 `--noEmit` still writes no output. It also makes a source-plugin build lock waiter inspect the holder before it reports
@@ -435,10 +439,143 @@ file beside the compiler's outputs (a census in outDir) reports it with `PluginC
 each emit then hands the file's bytes to the host's writer after the compiler's own outputs (`driver/plugins.go`,
 `driver/rewrite.go`, `driver/emit_plugin.go`), so ttsc's build lane, its utility host and a plugin's own host such as
 typia's list it, and the executor keeps it. An unreported one is pruned as a file this emit did not produce. When a
-transform host fails after printing an error diagnostic of its own, ttsc skips its plain `tsgo --noEmit` recheck
-(`PluginFailureDiagnostics.transformHostReported`): that host has reported its program, and the recheck loads no plugin
-and reads each referenced project from its declaration outputs, so it could only add false errors. A host that printed
-none keeps the recheck, which leaves out the refusals a `DiagnosticPlugin` withdrew (`TTSC_WITHDRAWN_DIAGNOSTICS_PATH`).
+transform host fails, stock ttsc 0.38 skips its plain `tsgo --noEmit` recheck only for a host that acknowledged its
+complete Program report (`TTSC_DIAGNOSTICS_COMPLETION_TOKEN`, which its utility host answers;
+[samchon/ttsc#1862](https://github.com/samchon/ttsc/pull/1862), [#1863](https://github.com/samchon/ttsc/pull/1863)). A
+host that prints through the driver itself, typia's among them, sends no acknowledgement, so the patch also skips the
+recheck after a host that printed an error diagnostic of its own (`PluginFailureDiagnostics.transformHostReported`):
+that host has reported its program, and the recheck loads no plugin and reads each referenced project from its
+declaration outputs, so it could only add false errors. A host that did neither keeps the recheck, which leaves out the
+refusals a `DiagnosticPlugin` withdrew (`TTSC_WITHDRAWN_DIAGNOSTICS_PATH`). A load's package selection for a linked
+plugin host (`NativeSourcePackages.inspect`) copied the host's whole Go module into scratch before one `go list -find`:
+for the installed `ttsc` module about 2,600 files written, read and removed per cold selection, to answer from the
+manifests and two package directories. When the record store's identity proves the module, the patch lists it where it
+lies, under a generated `go.work` (`GOWORK`) and a Go `-overlay` that presents each contributor's files at
+`contrib/<name>`; the answer is recorded only when the module and contributors still hold their keyed digests after Go
+ran. A proposal, a contributor holding a nested `go.mod`, or a host entry under a link or a pruned directory is still
+observed in a copy.
+
+A plugin build's key names the Go SDK it builds with. For a `GOROOT` that is the toolchain ttsc bundles
+(`resolveGoCompiler` reports it `bundled`), the patch keys it by the platform package's `name@version` and the SDK's
+`VERSION` line, witnessing only those two files (`bundledGoRootIdentity` in
+`lib/plugin/internal/source/hashPluginBuildEnvironment.js`,
+[samchon/ttsc#1878](https://github.com/samchon/ttsc/issues/1878)). An installed package is never rewritten in place, and
+another toolchain is another version at another path. Stock ttsc walked and statted all of the bundled SDK's ~3,900
+files to guard its recorded identity, and its witness statted them again at each check: 71,847 lookups of the platform
+package per plugin load (3,681 distinct paths), which is the largest vnode churn ttsc puts on a busy host. With the
+patch it is about 660 (17 distinct paths). A `GOROOT` the project or host supplies keeps the full walk.
+
+Stock ttsc 0.38.1 builds every plugin host and its own compiler host against the TypeScript-Go revision it pins, so a
+project that checks with its own compiler (`TTSC_TSGO_BINARY`) got hosts built from a different compiler: on a
+consumer's test program a host from the pinned revision cost 21.1–21.6 s of CPU where our compiler takes 15.6–15.9 s.
+The patch lets a project declare the Go module directory its compiler was built from in `TTSC_TSGO_SOURCE`
+([samchon/ttsc#1889](https://github.com/samchon/ttsc/pull/1889); `ttsc-env.sh` sets it to the checkout profile's `tsc`
+source beside `TTSC_TSGO_BINARY`). `SourcePluginWorkspace.withCompilerSource` adds that directory to the build's overlay
+modules so it is hashed into the plugin cache key, copied and proven like the other overlays, written into the generated
+`go.work` as a workspace `replace` of the compiler module (`SourcePluginWorkspace.writeGoWork`), admitted only when its
+`go.mod` declares the compiler module of the build's line (`SourcePluginAdmission.requireCompilerSource`), and reported
+and watched as a plugin source (`loadProjectPlugins`); a declared path is resolved through symbolic links to its
+physical directory, and the scratch copy of a read-only tree (a Nix store path) is made writable by its owner. Our
+compiler source also provides `internal/batch` (`Begin() (programBound, end)`), the collector pacing its `tsc` command
+uses for one batch compilation, which a host built as a library did not get (3.44 s in Go's collector against 0.86 s for
+the compiler): when the declared source contains that package, `CompilerTarget.buildEnv` adds the `ttsc_compiler_batch`
+build tag and the compiler shim's `BeginBatchOnce` (`shim/compiler/batch.go`, `targets/7.1/bridge/compiler/batch.go`)
+calls it once per process from `driver.LoadProgram` (`driver/program.go`), only when the launcher marked the process
+one-shot with `TTSC_BATCH=1` (`BuildExecution.js`, `BATCH_ENV.js`); resident hosts (watch, serve, ttscserver) spawn with
+the marker cleared, `driver.Session` never begins a batch, and builds without the package take the no-op leg
+(`batch_noop.go`). Finally, on a warm start the launcher hashes, realpaths and stats each path once per load phase
+(`hashHostInputPaths`, `realpathHostInputPaths`, `PluginDescriptorInputObserver`, `PluginPackageResolution`,
+`WitnessedLoadAnswers`, `hashPluginBuildEnvironment`), removing host inputs listed twice, descriptor-input ancestor
+walks on every missing resolution candidate, per-directory realpaths of a non-bundled `GOROOT`, witness validation
+re-reading toolchain paths per directory, and probing the nearest `package.json` twice per ancestor, while sharing
+nothing across a load, a retry or a watch baseline. A plugin source or executable in a Nix store path proves its
+recorded content digest by the store path and its top directory's identity
+([samchon/ttsc#1902](https://github.com/samchon/ttsc/pull/1902)): a valid store path is immutable, and the store's
+volume, where ttsc cannot mint a clock reference, otherwise made every launch read the whole declared compiler source.
+Last, a one-shot `--noEmit` check (`TTSC_BATCH=1`, an effective `noEmit`) computes its diagnostics on the compiler's
+checker pool, as `tsc` does, while every type a transform or plugin reads still comes from `checkers[0]`
+([samchon/ttsc#1907](https://github.com/samchon/ttsc/pull/1907)); every other Program, a resident Session and any load
+that emits, stays on one checker, and a pooled Program refuses the emits that read a file's own checker. A host input
+that `lstat` finds missing is recorded as unresolved without a realpath walk
+([samchon/ttsc#1913](https://github.com/samchon/ttsc/pull/1913)): module-resolution candidates, every extension
+permutation of each specifier, are host inputs so that a file appearing there re-keys the load, and most of them never
+exist. The plugin build-environment record no longer keys on the per-invocation variables a jobserver, direnv or cowshed
+set (`MAKEFLAGS`, `CARGO_MAKEFLAGS`, `COWSHED_INSTALL_OBSERVED`, `DIRENV_DIFF`, `DIRENV_WATCHES`, `OLDPWD`, `SHLVL`;
+[samchon/ttsc#1912](https://github.com/samchon/ttsc/pull/1912)), so a warm launch replays it instead of running the Go
+tool again. A non-empty `NODE_OPTIONS` no longer turns off the descriptor-answer and capability caches when every
+`--require` target in it is listed in `TTSC_CACHE_TRUSTED_PRELOADS`
+([samchon/ttsc#1914](https://github.com/samchon/ttsc/pull/1914)): ttsc walks each listed preload's module graph through
+`module.children`, records its files as inputs of a descriptor answer and digests them into the capability keys, and
+whoever lists a preload vouches for everything it does beyond that graph. An unlisted preload still refuses those caches
+through their keys, and leaves a fresh evaluation's input observation complete, as upstream merged it: a consumer that
+reads an incomplete observation as an unobservable host input (`@ttsc/unplugin`'s freshness proof) then refused every
+Vite build under a sandbox's port-0 preload. A descriptor evaluator loads the build chain only when it compiles a
+TypeScript source ([samchon/ttsc#1915](https://github.com/samchon/ttsc/pull/1915)), so a `.cjs` descriptor starts 28
+modules instead of 251. A warm launch proves an absent resolution candidate with one lstat, resolves each ancestor
+directory once per load phase, and mints its temporary clock reference only when a proof needs one
+([samchon/ttsc#1916](https://github.com/samchon/ttsc/pull/1916)).
+
+The patch adds `TtscCompiler.downloadPluginModules()` for a consumer that builds its plugins offline later. Every source
+plugin that `prepare()` would build is loaded, keyed and given the same generated Go workspace (`loadProjectPlugins`
+with `goModulesOnly`, `buildSourcePlugin.downloadModules`), and Go's own `go mod download` then fetches and verifies
+each module that workspace's build list needs, against the workspace's `go.sum` files, into the module cache the
+environment selects (`GOMODCACHE`). Nothing is compiled: no plugin binary, build lock, package artifact or Go build
+cache entry is written, and no module list or checksum is restated outside Go. A later `prepare()` or compile in the
+same environment with module downloads off (`GOPROXY=off`) builds each plugin from that cache. Like `prepare()`, it is
+not a project check. The keyed reading and the workspace preparation are the build's own (`keySourceBuild`,
+`prepareSourceWorkspace`), so the build and the download cannot select different plugins.
+
+A resident `driver.Session` whose `Session.Apply` installs a new program generation resets `pluginsApplied`,
+`pluginsApplyErr` and the per-generation plugin ledgers (`declarations`, `inputs`, `outputs` via
+`linkedPluginState.resetGeneration` in `driver/session.go` and `driver/plugins.go`,
+[samchon/ttsc#255](https://github.com/samchon/ttsc/issues/255)): stock ttsc leaves the generation-1 latch and ledgers
+set across `Session.Apply`, so reusing one session across edits skipped linked `ProgramPlugin` hooks on every later
+generation. The direct `TSProgram.GetSourceFile` lookup of the changed file, which the 0.37.1 patch carried beside it,
+is upstream in 0.38.1 ([samchon/ttsc#1868](https://github.com/samchon/ttsc/pull/1868)), which also added
+`linkedPluginState.check`; the patch passes its hooks the `Program` like every other generation-bound hook.
+
+`PluginContext.Program` exposes the active `*Program` to every generation-bound linked hook (`ProgramPlugin`,
+`EmitTransformPlugin`, `DiagnosticPlugin`; `nil` for pre-load `SourcePreamblePlugin`), and
+`(*Program).LinkedEmitTransforms()` exports the ordered per-file `PluginTransform` list collected from registered
+`EmitTransformPlugin`s (`driver/plugins.go`, `driver/program.go`, `driver/emit_plugin.go`,
+[samchon/ttsc#255](https://github.com/samchon/ttsc/issues/255)): a host that transforms and prints TypeScript outside
+`EmitWithPluginTransformers` can run linked emit transforms per file without mutating the Program's parsed ASTs.
+
+ttsc's utility `transform` (`utility/host.go` `RunTransformWithIO`) and `serve` (`utility/serve.go` `buildServeCache`)
+lanes run `(*Program).LinkedEmitTransforms()` per file in a fresh `shimprinter.EmitContext`, restoring unset parent
+links (`shimast.SetParentInChildrenUnset`) before printing TypeScript and source maps
+([samchon/ttsc#255](https://github.com/samchon/ttsc/issues/255)): stock utility lanes ran only `ProgramPlugin`s and
+skipped `EmitTransformPlugin`s, forcing per-file transforms to mutate shared program trees. When no
+`EmitTransformPlugin` is registered, both lanes take the unchanged path.
+
+`EmitWithPluginTransformers` and `pluginEmitDiagnostics` (`driver/emit_plugin.go`, `driver/emit_plugin_output.go`)
+filter diagnostics, drop the checker refusals a linked `DiagnosticPlugin` withdraws via `LoweredDiagnostics`, and record
+those withdrawals (`recordWithdrawnDiagnostics`) at the pre-emit and JavaScript-emit gates: when every pre-emit error is
+withdrawn under `noEmitOnError`, declaration emit (`EmitOnlyDts`) temporarily clears `NoEmitOnError` around
+`emitProgram` (restoring it on return) so both JavaScript and `.d.ts` outputs emit while any unwithdrawn error still
+blocks emit; `EmitWithPluginTransformers` also flushes reported `ReportHostOutput` files (`writeHostOutputs`) on both
+the JS-only early return (when declarations and build info are off) and the declaration emit path so a linked plugin's
+side outputs survive JS-only emits too ([samchon/ttsc#255](https://github.com/samchon/ttsc/issues/255)).
+
+`resolveLinkedTransformPlugins` (`lib/plugin/resolveLinkedTransformPlugins.js`, re-exported from `lib/index.js` and
+`lib/index.d.ts`) exposes ttsc's own `loadProjectPlugins` and `serializeNativePlugins(linkedTransformPlugins(...))`
+resolution, returning `""` when a project configures no linked transform plugins; on the Go side,
+`driver.LoadProgramOptions.LinkedPluginsJSON` (`driver/program.go`, `driver/plugins.go` `loadLinkedPluginState`) lets a
+caller supply that manifest per `LoadProgram` or `NewSession` call instead of mutating process-wide
+`TTSC_LINKED_PLUGINS_JSON` ([samchon/ttsc#255](https://github.com/samchon/ttsc/issues/255)): an empty value preserves
+the existing environment lookup, while a non-empty value overrides it (including `"[]"` to disable linked plugins for
+one session) and names `LoadProgramOptions.LinkedPluginsJSON` on invalid JSON.
+
+A linked plugin that needs the target of a specifier no file of the Program wrote (a package its transform introduces, a
+module the checker printed) calls `shimcompiler.ResolveModuleName(program, moduleName, containingFile, mode)` and
+`shimcompiler.SourceFileForResolvedModule(program, resolved)` (`shim/compiler/neutral.go`, and for the TypeScript 7.1
+target `targets/7.1/bridge/compiler/neutral.go` with its regenerated facade). TypeScript 7.0's
+`Program.ResolveModuleName` is gone in 7.1, whose Program keeps no resolver and exports none, so a plugin had no call
+that compiles on both targets; the Program's cached resolutions hold only the specifiers its files wrote. Both legs
+resolve through the Program's own resolver (7.1: its unexported `newResolver`, linked by name), never a second resolver
+configuration. `containingFile` is the target's rooted file path, so `file.FileName()` passes as it is, and the result
+is used by inference (`IsResolved()`, `ResolvedFileName`): its type lives in the compiler's internal `module` package.
+
 The packaged managed asset is the source, so clean managed installs receive the same repairs without a compiler fork or
 edits to the dependency cache. The registration applies only to that exact compiler version; the repository's lockfile
 continues to own its compiler pin.
@@ -628,32 +765,46 @@ nothing when nothing changed:
   direnv's watches. Ordinary activation then selects changed pins while an unchanged shell stays cached; no forced
   refresh or second version witness is needed.
 - This repository's entry proper bootstraps the CLI and Nx plugin plus their transitive `workspace:*` runtime
-  dependencies, once each and dependency first, using `ttsc -p tsconfig.lib.json --emit` without calling Nx or smoo. The
-  existing `node_modules/.cache/smoo/dist-verified` markers gate emit, and absent or empty `dist` rebuilds even with a
-  marker. Bootstrap finishes before runtime-pin sync can invoke smoo. Install/postinstall and developer-link tasks run
-  their raw scripts and do not invoke the CLI. CLI-only rebuilds leave the plugin's Nx daemon and graph untouched. See
+  dependencies, once each and dependency first, using `ttsc -p tsconfig.lib.json --emit` without calling Nx or smoo.
+  The existing `node_modules/.cache/smoo/dist-verified` markers gate emit, and absent or empty `dist` rebuilds even
+  with a marker. Bootstrap finishes before runtime-pin sync can invoke smoo. Install/postinstall and developer-link
+  tasks run their raw scripts and do not invoke the CLI. CLI-only rebuilds leave the plugin's Nx daemon and graph
+  untouched. See
   [Self-hosted shell bootstrap](../../specs/cli/01_workspace_reconciliation.md#self-hosted-shell-bootstrap).
 - `smoo:cargo-fetch` bounds each `cargo fetch --locked`, which holds Cargo's package-cache lock while it runs and so
   stops every cargo that shares `CARGO_HOME` while it stalls: the fetch runs in a process group of its own under a 300 s
   deadline that kills the group, and git's low-speed limits end a stalled HTTP(S) transfer after about a minute. A fetch
   that is killed fails the task like any failed fetch (the Nx plugin README, "Cargo closure input", has the mechanism).
 - Shell secrets resolve only for an entry that installs; see below.
-- `tooling/direnv/ttsc-env.sh`, sourced by shell entry and by the git hooks, names the checkout's own native compiler in
-  `TTSC_TSGO_BINARY`, caches ttsc's plugin binaries in the checkout's `.cache/ttsc-plugins` (the output a repository's
-  plugin build target declares) and its Go build cache in `.cache/ttsc/go-build`. `GOFLAGS` carries `-trimpath`. A cache
-  the caller already exported wins, so a host or a sandbox that shares these caches across checkouts sets them itself,
-  unless the caller's environment was bound for another workspace (its `NX_WORKSPACE_ROOT_PATH` names another
+- `tooling/direnv/ttsc-env.sh`, sourced by shell entry and by the git hooks, always exports this checkout's own pinned
+  native compiler and Go module source from the checkout's devenv profile (`TTSC_TSGO_BINARY` at
+  `tooling/direnv/.devenv/profile/bin/tsc` and `TTSC_TSGO_SOURCE` at `tooling/direnv/.devenv/profile/tsc`), never
+  reading inherited `SMOO_*` variables and refusing by name when either entry is absent. It caches ttsc's plugin
+  binaries in the checkout's `.cache/ttsc-plugins` (the output a repository's plugin build target declares) and keeps
+  ttsc's Go build cache in the host's `$HOME/.cache/ttsc/go-build`: one cache serves every checkout's shared Go
+  dependencies while each plugin host's own packages still compile per checkout, and `ttsc clean` empties that directory
+  and never the host's `GOCACHE`. A repository shares it into its cowshed sandboxes with
+  `[caches] home = [".cache/ttsc"]` in main's `.cowshed.toml`. `smoo monorepo check` and `smoo monorepo validate` refuse
+  `tooling/direnv/ttsc-env.sh` beside a `.cowshed.toml` that does not share `.cache/ttsc`; a repository cowshed adopts
+  without a `.cowshed.toml` is not judged and gets a per-workspace cold Go build cache for ttsc until it adds
+  `[caches] home = [".cache/ttsc"]`. `GOFLAGS` carries `-trimpath`. `CGO_ENABLED` defaults to `0` because the plugins
+  ttsc builds are pure Go, and with cgo off neither ttsc's key nor the build asks the C toolchain; an inherited value
+  wins. A cache the caller already exported wins, so a host or a sandbox that places these caches elsewhere sets them
+  itself, unless the caller's environment was bound for another workspace (its `NX_WORKSPACE_ROOT_PATH` names another
   directory): that workspace's caches are dropped. Go's own caches keep Go's defaults. Sourced from a directory that is
-  not a workspace root, it refuses rather than cache beside that directory.
-- `SMOO_TYPECHECK_TSC` names the native compiler the inferred `typecheck` and `typecheck-tests` targets run.
-  `devenv.smoo.nix` builds it from one pinned TypeScript source revision with `go_1_27` from the `nixpkgs-go` input. The
-  targets run it directly rather than through ttsc, whose auto-loaded transform plugins (typia) check inside their own
-  host with ttsc's compiler. Transform diagnostics stay enforced where the transform runs: `tsc-js` for the lib program,
-  the test runner's transform for executed test files. The variable is a hashed input, so a revision bump misses the
-  cache. Emit, editors and ttsc plugins keep the npm `@typescript/native` compiler. A target run outside the devenv
-  shell fails on the unset variable rather than checking with another compiler under the same key. The module publishes
-  that one `nixpkgs-go` package set as the module argument `goPkgs`. A repository's `devenv.nix` takes Go from it
-  instead of importing the same Go inputs again, so both producers use one evaluated package set.
+  not a workspace root, it refuses rather than cache beside that directory, and with neither `HOME` nor
+  `TTSC_GO_CACHE_DIR` it refuses rather than guess the host's.
+- `SMOO_TYPECHECK_TSC` names the one pinned native TypeScript compiler that `devenv.smoo.nix` builds from a single
+  TypeScript source revision with `go_1_27` from the `nixpkgs-go` input for typecheck, emit, and the `ttsc` plugin
+  hosts. The module also places that binary (`profile/bin/tsc`) and its Go module source (`profile/tsc`) in the devenv
+  profile so `ttsc-env.sh` selects the same compiler and source in shells and git hooks alike. Inferred `typecheck` and
+  `typecheck-tests` run `SMOO_TYPECHECK_TSC` directly rather than through ttsc (except dialect-declaring dependencies,
+  which route through `ttsc`). Transform diagnostics stay enforced where the transform runs: `tsc-js` for the lib
+  program, the test runner's transform for executed test files. `SMOO_TYPECHECK_TSC` is keyed as an environment input,
+  so a revision bump misses the cache, and a target run outside the devenv shell fails on the unset variable rather than
+  checking with another compiler under the same key. The module publishes that one `nixpkgs-go` package set as the
+  module argument `goPkgs`. A repository's `devenv.nix` takes Go from it instead of importing the same Go inputs again,
+  so both producers use one evaluated package set.
 - `tooling/direnv/nx-socket-dir.sh` exports `NX_WORKSPACE_ROOT_PATH` and `NX_SOCKET_DIR`. A checkout gets its own socket
   dir under `DEVENV_RUNTIME`; an inherited one that resolves into another checkout is dropped. A cowshed workspace
   (`.cowshed/workspace.json`) uses `<link>/nx`, where `<link>` is the `COWSHED_RUNTIME_LINK` its `.cowshed/env` names:
@@ -1170,17 +1321,17 @@ Managed CI setup is split across local composite actions:
   archive, and the stamp is the input devenv's `smoo:install` watches, so a restored stamp beside a restored `.devenv`
   task state would skip the install that recreates those links. A `!node_modules/.smoo-install` cache path cannot do
   this, because actions/cache archives a listed directory whole and ignores excludes inside it.
-- `cache-ttsc-plugins` restores the compiled ttsc plugin binaries (`.cache/ttsc-plugins/plugins`) in `setup-devenv` and
-  saves them when `save-nix-devenv` runs at the end of the job. ttsc names each entry by a hash of what it was compiled
-  from and runs only an entry whose name it computes for the checkout, so the restore falls back to the newest cache of
-  the runner's OS and architecture: a release commit rewrites `bun.lock` and moves the exact key without changing a
-  plugin input. A composite action has no post step, so the save is a second call of the action. It runs after a red job
-  too, only when the restore was not an exact hit, and under the key that restore looked up, because the release steps
-  can have rewritten `bun.lock` by then. First it drops the entries the job did not use, judged by the `.last-used`
-  stamp ttsc writes on every hit and build: ttsc evicts only from a cache it owns, not one named by `TTSC_CACHE_DIR`, so
-  every earlier generation would otherwise ride along into each new key. A job that used no entry saves nothing, so an
-  emptied cache is never pinned to the exact key. A workflow that runs `setup-devenv` without `save-nix-devenv` restores
-  the plugins and never saves them.
+- `cache-ttsc-plugins` restores the compiled ttsc plugin binaries (`.cache/ttsc-plugins/plugins`, the store the shell
+  names) in `setup-devenv` and saves them when `save-nix-devenv` runs at the end of the job. ttsc names each entry by a
+  hash of what it was compiled from and runs only an entry whose name it computes for the checkout, so the restore falls
+  back to the newest cache of the runner's OS and architecture: a release commit rewrites `bun.lock` and moves the exact
+  key without changing a plugin input. A composite action has no post step, so the save is a second call of the action.
+  It runs after a red job too, only when the restore was not an exact hit, and under the key that restore looked up,
+  because the release steps can have rewritten `bun.lock` by then. First it drops the entries the job did not use,
+  judged by the `.last-used` stamp ttsc writes on every hit and build: ttsc evicts only from a cache it owns, not one
+  named by `TTSC_CACHE_DIR`, so every earlier generation would otherwise ride along into each new key. A job that used
+  no entry saves nothing, so an emptied cache is never pinned to the exact key. A workflow that runs `setup-devenv`
+  without `save-nix-devenv` restores the plugins and never saves them.
 
 The cache split is intentional. The store segment is large. Its key hashes the pins (`devenv.lock`, `devenv.yaml`), then
 the files that choose and override packages on top of them (`devenv.nix`, `devenv.smoo.nix`, `nixpkgs-overlay/`), and a

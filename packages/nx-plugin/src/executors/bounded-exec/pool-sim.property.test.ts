@@ -11,14 +11,14 @@ import {
   liveHeadroomRetry,
   MiB,
   type Policy,
-  type Regime,
   recordedAt,
-  type SimLeaf,
-  type SimWorld,
+  type Regime,
   scaled,
   scaledRetry,
   scaledWith,
+  type SimLeaf,
   simulate,
+  type SimWorld,
   today,
 } from './__tests__/pool-sim.js';
 import { admit, type MemoryLedger, type PoolAsk } from './pool-admission.js';

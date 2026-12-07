@@ -7,36 +7,34 @@
     "type": "git",
     "url": "git+https://github.com/smoothbricks/codebase.git"
   },
-  "packageManager": "bun@1.4.4",
+  "packageManager": "bun@1.4.6",
   "engines": {
     "node": ">=26.0.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.14",
-    "@nx/eslint": "24.0.3",
-    "@nx/expo": "24.0.3",
-    "@nx/js": "24.0.3",
+    "@nx/eslint": "24.0.6",
+    "@nx/expo": "24.0.6",
+    "@nx/js": "24.0.6",
     "@smoothbricks/nx-plugin": "workspace:*",
     "@swc-node/register": "1.12.0",
     "@swc/core": "1.15.43",
     "@swc/helpers": "0.5.23",
-    "@types/bun": "1.4.4",
+    "@types/bun": "1.4.5",
     "@types/node": "catalog:",
-    "@typescript-eslint/eslint-plugin": "^8.70.0",
-    "@typescript-eslint/parser": "^8.70.0",
+    "@typescript-eslint/eslint-plugin": "^8.74.0",
+    "@typescript-eslint/parser": "^8.74.0",
     "@typescript/native": "npm:typescript@^7.0.2",
     "astro-eslint-parser": "^1.2.2",
-    "eslint": "^10.11.0",
+    "eslint": "^10.15.0",
     "eslint-stdout": "workspace:*",
     "jiti": "^2.7.0",
     "mitata": "^1.0.34",
     "npm-packlist": "11.3.0",
-    "nx": "24.0.3",
-    "prettier": "^3.9.8",
+    "nx": "24.0.6",
     "tslib": "^2.8.1",
-    "ttsc": "0.37.1",
+    "ttsc": "0.38.1",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.70.0",
+    "typescript-eslint": "^8.74.0",
     "typia": "15.4.1",
     "verdaccio": "6.8.0"
   },
@@ -133,6 +131,7 @@
           "...",
           "spec-links",
           "no-unbounded-wait",
+          "lint-rules",
           "forbidden-spellings",
           "wiring-lint",
           "monorepo-check"
@@ -157,11 +156,14 @@
           "{workspaceRoot}/packages/nx-plugin/src/test-clock-policy.ts",
           "{workspaceRoot}/packages/nx-plugin/src/bounded-test-policy.ts",
           "{workspaceRoot}/packages/nx-plugin/src/bin/smoo-nx-test-clocks.ts",
-          "{workspaceRoot}/packages/validation/src/bun/preload.ts"
+          "{workspaceRoot}/packages/validation/src/bun/preload.ts",
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
         ],
         "options": {
           "commands": [
-            "biome check --files-ignore-unknown=true {projectRoot}",
+            "\"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}\" check --skip-unknown {tidySources}",
             "bun packages/nx-plugin/src/bin/smoo-nx-test-walks.ts",
             "bun --preload ./packages/validation/src/bun/preload.ts packages/nx-plugin/src/bin/smoo-nx-test-clocks.ts"
           ]
@@ -192,6 +194,27 @@
         ],
         "options": {
           "command": "bun tooling/checks/no-unbounded-wait.fixtures.ts",
+          "cwd": "{workspaceRoot}"
+        }
+      },
+      "lint-rules": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "inputs": [
+          "{workspaceRoot}/tooling/checks/lint-rules.fixtures.ts",
+          "{workspaceRoot}/packages/validation/src/bun/preload.ts",
+          "{workspaceRoot}/eslint.config.ts",
+          "{workspaceRoot}/tooling/checks/no-unbounded-wait.ts",
+          "{workspaceRoot}/tsconfig*.json",
+          "{workspaceRoot}/packages/cli/tsconfig*.json",
+          "{workspaceRoot}/tooling/tsconfig*.json",
+          {
+            "env": "SMOO_LINT_BUN"
+          },
+          "{workspaceRoot}/bun.lock"
+        ],
+        "options": {
+          "command": "bun --preload ./packages/validation/src/bun/preload.ts tooling/checks/lint-rules.fixtures.ts",
           "cwd": "{workspaceRoot}"
         }
       },
@@ -303,46 +326,8 @@
           }
         ]
       },
-      "cargo-test-build": {
-        "dependsOn": [
-          "...",
-          {
-            "target": "wire-fixtures",
-            "projects": [
-              "cowshed"
-            ]
-          }
-        ],
-        "inputs": [
-          "...",
-          "{workspaceRoot}/packages/cowshed/src/wire-fixtures.json",
-          {
-            "env": "LMAO_GIT_REVISION"
-          }
-        ]
-      },
-      "cargo-test-group-real-apfs": {
-        "dependsOn": [
-          "...",
-          {
-            "projects": [
-              "@smoothbricks/codebase"
-            ],
-            "target": "cargo-test-build"
-          }
-        ]
-      },
-      "cargo-test-group-real-apfs-host": {
-        "dependsOn": [
-          "...",
-          {
-            "projects": [
-              "@smoothbricks/codebase"
-            ],
-            "target": "cargo-test-build"
-          }
-        ]
-      }
+      "cargo-test-group-real-apfs": {},
+      "cargo-test-group-real-apfs-host": {}
     },
     "name": "@smoothbricks/codebase"
   },
@@ -350,23 +335,21 @@
     "@uwdata/flechette@2.7.0": "patches/@uwdata%2Fflechette@2.7.0.patch",
     "@conloca/content-api@0.1.16": "patches/@conloca%2Fcontent-api@0.1.16.patch",
     "@conloca/astro-cms@0.1.16": "patches/@conloca%2Fastro-cms@0.1.16.patch",
-    "nx@24.0.3": "patches/nx@24.0.3.patch",
-    "@nx/js@24.0.3": "patches/@nx%2Fjs@24.0.3.patch",
-    "ttsc@0.37.1": "patches/ttsc@0.37.1.patch",
+    "nx@24.0.6": "patches/nx@24.0.6.patch",
+    "@nx/js@24.0.6": "patches/@nx%2Fjs@24.0.6.patch",
+    "ttsc@0.38.1": "patches/ttsc@0.38.1.patch",
     "typia@15.4.1": "patches/typia@15.4.1.patch",
-    "@typia/interface@15.4.1": "patches/@typia%2Finterface@15.4.1.patch",
-    "scriptc@0.4.4": "patches/scriptc@0.4.4.patch"
+    "@typia/interface@15.4.1": "patches/@typia%2Finterface@15.4.1.patch"
   },
   "overrides": {
     "typia": "15.4.1",
-    "@nx/js": "24.0.3",
-    "nx": "24.0.3"
+    "@nx/js": "24.0.6",
+    "nx": "24.0.6"
   },
   "trustedDependencies": [
     "esbuild",
     "msgpackr-extract",
     "nx",
-    "scriptc",
     "sharp"
   ],
   "smoo": {

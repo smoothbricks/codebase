@@ -4,7 +4,6 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from
 import { basename, dirname, join } from 'node:path';
 import { BUILD_INPUTS_FILE, type BuildInputRecord, cargoBuildInputs } from '@smoothbricks/build-inputs';
 import { outsideTreesTmpdir } from '@smoothbricks/cargo-retain/testing/outside-trees';
-
 import {
   artifactFile,
   buildInputsOf,
@@ -12,8 +11,8 @@ import {
   depInfoPath,
   missingRustStdRemedy,
   publishArtifact,
-  type ZigbuildArtifact,
   zigbuildArgs,
+  type ZigbuildArtifact,
   zigbuildEnv,
 } from './executor.js';
 

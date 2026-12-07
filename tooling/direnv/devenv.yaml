@@ -20,7 +20,7 @@ inputs:
   devenv:
     url: github:cachix/devenv/v2.4.0?dir=src/modules
   # Go for devenv.smoo.nix, pinned to the patch release ttsc vendors inside its
-  # native package (0.37.1 -> go1.27.4); `smoo monorepo check` fails when the two
+  # native package (0.38.1 -> go1.27.4); `smoo monorepo check` fails when the two
   # disagree. Our curated channel above cannot supply it — rolling has no Go 1.27 —
   # so this is one leaf package from a nixpkgs that has it.
   #
@@ -55,4 +55,9 @@ inputs:
   # (specs/cowshed/14_nix.md, "mbx"), so a CI runner and a developer machine compile through the same mbx.
   mbx:
     url: path:../../packages/cowshed/nix/mbx
+    flake: true
+  # SmoothBricks fork of scriptc (pinned revision: native & wasm32-wasi static-tier compiler with
+  # --keep-exports and --tier static-only). Exact revision so `devenv update` never floats it.
+  scriptc:
+    url: github:smoothbricks/scriptc/b3ccb1ec86456234a4afefe138e058094c38a964
     flake: true

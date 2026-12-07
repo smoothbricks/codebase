@@ -1,7 +1,7 @@
 use cowshed_apfs::image::ImageCapacity;
 use cowshed_apfs::template::{blank_template, blank_template_path};
 use cowshed_apfs::{
-    ApfsBackend, CommandRunner, DetachIntent, DiskImageSource, ImageCapture, MacOsApfsBackend,
+    ApfsBackend, CommandRunner, DiskImageSource, ImageCapture, MacOsApfsBackend,
     SystemCommandRunner,
 };
 use cowshed_cli::args::parse_args;
@@ -20,17 +20,14 @@ use cowshed_core::metadata::{PortBlock, WorkspaceName};
 use cowshed_core::repository::RepoId;
 use cowshed_core::runtime::land_lease::{self, Holding};
 use cowshed_core::runtime::{ProjectRuntime, RecoveryScope};
-use cowshed_core::storage::apfs::native::{
-    KernelMountSource, MacOsApfsExecutionHost, SystemKernelMountSource,
-};
-use cowshed_core::storage::apfs::{ApfsSubstrateConfig, build_volume_label};
+use cowshed_core::storage::apfs::native::{KernelMountSource, SystemKernelMountSource};
 use cowshed_core::storage::bootstrap::{CanonicalRoots, ValidatedHostStorage};
 use cowshed_core::{Cowshed, ErrorCode, GatewayStoreBackend, Result};
 use cowshed_gateway::{
     ArrowAuditConfig, ArrowAuditSink, CredentialError, CredentialProvider, CredentialQuery,
     CredentialRecord, Gateway, GatewayConfig, MirrorCacheConfig, SystemConnector,
 };
-use cowshed_os::namespace::{HostNamespace, TestNamespace};
+use cowshed_os::namespace::TestNamespace;
 use cowshed_os::test_backstop::NO_PROGRESS;
 use cowshed_os::test_backstop::{
     AsyncCommandBackstop as _, ChildBackstop as _, CommandBackstop as _, FileBackstop as _,
@@ -51,8 +48,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 #[path = "../../../cowshed-apfs/tests/support/blank_image.rs"]
 mod blank_image;
+#[path = "../../../cowshed-core/tests/support/calm_pressure.rs"]
+mod calm_pressure;
 #[path = "../../../cowshed-core/tests/support/nx_reads.rs"]
 mod nx_dependencies;
+#[path = "../../../cowshed-core/tests/support/progress.rs"]
+mod progress;
 #[path = "../../../cowshed-apfs/tests/support/scratch_apfs.rs"]
 mod scratch_apfs;
 #[path = "../../../cowshed-core/tests/support/scratch_directory.rs"]
@@ -107,6 +108,16 @@ impl Fixture {
         Self::with_directory(Project::Plain)
     }
 
+    fn directory_with_pressure(memory_pressure: cowshed_core::host_pressure::Source) -> Self {
+        Self::with_root_and_pressure(
+            Project::Plain,
+            FixtureRoot::Directory(
+                scratch_directory::ScratchRoot::new("cli").expect("scratch directory root"),
+            ),
+            memory_pressure,
+        )
+    }
+
     fn with_directory(project: Project<'_>) -> Self {
         Self::with_root(
             project,
@@ -117,7 +128,7 @@ impl Fixture {
     }
 
     /// A fixture whose checkout holds `project`, committed: an APFS clone of this run's checkout
-    /// template for it ([`checkout_template`]).
+    /// template for it, with its installed Nx when it runs Nx ([`clone_checkout`]).
     fn with(project: Project<'_>) -> Self {
         Self::with_root(
             project,
@@ -126,6 +137,14 @@ impl Fixture {
     }
 
     fn with_root(project: Project<'_>, scratch: FixtureRoot) -> Self {
+        Self::with_root_and_pressure(project, scratch, calm_pressure::calm())
+    }
+
+    fn with_root_and_pressure(
+        project: Project<'_>,
+        scratch: FixtureRoot,
+        memory_pressure: cowshed_core::host_pressure::Source,
+    ) -> Self {
         let checkout = scratch.path().join("checkout");
         let store = scratch.path().join("store");
         let granted = scratch.path().join("granted");
@@ -139,8 +158,7 @@ impl Fixture {
                 &blank_template_path(&store, blank_image::CAPACITY),
             );
         }
-        test_template::clone_tree(&checkout_template(project), &checkout)
-            .expect("clone the checkout template");
+        clone_checkout(project, &checkout);
         // The fixture's workspaces run the host's own tools (bash, Bun, Nx's node), resolved
         // where production resolves them: the real host's program directories, named
         // explicitly (08_testing.md, "Fixtures").
@@ -156,7 +174,7 @@ impl Fixture {
         let storage = ValidatedHostStorage::new(
             home,
             program_directories,
-            CanonicalRoots::fixture(namespace, store),
+            CanonicalRoots::fixture(namespace, store, memory_pressure),
         );
         Self {
             _scratch: scratch,
@@ -235,20 +253,6 @@ impl Fixture {
     fn runner(&self) -> SystemCommandRunner {
         SystemCommandRunner::new(self.storage.namespace())
     }
-
-    /// A controller host over this fixture's store and checkout, built as the project runtime
-    /// builds one: its config and its runner carry the fixture's namespace.
-    fn controller_host(&self) -> MacOsApfsExecutionHost<SystemCommandRunner> {
-        MacOsApfsExecutionHost::new(
-            self.runner(),
-            ApfsSubstrateConfig::new(
-                self.storage.namespace(),
-                self.storage.store(),
-                &self.checkout,
-            ),
-        )
-        .expect("fixture controller")
-    }
 }
 
 /// The credentials a fixture gateway serves: none. A fixture gateway never reads the host's
@@ -288,7 +292,18 @@ enum Project<'a> {
     Declared,
 }
 
-impl Project<'_> {
+impl<'a> Project<'a> {
+    /// The repository's installed Nx a checkout of this project runs, if it runs Nx.
+    fn nx(self) -> Option<&'a Path> {
+        match self {
+            Self::Nx { nx, .. }
+            | Self::Build {
+                nx: Some((nx, _)), ..
+            } => Some(nx),
+            Self::Plain | Self::Build { nx: None, .. } | Self::Declared => None,
+        }
+    }
+
     /// The template's name: everything that varies between checkouts of one run. The toolchain
     /// paths are the run's own and the same in every test.
     fn key(self) -> &'static str {
@@ -329,8 +344,8 @@ impl Project<'_> {
         git(checkout, &["commit", "-q", "-m", "initial"]);
         match self {
             Self::Plain => {}
-            Self::Nx { nx, node, declared } => {
-                write_nx_project(checkout, nx, node, declared);
+            Self::Nx { node, declared, .. } => {
+                write_nx_project(checkout, node, declared);
                 git(checkout, &["add", "-A"]);
                 git(checkout, &["commit", "-q", "-m", "nx project"]);
             }
@@ -350,6 +365,34 @@ fn checkout_template(project: Project<'_>) -> PathBuf {
         |aside| project.write(aside),
     )
     .expect("the checkout template")
+}
+
+/// A fixture checkout holding `project` at `destination`: a clone of this run's committed checkout
+/// template and, when the project runs Nx, a clone of the run's installed Nx namespace as its
+/// ignored `node_modules` (08_testing.md, "one installed Nx per run"). The template holds no
+/// namespace, so the five-thousand-entry clone is this checkout's own and goes with its root.
+fn clone_checkout(project: Project<'_>, destination: &Path) {
+    test_template::clone_tree(&checkout_template(project), destination)
+        .expect("clone the checkout template");
+    let Some(nx) = project.nx() else {
+        return;
+    };
+    let started = std::time::Instant::now();
+    clone_repository_nx_install(destination, nx);
+    cowshed_os::eprintln!(
+        "cloned the repository's Bun-installed Nx namespace in {}: {:?}",
+        destination.display(),
+        started.elapsed()
+    );
+    for file in ["package.json", "dist/bin/nx.js"] {
+        assert_eq!(
+            fs::read(destination.join("node_modules/nx").join(file))
+                .expect("the fixture's installed Nx"),
+            fs::read(nx.join(file)).expect("the repository's installed Nx"),
+            "the fixture's Nx {file} must match the repository's patched product",
+        );
+    }
+    progress::completed_phase("fixture checkout");
 }
 
 impl Drop for Fixture {
@@ -412,6 +455,11 @@ async fn run(
         started.elapsed(),
         result.is_ok()
     );
+    // A verb that completed successfully is a phase of the lifecycle the run can see moved; a
+    // failed or refused one moved nothing (08_testing.md, "awake-idle-bound").
+    if matches!(result, Ok(0)) {
+        progress::completed_phase(&verb);
+    }
     let (stdout, stderr) = output.into_inner();
     (result, stdout, stderr)
 }
@@ -805,8 +853,8 @@ fn highest_free_port_blocks<const N: usize>(fixture: &Fixture) -> [PortBlock; N]
 /// `doctor --repair` moves the newer one to a free block: its grants publish the new block and
 /// its served `.cowshed/env` exports it.
 #[tokio::test(flavor = "multi_thread")]
-async fn real_apfs_doctor_repair_moves_the_newer_of_two_workspaces_sharing_a_port_block() {
-    let mut fixture = Fixture::with(Project::Plain);
+async fn doctor_repair_moves_the_newer_of_two_workspaces_sharing_a_port_block() {
+    let mut fixture = Fixture::directory();
     let mut service = fixture.open().await;
     adopt(&fixture, &mut service).await;
     fixture.start_gateway().await;
@@ -855,7 +903,7 @@ async fn real_apfs_doctor_repair_moves_the_newer_of_two_workspaces_sharing_a_por
             .collect()
     };
     // Plain doctor opens as an inspection, the way the CLI opens it, and changes nothing.
-    let mut inspection = ActorBridge::open_existing_at(
+    let mut inspection = ActorBridge::open_directory_existing_at(
         &fixture.checkout,
         RecoveryScope::Inspect,
         fixture.storage.clone(),
@@ -1170,7 +1218,8 @@ async fn directory_source_shell_records_follow_adopt_and_every_gated_land() {
         cowshed_core::runtime::shell_host::ShellHostProgram::with_arguments(
             cowshed(),
             vec![cowshed_core::runtime::shell_host::SHELL_HOST_ARGUMENT.into()],
-        ),
+        )
+        .expect("the cowshed binary as host program"),
     );
     let mut fixture = Fixture::directory();
     fs::write(fixture.checkout.join(".envrc"),
@@ -1320,7 +1369,8 @@ async fn directory_an_ungated_fold_returns_without_activating_its_lane_base_shel
         cowshed_core::runtime::shell_host::ShellHostProgram::with_arguments(
             cowshed(),
             vec![cowshed_core::runtime::shell_host::SHELL_HOST_ARGUMENT.into()],
-        ),
+        )
+        .expect("the cowshed binary as host program"),
     );
     let mut fixture = Fixture::directory();
     fs::write(fixture.checkout.join(".envrc"),
@@ -2203,10 +2253,10 @@ async fn directory_a_workspace_landed_through_the_controller_leaves_the_gateway_
 /// a base takes the block (the making-room test lost 45184 so), and the workspace's own session
 /// install on its next `exec` lets the claim go.
 #[tokio::test(flavor = "multi_thread")]
-async fn real_apfs_a_detached_workspace_keeps_its_port_block_until_it_attaches_again() {
+async fn directory_a_detached_workspace_keeps_its_port_block_until_it_attaches_again() {
     use std::io::Read as _;
 
-    let mut fixture = Fixture::with(Project::Plain);
+    let mut fixture = Fixture::directory();
     let mut service = fixture.open().await;
     adopt(&fixture, &mut service).await;
     fixture.start_gateway().await;
@@ -2215,10 +2265,6 @@ async fn real_apfs_a_detached_workspace_keeps_its_port_block_until_it_attaches_a
         .await
         .expect("serve the project");
     new_workspace(&mut service, "parked").await;
-    service
-        .reconcile_gateway()
-        .await
-        .expect("serve the parked session");
     let block = service
         .grants("parked")
         .await
@@ -2228,10 +2274,6 @@ async fn real_apfs_a_detached_workspace_keeps_its_port_block_until_it_attaches_a
     let claim = block.base() + 1;
 
     succeed(&mut service, ["detach", "parked"]).await;
-    service
-        .reconcile_gateway()
-        .await
-        .expect("remove the detached session");
     let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, claim))
         .expect_err("the store claims the detached block");
     assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse);
@@ -2248,112 +2290,6 @@ async fn real_apfs_a_detached_workspace_keeps_its_port_block_until_it_attaches_a
         "the session's install lets the store's claim go"
     );
     service.shutdown().await.expect("shutdown runtime");
-    fixture.stop_gateway().await;
-}
-
-/// A volume the gateway holds that loses its mount while its image stays attached is mounted
-/// again where it belongs (05_gateway.md, "Lost mounts"). On 2026-11-10 a restart of `fseventsd`
-/// left about 100 cowshed volumes so, every main and shed of the host, and each stayed unmounted
-/// until an operator mounted main and attached every shed by hand. Here the fixture's own main and
-/// shed lose their mounts to a Disk Arbitration unmount under the gateway's watch, their images
-/// left attached; the watch hears the kernel, remounts both through the heal's settle, with the
-/// canonical `nobrowse,owners` policy, and says so for each.
-#[tokio::test(flavor = "multi_thread")]
-async fn real_apfs_the_gateway_remounts_a_held_volume_that_lost_its_mount() {
-    use cowshed_core::LostMount;
-    use cowshed_core::storage::apfs::Remount;
-
-    let mut fixture = Fixture::with(Project::Plain);
-    let mut service = fixture.open().await;
-    adopt(&fixture, &mut service).await;
-    fixture.start_gateway().await;
-    service
-        .reconcile_gateway()
-        .await
-        .expect("serve the project");
-    let shed = new_workspace(&mut service, "shed").await;
-    // Nothing of the runtime holds either volume while the test unmounts it.
-    service.shutdown().await.expect("shutdown runtime");
-    let held = |mount: &Path| {
-        SystemKernelMountSource
-            .mounts()
-            .expect("own fixture mounts")
-            .into_iter()
-            .find(|kernel| kernel.mount_point == mount)
-    };
-    for mount in [&fixture.checkout, &shed] {
-        assert!(held(mount).is_some(), "{} is mounted", mount.display());
-    }
-
-    let (heard, mut hearing) = tokio::sync::mpsc::unbounded_channel();
-    let watch = cowshed_core::lost_mounts::watch(
-        cowshed_core::NativeGatewayInventory::new(fixture.storage.clone()),
-        move |lost| {
-            let _ = heard.send(lost);
-        },
-    )
-    .expect("arm the gateway's watch on lost mounts");
-    for mount in [&fixture.checkout, &shed] {
-        let unmount = cowshed_apfs::CommandRequest::new(
-            "/usr/sbin/diskutil",
-            [OsString::from("unmount"), mount.as_os_str().to_os_string()],
-        );
-        let result = fixture
-            .runner()
-            .run(&unmount, "fixture unmount")
-            .expect("run diskutil unmount")
-            .output;
-        assert!(
-            result.succeeded(),
-            "diskutil unmount {}: {result:?}",
-            mount.display()
-        );
-    }
-
-    let mut remounted = std::collections::BTreeMap::new();
-    while remounted.len() < 2 {
-        let lost = hearing.recv().await.expect("the watch runs");
-        match lost {
-            LostMount::Workspace {
-                workspace,
-                remount:
-                    Ok(Remount::Remounted {
-                        device,
-                        mount_point,
-                    }),
-            } => {
-                assert!(device.starts_with("/dev/disk"), "{device}");
-                remounted.insert(workspace.name().to_string(), mount_point);
-            }
-            other => panic!("a lost mount the watch did not remount: {other}"),
-        }
-    }
-    assert_eq!(
-        remounted,
-        [
-            ("main".to_owned(), fixture.checkout.clone()),
-            ("shed".to_owned(), shed.clone()),
-        ]
-        .into_iter()
-        .collect(),
-    );
-    for mount in [&fixture.checkout, &shed] {
-        let kernel = held(mount).unwrap_or_else(|| panic!("{} is mounted again", mount.display()));
-        assert!(!kernel.browse(), "{} is mounted nobrowse", mount.display());
-        assert!(
-            kernel.owners_honoured(),
-            "{} honours owners",
-            mount.display()
-        );
-        assert!(
-            mount
-                .join(cowshed_core::storage::WORKSPACE_MARKER_PATH)
-                .is_file(),
-            "{} carries its marker",
-            mount.display()
-        );
-    }
-    drop(watch);
     fixture.stop_gateway().await;
 }
 
@@ -2383,14 +2319,11 @@ impl WatchedRemoval {
             .mount(&volume)
             .canonicalize()
             .expect("the shed's build mount");
-        for mount in [&shed, &build] {
-            assert!(
-                kernel_mount_at(mount).is_some(),
-                "{} is mounted",
-                mount.display()
-            );
-        }
-        let (heard, hearing) = tokio::sync::mpsc::unbounded_channel();
+        service
+            .shutdown()
+            .await
+            .expect("stop supervisors before external unmount");
+        let (heard, mut hearing) = tokio::sync::mpsc::unbounded_channel();
         let watch = cowshed_core::lost_mounts::watch(
             cowshed_core::NativeGatewayInventory::new(fixture.storage.clone()),
             move |lost| {
@@ -2398,6 +2331,26 @@ impl WatchedRemoval {
             },
         )
         .expect("arm the gateway's watch on lost mounts");
+        let previous_volume = unmount_for_watch(
+            &fixture,
+            &shed,
+            &workspace_image(&fixture, &WorkspaceName::session("shed").expect("shed")),
+        );
+        match hearing.recv().await.expect("the watch runs") {
+            cowshed_core::LostMount::Workspace {
+                workspace,
+                remount:
+                    Ok(cowshed_core::storage::apfs::Remount::Remounted {
+                        device,
+                        mount_point,
+                    }),
+            } => {
+                assert_eq!(workspace.name().as_str(), "shed");
+                assert_watched_remount(&fixture, &shed, &mount_point, &device, &previous_volume);
+            }
+            other => panic!("the watch did not heal the shed: {other}"),
+        }
+        let service = fixture.reopen().await;
         Self {
             fixture,
             service,
@@ -2427,27 +2380,31 @@ impl WatchedRemoval {
         );
         // Nothing of the runtime holds main while the test unmounts it.
         self.service.shutdown().await.expect("shutdown runtime");
-        let unmount = cowshed_apfs::CommandRequest::new(
-            "/usr/sbin/diskutil",
-            [
-                OsString::from("unmount"),
-                self.fixture.checkout.as_os_str().to_os_string(),
-            ],
+        let volume = unmount_for_watch(
+            &self.fixture,
+            &self.fixture.checkout,
+            &workspace_image(&self.fixture, &WorkspaceName::main()),
         );
-        let result = self
-            .fixture
-            .runner()
-            .run(&unmount, "fixture unmount")
-            .expect("run diskutil unmount")
-            .output;
-        assert!(result.succeeded(), "diskutil unmount main: {result:?}");
         let mut main_remounted = false;
         while !main_remounted || self.answers.unanswered() {
             match self.hearing.recv().await.expect("the watch runs") {
                 LostMount::Workspace {
                     workspace,
-                    remount: Ok(Remount::Remounted { .. }),
-                } if workspace.name().as_str() == "main" => main_remounted = true,
+                    remount:
+                        Ok(Remount::Remounted {
+                            device,
+                            mount_point,
+                        }),
+                } if workspace.name().as_str() == "main" => {
+                    assert_watched_remount(
+                        &self.fixture,
+                        &self.fixture.checkout,
+                        &mount_point,
+                        &device,
+                        &volume,
+                    );
+                    main_remounted = true;
+                }
                 lost => self.answers.left_to_its_holder(lost),
             }
         }
@@ -2458,15 +2415,10 @@ impl WatchedRemoval {
                 mount.display()
             );
         }
-        let shed_image = cowshed_core::storage::StorageLayout::new(
-            self.fixture.storage.store(),
-            &RepoId::parse("fixture/dispatch").expect("repository identity"),
-        )
-        .expect("project layout")
-        .session_image(&WorkspaceName::session("shed").expect("shed"))
-        .expect("shed image")
-        .image()
-        .to_owned();
+        let shed_image = workspace_image(
+            &self.fixture,
+            &WorkspaceName::session("shed").expect("shed"),
+        );
         assert!(!shed_image.exists(), "rm released the shed's image");
         assert!(
             !self.layout.image(&self.volume).exists(),
@@ -2477,6 +2429,117 @@ impl WatchedRemoval {
     }
 }
 
+/// The canonical image of `workspace` in the fixture project.
+fn workspace_image(fixture: &Fixture, workspace: &WorkspaceName) -> PathBuf {
+    cowshed_core::storage::StorageLayout::new(
+        fixture.storage.store(),
+        &RepoId::parse("fixture/dispatch").expect("repository identity"),
+    )
+    .expect("project layout")
+    .canonical_image(workspace)
+    .expect("workspace image")
+    .image()
+    .to_owned()
+}
+
+/// What a remount keeps of an APFS volume: the workspace image the kernel attaches it from and
+/// the volume's APFS UUID, never its BSD name. A remount of a lost mount releases the unmounted
+/// survivor and attaches the image afresh (02_workspaces.md,
+/// `smoo/cowshed!n/unmounted-attachment-survivor`; 05_gateway.md, "Lost mounts"), so the kernel
+/// may hand the volume another slot. The UUID alone is no identity either: a fork's clone
+/// registers its source's volume UUIDs, and the image tells the two apart.
+#[derive(Debug, Eq, PartialEq)]
+struct VolumeIdentity {
+    image: PathBuf,
+    uuid: String,
+}
+
+/// The identity of the volume mounted at `mount`, proven the volume of the one attachment the
+/// kernel holds for `image`.
+fn mounted_volume(fixture: &Fixture, mount: &Path, image: &Path) -> VolumeIdentity {
+    let device = kernel_mount_at(mount)
+        .unwrap_or_else(|| panic!("{} is mounted", mount.display()))
+        .source_device;
+    let attachment = MacOsApfsBackend::new(fixture.runner())
+        .existing_attachment(image)
+        .unwrap_or_else(|error| panic!("read the attachment of {}: {error}", image.display()))
+        .unwrap_or_else(|| panic!("{} is attached", image.display()));
+    assert_eq!(
+        device,
+        attachment.volume_device(),
+        "{} is mounted from its own image {}",
+        mount.display(),
+        image.display()
+    );
+    let identifier = device
+        .strip_prefix("/dev/")
+        .unwrap_or_else(|| panic!("{device} is a device path"));
+    let uuid = cowshed_apfs::registered_apfs_containers()
+        .expect("read the registered APFS volumes")
+        .into_iter()
+        .flat_map(|container| container.volumes)
+        .find(|volume| volume.identifier == identifier)
+        .unwrap_or_else(|| panic!("{device} is a registered APFS volume"))
+        .volume_uuid;
+    VolumeIdentity {
+        image: attachment.image().to_owned(),
+        uuid,
+    }
+}
+
+fn unmount_for_watch(fixture: &Fixture, mount: &Path, image: &Path) -> VolumeIdentity {
+    let volume = mounted_volume(fixture, mount, image);
+    let unmount = cowshed_apfs::CommandRequest::new(
+        "/usr/sbin/diskutil",
+        [OsString::from("unmount"), mount.as_os_str().to_os_string()],
+    );
+    let result = fixture
+        .runner()
+        .run(&unmount, "fixture unmount")
+        .expect("run diskutil unmount")
+        .output;
+    assert!(
+        result.succeeded(),
+        "diskutil unmount {}: {result:?}",
+        mount.display()
+    );
+    volume
+}
+
+fn assert_watched_remount(
+    fixture: &Fixture,
+    expected: &Path,
+    reported: &Path,
+    whole_device: &str,
+    volume: &VolumeIdentity,
+) {
+    assert!(whole_device.starts_with("/dev/disk"), "{whole_device}");
+    assert_eq!(reported, expected);
+    let kernel = kernel_mount_at(expected)
+        .unwrap_or_else(|| panic!("{} is mounted again", expected.display()));
+    assert_eq!(
+        mounted_volume(fixture, expected, &volume.image),
+        *volume,
+        "the same APFS volume is remounted"
+    );
+    assert!(
+        !kernel.browse(),
+        "{} is mounted nobrowse",
+        expected.display()
+    );
+    assert!(
+        kernel.owners_honoured(),
+        "{} honours owners",
+        expected.display()
+    );
+    assert!(
+        expected
+            .join(cowshed_core::storage::WORKSPACE_MARKER_PATH)
+            .is_file(),
+        "{} carries its marker",
+        expected.display()
+    );
+}
 /// The kernel's mount at `mount`, if any.
 fn kernel_mount_at(mount: &Path) -> Option<cowshed_apfs::mounts::KernelMountSnapshot> {
     SystemKernelMountSource
@@ -2523,29 +2586,9 @@ impl ShedAnswers {
     }
 }
 
-/// A removal holds its workspace's image lock from before it unmounts the build volume the
-/// checkout links, so the watch on lost mounts finds the lock held and mounts nothing of a
-/// workspace being removed (05_gateway.md, "Lost mounts"; 02_workspaces.md, `rm` step 4). Here
-/// the removal and the watch run as they come: the unmount of the shed's build volume wakes the
-/// watch while the removal releases that volume, and without the lock the watch took the shed
-/// and settled its mount again over a build image the removal had just released.
-#[tokio::test(flavor = "multi_thread")]
-async fn real_apfs_a_removal_under_the_lost_mount_watch_detaches_and_remounts_nothing() {
-    let mut removal = WatchedRemoval::armed().await;
-    // Forked seconds ago: forced past the age floor alone.
-    succeed(&mut removal.service, ["rm", "shed", "--force"]).await;
-    removal.finish().await;
-}
-
-/// The same removal with its detach of the shed's build image held, as on 2026-11-17, when three
-/// removals refused: the watch read the shed, its volume mounted and its build volume just
-/// unmounted, as having lost its mount, took the free lock and pinned the build volume's device
-/// to mount it again, and every detach of that image by the removal answered `Resource busy`. A
-/// reader of the build volume's raw device holds the detach in its grace, between the volume's
-/// unmount and its image's release, until the watch has answered for the shed: the window the
-/// watch met, held open instead of raced. The watch answers that the lock's holder has the shed,
-/// the reader lets go, the detach goes through and the removal succeeds, and the watch remounts
-/// nothing of the shed.
+/// Heal the shed after an independent native unmount, then hold its retirement between build
+/// unmount and image release with a raw-device reader. The watcher leaves the volume to the
+/// removal's image lock, then still heals main at its canonical mount after removal.
 #[tokio::test(flavor = "multi_thread")]
 async fn real_apfs_a_removal_under_the_lost_mount_watch_leaves_a_held_build_detach_unpinned() {
     use cowshed_core::LostMount;
@@ -2611,9 +2654,8 @@ async fn real_apfs_a_removal_under_the_lost_mount_watch_leaves_a_held_build_deta
 /// register, read from the I/O Registry (01_storage.md, "Host namespace"), so another user's
 /// attach moves no reading this test or `make_room` decides on, and every outcome is exact.
 ///
-/// With both sessions idle (the runtime that served their supervisors shut down), a cap nothing
-/// can meet is said by name and detaches nothing, never failing. A process working in the older
-/// session keeps it attached while the newer one is the command's own: the warning names the
+/// A process working in the older session keeps it attached while the newer one is the command's
+/// own (both supervisors are stopped): the warning names the
 /// holder's hold, and a land holding its lease keeps it attached the same way. Once the holder is
 /// gone, a cap one medium short detaches the least recently used session alone, which leaves the
 /// namespace under the cap, and the detached session attaches again on its next `exec`.
@@ -2688,35 +2730,6 @@ async fn real_apfs_making_room_detaches_the_least_recently_used_idle_session_and
     // One medium past the cap as the namespace stands.
     let one_short = |reading: MediaReading| reading.excess(0, 1) - 1;
 
-    // Nothing can meet a cap of zero: said by name, nothing detached, never a failure.
-    let made = make_room(&fixture.storage, &demand(&[]), 0, gateway.as_ref()).await;
-    assert!(made.detached.is_empty(), "{made:?}");
-    let refusal = made.unmet.expect("no workspace frees a whole cap");
-    assert_eq!(refusal.code, ErrorCode::Conflict, "{refusal}");
-    for named in [
-        "fixture/dispatch/main ",
-        "fixture/dispatch/older ",
-        "fixture/dispatch/newer ",
-        "(main, never detached)",
-        "(idle)",
-        "match-notification queue",
-    ] {
-        assert!(
-            refusal.message.contains(named),
-            "{named}: {}",
-            refusal.message
-        );
-    }
-    assert!(
-        refusal.hint.contains("cowshed detach <ws>"),
-        "{}",
-        refusal.hint
-    );
-    assert!(
-        mounted(&older) && mounted(&newer),
-        "a shortfall detaches nothing"
-    );
-
     // A process working in the older session holds it, and the newer one is the command's own:
     // the plan picks the older one, its unmount is refused, and the media read again are unmoved.
     let mut host = HostProcesses(Vec::new());
@@ -2738,7 +2751,20 @@ async fn real_apfs_making_room_detaches_the_least_recently_used_idle_session_and
         "{}",
         refusal.message
     );
-    assert!(mounted(&older), "the held session stays attached");
+    assert!(
+        entry(&refusal.message, "fixture/dispatch/main").ends_with("(main, never detached)"),
+        "{}",
+        refusal.message
+    );
+    assert!(
+        refusal.message.contains("match-notification queue"),
+        "{refusal}"
+    );
+    assert!(refusal.hint.contains("cowshed detach <ws>"), "{refusal}");
+    assert!(
+        mounted(&older) && mounted(&newer),
+        "the shortfall detaches nothing"
+    );
     host.end();
 
     // A land of the older session holds its land lease: making room counts it busy too.
@@ -2838,7 +2864,7 @@ fn developer_nx(fixture: &Fixture) -> (PathBuf, PathBuf) {
     let installed = fixture_nx(&fixture.checkout);
     test_template::clone_tree(&installed, &nx).expect("clone the installed Nx");
     let modules = nx.join("node_modules");
-    clone_nx_store_entries(&installed, &modules.join(".bun"));
+    clone_nx_store_entries(&installed, &modules.join(".bun"), FIXTURE_OPTIONAL_PEERS);
     // Nx's bindings are the links Bun left beside it in its store entry. A relative one names a
     // store entry, now cloned under this package's `.bun`; one into Bun's global store stays.
     let bun_root = bun_namespace(&installed);
@@ -2976,11 +3002,42 @@ fn install_in_fixture_profile(fixture: &Fixture, name: &str, program: &Path) {
     std::os::unix::fs::symlink(program, profile.join(name)).unwrap();
 }
 
+/// The optional peers a fixture's Nx install selects: none. The fixture projects run
+/// `nx:run-commands` from `project.json` and load no TypeScript plugin, so nothing reaches Nx's
+/// optional `@swc-node/register` and `@swc/core` peers (08_testing.md, "one installed Nx per run").
+const FIXTURE_OPTIONAL_PEERS: &[&str] = &[];
+
+/// The peers `manifest` marks optional (`peerDependenciesMeta.<name>.optional`) and does not also
+/// name as a dependency or optional dependency, less those `requested`: what an install omits.
+fn omitted_peers(
+    manifest: &serde_json::Value,
+    requested: &[&str],
+) -> std::collections::BTreeSet<String> {
+    let Some(peers) = manifest["peerDependencies"].as_object() else {
+        return std::collections::BTreeSet::new();
+    };
+    peers
+        .keys()
+        .filter(|name| {
+            manifest["peerDependenciesMeta"][name.as_str()]["optional"].as_bool() == Some(true)
+                && !["dependencies", "optionalDependencies"]
+                    .iter()
+                    .any(|field| manifest[*field].get(name.as_str()).is_some())
+                && !requested.contains(&name.as_str())
+        })
+        .cloned()
+        .collect()
+}
+
 /// The installed dependency closure of `nx`, walked through the repository's own Bun store:
 /// each package's dependencies resolve to the sibling Bun linked beside it in the same store
 /// entry, so the walk yields the exact instances the repository runs, platform binaries for
-/// this host included and other platforms' absent, as Bun's linker left them.
-fn nx_install_closure(nx: &Path) -> std::collections::BTreeMap<String, PathBuf> {
+/// this host included and other platforms' absent, as Bun's linker left them. An optional peer
+/// is followed only where `requested` selects it ([`omitted_peers`]).
+fn nx_install_closure(
+    nx: &Path,
+    requested: &[&str],
+) -> std::collections::BTreeMap<String, PathBuf> {
     let mut members = std::collections::BTreeMap::new();
     let mut queue = vec![nx.to_path_buf()];
     while let Some(directory) = queue.pop() {
@@ -3008,11 +3065,15 @@ fn nx_install_closure(nx: &Path) -> std::collections::BTreeMap<String, PathBuf> 
                 .parent()
                 .expect("a package sits in its store neighbourhood")
         };
+        let omitted = omitted_peers(&manifest, requested);
         for field in ["dependencies", "optionalDependencies", "peerDependencies"] {
             let Some(dependencies) = manifest[field].as_object() else {
                 continue;
             };
             for dependency in dependencies.keys() {
+                if field == "peerDependencies" && omitted.contains(dependency) {
+                    continue;
+                }
                 let sibling = neighbourhood.join(dependency);
                 if sibling.exists() {
                     queue.push(
@@ -3066,6 +3127,67 @@ fn clone_nx_namespace(templates: &Path, destination: &Path, write: impl FnOnce(&
     test_template::clone_tree(&installed, destination).expect("clone the installed Nx template");
 }
 
+//#region smoo/cowshed!n/one-installed-nx-per-run
+#[test]
+fn an_nx_install_keeps_required_and_selected_peers_and_omits_unselected_optional_ones() {
+    let scratch = scratch_directory::ScratchRoot::new("nx-peers").expect("scratch root");
+    let bun = scratch.path().join("node_modules/.bun");
+    let package = |entry: &str, name: &str, manifest: serde_json::Value| {
+        let directory = bun.join(entry).join("node_modules").join(name);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("package.json"), manifest.to_string()).unwrap();
+        directory
+    };
+    let host = package(
+        "host@1.0.0",
+        "host",
+        serde_json::json!({
+            "name": "host",
+            "peerDependencies": { "required-peer": "*", "optional-peer": "*", "selected-peer": "*" },
+            "peerDependenciesMeta": { "optional-peer": { "optional": true }, "selected-peer": { "optional": true } },
+        }),
+    );
+    for name in ["required-peer", "optional-peer", "selected-peer"] {
+        package(
+            &format!("{name}@1.0.0"),
+            name,
+            serde_json::json!({ "name": name }),
+        );
+        std::os::unix::fs::symlink(
+            Path::new("../..").join(format!("{name}@1.0.0/node_modules/{name}")),
+            bun.join("host@1.0.0/node_modules").join(name),
+        )
+        .unwrap();
+    }
+
+    let members: Vec<String> = nx_install_closure(&host, &["selected-peer"])
+        .into_keys()
+        .collect();
+    assert_eq!(members, ["host", "required-peer", "selected-peer"]);
+
+    let cloned = scratch.path().join("cloned/.bun");
+    clone_nx_store_entries(&host, &cloned, &["selected-peer"]);
+    let mut entries: Vec<String> = fs::read_dir(&cloned)
+        .unwrap()
+        .map(|item| item.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(
+        entries,
+        ["host@1.0.0", "required-peer@1.0.0", "selected-peer@1.0.0"]
+    );
+    let omitted = cloned.join("host@1.0.0/node_modules/optional-peer");
+    assert!(
+        fs::symlink_metadata(&omitted).is_err(),
+        "the unselected optional peer's link is gone from the cloned entry"
+    );
+    assert!(
+        cloned
+            .join("host@1.0.0/node_modules/selected-peer")
+            .exists()
+    );
+}
+//#endregion smoo/cowshed!n/one-installed-nx-per-run
 #[test]
 fn directory_nx_install_is_materialized_once_across_checkout_templates() {
     let scratch = scratch_directory::ScratchRoot::new("nx-install-template").expect("scratch root");
@@ -3105,8 +3227,30 @@ fn directory_nx_install_is_materialized_once_across_checkout_templates() {
     }
 }
 
+//#region smoo/cowshed!n/one-installed-nx-per-run
+#[test]
+fn an_nx_checkout_template_holds_no_installed_namespace_and_its_fixture_does() {
+    let (nx, node) = repository_nx();
+    let project = Project::Nx {
+        nx: &nx,
+        node: &node,
+        declared: true,
+    };
+    let template = checkout_template(project);
+    assert!(
+        !template.join("node_modules").exists(),
+        "the checkout template {} must not retain an installed Nx namespace",
+        template.display()
+    );
+    let scratch = scratch_directory::ScratchRoot::new("nx-checkout").expect("scratch root");
+    let checkout = scratch.path().join("checkout");
+    clone_checkout(project, &checkout);
+    assert_nx_executable(&checkout);
+}
+//#endregion smoo/cowshed!n/one-installed-nx-per-run
+
 fn write_repository_nx_install(installed: &Path, nx: &Path) {
-    clone_nx_store_entries(nx, &installed.join(".bun"));
+    clone_nx_store_entries(nx, &installed.join(".bun"), FIXTURE_OPTIONAL_PEERS);
     // The links Bun's install leaves at the namespace root, recreated relative so they
     // survive the cloning every fixture performs: `node_modules/nx` and its `.bin` entries.
     let bun_root = bun_namespace(nx);
@@ -3153,14 +3297,18 @@ fn lexical_target(link: &Path, target: &Path) -> PathBuf {
 /// Clone into `bun_destination` every store entry of `nx`'s Bun namespace that its installed
 /// closure reaches, by entry directory name: cloning an entry clones the package and the
 /// dependency links Bun left beside it in one move. The set is closed along the entries' own
-/// relative links, so a cloned entry never points at a sibling that was not cloned with it.
-/// Packages Bun shares through its global store are already installed on the host and stay
-/// there — the read-grant traversal expects them in the store, not in the checkout.
-fn clone_nx_store_entries(nx: &Path, bun_destination: &Path) {
+/// relative links, so a cloned entry never points at a sibling that was not cloned with it,
+/// except the peers its package marks optional and `requested` does not select
+/// ([`omitted_peers`]): their links are removed from the clone, with a scope directory left
+/// empty, as Bun installs no link for a peer it does not install. Packages Bun shares through its
+/// global store are already installed on
+/// the host and stay there — the read-grant traversal expects them in the store, not in the
+/// checkout.
+fn clone_nx_store_entries(nx: &Path, bun_destination: &Path, requested: &[&str]) {
     let bun_root = bun_namespace(nx);
     fs::create_dir_all(bun_destination).unwrap();
     let mut entries = std::collections::BTreeMap::new();
-    for directory in nx_install_closure(nx).values() {
+    for directory in nx_install_closure(nx, requested).values() {
         let Some(entry) = directory
             .ancestors()
             .find(|ancestor| ancestor.parent() == Some(bun_root))
@@ -3178,6 +3326,8 @@ fn clone_nx_store_entries(nx: &Path, bun_destination: &Path) {
     }
     let mut pending: Vec<PathBuf> = entries.values().cloned().collect();
     while let Some(entry) = pending.pop() {
+        let links = entry.join("node_modules");
+        let omitted = entry_omitted_peers(&links, requested);
         let mut stack = vec![entry];
         while let Some(directory) = stack.pop() {
             // A store entry another process is pruning mid-walk simply contributes no
@@ -3192,6 +3342,14 @@ fn clone_nx_store_entries(nx: &Path, bun_destination: &Path) {
                     continue;
                 };
                 if file_type.is_symlink() {
+                    if path
+                        .strip_prefix(&links)
+                        .ok()
+                        .and_then(Path::to_str)
+                        .is_some_and(|name| omitted.contains(name))
+                    {
+                        continue;
+                    }
                     let Ok(target) = fs::read_link(&path) else {
                         continue;
                     };
@@ -3227,9 +3385,66 @@ fn clone_nx_store_entries(nx: &Path, bun_destination: &Path) {
         // does not exist; there is nothing to clone for it, and the traversal
         // asserts on whatever a consumer actually reaches.
         if entry.exists() {
-            clone_or_copy_tree(entry, &bun_destination.join(name));
+            let cloned = bun_destination.join(name);
+            clone_or_copy_tree(entry, &cloned);
+            let links = cloned.join("node_modules");
+            for peer in entry_omitted_peers(&links, requested) {
+                let link = links.join(&peer);
+                match fs::remove_file(&link) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        panic!("remove the omitted peer link {}: {error}", link.display())
+                    }
+                }
+                if peer.starts_with('@') {
+                    // An emptied scope goes too; one still holding a binding refuses and stays.
+                    let scope = link.parent().expect("a scoped peer sits in its scope");
+                    match fs::remove_dir(scope) {
+                        Ok(()) => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => {
+                            panic!("remove the emptied scope {}: {error}", scope.display())
+                        }
+                    }
+                }
+            }
         }
     }
+}
+
+/// The peers omitted ([`omitted_peers`]) by the packages a Bun store entry holds itself: the
+/// directories (scoped ones one level down) beside the entry's links in its `node_modules`.
+fn entry_omitted_peers(links: &Path, requested: &[&str]) -> std::collections::BTreeSet<String> {
+    let mut omitted = std::collections::BTreeSet::new();
+    let mut packages = Vec::new();
+    for item in fs::read_dir(links).into_iter().flatten().flatten() {
+        let Ok(file_type) = item.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        if item.file_name().to_string_lossy().starts_with('@') {
+            for scoped in fs::read_dir(item.path()).into_iter().flatten().flatten() {
+                if scoped.file_type().is_ok_and(|kind| kind.is_dir()) {
+                    packages.push(scoped.path());
+                }
+            }
+        } else {
+            packages.push(item.path());
+        }
+    }
+    for package in packages {
+        let Ok(bytes) = fs::read(package.join("package.json")) else {
+            continue;
+        };
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&bytes).expect("an installed package manifest parses");
+        omitted.extend(omitted_peers(&manifest, requested));
+    }
+    omitted
 }
 
 /// `nx`'s `bin` entries as Bun links them in `namespace`, whose `nx` binding names it:
@@ -3311,11 +3526,26 @@ fn clone_or_copy_tree(source: &Path, destination: &Path) {
 /// An Nx project whose `a:build` writes `a/generated.txt` and whose `a:test` reads it (its
 /// default inputs include it). `declared` says whether `a:build` declares that output. Written,
 /// not committed: the caller commits once it has written all it adds.
-fn write_nx_project(checkout: &Path, nx: &Path, node: &Path, declared: bool) {
-    // A command a workspace runs by name, as a land's publish job runs `node`,
-    // resolves through its shim directory, which travels with every clone (03_caches.md).
-    fs::create_dir_all(checkout.join(".cowshed/bin")).unwrap();
-    std::os::unix::fs::symlink(node, checkout.join(".cowshed/bin/node")).unwrap();
+fn write_nx_project(checkout: &Path, node: &Path, declared: bool) {
+    // A command a workspace runs by name, as a land's publish job and adoption check run `node`,
+    // resolves through its shim directory, which travels with every clone (03_caches.md). This
+    // repository declares its Node with the module compile cache off, as a repository's own
+    // wrapper may: every fixture checkout is cloned at a fresh scratch path and Node keys the
+    // cache by absolute module path, so a fixture's cache would only ever be written, never read.
+    // A cold real Nx graph wrote and renamed 487 entries (28-165 s under gate load, against
+    // 0.6-1.5 s with the cache off); Nx's plugin workers inherit the setting. The real Node is the
+    // shim's sibling link `node.real`, so no shell text carries its path, and Node reports the
+    // same resolved executable as before.
+    let bin = checkout.join(".cowshed/bin");
+    fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(node, bin.join("node.real")).unwrap();
+    let shim = bin.join("node");
+    fs::write(
+        &shim,
+        "#!/bin/sh\nNODE_DISABLE_COMPILE_CACHE=1 exec \"$0.real\" \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).unwrap();
     let node = node.display();
     let outputs = if declared {
         r#"["{projectRoot}/generated.txt"]"#
@@ -3351,21 +3581,6 @@ fn write_nx_project(checkout: &Path, nx: &Path, node: &Path, declared: bool) {
         ),
     )
     .unwrap();
-    let started = std::time::Instant::now();
-    clone_repository_nx_install(checkout, nx);
-    cowshed_os::eprintln!(
-        "cloned the repository's Bun-installed Nx namespace in {}: {:?}",
-        checkout.display(),
-        started.elapsed()
-    );
-    for file in ["package.json", "dist/bin/nx.js"] {
-        assert_eq!(
-            fs::read(checkout.join("node_modules/nx").join(file))
-                .expect("the fixture's installed Nx"),
-            fs::read(nx.join(file)).expect("the repository's installed Nx"),
-            "the fixture's Nx {file} must match the repository's patched product",
-        );
-    }
 }
 
 /// A cloned Nx project must retain the real package-manager executable entry the keeper runs.
@@ -3428,12 +3643,10 @@ fn controller_commitments(telemetry: &Path) -> Vec<cowshed_core::api::dto::Contr
     found
 }
 
-/// The fixture's check running `targets` across its projects with the repository's Nx and Node.
-fn nx_run_many(node: &Path, targets: &str) -> String {
-    format!(
-        "{} node_modules/nx/dist/bin/nx.js run-many -t {targets}",
-        node.display()
-    )
+/// The fixture's check running `targets` across its projects with the repository's Nx and the
+/// Node its shim directory declares ([`write_nx_project`]).
+fn nx_run_many(targets: &str) -> String {
+    format!("node node_modules/nx/dist/bin/nx.js run-many -t {targets}")
 }
 
 fn land_adoptions(telemetry: &Path) -> Vec<cowshed_core::api::dto::LandAdoptionCommitment> {
@@ -3517,8 +3730,8 @@ async fn land_nx_project(
     .unwrap()
     .trim()
     .to_owned();
-    let build = nx_run_many(&node, "build");
-    let test = nx_run_many(&node, "test");
+    let build = nx_run_many("build");
+    let test = nx_run_many("test");
     // The undeclared output is untracked work in the topic, which a retire refuses.
     let report = land(&mut service, "topic", false, &[&build, &test]).await;
     cowshed_os::eprintln!("land report: {report:?}");
@@ -3642,8 +3855,8 @@ async fn directory_adoption_never_reexecutes_shell_checks_or_uncacheable_tasks_s
     fs::write(topic.join("a/src.txt"), b"landed input\n").unwrap();
     git(&topic, &["commit", "-q", "-am", "change input"]);
     let shell = "printf 'once\\n' >> .cowshed/shell-runs";
-    let test = format!("{} node_modules/nx/dist/bin/nx.js test a", node.display());
-    let report = land(&mut service, "topic", false, &[shell, &test]).await;
+    let test = "node node_modules/nx/dist/bin/nx.js test a";
+    let report = land(&mut service, "topic", false, &[shell, test]).await;
     let Adoption::Adopted { check, .. } = &report.build_volume.adoption else {
         panic!("the build volume was not adopted: {report:?}");
     };
@@ -3688,6 +3901,27 @@ async fn directory_adoption_never_reexecutes_shell_checks_or_uncacheable_tasks_s
         "uncacheable findings retain the checked hash"
     );
     assert_eq!(check.failed, [], "{check:?}");
+    // The checks ran in the topic and the adoption check in main, each through the fixture's Node
+    // shim ([`write_nx_project`]): neither wrote a module compile cache entry where the supervisor
+    // points `NODE_COMPILE_CACHE` (03_caches.md).
+    for checkout in [&topic, &fixture.checkout] {
+        let mut entries = Vec::new();
+        let mut pending = vec![checkout.join(".cowshed/cache/node-compile-cache")];
+        while let Some(directory) = pending.pop() {
+            let Ok(listing) = fs::read_dir(&directory) else {
+                continue;
+            };
+            for entry in listing {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    entries.push(path);
+                }
+            }
+        }
+        assert_eq!(entries, Vec::<PathBuf>::new(), "compile cache entries");
+    }
     assert_eq!(
         check.unattributed.len(),
         1,
@@ -3882,8 +4116,8 @@ fn write_cargo_workspace(checkout: &Path, rust: &RustToolchain) {
 /// with its outputs declared and/or the Cargo workspace, with every build output and the tests'
 /// own control files ignored, so a retiring land finds the landing tree clean.
 fn write_build_project(checkout: &Path, nx: Option<(&Path, &Path)>, rust: Option<&RustToolchain>) {
-    if let Some((nx, node)) = nx {
-        write_nx_project(checkout, nx, node, true);
+    if let Some((_, node)) = nx {
+        write_nx_project(checkout, node, true);
     }
     if let Some(rust) = rust {
         declare_rust(checkout, rust);
@@ -4317,6 +4551,8 @@ async fn directory_a_land_fences_the_target_head_under_the_writers_ref_turn_subs
             repo: cowshed_core::api::dto::LandTurnName::new(queue.clone()).expect("a queue name"),
             workspace: "doc-commit".to_owned(),
             command: "git commit".to_owned(),
+            class: None,
+            resumable: false,
         },
         None,
         Duration::from_secs(10),
@@ -4353,7 +4589,7 @@ async fn directory_a_land_fences_the_target_head_under_the_writers_ref_turn_subs
         fs::write(main.join("doc.md"), b"doc\n").unwrap();
         git(&main, &["add", "doc.md"]);
         git(&main, &["commit", "-q", "-m", "doc"]);
-        writer.end("committed".to_owned());
+        writer.end("committed".to_owned()).expect("end writer");
         let (result, _, stderr) = land.await;
         (result, stderr)
     };
@@ -4472,6 +4708,339 @@ async fn directory_an_rm_during_a_land_is_refused_naming_it_substrate_lifecycle(
         .shutdown()
         .await
         .expect("stop the real directory project");
+}
+
+/// A retirement finishes only once the installed mbx has cleaned what it records under the
+/// retired mount (03_caches.md, "Collection is mbx's own"). With a host mbx link that cannot run,
+/// the rm refuses naming it and the retirement stays journaled: a fork of the same name replays
+/// it first and refuses the same way, so no new workspace of that name can take the path while
+/// its targets are uncleaned. Once mbx can clean (here: no mbx at all), that fork finishes the
+/// retirement and mints the name anew.
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_a_retirement_mbx_cannot_clean_stays_unfinished_and_holds_its_name_substrate_lifecycle()
+ {
+    let mut fixture = Fixture::directory();
+    let mut service = serve_project(&mut fixture, &[]).await;
+    let topic = new_workspace(&mut service, "topic").await;
+    let link = cowshed_core::capabilities::mbx::host_link(fixture.storage.home());
+    fs::create_dir_all(link.parent().expect("the mbx link has a parent")).expect("bin directory");
+    std::os::unix::fs::symlink(fixture.storage.home().join("collected/bin/mbx"), &link)
+        .expect("a collected mbx link");
+
+    let (removed, _, stderr) = run(&mut service, ["rm", "topic", "--force"]).await;
+    let refusal = removed.expect_err("a retirement mbx could not clean finished");
+    assert!(
+        refusal.message.contains("mbx-host-unresolved"),
+        "{refusal}\n{}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let (forked, _, stderr) = run(&mut service, ["fork", "topic"]).await;
+    let refusal = forked.expect_err("a fork took the name of an unfinished retirement");
+    assert!(
+        refusal.message.contains("mbx-host-unresolved"),
+        "{refusal}\n{}",
+        String::from_utf8_lossy(&stderr)
+    );
+
+    fs::remove_file(&link).expect("uninstall mbx");
+    let again = new_workspace(&mut service, "topic").await;
+    assert_eq!(
+        again, topic,
+        "the new incarnation mounts at the retired name's path"
+    );
+    service
+        .shutdown()
+        .await
+        .expect("stop the real directory project");
+}
+/// A rename retires its source, and that retirement takes the mbx clean too (03_caches.md, "A
+/// retired workspace's mbx state goes with its retirement"): with a host mbx link that cannot run,
+/// the rename refuses naming it and stays journaled, and once mbx can clean (here: no mbx) the
+/// rename run again completes under its new name.
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_a_rename_cleans_its_retired_source_before_it_completes_substrate_lifecycle() {
+    let mut fixture = Fixture::directory();
+    let mut service = serve_project(&mut fixture, &[]).await;
+    new_workspace(&mut service, "old-name").await;
+    let link = cowshed_core::capabilities::mbx::host_link(fixture.storage.home());
+    fs::create_dir_all(link.parent().expect("the mbx link has a parent")).expect("bin directory");
+    std::os::unix::fs::symlink(fixture.storage.home().join("collected/bin/mbx"), &link)
+        .expect("a collected mbx link");
+
+    let (renamed, _, stderr) = run(&mut service, ["mv", "old-name", "new-name"]).await;
+    let refusal = renamed.expect_err("a rename whose source mbx could not clean completed");
+    assert!(
+        refusal.message.contains("mbx-host-unresolved"),
+        "{refusal}\n{}",
+        String::from_utf8_lossy(&stderr)
+    );
+
+    fs::remove_file(&link).expect("uninstall mbx");
+    succeed(&mut service, ["mv", "old-name", "new-name"]).await;
+    service
+        .path("new-name", false)
+        .await
+        .expect("the rename completed under its new name");
+    service
+        .shutdown()
+        .await
+        .expect("stop the real directory project");
+}
+
+/// The fixture home's installed mbx, as `cowshed setup` leaves the host's: the link cowshed
+/// observes, naming the host's own pinned mbx, and the generated Cargo route beside it whose sidecar
+/// names that link (15_capabilities.md, "mbx detection").
+fn install_fixture_mbx(home: &Path) -> PathBuf {
+    let host_home = PathBuf::from(std::env::var_os("HOME").expect("the test's HOME"));
+    let executable = fs::canonicalize(cowshed_core::capabilities::mbx::host_link(&host_home))
+        .expect("this host has an installed mbx: run `cowshed setup` first");
+    let link = cowshed_core::capabilities::mbx::host_link(home);
+    fs::create_dir_all(link.parent().expect("the mbx link has a parent")).expect("bin directory");
+    std::os::unix::fs::symlink(&executable, &link).expect("the fixture's mbx link");
+    let route = cowshed_core::capabilities::mbx::cargo_route(home);
+    fs::create_dir_all(&route).expect("the fixture's Cargo route");
+    fs::copy(
+        cowshed_core::capabilities::mbx::cargo_route(&host_home).join("cargo"),
+        route.join("cargo"),
+    )
+    .expect("the generated Cargo shim");
+    fs::write(route.join("mbx-target"), format!("{}\n", link.display())).expect("shim sidecar");
+    executable
+}
+
+/// Where the checkout's Cargo writes one line per invocation: its own root, ignored.
+const CARGO_CALLS: &str = ".cargo-calls";
+
+/// A second Cargo workspace nested in the checkout, with a lockfile from the same Cargo, committed:
+/// mbx gives it a managed target of its own. The checkout's declared `cargo` logs each invocation's
+/// arguments to [`CARGO_CALLS`] in the checkout that runs it before it execs the real Cargo, so a
+/// discovery's `locate-project` is counted. With `declared_state` the checkout also declares one
+/// build-state path, so it has a build volume, as a project with Nx state does; without it the
+/// checkout's only build state is mbx's Cargo targets, and it has none.
+fn write_nested_cargo_workspace(checkout: &Path, rust: &RustToolchain, declared_state: bool) {
+    let nested = checkout.join("nested");
+    fs::create_dir_all(nested.join("src")).unwrap();
+    fs::write(
+        nested.join("Cargo.toml"),
+        "[workspace]\n\n[package]\nname = \"fixture-nested\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(
+        nested.join("src/lib.rs"),
+        "pub fn nested() -> u32 {\n    3\n}\n",
+    )
+    .unwrap();
+    let lockfile = Command::new(&rust.cargo)
+        .args(["generate-lockfile", "--offline"])
+        .current_dir(&nested)
+        .env("RUSTC", &rust.rustc)
+        .env_remove("CARGO_TARGET_DIR")
+        .output_bounded()
+        .expect("cargo generate-lockfile");
+    assert!(
+        lockfile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lockfile.stderr)
+    );
+    let cargo = checkout.join(".cowshed/bin/cargo");
+    fs::remove_file(&cargo).expect("the declared cargo link");
+    fs::write(
+        &cargo,
+        format!(
+            "#!/bin/sh\nroot=$(cd \"$(dirname \"$0\")/../..\" && pwd)\nprintf '%s\\n' \"$*\" >> \"$root/{CARGO_CALLS}\"\nexec {} \"$@\"\n",
+            rust.cargo.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut ignore = fs::read_to_string(checkout.join(".gitignore")).unwrap();
+    ignore.push_str(&format!(
+        "/nested/target\n/{CARGO_CALLS}\n/.fixture-cache/\n"
+    ));
+    fs::write(checkout.join(".gitignore"), ignore).unwrap();
+    if declared_state {
+        fs::write(
+            checkout.join(".cowshed.toml"),
+            format!("{FIXTURE_COWSHED_TOML}state = [\".fixture-cache\"]\n"),
+        )
+        .unwrap();
+    }
+    git(checkout, &["add", "-A"]);
+    git(checkout, &["commit", "-q", "-m", "nested Cargo workspace"]);
+}
+
+/// How many Cargo discoveries (`locate-project`) ran in `checkout` so far.
+fn discoveries(checkout: &Path) -> usize {
+    fs::read_to_string(checkout.join(CARGO_CALLS))
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.contains("locate-project"))
+        .count()
+}
+
+/// `checkout`'s Cargo target link at `relative`, which must name one checkout's managed target:
+/// `<build-cache>/mbx/targets/v1/<checkout digest>`, the digest spelled as mbx names it.
+fn managed_target_of(checkout: &Path, relative: &str, managed: &Path) -> PathBuf {
+    let link = checkout.join(relative);
+    let target = fs::read_link(&link)
+        .unwrap_or_else(|error| panic!("{} is no link: {error}", link.display()));
+    assert_eq!(
+        target.parent(),
+        Some(managed.join("v1").as_path()),
+        "{}",
+        link.display()
+    );
+    let digest = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    assert!(
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "mbx named the managed target {digest:?}, not a 64-digit lowercase hex checkout digest"
+    );
+    target
+}
+
+const BUILD_BOTH: &str = "cargo build && cd nested && cargo build";
+
+/// 16_build_volumes.md, "Fork" step 4; 08_testing.md, "mbx target link at fork", with the host's
+/// real mbx and build-cache volume. A source built at its root and in a nested Cargo workspace
+/// holds two managed-target links; its fork starts with both inherited links gone and their
+/// managed targets untouched, builds to targets of its own, and still builds once the source is
+/// retired, whose `mbx clean --under` removes what the source's links named. A fork of the fork
+/// takes its source's targets from the record a build volume keeps, rediscovering nothing; with no
+/// volume, from the one discovery its refresh runs. Prints each shape's discovery counts.
+async fn a_fork_drops_inherited_mbx_target_links(declared_state: bool) {
+    let rust = RustToolchain::of_this_test();
+    let mut fixture = Fixture::with_directory(Project::Build {
+        nx: None,
+        rust: Some(&rust),
+    });
+    install_fixture_mbx(fixture.storage.home());
+    write_nested_cargo_workspace(&fixture.checkout, &rust, declared_state);
+    let managed = cowshed_core::build_volume::managed_targets::managed_root(
+        &cowshed_core::storage::bootstrap::native::provisioned_build_cache()
+            .expect("this host has its build-cache volume"),
+    );
+    let mut service = serve_project(&mut fixture, &[]).await;
+    let shape = if declared_state {
+        "with a build volume"
+    } else {
+        "with no build volume"
+    };
+
+    let parent = new_workspace(&mut service, "parent").await;
+    sh(&mut service, "parent", BUILD_BOTH).await;
+    let parent_root = managed_target_of(&parent, "target", &managed);
+    let parent_nested = managed_target_of(&parent, "nested/target", &managed);
+    assert_ne!(parent_root, parent_nested);
+
+    let before = discoveries(&parent);
+    succeed(&mut service, ["fork", "parent", "child"]).await;
+    cowshed_os::eprintln!(
+        "{shape}: forking parent ran {} Cargo discoveries in it",
+        discoveries(&parent) - before
+    );
+    let child = service
+        .path("child", false)
+        .await
+        .expect("child mounted")
+        .mount;
+    for inherited in ["target", "nested/target"] {
+        assert!(
+            fs::symlink_metadata(child.join(inherited)).is_err(),
+            "{shape}: the fork kept the inherited {inherited} link"
+        );
+    }
+    assert!(
+        parent_root.is_dir() && parent_nested.is_dir(),
+        "the source's targets stay"
+    );
+
+    sh(&mut service, "child", BUILD_BOTH).await;
+    let child_root = managed_target_of(&child, "target", &managed);
+    let child_nested = managed_target_of(&child, "nested/target", &managed);
+    assert!(
+        child_root != parent_root && child_nested != parent_nested,
+        "{shape}: the fork builds to managed targets of its own"
+    );
+
+    succeed(&mut service, ["rm", "parent", "--force"]).await;
+    assert!(
+        !parent_root.exists() && !parent_nested.exists(),
+        "{shape}: the source's retirement cleaned the targets its links named"
+    );
+    sh(&mut service, "child", BUILD_BOTH).await;
+    assert_eq!(managed_target_of(&child, "target", &managed), child_root);
+    assert_eq!(
+        managed_target_of(&child, "nested/target", &managed),
+        child_nested
+    );
+
+    let before = discoveries(&child);
+    let state = declared_state.then(|| {
+        fs::canonicalize(child.join(".cowshed/build"))
+            .expect("the child's build volume")
+            .join(cowshed_core::build_volume::STATE_FILE)
+    });
+    let recorded = state
+        .as_ref()
+        .map(|state| fs::read(state).expect("the child's build state"));
+    succeed(&mut service, ["fork", "child", "grandchild"]).await;
+    let warm = discoveries(&child) - before;
+    cowshed_os::eprintln!("{shape}: forking the built child ran {warm} Cargo discoveries in it");
+    if let (Some(state), Some(recorded)) = (&state, &recorded) {
+        assert_eq!(warm, 0, "the warm fork rediscovered its source");
+        assert_eq!(
+            &fs::read(state).unwrap(),
+            recorded,
+            "the warm fork rewrote its source's record"
+        );
+    }
+    let grandchild = service
+        .path("grandchild", false)
+        .await
+        .expect("mounted")
+        .mount;
+    for inherited in ["target", "nested/target"] {
+        assert!(
+            fs::symlink_metadata(grandchild.join(inherited)).is_err(),
+            "{inherited}"
+        );
+    }
+    assert!(child_root.is_dir() && child_nested.is_dir());
+
+    for workspace in ["grandchild", "child"] {
+        succeed(&mut service, ["rm", workspace, "--force"]).await;
+    }
+    assert!(
+        !child_root.exists() && !child_nested.exists(),
+        "retirement cleans the fork's targets"
+    );
+    service
+        .shutdown()
+        .await
+        .expect("stop the real directory project");
+}
+
+/// The production shape: the checkout holds build state besides mbx's targets. An explicit host
+/// proof with the installed mbx and the host's build-cache volume, outside ordinary landing: it
+/// writes managed targets on the host's own build-cache volume.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host proof with the installed mbx and the host's build-cache volume: run explicitly"]
+async fn directory_a_fork_drops_inherited_mbx_target_links_with_a_build_volume_real_mbx() {
+    a_fork_drops_inherited_mbx_target_links(true).await;
+}
+
+/// A checkout whose only build state is mbx's Cargo targets: no build volume records them, and its
+/// forks take them from the discovery each fork's refresh runs. The same explicit host proof.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "host proof with the installed mbx and the host's build-cache volume: run explicitly"]
+async fn directory_a_fork_drops_inherited_mbx_target_links_with_no_build_volume_real_mbx() {
+    a_fork_drops_inherited_mbx_target_links(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -4913,15 +5482,6 @@ async fn until_daemon_recorded(checkout: &Path) {
     .await;
 }
 
-/// A rename of a volume (`fsetattrlist` `ATTR_VOL_NAME`, which the supervisor's labeller issues
-/// in the background) posts no vnode event and the labeller reports only to its own stderr, so
-/// the build-volume label alone is still looked at on a clock.
-async fn eventually(mut ready: impl FnMut() -> bool) {
-    while !ready() {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-}
-
 fn file_len(path: &Path) -> u64 {
     fs::metadata(path).map_or(0, |metadata| metadata.len())
 }
@@ -4958,7 +5518,7 @@ async fn directory_a_fork_of_a_warm_target_is_all_fresh_and_all_hits_substrate_l
     let nx_reads = nx_read_paths(&fixture_nx(&fixture.checkout));
     let mut service = serve_project(&mut fixture, &nx_reads).await;
     assert_target_on_build_volume(&fixture.checkout);
-    let nx_check = nx_run_many(&node, "build test");
+    let nx_check = nx_run_many("build test");
 
     let w1 = new_workspace(&mut service, "w1").await;
     fs::write(w1.join("a/src.txt"), b"src, changed\n").unwrap();
@@ -5220,6 +5780,8 @@ fn cache_entry(name: &str) -> String {
 fn cached(checkout: &Path, name: &str) -> Option<Vec<u8>> {
     fs::read(checkout.join(".nx/cache").join(name)).ok()
 }
+/// An exempt index reader stays open through the retiring land and its first fork. Nx restores
+/// the checked outputs from cache; a separate shell check supplies a seed marker, not an Nx hit.
 /// The retiring land first proves ownership, frozen-seed identity and tree, immediate reclamation
 /// of the old volume, its new label and the exact linked mounts (16_build_volumes.md, steps 5–7).
 /// What main runs after a land reaches main's seed (16_build_volumes.md, "Targets and seeds"):
@@ -5231,7 +5793,7 @@ fn cached(checkout: &Path, name: &str) -> Option<Vec<u8>> {
 #[tokio::test(flavor = "multi_thread")]
 async fn directory_what_main_runs_after_a_land_reaches_its_seed_and_a_fork_hits_it_substrate_lifecycle()
  {
-    let (mut fixture, mut service, ..) = build_nx_project().await;
+    let (mut fixture, mut service, _, _) = build_nx_project().await;
     let layout = build_volumes(&fixture);
     let previous = linked_volume(&layout, &fixture.checkout);
     let main = fixture.checkout.clone();
@@ -5241,8 +5803,50 @@ async fn directory_what_main_runs_after_a_land_reaches_its_seed_and_a_fork_hits_
     let landing = linked_volume(&layout, &topic);
     assert_ne!(landing, previous);
     let landed_tree = git_stdout(&topic, &["rev-parse", "HEAD^{tree}"]);
-    let report = land(&mut service, "topic", true, &[&cache_entry("landed")]).await;
-    assert!(report.build_volume.adoption.is_adopted(), "{report:?}");
+    let [(previous_seed, _)] = seeds_of_main(&layout)
+        .try_into()
+        .expect("main has one seed");
+    let index_name = "codegraph.db";
+    let index_bytes = b"an index nothing in the land knows\n";
+    let index = link::linked(&topic)
+        .expect("read the build link")
+        .expect("topic links its build volume")
+        .join(index_name);
+    fs::write(&index, index_bytes).expect("write the index to the landing volume");
+    let holder = Holder(
+        Command::new("/usr/bin/tail")
+            .arg("-f")
+            .arg(&index)
+            .stdin(fs::File::open(&index).expect("open the index for its holder"))
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn an index holder"),
+    );
+    let pid = i32::try_from(holder.0.id()).expect("a pid fits i32");
+    let holds_index = |path: &Path| {
+        nx::holders(&fixture.storage.census(), path)
+            .expect("query the index's holders")
+            .iter()
+            .any(|holder| holder.pid == pid)
+    };
+    assert!(
+        holds_index(&index),
+        "the holder holds the index from its spawn"
+    );
+
+    let marker_check = cache_entry("landed");
+    let nx_check = nx_run_many("build test");
+    let report = land(&mut service, "topic", true, &[&marker_check, &nx_check]).await;
+    let Adoption::Adopted { check, .. } = &report.build_volume.adoption else {
+        panic!("an exempt cache reader skipped adoption: {report:?}");
+    };
+    assert_eq!(check.hits, 2, "a:build and a:test hit in main: {report:?}");
+    assert_eq!(check.misses, [], "{report:?}");
+    assert_eq!(check.failed, [], "{report:?}");
+    let [unattributed] = check.unattributed.as_slice() else {
+        panic!("only the shell marker check is unattributed: {report:?}");
+    };
+    assert_eq!(unattributed.check, marker_check);
     assert!(report.retired, "{report:?}");
     assert!(
         matches!(report.build_volume.seed, LandSeed::Frozen { .. }),
@@ -5260,7 +5864,7 @@ async fn directory_what_main_runs_after_a_land_reaches_its_seed_and_a_fork_hits_
         panic!("main keeps exactly its latest seed: {seeds:?}");
     };
     assert!(
-        *seed != landing && *seed != previous,
+        *seed != landing && *seed != previous && *seed != previous_seed,
         "{seed} is a new volume"
     );
     assert_eq!(
@@ -5287,14 +5891,40 @@ async fn directory_what_main_runs_after_a_land_reaches_its_seed_and_a_fork_hits_
         Some(&b"landed\n"[..]),
         "main adopted the landing volume, with what the land's check left on it"
     );
+    let adopted_index = link::linked(&main)
+        .expect("read main's build link")
+        .expect("main links the adopted volume")
+        .join(index_name);
+    assert_eq!(fs::read(&adopted_index).expect("main's index"), index_bytes);
+    assert!(
+        holds_index(&adopted_index),
+        "the same reader holds main's adopted index"
+    );
     let warm = new_workspace(&mut service, "warm").await;
     assert_eq!(
         cached(&warm, "landed").as_deref(),
         Some(&b"landed\n"[..]),
         "a fork clones the seed frozen from the adopted volume"
     );
+    let captured = link::linked(&warm)
+        .expect("read the fork's build link")
+        .expect("the fork links its captured build volume");
+    assert_eq!(
+        fs::read(captured.join(index_name)).expect("fork's index"),
+        index_bytes
+    );
+    assert!(
+        holds_index(&adopted_index),
+        "the same reader stayed open through the fork"
+    );
+    drop(holder);
 
-    let [(landed_seed, _)] = seeds_of_main(&layout).try_into().expect("one seed of main");
+    let [(landed_seed, record)] = seeds_of_main(&layout).try_into().expect("one seed of main");
+    assert_eq!(
+        record.tree.as_ref().map(|tree| tree.as_str()),
+        Some(landed_tree.as_str()),
+        "the warm fork preserves the seed's landed tree"
+    );
 
     // Main's own work on the adopted volume, after the seed was frozen: an admitted job writes it.
     fs::write(main.join("a/src.txt"), b"src, changed in main\n").unwrap();
@@ -5380,7 +6010,7 @@ async fn directory_a_fork_of_a_keeper_held_workspace_keeps_its_existing_seed_sub
     until_daemon_recorded(&w1).await;
     let source_daemon = recorded_daemon(&w1).expect("w1's keeper left its daemon recorded");
     assert!(
-        cowshed_os::process::running(source_daemon).expect("observe w1's daemon"),
+        procinfo::running(source_daemon).expect("observe w1's daemon"),
         "the source keeper's daemon runs before the fork"
     );
     let source_volume = linked_volume(&layout, &w1);
@@ -5410,7 +6040,7 @@ async fn directory_a_fork_of_a_keeper_held_workspace_keeps_its_existing_seed_sub
     until_daemon_recorded(&w2).await;
     let kept = recorded_daemon(&w2).expect("w2's run left its kept daemon recorded");
     assert!(
-        cowshed_os::process::running(kept).expect("read the daemon's state"),
+        procinfo::running(kept).expect("read the daemon's state"),
         "w2's kept daemon {kept} runs before the shutdown"
     );
     let workers: Vec<libc::pid_t> = [&w1, &w2]
@@ -5422,7 +6052,7 @@ async fn directory_a_fork_of_a_keeper_held_workspace_keeps_its_existing_seed_sub
     for checkout in [&w1, &w2] {
         if let Some(daemon) = recorded_daemon(checkout) {
             assert!(
-                !cowshed_os::process::running(daemon).expect("read the daemon's state"),
+                !procinfo::running(daemon).expect("read the daemon's state"),
                 "{}'s kept Nx daemon {daemon} outlives the runtime",
                 checkout.display()
             );
@@ -5693,8 +6323,8 @@ async fn an_ungated_fold_into_a_lane_base_is_git_alone(
 async fn a_topic_beside_main_s_nx_database(
     change: &[u8],
 ) -> (Fixture, ActorBridge, String, PathBuf) {
-    let (fixture, mut service, _, node) = build_nx_project().await;
-    let nx_check = nx_run_many(&node, "build test");
+    let (fixture, mut service, _, _) = build_nx_project().await;
+    let nx_check = nx_run_many("build test");
     let topic = new_workspace(&mut service, "topic").await;
     fs::write(topic.join("a/src.txt"), change).unwrap();
     git(&topic, &["commit", "-q", "-am", "change a"]);
@@ -5838,102 +6468,6 @@ async fn directory_a_foreign_database_holder_skips_adoption_with_its_pid_and_arg
         adoption => panic!("a held database skips the adoption: {adoption:?}"),
     }
     assert_eq!(linked_volume(&layout, &fixture.checkout), before);
-    drop(holder);
-    service.shutdown().await.expect("stop the runtime");
-    fixture.stop_gateway().await;
-}
-
-/// An open cache outside the named Nx/Cargo writer exclusion does not delay capture or adoption.
-/// The land replaces main's previous seed while the reader remains alive, and a subsequent fork
-/// inherits the cache bytes without requiring that reader to close (16_build_volumes.md, Land
-/// step 5.4). The real-APFS runtime proof owns block-atomic image and SQLite consistency coverage.
-#[tokio::test(flavor = "multi_thread")]
-async fn directory_an_open_cache_reader_allows_seed_capture_and_adoption_substrate_lifecycle() {
-    let (mut fixture, mut service, _, node) = build_nx_project().await;
-    let layout = build_volumes(&fixture);
-    let nx_check = nx_run_many(&node, "build test");
-    let topic = new_workspace(&mut service, "topic").await;
-    fs::write(topic.join("a/src.txt"), b"src, changed\n").unwrap();
-    git(&topic, &["commit", "-q", "-am", "change a"]);
-    let landed_tree = git_stdout(&topic, &["rev-parse", "HEAD^{tree}"]);
-    // The fork reseeded main first: the land must replace that seed while the reader stays open.
-    let [(previous_seed, _)] = seeds_of_main(&layout)
-        .try_into()
-        .expect("main has one seed");
-    let landing = linked_volume(&layout, &topic);
-    let index = link::linked(&topic)
-        .expect("read the build link")
-        .expect("topic links its build volume")
-        .join("codegraph.db");
-    fs::write(&index, b"an index nothing in the land knows\n").unwrap();
-    let holder = Holder(
-        Command::new("/usr/bin/tail")
-            .arg("-f")
-            .arg(&index)
-            // Open from its spawn, so it is a holder once `spawn` returns.
-            .stdin(fs::File::open(&index).expect("open the index for its holder"))
-            .stdout(Stdio::null())
-            .spawn()
-            .expect("spawn an index holder"),
-    );
-    let pid = i32::try_from(holder.0.id()).expect("a pid fits i32");
-    assert!(
-        nx::holders(&fixture.storage.census(), &index)
-            .expect("query the index's holders")
-            .iter()
-            .any(|holder| holder.pid == pid),
-        "the holder holds the index from its spawn"
-    );
-
-    let report = land(&mut service, "topic", true, &[&nx_check]).await;
-    assert!(
-        matches!(report.build_volume.seed, LandSeed::Frozen { .. }),
-        "an exempt cache reader must not refuse seed capture: {report:?}"
-    );
-    match &report.build_volume.adoption {
-        Adoption::Adopted { check, .. } => {
-            assert_eq!(check.hits, 2, "a:build and a:test hit in main: {report:?}");
-            assert_eq!(check.misses, [], "{report:?}");
-            assert_eq!(check.failed, [], "{report:?}");
-        }
-        Adoption::Skipped { reason } => {
-            panic!("an exempt cache reader skipped adoption: {reason:?}")
-        }
-    }
-    assert_eq!(linked_volume(&layout, &fixture.checkout), landing);
-    let [(seed, record)] = seeds_of_main(&layout)
-        .try_into()
-        .expect("main keeps exactly one seed");
-    assert_ne!(
-        seed, previous_seed,
-        "the land replaces the seed while the exempt reader remains alive"
-    );
-    assert_eq!(
-        record.tree.as_ref().map(|tree| tree.as_str()),
-        Some(landed_tree.as_str()),
-        "the captured seed records the tree main adopted"
-    );
-    assert!(
-        fs::read(&index).is_ok_and(|bytes| bytes == b"an index nothing in the land knows\n"),
-        "main's adopted volume carries the index the holder kept open"
-    );
-
-    // A fork captures or reuses main's current seed without waiting for the same reader.
-    let after = new_workspace(&mut service, "after").await;
-    let captured = link::linked(&after)
-        .expect("read the fork's build link")
-        .expect("the fork links its captured build volume");
-    assert_eq!(
-        fs::read(captured.join("codegraph.db")).unwrap().as_slice(),
-        b"an index nothing in the land knows\n",
-        "the fork inherits the actual cache bytes while the original reader remains open"
-    );
-    let [(_, record)] = seeds_of_main(&layout).try_into().expect("one seed of main");
-    assert_eq!(
-        record.tree.as_ref().map(|tree| tree.as_str()),
-        Some(landed_tree.as_str()),
-        "the seed records the tree main adopted"
-    );
     drop(holder);
     service.shutdown().await.expect("stop the runtime");
     fixture.stop_gateway().await;
@@ -6151,25 +6685,15 @@ async fn directory_a_land_answers_before_its_previous_volume_is_released() {
     fixture.stop_gateway().await;
 }
 
-/// Every mounted build volume has a live checkout link, and every supplied link is mounted.
-/// Query the kernel, not sidecars: an unlinked attachment is precisely the regression.
+/// Every live build mount entry has a live checkout link, and every supplied link is mounted.
 fn assert_linked_build_mounts(layout: &BuildVolumeLayout, checkouts: &[&Path]) {
-    let root = layout.mounts().canonicalize().expect("build mount root");
     let expected: std::collections::BTreeSet<_> = checkouts
         .iter()
-        .map(|checkout| {
-            layout
-                .mount(&linked_volume(layout, checkout))
-                .canonicalize()
-                .expect("linked build mount")
-        })
+        .map(|checkout| layout.mount(&linked_volume(layout, checkout)))
         .collect();
-    let mounted: std::collections::BTreeSet<_> = SystemKernelMountSource
-        .mounts()
-        .expect("kernel mount inventory")
-        .into_iter()
-        .map(|mount| mount.mount_point)
-        .filter(|mount| mount.starts_with(&root))
+    let mounted: std::collections::BTreeSet<_> = fs::read_dir(layout.mounts())
+        .expect("list build mount root")
+        .map(|entry| entry.expect("build mount entry").path())
         .collect();
     assert_eq!(
         mounted, expected,
@@ -6177,76 +6701,15 @@ fn assert_linked_build_mounts(layout: &BuildVolumeLayout, checkouts: &[&Path]) {
     );
 }
 
-async fn assert_build_label(
-    namespace: HostNamespace,
-    layout: &BuildVolumeLayout,
-    checkout: &Path,
-    name: &str,
-) {
-    let mount = layout.mount(&linked_volume(layout, checkout));
-    let expected = build_volume_label(
-        namespace,
-        &RepoId::parse("fixture/dispatch").expect("repository identity"),
-        &WorkspaceName::new(name).expect("checkout name"),
-    );
-    eventually(|| {
-        cowshed_apfs::volume_name(&mount).expect("read build volume name") == expected.as_str()
-    })
-    .await;
-}
-
 /// One declared project, one walk. Main's first touch links the declared path onto its build
 /// volume, and the author's reconstruct script writes through that link (16_build_volumes.md,
 /// "Declared build state"). A fork of main gets that state warm through the same fixed link,
-/// and adopt/new/fork name every attached build volume (06_cli.md, "Build-volume names and
-/// reclamation"). Land renames the adopted volume even without a check, and rm/land reclaim
-/// unlinked volumes before returning, without a gc (16_build_volumes.md, "Garbage collection").
-/// The same sibling retirement holds a host process in that build volume and proves its
-/// forced release names the exact pid and command; no second project is adopted for that proof.
+/// and rm/land reclaim unlinked volumes before returning, without a gc (16_build_volumes.md,
+/// "Garbage collection"). Real-APFS volume rename is proved in `apfs_native_macos` and forced
+/// busy-holder release is proved in `storage::apfs::native::build_volumes`.
 #[tokio::test(flavor = "multi_thread")]
-async fn real_apfs_build_volume_names_follow_checkout_ownership_and_unlinked_mounts_are_reclaimed()
-{
-    const CHILD: &str = "COWSHED_TEST_BUILD_VOLUME_HOLDER_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        // Native release diagnostics use the process's stderr, not dispatch's Output writer.
-        // A separate test process captures them without redirecting descriptors shared by tests.
-        let output = tokio::process::Command::new(
-            std::env::current_exe().expect("test executable"),
-        )
-        .args([
-            "--exact",
-            "macos::real_apfs_build_volume_names_follow_checkout_ownership_and_unlinked_mounts_are_reclaimed",
-            "--nocapture",
-                        // Keep the actual PID record line-framed even with inherited RUST_TEST_THREADS=1.
-            "--quiet",
-        ])
-        .env(CHILD, "1")
-        .output_bounded()
-        .await
-        .expect("run the APFS holder scenario in a child test process");
-        let stdout = String::from_utf8(output.stdout).expect("child test stdout");
-        let stderr = String::from_utf8(output.stderr).expect("child test stderr");
-        assert!(
-            output.status.success(),
-            "child scenario failed\n{stdout}\n{stderr}"
-        );
-        let pid = stdout
-            .lines()
-            .find_map(|line| line.strip_prefix("build-volume-holder-pid="))
-            .and_then(|pid| pid.parse::<i32>().ok())
-            .expect("the child names its real holder pid");
-        assert!(
-            stderr.contains(&format!("pid {pid} (/bin/cat)")),
-            "forced release names the holder's pid and command: {stderr}"
-        );
-        assert!(
-            stderr.contains("forced"),
-            "forced release is explicit: {stderr}"
-        );
-        return;
-    }
-    let mut fixture = Fixture::with(Project::Declared);
-    let namespace = fixture.storage.namespace();
+async fn build_volume_ownership_and_unlinked_mounts_are_reclaimed() {
+    let mut fixture = Fixture::with_directory(Project::Declared);
     assert!(fixture.checkout.join(DECLARED_STATE).join(".git").is_dir());
     let mut service = serve_project(&mut fixture, &[]).await;
     let link = Path::new(".cowshed/build/declared").join(DECLARED_STATE);
@@ -6282,7 +6745,6 @@ async fn real_apfs_build_volume_names_follow_checkout_ownership_and_unlinked_mou
     );
     let layout = build_volumes(&fixture);
     let previous = linked_volume(&layout, &fixture.checkout);
-    assert_build_label(namespace, &layout, &fixture.checkout, "main").await;
     assert_linked_build_mounts(&layout, &[&fixture.checkout]);
 
     // The author's reconstruct script, run once more: from now on it lives on main's volume.
@@ -6321,7 +6783,6 @@ async fn real_apfs_build_volume_names_follow_checkout_ownership_and_unlinked_mou
         b"before cowshed\n",
         "main still holds the kept directory a fork dropped its copy of"
     );
-    assert_build_label(namespace, &layout, &topic, "topic").await;
     assert_linked_build_mounts(&layout, &[&fixture.checkout, &topic]);
 
     succeed(&mut service, ["fork", "topic", "sibling"]).await;
@@ -6331,30 +6792,8 @@ async fn real_apfs_build_volume_names_follow_checkout_ownership_and_unlinked_mou
         .expect("sibling is mounted")
         .mount;
     let sibling_volume = linked_volume(&layout, &sibling);
-    assert_build_label(namespace, &layout, &sibling, "sibling").await;
     assert_linked_build_mounts(&layout, &[&fixture.checkout, &topic, &sibling]);
-    let mount = layout.mount(&sibling_volume);
-    let holder = Holder(
-        Command::new("/bin/cat")
-            .current_dir(&mount)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("a host process with cwd in the build volume"),
-    );
-    let pid = i32::try_from(holder.0.id()).expect("a pid fits i32");
-    println!("build-volume-holder-pid={pid}");
-    // `spawn` returns once the child has exec'd, so its working directory is already the mount.
-    assert!(
-        nx::volume_holders(&fixture.storage.census(), &mount)
-            .expect("query build volume holders")
-            .iter()
-            .any(|holder| holder.pid == pid),
-        "cat holds the build volume as its cwd"
-    );
-    // Forked seconds ago: forced past the age floor alone. The holder is a host process, not a
-    // job, so the force changes nothing the release does to it.
+    // Forked seconds ago: forced past the age floor alone.
     succeed(&mut service, ["rm", "sibling", "--force"]).await;
     assert!(
         !layout.image(&sibling_volume).exists(),
@@ -6365,7 +6804,6 @@ async fn real_apfs_build_volume_names_follow_checkout_ownership_and_unlinked_mou
         "rm reclaims the unlinked record"
     );
     assert_linked_build_mounts(&layout, &[&fixture.checkout, &topic]);
-    drop(holder);
 
     fs::write(topic.join("tracked"), b"landed change\n").expect("change tracked source");
     git(&topic, &["commit", "-q", "-am", "change tracked source"]);
@@ -6382,8 +6820,6 @@ async fn real_apfs_build_volume_names_follow_checkout_ownership_and_unlinked_mou
         !layout.record(&previous).exists(),
         "land reclaims the previous record"
     );
-    assert_build_label(namespace, &layout, &fixture.checkout, "main").await;
-    assert_build_label(namespace, &layout, &topic, "topic").await;
     assert_linked_build_mounts(&layout, &[&fixture.checkout, &topic]);
 
     succeed(&mut service, ["rm", "topic", "--force"]).await;
@@ -6391,1348 +6827,9 @@ async fn real_apfs_build_volume_names_follow_checkout_ownership_and_unlinked_mou
         layout.image(&landing).exists(),
         "rm preserves main's adopted volume"
     );
-    assert_build_label(namespace, &layout, &fixture.checkout, "main").await;
     assert_linked_build_mounts(&layout, &[&fixture.checkout]);
     service.shutdown().await.expect("stop the runtime");
     fixture.stop_gateway().await;
-}
-
-/// Re-adoption (02_workspaces.md, "Re-adoption: space reclamation"): RAW replacement and
-/// interrupted RAW recovery are independent real walks over fresh projects.
-/// - `adopt --re-adopt` replaces an adopted main with a fresh RAW image under a new incarnation,
-///   keeping the checkout's tracked and untracked bytes, its Git HEAD and status, its build
-///   volume's identity, owner record and warm contents, and the original `.pre-cowshed` tree;
-/// - the replaced main and build images stay at their retained paths.
-#[tokio::test(flavor = "multi_thread")]
-async fn real_apfs_raw_re_adoption_preserves_build_identity_and_replays_published_build_loss() {
-    prove_re_adoption(ReAdoptionProof::RawReplacement).await;
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn real_apfs_re_adopt_resumes_an_interrupted_replacement_without_a_second_one() {
-    prove_re_adoption(ReAdoptionProof::RawInterruptedRecovery).await;
-}
-
-enum ReAdoptionProof {
-    RawReplacement,
-    RawInterruptedRecovery,
-}
-
-async fn prove_re_adoption(proof: ReAdoptionProof) {
-    let mut fixture = Fixture::with(Project::Declared);
-    let mut service = fixture.open().await;
-    let storage = cowshed_core::storage::StorageLayout::new(
-        fixture.storage.store(),
-        &RepoId::parse("fixture/dispatch").expect("repository identity"),
-    )
-    .expect("fixture storage layout");
-    let project_root = storage.project().project_root.clone();
-    let pre_cowshed = PathBuf::from(format!("{}.pre-cowshed", fixture.checkout.display()));
-    let adopt_args = [
-        OsString::from("adopt"),
-        fixture.checkout.as_os_str().to_os_string(),
-        OsString::from("--repo-id"),
-        OsString::from("fixture/dispatch"),
-        OsString::from("--capacity"),
-        OsString::from("1g"),
-    ];
-
-    // An ordinary RAW main, with a linked build volume holding warm state.
-    let (result, _, _) = run(&mut service, adopt_args).await;
-    assert_eq!(result.expect("RAW adoption"), 0);
-    let layout = build_volumes(&fixture);
-    let main_volume = linked_volume(&layout, &fixture.checkout);
-    let mut record = layout
-        .read_record(&main_volume)
-        .expect("main's build record");
-    let warm = fixture.checkout.join(DECLARED_STATE).join("build");
-    fs::create_dir_all(&warm).unwrap();
-    fs::write(warm.join("build.ninja"), b"warm\n").unwrap();
-    fs::write(
-        fixture.checkout.join("tracked"),
-        b"changed before re-adoption\n",
-    )
-    .unwrap();
-    git(
-        &fixture.checkout,
-        &["commit", "-q", "-am", "change tracked"],
-    );
-    fs::write(fixture.checkout.join("notes.txt"), b"untracked notes\n").unwrap();
-    let head = git_stdout(&fixture.checkout, &["rev-parse", "HEAD"]);
-    let pre_cowshed_head = fs::read(pre_cowshed.join(".git/HEAD")).expect("retained tree");
-    let main_image = project_root.join("main.dmg");
-    record.tree = Some(
-        cowshed_core::api::GitOid::new(git_stdout(
-            &fixture.checkout,
-            &["rev-parse", "HEAD^{tree}"],
-        ))
-        .expect("a tree oid"),
-    );
-    layout
-        .write_record(&main_volume, &record)
-        .expect("record the warm build's tree before replacement");
-    if let ReAdoptionProof::RawReplacement = proof {
-        fs::write(
-            layout.mount(&main_volume).join("published-cache"),
-            b"cached payload\n",
-        )
-        .expect("warm the build before replacement and the published-loss phase");
-        let status = git_stdout(
-            &fixture.checkout,
-            &["status", "--porcelain", "--untracked-files=all"],
-        );
-        let old = cowshed_core::metadata::DetachedWorkspaceMetadata::read_for_image(&main_image)
-            .expect("main's sidecar")
-            .workspace_incarnation;
-
-        // The replacement's account is a returned value the CLI renders into its own output:
-        // each kept path on its line, and the one removal command naming them all.
-        let (replacement, stdout, stderr) = run(
-            &mut service,
-            [
-                OsString::from("adopt"),
-                fixture.checkout.as_os_str().to_os_string(),
-                OsString::from("--re-adopt"),
-            ],
-        )
-        .await;
-        let stderr = String::from_utf8_lossy(&stderr);
-        assert!(
-            matches!(replacement, Ok(0)),
-            "cowshed adopt --re-adopt: {replacement:?}\nstdout: {}\nstderr: {stderr}",
-            String::from_utf8_lossy(&stdout)
-        );
-
-        let new = cowshed_core::metadata::DetachedWorkspaceMetadata::read_for_image(&main_image)
-            .expect("the replacement's sidecar")
-            .workspace_incarnation;
-        assert_ne!(new, old, "the replacement is a new incarnation");
-        assert_eq!(
-            fs::read(fixture.checkout.join("tracked")).unwrap(),
-            b"changed before re-adoption\n"
-        );
-        assert_eq!(
-            fs::read(fixture.checkout.join("notes.txt")).unwrap(),
-            b"untracked notes\n"
-        );
-        assert_eq!(git_stdout(&fixture.checkout, &["rev-parse", "HEAD"]), head);
-        // Read-only, as the product's own probes are: a status that refreshed the published
-        // index would change main's `.git` after publication, and the published-loss phase below
-        // replays the re-adoption's remount verification against the recorded before-state.
-        assert_eq!(
-            git_stdout(
-                &fixture.checkout,
-                &[
-                    "--no-optional-locks",
-                    "status",
-                    "--porcelain",
-                    "--untracked-files=all"
-                ]
-            ),
-            status
-        );
-        assert_eq!(
-            linked_volume(&layout, &fixture.checkout),
-            main_volume,
-            "the build volume keeps its identity"
-        );
-        assert_eq!(
-            layout
-                .read_record(&main_volume)
-                .expect("the replacement's build record"),
-            record,
-            "the owner record is carried verbatim"
-        );
-        assert_eq!(
-            fs::read(warm.join("build.ninja")).expect("warm build state"),
-            b"warm\n",
-            "the build volume's contents are copied, never substituted"
-        );
-        assert_eq!(
-            fs::read(pre_cowshed.join(".git/HEAD")).expect("retained tree"),
-            pre_cowshed_head,
-            "the original .pre-cowshed tree is never touched"
-        );
-        let retained = project_root.join("retained");
-        for kept in [
-            retained.join(format!("main-{}.dmg", old.as_str())),
-            retained.join(format!("main-{}.dmg.grants.json", old.as_str())),
-            retained.join(format!("build-{}.dmg", main_volume.as_str())),
-            retained.join(format!("build-{}.dmg.json", main_volume.as_str())),
-        ] {
-            assert!(kept.exists(), "{} is retained: {stderr}", kept.display());
-            let kept = kept.display().to_string();
-            assert!(
-                stderr.lines().any(|line| line == format!("  {kept}"))
-                    && stderr
-                        .lines()
-                        .any(|line| line.starts_with("next: rm -R -- ") && line.contains(&kept)),
-                "the returned report names {kept} and its removal: {stderr}"
-            );
-        }
-
-        service.shutdown().await.expect("stop the runtime");
-        prove_published_build_loss(&mut fixture).await;
-        return;
-    }
-    service.shutdown().await.expect("stop the runtime");
-
-    // Start the interrupted-recovery walk from this first warm RAW adoption.
-    let host = fixture.controller_host();
-    let main_device = SystemKernelMountSource
-        .mounts()
-        .expect("own fixture mounts")
-        .into_iter()
-        .find(|mount| mount.mount_point == fixture.checkout)
-        .expect("main is mounted at its checkout")
-        .source_device;
-    let unmount = cowshed_apfs::CommandRequest::new(
-        "/sbin/umount",
-        [fixture.checkout.as_os_str().to_os_string()],
-    );
-    let result = fixture
-        .runner()
-        .run(&unmount, "fixture unmount")
-        .unwrap()
-        .output;
-    assert!(result.succeeded(), "own main unmount: {result:?}");
-    fs::write(
-        fixture.checkout.join("publication-blocker"),
-        b"operator data\n",
-    )
-    .expect("hold the fixture's publication boundary");
-    let remount = cowshed_apfs::CommandRequest::new(
-        "/sbin/mount_apfs",
-        [
-            OsString::from("-o"),
-            OsString::from("nobrowse,owners,noatime"),
-            OsString::from(&main_device),
-            fixture.checkout.as_os_str().to_os_string(),
-        ],
-    );
-    let result = fixture
-        .runner()
-        .run(&remount, "fixture remount")
-        .unwrap()
-        .output;
-    assert!(result.succeeded(), "own main remount: {result:?}");
-    assert_eq!(git_stdout(&fixture.checkout, &["rev-parse", "HEAD"]), head);
-    assert_eq!(fs::read(warm.join("build.ninja")).unwrap(), b"warm\n");
-    let mut recovery_service = fixture.open().await;
-    let (refused, _, _) = run(
-        &mut recovery_service,
-        [
-            OsString::from("adopt"),
-            fixture.checkout.as_os_str().to_os_string(),
-            OsString::from("--re-adopt"),
-        ],
-    )
-    .await;
-    let refused = refused.expect_err("the own underlay refuses publication after build copy");
-    assert!(
-        refused
-            .message
-            .contains("the checkout a replacement mounts on"),
-        "{refused:?}"
-    );
-    recovery_service
-        .shutdown()
-        .await
-        .expect("stop the interrupted re-adoption runtime");
-    let journal_path = project_root.join("lifecycle-intents.json");
-    let interrupted =
-        cowshed_core::storage::recovery::LifecycleIntentJournal::load(&journal_path).unwrap();
-    let interrupted = interrupted
-        .get(&WorkspaceName::main())
-        .expect("recorded replacement");
-    assert!(interrupted.completion.is_none());
-    let cowshed_core::storage::recovery::LifecycleIntent::ReAdopt { source, .. } =
-        &interrupted.operation
-    else {
-        panic!("the same re-adoption is recorded")
-    };
-    let replacement = source.replacement.clone();
-    let cowshed_core::storage::recovery::ReAdoptMain::Retained(source_image) = &source.main else {
-        panic!("a healthy re-adoption retains main's image")
-    };
-    let replacement_build = source.build.as_ref().expect("recorded warm build");
-    assert!(
-        replacement_build.replacement_image.exists(),
-        "the build-copy-complete boundary"
-    );
-    assert!(
-        !main_image.exists(),
-        "the replacement main is not published yet"
-    );
-    assert!(
-        source_image.retained.exists(),
-        "the original source remains retained"
-    );
-    assert!(
-        replacement_build.image.retained.exists(),
-        "the original build remains retained"
-    );
-    assert!(
-        !fixture.checkout.join(".git").exists(),
-        "there is no Git checkout to discover"
-    );
-    assert_eq!(
-        fs::read(fixture.checkout.join("publication-blocker")).unwrap(),
-        b"operator data\n"
-    );
-    fs::remove_file(fixture.checkout.join("publication-blocker"))
-        .expect("the operator releases only this fixture's owned publication blocker");
-
-    // Both normal CLI routes use the same exact strict unfinished-journal authority.
-    let inventory = cowshed_core::NativeGatewayInventory::new(fixture.storage.clone());
-    assert_eq!(
-        inventory
-            .forming_re_adoption_root(&fixture.checkout)
-            .await
-            .unwrap(),
-        Some(fixture.checkout.clone())
-    );
-    let unrelated = fixture._scratch.path().join("unrelated-empty");
-    fs::create_dir(&unrelated).unwrap();
-    assert_eq!(
-        inventory
-            .forming_re_adoption_root(&unrelated)
-            .await
-            .unwrap(),
-        None
-    );
-    assert_eq!(
-        cowshed_core::forming_re_adoption_checkout(
-            &storage,
-            &RepoId::parse("other/dispatch").unwrap(),
-            &fixture.checkout,
-        )
-        .unwrap(),
-        None,
-        "the same checkout never admits a different repository"
-    );
-    let resolved_mount = cowshed_cli::mount_main::resolve_main_mount(
-        fixture.storage.store(),
-        &RepoId::parse("fixture/dispatch").unwrap(),
-    )
-    .expect("the documented mount route resolves a prepublication replacement");
-    assert!(resolved_mount.resuming_re_adoption);
-    assert_eq!(resolved_mount.checkout_path, fixture.checkout);
-    let retained_before: std::collections::BTreeSet<_> =
-        fs::read_dir(project_root.join("retained"))
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .collect();
-    // The operator can restore the retained source and build read-only at their canonical
-    // paths while the same intent is pending. Reproduce that real recovery boundary here.
-    use cowshed_core::storage::apfs::native::{KernelMountSource, SystemKernelMountSource};
-    let mounts = SystemKernelMountSource
-        .mounts()
-        .expect("own retained fixture mounts");
-    for (from, to) in [
-        (&source_image.source_mount, fixture.checkout.clone()),
-        (
-            &replacement_build.image.source_mount,
-            layout.mount(&main_volume),
-        ),
-    ] {
-        let device = &mounts
-            .iter()
-            .find(|mount| mount.mount_point == *from)
-            .expect("the recorded retained fixture input is mounted")
-            .source_device;
-        let unmount = cowshed_apfs::CommandRequest::new(
-            "/usr/sbin/diskutil",
-            [OsString::from("unmount"), OsString::from(device)],
-        );
-        let result = fixture
-            .runner()
-            .run(&unmount, "fixture unmount")
-            .unwrap()
-            .output;
-        assert!(
-            result.succeeded(),
-            "normal own retained-input unmount: {result:?}"
-        );
-        let remount = cowshed_apfs::CommandRequest::new(
-            "/usr/sbin/diskutil",
-            [
-                OsString::from("mount"),
-                OsString::from("readOnly"),
-                OsString::from("nobrowse"),
-                OsString::from("-mountOptions"),
-                OsString::from("owners"),
-                OsString::from("-mountPoint"),
-                to.as_os_str().to_os_string(),
-                OsString::from(device),
-            ],
-        );
-        let result = fixture
-            .runner()
-            .run(&remount, "fixture remount")
-            .unwrap()
-            .output;
-        assert!(
-            result.succeeded(),
-            "normal own readonly remount: {result:?}"
-        );
-        let refused = fs::write(to.join("readonly-remount-probe"), b"must refuse")
-            .expect_err("the restored retained input must be read-only");
-        assert_eq!(refused.raw_os_error(), Some(libc::EROFS));
-    }
-    assert_eq!(
-        cowshed_core::git::GitRepository::discover(
-            fixture.storage.roots().shared_store(),
-            &fixture.checkout
-        )
-        .await
-        .unwrap()
-        .root(),
-        fixture.checkout,
-        "Git is now present, but the pending replacement still owns this retry"
-    );
-    assert_eq!(
-        inventory
-            .forming_re_adoption_root(&fixture.checkout)
-            .await
-            .unwrap(),
-        Some(fixture.checkout.clone())
-    );
-    let backend = cowshed_cli::mount_main::NativeMainMountBackend::new(fixture.storage.clone());
-    let mut mount_output = Output::new(Vec::new(), Vec::new(), false);
-    cowshed_cli::mount_main::dispatch_mount_main(
-        &backend,
-        &RepoId::parse("fixture/dispatch").unwrap(),
-        true,
-        &mut mount_output,
-    )
-    .await
-    .expect("the actual native mount command resumes the prepublication replacement");
-    recovery_service = fixture.open().await;
-    // The retry returns the existing coordinator's main info, never another adopt/reclaim.
-    let recovered_info = recovery_service
-        .workspace_at(fixture.checkout.clone())
-        .await
-        .expect("the existing coordinator returns the recovered main");
-    assert_eq!(recovered_info.workspace, WorkspaceName::main());
-    assert_eq!(recovered_info.mount, fixture.checkout);
-    let (mount_stdout, _) = mount_output.into_inner();
-    let mount_response: serde_json::Value = serde_json::from_slice(&mount_stdout).unwrap();
-    assert_eq!(
-        mount_response["result"]["mount"],
-        fixture.checkout.to_str().unwrap()
-    );
-    let recovered_metadata =
-        cowshed_core::metadata::DetachedWorkspaceMetadata::read_for_image(&main_image).unwrap();
-    assert_eq!(recovered_metadata.workspace_incarnation, replacement);
-    assert_eq!(
-        inventory
-            .forming_re_adoption_root(&fixture.checkout)
-            .await
-            .unwrap(),
-        None
-    );
-    let resumed =
-        cowshed_core::storage::recovery::LifecycleIntentJournal::load(&journal_path).unwrap();
-    let resumed = resumed.get(&WorkspaceName::main()).unwrap();
-    assert!(resumed.completion.is_some());
-    assert_eq!(
-        resumed.operation, interrupted.operation,
-        "no second replacement was issued"
-    );
-    let retained_after: std::collections::BTreeSet<_> = fs::read_dir(project_root.join("retained"))
-        .unwrap()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert_eq!(
-        retained_after, retained_before,
-        "recovery adds no second retained generation"
-    );
-    assert_eq!(git_stdout(&fixture.checkout, &["rev-parse", "HEAD"]), head);
-    assert_eq!(
-        fs::read(fixture.checkout.join("notes.txt")).unwrap(),
-        b"untracked notes\n"
-    );
-    assert_eq!(fs::read(warm.join("build.ninja")).unwrap(), b"warm\n");
-    assert_eq!(linked_volume(&layout, &fixture.checkout), main_volume);
-    assert_eq!(layout.read_record(&main_volume).unwrap(), record);
-    assert_eq!(
-        fs::read(pre_cowshed.join(".git/HEAD")).unwrap(),
-        pre_cowshed_head
-    );
-    // Published-new-main / empty-checkout kill window: reuse the actual recorded replacement
-    // intent, stop the fixture at an empty real mountpoint, then reopen through ordinary startup.
-    let journal_path = project_root.join("lifecycle-intents.json");
-    let journal =
-        cowshed_core::storage::recovery::LifecycleIntentJournal::load(&journal_path).unwrap();
-    let operation = journal
-        .get(&WorkspaceName::main())
-        .unwrap()
-        .operation
-        .clone();
-    recovery_service
-        .shutdown()
-        .await
-        .expect("stop the recovered re-adoption runtime");
-    host.detach_existing_image(&main_image, DetachIntent::WhenIdle)
-        .expect("produce the actual post-publication empty mountpoint");
-    cowshed_core::storage::recovery::LifecycleIntentJournal::update(
-        &fixture.storage.census(),
-        &journal_path,
-        |journal| {
-            journal.begin(operation);
-            journal.mark_mutating(&WorkspaceName::main())
-        },
-    )
-    .unwrap();
-    assert!(
-        !fixture.checkout.join(".git").exists(),
-        "the crash window has no Git checkout mounted"
-    );
-    let recovered = fixture.open().await;
-    assert_eq!(git_stdout(&fixture.checkout, &["rev-parse", "HEAD"]), head);
-    assert_eq!(fs::read(warm.join("build.ninja")).unwrap(), b"warm\n");
-    assert_eq!(linked_volume(&layout, &fixture.checkout), main_volume);
-    assert_eq!(layout.read_record(&main_volume).unwrap(), record);
-    let recovered_journal =
-        cowshed_core::storage::recovery::LifecycleIntentJournal::load(&journal_path).unwrap();
-    assert!(
-        recovered_journal
-            .get(&WorkspaceName::main())
-            .unwrap()
-            .completion
-            .is_some()
-    );
-    recovered
-        .shutdown()
-        .await
-        .expect("stop recovered fixture runtime");
-}
-
-/// `path`'s host allocation is below its apparent length: a sparse image, not a materialised one.
-fn assert_host_sparse(path: &Path) {
-    use std::os::unix::fs::MetadataExt as _;
-    let metadata = fs::metadata(path).expect("an image's metadata");
-    assert!(
-        metadata.blocks() * 512 < metadata.len(),
-        "{} is materialised on the host: {} of {} bytes allocated",
-        path.display(),
-        metadata.blocks() * 512,
-        metadata.len()
-    );
-}
-
-/// The image lease excludes only cowshed's in-flight disk operation, never an unrelated open
-/// descriptor of the very same process. Prove that guard for healthy and missing-main inputs.
-async fn assert_re_adopt_refuses_own_build_file(
-    fixture: &Fixture,
-    service: &mut ActorBridge,
-    mount: &Path,
-) {
-    let held = fs::File::open(mount).expect("hold the fixture's own build mount");
-    let (result, _, _) = run(
-        service,
-        [
-            OsString::from("adopt"),
-            fixture.checkout.as_os_str().to_os_string(),
-            OsString::from("--re-adopt"),
-        ],
-    )
-    .await;
-    let error = result.expect_err("an actual same-PID holder refuses re-adoption");
-    assert_eq!(error.code, ErrorCode::Conflict, "{error}");
-    assert!(
-        error.message.contains(&mount.display().to_string())
-            && error
-                .message
-                .contains(&format!("pid {} (", std::process::id())),
-        "the refusal names the held build mount and this process: {error}"
-    );
-    drop(held);
-}
-
-/// One adopted fixture exercises the three missing-main transitions (02_workspaces.md,
-/// "Missing main image"): publish an empty build after loss, keep a surviving build under a
-/// new id after the next loss, then replay a refused copy after the user commits new work.
-#[tokio::test(flavor = "multi_thread")]
-async fn real_apfs_missing_main_recovers_empty_and_surviving_builds_and_replays_live_work() {
-    const REMOTE: &str = "https://github.com/fixture/dispatch.git";
-    let mut fixture = Fixture::with(Project::Declared);
-    let mut service = fixture.open().await;
-    adopt(&fixture, &mut service).await;
-    let storage = cowshed_core::storage::StorageLayout::new(
-        fixture.storage.store(),
-        &RepoId::parse("fixture/dispatch").expect("repository identity"),
-    )
-    .expect("fixture storage layout");
-    let project_root = storage.project().project_root.clone();
-    let journal_path = project_root.join("lifecycle-intents.json");
-    let main_image = project_root.join("main.dmg");
-    let pre_cowshed = PathBuf::from(format!("{}.pre-cowshed", fixture.checkout.display()));
-    let layout = build_volumes(&fixture);
-    let main_volume = linked_volume(&layout, &fixture.checkout);
-    let cache_marker = layout.mount(&main_volume).join("discarded-cache");
-    fs::write(&cache_marker, b"old cached payload\n").expect("warm the original build cache");
-
-    assert_re_adopt_refuses_own_build_file(&fixture, &mut service, &layout.mount(&main_volume))
-        .await;
-
-    // The completed healthy re-adoption is the journal authority for main's build volume.
-    succeed(
-        &mut service,
-        [
-            OsString::from("adopt"),
-            fixture.checkout.as_os_str().to_os_string(),
-            OsString::from("--re-adopt"),
-        ],
-    )
-    .await;
-    let healthy = cowshed_core::storage::recovery::LifecycleIntentJournal::load(&journal_path)
-        .expect("the lifecycle journal after the healthy re-adoption");
-    let cowshed_core::storage::recovery::LifecycleIntent::ReAdopt {
-        source: healthy_source,
-        ..
-    } = &healthy
-        .get(&WorkspaceName::main())
-        .expect("main's completed re-adoption is journaled")
-        .operation
-    else {
-        panic!("main's journal entry is a re-adoption")
-    };
-    let record = layout
-        .read_record(&main_volume)
-        .expect("main's build record before its loss");
-    let pre_cowshed_head =
-        fs::read(pre_cowshed.join(".git/HEAD")).expect("the original tree is retained");
-
-    // A commit makes the plain checkout's HEAD exist only in that checkout.
-    fs::write(
-        fixture.checkout.join("tracked"),
-        b"changed before recovery\n",
-    )
-    .expect("change tracked");
-    git(
-        &fixture.checkout,
-        &["commit", "-q", "-am", "change tracked"],
-    );
-    service
-        .shutdown()
-        .await
-        .expect("stop the runtime before main is lost");
-    let lost_incarnation =
-        cowshed_core::metadata::DetachedWorkspaceMetadata::read_for_image(&main_image)
-            .expect("main's Active sidecar before the loss")
-            .workspace_incarnation;
-    let scratch = fixture._scratch.path();
-    let plain_source = scratch.join("plain-source");
-    git(
-        scratch,
-        &[
-            "clone",
-            "-q",
-            fixture.checkout.to_str().expect("a UTF-8 checkout path"),
-            plain_source.to_str().expect("a UTF-8 source path"),
-        ],
-    );
-
-    // Lose main's image with its sidecar and key, and the build volume's image, record and
-    // retained contents. Only the journal survives as authority.
-    let host = fixture.controller_host();
-    host.detach_existing_image(&main_image, DetachIntent::WhenIdle)
-        .expect("detach main without force");
-    let build_image = layout.image(&main_volume);
-    host.detach_existing_image(&build_image, DetachIntent::WhenIdle)
-        .expect("detach the build volume without force");
-    let retained_build = healthy_source
-        .build
-        .as_ref()
-        .expect("the old build is recorded")
-        .image
-        .retained
-        .clone();
-    // The retained build goes with its record companion, as the re-adoption's removal guidance
-    // names both: the later phases re-adopt this main again under the same build identity, and
-    // a stray retained record would stand beside the next retention's original.
-    for lost in [
-        main_image.clone(),
-        cowshed_core::metadata::sidecar_path(&main_image),
-        PathBuf::from(format!("{}.ca.key", main_image.display())),
-        build_image.clone(),
-        layout.record(&main_volume),
-        PathBuf::from(format!("{}.json", retained_build.display())),
-        retained_build,
-    ] {
-        fs::remove_file(&lost).unwrap_or_else(|error| panic!("lose {}: {error}", lost.display()));
-    }
-
-    // A plain checkout of main's repository at main's path, with uncommitted work.
-    fs::remove_dir(&fixture.checkout).expect("the detached mountpoint is an empty directory");
-    git(
-        scratch,
-        &[
-            "clone",
-            "-q",
-            plain_source.to_str().expect("a UTF-8 source path"),
-            fixture.checkout.to_str().expect("a UTF-8 checkout path"),
-        ],
-    );
-    git(&fixture.checkout, &["remote", "set-url", "origin", REMOTE]);
-    fs::write(fixture.checkout.join("tracked"), b"unstaged plain work\n")
-        .expect("dirty the plain tracked file");
-    fs::write(
-        fixture.checkout.join("notes.txt"),
-        b"untracked plain work\n",
-    )
-    .expect("create plain untracked work");
-    let plain_head = git_stdout(&fixture.checkout, &["rev-parse", "HEAD"]);
-
-    let mut recovered = fixture.open().await;
-    succeed(
-        &mut recovered,
-        [
-            OsString::from("adopt"),
-            fixture.checkout.as_os_str().to_os_string(),
-            OsString::from("--re-adopt"),
-        ],
-    )
-    .await;
-
-    let replacement =
-        cowshed_core::metadata::DetachedWorkspaceMetadata::read_for_image(&main_image)
-            .expect("the replacement's Active sidecar")
-            .workspace_incarnation;
-    assert_ne!(
-        replacement, lost_incarnation,
-        "a new incarnation is published"
-    );
-    let journal = cowshed_core::storage::recovery::LifecycleIntentJournal::load(&journal_path)
-        .expect("the lifecycle journal after recovery");
-    let entry = journal
-        .get(&WorkspaceName::main())
-        .expect("main's recovery is journaled");
-    assert!(entry.completion.is_some(), "the recovery completed");
-    let cowshed_core::storage::recovery::LifecycleIntent::ReAdopt {
-        source: recovered_source,
-        ..
-    } = &entry.operation
-    else {
-        panic!("main's recovery is a re-adoption")
-    };
-    assert_eq!(recovered_source.replacement, replacement);
-    let cowshed_core::storage::recovery::ReAdoptMain::Missing(missing) = &recovered_source.main
-    else {
-        panic!("the journal records a missing main")
-    };
-    assert_eq!(
-        git_stdout(&missing.preserved, &["rev-parse", "HEAD"]),
-        plain_head,
-        "the plain checkout is preserved beside main"
-    );
-    assert_eq!(
-        linked_volume(&layout, &fixture.checkout),
-        main_volume,
-        "main links its recorded build volume id"
-    );
-    assert_eq!(
-        layout
-            .read_record(&main_volume)
-            .expect("the published build record"),
-        BuildVolumeRecord {
-            tree: None,
-            ..record.clone()
-        },
-        "the empty build keeps its id, Linked main owner and createdAt, with no built-at tree"
-    );
-    assert_host_sparse(&main_image);
-    assert_host_sparse(&build_image);
-    assert!(
-        SystemKernelMountSource
-            .mounts()
-            .expect("observe the build mount")
-            .iter()
-            .any(|mount| mount.mount_point == layout.mount(&main_volume)),
-        "the empty build volume is mounted where main's link points"
-    );
-    assert!(!cache_marker.exists(), "the lost cache is never recovered");
-    assert_eq!(
-        git_stdout(&fixture.checkout, &["rev-parse", "HEAD"]),
-        plain_head,
-        "main holds the plain checkout's HEAD"
-    );
-    assert_eq!(
-        fs::read(fixture.checkout.join("tracked")).expect("tracked work"),
-        b"unstaged plain work\n"
-    );
-    assert_eq!(
-        fs::read(fixture.checkout.join("notes.txt")).expect("untracked work"),
-        b"untracked plain work\n"
-    );
-    assert_eq!(
-        git_stdout(&fixture.checkout, &["remote", "get-url", "origin"]),
-        REMOTE
-    );
-    assert_eq!(
-        fs::read(pre_cowshed.join(".git/HEAD")).expect("the original tree is retained"),
-        pre_cowshed_head,
-        "recovery never touches .pre-cowshed"
-    );
-    recovered
-        .shutdown()
-        .await
-        .expect("stop the recovered runtime");
-    prove_missing_main_keeps_surviving_build(&mut fixture).await;
-    prove_missing_main_replays_live_work(&mut fixture).await;
-    fixture.stop_gateway().await;
-}
-
-/// Main's image, sidecar and CA key lost after a completed healthy re-adoption, with a plain Git
-/// checkout of main's repository cloned at main's path in their place, its origin naming the
-/// project. The build volumes are left as the caller arranged them. Answers the plain HEAD.
-fn lose_main_to_a_plain_checkout(fixture: &Fixture, main_image: &Path, phase: &str) -> String {
-    const REMOTE: &str = "https://github.com/fixture/dispatch.git";
-    let scratch = fixture._scratch.path();
-    let plain_source = scratch.join(phase);
-    git(
-        scratch,
-        &[
-            "clone",
-            "-q",
-            fixture.checkout.to_str().expect("a UTF-8 checkout path"),
-            plain_source.to_str().expect("a UTF-8 source path"),
-        ],
-    );
-    let host = fixture.controller_host();
-    host.detach_existing_image(main_image, DetachIntent::WhenIdle)
-        .expect("detach main without force");
-    for lost in [
-        main_image.to_owned(),
-        cowshed_core::metadata::sidecar_path(main_image),
-        PathBuf::from(format!("{}.ca.key", main_image.display())),
-    ] {
-        fs::remove_file(&lost).unwrap_or_else(|error| panic!("lose {}: {error}", lost.display()));
-    }
-    fs::remove_dir(&fixture.checkout).expect("the detached mountpoint is an empty directory");
-    git(
-        scratch,
-        &[
-            "clone",
-            "-q",
-            plain_source.to_str().expect("a UTF-8 source path"),
-            fixture.checkout.to_str().expect("a UTF-8 checkout path"),
-        ],
-    );
-    git(&fixture.checkout, &["remote", "set-url", "origin", REMOTE]);
-    git_stdout(&fixture.checkout, &["rev-parse", "HEAD"])
-}
-
-/// 02_workspaces.md, "Missing main image": main's build volume is the project's one record owned
-/// by `Linked main`, whatever its id. A land gives main the landing workspace's volume and
-/// releases the one main's completed re-adoption recorded, so after main's image is lost the
-/// recorded id names nothing while main's real volume survives. Re-adoption keeps that surviving
-/// volume, warm and with its owner record, links main to it and seeds it; it never mints an empty
-/// volume under the dead id.
-async fn prove_missing_main_keeps_surviving_build(fixture: &mut Fixture) {
-    let mut service = fixture.open().await;
-    let storage = cowshed_core::storage::StorageLayout::new(
-        fixture.storage.store(),
-        &RepoId::parse("fixture/dispatch").expect("repository identity"),
-    )
-    .expect("fixture storage layout");
-    let main_image = storage.project().project_root.join("main.dmg");
-    let layout = build_volumes(fixture);
-    succeed(
-        &mut service,
-        [
-            OsString::from("adopt"),
-            fixture.checkout.as_os_str().to_os_string(),
-            OsString::from("--re-adopt"),
-        ],
-    )
-    .await;
-    service
-        .shutdown()
-        .await
-        .expect("stop the runtime before main is lost");
-
-    // A land moved main onto another volume: main's warm volume now has an id the completed
-    // re-adoption never recorded, and the recorded id names nothing.
-    let recorded = linked_volume(&layout, &fixture.checkout);
-    fs::write(
-        layout.mount(&recorded).join("warm-cache"),
-        b"main's warm build state\n",
-    )
-    .expect("warm main's build volume");
-    let host = fixture.controller_host();
-    host.detach_existing_image(&layout.image(&recorded), DetachIntent::WhenIdle)
-        .expect("detach main's build volume without force");
-    let surviving = BuildVolumeId::mint();
-    for (from, to) in [
-        (layout.image(&recorded), layout.image(&surviving)),
-        (layout.record(&recorded), layout.record(&surviving)),
-        (layout.hold_path(&recorded), layout.hold_path(&surviving)),
-    ] {
-        if from.exists() {
-            fs::rename(&from, &to).expect("move main's volume to its landed id");
-        }
-    }
-    let owner = layout
-        .read_record(&surviving)
-        .expect("main's surviving build record");
-    assert!(
-        matches!(&owner.role, BuildVolumeRole::Linked { checkout } if checkout.is_main()),
-        "the surviving volume is main's: {owner:?}"
-    );
-    let plain_head = lose_main_to_a_plain_checkout(fixture, &main_image, "surviving-source");
-
-    let mut recovered = fixture.open().await;
-    succeed(
-        &mut recovered,
-        [
-            OsString::from("adopt"),
-            fixture.checkout.as_os_str().to_os_string(),
-            OsString::from("--re-adopt"),
-        ],
-    )
-    .await;
-
-    assert_eq!(
-        git_stdout(&fixture.checkout, &["rev-parse", "HEAD"]),
-        plain_head
-    );
-    assert_eq!(
-        linked_volume(&layout, &fixture.checkout),
-        surviving,
-        "main links its surviving build volume, not the recorded id"
-    );
-    assert_eq!(
-        layout
-            .read_record(&surviving)
-            .expect("the kept build record"),
-        owner,
-        "the kept volume keeps its owner record, built-at tree included"
-    );
-    assert_eq!(
-        fs::read(layout.mount(&surviving).join("warm-cache")).expect("the kept warm state"),
-        b"main's warm build state\n"
-    );
-    assert!(
-        !layout.image(&recorded).exists() && !layout.record(&recorded).exists(),
-        "nothing is minted under the dead recorded id"
-    );
-    let replacement =
-        cowshed_core::metadata::DetachedWorkspaceMetadata::read_for_image(&main_image)
-            .expect("the replacement's Active sidecar")
-            .workspace_incarnation;
-    let (_, seed) = layout
-        .seed_of(&WorkspaceName::main(), &replacement)
-        .expect("main's seed lookup")
-        .expect("the kept volume is seeded for the replacement");
-    assert_eq!(seed.tree, owner.tree, "the seed carries the kept tree");
-    recovered
-        .shutdown()
-        .await
-        .expect("stop the recovered runtime");
-}
-
-/// 02_workspaces.md, "Missing main image": until the handoff swaps it aside, a missing main's copy
-/// source is the user's live checkout. An attempt that refuses after it is journaled and before
-/// anything is published (here, a file the copy cannot read) leaves the user free to commit; the
-/// replay records the checkout's Git state again before it copies, so it publishes the new HEAD
-/// instead of refusing against the state the first attempt recorded, on every run.
-async fn prove_missing_main_replays_live_work(fixture: &mut Fixture) {
-    let mut service = fixture.open().await;
-    let storage = cowshed_core::storage::StorageLayout::new(
-        fixture.storage.store(),
-        &RepoId::parse("fixture/dispatch").expect("repository identity"),
-    )
-    .expect("fixture storage layout");
-    let project_root = storage.project().project_root.clone();
-    let journal_path = project_root.join("lifecycle-intents.json");
-    let main_image = project_root.join("main.dmg");
-    succeed(
-        &mut service,
-        [
-            OsString::from("adopt"),
-            fixture.checkout.as_os_str().to_os_string(),
-            OsString::from("--re-adopt"),
-        ],
-    )
-    .await;
-    service
-        .shutdown()
-        .await
-        .expect("stop the runtime before main is lost");
-    let layout = build_volumes(fixture);
-    let build_mount = layout.mount(&linked_volume(&layout, &fixture.checkout));
-    lose_main_to_a_plain_checkout(fixture, &main_image, "replay-source");
-
-    // An ignored file the copy cannot read: the attempt is journaled, then refuses at the copy.
-    let excludes = fixture.checkout.join(".git/info/exclude");
-    let mut excluded = fs::read(&excludes).unwrap_or_default();
-    excluded.extend_from_slice(b"\nunreadable.bin\n");
-    fs::write(&excludes, excluded).expect("ignore the unreadable file");
-    let unreadable = fixture.checkout.join("unreadable.bin");
-    fs::write(&unreadable, b"no one may read this\n").expect("write the unreadable file");
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))
-        .expect("make the file unreadable");
-    let mut refused = fixture.open().await;
-    assert_re_adopt_refuses_own_build_file(fixture, &mut refused, &build_mount).await;
-    let (result, _, _) = run(
-        &mut refused,
-        [
-            OsString::from("adopt"),
-            fixture.checkout.as_os_str().to_os_string(),
-            OsString::from("--re-adopt"),
-        ],
-    )
-    .await;
-    assert!(
-        !matches!(result, Ok(0)),
-        "the unreadable file refuses the copy: {result:?}"
-    );
-    refused.shutdown().await.expect("stop the refused runtime");
-    let journal = cowshed_core::storage::recovery::LifecycleIntentJournal::load(&journal_path)
-        .expect("the refused journal");
-    let entry = journal
-        .get(&WorkspaceName::main())
-        .expect("main's re-adoption is recorded");
-    assert!(
-        entry.completion.is_none(),
-        "the refused re-adoption was journaled and left unfinished"
-    );
-    assert!(!main_image.exists(), "nothing was published");
-
-    // The user repairs the file and goes on working: a commit moves HEAD and the refs.
-    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o644))
-        .expect("make the file readable again");
-    fs::write(
-        fixture.checkout.join("tracked"),
-        b"committed after the refusal\n",
-    )
-    .expect("change tracked");
-    git(
-        &fixture.checkout,
-        &["commit", "-q", "-am", "work after the refusal"],
-    );
-    let new_head = git_stdout(&fixture.checkout, &["rev-parse", "HEAD"]);
-
-    // Opening the project replays the unfinished re-adoption, as `adopt --re-adopt` does.
-    let resumed = fixture.open().await;
-    assert_eq!(
-        git_stdout(&fixture.checkout, &["rev-parse", "HEAD"]),
-        new_head,
-        "main holds the commit made after the refused attempt"
-    );
-    assert_eq!(
-        fs::read(fixture.checkout.join("tracked")).expect("tracked work"),
-        b"committed after the refusal\n"
-    );
-    let journal = cowshed_core::storage::recovery::LifecycleIntentJournal::load(&journal_path)
-        .expect("the resumed journal");
-    assert!(
-        journal
-            .get(&WorkspaceName::main())
-            .expect("main's re-adoption is recorded")
-            .completion
-            .is_some(),
-        "the replay completed"
-    );
-    resumed.shutdown().await.expect("stop the resumed runtime");
-}
-
-/// 02_workspaces.md, "Re-adoption" step 3: an interrupted re-adoption whose retained build image
-/// is gone resumes from its retained main, publishes the recorded build volume empty under its
-/// id, and discards the staged build copy nothing can verify any more.
-#[tokio::test(flavor = "multi_thread")]
-async fn real_apfs_a_resumed_re_adopt_whose_retained_build_is_gone_publishes_it_empty() {
-    let mut fixture = Fixture::with(Project::Declared);
-    let mut service = fixture.open().await;
-    adopt(&fixture, &mut service).await;
-    let storage = cowshed_core::storage::StorageLayout::new(
-        fixture.storage.store(),
-        &RepoId::parse("fixture/dispatch").expect("repository identity"),
-    )
-    .expect("fixture storage layout");
-    let project_root = storage.project().project_root.clone();
-    let journal_path = project_root.join("lifecycle-intents.json");
-    let main_image = project_root.join("main.dmg");
-    let layout = build_volumes(&fixture);
-    let main_volume = linked_volume(&layout, &fixture.checkout);
-    let record = layout
-        .read_record(&main_volume)
-        .expect("main's build record");
-    let cache_marker = layout.mount(&main_volume).join("lost-cache");
-    fs::write(&cache_marker, b"cached payload\n").expect("warm the build cache");
-    fs::write(fixture.checkout.join("tracked"), b"uncommitted work\n").expect("dirty main");
-    let head = git_stdout(&fixture.checkout, &["rev-parse", "HEAD"]);
-    let status = git_stdout(&fixture.checkout, &["status", "--porcelain"]);
-    service.shutdown().await.expect("stop the runtime");
-
-    // An underlay file at the checkout blocks publication after the build copy: the
-    // prepublication crash boundary, with main's own image attached back over it.
-    let host = fixture.controller_host();
-    host.detach_existing_image(&main_image, DetachIntent::WhenIdle)
-        .expect("detach main without force");
-    fs::write(
-        fixture.checkout.join("publication-blocker"),
-        b"operator data\n",
-    )
-    .expect("hold the publication boundary");
-    let attach = cowshed_apfs::CommandRequest::new(
-        "/usr/bin/hdiutil",
-        [
-            OsString::from("attach"),
-            OsString::from("-kernel"),
-            OsString::from("-noverify"),
-            OsString::from("-nobrowse"),
-            OsString::from("-owners"),
-            OsString::from("on"),
-            OsString::from("-mountpoint"),
-            fixture.checkout.as_os_str().to_os_string(),
-            OsString::from("-imagekey"),
-            OsString::from("diskimage-class=CRawDiskImage"),
-            main_image.as_os_str().to_os_string(),
-        ],
-    );
-    let attached = fixture
-        .runner()
-        .run(&attach, "fixture reattach")
-        .expect("reattach main")
-        .output;
-    assert!(attached.succeeded(), "reattach main: {attached:?}");
-    let mut interrupted = fixture.open().await;
-    let (refused, _, _) = run(
-        &mut interrupted,
-        [
-            OsString::from("adopt"),
-            fixture.checkout.as_os_str().to_os_string(),
-            OsString::from("--re-adopt"),
-        ],
-    )
-    .await;
-    refused.expect_err("the underlay refuses publication after the build copy");
-    interrupted
-        .shutdown()
-        .await
-        .expect("stop the interrupted runtime");
-    let journal = cowshed_core::storage::recovery::LifecycleIntentJournal::load(&journal_path)
-        .expect("the interrupted journal");
-    let entry = journal
-        .get(&WorkspaceName::main())
-        .expect("main's re-adoption is recorded");
-    assert!(entry.completion.is_none(), "the re-adoption is unfinished");
-    let cowshed_core::storage::recovery::LifecycleIntent::ReAdopt { source, .. } = &entry.operation
-    else {
-        panic!("main's journal entry is a re-adoption")
-    };
-    let source = source.clone();
-    let build = source.build.clone().expect("the recorded build volume");
-    assert!(
-        build.replacement_image.exists(),
-        "the build-copy-complete boundary"
-    );
-
-    // The retained build image and the old seeds' images are lost; their records survive.
-    host.detach_existing_image(&build.image.retained, DetachIntent::WhenIdle)
-        .expect("detach the retained build without force");
-    fs::remove_file(&build.image.retained).expect("lose the retained build image");
-    for seed in &source.old_seeds {
-        if seed.retained.exists() {
-            fs::remove_file(&seed.retained).expect("lose an old seed image");
-        }
-    }
-    fs::remove_file(fixture.checkout.join("publication-blocker"))
-        .expect("release the publication boundary");
-
-    // Opening the project replays the unfinished re-adoption, as `adopt --re-adopt` does.
-    let resumed = fixture.open().await;
-
-    let journal = cowshed_core::storage::recovery::LifecycleIntentJournal::load(&journal_path)
-        .expect("the resumed journal");
-    let entry = journal
-        .get(&WorkspaceName::main())
-        .expect("main's re-adoption is recorded");
-    assert!(
-        entry.completion.is_some(),
-        "the resumed re-adoption completed"
-    );
-    assert_eq!(
-        cowshed_core::metadata::DetachedWorkspaceMetadata::read_for_image(&main_image)
-            .expect("the replacement's sidecar")
-            .workspace_incarnation,
-        source.replacement,
-        "the recorded replacement is published"
-    );
-    assert_eq!(git_stdout(&fixture.checkout, &["rev-parse", "HEAD"]), head);
-    assert_eq!(
-        git_stdout(&fixture.checkout, &["status", "--porcelain"]),
-        status
-    );
-    assert_eq!(
-        linked_volume(&layout, &fixture.checkout),
-        main_volume,
-        "main links its recorded build volume id"
-    );
-    assert_eq!(
-        layout
-            .read_record(&main_volume)
-            .expect("the published build record"),
-        BuildVolumeRecord {
-            tree: None,
-            ..record.clone()
-        },
-        "the empty build keeps its id, Linked main owner and createdAt, with no built-at tree"
-    );
-    assert!(
-        SystemKernelMountSource
-            .mounts()
-            .expect("observe the build mount")
-            .iter()
-            .any(|mount| mount.mount_point == layout.mount(&main_volume)),
-        "the empty build volume is mounted where main's link points"
-    );
-    assert!(!cache_marker.exists(), "the lost cache is never recovered");
-    assert!(
-        !build.replacement_image.exists(),
-        "the unverifiable staged build copy is discarded"
-    );
-    let cowshed_core::storage::recovery::ReAdoptMain::Retained(image) = &source.main else {
-        panic!("the re-adoption retains main's image")
-    };
-    assert!(image.retained.exists(), "main's retained image is kept");
-    // The empty volume sits at the RAW original's own build image path, so its hold file is the
-    // one the re-adoption's source build claim already locks. Its seed is captured under that
-    // claim; a second exclusive claim on the same hold would refuse the seed, and the replay with
-    // it (16_build_volumes.md, "Targets and seeds").
-    let (seed, seed_record) = layout
-        .seed_of(&WorkspaceName::main(), &source.replacement)
-        .expect("main's seed lookup")
-        .expect("the replacement has a seed of its empty build");
-    assert_eq!(
-        seed_record.tree, None,
-        "a seed of an empty build has no tree"
-    );
-    assert!(
-        layout.image(&seed).exists(),
-        "the seed of the empty build is captured"
-    );
-    resumed.shutdown().await.expect("stop the resumed runtime");
-    fixture.stop_gateway().await;
-}
-
-/// 02_workspaces.md, "Re-adoption" step 3: a re-adoption that published main's build replacement
-/// under its owner record, then stopped before the replacement's seed and its conclusion, resumes
-/// even when its retained build image is lost after that publication. Nothing reads the retained
-/// image past publication: the published warm replacement and its owner record are kept, and the
-/// replacement's seed is captured from it under the source build claim.
-async fn prove_published_build_loss(fixture: &mut Fixture) {
-    let storage = cowshed_core::storage::StorageLayout::new(
-        fixture.storage.store(),
-        &RepoId::parse("fixture/dispatch").expect("repository identity"),
-    )
-    .expect("fixture storage layout");
-    let journal_path = storage
-        .project()
-        .project_root
-        .join("lifecycle-intents.json");
-    let layout = build_volumes(fixture);
-    let main_volume = linked_volume(&layout, &fixture.checkout);
-    let cache_marker = layout.mount(&main_volume).join("published-cache");
-    let main = WorkspaceName::main();
-    let journal = cowshed_core::storage::recovery::LifecycleIntentJournal::load(&journal_path)
-        .expect("the completed journal");
-    let cowshed_core::storage::recovery::LifecycleIntent::ReAdopt { source, .. } = &journal
-        .get(&main)
-        .expect("main's re-adoption is recorded")
-        .operation
-    else {
-        panic!("main's journal entry is a re-adoption")
-    };
-    let source = source.clone();
-    let build = source.build.clone().expect("the recorded build volume");
-    let owner = layout
-        .read_record(&main_volume)
-        .expect("the published build record");
-    assert_eq!(
-        owner, build.owner_record,
-        "published under its owner record"
-    );
-    assert!(
-        owner.tree.is_some(),
-        "the owner record names a built-at tree"
-    );
-
-    // The crash boundary: the build replacement is published with its owner record, and neither
-    // the replacement's seed nor the conclusion happened.
-    let (seed, _) = layout
-        .seed_of(&main, &source.replacement)
-        .expect("main's seed lookup")
-        .expect("the completed re-adoption froze a seed");
-    for path in [
-        layout.image(&seed),
-        layout.record(&seed),
-        layout.hold_path(&seed),
-    ] {
-        if path.exists() {
-            fs::remove_file(&path)
-                .unwrap_or_else(|error| panic!("unwind {}: {error}", path.display()));
-        }
-    }
-    cowshed_core::storage::recovery::LifecycleIntentJournal::update(
-        &fixture.storage.census(),
-        &journal_path,
-        |state| {
-            let operation = state
-                .get(&main)
-                .expect("main's re-adoption is recorded")
-                .operation
-                .clone();
-            state.clear(&main);
-            state.begin(operation);
-            state.mark_mutating(&main)
-        },
-    )
-    .expect("reopen main's re-adoption at the crash boundary");
-
-    // After publication, the retained build image is lost.
-    let host = fixture.controller_host();
-    host.detach_existing_image(&build.image.retained, DetachIntent::WhenIdle)
-        .expect("detach the retained build without force");
-    fs::remove_file(&build.image.retained).expect("lose the retained build image");
-
-    // Opening the project replays the unfinished re-adoption, as `adopt --re-adopt` does.
-    let resumed = fixture.open().await;
-
-    let journal = cowshed_core::storage::recovery::LifecycleIntentJournal::load(&journal_path)
-        .expect("the resumed journal");
-    assert!(
-        journal
-            .get(&main)
-            .expect("main's re-adoption is recorded")
-            .completion
-            .is_some(),
-        "the resumed re-adoption completed"
-    );
-    assert_eq!(
-        layout
-            .read_record(&main_volume)
-            .expect("the build record after the replay"),
-        owner,
-        "the published replacement keeps its owner record, built-at tree included"
-    );
-    assert_eq!(
-        fs::read(&cache_marker).expect("the published warm cache"),
-        b"cached payload\n",
-        "the published replacement is kept, not replaced by an empty volume"
-    );
-    assert!(
-        layout
-            .seed_of(&main, &source.replacement)
-            .expect("main's seed lookup")
-            .is_some(),
-        "the replacement's seed is captured under the source build claim"
-    );
-    resumed.shutdown().await.expect("stop the resumed runtime");
 }
 
 /// A rename whose source is edited after the destination's canonical clone is published. The
@@ -7740,8 +6837,8 @@ async fn prove_published_build_loss(fixture: &mut Fixture) {
 /// preservation guard starts after), then writes the source. The rename must refuse with the
 /// `rm <destination> --force` cancel, keep both images, and keep the edits it raced.
 #[tokio::test(flavor = "multi_thread")]
-async fn real_apfs_rename_keeps_edits_written_after_clone_publication() {
-    let mut fixture = Fixture::with(Project::Plain);
+async fn directory_rename_keeps_edits_written_after_clone_publication() {
+    let mut fixture = Fixture::directory();
     let mut service = fixture.open().await;
     adopt(&fixture, &mut service).await;
     fixture.start_gateway().await;
@@ -7779,45 +6876,45 @@ async fn real_apfs_rename_keeps_edits_written_after_clone_publication() {
     let image_b_path = image_b.image().to_path_buf();
     let image_a_path = image_a.image().to_path_buf();
 
-    let observer = tokio::task::spawn_blocking({
+    let watched = [sidecar_b.as_path()];
+    let publication = until(&watched, {
+        let path = sidecar_b.clone();
         let tracked = a_mount.join("tracked.txt");
         let untracked = a_mount.join("u");
-        move || -> Instant {
-            loop {
-                match cowshed_core::metadata::read_json::<
-                    cowshed_core::metadata::DetachedWorkspaceMetadata,
-                >(&sidecar_b)
-                {
-                    Ok(metadata)
-                        if metadata.publication_state
-                            == cowshed_core::metadata::PublicationState::Active =>
-                    {
-                        break;
-                    }
-                    Ok(_) => std::thread::sleep(Duration::from_millis(1)),
-                    Err(cowshed_core::metadata::MetadataError::Io { source, .. })
-                        if source.kind() == std::io::ErrorKind::NotFound =>
-                    {
-                        std::thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(error) => panic!("read the destination sidecar: {error}"),
+        move || match cowshed_core::metadata::read_json::<
+            cowshed_core::metadata::DetachedWorkspaceMetadata,
+        >(&path)
+        {
+            Ok(metadata) => {
+                if metadata.publication_state != cowshed_core::metadata::PublicationState::Active {
+                    return false;
                 }
+                fs::write(&tracked, b"five\n").expect("edit tracked after publication");
+                fs::write(&untracked, b"u2\n").expect("edit untracked after publication");
+                true
             }
-            fs::write(&tracked, b"five\n").expect("edit tracked after publication");
-            fs::write(&untracked, b"u2\n").expect("edit untracked after publication");
-            Instant::now()
+            Err(cowshed_core::metadata::MetadataError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                false
+            }
+            Err(error) => panic!("read the destination sidecar: {error}"),
         }
     });
-
-    let (result, _, _) = run(&mut service, ["mv", "a", "b"]).await;
-    let finished = Instant::now();
-    let written = observer.await.expect("publication observer");
-    assert!(
-        written <= finished,
-        "the source edits must race the live rename, not follow it"
-    );
-    let error = result.expect_err("a rename whose source changed after clone must refuse");
+    let (result, _, _) = {
+        let rename = run(&mut service, ["mv", "a", "b"]);
+        tokio::pin!(rename);
+        tokio::select! {
+            () = publication => rename.await,
+            result = &mut rename => result,
+        }
+    };
+    let error = result.unwrap_err();
     assert_eq!(error.code.as_str(), "conflict", "{}", error.message);
+    assert!(
+        error.message.contains("source work matches: false"),
+        "{error}"
+    );
     assert!(error.hint.contains("rm b --force"), "{}", error.hint);
 
     assert_eq!(
@@ -7927,7 +7024,7 @@ async fn directory_land_leaves_a_stock_detached_landing_daemon_running_and_skips
     let topic = new_workspace(&mut service, "outputs").await;
     fs::write(topic.join("a/src.txt"), "changed\n").unwrap();
     git(&topic, &["commit", "-q", "-am", "change output input"]);
-    sh(&mut service, "outputs", &nx_run_many(&node, "build")).await;
+    sh(&mut service, "outputs", &nx_run_many("build")).await;
     // The keeper started the shed's daemon at the run's admission (04_sandbox.md, the kept
     // daemon), so its record may follow the run's end. The patched Nx
     // daemon claims the record when it starts and replaces one of another workspace root as
@@ -7937,14 +7034,13 @@ async fn directory_land_leaves_a_stock_detached_landing_daemon_running_and_skips
     // A real foreign stock daemon owns a standalone root that retirement must not remove.
     // Its produced record nominates it in the landing checkout; it grants no ledger ownership.
     let foreign = fixture._scratch.path().join("foreign-daemon-checkout");
-    test_template::clone_tree(
-        &checkout_template(Project::Build {
+    clone_checkout(
+        Project::Build {
             nx: Some((&nx, &node)),
             rust: None,
-        }),
+        },
         &foreign,
-    )
-    .expect("clone the checkout template");
+    );
     let state = fixture._scratch.path().join("foreign-daemon-state");
     let data = state.join("workspace-data");
     let socket = cowshed_core::sandbox::workspace_runtime_link(&foreign).join("nx");
@@ -8044,11 +7140,11 @@ async fn directory_land_leaves_a_stock_detached_landing_daemon_running_and_skips
 #[tokio::test(flavor = "multi_thread")]
 async fn directory_default_land_never_signals_a_foreign_nominee_during_retirement_substrate_lifecycle()
  {
-    let (mut fixture, mut service, node) = emit_producer_project().await;
+    let (mut fixture, mut service) = emit_producer_project().await;
     let topic = new_workspace(&mut service, "outputs").await;
     fs::write(topic.join("a/src.txt"), "changed\n").unwrap();
     git(&topic, &["commit", "-q", "-am", "change output input"]);
-    sh(&mut service, "outputs", &nx_run_many(&node, "build")).await;
+    sh(&mut service, "outputs", &nx_run_many("build")).await;
     // The run put the shed in use at its admission, and the keeper started its daemon alongside
     // it (04_sandbox.md, the kept daemon), so its record may follow the
     // run's end. The patched Nx daemon claims the record when it starts and replaces one that
@@ -8122,7 +7218,7 @@ async fn directory_default_land_never_signals_a_foreign_nominee_during_retiremen
 /// one project, the malformed, unreadable and forged walks were still landing the third when a slow
 /// CI runner reached the 180 s the run allows without a finished test, the longest any one test may
 /// run (08_testing.md, "Integration tests (real substrate)").
-async fn emit_producer_project() -> (Fixture, ActorBridge, PathBuf) {
+async fn emit_producer_project() -> (Fixture, ActorBridge) {
     let (nx, node) = repository_nx();
     let mut fixture = Fixture::with_directory(Project::Build {
         nx: Some((&nx, &node)),
@@ -8136,16 +7232,15 @@ async fn emit_producer_project() -> (Fixture, ActorBridge, PathBuf) {
     );
     let nx_reads = nx_read_paths(&fixture_nx(&fixture.checkout));
     let service = serve_project(&mut fixture, &nx_reads).await;
-    (fixture, service, node)
+    (fixture, service)
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn directory_land_skips_a_malformed_daemon_record_before_quiesce_substrate_lifecycle() {
-    let (mut fixture, mut service, node) = emit_producer_project().await;
+    let (mut fixture, mut service) = emit_producer_project().await;
     land_skips_an_unverifiable_daemon_record_before_quiesce(
         &fixture,
         &mut service,
-        &node,
         UnverifiableRecord::Malformed,
     )
     .await;
@@ -8155,11 +7250,10 @@ async fn directory_land_skips_a_malformed_daemon_record_before_quiesce_substrate
 
 #[tokio::test(flavor = "multi_thread")]
 async fn directory_land_skips_an_unreadable_daemon_record_before_quiesce_substrate_lifecycle() {
-    let (mut fixture, mut service, node) = emit_producer_project().await;
+    let (mut fixture, mut service) = emit_producer_project().await;
     land_skips_an_unverifiable_daemon_record_before_quiesce(
         &fixture,
         &mut service,
-        &node,
         UnverifiableRecord::Unreadable,
     )
     .await;
@@ -8196,7 +7290,6 @@ enum UnverifiableRecord {
 async fn land_skips_an_unverifiable_daemon_record_before_quiesce(
     fixture: &Fixture,
     service: &mut ActorBridge,
-    node: &Path,
     shape: UnverifiableRecord,
 ) {
     let workspace = match shape {
@@ -8206,7 +7299,7 @@ async fn land_skips_an_unverifiable_daemon_record_before_quiesce(
     let topic = new_workspace(service, workspace).await;
     fs::write(topic.join("a/src.txt"), format!("{workspace}\n")).unwrap();
     git(&topic, &["commit", "-q", "-am", "change output input"]);
-    sh(service, workspace, &nx_run_many(node, "build")).await;
+    sh(service, workspace, &nx_run_many("build")).await;
     let record = topic.join(".nx/workspace-data/d/server-process.json");
     // The run put the shed in use at its admission, and the keeper started its daemon alongside
     // it; a supervisor's own start is no use (04_sandbox.md, the kept daemon), so the record
@@ -8334,10 +7427,10 @@ async fn logged_starts(log: &Path, count: usize) -> Vec<libc::pid_t> {
 /// nothing holds the mount the workspace retires, and no job was admitted after the first `rm`
 /// began.
 #[tokio::test(flavor = "multi_thread")]
-async fn real_apfs_rm_reaps_the_keepers_start_in_its_restart_backoff_before_its_census() {
+async fn directory_rm_reaps_the_keepers_start_in_its_restart_backoff_before_its_census() {
     use std::os::unix::ffi::OsStrExt as _;
     let (nx, node) = repository_nx();
-    let mut fixture = Fixture::with(Project::Build {
+    let mut fixture = Fixture::with_directory(Project::Build {
         nx: Some((&nx, &node)),
         rust: None,
     });
@@ -8441,7 +7534,8 @@ async fn directory_managed_bun_runs_the_declared_bun_and_refuses_another_naming_
         cowshed_core::runtime::shell_host::ShellHostProgram::with_arguments(
             cowshed(),
             vec![cowshed_core::runtime::shell_host::SHELL_HOST_ARGUMENT.into()],
-        ),
+        )
+        .expect("the cowshed binary as host program"),
     );
     // No released Bun has this version, so only the declared program can answer it.
     let declared = "0.0.0-declared";
@@ -8571,7 +7665,8 @@ async fn directory_managed_install_restores_developer_links_before_nx_and_cleans
         cowshed_core::runtime::shell_host::ShellHostProgram::with_arguments(
             cowshed(),
             vec![cowshed_core::runtime::shell_host::SHELL_HOST_ARGUMENT.into()],
-        ),
+        )
+        .expect("the cowshed binary as host program"),
     );
     let (repository, node) = repository_nx();
     let mut fixture = Fixture::with_directory(Project::Build {
@@ -8665,7 +7760,13 @@ async fn directory_managed_install_restores_developer_links_before_nx_and_cleans
     )
     .unwrap();
     assert_eq!(native_identity["name"], "@nx/nx-darwin-arm64");
-    assert_eq!(native_identity["version"], "24.0.3");
+    let installed_nx: serde_json::Value =
+        serde_json::from_slice(&fs::read(nx.join("package.json")).expect("the cloned Nx manifest"))
+            .unwrap();
+    assert_eq!(
+        native_identity["version"], installed_nx["version"],
+        "the native binding is the installed Nx's own version"
+    );
     let closure_probe = format!(
         "node -e 'const assert=require(\"node:assert/strict\"); const root=require(\"node:path\").resolve({},\"../../../../\"); assert.equal(root,{}); assert.equal(require(\"node:module\").createRequire(root+\"/package.json\").resolve(\"nx/bin/nx.js\"),{}); require(\"fs\").readFileSync({}); require(\"fs\").readFileSync({}); require({})'",
         serde_json::to_string(&nx.join("dist/bin").to_string_lossy()).unwrap(),
@@ -8813,7 +7914,8 @@ async fn directory_killed_covered_install_restores_links_its_postinstall_removed
         cowshed_core::runtime::shell_host::ShellHostProgram::with_arguments(
             cowshed(),
             vec![cowshed_core::runtime::shell_host::SHELL_HOST_ARGUMENT.into()],
-        ),
+        )
+        .expect("the cowshed binary as host program"),
     );
     let (repository, node) = repository_nx();
     let mut fixture = Fixture::with_directory(Project::Build {
@@ -8954,6 +8056,7 @@ async fn directory_killed_covered_install_restores_links_its_postinstall_removed
             hold: false,
             scope: cowshed_core::api::ExecScope::Workspace,
             record: cowshed_core::api::JobRecord::Cowshed,
+            lander: None,
         })
         .await
         .expect("start bun install as a covered job");
@@ -9165,6 +8268,8 @@ async fn settled_land_turn(socket: &Path, turn: &str) -> Vec<cowshed_core::land_
                 repo: cowshed_core::api::dto::LandTurnName::new(turn).expect("a land turn name"),
                 workspace: "probe".to_owned(),
                 command: "probe".to_owned(),
+                class: None,
+                resumable: false,
             },
             None,
             Duration::from_secs(90),
@@ -9182,7 +8287,7 @@ async fn settled_land_turn(socket: &Path, turn: &str) -> Vec<cowshed_core::land_
         .into_iter()
         .find(|queue| queue.repo.as_str() == turn)
         .expect("the probe's land turn is listed");
-    probe.end("probed".to_owned());
+    probe.end("probed".to_owned()).expect("end probe");
     queue.abandoned
 }
 
@@ -9859,4 +8964,607 @@ async fn directory_a_declared_land_refuses_a_main_diverged_from_its_push_remote_
         .shutdown()
         .await
         .expect("stop the real directory project");
+}
+
+/// A fixture's supervisor reads the memory-pressure source its fixture injected, never the real
+/// host's kernel: driving that source to Warning holds a background job while a gate passes it,
+/// and driving it back to Normal starts the held job (05_gateway.md "Memory pressure",
+/// 08_testing.md "Fixtures").
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_injected_memory_pressure_holds_and_releases_a_background_job() {
+    use cowshed_core::api::dto::{ExecClass, ExecCommand, ExitStatus, JobState};
+    use cowshed_core::api::{
+        CommandArg, ExecRequest, ExecScope, JobRecord, JobStream, RunSandboxMode, StdinSource,
+    };
+    use cowshed_core::host_pressure::{Reading, Source};
+    use cowshed_gateway_types::host_status::{DarwinPressureLevel, MemoryPressure};
+
+    let (pressure, reports) = tokio::sync::watch::channel(Reading::Known(MemoryPressure::Darwin {
+        level: DarwinPressureLevel::Normal,
+    }));
+    let mut fixture = Fixture::directory_with_pressure(Source::Driven(reports));
+    let service = serve_project(&mut fixture, &[]).await;
+    let coordinator = service.coordinator().expect("fixture coordinator");
+    let worker = coordinator.worker("main").await.expect("main worker");
+    let request = |class, script: &str| ExecRequest {
+        command: ExecCommand::Argv(vec![
+            CommandArg::from("/bin/sh"),
+            CommandArg::from("-c"),
+            CommandArg::from(script),
+        ]),
+        cwd: None,
+        mode: RunSandboxMode::ReadWrite,
+        env: std::collections::HashMap::new(),
+        trace: None,
+        stdin: StdinSource::Empty,
+        stdout_copy: None,
+        stderr_copy: None,
+        admission_key: None,
+        class,
+        want: None,
+        hold: false,
+        scope: ExecScope::Workspace,
+        record: JobRecord::Cowshed,
+        lander: None,
+    };
+
+    // The shed is open under a calm source; the injected source alone now reports Warning.
+    pressure.send_replace(Reading::Known(MemoryPressure::Darwin {
+        level: DarwinPressureLevel::Warning,
+    }));
+    let held = coordinator
+        .exec(&worker, request(ExecClass::Background, "printf 'ran\\n'"))
+        .await
+        .expect("submit background job under injected Warning");
+
+    // Wait for the supervisor's own memory-pressure wait line on stderr (event-driven, no sleep):
+    // if the supervisor ignored the injected source on a calm host, the job runs to EOF without
+    // emitting this line and the assertion fails immediately.
+    let mut stderr_stream = held
+        .logs(JobStream::Stderr, 0, true)
+        .await
+        .expect("follow background job stderr");
+    let mut stderr = String::new();
+    while !stderr.contains("cowshed: jobserver wait start queue=memory pressure=level=warning\n") {
+        let Some(chunk) = stderr_stream.next().await else {
+            panic!(
+                "background job was not held by the fixture's Warning source; stderr: {stderr:?}"
+            );
+        };
+        stderr.push_str(&String::from_utf8_lossy(
+            &chunk.expect("background stderr chunk"),
+        ));
+    }
+
+    // A gate job is never held behind memory pressure and proves the supervisor is live.
+    let gate = coordinator
+        .exec(&worker, request(ExecClass::Gate, "printf 'gate\\n'"))
+        .await
+        .expect("submit gate job");
+    let gate_end = gate.wait().await.expect("wait for gate job");
+    assert_eq!(gate_end.exit, Some(ExitStatus::Exited { code: 0 }));
+    let held_status = held.status().await.expect("status of held background job");
+    assert!(
+        !held_status.state.is_terminal(),
+        "background job must stay held while injected pressure is Warning: {held_status:?}"
+    );
+
+    // Dropping the injected source to Normal releases the held background job.
+    pressure.send_replace(Reading::Known(MemoryPressure::Darwin {
+        level: DarwinPressureLevel::Normal,
+    }));
+    let ended = held.wait().await.expect("wait for released background job");
+    assert_eq!(ended.state, JobState::Exited, "{ended:?}");
+    assert_eq!(
+        ended.exit,
+        Some(ExitStatus::Exited { code: 0 }),
+        "{ended:?}"
+    );
+
+    while let Some(chunk) = stderr_stream.next().await {
+        stderr.push_str(&String::from_utf8_lossy(
+            &chunk.expect("background stderr tail chunk"),
+        ));
+    }
+    assert!(
+        stderr.contains("cowshed: jobserver wait done elapsed=") && stderr.contains("status=ok\n"),
+        "expected memory wait completion line on stderr: {stderr:?}"
+    );
+
+    let mut stdout_stream = held
+        .logs(JobStream::Stdout, 0, false)
+        .await
+        .expect("read background job stdout");
+    let mut stdout = Vec::new();
+    while let Some(chunk) = stdout_stream.next().await {
+        stdout.extend_from_slice(&chunk.expect("background stdout chunk"));
+    }
+    assert_eq!(stdout, b"ran\n");
+
+    service
+        .shutdown()
+        .await
+        .expect("stop the real directory project");
+    fixture.stop_gateway().await;
+}
+
+/// Helper for build-drift hand-off reds: wait for `fence: "wait"` on `socket` to observe
+/// `fenced: false` then `fenced: true` (skipping heartbeats), proving a held declared land fenced
+/// within a heartbeat.
+async fn await_fenced_wait(
+    socket: &Path,
+) -> tokio::io::Lines<tokio::io::BufReader<tokio::net::UnixStream>> {
+    use cowshed_os::test_backstop::AsyncUnixStreamBackstop as _;
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let mut install = tokio::net::UnixStream::connect_bounded(socket)
+        .await
+        .expect("connect waiting install");
+    let req = serde_json::json!({
+        "op": cowshed_core::land_turn::LAND_TURNS_OP,
+        "abandonedSinceUnixMs": u64::MAX,
+        "fence": "wait",
+    });
+    install
+        .write_all(format!("{req}\n").as_bytes())
+        .await
+        .expect("send fence wait");
+    let mut lines = BufReader::new(install).lines();
+    tokio::time::timeout(NO_PROGRESS, async {
+        loop {
+            let line = lines
+                .next_line()
+                .await
+                .expect("read waiting install line")
+                .expect("waiting install connection closed before fencing");
+            let answer: serde_json::Value =
+                serde_json::from_str(&line).expect("parse waiting install answer");
+            if answer.get("progress").is_some() {
+                continue;
+            }
+            if answer["fenced"] == serde_json::json!(true) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("waiting install must be fenced within one heartbeat");
+    lines
+}
+
+/// Build-drift hand-off red (05_gateway.md "A land step waits for an install in progress",
+/// 02_workspaces.md "A declared land" step 5, option (i)): while a declared land's gate runs, an
+/// install fences the turn, drains and restarts the gateway onto another build at the same socket,
+/// and replaces the installed cowshed binary. Once the gate passes, the land does NOT re-run the
+/// gate: it invokes the installed build's step 5 as a bound child of its held turn (`bind_at_exec`),
+/// passing the recorded proof (gated head + verdict) explicitly, and lands cleanly.
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_a_declared_land_whose_daemon_changed_build_mid_gate_hands_step_5_to_the_installed_build_substrate_lifecycle()
+ {
+    let mut fixture = Fixture::directory().with_background_program();
+    let turn = format!("fixture-drift-ok-{}", std::process::id());
+    let main = fixture.checkout.clone();
+    let scratch = fixture.granted.clone();
+    let gate_ready = scratch.join("gate.ready");
+    let gate_release = scratch.join("gate.release");
+    let gates = scratch.join("gates.log");
+    let installed_argv = scratch.join("installed-step5.argv");
+    let bound_check = scratch.join("installed-step5.bound");
+    for fifo in [&gate_ready, &gate_release] {
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
+            .expect("fifo path has no NUL");
+        // SAFETY: mkfifo(3) on a test-owned scratch path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    }
+    git(&main, &["config", "user.name", "fixture"]);
+    git(&main, &["config", "user.email", "fixture@example.invalid"]);
+    fs::write(
+        main.join("gate.sh"),
+        format!(
+            "echo \"$1\" >> '{gates}'\n\
+             echo ready > '{ready}'\n\
+             read x < '{release}'\n\
+             exit 0\n",
+            gates = gates.display(),
+            ready = gate_ready.display(),
+            release = gate_release.display(),
+        ),
+    )
+    .expect("write gate.sh");
+    fs::write(
+        main.join(".cowshed.toml"),
+        format!("[land]\nturn = \"{turn}\"\ngate = [\"sh\", \"gate.sh\", \"{{workspace}}\"]\n"),
+    )
+    .expect("write .cowshed.toml");
+    git(&main, &["add", ".cowshed.toml", "gate.sh"]);
+    git(&main, &["commit", "-q", "-m", "declare land"]);
+
+    let mut service = serve_project(&mut fixture, &[]).await;
+    let topic = new_workspace(&mut service, "topic").await;
+    fs::write(topic.join("topic.txt"), b"topic\n").expect("write topic.txt");
+    git(&topic, &["add", "topic.txt"]);
+    git(&topic, &["commit", "-q", "-m", "topic"]);
+    let topic_head = git_stdout(&topic, &["rev-parse", "HEAD"]);
+    let socket = fixture.storage.control_socket();
+    let installed_bin =
+        cowshed_core::host_dirs::installed_binary_directory(fixture.storage.home()).join("cowshed");
+
+    let (land_out, _daemon_guard) = tokio::join!(run(&mut service, ["land", "topic"]), async {
+        // Wait until the gate has started under the held land turn.
+        let ready = tokio::task::spawn_blocking({
+            let gate_ready = gate_ready.clone();
+            move || fs::read_to_string(gate_ready).expect("read gate ready fifo")
+        })
+        .await
+        .expect("join gate ready");
+        assert_eq!(ready.trim(), "ready");
+
+        // Install waits for the held land turn to fence, then drains and restarts the real gateway
+        // at the same socket and installs the new build binary + OtherBuildDaemon.
+        let install_fence = await_fenced_wait(&socket).await;
+
+        // Replace the installed binary with a wrapper that records its argv, checks its own PID is
+        // bound on the held land turn, and completes the fast-forward on main.
+        let _ = fs::remove_file(&installed_bin);
+        fs::write(
+            &installed_bin,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$@\" > '{argv}'\n\
+                 python3 -c 'import json, os, socket, sys; \
+                 s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(sys.argv[1]); \
+                 s.sendall(json.dumps({{\"op\":\"land-turns\",\"abandonedSinceUnixMs\":0}}).encode()+b\"\\n\"); \
+                 s.shutdown(socket.SHUT_WR); \
+                 d=json.loads(s.makefile().readline()); \
+                 pids=[p for q in d.get(\"landTurns\",[]) for t in q.get(\"tickets\",[]) for p in t.get(\"bound\",[])]; \
+                 open(sys.argv[2],\"w\").write(\"bound\" if os.getppid() in pids or os.getpid() in pids else \"unbound\")' \
+                 '{sock}' '{bound}'\n\
+                 git -C '{main}' fetch -q '{topic}' '{head}' && git -C '{main}' merge --ff-only '{head}' >/dev/null\n",
+                argv = installed_argv.display(),
+                sock = socket.display(),
+                bound = bound_check.display(),
+                main = main.display(),
+                topic = topic.display(),
+                head = topic_head,
+            ),
+        )
+        .expect("write fake installed build");
+        fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o755))
+            .expect("chmod fake installed build");
+
+        fixture.stop_gateway().await;
+        drop(install_fence);
+        let daemon = OtherBuildDaemon::serve(fixture.storage.store()).await;
+        fixture.start_gateway().await;
+
+        // Release the gate so it exits 0 and step 5 runs against the new build.
+        tokio::task::spawn_blocking({
+            let gate_release = gate_release.clone();
+            move || fs::write(gate_release, b"go\n").expect("release gate fifo")
+        })
+        .await
+        .expect("join gate release");
+        daemon
+    });
+
+    let (result, _, stderr) = land_out;
+    assert!(
+        matches!(result, Ok(0)),
+        "declared land across a mid-gate build upgrade must hand step 5 to the installed build and succeed: result={result:?}, stderr={}",
+        String::from_utf8_lossy(&stderr)
+    );
+    let gated: Vec<String> = fs::read_to_string(&gates)
+        .expect("read gates.log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        gated.len(),
+        1,
+        "gate must run once (throughput first; never re-gate for a daemon upgrade): {gated:?}"
+    );
+    let passed_argv = fs::read_to_string(&installed_argv)
+        .expect("installed build step-5 wrapper must have been invoked");
+    assert!(
+        passed_argv.contains(&topic_head),
+        "installed build step 5 must receive the recorded gated head proof explicitly: {passed_argv}"
+    );
+    assert_eq!(
+        fs::read_to_string(&bound_check).expect("read bound check"),
+        "bound",
+        "installed build step 5 must run as a bound child of the held land turn"
+    );
+    assert_eq!(
+        git_stdout(&main, &["rev-parse", "HEAD"]),
+        topic_head,
+        "main must be fast-forwarded to the gated head"
+    );
+
+    service
+        .shutdown()
+        .await
+        .expect("stop the real directory project");
+    fixture.stop_gateway().await;
+}
+
+/// End-to-end wiring check (05_gateway.md "A land step waits for an install in progress",
+/// 02_workspaces.md "A declared land" step 6): when a declared land's turn spans a gateway build
+/// upgrade that replaces the stable `cowshed` symlink, step 6's after-land submit refused by the
+/// new daemon as another build goes on as the installed copy over the written request, prints the
+/// admitted job line, and records no `push-failed` in `lands.log`.
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_a_declared_land_whose_daemon_changed_build_mid_gate_admits_after_land_as_installed_substrate_lifecycle()
+ {
+    let mut fixture = Fixture::directory().with_background_program();
+    let turn = format!("fixture-drift-after-{}", std::process::id());
+    let main = fixture.checkout.clone();
+    let scratch = fixture.granted.clone();
+    let remote = scratch.join("remote.git");
+    git(
+        &scratch,
+        &["init", "-q", "--bare", remote.to_str().unwrap()],
+    );
+    let gate_ready = scratch.join("gate.ready");
+    let gate_release = scratch.join("gate.release");
+    let after_submit_argv = scratch.join("installed-after.argv");
+    for fifo in [&gate_ready, &gate_release] {
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
+            .expect("fifo path has no NUL");
+        // SAFETY: mkfifo(3) on a test-owned scratch path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    }
+    git(&main, &["config", "user.name", "fixture"]);
+    git(&main, &["config", "user.email", "fixture@example.invalid"]);
+    git(
+        &main,
+        &["remote", "add", "landing", remote.to_str().unwrap()],
+    );
+    fs::write(
+        main.join("gate.sh"),
+        format!(
+            "echo ready > '{ready}'\n\
+             read x < '{release}'\n\
+             exit 0\n",
+            ready = gate_ready.display(),
+            release = gate_release.display(),
+        ),
+    )
+    .expect("write gate.sh");
+    fs::write(
+        main.join(".cowshed.toml"),
+        format!(
+            "[land]\nturn = \"{turn}\"\ngate = [\"sh\", \"gate.sh\", \"{{workspace}}\"]\npush = \"landing\"\nafter = [[\"true\"]]\n"
+        ),
+    )
+    .expect("write .cowshed.toml");
+    git(&main, &["add", ".cowshed.toml", "gate.sh"]);
+    git(&main, &["commit", "-q", "-m", "declare land"]);
+
+    let mut service = serve_project(&mut fixture, &[]).await;
+    let topic = new_workspace(&mut service, "topic").await;
+    fs::write(topic.join("topic.txt"), b"topic\n").expect("write topic.txt");
+    git(&topic, &["add", "topic.txt"]);
+    git(&topic, &["commit", "-q", "-m", "topic"]);
+    let topic_head = git_stdout(&topic, &["rev-parse", "HEAD"]);
+    let socket = fixture.storage.control_socket();
+    let installed_dir = cowshed_core::host_dirs::installed_binary_directory(fixture.storage.home());
+    let installed_bin = installed_dir.join("cowshed");
+    let new_copy_name = format!("cowshed-{}", "c".repeat(64));
+    let new_copy = installed_dir.join(&new_copy_name);
+
+    let (land_out, _daemon_guard) = tokio::join!(run(&mut service, ["land", "topic"]), async {
+        let ready = tokio::task::spawn_blocking({
+            let gate_ready = gate_ready.clone();
+            move || fs::read_to_string(gate_ready).expect("read gate ready fifo")
+        })
+        .await
+        .expect("join gate ready");
+        assert_eq!(ready.trim(), "ready");
+
+        let install_fence = await_fenced_wait(&socket).await;
+
+        // Simulate a real install: store a new copy beside the stable name and repoint the
+        // `cowshed` symlink at it. The fake installed copy handles both `__land-step5` and
+        // step 6's `exec main --host --background -- ... __land-after <request.json>`.
+        fs::write(
+            &new_copy,
+            format!(
+                "#!/bin/sh\n\
+                 if [ \"$1\" = \"__land-step5\" ]; then\n\
+                   git -C '{main}' fetch -q '{topic}' '{head}' && git -C '{main}' merge --ff-only '{head}' >/dev/null\n\
+                   exit 0\n\
+                 fi\n\
+                 printf '%s\\n' \"$@\" > '{argv}'\n\
+                 printf '42\\n'\n",
+                main = main.display(),
+                topic = topic.display(),
+                head = topic_head,
+                argv = after_submit_argv.display(),
+            ),
+        )
+        .expect("write new installed copy");
+        fs::set_permissions(&new_copy, fs::Permissions::from_mode(0o755))
+            .expect("chmod new installed copy");
+        let _ = fs::remove_file(&installed_bin);
+        std::os::unix::fs::symlink(&new_copy_name, &installed_bin)
+            .expect("repoint stable symlink at new copy");
+
+        fixture.stop_gateway().await;
+        drop(install_fence);
+        let daemon = OtherBuildDaemon::serve(fixture.storage.store()).await;
+        fixture.start_gateway().await;
+
+        tokio::task::spawn_blocking({
+            let gate_release = gate_release.clone();
+            move || fs::write(gate_release, b"go\n").expect("release gate fifo")
+        })
+        .await
+        .expect("join gate release");
+        daemon
+    });
+
+    let (result, _, stderr) = land_out;
+    let stderr_text = String::from_utf8_lossy(&stderr);
+    assert!(
+        matches!(result, Ok(0)),
+        "declared land must succeed: result={result:?}, stderr={stderr_text}"
+    );
+    assert!(
+        stderr_text
+            .contains("the push and after-land commands run as job 42 of main, never awaited"),
+        "expected admitted job line on stderr: {stderr_text}"
+    );
+    let submitted_argv = fs::read_to_string(&after_submit_argv)
+        .expect("installed copy must have been invoked to submit the after-land job");
+    assert!(
+        submitted_argv.contains("exec\nmain\n--host\n--background\n--\n")
+            && submitted_argv.contains(&format!("{}\n", cowshed_cli::land_after::VERB))
+            && submitted_argv.contains(&format!("{topic_head}.json\n")),
+        "installed copy must receive exec --host --background over the written request: {submitted_argv}"
+    );
+    let lands_log = fixture
+        .storage
+        .land_turn_root()
+        .join(&turn)
+        .join(cowshed_core::declared_land::LANDS_LOG);
+    let records: Vec<cowshed_core::declared_land::LandRecord> = fs::read_to_string(&lands_log)
+        .expect("read lands.log")
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("parse lands.log record"))
+        .collect();
+    assert_eq!(
+        records.iter().map(|r| r.event).collect::<Vec<_>>(),
+        [cowshed_core::declared_land::LandEvent::Landed],
+        "lands.log must record Landed and no PushFailed: {records:?}"
+    );
+
+    service
+        .shutdown()
+        .await
+        .expect("stop the real directory project");
+    fixture.stop_gateway().await;
+}
+
+/// Build-drift fail-closed red (05_gateway.md "A land step waits for an install in progress",
+/// 02_workspaces.md "A declared land" step 5): if the installed build refuses the explicit step-5
+/// proof format after a build-crossing resume, the land fails closed through the lost-turn path
+/// naming the refusal and never silently re-gates or moves main.
+#[tokio::test(flavor = "multi_thread")]
+async fn directory_a_declared_land_fails_closed_when_installed_build_refuses_step_5_proof_format_substrate_lifecycle()
+ {
+    let mut fixture = Fixture::directory().with_background_program();
+    let turn = format!("fixture-drift-bad-{}", std::process::id());
+    let main = fixture.checkout.clone();
+    let scratch = fixture.granted.clone();
+    let gate_ready = scratch.join("gate.ready");
+    let gate_release = scratch.join("gate.release");
+    let gates = scratch.join("gates.log");
+    for fifo in [&gate_ready, &gate_release] {
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes())
+            .expect("fifo path has no NUL");
+        // SAFETY: mkfifo(3) on a test-owned scratch path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    }
+    git(&main, &["config", "user.name", "fixture"]);
+    git(&main, &["config", "user.email", "fixture@example.invalid"]);
+    fs::write(
+        main.join("gate.sh"),
+        format!(
+            "echo \"$1\" >> '{gates}'\n\
+             echo ready > '{ready}'\n\
+             read x < '{release}'\n\
+             exit 0\n",
+            gates = gates.display(),
+            ready = gate_ready.display(),
+            release = gate_release.display(),
+        ),
+    )
+    .expect("write gate.sh");
+    fs::write(
+        main.join(".cowshed.toml"),
+        format!("[land]\nturn = \"{turn}\"\ngate = [\"sh\", \"gate.sh\", \"{{workspace}}\"]\n"),
+    )
+    .expect("write .cowshed.toml");
+    git(&main, &["add", ".cowshed.toml", "gate.sh"]);
+    git(&main, &["commit", "-q", "-m", "declare land"]);
+    let main_head = git_stdout(&main, &["rev-parse", "HEAD"]);
+
+    let mut service = serve_project(&mut fixture, &[]).await;
+    let topic = new_workspace(&mut service, "topic").await;
+    fs::write(topic.join("topic.txt"), b"topic\n").expect("write topic.txt");
+    git(&topic, &["add", "topic.txt"]);
+    git(&topic, &["commit", "-q", "-m", "topic"]);
+    let socket = fixture.storage.control_socket();
+    let installed_bin =
+        cowshed_core::host_dirs::installed_binary_directory(fixture.storage.home()).join("cowshed");
+
+    let (land_out, _daemon_guard) = tokio::join!(run(&mut service, ["land", "topic"]), async {
+        let ready = tokio::task::spawn_blocking({
+            let gate_ready = gate_ready.clone();
+            move || fs::read_to_string(gate_ready).expect("read gate ready fifo")
+        })
+        .await
+        .expect("join gate ready");
+        assert_eq!(ready.trim(), "ready");
+
+        let install_fence = await_fenced_wait(&socket).await;
+
+        // Installed build refuses the step-5 proof format by name.
+        let _ = fs::remove_file(&installed_bin);
+        fs::write(
+            &installed_bin,
+            "#!/bin/sh\necho 'refused: unsupported step-5 proof format v1' >&2\nexit 2\n",
+        )
+        .expect("write refusing installed build");
+        fs::set_permissions(&installed_bin, fs::Permissions::from_mode(0o755))
+            .expect("chmod refusing installed build");
+
+        fixture.stop_gateway().await;
+        drop(install_fence);
+        let daemon = OtherBuildDaemon::serve(fixture.storage.store()).await;
+        fixture.start_gateway().await;
+
+        tokio::task::spawn_blocking({
+            let gate_release = gate_release.clone();
+            move || fs::write(gate_release, b"go\n").expect("release gate fifo")
+        })
+        .await
+        .expect("join gate release");
+        daemon
+    });
+
+    let (result, _, stderr) = land_out;
+    let refused = match result {
+        Err(refused) => refused,
+        Ok(code) => panic!(
+            "proof format refusal must fail closed, not exit {code}: {}",
+            String::from_utf8_lossy(&stderr)
+        ),
+    };
+    let msg = format!("{}\n{}", refused.message, String::from_utf8_lossy(&stderr));
+    assert!(
+        msg.contains("proof format"),
+        "fail-closed error must name the installed build's proof format refusal: {msg}"
+    );
+    let gated: Vec<String> = fs::read_to_string(&gates)
+        .expect("read gates.log")
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        gated.len(),
+        1,
+        "proof format refusal must never silently re-gate: {gated:?}"
+    );
+    assert_eq!(
+        git_stdout(&main, &["rev-parse", "HEAD"]),
+        main_head,
+        "main must not move when step 5 fails closed"
+    );
+
+    service
+        .shutdown()
+        .await
+        .expect("stop the real directory project");
+    fixture.stop_gateway().await;
 }

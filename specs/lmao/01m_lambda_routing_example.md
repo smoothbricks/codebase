@@ -98,9 +98,9 @@ export const authModule = defineOps({ validateToken, refreshToken });
 An HTTP client library that can optionally authenticate requests using the auth library.
 
 ```typescript
+import { authModule } from '@mycompany/auth-tracing';
 // @mycompany/http-tracing/src/index.ts
 import { defineOpContext, S } from '@smoothbricks/lmao';
-import { authModule } from '@mycompany/auth-tracing';
 
 // HTTP module declares auth as a dependency
 const { defineOp, defineOps } = defineOpContext({
@@ -163,7 +163,7 @@ export const request = defineOp(
     log.info('HTTP request completed');
 
     return ok(response);
-  }
+  },
 );
 
 // Convenience methods that delegate to request via span(); each rebuilds the child's outcome on its own context
@@ -177,7 +177,7 @@ export const POST = defineOp(
   async ({ span, ok, err }, url: string, body: unknown, opts?: { token?: string }) => {
     const res = await span('request', request, url, { method: 'POST' as const, body, ...opts });
     return res.isOk() ? ok(res.value) : err(res.error);
-  }
+  },
 );
 
 export const PUT = defineOp('PUT', async ({ span, ok, err }, url: string, body: unknown, opts?: { token?: string }) => {
@@ -207,10 +207,10 @@ export const httpModule = defineOps({ request, GET, POST, PUT, DELETE });
 A Lambda handler that routes operations by name, composing HTTP and auth libraries.
 
 ```typescript
-// @mycompany/lambda-router/src/index.ts
-import { defineCodeError, defineOpContext, S, type Result } from '@smoothbricks/lmao';
-import { httpModule } from '@mycompany/http-tracing';
 import { authModule } from '@mycompany/auth-tracing';
+import { httpModule } from '@mycompany/http-tracing';
+// @mycompany/lambda-router/src/index.ts
+import { defineCodeError, defineOpContext, type Result, S } from '@smoothbricks/lmao';
 
 // Lambda module composes both HTTP and auth
 const { defineOp, defineOps } = defineOpContext({
@@ -354,11 +354,11 @@ remaining payload fields should map to a single object arg.
 Wire everything together with prefixes in the application's own op context, then trace the Lambda handler.
 
 ```typescript
-// src/lambda.ts
-import { defineOpContext, defineLogSchema, ArrayQueueTracer } from '@smoothbricks/lmao';
-import { lambdaModule } from '@mycompany/lambda-router';
-import { httpModule } from '@mycompany/http-tracing';
 import { authModule } from '@mycompany/auth-tracing';
+import { httpModule } from '@mycompany/http-tracing';
+import { lambdaModule } from '@mycompany/lambda-router';
+// src/lambda.ts
+import { ArrayQueueTracer, defineLogSchema, defineOpContext } from '@smoothbricks/lmao';
 
 // ============================================
 // Wire dependencies with prefixes

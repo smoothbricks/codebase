@@ -26,7 +26,7 @@ function countingPreload(realPreload: string): string {
     '  registrations += 1;',
     '  return Reflect.apply(watch, fs, args);',
     '};',
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: the child's source text, interpolated by the child.
+    // eslint-disable-next-line no-template-curly-in-string -- the child's source text, interpolated by the child.
     "process.on('exit', () => fs.writeSync(2, `fs.watch registrations: ${registrations}\\n`));",
     '',
   ].join('\n');

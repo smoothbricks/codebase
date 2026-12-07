@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'bun:test';
 import { BlockIndex } from '../../block-index.js';
-import type { FileIO, RunCommand } from '../../tools/absorb.js';
 import { createAbsorbFunctionTool } from '../../tools/absorb-function.js';
+import type { FileIO, RunCommand } from '../../tools/absorb.js';
 
 function createMockIO(files: Map<string, string>): FileIO {
   return {

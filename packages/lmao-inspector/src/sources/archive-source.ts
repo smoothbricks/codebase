@@ -14,8 +14,8 @@ import {
   idle,
   NOTHING,
   type Progress,
-  REMOTE_HTTP_MS,
   received,
+  REMOTE_HTTP_MS,
   SYSTEM_TIMERS,
   type Timers,
 } from '@smoothbricks/lmao/errors/Deadline';

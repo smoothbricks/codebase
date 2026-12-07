@@ -1,4 +1,3 @@
-#[cfg(target_os = "macos")]
 use std::fs;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
@@ -10,11 +9,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use url::Url;
 
-#[cfg(target_os = "macos")]
 use super::storage_host::RuntimeStorageHost;
-#[cfg(target_os = "macos")]
 use crate::api::dto::GitOid;
-#[cfg(target_os = "macos")]
 use crate::api::dto::{AbandonedPreservation, AbandonedWork};
 use crate::api::dto::{
     AdmissionKey, AdoptOptions, AttachOptions, CommandArg, DoctorReport, EmptyResult, ExecRequest,
@@ -24,9 +20,7 @@ use crate::api::dto::{
     RemoveProjectOptions, RemoveProjectReport, RemoveReport, RemovedWorkspace, SealedJob,
     StdinSource, WorkspaceIncarnation, WorkspaceInfo, WorkspaceState, WorkspaceTarget,
 };
-#[cfg(target_os = "macos")]
 use crate::api::dto::{BranchLandings, LandingCommits, UnlandedPaths};
-#[cfg(target_os = "macos")]
 use crate::api::dto::{LandedReport, RunSandboxMode};
 use crate::api::operations::{
     self, AdoptRequest, AdoptView, BuildVolume, ExecParams, ExecStdin, GrantRequest, JobRequest,
@@ -43,18 +37,13 @@ use crate::api::server::{
 };
 use crate::error::{CowshedError, ErrorCode, Result};
 use crate::metadata::WorkspaceName;
-#[cfg(target_os = "macos")]
 use crate::repository::OwnedRepoIds;
 use crate::repository::{RepoId, RepositoryBinding};
 use crate::runtime::job_progress::JobProgressStream;
 use crate::runtime::process_stream::JobProcessStream;
-#[cfg(target_os = "macos")]
 use crate::runtime::supervisor::{NxDaemonRetirement, RetireWhen};
 use crate::runtime::supervisor_socket::AdmissionSource;
 use crate::storage::recovery::RetireOptions;
-#[cfg(target_os = "macos")]
-use cowshed_os::fork_lock::RunAsync as _;
-#[cfg(target_os = "macos")]
 use cowshed_os::timing::timed_async;
 
 const ROUTER_CAPACITY: usize = 64;
@@ -74,7 +63,6 @@ pub const BUILD_VOLUME_COLLECTION_VERB: &str = "__collect-build-volumes";
 /// The land's declared-output helper uses the landing workspace's read-write profile
 /// (16_build_volumes.md, step 5.3), so a missing or stale shell activation can be refreshed
 /// before enumeration. Read-only jobs adopt that activation but never refresh it themselves.
-#[cfg(target_os = "macos")]
 pub(super) const SOURCE_PATHS_MODE: RunSandboxMode = RunSandboxMode::ReadWrite;
 
 /// Immutable facts returned by one authoritative substrate enumeration.
@@ -115,13 +103,11 @@ pub struct RuntimeLogChunk {
 /// without a `clean` choice is a historical create, and a recorded choice is a fork. Private to
 /// the runtime; the stored `clean` field and its serde shape are unchanged.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[cfg(target_os = "macos")]
 enum MintMode {
     Historical,
     Fork { clean: bool },
 }
 
-#[cfg(target_os = "macos")]
 fn mint_mode(options: &crate::storage::recovery::MintOptions) -> MintMode {
     match options.clean {
         None => MintMode::Historical,
@@ -162,11 +148,19 @@ pub enum GcReach {
 #[async_trait]
 pub trait ProjectRuntimeHost: Send + 'static {
     fn descriptor(&self) -> &ProjectDescriptor;
+    /// Take the flag that says whether this host's ensures wait out a supervisor of another
+    /// build ([`OtherBuildWait`]); a host that starts no workspace supervisor ignores it.
+    fn share_other_build_wait(&mut self, _wait: OtherBuildWait) {}
     /// The lanes this host holds to its workspaces' supervisors, which the router answers a
     /// job's calls on beside the operation it serves (07_api.md, "A job's calls are its
     /// supervisor's to answer"). A host that publishes none has every call routed in turn.
     fn job_lanes(&self) -> crate::resident::JobLanes {
         crate::resident::JobLanes::default()
+    }
+    /// What the store this host serves keeps a payload as (`project.open` answers it). A host
+    /// over no store names none.
+    fn substrate(&self) -> Option<crate::api::dto::StoreSubstrate> {
+        None
     }
 
     async fn recover(&mut self) -> Result<()>;
@@ -189,6 +183,19 @@ pub trait ProjectRuntimeHost: Send + 'static {
     /// Replaces an adopted main (02_workspaces.md, "Re-adoption"), answering the replacement and
     /// what it kept of what it replaced.
     async fn re_adopt(&mut self, options: AdoptOptions) -> Result<(WorkspaceSnapshot, ReAdoption)>;
+    /// Bring `source`'s record of the Cargo targets mbx manages current before a clone of it to
+    /// `destination` (a rename when `rename`) starts (16_build_volumes.md, "Fork" step 4): a host
+    /// with build volumes refreshes the source here, once, at the verb's own level, so the clone
+    /// only reads the record. A clone resumed under its own unfinished intent refreshes nothing.
+    async fn prepare_clone_source(
+        &mut self,
+        source: &WorkspaceName,
+        destination: &WorkspaceName,
+        rename: bool,
+    ) -> Result<()> {
+        let _ = (source, destination, rename);
+        Ok(())
+    }
     async fn resume_fork(
         &mut self,
         workspace: WorkspaceName,
@@ -212,12 +219,12 @@ pub trait ProjectRuntimeHost: Send + 'static {
                 "choose a non-main workspace name",
             ));
         }
+        let source = source.unwrap_or_else(WorkspaceName::main);
+        self.prepare_clone_source(&source, &workspace, false)
+            .await?;
         self.resume_fork(
             workspace,
-            crate::storage::recovery::MintOptions::fork(
-                Some(source.unwrap_or_else(WorkspaceName::main)),
-                options,
-            ),
+            crate::storage::recovery::MintOptions::fork(Some(source), options),
         )
         .await
     }
@@ -283,6 +290,9 @@ pub trait ProjectRuntimeHost: Send + 'static {
         &mut self,
         workspace: WorkspaceName,
     ) -> Result<crate::api::dto::NxStateClearResult>;
+    /// Replace the workspace's build volume with what a fork of its target is given now
+    /// (16_build_volumes.md, "Reseed").
+    async fn reseed(&mut self, workspace: WorkspaceName) -> Result<crate::api::dto::ReseedResult>;
     async fn remove(
         &mut self,
         workspace: WorkspaceName,
@@ -298,6 +308,12 @@ pub trait ProjectRuntimeHost: Send + 'static {
     /// Delete every `rm --abandon` bundle in the project's trash, answering the paths deleted,
     /// once main's repository keeps every one's tips; none is deleted when any cannot be kept.
     async fn delete_abandon_bundles(&mut self) -> Result<Vec<PathBuf>>;
+    /// Move this process's working directory off main's mount, when it stands there, to the
+    /// retained `<root>.pre-cowshed` tree, which the restore's swap carries back to the checkout
+    /// path, then refuse while a process cowshed does not run still holds main: `unadopt` runs for
+    /// the checkout, from outside it or with `--project`, and asks before it changes anything
+    /// (02_workspaces.md, "Checkout layouts", "Holders cowshed does not run").
+    async fn require_main_unheld(&mut self) -> Result<()>;
     async fn grant(
         &mut self,
         workspace: WorkspaceName,
@@ -516,6 +532,8 @@ pub struct ProjectRuntime {
     descriptor: ProjectDescriptor,
     router: RouterHandle,
     actor: JoinHandle<()>,
+    /// Set by the `cowshed controller` that serves this runtime ([`Self::wait_out_other_builds`]).
+    other_builds: OtherBuildWait,
 }
 
 fn continuity_from_environment() -> Result<crate::storage::audit::ContinuityAudit> {
@@ -581,7 +599,6 @@ pub enum RecoveryScope {
 
 /// What recovery does with one unfinished intent under a [`RecoveryScope`]. Only the native
 /// macOS host recovers, so only it asks.
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum IntentReplay {
     /// Another verb's work: left journaled and unleased.
@@ -594,7 +611,6 @@ enum IntentReplay {
 
 /// Work a pass finishes that another process left behind
 /// ([`StorageProjectRuntimeHost::finish_residue`]).
-#[cfg(target_os = "macos")]
 enum Residue {
     /// The workspace's unfinished lifecycle intent.
     Intent,
@@ -607,7 +623,6 @@ enum Residue {
     },
 }
 
-#[cfg(target_os = "macos")]
 impl RecoveryScope {
     /// Read selection for a named opening. `None` deliberately retains full Store/Inspect
     /// diagnostics; the main binding is always part of a name-scoped project observation.
@@ -830,7 +845,6 @@ mod recovery_scope_tests {
     }
 }
 
-#[cfg(target_os = "macos")]
 /// The unfinished rename claiming `name`, if any: a true rename record names its source and its
 /// destination, and neither may be admitted until the record completes.
 fn unfinished_rename_claim<'a>(
@@ -847,7 +861,6 @@ fn unfinished_rename_claim<'a>(
     }
 }
 
-#[cfg(target_os = "macos")]
 /// Whether a verb naming `scope`'s workspaces replays this pending rename because it names the
 /// rename's source. The destination is then that verb's own work.
 fn rename_selected_by_source(
@@ -867,6 +880,26 @@ fn rename_selected_by_source(
     }
 }
 
+/// Whether a runtime's ensures wait out a supervisor of another build serving their workspace
+/// (11_shell.md, "Draining a supervisor of another build"), which admits nothing more and retires
+/// once its jobs' ends are read or owed to nobody. An embedder's `cowshed controller`, which no
+/// operator stands behind to choose `kill`, sets it on the runtime it serves
+/// ([`ProjectRuntime::wait_out_other_builds`]): each ensure then waits as a land step does, named
+/// on stderr and bounded by [`super::supervisor_socket::OTHER_BUILD_DRAIN_CEILING`], while its
+/// calls heartbeat (05_gateway.md, "Deadlines"). A CLI verb never sets it and is refused at once,
+/// naming the pid and `kill`.
+#[derive(Clone, Debug, Default)]
+pub struct OtherBuildWait(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl OtherBuildWait {
+    fn awaited(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn set(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
 /// Runtime collaborators supplied once by the composition root, moved into the native host.
 struct RuntimeServices {
     continuity: crate::storage::audit::ContinuityAudit,
@@ -877,14 +910,19 @@ struct RuntimeServices {
 }
 
 impl ProjectRuntime {
-    /// Opens the production runtime with foreground provisioning authority.
+    /// Opens the production runtime with foreground provisioning authority. `filesystem` is what
+    /// the adoption asks its project be kept on (`AdoptOptions::filesystem`): the host of a
+    /// project with no main yet is built for it, and the adoption itself refuses a value the
+    /// host does not serve or the project does not have.
     ///
     /// Only the parsed `cowshed adopt` command may call this entrypoint.
     pub async fn open_for_adopt(
         project_root: impl AsRef<Path>,
         requested_repo_id: Option<RepoId>,
+        filesystem: Option<crate::api::dto::StoreSubstrate>,
         gateway_factory: crate::gateway_sessions::GatewayControlFactory,
     ) -> Result<Self> {
+        super::storage_host::require_platform_filesystem(filesystem)?;
         Self::open_native(
             project_root.as_ref(),
             crate::storage::bootstrap::native::NativeBootstrapMode::Provision,
@@ -897,6 +935,7 @@ impl ProjectRuntime {
             BindingRemoteValidation::Strict,
             RecoveryScope::Workspaces(std::collections::BTreeSet::new()),
             None,
+            filesystem,
         )
         .await
     }
@@ -925,6 +964,7 @@ impl ProjectRuntime {
             BindingRemoteValidation::Strict,
             scope,
             None,
+            None,
         )
         .await
     }
@@ -932,28 +972,20 @@ impl ProjectRuntime {
     /// `cowshed unadopt` of an adoption that recorded its intent and nothing else
     /// (02_workspaces.md, "Checkout layouts"): no repository binding, no main image, and a
     /// journal holding only main's unfinished adopt. Opening such a project would resume the
-    /// adoption, so this runs before any opening. Answers the identity whose store it removed, or
-    /// `None` when the checkout's identity is bound, claimed by an interrupted unadopt, or never
-    /// stored: the ordinary unadopt answers those. An unbound store in any other state refuses,
-    /// naming what it holds.
+    /// adoption, so this runs before any opening. Finds the store by the identity adopt derives
+    /// from the checkout's remotes, or `requested_repo_id` when the checkout has none (with
+    /// remotes, an explicit id must match a candidate, as for adopt). Answers the identity whose
+    /// store it removed, or `None` when the checkout's identity is bound, claimed by an
+    /// interrupted unadopt, or never stored: the ordinary unadopt answers those. An unbound store
+    /// in any other state refuses, naming what it holds.
     /// With no supplied storage, validates the canonical host store; otherwise uses the
     /// caller's already-validated store and leaves its teardown to the caller.
     pub async fn discard_intent_only_adoption(
         project_root: &Path,
+        requested_repo_id: Option<&RepoId>,
         storage: Option<crate::storage::bootstrap::ValidatedHostStorage>,
     ) -> Result<Option<RepoId>> {
-        #[cfg(target_os = "macos")]
-        {
-            discard_intent_only_adoption(project_root, storage).await
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (project_root, storage);
-            Err(CowshedError::environment_missing(
-                "the native cowshed project runtime requires macOS APFS",
-                "run the controller on macOS or use an injected test host",
-            ))
-        }
+        discard_intent_only_adoption(project_root, requested_repo_id, storage).await
     }
 
     /// Opens the production runtime for a background verb a land or fork starts
@@ -976,6 +1008,7 @@ impl ProjectRuntime {
             },
             BindingRemoteValidation::Strict,
             RecoveryScope::Workspaces(std::collections::BTreeSet::new()),
+            None,
             None,
         )
         .await
@@ -1003,6 +1036,7 @@ impl ProjectRuntime {
             BindingRemoteValidation::ForIdentityChange,
             RecoveryScope::Workspaces(std::collections::BTreeSet::new()),
             None,
+            None,
         )
         .await
     }
@@ -1029,6 +1063,7 @@ impl ProjectRuntime {
             BindingRemoteValidation::Strict,
             RecoveryScope::Workspaces(std::collections::BTreeSet::new()),
             None,
+            None,
         )
         .await
     }
@@ -1053,6 +1088,7 @@ impl ProjectRuntime {
             BindingRemoteValidation::Strict,
             RecoveryScope::Workspaces(std::collections::BTreeSet::new()),
             Some(storage),
+            None,
         )
         .await
     }
@@ -1076,6 +1112,7 @@ impl ProjectRuntime {
             BindingRemoteValidation::Strict,
             scope,
             Some(storage),
+            None,
         )
         .await
     }
@@ -1127,42 +1164,33 @@ impl ProjectRuntime {
         storage: crate::storage::bootstrap::ValidatedHostStorage,
         gateway_factory: crate::gateway_sessions::GatewayControlFactory,
     ) -> Result<Self> {
-        #[cfg(target_os = "macos")]
-        {
-            let host = StorageProjectRuntimeHost::open(
-                project_root,
-                mode,
-                requested_repo_id.as_ref(),
-                RuntimeServices {
-                    continuity: continuity_from_environment()?,
-                    gateway_factory,
-                    notes: super::verb_spans::VerbNotes::default(),
-                },
-                BindingRemoteValidation::Strict,
-                scope,
-                Some(storage),
-                crate::storage::directory::DirectoryExecutionHost::new,
-            )
-            .await?;
-            Self::start(host).await
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (
-                project_root,
-                mode,
-                requested_repo_id,
-                scope,
-                storage,
+        let host = StorageProjectRuntimeHost::open(
+            project_root,
+            mode,
+            requested_repo_id.as_ref(),
+            RuntimeServices {
+                continuity: continuity_from_environment()?,
                 gateway_factory,
-            );
-            Err(CowshedError::environment_missing(
-                "the cowshed directory project runtime currently requires macOS",
-                "run the controller on macOS",
-            ))
-        }
+                notes: super::verb_spans::VerbNotes::default(),
+            },
+            BindingRemoteValidation::Strict,
+            scope,
+            Some(storage),
+            crate::gateway_inventory::GatewayStoreBackend::Directory,
+            None,
+            |config, _repo, _adopting| {
+                crate::storage::directory::DirectoryExecutionHost::new(config)
+            },
+        )
+        .await?;
+        Self::start(host).await
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one native project open: root, bootstrap mode, repository, runtime services, \
+                  validation, recovery scope, supplied storage and the filesystem an adoption names"
+    )]
     async fn open_native(
         project_root: &Path,
         mode: crate::storage::bootstrap::native::NativeBootstrapMode,
@@ -1171,45 +1199,22 @@ impl ProjectRuntime {
         validation: BindingRemoteValidation,
         recovery_scope: RecoveryScope,
         storage: Option<crate::storage::bootstrap::ValidatedHostStorage>,
+        adopting: Option<crate::api::dto::StoreSubstrate>,
     ) -> Result<Self> {
-        #[cfg(target_os = "macos")]
-        {
-            let host = NativeProjectRuntimeHost::open(
-                project_root,
-                mode,
-                requested_repo_id.as_ref(),
-                services,
-                validation,
-                recovery_scope,
-                storage,
-                |config| {
-                    crate::storage::apfs::native::MacOsApfsExecutionHost::new(
-                        cowshed_apfs::SystemCommandRunner::new(config.namespace),
-                        config,
-                    )
-                },
-            )
-            .await?;
-            Self::start(host).await
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = (
-                project_root,
-                mode,
-                requested_repo_id,
-                services.continuity,
-                services.gateway_factory,
-                services.notes,
-                validation,
-                recovery_scope,
-                storage,
-            );
-            Err(CowshedError::environment_missing(
-                "the native cowshed project runtime requires macOS APFS",
-                "run the controller on macOS or use an injected test host",
-            ))
-        }
+        let host = NativeProjectRuntimeHost::open(
+            project_root,
+            mode,
+            requested_repo_id.as_ref(),
+            services,
+            validation,
+            recovery_scope,
+            storage,
+            crate::gateway_inventory::GatewayStoreBackend::Native,
+            adopting,
+            super::storage_host::native_host,
+        )
+        .await?;
+        Self::start(host).await
     }
 
     /// Starts a runtime from an injected host after strict recovery completes.
@@ -1234,12 +1239,21 @@ impl ProjectRuntime {
             .ok_or_else(|| CowshedError::internal("project router capacity is zero"))?;
         let (router, receiver) = RouterHandle::channel(capacity);
         let busy = router.busy().clone();
+        let other_builds = OtherBuildWait::default();
+        host.share_other_build_wait(other_builds.clone());
         let actor = tokio::spawn(ProjectActor::new(Box::new(host), busy).run(receiver));
         Ok(Self {
             descriptor,
             router,
             actor,
+            other_builds,
         })
+    }
+
+    /// This runtime serves an embedder's `cowshed controller` (06_cli.md): from now on each
+    /// ensure waits out a supervisor of another build instead of refusing ([`OtherBuildWait`]).
+    pub fn wait_out_other_builds(&self) {
+        self.other_builds.set();
     }
 
     pub fn descriptor(&self) -> &ProjectDescriptor {
@@ -1815,6 +1829,11 @@ impl ProjectActor {
                     &self.host.clear_nx_state(params.workspace).await?,
                 )
             }
+            Op::CoordinatorReseed(params) => {
+                self.require_repo(&params.repo_id)?;
+                self.host.make_media_room(demand).await;
+                respond::<operations::CoordinatorReseed>(&self.host.reseed(params.workspace).await?)
+            }
             Op::CoordinatorDetach(params) => {
                 self.require_repo(&params.repo_id)?;
                 self.host.detach(params.workspace).await?;
@@ -2096,6 +2115,7 @@ impl ProjectActor {
             binding: std::sync::Arc::clone(&descriptor.binding),
             git_root: std::sync::Arc::clone(&descriptor.git_root),
             store_root: std::sync::Arc::clone(descriptor.storage.roots().shared_store()),
+            substrate: self.host.substrate(),
         })
     }
 
@@ -2332,7 +2352,7 @@ impl ProjectActor {
         upload: Option<Bytes>,
         demand: crate::media_room::AttachDemand,
     ) -> Result<JobId> {
-        source.admit(params.class, params.scope)?;
+        source.admit(params.class, params.scope, params.lander)?;
         let (scope, session, exec) = exec_request(params, upload)?;
         self.require_scoped_workspace(authority, &scope.repo_id, &scope.workspace)
             .await?;
@@ -2651,12 +2671,13 @@ impl ProjectActor {
 }
 /// The store of an adoption that recorded its intent and nothing else, removed
 /// ([`ProjectRuntime::discard_intent_only_adoption`]). The identity is the one adopt derives from
-/// the checkout's remotes. The adopt's intent lease must be free, since a held one is a live
-/// adopt, and it is held through the removal so none starts meanwhile. The removal is the
-/// unbinding's own, binding-absent path ([`finish_restored_project_unbinding`]).
-#[cfg(target_os = "macos")]
+/// the checkout's remotes, or `requested_repo_id` when the checkout has none; with remotes, an
+/// explicit id must match a candidate, as for adopt. The adopt's intent lease must be free, since
+/// a held one is a live adopt, and it is held through the removal so none starts meanwhile. The
+/// removal is the unbinding's own, binding-absent path ([`finish_restored_project_unbinding`]).
 async fn discard_intent_only_adoption(
     project_root: &Path,
+    requested_repo_id: Option<&RepoId>,
     supplied: Option<crate::storage::bootstrap::ValidatedHostStorage>,
 ) -> Result<Option<RepoId>> {
     use crate::storage::recovery::{
@@ -2687,7 +2708,7 @@ async fn discard_intent_only_adoption(
     {
         return Ok(None);
     }
-    let candidate = binding_from_git(&git, None).await?;
+    let candidate = binding_from_git(&git, requested_repo_id).await?;
     let repo_id = candidate
         .primary()
         .map_err(native_integrity_error)?
@@ -2778,7 +2799,6 @@ async fn discard_intent_only_adoption(
 
 /// The host storage an opening serves: the caller's own store, or this host's, bootstrapped for
 /// `mode` from the checkout at `git_root`.
-#[cfg(target_os = "macos")]
 async fn host_storage(
     git_root: &Path,
     mode: crate::storage::bootstrap::native::NativeBootstrapMode,
@@ -2803,15 +2823,7 @@ async fn host_storage(
     )
     .await
     .map_err(native_environment_error)?;
-    if !matches!(
-        bootstrap.substrate(),
-        crate::storage::bootstrap::SelectedSubstrate::Apfs { .. }
-    ) {
-        return Err(CowshedError::environment_missing(
-            "the macOS runtime requires the APFS image substrate",
-            "remove the unsupported substrate override and retry",
-        ));
-    }
+    super::storage_host::require_native_substrate(bootstrap.substrate())?;
     Ok(crate::storage::bootstrap::ValidatedHostStorage::new(
         home.clone(),
         crate::capabilities::host_program_directories(&home),
@@ -2822,7 +2834,6 @@ async fn host_storage(
 /// The last of an unbinding (02_workspaces.md): the identity's
 /// `.retirements/<owner>/<repo>.lease` goes too, unless another process shares it or a
 /// retirement record stands beside it; either is said on stderr, never skipped silently.
-#[cfg(target_os = "macos")]
 fn report_unbound_lease(
     lease: &crate::project_retirement::ProjectReadLease,
     store: &Path,
@@ -2879,6 +2890,7 @@ async fn remove_project(
             .into_iter()
             .filter(|workspace| !workspace.is_main()),
     );
+    host.require_main_unheld().await?;
     let session_removal = RetireOptions::unadopting_session(options.force, options.abandon);
     let mut removed = Vec::with_capacity(sessions.len());
     for workspace in sessions {
@@ -3073,6 +3085,7 @@ fn exec_request(
             stderr_copy: params.stderr_copy,
             admission_key: params.admission_key,
             class: params.class,
+            lander: params.lander,
             want: params.want,
             hold: params.hold,
             scope: params.scope,
@@ -3081,21 +3094,21 @@ fn exec_request(
     ))
 }
 
-#[cfg(target_os = "macos")]
 #[path = "project_re_adopt.rs"]
 mod re_adopt;
 
-#[cfg(target_os = "macos")]
-type NativeProjectRuntimeHost = StorageProjectRuntimeHost<
-    crate::storage::apfs::native::MacOsApfsExecutionHost<cowshed_apfs::SystemCommandRunner>,
->;
+/// The runtime host over this host's native storage: on macOS the APFS image host or the
+/// dataset host, whichever the project keeps its workspaces on; the directory host on Linux.
+type NativeProjectRuntimeHost = StorageProjectRuntimeHost<super::storage_host::NativeHost>;
 
-#[cfg(target_os = "macos")]
+/// Builds the execution host of the project a repository id names in the store a config names,
+/// for the filesystem an adoption of it names: `None` from every opening but an adoption's.
 type StorageHostFactory<H> = fn(
     crate::storage::apfs::ApfsSubstrateConfig,
+    &RepoId,
+    Option<crate::api::dto::StoreSubstrate>,
 ) -> std::result::Result<H, crate::storage::apfs::ApfsStorageError>;
 
-#[cfg(target_os = "macos")]
 struct StorageProjectRuntimeHost<H: RuntimeStorageHost> {
     descriptor: ProjectDescriptor,
     git: crate::git::GitRepository,
@@ -3124,6 +3137,9 @@ struct StorageProjectRuntimeHost<H: RuntimeStorageHost> {
     /// instant, a supervisor of another build that the step meets is waited for to retire rather
     /// than refused (11_shell.md, "Draining a supervisor of another build").
     other_build_wait_until: Option<std::time::Instant>,
+    /// Whether every ensure waits out a supervisor of another build as a land step does: set by
+    /// an embedder's `cowshed controller` ([`OtherBuildWait`]).
+    other_builds: OtherBuildWait,
     /// With a sink of the host's own: per supervisor socket, the task forwarding that
     /// supervisor's commitments into it. `None` when the host's default sink already has them.
     forwarders: Option<std::collections::BTreeMap<PathBuf, tokio::task::JoinHandle<()>>>,
@@ -3154,10 +3170,13 @@ struct StorageProjectRuntimeHost<H: RuntimeStorageHost> {
     held_bundles: Option<super::held_bundles::HeldBundles>,
     /// Where a background verb's run says what it does ([`RuntimeServices::notes`]).
     notes: super::verb_spans::VerbNotes,
+    /// The managed targets the last refresh's discovery found, for the clone this verb starts next
+    /// when no build volume records them: the checkout mount, the fingerprint discovered at, and
+    /// the targets (set by `refresh_build_state_for`, read by `clone_mbx_targets`).
+    clone_source_targets: Option<(PathBuf, String, Vec<crate::capabilities::RelPath>)>,
 }
 
 /// Who runs a workspace's supervisor.
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SupervisorHome {
     /// The gateway daemon's manager starts it as a process of its own: every controller.
@@ -3167,7 +3186,6 @@ enum SupervisorHome {
 }
 
 /// How long a lost supervisor's jobs get between TERM and KILL.
-#[cfg(target_os = "macos")]
 const LOST_JOB_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// How long a served supervisor stays idle (no named session, no running job, and its keeper
@@ -3176,7 +3194,6 @@ const LOST_JOB_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const SUPERVISOR_IDLE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// A port-block change asked of a workspace that runs jobs: its supervisor is left serving them.
-#[cfg(target_os = "macos")]
 fn port_change_while_busy(error: CowshedError) -> CowshedError {
     match error.code {
         ErrorCode::Conflict => CowshedError::conflict(
@@ -3188,7 +3205,6 @@ fn port_change_while_busy(error: CowshedError) -> CowshedError {
 }
 
 /// What the supervisor process's serving loop woke for.
-#[cfg(target_os = "macos")]
 enum ServeEvent {
     Ended(std::result::Result<Result<()>, tokio::task::JoinError>),
     Advance(tokio::sync::oneshot::Sender<Result<super::supervisor::WorkspaceAuthoritySnapshot>>),
@@ -3199,7 +3215,6 @@ enum ServeEvent {
 }
 
 /// A supervisor this process runs and serves on the workspace's socket.
-#[cfg(target_os = "macos")]
 struct ServedSupervisor {
     /// The actor itself, for what only its owner may do: advance its grant revision in place.
     actor: super::supervisor::WorkspaceSupervisorHandle,
@@ -3214,14 +3229,12 @@ struct ServedSupervisor {
 
 /// A controller that stops serving a supervisor ends it, as dropping an in-process supervisor
 /// always did: the server lets go of its handle, and the actor ends the jobs it still runs.
-#[cfg(target_os = "macos")]
 impl Drop for ServedSupervisor {
     fn drop(&mut self) {
         self.server.abort();
     }
 }
 
-#[cfg(target_os = "macos")]
 struct PortGrantReservation {
     grants: GrantSet,
     markers: Vec<PathBuf>,
@@ -3231,7 +3244,6 @@ struct PortGrantReservation {
     claims: Vec<cowshed_os::fork_lock::Fenced<std::net::TcpListener>>,
 }
 
-#[cfg(target_os = "macos")]
 impl Drop for PortGrantReservation {
     fn drop(&mut self) {
         self.listeners.clear();
@@ -3249,15 +3261,13 @@ impl Drop for PortGrantReservation {
 
 /// Whether the process owning a reservation marker has not exited; a zombie owner has, and its
 /// cell is reclaimed. An owner whose state cannot be read keeps its cell.
-#[cfg(target_os = "macos")]
 fn process_is_alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
         return false;
     };
-    cowshed_os::process::running(pid).unwrap_or(true)
+    procinfo::running(pid).unwrap_or(true)
 }
 
-#[cfg(target_os = "macos")]
 fn claim_port_block(staging: &Path, base: u16) -> std::io::Result<Option<PathBuf>> {
     claim_port_block_with(staging, base, |marker| std::fs::read_link(marker))
 }
@@ -3269,7 +3279,6 @@ fn claim_port_block(staging: &Path, base: u16) -> std::io::Result<Option<PathBuf
 /// a dead one) in that gap. A marker that is gone when read or removed is a released cell, never an
 /// error, and the claim is tried again. `read_owner` reads the marker's link; tests interpose there
 /// to release the cell inside that gap.
-#[cfg(target_os = "macos")]
 fn claim_port_block_with(
     staging: &Path,
     base: u16,
@@ -3315,7 +3324,6 @@ fn claim_port_block_with(
 }
 
 /// A block's kernel listeners while its reservation runs.
-#[cfg(target_os = "macos")]
 struct BoundPortBlock {
     listeners: Vec<std::net::TcpListener>,
     /// The store's own claims inside the block, taken from it rather than bound again.
@@ -3324,7 +3332,6 @@ struct BoundPortBlock {
 
 /// Binds every port of `block` that `existing` grants do not cover, taking each one the store's
 /// fixture `claims` hold (a detached or retired workspace's block) with no unbound interval.
-#[cfg(target_os = "macos")]
 fn bind_port_block(
     block: crate::metadata::PortBlock,
     existing: Option<&GrantSet>,
@@ -3355,7 +3362,6 @@ fn bind_port_block(
     Ok(Some(bound))
 }
 
-#[cfg(target_os = "macos")]
 async fn reserve_specific_port_grants(
     inventory: &crate::gateway_inventory::NativeGatewayInventory,
     reservation_root: &Path,
@@ -3364,7 +3370,6 @@ async fn reserve_specific_port_grants(
     reserve_port_grant_replacement(inventory, reservation_root, block, None).await
 }
 
-#[cfg(target_os = "macos")]
 async fn reserve_port_grant_replacement(
     inventory: &crate::gateway_inventory::NativeGatewayInventory,
     reservation_root: &Path,
@@ -3425,7 +3430,6 @@ async fn reserve_port_grant_replacement(
 
 /// Claims the lowest initial-size block disjoint from every published block. All allocation
 /// sizes claim the same grid cells, so unpublished reservations exclude overlapping creators.
-#[cfg(target_os = "macos")]
 async fn reserve_port_grants(
     inventory: &crate::gateway_inventory::NativeGatewayInventory,
     reservation_root: &Path,
@@ -3441,7 +3445,6 @@ async fn reserve_port_grants(
 }
 
 /// Claims the lowest `size`-port block disjoint from every block `used` holds.
-#[cfg(target_os = "macos")]
 async fn reserve_port_grants_of_size(
     inventory: &crate::gateway_inventory::NativeGatewayInventory,
     reservation_root: &Path,
@@ -3471,7 +3474,6 @@ async fn reserve_port_grants_of_size(
 /// (04_sandbox.md, `portBlock`): a colliding current block becomes the lowest free block of its
 /// size, claimed by the returned reservation until the grants publish, and a colliding retained
 /// block is dropped, since its ports are the older workspace's. Answers the current block after.
-#[cfg(target_os = "macos")]
 async fn reserve_port_collision_repair(
     inventory: &crate::gateway_inventory::NativeGatewayInventory,
     reservation_root: &Path,
@@ -3482,8 +3484,14 @@ async fn reserve_port_collision_repair(
     GrantSet,
     Option<PortGrantReservation>,
 )> {
+    // A workspace that records no block holds no retained one either (`GrantSet::validate`), so
+    // it is in no collision and its caller refused before here. Colliding retained blocks with no
+    // current one are grants no platform publishes.
     let current = owned.port_block.ok_or_else(|| {
-        CowshedError::integrity("workspace has no port block", "cowshed doctor --json")
+        CowshedError::integrity(
+            "workspace holds colliding retained port blocks and no current port block",
+            "cowshed doctor --json",
+        )
     })?;
     let mut repaired = owned.clone();
     repaired
@@ -3506,7 +3514,19 @@ async fn reserve_port_collision_repair(
     Ok((block, repaired, Some(reservation)))
 }
 
-#[cfg(target_os = "macos")]
+/// The refusal of a verb that acts on a workspace's port block when the workspace records none:
+/// a Linux workspace, each of whose jobs owns a private loopback with every port in it
+/// (04_sandbox.md, "Linux enforcement"). A `Usage` refusal decided before anything was stopped,
+/// reserved or written.
+fn no_port_block(operation: &str) -> CowshedError {
+    CowshedError::usage(
+        format!(
+            "cannot {operation}: this workspace holds no port block, its jobs own a private loopback"
+        ),
+        "bind service ports directly inside the workspace",
+    )
+}
+
 fn retain_port_authority(grants: &mut GrantSet, block: crate::metadata::PortBlock) {
     grants
         .retained_port_blocks
@@ -3522,16 +3542,15 @@ fn retain_port_authority(grants: &mut GrantSet, block: crate::metadata::PortBloc
     grants.port_block = Some(block);
 }
 
-#[cfg(target_os = "macos")]
 async fn reserve_grown_port_grants(
     inventory: &crate::gateway_inventory::NativeGatewayInventory,
     reservation_root: &Path,
     owned: &GrantSet,
     size: u16,
 ) -> Result<PortGrantReservation> {
-    let existing = owned.port_block.ok_or_else(|| {
-        CowshedError::integrity("workspace has no port block", "cowshed doctor --json")
-    })?;
+    let existing = owned
+        .port_block
+        .ok_or_else(|| no_port_block("grow service-port capacity"))?;
     let used = inventory
         .all_reserved_port_blocks()
         .await
@@ -3580,7 +3599,6 @@ async fn reserve_grown_port_grants(
 
 /// What the unbinding does with one entry of a project's terminal storage, by the store
 /// inventory ([`StoreArtifact`]); planned whole before anything is done.
-#[cfg(target_os = "macos")]
 enum TerminalEntry {
     /// A derived file, removed.
     File(PathBuf),
@@ -3593,7 +3611,6 @@ enum TerminalEntry {
 }
 
 /// An entry the unbinding cannot discard, because it is not cowshed's derived state.
-#[cfg(target_os = "macos")]
 enum Kept {
     /// User work, and why it is.
     UserWork(PathBuf, &'static str),
@@ -3604,7 +3621,6 @@ enum Kept {
     Foreign(PathBuf),
 }
 
-#[cfg(target_os = "macos")]
 impl std::fmt::Display for Kept {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -3625,7 +3641,6 @@ impl std::fmt::Display for Kept {
 
 /// A project's terminal storage, judged entry by entry: what the unbinding does with every
 /// derived entry, children before their directory, and what it cannot discard.
-#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct TerminalSurvey {
     plan: Vec<TerminalEntry>,
@@ -3634,7 +3649,6 @@ struct TerminalSurvey {
 
 /// The trees an unbinding deletes (02_workspaces.md, "Checkout layouts"), beside the project
 /// root's own locks.
-#[cfg(target_os = "macos")]
 const TERMINAL_STORAGE_TREES: [&str; 4] = [
     crate::storage::recovery::STAGING_NAMESPACE,
     crate::repository::SESSIONS_DIRECTORY,
@@ -3642,7 +3656,6 @@ const TERMINAL_STORAGE_TREES: [&str; 4] = [
     crate::build_volume::IMAGES_DIRECTORY,
 ];
 
-#[cfg(target_os = "macos")]
 fn terminal_storage_error(what: &str, path: &Path, error: std::io::Error) -> CowshedError {
     CowshedError::environment_missing(
         format!(
@@ -3655,7 +3668,6 @@ fn terminal_storage_error(what: &str, path: &Path, error: std::io::Error) -> Cow
 
 /// Judge every entry of the project's terminal storage trees and its root's `*.lock` files by
 /// the store inventory. Reads only; nothing is moved or removed.
-#[cfg(target_os = "macos")]
 fn survey_terminal_storage(project_root: &Path) -> Result<TerminalSurvey> {
     let mut survey = TerminalSurvey::default();
     for tree in TERMINAL_STORAGE_TREES {
@@ -3674,7 +3686,6 @@ fn survey_terminal_storage(project_root: &Path) -> Result<TerminalSurvey> {
     Ok(survey)
 }
 
-#[cfg(target_os = "macos")]
 fn survey_terminal_entry(
     project_root: &Path,
     relative: &Path,
@@ -3716,7 +3727,6 @@ fn survey_terminal_entry(
 /// into the store's own `.deleting` under a fresh name and handed to the gateway's cleanup at
 /// `cleanup` (05_gateway.md, "Deleting released images"), since the unbinding frees nothing
 /// itself; every other derived entry is removed.
-#[cfg(target_os = "macos")]
 fn discard_terminal_storage(
     project_root: &Path,
     plan: Vec<TerminalEntry>,
@@ -3750,7 +3760,6 @@ fn discard_terminal_storage(
 
 /// Move `image`, a released image listed in `directory`, into the store's `.deleting` at
 /// `target` under a fresh name, and nudge the gateway's cleanup at `cleanup`.
-#[cfg(target_os = "macos")]
 fn move_terminal_release(
     image: &Path,
     directory: &Path,
@@ -3790,7 +3799,6 @@ fn move_terminal_release(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn release_failed(what: &str, path: &Path, error: std::io::Error) -> CowshedError {
     CowshedError::environment_missing(
         format!("cannot {what} {}: {error}", path.display()),
@@ -3804,7 +3812,6 @@ fn release_failed(what: &str, path: &Path, error: std::io::Error) -> CowshedErro
 /// So do build volumes, which the unbinding releases before it plans, refusing while the
 /// project is still bound if one stays. The restore checks this before it retires main, because
 /// the same refusal after it leaves a binding only a retry of the restore removes.
-#[cfg(target_os = "macos")]
 fn require_terminal_storage(project_root: &Path) -> Result<()> {
     let survey = survey_terminal_storage(project_root)?;
     let kept = survey
@@ -3829,7 +3836,6 @@ fn require_terminal_storage(project_root: &Path) -> Result<()> {
 /// Discards the project's terminal storage, the derived state of its trees and its root's
 /// locks. The whole of it is surveyed before one entry is touched, so a refusal names everything
 /// that blocks it and leaves the storage as it found it.
-#[cfg(target_os = "macos")]
 fn clean_terminal_project_storage(project_root: &Path, cleanup: Option<&Path>) -> Result<()> {
     let survey = survey_terminal_storage(project_root)?;
     if !survey.kept.is_empty() {
@@ -3849,7 +3855,6 @@ fn clean_terminal_project_storage(project_root: &Path, cleanup: Option<&Path>) -
     discard_terminal_storage(project_root, survey.plan, cleanup)
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnbindCheckpoint {
     BeforeBindingRemoval,
@@ -3858,12 +3863,10 @@ pub(crate) enum UnbindCheckpoint {
 }
 
 /// Created only after this transaction has synced the binding's absence.
-#[cfg(target_os = "macos")]
 struct DurablyUnboundProject<'a> {
     paths: &'a crate::repository::ProjectPaths,
 }
 
-#[cfg(target_os = "macos")]
 fn remove_project_mount_trees(paths: &crate::repository::ProjectPaths) -> Result<()> {
     let build =
         crate::build_volume::BuildVolumeLayout::new(paths).map_err(native_integrity_error)?;
@@ -3877,7 +3880,6 @@ fn remove_project_mount_trees(paths: &crate::repository::ProjectPaths) -> Result
 }
 
 /// The real restore finisher, also used when a retry finds the binding already absent.
-#[cfg(target_os = "macos")]
 pub(crate) fn finish_restored_project_unbinding(
     paths: &crate::repository::ProjectPaths,
     expected: &RepositoryBinding,
@@ -3989,7 +3991,6 @@ pub(crate) fn finish_restored_project_unbinding(
 
 /// Release controller metadata only through the durable-unbinding proof. The checkout-root
 /// record remains until this succeeds so a failed cleanup still identifies its continuation.
-#[cfg(target_os = "macos")]
 fn remove_unbound_project_state(unbound: &DurablyUnboundProject<'_>) -> Result<()> {
     let paths = unbound.paths;
     for file in [
@@ -4010,7 +4011,6 @@ fn remove_unbound_project_state(unbound: &DurablyUnboundProject<'_>) -> Result<(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn remove_unbound_file(file: &Path) -> Result<()> {
     match std::fs::remove_file(file) {
         Ok(()) => Ok(()),
@@ -4025,7 +4025,6 @@ fn remove_unbound_file(file: &Path) -> Result<()> {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn remove_directory_if_empty(directory: &Path) -> Result<()> {
     match std::fs::remove_dir(directory) {
         Ok(()) => Ok(()),
@@ -4048,7 +4047,6 @@ fn remove_directory_if_empty(directory: &Path) -> Result<()> {
 }
 
 /// An unbound project's store owner goes with its last project, marker and all.
-#[cfg(target_os = "macos")]
 fn remove_store_owner_if_projectless(owner: &Path) -> Result<()> {
     crate::storage::bootstrap::remove_owner_if_projectless(owner).map_err(|error| {
         CowshedError::environment_missing(
@@ -4065,7 +4063,6 @@ fn remove_store_owner_if_projectless(owner: &Path) -> Result<()> {
 /// `.staging`: empty directories on the volume the tree lives on. The whole tree is planned
 /// first; a file, or a directory on another device (a volume still mounted there), is reported and
 /// nothing of the tree is removed.
-#[cfg(target_os = "macos")]
 fn remove_empty_mount_tree(root: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
@@ -4100,7 +4097,6 @@ fn remove_empty_mount_tree(root: &Path) -> Result<()> {
 
 /// Plans the removal of `path`, children before their directory, if it and everything below it are
 /// directories on `device`.
-#[cfg(target_os = "macos")]
 fn plan_empty_directories_on(path: &Path, device: u64, plan: &mut Vec<PathBuf>) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
 
@@ -4129,7 +4125,6 @@ fn plan_empty_directories_on(path: &Path, device: u64, plan: &mut Vec<PathBuf>) 
     plan.push(path.to_owned());
     Ok(())
 }
-#[cfg(target_os = "macos")]
 impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
     /// What a plain `gc`'s held-bundle sweep measures (02_workspaces.md, `rm` step 1), read in the
     /// actor: the abandon bundles in the trash and the tip of main's checked-out branch. The
@@ -4197,7 +4192,8 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
     #[allow(
         clippy::too_many_arguments,
         reason = "one project open: root, bootstrap mode, repository, runtime services, validation, \
-                  recovery scope, supplied storage and the backend constructor"
+                  recovery scope, supplied storage, the store's gateway inventory backend and the \
+                  backend constructor"
     )]
     async fn open(
         project_root: &Path,
@@ -4207,6 +4203,8 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
         validation: BindingRemoteValidation,
         recovery_scope: RecoveryScope,
         supplied_storage: Option<crate::storage::bootstrap::ValidatedHostStorage>,
+        gateway_backend: crate::gateway_inventory::GatewayStoreBackend,
+        adopting: Option<crate::api::dto::StoreSubstrate>,
         host_factory: StorageHostFactory<H>,
     ) -> Result<Self> {
         use cowshed_os::timing::spanned;
@@ -4252,13 +4250,11 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
         };
         let storage = host_storage(&git_root, bootstrap_mode, supplied_storage).await?;
         let gateway_control = gateway_factory(&storage)?;
+        // The store's backend is the opener's to name, never this project's host's: a native
+        // store's inventory asks each project's host what that project is kept on.
         let gateway_inventory = crate::gateway_sessions::NativeSessionInventory::with_backend(
             storage.clone(),
-            if H::HAS_PHYSICAL_VOLUMES {
-                crate::gateway_inventory::GatewayStoreBackend::Native
-            } else {
-                crate::gateway_inventory::GatewayStoreBackend::Directory
-            },
+            gateway_backend,
         );
         let home = storage.home().to_path_buf();
         let program_directories = storage.program_directories().to_vec();
@@ -4434,7 +4430,8 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
             })?;
         }
         let config = crate::storage::apfs::ApfsSubstrateConfig::for_storage(&storage, &git_root);
-        let host = host_factory(config.clone()).map_err(native_storage_error)?;
+        let host =
+            host_factory(config.clone(), &repo_id, adopting).map_err(native_storage_error)?;
         let lifecycle_intents_path = layout
             .project()
             .project_root
@@ -4550,11 +4547,17 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
         drop(recovery_span);
         let retired_project_root = layout.project().project_root.clone();
         let retired_repo = repo_id.clone();
+        let retired_images = host.has_physical_volumes();
         let retired = spanned(
             "open",
             "retired",
             crate::storage::lifecycle::dispatch_blocking(move || {
-                retired_refs::<H>(&retired_project_root, &retired_repo, retired_names.as_ref())
+                retired_refs(
+                    &retired_project_root,
+                    &retired_repo,
+                    retired_names.as_ref(),
+                    retired_images,
+                )
             }),
         )
         .await
@@ -4649,6 +4652,7 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
             lanes: crate::resident::JobLanes::default(),
             supervisors_run_in,
             other_build_wait_until: None,
+            other_builds: OtherBuildWait::default(),
             forwarders: if forwards_commitments {
                 Some(std::collections::BTreeMap::new())
             } else {
@@ -4666,6 +4670,7 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
             retirement_lease,
             held_bundles: None,
             notes,
+            clone_source_targets: None,
         })
     }
     /// Apply `change` to the journal on disk under its lock and adopt the result, which also
@@ -4712,13 +4717,68 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
 
     /// Journals `operation` under this process's intent lease and returns the record it
     /// superseded, for a create or fork refused before its first mutation to put back.
+    ///
+    /// A retirement of the target that has not finished stops `operation`: the journal holds one
+    /// record per name, so beginning another operation would erase the retirement's, and the
+    /// name's new incarnation would mount where the retired one's build state is still uncleaned.
+    /// Open-time recovery replays such a retirement, but a resident controller runs no open before
+    /// a verb. A retirement whose workspace is already gone, with only its finishing step left as
+    /// recovery would find it ([`Self::finish_retire_intent`], the mbx clean among it), takes that
+    /// step here, and its failure refuses `operation` with its cause; any other unfinished
+    /// retirement refuses `operation` and names the verb that finishes it.
     async fn begin_lifecycle_intent(
         &mut self,
         operation: crate::storage::recovery::LifecycleIntent,
     ) -> Result<Option<crate::storage::recovery::LifecycleIntentRecord>> {
+        use crate::storage::recovery::LifecycleIntent;
         let target = operation.target().clone();
         if !self.claim_intent_lease(&target)? {
             return Err(another_process_is_running(&target));
+        }
+        if !matches!(operation, LifecycleIntent::Retire { .. }) {
+            self.reload_lifecycle_intents().await?;
+            let retiring = self
+                .lifecycle_intents
+                .get(&target)
+                .filter(|record| record.completion.is_none())
+                .and_then(|record| match &record.operation {
+                    LifecycleIntent::Retire {
+                        origin, options, ..
+                    } => Some((origin.is_some(), options.restore)),
+                    _ => None,
+                });
+            if let Some((pending, restore)) = retiring {
+                if restore {
+                    return Err(CowshedError::conflict(
+                        format!(
+                            "the unadopt retiring {target} has not finished, so the name cannot be used yet"
+                        ),
+                        "cowshed unadopt",
+                    ));
+                }
+                let gone = match self.current(&target).await {
+                    Ok(_) => false,
+                    Err(error) if error.code == ErrorCode::NotFound => true,
+                    Err(error) => return Err(error),
+                };
+                // Recovery's own test of a retirement with nothing left but its finish: the
+                // workspace is gone, and a pending clone's retirement left no clone behind.
+                let clone_left = pending
+                    && self
+                        .pending_metadata()
+                        .await?
+                        .iter()
+                        .any(|(_, metadata)| metadata.workspace == target);
+                if !gone || clone_left {
+                    return Err(CowshedError::conflict(
+                        format!(
+                            "the retirement of {target} has not finished, so the name cannot be used yet"
+                        ),
+                        format!("cowshed rm {target}"),
+                    ));
+                }
+                self.finish_retire_intent(&target).await?;
+            }
         }
         self.update_lifecycle_intents(move |journal| Ok(journal.begin(operation)))
             .await
@@ -4909,11 +4969,59 @@ impl<H: RuntimeStorageHost> StorageProjectRuntimeHost<H> {
     }
 
     /// Finish `workspace`'s retirement: its record goes in this journal write
-    /// ([`crate::storage::recovery::LifecycleIntentJournal::finish_retirement`]).
+    /// ([`crate::storage::recovery::LifecycleIntentJournal::finish_retirement`]), after
+    /// [`Self::clean_retired_mount`]. Every retirement ends here, recovery's included, so a clean
+    /// that fails leaves the retirement journaled and its name unusable until the clean succeeds.
     async fn finish_retire_intent(&mut self, workspace: &WorkspaceName) -> Result<()> {
+        self.clean_retired_mount(workspace, &format!("cowshed rm {workspace}"))
+            .await?;
         let workspace = workspace.clone();
         self.update_lifecycle_intents(move |journal| journal.finish_retirement(&workspace))
             .await
+    }
+
+    /// Ask the installed mbx to remove the managed targets and learned incremental state it
+    /// records at or below the retired `workspace`'s named mount (03_caches.md, "A retired
+    /// workspace's mbx state goes with its retirement"): mbx cannot learn on its own that a
+    /// retired shed is gone, because its mount tree is another filesystem than the store. Taken
+    /// under the name's intent lease, so no other process mints the name at that path while the
+    /// clean runs. A slot-bound workspace is mounted at its slot's path, so its named path holds
+    /// no record, and its slot's targets stay for the slot's next tenant. Main is never retired
+    /// this way.
+    async fn clean_retired_mount(&mut self, workspace: &WorkspaceName, finish: &str) -> Result<()> {
+        if workspace.is_main() {
+            return Ok(());
+        }
+        if !self.claim_intent_lease(workspace)? {
+            return Err(another_process_is_running(workspace));
+        }
+        let mount = self
+            .layout
+            .named_workspace_mount(workspace)
+            .map_err(native_integrity_error)?;
+        let home = self.home.clone();
+        let cleaned = crate::storage::lifecycle::dispatch_blocking(move || {
+            crate::capabilities::mbx::clean_retired_checkout(
+                &mount,
+                &home,
+                crate::storage::bootstrap::native::provisioned_build_cache().as_deref(),
+            )
+        })
+        .await
+        .map_err(|error| CowshedError::internal(format!("mbx clean task failed: {error}")))?
+        .map_err(|error| {
+            CowshedError::new(
+                error.code,
+                error.message,
+                format!("{}; then {finish} finishes the retirement", error.hint),
+            )
+        })?;
+        if let crate::capabilities::mbx::RetiredCheckout::Cleaned { report } = cleaned {
+            for line in report.lines().filter(|line| !line.trim().is_empty()) {
+                cowshed_os::eprintln!("cowshed: mbx: {workspace}: {line}");
+            }
+        }
+        Ok(())
     }
 
     fn completed_workspace_intent(
@@ -5991,6 +6099,7 @@ self.finish_retire_intent(&workspace).await?;
         match self
             .build_volumes()?
             .start_collection(&program, &self.descriptor.git_root)
+            .await
         {
             Ok(pid) => {
                 cowshed_os::eprintln!("cowshed: build-volume collection runs as process {pid}");
@@ -6334,7 +6443,7 @@ self.finish_retire_intent(&workspace).await?;
                 timed_async(
                     "land",
                     "source-paths",
-                    self.land_source_paths(workspace, landing),
+                    self.source_paths(workspace, landing),
                 )
                 .await?
             }
@@ -6465,6 +6574,14 @@ self.finish_retire_intent(&workspace).await?;
                 timed_async("land", "target-lock", contended.wait()).await?
             }
         };
+        // A tracked file still dirty in the target checkout was untouched by the fast-forward, so
+        // its bytes can differ from the landing checkout's; compare it by bytes instead of
+        // stamping the landing checkout's mtime onto it.
+        let mut source_paths = source_paths;
+        let target_git = crate::git::GitRepository::from_root(store_root, &into.mount);
+        source_paths
+            .compared
+            .extend(target_git.tracked_change_paths().await?);
         timed_async(
             "land",
             "source-mtimes",
@@ -6511,7 +6628,9 @@ self.finish_retire_intent(&workspace).await?;
                     volumes.retire_superseded(superseded).await;
                 }
                 return Ok(LandBuildVolume {
-                    seed: self.land_seed(&owner, unfrozen, operation_elapsed, &volumes),
+                    seed: self
+                        .land_seed(&owner, unfrozen, operation_elapsed, &volumes)
+                        .await,
                     adoption: Adoption::Skipped { reason },
                 });
             }
@@ -6583,7 +6702,9 @@ self.finish_retire_intent(&workspace).await?;
             }
         };
         Ok(LandBuildVolume {
-            seed: self.land_seed(&owner, unfrozen, operation_elapsed, &volumes),
+            seed: self
+                .land_seed(&owner, unfrozen, operation_elapsed, &volumes)
+                .await,
             adoption,
         })
     }
@@ -6591,20 +6712,21 @@ self.finish_retire_intent(&workspace).await?;
     /// The land's seed report: `unfrozen` when its freeze minted no seed, otherwise the frozen
     /// seed's foreground advice, the necessary operation's live receipt, not an extent query.
     /// Background start failures remain report values and retain the build hold.
-    fn land_seed(
+    async fn land_seed(
         &self,
         target: &super::build_volumes::Owner,
         unfrozen: Option<crate::api::dto::LandSeed>,
         operation_elapsed: Option<std::time::Duration>,
         volumes: &super::build_volumes::BuildVolumes<H>,
     ) -> crate::api::dto::LandSeed {
-        unfrozen.unwrap_or_else(|| crate::api::dto::LandSeed::Frozen {
-            compaction: volumes.advise_compaction(
-                target,
-                operation_elapsed,
-                &self.descriptor.git_root,
-            ),
-        })
+        match unfrozen {
+            Some(seed) => seed,
+            None => crate::api::dto::LandSeed::Frozen {
+                compaction: volumes
+                    .advise_compaction(target, operation_elapsed, &self.descriptor.git_root)
+                    .await,
+            },
+        }
     }
 
     /// `coordinator.compactSeed` (16_build_volumes.md, "Seed compaction"). Under the project's
@@ -6617,7 +6739,7 @@ self.finish_retire_intent(&workspace).await?;
         let started = std::time::Instant::now();
         self.validate_binding().await?;
         let volumes = self.build_volumes()?;
-        if !H::HAS_PHYSICAL_VOLUMES {
+        if !self.substrate.host().has_physical_volumes() {
             return Ok(SeedCompactionReport::NoSeed);
         }
         let Some(turn) = volumes.try_compaction_turn()? else {
@@ -6839,7 +6961,7 @@ self.finish_retire_intent(&workspace).await?;
             });
         }
         let workspace =
-            self.seed_move_participant(main, current.derived.workspace.incarnation().clone())?;
+            self.replaced_workspace(main, current.derived.workspace.incarnation().clone())?;
         let moved = match volumes.plan_move_onto_seed(workspace).await {
             Ok(plan) if plan.seed() == seed => volumes.move_onto_seed(plan).await,
             Ok(plan) => {
@@ -6865,14 +6987,15 @@ self.finish_retire_intent(&workspace).await?;
         }
     }
 
-    /// The workspace whose live volume compaction moves (16_build_volumes.md, "Seed compaction").
-    fn seed_move_participant(
+    /// The workspace whose live volume compaction moves or a reseed replaces (16_build_volumes.md,
+    /// "Seed compaction", "Reseed").
+    fn replaced_workspace(
         &self,
         name: WorkspaceName,
         incarnation: WorkspaceIncarnation,
-    ) -> Result<super::build_volumes::SeedMoveWorkspace> {
+    ) -> Result<super::build_volumes::ReplacedWorkspace> {
         use crate::storage::recovery::INTENT_LEASE_SUFFIX;
-        Ok(super::build_volumes::SeedMoveWorkspace {
+        Ok(super::build_volumes::ReplacedWorkspace {
             checkout: self.workspace_mount_path(&name)?,
             image: self
                 .layout
@@ -7011,17 +7134,18 @@ self.finish_retire_intent(&workspace).await?;
         Ok(peers)
     }
 
-    /// Enumerate the tracked inputs and every declared Nx output before quiescing the landing.
-    /// The result lives only for this land; the index and resolved graph remain its authorities.
-    async fn land_source_paths(
+    /// Enumerate a checkout's tracked inputs and every declared Nx output, before its build volume is
+    /// quiesced (a land's landing checkout) or claimed (a reseed's workspace). The result lives only
+    /// for that operation; the index and resolved graph remain its authorities.
+    async fn source_paths(
         &mut self,
         workspace: &WorkspaceName,
         landing: &Path,
     ) -> Result<crate::runtime::build_volumes::SourcePaths> {
         let git = crate::git::GitRepository::from_root(self.git.store_root(), landing);
         let mut paths = crate::runtime::build_volumes::SourcePaths {
-            tracked: git.tracked_paths().await?,
-            outputs: Vec::new(),
+            equal: git.tracked_paths().await?,
+            compared: Vec::new(),
         };
         let state = crate::build_volume::BuildVolumeState::read(
             &landing.join(crate::build_volume::BUILD_LINK),
@@ -7029,11 +7153,12 @@ self.finish_retire_intent(&workspace).await?;
         let mut roots = state.nx_project_roots().peekable();
         if roots.peek().is_some() {
             let (handle, build_volume) = self.admit_build_state(workspace).await?;
+            let runtime = handle.script_runtime().await?;
             for relative_root in roots {
                 let root = landing.join(relative_root);
                 let request = ExecRequest {
                     command: crate::api::dto::ExecCommand::Argv(vec![
-                        "node".into(),
+                        runtime.clone(),
                         "-".into(),
                         root.as_os_str().to_owned().into(),
                     ]),
@@ -7048,6 +7173,7 @@ self.finish_retire_intent(&workspace).await?;
                     stderr_copy: None,
                     admission_key: None,
                     class: crate::api::dto::ExecClass::Background,
+                    lander: None,
                     want: Some(std::num::NonZeroUsize::MIN),
                     hold: false,
                     scope: crate::api::dto::ExecScope::Workspace,
@@ -7101,13 +7227,13 @@ self.finish_retire_intent(&workspace).await?;
                 let Some(outputs) = outputs else {
                     cowshed_os::eprintln!(
                         "cowshed: {} resolves no @smoothbricks/nx-plugin, so no policy names its \
-                         declared outputs: the land reconciles its tracked files only",
+                         declared outputs: only its tracked files are reconciled",
                         root.display()
                     );
                     continue;
                 };
                 paths
-                    .outputs
+                    .compared
                     .extend(outputs.into_iter().map(|path| relative_root.join(path)));
             }
         }
@@ -7130,6 +7256,7 @@ self.finish_retire_intent(&workspace).await?;
             return Ok(result);
         }
         let (handle, build_volume) = self.admit_build_state(target).await?;
+        let runtime = handle.script_runtime().await?;
         for run in &checks.runs {
             let root = mount.join(run.cache.parent().and_then(Path::parent).ok_or_else(|| {
                 CowshedError::internal(format!(
@@ -7139,7 +7266,7 @@ self.finish_retire_intent(&workspace).await?;
             })?);
             let request = ExecRequest {
                 command: crate::api::dto::ExecCommand::Argv(vec![
-                    "node".into(),
+                    runtime.clone(),
                     "-".into(),
                     root.to_string_lossy().into_owned().into(),
                     serde_json::to_string(run)
@@ -7157,6 +7284,7 @@ self.finish_retire_intent(&workspace).await?;
                 stderr_copy: None,
                 admission_key: None,
                 class: crate::api::dto::ExecClass::Background,
+                lander: None,
                 want: Some(std::num::NonZeroUsize::MIN),
                 hold: false,
                 scope: crate::api::dto::ExecScope::Workspace,
@@ -7213,6 +7341,81 @@ self.finish_retire_intent(&workspace).await?;
         Ok(result)
     }
 
+    /// The Cargo targets mbx manages in the checkout `mount`, when its build volume records them at
+    /// the checkout's current fingerprint ([`crate::build_volume::BuildVolumeState::mbx_targets_at`]):
+    /// a read of the record alone, which no refresh or Cargo query precedes.
+    async fn current_mbx_targets(
+        &self,
+        mount: &Path,
+    ) -> Result<Option<Vec<crate::capabilities::RelPath>>> {
+        let (volumes, mount) = (self.build_volumes()?, mount.to_owned());
+        crate::storage::lifecycle::dispatch_blocking(move || {
+            let fingerprint = crate::capabilities::tracked_manifest_fingerprint(&mount)?;
+            Ok::<_, CowshedError>(
+                volumes
+                    .state_of(&mount)?
+                    .and_then(|(_, state)| state.mbx_targets_at(&fingerprint).map(<[_]>::to_vec)),
+            )
+        })
+        .await
+        .map_err(|error| CowshedError::internal(format!("build state task failed: {error}")))?
+    }
+
+    /// The Cargo targets mbx manages in a clone's source checkout `mount`, the inherited links the
+    /// clone drops (16_build_volumes.md, "Fork" step 4): the source's record when it is current,
+    /// else the answer the source's last refresh discovered for a checkout with no build volume to
+    /// record it, at the same mount and fingerprint. No refresh runs here, so a replayed clone
+    /// never re-enters recovery. With neither (a replay whose source was not refreshed at its
+    /// current inputs), the candidates are every target an earlier discovery recorded for the
+    /// source, at whatever inputs, and the root target, which mbx's mint discard always named;
+    /// the gap (a nested target no discovery recorded) is said, and every candidate still goes
+    /// only if it names a managed target, so a stale candidate is kept, never wrongly unlinked.
+    async fn clone_mbx_targets(
+        &mut self,
+        mount: &Path,
+    ) -> Result<Vec<crate::capabilities::RelPath>> {
+        if let Some(targets) = self.current_mbx_targets(mount).await? {
+            return Ok(targets);
+        }
+        if let Some((at, fingerprint, targets)) = self.clone_source_targets.take() {
+            let checked = at.clone();
+            let current = crate::storage::lifecycle::dispatch_blocking(move || {
+                crate::capabilities::tracked_manifest_fingerprint(&checked)
+            })
+            .await
+            .map_err(|error| {
+                CowshedError::internal(format!("build state task failed: {error}"))
+            })??;
+            if at == mount && current == fingerprint {
+                return Ok(targets);
+            }
+        }
+        let (volumes, at) = (self.build_volumes()?, mount.to_owned());
+        let mut targets = crate::storage::lifecycle::dispatch_blocking(move || {
+            Ok::<_, CowshedError>(
+                volumes
+                    .state_of(&at)?
+                    .and_then(|(_, state)| state.mbx_targets)
+                    .unwrap_or_default(),
+            )
+        })
+        .await
+        .map_err(|error| CowshedError::internal(format!("build state task failed: {error}")))??;
+        let recorded = targets.len();
+        let root = crate::capabilities::RelPath::new("target")?;
+        if !targets.contains(&root) {
+            targets.push(root);
+        }
+        cowshed_os::eprintln!(
+            "cowshed: {} records no Cargo targets mbx manages at its current inputs; this clone \
+             drops the inherited links of the {} target(s) earlier discoveries recorded and of the \
+             root target that name managed targets, and a nested one no discovery recorded stays",
+            mount.display(),
+            recorded
+        );
+        Ok(targets)
+    }
+
     /// Refresh `current`'s build state at its mounted checkout `mount`
     /// ([`ProjectRuntimeHost::refresh_build_state`]). Detection reads the same canonical context
     /// the supervisor's capability admission reads, and Cargo is asked as a job of the workspace
@@ -7243,9 +7446,11 @@ self.finish_retire_intent(&workspace).await?;
                 CowshedError::internal(format!("build state task failed: {error}"))
             })??
         };
+        // A state that never recorded the Cargo targets mbx manages is rediscovered once, its
+        // fingerprint notwithstanding: a fork drops the inherited links among them.
         let unchanged = recorded
             .as_ref()
-            .is_some_and(|(_, state)| state.fingerprint.as_deref() == Some(fingerprint.as_str()));
+            .is_some_and(|(_, state)| state.mbx_targets_at(&fingerprint).is_some());
         let (discovered, findings) = if unchanged {
             (Discovered::Unchanged, Vec::new())
         } else {
@@ -7307,6 +7512,20 @@ self.finish_retire_intent(&workspace).await?;
                 discovery.findings,
             )
         };
+        // What this discovery found mbx managing, kept for the clone this verb starts next: the
+        // record a volume would hold, or the only answer for a checkout with no volume.
+        if let Discovered::Changed {
+            released,
+            fingerprint,
+            ..
+        } = &discovered
+        {
+            self.clone_source_targets = Some((
+                mount.to_owned(),
+                fingerprint.clone(),
+                released.iter().map(|path| path.checkout.clone()).collect(),
+            ));
+        }
         let mut refresh = volumes
             .refresh(
                 super::build_volumes::Owner {
@@ -7485,7 +7704,8 @@ self.finish_retire_intent(&workspace).await?;
     /// path.
     fn rebind_checkout(&mut self, checkout_path: &Path) -> Result<()> {
         let config = self.substrate_config.rebind_checkout(checkout_path);
-        self.rebind_substrate(config)?;
+        let repo = self.descriptor.repo_id.clone();
+        self.rebind_substrate(config, &repo)?;
         self.descriptor.git_root = std::sync::Arc::from(checkout_path);
         self.git = crate::git::GitRepository::from_root(self.git.store_root(), checkout_path);
         Ok(())
@@ -7509,7 +7729,7 @@ self.finish_retire_intent(&workspace).await?;
         // directory, which the namespace move has already put in place. Rebuilding the triple is
         // still required, because the layout the host derives paths from has changed.
         let config = self.substrate_config.clone();
-        self.rebind_substrate(config)?;
+        self.rebind_substrate(config, &repo_id)?;
         self.layout = layout;
         self.descriptor.repo_id = repo_id;
         self.descriptor.binding = std::sync::Arc::new(binding);
@@ -7523,12 +7743,15 @@ self.finish_retire_intent(&workspace).await?;
     }
 
     /// The one place the config, the execution host and the substrate are swapped together. Every
-    /// rebind goes through here so no caller can leave the three disagreeing.
+    /// rebind goes through here so no caller can leave the three disagreeing. `repo` is the
+    /// identity the project answers to once the rebind is done.
     fn rebind_substrate(
         &mut self,
         config: crate::storage::apfs::ApfsSubstrateConfig,
+        repo: &RepoId,
     ) -> Result<()> {
-        let host = (self.host_factory)(config.clone()).map_err(native_storage_error)?;
+        // A rebound project has its main: the store says what it is kept on.
+        let host = (self.host_factory)(config.clone(), repo, None).map_err(native_storage_error)?;
         self.substrate = crate::storage::apfs::ApfsSubstrate::new(config.clone(), host);
         self.substrate_config = config;
         Ok(())
@@ -7592,6 +7815,32 @@ self.finish_retire_intent(&workspace).await?;
         ))
     }
 
+    /// Run `rewrite` of `workspace`'s checkout record under its image lock. The record's sidecar
+    /// is also the grants record an attach advances under that lock, so a rewrite from a read made
+    /// outside it could put back the revision before that attach.
+    async fn rewrite_record_locked<T: Send + 'static>(
+        &self,
+        workspace: &WorkspaceName,
+        rewrite: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T> {
+        let lock_path = self
+            .layout
+            .canonical_image(workspace)
+            .map_err(native_integrity_error)?
+            .lock()
+            .to_owned();
+        self.substrate
+            .dispatch_with_image_lock(
+                lock_path,
+                crate::api::held_lock::LockHolding::of(
+                    crate::api::held_lock::LockOperation::Mount,
+                    workspace,
+                ),
+                rewrite,
+            )
+            .await
+            .map_err(native_storage_error)
+    }
     async fn repair_one_workspace_record(
         &self,
         workspace: &NativeWorkspace,
@@ -7604,34 +7853,70 @@ self.finish_retire_intent(&workspace).await?;
             mount_point: self.workspace_mount_path(name)?,
             image: workspace.image.clone(),
         };
-        let mounted = match &workspace.derived.mount_state {
-            crate::storage::lifecycle::MountState::Mounted { .. } => true,
-            crate::storage::lifecycle::MountState::Detached => false,
-            // Neither copy is provably this workspace's to rewrite: its marker is not in reach and
-            // its image may still be attached. The workspace's own failure, said with the others.
-            crate::storage::lifecycle::MountState::Unproven(refusal) => {
-                return Err(native_storage_error(refusal.clone().into()));
-            }
-        };
         let rewrite_root = project_root.to_owned();
         let repo_id = self.descriptor.repo_id.clone();
-        crate::storage::lifecycle::dispatch_blocking(move || {
-            // Identity moves with the project root because both are the same kind of fact: this
-            // workspace's own record of the project it belongs to. A mounted workspace has both
-            // copies in reach, the in-image marker and the store-side sidecar; a detached one has
-            // only the sidecar, and its marker keeps naming an identity the binding records as
-            // former until it is next attached and lands here with the marker in reach.
-            if mounted {
-                record.rewrite_project_root(&rewrite_root)?;
-                record.rewrite_repo_id(&repo_id).map(|_| ())
-            } else {
-                record.rewrite_detached_project_root(&rewrite_root)?;
-                record.rewrite_detached_repo_id(&repo_id).map(|_| ())
-            }
-        })
-        .await
-        .map_err(|error| CowshedError::internal(format!("checkout record task failed: {error}")))?
-        .map_err(native_integrity_error)?;
+        let incarnation = workspace.derived.workspace.incarnation().clone();
+        let repaired = name.clone();
+        let repaired_repo = workspace.derived.workspace.repo().clone();
+        let lock_path = self
+            .layout
+            .canonical_image(name)
+            .map_err(native_integrity_error)?
+            .lock()
+            .to_owned();
+        // The record's sidecar is also the grants record an attach advances under this lock, and
+        // which copies of the record are in reach is the workspace's mount posture: both are read
+        // under the lock, never taken from the read made before it.
+        let mounted = self
+            .substrate
+            .dispatch_on_host_with_image_lock(
+                lock_path,
+                crate::api::held_lock::LockHolding::of(
+                    crate::api::held_lock::LockOperation::Mount,
+                    name,
+                ),
+                move |host| -> std::result::Result<
+                    Result<bool>,
+                    crate::storage::apfs::ApfsStorageError,
+                > {
+                    // The workspace read before the lock may have been replaced since: its
+                    // successor's record is not this repair's to write.
+                    let Some(published) = host
+                        .published_workspace(&repaired_repo, &repaired)?
+                        .filter(|published| *published.incarnation() == incarnation)
+                    else {
+                        return Ok(Err(replaced_while_settling(&repaired)));
+                    };
+                    let mounted = match host.workspace_mount_state(&published)? {
+                        crate::storage::lifecycle::MountState::Mounted { .. } => true,
+                        crate::storage::lifecycle::MountState::Detached => false,
+                        // Neither copy is provably this workspace's to rewrite: its marker is not
+                        // in reach and its image may still be attached. The workspace's own
+                        // failure, said with the others.
+                        crate::storage::lifecycle::MountState::Unproven(refusal) => {
+                            return Ok(Err(native_storage_error(refusal.into())));
+                        }
+                    };
+                    // Identity moves with the project root because both are the same kind of
+                    // fact: this workspace's own record of the project it belongs to. A mounted
+                    // workspace has both copies in reach, the in-image marker and the store-side
+                    // sidecar; a detached one has only the sidecar, and its marker keeps naming an
+                    // identity the binding records as former until it is next attached and lands
+                    // here with the marker in reach.
+                    let rewrite = || -> std::result::Result<(), crate::metadata::MetadataError> {
+                        if mounted {
+                            record.rewrite_project_root(&rewrite_root)?;
+                            record.rewrite_repo_id(&repo_id).map(|_| ())
+                        } else {
+                            record.rewrite_detached_project_root(&rewrite_root)?;
+                            record.rewrite_detached_repo_id(&repo_id).map(|_| ())
+                        }
+                    };
+                    Ok(rewrite().map(|()| mounted).map_err(native_integrity_error))
+                },
+            )
+            .await
+            .map_err(native_storage_error)??;
         if !mounted {
             return Ok(());
         }
@@ -7696,12 +7981,12 @@ self.finish_retire_intent(&workspace).await?;
         };
         let converge_record = record.clone();
         let converge_checkout = checkout.clone();
-        let changed = crate::storage::lifecycle::dispatch_blocking(move || {
-            converge_record.rewrite_project_root(&converge_checkout)
-        })
-        .await
-        .map_err(|error| CowshedError::internal(format!("checkout record task failed: {error}")))?
-        .map_err(native_integrity_error)?;
+        let changed = self
+            .rewrite_record_locked(&main_name(), move || {
+                converge_record.rewrite_project_root(&converge_checkout)
+            })
+            .await?
+            .map_err(native_integrity_error)?;
         if !changed {
             return Ok(());
         }
@@ -8118,9 +8403,8 @@ self.finish_retire_intent(&workspace).await?;
                     "let the owner finish the job, then explicitly land or remove the workspace",
                 ));
             }
-        } else {
-            require_lost_groups_released(workspace, &stopped, "remove").await?;
         }
+        require_lost_groups_released(workspace, &stopped, "remove").await?;
         let current = self.current(workspace).await?;
         Self::require_exact_incarnation(&current, &initial.incarnation)?;
         if mounted(&current) {
@@ -8692,17 +8976,46 @@ self.finish_retire_intent(&workspace).await?;
         if refs.is_empty() {
             return Ok(());
         }
-        let mut command = tokio::process::Command::from(crate::git::sandboxed_git_fetch_command(
-            store_root, retained, &main_root,
-        )?);
-        command
-            .args(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"])
-            .arg(&main_root)
-            .args(refs.iter().map(|(name, _)| format!("{name}:{name}")));
+        let store_root_owned = store_root.to_path_buf();
+        let retained_owned = retained.to_path_buf();
+        let main_root_owned = main_root.clone();
+        let refspecs: Vec<String> = refs
+            .iter()
+            .map(|(name, _)| format!("{name}:{name}"))
+            .collect();
+        let handle = tokio::runtime::Handle::current();
+        let child = tokio::task::spawn_blocking(move || -> Result<tokio::process::Child> {
+            use cowshed_os::fork_lock::Spawn as _;
+
+            let mut command =
+                tokio::process::Command::from(crate::git::sandboxed_git_fetch_command(
+                    &store_root_owned,
+                    &retained_owned,
+                    &main_root_owned,
+                )?);
+            command
+                .args(["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"])
+                .arg(&main_root_owned)
+                .args(&refspecs)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+            let _enter = handle.enter();
+            command.spawn_locked().map_err(|error| {
+                CowshedError::environment_missing(
+                    error.to_string(),
+                    "restore /usr/bin/git and sandbox-exec",
+                )
+            })
+        })
+        .await
+        .map_err(|error| {
+            CowshedError::internal(format!("carry refs spawn task failed: {error}"))
+        })??;
         // WHY unbounded: a sandboxed git fetching from a repository on this host's own disk: it
         // waits on no other process.
         #[allow(clippy::disallowed_methods)]
-        let output = command.output_locked().await.map_err(|error| {
+        let output = child.wait_with_output().await.map_err(|error| {
             CowshedError::environment_missing(
                 error.to_string(),
                 "restore /usr/bin/git and sandbox-exec",
@@ -8809,6 +9122,25 @@ self.finish_retire_intent(&workspace).await?;
             .await
             .map_err(unreadable)?
             .at(landed_head.clone());
+        // A land into a lane folds no work main already held: main's own land carried it.
+        let main_tip = if into.name.is_main() {
+            None
+        } else {
+            let main = self.main_containment().await?;
+            Some(
+                crate::landing::resolve_target(&store_root, &main.mount, &main.branch)
+                    .await
+                    .map_err(|reason| {
+                        CowshedError::environment_missing(
+                            format!(
+                                "main's {} cannot be read for the land's folds: {reason}",
+                                main.branch
+                            ),
+                            "cowshed doctor --json",
+                        )
+                    })?,
+            )
+        };
         let paths = crate::landing::landed_paths(&store_root, &target, previous, landed_head)
             .await
             .map_err(unreadable)?;
@@ -8833,9 +9165,10 @@ self.finish_retire_intent(&workspace).await?;
             let main = self.descriptor.git_root.to_path_buf();
             let incarnation = candidate.derived.workspace.incarnation().clone();
             let fork_base = candidate.metadata.info_snapshot.base_commit;
-            let (store_root, target, paths) = (
+            let (store_root, target, main_tip, paths) = (
                 std::sync::Arc::clone(&store_root),
                 target.clone(),
+                main_tip.clone(),
                 std::sync::Arc::clone(&paths),
             );
             let previous = previous.clone();
@@ -8846,7 +9179,8 @@ self.finish_retire_intent(&workspace).await?;
                 let unreadable = |reason| crate::landing::FoldFacts {
                     touched: Err(reason),
                     landed: false,
-                    held_before_land: false,
+                    held_before_land: Ok(false),
+                    held_by_main: Ok(false),
                     dirty_files: Ok(0),
                 };
                 let facts = match head.as_ref() {
@@ -8858,6 +9192,7 @@ self.finish_retire_intent(&workspace).await?;
                                     target: &target,
                                     previous: &previous,
                                     paths: &paths,
+                                    main: main_tip.as_ref(),
                                 },
                                 crate::landing::FoldProvenance { base: &base, head },
                                 &mount,
@@ -9780,6 +10115,10 @@ self.finish_retire_intent(&workspace).await?;
     async fn unbind_restored_project(&self) -> Result<()> {
         if self.project_is_bound().await? {
             self.release_build_volumes_for_unbinding().await?;
+            self.substrate
+                .host()
+                .release_project_containers(&self.descriptor.repo_id)
+                .map_err(native_integrity_error)?;
         }
         let paths = self.layout.project().clone();
         let expected = self.descriptor.binding.clone();
@@ -9915,15 +10254,29 @@ self.finish_retire_intent(&workspace).await?;
         }
     }
 
+    /// The grants a new workspace starts with, by the platform this host records in its sidecar.
+    /// A macOS workspace starts with the lowest free port block, claimed and bound by the
+    /// returned reservation until its image owns it. A Linux workspace holds no block, so its
+    /// closed baseline names none and its reservation holds nothing.
     async fn fresh_grants(&self) -> Result<PortGrantReservation> {
-        let storage = self.descriptor.storage.clone();
-        let reservation_root = storage.store().join(".staging");
-        let inventory = crate::gateway_inventory::NativeGatewayInventory::new(storage);
-        let used = inventory
-            .all_reserved_port_blocks()
-            .await
-            .map_err(native_integrity_error)?;
-        reserve_port_grants(&inventory, &reservation_root, used).await
+        match self.substrate.host().sidecar_platform() {
+            crate::metadata::Platform::Macos => {
+                let storage = self.descriptor.storage.clone();
+                let reservation_root = storage.store().join(".staging");
+                let inventory = crate::gateway_inventory::NativeGatewayInventory::new(storage);
+                let used = inventory
+                    .all_reserved_port_blocks()
+                    .await
+                    .map_err(native_integrity_error)?;
+                reserve_port_grants(&inventory, &reservation_root, used).await
+            }
+            crate::metadata::Platform::Linux => Ok(PortGrantReservation {
+                grants: GrantSet::closed_baseline(None).map_err(native_integrity_error)?,
+                markers: Vec::new(),
+                listeners: Vec::new(),
+                claims: Vec::new(),
+            }),
+        }
     }
     /// A retried clone uses the grant already fenced into its canonical image. A fresh
     /// operation alone needs a process-lifetime claim until that image owns the block.
@@ -10180,20 +10533,6 @@ self.finish_retire_intent(&workspace).await?;
         Ok(())
     }
 
-    async fn advance_gateway_revision(&self, workspace: &NativeWorkspace) -> Result<()> {
-        let mut metadata = workspace.metadata.clone();
-        metadata.grants.revision = metadata
-            .grants
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| CowshedError::internal("gateway session revision overflow"))?;
-        let image = workspace.image.clone();
-        crate::storage::lifecycle::dispatch_blocking(move || metadata.write_for_image(&image))
-            .await
-            .map_err(|error| CowshedError::internal(error.to_string()))?
-            .map_err(native_integrity_error)
-    }
-
     /// `workspace` as the resident exec client every front end shares finds it (06_cli.md,
     /// "Resident workspaces"): serving `incarnation`, with nothing an exec's preparation here
     /// would change. Its lane is kept for the job calls that follow.
@@ -10316,6 +10655,9 @@ self.finish_retire_intent(&workspace).await?;
 
         let name = current.derived.workspace.name().clone();
         let name = &name;
+        // The incarnation this ensure serves: every later read of the workspace by name must
+        // still be it, or the name now belongs to a workspace this ensure was not asked for.
+        let incarnation = current.derived.workspace.incarnation().clone();
         self.reload_lifecycle_intents().await?;
         for (_, record) in self.lifecycle_intents.records() {
             if record.completion.is_none()
@@ -10336,11 +10678,10 @@ self.finish_retire_intent(&workspace).await?;
         if is_git_worktree(&current.metadata) {
             self.require_main_mounted_for_git_worktree(name).await?;
             current = self.current(name).await?;
+            if *current.derived.workspace.incarnation() != incarnation {
+                return Err(replaced_while_settling(name));
+            }
         }
-        let was_detached = matches!(
-            current.derived.mount_state,
-            crate::storage::lifecycle::MountState::Detached
-        );
         // A supervisor's own start serves a settled mount without the workspace's image lock and
         // waits for that lock only to settle one (11_shell.md, "Supervisor"); every other caller
         // settles the mount under the workspace's lock.
@@ -10361,9 +10702,13 @@ self.finish_retire_intent(&workspace).await?;
         let mount = cowshed_os::timing::spanned("supervisor", "ensure-mounted", mounting)
             .await
             .map_err(native_storage_error)?;
-        if was_detached {
-            self.advance_gateway_revision(&current).await?;
-            current = self.current(name).await?;
+        // The mount settled on the identity published under the image lock; what the supervisor
+        // serves is read after it, never from the read this ensure began with, and only for the
+        // incarnation that settled: a retirement and a new workspace of the same name since then
+        // is not the workspace this ensure mounted.
+        current = self.current(name).await?;
+        if *current.derived.workspace.incarnation() != incarnation {
+            return Err(replaced_while_settling(name));
         }
         self.migrate_owned_links_for(&current, &mount).await?;
         // The effective revision covers the project's standing grants too, so a project grant
@@ -10422,8 +10767,15 @@ self.finish_retire_intent(&workspace).await?;
             lifecycle_revision: current.derived.workspace.revision().get(),
         };
         // A land step waits out a supervisor of another build serving this workspace instead of
-        // failing the land on it; it is past the drain by the time it asks for its own.
-        if let Some(deadline) = self.other_build_wait_until {
+        // failing the land on it; it is past the drain by the time it asks for its own. Every
+        // ensure of an embedder's controller waits the same way (11_shell.md,
+        // "Draining a supervisor of another build").
+        let other_build_deadline = if self.other_builds.awaited() {
+            Some(std::time::Instant::now() + super::supervisor_socket::OTHER_BUILD_DRAIN_CEILING)
+        } else {
+            self.other_build_wait_until
+        };
+        if let Some(deadline) = other_build_deadline {
             super::supervisor_socket::await_other_build_retired(&socket, deadline).await?;
         }
         if self.supervisors_run_in == SupervisorHome::Daemon {
@@ -10463,13 +10815,26 @@ self.finish_retire_intent(&workspace).await?;
             &mount,
             current.derived.workspace.incarnation(),
         )?;
-        // Directory stores own no kernel volume; their job samples explicitly remain
-        // unconfigured rather than reporting the containing filesystem's usage.
-        let workspace_volume = if H::HAS_PHYSICAL_VOLUMES {
+        // A plain directory is no volume of its own: its job samples stay unconfigured rather
+        // than reporting the usage of the filesystem that holds the store. An image and a
+        // dataset are, and the workspace is mounted at its own root.
+        let workspace_volume = if self.substrate.host().substrate().has_volumes() {
             Some(super::volume_usage::VolumeMountpoint::new(mount.clone())?)
         } else {
             None
         };
+        // Main's `.cowshed.toml`, the operator's, as for the sandbox's repository policy.
+        let main_mount = self.workspace_mount_path(&main_name())?;
+        let main_config = crate::storage::bootstrap::main_cowshed_config(&main_mount)?;
+        let scratch = main_config.scratch().map(|declaration| {
+            super::scratch::ScratchProviderConfig::new(
+                declaration.provider().to_vec(),
+                main_mount,
+                name.as_str().to_owned(),
+                Some(socket.clone()),
+                Some(self.layout.project().project_root.clone()),
+            )
+        });
         let mut config = super::supervisor::WorkspaceSupervisorConfig {
             authority: needed,
             owned_repo_ids: self.owned_repo_ids()?,
@@ -10510,7 +10875,7 @@ self.finish_retire_intent(&workspace).await?;
             telemetry_root: Some(self.telemetry_root.clone()),
             // Filled from the lost predecessor's ledger once this process holds the socket.
             inherited_groups: Vec::new(),
-            volume_labels: if H::HAS_PHYSICAL_VOLUMES {
+            volume_labels: if self.substrate.host().has_physical_volumes() {
                 Some(super::supervisor::VolumeLabels {
                     workspace_image: self
                         .layout
@@ -10538,7 +10903,9 @@ self.finish_retire_intent(&workspace).await?;
             // A job's end releases the volume it held when an adoption or reseed superseded it
             // while the job ran: inside this controller, awaited before the job is told ended,
             // and a release that cannot run or fails is that job's terminal failure.
-            memory_pressure: crate::host_pressure::Source::Kernel,
+            memory_pressure: self.descriptor.storage.memory_pressure(),
+            #[cfg(target_os = "macos")]
+            host_cpu: crate::host_cpu::Source::Kernel,
             build_volume_released: Some({
                 let host = self.substrate.shared_host();
                 let layout = self.build_volume_layout()?;
@@ -10569,11 +10936,9 @@ self.finish_retire_intent(&workspace).await?;
                     }
                 })
             }),
-            // Main's `.cowshed.toml`, the operator's, as for the sandbox's repository policy.
-            nx_daemon_idle: crate::storage::bootstrap::main_cowshed_config(
-                &self.workspace_mount_path(&main_name())?,
-            )?
-            .nx_daemon_idle(),
+            nx_daemon_idle: main_config.nx_daemon_idle(),
+            scratch,
+            host_job_path: super::supervisor::HostJobPath::Host,
         };
         // A workspace has one supervisor, its one job allocator: when another controller
         // process already serves it under this authority, or under grants published since this
@@ -10715,7 +11080,7 @@ self.finish_retire_intent(&workspace).await?;
         use super::supervisor::{CommitmentDraft, CommitmentSink as _};
 
         let ledger = super::job_groups::ledger_path(socket);
-        let unresolved = tokio::task::spawn_blocking(move || {
+        let recovered = tokio::task::spawn_blocking(move || {
             super::job_groups::take_lost(&ledger, LOST_JOB_GRACE)
         })
         .await
@@ -10726,6 +11091,8 @@ self.finish_retire_intent(&workspace).await?;
                 "cowshed doctor --json",
             )
         })?;
+        let unresolved = recovered.unresolved;
+        let darwinbg_cleared = recovered.darwinbg_cleared;
         for group in &unresolved {
             cowshed_os::eprintln!(
                 "cowshed: workspace {}: job {} process group {} (recorded by lost supervisor process \
@@ -10769,6 +11136,37 @@ self.finish_retire_intent(&workspace).await?;
                 error.hint,
             )
         })?;
+        if !darwinbg_cleared.is_empty()
+            && let Some(telemetry_root) = &config.telemetry_root
+        {
+            let publisher = super::job_spans::JobSpanPublisher::start(telemetry_root.clone());
+            let mut cleared_jobs = std::collections::BTreeSet::new();
+            for cleared in &darwinbg_cleared {
+                if let Some(job_id) = cleared.job_id
+                    && let Some((record, _)) = sealed
+                        .iter()
+                        .find(|(record, _)| record.job_id.get() == job_id)
+                {
+                    if !cleared.confirmed {
+                        publisher.record_recovered_gate_priority(
+                            record,
+                            super::job_spans::GatePriorityRow::DarwinBgUnconfirmed {
+                                pid: cleared.life.pid,
+                            },
+                        );
+                    }
+                    if cleared_jobs.insert(job_id) {
+                        publisher.record_recovered_gate_priority(
+                            record,
+                            super::job_spans::GatePriorityRow::DarwinBgCleared {
+                                host_idle_millicores: None,
+                            },
+                        );
+                    }
+                }
+            }
+            let _ = publisher.health().await;
+        }
         if sealed.is_empty() {
             return Ok(());
         }
@@ -10796,6 +11194,62 @@ self.finish_retire_intent(&workspace).await?;
                     output_limit: None,
                 })
                 .await?;
+        }
+        Ok(())
+    }
+
+    /// Refuse a verb that needs `operation` on a store whose substrate has none, before anything
+    /// is stopped or changed (07_api.md, "Substrates").
+    fn require_substrate_operation(
+        &self,
+        operation: crate::api::dto::SubstrateOperation,
+    ) -> Result<()> {
+        let substrate = self.substrate.host().substrate();
+        if substrate.supports(operation) {
+            return Ok(());
+        }
+        Err(CowshedError::unsupported_on_substrate(
+            crate::error::SubstrateRefusal {
+                substrate,
+                operation,
+            },
+        ))
+    }
+
+    /// Refuse an adoption naming a filesystem the host does not keep a project on, or another
+    /// than this project has, before the adoption changes anything (06_cli.md, `adopt`). A
+    /// project is kept on what its main is in the store, which this controller's host was built
+    /// from; one with no main yet is kept on what its opening asked the host for, so an adoption
+    /// naming another filesystem than its opening did is refused too.
+    fn require_adopt_filesystem(
+        &self,
+        requested: Option<crate::api::dto::StoreSubstrate>,
+    ) -> Result<()> {
+        if requested.is_none() {
+            return Ok(());
+        }
+        let host = self.substrate.host();
+        let keeps = host.substrate();
+        let main = self.layout.main_image().map_err(native_integrity_error)?;
+        let existing = match std::fs::symlink_metadata(main.image()) {
+            Ok(_) => Some(keeps),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(CowshedError::integrity(
+                    format!("cannot inspect main at {}: {error}", main.image().display()),
+                    "cowshed doctor --json",
+                ));
+            }
+        };
+        let adopts = host
+            .adopt_filesystems()
+            .adopt(existing, requested)
+            .map_err(super::storage_host::AdoptFilesystemRefusal::into_error)?;
+        if adopts != keeps {
+            return Err(CowshedError::usage(
+                format!("this project was opened to be adopted onto {keeps}, not {adopts}"),
+                format!("cowshed adopt --filesystem {adopts}"),
+            ));
         }
         Ok(())
     }
@@ -10909,25 +11363,12 @@ self.finish_retire_intent(&workspace).await?;
     /// retires, detaches or moves (02_workspaces.md, "Holders cowshed does not run"). Anything
     /// else of this process's there, an open file, still holds the mount, and the census names it.
     fn leave_mount(&self, workspace: &WorkspaceName, mount: &Path) -> Result<()> {
-        // A working directory the kernel cannot name (removed under it, or unreadable) is left as
-        // it is: the census asks this process like any other and names whatever it holds.
-        let Ok(here) = std::env::current_dir() else {
-            return Ok(());
-        };
-        if !here.starts_with(mount) {
-            return Ok(());
-        }
-        let main = self.workspace_mount_path(&main_name())?;
-        std::env::set_current_dir(&main).map_err(|error| {
-            CowshedError::environment_missing(
-                format!(
-                    "cannot move this process's working directory {} off {workspace}'s mount to main's checkout {}: {error}",
-                    here.display(),
-                    main.display()
-                ),
-                format!("run the command from outside {}", mount.display()),
-            )
-        })
+        leave_mount_to(
+            mount,
+            &format!("{workspace}'s mount"),
+            "main's checkout",
+            || self.workspace_mount_path(&main_name()),
+        )
     }
     async fn require_mount_unheld_before_stop(
         &self,
@@ -11434,7 +11875,7 @@ self.finish_retire_intent(&workspace).await?;
         let mount_point = self.workspace_mount_path(workspace)?;
         self.require_mount_unheld_before_stop(workspace, &mount_point)
             .await?;
-        let _stopped = self
+        let stopped = self
             .stop_supervisor_with_mode(
                 workspace,
                 if options.force {
@@ -11445,6 +11886,7 @@ self.finish_retire_intent(&workspace).await?;
                 NxDaemonRetirement::Recorded,
             )
             .await?;
+        require_lost_groups_released(workspace, &stopped, "remove").await?;
         let result = async {
             let (retired, (abandoned, tips, mount, forced)) = substrate
                 .execute_pending_clone_retirement(metadata, identity, |stage| {
@@ -11612,7 +12054,6 @@ self.finish_retire_intent(&workspace).await?;
 
 /// The abandon bundles directly in the project trash `trash`, in name order: each regular file with
 /// the bundle extension. None when the trash does not exist.
-#[cfg(target_os = "macos")]
 fn abandon_bundles_in(trash: &Path) -> Result<Vec<PathBuf>> {
     let unreadable = |error: std::io::Error| {
         CowshedError::environment_missing(
@@ -11647,7 +12088,6 @@ fn abandon_bundles_in(trash: &Path) -> Result<Vec<PathBuf>> {
 /// The token a session open replaced, when it names another session. The supervisor answers a
 /// name it still holds with that session's own identity, so a reopen's previous token is the
 /// session just opened, and closing it would close the session the caller is about to run in.
-#[cfg(target_os = "macos")]
 fn superseded_session(
     previous: super::supervisor::SessionToken,
     reopened: u64,
@@ -11655,7 +12095,6 @@ fn superseded_session(
     (previous.identity() != reopened).then_some(previous)
 }
 
-#[cfg(target_os = "macos")]
 struct NativeWorkspace {
     derived: crate::storage::lifecycle::DerivedWorkspace,
     metadata: crate::metadata::DetachedWorkspaceMetadata,
@@ -11664,7 +12103,6 @@ struct NativeWorkspace {
 
 /// Whether a main restore loses commits. `retained_head` is where the retained checkout stands,
 /// when it names one; an abandonment bundles main's history beyond it.
-#[cfg(target_os = "macos")]
 enum MainPreservation {
     Preserved,
     Unpreserved {
@@ -11674,7 +12112,6 @@ enum MainPreservation {
 }
 
 /// Refuse a checkout destination anything already occupies: a move never replaces what is there.
-#[cfg(target_os = "macos")]
 fn require_vacant_move_destination(destination: &Path) -> Result<()> {
     match std::fs::symlink_metadata(destination) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -11692,7 +12129,6 @@ fn require_vacant_move_destination(destination: &Path) -> Result<()> {
     }
 }
 
-#[cfg(target_os = "macos")]
 async fn recover_repository_identity_intent(store_root: &Path) -> Result<()> {
     let store_root = store_root.to_owned();
     crate::storage::lifecycle::dispatch_blocking(move || {
@@ -11729,7 +12165,6 @@ async fn recover_repository_identity_intent(store_root: &Path) -> Result<()> {
 ///
 /// Synchronous and blocking on purpose: from the first rename until the last sidecar is rewritten
 /// the store has two namespaces in play, and nothing else may enumerate it in between.
-#[cfg(target_os = "macos")]
 fn apply_identity_change(
     intent: &crate::storage::recovery::RepositoryIdentityIntent,
 ) -> Result<()> {
@@ -11768,7 +12203,6 @@ fn apply_identity_change(
 /// Both present is the state that must never be guessed at: one of them holds the project and the
 /// other holds whatever a previous interruption left, and picking wrong loses a workspace image.
 /// Neither present is equally unguessable — the directory the intent names is simply gone.
-#[cfg(target_os = "macos")]
 fn move_identity_namespace(
     namespace: &str,
     old: &Path,
@@ -11837,7 +12271,6 @@ fn move_identity_namespace(
 /// Idempotent by inspection of what it already says: still the old identity means the rename is
 /// owed, already the new one means it is done. Anything else is a binding this transaction has no
 /// business rewriting, and is refused rather than overwritten.
-#[cfg(target_os = "macos")]
 fn converge_binding_identity(
     path: &Path,
     old_repo_id: &RepoId,
@@ -11883,7 +12316,6 @@ fn converge_binding_identity(
 /// is what enumeration, publication recovery and mount-path derivation read. Leaving one behind
 /// makes the image invisible to the project that owns it, which is why this walks the whole project
 /// directory rather than only the workspaces the caller happened to enumerate.
-#[cfg(target_os = "macos")]
 fn rewrite_sidecar_identities(
     project_root: &Path,
     old_repo_id: &RepoId,
@@ -11936,7 +12368,6 @@ fn rewrite_sidecar_identities(
 ///
 /// Symlinks are never followed and never descended: the store is cowshed's own tree, and a symlink
 /// inside it is either not ours or is an attempt to make this walk write outside the project.
-#[cfg(target_os = "macos")]
 fn project_sidecars(root: &Path) -> Result<Vec<PathBuf>> {
     let mut sidecars = Vec::new();
     let mut pending = vec![root.to_owned()];
@@ -11984,14 +12415,12 @@ fn project_sidecars(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(sidecars)
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ProjectRootValidation {
     Strict,
     AllowDetachedMainRelocation,
 }
 
-#[cfg(target_os = "macos")]
 fn validate_workspace_controller_root(
     derived: &crate::storage::lifecycle::DerivedWorkspace,
     metadata: &crate::metadata::DetachedWorkspaceMetadata,
@@ -12021,7 +12450,6 @@ fn validate_workspace_controller_root(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct NativeRemovalGitFence {
     incarnation: WorkspaceIncarnation,
@@ -12036,7 +12464,6 @@ struct NativeRemovalGitFence {
 }
 
 /// Whether the branch that outlives a workspace already holds the workspace's work.
-#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct NativeLandedState {
     branch: String,
@@ -12048,7 +12475,6 @@ struct NativeLandedState {
 }
 
 /// What the containment gate authorized of a session's commits.
-#[cfg(target_os = "macos")]
 #[derive(Debug)]
 struct NativeLandedAuthority {
     /// The state an authorized abandonment bundles before deleting, when there is something to
@@ -12061,7 +12487,6 @@ struct NativeLandedAuthority {
 
 /// The branch a removal measures a session against, in the repository that holds it: main's
 /// checked-out branch for `rm`; for `land`'s retire, the branch the unit just landed on.
-#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct NativeContainment {
     /// The workspace whose repository holds `branch`: main, or the lane base a unit landed in.
@@ -12071,7 +12496,6 @@ struct NativeContainment {
     branch: String,
 }
 
-#[cfg(target_os = "macos")]
 impl NativeContainment {
     /// What a retire intent journals of this containment for its replay: the workspace and the
     /// branch it measured, main's included, so a replay measures that branch even after main's
@@ -12084,7 +12508,6 @@ impl NativeContainment {
     }
 }
 /// What a unit lands into or rebases onto: main, or a lane base.
-#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct NativeLandingInto {
     name: WorkspaceName,
@@ -12094,7 +12517,6 @@ struct NativeLandingInto {
     mount: PathBuf,
 }
 
-#[cfg(target_os = "macos")]
 impl NativeLandingInto {
     /// The branch a land moves when the caller names none: the one the target's checkout has
     /// checked out, main's as every lane base's (02_workspaces.md, "Lanes").
@@ -12113,7 +12535,6 @@ impl NativeLandingInto {
 
 /// What resolving a landing target does with a detached lane base: a land or a rebase attaches
 /// it to run Git in it; a land preflight, which mutates nothing, refuses it.
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DetachedTarget {
     Attach,
@@ -12122,7 +12543,6 @@ enum DetachedTarget {
 
 /// What land's fences before its check read: the source as the land saw it, its target, and the
 /// heads the fences held to the caller's expectations.
-#[cfg(target_os = "macos")]
 struct LandFenced {
     current: NativeWorkspace,
     into: NativeLandingInto,
@@ -12132,7 +12552,6 @@ struct LandFenced {
     target_head: Option<GitOid>,
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum NativeAdoptRollbackState {
     Retained,
@@ -12232,7 +12651,7 @@ mod rebase_recovery_tests {
 
     #[tokio::test]
     async fn land_moves_only_the_branch_main_has_checked_out() {
-        let store = crate::temp_root::FixtureStore::new();
+        let store = crate::sandbox::tests::fixture_store();
         let store_root = store.shared();
         let root = crate::temp_root::TempRoot::new_in(
             &crate::temp_parent::canonical_parent(),
@@ -12285,7 +12704,7 @@ mod rebase_recovery_tests {
 
     #[tokio::test]
     async fn a_failed_rebase_restores_the_attached_branch_and_allows_the_next_rebase() {
-        let store = crate::temp_root::FixtureStore::new();
+        let store = crate::sandbox::tests::fixture_store();
         let store_root = store.shared();
         let root = crate::temp_root::TempRoot::new_in(
             &crate::temp_parent::canonical_parent(),
@@ -12350,7 +12769,7 @@ mod rebase_recovery_tests {
 
     #[tokio::test]
     async fn a_dirty_tree_refuses_even_under_autostash_instead_of_succeeding_over_conflicts() {
-        let store = crate::temp_root::FixtureStore::new();
+        let store = crate::sandbox::tests::fixture_store();
         let store_root = store.shared();
         let root = crate::temp_root::TempRoot::new_in(
             &crate::temp_parent::canonical_parent(),
@@ -12435,7 +12854,7 @@ mod rebase_recovery_tests {
                 base,
                 main,
                 lane,
-                store: crate::temp_root::FixtureStore::new(),
+                store: crate::sandbox::tests::fixture_store(),
             }
         }
 
@@ -13825,7 +14244,7 @@ mod rebase_recovery_tests {
             store_root,
             &unit,
             &Lane::name("stop-unit"),
-            crate::api::dto::RebaseResume::Continue,
+            Resume::Continue,
         )
         .await
         .expect_err("the markers are still there");
@@ -13841,7 +14260,7 @@ mod rebase_recovery_tests {
             store_root,
             &unit,
             &Lane::name("stop-unit"),
-            crate::api::dto::RebaseResume::Continue,
+            Resume::Continue,
         )
         .await
         .expect("continue finishes the replay") else {
@@ -13869,14 +14288,9 @@ mod rebase_recovery_tests {
             .await
             .expect_err("mine conflicts with the lane");
         assert_eq!(
-            resume_rebase(
-                store_root,
-                &unit,
-                &Lane::name("abort-unit"),
-                crate::api::dto::RebaseResume::Abort,
-            )
-            .await
-            .expect("abort"),
+            resume_rebase(store_root, &unit, &Lane::name("abort-unit"), Resume::Abort,)
+                .await
+                .expect("abort"),
             RebaseReport::Aborted { oid: head.clone() }
         );
         assert_eq!(git_oid(store_root, &unit).await.expect("head"), head);
@@ -13887,6 +14301,321 @@ mod rebase_recovery_tests {
                 .trim(),
             "cowshed/abort-unit"
         );
+    }
+
+    /// The stopped replay of [`a_unit_with_its_own_and_a_conflicting_commit`], resolved and finished
+    /// by Git in the workspace, as its worker does: answers the head the replay left.
+    async fn finished_in_the_workspace(store_root: &std::sync::Arc<Path>, unit: &Path) -> GitOid {
+        std::fs::write(unit.join("shared.txt"), "a\n1\nlane\nmine\n2\nb\n")
+            .expect("resolve the conflict");
+        run_git(unit, &["add", "shared.txt"]);
+        run_git(unit, &["-c", "core.editor=true", "rebase", "--continue"]);
+        assert!(!unit.join(".git/rebase-merge").exists());
+        git_oid(store_root, unit).await.expect("finished head")
+    }
+
+    fn finalize(source: &GitOid, onto: &GitOid, head: &GitOid) -> Resume {
+        Resume::Finalize {
+            source: source.clone(),
+            onto: onto.clone(),
+            head: head.clone(),
+        }
+    }
+
+    /// Everything a resume could move in `unit`: HEAD and the ref it is attached to, every index
+    /// entry with its stage, the worktree's status, the operations in progress and cowshed's record
+    /// of the rebase it stopped.
+    fn git_state(unit: &Path) -> Vec<Vec<u8>> {
+        let mut state: Vec<Vec<u8>> = [
+            &["rev-parse", "HEAD"][..],
+            &["symbolic-ref", "--quiet", "HEAD"],
+            &["ls-files", "--stage", "-z"],
+            &["--no-optional-locks", "status", "--porcelain=v2", "-z"],
+        ]
+        .into_iter()
+        .map(|args| git(unit, args).stdout)
+        .collect();
+        for held in [
+            "rebase-merge/stopped-sha",
+            "rebase-merge/msgnum",
+            "rebase-apply/next",
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            STOPPED_REBASE,
+        ] {
+            state.push(std::fs::read(unit.join(".git").join(held)).unwrap_or_default());
+        }
+        state
+    }
+
+    /// A finalize that `resume` refuses with nothing in `unit` moved: no path staged, no commit
+    /// replayed, no ref or record touched. Answers the refusal.
+    async fn refused_with_nothing_moved(
+        store_root: &std::sync::Arc<Path>,
+        unit: &Path,
+        workspace: &WorkspaceName,
+        resume: Resume,
+        what: &str,
+    ) -> CowshedError {
+        let before = git_state(unit);
+        let refused = resume_rebase(store_root, unit, workspace, resume)
+            .await
+            .expect_err(what);
+        assert_eq!(refused.code, ErrorCode::Conflict, "{what}: {refused:?}");
+        assert!(
+            git_state(unit) == before,
+            "{what}: a refused finalize moved the workspace"
+        );
+        refused
+    }
+
+    /// `--finalize` closes exactly the rebase it names, finished at the head it names: another
+    /// source, destination or head is refused with the record kept, the named one answers that head
+    /// and removes only the record, and asked again nothing names a stopped rebase any more.
+    #[tokio::test]
+    async fn finalize_closes_only_the_finished_rebase_it_names() {
+        let (lane, unit, tip, head, onto) =
+            a_unit_with_its_own_and_a_conflicting_commit("finalize").await;
+        let store_root = lane.store.shared();
+        let workspace = Lane::name("finalize-unit");
+        replay(store_root, &unit, &onto, &head, ConflictEnd::Stop)
+            .await
+            .expect_err("mine conflicts with the lane");
+        let finished = finished_in_the_workspace(store_root, &unit).await;
+
+        for (what, resume) in [
+            ("another source head", finalize(&tip, &tip, &finished)),
+            ("another destination", finalize(&head, &head, &finished)),
+            ("another finished head", finalize(&head, &tip, &head)),
+        ] {
+            refused_with_nothing_moved(store_root, &unit, &workspace, resume, what).await;
+        }
+        assert_eq!(
+            resume_rebase(
+                store_root,
+                &unit,
+                &workspace,
+                finalize(&head, &tip, &finished)
+            )
+            .await
+            .expect("the finished rebase it names"),
+            RebaseReport::Rebased {
+                oid: finished.clone(),
+                onto: tip.clone(),
+            }
+        );
+        assert!(!unit.join(".git").join(STOPPED_REBASE).exists());
+        assert_eq!(git_oid(store_root, &unit).await.expect("head"), finished);
+
+        let again = refused_with_nothing_moved(
+            store_root,
+            &unit,
+            &workspace,
+            finalize(&head, &tip, &finished),
+            "no record names a stopped rebase any more",
+        )
+        .await;
+        assert!(
+            again.message.contains("no rebase cowshed stopped"),
+            "{}",
+            again.message
+        );
+    }
+
+    /// `--finalize` never carries a replay on. With the stop's path resolved in the worktree, where
+    /// `--continue` would stage it and replay the rest, it refuses and the sequencer, the unmerged
+    /// index and HEAD stay as Git left them; so does a rebase cowshed did not start that stops
+    /// after the one it did was finished.
+    #[tokio::test]
+    async fn finalize_never_stages_or_continues_a_rebase_in_progress() {
+        let (lane, unit, tip, head, onto) =
+            a_unit_with_its_own_and_a_conflicting_commit("held").await;
+        let store_root = lane.store.shared();
+        let workspace = Lane::name("held-unit");
+        replay(store_root, &unit, &onto, &head, ConflictEnd::Stop)
+            .await
+            .expect_err("mine conflicts with the lane");
+        std::fs::write(unit.join("shared.txt"), "a\n1\nlane\nmine\n2\nb\n")
+            .expect("resolve the conflict, staging nothing");
+        let at = git_oid(store_root, &unit).await.expect("stopped head");
+        let refused = refused_with_nothing_moved(
+            store_root,
+            &unit,
+            &workspace,
+            finalize(&head, &tip, &at),
+            "its own replay is still stopped",
+        )
+        .await;
+        assert!(
+            refused.message.contains("rebase-merge"),
+            "{}",
+            refused.message
+        );
+        assert!(unit.join(".git/rebase-merge").exists());
+
+        let finished = finished_in_the_workspace(store_root, &unit).await;
+        // A rebase by hand back onto the old head stops on the lane's commit; its path is resolved
+        // in the worktree, so only the fence keeps it from being staged and continued.
+        assert!(!git(&unit, &["rebase", head.as_str()]).status.success());
+        assert!(unit.join(".git/rebase-merge").exists());
+        std::fs::write(unit.join("shared.txt"), "a\n1\nlane\nmine\n2\nb\n")
+            .expect("resolve the foreign stop, staging nothing");
+        refused_with_nothing_moved(
+            store_root,
+            &unit,
+            &workspace,
+            finalize(&head, &tip, &finished),
+            "a rebase cowshed did not start is in progress",
+        )
+        .await;
+        assert!(unit.join(".git").join(STOPPED_REBASE).exists());
+    }
+
+    /// A merge, a cherry-pick or a revert in progress refuses `--finalize` as a rebase does, and is
+    /// left exactly as it stood.
+    #[tokio::test]
+    async fn finalize_refuses_under_a_merge_a_cherry_pick_or_a_revert() {
+        let (lane, unit, tip, head, onto) =
+            a_unit_with_its_own_and_a_conflicting_commit("busy").await;
+        let store_root = lane.store.shared();
+        let workspace = Lane::name("busy-unit");
+        replay(store_root, &unit, &onto, &head, ConflictEnd::Stop)
+            .await
+            .expect_err("mine conflicts with the lane");
+        let finished = finished_in_the_workspace(store_root, &unit).await;
+        for (start, state, abort) in [
+            (&["merge", head.as_str()][..], "MERGE_HEAD", "merge"),
+            (
+                &["cherry-pick", head.as_str()],
+                "CHERRY_PICK_HEAD",
+                "cherry-pick",
+            ),
+            (
+                &["revert", "--no-edit", tip.as_str()],
+                "REVERT_HEAD",
+                "revert",
+            ),
+        ] {
+            assert!(!git(&unit, start).status.success(), "{start:?} conflicts");
+            assert!(unit.join(".git").join(state).exists(), "{state}");
+            let refused = refused_with_nothing_moved(
+                store_root,
+                &unit,
+                &workspace,
+                finalize(&head, &tip, &finished),
+                state,
+            )
+            .await;
+            assert!(refused.message.contains(state), "{}", refused.message);
+            run_git(&unit, &[abort, "--abort"]);
+        }
+        resume_rebase(
+            store_root,
+            &unit,
+            &workspace,
+            finalize(&head, &tip, &finished),
+        )
+        .await
+        .expect("nothing is in progress any more");
+    }
+
+    /// The finished head counts only on the branch the rebase started on: HEAD attached to another
+    /// ref at that very commit, or detached at it, refuses `--finalize`.
+    #[tokio::test]
+    async fn finalize_refuses_a_head_that_is_not_the_rebased_branch() {
+        let (lane, unit, tip, head, onto) =
+            a_unit_with_its_own_and_a_conflicting_commit("ref").await;
+        let store_root = lane.store.shared();
+        let workspace = Lane::name("ref-unit");
+        replay(store_root, &unit, &onto, &head, ConflictEnd::Stop)
+            .await
+            .expect_err("mine conflicts with the lane");
+        let finished = finished_in_the_workspace(store_root, &unit).await;
+        for (checkout, what) in [
+            (&["checkout", "-q", "-b", "elsewhere"][..], "another branch"),
+            (&["checkout", "-q", "--detach"], "a detached HEAD"),
+        ] {
+            run_git(&unit, checkout);
+            let refused = refused_with_nothing_moved(
+                store_root,
+                &unit,
+                &workspace,
+                finalize(&head, &tip, &finished),
+                what,
+            )
+            .await;
+            assert!(
+                refused.message.contains("refs/heads/cowshed/ref-unit"),
+                "{}",
+                refused.message
+            );
+        }
+        run_git(&unit, &["checkout", "-q", "cowshed/ref-unit"]);
+        resume_rebase(
+            store_root,
+            &unit,
+            &workspace,
+            finalize(&head, &tip, &finished),
+        )
+        .await
+        .expect("back on the rebased branch");
+    }
+
+    /// A finalize that does not name the whole move is a usage error before anything is read, and
+    /// so is the finished head on any other rebase.
+    #[test]
+    fn finalize_names_the_incarnation_and_all_three_heads() {
+        use crate::api::dto::{RebaseResume, WorkspaceIncarnation};
+
+        let oid = |digit: char| GitOid::new(digit.to_string().repeat(40)).expect("an object id");
+        let whole = RebaseOptions {
+            expected_workspace_incarnation: Some(
+                WorkspaceIncarnation::new("0123456789abcdef0123456789abcdef".to_owned())
+                    .expect("an incarnation"),
+            ),
+            expected_source_head: Some(oid('a')),
+            expected_onto_head: Some(oid('b')),
+            expected_head: Some(oid('c')),
+            resume: Some(RebaseResume::Finalize),
+            ..RebaseOptions::default()
+        };
+        assert_eq!(
+            Resume::of(&whole).expect("the whole move"),
+            Some(finalize(&oid('a'), &oid('b'), &oid('c')))
+        );
+        for partial in [
+            RebaseOptions {
+                expected_workspace_incarnation: None,
+                ..whole.clone()
+            },
+            RebaseOptions {
+                expected_source_head: None,
+                ..whole.clone()
+            },
+            RebaseOptions {
+                expected_onto_head: None,
+                ..whole.clone()
+            },
+            RebaseOptions {
+                expected_head: None,
+                ..whole.clone()
+            },
+            RebaseOptions {
+                resume: Some(RebaseResume::Continue),
+                ..whole.clone()
+            },
+            RebaseOptions {
+                resume: None,
+                ..whole.clone()
+            },
+        ] {
+            assert_eq!(
+                Resume::of(&partial).expect_err("usage").code,
+                ErrorCode::Usage,
+                "{partial:?}"
+            );
+        }
     }
     /// `cowshed land unit --into lane --ungated` with the lane base moved past the unit's base
     /// (02_workspaces.md "`cowshed land`", `--ungated`): the land's rebase replays the unit onto
@@ -14198,6 +14927,220 @@ mod rebase_recovery_tests {
         );
     }
 
+    fn seed_cargo_workspace_for_prune(repo: &Path) {
+        std::fs::write(repo.join(".gitignore"), "dist/\ntarget/\n").expect("write .gitignore");
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/*\"]\n",
+        )
+        .expect("write workspace Cargo.toml");
+        for name in ["keep", "gone"] {
+            let dir = repo.join("crates").join(name);
+            std::fs::create_dir_all(dir.join("src")).expect("create crate src");
+            std::fs::write(
+                dir.join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+            )
+            .expect("write crate Cargo.toml");
+            std::fs::write(dir.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n")
+                .expect("write crate lib.rs");
+        }
+        run_git(repo, &["add", "."]);
+        run_git(repo, &["commit", "-q", "-m", "seed cargo workspace"]);
+    }
+
+    fn assert_cargo_metadata_ok(repo: &Path) {
+        use cowshed_os::test_backstop::CommandBackstop as _;
+        let output =
+            std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+                .args([
+                    "metadata",
+                    "--no-deps",
+                    "--format-version",
+                    "1",
+                    "--offline",
+                ])
+                .current_dir(repo)
+                .output_bounded()
+                .expect("spawn cargo metadata");
+        assert!(
+            output.status.success(),
+            "cargo metadata failed in {}: {}",
+            repo.display(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn land_fast_forward_and_rebase_prune_orphaned_gitignored_manifest_dirs_for_cargo_workspace()
+     {
+        let lane = Lane::new("prune-ff-rebase");
+        let store_root = lane.store.shared();
+        seed_cargo_workspace_for_prune(&lane.lane);
+
+        let deleter = lane.unit("deleter");
+        let peer = lane.unit("peer");
+        commit_contents(&peer, "peer.txt", "peer\n", "peer work");
+
+        // Plant leftover gitignored build residue in both the land target and the peer shed.
+        for checkout in [&lane.lane, &peer] {
+            std::fs::create_dir_all(checkout.join("crates/gone/dist")).expect("create dist");
+            std::fs::write(checkout.join("crates/gone/dist/bundle.js"), "ignored")
+                .expect("write ignored dist");
+        }
+
+        run_git(&deleter, &["rm", "-q", "-r", "crates/gone"]);
+        run_git(&deleter, &["commit", "-q", "-m", "delete gone crate"]);
+        let deleter_head = git_oid(store_root, &deleter).await.expect("deleter head");
+
+        deliver_into(
+            &Lane::name("lane"),
+            &crate::git::GitRepository::from_root(store_root, &lane.lane),
+            NativeLandingSource {
+                mount: &deleter,
+                workspace: &Lane::name("deleter"),
+                branch: "cowshed/deleter",
+                head: &deleter_head,
+            },
+            "cowshed/lane",
+            LandPlan::Gated,
+            None,
+        )
+        .await
+        .expect("deliver_into lands deletion and prunes gitignored residue");
+
+        assert!(
+            !lane.lane.join("crates/gone").exists(),
+            "land fast-forward must prune orphaned gitignored-only crate dir"
+        );
+        assert_cargo_metadata_ok(&lane.lane);
+
+        let peer_head = git_oid(store_root, &peer).await.expect("peer head");
+        let onto = fetch_target_branch(store_root, &peer, &lane.lane, &Lane::name("lane"))
+            .await
+            .expect("fetch lane branch");
+        replay(store_root, &peer, &onto, &peer_head, ConflictEnd::Stop)
+            .await
+            .expect("rebase replays peer and prunes gitignored residue");
+
+        assert!(
+            !peer.join("crates/gone").exists(),
+            "rebase must prune orphaned gitignored-only crate dir"
+        );
+        assert!(peer.join("peer.txt").exists());
+        assert_cargo_metadata_ok(&peer);
+    }
+
+    #[tokio::test]
+    async fn land_fast_forward_and_rebase_keep_deleted_manifest_dir_with_unignored_wip() {
+        let lane = Lane::new("prune-keep-wip");
+        let store_root = lane.store.shared();
+        seed_cargo_workspace_for_prune(&lane.lane);
+
+        let deleter = lane.unit("deleter");
+        let peer = lane.unit("peer");
+        commit_contents(&peer, "peer.txt", "peer\n", "peer work");
+
+        for checkout in [&lane.lane, &peer] {
+            std::fs::create_dir_all(checkout.join("crates/gone/dist")).expect("create dist");
+            std::fs::write(checkout.join("crates/gone/dist/out.js"), "ignored")
+                .expect("write dist");
+            std::fs::write(checkout.join("crates/gone/notes.txt"), "user wip")
+                .expect("write unignored wip");
+        }
+
+        run_git(&deleter, &["rm", "-q", "-r", "crates/gone"]);
+        run_git(&deleter, &["commit", "-q", "-m", "delete gone crate"]);
+        let deleter_head = git_oid(store_root, &deleter).await.expect("deleter head");
+
+        deliver_into(
+            &Lane::name("lane"),
+            &crate::git::GitRepository::from_root(store_root, &lane.lane),
+            NativeLandingSource {
+                mount: &deleter,
+                workspace: &Lane::name("deleter"),
+                branch: "cowshed/deleter",
+                head: &deleter_head,
+            },
+            "cowshed/lane",
+            LandPlan::Gated,
+            None,
+        )
+        .await
+        .expect("deliver_into succeeds while preserving unignored WIP");
+        assert_eq!(
+            std::fs::read_to_string(lane.lane.join("crates/gone/notes.txt")).expect("target wip"),
+            "user wip"
+        );
+
+        let peer_head = git_oid(store_root, &peer).await.expect("peer head");
+        let onto = fetch_target_branch(store_root, &peer, &lane.lane, &Lane::name("lane"))
+            .await
+            .expect("fetch lane branch");
+        replay(store_root, &peer, &onto, &peer_head, ConflictEnd::Stop)
+            .await
+            .expect("rebase succeeds while preserving unignored WIP");
+        assert_eq!(
+            std::fs::read_to_string(peer.join("crates/gone/notes.txt")).expect("peer wip"),
+            "user wip"
+        );
+    }
+
+    #[tokio::test]
+    async fn rebase_continue_prunes_orphaned_gitignored_manifest_dir_after_conflict() {
+        let lane = Lane::new("prune-continue");
+        let store_root = lane.store.shared();
+        seed_cargo_workspace_for_prune(&lane.lane);
+        commit_contents(&lane.lane, "shared.txt", "a\n1\nx\n2\nb\n", "seed shared");
+
+        let unit = lane.unit("unit");
+        commit_contents(&unit, "shared.txt", "a\n1\nmine\n2\nb\n", "unit edit");
+        std::fs::create_dir_all(unit.join("crates/gone/dist")).expect("create dist");
+        std::fs::write(unit.join("crates/gone/dist/out.js"), "ignored").expect("write dist");
+
+        // Lane deletes the crate AND introduces a conflicting edit on shared.txt.
+        run_git(&lane.lane, &["rm", "-q", "-r", "crates/gone"]);
+        std::fs::write(lane.lane.join("shared.txt"), "a\n1\nlane\n2\nb\n")
+            .expect("write lane edit");
+        run_git(&lane.lane, &["add", "shared.txt"]);
+        run_git(
+            &lane.lane,
+            &["commit", "-q", "-m", "delete gone crate and edit shared"],
+        );
+
+        let head = git_oid(store_root, &unit).await.expect("unit head");
+        let onto = fetch_target_branch(store_root, &unit, &lane.lane, &Lane::name("lane"))
+            .await
+            .expect("fetch lane branch");
+        let stopped = replay(store_root, &unit, &onto, &head, ConflictEnd::Stop)
+            .await
+            .expect_err("shared.txt conflicts");
+        assert!(matches!(
+            stopped.fence_source(),
+            Some(FenceRefusal::ReplayStopped { .. })
+        ));
+        assert!(
+            unit.join("crates/gone/dist/out.js").exists(),
+            "orphaned dir must not be pruned before conflict resolution finishes"
+        );
+
+        std::fs::write(unit.join("shared.txt"), "a\n1\nlane\nmine\n2\nb\n")
+            .expect("resolve conflict");
+        let RebaseReport::Rebased { .. } =
+            resume_rebase(store_root, &unit, &Lane::name("unit"), Resume::Continue)
+                .await
+                .expect("continue finishes rebase and prunes orphaned dir")
+        else {
+            panic!("expected RebaseReport::Rebased");
+        };
+
+        assert!(
+            !unit.join("crates/gone").exists(),
+            "rebase --continue must prune orphaned gitignored-only crate dir"
+        );
+        assert_cargo_metadata_ok(&unit);
+    }
+
     #[test]
     fn each_head_fence_carries_the_head_it_observed() {
         let expected = GitOid::new("1".repeat(40)).unwrap();
@@ -14263,15 +15206,63 @@ mod rebase_recovery_tests {
         require_distinct_target(&Lane::name("unit"), &Lane::name("lane")).expect("its lane base");
     }
 }
-#[cfg(target_os = "macos")]
 #[async_trait]
 impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> {
+    fn share_other_build_wait(&mut self, wait: OtherBuildWait) {
+        self.other_builds = wait;
+    }
+    async fn prepare_clone_source(
+        &mut self,
+        source: &WorkspaceName,
+        destination: &WorkspaceName,
+        rename: bool,
+    ) -> Result<()> {
+        // This same clone resumed under its unfinished intent reads what its first attempt left:
+        // a rename's source refuses its own refresh, and recovery must not re-enter itself. Any
+        // other unfinished intent on the destination is the clone's own to refuse.
+        let resumed = crate::storage::recovery::LifecycleIntent::Fork {
+            source: source.clone(),
+            destination: destination.clone(),
+            rename,
+        };
+        if self
+            .lifecycle_intents
+            .get(destination)
+            .is_some_and(|record| record.completion.is_none() && record.operation == resumed)
+        {
+            return Ok(());
+        }
+        // A source that does not exist or is not mounted is left for the clone to refuse as it
+        // always has.
+        let Ok(current) = self.current(source).await else {
+            return Ok(());
+        };
+        let Ok(mount) = self.workspace_mount_path(source) else {
+            return Ok(());
+        };
+        if require_mounted_source(source, &current).is_err()
+            || self.current_mbx_targets(&mount).await?.is_some()
+        {
+            return Ok(());
+        }
+        Box::pin(self.refresh_build_state_for(
+            &current,
+            &mount,
+            super::build_volumes::Lent::Nothing,
+        ))
+        .await?;
+        Ok(())
+    }
     fn descriptor(&self) -> &ProjectDescriptor {
         &self.descriptor
     }
 
     fn job_lanes(&self) -> crate::resident::JobLanes {
         self.lanes.clone()
+    }
+
+    fn substrate(&self) -> Option<crate::api::dto::StoreSubstrate> {
+        Some(self.substrate.host().substrate())
     }
 
     fn release_intent_leases(&mut self) {
@@ -14371,12 +15362,23 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         self.snapshot(&current)
     }
 
-    async fn re_adopt(&mut self, options: AdoptOptions) -> Result<(WorkspaceSnapshot, ReAdoption)> {
+    async fn re_adopt(
+        &mut self,
+        mut options: AdoptOptions,
+    ) -> Result<(WorkspaceSnapshot, ReAdoption)> {
+        // The store, never a journal, says what a project is kept on: the named filesystem is
+        // checked here and recorded nowhere.
+        self.require_adopt_filesystem(options.filesystem.take())?;
+        self.require_substrate_operation(crate::api::dto::SubstrateOperation::ReAdopt)?;
         self.re_adopt_main(options).await
     }
 
-    async fn adopt(&mut self, options: AdoptOptions) -> Result<WorkspaceSnapshot> {
+    async fn adopt(&mut self, mut options: AdoptOptions) -> Result<WorkspaceSnapshot> {
         use crate::storage::lifecycle::LifecyclePlanner;
+        // The store, never a journal, says what a project is kept on: the named filesystem is
+        // checked here and recorded nowhere, so an adoption repeated with or without it finds
+        // the intent it journaled.
+        self.require_adopt_filesystem(options.filesystem.take())?;
         let store_root = &std::sync::Arc::clone(self.git.store_root());
         if options.re_adopt {
             return Err(CowshedError::internal(
@@ -14536,7 +15538,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                     timed_async(
                         "adopt",
                         "daemons",
-                        crate::inherited_daemons::macos::discard_in(
+                        crate::inherited_daemons::discard_in(
                             &stage.mount_point,
                             crate::capabilities::mint_daemon_states(
                                 &stage.mount_point,
@@ -14546,6 +15548,25 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                         ),
                     )
                     .await?;
+                    // The adopted copy's root Cargo target link, when it names a managed target: it
+                    // names the pre-cowshed checkout's, and main's first build places its own. Only
+                    // the copy's link goes, never the source checkout's or any payload. Adoption has
+                    // no recorded discovery to name nested Cargo workspaces' links before main's
+                    // first touch, so those stay for now (16_build_volumes.md, "Fork" step 4).
+                    if let Some(cache) =
+                        crate::storage::bootstrap::native::provisioned_build_cache()
+                    {
+                        Box::pin(timed_async(
+                            "adopt",
+                            "mbx-targets",
+                            crate::build_volume::managed_targets::drop_inherited_in(
+                                stage.mount_point.clone(),
+                                vec![crate::capabilities::RelPath::new("target")?],
+                                crate::build_volume::managed_targets::managed_root(&cache),
+                            ),
+                        ))
+                        .await?;
+                    }
                     let repository =
                         crate::git::GitRepository::from_root(store_root, &stage.mount_point);
                     // The image's volume is case-sensitive; the tree it was copied from may not be.
@@ -14707,6 +15728,14 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
             // It produced every byte the clone inherited, so it is what inherited links and the
             // Git identity resolve against — never main unless main is the source.
             let source_mount = self.workspace_mount_path(&source_name)?;
+            // The source's inherited managed-target links, from its recorded discovery: the clone
+            // drops them at mint so its first build places its own (16_build_volumes.md, "Fork"
+            // step 4). Taken before the capture, so the record is the source checkout's own. A
+            // replayed fork reads the record its first attempt refreshed: recovery replays it while
+            // opening the project, and refreshing the source from there re-enters that recovery.
+            let mbx_targets = self.clone_mbx_targets(&source_mount).await?;
+            let managed_root = crate::storage::bootstrap::native::provisioned_build_cache()
+                .map(|cache| crate::build_volume::managed_targets::managed_root(&cache));
             let repository_shape = if git_worktree {
                 crate::git::WorkspaceRepository::LinkedWorktree
             } else {
@@ -14780,7 +15809,9 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                                     ),
                                 )
                                 .await?;
-                                readying.advise_fork_compaction(prepared.as_ref(), &project_root);
+                                readying
+                                    .advise_fork_compaction(prepared.as_ref(), &project_root)
+                                    .await;
                                 Ok(prepared)
                             }
                         },
@@ -14826,7 +15857,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                         timed_async(
                             "fork",
                             "daemons",
-                            crate::inherited_daemons::macos::discard_in(
+                            crate::inherited_daemons::discard_in(
                                 &stage.mount_point,
                                 crate::capabilities::mint_daemon_states(
                                     &stage.mount_point,
@@ -14836,6 +15867,18 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                             ),
                         )
                         .await?;
+                        if let Some(managed_root) = managed_root.clone() {
+                            Box::pin(timed_async(
+                                "fork",
+                                "mbx-targets",
+                                crate::build_volume::managed_targets::drop_inherited_in(
+                                    stage.mount_point.clone(),
+                                    mbx_targets.clone(),
+                                    managed_root,
+                                ),
+                            ))
+                            .await?;
+                        }
                         timed_async(
                             "fork",
                             "build-volume-seed",
@@ -15053,6 +16096,8 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                     )
                     .await?;
                 require_lost_groups_released(&source, &stopped, "rename").await?;
+                self.clean_retired_mount(&source, &format!("cowshed mv {source} {destination}"))
+                    .await?;
                 let source_incarnation = self.clone_source_incarnation(&current).await?;
                 self.commitments
                     .record(CommitmentDraft::Fork {
@@ -15144,6 +16189,10 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
             } else {
                 let (grants, reservation) = self.destination_grants(&destination, resuming).await?;
                 let source_mount = self.workspace_mount_path(&source)?;
+                // As a fork's: the source's recorded managed-target links, dropped at mint.
+                let mbx_targets = self.clone_mbx_targets(&source_mount).await?;
+                let managed_root = crate::storage::bootstrap::native::provisioned_build_cache()
+                    .map(|cache| crate::build_volume::managed_targets::managed_root(&cache));
                 let grants = if reservation.is_some() {
                     inherited_developer_read_grants(source_mount.clone(), crate::developer_links::PackageStores::from_home(&self.home)?, grants).await?
                 } else {
@@ -15232,7 +16281,9 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                                         ),
                                     )
                                     .await?;
-                                    readying.advise_fork_compaction(prepared.as_ref(), &project_root);
+                                    readying
+                                    .advise_fork_compaction(prepared.as_ref(), &project_root)
+                                    .await;
                                     Ok(prepared)
                                 }
                             },
@@ -15245,7 +16296,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                         },
                         move |stage, prepared| async move {
                             crate::inherited_git_locks::discard_in(&stage.mount_point).await?;
-                            crate::inherited_daemons::macos::discard_in(
+                            crate::inherited_daemons::discard_in(
                                 &stage.mount_point,
                                 crate::capabilities::mint_daemon_states(
                                     &stage.mount_point,
@@ -15254,6 +16305,14 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                                 )?,
                             )
                             .await?;
+                            if let Some(managed_root) = managed_root.clone() {
+                                Box::pin(crate::build_volume::managed_targets::drop_inherited_in(
+                                    stage.mount_point.clone(),
+                                    mbx_targets.clone(),
+                                    managed_root,
+                                ))
+                                .await?;
+                            }
                             build_volumes
                                 .finish_fork(
                                     prepared?,
@@ -15383,6 +16442,10 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                     .map_err(native_storage_error)?;
                 self.finish_retirement(current, CheckoutNxCheck::CloseRecorded, lock)
                     .await?;
+                // The source is retired, so its mount's mbx state goes with it, as every
+                // retirement's does; a failure leaves the rename journaled for its replay.
+                self.clean_retired_mount(&source, &format!("cowshed mv {source} {destination}"))
+                    .await?;
             }
             self.complete_lifecycle_intent(
                 &destination,
@@ -15434,6 +16497,8 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                 "choose a different destination name",
             ));
         }
+        self.prepare_clone_source(&source, &destination, true)
+            .await?;
         self.clone_for_rename(source, destination, ClonePurpose::Rename)
             .await
     }
@@ -15496,17 +16561,14 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
             let prepare_record = record.clone();
             let prepare_source = source.clone();
             let prepare_destination = destination.clone();
-            crate::storage::lifecycle::dispatch_blocking(move || {
+            self.rewrite_record_locked(&main, move || {
                 prepare_detached_checkout_relocation(
                     &prepare_record,
                     &prepare_source,
                     &prepare_destination,
                 )
             })
-            .await
-            .map_err(|error| {
-                CowshedError::internal(format!("detached checkout move task failed: {error}"))
-            })??;
+            .await??;
 
             self.rebind_checkout(&destination)?;
             let current = self.current(&main).await?;
@@ -15514,16 +16576,12 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                 .ensure_mounted(&current.derived.workspace, MountIntent { browse: false })
                 .await
                 .map_err(native_storage_error)?;
-            self.advance_gateway_revision(&current).await?;
             let mounted_record = self.checkout_record()?;
             let mounted_destination = destination.clone();
-            crate::storage::lifecycle::dispatch_blocking(move || {
+            self.rewrite_record_locked(&main, move || {
                 mounted_record.rewrite_project_root(&mounted_destination)
             })
-            .await
-            .map_err(|error| {
-                CowshedError::internal(format!("checkout record task failed: {error}"))
-            })?
+            .await?
             .map_err(native_integrity_error)?;
             self.repair_workspace_records(&destination).await?;
             self.ensure_supervisor(&main).await?;
@@ -15535,11 +16593,10 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         // failing here costs nothing but a refusal.
         let rewrite_record = record.clone();
         let rewrite_destination = destination.clone();
-        crate::storage::lifecycle::dispatch_blocking(move || {
+        self.rewrite_record_locked(&main, move || {
             rewrite_record.rewrite_project_root(&rewrite_destination)
         })
-        .await
-        .map_err(|error| CowshedError::internal(format!("checkout record task failed: {error}")))?
+        .await?
         .map_err(native_integrity_error)?;
 
         if let Err(error) = self
@@ -15549,10 +16606,11 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
             // The tree never moved, so the only thing to undo is the record.
             let rollback = record.clone();
             let rollback_source = source.clone();
-            let _ = crate::storage::lifecycle::dispatch_blocking(move || {
-                rollback.rewrite_project_root(&rollback_source)
-            })
-            .await;
+            let _ = self
+                .rewrite_record_locked(&main, move || {
+                    rollback.rewrite_project_root(&rollback_source)
+                })
+                .await;
             return Err(error);
         }
 
@@ -15751,7 +16809,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
             .map_err(native_integrity_error)?
             .image()
             .to_owned();
-        if H::HAS_PHYSICAL_VOLUMES {
+        if self.substrate.host().has_physical_volumes() {
             let named = self
                 .substrate
                 .host()
@@ -15773,7 +16831,9 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
 
     async fn make_media_room(&mut self, demand: crate::media_room::AttachDemand) {
         use crate::media_room::{Demand, Keep, make_room};
-        if !H::HAS_PHYSICAL_VOLUMES || (demand.fresh == 0 && demand.workspaces.is_empty()) {
+        if !self.substrate.host().has_physical_volumes()
+            || (demand.fresh == 0 && demand.workspaces.is_empty())
+        {
             return;
         }
         // A named workspace mounted at its path attaches nothing. The mount table is one
@@ -15824,19 +16884,16 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
     }
 
     async fn attach(&mut self, workspace: WorkspaceName, options: AttachOptions) -> Result<()> {
-        use crate::storage::lifecycle::{MountIntent, Substrate};
+        use crate::storage::lifecycle::MountIntent;
         self.validate_binding().await?;
         let current = self.current(&workspace).await?;
-        let was_detached = matches!(
-            current.derived.mount_state,
-            crate::storage::lifecycle::MountState::Detached
-        );
         if is_git_worktree(&current.metadata) {
             self.require_main_mounted_for_git_worktree(&workspace)
                 .await?;
         }
-        self.substrate
-            .ensure_mounted(
+        let settled = self
+            .substrate
+            .ensure_attached(
                 &current.derived.workspace,
                 MountIntent {
                     browse: options.browse,
@@ -15847,9 +16904,12 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         // An attach of a mounted workspace attaches nothing (02_workspaces.md, "`cowshed attach` /
         // `cowshed detach`"): its supervisor is for the verbs that run work there, and one of
         // another build still draining its jobs refuses those, never an attach or a `path`.
-        if was_detached {
-            self.advance_gateway_revision(&current).await?;
-            self.ensure_supervisor(&workspace).await?;
+        if matches!(settled, crate::storage::apfs::MountSettled::Attached(_)) {
+            let settled = self.current(&workspace).await?;
+            if settled.derived.workspace.incarnation() != current.derived.workspace.incarnation() {
+                return Err(replaced_while_settling(&workspace));
+            }
+            self.ensure_supervisor_for(settled).await?;
         }
         // `observed` is where the caller actually stands, which is the only evidence that a
         // hand-moved checkout produces. Repairing against `descriptor.git_root` instead would
@@ -15864,6 +16924,9 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         // operator to, so the whole record is repaired here rather than the remote alone — a hint
         // that names a command which cannot fix the condition it names is worse than no hint.
         let attached = self.current(&workspace).await?;
+        if attached.derived.workspace.incarnation() != current.derived.workspace.incarnation() {
+            return Err(replaced_while_settling(&workspace));
+        }
         let main_mount = self.workspace_mount_path(&main_name())?;
         let project_root = self.descriptor.git_root.clone();
         self.repair_one_workspace_record(&attached, &workspace, &main_mount, &project_root)
@@ -15935,6 +16998,14 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         volume: crate::api::dto::ResizeVolume,
     ) -> Result<crate::api::dto::ResizeResult> {
         use crate::storage::lifecycle::Substrate;
+        self.require_substrate_operation(match volume {
+            crate::api::dto::ResizeVolume::Workspace => {
+                crate::api::dto::SubstrateOperation::ResizeWorkspace
+            }
+            crate::api::dto::ResizeVolume::Build => {
+                crate::api::dto::SubstrateOperation::ResizeBuildVolume
+            }
+        })?;
         self.validate_binding().await?;
         let requested = parse_capacity(&capacity)?;
         let current = self.current(&workspace).await?;
@@ -15994,6 +17065,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         workspace: WorkspaceName,
     ) -> Result<crate::api::dto::DefragmentResult> {
         use crate::storage::lifecycle::Substrate;
+        self.require_substrate_operation(crate::api::dto::SubstrateOperation::DefragmentWorkspace)?;
         self.validate_binding().await?;
         // An inspecting opening must not race the original creator, which may hold its source
         // image lock rather than this destination's lock. Retain the existing intent lease
@@ -16112,6 +17184,140 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
     }
 
     /// Delete the Nx state on the workspace's build volume (16_build_volumes.md, "Clearing a
+    /// Replace the workspace's build volume with what a fork of its target is given now
+    /// (16_build_volumes.md, "Reseed"). The recorded fork parent is the target unless its
+    /// canonical image is gone, in which case main supplies only the build state. It refuses
+    /// running work instead of stopping it; nothing of the target is stopped.
+    async fn reseed(&mut self, workspace: WorkspaceName) -> Result<crate::api::dto::ReseedResult> {
+        self.validate_binding().await?;
+        if workspace.is_main() {
+            return Err(super::build_volumes::main_reseed_refusal());
+        }
+        // A land or removal of the workspace refuses the reseed by name, and the reseed them.
+        let _land_lease = super::land_lease::take(
+            &self.layout.project().sessions,
+            workspace.as_str(),
+            super::land_lease::Holding::Reseed,
+        )?;
+        let current = self.current(&workspace).await?;
+        let mounted = |current: &NativeWorkspace| {
+            matches!(
+                current.derived.mount_state,
+                crate::storage::lifecycle::MountState::Mounted { .. }
+            )
+        };
+        if !mounted(&current) {
+            return Err(CowshedError::conflict(
+                format!("workspace {workspace} is detached, so its build link cannot be read"),
+                format!("cowshed attach {workspace}, then retry `cowshed reseed {workspace}`"),
+            ));
+        }
+        let fork_parent = current
+            .metadata
+            .info_snapshot
+            .forked_from
+            .clone()
+            .unwrap_or_else(WorkspaceName::main);
+        use super::build_volumes::{
+            Owner, ReseedParent, require_reseed_mount, select_reseed_target,
+        };
+        let parent = match self.current(&fork_parent).await {
+            Ok(parent) => Ok(ReseedParent::Published {
+                owner: Owner {
+                    name: fork_parent.clone(),
+                    incarnation: parent.derived.workspace.incarnation().clone(),
+                },
+                mount: parent.derived.mount_state,
+            }),
+            Err(error) if !fork_parent.is_main() && error.code == ErrorCode::NotFound => {
+                // A published lookup also excludes pending images. Read canonical evidence before
+                // deciding whether the parent is absent.
+                let host = self.substrate.shared_host();
+                let repo = self.descriptor.repo_id.clone();
+                let name = fork_parent.clone();
+                crate::storage::lifecycle::dispatch_blocking(move || {
+                    host.canonical_metadata(&repo, &name)
+                })
+                .await
+                .map_err(|error| {
+                    CowshedError::internal(format!("reseed parent metadata task failed: {error}"))
+                })?
+                .map_err(native_storage_error)
+                .map(|record| match record {
+                    Some(_) => ReseedParent::Unpublished,
+                    None => ReseedParent::Absent,
+                })
+            }
+            Err(error) => Err(error),
+        };
+        let (target_owner, missing_fork_parent) =
+            match select_reseed_target(&workspace, &fork_parent, parent)? {
+                Some(owner) => (owner, None),
+                None => {
+                    let main = WorkspaceName::main();
+                    let snapshot = self.current(&main).await?;
+                    require_reseed_mount(&workspace, &main, &snapshot.derived.mount_state)?;
+                    (
+                        Owner {
+                            name: main,
+                            incarnation: snapshot.derived.workspace.incarnation().clone(),
+                        },
+                        Some(fork_parent),
+                    )
+                }
+            };
+        let target = target_owner.name.clone();
+        let checkout = self.workspace_mount_path(&workspace)?;
+        let target_checkout = self.workspace_mount_path(&target)?;
+        let volumes = self.build_volumes()?;
+        // Only a project without mbx pairs mtime-judged Cargo units with the workspace's sources;
+        // the enumeration runs a job, so it comes before the reseed claims the volume.
+        let mbx = volumes
+            .state_of(&target_checkout)?
+            .is_some_and(|(_, state)| state.mbx.is_some());
+        let paths = if mbx {
+            super::build_volumes::SourcePaths::default()
+        } else {
+            self.source_paths(&workspace, &checkout).await?
+        };
+        let target_lock = self
+            .layout
+            .canonical_image(&target)
+            .map_err(native_integrity_error)?
+            .lock()
+            .to_owned();
+        let replaced = self.replaced_workspace(
+            workspace.clone(),
+            current.derived.workspace.incarnation().clone(),
+        )?;
+        let reseeded = volumes
+            .reseed_workspace(super::build_volumes::ReseedPlan {
+                workspace: replaced,
+                target: target_owner,
+                target_checkout,
+                target_lock,
+                paths,
+            })
+            .await?;
+        let count = |count: usize| u64::try_from(count).unwrap_or(u64::MAX);
+        Ok(crate::api::dto::ReseedResult {
+            workspace,
+            target,
+            missing_fork_parent,
+            cloned_from: reseeded.cloned_from.to_string(),
+            previous_volume: reseeded.previous.to_string(),
+            previous_bytes: reseeded.previous_bytes,
+            volume: reseeded.volume.to_string(),
+            source_mtimes: reseeded.source_mtimes.map(|harmonized| {
+                crate::api::dto::ReseedSourceMtimes {
+                    examined: count(harmonized.examined),
+                    advanced: count(harmonized.advanced),
+                    compared: count(harmonized.compared),
+                    republished: count(harmonized.republished),
+                }
+            }),
+        })
+    }
     /// checkout's Nx state"). It refuses running work instead of stopping it.
     async fn clear_nx_state(
         &mut self,
@@ -16289,7 +17495,8 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         }
         // Old build state a refresh moved aside and did not live to delete (`discard`): gc is
         // the verb that waits for it, saying what it deletes.
-        for workspace in self.authoritative().await? {
+        let authoritative = self.authoritative().await?;
+        for workspace in &authoritative {
             if !matches!(
                 workspace.derived.mount_state,
                 crate::storage::lifecycle::MountState::Mounted { .. }
@@ -16324,13 +17531,33 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                 )
             })?;
         }
+        let mut live_or_pending: std::collections::BTreeSet<WorkspaceName> = authoritative
+            .iter()
+            .map(|workspace| workspace.derived.workspace.name().clone())
+            .collect();
+        live_or_pending.extend(
+            self.pending_metadata()
+                .await?
+                .into_iter()
+                .map(|(_, metadata)| metadata.workspace),
+        );
+        live_or_pending.extend(
+            self.lifecycle_intents
+                .records()
+                .filter(|(_, record)| record.completion.is_none())
+                .map(|(workspace, _)| workspace.clone()),
+        );
+        let mut retired_ledgers = std::collections::BTreeSet::new();
         // Host-side state goes before the image does here too, for the same reason retirement
         // orders it that way: an image `gc` has already deleted leaves no authority to clean up
         // what it left behind in main. The authority is the retired image's own revalidated
         // sidecar — never the observation that a registered worktree's path is missing, which is
         // also what a merely detached workspace looks like.
         for candidate in plan.candidates() {
-            if !matches!(candidate.reason(), StorageGcReason::RetiredWorkspace) {
+            if !matches!(
+                candidate.reason(),
+                StorageGcReason::RetiredWorkspace | StorageGcReason::OrphanSessionImage
+            ) {
                 continue;
             }
             let Ok(metadata) =
@@ -16338,10 +17565,61 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
             else {
                 continue;
             };
-            if metadata.info_snapshot.git_worktree {
+            if matches!(candidate.reason(), StorageGcReason::RetiredWorkspace)
+                && metadata.info_snapshot.git_worktree
+            {
                 self.unregister_workspace_in_main(&metadata.workspace, true)
                     .await?;
             }
+            if !live_or_pending.contains(&metadata.workspace) {
+                retired_ledgers.insert(metadata.workspace);
+            }
+        }
+        for workspace in retired_ledgers {
+            if !self.claim_intent_lease(&workspace)? {
+                continue;
+            }
+            let socket = super::supervisor_socket::socket_path(
+                self.descriptor.storage.store(),
+                &self.descriptor.repo_id,
+                &workspace,
+            );
+            let lease = match super::supervisor_socket::lease_unserved(&socket) {
+                Ok(Some(lease)) => Some(lease),
+                Ok(None) => None,
+                Err(error) => {
+                    cowshed_os::eprintln!(
+                        "cowshed: gc kept retired workspace {workspace}'s ledger: {}",
+                        error.message
+                    );
+                    None
+                }
+            };
+            if let Some(_lease) = lease {
+                let ledger = super::job_groups::ledger_path(&socket);
+                let taken = ledger.clone();
+                match crate::storage::lifecycle::dispatch_blocking(move || {
+                    super::job_groups::take_lost(&taken, LOST_JOB_GRACE)
+                })
+                .await
+                {
+                    Ok(Ok(recovered)) if !recovered.unresolved.is_empty() => cowshed_os::eprintln!(
+                        "cowshed: gc kept retired workspace {workspace}'s ledger {}: {} unresolved process group(s) remain",
+                        ledger.display(),
+                        recovered.unresolved.len()
+                    ),
+                    Ok(Ok(_)) => {}
+                    Ok(Err(error)) => cowshed_os::eprintln!(
+                        "cowshed: gc kept retired workspace {workspace}'s ledger {}: {error}",
+                        ledger.display()
+                    ),
+                    Err(error) => cowshed_os::eprintln!(
+                        "cowshed: gc kept retired workspace {workspace}'s ledger {}: {error}",
+                        ledger.display()
+                    ),
+                }
+            }
+            self.intent_leases.release(&workspace);
         }
         // An abandon bundle is deleted only once main's repository keeps every tip it advertises:
         let report = timed_async("gc", "substrate", self.substrate.execute_gc(plan))
@@ -16400,6 +17678,34 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
             .collect())
     }
 
+    async fn require_main_unheld(&mut self) -> Result<()> {
+        let main = WorkspaceName::main();
+        let mounted = match self.current(&main).await {
+            Ok(current) => matches!(
+                current.derived.mount_state,
+                crate::storage::lifecycle::MountState::Mounted { .. }
+            ),
+            // A restore's retry once main retired: no mount is left to leave.
+            Err(error) if error.code == ErrorCode::NotFound => false,
+            Err(error) => return Err(error),
+        };
+        if !mounted {
+            return Ok(());
+        }
+        let checkout = self.descriptor.git_root.clone();
+        let retained = pre_cowshed_path(&checkout)?;
+        leave_mount_to(&checkout, "main's mount", "the retained checkout", || {
+            Ok(retained)
+        })?;
+        // As every retiring verb asks (`require_mount_unheld_before_stop`): the keeper's starts
+        // stopped first, the serving supervisor exempt.
+        self.stop_nx_keeper(&main).await?;
+        let supervisor = self.serving_supervisor(&main).await?;
+        match self.mount_held(&main, &checkout, supervisor).await? {
+            Some(held) => Err(held.unadopt_refusal(&checkout, &super::mount_activity::invokers())),
+            None => Ok(()),
+        }
+    }
     /// The purge's last word on the trash: the abandon bundles are the only copy of their commits,
     /// and the purge's `--abandon` authorizes deleting them (01_storage.md, "Retention").
     async fn delete_abandon_bundles(&mut self) -> Result<Vec<PathBuf>> {
@@ -16458,10 +17764,13 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         let required_size = requested_port_block_size(&delta, revoke)?;
         refuse_linux_loopback_any(&delta)?;
         delta.service_ports = None;
-        let previous_block = current.metadata.grants.port_block.ok_or_else(|| {
-            CowshedError::integrity("workspace has no port block", "cowshed doctor --json")
-        })?;
-        let growth_size = required_size.filter(|size| *size > previous_block.size());
+        let previous_block = current.metadata.grants.port_block;
+        let growth_size = match (required_size, previous_block) {
+            (Some(size), Some(block)) => (size > block.size()).then_some(size),
+            // Capacity is ports of a block: a workspace that records none has none to grow.
+            (Some(_), None) => return Err(no_port_block("grow service-port capacity")),
+            (None, _) => None,
+        };
         // Port authority changes require an idle workspace. The actor rejects a busy
         // request atomically, without queuing it or stopping any existing workload.
         let port_lease = if growth_size.is_some() {
@@ -16534,7 +17843,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                         normalize_grant_delta(&mut delta, revoke)?;
                         let previous = current.metadata.grants.clone();
                         if let Some(block) = replacement_block {
-                            if previous.port_block != Some(previous_block)
+                            if previous.port_block != previous_block
                                 || previous.retained_port_blocks != previous_retained_blocks
                             {
                                 return Err(CowshedError::conflict(
@@ -16737,9 +18046,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
             .metadata
             .grants
             .port_block
-            .ok_or_else(|| {
-                CowshedError::integrity("workspace has no port block", "cowshed doctor --json")
-            })?
+            .ok_or_else(|| no_port_block("assign a port slot"))?
             .size();
         let block = crate::metadata::PortBlock::new(base, size)
             .map_err(|error| CowshedError::usage(error.to_string(), "choose another slot"))?;
@@ -16785,18 +18092,51 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                 "choose an unassigned workspace slot",
             )
         })?;
-        let mut metadata = current.metadata;
-        retain_port_authority(&mut metadata.grants, block);
-        metadata.grants.revision = metadata
-            .grants
-            .revision
-            .checked_add(1)
-            .ok_or_else(|| CowshedError::internal("grant revision overflow"))?;
+        // Every grants writer rewrites the record under the image lock, from the record as it
+        // stands then: an attach advancing the revision meanwhile is kept, and a port change the
+        // reservation above did not see refuses.
+        let previous = current.metadata.grants;
+        let incarnation = current.metadata.workspace_incarnation;
+        let lock_path = self
+            .layout
+            .canonical_image(&workspace)
+            .map_err(native_integrity_error)?
+            .lock()
+            .to_owned();
         let image = current.image;
-        crate::storage::lifecycle::dispatch_blocking(move || metadata.write_for_image(&image))
+        self.substrate
+            .dispatch_with_image_lock(
+                lock_path,
+                crate::api::held_lock::LockHolding::of(
+                    crate::api::held_lock::LockOperation::Grant,
+                    &workspace,
+                ),
+                move || -> Result<()> {
+                    let mut metadata =
+                        crate::metadata::DetachedWorkspaceMetadata::read_for_image(&image)
+                            .map_err(native_integrity_error)?;
+                    if metadata.workspace_incarnation != incarnation
+                        || metadata.grants.port_block != previous.port_block
+                        || metadata.grants.retained_port_blocks != previous.retained_port_blocks
+                    {
+                        return Err(CowshedError::conflict(
+                            "workspace port allocation changed during its slot assignment",
+                            "assign the slot again",
+                        ));
+                    }
+                    retain_port_authority(&mut metadata.grants, block);
+                    metadata.grants.revision = metadata
+                        .grants
+                        .revision
+                        .checked_add(1)
+                        .ok_or_else(|| CowshedError::internal("grant revision overflow"))?;
+                    metadata
+                        .write_for_image(&image)
+                        .map_err(native_integrity_error)
+                },
+            )
             .await
-            .map_err(|error| CowshedError::internal(error.to_string()))?
-            .map_err(native_integrity_error)?;
+            .map_err(native_storage_error)??;
         if self.supervisors.contains_key(&workspace) {
             drop(self.stop_supervisor(&workspace).await?);
             self.ensure_supervisor(&workspace).await?;
@@ -16818,7 +18158,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         if let Some(expected) = options.expected_workspace_incarnation.as_ref() {
             Self::require_exact_incarnation(&current, expected)?;
         }
-        if let Some(resume) = options.resume {
+        if let Some(resume) = Resume::of(&options)? {
             let root = current_snapshot_mount(self, &current)?;
             return resume_rebase(store_root, &root, &workspace, resume).await;
         }
@@ -17042,7 +18382,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                         timed_async(
                             "land",
                             "source-paths",
-                            self.land_source_paths(&workspace, &source_mount),
+                            self.source_paths(&workspace, &source_mount),
                         )
                         .await?,
                     )
@@ -17113,7 +18453,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         .await;
         drop(ref_lock);
         if let Some(turn) = ref_turn {
-            turn.end(match &delivered {
+            let _ = turn.end(match &delivered {
                 Ok(()) => format!("delivered {source_head}"),
                 Err(error) => format!("refused: {}", error.message),
             });
@@ -17227,6 +18567,19 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                     "cowshed: landed {source_head} on {target_branch}; workspace {workspace} was already gone, so the land had nothing left to retire: {}",
                     gone.message
                 ),
+                // Gone after a failure late in its retirement (the mbx clean, say) is retired: the
+                // journaled retirement finishes at `cowshed rm`, as the folds below are judged.
+                Err(failed)
+                    if self
+                        .current(&workspace)
+                        .await
+                        .is_err_and(|gone| gone.code == ErrorCode::NotFound) =>
+                {
+                    cowshed_os::eprintln!(
+                        "cowshed: landed {source_head} on {target_branch} and retired {workspace}, though its retirement then failed ({}); cowshed rm {workspace} finishes it",
+                        failed.message
+                    );
+                }
                 Err(kept) => {
                     return Err(kept.reworded(|message| {
                         format!(
@@ -17319,7 +18672,15 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         if tokio::fs::try_exists(&root).await.map_err(|error| {
             CowshedError::environment_missing(error.to_string(), "check cache permissions")
         })? {
-            let mut command = crate::git::sandboxed_git_command_at(self.git.store_root(), &root)?;
+            let store_root = self.git.store_root().to_path_buf();
+            let mirror_root = root.clone();
+            let mut command = tokio::task::spawn_blocking(move || {
+                crate::git::sandboxed_git_command_at(&store_root, &mirror_root)
+            })
+            .await
+            .map_err(|error| {
+                CowshedError::internal(format!("mirror git build task failed: {error}"))
+            })??;
             command.args(["fetch", "--prune", "--progress", "origin"]);
             transfer_mirror("update mirror", command, &root).await?;
         } else {
@@ -17330,7 +18691,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
             tokio::fs::create_dir_all(&parent).await.map_err(|error| {
                 CowshedError::environment_missing(error.to_string(), "check cache permissions")
             })?;
-            let mut command = std::process::Command::new("git");
+            let mut command = std::process::Command::new(crate::git::resolved_git_program());
             command
                 .args(["clone", "--mirror", "--progress", url.as_str()])
                 .arg(&root);
@@ -17556,7 +18917,8 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         match crate::doctor::probe("pending-publication", self.pending_metadata()).await {
             Ok(pending) => {
                 for (image, metadata) in pending {
-                    if H::HAS_PHYSICAL_VOLUMES && !metadata.workspace.is_main() {
+                    if self.substrate.host().has_physical_volumes() && !metadata.workspace.is_main()
+                    {
                         pending_extent_images.push((metadata.workspace.clone(), image.clone()));
                     }
                     let (message, hint) = if abandoned.contains(&image) {
@@ -18119,7 +19481,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
             .collect::<Vec<_>>();
         // Explicit diagnostics count every physical source and build seed; the fork admission
         // walk is separately capped at 7141 and never substitutes a source-only estimate.
-        if H::HAS_PHYSICAL_VOLUMES {
+        if self.substrate.host().has_physical_volumes() {
             let mut images = companion_images
                 .iter()
                 .map(|(name, image)| {
@@ -18572,7 +19934,38 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
     }
 }
 
-#[cfg(target_os = "macos")]
+/// Move this process's working directory off the mount at `mount` (`what`, in a refusal) when it
+/// stands there, to the directory `to` gives (`to_what`): the directory a verb was invoked from is
+/// no hold of the workspace the verb retires, detaches or moves (02_workspaces.md, "Holders cowshed
+/// does not run"). Anything else of this process's there, an open file, still holds the mount, and
+/// the census names it. A working directory the kernel cannot name (removed under it, or
+/// unreadable) is left as it is: the census asks this process like any other and names whatever it
+/// holds.
+fn leave_mount_to(
+    mount: &Path,
+    what: &str,
+    to_what: &str,
+    to: impl FnOnce() -> Result<PathBuf>,
+) -> Result<()> {
+    let Ok(here) = std::env::current_dir() else {
+        return Ok(());
+    };
+    if !here.starts_with(mount) {
+        return Ok(());
+    }
+    let to = to()?;
+    std::env::set_current_dir(&to).map_err(|error| {
+        CowshedError::environment_missing(
+            format!(
+                "cannot move this process's working directory {} off {what} to {to_what} {}: {error}",
+                here.display(),
+                to.display()
+            ),
+            format!("run the command from outside {}", mount.display()),
+        )
+    })
+}
+
 async fn binding_from_git(
     git: &crate::git::GitRepository,
     requested_repo_id: Option<&RepoId>,
@@ -18581,7 +19974,6 @@ async fn binding_from_git(
     binding_from_remotes(&remotes, requested_repo_id)
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn binding_from_remotes(
     remotes: &[crate::git::RemoteUrl],
     requested_repo_id: Option<&RepoId>,
@@ -18709,7 +20101,6 @@ fn binding_from_remotes(
 /// an SSH login name. The recorded URL keys a fetch route (`workspace_git_fetch`), and Git rewrites
 /// a URL only when it starts with the recorded one, so the login that addresses the server's
 /// account stays. An HTTPS username can itself be a token, and a password always is one.
-#[cfg(any(target_os = "macos", test))]
 fn persistable_remote_url(value: &Path) -> Option<String> {
     let value = value.to_str()?;
     let suffix = value
@@ -18733,7 +20124,6 @@ fn persistable_remote_url(value: &Path) -> Option<String> {
     Some(format!("{scheme}://{authority}/{path}"))
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn binding_integrity_error(error: impl std::fmt::Display) -> CowshedError {
     CowshedError::integrity(error.to_string(), "repair the repository binding")
 }
@@ -18766,7 +20156,6 @@ async fn read_workspace_marker(path: &Path) -> Result<Option<crate::metadata::Wo
     .map_err(native_integrity_error)
 }
 
-#[cfg(target_os = "macos")]
 fn prepare_detached_checkout_relocation(
     record: &crate::checkout::CheckoutRecord,
     source: &Path,
@@ -18828,7 +20217,6 @@ fn prepare_detached_checkout_relocation(
 }
 
 /// What a workspace marker tells an opening controller about the project it belongs to.
-#[cfg(target_os = "macos")]
 struct WorkspaceOrigin {
     repo_id: RepoId,
     workspace: WorkspaceName,
@@ -18838,7 +20226,6 @@ struct WorkspaceOrigin {
     project_root: PathBuf,
 }
 
-#[cfg(target_os = "macos")]
 async fn workspace_origin_from_marker(project_root: &Path) -> Result<Option<WorkspaceOrigin>> {
     let Some(marker) = read_workspace_marker(project_root).await? else {
         return Ok(None);
@@ -18895,7 +20282,6 @@ async fn workspace_origin_from_marker(project_root: &Path) -> Result<Option<Work
 /// through a marker naming an identity it recorded as former, and refusing that would refuse to open
 /// the very project the change produced. The workspace name and its random incarnation still have to
 /// match a live storage fact exactly, so a marker from some other workspace is still refused.
-#[cfg(target_os = "macos")]
 fn validate_workspace_origin_against_inventory(
     origin: &WorkspaceOrigin,
     owned_repo_ids: &OwnedRepoIds,
@@ -18957,7 +20343,6 @@ fn names_one_root(recorded: &Path, observed: &Path) -> bool {
 ///
 /// `Ok(None)` means the binding already matches (or the caller opened for the identity change,
 /// where the recorded pairing is about to be superseded and must not block its own supersession).
-#[cfg(any(target_os = "macos", test))]
 fn reconcile_binding_with_remotes(
     binding: &RepositoryBinding,
     remotes: &[crate::git::RemoteUrl],
@@ -19040,7 +20425,6 @@ fn reconcile_binding_with_remotes(
 /// path, a backup clone), an identity this binding already holds or once held, and a URL any other
 /// adopted project binds are refused: a fetch URL routes to exactly one clone
 /// (`workspace_git_fetch`), so no two bindings may share a route.
-#[cfg(any(target_os = "macos", test))]
 fn bind_remote(
     binding: &RepositoryBinding,
     remotes: &[crate::git::RemoteUrl],
@@ -19135,57 +20519,45 @@ pub async fn bind_remote_identity(
     descriptor: &ProjectDescriptor,
     remote_name: &str,
 ) -> Result<crate::api::IdentityReport> {
-    #[cfg(target_os = "macos")]
-    {
-        let layout =
-            crate::storage::StorageLayout::new(descriptor.storage.store(), &descriptor.repo_id)
-                .map_err(native_integrity_error)?;
-        let binding = read_persisted_binding(&layout).await?.ok_or_else(|| {
-            CowshedError::integrity(
-                format!("project {} has no repository binding", descriptor.repo_id),
-                "cowshed doctor --json",
-            )
-        })?;
-        let remotes = crate::git::GitRepository::from_root(
-            descriptor.storage.roots().shared_store(),
-            &*descriptor.git_root,
+    let layout =
+        crate::storage::StorageLayout::new(descriptor.storage.store(), &descriptor.repo_id)
+            .map_err(native_integrity_error)?;
+    let binding = read_persisted_binding(&layout).await?.ok_or_else(|| {
+        CowshedError::integrity(
+            format!("project {} has no repository binding", descriptor.repo_id),
+            "cowshed doctor --json",
         )
-        .remotes()
-        .await?;
-        let store = descriptor.storage.store().to_path_buf();
-        let project = descriptor.repo_id.clone();
-        let others =
-            crate::storage::lifecycle::dispatch_blocking(move || other_bindings(&store, &project))
-                .await
-                .map_err(|error| CowshedError::internal(error.to_string()))??;
-        let (identity, updated) = bind_remote(&binding, &remotes, remote_name, &others)?;
-        let added = updated.is_some();
-        let binding = match updated {
-            Some(updated) => {
-                persist_binding(&layout, &updated).await?;
-                updated
-            }
-            None => binding,
-        };
-        Ok(crate::api::IdentityReport {
-            repo_id: descriptor.repo_id.clone(),
-            added,
-            identity,
-            identities: binding.identities,
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (descriptor, remote_name);
-        Err(CowshedError::environment_missing(
-            "the native cowshed project runtime requires macOS APFS",
-            "run the controller on macOS",
-        ))
-    }
+    })?;
+    let remotes = crate::git::GitRepository::from_root(
+        descriptor.storage.roots().shared_store(),
+        &*descriptor.git_root,
+    )
+    .remotes()
+    .await?;
+    let store = descriptor.storage.store().to_path_buf();
+    let project = descriptor.repo_id.clone();
+    let others =
+        crate::storage::lifecycle::dispatch_blocking(move || other_bindings(&store, &project))
+            .await
+            .map_err(|error| CowshedError::internal(error.to_string()))??;
+    let (identity, updated) = bind_remote(&binding, &remotes, remote_name, &others)?;
+    let added = updated.is_some();
+    let binding = match updated {
+        Some(updated) => {
+            persist_binding(&layout, &updated).await?;
+            updated
+        }
+        None => binding,
+    };
+    Ok(crate::api::IdentityReport {
+        repo_id: descriptor.repo_id.clone(),
+        added,
+        identity,
+        identities: binding.identities,
+    })
 }
 
 /// Every adopted project's binding but `project`'s, read as the fetch-route refresh reads them.
-#[cfg(target_os = "macos")]
 fn other_bindings(store: &Path, project: &RepoId) -> Result<Vec<(RepoId, RepositoryBinding)>> {
     crate::gateway_inventory::discover_repositories(store)
         .map_err(native_integrity_error)?
@@ -19211,7 +20583,6 @@ fn other_bindings(store: &Path, project: &RepoId) -> Result<Vec<(RepoId, Reposit
 
 /// Persists a binding atomically, off the async runtime: a transport-move heal and
 /// `cowshed identity add` both write through here.
-#[cfg(target_os = "macos")]
 async fn persist_binding(
     layout: &crate::storage::StorageLayout,
     binding: &RepositoryBinding,
@@ -19226,7 +20597,6 @@ async fn persist_binding(
     .map_err(native_integrity_error)
 }
 
-#[cfg(target_os = "macos")]
 async fn read_persisted_binding(
     layout: &crate::storage::StorageLayout,
 ) -> Result<Option<RepositoryBinding>> {
@@ -19263,7 +20633,6 @@ async fn read_persisted_binding(
 ///
 /// `None` means no adopted project owns this identity, which is the only case where the remotes get
 /// to decide what the project is called — that is adoption.
-#[cfg(target_os = "macos")]
 async fn project_owning_repo_id(
     store_root: &Path,
     repo_id: &RepoId,
@@ -19301,7 +20670,6 @@ async fn project_owning_repo_id(
 }
 
 /// The live project that owns `repo_id`, found by scanning the store's bindings.
-#[cfg(target_os = "macos")]
 async fn identity_owner_in_store(
     store_root: &Path,
     repo_id: &RepoId,
@@ -19323,7 +20691,6 @@ async fn identity_owner_in_store(
 /// be adopted under a name a since-renamed project once used. Several repositories merged into one
 /// monorepo likewise leave their old identities recorded in the monorepo alone, where they block
 /// nothing but a second live claim on the same name.
-#[cfg(target_os = "macos")]
 async fn refuse_identity_owned_by_a_live_project(
     store_root: &Path,
     repo_id: &RepoId,
@@ -19352,7 +20719,6 @@ async fn refuse_identity_owned_by_a_live_project(
 /// in. When those roots differ, the marker identity and persisted binding are the complete project
 /// authority. In particular, the recorded checkout may be a missing direct mount; no Git command
 /// may be aimed at it merely to learn an identity the store already records.
-#[cfg(target_os = "macos")]
 async fn project_binding_from_workspace_origin(
     store_root: &Path,
     invocation_root: &Path,
@@ -19376,7 +20742,6 @@ async fn project_binding_from_workspace_origin(
     Ok(Some((repo_id, layout, binding)))
 }
 
-#[cfg(target_os = "macos")]
 async fn load_or_validate_binding(
     layout: &crate::storage::StorageLayout,
     candidate: RepositoryBinding,
@@ -19413,7 +20778,6 @@ async fn load_or_validate_binding(
     }
 }
 
-#[cfg(target_os = "macos")]
 async fn enforce_adopt_secret_policy(
     root: PathBuf,
     waivers_path: PathBuf,
@@ -19462,7 +20826,6 @@ async fn enforce_adopt_secret_policy(
     .map_err(|error| CowshedError::internal(format!("secret scan task failed: {error}")))?
 }
 
-#[cfg(target_os = "macos")]
 fn secret_scan_error(waivers_path: &Path, error: crate::secrets::SecretScanError) -> CowshedError {
     match error {
         crate::secrets::SecretScanError::InvalidWaiver { .. }
@@ -19482,7 +20845,6 @@ fn secret_scan_error(waivers_path: &Path, error: crate::secrets::SecretScanError
     }
 }
 
-#[cfg(target_os = "macos")]
 fn secret_findings_error(
     findings: &[crate::secrets::SecretFinding],
     waivers_path: &Path,
@@ -19503,7 +20865,6 @@ fn secret_findings_error(
     )
 }
 
-#[cfg(target_os = "macos")]
 fn quarantine_secret_files(
     root: &Path,
     quarantine_root: &Path,
@@ -19612,7 +20973,6 @@ fn quarantine_secret_files(
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn secure_quarantine_directory(root: &Path, relative: &Path) -> Result<PathBuf> {
     let mut current = root.to_path_buf();
     for component in std::iter::once(None).chain(relative.components().map(Some)) {
@@ -19663,7 +21023,6 @@ fn secure_quarantine_directory(root: &Path, relative: &Path) -> Result<PathBuf> 
     Ok(current)
 }
 
-#[cfg(target_os = "macos")]
 fn files_equal(left: &Path, right: &Path) -> Result<bool> {
     use std::io::Read;
 
@@ -19693,7 +21052,6 @@ fn files_equal(left: &Path, right: &Path) -> Result<bool> {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn sync_parent(path: &Path) -> Result<()> {
     let parent = path.parent().ok_or_else(|| {
         CowshedError::integrity(
@@ -19706,7 +21064,6 @@ fn sync_parent(path: &Path) -> Result<()> {
         .map_err(|error| quarantine_io_error("sync directory", parent, error))
 }
 
-#[cfg(target_os = "macos")]
 fn quarantine_io_error(operation: &str, path: &Path, error: std::io::Error) -> CowshedError {
     CowshedError::environment_missing(
         format!("{operation} at {} failed: {error}", path.display()),
@@ -19714,7 +21071,6 @@ fn quarantine_io_error(operation: &str, path: &Path, error: std::io::Error) -> C
     )
 }
 
-#[cfg(target_os = "macos")]
 fn pre_cowshed_path(root: &Path) -> Result<PathBuf> {
     if root.file_name().is_none() {
         return Err(CowshedError::usage(
@@ -21049,10 +22405,7 @@ mod removal_supervisor_tests {
                 .send(ProcessEvent::Started {
                     job_id: request.job_id,
                     process: process.clone(),
-                    #[cfg(target_os = "macos")]
                     nice: Some(request.cpu.nice),
-                    #[cfg(not(target_os = "macos"))]
-                    nice: None,
                 })
                 .await
                 .map_err(|_| CowshedError::internal("test process event channel closed"))?;
@@ -21089,7 +22442,6 @@ mod removal_supervisor_tests {
             None
         }
 
-        #[cfg(target_os = "macos")]
         fn observations(&self) -> Option<&super::super::process_monitor::ProcessMonitor> {
             None
         }
@@ -21148,7 +22500,7 @@ mod removal_supervisor_tests {
             },
             term_grace: Duration::from_millis(10),
             // The job is a background start: the host's own memory pressure must not hold it.
-            memory_pressure: crate::host_pressure::Source::calm(),
+            memory_pressure: crate::calm_pressure::calm(),
             ..defaults
         };
         let signals = Arc::new(Mutex::new(Vec::new()));
@@ -21174,6 +22526,7 @@ mod removal_supervisor_tests {
                     stderr_copy: None,
                     admission_key: None,
                     class: crate::api::dto::ExecClass::Background,
+                    lander: None,
                     want: Some(std::num::NonZeroUsize::MIN),
                     hold: false,
                     scope: crate::api::dto::ExecScope::Workspace,
@@ -21227,7 +22580,6 @@ mod removal_supervisor_tests {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn revision_target(target: &crate::api::dto::RevisionTarget) -> String {
     match target {
         crate::api::dto::RevisionTarget::Branch(branch) => branch.as_str().to_owned(),
@@ -21236,7 +22588,6 @@ fn revision_target(target: &crate::api::dto::RevisionTarget) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn current_snapshot_mount<H: RuntimeStorageHost>(
     host: &StorageProjectRuntimeHost<H>,
     workspace: &NativeWorkspace,
@@ -21249,7 +22600,6 @@ fn current_snapshot_mount<H: RuntimeStorageHost>(
 /// Land fast-forwards through the target's checkout, and `merge` moves whichever branch that
 /// checkout is on, so any other target would be reported as landed while a different branch moved.
 /// Updating a branch that is not checked out is a separate path this runtime does not have.
-#[cfg(target_os = "macos")]
 async fn require_target_checked_out(
     store_root: &std::sync::Arc<Path>,
     git_root: &Path,
@@ -21280,7 +22630,6 @@ async fn require_target_checked_out(
 
 /// The branch a land target has checked out, main's or a lane base's: what units land on and
 /// rebase onto, and what `rm` measures against when the target is main.
-#[cfg(target_os = "macos")]
 async fn target_checked_out_branch(
     store_root: &std::sync::Arc<Path>,
     root: &Path,
@@ -21302,7 +22651,6 @@ async fn target_checked_out_branch(
 }
 
 /// The source checkout and the exact branch head validated for delivery.
-#[cfg(target_os = "macos")]
 struct NativeLandingSource<'a> {
     mount: &'a Path,
     workspace: &'a WorkspaceName,
@@ -21318,7 +22666,6 @@ struct NativeLandingSource<'a> {
 /// fetch is the hand-back, pull-based like every other direction cowshed moves work, into the
 /// unit's preservation ref in the target's repository. It is also the revalidation: if the unit
 /// advanced since `source_head` was validated, what arrived is not what was checked.
-#[cfg(target_os = "macos")]
 async fn deliver_into(
     target: &WorkspaceName,
     repository: &crate::git::GitRepository,
@@ -21369,7 +22716,8 @@ async fn deliver_into(
     // the unit's rebase onto that target, and for a lane unit a bare `cowshed rebase` would rebase
     // onto main, so the hint names the destination. An ungated land rebased the unit itself, so
     // the target moved after that rebase, and its retry rebases again.
-    if let Some(tip) = repository.branch_tip(target_branch).await?
+    let previous_tip = repository.branch_tip(target_branch).await?;
+    if let Some(tip) = previous_tip.as_ref()
         && !repository
             .commit_is_ancestor(tip.as_str(), source_head.as_str())
             .await?
@@ -21405,6 +22753,23 @@ async fn deliver_into(
     )
     .await?;
     let Err(refused) = require_git_success("git operation", &merge) else {
+        if let Some(old_head) = previous_tip.as_ref() {
+            crate::manifest_prune::prune_deleted_manifest_dirs_sandboxed(
+                store_root,
+                target_root,
+                old_head,
+                source_head,
+            )
+            .await
+            .map_err(|error| {
+                error.reworded(|message| {
+                    format!(
+                        "fast-forwarded {target}'s {target_branch} to {source_head}, \
+                         but could not prune deleted manifest directories: {message}"
+                    )
+                })
+            })?;
+        }
         return Ok(());
     };
     // git names the paths in prose; the target's own dirty reading names them as data.
@@ -21421,7 +22786,6 @@ async fn deliver_into(
 
 /// What holds the target's ref while git moves it (02_workspaces.md "`cowshed land`" step 3): the
 /// land's ref lock, handed to git as a held descriptor, or its ref turn, which git is bound to.
-#[cfg(target_os = "macos")]
 enum Fence<'a> {
     Lock(std::os::fd::RawFd),
     Turn(&'a mut super::ref_turn::RefTurn),
@@ -21432,7 +22796,6 @@ enum Fence<'a> {
 /// git ends, a cowshed killed mid-fast-forward never leaves git moving the ref outside it, and no
 /// git background work detaches with it (02_workspaces.md "Held locks"). Hooks and the fsmonitor
 /// are already off for every controller git. `fetch_source` names the checkout a fetch reads.
-#[cfg(target_os = "macos")]
 fn fence_git_command(
     store_root: &Path,
     root: &Path,
@@ -21458,7 +22821,6 @@ fn fence_git_command(
 /// git binds itself to as it starts (`RefTurn::bind_at_exec`), so the gateway holds the turn until
 /// it exits however this process ends. A bind the gateway refuses, or the turn's loss while git
 /// runs, stops the git before it moves anything it has not moved yet.
-#[cfg(target_os = "macos")]
 // WHY unbounded: a sandboxed git of this host's own repository, fetching only from one on this
 // host's disk: it waits on no other process.
 #[allow(clippy::disallowed_methods)]
@@ -21480,15 +22842,50 @@ async fn fence_git(
         Some(Fence::Lock(descriptor)) => Some(*descriptor),
         Some(Fence::Turn(_)) | None => None,
     };
-    let mut command = fence_git_command(store_root, root, fetch_source, args, lock)?;
+    let store_root_owned = store_root.to_path_buf();
+    let root_owned = root.to_path_buf();
+    let fetch_source_owned = fetch_source.map(Path::to_path_buf);
+    let args_owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    let mut command = tokio::task::spawn_blocking(move || {
+        let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+        fence_git_command(
+            &store_root_owned,
+            &root_owned,
+            fetch_source_owned.as_deref(),
+            &arg_refs,
+            lock,
+        )
+    })
+    .await
+    .map_err(|error| CowshedError::internal(format!("fence git build task failed: {error}")))??;
     if let Some(Fence::Turn(turn)) = fence.as_deref() {
         turn.bind_at_exec(command.as_std_mut());
     }
-    let mut child = command
+    command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .spawn_locked()
-        .map_err(git_missing)?;
+        .kill_on_drop(true);
+    let handle = tokio::runtime::Handle::current();
+    let mut child = match tokio::task::spawn_blocking(move || {
+        let _enter = handle.enter();
+        command.spawn_locked()
+    })
+    .await
+    .map_err(|error| CowshedError::internal(format!("fence git spawn task failed: {error}")))?
+    {
+        Ok(child) => child,
+        Err(error) => {
+            if let Some(Fence::Turn(turn)) = fence
+                && let Some(loss) = turn.loss()
+            {
+                return Err(CowshedError::environment_missing(
+                    format!("the ref turn was lost: {loss}"),
+                    "check the host gateway (`cowshed gateway status`), then land again",
+                ));
+            }
+            return Err(git_missing(error));
+        }
+    };
     let Some(Fence::Turn(turn)) = fence else {
         return child.wait_with_output().await.map_err(git_missing);
     };
@@ -21546,7 +22943,6 @@ async fn fence_git(
 /// Send SIGTERM to the ref fence's git `pid`, a child of this process not yet reaped, so git
 /// removes its lock files as it ends; reap it within the reap bound; and say what became of it. A
 /// git whose reap expires is named and left to tokio's orphan reaper when its child is dropped.
-#[cfg(target_os = "macos")]
 async fn stop_fence_git(child: &mut tokio::process::Child, pid: u32) -> String {
     let (signal, last) = match libc::pid_t::try_from(pid) {
         // SAFETY: kill takes plain integers; `pid` is this process's unreaped child.
@@ -21589,7 +22985,6 @@ async fn stop_fence_git(child: &mut tokio::process::Child, pid: u32) -> String {
 /// takes part, and no remote name has to exist on either side. The fetch lands in a staging ref,
 /// so the destination only ever moves to the exact object the caller's expectations were checked
 /// against, in one compare-and-swap `update-ref`. The staging ref is removed on every path.
-#[cfg(target_os = "macos")]
 async fn preserve_workspace_branch(
     store_root: &std::sync::Arc<Path>,
     main_root: &Path,
@@ -21664,7 +23059,6 @@ async fn preserve_workspace_branch(
 }
 
 /// Move `destination_ref` to what `staging_ref` holds, refusing any expectation that moved.
-#[cfg(target_os = "macos")]
 async fn install_preserved(
     store_root: &std::sync::Arc<Path>,
     main_root: &Path,
@@ -21711,7 +23105,6 @@ async fn install_preserved(
 /// A lane base is a repository of its own, so its branch reaches a unit only by a fetch from its
 /// mount — the same pull the land uses in the other direction. Fetching on every rebase is what
 /// keeps the destination current as lane-mates land.
-#[cfg(target_os = "macos")]
 async fn fetch_target_branch(
     store_root: &std::sync::Arc<Path>,
     unit_root: &Path,
@@ -21724,7 +23117,6 @@ async fn fetch_target_branch(
 
 /// Fetch `branch` of the lane base at `target_root` into the unit at `unit_root`, as
 /// `refs/cowshed/targets/<target>/<branch>`, and answer that ref.
-#[cfg(target_os = "macos")]
 async fn fetch_target_ref(
     store_root: &std::sync::Arc<Path>,
     unit_root: &Path,
@@ -21756,7 +23148,6 @@ async fn fetch_target_ref(
 /// is: nothing is fetched and nothing replayed. Otherwise the branch is fetched into the unit, as
 /// `rebase --into` fetches it, and the unit is replayed onto it by `git rebase`; a replay that
 /// conflicts is rolled back and refused, naming the conflicted paths, with the unit as it was.
-#[cfg(target_os = "macos")]
 async fn rebase_onto_target_branch(
     store_root: &std::sync::Arc<Path>,
     unit_root: &Path,
@@ -21793,7 +23184,6 @@ async fn rebase_onto_target_branch(
 }
 
 /// A rebase has one destination: what the unit lands into, or an explicit revision.
-#[cfg(target_os = "macos")]
 fn require_single_destination(
     onto: Option<&crate::api::dto::RevisionTarget>,
     into: Option<&WorkspaceTarget>,
@@ -21810,7 +23200,6 @@ fn require_single_destination(
 }
 
 /// A unit never lands into, or rebases onto, itself.
-#[cfg(target_os = "macos")]
 fn require_distinct_target(unit: &WorkspaceName, target: &WorkspaceName) -> Result<()> {
     if unit == target {
         return Err(CowshedError::usage(
@@ -21823,7 +23212,6 @@ fn require_distinct_target(unit: &WorkspaceName, target: &WorkspaceName) -> Resu
 
 /// What a land does beside Git (02_workspaces.md, "`cowshed land`" and "Lanes";
 /// 16_build_volumes.md, "Land" and "Ungated folds").
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LandPlan {
     /// The checks, seed freeze, adoption and output restoration.
@@ -21833,7 +23221,6 @@ enum LandPlan {
     Ungated,
 }
 
-#[cfg(target_os = "macos")]
 impl LandPlan {
     /// How the retire treats the unit's Nx state. A gated land quiesced it at Land step 4, so its
     /// retire only inspects holders; an ungated land never quiesced it, so it retires as `rm`
@@ -21848,7 +23235,6 @@ impl LandPlan {
 
 /// A land's plan. An ungated land runs no check and advances its lane base, so it refuses
 /// `check` and `push_only`, and folds only into a lane base.
-#[cfg(target_os = "macos")]
 fn land_plan(options: &LandOptions, target: &WorkspaceName) -> Result<LandPlan> {
     if options.ref_lock.is_some() && options.ref_turn.is_some() {
         return Err(CowshedError::usage(
@@ -21882,7 +23268,6 @@ fn land_plan(options: &LandOptions, target: &WorkspaceName) -> Result<LandPlan> 
 }
 
 /// Only a land into main gates (02_workspaces.md "Lanes"), so main refuses an ungated fold.
-#[cfg(target_os = "macos")]
 fn require_lane_target(target: &WorkspaceName) -> Result<()> {
     if target.is_main() {
         return Err(CowshedError::usage(
@@ -21901,7 +23286,6 @@ fn require_lane_target(target: &WorkspaceName) -> Result<()> {
 /// Refuse a target that is no longer the workspace its reference was resolved to: a lane base
 /// removed and recreated under the same name is a different workspace, and delivering into it
 /// would put a unit's work where its coordinator never aimed it.
-#[cfg(target_os = "macos")]
 fn require_target_incarnation(
     target: &WorkspaceName,
     current: &WorkspaceIncarnation,
@@ -21927,7 +23311,6 @@ fn require_target_incarnation(
 }
 
 /// Refuse a source workspace whose head is not the one the caller expected `verb` to act on.
-#[cfg(target_os = "macos")]
 fn require_source_head(expected: Option<&GitOid>, observed: &GitOid, verb: &str) -> Result<()> {
     match expected {
         Some(expected) if expected != observed => Err(CowshedError::fence_refusal(
@@ -21942,7 +23325,6 @@ fn require_source_head(expected: Option<&GitOid>, observed: &GitOid, verb: &str)
 }
 
 /// Refuse a rebase whose destination `onto` resolved to another commit than the caller expected.
-#[cfg(target_os = "macos")]
 fn require_onto_head(expected: Option<&GitOid>, onto: &str, observed: &GitOid) -> Result<()> {
     match expected {
         Some(expected) if expected != observed => Err(CowshedError::fence_refusal(
@@ -21957,7 +23339,6 @@ fn require_onto_head(expected: Option<&GitOid>, onto: &str, observed: &GitOid) -
 }
 
 /// Refuse a land whose target branch is not at the head the caller expected.
-#[cfg(target_os = "macos")]
 fn require_target_head(
     expected: Option<&crate::api::dto::ExpectedRefHead>,
     observed: Option<&GitOid>,
@@ -21973,7 +23354,6 @@ fn require_target_head(
     })
 }
 
-#[cfg(target_os = "macos")]
 async fn run_git<const N: usize>(
     store_root: &std::sync::Arc<Path>,
     root: &Path,
@@ -21983,20 +23363,44 @@ async fn run_git<const N: usize>(
     require_git_success("git operation", &output)
 }
 
-#[cfg(target_os = "macos")]
 async fn run_git_fetch<const N: usize>(
     store_root: &std::sync::Arc<Path>,
     root: &Path,
     source: &Path,
     args: [&str; N],
 ) -> Result<()> {
-    let mut command = tokio::process::Command::from(crate::git::sandboxed_git_fetch_command(
-        store_root, root, source,
-    )?);
+    let store_root_owned = store_root.to_path_buf();
+    let root_owned = root.to_path_buf();
+    let source_owned = source.to_path_buf();
+    let args_owned: Vec<String> = args.into_iter().map(str::to_owned).collect();
+    let handle = tokio::runtime::Handle::current();
+    let child = tokio::task::spawn_blocking(move || -> Result<tokio::process::Child> {
+        use cowshed_os::fork_lock::Spawn as _;
+
+        let mut command = tokio::process::Command::from(crate::git::sandboxed_git_fetch_command(
+            &store_root_owned,
+            &root_owned,
+            &source_owned,
+        )?);
+        command
+            .args(&args_owned)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let _enter = handle.enter();
+        command.spawn_locked().map_err(|error| {
+            CowshedError::environment_missing(
+                error.to_string(),
+                "restore /usr/bin/git and sandbox-exec",
+            )
+        })
+    })
+    .await
+    .map_err(|error| CowshedError::internal(format!("git fetch spawn task failed: {error}")))??;
     // WHY unbounded: a sandboxed git fetching from a repository on this host's own disk: it waits
     // on no other process.
     #[allow(clippy::disallowed_methods)]
-    let output = command.args(args).output_locked().await.map_err(|error| {
+    let output = child.wait_with_output().await.map_err(|error| {
         CowshedError::environment_missing(
             error.to_string(),
             "restore /usr/bin/git and sandbox-exec",
@@ -22012,7 +23416,6 @@ async fn run_git_fetch<const N: usize>(
 /// once a second while a phase moves, so a remote silent for the whole bound is one that stopped
 /// sending, and the transfer fails `SILENT` naming the git. A git that ends unsuccessfully is read
 /// as git's own words from the log, as every other git operation's are.
-#[cfg(target_os = "macos")]
 async fn transfer_mirror(
     operation: &'static str,
     mut command: std::process::Command,
@@ -22070,25 +23473,27 @@ async fn transfer_mirror(
 /// output, or CPU anywhere in its process group (a merge driver, filter or hook at work), restarts
 /// the heartbeat silence. A git that shows neither for that long, a hook hung on nothing, fails
 /// `SILENT` naming its group's running processes by pid and command, and they are ended.
-#[cfg(target_os = "macos")]
 async fn invoke_git(
     store_root: &std::sync::Arc<Path>,
     root: &Path,
     args: &[&str],
 ) -> Result<std::process::Output> {
-    let mut command = crate::git::sandboxed_git_command_at(store_root, root)?;
-    command.args(args);
-    tokio::task::spawn_blocking(move || {
-        cowshed_os::deadline::output_by_progress(
+    let store_root = std::sync::Arc::clone(store_root);
+    let root = root.to_path_buf();
+    let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut command = crate::git::sandboxed_git_command_at(&store_root, &root)?;
+        command.args(&args);
+        Ok(cowshed_os::deadline::output_by_progress(
             "git",
             &mut command,
             cowshed_os::deadline::Members::OwnGroup,
             cowshed_os::deadline::HEARTBEAT_SILENCE,
             &mut || None,
-        )
+        ))
     })
     .await
-    .map_err(|error| CowshedError::internal(format!("the git thread failed: {error}")))?
+    .map_err(|error| CowshedError::internal(format!("the git thread failed: {error}")))??
     .map_err(|error| match error {
         cowshed_os::deadline::RunError::Spawn { source, .. } => CowshedError::environment_missing(
             source.to_string(),
@@ -22104,7 +23509,6 @@ async fn invoke_git(
 /// How a replay that conflicts ends: stopped in progress, for `cowshed rebase --continue` or
 /// `--abort` (the rebase verb), or rolled back with the workspace as it was (a land's replay,
 /// which leaves no unit half-replayed).
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ConflictEnd {
     Stop,
@@ -22114,10 +23518,8 @@ enum ConflictEnd {
 /// The file in the workspace's git directory that names the rebase cowshed started, from before
 /// its replay until the replay ends: what `--continue` and `--abort` resume, and the proof that a
 /// stopped rebase is cowshed's to carry on.
-#[cfg(target_os = "macos")]
 const STOPPED_REBASE: &str = "cowshed-rebase.json";
 
-#[cfg(target_os = "macos")]
 #[derive(Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct StoppedRebase {
@@ -22128,7 +23530,6 @@ struct StoppedRebase {
 
 /// Replay the branch at `source_head` onto `onto`, rolling a conflict back: a land's replay
 /// (02_workspaces.md, "`cowshed land`", `--ungated`).
-#[cfg(target_os = "macos")]
 async fn run_git_rebase_atomically(
     store_root: &std::sync::Arc<Path>,
     root: &Path,
@@ -22149,7 +23550,6 @@ async fn run_git_rebase_atomically(
 /// parked stash yet exits 0, so this verb would report success over a conflicted tree. Without it
 /// git refuses a dirty tree before touching anything, which is refused as dirty. A replay that
 /// conflicts stops in progress or rolls back, as `end` says.
-#[cfg(target_os = "macos")]
 async fn replay(
     store_root: &std::sync::Arc<Path>,
     root: &Path,
@@ -22212,6 +23612,14 @@ async fn replay(
     let primary = match require_git_success("replay the branch", &output) {
         Ok(()) => {
             let _ = tokio::fs::remove_file(&marker).await;
+            let new_head = git_oid(store_root, root).await?;
+            crate::manifest_prune::prune_deleted_manifest_dirs_sandboxed(
+                store_root,
+                root,
+                source_head,
+                &new_head,
+            )
+            .await?;
             return Ok(());
         }
         Err(error) => error,
@@ -22305,7 +23713,6 @@ async fn replay(
 
 /// Abort the rebase cowshed started, then put the branch back exactly: `source_ref` attached at
 /// `source_head`, both rebase directories gone. Answers what could not be restored.
-#[cfg(target_os = "macos")]
 async fn roll_back(
     store_root: &std::sync::Arc<Path>,
     root: &Path,
@@ -22351,7 +23758,6 @@ async fn roll_back(
 }
 
 /// The workspace's absolute git directory.
-#[cfg(target_os = "macos")]
 async fn workspace_git_dir(store_root: &std::sync::Arc<Path>, root: &Path) -> Result<PathBuf> {
     let output = invoke_git(store_root, root, &["rev-parse", "--absolute-git-dir"]).await?;
     require_git_success("resolve git directory", &output)?;
@@ -22362,7 +23768,6 @@ async fn workspace_git_dir(store_root: &std::sync::Arc<Path>, root: &Path) -> Re
 
 /// The refusal of a rebase while one is in progress: cowshed's own, to carry on, or one it did
 /// not start, which it never touches.
-#[cfg(target_os = "macos")]
 fn rebase_in_progress(git_dir: &Path) -> CowshedError {
     if git_dir.join(STOPPED_REBASE).exists() {
         CowshedError::conflict(
@@ -22377,15 +23782,65 @@ fn rebase_in_progress(git_dir: &Path) -> CowshedError {
     }
 }
 
-/// `--continue` or `--abort` of the rebase cowshed stopped at a conflict in the workspace at
-/// `root` (02_workspaces.md, "`cowshed rebase`"). Only a stopped rebase this verb started, which
-/// its [`STOPPED_REBASE`] file names, is carried on.
-#[cfg(target_os = "macos")]
+/// How a stopped rebase is carried on, with the fences the closing of a finished one names.
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Resume {
+    Continue,
+    Abort,
+    /// Close the record of the replay of `source` onto `onto` that Git finished at `head`.
+    Finalize {
+        source: GitOid,
+        onto: GitOid,
+        head: GitOid,
+    },
+}
+
+impl Resume {
+    /// What `options` resume, if anything. A finalize names the whole move it closes, and no other
+    /// rebase names the head a finished replay left.
+    fn of(options: &RebaseOptions) -> Result<Option<Self>> {
+        use crate::api::dto::RebaseResume;
+
+        let finalize = options.resume == Some(RebaseResume::Finalize);
+        if options.expected_head.is_some() && !finalize {
+            return Err(CowshedError::usage(
+                "--expected-head names the head a finished replay left, which only --finalize reads",
+                "pass it with --finalize, or leave it out",
+            ));
+        }
+        Ok(match options.resume {
+            None => None,
+            Some(RebaseResume::Continue) => Some(Self::Continue),
+            Some(RebaseResume::Abort) => Some(Self::Abort),
+            Some(RebaseResume::Finalize) => {
+                let (Some(_), Some(source), Some(onto), Some(head)) = (
+                    options.expected_workspace_incarnation.as_ref(),
+                    options.expected_source_head.as_ref(),
+                    options.expected_onto_head.as_ref(),
+                    options.expected_head.as_ref(),
+                ) else {
+                    return Err(CowshedError::usage(
+                        "--finalize closes one exact rebase: it names the workspace incarnation, the head the rebase started from, the head it replayed onto and the head the finished replay left",
+                        "pass --expected-workspace-incarnation, --expected-source-head, --expected-onto-head and --expected-head",
+                    ));
+                };
+                Some(Self::Finalize {
+                    source: source.clone(),
+                    onto: onto.clone(),
+                    head: head.clone(),
+                })
+            }
+        })
+    }
+}
+/// `--continue`, `--abort` or `--finalize` of the rebase cowshed stopped at a conflict in the
+/// workspace at `root` (02_workspaces.md, "`cowshed rebase`"). Only a stopped rebase this verb
+/// started, which its [`STOPPED_REBASE`] file names, is carried on.
 async fn resume_rebase(
     store_root: &std::sync::Arc<Path>,
     root: &Path,
     workspace: &WorkspaceName,
-    resume: crate::api::dto::RebaseResume,
+    resume: Resume,
 ) -> Result<RebaseReport> {
     use self::invoke_git as invoke;
 
@@ -22417,7 +23872,7 @@ async fn resume_rebase(
     let rebase_state = [git_dir.join("rebase-merge"), git_dir.join("rebase-apply")];
     let in_progress = rebase_state.iter().any(|path| path.exists());
     match resume {
-        crate::api::dto::RebaseResume::Abort => {
+        Resume::Abort => {
             if in_progress {
                 let failures = roll_back(
                     store_root,
@@ -22439,7 +23894,80 @@ async fn resume_rebase(
                 oid: git_oid(store_root, root).await?,
             })
         }
-        crate::api::dto::RebaseResume::Continue => {
+        Resume::Finalize { source, onto, head } => {
+            // Every fence is a read, and the one write is the removal of cowshed's own record:
+            // nothing here stages a path or runs `git rebase`, so no operation that begins while
+            // the fences are read can be carried on by this verb.
+            if stopped.source_head != source || stopped.onto != onto {
+                return Err(CowshedError::conflict(
+                    format!(
+                        "the rebase cowshed stopped in {workspace} replays {} from {} onto {}, not the rebase from {source} onto {onto} this names",
+                        stopped.source_ref, stopped.source_head, stopped.onto
+                    ),
+                    "name the heads of the rebase that stopped; cowshed's record of it is kept",
+                ));
+            }
+            let repository = crate::git::GitRepository::from_root(store_root, root);
+            if let Some(state) = repository.in_progress_operation().await? {
+                return Err(CowshedError::conflict(
+                    format!(
+                        "workspace {workspace} has an in-progress {state} Git operation, so the rebase from {source} onto {onto} is not finished there"
+                    ),
+                    "finish or abort it in the workspace (`git status` names it), then finalize again: --finalize never carries a Git operation on",
+                ));
+            }
+            let unmerged = invoke(store_root, root, &["ls-files", "--unmerged", "-z"]).await?;
+            require_git_success("list unmerged paths", &unmerged)?;
+            if !unmerged.stdout.is_empty() {
+                return Err(CowshedError::conflict(
+                    format!(
+                        "workspace {workspace} holds unmerged paths, so the rebase from {source} onto {onto} is not finished there"
+                    ),
+                    "resolve them in the workspace, then finalize again: --finalize stages nothing",
+                ));
+            }
+            let attached = invoke(store_root, root, &["symbolic-ref", "--quiet", "HEAD"]).await?;
+            if !attached.status.success()
+                || String::from_utf8_lossy(&attached.stdout).trim_end() != stopped.source_ref
+            {
+                return Err(CowshedError::conflict(
+                    format!(
+                        "HEAD of {workspace} is not attached to {}, the branch its stopped rebase started on",
+                        stopped.source_ref
+                    ),
+                    "check that branch out again, then finalize",
+                ));
+            }
+            let observed = git_oid(store_root, root).await?;
+            if observed != head {
+                return Err(CowshedError::conflict(
+                    format!(
+                        "{} of {workspace} stands at {observed}, not at {head}, the head the finished replay is named by",
+                        stopped.source_ref
+                    ),
+                    "name the head the finished replay left; cowshed's record of the rebase is kept",
+                ));
+            }
+            if !repository
+                .commit_is_ancestor(onto.as_str(), head.as_str())
+                .await?
+            {
+                return Err(CowshedError::conflict(
+                    format!(
+                        "{head} does not descend from {onto}, so it is not what a replay onto {onto} left in {workspace}"
+                    ),
+                    "the rebase was put back or redone elsewhere: abort it with `cowshed rebase --abort`, or start it again",
+                ));
+            }
+            tokio::fs::remove_file(&marker).await.map_err(|error| {
+                CowshedError::environment_missing(
+                    format!("cannot remove {}: {error}", marker.display()),
+                    "check the workspace's git directory, then finalize again",
+                )
+            })?;
+            Ok(RebaseReport::Rebased { oid: head, onto })
+        }
+        Resume::Continue => {
             if in_progress {
                 let unmerged = unmerged_paths(store_root, root).await?;
                 let marked: Vec<&String> = unmerged
@@ -22493,8 +24021,16 @@ async fn resume_rebase(
                 }
             }
             let _ = tokio::fs::remove_file(&marker).await;
+            let new_head = git_oid(store_root, root).await?;
+            crate::manifest_prune::prune_deleted_manifest_dirs_sandboxed(
+                store_root,
+                root,
+                &stopped.source_head,
+                &new_head,
+            )
+            .await?;
             Ok(RebaseReport::Rebased {
-                oid: git_oid(store_root, root).await?,
+                oid: new_head,
                 onto: stopped.onto,
             })
         }
@@ -22503,7 +24039,6 @@ async fn resume_rebase(
 
 /// Whether a resolved file still carries a conflict marker line git writes (`<<<<<<< `,
 /// `>>>>>>> `); a file that cannot be read, deleted in the resolution, carries none.
-#[cfg(target_os = "macos")]
 fn has_conflict_markers(path: &Path) -> bool {
     std::fs::read(path).is_ok_and(|bytes| {
         bytes
@@ -22513,7 +24048,6 @@ fn has_conflict_markers(path: &Path) -> bool {
 }
 
 /// The unmerged paths of a replay that stopped on a conflict.
-#[cfg(target_os = "macos")]
 async fn unmerged_paths(store_root: &std::sync::Arc<Path>, root: &Path) -> Result<Vec<String>> {
     let output = invoke_git(
         store_root,
@@ -22531,7 +24065,6 @@ async fn unmerged_paths(store_root: &std::sync::Arc<Path>, root: &Path) -> Resul
 }
 
 /// How a replay conflict's refusal names its paths: ten, then a count of the rest.
-#[cfg(target_os = "macos")]
 fn conflicted_paths(unmerged: Result<Vec<String>>) -> String {
     const NAMED: usize = 10;
     match unmerged {
@@ -22555,12 +24088,10 @@ fn conflicted_paths(unmerged: Result<Vec<String>>) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
 async fn git_oid(store_root: &std::sync::Arc<Path>, root: &Path) -> Result<GitOid> {
     git_revision_oid(store_root, root, "HEAD").await
 }
 
-#[cfg(target_os = "macos")]
 async fn git_revision_oid(
     store_root: &std::sync::Arc<Path>,
     root: &Path,
@@ -22578,7 +24109,6 @@ async fn git_revision_oid(
 /// `rev-parse --verify --quiet` is the spelling that distinguishes those two outcomes: `show-ref
 /// --verify` is *fatal* (exit 128) on an absent ref, which would turn "the target branch does not
 /// exist yet" into an internal error instead of the `None` every caller here is written for.
-#[cfg(target_os = "macos")]
 async fn git_optional_ref_oid(
     store_root: &std::sync::Arc<Path>,
     root: &Path,
@@ -22601,7 +24131,6 @@ async fn git_optional_ref_oid(
         .map_err(native_integrity_error)
 }
 
-#[cfg(target_os = "macos")]
 fn require_expected_ref(
     expected: Option<&crate::api::dto::ExpectedRefHead>,
     actual: Option<&GitOid>,
@@ -22624,14 +24153,12 @@ fn require_expected_ref(
 }
 
 /// A land retains only its own checks' attributed summaries in memory until output restoration.
-#[cfg(target_os = "macos")]
 #[derive(Default)]
 struct CheckedLandChecks {
     runs: Vec<crate::build_volume::nx::CheckedRun>,
     unattributed: Vec<crate::api::dto::UnattributedCheck>,
 }
 
-#[cfg(target_os = "macos")]
 impl CheckedLandChecks {
     fn capture(
         &mut self,
@@ -22682,7 +24209,6 @@ impl CheckedLandChecks {
 }
 
 /// Require a source or landed target's current activation before another fork consumes it.
-#[cfg(target_os = "macos")]
 async fn require_current_shell(workspace: &WorkspaceName, mount: &Path) -> Result<()> {
     let workspace = workspace.clone();
     let mount = mount.to_owned();
@@ -22705,7 +24231,6 @@ async fn require_current_shell(workspace: &WorkspaceName, mount: &Path) -> Resul
 /// It carries no environment of its own, so a check builds the units an interactive command
 /// builds. Forcing `CARGO_INCREMENTAL=0` here once made every workspace member a separate unit,
 /// recompiled on each landing.
-#[cfg(target_os = "macos")]
 fn land_check_request(check: &str) -> ExecRequest {
     ExecRequest {
         command: crate::api::dto::ExecCommand::Argv(vec![
@@ -22722,6 +24247,7 @@ fn land_check_request(check: &str) -> ExecRequest {
         stderr_copy: None,
         admission_key: None,
         class: crate::api::dto::ExecClass::Gate,
+        lander: None,
         want: Some(NonZeroUsize::MIN),
         hold: false,
         scope: crate::api::dto::ExecScope::Workspace,
@@ -22752,7 +24278,6 @@ mod land_check_tests {
     }
 }
 
-#[cfg(target_os = "macos")]
 /// Turn a failed git invocation into an error whose `next:` names what actually went wrong.
 ///
 /// A single catch-all hint is worse than no hint: it covers several unrelated failures, so a
@@ -22801,7 +24326,6 @@ fn require_git_success(operation: &str, output: &std::process::Output) -> Result
 }
 
 /// A mint's source snapshot may widen its initial reads; later job snapshots never do.
-#[cfg(target_os = "macos")]
 async fn inherited_developer_read_grants(
     source: PathBuf,
     stores: crate::developer_links::PackageStores,
@@ -22830,7 +24354,6 @@ async fn inherited_developer_read_grants(
 /// `nx show target inputs <task> --json` run there (`nx::task_inputs` pins its shape), and their
 /// digest. A task Nx cannot describe, or whose description cannot be read whole, keeps its hash
 /// and says why; nothing is inferred from partial output.
-#[cfg(target_os = "macos")]
 async fn task_inputs(
     handle: &crate::runtime::supervisor::WorkspaceSupervisorHandle,
     build_volume: Option<PathBuf>,
@@ -22876,7 +24399,6 @@ async fn task_inputs(
 }
 
 /// The whole stdout of the finished job `job`, or where its read failed.
-#[cfg(target_os = "macos")]
 async fn read_job_stdout(
     handle: &crate::runtime::supervisor::WorkspaceSupervisorHandle,
     job: JobId,
@@ -22890,11 +24412,13 @@ async fn read_job_stdout(
     .map_err(|error| error.to_string())
 }
 
-/// The one `node -` job that runs `script` in the Nx root `root` of the workspace mounted at
-/// `mount`, as the root's own directory so its `.envrc` gives its toolchain. Read-write, as a
-/// run: stock Nx records task details in the root's database. It asks for one token at `class`.
-#[cfg(target_os = "macos")]
+/// The one job that runs `script` with `runtime`, `node` or `bun`
+/// ([`super::supervisor::WorkspaceSupervisorHandle::script_runtime`]), in the Nx root `root` of
+/// the workspace mounted at `mount`, as the root's own directory so its `.envrc` gives its
+/// toolchain. Read-write, as a run: stock Nx records task details in the root's database. It asks
+/// for one token at `class`.
 fn nx_probe_request(
+    runtime: crate::api::dto::CommandArg,
     mount: &Path,
     root: &Path,
     script: bytes::Bytes,
@@ -22909,10 +24433,8 @@ fn nx_probe_request(
         })?)
     };
     let mut argv: Vec<crate::api::dto::CommandArg> = vec![
-        "/bin/sh".into(),
-        "-c".into(),
-        "exec node - \"$@\"".into(),
-        "sh".into(),
+        runtime,
+        "-".into(),
         crate::api::dto::CommandArg::new(mount.join(root)),
     ];
     argv.extend(args);
@@ -22927,6 +24449,7 @@ fn nx_probe_request(
         stderr_copy: None,
         admission_key: None,
         class,
+        lander: None,
         want: Some(NonZeroUsize::MIN),
         hold: false,
         scope: crate::api::dto::ExecScope::Workspace,
@@ -22936,7 +24459,6 @@ fn nx_probe_request(
 
 /// Run one probe job and read its stdout. A job that cannot start, be waited on, or exit 0 is
 /// that root's failure, with the supervisor's diagnosis.
-#[cfg(target_os = "macos")]
 async fn nx_probe_stdout(
     handle: &crate::runtime::supervisor::WorkspaceSupervisorHandle,
     build_volume: Option<PathBuf>,
@@ -22964,7 +24486,6 @@ async fn nx_probe_stdout(
 /// Publish one attributed Nx run of a passed land check: its task hashes, from the cache of the
 /// Nx root it ran in, through the landing workspace's own Nx cache route (the job's
 /// `NX_SELF_HOSTED_REMOTE_CACHE_SERVER`), as a gate-class job of that workspace.
-#[cfg(target_os = "macos")]
 async fn publish_nx_run(
     handle: &crate::runtime::supervisor::WorkspaceSupervisorHandle,
     build_volume: Option<PathBuf>,
@@ -22979,7 +24500,12 @@ async fn publish_nx_run(
         .ok_or_else(|| format!("{} names no Nx root", run.cache.display()))?;
     let hashes: std::collections::BTreeSet<&str> = run.tasks.values().map(String::as_str).collect();
     let hashes = serde_json::to_string(&hashes).map_err(|error| error.to_string())?;
+    let runtime = handle
+        .script_runtime()
+        .await
+        .map_err(|error| error.message)?;
     let request = nx_probe_request(
+        runtime,
         mount,
         root,
         crate::build_volume::nx::publish_script(),
@@ -22990,7 +24516,6 @@ async fn publish_nx_run(
     let stdout = nx_probe_stdout(handle, build_volume, request).await?;
     crate::build_volume::nx::published(&stdout)
 }
-#[cfg(target_os = "macos")]
 /// Read back the bounded tail of a finished job's stderr for diagnostic purposes.
 ///
 /// Best effort by design: a check whose output cannot be read still fails with its exit
@@ -23019,7 +24544,6 @@ async fn read_job_stderr_tail(
     super::supervisor::diagnostic_stderr_tail(&collected)
 }
 
-#[cfg(target_os = "macos")]
 /// Recognize a Seatbelt-class denial in a child's own stderr, quoted verbatim in the
 /// resulting diagnostic.
 ///
@@ -23082,7 +24606,6 @@ fn refuse_linux_loopback_any(delta: &GrantDelta) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(target_os = "macos")]
 fn normalize_grant_delta(delta: &mut GrantDelta, revoke: bool) -> Result<()> {
     normalize_grant_paths(&mut delta.read)?;
     normalize_grant_paths(&mut delta.write)?;
@@ -23091,7 +24614,6 @@ fn normalize_grant_delta(delta: &mut GrantDelta, revoke: bool) -> Result<()> {
     normalize_egress_delta(&mut delta.egress, revoke)
 }
 
-#[cfg(target_os = "macos")]
 fn normalize_egress_delta(rules: &mut [crate::metadata::EgressRule], revoke: bool) -> Result<()> {
     for rule in rules {
         match cowshed_gateway_types::HostPattern::parse(&rule.host) {
@@ -23108,7 +24630,6 @@ fn normalize_egress_delta(rules: &mut [crate::metadata::EgressRule], revoke: boo
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn normalize_relative_denies(paths: &mut Vec<PathBuf>) -> Result<()> {
     for path in paths.iter_mut() {
         if path.as_os_str().is_empty()
@@ -23131,7 +24652,6 @@ fn normalize_relative_denies(paths: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn normalize_grant_paths(paths: &mut Vec<PathBuf>) -> Result<()> {
     for path in paths.iter_mut() {
         let original = std::mem::take(path);
@@ -23142,7 +24662,6 @@ fn normalize_grant_paths(paths: &mut Vec<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn grant_path_usage(path: &Path, detail: impl std::fmt::Display) -> CowshedError {
     CowshedError::usage(
         format!("grant path {} {detail}", path.display()),
@@ -23150,7 +24669,6 @@ fn grant_path_usage(path: &Path, detail: impl std::fmt::Display) -> CowshedError
     )
 }
 
-#[cfg(target_os = "macos")]
 fn resolve_grant_path(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() || crate::sandbox::canonical_lexical_absolute(path).is_none() {
         return Err(grant_path_usage(
@@ -23170,7 +24688,6 @@ fn resolve_grant_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn require_canonical_grant_path(original: &Path, real: PathBuf) -> Result<PathBuf> {
     if !crate::repository::is_lexically_canonical(&real) {
         return Err(grant_path_usage(
@@ -23181,12 +24698,10 @@ fn require_canonical_grant_path(original: &Path, real: PathBuf) -> Result<PathBu
     Ok(real)
 }
 
-#[cfg(target_os = "macos")]
 fn ambiguous_grant_parent_dir(path: &Path) -> Result<PathBuf> {
     Err(grant_path_usage(path, "has '..' after a missing component"))
 }
 
-#[cfg(target_os = "macos")]
 fn resolve_missing_grant_path(path: &Path) -> Result<PathBuf> {
     let mut resolved = PathBuf::from("/");
     let mut remaining = path.components();
@@ -23250,7 +24765,6 @@ fn resolve_missing_grant_path(path: &Path) -> Result<PathBuf> {
     require_canonical_grant_path(path, resolved)
 }
 
-#[cfg(target_os = "macos")]
 fn apply_grant_delta(grants: &mut GrantSet, delta: GrantDelta, revoke: bool) {
     update_ordered_set(&mut grants.read, delta.read, revoke);
     update_ordered_set(&mut grants.write, delta.write, revoke);
@@ -23264,14 +24778,12 @@ fn apply_grant_delta(grants: &mut GrantSet, delta: GrantDelta, revoke: bool) {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn update_ordered_set<T: Ord>(current: &mut Vec<T>, delta: Vec<T>, revoke: bool) {
     update_set(current, delta, revoke);
     current.sort();
     current.dedup();
 }
 
-#[cfg(target_os = "macos")]
 fn update_set<T: PartialEq>(current: &mut Vec<T>, delta: Vec<T>, revoke: bool) {
     if revoke {
         current.retain(|value| !delta.contains(value));
@@ -23288,7 +24800,6 @@ fn update_set<T: PartialEq>(current: &mut Vec<T>, delta: Vec<T>, revoke: bool) {
 /// restates its rule in place, or appends it for a host not yet granted; revoking a host removes
 /// its rule whatever it holds. Comparing whole rules instead left an intercepted and an opaque rule
 /// side by side for one host, so no grant could ever change a host's mode.
-#[cfg(target_os = "macos")]
 fn update_egress(
     current: &mut Vec<crate::metadata::EgressRule>,
     delta: Vec<crate::metadata::EgressRule>,
@@ -23338,7 +24849,7 @@ mod grant_unit_tests {
             shed_links: Vec::new(),
             exec_temp_dir: PathBuf::from("/private/tmp/cowshed-grant-unit"),
             store_root: mount_root.join("store"),
-            port_block: crate::metadata::PortBlock::new(40_960, 16).unwrap(),
+            port_block: Some(crate::metadata::PortBlock::new(40_960, 16).unwrap()),
             retained_port_blocks: Vec::new(),
             cpu_pool_directory: None,
             mode: RunSandboxMode::ReadWrite,
@@ -23751,7 +25262,6 @@ mod grant_unit_tests {
 /// project policy. One reader for every consumer — the supervisor sandbox, its reuse check, and
 /// the grant verbs' validation — so none of them can see a different snapshot than the gateway
 /// session built from the same policy.
-#[cfg(target_os = "macos")]
 fn effective_workspace_grants(
     layout: &crate::storage::StorageLayout,
     workspace: &GrantSet,
@@ -23763,7 +25273,6 @@ fn effective_workspace_grants(
 
 /// The trusted project policy; a policy that cannot be read completely fails closed before any
 /// supervisor launches or any grant is recorded against it.
-#[cfg(target_os = "macos")]
 fn read_project_policy(path: &Path) -> Result<crate::project_policy::ProjectPolicy> {
     crate::project_policy::ProjectPolicy::read(path).map_err(|error| {
         CowshedError::integrity(
@@ -23774,7 +25283,6 @@ fn read_project_policy(path: &Path) -> Result<crate::project_policy::ProjectPoli
 }
 
 /// Refuse a grant snapshot the sandbox would refuse at launch, with the remedy for each cause.
-#[cfg(target_os = "macos")]
 fn validate_grant_sandbox(config: &crate::sandbox::SandboxConfig) -> Result<()> {
     crate::sandbox::validate_sandbox_config(config).map_err(|error| match error {
         crate::sandbox::SandboxError::GrantIntersectsDeny { .. } => CowshedError::sandbox_denied(
@@ -23798,7 +25306,6 @@ fn validate_grant_sandbox(config: &crate::sandbox::SandboxConfig) -> Result<()> 
 
 /// `build_volume_mount` is the checkout's build volume as resolved now
 /// ([`crate::build_volume::BuildVolumeLayout::grant`]); a grant-only validation passes `None`.
-#[cfg(target_os = "macos")]
 #[allow(clippy::too_many_arguments)]
 fn supervisor_sandbox(
     home: &Path,
@@ -23835,17 +25342,19 @@ fn supervisor_sandbox(
 
 /// The retirements the trash records: each image there whose grants sidecar names it. An image
 /// without one has no record to read.
-#[cfg(target_os = "macos")]
 #[derive(Debug, Default)]
 struct RetiredTrash {
     recorded: Vec<crate::storage::lifecycle::RetiredRef>,
 }
 
-#[cfg(target_os = "macos")]
-fn retired_refs<H: crate::storage::apfs::ApfsExecutionHost>(
+/// The retired workspaces recorded in `project_root`'s trash. `image_files` is whether the
+/// project's host keeps a payload as an image file (`ApfsExecutionHost::has_physical_volumes`)
+/// or as a directory: an entry of the other kind is not this host's and is refused.
+fn retired_refs(
     project_root: &Path,
     repo_id: &RepoId,
     workspaces: Option<&std::collections::BTreeSet<WorkspaceName>>,
+    image_files: bool,
 ) -> Result<RetiredTrash> {
     use crate::metadata::{DetachedWorkspaceMetadata, WorkspaceRole, sidecar_path};
     use crate::storage::lifecycle::{LifecycleWorkspace, RetiredRef, Revision};
@@ -23900,12 +25409,12 @@ fn retired_refs<H: crate::storage::apfs::ApfsExecutionHost>(
                 "cowshed doctor --json",
             )
         })?;
-        let expected_type = if H::HAS_PHYSICAL_VOLUMES {
+        let expected_type = if image_files {
             "regular file"
         } else {
             "directory"
         };
-        let matches_backend = if H::HAS_PHYSICAL_VOLUMES {
+        let matches_backend = if image_files {
             file_type.is_file()
         } else {
             file_type.is_dir()
@@ -24035,11 +25544,9 @@ mod retired_recovery_tests {
         .write_for_image(&image)
         .unwrap();
 
-        let retired = retired_refs::<
-            crate::storage::apfs::native::MacOsApfsExecutionHost<cowshed_apfs::SystemCommandRunner>,
-        >(&project_root, &repo_id, None)
-        .unwrap()
-        .recorded;
+        let retired = retired_refs(&project_root, &repo_id, None, true)
+            .unwrap()
+            .recorded;
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].workspace().incarnation(), &incarnation);
         assert_eq!(
@@ -24092,11 +25599,9 @@ mod retired_recovery_tests {
         .write_for_image(&image)
         .expect("retired sidecar");
 
-        let retired = retired_refs::<
-            crate::storage::apfs::native::MacOsApfsExecutionHost<cowshed_apfs::SystemCommandRunner>,
-        >(&project_root, &repo_id, None)
-        .expect("retired pending image is recoverable from its exact trash identity")
-        .recorded;
+        let retired = retired_refs(&project_root, &repo_id, None, true)
+            .expect("retired pending image is recoverable from its exact trash identity")
+            .recorded;
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].workspace().incarnation(), &incarnation);
         assert_eq!(
@@ -24111,10 +25616,8 @@ mod retired_recovery_tests {
         mismatched
             .write_for_image(&image)
             .expect("change metadata identity");
-        retired_refs::<
-            crate::storage::apfs::native::MacOsApfsExecutionHost<cowshed_apfs::SystemCommandRunner>,
-        >(&project_root, &repo_id, None)
-        .expect_err("a mismatched workspace identity cannot authorize reclamation");
+        retired_refs(&project_root, &repo_id, None, true)
+            .expect_err("a mismatched workspace identity cannot authorize reclamation");
         mismatched.workspace = name.clone();
         mismatched
             .write_for_image(&image)
@@ -24128,11 +25631,9 @@ mod retired_recovery_tests {
         mismatched
             .write_for_image(&live)
             .expect("new canonical metadata");
-        let retired = retired_refs::<
-            crate::storage::apfs::native::MacOsApfsExecutionHost<cowshed_apfs::SystemCommandRunner>,
-        >(&project_root, &repo_id, None)
-        .expect("new use of the name cannot invalidate old retired trash")
-        .recorded;
+        let retired = retired_refs(&project_root, &repo_id, None, true)
+            .expect("new use of the name cannot invalidate old retired trash")
+            .recorded;
         assert_eq!(retired[0].workspace().incarnation(), &incarnation);
         assert!(live.exists(), "discovery cannot touch the new workspace");
         assert!(image.exists(), "discovery cannot delete old retired bytes");
@@ -24181,11 +25682,9 @@ mod retired_recovery_tests {
         .write_for_image(&image)
         .unwrap();
 
-        let retired = retired_refs::<
-            crate::storage::apfs::native::MacOsApfsExecutionHost<cowshed_apfs::SystemCommandRunner>,
-        >(&project_root, &repo_id, None)
-        .unwrap()
-        .recorded;
+        let retired = retired_refs(&project_root, &repo_id, None, true)
+            .unwrap()
+            .recorded;
         assert_eq!(retired.len(), 1);
         assert_eq!(retired[0].workspace().incarnation(), &incarnation);
         assert_eq!(
@@ -24200,7 +25699,6 @@ mod retired_recovery_tests {
     }
 }
 
-#[cfg(target_os = "macos")]
 fn native_staged_error(
     error: crate::storage::apfs::StagedExecutionError<CowshedError>,
 ) -> CowshedError {
@@ -24221,7 +25719,6 @@ fn native_staged_error(
 
 /// A fork's or rename's staged clone error, noting in `reclaimed` whether the storage reclaimed
 /// the fresh clone the refusing initializer ran on, which decides what the verb withdraws.
-#[cfg(target_os = "macos")]
 fn native_clone_error(
     error: crate::storage::apfs::StagedExecutionError<CowshedError>,
     reclaimed: &mut bool,
@@ -24233,7 +25730,6 @@ fn native_clone_error(
     native_staged_error(error)
 }
 
-#[cfg(target_os = "macos")]
 fn native_retire_error(
     error: crate::storage::apfs::RetireExecutionError<CowshedError>,
 ) -> CowshedError {
@@ -24245,7 +25741,6 @@ fn native_retire_error(
 
 /// Read a capacity the way both image verbs spell it, refusing anything the tools would have to
 /// round or reinterpret before the caller's workspace is touched.
-#[cfg(target_os = "macos")]
 fn parse_capacity(value: &str) -> Result<cowshed_apfs::image::ImageCapacity> {
     cowshed_apfs::image::ImageCapacity::parse(value).map_err(|error| {
         CowshedError::usage(
@@ -24260,7 +25755,6 @@ fn parse_capacity(value: &str) -> Result<cowshed_apfs::image::ImageCapacity> {
 /// minted). A marker from before lineage was recorded is healed once: its ancestors are exactly
 /// the foreign origins already in its records — every one was admitted by the controller that
 /// wrote it — so the marker is rewritten with them and is strict from then on.
-#[cfg(target_os = "macos")]
 fn workspace_lineage(
     census: &crate::census::CensusScope,
     mount: &Path,
@@ -24299,16 +25793,18 @@ fn workspace_lineage(
     Ok(marker.lineage.unwrap_or_default().into_iter().collect())
 }
 
-#[cfg(target_os = "macos")]
 fn native_storage_error(error: crate::storage::apfs::ApfsStorageError) -> CowshedError {
     match error {
         crate::storage::apfs::ApfsStorageError::Conflict(error) => {
             CowshedError::lifecycle_conflict(error)
         }
-        error @ crate::storage::apfs::ApfsStorageError::Unsupported { .. } => CowshedError::usage(
-            error.to_string(),
-            "use the native APFS backend for physical-volume operations",
-        ),
+        crate::storage::apfs::ApfsStorageError::Unsupported {
+            substrate,
+            operation,
+        } => CowshedError::unsupported_on_substrate(crate::error::SubstrateRefusal {
+            substrate,
+            operation,
+        }),
         crate::storage::apfs::ApfsStorageError::GcPlanStale => CowshedError::retryable(
             crate::error::Retry::GcPlanStale,
             "garbage-collection plan became stale: an image was reclaimed or retired between the \
@@ -24364,6 +25860,13 @@ fn native_storage_error(error: crate::storage::apfs::ApfsStorageError) -> Cowshe
             error.to_string(),
             crate::storage::apfs::build_volume_held_hint(holds, open),
         ),
+        // Forks still depend on the workspace: the store is healthy, and the remedy is theirs.
+        ref error @ crate::storage::apfs::ApfsStorageError::DependentForks { .. } => {
+            CowshedError::conflict(
+                error.to_string(),
+                "land or remove each fork first, then retry",
+            )
+        }
         // An operation taking image locks without waiting found one held: its caller, a pass
         // finishing residue, keeps the locks to wait for them alone (01_storage.md, "Lock order").
         ref error @ crate::storage::apfs::ApfsStorageError::ImageLocksHeld { ref held } => {
@@ -24387,14 +25890,12 @@ fn native_storage_error(error: crate::storage::apfs::ApfsStorageError) -> Cowshe
 /// Direct land retirement only inspects holders: Land 4 owns its quiesce signal authority.
 /// Other callers retain their existing record-nominated close, whose ownership hardening
 /// remains open (04_sandbox.md, "Trusted supervisor and child profiles").
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy)]
 enum CheckoutNxCheck {
     Held,
     CloseRecorded,
 }
 
-#[cfg(target_os = "macos")]
 impl CheckoutNxCheck {
     fn supervisor_retirement(self) -> NxDaemonRetirement {
         match self {
@@ -24415,7 +25916,6 @@ impl CheckoutNxCheck {
 /// after adoption it may still name the target's build volume, which does not retire here.
 /// [`crate::build_volume::nx::Busy`] is the caller's to judge: `detach` refuses on it, while
 /// retirement reports it and retains the grace and force for its own workspace image.
-#[cfg(target_os = "macos")]
 async fn check_checkout_nx(
     census: crate::census::CensusScope,
     workspace: &WorkspaceName,
@@ -24451,14 +25951,12 @@ async fn check_checkout_nx(
 
 /// Whether `path` is a directory with nothing in it, as a replaced main leaves its checkout.
 /// Anything unreadable is not proven empty.
-#[cfg(target_os = "macos")]
 fn is_empty_directory(path: &Path) -> bool {
     std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
 /// Whether a file system is mounted exactly at `path`: its device differs from its parent's.
 /// A path nothing is mounted at is a directory of the volume that holds it.
-#[cfg(target_os = "macos")]
 fn is_mount_point(path: &Path) -> std::io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
     let Some(parent) = path.parent() else {
@@ -24473,7 +25971,6 @@ fn is_mount_point(path: &Path) -> std::io::Result<bool> {
 
 /// Main was just mounted from `image`, so naming it must find its volume. A skip says the mount
 /// is not the one cowshed just made: an internal error, never a silent success.
-#[cfg(target_os = "macos")]
 fn require_named_after_mount(named: crate::storage::apfs::Labelled, image: &Path) -> Result<()> {
     use crate::storage::apfs::Labelled;
     match named {
@@ -24489,10 +25986,8 @@ fn require_named_after_mount(named: crate::storage::apfs::Labelled, image: &Path
 
 /// Names a workspace image's volume through the APFS host, which renames only the volume device
 /// the kernel maps that image under the store to.
-#[cfg(target_os = "macos")]
 struct ApfsLabeller<H>(std::sync::Arc<H>);
 
-#[cfg(target_os = "macos")]
 impl<H: RuntimeStorageHost> super::supervisor::VolumeLabeller for ApfsLabeller<H> {
     fn ensure_label(
         &self,
@@ -24510,7 +26005,6 @@ impl<H: RuntimeStorageHost> super::supervisor::VolumeLabeller for ApfsLabeller<H
 /// that is not broken: first the tree census, then the volume census, which also walks mapped
 /// files. With neither naming a process, say so, and name what is mounted inside the volume:
 /// what still holds it then is another user's process or the kernel, which this user cannot see.
-#[cfg(target_os = "macos")]
 fn detach_refused(
     census: &crate::census::CensusScope,
     workspace: &WorkspaceName,
@@ -24605,7 +26099,6 @@ fn detach_refused(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn native_environment_error(
     error: crate::storage::bootstrap::native::NativeBootstrapError,
 ) -> CowshedError {
@@ -24630,7 +26123,6 @@ fn native_integrity_error(error: impl std::fmt::Display) -> CowshedError {
     CowshedError::integrity(error.to_string(), "cowshed doctor --json")
 }
 
-#[cfg(target_os = "macos")]
 fn main_name() -> WorkspaceName {
     WorkspaceName::main()
 }
@@ -24643,7 +26135,6 @@ fn main_name() -> WorkspaceName {
 /// a refusal's hint learns to reach for it by reflex, so the hints here name safe remedies only —
 /// land it, commit it, finish the merge — and the destructive flag is documented where a human
 /// reads options deliberately, in `cowshed rm`'s usage text.
-#[cfg(target_os = "macos")]
 fn removal_in_progress_refusal(workspace: &WorkspaceName, operation: &str) -> CowshedError {
     CowshedError::conflict(
         format!("workspace {workspace} has an in-progress {operation} Git operation"),
@@ -24654,12 +26145,10 @@ fn removal_in_progress_refusal(workspace: &WorkspaceName, operation: &str) -> Co
 /// The age below which an explicit `rm` refuses a session workspace unless forced
 /// (02_workspaces.md, `rm` step 1): younger than the time it takes to write a first edit, a clean
 /// workspace at main is indistinguishable from a landed one, and it is not abandoned.
-#[cfg(target_os = "macos")]
 const YOUNG_WORKSPACE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
 /// What a removal does with a workspace's live owner: a job its supervisor runs or a named shell
 /// session it holds (02_workspaces.md, `rm` step 2; `land` step 5, "Folds").
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum LiveOwner<'a> {
     /// Let the running jobs finish first, as `rm` does; `--force` stops them.
@@ -24672,7 +26161,6 @@ enum LiveOwner<'a> {
     },
 }
 
-#[cfg(target_os = "macos")]
 impl LiveOwner<'_> {
     const fn retire_when(self, force: bool) -> RetireWhen {
         match (self, force) {
@@ -24685,14 +26173,12 @@ impl LiveOwner<'_> {
 
 /// Whether a removal still asks how young its workspace is. Only an explicit removal does: a
 /// land retires the unit it just landed, and a replay finishes a removal already authorized.
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum YoungPolicy {
     Refuse,
     Authorized,
 }
 
-#[cfg(target_os = "macos")]
 impl YoungPolicy {
     /// `workspace`, when this removal refuses it for being younger than [`YOUNG_WORKSPACE`].
     fn of(self, workspace: &NativeWorkspace) -> Result<Option<YoungWorkspace>> {
@@ -24708,14 +26194,12 @@ impl YoungPolicy {
 
 /// A workspace younger than [`YOUNG_WORKSPACE`]: when it was created, and how long ago. A creation
 /// time that cannot be read is young with no age: the guard fails closed.
-#[cfg(target_os = "macos")]
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct YoungWorkspace {
     created_at: String,
     age: Option<std::time::Duration>,
 }
 
-#[cfg(target_os = "macos")]
 impl YoungWorkspace {
     fn of(created_at: &str, now: std::time::SystemTime) -> Option<Self> {
         let created = crate::api::dto::UtcTimestamp::new(created_at)
@@ -24758,7 +26242,6 @@ impl YoungWorkspace {
 
 /// What a removal's gates authorized: the commits an abandonment bundles, the ref that keeps a head
 /// the target does not hold, and, when forced, every guard the force overrode, for the deletion log.
-#[cfg(target_os = "macos")]
 struct NativeRemovalAuthority {
     abandoning: Option<NativeLandedState>,
     head_kept_by: Option<crate::api::dto::PushRef>,
@@ -24771,7 +26254,6 @@ struct NativeRemovalAuthority {
 /// and losing the kept directories with the image. `--force` waives none of them: it overrides
 /// only the age floor, which the caller asks last. Answers what the force overrode, for the
 /// deletion log, when the removal was forced.
-#[cfg(target_os = "macos")]
 fn removal_state_gate(
     workspace: &WorkspaceName,
     options: RetireOptions,
@@ -24797,7 +26279,6 @@ fn removal_state_gate(
 }
 
 /// Every guard `--force` overrode: the age floor, when `young` names it.
-#[cfg(target_os = "macos")]
 fn overridden_by_force(
     young: Option<&YoungWorkspace>,
 ) -> Vec<crate::storage::deletion_log::Overridden> {
@@ -24812,7 +26293,6 @@ fn overridden_by_force(
 
 /// A removal refused for youth names the guard and its floor, never the flag that overrides it:
 /// naming the override is what taught coordinator scripts to reach for it by reflex.
-#[cfg(target_os = "macos")]
 fn removal_young_refusal(workspace: &WorkspaceName, young: &YoungWorkspace) -> CowshedError {
     let floor = YOUNG_WORKSPACE.as_secs() / 60;
     let age = match young.age {
@@ -24842,7 +26322,6 @@ fn removal_young_refusal(workspace: &WorkspaceName, young: &YoungWorkspace) -> C
 /// kept aside in `.cowshed/kept` (16_build_volumes.md, "What a refresh does at each path"). So
 /// `rm` and land refuse while any is there, naming ten and a count of the rest, with the remedy
 /// that loses nothing first; `retry` is the command to run again.
-#[cfg(target_os = "macos")]
 fn kept_build_state_refusal(
     workspace: &WorkspaceName,
     kept: &[PathBuf],
@@ -24876,7 +26355,6 @@ fn kept_build_state_refusal(
         },
     )
 }
-#[cfg(target_os = "macos")]
 /// The dirt refusal names what `git status` reads as work, ten paths and a count of the rest, and
 /// remedies that lose nothing.
 fn removal_dirty_refusal(workspace: &WorkspaceName, dirt: &[PathBuf]) -> CowshedError {
@@ -24901,7 +26379,6 @@ fn removal_dirty_refusal(workspace: &WorkspaceName, dirt: &[PathBuf]) -> Cowshed
 
 /// What the removal gate decided about a session's commits. The refusal is an outcome of the
 /// decision, not a failure to make one, so it is a variant here rather than an `Err`.
-#[cfg(target_os = "macos")]
 #[derive(Debug, PartialEq, Eq)]
 enum RemovalLandedDecision {
     /// The head and every other local branch are held: nothing to bundle.
@@ -24920,7 +26397,6 @@ enum RemovalLandedDecision {
 /// caller only turns it into text with [`removal_unlanded_refusal`] — which is the one point
 /// allowed to read more, to explain it. `dirty` says the work tree holds uncommitted work, which an
 /// abandonment commits into its bundle as well, so a landed but dirty workspace still abandons.
-#[cfg(target_os = "macos")]
 fn removal_landed_decision(
     landed: NativeLandedState,
     dirty: bool,
@@ -24937,7 +26413,6 @@ fn removal_landed_decision(
 }
 
 /// Who keeps one tip of a retiring workspace once its image is gone.
-#[cfg(target_os = "macos")]
 #[derive(Debug, Eq, PartialEq)]
 enum TipKeeper<'a> {
     /// The abandon bundle, its only copy: the abandonment kept this tip.
@@ -24955,7 +26430,6 @@ enum TipKeeper<'a> {
 /// passed the gate, which the containment branch answers for. The ref keeps the commit, not a
 /// name, so the checked-out branch, at the head's own tip, is kept by it as `HEAD` is, and a
 /// branch elsewhere never is.
-#[cfg(target_os = "macos")]
 fn tip_keeper<'a>(
     name: &str,
     tip: &GitOid,
@@ -24979,7 +26453,6 @@ fn tip_keeper<'a>(
 /// What a refusal names of each refused tip's commits, keyed by tip: those its target holds
 /// neither by content nor by patch identity, or the reason they could not be read
 /// ([`refused_commits`]).
-#[cfg(target_os = "macos")]
 type UnmatchedCommits =
     std::collections::BTreeMap<GitOid, std::result::Result<Vec<crate::git::CommitSubject>, String>>;
 
@@ -24987,7 +26460,6 @@ type UnmatchedCommits =
 /// (`crate::landing::unmatched_commits`): the head's, and every other branch's that did not
 /// pass. Each is measured at the target head its count was taken at, so the names explain that
 /// count. Read only once the gate has refused, to name what would be lost; it decides nothing.
-#[cfg(target_os = "macos")]
 async fn refused_commits(
     store_root: &std::sync::Arc<Path>,
     target_mount: &Path,
@@ -25033,7 +26505,6 @@ async fn refused_commits(
 /// alone reads as missing work when the work is in fact published and it is local main that has
 /// fallen out of step. It speaks for the head alone, so it joins the head's finding and never a
 /// branch's, and it is silent when the head passed. It explains; the refusal stands either way.
-#[cfg(target_os = "macos")]
 fn removal_unlanded_refusal(
     workspace: &WorkspaceName,
     head: &GitOid,
@@ -25152,13 +26623,11 @@ fn removal_unlanded_refusal(
 
 /// A refusal names this many files, and this many commits; the rest are counted, so a wide change
 /// cannot bury the sentence that matters.
-#[cfg(target_os = "macos")]
 const REFUSAL_PATH_LIMIT: usize = 10;
 
 /// The commits of `tip` that `target` holds neither by content nor by patch identity, as a
 /// refusal names them (`REFUSAL_PATH_LIMIT` of them, then a count), or why they could not be
 /// read. `None` when `tip` was not looked up, which names nothing.
-#[cfg(target_os = "macos")]
 fn unmatched_commits_text(
     unmatched: &UnmatchedCommits,
     tip: &GitOid,
@@ -25184,7 +26653,6 @@ fn unmatched_commits_text(
 }
 
 /// The files a refusal names, each with why `target` does not hold its change.
-#[cfg(target_os = "macos")]
 fn unlanded_paths_text(paths: &[crate::api::dto::UnlandedPath], target: &str) -> String {
     use crate::api::dto::UnlandedChange;
 
@@ -25214,7 +26682,6 @@ fn unlanded_paths_text(paths: &[crate::api::dto::UnlandedPath], target: &str) ->
 
 /// A refused slot binding is the caller's problem, not the store's: the slot is taken, or the
 /// workspace already has one. Only genuine record damage becomes an integrity error.
-#[cfg(target_os = "macos")]
 fn slot_binding_error(error: crate::storage::StorageLayoutError) -> CowshedError {
     use crate::metadata::MetadataError;
     use crate::storage::StorageLayoutError;
@@ -25232,7 +26699,6 @@ fn slot_binding_error(error: crate::storage::StorageLayoutError) -> CowshedError
 
 /// A live source is read through its checkout, so a detached one is refused by name before any
 /// Git read or intent: its checkout is not mounted, and `attach` is the verb that mounts it.
-#[cfg(target_os = "macos")]
 fn require_mounted_source(source: &WorkspaceName, current: &NativeWorkspace) -> Result<()> {
     if matches!(
         current.derived.mount_state,
@@ -25246,7 +26712,6 @@ fn require_mounted_source(source: &WorkspaceName, current: &NativeWorkspace) -> 
     Ok(())
 }
 
-#[cfg(target_os = "macos")]
 fn removal_head_moved_refusal(
     workspace: &WorkspaceName,
     from: &GitOid,
@@ -25258,7 +26723,6 @@ fn removal_head_moved_refusal(
     )
 }
 
-#[cfg(target_os = "macos")]
 fn rename_head_moved_refusal(
     source: &WorkspaceName,
     destination: &WorkspaceName,
@@ -25275,7 +26739,6 @@ fn rename_head_moved_refusal(
 
 /// Which retirement a revalidated fence serves. It decides only which head-moved refusal names
 /// the move; every other check of the fence is the same for both.
-#[cfg(target_os = "macos")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RetirementPurpose<'a> {
     Removal,
@@ -25284,7 +26747,6 @@ enum RetirementPurpose<'a> {
 
 /// Removing main other than by `cowshed unadopt` throws the project's warm image away for good,
 /// so the gate points at the verb that recovers the pre-adoption checkout instead.
-#[cfg(target_os = "macos")]
 fn main_removal_mode_refusal() -> CowshedError {
     CowshedError::conflict(
         "removing main without unadopt destroys this project's warm main image",
@@ -25296,7 +26758,6 @@ fn main_removal_mode_refusal() -> CowshedError {
 ///
 /// Narrowed to `.git`: the workspace needs main's object store and its own administrative
 /// directory, and nothing in main's working tree.
-#[cfg(target_os = "macos")]
 fn git_worktree_repository(
     metadata: &crate::metadata::DetachedWorkspaceMetadata,
     main_mount: PathBuf,
@@ -25310,7 +26771,6 @@ fn git_worktree_repository(
 /// pointer file in the worktree and the `gitdir` file in main's administrative directory from
 /// whichever of the two is still intact, which is what makes it correct whether main moved or the
 /// workspace did.
-#[cfg(target_os = "macos")]
 async fn repair_git_worktree_link(
     store_root: &std::sync::Arc<Path>,
     main_mount: &Path,
@@ -25325,12 +26785,18 @@ async fn repair_git_worktree_link(
 ///
 /// Read from the store-side sidecar, so it answers while the workspace is detached — which is
 /// exactly when retirement and `gc` need it.
-#[cfg(target_os = "macos")]
 fn is_git_worktree(metadata: &crate::metadata::DetachedWorkspaceMetadata) -> bool {
     metadata.info_snapshot.git_worktree
 }
 
-#[cfg(target_os = "macos")]
+/// A workspace's name came to belong to another incarnation between a settle of its mount and a
+/// later read of it: what follows was asked of the workspace that settled, not of its successor.
+fn replaced_while_settling(workspace: &WorkspaceName) -> CowshedError {
+    CowshedError::conflict(
+        format!("workspace {workspace} was replaced while its mount settled"),
+        format!("run the command again to act on {workspace} as it is now"),
+    )
+}
 fn another_process_is_running(workspace: &WorkspaceName) -> CowshedError {
     CowshedError::conflict(
         format!("another cowshed process is running a lifecycle operation on {workspace}"),
@@ -25342,7 +26808,6 @@ fn another_process_is_running(workspace: &WorkspaceName) -> CowshedError {
 /// source, otherwise a historical create from main. Older create intents could name a session without recording it here, so it
 /// is retired as a create from main: the source only anchors the pending image's identity checks,
 /// and the retirement's containment check against main still guards the clone's history.
-#[cfg(target_os = "macos")]
 fn abandoned_clone_origin(
     metadata: &crate::metadata::DetachedWorkspaceMetadata,
 ) -> crate::storage::recovery::LifecycleIntent {
@@ -25365,7 +26830,6 @@ fn abandoned_clone_origin(
 /// Whether a process holds `image`'s lifecycle lock right now — the lock a create, fork
 /// or retirement holds on the image for as long as it works on it. A probe that takes the lock
 /// holds it until it is dropped, so it is fenced like every lease (`fork_lock`).
-#[cfg(target_os = "macos")]
 fn image_lifecycle_lock_is_held(image: &Path) -> Result<bool> {
     use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -25400,7 +26864,6 @@ fn image_lifecycle_lock_is_held(image: &Path) -> Result<bool> {
 ///
 /// Those are different conditions with different remedies: remounting replaces a stale volume,
 /// but `projectRoot` lives inside the image and is rewritten by `attach`, not by unmounting.
-#[cfg(target_os = "macos")]
 fn diagnose_mounted_marker(
     workspace_name: &WorkspaceName,
     marker: &crate::metadata::WorkspaceMarker,
@@ -25447,7 +26910,6 @@ fn diagnose_mounted_marker(
     findings
 }
 
-#[cfg(target_os = "macos")]
 fn merge_driver_finding(
     workspace_name: &WorkspaceName,
     driver: &crate::git::MergeDriver,
@@ -25483,7 +26945,6 @@ fn merge_driver_finding(
 
 /// A physical image's extent count, for the record: no count warns. A fork warns on its measured
 /// source clone time (`SLOW_SOURCE_CLONE`), which no count predicts.
-#[cfg(target_os = "macos")]
 fn image_extents_finding(
     workspace: &WorkspaceName,
     code: &str,
@@ -25503,7 +26964,6 @@ fn image_extents_finding(
 }
 
 /// Unreadable or concurrently changed physical generations are unknown, not fork-ready.
-#[cfg(target_os = "macos")]
 fn image_extents_unread(
     workspace: &WorkspaceName,
     code: &str,
@@ -25524,7 +26984,6 @@ fn image_extents_unread(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn cowshed_upstream_finding(
     workspace_name: &WorkspaceName,
     upstream: &crate::git::CowshedUpstream,
@@ -25556,7 +27015,6 @@ fn cowshed_upstream_finding(
 /// main's own mount. It is accepted only when it resolves to precisely that mount, and the
 /// identity checks then run against the resolved target. Every other symlink is an unrelated path
 /// standing where the checkout belongs, and stays a conflict — the check narrows, never inverts.
-#[cfg(target_os = "macos")]
 async fn resolve_checkout_identity_path(
     path: &Path,
     path_metadata: &std::fs::Metadata,
@@ -25594,7 +27052,6 @@ async fn resolve_checkout_identity_path(
 }
 
 /// A macOS port block collision a workspace of this project is part of, as doctor reports it.
-#[cfg(target_os = "macos")]
 fn port_collision_finding(
     collision: &crate::gateway_inventory::PortCollision,
 ) -> crate::api::dto::Finding {
@@ -25616,7 +27073,6 @@ fn port_collision_finding(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn native_finding(
     code: &str,
     severity: crate::api::dto::FindingSeverity,
@@ -25633,7 +27089,6 @@ fn native_finding(
 
 /// Every build-state path of the checkout at `checkout` that is not what a refresh leaves it,
 /// against the volume its build link names; none for a checkout that links no volume. Reads only.
-#[cfg(target_os = "macos")]
 fn unsettled_build_links(
     checkout: &Path,
 ) -> Result<Vec<(PathBuf, crate::build_volume::link::Unsettled)>> {
@@ -25642,14 +27097,27 @@ fn unsettled_build_links(
         return Ok(Vec::new());
     };
     let state = BuildVolumeState::read(&volume)?;
-    Ok(link::unsettled(checkout, &volume, &state.paths))
+    let (linked, removed) = crate::capabilities::removed_package_caches(checkout, &state.paths)?;
+    let mut unsettled = link::unsettled(checkout, &volume, &linked);
+    // A removed package's cache link a refresh takes off; its absence is what a refresh leaves.
+    unsettled.extend(
+        removed
+            .into_iter()
+            .filter(|cache| link::is_fixed_link(checkout, &cache.state))
+            .map(|cache| {
+                (
+                    cache.state.checkout.as_path().to_owned(),
+                    link::Unsettled::Foreign,
+                )
+            }),
+    );
+    Ok(unsettled)
 }
 
 /// Doctor's report of a build-state path that is not its link onto the workspace's build volume
 /// (16_build_volumes.md, "One link per checkout"). A tool that removes the link -- `nx reset`, an
 /// `rm -rf` of the path -- leaves its next run to make a real directory there, off the volume:
 /// nothing it writes reaches a fork, a land or the volume's carry until a refresh relinks it.
-#[cfg(target_os = "macos")]
 fn build_link_finding(
     workspace: &WorkspaceName,
     checkout: &Path,
@@ -25675,7 +27143,6 @@ fn build_link_finding(
 
 /// Every entry of the checkout's kept build-state directory (16_build_volumes.md, "What a
 /// refresh does at each path"). Reads only.
-#[cfg(target_os = "macos")]
 fn kept_build_state(checkout: &Path) -> Result<Vec<crate::build_volume::kept::Kept>> {
     crate::build_volume::kept::list(checkout).map_err(|error| {
         CowshedError::environment_missing(
@@ -25693,7 +27160,6 @@ fn kept_build_state(checkout: &Path) -> Result<Vec<crate::build_volume::kept::Ke
 /// Doctor's report of a directory a refresh moved aside, intact, from a declared build-state
 /// path where it linked the volume. No refresh or `gc` deletes it, and `rm` and `land` refuse the
 /// workspace while it is there, so it is reported until the operator deletes it.
-#[cfg(target_os = "macos")]
 fn kept_build_state_finding(
     workspace: &WorkspaceName,
     kept: crate::build_volume::kept::Kept,
@@ -25723,7 +27189,6 @@ fn kept_build_state_finding(
     }
 }
 
-#[cfg(target_os = "macos")]
 async fn seed_tree_findings(
     store_root: &std::sync::Arc<Path>,
     workspace: &WorkspaceName,
@@ -25808,7 +27273,6 @@ async fn seed_tree_findings(
 /// Doctor's report of a target whose next fork would reseed it (16_build_volumes.md, "Which
 /// volume a seed holds"): the live volume is nearer the target's tree than the seed, or as near
 /// and written since. A seed the fork keeps is no finding.
-#[cfg(target_os = "macos")]
 fn seed_age_finding(
     workspace: &WorkspaceName,
     age: &super::build_volumes::SeedAge,
@@ -25862,7 +27326,6 @@ fn seed_age_finding(
 /// A stopped supervisor is not proof that every process it started has gone. Recovery may keep
 /// groups whose leader it cannot identify. Ordinary admission remains safe, but replacing or
 /// destroying their image would cut the substrate out from under an unaccounted-for writer.
-#[cfg(target_os = "macos")]
 pub(crate) async fn require_lost_groups_released(
     workspace: &WorkspaceName,
     socket: &super::supervisor_socket::BoundSocket,
@@ -25888,7 +27351,8 @@ pub(crate) async fn require_lost_groups_released(
             ),
             "cowshed doctor --json",
         )
-    })?;
+    })?
+    .unresolved;
     if let Some(group) = groups.first() {
         return Err(CowshedError::conflict(
             format!(
@@ -26001,7 +27465,6 @@ mod unresolved_retirement_tests {
 /// The groups a lost supervisor left that processes still hold although their leader is gone,
 /// observed now from the workspace's ledger ([`super::job_groups::UnresolvedGroup`]). Read-only:
 /// the workspace's next ledger writer drops the ones nothing holds any more.
-#[cfg(target_os = "macos")]
 async fn unresolved_group_findings(
     workspace: &WorkspaceName,
     ledger: PathBuf,
@@ -26064,7 +27527,6 @@ async fn unresolved_group_findings(
 
 /// The transport move an inspecting open left unrecorded: each remote whose recorded URL Git no
 /// longer uses, and the URL it uses now.
-#[cfg(target_os = "macos")]
 fn binding_move_finding(
     recorded: &RepositoryBinding,
     moved: &RepositoryBinding,
@@ -26095,7 +27557,6 @@ fn binding_move_finding(
 
 /// A lifecycle operation journaled and not completed: either its process is still running it,
 /// or it died and the next opening that may finish it does.
-#[cfg(target_os = "macos")]
 fn unfinished_intent_finding(
     workspace: &WorkspaceName,
     verb: &str,
@@ -26119,7 +27580,6 @@ fn unfinished_intent_finding(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn root_held_finding(
     held: &crate::storage::lifecycle::RootHeldMountpoint,
 ) -> crate::api::dto::Finding {
@@ -26140,7 +27600,6 @@ fn root_held_finding(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn root_held_deferred(
     held: &crate::storage::lifecycle::RootHeldMountpoint,
 ) -> crate::api::dto::GcDeferred {
@@ -26153,7 +27612,6 @@ fn root_held_deferred(
     }
 }
 
-#[cfg(target_os = "macos")]
 fn orphan_session_image_findings(
     candidates: &[crate::storage::lifecycle::StorageGcCandidate],
 ) -> impl Iterator<Item = crate::api::dto::Finding> + '_ {
@@ -26181,7 +27639,6 @@ fn orphan_session_image_findings(
 /// quarantine writer's to evolve, and `doctor` must not misreport a future record. A
 /// tombstone whose workspace name no longer parses is skipped for the same reason — the
 /// rekey hint needs the exact name.
-#[cfg(target_os = "macos")]
 fn quarantine_and_companion_findings_blocking(
     store_root: &Path,
     repo_id: &RepoId,
@@ -26256,7 +27713,6 @@ fn quarantine_and_companion_findings_blocking(
 /// hold on the record, not sickness in the data: quarantine never touches the image, so the
 /// data is intact by construction. The hint names the repair: `rekey` consumes the tombstone
 /// and rebuilds the companion, so a quarantined workspace points at its own fix.
-#[cfg(target_os = "macos")]
 fn quarantined_workspace_finding(
     workspace: &WorkspaceName,
     reason: &str,
@@ -26278,7 +27734,6 @@ fn quarantined_workspace_finding(
 ///
 /// Error: the workspace's CA-gated verbs refuse until the companion is rebuilt, and only
 /// `rekey` rebuilds it — `doctor` merely observes, so the hint must not name it.
-#[cfg(target_os = "macos")]
 fn missing_ca_companion_finding(
     workspace: &WorkspaceName,
     layout: &str,
@@ -26299,7 +27754,6 @@ fn missing_ca_companion_finding(
 }
 
 /// Read the existing successful-install receipt; inspection never runs an installer.
-#[cfg(target_os = "macos")]
 fn node_modules_install_findings(
     workspace: &WorkspaceName,
     checkout: &Path,
@@ -27058,7 +28512,7 @@ mod git_worktree_tests {
     /// runs, citing the include and the rule, rather than failing as an opaque exec denial.
     #[tokio::test]
     async fn a_lane_fetch_under_main_tree_include_grants_is_refused_by_name() {
-        let store = crate::temp_root::FixtureStore::new();
+        let store = crate::sandbox::tests::fixture_store();
         let store_root = store.shared();
         let scratch = crate::temp_root::TempRoot::new("cowshed-lane-include");
         let git = |directory: &Path, args: &[&str]| {
@@ -27212,7 +28666,7 @@ mod workspace_origin_tests {
     async fn doctor_names_seed_tree_drift_and_keeps_a_nearer_landed_seed() {
         use super::super::build_volumes::{Frozen, Nearness, Placed, SeedAge};
         use crate::build_volume::BuildVolumeId;
-        let store = crate::temp_root::FixtureStore::new();
+        let store = crate::sandbox::tests::fixture_store();
         let store_root = store.shared();
         let root = temp_directory("seed-tree-doctor");
         let checkout = root.as_path();
@@ -28386,6 +29840,7 @@ mod port_reservation_tests {
         let roots = CanonicalRoots::fixture(
             TestNamespace::mint().expect("a test namespace"),
             root.join("store"),
+            crate::calm_pressure::calm(),
         );
         std::fs::create_dir_all(roots.store()).expect("store");
         let repo = RepoId::parse("acme/widget").expect("repo");
@@ -28809,6 +30264,7 @@ mod port_reservation_tests {
             CanonicalRoots::fixture(
                 TestNamespace::mint().expect("a test namespace"),
                 fixture.store().to_owned(),
+                crate::calm_pressure::calm(),
             ),
         ));
         let staging = fixture.store().join(".staging");
@@ -29005,17 +30461,32 @@ mod port_reservation_tests {
             .expect("a block no claimant on the host holds");
         let block = reservation.grants.port_block.expect("reserved block");
         let claim = block.base() + 1;
-        // The store takes the claim from the reservation's own listener: no unbound interval.
-        let service = reservation
-            .listeners
-            .iter()
-            .position(|listener| listener.local_addr().expect("listener address").port() == claim)
-            .expect("the reservation listens on every port of its block");
+        // The store takes every port of its block from the reservation's own listeners, so no
+        // unbound interval opens on any of them: a store that held one port and let the rest go
+        // lost them to whichever allocator bound the lowest free port next (sb-batch-4 gate 2,
+        // 2026-11-25).
+        assert!(
+            reservation.listeners.iter().any(|listener| listener
+                .local_addr()
+                .expect("listener address")
+                .port()
+                == claim),
+            "the reservation listens on every port of its block"
+        );
         let claims = owner
             .fixture_port_claims()
             .expect("a fixture store holds claims");
-        claims.hold(claim, reservation.listeners.remove(service));
+        let held = reservation.listeners.len();
+        for listener in reservation.listeners.drain(..) {
+            let port = listener.local_addr().expect("listener address").port();
+            claims.hold(port, listener);
+        }
         drop(reservation);
+        // A concurrent allocator binds the lowest free port it finds, as the gate's other tests
+        // and live workspaces do: none of this block's ports is free to it.
+        let intruder = TcpListener::bind((Ipv4Addr::LOCALHOST, block.base()))
+            .expect_err("the store holds every port of its block");
+        assert_eq!(intruder.kind(), ErrorKind::AddrInUse);
 
         let taken = TcpListener::bind((Ipv4Addr::LOCALHOST, claim))
             .expect_err("the store holds its detached block's claim");
@@ -29045,8 +30516,8 @@ mod port_reservation_tests {
             .expect("the claiming store reserves its own block");
         assert_eq!(
             reused.claims.len(),
-            1,
-            "the reservation took the store's claim"
+            held,
+            "the reservation took every claim the store held"
         );
         drop(reused);
         let reset = queued
@@ -29218,7 +30689,7 @@ mod port_reservation_tests {
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod terminal_project_cleanup_tests {
     use super::{
         UnbindCheckpoint, clean_terminal_project_storage, finish_restored_project_unbinding,

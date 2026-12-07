@@ -29,16 +29,8 @@
         "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-cargo-hash.js"
       }
     ],
-    "rustWorkspace": [
-      "cargoClosure",
-      "cargoToolchain",
-      "{workspaceRoot}/packages/cowshed/scripts/*.sh",
-      "{workspaceRoot}/packages/lmao/src/lib/schema/systemSchema.ts",
-      "{workspaceRoot}/packages/lmao/src/lib/capacityTuning.ts"
-    ],
+    "rustWorkspace": ["cargoClosure", "cargoToolchain", "{workspaceRoot}/packages/cowshed/scripts/*.sh"],
     "bunToolchain": [
-      "{workspaceRoot}/tooling/direnv/nixpkgs-overlay/flake.nix",
-      "{workspaceRoot}/tooling/direnv/nixpkgs-overlay/_sources/generated.nix",
       {
         "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh bun --revision"
       },
@@ -48,71 +40,119 @@
     ]
   },
   "targetDefaults": {
-    "build": {
-      "cache": true,
-      "inputs": ["default", "^dependencyDefault", { "externalDependencies": [] }]
-    },
+    "build": [
+      {
+        "cache": true,
+        "inputs": ["default", "^dependencyDefault", { "externalDependencies": [] }]
+      },
+      {
+        "filter": { "executor": "nx:noop" },
+        "inputs": [{ "externalDependencies": [] }]
+      }
+    ],
     "typecheck": {
       "cache": true,
       "outputs": []
     },
-    "test": {
-      "cache": true,
-      "inputs": ["...", "default", "^dependencyDefault", "bunToolchain", { "env": "NODE_ENV" }]
-    },
+    "test": [
+      {
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain",
+          { "env": "NODE_ENV" },
+          { "env": "SMOO_TYPECHECK_TSC" }
+        ]
+      },
+      {
+        "filter": { "executor": "nx:noop" },
+        "inputs": [{ "externalDependencies": [] }]
+      }
+    ],
     "cargo-test": {
       "inputs": ["default", "^dependencyDefault", { "externalDependencies": [] }]
     },
     "cargo-lint": {
       "inputs": [{ "externalDependencies": [] }]
     },
-    "lint": {
-      "cache": true
-    },
+    "lint": [
+      {
+        "cache": true
+      },
+      {
+        "filter": { "executor": "nx:noop" },
+        "inputs": [{ "externalDependencies": [] }]
+      }
+    ],
     "cargo-test-cowshed-*": {
       "dependsOn": ["...", { "projects": ["cowshed"], "target": "apfs-test-root" }]
+    },
+    "cargo-test-cowshed-apfs*": {
+      "dependsOn": ["...", { "projects": ["cowshed"], "target": "apfs-test-root" }, "apfs-test-sweep-bin"],
+      "inputs": ["...", { "dependentTasksOutputFiles": "**/apfs-test-sweep/cowshed-test-sweep", "transitive": false }]
     },
     "cargo-test-cowshed-core-*": {
       "dependsOn": [
         "...",
         { "projects": ["cowshed"], "target": "apfs-test-root" },
+        "apfs-test-sweep-bin",
+        "sandbox-exec-bin",
         { "projects": ["cowshed"], "target": "capability-probe" },
         { "projects": ["cowshed"], "target": "tsc-js" },
         { "projects": ["cowshed"], "target": "napi-native" }
       ],
       "inputs": [
         "...",
+        { "dependentTasksOutputFiles": "**/apfs-test-sweep/cowshed-test-sweep", "transitive": false },
+        { "dependentTasksOutputFiles": "**/sandbox-exec/cowshed-sandbox-exec", "transitive": false },
         { "dependentTasksOutputFiles": "**/capability-probe/diagnostics.json", "transitive": false },
-        { "dependentTasksOutputFiles": "**/*.node", "transitive": true },
+        { "dependentTasksOutputFiles": "**/cowshed.*.node", "transitive": true },
         { "dependentTasksOutputFiles": "**/dist/ts/**/*", "transitive": false },
-        { "externalDependencies": ["nx@24.0.3", "nx@23.2.1", "bun-lock:packages/cowshed"] },
+        { "externalDependencies": ["nx@24.0.6", "nx@23.2.1", "bun-lock:packages/cowshed"] },
         "{workspaceRoot}/patches/nx@*.patch"
-      ]
+      ],
+      "options": { "templateClones": true }
     },
     "cargo-test-cowshed-cli-*": {
       "dependsOn": [
         "...",
         { "projects": ["cowshed"], "target": "apfs-test-root" },
+        "apfs-test-sweep-bin",
+        "sandbox-exec-bin",
         { "projects": ["cowshed"], "target": "tsc-js" },
         { "projects": ["cowshed"], "target": "napi-native" }
       ],
       "inputs": [
         "...",
-        { "dependentTasksOutputFiles": "**/*.node", "transitive": true },
+        { "dependentTasksOutputFiles": "**/apfs-test-sweep/cowshed-test-sweep", "transitive": false },
+        { "dependentTasksOutputFiles": "**/sandbox-exec/cowshed-sandbox-exec", "transitive": false },
+        { "dependentTasksOutputFiles": "**/cowshed.*.node", "transitive": true },
         { "dependentTasksOutputFiles": "**/dist/ts/**/*", "transitive": false },
-        { "externalDependencies": ["nx@24.0.3", "bun-lock:packages/cowshed"] },
+        { "externalDependencies": ["nx@24.0.6", "bun-lock:packages/cowshed"] },
         "{workspaceRoot}/patches/nx@*.patch"
-      ]
+      ],
+      "options": { "templateClones": true }
     },
     "cargo-test-cowshed-gateway": {
       "dependsOn": ["...", { "projects": ["cowshed"], "target": "apfs-test-root" }],
-      "inputs": ["...", { "externalDependencies": ["nx@24.0.3"] }, "{workspaceRoot}/patches/nx@*.patch"]
+      "inputs": ["...", { "externalDependencies": ["nx@24.0.6"] }, "{workspaceRoot}/patches/nx@*.patch"]
+    },
+    "cargo-test-cowshed-napi": {
+      "dependsOn": ["...", "wire-fixtures"]
     },
     "cargo-test-group-real-apfs": {
       "dependsOn": [
         "...",
         { "projects": ["cowshed"], "target": "cli-native" },
+        { "projects": ["cowshed"], "target": "apfs-test-sweep-bin" },
         { "projects": ["cowshed"], "target": "apfs-test-root" }
+      ],
+      "inputs": [
+        "...",
+        { "dependentTasksOutputFiles": "**/apfs-test-sweep/cowshed-test-sweep", "transitive": false },
+        "{workspaceRoot}/packages/cowshed/scripts/apfs-test-sweep.ts"
       ],
       "options": { "env": { "COWSHED_EXECUTABLE": "{workspaceRoot}/packages/cowshed/bin/cowshed" } }
     },
@@ -121,10 +161,20 @@
         "...",
         { "projects": ["cowshed"], "target": "cli-native" },
         { "projects": ["cowshed"], "target": "apfs-test-root" },
+        { "projects": ["cowshed"], "target": "apfs-test-sweep-bin" },
         "cargo-test-group-real-apfs"
       ],
-      "inputs": ["...", { "externalDependencies": ["nx@24.0.3"] }, "{workspaceRoot}/patches/nx@*.patch"],
-      "options": { "env": { "COWSHED_EXECUTABLE": "{workspaceRoot}/packages/cowshed/bin/cowshed" } }
+      "inputs": [
+        "...",
+        { "externalDependencies": ["nx@24.0.6"] },
+        "{workspaceRoot}/patches/nx@*.patch",
+        { "dependentTasksOutputFiles": "**/apfs-test-sweep/cowshed-test-sweep", "transitive": false },
+        "{workspaceRoot}/packages/cowshed/scripts/apfs-test-sweep.ts"
+      ],
+      "options": {
+        "env": { "COWSHED_EXECUTABLE": "{workspaceRoot}/packages/cowshed/bin/cowshed" },
+        "templateClones": true
+      }
     }
   },
   "plugins": [

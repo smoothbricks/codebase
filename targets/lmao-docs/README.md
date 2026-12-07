@@ -21,12 +21,12 @@ The dev server starts at http://localhost:4321.
 
 Run from the repository root:
 
-| Command | Description |
-| --- | --- |
-| `bun install` | Install all workspace dependencies |
-| `bun run --cwd targets/lmao-docs dev` | Start the local dev server |
-| `nx astro-html lmao-docs` | Build the static site to `lmao-docs/dist/` |
-| `bun run --cwd targets/lmao-docs preview` | Preview the production build locally |
+| Command                                   | Description                                |
+| ----------------------------------------- | ------------------------------------------ |
+| `bun install`                             | Install all workspace dependencies         |
+| `bun run --cwd targets/lmao-docs dev`     | Start the local dev server                 |
+| `nx astro-html lmao-docs`                 | Build the static site to `lmao-docs/dist/` |
+| `bun run --cwd targets/lmao-docs preview` | Preview the production build locally       |
 
 Prefer `nx astro-html lmao-docs` for builds — it is the cached Nx target used in CI.
 
@@ -49,8 +49,8 @@ src/content/docs/
 The sidebar is configured in `astro.config.mjs`: each group autogenerates from its directory, so **adding a page never
 requires editing config** — file order is controlled by each page's `sidebar.order` frontmatter.
 
-Runnable, current-API examples for the library live in
-[`packages/lmao/examples/`](../packages/lmao/examples) and are linked from the guides.
+Runnable, current-API examples for the library live in [`packages/lmao/examples/`](../packages/lmao/examples) and are
+linked from the guides.
 
 ## Project layout
 
@@ -84,9 +84,9 @@ behind `prefers-reduced-motion`.
 
 ## Deployment
 
-Hosting is not yet decided, so `site` in `astro.config.mjs` is a placeholder
-(`https://lmao.smoothbricks.dev`). **Update it to the real domain at deploy time** — it is baked into the generated
-`llms.txt` URLs, canonical links, and the sitemap. The build output in `dist/` is static and can be served by any host.
+Hosting is not yet decided, so `site` in `astro.config.mjs` is a placeholder (`https://lmao.smoothbricks.dev`). **Update
+it to the real domain at deploy time** — it is baked into the generated `llms.txt` URLs, canonical links, and the
+sitemap. The build output in `dist/` is static and can be served by any host.
 
 ## Learn more
 

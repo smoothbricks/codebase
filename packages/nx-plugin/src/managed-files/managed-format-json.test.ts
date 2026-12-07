@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { FsTree, flushChanges } from 'nx/src/generators/tree.js';
+import { flushChanges, FsTree } from 'nx/src/generators/tree.js';
 import typia from 'typia';
 import { applyWorkspaceBoundedTestTargetPolicy } from '../bounded-test-policy.js';
 import { managedAssetsRoot } from '../managed-assets.js';
@@ -11,18 +11,20 @@ import { applyPackageTargetPolicy } from '../package-target-policy.js';
 import { applyReleaseConfigPolicy } from '../release-config-policy.js';
 import { renderTypecheckTestFiles, treeSourceListing } from '../typecheck-test-policy.js';
 import { applyWorkspaceConfigPolicy } from '../workspace-config-policy.js';
-import { biomeHookArguments, formatJsonWithBiome, jsonFileText, writeJsonFile } from './managed-format.js';
+import { formatWithTidy, jsonFileText, tidyHookArguments, writeJsonFile } from './managed-format.js';
 import { inspectManagedPaths } from './paths.js';
 import { assertNoManagedConflicts, stageManagedFiles } from './tree.js';
 
-/** What a consumer's repository formats JSON as: the shape this repository's own biome.json declares. */
-const SPACED_BIOME_CONFIG = {
-  formatter: { enabled: true, indentStyle: 'space', indentWidth: 2, lineWidth: 120, lineEnding: 'lf' },
+/** What a consumer's repository formats JSON as: the shape this repository's own tidy.json declares. */
+const SPACED_TIDY_CONFIG = {
+  width: 120,
+  indent: 2,
+  eol: 'lf',
 };
 
-async function makeRepo(config: object = SPACED_BIOME_CONFIG): Promise<string> {
+async function makeRepo(config: object = SPACED_TIDY_CONFIG): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'smoo-managed-json-'));
-  await writeFile(join(root, 'biome.json'), `${JSON.stringify(config)}\n`);
+  await writeFile(join(root, 'tidy.json'), `${JSON.stringify(config)}\n`);
   return root;
 }
 
@@ -37,16 +39,16 @@ async function writeSourceJson(path: string, value: unknown): Promise<void> {
  * commit hook itself rather than a second call into the code under test.
  */
 async function hookCommand(): Promise<string> {
-  const config = typia.assert<{ formatters: { biome: { command: string } } }>(
+  const config = typia.assert<{ formatters: { tidy: { command: string } } }>(
     Bun.YAML.parse(await readFile(join(managedAssetsRoot, 'raw', 'git-format-staged.yml'), 'utf8')),
   );
-  return config.formatters.biome.command;
+  return config.formatters.tidy.command;
 }
 
 async function hookOutput(root: string, path: string, text: string): Promise<string> {
   const command = (await hookCommand()).replaceAll('{}', path);
   const child = spawnSync('sh', ['-c', command], { cwd: root, input: text, encoding: 'utf8' });
-  expect(child.status).toBe(0);
+  expect(child.status, child.stderr).toBe(0);
   return child.stdout;
 }
 
@@ -85,8 +87,8 @@ describe('JSON that smoo writes into a managed repository', () => {
     }
   });
 
-  it("obeys the consumer's own Biome configuration", async () => {
-    const root = await makeRepo({ formatter: { indentStyle: 'tab', lineWidth: 20 } });
+  it("obeys the consumer's own tidy configuration", async () => {
+    const root = await makeRepo({ tabs: true, width: 20 });
     try {
       const text = jsonFileText(join(root, 'package.json'), { files: ['dist', 'src', 'README.md'] });
 
@@ -120,29 +122,33 @@ describe('JSON that smoo writes into a managed repository', () => {
   });
 
   it('runs the command the managed commit hook runs', async () => {
-    expect(`biome ${biomeHookArguments('{}').join(' ')}`).toBe((await hookCommand()).replaceAll("'", ''));
+    expect(`tidy ${tidyHookArguments('{}').join(' ')}`).toBe((await hookCommand()).replaceAll("'", ''));
   });
 
-  it('refuses to write what a Biome that rejects the repository configuration returned', async () => {
-    const root = await makeRepo({ formatter: { lineWidth: 'wide' } });
+  it('refuses to write what a tidy that rejects the repository configuration returned', async () => {
+    const root = await makeRepo({ width: 'wide' });
     try {
-      expect(() => jsonFileText(join(root, 'package.json'), { name: 'x' })).toThrow(/lineWidth/);
+      expect(() => jsonFileText(join(root, 'package.json'), { name: 'x' })).toThrow(/width/);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   });
 
-  it('passes the text through where no Biome is installed: that tree has no hook output to agree with', async () => {
+  it('passes the text through where no tidy is installed: that tree has no hook output to agree with', async () => {
     const root = await makeRepo();
     const path = process.env.PATH;
+    const smooTidy = process.env.SMOO_TIDY;
     try {
       process.env.PATH = '';
+      delete process.env.SMOO_TIDY;
       const text = '{"a":[1]}\n';
 
-      expect(formatJsonWithBiome(join(root, 'a.json'), text)).toBe(text);
+      expect(formatWithTidy(join(root, 'a.json'), text)).toBe(text);
     } finally {
       if (path === undefined) delete process.env.PATH;
       else process.env.PATH = path;
+      if (smooTidy === undefined) delete process.env.SMOO_TIDY;
+      else process.env.SMOO_TIDY = smooTidy;
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -270,39 +276,37 @@ describe('tsconfig.test.json the managed generator writes', () => {
   });
 });
 
-describe('the Biome smoo runs', () => {
-  async function repoWithBiome(script: string): Promise<string> {
+describe('the tidy smoo runs', () => {
+  async function withFakeTidy(script: string, body: (root: string) => void): Promise<void> {
     const root = await makeRepo();
-    await mkdir(join(root, 'node_modules/.bin'), { recursive: true });
-    await writeFile(join(root, 'node_modules/.bin/biome'), `#!/bin/sh\n${script}\n`);
-    await chmod(join(root, 'node_modules/.bin/biome'), 0o755);
-    return root;
+    const fakeTidy = join(root, 'fake-tidy');
+    await writeFile(fakeTidy, `#!/bin/sh\n${script}\n`);
+    await chmod(fakeTidy, 0o755);
+    const previous = process.env.SMOO_TIDY;
+    process.env.SMOO_TIDY = fakeTidy;
+    try {
+      body(root);
+    } finally {
+      if (previous === undefined) delete process.env.SMOO_TIDY;
+      else process.env.SMOO_TIDY = previous;
+      await rm(root, { recursive: true, force: true });
+    }
   }
 
-  it("is the repository's own, found above the file, before the one on PATH", async () => {
-    const root = await repoWithBiome('echo LOCAL');
-    try {
-      expect(formatJsonWithBiome(join(root, 'packages/app/package.json'), '{}\n')).toBe('LOCAL\n');
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
+  it('prefers the pinned SMOO_TIDY binary over PATH', async () => {
+    await withFakeTidy('echo PINNED', (root) => {
+      expect(formatWithTidy(join(root, 'packages/app/package.json'), '{}\n')).toBe('PINNED\n');
+    });
   });
 
-  it('is an error when it exits non-zero, with what it said', async () => {
-    const root = await repoWithBiome('echo broken config >&2; exit 3');
-    try {
-      expect(() => formatJsonWithBiome(join(root, 'a.json'), '{}\n')).toThrow(/exited 3[\s\S]*broken config/);
-    } finally {
-      await rm(root, { recursive: true, force: true });
-    }
-  });
-
-  it('is an error when it answers nothing to real input, never an empty file', async () => {
-    const root = await repoWithBiome('exit 0');
-    try {
-      expect(() => formatJsonWithBiome(join(root, 'a.json'), '{}\n')).toThrow(/returned no content/);
-    } finally {
-      await rm(root, { recursive: true, force: true });
+  it('fails loudly on non-zero exit or empty output for real input', async () => {
+    for (const { script, pattern } of [
+      { script: 'echo broken config >&2; exit 3', pattern: /exited 3[\s\S]*broken config/ },
+      { script: 'exit 0', pattern: /returned no content/ },
+    ]) {
+      await withFakeTidy(script, (root) => {
+        expect(() => formatWithTidy(join(root, 'a.json'), '{}\n')).toThrow(pattern);
+      });
     }
   });
 });

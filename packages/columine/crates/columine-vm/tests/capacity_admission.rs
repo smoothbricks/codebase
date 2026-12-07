@@ -192,6 +192,7 @@ fn each_tier_answers_only_what_the_tier_before_cannot() {
     assert_eq!(
         CapacityCounts {
             bound: 1,
+            program_walks: 1,
             ..CapacityCounts::default()
         },
         counts(&vm)
@@ -480,8 +481,8 @@ fn a_corrupt_host_state_is_refused_at_entry_in_both_modes() {
     assert_eq!(OK, Vm::default().execute_batch(&mut whole, &prog, &cols, 1));
     assert_eq!(Ok(()), validate_state(&whole));
     let meta = SlotMetaView::read(&whole, 0);
-    let keys_at = outer_keys_offset(meta.offset);
-    let ptrs_at = outer_ptrs_offset(meta.offset, meta.capacity);
+    let keys_at = outer_keys_offset(meta.offset, 0);
+    let ptrs_at = outer_ptrs_offset(meta.offset, 0, meta.capacity);
     let live = (0..meta.capacity)
         .find(|&pos| columine_vm::bytes::read_u32(&whole, keys_at + pos * 4) == 5)
         .expect("outer key 5 is live");
@@ -541,8 +542,8 @@ fn a_corrupt_host_state_is_refused_at_entry_in_both_modes() {
     ];
     assert_eq!(OK, Vm::default().execute_batch(&mut whole, &prog, &cols, 1));
     let meta = SlotMetaView::read(&whole, 0);
-    let keys_at = outer_keys_offset(meta.offset);
-    let ptrs_at = outer_ptrs_offset(meta.offset, meta.capacity);
+    let keys_at = outer_keys_offset(meta.offset, 0);
+    let ptrs_at = outer_ptrs_offset(meta.offset, 0, meta.capacity);
     let live = (0..meta.capacity)
         .find(|&pos| columine_vm::bytes::read_u32(&whole, keys_at + pos * 4) == 5)
         .expect("outer key 5 is live");
@@ -1239,4 +1240,146 @@ proptest! {
         let view = BitmosaicView::open(storage.serialized_data(&state).unwrap()).unwrap();
         prop_assert_eq!(view.len(), set.len() as u64);
     }
+}
+
+// ---------------------------------------------------------------------------
+// A counts fold is cleared from its rows.
+// ---------------------------------------------------------------------------
+
+/// A fresh counts frame: prefix `P`, a zero count, the ref word naming the
+/// histogram region and that region: one bin, zero.
+const COUNTS_INIT: [u8; 15] = [b'P', 0, 0, 0, 0, 8, 0, 0, 0, 1, 0, 0, 0, 0, 0];
+
+/// One struct map of declared capacity 16 whose one field is a counts frame,
+/// folded from the key, init offsets, init bytes and bucket columns.
+fn counts_program() -> Vec<u8> {
+    program(
+        1,
+        4,
+        &[
+            Opcode::SlotStructMap as u8,
+            0,
+            SlotType::StructMap as u8,
+            16,
+            0,
+            1,
+            StructFieldType::Vo as u8,
+        ],
+        &[
+            Opcode::BatchStructMapCountsFold as u8,
+            0,
+            0,
+            0,
+            1,
+            2,
+            0,
+            1,
+            4,
+            4,
+            1,
+            3,
+            0,
+            1,
+            b'P',
+        ],
+    )
+}
+
+fn fold_counts(vm: &mut Vm, state: &mut [u8], prog: &[u8], keys: &[u32]) -> u32 {
+    let offsets: Vec<u32> = (0..=keys.len())
+        .map(|row| u32::try_from(row * COUNTS_INIT.len()).unwrap())
+        .collect();
+    let buckets = vec![0u32; keys.len()];
+    let frames = COUNTS_INIT.repeat(keys.len());
+    vm.execute_batch(
+        state,
+        prog,
+        &[
+            u32s_as_bytes(keys),
+            u32s_as_bytes(&offsets),
+            &frames,
+            u32s_as_bytes(&buckets),
+        ],
+        u32::try_from(keys.len()).unwrap(),
+    )
+}
+
+/// The rows a counts fold adds and the init frames it copies into the arena
+/// are read from the batch, so a fold with room runs on the image without a
+/// copy of it: new keys and held frames alike.
+#[test]
+fn a_counts_fold_whose_rows_fit_is_cleared_without_a_dry_run() {
+    let prog = counts_program();
+    let mut state = init(&prog);
+    let mut vm = Vm::default();
+    // Two new rows, one of them named twice.
+    assert_eq!(OK, fold_counts(&mut vm, &mut state, &prog, &[5, 6, 5]));
+    // Held frames fold in place and take no arena.
+    assert_eq!(OK, fold_counts(&mut vm, &mut state, &prog, &[6, 5]));
+    assert_eq!(
+        CapacityCounts {
+            probed: 2,
+            program_walks: 1,
+            ..CapacityCounts::default()
+        },
+        vm.capacity_counts()
+    );
+    let map = columine_vm::vm::CheckedStructMap::bind(&state, 0).unwrap();
+    assert!(map.row(5).is_some() && map.row(6).is_some());
+}
+
+/// Tier 2 probes every open slot against the program its first batch
+/// decoded: a later batch, and a second slot, walk the program no more.
+#[test]
+fn tier_two_reads_the_program_it_decoded_once() {
+    let counts_into = |slot: u8| {
+        [
+            Opcode::BatchStructMapCountsFold as u8,
+            slot,
+            0,
+            0,
+            1,
+            2,
+            0,
+            1,
+            4,
+            4,
+            1,
+            3,
+            0,
+            1,
+            b'P',
+        ]
+    };
+    let map = |slot: u8| {
+        [
+            Opcode::SlotStructMap as u8,
+            slot,
+            SlotType::StructMap as u8,
+            16,
+            0,
+            1,
+            StructFieldType::Vo as u8,
+        ]
+    };
+    let prog = program(
+        2,
+        4,
+        &[map(0), map(1)].concat(),
+        &[counts_into(0), counts_into(1)].concat(),
+    );
+    let mut state = init(&prog);
+    let mut vm = Vm::default();
+    for batch in 0..4u32 {
+        let keys = [10 * batch + 1, 10 * batch + 2, 10 * batch + 1];
+        assert_eq!(OK, fold_counts(&mut vm, &mut state, &prog, &keys));
+    }
+    assert_eq!(
+        CapacityCounts {
+            probed: 4,
+            program_walks: 1,
+            ..CapacityCounts::default()
+        },
+        vm.capacity_counts()
+    );
 }

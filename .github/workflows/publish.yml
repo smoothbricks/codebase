@@ -37,7 +37,7 @@ jobs:
     runs-on:
       ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       fromJSON('["nixos-latest-x64","self-hosted"]') || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: write
       id-token: none
@@ -344,13 +344,12 @@ jobs:
   publish-on-linux:
     needs: [linux-release-candidate, macos-platform]
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: write
       id-token: write
     env:
       LMAO_GIT_REVISION: ${{ github.sha }}
-      TTSC_TSGO_BINARY: ${{ github.workspace }}/node_modules/@typescript/native/bin/tsc
       GH_TOKEN: ${{ github.token }}
       NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
       NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN: ${{ secrets.NX_REMOTE_CACHE_TOKEN }}
@@ -422,7 +421,8 @@ jobs:
         run:
           smoo release repair-pending --ref "${{ github.sha }}" --platform-outputs "${{ runner.temp
           }}/publish-artifacts/publish-macos-arm64-outputs-${{ github.run_id }}/repairs,${{ runner.temp
-          }}/publish-artifacts/publish-macos-x64-outputs-${{ github.run_id }}/repairs" --dry-run "${{ inputs.dry_run }}"
+          }}/publish-artifacts/publish-macos-x64-outputs-${{ github.run_id }}/repairs" --incoming-release-state "${{
+          runner.temp }}/publish-artifacts/publish-release-state-${{ github.run_id }}" --dry-run "${{ inputs.dry_run }}"
 
       # Step 8
       - name: ♻️ Restore validated release state

@@ -3,13 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { readdirSync, readFileSync } from 'node:fs';
 import { copyFile, mkdir, rm, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, relative } from 'node:path';
-
 import ts from 'typescript';
 import typia from 'typia';
-
-import { isRecord } from '../../type-guards.js';
 import { ffiPathProblem } from './ffi-paths.js';
 import type { ScriptcNativeFfi, ScriptcNativeOptions } from './schema.js';
 
@@ -121,15 +117,9 @@ export async function runScriptcNative(
     const untransformed = untransformedTypiaCalls(staging);
     for (const call of untransformed) {
       console.error(
-        'scriptc-native: ' +
-          relative(context.root, call.file) +
-          ':' +
-          call.line +
-          ':' +
-          call.column +
-          ': untransformed ' +
-          call.text +
-          ': ttsc emitted this typia call as written, which it does when the emitting package does not list typia itself',
+        `scriptc-native: ${relative(context.root, call.file)}:${call.line}:${call.column}: untransformed ${
+          call.text
+        }: ttsc emitted this typia call as written, which it does when the emitting package does not list typia itself`,
       );
     }
     if (untransformed.length > 0) return { success: false };
@@ -245,15 +235,6 @@ function javascriptFiles(directory: string): string[] {
     .sort();
 }
 
-/** The executable of the project's own `scriptc` dependency, the declaration that opts a package into this target. */
-function scriptcCompiler(cwd: string): string {
-  const manifestPath = createRequire(join(cwd, 'package.json')).resolve('scriptc/package.json');
-  const manifest: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
-  const bin = isRecord(manifest) && isRecord(manifest.bin) ? manifest.bin.scriptc : undefined;
-  if (typeof bin !== 'string') throw new Error(`${manifestPath}: bin.scriptc must name the scriptc executable`);
-  return join(dirname(manifestPath), bin);
-}
-
 /**
  * What the run needs of a package's FFI manifest: its libraries, which must be none. Every other field passes
  * through.
@@ -359,10 +340,11 @@ export function zigArchiveCommands(invocation: ArchiveInvocation): string[][] {
 }
 
 async function runScriptc(invocation: ScriptcInvocation): Promise<boolean> {
-  // Every triple, the host's own included, builds the same way: scriptc refuses a SCRIPTC_TARGET build unless zig is
-  // its C compiler, since no other driver carries the other platforms' sysroots. zig is found on PATH (devenv.smoo.nix).
+  // Every triple, the host's own included, builds the same way: scriptc comes from PATH (the devenv-pinned
+  // SmoothBricks fork) and refuses an SCRIPTC_TARGET build unless zig is its C compiler, since no other driver
+  // carries the other platforms' sysroots. zig is found on PATH (devenv.smoo.nix).
   // The LLVM IR scriptc keeps beside an executable by default is no declared output.
-  const child = spawn(scriptcCompiler(invocation.cwd), scriptcBuildArguments(invocation), {
+  const child = spawn('scriptc', scriptcBuildArguments(invocation), {
     cwd: invocation.cwd,
     env: { ...process.env, SCRIPTC_TARGET: invocation.triple, SCRIPTC_CC: 'zigcc' },
     stdio: 'inherit',

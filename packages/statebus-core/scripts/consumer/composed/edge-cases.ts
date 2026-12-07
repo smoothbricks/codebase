@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { Err, Ok } from '@smoothbricks/lmao';
 import {
   bindEffect,
+  captureCheckpoint,
   CaptureError,
   type ComposedRuntime,
-  captureCheckpoint,
   composeLibraries,
   defineEffect,
   defineLibrary,
@@ -13,7 +13,7 @@ import {
   recordScenario,
   replayScenario,
 } from '@smoothbricks/statebus-core';
-import { type LoadRequest, loadFingerprint, loadRequestId, previousData } from '@smoothbricks/statebus-data-loader';
+import { loadFingerprint, type LoadRequest, loadRequestId, previousData } from '@smoothbricks/statebus-data-loader';
 import { parseScenario, requestId, shelfCodec, shelfId } from './codecs.js';
 import { canAdjust, inventoryLibrary } from './library.js';
 

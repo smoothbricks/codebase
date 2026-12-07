@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'bun:test';
-
 import { appendIndex, readIndex } from '../operand.js';
 import { encodeProgramHeader, parseReducerProgram } from '../reducer-bytecode.js';
 import {
@@ -174,11 +173,14 @@ describe('parseReducerProgram', () => {
     expect(() => parseReducerProgram(bytecode)).toThrow('Invalid program: unknown struct field type 11');
   });
 
-  it('refuses VO descriptors outside STRUCT_MAP', () => {
+  it('admits VO descriptors in two-key maps and refuses them in ordered lists', () => {
+    // Columine 04 §9: a two-key record holds value-object fields.
     const structMap2 = [Opcode.SLOT_STRUCT_MAP2, 0, SlotType.STRUCT_MAP2, 4, 0, 1, StructFieldType.VO, Opcode.HALT];
-    expect(() => parseReducerProgram(buildProgram(structMap2, 1))).toThrow(
-      'Invalid program: struct-map2 VO field descriptors are not supported',
-    );
+    expect(parseReducerProgram(buildProgram(structMap2, 1)).slotDefs[0]).toEqual({
+      type: SlotType.STRUCT_MAP2,
+      capacity: 4,
+      fieldTypes: [StructFieldType.VO],
+    });
 
     const orderedList = (...descriptor: number[]) =>
       buildProgram([Opcode.SLOT_ORDERED_LIST, 0, SlotType.ORDERED_LIST, 4, 0, ...descriptor, Opcode.HALT], 1);
@@ -194,6 +196,49 @@ describe('parseReducerProgram', () => {
       capacity: 4,
       fieldTypes: [StructFieldType.ARRAY_BOOL],
     });
+  });
+
+  it('parses SLOT_NESTED with inner ORDERED_LIST and refuses invalid descriptors', () => {
+    const nestedList = (aggByte: number, fields: readonly number[]) =>
+      buildProgram(
+        [
+          Opcode.SLOT_NESTED,
+          0,
+          SlotType.NESTED,
+          8,
+          0,
+          SlotType.ORDERED_LIST,
+          4,
+          0,
+          aggByte,
+          fields.length,
+          ...fields,
+          Opcode.HALT,
+        ],
+        1,
+      );
+
+    expect(parseReducerProgram(nestedList(0, [StructFieldType.UINT32, StructFieldType.INT64])).slotDefs[0]).toEqual({
+      type: SlotType.NESTED,
+      outerCapacity: 8,
+      innerType: SlotType.ORDERED_LIST,
+      innerInitialCapacity: 4,
+      fieldTypes: [StructFieldType.UINT32, StructFieldType.INT64],
+    });
+
+    expect(() => parseReducerProgram(nestedList(0, []))).toThrow(
+      'Invalid program: nested ordered-list requires at least one field',
+    );
+    expect(() => parseReducerProgram(nestedList(1, [StructFieldType.UINT32]))).toThrow(
+      'Invalid program: nested ordered-list inner agg type must be 0',
+    );
+    expect(() => parseReducerProgram(nestedList(0, [StructFieldType.VO]))).toThrow(
+      'Invalid program: nested ordered-list field type 10 is not supported',
+    );
+    expect(() => parseReducerProgram(nestedList(0, [StructFieldType.ARRAY_U32]))).toThrow(
+      'Invalid program: nested ordered-list field type 5 is not supported',
+    );
+    expect(() => parseReducerProgram(nestedList(0, [11]))).toThrow('Invalid program: unknown struct field type 11');
   });
 
   it('requires each specialized slot opcode to name its actual native kind', () => {

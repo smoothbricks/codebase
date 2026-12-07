@@ -23,9 +23,9 @@
 
 import { afterEach, describe, expect, it } from 'bun:test';
 import {
-  S as ArrowS,
   activeMaterializerMode,
   type MaterializerMode,
+  S as ArrowS,
   setMaterializerModeOverride,
 } from '@smoothbricks/arrow-builder';
 import { createTestOpMetadata, TEST_TRACER } from '../../__tests__/test-helpers.js';

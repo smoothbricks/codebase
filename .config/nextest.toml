@@ -104,11 +104,8 @@ platform = 'cfg(target_os="macos")'
 run-wrapper = 'real-apfs-code-30s'
 
 
-# The real-image lanes' setup. Before the first fixture of a run that selects any real-image test (the two groups'
-# filters, verbatim) or host-controller test, the archive's sweep reclaims what dead runs left: their directory
-# fixtures, roots, processes and attachments (specs/cowshed/08_testing.md, "Integration tests"). A lane replayed from
-# Nx's cache runs no nextest, so it starts no fixture and sweeps nothing. The script runs from the workspace root,
-# where the lane's archive is.
+# The real-image lanes sweep dead runs with the declared APFS executable before running tests.
+# See specs/cowshed/08_testing.md, "Integration tests".
 [scripts.setup.apfs-sweep]
 command = { command-line = "bun packages/cowshed/scripts/apfs-test-sweep.ts", relative-to = "none" }
 
@@ -116,3 +113,21 @@ command = { command-line = "bun packages/cowshed/scripts/apfs-test-sweep.ts", re
 filter = '(package(cowshed-apfs-tests) and test(/real_apfs_/)) or (package(cowshed-core) and test(/real_apfs_/)) or (package(cowshed-cli) and test(/real_apfs_/)) or test(/host_controller_/)'
 platform = 'cfg(target_os="macos")'
 setup = 'apfs-sweep'
+
+[[profile.integration-apfs.scripts]]
+filter = 'binary_id(cowshed-core::apfs_integration)'
+platform = 'cfg(target_os="macos")'
+setup = 'apfs-sweep'
+
+# A cowshed test thread starts with production's stack. The gateway, each workspace supervisor and
+# each client run their whole runtime on the process's main thread, 8 MiB on macOS, while a test
+# drives the same chain in process on libtest's thread, 2 MiB by default. Measured 2026-11-25 on a
+# debug build: adopting a checkout (open, recover, replay an unfinished intent, re-adopt, ensure its
+# supervisor, render its sandbox, detect capabilities) used 2,109,744 bytes of the test thread's
+# stack in about 100 frames, and a fixture change of a few kilobytes overflowed it.
+[scripts.setup.production-stack]
+command = { command-line = "sh -c 'echo RUST_MIN_STACK=8388608 >> \"$NEXTEST_ENV\"'", relative-to = "none" }
+
+[[profile.default.scripts]]
+filter = 'package(cowshed-core) or package(cowshed-cli) or package(cowshed-shell)'
+setup = 'production-stack'

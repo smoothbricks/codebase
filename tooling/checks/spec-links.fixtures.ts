@@ -17,11 +17,11 @@ import {
   judgeRefs,
   pinnedMissingKeys,
   repoRelative,
+  scanSpecLinks,
   type SpecLinkFinding,
   type SpecLinkRow,
   type SpecLinkTree,
   type SpecLinkViolation,
-  scanSpecLinks,
   trackedAfter,
 } from './spec-links.ts';
 

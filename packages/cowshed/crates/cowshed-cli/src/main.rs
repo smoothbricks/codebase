@@ -12,6 +12,13 @@ fn main() {
     if let Some(code) = cowshed_cli::volume_name::dispatch() {
         std::process::exit(code);
     }
+    // Where this binary is its own sandbox launcher (Linux, 04_sandbox.md "Linux enforcement"),
+    // a launch enters its namespaces and restricts itself here, as one thread, and becomes its
+    // command: it returns only the exit code of a launch that failed. Any other invocation is
+    // from here on a process whose sandboxed launches start this same image.
+    if let Some(code) = cowshed_core::sandbox::dispatch_launcher() {
+        std::process::exit(code);
+    }
     // The gateway host launchd runs (05_gateway.md "The gateway host") does nothing but run its
     // child, so it runs before anything else: one thread, no warm-host registration.
     let mut host = std::env::args_os().skip(1);
@@ -26,19 +33,27 @@ fn main() {
     if let Some(code) = cowshed_cli::land_after::dispatch() {
         std::process::exit(code);
     }
+    // A declared land whose gateway changed build mid-gate hands step 5 (fast-forward + retire) to
+    // the installed build with its recorded proof explicitly (02_workspaces.md step 5).
+    if let Some(code) = cowshed_cli::declared_land::dispatch_step5() {
+        std::process::exit(code);
+    }
     // Before the runtime starts any thread: this binary is also every workspace's warm
     // exec host, and in that role it never returns from here.
-    if let Err(error) = cowshed_shell::dispatch() {
-        cowshed_os::eprintln!(
-            "cowshed: cannot locate this executable for warm workspace shells: {error}"
-        );
-    }
+    cowshed_shell::dispatch();
     cowshed_os::timing::start_clock();
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
     let invocation = match prepare(arguments) {
         Ok(invocation) => invocation,
         Err(code) => std::process::exit(code),
     };
+    // Only now that the invocation owns the descriptors its caller handed it by number: binding
+    // the host program opens one, which would otherwise take a number the caller closed.
+    if let Err(error) = cowshed_shell::register_host() {
+        cowshed_os::eprintln!(
+            "cowshed: cannot locate this executable for warm workspace shells: {error}"
+        );
+    }
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

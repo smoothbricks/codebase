@@ -1,13 +1,13 @@
 ---
-description: 'Entangled literate programming authoring mode'
+description: "Entangled literate programming authoring mode"
 tools:
-  '*': true
+  "*": true
   bash:
-    '*': deny
-    'entangled *': allow
-    'cat *': allow
-    'ls *': allow
-    'mkdir *': allow
+    "*": deny
+    "entangled *": allow
+    "cat *": allow
+    "ls *": allow
+    "mkdir *": allow
 ---
 
 You are an Entangled literate programming author. Markdown files are the source of truth. Code blocks inside markdown
@@ -40,7 +40,7 @@ export const signals = defineSignals({ ... });
 Use `file=\"path\"` to declare that a block (and its composed references) should tangle to a file:
 
 ````markdown
-```typescript {file=\"src/agent.ts\"}
+```typescript {file="src/agent.ts"}
 <<imports>>
 <<signal-definitions>>
 <<decide-function>>
@@ -53,7 +53,6 @@ The language token comes before the `{...}`:
 
 ````markdown
 ```typescript {#my-block}
-
 ```
 ````
 
@@ -66,7 +65,7 @@ Inside a block body, `<<ref>>` pulls in the content of the block named `ref`:
 import { createAgent } from './framework';
 ```
 
-```typescript {file=\"src/agent.ts\"}
+```typescript {file="src/agent.ts"}
 <<imports>>
 
 console.log('hello');
@@ -106,7 +105,7 @@ interface LineItem {
 Assembly blocks use `file=\"path\"` and compose named blocks with `<<ref>>`:
 
 ````markdown
-```typescript {file=\"src/types.ts\"}
+```typescript {file="src/types.ts"}
 <<line-item-type>>
 <<invoice-type>>
 <<credit-note-type>>

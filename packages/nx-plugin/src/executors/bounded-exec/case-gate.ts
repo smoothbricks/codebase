@@ -18,7 +18,7 @@ import { ownedSocketDirectory } from '../../testing.js';
 export const TEST_GATE_ENV = 'MBX_TEST_GATE';
 /**
  * Set to `1` in a run's environment once its endpoint answered that the installed mbx's shim gates its cases
- * (mbx-reservations.ts, `endpointGatesTests`): without it a leaf's runner is sized to its grant.
+ * (endpoint-life.ts, `endpointCapabilities`): without it a leaf's runner is sized to its grant.
  */
 export const TEST_GATE_SERVED_ENV = 'BOUNDED_EXEC_MBX_TEST_GATE';
 /** The line that starts a case. */
@@ -51,11 +51,19 @@ export interface CaseGateSummary {
   /** Cases that ran on the leaf's grant, and on a core of their own. */
   readonly own: number;
   readonly lent: number;
+  /** Cases that never started: still waiting when the run began to end, or ended while they waited. */
+  readonly queued: number;
+  /** Cases running, on the grant or a core of their own, when the run began to end; zero for a run that ended whole. */
+  readonly runningAtEnd: number;
   /** How long the cases on a core of their own held it, summed. */
   readonly lentCoreMs: number;
-  /** How long the cases waited at the gate, summed. */
+  /** How long the cases waited at the gate, summed: each case's wait once, a case that never started's included. */
   readonly waitedCaseMs: number;
 }
+
+/** How one case left its gate: it ran after waiting `waitedMs`, or it never started and waited `waitedMs`. */
+export type CaseOutcome =
+  { readonly kind: 'ran'; readonly waitedMs: number } | { readonly kind: 'queued'; readonly waitedMs: number };
 
 type CaseState =
   | { readonly kind: 'waiting'; readonly since: number }
@@ -63,18 +71,24 @@ type CaseState =
   | { readonly kind: 'lent'; readonly since: number };
 
 /**
- * The gate's decisions, as a state machine over three events: a case arrived, the pool granted a case's request, a
- * case ended. `own` is the leaf's granted cores; `wall` a case's last recorded wall, by which a freed core of the
- * grant picks the longest waiting case, so the cores the pool gives go to the shorter ones and come back soonest.
+ * The gate's decisions, as a state machine over four events: a case arrived, the pool granted a case's request, a
+ * case ended, and the run began to end. `own` is the leaf's granted cores; `wall` a case's last recorded wall, by which
+ * a freed core of the grant picks the longest waiting case, so the cores the pool gives go to the shorter ones and
+ * come back soonest. Once the run is ending no case starts: the cores its teardown frees go back, never to a case that
+ * waited, so what was executing and what was queued is what it was when the run's end began.
  */
 export class CaseGate {
   readonly #cases = new Map<string, CaseState>();
   readonly #waited = new Map<string, number>();
+  readonly #queued = new Map<string, number>();
   #ownRunning = 0;
   #own = 0;
   #lent = 0;
   #lentCoreMs = 0;
   #waitedCaseMs = 0;
+  #ranWallMs = 0;
+  #endingAt: number | null = null;
+  #runningAtEnd = 0;
 
   constructor(
     private readonly own: number,
@@ -86,6 +100,12 @@ export class CaseGate {
   /** A case's shim connected. False for a case already at the gate, which its second connection may not join. */
   arrived(id: string): boolean {
     if (this.#cases.has(id)) return false;
+    if (this.#endingAt !== null) {
+      // An ending run starts nothing: the case waits unanswered until its connection ends, never having started.
+      this.#cases.set(id, { kind: 'waiting', since: this.now() });
+      this.#queue(id, 0);
+      return true;
+    }
     if (this.#ownRunning < this.own) {
       this.#startOwn(id, 0);
       return true;
@@ -95,10 +115,10 @@ export class CaseGate {
     return true;
   }
 
-  /** The pool granted the case's request. One whose case no longer waits gives the core straight back. */
+  /** The pool granted the case's request. One whose case no longer waits, or whose run is ending, gives it back. */
   granted(id: string): void {
     const state = this.#cases.get(id);
-    if (state?.kind !== 'waiting') {
+    if (state?.kind !== 'waiting' || this.#endingAt !== null) {
       this.effects.release(id);
       return;
     }
@@ -114,8 +134,11 @@ export class CaseGate {
     const state = this.#cases.get(id);
     if (state === undefined) return;
     this.#cases.delete(id);
+    if (state.kind !== 'waiting') this.#ranWallMs += this.wall(id);
     switch (state.kind) {
       case 'waiting':
+        // A case that ended while it waited never started; its wait was recorded already if the run was ending.
+        if (!this.#queued.has(id)) this.#queue(id, this.now() - state.since);
         this.effects.release(id);
         return;
       case 'lent':
@@ -124,6 +147,7 @@ export class CaseGate {
         return;
       case 'own': {
         this.#ownRunning -= 1;
+        if (this.#endingAt !== null) return;
         let longest: { id: string; since: number } | null = null;
         for (const [waiting, other] of this.#cases) {
           if (other.kind !== 'waiting') continue;
@@ -139,13 +163,43 @@ export class CaseGate {
     }
   }
 
-  /** How long the case waited at the gate before it started, in ms; zero for one that never did. */
-  waitedMs(id: string): number {
-    return this.#waited.get(id) ?? 0;
+  /**
+   * The run began to end (its command is being stopped, or has exited): from now no case starts. Each case still
+   * waiting has waited until now and never started; each one running is counted as running at the end. Later calls do
+   * nothing, so the first, taken before the teardown frees any core, is the one that counts.
+   */
+  ending(): void {
+    if (this.#endingAt !== null) return;
+    const at = this.now();
+    this.#endingAt = at;
+    for (const [id, state] of this.#cases) {
+      if (state.kind === 'waiting') this.#queue(id, at - state.since);
+      else this.#runningAtEnd += 1;
+    }
+  }
+
+  /** How the case left the gate; null for a case the gate never saw. */
+  outcome(id: string): CaseOutcome | null {
+    const ran = this.#waited.get(id);
+    if (ran !== undefined) return { kind: 'ran', waitedMs: ran };
+    const queued = this.#queued.get(id);
+    return queued === undefined ? null : { kind: 'queued', waitedMs: queued };
+  }
+
+  /** The last recorded walls of the cases that ran and ended, summed. */
+  ranWallMs(): number {
+    return this.#ranWallMs;
   }
 
   summary(): CaseGateSummary {
-    return { own: this.#own, lent: this.#lent, lentCoreMs: this.#lentCoreMs, waitedCaseMs: this.#waitedCaseMs };
+    return {
+      own: this.#own,
+      lent: this.#lent,
+      queued: this.#queued.size,
+      runningAtEnd: this.#runningAtEnd,
+      lentCoreMs: this.#lentCoreMs,
+      waitedCaseMs: this.#waitedCaseMs,
+    };
   }
 
   #startOwn(id: string, waitedMs: number): void {
@@ -160,6 +214,67 @@ export class CaseGate {
     this.#waited.set(id, waitedMs);
     this.#waitedCaseMs += waitedMs;
   }
+
+  #queue(id: string, waitedMs: number): void {
+    this.#queued.set(id, waitedMs);
+    this.#waitedCaseMs += waitedMs;
+  }
+}
+
+/** One core asked of a pool for one case: whether the pool granted it, and how it is given back or withdrawn. */
+export interface CaseCore {
+  /** Settles once the pool grants the core (true), or refuses, loses or is withdrawn the request (false). */
+  readonly granted: Promise<boolean>;
+  /** Gives the core back, or withdraws the request while it waits. Later calls do nothing. */
+  release(): void;
+}
+
+/** A leaf's gate decisions and the cores its waiting cases asked their pool for. */
+export interface GatedCases {
+  readonly cases: CaseGate;
+  /** Gives back every core a case still holds and withdraws every request that waits. */
+  releaseAll(): void;
+}
+
+/**
+ * The gate of a leaf that holds `own` cores, over whichever pool `ask` asks: mbx's, through the run's reservation
+ * endpoint, or the run's own token pool (cpu-pool.ts, `lendParentToken`). `start` answers a case's connection.
+ * `walls` are the cases' last recorded walls; a request is told the work the leaf has left, their sum less the walls
+ * of the cases that ran, by which a token pool lends to the leaf that would otherwise end last.
+ */
+export function gateCases(
+  own: number,
+  walls: ReadonlyMap<string, number>,
+  start: (id: string) => void,
+  ask: (id: string, leftMs: number) => CaseCore,
+): GatedCases {
+  const requests = new Map<string, CaseCore>();
+  let total = 0;
+  for (const wall of walls.values()) total += wall;
+  const cases: CaseGate = new CaseGate(own, (id) => walls.get(id) ?? 0, {
+    start,
+    reserve: (id) => {
+      const held = ask(id, Math.max(0, total - cases.ranWallMs()));
+      requests.set(id, held);
+      void held.granted.then((granted) => {
+        // Released since: the case started on a core of the grant, or ended while it waited.
+        if (requests.get(id) !== held) return;
+        if (granted) cases.granted(id);
+        else requests.delete(id);
+      });
+    },
+    release: (id) => {
+      requests.get(id)?.release();
+      requests.delete(id);
+    },
+  });
+  return {
+    cases,
+    releaseAll: () => {
+      for (const held of requests.values()) held.release();
+      requests.clear();
+    },
+  };
 }
 
 /**

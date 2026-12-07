@@ -11,7 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use cowshed_core::api::dto::{
-    ExpectedRefHead, GitOid, LandOptions, LandReport, LandedReport, RebaseOptions, RebaseResume,
+    Adoption, AdoptionSkip, ExpectedRefHead, GitOid, LandBuildVolume, LandOptions, LandReport,
+    LandSeed, LandTurnName, LandedReport, RebaseOptions, RebaseResume,
 };
 use cowshed_core::declared_land::{
     self as declared, AfterFastForward, AfterRequest, LandDeclaration, LandEvent, LandRecord,
@@ -23,6 +24,12 @@ use cowshed_os::fork_lock::Run as _;
 
 use crate::output::Output;
 use crate::runtime::{CliService, output_error};
+
+/// Internal verb invoked on the installed cowshed binary when a declared land's turn resumed
+/// across a gateway build change mid-gate (02_workspaces.md "A declared land" step 5,
+/// 05_gateway.md "A land step waits for an install in progress").
+pub const STEP5_VERB: &str = "__land-step5";
+const STEP5_PROOF_VERSION: &str = "1";
 
 /// What a declared land was asked for beyond its workspace.
 pub(crate) struct DeclaredLand<'a> {
@@ -80,6 +87,7 @@ pub(crate) async fn land<S, W, E>(
     main: &Path,
     declaration: &LandDeclaration,
     land: DeclaredLand<'_>,
+    step: Option<&crate::install_basis::StepStart>,
     output: &mut Output<W, E>,
 ) -> Result<LandReport>
 where
@@ -87,6 +95,14 @@ where
     W: Write + Send,
     E: Write + Send,
 {
+    let fallback_step;
+    let step = match step {
+        Some(step) => step,
+        None => {
+            fallback_step = crate::install_basis::StepStart::at(&service.support_directory()?);
+            &fallback_step
+        }
+    };
     let root = service.land_turn_root()?;
     let turn_directory = root.join(declaration.turn().as_str());
     let environment = pure_environment(|name| std::env::var_os(name))?;
@@ -113,6 +129,8 @@ where
             repo: declaration.turn().clone(),
             workspace: land.workspace.to_owned(),
             command: format!("cowshed land {}", land.workspace),
+            class: None,
+            resumable: true,
         },
         None,
         output,
@@ -125,7 +143,7 @@ where
     // holding its turn, and ends before anything moves when it is another; `run` then goes on as
     // the installed cowshed (05_gateway.md "A land step waits for an install in progress").
     if let Err(refused) = service.require_daemon_of_this_build().await {
-        turn.end(format!("refused: {}", refused.message));
+        let _ = turn.end(format!("refused: {}", refused.message));
         return Err(refused);
     }
     if land.gate_only {
@@ -144,7 +162,7 @@ where
         .await;
         return match gated {
             Ok(()) => {
-                turn.end(format!("gated {}", preflight.source_head.as_str()));
+                let _ = turn.end(format!("gated {}", preflight.source_head.as_str()));
                 say(
                     output,
                     &format!(
@@ -157,7 +175,7 @@ where
                 Ok(LandReport::Preflighted(preflight))
             }
             Err(error) => {
-                turn.end(format!("refused: {}", error.message));
+                let _ = turn.end(format!("refused: {}", error.message));
                 Err(error)
             }
         };
@@ -175,7 +193,7 @@ where
     .await;
     let routed = match routed {
         Ok(routed) => {
-            turn.end(match &routed.retire {
+            let _ = turn.end(match &routed.retire {
                 Ok(_) => format!("landed {}", routed.head.as_str()),
                 Err(refused) => format!(
                     "landed {}; its retire was refused: {}",
@@ -186,7 +204,7 @@ where
             routed
         }
         Err(error) => {
-            turn.end(format!("refused: {}", error.message));
+            let _ = turn.end(format!("refused: {}", error.message));
             return Err(error);
         }
     };
@@ -251,37 +269,8 @@ where
                 })
                 .collect(),
         };
-        match start_after(service, &request).await {
-            Ok(job) => say(
-                output,
-                &format!(
-                    "the push and after-land commands run as job {job} of main, never awaited; their outcomes go to {}",
-                    turn_directory.join(declared::LANDS_LOG).display(),
-                ),
-            )?,
-            Err(reason) => {
-                let detail = format!(
-                    "the after-land job was not admitted: {reason}; neither the push nor any after-land command ran"
-                );
-                note(
-                    output,
-                    &turn_directory,
-                    LandRecord::now(
-                        if pushing {
-                            LandEvent::PushFailed
-                        } else {
-                            LandEvent::AfterExited
-                        },
-                        routed.head.clone(),
-                        None,
-                        Some(detail.clone()),
-                    ),
-                )?;
-                output
-                    .warning(&format!("landed {}, but {detail}", routed.head.as_str()))
-                    .map_err(output_error)?;
-            }
-        }
+        let started = start_after(service, &request, step).await;
+        record_after_outcome(output, &turn_directory, &routed.head, pushing, started)?;
     }
     let landed = routed.retire?;
     if landed.retired {
@@ -335,12 +324,115 @@ where
 async fn start_after<S: CliService>(
     service: &mut S,
     request: &AfterRequest,
-) -> std::result::Result<u64, String> {
+    step: &crate::install_basis::StepStart,
+) -> std::result::Result<AdmittedAfter, String> {
     let program = service
         .background_program()
         .map_err(|error| error.message)?
         .ok_or_else(|| "this store names no cowshed executable for background work".to_owned())?;
-    let argv = crate::land_after::argv(&program, request).map_err(|error| error.message)?;
+    start_after_with(&program, request, step, |command| async move {
+        service.require_daemon_of_this_build().await?;
+        service
+            .exec(
+                command,
+                crate::runtime::ExecPresentation::Control,
+                &mut std::io::sink(),
+                &mut std::io::sink(),
+            )
+            .await
+            .map(|result| result.info.job_id.get())
+    })
+    .await
+}
+/// Outcome of admitting the after-land job.
+#[derive(Debug, Eq, PartialEq)]
+struct AdmittedAfter {
+    job: u64,
+    /// Present when the installed copy printed a valid job id (proving admission) and then exited
+    /// non-zero (for example, a teardown failure after admission).
+    post_admission_exit: Option<PostAdmissionExit>,
+}
+
+/// A non-zero exit from the installed cowshed copy after it had already printed the admitted job
+/// id on stdout.
+#[derive(Debug, Eq, PartialEq)]
+struct PostAdmissionExit {
+    program: String,
+    status: String,
+    stderr: String,
+}
+
+fn record_after_outcome<W: Write + Send, E: Write + Send>(
+    output: &mut Output<W, E>,
+    turn_directory: &Path,
+    head: &GitOid,
+    pushing: bool,
+    started: std::result::Result<AdmittedAfter, String>,
+) -> Result<()> {
+    match started {
+        Ok(AdmittedAfter {
+            job,
+            post_admission_exit,
+        }) => {
+            say(
+                output,
+                &format!(
+                    "the push and after-land commands run as job {job} of main, never awaited; their outcomes go to {}",
+                    turn_directory.join(declared::LANDS_LOG).display(),
+                ),
+            )?;
+            if let Some(exited) = post_admission_exit {
+                let message = if exited.stderr.is_empty() {
+                    format!(
+                        "the installed cowshed ({}) {} after admitting job {job}",
+                        exited.program, exited.status
+                    )
+                } else {
+                    format!(
+                        "the installed cowshed ({}) {} after admitting job {job}: {}",
+                        exited.program, exited.status, exited.stderr
+                    )
+                };
+                output.warning(&message).map_err(output_error)?;
+            }
+            Ok(())
+        }
+        Err(reason) => {
+            let detail = format!(
+                "the after-land job was not admitted: {reason}; neither the push nor any after-land command ran"
+            );
+            note(
+                output,
+                turn_directory,
+                LandRecord::now(
+                    if pushing {
+                        LandEvent::PushFailed
+                    } else {
+                        LandEvent::AfterExited
+                    },
+                    head.clone(),
+                    None,
+                    Some(detail.clone()),
+                ),
+            )?;
+            output
+                .warning(&format!("landed {}, but {detail}", head.as_str()))
+                .map_err(output_error)
+        }
+    }
+}
+
+async fn start_after_with<F, Fut>(
+    program: &Path,
+    request: &AfterRequest,
+    step: &crate::install_basis::StepStart,
+    submit: F,
+) -> std::result::Result<AdmittedAfter, String>
+where
+    F: FnOnce(crate::runtime::ExecCommand) -> Fut,
+    Fut: std::future::Future<Output = Result<u64>>,
+{
+    let argv = crate::land_after::argv(program, request).map_err(|error| error.message)?;
     let rerun = argv
         .iter()
         .map(|word| shell_word(&word.to_string_lossy()))
@@ -350,7 +442,8 @@ async fn start_after<S: CliService>(
         workspace: cowshed_core::git::MAIN_REMOTE.to_owned(),
         request: cowshed_core::api::ExecRequest {
             command: cowshed_core::api::ExecCommand::Argv(
-                argv.into_iter()
+                argv.iter()
+                    .cloned()
                     .map(cowshed_core::api::CommandArg::from)
                     .collect(),
             ),
@@ -363,6 +456,7 @@ async fn start_after<S: CliService>(
             stderr_copy: None,
             admission_key: None,
             class: cowshed_core::api::ExecClass::Background,
+            lander: None,
             want: None,
             hold: false,
             scope: cowshed_core::api::ExecScope::HostGate,
@@ -372,18 +466,96 @@ async fn start_after<S: CliService>(
         background: true,
         timeout: None,
     };
-    // The request is written, so a job refused now, by a daemon an install restarted onto another
-    // build after this land's turn ended, can be run by hand as the installed cowshed.
-    let result = service
-        .exec(
-            command,
-            crate::runtime::ExecPresentation::Control,
-            &mut std::io::sink(),
-            &mut std::io::sink(),
-        )
+    // The request is written. If the daemon became another build after an install replaced the
+    // stable name since this land began, hand the submission off once to the installed copy;
+    // any other refusal, an unreplaced stable name, or a failed hand-off records push-failed with
+    // the by-hand command.
+    match submit(command).await {
+        Ok(job) => Ok(AdmittedAfter {
+            job,
+            post_admission_exit: None,
+        }),
+        Err(error) if error.other_build_source().is_some() && step.replaced() => {
+            submit_after_as_installed(step.support(), request, &argv, &rerun).await
+        }
+        Err(error) => Err(not_admitted(&error, &rerun)),
+    }
+}
+
+/// Submit the already-written after-land request once through the installed cowshed's `exec`
+/// verb (`--host --background`, carrying `request.environment` verbatim). Never loops: a failure
+/// here returns the reason plus the by-hand rerun command.
+async fn submit_after_as_installed(
+    support: &Path,
+    request: &AfterRequest,
+    argv: &[OsString],
+    rerun: &str,
+) -> std::result::Result<AdmittedAfter, String> {
+    let mut command = crate::install_basis::installed_command(support)
+        .map_err(|error| not_admitted(&error, rerun))?;
+    let program = command.get_program().to_string_lossy().into_owned();
+    command
+        .arg("--project")
+        .arg(&request.main)
+        .arg("--quiet")
+        .args([
+            "exec",
+            cowshed_core::git::MAIN_REMOTE,
+            "--host",
+            "--background",
+            "--",
+        ])
+        .args(argv)
+        .env_clear()
+        .envs(
+            request
+                .environment
+                .iter()
+                .map(|(name, value)| (name, value)),
+        );
+    let (status, stdout, stderr) = crate::doc_commit::run_split(command, None, None)
         .await
-        .map_err(|error| not_admitted(&error, &rerun))?;
-    Ok(result.info.job_id.get())
+        .map_err(|error| not_admitted(&error, rerun))?;
+    let output = String::from_utf8_lossy(&stdout);
+    if let Some(job) = parse_admitted_job_id(&output) {
+        let post_admission_exit = (!status.success()).then(|| PostAdmissionExit {
+            program,
+            status: describe(status),
+            stderr: String::from_utf8_lossy(&stderr).trim().to_owned(),
+        });
+        return Ok(AdmittedAfter {
+            job,
+            post_admission_exit,
+        });
+    }
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
+        let reason = if detail.is_empty() {
+            format!(
+                "the installed cowshed ({program}) failed to submit the after-land job ({})",
+                describe(status)
+            )
+        } else {
+            format!(
+                "the installed cowshed ({program}) failed to submit the after-land job ({}): {detail}",
+                describe(status)
+            )
+        };
+        return Err(format!("{reason}; run it by hand: {rerun}"));
+    }
+    Err(format!(
+        "the installed cowshed ({program}) did not report a job id (stdout: {}); run it by hand: {rerun}",
+        output.trim()
+    ))
+}
+
+/// Parse stdout from `cowshed exec --background` as one bare unsigned job id: non-empty ASCII
+/// digits alone (after trimming surrounding whitespace), rejecting signs, extra lines, or prose.
+fn parse_admitted_job_id(stdout: &str) -> Option<u64> {
+    let trimmed = stdout.trim();
+    (!trimmed.is_empty() && trimmed.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| trimmed.parse::<u64>().ok())
+        .flatten()
 }
 
 /// Why the after-land job was not admitted, and the command that runs it by hand: `rerun`, the
@@ -393,7 +565,7 @@ fn not_admitted(error: &CowshedError, rerun: &str) -> String {
 }
 
 /// `word` as one shell word.
-fn shell_word(word: &str) -> String {
+pub(crate) fn shell_word(word: &str) -> String {
     if !word.is_empty()
         && word
             .bytes()
@@ -463,12 +635,38 @@ where
             return Err(turn_lost(declaration.turn(), "before the gate", &lost));
         }
         gate(main, declaration, workspace, environment, turn).await?;
+        if let Err(lost) = turn.wait_active().await {
+            return Err(turn_lost(
+                declaration.turn(),
+                "before the fast-forward",
+                &lost,
+            ));
+        }
         if let Some(lost) = lost_now(turn).await {
             return Err(turn_lost(
                 declaration.turn(),
                 "before the fast-forward",
                 &lost,
             ));
+        }
+        if turn.resumed_across_restart() {
+            match service.require_daemon_of_this_build().await {
+                Ok(()) => {}
+                Err(refused) if refused.other_build_source().is_some() => {
+                    return handoff_step_5(
+                        service,
+                        main,
+                        declaration,
+                        land,
+                        branch,
+                        base,
+                        head,
+                        turn,
+                    )
+                    .await;
+                }
+                Err(error) => return Err(error),
+            }
         }
         let fast_forward = service
             .land(
@@ -665,15 +863,34 @@ async fn gate(
         .stdout(stderr()?)
         .stderr(stderr()?);
     let shown = shown(&argv);
+    let _bind_guard = turn
+        .prepare_bind()
+        .await
+        .map_err(|loss| turn_lost(declaration.turn(), "before the gate", &loss))?;
     turn.bind_at_exec(&mut command);
-    let mut child = tokio::process::Command::from(command)
-        .spawn()
-        .map_err(|error| crate::land_turn::spawn_error(declaration.gate().program(), &error))?;
+    let mut child = match tokio::process::Command::from(command).spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            drop(_bind_guard);
+            if let Some(loss) = turn.loss() {
+                return Err(CowshedError::environment_missing(
+                    format!("land turn {} was lost: {loss}", declaration.turn()),
+                    "check the host gateway (`cowshed gateway status`), then land again",
+                ));
+            }
+            return Err(crate::land_turn::spawn_error(
+                declaration.gate().program(),
+                &error,
+            ));
+        }
+    };
     let pid = crate::land_turn::spawned_pid(&child);
+    let bound = turn.bound(pid.unsigned_abs()).await;
+    drop(_bind_guard);
     // WHY unbounded: the gate is the land's own work and runs as long as it does; the turn's loss
     // ends the wait, and the gate is then sent SIGTERM and reaped within the reap bound.
     #[allow(clippy::disallowed_methods)]
-    let held = match turn.bound(pid.unsigned_abs()).await {
+    let held = match bound {
         Ok(()) => tokio::select! {
             status = child.wait() => Ok(status),
             error = turn.lost() => Err(format!("land turn {} was lost: {error}", declaration.turn())),
@@ -717,6 +934,299 @@ async fn gate(
         ),
         format!("fix what the gate refused in {workspace}, commit, then cowshed land {workspace}"),
     ))
+}
+
+/// Hand step 5 to the installed cowshed build as a bound child of `turn` after a mid-gate build
+/// upgrade (02_workspaces.md "A declared land" step 5, 05_gateway.md "A land step waits for an
+/// install in progress"). Passes the recorded proof explicitly; never re-runs the gate; fails
+/// closed through the lost-turn path if the installed build refuses the proof format or exits
+/// non-zero.
+#[allow(clippy::too_many_arguments)]
+async fn handoff_step_5<S: CliService>(
+    service: &S,
+    main: &Path,
+    declaration: &LandDeclaration,
+    land: &DeclaredLand<'_>,
+    branch: &str,
+    base: GitOid,
+    head: GitOid,
+    turn: &mut Turn,
+) -> Result<Routed> {
+    use tokio::io::AsyncReadExt as _;
+
+    let program = service.background_program()?.ok_or_else(|| {
+        turn_lost(
+            declaration.turn(),
+            "before step 5 hand-off",
+            &std::io::Error::other(
+                "this store names no installed cowshed executable for step 5 hand-off",
+            ),
+        )
+    })?;
+    let mut command = std::process::Command::new(&program);
+    command
+        .arg(STEP5_VERB)
+        .args(["--proof-version", STEP5_PROOF_VERSION])
+        .args(["--workspace", land.workspace])
+        .args(["--source-head", head.as_str()])
+        .args(["--target-head", base.as_str()])
+        .args(["--ref-turn", declaration.ref_turn().as_str()])
+        .args(["--verdict", "passed"]);
+    if !land.retire {
+        command.arg("--no-retire");
+    }
+    command
+        .current_dir(main)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let _bind_guard = turn
+        .prepare_bind()
+        .await
+        .map_err(|lost| turn_lost(declaration.turn(), "before step 5 hand-off", &lost))?;
+    turn.bind_at_exec(&mut command);
+    let mut child = match tokio::process::Command::from(command).spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            drop(_bind_guard);
+            if let Some(loss) = turn.loss() {
+                return Err(turn_lost(
+                    declaration.turn(),
+                    "starting step 5 hand-off",
+                    &loss,
+                ));
+            }
+            return Err(turn_lost(
+                declaration.turn(),
+                "starting step 5 hand-off",
+                &error,
+            ));
+        }
+    };
+    let pid = crate::land_turn::spawned_pid(&child);
+    let bound = turn.bound(pid.unsigned_abs()).await;
+    drop(_bind_guard);
+    let program_shown = program.display().to_string();
+    if let Err(error) = bound {
+        let stopped = crate::land_turn::forward(pid, libc::SIGTERM, &program_shown);
+        let ended =
+            crate::land_turn::reap_stopped("step 5 hand-off", &mut child, stopped.is_ok()).await;
+        return Err(turn_lost(
+            declaration.turn(),
+            &format!("binding step 5 hand-off ({ended})"),
+            &error,
+        ));
+    }
+
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let read_stdout = async {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    let read_stderr = async {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut buf).await;
+        }
+        buf
+    };
+    // WHY unbounded: step 5 runs as a bound child of the held turn; losing the turn ends the wait,
+    // sends SIGTERM to the child, and reaps it within REAP.
+    #[allow(clippy::disallowed_methods)]
+    let wait_child = async {
+        let (status, out, err) = tokio::join!(child.wait(), read_stdout, read_stderr);
+        (status, out, err)
+    };
+    let outcome = tokio::select! {
+        result = wait_child => Ok(result),
+        lost = turn.lost() => Err(lost),
+    };
+    let (status, stdout, stderr) = match outcome {
+        Ok(done) => done,
+        Err(lost) => {
+            let stopped = crate::land_turn::forward(pid, libc::SIGTERM, &program_shown);
+            let ended =
+                crate::land_turn::reap_stopped("step 5 hand-off", &mut child, stopped.is_ok())
+                    .await;
+            return Err(turn_lost(
+                declaration.turn(),
+                &format!("during step 5 hand-off ({ended})"),
+                &lost,
+            ));
+        }
+    };
+    let status = status
+        .map_err(|error| turn_lost(declaration.turn(), "waiting for step 5 hand-off", &error))?;
+    if !status.success() {
+        let detail = String::from_utf8_lossy(&stderr).trim().to_owned();
+        let reason = if detail.is_empty() {
+            format!(
+                "the installed cowshed ({program_shown}) refused step 5 hand-off ({})",
+                describe(status)
+            )
+        } else {
+            format!(
+                "the installed cowshed ({program_shown}) refused step 5 hand-off ({}): {detail}",
+                describe(status)
+            )
+        };
+        return Err(turn_lost(
+            declaration.turn(),
+            "during step 5 hand-off",
+            &std::io::Error::other(reason),
+        ));
+    }
+    let landed: LandedReport = if !stdout.is_empty() {
+        serde_json::from_slice(&stdout).unwrap_or_else(|_| LandedReport {
+            landed_head: head.clone(),
+            target_branch: branch.to_owned(),
+            previous_target_head: Some(base.clone()),
+            target_was_checked_out: true,
+            retired: false,
+            build_volume: LandBuildVolume {
+                seed: LandSeed::Unchanged,
+                adoption: Adoption::Skipped {
+                    reason: AdoptionSkip::NoLandingVolume,
+                },
+            },
+            folded: Vec::new(),
+        })
+    } else {
+        LandedReport {
+            landed_head: head.clone(),
+            target_branch: branch.to_owned(),
+            previous_target_head: Some(base.clone()),
+            target_was_checked_out: true,
+            retired: false,
+            build_volume: LandBuildVolume {
+                seed: LandSeed::Unchanged,
+                adoption: Adoption::Skipped {
+                    reason: AdoptionSkip::NoLandingVolume,
+                },
+            },
+            folded: Vec::new(),
+        }
+    };
+    Ok(Routed {
+        head: landed.landed_head.clone(),
+        branch: landed.target_branch.clone(),
+        before: base,
+        retire: Ok(landed),
+    })
+}
+
+/// Dispatch `<cowshed> __land-step5 ...` when this process is an installed build invoked by an
+/// older build's declared land after a mid-gate gateway restart (02_workspaces.md "A declared
+/// land" step 5). Returns `Some(exit_code)` when handled, `None` otherwise.
+pub fn dispatch_step5() -> Option<i32> {
+    let mut args = std::env::args_os();
+    let _program = args.next()?;
+    if args.next()? != STEP5_VERB {
+        return None;
+    }
+    let mut proof_version: Option<String> = None;
+    let mut workspace: Option<String> = None;
+    let mut source_head: Option<String> = None;
+    let mut target_head: Option<String> = None;
+    let mut ref_turn: Option<String> = None;
+    let mut verdict: Option<String> = None;
+    let mut retire = true;
+    while let Some(flag) = args.next() {
+        let Some(flag_str) = flag.to_str() else {
+            cowshed_os::eprintln!("refused: non-UTF-8 argument in {STEP5_VERB}");
+            return Some(2);
+        };
+        match flag_str {
+            "--no-retire" => retire = false,
+            "--proof-version" => proof_version = args.next().and_then(|v| v.into_string().ok()),
+            "--workspace" => workspace = args.next().and_then(|v| v.into_string().ok()),
+            "--source-head" => source_head = args.next().and_then(|v| v.into_string().ok()),
+            "--target-head" => target_head = args.next().and_then(|v| v.into_string().ok()),
+            "--ref-turn" => ref_turn = args.next().and_then(|v| v.into_string().ok()),
+            "--verdict" => verdict = args.next().and_then(|v| v.into_string().ok()),
+            other => {
+                cowshed_os::eprintln!("refused: unsupported step-5 proof format option {other}");
+                return Some(2);
+            }
+        }
+    }
+    match proof_version.as_deref() {
+        Some(STEP5_PROOF_VERSION) => {}
+        Some(other) => {
+            cowshed_os::eprintln!("refused: unsupported step-5 proof format v{other}");
+            return Some(2);
+        }
+        None => {
+            cowshed_os::eprintln!("refused: missing step-5 proof format version");
+            return Some(2);
+        }
+    }
+    if verdict.as_deref() != Some("passed") {
+        cowshed_os::eprintln!(
+            "refused: step-5 proof format requires --verdict passed, got {verdict:?}"
+        );
+        return Some(2);
+    }
+    let (Some(workspace), Some(source_head), Some(target_head), Some(ref_turn)) =
+        (workspace, source_head, target_head, ref_turn)
+    else {
+        cowshed_os::eprintln!("refused: incomplete step-5 proof format arguments");
+        return Some(2);
+    };
+    let source_head = match GitOid::new(source_head) {
+        Ok(oid) => oid,
+        Err(error) => {
+            cowshed_os::eprintln!("refused: invalid step-5 proof format source head: {error}");
+            return Some(2);
+        }
+    };
+    let target_head = match GitOid::new(target_head) {
+        Ok(oid) => oid,
+        Err(error) => {
+            cowshed_os::eprintln!("refused: invalid step-5 proof format target head: {error}");
+            return Some(2);
+        }
+    };
+    let ref_turn = match LandTurnName::new(ref_turn) {
+        Ok(name) => name,
+        Err(error) => {
+            cowshed_os::eprintln!("refused: invalid step-5 proof format ref turn: {error}");
+            return Some(2);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            cowshed_os::eprintln!("cowshed: cannot start runtime for {STEP5_VERB}: {error}");
+            return Some(1);
+        }
+    };
+    match runtime.block_on(crate::runtime::run_step5_handoff(
+        &workspace,
+        source_head,
+        target_head,
+        ref_turn,
+        retire,
+    )) {
+        Ok(landed) => {
+            if let Ok(json) = serde_json::to_vec(&landed) {
+                let _ = std::io::stdout().write_all(&json);
+            }
+            Some(0)
+        }
+        Err(error) => {
+            cowshed_os::eprintln!("cowshed: {STEP5_VERB}: {}", error.message);
+            Some(1)
+        }
+    }
 }
 
 /// A declared command in `main`'s pure environment: `direnv exec <main> <argv…>` when main has
@@ -827,14 +1337,15 @@ where
         .arg(main)
         .args(["merge", "--ff-only", "--quiet", theirs.as_str()]);
     let ran = crate::doc_commit::run_split(command, None, Some(&mut turn)).await;
-    let moved = matches!(&ran, Ok((status, _, _)) if status.success());
-    turn.end(if moved {
-        format!("fast-forwarded main to {}", theirs.as_str())
-    } else {
-        "refused: main was not fast-forwarded".to_owned()
-    });
-    let (status, _, stderr) = ran?;
+    let (status, _, stderr) = match ran {
+        Ok(output) => output,
+        Err(error) => {
+            let _ = turn.end("refused: main was not fast-forwarded".to_owned());
+            return Err(error);
+        }
+    };
     if !status.success() {
+        let _ = turn.end("refused: main was not fast-forwarded".to_owned());
         return Err(CowshedError::new(
             ErrorCode::Conflict,
             format!(
@@ -846,6 +1357,17 @@ where
             format!("bring main to {remote}'s {branch}, then cowshed land {workspace}"),
         ));
     }
+    let pruned =
+        cowshed_core::manifest_prune::prune_deleted_manifest_dirs_host(main, &ours, &theirs).await;
+    let _ = turn.end(format!("fast-forwarded main to {}", theirs.as_str()));
+    pruned.map_err(|error| {
+        error.reworded(|message| {
+            format!(
+                "fast-forwarded main to {}, but could not prune deleted manifest directories: {message}",
+                theirs.as_str()
+            )
+        })
+    })?;
     say(
         output,
         &format!(
@@ -1119,5 +1641,352 @@ mod tests {
              run it by hand: '/Users/someone/Library/Application Support/dev.cowshed/bin/cowshed' \
              __land-after /tmp/lands/head.json"
         );
+    }
+
+    fn after_fixture(
+        label: &str,
+    ) -> (
+        crate::temp_root::TempRoot,
+        std::path::PathBuf,
+        super::AfterRequest,
+    ) {
+        use cowshed_core::api::dto::GitOid;
+        use cowshed_core::declared_land::RemoteName;
+        let scratch = crate::temp_root::TempRoot::new_in(
+            &crate::temp_parent::scratch_parent(),
+            &format!("cs-after-{label}"),
+        );
+        let support = scratch.join("support");
+        let bin = support.join("bin");
+        std::fs::create_dir_all(&bin).expect("create support bin");
+        let old = format!("cowshed-{}", "a".repeat(64));
+        std::fs::write(bin.join(&old), b"#!/bin/sh\nexit 99\n").expect("write old copy");
+        std::os::unix::fs::symlink(&old, bin.join(crate::launchd::COWSHED_BINARY_NAME))
+            .expect("link stable name");
+        let main = scratch.join("main");
+        std::fs::create_dir_all(&main).expect("create main");
+        let turn = scratch.join("turn");
+        let request = super::AfterRequest {
+            main,
+            turn,
+            branch: "main".to_owned(),
+            before: GitOid::new("1".repeat(40)).expect("before oid"),
+            head: GitOid::new("2".repeat(40)).expect("head oid"),
+            push: Some(RemoteName::parse("origin".to_owned()).expect("remote")),
+            after: vec![vec!["true".to_owned()]],
+            environment: vec![
+                ("HOME".to_owned(), scratch.display().to_string()),
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ],
+        };
+        (scratch, support, request)
+    }
+
+    fn replace_stable_with_script(support: &std::path::Path, script: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let bin = support.join("bin");
+        let new_name = format!("cowshed-{}", "b".repeat(64));
+        let new_path = bin.join(&new_name);
+        std::fs::write(&new_path, script).expect("write new copy");
+        std::fs::set_permissions(&new_path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod new copy");
+        let stable = bin.join(crate::launchd::COWSHED_BINARY_NAME);
+        std::fs::remove_file(&stable).expect("remove old stable symlink");
+        std::os::unix::fs::symlink(&new_name, &stable).expect("link new stable name");
+        new_path
+    }
+
+    fn other_build_refusal() -> cowshed_core::CowshedError {
+        use cowshed_core::error::OtherBuild;
+        cowshed_core::CowshedError::other_build(OtherBuild {
+            daemon: serde_json::from_value(serde_json::json!("installed-build")).unwrap(),
+            caller: Some(serde_json::from_value(serde_json::json!("landing-build")).unwrap()),
+        })
+    }
+
+    fn read_lands(turn: &std::path::Path) -> Vec<super::LandRecord> {
+        let path = turn.join(cowshed_core::declared_land::LANDS_LOG);
+        if !path.exists() {
+            return Vec::new();
+        }
+        std::fs::read_to_string(&path)
+            .expect("read lands.log")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("parse lands.log record"))
+            .collect()
+    }
+
+    /// Red: an after-land submit refused as another build after an install replaced the stable
+    /// name goes on as the installed copy over the written request and returns the admitted job id.
+    #[tokio::test]
+    async fn an_after_job_refused_as_another_build_after_an_install_goes_on_as_the_installed_copy()
+    {
+        let (scratch, support, request) = after_fixture("admitted");
+        let step = crate::install_basis::StepStart::at(&support);
+        let stable = support
+            .join("bin")
+            .join(crate::launchd::COWSHED_BINARY_NAME);
+        let argv_file = scratch.join("argv.txt");
+        let env_file = scratch.join("env.txt");
+        replace_stable_with_script(
+            &support,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nenv > '{}'\nprintf '77\\n'\n",
+                argv_file.display(),
+                env_file.display(),
+            ),
+        );
+
+        let started = super::start_after_with(&stable, &request, &step, |_| async {
+            Err(other_build_refusal())
+        })
+        .await;
+        assert_eq!(
+            started,
+            Ok(super::AdmittedAfter {
+                job: 77,
+                post_admission_exit: None,
+            }),
+            "installed copy must admit the after-land job"
+        );
+
+        let mut output = super::Output::new(Vec::new(), Vec::new(), false);
+        super::record_after_outcome(&mut output, &request.turn, &request.head, true, started)
+            .expect("record job line");
+        let (_, stderr) = output.into_inner();
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert!(
+            stderr
+                .contains("the push and after-land commands run as job 77 of main, never awaited"),
+            "expected job line on stderr: {stderr}"
+        );
+        assert!(
+            read_lands(&request.turn).is_empty(),
+            "no push-failed record when installed copy admitted the job"
+        );
+
+        let request_path =
+            super::after_directory(&request.turn).join(format!("{}.json", request.head.as_str()));
+        assert!(request_path.is_file(), "request JSON must be written");
+        let passed_argv: Vec<String> = std::fs::read_to_string(&argv_file)
+            .expect("read recorded argv")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            passed_argv,
+            vec![
+                "--project",
+                &request.main.display().to_string(),
+                "--quiet",
+                "exec",
+                "main",
+                "--host",
+                "--background",
+                "--",
+                &stable.display().to_string(),
+                crate::land_after::VERB,
+                &request_path.display().to_string(),
+            ]
+        );
+        let passed_env = std::fs::read_to_string(&env_file).expect("read recorded env");
+        assert!(
+            passed_env
+                .lines()
+                .any(|line| line == format!("HOME={}", scratch.display()))
+                && passed_env.lines().any(|line| line == "PATH=/usr/bin:/bin"),
+            "installed copy must run with request.environment: {passed_env}"
+        );
+    }
+
+    /// Control: a refusal of any other kind never invokes the installed copy, even if the stable
+    /// name changed, and records `push-failed` with the by-hand command.
+    #[tokio::test]
+    async fn an_after_job_with_another_refusal_records_push_failed_without_handoff() {
+        let (scratch, support, request) = after_fixture("other-err");
+        let step = crate::install_basis::StepStart::at(&support);
+        let stable = support
+            .join("bin")
+            .join(crate::launchd::COWSHED_BINARY_NAME);
+        let invoked = scratch.join("invoked");
+        replace_stable_with_script(
+            &support,
+            &format!(
+                "#!/bin/sh\necho ran > '{}'\nprintf '77\\n'\n",
+                invoked.display()
+            ),
+        );
+
+        let started = super::start_after_with(&stable, &request, &step, |_| async {
+            Err(cowshed_core::CowshedError::environment_missing(
+                "daemon unreachable",
+                "start gateway",
+            ))
+        })
+        .await;
+        assert!(
+            started.is_err(),
+            "non-other-build refusal must not hand off"
+        );
+        assert!(!invoked.exists(), "installed copy must not be invoked");
+
+        let mut output = super::Output::new(Vec::new(), Vec::new(), false);
+        super::record_after_outcome(&mut output, &request.turn, &request.head, true, started)
+            .expect("record push-failed");
+        let lands = read_lands(&request.turn);
+        assert_eq!(lands.len(), 1);
+        assert_eq!(lands[0].event, super::LandEvent::PushFailed);
+        let detail = lands[0].detail.as_deref().expect("detail");
+        assert!(
+            detail.contains("daemon unreachable")
+                && detail.contains("run it by hand:")
+                && detail.contains(crate::land_after::VERB),
+            "{detail}"
+        );
+    }
+
+    /// Control: another-build refusal when the stable name was not replaced since the land began
+    /// never invokes the installed copy and records `push-failed` with the by-hand command.
+    #[tokio::test]
+    async fn an_after_job_other_build_without_replaced_stable_name_records_push_failed() {
+        let (scratch, support, request) = after_fixture("unreplaced");
+        let step = crate::install_basis::StepStart::at(&support);
+        let stable = support
+            .join("bin")
+            .join(crate::launchd::COWSHED_BINARY_NAME);
+        let invoked = scratch.join("invoked");
+        // Overwrite the target in place without moving the stable symlink so StepStart::replaced is false.
+        let target = support
+            .join("bin")
+            .join(std::fs::read_link(&stable).expect("stable target"));
+        std::fs::write(
+            &target,
+            format!(
+                "#!/bin/sh\necho ran > '{}'\nprintf '77\\n'\n",
+                invoked.display()
+            ),
+        )
+        .expect("update target");
+
+        let started = super::start_after_with(&stable, &request, &step, |_| async {
+            Err(other_build_refusal())
+        })
+        .await;
+        assert!(started.is_err(), "unreplaced stable name must not hand off");
+        assert!(!invoked.exists(), "unchanged copy must not be invoked");
+
+        let mut output = super::Output::new(Vec::new(), Vec::new(), false);
+        super::record_after_outcome(&mut output, &request.turn, &request.head, true, started)
+            .expect("record push-failed");
+        let lands = read_lands(&request.turn);
+        assert_eq!(lands.len(), 1);
+        assert_eq!(lands[0].event, super::LandEvent::PushFailed);
+        let detail = lands[0].detail.as_deref().expect("detail");
+        assert!(
+            detail.contains("installed-build")
+                && detail.contains("run it by hand:")
+                && detail.contains(crate::land_after::VERB),
+            "{detail}"
+        );
+    }
+
+    /// Control: when the installed copy itself fails (e.g., refused as another build again), the
+    /// submit does not retry and records `push-failed` with the failure and by-hand command.
+    #[tokio::test]
+    async fn an_after_job_whose_installed_copy_fails_records_push_failed_with_rerun() {
+        let (scratch, support, request) = after_fixture("installed-fails");
+        let step = crate::install_basis::StepStart::at(&support);
+        let stable = support
+            .join("bin")
+            .join(crate::launchd::COWSHED_BINARY_NAME);
+        let count_file = scratch.join("calls.log");
+        replace_stable_with_script(
+            &support,
+            &format!(
+                "#!/bin/sh\necho call >> '{}'\necho 'the cowshed daemon is build third-build; this cowshed is build second-build' >&2\nexit 4\n",
+                count_file.display(),
+            ),
+        );
+
+        let started = super::start_after_with(&stable, &request, &step, |_| async {
+            Err(other_build_refusal())
+        })
+        .await;
+        assert!(started.is_err(), "failed installed copy must return Err");
+        let calls = std::fs::read_to_string(&count_file)
+            .expect("installed copy must have been invoked once");
+        assert_eq!(
+            calls.lines().count(),
+            1,
+            "must invoke installed copy once, never loop"
+        );
+
+        let mut output = super::Output::new(Vec::new(), Vec::new(), false);
+        super::record_after_outcome(&mut output, &request.turn, &request.head, true, started)
+            .expect("record push-failed");
+        let lands = read_lands(&request.turn);
+        assert_eq!(lands.len(), 1);
+        assert_eq!(lands[0].event, super::LandEvent::PushFailed);
+        let detail = lands[0].detail.as_deref().expect("detail");
+        assert!(
+            detail.contains("third-build")
+                && detail.contains("run it by hand:")
+                && detail.contains(crate::land_after::VERB),
+            "{detail}"
+        );
+    }
+
+    /// Red: if the installed copy prints a valid job id (proving admission) and then exits nonzero
+    /// (e.g. a teardown failure in bridge.shutdown()), the land treats the job as admitted, records
+    /// no push-failed, and warns with the exit status and stderr detail.
+    #[tokio::test]
+    async fn an_after_job_admitted_before_teardown_failure_returns_job_and_warns_without_push_failed()
+     {
+        let (_scratch, support, request) = after_fixture("teardown-fail");
+        let step = crate::install_basis::StepStart::at(&support);
+        let stable = support
+            .join("bin")
+            .join(crate::launchd::COWSHED_BINARY_NAME);
+        replace_stable_with_script(
+            &support,
+            "#!/bin/sh\nprintf '77\\n'\necho 'bridge shutdown failed' >&2\nexit 1\n",
+        );
+
+        let started = super::start_after_with(&stable, &request, &step, |_| async {
+            Err(other_build_refusal())
+        })
+        .await;
+        let admitted = started
+            .as_ref()
+            .expect("valid job id on stdout proves admission despite nonzero teardown exit");
+        assert_eq!(admitted.job, 77);
+        let post_exit = admitted
+            .post_admission_exit
+            .as_ref()
+            .expect("nonzero teardown exit must be preserved for caller warning");
+        assert_eq!(post_exit.status, "exited 1");
+        assert_eq!(post_exit.stderr, "bridge shutdown failed");
+        let mut output = super::Output::new(Vec::new(), Vec::new(), false);
+        super::record_after_outcome(&mut output, &request.turn, &request.head, true, started)
+            .expect("record admitted job with teardown warning");
+        let (_, stderr) = output.into_inner();
+        let stderr = String::from_utf8_lossy(&stderr);
+        assert!(
+            stderr
+                .contains("the push and after-land commands run as job 77 of main, never awaited"),
+            "expected admitted job line on stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("exited 1 after admitting job 77: bridge shutdown failed"),
+            "expected post-admission exit warning on stderr: {stderr}"
+        );
+        assert!(
+            read_lands(&request.turn).is_empty(),
+            "must not record push-failed once the job id was admitted"
+        );
+        assert_eq!(super::parse_admitted_job_id("77\n"), Some(77));
+        assert_eq!(super::parse_admitted_job_id("+77\n"), None);
+        assert_eq!(super::parse_admitted_job_id("77\nextra\n"), None);
+        assert_eq!(super::parse_admitted_job_id(""), None);
     }
 }

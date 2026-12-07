@@ -5,7 +5,9 @@ use cowshed_core::api::held_lock::DecimalU64;
 use cowshed_core::api::hold::KernelAddress;
 use cowshed_core::api::operations::FdHoldersRequest;
 use cowshed_core::api::server::HostRole;
-use cowshed_core::api::{ExecClass, ExecScope, GrantDelta, LandMode, LandTurnName, RebaseResume};
+use cowshed_core::api::{
+    ExecClass, ExecScope, GrantDelta, LandMode, LandTurnName, RebaseResume, StoreSubstrate,
+};
 use cowshed_core::metadata::{EgressMode, EgressRule, MetadataError, WorkspaceName};
 use cowshed_core::repository::RepoId;
 use std::ffi::{OsStr, OsString};
@@ -55,7 +57,7 @@ pub static COMMAND_GROUPS: &[CommandGroup] = &[
     },
     CommandGroup {
         heading: "storage and cache commands",
-        commands: &[&GC, &RESIZE, &DEFRAG, &CACHE],
+        commands: &[&GC, &RESIZE, &DEFRAG, &RESEED, &CACHE],
     },
     CommandGroup {
         heading: "commands for tools and embedders",
@@ -116,6 +118,7 @@ pub enum Command {
     Mount(MountArgs),
     Resize(ResizeArgs),
     Defrag(DefragArgs),
+    Reseed(ReseedArgs),
     Rekey(RekeyArgs),
     Cache(CacheCommand),
     Gc(GcArgs),
@@ -135,6 +138,9 @@ pub enum Command {
     /// `gateway await-turns -- <cmd...>`: one command, an install, run once the host gateway has
     /// fenced its land turns for it in its order among the lands: no project, no daemon, no runtime.
     AwaitTurns(AwaitTurnsArgs),
+    /// `gateway withdraw-install`: withdraw every install currently waiting for the gateway's land
+    /// turns (never one already fenced): no project, no daemon, no runtime.
+    WithdrawInstall(WithdrawInstallArgs),
     /// Admit this live wrapper, report its handle, then replace it with the child command.
     SubtreeRoot(SubtreeRootArgs),
     /// Retire only the retained subtree identified by one handle on standard input.
@@ -194,6 +200,7 @@ impl Command {
             | Self::Attach(_)
             | Self::Resize(_)
             | Self::Defrag(_)
+            | Self::Reseed(_)
             | Self::Rekey(_)
             | Self::Gc(_)
             | Self::Push(_)
@@ -211,6 +218,7 @@ impl Command {
             | Self::DiskCommand(_)
             | Self::LandTurn(_)
             | Self::AwaitTurns(_)
+            | Self::WithdrawInstall(_)
             | Self::DocCommit(_)
             | Self::SubtreeRoot(_)
             | Self::RetireDescendants(_)
@@ -289,6 +297,14 @@ pub struct AwaitTurnsArgs {
     pub argv: Vec<OsString>,
 }
 
+/// `gateway withdraw-install [--gateway-socket <path>]`: withdraw every install currently waiting
+/// for the gateway's land turns.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WithdrawInstallArgs {
+    /// An explicitly selected gateway; absent asks the host gateway.
+    pub gateway_socket: Option<PathBuf>,
+}
+
 /// `lock <path> [--state-fd <n>] [--owned-pid <pid>]... -- <cmd...>`: the lock file, the descriptor
 /// its state lines go to, the lives a cancellation may reach, and the command run holding it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -336,7 +352,7 @@ pub struct SkillArgs {
 
 /// `stop` takes `--purge` because deactivating an agent and deleting the binary it ran are two
 /// different intentions: the ordinary stop leaves the installed copy so the next `start` is a
-/// plist write, and `--purge` is for a host that is done with cowshed.
+/// write of the service's definition, and `--purge` is for a host that is done with cowshed.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GatewayCommand {
     Start,
@@ -392,12 +408,17 @@ pub struct SetupArgs {
     /// Install the invoking build without judging it, even when it does not contain the installed
     /// cowshed. Without it such a build is refused, naming the binary and the commits it lacks.
     pub downgrade: bool,
+    /// The parent of the ZFS root setup sets up, `<parent>/cowshed`: the pool or any dataset in
+    /// it. It must agree with a `[substrate] parent` the nearest `.cowshed.toml` declares.
+    pub zfs_parent: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct AdoptArgs {
     pub path: Option<PathBuf>,
     pub capacity: Option<OsString>,
+    /// What the project is kept on; `None` is the host's default.
+    pub filesystem: Option<StoreSubstrate>,
     pub repo_id: Option<OsString>,
     pub quarantine: bool,
     pub re_adopt: bool,
@@ -412,6 +433,9 @@ pub struct UnadoptArgs {
     pub abandon: bool,
     /// Stop each session's own running jobs instead of waiting for them.
     pub force: bool,
+    /// Explicit repository identity for discarding an intent-only adoption when the checkout has
+    /// no Git remotes; with remotes, must match a remote candidate as for `adopt`.
+    pub repo_id: Option<OsString>,
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ForkArgs {
@@ -620,6 +644,11 @@ pub struct DefragArgs {
     pub workspace: String,
 }
 
+/// `reseed <ws>` — replace a workspace's build volume with a clone of its target's seed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReseedArgs {
+    pub workspace: String,
+}
 /// `cache clear [<ws>]` — delete a workspace's Nx state and the project's Nx store.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum CacheCommand {
@@ -656,6 +685,7 @@ pub struct RebaseArgs {
     pub expected_source_head: Option<OsString>,
     pub expected_onto_head: Option<OsString>,
     pub resume: Option<RebaseResume>,
+    pub expected_head: Option<OsString>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -912,16 +942,18 @@ pub fn cli_command() -> ClapCommand {
         .args(global_args())
         .subcommand(leaf("adopt").arg(positional("path", 0..=1)).args([
             value("capacity"),
+            value("filesystem"),
             value("repo-id"),
             flag("quarantine"),
             flag("re-adopt"),
         ]))
-        .subcommand(leaf("unadopt").args([flag("abandon"), flag("force")]))
+        .subcommand(leaf("unadopt").args([flag("abandon"), flag("force"), value("repo-id")]))
         .subcommand(leaf("setup").args([
             flag("uninstall"),
             flag("force"),
             flag("retire-caches-volume"),
             flag("downgrade"),
+            value("zfs-parent"),
         ]))
         .subcommand(
             leaf("fork")
@@ -1037,6 +1069,7 @@ pub fn cli_command() -> ClapCommand {
                 .arg(value_once("build")),
         )
         .subcommand(leaf("defrag").arg(positional("workspace", 0..=1)))
+        .subcommand(leaf("reseed").arg(positional("workspace", 0..=1)))
         .subcommand(leaf("rekey").arg(positional("workspace", 0..=1)))
         .subcommand(
             leaf("cache")
@@ -1058,6 +1091,8 @@ pub fn cli_command() -> ClapCommand {
             value("expected-onto-head"),
             flag("continue"),
             flag("abort"),
+            flag("finalize"),
+            value("expected-head"),
         ]))
         .subcommand(leaf("land").arg(positional("workspace", 0..=1)).args([
             value("into"),
@@ -1168,7 +1203,8 @@ pub fn cli_command() -> ClapCommand {
                             .last(true)
                             .allow_hyphen_values(true),
                     ),
-                ),
+                )
+                .subcommand(leaf("withdraw-install").arg(value("gateway-socket"))),
         )
         .subcommand(leaf("controller"))
         .subcommand(leaf("host"))
@@ -1294,6 +1330,7 @@ fn cli_from_matches(matches: ArgMatches) -> Result<Cli, UsageError> {
         "mount" => parse_mount(leaf)?,
         "resize" => parse_resize(leaf)?,
         "defrag" => parse_defrag(leaf)?,
+        "reseed" => parse_reseed(leaf)?,
         "cache" => parse_cache(leaf)?,
         "rekey" => parse_rekey(leaf)?,
         "gc" => parse_gc(leaf)?,
@@ -1651,6 +1688,7 @@ const DISK_COMMAND: CommandSpec = CommandSpec {
         "Runs one `diskutil` or `hdiutil` argv — never a shell string — exactly as cowshed runs its own disk tools: under the host's disk-lifecycle lease, in its own session, with the tool's stdout and stderr passed through as its own bytes and its exit status as this command's (a signal ends it with 128 + the signal). The command's standard input is forwarded to the tool, so a passphrase can be piped to `diskutil apfs unlockVolume … -stdinpassphrase`. It needs no project and asks no daemon: scripts and other programs call it from any directory.",
         "A command that creates or releases a disk-image device — `diskutil image …`, `diskutil eject` and every `hdiutil` verb — is never killed: past 120 s it is waited for, with a `cowshed:` warning on stderr every 30 s, because one killed mid-operation can leak its kernel device until reboot. It also ignores hangup, interrupt and terminate and writes its output to files the runner reads back, so a caller that gives up and kills this command leaves the operation to finish. Every other verb has one total monotonic budget for lease admission and child execution, 120 s by default or --deadline-ms before --. An exhausted budget never executes the native tool; an overrun kills the owned group and waits for the child's actual termination before reporting a wrapper timeout.",
         "Failures of the runner itself — the tool could not be started or waited for, or an ordinary verb hit its deadline — exit 100–106 with a `cowshed:` line on stderr and nothing on stdout, as `exec` reports its wrapper failures. `--json` is refused: the answer is the tool's own output, so ask the tool for structure (`-plist`).",
+        "The tools are macOS's, so the verb is too. On Linux, where a workspace is a ZFS dataset or a directory and nothing attaches a disk image, it refuses with exit 104 before it takes the lease or starts anything.",
     ],
     options: &[
         Opt {
@@ -2256,23 +2294,24 @@ const HOST: CommandSpec = CommandSpec {
 const GATEWAY: CommandSpec = CommandSpec {
     name: "gateway",
     missing: "gateway action is required",
-    args: "<start|stop|status|run|await-turns>",
+    args: "<start|stop|status|run|await-turns|withdraw-install>",
     trailing: "",
     summary: "manage the host gateway",
     about: &[
-        "The gateway is the one trusted process outside every sandbox: workspaces reach the network, main's repository, and each other only through its authenticated Unix socket. `start` installs and loads the per-user LaunchAgent and waits until that socket answers; `stop` boots it out; `status` reports health without starting anything. Both mutations are idempotent.",
-        "`run` is the LaunchAgent's own foreground entrypoint. It validates already-mounted storage and never creates any, so a background start can report missing setup but can never raise an authorization prompt.",
-        "An ordinary `stop` leaves the installed cowshed the agent ran — the content-addressed copies and the stable name linking to one of them: that is host state rather than agent state, and keeping it makes the next `start` a plist write instead of a file copy. `stop --purge` deletes them, and the `cowshed` links on your `PATH` that name them, for a host that is done with the gateway rather than pausing it. `start` installs the running build as the installed cowshed the way `setup` does, and refuses a build that does not contain the installed one.",
-        "`await-turns -- <cmd...>` runs one command, an install, once the gateway has fenced its land turns for it, in its order among the lands: every land queued when it asked ends its turn first, a land that asks meanwhile waits behind it, and the gateway fences every queue the moment the last ticket before it ends. It says on stderr how many turns it waits for and who holds them, runs the command under the fence, holds the fence until the command exits and exits with the command's status. A gateway that cannot wait, a build from before it, is said and the command runs unfenced. `--json` is refused, since its output is the command's own bytes and cowshed's stderr lines.",
+        "The gateway is the one trusted process outside every sandbox: workspaces reach the network, main's repository, and each other only through its authenticated Unix socket. `start` installs and loads the gateway's per-user service — a LaunchAgent on macOS, a systemd user unit on Linux — and waits until that socket answers; `stop` unloads it; `status` reports health without starting anything. Both mutations are idempotent.",
+        "`run` is that service's own foreground entrypoint. It validates already-mounted storage and never creates any, so a background start can report missing setup but can never raise an authorization prompt.",
+        "An ordinary `stop` leaves the installed cowshed the agent ran — the content-addressed copies and the stable name linking to one of them: that is host state rather than agent state, and keeping it makes the next `start` a write of the service's definition instead of a file copy. `stop --purge` deletes them, and the `cowshed` links on your `PATH` that name them, for a host that is done with the gateway rather than pausing it. `start` installs the running build as the installed cowshed the way `setup` does, and refuses a build that does not contain the installed one.",
+        "`await-turns -- <cmd...>` runs one command, an install, once the gateway has fenced its land turns for it, in its order among the lands: every land queued when it asked ends its turn first, a land that asks meanwhile waits behind it, and the gateway fences every queue the moment the last ticket before it ends. It says on stderr how many turns it waits for and who holds them, runs the command under the fence, holds the fence until the command exits and exits with the command's status. If withdrawn while waiting (`withdraw-install`), it runs nothing, writes nothing to stdout and exits 103. A gateway that cannot wait, a build from before it, is said and the command runs unfenced. `--json` is refused, since its output is the command's own bytes and cowshed's stderr lines.",
+        "`withdraw-install` withdraws every install currently waiting for the gateway's land turns (`await-turns`), never an install already holding a fence, so parked land-turn asks are numbered in arrival order at once. It names each withdrawn install by pid and how long it waited.",
     ],
     options: &[
         Opt {
             spelling: "--purge",
-            meaning: "`stop` only: also delete the installed cowshed the agent ran and the PATH links that name it, not just the plist",
+            meaning: "`stop` only: also delete the installed cowshed the agent ran and the PATH links that name it, not just the service's definition",
         },
         Opt {
             spelling: "--gateway-socket <absolute path>",
-            meaning: "`await-turns` only, before --: the gateway whose land turns to wait for instead of the host gateway",
+            meaning: "`await-turns` (before --) and `withdraw-install`: the gateway whose land turns to address instead of the host gateway",
         },
     ],
 };
@@ -2303,6 +2342,21 @@ fn parse_gateway(matches: &ArgMatches, global: &GlobalOptions) -> Result<Command
         return Ok(Command::AwaitTurns(AwaitTurnsArgs {
             gateway_socket,
             argv: command_argv(child, USAGE)?,
+        }));
+    }
+    if action == "withdraw-install" {
+        let gateway_socket = os(child, "gateway-socket").map(PathBuf::from);
+        if gateway_socket
+            .as_ref()
+            .is_some_and(|path| !path.is_absolute())
+        {
+            return Err(UsageError::new(
+                "--gateway-socket must be an absolute path",
+                USAGE,
+            ));
+        }
+        return Ok(Command::WithdrawInstall(WithdrawInstallArgs {
+            gateway_socket,
         }));
     }
     let command = match action {
@@ -2560,9 +2614,27 @@ fn parse_skill(matches: &ArgMatches, global: &GlobalOptions) -> Result<Command, 
 }
 
 fn parse_adopt(matches: &ArgMatches) -> Result<Command, UsageError> {
+    let filesystem = match os(matches, "filesystem") {
+        None => None,
+        Some(value) => Some(match value.to_str() {
+            Some("apfs") => StoreSubstrate::Apfs,
+            Some("zfs") => StoreSubstrate::Zfs,
+            Some("directory") => StoreSubstrate::Directory,
+            _ => {
+                return Err(UsageError::new(
+                    format!(
+                        "--filesystem must be apfs, zfs or directory, got `{}`",
+                        value.to_string_lossy()
+                    ),
+                    &ADOPT,
+                ));
+            }
+        }),
+    };
     Ok(Command::Adopt(AdoptArgs {
         path: os(matches, "path").map(PathBuf::from),
         capacity: os(matches, "capacity"),
+        filesystem,
         repo_id: os(matches, "repo-id"),
         quarantine: flagged(matches, "quarantine"),
         re_adopt: flagged(matches, "re-adopt"),
@@ -2586,6 +2658,10 @@ const ADOPT: CommandSpec = CommandSpec {
         Opt {
             spelling: "--capacity <size>",
             meaning: "capacity of the images this project creates (100g, 1t); `cowshed resize` grows them later",
+        },
+        Opt {
+            spelling: "--filesystem <apfs|zfs|directory>",
+            meaning: "what the project's workspaces are kept on: APFS images or ZFS datasets on macOS (default apfs), and on Linux only what the store is. A value this host does not serve, or another than an adopted project has, is refused before anything changes",
         },
         Opt {
             spelling: "--repo-id <owner/repo>",
@@ -2622,6 +2698,10 @@ const UNADOPT: CommandSpec = CommandSpec {
             spelling: "--force",
             meaning: "stop each session workspace's own running jobs instead of waiting for them; it waives nothing else, and main's own retirement takes no force",
         },
+        Opt {
+            spelling: "--repo-id <owner/repo>",
+            meaning: "identity of an intent-only adoption to discard when the checkout has no remotes; with remotes, must match one, as for `adopt`",
+        },
     ],
 };
 
@@ -2629,6 +2709,7 @@ fn parse_unadopt(matches: &ArgMatches) -> Result<Command, UsageError> {
     Ok(Command::Unadopt(UnadoptArgs {
         abandon: flagged(matches, "abandon"),
         force: flagged(matches, "force"),
+        repo_id: os(matches, "repo-id"),
     }))
 }
 const SETUP: CommandSpec = CommandSpec {
@@ -2638,16 +2719,16 @@ const SETUP: CommandSpec = CommandSpec {
     trailing: "",
     summary: "create or repair host storage",
     about: &[
-        "Brings this host's store volume to its canonical state and pins it in `/etc/fstab`: an absent store is created; no volume is ever deleted unasked. A detached or mis-mounted one is remounted where it belongs, its marker is validated, and the fstab line that survives a reboot is written. It is idempotent — on a healthy host it changes nothing and says so — and it needs no repository, because its subject is the machine rather than a checkout.",
+        "Brings this host's store volume to its canonical state and pins it in `/etc/fstab`: an absent store is created; no volume is ever deleted unasked. A detached or mis-mounted one is remounted where it belongs, its marker is validated, and the fstab line that survives a reboot is written. It is idempotent — on a healthy host it changes nothing and says so — and it needs no repository, because its subject is the machine rather than a checkout. On Linux the store is the `store` dataset of a ZFS root, or a plain directory on a host without one, and nothing is pinned in `/etc/fstab`: ZFS mounts a root's datasets when their pool is imported, and a directory store has nothing to mount.",
         "On a host that still has the retired `cowshed.caches` volume, setup moves everything it holds to its home in the host HOME — each tool's cache to the tool's own default, the gateway's mirrors to cowshed's cache directory, a repository's cache to the `[caches] home` path its main declares — merging where both sides hold a cache and naming, with its size, anything it cannot place. That migration needs no authorization. Once the volume holds nothing but its marker, setup names `cowshed setup --retire-caches-volume` as the attended step that deletes it.",
         "Everything that can require elevation happens inside one authorization session, and every volume's exact intent is printed before the dialog appears; a run with nothing to escalate raises no prompt at all. A volume that exists but is not this host's — a `cowshed.store` in another container — is reported with its device and left exactly as it is, never adopted and never re-created, because re-creating means deleting a volume. `cowshed doctor` explains a host; this repairs one.",
-        "Setup installs the invoking build as the host's cowshed — the CLI and the daemon alike, as one artifact. The build is copied to a content-addressed file beside the plists' volume, `~/Library/Application Support/dev.cowshed/bin/cowshed-<sha256>`; the stable name `cowshed` there becomes a link to it; the gateway agent runs that name; and the first `cowshed` on your `PATH`, when it is a symbolic link — what `bun link` of the package or a link made by hand leaves — is pointed at it too. The `cowshed` you type and the daemon are then the same bytes, and only `cowshed setup` changes them: rebuilding a checkout changes nothing on `PATH` until a setup runs from that build. A setup run from the installed copy therefore installs nothing; install another build by running that build's own `cowshed setup` — a checkout's `packages/cowshed/dist/bin/<platform>/cowshed`. A gateway that answers while running other bytes than the installed copy is restarted onto it, and a stale installed copy is replaced through the same atomic plan `gateway start` uses, with the previous build put back if the agent cannot be activated. A service left running a binary from before this build is host drift a repair ends — setup never reports such a host as set up. Run setup from a release build — the platform `cli-*` target's `production` configuration (`nx run cowshed:cli-arm64-macos:production` on Apple silicon) or `cargo build --release -p cowshed-cli`; `nx run cowshed:cli-native` builds a debug one, and a debug build is refused as the supervised binary.",
+        "Setup installs the invoking build as the host's cowshed — the CLI and the daemon alike, as one artifact. The build is copied to a content-addressed file in the host HOME, `~/Library/Application Support/dev.cowshed/bin/cowshed-<sha256>` on macOS and Linux alike; the stable name `cowshed` there becomes a link to it; the gateway agent runs that name; and the first `cowshed` on your `PATH`, when it is a symbolic link — what `bun link` of the package or a link made by hand leaves — is pointed at it too. The `cowshed` you type and the daemon are then the same bytes, and only `cowshed setup` changes them: rebuilding a checkout changes nothing on `PATH` until a setup runs from that build. A setup run from the installed copy therefore installs nothing; install another build by running that build's own `cowshed setup` — a checkout's `packages/cowshed/dist/bin/<platform>/cowshed`. A gateway that answers while running other bytes than the installed copy is restarted onto it, and a stale installed copy is replaced through the same atomic plan `gateway start` uses, with the previous build put back if the agent cannot be activated. A service left running a binary from before this build is host drift a repair ends — setup never reports such a host as set up. Run setup from a release build — the platform `cli-*` target's `production` configuration (`nx run cowshed:cli-arm64-macos:production` on Apple silicon) or `cargo build --release -p cowshed-cli`; `nx run cowshed:cli-native` builds a debug one, and a debug build is refused as the supervised binary.",
         "Release builds record the commit they were made from, and the installed cowshed keeps the record of its build. One install runs at a time: setup holds the install slot, `dev.cowshed/install.lock`, for its whole run, and a second setup or `gateway start` waits for it and then judges its own build against whatever was installed meanwhile. Setup refuses to replace the installed cowshed with a build that does not contain it: the build's commit must be on an adopted project's `main`, and that main must show the build holding every installed commit, by ancestry or patch identity. The refusal names the binary, both builds and each commit the install would remove; a build that records nothing is refused too. Setup repairs everything else and exits non-zero. `--downgrade` installs the invoking build without judging it.",
         "After successful storage repair, setup refreshes every adopted main's build state through the same path jobs use. It announces rebuild-only migration before discarding contributed incremental directories, protects tracked source files, and links an empty build volume for the next build to repopulate. No build state is copied. One refusing project does not hide later projects: each is reported on stderr, then setup exits with the first typed failure and a count. Uninstall never migrates build state.",
         "The host session workspace mount root is fixed, and setup has no option or setting to change it. On macOS it is `/private/var/folders/cowshed/<uid>/mnt` (also spelled `/var/folders/cowshed/<uid>/mnt`), using the invoking numeric uid, not HOME or a random temporary directory; on Linux it is `~/.cowshed/mnt`. Setup creates or repairs the stable macOS prefix root:wheel 0755 and its user directories uid:gid 0700 through the same single authorization, refusing symlinks, non-directories and foreign ownership. Session workspaces mount at `<root>/<owner>/<repo>/<ws>`, and build volumes also derive from that root; mains stay mounted directly at their checkout paths.",
         "To reach workspaces through a preferred path, make a symbolic link at that path pointing to the root, for example `ln -s /private/var/folders/cowshed/$(id -u)/mnt ~/workspaces` (on Linux, point it at `~/.cowshed/mnt`). The link runs from the preferred path to the root, never the other way round: the root stays a real directory, because the kernel-resolved physical mount path is what Spotlight's indexer admits. Cowshed's identity probe and workspace jobs use canonical mount paths; identity rules anchored only at an alias are not reliable.",
         "A `host.json` that still records a custom `mountRoot` is refused when read, naming that file, the recorded root and the required root. The refusal does not ignore the value, rewrite the file, move a mount or attach at the new path, and there is no automatic migration: with the previously installed build, stop workspace jobs and daemons, detach every session and build volume at the old root, resolve busy holders (Spotlight included), and audit path-bearing detached metadata and sandbox grants before reattaching. Only then remove `mountRoot` from `host.json`, keeping credential routes and mode 0600, and run this build's ordinary `cowshed setup`. A recorded root equal to the fixed root is harmless and is omitted the next time the file is saved.",
-        "`--uninstall` is the same transaction backwards, and deliberately narrower: it removes the machine presence — the cowshed-tagged `/etc/fstab` pins, the gateway LaunchAgent, the installed binary it ran and the mbx beside it — and touches no volume, no image, and no workspace. Nothing it removes holds data; everything it leaves does. It refuses while the volumes still hold workspaces, or while their occupancy cannot be established, until `--force` says the caller means it anyway.",
+        "`--uninstall` is the same transaction backwards, and deliberately narrower: it removes the machine presence — the cowshed-tagged `/etc/fstab` pins a macOS setup wrote, the gateway's per-user service, the installed binary it ran and the mbx beside it — and touches no volume, no image, and no workspace. Nothing it removes holds data; everything it leaves does. It refuses while the volumes still hold workspaces, or while their occupancy cannot be established, until `--force` says the caller means it anyway.",
         "Setup installs cowshed's pinned mbx beside the installed cowshed (14_nix.md, \"mbx\"): it builds the flake this package ships at `nix/mbx`, registers a nix GC root for the result under cowshed's support directory, and links `mbx` in cowshed's `bin` to the rooted executable, never a copy, so its realpath is the pinned build's store path. A host without nix is told so, keeps no mbx, and schedules Cargo without it; a failed build, or a file that is not cowshed's link where `mbx` goes, fails the run after everything else is repaired. `--uninstall` removes the link and the root, never the store path.",
         "`--retire-caches-volume` deletes the retired caches volume, removes its `/etc/fstab` pin and drops it from the storage mount service, inside the same single authorization. It refuses while the volume holds anything but its marker.",
     ],
@@ -2668,6 +2749,10 @@ const SETUP: CommandSpec = CommandSpec {
             spelling: "--downgrade",
             meaning: "install the invoking build without judging whether it contains the installed cowshed",
         },
+        Opt {
+            spelling: "--zfs-parent <pool|dataset>",
+            meaning: "name the parent of the ZFS root setup creates, or takes when it exists, as `<parent>/cowshed` (cowshed never guesses a pool)",
+        },
     ],
 };
 
@@ -2682,6 +2767,21 @@ fn parse_setup(matches: &ArgMatches, global: &GlobalOptions) -> Result<Command, 
     let force = flagged(matches, "force");
     let retire_caches_volume = flagged(matches, "retire-caches-volume");
     let downgrade = flagged(matches, "downgrade");
+    let zfs_parent = match os(matches, "zfs-parent") {
+        Some(parent) => Some(parent.into_string().map_err(|parent| {
+            UsageError::new(
+                format!("--zfs-parent {parent:?} is not UTF-8, as no ZFS dataset name is"),
+                USAGE,
+            )
+        })?),
+        None => None,
+    };
+    if zfs_parent.is_some() && (uninstall || force) {
+        return Err(UsageError::new(
+            "--zfs-parent sets up a ZFS root; --uninstall tears a host down",
+            USAGE,
+        ));
+    }
     if retire_caches_volume && (uninstall || force) {
         return Err(UsageError::new(
             "--retire-caches-volume repairs a host; --uninstall tears it down",
@@ -2705,6 +2805,7 @@ fn parse_setup(matches: &ArgMatches, global: &GlobalOptions) -> Result<Command, 
         force,
         retire_caches_volume,
         downgrade,
+        zfs_parent,
     }))
 }
 
@@ -2943,7 +3044,7 @@ const EXEC: CommandSpec = CommandSpec {
     about: &[
         "Runs one argv — never a shell string — inside the workspace's sandbox, with the cwd at the workspace root. Child stdout and stderr pass through as opaque bytes and the child's exit code passes through untouched; only a denial cowshed has authoritative evidence for is reported as one.",
         "Waits for the command however long it runs and exits with its status. With `--timeout`, a command still running then keeps running under the workspace supervisor and exec exits 103 naming its job; `--background` prints the job id and returns at once. No CLI verb reattaches to a job: the cowshed API does. `--session` keeps a named session's cwd and variables across calls.",
-        "Every job starts at its class's nice (on Linux, its job cgroup's weight), and the kernel schedules it beside everything else on the host. A job that holds nothing of mbx's pool starts at once. A job that names no `--want` starts at once, a brief `git commit` included, and `--class interactive` is never held. An ordinary command is `background` and runs at nice +10. `--class interactive` names a command someone is waiting on: it runs at its supervisor's own nice, ahead of a gate at +5 and background at +10 whenever cores are contended, and a workspace may ask for it. It is never held and takes no `--want`: its builds and tests enter mbx's pool leaf by leaf at the interactive priority, and it decays to the gate's nice after 120 s and to background's after 240 s. `--class gate` admits the command as the operator's gate, at nice +5. Only this trusted route may ask for a gate; a workspace's own capability is refused. Every job has its own jobserver with as many slots as the host has cores, which its make, Cargo and test runners share, and a `cowshed exec` it starts in its own workspace shares it too; `--want <n>` gives the job fewer. In a project with mbx, `--want <n>` also declares the job heavy: it stays queued, saying so on stderr, until mbx's pool grants it as many of those cores as are free, at least one, and holds them for its life; a resident and an exec started inside a held job are never held. A background job waits, queued, while the host reports memory pressure, and starts once it eases; on macOS, while pressure is critical, the youngest background or resident job is ended and fails with `memory`. A foreground job lives as long as this exec does: if exec ends first, however it ends, the job is killed, so a gate whose lander is gone never holds up the next land and a caller's timeout leaves no orphan; `--timeout` lets it run on, and `--background` never holds it. `--host` runs the command once at the host boundary, outside the workspace sandbox, at the class it names.",
+        "Every job starts at its class's nice (on Linux, its job cgroup's weight), and the kernel schedules it beside everything else on the host. A job that holds nothing of mbx's pool starts at once. A job that names no `--want` starts at once, a brief `git commit` included, and `--class interactive` is never held. An ordinary command is `background`, placed at nice +10; while a land's gate runs on a host with no idle core, a job running past the jobserver tokens the gate left it runs in the macOS background tier until a core is idle again or the gate ends. `--class interactive` names a command someone is waiting on: it runs at its supervisor's own nice, ahead of a gate at +5 and background at +10 whenever cores are contended, and a workspace may ask for it. It is never held and takes no `--want`: its builds and tests enter mbx's pool leaf by leaf at the interactive priority, and it decays to the gate's nice after 120 s and to background's after 240 s. `--class gate` admits the command as the operator's gate, at nice +5. Only this trusted route may ask for a gate; a workspace's own capability is refused. Every job has its own jobserver with as many slots as the host has cores, which its make, Cargo and test runners share, and a `cowshed exec` it starts in its own workspace shares it too; `--want <n>` gives the job fewer. In a project with mbx, `--want <n>` also declares the job heavy: it stays queued, saying so on stderr, until mbx's pool grants it as many of those cores as are free, at least one, and holds them for its life; a resident and an exec started inside a held job are never held. A background job waits, queued, while the host reports memory pressure, and starts once it eases; on macOS, while pressure is critical, the youngest background or resident job is ended and fails with `memory`. A foreground job lives as long as this exec does: if exec ends first, however it ends, the job is killed, so a gate whose lander is gone never holds up the next land and a caller's timeout leaves no orphan; `--timeout` lets it run on, and `--background` never holds it. `--host` runs the command once at the host boundary, outside the workspace sandbox, at the class it names.",
         "`--class resident` admits a process that stays up to serve requests and is idle between them — a daemon, a worker — at nice +10; an idle resident costs the host nothing, and is never held in mbx's pool. `--class interactive-resident` is the same resident at nice 0, for a worker whose requests someone waits on, and differs in nothing else.",
     ],
     options: &[
@@ -3711,6 +3812,25 @@ fn parse_defrag(matches: &ArgMatches) -> Result<Command, UsageError> {
     }))
 }
 
+const RESEED: CommandSpec = CommandSpec {
+    name: "reseed",
+    missing: "reseed requires a workspace",
+    args: "<ws>",
+    trailing: "",
+    summary: "replace a workspace's build volume with its target's seed",
+    about: &[
+        "Replaces only the workspace's build volume with what a fork of its target would be given now: a clone of the target's latest seed (in an mbx project, of the target's live volume, keeping only capability-retained state). The target is the recorded fork parent; if that non-main parent no longer exists, reseed uses main and says why. The source image, branch, HEAD, uncommitted and untracked files and grants stay as they are. Reach for it when a workspace's build volume is fragmented or its build state stale, instead of `defrag`, which rewrites both images, or removing the workspace to fork it again.",
+        "It refuses, naming the holder and changing nothing, while a land, removal, fork or other lifecycle operation holds the workspace, a job or land holds its build volume, a process other than its own Nx daemon has a task database open, a Cargo build holds a profile lock, or anything has a file open on the volume. The workspace's own Nx daemon is stopped and starts again on its next request; nothing of the target is stopped. Without mbx the workspace's tracked files and declared Nx outputs take the target checkout's mtimes where their bytes are equal and the time of the reseed where they differ, so Cargo rebuilds every unit the seed built from other bytes; no byte of the source changes. The old volume and the workspace's old seed are released as a removal releases them. Main is refused: it has no target.",
+    ],
+    options: &[],
+};
+
+fn parse_reseed(matches: &ArgMatches) -> Result<Command, UsageError> {
+    const USAGE: &CommandSpec = &RESEED;
+    Ok(Command::Reseed(ReseedArgs {
+        workspace: require_workspace(matches, "workspace", false, USAGE, USAGE.missing)?,
+    }))
+}
 const CACHE: CommandSpec = CommandSpec {
     name: "cache",
     missing: "cache action is required",
@@ -3868,6 +3988,14 @@ const REBASE: CommandSpec = CommandSpec {
             spelling: "--abort",
             meaning: "after a conflict, put the branch back at the head the stopped rebase started from; takes no other option",
         },
+        Opt {
+            spelling: "--finalize",
+            meaning: "close a stopped rebase that git finished in the workspace: removes only cowshed's record of it, staging and replaying nothing; needs --expected-workspace-incarnation, --expected-source-head, --expected-onto-head and --expected-head",
+        },
+        Opt {
+            spelling: "--expected-head <oid>",
+            meaning: "with --finalize: refuse unless the rebased branch stands at this commit, the head the finished replay left",
+        },
     ],
 };
 
@@ -3881,24 +4009,44 @@ fn parse_rebase(matches: &ArgMatches) -> Result<Command, UsageError> {
     let expected_workspace_incarnation = os(matches, "expected-workspace-incarnation");
     let expected_source_head = os(matches, "expected-source-head");
     let expected_onto_head = os(matches, "expected-onto-head");
-    let resume = match (flagged(matches, "continue"), flagged(matches, "abort")) {
-        (true, true) => return Err(UsageError::new("--continue conflicts with --abort", USAGE)),
-        (true, false) => Some((RebaseResume::Continue, "continue")),
-        (false, true) => Some((RebaseResume::Abort, "abort")),
-        (false, false) => None,
-    };
-    if let Some((_, verb)) = resume {
-        let other = into.is_some()
-            || onto.is_some()
-            || expected_workspace_incarnation.is_some()
-            || expected_source_head.is_some()
-            || expected_onto_head.is_some();
-        if other {
+    let expected_head = os(matches, "expected-head");
+    let resume = match (
+        flagged(matches, "continue"),
+        flagged(matches, "abort"),
+        flagged(matches, "finalize"),
+    ) {
+        (false, false, false) => None,
+        (true, false, false) => Some(RebaseResume::Continue),
+        (false, true, false) => Some(RebaseResume::Abort),
+        (false, false, true) => Some(RebaseResume::Finalize),
+        _ => {
             return Err(UsageError::new(
-                format!("--{verb} takes no other option"),
+                "--continue, --abort and --finalize conflict with each other",
                 USAGE,
             ));
         }
+    };
+    match resume {
+        Some(RebaseResume::Continue | RebaseResume::Abort)
+            if into.is_some()
+                || onto.is_some()
+                || expected_workspace_incarnation.is_some()
+                || expected_source_head.is_some()
+                || expected_onto_head.is_some()
+                || expected_head.is_some() =>
+        {
+            return Err(UsageError::new(
+                "--continue and --abort take no other option",
+                USAGE,
+            ));
+        }
+        Some(RebaseResume::Finalize) if into.is_some() || onto.is_some() => {
+            return Err(UsageError::new(
+                "--finalize names the rebase it closes by its expected heads; it takes no --into or --onto",
+                USAGE,
+            ));
+        }
+        _ => {}
     }
     Ok(Command::Rebase(RebaseArgs {
         workspace: optional_workspace(matches, "workspace", false, USAGE)?,
@@ -3907,7 +4055,8 @@ fn parse_rebase(matches: &ArgMatches) -> Result<Command, UsageError> {
         expected_workspace_incarnation,
         expected_source_head,
         expected_onto_head,
-        resume: resume.map(|(resume, _)| resume),
+        resume,
+        expected_head,
     }))
 }
 
@@ -5174,6 +5323,29 @@ mod tests {
     }
 
     #[test]
+    fn adopt_parses_the_filesystem_it_names_and_refuses_an_unknown_one() {
+        for (spelling, filesystem) in [
+            ("apfs", StoreSubstrate::Apfs),
+            ("zfs", StoreSubstrate::Zfs),
+            ("directory", StoreSubstrate::Directory),
+        ] {
+            let cli = parse_args(["adopt", "--filesystem", spelling]).unwrap();
+            let Command::Adopt(args) = cli.command else {
+                panic!("expected adopt")
+            };
+            assert_eq!(args.filesystem, Some(filesystem));
+        }
+        let Command::Adopt(args) = parse_args(["adopt"]).unwrap().command else {
+            panic!("expected adopt")
+        };
+        assert_eq!(args.filesystem, None);
+        let error = parse_args(["adopt", "--filesystem", "btrfs"]).unwrap_err();
+        assert!(error.message.contains("apfs, zfs or directory"));
+        assert_eq!(error.exit_code(), 2);
+        assert!(parse_args(["adopt", "--filesystem"]).is_err());
+    }
+
+    #[test]
     fn fork_validates_names_and_rejects_the_removed_new_verb() {
         assert!(parse_args(["fork", "Bad_Name"]).is_err());
         assert!(parse_args(["fork", "main"]).is_err());
@@ -5268,6 +5440,7 @@ mod tests {
             force: false,
             retire_caches_volume: false,
             downgrade: false,
+            zfs_parent: None,
         };
         assert_eq!(
             parse_args(["setup"]).unwrap().command,
@@ -5289,6 +5462,7 @@ mod tests {
                 force: false,
                 retire_caches_volume: false,
                 downgrade: false,
+                zfs_parent: None,
             })
         );
         assert_eq!(
@@ -5300,6 +5474,7 @@ mod tests {
                 force: true,
                 retire_caches_volume: false,
                 downgrade: false,
+                zfs_parent: None,
             })
         );
 
@@ -5334,6 +5509,21 @@ mod tests {
             "--downgrade installs a build; --uninstall installs none"
         );
 
+        // A ZFS parent is named for the root setup sets up, and never alongside a teardown.
+        assert_eq!(
+            parse_args(["setup", "--zfs-parent", "tank/dev"])
+                .unwrap()
+                .command,
+            Command::Setup(SetupArgs {
+                zfs_parent: Some("tank/dev".into()),
+                ..REPAIR
+            })
+        );
+        let error = parse_args(["setup", "--zfs-parent", "tank", "--uninstall"]).unwrap_err();
+        assert_eq!(
+            error.message,
+            "--zfs-parent sets up a ZFS root; --uninstall tears a host down"
+        );
         let error = parse_args(["setup", "--project", "/repo"]).unwrap_err();
         assert_eq!(error.message, "--project is not valid for setup");
         assert!(error.hint.contains("cowshed setup"));
@@ -5787,11 +5977,53 @@ mod tests {
             unadopt(&["unadopt", "--abandon", "--force"]).unwrap(),
             UnadoptArgs {
                 abandon: true,
-                force: true
+                force: true,
+                repo_id: None,
             }
         );
         assert!(unadopt(&["unadopt", "--purge"]).is_err());
         assert!(unadopt(&["unadopt", "main"]).is_err());
+    }
+
+    #[test]
+    fn unadopt_parses_repo_id() {
+        let Command::Unadopt(args) = parse_args(["unadopt", "--repo-id", "acme/widget"])
+            .expect("unadopt accepts --repo-id")
+            .command
+        else {
+            panic!("expected unadopt");
+        };
+        assert_eq!(
+            args,
+            UnadoptArgs {
+                abandon: false,
+                force: false,
+                repo_id: Some(OsString::from("acme/widget")),
+            }
+        );
+
+        let Command::Unadopt(combined) = parse_args([
+            "unadopt",
+            "--abandon",
+            "--force",
+            "--repo-id",
+            "acme/widget",
+        ])
+        .expect("unadopt accepts --repo-id with --abandon and --force")
+        .command
+        else {
+            panic!("expected unadopt");
+        };
+        assert_eq!(
+            combined,
+            UnadoptArgs {
+                abandon: true,
+                force: true,
+                repo_id: Some(OsString::from("acme/widget")),
+            }
+        );
+
+        assert!(parse_args(["unadopt", "--repo-id"]).is_err());
     }
 
     /// Which verbs may omit `<ws>` is a parser-level fact, and the split is deliberate: acting on
@@ -5939,9 +6171,28 @@ mod tests {
             rebase(&["rebase", "--abort"]).resume,
             Some(RebaseResume::Abort)
         );
+        let finalize = rebase(&[
+            "rebase",
+            "raven",
+            "--finalize",
+            "--expected-head",
+            "0123456789abcdef0123456789abcdef01234567",
+        ]);
+        assert_eq!(finalize.resume, Some(RebaseResume::Finalize));
+        assert_eq!(
+            finalize.expected_head.as_deref(),
+            Some(std::ffi::OsStr::new(
+                "0123456789abcdef0123456789abcdef01234567"
+            ))
+        );
         for argv in [
             &["rebase", "raven", "--continue", "--abort"][..],
             &["rebase", "raven", "--abort", "--onto", "main"],
+            &["rebase", "raven", "--continue", "--finalize"],
+            &["rebase", "raven", "--abort", "--finalize"],
+            &["rebase", "raven", "--continue", "--expected-head", "0123"],
+            &["rebase", "raven", "--finalize", "--onto", "main"],
+            &["rebase", "raven", "--finalize", "--into", "lane"],
         ] {
             assert!(parse_args(argv.iter().copied()).is_err(), "{argv:?}");
         }
@@ -6056,6 +6307,7 @@ mod tests {
             (&["detach", "--all"], NotUsed),
             (&["resize", "raven", "32GiB"], Required),
             (&["defrag", "main"], Required),
+            (&["reseed", "raven"], Required),
             (&["rekey", "raven"], Required),
             (&["gc"], Required),
             (&["push", "raven"], Required),
@@ -6235,6 +6487,7 @@ mod tests {
             (&["detach"], "detach requires a workspace"),
             (&["resize"], "resize requires a workspace"),
             (&["defrag"], "defrag requires a workspace"),
+            (&["reseed"], "reseed requires a workspace"),
             (&["rekey"], "rekey requires a workspace"),
             (&["land"], "land requires a workspace"),
             (&["gateway"], "gateway action is required"),

@@ -5,15 +5,14 @@ import { chmod, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createServer, type Server, type Socket } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-
+import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '@smoothbricks/cowshed/test-backstop';
 import type { LogSchema, OpContextBinding } from '@smoothbricks/lmao';
 import { type QueryableSpan, querySpan } from '@smoothbricks/lmao/testing';
 import { useTestSpan } from '@smoothbricks/lmao/testing/bun';
 import { AggregateCreateNodesError } from 'nx/src/project-graph/error-types.js';
 import { CargoMetadataError } from '../cargo-source-hash.js';
-import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../test-backstop.js';
 import { bindListener } from '../testing.js';
-import { BROKER_HOST, encodeOrder, type ProcessReport, parseReport, readLines } from './counted-cargo-process.js';
+import { BROKER_HOST, encodeOrder, parseReport, type ProcessReport, readLines } from './counted-cargo-process.js';
 
 /** What one fixture's `cargo metadata` children have done so far, in the order they did it. */
 export interface CargoMetadataRuns {
@@ -561,7 +560,17 @@ async function shim(
       // Delegate with the caller's original search path: nothing the real Cargo starts may resolve this shim again.
       `export PATH=${quote(path)}`,
       `real=${quote(real)}`,
-      `if [ "$1" != metadata ]; then ${forward}; fi`,
+      'subcommand=""',
+      'skip=0',
+      'for arg in "$@"; do',
+      '  if [ "$skip" -eq 1 ]; then skip=0; continue; fi',
+      '  case "$arg" in',
+      '    -C|--color|--config|-Z) skip=1 ;;',
+      '    -*|+*) ;;',
+      '    *) subcommand="$arg"; break ;;',
+      '  esac',
+      'done',
+      `if [ "$subcommand" != metadata ]; then ${forward}; fi`,
       `exec ${quote(process.execPath)} ${quote(PROGRAM)} metadata ${port} "$real" ${quote(directory)} "$@"`,
       '',
     ].join('\n'),

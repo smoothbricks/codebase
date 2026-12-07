@@ -1,6 +1,6 @@
 import { expect, it } from 'bun:test';
 import type { ProjectGraph, TargetConfiguration } from 'nx/src/devkit-exports.js';
-import { BuildTestDependencyError, buildTestDependencies, refuseBuildTestDependencies } from './task-graph-policy.js';
+import { buildTestDependencies, BuildTestDependencyError, refuseBuildTestDependencies } from './task-graph-policy.js';
 
 const run = (extra: TargetConfiguration = {}): TargetConfiguration => ({ executor: 'nx:noop', outputs: [], ...extra });
 function graph(

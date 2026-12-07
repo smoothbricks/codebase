@@ -63,13 +63,13 @@ export interface ReleaseTargetCheckoutShell<Package extends ReleasePackageInfo =
 }
 
 export interface ReleaseRepairShell<Package extends ReleasePackageInfo = ReleasePackageInfo>
-  extends ReleaseCompletionShell<Package>,
-    ReleaseTargetCheckoutShell<Package> {
+  extends ReleaseCompletionShell<Package>, ReleaseTargetCheckoutShell<Package> {
   prepareRepairTarget?(target: ReleaseTarget<Package>): Promise<void>;
 }
 
-export interface ReleaseRepairOutputsShell<Package extends ReleasePackageInfo = ReleasePackageInfo>
-  extends ReleaseTargetCheckoutShell<Package> {
+export interface ReleaseRepairOutputsShell<
+  Package extends ReleasePackageInfo = ReleasePackageInfo,
+> extends ReleaseTargetCheckoutShell<Package> {
   collectRepairTargetOutputs(target: ReleaseTarget<Package>): Promise<void>;
 }
 
@@ -106,8 +106,7 @@ export interface ReleaseTagResult<Package extends ReleasePackageInfo = ReleasePa
 
 /** `none` is the one mode that names nothing to build, validate or publish. */
 export type ReleaseVersionResult<Package extends ReleasePackageInfo = ReleasePackageInfo> =
-  | { mode: 'none'; packages: [] }
-  | { mode: Exclude<ReleaseVersionMode, 'none'>; packages: Package[] };
+  { mode: 'none'; packages: [] } | { mode: Exclude<ReleaseVersionMode, 'none'>; packages: Package[] };
 
 /**
  * What a release does to the packages it selects.
@@ -255,6 +254,43 @@ export async function bumpStableReleaseToNext<Package extends ReleasePackageInfo
   }
   await shell.bumpStablePackagesToNext(stablePackages);
   return stablePackages;
+}
+
+export function deferRepairPackagesAwaitingIncomingFirstReleases<Package extends ReleasePackageInfo>(
+  target: ReleaseTarget<Package>,
+  runtimeDepsByName: ReadonlyMap<string, readonly string[]>,
+  incomingFirstReleaseNames: ReadonlySet<string>,
+): { target: ReleaseTarget<Package> | null; deferred: Package[] } {
+  if (incomingFirstReleaseNames.size === 0) {
+    return { target, deferred: [] };
+  }
+  const blocked = new Set<string>(incomingFirstReleaseNames);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const pkg of target.npmPackages) {
+      if (blocked.has(pkg.name)) continue;
+      const deps = runtimeDepsByName.get(pkg.name) ?? [];
+      if (deps.some((dep) => blocked.has(dep))) {
+        blocked.add(pkg.name);
+        grew = true;
+      }
+    }
+  }
+  const deferred = target.npmPackages.filter((pkg) => blocked.has(pkg.name));
+  if (deferred.length === 0) {
+    return { target, deferred: [] };
+  }
+  const deferredNames = new Set(deferred.map((pkg) => pkg.name));
+  const npmPackages = target.npmPackages.filter((pkg) => !deferredNames.has(pkg.name));
+  const githubPackages = target.githubPackages.filter((pkg) => !deferredNames.has(pkg.name));
+  if (npmPackages.length === 0 && githubPackages.length === 0) {
+    return { target: null, deferred };
+  }
+  return {
+    target: { ...target, npmPackages, githubPackages },
+    deferred,
+  };
 }
 
 export async function repairPendingTargets<Package extends ReleasePackageInfo>(

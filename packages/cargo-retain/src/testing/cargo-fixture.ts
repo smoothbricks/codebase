@@ -11,13 +11,13 @@ import { fileURLToPath } from 'node:url';
 import typia from 'typia';
 import {
   RECENT_USE_MS,
+  retainCargoWorkspace,
   RETENTION_RECEIPT,
   type RetentionError,
   type RetentionOptions,
   type RetentionOutcome,
   type RetentionReport,
   type RetentionStart,
-  retainCargoWorkspace,
 } from '../cargo-retention.js';
 import { nodeLocks } from '../locks-node.js';
 import { outsideTreesTmpdir } from './outside-trees.js';
@@ -667,8 +667,7 @@ interface PurgeWork {
 }
 export const validatePurgeWork = typia.createValidateEquals<PurgeWork>();
 export type RetentionRun =
-  | { readonly ok: true; readonly value: RetentionReport }
-  | { readonly ok: false; readonly error: RetentionError };
+  { readonly ok: true; readonly value: RetentionReport } | { readonly ok: false; readonly error: RetentionError };
 const validateRetentionRun = typia.createValidateEquals<RetentionRun>();
 
 /**
@@ -776,8 +775,7 @@ export function detachedPassPreload(
 }
 
 export type RetentionStartRun =
-  | { readonly ok: true; readonly value: RetentionStart }
-  | { readonly ok: false; readonly error: RetentionError };
+  { readonly ok: true; readonly value: RetentionStart } | { readonly ok: false; readonly error: RetentionError };
 const validateRetentionStartRun = typia.createValidateEquals<RetentionStartRun>();
 
 /** What a real Node's `startRetentionPass` printed as JSON, checked against the result type with no unknown field. */

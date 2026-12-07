@@ -1027,6 +1027,12 @@ pub enum Opcode {
     /// slot:index, key1_col:index, key2_col:index, num_vals:u8,
     /// [val_col:index, field_idx:u8] × num_vals
     BatchStructMap2UpsertLast = 0x83,
+    /// 0x83's operands followed by 0x80's array tail: num_arrays:u8 (at most
+    /// 16), \[offsets_col:index, values_col:index, field_idx:u8\] × num_arrays.
+    /// Writes the exact pair's row as 0x83 does, then each array operand's CSR
+    /// cell into its arena field: a two-key row holds value-object fields.
+    /// 0x83 keeps its scalar-only encoding.
+    BatchStructMap2UpsertLastArrays = 0xa0,
     /// slot:index, key1_col:index, key2_col:index
     BatchStructMap2Remove = 0x86,
     /// Conditional exact-pair row replacement with signed-i64 lexicographic
@@ -1089,6 +1095,8 @@ pub enum Opcode {
     SlotOrderedList = 0x19,
     /// slot:index, outer_type_flags:u8, outer_cap_lo:u8, outer_cap_hi:u8, inner_type:u8,
     /// inner_cap_lo:u8, inner_cap_hi:u8, inner_agg_type:u8
+    /// \[, num_fields:u8, field_type:u8 × num_fields\] (required when inner_type == OrderedList;
+    /// inner_agg_type must be 0)
     SlotNested = 0x1a,
     /// slot:index, type_flags:u8, cap_lo:u8, cap_hi:u8, num_fields:u8,
     /// [field_type:u8 × num_fields]
@@ -1097,6 +1105,9 @@ pub enum Opcode {
     NestedSetInsert = 0x90,
     /// slot:index, outer_key_col:index, inner_key_col:index, val_col:index (body opcode)
     NestedMapUpsertLast = 0x92,
+    /// slot:index, outer_key_col:index, num_vals:u8, \[(val_col:index, field_idx:u8) × N\]
+    /// (body opcode; appends one struct row into outer_key's inner ordered list)
+    NestedListAppendStruct = 0x93,
     /// slot:index, outer_key_col:index, val_col:index (body opcode)
     NestedAggUpdate = 0x95,
     /// col:index, match_count:index, match_ids:u32le\[match_count\], body_len:u16le
@@ -1181,7 +1192,9 @@ impl Opcode {
             0x8f => Self::BatchStructMapUpsertLastIf,
             0x90 => Self::NestedSetInsert,
             0x92 => Self::NestedMapUpsertLast,
+            0x93 => Self::NestedListAppendStruct,
             0x95 => Self::NestedAggUpdate,
+            0xa0 => Self::BatchStructMap2UpsertLastArrays,
             0xe0 => Self::ForEach,
             0xe1 => Self::FlatMap,
             _ => return None,

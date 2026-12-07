@@ -277,7 +277,7 @@ class SpanBuffer {
     callsiteMetadata: OpMetadata | undefined, // Caller's metadata for row 0
     opMetadata: OpMetadata | undefined, // Op's metadata
     traceRoot: ITraceRoot,
-    vocabularyGeneration: VocabularyGeneration
+    vocabularyGeneration: VocabularyGeneration,
   ) {
     // Store metadata and trace root
     this._callsiteMetadata = callsiteMetadata;
@@ -623,7 +623,7 @@ function createSpanBuffer<T extends LogSchema>(
   spanName: string,
   traceRoot: TraceRoot,
   opMetadata: OpMetadata,
-  capacity?: number
+  capacity?: number,
 ): SpanBuffer<T>;
 ```
 
@@ -652,7 +652,7 @@ function createChildSpanBuffer<T extends LogSchema>(
   spanName: string,
   callsiteMetadata: OpMetadata,
   opMetadata: OpMetadata,
-  capacity?: number
+  capacity?: number,
 ): SpanBuffer<T>;
 ```
 

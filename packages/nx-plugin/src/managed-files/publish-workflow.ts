@@ -1,7 +1,6 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: GitHub Actions expressions are emitted literally. */
+/* eslint-disable no-template-curly-in-string -- GitHub Actions expressions are emitted literally. */
 
 import { isMap, isScalar, parseDocument } from 'yaml';
-
 import {
   LINUX_PLATFORM_TARGET_GLOBS,
   MACOS_PLATFORM_TARGET_GLOBS,
@@ -19,11 +18,11 @@ import { isSmoothBricksCodebasePackageName } from '../workspace-package-policy.j
 import {
   artifactStepLines,
   type CacheReach,
+  cargoCredentialJobEnvLines,
+  cargoCredentialStepLines,
   CI_JOB_ID,
   CI_WORKFLOW_NAME,
   CiWorkflowStepKind,
-  cargoCredentialJobEnvLines,
-  cargoCredentialStepLines,
   type DeployStepSecretConfig,
   deployStepSecretEnvLines,
   githubActionPins,
@@ -872,12 +871,9 @@ function renderSingleJobPublishWorkflowSteps(
         '      - name: 🐧 Build supplemental Linux targets',
         "        if: steps.version.outputs.mode != 'none'",
         '        run:',
-        '          smoo github-ci nx-run-many --targets "' +
-          LINUX_PLATFORM_TARGET_GLOBS.join(',') +
-          '" --projects "' +
-          githubExpression('steps.version.outputs.projects') +
-          '" ' +
-          RELEASE_BUILD_ARGUMENT,
+        `          smoo github-ci nx-run-many --targets "${LINUX_PLATFORM_TARGET_GLOBS.join(
+          ',',
+        )}" --projects "${githubExpression('steps.version.outputs.projects')}" ${RELEASE_BUILD_ARGUMENT}`,
         '',
       );
       if (crossOnThisRunner) {
@@ -886,12 +882,9 @@ function renderSingleJobPublishWorkflowSteps(
           '      - name: 🍎 Build selected macOS and iOS release outputs',
           "        if: steps.version.outputs.mode != 'none'",
           '        run:',
-          '          smoo github-ci nx-run-many --targets "' +
-            macosPlatformFamilies(options).join(',') +
-            '" --projects "' +
-            githubExpression('steps.version.outputs.projects') +
-            '" ' +
-            RELEASE_BUILD_ARGUMENT,
+          `          smoo github-ci nx-run-many --targets "${macosPlatformFamilies(options).join(
+            ',',
+          )}" --projects "${githubExpression('steps.version.outputs.projects')}" ${RELEASE_BUILD_ARGUMENT}`,
           '',
         );
       }
@@ -948,7 +941,7 @@ defaults:
 jobs:
   linux-release-candidate:
 ${renderRunsOnLine(options.runsOn)}
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: write
       id-token: none
@@ -976,13 +969,12 @@ ${renderMacosPlatformSteps(options)}
   publish-on-linux:
     needs: [linux-release-candidate, ${options.platformProducer?.kind === 'linux-cross' ? 'cross-platform' : 'macos-platform'}]
 ${publishJobRunsOnLine(options)}
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: write
       id-token: write
     env:
       LMAO_GIT_REVISION: ${githubExpression('github.sha')}
-      TTSC_TSGO_BINARY: ${githubExpression('github.workspace')}/node_modules/@typescript/native/bin/tsc
       GH_TOKEN: ${githubExpression('github.token')}${remoteCacheJobEnv(options, publisherReach(options))}${cargoCredentialsJobEnv(options)}${privateNpmInstallJobEnv(options)}
     steps:
 ${renderFinalLinuxPublishSteps(options)}
@@ -1350,7 +1342,9 @@ function renderFinalLinuxPublishSteps(options: PublishWorkflowDefinitionOptions)
     `          smoo release repair-pending --ref "${githubExpression('github.sha')}" --platform-outputs`,
     `          "${macosPlatformArtifactNames(options)
       .map((name) => `${githubExpression('runner.temp')}/publish-artifacts/${name}/repairs`)
-      .join(',')}" --dry-run "${githubExpression('inputs.dry_run')}"`,
+      .join(',')}" --incoming-release-state`,
+    `          "${githubExpression('runner.temp')}/publish-artifacts/publish-release-state-${githubExpression('github.run_id')}"`,
+    `          --dry-run "${githubExpression('inputs.dry_run')}"`,
     '',
     `      # Step ${stepNumber++}`,
     '      - name: ♻️ Restore validated release state',

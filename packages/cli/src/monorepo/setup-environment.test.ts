@@ -1,9 +1,11 @@
-/* biome-ignore-all lint/suspicious/noTemplateCurlyInString: Shell fixture scripts are literal shell text. */
+/* eslint-disable no-template-curly-in-string -- Shell fixture scripts are literal shell text. */
 import { describe, expect, it } from 'bun:test';
-import { existsSync, readFileSync, realpathSync, watch } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { copyFile, cp, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { whenFound } from '../../../nx-plugin/src/__tests__/path-change.js';
 import {
   edit,
   finished,
@@ -177,36 +179,69 @@ describe('what shell entry installs', () => {
   it('lets the next entry install at once after the entry holding the install was killed', async () => {
     await withManagedRepository(
       {
-        // The held install parks in its prepare script, recording the pid
-        // that becomes `sleep`, so the test can kill both halves of it.
-        prepare: `if [ -f hold ]; then echo $$ > held; exec sleep 30; fi; printf 'x\\n' >> installed`,
-        files: { hold: '' },
+        // Publish the complete PID before parking this same process on the fixture's unopened FIFO.
+        prepare: `if [ -p hold ]; then
+          printf '%s\\n' "$$" > held.tmp && mv held.tmp held && exec 3< hold
+        else
+          printf 'x\\n' >> installed
+        fi`,
       },
       async ({ root, startShell, enterShell: enter }) => {
-        const holder = startShell();
+        const hold = join(root, 'hold');
         const held = join(root, 'held');
-        // The holder is another process; the only signal that it is inside the install is the pid file its prepare
-        // script writes. A watch on the checkout wakes on that write and the file is checked once the watch is armed,
-        // so a write before it is seen; the holder's exit before writing it fails the wait. No clock decides it.
-        const written = Promise.withResolvers<void>();
-        const pidWritten = () => existsSync(held) && readFileSync(held, 'utf8').endsWith('\n');
-        const watcher = watch(root, () => {
-          if (pidWritten()) written.resolve();
-        });
-        void holder.exited.then(() => {
-          if (pidWritten()) written.resolve();
-          else written.reject(new Error(`the holder exited before it wrote ${held}`));
-        });
-        if (pidWritten()) written.resolve();
+        const readPreparePid = () => {
+          if (!existsSync(held)) return null;
+          const record = readFileSync(held, 'utf8');
+          const pid = Number(record);
+          if (!/^[1-9]\d*\n$/.test(record) || !Number.isSafeInteger(pid) || pid <= 1) {
+            throw new Error(`invalid prepare PID in ${held}: ${JSON.stringify(record)}`);
+          }
+          return pid;
+        };
+        const exitedBeforeReady = new AbortController();
+        let holder: ShellProcess | undefined;
+        let prepareKilled = false;
+        execFileSync('mkfifo', [hold]);
         try {
-          await written.promise;
+          const ready = await whenFound(
+            root,
+            () => {
+              if (holder === undefined) {
+                // whenFound calls the first judgment only after the native directory watch is armed.
+                const entry = startShell();
+                holder = entry;
+                void entry.exited.then((code) => {
+                  exitedBeforeReady.abort(
+                    new Error(`shell entry exited (${entry.signalCode ?? code}) before prepare readiness`),
+                  );
+                });
+                return null;
+              }
+              const pid = readPreparePid();
+              return pid === null ? null : { holder, pid };
+            },
+            exitedBeforeReady.signal,
+          );
+          expect(ready.pid).not.toBe(ready.holder.pid);
+          process.kill(ready.pid, 0);
+          ready.holder.kill('SIGKILL');
+          await ready.holder.exited;
+          expect(ready.holder.signalCode).toBe('SIGKILL');
+          process.kill(ready.pid, 'SIGKILL');
+          prepareKilled = true;
         } finally {
-          watcher.close();
+          try {
+            if (holder?.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+            await holder?.exited;
+          } finally {
+            await rm(hold);
+            // A prepare that reached the gate published its PID first. An earlier one can no longer open the gate.
+            if (!prepareKilled) {
+              const pid = readPreparePid();
+              if (pid !== null) process.kill(pid, 'SIGKILL');
+            }
+          }
         }
-        holder.kill('SIGKILL');
-        await holder.exited;
-        process.kill(Number(readFileSync(held, 'utf8').trim()), 'SIGKILL');
-        await rm(join(root, 'hold'));
 
         // The entry prints its wait line the moment it finds the install lock held, and HEALTHY is empty stderr, so
         // this proves the dead holder's lock was free at the entry's first attempt: the install ran at once.

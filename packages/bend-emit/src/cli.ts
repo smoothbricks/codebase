@@ -1,0 +1,289 @@
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+import { blake3Hex } from './blake3.js';
+import {
+  type ArtifactManifestEntry,
+  checkBendFile,
+  type ClaimMode,
+  compileCToBitcode,
+  type EmitManifest,
+  type MachineSpec,
+} from './emit.js';
+
+function parseMachineSpec(raw: string): MachineSpec {
+  const colon = raw.indexOf(':');
+  if (colon <= 0 || colon === raw.length - 1) {
+    throw new Error(
+      `bend-emit refuses: invalid --machine ${JSON.stringify(raw)} (expected name:init=<fn>,step=<fn>,input=<Type>[,handled=<fn>])`,
+    );
+  }
+  const name = raw.slice(0, colon);
+  const fields = new Map<string, string>();
+  for (const part of raw.slice(colon + 1).split(',')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0 || eq === part.length - 1) {
+      throw new Error(`bend-emit refuses: invalid --machine field ${JSON.stringify(part)} in ${JSON.stringify(raw)}`);
+    }
+    const key = part.slice(0, eq);
+    const val = part.slice(eq + 1);
+    if (key !== 'init' && key !== 'step' && key !== 'input' && key !== 'handled') {
+      throw new Error(`bend-emit refuses: unknown --machine key ${JSON.stringify(key)} in ${JSON.stringify(raw)}`);
+    }
+    if (fields.has(key)) {
+      throw new Error(`bend-emit refuses: duplicate --machine key ${JSON.stringify(key)} in ${JSON.stringify(raw)}`);
+    }
+    fields.set(key, val);
+  }
+  const init = fields.get('init');
+  const step = fields.get('step');
+  const input = fields.get('input');
+  const handled = fields.get('handled');
+  if (init === undefined || step === undefined || input === undefined) {
+    throw new Error(
+      `bend-emit refuses: --machine ${JSON.stringify(raw)} must specify init=<fn>, step=<fn>, and input=<Type>`,
+    );
+  }
+  return { name, init, step, input, ...(handled !== undefined ? { handled } : {}) };
+}
+
+async function runSkeleton(argv: readonly string[]): Promise<void> {
+  const [file, ...rest] = argv;
+  if (file === undefined || file.startsWith('-')) {
+    throw new Error('bend-emit refuses: usage: bend-emit skeleton <book.bend> [--law a,b | --all]');
+  }
+  const laws: string[] = [];
+  let all = false;
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === '--all') {
+      all = true;
+    } else if (arg === '--law' || arg === '--laws') {
+      const val = rest[i + 1];
+      if (val === undefined || val === '' || val.startsWith('-')) {
+        throw new Error(`bend-emit refuses: ${arg} requires a law or lemma name`);
+      }
+      for (const item of val.split(',').filter(Boolean)) {
+        laws.push(item);
+      }
+      i++;
+    } else {
+      throw new Error(`bend-emit refuses: unknown option ${JSON.stringify(arg)} for skeleton`);
+    }
+  }
+  if (all && laws.length > 0) {
+    throw new Error('bend-emit refuses: pass either --law <name> or --all, not both');
+  }
+  const book = await checkBendFile(file);
+  const explicit = laws.length > 0;
+  const result = book.skeleton(explicit ? { laws } : {});
+  if (explicit && result.skipped.length > 0) {
+    throw new Error(`bend-emit refuses: existing proof will not be overwritten: ${result.skipped.join(', ')}`);
+  }
+  if (!explicit && result.skipped.length > 0) {
+    console.error(`bend-emit skeleton: skipped already-proved defs: ${result.skipped.join(', ')}`);
+  }
+  if (result.source.length > 0) {
+    console.log(result.source);
+  }
+}
+
+export async function run(argv: readonly string[]): Promise<void> {
+  if (argv[0] === 'skeleton') {
+    await runSkeleton(argv.slice(1));
+    return;
+  }
+  const file = argv[0];
+  const second = argv[1];
+  const hasOutdir = second !== undefined && !second.startsWith('-');
+  const outdir = hasOutdir ? second : '';
+  const rest = hasOutdir ? argv.slice(2) : argv.slice(1);
+  const usage =
+    'bend-emit refuses: usage: bend-emit <model.bend> [<outdir>] --fns a,b [--laws x,y] [--require-laws | --code-only] [--rust-module path | --ts-module path | --go-module path | [--c-module out.c] [--c-header out.h] [--bc out.bc] [--c-prefix name] [--target triple] [--clang path] [--thin-lto]] [--machine name:init=f,step=g,input=T[,handled=h]] [--cap N] [--no-corpus [all|a,b]] [--manifest path]';
+  if (file === undefined || file.startsWith('-')) {
+    throw new Error(usage);
+  }
+  const opt = (name: string): string => {
+    const i = rest.indexOf(name);
+    return i >= 0 ? (rest[i + 1] ?? '') : '';
+  };
+  const optRequired = (name: string): string => {
+    const i = rest.indexOf(name);
+    if (i < 0) return '';
+    const val = rest[i + 1];
+    if (val === undefined || val === '' || val.startsWith('-')) {
+      throw new Error(`bend-emit refuses: ${name} requires a value`);
+    }
+    return val;
+  };
+  const parseNoCorpus = (): string[] => {
+    const i = rest.indexOf('--no-corpus');
+    if (i < 0) return [];
+    const next = rest[i + 1];
+    if (next === undefined || next === '' || next.startsWith('-')) return ['*'];
+    return next.split(',').filter(Boolean);
+  };
+  const parseNonNegativeInt = (name: string, fallback: number): number => {
+    const raw = opt(name);
+    if (raw === '') return fallback;
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed) || parsed < 0) {
+      throw new Error(`bend-emit refuses: ${name} must be a non-negative integer, got ${JSON.stringify(raw)}`);
+    }
+    return parsed;
+  };
+  const opts = (name: string): string[] => {
+    const values: string[] = [];
+    for (let i = 0; i < rest.length; i++) {
+      if (rest[i] === name) {
+        const val = rest[i + 1];
+        if (val === undefined || val === '') {
+          throw new Error(`bend-emit refuses: ${name} requires a value`);
+        }
+        values.push(val);
+        i++;
+      }
+    }
+    return values;
+  };
+  const rustPath = opt('--rust-module');
+  const tsPath = opt('--ts-module');
+  const goPath = opt('--go-module');
+  const cModulePath = optRequired('--c-module');
+  const cHeaderPath = optRequired('--c-header');
+  const bcPath = optRequired('--bc');
+  const cPrefix = optRequired('--c-prefix');
+  const bcTarget = optRequired('--target');
+  const bcClang = optRequired('--clang');
+  const bcThinLto = rest.includes('--thin-lto');
+  const requireLaws = rest.includes('--require-laws');
+  const codeOnly = rest.includes('--code-only');
+  const rawLaws = rest.includes('--laws') ? optRequired('--laws') : '';
+  const selectedLaws = rawLaws.split(',').filter(Boolean);
+  if (requireLaws && codeOnly) {
+    throw new Error('bend-emit refuses: cannot combine --require-laws and --code-only');
+  }
+  if (rest.includes('--laws') && selectedLaws.length === 0) {
+    throw new Error('bend-emit refuses: --laws requires at least one law name');
+  }
+  const claimMode: ClaimMode | undefined = requireLaws ? 'claimed' : codeOnly ? 'code-only' : undefined;
+  const nonCModules = [
+    ...(rustPath ? ['--rust-module'] : []),
+    ...(tsPath ? ['--ts-module'] : []),
+    ...(goPath ? ['--go-module'] : []),
+  ];
+  const isCMode = Boolean(cModulePath || cHeaderPath || bcPath);
+  if (nonCModules.length > 1 || (isCMode && nonCModules.length > 0)) {
+    throw new Error('bend-emit refuses: cannot combine multiple module output targets in one invocation');
+  }
+  if (!isCMode && nonCModules.length === 0 && !hasOutdir) {
+    throw new Error(usage);
+  }
+  if (cPrefix && !isCMode) {
+    throw new Error('bend-emit refuses: --c-prefix requires --c-module, --c-header, or --bc');
+  }
+  if ((bcTarget || bcClang || bcThinLto) && !bcPath) {
+    throw new Error('bend-emit refuses: --target, --clang, and --thin-lto require --bc');
+  }
+  const book = await checkBendFile(file);
+  const moduleKind = rustPath ? 'rust-module' : tsPath ? 'ts-module' : 'go-module';
+  const modulePath = opt(`--${moduleKind}`);
+  const manifestPath = opt('--manifest');
+  const modelName = opt('--model-name') || basename(file);
+  const stem = basename(file, '.bend');
+  const machines = opts('--machine').map(parseMachineSpec);
+  const pathFlags = new Set(['--manifest', '--c-module', '--c-header', '--bc', '--clang']);
+  const filteredFlags = rest.filter((arg, i) => {
+    if (modulePath && arg === modulePath) return false;
+    if (pathFlags.has(arg)) return false;
+    const prev = rest[i - 1];
+    if (prev !== undefined && pathFlags.has(prev)) return false;
+    return true;
+  });
+  const emission = book.emit({
+    target: isCMode
+      ? {
+          kind: 'c-module',
+          modelName,
+          flags: filteredFlags,
+          ...(cPrefix ? { prefix: cPrefix } : {}),
+          ...(bcTarget ? { targetTriple: bcTarget } : {}),
+          ...(bcThinLto ? { thinLto: true } : {}),
+          ...(bcPath ? { optLevel: '2' as const } : {}),
+        }
+      : modulePath
+        ? {
+            kind: moduleKind,
+            modelName,
+            flags: filteredFlags,
+          }
+        : { kind: 'all', stem },
+    modelName,
+    functions: opt('--fns').split(',').filter(Boolean),
+    laws: selectedLaws,
+    ...(claimMode !== undefined ? { claimMode } : {}),
+    machines,
+    cap: parseNonNegativeInt('--cap', 400),
+    listLength: parseNonNegativeInt('--len', 3),
+    adtDepth: parseNonNegativeInt('--adt-depth', 2),
+    properties: parseNonNegativeInt('--props', 200),
+    propertyLength: parseNonNegativeInt('--prop-len', 12),
+    noCorpus: parseNoCorpus(),
+  });
+  const writeManifest = (manifest: EmitManifest): void => {
+    if (!manifestPath) return;
+    mkdirSync(dirname(manifestPath), { recursive: true });
+    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+  };
+  const counts = `${emission.functions} fns, ${emission.laws} laws`;
+  if (emission.kind === 'c-module') {
+    const written: string[] = [];
+    const artifacts: ArtifactManifestEntry[] = [];
+    if (cModulePath) {
+      mkdirSync(dirname(cModulePath), { recursive: true });
+      writeFileSync(cModulePath, emission.source);
+      written.push(cModulePath);
+      artifacts.push({ kind: 'c-source', file: basename(cModulePath), digest: blake3Hex(emission.source) });
+    }
+    if (cHeaderPath) {
+      mkdirSync(dirname(cHeaderPath), { recursive: true });
+      writeFileSync(cHeaderPath, emission.header);
+      written.push(cHeaderPath);
+      artifacts.push({ kind: 'c-header', file: basename(cHeaderPath), digest: blake3Hex(emission.header) });
+    }
+    if (bcPath) {
+      compileCToBitcode({
+        source: emission.source,
+        outPath: bcPath,
+        ...(bcClang ? { clang: bcClang } : {}),
+        ...(bcTarget ? { target: bcTarget } : {}),
+        ...(bcThinLto ? { thinLto: true } : {}),
+      });
+      written.push(bcPath);
+      artifacts.push({ kind: 'bitcode', file: basename(bcPath), digest: blake3Hex(readFileSync(bcPath)) });
+    }
+    writeManifest({ ...emission.manifest, artifacts });
+    console.log(`bend-emit: ${written.join(', ')}: ${counts} (prefix ${emission.prefix})`);
+    return;
+  }
+  if (emission.kind === 'module') {
+    mkdirSync(dirname(modulePath), { recursive: true });
+    writeFileSync(modulePath, emission.source);
+    const artifacts: ArtifactManifestEntry[] = emission.manifest.artifacts.map((a) => ({
+      ...a,
+      file: basename(modulePath),
+    }));
+    writeManifest({ ...emission.manifest, artifacts });
+    console.log(`bend-emit: ${modulePath}: ${counts}`);
+    return;
+  }
+  mkdirSync(outdir, { recursive: true });
+  writeFileSync(join(outdir, `${stem}.rs`), emission.rust);
+  writeFileSync(join(outdir, `${stem}.goose`), emission.goose);
+  writeFileSync(join(outdir, `${stem}.go`), emission.go);
+  writeFileSync(join(outdir, `${stem}.ts`), emission.typescript);
+  writeFileSync(join(outdir, `run_${stem}.ts`), emission.runner);
+  writeManifest(emission.manifest);
+  console.log(
+    `bend-emit: ${stem}: ${counts}, ${emission.cases} corpus cases + ${emission.properties} seeded properties per law -> ${outdir}/${stem}.{rs,goose,go,ts} + run_${stem}.ts`,
+  );
+}

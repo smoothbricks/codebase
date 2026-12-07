@@ -3,8 +3,8 @@ import {
   mergeStateInterests,
   type StateInterest,
   type StateInterestChange,
-  StateInterestRegistry,
   stateInterestKey,
+  StateInterestRegistry,
 } from '../interest.js';
 import { ManualStateBus } from '../manual.js';
 import { initialTestState } from './test-state.js';

@@ -32,6 +32,7 @@ import {
   listValidCommitScopes,
   validateAggregateMemberCache,
   validateCacheOnlyAggregatesUncached,
+  validateDisjointTsconfigs,
   validateExplicitTaskInputs,
   validateNoStaleTestOutput,
   validateNxProjectNames,
@@ -49,6 +50,7 @@ import {
   applyCliPinnedPackageDefaults,
   applyToolConfigDefaults,
   validateCliPinnedPackages,
+  validateTtscCowshedCache,
 } from './tool-validation.js';
 
 export interface InitOptions {
@@ -132,7 +134,7 @@ export async function updateManagedFiles(root: string): Promise<void> {
   applyWorkspaceDependencyDefaults(root, {
     resolvedTargetsByProject: resolvedTargetsByProject(await readProjectTargets(root)),
   });
-  // Tool dependency policy (typescript API 6, @typescript/native for ttsc, nx, …)
+  // Tool dependency policy (typescript API 6, @typescript/native alias for editors and TS7 API consumers, nx, …)
   // lives next to managed templates — update must install them, not only rewrite files.
   await applyToolConfigDefaults(root);
   // Rust's half of the same job: a multi-crate Cargo workspace must resolve
@@ -204,6 +206,7 @@ export async function checkPolicyFailures(root: string, projectTargets: ProjectT
     // Nx renders managed files with the root's nx-plugin, smoo with its own: Publish's `nx sync:check` fails the
     // skew, so the CI lane refuses it here.
     validateCliPinnedPackages(root) +
+    validateTtscCowshedCache(root) +
     validateNxProjectNames(root) +
     validateExplicitTaskInputs(projectTargets) +
     validateAggregateMemberCache(projectTargets) +
@@ -213,6 +216,7 @@ export async function checkPolicyFailures(root: string, projectTargets: ProjectT
     validatePublicPackageMetadata(root) +
     validateSingletonPeerDependencies(root) +
     validateTestFileLocations(root) +
+    validateDisjointTsconfigs(root) +
     validateNoStaleTestOutput(root) +
     validateWorkspaceDependencies(root, { resolvedTargetsByProject: resolvedTargetsByProject(projectTargets) }) +
     validateDevenvModuleImport(root) +

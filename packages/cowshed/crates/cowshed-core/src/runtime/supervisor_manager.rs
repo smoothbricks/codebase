@@ -40,6 +40,15 @@ use crate::metadata::WorkspaceName;
 use cowshed_os::fork_lock::Spawn as _;
 use cowshed_os::timing;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(target_os = "macos")]
+use macos as platform;
+
 /// How long a started supervisor may take to open its project, mount its workspace and answer.
 const START_BOUND: Duration = Duration::from_secs(180);
 /// How often a starting supervisor is asked whether it serves yet.
@@ -323,9 +332,36 @@ impl SupervisorPeers for SocketPeers {
     }
 }
 
+/// A supervisor child awaiting adoption by [`SupervisorManager::ensure`]: `ProgramSpawner` sets
+/// `kill_on_drop(false)` so an adopted supervisor outlives the manager, so cancellation across
+/// the blocking-pool await uses this guard to end an unadopted child.
+struct UnadoptedSupervisor {
+    child: Option<tokio::process::Child>,
+}
+
+impl UnadoptedSupervisor {
+    fn new(child: tokio::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn adopt(mut self) -> tokio::process::Child {
+        self.child
+            .take()
+            .expect("an unadopted supervisor owns its child")
+    }
+}
+
+impl Drop for UnadoptedSupervisor {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
 pub struct SupervisorManager {
     store_root: PathBuf,
-    spawner: Box<dyn SupervisorSpawner>,
+    spawner: Arc<dyn SupervisorSpawner>,
     /// One lock per workspace socket: ensures of one workspace run one at a time.
     ensuring: Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>,
     /// The sockets whose supervisors served before this manager started and are not recovered
@@ -344,7 +380,7 @@ impl SupervisorManager {
     ) -> Arc<Self> {
         Arc::new(Self {
             store_root: store_root.into(),
-            spawner,
+            spawner: Arc::from(spawner),
             ensuring: Mutex::default(),
             recovering: std::sync::Mutex::default(),
             startup,
@@ -358,18 +394,26 @@ impl SupervisorManager {
     /// claimed the host.
     ///
     /// The same listing names the drain reports, and their temps, that supervisors killed while
-    /// they held their sockets left (11_shell.md "Recovering at daemon start"). Those beside no
-    /// listed socket have no recovery to wait for and are cleared here, each under its socket's
-    /// lease taken free; the rest are cleared by their socket's recovery once it found nothing
-    /// serving there.
+    /// they held their sockets left (11_shell.md "Recovering at daemon start"), and any orphan
+    /// socket lease files (`<digest>.sock.lock`, `<digest>.members.sock.lock`, `manager.sock.lock`)
+    /// a killed holder left with its socket absent. Drain residue beside no listed socket is
+    /// cleared here under its socket's lease taken free; orphan leases whose paired socket is
+    /// absent are swept under the named-lease protocol without creating or following links.
     pub fn recovery(self: &Arc<Self>) -> Recovery {
         let run = self.store_root.join("run");
         let mut sockets = BTreeSet::new();
+        let mut present_sockets = BTreeSet::new();
         let mut drains = BTreeMap::<PathBuf, Vec<PathBuf>>::new();
+        let mut orphan_leases = Vec::new();
         for entry in std::fs::read_dir(&run).into_iter().flatten().flatten() {
             let name = entry.file_name();
             if supervisor_socket::is_socket_name(&name) {
                 sockets.insert(entry.path());
+                present_sockets.insert(name);
+            } else if supervisor_socket::is_managed_socket_name(&name) {
+                present_sockets.insert(name);
+            } else if let Some(socket_name) = supervisor_socket::lease_socket_name(&name) {
+                orphan_leases.push((name, socket_name));
             } else if let Some(socket) = supervisor_socket::drain_residue(&run, &name) {
                 drains.entry(socket).or_default().push(entry.path());
             }
@@ -379,6 +423,11 @@ impl SupervisorManager {
             .partition(|(socket, _)| sockets.contains(socket));
         for (socket, residue) in unserved {
             supervisor_socket::clear_dead_drain(&socket, &residue);
+        }
+        for (lease_name, socket_name) in orphan_leases {
+            if !present_sockets.contains(&socket_name) {
+                supervisor_socket::sweep_orphan_lease(&run, &lease_name, &socket_name);
+            }
         }
         self.recovering
             .lock()
@@ -506,11 +555,20 @@ impl SupervisorManager {
                 "reinstall cowshed with `cowshed gateway start`",
             )
         };
-        let (report, report_writer) = io::pipe().map_err(cannot_start)?;
-        let mut child = self
-            .spawner
-            .spawn(project_root, &authority.workspace, report_writer)
-            .map_err(cannot_start)?;
+        let spawner = Arc::clone(&self.spawner);
+        let project_root = project_root.to_path_buf();
+        let workspace = authority.workspace.clone();
+        let handle = tokio::runtime::Handle::current();
+        let (report, spawned) = tokio::task::spawn_blocking(move || {
+            let (report, report_writer) = io::pipe()?;
+            let _enter = handle.enter();
+            let child = spawner.spawn(&project_root, &workspace, report_writer)?;
+            Ok::<_, io::Error>((report, UnadoptedSupervisor::new(child)))
+        })
+        .await
+        .map_err(|error| CowshedError::internal(format!("supervisor spawn task failed: {error}")))?
+        .map_err(cannot_start)?;
+        let mut child = spawned.adopt();
         let deadline = tokio::time::Instant::now() + START_BOUND;
         loop {
             if let Some(status) = child.try_wait().map_err(|error| {
@@ -738,7 +796,7 @@ fn watch_child(mut child: tokio::process::Child, socket: PathBuf) {
 /// When a supervisor this manager did not start, and cannot `wait` for, ends: end any job it
 /// left running.
 fn watch_pid(pid: u32, socket: PathBuf) {
-    recover_after_exit(pid, socket, move || wait_for_exit(pid));
+    recover_after_exit(pid, socket, move || platform::wait_for_exit(pid));
 }
 
 /// Once `exited` returns, the supervisor `pid` has ended: end any job it left running.
@@ -815,78 +873,6 @@ async fn end_lost_jobs(socket: PathBuf, writer: super::job_groups::Writer) {
         ),
         Err(error) => cowshed_os::eprintln!("cowshed: ending lost jobs failed: {error}"),
     }
-}
-
-/// Block until `pid`, which is not this process's child, exits. A process already gone, or
-/// already exiting, has exited.
-#[cfg(target_os = "macos")]
-fn wait_for_exit(pid: u32) -> io::Result<()> {
-    let ident = usize::try_from(pid).map_err(io::Error::other)?;
-    // SAFETY: kqueue returns a new descriptor this function owns and closes.
-    let queue = unsafe { libc::kqueue() };
-    if queue < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    // SAFETY: the kevent structs are plain data that outlive the call; `queue` is live until
-    // the close below.
-    let result = unsafe {
-        let change = libc::kevent {
-            ident,
-            filter: libc::EVFILT_PROC,
-            flags: libc::EV_ADD | libc::EV_ONESHOT,
-            fflags: libc::NOTE_EXIT,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        let mut event = std::mem::zeroed::<libc::kevent>();
-        let returned = libc::kevent(queue, &change, 1, &mut event, 1, std::ptr::null());
-        let outcome = match returned {
-            ..0 => Err(io::Error::last_os_error()),
-            // A registration that failed comes back as an event carrying the error.
-            _ if event.flags & libc::EV_ERROR != 0 => Err(i32::try_from(event.data)
-                .map_or_else(io::Error::other, io::Error::from_raw_os_error)),
-            _ => Ok(()),
-        };
-        libc::close(queue);
-        outcome
-    };
-    // ESRCH: it already exited, or began to, and its descriptors may still be open; a
-    // supervisor this manager signals is therefore watched before it is (`ExitWatch`).
-    match result {
-        Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(()),
-        other => other,
-    }
-}
-
-/// Block until `pid`, which is not this process's child, exits. A process already gone has
-/// exited.
-#[cfg(target_os = "linux")]
-fn wait_for_exit(pid: u32) -> io::Result<()> {
-    let pid = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
-    // SAFETY: pidfd_open returns a new descriptor this function owns and closes.
-    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
-    if descriptor < 0 {
-        let error = io::Error::last_os_error();
-        return if error.raw_os_error() == Some(libc::ESRCH) {
-            Ok(())
-        } else {
-            Err(error)
-        };
-    }
-    let descriptor = i32::try_from(descriptor).map_err(io::Error::other)?;
-    let mut poll = libc::pollfd {
-        fd: descriptor,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: `poll` describes one live descriptor this function owns.
-    let waited = unsafe { libc::poll(&mut poll, 1, -1) };
-    // SAFETY: closing the descriptor opened above.
-    unsafe { libc::close(descriptor) };
-    if waited < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// How long a supervisor of another build gets after each signal a lifecycle verb sends it.
@@ -982,7 +968,8 @@ pub async fn stop_other_build(
                     ),
                     "end the jobs' process groups yourself, remove that file, then retry",
                 )
-            })?;
+            })?
+            .unresolved;
     for group in &unresolved {
         cowshed_os::eprintln!(
             "cowshed: job {} process group {} that pid {pid} left still has processes but its \
@@ -1633,7 +1620,7 @@ mod tests {
     /// The startup pass's one listing of `run` names the drain reports, and their temps, that
     /// supervisors killed while serving left. Beside no listed socket each is cleared then, under
     /// its socket's lease taken free. Beside a lease another process holds, or a listed socket
-    /// whose recovery has not found it unserved, it is kept; every lease file stays.
+    /// whose recovery has not found it unserved, it is kept; the released lease goes with it.
     #[test]
     fn the_startup_listing_clears_only_the_drain_residue_no_holder_owns() {
         let store = recovery_store("cowshed-drain-residue", &["raven"]);
@@ -1666,8 +1653,77 @@ mod tests {
             assert!(path.exists(), "{} was kept", path.display());
         }
         assert!(
-            gone_socket.with_extension("sock.lock").exists(),
-            "the lease stays"
+            !gone_socket.with_extension("sock.lock").exists(),
+            "the released lease is unlinked"
+        );
+        drop((recovery, holder));
+    }
+
+    /// The startup pass's one listing of `run` sweeps orphan socket lease files
+    /// (`<digest>.sock.lock`, `<digest>.members.sock.lock`, and `manager.sock.lock`) whose paired
+    /// socket is absent, under the named-lease protocol without following links: a lease held by
+    /// another process, a lease beside a present socket, or a symlink at a lease name is left
+    /// untouched.
+    #[test]
+    fn the_startup_listing_sweeps_only_unheld_orphan_lease_files_whose_socket_is_absent() {
+        let store = recovery_store("cowshed-orphan-leases", &["live"]);
+        let gone_socket = supervisor_socket_of(&store, "gone");
+        let gone_lease = gone_socket.with_extension("sock.lock");
+        let gone_members_lease =
+            supervisor_socket::membership_socket_path(&gone_socket).with_extension("sock.lock");
+        let manager_lease = manager_socket_path(&store).with_extension("sock.lock");
+        std::fs::write(&gone_lease, b"").expect("orphan supervisor lease");
+        std::fs::write(&gone_members_lease, b"").expect("orphan membership lease");
+        std::fs::write(&manager_lease, b"").expect("orphan manager lease");
+
+        let held_socket = supervisor_socket_of(&store, "held");
+        let held_lease = held_socket.with_extension("sock.lock");
+        let holder = supervisor_socket::lease_unserved(&held_socket)
+            .expect("take the lease")
+            .expect("the test holds the lease");
+
+        let live_socket = supervisor_socket_of(&store, "live");
+        let live_lease = live_socket.with_extension("sock.lock");
+        let live_members = supervisor_socket::membership_socket_path(&live_socket);
+        let live_members_lease = live_members.with_extension("sock.lock");
+        std::fs::write(&live_lease, b"").expect("lease beside live socket");
+        std::fs::write(&live_members, b"").expect("live membership socket");
+        std::fs::write(&live_members_lease, b"").expect("lease beside live membership socket");
+
+        let target = store.join("outside-target");
+        std::fs::write(&target, b"keep").expect("symlink target");
+        let linked_lease = supervisor_socket_of(&store, "linked").with_extension("sock.lock");
+        std::os::unix::fs::symlink(&target, &linked_lease).expect("symlink at lease name");
+
+        let manager = SupervisorManager::new(&*store, Box::new(NoSpawner), healed());
+        let recovery = manager.recovery();
+
+        assert!(
+            !gone_lease.exists(),
+            "unheld orphan supervisor lease is swept"
+        );
+        assert!(
+            !gone_members_lease.exists(),
+            "unheld orphan membership lease is swept"
+        );
+        assert!(
+            !manager_lease.exists(),
+            "unheld orphan manager lease is swept"
+        );
+        assert!(held_lease.exists(), "held orphan lease stays");
+        assert!(live_lease.exists(), "lease beside present socket stays");
+        assert!(
+            live_members_lease.exists(),
+            "lease beside present membership socket stays"
+        );
+        assert!(
+            std::fs::symlink_metadata(&linked_lease).is_ok(),
+            "symlink at a lease name is not unlinked"
+        );
+        assert_eq!(
+            std::fs::read(&target).expect("symlink target"),
+            b"keep",
+            "symlink target is untouched"
         );
         drop((recovery, holder));
     }
@@ -2013,7 +2069,10 @@ mod tests {
             })
             .collect();
         left.sort();
-        assert_eq!(left, ["other.sock.lock"], "no socket file is left behind");
+        assert!(
+            left.is_empty(),
+            "neither socket nor lease file is left behind: {left:?}"
+        );
     }
 
     /// A land step that meets a supervisor of another build waits on that process's exit: past

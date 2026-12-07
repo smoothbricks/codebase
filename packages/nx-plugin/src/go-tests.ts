@@ -26,8 +26,7 @@ export interface GoTestsManifest {
 }
 
 export type GoTestsRead =
-  | { readonly ok: true; readonly tests: readonly GoTestBinary[] }
-  | { readonly ok: false; readonly reason: string };
+  { readonly ok: true; readonly tests: readonly GoTestBinary[] } | { readonly ok: false; readonly reason: string };
 
 /** The binaries the manifest at `path` lists, their paths resolved against its directory, or why it lists none. */
 export function readGoTestsManifest(path: string): GoTestsRead {

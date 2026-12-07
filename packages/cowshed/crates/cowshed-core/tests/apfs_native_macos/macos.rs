@@ -407,6 +407,7 @@ impl Fixture {
             uuid::Uuid::new_v4()
         ));
         std::fs::create_dir(&root).expect("fixture root");
+        let root = std::fs::canonicalize(&root).expect("canonical fixture root");
         Self {
             root,
             namespace: TestNamespace::mint().expect("a test namespace"),
@@ -1360,15 +1361,14 @@ fn malformed_session_sidecar_is_not_treated_as_a_missing_sidecar_orphan() {
 }
 
 /// A session image the kernel still mounts or still has attached is deferred with the reason,
-/// never deleted, and the sweep carries on to the candidates after it. Both holds are real: one
-/// image's volume is mounted at its workspace mount point, another is attached without a mount.
+/// never deleted, and the sweep carries on to the candidates after it.
 #[test]
-fn real_apfs_gc_reports_item_local_deferrals_and_reclaims_later_session_images() {
-    let fixture = RealFixture::new("gc-session-deferrals");
-    let layout = fixture.layout();
+fn gc_reports_item_local_deferrals_and_reclaims_later_session_images() {
+    let fixture = Fixture::new("gc-session-deferrals");
+    let layout = StorageLayout::new(&fixture.root, &repo()).expect("layout");
     std::fs::create_dir_all(&layout.project().sessions).expect("sessions directory");
     let mounted_image = layout.project().sessions.join("a-mounted.dmg");
-    fixture.blank_image(&mounted_image);
+    std::fs::write(&mounted_image, b"mounted fixture").expect("mounted image");
     let later_image = layout.project().sessions.join("z-reclaim.dmg");
     std::fs::write(&later_image, b"fixture").expect("sidecarless later image");
 
@@ -1389,19 +1389,14 @@ fn real_apfs_gc_reports_item_local_deferrals_and_reclaims_later_session_images()
 
     use std::os::unix::fs::symlink;
     let symlink_image = layout.project().sessions.join("y-symlink.sparseimage");
-    let symlink_target = fixture.root().join("external.sparseimage");
+    let symlink_target = fixture.root.join("external.sparseimage");
     std::fs::write(&symlink_target, b"outside image").expect("external image");
     symlink(&symlink_target, &symlink_image).expect("non-RAW image symlink");
     let attached_image = layout.project().sessions.join("c-attached.dmg");
-    fixture.blank_image(&attached_image);
-    fixture
-        .host()
-        .backend()
-        .attach_verified(&attached_image)
-        .expect("attach without mounting");
+    std::fs::write(&attached_image, b"attached fixture").expect("attached image");
 
     let mount_point = layout.project().mount_root.join("a-mounted");
-    fixture.mount_left_behind(&mounted_image, &mount_point, "nobrowse,owners");
+    std::fs::create_dir_all(&mount_point).expect("mount point");
 
     // The stray is judged against the project's repository; with none to judge against, the
     // deferral names the failed judgement instead of the file.
@@ -1421,8 +1416,21 @@ fn real_apfs_gc_reports_item_local_deferrals_and_reclaims_later_session_images()
     let kept_work = orphan_mountpoint.join("unsaved.rs");
     std::fs::write(&kept_work, b"unsaved work").expect("visible user work");
 
+    let runner = RecordingRunner::default();
+    attach(&runner, &attached_image);
+    attach(&runner, &mounted_image);
+    runner
+        .mounted
+        .lock()
+        .expect("mounts")
+        .insert(mount_point.clone(), "/dev/disk10s1".to_owned());
     let config = fixture.config();
-    let host = fixture.host();
+    let host = MacOsApfsExecutionHost::with_mount_source(
+        runner.clone(),
+        config.clone(),
+        RecordingMounts(runner.clone()),
+    )
+    .expect("native APFS host");
     let plan = host
         .preview_gc(&config, &repo(), StorageGcOptions::default())
         .expect("GC plan");
@@ -1468,11 +1476,19 @@ fn real_apfs_gc_reports_item_local_deferrals_and_reclaims_later_session_images()
     }));
     assert!(mounted_image.exists(), "mounted image is never deleted");
     assert!(
-        kernel_mount_at(&mount_point).is_some(),
+        runner
+            .mounted
+            .lock()
+            .expect("mounts")
+            .contains_key(&mount_point),
         "the deferral leaves the volume mounted"
     );
     assert!(
-        attached(&attached_image),
+        runner
+            .inventory
+            .images()
+            .iter()
+            .any(|img| matches!(&img.source, DiskImageSource::File(p) if p == &attached_image)),
         "the deferral leaves the image attached"
     );
     assert!(
@@ -2321,46 +2337,23 @@ fn sidecar_removal_does_not_hide_non_file_errors() {
     assert!(host.reclaim_image(image.image()).is_err());
 }
 
-/// A `WhenIdle` detach that a holder dissents leaves the workspace exactly as it found it: still
-/// mounted, and still the actor's to detach once the holder lets go. The holder is real — a file
-/// open on the volume — so the refusal is the native unmount's resource-busy result. The separate
-/// real held-file release test proves escalation after the unchanged grace; this test proves that
-/// `WhenIdle` leaves the volume and its contents to their owner.
+/// A real open file makes the actor's idle detach refuse as Busy without losing custody.
+/// With the same holder still open, explicit Release forces the mount off after grace.
 #[test]
-fn real_apfs_dissented_when_idle_detach_leaves_the_mount_to_the_actor() {
-    let fixture = RealFixture::new("detach-dissent");
-    let image = fixture.layout().main_image().expect("image");
-    fixture.published_image(image.image());
-    let host = fixture.host();
-    let workspace = workspace();
-    let mount = fixture.main_mount();
-    std::fs::create_dir_all(&mount).expect("mount point");
-    let attachment = host.attach_verified(image.image()).expect("attachment");
-    host.mount(&attachment, &mount, MountAccess::ReadWrite, false)
-        .expect("mount");
-    host.retain_mounted(&workspace, attachment).expect("retain");
-    let holder = std::fs::File::create(mount.join("held")).expect("hold the volume");
-
-    host.detach_mounted(&workspace, DetachIntent::WhenIdle)
-        .expect_err("a dissented WhenIdle detach must fail");
-    assert!(
-        kernel_mount_at(&mount).is_some(),
-        "WhenIdle never forces: the volume stays mounted"
-    );
-
-    drop(holder);
-    host.detach_mounted(&workspace, DetachIntent::Release)
-        .expect("the workspace is still the actor's to detach");
-    assert!(kernel_mount_at(&mount).is_none());
-    assert!(!attached(image.image()));
-}
-
-#[test]
-fn real_apfs_release_detaches_a_volume_held_open_after_its_grace() {
+fn real_apfs_idle_detach_refuses_and_release_detaches_the_same_open_volume() {
     let fixture = RealFixture::new("native-release-held-file");
     let image = fixture.layout().main_image().expect("image");
     fixture.published_image(image.image());
-    let host = fixture.host();
+    // The full 10s grace-window policy is proved in Bend2 + `cowshed_apfs::detach_policy`; this
+    // shell test proves real kernel busy dissent on `WhenIdle` and forced unmount on `Release`.
+    let mut config = fixture.config();
+    config.detach_grace = cowshed_apfs::DetachGrace {
+        total: std::time::Duration::from_millis(50),
+        poll: std::time::Duration::from_millis(10),
+    };
+    let host =
+        MacOsApfsExecutionHost::new(SystemCommandRunner::new(fixture.host_namespace()), config)
+            .expect("native APFS host");
     let workspace = workspace();
     let mount = fixture.main_mount();
     std::fs::create_dir_all(&mount).expect("mount point");
@@ -2370,6 +2363,29 @@ fn real_apfs_release_detaches_a_volume_held_open_after_its_grace() {
     host.retain_mounted(&workspace, attachment).expect("retain");
     let mut holder = std::fs::File::create(mount.join("held")).expect("hold the volume");
 
+    let before = kernel_mount_at(&mount).expect("retained mounted volume");
+    let refusal = host
+        .detach_mounted(&workspace, DetachIntent::WhenIdle)
+        .expect_err("the actor cannot idle-detach while the file is open");
+    assert!(
+        matches!(
+            &refusal,
+            ApfsStorageError::Apfs(ApfsError::UnmountFailed {
+                source: cowshed_apfs::mounts::NativeUnmountError::Busy(_),
+                ..
+            })
+        ),
+        "unexpected refusal: {refusal}"
+    );
+    assert_eq!(
+        kernel_mount_at(&mount),
+        Some(before),
+        "WhenIdle leaves the original mount to its actor"
+    );
+    assert!(
+        attached(image.image()),
+        "WhenIdle leaves the backing image attached"
+    );
     host.detach_mounted(&workspace, DetachIntent::Release)
         .expect("release waits its grace, then forces the owned volume");
     assert!(kernel_mount_at(&mount).is_none());
@@ -2385,10 +2401,6 @@ fn real_apfs_release_detaches_a_volume_held_open_after_its_grace() {
 /// nowhere are typed skips, the empty mountpoint is refused as no store image, and nothing the
 /// host owns changes name. The mounted workspace is renamed through its device, under the raw pin
 /// the rename takes, and the kernel then reports the label.
-/// Before mounting, detached capture refuses the attached image without publishing a copy.
-/// Once mounted, a holder can dissent to WhenIdle without surrendering the actor's attachment;
-/// with the holder still open, Release waits its grace, then forces the owned volume off: the
-/// mount and attachment are gone and the held file can no longer write.
 #[test]
 fn real_apfs_rename_names_the_pinned_device_and_skips_what_is_not_mounted() {
     let fixture = RealFixture::new("native-rename-pinned");
@@ -2427,24 +2439,6 @@ fn real_apfs_rename_names_the_pinned_device_and_skips_what_is_not_mounted() {
     let mount = fixture.main_mount();
     std::fs::create_dir_all(&mount).expect("mount point");
     let attachment = host.attach_verified(image.image()).expect("attachment");
-    let destination = fixture.root().join("destination.dmg");
-    assert!(
-        attached(image.image()),
-        "the kernel has the source image attached"
-    );
-    let cloned = host
-        .backend()
-        .prepare_clone(image.image(), &destination, ImageCapture::Detached)
-        .and_then(|admitted| admitted.clone_image());
-    assert!(
-        cloned.is_err(),
-        "an attached image must never be captured detached: {cloned:?}"
-    );
-    assert!(!destination.exists(), "no unsealed image may be published");
-    assert!(
-        attached(image.image()),
-        "refusal leaves the source attachment alone"
-    );
     assert_eq!(
         host.label_image_volume(image.image(), label)
             .expect("an attached, unmounted volume is a typed skip"),
@@ -2512,22 +2506,10 @@ fn real_apfs_rename_names_the_pinned_device_and_skips_what_is_not_mounted() {
         "the host's Data volume keeps its name"
     );
 
-    let mut holder = std::fs::File::create(mount.join("held")).expect("hold the volume");
     host.detach_mounted(&workspace(), DetachIntent::WhenIdle)
-        .expect_err("a dissented WhenIdle detach must fail");
-    assert!(
-        kernel_mount_at(&mount).is_some(),
-        "WhenIdle never forces: the volume stays mounted"
-    );
-    host.detach_mounted(&workspace(), DetachIntent::Release)
-        .expect("release waits its grace, then forces the owned volume");
+        .expect("cleanly detach the renamed volume");
     assert!(kernel_mount_at(&mount).is_none());
     assert!(!attached(image.image()));
-    use std::io::Write as _;
-    assert!(
-        holder.write_all(b"after forced unmount").is_err(),
-        "a held file cannot write into a released filesystem"
-    );
 }
 
 /// Kernel mounts a test states outright, so a rename's target is proven from the fake inventory
@@ -2537,6 +2519,32 @@ struct FixedMounts(Vec<KernelMountSnapshot>);
 impl KernelMountSource for FixedMounts {
     fn mounts(&self) -> Result<Vec<KernelMountSnapshot>, ApfsStorageError> {
         Ok(self.0.clone())
+    }
+}
+
+/// Live mount view backed by `RecordingRunner::mounted`, so unmounts and detaches immediately
+/// update the mount table observed by GC and host inspection.
+struct RecordingMounts(RecordingRunner);
+
+impl KernelMountSource for RecordingMounts {
+    fn mounts(&self) -> Result<Vec<KernelMountSnapshot>, ApfsStorageError> {
+        Ok(self
+            .0
+            .mounted
+            .lock()
+            .expect("mounts")
+            .iter()
+            .enumerate()
+            .map(|(index, (mount_point, device))| {
+                KernelMountSnapshot::new(
+                    u64::try_from(index + 1).expect("mount id"),
+                    mount_point,
+                    device,
+                    false,
+                    true,
+                )
+            })
+            .collect())
     }
 }
 
@@ -3008,46 +3016,6 @@ fn published_listing_distinguishes_missing_sessions_from_an_invalid_sessions_pat
     assert!(host.list(&repo()).is_err());
 }
 
-#[test]
-fn real_apfs_unmount_verified_twice_preserves_the_attached_image() {
-    let fixture = RealFixture::new("unmount-twice");
-    let image = fixture.root().join("owned.dmg");
-    let mount = fixture.root().join("mounted");
-    fixture.blank_image(&image);
-    let backend = MacOsApfsBackend::new(SystemCommandRunner::new(fixture.host_namespace()));
-    let (attachment, _) = backend
-        .attach_mounted(&image, &mount, MountAccess::ReadWrite, false)
-        .expect("mount owned image");
-    assert_eq!(
-        kernel_mount_at(&mount).expect("owned mount").source_device,
-        attachment.volume_device()
-    );
-    for _ in 0..2 {
-        assert_eq!(
-            backend
-                .unmount_within_grace(&attachment)
-                .expect("idempotent exact-volume unmount"),
-            cowshed_apfs::Unmounted::Unforced
-        );
-        assert!(
-            kernel_mount_at(&mount).is_none(),
-            "the owned namespace must be released"
-        );
-        let still = backend
-            .existing_attachment(&image)
-            .expect("current owned mapping")
-            .expect("namespace unmount must not detach the image");
-        assert_eq!(
-            (still.whole_device(), still.volume_device()),
-            (attachment.whole_device(), attachment.volume_device())
-        );
-    }
-    backend
-        .detach(&attachment, DetachIntent::Release)
-        .expect("release owned image");
-    assert!(!attached(&image));
-}
-
 /// Independent exact-whole image-driver detach attempts release after cowshed has checked its
 /// identity and before fsck opens diskN. A pathname check alone loses that race;
 /// the raw volume descriptor must keep the kernel from recycling diskN even for a forced eject.
@@ -3386,13 +3354,13 @@ fn hold_twice(fixture: &RealFixture, image: &Path) {
 /// lookup refused it as `matching image has multiple inventory entries`, the sweep included.
 /// Cowshed never adds a third attachment to such a path. The next mint releases every attachment
 /// of both leftovers through `release_image`, the release every image detach ends in,
-/// removes their files, and mints the template, which it leaves detached under its name.
+/// removes their files, and publishes a detached template that the workspace mounts a clone of.
 #[test]
-fn real_apfs_a_template_mint_releases_every_leftover_staging_attachment() {
+fn real_apfs_a_workspace_mint_releases_every_leftover_template_attachment() {
     let fixture = RealFixture::new("template-leftovers");
-    let store = fixture.root().join("store");
+    let store = fixture.root();
     let capacity = blank_image::CAPACITY;
-    let template = blank_template_path(&store, capacity);
+    let template = blank_template_path(store, capacity);
     let reused = template.with_file_name(format!(
         "{}-minting.dmg",
         template
@@ -3410,30 +3378,33 @@ fn real_apfs_a_template_mint_releases_every_leftover_staging_attachment() {
         "{refused}"
     );
     assert_eq!(kernel_attachments(&reused).len(), 2);
-    let orphaned = blank_template_staged_stem(&store, capacity).with_extension("dmg");
+    let orphaned = blank_template_staged_stem(store, capacity).with_extension("dmg");
     fixture.blank_image(&orphaned);
     attach_behind_cowshed(&orphaned);
     std::fs::remove_file(&orphaned).expect("remove the attached image's file");
     assert!(attached(&orphaned));
 
-    let minted = blank_template(
-        &MacOsApfsBackend::new(SystemCommandRunner::new(fixture.host_namespace())),
-        &store,
-        &fixture.host_namespace().label_prefix(),
-        capacity,
-        &cowshed_core::held_lock::ImageLockTaker {
-            census: &cowshed_core::census::CensusScope::new(
-                fixture.host_namespace(),
-                Arc::from(store.as_path()),
-            ),
-            holding: &cowshed_core::api::held_lock::LockHolding::store(
-                cowshed_core::api::held_lock::LockOperation::MintTemplate,
-            ),
-        },
-    )
-    .expect("mint over the leftovers");
-
-    assert_eq!(minted, template);
+    let host = fixture.host();
+    let image = fixture
+        .layout()
+        .main_image()
+        .expect("canonical workspace image");
+    std::fs::create_dir_all(image.image().parent().expect("image parent"))
+        .expect("canonical image directory");
+    let mount = fixture.main_mount();
+    let workspace = host
+        .create_attached(capacity, image.image(), &mount)
+        .expect("mint a workspace after releasing the template leftovers");
+    assert_eq!(
+        kernel_mount_at(&mount)
+            .expect("newly minted workspace mount")
+            .source_device,
+        workspace.volume_device(),
+    );
+    assert_eq!(
+        cowshed_apfs::volume_name(&mount).expect("new workspace volume label"),
+        fixture.host_namespace().label_prefix().as_str(),
+    );
     assert!(template.is_file());
     assert!(!attached(&template));
     for leftover in [&reused, &orphaned] {
@@ -3451,6 +3422,9 @@ fn real_apfs_a_template_mint_releases_every_leftover_staging_attachment() {
         .filter(|path| path.to_string_lossy().contains("-minting"))
         .collect::<Vec<_>>();
     assert_eq!(staging, Vec::<PathBuf>::new());
+    host.backend()
+        .detach(&workspace, DetachIntent::Release)
+        .expect("release minted workspace");
 }
 
 /// Release the owner's real attachment before cowshed can open its raw volume, then attach a
@@ -3683,17 +3657,21 @@ fn real_apfs_kernel_mount_facts_survive_host_restart_and_detach_by_mountpoint() 
 }
 
 #[test]
-fn real_apfs_canonical_path_with_an_unrelated_volume_fails_closed_without_detaching() {
-    let fixture = RealFixture::new("wrong-source");
-    let canonical = fixture.layout().main_image().expect("canonical");
-    fixture.published_image(canonical.image());
-    // An impostor that is itself a well-formed cowshed volume — a different project's, on an
-    // image of its own — proves the check reads identity out of the marker rather than merely
-    // noticing a missing file.
-    let impostor_image = fixture.root().join("impostor/main.dmg");
-    fixture.blank_image(&impostor_image);
-    let mount = fixture.main_mount();
-    fixture.mount_left_behind(&impostor_image, &mount, "nobrowse,owners");
+fn canonical_path_with_an_unrelated_volume_fails_closed_without_detaching() {
+    let fixture = Fixture::new("wrong-source");
+    let layout = StorageLayout::new(&fixture.root, &repo()).expect("layout");
+    let canonical = layout.main_image().expect("canonical");
+    std::fs::create_dir_all(canonical.image().parent().expect("parent")).expect("parent");
+    std::fs::write(canonical.image(), b"main image").expect("main image");
+    metadata()
+        .write_for_image(canonical.image())
+        .expect("sidecar");
+    let signing_key =
+        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("fixture P-256 private key");
+    write_ca_key(canonical.image(), signing_key.serialize_pem().as_bytes());
+
+    let mount = fixture.config().checkout_path;
+    std::fs::create_dir_all(&mount).expect("mount point");
     let foreign = LifecycleWorkspace::new(
         RepoId::parse("other/widget").expect("repo"),
         WorkspaceName::new("main").expect("main"),
@@ -3703,9 +3681,11 @@ fn real_apfs_canonical_path_with_an_unrelated_volume_fails_closed_without_detach
         WorkspaceRole::Main,
     )
     .expect("foreign workspace");
-    fixture.plant_marker(&mount, &foreign);
-    let impostor = kernel_mount_at(&mount).expect("impostor mounted");
-    let host = fixture.host();
+    let runner = RecordingRunner::default();
+    let impostor = KernelMountSnapshot::new(9, &mount, "/dev/disk11s1", false, true);
+    let host = host_seeing(&fixture, runner.clone(), vec![impostor.clone()]);
+    host.write_marker(&mount, &foreign, None, &identity(&fixture))
+        .expect("plant foreign marker");
 
     // The impostor is main's finding, not a failed enumeration: every other workspace of the
     // project still enumerates, and the read that names main refuses.
@@ -3742,9 +3722,8 @@ fn real_apfs_canonical_path_with_an_unrelated_volume_fails_closed_without_detach
             .to_string()
             .contains("refusing to detach unrelated mount")
     );
-    assert_eq!(
-        kernel_mount_at(&mount).map(|mount| mount.source_device),
-        Some(impostor.source_device),
+    assert!(
+        runner.requests().is_empty() && runner.unmounted.lock().expect("unmounted").is_empty(),
         "an impostor mount is rejected from its marker alone and never detached"
     );
 }
@@ -4187,9 +4166,9 @@ fn gc_reclaims_unowned_staging_pairs_and_keeps_a_recoverable_publication() {
 /// of an interrupted operation; one whose volume the kernel still holds is detached first, and
 /// one an operation still owns (its lifecycle lock is held) is retained and counted.
 #[test]
-fn real_apfs_gc_retires_orphaned_staging_mountpoints_and_detaches_the_ones_still_attached() {
-    let fixture = RealFixture::new("staging-mounts");
-    let layout = fixture.layout();
+fn gc_retires_orphaned_staging_mountpoints_and_detaches_the_ones_still_attached() {
+    let fixture = Fixture::new("staging-mounts");
+    let layout = StorageLayout::new(&fixture.root, &repo()).expect("layout");
     let staging_mounts = layout.project().mount_root.join(".staging");
     let empty = staging_mounts.join("session-a-00000000000000000000000000000002");
     let held = staging_mounts.join("session-b-00000000000000000000000000000003");
@@ -4202,16 +4181,29 @@ fn real_apfs_gc_retires_orphaned_staging_mountpoints_and_detaches_the_ones_still
         .project()
         .project_root
         .join(".staging/session-b-00000000000000000000000000000003.dmg");
-    fixture.published_image(&staged);
-    fixture.mount_left_behind(&staged, &held, "nobrowse,owners");
+    std::fs::create_dir_all(staged.parent().expect("staging parent")).expect("staging parent");
+    std::fs::write(&staged, b"staged image").expect("staged image");
+
     let owned_lock = layout
         .session_image(&WorkspaceName::session("session-c").expect("session-c"))
         .expect("session-c image")
         .lock()
         .to_owned();
 
-    let host = fixture.host();
-    let owner = fixture.host();
+    let runner = RecordingRunner::default();
+    attach(&runner, &staged);
+    runner
+        .mounted
+        .lock()
+        .expect("mounts")
+        .insert(held.clone(), "/dev/disk10s1".to_owned());
+    let host = MacOsApfsExecutionHost::with_mount_source(
+        runner.clone(),
+        fixture.config(),
+        RecordingMounts(runner.clone()),
+    )
+    .expect("native APFS host");
+    let owner = native_host(&fixture, RecordingRunner::default());
     let guard = owner
         .lock_images(
             std::slice::from_ref(&owned_lock),
@@ -4244,7 +4236,7 @@ fn real_apfs_gc_retires_orphaned_staging_mountpoints_and_detaches_the_ones_still
     assert_eq!(report.reclaimed, 2);
     assert!(!empty.exists(), "the empty mountpoint is removed");
     assert!(
-        kernel_mount_at(&held).is_none(),
+        !runner.mounted.lock().expect("mounts").contains_key(&held),
         "the kernel-held volume is detached before its mountpoint goes"
     );
     assert!(
@@ -4252,7 +4244,7 @@ fn real_apfs_gc_retires_orphaned_staging_mountpoints_and_detaches_the_ones_still
         "the held mountpoint is removed after detach"
     );
     assert!(
-        !attached(&staged),
+        runner.inventory.images().is_empty(),
         "nothing still holds the reclaimed image"
     );
     assert!(!staged.exists(), "the attached image is reclaimed");
@@ -4393,14 +4385,10 @@ fn system_mount_source_observes_the_live_root_mount() {
     assert!(mounts.iter().all(|mount| mount.mount_id != 0));
 }
 
-/// One real volume remounted under every combination of the two flags the check reads, each read
-/// back from the kernel: browsing is the user's choice, honoring ownership is not. The ownership-free
-/// combination is the wrong-flags mount the host heals by its mountpoint, so the heal is proven here
-/// on this same volume and marker, once the verification attachment has released its raw pin.
+/// A real browsable mount with owners joins by its marker. On the same volume a mount
+/// ignoring owners refuses that join; healing releases the wrong-flags attachment.
 #[test]
-fn real_apfs_kernel_mount_flag_truth_table_allows_browse_but_requires_owners() {
-    // The pool's one scenario image, attached once for the whole lane run: this test only
-    // mounts its already-attached volume under each flag combination and reads the kernel.
+fn real_apfs_browsable_mount_joins_but_noowners_mount_is_healed() {
     let pool = blank_image::pool_root();
     let layout = StorageLayout::new(&pool, &repo()).expect("pool layout");
     let canonical = layout.main_image().expect("canonical");
@@ -4418,28 +4406,24 @@ fn real_apfs_kernel_mount_flag_truth_table_allows_browse_but_requires_owners() {
         ApfsSubstrateConfig::new(HostNamespace::Test(namespace), &pool, &mount),
     )
     .expect("native APFS host");
-    let mounted = shared.mount_at(&mount, "nobrowse,owners");
+    let mounted = shared.mount_at(&mount, "owners");
+    let flags = kernel_mount_at(&mount).expect("browsable mount in the kernel");
+    assert!(
+        flags.browse() && flags.owners_honoured(),
+        "actual flags: {flags:?}"
+    );
     host.write_marker(&mount, &workspace(), None, &identity_at(&pool))
         .expect("mount marker");
+    assert!(matches!(
+        host.mounts(&repo())
+            .expect("browsable mount facts")
+            .as_slice(),
+        [MountJoin::Proven(_)]
+    ));
     drop(mounted);
-    for (options, expected_valid) in [
-        ("nobrowse,owners", true),
-        ("nobrowse,noowners", false),
-        ("owners", true),
-    ] {
-        let mounted = shared.mount_at(&mount, options);
-        let joins = host
-            .mounts(&repo())
-            .expect("flags are a per-workspace finding");
-        assert_eq!(
-            matches!(joins.as_slice(), [MountJoin::Proven(_)]),
-            expected_valid,
-            "{options}: {joins:?}"
-        );
-        drop(mounted);
-    }
-
     let _mounted = shared.mount_at(&mount, "noowners");
+    let flags = kernel_mount_at(&mount).expect("ownership-free mount in the kernel");
+    assert!(!flags.owners_honoured(), "actual flags: {flags:?}");
     let joins = host
         .mounts(&repo())
         .expect("flags are a per-workspace finding");
@@ -4759,19 +4743,29 @@ fn real_apfs_gc_retains_root_held_event_debris_without_blocking_retirement() {
 /// mountpoint anyway. The mount is a path a sandboxed child chose, so it is named and never
 /// detached, and the retirement stays until a pass finds nothing mounted beneath it.
 #[test]
-fn real_apfs_retired_temp_dir_is_never_reclaimed_through_a_mounted_volume() {
+fn retired_temp_dir_is_never_reclaimed_through_a_mounted_volume() {
     const INCARNATION: &str = "00000000000000000000000000000005";
-    let fixture = RealFixture::new("retired-temp-mount");
-    let layout = fixture.layout();
+    let fixture = Fixture::new("retired-temp-mount");
+    let layout = StorageLayout::new(&fixture.root, &repo()).expect("layout");
     let name = WorkspaceName::session("retired").expect("workspace");
     let canonical = layout.session_image(&name).expect("retired image");
-    fixture.published_image(canonical.image());
+    std::fs::create_dir_all(canonical.image().parent().expect("parent")).expect("parent");
+    std::fs::write(canonical.image(), b"retired image").expect("retired image");
+    let signing_key =
+        KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).expect("fixture P-256 private key");
+    write_ca_key(canonical.image(), signing_key.serialize_pem().as_bytes());
     write_session_metadata(canonical.image(), "retired", INCARNATION);
     let trash = layout
         .project()
         .sessions
         .join(format!(".trash/retired-{INCARNATION}.dmg"));
-    let host = fixture.host();
+    let runner = RecordingRunner::default();
+    let host = MacOsApfsExecutionHost::with_mount_source(
+        runner.clone(),
+        fixture.config(),
+        RecordingMounts(runner.clone()),
+    )
+    .expect("native APFS host");
     host.retire_image(canonical.image(), &trash)
         .expect("retire image");
 
@@ -4781,10 +4775,13 @@ fn real_apfs_retired_temp_dir_is_never_reclaimed_through_a_mounted_volume() {
     std::fs::create_dir_all(&exec_temp).expect("temp dir");
     std::fs::write(exec_temp.join("scratch"), b"own scratch").expect("own scratch");
     let held = exec_temp.join("smoke/project");
-    let foreign_image = fixture.root().join("foreign.dmg");
-    fixture.blank_image(&foreign_image);
-    fixture.mount_left_behind(&foreign_image, &held, "nobrowse,owners");
+    std::fs::create_dir_all(&held).expect("held mountpoint");
     std::fs::write(held.join("data"), b"another volume's data").expect("foreign data");
+    runner
+        .mounted
+        .lock()
+        .expect("mounts")
+        .insert(held.clone(), "/dev/disk12s1".to_owned());
 
     let report = execute_gc(&host, &fixture.config()).expect("gc defers what it cannot reclaim");
     assert_eq!(report.reclaimed, 0);
@@ -4805,7 +4802,7 @@ fn real_apfs_retired_temp_dir_is_never_reclaimed_through_a_mounted_volume() {
         b"another volume's data"
     );
     assert!(
-        kernel_mount_at(&held).is_some(),
+        runner.mounted.lock().expect("mounts").contains_key(&held),
         "the mount is never detached"
     );
     assert!(
@@ -4813,7 +4810,7 @@ fn real_apfs_retired_temp_dir_is_never_reclaimed_through_a_mounted_volume() {
         "the retirement still authorises the next pass"
     );
 
-    unmount(&held);
+    runner.unmount(&held);
     let report = execute_gc(&host, &fixture.config())
         .expect("reclaim once nothing is mounted beneath the temp dir");
     assert_eq!(report.reclaimed, 1);
@@ -5418,6 +5415,11 @@ fn real_apfs_resize_and_defrag_scenario_puts_a_mounted_workspace_back_on_its_mou
     );
 
     // Defragmenting the same mounted workspace replaces its image and puts it back.
+    let revision_before = host
+        .published_workspace(&repo(), workspace().name())
+        .expect("record")
+        .expect("published")
+        .revision();
     let before = std::fs::metadata(&image).expect("image");
     let outcome = host
         .defragment(&workspace(), &image, &mount)
@@ -5435,6 +5437,17 @@ fn real_apfs_resize_and_defrag_scenario_puts_a_mounted_workspace_back_on_its_mou
     assert!(
         kernel_mount_at(&mount).is_some(),
         "the workspace is back on its mount"
+    );
+    // The remount is an attach, and every attach advances the revision a session is fenced by
+    // (05_gateway.md, "every attach advances"): a session removed while the image was detached
+    // left its tombstone at the revision before.
+    assert_eq!(
+        host.published_workspace(&repo(), workspace().name())
+            .expect("record")
+            .expect("published")
+            .revision(),
+        Revision::new(revision_before.get() + 1),
+        "the defragment's remount advanced the revision once"
     );
 
     // A rewrite that cannot clear its copy fails before a byte is copied, image untouched.

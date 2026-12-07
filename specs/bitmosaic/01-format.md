@@ -105,7 +105,8 @@ With `d = member - first` (so the first member has `d = 0` and the last `d = spa
 - `buckets = (span >> L) + 1`.
 - **High plane**: `ceil((buckets + n) / 8)` bytes. Member `k` (from 0) sets bit `(d >> L) + k`. Every other bit is zero,
   the bits past position `buckets + n - 1` included. The plane holds exactly `n` ones and `buckets` zeros within its
-  `buckets + n` positions, and its last position is a one.
+  `buckets + n` positions: the last member sets position `buckets + n - 2`, and the last position `buckets + n - 1` is
+  the final bucket's terminating zero.
 - **Low plane**: `ceil(n L / 8)` bytes. Member `k`'s field `d mod 2^L` is at bits `k L .. (k + 1) L`. Unused bits are
   zero.
 - **One-samples**: `floor((n - 1) / 64)` values as `u32`. Entry `j` (from 1) is the high-plane position of member

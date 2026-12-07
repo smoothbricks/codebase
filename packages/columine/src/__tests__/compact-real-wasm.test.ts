@@ -11,7 +11,6 @@ import {
   tableToIPC,
   utf8,
 } from '@uwdata/flechette';
-
 import { compactKindTag } from '../arrow-planes.js';
 import {
   CREATE_FAILURE,
@@ -19,7 +18,7 @@ import {
   FIELD_DESCRIPTOR_BYTES,
   MAX_SCHEMA_FIELDS,
 } from '../event-processor-abi.generated.js';
-import { EventProcessorCreateError, encodeFieldDescriptor, loadParseBackend } from '../parse-backend.js';
+import { encodeFieldDescriptor, EventProcessorCreateError, loadParseBackend } from '../parse-backend.js';
 import type { CompactBatch, CompactColumn, EncodedArrowSchema } from '../pipeline.js';
 
 const ROW_COUNT = 300;
@@ -334,14 +333,11 @@ describe('Compact real event_processor.wasm', () => {
     const encoder = new TextEncoder();
     const validity = bitmapSubview(2, false);
     setBit(validity, 0, true);
-    const columns = Array.from(
-      { length: WIDEST_FIELD_COUNT },
-      (_, index): CompactColumn => ({
-        kind: 'utf8',
-        ...variableColumn([encoder.encode(`v${index}`), null]),
-        validity,
-      }),
-    );
+    const columns = Array.from({ length: WIDEST_FIELD_COUNT }, (_, index): CompactColumn => ({
+      kind: 'utf8',
+      ...variableColumn([encoder.encode(`v${index}`), null]),
+      validity,
+    }));
     const table = tableFromIPC(backend.encode({ rowCount: 2, schema: wideSchema(WIDEST_FIELD_COUNT), columns }));
     expect(table.numRows).toBe(2);
     expect(table.numCols).toBe(WIDEST_FIELD_COUNT);

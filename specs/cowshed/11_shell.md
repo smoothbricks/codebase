@@ -23,12 +23,20 @@ control socket (`SCM_RIGHTS`), forks the argv into a new process group with the 
 environment laid over the activated one, and reports the raw `waitpid` status. Nothing a command does — `cd`, `export`,
 a changed umask — reaches the host or a later command: every command is a fresh process from the same activated
 environment. The host program is staged under `.cowshed/shell-host/`, which every profile denies writes to, so no job
-can replace the parent of later commands. A workspace with no `.envrc` above the command's cwd gets hosts that skip
-activation and hold the sandbox environment itself; its argv jobs keep one-shot spawns, its script jobs run in those
-hosts. A devenv project activates through `use devenv` in its own `.envrc`. A caller without an exec host can activate
-read-write argv commands in a one-shot executed child (`direnv allow` then `direnv exec`); controller-owned work after
-supervisor retirement uses this path, including land's Nx socket cleanup (04_sandbox.md, lifecycle signal authority). It
-is never a read-only backend: a selected shell without an exec host refuses `EnvironmentMissing` with
+can replace the parent of later commands. It is staged from the file the program was bound to when it was registered,
+held open, never from its path again: a file published at that path afterwards, by an install's or a build's rename or
+by unlinking and creating it, is not the host, and removing the path takes nothing from it. The open file pins the file,
+not its bytes; a publisher that rewrote the same file in place would change what a later staging copies, and the staged
+name with it. Copies read the file by clone or by positioned reads, never its shared offset, so concurrent stagings each
+copy all of it. A workspace with no `.envrc` above the command's cwd gets hosts that skip activation and hold the
+sandbox environment itself; its argv jobs keep one-shot spawns, its script jobs run in those hosts. Such a job's PATH is
+the initial sandbox PATH: cowshed's own directories, then the host's system PATH as the platform's service manager gives
+it to the daemon — launchd's default on macOS, the user manager's without the setuid wrappers on Linux (04_sandbox.md,
+"devenv / Nix inside the sandbox") — and an activation's PATH is built in front of the same one. A devenv project
+activates through `use devenv` in its own `.envrc`. A caller without an exec host can activate read-write argv commands
+in a one-shot executed child (`direnv allow` then `direnv exec`); controller-owned work after supervisor retirement uses
+this path, including land's Nx socket cleanup (04_sandbox.md, lifecycle signal authority). It is never a read-only
+backend: a selected shell without an exec host refuses `EnvironmentMissing` with
 `read-only shell entry requires an exec host`, without approval or evaluation. Plain-workspace argv needs no host.
 
 **A host never spins once its mount is gone.** A host runs its program from the workspace mount, so once that mount is
@@ -233,14 +241,18 @@ actual parent's unreaped child remains its own. A stop is not an exit: Darwin re
 asked only for exits (measured on Darwin 25.6), so the exit read takes that report with a wait that cannot reap
 (`WSTOPPED | WCONTINUED`, never `WEXITED`) and reads again; a leader that stops its own group stays held and signalled.
 
-Linux can return `ECHILD` to that stop-only wait when the child has already exited but is still unreaped. It is accepted
-only after a separate `WEXITED | WNOWAIT | WNOHANG` read proves that child's pending exit; a non-child remains an error,
-and neither observation consumes the parent's exit status. A warm command's signals are framed `REQUEST_SIGNAL`s to its
-actual parent host. The host reports the observed birth with `REPLY_STARTED`, and its exact typed exit with
-`REPLY_EXITED`, while keeping the leader unreaped. It continues serving signals until the supervisor concludes the job
-and sends `REQUEST_RELEASE`; `REPLY_RELEASED` acknowledges actual reaping, and only then may that host serve another
-command. Failed signal delivery is `REPLY_SIGNAL_FAILED`, not silent success. Signal/release while no command is held,
-malformed frames, and unknown tags fail closed.
+The parent registers the unreaped leader's kernel exit watch under the fence before it reads the child status; the watch
+wakes the parent independently of a shared `SIGCHLD`, never determines the status. If the watch says the child has begun
+to exit but its status is not waitable yet (Darwin), the parent's non-reaping read may repeat within the existing reap
+bound off the actor's turn. A release racing delivery still returns that child's recorded status. Linux can return
+`ECHILD` to that stop-only wait when the child has already exited but is still unreaped. It is accepted only after a
+separate `WEXITED | WNOWAIT | WNOHANG` read proves that child's pending exit; a non-child remains an error, and neither
+observation consumes the parent's exit status. A warm command's signals are framed `REQUEST_SIGNAL`s to its actual
+parent host. The host reports the observed birth with `REPLY_STARTED`, and its exact typed exit with `REPLY_EXITED`,
+while keeping the leader unreaped. It continues serving signals until the supervisor concludes the job and sends
+`REQUEST_RELEASE`; `REPLY_RELEASED` acknowledges actual reaping, and only then may that host serve another command.
+Failed signal delivery is `REPLY_SIGNAL_FAILED`, not silent success. Signal/release while no command is held, malformed
+frames, and unknown tags fail closed.
 
 Parent-side output/diagnostic writers are dropped as soon as the command starts, not kept until release: otherwise EOF
 would wait for release while release waited for EOF. Every post-fork failure and controller EOF ends the host's own held
@@ -356,31 +368,34 @@ project owner and each owner's entries, where a project's binding, main image an
 main's checkout and its object-store inputs, and from the published `.cowshed/git-fetch.inc`), and the project's
 lifecycle-intent journal a resident `exec` is judged on (06_cli.md, "Resident workspaces"). The process that asks keeps
 each answer beside the identity — inode, size, mtime and ctime, as above — that every file the reading depended on had,
-and answers from it while each still has that identity; any other identity reads again. Bytes are never compared: the
-reading stays the authority, and identities only ask whether to run it. An answer is kept only when every file it read
-was last changed at least three seconds before the reading started, past any timestamp's tick, so a change made while it
-ran, or a second one inside the tick of the first, moves an identity. An absent input is watched through the nearest
-directory above it that exists, which moves when the input, or a directory on its way, is created, even when it is
-removed again before the next ask. A Git reading's configuration is the checkout's own `.git/config` and the files it
-includes unconditionally (each an input, present or not); a `.git/commondir`, which moves the configuration and objects
-elsewhere, an `extensions.worktreeConfig`, an `includeIf`, or an included file that includes further is read every time.
-A Git listing reads the checkout's own `.git/index` and that configuration and nothing else; a linked worktree's
-listing, or a Git this process's `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_WORK_TREE` or `GIT_COMMON_DIR` redirects, is listed
-every time. mbx resolves `settings get` from its environment, which the reading clears to `HOME`, and its global
-settings file, so the executable and that file are its inputs. A developer-link capture names its own inputs as it
-reads: every directory it lists, every tracked package's directory, the build link, every directory a link's resolution
-passes through beneath the checkout, and outside it each path the resolution reaches and the directory holding each link
-it follows: a directory that is no link moves its own identity when it is replaced, so another checkout's mount point
-made or removed beside a build volume is no input (measured 2026-11-10: each one made every supervisor of the project
-capture its package trees again, 31-38k stat, lstat and getattrlist calls per admission on the a 40-package checkout).
-The decisions are pure functions of identities and the time they were read, and a model of coarse filesystem clocks (a
-Linux tick, an HFS+ second, stamps behind the clock by up to a tick, writes in place and by rename, creations and
-removals, a file created and removed inside one reading, between asks and during a reading that sees the checkout before
-or after it, readings longer than the settling time, and identities taken after the reading) checks that a kept answer
-is never served after a change (`input_memo::tests`). Measured 2026-10-30: before they were kept, these readings cost
-every warm exec six `mbx` processes, three `git ls-files` and a canonicalization of every package link, about 90 of its
-100–400 ms; and a workspace whose project grants reach two other checkouts paid two sandboxed `git rev-parse` processes
-on top.
+and answers from it while each still has that identity; any other identity reads again, beyond an absent input's watcher
+whose inputs are all still absent. Bytes are never compared: the reading stays the authority, and identities only ask
+whether to run it. An answer is kept only when every file it read was last changed at least three seconds before the
+reading started, past any timestamp's tick, so a change made while it ran, or a second one inside the tick of the first,
+moves an identity. An absent input is watched through the nearest directory above it that exists. While that directory
+keeps its identity the input is still absent; when it moves (a sibling's create or remove, such as Git's `index.lock`,
+moves it too), the input and each directory on its way are looked up again, and the answer stands while the input is
+still absent, now watched through the nearest existing directory again. A creation made while a reading runs is still
+never kept: the watching directory then changed less than the settling time before the reading started. A Git reading's
+configuration is the checkout's own `.git/config` and the files it includes unconditionally (each an input, present or
+not); a `.git/commondir`, which moves the configuration and objects elsewhere, an `extensions.worktreeConfig`, an
+`includeIf`, or an included file that includes further is read every time. A Git listing reads the checkout's own
+`.git/index` and that configuration and nothing else; a linked worktree's listing, or a Git this process's `GIT_DIR`,
+`GIT_INDEX_FILE`, `GIT_WORK_TREE` or `GIT_COMMON_DIR` redirects, is listed every time. mbx resolves `settings get` from
+its environment, which the reading clears to `HOME`, and its global settings file, so the executable and that file are
+its inputs. A developer-link capture names its own inputs as it reads: every directory it lists, every tracked package's
+directory, the build link, every directory a link's resolution passes through beneath the checkout, and outside it each
+path the resolution reaches and the directory holding each link it follows: a directory that is no link moves its own
+identity when it is replaced, so another checkout's mount point made or removed beside a build volume is no input
+(measured 2026-11-10: each one made every supervisor of the project capture its package trees again, 31-38k stat, lstat
+and getattrlist calls per admission on the a 40-package checkout). The decisions are pure functions of identities and
+the time they were read, and a model of coarse filesystem clocks (a Linux tick, an HFS+ second, stamps behind the clock
+by up to a tick, writes in place and by rename, creations and removals, a file created and removed inside one reading,
+between asks and during a reading that sees the checkout before or after it, readings longer than the settling time, and
+identities taken after the reading) checks that a kept answer is never served after a change (`input_memo::tests`).
+Measured 2026-10-30: before they were kept, these readings cost every warm exec six `mbx` processes, three
+`git ls-files` and a canonicalization of every package link, about 90 of its 100–400 ms; and a workspace whose project
+grants reach two other checkouts paid two sandboxed `git rev-parse` processes on top.
 
 **One spare and a SIEVE cache.** Hosts are pooled per shell identity: effective sandbox mode, `.envrc` directory, grant
 revision, the exact sandbox environment, and the host program. A read-only command never runs in a read-write host, and
@@ -419,8 +434,13 @@ A waiter names what it waits for. Once the holder sends its evaluation request, 
 `cowshed: waiting for this workspace's shell evaluation (pid N, running Ns, last: "…")`: the evaluating host's pid, how
 long the evaluation has run and the last line it wrote (`no output yet` before its first). The evaluation's stderr
 reaches the job's through a tee that forwards every byte unchanged, so the output still belongs to the job, and keeps
-the last line it ended. The holder shares its pid, start and last line as one atomically swapped record, replaced once
-per chunk that ends a line and loaded once per waiting line; a waiter prints again only when the last line changes,
+the last line it ended. Every byte the supervisor writes to a job's stderr goes through one writer per job, off the
+runtime thread and in order: the tee's forwarding, the evaluating and waiting lines, and why no command ran. The job's
+stderr is a pipe the supervisor itself drains on its one runtime thread, so a write made there into a full pipe waits on
+a reader that cannot run, and every `hello` behind it times out (05_gateway.md, "Deadlines"). Measured 2026-11-24: a
+workspace supervisor sat in `write(2)` from the tee into its own full job stderr pipe, and every `exec` into that
+workspace failed its `hello`. The holder shares its pid, start and last line as one atomically swapped record, replaced
+once per chunk that ends a line and loaded once per waiting line; a waiter prints again only when the last line changes,
 never on a timer. Progress is output, not CPU: an evaluation that waits on the Nix daemon's socket sits near zero CPU
 while the daemon builds for it. An evaluation is idle while it writes no line and no Nix build runs. A live process of a
 Nix build user, a member of the `nixbld` group, is the sign a build runs, read from what names those processes rather
@@ -434,11 +454,14 @@ restarts the bound. Otherwise the holder ends the host's process group, as the h
 protocol, and fails the job with
 `the workspace shell evaluation wrote nothing for 5 min and no Nix build was running: "<last line>"`, naming the host it
 ended; a probe that cannot list processes ends it too and says so, and an unwatched answer ends it as
-`no Nix build was seen running (<why>)`. The claim opens once that host is reaped, and the next waiter takes it and
-evaluates afresh. Without the bound, five execs once printed only the bare waiting line for 10–25 min behind a
-`devenv direnv-export` blocked reading the daemon's socket (13 min elapsed, 9 s CPU) while the daemon compiled a newly
-pinned mbx (14_nix.md, "mbx"). Enforced by `shell_job::stall_tests` with a fake host, clock and build probe, and by
-`nix_builds::tests` against the kernel and a scratch cgroup root with and without the daemon's service.
+`no Nix build was seen running (<why>)`. After a stall, the holder forwards what the evaluation's pipe already holds, at
+most one pipe's capacity, and then closes its writer without keeping a background drain task: descendants left outside
+the host's process group no longer own the job's output, so the job's stderr ends and the job seals and fails visibly.
+The claim opens once that host is reaped, and the next waiter takes it and evaluates afresh. Without the bound, five
+execs once printed only the bare waiting line for 10–25 min behind a `devenv direnv-export` blocked reading the daemon's
+socket (13 min elapsed, 9 s CPU) while the daemon compiled a newly pinned mbx (14_nix.md, "mbx"). Enforced by
+`shell_job::stall_tests` with a fake host, clock and build probe, and by `nix_builds::tests` against the kernel and a
+scratch cgroup root with and without the daemon's service.
 
 **Activation belongs to the job that waited on it.** A command that activates a host receives the activation's output on
 its own stdout and stderr, and until its command starts that host's process group is the job's: a kill reaches the
@@ -593,35 +616,33 @@ Independently, any live process of a bounded Cargo leaf explicitly queued for mb
 budget, including alongside a held grant and for an otherwise unsupported runner. Public
 `mbx stats --scheduler --json --activity` `scheduler.activity` rows supply `kind: "waiter"`, `live: true`, PID, ticket
 and the 1-based pending `queue_position`. The consumer corroborates the live PID's process-group or descendant
-membership with bounded scoped reads of each PID's lineage through cowshed's native `processLineages`
-(`@smoothbricks/cowshed/process-lineage`, 07_api.md, "Process lineage"), loaded at the first read: one kernel record per
-PID, never a spawned `ps`, a process-table census, names, private waiter files or best-effort decision logs. The whole
-snapshot, the stats read and every lineage read, shares one control-plane budget measured on the monotonic clock, never
-the wall clock the idle and total bounds read. A successful snapshot without task waiters resumes the remaining budget
-only when its lifecycle and zero-hold rule also permit it. Finished tests reset that budget even while paused. Before an
-idle callback expires work it drains any existing poll and takes a fresh bounded snapshot; total and fixture ceilings
-remain armed. A snapshot failure is reported as an operational failure, not queue/admission proof or a wedge.
-Unidentifiable foreign legacy rows are diagnosed without granting them task membership. Live output names
-`queued for admission N s` and the public queue position; a failed or cancelled never-admitted command persists a
-distinct `queued` verdict with its observed wait and last public PID/ticket/position rows, or, for a reserved leaf, its
-wait on its run's endpoint and no rows. This observation creates no queue deadline. Queue observations take effect at
-snapshot completion, never backdated across a finished test's budget reset. Observed wait duration freezes when the
-command settles or cancellation stops observation, before teardown or report reading. The observer consumes the
-version-2 activity-only projection. It does not load the full statistics document's cache, savings or memory histories
-and does not raise its control-plane or output limits to accommodate them. The host pin and this consumer cut over
-together (14_nix.md, "mbx").
+membership with bounded scoped reads of each PID's lineage through procinfo's native `processLineages`
+(`@smoothbricks/procinfo`, ../procinfo/01_procinfo.md), loaded at the first read: one kernel record per PID, never a
+spawned `ps`, a process-table census, names, private waiter files or best-effort decision logs. The whole snapshot, the
+stats read and every lineage read, shares one control-plane budget measured on the monotonic clock, never the wall clock
+the idle and total bounds read. A successful snapshot without task waiters resumes the remaining budget only when its
+lifecycle and zero-hold rule also permit it. Finished tests reset that budget even while paused. Before an idle callback
+expires work it drains any existing poll and takes a fresh bounded snapshot; total and fixture ceilings remain armed. A
+snapshot failure is reported as an operational failure, not queue/admission proof or a wedge. Unidentifiable foreign
+legacy rows are diagnosed without granting them task membership. Live output names `queued for admission N s` and the
+public queue position; a failed or cancelled never-admitted command persists a distinct `queued` verdict with its
+observed wait and last public PID/ticket/position rows, or, for a reserved leaf, its wait on its run's endpoint and no
+rows. This observation creates no queue deadline. Queue observations take effect at snapshot completion, never backdated
+across a finished test's budget reset. Observed wait duration freezes when the command settles or cancellation stops
+observation, before teardown or report reading. The observer consumes the version-2 activity-only projection. It does
+not load the full statistics document's cache, savings or memory histories and does not raise its control-plane or
+output limits to accommodate them. The host pin and this consumer cut over together (14_nix.md, "mbx").
 
 Plain `cargo test` may include doctests and keeps its lifecycle clock. Commands with unsupported overrides, direct
 binaries, other runners and archives whose target is unknown at spawn keep that same conservative hang protection, not
-an unbounded wait for a grant they never take. The plugin's inferred in-place nextest command uses `--binaries-metadata`
-under the canonical Cargo shim, with one known substitution, this checkout's target directory from
-`smoo-nx-nextest-binaries` as the value of `--target-dir-remap`, and is hold-gated, including a chain of supported Cargo
-test executions joined by `&&`, `||`, or `;`. Every leg must satisfy the boundary; a later unscheduled command, pipeline
-or background command keeps conservative idle protection for the whole command. The plugin's `mbx-pool.test.ts` table
-owns this spawn-time mapping; `bounds.test.ts` owns the grant/release/progress sequences without real clocks.
-`mbx-queue.test.ts` owns versioned activity-only reads and scoped PID membership; `verdict.test.ts` owns persistence of
-never-admitted queue failures. The executor's mbx leaf and in-place nextest chain checks prove these observers remain
-wired alongside live closed-test result publication.
+an unbounded wait for a grant they never take. An inferred native nextest run uses `--binaries-metadata` and
+`--cargo-metadata` from its own fixture, and is a reserved leaf: the fixture compiles with mbx before the command asks
+for a grant. Direct Cargo test chains joined by `&&`, `||`, or `;` are hold-gated only when every leg satisfies the
+scheduling boundary. A later unscheduled command, pipeline or background command keeps conservative idle protection for
+the whole command. The plugin's `mbx-pool.test.ts` table owns this spawn-time mapping; `bounds.test.ts` owns the
+grant/release/progress sequences without real clocks. `mbx-queue.test.ts` owns versioned activity-only reads and scoped
+PID membership; `verdict.test.ts` owns persistence of never-admitted queue failures. The executor's mbx leaf and
+in-place nextest chain checks prove these observers remain wired alongside live closed-test result publication.
 
 **Enforced by:** for Phase 2, `canonical_mbx_environment_matches_host_warm_and_host_gate_paths` must compare the
 contribution's host-file and child projections, including adoption, caller overrides, non-Rust environment isolation
@@ -744,32 +765,40 @@ reading a byte. A no-follow file lease at `<digest>.sock.lock` serializes binder
 lease is the inode its name names, taken as the project lease is (02_workspaces.md, `fenced`) through the one
 named-lease owner (`cowshed_os::flock::lock_named`, and `lock_named_within` for a waiter): every taker checks after
 locking, and after a refused attempt, that the name still names the inode it locked, by device and inode without
-following a link, and reopens it when not. No holder unlinks it yet: a taker of a build from before that check would
-lock an inode no name names while another taker made a new one, and nothing lists which builds' processes still run.
-Removal is enabled by the build that follows the retirement of the first build that checks; until then the lease file
-stays when its holder lets it go. The lease's holder owns the drain report beside the socket (`<socket>.drain`,
-"Supervisor recovery") and that report's publication temps: a supervisor publishes only while it holds its socket, and
-releasing the socket closes publication, waiting out one in flight, before it withdraws the report and lets the lease
-go. The bound listener and lease are one owned value, held throughout serving or a workspace mutation. A supervisor of
-another build must finish the other-build drain before a new build binds; ensure refuses the old build while it still
-serves, and the lifecycle stop waits for its exit. Stream refusal is not absence: a live Darwin listener can refuse when
-its backlog is full. Recovery probes the exact filesystem socket with a datagram connection; wrong-type or connected
-means a socket remains attached to that vnode, including one inherited after its creator exited. Only a proven
-unattached socket is removed under the lease. New listeners bind privately in mode `0600` and publish with one exclusive
-rename. Cleanup removes only the bound listener's own inode while holding the lease. Retirement releases the listener
-and lease **before** acknowledging success. A binder that replaces a supervisor it saw let the socket go — its
-retirement acknowledged, or its process exited after a drain or an other-build stop — takes the lease as a waiter, once
-and with no retry, within the no-progress bound (`cowshed_os::test_backstop::NO_PROGRESS`), never by a probe: a release
-can lag its close by a spawn's transient copies (below; 01c_macos.md), and a holder past the bound is refused as a probe
-refuses one, named as the held-lock census reads it. A binder that must refuse a live supervisor without stopping it,
-and the first binder of a supervisor, still probe.
+following a link, and reopens it when not. When the holder lets the lease go — after removing its own socket inode and
+drain report, closing its listener, and dropping the last shared publication lease — it verifies the name still names
+its locked inode and unlinks the lease file under the lock before releasing it. Because every taker rechecks the
+name-to-inode identity after locking or refusal, any concurrent taker that opened the unlinked inode reopens the name
+and converges on the current inode rather than splitting the lock. The same owner and unlink-on-release rule govern
+`<digest>.members.sock.lock` and `manager.sock.lock`. The lease's holder owns the drain report beside the socket
+(`<socket>.drain`, "Supervisor recovery") and that report's publication temps: a supervisor publishes only while it
+holds its socket, and releasing the socket closes publication, waiting out one in flight, before it withdraws the report
+and lets the lease go. The bound listener and lease are one owned value, held throughout serving or a workspace
+mutation. A supervisor of another build must finish the other-build drain before a new build binds; ensure refuses the
+old build while it still serves, and the lifecycle stop waits for its exit. Stream refusal is not absence: a live Darwin
+listener can refuse when its backlog is full. Recovery probes the exact filesystem socket with a datagram connection;
+wrong-type or connected means a socket remains attached to that vnode, including one inherited after its creator exited.
+Only a proven unattached socket is removed under the lease. New listeners bind privately in mode `0600` and publish with
+one exclusive rename. Cleanup removes only the bound listener's own inode while holding the lease. Retirement releases
+the listener and lease **before** acknowledging success. Because a holder unlinks the lease file under the lock on
+release, a spawn's transient copy (below; 01c_macos.md) holds the flock only on the unlinked inode and no longer delays
+a rebind: the next taker opens a fresh inode at the name. A binder that replaces a supervisor it saw let the socket go —
+its retirement acknowledged, or its process exited after a drain or an other-build stop — still takes the lease as a
+waiter, once and with no retry, within the no-progress bound (`cowshed_os::test_backstop::NO_PROGRESS`), never by a
+probe: a holder whose release has not yet completed (such as an exiting process still tearing down descriptors before
+its lease drops, or a killed supervisor whose lease was not unlinked) is waited out up to the bound, and a holder past
+the bound is refused as a probe refuses one, named as the held-lock census reads it. A binder that must refuse a live
+supervisor without stopping it, and the first binder of a supervisor, still probe.
 
 The same serving actor also binds `<digest>.members.sock` under its own listener lease, with the same framing and uid
 check but a separate closed request grammar: exactly `subtreeHandle` and `retireDescendants`. Unknown operations are
 refused by name. Only this membership endpoint is granted to job sandboxes and exported as `COWSHED_SUPERVISOR_SOCKET`;
 the privileged coordinator endpoint remains inaccessible. Caller-provided values cannot redirect the exported endpoint.
 Initial policy and grant advancement use the same endpoint grant. Retirement closes both listeners before acknowledging
-the supervisor's retirement.
+the supervisor's retirement. Both endpoints decode a request strictly, and a client reads the supervisor's answers and
+heartbeats by Reader projection (07_api.md): a member its declaration does not name is dropped at every depth, and a
+missing required field, a retyped value or an unknown variant still refuses. So a client of an earlier build reads a
+newer supervisor's frames.
 
 A spawn copies every descriptor of the spawning process into the child, which holds the copies until its `exec` closes
 the close-on-exec ones; a listener or lease closed meanwhile by another thread is not released — the socket stays
@@ -785,20 +814,22 @@ child reports its `exec` before `exec` has closed every close-on-exec descriptor
 highest number down, and the spawn returns on the end of the status pipe it made, so the child still holds its copy of
 any descriptor numbered below that pipe (measured on macOS 26.6: with 20,000 close-on-exec descriptors between a lease
 and the pipe, a probe at the spawn's return found the lease held in 29 of 30 runs, and with the lease numbered above the
-pipe in none of 30). These transient kernel copies reach no command and have no owner: they close moments later on their
-own, so a peer can see a release lag its close by that teardown, and a waiter's grant, never a probe at the spawn's
-return, proves it. An authorized handoff differs: a command handed a held lock's descriptor holds it until it closes it
-(02_workspaces.md, "Held locks"). Every descriptor whose release a peer observes — the supervisor listener and its
-`.sock.lock` lease, the gateway's workspace session and control listeners, the APFS image lease and raw-device pin,
-image lifecycle locks, the intent lease and journal lock, the job records lock, cargo's cache locks — is fenced from the
-moment it is opened: its close takes the lock exclusive, waiting only for spawns in flight. A socket, which Darwin
-cannot create close-on-exec in one system call, is also created exclusive, or a child forked between `socket` and
-`fcntl` would keep it for life. A job's pipe pair is close-on-exec from birth too: `pipe2(O_CLOEXEC)` on Linux; on
-Darwin, which has no `pipe2`, it is created and marked under the exclusive lock (`fork_lock::create`), so no unrelated
-spawn holds a job's end of stream open. cowshed-core's clippy configuration refuses unlocked `spawn`/`output`/`status`.
-This includes test fixture children, such as the pinned Nx cache adapter's version-refusal probe. Gateway listener binds
-and accepted-socket creation use that same exclusive creation step, including close-on-exec publication; asynchronous
-readiness waits hold no fork-lock guard.
+pipe in none of 30). Programs a supervisor, controller, or gateway spawns repeatedly (such as `git`) are therefore
+resolved once per process to an absolute path and spawned by that path, never by a bare name resolved on every spawn, so
+each spawn avoids XNU's per-`PATH`-entry child fork (`cowshed-os/src/fork_lock.rs`). These transient kernel copies reach
+no command and have no owner: they close moments later on their own, so a peer can see a release lag its close by that
+teardown, and a waiter's grant, never a probe at the spawn's return, proves it. An authorized handoff differs: a command
+handed a held lock's descriptor holds it until it closes it (02_workspaces.md, "Held locks"). Every descriptor whose
+release a peer observes — the supervisor listener and its `.sock.lock` lease, the gateway's workspace session and
+control listeners, the APFS image lease and raw-device pin, image lifecycle locks, the intent lease and journal lock,
+the job records lock, cargo's cache locks — is fenced from the moment it is opened: its close takes the lock exclusive,
+waiting only for spawns in flight. A socket, which Darwin cannot create close-on-exec in one system call, is also
+created exclusive, or a child forked between `socket` and `fcntl` would keep it for life. A job's pipe pair is
+close-on-exec from birth too: `pipe2(O_CLOEXEC)` on Linux; on Darwin, which has no `pipe2`, it is created and marked
+under the exclusive lock (`fork_lock::create`), so no unrelated spawn holds a job's end of stream open. cowshed-core's
+clippy configuration refuses unlocked `spawn`/`output`/`status`. This includes test fixture children, such as the pinned
+Nx cache adapter's version-refusal probe. Gateway listener binds and accepted-socket creation use that same exclusive
+creation step, including close-on-exec publication; asynchronous readiness waits hold no fork-lock guard.
 
 The supervisor retains the job's diagnostics stderr before it acquires a warm host. If cloning that descriptor fails,
 the job fails with `EnvironmentMissing`, naming the clone operation and its syscall cause (including `EMFILE` for
@@ -828,9 +859,13 @@ stale, and only a job it does not publish is judged through the actor. Each call
 a read, the kill below) is made in one turn of its actor under the authority it serves then, so a grant advance during
 the hold changes nothing. Measured 2026-11-11: a land gate died when its hold, judged through the actor, waited out the
 5 s bound behind the spawn turn of the job it held, which sat 12 s in one `stat` of the store's main image at load 128
-on 18 cores. It then answers the job's terminal `JobInfo` when the job ends, or `null` again when the client sends the
-demand `release`, which lets the job outlive the connection. A connection that closes before either has left a running
-job with nobody waiting for it: the supervisor kills it under the authority it serves then, and says so on its stderr.
+on 18 cores. No fork-lock acquisition, listener bind or accept, descriptor creation under the fork lock, or child spawn
+runs on a supervisor's or gateway's runtime thread either: the runtime stops for as long as one waits, and a client's
+`wait` reads that silence as `SILENT` (05_gateway.md, "Deadlines"; measured 2026-11-25 on `bun-main-pin`'s land: 17 s
+between a job's admission and its host's spawn, with zero heartbeats). It then answers the job's terminal `JobInfo` when
+the job ends, or `null` again when the client sends the demand `release`, which lets the job outlive the connection. A
+connection that closes before either has left a running job with nobody waiting for it: the supervisor kills it under
+the authority it serves then, and says so on its stderr.
 
 - **hello** — the supervisor answers with its build, the authority it serves (repository, workspace, incarnation, grant
   and lifecycle revisions) and its pid. The authority is the one its actor last published (05_gateway.md, "Deadlines"),
@@ -1141,8 +1176,14 @@ handles are `ForeignHandle`, and an operational failure retains the capability f
 The existing monitor writer retires the root and its retained descendants, including children reparented after the root
 exited. It never expands a subtree into the whole job group: sibling commands stay alive. A naturally ended subtree's
 first retirement succeeds with no signal rows and then spends its capability. TERM/grace/KILL joins native exits before
-success. The receipt is `Observed { lost }`, never a Darwin completeness claim; its `outlived` rows name the lives
-signalled, not survivors. Those rows also remain in the whole job's later terminal receipt. The same
+
+success. The receipt is `Observed { lost }`, never a Darwin completeness claim. Its `lost` holds the adoptions missed
+under the subtree's own lives (a fork of one of them whose children could not be listed, a listed child of one that
+could not be watched) and every loss of the event source, which can hide a birth anywhere; an adoption missed under a
+sibling is the sibling's and the whole job's, so a command's receipt does not grow with the forks of the commands beside
+it. Its `outlived` rows name the lives signalled, not survivors. Those rows also remain in the whole job's later
+terminal receipt. The same
+
 `outlivedIncomplete` vocabulary distinguishes incomplete native kill metadata from membership proof.
 
 Custody-only admission and retirement fold the same native fork and exit events without reading current argv or final
@@ -1432,14 +1473,20 @@ admitted but never sealed. Two things put that right:
   The actor freezes current job-group headers and shares each claim's observed member lives from the job's published
   process observation, never copying the identity slice or reloading it on the writer. This transport cut is not another
   authority or group inventory. One write may be in flight; subsequent changes replace the one latest pending cut, so
-  notifications during a stalled write coalesce into one successor publication. Cleared header buffers are reused. The
-  writer owns the recorder, prepared paths, once-read boot session and inspected inherited entries, and preserves the
-  existing JSON field order. It holds the served socket's existing fenced lease until its last write ends. Final
-  retirement closes admission, flushes the newest cut and drops that lease before acknowledging success; the actor
-  continues answering heartbeat round trips while the flush waits. A failed final publication is an error, not
-  retirement success. Ordinary writes allocate their JSON output buffer; inherited recovery owns carried entries and
-  inspection errors. This does not add an active-job frontier or change which unsealed and failed-wait groups remain
-  recorded.
+  notifications during a stalled write coalesce into one successor publication. Each temp-plus-rename rewrite allocates
+  a new inode and therefore costs a vnode (01a_apfs.md §The vnode table; measured 139 renames in 2 s for one
+  supervisor). The writer therefore skips any cut whose serialized bytes equal the last bytes it published (comparing
+  against the bytes it keeps, with no extra read or digest), and bounds ordinary publication to at most once a second:
+  the writer waits on its next cut or the interval's end, coalescing intermediate cuts into the one pending cut, because
+  the ledger serves only recovery after a lost supervisor and recovery re-proves membership from kernel identities
+  (above), so a ledger up to 1 s old still recovers correctly. Cleared header buffers are reused. The writer owns the
+  recorder, prepared paths, once-read boot session and inspected inherited entries, and preserves the existing JSON
+  field order. It holds the served socket's existing fenced lease until its last write ends. Final retirement and
+  runtime teardown bypass the interval bound: final retirement closes admission, flushes the newest cut at once and
+  drops that lease before acknowledging success; the actor continues answering heartbeat round trips while the flush
+  waits. A failed final publication is an error, not retirement success. Ordinary writes allocate their JSON output
+  buffer; inherited recovery owns carried entries and inspection errors. This does not add an active-job frontier or
+  change which unsealed and failed-wait groups remain recorded.
 
   Runtime teardown uses the same native retirement, not a legacy group signal followed by unconditional claim release.
   The actor transfers all parent handles and resource claims to that same writer for retirement and joins for a bounded
@@ -1520,19 +1567,34 @@ end, or a failed retirement held them.
 
 Until a draining supervisor retires, a command of the new build that reaches it is refused by name: `exec` and every
 other verb that would run work there, because they cannot speak its protocol — except a land step (`exec --class gate`,
-`rebase`, `land`, the commands a land is made of), which waits for it. An install mid-train leaves the old build's
+`rebase`, `land`, the commands a land is made of), which waits for it, and every ensure of an embedder's
+`cowshed controller` (06_cli.md), which waits as a land step does. An install mid-train leaves the old build's
 supervisor serving whatever job ran then, and a land that failed on it would fail on a job that has nothing to do with
 the land: measured 2026-10-20, a land's `rebase` met main's supervisor of the replaced build serving a 16-minute job.
-The land step asks it to `drain` (already draining when this build's daemon recovered it), says on stderr which socket
-and pid it waits for, and waits on the exit watch registered before that `drain`, never a poll. The wait has one ceiling
-per step, an hour, which bounds only the step: past it the step refuses naming the pid, and the supervisor and its jobs
-run on. Neither the wait nor its refusal ends a job. The wait includes the supervisor's read-out after its last job
-(above), at most the 30-minute bound when a job's end goes unread. A lifecycle verb that must change the workspace's
-substrate — `detach`, `rm`, `resize`, `mv` — does not wait for it, since a drain lasts as long as its longest job. A
-lifecycle verb stops admission with `drain` and identifies the serving process from that exact connection's kernel peer
-credential, cross-checking the reply's pid. TERM and, after the existing grace, KILL go only through that non-reusable
-identity: a macOS audit token or Linux peer pidfd (kernel 6.5 or newer), never a later process that reused the pid. A
-host lacking that identity primitive gets a typed refusal, not a raw-pid fallback.
+<a id="smoo/cowshed!n/embedder-awaits-other-build"></a>An embedder's controller has no operator behind it to read the
+refusal's pid and choose `kill`: measured 2026-11-23, an install drained a coder lane's supervisor, the lane's next
+command reached it through a fresh `cowshed controller` of the new build and was refused, and the coder's writer parked
+for 11 minutes on that refusal. So `cowshed controller` waits at each ensure as a land step does, under the same
+ceiling, said on stderr the same way, while its connection's heartbeats name the waiting op (05_gateway.md,
+"Deadlines"). That wait ends: the embedder that replaced its controller lets the replaced child go (its worker relays
+end once new work goes to the fresh child), the child exits once the last job it admitted ends, the drained supervisor
+ends the residents that child asked for and retires, and the wait answers on its exit. That is the Bend model
+`laws/supervisor_handover.bend` (`--verdict`): with the child replaced, a state where nothing more can happen has
+retired (`handover_is_never_stuck`), and each thing that can happen leaves one fewer to happen (the `*_shrinks` laws),
+so every order of them ends retired. A resident some other live process asked for is outside it. The open twin
+`laws/supervisor_handover_open.bend` is the law over a relay that holds a replaced child, which `todays_cycle_is_stuck`
+refutes with the cycle measured 2026-11-23: the resident waiting for the child's exit, the child held by the relay's
+handle on that resident. A CLI verb is still refused at once with the pid and `kill`. The land step asks it to `drain`
+(already draining when this build's daemon recovered it), says on stderr which socket and pid it waits for, and waits on
+the exit watch registered before that `drain`, never a poll. The wait has one ceiling per step, an hour, which bounds
+only the step: past it the step refuses naming the pid, and the supervisor and its jobs run on. Neither the wait nor its
+refusal ends a job. The wait includes the supervisor's read-out after its last job (above), at most the 30-minute bound
+when a job's end goes unread. A lifecycle verb that must change the workspace's substrate — `detach`, `rm`, `resize`,
+`mv` — does not wait for it, since a drain lasts as long as its longest job. A lifecycle verb stops admission with
+`drain` and identifies the serving process from that exact connection's kernel peer credential, cross-checking the
+reply's pid. TERM and, after the existing grace, KILL go only through that non-reusable identity: a macOS audit token or
+Linux peer pidfd (kernel 6.5 or newer), never a later process that reused the pid. A host lacking that identity
+primitive gets a typed refusal, not a raw-pid fallback.
 
 The owner exit watch is registered before sending `drain` or a termination signal. On macOS, registration is followed by
 an actual kernel pid-version match, never a guessed numeric-pid or signal-zero probe; on Linux the watch duplicates the
@@ -1556,14 +1618,18 @@ host's others. The same listing names the drain reports (`<digest>.drain`) and t
 (`.<digest>.drain.tmp.<uuid>`) that supervisors killed while serving left. Beside no listed socket, each is cleared
 then, under its socket's lease taken free with no socket attached; beside a listed socket, by that socket's recovery
 once it finds nothing serving there. Only a regular file of this user goes; anything else at such a name is kept and
-named in the daemon's log. Each drain is a lifecycle span, `supervisor-recovery drain <socket>`, that reports the
-answering `pid=` (or `error=`) and ends `status=ok|err`; the whole pass is `supervisor-recovery startup`, reporting
-`supervisors=` up front. The manager takes ensures from the daemon's first moment. Until the daemon's startup pass has
-mounted every project and restored its sessions, every ensure is refused as a `Conflict` carrying `healing`
-(05_gateway.md "Startup contract"), because the supervisor would run in a workspace that pass may not have mounted yet.
-After it, an ensure of a workspace whose supervisor is still being recovered is refused as a `Conflict` carrying
-`recovering: { supervisors }` (the count left), because a supervisor started then would race the recovery for the socket
-and the ledger; every other ensure is served. Gateway status reports both until they are over.
+named in the daemon's log. With unlink-on-release, only a killed holder leaves a lease file behind; the same listing
+sweeps any `<digest>.sock.lock`, `<digest>.members.sock.lock` or `manager.sock.lock` whose paired socket is absent,
+under the named-lease protocol without creating or following links: open no-follow without `O_CREAT`, try the exclusive
+lock non-blocking, recheck that the name still names the locked inode and the paired socket is still absent, and unlink
+while holding the lock. Each drain is a lifecycle span, `supervisor-recovery drain <socket>`, that reports the answering
+`pid=` (or `error=`) and ends `status=ok|err`; the whole pass is `supervisor-recovery startup`, reporting `supervisors=`
+up front. The manager takes ensures from the daemon's first moment. Until the daemon's startup pass has mounted every
+project and restored its sessions, every ensure is refused as a `Conflict` carrying `healing` (05_gateway.md "Startup
+contract"), because the supervisor would run in a workspace that pass may not have mounted yet. After it, an ensure of a
+workspace whose supervisor is still being recovered is refused as a `Conflict` carrying `recovering: { supervisors }`
+(the count left), because a supervisor started then would race the recovery for the socket and the ledger; every other
+ensure is served. Gateway status reports both until they are over.
 
 ## Teardown ordering
 
@@ -1582,14 +1648,18 @@ The supervisor tracks its descendants (process group) precisely so this is deter
 layer is not optional glue but core to correct lifecycle.
 
 Lost-supervisor groups that cannot be safely identified do not block ordinary supervisor startup or new admission. They
-do block destroying or replacing the canonical image: `rm` and adopted-main restore reconcile the ledger **after**
-stopping the supervisor while holding the exclusive socket/listener lease across the mutation. Unknown hello,
-retirement, or exit outcomes are errors, not proof of absence; no group takeover runs beside a live supervisor. The
-adopted-main refusal guard runs before recording any mutation intent, so a clean refusal cannot lock later safe
-admission out through intent replay. Neither `--force` nor an ended marker authorizes detaching beneath an
-unaccounted-for writer. Ordinary detach and resize use idle-only unmounting without a force fallback. Grant changes
-retain their existing contract above: running jobs keep their original profiles; a revision change never claims every
-old-authority process died.
+do block destroying or replacing the canonical image: every workspace removal (`rm`, adopted-main restore, land fold,
+`forget`, and `gc` of abandoned or retired workspaces) reconciles the workspace's ledger through lost-group recovery
+(`take_lost`) while holding the exclusive socket/listener lease — retiring the ledger once nothing unresolved remains
+and keeping unresolved evidence when anything remains unaccounted for. A removed workspace's digest never gets a next
+supervisor to inherit its ledger (measured: 473 of 500 ledgers on disk had no live supervisor, many from removed
+workspaces). For a retired or orphan workspace record collected by `gc`, ledger retirement runs only when no
+authoritative, pending or in-flight workspace reuses that name. Unknown hello, retirement, or exit outcomes are errors,
+not proof of absence; no group takeover runs beside a live supervisor. The adopted-main refusal guard runs before
+recording any mutation intent, so a clean refusal cannot lock later safe admission out through intent replay. Neither
+`--force` nor an ended marker authorizes detaching beneath an unaccounted-for writer. Ordinary detach and resize use
+idle-only unmounting without a force fallback. Grant changes retain their existing contract above: running jobs keep
+their original profiles; a revision change never claims every old-authority process died.
 
 ## doctor awareness
 
@@ -1725,9 +1795,11 @@ supervisor's own nice — not the reusable host's or supervisor's. On macOS the 
 `setpriority(PRIO_PROCESS)` and reads it back while the existing observation fence holds the child; it never applies
 `PRIO_DARWIN_BG`, a QoS clamp or a disk I/O policy (05_gateway.md, "On macOS nothing cowshed starts is throttled for
 I/O"). A refusal fails the job `priority` supervisor-side, and observed nice stays absent until placement succeeds;
-absence is explicit, not a guessed nice. On Linux no nice is placed: the job's first process enters its class cgroup's
-job cgroup through the placement descriptor before exec (05_gateway.md, "Classes"), and the job's record carries no
-nice.
+absence is explicit, not a guessed nice. For a pooled command, the refusal also names its shell host's pid, parent pid,
+observed nice and this supervisor's own nice — and when the host's nice is above the supervisor's, notes that something
+outside cowshed lowered it, since every warm host runs at the supervisor's own nice ("One spare and a SIEVE cache"). On
+Linux no nice is placed: the job's first process enters its class cgroup's job cgroup through the placement descriptor
+before exec (05_gateway.md, "Classes"), and the job's record carries no nice.
 
 HostGate is an explicitly authorized argv host one-shot of any class on this same server, without ExecutedChild or
 activation; it preserves the real-APFS host boundary and refuses scripts, read-only mode and sessions, never custom

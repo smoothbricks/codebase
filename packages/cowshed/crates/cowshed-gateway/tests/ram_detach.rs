@@ -33,8 +33,10 @@ fn detach_line(disk: &OwnedDisk, entry: RamDiskEntry) -> String {
         .expect("encode the detach")
 }
 
-/// A job's root that writes `line` to the gateway at `socket`, half-closes, prints `sent`, and
-/// waits for an answer it is killed before reading.
+/// A job's root that writes `line` to the gateway at `socket`, half-closes, waits for the
+/// gateway's first heartbeat line (proving the gateway accepted, authenticated, and dispatched the
+/// detach behind the held namespace phase), prints that line, and waits for a terminal answer it
+/// is killed before reading.
 fn requester(socket: &Path, line: &str) -> Command {
     let mut command = Command::new("python3");
     command.args([
@@ -44,8 +46,10 @@ fn requester(socket: &Path, line: &str) -> Command {
          s.connect(sys.argv[1])\n\
          s.sendall((sys.argv[2] + '\\n').encode())\n\
          s.shutdown(socket.SHUT_WR)\n\
-         print('sent', flush=True)\n\
-         s.recv(1)\n",
+         f = s.makefile('r', encoding='utf-8')\n\
+         beat = f.readline()\n\
+         print(beat, end='', flush=True)\n\
+         f.readline()\n",
     ]);
     command
         .arg(socket)
@@ -93,7 +97,17 @@ async fn a_ram_detach_outlives_the_requester_that_asked_for_it() {
                 BufReader::new(child.stdout.take().expect("the requester's stdout"))
                     .read_line(&mut said)
                     .expect("read the requester");
-                assert_eq!(said, "sent\n", "the requester wrote its detach");
+                let beat: serde_json::Value = serde_json::from_str(&said).unwrap_or_else(|error| {
+                    panic!("expected gateway heartbeat from requester, got {said:?}: {error}")
+                });
+                assert_eq!(
+                    beat["ok"], true,
+                    "gateway heartbeat before killing requester: {beat}"
+                );
+                assert_eq!(
+                    beat["progress"], 1,
+                    "the detach is dispatched and waiting behind the held namespace phase: {beat}"
+                );
                 child.kill().expect("kill the requester");
                 child.wait_bounded().expect("reap the requester");
                 let retired = monitor

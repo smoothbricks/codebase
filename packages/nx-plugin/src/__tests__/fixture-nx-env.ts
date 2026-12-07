@@ -91,9 +91,14 @@ export function fixtureNxEnv(workspace: string, socketDirectory: string): Record
  * A fixture root of this package's suite in the temp directory, owned by this
  * test process: the next run's first fixture reclaims it, and whatever still
  * works in it, if this process is killed before the root is retired.
+ *
+ * Never under `/tmp`: Nx shares a checkout's cache and databases under `$HOME/.nx` only when that home lies outside
+ * its shared `/tmp` (`homeDirIsDistinctFromSharedTmp`), and a fixture's `HOME` lives in its root. On Linux
+ * `tmpdir()` is `/tmp`, so the fixtures that prove sharing saw none; `/var/tmp` is the host temp directory beside it.
  */
 export function nxFixtureRoot(prefix: string): Promise<string> {
-  return ownedFixtureRoot(tmpdir(), 'nx-plugin', prefix);
+  const base = tmpdir();
+  return ownedFixtureRoot(base === '/tmp' || base.startsWith('/tmp/') ? '/var/tmp' : base, 'nx-plugin', prefix);
 }
 
 /** A fixture root, the Nx workspace in it whose daemon the fixture owns, and that workspace's published socket directory. */
@@ -101,6 +106,37 @@ export interface NxFixture {
   readonly root: string;
   readonly workspace: string;
   readonly socketDirectory: string;
+}
+
+/** A live {@link NxFixture} whose caller owns its {@link retire} step (for example in `beforeAll` / `afterAll`). */
+export interface OwnedNxFixture extends NxFixture {
+  retire(): Promise<void>;
+}
+
+/**
+ * Create a fresh fixture root whose Nx workspace is `workspace` (relative to the root, made if it is not the root),
+ * publish its socket alias, and return it with an idempotent `retire()` that stops its daemon, unlinks the alias and
+ * deletes the root. If creation fails part-way, the partial fixture is retired before rethrowing.
+ */
+export async function openNxFixture(prefix: string, workspace = '.'): Promise<OwnedNxFixture> {
+  const root = await nxFixtureRoot(prefix);
+  const owned = { root, workspace: join(root, workspace) };
+  let retirement: Promise<void> | undefined;
+  const retire = () => {
+    retirement ??= retireNxFixture(owned);
+    return retirement;
+  };
+  try {
+    await mkdir(owned.workspace, { recursive: true });
+    return { ...owned, socketDirectory: await publishFixtureSocketDirectory(owned.workspace), retire };
+  } catch (error) {
+    try {
+      await retire();
+    } catch (retireError) {
+      throw new AggregateError([error, retireError], `fixture ${root} failed, and so did its retirement`);
+    }
+    throw error;
+  }
 }
 
 /**

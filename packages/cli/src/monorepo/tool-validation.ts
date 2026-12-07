@@ -56,9 +56,18 @@ interface RegistryPackument {
 }
 
 const isRegistryPackument = typia.createIs<RegistryPackument>();
+
+interface CowshedCachesConfig {
+  home?: string[];
+}
+
+interface CowshedConfig {
+  caches?: CowshedCachesConfig;
+}
+
+const isCowshedConfig = typia.createIs<CowshedConfig>();
 const rootDevDependencies: RequiredDependency[] = [
-  { name: '@biomejs/biome', fallbackVersion: '^2.3.5', minimumVersion: '2.3.0', prefix: '^' },
-  { name: '@nx/js', fallbackVersion: '24.0.3', minimumVersion: '24.0.0' },
+  { name: '@nx/js', fallbackVersion: '24.0.6', minimumVersion: '24.0.0' },
   {
     name: '@smoothbricks/nx-plugin',
     fallbackVersion: '^0.3.0',
@@ -66,7 +75,7 @@ const rootDevDependencies: RequiredDependency[] = [
     prefix: '^',
     useWorkspaceRangeInCodebase: true,
   },
-  { name: 'eslint', fallbackVersion: '^9.39.1', minimumVersion: '9.39.0', prefix: '^' },
+  { name: 'eslint', fallbackVersion: '^10.15.0', minimumVersion: '10.15.0', prefix: '^' },
   {
     name: 'eslint-stdout',
     fallbackVersion: '^1.1.1',
@@ -74,8 +83,7 @@ const rootDevDependencies: RequiredDependency[] = [
     prefix: '^',
     useWorkspaceRangeInCodebase: true,
   },
-  { name: 'nx', fallbackVersion: '24.0.3', minimumVersion: '24.0.0' },
-  { name: 'prettier', fallbackVersion: '^3.6.1', minimumVersion: '3.6.0', prefix: '^' },
+  { name: 'nx', fallbackVersion: '24.0.6', minimumVersion: '24.0.0' },
   // ttsc participates in cache keys and vendors the Go SDK that
   // `smoo monorepo check` matches against devenv's pinned Go, so it is an exact
   // pin the repository owns, read back from bun.lock rather than restated here.
@@ -83,22 +91,26 @@ const rootDevDependencies: RequiredDependency[] = [
   // Nx and typescript-eslint still load the TypeScript JS API (6.x).
   // Emit is delegated to ttsc by the Nx plugin targets; typecheck runs SMOO_TYPECHECK_TSC.
   { name: 'typescript', fallbackVersion: '^6.0.3', minimumVersion: '6.0.0', prefix: '^' },
-  // TS7 native compiler for ttsc (TTSC_TSGO_BINARY). Not the unscoped API package.
-  // npm alias form required — Bun cannot install @typescript/typescript6 cleanly (bun#33834).
+  // Typecheck, emit, and ttsc plugin hosts run the pinned compiler from devenv.smoo.nix;
+  // @typescript/native stays declared under the npm alias form (never unscoped "typescript")
+  // so Bun does not shadow the TS6 compiler API package (bun#33834).
   { name: '@typescript/native', fallbackVersion: 'npm:typescript@^7.0.2' },
 ];
 
 const cliPackageName = '@smoothbricks/cli';
 
-// Go and Node are deliberately absent: ./devenv.smoo.nix supplies both, and
+// Go, Node and Bun are deliberately absent: ./devenv.smoo.nix supplies them, and
 // every repository is required to import it (validateDevenvModuleImport). Go
 // comes from the dedicated `nixpkgs-go` input pinned to the patch release ttsc
 // vendors, and Node as an explicit major. Requiring them again here made
 // `smoo monorepo update` append a bare `go` — which resolves from the default
 // channel and reintroduces the `compile: version does not match go tool
 // version` skew the pinned input exists to prevent — and a `nodejs_latest`,
-// which is the opposite of a pinned fleet-wide runtime.
-const requiredDevenvPackages = ['bun', 'git', 'git-format-staged', 'jq', 'alejandra', 'coreutils', 'gnutar'];
+// which is the opposite of a pinned fleet-wide runtime. Bun is the managed
+// overlay's `pkgs.bun` in the managed package list; a repository that still
+// lists `bun` gets that same package, so the entry is neither required nor
+// refused.
+const requiredDevenvPackages = ['git', 'git-format-staged', 'jq', 'alejandra', 'coreutils', 'gnutar'];
 // A repo-owned bare `go` shadows the pinned one on PATH, so it is rejected
 // rather than merely not required. Anchored to a package-list entry, never a
 // comment that only mentions Go.
@@ -159,6 +171,7 @@ export function validateToolConfig(root: string): number {
     validateRootDevDependencies(context.policy, context.rootPackage) +
     validateCliPinnedPackages(root) +
     validateTtscPatch(root, context.rootPackage) +
+    validateTtscCowshedCache(root) +
     validateToolingPackage(root, context.policy) +
     validateToolingWorkspace(context.rootPackage) +
     validateDevenvPackages(root)
@@ -393,6 +406,71 @@ function validateTtscPatch(root: string, rootPackage: PackageJson | null): numbe
   return failures;
 }
 
+const ttscSharedCacheComponents = ['.cache', 'ttsc'] as const;
+
+function sharesTtscHomeCache(entry: string): boolean {
+  if (entry.startsWith('/') || entry.includes('\\')) {
+    return false;
+  }
+  const components: string[] = [];
+  for (const part of entry.split('/')) {
+    if (part === '' || part === '.') {
+      continue;
+    }
+    if (part === '..') {
+      return false;
+    }
+    components.push(part);
+  }
+  return (
+    components.length > 0 &&
+    components.length <= ttscSharedCacheComponents.length &&
+    components.every((part, index) => part === ttscSharedCacheComponents[index])
+  );
+}
+
+/**
+ * Decides whether a checkout's tracked `.cowshed.toml` shares `$HOME/.cache/ttsc` when the managed
+ * `tooling/direnv/ttsc-env.sh` is present. Returns null when the check passes or does not apply.
+ */
+export function ttscCowshedCacheFailure(cowshedToml: string | null, hasTtscEnv: boolean): string | null {
+  if (!hasTtscEnv || cowshedToml === null) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = Bun.TOML.parse(cowshedToml);
+  } catch (error) {
+    const detail = error instanceof Error && error.message ? `: ${error.message}` : '';
+    return `.cowshed.toml cannot be parsed as TOML${detail}; fix the TOML syntax before relying on [caches] home validation`;
+  }
+  if (!isCowshedConfig(parsed)) {
+    return '.cowshed.toml [caches] home must be an array of strings; fix the TOML shape before relying on cache sharing validation';
+  }
+  const home = parsed.caches?.home;
+  if (home !== undefined && home.some(sharesTtscHomeCache)) {
+    return null;
+  }
+  const instruction =
+    home === undefined ? 'add `[caches] home = [".cache/ttsc"]`' : 'add `".cache/ttsc"` to `[caches] home`';
+  return (
+    `.cowshed.toml must ${instruction}: tooling/direnv/ttsc-env.sh keeps ttsc's Go build cache under ` +
+    '$HOME/.cache/ttsc, and without that declaration every cowshed sandbox gets a private one'
+  );
+}
+
+export function validateTtscCowshedCache(root: string): number {
+  const hasTtscEnv = existsSync(join(root, 'tooling', 'direnv', 'ttsc-env.sh'));
+  const configPath = join(root, '.cowshed.toml');
+  const cowshedToml = hasTtscEnv && existsSync(configPath) ? readFileSync(configPath, 'utf8') : null;
+  const failure = ttscCowshedCacheFailure(cowshedToml, hasTtscEnv);
+  if (failure !== null) {
+    console.error(failure);
+    return 1;
+  }
+  return 0;
+}
+
 export function validateToolingPackage(root: string, policy: ToolPolicy): number {
   const path = join(root, 'tooling', 'package.json');
   const pkg = readJsonObject(path);
@@ -602,7 +680,7 @@ function formatExpectedDependency(policy: ToolPolicy, dependency: RequiredDepend
     return 'workspace:*';
   }
   if (dependency.name === '@typescript/native') {
-    return 'npm:typescript@^7 (TypeScript 7 native compiler alias for ttsc)';
+    return 'npm:typescript@^7 (npm alias for editors and TypeScript 7 API consumers)';
   }
   if (dependency.pinnedFromLockfile === true) {
     const expected = expectedPinnedVersion(policy, dependency);

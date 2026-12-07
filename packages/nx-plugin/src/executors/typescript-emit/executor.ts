@@ -6,8 +6,8 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import {
   BUILD_INPUTS_FILE,
   type BuildInputProducer,
-  type BuildInputRecord,
   buildInputProducer,
+  type BuildInputRecord,
   buildInputRecord,
   gitWorkspaceRoot,
   globPathspec,
@@ -43,8 +43,7 @@ export interface CompilerInvocation {
 
 /** What a compiler run answers: whether it succeeded and, when it did, every file its emit produced (absolute). */
 export type CompilerOutcome =
-  | { readonly success: false }
-  | { readonly success: true; readonly emitted: ReadonlySet<string> };
+  { readonly success: false } | { readonly success: true; readonly emitted: ReadonlySet<string> };
 
 export type CompilerRunner = (invocation: CompilerInvocation) => Promise<CompilerOutcome>;
 
@@ -121,7 +120,7 @@ export async function runTypeScriptEmit(
  * root, whose listing a concurrent ttsc transform of a consumer proves while it compiles (EMIT_OVERRIDES). A config
  * without a literal outDir emits beside its sources and owns no directory.
  */
-function emitOutputDirectory(tsConfigPath: string, tsConfig: TsConfigJson): string | null {
+export function emitOutputDirectory(tsConfigPath: string, tsConfig: TsConfigJson): string | null {
   const outDir = tsConfig.compilerOptions?.outDir;
   if (typeof outDir !== 'string' || outDir.length === 0) return null;
   const configDirectory = dirname(tsConfigPath);
