@@ -67,7 +67,7 @@ func isLmaoContextType(chk *shimchecker.Checker, t *shimchecker.Type) bool {
 
 // findResultInline analyzes an ok/err chain. Checker queries only; no mutation.
 func (t *fileTransformer) findResultInline(call *shimast.CallExpression) (*resultInline, bool) {
-	if t.checker == nil {
+	if t.checker == nil || containsOptionalChain(call.AsNode()) {
 		return nil, false
 	}
 	type link struct {
@@ -161,50 +161,50 @@ func (t *fileTransformer) findResultInline(call *shimast.CallExpression) (*resul
 	}
 }
 
-// applyResultInlines splices replacement blocks (phase B — no checker use).
-func (t *fileTransformer) applyResultInlines(inlines []resultInline) {
-	for _, in := range inlines {
-		res := ident("$$r")
-		state := ident("$$s")
-		buf := ident("$$b")
+// buildResultInlineBlock builds the replacement block for one collected ok/err
+// chain statement using resolve to obtain each host-transformed, LMAO-visited operand.
+func (t *fileTransformer) buildResultInlineBlock(in resultInline, resolve func(*shimast.Node) *shimast.Node) *shimast.Node {
+	res := ident("$$r")
+	state := ident("$$s")
+	buf := ident("$$b")
 
-		var writes []*shimast.Node
-		for _, w := range in.writes {
-			info, known := in.schema[w.field]
-			switch {
-			case known && info.kind == fieldEnum:
-				enumLookup := propAccess(
-					propAccess(propAccess(propAccess(res, "_state"), "_physicalLayoutPlan"), "enumLookup"),
-					"byField",
-				)
-				writes = append(writes, factory.NewExpressionStatement(
-					callExpr(propAccess(buf, w.field), []*shimast.Node{
-						num(1),
-						enumEncodeCall(enumLookup, w.field, w.arg),
-					})))
-			case known && info.kind == fieldBool:
-				writes = append(writes, factory.NewExpressionStatement(
-					callExpr(propAccess(buf, w.field), []*shimast.Node{num(1), w.arg})))
-			default:
-				writes = append(writes, guardedRawWrite(buf, num(1), w.field, w.arg))
-			}
+	var writes []*shimast.Node
+	for _, w := range in.writes {
+		arg := resolve(w.arg)
+		info, known := in.schema[w.field]
+		switch {
+		case known && info.kind == fieldEnum:
+			enumLookup := propAccess(
+				propAccess(propAccess(propAccess(res, "_state"), "_physicalLayoutPlan"), "enumLookup"),
+				"byField",
+			)
+			writes = append(writes, factory.NewExpressionStatement(
+				callExpr(propAccess(buf, w.field), []*shimast.Node{
+					num(1),
+					enumEncodeCall(enumLookup, w.field, arg),
+				})))
+		case known && info.kind == fieldBool:
+			writes = append(writes, factory.NewExpressionStatement(
+				callExpr(propAccess(buf, w.field), []*shimast.Node{num(1), arg})))
+		default:
+			writes = append(writes, guardedRawWrite(buf, num(1), w.field, arg))
 		}
-
-		stmts := []*shimast.Node{
-			constDecl(res, in.okCall),
-			constDecl(state, propAccess(res, "_state")),
-			constDecl(buf, factory.NewBinaryExpression(
-				nil,
-				state,
-				nil,
-				factory.NewToken(shimast.KindAmpersandAmpersandToken),
-				propAccess(state, "_spanBuffer"),
-			)),
-			factory.NewIfStatement(buf, factory.NewBlock(factory.NewNodeList(writes), true), nil),
-		}
-		if in.isReturn {
-			stmts = append(stmts, factory.NewReturnStatement(res))
-		}
-		in.list.Nodes[in.index] = factory.NewBlock(factory.NewNodeList(stmts), true)
 	}
+
+	stmts := []*shimast.Node{
+		constDecl(res, resolve(in.okCall)),
+		constDecl(state, propAccess(res, "_state")),
+		constDecl(buf, factory.NewBinaryExpression(
+			nil,
+			state,
+			nil,
+			factory.NewToken(shimast.KindAmpersandAmpersandToken),
+			propAccess(state, "_spanBuffer"),
+		)),
+		factory.NewIfStatement(buf, factory.NewBlock(factory.NewNodeList(writes), true), nil),
+	}
+	if in.isReturn {
+		stmts = append(stmts, factory.NewReturnStatement(res))
+	}
+	return factory.NewBlock(factory.NewNodeList(stmts), true)
 }

@@ -145,6 +145,7 @@ func analyzeOpFunction(
 	vocabularySize int,
 	physicalLogCalls map[*shimast.CallExpression]callMessagePhysicalLayout,
 	currentLogLocalIDs map[*shimast.CallExpression]uint16,
+	elidedStatements map[*shimast.Node]bool,
 ) (uint32, []globalVocabularyID) {
 	params, body, _, ok := functionParts(fn)
 	if !ok || params == nil || len(params.Nodes) == 0 || body == nil {
@@ -168,7 +169,7 @@ func analyzeOpFunction(
 	staticCalls := make([]*shimast.CallExpression, 0)
 	var visit func(*shimast.Node, bool)
 	visit = func(node *shimast.Node, root bool) {
-		if node == nil || !valid {
+		if node == nil || !valid || elidedStatements[node] {
 			return
 		}
 		if !root && isNestedFunction(node) {
@@ -321,7 +322,7 @@ func mergeEagerTerminals(dst *eagerColumnFlow, src eagerColumnFlow) {
 }
 
 func (a *eagerColumnAnalyzer) validateSyntax(node *shimast.Node, root bool) {
-	if node == nil || !a.valid {
+	if node == nil || !a.valid || a.transformer.elidedStatements[node] {
 		return
 	}
 	if !root && isNestedFunction(node) {
@@ -490,7 +491,7 @@ func (a *eagerColumnAnalyzer) statements(nodes []*shimast.Node, incoming eagerCo
 
 func (a *eagerColumnAnalyzer) statement(node *shimast.Node, incoming eagerColumnSet) eagerColumnFlow {
 	flow := eagerColumnFlow{fields: cloneEagerColumns(incoming), fallsThrough: true}
-	if node == nil || !a.valid {
+	if node == nil || !a.valid || a.transformer.elidedStatements[node] {
 		return flow
 	}
 	switch node.Kind {
@@ -608,7 +609,7 @@ func (t *fileTransformer) tagCapabilityFullyInlined(fn *shimast.Node) bool {
 	}
 
 	inlineableRoots := map[*shimast.Node]struct{}{}
-	forEachStatementCall(body, func(_ *shimast.NodeList, _ int, call *shimast.CallExpression, isReturn bool) {
+	forEachStatementCall(body, t.elidedStatements, func(_ *shimast.NodeList, _ int, call *shimast.CallExpression, isReturn bool) {
 		if isReturn {
 			return
 		}
@@ -622,7 +623,7 @@ func (t *fileTransformer) tagCapabilityFullyInlined(fn *shimast.Node) bool {
 	foundTag := false
 	var visit func(node *shimast.Node)
 	visit = func(node *shimast.Node) {
-		if node == nil || !valid {
+		if node == nil || !valid || t.elidedStatements[node] {
 			return
 		}
 		if node.Kind == shimast.KindIdentifier && shimast.NodeText(node) == ctxName {
@@ -715,7 +716,7 @@ func (t *fileTransformer) analyzeOpCompileMetadata(fn *shimast.Node) opCompileAn
 		t.currentLogLocalIDs = map[*shimast.CallExpression]uint16{}
 	}
 	runtimeHint, localMessageDictionary := analyzeOpFunction(
-		fn, t.staticLogIDs, t.vocabularySize, t.physicalLogCalls, t.currentLogLocalIDs,
+		fn, t.staticLogIDs, t.vocabularySize, t.physicalLogCalls, t.currentLogLocalIDs, t.elidedStatements,
 	)
 	analysis := opCompileAnalysis{runtimeHint: runtimeHint, localMessageDictionary: localMessageDictionary}
 	if runtimeHint&runtimeHintAnalyzed != 0 {
@@ -853,7 +854,7 @@ func (t *fileTransformer) collectOptimizations(root *shimast.Node, emitHints boo
 	var hints []hintRewrite
 	var visit func(*shimast.Node)
 	visit = func(node *shimast.Node) {
-		if node == nil {
+		if node == nil || t.elidedStatements[node] {
 			return
 		}
 		if node.Kind == shimast.KindCallExpression {
@@ -883,14 +884,32 @@ func (t *fileTransformer) collectOptimizations(root *shimast.Node, emitHints boo
 					}
 				}
 			case "blocked":
-				// Prove the receiver here, while the tree is untouched: the mutation
-				// walk's line injection cannot query the checker (blockedMethods).
+				// Prove the receiver here, while the tree is untouched: the emit
+				// walk's line injection cannot query the checker.
 				if emitHints {
 					break
 				}
 				if recv, _ := calleeNames(call); recv != nil {
 					if recvType := t.checker.GetTypeAtLocation(recv); recvType != nil && isLmaoContextType(t.checker, recvType) {
 						t.blockedReceivers[recv] = true
+					}
+				}
+			case "ok", "err":
+				if emitHints {
+					break
+				}
+				if recv, _ := calleeNames(call); recv != nil {
+					if recvType := t.checker.GetTypeAtLocation(recv); recvType != nil && isLmaoContextType(t.checker, recvType) {
+						t.resultReceivers[recv] = true
+					}
+				}
+			case "info", "debug", "warn", "error", "trace":
+				if emitHints {
+					break
+				}
+				if recv, _ := calleeNames(call); recv != nil {
+					if recvType := t.checker.GetTypeAtLocation(recv); recvType != nil && isSpanLoggerType(t.checker, recvType) {
+						t.logReceivers[recv] = true
 					}
 				}
 			case "span":
@@ -1002,9 +1021,13 @@ func (t *fileTransformer) compileMetadataNode(analysis opCompileAnalysis) *shima
 	return factory.NewObjectLiteralExpression(factory.NewNodeList(properties), true)
 }
 
-func (t *fileTransformer) applyHintRewrites(rewrites []hintRewrite) {
+func (t *fileTransformer) buildHintRewrites(rewrites []hintRewrite) map[*shimast.Node][]*shimast.Node {
+	if len(rewrites) == 0 {
+		return nil
+	}
+	tails := make(map[*shimast.Node][]*shimast.Node, len(rewrites))
 	for _, rewrite := range rewrites {
-		args := append([]*shimast.Node{}, rewrite.call.Arguments.Nodes...)
+		var tail []*shimast.Node
 		if rewrite.isGroup {
 			names := make([]string, 0, len(rewrite.hints))
 			for name := range rewrite.hints {
@@ -1021,13 +1044,14 @@ func (t *fileTransformer) applyHintRewrites(rewrites []hintRewrite) {
 					t.compileMetadataNode(rewrite.hints[name]),
 				))
 			}
-			args = append(args, factory.NewObjectLiteralExpression(factory.NewNodeList(props), true))
+			tail = append(tail, factory.NewObjectLiteralExpression(factory.NewNodeList(props), true))
 		} else {
-			for len(args) < 3 {
-				args = append(args, ident("undefined"))
+			for n := len(rewrite.call.Arguments.Nodes); n < 3; n++ {
+				tail = append(tail, ident("undefined"))
 			}
-			args = append(args, t.compileMetadataNode(rewrite.single))
+			tail = append(tail, t.compileMetadataNode(rewrite.single))
 		}
-		rewrite.call.Arguments = factory.NewNodeList(args)
+		tails[rewrite.call.AsNode()] = tail
 	}
+	return tails
 }

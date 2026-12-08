@@ -125,9 +125,9 @@ func vocabularyRegistrationStatements(sf *shimast.SourceFile, entries []vocabula
 	return binding, []*shimast.Node{importDeclaration, registerDeclaration, guard, registration}
 }
 
-func prependVocabularyRegistration(sf *shimast.SourceFile, statements []*shimast.Node) {
+func prependVocabularyRegistration(f *shimast.NodeFactory, sf *shimast.SourceFile, statements []*shimast.Node) *shimast.SourceFile {
 	if len(statements) == 0 {
-		return
+		return sf
 	}
 	// Preserve directive prologues. ESM imports are evaluated before the module
 	// body regardless of their textual position, so the installer still runs
@@ -152,5 +152,5 @@ func prependVocabularyRegistration(sf *shimast.SourceFile, statements []*shimast
 	combined = append(combined, sf.Statements.Nodes[:index]...)
 	combined = append(combined, statements...)
 	combined = append(combined, sf.Statements.Nodes[index:]...)
-	sf.Statements = factory.NewNodeList(combined)
+	return f.UpdateSourceFile(sf, f.NewNodeList(combined), sf.EndOfFileToken).AsSourceFile()
 }

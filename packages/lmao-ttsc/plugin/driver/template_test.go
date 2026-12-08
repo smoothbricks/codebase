@@ -224,7 +224,7 @@ func emittedLogBlock(
 		transformer.vocabularyBinding = ident("vocabularyBinding")
 		transformer.vocabularyOrdinals = map[globalVocabularyID]int{templateID: 4}
 	}
-	transformer.applyLogInlines([]logInline{{
+	block := transformer.buildLogInlineBlock(logInline{
 		list:           list,
 		index:          0,
 		logExpr:        propAccess(ident("ctx"), "log"),
@@ -233,8 +233,8 @@ func emittedLogBlock(
 		templateID:     templateID,
 		physicalLayout: physicalLayout,
 		localMessageID: localMessageID,
-	}})
-	return list.Nodes[0]
+	}, func(n *shimast.Node) *shimast.Node { return n })
+	return block
 }
 
 func TestCompileMetadataExcludesRemovedPerOpTemplateTable(t *testing.T) {

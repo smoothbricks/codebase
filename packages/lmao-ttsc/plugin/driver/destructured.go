@@ -41,7 +41,7 @@ func (t *fileTransformer) collectDestructuredRewrites(root *shimast.Node) []dest
 	var rewrites []destructuredRewrite
 	var visit func(*shimast.Node)
 	visit = func(node *shimast.Node) {
-		if node == nil {
+		if node == nil || t.elidedStatements[node] {
 			return
 		}
 		if node.Kind == shimast.KindArrowFunction || node.Kind == shimast.KindFunctionExpression {
@@ -255,64 +255,4 @@ func subtreeBindsName(node *shimast.Node, name string) bool {
 	}
 	visit(node)
 	return found
-}
-
-// applyDestructuredRewrites replaces each proven destructured context parameter
-// with `__ctx`, rebinds the remaining properties as the first body statement,
-// and re-roots the bare span calls onto that parameter. The §2 lowering itself
-// is left to trySpanRewrite during the walk — there is exactly one span lowering
-// in this transform, and this pass only decides its receiver.
-//
-// It must run AFTER the tag/log/result inline passes, which address statements
-// by index into the original lists, and BEFORE the walk that lowers the calls.
-func (t *fileTransformer) applyDestructuredRewrites() {
-	for _, rewrite := range t.destructures {
-		contextParameter := factory.NewParameterDeclaration(nil, nil, ident(generatedContextName), nil, nil, nil)
-		rewrite.params.Nodes[0] = contextParameter
-
-		var residual []*shimast.Node
-		for _, element := range rewrite.pattern.AsBindingPattern().Elements.Nodes {
-			if element != rewrite.spanEl {
-				residual = append(residual, element)
-			}
-		}
-		if len(residual) > 0 {
-			// Reuse the pattern minus `span`, so aliases, defaults, and nested
-			// bindings survive exactly as written.
-			rewrite.pattern.AsBindingPattern().Elements = factory.NewNodeList(residual)
-			declaration := factory.NewVariableStatement(nil, factory.NewVariableDeclarationList(
-				factory.NewNodeList([]*shimast.Node{
-					factory.NewVariableDeclaration(rewrite.pattern, nil, nil, ident(generatedContextName)),
-				}),
-				shimast.NodeFlagsConst,
-			))
-			t.prependStatement(rewrite, declaration)
-		}
-
-		for _, call := range rewrite.calls {
-			call.Expression = propAccess(ident(generatedContextName), "span")
-		}
-	}
-}
-
-// prependStatement puts one statement at the top of a function body. A concise
-// arrow body becomes a block with an explicit return, because there is nowhere
-// else for the statement to go; a body that needs no statement is left concise
-// rather than expanded for its own sake.
-func (t *fileTransformer) prependStatement(rewrite destructuredRewrite, statement *shimast.Node) {
-	if rewrite.body.Kind == shimast.KindBlock {
-		block := rewrite.body.AsBlock()
-		block.Statements = factory.NewNodeList(append([]*shimast.Node{statement}, block.Statements.Nodes...))
-		return
-	}
-	block := factory.NewBlock(factory.NewNodeList([]*shimast.Node{
-		statement,
-		factory.NewReturnStatement(rewrite.body),
-	}), true)
-	switch rewrite.fn.Kind {
-	case shimast.KindArrowFunction:
-		rewrite.fn.AsArrowFunction().Body = block
-	case shimast.KindFunctionExpression:
-		rewrite.fn.AsFunctionExpression().Body = block
-	}
 }

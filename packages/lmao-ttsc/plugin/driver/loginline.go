@@ -180,7 +180,7 @@ func finiteStringLiteralUnion(chk *shimchecker.Checker, typ *shimchecker.Type) [
 // findLogInline analyzes a statement-level call chain. Checker queries only;
 // no mutation (must run in the collect phase).
 func (t *fileTransformer) findLogInline(call *shimast.CallExpression) (*logInline, bool) {
-	if t.checker == nil {
+	if t.checker == nil || containsOptionalChain(call.AsNode()) {
 		return nil, false
 	}
 	type link struct {
@@ -426,98 +426,98 @@ func fixedSchemaWrite(buf, idx *shimast.Node, field string, value *shimast.Node)
 	}
 }
 
-// applyLogInlines splices replacement blocks (phase B — no checker use).
-func (t *fileTransformer) applyLogInlines(inlines []logInline) {
-	for _, in := range inlines {
-		if in.physicalLayout == callMessagePhysicalCurrent && in.localMessageID == 0 {
-			// Unanalyzed/current calls have no callsite-local dictionary entry;
-			// leave the original chain for the generic generated logger path.
-			delete(t.processed, in.call)
-			continue
-		}
-		logger := ident("$$l")
-		buf := ident("$$b")
-		idx := ident("$$i")
-		vocabularyOperand := func() *shimast.Node {
-			if in.templateID == 0 {
-				return num(0)
-			}
-			return t.staticVocabularyOperand(in.templateID)
-		}
-		stmts := []*shimast.Node{constDecl(logger, in.logExpr)}
-		// Evaluate arguments before entering the logger path. A throwing field
-		// initializer therefore cannot leave a partially written row.
-		capturedWrites := make([]tagWrite, len(in.writes))
-		for index, write := range in.writes {
-			value := ident("$$f" + itoa(index))
-			stmts = append(stmts, constDecl(value, write.arg))
-			capturedWrites[index] = tagWrite{field: write.field, arg: value}
-		}
-		stmts = append(stmts,
-			constDecl(idx, callExpr(propAccess(propAccess(logger, "_state"), "_appendWriterEntry"),
-				[]*shimast.Node{num(logEntryTypes[in.level])})),
-			constDecl(buf, propAccess(propAccess(logger, "_state"), "_buffer")),
-		)
-		if in.templateID != 0 {
-			switch in.physicalLayout {
-			case callMessagePhysicalCurrent:
-				stmts = append(stmts, binaryStmt(
-					factory.NewElementAccessExpression(propAccess(buf, "_messageIds"), nil, idx, shimast.NodeFlagsNone),
-					shimast.KindEqualsToken, num(int(in.localMessageID))))
-			case callMessagePhysicalSpecialized:
-				denseIdentity := factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil,
-					vocabularyOperand(), nil, factory.NewToken(shimast.KindPlusToken), num(1)))
-				stmts = append(stmts, binaryStmt(
-					factory.NewElementAccessExpression(propAccess(buf, "_logHeaders"), nil, idx, shimast.NodeFlagsNone),
-					shimast.KindEqualsToken, denseIdentity))
-			case callMessagePhysicalPacked:
-				denseIdentity := factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil,
-					vocabularyOperand(), nil, factory.NewToken(shimast.KindPlusToken), num(1)))
-				packed := factory.NewBinaryExpression(nil,
-					factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil,
-						factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil, denseIdentity, nil,
-							factory.NewToken(shimast.KindLessThanLessThanToken), num(8))), nil,
-						factory.NewToken(shimast.KindBarToken), num(logEntryTypes[in.level]))), nil,
-					factory.NewToken(shimast.KindGreaterThanGreaterThanGreaterThanToken), num(0))
-				stmts = append(stmts, binaryStmt(
-					factory.NewElementAccessExpression(propAccess(buf, "_rowHeaders"), nil, idx, shimast.NodeFlagsNone),
-					shimast.KindEqualsToken, packed))
-			default:
-				panic("unknown message layout reached direct log inline emission")
-			}
-		} else {
-			stmts = append(stmts, guardedMessageWrite(buf, idx, in.message))
-		}
-
-		lineValue := in.lineArg
-		if lineValue == nil {
-			lineValue = num(in.line) // §6 semantics folded into the inline
-		}
-		stmts = append(stmts, guardedRawWrite(buf, idx, "line", lineValue))
-
-		for _, w := range capturedWrites {
-			info := in.schema[w.field]
-			switch info.kind {
-			case fieldEnum:
-				// Runtime schema order, not checker union order, is the dictionary ABI.
-				enumLookup := propAccess(
-					propAccess(propAccess(propAccess(logger, "_state"), "_physicalLayoutPlan"), "enumLookup"),
-					"byField",
-				)
-				stmts = append(stmts, factory.NewExpressionStatement(
-					callExpr(propAccess(buf, w.field), []*shimast.Node{
-						idx,
-						enumEncodeCall(enumLookup, w.field, w.arg),
-					})))
-			case fieldBool:
-				// Bit-packed at row granularity — go through the buffer's
-				// positional method like the generated setter does.
-				stmts = append(stmts, factory.NewExpressionStatement(
-					callExpr(propAccess(buf, w.field), []*shimast.Node{idx, w.arg})))
-			default:
-				stmts = append(stmts, fixedSchemaWrite(buf, idx, w.field, w.arg)...)
-			}
-		}
-		in.list.Nodes[in.index] = factory.NewBlock(factory.NewNodeList(stmts), true)
+// buildLogInlineBlock builds the replacement block for one collected log-chain
+// statement using resolve to obtain each host-transformed, LMAO-visited operand.
+// Returns nil when an unanalyzed/current call lacks a callsite-local dictionary
+// entry and must fall back to the generic chain path.
+func (t *fileTransformer) buildLogInlineBlock(in logInline, resolve func(*shimast.Node) *shimast.Node) *shimast.Node {
+	if in.physicalLayout == callMessagePhysicalCurrent && in.localMessageID == 0 {
+		return nil
 	}
+	logger := ident("$$l")
+	buf := ident("$$b")
+	idx := ident("$$i")
+	vocabularyOperand := func() *shimast.Node {
+		if in.templateID == 0 {
+			return num(0)
+		}
+		return t.staticVocabularyOperand(in.templateID)
+	}
+	stmts := []*shimast.Node{constDecl(logger, resolve(in.logExpr))}
+	// Evaluate arguments before entering the logger path. A throwing field
+	// initializer therefore cannot leave a partially written row.
+	capturedWrites := make([]tagWrite, len(in.writes))
+	for index, write := range in.writes {
+		value := ident("$$f" + itoa(index))
+		stmts = append(stmts, constDecl(value, resolve(write.arg)))
+		capturedWrites[index] = tagWrite{field: write.field, arg: value}
+	}
+	stmts = append(stmts,
+		constDecl(idx, callExpr(propAccess(propAccess(logger, "_state"), "_appendWriterEntry"),
+			[]*shimast.Node{num(logEntryTypes[in.level])})),
+		constDecl(buf, propAccess(propAccess(logger, "_state"), "_buffer")),
+	)
+	if in.templateID != 0 {
+		switch in.physicalLayout {
+		case callMessagePhysicalCurrent:
+			stmts = append(stmts, binaryStmt(
+				factory.NewElementAccessExpression(propAccess(buf, "_messageIds"), nil, idx, shimast.NodeFlagsNone),
+				shimast.KindEqualsToken, num(int(in.localMessageID))))
+		case callMessagePhysicalSpecialized:
+			denseIdentity := factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil,
+				vocabularyOperand(), nil, factory.NewToken(shimast.KindPlusToken), num(1)))
+			stmts = append(stmts, binaryStmt(
+				factory.NewElementAccessExpression(propAccess(buf, "_logHeaders"), nil, idx, shimast.NodeFlagsNone),
+				shimast.KindEqualsToken, denseIdentity))
+		case callMessagePhysicalPacked:
+			denseIdentity := factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil,
+				vocabularyOperand(), nil, factory.NewToken(shimast.KindPlusToken), num(1)))
+			packed := factory.NewBinaryExpression(nil,
+				factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil,
+					factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil, denseIdentity, nil,
+						factory.NewToken(shimast.KindLessThanLessThanToken), num(8))), nil,
+					factory.NewToken(shimast.KindBarToken), num(logEntryTypes[in.level]))), nil,
+				factory.NewToken(shimast.KindGreaterThanGreaterThanGreaterThanToken), num(0))
+			stmts = append(stmts, binaryStmt(
+				factory.NewElementAccessExpression(propAccess(buf, "_rowHeaders"), nil, idx, shimast.NodeFlagsNone),
+				shimast.KindEqualsToken, packed))
+		default:
+			panic("unknown message layout reached direct log inline emission")
+		}
+	} else {
+		stmts = append(stmts, guardedMessageWrite(buf, idx, resolve(in.message)))
+	}
+
+	lineValue := in.lineArg
+	if lineValue != nil {
+		lineValue = resolve(lineValue)
+	} else {
+		lineValue = num(in.line) // §6 semantics folded into the inline
+	}
+	stmts = append(stmts, guardedRawWrite(buf, idx, "line", lineValue))
+
+	for _, w := range capturedWrites {
+		info := in.schema[w.field]
+		switch info.kind {
+		case fieldEnum:
+			// Runtime schema order, not checker union order, is the dictionary ABI.
+			enumLookup := propAccess(
+				propAccess(propAccess(propAccess(logger, "_state"), "_physicalLayoutPlan"), "enumLookup"),
+				"byField",
+			)
+			stmts = append(stmts, factory.NewExpressionStatement(
+				callExpr(propAccess(buf, w.field), []*shimast.Node{
+					idx,
+					enumEncodeCall(enumLookup, w.field, w.arg),
+				})))
+		case fieldBool:
+			// Bit-packed at row granularity — go through the buffer's
+			// positional method like the generated setter does.
+			stmts = append(stmts, factory.NewExpressionStatement(
+				callExpr(propAccess(buf, w.field), []*shimast.Node{idx, w.arg})))
+		default:
+			stmts = append(stmts, fixedSchemaWrite(buf, idx, w.field, w.arg)...)
+		}
+	}
+	return factory.NewBlock(factory.NewNodeList(stmts), true)
 }

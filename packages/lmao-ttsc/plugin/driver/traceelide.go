@@ -14,8 +14,6 @@
 package lmao
 
 import (
-	"fmt"
-
 	shimast "github.com/microsoft/typescript-go/shim/ast"
 )
 
@@ -131,50 +129,5 @@ func (t *fileTransformer) traceStatementAt(access *shimast.Node) (traceStatement
 func (t *fileTransformer) reportTraceNotStatement(node *shimast.Node, message string) {
 	if t.vocabulary != nil {
 		t.vocabulary.addDiagnostic("LMAO_TRACE_NOT_STATEMENT", string(t.file.FileName()), node.Pos(), message)
-	}
-}
-
-// elideTraceStatement removes one trace statement from the tree. No checker
-// use. A statement list loses the statement; a single-statement slot (an if
-// branch, a loop body, a label) takes an empty statement, so the user code
-// around it, a condition included, still runs.
-func elideTraceStatement(statement *shimast.Node) {
-	parent := statement.Parent
-	if parent.CanHaveStatements() {
-		list := parent.StatementList()
-		// A fresh slice: a node list's backing array may be shared with a
-		// header held elsewhere, and an in-place shift would corrupt it.
-		kept := make([]*shimast.Node, 0, len(list.Nodes)-1)
-		for _, node := range list.Nodes {
-			if node != statement {
-				kept = append(kept, node)
-			}
-		}
-		list.Nodes = kept
-		return
-	}
-	empty := factory.NewEmptyStatement()
-	switch parent.Kind {
-	case shimast.KindIfStatement:
-		branch := parent.AsIfStatement()
-		if branch.ThenStatement == statement {
-			branch.ThenStatement = empty
-		} else {
-			branch.ElseStatement = empty
-		}
-	case shimast.KindDoStatement:
-		parent.AsDoStatement().Statement = empty
-	case shimast.KindWhileStatement:
-		parent.AsWhileStatement().Statement = empty
-	case shimast.KindForStatement:
-		parent.AsForStatement().Statement = empty
-	case shimast.KindForInStatement, shimast.KindForOfStatement:
-		parent.AsForInOrOfStatement().Statement = empty
-	case shimast.KindLabeledStatement:
-		parent.AsLabeledStatement().Statement = empty
-	case shimast.KindWithStatement:
-		parent.AsWithStatement().Statement = empty
-	default:
-		panic(fmt.Sprintf("trace statement under a %s, which holds no statement", parent.Kind))
 	}
 }

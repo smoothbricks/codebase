@@ -78,21 +78,22 @@ toolchain optimization suite) is a hard packaging requirement. The library form 
 `@ttsc/banner` ships (`banner/driver/banner.go` + `banner/plugin/main.go`). Emitted output and the `go test` suite are
 unchanged by the split; only the registration seam differs.
 
-`plugin/driver` is `package lmao`; its `init()` registers a `driver.ProgramPlugin`
-(`packages/lmao-ttsc/plugin/driver/lmao.go:55-85`). `ProgramPlugin` and not `EmitTransformPlugin`: the source-to-source
-lane that `@ttsc/unplugin` drives (`utility.RunTransform`) applies linked `ProgramPlugin` hooks and then prints the
-parse tree, and never assembles the emit-phase transform chain, so rewriting in `ApplyProgram` is the only hook every
-lane honours. Every synthesized binding therefore resolves to a plain identifier before the tree leaves the plugin
-(`generatedBindingName`, `plugin/driver/vocabulary_registration.go:84-107`): the host that prints the tree owns a
-different `EmitContext` than the plugin can register auto-generate info in, and an unresolved generated name would print
-as its raw base text and shadow a user binding. `plugin/host` is the standalone sidecar — it imports the library for the
-registration and dispatches `build`/`transform`/`check` to `utility.Run*`, the same host the linked build runs inside,
-so both lanes emit the same bytes.
+`plugin/driver` is `package lmao`; its `init()` registers a plugin implementing both `driver.ProgramPlugin` and
+`driver.EmitTransformPlugin` (`packages/lmao-ttsc/plugin/driver/lmao.go:56-130`). `ApplyProgram` is strictly read-only:
+it validates configuration, reads `ctx.Env("NODE_ENV")`, runs whole-program LMAO analysis so diagnostics fail closed,
+and caches the finalized compilation for `EmitTransform`. Keeping `Program` parse trees untouched ensures sibling emit
+transforms (such as `typia`) and pre-emit type checks never encounter synthesized `pos -1` nodes during Checker queries.
+AST rewriting runs per emitted file in `EmitTransform` via a non-mutating `EmitContext` `NodeVisitor` after host
+transforms have completed. Every synthesized binding resolves to a plain identifier before the tree leaves the plugin
+(`generatedBindingName`, `plugin/driver/vocabulary_registration.go:84-106`) so bindings never collide with user
+identifiers across emit contexts. `plugin/host` is the standalone sidecar — it imports the library for the registration
+and dispatches `build`/`transform`/`check` to `utility.Run*`, the same host the linked build runs inside, so both lanes
+emit the same bytes.
 
 The tsconfig plugin entry accepts no plugin-specific keys. `validateEntryConfig` rejects any key beyond ttsc's
 `transform`/`enabled` transport keys with `LMAO1010`, naming the lowest-sorting offender so the diagnostic does not
-depend on Go's randomized map iteration (`packages/lmao-ttsc/plugin/driver/lmao.go:91-105`). The one compile-time switch
-the transform reads, trace-level elision (§6.3), comes from the compile's `NODE_ENV`, not from the entry.
+depend on Go's randomized map iteration (`packages/lmao-ttsc/plugin/driver/lmao.go:135-149`). The one compile-time
+switch the transform reads, trace-level elision (§6.3), comes from the compile's `NODE_ENV`, not from the entry.
 
 ## Design Philosophy <a id="smoo/lmao!n/transformer-philosophy"></a>
 
@@ -135,9 +136,9 @@ never stored as a property on the context.
 
 ### 2. Monomorphic span() Rewriting <a id="smoo/lmao!n/transformer-span-rewrite"></a>
 
-The span rewrite (`trySpanRewrite`, `packages/lmao-ttsc/plugin/driver/lmao.go`) conservatively lowers supported calls to
-the Promise-based `span0`–`span8` ABI. It requires at most eight trailing arguments, a stable receiver (`identifier` or
-`this`) whose checker type is a proven LMAO context, and an op position that is one of exactly two proven forms
+The span rewrite (`buildSpanRewrite`, `packages/lmao-ttsc/plugin/driver/lmao.go`) conservatively lowers supported calls
+to the Promise-based `span0`–`span8` ABI. It requires at most eight trailing arguments, a stable receiver (`identifier`
+or `this`) whose checker type is a proven LMAO context, and an op position that is one of exactly two proven forms
 (`plugin/driver/optimization.go`, `opSpans`/`fnSpans`):
 
 - a checker-proved `Op` represented by a stable identifier with LMAO declaration provenance. Its callsite plan and
@@ -266,7 +267,7 @@ and `_logBinding` are always rebound to the child span.
 
 The destructured-context pass (`packages/lmao-ttsc/plugin/driver/destructured.go`) replaces a first parameter that
 destructures `span` with `__ctx`, rebinds the remaining properties as the first body statement, and re-roots each bare
-`span(...)` onto `__ctx` so the §2 lowering applies. The pass decides only the receiver; `trySpanRewrite` still emits
+`span(...)` onto `__ctx` so the §2 lowering applies. The pass decides only the receiver; `buildSpanRewrite` still emits
 the call, so there is exactly one span lowering in the transform and the two forms cannot drift.
 
 A parameter qualifies when its CHECKER TYPE is a proven LMAO context — not when the literal is passed to a particular
@@ -397,13 +398,13 @@ log.info('Processing user').line(42);
 log.warn('Rate limit approaching').line(43);
 ```
 
-The transform finds the log method call inside a chain (`findLogInline`, `plugin/driver/loginline.go:171`), marks the
+The transform finds the log method call inside a chain (`findLogInline`, `plugin/driver/loginline.go:182`), marks the
 chain processed, and inserts `.line(N)` immediately after the log method — preserving any trailing fluent calls
 (`ctx.log.info('msg').userId('123')` → `ctx.log.info('msg').line(N).userId('123')`). It is a no-op if `.line(...)` is
 already present. The recognised methods are `info`/`debug`/`warn`/`error`/`trace`.
 
-The same `.line(N)` insertion applies to the **result chain** `ctx.ok(...)` / `ctx.err(...)` through `tryChainLine`
-(`plugin/driver/lmao.go:479`), preserving trailing `.with(...)` / `.message(...)` calls:
+The same `.line(N)` insertion applies to the **result chain** `ctx.ok(...)` / `ctx.err(...)` / `ctx.blocked(...)`
+through `buildChainLine` (`plugin/driver/lmao.go:851`), preserving trailing `.with(...)` / `.message(...)` calls:
 
 ```typescript
 // User writes:
@@ -413,10 +414,12 @@ return ctx.ok(user).with({ userId: user.id }).message('Created');
 return ctx.ok(user).line(42).with({ userId: user.id }).message('Created');
 ```
 
-`ctx.blocked(...)` stays out of this receiver-blind set, because a `.blocked(` call is not LMAO's alone. The collect
-phase records each `.blocked(...)` receiver the checker proves to be an LMAO context, and the walk injects `.line(N)`
-only on those, so a bare or non-inlined `ctx.blocked()` chain carries its line as `ctx.err()` does. Its chain is
-otherwise a result chain for the row-1 inline and for `eagerColumns`.
+Line injection is checker-proved rather than receiver-blind: the collect phase records each `.ok(...)`, `.err(...)`, and
+`.blocked(...)` receiver the checker proves to be an LMAO context, and each `.info(...)` / `.debug(...)` / `.warn(...)`
+/ `.error(...)` / `.trace(...)` receiver the checker proves to be a `SpanLogger`. Unrelated receivers (such as
+`assert.ok(...)` or non-LMAO loggers) and optional-chaining expressions (`?.`) are left untouched so nullish
+short-circuiting and foreign APIs are never altered. `ctx.blocked(...)` is otherwise a result chain for the row-1 inline
+and for `eagerColumns`.
 
 #### 6.1 One static-message representation
 

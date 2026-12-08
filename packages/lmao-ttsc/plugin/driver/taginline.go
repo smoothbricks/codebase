@@ -64,7 +64,7 @@ type tagWrite struct {
 // expression and the writes in execution order (plain tag calls first, then
 // unrolled with() properties — matching the TS inliner), or ok=false.
 func (t *fileTransformer) findTagChain(call *shimast.CallExpression) (ctxExpr *shimast.Node, writes []tagWrite, schema map[string]schemaField, ok bool) {
-	if t.checker == nil {
+	if t.checker == nil || containsOptionalChain(call.AsNode()) {
 		return nil, nil, nil, false
 	}
 	var tagCalls []tagWrite
@@ -85,12 +85,12 @@ func (t *fileTransformer) findTagChain(call *shimast.CallExpression) (ctxExpr *s
 			var props []tagWrite
 			for _, prop := range current.Arguments.Nodes[0].AsObjectLiteralExpression().Properties.Nodes {
 				if prop.Kind != shimast.KindPropertyAssignment {
-					continue // spreads/shorthand/computed: skip (TS parity)
+					return nil, nil, nil, false // spreads/shorthand/computed: decline inline so runtime writes every member
 				}
 				p := prop.AsPropertyAssignment()
 				nameNode := p.Name()
 				if nameNode.Kind != shimast.KindIdentifier && nameNode.Kind != shimast.KindStringLiteral {
-					continue
+					return nil, nil, nil, false
 				}
 				props = append(props, tagWrite{field: shimast.NodeText(nameNode), arg: p.Initializer})
 			}
@@ -408,13 +408,16 @@ type tagInline struct {
 // forEachStatementCall visits the exact statement-list call sites considered by
 // the inliners. Keeping the traversal shared lets compile-time capability proofs
 // guarantee that a candidate will also be collected for replacement.
-func forEachStatementCall(root *shimast.Node, visitCall func(list *shimast.NodeList, index int, call *shimast.CallExpression, isReturn bool)) {
+func forEachStatementCall(root *shimast.Node, skip map[*shimast.Node]bool, visitCall func(list *shimast.NodeList, index int, call *shimast.CallExpression, isReturn bool)) {
 	var visit func(node *shimast.Node)
 	scanList := func(list *shimast.NodeList) {
 		if list == nil {
 			return
 		}
 		for i, stmt := range list.Nodes {
+			if skip[stmt] {
+				continue
+			}
 			var inner *shimast.Node
 			isReturn := false
 			switch stmt.Kind {
@@ -456,7 +459,7 @@ func (t *fileTransformer) collectTagInlines(root *shimast.Node) ([]tagInline, []
 	var found []tagInline
 	var foundLogs []logInline
 	var foundResults []resultInline
-	forEachStatementCall(root, func(list *shimast.NodeList, i int, call *shimast.CallExpression, isReturn bool) {
+	forEachStatementCall(root, t.elidedStatements, func(list *shimast.NodeList, i int, call *shimast.CallExpression, isReturn bool) {
 		if !isReturn {
 			if ctxExpr, writes, schema, ok := t.findTagChain(call); ok {
 				t.processed[call] = true
@@ -482,27 +485,27 @@ func (t *fileTransformer) collectTagInlines(root *shimast.Node) ([]tagInline, []
 	return found, foundLogs, foundResults
 }
 
-// applyTagInlines splices the replacement blocks (phase B — no checker use).
-func (t *fileTransformer) applyTagInlines(inlines []tagInline) {
-	for _, in := range inlines {
-		state := ident("$$t")
-		stateInitializer := propAccess(propAccess(in.ctxExpr, "tag"), "_state")
-		if in.directState {
-			stateInitializer = in.ctxExpr
-		}
-		e := &inlineEmitter{
-			bufferExpr: propAccess(state, "_spanBuffer"),
-			enumLookupExpr: propAccess(
-				propAccess(propAccess(state, "_physicalLayoutPlan"), "enumLookup"),
-				"byField",
-			),
-			stmts: []*shimast.Node{
-				constDecl(state, stateInitializer),
-			},
-		}
-		for _, w := range in.writes {
-			e.emitField(w, in.schema)
-		}
-		in.list.Nodes[in.index] = factory.NewBlock(factory.NewNodeList(e.stmts), true)
+// buildTagInlineBlock builds the replacement block for one collected tag-chain
+// statement using resolve to obtain each host-transformed, LMAO-visited operand.
+func (t *fileTransformer) buildTagInlineBlock(in tagInline, resolve func(*shimast.Node) *shimast.Node) *shimast.Node {
+	state := ident("$$t")
+	ctxExpr := resolve(in.ctxExpr)
+	stateInitializer := propAccess(propAccess(ctxExpr, "tag"), "_state")
+	if in.directState {
+		stateInitializer = ctxExpr
 	}
+	e := &inlineEmitter{
+		bufferExpr: propAccess(state, "_spanBuffer"),
+		enumLookupExpr: propAccess(
+			propAccess(propAccess(state, "_physicalLayoutPlan"), "enumLookup"),
+			"byField",
+		),
+		stmts: []*shimast.Node{
+			constDecl(state, stateInitializer),
+		},
+	}
+	for _, w := range in.writes {
+		e.emitField(tagWrite{field: w.field, arg: resolve(w.arg), node: w.node}, in.schema)
+	}
+	return factory.NewBlock(factory.NewNodeList(e.stmts), true)
 }

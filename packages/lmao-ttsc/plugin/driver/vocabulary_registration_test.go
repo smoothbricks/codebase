@@ -95,7 +95,7 @@ func TestVocabularyRegistrationEmitsExactSection6FragmentAndOrdinalOperands(t *t
 		constDecl(ident("spanLocalID"), transformer.staticVocabularyOperand(globalVocabularyID(entries[1].ID))),
 	)
 	sourceFile.Statements = factory.NewNodeList(original)
-	prependVocabularyRegistration(sourceFile, registration)
+	sourceFile = prependVocabularyRegistration(factory, sourceFile, registration)
 	shimast.SetParentInChildrenUnset(sourceFile.AsNode())
 	output := emitRegistrationTestSource(sourceFile, emitContext)
 
@@ -147,7 +147,7 @@ func TestVocabularyRegistrationEmptyFragmentEmitsNothing(t *testing.T) {
 		t.Fatalf("empty fragment returned binding %v and statements %#v, want neither", binding, statements)
 	}
 	before := emitRegistrationTestSource(sourceFile, emitContext)
-	prependVocabularyRegistration(sourceFile, statements)
+	sourceFile = prependVocabularyRegistration(factory, sourceFile, statements)
 	after := emitRegistrationTestSource(sourceFile, emitContext)
 	if after != before {
 		t.Fatalf("empty registration changed module emission:\nbefore:\n%s\nafter:\n%s", before, after)
@@ -162,7 +162,7 @@ import { dependency } from "./dependency";
 const body = dependency;
 `)
 	_, registration := vocabularyRegistrationStatements(sourceFile, []vocabularyCatalogEntry{entry})
-	prependVocabularyRegistration(sourceFile, registration)
+	sourceFile = prependVocabularyRegistration(factory, sourceFile, registration)
 	shimast.SetParentInChildrenUnset(sourceFile.AsNode())
 	output := emitRegistrationTestSource(sourceFile, emitContext)
 
@@ -194,7 +194,7 @@ func TestVocabularyRegistrationBindingAvoidsPreferredSourceName(t *testing.T) {
 		vocabularyOrdinals: map[globalVocabularyID]int{9: 0},
 	}).staticVocabularyOperand(9)))
 	sourceFile.Statements = factory.NewNodeList(statements)
-	prependVocabularyRegistration(sourceFile, registration)
+	sourceFile = prependVocabularyRegistration(factory, sourceFile, registration)
 	shimast.SetParentInChildrenUnset(sourceFile.AsNode())
 	output := emitRegistrationTestSource(sourceFile, emitContext)
 
