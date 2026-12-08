@@ -852,6 +852,7 @@ func (t *fileTransformer) collectOptimizations(root *shimast.Node, emitHints boo
 		return nil
 	}
 	var hints []hintRewrite
+	seenDefineModule := false
 	var visit func(*shimast.Node)
 	visit = func(node *shimast.Node) {
 		if node == nil || t.elidedStatements[node] {
@@ -865,6 +866,21 @@ func (t *fileTransformer) collectOptimizations(root *shimast.Node, emitHints boo
 			_, name := calleeNames(call)
 			provenLmaoCall := hasLmaoCallProvenance(t.checker, call)
 			switch name {
+			case "defineModule":
+				if emitHints {
+					break
+				}
+				if len(call.Arguments.Nodes) > 0 && call.Arguments.Nodes[0].Kind == shimast.KindObjectLiteralExpression {
+					if seenDefineModule && t.vocabulary != nil {
+						t.vocabulary.addDiagnostic(
+							"LMAO_MULTIPLE_DEFINE_MODULE",
+							string(t.file.FileName()),
+							call.AsNode().Pos(),
+							"file contains multiple defineModule() declarations",
+						)
+					}
+					seenDefineModule = true
+				}
 			case "defineOp":
 				if emitHints && provenLmaoCall && len(call.Arguments.Nodes) >= 2 && len(call.Arguments.Nodes) < 4 && isNamedType(t.checker, call.AsNode(), "Op") {
 					hints = append(hints, hintRewrite{
@@ -979,49 +995,51 @@ func (t *fileTransformer) spanContextApproved(node *shimast.Node) bool {
 	return false
 }
 
-func baseCompileMetadataProperties(analysis opCompileAnalysis) []*shimast.Node {
+func baseCompileMetadataProperties(f *shimast.NodeFactory, analysis opCompileAnalysis) []*shimast.Node {
 	properties := []*shimast.Node{
-		factory.NewPropertyAssignment(nil, ident("runtimeHint"), nil, nil, num(int(analysis.runtimeHint))),
+		f.NewPropertyAssignment(nil, ident(f, "runtimeHint"), nil, nil, num(f, int(analysis.runtimeHint))),
 	}
 	if len(analysis.eagerColumns) > 0 {
 		elements := make([]*shimast.Node, len(analysis.eagerColumns))
 		for index, name := range analysis.eagerColumns {
-			elements[index] = str(name)
+			elements[index] = str(f, name)
 		}
-		properties = append(properties, factory.NewPropertyAssignment(nil, ident("eagerColumns"), nil, nil,
-			factory.NewArrayLiteralExpression(factory.NewNodeList(elements), false)))
+		properties = append(properties, f.NewPropertyAssignment(nil, ident(f, "eagerColumns"), nil, nil,
+			f.NewArrayLiteralExpression(f.NewNodeList(elements), false)))
 	}
 	return properties
 }
 
-func (t *fileTransformer) compileMetadataNode(analysis opCompileAnalysis) *shimast.Node {
-	properties := baseCompileMetadataProperties(analysis)
+func (t *fileTransformer) compileMetadataNode(f *shimast.NodeFactory, state *emitRunState, analysis opCompileAnalysis) *shimast.Node {
+	properties := baseCompileMetadataProperties(f, analysis)
 	if artifact := newSpanBufferAotArtifact(analysis); artifact != nil {
-		properties = append(properties, factory.NewPropertyAssignment(
+		properties = append(properties, f.NewPropertyAssignment(
 			nil,
-			ident("materializeSpanBufferClass"),
+			ident(f, "materializeSpanBufferClass"),
 			nil,
 			nil,
-			artifact.materializerFunction(),
+			artifact.materializerFunction(f),
 		))
-		t.spanBufferAotUsed = true
+		if state != nil {
+			state.spanBufferAotUsed = true
+		}
 	}
 	if len(analysis.localMessageDictionary) > 0 {
 		elements := make([]*shimast.Node, len(analysis.localMessageDictionary))
 		for index, globalID := range analysis.localMessageDictionary {
-			elements[index] = t.staticVocabularyOperand(globalID)
+			elements[index] = t.staticVocabularyOperand(f, state, globalID)
 		}
-		frozenDictionary := callExpr(propAccess(ident("Object"), "freeze"), []*shimast.Node{
-			factory.NewArrayLiteralExpression(factory.NewNodeList(elements), false),
+		frozenDictionary := callExpr(f, propAccess(f, ident(f, "Object"), "freeze"), []*shimast.Node{
+			f.NewArrayLiteralExpression(f.NewNodeList(elements), false),
 		})
-		properties = append(properties, factory.NewPropertyAssignment(
-			nil, ident("localMessageDictionary"), nil, nil, frozenDictionary,
+		properties = append(properties, f.NewPropertyAssignment(
+			nil, ident(f, "localMessageDictionary"), nil, nil, frozenDictionary,
 		))
 	}
-	return factory.NewObjectLiteralExpression(factory.NewNodeList(properties), true)
+	return f.NewObjectLiteralExpression(f.NewNodeList(properties), true)
 }
 
-func (t *fileTransformer) buildHintRewrites(rewrites []hintRewrite) map[*shimast.Node][]*shimast.Node {
+func (t *fileTransformer) buildHintRewrites(f *shimast.NodeFactory, state *emitRunState, rewrites []hintRewrite) map[*shimast.Node][]*shimast.Node {
 	if len(rewrites) == 0 {
 		return nil
 	}
@@ -1036,20 +1054,20 @@ func (t *fileTransformer) buildHintRewrites(rewrites []hintRewrite) map[*shimast
 			sort.Strings(names)
 			props := make([]*shimast.Node, 0, len(names))
 			for _, name := range names {
-				props = append(props, factory.NewPropertyAssignment(
+				props = append(props, f.NewPropertyAssignment(
 					nil,
-					str(name),
+					str(f, name),
 					nil,
 					nil,
-					t.compileMetadataNode(rewrite.hints[name]),
+					t.compileMetadataNode(f, state, rewrite.hints[name]),
 				))
 			}
-			tail = append(tail, factory.NewObjectLiteralExpression(factory.NewNodeList(props), true))
+			tail = append(tail, f.NewObjectLiteralExpression(f.NewNodeList(props), true))
 		} else {
 			for n := len(rewrite.call.Arguments.Nodes); n < 3; n++ {
-				tail = append(tail, ident("undefined"))
+				tail = append(tail, ident(f, "undefined"))
 			}
-			tail = append(tail, t.compileMetadataNode(rewrite.single))
+			tail = append(tail, t.compileMetadataNode(f, state, rewrite.single))
 		}
 		tails[rewrite.call.AsNode()] = tail
 	}

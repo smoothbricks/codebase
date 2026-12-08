@@ -78,22 +78,42 @@ toolchain optimization suite) is a hard packaging requirement. The library form 
 `@ttsc/banner` ships (`banner/driver/banner.go` + `banner/plugin/main.go`). Emitted output and the `go test` suite are
 unchanged by the split; only the registration seam differs.
 
-`plugin/driver` is `package lmao`; its `init()` registers a plugin implementing both `driver.ProgramPlugin` and
-`driver.EmitTransformPlugin` (`packages/lmao-ttsc/plugin/driver/lmao.go:56-130`). `ApplyProgram` is strictly read-only:
-it validates configuration, reads `ctx.Env("NODE_ENV")`, runs whole-program LMAO analysis so diagnostics fail closed,
-and caches the finalized compilation for `EmitTransform`. Keeping `Program` parse trees untouched ensures sibling emit
-transforms (such as `typia`) and pre-emit type checks never encounter synthesized `pos -1` nodes during Checker queries.
-AST rewriting runs per emitted file in `EmitTransform` via a non-mutating `EmitContext` `NodeVisitor` after host
-transforms have completed. Every synthesized binding resolves to a plain identifier before the tree leaves the plugin
-(`generatedBindingName`, `plugin/driver/vocabulary_registration.go:84-106`) so bindings never collide with user
-identifiers across emit contexts. `plugin/host` is the standalone sidecar — it imports the library for the registration
-and dispatches `build`/`transform`/`check` to `utility.Run*`, the same host the linked build runs inside, so both lanes
-emit the same bytes.
+`plugin/driver` is `package lmao`; its `init()` registers a plugin implementing `driver.ProgramPlugin`,
+`driver.CheckingProgramPlugin`, and `driver.EmitTransformPlugin` (`packages/lmao-ttsc/plugin/driver/lmao.go:56-152`).
+`ApplyProgram` and `CheckProgram` are strictly read-only: both validate configuration, read `ctx.Env("NODE_ENV")`, and
+run whole-program LMAO analysis so diagnostics (including `LMAO_MULTIPLE_DEFINE_MODULE`) fail closed without mutating
+`Program` parse trees. `ApplyProgram` caches the finalized compilation for `EmitTransform`; `CheckProgram` discards it
+so resident check hosts never retain closed `Program`s. AST rewriting runs per emitted file in `EmitTransform` via a
+non-mutating `EmitContext` `NodeVisitor` backed by the per-emit `NodeFactory`. Every synthesized binding resolves to a
+plain deterministic identifier (`generatedBindingName`, `plugin/driver/vocabulary_registration.go:88-100`) so bindings
+never collide with user identifiers across emit contexts. `plugin/host` is the standalone sidecar — it imports the
+library for the registration and dispatches `build`/`transform`/`check` to `utility.Run*`, the same host the linked
+build runs inside, so both lanes emit the same bytes.
 
 The tsconfig plugin entry accepts no plugin-specific keys. `validateEntryConfig` rejects any key beyond ttsc's
 `transform`/`enabled` transport keys with `LMAO1010`, naming the lowest-sorting offender so the diagnostic does not
-depend on Go's randomized map iteration (`packages/lmao-ttsc/plugin/driver/lmao.go:135-149`). The one compile-time
+depend on Go's randomized map iteration (`packages/lmao-ttsc/plugin/driver/lmao.go:154-168`). The one compile-time
 switch the transform reads, trace-level elision (§6.3), comes from the compile's `NODE_ENV`, not from the entry.
+
+### Composition with Sibling Emit Transforms <a id="smoo/lmao!n/transformer-sibling-composition"></a>
+
+Because `ApplyProgram` and `CheckProgram` never mutate parse trees, pre-emit type checks and sibling emit transforms
+(such as `typia`) always query the Checker against the untouched AST with valid source positions. During
+`EmitTransform`:
+
+- **Per-emit factory and isolated state**: every synthesized node is built from the call's `EmitContext` `NodeFactory`
+  (with AOT SpanBuffer class expressions cloned into detached synthesized subtrees carrying `NodeFlagsSynthesized`), and
+  mutable emit state (`processed`, `vocabularyBinding`, `spanBufferAotUsed`, active destructured calls) lives in a
+  per-emit struct. Distinct `Program`s emit concurrently without races, both ESM and CommonJS module transforms compose
+  cleanly, and repeated emits of the same `SourceFile` produce byte-identical output.
+- **Preserving prior transforms**: statement inliners (`tag`, `log`, `result`) resolve every operand from the
+  host-transformed statement (by `ec.MostOriginal` and structural slot lookup) and visit it through LMAO's own visitor,
+  so sibling replacements and nested LMAO rewrites compose inside inlined blocks. Destructured-context rewriting reads
+  residual binding elements from the visited parameter pattern, preserving sibling transforms inside default
+  initializers and nested bindings.
+- **Fail closed on reshaped ASTs**: if a prior transform reshapes a target call expression or parameter binding pattern
+  out of the shape analysis proved, the rewrite declines that site rather than splicing pre-transform nodes back into
+  the emitted tree.
 
 ## Design Philosophy <a id="smoo/lmao!n/transformer-philosophy"></a>
 
@@ -272,8 +292,10 @@ the call, so there is exactly one span lowering in the transform and the two for
 
 A parameter qualifies when its CHECKER TYPE is a proven LMAO context — not when the literal is passed to a particular
 callee. That is stronger than an `op`/`defineOp`/`defineOps` whitelist: it cannot admit a same-named foreign function,
-and it admits a proven context a whitelist would miss. Other destructured properties keep their aliases, defaults, and
-nested bindings verbatim, because the binding pattern node is reused minus `span` rather than rebuilt.
+and it admits a proven context a whitelist would miss. Other destructured properties keep their aliases, defaults,
+nested bindings, and any prior sibling transforms inside them, because the residual binding pattern is rebuilt from the
+visited parameter pattern minus `span`. Any optional call (`span?.(...)`) declines the entire function literal so the
+`span` binding stays intact and is never left unbound.
 
 ```typescript
 // User writes:
@@ -343,6 +365,14 @@ With the checker and a known tag schema, boolean fields use bit-packed `|= 1` / 
 their sorted-order index via a switch IIFE; non-literal arguments are wrapped in a
 `const $$vN = expr; if ($$vN != null) { … }` null check (`taginline.go:262` and the write generators around it).
 
+**Decline rules** (the entire chain stays untouched so runtime setters execute every member and the Op keeps
+`runtimeHintTag`):
+
+- Any optional chaining (`?.`) along the chain declines inlining so nullish short-circuiting is preserved.
+- Any `with(...)` call whose argument is not an object literal, or whose object literal contains shorthand properties,
+  spread elements, computed property names, getters/setters, or methods, declines inlining of the whole chain so runtime
+  `.with(...)` writes every member.
+
 **Benefits**:
 
 - Eliminates the object allocation for the `{...}` literal and any intermediate fluent-builder objects.
@@ -403,8 +433,10 @@ chain processed, and inserts `.line(N)` immediately after the log method — pre
 (`ctx.log.info('msg').userId('123')` → `ctx.log.info('msg').line(N).userId('123')`). It is a no-op if `.line(...)` is
 already present. The recognised methods are `info`/`debug`/`warn`/`error`/`trace`.
 
-The same `.line(N)` insertion applies to the **result chain** `ctx.ok(...)` / `ctx.err(...)` / `ctx.blocked(...)`
-through `buildChainLine` (`plugin/driver/lmao.go:851`), preserving trailing `.with(...)` / `.message(...)` calls:
+The same `.line(N)` insertion applies to the **result chain** `ctx.ok(...)` / `ctx.err(...)` / `ctx.blocked(...)` and
+non-inlined log entries through `buildEntryLine` (`plugin/driver/lmao.go:938`), rewriting each matched entry at its own
+node on post-order ascent so trailing fluent calls — including chained log entries such as `ctx.log.info('a').warn('b')`
+— wrap the lowered entry and respect per-entry explicit `.line(...)`:
 
 ```typescript
 // User writes:
@@ -418,8 +450,9 @@ Line injection is checker-proved rather than receiver-blind: the collect phase r
 `.blocked(...)` receiver the checker proves to be an LMAO context, and each `.info(...)` / `.debug(...)` / `.warn(...)`
 / `.error(...)` / `.trace(...)` receiver the checker proves to be a `SpanLogger`. Unrelated receivers (such as
 `assert.ok(...)` or non-LMAO loggers) and optional-chaining expressions (`?.`) are left untouched so nullish
-short-circuiting and foreign APIs are never altered. `ctx.blocked(...)` is otherwise a result chain for the row-1 inline
-and for `eagerColumns`.
+short-circuiting and foreign APIs are never altered. Optional-chained log calls also decline static template
+registration in `logTemplateOf`, so Op analysis counts them as dynamic rows and never emits a `"static-only"` plan
+alongside raw calls. `ctx.blocked(...)` is otherwise a result chain for the row-1 inline and for `eagerColumns`.
 
 #### 6.1 One static-message representation
 

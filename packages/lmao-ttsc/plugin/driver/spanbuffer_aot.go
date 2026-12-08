@@ -23,31 +23,31 @@ type spanBufferAotArtifact struct {
 	eagerColumns          []string
 }
 
-func spanBufferAotRuntimeStatements() []*shimast.Node {
-	symbol := callExpr(propAccess(ident("Symbol"), "for"), []*shimast.Node{str(spanBufferAotSpecifier)})
-	runtime := factory.NewElementAccessExpression(ident("globalThis"), nil, symbol, shimast.NodeFlagsNone)
-	binding := ident(spanBufferAotBindingName)
-	declaration := constDecl(binding, runtime)
-	typeofRuntime := factory.NewTypeOfExpression(binding)
-	unavailable := factory.NewBinaryExpression(
+func spanBufferAotRuntimeStatements(f *shimast.NodeFactory) []*shimast.Node {
+	symbol := callExpr(f, propAccess(f, ident(f, "Symbol"), "for"), []*shimast.Node{str(f, spanBufferAotSpecifier)})
+	runtime := f.NewElementAccessExpression(ident(f, "globalThis"), nil, symbol, shimast.NodeFlagsNone)
+	binding := ident(f, spanBufferAotBindingName)
+	declaration := constDecl(f, binding, runtime)
+	typeofRuntime := f.NewTypeOfExpression(binding)
+	unavailable := f.NewBinaryExpression(
 		nil,
 		typeofRuntime,
 		nil,
-		factory.NewToken(shimast.KindExclamationEqualsEqualsToken),
-		str("object"),
+		f.NewToken(shimast.KindExclamationEqualsEqualsToken),
+		str(f, "object"),
 	)
-	throwUnavailable := factory.NewThrowStatement(factory.NewNewExpression(
-		ident("Error"),
+	throwUnavailable := f.NewThrowStatement(f.NewNewExpression(
+		ident(f, "Error"),
 		nil,
-		factory.NewNodeList([]*shimast.Node{str("LMAO_SPAN_BUFFER_AOT_ABI_UNAVAILABLE")}),
+		f.NewNodeList([]*shimast.Node{str(f, "LMAO_SPAN_BUFFER_AOT_ABI_UNAVAILABLE")}),
 	))
-	guard := factory.NewIfStatement(
+	guard := f.NewIfStatement(
 		unavailable,
-		factory.NewBlock(factory.NewNodeList([]*shimast.Node{throwUnavailable}), false),
+		f.NewBlock(f.NewNodeList([]*shimast.Node{throwUnavailable}), false),
 		nil,
 	)
 	return []*shimast.Node{
-		factory.NewImportDeclaration(nil, nil, str(spanBufferAotSpecifier), nil),
+		f.NewImportDeclaration(nil, nil, str(f, spanBufferAotSpecifier), nil),
 		declaration,
 		guard,
 	}
@@ -112,6 +112,18 @@ func spanBufferArtifactName(
 	return "$$LmaoSpanBuffer_" + hex.EncodeToString(digest[:8])
 }
 
+func markSubtreeSynthesized(node *shimast.Node) {
+	if node == nil {
+		return
+	}
+	node.Flags |= shimast.NodeFlagsSynthesized
+	node.Parent = nil
+	node.ForEachChild(func(child *shimast.Node) bool {
+		markSubtreeSynthesized(child)
+		return false
+	})
+}
+
 func parseSpanBufferClassExpression(source string) *shimast.Node {
 	sourceFile := shimparser.ParseSourceFile(
 		shimast.SourceFileParseOptions{FileName: "/lmao-span-buffer-aot.ts"},
@@ -129,7 +141,14 @@ func parseSpanBufferClassExpression(source string) *shimast.Node {
 	if classExpression.Kind != shimast.KindClassExpression {
 		panic("ttsc SpanBuffer artifact is not a class expression")
 	}
-	return factory.DeepCloneNode(classExpression)
+	// Clone with a fresh local hookless factory (not ec.Factory) so no node in
+	// the synthetic AOT class records an ec.Original link back to the unbound
+	// /lmao-span-buffer-aot.ts parse tree — otherwise CommonJSModuleTransformer
+	// follows MostOriginal into binder.NameResolver on an unbound node and
+	// dereferences nil. Stamping NodeFlagsSynthesized marks every node synthetic.
+	cloned := shimast.NewNodeFactory(shimast.NodeFactoryHooks{}).DeepCloneNode(classExpression)
+	markSubtreeSynthesized(cloned)
+	return cloned
 }
 
 func newSpanBufferAotArtifact(analysis opCompileAnalysis) *spanBufferAotArtifact {
@@ -149,43 +168,44 @@ func newSpanBufferAotArtifact(analysis opCompileAnalysis) *spanBufferAotArtifact
 	}
 }
 
-func (artifact *spanBufferAotArtifact) materializeCall(schemaExpression *shimast.Node) *shimast.Node {
+func (artifact *spanBufferAotArtifact) materializeCall(f *shimast.NodeFactory, schemaExpression *shimast.Node) *shimast.Node {
 	eager := make([]*shimast.Node, len(artifact.eagerColumns))
 	for index, name := range artifact.eagerColumns {
-		eager[index] = str(name)
+		eager[index] = str(f, name)
 	}
-	factoryFunction := factory.NewArrowFunction(
+	factoryFunction := f.NewArrowFunction(
 		nil,
 		nil,
-		factory.NewNodeList([]*shimast.Node{}),
+		f.NewNodeList([]*shimast.Node{}),
 		nil,
 		nil,
-		factory.NewToken(shimast.KindEqualsGreaterThanToken),
+		f.NewToken(shimast.KindEqualsGreaterThanToken),
 		artifact.classExpression,
 	)
 	return callExpr(
-		propAccess(ident(spanBufferAotBindingName), "materializeCompiledSpanBufferClass"),
+		f,
+		propAccess(f, ident(f, spanBufferAotBindingName), "materializeCompiledSpanBufferClass"),
 		[]*shimast.Node{
 			schemaExpression,
-			str(artifact.messageLayoutFamily),
-			str(artifact.messagePhysicalLayout),
-			factory.NewArrayLiteralExpression(factory.NewNodeList(eager), false),
+			str(f, artifact.messageLayoutFamily),
+			str(f, artifact.messagePhysicalLayout),
+			f.NewArrayLiteralExpression(f.NewNodeList(eager), false),
 			factoryFunction,
 		},
 	)
 }
 
-func (artifact *spanBufferAotArtifact) materializerFunction() *shimast.Node {
-	schema := ident("$$schema")
-	parameter := factory.NewParameterDeclaration(nil, nil, schema, nil, nil, nil)
-	return factory.NewArrowFunction(
+func (artifact *spanBufferAotArtifact) materializerFunction(f *shimast.NodeFactory) *shimast.Node {
+	schema := ident(f, "$$schema")
+	parameter := f.NewParameterDeclaration(nil, nil, schema, nil, nil, nil)
+	return f.NewArrowFunction(
 		nil,
 		nil,
-		factory.NewNodeList([]*shimast.Node{parameter}),
+		f.NewNodeList([]*shimast.Node{parameter}),
 		nil,
 		nil,
-		factory.NewToken(shimast.KindEqualsGreaterThanToken),
-		artifact.materializeCall(schema),
+		f.NewToken(shimast.KindEqualsGreaterThanToken),
+		artifact.materializeCall(f, schema),
 	)
 }
 

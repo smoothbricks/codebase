@@ -6,15 +6,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
 	"testing"
 
 	shimast "github.com/microsoft/typescript-go/shim/ast"
 	shimprinter "github.com/microsoft/typescript-go/shim/printer"
 	"github.com/samchon/ttsc/packages/ttsc/driver"
 )
-
-var tsgoTestMu sync.Mutex
 
 const templateFixtureDeclarations = `
 export interface OpCompileMetadata {
@@ -104,9 +101,6 @@ func runTemplateFixture(t *testing.T, body string) templateFixtureResult {
 
 func runTemplateFixtureWithTrace(t *testing.T, body string, trace traceEntries) templateFixtureResult {
 	t.Helper()
-	// tsgo printer/program emit is not concurrency-safe across parallel tests.
-	tsgoTestMu.Lock()
-	defer tsgoTestMu.Unlock()
 	root := t.TempDir()
 	inputPath := filepath.Join(root, "input.ts")
 	declarationDir := filepath.Join(root, "node_modules", "@smoothbricks", "lmao")
@@ -218,18 +212,20 @@ func emittedLogBlock(
 	physicalLayout callMessagePhysicalLayout,
 	localMessageID uint16,
 ) *shimast.Node {
-	list := factory.NewNodeList([]*shimast.Node{factory.NewExpressionStatement(ident("placeholder"))})
+	f := shimprinter.NewEmitContext().Factory.AsNodeFactory()
+	list := f.NewNodeList([]*shimast.Node{f.NewExpressionStatement(ident(f, "placeholder"))})
 	transformer := &fileTransformer{}
+	state := &emitRunState{}
 	if templateID != 0 {
-		transformer.vocabularyBinding = ident("vocabularyBinding")
+		state.vocabularyBinding = ident(f, "vocabularyBinding")
 		transformer.vocabularyOrdinals = map[globalVocabularyID]int{templateID: 4}
 	}
-	block := transformer.buildLogInlineBlock(logInline{
+	block := transformer.buildLogInlineBlock(f, state, logInline{
 		list:           list,
 		index:          0,
-		logExpr:        propAccess(ident("ctx"), "log"),
+		logExpr:        propAccess(f, ident(f, "ctx"), "log"),
 		level:          level,
-		message:        callExpr(ident("dynamicMessage"), nil),
+		message:        callExpr(f, ident(f, "dynamicMessage"), nil),
 		templateID:     templateID,
 		physicalLayout: physicalLayout,
 		localMessageID: localMessageID,
@@ -238,7 +234,8 @@ func emittedLogBlock(
 }
 
 func TestCompileMetadataExcludesRemovedPerOpTemplateTable(t *testing.T) {
-	node := (&fileTransformer{}).compileMetadataNode(opCompileAnalysis{runtimeHint: 123})
+	f := shimprinter.NewEmitContext().Factory.AsNodeFactory()
+	node := (&fileTransformer{}).compileMetadataNode(f, &emitRunState{}, opCompileAnalysis{runtimeHint: 123})
 	if strings := collectNodeText(node, shimast.KindStringLiteral); len(strings) != 0 {
 		t.Fatalf("compile metadata retained obsolete per-Op template strings: %q", strings)
 	}

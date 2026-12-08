@@ -33,9 +33,6 @@ type wholeProgramResult struct {
 
 func compileWholeProgramFixture(t *testing.T, sources []wholeProgramSource) wholeProgramResult {
 	t.Helper()
-	// tsgo program/printer not safe across parallel tests (see tsgoTestMu).
-	tsgoTestMu.Lock()
-	defer tsgoTestMu.Unlock()
 	root := t.TempDir()
 	declarationDir := filepath.Join(root, "node_modules", "@smoothbricks", "lmao")
 	if err := os.MkdirAll(declarationDir, 0o755); err != nil {

@@ -42,8 +42,6 @@ func loadRegistrationTestSource(t *testing.T, source string) *shimast.SourceFile
 }
 
 func emitRegistrationTestSource(sourceFile *shimast.SourceFile, emitContext *shimprinter.EmitContext) string {
-	tsgoTestMu.Lock()
-	defer tsgoTestMu.Unlock()
 	printer := shimprinter.NewPrinter(shimprinter.PrinterOptions{}, shimprinter.PrintHandlers{}, emitContext)
 	return shimprinter.EmitSourceFile(printer, sourceFile)
 }
@@ -82,21 +80,22 @@ func TestVocabularyRegistrationEmitsExactSection6FragmentAndOrdinalOperands(t *t
 	}
 
 	emitContext := shimprinter.NewEmitContext()
+	f := emitContext.Factory.AsNodeFactory()
 	sourceFile := loadRegistrationTestSource(t, "export const untouched = 1;\n")
-	binding, registration := vocabularyRegistrationStatements(sourceFile, entries)
+	binding, registration := vocabularyRegistrationStatements(f, sourceFile, entries)
 	if binding == nil || len(registration) != 4 {
 		t.Fatalf("registration returned binding %v and %d statements, want a binding and import/callback/guard/call", binding, len(registration))
 	}
 	ordinals := vocabularyOrdinals(entries)
-	transformer := fileTransformer{vocabularyBinding: binding, vocabularyOrdinals: ordinals}
+	transformer := fileTransformer{vocabularyOrdinals: ordinals}
+	state := &emitRunState{vocabularyBinding: binding}
 	original := append([]*shimast.Node(nil), sourceFile.Statements.Nodes...)
 	original = append(original,
-		constDecl(ident("logLocalID"), transformer.staticVocabularyOperand(globalVocabularyID(entries[0].ID))),
-		constDecl(ident("spanLocalID"), transformer.staticVocabularyOperand(globalVocabularyID(entries[1].ID))),
+		constDecl(f, ident(f, "logLocalID"), transformer.staticVocabularyOperand(f, state, globalVocabularyID(entries[0].ID))),
+		constDecl(f, ident(f, "spanLocalID"), transformer.staticVocabularyOperand(f, state, globalVocabularyID(entries[1].ID))),
 	)
-	sourceFile.Statements = factory.NewNodeList(original)
-	sourceFile = prependVocabularyRegistration(factory, sourceFile, registration)
-	shimast.SetParentInChildrenUnset(sourceFile.AsNode())
+	sourceFile = f.UpdateSourceFile(sourceFile, f.NewNodeList(original), sourceFile.EndOfFileToken).AsSourceFile()
+	sourceFile = prependVocabularyRegistration(f, sourceFile, registration)
 	output := emitRegistrationTestSource(sourceFile, emitContext)
 
 	wantHash := independentContentHash(entries)
@@ -141,13 +140,14 @@ func TestVocabularyRegistrationEmitsExactSection6FragmentAndOrdinalOperands(t *t
 
 func TestVocabularyRegistrationEmptyFragmentEmitsNothing(t *testing.T) {
 	emitContext := shimprinter.NewEmitContext()
+	f := emitContext.Factory.AsNodeFactory()
 	sourceFile := loadRegistrationTestSource(t, `"use strict"; export const value = 1;`)
-	binding, statements := vocabularyRegistrationStatements(sourceFile, nil)
+	binding, statements := vocabularyRegistrationStatements(f, sourceFile, nil)
 	if binding != nil || statements != nil {
 		t.Fatalf("empty fragment returned binding %v and statements %#v, want neither", binding, statements)
 	}
 	before := emitRegistrationTestSource(sourceFile, emitContext)
-	sourceFile = prependVocabularyRegistration(factory, sourceFile, statements)
+	sourceFile = prependVocabularyRegistration(f, sourceFile, statements)
 	after := emitRegistrationTestSource(sourceFile, emitContext)
 	if after != before {
 		t.Fatalf("empty registration changed module emission:\nbefore:\n%s\nafter:\n%s", before, after)
@@ -157,13 +157,13 @@ func TestVocabularyRegistrationEmptyFragmentEmitsNothing(t *testing.T) {
 func TestPrependVocabularyRegistrationPreservesDirectivesAndImportPosition(t *testing.T) {
 	entry := vocabularyCatalogEntry{ID: 7, Kind: vocabularySpanName, Text: "work", Fields: []vocabularyField{}}
 	emitContext := shimprinter.NewEmitContext()
+	f := emitContext.Factory.AsNodeFactory()
 	sourceFile := loadRegistrationTestSource(t, `"use client";
 import { dependency } from "./dependency";
 const body = dependency;
 `)
-	_, registration := vocabularyRegistrationStatements(sourceFile, []vocabularyCatalogEntry{entry})
-	sourceFile = prependVocabularyRegistration(factory, sourceFile, registration)
-	shimast.SetParentInChildrenUnset(sourceFile.AsNode())
+	_, registration := vocabularyRegistrationStatements(f, sourceFile, []vocabularyCatalogEntry{entry})
+	sourceFile = prependVocabularyRegistration(f, sourceFile, registration)
 	output := emitRegistrationTestSource(sourceFile, emitContext)
 
 	ordered := []string{
@@ -186,16 +186,15 @@ const body = dependency;
 func TestVocabularyRegistrationBindingAvoidsPreferredSourceName(t *testing.T) {
 	entry := vocabularyCatalogEntry{ID: 9, Kind: vocabularyLogTemplate, Text: "collision", Fields: []vocabularyField{}}
 	emitContext := shimprinter.NewEmitContext()
+	f := emitContext.Factory.AsNodeFactory()
 	sourceFile := loadRegistrationTestSource(t, "const $$lmaoVocabulary = 7;\n")
-	binding, registration := vocabularyRegistrationStatements(sourceFile, []vocabularyCatalogEntry{entry})
+	binding, registration := vocabularyRegistrationStatements(f, sourceFile, []vocabularyCatalogEntry{entry})
 	statements := append([]*shimast.Node(nil), sourceFile.Statements.Nodes...)
-	statements = append(statements, constDecl(ident("localID"), (&fileTransformer{
-		vocabularyBinding:  binding,
+	statements = append(statements, constDecl(f, ident(f, "localID"), (&fileTransformer{
 		vocabularyOrdinals: map[globalVocabularyID]int{9: 0},
-	}).staticVocabularyOperand(9)))
-	sourceFile.Statements = factory.NewNodeList(statements)
-	sourceFile = prependVocabularyRegistration(factory, sourceFile, registration)
-	shimast.SetParentInChildrenUnset(sourceFile.AsNode())
+	}).staticVocabularyOperand(f, &emitRunState{vocabularyBinding: binding}, 9)))
+	sourceFile = f.UpdateSourceFile(sourceFile, f.NewNodeList(statements), sourceFile.EndOfFileToken).AsSourceFile()
+	sourceFile = prependVocabularyRegistration(f, sourceFile, registration)
 	output := emitRegistrationTestSource(sourceFile, emitContext)
 
 	match := regexp.MustCompile(`const (\$\$lmaoVocabulary\w*) = \$\$registerLmaoVocabulary\w*\(\{`).FindStringSubmatch(output)

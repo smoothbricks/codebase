@@ -36,61 +36,55 @@ func vocabularyOrdinals(entries []vocabularyCatalogEntry) map[globalVocabularyID
 	return ordinals
 }
 
-func numericArray(values []uint32) *shimast.Node {
+func numericArray(f *shimast.NodeFactory, values []uint32) *shimast.Node {
 	elements := make([]*shimast.Node, len(values))
 	for index, value := range values {
-		elements[index] = num(int(value))
+		elements[index] = num(f, int(value))
 	}
-	return factory.NewArrayLiteralExpression(factory.NewNodeList(elements), false)
+	return f.NewArrayLiteralExpression(f.NewNodeList(elements), false)
 }
 
-func byteArray(values []byte) *shimast.Node {
+func byteArray(f *shimast.NodeFactory, values []byte) *shimast.Node {
 	elements := make([]*shimast.Node, len(values))
 	for index, value := range values {
-		elements[index] = num(int(value))
+		elements[index] = num(f, int(value))
 	}
-	return factory.NewArrayLiteralExpression(factory.NewNodeList(elements), false)
+	return f.NewArrayLiteralExpression(f.NewNodeList(elements), false)
 }
 
-func offsetArray(values []int32) *shimast.Node {
+func offsetArray(f *shimast.NodeFactory, values []int32) *shimast.Node {
 	elements := make([]*shimast.Node, len(values))
 	for index, value := range values {
-		elements[index] = num(int(value))
+		elements[index] = num(f, int(value))
 	}
-	return factory.NewArrayLiteralExpression(factory.NewNodeList(elements), false)
+	return f.NewArrayLiteralExpression(f.NewNodeList(elements), false)
 }
 
-func typedArray(constructor string, values *shimast.Node) *shimast.Node {
-	return factory.NewNewExpression(ident(constructor), nil, factory.NewNodeList([]*shimast.Node{values}))
+func typedArray(f *shimast.NodeFactory, constructor string, values *shimast.Node) *shimast.Node {
+	return f.NewNewExpression(ident(f, constructor), nil, f.NewNodeList([]*shimast.Node{values}))
 }
 
-func vocabularyFragmentNode(entries []vocabularyCatalogEntry) *shimast.Node {
+func vocabularyFragmentNode(f *shimast.NodeFactory, entries []vocabularyCatalogEntry) *shimast.Node {
 	fragment, err := fragmentFromEntries(entries)
 	if err != nil {
 		panic(err)
 	}
 	properties := []*shimast.Node{
-		factory.NewPropertyAssignment(nil, ident("schemaVersion"), nil, nil, num(vocabularySchemaVersion)),
-		factory.NewPropertyAssignment(nil, ident("idAlgorithm"), nil, nil, str(vocabularyIDAlgorithm)),
-		factory.NewPropertyAssignment(nil, ident("contentHash"), nil, nil, str(vocabularyContentHash(entries))),
-		factory.NewPropertyAssignment(nil, ident("ids"), nil, nil, typedArray("Uint32Array", numericArray(fragment.IDs))),
-		factory.NewPropertyAssignment(nil, ident("kindTags"), nil, nil, typedArray("Uint8Array", byteArray(fragment.KindTags))),
-		factory.NewPropertyAssignment(nil, ident("utf8"), nil, nil, typedArray("Uint8Array", byteArray(fragment.UTF8))),
-		factory.NewPropertyAssignment(nil, ident("offsets"), nil, nil, typedArray("Int32Array", offsetArray(fragment.Offsets))),
+		f.NewPropertyAssignment(nil, ident(f, "schemaVersion"), nil, nil, num(f, vocabularySchemaVersion)),
+		f.NewPropertyAssignment(nil, ident(f, "idAlgorithm"), nil, nil, str(f, vocabularyIDAlgorithm)),
+		f.NewPropertyAssignment(nil, ident(f, "contentHash"), nil, nil, str(f, vocabularyContentHash(entries))),
+		f.NewPropertyAssignment(nil, ident(f, "ids"), nil, nil, typedArray(f, "Uint32Array", numericArray(f, fragment.IDs))),
+		f.NewPropertyAssignment(nil, ident(f, "kindTags"), nil, nil, typedArray(f, "Uint8Array", byteArray(f, fragment.KindTags))),
+		f.NewPropertyAssignment(nil, ident(f, "utf8"), nil, nil, typedArray(f, "Uint8Array", byteArray(f, fragment.UTF8))),
+		f.NewPropertyAssignment(nil, ident(f, "offsets"), nil, nil, typedArray(f, "Int32Array", offsetArray(f, fragment.Offsets))),
 	}
-	return factory.NewObjectLiteralExpression(factory.NewNodeList(properties), true)
+	return f.NewObjectLiteralExpression(f.NewNodeList(properties), true)
 }
 
-// generatedBindingName reproduces the non-optimistic unique-name generator the
-// tsgo printer applies to EmitContext.NewUniqueName identifiers
-// (NameGenerator.makeUniqueName): the base always gains a `_<n>` suffix, and n
-// is the first index neither the source file nor an earlier call already binds.
-//
-// The name is resolved here, into a plain identifier, rather than deferred to
-// the printer: the compiler host that prints this tree owns a different
-// EmitContext than any this transform could register auto-generate info in, and
-// an unresolved generated identifier falls back to printing its raw base text —
-// silently shadowing a user binding of the same name.
+// generatedBindingName picks the first `<base>_<n>` identifier not present in
+// sf's parsed identifier table or already allocated in taken. Using a plain
+// deterministic identifier keeps emitted output stable across hosts and
+// prevents shadowing any user binding in sf.
 func generatedBindingName(sf *shimast.SourceFile, base string, taken map[string]bool) string {
 	for index := 1; ; index++ {
 		candidate := base + "_" + strconv.Itoa(index)
@@ -105,23 +99,23 @@ func generatedBindingName(sf *shimast.SourceFile, base string, taken map[string]
 	}
 }
 
-func vocabularyRegistrationStatements(sf *shimast.SourceFile, entries []vocabularyCatalogEntry) (*shimast.Node, []*shimast.Node) {
+func vocabularyRegistrationStatements(f *shimast.NodeFactory, sf *shimast.SourceFile, entries []vocabularyCatalogEntry) (*shimast.Node, []*shimast.Node) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
 	taken := map[string]bool{}
-	binding := ident(generatedBindingName(sf, "$$lmaoVocabulary", taken))
-	register := ident(generatedBindingName(sf, "$$registerLmaoVocabulary", taken))
-	symbol := callExpr(propAccess(ident("Symbol"), "for"), []*shimast.Node{str(vocabularyRegistrationSpecifier)})
-	callback := factory.NewElementAccessExpression(ident("globalThis"), nil, symbol, shimast.NodeFlagsNone)
-	importDeclaration := factory.NewImportDeclaration(nil, nil, str(vocabularyRegistrationSpecifier), nil)
-	registerDeclaration := constDecl(register, callback)
-	typeofRegister := factory.NewTypeOfExpression(register)
-	unavailable := factory.NewBinaryExpression(nil, typeofRegister, nil, factory.NewToken(shimast.KindExclamationEqualsEqualsToken), str("function"))
-	throwUnavailable := factory.NewThrowStatement(factory.NewNewExpression(ident("Error"), nil,
-		factory.NewNodeList([]*shimast.Node{str("LMAO_VOCABULARY_ABI_UNAVAILABLE")})))
-	guard := factory.NewIfStatement(unavailable, factory.NewBlock(factory.NewNodeList([]*shimast.Node{throwUnavailable}), false), nil)
-	registration := constDecl(binding, callExpr(register, []*shimast.Node{vocabularyFragmentNode(entries)}))
+	binding := ident(f, generatedBindingName(sf, "$$lmaoVocabulary", taken))
+	register := ident(f, generatedBindingName(sf, "$$registerLmaoVocabulary", taken))
+	symbol := callExpr(f, propAccess(f, ident(f, "Symbol"), "for"), []*shimast.Node{str(f, vocabularyRegistrationSpecifier)})
+	callback := f.NewElementAccessExpression(ident(f, "globalThis"), nil, symbol, shimast.NodeFlagsNone)
+	importDeclaration := f.NewImportDeclaration(nil, nil, str(f, vocabularyRegistrationSpecifier), nil)
+	registerDeclaration := constDecl(f, register, callback)
+	typeofRegister := f.NewTypeOfExpression(register)
+	unavailable := f.NewBinaryExpression(nil, typeofRegister, nil, f.NewToken(shimast.KindExclamationEqualsEqualsToken), str(f, "function"))
+	throwUnavailable := f.NewThrowStatement(f.NewNewExpression(ident(f, "Error"), nil,
+		f.NewNodeList([]*shimast.Node{str(f, "LMAO_VOCABULARY_ABI_UNAVAILABLE")})))
+	guard := f.NewIfStatement(unavailable, f.NewBlock(f.NewNodeList([]*shimast.Node{throwUnavailable}), false), nil)
+	registration := constDecl(f, binding, callExpr(f, register, []*shimast.Node{vocabularyFragmentNode(f, entries)}))
 	return binding, []*shimast.Node{importDeclaration, registerDeclaration, guard, registration}
 }
 

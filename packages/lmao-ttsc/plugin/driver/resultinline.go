@@ -44,6 +44,8 @@ type resultInline struct {
 	index    int
 	isReturn bool
 	okCall   *shimast.Node // the ctx.ok(...) / ctx.err(...) call, kept verbatim
+	line     int           // source line of okCall, materialized per emit when !hasLine
+	hasLine  bool          // true if the source chain already carries an explicit .line(...)
 	writes   []tagWrite    // line/message/schema writes in execution order
 	schema   map[string]schemaField
 }
@@ -102,16 +104,11 @@ func (t *fileTransformer) findResultInline(call *shimast.CallExpression) (*resul
 					delete(schema, sys)
 				}
 			}
-			in := &resultInline{okCall: current.AsNode(), schema: schema}
-			hasLine := false
+			in := &resultInline{okCall: current.AsNode(), line: t.lineOf(current.AsNode()), schema: schema}
 			for _, l := range links {
 				if l.name == "line" {
-					hasLine = true
+					in.hasLine = true
 				}
-			}
-			if !hasLine {
-				// §6 semantics folded in: inject the call-site line.
-				in.writes = append(in.writes, tagWrite{field: "line", arg: num(t.lineOf(current.AsNode()))})
 			}
 			for _, l := range links {
 				switch {
@@ -163,48 +160,53 @@ func (t *fileTransformer) findResultInline(call *shimast.CallExpression) (*resul
 
 // buildResultInlineBlock builds the replacement block for one collected ok/err
 // chain statement using resolve to obtain each host-transformed, LMAO-visited operand.
-func (t *fileTransformer) buildResultInlineBlock(in resultInline, resolve func(*shimast.Node) *shimast.Node) *shimast.Node {
-	res := ident("$$r")
-	state := ident("$$s")
-	buf := ident("$$b")
+func (t *fileTransformer) buildResultInlineBlock(f *shimast.NodeFactory, in resultInline, resolve func(*shimast.Node) *shimast.Node) *shimast.Node {
+	res := ident(f, "$$r")
+	state := ident(f, "$$s")
+	buf := ident(f, "$$b")
 
 	var writes []*shimast.Node
+	if !in.hasLine {
+		// §6 semantics folded in: inject the call-site line with a fresh per-emit node.
+		writes = append(writes, guardedRawWrite(f, buf, num(f, 1), "line", num(f, in.line)))
+	}
 	for _, w := range in.writes {
 		arg := resolve(w.arg)
 		info, known := in.schema[w.field]
 		switch {
 		case known && info.kind == fieldEnum:
 			enumLookup := propAccess(
-				propAccess(propAccess(propAccess(res, "_state"), "_physicalLayoutPlan"), "enumLookup"),
+				f,
+				propAccess(f, propAccess(f, propAccess(f, res, "_state"), "_physicalLayoutPlan"), "enumLookup"),
 				"byField",
 			)
-			writes = append(writes, factory.NewExpressionStatement(
-				callExpr(propAccess(buf, w.field), []*shimast.Node{
-					num(1),
-					enumEncodeCall(enumLookup, w.field, arg),
+			writes = append(writes, f.NewExpressionStatement(
+				callExpr(f, propAccess(f, buf, w.field), []*shimast.Node{
+					num(f, 1),
+					enumEncodeCall(f, enumLookup, w.field, arg),
 				})))
 		case known && info.kind == fieldBool:
-			writes = append(writes, factory.NewExpressionStatement(
-				callExpr(propAccess(buf, w.field), []*shimast.Node{num(1), arg})))
+			writes = append(writes, f.NewExpressionStatement(
+				callExpr(f, propAccess(f, buf, w.field), []*shimast.Node{num(f, 1), arg})))
 		default:
-			writes = append(writes, guardedRawWrite(buf, num(1), w.field, arg))
+			writes = append(writes, guardedRawWrite(f, buf, num(f, 1), w.field, arg))
 		}
 	}
 
 	stmts := []*shimast.Node{
-		constDecl(res, resolve(in.okCall)),
-		constDecl(state, propAccess(res, "_state")),
-		constDecl(buf, factory.NewBinaryExpression(
+		constDecl(f, res, resolve(in.okCall)),
+		constDecl(f, state, propAccess(f, res, "_state")),
+		constDecl(f, buf, f.NewBinaryExpression(
 			nil,
 			state,
 			nil,
-			factory.NewToken(shimast.KindAmpersandAmpersandToken),
-			propAccess(state, "_spanBuffer"),
+			f.NewToken(shimast.KindAmpersandAmpersandToken),
+			propAccess(f, state, "_spanBuffer"),
 		)),
-		factory.NewIfStatement(buf, factory.NewBlock(factory.NewNodeList(writes), true), nil),
+		f.NewIfStatement(buf, f.NewBlock(f.NewNodeList(writes), true), nil),
 	}
 	if in.isReturn {
-		stmts = append(stmts, factory.NewReturnStatement(res))
+		stmts = append(stmts, f.NewReturnStatement(res))
 	}
-	return factory.NewBlock(factory.NewNodeList(stmts), true)
+	return f.NewBlock(f.NewNodeList(stmts), true)
 }

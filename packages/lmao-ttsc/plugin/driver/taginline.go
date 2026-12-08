@@ -252,6 +252,7 @@ func isCompileTimeLiteral(n *shimast.Node) bool {
 }
 
 type inlineEmitter struct {
+	f              *shimast.NodeFactory
 	bufferExpr     *shimast.Node // ctx._buffer
 	enumLookupExpr *shimast.Node // ctx._physicalLayoutPlan.enumLookup.byField
 	varCounter     int
@@ -261,7 +262,7 @@ type inlineEmitter struct {
 func (e *inlineEmitter) freshVar() *shimast.Node {
 	name := "$$v" + itoa(e.varCounter)
 	e.varCounter++
-	return ident(name)
+	return ident(e.f, name)
 }
 
 func itoa(n int) string {
@@ -280,17 +281,17 @@ func itoa(n int) string {
 
 // columnAccess builds `<buffer>.<field>_<suffix>[0]`.
 func (e *inlineEmitter) columnAccess(field, suffix string) *shimast.Node {
-	return factory.NewElementAccessExpression(
-		propAccess(e.bufferExpr, field+"_"+suffix), nil, num(0), shimast.NodeFlagsNone)
+	return e.f.NewElementAccessExpression(
+		propAccess(e.f, e.bufferExpr, field+"_"+suffix), nil, num(e.f, 0), shimast.NodeFlagsNone)
 }
 
-func binaryStmt(left *shimast.Node, op shimast.Kind, right *shimast.Node) *shimast.Node {
-	return factory.NewExpressionStatement(
-		factory.NewBinaryExpression(nil, left, nil, factory.NewToken(op), right))
+func binaryStmt(f *shimast.NodeFactory, left *shimast.Node, op shimast.Kind, right *shimast.Node) *shimast.Node {
+	return f.NewExpressionStatement(
+		f.NewBinaryExpression(nil, left, nil, f.NewToken(op), right))
 }
 
 func (e *inlineEmitter) emitNullsSet(field string) {
-	e.stmts = append(e.stmts, binaryStmt(e.columnAccess(field, "nulls"), shimast.KindBarEqualsToken, num(1)))
+	e.stmts = append(e.stmts, binaryStmt(e.f, e.columnAccess(field, "nulls"), shimast.KindBarEqualsToken, num(e.f, 1)))
 }
 
 func (e *inlineEmitter) emitField(w tagWrite, schema map[string]schemaField) {
@@ -310,10 +311,10 @@ func (e *inlineEmitter) emitField(w tagWrite, schema map[string]schemaField) {
 
 func (e *inlineEmitter) emitBool(w tagWrite, eager, literal bool) {
 	values := func() *shimast.Node { return e.columnAccess(w.field, "values") }
-	setTrue := func() *shimast.Node { return binaryStmt(values(), shimast.KindBarEqualsToken, num(1)) }
+	setTrue := func() *shimast.Node { return binaryStmt(e.f, values(), shimast.KindBarEqualsToken, num(e.f, 1)) }
 	setFalse := func() *shimast.Node {
-		return binaryStmt(values(), shimast.KindAmpersandEqualsToken,
-			factory.NewPrefixUnaryExpression(shimast.KindTildeToken, num(1)))
+		return binaryStmt(e.f, values(), shimast.KindAmpersandEqualsToken,
+			e.f.NewPrefixUnaryExpression(shimast.KindTildeToken, num(e.f, 1)))
 	}
 	if literal {
 		if !eager {
@@ -327,15 +328,15 @@ func (e *inlineEmitter) emitBool(w tagWrite, eager, literal bool) {
 		return
 	}
 	v := e.freshVar()
-	e.stmts = append(e.stmts, constDecl(v, w.arg))
+	e.stmts = append(e.stmts, constDecl(e.f, v, w.arg))
 	var ifBody []*shimast.Node
 	if !eager {
-		ifBody = append(ifBody, binaryStmt(e.columnAccess(w.field, "nulls"), shimast.KindBarEqualsToken, num(1)))
+		ifBody = append(ifBody, binaryStmt(e.f, e.columnAccess(w.field, "nulls"), shimast.KindBarEqualsToken, num(e.f, 1)))
 	}
-	ifBody = append(ifBody, factory.NewIfStatement(ident(identText(v)),
-		factory.NewBlock(factory.NewNodeList([]*shimast.Node{setTrue()}), false),
-		factory.NewBlock(factory.NewNodeList([]*shimast.Node{setFalse()}), false)))
-	e.stmts = append(e.stmts, notNullGuard(v, ifBody))
+	ifBody = append(ifBody, e.f.NewIfStatement(ident(e.f, identText(v)),
+		e.f.NewBlock(e.f.NewNodeList([]*shimast.Node{setTrue()}), false),
+		e.f.NewBlock(e.f.NewNodeList([]*shimast.Node{setFalse()}), false)))
+	e.stmts = append(e.stmts, notNullGuard(e.f, v, ifBody))
 }
 
 func (e *inlineEmitter) emitEnum(w tagWrite, info schemaField) {
@@ -343,9 +344,10 @@ func (e *inlineEmitter) emitEnum(w tagWrite, info schemaField) {
 		e.emitNullsSet(w.field)
 	}
 	e.stmts = append(e.stmts, binaryStmt(
+		e.f,
 		e.columnAccess(w.field, "values"),
 		shimast.KindEqualsToken,
-		enumEncodeCall(e.enumLookupExpr, w.field, w.arg),
+		enumEncodeCall(e.f, e.enumLookupExpr, w.field, w.arg),
 	))
 }
 
@@ -354,47 +356,46 @@ func (e *inlineEmitter) emitDirect(w tagWrite, eager, literal bool) {
 		if !eager {
 			e.emitNullsSet(w.field)
 		}
-		e.stmts = append(e.stmts, binaryStmt(e.columnAccess(w.field, "values"), shimast.KindEqualsToken, w.arg))
+		e.stmts = append(e.stmts, binaryStmt(e.f, e.columnAccess(w.field, "values"), shimast.KindEqualsToken, w.arg))
 		return
 	}
 	v := e.freshVar()
-	e.stmts = append(e.stmts, constDecl(v, w.arg))
+	e.stmts = append(e.stmts, constDecl(e.f, v, w.arg))
 	var ifBody []*shimast.Node
 	if !eager {
-		ifBody = append(ifBody, binaryStmt(e.columnAccess(w.field, "nulls"), shimast.KindBarEqualsToken, num(1)))
+		ifBody = append(ifBody, binaryStmt(e.f, e.columnAccess(w.field, "nulls"), shimast.KindBarEqualsToken, num(e.f, 1)))
 	}
-	ifBody = append(ifBody, binaryStmt(e.columnAccess(w.field, "values"), shimast.KindEqualsToken, ident(identText(v))))
-	e.stmts = append(e.stmts, notNullGuard(v, ifBody))
+	ifBody = append(ifBody, binaryStmt(e.f, e.columnAccess(w.field, "values"), shimast.KindEqualsToken, ident(e.f, identText(v))))
+	e.stmts = append(e.stmts, notNullGuard(e.f, v, ifBody))
 }
 
 func identText(n *shimast.Node) string { return shimast.NodeText(n) }
 
-func constDecl(name *shimast.Node, init *shimast.Node) *shimast.Node {
-	decl := factory.NewVariableDeclaration(name, nil, nil, init)
-	return factory.NewVariableStatement(nil,
-		factory.NewVariableDeclarationList(factory.NewNodeList([]*shimast.Node{decl}), shimast.NodeFlagsConst))
+func constDecl(f *shimast.NodeFactory, name *shimast.Node, init *shimast.Node) *shimast.Node {
+	decl := f.NewVariableDeclaration(name, nil, nil, init)
+	return f.NewVariableStatement(nil,
+		f.NewVariableDeclarationList(f.NewNodeList([]*shimast.Node{decl}), shimast.NodeFlagsConst))
 }
 
 // notNullGuard builds `if (<v> != null) { <body> }`.
-func notNullGuard(v *shimast.Node, body []*shimast.Node) *shimast.Node {
-	cond := factory.NewBinaryExpression(nil, ident(identText(v)), nil,
-		factory.NewToken(shimast.KindExclamationEqualsToken),
-		factory.NewKeywordExpression(shimast.KindNullKeyword))
-	return factory.NewIfStatement(cond, factory.NewBlock(factory.NewNodeList(body), true), nil)
+func notNullGuard(f *shimast.NodeFactory, v *shimast.Node, body []*shimast.Node) *shimast.Node {
+	cond := f.NewBinaryExpression(nil, ident(f, identText(v)), nil,
+		f.NewToken(shimast.KindExclamationEqualsToken),
+		f.NewKeywordExpression(shimast.KindNullKeyword))
+	return f.NewIfStatement(cond, f.NewBlock(f.NewNodeList(body), true), nil)
 }
 
 // enumEncodeCall reuses the schema-order encoder already bound to the callsite plan.
-func enumEncodeCall(enumLookupExpr *shimast.Node, field string, arg *shimast.Node) *shimast.Node {
-	descriptor := factory.NewElementAccessExpression(enumLookupExpr, nil, str(field), shimast.NodeFlagsNone)
-	return callExpr(propAccess(descriptor, "encode"), []*shimast.Node{arg})
+func enumEncodeCall(f *shimast.NodeFactory, enumLookupExpr *shimast.Node, field string, arg *shimast.Node) *shimast.Node {
+	descriptor := f.NewElementAccessExpression(enumLookupExpr, nil, str(f, field), shimast.NodeFlagsNone)
+	return callExpr(f, propAccess(f, descriptor, "encode"), []*shimast.Node{arg})
 }
 
 // --- two-phase statement-level entry ----------------------------------------------
 //
-// Phase A resolves chains with the Checker over the untouched tree; phase B
-// splices synthesized blocks. Splitting matters: lazy type checking triggered
-// by a phase-A query re-walks whole containing declarations, and would panic
-// on any already-spliced synthesized node (pos -1 source reads).
+// Collect resolves chains with the Checker over the untouched parse tree during
+// ApplyProgram/CheckProgram; EmitTransform builds the replacement blocks via a
+// per-emit NodeFactory without mutating the parse tree.
 
 type tagInline struct {
 	list        *shimast.NodeList
@@ -487,25 +488,27 @@ func (t *fileTransformer) collectTagInlines(root *shimast.Node) ([]tagInline, []
 
 // buildTagInlineBlock builds the replacement block for one collected tag-chain
 // statement using resolve to obtain each host-transformed, LMAO-visited operand.
-func (t *fileTransformer) buildTagInlineBlock(in tagInline, resolve func(*shimast.Node) *shimast.Node) *shimast.Node {
-	state := ident("$$t")
+func (t *fileTransformer) buildTagInlineBlock(f *shimast.NodeFactory, in tagInline, resolve func(*shimast.Node) *shimast.Node) *shimast.Node {
+	state := ident(f, "$$t")
 	ctxExpr := resolve(in.ctxExpr)
-	stateInitializer := propAccess(propAccess(ctxExpr, "tag"), "_state")
+	stateInitializer := propAccess(f, propAccess(f, ctxExpr, "tag"), "_state")
 	if in.directState {
 		stateInitializer = ctxExpr
 	}
 	e := &inlineEmitter{
-		bufferExpr: propAccess(state, "_spanBuffer"),
+		f:          f,
+		bufferExpr: propAccess(f, state, "_spanBuffer"),
 		enumLookupExpr: propAccess(
-			propAccess(propAccess(state, "_physicalLayoutPlan"), "enumLookup"),
+			f,
+			propAccess(f, propAccess(f, state, "_physicalLayoutPlan"), "enumLookup"),
 			"byField",
 		),
 		stmts: []*shimast.Node{
-			constDecl(state, stateInitializer),
+			constDecl(f, state, stateInitializer),
 		},
 	}
 	for _, w := range in.writes {
 		e.emitField(tagWrite{field: w.field, arg: resolve(w.arg), node: w.node}, in.schema)
 	}
-	return factory.NewBlock(factory.NewNodeList(e.stmts), true)
+	return f.NewBlock(f.NewNodeList(e.stmts), true)
 }

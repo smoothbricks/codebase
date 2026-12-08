@@ -373,55 +373,55 @@ func extractLogSchema(chk *shimchecker.Checker, logType *shimchecker.Type) map[s
 // guardedRawWrite emits the generated-setter shape:
 //
 //	if (b.f_values) { b.f_values[i] = v; if (b.f_nulls) b.f_nulls[i>>>3] |= 1 << (i&7); }
-func guardedRawWrite(buf, idx *shimast.Node, field string, value *shimast.Node) *shimast.Node {
-	values := func() *shimast.Node { return propAccess(buf, field+"_values") }
-	nulls := func() *shimast.Node { return propAccess(buf, field+"_nulls") }
+func guardedRawWrite(f *shimast.NodeFactory, buf, idx *shimast.Node, field string, value *shimast.Node) *shimast.Node {
+	values := func() *shimast.Node { return propAccess(f, buf, field+"_values") }
+	nulls := func() *shimast.Node { return propAccess(f, buf, field+"_nulls") }
 	at := func(arr *shimast.Node) *shimast.Node {
-		return factory.NewElementAccessExpression(arr, nil, idx, shimast.NodeFlagsNone)
+		return f.NewElementAccessExpression(arr, nil, idx, shimast.NodeFlagsNone)
 	}
 	// b.f_nulls[i >>> 3] |= 1 << (i & 7)
-	nullSlot := factory.NewElementAccessExpression(nulls(), nil,
-		factory.NewBinaryExpression(nil, idx, nil, factory.NewToken(shimast.KindGreaterThanGreaterThanGreaterThanToken), num(3)),
+	nullSlot := f.NewElementAccessExpression(nulls(), nil,
+		f.NewBinaryExpression(nil, idx, nil, f.NewToken(shimast.KindGreaterThanGreaterThanGreaterThanToken), num(f, 3)),
 		shimast.NodeFlagsNone)
-	nullBit := factory.NewBinaryExpression(nil, num(1), nil, factory.NewToken(shimast.KindLessThanLessThanToken),
-		factory.NewParenthesizedExpression(
-			factory.NewBinaryExpression(nil, idx, nil, factory.NewToken(shimast.KindAmpersandToken), num(7))))
-	setNull := factory.NewIfStatement(nulls(),
-		factory.NewBlock(factory.NewNodeList([]*shimast.Node{
-			binaryStmt(nullSlot, shimast.KindBarEqualsToken, nullBit),
+	nullBit := f.NewBinaryExpression(nil, num(f, 1), nil, f.NewToken(shimast.KindLessThanLessThanToken),
+		f.NewParenthesizedExpression(
+			f.NewBinaryExpression(nil, idx, nil, f.NewToken(shimast.KindAmpersandToken), num(f, 7))))
+	setNull := f.NewIfStatement(nulls(),
+		f.NewBlock(f.NewNodeList([]*shimast.Node{
+			binaryStmt(f, nullSlot, shimast.KindBarEqualsToken, nullBit),
 		}), false), nil)
 	body := []*shimast.Node{
-		binaryStmt(at(values()), shimast.KindEqualsToken, value),
+		binaryStmt(f, at(values()), shimast.KindEqualsToken, value),
 		setNull,
 	}
-	return factory.NewIfStatement(values(), factory.NewBlock(factory.NewNodeList(body), true), nil)
+	return f.NewIfStatement(values(), f.NewBlock(f.NewNodeList(body), true), nil)
 }
 
 // guardedMessageWrite emits the raw message sidecar store without a validity
 // bitmap; undefined is the null sentinel for the current/specialized layouts.
-func guardedMessageWrite(buf, idx, value *shimast.Node) *shimast.Node {
-	values := propAccess(buf, "message_values")
-	at := factory.NewElementAccessExpression(values, nil, idx, shimast.NodeFlagsNone)
-	return factory.NewIfStatement(values, factory.NewBlock(factory.NewNodeList([]*shimast.Node{
-		binaryStmt(at, shimast.KindEqualsToken, value),
+func guardedMessageWrite(f *shimast.NodeFactory, buf, idx, value *shimast.Node) *shimast.Node {
+	values := propAccess(f, buf, "message_values")
+	at := f.NewElementAccessExpression(values, nil, idx, shimast.NodeFlagsNone)
+	return f.NewIfStatement(values, f.NewBlock(f.NewNodeList([]*shimast.Node{
+		binaryStmt(f, at, shimast.KindEqualsToken, value),
 	}), true), nil)
 }
 
 // fixedSchemaWrite emits one unconditional fixed-column value store. Schema
 // resolution proves the lane exists; the null bitmap remains optional.
-func fixedSchemaWrite(buf, idx *shimast.Node, field string, value *shimast.Node) []*shimast.Node {
-	values := propAccess(buf, field+"_values")
-	nulls := func() *shimast.Node { return propAccess(buf, field+"_nulls") }
-	valueSlot := factory.NewElementAccessExpression(values, nil, idx, shimast.NodeFlagsNone)
-	nullSlot := factory.NewElementAccessExpression(nulls(), nil,
-		factory.NewBinaryExpression(nil, idx, nil, factory.NewToken(shimast.KindGreaterThanGreaterThanGreaterThanToken), num(3)),
+func fixedSchemaWrite(f *shimast.NodeFactory, buf, idx *shimast.Node, field string, value *shimast.Node) []*shimast.Node {
+	values := propAccess(f, buf, field+"_values")
+	nulls := func() *shimast.Node { return propAccess(f, buf, field+"_nulls") }
+	valueSlot := f.NewElementAccessExpression(values, nil, idx, shimast.NodeFlagsNone)
+	nullSlot := f.NewElementAccessExpression(nulls(), nil,
+		f.NewBinaryExpression(nil, idx, nil, f.NewToken(shimast.KindGreaterThanGreaterThanGreaterThanToken), num(f, 3)),
 		shimast.NodeFlagsNone)
-	nullBit := factory.NewBinaryExpression(nil, num(1), nil, factory.NewToken(shimast.KindLessThanLessThanToken),
-		factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil, idx, nil, factory.NewToken(shimast.KindAmpersandToken), num(7))))
+	nullBit := f.NewBinaryExpression(nil, num(f, 1), nil, f.NewToken(shimast.KindLessThanLessThanToken),
+		f.NewParenthesizedExpression(f.NewBinaryExpression(nil, idx, nil, f.NewToken(shimast.KindAmpersandToken), num(f, 7))))
 	return []*shimast.Node{
-		binaryStmt(valueSlot, shimast.KindEqualsToken, value),
-		factory.NewIfStatement(nulls(), factory.NewBlock(factory.NewNodeList([]*shimast.Node{
-			binaryStmt(nullSlot, shimast.KindBarEqualsToken, nullBit),
+		binaryStmt(f, valueSlot, shimast.KindEqualsToken, value),
+		f.NewIfStatement(nulls(), f.NewBlock(f.NewNodeList([]*shimast.Node{
+			binaryStmt(f, nullSlot, shimast.KindBarEqualsToken, nullBit),
 		}), false), nil),
 	}
 }
@@ -430,71 +430,74 @@ func fixedSchemaWrite(buf, idx *shimast.Node, field string, value *shimast.Node)
 // statement using resolve to obtain each host-transformed, LMAO-visited operand.
 // Returns nil when an unanalyzed/current call lacks a callsite-local dictionary
 // entry and must fall back to the generic chain path.
-func (t *fileTransformer) buildLogInlineBlock(in logInline, resolve func(*shimast.Node) *shimast.Node) *shimast.Node {
+func (t *fileTransformer) buildLogInlineBlock(f *shimast.NodeFactory, state *emitRunState, in logInline, resolve func(*shimast.Node) *shimast.Node) *shimast.Node {
 	if in.physicalLayout == callMessagePhysicalCurrent && in.localMessageID == 0 {
 		return nil
 	}
-	logger := ident("$$l")
-	buf := ident("$$b")
-	idx := ident("$$i")
+	logger := ident(f, "$$l")
+	buf := ident(f, "$$b")
+	idx := ident(f, "$$i")
 	vocabularyOperand := func() *shimast.Node {
 		if in.templateID == 0 {
-			return num(0)
+			return num(f, 0)
 		}
-		return t.staticVocabularyOperand(in.templateID)
+		return t.staticVocabularyOperand(f, state, in.templateID)
 	}
-	stmts := []*shimast.Node{constDecl(logger, resolve(in.logExpr))}
+	stmts := []*shimast.Node{constDecl(f, logger, resolve(in.logExpr))}
 	// Evaluate arguments before entering the logger path. A throwing field
 	// initializer therefore cannot leave a partially written row.
 	capturedWrites := make([]tagWrite, len(in.writes))
 	for index, write := range in.writes {
-		value := ident("$$f" + itoa(index))
-		stmts = append(stmts, constDecl(value, resolve(write.arg)))
+		value := ident(f, "$$f"+itoa(index))
+		stmts = append(stmts, constDecl(f, value, resolve(write.arg)))
 		capturedWrites[index] = tagWrite{field: write.field, arg: value}
 	}
 	stmts = append(stmts,
-		constDecl(idx, callExpr(propAccess(propAccess(logger, "_state"), "_appendWriterEntry"),
-			[]*shimast.Node{num(logEntryTypes[in.level])})),
-		constDecl(buf, propAccess(propAccess(logger, "_state"), "_buffer")),
+		constDecl(f, idx, callExpr(f, propAccess(f, propAccess(f, logger, "_state"), "_appendWriterEntry"),
+			[]*shimast.Node{num(f, logEntryTypes[in.level])})),
+		constDecl(f, buf, propAccess(f, propAccess(f, logger, "_state"), "_buffer")),
 	)
 	if in.templateID != 0 {
 		switch in.physicalLayout {
 		case callMessagePhysicalCurrent:
 			stmts = append(stmts, binaryStmt(
-				factory.NewElementAccessExpression(propAccess(buf, "_messageIds"), nil, idx, shimast.NodeFlagsNone),
-				shimast.KindEqualsToken, num(int(in.localMessageID))))
+				f,
+				f.NewElementAccessExpression(propAccess(f, buf, "_messageIds"), nil, idx, shimast.NodeFlagsNone),
+				shimast.KindEqualsToken, num(f, int(in.localMessageID))))
 		case callMessagePhysicalSpecialized:
-			denseIdentity := factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil,
-				vocabularyOperand(), nil, factory.NewToken(shimast.KindPlusToken), num(1)))
+			denseIdentity := f.NewParenthesizedExpression(f.NewBinaryExpression(nil,
+				vocabularyOperand(), nil, f.NewToken(shimast.KindPlusToken), num(f, 1)))
 			stmts = append(stmts, binaryStmt(
-				factory.NewElementAccessExpression(propAccess(buf, "_logHeaders"), nil, idx, shimast.NodeFlagsNone),
+				f,
+				f.NewElementAccessExpression(propAccess(f, buf, "_logHeaders"), nil, idx, shimast.NodeFlagsNone),
 				shimast.KindEqualsToken, denseIdentity))
 		case callMessagePhysicalPacked:
-			denseIdentity := factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil,
-				vocabularyOperand(), nil, factory.NewToken(shimast.KindPlusToken), num(1)))
-			packed := factory.NewBinaryExpression(nil,
-				factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil,
-					factory.NewParenthesizedExpression(factory.NewBinaryExpression(nil, denseIdentity, nil,
-						factory.NewToken(shimast.KindLessThanLessThanToken), num(8))), nil,
-					factory.NewToken(shimast.KindBarToken), num(logEntryTypes[in.level]))), nil,
-				factory.NewToken(shimast.KindGreaterThanGreaterThanGreaterThanToken), num(0))
+			denseIdentity := f.NewParenthesizedExpression(f.NewBinaryExpression(nil,
+				vocabularyOperand(), nil, f.NewToken(shimast.KindPlusToken), num(f, 1)))
+			packed := f.NewBinaryExpression(nil,
+				f.NewParenthesizedExpression(f.NewBinaryExpression(nil,
+					f.NewParenthesizedExpression(f.NewBinaryExpression(nil, denseIdentity, nil,
+						f.NewToken(shimast.KindLessThanLessThanToken), num(f, 8))), nil,
+					f.NewToken(shimast.KindBarToken), num(f, logEntryTypes[in.level]))), nil,
+				f.NewToken(shimast.KindGreaterThanGreaterThanGreaterThanToken), num(f, 0))
 			stmts = append(stmts, binaryStmt(
-				factory.NewElementAccessExpression(propAccess(buf, "_rowHeaders"), nil, idx, shimast.NodeFlagsNone),
+				f,
+				f.NewElementAccessExpression(propAccess(f, buf, "_rowHeaders"), nil, idx, shimast.NodeFlagsNone),
 				shimast.KindEqualsToken, packed))
 		default:
 			panic("unknown message layout reached direct log inline emission")
 		}
 	} else {
-		stmts = append(stmts, guardedMessageWrite(buf, idx, resolve(in.message)))
+		stmts = append(stmts, guardedMessageWrite(f, buf, idx, resolve(in.message)))
 	}
 
 	lineValue := in.lineArg
 	if lineValue != nil {
 		lineValue = resolve(lineValue)
 	} else {
-		lineValue = num(in.line) // §6 semantics folded into the inline
+		lineValue = num(f, in.line) // §6 semantics folded into the inline
 	}
-	stmts = append(stmts, guardedRawWrite(buf, idx, "line", lineValue))
+	stmts = append(stmts, guardedRawWrite(f, buf, idx, "line", lineValue))
 
 	for _, w := range capturedWrites {
 		info := in.schema[w.field]
@@ -502,22 +505,23 @@ func (t *fileTransformer) buildLogInlineBlock(in logInline, resolve func(*shimas
 		case fieldEnum:
 			// Runtime schema order, not checker union order, is the dictionary ABI.
 			enumLookup := propAccess(
-				propAccess(propAccess(propAccess(logger, "_state"), "_physicalLayoutPlan"), "enumLookup"),
+				f,
+				propAccess(f, propAccess(f, propAccess(f, logger, "_state"), "_physicalLayoutPlan"), "enumLookup"),
 				"byField",
 			)
-			stmts = append(stmts, factory.NewExpressionStatement(
-				callExpr(propAccess(buf, w.field), []*shimast.Node{
+			stmts = append(stmts, f.NewExpressionStatement(
+				callExpr(f, propAccess(f, buf, w.field), []*shimast.Node{
 					idx,
-					enumEncodeCall(enumLookup, w.field, w.arg),
+					enumEncodeCall(f, enumLookup, w.field, w.arg),
 				})))
 		case fieldBool:
 			// Bit-packed at row granularity — go through the buffer's
 			// positional method like the generated setter does.
-			stmts = append(stmts, factory.NewExpressionStatement(
-				callExpr(propAccess(buf, w.field), []*shimast.Node{idx, w.arg})))
+			stmts = append(stmts, f.NewExpressionStatement(
+				callExpr(f, propAccess(f, buf, w.field), []*shimast.Node{idx, w.arg})))
 		default:
-			stmts = append(stmts, fixedSchemaWrite(buf, idx, w.field, w.arg)...)
+			stmts = append(stmts, fixedSchemaWrite(f, buf, idx, w.field, w.arg)...)
 		}
 	}
-	return factory.NewBlock(factory.NewNodeList(stmts), true)
+	return f.NewBlock(f.NewNodeList(stmts), true)
 }

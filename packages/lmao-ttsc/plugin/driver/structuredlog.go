@@ -153,7 +153,7 @@ func (t *fileTransformer) collectLogVocabulary(call *shimast.CallExpression) {
 // breaks the level/template policy reports its diagnostic; a call that is not a
 // proved LMAO log call returns nothing silently.
 func (t *fileTransformer) logTemplateOf(call *shimast.CallExpression) (template logTemplate, ok bool) {
-	if t.checker == nil || t.vocabulary == nil || call.Expression.Kind != shimast.KindPropertyAccessExpression {
+	if t.checker == nil || t.vocabulary == nil || call.Expression.Kind != shimast.KindPropertyAccessExpression || containsOptionalChain(call.AsNode()) {
 		return
 	}
 	member := call.Expression.AsPropertyAccessExpression()

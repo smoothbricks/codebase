@@ -57,18 +57,26 @@ func init() {
 	driver.RegisterPlugin(plugin{})
 }
 
-// plugin implements driver.ProgramPlugin and driver.EmitTransformPlugin for
-// @smoothbricks/lmao-ttsc.
+// plugin implements driver.ProgramPlugin, driver.CheckingProgramPlugin, and
+// driver.EmitTransformPlugin for @smoothbricks/lmao-ttsc.
 //
-// ApplyProgram is strictly read-only: it validates configuration, performs the
-// tracked ctx.Env("NODE_ENV") read, runs whole-program LMAO analysis so any
-// LMAO_* diagnostic fails closed, and caches the finalized compilation for
-// EmitTransform. Keeping Program parse trees untouched prevents sibling emit
-// transforms (such as typia) and pre-emit type checks from feeding pos -1
-// synthesized nodes into the Checker. AST rewriting runs per emitted file in
-// EmitTransform via a non-mutating EmitContext NodeVisitor after host
-// transforms have completed.
+// ApplyProgram and CheckProgram are strictly read-only: both validate
+// configuration, perform the tracked ctx.Env("NODE_ENV") read, and run
+// whole-program LMAO analysis so any LMAO_* diagnostic fails closed without
+// mutating Program parse trees. ApplyProgram caches the finalized compilation
+// for the upcoming EmitTransform; CheckProgram discards it so resident check
+// hosts never retain closed Programs. Keeping Program parse trees untouched
+// prevents sibling emit transforms (such as typia) and pre-emit type checks
+// from feeding pos -1 synthesized nodes into the Checker. AST rewriting runs
+// per emitted file in EmitTransform via a non-mutating EmitContext NodeVisitor
+// backed by the per-emit NodeFactory.
 type plugin struct{}
+
+var (
+	_ driver.ProgramPlugin         = plugin{}
+	_ driver.CheckingProgramPlugin = plugin{}
+	_ driver.EmitTransformPlugin   = plugin{}
+)
 
 var (
 	compiledProgramMu   sync.Mutex
@@ -113,6 +121,17 @@ func (plugin) ApplyProgram(prog *driver.Program, ctx driver.PluginContext) error
 	}
 	storeProgramCompilation(prog, options, comp)
 	return nil
+}
+
+// CheckProgram reports ApplyProgram's exact validation and analysis outcome
+// without mutating the Program or pinning compilation state for emit.
+func (plugin) CheckProgram(prog *driver.Program, ctx driver.PluginContext) error {
+	if err := validateEntryConfig(ctx.Entry.Config); err != nil {
+		return err
+	}
+	nodeEnv, _ := ctx.Env("NODE_ENV")
+	_, err := collectProgramCompilation(prog, compilerOptions{cwd: ctx.Cwd, tsconfig: ctx.Tsconfig, trace: traceEntriesFor(nodeEnv)})
+	return err
 }
 
 // EmitTransform runs LMAO rewriting per emitted file after host transforms
@@ -249,55 +268,53 @@ func lmaoPluginTransform(prog *driver.Program, options compilerOptions) (driver.
 			panic("source file missing from finalized LMAO compilation")
 		}
 		t := collected.transformer
-		f := factory
+		var f *shimast.NodeFactory
 		if ec != nil {
 			f = ec.Factory.AsNodeFactory()
+		} else {
+			f = shimprinter.NewEmitContext().Factory.AsNodeFactory()
 		}
-		binding, registration := vocabularyRegistrationStatements(origSf, collected.registrationEntries)
-		t.vocabularyBinding = binding
-		t.spanBufferAotUsed = false
-		hintTails := t.buildHintRewrites(collected.hintRewrites)
-		if t.spanBufferAotUsed {
-			registration = append(spanBufferAotRuntimeStatements(), registration...)
+		binding, registration := vocabularyRegistrationStatements(f, origSf, collected.registrationEntries)
+		state := &emitRunState{
+			processed:               make(map[*shimast.CallExpression]bool, len(t.processed)),
+			vocabularyBinding:       binding,
+			activeDestructuredCalls: map[*shimast.Node]bool{},
 		}
-		out := t.transformSourceFile(ec, f, sf, hintTails, collected)
+		for k, v := range t.processed {
+			state.processed[k] = v
+		}
+		hintTails := t.buildHintRewrites(f, state, collected.hintRewrites)
+		if state.spanBufferAotUsed {
+			registration = append(spanBufferAotRuntimeStatements(f), registration...)
+		}
+		out := t.transformSourceFile(ec, f, state, sf, hintTails, collected)
 		out = prependVocabularyRegistration(f, out, registration)
 		return out
 	}, nil
 }
 
 // ---------------------------------------------------------------------------
-// Node synthesis helpers (shared factory; synthesized nodes carry pos -1)
+// Node synthesis helpers (always bound to the per-emit NodeFactory)
 // ---------------------------------------------------------------------------
 
-var factory = shimast.NewNodeFactory(shimast.NodeFactoryHooks{})
-
-// Factory-built nodes keep their default undefined (-1) text range: that is
-// what makes the printer emit .Text instead of a source span. The tsgo
-// CHECKER, however, panics on pos -1 (checkGrammarNumericLiteral →
-// GetTextOfNodeFromSourceText slices source text) — so the invariant here is
-// ORDERING, not positions: every Checker query happens in a detection pass
-// over the untouched parse tree, and synthesized nodes are only spliced in
-// afterwards, where nothing type-checks them again.
-
-func ident(text string) *shimast.Node {
-	return factory.NewIdentifier(text)
+func ident(f *shimast.NodeFactory, text string) *shimast.Node {
+	return f.NewIdentifier(text)
 }
 
-func str(text string) *shimast.Node {
-	return factory.NewStringLiteral(text, shimast.TokenFlagsNone)
+func str(f *shimast.NodeFactory, text string) *shimast.Node {
+	return f.NewStringLiteral(text, shimast.TokenFlagsNone)
 }
 
-func num(n int) *shimast.Node {
-	return factory.NewNumericLiteral(strconv.Itoa(n), shimast.TokenFlagsNone)
+func num(f *shimast.NodeFactory, n int) *shimast.Node {
+	return f.NewNumericLiteral(strconv.Itoa(n), shimast.TokenFlagsNone)
 }
 
-func propAccess(expr *shimast.Node, name string) *shimast.Node {
-	return factory.NewPropertyAccessExpression(expr, nil, ident(name), shimast.NodeFlagsNone)
+func propAccess(f *shimast.NodeFactory, expr *shimast.Node, name string) *shimast.Node {
+	return f.NewPropertyAccessExpression(expr, nil, ident(f, name), shimast.NodeFlagsNone)
 }
 
-func callExpr(expr *shimast.Node, args []*shimast.Node) *shimast.Node {
-	return factory.NewCallExpression(expr, nil, nil, factory.NewNodeList(args), shimast.NodeFlagsNone)
+func callExpr(f *shimast.NodeFactory, expr *shimast.Node, args []*shimast.Node) *shimast.Node {
+	return f.NewCallExpression(expr, nil, nil, f.NewNodeList(args), shimast.NodeFlagsNone)
 }
 
 // ---------------------------------------------------------------------------
@@ -349,8 +366,6 @@ type fileTransformer struct {
 	vocabulary         *programVocabularyCollector
 	vocabularyOrdinals map[globalVocabularyID]int
 	vocabularySize     int
-	vocabularyBinding  *shimast.Node
-	spanBufferAotUsed  bool
 	checker            *shimchecker.Checker
 }
 
@@ -448,24 +463,20 @@ func buildOperandResolver(
 }
 
 type emitRunState struct {
-	processed        map[*shimast.CallExpression]bool
-	seenDefineModule bool
+	processed               map[*shimast.CallExpression]bool
+	vocabularyBinding       *shimast.Node
+	spanBufferAotUsed       bool
+	activeDestructuredCalls map[*shimast.Node]bool
 }
 
 func (t *fileTransformer) transformSourceFile(
 	ec *shimprinter.EmitContext,
 	f *shimast.NodeFactory,
+	state *emitRunState,
 	sf *shimast.SourceFile,
 	hintTails map[*shimast.Node][]*shimast.Node,
 	collected *collectedFile,
 ) *shimast.SourceFile {
-	state := &emitRunState{
-		processed: make(map[*shimast.CallExpression]bool, len(t.processed)),
-	}
-	for k, v := range t.processed {
-		state.processed[k] = v
-	}
-
 	tagInlineByStmt := make(map[*shimast.Node]tagInline, len(collected.tagInlines))
 	for _, in := range collected.tagInlines {
 		tagInlineByStmt[in.list.Nodes[in.index]] = in
@@ -484,12 +495,8 @@ func (t *fileTransformer) transformSourceFile(
 	}
 
 	destructuredFns := make(map[*shimast.Node]destructuredRewrite, len(t.destructures))
-	destructuredCalls := make(map[*shimast.Node]bool)
 	for _, rw := range t.destructures {
 		destructuredFns[rw.fn] = rw
-		for _, call := range rw.calls {
-			destructuredCalls[call.AsNode()] = true
-		}
 	}
 	elided := t.elidedStatements
 	isElided := func(stmt *shimast.Node) bool {
@@ -500,13 +507,13 @@ func (t *fileTransformer) transformSourceFile(
 	tryInlineStmt := func(stmt *shimast.Node) *shimast.Node {
 		orig := originalNodeOf(ec, stmt)
 		if in, ok := tagInlineByStmt[orig]; ok {
-			return t.buildTagInlineBlock(in, buildOperandResolver(ec, stmt, visitor))
+			return t.buildTagInlineBlock(f, in, buildOperandResolver(ec, stmt, visitor))
 		}
 		if in, ok := logInlineByStmt[orig]; ok {
-			return t.buildLogInlineBlock(in, buildOperandResolver(ec, stmt, visitor))
+			return t.buildLogInlineBlock(f, state, in, buildOperandResolver(ec, stmt, visitor))
 		}
 		if in, ok := resultInlineByStmt[orig]; ok {
-			return t.buildResultInlineBlock(in, buildOperandResolver(ec, stmt, visitor))
+			return t.buildResultInlineBlock(f, in, buildOperandResolver(ec, stmt, visitor))
 		}
 		return nil
 	}
@@ -653,12 +660,21 @@ func (t *fileTransformer) transformSourceFile(
 			}
 			return f.UpdateWithStatement(s, expr, body)
 		case shimast.KindArrowFunction, shimast.KindFunctionExpression:
-			visited := visitor.VisitEachChild(node)
 			rw, ok := destructuredFns[orig]
+			spanIdx := -1
+			if ok {
+				spanIdx, ok = findDestructuredSpanIndex(ec, node, rw)
+			}
+			if ok {
+				for _, call := range rw.calls {
+					state.activeDestructuredCalls[call.AsNode()] = true
+				}
+			}
+			visited := visitor.VisitEachChild(node)
 			if !ok {
 				return visited
 			}
-			return rebuildDestructuredFunction(f, visited, rw)
+			return rebuildDestructuredFunction(f, visited, spanIdx)
 		case shimast.KindCallExpression:
 			visited := visitor.VisitEachChild(node)
 			if orig.Kind != shimast.KindCallExpression {
@@ -671,7 +687,7 @@ func (t *fileTransformer) transformSourceFile(
 				visited = f.UpdateCallExpression(vCall, vCall.Expression, vCall.QuestionDotToken, vCall.TypeArguments, f.NewNodeList(args), vCall.Flags)
 				vCall = visited.AsCallExpression()
 			}
-			if updated := t.rewriteCallExpression(f, state, origCall, vCall, destructuredCalls[orig]); updated != nil {
+			if updated := t.rewriteCallExpression(f, state, origCall, vCall, state.activeDestructuredCalls[orig]); updated != nil {
 				return updated
 			}
 			return visited
@@ -687,20 +703,77 @@ func (t *fileTransformer) transformSourceFile(
 	return visitor.VisitSourceFile(sf)
 }
 
-func rebuildDestructuredFunction(f *shimast.NodeFactory, visited *shimast.Node, rw destructuredRewrite) *shimast.Node {
-	contextParameter := f.NewParameterDeclaration(nil, nil, ident(generatedContextName), nil, nil, nil)
+func findDestructuredSpanIndex(ec *shimprinter.EmitContext, fn *shimast.Node, rw destructuredRewrite) (int, bool) {
+	var params *shimast.ParameterList
+	switch fn.Kind {
+	case shimast.KindArrowFunction:
+		params = fn.AsArrowFunction().Parameters
+	case shimast.KindFunctionExpression:
+		params = fn.AsFunctionExpression().Parameters
+	default:
+		return -1, false
+	}
+	if params == nil || len(params.Nodes) == 0 {
+		return -1, false
+	}
+	first := params.Nodes[0]
+	if first == nil || first.Kind != shimast.KindParameter {
+		return -1, false
+	}
+	pat := first.AsParameterDeclaration().Name()
+	if pat == nil || pat.Kind != shimast.KindObjectBindingPattern {
+		return -1, false
+	}
+	elems := pat.AsBindingPattern().Elements
+	if elems == nil {
+		return -1, false
+	}
+	for i, el := range elems.Nodes {
+		if originalNodeOf(ec, el) == rw.spanEl {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+func rebuildDestructuredFunction(f *shimast.NodeFactory, visited *shimast.Node, spanIdx int) *shimast.Node {
+	var params *shimast.ParameterList
+	switch visited.Kind {
+	case shimast.KindArrowFunction:
+		params = visited.AsArrowFunction().Parameters
+	case shimast.KindFunctionExpression:
+		params = visited.AsFunctionExpression().Parameters
+	default:
+		return visited
+	}
+	if params == nil || len(params.Nodes) == 0 {
+		return visited
+	}
+	first := params.Nodes[0]
+	if first == nil || first.Kind != shimast.KindParameter {
+		return visited
+	}
+	vPattern := first.AsParameterDeclaration().Name()
+	if vPattern == nil || vPattern.Kind != shimast.KindObjectBindingPattern {
+		return visited
+	}
+	vElems := vPattern.AsBindingPattern().Elements
+	if vElems == nil || spanIdx < 0 || spanIdx >= len(vElems.Nodes) {
+		return visited
+	}
+	contextParameter := f.NewParameterDeclaration(nil, nil, ident(f, generatedContextName), nil, nil, nil)
 	var residual []*shimast.Node
-	for _, element := range rw.pattern.AsBindingPattern().Elements.Nodes {
-		if element != rw.spanEl {
+	for i, element := range vElems.Nodes {
+		if i != spanIdx {
 			residual = append(residual, element)
 		}
 	}
 	var declaration *shimast.Node
 	if len(residual) > 0 {
-		pat := f.UpdateBindingPattern(rw.pattern.AsBindingPattern(), f.NewNodeList(residual))
+		pat := f.UpdateBindingPattern(vPattern.AsBindingPattern(), f.NewNodeList(residual))
 		declaration = f.NewVariableStatement(nil, f.NewVariableDeclarationList(
 			f.NewNodeList([]*shimast.Node{
-				f.NewVariableDeclaration(pat, nil, nil, ident(generatedContextName)),
+				f.NewVariableDeclaration(pat, nil, nil, ident(f, generatedContextName)),
 			}),
 			shimast.NodeFlagsConst,
 		))
@@ -718,44 +791,61 @@ func rebuildDestructuredFunction(f *shimast.NodeFactory, visited *shimast.Node, 
 	switch visited.Kind {
 	case shimast.KindArrowFunction:
 		a := visited.AsArrowFunction()
-		params := append([]*shimast.Node{}, a.Parameters.Nodes...)
-		params[0] = contextParameter
-		return f.UpdateArrowFunction(a, a.Modifiers(), a.TypeParameters, f.NewNodeList(params), a.Type, a.FullSignature, a.EqualsGreaterThanToken, prependToBody(a.Body))
+		newParams := append([]*shimast.Node{}, a.Parameters.Nodes...)
+		newParams[0] = contextParameter
+		return f.UpdateArrowFunction(a, a.Modifiers(), a.TypeParameters, f.NewNodeList(newParams), a.Type, a.FullSignature, a.EqualsGreaterThanToken, prependToBody(a.Body))
 	case shimast.KindFunctionExpression:
 		fn := visited.AsFunctionExpression()
-		params := append([]*shimast.Node{}, fn.Parameters.Nodes...)
-		params[0] = contextParameter
-		return f.UpdateFunctionExpression(fn, fn.Modifiers(), fn.AsteriskToken, fn.Name(), fn.TypeParameters, f.NewNodeList(params), fn.Type, fn.FullSignature, prependToBody(fn.Body))
+		newParams := append([]*shimast.Node{}, fn.Parameters.Nodes...)
+		newParams[0] = contextParameter
+		return f.UpdateFunctionExpression(fn, fn.Modifiers(), fn.AsteriskToken, fn.Name(), fn.TypeParameters, f.NewNodeList(newParams), fn.Type, fn.FullSignature, prependToBody(fn.Body))
 	}
 	return visited
 }
 
 func (t *fileTransformer) rewriteCallExpression(f *shimast.NodeFactory, state *emitRunState, origCall, vCall *shimast.CallExpression, rerootedSpan bool) *shimast.Node {
-	if updated := t.buildDefineModuleMetadata(f, state, origCall, vCall); updated != nil {
+	if updated := t.buildDefineModuleMetadata(f, origCall, vCall); updated != nil {
 		return updated
+	}
+	if rerootedSpan {
+		if !state.processed[origCall] && !containsOptionalChain(origCall.AsNode()) {
+			if updated := t.buildSpanRewrite(f, state, origCall, vCall, true); updated != nil {
+				return updated
+			}
+		}
+		// Unconditionally re-root calls belonging to a rewritten destructured
+		// parameter so a declined lowering never leaves an unbound `span(...)`.
+		return f.UpdateCallExpression(
+			vCall,
+			propAccess(f, ident(f, generatedContextName), "span"),
+			vCall.QuestionDotToken,
+			vCall.TypeArguments,
+			vCall.Arguments,
+			vCall.Flags,
+		)
 	}
 	if state.processed[origCall] || containsOptionalChain(origCall.AsNode()) {
 		return nil
 	}
-	if updated := t.buildSpanRewrite(f, origCall, vCall, rerootedSpan); updated != nil {
+	if updated := t.buildSpanRewrite(f, state, origCall, vCall, false); updated != nil {
 		return updated
 	}
 	if updated := t.buildTaskLine(f, origCall, vCall); updated != nil {
 		return updated
 	}
-	if updated := t.buildChainLine(f, state, origCall, vCall, logMethods, t.isProvenLogReceiver, true); updated != nil {
+	if updated := t.buildEntryLine(f, state, origCall, vCall, logMethods, t.isProvenLogReceiver, true); updated != nil {
 		return updated
 	}
-	if updated := t.buildChainLine(f, state, origCall, vCall, resultMethods, t.isResultReceiver, false); updated != nil {
+	if updated := t.buildEntryLine(f, state, origCall, vCall, resultMethods, t.isResultReceiver, false); updated != nil {
 		return updated
 	}
-	if updated := t.buildChainLine(f, state, origCall, vCall, blockedMethods, t.isBlockedReceiver, false); updated != nil {
+	if updated := t.buildEntryLine(f, state, origCall, vCall, blockedMethods, t.isBlockedReceiver, false); updated != nil {
 		return updated
 	}
 	return nil
 }
 
-func (t *fileTransformer) buildDefineModuleMetadata(f *shimast.NodeFactory, state *emitRunState, origCall, vCall *shimast.CallExpression) *shimast.Node {
+func (t *fileTransformer) buildDefineModuleMetadata(f *shimast.NodeFactory, origCall, vCall *shimast.CallExpression) *shimast.Node {
 	_, name := calleeNames(origCall)
 	if name != "defineModule" || len(vCall.Arguments.Nodes) == 0 {
 		return nil
@@ -765,15 +855,6 @@ func (t *fileTransformer) buildDefineModuleMetadata(f *shimast.NodeFactory, stat
 		return nil
 	}
 	obj := arg.AsObjectLiteralExpression()
-	if state.seenDefineModule {
-		// Panic, not os.Exit: this package is linked into a compiler host it
-		// shares with sibling transform plugins, and an exit would kill that
-		// host — and every sibling's emit — without a word on any channel the
-		// host can report through.
-		panic(fmt.Sprintf("%s: invariant violation: %s contains multiple defineModule() declarations",
-			PluginName, string(t.file.FileName())))
-	}
-	state.seenDefineModule = true
 	for _, prop := range obj.Properties.Nodes {
 		if prop.Kind == shimast.KindPropertyAssignment && prop.Name() != nil && shimast.NodeText(prop.Name()) == "metadata" {
 			return nil
@@ -782,22 +863,22 @@ func (t *fileTransformer) buildDefineModuleMetadata(f *shimast.NodeFactory, stat
 	gitSha := gitLastCommit(string(t.file.FileName()), t.cwd)
 	pkgName, pkgFile := nearestPackage(string(t.file.FileName()))
 	metaProps := []*shimast.Node{
-		f.NewPropertyAssignment(nil, ident("git_sha"), nil, nil, str(gitSha)),
-		f.NewPropertyAssignment(nil, ident("package_name"), nil, nil, str(pkgName)),
-		f.NewPropertyAssignment(nil, ident("package_file"), nil, nil, str(pkgFile)),
+		f.NewPropertyAssignment(nil, ident(f, "git_sha"), nil, nil, str(f, gitSha)),
+		f.NewPropertyAssignment(nil, ident(f, "package_name"), nil, nil, str(f, pkgName)),
+		f.NewPropertyAssignment(nil, ident(f, "package_file"), nil, nil, str(f, pkgFile)),
 	}
 	metaObj := f.NewObjectLiteralExpression(f.NewNodeList(metaProps), true)
-	metadata := f.NewPropertyAssignment(nil, ident("metadata"), nil, nil, metaObj)
+	metadata := f.NewPropertyAssignment(nil, ident(f, "metadata"), nil, nil, metaObj)
 	newObj := f.UpdateObjectLiteralExpression(obj, f.NewNodeList(append([]*shimast.Node{metadata}, obj.Properties.Nodes...)), obj.MultiLine)
 	newArgs := append([]*shimast.Node{}, vCall.Arguments.Nodes...)
 	newArgs[0] = newObj
 	return f.UpdateCallExpression(vCall, vCall.Expression, vCall.QuestionDotToken, vCall.TypeArguments, f.NewNodeList(newArgs), vCall.Flags)
 }
 
-func (t *fileTransformer) buildSpanRewrite(f *shimast.NodeFactory, origCall, vCall *shimast.CallExpression, rerooted bool) *shimast.Node {
+func (t *fileTransformer) buildSpanRewrite(f *shimast.NodeFactory, state *emitRunState, origCall, vCall *shimast.CallExpression, rerooted bool) *shimast.Node {
 	recv, name := calleeNames(origCall)
 	if rerooted {
-		recv, name = ident(generatedContextName), "span"
+		recv, name = ident(f, generatedContextName), "span"
 	}
 	if name != "span" || recv == nil || len(origCall.Arguments.Nodes) < 2 || len(vCall.Arguments.Nodes) < 2 || len(vCall.Arguments.Nodes) > 10 {
 		return nil
@@ -822,18 +903,18 @@ func (t *fileTransformer) buildSpanRewrite(f *shimast.NodeFactory, origCall, vCa
 	methodName := fmt.Sprintf("span%d", len(rest))
 	nameOperand := nameArg
 	if staticID := t.staticSpanNameIDs[origCall]; staticID != 0 {
-		nameOperand = t.staticVocabularyOperand(staticID)
+		nameOperand = t.staticVocabularyOperand(f, state, staticID)
 	}
-	plan := propAccess(opOrFn, "callsitePlan")
-	fnOperand := propAccess(opOrFn, "fn")
+	plan := propAccess(f, opOrFn, "callsitePlan")
+	fnOperand := propAccess(f, opOrFn, "fn")
 	if isPlainFunction {
-		plan = propAccess(recv, "_physicalLayoutPlan")
+		plan = propAccess(f, recv, "_physicalLayoutPlan")
 		fnOperand = opOrFn
 	}
-	childCtx := callExpr(propAccess(plan, "newCtx0"), []*shimast.Node{recv})
-	newArgs := []*shimast.Node{num(line), nameOperand, childCtx, plan, fnOperand}
+	childCtx := callExpr(f, propAccess(f, plan, "newCtx0"), []*shimast.Node{recv})
+	newArgs := []*shimast.Node{num(f, line), nameOperand, childCtx, plan, fnOperand}
 	newArgs = append(newArgs, rest...)
-	return f.UpdateCallExpression(vCall, propAccess(recv, methodName), vCall.QuestionDotToken, vCall.TypeArguments, f.NewNodeList(newArgs), vCall.Flags)
+	return f.UpdateCallExpression(vCall, propAccess(f, recv, methodName), vCall.QuestionDotToken, vCall.TypeArguments, f.NewNodeList(newArgs), vCall.Flags)
 }
 
 func (t *fileTransformer) buildTaskLine(f *shimast.NodeFactory, origCall, vCall *shimast.CallExpression) *shimast.Node {
@@ -844,87 +925,108 @@ func (t *fileTransformer) buildTaskLine(f *shimast.NodeFactory, origCall, vCall 
 	if origCall.Arguments.Nodes[0].Kind != shimast.KindStringLiteral {
 		return nil
 	}
-	newArgs := append(append([]*shimast.Node{}, vCall.Arguments.Nodes...), num(t.lineOf(origCall.AsNode())))
+	newArgs := append(append([]*shimast.Node{}, vCall.Arguments.Nodes...), num(f, t.lineOf(origCall.AsNode())))
 	return f.UpdateCallExpression(vCall, vCall.Expression, vCall.QuestionDotToken, vCall.TypeArguments, f.NewNodeList(newArgs), vCall.Flags)
 }
 
-func (t *fileTransformer) buildChainLine(f *shimast.NodeFactory, state *emitRunState, origCall, vCall *shimast.CallExpression, methods map[string]bool, receiverOK func(*shimast.Node) bool, checkTemplates bool) *shimast.Node {
+// buildEntryLine rewrites a matched log, result, or blocked entry call at its
+// own node during the post-order walk: substituting `_<level>Template(vocab)`
+// when a static template ID is registered and appending `.line(N)` unless the
+// entry's own fluent suffix already carries `.line(...)`. Trailing fluent links
+// (including subsequent chained log entries such as `ctx.log.info('a').warn('b')`)
+// naturally wrap the returned expression on ascent.
+func (t *fileTransformer) buildEntryLine(
+	f *shimast.NodeFactory,
+	state *emitRunState,
+	origCall, vCall *shimast.CallExpression,
+	methods map[string]bool,
+	receiverOK func(*shimast.Node) bool,
+	checkTemplates bool,
+) *shimast.Node {
 	if state.processed[origCall] || containsOptionalChain(origCall.AsNode()) {
 		return nil
 	}
-	if parent := origCall.AsNode().Parent; parent != nil && parent.Kind == shimast.KindPropertyAccessExpression {
-		if gp := parent.Parent; gp != nil && gp.Kind == shimast.KindCallExpression &&
-			gp.AsCallExpression().Expression == parent {
-			return nil
-		}
-	}
-	target, trailing := findChainTarget(origCall, methods, receiverOK)
-	templateID := globalVocabularyID(0)
-	if checkTemplates {
-		if templateTarget, templateTrailing, id := findTemplateLogInChain(origCall, t.staticLogIDs); templateTarget != nil {
-			target, trailing, templateID = templateTarget, templateTrailing, id
-		}
-	}
-	if target == nil {
+	origExpr := origCall.Expression
+	if origExpr == nil || origExpr.Kind != shimast.KindPropertyAccessExpression {
 		return nil
 	}
-	hasLine := chainHasLine(origCall)
+	origPA := origExpr.AsPropertyAccessExpression()
+	name := shimast.NodeText(origPA.Name())
+	templateID := globalVocabularyID(0)
+	if checkTemplates {
+		templateID = t.staticLogIDs[origCall]
+	}
+	if templateID == 0 && !(methods[name] && (receiverOK == nil || receiverOK(origPA.Expression))) {
+		return nil
+	}
+	var stopMethods map[string]bool
+	if checkTemplates {
+		stopMethods = logMethods
+	}
+	hasLine := entryHasTrailingLine(origCall, stopMethods)
 	if hasLine && templateID == 0 {
 		return nil
 	}
-	line := t.lineOf(target.AsNode())
-	// Mirror the chain depth onto vCall so already-visited nested expressions
-	// (such as typia calls or nested spans inside arguments) are preserved.
-	// Fail closed rather than substituting pre-transform AST nodes if a prior
-	// transform reshaped the call chain.
-	vTarget := vCall
-	vTrailing := make([]chainLink, len(trailing))
-	for i := len(trailing) - 1; i >= 0; i-- {
-		if vTarget.Expression == nil || vTarget.Expression.Kind != shimast.KindPropertyAccessExpression {
-			return nil
-		}
-		pa := vTarget.Expression.AsPropertyAccessExpression()
-		vTrailing[i] = chainLink{name: shimast.NodeText(pa.Name()), args: vTarget.Arguments.Nodes}
-		if pa.Expression == nil || pa.Expression.Kind != shimast.KindCallExpression {
-			return nil
-		}
-		vTarget = pa.Expression.AsCallExpression()
-	}
-	innerExpression := vTarget.Expression
-	innerArguments := vTarget.Arguments
+	line := t.lineOf(origCall.AsNode())
+	inner := vCall.AsNode()
 	if templateID != 0 {
-		if vTarget.Expression == nil || vTarget.Expression.Kind != shimast.KindPropertyAccessExpression {
+		if vCall.Expression == nil || vCall.Expression.Kind != shimast.KindPropertyAccessExpression {
 			return nil
 		}
-		pa := vTarget.Expression.AsPropertyAccessExpression()
-		innerExpression = propAccess(pa.Expression, "_"+shimast.NodeText(pa.Name())+"Template")
-		innerArguments = f.NewNodeList([]*shimast.Node{t.staticVocabularyOperand(templateID)})
+		vPA := vCall.Expression.AsPropertyAccessExpression()
+		innerExpr := propAccess(f, vPA.Expression, "_"+shimast.NodeText(vPA.Name())+"Template")
+		innerArgs := f.NewNodeList([]*shimast.Node{t.staticVocabularyOperand(f, state, templateID)})
+		inner = f.UpdateCallExpression(vCall, innerExpr, vCall.QuestionDotToken, vCall.TypeArguments, innerArgs, vCall.Flags)
 	}
-	inner := f.NewCallExpression(innerExpression, nil, vTarget.TypeArguments, innerArguments, shimast.NodeFlagsNone)
-	state.processed[inner.AsCallExpression()] = true
-	state.processed[origCall] = true
-	var rebuilt *shimast.Node
 	if hasLine {
-		rebuilt = inner
-	} else {
-		rebuilt = callExpr(propAccess(inner, "line"), []*shimast.Node{num(line)})
+		return inner
 	}
-	for _, link := range vTrailing {
-		rebuilt = callExpr(propAccess(rebuilt, link.name), f.NewNodeList(link.args).Nodes)
-	}
-	rc := rebuilt.AsCallExpression()
-	return f.UpdateCallExpression(vCall, rc.Expression, vCall.QuestionDotToken, vCall.TypeArguments, rc.Arguments, vCall.Flags)
+	return callExpr(f, propAccess(f, inner, "line"), []*shimast.Node{num(f, line)})
 }
 
-func (t *fileTransformer) staticVocabularyOperand(id globalVocabularyID) *shimast.Node {
-	if id == 0 || t.vocabularyBinding == nil {
+// entryHasTrailingLine reports whether origCall already has a `.line(...)` call
+// in its own fluent suffix before any subsequent chained entry method in
+// stopMethods or an optional-chaining boundary.
+func entryHasTrailingLine(origCall *shimast.CallExpression, stopMethods map[string]bool) bool {
+	cur := origCall.AsNode()
+	for cur != nil {
+		parent := cur.Parent
+		if parent == nil || parent.Kind != shimast.KindPropertyAccessExpression {
+			return false
+		}
+		pa := parent.AsPropertyAccessExpression()
+		if pa.Expression != cur || pa.QuestionDotToken != nil {
+			return false
+		}
+		gp := parent.Parent
+		if gp == nil || gp.Kind != shimast.KindCallExpression {
+			return false
+		}
+		gpCall := gp.AsCallExpression()
+		if gpCall.Expression != parent || gpCall.QuestionDotToken != nil {
+			return false
+		}
+		linkName := shimast.NodeText(pa.Name())
+		if linkName == "line" {
+			return true
+		}
+		if stopMethods != nil && stopMethods[linkName] {
+			return false
+		}
+		cur = gp
+	}
+	return false
+}
+
+func (t *fileTransformer) staticVocabularyOperand(f *shimast.NodeFactory, state *emitRunState, id globalVocabularyID) *shimast.Node {
+	if id == 0 || state == nil || state.vocabularyBinding == nil {
 		panic("static vocabulary operand requested before registration")
 	}
 	ordinal, exists := t.vocabularyOrdinals[id]
 	if !exists {
 		panic("static vocabulary id missing from source-file fragment")
 	}
-	return factory.NewElementAccessExpression(t.vocabularyBinding, nil, num(ordinal), shimast.NodeFlagsNone)
+	return f.NewElementAccessExpression(state.vocabularyBinding, nil, num(f, ordinal), shimast.NodeFlagsNone)
 }
 
 // lineOf returns the 1-based line of a node's trivia-skipped start position
@@ -1035,73 +1137,4 @@ func nearestPackage(filePath string) (name, relFile string) {
 		dir = filepath.Dir(dir)
 	}
 	return "unknown", filepath.Base(filePath)
-}
-
-// findTemplateLogInChain locates a previously analyzed literal call while
-// preserving the same receiver-to-outer fluent link order as findChainTarget.
-func findTemplateLogInChain(call *shimast.CallExpression, ids map[*shimast.CallExpression]globalVocabularyID) (*shimast.CallExpression, []chainLink, globalVocabularyID) {
-	var trailing []chainLink
-	current := call
-	for {
-		if id := ids[current]; id != 0 {
-			return current, trailing, id
-		}
-		expr := current.Expression
-		if expr.Kind != shimast.KindPropertyAccessExpression {
-			return nil, nil, 0
-		}
-		pa := expr.AsPropertyAccessExpression()
-		trailing = append([]chainLink{{name: shimast.NodeText(pa.Name()), args: current.Arguments.Nodes}}, trailing...)
-		if pa.Expression.Kind != shimast.KindCallExpression {
-			return nil, nil, 0
-		}
-		current = pa.Expression.AsCallExpression()
-	}
-}
-
-type chainLink struct {
-	name string
-	args []*shimast.Node
-}
-
-// findChainTarget walks receiver-wards from `call` looking for the first
-// method whose name is in `methods` (and whose receiver passes receiverOK),
-// collecting the trailing links crossed on the way.
-func findChainTarget(call *shimast.CallExpression, methods map[string]bool, receiverOK func(*shimast.Node) bool) (*shimast.CallExpression, []chainLink) {
-	var trailing []chainLink
-	current := call
-	for {
-		expr := current.Expression
-		if expr.Kind != shimast.KindPropertyAccessExpression {
-			return nil, nil
-		}
-		pa := expr.AsPropertyAccessExpression()
-		name := shimast.NodeText(pa.Name())
-		if methods[name] && (receiverOK == nil || receiverOK(pa.Expression)) {
-			return current, trailing
-		}
-		trailing = append([]chainLink{{name: name, args: current.Arguments.Nodes}}, trailing...)
-		if pa.Expression.Kind != shimast.KindCallExpression {
-			return nil, nil
-		}
-		current = pa.Expression.AsCallExpression()
-	}
-}
-
-func chainHasLine(call *shimast.CallExpression) bool {
-	current := call
-	for {
-		expr := current.Expression
-		if expr.Kind != shimast.KindPropertyAccessExpression {
-			return false
-		}
-		pa := expr.AsPropertyAccessExpression()
-		if shimast.NodeText(pa.Name()) == "line" {
-			return true
-		}
-		if pa.Expression.Kind != shimast.KindCallExpression {
-			return false
-		}
-		current = pa.Expression.AsCallExpression()
-	}
 }

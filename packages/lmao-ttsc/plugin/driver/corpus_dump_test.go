@@ -95,12 +95,9 @@ export function defineModule(definition: Record<string, unknown>): unknown;
 const corpusImportLine = "import { defineModule, defineOp, defineOps, op, task, Op, OpGroup, SpanContext, SpanFn, TaskContext } from '@smoothbricks/lmao';\n"
 
 // transformCorpusEntry runs the whole-program collect + transform pipeline over
-// one corpus source and returns the printed output. It shares the tsgo mutex
-// with runTemplateFixture: printer/program emit is not concurrency-safe.
+// one corpus source and returns the printed output.
 func transformCorpusEntry(t *testing.T, body string) string {
 	t.Helper()
-	tsgoTestMu.Lock()
-	defer tsgoTestMu.Unlock()
 	root := t.TempDir()
 	inputPath := filepath.Join(root, "input.ts")
 	declarationDir := filepath.Join(root, "node_modules", "@smoothbricks", "lmao")

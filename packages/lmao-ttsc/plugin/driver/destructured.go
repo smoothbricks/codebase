@@ -13,23 +13,19 @@ const generatedContextName = "__ctx"
 // binding pattern binding `span`, proven safe to re-root onto a named context
 // parameter.
 //
-// The pattern node is REUSED as the residual declaration's binding name rather
-// than rebuilt: that is what preserves aliases, defaults, and nested bindings
-// verbatim, with no reconstruction to get wrong. The parameter node itself is
-// replaced, because a ParameterDeclaration's name is not assignable.
+// EmitTransform rebuilds the residual binding pattern from the visited parameter
+// pattern minus `spanEl`, so aliases, defaults, nested bindings, and any prior
+// sibling transforms inside them survive.
 type destructuredRewrite struct {
 	fn      *shimast.Node             // arrow function or function expression
-	params  *shimast.ParameterList    // its parameter list; slot 0 is the pattern
 	pattern *shimast.Node             // the object binding pattern being replaced
-	body    *shimast.Node             // block or concise expression body
 	spanEl  *shimast.Node             // the binding element that bound `span`
 	calls   []*shimast.CallExpression // bare span(...) calls to re-root
 }
 
 // collectDestructuredRewrites finds every function literal whose destructured
 // context can be re-rooted. Checker queries happen here, over the untouched
-// parse tree, because the mutation pass runs after synthesized nodes exist and
-// the tsgo checker panics on their -1 positions.
+// parse tree, during ApplyProgram/CheckProgram before any emit transform runs.
 //
 // The preflight is all-or-nothing per function: a mixed rewrite would change
 // destructuring semantics, so any single unprovable use declines the whole
@@ -132,9 +128,7 @@ func (t *fileTransformer) analyzeDestructuredContext(fn *shimast.Node) (destruct
 	}
 	return destructuredRewrite{
 		fn:      fn,
-		params:  params,
 		pattern: pattern,
-		body:    body,
 		spanEl:  spanElement,
 		calls:   uses.calls,
 	}, true
@@ -202,6 +196,12 @@ func (u *destructuredUses) scan(node *shimast.Node) {
 	if node.Kind == shimast.KindCallExpression {
 		call := node.AsCallExpression()
 		if call.Expression.Kind == shimast.KindIdentifier && shimast.NodeText(call.Expression) == u.local {
+			// Optional calls (`span?.(...)`) must not be stripped of `?.` or left
+			// referring to an unbound `span`; decline the whole function literal.
+			if containsOptionalChain(call.AsNode()) {
+				u.escaped = true
+				return
+			}
 			u.calls = append(u.calls, call)
 			// The callee is accounted for; the arguments still are not, so an
 			// argument that passes the local along still escapes.
