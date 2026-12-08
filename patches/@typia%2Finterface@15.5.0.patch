@@ -21,7 +21,7 @@ index 0000000000000000000000000000000000000000..73975acbe19dc6c227557019276413d4
 +  exports_tags as tags
 +};
 diff --git a/package.json b/package.json
-index 3deda7bae34b0343a6662305aeec94074344f4de..9861a473b12ef0bfea7788a6d44c24785e00c03a 100644
+index 8c9534115162f46c8e731afd70b178b2ce1705ae..2c58274be4c989689d3b9acf12dbb31211e8ec83 100644
 --- a/package.json
 +++ b/package.json
 @@ -7,6 +7,7 @@

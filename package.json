@@ -12,30 +12,30 @@
     "node": ">=26.0.0"
   },
   "devDependencies": {
-    "@nx/eslint": "24.0.6",
-    "@nx/expo": "24.0.6",
-    "@nx/js": "24.0.6",
+    "@nx/eslint": "24.1.1",
+    "@nx/expo": "24.1.1",
+    "@nx/js": "24.1.1",
     "@smoothbricks/nx-plugin": "workspace:*",
-    "@swc-node/register": "1.12.0",
-    "@swc/core": "1.15.43",
-    "@swc/helpers": "0.5.23",
+    "@swc-node/register": "1.12.1",
+    "@swc/core": "1.16.30",
+    "@swc/helpers": "0.5.24",
     "@types/bun": "1.4.5",
     "@types/node": "catalog:",
-    "@typescript-eslint/eslint-plugin": "^8.74.0",
-    "@typescript-eslint/parser": "^8.74.0",
+    "@typescript-eslint/eslint-plugin": "^8.75.0",
+    "@typescript-eslint/parser": "^8.75.0",
     "@typescript/native": "npm:typescript@^7.0.2",
     "astro-eslint-parser": "^1.2.2",
-    "eslint": "^10.15.0",
+    "eslint": "^10.16.0",
     "eslint-stdout": "workspace:*",
     "jiti": "^2.7.0",
     "mitata": "^1.0.34",
-    "npm-packlist": "11.3.0",
-    "nx": "24.0.6",
-    "tslib": "^2.8.1",
-    "ttsc": "0.38.1",
+    "npm-packlist": "11.3.2",
+    "nx": "24.1.1",
+    "tslib": "^2.9.1",
+    "ttsc": "0.39.3",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.74.0",
-    "typia": "15.4.1",
+    "typescript-eslint": "^8.75.0",
+    "typia": "15.5.0",
     "verdaccio": "6.8.0"
   },
   "scripts": {
@@ -69,7 +69,7 @@
     "tooling"
   ],
   "catalog": {
-    "@types/node": "^26.6.6"
+    "@types/node": "^26.6.11"
   },
   "nx": {
     "includedScripts": [],
@@ -332,19 +332,17 @@
     "name": "@smoothbricks/codebase"
   },
   "patchedDependencies": {
-    "@uwdata/flechette@2.7.0": "patches/@uwdata%2Fflechette@2.7.0.patch",
+    "@uwdata/flechette@2.8.1": "patches/@uwdata%2Fflechette@2.8.1.patch",
     "@conloca/content-api@0.1.16": "patches/@conloca%2Fcontent-api@0.1.16.patch",
     "@conloca/astro-cms@0.1.16": "patches/@conloca%2Fastro-cms@0.1.16.patch",
-    "nx@24.0.6": "patches/nx@24.0.6.patch",
-    "@nx/js@24.0.6": "patches/@nx%2Fjs@24.0.6.patch",
-    "ttsc@0.38.1": "patches/ttsc@0.38.1.patch",
-    "typia@15.4.1": "patches/typia@15.4.1.patch",
-    "@typia/interface@15.4.1": "patches/@typia%2Finterface@15.4.1.patch"
+    "nx@24.1.1": "patches/nx@24.1.1.patch",
+    "ttsc@0.39.3": "patches/ttsc@0.39.3.patch",
+    "typia@15.5.0": "patches/typia@15.5.0.patch",
+    "@typia/interface@15.5.0": "patches/@typia%2Finterface@15.5.0.patch"
   },
   "overrides": {
-    "typia": "15.4.1",
-    "@nx/js": "24.0.6",
-    "nx": "24.0.6"
+    "typia": "15.5.0",
+    "nx": "24.1.1"
   },
   "trustedDependencies": [
     "esbuild",

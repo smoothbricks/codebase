@@ -21,6 +21,7 @@ const DEPENDENCY_TASK = new Map([
   ['23.2.1', (taskId) => taskId],
   ['24.0.3', (edge) => edge.id],
   ['24.0.6', (edge) => edge.id],
+  ['24.1.1', (edge) => edge.id],
 ]);
 const nxVersion = requireNx('nx/package.json').version;
 const dependencyTask = DEPENDENCY_TASK.get(nxVersion);

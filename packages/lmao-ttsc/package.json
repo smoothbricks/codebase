@@ -45,8 +45,8 @@
     "!**/*.tsbuildinfo"
   ],
   "dependencies": {
-    "@ttsc/unplugin": "0.38.1",
-    "ttsc": "0.38.1",
+    "@ttsc/unplugin": "0.39.3",
+    "ttsc": "0.39.3",
     "typescript": "^6.0.3"
   },
   "devDependencies": {

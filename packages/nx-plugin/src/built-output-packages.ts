@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type {
   CreateDependenciesContext,
@@ -6,12 +6,10 @@ import type {
   ProjectGraphExternalNode,
   RawProjectGraphDependency,
 } from 'nx/src/devkit-exports.js';
-import { hashArray } from 'nx/src/hasher/file-hasher.js';
-import { readBunLockFile } from 'nx/src/plugins/js/lock-file/bun-parser.js';
+import { readLockFile } from 'nx/src/plugins/js/lock-file/lock-file-snapshot.js';
 import { getLockFileDependencies, getLockFileName, getLockFileNodes } from 'nx/src/plugins/js/lock-file/lock-file.js';
 import { jsPluginConfig } from 'nx/src/plugins/js/utils/config.js';
 import { detectPackageManager, type PackageManager } from 'nx/src/utils/package-manager.js';
-import { nxVersion } from 'nx/src/utils/versions.js';
 import { isRecord } from './type-guards.js';
 
 /**
@@ -68,10 +66,13 @@ function readLockfile(context: CreateNodesContextV2): LockfileRead {
   const lockFile = getLockFileName(packageManager);
   const path = join(context.workspaceRoot, lockFile);
   if (!existsSync(path)) throw new Error(`builtOutputPackages names packages, but ${path} does not exist`);
-  const contents = packageManager === 'bun' ? readBunLockFile(path) : readFileSync(path, 'utf-8');
-  const hash = hashArray([nxVersion, contents]);
-  if (packageManager !== 'bun' && published?.hash === hash) return published;
-  const { nodes, keyMap } = getLockFileNodes(packageManager, lockFile, contents, hash, context);
+  const {
+    lockFileContents: contents,
+    lockFileHash: hash,
+    bunPatchFileHashes,
+  } = readLockFile(context.workspaceRoot, packageManager, lockFile);
+  if (published?.hash === hash) return published;
+  const { nodes, keyMap } = getLockFileNodes(packageManager, lockFile, contents, hash, context, bunPatchFileHashes);
   return { packageManager, lockFile, contents, hash, nodes, keyMap };
 }
 

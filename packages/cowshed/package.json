@@ -1530,7 +1530,7 @@
   },
   "dependencies": {
     "@smoothbricks/nx-cache-server": "workspace:*",
-    "typia": "15.4.1"
+    "typia": "15.5.0"
   },
   "devDependencies": {
     "@napi-rs/cli": "3.7.3",
@@ -1538,7 +1538,7 @@
     "@smoothbricks/lmao": "workspace:*",
     "@smoothbricks/validation": "workspace:*",
     "@types/node": "catalog:",
-    "nx": "24.0.6",
+    "nx": "24.1.1",
     "typescript": "^6.0.3"
   },
   "description": "Warm git workspaces: instant isolated copy-on-write workspaces with layered sandboxing (CLI, Rust API, NAPI bindings)",

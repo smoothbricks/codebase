@@ -1,8 +1,8 @@
 diff --git a/dist/bin/init-local.js b/dist/bin/init-local.js
-index ac51bea65cfbf2de2cb15ff1783ee5495112d4bb..9464e9febe94a2040ca4f90083307739c7844d01 100644
+index dca8a6e10a7d98084b4777ea4c397d2e4648dc84..e21b63e8d773c9b58f3f68259d9f3867b7c79ce3 100644
 --- a/dist/bin/init-local.js
 +++ b/dist/bin/init-local.js
-@@ -31,8 +31,9 @@ async function initLocal(workspace) {
+@@ -32,8 +32,9 @@ async function initLocal(workspace) {
              handleAngularCLIFallbacks(workspace);
              return;
          }
@@ -15,7 +15,7 @@ index ac51bea65cfbf2de2cb15ff1783ee5495112d4bb..9464e9febe94a2040ca4f90083307739
                  await ensureNxConsoleInstalledViaDaemon();
              }
 diff --git a/dist/bin/nx.js b/dist/bin/nx.js
-index 64ff769b951345f150f6984ade1d2b674cb11d99..9cbd346d8cfd92fc2f3eaa0b533ef5abebe8e9fc 100755
+index 153fe711d605fea58fdf470bab3ca0f98ae4a270..896eb50393fdd41de962427f03b6fe1379f1941c 100755
 --- a/dist/bin/nx.js
 +++ b/dist/bin/nx.js
 @@ -9,9 +9,15 @@ if (process.env.FORCE_COLOR === '0') {
@@ -34,7 +34,7 @@ index 64ff769b951345f150f6984ade1d2b674cb11d99..9cbd346d8cfd92fc2f3eaa0b533ef5ab
  const pc = tslib_1.__importStar(require("picocolors"));
  const output_1 = require("../src/utils/output");
  const installation_directory_1 = require("../src/utils/installation-directory");
-@@ -36,6 +42,10 @@ async function main() {
+@@ -37,6 +43,10 @@ async function main() {
      // user's command line.
      if (process.env.NX_COMPLETE) {
          try {
@@ -45,7 +45,7 @@ index 64ff769b951345f150f6984ade1d2b674cb11d99..9cbd346d8cfd92fc2f3eaa0b533ef5ab
              perf_hooks_1.performance.mark('init-local');
              const { tryValueCompletion } = await import('nx/src/command-line/completion/value-completions');
              if (tryValueCompletion())
-@@ -52,6 +62,13 @@ async function main() {
+@@ -53,6 +63,13 @@ async function main() {
          }
          return;
      }
@@ -59,7 +59,7 @@ index 64ff769b951345f150f6984ade1d2b674cb11d99..9cbd346d8cfd92fc2f3eaa0b533ef5ab
      if (process.argv[2] !== 'report' &&
          process.argv[2] !== '--version' &&
          process.argv[2] !== '--help' &&
-@@ -148,6 +165,23 @@ async function main() {
+@@ -143,6 +160,23 @@ async function main() {
          }
      }
  }
@@ -110,7 +110,7 @@ index 237830c6863aa8c5bdab8c4794c6fc9f1e4a48b5..857a97118d646f25f61696b2db672de5
          const pid = await daemonClient.startInBackground();
          output_1.output.log({
 diff --git a/dist/src/config/workspace-json-project-json.d.ts b/dist/src/config/workspace-json-project-json.d.ts
-index 19008ba3584074369ad6a965585eaac0aaf647be..1dbb9cf2101fc329108b32e434412b3f3acbb6b0 100644
+index f43bb7057bdef500ca35802c0af7f9776b42aab7..357b6271832001c6f54e3ac2ddd3f9418270e390 100644
 --- a/dist/src/config/workspace-json-project-json.d.ts
 +++ b/dist/src/config/workspace-json-project-json.d.ts
 @@ -256,6 +256,11 @@ export interface TargetDependencyConfig {
@@ -421,10 +421,10 @@ index d7ee773807a7d25214be89c5536c86a8e6589a44..fa08b44690e853ae7ff829115e75fd78
      setNxConsolePreferenceAndInstall(preference: boolean): Promise<SetNxConsolePreferenceAndInstallResponse>;
      getConfigureAiAgentsStatus(): Promise<ConfigureAiAgentsStatusResponse>;
 diff --git a/dist/src/daemon/client/client.js b/dist/src/daemon/client/client.js
-index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d49640483673f 100644
+index 254e364999e993789bb077f6e86a5d6b72585b24..04a36708afe1a1a462a3e0e07c7800bf6a4d716a 100644
 --- a/dist/src/daemon/client/client.js
 +++ b/dist/src/daemon/client/client.js
-@@ -40,9 +40,7 @@ const get_sync_generator_changes_1 = require("../message-types/get-sync-generato
+@@ -39,9 +39,7 @@ const get_sync_generator_changes_1 = require("../message-types/get-sync-generato
  const hash_glob_1 = require("../message-types/hash-glob");
  const nx_console_1 = require("../message-types/nx-console");
  const register_project_graph_listener_1 = require("../message-types/register-project-graph-listener");
@@ -434,7 +434,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
  const update_workspace_context_1 = require("../message-types/update-workspace-context");
  const tmp_dir_1 = require("../tmp-dir");
  const socket_utils_1 = require("../socket-utils");
-@@ -56,6 +54,8 @@ var DaemonStatus;
+@@ -55,6 +53,8 @@ var DaemonStatus;
      DaemonStatus[DaemonStatus["DISCONNECTED"] = 1] = "DISCONNECTED";
      DaemonStatus[DaemonStatus["CONNECTED"] = 2] = "CONNECTED";
  })(DaemonStatus || (exports.DaemonStatus = DaemonStatus = {}));
@@ -443,7 +443,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
  const WAIT_FOR_SERVER_CONFIG = {
      delayMs: 10,
      maxAttempts: 6000, // 6000 * 10ms = 60 seconds
-@@ -107,6 +107,8 @@ class DaemonClient {
+@@ -106,6 +106,8 @@ class DaemonClient {
          this.projectGraphListenerFramingFailures = 0;
          this.projectGraphListenerCallbacks = new Map();
          this.envReflectionSent = false;
@@ -452,7 +452,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
          try {
              this.nxJson = (0, configuration_1.readNxJson)();
          }
-@@ -150,12 +152,55 @@ class DaemonClient {
+@@ -149,12 +151,55 @@ class DaemonClient {
                  });
                  this._enabled = false;
              }
@@ -508,7 +508,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
      reset() {
          this.rejectFileWatcherRegistrations(new Error('Daemon client reset'));
          this.socketMessenger?.close();
-@@ -192,6 +237,24 @@ class DaemonClient {
+@@ -191,6 +236,24 @@ class DaemonClient {
          this._daemonStatus = DaemonStatus.DISCONNECTED;
          this._daemonReadyFailed?.(err);
      }
@@ -533,7 +533,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
      getSocketPath() {
          const daemonProcessJson = (0, cache_1.readDaemonProcessJsonCache)();
          if (daemonProcessJson?.socketPath) {
-@@ -328,6 +391,7 @@ class DaemonClient {
+@@ -327,6 +390,7 @@ class DaemonClient {
                  // failure would otherwise leave this channel silent forever.
                  this.fileWatcherMessenger?.close();
              });
@@ -541,7 +541,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
              await this.sendFileWatcherRegistration(callbackId);
          })
              .catch((error) => {
-@@ -392,6 +456,48 @@ class DaemonClient {
+@@ -391,6 +455,48 @@ class DaemonClient {
              registration.reject(error);
          }
      }
@@ -590,7 +590,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
      async reconnectFileWatcher() {
          // Guard against concurrent reconnection attempts
          if (this.fileWatcherReconnecting) {
-@@ -483,6 +589,7 @@ class DaemonClient {
+@@ -482,6 +588,7 @@ class DaemonClient {
                  // not emit, so close explicitly to hand off to it.
                  this.fileWatcherMessenger?.close();
              });
@@ -598,7 +598,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
              // Re-register all stored configs
              for (const cfg of this.fileWatcherConfigs.values()) {
                  this.fileWatcherMessenger.sendMessage({
-@@ -559,6 +666,7 @@ class DaemonClient {
+@@ -558,6 +665,7 @@ class DaemonClient {
                  }
                  this.projectGraphListenerMessenger?.close();
              });
@@ -606,7 +606,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
              this.projectGraphListenerMessenger.sendMessage({
                  type: register_project_graph_listener_1.REGISTER_PROJECT_GRAPH_LISTENER,
              });
-@@ -659,6 +767,7 @@ class DaemonClient {
+@@ -658,6 +766,7 @@ class DaemonClient {
                  // not emit, so close explicitly to hand off to it.
                  this.projectGraphListenerMessenger?.close();
              });
@@ -614,7 +614,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
              // Re-register
              this.projectGraphListenerMessenger.sendMessage({
                  type: register_project_graph_listener_1.REGISTER_PROJECT_GRAPH_LISTENER,
-@@ -749,27 +858,6 @@ class DaemonClient {
+@@ -748,27 +857,6 @@ class DaemonClient {
          };
          return this.sendToDaemonViaQueue(message);
      }
@@ -642,7 +642,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
      getSyncGeneratorChanges(generators) {
          const message = {
              type: get_sync_generator_changes_1.GET_SYNC_GENERATOR_CHANGES,
-@@ -813,20 +901,6 @@ class DaemonClient {
+@@ -812,20 +900,6 @@ class DaemonClient {
          };
          return this.sendToDaemonViaQueue(message);
      }
@@ -663,7 +663,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
      getNxConsoleStatus() {
          const message = {
              type: nx_console_1.GET_NX_CONSOLE_STATUS,
-@@ -890,6 +964,9 @@ class DaemonClient {
+@@ -889,6 +963,9 @@ class DaemonClient {
          if (this._pluginWorkerConnectionLost) {
              throw this._pluginWorkerConnectionLost;
          }
@@ -673,7 +673,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
          if (this._daemonStatus == DaemonStatus.CONNECTED) {
              return;
          }
-@@ -915,6 +992,10 @@ class DaemonClient {
+@@ -914,6 +991,10 @@ class DaemonClient {
                      }
                  }
                  if (!probe.available) {
@@ -986,7 +986,7 @@ index 506026f3b4cc57e6ebc7df150fdf254eca503f57..87d17266b4f16fac5bcba02daa6d4964
   * The operating system refused the connection. Most often the socket belongs to
   * another user, which is the guarantee the owner-only socket directory buys —
 diff --git a/dist/src/daemon/client/daemon-environment.d.ts b/dist/src/daemon/client/daemon-environment.d.ts
-index 8e26fabee0312a273db08607758b25a8773e7660..23fb5bc139687cbc7cfde53cf2636ab524dbbdf4 100644
+index df38ec3c2bfdb3facd5635613e7f304e04fdcf47..0e5485e5d30275f840da1d826eee04f8dc793d2d 100644
 --- a/dist/src/daemon/client/daemon-environment.d.ts
 +++ b/dist/src/daemon/client/daemon-environment.d.ts
 @@ -3,7 +3,9 @@
@@ -1000,7 +1000,7 @@ index 8e26fabee0312a273db08607758b25a8773e7660..23fb5bc139687cbc7cfde53cf2636ab5
   */
  export declare function hashDaemonClientEnv(): string;
  export declare function getDaemonEnv(): NodeJS.ProcessEnv & {
-@@ -62,12 +64,40 @@ export declare function getAppliedDaemonClientEnv(): {
+@@ -66,12 +68,40 @@ export declare function getAppliedDaemonClientEnv(): {
   */
  export declare function applyDaemonEnvFromClient(newEnv: NodeJS.ProcessEnv): string[];
  /**
@@ -1048,10 +1048,10 @@ index 8e26fabee0312a273db08607758b25a8773e7660..23fb5bc139687cbc7cfde53cf2636ab5
  export declare function normalizeDaemonEnvironmentForGraph(env: NodeJS.ProcessEnv, platform?: NodeJS.Platform): NodeJS.ProcessEnv;
  export declare function getChangedEnvKeys(before: NodeJS.ProcessEnv, after: NodeJS.ProcessEnv): string[];
 diff --git a/dist/src/daemon/client/daemon-environment.js b/dist/src/daemon/client/daemon-environment.js
-index 19295c8b71ab433f35b959ded9b92e97bc40c724..bc2d816265ffba18676d113c8c5c4d35ab4e576a 100644
+index 1d71c667412b7421b645dc0a9e66cfe3bfe9135d..673aad9790f37ef440e5d9fdc404694306c384ec 100644
 --- a/dist/src/daemon/client/daemon-environment.js
 +++ b/dist/src/daemon/client/daemon-environment.js
-@@ -18,8 +18,11 @@ exports.getLiveClientBerryEnv = getLiveClientBerryEnv;
+@@ -18,9 +18,12 @@ exports.getLiveClientBerryEnv = getLiveClientBerryEnv;
  exports.adoptBerryBinFoldersOnPath = adoptBerryBinFoldersOnPath;
  const node_fs_1 = require("node:fs");
  const node_path_1 = require("node:path");
@@ -1059,11 +1059,12 @@ index 19295c8b71ab433f35b959ded9b92e97bc40c724..bc2d816265ffba18676d113c8c5c4d35
 +const path_1 = require("path");
  const file_hasher_1 = require("../../hasher/file-hasher");
  const owned_private_dir_1 = require("../../utils/owned-private-dir");
+ const perf_logging_mode_1 = require("../../utils/perf-logging-mode");
 +const workspace_root_1 = require("../../utils/workspace-root");
  const DAEMON_ENV_REQUIRED_SETTINGS = {
      NX_PROJECT_GLOB_CACHE: 'false',
      NX_CACHE_PROJECTS_CONFIG: 'false',
-@@ -257,7 +260,9 @@ function isExcludedEnvVar(key) {
+@@ -282,7 +285,9 @@ function isExcludedEnvVar(key) {
   * `getDaemonEnv` would send, minus the required settings the daemon pins
   * itself. Skipping those yields the same digest whether the process is a
   * daemon plugin worker (which has them set) or a daemonless one (which
@@ -1074,7 +1075,7 @@ index 19295c8b71ab433f35b959ded9b92e97bc40c724..bc2d816265ffba18676d113c8c5c4d35
   */
  function hashDaemonClientEnv() {
      const env = {};
-@@ -268,7 +273,7 @@ function hashDaemonClientEnv() {
+@@ -293,7 +298,7 @@ function hashDaemonClientEnv() {
          }
      }
      env.NX_LOAD_DOT_ENV_FILES = normalizedLoadDotEnvFiles();
@@ -1083,7 +1084,7 @@ index 19295c8b71ab433f35b959ded9b92e97bc40c724..bc2d816265ffba18676d113c8c5c4d35
  }
  /**
   * `NX_LOAD_DOT_ENV_FILES` as its meaning rather than its spelling. `run-command`
-@@ -403,35 +408,234 @@ function applyDaemonEnvFromClient(newEnv) {
+@@ -443,35 +448,234 @@ function applyDaemonEnvFromClient(newEnv) {
  }
  const BERRY_BIN_FOLDER_GRAPH_IDENTITY = '<YARN_BERRY_BIN_FOLDER>';
  /**
@@ -1265,14 +1266,7 @@ index 19295c8b71ab433f35b959ded9b92e97bc40c724..bc2d816265ffba18676d113c8c5c4d35
 -    const berryBinFolder = normalized.BERRY_BIN_FOLDER;
 -    if (!berryBinFolder) {
 -        return normalized;
-+    const windows = platform === 'win32';
-+    const paths = windows ? path_1.win32 : path_1.posix;
-+    const canonicalize = (value) => windows ? value.replaceAll('/', '\\').toLowerCase() : value;
-+    const scaffolding = new Set();
-+    if (normalized.BERRY_BIN_FOLDER) {
-+        scaffolding.add(canonicalize(normalized.BERRY_BIN_FOLDER));
-+        normalized.BERRY_BIN_FOLDER = BERRY_BIN_FOLDER_GRAPH_IDENTITY;
-     }
+-    }
 -    const pathKey = Object.keys(normalized).find((key) => key.toUpperCase() === 'PATH');
 -    if (pathKey && normalized[pathKey]) {
 -        const pathDelimiter = platform === 'win32' ? ';' : ':';
@@ -1281,6 +1275,14 @@ index 19295c8b71ab433f35b959ded9b92e97bc40c724..bc2d816265ffba18676d113c8c5c4d35
 -            return platform === 'win32'
 -                ? withPlatformSeparators.toLowerCase()
 -                : withPlatformSeparators;
++    const windows = platform === 'win32';
++    const paths = windows ? path_1.win32 : path_1.posix;
++    const canonicalize = (value) => windows ? value.replaceAll('/', '\\').toLowerCase() : value;
++    const scaffolding = new Set();
++    if (normalized.BERRY_BIN_FOLDER) {
++        scaffolding.add(canonicalize(normalized.BERRY_BIN_FOLDER));
++        normalized.BERRY_BIN_FOLDER = BERRY_BIN_FOLDER_GRAPH_IDENTITY;
++    }
 +    for (const key of Object.keys(normalized)) {
 +        if (RUN_NON_GRAPH_ENV.has(key) ||
 +            RUN_NON_GRAPH_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) {
@@ -1898,10 +1900,10 @@ index 2d5c114ed5c9b2b55acd614d8c306fabc362b408..00000000000000000000000000000000
 -    }
 -}
 diff --git a/dist/src/daemon/server/latest-nx.js b/dist/src/daemon/server/latest-nx.js
-index b21223c93a06eb340c2421fbe6a96c74e86b55eb..9bb31df25e9bf67a5bd6e311fb0ae6bc37dd8174 100644
+index 59689127c457a683656aec3ea2ea648a44977f5b..4fef4c1d372ee623411f53a749fd4378eb1735a4 100644
 --- a/dist/src/daemon/server/latest-nx.js
 +++ b/dist/src/daemon/server/latest-nx.js
-@@ -21,6 +21,11 @@ let installPromise = null;
+@@ -27,6 +27,11 @@ const CLEANUP_TIMEOUT_MS = 10_000;
   * Guards against concurrent callers by reusing the in-flight promise.
   */
  async function getLatestNxTmpPath() {
@@ -1931,7 +1933,7 @@ index 63638e921d68af659ca03f65e82a98c1e2e3f853..b329afc3da3053a3460c44c6ae671304
   * Applies changes a caller learned of on its own to the workspace context,
   * then schedules the recomputation as for a batch the context applied.
 diff --git a/dist/src/daemon/server/project-graph-incremental-recomputation.js b/dist/src/daemon/server/project-graph-incremental-recomputation.js
-index 8f441c4d4258be48c9080b4ae200bf1c0034f3f1..af5865170398b5da1cd43ef4f1e6118e1d77a12b 100644
+index ba9055ab922d2a49c99434413ee52fb5a587af66..d6067d2c41c2a00c14108967bf3fcc506fe428c3 100644
 --- a/dist/src/daemon/server/project-graph-incremental-recomputation.js
 +++ b/dist/src/daemon/server/project-graph-incremental-recomputation.js
 @@ -4,6 +4,7 @@ exports.currentSourceMaps = exports.currentProjectGraph = exports.currentProject
@@ -1950,7 +1952,7 @@ index 8f441c4d4258be48c9080b4ae200bf1c0034f3f1..af5865170398b5da1cd43ef4f1e6118e
  const retrieve_workspace_files_1 = require("../../project-graph/utils/retrieve-workspace-files");
  const fileutils_1 = require("../../utils/fileutils");
  const workspace_context_1 = require("../../utils/workspace-context");
-@@ -77,7 +79,7 @@ function kickOffRecompute() {
+@@ -79,7 +81,7 @@ function kickOffRecompute() {
              // the plugin loader's) into one, so the snap hash and the plugin
              // set the compute uses always reflect the same disk state.
              const nxJson = (0, nx_json_1.readNxJson)(workspace_root_1.workspaceRoot);
@@ -1959,14 +1961,16 @@ index 8f441c4d4258be48c9080b4ae200bf1c0034f3f1..af5865170398b5da1cd43ef4f1e6118e
              const plugins = await (0, get_plugins_1.getPluginsSeparated)(nxJson, workspace_root_1.workspaceRoot);
              // Plugin set we just loaded may already be stale vs disk.
              if (isStale(myPluginsHash))
-@@ -118,13 +120,13 @@ function isStale(expectedHash) {
-  * pointer so awaiters chain onto it.
-  */
+@@ -119,7 +121,7 @@ function isStale(expectedHash) {
+     return readNxJsonPluginsHash() !== expectedHash;
+ }
  function chainToSuccessor(myPromise) {
 -    logger_1.serverLogger.log('Discarding stale recompute result (nx.json plugins changed mid-compute).');
 +    logger_1.serverLogger.log('Discarding stale recompute result (plugin configuration or local source changed mid-compute).');
-     if (cachedSerializedProjectGraphPromise === myPromise)
-         kickOffRecompute();
+     return successorOf(myPromise);
+ }
+ // Kicks a successor unless a newer computation holds the cache: a cleared
+@@ -132,7 +134,7 @@ function successorOf(myPromise) {
      return cachedSerializedProjectGraphPromise;
  }
  function readNxJsonPluginsHash() {
@@ -1975,7 +1979,7 @@ index 8f441c4d4258be48c9080b4ae200bf1c0034f3f1..af5865170398b5da1cd43ef4f1e6118e
  }
  async function getCachedSerializedProjectGraphPromise(socket) {
      // Subscribe the requesting client to the graph-construction topic
-@@ -238,11 +240,18 @@ function summarize(files) {
+@@ -254,11 +256,18 @@ function summarize(files) {
  }
  /**
   * Takes in changes the workspace context handed out: restarts the daemon if
@@ -1996,7 +2000,7 @@ index 8f441c4d4258be48c9080b4ae200bf1c0034f3f1..af5865170398b5da1cd43ef4f1e6118e
              return;
          }
          logger_1.serverLogger.watcherLog(`File changes detected (seq ${batch.seq}):\n` +
-@@ -268,6 +277,22 @@ async function flushPendingWorkspaceChanges() {
+@@ -284,6 +293,22 @@ async function flushPendingWorkspaceChanges() {
      }
      routeAppliedChanges(batch);
  }
@@ -3151,7 +3155,7 @@ index e62123a577d0f9a56caeedef4e530294677a72fe..e0576fba5e57298f344cdf39d178db42
  export declare function respondToClient(socket: Socket, response: Buffer, description: string): Promise<unknown>;
  /**
 diff --git a/dist/src/daemon/server/shutdown-utils.js b/dist/src/daemon/server/shutdown-utils.js
-index 3b0c4d67595cbff1d083f21bb6b70abeda8e377e..d87056c79d0097182de7d725a93100ea4d73616c 100644
+index 836c7362ea0e595087bef8cfdbc3b89a3d76953f..0523f8aad3eff8dba3ae5be078bf96c263e0270c 100644
 --- a/dist/src/daemon/server/shutdown-utils.js
 +++ b/dist/src/daemon/server/shutdown-utils.js
 @@ -7,6 +7,7 @@ exports.resetInactivityTimeout = resetInactivityTimeout;
@@ -3187,7 +3191,7 @@ index 3b0c4d67595cbff1d083f21bb6b70abeda8e377e..d87056c79d0097182de7d725a93100ea
      // Use require.resolve to find the currently installed version's start.js
      // instead of using __dirname which points to the old running daemon's path
      // Resolve from workspace root to pick up the correct symlink target
-@@ -46,36 +51,82 @@ async function startNewDaemonInBackground() {
+@@ -46,46 +51,82 @@ async function startNewDaemonInBackground() {
      logger_1.serverLogger.log(`Restarting daemon with script: ${startScriptPath}`);
      logger_1.serverLogger.log(`Old daemon __dirname: ${__dirname}`);
      logger_1.serverLogger.log(`Current process.execPath: ${process.execPath}`);
@@ -3230,14 +3234,22 @@ index 3b0c4d67595cbff1d083f21bb6b70abeda8e377e..d87056c79d0097182de7d725a93100ea
      await startNewDaemonInBackground();
 -    await performShutdown(server, reason, sockets);
 +    await performShutdown(server, reason, sockets, notice);
- }
--async function performShutdown(server, reason, sockets) {
++}
 +/** The shutdown under way: each later reason to stop joins it. */
 +let shutdown;
 +function performShutdown(server, reason, sockets, notice) {
 +    shutdown ??= shutDown(server, reason, sockets, notice);
 +    return shutdown;
-+}
+ }
+-let shutdownPromise = null;
+-function performShutdown(server, reason, sockets) {
+-    // Shutdown gets triggered more than once in practice: `nx daemon --stop`
+-    // raises SIGTERM and also trips the "no longer the current daemon" check in
+-    // server.ts, which runs every 20ms. Without this guard the second call walks
+-    // an already-torn-down server straight to the `process.exit` in
+-    // `runShutdown`, killing the first call while it is still awaiting cleanup.
+-    shutdownPromise ??= runShutdown(server, reason, sockets);
+-    return shutdownPromise;
 +/**
 + * Answers every connection a command holds with `notice` before the daemon
 + * closes it, so the request waiting on it and every later one of that command
@@ -3257,7 +3269,8 @@ index 3b0c4d67595cbff1d083f21bb6b70abeda8e377e..d87056c79d0097182de7d725a93100ea
 +    logger_1.serverLogger.log(`Telling ${commands.length} command connection(s): ${notice.message}`);
 +    const response = Buffer.from((0, socket_utils_1.serializeResult)(notice, null, null), 'utf8');
 +    await Promise.all(commands.map((socket) => respondToClient(socket, response, null)));
-+}
+ }
+-async function runShutdown(server, reason, sockets) {
 +async function shutDown(server, reason, sockets, notice) {
      try {
 +        if (notice !== undefined) {
@@ -3467,7 +3480,7 @@ index 400e96394bbef2f44ca626a1d9445bd539674068..f31f54daa6b87d595fdf6384778313e8
              force: true,
          });
 diff --git a/dist/src/executors/run-commands/running-tasks.js b/dist/src/executors/run-commands/running-tasks.js
-index 59cc12ebd8c7920ea6568d797a841c58668c3242..dd441984469cb0fe9a37ad1a0480c980c91ce976 100644
+index 45e13037936508708a25cc24986da17ef683ccb3..41dc418e4857cb0f69f1afe7d2e252667fd8c72e 100644
 --- a/dist/src/executors/run-commands/running-tasks.js
 +++ b/dist/src/executors/run-commands/running-tasks.js
 @@ -198,6 +198,9 @@ class SeriallyRunningTasks {
@@ -3853,10 +3866,10 @@ index 68ce1c90eb84dfab03344250ad301dabdf8661e9..3d861b132cc99e2ee520ef298c71eb66
      hashTasksUpfront(tasks: Task[], taskGraph: TaskGraph, perTaskEnvs: Record<string, NodeJS.ProcessEnv>): Promise<Record<string, Hash>>;
      hashTask(task: Task, taskGraph?: TaskGraph, env?: NodeJS.ProcessEnv): Promise<Hash>;
 diff --git a/dist/src/hasher/task-hasher.js b/dist/src/hasher/task-hasher.js
-index 6fa8fdb04f096837631b21a25893a714848ea922..37f16e888262892b51392c76f5d0ecead09b8b52 100644
+index f748c6eb6411057255d63801d1c0fcfbec412ec6..885a7c9d9b6f6ce94383a6654cf25a01fea1b02f 100644
 --- a/dist/src/hasher/task-hasher.js
 +++ b/dist/src/hasher/task-hasher.js
-@@ -44,18 +44,36 @@ function normalizePerTaskEnvs(tasks, arg) {
+@@ -45,18 +45,36 @@ function normalizePerTaskEnvs(tasks, arg) {
      return arg;
  }
  class DaemonBasedTaskHasher {
@@ -3896,210 +3909,24 @@ index 6fa8fdb04f096837631b21a25893a714848ea922..37f16e888262892b51392c76f5d0ecea
      }
      async hashTask(task, taskGraph, env) {
          return (await this.hashTasks([task], taskGraph, {
-diff --git a/dist/src/plugins/js/index.js b/dist/src/plugins/js/index.js
-index 8190f2152e5dd4beb64de47758e4b6a351511758..8cd064c681e4cde87579da4fe59c353d6439265b 100644
---- a/dist/src/plugins/js/index.js
-+++ b/dist/src/plugins/js/index.js
-@@ -47,21 +47,29 @@ function internalCreateNodes(lockFile, _, context) {
-         : (0, bun_parser_1.readBunLockFile)(lockFilePath);
-     const lockFileHash = getLockFileHash(lockFileContents);
-     cachedLockFile = { packageManager, lockFile, lockFileContents, lockFileHash };
-+    const isBunTextLock = lockFile === bun_parser_1.BUN_TEXT_LOCK_FILE;
-     const cached = readCache(externalNodesCache, lockFileHash);
-+    let nodes;
-     if (cached) {
--        cachedKeyMap = deserializeKeyMap(cached.keyMap, cached.nodes);
--        return {
--            externalNodes: cached.nodes,
--        };
-+        nodes = cached.nodes;
-+        cachedKeyMap = deserializeKeyMap(cached.keyMap, nodes);
-+    }
-+    else {
-+        // The persistent cache is a function of lock text, never live patch bytes.
-+        const parsed = isBunTextLock
-+            ? (0, lock_file_1.getLockFileNodesForName)(lockFile, lockFileContents, lockFileHash)
-+            : (0, lock_file_1.getLockFileNodes)(packageManager, lockFile, lockFileContents, lockFileHash, context);
-+        nodes = parsed.nodes;
-+        cachedKeyMap = parsed.keyMap;
-+        writeCache(externalNodesCache, lockFileHash, {
-+            nodes,
-+            keyMap: serializeKeyMap(cachedKeyMap),
-+        });
-     }
--    const { nodes: externalNodes, keyMap } = (0, lock_file_1.getLockFileNodes)(packageManager, lockFile, lockFileContents, lockFileHash, context);
--    cachedKeyMap = keyMap;
--    writeCache(externalNodesCache, lockFileHash, {
--        nodes: externalNodes,
--        keyMap: serializeKeyMap(keyMap),
--    });
-     return {
--        externalNodes,
-+        externalNodes: isBunTextLock
-+            ? (0, bun_parser_1.applyBunPatchHashes)(nodes, lockFileContents, lockFileHash, context.workspaceRoot)
-+            : nodes,
-     };
- }
- const createDependencies = (_, ctx) => {
 diff --git a/dist/src/plugins/js/lock-file/bun-parser.js b/dist/src/plugins/js/lock-file/bun-parser.js
-index 169563d598af64c8b74d00ab9815dd651650ec9d..20649f44c57701a6b7aa8e3a6a8438b9949e07f9 100644
+index 954fb0dfc8622ab64ebf12cd1c02ab3f0378249f..44324b051ef965121bb85ad4648bf990c43337a5 100644
 --- a/dist/src/plugins/js/lock-file/bun-parser.js
 +++ b/dist/src/plugins/js/lock-file/bun-parser.js
-@@ -5,8 +5,10 @@ exports.readBunLockFile = readBunLockFile;
- exports.getBunTextLockfileDependencies = getBunTextLockfileDependencies;
- exports.clearCache = clearCache;
- exports.getBunTextLockfileNodes = getBunTextLockfileNodes;
-+exports.applyBunPatchHashes = applyBunPatchHashes;
- const node_child_process_1 = require("node:child_process");
- const node_fs_1 = require("node:fs");
-+const node_path_1 = require("node:path");
- const semver_1 = require("semver");
- const project_graph_1 = require("../../../config/project-graph");
- const file_hasher_1 = require("../../../hasher/file-hasher");
-@@ -33,6 +35,7 @@ exports.BUN_TEXT_LOCK_FILE = 'bun.lock';
- let currentLockFileHash;
- let cachedParsedLockFile;
- let cachedPackageIndex;
-+let cachedExternalNodes;
- const keyMap = new Map();
- const packageVersions = new Map();
- const specParseCache = new Map();
-@@ -83,6 +86,7 @@ function clearCache() {
-     currentLockFileHash = undefined;
-     cachedParsedLockFile = undefined;
-     cachedPackageIndex = undefined;
-+    cachedExternalNodes = undefined;
-     keyMap.clear();
-     packageVersions.clear();
-     specParseCache.clear();
-@@ -285,8 +289,7 @@ function buildPackageIndex(lockFile) {
-                 ...workspace.peerDependencies,
-             };
-             for (const [depName, depVersion] of Object.entries(allDeps)) {
--                if (depVersion.startsWith('workspace:') ||
--                    depVersion.startsWith('file:')) {
-+                if (depVersion.startsWith('workspace:')) {
-                     workspaceNames.add(depName);
-                 }
-             }
-@@ -306,8 +309,9 @@ function buildPackageIndex(lockFile) {
+@@ -280,8 +280,9 @@ function buildPackageIndex(lockFile) {
              if (!name || !version) {
                  continue;
              }
 -            // Track workspace packages from packages section
--            if (protocol === 'workspace' || protocol === 'file') {
+-            if (protocol === 'workspace') {
 +            // File packages belong to a workspace only when their resolved target is an actual workspace path.
 +            if (protocol === 'workspace' ||
 +                (protocol === 'file' && workspacePaths.has(node_path_1.posix.normalize(version.slice('file:'.length))))) {
                  workspaceNames.add(name);
              }
              // Check if this is a workspace-specific variant (e.g., "@quz/pkg1/lodash")
-@@ -384,6 +388,10 @@ function parseLockFile(lockFileContent, lockFileHash) {
-         if (result.patches && typeof result.patches !== 'object') {
-             throw new Error('Lockfile patches section must be an object');
-         }
-+        if (result.patchedDependencies !== undefined &&
-+            (!result.patchedDependencies || typeof result.patchedDependencies !== 'object' || Array.isArray(result.patchedDependencies))) {
-+            throw new Error('Lockfile patchedDependencies must map package versions to patch paths');
-+        }
-         if (result.manifests && typeof result.manifests !== 'object') {
-             throw new Error('Lockfile manifests section must be an object');
-         }
-@@ -440,10 +448,11 @@ function parseLockFile(lockFileContent, lockFileHash) {
- function getBunTextLockfileNodes(lockFileContent, lockFileHash) {
-     try {
-         const { lockFile, index } = parseLockFile(lockFileContent, lockFileHash);
-+        if (cachedExternalNodes) return cachedExternalNodes;
-         const nodes = {};
-         const localPackageVersions = new Map();
-         if (!lockFile.packages || Object.keys(lockFile.packages).length === 0) {
--            return nodes;
-+            return (cachedExternalNodes = nodes);
-         }
-         const packageEntries = Object.entries(lockFile.packages);
-         for (const [packageKey, packageData] of packageEntries) {
-@@ -453,7 +462,7 @@ function getBunTextLockfileNodes(lockFileContent, lockFileHash) {
-             }
-         }
-         createHoistedNodes(localPackageVersions, lockFile, index, keyMap, nodes);
--        return nodes;
-+        return (cachedExternalNodes = nodes);
-     }
-     catch (error) {
-         if (error instanceof Error) {
-@@ -462,6 +471,50 @@ function getBunTextLockfileNodes(lockFileContent, lockFileHash) {
-         throw new Error(`Failed to get Bun lockfile nodes: ${error.message}`);
-     }
- }
-+/** Apply live patch bytes after loading the lock-only nodes, including on a cache hit. */
-+/** Apply live patch bytes after loading the lock-only nodes, including on a cache hit. */
-+function applyBunPatchHashes(nodes, lockFileContent, lockFileHash, workspaceRoot) {
-+    const { lockFile, index } = parseLockFile(lockFileContent, lockFileHash);
-+    const patches = lockFile.patchedDependencies;
-+    if (!patches) return nodes;
-+    let result = nodes;
-+    const byPath = new Map();
-+    for (const [identity, path] of Object.entries(patches)) {
-+        const versioned = nodes[`npm:${identity}`];
-+        if (!versioned) continue;
-+        const { packageName, version } = versioned.data;
-+        if (typeof path !== 'string' || path.length === 0) {
-+            throw new Error(`Invalid Bun patch path for ${identity}: expected a non-empty path`);
-+        }
-+        let patchHash = byPath.get(path);
-+        if (patchHash === undefined) {
-+            try {
-+                patchHash = (0, file_hasher_1.hashFile)((0, node_path_1.resolve)(workspaceRoot, path));
-+                if (patchHash == null) throw new Error('could not read its bytes');
-+            }
-+            catch (error) {
-+                throw new Error(`Cannot hash Bun patch ${path} for ${identity}: ${error.message}`, { cause: error });
-+            }
-+            byPath.set(path, patchHash);
-+        }
-+        if (result === nodes) result = { ...nodes };
-+        const withPatch = (node) => ({
-+            ...node,
-+            data: { ...node.data, hash: (0, file_hasher_1.hashArray)([node.data.hash, patchHash]) },
-+        });
-+        result[versioned.name] = withPatch(versioned);
-+        const hoisted = nodes[`npm:${packageName}`];
-+        if (hoisted?.data.version === version) {
-+            result[hoisted.name] = { ...hoisted, data: { ...hoisted.data, hash: result[versioned.name].data.hash } };
-+        }
-+        for (const entry of index.byName.get(packageName) ?? []) {
-+            if (entry.version !== version || entry.packageKey === packageName) continue;
-+            const alias = nodes[`npm:${entry.packageKey}`];
-+            if (alias?.data.version === `npm:${identity}`) result[alias.name] = withPatch(alias);
-+        }
-+    }
-+    return result;
-+}
- function processPackageEntry(packageKey, packageData, lockFile, index, keyMap, nodes, packageVersions) {
-     try {
-         if (!Array.isArray(packageData) ||
-diff --git a/dist/src/plugins/js/lock-file/lock-file.js b/dist/src/plugins/js/lock-file/lock-file.js
-index e9bc3673ce7e3ecb71e74c26633d88a4e6d9aa67..7810678810f73a20b15333c1481c653b98178e40 100644
---- a/dist/src/plugins/js/lock-file/lock-file.js
-+++ b/dist/src/plugins/js/lock-file/lock-file.js
-@@ -58,7 +58,14 @@ const BUN_TEXT_LOCK_PATH = (0, node_path_1.join)(workspace_root_1.workspaceRoot,
-  */
- function getLockFileNodes(packageManager, lockFile, contents, lockFileHash, context) {
-     try {
--        const packageJson = packageManager === 'yarn' || packageManager === 'bun'
-+        if (lockFile === bun_parser_1.BUN_TEXT_LOCK_FILE) {
-+            const nodes = (0, bun_parser_1.getBunTextLockfileNodes)(contents, lockFileHash);
-+            return {
-+                nodes: (0, bun_parser_1.applyBunPatchHashes)(nodes, contents, lockFileHash, context.workspaceRoot),
-+                keyMap: new Map(),
-+            };
-+        }
-+        const packageJson = packageManager === 'yarn' || lockFile === bun_parser_1.BUN_LOCK_FILE
-             ? (0, fileutils_1.readJsonFile)((0, node_path_1.join)(context.workspaceRoot, 'package.json'))
-             : undefined;
-         return getLockFileNodesForName(lockFile, contents, lockFileHash, packageJson);
 diff --git a/dist/src/project-graph/affected/affected-tasks.js b/dist/src/project-graph/affected/affected-tasks.js
-index 19b09f5280ada68bf98e026459a1a612f0905f72..d5a6c6d5853017698e83545bbaaafecc98124836 100644
+index 5ee6f8551305e628b4004044a3a10a3a71aaa247..e65c7ac7a38edf1d482f6ef8c1040080fbeb6cb6 100644
 --- a/dist/src/project-graph/affected/affected-tasks.js
 +++ b/dist/src/project-graph/affected/affected-tasks.js
 @@ -76,16 +76,20 @@ async function computeAffectedTasks(opts) {
@@ -4134,20 +3961,20 @@ index 19b09f5280ada68bf98e026459a1a612f0905f72..d5a6c6d5853017698e83545bbaaafecc
          catch (e) {
              if (e?.name === error_types_1.DaemonProjectGraphError.name) {
 diff --git a/dist/src/project-graph/build-project-graph.js b/dist/src/project-graph/build-project-graph.js
-index 28c9655c4612dcc85a881816f172dce98642bb0c..ea65f019024da507dd81f4ace12020914a6f97a1 100644
+index 76dc6ed200b390ec84eb8c8b496eccf9c48c63d9..80d12991d82ab31798e1eac6c9dbc3b8879f7799 100644
 --- a/dist/src/project-graph/build-project-graph.js
 +++ b/dist/src/project-graph/build-project-graph.js
-@@ -93,7 +93,7 @@ async function buildProjectGraphUsingProjectFileMap(projectRootMap, externalNode
+@@ -99,7 +99,7 @@ async function buildProjectGraphUsingProjectFileMap(projectRootMap, externalNode
      try {
          const context = createContext(projects, nxJson, externalNodes, fileMap, filesToProcess);
          projectGraph = await buildProjectGraphUsingContext(externalNodes, context, cachedFileData, projectGraphVersion, plugins, sourceMap);
--        projectFileMapCache = (0, nx_deps_cache_1.createProjectFileMapCache)(nxJson, packageJsonDeps, fileMap, rootTsConfig, externalNodesHash);
-+        projectFileMapCache = (0, nx_deps_cache_1.createProjectFileMapCache)(nxJson, packageJsonDeps, fileMap, rootTsConfig, externalNodesHash, projects);
+-        projectFileMapCache = (0, nx_deps_cache_1.createProjectFileMapCache)(nxJson, packageJsonDeps, fileMap, rootTsConfig, externalNodesHash, lockFileHash, typescriptResolvable, catalogsHash);
++        projectFileMapCache = (0, nx_deps_cache_1.createProjectFileMapCache)(nxJson, packageJsonDeps, fileMap, rootTsConfig, externalNodesHash, lockFileHash, typescriptResolvable, catalogsHash, projects);
      }
      catch (e) {
          // we need to include the workspace validity errors in the final error
 diff --git a/dist/src/project-graph/error-types.d.ts b/dist/src/project-graph/error-types.d.ts
-index cfa79106b0f90b3e60d90b28307960ec91eecec1..445481873b171fcccd48deda560ce08e3bc777c0 100644
+index 4b310a7c9164411bf5d7195cef388b2b1bb08704..2aa632953123c9928c719bc54f6a3f9548138232 100644
 --- a/dist/src/project-graph/error-types.d.ts
 +++ b/dist/src/project-graph/error-types.d.ts
 @@ -66,6 +66,7 @@ export declare class ProjectConfigurationsError extends Error {
@@ -4159,7 +3986,7 @@ index cfa79106b0f90b3e60d90b28307960ec91eecec1..445481873b171fcccd48deda560ce08e
      title: string;
      bodyLines: string[];
 diff --git a/dist/src/project-graph/error-types.js b/dist/src/project-graph/error-types.js
-index cb8790172cd9f47d7d270dae1ccf689b27615c9f..a76d0c41f275d47a2427a758011348c2cf96c2df 100644
+index c15f103c99fdd333fd46cd9771534f4e6d761650..e9b6cd56110b9faf71f09cda20c5391848a39223 100644
 --- a/dist/src/project-graph/error-types.js
 +++ b/dist/src/project-graph/error-types.js
 @@ -15,6 +15,7 @@ exports.isCreateMetadataError = isCreateMetadataError;
@@ -4233,44 +4060,44 @@ index cb8790172cd9f47d7d270dae1ccf689b27615c9f..a76d0c41f275d47a2427a758011348c2
      const cause = describeCause(error.cause);
      return ((error.stack ?? error.message) +
 diff --git a/dist/src/project-graph/nx-deps-cache.d.ts b/dist/src/project-graph/nx-deps-cache.d.ts
-index edbf37bead65fce9dd322cd17053516d27d393c6..baa2507004fec9cde6840d6e5efaa9b15017c79c 100644
+index 0b3b25f466951b1e26140450cb4ab4ba445e87b1..3993f9fdcf98aca2eccff8e8b8917041e9048990 100644
 --- a/dist/src/project-graph/nx-deps-cache.d.ts
 +++ b/dist/src/project-graph/nx-deps-cache.d.ts
-@@ -11,6 +11,8 @@ export interface FileMapCache {
-     pluginsConfig?: any;
-     fileMap: FileMap;
-     externalNodesHash?: string;
+@@ -14,6 +14,8 @@ export interface FileMapCache {
+     lockFileHash?: string;
+     typescriptResolvable?: boolean;
+     catalogsHash?: string;
 +    /** Missing only in caches written before package-resolution invalidation. */
 +    projectResolution?: string;
  }
  export declare const nxProjectGraph: string;
  export declare const nxFileMap: string;
-@@ -28,7 +30,7 @@ export declare function createProjectFileMapCache(nxJson: NxJsonConfiguration<'*
+@@ -31,7 +33,7 @@ export declare function createProjectFileMapCache(nxJson: NxJsonConfiguration<'*
              [p: string]: any;
          };
      };
--}, externalNodesHash: string): FileMapCache;
-+}, externalNodesHash: string, projects: Record<string, ProjectConfiguration>): FileMapCache;
+-}, externalNodesHash: string, lockFileHash: string, typescriptResolvable: boolean, catalogsHash: string): FileMapCache;
++}, externalNodesHash: string, lockFileHash: string, typescriptResolvable: boolean, catalogsHash: string, projects: Record<string, ProjectConfiguration>): FileMapCache;
  export declare function writeCache(cache: FileMapCache, projectGraph: ProjectGraph, sourceMaps: ConfigurationSourceMaps, errors: ProjectGraphErrorTypes[], computedAt: number): void;
  /**
   * Writes the cache only if the on-disk cache file has been modified since
 diff --git a/dist/src/project-graph/nx-deps-cache.js b/dist/src/project-graph/nx-deps-cache.js
-index cea3155a8314ffec1eab979cfc2d5ac438725bc7..d42128bf57c250c99a409ff69c7b9803f84ffac1 100644
+index 21d363acf7c8547328f06a2158091e0cc024fa36..380a97d3c3c03ac99f92b17c51048d9609c4d530 100644
 --- a/dist/src/project-graph/nx-deps-cache.js
 +++ b/dist/src/project-graph/nx-deps-cache.js
 @@ -120,7 +120,7 @@ function readSourceMapsCache() {
      perf_hooks_1.performance.measure('read cache', 'read source-maps:start', 'read source-maps:end');
      return data ?? null;
  }
--function createProjectFileMapCache(nxJson, packageJsonDeps, fileMap, tsConfig, externalNodesHash) {
-+function createProjectFileMapCache(nxJson, packageJsonDeps, fileMap, tsConfig, externalNodesHash, projects) {
+-function createProjectFileMapCache(nxJson, packageJsonDeps, fileMap, tsConfig, externalNodesHash, lockFileHash, typescriptResolvable, catalogsHash) {
++function createProjectFileMapCache(nxJson, packageJsonDeps, fileMap, tsConfig, externalNodesHash, lockFileHash, typescriptResolvable, catalogsHash, projects) {
      const nxJsonPlugins = getNxJsonPluginsData(nxJson, packageJsonDeps);
      const newValue = {
          version: '6.0',
-@@ -131,9 +131,29 @@ function createProjectFileMapCache(nxJson, packageJsonDeps, fileMap, tsConfig, e
-         pluginsConfig: nxJson?.pluginsConfig,
-         fileMap,
-         externalNodesHash,
+@@ -134,9 +134,29 @@ function createProjectFileMapCache(nxJson, packageJsonDeps, fileMap, tsConfig, e
+         lockFileHash,
+         typescriptResolvable,
+         catalogsHash,
 +        projectResolution: projectResolutionIdentity(projects),
      };
      return newValue;
@@ -4297,7 +4124,7 @@ index cea3155a8314ffec1eab979cfc2d5ac438725bc7..d42128bf57c250c99a409ff69c7b9803
  /**
   * Tracks the mtime of the project graph cache file after the last successful
   * writeCache() call. Used by writeCacheIfStale() to skip redundant writes
-@@ -230,19 +250,19 @@ function shouldRecomputeWholeGraph(cache, packageJsonDeps, projects, nxJson, tsC
+@@ -233,19 +253,19 @@ function shouldRecomputeWholeGraph(cache, packageJsonDeps, projects, nxJson, tsC
      if (cache.nxVersion !== versions_1.nxVersion) {
          return true;
      }
@@ -4326,7 +4153,7 @@ index cea3155a8314ffec1eab979cfc2d5ac438725bc7..d42128bf57c250c99a409ff69c7b9803
      })) {
          return true;
 diff --git a/dist/src/project-graph/plugins/get-plugins.d.ts b/dist/src/project-graph/plugins/get-plugins.d.ts
-index 4e1947cb272eca219e3289ddba59cb2f3e3f49bb..577f0929016700403184f4b3e88945ca6b9c573e 100644
+index ab051def8f281b45573a68733ee7f0971e36a92c..5d0816e5642471ad9ee457de53ec8aa0c7c0149f 100644
 --- a/dist/src/project-graph/plugins/get-plugins.d.ts
 +++ b/dist/src/project-graph/plugins/get-plugins.d.ts
 @@ -10,11 +10,11 @@ export declare function resetIsolationFallbackForTesting(): void;
@@ -4358,7 +4185,7 @@ index 4e1947cb272eca219e3289ddba59cb2f3e3f49bb..577f0929016700403184f4b3e88945ca
   * Returns specified plugins (from nx.json) and default plugins (project.json,
   * package.json, etc.) as separate arrays. This separation is needed for
 diff --git a/dist/src/project-graph/plugins/get-plugins.js b/dist/src/project-graph/plugins/get-plugins.js
-index a3ae2488b3c6d8e15a3651c3ff4b7f19d0afe470..8544e18afd6bd3b727226b92f4e69baa0d55f354 100644
+index 0045aa357cc86b17c80eb51558e546c28dac1fbc..a8437bf911837d030ab0ab70e835d1ebc2b614b6 100644
 --- a/dist/src/project-graph/plugins/get-plugins.js
 +++ b/dist/src/project-graph/plugins/get-plugins.js
 @@ -5,6 +5,7 @@ exports.resetIsolationFallbackForTesting = resetIsolationFallbackForTesting;
@@ -4431,10 +4258,10 @@ index a3ae2488b3c6d8e15a3651c3ff4b7f19d0afe470..8544e18afd6bd3b727226b92f4e69baa
 +        if (local) {
 +            throw e;
 +        }
-         // Proof, kept separate from policy. The errno the worker saw is what makes
-         // the message certain; whether that errno is also grounds for degrading is a
-         // different question, and conflating them made the warning assert a sandbox
-@@ -142,6 +167,13 @@ const loadingMethod = async (plugin, root, index) => {
+         // Proof, kept separate from policy. The errno on the worker's socket is
+         // what makes the message certain; whether that errno is also grounds for
+         // degrading is a different question, and conflating them made the warning
+@@ -145,6 +170,13 @@ const loadingMethod = async (plugin, root, index) => {
      }
  };
  exports.loadingMethod = loadingMethod;
@@ -4448,7 +4275,7 @@ index a3ae2488b3c6d8e15a3651c3ff4b7f19d0afe470..8544e18afd6bd3b727226b92f4e69baa
  /**
   * Returns all plugins (specified + default) as a flat list.
   * Specified plugins come first, followed by default plugins.
-@@ -162,8 +194,8 @@ async function getPlugins(nxJson, root = workspace_root_1.workspaceRoot) {
+@@ -165,8 +197,8 @@ async function getPlugins(nxJson, root = workspace_root_1.workspaceRoot) {
   */
  async function getPluginsSeparated(nxJson, root = workspace_root_1.workspaceRoot) {
      const pluginsConfiguration = nxJson.plugins ?? [];
@@ -4459,7 +4286,7 @@ index a3ae2488b3c6d8e15a3651c3ff4b7f19d0afe470..8544e18afd6bd3b727226b92f4e69baa
      if (cachedSeparatedPlugins &&
          pluginsConfigurationHash === currentPluginsConfigurationHash) {
          return cachedSeparatedPlugins;
-@@ -296,7 +328,9 @@ async function loadPlugins(loader, pluginConfigurations, root, assignIndexes) {
+@@ -299,7 +331,9 @@ async function loadPlugins(loader, pluginConfigurations, root, assignIndexes) {
  }
  async function capabilitiesOfConfiguredPlugins(nxJson, root = workspace_root_1.workspaceRoot) {
      if (!(0, is_on_daemon_1.isOnDaemon)() && (0, client_1.isDaemonEnabled)()) {
@@ -4470,7 +4297,7 @@ index a3ae2488b3c6d8e15a3651c3ff4b7f19d0afe470..8544e18afd6bd3b727226b92f4e69baa
      }
      const recorded = (0, nx_plugin_capabilities_1.capabilitiesOfNxPluginsReadFromCache)();
      if (recorded) {
-@@ -326,7 +360,7 @@ async function loadDefaultNxPlugins(root = workspace_root_1.workspaceRoot) {
+@@ -329,7 +363,7 @@ async function loadDefaultNxPlugins(root = workspace_root_1.workspaceRoot) {
          // Cleared so the next call retries instead of re-awaiting this rejection.
          pendingDefaultPluginPromise = undefined;
          const errorMessage = errors
@@ -4479,7 +4306,7 @@ index a3ae2488b3c6d8e15a3651c3ff4b7f19d0afe470..8544e18afd6bd3b727226b92f4e69baa
              .join('\n');
          throw new AggregateError(errors.map((e) => e.error), `Failed to load ${errors.length} default Nx plugin(s):\n${errorMessage}`);
      }
-@@ -363,7 +397,7 @@ async function loadSpecifiedNxPlugins(pluginsConfigurations, root = workspace_ro
+@@ -366,7 +400,7 @@ async function loadSpecifiedNxPlugins(pluginsConfigurations, root = workspace_ro
      if (errors.length > 0) {
          // Wants are not retracted: a newer load may own the declaration by now.
          const errorMessage = errors
@@ -4488,7 +4315,7 @@ index a3ae2488b3c6d8e15a3651c3ff4b7f19d0afe470..8544e18afd6bd3b727226b92f4e69baa
              .join('\n');
          throw new AggregateError(errors.map((e) => e.error), `Failed to load ${errors.length} Nx plugin(s):\n${errorMessage}`);
      }
-@@ -378,6 +412,12 @@ function reasonToError(reason) {
+@@ -381,6 +415,12 @@ function reasonToError(reason) {
          if ('stack' in reason) {
              error.stack = String(reason.stack);
          }
@@ -4502,10 +4329,10 @@ index a3ae2488b3c6d8e15a3651c3ff4b7f19d0afe470..8544e18afd6bd3b727226b92f4e69baa
      }
      return new Error(String(reason));
 diff --git a/dist/src/project-graph/plugins/isolation/isolated-plugin.d.ts b/dist/src/project-graph/plugins/isolation/isolated-plugin.d.ts
-index cee2fea3af0b5fb6d588d5e02496ec8768e34f23..48282a721df9324de8bb5c8568c39a675365bbd4 100644
+index 7f80c41bce003918159ada7785e90f166ac52dc6..02728cf4812d7c3f6fd1210364192f2fb43b3e6e 100644
 --- a/dist/src/project-graph/plugins/isolation/isolated-plugin.d.ts
 +++ b/dist/src/project-graph/plugins/isolation/isolated-plugin.d.ts
-@@ -8,6 +8,8 @@ import type { NxPluginCapabilities } from '../nx-plugin-capabilities';
+@@ -9,6 +9,8 @@ import type { NxPluginCapabilities } from '../nx-plugin-capabilities';
  import type { CreateDependenciesContext, CreateMetadataContext, CreateNodesContext, CreateNodesResult, PostTasksExecutionContext, PreTasksExecutionContext, ProjectsMetadata } from '../public-api';
  import type { PluginWorkerLoadResult } from './messaging';
  import { Hook, Phase } from './plugin-lifecycle-manager';
@@ -4514,7 +4341,7 @@ index cee2fea3af0b5fb6d588d5e02496ec8768e34f23..48282a721df9324de8bb5c8568c39a67
  export type LoadResultPayload = Extract<PluginWorkerLoadResult['payload'], {
      success: true;
  }>;
-@@ -41,7 +43,7 @@ export declare class IsolatedPlugin implements LoadedNxPlugin {
+@@ -42,7 +44,7 @@ export declare class IsolatedPlugin implements LoadedNxPlugin {
      /**
       * Creates and loads an isolated plugin worker.
       */
@@ -4523,7 +4350,7 @@ index cee2fea3af0b5fb6d588d5e02496ec8768e34f23..48282a721df9324de8bb5c8568c39a67
      private constructor();
      capabilities(): NxPluginCapabilities;
      private spawnAndConnect;
-@@ -75,6 +77,7 @@ export declare class IsolatedPlugin implements LoadedNxPlugin {
+@@ -76,6 +78,7 @@ export declare class IsolatedPlugin implements LoadedNxPlugin {
       */
      dispose(): void;
      shutdown(): void;
@@ -4532,18 +4359,18 @@ index cee2fea3af0b5fb6d588d5e02496ec8768e34f23..48282a721df9324de8bb5c8568c39a67
  }
  export declare function getPluginWorkerSocketId(): string;
 diff --git a/dist/src/project-graph/plugins/isolation/isolated-plugin.js b/dist/src/project-graph/plugins/isolation/isolated-plugin.js
-index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836cc47e8eb 100644
+index 6439b5211a9e27e59ff8df736cdbab20d3a27772..417f07d88df8925e9f26b13e28be65b3bee2d7d9 100644
 --- a/dist/src/project-graph/plugins/isolation/isolated-plugin.js
 +++ b/dist/src/project-graph/plugins/isolation/isolated-plugin.js
-@@ -12,6 +12,7 @@ const net_1 = require("net");
+@@ -13,6 +13,7 @@ const net_1 = require("net");
  const path = require("path");
  const daemon_environment_1 = require("../../../daemon/client/daemon-environment");
  const logger_1 = require("../../../daemon/logger");
 +const is_on_daemon_1 = require("../../../daemon/is-on-daemon");
  const sandbox_socket_hint_1 = require("../../../daemon/sandbox-socket-hint");
+ const permission_errors_1 = require("../../../utils/permission-errors");
  const socket_refused_exit_code_1 = require("../../../utils/socket-refused-exit-code");
- const socket_utils_1 = require("../../../daemon/socket-utils");
-@@ -25,8 +26,10 @@ const task_results_stub_1 = require("../task-results-stub");
+@@ -27,8 +28,10 @@ const task_results_stub_1 = require("../task-results-stub");
  const wait_for_socket_connection_1 = require("../../../utils/wait-for-socket-connection");
  const workspace_root_1 = require("../../../utils/workspace-root");
  const resolve_plugin_1 = require("../resolve-plugin");
@@ -4554,7 +4381,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836
  const PLUGIN_TIMEOUT_HINT_TEXT = 'As a last resort, you can set NX_PLUGIN_NO_TIMEOUTS=true to bypass this timeout.';
  const MINUTES = 10;
  const MAX_MESSAGE_WAIT = process.env.NX_PLUGIN_NO_TIMEOUTS === 'true'
-@@ -41,10 +44,11 @@ class IsolatedPlugin {
+@@ -43,10 +46,11 @@ class IsolatedPlugin {
      /**
       * Creates and loads an isolated plugin worker.
       */
@@ -4568,7 +4395,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836
          try {
              const loadResult = await instance.spawnAndConnect();
              instance.setupHooks(loadResult);
-@@ -90,6 +94,14 @@ class IsolatedPlugin {
+@@ -92,6 +96,14 @@ class IsolatedPlugin {
              }
              const pending = this.responseHandlers.get(message.tx);
              if (pending) {
@@ -4583,16 +4410,16 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836
                  this.responseHandlers.delete(message.tx);
                  pending.onMessage(message);
              }
-@@ -110,7 +122,7 @@ class IsolatedPlugin {
+@@ -112,7 +124,7 @@ class IsolatedPlugin {
          };
      }
      async spawnAndConnect() {
--        const { worker, socket } = await startPluginWorker(this.name);
-+        const { worker, socket } = await startPluginWorker(this.name, !!this.localSource);
+-        const { worker, socket } = await startPluginWorker(this.name, this.root, this.pluginPath, this.shouldRegisterTSTranspiler);
++        const { worker, socket } = await startPluginWorker(this.name, this.root, this.pluginPath, this.shouldRegisterTSTranspiler, !!this.localSource);
          this.worker = worker;
          this.socket = socket;
          this.registerProcessMetrics();
-@@ -168,6 +180,8 @@ class IsolatedPlugin {
+@@ -174,6 +186,8 @@ class IsolatedPlugin {
       * so that only one worker is ever spawned at a time.
       */
      async ensureAlive() {
@@ -4601,7 +4428,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836
          if (this._alive) {
              return;
          }
-@@ -218,6 +232,7 @@ class IsolatedPlugin {
+@@ -224,6 +238,7 @@ class IsolatedPlugin {
                      name: this.name,
                      pluginPath: this.pluginPath,
                      shouldRegisterTSTranspiler: this.shouldRegisterTSTranspiler,
@@ -4609,7 +4436,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836
                  },
                  tx,
              });
-@@ -229,7 +244,7 @@ class IsolatedPlugin {
+@@ -235,7 +250,7 @@ class IsolatedPlugin {
          this.include = loadResult.include;
          this.exclude = loadResult.exclude;
          const registeredHooks = hooks(loadResult.createNodesPattern && 'createNodes', loadResult.hasCreateDependencies && 'createDependencies', loadResult.hasCreateMetadata && 'createMetadata', loadResult.hasPreTasksExecution && 'preTasksExecution', loadResult.hasPostTasksExecution && 'postTasksExecution');
@@ -4618,7 +4445,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836
          const shutdown = (hookName) => this.shutdownIfInactive(hookName);
          const wrap = (hook, hookFn) => this.lifecycle.wrapHook(hook, async (...args) => {
              await this.ensureAlive();
-@@ -250,6 +265,7 @@ class IsolatedPlugin {
+@@ -256,6 +271,7 @@ class IsolatedPlugin {
                      const result = await this.sendRequest('createNodes', {
                          configFiles,
                          context: ctx,
@@ -4626,7 +4453,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836
                      });
                      if (result.success === false) {
                          throw result.error;
-@@ -262,6 +278,7 @@ class IsolatedPlugin {
+@@ -268,6 +284,7 @@ class IsolatedPlugin {
              this.createDependencies = wrap('createDependencies', async (ctx) => {
                  const result = await this.sendRequest('createDependencies', {
                      context: ctx,
@@ -4634,7 +4461,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836
                  });
                  if (result.success === false) {
                      throw result.error;
-@@ -274,6 +291,7 @@ class IsolatedPlugin {
+@@ -280,6 +297,7 @@ class IsolatedPlugin {
                  const result = await this.sendRequest('createMetadata', {
                      graph,
                      context: ctx,
@@ -4642,7 +4469,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836
                  });
                  if (result.success === false) {
                      throw result.error;
-@@ -318,12 +336,16 @@ class IsolatedPlugin {
+@@ -324,12 +342,16 @@ class IsolatedPlugin {
              const timeout = setTimeout(() => {
                  this.responseHandlers.delete(tx);
                  this.pendingCount--;
@@ -4659,7 +4486,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836
                      if (msg.type !== expectedResultType) {
                          reject(new Error(`Expected ${expectedResultType}, got ${msg.type}`));
                          return;
-@@ -333,6 +355,8 @@ class IsolatedPlugin {
+@@ -339,6 +361,8 @@ class IsolatedPlugin {
                  onError: (error) => {
                      clearTimeout(timeout);
                      this.pendingCount--;
@@ -4668,7 +4495,7 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836
                      reject(error);
                  },
              });
-@@ -380,6 +404,15 @@ class IsolatedPlugin {
+@@ -386,6 +410,15 @@ class IsolatedPlugin {
          this._released = true;
          this.shutdown();
      }
@@ -4684,36 +4511,46 @@ index 4686cfe948abf459a00424abcb5804a29b69ed00..d816a6a6024a95913781a5a686d2f836
      shutdown() {
          // Not `_alive`: that is only set once the worker answers a load, so gating
          // on it would leave a worker that never got that far running.
-@@ -429,7 +462,7 @@ function getPluginWorkerSocketId() {
+@@ -435,7 +468,7 @@ function getPluginWorkerSocketId() {
      const counter = global.nxPluginWorkerCount++;
      return `${process.pid}-${counter.toString(36)}-${(0, crypto_1.randomBytes)(4).toString('hex')}`;
  }
--async function startPluginWorker(name) {
-+async function startPluginWorker(name, local) {
+-async function startPluginWorker(name, root, pluginPath, shouldRegisterTSTranspiler) {
++async function startPluginWorker(name, root, pluginPath, shouldRegisterTSTranspiler, local) {
      performance.mark(`start-plugin-worker:${name}`);
      const isWorkerTypescript = path.extname(__filename) === '.ts';
      const workerPath = path.join(__dirname, isWorkerTypescript ? 'plugin-worker.ts' : 'plugin-worker.js');
-@@ -450,7 +483,7 @@ async function startPluginWorker(name) {
-     // keeps the socket path inside the 95-character budget `assertValidSocketPath`
+@@ -457,7 +490,7 @@ async function startPluginWorker(name, root, pluginPath, shouldRegisterTSTranspi
      // enforces.
      const ipcPath = (0, socket_utils_1.getPluginOsSocketPath)(getPluginWorkerSocketId());
+     performance.mark(`spawn-plugin-worker:${name}`);
 -    const worker = (0, child_process_1.spawn)(process.execPath, [
 +    const worker = (0, child_process_1.spawn)(local ? 'node' : process.execPath, [
          // Spawn the worker with the same resolve conditions Nx uses for plugin
          // entries so the plugin's transitive workspace imports resolve to source.
          ...(0, typescript_1.getPluginResolveConditionNodeArgs)(),
-@@ -463,6 +496,7 @@ async function startPluginWorker(name) {
-         // The host's root. The worker validates against this rather than re-resolving,
+@@ -480,13 +513,11 @@ async function startPluginWorker(name, root, pluginPath, shouldRegisterTSTranspi
          // so the two agree by construction.
          workspace_root_1.workspaceRoot,
+         // Enough for the worker to start importing the plugin module before we
+-        // connect. The plugin's configuration is deliberately NOT passed here:
+-        // `PluginConfiguration.options` is arbitrary user JSON from nx.json, and
+-        // a command line is readable by any local user via `ps -ww` (and would be
+-        // recorded verbatim into the NX_PERF_LOGGING report). It stays on the
+-        // socket, in the `load` message.
+-        pluginPath,
++        // connect. Local plugins skip eager loading so trackLocalPluginLoads hooks
++        // Module._load before the plugin module is imported.
++        local ? '' : pluginPath,
+         shouldRegisterTSTranspiler ? '1' : '0',
 +        (0, is_on_daemon_1.isOnDaemon)() ? 'daemon' : 'cli',
      ], {
          stdio: ['ignore', 'pipe', 'pipe'],
          env,
-@@ -494,6 +528,12 @@ async function startPluginWorker(name) {
- async function connectToWorker(worker, ipcPath, name) {
+@@ -521,6 +552,12 @@ async function connectToWorker(worker, ipcPath, name) {
      const abortController = new AbortController();
      let earlyExitError = null;
+     let connectRefusal;
 +    worker.once('error', (error) => {
 +        if (!abortController.signal.aborted) {
 +            earlyExitError = markWorkerStartupFailure(new Error(`Failed to start plugin worker for "${name}": ${error.message}`, { cause: error }));
@@ -4960,10 +4797,10 @@ index 3659fdd1955d56e60cc0158d19ac55d59916d78e..92e6700adfc52a380b3e9e37b655fbc9
      /**
       * Returns the current session count for a phase. Useful for testing.
 diff --git a/dist/src/project-graph/plugins/isolation/plugin-worker.js b/dist/src/project-graph/plugins/isolation/plugin-worker.js
-index 2000bbcd5d707c5435c2bc47573528d7a31ae606..c3ace86c4946c1c5d00fa23b9dc478814d04fee3 100644
+index 52ed463921ae6926e63544b5bbed83e144e53f21..808ae14f69cd416824abaa12fda72bfaf93a4aca 100644
 --- a/dist/src/project-graph/plugins/isolation/plugin-worker.js
 +++ b/dist/src/project-graph/plugins/isolation/plugin-worker.js
-@@ -26,21 +26,25 @@ node_perf_hooks_1.performance.measure(`plugin worker ${process.pid} code loading
+@@ -42,21 +42,25 @@ let connectedAt;
  global.NX_GRAPH_CREATION = true;
  global.NX_PLUGIN_WORKER = true;
  let plugin;
@@ -4974,7 +4811,7 @@ index 2000bbcd5d707c5435c2bc47573528d7a31ae606..c3ace86c4946c1c5d00fa23b9dc47881
  // its root at runtime would resolve a different one here and drop every
  // legitimate message as foreign.
  const hostWorkspaceRoot = process.argv[4];
-+const hostKind = process.argv[5];
++const hostKind = process.argv[7];
  // Positional, so inserting an argument host-side shifts all of them — and the
  // symptom is silent and total: an undefined hostWorkspaceRoot makes every
  // message look foreign while the host waits out its plugin timeout.
@@ -4988,23 +4825,35 @@ index 2000bbcd5d707c5435c2bc47573528d7a31ae606..c3ace86c4946c1c5d00fa23b9dc47881
  }
 +const workerHost = { root: hostWorkspaceRoot, kind: hostKind, archiveGeneration: undefined };
 +global.NX_PLUGIN_WORKER_HOST = workerHost;
- const CONNECT_TIMEOUT_MS = 30_000;
- // Runs in this worker's own loop from the moment it accepts, while the host is
- // loading every plugin at once and may sit in a synchronous workspace walk for
-@@ -78,10 +82,11 @@ const server = (0, net_1.createServer)((socket) => {
+ // Eager-load args, always passed by the host (`isolated-plugin.ts`): the
+ // resolved plugin entry point and whether it needs the TS transpiler. They let
+ // us import the plugin module while the host is still connecting, instead of
+@@ -110,19 +114,19 @@ const server = (0, net_1.createServer)((socket) => {
              return;
          }
          return (0, messaging_1.consumeMessage)(socket, message, {
 -            load: async ({ plugin: pluginConfiguration, root, name, pluginPath, shouldRegisterTSTranspiler, }) => {
 +            load: async ({ plugin: pluginConfiguration, root, name, pluginPath, shouldRegisterTSTranspiler, trackLocalSources, }) => {
                  loadErrorTimeout?.clear();
-                 process.chdir(root);
+                 const loadReceivedAt = measurePhase('waiting for load message', connectedAt);
                  return withErrorHandling(async () => {
-+                    if (trackLocalSources) takeLocalPluginSources = require('../local-plugin-source').trackLocalPluginLoads(root);
-                     const { loadResolvedNxPluginAsync } = await Promise.resolve(require(require.resolve('../load-resolved-plugin')));
-                     // Register the ts-transpiler if we are pointing to a
-                     // plain ts file that's not part of a plugin project
-@@ -105,15 +110,18 @@ const server = (0, net_1.createServer)((socket) => {
+-                    // If we eagerly started importing this exact plugin, await that
+-                    // already-in-progress promise and just bind the configuration the
+-                    // host has now sent, instead of importing from scratch.
+-                    if (eagerLoadPromise && pluginPath === eagerPluginPath) {
++                    // If we eagerly started importing this exact plugin (and do not need local source tracking),
++                    // await that already-in-progress promise and just bind the configuration the host sent.
++                    if (!trackLocalSources && eagerLoadPromise && pluginPath === eagerPluginPath) {
+                         const { bindPluginModule } = await Promise.resolve(require(require.resolve('../load-resolved-plugin')));
+                         plugin = bindPluginModule(await eagerLoadPromise, pluginConfiguration, name);
+                     }
+                     else {
+                         process.chdir(root);
++                        if (trackLocalSources) takeLocalPluginSources = require('../local-plugin-source').trackLocalPluginLoads(root);
+                         const { loadResolvedNxPluginAsync } = await Promise.resolve(require(require.resolve('../load-resolved-plugin')));
+                         // Register the ts-transpiler if we are pointing to a
+                         // plain ts file that's not part of a plugin project
+@@ -149,15 +153,18 @@ const server = (0, net_1.createServer)((socket) => {
                      };
                  });
              },
@@ -5026,9 +4875,9 @@ index 2000bbcd5d707c5435c2bc47573528d7a31ae606..c3ace86c4946c1c5d00fa23b9dc47881
                  const result = await plugin.createMetadata(graph, context);
                  return { metadata: result, success: true };
              }),
-@@ -172,16 +180,18 @@ server.listen(socketPath, () => {
-     logger_1.logger.verbose(`[plugin-worker] "${expectedPluginName}" (pid: ${process.pid}) listening on ${socketPath}`);
- });
+@@ -248,16 +255,18 @@ if (eagerPluginPath) {
+     eagerLoadPromise.catch(() => { });
+ }
  async function withErrorHandling(cb) {
 +    let result;
      try {
@@ -5049,21 +4898,23 @@ index 2000bbcd5d707c5435c2bc47573528d7a31ae606..c3ace86c4946c1c5d00fa23b9dc47881
  function setErrorTimeout(timeoutMs, errorMessage) {
      if (environment.NX_PLUGIN_NO_TIMEOUTS === 'true') {
 diff --git a/dist/src/project-graph/plugins/loaded-nx-plugin.js b/dist/src/project-graph/plugins/loaded-nx-plugin.js
-index 9fa6b993ac4dbe918c163092c12f77f87eaccb27..d93538310c4dc2622cde88cd9da983bcc1e3e63c 100644
+index 8bd69071edcb7d6636cacc8e3ccf8f344eb3a275..a7754032d831d2b9bb8d4fee443ad63566b237c9 100644
 --- a/dist/src/project-graph/plugins/loaded-nx-plugin.js
 +++ b/dist/src/project-graph/plugins/loaded-nx-plugin.js
-@@ -85,7 +85,10 @@ class LoadedNxPlugin {
+@@ -85,9 +85,11 @@ class LoadedNxPlugin {
              this.preTasksExecution = async (context) => {
                  const updates = {};
                  let originalEnv = process.env;
--                if ((0, enabled_1.isIsolationEnabled)() || (0, client_1.isDaemonEnabled)()) {
+-                // Imported on use: the client is a large module, and a plugin worker
+-                // has its answer from `isIsolationEnabled` first.
 +                // A plugin worker records the hook's writes whatever the isolation setting and the daemon say: the
 +                // patched Nx loads a local plugin in one under every setting, and these recorded writes are how the
 +                // hook's environment reaches the client that applies it.
-+                if ((0, enabled_1.isIsolationEnabled)() || (0, client_1.isDaemonEnabled)() || global.NX_PLUGIN_WORKER) {
+                 if ((0, enabled_1.isIsolationEnabled)() ||
++                    global.NX_PLUGIN_WORKER ||
+                     (await (0, handle_import_1.handleImport)('../../daemon/client/client.js', __dirname)).isDaemonEnabled()) {
                      process.env = new Proxy(originalEnv, {
                          set: (target, key, value) => {
-                             target[key] = value;
 diff --git a/dist/src/project-graph/plugins/local-plugin-source.d.ts b/dist/src/project-graph/plugins/local-plugin-source.d.ts
 new file mode 100644
 index 0000000000000000000000000000000000000000..9aaee0e0b5b3a14dacfc4ca1a618b9f1f391cc59
@@ -5333,12 +5184,12 @@ index 9014799cfb98f624d9d2b04891c3c9d876c64916..e29dd0e015e0e63ccdd27c2036b0395f
  };
  export type PostTasksExecutionContext = {
 diff --git a/dist/src/project-graph/plugins/resolve-plugin.js b/dist/src/project-graph/plugins/resolve-plugin.js
-index 8dcf1f508bd5447f356cab4d63fedd3f24a6e383..3cf40d176ccbef975fa9794901eda3af0157ed3e 100644
+index f13204c070382d610049400b1352d62587b38a7b..745d12d85631f4ecfd1356ed1f3591f12410134a 100644
 --- a/dist/src/project-graph/plugins/resolve-plugin.js
 +++ b/dist/src/project-graph/plugins/resolve-plugin.js
-@@ -19,6 +19,18 @@ const retrieve_workspace_files_1 = require("../utils/retrieve-workspace-files");
- const TS_SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.cts', '.mts']);
+@@ -17,6 +17,18 @@ const TS_SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.cts', '.mts']);
  let projectsWithoutInference;
+ let localPluginLookup;
  let projectsWithoutInferencePromise = null;
 +/**
 + * A plugin nx.json names by a relative path (`./tools/plugin.js`) is that file under the
@@ -5355,7 +5206,7 @@ index 8dcf1f508bd5447f356cab4d63fedd3f24a6e383..3cf40d176ccbef975fa9794901eda3af
  async function resolveNxPlugin(moduleName, root, paths) {
      // Default plugins (see `getDefaultPlugins` in `get-plugins.ts`) are passed
      // as absolute file paths to compiled bundles inside `nx` itself; they are
-@@ -28,7 +40,7 @@ async function resolveNxPlugin(moduleName, root, paths) {
+@@ -26,7 +38,7 @@ async function resolveNxPlugin(moduleName, root, paths) {
      if (!path.isAbsolute(moduleName)) {
          let resolvedFromNode;
          try {
@@ -5364,7 +5215,7 @@ index 8dcf1f508bd5447f356cab4d63fedd3f24a6e383..3cf40d176ccbef975fa9794901eda3af
          }
          catch { }
          // Load projects if Node couldn't resolve (so the local fallback can run)
-@@ -95,7 +107,7 @@ function getPluginPathAndName(moduleName, paths, projects, root) {
+@@ -96,7 +108,7 @@ function getPluginPathAndName(moduleName, paths, projects, root) {
      }
      if (!pluginPath) {
          try {
@@ -5495,10 +5346,10 @@ index 867a717e26592ed291df332083e1aded275dc404..8af158796c275950c11c55953b6deb63
 +    performance.measure(`postTasksExecution`, `postTasksExecution:start`, `postTasksExecution:end`);
  }
 diff --git a/dist/src/project-graph/project-graph.js b/dist/src/project-graph/project-graph.js
-index 3ab406eee377e39ebd9229a1d07b7b11c94413b2..1f14ec608e0386ce0918db7ca14f29a635a87a95 100644
+index ed8f3a0c8b814e9633e0900ba04c1f269ad63b1a..8720ba68d58dd35021dcd704cbca3b21fc50f38e 100644
 --- a/dist/src/project-graph/project-graph.js
 +++ b/dist/src/project-graph/project-graph.js
-@@ -357,6 +357,13 @@ async function createProjectGraphAndSourceMapsAsync(opts = {
+@@ -386,6 +386,13 @@ async function createProjectGraphAndSourceMapsAsync(opts = {
                  (0, tmp_dir_1.markDaemonAsDisabled)(e.message);
                  return buildProjectGraphAndSourceMapsWithoutDaemon();
              }
@@ -5510,26 +5361,26 @@ index 3ab406eee377e39ebd9229a1d07b7b11c94413b2..1f14ec608e0386ce0918db7ca14f29a6
 +                return buildProjectGraphAndSourceMapsWithoutDaemon();
 +            }
              if (e.daemonPermissionError) {
-                 // Deliberately not disabled: unlike the inotify limit above, a socket
-                 // owned by someone else stops being there when it is removed or the
+                 // Disabled for this process only: unlike the inotify limit above, a
+                 // socket owned by someone else stops being there when it is removed or
 diff --git a/dist/src/tasks-runner/cache.js b/dist/src/tasks-runner/cache.js
-index 2682544b9e9c1378363f3570bd93e3b3909975f2..4fb3fde3fc90bde4737b0fe0a6c6260c371d7af4 100644
+index 2a0fe04c496b34c452cad622fc928f8c8a13bd9d..1834dece2f53a275189a25ac9562008ff0fc4c37 100644
 --- a/dist/src/tasks-runner/cache.js
 +++ b/dist/src/tasks-runner/cache.js
-@@ -28,6 +28,8 @@ const workspace_root_1 = require("../utils/workspace-root");
- const default_tasks_runner_1 = require("./default-tasks-runner");
+@@ -30,6 +30,8 @@ const default_tasks_runner_1 = require("./default-tasks-runner");
  const task_io_service_1 = require("./task-io-service");
  const handle_import_1 = require("../utils/handle-import");
+ const installation_directory_1 = require("../utils/installation-directory");
 +const task_artifacts_1 = require("./task-artifacts");
 +const remote_cache_outage_1 = require("./remote-cache-outage");
  // This function is called once during tasks runner initialization. It checks if the db cache is enabled and logs a warning if it is not.
  function dbCacheEnabled() {
      // ...but if on wasm and the the db cache isnt supported we shouldn't warn
-@@ -181,10 +183,22 @@ class DbCache {
-                     'Its outputs contain a symlink that points outside the output it is in.',
+@@ -223,10 +225,22 @@ class DbCache {
+                     'One of its outputs is a symlink, or contains a symlink that points outside the workspace.',
                  ],
              });
-+            return applied;
++            return null;
 +        }
 +        // The native call restores the outputs itself, under this same condition:
 +        // it removes each output the artifact holds and copies it whole. It also
@@ -5542,33 +5393,36 @@ index 2682544b9e9c1378363f3570bd93e3b3909975f2..4fb3fde3fc90bde4737b0fe0a6c6260c
 +            removeAbsentOutputs(workspace_root_1.workspaceRoot, res.outputsPath, relativeOutputs);
 +            stampRestoredOutputs(workspace_root_1.workspaceRoot, res.outputsPath, (0, native_1.expandOutputs)(res.outputsPath, relativeOutputs));
          }
-         return applied;
+         return terminalOutput;
      }
 -    async put(task, terminalOutput, outputs, code) {
 +    async put(task, terminalOutput, outputs, code, artifacts) {
-         return tryAndRetry(async () => {
-             const { expandedOutputs, files, outputsBelowALink } = this.cache.put(task.hash, terminalOutput, outputs, code);
-             // Notify TaskIOService of actual output files
-@@ -198,8 +212,16 @@ class DbCache {
-                     ],
-                 });
-             }
--            else if (this.remoteCache) {
--                await this.remoteCache.store(task.hash, this.cache.cacheDirectory, terminalOutput, code);
-+            else {
-+                // A declaring task's artifacts enter the entry before any remote store archives it. The native put above
-+                // replaced the entry's directory, so no earlier sidecar is left to clear, and a task with none costs nothing.
-+                if (artifacts !== undefined)
-+                    (0, task_artifacts_1.writeTaskArtifacts)((0, path_1.join)(this.cache.cacheDirectory, task.hash), artifacts);
-+                if (this.remoteCache) {
-+                    // A store policy (NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB) decides on how long the task
-+                    // ran, before any archive is built. The orchestrator sets both times before it calls put.
-+                    await this.remoteCache.store(task.hash, this.cache.cacheDirectory, terminalOutput, code, task.endTime - task.startTime);
-+                }
-             }
+         const { expandedOutputs, files, outputsBelowALink } = await tryAndRetry(async () => this.cache.put(task.hash, terminalOutput, outputs, code));
+         // Notify TaskIOService of actual output files
+         (0, task_io_service_1.getTaskIOService)().notifyTaskOutputs(task.id, expandedOutputs);
+@@ -240,6 +254,10 @@ class DbCache {
+             });
              return files;
-         });
-@@ -214,7 +236,7 @@ class DbCache {
+         }
++        // A declaring task's artifacts enter the entry before any remote store archives it. The native put above
++        // replaced the entry's directory, so no earlier sidecar is left to clear, and a task with none costs nothing.
++        if (artifacts !== undefined)
++            (0, task_artifacts_1.writeTaskArtifacts)((0, path_1.join)(this.cache.cacheDirectory, task.hash), artifacts);
+         if (!this.remoteCache) {
+             return files;
+         }
+@@ -249,7 +267,9 @@ class DbCache {
+         // failures are still retried and only the final rejection degrades to a
+         // skipped upload.
+         try {
+-            await tryAndRetry(async () => this.remoteCache.store(task.hash, this.cache.cacheDirectory, terminalOutput, code));
++            // A store policy (NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB) decides on how long the task
++            // ran, before any archive is built. The orchestrator sets both times before it calls put.
++            await tryAndRetry(async () => this.remoteCache.store(task.hash, this.cache.cacheDirectory, terminalOutput, code, task.endTime - task.startTime));
+         }
+         catch (e) {
+             handleRemoteCacheError(e, 'write to', task);
+@@ -266,7 +286,7 @@ class DbCache {
          this.cache.recordTerminalOutputs(records);
      }
      copyFilesFromCache(_, cachedResult, outputs) {
@@ -5577,7 +5431,7 @@ index 2682544b9e9c1378363f3570bd93e3b3909975f2..4fb3fde3fc90bde4737b0fe0a6c6260c
      }
      removeOldCacheRecords() {
          return this.cache.removeOldCacheRecords();
-@@ -309,7 +331,9 @@ class DbCache {
+@@ -361,7 +381,9 @@ class DbCache {
              if (process.env.NODE_TLS_REJECT_UNAUTHORIZED === '0') {
                  process.emitWarning("Setting the NODE_TLS_REJECT_UNAUTHORIZED environment variable to '0' makes TLS connections and HTTPS requests insecure by disabling certificate verification.");
              }
@@ -5588,7 +5442,7 @@ index 2682544b9e9c1378363f3570bd93e3b3909975f2..4fb3fde3fc90bde4737b0fe0a6c6260c
          }
          return null;
      }
-@@ -468,6 +492,7 @@ class Cache {
+@@ -537,6 +559,7 @@ class Cache {
                      await this.copy(cached, src);
                  }
              }));
@@ -5596,10 +5450,10 @@ index 2682544b9e9c1378363f3570bd93e3b3909975f2..4fb3fde3fc90bde4737b0fe0a6c6260c
          });
      }
      temporaryOutputPath(task) {
-@@ -573,6 +598,213 @@ class Cache {
-     }
+@@ -681,6 +704,213 @@ function handleRemoteCacheError(e, operation, task) {
+         ],
+     });
  }
- exports.Cache = Cache;
 +/**
 + * Gives each file a cache restore wrote the time of the restore. The native
 + * copy (`std::fs::copy`) clones a file on macOS and keeps its timestamps, so a
@@ -5811,7 +5665,7 @@ index 2682544b9e9c1378363f3570bd93e3b3909975f2..4fb3fde3fc90bde4737b0fe0a6c6260c
      let attempts = 0;
      // Generate a random number between 2 and 4 to raise to the power of attempts
 diff --git a/dist/src/tasks-runner/create-task-graph.js b/dist/src/tasks-runner/create-task-graph.js
-index f4a1fff10b97bb9418a8905ff34629991b6d19ea..7e94020aaa31f683f446af979fb7c937ff4077b0 100644
+index 6ec8d3828f262c57c1c1586fbdab1c49c8a6f9e3..d8f82e12f23f87d96d510f664afbde346320ec8d 100644
 --- a/dist/src/tasks-runner/create-task-graph.js
 +++ b/dist/src/tasks-runner/create-task-graph.js
 @@ -67,11 +67,40 @@ class ProcessTasks {
@@ -5857,28 +5711,29 @@ index f4a1fff10b97bb9418a8905ff34629991b6d19ea..7e94020aaa31f683f446af979fb7c937
          if (this.seen.has(seenKey)) {
              return;
          }
-@@ -79,14 +108,17 @@ class ProcessTasks {
-         const dependencyConfigs = (0, utils_1.getDependencyConfigs)({ project: task.target.project, target: task.target.target }, this.extraTargetDependencies, this.projectGraph, this.allTargetNames);
-         for (const dependencyConfig of dependencyConfigs) {
-             const taskOverrides = createTaskOverrides(dependencyConfig, overrides, task, this.projectGraph);
-+            // A dependency that names its configuration runs in it and passes it on to what it depends on; one that
-+            // names none runs in the configuration the run asked for, as before.
-+            const dependencyConfiguration = dependencyConfig.configuration ?? configuration;
-             if (dependencyConfig.projects) {
--                this.processTasksForMultipleProjects(dependencyConfig, configuration, task, taskOverrides, overrides);
-+                this.processTasksForMultipleProjects(dependencyConfig, dependencyConfiguration, task, taskOverrides, overrides);
+@@ -83,15 +112,18 @@ class ProcessTasks {
+             let matchedTask = false;
+             for (const dependencyConfig of dependencyConfigs) {
+                 const taskOverrides = createTaskOverrides(dependencyConfig, overrides, task, this.projectGraph);
++                // A dependency that names its configuration runs in it and passes it on to what it depends on; one that
++                // names none runs in the configuration the run asked for, as before.
++                const dependencyConfiguration = dependencyConfig.configuration ?? configuration;
+                 if (dependencyConfig.projects) {
+                     matchedTask =
+-                        this.processTasksForMultipleProjects(dependencyConfig, configuration, task, taskOverrides, overrides) || matchedTask;
++                        this.processTasksForMultipleProjects(dependencyConfig, dependencyConfiguration, task, taskOverrides, overrides) || matchedTask;
+                 }
+                 else if (dependencyConfig.dependencies) {
+-                    this.processTasksForDependencies(projectUsedToDeriveDependencies, dependencyConfig, configuration, task, taskOverrides, overrides);
++                    this.processTasksForDependencies(projectUsedToDeriveDependencies, dependencyConfig, dependencyConfiguration, task, taskOverrides, overrides);
+                 }
+                 else {
+-                    this.processTasksForSingleProject(task, task.target.project, dependencyConfig, configuration, taskOverrides, overrides);
++                    this.processTasksForSingleProject(task, task.target.project, dependencyConfig, dependencyConfiguration, taskOverrides, overrides);
+                 }
              }
-             else if (dependencyConfig.dependencies) {
--                this.processTasksForDependencies(projectUsedToDeriveDependencies, dependencyConfig, configuration, task, taskOverrides, overrides);
-+                this.processTasksForDependencies(projectUsedToDeriveDependencies, dependencyConfig, dependencyConfiguration, task, taskOverrides, overrides);
-             }
-             else {
--                this.processTasksForSingleProject(task, task.target.project, dependencyConfig, configuration, taskOverrides, overrides);
-+                this.processTasksForSingleProject(task, task.target.project, dependencyConfig, dependencyConfiguration, taskOverrides, overrides);
-             }
-         }
-     }
-@@ -113,8 +145,8 @@ class ProcessTasks {
+             // The parser fills in the current project for strings like "build:prod".
+@@ -132,8 +164,8 @@ class ProcessTasks {
                  this.tasks[selfTaskId] = newTask;
                  this.dependencies[selfTaskId] = [];
                  this.continuousDependencies[selfTaskId] = [];
@@ -5888,7 +5743,7 @@ index f4a1fff10b97bb9418a8905ff34629991b6d19ea..7e94020aaa31f683f446af979fb7c937
              if (task.id !== selfTaskId) {
                  this.recordEdge(task, selfTaskId, taskOverrides);
                  if (this.tasks[selfTaskId].continuous) {
-@@ -153,13 +185,15 @@ class ProcessTasks {
+@@ -174,13 +206,15 @@ class ProcessTasks {
                      this.tasks[depTargetId] = newTask;
                      this.dependencies[depTargetId] = [];
                      this.continuousDependencies[depTargetId] = [];
@@ -6034,7 +5889,7 @@ index 4824a4ad117bec083da7502891f88651dba1b48f..ea27b2edf6dd505db797ca590c0d0d94
          const runs = [];
          // Only check for flaky tasks among cacheable tasks
 diff --git a/dist/src/tasks-runner/life-cycles/task-profiling-life-cycle.js b/dist/src/tasks-runner/life-cycles/task-profiling-life-cycle.js
-index d806bce7abd862fca0e73289d04c01d223f4a1e5..bffb669ffb511ec469b9bf62a29726b5c5aedcfe 100644
+index 66e16dc6880b7ebda6253116e56b40e661cf2ce6..4f12f969b9e64f08f8c98fa9798e2430002d301c 100644
 --- a/dist/src/tasks-runner/life-cycles/task-profiling-life-cycle.js
 +++ b/dist/src/tasks-runner/life-cycles/task-profiling-life-cycle.js
 @@ -22,10 +22,11 @@ class TaskProfilingLifeCycle {
@@ -6226,7 +6081,7 @@ index 0000000000000000000000000000000000000000..6a09eaddf12b558dbe78044e715e617f
 +}
 diff --git a/dist/src/tasks-runner/remote-cache-outage.js b/dist/src/tasks-runner/remote-cache-outage.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..85a6d257c34dd84bb2acc85b62f4e0e97aed9e69
+index 0000000000000000000000000000000000000000..14f303cdc19fdd9eb1c3747a6b131ccaf3a1f608
 --- /dev/null
 +++ b/dist/src/tasks-runner/remote-cache-outage.js
 @@ -0,0 +1,264 @@
@@ -6258,8 +6113,8 @@ index 0000000000000000000000000000000000000000..85a6d257c34dd84bb2acc85b62f4e0e9
 + * (`native/cache/errors.rs` RequestError, `http_remote_cache.rs` body read).
 + */
 +const UNREACHABLE = ['Failed to send request: ', 'Failed to read remote cache response body: '];
-+/** A 5xx status: the server answered that it cannot serve the cache now. */
-+const SERVER_ERROR = /^Misconfigured remote cache endpoint: Unexpected response status: 5\d\d\b/;
++/** A 5xx (or 429) status: the server answered that it cannot serve the cache now. */
++const SERVER_ERROR = /^(?:Misconfigured remote cache endpoint: Unexpected response status: 5\d\d\b|The remote cache server could not serve this request: Response status: (?:429|5\d\d)\b)/;
 +/**
 + * Decides what a settled remote cache request means for the run. An answer is
 + * used; a request the server never answered, or answered with a server error,
@@ -6495,10 +6350,10 @@ index 0000000000000000000000000000000000000000..85a6d257c34dd84bb2acc85b62f4e0e9
 +    }
 +}
 diff --git a/dist/src/tasks-runner/run-command.js b/dist/src/tasks-runner/run-command.js
-index 3ef22d34dba3df708dde09523ef4268a290c69c0..f8feb94426f24f3abfd2182bd6c1ee11ab8a3303 100644
+index 448b4ddb4527a91e72321ce804469f16abf38563..f7ddbf047ed94a1a949624c11e579c1f330f09d4 100644
 --- a/dist/src/tasks-runner/run-command.js
 +++ b/dist/src/tasks-runner/run-command.js
-@@ -359,6 +359,8 @@ async function runCommand(taskSelection, currentProjectGraph, { nxJson }, nxArgs
+@@ -357,6 +357,8 @@ async function runCommand(taskSelection, currentProjectGraph, { nxJson }, nxArgs
              id,
              workspaceRoot: workspace_root_1.workspaceRoot,
              nxJsonConfiguration: nxJson,
@@ -6507,7 +6362,7 @@ index 3ef22d34dba3df708dde09523ef4268a290c69c0..f8feb94426f24f3abfd2182bd6c1ee11
              argv: process.argv,
          });
          const startTime = Date.now();
-@@ -443,7 +445,10 @@ async function printConfigureAiAgentsDisclaimer() {
+@@ -446,7 +448,10 @@ async function printConfigureAiAgentsDisclaimer() {
          if ((0, is_ci_1.isCI)()) {
              return;
          }
@@ -6798,10 +6653,10 @@ index 0000000000000000000000000000000000000000..e65ee06a9292f332d7d92f3ba15b6ac0
 +    return artifacts !== undefined && declared.every((name) => Object.hasOwn(artifacts, name)) ? verified : null;
 +}
 diff --git a/dist/src/tasks-runner/task-env.js b/dist/src/tasks-runner/task-env.js
-index bded0d604f20417f61fdf18bcf62b09966847d43..2aa4f9cde2f677b89032b439ef90c7c7ee68f977 100644
+index 146179082f588a7f1e27604c79ead07588abb7e9..b72977573aafdca9db03966ad341e57e334c14e6 100644
 --- a/dist/src/tasks-runner/task-env.js
 +++ b/dist/src/tasks-runner/task-env.js
-@@ -49,29 +49,20 @@ function getEnvVariablesForBatchProcess(skipNxCache, captureStderr) {
+@@ -51,28 +51,20 @@ function getEnvVariablesForBatchProcess(skipNxCache, captureStderr) {
      delete res[ready_signal_1.READY_URL_ENV];
      return res;
  }
@@ -6827,9 +6682,10 @@ index bded0d604f20417f61fdf18bcf62b09966847d43..2aa4f9cde2f677b89032b439ef90c7c7
 -    const cached = taskSpecificEnvCache.get(task.id);
 -    if (cached)
 -        return cached;
-     // Unload any dot env files at the root of the workspace that were loaded on init of Nx.
-     const taskEnv = unloadDotEnvFiles({ ...process.env });
+-    const taskEnv = { ...getRootUnloadedEnv() };
 -    const env = process.env.NX_LOAD_DOT_ENV_FILES === 'true'
++    // Unload any dot env files at the root of the workspace that were loaded on init of Nx.
++    const taskEnv = unloadDotEnvFiles({ ...process.env });
 +    return process.env.NX_LOAD_DOT_ENV_FILES === 'true'
          ? loadDotEnvFilesForTask(task, graph, taskEnv)
          : // If not loading dot env files, ensure env vars created by system are still loaded
@@ -6837,8 +6693,8 @@ index bded0d604f20417f61fdf18bcf62b09966847d43..2aa4f9cde2f677b89032b439ef90c7c7
 -    taskSpecificEnvCache.set(task.id, env);
 -    return env;
  }
- /**
-  * Reconstructs, at graph-construction time, the env a task would see: the
+ const ROOT_DOT_ENV_FILES = ['.env', '.local.env', '.env.local'];
+ let rootUnloadedEnv;
 diff --git a/dist/src/tasks-runner/task-graph-utils.d.ts b/dist/src/tasks-runner/task-graph-utils.d.ts
 index c808d03befeaa74a79967f03c5a0dcf86685c2e7..024f58d5b865e4080bc6fd47584838567219ec6e 100644
 --- a/dist/src/tasks-runner/task-graph-utils.d.ts
@@ -6936,7 +6792,7 @@ index f9f93ce62eab9448a72ad9d95b962067de113f1c..8657ded47a3b9df09d7a7ee8ed04490e
      }
      return cycles.size ? cycles : null;
 diff --git a/dist/src/tasks-runner/task-orchestrator.d.ts b/dist/src/tasks-runner/task-orchestrator.d.ts
-index 6661a4e8547ed108c65712dbc7b45bd80d3101a3..b3bcf0a51fd16f3a5f8b492e82fdb57a12bf6a0b 100644
+index e0806eaea15242cb2d382d87db4b90d097fe2876..d4360baad639c071c4203d10cc1c3ea3a8e6b7fc 100644
 --- a/dist/src/tasks-runner/task-orchestrator.d.ts
 +++ b/dist/src/tasks-runner/task-orchestrator.d.ts
 @@ -42,6 +42,7 @@ export declare class TaskOrchestrator {
@@ -6964,7 +6820,7 @@ index 6661a4e8547ed108c65712dbc7b45bd80d3101a3..b3bcf0a51fd16f3a5f8b492e82fdb57a
      private runningContinuousTasks;
      private runningRunCommandsTasks;
      private runningDiscreteTasks;
-@@ -73,6 +77,8 @@ export declare class TaskOrchestrator {
+@@ -74,6 +78,8 @@ export declare class TaskOrchestrator {
      private cleanupPromise;
      private signalHandlers;
      private tasksWithPersistedOutput;
@@ -6973,7 +6829,7 @@ index 6661a4e8547ed108c65712dbc7b45bd80d3101a3..b3bcf0a51fd16f3a5f8b492e82fdb57a
      constructor(hasher: TaskHasher, initiatingProject: string | undefined, initiatingTasks: Task[], projectGraph: ProjectGraph, taskGraph: TaskGraph, nxJson: NxJsonConfiguration, options: NxArgs & DefaultTasksRunnerOptions, bail: boolean, daemon: DaemonClient, 
      /** What the user named; undefined means they named nothing. */
      specifiedOutputStyle: OutputStyle | undefined, 
-@@ -84,6 +90,7 @@ export declare class TaskOrchestrator {
+@@ -85,6 +91,7 @@ export declare class TaskOrchestrator {
      run(): Promise<{
          [k: string]: TaskStatus;
      }>;
@@ -6981,7 +6837,7 @@ index 6661a4e8547ed108c65712dbc7b45bd80d3101a3..b3bcf0a51fd16f3a5f8b492e82fdb57a
      nextBatch(): Batch;
      /**
       * Coordinator loop. All batch operations (hashing, cache resolution)
-@@ -99,6 +106,7 @@ export declare class TaskOrchestrator {
+@@ -100,6 +107,7 @@ export declare class TaskOrchestrator {
      private executeContinuousTaskLoop;
      private hasUnresolvedCacheableTask;
      private scheduleAfterReadiness;
@@ -6989,7 +6845,7 @@ index 6661a4e8547ed108c65712dbc7b45bd80d3101a3..b3bcf0a51fd16f3a5f8b492e82fdb57a
      private processTask;
      processAllScheduledTasks(): void;
      processTasks(taskIds: string[]): void;
-@@ -136,12 +144,9 @@ export declare class TaskOrchestrator {
+@@ -137,12 +145,9 @@ export declare class TaskOrchestrator {
       * cache fetch + lifecycle to the public method. Returns true if any
       * tasks were resolved.
       *
@@ -7005,7 +6861,7 @@ index 6661a4e8547ed108c65712dbc7b45bd80d3101a3..b3bcf0a51fd16f3a5f8b492e82fdb57a
       */
      private resolveCachedTasksBulk;
      /**
-@@ -158,6 +163,7 @@ export declare class TaskOrchestrator {
+@@ -159,6 +164,7 @@ export declare class TaskOrchestrator {
      private applyBatchCachedResults;
      private hashBatchTasks;
      applyFromCacheOrRunBatch(doNotSkipCache: boolean, batch: Batch, groupId: number): Promise<TaskResult[]>;
@@ -7013,7 +6869,7 @@ index 6661a4e8547ed108c65712dbc7b45bd80d3101a3..b3bcf0a51fd16f3a5f8b492e82fdb57a
      private runBatchWave;
      private runBatch;
      /**
-@@ -252,12 +258,11 @@ export declare class TaskOrchestrator {
+@@ -253,12 +259,11 @@ export declare class TaskOrchestrator {
       * don't actually compete for parallelism.
       */
      resolveCachedTasks(doNotSkipCache: boolean, tasks: Task[], groupId: number): Promise<TaskResult[]>;
@@ -7029,7 +6885,7 @@ index 6661a4e8547ed108c65712dbc7b45bd80d3101a3..b3bcf0a51fd16f3a5f8b492e82fdb57a
       */
      private dispatchDiscreteWorker;
      /**
-@@ -269,11 +274,14 @@ export declare class TaskOrchestrator {
+@@ -270,11 +275,14 @@ export declare class TaskOrchestrator {
       */
      private handleDiscreteWorkerFailure;
      /**
@@ -7048,7 +6904,7 @@ index 6661a4e8547ed108c65712dbc7b45bd80d3101a3..b3bcf0a51fd16f3a5f8b492e82fdb57a
      private runTaskInForkedProcess;
      startContinuousTask(task: Task, groupId: number): Promise<NoopChildProcess | RunningTask | SharedRunningTask>;
 diff --git a/dist/src/tasks-runner/task-orchestrator.js b/dist/src/tasks-runner/task-orchestrator.js
-index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f77c457c11 100644
+index 56d6a683b7bf90452de089f543c0f52dff922920..0a6f21dccd02fa32d450e4261e88b94e6b863614 100644
 --- a/dist/src/tasks-runner/task-orchestrator.js
 +++ b/dist/src/tasks-runner/task-orchestrator.js
 @@ -20,6 +20,7 @@ const params_1 = require("../utils/params");
@@ -7068,7 +6924,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
  /**
   * Resolve a batch executor's per-task result to a TaskStatus. Prefers an
   * explicit `status` from the executor; falls back to the `success` boolean
-@@ -150,11 +153,12 @@ class TaskOrchestrator {
+@@ -153,11 +156,12 @@ class TaskOrchestrator {
          // underlying real tasks become the anchors.
          this.initializingTaskIds = (0, utils_1.expandInitiatingTasksThroughNoop)(this.initiatingTasks, this.taskGraph, this.projectGraph);
          this.processedTasks = new Map();
@@ -7086,7 +6942,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          this.cacheMissedHashes = new Set();
          // The files the cache just wrote or restored, by task id, for postRunSteps
          // to hand the daemon instead of it walking the outputs again.
-@@ -164,6 +168,9 @@ class TaskOrchestrator {
+@@ -167,6 +171,9 @@ class TaskOrchestrator {
          this.pendingDiscreteWorkers = new Set();
          this.groups = [];
          this.continuousTasksStarted = 0;
@@ -7096,7 +6952,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          /**
           * How many folds each batch id has rendered. A batch that reports a strict
           * subset of its tasks is re-run under the same id, so one id can produce more
-@@ -173,6 +180,7 @@ class TaskOrchestrator {
+@@ -176,6 +183,7 @@ class TaskOrchestrator {
          this.bailed = false;
          this.resolveStopPromise = null;
          this.stopRequested = false;
@@ -7104,7 +6960,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          this.runningContinuousTasks = new Map();
          this.runningRunCommandsTasks = new Map();
          this.runningDiscreteTasks = new Map();
-@@ -195,6 +203,9 @@ class TaskOrchestrator {
+@@ -200,6 +208,9 @@ class TaskOrchestrator {
          // exit, and the paths that never spawn one write it inline. The backstop in
          // postRunSteps consults this so a task's output is written exactly once.
          this.tasksWithPersistedOutput = new Set();
@@ -7114,7 +6970,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
      }
      async init() {
          this.setupSignalHandlers();
-@@ -214,9 +225,24 @@ class TaskOrchestrator {
+@@ -219,9 +230,24 @@ class TaskOrchestrator {
          }
      }
      async run() {
@@ -7139,7 +6995,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          process.stdout.setMaxListeners(total + events_1.defaultMaxListeners);
          process.stderr.setMaxListeners(total + events_1.defaultMaxListeners);
          process.setMaxListeners(total + events_1.defaultMaxListeners);
-@@ -252,8 +278,6 @@ class TaskOrchestrator {
+@@ -257,8 +283,6 @@ class TaskOrchestrator {
              // the native half does not exist.
              (0, cache_1.sweepBatchOutputs)();
          }
@@ -7148,7 +7004,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          // Public API (defaultTasksRunner) returns a plain object keyed by
          // task id. Internal state is a Map for faster lookup.
          return Object.fromEntries(this.completedTasks);
-@@ -307,7 +331,7 @@ class TaskOrchestrator {
+@@ -312,7 +336,7 @@ class TaskOrchestrator {
                  if (unhashed.length > 0) {
                      const perTaskEnvs = {};
                      for (const task of unhashed) {
@@ -7157,7 +7013,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
                      }
                      await (0, hash_task_1.hashTasks)(this.hasher, this.projectGraph, this.fullTaskGraph, perTaskEnvs, this.taskDetails, unhashed);
                  }
-@@ -345,6 +369,18 @@ class TaskOrchestrator {
+@@ -350,6 +374,18 @@ class TaskOrchestrator {
                  const groupId = this.closeGroup();
                  this.dispatchDiscreteWorker(doNotSkipCache, task, groupId);
              }
@@ -7176,7 +7032,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
              // 6. Nothing left to dispatch and nothing in flight — done.
              if (!this.tasksSchedule.hasTasks() &&
                  this.pendingDiscreteWorkers.size === 0) {
-@@ -410,9 +446,18 @@ class TaskOrchestrator {
+@@ -415,9 +451,18 @@ class TaskOrchestrator {
          }
      }
      // region Processing Scheduled Tasks
@@ -7196,7 +7052,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          if (!task.hash) {
              await (0, hash_task_1.hashTask)(this.hasher, this.projectGraph, this.fullTaskGraph, task, taskSpecificEnv, this.taskDetails);
          }
-@@ -510,12 +555,16 @@ class TaskOrchestrator {
+@@ -515,12 +560,16 @@ class TaskOrchestrator {
          const batchResults = await this.cache.getBatch(tasksToQuery);
          const cacheHits = [];
          for (const task of tasksToQuery) {
@@ -7215,7 +7071,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
                  cacheHits.push({ task, cachedResult });
              }
              else {
-@@ -570,6 +619,7 @@ class TaskOrchestrator {
+@@ -575,6 +624,7 @@ class TaskOrchestrator {
                  code: cachedResult.code,
                  status,
                  terminalOutput: cachedResult.terminalOutput,
@@ -7223,7 +7079,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
              });
          }
          return results;
-@@ -581,12 +631,9 @@ class TaskOrchestrator {
+@@ -586,12 +636,9 @@ class TaskOrchestrator {
       * cache fetch + lifecycle to the public method. Returns true if any
       * tasks were resolved.
       *
@@ -7239,7 +7095,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
       */
      async resolveCachedTasksBulk() {
          const { scheduledTasks } = this.tasksSchedule.getAllScheduledTasks();
-@@ -701,7 +748,7 @@ class TaskOrchestrator {
+@@ -706,7 +753,7 @@ class TaskOrchestrator {
          // single-task path.
          const perTaskEnvs = {};
          for (const task of tasks) {
@@ -7248,7 +7104,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          }
          await (0, hash_task_1.hashTasks)(this.hasher, this.projectGraph, this.fullTaskGraph, perTaskEnvs, this.taskDetails, tasks);
      }
-@@ -709,6 +756,17 @@ class TaskOrchestrator {
+@@ -714,6 +761,17 @@ class TaskOrchestrator {
          if (this.bailed || this.stopRequested) {
              return [];
          }
@@ -7266,7 +7122,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          const applyFromCacheOrRunBatchStart = perf_hooks_1.performance.mark('TaskOrchestrator-apply-from-cache-or-run-batch:start');
          const taskIds = Object.keys(batch.taskGraph.tasks);
          this.options.lifeCycle.registerRunningBatch?.(batch.id, {
-@@ -1062,6 +1120,20 @@ class TaskOrchestrator {
+@@ -1081,6 +1139,20 @@ class TaskOrchestrator {
       * don't actually compete for parallelism.
       */
      async resolveCachedTasks(doNotSkipCache, tasks, groupId) {
@@ -7287,7 +7143,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          if (!doNotSkipCache || tasks.length === 0)
              return [];
          const cacheableTasks = tasks.filter((t) => t.cache);
-@@ -1088,10 +1160,8 @@ class TaskOrchestrator {
+@@ -1107,10 +1179,8 @@ class TaskOrchestrator {
      }
      /**
       * Fire a discrete-task worker and track it in pendingDiscreteWorkers until
@@ -7300,7 +7156,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
       */
      dispatchDiscreteWorker(doNotSkipCache, task, groupId) {
          const worker = this.runTaskDirectly(doNotSkipCache, task, groupId)
-@@ -1125,9 +1195,11 @@ class TaskOrchestrator {
+@@ -1144,9 +1214,11 @@ class TaskOrchestrator {
          await this.postRunSteps([{ task, status: 'failure', terminalOutput }], doNotSkipCache, groupId);
      }
      /**
@@ -7315,7 +7171,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
       */
      async runTaskDirectly(doNotSkipCache, task, groupId) {
          // Wait for task to be processed
-@@ -1155,6 +1227,18 @@ class TaskOrchestrator {
+@@ -1174,6 +1246,18 @@ class TaskOrchestrator {
                  terminalOutput: waitError.message,
              };
          }
@@ -7334,7 +7190,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          await this.preRunSteps([task], { groupId });
          const pipeOutput = await this.pipeOutputCapture(task);
          const temporaryOutputPath = this.cache.temporaryOutputPath(task);
-@@ -1170,6 +1254,11 @@ class TaskOrchestrator {
+@@ -1189,6 +1273,11 @@ class TaskOrchestrator {
              ? (0, task_env_1.getEnvVariablesForTask)(task, taskSpecificEnv, (0, task_env_1.getForceColorForChild)(), this.options.skipNxCache, this.options.captureStderr, null, null)
              : (0, task_env_1.getEnvVariablesForTask)(task, taskSpecificEnv, undefined, this.options.skipNxCache, this.options.captureStderr, temporaryOutputPath, streamOutput);
          Object.assign(env, this.getReadyUrlEnv(task));
@@ -7346,7 +7202,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          let resolveDiscreteExit;
          const discreteExitHandled = new Promise((r) => (resolveDiscreteExit = r));
          this.discreteTaskExitHandled.set(task.id, discreteExitHandled);
-@@ -1197,6 +1286,9 @@ class TaskOrchestrator {
+@@ -1216,6 +1305,9 @@ class TaskOrchestrator {
                      code,
                      status: isStopping ? 'stopped' : code === 0 ? 'success' : 'failure',
                      terminalOutput,
@@ -7356,7 +7212,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
                  };
              }
              catch (e) {
-@@ -1216,6 +1308,7 @@ class TaskOrchestrator {
+@@ -1235,6 +1327,7 @@ class TaskOrchestrator {
              return result;
          }
          finally {
@@ -7364,7 +7220,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
              this.discreteTaskExitHandled.delete(task.id);
              resolveDiscreteExit();
          }
-@@ -1382,8 +1475,22 @@ class TaskOrchestrator {
+@@ -1406,8 +1499,22 @@ class TaskOrchestrator {
          }
      }
      async startContinuousTask(task, groupId) {
@@ -7389,7 +7245,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
              // This branch never reads the hash, so a failure to compute it is dropped
              void this.processedTasks.get(task.id)?.catch(() => { });
              let readyWhen;
-@@ -1432,11 +1539,6 @@ class TaskOrchestrator {
+@@ -1456,11 +1563,6 @@ class TaskOrchestrator {
              await this.scheduleNextTasksAndReleaseThreads();
              return runningTask;
          }
@@ -7401,7 +7257,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          let pipeOutput;
          let temporaryOutputPath;
          let streamOutput;
-@@ -1485,7 +1587,11 @@ class TaskOrchestrator {
+@@ -1509,7 +1611,11 @@ class TaskOrchestrator {
              return new noop_child_process_1.NoopChildProcess({ code: 1, terminalOutput: '' });
          }
          let childProcess;
@@ -7413,7 +7269,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
              await this.preRunSteps([task], { groupId });
              this.detectTaskInvocationLoop(task);
              childProcess = await this.runTask(task, streamOutput, env, temporaryOutputPath, pipeOutput);
-@@ -1515,15 +1621,19 @@ class TaskOrchestrator {
+@@ -1539,15 +1645,19 @@ class TaskOrchestrator {
              // release paths (completeContinuousTask, the signal handler) both iterate
              // that map. Drop it here or siblings wait on a task no one is running.
              this.runningTasksService?.removeRunningTask(task.id);
@@ -7440,7 +7296,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
              });
          }));
          await this.scheduleNextTasksAndReleaseThreads();
-@@ -1846,8 +1956,8 @@ class TaskOrchestrator {
+@@ -1872,8 +1982,8 @@ class TaskOrchestrator {
          if (resultsToCache.length > 0) {
              // cache the results
              perf_hooks_1.performance.mark('cache-results-start');
@@ -7451,7 +7307,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
                  if (files)
                      this.copiedOutputFiles.set(task.id, files);
              }));
-@@ -2004,13 +2114,14 @@ class TaskOrchestrator {
+@@ -2030,13 +2140,14 @@ class TaskOrchestrator {
          // 1. endTasks FIRST (non-skipped only)
          const tasksToReport = [];
          const taskIds = [];
@@ -7467,7 +7323,7 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
                      code: status === 'success' ||
                          status === 'local-cache' ||
                          status === 'local-cache-kept-existing' ||
-@@ -2114,22 +2225,32 @@ class TaskOrchestrator {
+@@ -2140,22 +2251,32 @@ class TaskOrchestrator {
          if (tasks.length === 0)
              return resultMap;
          if (this.daemon?.enabled()) {
@@ -7506,16 +7362,16 @@ index 744f58d2a545daa574ea0f86ec3c2d549b0a0224..bb2b3b0f029d5ac264edfecee686b3f7
          }
      }
      // endregion utils
-@@ -2217,6 +2338,8 @@ class TaskOrchestrator {
-         // Waiters must not sit out a probe once the run is stopping
+@@ -2244,6 +2365,8 @@ class TaskOrchestrator {
          this.abortAllReadiness();
+         const probesStopped = Promise.allSettled(this.readinessProbes);
          this.readySignal?.close();
 +        const cause = this.stopSignal ? `the client received ${this.stopSignal}` : this.stopRequested ? 'the run was stopped' : 'the run ended';
 +        await Promise.all([this.taskOutputLeases.cancelPending(cause), this.continuousStartupLeases.cancelPending(cause)]);
          // Mark all running tasks for intentional stop
          const reason = this.stopRequested ? 'interrupted' : 'fulfilled';
          for (const entry of this.runningContinuousTasks.values()) {
-@@ -2286,6 +2409,7 @@ class TaskOrchestrator {
+@@ -2314,6 +2437,7 @@ class TaskOrchestrator {
              if (this.stopRequested)
                  return;
              this.stopRequested = true;
@@ -7842,7 +7698,7 @@ index d5b07327ba353333ace23101ea218b649fc0beb4..bedbed4bc2fa7a0f0a1aff7d736e979a
      getIncompleteTasks(): Task[];
      private scheduleTasks;
 diff --git a/dist/src/tasks-runner/tasks-schedule.js b/dist/src/tasks-runner/tasks-schedule.js
-index e654d8c832c5275a2aaa5015887db9167392a694..3e8af252980e6fa141a4af35a51b0681468cf8b5 100644
+index 1f39550300fb1a987604e1664f569fa0ed503884..e77d94e3ed4aac6b7d84bef2399fd36484eb8deb 100644
 --- a/dist/src/tasks-runner/tasks-schedule.js
 +++ b/dist/src/tasks-runner/tasks-schedule.js
 @@ -38,6 +38,7 @@ class TasksSchedule {
@@ -7853,7 +7709,7 @@ index e654d8c832c5275a2aaa5015887db9167392a694..3e8af252980e6fa141a4af35a51b0681
          for (const project of Object.values(this.taskGraph.tasks).map((t) => t.target.project)) {
              this.projectDependencies[project] ??= (0, project_graph_utils_1.findAllProjectNodeDependencies)(project, this.reverseProjectGraph).length;
          }
-@@ -98,6 +99,26 @@ class TasksSchedule {
+@@ -109,6 +110,26 @@ class TasksSchedule {
          const [taskId] = this.scheduledTasks.splice(idx, 1);
          return this.taskGraph.tasks[taskId];
      }
@@ -7880,7 +7736,7 @@ index e654d8c832c5275a2aaa5015887db9167392a694..3e8af252980e6fa141a4af35a51b0681
      nextBatch() {
          return this.scheduledBatches.length > 0
              ? this.scheduledBatches.shift()
-@@ -145,8 +166,12 @@ class TasksSchedule {
+@@ -156,8 +177,12 @@ class TasksSchedule {
          this.sortScheduledTasks();
      }
      sortScheduledTasks() {
@@ -7894,7 +7750,7 @@ index e654d8c832c5275a2aaa5015887db9167392a694..3e8af252980e6fa141a4af35a51b0681
              // First compare the length of task dependencies.
              const taskDifference = this.reverseTaskDeps[taskId2].length -
                  this.reverseTaskDeps[taskId1].length;
-@@ -313,3 +338,30 @@ class TasksSchedule {
+@@ -324,3 +349,30 @@ class TasksSchedule {
      }
  }
  exports.TasksSchedule = TasksSchedule;
@@ -8024,11 +7880,11 @@ index a1454a531c930ded0fe9de7e219bda61bfba09b2..121a38294d442426bfb165ac46bcc76c
 +    }
  }
 diff --git a/dist/src/utils/sync-generators.js b/dist/src/utils/sync-generators.js
-index d753d65ac4e40380a4dda94a34bc60e0d233f452..796630a927c81afefc9a0ec8d4edb7a274cbe217 100644
+index 71b64e10e5e7136d5c79c48c0157948016bd3282..b8adf246cffd2a91b70677b7acfc805556ec6d0e 100644
 --- a/dist/src/utils/sync-generators.js
 +++ b/dist/src/utils/sync-generators.js
-@@ -40,7 +40,7 @@ async function getSyncGeneratorChanges(generators) {
-         results = await runSyncGenerators(generators);
+@@ -40,7 +40,7 @@ async function getSyncGeneratorChanges(generators, projectGraph) {
+         results = await runSyncGenerators(generators, projectGraph);
      }
      else {
 -        results = await client_1.daemonClient.getSyncGeneratorChanges(generators);
@@ -8123,7 +7979,7 @@ index 8a4b38e06755c303b2328ff9ef01d06f49a7c249..b6791e6c0095652a34efdd4666442cd9
  export declare function resetWorkspaceContext(): void;
 +export declare function getWorkspaceContextArchiveGeneration(workspaceRoot: string): Promise<string | undefined>;
 diff --git a/dist/src/utils/workspace-context.js b/dist/src/utils/workspace-context.js
-index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..998c6d756bb7c0df591b83291808b2e4242393a5 100644
+index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..94b8dcf42efcd19f22c4c2e000be419f29f1908f 100644
 --- a/dist/src/utils/workspace-context.js
 +++ b/dist/src/utils/workspace-context.js
 @@ -16,6 +16,7 @@ exports.getAllFileDataInContext = getAllFileDataInContext;
@@ -8159,7 +8015,7 @@ index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..998c6d756bb7c0df591b83291808b2e4
 +    if (nextArchiveGeneration !== undefined) {
 +        // Nx's installed native binding has no strict archive-only constructor.
 +        // Refuse a missing publication here rather than let it start a walk.
-+        (0, node_fs_1.statSync)((0, node_path_1.join)(cacheDir, 'nx_files_v2.nxt'));
++        (0, node_fs_1.statSync)((0, node_path_1.join)(cacheDir, 'nx_files_v3.nxt'));
 +    }
      // A plugin worker is only asked for files after its host finished walking
      // and wrote the archive, so it loads that rather than walking again.
@@ -8294,13 +8150,13 @@ index 1b551e8dcab2b0b1e6ac46af9d46456e7b9a3eeb..998c6d756bb7c0df591b83291808b2e4
      }
  }
 diff --git a/dist/src/utils/workspace-root.d.ts b/dist/src/utils/workspace-root.d.ts
-index 74bf8f91928de190fda5886163a4b7cbd5add572..8034019f30f243d86a7a74abc42fd4ad5725b5ef 100644
+index aa7805673d4d5a2b990a88730a2942a87c6b10b9..95de33242d07ffd213ee30808fcf9ebc764666df 100644
 --- a/dist/src/utils/workspace-root.d.ts
 +++ b/dist/src/utils/workspace-root.d.ts
-@@ -4,3 +4,17 @@
- export declare let workspaceRoot: string;
- export declare function setWorkspaceRoot(root: string): void;
- export declare function workspaceRootInner(dir: string, candidateRoot: string | null): string;
+@@ -16,3 +16,17 @@ export declare function isTrustedWorkspaceEntry(dir: string, name: string): bool
+  * for everything inside it.
+  */
+ export declare function isTrustedNxInstall(nodeModules: string, root: string): boolean;
 +export declare function workspaceRootFromMarkers(dir: string, candidateRoot: string | null): string | null;
 +/** A variable naming a workspace other than the current directory's. */
 +export interface ForeignWorkspaceVariable {
@@ -8316,21 +8172,21 @@ index 74bf8f91928de190fda5886163a4b7cbd5add572..8034019f30f243d86a7a74abc42fd4ad
 +}
 +export declare function foreignWorkspaceEnvironment(cwd: string, env: NodeJS.ProcessEnv): ForeignWorkspaceEnvironment | null;
 diff --git a/dist/src/utils/workspace-root.js b/dist/src/utils/workspace-root.js
-index 74f0682269ede01ee9ee4819e39f38c90a719894..03686ffeeff54286b99386fddeef77d031d3af71 100644
+index fdea72d9334738a1d80cded765ef985dc20976b2..55db6001ebac89e38b9030489c04103a1d656be0 100644
 --- a/dist/src/utils/workspace-root.js
 +++ b/dist/src/utils/workspace-root.js
-@@ -3,7 +3,10 @@ Object.defineProperty(exports, "__esModule", { value: true });
- exports.workspaceRoot = void 0;
- exports.setWorkspaceRoot = setWorkspaceRoot;
+@@ -5,7 +5,10 @@ exports.setWorkspaceRoot = setWorkspaceRoot;
  exports.workspaceRootInner = workspaceRootInner;
+ exports.isTrustedWorkspaceEntry = isTrustedWorkspaceEntry;
+ exports.isTrustedNxInstall = isTrustedNxInstall;
 +exports.workspaceRootFromMarkers = workspaceRootFromMarkers;
 +exports.foreignWorkspaceEnvironment = foreignWorkspaceEnvironment;
  const tslib_1 = require("tslib");
 +const fs_1 = require("fs");
  const path = tslib_1.__importStar(require("path"));
  const fileutils_1 = require("./fileutils");
- /**
-@@ -17,6 +20,15 @@ function setWorkspaceRoot(root) {
+ const owned_private_dir_1 = require("./owned-private-dir");
+@@ -21,6 +24,15 @@ function setWorkspaceRoot(root) {
  function workspaceRootInner(dir, candidateRoot) {
      if (process.env.NX_WORKSPACE_ROOT_PATH)
          return process.env.NX_WORKSPACE_ROOT_PATH;
@@ -8345,11 +8201,11 @@ index 74f0682269ede01ee9ee4819e39f38c90a719894..03686ffeeff54286b99386fddeef77d0
 +function workspaceRootFromMarkers(dir, candidateRoot) {
      if (path.dirname(dir) === dir)
          return candidateRoot;
-     const matches = [
-@@ -32,9 +44,120 @@ function workspaceRootInner(dir, candidateRoot) {
-         // thus located in //packages/my-lib/node_modules/nx/package.json
+     const matches = ['nx.json', 'nx', 'nx.bat'];
+@@ -33,10 +45,121 @@ function workspaceRootInner(dir, candidateRoot) {
      }
-     else if ((0, fileutils_1.fileExists)(path.join(dir, 'node_modules', 'nx', 'package.json'))) {
+     else if ((0, fileutils_1.fileExists)(path.join(dir, 'node_modules', 'nx', 'package.json')) &&
+         isTrustedNxInstall(path.join(dir, 'node_modules'), dir)) {
 -        return workspaceRootInner(path.dirname(dir), dir);
 +        return workspaceRootFromMarkers(path.dirname(dir), dir);
      }
@@ -8469,11 +8325,12 @@ index 74f0682269ede01ee9ee4819e39f38c90a719894..03686ffeeff54286b99386fddeef77d0
 +        }
      }
  }
+ /**
 diff --git a/schemas/nx-schema.json b/schemas/nx-schema.json
-index 7cde7b48be009dac84b8155e4c4c2e3ae16a5ea5..0f6fddcc2613a8a508a19e431680085aa0b769c2 100644
+index 5982198f65bd8b2fd3e3ae833cb3c07674d96023..64173f03649b8f930b371aeb1b9536df0107af8e 100644
 --- a/schemas/nx-schema.json
 +++ b/schemas/nx-schema.json
-@@ -1138,6 +1138,10 @@
+@@ -1204,6 +1204,10 @@
                      "description": "For a continuous dependency, whether to wait until it has started or until it is ready per its readyWhen. Ignored when the dependency is not continuous or has no readyWhen.",
                      "enum": ["started", "ready"],
                      "default": "started"
@@ -8484,7 +8341,7 @@ index 7cde7b48be009dac84b8155e4c4c2e3ae16a5ea5..0f6fddcc2613a8a508a19e431680085a
                    }
                  },
                  "oneOf": [
-@@ -1170,6 +1174,12 @@
+@@ -1236,6 +1240,12 @@
            "type": "boolean",
            "description": "Specifies if the given target should be cacheable"
          },
@@ -8498,10 +8355,10 @@ index 7cde7b48be009dac84b8155e4c4c2e3ae16a5ea5..0f6fddcc2613a8a508a19e431680085a
            "type": "object",
            "description": "Configures ultracache for tasks of this target. Nx Cloud only.",
 diff --git a/schemas/project-schema.json b/schemas/project-schema.json
-index fb73efc334c39c90a341c4098277021e19f75a0f..28cb95cca2bcf75437e5f4caf8bf06ec12a23dea 100644
+index b59997441112168d8b2551f374e56c34d86e8bb5..7802a1a3d9848ca175b5bff03afa010b163d5943 100644
 --- a/schemas/project-schema.json
 +++ b/schemas/project-schema.json
-@@ -119,6 +119,10 @@
+@@ -124,6 +124,10 @@
                        "description": "For a continuous dependency, whether to wait until it has started or until it is ready per its readyWhen. Ignored when the dependency is not continuous or has no readyWhen.",
                        "enum": ["started", "ready"],
                        "default": "started"
@@ -8512,7 +8369,7 @@ index fb73efc334c39c90a341c4098277021e19f75a0f..28cb95cca2bcf75437e5f4caf8bf06ec
                      }
                    },
                    "oneOf": [
-@@ -155,6 +159,12 @@
+@@ -160,6 +164,12 @@
              "type": "boolean",
              "description": "Specifies if the given target should be cacheable"
            },

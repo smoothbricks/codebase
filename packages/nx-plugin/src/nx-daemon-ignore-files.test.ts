@@ -254,12 +254,12 @@ async function explicitUpdate(workspace: string, env: Record<string, string>): P
 }
 
 /**
- * A workspace whose files archive proves an old hash for `.nxignore`: the archive a gather wrote over `adopted`, then
- * `current` written with that same whole-second mtime, as a build volume adopted from another checkout carries it. Nx's
- * native scan reuses an archived hash on an mtime match alone (`files_hashing.rs` `selective_files_hash`), so the
- * daemon's table holds `adopted`'s hash while its watch's filter reads `current`.
+ * A workspace whose files archive proves an old hash for `.nxignore` while disk and the watch's filter hold `current`:
+ * Nx 24.1's `nx_files_v3.nxt` validates `(mtime, ctime, size, ino)` before reusing an archived hash, so we gather the
+ * archive over `current` with a settled mtime and replace the recorded hash digits in-place with a distinct same-length
+ * hash, matching what an adopted archive with stale table bytes holds while leaving stat metadata untouched.
  */
-async function adoptedStaleIgnore(workspace: string, env: Record<string, string>, adopted: string, current: string) {
+async function adoptedStaleIgnore(workspace: string, env: Record<string, string>, current: string) {
   await symlink(join(repositoryRoot, 'node_modules'), join(workspace, 'node_modules'), 'dir');
   await writeFile(join(workspace, 'nx.json'), '{}\n');
   await writeFile(join(workspace, 'package.json'), JSON.stringify({ name: 'daemon-ignore-adopted', private: true }));
@@ -267,19 +267,25 @@ async function adoptedStaleIgnore(workspace: string, env: Record<string, string>
   await writeFile(join(workspace, 'p', 'project.json'), JSON.stringify({ name: 'p' }));
   const ignore = join(workspace, '.nxignore');
   const settled = new Date(Date.now() - 3_600_000);
-  await writeFile(ignore, adopted);
+  await writeFile(ignore, current);
   await utimes(ignore, settled, settled);
   // Daemonless: the command's own workspace context gathers the files and writes the archive.
   const gathered = spawnSync('bun', [nxEntry, 'show', 'projects'], { cwd: workspace, env, encoding: 'utf8' });
   expect(gathered.status, `${gathered.stdout}${gathered.stderr}`).toBe(0);
-  await writeFile(ignore, current);
-  await utimes(ignore, settled, settled);
+  const currentHash = hashFile(ignore);
+  const staleHash = `${currentHash[0] === '1' ? '2' : '1'}${currentHash.slice(1)}`;
+  const archivePath = join(workspace, '.nx', 'workspace-data', 'nx_files_v3.nxt');
+  const archive = Buffer.from(await readFile(archivePath));
+  const offset = archive.indexOf(currentHash, 0, 'ascii');
+  expect(offset, 'current .nxignore hash recorded in nx_files_v3.nxt').toBeGreaterThanOrEqual(0);
+  archive.write(staleHash, offset, 'ascii');
+  await writeFile(archivePath, archive);
 }
 
 it('answers an explicit update for an ignore file whose adopted table hash is stale, its filter holding the current bytes', async () => {
   await withNxFixture('nx-daemon-ignore-adopted-', async ({ workspace, socketDirectory }) => {
     const env = fixtureNxEnv(workspace, socketDirectory);
-    await adoptedStaleIgnore(workspace, env, 'dist\n', 'dist\nout\n');
+    await adoptedStaleIgnore(workspace, env, 'dist\nout\n');
     const current = hashFile(join(workspace, '.nxignore'));
     const daemonEnv = { ...env, NX_DAEMON: 'true' };
     const started = spawnSync('bun', [nxEntry, 'daemon', '--start'], {

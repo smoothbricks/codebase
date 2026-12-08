@@ -301,11 +301,11 @@ function assertPinnedConsumerLock(lockfile, allowed) {
   }
 }
 const flechettePatch = {
-  package: '@uwdata/flechette@2.7.0',
-  path: 'patches/@uwdata%2Fflechette@2.7.0.patch',
-  sha256: '6c1ab8f580b3541dbf5f8b877685d84b1f6de30652c2385117223e335c37463a',
+  package: '@uwdata/flechette@2.8.1',
+  path: 'patches/@uwdata%2Fflechette@2.8.1.patch',
+  sha256: '8938490a7c91505438f48eedb5977d9924883c71974426119d2dfdce07e75a55',
 };
-// Registry Flechette 2.7.0 has broken owner declarations. Model the real consumer-root
+// Registry Flechette 2.8.1 has broken owner declarations. Model the real consumer-root
 // patch recipe, never a source alias or skipLibCheck, and retain its exact bytes in evidence.
 assert.equal(
   createHash('sha256')
@@ -520,7 +520,7 @@ try {
         dependencyPatches: [flechettePatch],
         consumers,
         verified: [
-          'strict declarations with the reviewed Flechette 2.7.0 consumer-root patch',
+          'strict declarations with the reviewed Flechette 2.8.1 consumer-root patch',
           'Node consumer',
           'Bun consumer',
           'packed dependency installations',

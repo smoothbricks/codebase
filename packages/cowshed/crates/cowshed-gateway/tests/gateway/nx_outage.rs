@@ -591,7 +591,7 @@ fn assert_direct_outage(output: &Output, origin: &str, request: &str) {
     let named = format!("Remote cache {origin} is unavailable ({request}: ");
     assert!(
         matches!(lines.as_slice(), [line]
-            if line.starts_with(&named) && line.contains("Unexpected response status: 503")),
+            if line.starts_with(&named) && line.contains("Response status: 503")),
         "one outage line naming {origin}, {request} and the 503: {text}"
     );
 }

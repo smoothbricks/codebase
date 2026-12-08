@@ -30,7 +30,7 @@
   # via TTSC_TSGO_SOURCE.
   #
   # The revision is can1357's perf/checker-speedups-v3 rebased onto
-  # microsoft/TypeScript 28534d760906, the revision ttsc 0.38.1's 7.1 target
+  # microsoft/TypeScript 28534d760906, the revision ttsc 0.39.3's 7.1 target
   # pins, so the ttsc plugin hosts build from the same source as the binary.
   # The source also provides `internal/batch`, the collector pacing of a batch
   # compilation, which ttsc's one-shot plugin hosts call so a host paces the
@@ -573,7 +573,7 @@ in {
   # comment that rots.
   #
   # It needs its own input because the fleet's nixpkgs does not carry that patch:
-  # devenv-nixpkgs rolling has no Go 1.27, while ttsc 0.38.1 vendors go1.27.4.
+  # devenv-nixpkgs rolling has no Go 1.27, while ttsc 0.39.3 vendors go1.27.4.
   # Same idiom, and same reason, for any single-package pin — one leaf package
   # from a nixpkgs that has it, lock-pinned, prebuilt, rather than a fleet-wide
   # bump that would move rustc, bun and node too. Not every pairing is

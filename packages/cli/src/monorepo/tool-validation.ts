@@ -67,7 +67,7 @@ interface CowshedConfig {
 
 const isCowshedConfig = typia.createIs<CowshedConfig>();
 const rootDevDependencies: RequiredDependency[] = [
-  { name: '@nx/js', fallbackVersion: '24.0.6', minimumVersion: '24.0.0' },
+  { name: '@nx/js', fallbackVersion: '24.1.1', minimumVersion: '24.0.0' },
   {
     name: '@smoothbricks/nx-plugin',
     fallbackVersion: '^0.3.0',
@@ -83,7 +83,7 @@ const rootDevDependencies: RequiredDependency[] = [
     prefix: '^',
     useWorkspaceRangeInCodebase: true,
   },
-  { name: 'nx', fallbackVersion: '24.0.6', minimumVersion: '24.0.0' },
+  { name: 'nx', fallbackVersion: '24.1.1', minimumVersion: '24.0.0' },
   // ttsc participates in cache keys and vendors the Go SDK that
   // `smoo monorepo check` matches against devenv's pinned Go, so it is an exact
   // pin the repository owns, read back from bun.lock rather than restated here.

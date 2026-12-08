@@ -1,14 +1,13 @@
 # Patches
 
 Patches this repository applies to its dependencies. `bun install` applies the root `package.json`'s
-`patchedDependencies`, including `nx@24.0.6.patch`. The root `overrides.nx` pins the registry version `24.0.6`;
-`bun.lock` is written by Bun and records that version, registry integrity and patch path. The root `overrides["@nx/js"]`
-likewise pins `24.0.6`, the version its patch applies to: `@nx/js` 24.0.6 still imports `nx` without declaring it
-([nrwl/nx#34087](https://github.com/nrwl/nx/issues/34087)), and `@nx%2Fjs@24.0.6.patch` declares the peer.
+`patchedDependencies`, including `nx@24.1.1.patch`. The root `overrides.nx` pins the registry version `24.1.1`;
+`bun.lock` is written by Bun and records that version, registry integrity and patch path. `@nx/js` 24.1.1 declares its
+`nx` peer upstream ([nrwl/nx#34087](https://github.com/nrwl/nx/issues/34087)), so no `@nx/js` patch is needed.
 
 ## Flechette factory declarations
 
-All Flechette consumers use the 2.7 series. `@uwdata/flechette@2.7.0.patch` is the reviewed declaration repair shared
+All Flechette consumers use the 2.8 series. `@uwdata/flechette@2.8.1.patch` is the reviewed declaration repair shared
 with strict external consumers: the upstream source declares the generic row factory as private and readonly, and its
 owner-generated `table.d.ts` preserves that field. Runtime factory logic is unchanged. Do not cast tables or relax a
 consumer's `skipLibCheck` to hide a factory declaration mismatch. Apply this patch through root `patchedDependencies`
@@ -31,15 +30,15 @@ number; its physical payload remains `BigInt64Array`, with the same i64 round-tr
 ## typia output scriptc compiles
 
 scriptc compiles a package's ttsc-emitted JavaScript to a native executable (`scriptc-<arch>-<family>`,
-`packages/nx-plugin/README.md`), and two facts of typia 15.4.1 stop it. Both patches change no validator's behaviour.
+`packages/nx-plugin/README.md`), and two facts of typia 15.5.0 stop it. Both patches change no validator's behaviour.
 
-- `typia@15.4.1.patch`: `FeatureProgrammer.WriteDecomposed` (`native/core/programmers/internal/FeatureProgrammer.go`)
+- `typia@15.5.0.patch`: `FeatureProgrammer.WriteDecomposed` (`native/core/programmers/internal/FeatureProgrammer.go`)
   appended the uninitialized `let errors; let _report;` (validate) and `let _errorFactory;` (assert) after the functor
   helpers and checker closures that read them. That is valid JavaScript, but scriptc 0.4.4 refuses a closure over a
   binding declared after it ("a binding form with no lowering"), so the program built and died on its first invalid
   input. The patch declares those slots first. ttsc builds typia's transformer from `node_modules/typia/native`, so the
   next ttsc run rebuilds it from the patched source.
-- `@typia/interface@15.4.1.patch`: ttsc keeps `import typia from 'typia'` after transforming every call away, and
+- `@typia/interface@15.5.0.patch`: ttsc keeps `import typia from 'typia'` after transforming every call away, and
   `typia/lib/index.mjs` re-exports `tags` from `@typia/interface`, which ships only its tsc CommonJS output (top-level
   `this`, `exports` as a value), which scriptc refuses. The patch adds `lib/index.mjs` (the package's whole runtime
   surface: the `ProtobufWire` enum and an empty `tags` namespace) and an `import` export condition naming it.
@@ -48,10 +47,10 @@ Retire each when typia or scriptc removes its cause; bump both with typia.
 
 ## Activating a patch change
 
-Prepare Nx changes with `bun patch nx@24.0.6`, then use the registry-index regeneration flow:
+Prepare Nx changes with `bun patch nx@24.1.1`, then use the registry-index regeneration flow:
 
 ```sh
-bun patch nx@24.0.6
+bun patch nx@24.1.1
 python3 tooling/nx_patch.py --check
 # Edit the Bun-prepared node_modules/nx package only after the no-op check passes.
 python3 tooling/nx_patch.py
@@ -84,7 +83,7 @@ installed-product regression runs `node --check` on every patched JavaScript fil
 inactivity policy.
 
 The nx-plugin managed files distribute the same Nx patch to consumers. The root monorepo policy maintains
-`overrides.nx = "24.0.6"` and `patchedDependencies["nx@24.0.6"] = "patches/nx@24.0.6.patch"`. Run `smoo monorepo update`
+`overrides.nx = "24.1.1"` and `patchedDependencies["nx@24.1.1"] = "patches/nx@24.1.1.patch"`. Run `smoo monorepo update`
 and ordinary `bun install` in a consumer to adopt it. Tests import the actual installed Nx package, so a source gate
 covers the currently maintained patch without publishing anything. Drop a carried hunk only when the installed upstream
 version contains its repair, retaining its regression test.
@@ -1123,7 +1122,7 @@ lines (`P:727`, `P:766`). A job whose daemon stops would then fail its command, 
 
 Every changed line (+3,133 −676, in 79 files) is counted once, under the purpose that decides whether it can go; a hunk
 that mixes purposes is split by function. `P:n` is line n of `patches/nx@23.2.1.patch` as last changed by `446e01de66`
-(`git show 446e01de66:patches/nx@23.2.1.patch`); the counts are that patch's. `patches/nx@24.0.6.patch` carries the same
+(`git show 446e01de66:patches/nx@23.2.1.patch`); the counts are that patch's. `patches/nx@24.1.1.patch` carries the same
 purposes on Nx 24's modules (the stopped-watcher probe in `daemon/server/file-watching/watch-probe.js`, the validity
 checks merged into Nx 24's own `restart-checks.js`), without the hunks Nx 24 carries itself.
 
@@ -1359,7 +1358,7 @@ ignore file existed. Drop this section once upstream reads only regular files.
 
 Status: drafted, not opened. Written against nrwl/nx `master` at `a37b5ca4c6630bb9ea5df9ac0546edc3a186bc2f`, whose
 `findCycles`, `filterDummyTasks` and `getNonDummyDeps` have the logic of Nx 23.2.1's. This repository carries the fix as
-the `task-graph-utils` hunk of `nx@24.0.6.patch` (Nx 24's edges are objects, read by `edgeId`);
+the `task-graph-utils` hunk of `nx@24.1.1.patch` (Nx 24's edges are objects, read by `edgeId`);
 `packages/nx-plugin/src/nx-task-graph-cycles.test.ts` guards it here. Drop that patch hunk once the installed Nx
 contains the fix, retaining the regression.
 

@@ -40,10 +40,12 @@ const files: FileMap = {
 };
 const tsConfig = { compilerOptions: { paths: {} } };
 const external = 'unchanged-external-nodes';
+const lockFileHash = 'unchanged-lockfile-hash';
+const catalogsHash = 'unchanged-catalogs-hash';
 const snapshot = (current: Record<string, ProjectConfiguration>, config = tsConfig) =>
-  createProjectFileMapCache({}, {}, files, config, external, current);
+  createProjectFileMapCache({}, {}, files, config, external, lockFileHash, true, catalogsHash, current);
 const invalid = (cached: FileMapCache, current: Record<string, ProjectConfiguration>, config = tsConfig) =>
-  shouldRecomputeWholeGraph(cached, {}, current, {}, config, external);
+  shouldRecomputeWholeGraph(cached, {}, current, {}, config, external, lockFileHash, true, catalogsHash);
 
 function resolves(current: Record<string, ProjectConfiguration>) {
   const nodes: Record<string, ProjectGraphProjectNode> = {};

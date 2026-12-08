@@ -72,16 +72,16 @@ export interface ManagedFileContext {
 
 /** Temporary upstream compiler repairs distributed to smoo-managed Bun workspaces. */
 export const managedTtscPatch = {
-  version: '0.38.1',
-  key: 'ttsc@0.38.1',
-  path: 'patches/ttsc@0.38.1.patch',
+  version: '0.39.3',
+  key: 'ttsc@0.39.3',
+  path: 'patches/ttsc@0.39.3.patch',
 } as const;
 
-/** Maintained Nx 24.0.6 repairs, applied as an ordinary Bun patchedDependency over the registry release. */
+/** Maintained Nx 24.1.1 repairs, applied as an ordinary Bun patchedDependency over the registry release. */
 export const managedNxPatch = {
-  version: '24.0.6',
-  key: 'nx@24.0.6',
-  path: 'patches/nx@24.0.6.patch',
+  version: '24.1.1',
+  key: 'nx@24.1.1',
+  path: 'patches/nx@24.1.1.patch',
 } as const;
 
 const managedFiles: ManagedFileDescriptor[] = [

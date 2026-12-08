@@ -30,11 +30,11 @@
   "dependencies": {
     "@smoothbricks/statebus-core": "workspace:*",
     "@smoothbricks/statebus-data-loader": "workspace:*",
-    "tslib": "^2.8.1"
+    "tslib": "^2.9.1"
   },
   "devDependencies": {
-    "@tanstack/query-core": "^5.101.4",
-    "fast-check": "^4.4.0"
+    "@tanstack/query-core": "^5.108.7",
+    "fast-check": "^4.11.0"
   },
   "scripts": {
     "test": "nx run statebus-tanstack-query:test --outputStyle=stream"
@@ -62,6 +62,6 @@
     "access": "public"
   },
   "peerDependencies": {
-    "@tanstack/query-core": "^5.101.4"
+    "@tanstack/query-core": "^5.108.7"
   }
 }

@@ -116,12 +116,12 @@ executes Node and Bun consumers under isolated and hoisted layouts. `scripts/con
 existing synthetic inventory reducer/planner/ decoder and real ReactDOM/QueryClient tests for the unified factory. No
 source-path aliases or application-specific ambient schema are required.
 
-Flechette 2.7.0's unpatched registry declarations remain broken upstream. Until the owner fixes them, real consumer
-roots must declare the reviewed `@uwdata/flechette@2.7.0` patch in `patchedDependencies` and copy
-`patches/@uwdata%2Fflechette@2.7.0.patch` (SHA-256 `6c1ab8f580b3541dbf5f8b877685d84b1f6de30652c2385117223e335c37463a`)
+Flechette 2.8.1's unpatched registry declarations remain broken upstream. Until the owner fixes them, real consumer
+roots must declare the reviewed `@uwdata/flechette@2.8.1` patch in `patchedDependencies` and copy
+`patches/@uwdata%2Fflechette@2.8.1.patch` (SHA-256 `8938490a7c91505438f48eedb5977d9924883c71974426119d2dfdce07e75a55`)
 into that root before installation. The gate does exactly this for both disposable consumer layouts, without source
 aliases, global-store links or `skipLibCheck` relaxation, and records the patch requirement and digest in
-`validation.json`. Its claim is that **patched 2.7 passes**, not that the unpatched registry declarations pass.
+`validation.json`. Its claim is that **patched 2.8 passes**, not that the unpatched registry declarations pass.
 
 ### Required capabilities supplied by a sibling
 

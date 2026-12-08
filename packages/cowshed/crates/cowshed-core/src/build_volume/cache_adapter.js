@@ -21,6 +21,7 @@ function openNxCache(root) {
     ['23.2.1', { workspaceData: '.nx/workspace-data', cache: '.nx/cache' }],
     ['24.0.3', { workspaceData: '.nx/workspace-data', cache: '.nx/cache' }],
     ['24.0.6', { workspaceData: '.nx/workspace-data', cache: '.nx/cache' }],
+    ['24.1.1', { workspaceData: '.nx/workspace-data', cache: '.nx/cache' }],
   ]);
   const requireNx = createRequire(path.join(root, 'package.json'));
   const version = requireNx('nx/package.json').version;

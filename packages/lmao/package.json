@@ -160,9 +160,9 @@
     "@smoothbricks/arrow-builder": "workspace:*",
     "@smoothbricks/aspects": "workspace:*",
     "@smoothbricks/validation": "workspace:*",
-    "@uwdata/flechette": "^2.7.0",
-    "tslib": "^2.8.1",
-    "typia": "15.4.1"
+    "@uwdata/flechette": "^2.8.1",
+    "tslib": "^2.9.1",
+    "typia": "15.5.0"
   },
   "scripts": {
     "bench": "bun run benchmarks/*.bench.ts",
@@ -412,7 +412,7 @@
     "name": "lmao"
   },
   "devDependencies": {
-    "fast-check": "^4.4.0",
+    "fast-check": "^4.11.0",
     "mitata": "^1.0.34",
     "vitest": "^5.1.2"
   },

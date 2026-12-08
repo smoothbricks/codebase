@@ -19,12 +19,12 @@ import {
 } from './tool-validation.js';
 
 const registryVersions: Record<string, string[]> = {
-  '@nx/js': ['24.0.6'],
+  '@nx/js': ['24.1.1'],
   '@smoothbricks/cli': ['0.10.3', '0.10.4'],
   '@smoothbricks/nx-plugin': ['0.3.0'],
   eslint: ['10.15.0'],
   'eslint-stdout': ['1.1.1', '1.1.2'],
-  nx: ['24.0.6'],
+  nx: ['24.1.1'],
   ttsc: ['0.25.0'],
   typescript: ['6.0.3'],
   // alias package is not fetched from registry under this name when using fallback
@@ -87,7 +87,7 @@ describe('tool configuration validation', () => {
       expect(rootPackage.devDependencies['@smoothbricks/cli']).toBeUndefined();
       expect(rootPackage.devDependencies['@smoothbricks/nx-plugin']).toBe('workspace:*');
       expect(rootPackage.devDependencies['eslint-stdout']).toBe('workspace:*');
-      expect(rootPackage.devDependencies.nx).toBe('24.0.6');
+      expect(rootPackage.devDependencies.nx).toBe('24.1.1');
       expect(rootPackage.devDependencies.ttsc).toBe('9.9.9');
       expect(rootPackage.devDependencies.typescript).toBe('^6.0.3');
       expect(rootPackage.devDependencies['@typescript/native']).toBe('npm:typescript@^7.0.2');
@@ -288,7 +288,7 @@ ${extra}  ];
         private: true,
         workspaces: ['packages/*', 'tooling'],
         devDependencies: {
-          '@nx/js': '24.0.6',
+          '@nx/js': '24.1.1',
           '@smoothbricks/nx-plugin': '^0.4.0',
           '@types/bun': '1.3.99',
           eslint: '^10.15.0',
@@ -349,7 +349,7 @@ ${extra}  ];
         private: true,
         workspaces: ['packages/*', 'tooling'],
         devDependencies: {
-          '@nx/js': '24.0.6',
+          '@nx/js': '24.1.1',
           '@smoothbricks/nx-plugin': '^0.4.0',
           '@types/bun': '1.3.99',
           eslint: '^10.15.0',
@@ -420,7 +420,7 @@ ${extra}  ];
           catalog: { nx: '23.2.1', ttsc: '0.25.0', typescript: '^6.0.0' },
         },
         devDependencies: {
-          '@nx/js': '24.0.6',
+          '@nx/js': '24.1.1',
           '@smoothbricks/nx-plugin': '^0.4.0',
           eslint: 'catalog:',
           'eslint-stdout': await currentEslintStdoutRange(),
@@ -455,7 +455,7 @@ ${extra}  ];
       });
       expect(rootPackage.workspaces).toEqual({
         packages: ['packages/*', 'tooling'],
-        catalog: { nx: '24.0.6', eslint: '^10.15.0', ttsc: '0.25.0', typescript: '^6.0.0' },
+        catalog: { nx: '24.1.1', eslint: '^10.15.0', ttsc: '0.25.0', typescript: '^6.0.0' },
       });
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -560,7 +560,7 @@ ${extra}  ];
         private: true,
         workspaces: ['packages/*', 'tooling'],
         devDependencies: {
-          '@nx/js': '24.0.6',
+          '@nx/js': '24.1.1',
           eslint: '^10.15.0',
           nx: '24.1.0',
           ttsc: '0.25.0',

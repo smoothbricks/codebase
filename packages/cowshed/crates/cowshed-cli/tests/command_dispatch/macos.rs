@@ -3148,14 +3148,24 @@ fn an_nx_install_keeps_required_and_selected_peers_and_omits_unselected_optional
         }),
     );
     for name in ["required-peer", "optional-peer", "selected-peer"] {
-        package(
+        let dir = package(
             &format!("{name}@1.0.0"),
             name,
             serde_json::json!({ "name": name }),
         );
+        fs::write(dir.join("cli.js"), "#!/usr/bin/env node\n").unwrap();
         std::os::unix::fs::symlink(
             Path::new("../..").join(format!("{name}@1.0.0/node_modules/{name}")),
             bun.join("host@1.0.0/node_modules").join(name),
+        )
+        .unwrap();
+    }
+    let bin = bun.join("host@1.0.0/node_modules/.bin");
+    fs::create_dir_all(&bin).unwrap();
+    for name in ["optional-peer", "selected-peer"] {
+        std::os::unix::fs::symlink(
+            Path::new("..").join(name).join("cli.js"),
+            bin.join(format!("{name}-cli")),
         )
         .unwrap();
     }
@@ -3182,8 +3192,18 @@ fn an_nx_install_keeps_required_and_selected_peers_and_omits_unselected_optional
         "the unselected optional peer's link is gone from the cloned entry"
     );
     assert!(
+        fs::symlink_metadata(cloned.join("host@1.0.0/node_modules/.bin/optional-peer-cli"))
+            .is_err(),
+        "the unselected optional peer's .bin link is gone from the cloned entry"
+    );
+    assert!(
         cloned
             .join("host@1.0.0/node_modules/selected-peer")
+            .exists()
+    );
+    assert!(
+        cloned
+            .join("host@1.0.0/node_modules/.bin/selected-peer-cli")
             .exists()
     );
 }
@@ -3388,8 +3408,9 @@ fn clone_nx_store_entries(nx: &Path, bun_destination: &Path, requested: &[&str])
             let cloned = bun_destination.join(name);
             clone_or_copy_tree(entry, &cloned);
             let links = cloned.join("node_modules");
-            for peer in entry_omitted_peers(&links, requested) {
-                let link = links.join(&peer);
+            let omitted = entry_omitted_peers(&links, requested);
+            for peer in &omitted {
+                let link = links.join(peer);
                 match fs::remove_file(&link) {
                     Ok(()) => {}
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -3406,6 +3427,36 @@ fn clone_nx_store_entries(nx: &Path, bun_destination: &Path, requested: &[&str])
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                         Err(error) => {
                             panic!("remove the emptied scope {}: {error}", scope.display())
+                        }
+                    }
+                }
+            }
+            if !omitted.is_empty() {
+                // Remove `.bin` symlinks that targeted an omitted optional peer (for example
+                // `tsc -> ../typescript/bin/tsc`), otherwise the read-grant traversal hits a
+                // dangling entry.
+                let bin_dir = links.join(".bin");
+                if let Ok(items) = fs::read_dir(&bin_dir) {
+                    for item in items.flatten() {
+                        let bin_path = item.path();
+                        let Ok(target) = fs::read_link(&bin_path) else {
+                            continue;
+                        };
+                        let resolved = lexical_target(&bin_path, &target);
+                        if omitted
+                            .iter()
+                            .any(|peer| resolved.starts_with(links.join(peer)))
+                        {
+                            match fs::remove_file(&bin_path) {
+                                Ok(()) => {}
+                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(error) => {
+                                    panic!(
+                                        "remove the omitted peer bin link {}: {error}",
+                                        bin_path.display()
+                                    )
+                                }
+                            }
                         }
                     }
                 }

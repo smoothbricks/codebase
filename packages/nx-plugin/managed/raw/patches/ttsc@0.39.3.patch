@@ -1,0 +1,2903 @@
+diff --git a/driver/emit_plugin.go b/driver/emit_plugin.go
+index b591fec81f1d033cf2679c167b2acdf36267de76..bf1ff54966267ed44be81ffc7796591ab5e4ec39 100644
+--- a/driver/emit_plugin.go
++++ b/driver/emit_plugin.go
+@@ -232,7 +232,7 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
+   if err := p.ApplyLinkedPlugins(); err != nil {
+     return nil, err
+   }
+-  linked, err := p.plugins.emitTransforms()
++  linked, err := p.LinkedEmitTransforms()
+   if err != nil {
+     return nil, err
+   }
+@@ -251,8 +251,13 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
+   }
+   // noEmit returned above, so this applies exactly noEmitOnError's
+   // whole-program diagnostic gate.
++  preEmitWithdrawn := false
+   if result := handleNoEmit(context.Background(), p.TSProgram); result != nil {
+-    return p.pluginEmitDiagnostics("pre-emit checking", result.Diagnostics)
++    diagnostics, err := p.pluginEmitDiagnostics("pre-emit checking", result.Diagnostics)
++    if err != nil || len(diagnostics) != 0 {
++      return diagnostics, err
++    }
++    preEmitWithdrawn = true
+   }
+   hasTransform := false
+   for _, transform := range transforms {
+@@ -386,9 +391,16 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
+   // that has no declarations to write at all.
+   if !options.GetEmitDeclarations() && !p.emitsBuildInfo() {
+     if result := handleNoEmit(context.Background(), p.TSProgram); result != nil {
+-      return p.pluginEmitDiagnostics("JavaScript emit", result.Diagnostics)
++      diagnostics, err := p.pluginEmitDiagnostics("JavaScript emit", result.Diagnostics)
++      if err != nil || len(diagnostics) != 0 {
++        return diagnostics, err
++      }
++    }
++    if err := output.flush(); err != nil {
++      return nil, err
+     }
+-    return nil, output.flush()
++    _, err := p.writeHostOutputs(writeFile)
++    return nil, err
+   }
+ 
+   // What the build information this pass writes does and does not claim.
+@@ -407,25 +419,32 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
+   // `shimcompiler.EmitFreshWithBuildInfo`), so this asymmetry costs a ttsc
+   // rebuild nothing.
+   var wfMu sync.Mutex
+-  result := p.emitProgram(shimcompiler.EmitOptions{
+-    EmitOnly: shimcompiler.EmitOnlyDts,
+-    WriteFile: func(fileName shimtspath.RootedFilePath, text string, data *shimcompiler.WriteFileData) error {
+-      wfMu.Lock()
+-      defer wfMu.Unlock()
+-      if p.outputEscapesOutDir(fileName) {
+-        if data != nil {
+-          data.SkippedDtsWrite = true
++  result := func() *shimcompiler.EmitResult {
++    if preEmitWithdrawn && options.NoEmitOnError.IsTrue() {
++      prevNoEmitOnError := options.NoEmitOnError
++      options.NoEmitOnError = shimcore.TSFalse
++      defer func() { options.NoEmitOnError = prevNoEmitOnError }()
++    }
++    return p.emitProgram(shimcompiler.EmitOptions{
++      EmitOnly: shimcompiler.EmitOnlyDts,
++      WriteFile: func(fileName shimtspath.RootedFilePath, text string, data *shimcompiler.WriteFileData) error {
++        wfMu.Lock()
++        defer wfMu.Unlock()
++        if p.outputEscapesOutDir(fileName) {
++          if data != nil {
++            data.SkippedDtsWrite = true
++          }
++          return nil
+         }
+-        return nil
+-      }
+-      corrected, err := correctSourceMap(string(fileName), text)
+-      if err != nil {
+-        return err
+-      }
+-      text = corrected
+-      return output.write(fileName, text, data)
+-    },
+-  })
++        corrected, err := correctSourceMap(string(fileName), text)
++        if err != nil {
++          return err
++        }
++        text = corrected
++        return output.write(fileName, text, data)
++      },
++    })
++  }()
+   var diagnostics []Diagnostic
+   if result != nil && len(result.Diagnostics) != 0 {
+     var err error
+@@ -434,7 +453,13 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
+       return diagnostics, err
+     }
+   }
+-  return diagnostics, output.flush()
++  if err := output.flush(); err != nil {
++    return diagnostics, err
++  }
++  // Files linked plugins reported writing beside these outputs follow them
++  // through the host's writer, so the host lists them too (ReportHostOutput).
++  _, err = p.writeHostOutputs(writeFile)
++  return diagnostics, err
+ }
+ 
+ // writePluginEmitOutput writes one artifact of the hand-assembled emit, passing
+diff --git a/driver/emit_plugin_output.go b/driver/emit_plugin_output.go
+index 7ea3ab95b2305a30e9e176ee1721a5895cd5f63a..b4fd6b83e603ac163afdb853afe2d35706e5bee0 100644
+--- a/driver/emit_plugin_output.go
++++ b/driver/emit_plugin_output.go
+@@ -56,6 +56,11 @@ func (e *PluginEmitError) Error() string {
+ }
+ 
+ func (p *Program) pluginEmitDiagnostics(phase string, raw []*shimast.Diagnostic) ([]Diagnostic, error) {
++  raw = filterDiagnostics(raw)
++  raw, withdrawn := p.plugins.dropLoweredDiagnostics(p, raw)
++  if err := p.recordWithdrawnDiagnostics(withdrawn); err != nil {
++    return nil, err
++  }
+   diagnostics := p.convertProgramDiagnostics(raw)
+   if CountErrors(diagnostics) == 0 {
+     return diagnostics, nil
+diff --git a/driver/force_emit_analysis_options_test.go b/driver/force_emit_analysis_options_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e44b7fe9ae49f3e35f50ffbefcde26f4928ce7bf
+--- /dev/null
++++ b/driver/force_emit_analysis_options_test.go
+@@ -0,0 +1,70 @@
++package driver
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	shimast "github.com/microsoft/typescript-go/shim/ast"
++	shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
++	shimprinter "github.com/microsoft/typescript-go/shim/printer"
++	shimtspath "github.com/microsoft/typescript-go/shim/tspath"
++)
++
++func TestForceEmitRewritesAnalysisOnlyImports(t *testing.T) {
++	root, err := filepath.EvalSymlinks(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	files := map[string]string{
++		"tsconfig.json": `{"compilerOptions":{"target":"ES2022","module":"ESNext","moduleResolution":"Bundler","types":[],"strict":true,"noEmit":true,"noEmitOnError":true,"allowImportingTsExtensions":true,"outDir":"out"},"files":["index.ts","dependency.ts"]}`,
++		"dependency.ts": `export const value = 7;`,
++		"index.ts": `import { value } from "./dependency.ts"; export const result = value;`,
++	}
++	for name, text := range files {
++		if err := os.WriteFile(filepath.Join(root, name), []byte(text), 0o644); err != nil {
++			t.Fatal(err)
++		}
++	}
++	analysis, diagnostics, err := LoadProgram(root, "tsconfig.json", LoadProgramOptions{})
++	if err != nil || CountErrors(diagnostics) != 0 {
++		t.Fatalf("analysis load failed: %v; %v", err, diagnostics)
++	}
++	defer analysis.Close()
++	if diagnostics := analysis.Diagnostics(); CountErrors(diagnostics) != 0 {
++		t.Fatalf("valid analysis-only imports failed checking: %v", diagnostics)
++	}
++	diagnostics, err = analysis.EmitWithPluginTransformer(
++		func(_ *shimprinter.EmitContext, source *shimast.SourceFile) *shimast.SourceFile {
++			t.Fatal("analysis-only program ran a JavaScript emit hook")
++			return source
++		},
++		func(name shimtspath.RootedFilePath, text string, _ *shimcompiler.WriteFileData) error {
++			t.Fatalf("analysis-only program wrote %s", name)
++			return nil
++		},
++	)
++	if err != nil || CountErrors(diagnostics) != 0 {
++		t.Fatalf("analysis-only emit failed: %v; %v", err, diagnostics)
++	}
++	emitting, diagnostics, err := LoadProgram(root, "tsconfig.json", LoadProgramOptions{ForceEmit: true})
++	if err != nil || CountErrors(diagnostics) != 0 {
++		t.Fatalf("forced emit load failed: %v; %v", err, diagnostics)
++	}
++	defer emitting.Close()
++	output := make(map[string]string)
++	diagnostics, err = emitting.EmitWithPluginTransformer(
++		func(_ *shimprinter.EmitContext, source *shimast.SourceFile) *shimast.SourceFile { return source },
++		func(name shimtspath.RootedFilePath, text string, _ *shimcompiler.WriteFileData) error {
++			output[filepath.Base(string(name))] = text
++			return nil
++		},
++	)
++	if err != nil || CountErrors(diagnostics) != 0 {
++		t.Fatalf("forced emit rejected analysis-only imports: %v; %v", err, diagnostics)
++	}
++	if !strings.Contains(output["index.js"], `from "./dependency.js"`) {
++		t.Fatalf("forced emit did not rewrite the runtime import: %s", output["index.js"])
++	}
++}
+diff --git a/driver/plugins.go b/driver/plugins.go
+index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab7450ae9657 100644
+--- a/driver/plugins.go
++++ b/driver/plugins.go
+@@ -9,6 +9,8 @@ import (
+   "sort"
+   "strings"
+   "sync"
++
++  "github.com/microsoft/typescript-go/shim/ast"
+ )
+ 
+ // LinkedPluginsEnv is the environment variable ttsc sets to pass the JSON
+@@ -157,6 +159,11 @@ type PluginContext struct {
+   // Entry is this registration's JSON-decoded manifest value.
+   Entry PluginEntry
+ 
++  // Program is the loaded compiler Program for hooks bound to a Program
++  // generation (ProgramPlugin, EmitTransformPlugin, DiagnosticPlugin), or nil
++  // for pre-load hooks such as SourcePreamblePlugin.
++  Program *Program
++
+   // Tsconfig names the compiler configuration selected for this project.
+   Tsconfig string
+ 
+@@ -171,6 +178,7 @@ type PluginContext struct {
+   reportFileComplete             func(string)
+   reportEveryFileComplete        func()
+   readEnvironment                func(string) (string, bool)
++  reportHostOutput               func(string)
+ }
+ 
+ // ReportObservationIncomplete declares that this hook's input population could
+@@ -233,6 +241,24 @@ func (ctx PluginContext) Env(name string) (string, bool) {
+   return ctx.readEnvironment(name)
+ }
+ 
++// ReportHostOutput declares a file this hook wrote beside the compiler's
++// outputs, such as a census or a manifest in outDir. A later emit of this
++// generation hands the file's bytes as they are then to the host's writer,
++// after the compiler's own outputs, so every host lists it with them: a caller
++// that keeps exactly the files an emit lists (a build that prunes its outDir by
++// that list) keeps it too. A relative file is resolved against Cwd. An emit
++// fails when a reported file cannot be read. A context without a driver
++// callback ignores the report.
++func (ctx PluginContext) ReportHostOutput(file string) {
++  if ctx.reportHostOutput == nil || strings.TrimSpace(file) == "" {
++    return
++  }
++  if !filepath.IsAbs(file) {
++    file = filepath.Join(ctx.Cwd, file)
++  }
++  ctx.reportHostOutput(filepath.Clean(file))
++}
++
+ // ReportHostInputHash declares the exact file state consumed by a native
+ // plugin. hash is a lowercase SHA-256 digest for an observed file and nil for
+ // a missing candidate. Conflicting observations are retained as host inputs
+@@ -575,11 +601,29 @@ type EmitTransformPlugin interface {
+   EmitTransform(PluginContext) (PluginTransform, error)
+ }
+ 
++// DiagnosticPlugin is a linked plugin whose ProgramPlugin lowers a construct
++// the stock checker refuses, a dialect its compiles admit: a source spelling
++// the plugin rewrites before emit or a transform's output, which TypeScript has
++// no grammar for. The checker judges the parse tree before any ProgramPlugin
++// applies, so its refusal of such a construct names nothing the output holds,
++// and every lane that gates on the program's diagnostics (check, emit, a
++// transform) would refuse the dialect it was built to compile.
++// LoweredDiagnostics names those refusals among the diagnostics it is given;
++// the driver drops exactly the ones it names that it gave, and reports every
++// other diagnostic as it would without the plugin.
++type DiagnosticPlugin interface {
++  // LoweredDiagnostics returns the diagnostics, among those given, whose cause
++  // this plugin's ProgramPlugin removes. It reads the parse tree the checker
++  // judged, before any ProgramPlugin applies.
++  LoweredDiagnostics(*Program, PluginContext, []*ast.Diagnostic) []*ast.Diagnostic
++}
++
+ type linkedPluginState struct {
+   cwd          string
+   declarations *pluginFileDeclarations
+   entries      []PluginEntry
+   inputs       *pluginHostInputScopes
++  outputs      *pluginHostOutputs
+   tsconfig     string
+ }
+ 
+@@ -916,28 +960,37 @@ func RegisterPlugin(plugin any) {
+   pluginRegistry = append(pluginRegistry, plugin)
+ }
+ 
+-// loadLinkedPluginState reads the linked-plugin manifest from the environment
+-// and returns the hydrated state. Returns a zero-entry state (not an error)
+-// when the environment variable is absent or empty.
+-func loadLinkedPluginState(cwd, tsconfigPath string) (linkedPluginState, error) {
+-  input := strings.TrimSpace(os.Getenv(LinkedPluginsEnv))
++// loadLinkedPluginState reads the linked-plugin manifest from overrideJSON
++// when non-empty, or from the environment variable otherwise, and returns the
++// hydrated state. Returns a zero-entry state (not an error) when both are
++// empty.
++func loadLinkedPluginState(cwd, tsconfigPath, overrideJSON string) (linkedPluginState, error) {
++  source := LinkedPluginsEnv
++  input := strings.TrimSpace(overrideJSON)
++  if input != "" {
++    source = "LoadProgramOptions.LinkedPluginsJSON"
++  } else {
++    input = strings.TrimSpace(os.Getenv(LinkedPluginsEnv))
++  }
+   if input == "" {
+     return linkedPluginState{
+       cwd:          cwd,
+       declarations: newPluginFileDeclarations(),
+       inputs:       newPluginHostInputScopes(),
++      outputs:      newPluginHostOutputs(),
+       tsconfig:     tsconfigPath,
+     }, nil
+   }
+   var entries []PluginEntry
+   if err := json.Unmarshal([]byte(input), &entries); err != nil {
+-    return linkedPluginState{}, fmt.Errorf("ttsc driver: invalid %s: %w", LinkedPluginsEnv, err)
++    return linkedPluginState{}, fmt.Errorf("ttsc driver: invalid %s: %w", source, err)
+   }
+   return linkedPluginState{
+     cwd:          cwd,
+     declarations: newPluginFileDeclarations(),
+     entries:      entries,
+     inputs:       newPluginHostInputScopes(),
++    outputs:      newPluginHostOutputs(),
+     tsconfig:     tsconfigPath,
+   }, nil
+ }
+@@ -956,7 +1009,7 @@ func (state linkedPluginState) sourcePreamble() (string, error) {
+     if !ok {
+       continue
+     }
+-    text, err := preamble.SourcePreamble(state.contextAt(index, entry))
++    text, err := preamble.SourcePreamble(state.contextAt(index, entry, nil))
+     if err != nil {
+       return "", err
+     }
+@@ -977,7 +1030,7 @@ func (state linkedPluginState) apply(prog *Program) error {
+     if !ok {
+       continue
+     }
+-    if err := transform.ApplyProgram(prog, state.contextAt(index, entry)); err != nil {
++    if err := transform.ApplyProgram(prog, state.contextAt(index, entry, prog)); err != nil {
+       return err
+     }
+   }
+@@ -994,7 +1047,7 @@ func (state linkedPluginState) check(prog *Program) error {
+       return fmt.Errorf("ttsc driver: linked plugin entry %d was requested but no linked plugin registered at that position", index)
+     }
+     if checking, ok := plugin.(CheckingProgramPlugin); ok {
+-      if err := checking.CheckProgram(prog, state.contextAt(index, entry)); err != nil {
++      if err := checking.CheckProgram(prog, state.contextAt(index, entry, prog)); err != nil {
+         return err
+       }
+       continue
+@@ -1003,7 +1056,7 @@ func (state linkedPluginState) check(prog *Program) error {
+     if !ok {
+       continue
+     }
+-    if err := transform.ApplyProgram(prog, state.contextAt(index, entry)); err != nil {
++    if err := transform.ApplyProgram(prog, state.contextAt(index, entry, prog)); err != nil {
+       return err
+     }
+   }
+@@ -1044,7 +1097,7 @@ func (state linkedPluginState) hasProgramPlugins() bool {
+ // emitTransforms collects an emit-phase PluginTransform from every registered
+ // EmitTransformPlugin, in registration order. Entries that do not implement
+ // EmitTransformPlugin, or whose transform is nil, are skipped.
+-func (state linkedPluginState) emitTransforms() ([]PluginTransform, error) {
++func (state linkedPluginState) emitTransforms(prog *Program) ([]PluginTransform, error) {
+   var out []PluginTransform
+   for index, entry := range state.entries {
+     plugin, ok := registeredPlugin(index)
+@@ -1055,7 +1108,7 @@ func (state linkedPluginState) emitTransforms() ([]PluginTransform, error) {
+     if !ok {
+       continue
+     }
+-    transform, err := emitter.EmitTransform(state.contextAt(index, entry))
++    transform, err := emitter.EmitTransform(state.contextAt(index, entry, prog))
+     if err != nil {
+       return nil, err
+     }
+@@ -1066,6 +1119,46 @@ func (state linkedPluginState) emitTransforms() ([]PluginTransform, error) {
+   return out, nil
+ }
+ 
++// dropLoweredDiagnostics splits in into the diagnostics it keeps and the ones a
++// registered DiagnosticPlugin names as lowered, which it withdraws. Each plugin
++// is asked, in registration order, about what the plugins before it kept; a
++// diagnostic it names that it was not given is ignored, so a plugin can only
++// withdraw a diagnostic, never add one. An entry with no registration is
++// skipped here: apply reports it.
++func (state linkedPluginState) dropLoweredDiagnostics(prog *Program, in []*ast.Diagnostic) (kept, withdrawn []*ast.Diagnostic) {
++  kept = in
++  for index, entry := range state.entries {
++    if len(kept) == 0 {
++      break
++    }
++    plugin, ok := registeredPlugin(index)
++    if !ok {
++      continue
++    }
++    judge, ok := plugin.(DiagnosticPlugin)
++    if !ok {
++      continue
++    }
++    lowered := map[*ast.Diagnostic]struct{}{}
++    for _, diagnostic := range judge.LoweredDiagnostics(prog, state.contextAt(index, entry, prog), kept) {
++      lowered[diagnostic] = struct{}{}
++    }
++    if len(lowered) == 0 {
++      continue
++    }
++    next := make([]*ast.Diagnostic, 0, len(kept))
++    for _, diagnostic := range kept {
++      if _, drop := lowered[diagnostic]; drop {
++        withdrawn = append(withdrawn, diagnostic)
++      } else {
++        next = append(next, diagnostic)
++      }
++    }
++    kept = next
++  }
++  return kept, withdrawn
++}
++
+ // registeredPlugin returns the plugin registered at position index, or
+ // (nil, false) when the index is out of range. Registration order matches
+ // the order of linked Go init() calls.
+@@ -1085,12 +1178,19 @@ func registeredPlugin(index int) (any, bool) {
+ // and program hooks are the same plugin's claim and must not be attributed
+ // separately. Environment reads go to the generation ledger, which fixes one
+ // value per name for every hook.
+-func (state linkedPluginState) contextAt(index int, entry PluginEntry) PluginContext {
++func (state *linkedPluginState) resetGeneration() {
++  state.declarations = newPluginFileDeclarations()
++  state.inputs = newPluginHostInputScopes()
++  state.outputs = newPluginHostOutputs()
++}
++
++func (state linkedPluginState) contextAt(index int, entry PluginEntry, prog *Program) PluginContext {
+   inputs := state.inputs.newScope()
+   declaration := state.declarations.forPlugin(index)
+   return PluginContext{
+     Cwd:                            state.cwd,
+     Entry:                          entry,
++    Program:                        prog,
+     Tsconfig:                       state.tsconfig,
+     reportHostInput:                inputs.add,
+     reportHostInputHash:            inputs.addHash,
+@@ -1103,7 +1203,43 @@ func (state linkedPluginState) contextAt(index int, entry PluginEntry) PluginCon
+     reportFileComplete:             declaration.addComplete,
+     reportEveryFileComplete:        declaration.completeEveryFile,
+     readEnvironment:                state.inputs.readEnvironment,
++    reportHostOutput:               state.outputs.add,
++  }
++}
++
++// pluginHostOutputs keeps the files linked plugins reported writing beside the
++// compiler's outputs in this generation (ReportHostOutput), each once, in the
++// order first reported.
++type pluginHostOutputs struct {
++  mu    sync.Mutex
++  seen  map[string]struct{}
++  files []string
++}
++
++func newPluginHostOutputs() *pluginHostOutputs {
++  return &pluginHostOutputs{seen: map[string]struct{}{}}
++}
++
++func (outputs *pluginHostOutputs) add(file string) {
++  if outputs == nil {
++    return
++  }
++  outputs.mu.Lock()
++  defer outputs.mu.Unlock()
++  if _, ok := outputs.seen[file]; ok {
++    return
++  }
++  outputs.seen[file] = struct{}{}
++  outputs.files = append(outputs.files, file)
++}
++
++func (outputs *pluginHostOutputs) list() []string {
++  if outputs == nil {
++    return nil
+   }
++  outputs.mu.Lock()
++  defer outputs.mu.Unlock()
++  return append([]string(nil), outputs.files...)
+ }
+ 
+ // hostInputs returns the exact native configuration inputs reported in this
+diff --git a/driver/program.go b/driver/program.go
+index 83777dd55dd0c0404eca0e0fab247f1047b116b9..5175e2e8148a8593e57d804b3a65bf7f85b8a143 100644
+--- a/driver/program.go
++++ b/driver/program.go
+@@ -410,6 +410,11 @@ type LoadProgramOptions struct {
+   // visible to the program and to incremental UpdateProgram calls.
+   FS vfs.FS
+ 
++  // LinkedPluginsJSON overrides the TTSC_LINKED_PLUGINS_JSON environment
++  // variable for this program load when non-empty. Empty preserves the
++  // default environment-variable lookup unchanged for existing callers.
++  LinkedPluginsJSON string
++
+   // OnFailureInputs receives the actual CLI/config input observations if this
+   // load exits after observation starts but before a Program is acquired. It
+   // runs synchronously once; it does not report a completed source population.
+@@ -664,7 +669,7 @@ func loadProgram(cwd, tsconfigPath string, options LoadProgramOptions, allowBatc
+   if err != nil {
+     return nil, nil, err
+   }
+-  pluginState, err := loadLinkedPluginState(cwd, tsconfigPath)
++  pluginState, err := loadLinkedPluginState(cwd, tsconfigPath, options.LinkedPluginsJSON)
+   if err != nil {
+     return nil, nil, err
+   }
+@@ -861,6 +866,12 @@ func forceEmit(parsed *tsoptions.ParsedCommandLine) {
+   options := parsed.ParsedConfig.CompilerOptions
+   options.NoEmit = core.TSFalse
+   options.EmitDeclarationOnly = core.TSFalse
++  // Match the CLI's --emit override: TypeScript-extension imports must become
++  // JavaScript-extension imports when an analysis-only program is emitted,
++  // including private plugin traversals whose caller discards the output.
++  if options.AllowImportingTsExtensions.IsTrue() {
++    options.RewriteRelativeImportExtensions = core.TSTrue
++  }
+ }
+ 
+ // forceNoEmit sets noEmit so the program type-checks without writing files.
+@@ -1118,6 +1129,18 @@ func (p *Program) HasLinkedProgramPlugins() bool {
+   return p != nil && p.plugins.hasProgramPlugins()
+ }
+ 
++// LinkedEmitTransforms collects the per-file PluginTransform returned by every
++// registered EmitTransformPlugin for this Program generation, in registration
++// order. Hosts that transform and print TypeScript outside
++// EmitWithPluginTransformers use this to run linked per-file transforms without
++// mutating the Program's parsed ASTs.
++func (p *Program) LinkedEmitTransforms() ([]PluginTransform, error) {
++  if p == nil || p.TSProgram == nil {
++    return nil, errors.New("driver: nil program")
++  }
++  return p.plugins.emitTransforms(p)
++}
++
+ // PluginHostInputs returns the union of native file paths reported by linked
+ // hooks while this Program was loaded or transformed. Each scope is copied
+ // separately; this is not an atomic snapshot across concurrently reporting hooks
+@@ -1345,6 +1368,13 @@ func (p *Program) diagnostics(files []*ast.SourceFile) []Diagnostic {
+     }
+   }
+   raw = filterDiagnostics(raw)
++  // A linked DiagnosticPlugin withdraws the checker's refusals of the dialect
++  // its ProgramPlugin lowers. It asks about the tree the checker judged, which
++  // the hooks have not mutated yet on every lane that gates on diagnostics.
++  raw, withdrawn := p.plugins.dropLoweredDiagnostics(p, raw)
++  if err := p.recordWithdrawnDiagnostics(withdrawn); err != nil {
++    out = append(out, Diagnostic{Severity: SeverityError, Message: "driver: " + err.Error()})
++  }
+   // filterDiagnostics runs first because it resolves a node from the position
+   // tsgo recorded, which only makes sense against the tree tsgo parsed. The
+   // preamble correction happens inside convertProgramDiagnostics, once the
+diff --git a/driver/resolve_module_name_test.go b/driver/resolve_module_name_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..8dc8d3b5aef5857a77768962545c81fe597b0c22
+--- /dev/null
++++ b/driver/resolve_module_name_test.go
+@@ -0,0 +1,86 @@
++package driver
++
++import (
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
++)
++
++// A plugin resolves specifiers no file of the Program wrote: a package its
++// transform introduces, a module the checker printed. The neutral pair answers
++// them on both compiler targets, where the Program's cached resolutions cannot.
++func TestNeutralResolveModuleNameResolvesSpecifiersNoFileImports(t *testing.T) {
++	root, err := filepath.EvalSymlinks(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	files := map[string]string{
++		"tsconfig.json":                  `{"compilerOptions":{"target":"ES2022","module":"NodeNext","moduleResolution":"NodeNext","types":[],"strict":true,"noEmit":true,"paths":{"@scope/mapped":["./loaded.ts"]}},"files":["index.ts","loaded.ts"]}`,
++		"package.json":                   `{"type":"module"}`,
++		"index.ts":                       `export const index = 1;`,
++		"loaded.ts":                      `export const loaded = 2;`,
++		"unloaded.ts":                    `export const unloaded = 3;`,
++		"node_modules/pkg/package.json":  `{"name":"pkg","version":"1.0.0","type":"module","exports":{".":{"types":"./index.d.ts","default":"./index.js"}}}`,
++		"node_modules/pkg/index.d.ts":    `export declare const pkg: number;`,
++		"node_modules/pkg/index.js":      `export const pkg = 4;`,
++	}
++	for name, text := range files {
++		path := filepath.Join(root, filepath.FromSlash(name))
++		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
++			t.Fatal(err)
++		}
++	}
++	prog, diagnostics, err := LoadProgram(root, "tsconfig.json", LoadProgramOptions{})
++	if err != nil || CountErrors(diagnostics) != 0 {
++		t.Fatalf("load failed: %v; %v", err, diagnostics)
++	}
++	defer prog.Close()
++	index := prog.SourceFile(filepath.Join(root, "index.ts"))
++	if index == nil {
++		t.Fatal("index.ts is not in the Program")
++	}
++	mode := prog.TSProgram.GetDefaultResolutionModeForFile(index)
++	resolve := func(name string) (resolved bool, fileName string, inProgram bool) {
++		resolution := shimcompiler.ResolveModuleName(prog.TSProgram, name, index.FileName(), mode)
++		if resolution == nil {
++			t.Fatalf("%s: the resolution is nil", name)
++		}
++		if !resolution.IsResolved() {
++			return false, "", false
++		}
++		return true, string(resolution.ResolvedFileName), shimcompiler.SourceFileForResolvedModule(prog.TSProgram, resolution) != nil
++	}
++
++	// A sibling the Program holds, which index.ts does not import.
++	resolved, fileName, inProgram := resolve("./loaded.js")
++	if !resolved || !strings.HasSuffix(fileName, "/loaded.ts") || !inProgram {
++		t.Fatalf("./loaded.js: resolved=%v file=%q inProgram=%v", resolved, fileName, inProgram)
++	}
++	if file := shimcompiler.SourceFileForResolvedModule(prog.TSProgram, shimcompiler.ResolveModuleName(prog.TSProgram, "./loaded.js", index.FileName(), mode)); file != prog.SourceFile(filepath.Join(root, "loaded.ts")) {
++		t.Fatal("./loaded.js: the source file is not the Program's loaded.ts")
++	}
++	// A sibling and a package on disk that the Program never loaded.
++	resolved, fileName, inProgram = resolve("./unloaded.js")
++	if !resolved || !strings.HasSuffix(fileName, "/unloaded.ts") || inProgram {
++		t.Fatalf("./unloaded.js: resolved=%v file=%q inProgram=%v", resolved, fileName, inProgram)
++	}
++	resolved, fileName, inProgram = resolve("pkg")
++	if !resolved || !strings.HasSuffix(fileName, "/node_modules/pkg/index.d.ts") || inProgram {
++		t.Fatalf("pkg: resolved=%v file=%q inProgram=%v", resolved, fileName, inProgram)
++	}
++	// A bare specifier the config's paths map onto a file the Program holds.
++	resolved, fileName, inProgram = resolve("@scope/mapped")
++	if !resolved || !strings.HasSuffix(fileName, "/loaded.ts") || !inProgram {
++		t.Fatalf("@scope/mapped: resolved=%v file=%q inProgram=%v", resolved, fileName, inProgram)
++	}
++	// A name nothing provides.
++	if resolved, fileName, _ = resolve("absent-package"); resolved {
++		t.Fatalf("absent-package resolved to %q", fileName)
++	}
++}
+diff --git a/driver/rewrite.go b/driver/rewrite.go
+index 79be74d24e879da216ad680d23ecfeb5f11a29db..b050c9b5a0f610ed4829f8f7ffe1c13d9e35b916 100644
+--- a/driver/rewrite.go
++++ b/driver/rewrite.go
+@@ -204,6 +204,9 @@ func (p *Program) EmitAllRaw(writeFile shimcompiler.WriteFile) (*shimcompiler.Em
+   result := p.emitProgram(shimcompiler.EmitOptions{
+     WriteFile: wf,
+   })
++  if err := p.listHostOutputs(result, writeFile); err != nil {
++    return result, p.convertProgramDiagnostics(result.Diagnostics), err
++  }
+   return result, p.convertProgramDiagnostics(result.Diagnostics), nil
+ }
+ 
+@@ -271,9 +274,56 @@ func (p *Program) emit(rs *RewriteSet, target *ast.SourceFile, writeFile shimcom
+   }
+ 
+   result := p.emitProgram(shimcompiler.TargetedEmitOptions(target, wf))
++  if target == nil {
++    if err := p.listHostOutputs(result, writeFile); err != nil {
++      return result, p.convertProgramDiagnostics(result.Diagnostics), err
++    }
++  }
+   return result, p.convertProgramDiagnostics(result.Diagnostics), nil
+ }
+ 
++// listHostOutputs hands the files linked plugins reported writing beside a
++// whole-program emit's outputs to writeFile and lists them among the result's
++// EmittedFiles, unless the emit wrote nothing (noEmit, or noEmitOnError
++// withholding a failed program).
++func (p *Program) listHostOutputs(result *shimcompiler.EmitResult, writeFile shimcompiler.WriteFile) error {
++  if result == nil || result.EmitSkipped || p.TSProgram.Options().NoEmit.IsTrue() {
++    return nil
++  }
++  handed, err := p.writeHostOutputs(writeFile)
++  // EmittedFiles holds the compiler's rooted paths: a string on TypeScript 7.0
++  // and a typed path on 7.1, so each handed name is converted through the shim.
++  for _, file := range handed {
++    result.EmittedFiles = append(result.EmittedFiles, shimtspath.RootedFilePathFromAbsolute(file))
++  }
++  return err
++}
++
++// writeHostOutputs hands each file a linked plugin reported writing beside the
++// compiler's outputs (PluginContext.ReportHostOutput) to writeFile, with its
++// bytes as they are now, after the compiler's own outputs, so a host lists it
++// with them. It answers the files handed, and fails on one it cannot read: a
++// plugin reported an output it did not leave.
++func (p *Program) writeHostOutputs(writeFile shimcompiler.WriteFile) ([]string, error) {
++  var handed []string
++  for _, file := range p.plugins.outputs.list() {
++    text, err := os.ReadFile(file)
++    if err != nil {
++      return handed, fmt.Errorf("ttsc driver: a linked plugin reported the host output %s, which cannot be read: %w", file, err)
++    }
++    if writeFile != nil {
++      err = writeFile(shimtspath.RootedFilePathFromAbsolute(file), string(text), nil)
++    } else {
++      err = DefaultWriteFile(file, string(text))
++    }
++    if err != nil {
++      return handed, err
++    }
++    handed = append(handed, file)
++  }
++  return handed, nil
++}
++
+ // emitProgram runs one whole-program or single-file emit, taking tsgo's
+ // incremental lane when the resolved compiler options ask for build
+ // information.
+@@ -317,22 +367,28 @@ func (p *Program) emitsBuildInfo() bool {
+ }
+ 
+ // DefaultWriteFile is the default disk writer used when EmitAll's caller does not
+-// supply a custom WriteFile callback. Existing files are normally truncated; a
+-// watch child setting TTSC_WATCH_WRITE_IF_CHANGED=1 preserves byte-identical
+-// regular output files instead. A failed write can leave partial output.
+-// Requested creation modes are subject to the native platform and umask, and
+-// do not replace existing file permissions.
++// supply a custom WriteFile callback. Existing files are normally truncated,
++// which a caller that finds stale outputs by file identity relies on: one that
++// removes each outDir file the emit did not touch (smoo's typescript-emit
++// executor through nx-plugin 0.7.9) would otherwise remove every unchanged
++// output. A watch child setting TTSC_WATCH_WRITE_IF_CHANGED=1, or a caller that
++// prunes its outDir by the emitted-file list and sets TTSC_WRITE_IF_CHANGED=1,
++// preserves byte-identical regular output files instead, inode and mtime
++// included: rewriting identical bytes is file churn every copy-on-write clone of
++// the output pays for. A failed write can leave partial output. Requested
++// creation modes are subject to the native platform and umask, and do not
++// replace existing file permissions.
+ //
+-// @evidence contracts/common.md#principled-implementation The watch-only opt-in compares an existing writable regular output before deciding whether native writing is needed; all other writes use the original directory and file operations.
++// @evidence contracts/common.md#principled-implementation An opted-in emit compares an existing writable regular output before deciding whether native writing is needed; all other writes use the original directory and file operations.
+ // @evidence contracts/common.md#clear-and-simple-design One opt-in decision selects the unchanged-output check or the original writer.
+ // @evidence contracts/common.md#prohibited-implementation-shortcuts Native file identity and bytes decide whether to skip; unknown state falls back to the original writer and its errors.
+-// @evidence contracts/common.md#meaningful-documentation Native prose states normal truncation, watch opt-in, partial failure and permission behavior.
++// @evidence contracts/common.md#meaningful-documentation Native prose states normal truncation, who relies on it, both opt-ins, partial failure and permission behavior.
+ // @evidence contracts/portability.md#os-neutral-implementation filepath.Dir, os.MkdirAll and os.WriteFile preserve native path and permission behavior; the optional check uses native file identity rather than path spelling.
+-// @evidence contracts/performance.md#efficient-algorithms Normal writes retain one directory creation and file write. Watch writes add metadata and streamed comparison of up to the existing output size, then write only when content differs or safe comparison fails; no prior-output cache is retained.
++// @evidence contracts/performance.md#efficient-algorithms Normal writes retain one directory creation and file write. Opted-in writes add metadata and streamed comparison of up to the existing output size, then write only when content differs or safe comparison fails; no prior-output cache is retained.
+ // @evidenceExclude contracts/performance.md#reuse-equivalent-work Each emit write is requested independently; this writer owns no cross-emit reuse coordinator.
+ // @evidence contracts/performance.md#bound-retention-and-release-resources The optional comparison closes its one read/write handle before return or fallback; os.WriteFile owns and closes the later write handle. No output buffer or handle survives this call, while created directories and partial or completed files remain on disk.
+ func DefaultWriteFile(fileName, text string) error {
+-  return writeFileWithWatchMode(fileName, text, os.Getenv("TTSC_WATCH_WRITE_IF_CHANGED") == "1")
++  return writeFileWithWatchMode(fileName, text, os.Getenv("TTSC_WATCH_WRITE_IF_CHANGED") == "1" || os.Getenv("TTSC_WRITE_IF_CHANGED") == "1")
+ }
+ 
+ func defaultWriteFile(fileName, text string) error {
+diff --git a/driver/session.go b/driver/session.go
+index e0c8205276e59ce14dd3d29be229de4970e6cf06..403260249fb4d21cd27feb6eeda2a4b35f8c4178 100644
+--- a/driver/session.go
++++ b/driver/session.go
+@@ -136,6 +136,9 @@ func (s *Session) Apply(absPath, content string) bool {
+     s.prog.Checker = checker
+     s.prog.checkerRelease = release
+     s.prog.Host = newHost
++    s.prog.pluginsApplied = false
++    s.prog.pluginsApplyErr = nil
++    s.prog.plugins.resetGeneration()
+     e2etrace.Program("program-load-outcome", "driver-update", "facade-installed", reused, newProg)
+   }
+   return reused
+diff --git a/driver/session_linked_plugins_test.go b/driver/session_linked_plugins_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..e0c2f1924c73060cd700eb8f86632ce895213f0f
+--- /dev/null
++++ b/driver/session_linked_plugins_test.go
+@@ -0,0 +1,318 @@
++package driver
++
++import (
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	shimast "github.com/microsoft/typescript-go/shim/ast"
++	shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
++	shimprinter "github.com/microsoft/typescript-go/shim/printer"
++	shimtspath "github.com/microsoft/typescript-go/shim/tspath"
++)
++
++type sessionTestPlugin struct {
++	applyCalls int
++	lastProg   *Program
++	emitProg   *Program
++	failText   string
++}
++
++func (p *sessionTestPlugin) ApplyProgram(prog *Program, ctx PluginContext) error {
++	p.applyCalls++
++	p.lastProg = ctx.Program
++	for _, sf := range prog.TSProgram.SourceFiles() {
++		if !sf.IsDeclarationFile && p.failText != "" && strings.Contains(sf.Text(), p.failText) {
++			return errors.New("forbidden marker present")
++		}
++	}
++	return nil
++}
++
++func (p *sessionTestPlugin) EmitTransform(ctx PluginContext) (PluginTransform, error) {
++	p.emitProg = ctx.Program
++	return func(ec *shimprinter.EmitContext, sf *shimast.SourceFile) *shimast.SourceFile {
++		var visitor *shimast.NodeVisitor
++		visitor = ec.NewNodeVisitor(func(node *shimast.Node) *shimast.Node {
++			if node.Kind == shimast.KindStringLiteral && node.Text() == "before-emit" {
++				return ec.Factory.NewStringLiteral("after-emit", shimast.TokenFlagsNone)
++			}
++			return visitor.VisitEachChild(node)
++		})
++		return visitor.VisitSourceFile(sf)
++	}, nil
++}
++
++func TestSessionApplyResetsLinkedPluginsAndExposesProgramToEmitTransform(t *testing.T) {
++	savedRegistry := append([]any(nil), pluginRegistry...)
++	t.Cleanup(func() { pluginRegistry = savedRegistry })
++
++	plugin := &sessionTestPlugin{failText: "FORBIDDEN"}
++	pluginRegistry = []any{plugin}
++	payload, _ := json.Marshal([]PluginEntry{{Name: "session-test", Stage: "transform", Config: map[string]any{}}})
++	t.Setenv(LinkedPluginsEnv, string(payload))
++
++	root, err := filepath.EvalSymlinks(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	mainPath := filepath.Join(root, "main.ts")
++	if err := os.WriteFile(filepath.Join(root, "tsconfig.json"), []byte(`{"compilerOptions":{"target":"ES2022","module":"ESNext","strict":true,"outDir":"out"},"files":["main.ts"]}`), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(mainPath, []byte(`export const label = "FORBIDDEN";`), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	session, diags, err := NewSession(root, "tsconfig.json", LoadProgramOptions{})
++	if err != nil || CountErrors(diags) != 0 {
++		t.Fatalf("NewSession failed: err=%v diags=%v", err, diags)
++	}
++	defer session.Close()
++
++	if err := session.Program().ApplyLinkedPlugins(); err == nil || !strings.Contains(err.Error(), "forbidden marker") {
++		t.Fatalf("expected generation 1 ApplyProgram error, got %v", err)
++	}
++	if plugin.applyCalls != 1 || plugin.lastProg != session.Program() {
++		t.Fatalf("unexpected generation 1 hook state: calls=%d progMatch=%t", plugin.applyCalls, plugin.lastProg == session.Program())
++	}
++
++	session.Apply(mainPath, `export const label = "before-emit";`)
++	if plugin.applyCalls != 1 {
++		t.Fatalf("Session.Apply must not invoke ApplyProgram eagerly: calls=%d", plugin.applyCalls)
++	}
++	if err := session.Program().ApplyLinkedPlugins(); err != nil {
++		t.Fatalf("generation 2 ApplyProgram should succeed after fixing file: %v", err)
++	}
++	if plugin.applyCalls != 2 {
++		t.Fatalf("expected ApplyProgram to re-run on generation 2, calls=%d", plugin.applyCalls)
++	}
++
++	transforms, err := session.Program().LinkedEmitTransforms()
++	if err != nil || len(transforms) != 1 {
++		t.Fatalf("LinkedEmitTransforms: len=%d err=%v", len(transforms), err)
++	}
++	if plugin.emitProg != session.Program() {
++		t.Fatal("PluginContext.Program in EmitTransform did not match the active Program")
++	}
++
++	emitted := map[string]string{}
++	if _, err := session.Program().EmitWithPluginTransformers(nil, func(name shimtspath.RootedFilePath, text string, _ *shimcompiler.WriteFileData) error {
++		emitted[filepath.Base(string(name))] = text
++		return nil
++	}); err != nil {
++		t.Fatalf("EmitWithPluginTransformers failed: %v", err)
++	}
++	if !strings.Contains(emitted["main.js"], `"after-emit"`) {
++		t.Fatalf("emitted JS lacks EmitTransform rewrite:\n%s", emitted["main.js"])
++	}
++	sf := session.Program().TSProgram.GetSourceFile(shimtspath.ToRootedFilePath(mainPath, session.Program().TSProgram.GetCurrentDirectory()))
++	if sf == nil || !strings.Contains(sf.Text(), `"before-emit"`) {
++		t.Fatalf("source file missing or corrupted")
++	}
++	printed, _ := shimprinter.EmitSourceFileWithSourceMap(shimprinter.PrinterOptions{}, shimprinter.PrintHandlers{}, nil, sf)
++	if !strings.Contains(printed, `"before-emit"`) || strings.Contains(printed, `"after-emit"`) {
++		t.Fatalf("program SourceFile was mutated by emit transform:\n%s", printed)
++	}
++}
++
++type loweringDiagnosticPlugin struct{}
++
++func (loweringDiagnosticPlugin) LoweredDiagnostics(_ *Program, _ PluginContext, diagnostics []*shimast.Diagnostic) []*shimast.Diagnostic {
++	var lowered []*shimast.Diagnostic
++	for _, d := range diagnostics {
++		if d.Code() == 1103 {
++			lowered = append(lowered, d)
++		}
++	}
++	return lowered
++}
++
++func (loweringDiagnosticPlugin) EmitTransform(_ PluginContext) (PluginTransform, error) {
++	return func(ec *shimprinter.EmitContext, sf *shimast.SourceFile) *shimast.SourceFile {
++		var visitor *shimast.NodeVisitor
++		visitor = ec.NewNodeVisitor(func(node *shimast.Node) *shimast.Node {
++			if node.Kind == shimast.KindForOfStatement && node.AsForInOrOfStatement().AwaitModifier != nil {
++				return ec.Factory.NewEmptyStatement()
++			}
++			return visitor.VisitEachChild(node)
++		})
++		return visitor.VisitSourceFile(sf)
++	}, nil
++}
++
++func TestEmitWithPluginTransformersHonorsDiagnosticPluginUnderNoEmitOnError(t *testing.T) {
++	savedRegistry := append([]any(nil), pluginRegistry...)
++	t.Cleanup(func() { pluginRegistry = savedRegistry })
++
++	pluginRegistry = []any{loweringDiagnosticPlugin{}}
++	payload, _ := json.Marshal([]PluginEntry{{Name: "lowering-diag", Stage: "transform", Config: map[string]any{}}})
++	t.Setenv(LinkedPluginsEnv, string(payload))
++
++	root, err := filepath.EvalSymlinks(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(root, "tsconfig.json"), []byte(`{"compilerOptions":{"target":"ES2022","module":"ESNext","strict":true,"noEmitOnError":true,"declaration":true,"outDir":"out"},"files":["main.ts"]}`), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(root, "main.ts"), []byte("export function* gen(xs: AsyncIterable<number>) {\n  for await (const x of xs) { yield x; }\n}\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	prog, diags, err := LoadProgram(root, "tsconfig.json", LoadProgramOptions{})
++	if err != nil || CountErrors(diags) != 0 {
++		t.Fatalf("LoadProgram failed: err=%v diags=%v", err, diags)
++	}
++	defer prog.Close()
++
++	emitted := map[string]string{}
++	emitDiags, err := prog.EmitWithPluginTransformers(nil, func(name shimtspath.RootedFilePath, text string, _ *shimcompiler.WriteFileData) error {
++		emitted[filepath.Base(string(name))] = text
++		return nil
++	})
++	if err != nil || CountErrors(emitDiags) != 0 {
++		t.Fatalf("EmitWithPluginTransformers should succeed when DiagnosticPlugin withdraws TS1103: err=%v diags=%v", err, emitDiags)
++	}
++	if emitted["main.js"] == "" || emitted["main.d.ts"] == "" {
++		t.Fatalf("expected both main.js and main.d.ts emitted, got keys=%v", emitted)
++	}
++	if strings.Contains(emitted["main.js"], "for await") {
++		t.Fatalf("expected emit transform to lower for await:\n%s", emitted["main.js"])
++	}
++}
++
++func TestLoadProgramOptionsLinkedPluginsJSONOverridesEnv(t *testing.T) {
++	savedRegistry := append([]any(nil), pluginRegistry...)
++	t.Cleanup(func() { pluginRegistry = savedRegistry })
++
++	plugin := &sessionTestPlugin{}
++	pluginRegistry = []any{plugin}
++	payload, _ := json.Marshal([]PluginEntry{{Name: "session-test", Stage: "transform", Config: map[string]any{}}})
++
++	root, err := filepath.EvalSymlinks(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	mainPath := filepath.Join(root, "main.ts")
++	if err := os.WriteFile(filepath.Join(root, "tsconfig.json"), []byte(`{"compilerOptions":{"target":"ES2022","module":"ESNext","strict":true,"outDir":"out"},"files":["main.ts"]}`), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(mainPath, []byte(`export const label = "before-emit";`), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	// Empty LinkedPluginsJSON falls back to env (unset here -> 0 transforms).
++	t.Setenv(LinkedPluginsEnv, "")
++	progDefault, diags, err := LoadProgram(root, "tsconfig.json", LoadProgramOptions{})
++	if err != nil || CountErrors(diags) != 0 {
++		t.Fatalf("LoadProgram default failed: err=%v diags=%v", err, diags)
++	}
++	transformsDefault, err := progDefault.LinkedEmitTransforms()
++	progDefault.Close()
++	if err != nil || len(transformsDefault) != 0 {
++		t.Fatalf("expected 0 transforms with empty env and empty option, got len=%d err=%v", len(transformsDefault), err)
++	}
++
++	// Non-empty LinkedPluginsJSON activates the plugin even when env is unset,
++	// and survives Session.Apply generations.
++	session, diags, err := NewSession(root, "tsconfig.json", LoadProgramOptions{LinkedPluginsJSON: string(payload)})
++	if err != nil || CountErrors(diags) != 0 {
++		t.Fatalf("NewSession with LinkedPluginsJSON failed: err=%v diags=%v", err, diags)
++	}
++	defer session.Close()
++
++	transforms, err := session.Program().LinkedEmitTransforms()
++	if err != nil || len(transforms) != 1 {
++		t.Fatalf("expected 1 transform from LinkedPluginsJSON, got len=%d err=%v", len(transforms), err)
++	}
++	session.Apply(mainPath, `export const label = "before-emit"; // gen 2`)
++	emitted := map[string]string{}
++	if _, err := session.Program().EmitWithPluginTransformers(nil, func(name shimtspath.RootedFilePath, text string, _ *shimcompiler.WriteFileData) error {
++		emitted[filepath.Base(string(name))] = text
++		return nil
++	}); err != nil {
++		t.Fatalf("EmitWithPluginTransformers failed: %v", err)
++	}
++	if !strings.Contains(emitted["main.js"], `"after-emit"`) {
++		t.Fatalf("emitted JS lacks transform from LinkedPluginsJSON:\n%s", emitted["main.js"])
++	}
++
++	// Explicit "[]" overrides a non-empty env variable.
++	t.Setenv(LinkedPluginsEnv, string(payload))
++	progOverrideEmpty, diags, err := LoadProgram(root, "tsconfig.json", LoadProgramOptions{LinkedPluginsJSON: "[]"})
++	if err != nil || CountErrors(diags) != 0 {
++		t.Fatalf("LoadProgram with LinkedPluginsJSON=[] failed: err=%v diags=%v", err, diags)
++	}
++	transformsEmpty, err := progOverrideEmpty.LinkedEmitTransforms()
++	progOverrideEmpty.Close()
++	if err != nil || len(transformsEmpty) != 0 {
++		t.Fatalf("expected 0 transforms when LinkedPluginsJSON overrides env with [], got len=%d err=%v", len(transformsEmpty), err)
++	}
++
++	// Malformed LinkedPluginsJSON reports LoadProgramOptions.LinkedPluginsJSON in its error.
++	if _, _, err := LoadProgram(root, "tsconfig.json", LoadProgramOptions{LinkedPluginsJSON: "{bad"}); err == nil || !strings.Contains(err.Error(), "LoadProgramOptions.LinkedPluginsJSON") {
++		t.Fatalf("expected error naming LoadProgramOptions.LinkedPluginsJSON, got %v", err)
++	}
++}
++
++type hostOutputEmitPlugin struct{}
++
++func (hostOutputEmitPlugin) ApplyProgram(_ *Program, ctx PluginContext) error {
++	outDir := filepath.Join(ctx.Cwd, "out")
++	if err := os.MkdirAll(outDir, 0o755); err != nil {
++		return err
++	}
++	sidePath := filepath.Join(outDir, "side-output.json")
++	if err := os.WriteFile(sidePath, []byte(`{"ok":true}`), 0o644); err != nil {
++		return err
++	}
++	ctx.ReportHostOutput(sidePath)
++	return nil
++}
++
++func (hostOutputEmitPlugin) EmitTransform(_ PluginContext) (PluginTransform, error) {
++	return func(_ *shimprinter.EmitContext, sf *shimast.SourceFile) *shimast.SourceFile {
++		return sf
++	}, nil
++}
++
++func TestEmitWithPluginTransformersWritesHostOutputsWithoutDeclarations(t *testing.T) {
++	savedRegistry := append([]any(nil), pluginRegistry...)
++	t.Cleanup(func() { pluginRegistry = savedRegistry })
++
++	pluginRegistry = []any{hostOutputEmitPlugin{}}
++	payload, _ := json.Marshal([]PluginEntry{{Name: "host-output-emit", Stage: "transform", Config: map[string]any{}}})
++
++	root, err := filepath.EvalSymlinks(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(root, "tsconfig.json"), []byte(`{"compilerOptions":{"target":"ES2022","module":"ESNext","strict":true,"outDir":"out"},"files":["main.ts"]}`), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(root, "main.ts"), []byte("export const value = 1;\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++
++	prog, diags, err := LoadProgram(root, "tsconfig.json", LoadProgramOptions{LinkedPluginsJSON: string(payload)})
++	if err != nil || CountErrors(diags) != 0 {
++		t.Fatalf("LoadProgram failed: err=%v diags=%v", err, diags)
++	}
++	defer prog.Close()
++
++	emitted := map[string]string{}
++	emitDiags, err := prog.EmitWithPluginTransformers(nil, func(name shimtspath.RootedFilePath, text string, _ *shimcompiler.WriteFileData) error {
++		emitted[filepath.Base(string(name))] = text
++		return nil
++	})
++	if err != nil || CountErrors(emitDiags) != 0 {
++		t.Fatalf("EmitWithPluginTransformers failed: err=%v diags=%v", err, emitDiags)
++	}
++	if emitted["side-output.json"] != `{"ok":true}` {
++		t.Fatalf("expected side-output.json via writeHostOutputs on JS-only emit, got %+v", emitted)
++	}
++}
+diff --git a/driver/withdrawn_diagnostics.go b/driver/withdrawn_diagnostics.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d0e66ab0afa62f2b27fb11a9620eafaa12c95f4
+--- /dev/null
++++ b/driver/withdrawn_diagnostics.go
+@@ -0,0 +1,50 @@
++package driver
++
++import (
++  "bytes"
++  "errors"
++  "fmt"
++  "os"
++  "path/filepath"
++
++  "github.com/microsoft/typescript-go/shim/ast"
++  shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
++)
++
++// WithdrawnDiagnosticsPathEnv names the file the driver records the
++// diagnostics its linked DiagnosticPlugins withdrew into. ttsc sets it for
++// every native plugin command it runs: when that command fails, ttsc checks the
++// project again with the stock compiler, which loads no plugin, and reports
++// only what the failed command did not print. A withdrawn diagnostic was never
++// printed, so without this record that pass would report it as an error.
++const WithdrawnDiagnosticsPathEnv = "TTSC_WITHDRAWN_DIAGNOSTICS_PATH"
++
++// recordWithdrawnDiagnostics appends withdrawn to the file
++// WithdrawnDiagnosticsPathEnv names, rendered as WritePrettyDiagnostics renders
++// the diagnostics a host prints, so ttsc reads both with one parser and compares
++// them by one identity. Every host computes its diagnostics through the
++// Program, so the record does not depend on how a host prints them. A pass
++// appends, so a host that asks for diagnostics more than once keeps every
++// withdrawal. It records nothing when the variable is unset or nothing was
++// withdrawn; an absent file records that nothing was. The path must be
++// absolute.
++func (p *Program) recordWithdrawnDiagnostics(withdrawn []*ast.Diagnostic) error {
++  path := os.Getenv(WithdrawnDiagnosticsPathEnv)
++  if path == "" || len(withdrawn) == 0 {
++    return nil
++  }
++  if !filepath.IsAbs(path) {
++    return fmt.Errorf("withdrawn diagnostics path must be absolute: %q", path)
++  }
++  var rendered bytes.Buffer
++  WritePrettyDiagnostics(&rendered, p.convertProgramDiagnostics(shimcompiler.SortAndDeduplicateDiagnostics(withdrawn)), string(p.TSProgram.GetCurrentDirectory()))
++  file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
++  if err != nil {
++    return fmt.Errorf("withdrawn diagnostics: %w", err)
++  }
++  _, writeErr := file.Write(rendered.Bytes())
++  if err := errors.Join(writeErr, file.Close()); err != nil {
++    return fmt.Errorf("withdrawn diagnostics: %w", err)
++  }
++  return nil
++}
+diff --git a/lib/TtscCompiler.d.ts b/lib/TtscCompiler.d.ts
+index 841eef0c769c4f4718042ae154a41668dc87566e..abd3eefc524203e75fb68db43a2bb5ab7699612e 100644
+--- a/lib/TtscCompiler.d.ts
++++ b/lib/TtscCompiler.d.ts
+@@ -17,6 +17,8 @@ import type { ITtscCompilerTransformation } from "./structures/ITtscCompilerTran
+  *
+  * - {@link TtscCompiler.prepare}: build configured Go source plugins into the
+  *   cache before a later compile.
++ * - {@link TtscCompiler.downloadPluginModules}: download the Go modules those
++ *   builds need, without building, for a later offline build.
+  * - {@link TtscCompiler.clean}: remove the cache owned by this compiler context.
+  * - {@link TtscCompiler.compile}: compile the configured project and return a
+  *   structured result instead of terminal text.
+@@ -25,10 +27,11 @@ import type { ITtscCompilerTransformation } from "./structures/ITtscCompilerTran
+  * - {@link TtscCompiler.transformAsync}: the same transform on a worker thread,
+  *   for hosts that keep serving other work meanwhile.
+  *
+- * Compile/transform failures use their structured envelopes; preparation and
+- * cleanup instead return their path lists or throw. Worker execution moves
+- * blocking transform work off-thread, while caller-side context setup, transfer
+- * and result adaptation still consume calling-thread work.
++ * Compile/transform failures use their structured envelopes; preparation,
++ * module download and cleanup instead return their result (if any) or throw.
++ * Worker execution moves blocking transform work off-thread, while caller-side
++ * context setup, transfer and result adaptation still consume calling-thread
++ * work.
+  *
+  * @evidence contracts/common.md#principled-implementation A constructor-owned project context fixes selectors and JSON plugin payloads while methods preserve compiler success/failure/exception distinctions; real source/native owners supply compilation rather than the class inferring validity from partial output.
+  * @evidence contracts/common.md#clear-and-simple-design The public methods represent preparation, cleanup and compilation lifecycles; private helpers own context views, path bases and result adaptation, keeping selection policy stable across calls.
+@@ -76,6 +79,36 @@ export declare class TtscCompiler {
+      * @evidence contracts/performance.md#bound-retention-and-release-resources A fresh operation context transfers to loading/building and its result paths transfer to the caller; cache artifacts remain with the cache owner until clean, with no new persistent preparation registry.
+      */
+     prepare(): string[];
++    /**
++     * Download the Go modules every configured source plugin's build needs,
++     * without building any plugin.
++     *
++     * Each source plugin {@link prepare} would build is loaded, keyed and given
++     * the same generated Go workspace, and Go's own `go mod download` then
++     * fetches and verifies (against the workspace's `go.sum` files) every module
++     * that workspace's build list needs into the module cache the environment
++     * selects (`GOMODCACHE`). Nothing is compiled: no plugin binary, build lock,
++     * package artifact or Go build cache entry is written. A later {@link prepare}
++     * or compile in the same environment with module downloads disabled
++     * (`GOPROXY=off`) builds each plugin from that module cache.
++     *
++     * Like `prepare()`, this is not a project check.
++     *
++     * @evidence contracts/common.md#principled-implementation The actual loader selects the same source plugins and keyed workspaces prepare would build; Go resolves and verifies the modules, and the method claims nothing about binaries.
++     * @evidence contracts/common.md#clear-and-simple-design prepare and this method share one private load (loadSourcePlugins); only the loader's final Go command differs.
++     * @evidence contracts/common.md#prohibited-implementation-shortcuts No module list or version is restated outside Go; loader and Go failures propagate unchanged.
++     * @evidence contracts/common.md#meaningful-documentation Native paragraphs state what is downloaded, where, what stays untouched and how a later offline build uses it.
++     * @evidence contracts/portability.md#os-neutral-implementation Native cwd/config/cache bases are forwarded explicitly to the loader, as prepare forwards them.
++     * @evidence contracts/performance.md#efficient-algorithms One load, one key reading, one workspace preparation and one go mod download per source plugin; no go build.
++     * @evidenceExclude contracts/performance.md#reuse-equivalent-work Go's module cache owns reuse of the modules it already holds.
++     * @evidence contracts/performance.md#bound-retention-and-release-resources Each prepared workspace is released by its loader step; the method retains nothing.
++     */
++    downloadPluginModules(): void;
++    /**
++     * The project's source plugins, built, or with `goModulesOnly` only their Go
++     * modules downloaded.
++     */
++    private loadSourcePlugins;
+     /**
+      * Remove compiled cache artifacts for this compiler instance.
+      *
+diff --git a/lib/TtscCompiler.js b/lib/TtscCompiler.js
+index ef10c7714781557e30c5ef41f4248f1b8cf3b99a..8c9ccf8ab96c0ad67e92853bf4a4277b3794cdda 100644
+--- a/lib/TtscCompiler.js
++++ b/lib/TtscCompiler.js
+@@ -38,6 +38,8 @@ const resolveSourceBuildCachePaths_1 = require("./plugin/internal/source/resolve
+  *
+  * - {@link TtscCompiler.prepare}: build configured Go source plugins into the
+  *   cache before a later compile.
++ * - {@link TtscCompiler.downloadPluginModules}: download the Go modules those
++ *   builds need, without building, for a later offline build.
+  * - {@link TtscCompiler.clean}: remove the cache owned by this compiler context.
+  * - {@link TtscCompiler.compile}: compile the configured project and return a
+  *   structured result instead of terminal text.
+@@ -46,10 +48,11 @@ const resolveSourceBuildCachePaths_1 = require("./plugin/internal/source/resolve
+  * - {@link TtscCompiler.transformAsync}: the same transform on a worker thread,
+  *   for hosts that keep serving other work meanwhile.
+  *
+- * Compile/transform failures use their structured envelopes; preparation and
+- * cleanup instead return their path lists or throw. Worker execution moves
+- * blocking transform work off-thread, while caller-side context setup, transfer
+- * and result adaptation still consume calling-thread work.
++ * Compile/transform failures use their structured envelopes; preparation,
++ * module download and cleanup instead return their result (if any) or throw.
++ * Worker execution moves blocking transform work off-thread, while caller-side
++ * context setup, transfer and result adaptation still consume calling-thread
++ * work.
+  *
+  * @evidence contracts/common.md#principled-implementation A constructor-owned project context fixes selectors and JSON plugin payloads while methods preserve compiler success/failure/exception distinctions; real source/native owners supply compilation rather than the class inferring validity from partial output.
+  * @evidence contracts/common.md#clear-and-simple-design The public methods represent preparation, cleanup and compilation lifecycles; private helpers own context views, path bases and result adaptation, keeping selection policy stable across calls.
+@@ -99,19 +102,53 @@ class TtscCompiler {
+      * @evidence contracts/performance.md#bound-retention-and-release-resources A fresh operation context transfers to loading/building and its result paths transfer to the caller; cache artifacts remain with the cache owner until clean, with no new persistent preparation registry.
+      */
+     prepare() {
++        return this.loadSourcePlugins(false).map((plugin) => plugin.binary);
++    }
++    /**
++     * Download the Go modules every configured source plugin's build needs,
++     * without building any plugin.
++     *
++     * Each source plugin {@link prepare} would build is loaded, keyed and given
++     * the same generated Go workspace, and Go's own `go mod download` then
++     * fetches and verifies (against the workspace's `go.sum` files) every module
++     * that workspace's build list needs into the module cache the environment
++     * selects (`GOMODCACHE`). Nothing is compiled: no plugin binary, build lock,
++     * package artifact or Go build cache entry is written. A later {@link prepare}
++     * or compile in the same environment with module downloads disabled
++     * (`GOPROXY=off`) builds each plugin from that module cache.
++     *
++     * Like `prepare()`, this is not a project check.
++     *
++     * @evidence contracts/common.md#principled-implementation The actual loader selects the same source plugins and keyed workspaces prepare would build; Go resolves and verifies the modules, and the method claims nothing about binaries.
++     * @evidence contracts/common.md#clear-and-simple-design prepare and this method share one private load (loadSourcePlugins); only the loader's final Go command differs.
++     * @evidence contracts/common.md#prohibited-implementation-shortcuts No module list or version is restated outside Go; loader and Go failures propagate unchanged.
++     * @evidence contracts/common.md#meaningful-documentation Native paragraphs state what is downloaded, where, what stays untouched and how a later offline build uses it.
++     * @evidence contracts/portability.md#os-neutral-implementation Native cwd/config/cache bases are forwarded explicitly to the loader, as prepare forwards them.
++     * @evidence contracts/performance.md#efficient-algorithms One load, one key reading, one workspace preparation and one go mod download per source plugin; no go build.
++     * @evidenceExclude contracts/performance.md#reuse-equivalent-work Go's module cache owns reuse of the modules it already holds.
++     * @evidence contracts/performance.md#bound-retention-and-release-resources Each prepared workspace is released by its loader step; the method retains nothing.
++     */
++    downloadPluginModules() {
++        this.loadSourcePlugins(true);
++    }
++    /**
++     * The project's source plugins, built, or with `goModulesOnly` only their Go
++     * modules downloaded.
++     */
++    loadSourcePlugins(goModulesOnly) {
+         const execution = this.resolveProjectExecution();
+         const context = this.compilerContext();
+-        const loaded = (0, loadProjectPlugins_1.loadProjectPlugins)({
++        return (0, loadProjectPlugins_1.loadProjectPlugins)({
+             binary: (0, resolveBinary_1.resolveBinary)({ env: this.resolveEffectiveEnv() }) ?? "",
+             cacheDir: this.resolvePluginCacheDir(),
+             cwd: execution.cwd,
+             entries: context.plugins,
+             env: this.resolveEffectiveEnv(),
++            ...(goModulesOnly ? { goModulesOnly: true } : {}),
+             pluginConfigDir: this.context.pluginConfigDir,
+             projectRoot: execution.projectRoot,
+             tsconfig: execution.tsconfig,
+-        });
+-        return loaded.nativePlugins.map((plugin) => plugin.binary);
++        }).nativePlugins;
+     }
+     /**
+      * Remove compiled cache artifacts for this compiler instance.
+diff --git a/lib/compiler/internal/build/BuildExecution.js b/lib/compiler/internal/build/BuildExecution.js
+index b4e5f9b349ac6fa510d4176b333059fd39021538..f7f270535cad2578f4a7f8d6dfda3a47abfd637a 100644
+--- a/lib/compiler/internal/build/BuildExecution.js
++++ b/lib/compiler/internal/build/BuildExecution.js
+@@ -429,7 +429,8 @@ var BuildExecution;
+             const compiled = buildWithNativeCompilerPlugins(buildOptions, execution, compilers, timing);
+             const result = (0, appendBuildOutput_1.appendBuildOutput)(checked, compiled);
+             if (compiled.status !== 0 &&
+-                compiled.typeScriptDiagnosticsReported !== true) {
++                compiled.typeScriptDiagnosticsReported !== true &&
++                !PluginFailureDiagnostics_1.PluginFailureDiagnostics.transformHostReported(compiled)) {
+                 return appendTypeScriptDiagnosticsAfterPluginFailure(result, buildOptions, execution);
+             }
+             return result;
+@@ -471,17 +472,18 @@ var BuildExecution;
+      * A transform host's `check` verb is the only producer of its own findings
+      * (an invalid typia call site, for example), so an analysis build still runs
+      * it once. Its output follows the check plugins' output, and a failed host
+-     * that did not acknowledge a complete TypeScript report gets the independent
+-     * no-emit recovery pass. The one-shot build and the resident check watch both
++     * that neither acknowledged a complete TypeScript report nor printed an error
++     * diagnostic of its own (`PluginFailureDiagnostics.transformHostReported`)
++     * gets the independent no-emit recovery pass. The one-shot build and the resident check watch both
+      * use this, so a watch cycle reports what a one-shot `ttsc --noEmit` reports
+      * for the same files (#1864).
+      *
+      * @evidence contracts/common.md#principled-implementation The selected transform-stage plugins share one host verified by assertSharedHostCompatibility, and the established check verb, diagnostic acknowledgement and failure recovery decide the result.
+      * @evidence contracts/common.md#clear-and-simple-design One operation owns the analysis transform phase for both callers, so the one-shot and resident lanes cannot drift apart.
+-     * @evidence contracts/common.md#prohibited-implementation-shortcuts A failed host never becomes success, and its unacknowledged report never suppresses the recovery pass.
++     * @evidence contracts/common.md#prohibited-implementation-shortcuts A failed host never becomes success, and only its acknowledged report or its own printed error diagnostics suppress the recovery pass.
+      * @evidence contracts/common.md#meaningful-documentation Native paragraphs state why the host still runs, how its output is ordered, and which callers share the phase.
+      * @evidence contracts/portability.md#os-neutral-implementation Execution is delegated to runNativePluginCommand, which keeps the native binary, argv and cwd separate.
+-     * @evidence contracts/performance.md#efficient-algorithms One filter over the selected plugins and, when any is a transform, one host run plus output merging; the recovery pass runs only after an unacknowledged failure.
++     * @evidence contracts/performance.md#efficient-algorithms One filter over the selected plugins and, when any is a transform, one host run plus output merging; the recovery pass runs only after a failure the host neither acknowledged nor reported.
+      * @evidenceExclude contracts/performance.md#reuse-equivalent-work A transform host loads its own Program per run; nothing here is retained between runs.
+      * @evidence contracts/performance.md#bound-retention-and-release-resources The returned result transfers to the caller; no process or buffer is retained.
+      */
+@@ -493,7 +495,8 @@ var BuildExecution;
+         const compiled = buildWithNativeCompilerPlugins(buildOptions, execution, compilers, timing);
+         const result = (0, appendBuildOutput_1.appendBuildOutput)(checked, compiled);
+         return compiled.status === 0 ||
+-            compiled.typeScriptDiagnosticsReported === true
++            compiled.typeScriptDiagnosticsReported === true ||
++            PluginFailureDiagnostics_1.PluginFailureDiagnostics.transformHostReported(compiled)
+             ? result
+             : appendTypeScriptDiagnosticsAfterPluginFailure(result, buildOptions, execution);
+     }
+@@ -627,11 +630,16 @@ var BuildExecution;
+      * can propagate before that result merge. NoEmit prevents compiler emission,
+      * not unrelated native/cache effects or incremental metadata writes.
+      *
+-     * Check and transform hosts can skip this pass after acknowledging their
+-     * complete Program report with this invocation's private token. Error output
+-     * alone can precede Program loading. The acknowledgement avoids checking a
+-     * different Program without linked plugins and with each referenced project
+-     * read from its declaration outputs. Legacy hosts keep recovery.
++     * Transform-host sites skip this pass in two cases. A host that acknowledges
++     * its complete Program report with this invocation's private token (the
++     * utility host) skips it whatever it printed: the acknowledgement avoids
++     * checking a different Program without linked plugins and with each
++     * referenced project read from its declaration outputs. A host that sends
++     * no acknowledgement (one built on the driver without the utility host's
++     * report writer, typia's among them) skips it when it printed error
++     * diagnostics of its own (`PluginFailureDiagnostics.transformHostReported`):
++     * it reported them from the build's Program. A host that did neither keeps
++     * recovery.
+      *
+      * @evidence contracts/common.md#principled-implementation An independent no-emit pass adds only unreported diagnostics, seeds an otherwise unstructured plugin failure when needed and restores the original failure status after output merging.
+      * @evidence contracts/common.md#clear-and-simple-design Recovery policy, compiler execution and diagnostic identity comparison are separate shared operations, with one result merge preserving the failed producer's ownership.
+@@ -1349,16 +1357,22 @@ var BuildExecution;
+             cwd: execution.projectRoot,
+             env,
+             encoding: "utf8",
++            reportWithdrawnDiagnostics: true,
+         });
+         BuildTiming_1.BuildTiming.recordTiming(timing, timingLabel, startedAt);
+         if (res.error) {
+             throw new Error(`${label}: failed to spawn ${plugin.binary}: ${res.error.message}`);
+         }
++        // The host renders what its linked DiagnosticPlugins withdrew as it
++        // renders what it prints, so one parser reads both and the recovery
++        // pass after a failure compares them by one identity.
++        const withdrawnDiagnostics = (0, normalizeBuildOutput_1.parseCompilerDiagnostics)({ stderr: "", stdout: res.withdrawn }, execution.projectRoot);
+         const captured = {
+             processCompletedNormally: res.status !== null && res.signal === null,
+             status: res.status ?? 1,
+             stdout: (0, outputText_1.outputText)(res.stdout),
+             stderr: (0, outputText_1.outputText)(res.stderr),
++            ...(withdrawnDiagnostics.length === 0 ? {} : { withdrawnDiagnostics }),
+         };
+         const result = diagnosticsToken === undefined
+             ? captured
+diff --git a/lib/compiler/internal/build/CompilerDiagnostics.js b/lib/compiler/internal/build/CompilerDiagnostics.js
+index 41017580431084dd18ae9e555d4ef32082714b38..3ddaba4ddd0942baa6fdbfc47fdb398b9d05150a 100644
+--- a/lib/compiler/internal/build/CompilerDiagnostics.js
++++ b/lib/compiler/internal/build/CompilerDiagnostics.js
+@@ -28,6 +28,9 @@ var CompilerDiagnostics;
+ (function (CompilerDiagnostics) {
+     /**
+      * Return fallback diagnostics the failed plugin did not already report.
++     * A diagnostic the failed run's linked DiagnosticPlugins withdrew
++     * (`failure.withdrawnDiagnostics`) counts as reported: the fallback loads no
++     * plugin, so it finds that diagnostic again, and it is not an error.
+      * Matching offsets take precedence only when both reports carry offsets;
+      * otherwise rendered line and column determine the position. A completely
+      * redundant fallback returns null. Partial filtering retains selected report
+@@ -48,7 +51,9 @@ var CompilerDiagnostics;
+         if (typechecked.diagnostics.length === 0) {
+             return typechecked.status === 0 ? null : typechecked;
+         }
+-        const alreadyReported = indexCompilerDiagnostics(failure.diagnostics);
++        const alreadyReported = indexCompilerDiagnostics(failure.withdrawnDiagnostics === undefined
++            ? failure.diagnostics
++            : [...failure.diagnostics, ...failure.withdrawnDiagnostics]);
+         const diagnostics = typechecked.diagnostics.filter((diagnostic) => !alreadyReported(diagnostic));
+         if (diagnostics.length === 0)
+             return null;
+diff --git a/lib/compiler/internal/build/PluginFailureDiagnostics.d.ts b/lib/compiler/internal/build/PluginFailureDiagnostics.d.ts
+index 5e14b4e8c5711f79cb6a9d6cecb9d2437d59c09f..21bab396ed818cc68cbfa20c036f168bf684479e 100644
+--- a/lib/compiler/internal/build/PluginFailureDiagnostics.d.ts
++++ b/lib/compiler/internal/build/PluginFailureDiagnostics.d.ts
+@@ -30,6 +30,27 @@ export declare namespace PluginFailureDiagnostics {
+      * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources This predicate retains no option population, handle or task.
+      */
+     function shouldCollect(options: RunBuildOptions): boolean;
++    /**
++     * Whether a failed transform host already reported the diagnostics of its
++     * Program. A transform host's `build` runs the project's diagnostics before
++     * it writes outputs, which is why a successful shared-host build has no
++     * separate TypeScript check. A host that printed an error diagnostic got that
++     * far, so the independent check could only add reports about another Program:
++     * a plain `tsgo --noEmit` loads no linked plugin and reads each referenced
++     * project's declaration outputs where the host read its sources. A host that
++     * printed no error diagnostic (a Go panic, a launch or load failure written
++     * as plain text) keeps the independent check.
++     *
++     * @evidence contracts/common.md#principled-implementation Only the failed host's own parsed error reports decide; check-stage results, warnings and unparsed process failures never suppress the independent check.
++     * @evidence contracts/common.md#clear-and-simple-design One predicate states when the build's own Program already answered, beside the mode gate it complements.
++     * @evidence contracts/common.md#prohibited-implementation-shortcuts No diagnostic code, plugin name or message text is inspected; the decision rests on the host's reported category alone.
++     * @evidence contracts/common.md#meaningful-documentation Native prose states the build contract the predicate relies on and both outcomes.
++     * @evidenceExclude contracts/portability.md#os-neutral-implementation Parsed report categories are inspected without native paths, filesystem or process calls.
++     * @evidence contracts/performance.md#efficient-algorithms One short-circuit scan of the host's parsed diagnostics.
++     * @evidence contracts/performance.md#reuse-equivalent-work The host's completed Program diagnostics stand in for a second compiler run over a different Program.
++     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources This predicate retains no diagnostic population, handle or task.
++     */
++    function transformHostReported(host: TtscBuildResult): boolean;
+     /**
+      * Remove this transform invocation's completion token from captured output. A
+      * host frames the token and JSON receipt with a leading and trailing newline
+diff --git a/lib/compiler/internal/build/PluginFailureDiagnostics.js b/lib/compiler/internal/build/PluginFailureDiagnostics.js
+index 94d156ff241688bb0038172a95b1c8366f29488d..40b36c7f3c274a46813353bfbedf0aa8726fb3cc 100644
+--- a/lib/compiler/internal/build/PluginFailureDiagnostics.js
++++ b/lib/compiler/internal/build/PluginFailureDiagnostics.js
+@@ -41,6 +41,30 @@ var PluginFailureDiagnostics;
+             PassthroughFlags_1.PassthroughFlags.forwardsTerminalTsgoFlag(options));
+     }
+     PluginFailureDiagnostics.shouldCollect = shouldCollect;
++    /**
++     * Whether a failed transform host already reported the diagnostics of its
++     * Program. A transform host's `build` runs the project's diagnostics before
++     * it writes outputs, which is why a successful shared-host build has no
++     * separate TypeScript check. A host that printed an error diagnostic got that
++     * far, so the independent check could only add reports about another Program:
++     * a plain `tsgo --noEmit` loads no linked plugin and reads each referenced
++     * project's declaration outputs where the host read its sources. A host that
++     * printed no error diagnostic (a Go panic, a launch or load failure written
++     * as plain text) keeps the independent check.
++     *
++     * @evidence contracts/common.md#principled-implementation Only the failed host's own parsed error reports decide; check-stage results, warnings and unparsed process failures never suppress the independent check.
++     * @evidence contracts/common.md#clear-and-simple-design One predicate states when the build's own Program already answered, beside the mode gate it complements.
++     * @evidence contracts/common.md#prohibited-implementation-shortcuts No diagnostic code, plugin name or message text is inspected; the decision rests on the host's reported category alone.
++     * @evidence contracts/common.md#meaningful-documentation Native prose states the build contract the predicate relies on and both outcomes.
++     * @evidenceExclude contracts/portability.md#os-neutral-implementation Parsed report categories are inspected without native paths, filesystem or process calls.
++     * @evidence contracts/performance.md#efficient-algorithms One short-circuit scan of the host's parsed diagnostics.
++     * @evidence contracts/performance.md#reuse-equivalent-work The host's completed Program diagnostics stand in for a second compiler run over a different Program.
++     * @evidenceExclude contracts/performance.md#bound-retention-and-release-resources This predicate retains no diagnostic population, handle or task.
++     */
++    function transformHostReported(host) {
++        return host.diagnostics.some((diagnostic) => diagnostic.category === "error");
++    }
++    PluginFailureDiagnostics.transformHostReported = transformHostReported;
+     /**
+      * Remove this transform invocation's completion token from captured output. A
+      * host frames the token and JSON receipt with a leading and trailing newline
+diff --git a/lib/compiler/internal/build/appendBuildOutput.js b/lib/compiler/internal/build/appendBuildOutput.js
+index 84e1479b24b2ddec5d79c9d4d6190b532aea1325..4276ae8f593fbbd2f915001f5be270044b8dee12 100644
+--- a/lib/compiler/internal/build/appendBuildOutput.js
++++ b/lib/compiler/internal/build/appendBuildOutput.js
+@@ -9,6 +9,8 @@ const normalizeBuildOutput_1 = require("./normalizeBuildOutput");
+  *
+  * - `status`: the right status wins unless it is 0 (failure propagates).
+  * - `diagnostics`: concatenated left then right.
++ * - `withdrawnDiagnostics`: concatenated left then right, present when either
++ *   phase's host withdrew one.
+  * - `emittedFiles`: right wins when present, otherwise left is kept.
+  * - `emittedSources`: only the right phase's proof survives. An unknown later
+  *   producer must not inherit an earlier phase's source ownership.
+@@ -43,6 +45,15 @@ function appendBuildOutput(left, right) {
+     return (0, normalizeBuildOutput_1.normalizeBuildOutput)({
+         graph: mergeCheckGraphs(left.graph, right.graph),
+         diagnostics: [...left.diagnostics, ...right.diagnostics],
++        ...(left.withdrawnDiagnostics === undefined &&
++            right.withdrawnDiagnostics === undefined
++            ? {}
++            : {
++                withdrawnDiagnostics: [
++                    ...(left.withdrawnDiagnostics ?? []),
++                    ...(right.withdrawnDiagnostics ?? []),
++                ],
++            }),
+         emittedFiles: right.emittedFiles !== undefined ? right.emittedFiles : left.emittedFiles,
+         emittedSources: right.emittedSources,
+         emittedSourceProofFailures: right.emittedSourceProofFailures,
+diff --git a/lib/compiler/internal/build/normalizeBuildOutput.js b/lib/compiler/internal/build/normalizeBuildOutput.js
+index 889d79686b3b8a830e69695f8370e36d109e50b6..0fc1166d503630090b48ab54809d06d886d6a6c7 100644
+--- a/lib/compiler/internal/build/normalizeBuildOutput.js
++++ b/lib/compiler/internal/build/normalizeBuildOutput.js
+@@ -1,6 +1,7 @@
+ "use strict";
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.normalizeBuildOutput = normalizeBuildOutput;
++exports.parseCompilerDiagnostics = parseCompilerDiagnostics;
+ const CompilerDiagnostics_1 = require("./CompilerDiagnostics");
+ /**
+  * Normalise a raw spawn result into a `TtscBuildResult`.
+diff --git a/lib/compiler/internal/captureProcessOutput.js b/lib/compiler/internal/captureProcessOutput.js
+index 5bd767f9e44ef8c4a5d6fab071dc95501bca7df8..ee9194071cd96a642c30bfe6e08465942e7d989c 100644
+--- a/lib/compiler/internal/captureProcessOutput.js
++++ b/lib/compiler/internal/captureProcessOutput.js
+@@ -14,7 +14,9 @@ const SourceBuildCacheLayout_1 = require("../../plugin/internal/source/SourceBui
+ const selectedRecordIdentityTempParent_1 = require("../../plugin/internal/source/selectedRecordIdentityTempParent");
+ const SidecarEnvironment_1 = require("./sharedHost/SidecarEnvironment");
+ /**
+- * Acquire two private files and descriptors for a child's output.
++ * Acquire two private files and descriptors for a child's output, and a path in
++ * the same private directory where a native plugin host may record the
++ * diagnostics it withdrew (`readWithdrawn`).
+  *
+  * File descriptors avoid spawnSync's piped maxBuffer ceiling. Reading after
+  * exit still allocates complete output and is subject to filesystem, Buffer and
+@@ -81,6 +83,7 @@ function captureProcessOutput(env = process.env, ownedDirectory, projectRoot = p
+ function openCapture(directory) {
+     const stdoutPath = node_path_1.default.join(directory, "stdout");
+     const stderrPath = node_path_1.default.join(directory, "stderr");
++    const withdrawnPath = node_path_1.default.join(directory, "withdrawn");
+     let stdoutFd;
+     try {
+         stdoutFd = node_fs_1.default.openSync(stdoutPath, "w+");
+@@ -116,10 +119,22 @@ function openCapture(directory) {
+             const raw = node_fs_1.default.readFileSync(location);
+             return encoding === "buffer" ? raw : raw.toString(encoding ?? "utf8");
+         },
++        /** What the child wrote at withdrawnPath, or "" when it wrote nothing. */
++        readWithdrawn() {
++            try {
++                return node_fs_1.default.readFileSync(withdrawnPath, "utf8");
++            }
++            catch (error) {
++                if (error.code === "ENOENT")
++                    return "";
++                throw error;
++            }
++        },
+         stderrFd,
+         stderrPath,
+         stdoutFd,
+         stdoutPath,
++        withdrawnPath,
+     };
+ }
+ /** Attempt closure without replacing the acquisition or process outcome. */
+diff --git a/lib/compiler/internal/sharedHost/WITHDRAWN_DIAGNOSTICS_PATH_ENV.js b/lib/compiler/internal/sharedHost/WITHDRAWN_DIAGNOSTICS_PATH_ENV.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..557e3eaf1e05ff7f9cb4d231699b4f7a91fcc345
+--- /dev/null
++++ b/lib/compiler/internal/sharedHost/WITHDRAWN_DIAGNOSTICS_PATH_ENV.js
+@@ -0,0 +1,12 @@
++"use strict";
++Object.defineProperty(exports, "__esModule", { value: true });
++exports.WITHDRAWN_DIAGNOSTICS_PATH_ENV = void 0;
++/**
++ * Environment channel naming the file a native plugin host writes the
++ * diagnostics its linked DiagnosticPlugins withdrew into. Mirrors
++ * `driver.WithdrawnDiagnosticsPathEnv` on the Go side. A failed host's
++ * recovery pass checks the project with no plugin and finds those diagnostics
++ * again; this record is how it knows they are not errors.
++ */
++exports.WITHDRAWN_DIAGNOSTICS_PATH_ENV = "TTSC_WITHDRAWN_DIAGNOSTICS_PATH";
++//# sourceMappingURL=WITHDRAWN_DIAGNOSTICS_PATH_ENV.js.map
+\ No newline at end of file
+diff --git a/lib/compiler/internal/spawnNative.js b/lib/compiler/internal/spawnNative.js
+index f0093de5ebe04d10f84c8d45668966d9aa9a9afb..dd639f744be7abe8a83c0ee948fbf8f35876bd40 100644
+--- a/lib/compiler/internal/spawnNative.js
++++ b/lib/compiler/internal/spawnNative.js
+@@ -5,6 +5,8 @@ const isSpawnSyncFdExhaustion_1 = require("../../internal/isSpawnSyncFdExhaustio
+ const spawnSyncResilient_1 = require("../../internal/spawnSyncResilient");
+ const captureProcessOutput_1 = require("./captureProcessOutput");
+ const ensureExecutable_1 = require("./ensureExecutable");
++const SidecarEnvironment_1 = require("./sharedHost/SidecarEnvironment");
++const WITHDRAWN_DIAGNOSTICS_PATH_ENV_1 = require("./sharedHost/WITHDRAWN_DIAGNOSTICS_PATH_ENV");
+ /**
+  * Spawn a native binary (or a Node.js script when the path has a JS/TS
+  * extension) and return its result with decoded or raw-buffer output streams.
+@@ -24,6 +26,12 @@ const ensureExecutable_1 = require("./ensureExecutable");
+  * When `options.encoding` is omitted it defaults to `"utf8"`. Pass `"buffer"`
+  * when the caller needs raw bytes.
+  *
++ * With `options.reportWithdrawnDiagnostics`, the child's environment names a
++ * private file for the diagnostics its linked DiagnosticPlugins withdrew
++ * (`WITHDRAWN_DIAGNOSTICS_PATH_ENV`), and the result's `withdrawn` holds what
++ * it wrote there as UTF-8 text, "" when it wrote nothing. The pipe lane never
++ * takes such a call: native plugin commands always capture to files.
++ *
+  * @evidence contracts/common.md#principled-implementation Executable plus argv are passed directly to Node spawning; script candidates instead pass their path to process.execPath, and file-backed or unbounded piped output reconstructs the normal stdout/stderr/output result fields. Pipes are used only when the caller states the command starts no descendant that could hold them open.
+  * @evidence contracts/common.md#clear-and-simple-design This operation owns synchronous execution and capture lifetime; permission preparation, low-descriptor recovery and byte decoding remain explicit delegated boundaries.
+  * @evidence contracts/common.md#prohibited-implementation-shortcuts No shell parses argv or foreign process API is replaced. Descriptor recovery is selected by the real resource-exhaustion contract in spawnSyncResilient rather than a fixture outcome.
+@@ -78,8 +86,14 @@ function spawnNative(binary, args, options) {
+     }
+     const capture = (0, captureProcessOutput_1.captureProcessOutput)(process.env, undefined, options.projectless === true ? null : options.cwd, options.additionalProjectRoots);
+     try {
++        let env = options.env;
++        if (options.reportWithdrawnDiagnostics === true) {
++            env = SidecarEnvironment_1.SidecarEnvironment.merge(options.env ?? process.env);
++            SidecarEnvironment_1.SidecarEnvironment.write(env, WITHDRAWN_DIAGNOSTICS_PATH_ENV_1.WITHDRAWN_DIAGNOSTICS_PATH_ENV, capture.withdrawnPath);
++        }
+         const result = (0, spawnSyncResilient_1.spawnSyncResilient)(viaNode ? process.execPath : binary, viaNode ? [binary, ...args] : [...args], {
+             ...spawnOptions,
++            env,
+             stdio: ["ignore", capture.stdoutFd, capture.stderrFd],
+         }, { stderr: capture.stderrPath, stdout: capture.stdoutPath });
+         const stdout = capture.read("stdout", options.encoding);
+@@ -89,6 +103,9 @@ function spawnNative(binary, args, options) {
+             output: [null, stdout, stderr],
+             stderr,
+             stdout,
++            ...(options.reportWithdrawnDiagnostics === true
++                ? { withdrawn: capture.readWithdrawn() }
++                : {}),
+         };
+     }
+     finally {
+diff --git a/lib/index.d.ts b/lib/index.d.ts
+index d1ff216728cabb19e31b7f92c41d4e3ce4a4da1c..f34457f312aef166d6a3cdc240bb1863f7069df1 100644
+--- a/lib/index.d.ts
++++ b/lib/index.d.ts
+@@ -10,6 +10,7 @@
+ export * from "./plugin/ITtscCapabilityPlugin";
+ export * from "./plugin/CapabilityPluginResolver";
+ export * from "./plugin/resolveCapabilityPlugins";
++export * from "./plugin/resolveLinkedTransformPlugins";
+ export * from "./TtscCompiler";
+ export { resolveCompilerEnvironment } from "./compiler/resolveCompilerEnvironment";
+ export * from "./TtscServiceRequestOptions";
+diff --git a/lib/index.js b/lib/index.js
+index d69b165476942be7c2604b1db569114d95b8fec6..55c582cb61d11bb48d099dd7d48de74eb22fd094 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -27,6 +27,7 @@ exports.serializeCompilerError = exports.resolveCompilerEnvironment = void 0;
+ __exportStar(require("./plugin/ITtscCapabilityPlugin"), exports);
+ __exportStar(require("./plugin/CapabilityPluginResolver"), exports);
+ __exportStar(require("./plugin/resolveCapabilityPlugins"), exports);
++__exportStar(require("./plugin/resolveLinkedTransformPlugins"), exports);
+ __exportStar(require("./TtscCompiler"), exports);
+ var resolveCompilerEnvironment_1 = require("./compiler/resolveCompilerEnvironment");
+ Object.defineProperty(exports, "resolveCompilerEnvironment", { enumerable: true, get: function () { return resolveCompilerEnvironment_1.resolveCompilerEnvironment; } });
+diff --git a/lib/internal/javascriptRuntimeCapabilities.js b/lib/internal/javascriptRuntimeCapabilities.js
+index b6baf7f105379760a9de159b926e6d688b581227..909a6e952e30af4559e46461dc00e473e4f27ea6 100644
+--- a/lib/internal/javascriptRuntimeCapabilities.js
++++ b/lib/internal/javascriptRuntimeCapabilities.js
+@@ -52,6 +52,19 @@ const spawnSyncWithLowDescriptors_1 = require("./spawnSyncWithLowDescriptors");
+  * @evidence contracts/performance.md#bound-retention-and-release-resources The synchronous probe owns child completion and fallback captures; finally attempts capture close/removal, whose helper suppresses cleanup failures, so native/file release is unconfirmed on failure. Capability entries retain absolute spellings and path/identity text with no eviction quota; failed identity validation can remove an entry. Returned capability copies transfer to callers.
+  */
+ function javascriptRuntimeCapabilities(runtime, env, cwd, identities, onProof, additionalProjectRoots) {
++    // The running process answers for itself. Under Bun, process.execPath names
++    // Bun (pluginDescriptorRuntimeBinary), and a probe of it can fail for reasons
++    // that say nothing about the executable: its 30 s timeout under load, or a
++    // spawn the host refused. Read as "not Bun", that failure handed Bun Node's
++    // `--input-type ""`, which Bun runs as an empty `bun run` script, so the
++    // plugin descriptor produced no output. This process knows what it is.
++    if (node_path_1.default.isAbsolute(runtime) && sameRuntimeExecutable(runtime, process.execPath)) {
++        return {
++            bun: typeof globalThis.Bun === "object",
++            executable: process.execPath,
++            registerHooks: typeof require("node:module").registerHooks === "function",
++        };
++    }
+     // Inside a ttsx run this is the user's NODE_OPTIONS, not ttsx's preloads,
+     // which would refuse the cache and run in the probe (#1740).
+     const effectiveEnv = TtsxNodeOptions_1.TtsxNodeOptions.forHelpers(SidecarEnvironment_1.SidecarEnvironment.merge(process.env, env));
+diff --git a/lib/plugin/internal/load/loadProjectPlugins.d.ts b/lib/plugin/internal/load/loadProjectPlugins.d.ts
+index 489fa27bca7ae6111aaada1a2473428da1fd84fb..534f077dd84482e8786ef29ba7b4ed270acbe62e 100644
+--- a/lib/plugin/internal/load/loadProjectPlugins.d.ts
++++ b/lib/plugin/internal/load/loadProjectPlugins.d.ts
+@@ -47,6 +47,8 @@ import { PluginContentIdentities } from "../source/PluginContentIdentities";
+  *   native environment-name identity. Defaults to `process.env` for CLI
+  *   callers, so ambient behavior is unchanged.
+  * @param options.file - Path to the tsconfig/jsconfig file.
++ * @param options.goModulesOnly - Download each source plugin's Go modules
++ *   instead of building it; the load then returns no native plugin.
+  * @param options.pluginConfigDir - Caller-declared consumer directory for
+  *   plugin packages, factory contexts and config-file discovery.
+  * @param options.projectRoot - Override the source root, native working
+@@ -74,6 +76,12 @@ export declare function loadProjectPlugins(options: {
+     env?: NodeJS.ProcessEnv;
+     /** Explicit project config, resolved from cwd. */
+     file?: string;
++    /**
++     * Download each source plugin's Go modules through the same keyed workspace
++     * instead of building it (`buildSourcePlugin.downloadModules`); the load then
++     * returns no native plugin.
++     */
++    goModulesOnly?: true;
+     /**
+      * Record store the caller already opened for this invocation, so its later
+      * native spawns share it; the loader opens its own when omitted.
+diff --git a/lib/plugin/internal/load/loadProjectPlugins.js b/lib/plugin/internal/load/loadProjectPlugins.js
+index 4dcb495321145939771532f7d9fd90d490b40a9a..727be2b4b9e0a7bc6c7283741f17008af9709a2b 100644
+--- a/lib/plugin/internal/load/loadProjectPlugins.js
++++ b/lib/plugin/internal/load/loadProjectPlugins.js
+@@ -589,9 +589,17 @@ function loadProjectPlugins(options) {
+                 : []),
+         ];
+         const nativePlugins = (() => {
++            // Each source build the load makes; with `goModulesOnly` the same requests
++            // download their Go modules instead, and the load returns no plugin.
++            const sourceStep = (request) => {
++                if (options.goModulesOnly !== true)
++                    return (0, buildSourcePlugin_1.buildSourcePlugin)(request);
++                buildSourcePlugin_1.buildSourcePlugin.downloadModules(request);
++                return undefined;
++            };
+             const builtTransformHosts = new Map();
+             for (const record of transformHosts) {
+-                builtTransformHosts.set(record, (0, buildSourcePlugin_1.buildSourcePlugin)({
++                builtTransformHosts.set(record, sourceStep({
+                     baseDir: context.projectRoot,
+                     cacheDir: options.cacheDir,
+                     contributors: mergeContributors(record.contributors, hostContributors),
+@@ -612,7 +620,7 @@ function loadProjectPlugins(options) {
+                 }));
+             }
+             const fallbackDriverHost = transformHosts.length === 0 && linkedContributors.length !== 0
+-                ? (0, buildSourcePlugin_1.buildSourcePlugin)({
++                ? sourceStep({
+                     baseDir: context.projectRoot,
+                     cacheDir: options.cacheDir,
+                     contributors: linkedContributors,
+@@ -636,12 +644,12 @@ function loadProjectPlugins(options) {
+             const selectedTransformHost = transformHosts.length === 0
+                 ? fallbackDriverHost
+                 : builtTransformHosts.get(transformHosts[0]);
+-            return records.map((record) => {
++            return records.flatMap((record) => {
+                 const binary = record.stage === "transform" && record.kind === "linked"
+                     ? selectedTransformHost
+                     : record.stage === "transform"
+                         ? builtTransformHosts.get(record)
+-                        : (0, buildSourcePlugin_1.buildSourcePlugin)({
++                        : sourceStep({
+                             baseDir: context.projectRoot,
+                             cacheDir: options.cacheDir,
+                             contributors: record.contributors,
+@@ -660,6 +668,8 @@ function loadProjectPlugins(options) {
+                             ttscVersion,
+                             tsgoVersion,
+                         });
++                if (options.goModulesOnly === true)
++                    return [];
+                 if (binary === undefined) {
+                     throw new Error(`ttsc: plugin "${record.label}" is a linked Go package, but no compiler host is available`);
+                 }
+diff --git a/lib/plugin/internal/source/GoSourceInputs.js b/lib/plugin/internal/source/GoSourceInputs.js
+index 0bdc4d10dfbce7d8130d787f48814e1b16ef9012..eb0b4325087ed8868c6f3ee6afadce839cc6fe31 100644
+--- a/lib/plugin/internal/source/GoSourceInputs.js
++++ b/lib/plugin/internal/source/GoSourceInputs.js
+@@ -82,6 +82,16 @@ var GoSourceInputs;
+     function goBuildEnv(goBinary, goBuildCacheRoot, effectiveEnv = process.env) {
+         const env = { ...effectiveEnv };
+         env.GOWORK = "auto";
++        // GOWORK=auto puts go in workspace mode wherever a go.work lies (typia's
++        // native plugin ships one), where go accepts only -mod=readonly or
++        // -mod=vendor. A caller's GOFLAGS -mod=mod, a host shell's say, failed
++        // every invocation; ttsc owns the workspace, so it drops that flag and
++        // keeps the caller's others.
++        if (env.GOFLAGS) {
++            env.GOFLAGS = env.GOFLAGS.split(/\s+/)
++                .filter((flag) => flag !== "" && !/^--?mod=/.test(flag))
++                .join(" ");
++        }
+         // Only the actual `go build` needs ttsc's GOCACHE; read-only metadata spawns
+         // (`go mod edit`, `go env`) call goBuildEnv with no cache root
+         // and inherit ambient GOCACHE rather than receiving the managed build
+diff --git a/lib/plugin/internal/source/NativeSourcePackages.d.ts b/lib/plugin/internal/source/NativeSourcePackages.d.ts
+index 109a754ebad27871990bd23d5d49171ee5e9f1f3..66b7883ede3ad8a11effb1d996145bd4a7262e48 100644
+--- a/lib/plugin/internal/source/NativeSourcePackages.d.ts
++++ b/lib/plugin/internal/source/NativeSourcePackages.d.ts
+@@ -7,12 +7,12 @@ import { SourcePluginWorkspace } from "./SourcePluginWorkspace";
+  * Metadata does not compile dependencies or certify a later build. A cold build
+  * repeats ownership admission in its proven, materialized workspace.
+  *
+- * @evidence contracts/common.md#principled-implementation The selected Go tool, effective environment, shared workspace writer and actual copied package inputs determine package names and errors; Go remains the build-constraint and package-validity authority.
++ * @evidence contracts/common.md#principled-implementation The selected Go tool, effective environment, shared workspace writer and the package inputs as a copy holds them, read in place under a Go overlay or from an actual copy, determine package names and errors; Go remains the build-constraint and package-validity authority.
+  * @evidence contracts/common.md#clear-and-simple-design One namespace separates contextual observation, metadata framing and ownership admission; source-only contributions are observed inside their selected host module.
+  * @evidence contracts/common.md#prohibited-implementation-shortcuts No filename exception or partial tag parser classifies packages. Go Error and empty production-file selections are rejected rather than trusting Name from an erroneous package.
+  * @evidence contracts/common.md#meaningful-documentation Native prose distinguishes metadata selection from compilation and later materialized admission.
+  * @evidence contracts/portability.md#os-neutral-implementation Native path/fs operations and the shared Go tool selector preserve environment-name and path identity without blanket case folding; Go itself applies target platform and cgo selection.
+- * @evidence contracts/performance.md#efficient-algorithms One list command observes all distinct package entries in each prepared context. Context materialization traverses and copies admitted host/contributor files; workspace setup delegates manifest commands and list skips dependency loading. Framing and JSON parsing process complete output bytes, and retained results scale with selected packages/files.
++ * @evidence contracts/performance.md#efficient-algorithms One list command observes all distinct package entries in each prepared context. A module its identity proves is read in place, with one overlay entry per contributor file; any other context traverses and copies admitted host/contributor files. Workspace setup delegates manifest commands and list skips dependency loading. Framing and JSON parsing process complete output bytes, and retained results scale with selected packages/files.
+  * @evidence contracts/performance.md#reuse-equivalent-work Entries are deduplicated within a contextual observation; callers group equivalent module contexts for one load. With a record store, a successful selection is answered across loads and processes under an identity built from the content of everything Go reads, so any source, overlay, contributor, manifest, Go variable or toolchain change observes Go again (#1721); erroneous selections are never recorded. Cold admission uses the already prepared real build workspace.
+  * @evidence contracts/performance.md#bound-retention-and-release-resources Each metadata scratch has finally-based retirement-aware cleanup, and capture resources belong to spawnGoTool. Unknown native retirement retains scratch under the existing scope; results and complete output remain caller-owned with no independent byte ceiling.
+  */
+@@ -80,15 +80,17 @@ export declare namespace NativeSourcePackages {
+         currentWitnessReadings?: Map<string, string>;
+     }
+     /**
+-     * Observe entries together in a private module layout for their context.
++     * Observe entries together in a private module layout for their context: the
++     * module read where it lies when its identity proves it and a Go overlay can
++     * present its contributors exactly, a scratch copy otherwise.
+      *
+      * @evidence contracts/common.md#principled-implementation The original source module pins the selected native Go tool before copying. Actual observations retain their owning manifests; prospective nested observations replace only scratch root manifests with the maintained generic host manifests. Source-only final admissions enter their selected host module.
+-     * @evidence contracts/common.md#clear-and-simple-design Copying, workspace construction and batched reading have separate owners.
++     * @evidence contracts/common.md#clear-and-simple-design Overlay construction, copying, workspace construction and batched reading have separate owners.
+      * @evidence contracts/common.md#prohibited-implementation-shortcuts Go interprets tags, suffixes, cgo and manifests; selected errors are returned for admission, not overwritten by guessed kinds.
+      * @evidence contracts/common.md#meaningful-documentation Native prose states this operation's authority and delegated boundaries; fields retain separate native comments.
+      * @evidence contracts/portability.md#os-neutral-implementation Native copy/path and selected tool/environment owners preserve platform identity; contribution target containment is checked.
+-     * @evidence contracts/performance.md#efficient-algorithms Copies admitted host/contributor bytes and enumerates entries; workspace setup reads manifests and one list command skips dependencies.
+-     * @evidence contracts/performance.md#reuse-equivalent-work All entries share one prepared context; optional readers are scoped to one load and the same selected tool/effective environment. A supplied record store answers an equal selection without copying or running Go, under the content identity of the module, contributors, overlays, proposal manifests, toolchain/environment digest, Go variables, entries and command; an answer is recorded only when the copies matched their keyed digests, no package reported an error and the overlays still held their digests after Go ran.
++     * @evidence contracts/performance.md#efficient-algorithms In place, lists each contributor's files once into the overlay; otherwise copies admitted host/contributor bytes. Either way enumerates entries; workspace setup reads manifests and one list command skips dependencies.
++     * @evidence contracts/performance.md#reuse-equivalent-work All entries share one prepared context; optional readers are scoped to one load and the same selected tool/effective environment. A supplied record store answers an equal selection without copying or running Go, under the content identity of the module, contributors, overlays, proposal manifests, toolchain/environment digest, Go variables, entries and command; an answer is recorded only when the module and contributors still held their keyed digests after Go read them (in place) or the copies matched them, no package reported an error and the overlays still held their digests after Go ran.
+      * @evidence contracts/performance.md#bound-retention-and-release-resources Finally releases owned scratch through retirement authority; unknown native closure defers removal and capture cleanup remains delegated.
+      */
+     function inspect(opts: {
+@@ -176,6 +178,11 @@ export declare namespace NativeSourcePackages {
+         pluginName: string;
+         projectRoot?: string;
+         additionalProjectRoots?: readonly string[];
++        /**
++         * Go `-overlay` file presenting files that are not on disk at their path,
++         * or hiding ones that are; an overlaid package directory need not exist.
++         */
++        overlay?: string;
+     }): Package[];
+     /**
+      * Require a valid production package and agreement with requested ownership.
+diff --git a/lib/plugin/internal/source/NativeSourcePackages.js b/lib/plugin/internal/source/NativeSourcePackages.js
+index 3961324388288c66e38d8f230dea47012d82612d..922b8f7a6d2d7d5f4248234a80488cdd1fefab59 100644
+--- a/lib/plugin/internal/source/NativeSourcePackages.js
++++ b/lib/plugin/internal/source/NativeSourcePackages.js
+@@ -21,6 +21,8 @@ const PluginContentIdentities_1 = require("./PluginContentIdentities");
+ const PluginLoadAnswers_1 = require("./PluginLoadAnswers");
+ const SourcePluginAdmission_1 = require("./SourcePluginAdmission");
+ const SourcePluginWorkspace_1 = require("./SourcePluginWorkspace");
++const collectPluginSourceFiles_1 = require("./collectPluginSourceFiles");
++const copiesPluginSourceEntry_1 = require("./copiesPluginSourceEntry");
+ const ensureExecutableGoToolchain_1 = require("./ensureExecutableGoToolchain");
+ const goToolchainVariables_1 = require("./goToolchainVariables");
+ const pluginSourceDigest_1 = require("./pluginSourceDigest");
+@@ -34,27 +36,29 @@ const spawnGoTool_1 = require("./spawnGoTool");
+  * Metadata does not compile dependencies or certify a later build. A cold build
+  * repeats ownership admission in its proven, materialized workspace.
+  *
+- * @evidence contracts/common.md#principled-implementation The selected Go tool, effective environment, shared workspace writer and actual copied package inputs determine package names and errors; Go remains the build-constraint and package-validity authority.
++ * @evidence contracts/common.md#principled-implementation The selected Go tool, effective environment, shared workspace writer and the package inputs as a copy holds them, read in place under a Go overlay or from an actual copy, determine package names and errors; Go remains the build-constraint and package-validity authority.
+  * @evidence contracts/common.md#clear-and-simple-design One namespace separates contextual observation, metadata framing and ownership admission; source-only contributions are observed inside their selected host module.
+  * @evidence contracts/common.md#prohibited-implementation-shortcuts No filename exception or partial tag parser classifies packages. Go Error and empty production-file selections are rejected rather than trusting Name from an erroneous package.
+  * @evidence contracts/common.md#meaningful-documentation Native prose distinguishes metadata selection from compilation and later materialized admission.
+  * @evidence contracts/portability.md#os-neutral-implementation Native path/fs operations and the shared Go tool selector preserve environment-name and path identity without blanket case folding; Go itself applies target platform and cgo selection.
+- * @evidence contracts/performance.md#efficient-algorithms One list command observes all distinct package entries in each prepared context. Context materialization traverses and copies admitted host/contributor files; workspace setup delegates manifest commands and list skips dependency loading. Framing and JSON parsing process complete output bytes, and retained results scale with selected packages/files.
++ * @evidence contracts/performance.md#efficient-algorithms One list command observes all distinct package entries in each prepared context. A module its identity proves is read in place, with one overlay entry per contributor file; any other context traverses and copies admitted host/contributor files. Workspace setup delegates manifest commands and list skips dependency loading. Framing and JSON parsing process complete output bytes, and retained results scale with selected packages/files.
+  * @evidence contracts/performance.md#reuse-equivalent-work Entries are deduplicated within a contextual observation; callers group equivalent module contexts for one load. With a record store, a successful selection is answered across loads and processes under an identity built from the content of everything Go reads, so any source, overlay, contributor, manifest, Go variable or toolchain change observes Go again (#1721); erroneous selections are never recorded. Cold admission uses the already prepared real build workspace.
+  * @evidence contracts/performance.md#bound-retention-and-release-resources Each metadata scratch has finally-based retirement-aware cleanup, and capture resources belong to spawnGoTool. Unknown native retirement retains scratch under the existing scope; results and complete output remain caller-owned with no independent byte ceiling.
+  */
+ var NativeSourcePackages;
+ (function (NativeSourcePackages) {
+     /**
+-     * Observe entries together in a private module layout for their context.
++     * Observe entries together in a private module layout for their context: the
++     * module read where it lies when its identity proves it and a Go overlay can
++     * present its contributors exactly, a scratch copy otherwise.
+      *
+      * @evidence contracts/common.md#principled-implementation The original source module pins the selected native Go tool before copying. Actual observations retain their owning manifests; prospective nested observations replace only scratch root manifests with the maintained generic host manifests. Source-only final admissions enter their selected host module.
+-     * @evidence contracts/common.md#clear-and-simple-design Copying, workspace construction and batched reading have separate owners.
++     * @evidence contracts/common.md#clear-and-simple-design Overlay construction, copying, workspace construction and batched reading have separate owners.
+      * @evidence contracts/common.md#prohibited-implementation-shortcuts Go interprets tags, suffixes, cgo and manifests; selected errors are returned for admission, not overwritten by guessed kinds.
+      * @evidence contracts/common.md#meaningful-documentation Native prose states this operation's authority and delegated boundaries; fields retain separate native comments.
+      * @evidence contracts/portability.md#os-neutral-implementation Native copy/path and selected tool/environment owners preserve platform identity; contribution target containment is checked.
+-     * @evidence contracts/performance.md#efficient-algorithms Copies admitted host/contributor bytes and enumerates entries; workspace setup reads manifests and one list command skips dependencies.
+-     * @evidence contracts/performance.md#reuse-equivalent-work All entries share one prepared context; optional readers are scoped to one load and the same selected tool/effective environment. A supplied record store answers an equal selection without copying or running Go, under the content identity of the module, contributors, overlays, proposal manifests, toolchain/environment digest, Go variables, entries and command; an answer is recorded only when the copies matched their keyed digests, no package reported an error and the overlays still held their digests after Go ran.
++     * @evidence contracts/performance.md#efficient-algorithms In place, lists each contributor's files once into the overlay; otherwise copies admitted host/contributor bytes. Either way enumerates entries; workspace setup reads manifests and one list command skips dependencies.
++     * @evidence contracts/performance.md#reuse-equivalent-work All entries share one prepared context; optional readers are scoped to one load and the same selected tool/effective environment. A supplied record store answers an equal selection without copying or running Go, under the content identity of the module, contributors, overlays, proposal manifests, toolchain/environment digest, Go variables, entries and command; an answer is recorded only when the module and contributors still held their keyed digests after Go read them (in place) or the copies matched them, no package reported an error and the overlays still held their digests after Go ran.
+      * @evidence contracts/performance.md#bound-retention-and-release-resources Finally releases owned scratch through retirement authority; unknown native closure defers removal and capture cleanup remains delegated.
+      */
+     function inspect(opts) {
+@@ -110,6 +114,25 @@ var NativeSourcePackages;
+                 fenceRoot: scratch,
+                 retainedPaths: [scratch],
+             });
++            // A module whose content the identity proves is read where it lies: Go
++            // lists it under a generated workspace and an overlay that presents each
++            // contributor at its entry and hides what a copy would leave out, so no
++            // module byte is copied. Anything the overlay cannot present exactly is
++            // observed in a copy, as before.
++            const overlay = identity === undefined || opts.proposal === true
++                ? undefined
++                : inPlaceOverlay(moduleRoot, opts.packages, opts.pluginName);
++            if (overlay !== undefined && identity !== undefined)
++                return observeInPlace({
++                    opts,
++                    env,
++                    goBinary,
++                    moduleRoot,
++                    scratch,
++                    overlay,
++                    identity,
++                    sourceRoots,
++                });
+             SourcePluginWorkspace_1.SourcePluginWorkspace.materialize(moduleRoot, scratch);
+             // An answer is recorded only for the copy its identity describes: a
+             // module edited between the identity reading and the copy observed
+@@ -316,6 +339,7 @@ var NativeSourcePackages;
+         const result = (0, spawnGoTool_1.spawnGoTool)(opts.goBinary, [
+             "list",
+             ...GoSourceInputs_1.GoSourceInputs.BUILD_FLAGS,
++            ...(opts.overlay === undefined ? [] : [`-overlay=${opts.overlay}`]),
+             "-find",
+             "-e",
+             "-json=Dir,Name,GoFiles,CgoFiles,Error",
+@@ -335,11 +359,11 @@ var NativeSourcePackages;
+             throw new Error(`ttsc: selecting Go packages for plugin "${opts.pluginName}" failed:\n${result.stderr || result.stdout}`);
+         const packages = parse(result.stdout);
+         const selected = new Map(packages.map((input) => [
+-            input.Dir === undefined ? undefined : node_fs_1.default.realpathSync.native(input.Dir),
++            input.Dir === undefined ? undefined : physicalPath(input.Dir),
+             input,
+         ]));
+         return opts.entries.map((entry) => {
+-            const dir = node_fs_1.default.realpathSync.native(node_path_1.default.resolve(opts.cwd, entry));
++            const dir = physicalPath(node_path_1.default.resolve(opts.cwd, entry));
+             const input = selected.get(dir);
+             if (input === undefined)
+                 throw new Error(`ttsc: Go returned no package metadata for ${dir}`);
+@@ -552,4 +576,121 @@ function recallSelection(value, moduleRoot, count) {
+         return undefined;
+     }
+ }
++/**
++ * The Go `-overlay` replacements that make a module read where it lies look as
++ * its copy would to `go list -find`, or `undefined` when they cannot.
++ *
++ * A contributor's files appear at its entry inside the module, exactly the
++ * files its copy would hold (`collectPluginSourceFiles`, the population its
++ * identity digests). A host entry is read in place when every directory from
++ * the module down to it is one a copy keeps (`copiesPluginSourceEntry`): the
++ * files a copy leaves out of a kept directory are workspace, sidecar, archive
++ * and backup names, none of which Go selects. `-find` reads no other package
++ * and no dependency, so Go's selection reads nothing else besides the module's
++ * manifests, which the copy keeps verbatim. A contributor holding its own
++ * `go.mod`, or a host entry under a link or a directory a copy skips, has no
++ * exact in-place presentation and is observed in a copy.
++ */
++function inPlaceOverlay(moduleRoot, packages, pluginName) {
++    const root = node_path_1.default.resolve(moduleRoot);
++    const overlay = {};
++    for (const input of packages) {
++        OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++        const target = node_path_1.default.resolve(root, input.entry);
++        if (input.source === undefined) {
++            if (node_path_1.default.relative(root, target).startsWith(".."))
++                return undefined;
++            for (let dir = target; dir !== root; dir = node_path_1.default.dirname(dir))
++                if (!(0, copiesPluginSourceEntry_1.copiesPluginSourceEntry)(root, dir))
++                    return undefined;
++            continue;
++        }
++        SourcePluginAdmission_1.SourcePluginAdmission.requireContributorPackage(pluginName, {
++            source: input.source,
++            name: input.name,
++        });
++        if (node_path_1.default.relative(root, target).startsWith("..") || target === root)
++            throw new Error("ttsc: invalid package selection target");
++        if (node_fs_1.default.existsSync(target))
++            throw new Error(`ttsc: package selection target already exists: ${target}`);
++        const files = (0, collectPluginSourceFiles_1.collectPluginSourceFiles)(input.source);
++        if (files.some((file) => node_path_1.default.basename(file) === "go.mod"))
++            return undefined;
++        for (const file of files)
++            overlay[node_path_1.default.join(target, node_path_1.default.relative(input.source, file))] = file;
++    }
++    return overlay;
++}
++/**
++ * Observe a selection over the module where it lies: a generated workspace
++ * whose module is `moduleRoot`, selected through `GOWORK`, and the overlay
++ * `inPlaceOverlay` built, both written in `scratch`, which holds nothing else.
++ *
++ * The answer is recorded only when the module and every contributor still have
++ * the content the identity names after Go ran, as the copy's digest proved its
++ * bytes before. Directories are reported and recorded relative to the module,
++ * as a recalled answer reports them.
++ */
++function observeInPlace(props) {
++    const { opts, env, goBinary, moduleRoot, scratch, identity, sourceRoots } = props;
++    const reader = SourcePluginWorkspace_1.SourcePluginWorkspace.createGoModReader(goBinary, opts.pluginName, env, opts.readers, opts.identities, opts.projectRoot);
++    SourcePluginWorkspace_1.SourcePluginWorkspace.writeGoWork(scratch, selectionOverlayDirs(env), goBinary, opts.pluginName, env, reader, SourcePluginWorkspace_1.SourcePluginWorkspace.compilerSource(env), opts.projectRoot, sourceRoots, moduleRoot);
++    const overlayFile = node_path_1.default.join(scratch, "overlay.json");
++    node_fs_1.default.writeFileSync(overlayFile, JSON.stringify({ Replace: props.overlay }), "utf8");
++    const observed = NativeSourcePackages.read({
++        cwd: moduleRoot,
++        entries: opts.packages.map((input) => input.entry),
++        env: {
++            ...GoSourceInputs_1.GoSourceInputs.goBuildEnv(goBinary, undefined, env),
++            GOWORK: node_path_1.default.join(scratch, "go.work"),
++        },
++        goBinary,
++        pluginName: opts.pluginName,
++        projectRoot: opts.projectRoot,
++        additionalProjectRoots: sourceRoots,
++        overlay: overlayFile,
++    });
++    const root = physicalPath(moduleRoot);
++    const relative = observed.map((input) => ({
++        ...input,
++        Dir: input.Dir === undefined
++            ? undefined
++            : node_path_1.default.relative(root, physicalPath(input.Dir)),
++    }));
++    const held = PluginContentIdentities_1.PluginContentIdentities.sourceDirectory(opts.identities, moduleRoot) ===
++        identity.module &&
++        opts.packages.every((input) => input.source === undefined ||
++            PluginContentIdentities_1.PluginContentIdentities.sourceDirectory(opts.identities, input.source) === identity.entries.find((entry) => entry[0] === input.entry)?.[2]);
++    if (held &&
++        observed.every((input) => input.Error === undefined) &&
++        JSON.stringify(overlayDigests(env, opts.identities)) ===
++            JSON.stringify(identity.overlays))
++        PluginLoadAnswers_1.PluginLoadAnswers.write(opts.identities, SELECTION_ANSWER, identity, relative);
++    return relative.map((input) => ({
++        ...input,
++        Dir: input.Dir === undefined ? undefined : node_path_1.default.resolve(moduleRoot, input.Dir),
++    }));
++}
++/**
++ * The physical spelling of `location`: its deepest existing ancestor resolved
++ * through links, with the components below it appended as written, so a
++ * directory only an overlay presents compares with the one Go reports.
++ */
++function physicalPath(location) {
++    const missing = [];
++    let current = node_path_1.default.resolve(location);
++    for (;;) {
++        try {
++            return node_path_1.default.join(node_fs_1.default.realpathSync.native(current), ...missing);
++        }
++        catch (error) {
++            const code = error.code;
++            const parent = node_path_1.default.dirname(current);
++            if ((code !== "ENOENT" && code !== "ENOTDIR") || parent === current)
++                throw error;
++            missing.unshift(node_path_1.default.basename(current));
++            current = parent;
++        }
++    }
++}
+ //# sourceMappingURL=NativeSourcePackages.js.map
+\ No newline at end of file
+diff --git a/lib/plugin/internal/source/PluginBuildEnvironmentReadings.js b/lib/plugin/internal/source/PluginBuildEnvironmentReadings.js
+index ffafc3d7d8d41d80a5b33318a2ac913390899cc9..c5fe133547d79db6940e59e80ae62386191fd36b 100644
+--- a/lib/plugin/internal/source/PluginBuildEnvironmentReadings.js
++++ b/lib/plugin/internal/source/PluginBuildEnvironmentReadings.js
+@@ -21,10 +21,10 @@ const pluginBuildEnvironment_1 = require("./pluginBuildEnvironment");
+  * environment snapshot is passed explicitly to the native reader. Publication
+  * rechecks both current host variables and external witnesses after transfer.
+  * Each request anchors relative paths before it enters the cache or queue. The
+- * worker reads the parent's shared environment for native fallback rules;
+- * neither it nor this owner writes that environment. Explicit reader inputs
+- * still use the request snapshot and publication still qualifies that
+- * snapshot.
++ * worker keeps the environment copy it started with, never SHARE_ENV:
++ * Bun replaces the parent's process.env object for SHARE_ENV, stranding every
++ * module that captured the old one (node:os tmpdir() among them). Explicit
++ * reader inputs use the request snapshot, which publication qualifies.
+  *
+  * @evidence contracts/common.md#principled-implementation Readings pair complete environment identity with the producer's native pre-read witness. Cached reuse validates that witness, asynchronous publication rechecks variables and witnesses after transfer, and synchronous fresh reads retry once if a comparable observation changed during acquisition.
+  * @evidence contracts/common.md#clear-and-simple-design One owner shares observation records across synchronous reads, cache-only proof and asynchronous preparation.
+@@ -282,7 +282,7 @@ var PluginBuildEnvironmentReadings;
+     function acquireWorker() {
+         if (worker !== undefined)
+             return worker;
+-        const created = new node_worker_threads_1.Worker((0, workerModuleUrl_1.workerModuleUrl)(node_path_1.default.join(__dirname, `pluginBuildEnvironmentWorker${node_path_1.default.extname(__filename)}`)), { env: node_worker_threads_1.SHARE_ENV });
++        const created = new node_worker_threads_1.Worker((0, workerModuleUrl_1.workerModuleUrl)(node_path_1.default.join(__dirname, `pluginBuildEnvironmentWorker${node_path_1.default.extname(__filename)}`)), {});
+         worker = created;
+         const retire = () => {
+             if (worker === created)
+diff --git a/lib/plugin/internal/source/SourcePluginWorkspace.d.ts b/lib/plugin/internal/source/SourcePluginWorkspace.d.ts
+index 01f0b5e68400b2166e5b0f41608c46e69cd34924..3dff366e68c08042368b93f9675ad10933661f24 100644
+--- a/lib/plugin/internal/source/SourcePluginWorkspace.d.ts
++++ b/lib/plugin/internal/source/SourcePluginWorkspace.d.ts
+@@ -57,6 +57,10 @@ export declare namespace SourcePluginWorkspace {
+      * declaring that compiler module is written as a workspace `replace`
+      * directive instead of a `use` entry.
+      *
++     * The workspace's own module is `scratchDir` itself (`use .`) unless `root`
++     * names a module read where it lies; the file is written in `scratchDir`
++     * either way, and a caller with a `root` selects it through `GOWORK`.
++     *
+      * @evidence contracts/common.md#principled-implementation Actual manifest records drive managed overlay filtering and replacement admission; Go work use supplies required directives.
+      * @evidence contracts/common.md#clear-and-simple-design The writer shares one reader across source/overlay queries and delegates manifest interpretation to Go.
+      * @evidence contracts/common.md#prohibited-implementation-shortcuts No ancestor workspace or fixed Go version substitutes for this generated workspace; Go errors propagate.
+@@ -66,7 +70,7 @@ export declare namespace SourcePluginWorkspace {
+      * @evidence contracts/performance.md#reuse-equivalent-work A supplied reader shares manifest observations with the same prepared-context caller; otherwise a private reader is allocated.
+      * @evidence contracts/performance.md#bound-retention-and-release-resources Workspace files belong to the caller's scratch; captures are released by spawnGoTool and module records by the reader's enclosing load.
+      */
+-    export function writeGoWork(scratchDir: string, useDirs: readonly string[], goBinary: string, pluginName: string, env: NodeJS.ProcessEnv, reader?: GoModReader, compilerSource?: string, projectRoot?: string, additionalProjectRoots?: readonly string[]): void;
++    export function writeGoWork(scratchDir: string, useDirs: readonly string[], goBinary: string, pluginName: string, env: NodeJS.ProcessEnv, reader?: GoModReader, compilerSource?: string, projectRoot?: string, additionalProjectRoots?: readonly string[], root?: string): void;
+     interface GoModReplacement {
+         readonly modulePath: string;
+     }
+diff --git a/lib/plugin/internal/source/SourcePluginWorkspace.js b/lib/plugin/internal/source/SourcePluginWorkspace.js
+index 3f1bac0cadb9b37db3230827c64a63a9f12a73db..439d3e1201eb9a0a8ac2f6b7c1f9617462a40107 100644
+--- a/lib/plugin/internal/source/SourcePluginWorkspace.js
++++ b/lib/plugin/internal/source/SourcePluginWorkspace.js
+@@ -168,6 +168,10 @@ var SourcePluginWorkspace;
+      * declaring that compiler module is written as a workspace `replace`
+      * directive instead of a `use` entry.
+      *
++     * The workspace's own module is `scratchDir` itself (`use .`) unless `root`
++     * names a module read where it lies; the file is written in `scratchDir`
++     * either way, and a caller with a `root` selects it through `GOWORK`.
++     *
+      * @evidence contracts/common.md#principled-implementation Actual manifest records drive managed overlay filtering and replacement admission; Go work use supplies required directives.
+      * @evidence contracts/common.md#clear-and-simple-design The writer shares one reader across source/overlay queries and delegates manifest interpretation to Go.
+      * @evidence contracts/common.md#prohibited-implementation-shortcuts No ancestor workspace or fixed Go version substitutes for this generated workspace; Go errors propagate.
+@@ -177,11 +181,12 @@ var SourcePluginWorkspace;
+      * @evidence contracts/performance.md#reuse-equivalent-work A supplied reader shares manifest observations with the same prepared-context caller; otherwise a private reader is allocated.
+      * @evidence contracts/performance.md#bound-retention-and-release-resources Workspace files belong to the caller's scratch; captures are released by spawnGoTool and module records by the reader's enclosing load.
+      */
+-    function writeGoWork(scratchDir, useDirs, goBinary, pluginName, env, reader, compilerSource, projectRoot, additionalProjectRoots) {
++    function writeGoWork(scratchDir, useDirs, goBinary, pluginName, env, reader, compilerSource, projectRoot, additionalProjectRoots, root) {
+         const goModReader = reader ??
+             createGoModReader(goBinary, pluginName, env, undefined, undefined, projectRoot);
+-        validateSourceReplacements(scratchDir, useDirs, goModReader, pluginName);
+-        const sourceInfo = goModReader.read(scratchDir);
++        const moduleDir = root ?? scratchDir;
++        validateSourceReplacements(moduleDir, useDirs, goModReader, pluginName);
++        const sourceInfo = goModReader.read(moduleDir);
+         // A TypeScript 7.1 target overlays bridges and facades. Each facade shares
+         // its module path with a 7.0 shim that the ttsc module's own go.mod
+         // replaces, so the shims become workspace replacements, which override
+@@ -213,7 +218,7 @@ var SourcePluginWorkspace;
+                 (modulePath !== null &&
+                     !SourcePluginAdmission_1.SourcePluginAdmission.isManagedModule(modulePath)));
+         });
+-        const useLines = ["\t."];
++        const useLines = [`\t${root === undefined ? "." : (0, formatGoWorkPath_1.formatGoWorkPath)(root)}`];
+         for (const dir of effectiveUseDirs) {
+             OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+             useLines.push(`\t${(0, formatGoWorkPath_1.formatGoWorkPath)(dir)}`);
+diff --git a/lib/plugin/internal/source/buildSourcePlugin.d.ts b/lib/plugin/internal/source/buildSourcePlugin.d.ts
+index a6f7cfbf02d5235b848690cd1d2deb9d478a9046..7fb4eabb684223a3ca449ef9f84929257ffbbf1c 100644
+--- a/lib/plugin/internal/source/buildSourcePlugin.d.ts
++++ b/lib/plugin/internal/source/buildSourcePlugin.d.ts
+@@ -113,3 +113,29 @@ export declare function buildSourcePlugin(opts: {
+     ttscVersion: string;
+     tsgoVersion: string;
+ }): string;
++export declare namespace buildSourcePlugin {
++    /**
++     * Download the Go modules one source plugin's build resolves into the
++     * caller's module cache, without building the plugin.
++     *
++     * The plugin is keyed and its workspace prepared exactly as a build prepares
++     * them: the same target, overlays, compiler source, contributors and module
++     * replacements, proven against the same key readings, in the same scratch
++     * directory lifecycle. Only the final Go command differs: Go's own `go mod
++     * download` resolves that workspace's build list and verifies each module
++     * against its `go.sum` into the module cache the environment selects
++     * (`GOMODCACHE`). Nothing is compiled, and no plugin cache entry, build lock,
++     * package artifact or Go build cache entry is read or written, so a later
++     * build of the same plugin compiles once, offline.
++     *
++     * @evidence contracts/common.md#principled-implementation The workspace Go resolves is the one prepareSourceWorkspace writes for a build of the same key, and Go itself resolves and verifies the module graph; the operation claims only the downloaded modules, not a buildable or cached plugin.
++     * @evidence contracts/common.md#clear-and-simple-design One keyed reading (keySourceBuild) and one workspace preparation are shared with the build; this member adds only the download command and the scratch release.
++     * @evidence contracts/common.md#prohibited-implementation-shortcuts No module list, version or checksum is restated: Go's own resolution over the prepared workspace and its go.sum files decides and verifies every download, and failures propagate unchanged.
++     * @evidence contracts/common.md#meaningful-documentation Native prose states what is shared with a build, the one command that differs and which caches stay untouched.
++     * @evidence contracts/portability.md#os-neutral-implementation The Go tool runs through spawnGoTool with explicit argv and environment, as the build's own Go commands do.
++     * @evidence contracts/performance.md#efficient-algorithms One key reading, one workspace preparation and one go mod download per plugin; no go build and no package-artifact pass.
++     * @evidenceExclude contracts/performance.md#reuse-equivalent-work Go's module cache owns reuse of what it already holds; this member adds no cache of its own.
++     * @evidence contracts/performance.md#bound-retention-and-release-resources The scratch directory is registered with native retirement and released in finally, as a build's is.
++     */
++    function downloadModules(opts: Parameters<typeof buildSourcePlugin>[0]): void;
++}
+diff --git a/lib/plugin/internal/source/buildSourcePlugin.js b/lib/plugin/internal/source/buildSourcePlugin.js
+index ed109f0afe30fd4907fab824c822951e81d04803..1f6609d11823f5a2892a1c20ef8007438ddd30e8 100644
+--- a/lib/plugin/internal/source/buildSourcePlugin.js
++++ b/lib/plugin/internal/source/buildSourcePlugin.js
+@@ -148,8 +148,67 @@ function buildSourcePlugin(opts) {
+         }
+     }
+ }
+-/** One fresh toolchain reading and its guarded cache admission or build. */
+-function buildSourcePluginAttempt(opts, env, sourceDigests, environmentDigests, retainRecoveryWitness) {
++(function (buildSourcePlugin) {
++    /**
++     * Download the Go modules one source plugin's build resolves into the
++     * caller's module cache, without building the plugin.
++     */
++    function downloadModules(opts) {
++        OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++        const env = SidecarEnvironment_1.SidecarEnvironment.merge(opts.env ?? process.env);
++        const sourceDigests = new Map(opts.sourceDigests);
++        const environmentDigests = new Map(opts.environmentDigests);
++        const keyed = keySourceBuild(opts, env, sourceDigests, environmentDigests);
++        const scratchDir = (0, createProjectTempDirectory_1.createProjectTempDirectory)(`ttsc-plugin-${keyed.originKey}-`, opts.baseDir, [keyed.dir, ...keyed.overlayDirs, ...keyed.contributors.map((input) => input.source)]);
++        let taskFailure;
++        try {
++            SourceNativeRetirement_1.SourceNativeRetirement.register({
++                fenceRoot: scratchDir,
++                retainedPaths: [scratchDir],
++            });
++            OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++            prepareSourceWorkspace({
++                projectRoot: opts.baseDir,
++                contributors: keyed.contributors,
++                dir: keyed.dir,
++                entry: keyed.entry,
++                env,
++                goBinary: keyed.goBinary,
++                goModReader: keyed.goModReader,
++                keyedDigests: sourceDigests,
++                overlayDirs: keyed.overlayDirs,
++                pluginName: opts.pluginName,
++            }, scratchDir);
++            requireBuildEnvironment(keyed.environmentWitness, opts.pluginName, "module-download");
++            runGoModDownload(scratchDir, opts.pluginName, keyed.goBinary, env, opts.baseDir);
++        }
++        catch (error) {
++            taskFailure = { error };
++            throw error;
++        }
++        finally {
++            SourceNativeRetirement_1.SourceNativeRetirement.releaseResource(scratchDir, () => {
++                node_fs_1.default.rmSync(scratchDir, {
++                    recursive: true,
++                    force: true,
++                    maxRetries: 10,
++                    retryDelay: 100,
++                });
++            }, taskFailure);
++        }
++        for (const [directory, digest] of sourceDigests)
++            opts.sourceDigests?.set(directory, digest);
++        for (const [directory, digest] of environmentDigests)
++            opts.environmentDigests?.set(directory, digest);
++    }
++    buildSourcePlugin.downloadModules = downloadModules;
++})(buildSourcePlugin || (exports.buildSourcePlugin = buildSourcePlugin = {}));
++/**
++ * One fresh reading of a source build's target, toolchain and content key,
++ * shared by a build and a module download so both prepare the workspace the
++ * same key names. A toolchain that moved while it was read ends the epoch.
++ */
++function keySourceBuild(opts, env, sourceDigests, environmentDigests, retainRecoveryWitness) {
+     OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+     const { dir, entry, source } = resolveSourceBuildTarget(opts);
+     const overlayDirs = [
+@@ -223,6 +282,23 @@ function buildSourcePluginAttempt(opts, env, sourceDigests, environmentDigests,
+     }
+     if (!unchanged)
+         throw pluginBuildEnvironmentChanged(opts.pluginName);
++    return {
++        compiler,
++        contributors,
++        dir,
++        entry,
++        environmentWitness,
++        goBinary,
++        goModReader,
++        identities,
++        originKey,
++        overlayDirs,
++        source,
++    };
++}
++/** One fresh toolchain reading and its guarded cache admission or build. */
++function buildSourcePluginAttempt(opts, env, sourceDigests, environmentDigests, retainRecoveryWitness) {
++    const { compiler, contributors, dir, entry, environmentWitness, goBinary, goModReader, identities, originKey, overlayDirs, source, } = keySourceBuild(opts, env, sourceDigests, environmentDigests, retainRecoveryWitness);
+     const paths = (0, resolveSourceBuildCachePaths_1.resolveSourceBuildCachePaths)(opts.baseDir, opts.cacheDir, env);
+     SourcePluginAdmission_1.SourcePluginAdmission.requireCachesOutsideSources([paths.root, paths.goBuildRoot], [...sourceDigests.keys()]);
+     let preparedDirectory;
+@@ -1045,6 +1121,29 @@ function runGoBuild(cwd, entry, binaryName, pluginName, goBinary, goBuildCacheRo
+         throw new Error(`ttsc: building plugin "${pluginName}" via "go build" failed:\n${result.stderr || result.stdout}`);
+     }
+ }
++/**
++ * Run Go's own `go mod download` in a prepared plugin workspace: every module
++ * its build list needs, verified against its `go.sum` files, into the module
++ * cache the environment selects. The build's Go environment is used without its
++ * managed build cache, since nothing is compiled.
++ */
++function runGoModDownload(cwd, pluginName, goBinary, env, projectRoot) {
++    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++    const result = (0, spawnGoTool_1.spawnGoTool)(goBinary, ["mod", "download"], {
++        cwd,
++        encoding: "utf8",
++        env: GoSourceInputs_1.GoSourceInputs.goBuildEnv(goBinary, undefined, env),
++        projectRoot,
++        windowsHide: true,
++    });
++    OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++    if (result.error) {
++        throw new Error(SourcePluginWorkspace_1.SourcePluginWorkspace.goSpawnFailureMessage(`downloading the modules of plugin "${pluginName}"`, pluginName, goBinary, cwd, result.error));
++    }
++    if (result.status !== 0) {
++        throw new Error(`ttsc: downloading the modules of plugin "${pluginName}" via "go mod download" failed:\n${result.stderr || result.stdout}`);
++    }
++}
+ /** Report whether this invocation owns and automatically maintains both caches. */
+ function shouldManageSourceBuildCaches(paths, cacheDir, env) {
+     return (!cacheDir && !env.TTSC_CACHE_DIR && paths.goBuildRootSource === "ttsc-cache");
+diff --git a/lib/plugin/internal/source/collectPluginSourceFiles.d.ts b/lib/plugin/internal/source/collectPluginSourceFiles.d.ts
+index 16014a353cfff0e64fce2948328e1c79c674d6ed..95ef51ecdb54b330ce7feebb6b2e57956fd43f07 100644
+--- a/lib/plugin/internal/source/collectPluginSourceFiles.d.ts
++++ b/lib/plugin/internal/source/collectPluginSourceFiles.d.ts
+@@ -23,7 +23,11 @@
+  * A link (a symbolic link or a Windows junction) outside those directories is
+  * refused rather than skipped. The build would compile what it names, which
+  * neither this list nor anything keyed on it covers; a Go module zip excludes
+- * links from a module's content for the same reason.
++ * links from a module's content for the same reason. A link at or below a name
++ * the go tool passes over (one beginning with `.` or `_`, or `testdata`; `go
++ * help packages`) is skipped like one in an excluded directory: Go neither
++ * compiles it nor embeds a link. Tools keep links there, as cowshed does for a
++ * package's `.cache/lmao`, and refusing one cost the module its source identity.
+  *
+  * A caller that keeps the population as a listing (`IPluginSourceListing`)
+  * passes `visit`, which sees each directory the walk lists just before its
+diff --git a/lib/plugin/internal/source/collectPluginSourceFiles.js b/lib/plugin/internal/source/collectPluginSourceFiles.js
+index dd71e6b7bef41d0a0d1cdba04cdda0bb040637a3..91df173fabeee96d88ee8321f217044c0d368732 100644
+--- a/lib/plugin/internal/source/collectPluginSourceFiles.js
++++ b/lib/plugin/internal/source/collectPluginSourceFiles.js
+@@ -32,7 +32,11 @@ const readPluginSourceDirectory_1 = require("./readPluginSourceDirectory");
+  * A link (a symbolic link or a Windows junction) outside those directories is
+  * refused rather than skipped. The build would compile what it names, which
+  * neither this list nor anything keyed on it covers; a Go module zip excludes
+- * links from a module's content for the same reason.
++ * links from a module's content for the same reason. A link at or below a name
++ * the go tool passes over (one beginning with `.` or `_`, or `testdata`; `go
++ * help packages`) is skipped like one in an excluded directory: Go neither
++ * compiles it nor embeds a link. Tools keep links there, as cowshed does for a
++ * package's `.cache/lmao`, and refusing one cost the module its source identity.
+  *
+  * A caller that keeps the population as a listing (`IPluginSourceListing`)
+  * passes `visit`, which sees each directory the walk lists just before its
+@@ -83,7 +87,8 @@ function walk(root, dir, out, visit) {
+             // list, the key, nor a watch covers, and a copy of the module cannot
+             // recreate a link without the symlink privilege on Windows.
+             if (GoSourceInputs_1.GoSourceInputs.shouldPruneDirectory(name) ||
+-                GoSourceInputs_1.GoSourceInputs.shouldOmitSourceFile(name))
++                GoSourceInputs_1.GoSourceInputs.shouldOmitSourceFile(name) ||
++                goToolIgnores(root, full))
+                 continue;
+             throw new Error(`ttsc: plugin source ${root} contains a link at ${full}. A plugin's Go ` +
+                 `sources are its own files, as a Go module zip holds them: replace the ` +
+@@ -103,4 +108,15 @@ function walk(root, dir, out, visit) {
+         out.push(full);
+     }
+ }
++/**
++ * Whether the go tool passes over `full`: it ignores every directory and file
++ * whose name begins with "." or "_", and directories named "testdata" (`go help
++ * packages`), so nothing at or below such a name is compiled.
++ */
++function goToolIgnores(root, full) {
++    return node_path_1.default
++        .relative(root, full)
++        .split(node_path_1.default.sep)
++        .some((name) => name.startsWith(".") || name.startsWith("_") || name === "testdata");
++}
+ //# sourceMappingURL=collectPluginSourceFiles.js.map
+\ No newline at end of file
+diff --git a/lib/plugin/internal/source/hashPluginBuildEnvironment.js b/lib/plugin/internal/source/hashPluginBuildEnvironment.js
+index 9aa954c5221adf1cd4db4867fd942dd05e7a2fc7..7e66cf4f1e9b0a084db3291ed7c937839c1e3a0a 100644
+--- a/lib/plugin/internal/source/hashPluginBuildEnvironment.js
++++ b/lib/plugin/internal/source/hashPluginBuildEnvironment.js
+@@ -127,6 +127,21 @@ const GO_BUILD_ENV_KEYS = [
+     "GOVERSION",
+     "GOROOT",
+ ];
++// Go's `src/cmd/go/internal/envcmd/env.go` `needCostly` switch runs
++// `ExtraEnvVarsCostly` (which probes the C compiler) when any of these keys is
++// requested. Skip them only when `CGO_ENABLED` is `"0"` (fail safe toward
++// hashing more when `CGO_ENABLED` is absent): with cgo off they cannot affect
++// the binary, while with cgo on the hashed values remain identical to stock ttsc.
++const GO_BUILD_COSTLY_CGO_ENV_KEYS = [
++    "PKG_CONFIG",
++    "CGO_CFLAGS",
++    "CGO_CPPFLAGS",
++    "CGO_CXXFLAGS",
++    "CGO_FFLAGS",
++    "CGO_LDFLAGS",
++];
++const GO_BUILD_COSTLY_CGO_ENV_KEY_SET = new Set(GO_BUILD_COSTLY_CGO_ENV_KEYS);
++const GO_BUILD_BASE_ENV_KEYS = GO_BUILD_ENV_KEYS.filter((key) => !GO_BUILD_COSTLY_CGO_ENV_KEY_SET.has(key));
+ const GO_BUILD_COMMAND_ENV_KEYS = new Set([
+     "AR",
+     "CC",
+@@ -279,6 +294,7 @@ function hashGoBuildEnvironment(hash, goBinary, cwd, env, filesystem, witness, i
+ function resolveGoBuildEnvironment(goBinary, cwd, env, filesystem, witness, identities, projectRoot) {
+     const values = new Map();
+     let local = false;
++    let cgoEnabled = env.CGO_ENABLED !== "0";
+     if (goBinary !== undefined) {
+         const compiler = SidecarEnvironment_1.SidecarEnvironment.read(env, "GOROOT")
+             ? undefined
+@@ -286,20 +302,34 @@ function resolveGoBuildEnvironment(goBinary, cwd, env, filesystem, witness, iden
+         const packageManifest = compiler?.binary === goBinary ? compiler.packageManifest : undefined;
+         if (packageManifest !== undefined)
+             PluginBuildEnvironmentWitness_1.PluginBuildEnvironmentWitness.add(witness, packageManifest);
+-        const reading = GoEnvironmentReading_1.GoEnvironmentReading.read(goBinary, cwd, env, GO_BUILD_ENV_KEYS, witness, identities, projectRoot);
++        const reading = GoEnvironmentReading_1.GoEnvironmentReading.read(goBinary, cwd, env, GO_BUILD_BASE_ENV_KEYS, witness, identities, projectRoot);
+         if (reading === undefined ||
+             typeof reading.values.GOVERSION !== "string" ||
+             reading.values.GOVERSION === "")
+             PluginBuildEnvironmentWitness_1.PluginBuildEnvironmentWitness.requireToolchainProbe(witness);
+         if (reading !== undefined) {
+             local = reading.local;
++            cgoEnabled = reading.values.CGO_ENABLED !== "0";
++            // Keep the cgo-on path's hashed values identical to stock ttsc:
++            // skip the six costly keys only when Go reports CGO_ENABLED="0".
++            const cgoReading = cgoEnabled
++                ? GoEnvironmentReading_1.GoEnvironmentReading.read(goBinary, cwd, env, GO_BUILD_COSTLY_CGO_ENV_KEYS, witness, identities, projectRoot)
++                : undefined;
+             try {
+-                for (const key of GO_BUILD_ENV_KEYS) {
++                for (const key of GO_BUILD_BASE_ENV_KEYS) {
+                     const raw = reading.values[key];
+                     if (typeof raw === "string" && raw !== "") {
+                         values.set(key, normalizeGoBuildEnvValue(key, raw, env, filesystem, witness, identities, reading.local ? packageManifest : undefined));
+                     }
+                 }
++                if (cgoReading !== undefined) {
++                    for (const key of GO_BUILD_COSTLY_CGO_ENV_KEYS) {
++                        const raw = cgoReading.values[key];
++                        if (typeof raw === "string" && raw !== "") {
++                            values.set(key, normalizeGoBuildEnvValue(key, raw, env, filesystem, witness, identities, cgoReading.local ? packageManifest : undefined));
++                        }
++                    }
++                }
+             }
+             catch {
+                 // Fall back to the effective env below; a cache key is still better
+@@ -307,7 +337,8 @@ function resolveGoBuildEnvironment(goBinary, cwd, env, filesystem, witness, iden
+             }
+         }
+     }
+-    for (const key of GO_BUILD_ENV_KEYS) {
++    const fallbackKeys = cgoEnabled ? GO_BUILD_ENV_KEYS : GO_BUILD_BASE_ENV_KEYS;
++    for (const key of fallbackKeys) {
+         if (values.has(key))
+             continue;
+         const value = env[key];
+diff --git a/lib/plugin/internal/source/inspectPluginBuildLock.js b/lib/plugin/internal/source/inspectPluginBuildLock.js
+index d432b6ad15aad071b4132590983e508f5b32b1f6..1fa67ea9180f8c044f1255fd979e9c1fe7e793df 100644
+--- a/lib/plugin/internal/source/inspectPluginBuildLock.js
++++ b/lib/plugin/internal/source/inspectPluginBuildLock.js
+@@ -65,9 +65,16 @@ function inspectPluginBuildLock(lockDir, observeOutput = false) {
+ const PLUGIN_BUILD_LOCK_OBSERVER = node_crypto_1.default.randomBytes(16).toString("hex");
+ function inspectV3PluginBuildLock(lockDir, observeOutput) {
+     const generationDir = node_path_1.default.join(lockDir, PluginBuildLockProtocol_1.PluginBuildLockProtocol.PLUGIN_BUILD_LOCK_CURRENT_DIR);
++    // `current` changes only by whole-directory renames: a holder retires it
++    // onto its tombstone, and the next holder publishes a directory that
++    // already holds its generation. A read that finds no valid generation
++    // proves the lock malformed only when the same directory was `current`
++    // before and after it. Otherwise the read straddled a handoff of the key,
++    // and a handoff is a release: the caller observes the key again.
++    const observed = pluginBuildLockDirectoryIdentity(generationDir);
+     const generation = readPluginBuildLockGeneration(generationDir);
+     if (generation === null) {
+-        if (pluginBuildLockPathMissing(generationDir)) {
++        if (observed === null || observed !== pluginBuildLockDirectoryIdentity(generationDir)) {
+             return { state: "released" };
+         }
+         throw new Error(`ttsc plugin build lock has no valid ${PluginBuildLockProtocol_1.PluginBuildLockProtocol.PLUGIN_BUILD_LOCK_GENERATION_FILE}: ${generationDir}`);
+@@ -286,6 +293,22 @@ function readPluginBuildLockGeneration(generationDir) {
+         return null;
+     }
+ }
++/**
++ * The device and inode of a lock directory, or null when a lookup proves it
++ * absent. A permission or sharing failure proves nothing and propagates.
++ */
++function pluginBuildLockDirectoryIdentity(directory) {
++    try {
++        const stat = node_fs_1.default.statSync(directory, { bigint: true });
++        return `${stat.dev}:${stat.ino}`;
++    }
++    catch (error) {
++        if (PluginBuildLockProtocol_1.PluginBuildLockProtocol.isMissingPathError(error)) {
++            return null;
++        }
++        throw error;
++    }
++}
+ /**
+  * Whether a path lookup proves absence. Permission and sharing failures are
+  * inconclusive, never evidence of a released or old abandoned generation.
+diff --git a/lib/plugin/internal/source/waitForPluginBinary.js b/lib/plugin/internal/source/waitForPluginBinary.js
+index ab53ea6407b7fcef2275d5ec1ed95858aca3c984..9d2149c78a25481ef07045fe701cbf8c3bb7c1b0 100644
+--- a/lib/plugin/internal/source/waitForPluginBinary.js
++++ b/lib/plugin/internal/source/waitForPluginBinary.js
+@@ -46,31 +46,28 @@ function waitForPluginBinary(opts) {
+         OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+         SourceNativeRetirement_1.SourceNativeRetirement.assertAvailable(protocolDir);
+         const protectedNativeInputs = SourceNativeRetirement_1.SourceNativeRetirement.isProtected(protocolDir);
++        const lock = (0, inspectPluginBuildLock_1.inspectPluginBuildLock)(opts.lockDir, true);
++        OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
++        if (lock.state === "abandoned") {
++            return {
++                outcome: "abandoned",
++                reason: lock.reason,
++                fence: lock.fence,
++            };
++        }
+         if (!protectedNativeInputs && node_fs_1.default.existsSync(opts.binaryPath)) {
+             OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+             return { outcome: "published" };
+         }
+-        const lock = (0, inspectPluginBuildLock_1.inspectPluginBuildLock)(opts.lockDir, true);
+-        OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
+         if (lock.state === "released") {
+-            // The holder retired its generation between the binary check above and
+-            // this observation. That is a normal release, not abandonment: prefer the
+-            // binary when it landed inside that window, otherwise hand the free key
+-            // back to the caller. A holder settles its pending native readers before
+-            // it releases, so the protection read before the release is stale here;
+-            // reading it again adopts the binary instead of building the key again.
++            // A holder settles its pending native readers before it releases, so
++            // the protection read before the release is stale here; reading it
++            // again adopts the binary instead of building the key again.
+             return !SourceNativeRetirement_1.SourceNativeRetirement.isProtected(protocolDir) &&
+                 node_fs_1.default.existsSync(opts.binaryPath)
+                 ? { outcome: "published" }
+                 : { outcome: "released" };
+         }
+-        if (lock.state === "abandoned") {
+-            return {
+-                outcome: "abandoned",
+-                reason: lock.reason,
+-                fence: lock.fence,
+-            };
+-        }
+         const clock = performance.now();
+         if (lock.fence.generation !== idle.generation) {
+             idle.generation = lock.fence.generation;
+diff --git a/lib/plugin/resolveLinkedTransformPlugins.d.ts b/lib/plugin/resolveLinkedTransformPlugins.d.ts
+new file mode 100644
+index 0000000000000000000000000000000000000000..4f1bb7446adac8cac39e0d48f883737c6d75d6b4
+--- /dev/null
++++ b/lib/plugin/resolveLinkedTransformPlugins.d.ts
+@@ -0,0 +1,27 @@
++/**
++ * Resolve a project's configured linked transform plugins and return the
++ * serialized JSON manifest that ttsc's transform path passes to a native host
++ * via `TTSC_LINKED_PLUGINS_JSON`.
++ *
++ * Returns an empty string when the project configures no linked transform
++ * plugins.
++ *
++ * @param options.cacheDir - Override the plugin binary cache directory.
++ * @param options.cwd - Project root. Defaults to the current directory.
++ * @param options.env - Effective environment for plugin discovery and loading.
++ * @param options.pluginConfigDir - Caller-declared consumer directory for
++ *   plugin packages and config-file discovery.
++ * @param options.plugins - Explicit plugin entries; `false` disables plugins.
++ * @param options.projectRoot - Override the project source root.
++ * @param options.tsconfig - Project tsconfig path, relative to `cwd`.
++ * @returns Compact JSON manifest for linked transform plugins, or `""` if none.
++ */
++export declare function resolveLinkedTransformPlugins(options?: {
++    cacheDir?: string;
++    cwd?: string;
++    env?: NodeJS.ProcessEnv;
++    pluginConfigDir?: string;
++    plugins?: false | readonly Record<string, unknown>[];
++    projectRoot?: string;
++    tsconfig?: string;
++}): string;
+diff --git a/lib/plugin/resolveLinkedTransformPlugins.js b/lib/plugin/resolveLinkedTransformPlugins.js
+new file mode 100644
+index 0000000000000000000000000000000000000000..9d95790fdf73631c8db8464e99c460b7ea2658ad
+--- /dev/null
++++ b/lib/plugin/resolveLinkedTransformPlugins.js
+@@ -0,0 +1,51 @@
++"use strict";
++var __importDefault = (this && this.__importDefault) || function (mod) {
++    return (mod && mod.__esModule) ? mod : { "default": mod };
++};
++Object.defineProperty(exports, "__esModule", { value: true });
++exports.resolveLinkedTransformPlugins = resolveLinkedTransformPlugins;
++const node_path_1 = __importDefault(require("node:path"));
++const NativePluginArguments_1 = require("../compiler/internal/build/NativePluginArguments");
++const resolveBinary_1 = require("../compiler/internal/resolveBinary");
++const SidecarEnvironment_1 = require("../compiler/internal/sharedHost/SidecarEnvironment");
++const inheritedSidecarEnv_1 = require("../compiler/internal/sharedHost/inheritedSidecarEnv");
++const linkedTransformPlugins_1 = require("../compiler/internal/sharedHost/linkedTransformPlugins");
++const loadProjectPlugins_1 = require("./internal/load/loadProjectPlugins");
++/**
++ * Resolve a project's configured linked transform plugins and return the
++ * serialized JSON manifest that ttsc's transform path passes to a native host
++ * via `TTSC_LINKED_PLUGINS_JSON`.
++ *
++ * Returns an empty string when the project configures no linked transform
++ * plugins.
++ *
++ * @param options.cacheDir - Override the plugin binary cache directory.
++ * @param options.cwd - Project root. Defaults to the current directory.
++ * @param options.env - Effective environment for plugin discovery and loading.
++ * @param options.pluginConfigDir - Caller-declared consumer directory for
++ *   plugin packages and config-file discovery.
++ * @param options.plugins - Explicit plugin entries; `false` disables plugins.
++ * @param options.projectRoot - Override the project source root.
++ * @param options.tsconfig - Project tsconfig path, relative to `cwd`.
++ * @returns Compact JSON manifest for linked transform plugins, or `""` if none.
++ */
++function resolveLinkedTransformPlugins(options = {}) {
++    const cwd = node_path_1.default.resolve(options.cwd ?? process.cwd());
++    const loaded = (0, loadProjectPlugins_1.loadProjectPlugins)({
++        binary: (0, resolveBinary_1.resolveBinary)({
++            env: SidecarEnvironment_1.SidecarEnvironment.merge(process.env, options.env),
++        }) ?? "",
++        cacheDir: options.cacheDir ??
++            SidecarEnvironment_1.SidecarEnvironment.read(options.env, "TTSC_CACHE_DIR"),
++        cwd,
++        entries: options.plugins,
++        env: (0, inheritedSidecarEnv_1.inheritedSidecarEnv)(options.env, undefined),
++        pluginConfigDir: options.pluginConfigDir,
++        projectRoot: options.projectRoot,
++        tsconfig: options.tsconfig,
++    });
++    const linked = (0, linkedTransformPlugins_1.linkedTransformPlugins)(loaded.nativePlugins);
++    if (linked.length === 0)
++        return "";
++    return NativePluginArguments_1.NativePluginArguments.serializeNativePlugins(linked);
++}
+diff --git a/utility/host.go b/utility/host.go
+index 4dc7605d794b75a9b8284752ae745b188f1505d6..4502847feed272ea116f34d0a651fdb219ba3150 100644
+--- a/utility/host.go
++++ b/utility/host.go
+@@ -7,8 +7,10 @@ import (
+   "io"
+   "os"
+   "path/filepath"
++  "sort"
+   "strings"
+ 
++  shimast "github.com/microsoft/typescript-go/shim/ast"
+   shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
+   shimprinter "github.com/microsoft/typescript-go/shim/printer"
+   shimtspath "github.com/microsoft/typescript-go/shim/tspath"
+@@ -276,7 +278,10 @@ func RunBuildWithIO(args []string, stdout, stderr io.Writer) int {
+     opts.quiet = false // --verbose overrides the default --quiet=true
+   }
+   if !opts.quiet {
+-    fmt.Fprintf(opts.stdout, "// ttsc utility: plugins=%d emit=%v\n", len(entries), !opts.noEmit)
++    // The header and the "  + <path>" list below are the summary shape ttsc's
++    // build lane (cmd/ttsc/build.go) and ttsc-typia print, so a caller that
++    // reads the emitted files from --verbose reads this lane the same way.
++    fmt.Fprintf(opts.stdout, "// ttsc utility: tsconfig=%s cwd=%s emit=%v plugins=%d\n", opts.tsconfig, opts.cwd, !opts.noEmit, len(entries))
+   }
+   writeFile, finishPreamble := makeSourcePreambleWriteFile(prog)
+   var snapshot func() map[string][]string
+@@ -326,6 +331,18 @@ func RunBuildWithIO(args []string, stdout, stderr io.Writer) int {
+   }
+   if !opts.quiet {
+     fmt.Fprintf(opts.stdout, "// ttsc utility: emitted=%d files\n", len(emittedFiles))
++    listed := make([]string, 0, len(emittedFiles))
++    for fileName := range emittedFiles {
++      listed = append(listed, fileName)
++    }
++    sort.Strings(listed)
++    for _, fileName := range listed {
++      rel := fileName
++      if relative, err := filepath.Rel(opts.cwd, fileName); err == nil {
++        rel = relative
++      }
++      fmt.Fprintln(opts.stdout, "  +", rel)
++    }
+     driver.WriteEnvironmentInputsSummary(opts.stdout, "// ttsc utility: ", prog)
+   }
+   return 0
+@@ -410,16 +427,33 @@ func RunTransformWithIO(args []string, stdout, stderr io.Writer) int {
+     if err := prog.ApplyLinkedPlugins(); err != nil {
+       fmt.Fprintln(opts.stderr, err)
+       diags = append(diags, driver.Diagnostic{Message: err.Error()})
++    } else if linkedTransforms, err := prog.LinkedEmitTransforms(); err != nil {
++      fmt.Fprintln(opts.stderr, err)
++      diags = append(diags, driver.Diagnostic{Message: err.Error()})
+     } else {
+       out.SourceMaps = map[string]json.RawMessage{}
+       for _, file := range prog.SourceFiles() {
++        var ec *shimprinter.EmitContext
++        target := file
++        if len(linkedTransforms) != 0 {
++          ec = shimprinter.NewEmitContext()
++          for _, transform := range linkedTransforms {
++            if transform == nil {
++              continue
++            }
++            if next := transform(ec, target); next != nil {
++              target = next
++            }
++          }
++          shimast.SetParentInChildrenUnset(target.AsNode())
++        }
+         // The map carries the source text it was generated from, so a
+         // consumer can tell whether it describes the text it was handed.
+         text, sourceMap := shimprinter.EmitSourceFileWithSourceMap(
+           shimprinter.PrinterOptions{InlineSources: true},
+           shimprinter.PrintHandlers{},
+-          nil,
+-          file,
++          ec,
++          target,
+         )
+         key := apiOutputKey(opts.cwd, string(file.FileName()))
+         out.TypeScript[key] = text
+diff --git a/utility/linkedemit/emit_transform_test.go b/utility/linkedemit/emit_transform_test.go
+new file mode 100644
+index 0000000000000000000000000000000000000000..2840828bffeb97ab28c3a32c988f40b7d9b56933
+--- /dev/null
++++ b/utility/linkedemit/emit_transform_test.go
+@@ -0,0 +1,104 @@
++// Package linkedemit holds the utility host's linked emit-transform test in a
++// test binary of its own. The linked-plugin registry is process-wide and a
++// manifest entry selects the registration at its own position; the utility
++// package's check-serve tests register their probes at positions 0 and 1, so a
++// plugin registered beside them could only be reached through those probes.
++package linkedemit
++
++import (
++	"bytes"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	shimast "github.com/microsoft/typescript-go/shim/ast"
++	shimprinter "github.com/microsoft/typescript-go/shim/printer"
++
++	"github.com/samchon/ttsc/packages/ttsc/driver"
++	"github.com/samchon/ttsc/packages/ttsc/utility"
++)
++
++type utilityEmitTransformPlugin struct{}
++
++func init() {
++	driver.RegisterPlugin(utilityEmitTransformPlugin{})
++}
++
++func (utilityEmitTransformPlugin) EmitTransform(ctx driver.PluginContext) (driver.PluginTransform, error) {
++	if ctx.Program == nil {
++		return nil, nil
++	}
++	return func(ec *shimprinter.EmitContext, sf *shimast.SourceFile) *shimast.SourceFile {
++		var visitor *shimast.NodeVisitor
++		visitor = ec.NewNodeVisitor(func(node *shimast.Node) *shimast.Node {
++			if node.Kind == shimast.KindStringLiteral && node.Text() == "utility-before" {
++				return ec.Factory.NewStringLiteral("utility-after", shimast.TokenFlagsNone)
++			}
++			return visitor.VisitEachChild(node)
++		})
++		return visitor.VisitSourceFile(sf)
++	}, nil
++}
++
++func TestUtilityTransformAndServeRunLinkedEmitTransforms(t *testing.T) {
++	root, err := filepath.EvalSymlinks(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(root, "tsconfig.json"), []byte(`{"compilerOptions":{"target":"ES2022","module":"ESNext","strict":true},"files":["entry.ts"]}`), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(root, "entry.ts"), []byte("export const value = \"utility-before\";\n"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	payload, _ := json.Marshal([]driver.PluginEntry{{Name: "utility-emit-test", Stage: "transform", Config: map[string]any{}}})
++	baseArgs := []string{"--cwd", root, "--tsconfig", "tsconfig.json", "--plugins-json", string(payload)}
++
++	t.Run("transform", func(t *testing.T) {
++		var stdout, stderr bytes.Buffer
++		status := utility.RunTransformWithIO(baseArgs, &stdout, &stderr)
++		if status != 0 {
++			t.Fatalf("RunTransformWithIO status=%d stderr=%s", status, stderr.String())
++		}
++		var env struct {
++			TypeScript map[string]string          `json:"typescript"`
++			SourceMaps map[string]json.RawMessage `json:"sourceMaps"`
++		}
++		if err := json.Unmarshal(stdout.Bytes(), &env); err != nil {
++			t.Fatalf("decode transform output: %v\n%s", err, stdout.String())
++		}
++		if got := env.TypeScript["entry.ts"]; !strings.Contains(got, `"utility-after"`) || strings.Contains(got, `"utility-before"`) {
++			t.Fatalf("transform output did not apply linked emit transform:\n%s", got)
++		}
++		if len(env.SourceMaps["entry.ts"]) == 0 {
++			t.Fatalf("expected source map for entry.ts after linked emit transform")
++		}
++	})
++
++	t.Run("serve", func(t *testing.T) {
++		in := strings.NewReader("{\"file\":\"entry.ts\"}\n{\"update\":\"entry.ts\",\"content\":\"export const value = \\\"utility-before\\\";\\nexport const n = 2;\\n\"}\n{\"file\":\"entry.ts\"}\n")
++		var out bytes.Buffer
++		status := utility.RunServe(in, &out, baseArgs)
++		if status != 0 {
++			t.Fatalf("RunServe status=%d out=%s", status, out.String())
++		}
++		lines := strings.Split(strings.TrimSpace(out.String()), "\n")
++		if len(lines) != 3 {
++			t.Fatalf("expected 3 serve responses, got %d:\n%s", len(lines), out.String())
++		}
++		for _, idx := range []int{0, 2} {
++			var resp struct {
++				Found      bool   `json:"found"`
++				TypeScript string `json:"typescript"`
++			}
++			if err := json.Unmarshal([]byte(lines[idx]), &resp); err != nil {
++				t.Fatalf("decode serve line %d: %v", idx, err)
++			}
++			if !resp.Found || !strings.Contains(resp.TypeScript, `"utility-after"`) || strings.Contains(resp.TypeScript, `"utility-before"`) {
++				t.Fatalf("serve line %d missing linked emit transform:\n%s", idx, resp.TypeScript)
++			}
++		}
++	})
++}
+diff --git a/utility/serve.go b/utility/serve.go
+index ae4bd0e8a7c905a61be77075861373ef231ae1f2..499c09347b73461e939597d186cd121e3eb57a85 100644
+--- a/utility/serve.go
++++ b/utility/serve.go
+@@ -8,6 +8,7 @@ import (
+   "os"
+   "strings"
+ 
++  shimast "github.com/microsoft/typescript-go/shim/ast"
+   shimprinter "github.com/microsoft/typescript-go/shim/printer"
+   shimtspath "github.com/microsoft/typescript-go/shim/tspath"
+ 
+@@ -180,10 +181,32 @@ func buildServeCache(opts hostOptions) (map[string]string, bool) {
+     fmt.Fprintln(os.Stderr, err)
+     return nil, false
+   }
++  linkedTransforms, err := prog.LinkedEmitTransforms()
++  if err != nil {
++    fmt.Fprintln(os.Stderr, err)
++    return nil, false
++  }
+   printer := shimprinter.NewPrinter(shimprinter.PrinterOptions{}, shimprinter.PrintHandlers{}, nil)
+   cache := map[string]string{}
+   for _, file := range prog.SourceFiles() {
+-    cache[apiOutputKey(opts.cwd, string(file.FileName()))] = shimprinter.EmitSourceFile(printer, file)
++    key := apiOutputKey(opts.cwd, string(file.FileName()))
++    if len(linkedTransforms) == 0 {
++      cache[key] = shimprinter.EmitSourceFile(printer, file)
++      continue
++    }
++    ec := shimprinter.NewEmitContext()
++    target := file
++    for _, transform := range linkedTransforms {
++      if transform == nil {
++        continue
++      }
++      if next := transform(ec, target); next != nil {
++        target = next
++      }
++    }
++    shimast.SetParentInChildrenUnset(target.AsNode())
++    filePrinter := shimprinter.NewPrinter(shimprinter.PrinterOptions{}, shimprinter.PrintHandlers{}, ec)
++    cache[key] = shimprinter.EmitSourceFile(filePrinter, target)
+   }
+   if opts.observationsIncomplete != nil {
+     *opts.observationsIncomplete = prog.PluginObservationsIncomplete()

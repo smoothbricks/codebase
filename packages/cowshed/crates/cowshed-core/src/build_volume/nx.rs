@@ -2318,10 +2318,10 @@ mod tests {
         );
     }
 
-    /// Nx 24.0.6 lists a task's dependency as an edge naming it in `id`.
+    /// Nx 24.1.1 lists a task's dependency as an edge naming it in `id`.
     #[test]
-    fn restore_outputs_restores_a_dependency_under_nx_24_0_6() {
-        restore_outputs_restores_a_dependency_under("24.0.6", "node_modules/nx");
+    fn restore_outputs_restores_a_dependency_under_nx_24_1_1() {
+        restore_outputs_restores_a_dependency_under("24.1.1", "node_modules/nx");
     }
 
     /// A root whose Nx is a version `restore_outputs.js` does not declare is refused by name before
@@ -2356,7 +2356,7 @@ mod tests {
         assert!(!refused.status.success(), "{stderr}");
         assert!(
             stderr.contains(
-                "cache-only restoration supports exactly Nx 23.2.1 or 24.0.3 or 24.0.6, not 24.0.4"
+                "cache-only restoration supports exactly Nx 23.2.1 or 24.0.3 or 24.0.6 or 24.1.1, not 24.0.4"
             ),
             "{stderr}"
         );
