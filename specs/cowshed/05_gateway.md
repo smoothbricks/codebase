@@ -956,16 +956,18 @@ or the checksum database and verifies the database's signed tree.
 
 **This cache is an optimization for cross-shed reuse and never blocks a build.** Every refusal or failure on this route
 reaches the client as a miss (`GET` 404) or not-stored (`PUT` 403). The task then runs, or keeps the result it already
-produced, exactly as it would with no cache. Stock Nx 24.0.6 fails a task on any other status (Busy gateway, below), so
-the gateway never answers or forwards one: drain, a closed audit sink, a stopped actor, a queue bound, a body timeout
-and a backend response head that Nx cannot read are all the method's 404/403. The audit and the log record the cause.
+produced, exactly as it would with no cache. Stock Nx 24.0.x fails a task on any other status and stock Nx 24.1.1
+retries 408, 429 and 5xx per task with warnings (Busy gateway, below), so the gateway never answers or forwards one:
+drain, a closed audit sink, a stopped actor, a queue bound, a body timeout and a backend response head that Nx cannot
+read are all the method's 404/403. The audit and the log record the cause.
 
 **The client half: an unreachable cache is a miss.** A gateway that cannot answer at all (a stopped listener, a
 host-wide stall) answers nothing the route can map. The carried Nx patch (`patches/README.md`, "A remote cache outage is
-a miss") makes the client read a refused or dropped connection, a 5xx and no result within 90 s as an outage: the lookup
-misses, the store is skipped, one line names the server and the cause, and that process asks the cache nothing more. The
-90 s exceed this route's own outage answer (`GatewayTimeouts` connect 5 s plus response head 60 s), so the gateway's
-audited miss decides whenever the gateway runs. Every other status Nx reads as misconfiguration still fails the run.
+a miss") makes the client read a refused or dropped connection, a native download/upload timeout, a 408/429/5xx and no
+result within 90 s as an outage: the lookup misses, the store is skipped, one line names the server and the cause, and
+that process asks the cache nothing more. The 90 s exceed this route's own outage answer (`GatewayTimeouts` connect 5 s
+plus response head 60 s), so the gateway's audited miss decides whenever the gateway runs. Every other status Nx reads
+as misconfiguration still fails the run.
 
 **No credential: one user, localhost** (the owner's ruling, 2026-10-25). The store is one host directory of one user,
 served on loopback. A hash names a task's inputs, so a result stored under it by any shed is as trustworthy as that
@@ -980,7 +982,7 @@ results, during ordinary iteration as well as adoption, and stores each result i
 keeps its local artifact cache and task database private to that checkout (16_build_volumes.md); this route shares
 neither path nor live database. The controller wires stock Nx's `NX_SELF_HOSTED_REMOTE_CACHE_SERVER` to `<base>/nx`,
 without a trailing slash, beside `NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB=1`, in `.cowshed/env` and in every
-job's environment (03_caches.md), and no access token. The bound is configuration, not authority: the carried Nx 24.0.6
+job's environment (03_caches.md), and no access token. The bound is configuration, not authority: the carried Nx 24.1.1
 patch makes the client answer a store `false`, before it builds an archive, unless the task took at least that many
 seconds per MiB of its outputs, counting at least one MiB (patches/README.md, "A shed stores what is worth its bytes";
 03_caches.md, "What a checkout stores"). A client without that change does not read the variable and stores every result
@@ -1021,11 +1023,11 @@ owner's ruling, 2026-11-10; 03_caches.md, "Nx accepted-task artifact service"). 
 packages unchanged bytes from the canonical `build_volume/{cache_adapter.js,nx_publish.js}` sources in its own disjoint
 runtime output. A failed publication is a distinct diagnostic with the cause, never a claim that results were stored.
 `cache_adapter.js` is the one boundary to the checkout's local Nx cache, whose `DbCache` and native cache are Nx
-internals: it declares each Nx version it was read against (23.2.1, 24.0.3 and 24.0.6) with the layout it relies on —
-the checkout's `.nx/workspace-data` and `.nx/cache`, and the archive its native `HttpRemoteCache` stores and restores —
-opens the cache through the installed version's entry and checks Nx resolved that layout, and refuses any other version
-by name before it loads Nx. So a land publishes from a repository on either version, and an upgrade requalifies the
-adapter first.
+internals: it declares each Nx version it was read against (23.2.1, 24.0.3, 24.0.6 and 24.1.1) with the layout it relies
+on — the checkout's `.nx/workspace-data` and `.nx/cache`, and the archive its native `HttpRemoteCache` stores and
+restores — opens the cache through the installed version's entry and checks Nx resolved that layout, and refuses any
+other version by name before it loads Nx. So a land publishes from a repository on either version, and an upgrade
+requalifies the adapter first.
 
 The existing artifact server is a controller-owned foreground child. The gateway passes `--exit-on-stdin-eof` and
 retains the write end of its stdin pipe; EOF drains the server and releases its store lock. A gateway SIGKILL closes
@@ -1055,16 +1057,16 @@ sent. An outage is never a successful read: its 404 is not evidence that a hash 
 
 **Busy gateway.** Nx requests wait under the gateway's queued-request bounds whether their backend is starting or
 `Ready`. A full queue is an audited `limited` `nx-queue-limited` 404/403 and an expired queue wait an audited
-`timed-out` `queue-timeout` 404/403, never a 429 or 504. Stock Nx 24.0.6 retries no `GET`, ignores `Retry-After`, and
-reads every status but `GET` 200/404 and `PUT` 200/403/409 (a land's publish reads `HEAD` as `GET`) as a fatal
-misconfiguration (`native/cache/errors.rs` `convert_response_to_error`). The carried patch reads only a 5xx among them
-as the client's own outage ("The client half", above); every other status stays fatal. So a busy gateway answers what a
-cache may always answer, not served now, and records why in its audit. Like an outage, that 404 is not evidence of
-absence and never counts as a hit. The price is work, not failure: a lookup wave wider than the queue re-runs its
-refused tasks, even ones the cache holds, and a refused `PUT` is not stored. That extra work is the designed cost of a
-busy gateway, not a regression. Drain and audit fail-closed keep their own audit status and classification, not a
-backend outage's, but answer the same 404/403. Unsupported Nx methods are denied before starting or waiting for a
-backend.
+`timed-out` `queue-timeout` 404/403, never a 429 or 504. Stock Nx 24.0.x retries no `GET` and reads every status but
+`GET` 200/404 and `PUT` 200/403/409 as a fatal misconfiguration (`native/cache/errors.rs` `convert_response_to_error`);
+stock Nx 24.1.1 degrades 408, 429 and 5xx per task with retries and warnings while keeping every other unexpected status
+fatal. The carried patch latches on the first 408/429/5xx or timeout as the client's own outage ("The client half",
+above); every other status stays fatal. So a busy gateway answers what a cache may always answer, not served now, and
+records why in its audit. Like an outage, that 404 is not evidence of absence and never counts as a hit. The price is
+work, not failure: a lookup wave wider than the queue re-runs its refused tasks, even ones the cache holds, and a
+refused `PUT` is not stored. That extra work is the designed cost of a busy gateway, not a regression. Drain and audit
+fail-closed keep their own audit status and classification, not a backend outage's, but answer the same 404/403.
+Unsupported Nx methods are denied before starting or waiting for a backend.
 
 **Backend lifecycle isolation.** Each repository's backend is supervised by a per-repository lifecycle state
 (`Starting`, `Ready`, `Failed { retry_after }`, or `Clearing`) held by the actor; backend startup, readiness waiting and

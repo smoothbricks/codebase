@@ -17,18 +17,17 @@ use serde::Deserialize;
 use super::BuildVolumeState;
 use crate::api::dto::UnattributedRun;
 
-/// Where Nx keeps its daemon's record inside `workspace-data` (pinned Nx 24.0.6,
+/// Where Nx keeps its daemon's record inside `workspace-data` (pinned Nx 24.1.1,
 /// `daemon/tmp-dir.js`). It names one checkout's process and socket, so it never travels.
 pub const DAEMON_DIRECTORY: &str = "d";
 const DAEMON_RECORD: &str = "server-process.json";
-/// Prefix and extension of Nx's native file-hash archive (`nx_files_v2.nxt`) inside
-/// `workspace-data` (pinned Nx 24.0.6, `native/workspace/files_hashing.rs`). On Unix the archive
-/// keys each file by whole-second mtime without size or nanoseconds, so one checkout's archive
-/// never travels to another.
+/// Prefix and extension of Nx's native file-hash archive (`nx_files_v2.nxt` in 24.0.x,
+/// `nx_files_v3.nxt` in 24.1.1) inside `workspace-data` (`native/workspace/files_archive.rs`).
+/// An archive belongs to the checkout whose walk produced it, so it never travels to another.
 pub const FILE_ARCHIVE_PREFIX: &str = "nx_files";
 pub const FILE_ARCHIVE_EXTENSION: &str = ".nxt";
 /// The run summary Nx's `StoreRunInformationLifeCycle` writes into its cache directory after
-/// every `run`/`run-many` (pinned Nx 24.0.6, `tasks-runner/life-cycles/store-run-information-life-cycle.js`).
+/// every `run`/`run-many` (pinned Nx 24.1.1, `tasks-runner/life-cycles/store-run-information-life-cycle.js`).
 pub const RUN_SUMMARY: &str = "run.json";
 /// How long a stopped daemon gets to exit after `SIGTERM`, as `nx daemon --stop` sends it.
 pub(crate) const DAEMON_EXIT_GRACE: Duration = Duration::from_secs(10);

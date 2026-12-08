@@ -18,7 +18,7 @@ import { whenFound } from './__tests__/path-change.js';
 import { awaitExit, isRunning, type ProcessEntry, processesOf, processTree, terminate } from './testing.js';
 
 /**
- * Guards the event-driven validity hunk of `patches/nx@24.0.6.patch` (upstream nrwl/nx#37113, fixing nrwl/nx#37112).
+ * Guards the event-driven validity hunk of `patches/nx@24.1.1.patch` (upstream nrwl/nx#37113, fixing nrwl/nx#37112).
  * The installed daemon judged its root lockfiles and installed nx version on a 20 ms timer. These regressions preserve
  * the existing socket and process ownership guards while moving lockfile checks to applied watcher events, request
  * boundaries, and a 5 s safety poll for events the watcher ignores or drops.

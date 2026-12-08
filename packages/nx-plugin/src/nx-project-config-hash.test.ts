@@ -8,7 +8,7 @@ import { NativeTaskHasherImpl } from 'nx/src/hasher/native-task-hasher-impl';
 import type { HashDetails } from 'nx/src/native';
 
 /**
- * Guards the project-configuration hunk of `patches/nx@24.0.6.patch`. Nx 24.0.3 adds a `<project>:ProjectConfiguration`
+ * Guards the project-configuration hunk of `patches/nx@24.1.1.patch`. Nx 24.0.3 adds a `<project>:ProjectConfiguration`
  * node to a task's key for its own project and every project its `^` inputs reach (`hash_planner.rs`
  * `gather_self_inputs`), and `hash_project_config.rs` hashes the executor, outputs, options, configurations and
  * parallelism of every target of that project: one target's edit re-keyed every task of the project. The patched

@@ -439,7 +439,7 @@ file beside the compiler's outputs (a census in outDir) reports it with `PluginC
 each emit then hands the file's bytes to the host's writer after the compiler's own outputs (`driver/plugins.go`,
 `driver/rewrite.go`, `driver/emit_plugin.go`), so ttsc's build lane, its utility host and a plugin's own host such as
 typia's list it, and the executor keeps it. An unreported one is pruned as a file this emit did not produce. When a
-transform host fails, stock ttsc 0.38 skips its plain `tsgo --noEmit` recheck only for a host that acknowledged its
+transform host fails, stock ttsc 0.39 skips its plain `tsgo --noEmit` recheck only for a host that acknowledged its
 complete Program report (`TTSC_DIAGNOSTICS_COMPLETION_TOKEN`, which its utility host answers;
 [samchon/ttsc#1862](https://github.com/samchon/ttsc/pull/1862), [#1863](https://github.com/samchon/ttsc/pull/1863)). A
 host that prints through the driver itself, typia's among them, sends no acknowledgement, so the patch also skips the
@@ -455,65 +455,24 @@ lies, under a generated `go.work` (`GOWORK`) and a Go `-overlay` that presents e
 ran. A proposal, a contributor holding a nested `go.mod`, or a host entry under a link or a pruned directory is still
 observed in a copy.
 
-A plugin build's key names the Go SDK it builds with. For a `GOROOT` that is the toolchain ttsc bundles
-(`resolveGoCompiler` reports it `bundled`), the patch keys it by the platform package's `name@version` and the SDK's
-`VERSION` line, witnessing only those two files (`bundledGoRootIdentity` in
-`lib/plugin/internal/source/hashPluginBuildEnvironment.js`,
-[samchon/ttsc#1878](https://github.com/samchon/ttsc/issues/1878)). An installed package is never rewritten in place, and
-another toolchain is another version at another path. Stock ttsc walked and statted all of the bundled SDK's ~3,900
-files to guard its recorded identity, and its witness statted them again at each check: 71,847 lookups of the platform
-package per plugin load (3,681 distinct paths), which is the largest vnode churn ttsc puts on a busy host. With the
-patch it is about 660 (17 distinct paths). A `GOROOT` the project or host supplies keeps the full walk.
+A plugin build's key names the Go SDK it builds with. Stock ttsc 0.39.3 now carries the upstreamed bundled-SDK identity
+(`packagedGoRootIdentity`, [samchon/ttsc#1878](https://github.com/samchon/ttsc/issues/1878)), compiler-source override
+(`TTSC_TSGO_SOURCE`, [samchon/ttsc#1889](https://github.com/samchon/ttsc/pull/1889)), one-shot batch pacing and pooled
+`--noEmit` checker (`TTSC_BATCH`, [samchon/ttsc#1907](https://github.com/samchon/ttsc/pull/1907)), missing-path `lstat`
+([samchon/ttsc#1913](https://github.com/samchon/ttsc/pull/1913)), trusted preloads
+([samchon/ttsc#1914](https://github.com/samchon/ttsc/pull/1914)), lazy descriptor build-chain loading
+([samchon/ttsc#1915](https://github.com/samchon/ttsc/pull/1915)), and warm-start ancestor/clock-reference deferral
+([samchon/ttsc#1916](https://github.com/samchon/ttsc/pull/1916)). Two performance repairs remain carried in the patch on
+0.39.3 because upstream either declined or gated them:
 
-Stock ttsc 0.38.1 builds every plugin host and its own compiler host against the TypeScript-Go revision it pins, so a
-project that checks with its own compiler (`TTSC_TSGO_BINARY`) got hosts built from a different compiler: on a
-consumer's test program a host from the pinned revision cost 21.1–21.6 s of CPU where our compiler takes 15.6–15.9 s.
-The patch lets a project declare the Go module directory its compiler was built from in `TTSC_TSGO_SOURCE`
-([samchon/ttsc#1889](https://github.com/samchon/ttsc/pull/1889); `ttsc-env.sh` sets it to the checkout profile's `tsc`
-source beside `TTSC_TSGO_BINARY`). `SourcePluginWorkspace.withCompilerSource` adds that directory to the build's overlay
-modules so it is hashed into the plugin cache key, copied and proven like the other overlays, written into the generated
-`go.work` as a workspace `replace` of the compiler module (`SourcePluginWorkspace.writeGoWork`), admitted only when its
-`go.mod` declares the compiler module of the build's line (`SourcePluginAdmission.requireCompilerSource`), and reported
-and watched as a plugin source (`loadProjectPlugins`); a declared path is resolved through symbolic links to its
-physical directory, and the scratch copy of a read-only tree (a Nix store path) is made writable by its owner. Our
-compiler source also provides `internal/batch` (`Begin() (programBound, end)`), the collector pacing its `tsc` command
-uses for one batch compilation, which a host built as a library did not get (3.44 s in Go's collector against 0.86 s for
-the compiler): when the declared source contains that package, `CompilerTarget.buildEnv` adds the `ttsc_compiler_batch`
-build tag and the compiler shim's `BeginBatchOnce` (`shim/compiler/batch.go`, `targets/7.1/bridge/compiler/batch.go`)
-calls it once per process from `driver.LoadProgram` (`driver/program.go`), only when the launcher marked the process
-one-shot with `TTSC_BATCH=1` (`BuildExecution.js`, `BATCH_ENV.js`); resident hosts (watch, serve, ttscserver) spawn with
-the marker cleared, `driver.Session` never begins a batch, and builds without the package take the no-op leg
-(`batch_noop.go`). Finally, on a warm start the launcher hashes, realpaths and stats each path once per load phase
-(`hashHostInputPaths`, `realpathHostInputPaths`, `PluginDescriptorInputObserver`, `PluginPackageResolution`,
-`WitnessedLoadAnswers`, `hashPluginBuildEnvironment`), removing host inputs listed twice, descriptor-input ancestor
-walks on every missing resolution candidate, per-directory realpaths of a non-bundled `GOROOT`, witness validation
-re-reading toolchain paths per directory, and probing the nearest `package.json` twice per ancestor, while sharing
-nothing across a load, a retry or a watch baseline. A plugin source or executable in a Nix store path proves its
-recorded content digest by the store path and its top directory's identity
-([samchon/ttsc#1902](https://github.com/samchon/ttsc/pull/1902)): a valid store path is immutable, and the store's
-volume, where ttsc cannot mint a clock reference, otherwise made every launch read the whole declared compiler source.
-Last, a one-shot `--noEmit` check (`TTSC_BATCH=1`, an effective `noEmit`) computes its diagnostics on the compiler's
-checker pool, as `tsc` does, while every type a transform or plugin reads still comes from `checkers[0]`
-([samchon/ttsc#1907](https://github.com/samchon/ttsc/pull/1907)); every other Program, a resident Session and any load
-that emits, stays on one checker, and a pooled Program refuses the emits that read a file's own checker. A host input
-that `lstat` finds missing is recorded as unresolved without a realpath walk
-([samchon/ttsc#1913](https://github.com/samchon/ttsc/pull/1913)): module-resolution candidates, every extension
-permutation of each specifier, are host inputs so that a file appearing there re-keys the load, and most of them never
-exist. The plugin build-environment record no longer keys on the per-invocation variables a jobserver, direnv or cowshed
-set (`MAKEFLAGS`, `CARGO_MAKEFLAGS`, `COWSHED_INSTALL_OBSERVED`, `DIRENV_DIFF`, `DIRENV_WATCHES`, `OLDPWD`, `SHLVL`;
-[samchon/ttsc#1912](https://github.com/samchon/ttsc/pull/1912)), so a warm launch replays it instead of running the Go
-tool again. A non-empty `NODE_OPTIONS` no longer turns off the descriptor-answer and capability caches when every
-`--require` target in it is listed in `TTSC_CACHE_TRUSTED_PRELOADS`
-([samchon/ttsc#1914](https://github.com/samchon/ttsc/pull/1914)): ttsc walks each listed preload's module graph through
-`module.children`, records its files as inputs of a descriptor answer and digests them into the capability keys, and
-whoever lists a preload vouches for everything it does beyond that graph. An unlisted preload still refuses those caches
-through their keys, and leaves a fresh evaluation's input observation complete, as upstream merged it: a consumer that
-reads an incomplete observation as an unobservable host input (`@ttsc/unplugin`'s freshness proof) then refused every
-Vite build under a sandbox's port-0 preload. A descriptor evaluator loads the build chain only when it compiles a
-TypeScript source ([samchon/ttsc#1915](https://github.com/samchon/ttsc/pull/1915)), so a `.cjs` descriptor starts 28
-modules instead of 251. A warm launch proves an absent resolution candidate with one lstat, resolves each ancestor
-directory once per load phase, and mints its temporary clock reference only when a proof needs one
-([samchon/ttsc#1916](https://github.com/samchon/ttsc/pull/1916)).
+- A plugin source or executable in a Nix store path proves its recorded content digest by the store path and its top
+  directory's identity ([samchon/ttsc#1902](https://github.com/samchon/ttsc/pull/1902)): a valid store path is
+  immutable, and the Nix store's separate volume, where ttsc cannot mint a clock reference, otherwise makes every launch
+  re-read the whole declared compiler source (`TTSC_TSGO_SOURCE`, ~5,300 files / 53 MB).
+- `runtimeBuildEnvironment.unkeyed` unconditionally excludes the per-invocation variables a jobserver, direnv or cowshed
+  sets (`MAKEFLAGS`, `CARGO_MAKEFLAGS`, `COWSHED_INSTALL_OBSERVED`, `DIRENV_DIFF`, `DIRENV_WATCHES`, `OLDPWD`, `SHLVL`;
+  [samchon/ttsc#1912](https://github.com/samchon/ttsc/pull/1912)), covering both Go build-environment records and
+  descriptor-evaluation keys without requiring an opt-in flag.
 
 The patch adds `TtscCompiler.downloadPluginModules()` for a consumer that builds its plugins offline later. Every source
 plugin that `prepare()` would build is loaded, keyed and given the same generated Go workspace (`loadProjectPlugins`

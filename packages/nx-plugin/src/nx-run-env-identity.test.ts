@@ -8,7 +8,7 @@ import { fixtureNxEnv, withNxFixture } from './__tests__/fixture-nx-env.js';
 import { RESERVATIONS_ENV, RESERVATIONS_UNSERVED_ENV } from './executors/bounded-exec/mbx-reservations.js';
 
 /**
- * Guards the run-environment hunk of `patches/nx@24.0.6.patch` in `daemon-environment.js` (`patches/README.md`, "A
+ * Guards the run-environment hunk of `patches/nx@24.1.1.patch` in `daemon-environment.js` (`patches/README.md`, "A
  * run's reservation endpoint is no graph identity"). Per-job cowshed/mbx scheduling variables, a run's reservation
  * endpoint, and task-process variables (`BOUNDED_EXEC_*`, runner thread caps, Nx task-invocation markers,
  * `DEVENV_TASK_FILE`) differ between clients while no graph plugin reads them. Leaving them out of

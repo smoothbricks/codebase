@@ -1544,6 +1544,87 @@ index 889d79686b3b8a830e69695f8370e36d109e50b6..0fc1166d503630090b48ab54809d06d8
  const CompilerDiagnostics_1 = require("./CompilerDiagnostics");
  /**
   * Normalise a raw spawn result into a `TtscBuildResult`.
+diff --git a/lib/compiler/internal/build/runtimeBuildEnvironment.d.ts b/lib/compiler/internal/build/runtimeBuildEnvironment.d.ts
+index 2765fdc7b9cade345b87f8a8814053f946ea3720..735684c1d4805347bc8b44f7a73d0986213205e6 100644
+--- a/lib/compiler/internal/build/runtimeBuildEnvironment.d.ts
++++ b/lib/compiler/internal/build/runtimeBuildEnvironment.d.ts
+@@ -61,10 +61,15 @@ export declare function runtimeBuildEnvironment(env: NodeJS.ProcessEnv): [string
+  */
+ export declare namespace runtimeBuildEnvironment {
+     /**
+-     * Whether `name` is one of ttsc's own variables that no build reads: a
+-     * per-run `TTSX_RUNTIME_` channel, which names one run's directories, or a
+-     * reporting switch, `TTSC_EXPLAIN_CACHE` or `TTSC_E2E_TRACE`, which only
+-     * makes a build describe itself.
++     * Whether `name` is a per-launch variable that no compile, Go or cgo build
++     * reads:
++     *
++     * - `TTSX_RUNTIME_*`: per-run channels naming one run's directories;
++     * - `TTSC_EXPLAIN_CACHE`, `TTSC_E2E_TRACE`: reporting switches;
++     * - `MAKEFLAGS`, `CARGO_MAKEFLAGS`: per-launch jobserver FIFO flags;
++     * - `COWSHED_INSTALL_OBSERVED`: per-launch cowshed observation state;
++     * - `DIRENV_DIFF`, `DIRENV_WATCHES`: per-launch direnv shell state;
++     * - `OLDPWD`, `SHLVL`: per-launch POSIX shell session state.
+      *
+      * @param name Variable name, matched case-insensitively on Windows.
+      */
+diff --git a/lib/compiler/internal/build/runtimeBuildEnvironment.js b/lib/compiler/internal/build/runtimeBuildEnvironment.js
+index fc1b3a3d9e4047de3cf32bf696a26940c03bc976..0942917d4c2d8deb8e128a0a07eb64a27e2b93dd 100644
+--- a/lib/compiler/internal/build/runtimeBuildEnvironment.js
++++ b/lib/compiler/internal/build/runtimeBuildEnvironment.js
+@@ -95,10 +95,15 @@ function runtimeBuildEnvironment(env) {
+  */
+ (function (runtimeBuildEnvironment) {
+     /**
+-     * Whether `name` is one of ttsc's own variables that no build reads: a
+-     * per-run `TTSX_RUNTIME_` channel, which names one run's directories, or a
+-     * reporting switch, `TTSC_EXPLAIN_CACHE` or `TTSC_E2E_TRACE`, which only
+-     * makes a build describe itself.
++     * Whether `name` is a per-launch variable that no compile, Go or cgo build
++     * reads:
++     *
++     * - `TTSX_RUNTIME_*`: per-run channels naming one run's directories;
++     * - `TTSC_EXPLAIN_CACHE`, `TTSC_E2E_TRACE`: reporting switches;
++     * - `MAKEFLAGS`, `CARGO_MAKEFLAGS`: per-launch jobserver FIFO flags;
++     * - `COWSHED_INSTALL_OBSERVED`: per-launch cowshed observation state;
++     * - `DIRENV_DIFF`, `DIRENV_WATCHES`: per-launch direnv shell state;
++     * - `OLDPWD`, `SHLVL`: per-launch POSIX shell session state.
+      *
+      * @param name Variable name, matched case-insensitively on Windows.
+      */
+@@ -106,8 +111,28 @@ function runtimeBuildEnvironment(env) {
+         return UNKEYED.test(name);
+     }
+     runtimeBuildEnvironment.unkeyed = unkeyed;
+-    const UNKEYED = process.platform === "win32"
+-        ? /^(?:TTSX_RUNTIME_.*|TTSC_EXPLAIN_CACHE|TTSC_E2E_TRACE)$/i
+-        : /^(?:TTSX_RUNTIME_.*|TTSC_EXPLAIN_CACHE|TTSC_E2E_TRACE)$/;
++    const UNKEYED_NAMES = [
++        // Per-run ttsx channels naming one run's directories.
++        "TTSX_RUNTIME_.*",
++        // Reporting switches that only make a build describe itself.
++        "TTSC_EXPLAIN_CACHE",
++        "TTSC_E2E_TRACE",
++        // Make and Cargo jobserver flags carrying a per-invocation FIFO path; Go
++        // and cgo builds never read them.
++        "MAKEFLAGS",
++        "CARGO_MAKEFLAGS",
++        // Cowshed per-invocation observation state; Go and cgo builds never read
++        // it.
++        "COWSHED_INSTALL_OBSERVED",
++        // direnv per-invocation serialized diff and watch state; Go and cgo builds
++        // never read them.
++        "DIRENV_DIFF",
++        "DIRENV_WATCHES",
++        // POSIX shell previous directory and nesting counter; Go and cgo builds
++        // never read them.
++        "OLDPWD",
++        "SHLVL",
++    ];
++    const UNKEYED = new RegExp(`^(?:${UNKEYED_NAMES.join("|")})$`, process.platform === "win32" ? "i" : "");
+ })(runtimeBuildEnvironment || (exports.runtimeBuildEnvironment = runtimeBuildEnvironment = {}));
+ //# sourceMappingURL=runtimeBuildEnvironment.js.map
+\ No newline at end of file
 diff --git a/lib/compiler/internal/captureProcessOutput.js b/lib/compiler/internal/captureProcessOutput.js
 index 5bd767f9e44ef8c4a5d6fab071dc95501bca7df8..ee9194071cd96a642c30bfe6e08465942e7d989c 100644
 --- a/lib/compiler/internal/captureProcessOutput.js
@@ -2112,6 +2193,160 @@ index ffafc3d7d8d41d80a5b33318a2ac913390899cc9..c5fe133547d79db6940e59e80ae62386
          worker = created;
          const retire = () => {
              if (worker === created)
+diff --git a/lib/plugin/internal/source/PluginContentIdentities.d.ts b/lib/plugin/internal/source/PluginContentIdentities.d.ts
+index 3d0d457f8ee6bd06f1949cf3e91d0e40363cc077..9e9b0a5e142b677529b1895dcccd642910959e92 100644
+--- a/lib/plugin/internal/source/PluginContentIdentities.d.ts
++++ b/lib/plugin/internal/source/PluginContentIdentities.d.ts
+@@ -27,8 +27,19 @@ import type { IPluginSourceListing } from "./IPluginSourceListing";
+  * an ordinary process.
+  *
+  * Content is read when a device has no reference, a stamp is not separable, or
+- * an observation or record cannot qualify. A package store path and a read-only
+- * directory mode establish no authority over descendant contents.
++ * an observation or record cannot qualify.
++ *
++ * A valid Nix store path is immutable: Nix never changes its content in place,
++ * and replacing it deletes and recreates its top directory, giving that
++ * directory a new inode and change time. For populations confined to their
++ * subject (`plugin-source` and `executable`), a subject whose real path lies
++ * inside a direct child of the store root (`NIX_STORE_DIR` or `/nix/store`)
++ * named with a 32-character Nix base32 hash, whose top directory has no write
++ * bits and is owned by the store root's owner, is observed from its store path,
++ * real path, and top directory's device, inode and change time without walking
++ * the population or needing a clock reference on the store volume. Any other
++ * case, including unconfined populations such as `goroot`, falls back to the
++ * normal metadata observation or content reader.
+  *
+  * Records live in single-file cache parts (`SourceBuildCacheLayout`), so the
+  * opportunistic collector ages them out and `ttsc clean` removes them. Their
+@@ -73,6 +84,11 @@ export declare namespace PluginContentIdentities {
+         readonly listings: ReadonlySet<bigint>;
+         /** Ttsc package version entering every record identity. */
+         readonly version: string;
++        /** Verified Nix store root (`NIX_STORE_DIR` or `/nix/store`) and its owner uid, when present. */
++        readonly nixStore?: {
++            readonly root: string;
++            readonly uid: bigint;
++        };
+     }
+     /**
+      * One population's metadata signature and whether every stamp in it is
+diff --git a/lib/plugin/internal/source/PluginContentIdentities.js b/lib/plugin/internal/source/PluginContentIdentities.js
+index ca8a2fceb10613aa85a4e7230a74fb02156e0a6a..73d3bf753da38ff583558ebd5f4d520bbb18a15d 100644
+--- a/lib/plugin/internal/source/PluginContentIdentities.js
++++ b/lib/plugin/internal/source/PluginContentIdentities.js
+@@ -45,8 +45,19 @@ const ttscPackageVersion_1 = require("./ttscPackageVersion");
+  * an ordinary process.
+  *
+  * Content is read when a device has no reference, a stamp is not separable, or
+- * an observation or record cannot qualify. A package store path and a read-only
+- * directory mode establish no authority over descendant contents.
++ * an observation or record cannot qualify.
++ *
++ * A valid Nix store path is immutable: Nix never changes its content in place,
++ * and replacing it deletes and recreates its top directory, giving that
++ * directory a new inode and change time. For populations confined to their
++ * subject (`plugin-source` and `executable`), a subject whose real path lies
++ * inside a direct child of the store root (`NIX_STORE_DIR` or `/nix/store`)
++ * named with a 32-character Nix base32 hash, whose top directory has no write
++ * bits and is owned by the store root's owner, is observed from its store path,
++ * real path, and top directory's device, inode and change time without walking
++ * the population or needing a clock reference on the store volume. Any other
++ * case, including unconfined populations such as `goroot`, falls back to the
++ * normal metadata observation or content reader.
+  *
+  * Records live in single-file cache parts (`SourceBuildCacheLayout`), so the
+  * opportunistic collector ages them out and `ttsc clean` removes them. Their
+@@ -156,6 +167,7 @@ var PluginContentIdentities;
+                 references,
+                 listings,
+                 version: (0, ttscPackageVersion_1.ttscPackageVersion)(),
++                nixStore: resolveNixStore(props.env),
+             };
+             temporaryMinters.set(store, ensureTemporary);
+             return store;
+@@ -244,7 +256,8 @@ var PluginContentIdentities;
+             return read();
+         const file = recordFile(store, kind, subject);
+         const known = readRecord(file);
+-        const before = observe(store.references, known?.listing);
++        const before = nixStoreObservation(store, kind, subject) ??
++            observe(store.references, known?.listing);
+         if (before?.separable === true) {
+             if (known !== undefined &&
+                 known.signature === before.signature &&
+@@ -280,7 +293,8 @@ var PluginContentIdentities;
+         // On a miss, a listing borrowed from disk cannot supply both sides of
+         // publication. Confirm its population with a fresh walk.
+         const after = before?.separable === true
+-            ? observe(store.references, before.listing === known?.listing ? undefined : before.listing)
++            ? (nixStoreObservation(store, kind, subject) ??
++                observe(store.references, before.listing === known?.listing ? undefined : before.listing))
+             : undefined;
+         const recorded = before?.separable === true &&
+             after?.separable === true &&
+@@ -612,6 +626,61 @@ var PluginContentIdentities;
+     const FORMAT = "ttsc-content-identity-v1";
+     /** Directory below the system temporary directory that holds its probes. */
+     const TEMPORARY_REFERENCE_DIRNAME = "ttsc-clock-references";
++    /**
++     * Population kinds whose content cannot reach outside the subject via links,
++     * so an immutable Nix store path can stand for the population. `goroot` is
++     * excluded because `walkGoRootIdentity` follows symlinks.
++     */
++    const NIX_STORE_CONFINED_KINDS = new Set([
++        "plugin-source",
++        "executable",
++    ]);
++    /** Direct child of a Nix store root: 32 Nix base32 characters, `-`, name. */
++    const NIX_STORE_PATH_NAME = /^[0-9a-df-np-sv-z]{32}-.+$/;
++    function resolveNixStore(env) {
++        if (typeof process.getuid !== "function")
++            return undefined;
++        try {
++            const configured = SidecarEnvironment_1.SidecarEnvironment.read(env, "NIX_STORE_DIR");
++            const root = node_fs_1.default.realpathSync.native(configured || "/nix/store");
++            const stats = node_fs_1.default.lstatSync(root, { bigint: true });
++            return stats.isDirectory() ? { root, uid: stats.uid } : undefined;
++        }
++        catch {
++            return undefined;
++        }
++    }
++    function nixStoreObservation(store, kind, subject) {
++        const nixStore = store.nixStore;
++        if (nixStore === undefined || !NIX_STORE_CONFINED_KINDS.has(kind))
++            return undefined;
++        try {
++            const realSubject = node_fs_1.default.realpathSync.native(subject);
++            const relative = node_path_1.default.relative(nixStore.root, realSubject);
++            if (relative === "" ||
++                relative === ".." ||
++                relative.startsWith(`..${node_path_1.default.sep}`) ||
++                node_path_1.default.isAbsolute(relative))
++                return undefined;
++            const sepIndex = relative.indexOf(node_path_1.default.sep);
++            const entryName = sepIndex === -1 ? relative : relative.slice(0, sepIndex);
++            if (!NIX_STORE_PATH_NAME.test(entryName))
++                return undefined;
++            const storePath = node_path_1.default.join(nixStore.root, entryName);
++            const stats = node_fs_1.default.lstatSync(storePath, { bigint: true });
++            if (!stats.isDirectory() ||
++                (stats.mode & 146n) !== 0n ||
++                stats.uid !== nixStore.uid)
++                return undefined;
++            return {
++                separable: true,
++                signature: `nix-store:${stats.dev}:${stats.ino}:${stats.ctimeNs}:${JSON.stringify([storePath, realSubject])}`,
++            };
++        }
++        catch {
++            return undefined;
++        }
++    }
+     /** Per-store lazy temporary-volume minters, released when the store drops. */
+     const temporaryMinters = new WeakMap();
+     // The temporary-volume reference lives in one directory reused by every
 diff --git a/lib/plugin/internal/source/SourcePluginWorkspace.d.ts b/lib/plugin/internal/source/SourcePluginWorkspace.d.ts
 index 01f0b5e68400b2166e5b0f41608c46e69cd34924..3dff366e68c08042368b93f9675ad10933661f24 100644
 --- a/lib/plugin/internal/source/SourcePluginWorkspace.d.ts

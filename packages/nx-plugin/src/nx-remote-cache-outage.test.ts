@@ -35,8 +35,13 @@ const packageRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 const repoRoot = dirname(dirname(packageRoot));
 const nxEntry = join(repoRoot, 'node_modules', '.bin', 'nx');
 
-/** The native client's messages for a server that never answered (`native/cache/errors.rs`, `http_remote_cache.rs`). */
-const UNREACHABLE = ['Failed to send request: ', 'Failed to read remote cache response body: '] as const;
+/** The native client's messages for a server that never answered or timed out (`native/cache/errors.rs`). */
+const UNREACHABLE = [
+  'Failed to send request: ',
+  'Failed to read remote cache response body: ',
+  'Timed out downloading from the remote cache: ',
+  'Timed out uploading to the remote cache: ',
+] as const;
 /** What else the native client rejects with: configuration, archive and disk failures, which are not outages. */
 const NATIVE_FATAL = [
   'Unauthorized: token rejected',
@@ -108,7 +113,7 @@ describe('the outage decision', () => {
           `The remote cache server could not serve this request: Response status: ${status} ${reason}`,
         );
         expect(settleRemoteCacheRequest({ kind: 'rejected', error: transient }).kind).toBe(
-          status >= 500 || status === 429 ? 'outage' : 'fatal',
+          status >= 500 || status === 429 || status === 408 ? 'outage' : 'fatal',
         );
       }),
     );

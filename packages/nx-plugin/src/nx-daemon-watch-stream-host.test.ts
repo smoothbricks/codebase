@@ -6,7 +6,7 @@ import { DAEMON_GLOB_PLUGIN, fixtureNxEnv, type NxFixture, withNxFixture } from 
 import { whenChanged } from './__tests__/path-change.js';
 
 /**
- * Guards the watch-probe hunk of `patches/nx@24.0.6.patch` (`daemon/server/file-watching/watch-probe.js`). A daemon's
+ * Guards the watch-probe hunk of `patches/nx@24.1.1.patch` (`daemon/server/file-watching/watch-probe.js`). A daemon's
  * file watch can stop delivering without a word: an FSEventStream that fseventsd stopped serving (a restarted
  * fseventsd, a stream that never started) reports nothing, and Nx 24's watch settles by time, not by an event it waited
  * for (Nx 23.2.1's native watcher also dropped FSEvents' rescan flags; Nx 24 turns them into a rescan marker). The

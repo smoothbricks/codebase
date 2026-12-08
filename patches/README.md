@@ -306,24 +306,25 @@ same complete lifetime and atomic startup, retaining the regressions.
 
 ## A remote cache outage is a miss
 
-Nx's native self-hosted cache client (`HttpRemoteCache`, 23.2.1 and 24.0.3 alike) sets no timeout and rejects every
-transport failure with `Failed to send request: …`; the task runner awaits it unguarded, so an unreachable cache failed
-the whole run and a server that accepts and never answers held it forever. Measured 2026-10-22: every Nx run in the
-affected sheds exited 1 with `Failed to send request … http://127.0.0.1:<port>/nx/v1/cache/<hash>` while a host-wide
-APFS stall held the gateway's cache server. Cache downtime must never stop work (the owner's ruling, 2026-10-17;
-`specs/cowshed/05_gateway.md` "`/nx/v1/cache/{hash}`", `specs/cowshed/03_caches.md` "Nx accepted-task artifact
-service").
+Nx's native self-hosted cache client (`HttpRemoteCache`, 23.2.1 and 24.0.x) set no timeout and rejected every transport
+failure with `Failed to send request: …`; Nx 24.1.1 added longer per-request timeouts (10 s connect, 120 s / 600 s read)
+and per-task degradation for 408/429/5xx, but still retries and warns on every task during an outage. Measured
+2026-10-22: every Nx run in the affected sheds exited 1 with
+`Failed to send request … http://127.0.0.1:<port>/nx/v1/cache/<hash>` while a host-wide APFS stall held the gateway's
+cache server. Cache downtime must never stop work (the owner's ruling, 2026-10-17; `specs/cowshed/05_gateway.md`
+"`/nx/v1/cache/{hash}`", `specs/cowshed/03_caches.md` "Nx accepted-task artifact service").
 
-`getHttpCache` now wraps the native client in `RemoteCacheOutageGuard` (`tasks-runner/remote-cache-outage.js`). Its pure
-`settleRemoteCacheRequest` decides each settled request: an answer is used; a send or body-read failure, a 5xx status,
-or no result within `REMOTE_CACHE_ANSWER_WITHIN_MS` (90 s) is an outage; every other rejection (401, any other
-unexpected status, a damaged or unsafe archive, local disk) is rethrown unchanged and fails the run as before. The first
-outage prints one line naming the server, the request and the cause, and that process asks the server nothing more:
-every lookup misses and every store is skipped, so tasks run exactly as with no remote cache. The bound covers the whole
-native call (a store builds its archive inside it) and is longer than the gateway's own outage answer (connect 5 s plus
-response head 60 s), so it decides only when the server itself cannot answer. The guard takes its clock as an optional
-third constructor argument, a function returning the deadline for a bound: a promise that elapses and its release.
-`getHttpCache` passes none, so a run keeps its 90 s timer; a test passes a deadline it elapses itself.
+`getHttpCache` wraps the native client in `RemoteCacheOutageGuard` (`tasks-runner/remote-cache-outage.js`). Its pure
+`settleRemoteCacheRequest` decides each settled request: an answer is used; a send failure, native download/upload
+timeout, 408/429/5xx status, or no result within `REMOTE_CACHE_ANSWER_WITHIN_MS` (90 s) is an outage; every other
+rejection (401, any other unexpected status, an unsafe or damaged archive, local disk) is rethrown unchanged for Nx's
+caller to handle. The first outage prints one line naming the server, the request and the cause, and that process asks
+the server nothing more: every lookup misses and every store is skipped, so tasks run exactly as with no remote cache.
+The bound covers the whole native call (a store builds its archive inside it) and is longer than the gateway's own
+outage answer (connect 5 s plus response head 60 s), so it decides only when the server itself cannot answer. The guard
+takes its clock as an optional third constructor argument, a function returning the deadline for a bound: a promise that
+elapses and its release. `getHttpCache` passes none, so a run keeps its 90 s timer; a test passes a deadline it elapses
+itself.
 
 The native call the deadline overtook keeps running, unread, and a late lookup would still unpack its artifact into the
 directory it was given: over the entry the task wrote meanwhile, or while the task writes it. So a lookup never gets the
@@ -430,18 +431,14 @@ the workspace stays out of the external-node set. Normal nx-plugin test shards e
 activate the carried patch through the owning flow above; do not repair graph coverage by weakening a scope check or
 deleting a runtime input.
 
-## Bun patch bytes in external package keys
+## Bun patch bytes in external package keys (upstreamed in Nx 24.1.1)
 
-Bun's text lockfile records a patch path under the exact installed `package@version`, not its bytes. The live Bun node
-projection combines the selected patch bytes with the existing node integrity, including the unversioned and install
-aliases of that version. A path-only rename with identical bytes keeps the key. An unreadable selected patch refuses the
-graph, naming its path and package. Registrations for an uninstalled version read no file.
-
-The parser and default plugin's lock-text caches retain only lockfile facts. Live graph construction projects patch
-bytes on both cache hits and misses; historical lockfile parsing never reads the current checkout's patch files. The
-graph topology is unchanged. `builtOutputPackages` still replaces the hashes of packages keyed by their actual outputs.
-The nx-plugin regression `src/bun-patch-keys.test.ts` measures Nx's task and external-node keys in a live workspace on
-both publication routes. Drop the hunk when upstream keys the live patch bytes equivalently.
+Bun's text lockfile records a patch path under the exact installed `package@version`, not its bytes. Upstream Nx 24.1.1
+merged live Bun patch-file hashing (`getBunPatchFileHashes` in `bun-parser.js` folded into `lockFileHash` in
+`lock-file-snapshot.js` and applied across versioned, alias and hoisted nodes), so this hunk is no longer carried in
+`patches/nx@24.1.1.patch`. `packages/nx-plugin/src/built-output-packages.ts` calls `readLockFile` directly to inherit
+the same `bunPatchFileHashes` and `lockFileHash`, and `packages/nx-plugin/src/bun-patch-keys.test.ts` remains as the
+live regression guard across both publication routes.
 
 ## Dependency-graph resolution cache identity
 

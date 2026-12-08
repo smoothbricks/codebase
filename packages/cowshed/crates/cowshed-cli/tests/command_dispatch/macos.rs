@@ -3436,29 +3436,45 @@ fn clone_nx_store_entries(nx: &Path, bun_destination: &Path, requested: &[&str])
                 // `tsc -> ../typescript/bin/tsc`), otherwise the read-grant traversal hits a
                 // dangling entry.
                 let bin_dir = links.join(".bin");
-                if let Ok(items) = fs::read_dir(&bin_dir) {
-                    for item in items.flatten() {
-                        let bin_path = item.path();
-                        let Ok(target) = fs::read_link(&bin_path) else {
-                            continue;
-                        };
-                        let resolved = lexical_target(&bin_path, &target);
-                        if omitted
-                            .iter()
-                            .any(|peer| resolved.starts_with(links.join(peer)))
-                        {
-                            match fs::remove_file(&bin_path) {
-                                Ok(()) => {}
-                                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                                Err(error) => {
-                                    panic!(
-                                        "remove the omitted peer bin link {}: {error}",
-                                        bin_path.display()
-                                    )
+                match fs::read_dir(&bin_dir) {
+                    Ok(items) => {
+                        for item in items {
+                            let bin_path = item
+                                .unwrap_or_else(|error| {
+                                    panic!("read .bin entry in {}: {error}", bin_dir.display())
+                                })
+                                .path();
+                            let file_type = fs::symlink_metadata(&bin_path)
+                                .unwrap_or_else(|error| {
+                                    panic!("stat .bin entry {}: {error}", bin_path.display())
+                                })
+                                .file_type();
+                            if !file_type.is_symlink() {
+                                continue;
+                            }
+                            let target = fs::read_link(&bin_path).unwrap_or_else(|error| {
+                                panic!("read .bin link {}: {error}", bin_path.display())
+                            });
+                            let resolved = lexical_target(&bin_path, &target);
+                            if omitted
+                                .iter()
+                                .any(|peer| resolved.starts_with(links.join(peer)))
+                            {
+                                match fs::remove_file(&bin_path) {
+                                    Ok(()) => {}
+                                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                                    Err(error) => {
+                                        panic!(
+                                            "remove the omitted peer bin link {}: {error}",
+                                            bin_path.display()
+                                        )
+                                    }
                                 }
                             }
                         }
                     }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => panic!("read .bin directory {}: {error}", bin_dir.display()),
                 }
             }
         }

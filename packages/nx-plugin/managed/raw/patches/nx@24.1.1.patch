@@ -6081,10 +6081,10 @@ index 0000000000000000000000000000000000000000..6a09eaddf12b558dbe78044e715e617f
 +}
 diff --git a/dist/src/tasks-runner/remote-cache-outage.js b/dist/src/tasks-runner/remote-cache-outage.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..14f303cdc19fdd9eb1c3747a6b131ccaf3a1f608
+index 0000000000000000000000000000000000000000..92fc9252bee9bd334e9244a9ba464309ded2d7f6
 --- /dev/null
 +++ b/dist/src/tasks-runner/remote-cache-outage.js
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,273 @@
 +"use strict";
 +Object.defineProperty(exports, "__esModule", { value: true });
 +exports.CostBoundRemoteCache = exports.RemoteCacheOutageGuard = exports.REMOTE_CACHE_ANSWER_WITHIN_MS = void 0;
@@ -6099,8 +6099,10 @@ index 0000000000000000000000000000000000000000..14f303cdc19fdd9eb1c3747a6b131cca
 +const logger_1 = require("../utils/logger");
 +/**
 + * How long one self-hosted remote cache request may go without a result
-+ * before the run goes on without the cache. The native client sets no timeout
-+ * of its own, so a server that accepts and never answers held the run forever.
++ * before the run goes on without the cache. Stock Nx 24.1's native client sets
++ * longer per-request read timeouts (120 s / 600 s) and retries transient errors
++ * per task; this guard bounds one call and latches on the first outage so the
++ * rest of the run skips the unreachable server instead of stalling every task.
 + * Cowshed's gateway answers a request whose backend does not answer within its
 + * connect (5 s) and response-head (60 s) bounds with its own audited miss
 + * (specs/cowshed/05_gateway.md, "Backend outage"); this bound is longer, so it
@@ -6110,17 +6112,24 @@ index 0000000000000000000000000000000000000000..14f303cdc19fdd9eb1c3747a6b131cca
 +exports.REMOTE_CACHE_ANSWER_WITHIN_MS = 90_000;
 +/**
 + * The native client's messages for a request no server answered or finished
-+ * (`native/cache/errors.rs` RequestError, `http_remote_cache.rs` body read).
++ * (`native/cache/errors.rs` RequestError / DownloadTimeout / UploadTimeout,
++ * plus pre-24.1 body-read errors).
 + */
-+const UNREACHABLE = ['Failed to send request: ', 'Failed to read remote cache response body: '];
-+/** A 5xx (or 429) status: the server answered that it cannot serve the cache now. */
-+const SERVER_ERROR = /^(?:Misconfigured remote cache endpoint: Unexpected response status: 5\d\d\b|The remote cache server could not serve this request: Response status: (?:429|5\d\d)\b)/;
++const UNREACHABLE = [
++    'Failed to send request: ',
++    'Failed to read remote cache response body: ',
++    'Timed out downloading from the remote cache: ',
++    'Timed out uploading to the remote cache: ',
++];
++/** A 408, 429 or 5xx status: the server answered that it cannot serve the cache now. */
++const SERVER_ERROR = /^(?:Misconfigured remote cache endpoint: Unexpected response status: 5\d\d\b|The remote cache server could not serve this request: Response status: (?:408|429|5\d\d)\b)/;
 +/**
 + * Decides what a settled remote cache request means for the run. An answer is
-+ * used; a request the server never answered, or answered with a server error,
-+ * is an outage, which the run reads as a miss or a skipped store; every other
-+ * rejection (credentials, a status that is misconfiguration, a damaged
-+ * archive, local disk) is returned unchanged to fail the run as before.
++ * used; a request the server never answered, timed out on, or answered with a
++ * transient server error (408/429/5xx) is an outage, which the run reads as a
++ * miss or a skipped store and latches for the rest of the run; every other
++ * rejection (credentials, a status that is misconfiguration, local disk, or an
++ * unsafe/damaged artifact) is returned unchanged for Nx's caller to handle.
 + */
 +function settleRemoteCacheRequest(settlement) {
 +    switch (settlement.kind) {

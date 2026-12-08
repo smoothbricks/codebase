@@ -1248,8 +1248,8 @@ unit's export.
    different graph refuses restoration and is reported, never expanded. Hash and restore dependencies before their
    consumers, using only successful entries in the adopted local Nx cache. The graph is stock Nx's internal one, shaped
    by the installed Nx version: the helper declares each version it was read against (23.2.1 lists a task's dependencies
-   by task id, 24.0.3 and 24.0.6 as edges naming the task in `id`) and refuses any other by name before it loads Nx, a
-   helper failure the land reports.
+   by task id, 24.0.3, 24.0.6 and 24.1.1 as edges naming the task in `id`) and refuses any other by name before it loads
+   Nx, a helper failure the land reports.
 
    Each recomputed hash must equal the source check's captured hash; a different input identity is a miss, never a
    different cached result silently substituted for the validated one. Declared outputs live on the source volume, so
