@@ -76,6 +76,12 @@ walkdir = "2"
 x509-parser = { version = "0.18", features = ["verify"] }
 zeroize = "1"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Static Linux musl CLIs and glibc-2.17 N-API addons built via cargo-zigbuild have no ambient
+# system libsqlite3; compile the bundled SQLite amalgamation statically on Linux while macOS
+# keeps linking /usr/lib/libsqlite3.dylib.
+libsqlite3-sys = { version = "0.35.0", features = ["bundled"] }
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 security-framework = "3"
 security-framework-sys = "2"

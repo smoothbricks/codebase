@@ -1,19 +1,25 @@
-//! The few SQLite calls cowshed makes against the system library macOS ships in `/usr/lib`: a
-//! fork holds SQLite's write lock on its target's Nx task databases across the clone and clears
-//! the running tasks its own copy names (16_build_volumes.md, "Fork" steps 3 and 4), and a test
-//! holds a database open in-process, as Nx or an index writer does. A crate would add a C build
-//! or a second copy of the library for a small FFI surface.
+//! The few SQLite calls cowshed makes against macOS's system library in `/usr/lib` and the
+//! bundled static `libsqlite3-sys` amalgamation on Linux (where shipped CLIs are static musl
+//! binaries and N-API addons target glibc 2.17 via `cargo-zigbuild`): a fork holds SQLite's write
+//! lock on its target's Nx task databases across the clone and clears the running tasks its own
+//! copy names (16_build_volumes.md, "Fork" steps 3 and 4), and a test holds a database open
+//! in-process, as Nx or an index writer does. On macOS a crate would add a C build or a second
+//! copy of the library for a small FFI surface.
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+#[cfg(target_os = "macos")]
+use std::ffi::c_char;
+use std::ffi::{CStr, CString, c_int, c_void};
 use std::io;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct Sqlite3 {
     _private: [u8; 0],
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 struct Sqlite3Stmt {
     _private: [u8; 0],
@@ -34,6 +40,7 @@ fn transient() -> Option<unsafe extern "C" fn(*mut c_void)> {
     Some(unsafe { std::mem::transmute::<isize, unsafe extern "C" fn(*mut c_void)>(-1) })
 }
 
+#[cfg(target_os = "macos")]
 #[link(name = "sqlite3")]
 unsafe extern "C" {
     fn sqlite3_open_v2(
@@ -69,6 +76,20 @@ unsafe extern "C" {
     fn sqlite3_reset(statement: *mut Sqlite3Stmt) -> c_int;
     fn sqlite3_finalize(statement: *mut Sqlite3Stmt) -> c_int;
     fn sqlite3_busy_timeout(database: *mut Sqlite3, milliseconds: c_int) -> c_int;
+}
+
+#[cfg(all(target_os = "linux", test))]
+use libsqlite3_sys::sqlite3_column_int64;
+#[cfg(target_os = "linux")]
+use libsqlite3_sys::{
+    sqlite3 as Sqlite3, sqlite3_bind_text, sqlite3_busy_timeout, sqlite3_column_bytes,
+    sqlite3_column_text, sqlite3_errmsg, sqlite3_extended_errcode, sqlite3_finalize,
+    sqlite3_open_v2, sqlite3_prepare_v2, sqlite3_reset, sqlite3_sql, sqlite3_step,
+    sqlite3_stmt as Sqlite3Stmt, sqlite3_system_errno,
+};
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn sqlite3_close_v2(database: *mut Sqlite3) -> c_int;
 }
 
 /// One open database. Closing it (on drop) releases every file it opened, the attached ones

@@ -20,7 +20,7 @@ pub mod link;
 pub mod managed_targets;
 pub mod migrate;
 pub mod nx;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) mod sqlite;
 
 use std::collections::BTreeMap;

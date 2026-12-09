@@ -6355,7 +6355,7 @@ mod tests {
         gone.iter().for_each(exact);
         scratch.release_all();
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn directory_owned_index_refresh_preserves_a_busy_holder_and_fixed_link() {
         use crate::build_volume::sqlite::Connection;
@@ -6424,7 +6424,7 @@ mod tests {
 
     /// A landing capture carries committed WAL rows and an open contributed cache's bytes,
     /// while the source's read transaction and open file still work.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn directory_seed_capture_preserves_open_contributed_caches() {
         use crate::build_volume::sqlite::Connection;
@@ -7066,7 +7066,7 @@ fn main() {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn directory_capture_refuses_an_open_nx_database_without_replacing_the_seed() {
         use crate::build_volume::sqlite::Connection;
@@ -7804,7 +7804,7 @@ fn main() {
     /// its outputs. A hash the target cached replays in the fork without a remote read or a rerun,
     /// and the target's task history orders the fork's first run. The fork's database names no
     /// task running in another checkout (Fork step 4), and the target keeps what it had.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[tokio::test]
     async fn directory_mbx_fork_inherits_nx_state_held_or_quiet() {
         let scratch = Scratch::data_directory("mbx-fork-nx");
@@ -8781,10 +8781,11 @@ fn main() {
             mbx_targets: None,
         };
         let db_path = |mount: &Path| mount.join("nx/workspace-data/task-v3.db");
-        // Stock Nx's two cache tables on macOS (where cowshed links SQLite, sqlite.rs:1-5),
-        // and distinct opaque bytes per side on Linux (where adoption never opens task databases),
-        // plus one cache entry each side ran: the target's "1", the landing workspace's "2".
-        #[cfg(target_os = "macos")]
+        // Stock Nx's two cache tables on macOS and Linux (where cowshed links SQLite,
+        // sqlite.rs:1-8), and distinct opaque bytes on platforms without SQLite (where adoption
+        // never opens task databases), plus one cache entry each side ran: the target's "1", the
+        // landing workspace's "2".
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let write_task_db = |mount: &Path, hash: &str| {
             use crate::build_volume::sqlite::Connection;
 
@@ -8816,7 +8817,7 @@ fn main() {
                 )
                 .unwrap();
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let write_task_db = |mount: &Path, hash: &str| {
             fs::write(db_path(mount), format!("task-db-{hash}")).unwrap();
         };
@@ -8861,7 +8862,7 @@ fn main() {
         drop(quiet);
         drop(locked);
         let linked = scratch.layout.linked(&main_checkout).unwrap();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         let indexed = {
             use crate::build_volume::sqlite::Connection;
 
@@ -8875,18 +8876,18 @@ fn main() {
             }
             hashes
         };
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         let adopted_db_bytes = fs::read(db_path(&landing)).unwrap();
         let copied = landing.join("nx/cache/1").exists();
         scratch.release_all();
         assert_eq!(linked, Some(topic), "the target adopted the landing volume");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert_eq!(
             indexed,
             vec!["2"],
             "the adopted volume indexes only its own entry"
         );
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         assert_eq!(
             adopted_db_bytes, b"task-db-2",
             "the adopted volume keeps only its own task database bytes"

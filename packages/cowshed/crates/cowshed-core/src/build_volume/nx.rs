@@ -462,7 +462,7 @@ pub fn hold_opens(
 /// each connection, which rolls its empty transaction back.
 #[must_use]
 pub struct Writes {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     _transactions: Vec<super::sqlite::Connection>,
 }
 
@@ -494,7 +494,7 @@ impl std::fmt::Display for WriteBusy {
 /// Take [`Writes`] on every task database of the volume rooted at `volume`, waiting up to
 /// `bound` for each as SQLite's busy timeout allows. A volume without Nx state opens nothing.
 /// One still locked at its bound is [`WriteBusy`], after letting go of the rest.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn hold_writes(
     census: &CensusScope,
     volume: &Path,
@@ -523,10 +523,10 @@ pub fn hold_writes(
     }))
 }
 
-/// [`hold_writes`] where cowshed links no SQLite: build volumes live on APFS (16_build_volumes.md,
-/// "Substrate"), so only the directory test substrate reaches this, and a task database there
-/// refuses rather than being cloned unguarded.
-#[cfg(not(target_os = "macos"))]
+/// [`hold_writes`] where cowshed links no SQLite: build volumes live on APFS or ZFS
+/// (16_build_volumes.md, "Substrate"), so only unsupported hosts reach this, and a task database
+/// there refuses rather than being cloned unguarded.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn hold_writes(
     _census: &CensusScope,
     volume: &Path,
@@ -544,7 +544,7 @@ pub fn hold_writes(
 /// `is_task_running`), and then shares that process instead of starting the fork's own
 /// continuous task (`tasks-runner/task-orchestrator.js`). A database without those tables, an
 /// empty one, holds none.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn forget_running_tasks(volume: &Path, state: &BuildVolumeState) -> io::Result<()> {
     for data in state.nx_workspace_data() {
         for database in task_databases_in(&volume.join(data))? {
@@ -568,19 +568,19 @@ pub fn forget_running_tasks(volume: &Path, state: &BuildVolumeState) -> io::Resu
 }
 
 /// [`forget_running_tasks`] where cowshed links no SQLite ([`hold_writes`]).
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn forget_running_tasks(volume: &Path, state: &BuildVolumeState) -> io::Result<()> {
     unlinked_sqlite(volume, state)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn unlinked_sqlite(volume: &Path, state: &BuildVolumeState) -> io::Result<()> {
     for data in state.nx_workspace_data() {
         if let Some(database) = task_databases_in(&volume.join(data))?.into_iter().next() {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 format!(
-                    "{} is an Nx task database, and cowshed links SQLite on macOS only",
+                    "{} is an Nx task database, and cowshed links SQLite on macOS and Linux only",
                     database.display()
                 ),
             ));
@@ -2678,7 +2678,7 @@ mod tests {
         fs::remove_dir_all(&next).unwrap();
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn task_database(root: &Path) -> (BuildVolumeState, PathBuf) {
         let database = root.join("nx/workspace-data/T-v6.db");
         fs::create_dir_all(database.parent().unwrap()).unwrap();
@@ -2698,7 +2698,7 @@ mod tests {
         (state(), database)
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn writer(database: &Path) -> super::super::sqlite::Connection {
         let connection = super::super::sqlite::Connection::open(database).unwrap();
         connection.busy_timeout(Duration::ZERO).unwrap();
@@ -2707,7 +2707,7 @@ mod tests {
 
     /// While a capture holds the task databases' write locks no other connection commits, as an
     /// Nx writer would, and once they are let go it does.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn held_writes_keep_every_other_writer_out_until_dropped() {
         let root = scratch("writes");
@@ -2732,7 +2732,7 @@ mod tests {
 
     /// A write lock another connection still holds at the bound is a busy capture naming the
     /// database and the processes that have it open, never a capture without it.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_write_lock_held_past_the_bound_names_the_database_and_its_holders() {
         let root = scratch("writes-busy");
@@ -2759,7 +2759,7 @@ mod tests {
 
     /// A project without Nx has no task database, so the capture takes no SQLite step: even a
     /// file SQLite could not read is never opened.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_volume_without_nx_state_opens_no_database() {
         let root = scratch("writes-none");
@@ -2780,7 +2780,7 @@ mod tests {
 
     /// A fork's own task database keeps its task history and names no running task: those name
     /// the source checkout's processes. A database without the tables is left as it is.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_forks_task_database_names_no_running_task() {
         let root = scratch("running-tasks");
