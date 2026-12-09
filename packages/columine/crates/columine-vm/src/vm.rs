@@ -643,8 +643,7 @@ pub(crate) struct UndoState {
     /// before the first write the journal did not record.
     overflowed: bool,
     /// The VM's one state-sized image buffer: the overflow shadow while
-    /// `overflowed`, otherwise the scratch copy capacity admission dry-runs a
-    /// batch on (10h tier 3). Sharing it means an overflow adds no resident
+    /// `overflowed`. Kept between windows, so an overflow adds no resident
     /// memory beyond the largest image the VM has already held.
     image: Vec<u8>,
     /// The window's sticky refusal: the memory could not back the journal's
@@ -658,6 +657,10 @@ pub(crate) struct UndoState {
     /// them, then the derived-facts flag, whose sequence is unused. Empty
     /// while no boundary is open.
     saved_marks: Vec<SavedMark>,
+    /// The change flags and write sequences a capacity dry run found, as
+    /// [`Self::saved_marks`] holds them, written back after its rollback:
+    /// an open change-flag boundary journals them only when it closes.
+    dry_marks: Vec<SavedMark>,
     reserved_entries: u32,
     capture_depth: u32,
     generation: u64,
@@ -1074,6 +1077,76 @@ impl UndoState {
         }
         self.reserved_entries -= (2 * slots + 1) as u32;
         self.saved_marks.clear();
+    }
+
+    /// Keep each slot's change flag and write sequence, then the derived-facts
+    /// flag, as `state` holds them, for [`Self::restore_marks`]. Memory that
+    /// cannot back them refuses before any write.
+    fn keep_marks(&mut self, state: &[u8]) -> Result<(), ErrorCode> {
+        let slots = state_num_slots(state);
+        self.dry_marks.clear();
+        if self.dry_marks.try_reserve(slots as usize + 1).is_err() {
+            return Err(ErrorCode::OutOfMemory);
+        }
+        self.dry_marks.extend((0..slots).map(|slot| {
+            let meta = slot_meta_base(slot);
+            SavedMark {
+                flag: state[(meta + SlotMetaOffset::CHANGE_FLAGS) as usize],
+                seq: bytes::read_u64(state, meta + SlotMetaOffset::WRITE_SEQ),
+            }
+        }));
+        self.dry_marks.push(SavedMark {
+            flag: state[StateHeaderOffset::DERIVED_FACTS_CHANGE_FLAG as usize],
+            seq: 0,
+        });
+        Ok(())
+    }
+
+    /// Write back the marks [`Self::keep_marks`] kept.
+    fn restore_marks(&self, state: &mut [u8]) {
+        let Some((facts, slots)) = self.dry_marks.split_last() else {
+            return;
+        };
+        for (slot, mark) in (0u32..).zip(slots) {
+            let meta = slot_meta_base(slot);
+            state[(meta + SlotMetaOffset::CHANGE_FLAGS) as usize] = mark.flag;
+            bytes::write_u64(state, meta + SlotMetaOffset::WRITE_SEQ, mark.seq);
+        }
+        state[StateHeaderOffset::DERIVED_FACTS_CHANGE_FLAG as usize] = facts.flag;
+    }
+
+    /// Roll back to a checkpoint, restoring the state: an overflowed window
+    /// first restores its shadow, then every record past the checkpoint is
+    /// replayed in reverse. The watch log is the caller's to settle.
+    fn rollback_to(&mut self, state: &mut [u8], checkpoint_pos: u32) -> Result<u32, ErrorCode> {
+        let size = u32::try_from(state.len()).map_err(|_| ErrorCode::InvalidState)?;
+        if checkpoint_pos > self.count() || (self.enabled && self.state_size != size) {
+            return Err(ErrorCode::InvalidState);
+        }
+        if self.overflowed {
+            debug_assert_eq!(self.image.len(), state.len());
+            state.copy_from_slice(&self.image);
+            self.overflowed = false;
+        }
+        let mut i = self.count();
+        while i > checkpoint_pos {
+            i -= 1;
+            let entry = self.entries[i as usize];
+            rollback_entry(state, &entry)?;
+        }
+        self.entries.truncate(checkpoint_pos as usize);
+        self.redo.truncate(checkpoint_pos as usize);
+        if self.delta_count > self.count() {
+            self.delta_count = self.count();
+        }
+        self.export_start = self.export_start.min(self.count());
+        self.export_count = self.export_count.min(self.count() - self.export_start);
+        // The rolled-back records were never before the export's end, so
+        // what stays exported is a prefix of what was serialized.
+        let exported = (self.export_count * FLAT_UNDO_ENTRY_SIZE) as usize;
+        self.export_undo.truncate(exported);
+        self.export_redo.truncate(exported);
+        Ok(size)
     }
 }
 
@@ -5213,12 +5286,63 @@ impl<I: KeyIndex> Vm<I> {
         .unwrap_or_else(|error| error as u32)
     }
 
-    /// Tier 3 of capacity admission: run the batch on a retained copy of the
-    /// state with the journal off and answer what it answered, or
-    /// `OutOfMemory` when the copy cannot be backed. Execution is
-    /// deterministic, so a batch this run admits runs the same way for real,
-    /// and one it refuses has written nothing to `state`.
+    /// Tier 3 of capacity admission (`specs/columine/12-capacity-dry-run.md`
+    /// §2): run the batch in place under a savepoint of the VM's journal, with
+    /// the change feed and the watch log suspended, roll `state` back to that
+    /// savepoint and answer what the run answered. Execution is deterministic,
+    /// so a batch this run admits runs the same way for real, and one it
+    /// refuses has written nothing to `state`. The journal records the bytes
+    /// the batch changed; no image is copied. A VM with no window open opens
+    /// one for the run. Inside an overflowed window no savepoint taken now can
+    /// be rolled back to, so there the batch runs on a copy
+    /// ([`Self::dry_run_on_copy`]).
     fn dry_run<S: InternBytes + ?Sized>(
+        &mut self,
+        state: &mut [u8],
+        code: &[u8],
+        batch: BatchColumns<'_>,
+        live: Option<&mut LiveColumns<'_, '_>>,
+        temporal: Option<Temporal<'_>>,
+        cx: &mut KeyCx<'_, I, S>,
+    ) -> u32 {
+        if self.undo.overflowed {
+            return self.dry_run_on_copy(state, code, batch, live, temporal, cx);
+        }
+        if let Err(error) = self.undo.keep_marks(state) {
+            return error as u32;
+        }
+        let private = !self.undo.enabled;
+        if private && let Err(error) = self.undo_enable(state) {
+            return error as u32;
+        }
+        let savepoint = self.undo.count();
+        // A refusal the run's own records meet ends with its rollback: the
+        // window keeps the refusal it held before.
+        let refused = self.undo.out_of_memory;
+        let armed = self.rec.suspend();
+        let result = if let Some(table) = temporal {
+            self.execute_temporal(false, state, table, batch, live, cx)
+        } else {
+            self.execute_ops(false, state, code, batch, live, cx)
+        };
+        self.rec.resume(armed);
+        let rolled_back = self.undo.rollback_to(state, savepoint);
+        self.undo.restore_marks(state);
+        self.undo.out_of_memory = refused;
+        if private {
+            self.undo_commit();
+        }
+        match rolled_back {
+            Ok(_) => result,
+            Err(error) => error as u32,
+        }
+    }
+
+    /// [`Self::dry_run`] inside an overflowed window: the batch runs on a copy
+    /// of `state` with the journal off, in storage of its own, since the VM's
+    /// image buffer holds the window's shadow. Memory that cannot back the
+    /// copy refuses with `OutOfMemory` before any write.
+    fn dry_run_on_copy<S: InternBytes + ?Sized>(
         &mut self,
         state: &[u8],
         code: &[u8],
@@ -5227,35 +5351,20 @@ impl<I: KeyIndex> Vm<I> {
         temporal: Option<Temporal<'_>>,
         cx: &mut KeyCx<'_, I, S>,
     ) -> u32 {
-        // The image is the journal's buffer: while the window is overflowed
-        // it is the shadow, so this batch's copy gets storage of its own.
-        let shadowed = self.undo.overflowed;
-        let mut image = if shadowed {
-            Vec::new()
-        } else {
-            core::mem::take(&mut self.undo.image)
-        };
-        image.clear();
-        // The image grows to the largest state this VM has held; memory that
-        // cannot back it refuses before any write, never an abort.
-        let result = if image.try_reserve(state.len()).is_err() {
-            OUT_OF_MEMORY
-        } else {
-            image.extend_from_slice(state);
-            let enabled = core::mem::replace(&mut self.undo.enabled, false);
-            let armed = self.rec.suspend();
-            let result = if let Some(table) = temporal {
-                self.execute_temporal(false, &mut image, table, batch, live, cx)
-            } else {
-                self.execute_ops(false, &mut image, code, batch, live, cx)
-            };
-            self.undo.enabled = enabled;
-            self.rec.resume(armed);
-            result
-        };
-        if !shadowed {
-            self.undo.image = image;
+        let mut image = Vec::new();
+        if image.try_reserve(state.len()).is_err() {
+            return OUT_OF_MEMORY;
         }
+        image.extend_from_slice(state);
+        let enabled = core::mem::replace(&mut self.undo.enabled, false);
+        let armed = self.rec.suspend();
+        let result = if let Some(table) = temporal {
+            self.execute_temporal(false, &mut image, table, batch, live, cx)
+        } else {
+            self.execute_ops(false, &mut image, code, batch, live, cx)
+        };
+        self.undo.enabled = enabled;
+        self.rec.resume(armed);
         result
     }
 
@@ -9074,35 +9183,7 @@ impl<I: KeyIndex> Vm<I> {
         state: &mut [u8],
         checkpoint_pos: u32,
     ) -> Result<u32, ErrorCode> {
-        let size = u32::try_from(state.len()).map_err(|_| ErrorCode::InvalidState)?;
-        let u = &mut self.undo;
-        if checkpoint_pos > u.count() || (u.enabled && u.state_size != size) {
-            return Err(ErrorCode::InvalidState);
-        }
-        if u.overflowed {
-            debug_assert_eq!(u.image.len(), state.len());
-            state.copy_from_slice(&u.image);
-            u.overflowed = false;
-        }
-        let mut i = u.count();
-        while i > checkpoint_pos {
-            i -= 1;
-            let entry = u.entries[i as usize];
-            rollback_entry(state, &entry)?;
-        }
-        let u = &mut self.undo;
-        u.entries.truncate(checkpoint_pos as usize);
-        u.redo.truncate(checkpoint_pos as usize);
-        if u.delta_count > u.count() {
-            u.delta_count = u.count();
-        }
-        u.export_start = u.export_start.min(u.count());
-        u.export_count = u.export_count.min(u.count() - u.export_start);
-        // The rolled-back records were never before the export's end, so
-        // what stays exported is a prefix of what was serialized.
-        let exported = (u.export_count * FLAT_UNDO_ENTRY_SIZE) as usize;
-        u.export_undo.truncate(exported);
-        u.export_redo.truncate(exported);
+        let size = self.undo.rollback_to(state, checkpoint_pos)?;
         self.rec.watch.settle(state);
         Ok(size)
     }

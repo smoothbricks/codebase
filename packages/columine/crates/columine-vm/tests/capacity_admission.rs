@@ -18,6 +18,7 @@ use columine_vm::bitmap_ops::{
     BitmapEnv, batch_bitmap_add, batch_bitmap_remove, get_bitmap_storage,
 };
 use columine_vm::capacity::CapacityCounts;
+use columine_vm::hashmap_ops::{CmpType, Strategy as MapStrategy};
 use columine_vm::hooks::NoVm;
 use columine_vm::meta::SlotMetaView;
 use columine_vm::nested::{outer_keys_offset, outer_ptrs_offset};
@@ -41,16 +42,36 @@ struct RefusingAllocator;
 
 thread_local! {
     static ALLOCATION_REFUSED: Cell<bool> = const { Cell::new(false) };
+    /// The largest allocation this thread made while watched; `None` while
+    /// unwatched.
+    static LARGEST_ALLOCATION: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 fn allocation_refused() -> bool {
     ALLOCATION_REFUSED.try_with(Cell::get).unwrap_or(false)
 }
 
+fn observe(size: usize) {
+    let _ = LARGEST_ALLOCATION.try_with(|largest| {
+        if let Some(seen) = largest.get() {
+            largest.set(Some(seen.max(size)));
+        }
+    });
+}
+
+/// Run `run` and answer the largest allocation it made on this thread.
+fn largest_allocation<T>(run: impl FnOnce() -> T) -> (T, usize) {
+    LARGEST_ALLOCATION.with(|largest| largest.set(Some(0)));
+    let result = run();
+    let largest = LARGEST_ALLOCATION.with(|largest| largest.replace(None));
+    (result, largest.unwrap_or(0))
+}
+
 // SAFETY: every call forwards the original pointer and layout to System; a
 // refused allocation returns null, which GlobalAlloc permits for any call.
 unsafe impl GlobalAlloc for RefusingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        observe(layout.size());
         if allocation_refused() {
             return core::ptr::null_mut();
         }
@@ -58,6 +79,7 @@ unsafe impl GlobalAlloc for RefusingAllocator {
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        observe(layout.size());
         if allocation_refused() {
             return core::ptr::null_mut();
         }
@@ -69,6 +91,7 @@ unsafe impl GlobalAlloc for RefusingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        observe(new_size);
         if allocation_refused() {
             return core::ptr::null_mut();
         }
@@ -1383,3 +1406,123 @@ fn tier_two_reads_the_program_it_decoded_once() {
         vm.capacity_counts()
     );
 }
+
+//#region smoo/columine!n/dry-run-copies-no-state
+// Tier 3 over an image far larger than its batch: slot 0 is
+// `map_program`'s map, slot 1 a map of declared capacity 32768 no batch
+// here touches.
+fn wide_map_program() -> Vec<u8> {
+    program(
+        2,
+        2,
+        &[
+            Opcode::SlotDef as u8,
+            0,
+            SlotType::HashMap as u8,
+            16,
+            0,
+            Opcode::SlotDef as u8,
+            1,
+            SlotType::HashMap as u8,
+            0,
+            0x80,
+        ],
+        &[Opcode::BatchMapUpsertLast as u8, 0, 0, 1],
+    )
+}
+
+/// `wide_map_program`'s image with 20 live keys in slot 0: room for 2 more,
+/// so a batch naming new keys more often than that is tier 3's to decide.
+fn wide_state(vm: &mut Vm, prog: &[u8]) -> Vec<u8> {
+    let mut state = init(prog);
+    assert_eq!(
+        OK,
+        upsert(vm, &mut state, prog, &(1..=20).collect::<Vec<_>>())
+    );
+    state
+}
+
+#[test]
+fn a_dry_run_copies_no_state_image() {
+    let prog = wide_map_program();
+    let fits: Vec<u32> = [100, 101].repeat(5);
+    let refused: Vec<u32> = [100, 101, 102].repeat(4);
+    for window in [false, true] {
+        for (keys, answer) in [(&fits, OK), (&refused, NEEDS_GROWTH)] {
+            let mut vm = Vm::default();
+            let mut state = wide_state(&mut vm, &prog);
+            let before = state.clone();
+            let tier3 = vm.capacity_counts().dry_run_fit + vm.capacity_counts().refused;
+            if window {
+                vm.undo_enable(&state).expect("window");
+            }
+            let (code, largest) = largest_allocation(|| upsert(&mut vm, &mut state, &prog, keys));
+            assert_eq!(answer, code, "window {window}, keys {keys:?}");
+            let counts = vm.capacity_counts();
+            assert_eq!(
+                tier3 + 1,
+                counts.dry_run_fit + counts.refused,
+                "tier 3 decided the batch"
+            );
+            assert!(
+                largest < state.len() / 2,
+                "window {window}: tier 3 allocated {largest} bytes over a {}-byte image",
+                state.len()
+            );
+            if answer == NEEDS_GROWTH {
+                assert_eq!(before, state, "a refused batch wrote state");
+            }
+            if window {
+                vm.undo_rollback(&mut state, 0).expect("rollback");
+                assert_eq!(before, state, "the window undoes the batch");
+                vm.undo_commit();
+            }
+        }
+    }
+}
+
+/// Inside an overflowed window tier 3 still runs on a copy: the same batch
+/// over the same image answers, writes and names its growth the same there
+/// as on the journal, with a window open or none.
+#[test]
+fn a_dry_run_on_the_journal_answers_as_one_on_a_copy() {
+    let prog = wide_map_program();
+    let filler: Vec<u32> = (1..=20_000).collect();
+    for keys in [[100, 101].repeat(5), [100, 101, 102].repeat(4)] {
+        let mut copied = Vm::default();
+        let mut on_copy = wide_state(&mut copied, &prog);
+        copied.undo_enable(&on_copy).expect("window");
+        assert_eq!(
+            ErrorCode::Ok,
+            copied.map_upsert(
+                MapStrategy::Last,
+                false,
+                &mut on_copy,
+                1,
+                &filler,
+                &filler,
+                None,
+                CmpType::U32,
+            )
+        );
+        assert!(
+            copied.undo_has_overflow(),
+            "the filler overflows the window"
+        );
+        let image = on_copy.clone();
+        let copy_code = upsert(&mut copied, &mut on_copy, &prog, &keys);
+        for window in [false, true] {
+            let mut journaled = Vm::default();
+            let mut on_journal = image.clone();
+            if window {
+                journaled.undo_enable(&on_journal).expect("window");
+            }
+            let journal_code = upsert(&mut journaled, &mut on_journal, &prog, &keys);
+            assert_eq!(copy_code, journal_code, "window {window}, keys {keys:?}");
+            assert_eq!(on_copy, on_journal, "window {window}, keys {keys:?}");
+            assert_eq!(copied.needs_growth_slot(), journaled.needs_growth_slot());
+            assert_eq!(copied.needs_growth_room(), journaled.needs_growth_room());
+        }
+    }
+}
+//#endregion smoo/columine!n/dry-run-copies-no-state
