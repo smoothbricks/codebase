@@ -3432,7 +3432,59 @@ diff --git a/dist/src/daemon/tmp-dir.js b/dist/src/daemon/tmp-dir.js
 index 400e96394bbef2f44ca626a1d9445bd539674068..f31f54daa6b87d595fdf6384778313e8f5b8ecaf 100644
 --- a/dist/src/daemon/tmp-dir.js
 +++ b/dist/src/daemon/tmp-dir.js
-@@ -224,20 +224,28 @@ function assertWithinBudget(details) {
+@@ -31,6 +31,7 @@ const native_1 = require("../native");
+ const nx_tmp_dir_1 = require("../utils/nx-tmp-dir");
+ const is_sandbox_1 = require("../utils/is-sandbox");
+ const workspace_root_1 = require("../utils/workspace-root");
++const owned_private_dir_1 = require("../utils/owned-private-dir");
+ /**
+  * Thrown when the socket dir resolves to a directory Nx will not accept.
+  * Invalid configuration, not a recoverable failure.
+@@ -125,7 +126,43 @@ function lazyLogger() {
+  * Report one resolution and hand back the socket path. The native side decides
+  * where it is and why; every sentence about it is written here.
+  */
++function resolveUsernsSocketDir(details) {
++    if (details.invalidReason ||
++        details.refusedConfiguredDir === undefined ||
++        process.platform === 'win32') {
++        return details;
++    }
++    let rootUid = 0;
++    try {
++        rootUid = (0, node_fs_1.statSync)('/').uid;
++    }
++    catch {
++        return details;
++    }
++    if (rootUid === 0) {
++        return details;
++    }
++    const configured = details.refusedConfiguredDir;
++    const ancestry = (0, owned_private_dir_1.ensureSafeAncestry)((0, path_1.dirname)(configured));
++    if (ancestry.status !== 'ok') {
++        return details;
++    }
++    const owned = (0, owned_private_dir_1.ensureOwnedPrivateDir)(configured);
++    if (owned.status !== 'ok') {
++        return details;
++    }
++    const socketPath = (0, path_1.join)(configured, (0, path_1.basename)(details.path));
++    const maxLen = process.platform === 'darwin' ? 103 : 107;
++    return {
++        path: socketPath,
++        dir: configured,
++        tooLong: Buffer.byteLength(socketPath) > maxLen,
++        usedWorkspaceFallback: false,
++        remedies: [],
++    };
++}
+ function adopt(details) {
++    details = resolveUsernsSocketDir(details);
+     if (details.invalidReason) {
+         throw new InvalidSocketDirConfigured(details.path, details.invalidReason);
+     }
+@@ -224,20 +261,28 @@ function assertWithinBudget(details) {
                  `The directory set in NX_SOCKET_DIR (${details.refusedConfiguredDir}) could not be used — see the warning above — so Nx fell back to a longer path.\nPoint NX_SOCKET_DIR at a short directory your user owns.`,
      ].join('\n'), cause === undefined ? undefined : { cause });
  }
@@ -3464,7 +3516,7 @@ index 400e96394bbef2f44ca626a1d9445bd539674068..f31f54daa6b87d595fdf6384778313e8
  }
  /**
   * Where the Nx Console socket lives, for whoever binds or connects to it.
-@@ -251,12 +259,12 @@ function getPluginSocketPath(id) {
+@@ -251,12 +296,12 @@ function getPluginSocketPath(id) {
   * load a workspace `.env` into a copy rather than into `process.env`
   */
  function getNxConsoleSocketPath(workspaceRootOverride, env) {
@@ -3475,7 +3527,7 @@ index 400e96394bbef2f44ca626a1d9445bd539674068..f31f54daa6b87d595fdf6384778313e8
      try {
          // The directory, not the socket: the daemon's whole per-run directory goes.
 -        (0, node_fs_1.rmSync)((0, native_1.resolveDaemonSocketPath)(workspace_root_1.workspaceRoot).dir, {
-+        (0, node_fs_1.rmSync)((0, native_1.resolveDaemonSocketPath)(workspace_root_1.workspaceRoot, process.env).dir, {
++        (0, node_fs_1.rmSync)(resolveUsernsSocketDir((0, native_1.resolveDaemonSocketPath)(workspace_root_1.workspaceRoot, process.env)).dir, {
              recursive: true,
              force: true,
          });
@@ -4897,6 +4949,57 @@ index 52ed463921ae6926e63544b5bbed83e144e53f21..808ae14f69cd416824abaa12fda72bfa
  }
  function setErrorTimeout(timeoutMs, errorMessage) {
      if (environment.NX_PLUGIN_NO_TIMEOUTS === 'true') {
+diff --git a/dist/src/project-graph/plugins/load-resolved-plugin.js b/dist/src/project-graph/plugins/load-resolved-plugin.js
+--- a/dist/src/project-graph/plugins/load-resolved-plugin.js
++++ b/dist/src/project-graph/plugins/load-resolved-plugin.js
+@@ -5,6 +5,39 @@ exports.bindPluginModule = bindPluginModule;
+ exports.importPluginModule = importPluginModule;
+ const loaded_nx_plugin_1 = require("./loaded-nx-plugin");
+ const handle_import_1 = require("../../utils/handle-import");
++const Module = require("node:module");
++const path_1 = require("node:path");
++let nxResolveHooked = false;
++function ensureSingleNxInstance() {
++    if (nxResolveHooked || typeof Module._resolveFilename !== 'function') {
++        return;
++    }
++    nxResolveHooked = true;
++    const nxPackageRoot = path_1.resolve(__dirname, '../../../..');
++    const nxNodeModules = path_1.dirname(nxPackageRoot);
++    const nxSubpathMarker = `${path_1.sep}node_modules${path_1.sep}nx${path_1.sep}`;
++    const origResolveFilename = Module._resolveFilename;
++    Module._resolveFilename = function (request, parent, isMain, options) {
++        if ((request === 'nx' || request.startsWith('nx/')) && !options?.paths) {
++            try {
++                return origResolveFilename.call(this, request, parent, isMain, {
++                    ...options,
++                    paths: [nxNodeModules],
++                });
++            }
++            catch { }
++        }
++        if (typeof request === 'string' &&
++            path_1.isAbsolute(request) &&
++            !request.startsWith(nxPackageRoot + path_1.sep)) {
++            const idx = request.lastIndexOf(nxSubpathMarker);
++            if (idx !== -1) {
++                request = path_1.join(nxPackageRoot, request.slice(idx + nxSubpathMarker.length));
++            }
++        }
++        return origResolveFilename.call(this, request, parent, isMain, options);
++    };
++}
+ async function loadResolvedNxPluginAsync(pluginConfiguration, pluginPath, name, index) {
+     return bindPluginModule(await importPluginModule(pluginPath), pluginConfiguration, name, index);
+ }
+@@ -22,6 +55,7 @@ function bindPluginModule(module, pluginConfiguration, name, index) {
+     return new loaded_nx_plugin_1.LoadedNxPlugin(plugin, pluginConfiguration, index);
+ }
+ async function importPluginModule(pluginPath) {
++    ensureSingleNxInstance();
+     const m = await (0, handle_import_1.handleImport)(pluginPath);
+     if (m.default &&
+         ('createNodes' in m.default ||
 diff --git a/dist/src/project-graph/plugins/loaded-nx-plugin.js b/dist/src/project-graph/plugins/loaded-nx-plugin.js
 index 8bd69071edcb7d6636cacc8e3ccf8f344eb3a275..a7754032d831d2b9bb8d4fee443ad63566b237c9 100644
 --- a/dist/src/project-graph/plugins/loaded-nx-plugin.js
@@ -7790,6 +7893,20 @@ index 1f39550300fb1a987604e1664f569fa0ed503884..e77d94e3ed4aac6b7d84bef2399fd364
 +    }
 +    return paths;
 +}
+diff --git a/dist/src/utils/cache-directory.js b/dist/src/utils/cache-directory.js
+--- a/dist/src/utils/cache-directory.js
++++ b/dist/src/utils/cache-directory.js
+@@ -48,6 +48,10 @@ function ensureTrustedConfiguredDir(dir, root, kind) {
+     try {
+         trusted.add((0, fs_1.statSync)(root).uid);
+     }
+     catch { }
++    try {
++        trusted.add((0, fs_1.statSync)('/').uid);
++    }
++    catch { }
+     // The path as written catches a symlink a peer could repoint; the canonical
+     // path catches the directories the symlinks lead to.
 diff --git a/dist/src/utils/installed-nx-version.js b/dist/src/utils/installed-nx-version.js
 index 15a5d36aa9116f7b5ddcadbbeca9dccb7cc7fe45..70cd1b78afb4c54e257c7eec99014a9b139c1293 100644
 --- a/dist/src/utils/installed-nx-version.js
@@ -7835,6 +7952,80 @@ index 15a5d36aa9116f7b5ddcadbbeca9dccb7cc7fe45..70cd1b78afb4c54e257c7eec99014a9b
      }
      catch {
          return null;
+diff --git a/dist/src/utils/owned-private-dir.js b/dist/src/utils/owned-private-dir.js
+--- a/dist/src/utils/owned-private-dir.js
++++ b/dist/src/utils/owned-private-dir.js
+@@ -152,6 +152,17 @@ function canonicalDir(dir) {
+  * below is not redundant with this one.
+  */
+ const S_ISVTX = 0o1000;
++function isRootUid(uid) {
++    if (uid === 0) {
++        return true;
++    }
++    try {
++        return uid === (0, node_fs_1.statSync)('/').uid;
++    }
++    catch {
++        return false;
++    }
++}
+ /**
+  * Whether a shared container is safe to keep an owner-only directory under.
+  *
+@@ -176,7 +187,7 @@ function isSafeSharedRoot(dir) {
+         }
+         if (typeof process.getuid === 'function' &&
+             stats.uid !== process.getuid() &&
+-            stats.uid !== 0) {
++            !isRootUid(stats.uid)) {
+             return deny({ kind: 'foreign-shared-container', dir, uid: stats.uid });
+         }
+         return !(stats.mode & 0o022) || !!(stats.mode & S_ISVTX)
+@@ -280,7 +291,7 @@ const MAX_LINKS = 40;
+  */
+ function isSafeAncestor(dir, stats) {
+     const ours = stats.uid === process.getuid();
+-    if (!ours && stats.uid !== 0) {
++    if (!ours && !isRootUid(stats.uid)) {
+         return { kind: 'foreign-ancestor', dir, uid: stats.uid };
+     }
+     const peerWrite = ours ? 0o002 : 0o022;
+@@ -355,7 +366,7 @@ function walkAncestry(dir, create) {
+             continue;
+         }
+         if (!stats.isSymbolicLink() ||
+-            (stats.uid !== process.getuid() && stats.uid !== 0) ||
++            (stats.uid !== process.getuid() && !isRootUid(stats.uid)) ||
+             ++links > MAX_LINKS) {
+             return notADirectory(next, stats);
+         }
+@@ -408,7 +419,7 @@ function isTrustedAncestorEntry(dir, name) {
+         if (!entry.isDirectory() && entry.nlink !== 1) {
+             return false;
+         }
+-        return entry.uid === process.getuid() || entry.uid === 0;
++        return entry.uid === process.getuid() || isRootUid(entry.uid);
+     }
+     catch {
+         return false;
+diff --git a/dist/src/utils/package-manager.js b/dist/src/utils/package-manager.js
+--- a/dist/src/utils/package-manager.js
++++ b/dist/src/utils/package-manager.js
+@@ -741,7 +741,12 @@ function privatePathRefusal(path, isLeaf) {
+         return `${path} could not be inspected${e?.code ? ` (${e.code})` : ''}`;
+     }
+     const uid = process.getuid();
+-    const trustedOwner = stats.uid === uid || (!isLeaf && stats.uid === 0);
++    let rootUid = 0;
++    try {
++        rootUid = (0, fs_1.statSync)('/').uid;
++    }
++    catch { }
++    const trustedOwner = stats.uid === uid || (!isLeaf && (stats.uid === 0 || stats.uid === rootUid));
+     if (stats.isSymbolicLink() && !isLeaf) {
+         return trustedOwner ? undefined : `${path} is owned by uid ${stats.uid}`;
+     }
 diff --git a/dist/src/utils/serializable-error.js b/dist/src/utils/serializable-error.js
 index a1454a531c930ded0fe9de7e219bda61bfba09b2..121a38294d442426bfb165ac46bcc76ccfb1089e 100644
 --- a/dist/src/utils/serializable-error.js
