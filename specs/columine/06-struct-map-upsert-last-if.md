@@ -61,10 +61,10 @@ A refused element mutates nothing: no bitset clearing, arena write, journal reco
 redo, the same `INSERTED` or `UPDATED` change flag, and the same change-feed entry.
 
 Capacity admission charges the destination like `0x80`. When its bounds cannot clear the batch, the dry run evaluates
-the predicates on a copy of the image and answers exactly. A `NEEDS_GROWTH` refusal therefore leaves the image as it
-was, the host grows the named slot and runs the batch again, and an element the predicate refuses never needs capacity.
-After warm-up, a bind into retained row storage and the batch's execution allocate nothing: the stored-row view borrows
-the image.
+the predicates and answers exactly ([capacity dry run](12-capacity-dry-run.md) §2). A `NEEDS_GROWTH` refusal therefore
+leaves the image as it was, the host grows the named slot and runs the batch again, and an element the predicate refuses
+never needs capacity. After warm-up, a bind into retained row storage and the batch's execution allocate nothing: the
+stored-row view borrows the image.
 
 ## 5. Behavioral acceptance
 

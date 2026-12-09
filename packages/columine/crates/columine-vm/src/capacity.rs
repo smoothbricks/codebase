@@ -16,9 +16,12 @@
 //!    arenas and list appends count their exact executions, and nested
 //!    containers their exact arena demand ([`crate::nested::batch_demand`]).
 //! 3. For anything still open (bitmap algebra past its bound, counts folds,
-//!    scatters routed by stored rows), the batch runs once on a retained copy
-//!    of the state with the journal off. The VM is deterministic, so that run
-//!    answers exactly; there is no second model of any opcode's capacity rule.
+//!    scatters routed by stored rows), the batch runs once in place under a
+//!    savepoint of the VM's journal and is rolled back
+//!    (`specs/columine/12-capacity-dry-run.md` §2); only where the journal
+//!    could not undo it without a copy does it run on one copy of the image.
+//!    The VM is deterministic, so that run answers exactly; there is no
+//!    second model of any opcode's capacity rule.
 //!
 //! Every bound is an upper bound on what execution can admit: removals and
 //! updates are never credited, and a key absent before the batch is counted

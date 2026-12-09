@@ -643,7 +643,8 @@ pub(crate) struct UndoState {
     /// before the first write the journal did not record.
     overflowed: bool,
     /// The VM's one state-sized image buffer: the overflow shadow while
-    /// `overflowed`. Kept between windows, so an overflow adds no resident
+    /// `overflowed`, otherwise the one copy a capacity dry run takes where the
+    /// journal could not undo it without one. Kept between windows, so an overflow adds no resident
     /// memory beyond the largest image the VM has already held.
     image: Vec<u8>,
     /// The window's sticky refusal: the memory could not back the journal's
@@ -661,6 +662,10 @@ pub(crate) struct UndoState {
     /// [`Self::saved_marks`] holds them, written back after its rollback:
     /// an open change-flag boundary journals them only when it closes.
     dry_marks: Vec<SavedMark>,
+    /// Whole images the journal and capacity admission copied since the VM
+    /// was made: an overflow's shadow, its rollback's restore, a dry run on a
+    /// copy.
+    image_copies: u64,
     reserved_entries: u32,
     capture_depth: u32,
     generation: u64,
@@ -713,6 +718,7 @@ impl UndoState {
             return self.refuse();
         }
         self.image.extend_from_slice(state);
+        self.image_copies += 1;
         self.overflowed = true;
         Ok(())
     }
@@ -1126,6 +1132,7 @@ impl UndoState {
         if self.overflowed {
             debug_assert_eq!(self.image.len(), state.len());
             state.copy_from_slice(&self.image);
+            self.image_copies += 1;
             self.overflowed = false;
         }
         let mut i = self.count();
@@ -5293,9 +5300,12 @@ impl<I: KeyIndex> Vm<I> {
     /// so a batch this run admits runs the same way for real, and one it
     /// refuses has written nothing to `state`. The journal records the bytes
     /// the batch changed; no image is copied. A VM with no window open opens
-    /// one for the run. Inside an overflowed window no savepoint taken now can
-    /// be rolled back to, so there the batch runs on a copy
-    /// ([`Self::dry_run_on_copy`]).
+    /// one for the run. Where no savepoint taken now can be rolled back to
+    /// without a copy (an overflowed window, or a batch whose row writes can
+    /// outrun the journal's remaining record budget, whose overflow would copy
+    /// the image into the shadow and its rollback copy it back) the batch runs
+    /// on a copy instead ([`Self::dry_run_on_copy`]), so a dry run copies the
+    /// image at most once.
     fn dry_run<S: InternBytes + ?Sized>(
         &mut self,
         state: &mut [u8],
@@ -5305,7 +5315,18 @@ impl<I: KeyIndex> Vm<I> {
         temporal: Option<Temporal<'_>>,
         cx: &mut KeyCx<'_, I, S>,
     ) -> u32 {
-        if self.undo.overflowed {
+        let remaining = if self.undo.enabled {
+            UNDO_CAPACITY
+                .saturating_sub(self.undo.count())
+                .saturating_sub(self.undo.reserved_entries)
+        } else {
+            UNDO_CAPACITY
+        };
+        let outruns = self
+            .capacity
+            .row_change_bound(batch.cols, batch.len)
+            .is_none_or(|bound| bound > remaining as usize);
+        if self.undo.overflowed || outruns {
             return self.dry_run_on_copy(state, code, batch, live, temporal, cx);
         }
         if let Err(error) = self.undo.keep_marks(state) {
@@ -5338,10 +5359,11 @@ impl<I: KeyIndex> Vm<I> {
         }
     }
 
-    /// [`Self::dry_run`] inside an overflowed window: the batch runs on a copy
-    /// of `state` with the journal off, in storage of its own, since the VM's
-    /// image buffer holds the window's shadow. Memory that cannot back the
-    /// copy refuses with `OutOfMemory` before any write.
+    /// [`Self::dry_run`] where the journal cannot undo it without a copy: the
+    /// batch runs on one copy of `state` with the journal off. The copy takes
+    /// the VM's image buffer, or storage of its own while that buffer holds
+    /// an overflowed window's shadow. Memory that cannot back the copy refuses
+    /// with `OutOfMemory` before any write.
     fn dry_run_on_copy<S: InternBytes + ?Sized>(
         &mut self,
         state: &[u8],
@@ -5351,11 +5373,21 @@ impl<I: KeyIndex> Vm<I> {
         temporal: Option<Temporal<'_>>,
         cx: &mut KeyCx<'_, I, S>,
     ) -> u32 {
-        let mut image = Vec::new();
+        let shadowed = self.undo.overflowed;
+        let mut image = if shadowed {
+            Vec::new()
+        } else {
+            core::mem::take(&mut self.undo.image)
+        };
+        image.clear();
         if image.try_reserve(state.len()).is_err() {
+            if !shadowed {
+                self.undo.image = image;
+            }
             return OUT_OF_MEMORY;
         }
         image.extend_from_slice(state);
+        self.undo.image_copies += 1;
         let enabled = core::mem::replace(&mut self.undo.enabled, false);
         let armed = self.rec.suspend();
         let result = if let Some(table) = temporal {
@@ -5365,6 +5397,9 @@ impl<I: KeyIndex> Vm<I> {
         };
         self.undo.enabled = enabled;
         self.rec.resume(armed);
+        if !shadowed {
+            self.undo.image = image;
+        }
         result
     }
 
@@ -9215,6 +9250,13 @@ impl<I: KeyIndex> Vm<I> {
     /// its writes are covered by the shadow, not by records.
     pub fn undo_has_overflow(&self) -> bool {
         self.undo.overflowed
+    }
+
+    /// How many whole state images this VM has copied since it was made: an
+    /// overflow's shadow, the restore of a shadow on rollback, and a capacity
+    /// dry run on a copy (`specs/columine/12-capacity-dry-run.md` §2).
+    pub fn image_copies(&self) -> u64 {
+        self.undo.image_copies
     }
 
     /// The open window's records in write order, each the bytes one write

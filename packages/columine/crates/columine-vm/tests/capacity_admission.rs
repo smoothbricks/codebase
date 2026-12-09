@@ -26,7 +26,8 @@ use columine_vm::state_init::{
     DEFAULT_ACCEPTED_PROGRAM_MAGICS, GrowthRoom, calculate_grown_state_size, calculate_state_size,
     init_state, validate_state,
 };
-use columine_vm::vm::{CheckedMap, Vm, f64s_as_bytes, u32s_as_bytes};
+use columine_vm::temporal::TEMPORAL_MAGIC;
+use columine_vm::vm::{CheckedMap, Vm, f64s_as_bytes, i64s_as_bytes, u32s_as_bytes};
 use proptest::prelude::*;
 
 const OK: u32 = ErrorCode::Ok as u32;
@@ -1481,16 +1482,194 @@ fn a_dry_run_copies_no_state_image() {
     }
 }
 
+/// `upsert` with the values given: an update writes only a value that changes.
+fn upsert_values(vm: &mut Vm, state: &mut [u8], prog: &[u8], keys: &[u32], vals: &[u32]) -> u32 {
+    vm.execute_batch(
+        state,
+        prog,
+        &[u32s_as_bytes(keys), u32s_as_bytes(vals)],
+        keys.len() as u32,
+    )
+}
+
+/// A batch over `wide_state`'s 20 keys whose row writes exceed the journal's
+/// whole record budget: 1,000 rounds of value updates of every live key, then
+/// `new` new keys named twice each. Room for 2 new keys decides it.
+fn over_budget(new: u32) -> (Vec<u32>, Vec<u32>) {
+    let mut keys: Vec<u32> = (1..=20).cycle().take(20_000).collect();
+    keys.extend((100..100 + new).flat_map(|key| [key, key]));
+    let vals = (1..=keys.len() as u32).collect();
+    (keys, vals)
+}
+
+#[test]
+fn an_over_budget_dry_run_copies_the_image_at_most_once() {
+    let prog = wide_map_program();
+    let (keys, vals) = over_budget(12);
+    for window in [false, true] {
+        let mut vm = Vm::default();
+        let mut state = wide_state(&mut vm, &prog);
+        let before = state.clone();
+        if window {
+            vm.undo_enable(&state).expect("window");
+        }
+        let copies = vm.image_copies();
+        assert_eq!(
+            NEEDS_GROWTH,
+            upsert_values(&mut vm, &mut state, &prog, &keys, &vals)
+        );
+        assert_eq!(1, vm.capacity_counts().refused, "tier 3 refused it");
+        assert_eq!(before, state, "a refused batch wrote state");
+        assert!(
+            vm.image_copies() - copies <= 1,
+            "window {window}: the dry run copied the image {} times",
+            vm.image_copies() - copies
+        );
+    }
+}
+
+#[test]
+fn a_dry_run_in_a_refused_window_answers_out_of_memory() {
+    let prog = wide_map_program();
+    let mut vm = Vm::default();
+    let mut state = wide_state(&mut vm, &prog);
+    let before = state.clone();
+    without_memory(|| vm.undo_enable(&state)).expect("a refused window opens");
+    assert_eq!(Some(ErrorCode::OutOfMemory), vm.undo_refusal());
+    for keys in [[100, 101].repeat(5), over_budget(2).0] {
+        let vals: Vec<u32> = (1..=keys.len() as u32).collect();
+        assert_eq!(
+            ErrorCode::OutOfMemory as u32,
+            upsert_values(&mut vm, &mut state, &prog, &keys, &vals)
+        );
+        assert_eq!(before, state, "nothing written");
+        assert_eq!(Some(ErrorCode::OutOfMemory), vm.undo_refusal());
+    }
+}
+
+/// `wide_map_program` with slot 0 a TTL map upserted by its latest
+/// timestamp under an event clock.
+fn ttl_wide_program() -> Vec<u8> {
+    let mut init = vec![
+        Opcode::SlotDef as u8,
+        0,
+        SlotType::HashMap as u8 | 0x10,
+        16,
+        0,
+    ];
+    init.extend(10.0f32.to_le_bytes());
+    init.extend(0.0f32.to_le_bytes());
+    init.extend([2, 0]);
+    init.extend([Opcode::SlotDef as u8, 1, SlotType::HashMap as u8, 0, 0x80]);
+    let mut prog = program(
+        2,
+        4,
+        &init,
+        &[
+            Opcode::BatchMapUpsertLatest as u8,
+            0,
+            0,
+            1,
+            2,
+            1,
+            Opcode::Halt as u8,
+        ],
+    );
+    prog.extend(TEMPORAL_MAGIC.to_le_bytes());
+    prog.extend(8u32.to_le_bytes());
+    prog.extend(3u32.to_le_bytes());
+    prog.extend(0u32.to_le_bytes());
+    prog
+}
+
+fn ttl_upsert(vm: &mut Vm, state: &mut [u8], prog: &[u8], keys: &[u32], at: f64) -> u32 {
+    let vals: Vec<u32> = keys.iter().map(|k| k * 10).collect();
+    let ts = vec![at; keys.len()];
+    let clock = vec![i64::MIN; keys.len()];
+    vm.execute_batch(
+        state,
+        prog,
+        &[
+            u32s_as_bytes(keys),
+            u32s_as_bytes(&vals),
+            f64s_as_bytes(&ts),
+            i64s_as_bytes(&clock),
+        ],
+        keys.len() as u32,
+    )
+}
+
+/// One tier-3 batch of the differential: a program, its image's 20 live
+/// keys, and the batch.
+enum TierThree {
+    Map { keys: Vec<u32>, vals: Vec<u32> },
+    Ttl { keys: Vec<u32> },
+}
+
+impl TierThree {
+    fn map(keys: Vec<u32>) -> Self {
+        let vals = keys.iter().map(|k| k * 10).collect();
+        Self::Map { keys, vals }
+    }
+
+    fn program(&self) -> Vec<u8> {
+        match self {
+            Self::Map { .. } => wide_map_program(),
+            Self::Ttl { .. } => ttl_wide_program(),
+        }
+    }
+
+    fn image(&self, vm: &mut Vm, prog: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Map { .. } => wide_state(vm, prog),
+            Self::Ttl { .. } => {
+                let mut state = init(prog);
+                let live: Vec<u32> = (1..=20).collect();
+                assert_eq!(OK, ttl_upsert(vm, &mut state, prog, &live, 100.0));
+                state
+            }
+        }
+    }
+
+    fn run(&self, vm: &mut Vm, state: &mut [u8], prog: &[u8]) -> u32 {
+        match self {
+            Self::Map { keys, vals } => upsert_values(vm, state, prog, keys, vals),
+            Self::Ttl { keys } => ttl_upsert(vm, state, prog, keys, 101.0),
+        }
+    }
+}
+
 /// Inside an overflowed window tier 3 still runs on a copy: the same batch
 /// over the same image answers, writes and names its growth the same there
-/// as on the journal, with a window open or none.
+/// as on the journal, with a window open or none: fitting and refused
+/// batches, ones whose writes overflow the journal, and a TTL batch.
 #[test]
 fn a_dry_run_on_the_journal_answers_as_one_on_a_copy() {
-    let prog = wide_map_program();
     let filler: Vec<u32> = (1..=20_000).collect();
-    for keys in [[100, 101].repeat(5), [100, 101, 102].repeat(4)] {
+    let (fits_over, fits_over_vals) = over_budget(2);
+    let (refused_over, refused_over_vals) = over_budget(12);
+    let batches = [
+        TierThree::map([100, 101].repeat(5)),
+        TierThree::map([100, 101, 102].repeat(4)),
+        TierThree::Map {
+            keys: fits_over,
+            vals: fits_over_vals,
+        },
+        TierThree::Map {
+            keys: refused_over,
+            vals: refused_over_vals,
+        },
+        TierThree::Ttl {
+            keys: [100, 101].repeat(5),
+        },
+        TierThree::Ttl {
+            keys: [100, 101, 102].repeat(4),
+        },
+    ];
+    for (index, batch) in batches.iter().enumerate() {
+        let prog = batch.program();
         let mut copied = Vm::default();
-        let mut on_copy = wide_state(&mut copied, &prog);
+        let mut on_copy = batch.image(&mut copied, &prog);
         copied.undo_enable(&on_copy).expect("window");
         assert_eq!(
             ErrorCode::Ok,
@@ -1510,16 +1689,22 @@ fn a_dry_run_on_the_journal_answers_as_one_on_a_copy() {
             "the filler overflows the window"
         );
         let image = on_copy.clone();
-        let copy_code = upsert(&mut copied, &mut on_copy, &prog, &keys);
+        let copy_code = batch.run(&mut copied, &mut on_copy, &prog);
         for window in [false, true] {
             let mut journaled = Vm::default();
             let mut on_journal = image.clone();
             if window {
                 journaled.undo_enable(&on_journal).expect("window");
             }
-            let journal_code = upsert(&mut journaled, &mut on_journal, &prog, &keys);
-            assert_eq!(copy_code, journal_code, "window {window}, keys {keys:?}");
-            assert_eq!(on_copy, on_journal, "window {window}, keys {keys:?}");
+            let journal_code = batch.run(&mut journaled, &mut on_journal, &prog);
+            let counts = journaled.capacity_counts();
+            assert_eq!(
+                1,
+                counts.dry_run_fit + counts.refused,
+                "batch {index}: tier 3 decided it"
+            );
+            assert_eq!(copy_code, journal_code, "batch {index}, window {window}");
+            assert_eq!(on_copy, on_journal, "batch {index}, window {window}");
             assert_eq!(copied.needs_growth_slot(), journaled.needs_growth_slot());
             assert_eq!(copied.needs_growth_room(), journaled.needs_growth_room());
         }
