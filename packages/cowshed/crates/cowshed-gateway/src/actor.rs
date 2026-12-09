@@ -1069,8 +1069,10 @@ struct SessionState {
     audit_stop: watch::Sender<bool>,
     listener_task: JoinHandle<()>,
     /// A duplicate of a TCP session listener, which a draining gateway gives the install
-    /// restarting it ([`Actor::give_listeners`]). Closed with the listener, in [`Self::quiesce`]:
-    /// a copy that outlived it would keep the port listening for nobody, or refuse a rebind.
+    /// restarting it ([`Actor::give_listeners`]) and which a same-endpoint rotation takes before
+    /// [`Self::quiesce`] so the bound port stays continuously open. Closed with the listener in
+    /// [`Self::quiesce`] otherwise: a copy that outlived it would keep the port listening for
+    /// nobody, or refuse a rebind.
     handoff: Option<Fenced<std::os::fd::OwnedFd>>,
 }
 
@@ -1369,19 +1371,30 @@ impl Actor {
             .is_some_and(|current| current.endpoint == session.endpoint);
         let mut previous = self.sessions.remove(&workspace_id);
         let listener = if same_endpoint {
+            // Take the duplicated TCP listener before quiescing the old accept loop so the bound
+            // port stays continuously open across same-endpoint rotation, closing the release/rebind
+            // TOCTOU window (AddrInUse) and preventing client ECONNREFUSED gaps.
+            let preserved_tcp = if matches!(session.endpoint, WorkspaceEndpoint::Tcp { .. }) {
+                previous.as_mut().and_then(|current| current.handoff.take())
+            } else {
+                None
+            };
             if let Some(current) = previous.as_mut() {
                 current.quiesce().await;
             }
-            match self.bind_endpoint(&session.endpoint).await {
-                Ok(listener) => listener,
-                Err(error) => {
-                    if let Some(mut current) = previous.take() {
-                        let restored = self.bind_endpoint(&current.endpoint).await?;
-                        self.attach_listener(&workspace_id, &mut current, restored);
-                        self.sessions.insert(workspace_id, current);
+            match preserved_tcp.and_then(reuse_tcp_handoff) {
+                Some(tcp) => BoundListener::Tcp(tcp),
+                None => match self.bind_endpoint(&session.endpoint).await {
+                    Ok(listener) => listener,
+                    Err(error) => {
+                        if let Some(mut current) = previous.take() {
+                            let restored = self.bind_endpoint(&current.endpoint).await?;
+                            self.attach_listener(&workspace_id, &mut current, restored);
+                            self.sessions.insert(workspace_id, current);
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
+                },
             }
         } else {
             match self.bind_endpoint(&session.endpoint).await {
@@ -3225,6 +3238,24 @@ async fn take_carried_listeners(
     }
     let _ = config;
     HashMap::new()
+}
+
+/// Reuses a session's duplicated TCP listener descriptor across a same-endpoint rotation so the
+/// kernel listen socket remains continuously bound while the old accept loop quiesces.
+fn reuse_tcp_handoff(
+    handoff: Fenced<std::os::fd::OwnedFd>,
+) -> Option<Fenced<std::net::TcpListener>> {
+    let Ok(listener) =
+        handoff.try_map(|fd| Ok::<_, std::convert::Infallible>(std::net::TcpListener::from(fd)));
+    match listener.set_nonblocking(true) {
+        Ok(()) => Some(listener),
+        Err(error) => {
+            cowshed_os::eprintln!(
+                "cowshed: could not reuse the TCP listener across rotation; binding afresh: {error}"
+            );
+            None
+        }
+    }
 }
 
 async fn bind_tcp(address: std::net::SocketAddr) -> std::io::Result<Fenced<std::net::TcpListener>> {
@@ -5135,6 +5166,164 @@ mod tests {
         assert!(entries.join(".staging").exists());
         assert!(!project.join("sieve.hand").exists());
         assert!(!fixture.actor.nx_backends.contains_key(repo));
+        fixture.finish().await;
+    }
+
+    /// Same-endpoint TCP session rotation must keep the bound listening socket continuously open
+    /// across the old accept loop's quiesce so no peer can steal the port (`AddrInUse`) and no
+    /// client connecting during rotation sees `ECONNREFUSED`.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn same_endpoint_tcp_rotation_keeps_listener_continuously_bound() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let root = TestRoot::new("same-endpoint-rotate");
+        let mut fixture = TestActor::new(&root).await;
+        let _token = fixture
+            .install("rotate-tcp", "owner/rotate-tcp", 41, 1)
+            .await;
+        let endpoint = fixture.actor.sessions["rotate-tcp"].endpoint.clone();
+        let address = match endpoint {
+            cowshed_gateway_types::WorkspaceEndpoint::Tcp { address, .. } => address,
+            cowshed_gateway_types::WorkspaceEndpoint::Unix(_) => {
+                panic!("TestActor installs TCP endpoints on macOS")
+            }
+        };
+
+        // Deterministically pause `install(rev 2)` right after the old accept loop has exited and
+        // dropped its listener descriptor, before `install_session` installs the rotated session.
+        let (quiesced_tx, quiesced_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        let session_state = fixture
+            .actor
+            .sessions
+            .get_mut("rotate-tcp")
+            .expect("rev 1 installed");
+        let placeholder = tokio::spawn(async {});
+        let original_task = std::mem::replace(&mut session_state.listener_task, placeholder);
+        session_state.listener_task = tokio::spawn(async move {
+            let _ = original_task.await;
+            let _ = quiesced_tx.send(());
+            let _ = resume_rx.await;
+        });
+
+        let rev2 = cowshed_gateway_types::WorkspaceSession {
+            workspace_id: "rotate-tcp".to_owned(),
+            repo_id: "owner/rotate-tcp".to_owned(),
+            revision: 2,
+            endpoint: endpoint.clone(),
+            token: cowshed_gateway_types::WorkspaceToken::from_bytes([42; 32]),
+            ca: fixture_ca(),
+            policy: cowshed_gateway_types::WorkspacePolicy::default(),
+        };
+        let mut client = {
+            let install_fut = fixture.actor.install(rev2);
+            tokio::pin!(install_fut);
+            tokio::select! {
+                biased;
+                res = &mut install_fut => panic!("install completed before quiesce barrier: {res:?}"),
+                waited = quiesced_rx => waited.expect("quiesce barrier signaled"),
+            }
+
+            // Inside the former release/rebind window: the port is still held, so a competing bind
+            // fails with AddrInUse rather than stealing the port, and a client connects cleanly.
+            let steal = std::net::TcpListener::bind(address);
+            assert_eq!(
+                steal
+                    .expect_err("port must remain bound across same-endpoint quiesce")
+                    .kind(),
+                std::io::ErrorKind::AddrInUse,
+                "a competing bind during same-endpoint rotation must see AddrInUse"
+            );
+            let mut client = tokio::net::TcpStream::connect(address).await.expect(
+                "client connecting during same-endpoint rotation must not see ECONNREFUSED",
+            );
+            client
+                .write_all(
+                    b"GET /nx/v1/cache/42 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .expect("write request on queued connection");
+
+            resume_tx.send(()).expect("release quiesce barrier");
+            install_fut
+                .await
+                .expect("same-endpoint TCP rotation succeeds without rebinding");
+            client
+        };
+
+        let rotated = fixture
+            .actor
+            .sessions
+            .get("rotate-tcp")
+            .expect("rev 2 installed");
+        assert_eq!(rotated.revision, 2);
+        assert!(
+            rotated.handoff.is_some(),
+            "rotated session must keep a fresh handoff descriptor for later rotations"
+        );
+
+        // The connection queued during quiesce is accepted and served by the rotated rev 2 loop.
+        let (workspace_id, authentication, intent, reply, cancelled) = loop {
+            match fixture.actor.receiver.recv().await {
+                Some(Command::Admit {
+                    workspace_id,
+                    authentication,
+                    intent,
+                    reply,
+                    cancelled,
+                }) => break (workspace_id, authentication, intent, reply, cancelled),
+                Some(_) => {}
+                None => panic!("the actor's command channel closed"),
+            }
+        };
+        assert_eq!(workspace_id, "rotate-tcp");
+        assert_eq!(intent.path, "/nx/v1/cache/42");
+        fixture
+            .actor
+            .admit(workspace_id, authentication, intent, reply, cancelled)
+            .await;
+
+        let mut response = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            tokio::select! {
+                read = client.read(&mut buf) => {
+                    let count = read.expect("read response from rotated listener");
+                    if count == 0 {
+                        break;
+                    }
+                    response.extend_from_slice(&buf[..count]);
+                }
+                cmd = fixture.actor.receiver.recv() => {
+                    if let Some(Command::AuditDenial { reply, .. }) = cmd {
+                        let _ = reply.send(true);
+                    }
+                }
+            }
+        }
+        let response = String::from_utf8_lossy(&response);
+        assert!(
+            response.starts_with("HTTP/1.1 404"),
+            "connection queued during rotation must be answered by the rotated session, got: {response}"
+        );
+
+        // A subsequent same-endpoint rotation also succeeds via the fresh handoff descriptor.
+        let rev3 = cowshed_gateway_types::WorkspaceSession {
+            workspace_id: "rotate-tcp".to_owned(),
+            repo_id: "owner/rotate-tcp".to_owned(),
+            revision: 3,
+            endpoint,
+            token: cowshed_gateway_types::WorkspaceToken::from_bytes([43; 32]),
+            ca: fixture_ca(),
+            policy: cowshed_gateway_types::WorkspacePolicy::default(),
+        };
+        fixture
+            .actor
+            .install(rev3)
+            .await
+            .expect("chained same-endpoint TCP rotation succeeds");
+        assert_eq!(fixture.actor.sessions["rotate-tcp"].revision, 3);
         fixture.finish().await;
     }
 
