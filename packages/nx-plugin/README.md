@@ -2248,16 +2248,20 @@ as `BOUNDED_EXEC_PROGRESS_SOCKET` (`progress-channel.ts`). Each line a client wr
 reporter. The executor ends its side of a connection when the client ends its own, after reading every record on it, so
 a client that waits for that end knows its records counted. An agent harness that enforces its own no-progress bound
 over what its run does reports each movement that check sees, so a long test that keeps moving is not ended for being
-the last one running. The run's CPU is never a record: a compile inside a test reports nothing and still ends at the
-bound, where the snapshot names it. bun prints nothing per passing test when it believes an agent runs it, so the
-executor asks a lone `bun test` for `--dots`, one dot per finished test. Without a recognised execution lifecycle, the
-clock starts at command spawn; a command that reports no tests makes progress only by exiting. nextest's slow-timeout
-and the serial groups' code-time classes only warn; no per-test bound kills a test or fails one that passed. Bun has a
-per-test deadline of its own, 5000 ms unless the command sets one, and it reads no bunfig for it, so every bun leg
-deletes it with `bun test --timeout=0` (`BUN_TEST_TIMEOUT_FLAG`; `0` means no deadline, measured on the pinned Bun
-1.4.2). A test waits for the event it is waiting for, however long a loaded host makes the work take; one that never
-returns still ends the run through `idleTimeoutMs`. `timeoutMs`, an absolute ceiling, is for commands that report no
-tests; a target names at least one of the two.
+the last one running. Kernel process-tree CPU progress (sampled natively via `@smoothbricks/procinfo`, never `ps`) is
+not a progress-channel record and never resets the hard ceiling, but an actively CPU-progressing tree extends
+`idleTimeoutMs` up to `cpuActiveTimeoutMs` (default `3 * idleTimeoutMs`) so CPU-active work stretched by host contention
+is not falsely killed; a sleeping hang (zero CPU delta) still expires promptly at `idleTimeoutMs`, and a runaway
+spin-loop or unbounded compile inside a test still expires at `cpuActiveTimeoutMs`, where the snapshot names it. bun
+prints nothing per passing test when it believes an agent runs it, so the executor asks a lone `bun test` for `--dots`,
+one dot per finished test. Without a recognised execution lifecycle, the clock starts at command spawn; a command that
+reports no tests makes progress only by exiting. nextest's slow-timeout and the serial groups' code-time classes only
+warn; no per-test bound kills a test or fails one that passed. Bun has a per-test deadline of its own, 5000 ms unless
+the command sets one, and it reads no bunfig for it, so every bun leg deletes it with `bun test --timeout=0`
+(`BUN_TEST_TIMEOUT_FLAG`; `0` means no deadline, measured on the pinned Bun 1.4.2). A test waits for the event it is
+waiting for, however long a loaded host makes the work take; one that never returns still ends the run through
+`idleTimeoutMs`. `timeoutMs`, an absolute ceiling, is for commands that report no tests; a target names at least one of
+the two.
 
 With mbx admission, a supported Cargo/nextest test leaf inherits a private grant pipe: mbx writes `g` on every admission
 and `r` on permit drop (`MBX_GRANT_FD=5`). The executor counts overlapping holds: while no hold exists it pauses the
@@ -2276,8 +2280,10 @@ minimum: the larger of the fewest threads at which its last recorded test walls 
 wall stays within one aging bound of its LPT wall on the full ask) and then
 `cowshed: mbx reserve granted elapsed=<ms> priority=<p>`, and gives the grant back once the leaf's subtree is retired;
 the grant starts the leaf's total and fixture ceilings as a first `g` does. The shell runs the command with
-`MBX_RESERVE_CPUS`, `MBX_SCHED_DISABLE=1` and an empty `MBX_SCHED_DIR`. A refusal fails the leaf, naming mbx's error,
-and a run with no endpoint refuses its reserved leaves.
+`MBX_RESERVE_CPUS`, `MBX_SCHED_DISABLE=1` and an empty `MBX_SCHED_DIR` (preventing re-entrant pool deadlock while
+holding static cores) and bounds child compiler and runtime concurrency (`CARGO_BUILD_JOBS`, `GOMAXPROCS`,
+`RAYON_NUM_THREADS`, `TOKIO_WORKER_THREADS`, plus test-thread variables) to the granted count under lower inherited
+ceilings. A refusal fails the leaf, naming mbx's error, and a run with no endpoint refuses its reserved leaves.
 
 Independently of that spawn-time zero-hold rule, **any live process of a Cargo leaf explicitly queued for mbx admission
 pauses idle**, even while another of its processes holds capacity or the runner is otherwise unsupported. The executor
@@ -2383,8 +2389,9 @@ The final-ten-second pre-signal snapshot attributes the runner's process tree, i
 observed resources, with explicit incomplete/raced results and no delay to termination. Its two process censuses, at
 least five seconds apart inside that window, name each process whose CPU time rose by at least the larger of 0.5 s and
 twice the coarser resolution of its two readings (two counted seconds where ps counts whole seconds, 0.5 s where it
-counts centiseconds) and classify the expiry as a build inside the test; CPU never restarts the idle bound. Its timing,
-visibility and evidence contract is defined in `specs/cowshed/08_testing.md`, "Integration tests (real substrate)".
+counts centiseconds) and classify the expiry as a build inside the test once the hard `cpuActiveTimeoutMs` ceiling
+expires. Its timing, visibility and evidence contract is defined in `specs/cowshed/08_testing.md`, "Integration tests
+(real substrate)".
 
 The snapshot-reset regression orders capture, test completion, and expiry through IPC, not heartbeat cadence. It
 deliberately holds the first capture's progress publication while another heartbeat arrives; only the observed PASS

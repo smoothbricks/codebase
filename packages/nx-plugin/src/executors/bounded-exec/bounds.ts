@@ -7,24 +7,42 @@
  *   ceiling starts at spawn. Later zero-hold intervals pause only the idle budget.
  * - Any explicitly queued task process pauses idle, including alongside held grants; ceilings keep running.
  * - The fixture ceiling ends with its segment. The idle clock also stops outside the testing lifecycle.
- * - Finished tests reset the idle budget whether their release byte arrived before or after their output, and so does
- *   progress a running test reports on the run's progress channel (progress-channel.ts). The run's CPU is no event:
- *   it never resets the budget.
+ * - Finished tests reset both the idle bound and its CPU-active ceiling whether their release byte arrived before or
+ *   after their output, and so does progress a running test reports on the run's progress channel (progress-channel.ts).
+ * - Observed kernel CPU progress (`cpu-active`, cpu-liveness.ts) extends the idle bound up to the hard CPU-active
+ *   ceiling (`cpuActiveMs`, defaulting to `DEFAULT_CPU_ACTIVE_MULTIPLIER * idleMs`), preventing false hang kills on
+ *   CPU-active work under contention while still bounding sleeping hangs at `idleMs` and runaway spin-loops at the
+ *   hard ceiling.
  */
+
+/** Default hard awake ceiling for CPU-only progress without a finished test or explicit progress record. */
+export const DEFAULT_CPU_ACTIVE_MULTIPLIER = 3;
 
 /** The limits a run was given, in milliseconds; an absent one never expires. */
 export interface BoundLimits {
   readonly idleMs?: number;
+  /** Hard awake ceiling for CPU-only progress; defaults to `DEFAULT_CPU_ACTIVE_MULTIPLIER * idleMs` when `idleMs` is set. */
+  readonly cpuActiveMs?: number;
   readonly fixtureMs?: number;
   readonly totalMs?: number;
 }
 
+/** The effective hard CPU-active ceiling for `limits`, or `null` when no idle bound is configured. */
+export function effectiveCpuActiveMs(limits: BoundLimits): number | null {
+  if (limits.idleMs === undefined) return null;
+  return Math.max(limits.idleMs, limits.cpuActiveMs ?? limits.idleMs * DEFAULT_CPU_ACTIVE_MULTIPLIER);
+}
+
 /**
- * When each armed bound expires: idle on the awake clock, fixture and total on the wall clock. A null bound is not
- * armed. A queued run waits for its pool's grant, so only a fixture started at spawn can have a ceiling then.
+ * When each armed bound expires: idle and its CPU-active ceiling on the awake clock, fixture and total on the wall
+ * clock. A null bound is not armed. A queued run waits for its pool's grant, so only a fixture started at spawn can
+ * have a ceiling then.
  */
 export interface Bounds {
   readonly idle: number | null;
+  readonly cpuActiveCeiling: number | null;
+  readonly cpuActiveRemaining: number | null;
+  readonly cpuExtended: boolean;
   readonly fixture: number | null;
   readonly total: number | null;
   readonly queued: boolean;
@@ -77,11 +95,19 @@ export type BoundEvent =
    * does, and moves no phase, so `testing` is the answer before and after it.
    */
   | { readonly kind: 'reported'; readonly at: number; readonly testing: boolean }
+  /**
+   * Kernel CPU sampling observed active process-tree CPU progress: extends an armed idle bound up to
+   * `cpuActiveCeiling` without resetting that hard ceiling.
+   */
+  | { readonly kind: 'cpu-active'; readonly at: number; readonly testing: boolean }
   /** The fixture's segment ended: its ceiling no longer applies. */
   | { readonly kind: 'fixture-done' };
 
 export const UNARMED: Bounds = {
   idle: null,
+  cpuActiveCeiling: null,
+  cpuActiveRemaining: null,
+  cpuExtended: false,
   fixture: null,
   total: null,
   queued: false,
@@ -92,8 +118,12 @@ export const UNARMED: Bounds = {
 
 /** The bounds a command arms when it starts running. */
 function armed(limits: BoundLimits, event: Extract<BoundEvent, { kind: 'spawn' | 'granted' }>): Bounds {
+  const maxCpu = effectiveCpuActiveMs(limits);
   return {
     idle: event.testing && limits.idleMs !== undefined ? event.at + limits.idleMs : null,
+    cpuActiveCeiling: event.testing && maxCpu !== null ? event.at + maxCpu : null,
+    cpuActiveRemaining: maxCpu,
+    cpuExtended: false,
     fixture: event.fixture && limits.fixtureMs !== undefined ? event.wallAt + limits.fixtureMs : null,
     total: limits.totalMs !== undefined ? event.wallAt + limits.totalMs : null,
     queued: false,
@@ -105,6 +135,7 @@ function armed(limits: BoundLimits, event: Extract<BoundEvent, { kind: 'spawn' |
 
 /** The bounds after `event`. */
 export function stepBounds(bounds: Bounds, limits: BoundLimits, event: BoundEvent): Bounds {
+  const maxCpu = effectiveCpuActiveMs(limits);
   switch (event.kind) {
     case 'spawn':
       return event.queued
@@ -113,6 +144,7 @@ export function stepBounds(bounds: Bounds, limits: BoundLimits, event: BoundEven
             queued: true,
             holds: 0,
             idleRemaining: limits.idleMs ?? null,
+            cpuActiveRemaining: maxCpu,
             fixture: event.fixtureFirst && limits.fixtureMs !== undefined ? event.wallAt + limits.fixtureMs : null,
           }
         : armed(limits, event);
@@ -125,15 +157,16 @@ export function stepBounds(bounds: Bounds, limits: BoundLimits, event: BoundEven
           holds: 1,
           admissionWaiting: bounds.admissionWaiting,
           idle: bounds.admissionWaiting ? null : admitted.idle,
+          cpuActiveCeiling: bounds.admissionWaiting ? null : admitted.cpuActiveCeiling,
         };
       }
+      const resume = bounds.holds === 0 && !bounds.admissionWaiting && event.testing;
       return {
         ...bounds,
         holds: bounds.holds + 1,
-        idle:
-          bounds.holds === 0 && !bounds.admissionWaiting && event.testing && bounds.idleRemaining !== null
-            ? event.at + bounds.idleRemaining
-            : bounds.idle,
+        idle: resume && bounds.idleRemaining !== null ? event.at + bounds.idleRemaining : bounds.idle,
+        cpuActiveCeiling:
+          resume && bounds.cpuActiveRemaining !== null ? event.at + bounds.cpuActiveRemaining : bounds.cpuActiveCeiling,
       };
     }
     case 'admission-queue': {
@@ -144,15 +177,19 @@ export function stepBounds(bounds: Bounds, limits: BoundLimits, event: BoundEven
           admissionWaiting: true,
           idle: null,
           idleRemaining: bounds.idle === null ? bounds.idleRemaining : Math.max(0, bounds.idle - event.at),
+          cpuActiveCeiling: null,
+          cpuActiveRemaining:
+            bounds.cpuActiveCeiling === null
+              ? bounds.cpuActiveRemaining
+              : Math.max(0, bounds.cpuActiveCeiling - event.at),
         };
       }
+      const resume = !bounds.queued && bounds.holds !== 0 && event.testing;
       return {
         ...bounds,
         admissionWaiting: false,
-        idle:
-          !bounds.queued && bounds.holds !== 0 && event.testing && bounds.idleRemaining !== null
-            ? event.at + bounds.idleRemaining
-            : null,
+        idle: resume && bounds.idleRemaining !== null ? event.at + bounds.idleRemaining : null,
+        cpuActiveCeiling: resume && bounds.cpuActiveRemaining !== null ? event.at + bounds.cpuActiveRemaining : null,
       };
     }
     case 'released': {
@@ -163,26 +200,68 @@ export function stepBounds(bounds: Bounds, limits: BoundLimits, event: BoundEven
         holds: 0,
         idle: null,
         idleRemaining: bounds.idle === null ? bounds.idleRemaining : Math.max(0, bounds.idle - event.at),
+        cpuActiveCeiling: null,
+        cpuActiveRemaining:
+          bounds.cpuActiveCeiling === null
+            ? bounds.cpuActiveRemaining
+            : Math.max(0, bounds.cpuActiveCeiling - event.at),
       };
     }
     case 'progress':
     case 'reported': {
       const moved = event.kind === 'reported' || event.finished;
-      if (bounds.queued) return moved ? { ...bounds, idleRemaining: limits.idleMs ?? null } : bounds;
-      if (!event.testing) return { ...bounds, idle: null, idleRemaining: limits.idleMs ?? null };
+      if (bounds.queued) {
+        return moved
+          ? { ...bounds, idleRemaining: limits.idleMs ?? null, cpuActiveRemaining: maxCpu, cpuExtended: false }
+          : bounds;
+      }
+      if (!event.testing) {
+        return {
+          ...bounds,
+          idle: null,
+          idleRemaining: limits.idleMs ?? null,
+          cpuActiveCeiling: null,
+          cpuActiveRemaining: maxCpu,
+          cpuExtended: false,
+        };
+      }
       const restart = moved || (event.kind === 'progress' && !event.wasTesting);
       if (!restart || limits.idleMs === undefined) return bounds;
+      const paused = bounds.holds === 0 || bounds.admissionWaiting;
       return {
         ...bounds,
-        idle: bounds.holds === 0 || bounds.admissionWaiting ? null : event.at + limits.idleMs,
+        idle: paused ? null : event.at + limits.idleMs,
         idleRemaining: limits.idleMs,
+        cpuActiveCeiling: paused || maxCpu === null ? null : event.at + maxCpu,
+        cpuActiveRemaining: maxCpu,
+        cpuExtended: false,
+      };
+    }
+    case 'cpu-active': {
+      if (
+        bounds.queued ||
+        !event.testing ||
+        bounds.holds === 0 ||
+        bounds.admissionWaiting ||
+        bounds.idle === null ||
+        limits.idleMs === undefined
+      ) {
+        return bounds;
+      }
+      const ceiling = bounds.cpuActiveCeiling ?? event.at + limits.idleMs;
+      const extended = Math.min(event.at + limits.idleMs, ceiling);
+      if (extended <= bounds.idle) return bounds;
+      return {
+        ...bounds,
+        idle: extended,
+        idleRemaining: Math.max(0, extended - event.at),
+        cpuExtended: true,
       };
     }
     case 'fixture-done':
       return { ...bounds, fixture: null };
   }
 }
-
 /** The bound that expires first, or `null` when none is armed. A tie names the total, then the fixture, then idle. */
 export function earliestBound(
   bounds: Bounds,

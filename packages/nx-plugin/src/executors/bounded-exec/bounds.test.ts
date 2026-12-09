@@ -327,6 +327,64 @@ describe('bounded-exec bounds', () => {
       ],
       { kind: 'idle', at: 1_080 },
     ],
+    [
+      'active CPU progress extends idle up to the default 3x hard ceiling, bounding runaway spin-loops',
+      { idleMs: 100 },
+      [
+        { kind: 'spawn', at: 0, wallAt: 0, testing: true, fixture: false, queued: false, fixtureFirst: false },
+        { kind: 'cpu-active', at: 80, testing: true },
+        { kind: 'cpu-active', at: 160, testing: true },
+        { kind: 'cpu-active', at: 240, testing: true },
+        { kind: 'cpu-active', at: 290, testing: true },
+      ],
+      { kind: 'idle', at: 300 },
+    ],
+    [
+      'a task that burns CPU and then deadlocks expires idleMs after CPU progress stopped',
+      { idleMs: 100 },
+      [
+        { kind: 'spawn', at: 0, wallAt: 0, testing: true, fixture: false, queued: false, fixtureFirst: false },
+        { kind: 'cpu-active', at: 60, testing: true },
+      ],
+      { kind: 'idle', at: 160 },
+    ],
+    [
+      'cpuActiveMs equal to idleMs disables CPU-active extension',
+      { idleMs: 100, cpuActiveMs: 100 },
+      [
+        { kind: 'spawn', at: 0, wallAt: 0, testing: true, fixture: false, queued: false, fixtureFirst: false },
+        { kind: 'cpu-active', at: 60, testing: true },
+      ],
+      { kind: 'idle', at: 100 },
+    ],
+    [
+      'a finished test resets both idle and the hard CPU-active ceiling',
+      { idleMs: 100, cpuActiveMs: 200 },
+      [
+        { kind: 'spawn', at: 0, wallAt: 0, testing: true, fixture: false, queued: false, fixtureFirst: false },
+        { kind: 'cpu-active', at: 80, testing: true },
+        { kind: 'cpu-active', at: 150, testing: true },
+        progress(190, true, true, true),
+        { kind: 'cpu-active', at: 280, testing: true },
+        { kind: 'cpu-active', at: 360, testing: true },
+      ],
+      { kind: 'idle', at: 390 },
+    ],
+    [
+      'zero-hold and admission-queue pauses preserve remaining CPU-active ceiling alongside idle',
+      { idleMs: 100, cpuActiveMs: 250 },
+      [
+        { kind: 'spawn', at: 0, wallAt: 0, testing: true, fixture: false, queued: true, fixtureFirst: false },
+        { kind: 'granted', at: 500, wallAt: 500, testing: true, fixture: false },
+        { kind: 'cpu-active', at: 560, testing: true },
+        { kind: 'released', at: 580 },
+        { kind: 'cpu-active', at: 1_000, testing: true },
+        { kind: 'granted', at: 2_000, wallAt: 2_000, testing: true, fixture: false },
+        { kind: 'cpu-active', at: 2_050, testing: true },
+        { kind: 'cpu-active', at: 2_140, testing: true },
+      ],
+      { kind: 'idle', at: 2_170 },
+    ],
   ])('%s', (_title, limits, events, expected) => {
     expect(firstExpiry(limits, events)).toEqual(expected);
   });

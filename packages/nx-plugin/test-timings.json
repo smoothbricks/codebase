@@ -180,6 +180,7 @@
     "src/graph-policies.test.ts": 100,
     "src/linked-package-policy.test.ts": 50,
     "src/test-reads.test.ts": 30,
-    "src/tsconfig-sources.test.ts": 40
+    "src/tsconfig-sources.test.ts": 40,
+    "src/executors/bounded-exec/cpu-liveness.test.ts": 30
   }
 }

@@ -1046,16 +1046,20 @@ and one once its Nx checkout is installed, never when a verb starts, fails or is
 directory lifecycle test that keeps completing phases on a loaded host runs on, and a phase that does not complete still
 ends the run at the bound. So is the real-substrate lane's setup sweep (`cowshed-apfs/tests/support/scratch_sweep.rs`):
 one record after each dead directory fixture, template directory or scratch root it removed, never while a removal runs,
-so a sweep of many slow roots runs on, and one root whose removal does not end still ends the setup at the bound. The
-run's CPU never restarts the bound: a test whose tree gains CPU and reports no progress, a compile inside a test, is
-ended at the bound and named by the snapshot below. There is no count-multiplied outer wall-clock budget and no per-test
-bound kills a test: a Bun leg deletes Bun's own 5000 ms per-test deadline with `--timeout=0`, and no test carries one of
-its own (`packages/nx-plugin/README.md`, "Bounded Test Targets"). A group's runner carries `--no-tests=fail`, so a
-filter that selects nothing fails rather than passing a run of no test. The RAM host walk and real-process CPU-pool
-production-wiring proofs run in `test-host`, outside the four pure Bun shards, with the existing case bounds, and so do
-the Nx daemon proofs that apply their own Seatbelt profile (a refused daemon stop, a stopped FSEvents stream), which
-`sandbox_apply` refuses inside a cowshed job. The shards exclude `*-host.test.ts`; the host target names each owned host
-file.
+so a sweep of many slow roots runs on, and one root whose removal does not end still ends the setup at the bound. A
+stalled process tree (0 CPU progress, no finished test, no explicit `moved` record) still ends promptly at
+`idleTimeoutMs`. When the process tree actively gains kernel CPU time (sampled natively via `@smoothbricks/procinfo`,
+never `ps`), `idleTimeoutMs` extends up to the hard awake ceiling `cpuActiveTimeoutMs` (default `3 * idleTimeoutMs`),
+preventing false hang kills on CPU-active work stretched by host contention while still ending runaway spin-loops or
+unbounded in-test compiles at that hard ceiling, where the snapshot below names them. Finished tests and explicit
+`moved` records reset both `idleTimeoutMs` and `cpuActiveTimeoutMs`. There is no count-multiplied outer wall-clock
+budget and no per-test bound kills a test: a Bun leg deletes Bun's own 5000 ms per-test deadline with `--timeout=0`, and
+no test carries one of its own (`packages/nx-plugin/README.md`, "Bounded Test Targets"). A group's runner carries
+`--no-tests=fail`, so a filter that selects nothing fails rather than passing a run of no test. The RAM host walk and
+real-process CPU-pool production-wiring proofs run in `test-host`, outside the four pure Bun shards, with the existing
+case bounds, and so do the Nx daemon proofs that apply their own Seatbelt profile (a refused daemon stop, a stopped
+FSEvents stream), which `sandbox_apply` refuses inside a cowshed job. The shards exclude `*-host.test.ts`; the host
+target names each owned host file.
 
 Drain fixtures read report publications on native directory-write events and await the serving task and resident's
 completion directly. CPU-admission holders announce readiness on stdout before blocking on their open stdin; consumers
@@ -1081,14 +1085,14 @@ by at least 0.5 s. procinfo reads CPU time to the kernel's clock tick (10 ms on 
 reading; the two seconds whole-second ps readings needed missed a spinner that held 47 % of a core over 5.1 s on a
 loaded macOS host. The snapshot's CPU line says the bar, in seconds. A process is named with its PID, command and gain,
 and a rise classifies the expiry as "a process in the test's tree was using CPU: likely a build inside the test" (a
-compile inside a test is a defect, not a test), which the wedged verdict records, and CPU never restarts the no-progress
-interval. On macOS the snapshot also holds call stacks: the runner and up to four leaf processes of its tree (members
-with no live child; further leaves are named, not sampled) are each sampled for one second by
-`sudo -n sample <pid> 1 -file /dev/stdout`, all at once and beside the open-resource probe, inside the same window. The
-samples set the window's length: under load averages of 27-52 on 18 cores one sample took 1.1-4.6 s, and in a
-five-second window two of eight real captures lost their sample at its limit. Each sample runs until the closing reading
-of the tree would have less than its one-second reserve left; `-mayDie` is not passed, since it reads symbols before
-sampling and measured about a second slower under load; the report is kept through its call graph, without its
+compile inside a test is a defect, not a test), which the wedged verdict records once the interval reaches its
+`cpuActiveTimeoutMs` hard ceiling. On macOS the snapshot also holds call stacks: the runner and up to four leaf
+processes of its tree (members with no live child; further leaves are named, not sampled) are each sampled for one
+second by `sudo -n sample <pid> 1 -file /dev/stdout`, all at once and beside the open-resource probe, inside the same
+window. The samples set the window's length: under load averages of 27-52 on 18 cores one sample took 1.1-4.6 s, and in
+a five-second window two of eight real captures lost their sample at its limit. Each sample runs until the closing
+reading of the tree would have less than its one-second reserve left; `-mayDie` is not passed, since it reads symbols
+before sampling and measured about a second slower under load; the report is kept through its call graph, without its
 binary-image list, and is written to the probe's pipe alone, never to a file in `/tmp`. A stack names the call a process
 waits in (`read`, `open`, a condition wait), which the open-resource probe cannot. A sample that sudo refuses, that
 fails or that reaches its limit is named, with its stderr, as no stack for that process: it never delays termination and

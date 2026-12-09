@@ -271,9 +271,10 @@ export function withCountedReservation(fixture: string, command: string, leaf: R
  * executor on `MBX_GRANT_FD`, one line naming the count; the executor asks its run's mbx reservation endpoint and
  * answers the cores granted, one line, or ends the descriptor unanswered when mbx refused, so the read fails and
  * nothing runs (executor.ts). The shell then closes the descriptor, which the command never inherits, gives the command
- * what `mbx reserve` gives its own (`GRANTED_CPUS_ENV`, `MBX_SCHED_DISABLE=1` and an empty `MBX_SCHED_DIR`, so mbx work
- * inside runs under the grant), sizes the runner to the grant (`grantedSizing`), says so on stderr and runs the command
- * in the same shell: no process starts for the reservation.
+ * what `mbx reserve` gives its own (`GRANTED_CPUS_ENV`, `MBX_SCHED_DISABLE=1` and an empty `MBX_SCHED_DIR`, preventing
+ * re-entrant pool deadlock while holding static cores), bounds the runner and child compiler/runtime concurrency to the
+ * grant (`grantedSizing`), says so on stderr and runs the command in the same shell: no process starts for the
+ * reservation.
  */
 function reservation(command: string, leaf: ReservedLeaf): string {
   const said = `printf 'cowshed: mbx reserve running cpus=%s asked=%s\\n' "$${CPU_TOKENS_ENV}" "$${WANT_ENV}" >&2; `;

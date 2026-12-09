@@ -15,7 +15,16 @@ import {
 } from '../../process-group.js';
 import { AdmissionObservation, type QueueHost } from './admission-queue.js';
 import { atClockDeadline, openAwakeClock } from './awake-clock.js';
-import { type BoundEvent, type BoundKind, type Bounds, earliestBound, stepBounds, UNARMED } from './bounds.js';
+import {
+  type BoundEvent,
+  type BoundKind,
+  type BoundLimits,
+  type Bounds,
+  earliestBound,
+  effectiveCpuActiveMs,
+  stepBounds,
+  UNARMED,
+} from './bounds.js';
 import {
   type CaseGateServer,
   gateCases,
@@ -26,6 +35,7 @@ import {
   TEST_GATE_SERVED_ENV,
 } from './case-gate.js';
 import { DIAGNOSTIC_CONTEXT_ENV, DIAGNOSTIC_MODULE_ENV, grantMemoryEnvironment } from './child-exit-diagnostics.js';
+import { CpuLivenessMonitor, type CpuLivenessReader } from './cpu-liveness.js';
 import { type CpuPool, createCpuPool, lendParentToken } from './cpu-pool.js';
 import type { CpuRise } from './cpu-rise.js';
 import { formatExitDiagnostic } from './exit-diagnostic.js';
@@ -349,6 +359,7 @@ export async function runBoundedExec(
   captureDiagnostics: typeof captureHangDiagnostics = captureHangDiagnostics,
   owner: SubtreeOwner | null = null,
   queueHost?: QueueHost,
+  cpuReader?: CpuLivenessReader,
 ): Promise<BoundedExecResult> {
   const directory = context.record?.directory ?? null;
   // The task's last recorded peak, and the tokens it was lent when the peak was measured, are its charge in its parent's
@@ -361,7 +372,7 @@ export async function runBoundedExec(
   const phases = options.nativeTest === undefined ? options : nativeTestPhases(options);
   return runUntilNotKilledForMemory(
     (alone) =>
-      runCommand(phases, context, killer, tempVolume, inherited, captureDiagnostics, owner, queueHost, {
+      runCommand(phases, context, killer, tempVolume, inherited, captureDiagnostics, owner, queueHost, cpuReader, {
         lastPeak,
         lastWalls,
         alone,
@@ -391,6 +402,7 @@ async function runCommand(
   captureDiagnostics: typeof captureHangDiagnostics,
   owner: SubtreeOwner | null,
   queueHost: QueueHost | undefined,
+  cpuReader: CpuLivenessReader | undefined,
   attempt: Attempt,
 ): Promise<BoundedExecResult> {
   const cwd = resolveCwd(options.cwd, context.root);
@@ -403,6 +415,7 @@ async function runCommand(
   const requested = boundedCommand(options);
   const timeoutMs = options.timeoutMs;
   const idleTimeoutMs = options.idleTimeoutMs;
+  const cpuActiveTimeoutMs = options.cpuActiveTimeoutMs;
   const killAfterMs = options.killAfterMs ?? DEFAULT_KILL_AFTER_MS;
   const fixture: { command: string; timeoutMs: number } | null =
     options.fixtureCommand !== undefined && options.fixtureTimeoutMs !== undefined
@@ -477,6 +490,11 @@ async function runCommand(
   ) {
     return refuseUnstarted(
       'bounded-exec: fixtureCommand and a positive fixtureTimeoutMs must be named together, and unitsCommand and templateClones only with them; refusing to run the command\\n',
+    );
+  }
+  if (cpuActiveTimeoutMs !== undefined && (idleTimeoutMs === undefined || !(cpuActiveTimeoutMs >= idleTimeoutMs))) {
+    return refuseUnstarted(
+      'bounded-exec: cpuActiveTimeoutMs requires idleTimeoutMs and must be at least idleTimeoutMs; refusing to run the command\n',
     );
   }
 
@@ -1329,9 +1347,37 @@ async function runCommand(
           );
       });
     };
+    const boundLimits: BoundLimits = {
+      ...(idleTimeoutMs === undefined ? {} : { idleMs: idleTimeoutMs }),
+      ...(cpuActiveTimeoutMs === undefined ? {} : { cpuActiveMs: cpuActiveTimeoutMs }),
+      ...(fixture === null || lifecycle === null ? {} : { fixtureMs: fixture.timeoutMs }),
+      ...(timeoutMs === undefined ? {} : { totalMs: timeoutMs }),
+    };
+    const cpuActiveLimitMs = effectiveCpuActiveMs(boundLimits);
+    const canExtendIdle = (): boolean =>
+      bounds.idle !== null && bounds.cpuActiveCeiling !== null && bounds.idle < bounds.cpuActiveCeiling;
+    const cpuLiveness =
+      idleTimeoutMs === undefined || (process.platform === 'win32' && cpuReader === undefined)
+        ? null
+        : new CpuLivenessMonitor({
+            idleMs: idleTimeoutMs,
+            awakeNow,
+            pid: () => runner ?? (waiterReport === null ? (child.pid ?? null) : null),
+            pgid: () => (process.platform === 'win32' ? null : (child.pid ?? null)),
+            over: () => state.settled || state.expiry !== null,
+            testing: () => isTesting(),
+            canExtend: canExtendIdle,
+            onActive: (at) => stepTo({ kind: 'cpu-active', at, testing: isTesting() }),
+            reader: cpuReader,
+          });
     const expiredAs = (kind: BoundKind): ExpiredBound =>
       kind === 'idle'
-        ? { kind, limitMs: idleTimeoutMs ?? 0, tests: progress.inFlight() }
+        ? {
+            kind,
+            limitMs: idleTimeoutMs ?? 0,
+            tests: progress.inFlight(),
+            ...(bounds.cpuExtended && cpuActiveLimitMs !== null ? { cpuActiveLimitMs } : {}),
+          }
         : kind === 'fixture'
           ? { kind, limitMs: fixture?.timeoutMs ?? 0 }
           : { kind, limitMs: timeoutMs ?? 0 };
@@ -1356,6 +1402,15 @@ async function runCommand(
         armBoundTimer();
         return;
       }
+      if (scheduled.kind === 'idle' && canExtendIdle()) {
+        cpuLiveness?.checkNow();
+        if (state.settled || state.expiry !== null) return;
+        const afterCpu = nextBound();
+        if (afterCpu === null || afterCpu.remainingMs > 0) {
+          armBoundTimer();
+          return;
+        }
+      }
       if (scheduled.kind === 'idle' && leaf?.kind === 'cargo') {
         checkingIdle = true;
         armBoundTimer();
@@ -1375,21 +1430,19 @@ async function runCommand(
     const stepTo = (event: BoundEvent): void => {
       if (state.settled || state.expiry !== null) return;
       const idleBefore = bounds.idle;
-      const next = stepBounds(
-        bounds,
-        {
-          ...(idleTimeoutMs === undefined ? {} : { idleMs: idleTimeoutMs }),
-          ...(fixture === null || lifecycle === null ? {} : { fixtureMs: fixture.timeoutMs }),
-          ...(timeoutMs === undefined ? {} : { totalMs: timeoutMs }),
-        },
-        event,
-      );
+      const next = stepBounds(bounds, boundLimits, event);
       if (next === bounds) return;
       bounds = next;
       if (bounds.idle !== idleBefore) {
         cancelCapture();
         idleCapture = undefined;
         if (bounds.idle !== null) scheduleCapture(bounds.idle);
+      }
+      if (bounds.idle === null || event.kind === 'reported' || (event.kind === 'progress' && event.finished)) {
+        cpuLiveness?.reset();
+      }
+      if (bounds.idle !== null) {
+        cpuLiveness?.arm();
       }
       armBoundTimer();
     };
@@ -1483,6 +1536,7 @@ async function runCommand(
       removeSignalHandlers();
       cancelCapture();
       clearTimeout(boundTimer);
+      cpuLiveness?.stop();
       // Preserve explicit live membership before cancellation removes the queued process. A failed bounded observation
       // leaves the admission unconfirmed, never a manufactured queue or admission.
       signalCleanup = (leaf?.kind !== 'cargo' ? Promise.resolve() : queue.refresh(false))
@@ -1534,11 +1588,13 @@ async function runCommand(
         appendStderr(`${error.message}\n`);
         state.settled = true;
         queue.stop();
+        cpuLiveness?.stop();
         resolve({ code: 1, signal: null });
       });
       child.once(hooked === null ? 'exit' : 'close', (code: number | null, signal: NodeJS.Signals | null) => {
         state.settled = true;
         queue.stop();
+        cpuLiveness?.stop();
         resolve({ code, signal });
       });
     });
@@ -1554,10 +1610,13 @@ async function runCommand(
       }
       state.expiry = bound;
       clearTimeout(boundTimer);
+      cpuLiveness?.stop();
       const elapsedMs = Date.now() - startedAt;
       appendStderr(
         bound.kind === 'idle'
-          ? `\nCommand made no progress: no test finished or reported progress for ${bound.limitMs}ms (idleTimeoutMs=${bound.limitMs}) after ${elapsedMs}ms of runtime; ${
+          ? `\nCommand made no progress: no test finished or reported progress for ${bound.limitMs}ms (idleTimeoutMs=${bound.limitMs}${
+              bound.cpuActiveLimitMs === undefined ? '' : `, cpuActiveTimeoutMs=${bound.cpuActiveLimitMs}`
+            }) after ${elapsedMs}ms of runtime; ${
               bound.tests.length > 0
                 ? `still running: ${bound.tests.join(', ')}`
                 : 'the runner named no test still running'
@@ -1830,6 +1889,7 @@ async function runCommand(
       return { success: false, terminalOutput: outputChunks.join('') };
     }
     queue.stop();
+    cpuLiveness?.stop();
     await queue.idle();
     await termination;
     clearTimeout(boundTimer);

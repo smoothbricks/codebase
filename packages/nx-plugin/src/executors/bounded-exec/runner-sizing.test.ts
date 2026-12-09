@@ -316,32 +316,54 @@ describe('runner sizing', () => {
     });
     expect(sizeRunner({ kind: 'process', want: 1, testThreads: NO_CEILINGS }, 'bun scripts/x.ts', 1)).toEqual({
       command: 'bun scripts/x.ts',
-      env: { [CPU_TOKENS_ENV]: '1', RUST_TEST_THREADS: '1', NEXTEST_TEST_THREADS: '1' },
+      env: {
+        [CPU_TOKENS_ENV]: '1',
+        RUST_TEST_THREADS: '1',
+        NEXTEST_TEST_THREADS: '1',
+        GOMAXPROCS: '1',
+        RAYON_NUM_THREADS: '1',
+        TOKIO_WORKER_THREADS: '1',
+      },
     });
   });
 
-  it("sizes a process's test threads to its held grant, under inherited and configured ceilings", () => {
-    // A script's own `cargo test` takes rustc tokens from the executor's jobserver fifo, but its test threads take
-    // none, so the executor sets them to the whole grant the process holds.
+  it("sizes a process's test threads and child runtime concurrency to its held grant, under inherited and configured ceilings", () => {
+    // A script's own `cargo test` takes rustc tokens from the executor's jobserver fifo, while test threads and
+    // Go/Rayon/Tokio daemons take no jobserver token, so the executor bounds them to the whole grant the process holds.
     const unbounded = runnerDemand('bun scripts/x.ts', 5, 18, {});
     expect(unbounded).toEqual({ kind: 'process', want: 5, testThreads: NO_CEILINGS });
     expect(sizeRunner(unbounded, 'bun scripts/x.ts', 5)).toEqual({
       command: 'bun scripts/x.ts',
-      env: { [CPU_TOKENS_ENV]: '5', RUST_TEST_THREADS: '5', NEXTEST_TEST_THREADS: '5' },
+      env: {
+        [CPU_TOKENS_ENV]: '5',
+        RUST_TEST_THREADS: '5',
+        NEXTEST_TEST_THREADS: '5',
+        GOMAXPROCS: '5',
+        RAYON_NUM_THREADS: '5',
+        TOKIO_WORKER_THREADS: '5',
+      },
     });
     const capped = runnerDemand(
       'bun scripts/x.ts',
       5,
       18,
-      { RUST_TEST_THREADS: '4', NEXTEST_TEST_THREADS: '3' },
-      { RUST_TEST_THREADS: '2', NEXTEST_TEST_THREADS: '64' },
+      { RUST_TEST_THREADS: '4', NEXTEST_TEST_THREADS: '3', GOMAXPROCS: '4', RAYON_NUM_THREADS: '3' },
+      { RUST_TEST_THREADS: '2', NEXTEST_TEST_THREADS: '64', GOMAXPROCS: '2', TOKIO_WORKER_THREADS: '4' },
     );
     // A configured count lowers an inherited ceiling and never raises it.
-    expect(capped).toEqual({ kind: 'process', want: 5, testThreads: { rust: 2, nextest: 3 } });
+    expect(capped).toEqual({
+      kind: 'process',
+      want: 5,
+      testThreads: { rust: 2, nextest: 3 },
+      concurrency: { cargo: null, go: 2, rayon: 3, tokio: 4 },
+    });
     expect(sizeRunner(capped, 'bun scripts/x.ts', 5).env).toEqual({
       [CPU_TOKENS_ENV]: '5',
       RUST_TEST_THREADS: '2',
       NEXTEST_TEST_THREADS: '3',
+      GOMAXPROCS: '2',
+      RAYON_NUM_THREADS: '3',
+      TOKIO_WORKER_THREADS: '4',
     });
   });
 
@@ -350,7 +372,11 @@ describe('runner sizing', () => {
     const configured = { NEXTEST_TEST_THREADS: '64', CARGO_BUILD_JOBS: '64', RUST_TEST_THREADS: '64' };
     const nextest = runnerDemand('cargo nextest run --test-threads=18', 18, 18, inherited, configured);
     const cargo = runnerDemand('cargo test', 18, 18, inherited, configured);
-    expect(nextest).toEqual({ kind: 'nextest', want: 6 });
+    expect(nextest).toEqual({
+      kind: 'nextest',
+      want: 6,
+      concurrency: { cargo: 4, go: null, rayon: null, tokio: null },
+    });
     expect(cargo).toEqual({ kind: 'cargo', want: 4, testThreads: { rust: 2, nextest: 6 } });
     for (const tokens of [15, 18]) {
       expect(sizeRunner(nextest, 'cargo nextest run --test-threads=18', tokens)).toEqual({
@@ -426,12 +452,31 @@ describe("a reserved leaf's runner on its mbx grant", () => {
     );
   });
 
-  it("keeps a process's inherited test-thread ceilings under its grant", () => {
-    const demand: ReservedDemand = { kind: 'process', want: 4, testThreads: { rust: 2, nextest: null } };
+  it("keeps a process's inherited test-thread and compiler/runtime ceilings under its grant", () => {
+    const demand: ReservedDemand = {
+      kind: 'process',
+      want: 4,
+      testThreads: { rust: 2, nextest: null },
+      concurrency: { cargo: 2, go: 1, rayon: 3, tokio: null },
+    };
     expect(run(demand, 'script', '3')).toBe('script  | tokens=3 rust=2 nextest=3\n');
     expect(run(demand, 'script', '1')).toBe('script  | tokens=1 rust=1 nextest=1\n');
+    // Under an mbx reservation (MBX_SCHED_DISABLE=1), child Cargo/Go/Rayon/Tokio concurrency is bounded to the grant.
+    const checkConcurrency = (d: ReservedDemand, granted: string): string => {
+      const sized = `${grantedSizing(d, false)}printf "cargo=%s go=%s rayon=%s tokio=%s\\n" "$CARGO_BUILD_JOBS" "$GOMAXPROCS" "$RAYON_NUM_THREADS" "$TOKIO_WORKER_THREADS"`;
+      const shell = spawnSync('/bin/sh', ['-c', sized], {
+        env: { PATH: process.env.PATH, BOUNDED_EXEC_CPU_WANT: String(d.want), MBX_RESERVE_CPUS: granted },
+        encoding: 'utf8',
+      });
+      expect(shell.stderr).toBe('');
+      return shell.stdout;
+    };
+    expect(checkConcurrency(demand, '3')).toBe('cargo=2 go=1 rayon=3 tokio=3\n');
+    expect(checkConcurrency(demand, '1')).toBe('cargo=1 go=1 rayon=1 tokio=1\n');
+    expect(checkConcurrency({ kind: 'process', want: 1, testThreads: NO_CEILINGS }, '1')).toBe(
+      'cargo=1 go=1 rayon=1 tokio=1\n',
+    );
   });
-
   it('runs on no more than it asked for', () => {
     // A count above the ask, as an enclosing grant's could be, never widens the runner past it.
     expect(run({ kind: 'bun-parallel', want: 8 }, 'bun test --parallel', '12')).toBe(

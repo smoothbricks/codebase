@@ -36,16 +36,29 @@ export interface TestThreadCeilings {
 }
 
 /**
+ * Inherited compiler and runtime concurrency ceilings, lowered by configuration, enforced on reserved
+ * leaves (where `MBX_SCHED_DISABLE=1` turns off mbx's dynamic scheduler) and process leaves so child
+ * compilers and daemons stay within the held grant. Null where neither environment names one.
+ */
+export interface ConcurrencyCeilings {
+  readonly cargo: number | null;
+  readonly go: number | null;
+  readonly rayon: number | null;
+  readonly tokio: number | null;
+}
+
+/**
  * What a runner asks its pool for. A cargo build, and a process whose script may start Cargo, carry the test-thread
- * ceilings their sizing keeps; cargo-mutants carries how many cargo processes it runs at once, which share its grant.
+ * ceilings their sizing keeps; reserved and process leaves also carry any inherited compiler/runtime concurrency
+ * ceilings (`concurrency`); cargo-mutants carries how many cargo processes it runs at once, which share its grant.
  */
 export type Demand =
   | { kind: 'cargo'; want: number; testThreads: TestThreadCeilings }
-  | { kind: 'process'; want: number; testThreads: TestThreadCeilings }
+  | { kind: 'process'; want: number; testThreads: TestThreadCeilings; concurrency?: ConcurrencyCeilings }
   | { kind: 'cargo-mutants'; want: number; jobs: number }
-  | { kind: 'nextest'; want: number }
-  | { kind: 'bun-parallel'; want: number }
-  | { kind: 'stryker'; want: number }
+  | { kind: 'nextest'; want: number; concurrency?: ConcurrencyCeilings }
+  | { kind: 'bun-parallel'; want: number; concurrency?: ConcurrencyCeilings }
+  | { kind: 'stryker'; want: number; concurrency?: ConcurrencyCeilings }
   | { kind: 'vitest'; want: number }
   | { kind: 'go-test'; want: number };
 
@@ -164,9 +177,9 @@ export function runnerDemand(
         ? inheritedCeiling(inherited.CARGO_BUILD_JOBS, configured?.CARGO_BUILD_JOBS)
         : null;
   const want = Math.max(1, Math.min(requested, ceiling ?? requested));
+  const concurrency = readConcurrencyCeilings(inherited, configured);
   switch (kind) {
     case 'cargo':
-    case 'process':
       return {
         kind,
         want,
@@ -175,11 +188,37 @@ export function runnerDemand(
           nextest: inheritedCeiling(inherited.NEXTEST_TEST_THREADS, configured?.NEXTEST_TEST_THREADS),
         },
       };
+    case 'process':
+      return {
+        kind,
+        want,
+        testThreads: {
+          rust: inheritedCeiling(inherited.RUST_TEST_THREADS, configured?.RUST_TEST_THREADS),
+          nextest: inheritedCeiling(inherited.NEXTEST_TEST_THREADS, configured?.NEXTEST_TEST_THREADS),
+        },
+        ...(concurrency === undefined ? {} : { concurrency }),
+      };
     case 'cargo-mutants':
       return { kind, want, jobs };
+    case 'nextest':
+    case 'bun-parallel':
+    case 'stryker':
+      return { kind, want, ...(concurrency === undefined ? {} : { concurrency }) };
     default:
       return { kind, want };
   }
+}
+
+function readConcurrencyCeilings(
+  inherited: Readonly<NodeJS.ProcessEnv>,
+  configured?: Readonly<NodeJS.ProcessEnv>,
+): ConcurrencyCeilings | undefined {
+  const cargo = inheritedCeiling(inherited.CARGO_BUILD_JOBS, configured?.CARGO_BUILD_JOBS);
+  const go = inheritedCeiling(inherited.GOMAXPROCS, configured?.GOMAXPROCS);
+  const rayon = inheritedCeiling(inherited.RAYON_NUM_THREADS, configured?.RAYON_NUM_THREADS);
+  const tokio = inheritedCeiling(inherited.TOKIO_WORKER_THREADS, configured?.TOKIO_WORKER_THREADS);
+  if (cargo === null && go === null && rayon === null && tokio === null) return undefined;
+  return { cargo, go, rayon, tokio };
 }
 
 function runnerKind(command: string): RunnerKind {
@@ -328,16 +367,29 @@ export function sizeRunner(
       };
     case 'bun-parallel':
       return { command: command.replace(BUN_PARALLEL, `--parallel=${count}`), env: { [CPU_TOKENS_ENV]: held } };
-    case 'cargo':
-    case 'process': {
-      const threads = demand.kind === 'cargo' ? runnerCount : tokens;
+    case 'cargo': {
       const { rust, nextest } = demand.testThreads;
       return {
         command,
         env: {
           [CPU_TOKENS_ENV]: held,
-          RUST_TEST_THREADS: String(Math.min(threads, rust ?? threads)),
-          NEXTEST_TEST_THREADS: String(Math.min(threads, nextest ?? threads)),
+          RUST_TEST_THREADS: String(Math.min(runnerCount, rust ?? runnerCount)),
+          NEXTEST_TEST_THREADS: String(Math.min(runnerCount, nextest ?? runnerCount)),
+        },
+      };
+    }
+    case 'process': {
+      const { rust, nextest } = demand.testThreads;
+      const concurrency = demand.concurrency;
+      return {
+        command,
+        env: {
+          [CPU_TOKENS_ENV]: held,
+          RUST_TEST_THREADS: String(Math.min(tokens, rust ?? tokens)),
+          NEXTEST_TEST_THREADS: String(Math.min(tokens, nextest ?? tokens)),
+          GOMAXPROCS: String(Math.min(tokens, concurrency?.go ?? tokens)),
+          RAYON_NUM_THREADS: String(Math.min(tokens, concurrency?.rayon ?? tokens)),
+          TOKIO_WORKER_THREADS: String(Math.min(tokens, concurrency?.tokio ?? tokens)),
         },
       };
     }
@@ -373,10 +425,12 @@ export function sizeRunner(
 /**
  * The shell statements that run first in a reserved leaf's reservation and size its runner to the grant, which only
  * the command learns as it starts: `CPU_TOKENS_ENV` becomes the cores mbx granted (`GRANTED_CPUS_ENV`), never more
- * than the leaf asked for (`WANT_ENV`, set before it reserved). The test-thread variables a sizing sets follow from it,
- * under their inherited ceilings, outranking the target's own as a numeric grant's do (`sizeRunner`). A `gated` nextest
- * leaf's runner starts every thread of its ask instead: each case takes its core at the leaf's gate (case-gate.ts;
- * specs/cowshed/05_gateway.md, "A case starts on a core").
+ * than the leaf asked for (`WANT_ENV`, set before it reserved). Because a reserved leaf runs with `MBX_SCHED_DISABLE=1`
+ * (preventing re-entrant pool deadlock while holding static cores) and no jobserver fifo, it also bounds child
+ * compiler and runtime concurrency (`CARGO_BUILD_JOBS`, `GOMAXPROCS`, `RAYON_NUM_THREADS`, `TOKIO_WORKER_THREADS`)
+ * and test-thread variables to the granted count under their inherited ceilings, outranking the target's own as a
+ * numeric grant's do (`sizeRunner`). A `gated` nextest leaf's runner starts every thread of its ask instead: each case
+ * takes its core at the leaf's gate (case-gate.ts; specs/cowshed/05_gateway.md, "A case starts on a core").
  */
 export function grantedSizing(demand: ReservedDemand, gated: boolean): string {
   const asked = `$${WANT_ENV}`;
@@ -384,7 +438,14 @@ export function grantedSizing(demand: ReservedDemand, gated: boolean): string {
   const tokens = `$${CPU_TOKENS_ENV}`;
   const atMost = (ceiling: number | null): string =>
     ceiling === null ? `"${tokens}"` : `"$(( ${tokens} < ${ceiling} ? ${tokens} : ${ceiling} ))"`;
-  const statements = [`export ${CPU_TOKENS_ENV}="$(( ${named} < ${asked} ? ${named} : ${asked} ))"`];
+  const concurrency = demand.concurrency;
+  const statements = [
+    `export ${CPU_TOKENS_ENV}="$(( ${named} < ${asked} ? ${named} : ${asked} ))"`,
+    `export CARGO_BUILD_JOBS=${atMost(concurrency?.cargo ?? null)}`,
+    `export GOMAXPROCS=${atMost(concurrency?.go ?? null)}`,
+    `export RAYON_NUM_THREADS=${atMost(concurrency?.rayon ?? null)}`,
+    `export TOKIO_WORKER_THREADS=${atMost(concurrency?.tokio ?? null)}`,
+  ];
   switch (demand.kind) {
     case 'nextest':
       statements.push(`export NEXTEST_TEST_THREADS="${gated ? asked : tokens}"`);

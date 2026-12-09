@@ -16,6 +16,7 @@ import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../bounded-test-policy.js';
 import { processGroupHasMembers } from '../../process-group.js';
 import { ownedSocketDirectory, processesOf } from '../../testing.js';
 import { TEST_GATE_ENV, TEST_GATE_SERVED_ENV } from './case-gate.js';
+import type { CpuLivenessReader } from './cpu-liveness.js';
 import { type CpuPool, createCpuPool, takeParentCpuTokens } from './cpu-pool.js';
 import { CPU_RISING_CLASS } from './cpu-rise.js';
 import { endpointCapabilities } from './endpoint-life.js';
@@ -110,6 +111,9 @@ const INHERITED_SIZING_ENV = [
   'NEXTEST_TEST_THREADS',
   'RUST_TEST_THREADS',
   'CARGO_BUILD_JOBS',
+  'GOMAXPROCS',
+  'RAYON_NUM_THREADS',
+  'TOKIO_WORKER_THREADS',
   'CARGO_MAKEFLAGS',
   'MAKEFLAGS',
   'MFLAGS',
@@ -1071,13 +1075,13 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     releaseFixtureGroup(owned);
   });
 
-  it('ends a test that only gains CPU and reports no progress at its bound, and names it a build inside the test', async () => {
+  it('ends a runaway CPU-only spin loop at the hard cpuActiveTimeoutMs ceiling and names it a build inside the test', async () => {
     if (process.platform === 'win32') return;
     const workspace = await createWorkspace();
     const record = { task: { id: 'app:test', hash: null }, directory: join(workspace.root, 'compile') };
-    // A compile inside a test: its tree gains CPU and reports nothing. Real timers: the capture's two censuses fall
-    // inside its window before the bound, and the bound expires on its own schedule; CPU never restarts it. The burn
-    // yields between 50ms slices, so its lifeline still ends it when the runner dies.
+    // A runaway compile/spin inside a test: its tree gains real CPU via procinfo and reports nothing. Real timers:
+    // CPU progress extends idleTimeoutMs (15s) up to cpuActiveTimeoutMs (20s), where the pre-signal capture runs and
+    // ends the runaway loop with CPU_RISING_CLASS and cpuRising naming compile.js.
     await workspace.write(
       'compile.js',
       [
@@ -1095,7 +1099,12 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     const owned: { group?: number } = {};
 
     const result = await runBoundedExec(
-      { command: 'node compile.js', idleTimeoutMs: HANG_CAPTURE_MS + 5_000, killAfterMs: 0 },
+      {
+        command: 'node compile.js',
+        idleTimeoutMs: HANG_CAPTURE_MS + 5_000,
+        cpuActiveTimeoutMs: HANG_CAPTURE_MS + 10_000,
+        killAfterMs: 0,
+      },
       { ...workspace.context, record, stdout: ownFixtureGroup(owned) },
       createProcessTreeKiller(),
       null,
@@ -1104,6 +1113,7 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
     const output = result.terminalOutput;
     expect(result.success).toBe(false);
     expect(output).toContain('Command made no progress');
+    expect(output).toContain(`cpuActiveTimeoutMs=${HANG_CAPTURE_MS + 10_000}`);
     expect(output).toContain(CPU_RISING_CLASS);
     const verdict = (await readRecord(record.directory))?.verdict;
     if (verdict?.outcome !== 'wedged') throw new Error(`the run is not wedged: ${JSON.stringify(verdict)}`);
@@ -1112,6 +1122,200 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
       output,
     ).toBe(true);
     releaseFixtureGroup(owned);
+  });
+
+  it('uses kernel CPU liveness to spare CPU-active work past idleTimeoutMs, kill sleeping hangs at idleTimeoutMs, and cap spin loops at cpuActiveTimeoutMs', async () => {
+    const workspace = await createWorkspace();
+    // Deterministic walk on a fake awake clock + injected CpuLivenessReader (standing in for the OS):
+    // 1. CPU-active work outlives idleTimeoutMs (180s) up to 240s with zero hang captures and passes on exit.
+    // 2. Sleeping hang (0 CPU delta) is killed promptly at idleTimeoutMs (180s).
+    // 3. Runaway spin-loop (continuous CPU delta, never finishes) is killed at default 3x ceiling (540s).
+    const limit = BOUNDED_TEST_IDLE_TIMEOUT_MS;
+    const startedUs = 1_792_000_000_000_000;
+    const makeReader = (cpuPerTickMs: number): CpuLivenessReader => {
+      let ticks = 0;
+      return {
+        processGroups: null,
+        processLineages: (pids) => pids.map((pid) => ({ pid, ppid: 1, pgid: pid, zombie: false })),
+        childPids: () => [],
+        startedUs: () => startedUs,
+        cpuTimeNs: () => {
+          ticks += 1;
+          return BigInt(ticks * cpuPerTickMs) * 1_000_000n;
+        },
+      };
+    };
+
+    const socketRoot = await ownedSocketDirectory('cpu-liveness-', 'done.sock');
+    workspaces.push(socketRoot);
+    const doneSocket = join(socketRoot, 'done.sock');
+    const clientConnected = Promise.withResolvers<Socket>();
+    const server = createServer((sock) => clientConnected.resolve(sock));
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(doneSocket, resolve);
+    });
+    await workspace.write(
+      'gated-worker.js',
+      [
+        "const { connect } = require('node:net');",
+        `const s = connect(${JSON.stringify(doneSocket)}, () => console.log('worker-ready'));`,
+        "s.on('data', () => { console.log('worker-done'); process.exit(0); });",
+        "s.on('error', () => process.exit(1));",
+        '',
+      ].join('\n'),
+    );
+
+    jest.useFakeTimers();
+    let awake = 0;
+    const clock = jest.spyOn(performance, 'now').mockImplementation(() => awake);
+    const advance = async (stepMs: number): Promise<void> => {
+      awake += stepMs;
+      jest.advanceTimersByTime(stepMs);
+      await Promise.resolve();
+    };
+    const captures: number[] = [];
+    const fakeCapture = (request: { awakeExpiresAtMs: number; awakeNow(): number }) => {
+      captures.push(request.awakeExpiresAtMs);
+      const now = Date.now();
+      return Promise.resolve({
+        startedAtMs: now,
+        capturedAtMs: now,
+        offsetFromExpiryMs: 0,
+        outcome: 'none' as const,
+        lockWaits: [],
+        cpuRising: [],
+        text: 'fake capture\n',
+      });
+    };
+    try {
+      // Phase 1: actively burning CPU (5s CPU per 15s sample) survives past 180s to 240s, then finishes cleanly.
+      const ready1 = Promise.withResolvers<void>();
+      let activeStdout = '';
+      const activeRun = runBoundedExec(
+        { command: 'node gated-worker.js', idleTimeoutMs: limit, killAfterMs: 0 },
+        {
+          ...workspace.context,
+          stdout: (chunk) => {
+            activeStdout += chunk;
+            if (chunk.includes('worker-ready')) ready1.resolve();
+          },
+        },
+        createProcessTreeKiller(),
+        null,
+        null,
+        fakeCapture,
+        null,
+        undefined,
+        makeReader(5_000),
+      );
+      await ready1.promise;
+      const sock = await clientConnected.promise;
+      // Advance 240s in 5s steps (divides both the 15s sample interval and 10s pre-expiry capture mark).
+      for (let elapsed = 0; elapsed < 240_000; elapsed += 5_000) {
+        await advance(5_000);
+      }
+      expect(captures).toEqual([]);
+      sock.end('go\n');
+      const activeResult = await activeRun;
+      expect(activeResult.success, activeResult.terminalOutput).toBe(true);
+      expect(activeStdout).toContain('worker-done');
+      expect(activeResult.terminalOutput).not.toContain('made no progress');
+
+      // Phase 2: sleeping hang (0 CPU delta) is killed promptly at idleTimeoutMs (180s).
+      awake = 0;
+      captures.length = 0;
+      const ready2 = Promise.withResolvers<void>();
+      const sleepRun = runBoundedExec(
+        {
+          command: 'node -e "console.log(\'sleep-ready\'); process.stdin.resume()"',
+          idleTimeoutMs: limit,
+          killAfterMs: 0,
+        },
+        {
+          ...workspace.context,
+          stdout: (chunk) => {
+            if (chunk.includes('sleep-ready')) ready2.resolve();
+          },
+        },
+        createProcessTreeKiller(),
+        null,
+        null,
+        fakeCapture,
+        null,
+        undefined,
+        makeReader(0),
+      );
+      await ready2.promise;
+      for (let elapsed = 0; elapsed < limit; elapsed += 5_000) {
+        await advance(5_000);
+      }
+      const sleepResult = await sleepRun;
+      expect(sleepResult.success).toBe(false);
+      expect(sleepResult.terminalOutput).toContain(`idleTimeoutMs=${limit}`);
+      expect(sleepResult.terminalOutput).not.toContain('cpuActiveTimeoutMs=');
+      expect(captures).toEqual([limit]);
+
+      // Phase 3: runaway infinite spin-loop (continuous CPU delta) is bounded at default 3x ceiling (540s).
+      awake = 0;
+      captures.length = 0;
+      const ready3 = Promise.withResolvers<void>();
+      const spinRun = runBoundedExec(
+        {
+          command: 'node -e "console.log(\'spin-ready\'); process.stdin.resume()"',
+          idleTimeoutMs: limit,
+          killAfterMs: 0,
+        },
+        {
+          ...workspace.context,
+          stdout: (chunk) => {
+            if (chunk.includes('spin-ready')) ready3.resolve();
+          },
+        },
+        createProcessTreeKiller(),
+        null,
+        null,
+        fakeCapture,
+        null,
+        undefined,
+        makeReader(5_000),
+      );
+      await ready3.promise;
+      for (let elapsed = 0; elapsed < 3 * limit; elapsed += 5_000) {
+        await advance(5_000);
+      }
+      const spinResult = await spinRun;
+      expect(spinResult.success).toBe(false);
+      expect(spinResult.terminalOutput).toContain(`idleTimeoutMs=${limit}, cpuActiveTimeoutMs=${3 * limit}`);
+      expect(captures).toEqual([3 * limit]);
+    } finally {
+      clock.mockRestore();
+      jest.useRealTimers();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it('refuses cpuActiveTimeoutMs when idleTimeoutMs is absent or larger than cpuActiveTimeoutMs', async () => {
+    const workspace = await createWorkspace();
+    const withoutIdle = await runBoundedExec(
+      { command: 'true', timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS, cpuActiveTimeoutMs: 1_000 },
+      workspace.context,
+      createProcessTreeKiller(),
+      null,
+    );
+    expect(withoutIdle.success).toBe(false);
+    expect(withoutIdle.terminalOutput).toContain('cpuActiveTimeoutMs requires idleTimeoutMs');
+
+    const smaller = await runBoundedExec(
+      { command: 'true', idleTimeoutMs: 5_000, cpuActiveTimeoutMs: 4_000 },
+      workspace.context,
+      createProcessTreeKiller(),
+      null,
+    );
+    expect(smaller.success).toBe(false);
+    expect(smaller.terminalOutput).toContain(
+      'cpuActiveTimeoutMs requires idleTimeoutMs and must be at least idleTimeoutMs',
+    );
   });
 
   it("counts bun's dots on stderr as finished tests", async () => {
@@ -2655,6 +2859,52 @@ describe('@smoothbricks/nx-plugin:bounded-exec', () => {
       await endpoint.released(leaves);
       const byId = (left: number, right: number) => left - right;
       expect([...endpoint.releases].sort(byId)).toEqual(endpoint.reserves.map(({ id }) => id).sort(byId));
+    } finally {
+      for (const [name, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      await endpoint.close();
+    }
+  });
+
+  it('bounds child compiler and runtime concurrency to the granted cores on a reserved process leaf under mbx', async () => {
+    const workspace = await createWorkspace();
+    const endpoint = await standInReservations((heard) => Math.min(heard.cpus, 2));
+    const saved = {
+      MBX_SCHEDULER: process.env.MBX_SCHEDULER,
+      MBX_CACHE_DIR: process.env.MBX_CACHE_DIR,
+      [RESERVATIONS_ENV]: process.env[RESERVATIONS_ENV],
+    };
+    process.env.MBX_SCHEDULER = '1';
+    process.env.MBX_CACHE_DIR = join(workspace.root, 'mbx-cache');
+    process.env[RESERVATIONS_ENV] = endpoint.socket;
+    const probe =
+      'printf "tokens=%s reserve=%s disable=%s dir=[%s] cargo=%s go=%s rayon=%s tokio=%s rust=%s nextest=%s\\n" ' +
+      '"$BOUNDED_EXEC_CPU_TOKENS" "$MBX_RESERVE_CPUS" "$MBX_SCHED_DISABLE" "$MBX_SCHED_DIR" ' +
+      '"$CARGO_BUILD_JOBS" "$GOMAXPROCS" "$RAYON_NUM_THREADS" "$TOKIO_WORKER_THREADS" "$RUST_TEST_THREADS" "$NEXTEST_TEST_THREADS"';
+    try {
+      const single = await runBoundedExec(
+        { command: probe, timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS },
+        workspace.context,
+        createProcessTreeKiller(),
+        null,
+      );
+      expect(single.success, single.terminalOutput).toBe(true);
+      expect(single.terminalOutput).toContain(
+        'tokens=1 reserve=1 disable=1 dir=[] cargo=1 go=1 rayon=1 tokio=1 rust=1 nextest=1\n',
+      );
+
+      const multi = await runBoundedExec(
+        { command: probe, parallelism: 4, env: { GOMAXPROCS: '1' }, timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS },
+        workspace.context,
+        createProcessTreeKiller(),
+        null,
+      );
+      expect(multi.success, multi.terminalOutput).toBe(true);
+      expect(multi.terminalOutput).toContain(
+        'tokens=2 reserve=2 disable=1 dir=[] cargo=2 go=1 rayon=2 tokio=2 rust=2 nextest=2\n',
+      );
     } finally {
       for (const [name, value] of Object.entries(saved)) {
         if (value === undefined) delete process.env[name];

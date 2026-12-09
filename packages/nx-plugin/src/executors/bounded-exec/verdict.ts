@@ -361,7 +361,12 @@ function decodeEntities(value: string): string {
 export type ExpiredBound =
   | { readonly kind: 'total'; readonly limitMs: number }
   | { readonly kind: 'fixture'; readonly limitMs: number }
-  | { readonly kind: 'idle'; readonly limitMs: number; readonly tests: readonly string[] };
+  | {
+      readonly kind: 'idle';
+      readonly limitMs: number;
+      readonly tests: readonly string[];
+      readonly cpuActiveLimitMs?: number;
+    };
 
 /** How a run ended, as the executor saw it. */
 export interface RunEnd {

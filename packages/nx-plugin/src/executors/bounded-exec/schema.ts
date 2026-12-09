@@ -41,15 +41,23 @@ export interface BoundedExecCommand {
   /** Absolute wall-clock ceiling: a backstop against an unbounded run, not a performance budget. */
   timeoutMs?: number;
   /**
-   * Kill the process tree when no test has finished for this long (`progress.ts`). Absent means no progress bound.
+   * Kill the process tree when no test has finished and no progress has been observed for this long (`progress.ts`,
+   * `cpu-liveness.ts`). Absent means no progress bound.
    *
-   * This is the bound that catches a hang. A hung test never finishes, whatever its runner keeps printing about it,
-   * and the tests still running when it fires are named in the verdict. Unlike `timeoutMs` it does not scale with
-   * the size of the suite or the load on the machine: a machine ten times slower still finishes tests, just further
-   * apart, and each gap is bounded by the slowest single test rather than by the total. A command that reports no
-   * tests makes progress only by exiting.
+   * This is the bound that catches a hang. A sleeping/stalled process tree (0 CPU progress, no finished test, no
+   * explicit `moved` record) ends promptly at `idleTimeoutMs`, and the tests still running when it fires are named
+   * in the verdict. A process tree actively gaining kernel CPU time (measured natively via `@smoothbricks/procinfo`)
+   * extends `idleTimeoutMs` up to `cpuActiveTimeoutMs` (default `3 * idleTimeoutMs`) so CPU-active work stretched by
+   * host contention is not falsely killed while runaway spin-loops remain bounded.
    */
   idleTimeoutMs?: number;
+  /**
+   * Hard awake-time ceiling (ms) for an interval with active process-tree CPU progress but no finished test and no
+   * explicit progress-channel `moved` record. Defaults to `3 * idleTimeoutMs` when `idleTimeoutMs` is set. Set equal
+   * to `idleTimeoutMs` to disable CPU-active extension. Refused without `idleTimeoutMs` or when less than
+   * `idleTimeoutMs`.
+   */
+  cpuActiveTimeoutMs?: number;
   killAfterMs?: number;
 
   /**
@@ -88,7 +96,10 @@ export interface BoundedExecCommand {
    * The most threads or processes the command runs at once, which is how many CPU tokens it asks
    * its live parent pool for. Absent, the runner in the command decides:
    * nextest and cargo one per core, `bun test --parallel=N` N, anything else one. The actual grant
-   * reaches the command as `BOUNDED_EXEC_CPU_TOKENS`, with its sub-pool in `BOUNDED_EXEC_CPU_POOL`.
+   * reaches the command as `BOUNDED_EXEC_CPU_TOKENS` (and on reserved/process leaves bounds child
+   * compilers and runtimes via `CARGO_BUILD_JOBS`, `GOMAXPROCS`, `RAYON_NUM_THREADS`,
+   * `TOKIO_WORKER_THREADS`, `RUST_TEST_THREADS` and `NEXTEST_TEST_THREADS`), with its sub-pool in
+   * `BOUNDED_EXEC_CPU_POOL`.
    */
   parallelism?: number;
   forwardAllArgs?: boolean;

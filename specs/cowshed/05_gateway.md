@@ -2522,21 +2522,26 @@ The leaf's shell asks its executor on descriptor 5, one line naming its count (`
 `cowshed: mbx reserve wait start cpus=<c> priority=<p>`, with ` min=<m>` after the count when its reservation names a
 minimum ("A minimum for a whole suite"), reads back the cores granted, closes the descriptor, and runs its command in
 the same shell with `MBX_RESERVE_CPUS` set to that count, `MBX_SCHED_DISABLE=1` and an empty `MBX_SCHED_DIR`, what
-`mbx reserve` gives its own command, so no process starts for the reservation. A refusal ends the descriptor unanswered
-and fails the leaf with an `operational` verdict whose cause is `reservation-refused`: the endpoint it asked, the
-connect error's code (`ENOENT` when the endpoint's socket is gone) and mbx's error; its output says bounded-exec ended
-the command and why. A run whose endpoint did not start says why in its own output and publishes the same reason to its
-tasks in `BOUNDED_EXEC_RESERVATIONS_UNSERVED`, and its reserved leaves refuse to run, naming `MBX_RESERVATIONS_SOCKET`
-and that reason: a gate's failures-only output shows each leaf's refusal, never the run's own warning. A leaf whose run
-published neither says so, since then its run's `preTasksExecution` never served it or its environment never reached the
-task. No reserved leaf runs beside the pool. A leaf ended before its grant records a `queued` verdict with its wait on
-the endpoint. Enforced by the stand-in endpoint cases of `executor.test.ts` (a run of reserved leaves starts no mbx
-process and asks over one connection, each runner on its grant; a leaf whose run serves none names why),
-`endpoint-life.test.ts` and `reservation-connection.test.ts` (the endpoint's life in its run and a leaf's connection,
-each judged over generated orders of the events its shell observes), `mbx-reservations.test.ts` (the client and the run
-hook over real processes and sockets), `mbx-reservations-run.test.ts` (a real Nx run of the compiled plugin whose daemon
-is killed while its first reserved leaf holds a grant: the next leaf is granted by the same endpoint, and the endpoint
-has ended once the run has) and `mbx-pool.test.ts` (the leaf's shell), and by mbx's own suite for the endpoint.
+`mbx reserve` gives its own command, so no process starts for the reservation and nested work never deadlocks
+re-entering the pool. Because `MBX_SCHED_DISABLE=1` disables mbx's dynamic scheduler inside the grant and no jobserver
+fifo is served, the leaf's sizing also exports `CARGO_BUILD_JOBS`, `GOMAXPROCS`, `RAYON_NUM_THREADS` and
+`TOKIO_WORKER_THREADS` (alongside `BOUNDED_EXEC_CPU_TOKENS` and test-thread variables) capped to the granted count under
+any lower inherited ceilings, so child compilers and daemons stay within the reservation. A refusal ends the descriptor
+unanswered and fails the leaf with an `operational` verdict whose cause is `reservation-refused`: the endpoint it asked,
+the connect error's code (`ENOENT` when the endpoint's socket is gone) and mbx's error; its output says bounded-exec
+ended the command and why. A run whose endpoint did not start says why in its own output and publishes the same reason
+to its tasks in `BOUNDED_EXEC_RESERVATIONS_UNSERVED`, and its reserved leaves refuse to run, naming
+`MBX_RESERVATIONS_SOCKET` and that reason: a gate's failures-only output shows each leaf's refusal, never the run's own
+warning. A leaf whose run published neither says so, since then its run's `preTasksExecution` never served it or its
+environment never reached the task. No reserved leaf runs beside the pool. A leaf ended before its grant records a
+`queued` verdict with its wait on the endpoint. Enforced by the stand-in endpoint cases of `executor.test.ts` (a run of
+reserved leaves starts no mbx process and asks over one connection, each runner on its grant; a leaf whose run serves
+none names why), `endpoint-life.test.ts` and `reservation-connection.test.ts` (the endpoint's life in its run and a
+leaf's connection, each judged over generated orders of the events its shell observes), `mbx-reservations.test.ts` (the
+client and the run hook over real processes and sockets), `mbx-reservations-run.test.ts` (a real Nx run of the compiled
+plugin whose daemon is killed while its first reserved leaf holds a grant: the next leaf is granted by the same
+endpoint, and the endpoint has ended once the run has) and `mbx-pool.test.ts` (the leaf's shell), and by mbx's own suite
+for the endpoint.
 
 **A Vitest or Go test leaf enters no pool.** It reserves nothing and runs with its own default workers, uncapped
 (owner's ruling, 2026-10-31). Reserved at that default, which sizes to the host (Vitest one worker per core but one, Go

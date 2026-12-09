@@ -46,7 +46,12 @@
     "idleTimeoutMs": {
       "type": "number",
       "minimum": 1,
-      "description": "Kill the process tree when no test has finished for this many milliseconds: a runner's finished-test, file or package report, including Vitest reporter results, or a bun dot. Output that reports no finished test (a SLOW warning, a heartbeat) is not progress. A command that reports no tests makes progress only by exiting. Omit for no progress bound."
+      "description": "Kill a stalled process tree when no test has finished, no progress-channel record arrived, and kernel process-tree CPU (via procinfo) made no progress for this many milliseconds. Output that reports no finished test (a SLOW warning, a heartbeat) is not progress. Actively CPU-progressing trees extend up to cpuActiveTimeoutMs (default 3 * idleTimeoutMs). Omit for no progress bound."
+    },
+    "cpuActiveTimeoutMs": {
+      "type": "number",
+      "minimum": 1,
+      "description": "Hard awake-time ceiling in milliseconds for an interval with active process-tree CPU progress (measured natively via procinfo) but no finished test and no explicit progress-channel record. Defaults to 3 * idleTimeoutMs when idleTimeoutMs is set, bounding runaway spin-loops while preventing false hang kills on CPU-active work under contention. Set equal to idleTimeoutMs to disable CPU-active extension. Refused without idleTimeoutMs or when less than idleTimeoutMs."
     },
     "killAfterMs": {
       "type": "number",
@@ -79,7 +84,7 @@
     "parallelism": {
       "type": "integer",
       "minimum": 1,
-      "description": "Requested threads or processes before inherited runner ceilings: positive NEXTEST_TEST_THREADS and CARGO_BUILD_JOBS cap their respective runners, and configured counts may only lower an inherited ceiling. Omit to let the command decide (nextest and cargo one per core, `bun test --parallel=N` N, anything else one). Runner concurrency is min(bounded request, tokens its parent CPU pool grants); the actual held grant reaches the command as BOUNDED_EXEC_CPU_TOKENS, with its sub-pool in BOUNDED_EXEC_CPU_POOL."
+      "description": "Requested threads or processes before inherited runner ceilings: positive NEXTEST_TEST_THREADS and CARGO_BUILD_JOBS cap their respective runners, and configured counts may only lower an inherited ceiling. Omit to let the command decide (nextest and cargo one per core, `bun test --parallel=N` N, anything else one). Runner concurrency is min(bounded request, tokens its parent CPU pool grants); the actual held grant reaches the command as BOUNDED_EXEC_CPU_TOKENS (and bounds child compilers/runtimes via CARGO_BUILD_JOBS, GOMAXPROCS, RAYON_NUM_THREADS, TOKIO_WORKER_THREADS, RUST_TEST_THREADS, and NEXTEST_TEST_THREADS on reserved/process leaves), with its sub-pool in BOUNDED_EXEC_CPU_POOL."
     },
     "forwardAllArgs": {
       "type": "boolean",
