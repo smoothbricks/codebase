@@ -2,11 +2,9 @@
  * Compile-time phantom aspect brand infrastructure.
  *
  * All brands in this module are 100% erased at emit time (zero runtime bytes,
- * zero wrapper objects, zero allocations). Each branded type carries both:
- *   1. An unexported `unique symbol` phantom property (`ASPECT_BRAND`) that
- *      prevents structural forgery in standard TypeScript (`tsc` / `tsgo`).
- *   2. The canonical `__aspect_tags` phantom property recognized by static
- *      aspect checkers and ahead-of-time compilers (`scriptc`).
+ * zero wrapper objects, zero allocations). Each branded type carries an
+ * unexported ambient `unique symbol` phantom property (`ASPECT_BRAND`) that
+ * prevents structural forgery in standard TypeScript (`tsc` / `tsgo`).
  */
 
 declare const ASPECT_BRAND: unique symbol;
@@ -22,7 +20,6 @@ type IsAny<T> = 0 extends 1 & T ? true : false;
  */
 export interface AspectMarker<Tags extends string> {
   readonly [ASPECT_BRAND]: { readonly [K in Tags]: true };
-  readonly __aspect_tags: { readonly [K in Tags]: true };
 }
 
 /**
@@ -82,7 +79,7 @@ export type StripAspects<T> =
                                           ? T extends (infer M)[]
                                             ? M[]
                                             : readonly U[]
-                                          : Omit<T, typeof ASPECT_BRAND | '__aspect_tags'>;
+                                          : Omit<T, typeof ASPECT_BRAND>;
 
 /**
  * Evaluates to `true` iff every branch of `T` statically carries every tag in `Tag`.

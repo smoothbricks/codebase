@@ -75,7 +75,7 @@ describe('@smoothbricks/aspects metadata & zero-overhead contracts', () => {
 
     expect<Uint8Array>(admitted).toBe(raw);
     expect(Object.is(admitted, raw)).toBe(true);
-    expect('__aspect_tags' in admitted).toBe(false);
+    expect(Object.getOwnPropertyNames(admitted)).toEqual(Object.getOwnPropertyNames(raw));
     expect(Object.getOwnPropertySymbols(admitted)).toHaveLength(0);
   });
 
@@ -423,7 +423,8 @@ describe('compile-time nominal brand & anti-forgery contracts', () => {
     const unbrandedBytes = new Uint8Array(16);
     const unbrandedNum = 5;
     const unbrandedKeys = new Uint32Array([1, 2, 3]);
-    const fakeBrand = Object.assign(new Uint8Array(16), { __aspect_tags: { Ascii: true as const } });
+    const fakeSymbol = Symbol('ASPECT_BRAND');
+    const fakeBrand = Object.assign(new Uint8Array(16), { [fakeSymbol]: { Ascii: true as const } });
 
     const acceptSortedAscTs = (xs: Aspect<Uint32Array, Sorted<'asc', 'ts'>>): number => xs.length;
     const acceptSortedDesc = (xs: Aspect<Uint32Array, Sorted<'desc'>>): number => xs.length;
@@ -437,7 +438,7 @@ describe('compile-time nominal brand & anti-forgery contracts', () => {
     ): void => {
       // @ts-expect-error unbranded Uint8Array cannot satisfy Ascii
       acceptAscii(unbrandedBytes);
-      // @ts-expect-error manual __aspect_tags object cannot forge private ASPECT_BRAND unique symbol
+      // @ts-expect-error external symbol cannot forge private ASPECT_BRAND unique symbol
       acceptAscii(fakeBrand);
       // @ts-expect-error unbranded Uint8Array cannot satisfy MinByteLength<16>
       acceptMin16(unbrandedBytes);
