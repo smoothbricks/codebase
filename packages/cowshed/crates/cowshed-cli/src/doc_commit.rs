@@ -17,6 +17,7 @@ use std::process::Stdio;
 
 use cowshed_core::api::dto::{DocCommitReport, GitOid};
 use cowshed_core::declared_land::{self as declared, DocDeclaration, DocRefusal, StatusEntry};
+use cowshed_core::land_turn::GatedCommand;
 use cowshed_core::runtime::ref_turn::{RefTurn, RefWriter};
 use cowshed_core::storage::bootstrap::CanonicalRoots;
 use cowshed_core::{CowshedError, Result};
@@ -93,6 +94,8 @@ where
         Edit::Patch(_) => None,
     };
     let state = Scratch::new()?;
+    std::fs::write(state.path("message"), &message)
+        .map_err(|error| state.failed("write the commit message", &error))?;
     let socket = args
         .gateway_socket
         .clone()
@@ -104,7 +107,6 @@ where
         environment: &environment,
         turn: &mut turn,
         state: &state,
-        message: &message,
     };
     let held = hold.run(&edit, icm.as_deref(), doc, output).await;
     let ended = match &held {
@@ -533,10 +535,6 @@ struct Hold<'a> {
     environment: &'a [(OsString, OsString)],
     turn: &'a mut RefTurn,
     state: &'a Scratch,
-    /// The commit message, given to `git commit -F -` on its stdin: the hold writes a bound
-    /// command's stdin only once the gateway has answered its bind, so a commit the gateway does
-    /// not bind reads no message and never writes main's ref.
-    message: &'a [u8],
 }
 
 impl Hold<'_> {
@@ -697,12 +695,14 @@ impl Hold<'_> {
                     written.staged = true;
                 }
             }
-            let mut argv: Vec<OsString> =
-                ["git", "--literal-pathspecs", "commit", "--only", "-F", "-", "--"]
-                    .map(OsString::from)
-                    .to_vec();
+            let message = self.state.path("message");
+            let mut argv: Vec<OsString> = ["git", "--literal-pathspecs", "commit", "--only", "-F"]
+                .map(OsString::from)
+                .to_vec();
+            argv.push(message.into_os_string());
+            argv.push(OsString::from("--"));
             argv.extend(paths.iter().map(OsString::from));
-            let (status, stdout) = self.declared(&argv, Some(self.message)).await?;
+            let (status, stdout) = self.declared(&argv, None).await?;
             if !status.success() {
                 return Err(CowshedError::conflict(
                     format!(
@@ -1307,13 +1307,15 @@ impl Hold<'_> {
         argv: &[OsString],
         stdin: Option<&[u8]>,
     ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
-        let command = crate::declared_land::declared_command(self.main, argv, self.environment)?;
+        let command =
+            crate::declared_land::declared_bound_command(self.main, argv, self.environment)?;
         run(command, stdin, true, &mut *self.turn).await
     }
 }
 
 /// Run `git -C <dir> <args>`: in `environment` (the caller's when empty) and, when `turn` is
-/// given, bound to that turn. A nonzero exit is an error naming git's stderr.
+/// given, bound to that turn behind its gate ([`run_split`]). A nonzero exit is an error naming
+/// git's stderr.
 async fn git(
     directory: &Path,
     args: &[&str],
@@ -1322,18 +1324,26 @@ async fn git(
     extra: &[(OsString, OsString)],
     turn: Option<&mut RefTurn>,
 ) -> Result<Vec<u8>> {
-    let mut command = std::process::Command::new("git");
-    command.arg("-C").arg(directory).args(args);
-    if !environment.is_empty() {
-        command
-            .env_clear()
-            .envs(environment.iter().map(|(name, value)| (name, value)));
-        let policy = cowshed_core::held_lock::held_command_environment(None)
-            .map_err(CowshedError::internal)?;
-        command.envs(policy.iter().map(|(name, value)| (&**name, &**value)));
-    }
-    command.envs(extra.iter().map(|(name, value)| (name, value)));
-    let (status, stdout, stderr) = run_split(command, stdin, turn).await?;
+    let command = match turn {
+        Some(turn) => HoldCommand::Bound(
+            git_command(
+                GatedCommand::new("git"),
+                directory,
+                args,
+                environment,
+                extra,
+            )?,
+            turn,
+        ),
+        None => HoldCommand::Free(git_command(
+            std::process::Command::new("git"),
+            directory,
+            args,
+            environment,
+            extra,
+        )?),
+    };
+    let (status, stdout, stderr) = run_split(command, stdin).await?;
     if status.success() {
         return Ok(stdout);
     }
@@ -1348,30 +1358,71 @@ async fn git(
     ))
 }
 
+/// `git -C <dir> <args>` on `command`, in `environment` (the caller's when empty, else with the
+/// held-command policies) with `extra` laid over it.
+fn git_command<C: std::borrow::BorrowMut<std::process::Command>>(
+    mut command: C,
+    directory: &Path,
+    args: &[&str],
+    environment: &[(OsString, OsString)],
+    extra: &[(OsString, OsString)],
+) -> Result<C> {
+    let git = command.borrow_mut();
+    git.arg("-C").arg(directory).args(args);
+    if !environment.is_empty() {
+        git.env_clear()
+            .envs(environment.iter().map(|(name, value)| (name, value)));
+        let policy = cowshed_core::held_lock::held_command_environment(None)
+            .map_err(CowshedError::internal)?;
+        git.envs(policy.iter().map(|(name, value)| (&**name, &**value)));
+    }
+    git.envs(extra.iter().map(|(name, value)| (name, value)));
+    Ok(command)
+}
 async fn run(
-    command: std::process::Command,
+    command: GatedCommand,
     stdin: Option<&[u8]>,
     merge: bool,
     turn: &mut RefTurn,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
-    let (status, mut stdout, stderr) = run_split(command, stdin, Some(turn)).await?;
+    let (status, mut stdout, stderr) = run_split(HoldCommand::Bound(command, turn), stdin).await?;
     if merge {
         stdout.extend_from_slice(&stderr);
     }
     Ok((status, stdout))
 }
 
-/// Run `command` and answer its status, stdout and stderr. Under the ref turn it binds itself to
-/// the turn as it starts ([`RefTurn::bind_at_exec`]), so the turn is held until it exits, however
-/// this process ends. One the gateway does not bind, one whose stdin cannot be written and one
-/// still running when the turn is lost are sent SIGTERM, and the hold fails once it has ended, so
-/// nothing runs in main beside the next writer and nothing is put back while it runs.
+/// A command a hold runs: bound to the ref turn behind its gate, or, outside every turn, free.
+pub(crate) enum HoldCommand<'turn> {
+    Bound(GatedCommand, &'turn mut RefTurn),
+    Free(std::process::Command),
+}
+
+/// Run `command` and answer its status, stdout and stderr. A bound command binds itself to the
+/// ref turn as it starts ([`RefTurn::bind_at_exec`]), so the turn is held until it exits however
+/// this process ends, and runs only once the gateway has answered that bind: until this process
+/// opens its gate it is the gate, which runs nothing, so no bound command writes before its bind
+/// is answered (05_gateway.md "Land turns"). One the gateway does not bind ends at its gate
+/// without running; one still running when the turn is lost is sent SIGTERM; either way the hold
+/// fails once it has ended, so nothing runs in main beside the next writer and nothing is put back
+/// while it runs.
 pub(crate) async fn run_split(
-    mut command: std::process::Command,
+    command: HoldCommand<'_>,
     stdin: Option<&[u8]>,
-    mut turn: Option<&mut RefTurn>,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
-    let program = command.get_program().to_string_lossy().into_owned();
+    let (mut command, program, mut turn, gate) = match command {
+        HoldCommand::Free(command) => {
+            let program = command.get_program().to_string_lossy().into_owned();
+            (command, program, None, None)
+        }
+        HoldCommand::Bound(mut command, turn) => {
+            let program = command.program().to_string_lossy().into_owned();
+            let gate = turn.bind_at_exec(&mut command).map_err(|error| {
+                CowshedError::internal(format!("cannot open the gate of {program}: {error}"))
+            })?;
+            (command.into_std(), program, Some(turn), Some(gate))
+        }
+    };
     command
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -1380,9 +1431,6 @@ pub(crate) async fn run_split(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Some(turn) = turn.as_deref() {
-        turn.bind_at_exec(&mut command);
-    }
     let mut child = match tokio::process::Command::from(command).spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -1399,14 +1447,28 @@ pub(crate) async fn run_split(
         }
     };
     let pid = crate::land_turn::spawned_pid(&child);
-    if let Some(turn) = turn.as_deref_mut()
-        && let Err(error) = turn.bound(pid.unsigned_abs()).await
-    {
-        let reason = match turn.loss() {
-            Some(loss) => format!("the ref turn was lost: {loss}"),
-            None => error.message,
-        };
-        return Err(stopped(&mut child, pid, &program, &reason).await);
+    if let (Some(turn), Some(gate)) = (turn.as_deref_mut(), gate) {
+        if let Err(error) = turn.bound(pid.unsigned_abs()).await {
+            // Its gate ends without running it.
+            drop(gate);
+            let reason = match turn.loss() {
+                Some(loss) => format!("the ref turn was lost: {loss}"),
+                None => error.message,
+            };
+            return Err(stopped(&mut child, pid, &program, &reason).await);
+        }
+        if let Err(error) = gate.open() {
+            let reason = format!("its gate could not start it: {error}");
+            let stopped = stopped(&mut child, pid, &program, &reason).await;
+            return Err(if error.kind() == std::io::ErrorKind::NotFound {
+                CowshedError::environment_missing(
+                    format!("cannot run {program}: {error}"),
+                    "install it, or put it on the bootstrap PATH",
+                )
+            } else {
+                stopped
+            });
+        }
     }
     let (Some(mut out), Some(mut err)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(stopped(
@@ -1423,9 +1485,14 @@ pub(crate) async fn run_split(
             let write = async {
                 if let (Some(bytes), Some(mut pipe)) = (stdin, input) {
                     // Dropping the pipe once written closes the command's stdin.
-                    pipe.write_all(bytes)
-                        .await
-                        .map_err(|error| format!("cannot write to {program}: {error}"))?;
+                    // Dropping the pipe once written closes the command's stdin. A command that
+                    // ends without reading all of it says why by its own status and stderr.
+                    match pipe.write_all(bytes).await {
+                        Err(error) if error.kind() != std::io::ErrorKind::BrokenPipe => {
+                            return Err(format!("cannot write to {program}: {error}"));
+                        }
+                        Ok(()) | Err(_) => {}
+                    }
                 }
                 Ok::<(), String>(())
             };
@@ -1458,18 +1525,15 @@ pub(crate) async fn run_split(
     }
 }
 
-/// Close the command `pid`'s stdin, send it SIGTERM for `reason`, reap it within the reap bound,
-/// and answer the error that says so: the reason, the signal and how the command ended; a signal
-/// that did not reach it is said instead of the signal. A command that waits on its stdin before
-/// it writes (the commit, reading its message) then reads its end and stops by its own work even
-/// where the signal cannot stop it.
+/// Send the command `pid` SIGTERM for `reason`, reap it within the reap bound, and answer the
+/// error that says so: the reason, the signal and how the command ended; a signal that did not
+/// reach it is said instead of the signal.
 async fn stopped(
     child: &mut tokio::process::Child,
     pid: libc::pid_t,
     program: &str,
     reason: &str,
 ) -> CowshedError {
-    drop(child.stdin.take());
     let signalled = crate::land_turn::forward(pid, libc::SIGTERM, program);
     let ended = format!(
         " and {}",

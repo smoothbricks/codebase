@@ -66,7 +66,7 @@ where
             "land-turn reached its run without a command to run",
         ));
     };
-    let command = PreparedCommand::prepare(program, rest)?;
+    let command = PreparedCommand::prepare_bound(program, rest)?;
     let socket = args
         .gateway_socket
         .clone()
@@ -107,25 +107,28 @@ where
         }
     };
 
-    // The child inherits the outside lock's descriptor and binds itself to the turn as it starts.
-    let held = match command.spawn(turn.outside_descriptor().into_iter().collect(), Some(&turn)) {
-        Ok(held) => held,
-        Err(error) => {
-            drop(_bind_guard);
-            if let Some(loss) = turn.loss() {
-                let _ = turn.end(format!("did not start: {loss}"));
-                return Err(CowshedError::environment_missing(
-                    format!("land turn {} was lost: {loss}", args.repo),
-                    "check the host gateway (`cowshed gateway status`), then land again",
-                ));
+    // The child inherits the outside lock's descriptor, binds itself to the turn as it starts and
+    // runs once the gateway has answered that bind.
+    let (held, gate) =
+        match command.spawn_bound(turn.outside_descriptor().into_iter().collect(), &turn) {
+            Ok(held) => held,
+            Err(error) => {
+                drop(_bind_guard);
+                if let Some(loss) = turn.loss() {
+                    let _ = turn.end(format!("did not start: {loss}"));
+                    return Err(CowshedError::environment_missing(
+                        format!("land turn {} was lost: {loss}", args.repo),
+                        "check the host gateway (`cowshed gateway status`), then land again",
+                    ));
+                }
+                let _ = turn.end(format!("did not start: {}", error.message));
+                return Err(error);
             }
-            let _ = turn.end(format!("did not start: {}", error.message));
-            return Err(error);
-        }
-    };
+        };
     let program_name = held.name.clone();
     if let Err(error) = turn.bound(held.pid.unsigned_abs()).await {
         drop(_bind_guard);
+        drop(gate);
         // A command the turn does not hold must not run beside the next land: it is stopped.
         let (stopped, ended) = held.stop().await;
         let _ = turn.end(format!("stopped: the gateway did not bind it: {error}"));
@@ -137,6 +140,13 @@ where
             ),
             "start the host gateway (`cowshed gateway start`), then run it again",
         ));
+    }
+    if let Err(error) = gate.open() {
+        drop(_bind_guard);
+        // Its gate ended without running it; the gate is reaped before the turn ends.
+        let (_stopped, _ended) = held.stop().await;
+        let _ = turn.end(format!("did not start: {error}"));
+        return Err(spawn_error(&program_name, &error));
     }
     drop(_bind_guard);
     let (ended, relay) = held.wait_holding(&mut interrupts, &mut turn).await;
@@ -250,18 +260,58 @@ where
     Ok(turn)
 }
 
-/// A held command whose environment is already valid, prepared before asking for any lock.
-pub(crate) struct PreparedCommand {
-    command: tokio::process::Command,
+/// A held command whose environment is already valid, prepared before asking for any lock: free,
+/// or behind its gate for a turn ([`queue::GatedCommand`]).
+pub(crate) struct PreparedCommand<C = std::process::Command> {
+    command: C,
     name: String,
 }
 
 impl PreparedCommand {
     pub(crate) fn prepare(program: &OsString, rest: &[OsString]) -> Result<Self, CowshedError> {
+        Self::prepare_with(std::process::Command::new(program), program, rest)
+    }
+
+    /// Spawn the command handing it `descriptors`.
+    pub(crate) fn spawn(mut self, descriptors: Vec<RawFd>) -> Result<HeldCommand, CowshedError> {
+        held_lock::hand_to(&mut self.command, descriptors);
+        start(self.command, self.name)
+    }
+}
+
+impl PreparedCommand<queue::GatedCommand> {
+    pub(crate) fn prepare_bound(
+        program: &OsString,
+        rest: &[OsString],
+    ) -> Result<Self, CowshedError> {
+        Self::prepare_with(queue::GatedCommand::new(program), program, rest)
+    }
+
+    /// Spawn the command handing it `descriptors`, armed to bind itself to `turn` as it starts
+    /// ([`queue::Turn::bind_at_exec`]), and answer its gate: the gateway's answer is read by
+    /// [`queue::Turn::bound`], and the command runs once its caller then opens the gate.
+    pub(crate) fn spawn_bound(
+        mut self,
+        descriptors: Vec<RawFd>,
+        turn: &queue::Turn,
+    ) -> Result<(HeldCommand, queue::Gate), CowshedError> {
+        held_lock::hand_to(&mut self.command, descriptors);
+        let gate = turn
+            .bind_at_exec(&mut self.command)
+            .map_err(|error| spawn_error(&self.name, &error))?;
+        Ok((start(self.command.into_std(), self.name)?, gate))
+    }
+}
+
+impl<C: std::borrow::BorrowMut<std::process::Command>> PreparedCommand<C> {
+    fn prepare_with(
+        mut command: C,
+        program: &OsString,
+        rest: &[OsString],
+    ) -> Result<Self, CowshedError> {
         let name = program.to_string_lossy().into_owned();
-        let mut command = tokio::process::Command::new(program);
-        command.args(rest);
-        held_lock::prepare_command_environment(command.as_std_mut()).map_err(|reason| {
+        command.borrow_mut().args(rest);
+        held_lock::prepare_command_environment(command.borrow_mut()).map_err(|reason| {
             CowshedError::new(
                 ErrorCode::EnvironmentMissing,
                 reason,
@@ -270,30 +320,14 @@ impl PreparedCommand {
         })?;
         Ok(Self { command, name })
     }
+}
 
-    /// Spawn the command handing it `descriptors`, armed to bind itself to `turn`, when given, as
-    /// it starts ([`queue::Turn::bind_at_exec`]): the gateway's answer is read by
-    /// [`queue::Turn::bound`].
-    pub(crate) fn spawn(
-        mut self,
-        descriptors: Vec<RawFd>,
-        turn: Option<&queue::Turn>,
-    ) -> Result<HeldCommand, CowshedError> {
-        held_lock::hand_to(self.command.as_std_mut(), descriptors);
-        if let Some(turn) = turn {
-            turn.bind_at_exec(self.command.as_std_mut());
-        }
-        let child = self
-            .command
-            .spawn()
-            .map_err(|error| spawn_error(&self.name, &error))?;
-        let pid = spawned_pid(&child);
-        Ok(HeldCommand {
-            child,
-            pid,
-            name: self.name,
-        })
-    }
+fn start(command: std::process::Command, name: String) -> Result<HeldCommand, CowshedError> {
+    let child = tokio::process::Command::from(command)
+        .spawn()
+        .map_err(|error| spawn_error(&name, &error))?;
+    let pid = spawned_pid(&child);
+    Ok(HeldCommand { child, pid, name })
 }
 
 /// A command run holding descriptors this process holds a lock through: each is kept open across

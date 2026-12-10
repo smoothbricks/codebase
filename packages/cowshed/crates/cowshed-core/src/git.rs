@@ -4698,6 +4698,16 @@ pub(crate) fn sandboxed_git_fetch_command(
     confined::sandboxed_git_fetch_command(store_root, root, source)
 }
 
+/// Git for a ref fence that binds it to a turn, behind the turn's gate
+/// ([`crate::land_turn::GatedCommand`]): [`sandboxed_git_fetch_command`] when `source` names a
+/// checkout to fetch from, else [`sandboxed_git_command_at`].
+pub(crate) fn sandboxed_git_gated_command(
+    store_root: &Path,
+    root: &Path,
+    source: Option<&Path>,
+) -> Result<crate::land_turn::GatedCommand> {
+    confined::sandboxed_git_gated_command(store_root, root, source)
+}
 /// What about starting Git under the sandbox launcher differs by platform, for a caller that
 /// builds its own launch (the Git discovery probe, [`crate::workspace_git_fetch`]).
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -48,6 +48,21 @@ pub(super) fn sandboxed_git_command(
 }
 
 /// [`sandboxed_git_command`] for a fetch from `source`, the one tree outside the checkout it reads.
+/// [`sandboxed_git_command`] behind a turn's gate, or [`sandboxed_git_fetch_command`] when a
+/// `source` is given: the git a ref fence binds to its turn.
+pub(super) fn sandboxed_git_gated_command(
+    store_root: &Path,
+    root: &Path,
+    source: Option<&Path>,
+) -> Result<crate::land_turn::GatedCommand> {
+    confined_git_command_from(
+        store_root,
+        root,
+        source.map(ExtraRead::FetchSource),
+        None,
+        |program| crate::land_turn::GatedCommand::new(program),
+    )
+}
 pub(super) fn sandboxed_git_fetch_command(
     store_root: &Path,
     root: &Path,
@@ -287,6 +302,20 @@ fn confined_git_command(
     extra: Option<ExtraRead<'_>>,
     writable: Option<&Path>,
 ) -> Result<std::process::Command> {
+    confined_git_command_from(store_root, root, extra, writable, |program| {
+        std::process::Command::new(program)
+    })
+}
+
+/// [`confined_git_command`] whose launch `start` begins: a plain command, or one behind a turn's
+/// gate ([`crate::land_turn::GatedCommand`]).
+fn confined_git_command_from<C: std::borrow::BorrowMut<std::process::Command>>(
+    store_root: &Path,
+    root: &Path,
+    extra: Option<ExtraRead<'_>>,
+    writable: Option<&Path>,
+    start: impl FnOnce(&OsStr) -> C,
+) -> Result<C> {
     let canonical = resolved_checkout(root)?;
     let parent = canonical
         .parent()
@@ -343,9 +372,8 @@ fn confined_git_command(
             }
         })?;
     let launcher = crate::sandbox::launcher().map_err(|error| error.report())?;
-    let build = || -> Result<std::process::Command> {
+    let configure = |command: &mut std::process::Command| -> Result<()> {
         let git = git_command_at(&canonical);
-        let mut command = std::process::Command::new(launcher.program());
         command
             .args(profile.args(launcher))
             .arg(platform::git_program());
@@ -370,18 +398,21 @@ fn confined_git_command(
         if let Some(identity) = workspace_git_identity_config(&canonical)? {
             command.env("GIT_CONFIG_GLOBAL", identity);
         }
-        Ok(command)
+        Ok(())
     };
-    let mut command = build()?;
+    let mut started = start(launcher.program().as_os_str());
+    configure(started.borrow_mut())?;
     if policy.linked {
         // Git's own reading of its config, under the same profile, names every driver it could
         // select; each is switched off for the command the caller runs.
+        let mut listing = std::process::Command::new(launcher.program());
+        configure(&mut listing)?;
         // WHY unbounded: a workspace git with hooks off and drivers off or confined by the workspace
         // Git sandbox (`git_command_with_objects`): it waits on no other process. Git creates its lock
         // files exclusively: a held index lock refuses at once, a held ref lock after the pinned timeout
         // (core.filesRefLockTimeout 100 ms, core.packedRefsTimeout 1 s), never waited out.
         #[allow(clippy::disallowed_methods)]
-        let listing = build()?
+        let listing = listing
             .args(["config", "-z", "--name-only", "--list"])
             .output_locked()
             .map_err(|error| git_spawn_error(&error))?;
@@ -396,10 +427,10 @@ fn confined_git_command(
             ));
         }
         for setting in driver_overrides(&listing.stdout)? {
-            command.arg("-c").arg(setting);
+            started.borrow_mut().arg("-c").arg(setting);
         }
     }
-    Ok(command)
+    Ok(started)
 }
 
 /// A job can rewrite a linked worktree's `.git` pointer. Its claimed common

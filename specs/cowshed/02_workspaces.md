@@ -1428,9 +1428,9 @@ host gateway's ("Land turns"), or the one `--gateway-socket <path>` names, as fo
 
 Both inputs are read first. Then, in one hold of the ref turn (FIFO, its holder named, "Land turns"), each command the
 hold runs (git, the ICM program, the check, the commit) binds itself to the turn as it starts, so the gateway keeps the
-turn until it exits, however this process ends; one the gateway does not bind, one whose stdin cannot be written and one
-still running when the turn is lost are sent SIGTERM, nothing is put back while it runs, and the doc commit fails once
-it has ended:
+turn until it exits, however this process ends; one the gateway does not bind never runs (05_gateway.md "Land turns"),
+one whose stdin cannot be written and one still running when the turn is lost are sent SIGTERM, nothing is put back
+while it runs, and the doc commit fails once it has ended:
 
 1. Main's `git status --porcelain=v1 -z --untracked-files=all` is read: the paths main holds uncommitted.
 2. The edit's paths come from the edit's own account. A patch is judged before main's tree is touched: applied to a
@@ -1444,11 +1444,8 @@ it has ended:
    refused, since committing it would commit someone else's edit and putting it back would destroy it.
 4. `[doc] check`, when declared, runs with the admitted paths appended; a nonzero exit refuses. It may rewrite those
    paths (a formatter), and a path outside them that it writes is refused.
-5. Exactly those paths are committed: `git add -A -- <paths>` in main, then `git commit --only -F - -- <paths>` in
-   main's pure environment with the repository's own hooks on. The commit reads its message on stdin, and the hold
-   writes it only once the gateway has bound the commit: a bound command runs from its exec, before its bind is
-   answered, so a commit given its message any earlier could write main's ref after the gateway expired the turn at its
-   bind. One the gateway does not bind has its stdin closed before its SIGTERM, reads no message and writes nothing.
+5. Exactly those paths are committed: `git add -A -- <paths>` in main, then `git commit --only -F <msg> -- <paths>` in
+   main's pure environment with the repository's own hooks on.
 
 Whatever stops the hold short of the commit puts every path the edit or the check wrote back: a path `HEAD` has is
 restored in the index and the tree, a path it created goes, a held path gets its copied bytes back, and the refusal

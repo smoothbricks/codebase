@@ -8,7 +8,9 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::api::dto::LandTurnName;
-use crate::land_turn::{self, OutsideHolders, Turn, TurnAsk, TurnClass, TurnGateway, Wait};
+use crate::land_turn::{
+    self, Gate, GatedCommand, OutsideHolders, Turn, TurnAsk, TurnClass, TurnGateway, Wait,
+};
 use crate::{CowshedError, Result};
 
 /// Who takes a ref turn: a land's ref fence, for its workspace, or a doc commit. It names the
@@ -103,9 +105,10 @@ impl RefTurn {
     }
 
     /// Arm `command`, the git this process is about to start to move the ref, to bind itself to the
-    /// turn as it starts ([`Turn::bind_at_exec`]): the gateway holds the turn until it exits.
-    pub fn bind_at_exec(&self, command: &mut std::process::Command) {
-        self.turn.bind_at_exec(command);
+    /// turn as it starts ([`Turn::bind_at_exec`]): the gateway holds the turn until it exits, and
+    /// it runs once its caller opens the [`Gate`] this answers, after [`Self::bound`].
+    pub fn bind_at_exec(&self, command: &mut GatedCommand) -> std::io::Result<Gate> {
+        self.turn.bind_at_exec(command)
     }
 
     /// The gateway's answer to the bind of the git `pid` just spawned ([`Turn::bound`]).

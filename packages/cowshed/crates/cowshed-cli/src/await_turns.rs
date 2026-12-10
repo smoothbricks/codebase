@@ -77,7 +77,7 @@ where
     // Armed once the fence is held and before the child starts, so a signal that arrives from here
     // on reaches the child, and the fence is held until the child ends.
     let mut interrupts = policy.arm_forwarding();
-    let held = command.spawn(Vec::new(), None)?;
+    let held = command.spawn(Vec::new())?;
     let program_name = held.name.clone();
     let (status, relay) = held.wait(&mut interrupts).await;
     // Lifted before this exits, so no ask that reaches the gateway after it meets the fence. A

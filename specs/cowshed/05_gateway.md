@@ -628,8 +628,12 @@ rather than by one connection: by its asker until the asker ends its hold (`{"st
 **unfenced** connection or exits, and by each command bound to it (`{"step":"bind","pid"}`, answered
 `{"turn":"bound","pid"}`) until that command exits. A command binds itself: its asker arms it so that, between its fork
 and its exec, the child writes the bind step naming its own pid on the asker's connection, which it shares until its
-exec closes it, and the asker reads the answer once the spawn has returned. The gateway reads that step before the
-asker's end, which follows it on the connection, and after the asker's exit it reads the connection on to its end of
+exec closes it, and the asker reads the answer once the spawn has returned. No bound command writes before its bind is
+answered: it runs only once its asker has read the gateway's answer to that bind, and one the gateway does not bind ends
+without running. A command and the hooks it starts can write a turn's state the moment they run, so a command that ran
+before the answer could write after the gateway expired the turn at its bind, beside the next holder (smoothbricks CI
+2026-12-09: a doc commit's `git commit` moved main's `HEAD` after its bind expired). The gateway reads that step before
+the asker's end, which follows it on the connection, and after the asker's exit it reads the connection on to its end of
 file, which comes once every copy is closed: so a land killed at any moment after the fork leaves its command holding
 the turn, and one killed before it started none (measured 2026-10-26 in review: a land killed between spawning its gate
 and binding it left the gate running outside the turn). The gateway watches every one of those exits (`ExitWatch`:

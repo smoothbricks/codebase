@@ -1364,12 +1364,11 @@ fn doc_commit_expiry_during_check_names_bound_signals_check_and_puts_back() {
 
 /// RE1 (post-add commit bind): when `git apply`, `check`, and `git add` succeed and the gateway
 /// cuts with `expired` when `git commit` binds, the doc commit fails naming the bound, main's
-/// HEAD never moves, and the staged edit is put back cleanly. The commit runs outside the turn
-/// from its exec until its bind is answered (05_gateway.md "Land turns": the asker reads the
-/// answer once the spawn has returned), so it must not be able to write before that answer: its
-/// doc commit here runs with SIGTERM ignored ([`Repo::command_ignoring_sigterm`]), which makes a
-/// commit that can write in that window win the race every time instead of under load only
-/// (smoothbricks CI 2026-12-09 and 2026-12-10).
+/// HEAD never moves, and the staged edit is put back cleanly. No bound command runs before its
+/// bind is answered (05_gateway.md "Land turns"): the doc commit here runs with SIGTERM ignored
+/// ([`Repo::command_ignoring_sigterm`]), so a commit that could run before that answer would win
+/// the race with the turn's loss every time instead of under load only (smoothbricks CI
+/// 2026-12-09 and 2026-12-10).
 #[test]
 fn doc_commit_expiry_at_commit_bind_names_bound_and_puts_back_staged_edit() {
     let repo = Repo::new("paths = [\"*.md\"]\ncheck = [\"true\"]\n");
@@ -1408,6 +1407,76 @@ fn doc_commit_expiry_at_commit_bind_names_bound_and_puts_back_staged_edit() {
         repo.status(),
         "",
         "main's tree and index must be clean after put-back: {}",
+        said(&output)
+    );
+}
+
+/// RE1 with the repository's own `prepare-commit-msg` hook, which supplies a message when the one
+/// it is given is empty (a ticket prefix, a template): the commit's bind expires and its SIGTERM
+/// cannot stop it, as in RE1, and still neither git nor its hooks run, because no bound command
+/// runs before its bind is answered (05_gateway.md "Land turns").
+#[test]
+fn doc_commit_expiry_at_commit_bind_with_a_prepare_commit_msg_hook_never_moves_head() {
+    let repo = Repo::new("paths = [\"*.md\"]\ncheck = [\"true\"]\n");
+    let hook = repo.main().join(".git/hooks/prepare-commit-msg");
+    fs::write(
+        &hook,
+        "#!/bin/sh\n[ -s \"$1\" ] || echo 'docs: message the hook supplied' > \"$1\"\n",
+    )
+    .expect("write the hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))
+        .expect("make the hook executable");
+    let before = repo.head();
+    let stand_in = StandInGateway::start(250, Some(9));
+    let patch = repo.file("notes.diff", NOTES_PATCH);
+    let output = repo
+        .command_ignoring_sigterm(&[
+            "doc-commit",
+            "-m",
+            "docs: re1 commit bind",
+            "--patch",
+            patch.to_str().unwrap(),
+            "--gateway-socket",
+            stand_in.socket.to_str().unwrap(),
+        ])
+        .output_bounded()
+        .expect("run doc-commit");
+    assert!(!output.status.success(), "{}", said(&output));
+    assert_eq!(
+        repo.head(),
+        before,
+        "an unbound commit moved main's HEAD: {}",
+        said(&output)
+    );
+}
+
+/// A `pre-commit` hook that refuses ends the commit with the hook's own words, reported as git's
+/// refusal; a message larger than a pipe holds changes nothing, since git reads it from the hold's
+/// file and nothing is written to its stdin.
+#[test]
+fn a_refusing_pre_commit_hook_is_reported_as_gits_refusal() {
+    let repo = Repo::new("paths = [\"*.md\"]\n");
+    let hook = repo.main().join(".git/hooks/pre-commit");
+    fs::write(&hook, "#!/bin/sh\necho 'hook says no' >&2\nexit 1\n").expect("write the hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755))
+        .expect("make the hook executable");
+    let message = repo.file(
+        "message.txt",
+        &format!("docs: big\n\n{}\n", "x".repeat(256 * 1024)),
+    );
+    let patch = repo.file("notes.diff", NOTES_PATCH);
+    let output = repo.run(&[
+        "doc-commit",
+        "-F",
+        message.to_str().unwrap(),
+        "--patch",
+        patch.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success(), "{}", said(&output));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("hook says no") && !stderr.contains("cannot write to"),
+        "the hook's refusal is git's own: {}",
         said(&output)
     );
 }

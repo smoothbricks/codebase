@@ -10,6 +10,7 @@ use std::os::fd::AsFd as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use crate::doc_commit::HoldCommand;
 use cowshed_core::api::dto::{
     Adoption, AdoptionSkip, ExpectedRefHead, GitOid, LandBuildVolume, LandOptions, LandReport,
     LandSeed, LandTurnName, LandedReport, RebaseOptions, RebaseResume,
@@ -17,7 +18,7 @@ use cowshed_core::api::dto::{
 use cowshed_core::declared_land::{
     self as declared, AfterFastForward, AfterRequest, LandDeclaration, LandEvent, LandRecord,
 };
-use cowshed_core::land_turn::{Turn, TurnAsk};
+use cowshed_core::land_turn::{GatedCommand, Turn, TurnAsk};
 use cowshed_core::runtime::ref_turn::{RefTurn, RefWriter};
 use cowshed_core::{CowshedError, ErrorCode, FenceRefusal, Result};
 use cowshed_os::fork_lock::Run as _;
@@ -513,7 +514,7 @@ async fn submit_after_as_installed(
                 .iter()
                 .map(|(name, value)| (name, value)),
         );
-    let (status, stdout, stderr) = crate::doc_commit::run_split(command, None, None)
+    let (status, stdout, stderr) = crate::doc_commit::run_split(HoldCommand::Free(command), None)
         .await
         .map_err(|error| not_admitted(&error, rerun))?;
     let output = String::from_utf8_lossy(&stdout);
@@ -851,7 +852,7 @@ async fn gate(
     turn: &mut Turn,
 ) -> Result<()> {
     let argv = declaration.gate().argv(workspace);
-    let mut command = declared_command(main, &argv, environment)?;
+    let mut command = declared_bound_command(main, &argv, environment)?;
     // The gate's foreground execs end with this land (05_gateway.md, "A job lives with its
     // requester").
     let lander = crate::lander::Lander::this().map_err(|error| {
@@ -867,8 +868,11 @@ async fn gate(
         .prepare_bind()
         .await
         .map_err(|loss| turn_lost(declaration.turn(), "before the gate", &loss))?;
-    turn.bind_at_exec(&mut command);
-    let mut child = match tokio::process::Command::from(command).spawn() {
+    // The gate runs once the gateway has answered its bind (05_gateway.md "Land turns").
+    let gate = turn
+        .bind_at_exec(&mut command)
+        .map_err(|error| turn_lost(declaration.turn(), "arming the gate", &error))?;
+    let mut child = match tokio::process::Command::from(command.into_std()).spawn() {
         Ok(child) => child,
         Err(error) => {
             drop(_bind_guard);
@@ -891,14 +895,20 @@ async fn gate(
     // ends the wait, and the gate is then sent SIGTERM and reaped within the reap bound.
     #[allow(clippy::disallowed_methods)]
     let held = match bound {
-        Ok(()) => tokio::select! {
-            status = child.wait() => Ok(status),
-            error = turn.lost() => Err(format!("land turn {} was lost: {error}", declaration.turn())),
+        Ok(()) => match gate.open() {
+            Ok(()) => tokio::select! {
+                status = child.wait() => Ok(status),
+                error = turn.lost() => Err(format!("land turn {} was lost: {error}", declaration.turn())),
+            },
+            Err(error) => Err(format!("its gate could not start it: {error}")),
         },
-        Err(error) => Err(format!(
-            "the gateway did not bind it to land turn {}: {error}",
-            declaration.turn()
-        )),
+        Err(error) => {
+            drop(gate);
+            Err(format!(
+                "the gateway did not bind it to land turn {}: {error}",
+                declaration.turn()
+            ))
+        }
     };
     let status = match held {
         Ok(status) => status,
@@ -963,7 +973,7 @@ async fn handoff_step_5<S: CliService>(
             ),
         )
     })?;
-    let mut command = std::process::Command::new(&program);
+    let mut command = GatedCommand::new(&program);
     command
         .arg(STEP5_VERB)
         .args(["--proof-version", STEP5_PROOF_VERSION])
@@ -985,8 +995,10 @@ async fn handoff_step_5<S: CliService>(
         .prepare_bind()
         .await
         .map_err(|lost| turn_lost(declaration.turn(), "before step 5 hand-off", &lost))?;
-    turn.bind_at_exec(&mut command);
-    let mut child = match tokio::process::Command::from(command).spawn() {
+    let gate = turn
+        .bind_at_exec(&mut command)
+        .map_err(|error| turn_lost(declaration.turn(), "arming step 5 hand-off", &error))?;
+    let mut child = match tokio::process::Command::from(command.into_std()).spawn() {
         Ok(child) => child,
         Err(error) => {
             drop(_bind_guard);
@@ -1005,7 +1017,10 @@ async fn handoff_step_5<S: CliService>(
         }
     };
     let pid = crate::land_turn::spawned_pid(&child);
-    let bound = turn.bound(pid.unsigned_abs()).await;
+    let bound = turn
+        .bound(pid.unsigned_abs())
+        .await
+        .and_then(|()| gate.open());
     drop(_bind_guard);
     let program_shown = program.display().to_string();
     if let Err(error) = bound {
@@ -1236,18 +1251,42 @@ pub(crate) fn declared_command(
     argv: &[OsString],
     environment: &[(OsString, OsString)],
 ) -> Result<std::process::Command> {
+    declared_in(main, argv, environment, |program| {
+        std::process::Command::new(program)
+    })
+}
+
+/// [`declared_command`] behind its gate, for a command bound to a turn: it runs once the
+/// gateway has answered its bind ([`GatedCommand`]).
+pub(crate) fn declared_bound_command(
+    main: &Path,
+    argv: &[OsString],
+    environment: &[(OsString, OsString)],
+) -> Result<GatedCommand> {
+    declared_in(main, argv, environment, |program| {
+        GatedCommand::new(program)
+    })
+}
+
+fn declared_in<C: std::borrow::BorrowMut<std::process::Command>>(
+    main: &Path,
+    argv: &[OsString],
+    environment: &[(OsString, OsString)],
+    start: impl FnOnce(&std::ffi::OsStr) -> C,
+) -> Result<C> {
     let Some((program, rest)) = argv.split_first() else {
         return Err(CowshedError::internal(
             "a declared command reached its spawn empty",
         ));
     };
-    let mut command = if main.join(".envrc").exists() {
-        let mut command = std::process::Command::new("direnv");
-        command.arg("exec").arg(main).arg(program);
-        command
+    let mut started = if main.join(".envrc").exists() {
+        let mut started = start("direnv".as_ref());
+        started.borrow_mut().arg("exec").arg(main).arg(program);
+        started
     } else {
-        std::process::Command::new(program)
+        start(program)
     };
+    let command = started.borrow_mut();
     command
         .args(rest)
         .current_dir(main)
@@ -1256,7 +1295,7 @@ pub(crate) fn declared_command(
     let held =
         cowshed_core::held_lock::held_command_environment(None).map_err(CowshedError::internal)?;
     command.envs(held.iter().map(|(name, value)| (&**name, &**value)));
-    Ok(command)
+    Ok(started)
 }
 
 /// The pure environment of a caller whose identity variables `caller` answers: that identity and
@@ -1337,12 +1376,12 @@ where
         RefWriter::Land { workspace },
     )
     .await?;
-    let mut command = std::process::Command::new("git");
+    let mut command = GatedCommand::new("git");
     command
         .arg("-C")
         .arg(main)
         .args(["merge", "--ff-only", "--quiet", theirs.as_str()]);
-    let ran = crate::doc_commit::run_split(command, None, Some(&mut turn)).await;
+    let ran = crate::doc_commit::run_split(HoldCommand::Bound(command, &mut turn), None).await;
     let (status, _, stderr) = match ran {
         Ok(output) => output,
         Err(error) => {
@@ -1403,10 +1442,12 @@ async fn remote_head(
         command
     };
     let refname = format!("refs/heads/{branch}");
-    let (status, listed, stderr) =
-        crate::doc_commit::run_split(git(&["ls-remote", remote, &refname]), None, None)
-            .await
-            .map_err(|error| error.message)?;
+    let (status, listed, stderr) = crate::doc_commit::run_split(
+        HoldCommand::Free(git(&["ls-remote", remote, &refname])),
+        None,
+    )
+    .await
+    .map_err(|error| error.message)?;
     if !status.success() {
         return Err(String::from_utf8_lossy(&stderr).trim().to_owned());
     }
@@ -1414,8 +1455,7 @@ async fn remote_head(
         return Ok(None);
     }
     let (status, _, stderr) = crate::doc_commit::run_split(
-        git(&["fetch", "--quiet", "--no-tags", remote, &refname]),
-        None,
+        HoldCommand::Free(git(&["fetch", "--quiet", "--no-tags", remote, &refname])),
         None,
     )
     .await
@@ -1424,8 +1464,7 @@ async fn remote_head(
         return Err(String::from_utf8_lossy(&stderr).trim().to_owned());
     }
     let (status, head, stderr) = crate::doc_commit::run_split(
-        git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"]),
-        None,
+        HoldCommand::Free(git(&["rev-parse", "--verify", "FETCH_HEAD^{commit}"])),
         None,
     )
     .await

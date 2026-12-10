@@ -22817,6 +22817,28 @@ fn fence_git_command(
     Ok(tokio::process::Command::from(command))
 }
 
+/// [`fence_git_command`] for a git bound to a ref turn: behind the turn's gate, so it runs once the
+/// gateway has answered its bind.
+fn fence_git_gated_command(
+    store_root: &Path,
+    root: &Path,
+    fetch_source: Option<&Path>,
+    args: &[&str],
+) -> Result<crate::land_turn::GatedCommand> {
+    let mut command = crate::git::sandboxed_git_gated_command(store_root, root, fetch_source)?;
+    command.args(args);
+    Ok(command)
+}
+
+/// Run a git build on a blocking thread: it reads the checkout and writes a sandbox profile.
+async fn build_fence_git<T: Send + 'static>(
+    build: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(build)
+        .await
+        .map_err(|error| CowshedError::internal(format!("fence git build task failed: {error}")))?
+}
+
 /// Run a [`fence_git_command`] to its end under `fence`: a ref lock git inherits, or a ref turn
 /// git binds itself to as it starts (`RefTurn::bind_at_exec`), so the gateway holds the turn until
 /// it exits however this process ends. A bind the gateway refuses, or the turn's loss while git
@@ -22838,29 +22860,49 @@ async fn fence_git(
             "restore /usr/bin/git and sandbox-exec",
         )
     };
-    let lock = match fence.as_deref() {
-        Some(Fence::Lock(descriptor)) => Some(*descriptor),
-        Some(Fence::Turn(_)) | None => None,
-    };
     let store_root_owned = store_root.to_path_buf();
     let root_owned = root.to_path_buf();
     let fetch_source_owned = fetch_source.map(Path::to_path_buf);
     let args_owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
-    let mut command = tokio::task::spawn_blocking(move || {
-        let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
-        fence_git_command(
-            &store_root_owned,
-            &root_owned,
-            fetch_source_owned.as_deref(),
-            &arg_refs,
-            lock,
-        )
-    })
-    .await
-    .map_err(|error| CowshedError::internal(format!("fence git build task failed: {error}")))??;
-    if let Some(Fence::Turn(turn)) = fence.as_deref() {
-        turn.bind_at_exec(command.as_std_mut());
-    }
+    let (mut command, mut gate) = match fence.as_deref() {
+        Some(Fence::Turn(turn)) => {
+            let mut command = build_fence_git(move || {
+                let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+                fence_git_gated_command(
+                    &store_root_owned,
+                    &root_owned,
+                    fetch_source_owned.as_deref(),
+                    &arg_refs,
+                )
+            })
+            .await?;
+            let gate = turn.bind_at_exec(&mut command).map_err(|error| {
+                CowshedError::internal(format!("cannot open the ref fence git's gate: {error}"))
+            })?;
+            (
+                tokio::process::Command::from(command.into_std()),
+                Some(gate),
+            )
+        }
+        fence => {
+            let lock = match fence {
+                Some(Fence::Lock(descriptor)) => Some(*descriptor),
+                Some(Fence::Turn(_)) | None => None,
+            };
+            let command = build_fence_git(move || {
+                let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
+                fence_git_command(
+                    &store_root_owned,
+                    &root_owned,
+                    fetch_source_owned.as_deref(),
+                    &arg_refs,
+                    lock,
+                )
+            })
+            .await?;
+            (command, None)
+        }
+    };
     command
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -22892,7 +22934,17 @@ async fn fence_git(
     let pid = child
         .id()
         .ok_or_else(|| CowshedError::internal("a git the ref fence just started has no pid"))?;
-    if let Err(error) = turn.bound(pid).await {
+    let bound = turn.bound(pid).await;
+    // A git the gateway did not bind ends at its gate without running.
+    if let Err(error) = bound.and_then(|()| match gate.take() {
+        Some(gate) => gate.open().map_err(|error| {
+            CowshedError::internal(format!(
+                "the ref fence git's gate ended before it ran: {error}"
+            ))
+        }),
+        None => Ok(()),
+    }) {
+        drop(gate.take());
         return Err(CowshedError::environment_missing(
             format!(
                 "{}; {}",
