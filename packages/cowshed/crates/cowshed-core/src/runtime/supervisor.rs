@@ -13974,6 +13974,49 @@ mod lifecycle_commitment_tests {
         );
         assert!(!published.contains("older-bearer"), "{published}");
         drop(supervisor);
+        // A Linux supervisor (no host-loopback port block) strips an older `.cowshed/env`'s
+        // sandbox-only `127.0.0.1:7644/nx` export instead of handing host shells an unreachable URL.
+        std::fs::write(
+            &env,
+            "export NX_SELF_HOSTED_REMOTE_CACHE_SERVER=http://127.0.0.1:7644/nx\nexport NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB=1\n",
+        )
+        .unwrap();
+        let mut linux_config = WorkspaceSupervisorConfig {
+            authority: WorkspaceAuthoritySnapshot {
+                repo_id: RepoId::parse("acme/widget").unwrap(),
+                workspace: WorkspaceName::new("raven").unwrap(),
+                workspace_incarnation: WorkspaceIncarnation::new(
+                    "5198f2c0b7e34dc795f17b238b331c80",
+                )
+                .unwrap(),
+                grant_revision: 1,
+                lifecycle_revision: 1,
+            },
+            owned_repo_ids: OwnedRepoIds::sole(RepoId::parse("acme/widget").unwrap()),
+            workspace_root: workspace_root.clone(),
+            sandbox: SandboxConfig {
+                workspace_mount: workspace_root.clone(),
+                exec_temp_dir: root.join("tmp"),
+                port_block: None,
+                ..WorkspaceSupervisorConfig::default().sandbox
+            },
+            ..WorkspaceSupervisorConfig::default()
+        };
+        linux_config.sandbox.capabilities.contribution.env.insert(
+            "MBX_SESSION_ROOT",
+            crate::capabilities::EnvAction::Own(sessions.clone().into_os_string()),
+        );
+        let linux_supervisor = WorkspaceSupervisor::start(linux_config, publisher.clone()).unwrap();
+        let linux_published = std::fs::read_to_string(&env).unwrap();
+        assert!(
+            !linux_published.contains("NX_SELF_HOSTED_REMOTE_CACHE_SERVER"),
+            "{linux_published}"
+        );
+        assert!(
+            !linux_published.contains("NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB"),
+            "{linux_published}"
+        );
+        drop(linux_supervisor);
         drop(publisher);
         tokio::task::yield_now().await;
         std::fs::remove_dir_all(root).unwrap();
