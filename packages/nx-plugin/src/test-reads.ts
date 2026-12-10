@@ -110,6 +110,16 @@ function isSpecifierNode(node: ts.Node): boolean {
   );
 }
 
+/**
+ * Whether the emit erases `node` as a type. An ExpressionWithTypeArguments is one only in an `implements` clause: as an
+ * instantiation expression (`f<T>`) or a class `extends` clause its expression runs.
+ */
+function erasedType(node: ts.Node): boolean {
+  if (ts.isExpressionWithTypeArguments(node)) {
+    return ts.isHeritageClause(node.parent) && node.parent.token === ts.SyntaxKind.ImplementsKeyword;
+  }
+  return ts.isTypeNode(node);
+}
 /** Extract runtime module specifiers (surviving TypeScript type erasure) from a JS/TS source file. */
 export function runtimeImportSpecifiers(path: string, text: string): string[] {
   if (loaderOf(path) === undefined || text.includes('\0')) return [];
@@ -152,7 +162,7 @@ export function runtimeImportSpecifiers(path: string, text: string): string[] {
             kind === ts.SyntaxKind.DeclareKeyword ||
             (kind === ts.SyntaxKind.AbstractKeyword && !ts.isClassDeclaration(node) && !ts.isClassExpression(node)),
         );
-    if (ts.isTypeNode(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || erased) {
+    if (erasedType(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || erased) {
       executes = false;
     }
     if (ts.isImportDeclaration(node)) {
@@ -226,21 +236,46 @@ const RESOLVED_EXTENSIONS: Readonly<Record<string, readonly string[]>> = {
 };
 const BARE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.js', '.mjs', '.cjs', '.json'];
 
+/** The `main` a directory's package.json names, undefined when it names none or does not parse. */
+function packageMain(text: string): string | undefined {
+  let parsed: unknown;
+  try {
+    parsed = parseJson(text);
+  } catch {
+    return undefined;
+  }
+  return isRecord(parsed) && typeof parsed.main === 'string' && parsed.main !== '' ? parsed.main : undefined;
+}
+
+/**
+ * The listed files a runtime reads to resolve `specifier` from `importer`, the module last: the file itself, its
+ * extension-mapped or bare-extension sibling, or a directory's package.json and the module its `main` names, else its
+ * index. Empty when nothing listed resolves it.
+ */
 export function resolveRelativeModule(
   importer: string,
   specifier: string,
   listed: ReadonlySet<string>,
-): string | undefined {
+  text: (path: string) => string,
+): readonly string[] {
   const path = posix.normalize(posix.join(posix.dirname(importer), specifier));
-  if (listed.has(path)) return path;
+  if (listed.has(path)) return [path];
   const extension = posix.extname(path);
   const stem = path.slice(0, path.length - extension.length);
   for (const replacement of RESOLVED_EXTENSIONS[extension] ?? []) {
-    if (listed.has(stem + replacement)) return stem + replacement;
+    if (listed.has(stem + replacement)) return [stem + replacement];
   }
-  for (const added of BARE_EXTENSIONS) if (listed.has(path + added)) return path + added;
-  for (const added of BARE_EXTENSIONS) if (listed.has(`${path}/index${added}`)) return `${path}/index${added}`;
-  return undefined;
+  for (const added of BARE_EXTENSIONS) if (listed.has(path + added)) return [path + added];
+  const manifest = `${path}/package.json`;
+  const read = listed.has(manifest) ? [manifest] : [];
+  const main = read.length === 0 ? undefined : packageMain(text(manifest));
+  if (main !== undefined && posix.normalize(posix.join(path, main)) !== path) {
+    const target = resolveRelativeModule(manifest, main, listed, text);
+    if (target.length > 0) return [...read, ...target];
+  }
+  for (const added of BARE_EXTENSIONS)
+    if (listed.has(`${path}/index${added}`)) return [...read, `${path}/index${added}`];
+  return read;
 }
 
 export interface WorkspacePackageExports {
@@ -375,8 +410,9 @@ export function readTestClosure(
   for (let path = queue.pop(); path !== undefined; path = queue.pop()) {
     for (const specifier of source.runImports(path)) {
       if (!specifier.startsWith('.')) continue;
-      const target = resolveRelativeModule(path, specifier, source.listed);
-      if (target !== undefined) reach(target);
+      for (const target of resolveRelativeModule(path, specifier, source.listed, (file) => source.text(file))) {
+        reach(target);
+      }
     }
     reachLiterals(path);
   }

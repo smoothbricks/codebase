@@ -10,6 +10,7 @@ import {
   literalTails,
   parseTestCommand,
   projectTestReads,
+  readTestClosure,
   runtimeImportSpecifiers,
   type TestReadSource,
 } from './test-reads.js';
@@ -124,5 +125,43 @@ describe('test-reads', () => {
       expect(inputs).toContain('{workspaceRoot}/packages/app/fixtures/fixture-a.json');
       expect(inputs).not.toContain('{workspaceRoot}/packages/app/src/b.test.ts');
     }
+  });
+
+  it('keys imports an instantiation expression or a class heritage clause executes, never an implements clause', () => {
+    expect(
+      runtimeImportSpecifiers(
+        'test/a.test.ts',
+        `export const load = async () => (await import('./instantiated.js')).id<string>;\n` +
+          `export class Sub extends (require('./base.js').Base) {}\n` +
+          `export class Impl implements Shape<typeof import('./shape-type.js')> {}\n`,
+      ),
+    ).toEqual(['./instantiated.js', './base.js']);
+  });
+
+  it('closes over a directory import through the directory package.json main', () => {
+    const files = new Map<string, string>([
+      ['packages/app/tsconfig.json', '{}'],
+      ['packages/app/test/a.test.ts', `import { h } from './helpers'; void h;`],
+      ['packages/app/test/helpers/package.json', '{"main":"./main.ts"}'],
+      ['packages/app/test/helpers/main.ts', `export const h = 1;`],
+      ['packages/app/test/helpers/unused.ts', `export const u = 1;`],
+    ]);
+    const source: TestReadSource = {
+      listed: new Set(files.keys()),
+      owner: () => 'packages/app',
+      runImports: (path) => runtimeImportSpecifiers(path, files.get(path) ?? ''),
+      text: (path) => files.get(path) ?? '',
+    };
+    const closure = readTestClosure(
+      'packages/app',
+      { files: ['packages/app/test/a.test.ts'], directories: [], opaque: [] },
+      source,
+      new Set(),
+    );
+    expect(closure.files).toEqual([
+      'packages/app/test/a.test.ts',
+      'packages/app/test/helpers/main.ts',
+      'packages/app/test/helpers/package.json',
+    ]);
   });
 });
