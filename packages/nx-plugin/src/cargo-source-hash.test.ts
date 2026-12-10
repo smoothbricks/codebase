@@ -27,6 +27,7 @@ import { runtimeInputValue } from './__tests__/runtime-input.js';
 import { indexedCargoSources } from './cargo-closure-input.js';
 import {
   cargoFromMetadata,
+  CargoMetadataError,
   type CargoResolve,
   compiledInFiles,
   discoveredTargets,
@@ -954,4 +955,14 @@ it('a target Cargo answered with keys its resolution by whether its source still
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it('a Cargo resolution refusal names every error in its cause chain', () => {
+  const missing = new Error("Cannot find module '@nx/nx-linux-x64-gnu'");
+  const binding = new Error('Cannot find native binding.', { cause: missing });
+  const refusal = new CargoMetadataError('/w/Cargo.toml', binding);
+  expect(refusal.message).toBe(
+    "Locked offline Cargo resolution failed for /w/Cargo.toml: Error: Cannot find native binding.; caused by Error: Cannot find module '@nx/nx-linux-x64-gnu'",
+  );
+  expect(refusal.cause).toBe(binding);
 });

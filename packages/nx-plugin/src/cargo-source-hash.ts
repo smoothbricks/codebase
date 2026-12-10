@@ -302,17 +302,28 @@ function isolatedGitEnv(): NodeJS.ProcessEnv {
   return { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
 }
 
+/** `cause` and each error it was caused by, outermost first: the innermost is usually the one that names the fault. */
+function describeCauseChain(cause: unknown): string {
+  const links: string[] = [];
+  const seen = new Set<unknown>();
+  for (let link = cause; link !== undefined && !seen.has(link); link = link instanceof Error ? link.cause : undefined) {
+    seen.add(link);
+    links.push(
+      link instanceof Error
+        ? `${link.name}: ${link.message}`
+        : typeof link === 'object' && link !== null && 'message' in link
+          ? String(link.message)
+          : String(link),
+    );
+  }
+  return links.join('; caused by ');
+}
 /** A Cargo resolution refusal: no stale closure or runtime whole-workspace substitute is safe. */
 export class CargoMetadataError extends Error {
   readonly manifestPath: string;
 
   constructor(manifestPath: string, cause: unknown) {
-    const detail =
-      cause instanceof Error
-        ? `${cause.name}: ${cause.message}`
-        : typeof cause === 'object' && cause !== null && 'message' in cause
-          ? String(cause.message)
-          : String(cause);
+    const detail = describeCauseChain(cause);
     super(`Locked offline Cargo resolution failed for ${manifestPath}: ${detail}`, { cause });
     this.name = 'CargoMetadataError';
     this.manifestPath = manifestPath;
