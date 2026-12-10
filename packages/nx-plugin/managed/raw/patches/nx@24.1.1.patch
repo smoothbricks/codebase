@@ -4058,7 +4058,7 @@ index f748c6eb6411057255d63801d1c0fcfbec412ec6..885a7c9d9b6f6ce94383a6654cf25a01
      async hashTask(task, taskGraph, env) {
          return (await this.hashTasks([task], taskGraph, {
 diff --git a/dist/src/plugins/js/lock-file/bun-parser.js b/dist/src/plugins/js/lock-file/bun-parser.js
-index 954fb0dfc8622ab64ebf12cd1c02ab3f0378249f..44324b051ef965121bb85ad4648bf990c43337a5 100644
+index 954fb0dfc8622ab64ebf12cd1c02ab3f0378249f..64d804a8e61b202b069cd4823607d8b0915c2587 100644
 --- a/dist/src/plugins/js/lock-file/bun-parser.js
 +++ b/dist/src/plugins/js/lock-file/bun-parser.js
 @@ -280,8 +280,9 @@ function buildPackageIndex(lockFile) {
@@ -4073,6 +4073,77 @@ index 954fb0dfc8622ab64ebf12cd1c02ab3f0378249f..44324b051ef965121bb85ad4648bf990
                  workspaceNames.add(name);
              }
              // Check if this is a workspace-specific variant (e.g., "@quz/pkg1/lodash")
+@@ -607,8 +608,10 @@ function processPackageEntry(packageKey, packageData, lockFile, index, keyMap, n
+             const actualVersion = version;
+             const hash = withPatchHash(calculatePackageHash(packageData), patchHashes.get(`${actualPackageName}@${actualVersion}`));
+             const aliasNodeKey = `npm:${aliasName}`;
+-            if (!keyMap.has(aliasNodeKey)) {
+-                const aliasNode = {
++            // The keyMap outlives one parse of this lockfile hash: a node it already holds is this parse's node too.
++            let aliasNode = keyMap.get(aliasNodeKey);
++            if (!aliasNode) {
++                aliasNode = {
+                     type: 'npm',
+                     name: aliasNodeKey,
+                     data: {
+@@ -618,11 +621,12 @@ function processPackageEntry(packageKey, packageData, lockFile, index, keyMap, n
+                     },
+                 };
+                 keyMap.set(aliasNodeKey, aliasNode);
+-                nodes[aliasNodeKey] = aliasNode;
+             }
++            nodes[aliasNodeKey] = aliasNode;
+             const targetNodeKey = `npm:${actualPackageName}@${actualVersion}`;
+-            if (!keyMap.has(targetNodeKey)) {
+-                const targetNode = {
++            let targetNode = keyMap.get(targetNodeKey);
++            if (!targetNode) {
++                targetNode = {
+                     type: 'npm',
+                     name: targetNodeKey,
+                     data: {
+@@ -632,8 +636,8 @@ function processPackageEntry(packageKey, packageData, lockFile, index, keyMap, n
+                     },
+                 };
+                 keyMap.set(targetNodeKey, targetNode);
+-                nodes[targetNodeKey] = targetNode;
+             }
++            nodes[targetNodeKey] = targetNode;
+             if (!packageVersions.has(aliasName)) {
+                 packageVersions.set(aliasName, new Set());
+             }
+@@ -884,17 +888,20 @@ function createHoistedNodes(packageVersions, lockFile, index, keyMap, nodes) {
+             if (hoistedVersion) {
+                 const versionedNodeKey = `npm:${packageName}@${hoistedVersion}`;
+                 const versionedNode = keyMap.get(versionedNodeKey);
+-                if (versionedNode && !keyMap.has(hoistedNodeKey)) {
+-                    const hoistedNode = {
+-                        type: 'npm',
+-                        name: hoistedNodeKey,
+-                        data: {
+-                            version: hoistedVersion,
+-                            packageName: packageName,
+-                            hash: versionedNode.data.hash,
+-                        },
+-                    };
+-                    keyMap.set(hoistedNodeKey, hoistedNode);
++                if (versionedNode) {
++                    let hoistedNode = keyMap.get(hoistedNodeKey);
++                    if (!hoistedNode) {
++                        hoistedNode = {
++                            type: 'npm',
++                            name: hoistedNodeKey,
++                            data: {
++                                version: hoistedVersion,
++                                packageName: packageName,
++                                hash: versionedNode.data.hash,
++                            },
++                        };
++                        keyMap.set(hoistedNodeKey, hoistedNode);
++                    }
+                     nodes[hoistedNodeKey] = hoistedNode;
+                 }
+             }
 diff --git a/dist/src/project-graph/affected/affected-tasks.js b/dist/src/project-graph/affected/affected-tasks.js
 index 5ee6f8551305e628b4004044a3a10a3a71aaa247..e65c7ac7a38edf1d482f6ef8c1040080fbeb6cb6 100644
 --- a/dist/src/project-graph/affected/affected-tasks.js

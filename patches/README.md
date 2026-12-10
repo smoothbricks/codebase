@@ -431,6 +431,22 @@ the workspace stays out of the external-node set. Normal nx-plugin test shards e
 activate the carried patch through the owning flow above; do not repair graph coverage by weakening a scope check or
 deleting a runtime input.
 
+## A re-parse of one lockfile keeps its alias and hoisted nodes
+
+The Bun parser keeps one `keyMap` per lockfile hash for the life of the process, so a long-lived daemon or worker that
+builds a second graph over an unchanged `bun.lock` parses it into that populated map. The versioned branch of
+`processPackageEntry` puts a node the map already holds into the parse's nodes. Upstream, the alias branch and
+`createHoistedNodes` only add a node they create, so the second parse drops every alias (`npm:@typescript/native` for
+`"@typescript/native": "npm:typescript@^7"`), its target and every hoisted name (`npm:typescript`). A task that names
+one in `externalDependencies` then refuses with "The externalDependency … could not be found". A consumer measured 3571
+nodes on the first parse of its lockfile and 1915 on the second, and a kept daemon served the shorter graph. The hunk
+puts a held alias, target or hoisted node into the parse's nodes, as the versioned branch does.
+`packages/nx-plugin/src/bun-lockfile-reparse.test.ts` parses one lockfile twice with the real installed parser and
+requires the same node set. As of 2026-12-10 upstream `nrwl/nx` master
+(`packages/nx/src/plugins/js/lock-file/bun-parser.ts`, `processPackageEntry` and `createHoistedNodes`) still adds held
+alias and hoisted nodes only on creation. Drop the hunk, and keep the test, once the pinned upstream version re-adds
+them.
+
 ## Bun patch bytes in external package keys (upstreamed in Nx 24.1.1)
 
 Bun's text lockfile records a patch path under the exact installed `package@version`, not its bytes. Upstream Nx 24.1.1
