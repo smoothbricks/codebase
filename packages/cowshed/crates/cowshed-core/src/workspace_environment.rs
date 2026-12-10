@@ -318,14 +318,18 @@ pub(crate) fn write_workspace_environment(
             block.size()
         )
         .expect("writing to a String cannot fail");
-    }
-    if mount.root().join("nx.json").is_file() {
-        writeln!(
-            &mut *contents,
-            "export {NX_REMOTE_SERVER_ENV}={}\nexport {NX_REMOTE_STORE_BOUND_ENV}={NX_REMOTE_STORE_SECONDS_PER_MIB}",
-            nx_remote_server(port_block)
-        )
-        .expect("writing to a String cannot fail");
+        // Only a macOS port block exposes the gateway's `/nx` route on host loopback. On Linux,
+        // `127.0.0.1:7644` exists only inside a `cowshed exec` job's private network namespace,
+        // where `sandbox_environment` owns both variables directly; exporting it in `.cowshed/env`
+        // would point host shells at an unreachable address.
+        if mount.root().join("nx.json").is_file() {
+            writeln!(
+                &mut *contents,
+                "export {NX_REMOTE_SERVER_ENV}={}\nexport {NX_REMOTE_STORE_BOUND_ENV}={NX_REMOTE_STORE_SECONDS_PER_MIB}",
+                nx_remote_server(Some(block))
+            )
+            .expect("writing to a String cannot fail");
+        }
     }
     if let (Some((temp_dir, runtime_link)), Some(node_compile_cache)) =
         (served, node_compile_cache_text)
@@ -663,6 +667,9 @@ mod tests {
         assert!(!published.contains(NX_REMOTE_STORE_BOUND_ENV));
         assert!(!published.contains("NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN"));
         std::fs::write(root.join("nx.json"), "{}").unwrap();
+        // On Linux (no host-loopback port block), `127.0.0.1:7644` exists only inside a sandboxed
+        // `cowshed exec` private netns, so `.cowshed/env` omits the Nx remote cache exports and
+        // preserves any sandbox-injected value when sourced inside a job.
         write_workspace_environment(
             EnvironmentMount::Served {
                 workspace_mount: root,
@@ -676,17 +683,70 @@ mod tests {
         )
         .unwrap();
         let published = std::fs::read_to_string(root.join(WORKSPACE_ENVIRONMENT_PATH)).unwrap();
-        assert!(
-            published
-                .contains("export NX_SELF_HOSTED_REMOTE_CACHE_SERVER=http://127.0.0.1:7644/nx\n")
-        );
-        assert!(published.contains("export NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB=1\n"));
+        assert!(!published.contains(NX_REMOTE_SERVER_ENV));
+        assert!(!published.contains(NX_REMOTE_STORE_BOUND_ENV));
         // A Linux workspace holds no port block: its environment names none.
         assert!(!published.contains(PORT_BASE_ENV));
         assert!(!published.contains(PORT_BLOCK_SIZE_ENV));
         assert!(!published.contains("NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY"));
         assert!(!published.contains("NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN"));
         assert!(!published.contains("--exit-on-stdin-eof"));
+        let mut sandbox_sourced = std::process::Command::new("/bin/sh");
+        sandbox_sourced
+            .args([
+                "-c",
+                ". \"$1\"; printf '%s|%s' \"${NX_SELF_HOSTED_REMOTE_CACHE_SERVER-unset}\" \"${NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB-unset}\"",
+                "cowshed-env",
+            ])
+            .arg(root.join(WORKSPACE_ENVIRONMENT_PATH))
+            .env_clear()
+            .env(NX_REMOTE_SERVER_ENV, "http://127.0.0.1:7644/nx")
+            .env(NX_REMOTE_STORE_BOUND_ENV, "1");
+        let sandbox_output = sandbox_sourced.output_bounded().unwrap();
+        assert!(sandbox_output.status.success());
+        assert_eq!(
+            String::from_utf8(sandbox_output.stdout).unwrap(),
+            "http://127.0.0.1:7644/nx|1"
+        );
+        // On macOS, the workspace's port block base is bound on host loopback, so `.cowshed/env`
+        // exports the Nx remote cache endpoint and store bound for host shells too.
+        write_workspace_environment(
+            EnvironmentMount::Served {
+                workspace_mount: root,
+                temp_dir: &temp_dir,
+                host_home: root,
+                capability_env: &CapabilityContribution::default(),
+            },
+            Platform::Macos,
+            Some(PortBlock::new(40_960, 64).unwrap()),
+            None,
+        )
+        .unwrap();
+        let macos_published =
+            std::fs::read_to_string(root.join(WORKSPACE_ENVIRONMENT_PATH)).unwrap();
+        assert!(
+            macos_published
+                .contains("export NX_SELF_HOSTED_REMOTE_CACHE_SERVER=http://127.0.0.1:40960/nx\n")
+        );
+        assert!(
+            macos_published
+                .contains("export NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB=1\n")
+        );
+        assert!(!macos_published.contains("NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY"));
+        assert!(!macos_published.contains("NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN"));
+        // Restore the Linux `.cowshed/env` for the sourcing assertions below.
+        write_workspace_environment(
+            EnvironmentMount::Served {
+                workspace_mount: root,
+                temp_dir: &temp_dir,
+                host_home: root,
+                capability_env: &CapabilityContribution::default(),
+            },
+            Platform::Linux,
+            None,
+            None,
+        )
+        .unwrap();
         for marker in [None, Some(""), Some("false"), Some("true")] {
             let mut command = std::process::Command::new("/bin/sh");
             command

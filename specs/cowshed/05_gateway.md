@@ -1011,16 +1011,18 @@ artifact service").
 results, during ordinary iteration as well as adoption, and stores each result it executed that is worth its bytes. Nx
 keeps its local artifact cache and task database private to that checkout (16_build_volumes.md); this route shares
 neither path nor live database. The controller wires stock Nx's `NX_SELF_HOSTED_REMOTE_CACHE_SERVER` to `<base>/nx`,
-without a trailing slash, beside `NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB=1`, in `.cowshed/env` and in every
-job's environment (03_caches.md), and no access token. The bound is configuration, not authority: the carried Nx 24.1.1
-patch makes the client answer a store `false`, before it builds an archive, unless the task took at least that many
-seconds per MiB of its outputs, counting at least one MiB (patches/README.md, "A shed stores what is worth its bytes";
-03_caches.md, "What a checkout stores"). A client without that change does not read the variable and stores every result
-it executes, as stock Nx does: a repository on another declared Nx version is bounded only if it carries the same
-change, and until it does its workspaces store without a bound. The gateway stores any `PUT` the route admits. Every
-supervisor start rewrites `.cowshed/env` whole, so an existing shed's older file, which exported the retired bearer or
-the retired `NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY` flag and no bound, carries the bound from the first supervisor start
-of a build that sets it, and direnv reloads it in the shed's host shells.
+without a trailing slash, beside `NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB=1`, in every sandboxed job's
+environment and (on macOS, where `<base>` is a host-loopback port block; Linux omits them from `.cowshed/env` because
+`127.0.0.1:7644` exists only inside a job's private network namespace) in `.cowshed/env` (03_caches.md), and no access
+token. The bound is configuration, not authority: the carried Nx 24.1.1 patch makes the client answer a store `false`,
+before it builds an archive, unless the task took at least that many seconds per MiB of its outputs, counting at least
+one MiB (patches/README.md, "A shed stores what is worth its bytes"; 03_caches.md, "What a checkout stores"). A client
+without that change does not read the variable and stores every result it executes, as stock Nx does: a repository on
+another declared Nx version is bounded only if it carries the same change, and until it does its workspaces store
+without a bound. The gateway stores any `PUT` the route admits. Every supervisor start rewrites `.cowshed/env` whole, so
+an existing shed's older file, which exported the retired bearer or the retired `NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY`
+flag and no bound, carries the bound from the first supervisor start of a build that sets it, and direnv reloads it in
+the shed's host shells.
 
 The listener or Linux socket selects the workspace, its session selects the project, and only the exact, query-free
 `/nx/v1/cache/{hash}` route reaches that project's backend, so a hash in one project never names another project's

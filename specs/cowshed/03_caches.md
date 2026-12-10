@@ -354,11 +354,13 @@ there; they contain the endpoint URL, whose userinfo is the workspace token (bel
 - **Environment variables.** Two sets, and neither is wiring a file could carry instead:
   - The in-image `.cowshed/env`, sourced by the workspace's `.envrc`, exports what processes cowshed never spawned need
     and no file can give them: on macOS the dev-server port conventions `COWSHED_PORT_BASE` and
-    `COWSHED_PORT_BLOCK_SIZE` (04_sandbox.md, cooperative-sandboxing caveat), and in an Nx checkout the local Nx cache
-    route's server and its store bound (`NX_SELF_HOSTED_REMOTE_CACHE_SERVER`,
+    `COWSHED_PORT_BLOCK_SIZE` (04_sandbox.md, cooperative-sandboxing caveat), and in an Nx checkout on macOS the local
+    Nx cache route's host-loopback server and its store bound (`NX_SELF_HOSTED_REMOTE_CACHE_SERVER`,
     `NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB=1`; the route takes no credential, 05_gateway.md
-    "`/nx/v1/cache/{hash}`"). It never exports the bare token as `COWSHED_WORKSPACE_TOKEN`. A served mount of a Cargo
-    project with the mbx capability also publishes the canonical mbx environment (11_shell.md, "Canonical mbx
+    "`/nx/v1/cache/{hash}`"). On Linux, `127.0.0.1:7644` exists only inside a `cowshed exec` job's private network
+    namespace, so `.cowshed/env` omits those Nx remote-cache lines and `runtime/supervisor.rs` owns them in every
+    sandboxed job's environment instead. It never exports the bare token as `COWSHED_WORKSPACE_TOKEN`. A served mount of
+    a Cargo project with the mbx capability also publishes the canonical mbx environment (11_shell.md, "Canonical mbx
     environment"), which names the one store at `<bc>/mbx`, and an Nx mount publishes Nx's `NX_MAX_CACHE_SIZE` default;
     explicit caller cache-size overrides are preserved. A served mount of a Cargo project also exports the Cargo
     capability's `CARGO_UNSTABLE_MTIME_ON_USE=true`, so a host shell's cargo records each unit use as a job's does
