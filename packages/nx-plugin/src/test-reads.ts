@@ -250,32 +250,42 @@ function packageMain(text: string): string | undefined {
 /**
  * The listed files a runtime reads to resolve `specifier` from `importer`, the module last: the file itself, its
  * extension-mapped or bare-extension sibling, or a directory's package.json and the module its `main` names, else its
- * index. Empty when nothing listed resolves it.
+ * index. Empty when nothing listed resolves it. `following` holds the manifests whose `main` this resolution is already
+ * following; reaching one again is a cycle, refused with the manifests in order.
  */
 export function resolveRelativeModule(
   importer: string,
   specifier: string,
   listed: ReadonlySet<string>,
   text: (path: string) => string,
-): readonly string[] {
+  following: readonly string[] = [],
+): TestReadsResult<readonly string[]> {
   const path = posix.normalize(posix.join(posix.dirname(importer), specifier));
-  if (listed.has(path)) return [path];
+  if (listed.has(path)) return { ok: true, value: [path] };
   const extension = posix.extname(path);
   const stem = path.slice(0, path.length - extension.length);
   for (const replacement of RESOLVED_EXTENSIONS[extension] ?? []) {
-    if (listed.has(stem + replacement)) return [stem + replacement];
+    if (listed.has(stem + replacement)) return { ok: true, value: [stem + replacement] };
   }
-  for (const added of BARE_EXTENSIONS) if (listed.has(path + added)) return [path + added];
+  for (const added of BARE_EXTENSIONS) if (listed.has(path + added)) return { ok: true, value: [path + added] };
   const manifest = `${path}/package.json`;
   const read = listed.has(manifest) ? [manifest] : [];
+  if (following.includes(manifest)) {
+    return {
+      ok: false,
+      reason: `package.json mains form a cycle: ${[...following.slice(following.indexOf(manifest)), manifest].join(' -> ')}`,
+    };
+  }
   const main = read.length === 0 ? undefined : packageMain(text(manifest));
   if (main !== undefined && posix.normalize(posix.join(path, main)) !== path) {
-    const target = resolveRelativeModule(manifest, main, listed, text);
-    if (target.length > 0) return [...read, ...target];
+    const target = resolveRelativeModule(manifest, main, listed, text, [...following, manifest]);
+    if (!target.ok) return target;
+    if (target.value.length > 0) return { ok: true, value: [...read, ...target.value] };
   }
-  for (const added of BARE_EXTENSIONS)
-    if (listed.has(`${path}/index${added}`)) return [...read, `${path}/index${added}`];
-  return read;
+  for (const added of BARE_EXTENSIONS) {
+    if (listed.has(`${path}/index${added}`)) return { ok: true, value: [...read, `${path}/index${added}`] };
+  }
+  return { ok: true, value: read };
 }
 
 export interface WorkspacePackageExports {
@@ -364,7 +374,7 @@ export function readTestClosure(
   entries: TestReadEntries,
   source: TestReadSource,
   sealed: ReadonlySet<string>,
-): TestReadSet {
+): TestReadsResult<TestReadSet> {
   const own = [...source.listed].filter((path) => under(path, projectRoot) && !isProductionPath(path, projectRoot));
   const byName = new Map<string, string[]>();
   const byDirectory = new Map<string, string[]>();
@@ -410,16 +420,19 @@ export function readTestClosure(
   for (let path = queue.pop(); path !== undefined; path = queue.pop()) {
     for (const specifier of source.runImports(path)) {
       if (!specifier.startsWith('.')) continue;
-      for (const target of resolveRelativeModule(path, specifier, source.listed, (file) => source.text(file))) {
-        reach(target);
-      }
+      const targets = resolveRelativeModule(path, specifier, source.listed, (file) => source.text(file));
+      if (!targets.ok) return { ok: false, reason: `${path}: ${specifier}: ${targets.reason}` };
+      for (const target of targets.value) reach(target);
     }
     reachLiterals(path);
   }
   const inDirectory = (path: string) => [...directories].some((directory) => under(path, directory));
   return {
-    files: [...files].filter((path) => !inDirectory(path)).sort(),
-    directories: [...directories].filter((d) => ![...directories].some((o) => o !== d && under(d, o))).sort(),
+    ok: true,
+    value: {
+      files: [...files].filter((path) => !inDirectory(path)).sort(),
+      directories: [...directories].filter((d) => ![...directories].some((o) => o !== d && under(d, o))).sort(),
+    },
   };
 }
 
@@ -577,10 +590,9 @@ export function projectTestReads(
   for (const target of targets.value) {
     const entries = testCommandEntries(target, source, testFilesOf);
     if (!entries.ok) return { ok: false, reason: `${projectRoot}:${target.name}: ${entries.reason}` };
-    namedInputs[`${TEST_READS_PREFIX}${target.name}`] = [
-      ...readSetInputs(readTestClosure(projectRoot, entries.value, source, sealed)),
-      ...DEPENDENCY_PATCHES,
-    ];
+    const closure = readTestClosure(projectRoot, entries.value, source, sealed);
+    if (!closure.ok) return { ok: false, reason: `${projectRoot}:${target.name}: ${closure.reason}` };
+    namedInputs[`${TEST_READS_PREFIX}${target.name}`] = [...readSetInputs(closure.value), ...DEPENDENCY_PATCHES];
   }
   return { ok: true, value: namedInputs };
 }

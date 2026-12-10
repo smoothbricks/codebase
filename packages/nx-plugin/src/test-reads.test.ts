@@ -158,10 +158,48 @@ describe('test-reads', () => {
       source,
       new Set(),
     );
-    expect(closure.files).toEqual([
-      'packages/app/test/a.test.ts',
-      'packages/app/test/helpers/main.ts',
-      'packages/app/test/helpers/package.json',
+    expect(closure).toEqual({
+      ok: true,
+      value: {
+        files: [
+          'packages/app/test/a.test.ts',
+          'packages/app/test/helpers/main.ts',
+          'packages/app/test/helpers/package.json',
+        ],
+        directories: [],
+      },
+    });
+  });
+
+  it('refuses directories whose package.json mains point at each other, naming both manifests', () => {
+    const files = new Map<string, string>([
+      ['packages/app/tsconfig.json', '{}'],
+      ['packages/app/test/a.test.ts', `import { h } from './left'; void h;`],
+      ['packages/app/test/left/package.json', '{"main":"../right"}'],
+      ['packages/app/test/right/package.json', '{"main":"../left"}'],
     ]);
+    const source: TestReadSource = {
+      listed: new Set(files.keys()),
+      owner: () => 'packages/app',
+      runImports: (path) => runtimeImportSpecifiers(path, files.get(path) ?? ''),
+      text: (path) => files.get(path) ?? '',
+    };
+    const manifest = {
+      name: 'app',
+      nx: {
+        targets: {
+          'test-a': {
+            inputs: ['production', 'testReads-test-a'],
+            options: { command: 'bun test test/a.test.ts', cwd: '{projectRoot}' },
+          },
+        },
+      },
+    };
+    const result = projectTestReads('packages/app', manifest, source, () => ({ ok: false, reason: 'unused' }));
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.reason).toContain('packages/app/test/left/package.json');
+      expect(result.reason).toContain('packages/app/test/right/package.json');
+    }
   });
 });
