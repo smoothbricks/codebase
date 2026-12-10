@@ -1716,17 +1716,24 @@ fn read_storage_io(directory: &OwnedFd, cgroup: &Path) -> Result<StorageIoTotals
 fn parse_io_stat(path: &Path, text: &str) -> Result<Vec<DeviceIo>> {
     text.lines()
         .filter(|line| !line.trim().is_empty())
-        .map(|line| {
+        .filter_map(|line| {
             let malformed = |detail: String| CgroupError::Malformed {
                 path: path.to_path_buf(),
                 detail,
             };
             let mut fields = line.split_whitespace();
-            let device = fields
+            let device = match fields
                 .next()
                 .and_then(|device| device.split_once(':'))
                 .and_then(|(major, minor)| Some((major.parse().ok()?, minor.parse().ok()?)))
-                .ok_or_else(|| malformed(format!("{line:?} names no MAJ:MIN device")))?;
+            {
+                Some(device) => device,
+                None => return Some(Err(malformed(format!("{line:?} names no MAJ:MIN device")))),
+            };
+            // Virtual block devices without blk-cg byte accounting (e.g. zram swap `253:0 `)
+            // emit a bare `MAJ:MIN ` line with no key=value fields at all; skip them while
+            // still requiring rbytes/wbytes on every device line that reports counters.
+            fields.clone().next()?;
             let counter = |name: &'static str| -> Result<u64> {
                 let value = fields
                     .clone()
@@ -1739,11 +1746,17 @@ fn parse_io_stat(path: &Path, text: &str) -> Result<Vec<DeviceIo>> {
                     .parse()
                     .map_err(|_| malformed(format!("{name}={value:?} is not a count")))
             };
-            Ok(DeviceIo {
+            Some(Ok(DeviceIo {
                 device,
-                read_bytes: counter("rbytes")?,
-                write_bytes: counter("wbytes")?,
-            })
+                read_bytes: match counter("rbytes") {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                },
+                write_bytes: match counter("wbytes") {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                },
+            }))
         })
         .collect()
 }
@@ -2031,6 +2044,19 @@ mod tests {
             ]
         );
         assert_eq!(parse_io_stat(path, "").expect("no I/O yet"), []);
+        // Devices without blk-cg byte accounting (e.g. zram0) emit a bare `MAJ:MIN ` line.
+        assert_eq!(
+            parse_io_stat(
+                path,
+                "253:0 \n259:0 rbytes=1024 wbytes=2048 rios=1 wios=2\n"
+            )
+            .expect("counterless device skipped"),
+            [DeviceIo {
+                device: (259, 0),
+                read_bytes: 1024,
+                write_bytes: 2048,
+            }]
+        );
         // Operation counts never stand in for a byte counter.
         assert!(matches!(
             parse_io_stat(path, "8:0 rbytes=1 rios=1 wios=1\n"),
