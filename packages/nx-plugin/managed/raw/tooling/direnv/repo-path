@@ -29,9 +29,10 @@ entries=(
   "$root/node_modules/.bin"
 )
 
-# Keep an activated Python environment ahead of the profile, including later hook calls.
+# Keep repository-owned tooling launchers ahead of any Python venv shim,
+# while keeping an activated Python environment ahead of the profile, including later hook calls.
 if [[ -n "${VIRTUAL_ENV:-}" ]]; then
-  entries=("$VIRTUAL_ENV/bin" "${entries[@]}")
+  entries=("$root/tooling" "$VIRTUAL_ENV/bin" "${entries[@]}")
 fi
 
 case "${1:-}" in

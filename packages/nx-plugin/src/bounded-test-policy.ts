@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from '@smoothbricks/cowshed/test-backstop';
 import {
@@ -10,9 +10,9 @@ import {
 import { cargoCrossTestTripleFromArchiveTarget } from './cross-check-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
 import type { PackageTargetPolicyOptions, ResolvedProjectTargets } from './package-target-policy.js';
+import { listWorkspacePackageJsonPaths } from './tsconfig-references-policy.js';
 import { isTestRunnerTargetName } from './workspace-config-policy.js';
 import { loadWorkspaceNx } from './workspace-index.js';
-import { workspacePackagePatterns } from './workspace-manifest.js';
 
 export { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from '@smoothbricks/cowshed/test-backstop';
 export const BOUNDED_TEST_EXECUTOR = '@smoothbricks/nx-plugin:bounded-exec';
@@ -620,35 +620,6 @@ function isPackageTestScriptRunnerCommand(command: string): boolean {
 
 function isNxRunTestAlias(command: string): boolean {
   return /^nx\s+run\s+[^\s:]+:test(?:\s|$)/.test(command.trim());
-}
-
-function listWorkspacePackageJsonPaths(root: string): string[] {
-  const rootPackagePath = join(root, 'package.json');
-  if (!existsSync(rootPackagePath)) {
-    return [];
-  }
-  const rootPackage = readPackageJson(rootPackagePath);
-  const workspacePatterns = workspacePackagePatterns(rootPackage.workspaces) ?? [];
-  const paths: string[] = [];
-  for (const pattern of workspacePatterns) {
-    if (!pattern.endsWith('/*')) {
-      continue;
-    }
-    const parent = join(root, pattern.slice(0, -2));
-    if (!existsSync(parent)) {
-      continue;
-    }
-    for (const entry of readdirSync(parent, { withFileTypes: true })) {
-      if (!entry.isDirectory()) {
-        continue;
-      }
-      const packageJsonPath = join(parent, entry.name, 'package.json');
-      if (existsSync(packageJsonPath)) {
-        paths.push(packageJsonPath);
-      }
-    }
-  }
-  return paths.sort((a, b) => a.localeCompare(b));
 }
 
 function readPackageJson(path: string): BoundedTestPolicyPackageJson {

@@ -139,4 +139,23 @@ describe('bun.lock workspace version sync', () => {
       { numRuns: 25 },
     );
   });
+
+  it('ignores packages excluded by negated workspace patterns (!packages/excluded)', () => {
+    const root = makeFixtureRepo({ packageVersion: '0.1.2', lockVersion: '0.1.2' });
+    writeFileSync(
+      join(root, 'package.json'),
+      JSON.stringify({
+        name: 'fixture-root',
+        version: '0.0.0',
+        private: true,
+        workspaces: ['packages/*', '!packages/excluded'],
+      }),
+    );
+    mkdirSync(join(root, 'packages', 'excluded'), { recursive: true });
+    writeFileSync(
+      join(root, 'packages/excluded/package.json'),
+      `${JSON.stringify({ name: '@fixture/excluded', version: '0.0.1', private: true }, null, 2)}\n`,
+    );
+    expect(validateBunLockfileVersions(root)).toBe(0);
+  });
 });

@@ -4,6 +4,7 @@ import { getProjects, readJson, type Tree, updateJson } from 'nx/src/devkit-expo
 import { boundedTestScriptAlias } from './bounded-test-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
 import { isNonSourceDirectory } from './source-directories.js';
+import { listWorkspacePackageJsonPaths } from './tsconfig-references-policy.js';
 import {
   BUILD_OUTPUT_DEPENDENCIES,
   isBuildOutputTargetName,
@@ -12,7 +13,6 @@ import {
   MACOS_PLATFORM_TARGET_GLOBS,
   type NxPolicyIssue,
 } from './workspace-config-policy.js';
-import { workspacePackagePatterns } from './workspace-manifest.js';
 
 export { BUILD_OUTPUT_DEPENDENCIES, PLATFORM_TARGET_GLOBS } from './workspace-config-policy.js';
 export type { NxPolicyIssue };
@@ -85,38 +85,6 @@ function readJsonObject(path: string): Record<string, unknown> | null {
   }
   const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'));
   return isRecord(parsed) ? parsed : null;
-}
-
-function listWorkspacePackageJsonPaths(root: string): string[] {
-  const rootPackagePath = join(root, 'package.json');
-  if (!existsSync(rootPackagePath)) {
-    return [];
-  }
-  const rootPackage = readJsonObject(rootPackagePath);
-  if (!rootPackage) {
-    return [];
-  }
-  const workspacePatterns = workspacePackagePatterns(rootPackage.workspaces) ?? [];
-  const paths: string[] = [];
-  for (const pattern of workspacePatterns) {
-    if (!pattern.endsWith('/*')) {
-      continue;
-    }
-    const parent = join(root, pattern.slice(0, -2));
-    if (!existsSync(parent)) {
-      continue;
-    }
-    for (const entry of readdirSync(parent, { withFileTypes: true })) {
-      if (!entry.isDirectory()) {
-        continue;
-      }
-      const packageJsonPath = join(parent, entry.name, 'package.json');
-      if (existsSync(packageJsonPath)) {
-        paths.push(packageJsonPath);
-      }
-    }
-  }
-  return paths.sort((a, b) => a.localeCompare(b));
 }
 
 function getWorkspacePackageNames(root: string): Set<string> {

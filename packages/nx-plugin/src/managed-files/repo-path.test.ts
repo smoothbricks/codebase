@@ -108,7 +108,7 @@ describe('managed repo-path', () => {
             `export COWSHED_RUNTIME_LINK=fixture\nexport PATH=${JSON.stringify(fixture.installed)}:$PATH\n`,
           );
         }
-        const entries = [join(fixture.venv, 'bin'), ...fixture.entries];
+        const entries = [join(fixture.root, 'tooling'), join(fixture.venv, 'bin'), ...fixture.entries];
         await expectModes(fixture, entries, fixture.venv);
         const incoming = `${join(fixture.venv, 'bin')}:${fixture.tools}`;
         const path = helper(fixture, [], fixture.venv, incoming).trimEnd();

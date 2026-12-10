@@ -171,14 +171,40 @@ function getWorkspacePackageManifestsForPatterns(
   return packages.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+function normalizeWorkspacePattern(pattern: string): string {
+  return pattern.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '');
+}
+
+function matchesNegatedPattern(relDir: string, negPattern: string): boolean {
+  const normDir = normalizeWorkspacePattern(relDir);
+  const normNeg = normalizeWorkspacePattern(negPattern);
+  if (normNeg === normDir) return true;
+  if (normNeg.endsWith('/*')) {
+    const prefix = normNeg.slice(0, -1);
+    return normDir.startsWith(prefix) && !normDir.slice(prefix.length).includes('/');
+  }
+  return false;
+}
+
 function listWorkspacePackageJsonPaths(root: string, workspacePatterns: string[]): string[] {
-  const paths: string[] = [];
-  for (const pattern of workspacePatterns) {
+  const positive = workspacePatterns.filter((p) => !p.startsWith('!'));
+  const negative = workspacePatterns.filter((p) => p.startsWith('!')).map((p) => p.slice(1));
+  const dirs = new Set<string>();
+  for (const pattern of positive) {
     if (!pattern.endsWith('/*')) {
-      paths.push(join(root, pattern, 'package.json'));
+      const normalized = normalizeWorkspacePattern(pattern);
+      const packageJsonPath = join(root, normalized, 'package.json');
+      try {
+        if (statSync(packageJsonPath).isFile()) {
+          dirs.add(normalized);
+        }
+      } catch {
+        // skip missing package.json
+      }
       continue;
     }
-    const parent = join(root, pattern.slice(0, -2));
+    const base = normalizeWorkspacePattern(pattern.slice(0, -2));
+    const parent = join(root, base);
     let entries: string[];
     try {
       entries = readdirSync(parent);
@@ -186,15 +212,23 @@ function listWorkspacePackageJsonPaths(root: string, workspacePatterns: string[]
       continue;
     }
     for (const entry of entries) {
+      const candidate = `${base}/${entry}`;
       const packageJsonPath = join(parent, entry, 'package.json');
       try {
         if (statSync(packageJsonPath).isFile()) {
-          paths.push(packageJsonPath);
+          dirs.add(candidate);
         }
       } catch {
         // skip missing package.json
       }
     }
+  }
+  const paths: string[] = [];
+  for (const dir of dirs) {
+    if (negative.some((neg) => matchesNegatedPattern(dir, neg))) {
+      continue;
+    }
+    paths.push(join(root, dir, 'package.json'));
   }
   return paths;
 }
