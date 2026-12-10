@@ -29,6 +29,13 @@ pub const NX_REMOTE_SERVER_ENV: &str = "NX_SELF_HOSTED_REMOTE_CACHE_SERVER";
 pub const NX_REMOTE_STORE_BOUND_ENV: &str = "NX_SELF_HOSTED_REMOTE_CACHE_STORE_SECONDS_PER_MIB";
 /// The bound every workspace sets (03_caches.md, "What a checkout stores").
 pub const NX_REMOTE_STORE_SECONDS_PER_MIB: &str = "1";
+/// Whether `value` is cowshed's own loopback `/nx` remote-cache URL (`http://127.0.0.1:<port>/nx`).
+pub(crate) fn is_builtin_nx_remote_server(value: &str) -> bool {
+    value
+        .strip_prefix("http://127.0.0.1:")
+        .and_then(|rest| rest.strip_suffix("/nx"))
+        .is_some_and(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+}
 /// The sandbox's `TMPDIR` ([`crate::storage::StorageLayout::exec_temp_dir`]), exported to host
 /// shells too, so a host gate and a land gate of one workspace share one scratch directory and
 /// neither shares the machine's: Bun reads every ancestor directory of its working directory
@@ -200,6 +207,7 @@ pub(crate) fn write_workspace_environment(
     platform: Platform,
     port_block: Option<PortBlock>,
     build_cache: Option<&Path>,
+    nx_remote_cache: crate::storage::bootstrap::NxRemoteCacheMode,
 ) -> Result<(), WorkspaceEnvironmentError> {
     match (platform, port_block) {
         (Platform::Macos, Some(block)) => {
@@ -322,7 +330,9 @@ pub(crate) fn write_workspace_environment(
         // `127.0.0.1:7644` exists only inside a `cowshed exec` job's private network namespace,
         // where `sandbox_environment` owns both variables directly; exporting it in `.cowshed/env`
         // would point host shells at an unreachable address.
-        if mount.root().join("nx.json").is_file() {
+        if nx_remote_cache == crate::storage::bootstrap::NxRemoteCacheMode::Builtin
+            && mount.root().join("nx.json").is_file()
+        {
             writeln!(
                 &mut *contents,
                 "export {NX_REMOTE_SERVER_ENV}={}\nexport {NX_REMOTE_STORE_BOUND_ENV}={NX_REMOTE_STORE_SECONDS_PER_MIB}",
@@ -490,6 +500,7 @@ mod tests {
                 Platform::Linux,
                 None,
                 provisioned,
+                crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
             )
             .unwrap();
             let output = std::process::Command::new("/bin/sh")
@@ -629,6 +640,7 @@ mod tests {
                                 Platform::Linux,
             None,
             None,
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
                             ),
                             Err(WorkspaceEnvironmentError::UnexportableTempDir(path)) if path == Path::new(refused)
                         ));
@@ -660,6 +672,7 @@ mod tests {
             Platform::Linux,
             None,
             None,
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
         )
         .unwrap();
         let published = std::fs::read_to_string(root.join(WORKSPACE_ENVIRONMENT_PATH)).unwrap();
@@ -680,6 +693,7 @@ mod tests {
             Platform::Linux,
             None,
             None,
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
         )
         .unwrap();
         let published = std::fs::read_to_string(root.join(WORKSPACE_ENVIRONMENT_PATH)).unwrap();
@@ -720,6 +734,7 @@ mod tests {
             Platform::Macos,
             Some(PortBlock::new(40_960, 64).unwrap()),
             None,
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
         )
         .unwrap();
         let macos_published =
@@ -734,6 +749,25 @@ mod tests {
         );
         assert!(!macos_published.contains("NX_SELF_HOSTED_REMOTE_CACHE_READ_ONLY"));
         assert!(!macos_published.contains("NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN"));
+        // With `[nx] remote_cache = "external"`, even macOS omits cowshed's loopback Nx exports.
+        write_workspace_environment(
+            EnvironmentMount::Served {
+                workspace_mount: root,
+                temp_dir: &temp_dir,
+                host_home: root,
+                capability_env: &CapabilityContribution::default(),
+            },
+            Platform::Macos,
+            Some(PortBlock::new(40_960, 64).unwrap()),
+            None,
+            crate::storage::bootstrap::NxRemoteCacheMode::External,
+        )
+        .unwrap();
+        let external_published =
+            std::fs::read_to_string(root.join(WORKSPACE_ENVIRONMENT_PATH)).unwrap();
+        assert!(!external_published.contains(NX_REMOTE_SERVER_ENV));
+        assert!(!external_published.contains(NX_REMOTE_STORE_BOUND_ENV));
+
         // Restore the Linux `.cowshed/env` for the sourcing assertions below.
         write_workspace_environment(
             EnvironmentMount::Served {
@@ -745,6 +779,7 @@ mod tests {
             Platform::Linux,
             None,
             None,
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
         )
         .unwrap();
         for marker in [None, Some(""), Some("false"), Some("true")] {
@@ -813,6 +848,7 @@ mod tests {
                 Platform::Linux,
                 None,
                 None,
+                crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
             )
             .unwrap();
             let output = std::process::Command::new("/bin/sh")
@@ -853,6 +889,7 @@ mod tests {
             Platform::Linux,
             None,
             None,
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
         )
         .unwrap();
         let output = std::process::Command::new("/bin/sh")
@@ -882,6 +919,7 @@ mod tests {
             Platform::Linux,
             None,
             None,
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
         )
         .unwrap();
         let output = std::process::Command::new("/bin/sh")
@@ -923,6 +961,7 @@ mod tests {
             Platform::Linux,
             None,
             None,
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
         )
         .unwrap();
         let outputs = [false, true].map(|manager| {
@@ -993,6 +1032,7 @@ mod tests {
             Platform::Linux,
             None,
             None,
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
         )
         .unwrap();
         for override_value in [None, Some("20GB")] {
@@ -1123,6 +1163,7 @@ mod tests {
             Platform::Linux,
             None,
             None,
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
         )
         .unwrap();
 
@@ -1227,6 +1268,7 @@ mod tests {
             Platform::Linux,
             None,
             None,
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
         )
         .unwrap();
         for program in &runtimes {

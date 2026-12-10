@@ -350,6 +350,9 @@ pub struct CowshedConfig {
     /// `[nx] daemon_idle`: how long a shed goes unused before its supervisor stops the Nx daemon
     /// it keeps (04_sandbox.md, "The Nx daemon stays on").
     nx_daemon_idle: Option<crate::runtime::supervisor::NxDaemonIdle>,
+    /// `[nx] remote_cache`: whether cowshed owns stock Nx remote-cache wiring (`builtin`, default)
+    /// or defers to an externally configured remote cache (`external`). Trusted only from main.
+    nx_remote_cache: NxRemoteCacheMode,
     /// `[land]`: the declared land route (02_workspaces.md "A declared land"). Trusted only from
     /// main's checkout, like `[sandbox] deny`: a gate the landing workspace could name would gate
     /// nothing.
@@ -404,6 +407,12 @@ impl CowshedConfig {
             .unwrap_or(crate::runtime::supervisor::NxDaemonIdle::DEFAULT)
     }
 
+    /// Whether cowshed owns stock Nx's remote-cache wiring: `[nx] remote_cache`, else
+    /// [`NxRemoteCacheMode::Builtin`].
+    pub fn nx_remote_cache(&self) -> NxRemoteCacheMode {
+        self.nx_remote_cache
+    }
+
     /// The declared land route, `None` for a repository whose lands are the primitive.
     pub fn land(&self) -> Option<&crate::declared_land::LandDeclaration> {
         self.land.as_ref()
@@ -434,6 +443,15 @@ impl ScratchDeclaration {
     }
 }
 
+/// `[nx] remote_cache`: whether cowshed owns stock Nx's remote-cache wiring (`builtin`, default)
+/// or defers to an externally configured remote cache (`external`).
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum NxRemoteCacheMode {
+    #[default]
+    Builtin,
+    External,
+}
 /// `[substrate] kind = "zfs"`: the dataset whose `cowshed` child is the host's root dataset.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SubstrateConfig {
@@ -505,7 +523,8 @@ struct DocSection {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NxSection {
-    daemon_idle: Spanned<String>,
+    daemon_idle: Option<Spanned<String>>,
+    remote_cache: Option<NxRemoteCacheMode>,
 }
 
 #[derive(Deserialize)]
@@ -611,17 +630,30 @@ pub fn parse_cowshed_config(input: &str) -> Result<CowshedConfig, ConfigError> {
             )?,
         ),
     };
-    let nx_daemon_idle = file
-        .nx
-        .map(|section| {
-            nx_daemon_idle(section.daemon_idle.get_ref()).ok_or_else(|| {
-                ConfigError::InvalidNxDaemonIdle {
-                    line: line_of(input, &section.daemon_idle),
-                    value: section.daemon_idle.get_ref().clone(),
-                }
-            })
-        })
-        .transpose()?;
+    let (nx_daemon_idle, nx_remote_cache) = match file.nx {
+        None => (None, NxRemoteCacheMode::Builtin),
+        Some(NxSection {
+            daemon_idle: None,
+            remote_cache: None,
+        }) => return Err(ConfigError::EmptySection("nx")),
+        Some(NxSection {
+            daemon_idle,
+            remote_cache,
+        }) => (
+            daemon_idle
+                .map(|daemon_idle| {
+                    nx_daemon_idle(daemon_idle.get_ref()).ok_or_else(|| {
+                        ConfigError::InvalidNxDaemonIdle {
+                            line: line_of(input, &daemon_idle),
+                            value: daemon_idle.get_ref().clone(),
+                        }
+                    })
+                })
+                .transpose()?,
+            remote_cache.unwrap_or_default(),
+        ),
+    };
+
     let capabilities =
         file.capabilities
             .into_iter()
@@ -669,6 +701,8 @@ pub fn parse_cowshed_config(input: &str) -> Result<CowshedConfig, ConfigError> {
         build_capacity,
         build_state,
         nx_daemon_idle,
+
+        nx_remote_cache,
         land,
         doc,
         scratch,

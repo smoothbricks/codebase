@@ -666,6 +666,7 @@ import("./compile-cache-lib.mjs").then((lib) => {
         metadata.platform,
         metadata.grants.port_block,
         None,
+        crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
     )
     .unwrap();
     let work = scratch.path().join("work");
@@ -771,6 +772,7 @@ import("./compile-cache-lib.mjs").then((lib) => {
         metadata.platform,
         metadata.grants.port_block,
         None,
+        crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
     )
     .unwrap();
     let work = scratch.path().join("work");

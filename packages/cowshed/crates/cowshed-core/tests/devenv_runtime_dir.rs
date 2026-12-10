@@ -2380,6 +2380,7 @@ async fn host_controller_managed_cargo_is_the_toolchain_and_the_installed_cli_st
         },
         cowshed_core::metadata::Platform::Macos,
         sandbox.port_block,
+        cowshed_core::storage::bootstrap::NxRemoteCacheMode::Builtin,
     )
     .expect("publish the controller's served environment");
     std::fs::write(

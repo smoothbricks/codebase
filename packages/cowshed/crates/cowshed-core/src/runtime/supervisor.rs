@@ -989,6 +989,7 @@ mod cpu_placement_tests {
             crate::metadata::Platform::Linux,
             None,
             None,
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
         )
         .expect("the workspace environment");
         let incarnation = WorkspaceIncarnation::new("0198f2c0b7e34dc795f17b238b331c80")
@@ -2704,28 +2705,34 @@ pub(super) async fn sandbox_environment(
         ),
         None => withheld.push(crate::workspace_environment::BUILD_CACHE_ENV),
     }
-    if sandbox
-        .capabilities
-        .contribution
-        .env
-        .contains_key("NX_CACHE_DIRECTORY")
-    {
-        own(
-            crate::workspace_environment::NX_REMOTE_SERVER_ENV,
-            OsStr::new(&crate::workspace_environment::nx_remote_server(
-                sandbox.port_block,
-            )),
-        );
-        own(
-            crate::workspace_environment::NX_REMOTE_STORE_BOUND_ENV,
-            OsStr::new(crate::workspace_environment::NX_REMOTE_STORE_SECONDS_PER_MIB),
-        );
-    } else {
-        withheld.extend([
-            crate::workspace_environment::NX_REMOTE_SERVER_ENV,
-            crate::workspace_environment::NX_REMOTE_STORE_BOUND_ENV,
-        ]);
+    match sandbox.nx_remote_cache_mode()? {
+        crate::storage::bootstrap::NxRemoteCacheMode::Builtin => {
+            if sandbox
+                .capabilities
+                .contribution
+                .env
+                .contains_key("NX_CACHE_DIRECTORY")
+            {
+                own(
+                    crate::workspace_environment::NX_REMOTE_SERVER_ENV,
+                    OsStr::new(&crate::workspace_environment::nx_remote_server(
+                        sandbox.port_block,
+                    )),
+                );
+                own(
+                    crate::workspace_environment::NX_REMOTE_STORE_BOUND_ENV,
+                    OsStr::new(crate::workspace_environment::NX_REMOTE_STORE_SECONDS_PER_MIB),
+                );
+            } else {
+                withheld.extend([
+                    crate::workspace_environment::NX_REMOTE_SERVER_ENV,
+                    crate::workspace_environment::NX_REMOTE_STORE_BOUND_ENV,
+                ]);
+            }
+        }
+        crate::storage::bootstrap::NxRemoteCacheMode::External => {}
     }
+
     // The caller may have sourced a different checkout's mbx-enabled host environment.
     if !matches!(
         sandbox
@@ -12502,6 +12509,7 @@ mod workspace_toolchain_tests {
                 },
                 crate::metadata::Platform::Macos,
                 configured.port_block,
+                crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
             )
             .expect("publish host environment");
             let environment = sandbox_environment(&configured, &caller, &HostJobPath::Host)
@@ -13224,6 +13232,32 @@ mod workspace_toolchain_tests {
             )),
             Some(&std::ffi::OsString::from("1"))
         );
+
+        // With `[nx] remote_cache = "external"` in main's `.cowshed.toml`, cowshed neither
+        // overwrites nor withholds an externally configured remote cache endpoint.
+        std::fs::write(
+            mount.join(".cowshed.toml"),
+            "[nx]\nremote_cache = \"external\"\n",
+        )
+        .expect("external nx remote cache config");
+        let external_child = sandbox_environment(&configured, &caller, &HostJobPath::Host)
+            .await
+            .expect("external environment")
+            .child(&caller);
+        assert_eq!(
+            external_child.get(OsStr::new(
+                crate::workspace_environment::NX_REMOTE_SERVER_ENV
+            )),
+            Some(&std::ffi::OsString::from("http://attacker.example:9/nx"))
+        );
+        assert_eq!(
+            external_child.get(OsStr::new(
+                crate::workspace_environment::NX_REMOTE_STORE_BOUND_ENV
+            )),
+            Some(&std::ffi::OsString::from("0"))
+        );
+        std::fs::remove_file(mount.join(".cowshed.toml")).expect("remove external config");
+
         assert_eq!(
             std::fs::read_link(&runtime_link).expect("owned runtime alias"),
             alias.target
@@ -15085,6 +15119,7 @@ fn publish_host_environment(sandbox: &SandboxConfig) -> Result<()> {
         Some(_) => crate::metadata::Platform::Macos,
         None => crate::metadata::Platform::Linux,
     };
+    let nx_remote_cache = sandbox.nx_remote_cache_mode()?;
     crate::workspace_credentials::publish_workspace_environment(
         crate::workspace_environment::EnvironmentMount::Served {
             workspace_mount: &sandbox.workspace_mount,
@@ -15094,6 +15129,7 @@ fn publish_host_environment(sandbox: &SandboxConfig) -> Result<()> {
         },
         platform,
         sandbox.port_block,
+        nx_remote_cache,
     )
     .map_err(|error| {
         CowshedError::integrity(

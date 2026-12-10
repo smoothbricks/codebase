@@ -113,7 +113,15 @@ pub fn mint_workspace_credentials(
     // A mint knows no store and may run at a staging mount, so the sandbox's TMPDIR and runtime
     // link wait for the supervisor start that serves the minted workspace: it publishes the file
     // again with them before any shell can use it.
-    publish_workspace_environment(EnvironmentMount::Minted(mount_point), platform, port_block)?;
+    let nx_remote_cache = crate::storage::bootstrap::main_cowshed_config(mount_point)
+        .map(|config| config.nx_remote_cache())
+        .unwrap_or_default();
+    publish_workspace_environment(
+        EnvironmentMount::Minted(mount_point),
+        platform,
+        port_block,
+        nx_remote_cache,
+    )?;
     publish_minted_client_wiring(&credential_directory, ca.certificate_pem.as_bytes())?;
     sync_directory(&credential_directory, "syncing credential directory")?;
 
@@ -166,9 +174,16 @@ pub fn publish_workspace_environment(
     mount: EnvironmentMount<'_>,
     platform: Platform,
     port_block: Option<PortBlock>,
+    nx_remote_cache: crate::storage::bootstrap::NxRemoteCacheMode,
 ) -> Result<(), WorkspaceCredentialError> {
     let build_cache = crate::storage::bootstrap::native::provisioned_build_cache();
-    write_workspace_environment(mount, platform, port_block, build_cache.as_deref())?;
+    write_workspace_environment(
+        mount,
+        platform,
+        port_block,
+        build_cache.as_deref(),
+        nx_remote_cache,
+    )?;
     Ok(())
 }
 
@@ -662,6 +677,7 @@ mod tests {
             },
             crate::metadata::Platform::Macos,
             Some(port_block),
+            crate::storage::bootstrap::NxRemoteCacheMode::Builtin,
         )
         .expect("republish");
         let [

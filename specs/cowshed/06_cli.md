@@ -828,7 +828,8 @@ extra_workspace_dirs = ["build-out"]
 [shell]
 output_limit = "1GiB" # combined stdout+stderr per job; explicit output-limit terminal state
 [nx]
-daemon_idle = "5m" # a shed unused this long has its kept Nx daemon stopped (04_sandbox.md); main's copy only
+daemon_idle = "5m"       # a shed unused this long has its kept Nx daemon stopped (04_sandbox.md); main's copy only
+remote_cache = "builtin" # "builtin" (default) or "external" to opt out of cowshed's loopback /nx cache; main's copy only
 [land] # main's copy only: the declared land route (02_workspaces.md "A declared land")
 turn = "acme"                                                     # the land-turn queue; the ref turn is "acme.ref"
 gate = ["sh", "tooling/land-host.sh", "--gate", "{workspace}"]    # the gate; {workspace} is the landing workspace

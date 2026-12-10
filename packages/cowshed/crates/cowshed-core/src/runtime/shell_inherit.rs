@@ -94,15 +94,18 @@ const PROXY_NAMES: [&str; 6] = [
 /// Token shapes the secret scanner already recognises (02_workspaces.md, "Detection").
 const TOKEN_PREFIXES: [&str; 5] = ["ghp_", "xoxb-", "sk-", "AKIA", "-----BEGIN"];
 
-fn workspace_owned(name: &str) -> bool {
+fn workspace_owned(name: &str, value: Option<&str>) -> bool {
     use crate::workspace_environment::{
         BUILD_CACHE_ENV, NODE_COMPILE_CACHE_ENV, NX_REMOTE_SERVER_ENV, NX_REMOTE_STORE_BOUND_ENV,
         PORT_BASE_ENV, PORT_BLOCK_SIZE_ENV, RUNTIME_LINK_ENV, TEMP_DIR_ENV,
+        is_builtin_nx_remote_server,
     };
+    if name == NX_REMOTE_SERVER_ENV {
+        return value.is_some_and(is_builtin_nx_remote_server);
+    }
     [
         PORT_BASE_ENV,
         PORT_BLOCK_SIZE_ENV,
-        NX_REMOTE_SERVER_ENV,
         NX_REMOTE_STORE_BOUND_ENV,
         TEMP_DIR_ENV,
         NODE_COMPILE_CACHE_ENV,
@@ -166,7 +169,7 @@ pub fn withheld(name: &str, value: Option<&str>) -> Option<Withheld> {
         Some(Withheld::NotEnvironment)
     } else if credential(name, value) {
         Some(Withheld::Credential)
-    } else if workspace_owned(name) {
+    } else if workspace_owned(name, value) {
         Some(Withheld::WorkspaceOwned)
     } else {
         None
@@ -903,6 +906,20 @@ mod tests {
         assert_eq!(
             withheld("CARGO_UNSTABLE_MTIME_ON_USE", Some("true")),
             Some(Withheld::WorkspaceOwned)
+        );
+        assert_eq!(
+            withheld(
+                "NX_SELF_HOSTED_REMOTE_CACHE_SERVER",
+                Some("http://127.0.0.1:40960/nx")
+            ),
+            Some(Withheld::WorkspaceOwned)
+        );
+        assert_eq!(
+            withheld(
+                "NX_SELF_HOSTED_REMOTE_CACHE_SERVER",
+                Some("https://cache.example.com")
+            ),
+            None
         );
         assert_eq!(
             withheld("DEVENV_TASK_FILE", Some("/nix/store/x")),

@@ -403,7 +403,7 @@ fn nx_daemon_idle_defaults_to_five_minutes_and_is_a_positive_whole_duration() {
         );
     }
     let invalid = [
-        ("[nx]\n", "missing field `daemon_idle`"),
+        ("[nx]\n", "the [nx] section sets nothing"),
         ("[nx]\ndaemon_idle = 300\n", "expected a string"),
         (
             "[nx]\ndaemon_idle = \"0m\"\n",
@@ -438,6 +438,40 @@ fn nx_daemon_idle_defaults_to_five_minutes_and_is_a_positive_whole_duration() {
     for (source, message) in invalid {
         let error = parse_cowshed_config(source).unwrap_err();
         assert!(error.to_string().contains(message), "{source:?}: {error}");
+    }
+}
+
+#[test]
+fn nx_remote_cache_defaults_to_builtin_and_accepts_external() {
+    use cowshed_core::storage::bootstrap::NxRemoteCacheMode;
+    assert_eq!(
+        parse_cowshed_config("").unwrap().nx_remote_cache(),
+        NxRemoteCacheMode::Builtin
+    );
+    assert_eq!(
+        parse_cowshed_config("[nx]\nremote_cache = \"builtin\"\n")
+            .unwrap()
+            .nx_remote_cache(),
+        NxRemoteCacheMode::Builtin
+    );
+    assert_eq!(
+        parse_cowshed_config("[nx]\nremote_cache = \"external\"\n")
+            .unwrap()
+            .nx_remote_cache(),
+        NxRemoteCacheMode::External
+    );
+    let combined =
+        parse_cowshed_config("[nx]\ndaemon_idle = \"10m\"\nremote_cache = \"external\"\n").unwrap();
+    assert_eq!(
+        combined.nx_daemon_idle().get(),
+        std::time::Duration::from_secs(600)
+    );
+    assert_eq!(combined.nx_remote_cache(), NxRemoteCacheMode::External);
+    for source in [
+        "[nx]\nremote_cache = \"local\"\n",
+        "[nx]\nremote_cache = true\n",
+    ] {
+        assert!(parse_cowshed_config(source).is_err(), "{source:?}");
     }
 }
 

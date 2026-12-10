@@ -6265,20 +6265,26 @@ self.finish_retire_intent(&workspace).await?;
         // the owner's ruling, 2026-10-10): each attributed run's task results go from this checkout's
         // own cache to the project's store. The cache never blocks a land, so a failed publish is
         // said, and the land goes on.
-        for run in &checked.runs {
-            match publish_nx_run(&handle, build_volume.clone(), source_mount, run).await {
-                Ok(published) => cowshed_os::eprintln!(
-                    "cowshed: land published the Nx results of `{}` ({}): {published}",
-                    run.check,
-                    run.cache.display()
-                ),
-                Err(reason) => cowshed_os::eprintln!(
-                    "cowshed: land did not publish the Nx results of `{}` ({}): {reason}; the land goes on",
-                    run.check,
-                    run.cache.display()
-                ),
+        let main_mount = self.workspace_mount_path(&main_name())?;
+        let nx_remote_cache =
+            crate::storage::bootstrap::main_cowshed_config(&main_mount)?.nx_remote_cache();
+        if nx_remote_cache == crate::storage::bootstrap::NxRemoteCacheMode::Builtin {
+            for run in &checked.runs {
+                match publish_nx_run(&handle, build_volume.clone(), source_mount, run).await {
+                    Ok(published) => cowshed_os::eprintln!(
+                        "cowshed: land published the Nx results of `{}` ({}): {published}",
+                        run.check,
+                        run.cache.display()
+                    ),
+                    Err(reason) => cowshed_os::eprintln!(
+                        "cowshed: land did not publish the Nx results of `{}` ({}): {reason}; the land goes on",
+                        run.check,
+                        run.cache.display()
+                    ),
+                }
             }
         }
+
         Ok(checked)
     }
 
@@ -17892,6 +17898,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                             .write_for_image(&image)
                             .map_err(native_integrity_error)?;
                         if replacement_block.is_some() {
+                            let nx_remote_cache = config.nx_remote_cache_mode()?;
                             crate::workspace_credentials::publish_workspace_environment(
                                 crate::workspace_environment::EnvironmentMount::Served {
                                     workspace_mount: &config.workspace_mount,
@@ -17901,6 +17908,7 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
                                 },
                                 current.metadata.platform,
                                 published.port_block,
+                                nx_remote_cache,
                             )
                             .map_err(|error| {
                                 CowshedError::internal(format!(

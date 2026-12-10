@@ -222,6 +222,15 @@ impl SandboxConfig {
         crate::exec::profile_directory(&self.store_root)
     }
 
+    /// `[nx] remote_cache` from main's `.cowshed.toml`: trusted from main's checkout alone,
+    /// never from a fork's copy.
+    pub fn nx_remote_cache_mode(
+        &self,
+    ) -> crate::Result<crate::storage::bootstrap::NxRemoteCacheMode> {
+        let main_root = self.main_mount.as_deref().unwrap_or(&self.workspace_mount);
+        Ok(crate::storage::bootstrap::main_cowshed_config(main_root)?.nx_remote_cache())
+    }
+
     /// [`Self::configure_capabilities_for`] a command at the workspace root: the snapshot a
     /// supervisor starts with.
     pub fn configure_capabilities(&mut self) -> crate::Result<()> {
