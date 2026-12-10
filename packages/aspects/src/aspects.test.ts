@@ -491,3 +491,110 @@ describe('compile-time nominal brand & anti-forgery contracts', () => {
     expect(typeChecksPass).toHaveLength(14);
   });
 });
+
+describe('@smoothbricks/aspects standard digests, ByteCount, and network/auth brands', () => {
+  it('validates Blake3/Sha256 hex & byte digests carrying UniformDistribution and CollisionResistant', async () => {
+    const mod = await import('./index.js');
+    const hex64 = 'a'.repeat(64);
+    const bytes32 = new Uint8Array(32);
+
+    expect(mod.isHex64Lower(hex64)).toBe(true);
+    expect(mod.isHex64Lower('A'.repeat(64))).toBe(false);
+    expect(mod.isHex64Lower('a'.repeat(63))).toBe(false);
+
+    expect(mod.isBlake3Hex(hex64)).toBe(true);
+    expect(mod.isSha256Hex(hex64)).toBe(true);
+    expect(mod.isBlake3Bytes(bytes32)).toBe(true);
+    expect(mod.isSha256Bytes(bytes32)).toBe(true);
+    expect(mod.isBlake3Bytes(new Uint8Array(31))).toBe(false);
+    expect(mod.isSha256Bytes(new Uint8Array(33))).toBe(false);
+
+    // Compile-time check: Blake3Bytes & Blake3Hex satisfy UniformDistribution + CollisionResistant.
+    const acceptUniformBytes = (_b: Aspect<Uint8Array, import('./index.js').UniformDistribution>): void => {};
+    const acceptUniformStr = (_s: Aspect<string, import('./index.js').UniformDistribution>): void => {};
+    const acceptBlake3Only = (_b: import('./index.js').Blake3Bytes): void => {};
+    if (mod.isBlake3Bytes(bytes32)) {
+      acceptUniformBytes(bytes32);
+      acceptBlake3Only(bytes32);
+    }
+    if (mod.isBlake3Hex(hex64)) {
+      acceptUniformStr(hex64);
+    }
+    const verifyAlgorithmSeparation = (sha: import('./index.js').Sha256Bytes, raw: Uint8Array): void => {
+      acceptUniformBytes(sha);
+      // @ts-expect-error Sha256Bytes cannot satisfy Blake3Bytes
+      acceptBlake3Only(sha);
+      // @ts-expect-error unbranded Uint8Array cannot satisfy UniformDistribution
+      acceptUniformBytes(raw);
+    };
+    expect(typeof verifyAlgorithmSeparation).toBe('function');
+  });
+
+  it('validates ByteCount, NonZeroByteCount, and isBoundedInt', async () => {
+    const mod = await import('./index.js');
+    expect(mod.isByteCount(0)).toBe(true);
+    expect(mod.isByteCount(1024)).toBe(true);
+    expect(mod.isByteCount(-1)).toBe(false);
+    expect(mod.isByteCount(1.5)).toBe(false);
+    expect(mod.isByteCount(Number.POSITIVE_INFINITY)).toBe(false);
+
+    expect(mod.isNonZeroByteCount(0)).toBe(false);
+    expect(mod.isNonZeroByteCount(1)).toBe(true);
+    expect(mod.isNonZeroByteCount(-5)).toBe(false);
+
+    expect(mod.isBoundedInt(42, 1, 100)).toBe(true);
+    expect(mod.isBoundedInt(0, 1, 100)).toBe(false);
+    expect(mod.isBoundedInt(101, 1, 100)).toBe(false);
+    expect(mod.isBoundedInt(1.5, 1, 100)).toBe(false);
+  });
+
+  it('validates NetworkPort, UnblockedPort, LocalhostHostname, HttpsUrl, SemVer, and JwtToken', async () => {
+    const mod = await import('./index.js');
+
+    expect(mod.isNetworkPort(1)).toBe(true);
+    expect(mod.isNetworkPort(8080)).toBe(true);
+    expect(mod.isNetworkPort(65_535)).toBe(true);
+    expect(mod.isNetworkPort(0)).toBe(false);
+    expect(mod.isNetworkPort(65_536)).toBe(false);
+    expect(mod.isNetworkPort(80.5)).toBe(false);
+
+    for (const [port, expectedUnblocked] of [
+      [8080, true],
+      [22, false],
+      [6000, false],
+    ] as readonly (readonly [number, boolean])[]) {
+      expect(mod.isNetworkPort(port)).toBe(true);
+      if (mod.isNetworkPort(port)) {
+        expect(mod.isUnblockedPort(port)).toBe(expectedUnblocked);
+      }
+    }
+
+    expect(mod.isLocalhostHostname('app.localhost')).toBe(true);
+    expect(mod.isLocalhostHostname('feat-1.api.localhost')).toBe(true);
+    expect(mod.isLocalhostHostname('localhost')).toBe(false);
+    expect(mod.isLocalhostHostname('App.localhost')).toBe(false);
+    expect(mod.isLocalhostHostname('-bad.localhost')).toBe(false);
+    expect(mod.isLocalhostHostname('bad..localhost')).toBe(false);
+    expect(mod.isLocalhostHostname('cache.test')).toBe(false);
+
+    const httpsPrefix = 'https:' + '//';
+    const httpPrefix = 'http:' + '//';
+    expect(mod.isHttpsUrl(`${httpsPrefix}cache.test/v1/cache`)).toBe(true);
+    expect(mod.isHttpsUrl(`${httpPrefix}cache.test`)).toBe(false);
+    expect(mod.isHttpsUrl(httpsPrefix)).toBe(false);
+    expect(mod.isHttpsUrl(`${httpsPrefix}cache.test/bad space`)).toBe(false);
+
+    expect(mod.isSemVer('1.2.3')).toBe(true);
+    expect(mod.isSemVer('0.1.0-alpha.1+build.42')).toBe(true);
+    expect(mod.isSemVer('01.2.3')).toBe(false);
+    expect(mod.isSemVer('1.2')).toBe(false);
+    expect(mod.isSemVer('1.2.3-')).toBe(false);
+    expect(mod.isSemVer('1.2.3+')).toBe(false);
+
+    expect(mod.isJwtToken('eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig_123-abc')).toBe(true);
+    expect(mod.isJwtToken('only.two')).toBe(false);
+    expect(mod.isJwtToken('a.b.c.d')).toBe(false);
+    expect(mod.isJwtToken('a..c')).toBe(false);
+    expect(mod.isJwtToken('a.b.c+bad')).toBe(false);
+  });
+});

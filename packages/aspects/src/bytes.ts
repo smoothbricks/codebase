@@ -26,6 +26,12 @@ export type NoAsciiUpper = 'NoAsciiUpper';
 /** No byte is a C0 control byte (`0x00..0x1f`) or DEL (`0x7f`). */
 export type NoC0Control = 'NoC0Control';
 
+/** No byte is `'%'` (`0x25`) or `'+'` (`0x2b`). Implied by `HexLower`. */
+export type NoPercentOrPlus = 'NoPercentOrPlus';
+
+/** No byte requires JSON string escaping (`'\\'` `0x5c`, `'"'` `0x22`, or C0 `< 0x20`). Implied by `HexLower`. */
+export type NoJsonEscape = 'NoJsonEscape';
+
 // ── Ordering & Summary Aspect Tags ───────────────────────────────────────────
 
 /** Sort direction parameter for parameterized ordering aspects. */
