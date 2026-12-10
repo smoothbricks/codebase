@@ -22866,7 +22866,7 @@ async fn fence_git(
     let args_owned: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
     let (mut command, mut gate) = match fence.as_deref() {
         Some(Fence::Turn(turn)) => {
-            let mut command = build_fence_git(move || {
+            let command = build_fence_git(move || {
                 let arg_refs: Vec<&str> = args_owned.iter().map(String::as_str).collect();
                 fence_git_gated_command(
                     &store_root_owned,
@@ -22876,13 +22876,8 @@ async fn fence_git(
                 )
             })
             .await?;
-            let gate = turn.bind_at_exec(&mut command).map_err(|error| {
-                CowshedError::internal(format!("cannot open the ref fence git's gate: {error}"))
-            })?;
-            (
-                tokio::process::Command::from(command.into_std()),
-                Some(gate),
-            )
+            let (command, gate) = turn.bind_at_exec(command);
+            (tokio::process::Command::from(command), Some(gate))
         }
         fence => {
             let lock = match fence {
@@ -22935,16 +22930,22 @@ async fn fence_git(
         .id()
         .ok_or_else(|| CowshedError::internal("a git the ref fence just started has no pid"))?;
     let bound = turn.bound(pid).await;
-    // A git the gateway did not bind ends at its gate without running.
-    if let Err(error) = bound.and_then(|()| match gate.take() {
-        Some(gate) => gate.open().map_err(|error| {
-            CowshedError::internal(format!(
-                "the ref fence git's gate ended before it ran: {error}"
-            ))
-        }),
-        None => Ok(()),
-    }) {
-        drop(gate.take());
+    // A git the gateway did not bind ends at its gate without running; one it binds runs once its
+    // gate opens, which the turn's loss interrupts.
+    let opened = match (bound, gate.take()) {
+        (Ok(()), Some(gate)) => tokio::select! {
+            opened = gate.open() => opened.map_err(|error| {
+                CowshedError::internal(format!("the ref fence git's gate ended before it ran: {error}"))
+            }),
+            lost = turn.lost() => Err(CowshedError::environment_missing(
+                format!("the ref turn was lost: {lost}"),
+                "check the host gateway (`cowshed gateway status`), then land again",
+            )),
+        },
+        (Ok(()), None) => Ok(()),
+        (Err(error), _) => Err(error),
+    };
+    if let Err(error) = opened {
         return Err(CowshedError::environment_missing(
             format!(
                 "{}; {}",

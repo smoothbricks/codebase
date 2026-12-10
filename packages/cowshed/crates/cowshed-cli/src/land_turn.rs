@@ -141,7 +141,23 @@ where
             "start the host gateway (`cowshed gateway start`), then run it again",
         ));
     }
-    if let Err(error) = gate.open() {
+    let opened = tokio::select! {
+        opened = gate.open() => opened,
+        lost = turn.lost() => {
+            drop(_bind_guard);
+            let (stopped, ended) = held.stop().await;
+            let _ = turn.end(format!("stopped: the turn was lost before it started: {lost}"));
+            return Err(CowshedError::environment_missing(
+                format!(
+                    "land turn {} was lost before {program_name} started: {lost}; {}; it {ended}",
+                    args.repo,
+                    sigterm(&program_name, stopped),
+                ),
+                "check the host gateway (`cowshed gateway status`), then land again",
+            ));
+        }
+    };
+    if let Err(error) = opened {
         drop(_bind_guard);
         // Its gate ended without running it; the gate is reaped before the turn ends.
         let (_stopped, _ended) = held.stop().await;
@@ -284,7 +300,9 @@ impl PreparedCommand<queue::GatedCommand> {
         program: &OsString,
         rest: &[OsString],
     ) -> Result<Self, CowshedError> {
-        Self::prepare_with(queue::GatedCommand::new(program), program, rest)
+        let command = queue::GatedCommand::new(program)
+            .map_err(|error| spawn_error(&program.to_string_lossy(), &error))?;
+        Self::prepare_with(command, program, rest)
     }
 
     /// Spawn the command handing it `descriptors`, armed to bind itself to `turn` as it starts
@@ -296,10 +314,8 @@ impl PreparedCommand<queue::GatedCommand> {
         turn: &queue::Turn,
     ) -> Result<(HeldCommand, queue::Gate), CowshedError> {
         held_lock::hand_to(&mut self.command, descriptors);
-        let gate = turn
-            .bind_at_exec(&mut self.command)
-            .map_err(|error| spawn_error(&self.name, &error))?;
-        Ok((start(self.command.into_std(), self.name)?, gate))
+        let (command, gate) = turn.bind_at_exec(self.command);
+        Ok((start(command, self.name)?, gate))
     }
 }
 

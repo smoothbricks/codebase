@@ -288,12 +288,12 @@ async fn turns_pass_in_the_order_asked_and_a_waiter_is_told_who_holds_the_turn()
 async fn a_process_the_bound_command_leaves_running_holds_no_turn() {
     let (_gateway, _root, socket) = gateway().await;
     let mut first = take_free(&socket, "first").await;
-    let mut command = land_turn::GatedCommand::new("sh");
+    let mut command = land_turn::GatedCommand::new("sh").expect("open the gate's pipes");
     command
         .args(["-c", "sleep 600 </dev/null >/dev/null 2>&1 & echo $!"])
         .stdout(std::process::Stdio::piped());
-    let gate = first.bind_at_exec(&mut command).expect("arm the gate");
-    let command = tokio::process::Command::from(command.into_std())
+    let (command, gate) = first.bind_at_exec(command);
+    let command = tokio::process::Command::from(command)
         .spawn()
         .expect("spawn the command");
     awaiting(
@@ -302,7 +302,7 @@ async fn a_process_the_bound_command_leaves_running_holds_no_turn() {
     )
     .await
     .expect("bind the command");
-    gate.open().expect("open the gate");
+    gate.open().await.expect("open the gate");
     let output = awaiting("the command's end", command.wait_with_output_bounded())
         .await
         .expect("the command ends");
@@ -331,16 +331,16 @@ async fn a_process_the_bound_command_leaves_running_holds_no_turn() {
 async fn a_bound_command_holds_the_turn_after_its_asker_ends_its_hold() {
     let (_gateway, _root, socket) = gateway().await;
     let mut first = take_free(&socket, "first").await;
-    let mut command = land_turn::GatedCommand::new("sh");
+    let mut command = land_turn::GatedCommand::new("sh").expect("open the gate's pipes");
     command
         .args(["-c", "read line"])
         .stdin(std::process::Stdio::piped());
-    let gate = first.bind_at_exec(&mut command).expect("arm the gate");
-    let mut command = command.into_std().spawn().expect("spawn the command");
+    let (command, gate) = first.bind_at_exec(command);
+    let mut command = { command }.spawn().expect("spawn the command");
     awaiting("the command's bind", first.bound(command.id()))
         .await
         .expect("bind the command");
-    gate.open().expect("open the gate");
+    gate.open().await.expect("open the gate");
     first
         .end("its command runs on".to_owned())
         .expect("end first");
@@ -372,13 +372,13 @@ async fn a_bound_command_holds_the_turn_after_its_asker_ends_its_hold() {
 async fn a_command_holds_the_turn_from_its_start_whatever_its_asker_does_next() {
     let (_gateway, _root, socket) = gateway().await;
     let first = take_free(&socket, "first").await;
-    let mut command = land_turn::GatedCommand::new("sh");
+    let mut command = land_turn::GatedCommand::new("sh").expect("open the gate's pipes");
     command
         .args(["-c", "exec cat >/dev/null"])
         .stdin(std::process::Stdio::piped());
     // Its gate stays shut: the command is the gate, which holds the turn as the command would.
-    let gate = first.bind_at_exec(&mut command).expect("arm the gate");
-    let mut command = command.into_std().spawn().expect("spawn the command");
+    let (command, gate) = first.bind_at_exec(command);
+    let mut command = { command }.spawn().expect("spawn the command");
     // The asker goes without reading the gateway's answer, as a land killed after its spawn does.
     drop(first);
     let pid = command.id();
@@ -1454,11 +1454,11 @@ async fn the_recorded_install_restart_never_cuts_a_turn_asked_after_its_read() {
     let mut turn = awaiting("the land's turn of the new gateway", land)
         .await
         .expect("the land task");
-    let mut gate = land_turn::GatedCommand::new("sh");
+    let mut gate = land_turn::GatedCommand::new("sh").expect("open the gate's pipes");
     gate.args(["-c", "exec cat >/dev/null"])
         .stdin(std::process::Stdio::piped());
-    let opening = turn.bind_at_exec(&mut gate).expect("arm the gate");
-    let mut gate = tokio::process::Command::from(gate.into_std())
+    let (gate, opening) = turn.bind_at_exec(gate);
+    let mut gate = tokio::process::Command::from(gate)
         .kill_on_drop(true)
         .spawn()
         .expect("spawn the gate");
@@ -1468,7 +1468,7 @@ async fn the_recorded_install_restart_never_cuts_a_turn_asked_after_its_read() {
     )
     .await
     .expect("bind the gate");
-    opening.open().expect("open the gate");
+    opening.open().await.expect("open the gate");
     drop(gate.stdin.take());
     tokio::select! {
         biased;

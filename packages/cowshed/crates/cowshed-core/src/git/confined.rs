@@ -60,7 +60,11 @@ pub(super) fn sandboxed_git_gated_command(
         root,
         source.map(ExtraRead::FetchSource),
         None,
-        |program| crate::land_turn::GatedCommand::new(program),
+        |program| {
+            crate::land_turn::GatedCommand::new(program).map_err(|error| {
+                CowshedError::internal(format!("cannot open the gate of controller git: {error}"))
+            })
+        },
     )
 }
 pub(super) fn sandboxed_git_fetch_command(
@@ -303,7 +307,7 @@ fn confined_git_command(
     writable: Option<&Path>,
 ) -> Result<std::process::Command> {
     confined_git_command_from(store_root, root, extra, writable, |program| {
-        std::process::Command::new(program)
+        Ok(std::process::Command::new(program))
     })
 }
 
@@ -314,7 +318,7 @@ fn confined_git_command_from<C: std::borrow::BorrowMut<std::process::Command>>(
     root: &Path,
     extra: Option<ExtraRead<'_>>,
     writable: Option<&Path>,
-    start: impl FnOnce(&OsStr) -> C,
+    start: impl FnOnce(&OsStr) -> Result<C>,
 ) -> Result<C> {
     let canonical = resolved_checkout(root)?;
     let parent = canonical
@@ -400,7 +404,7 @@ fn confined_git_command_from<C: std::borrow::BorrowMut<std::process::Command>>(
         }
         Ok(())
     };
-    let mut started = start(launcher.program().as_os_str());
+    let mut started = start(launcher.program().as_os_str())?;
     configure(started.borrow_mut())?;
     if policy.linked {
         // Git's own reading of its config, under the same profile, names every driver it could

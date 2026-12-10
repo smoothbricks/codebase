@@ -552,67 +552,78 @@ impl Loss {
     }
 }
 
-/// The program a bound command starts as: `sh` reads one line from [`GATE_DESCRIPTOR`] and only
-/// then becomes the command by exec, closing that descriptor first; at end of file it exits
-/// [`GATE_CLOSED`] without running the command. Its holder writes the line once the gateway has
-/// answered the bind ([`Gate::open`]); a holder that drops its [`Gate`], or ends, closes it. A
-/// program the command's own `PATH` does not hold is reported on [`REPORT_DESCRIPTOR`] and the gate
-/// exits [`GATE_UNRUNNABLE`]; the exec of one it holds closes that descriptor, so the holder reads
-/// either the report or its end and knows whether the command started.
+/// The program a bound command starts as, run by `bash` with the numbers of its two pipe ends as
+/// its first arguments: it reads one line from the first and only then becomes the command by
+/// exec, closing that end first; at end of file it exits [`GATE_CLOSED`] without running the
+/// command. Its holder writes the line once the gateway has answered the bind ([`Gate::open`]); a
+/// holder that drops its [`Gate`], or ends, closes it. A program the command's own `PATH` does not
+/// hold is reported on the second end and the gate exits [`GATE_UNRUNNABLE`]; the gate closes
+/// that end before the exec of one it holds, so the holder reads either the report or its end and
+/// knows whether the command started.
+///
+/// The ends keep the numbers this process's pipe gave them: open here, they are numbers no
+/// descriptor the command inherits can hold, so the gate takes none of a caller's (a `land-turn`
+/// command keeps its caller's descriptors, 02_workspaces.md "Held locks"). Each is closed by its
+/// own `exec`: bash 3.2, macOS's `/bin/sh`, keeps a copy of a descriptor that `exec N>&- cmd`
+/// closes, which the command then inherits. The script is bash's because dash and mksh, the `sh`
+/// of other hosts, refuse a descriptor number above 9 in a redirection.
 fn gate_script() -> String {
     format!(
-        "IFS= read -r _ <&{GATE_DESCRIPTOR} || exit {GATE_CLOSED}; exec {GATE_DESCRIPTOR}<&-; \
-         command -v \"$1\" >/dev/null 2>&1 || {{ printf x >&{REPORT_DESCRIPTOR}; exit {GATE_UNRUNNABLE}; }}; \
-         exec {REPORT_DESCRIPTOR}>&-; exec \"$@\""
+        "go=$1 report=$2; shift 2; \
+         IFS= read -r _ <&\"$go\" || exit {GATE_CLOSED}; eval \"exec $go<&-\"; \
+         command -v \"$1\" >/dev/null 2>&1 || {{ printf x >&\"$report\"; exit {GATE_UNRUNNABLE}; }}; \
+         eval \"exec $report>&-\"; exec \"$@\""
     )
 }
 
-/// The descriptor a gate reads its line from.
-const GATE_DESCRIPTOR: RawFd = 3;
-
-/// The descriptor a gate reports a command it cannot start on.
-const REPORT_DESCRIPTOR: RawFd = 4;
-
-/// The status of a gate that ended without running its command.
+/// The status of a gate that ended without running its command, as [`gate_script`] exits.
 pub const GATE_CLOSED: i32 = 125;
 
-/// The status of a gate whose command's program its `PATH` does not hold, as a shell's.
+/// The status of a gate whose command's program its `PATH` does not hold, as [`gate_script`]
+/// exits.
 const GATE_UNRUNNABLE: i32 = 127;
 
 /// A command that binds itself to a turn as it starts and runs only once the turn's holder has
 /// read the gateway's answer to that bind (05_gateway.md "Land turns": no bound command writes
 /// before its bind is answered). It starts as the gate ([`gate_script`]); [`Turn::bind_at_exec`]
 /// binds the gate's pid, which the gateway follows across the exec into the command. The command
-/// keeps its own argv, environment, directory and standard streams.
+/// keeps its own argv, environment, directory and standard streams, and every descriptor it
+/// would inherit without a gate.
 #[derive(Debug)]
 pub struct GatedCommand {
     command: std::process::Command,
     program: std::ffi::OsString,
+    /// The gate's end of the go pipe, and the holder's.
+    go: (std::io::PipeReader, std::io::PipeWriter),
+    /// The holder's end of the report pipe, and the gate's.
+    report: (std::io::PipeReader, std::io::PipeWriter),
 }
 
 impl GatedCommand {
     /// `program` behind a gate; its arguments follow with [`std::process::Command::arg`].
-    pub fn new(program: impl AsRef<std::ffi::OsStr>) -> Self {
-        let mut command = std::process::Command::new("sh");
+    pub fn new(program: impl AsRef<std::ffi::OsStr>) -> io::Result<Self> {
+        use std::os::fd::AsRawFd as _;
+        let go = std::io::pipe()?;
+        let report = std::io::pipe()?;
+        let mut command = std::process::Command::new("bash");
         command
             .arg("-c")
             .arg(gate_script())
             .arg("cowshed-gate")
+            .arg(go.0.as_raw_fd().to_string())
+            .arg(report.1.as_raw_fd().to_string())
             .arg(program.as_ref());
-        Self {
+        Ok(Self {
             command,
             program: program.as_ref().to_owned(),
-        }
+            go,
+            report,
+        })
     }
 
     /// The program behind the gate, as given to [`Self::new`].
     pub fn program(&self) -> &std::ffi::OsStr {
         &self.program
-    }
-
-    /// The command to spawn, once [`Turn::bind_at_exec`] has armed it.
-    pub fn into_std(self) -> std::process::Command {
-        self.command
     }
 }
 
@@ -628,6 +639,7 @@ impl std::ops::DerefMut for GatedCommand {
         &mut self.command
     }
 }
+
 impl std::borrow::Borrow<std::process::Command> for GatedCommand {
     fn borrow(&self) -> &std::process::Command {
         &self.command
@@ -653,13 +665,19 @@ impl Gate {
     /// Let the command run: called once the gateway has answered its bind. It answers once the
     /// command has started: `NotFound` when the command's `PATH` holds no such program, which then
     /// never ran, and another error when the gate is gone (it was signalled) before it could run.
-    pub fn open(self) -> io::Result<()> {
-        use std::io::{Read as _, Write as _};
-        let Self { mut go, mut report } = self;
-        go.write_all(b"\n")?;
+    /// It waits on the pipes without blocking a worker, so its caller can wait beside it on the
+    /// turn's loss.
+    pub async fn open(self) -> io::Result<()> {
+        use tokio::io::AsyncReadExt as _;
+        let Self { go, report } = self;
+        let go = tokio::net::unix::pipe::Sender::from_owned_fd(std::os::fd::OwnedFd::from(go))?;
+        let mut go = go;
+        go.write_all(b"\n").await?;
         drop(go);
+        let mut report =
+            tokio::net::unix::pipe::Receiver::from_owned_fd(std::os::fd::OwnedFd::from(report))?;
         let mut reported = Vec::new();
-        report.read_to_end(&mut reported)?;
+        report.read_to_end(&mut reported).await?;
         if reported.is_empty() {
             Ok(())
         } else {
@@ -907,17 +925,18 @@ impl Turn {
         }
     }
 
-    /// Arm `command` to bind itself to the turn as it starts, and answer its [`Gate`]. Between its
-    /// fork and its exec the child writes the bind step naming its own pid on the turn's
-    /// connection, which it shares until its exec closes it (close-on-exec), and takes the gate's
-    /// end as [`GATE_DESCRIPTOR`]. The gateway reads that step before this process's end, which
-    /// follows it on the connection, so a land killed at any point after the fork leaves the gate
-    /// holding the turn, and one killed before the fork started nothing. A child that cannot write
-    /// the step fails before its exec, so its spawn fails and nothing runs. The gateway's answer is
-    /// read by [`Self::bound`] once the spawn has returned, and the command runs only once its
-    /// caller then opens the gate ([`Gate::open`]); a spawn that fails after the child wrote its
-    /// step leaves that answer unread, so its caller ends the turn.
-    pub fn bind_at_exec(&self, command: &mut GatedCommand) -> io::Result<Gate> {
+    /// Arm `command` to bind itself to the turn as it starts, and answer the command to spawn and
+    /// its [`Gate`]. Between its fork and its exec the child writes the bind step naming its own
+    /// pid on the turn's connection, which it shares until its exec closes it (close-on-exec), and
+    /// keeps the gate's two ends open across the exec at the numbers the gate is given. The gateway
+    /// reads that step before this process's end, which follows it on the connection, so a land
+    /// killed at any point after the fork leaves the gate holding the turn, and one killed before
+    /// the fork started nothing. A child that cannot write the step fails before its exec, so its
+    /// spawn fails and nothing runs. The gateway's answer is read by [`Self::bound`] once the spawn
+    /// has returned, and the command runs only once its caller then opens the gate
+    /// ([`Gate::open`]); a spawn that fails after the child wrote its step leaves that answer
+    /// unread, so its caller ends the turn.
+    pub fn bind_at_exec(&self, command: GatedCommand) -> (std::process::Command, Gate) {
         use std::os::fd::AsRawFd as _;
         use std::os::unix::process::CommandExt as _;
 
@@ -925,31 +944,35 @@ impl Turn {
             TurnBackend::Direct(direct) => direct.socket,
             TurnBackend::Resumable(resumable) => resumable.socket.load(Ordering::Acquire),
         };
-        let (go, gate) = std::io::pipe()?;
-        let (report, said) = std::io::pipe()?;
+        let GatedCommand {
+            mut command,
+            go: (go, opening),
+            report: (report, said),
+            ..
+        } = command;
         // SAFETY: the hook runs in the forked child before its exec and calls only getpid,
-        // write(2), fcntl(2), dup2(2) and close(2), all async-signal-safe, on a stack buffer and
-        // descriptors this closure owns; it allocates nothing.
+        // write(2) and fcntl(2), all async-signal-safe, on a stack buffer and descriptors this
+        // closure owns; it allocates nothing.
         unsafe {
-            command.command.pre_exec(move || {
+            command.pre_exec(move || {
                 write_bind(socket, std::process::id())?;
-                // Each end is copied above both targets first, so placing one never closes the
-                // other; dup2 leaves the placed copies open across the exec.
-                for (end, target) in [
-                    (go.as_raw_fd(), GATE_DESCRIPTOR),
-                    (said.as_raw_fd(), REPORT_DESCRIPTOR),
-                ]
-                .map(|(end, target)| (libc::fcntl(end, libc::F_DUPFD, 10), target))
-                {
-                    if end == -1 || libc::dup2(end, target) == -1 {
+                // The child's copies of the gate's ends stay open across the exec, at their own
+                // numbers; the holder's copies stay close-on-exec.
+                for end in [go.as_raw_fd(), said.as_raw_fd()] {
+                    if libc::fcntl(end, libc::F_SETFD, 0) == -1 {
                         return Err(io::Error::last_os_error());
                     }
-                    libc::close(end);
                 }
                 Ok(())
             });
         }
-        Ok(Gate { go: gate, report })
+        (
+            command,
+            Gate {
+                go: opening,
+                report,
+            },
+        )
     }
 
     /// Return the turn's loss reason if the turn is already lost, draining without blocking any
@@ -2415,17 +2438,15 @@ mod tests {
                 .expect("list an ungated command's descriptors");
             let ungated_list = std::fs::read_to_string(&ungated).expect("the ungated listing");
             let _ = std::fs::remove_file(&ungated);
-            let mut command = GatedCommand::new("sh");
+            let mut command = GatedCommand::new("sh").expect("the gate's pipes open");
             command.env("PATH", &system);
             command
                 .arg("-c")
                 .arg(LIST)
                 .arg(&marker)
                 .stderr(std::process::Stdio::piped());
-            let gate = turn
-                .bind_at_exec(&mut command)
-                .expect("the gate's pipe opens");
-            let child = command.into_std().spawn_locked().expect("spawn the gate");
+            let (command, gate) = turn.bind_at_exec(command);
+            let child = { command }.spawn_locked().expect("spawn the gate");
             let mut bind = String::new();
             tokio::io::BufReader::new(server)
                 .read_line(&mut bind)
@@ -2437,7 +2458,7 @@ mod tests {
                 "the gate binds its own pid"
             );
             if open {
-                gate.open().expect("open the gate");
+                gate.open().await.expect("open the gate");
             } else {
                 drop(gate);
             }
@@ -2475,13 +2496,13 @@ mod tests {
             descriptor,
             None,
         );
-        let mut command = GatedCommand::new("cowshed-no-such-program");
-        let gate = turn
-            .bind_at_exec(&mut command)
-            .expect("the gate's pipes open");
-        let mut child = command.into_std().spawn_locked().expect("spawn the gate");
+        let command = GatedCommand::new("cowshed-no-such-program").expect("the gate's pipes open");
+        let (command, gate) = turn.bind_at_exec(command);
+        // The command owns the gate's copy of the report's end until it is dropped.
+        let mut child = { command }.spawn_locked().expect("spawn the gate");
         let opened = gate
             .open()
+            .await
             .expect_err("a program the PATH lacks never starts");
         assert_eq!(opened.kind(), io::ErrorKind::NotFound, "{opened}");
         let status = child.wait_bounded().expect("the gate ends");
@@ -2508,11 +2529,8 @@ mod tests {
         drop(server);
 
         // Child pre_exec write_bind fails with EPIPE on the closed socket.
-        let mut command = GatedCommand::new("true");
-        let _gate = turn
-            .bind_at_exec(&mut command)
-            .expect("the gate's pipe opens");
-        let mut command = command.into_std();
+        let command = GatedCommand::new("true").expect("the gate's pipes open");
+        let (mut command, _gate) = turn.bind_at_exec(command);
         let spawn_err = command
             .status_bounded()
             .expect_err("bind_at_exec on closed socket fails before exec");

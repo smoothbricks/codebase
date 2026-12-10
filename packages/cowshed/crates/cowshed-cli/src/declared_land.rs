@@ -869,10 +869,8 @@ async fn gate(
         .await
         .map_err(|loss| turn_lost(declaration.turn(), "before the gate", &loss))?;
     // The gate runs once the gateway has answered its bind (05_gateway.md "Land turns").
-    let gate = turn
-        .bind_at_exec(&mut command)
-        .map_err(|error| turn_lost(declaration.turn(), "arming the gate", &error))?;
-    let mut child = match tokio::process::Command::from(command.into_std()).spawn() {
+    let (command, gate) = turn.bind_at_exec(command);
+    let mut child = match tokio::process::Command::from(command).spawn() {
         Ok(child) => child,
         Err(error) => {
             drop(_bind_guard);
@@ -895,12 +893,15 @@ async fn gate(
     // ends the wait, and the gate is then sent SIGTERM and reaped within the reap bound.
     #[allow(clippy::disallowed_methods)]
     let held = match bound {
-        Ok(()) => match gate.open() {
+        Ok(()) => match tokio::select! {
+            opened = gate.open() => opened.map_err(|error| format!("its gate could not start it: {error}")),
+            error = turn.lost() => Err(format!("land turn {} was lost: {error}", declaration.turn())),
+        } {
             Ok(()) => tokio::select! {
                 status = child.wait() => Ok(status),
                 error = turn.lost() => Err(format!("land turn {} was lost: {error}", declaration.turn())),
             },
-            Err(error) => Err(format!("its gate could not start it: {error}")),
+            Err(reason) => Err(reason),
         },
         Err(error) => {
             drop(gate);
@@ -973,7 +974,8 @@ async fn handoff_step_5<S: CliService>(
             ),
         )
     })?;
-    let mut command = GatedCommand::new(&program);
+    let mut command = GatedCommand::new(&program)
+        .map_err(|error| turn_lost(declaration.turn(), "arming step 5 hand-off", &error))?;
     command
         .arg(STEP5_VERB)
         .args(["--proof-version", STEP5_PROOF_VERSION])
@@ -995,10 +997,8 @@ async fn handoff_step_5<S: CliService>(
         .prepare_bind()
         .await
         .map_err(|lost| turn_lost(declaration.turn(), "before step 5 hand-off", &lost))?;
-    let gate = turn
-        .bind_at_exec(&mut command)
-        .map_err(|error| turn_lost(declaration.turn(), "arming step 5 hand-off", &error))?;
-    let mut child = match tokio::process::Command::from(command.into_std()).spawn() {
+    let (command, gate) = turn.bind_at_exec(command);
+    let mut child = match tokio::process::Command::from(command).spawn() {
         Ok(child) => child,
         Err(error) => {
             drop(_bind_guard);
@@ -1017,10 +1017,16 @@ async fn handoff_step_5<S: CliService>(
         }
     };
     let pid = crate::land_turn::spawned_pid(&child);
-    let bound = turn
-        .bound(pid.unsigned_abs())
-        .await
-        .and_then(|()| gate.open());
+    let bound = match turn.bound(pid.unsigned_abs()).await {
+        Ok(()) => tokio::select! {
+            opened = gate.open() => opened,
+            lost = turn.lost() => Err(lost),
+        },
+        Err(error) => {
+            drop(gate);
+            Err(error)
+        }
+    };
     drop(_bind_guard);
     let program_shown = program.display().to_string();
     if let Err(error) = bound {
@@ -1252,7 +1258,7 @@ pub(crate) fn declared_command(
     environment: &[(OsString, OsString)],
 ) -> Result<std::process::Command> {
     declared_in(main, argv, environment, |program| {
-        std::process::Command::new(program)
+        Ok(std::process::Command::new(program))
     })
 }
 
@@ -1264,7 +1270,11 @@ pub(crate) fn declared_bound_command(
     environment: &[(OsString, OsString)],
 ) -> Result<GatedCommand> {
     declared_in(main, argv, environment, |program| {
-        GatedCommand::new(program)
+        GatedCommand::new(program).map_err(|error| {
+            CowshedError::internal(format!(
+                "cannot open the gate of a declared command: {error}"
+            ))
+        })
     })
 }
 
@@ -1272,7 +1282,7 @@ fn declared_in<C: std::borrow::BorrowMut<std::process::Command>>(
     main: &Path,
     argv: &[OsString],
     environment: &[(OsString, OsString)],
-    start: impl FnOnce(&std::ffi::OsStr) -> C,
+    start: impl FnOnce(&std::ffi::OsStr) -> Result<C>,
 ) -> Result<C> {
     let Some((program, rest)) = argv.split_first() else {
         return Err(CowshedError::internal(
@@ -1280,11 +1290,11 @@ fn declared_in<C: std::borrow::BorrowMut<std::process::Command>>(
         ));
     };
     let mut started = if main.join(".envrc").exists() {
-        let mut started = start("direnv".as_ref());
+        let mut started = start("direnv".as_ref())?;
         started.borrow_mut().arg("exec").arg(main).arg(program);
         started
     } else {
-        start(program)
+        start(program)?
     };
     let command = started.borrow_mut();
     command
@@ -1376,7 +1386,8 @@ where
         RefWriter::Land { workspace },
     )
     .await?;
-    let mut command = GatedCommand::new("git");
+    let mut command = GatedCommand::new("git")
+        .map_err(|error| CowshedError::internal(format!("cannot open the gate of git: {error}")))?;
     command
         .arg("-C")
         .arg(main)

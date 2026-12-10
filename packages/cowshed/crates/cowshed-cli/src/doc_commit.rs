@@ -1327,7 +1327,9 @@ async fn git(
     let command = match turn {
         Some(turn) => HoldCommand::Bound(
             git_command(
-                GatedCommand::new("git"),
+                GatedCommand::new("git").map_err(|error| {
+                    CowshedError::internal(format!("cannot open the gate of git: {error}"))
+                })?,
                 directory,
                 args,
                 environment,
@@ -1415,12 +1417,10 @@ pub(crate) async fn run_split(
             let program = command.get_program().to_string_lossy().into_owned();
             (command, program, None, None)
         }
-        HoldCommand::Bound(mut command, turn) => {
+        HoldCommand::Bound(command, turn) => {
             let program = command.program().to_string_lossy().into_owned();
-            let gate = turn.bind_at_exec(&mut command).map_err(|error| {
-                CowshedError::internal(format!("cannot open the gate of {program}: {error}"))
-            })?;
-            (command.into_std(), program, Some(turn), Some(gate))
+            let (command, gate) = turn.bind_at_exec(command);
+            (command, program, Some(turn), Some(gate))
         }
     };
     command
@@ -1457,7 +1457,14 @@ pub(crate) async fn run_split(
             };
             return Err(stopped(&mut child, pid, &program, &reason).await);
         }
-        if let Err(error) = gate.open() {
+        let opened = tokio::select! {
+            opened = gate.open() => opened,
+            lost = turn.lost() => {
+                let reason = format!("the ref turn was lost: {lost}");
+                return Err(stopped(&mut child, pid, &program, &reason).await);
+            }
+        };
+        if let Err(error) = opened {
             let reason = format!("its gate could not start it: {error}");
             let stopped = stopped(&mut child, pid, &program, &reason).await;
             return Err(if error.kind() == std::io::ErrorKind::NotFound {

@@ -1481,6 +1481,145 @@ fn a_refusing_pre_commit_hook_is_reported_as_gits_refusal() {
     );
 }
 
+/// A command whose bind the gateway expires never runs, so it writes nothing
+/// beside the next holder, whether or not SIGTERM can stop it. The `[doc] check` (bind 6) writes
+/// a marker the moment it runs; so does a `pre-commit` hook under `git commit` (bind 9).
+#[test]
+fn a_command_whose_bind_expires_never_runs() {
+    for (case, cut, check, hook) in [
+        ("check", 6, true, false),
+        ("pre-commit hook", 9, true, true),
+    ] {
+        for ignoring in [false, true] {
+            let repo = Repo::new(if check {
+                "paths = [\"*.md\"]\ncheck = [\"sh\", \"-c\", \"echo ran >> ../check-ran\"]\n"
+            } else {
+                "paths = [\"*.md\"]\n"
+            });
+            let marker = repo.root.join(if hook { "hook-ran" } else { "check-ran" });
+            if hook {
+                let path = repo.main().join(".git/hooks/pre-commit");
+                fs::write(
+                    &path,
+                    format!("#!/bin/sh\necho ran >> '{}'\n", marker.display()),
+                )
+                .expect("write the hook");
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
+                    .expect("make the hook executable");
+            }
+            let before = repo.head();
+            let stand_in = StandInGateway::start(250, Some(cut));
+            let patch = repo.file("notes.diff", NOTES_PATCH);
+            let args = [
+                "doc-commit",
+                "-m",
+                "docs: gate",
+                "--patch",
+                patch.to_str().unwrap(),
+                "--gateway-socket",
+                stand_in.socket.to_str().unwrap(),
+            ];
+            let mut command = if ignoring {
+                repo.command_ignoring_sigterm(&args)
+            } else {
+                repo.command(&args)
+            };
+            let output = command.output_bounded().expect("run doc-commit");
+            let context = format!("{case}, SIGTERM ignored: {ignoring}: {}", said(&output));
+            assert!(!output.status.success(), "{context}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("expired"),
+                "{context}"
+            );
+            assert!(!marker.exists(), "an unbound command ran: {context}");
+            assert_eq!(repo.head(), before, "{context}");
+            assert_eq!(repo.status(), "", "{context}");
+        }
+    }
+}
+
+/// `land-turn` is a wrapper: the command it runs keeps the descriptors its caller handed it,
+/// behind its gate as without one (a make jobserver, a caller's `exec 3>…`).
+#[test]
+fn a_land_turn_command_keeps_its_callers_descriptor_3() {
+    let repo = Repo::new("paths = [\"*.md\"]\n");
+    let input = repo.file("fd3-input", "through fd 3\n");
+    let out = repo.root.join("fd3-output");
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg("exec 3<\"$0\" && shift && exec \"$@\"")
+        .arg(&input)
+        .arg("ignored")
+        .arg(cowshed());
+    let turn = format!("{TURN}.ref");
+    let script = format!("cat <&3 > '{}'", out.display());
+    let output = repo
+        .in_test_environment(
+            command,
+            &[
+                "land-turn",
+                &turn,
+                "--gateway-socket",
+                repo.gateway.socket.to_str().unwrap(),
+                "--workspace",
+                "fd3",
+                "--",
+                "sh",
+                "-c",
+                &script,
+            ],
+        )
+        .output_bounded()
+        .expect("run land-turn");
+    assert!(output.status.success(), "{}", said(&output));
+    assert_eq!(
+        fs::read_to_string(&out).ok().as_deref(),
+        Some("through fd 3\n"),
+        "{}",
+        said(&output)
+    );
+}
+
+/// The command `land-turn` runs holds the outside lock's descriptor (02_workspaces.md
+/// "The command holds the lock with cowshed"); it lists every descriptor 3..63 it holds and the
+/// path each names, so the outside lock is found among them, behind the gate as without one.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_land_turn_command_holds_the_outside_lock() {
+    let repo = Repo::new("paths = [\"*.md\"]\n");
+    let lock = repo.file("outside.lock", "");
+    let out = repo.root.join("fds");
+    let turn = format!("{TURN}.ref");
+    let script = format!(
+        "import fcntl, os\nwith open('{}', 'w') as out:\n  for fd in range(3, 64):\n    try: out.write('%d %s\\n' % (fd, fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b'\\0')[0].decode()))\n    except OSError: pass\n",
+        out.display()
+    );
+    let output = repo
+        .command(&[
+            "land-turn",
+            &turn,
+            "--gateway-socket",
+            repo.gateway.socket.to_str().unwrap(),
+            "--workspace",
+            "fdprobe",
+            "--outside-lock",
+            lock.to_str().unwrap(),
+            "--",
+            "python3",
+            "-c",
+            &script,
+        ])
+        .output_bounded()
+        .expect("run land-turn");
+    let fds = fs::read_to_string(&out).unwrap_or_default();
+    assert!(output.status.success(), "{}", said(&output));
+    assert!(
+        fds.lines().any(|line| line.ends_with("outside.lock")),
+        "the command holds the outside lock: {fds}"
+    );
+}
+
 /// RE2: guarded put-back after a lost turn skips a path another holder rewrote after the loss,
 /// names it as "changed by another holder after the loss", and restores the remaining paths
 /// (comparing by content, not mtime).
