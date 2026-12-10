@@ -137,20 +137,32 @@ describe('openHost', () => {
     }
   });
 
-  it('streams a disk command as its whole stdout, then its exit, the last event', async () => {
+  it('streams a disk command on macOS and refuses with environment-missing on Linux', async () => {
     const host = await openHost();
     try {
-      const kinds: string[] = [];
-      let exit: number | undefined;
-      for await (const event of host.diskCommand({ tool: 'hdiutil', argv: [{ encoding: 'utf8', data: 'info' }] })) {
-        expect(exit).toBeUndefined();
-        kinds.push(event.kind);
-        if (event.kind === 'exit') {
-          exit = event.code;
+      if (process.platform === 'darwin') {
+        const kinds: string[] = [];
+        let exit: number | undefined;
+        for await (const event of host.diskCommand({ tool: 'hdiutil', argv: [{ encoding: 'utf8', data: 'info' }] })) {
+          expect(exit).toBeUndefined();
+          kinds.push(event.kind);
+          if (event.kind === 'exit') {
+            exit = event.code;
+          }
         }
+        expect(exit).toBe(0);
+        expect(kinds[0]).toBe('stdout');
+      } else {
+        const refused = await host
+          .diskCommand({ tool: 'hdiutil', argv: [{ encoding: 'utf8', data: 'info' }] })
+          [Symbol.asyncIterator]()
+          .next()
+          .then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+        requireCowshedError(refused, 'environment-missing');
       }
-      expect(exit).toBe(0);
-      expect(kinds[0]).toBe('stdout');
     } finally {
       await host.close();
     }

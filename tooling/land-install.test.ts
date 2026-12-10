@@ -48,15 +48,18 @@ import {
 const HEAD = 'a1'.repeat(20);
 
 describe('cliTarget', () => {
-  it('names the release CLI target and dist/bin directory of a macOS host by architecture', () => {
+  it('names the release CLI target and dist/bin directory of macOS and Linux hosts by architecture', () => {
     expect(cliTarget('Darwin', 'arm64')).toEqual({ target: 'cli-record-arm64-macos', platform: 'darwin-arm64' });
     expect(cliTarget('Darwin', 'x86_64')).toEqual({ target: 'cli-record-x64-macos', platform: 'darwin-x64' });
+    expect(cliTarget('Linux', 'x86_64')).toEqual({ target: 'cli-record-x64-linux', platform: 'linux-x64' });
+    expect(cliTarget('Linux', 'aarch64')).toEqual({ target: 'cli-record-arm64-linux', platform: 'linux-arm64' });
+    expect(cliTarget('Linux', 'arm64')).toEqual({ target: 'cli-record-arm64-linux', platform: 'linux-arm64' });
   });
 
   it('has none for another architecture or another system', () => {
     expect(cliTarget('Darwin', 'riscv64')).toBeUndefined();
-    expect(cliTarget('Linux', 'x86_64')).toBeUndefined();
-    expect(cliTarget('Linux', 'arm64')).toBeUndefined();
+    expect(cliTarget('Linux', 'riscv64')).toBeUndefined();
+    expect(cliTarget('FreeBSD', 'x86_64')).toBeUndefined();
   });
 });
 
@@ -490,7 +493,7 @@ esac
 `,
   uname: `#!/bin/sh
 case $1 in
--s) echo Darwin ;;
+-s) echo "\${FIX_SYSTEM:-Darwin}" ;;
 -m) echo "$FIX_MACHINE" ;;
 *) exit 64 ;;
 esac
@@ -624,7 +627,7 @@ run)
     mkdir -p packages/nx-cache-server/dist/server
     echo "server bundle" >packages/nx-cache-server/dist/server/nx-cache-server.js
     ;;
-  cowshed:cli-record-*-macos:production)
+  cowshed:cli-record-*-macos:production | cowshed:cli-record-*-linux:production)
     [ ! -f "$FIX_STATE/build-fails" ] || exit 1
     # A land that asks for its turn while the build runs.
     [ ! -f "$FIX_STATE/race" ] || cowshed land-turn smoothbricks --workspace racing-land -- true
@@ -633,12 +636,15 @@ run)
       while [ ! -f "$FIX_STATE/release" ]; do sleep 0.05; done
     fi
     arch=$(echo "$2" | cut -d- -f3)
-    mkdir -p "packages/cowshed/dist/bin/darwin-$arch"
-    cp "$FIX_STATE/staged.sh" "packages/cowshed/dist/bin/darwin-$arch/cowshed"
-    chmod +x "packages/cowshed/dist/bin/darwin-$arch/cowshed"
-    cp "$FIX_STATE/staged.sh" "packages/cowshed/dist/bin/darwin-$arch/cowshed-helper"
-    chmod +x "packages/cowshed/dist/bin/darwin-$arch/cowshed-helper"
-    echo "release record" >"packages/cowshed/dist/bin/darwin-$arch/cowshed.build"
+    os=$(echo "$2" | cut -d- -f4 | cut -d: -f1)
+    platform_os=darwin
+    [ "$os" = linux ] && platform_os=linux
+    mkdir -p "packages/cowshed/dist/bin/$platform_os-$arch"
+    cp "$FIX_STATE/staged.sh" "packages/cowshed/dist/bin/$platform_os-$arch/cowshed"
+    chmod +x "packages/cowshed/dist/bin/$platform_os-$arch/cowshed"
+    cp "$FIX_STATE/staged.sh" "packages/cowshed/dist/bin/$platform_os-$arch/cowshed-helper"
+    chmod +x "packages/cowshed/dist/bin/$platform_os-$arch/cowshed-helper"
+    echo "release record" >"packages/cowshed/dist/bin/$platform_os-$arch/cowshed.build"
     ;;
   *) exit 97 ;;
   esac

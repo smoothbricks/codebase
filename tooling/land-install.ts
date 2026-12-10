@@ -18,14 +18,28 @@ export interface CliTarget {
   readonly platform: string;
 }
 
-/** The release CLI of a macOS host, by architecture. No other host installs one: setup installs a LaunchAgent. */
+/** The release CLI of a supported macOS or Linux host, by OS and architecture. */
 export function cliTarget(system: string, machine: string): CliTarget | undefined {
-  if (system !== 'Darwin') return undefined;
-  switch (machine) {
-    case 'arm64':
-      return { target: 'cli-record-arm64-macos', platform: 'darwin-arm64' };
-    case 'x86_64':
-      return { target: 'cli-record-x64-macos', platform: 'darwin-x64' };
+  switch (system) {
+    case 'Darwin':
+      switch (machine) {
+        case 'arm64':
+          return { target: 'cli-record-arm64-macos', platform: 'darwin-arm64' };
+        case 'x86_64':
+          return { target: 'cli-record-x64-macos', platform: 'darwin-x64' };
+        default:
+          return undefined;
+      }
+    case 'Linux':
+      switch (machine) {
+        case 'arm64':
+        case 'aarch64':
+          return { target: 'cli-record-arm64-linux', platform: 'linux-arm64' };
+        case 'x86_64':
+          return { target: 'cli-record-x64-linux', platform: 'linux-x64' };
+        default:
+          return undefined;
+      }
     default:
       return undefined;
   }
