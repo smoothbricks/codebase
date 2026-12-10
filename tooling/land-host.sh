@@ -186,7 +186,7 @@ gate_workspace() {
   # The landing gate is never CPU-capped: it is the run that moves main. It runs as a gate job, whose class's priority
   # outranks background execs. Its Nx run serves its own CPU pool, so its tasks' runners together stay within its
   # cores. Nothing here caps a width.
-  gate_job bun nx run-many -t gate --parallel="$(sysctl -n hw.ncpu)" --nx-bail=false --outputStyle=static-failures-only >"$output" 2>&1 || gate_status=$?
+  gate_job bun nx run-many -t gate --parallel="$(getconf _NPROCESSORS_ONLN)" --nx-bail=false --outputStyle=static-failures-only >"$output" 2>&1 || gate_status=$?
   # The gate's task hashes are read now, straight after the gate, red or green, from the run summary the gate's own Nx
   # began (one an earlier invocation began is refused). The cache never blocks a land (05_gateway.md, "Publication"):
   # hashes that cannot be read are said, and the land goes on unpublished.
