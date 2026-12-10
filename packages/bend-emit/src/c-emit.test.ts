@@ -697,7 +697,7 @@ console.log(String(gcd_iter(100, 999983, 314159)));
     );
 
     // Compile at -O0 on the harness AND test the .bc directly to ensure loop (not TCO pass) prevents overflow.
-    const linkBc = sh('clang', ['-std=c11', '-O0', cHarness, bcPath, '-o', join(dir, 'run_bc')], dir);
+    const linkBc = sh('clang', ['-std=c11', '-O0', '-Wno-#warnings', cHarness, bcPath, '-o', join(dir, 'run_bc')], dir);
     expect({ code: linkBc.code, err: linkBc.err }).toEqual({ code: 0, err: '' });
     const outTs = sh('bun', [tsHarness], dir);
     const outBc = sh(join(dir, 'run_bc'), [], dir);

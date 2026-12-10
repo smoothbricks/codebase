@@ -6,12 +6,14 @@ import { printCommandOutput } from '../lib/run.js';
 
 const script = join(managedAssetsRoot, 'raw/tooling/direnv/compiler-variables.sh');
 
+const BASH = Bun.which('bash') ?? 'bash';
+
 /** Source the script with bash as devenv.smoo.nix's prologue does, naming `declared`; the environment it leaves. */
 function enter(
   env: Record<string, string>,
   declared: readonly string[],
 ): { environment: Map<string, string>; stderr: string } {
-  const result = spawnSync('bash', ['-c', '. "$0" "$@" && env -0', script, ...declared], { encoding: 'utf8', env });
+  const result = spawnSync(BASH, ['-c', '. "$0" "$@" && env -0', script, ...declared], { encoding: 'utf8', env });
   if (result.status !== 0) printCommandOutput(result.stdout, result.stderr);
   expect(result.status).toBe(0);
   const environment = new Map<string, string>();

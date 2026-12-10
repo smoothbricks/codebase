@@ -4,7 +4,6 @@ import { getProjects, readJson, type Tree, updateJson } from 'nx/src/devkit-expo
 import { boundedTestScriptAlias } from './bounded-test-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
 import { isNonSourceDirectory } from './source-directories.js';
-import { listWildcardWorkspacePackageJsonPaths } from './tsconfig-references-policy.js';
 import {
   BUILD_OUTPUT_DEPENDENCIES,
   isBuildOutputTargetName,
@@ -13,6 +12,7 @@ import {
   MACOS_PLATFORM_TARGET_GLOBS,
   type NxPolicyIssue,
 } from './workspace-config-policy.js';
+import { listWildcardWorkspacePackageJsonPaths } from './workspace-paths.js';
 
 export { BUILD_OUTPUT_DEPENDENCIES, PLATFORM_TARGET_GLOBS } from './workspace-config-policy.js';
 export type { NxPolicyIssue };

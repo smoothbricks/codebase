@@ -10,9 +10,9 @@ import {
 import { cargoCrossTestTripleFromArchiveTarget } from './cross-check-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
 import type { PackageTargetPolicyOptions, ResolvedProjectTargets } from './package-target-policy.js';
-import { listWildcardWorkspacePackageJsonPaths } from './tsconfig-references-policy.js';
 import { isTestRunnerTargetName } from './workspace-config-policy.js';
 import { loadWorkspaceNx } from './workspace-index.js';
+import { listWildcardWorkspacePackageJsonPaths } from './workspace-paths.js';
 
 export { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from '@smoothbricks/cowshed/test-backstop';
 export const BOUNDED_TEST_EXECUTOR = '@smoothbricks/nx-plugin:bounded-exec';

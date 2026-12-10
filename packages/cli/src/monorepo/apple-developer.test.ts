@@ -8,6 +8,8 @@ import { printCommandOutput } from '../lib/run.js';
 
 const script = join(managedAssetsRoot, 'raw/tooling/direnv/apple-developer.sh');
 
+const BASH = Bun.which('bash') ?? 'bash';
+
 interface Scratch {
   /** Stands in for /nix/store: the script drops only what lives below it. */
   readonly store: string;
@@ -54,7 +56,7 @@ interface Entered {
  * store — then run `command` in the same shell.
  */
 function enterShell(scratch: Scratch, env: Record<string, string>, command: string): Entered {
-  const result = spawnSync('bash', ['-c', `. "$1" "$2" && ${command}`, 'shell', script, scratch.store], {
+  const result = spawnSync(BASH, ['-c', `. "$1" "$2" && ${command}`, 'shell', script, scratch.store], {
     encoding: 'utf8',
     env,
   });

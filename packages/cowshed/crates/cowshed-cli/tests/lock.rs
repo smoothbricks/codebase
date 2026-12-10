@@ -54,10 +54,37 @@ struct Dir {
 
 impl Dir {
     fn new(name: &str) -> Self {
+        Self::new_in(std::env::temp_dir(), name)
+    }
+
+    fn new_raw(name: &str) -> Self {
+        let base = std::env::temp_dir();
+        #[cfg(target_os = "linux")]
+        let base = {
+            use std::os::unix::ffi::OsStrExt as _;
+            let mut probe_name = format!(".cowshed-raw-probe-{}-", std::process::id()).into_bytes();
+            probe_name.push(0xfe);
+            let probe = base.join(std::ffi::OsStr::from_bytes(&probe_name));
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&probe)
+            {
+                Ok(_) => {
+                    let _ = fs::remove_file(&probe);
+                    base
+                }
+                Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => PathBuf::from("/tmp"),
+                Err(_) => base,
+            }
+        };
+        Self::new_in(base, name)
+    }
+
+    fn new_in(base: PathBuf, name: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("cowshed-lock-{name}-{}-{n}", std::process::id()));
+        let path = base.join(format!("cowshed-lock-{name}-{}-{n}", std::process::id()));
         fs::create_dir_all(&path).expect("create the test directory");
         let path = fs::canonicalize(&path).expect("canonicalize the test directory");
         Self { path }
@@ -1377,7 +1404,7 @@ fn lock_holders_preserves_non_utf8_path_and_record_bytes() {
 }
 
 fn assert_raw_lock_observation(name: &std::ffi::OsStr, path_wire: Value) {
-    let dir = Dir::new("raw-observation");
+    let dir = Dir::new_raw("raw-observation");
     let observe = || {
         let output = Command::new(cowshed())
             .current_dir(&dir.path)

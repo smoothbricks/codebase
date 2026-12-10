@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, posix, relative } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { minimatch } from 'minimatch';
@@ -7,6 +7,8 @@ import { getProjects, parseJson } from 'nx/src/devkit-exports.js';
 import { isRecord } from './type-guards.js';
 import type { NxPolicyIssue } from './workspace-config-policy.js';
 import { workspacePackagePatterns } from './workspace-manifest.js';
+import { listWorkspacePackageJsonPaths } from './workspace-paths.js';
+export { listWildcardWorkspacePackageJsonPaths, listWorkspacePackageJsonPaths } from './workspace-paths.js';
 
 /** Dependency fields whose workspace packages belong in a library's `tsconfig.lib.json` references. */
 export const LIB_DEPENDENCY_FIELDS = ['dependencies', 'peerDependencies', 'optionalDependencies'] as const;
@@ -585,56 +587,6 @@ export function collectWorkspacePackagesFromDisk(root: string): {
 
   packages.sort((a, b) => a.path.localeCompare(b.path));
   return { packages, patterns };
-}
-
-/** List workspace package.json absolute paths on disk honoring positive and negative (`!`) `workspaces` patterns. */
-export function listWorkspacePackageJsonPaths(root: string, patterns?: readonly string[]): string[] {
-  const effectivePatterns = patterns ?? readRootWorkspacePatterns(root);
-  const positive = effectivePatterns.filter((pattern) => !pattern.startsWith('!'));
-  const negative = effectivePatterns.filter((pattern) => pattern.startsWith('!')).map((pattern) => pattern.slice(1));
-  const dirs = new Set<string>();
-
-  for (const pattern of positive) {
-    if (!pattern.includes('*')) {
-      const normalized = normalizeRelativePath(pattern);
-      if (existsSync(join(root, normalized, 'package.json'))) {
-        dirs.add(normalized);
-      }
-      continue;
-    }
-    if (!pattern.endsWith('/*')) continue;
-    const base = normalizeRelativePath(pattern.slice(0, -2));
-    const parent = join(root, base);
-    if (!existsSync(parent)) continue;
-    for (const entry of readdirSync(parent, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const candidate = posix.join(base, entry.name);
-      if (existsSync(join(root, candidate, 'package.json'))) {
-        dirs.add(candidate);
-      }
-    }
-  }
-
-  const paths: string[] = [];
-  for (const dir of dirs) {
-    if (negative.some((neg) => minimatch(dir, normalizeRelativePath(neg)))) continue;
-    paths.push(join(root, dir, 'package.json'));
-  }
-  return paths.sort((a, b) => a.localeCompare(b));
-}
-
-/** List workspace package.json paths under wildcard (`/*`) workspace roots while honoring `!` exclusions. */
-export function listWildcardWorkspacePackageJsonPaths(root: string): string[] {
-  const patterns = readRootWorkspacePatterns(root).filter(
-    (pattern) => pattern.startsWith('!') || pattern.endsWith('/*'),
-  );
-  return listWorkspacePackageJsonPaths(root, patterns);
-}
-
-function readRootWorkspacePatterns(root: string): string[] {
-  const reader = diskTsconfigReader(root);
-  const rootPkg = reader.readJson('package.json');
-  return workspacePackagePatterns(rootPkg?.workspaces) ?? [];
 }
 
 function matchesWorkspacePatterns(path: string, patterns: readonly string[]): boolean {

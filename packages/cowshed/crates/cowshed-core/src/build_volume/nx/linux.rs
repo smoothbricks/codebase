@@ -37,11 +37,18 @@ pub(super) fn daemon_is_sandboxed(pid: libc::pid_t) -> io::Result<bool> {
     };
     let process_user = read_ns("user")?;
     let process_net = read_ns("net")?;
+    let own_job_cgroup =
+        match crate::runtime::job_cgroup::job_cgroup_of(std::process::id() as libc::pid_t) {
+            Ok(cgroup) => cgroup,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error),
+        };
     let in_job_cgroup = match crate::runtime::job_cgroup::job_cgroup_of(pid) {
-        Ok(cgroup) => Some(cgroup.is_some()),
+        Ok(cgroup) => Some(cgroup.is_some() && cgroup != own_job_cgroup),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
+
     Ok(linux_process_is_sandboxed(
         own_user.as_os_str(),
         own_net.as_os_str(),

@@ -25,7 +25,12 @@ import { whenChanged } from '../../__tests__/path-change.js';
 import { standInCowshed } from '../../__tests__/stand-in-cowshed.js';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../bounded-test-policy.js';
 import { terminate } from '../../testing.js';
-import { cowshedSubtreeOwner, type SubtreeOwner, type SubtreeRetirement } from './owned-subtree.js';
+import {
+  cowshedSubtreeOwner,
+  type SubtreeOwner,
+  type SubtreeRetirement,
+  SUPERVISOR_SOCKET_ENV,
+} from './owned-subtree.js';
 import {
   attachedDisks,
   detachOwned,
@@ -808,8 +813,10 @@ async function inheritedTempDirectory(): Promise<void> {
         'console.log(JSON.stringify(result));',
         'process.exitCode = result.success ? 0 : 1;',
       ].join('\n');
+      const childEnv: NodeJS.ProcessEnv = { ...process.env, TMPDIR: inherited };
+      delete childEnv[SUPERVISOR_SOCKET_ENV];
       const child = Bun.spawn(['node', '--input-type=module', '-e', script], {
-        env: { ...process.env, TMPDIR: inherited },
+        env: childEnv,
         stdout: 'pipe',
         stderr: 'pipe',
       });

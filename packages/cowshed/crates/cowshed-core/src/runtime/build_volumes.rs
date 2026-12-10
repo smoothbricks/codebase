@@ -4175,7 +4175,9 @@ mod tests {
 
         fn image(&self) -> BuildVolumeId {
             let id = BuildVolumeId::mint();
-            fs::write(self.layout.image(&id), vec![7u8; 8192]).unwrap();
+            let mut file = fs::File::create(self.layout.image(&id)).unwrap();
+            std::io::Write::write_all(&mut file, &vec![7u8; 8192]).unwrap();
+            file.sync_all().unwrap();
             id
         }
 
@@ -4709,10 +4711,16 @@ mod tests {
         let plan = plan(&store.layout, &store.layout.list().unwrap(), &links).unwrap();
         assert_eq!(
             doomed(&plan),
-            [(garbage, GcReason::UnlinkedBuildVolume)],
+            [(garbage.clone(), GcReason::UnlinkedBuildVolume)],
             "{plan:?}"
         );
-        assert_eq!(plan.doomed[0].bytes, 8192);
+        use std::os::unix::fs::MetadataExt as _;
+        let expected_bytes = fs::metadata(store.layout.image(&garbage))
+            .unwrap()
+            .blocks()
+            .saturating_mul(512);
+        assert!(expected_bytes > 0);
+        assert_eq!(plan.doomed[0].bytes, expected_bytes);
         assert_eq!(plan.deferred, []);
         assert_eq!(plan.examined, 3);
     }

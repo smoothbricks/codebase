@@ -43,7 +43,19 @@ const SMALL_HOLE: (u64, u64) = (64 * MIB, 65 * MIB);
 fn scratch(label: &str) -> Scratch {
     let parent = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(|| {
+            // Linux ZFS datasets with 128 KiB recordsize and compression round SEEK_DATA
+            // boundaries and compress all-zero writes into holes; tmpfs (/tmp) has 4 KiB
+            // page granularity and preserves allocated zero pages verbatim.
+            #[cfg(target_os = "linux")]
+            {
+                let tmp = PathBuf::from("/tmp");
+                if tmp.is_dir() {
+                    return tmp;
+                }
+            }
+            std::env::temp_dir()
+        });
     Scratch::new_in(&parent, &format!("copy-sparse-{label}"))
 }
 

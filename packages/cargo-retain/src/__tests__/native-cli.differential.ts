@@ -10,7 +10,7 @@
 import { describe, it } from 'bun:test';
 import { spawnSync, type SpawnSyncReturns } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { chmod, cp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { constants } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -269,65 +269,77 @@ describe('the native CLI against the Node CLI on copies of one churned Cargo tar
         await buildNested();
       });
       await backdate([...new Set(superseded)]);
+      // On Linux ZFS, newly copied files report st_blocks=1 until an asynchronous DMU TXG commits;
+      // staging both copies on tmpfs (/tmp) keeps st_blocks deterministic across the Node and native runs.
+      const copyBase =
+        process.platform === 'linux' && existsSync('/tmp') ? await mkdtemp('/tmp/cargo-retain-diff-') : base;
       const copyOf = async (name: string): Promise<string> => {
-        const copy = join(base, name);
+        const copy = join(copyBase, name);
         await cp(original, copy, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
         return copy;
       };
-      for (const scenario of SCENARIOS) {
-        const { name } = scenario;
-        const run = async (copy: string, command: string): Promise<Run> => {
-          const release = scenario.hold === undefined ? undefined : await holdProfile(scenario.hold(copy));
-          try {
-            const operand = scenario.operand === undefined ? [] : [scenario.operand(copy)];
-            const cwd = scenario.operand === undefined ? workspaceOf(copy) : copy;
-            return comparable(
-              spawnSync(command, [...scenario.args, ...operand], {
-                cwd,
-                // Keep NO_COLOR and every other input; Nx's contradictory FORCE_COLOR makes Node warn under its own PID.
-                env: Object.fromEntries(Object.entries(cargoEnv()).filter(([name]) => name !== 'FORCE_COLOR')),
-                encoding: 'utf8',
-              }),
-              copy,
+      try {
+        for (const scenario of SCENARIOS) {
+          const { name } = scenario;
+          const run = async (copy: string, command: string): Promise<Run> => {
+            const release = scenario.hold === undefined ? undefined : await holdProfile(scenario.hold(copy));
+            try {
+              const operand = scenario.operand === undefined ? [] : [scenario.operand(copy)];
+              const cwd = scenario.operand === undefined ? workspaceOf(copy) : copy;
+              return comparable(
+                spawnSync(command, [...scenario.args, ...operand], {
+                  cwd,
+                  // Keep NO_COLOR and every other input; Nx's contradictory FORCE_COLOR makes Node warn under its own PID.
+                  env: Object.fromEntries(Object.entries(cargoEnv()).filter(([name]) => name !== 'FORCE_COLOR')),
+                  encoding: 'utf8',
+                }),
+                copy,
+              );
+            } finally {
+              await release?.();
+            }
+          };
+          const node = await copyOf(`${name}-node`);
+          const native = await copyOf(`${name}-native`);
+          for (const copy of [node, native]) await scenario.prepare?.(copy);
+          const expected = await run(node, publishedCli);
+          const actual = await run(native, NATIVE_CLI);
+          for (const copy of [node, native]) await scenario.restore?.(copy);
+          if (scenario.reason === undefined) {
+            check(actual, `${name}: stdout, stderr and exit status`).toEqual(expected);
+          } else {
+            check(actual.status, `${name}: exit status`).toBe(expected.status);
+            for (const printed of [expected, actual]) {
+              const outcome = parseReport(printed.stdout).outcome;
+              check(outcome.kind === 'refused' ? outcome.reason : '', `${name}: refusal reason`).toMatch(
+                scenario.reason,
+              );
+            }
+          }
+          check(expected.status, `${name}: exit status`).toBe(scenario.exit);
+          if (scenario.exactReason !== undefined) {
+            const outcome = parseReport(actual.stdout).outcome;
+            check(outcome.kind === 'refused' ? outcome.reason : '', `${name}: exact refusal`).toBe(
+              scenario.exactReason,
             );
-          } finally {
-            await release?.();
           }
-        };
-        const node = await copyOf(`${name}-node`);
-        const native = await copyOf(`${name}-native`);
-        for (const copy of [node, native]) await scenario.prepare?.(copy);
-        const expected = await run(node, publishedCli);
-        const actual = await run(native, NATIVE_CLI);
-        for (const copy of [node, native]) await scenario.restore?.(copy);
-        if (scenario.reason === undefined) {
-          check(actual, `${name}: stdout, stderr and exit status`).toEqual(expected);
-        } else {
-          check(actual.status, `${name}: exit status`).toBe(expected.status);
-          for (const printed of [expected, actual]) {
-            const outcome = parseReport(printed.stdout).outcome;
-            check(outcome.kind === 'refused' ? outcome.reason : '', `${name}: refusal reason`).toMatch(scenario.reason);
+          if (scenario.kind !== undefined) {
+            check(parseReport(expected.stdout).outcome.kind, `${name}: outcome`).toBe(scenario.kind);
           }
+          const receipt = join('ws', 'target', RETENTION_RECEIPT);
+          const without = new Set([receipt]);
+          check(await snapshot(native, without), `${name}: resulting tree`).toEqual(await snapshot(node, without));
+          const receipts = await Promise.all(
+            [node, native].map(async (copy) =>
+              (await exists(join(copy, receipt)))
+                ? normalized(await readFile(join(copy, receipt), 'utf8'), copy)
+                : undefined,
+            ),
+          );
+          check(receipts[1], `${name}: receipt`).toEqual(receipts[0]);
         }
-        check(expected.status, `${name}: exit status`).toBe(scenario.exit);
-        if (scenario.exactReason !== undefined) {
-          const outcome = parseReport(actual.stdout).outcome;
-          check(outcome.kind === 'refused' ? outcome.reason : '', `${name}: exact refusal`).toBe(scenario.exactReason);
-        }
-        if (scenario.kind !== undefined) {
-          check(parseReport(expected.stdout).outcome.kind, `${name}: outcome`).toBe(scenario.kind);
-        }
-        const receipt = join('ws', 'target', RETENTION_RECEIPT);
-        const without = new Set([receipt]);
-        check(await snapshot(native, without), `${name}: resulting tree`).toEqual(await snapshot(node, without));
-        const receipts = await Promise.all(
-          [node, native].map(async (copy) =>
-            (await exists(join(copy, receipt)))
-              ? normalized(await readFile(join(copy, receipt), 'utf8'), copy)
-              : undefined,
-          ),
-        );
-        check(receipts[1], `${name}: receipt`).toEqual(receipts[0]);
+      } finally {
+        if (copyBase !== base) await rm(copyBase, { recursive: true, force: true });
       }
     });
   });

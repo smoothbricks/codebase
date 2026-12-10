@@ -32,9 +32,31 @@ struct Tree {
 
 impl Tree {
     fn new(name: &str) -> Self {
+        Self::new_in(std::env::temp_dir(), name)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn new_raw(name: &str) -> Self {
+        use std::os::unix::ffi::OsStrExt as _;
+        let base = std::env::temp_dir();
+        let mut probe_name = format!(".cowshed-raw-probe-{}-", std::process::id()).into_bytes();
+        probe_name.push(0xfe);
+        let probe = base.join(std::ffi::OsStr::from_bytes(&probe_name));
+        let base = match fs::create_dir(&probe) {
+            Ok(()) => {
+                let _ = fs::remove_dir(&probe);
+                base
+            }
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => PathBuf::from("/tmp"),
+            Err(_) => base,
+        };
+        Self::new_in(base, name)
+    }
+
+    fn new_in(base: PathBuf, name: &str) -> Self {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root = std::env::temp_dir().join(format!(
+        let root = base.join(format!(
             "cowshed-tree-holders-{name}-{}-{n}",
             std::process::id()
         ));
@@ -206,7 +228,7 @@ fn a_holder_in_a_directory_whose_name_is_not_utf8_is_named_by_its_exact_bytes() 
     use base64::Engine as _;
     use std::os::unix::ffi::OsStrExt as _;
 
-    let tree = Tree::new("non-utf8");
+    let tree = Tree::new_raw("non-utf8");
     let plain = tree.dir("plain".as_ref());
     let odd = tree.dir(std::ffi::OsStr::from_bytes(b"shed-\xff\xfe"));
     let in_plain = Resident::start(&plain);

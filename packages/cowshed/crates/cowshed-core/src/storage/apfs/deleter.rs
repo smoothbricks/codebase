@@ -101,7 +101,7 @@ mod tests {
 
     fn store(label: &str) -> PathBuf {
         let root = PathBuf::from(format!(
-            "/private/tmp/csdel-{label}-{}",
+            "/tmp/csdel-{label}-{}",
             &uuid::Uuid::new_v4().simple().to_string()[..8]
         ));
         fs::create_dir_all(&root).expect("store");

@@ -6478,13 +6478,14 @@ mod tests {
 
     fn overwrite_artifact(path: &Path) {
         use std::os::unix::fs::PermissionsExt as _;
+        let before = fs::metadata(path).unwrap().modified().unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
-        OpenOptions::new()
-            .write(true)
-            .open(path)
-            .unwrap()
-            .write_all(b"X")
+        let mut file = OpenOptions::new().write(true).open(path).unwrap();
+        file.write_all(b"X").unwrap();
+        // Advance mtime explicitly so coarse filesystem clocks (1-4 ms on Linux/ZFS) still witness the write.
+        file.set_modified(before + std::time::Duration::from_secs(1))
             .unwrap();
+        drop(file);
         fs::set_permissions(path, fs::Permissions::from_mode(0o400)).unwrap();
     }
 
