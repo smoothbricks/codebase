@@ -421,7 +421,7 @@ index d7ee773807a7d25214be89c5536c86a8e6589a44..fa08b44690e853ae7ff829115e75fd78
      setNxConsolePreferenceAndInstall(preference: boolean): Promise<SetNxConsolePreferenceAndInstallResponse>;
      getConfigureAiAgentsStatus(): Promise<ConfigureAiAgentsStatusResponse>;
 diff --git a/dist/src/daemon/client/client.js b/dist/src/daemon/client/client.js
-index 254e364999e993789bb077f6e86a5d6b72585b24..04a36708afe1a1a462a3e0e07c7800bf6a4d716a 100644
+index 254e364999e993789bb077f6e86a5d6b72585b24..a2e8e925b9e3e960c18d100207ac410af49934dd 100644
 --- a/dist/src/daemon/client/client.js
 +++ b/dist/src/daemon/client/client.js
 @@ -39,9 +39,7 @@ const get_sync_generator_changes_1 = require("../message-types/get-sync-generato
@@ -746,19 +746,48 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..04a36708afe1a1a462a3e0e07c7800bf
              // it's ok for the daemon to terminate if the client doesn't wait on
              // any messages from the daemon
              if (this.queue.isEmpty()) {
-@@ -1018,12 +1124,22 @@ class DaemonClient {
+@@ -981,7 +1087,7 @@ class DaemonClient {
              else {
-                 error = daemonProcessException(err.toString());
+                 // Connection closed while we had pending work - try to reconnect
+                 this._daemonStatus = DaemonStatus.DISCONNECTED;
+-                this.handleConnectionError(daemonProcessException('Daemon process terminated and closed the connection'));
++                this.handleConnectionError(daemonLost('Daemon process terminated and closed the connection'));
              }
+         }, (err) => {
+             // Every recovery path below is keyed on the socket 'close' event, and a
+@@ -1001,7 +1107,7 @@ class DaemonClient {
+                 error = daemonPermissionException(socketPath, err.message);
+             }
+             else if (err.code === 'ENOENT') {
+-                error = daemonProcessException([
++                error = daemonLost([
+                     'The Daemon Server is not running',
+                     // A denied bind leaves no socket file behind, so the client sees
+                     // a missing socket rather than a refused connection. Outside a
+@@ -1010,13 +1116,19 @@ class DaemonClient {
+                 ].join('\n'));
+             }
+             else if (err.message.startsWith('connect ECONNREFUSED')) {
+-                error = daemonProcessException(`A server instance had not been fully shut down. Please try running the command again.`);
++                error = daemonLost(`A server instance had not been fully shut down. Please try running the command again.`);
+             }
+             else if (err.message.startsWith('read ECONNRESET')) {
+-                error = daemonProcessException(`Unable to connect to the daemon process.`);
++                error = daemonLost(`Unable to connect to the daemon process.`);
+             }
+             else {
+-                error = daemonProcessException(err.toString());
++                error = daemonLost(err.toString());
++            }
 +            if (process.env.NX_DAEMON_START === 'never' && !error.daemonPermissionError) {
 +                // The daemon went away under this request (a restart ends the
 +                // socket it was written to). A client that may never start one
 +                // continues without it; what failed stays the error's cause.
 +                error = daemonStartForbidden(error);
-+            }
+             }
              this.currentReject(error);
              this.socketMessenger?.close();
-         });
+@@ -1024,6 +1136,10 @@ class DaemonClient {
      }
      async handleConnectionError(error) {
          logger_1.clientLogger.log(`[Reconnect] Connection error detected: ${error.message}`);
@@ -769,6 +798,15 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..04a36708afe1a1a462a3e0e07c7800bf
          // A plugin worker cannot bring a daemon back — `startInBackground` throws
          // in one — and it is usually hosted by the daemon that just died, so the
          // 60s reconnect poll almost always ends in the same failure. Make the loss
+@@ -1031,7 +1147,7 @@ class DaemonClient {
+         // with a clear error. The cost is that a CLI-hosted worker no longer
+         // survives a daemon restart, and that command fails.
+         if (global.NX_PLUGIN_WORKER) {
+-            const pluginWorkerError = daemonProcessException(`Plugin worker lost its daemon connection and cannot reconnect: ${error.message}`);
++            const pluginWorkerError = daemonLost(`Plugin worker lost its daemon connection and cannot reconnect: ${error.message}`);
+             this._pluginWorkerConnectionLost = pluginWorkerError;
+             if (this.currentReject) {
+                 this.currentReject(pluginWorkerError);
 @@ -1066,16 +1182,18 @@ class DaemonClient {
              }
          }
@@ -786,12 +824,12 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..04a36708afe1a1a462a3e0e07c7800bf
 +            // later one fail. Anything else is unexpected and propagates.
 +            if (err instanceof daemon_socket_messenger_1.VersionMismatchError) {
 +                this.loseDaemon(err);
-                 return;
-             }
-+            if (err === error) {
-+                this.loseDaemon(process.env.NX_DAEMON_START === 'never' ? daemonStartForbidden(error) : error);
 +                return;
 +            }
++            if (err === error) {
++                this.loseDaemon(process.env.NX_DAEMON_START === 'never' ? daemonStartForbidden(error) : error);
+                 return;
+             }
 +            this.failDaemonReady(err);
              throw err;
          }
@@ -985,6 +1023,64 @@ index 254e364999e993789bb077f6e86a5d6b72585b24..04a36708afe1a1a462a3e0e07c7800bf
  /**
   * The operating system refused the connection. Most often the socket belongs to
   * another user, which is the guarantee the owner-only socket directory buys —
+@@ -1367,19 +1589,17 @@ function daemonPermissionException(socketPath, cause) {
+     return error;
+ }
+ /**
+- * Exported for testing: the `internalDaemonError` tag decides whether a daemon
+- * failure degrades to a daemonless graph build or aborts the command.
++ * The daemon's log tail after `message`: an enrichment, not the classifier. It
++ * is absent on a first run, which is exactly when the daemon is most likely to
++ * fail to start.
+  */
+-function daemonProcessException(message) {
+-    // The log is an enrichment, not the classifier: it is absent on a first run,
+-    // which is exactly when the daemon is most likely to fail to start.
+-    let body = message;
++function withDaemonLog(message) {
+     try {
+         let log = (0, node_fs_1.readFileSync)(tmp_dir_1.DAEMON_OUTPUT_LOG_FILE).toString().split('\n');
+         if (log.length > 20) {
+             log = log.slice(log.length - 20);
+         }
+-        body = [
++        return [
+             message,
+             '',
+             'Messages from the log:',
+@@ -1388,8 +1608,30 @@ function daemonProcessException(message) {
+             `More information: ${tmp_dir_1.DAEMON_OUTPUT_LOG_FILE}`,
+         ].join('\n');
+     }
+-    catch { }
+-    const error = new Error(body);
++    catch {
++        // No log to quote: the message alone says what failed.
++        return message;
++    }
++}
++/**
++ * Exported for testing: the `internalDaemonError` tag decides whether a daemon
++ * failure degrades to a daemonless graph build or aborts the command.
++ */
++function daemonProcessException(message) {
++    const error = new Error(withDaemonLog(message));
+     error.internalDaemonError = true;
+     return error;
+ }
++/**
++ * The connection to the daemon failed or closed under this client: the daemon
++ * stopped (a land, a keeper or `nx daemon --stop` stopped it, or it exited), or
++ * no daemon listens on its socket. That describes the daemon's owner, not the
++ * workspace, so it carries no `internalDaemonError`: that tag disables the
++ * daemon until `nx reset`, and every later client of the checkout would run
++ * without one while the next could start or dial a daemon again.
++ */
++function daemonLost(message) {
++    const error = new Error(withDaemonLog(message));
++    error.daemonLost = true;
++    return error;
++}
 diff --git a/dist/src/daemon/client/daemon-environment.d.ts b/dist/src/daemon/client/daemon-environment.d.ts
 index df38ec3c2bfdb3facd5635613e7f304e04fdcf47..0e5485e5d30275f840da1d826eee04f8dc793d2d 100644
 --- a/dist/src/daemon/client/daemon-environment.d.ts
@@ -3429,7 +3525,7 @@ index ecc2282deee2fc24ead6b822aae8cc660a38d808..ac4c04e5f3ed440b7dee67c7ce20d513
  function serializeResult(error, serializedProjectGraph, serializedSourceMaps) {
      // We do not want to repeat work `JSON.stringify`ing an object containing the potentially large project graph so merge as strings
 diff --git a/dist/src/daemon/tmp-dir.js b/dist/src/daemon/tmp-dir.js
-index 400e96394bbef2f44ca626a1d9445bd539674068..f31f54daa6b87d595fdf6384778313e8f5b8ecaf 100644
+index 400e96394bbef2f44ca626a1d9445bd539674068..2b33cb88951a65ac774b898762efb5d8e1395758 100644
 --- a/dist/src/daemon/tmp-dir.js
 +++ b/dist/src/daemon/tmp-dir.js
 @@ -31,6 +31,7 @@ const native_1 = require("../native");
@@ -4950,6 +5046,7 @@ index 52ed463921ae6926e63544b5bbed83e144e53f21..808ae14f69cd416824abaa12fda72bfa
  function setErrorTimeout(timeoutMs, errorMessage) {
      if (environment.NX_PLUGIN_NO_TIMEOUTS === 'true') {
 diff --git a/dist/src/project-graph/plugins/load-resolved-plugin.js b/dist/src/project-graph/plugins/load-resolved-plugin.js
+index 0fd776c9b6ee8bdf7359af452099fcfb16cb5d87..140b052f28827626ce9dadc2aa2ada06b46ef759 100644
 --- a/dist/src/project-graph/plugins/load-resolved-plugin.js
 +++ b/dist/src/project-graph/plugins/load-resolved-plugin.js
 @@ -5,6 +5,39 @@ exports.bindPluginModule = bindPluginModule;
@@ -5449,13 +5546,15 @@ index 867a717e26592ed291df332083e1aded275dc404..8af158796c275950c11c55953b6deb63
 +    performance.measure(`postTasksExecution`, `postTasksExecution:start`, `postTasksExecution:end`);
  }
 diff --git a/dist/src/project-graph/project-graph.js b/dist/src/project-graph/project-graph.js
-index ed8f3a0c8b814e9633e0900ba04c1f269ad63b1a..8720ba68d58dd35021dcd704cbca3b21fc50f38e 100644
+index ed8f3a0c8b814e9633e0900ba04c1f269ad63b1a..839a19be4b2a45923392b54cbb1655d4e6db0d9e 100644
 --- a/dist/src/project-graph/project-graph.js
 +++ b/dist/src/project-graph/project-graph.js
-@@ -386,6 +386,13 @@ async function createProjectGraphAndSourceMapsAsync(opts = {
+@@ -386,11 +386,21 @@ async function createProjectGraphAndSourceMapsAsync(opts = {
                  (0, tmp_dir_1.markDaemonAsDisabled)(e.message);
                  return buildProjectGraphAndSourceMapsWithoutDaemon();
              }
+-            if (e.daemonPermissionError) {
+-                // Disabled for this process only: unlike the inotify limit above, a
 +            if (e.daemonStartForbidden) {
 +                // The daemon stopped under a client that may not start one
 +                // (NX_DAEMON_START=never). The client already turned the daemon off
@@ -5463,9 +5562,19 @@ index ed8f3a0c8b814e9633e0900ba04c1f269ad63b1a..8720ba68d58dd35021dcd704cbca3b21
 +                client_1.daemonClient.continueWithoutDaemon(e);
 +                return buildProjectGraphAndSourceMapsWithoutDaemon();
 +            }
-             if (e.daemonPermissionError) {
-                 // Disabled for this process only: unlike the inotify limit above, a
++            if (e.daemonPermissionError || e.daemonLost) {
++                // Disabled for this process only. Unlike the inotify limit above, a
                  // socket owned by someone else stops being there when it is removed or
+-                // the machine reboots, and disabling until `nx reset` would outlive the
+-                // cause and hide the fix from anyone who followed the advice.
++                // the machine reboots, and a daemon lost under this request (stopped
++                // by its owner, or gone) says nothing about the next client, which
++                // starts or dials one: disabling until `nx reset` would outlive the
++                // cause, hide the fix from anyone who followed the advice, and keep
++                // every later client of the checkout off a running daemon.
+                 // Keep the message's first line: it carries the errno, and this branch
+                 // does not call writeDaemonLogs, so dropping it loses the errno for good.
+                 const [summary, ...details] = e.message.split('\n');
 diff --git a/dist/src/tasks-runner/cache.js b/dist/src/tasks-runner/cache.js
 index 2a0fe04c496b34c452cad622fc928f8c8a13bd9d..1834dece2f53a275189a25ac9562008ff0fc4c37 100644
 --- a/dist/src/tasks-runner/cache.js
@@ -7894,10 +8003,10 @@ index 1f39550300fb1a987604e1664f569fa0ed503884..e77d94e3ed4aac6b7d84bef2399fd364
 +    return paths;
 +}
 diff --git a/dist/src/utils/cache-directory.js b/dist/src/utils/cache-directory.js
+index af4fe9b175fd743da4c33aa217da29b7c43be1c5..ffb6d0d5c67a6fbe79bdb1c3bb7eddfc9677b2f0 100644
 --- a/dist/src/utils/cache-directory.js
 +++ b/dist/src/utils/cache-directory.js
-@@ -48,6 +48,10 @@ function ensureTrustedConfiguredDir(dir, root, kind) {
-     try {
+@@ -49,6 +49,10 @@ function ensureTrustedConfiguredDir(dir, root, kind) {
          trusted.add((0, fs_1.statSync)(root).uid);
      }
      catch { }
@@ -7907,6 +8016,7 @@ diff --git a/dist/src/utils/cache-directory.js b/dist/src/utils/cache-directory.
 +    catch { }
      // The path as written catches a symlink a peer could repoint; the canonical
      // path catches the directories the symlinks lead to.
+     for (const [leaf, stop] of [
 diff --git a/dist/src/utils/installed-nx-version.js b/dist/src/utils/installed-nx-version.js
 index 15a5d36aa9116f7b5ddcadbbeca9dccb7cc7fe45..70cd1b78afb4c54e257c7eec99014a9b139c1293 100644
 --- a/dist/src/utils/installed-nx-version.js
@@ -7953,6 +8063,7 @@ index 15a5d36aa9116f7b5ddcadbbeca9dccb7cc7fe45..70cd1b78afb4c54e257c7eec99014a9b
      catch {
          return null;
 diff --git a/dist/src/utils/owned-private-dir.js b/dist/src/utils/owned-private-dir.js
+index 217f32a749797a454fe960f8a416b9e1684ebf9d..32c4110df44a39de664254c685070e05f3e76205 100644
 --- a/dist/src/utils/owned-private-dir.js
 +++ b/dist/src/utils/owned-private-dir.js
 @@ -152,6 +152,17 @@ function canonicalDir(dir) {
@@ -8010,6 +8121,7 @@ diff --git a/dist/src/utils/owned-private-dir.js b/dist/src/utils/owned-private-
      catch {
          return false;
 diff --git a/dist/src/utils/package-manager.js b/dist/src/utils/package-manager.js
+index 937fe030c3f65ede3cc9b06390ae03242fa7a97a..d681912c75dec7fa974637cbd010dd84f60fda71 100644
 --- a/dist/src/utils/package-manager.js
 +++ b/dist/src/utils/package-manager.js
 @@ -741,7 +741,12 @@ function privatePathRefusal(path, isLeaf) {

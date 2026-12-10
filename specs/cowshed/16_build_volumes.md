@@ -1690,6 +1690,17 @@ map, and the probe's bookkeeping must not reach either candidate image.
   (Land 6.3), so the swap does not end it: the daemon exits as soon as it finds no record that names it, and a client
   writing to it then fails with `write EPIPE`. A sandboxed daemon's grant names the previous volume alone, so its record
   is left behind; it exits and its keeper starts the next one on the adopted volume.
+- <a id="smoo/cowshed!n/lost-daemon-never-disabled"></a>**A lost daemon is never disabled.** A daemon stopped under a
+  client's request (a land's stop at adoption, a keeper's stop, `nx daemon --stop`), or one that exited, ends that
+  request's connection: the write fails with `EPIPE`, or the connection closes or resets. Stock Nx tags every such
+  failure an internal daemon error, and its project-graph client then writes the workspace's `disabled` marker, which
+  only `nx reset` clears. Every later client of the checkout then runs without a daemon, and the next client that needs
+  one, such as a build-input watch, refuses while a daemon runs beside it. The stop belongs to whoever stopped the
+  daemon, not to the workspace, so the carried Nx patch tags a lost connection `daemonLost`: the command continues
+  without a daemon for its own process, and the next client starts or dials one (`patches/README.md`, "A lost daemon
+  ends the command").
+  - **Enforced by**: `packages/nx-plugin/src/nx-daemon-validity.test.ts`, "leaves the next client its daemon once a
+    daemon is lost under a project-graph request".
 - The keeper runs the checkout's installed Nx foreground server as one admitted background job. Its original job
   birth/group is the only ledger ownership proof; a daemon record never enrolls a new process. That maintenance job is
   excluded from user-activity and idle checks, while quiescence and retirement stop and wait for it through the ordinary

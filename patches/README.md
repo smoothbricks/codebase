@@ -914,6 +914,19 @@ keeps only the last call. A record that names no pid arms no check (smoothbricks
 under a record naming a pid that has ended. The client's request must fail with that pid and socket named; before this
 hunk it waited out the keep-alive.
 
+A lost connection is no internal daemon error. Stock Nx builds every connection failure with `daemonProcessException`,
+whose `internalDaemonError` tag makes `createProjectGraphAndSourceMapsAsync` write the workspace's `disabled` marker
+(`markDaemonAsDisabled`), "until you run nx reset". On 2026-12-10 a land stopped its target checkout's daemon under a
+host client's project-graph request. The client's write failed with `EPIPE`, the marker was written, and every later
+client of that checkout ran without a daemon, a consumer's dev build-input watch refusing to watch for hours while a
+daemon started by hand ran beside it. A socket that closes, resets, refuses or is missing under a request, and a plugin
+worker that loses its daemon, now carry `daemonLost` (`daemonLost` in `daemon/client/client.js`) and no
+`internalDaemonError`. The project graph treats it as it treats a refused socket (`daemonPermissionError`): the command
+continues without the daemon for its own process (`disableDaemonForThisProcess`), and no marker outlives it. A framing
+failure and an error the daemon itself reports keep `internalDaemonError`. A fourth case of `nx-daemon-validity.test.ts`
+loses the stand-in daemon under a host client's project-graph request: the graph must be answered, and the next client
+must still use a daemon. Before this hunk the next client's `enabled()` was false.
+
 ## Package-manager runs keep the daemon's graph
 
 A client a package manager runs (`bun nx`, `bun run`, `npm run` …) sends the daemon a PATH with `node_modules/.bin`

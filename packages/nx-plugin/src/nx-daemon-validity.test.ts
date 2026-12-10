@@ -33,6 +33,7 @@ const repositoryRoot = join(import.meta.dir, '../../..');
 const nxEntry = join(repositoryRoot, 'node_modules', '.bin', 'nx');
 const requireNx = createRequire(join(repositoryRoot, 'package.json'));
 const daemonClient = requireNx.resolve('nx/src/daemon/client/client');
+const projectGraph = requireNx.resolve('nx/src/project-graph/project-graph');
 const daemonStart = requireNx.resolve('nx/src/daemon/server/start.js');
 const daemonServer = join(dirname(daemonStart), 'server.js');
 
@@ -1822,6 +1823,83 @@ ask(1).then(() => ask(2)).then(() => ask(3)).then(() => process.exit(0));
 `;
 
 /**
+ * Stands in for a daemon stopped under the client's first request: it ends that request's connection and closes its
+ * socket. What binds the path next refuses the client (EACCES), which ends the client's wait for a successor at once
+ * rather than after its 60 s. The record names this test process; `close` removes it, because the fixture's retirement
+ * stops the daemon a record names.
+ */
+async function lostDaemon(
+  workspace: string,
+  socketDirectory: string,
+): Promise<{ readonly refused: Promise<void>; close(): Promise<void> }> {
+  // Where the fixture's own daemon would bind: the job profile admits Unix sockets by literal path.
+  const socketPath = join(socketDirectory, 'd.sock');
+  // Owner-only, as Nx makes its own leaf: Nx 24.0.6 dials a recorded socket only in a private directory (#37660).
+  await mkdir(socketDirectory, { recursive: true, mode: 0o700 });
+  const listening = Promise.withResolvers<void>();
+  const refused = Promise.withResolvers<void>();
+  const refusing = createServer().once('error', refused.reject);
+  const daemon = createServer((socket) => {
+    socket.once('data', () => {
+      daemon.close();
+      socket.destroy();
+      refusing.listen(socketPath, () => {
+        chmodSync(socketPath, 0o000);
+        refused.resolve();
+      });
+    });
+  }).once('error', listening.reject);
+  daemon.listen(socketPath, listening.resolve);
+  await listening.promise;
+  await mkdir(dirname(recordPath(workspace)), { recursive: true });
+  const { version } = await installedManifest();
+  await writeFile(recordPath(workspace), JSON.stringify({ processId: process.pid, socketPath, nxVersion: version }));
+  return {
+    refused: refused.promise,
+    async close() {
+      await rm(recordPath(workspace), { force: true });
+      refusing.close();
+      daemon.close();
+    },
+  };
+}
+
+/** Runs `script` under the installed Nx as a host client of the fixture's daemon, and answers its exit code and output. */
+async function hostClient(
+  script: string,
+  what: string,
+  workspace: string,
+  socketDirectory: string,
+): Promise<{ readonly code: number | null; readonly printed: string }> {
+  const client = spawn('node', ['-e', script], {
+    cwd: workspace,
+    env: {
+      ...fixtureNxEnv(workspace, socketDirectory),
+      NX_DAEMON: 'true',
+      NX_DAEMON_CLIENT: daemonClient,
+      NX_PROJECT_GRAPH: projectGraph,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let printed = '';
+  const append = (text: string): void => {
+    printed += text;
+  };
+  client.stdout.setEncoding('utf8').on('data', append);
+  client.stderr.setEncoding('utf8').on('data', append);
+  const [code] = await guardEvent(once(client, 'exit'), what, () => printed);
+  return { code, printed };
+}
+
+/** The fields of each line `printed` starts with `tag` and a tab, after the tag. */
+function said(printed: string, tag: string): string[][] {
+  return printed
+    .split('\n')
+    .filter((line) => line.startsWith(`${tag}\t`))
+    .map((line) => line.split('\t').slice(1));
+}
+
+/**
  * pid 23683, a consumer's land gate (2026-10-25): its daemon was stopped (SIGTERM) under a request, and nothing started
  * a successor. The request failed once the client's wait for one ran out, but the client stayed connecting, so every
  * later request waited for a reconnect that had already failed, and the run sat for hours with no task running.
@@ -1831,54 +1909,13 @@ it('fails every later request at once once the daemon is lost under a request an
     'nx-daemon-validity-lost-',
     async ({ socketDirectory, workspace }) => {
       await fixtureWorkspace(workspace);
-      // Where the fixture's own daemon would bind: the job profile admits Unix sockets by literal path.
-      const socketPath = join(socketDirectory, 'd.sock');
-      // Owner-only, as Nx makes its own leaf: Nx 24.0.6 dials a recorded socket only in a private directory (#37660).
-      await mkdir(socketDirectory, { recursive: true, mode: 0o700 });
-      // Stands in for a daemon stopped under the client's first request: it ends that request's connection and closes
-      // its socket. What binds the path next refuses the client (EACCES), which ends the client's wait for a successor
-      // at once rather than after its 60 s.
-      const listening = Promise.withResolvers<void>();
-      const refused = Promise.withResolvers<void>();
-      const refusing = createServer().once('error', refused.reject);
-      const daemon = createServer((socket) => {
-        socket.once('data', () => {
-          daemon.close();
-          socket.destroy();
-          refusing.listen(socketPath, () => {
-            chmodSync(socketPath, 0o000);
-            refused.resolve();
-          });
-        });
-      }).once('error', listening.reject);
-      daemon.listen(socketPath, listening.resolve);
-      await listening.promise;
-      await mkdir(dirname(recordPath(workspace)), { recursive: true });
-      const { version } = await installedManifest();
-      await writeFile(
-        recordPath(workspace),
-        JSON.stringify({ processId: process.pid, socketPath, nxVersion: version }),
-      );
+      const lost = await lostDaemon(workspace, socketDirectory);
       try {
-        const client = spawn('node', ['-e', ASK_THRICE], {
-          cwd: workspace,
-          env: { ...fixtureNxEnv(workspace, socketDirectory), NX_DAEMON: 'true', NX_DAEMON_CLIENT: daemonClient },
-          stdio: ['ignore', 'pipe', 'pipe'],
-        });
-        let printed = '';
-        const append = (text: string): void => {
-          printed += text;
-        };
-        client.stdout.setEncoding('utf8').on('data', append);
-        client.stderr.setEncoding('utf8').on('data', append);
-        const [[code]] = await Promise.all([
-          guardEvent(once(client, 'exit'), 'the client that asks three times to exit', () => printed),
-          guardEvent(refused.promise, 'the refusing successor to bind', () => printed),
+        const [{ code, printed }] = await Promise.all([
+          hostClient(ASK_THRICE, 'the client that asks three times to exit', workspace, socketDirectory),
+          guardEvent(lost.refused, 'the refusing successor to bind', () => ''),
         ]);
-        const answers = printed
-          .split('\n')
-          .filter((line) => line.startsWith('asked\t'))
-          .map((line) => line.split('\t').slice(1));
+        const answers = said(printed, 'asked');
         expect(
           answers.map(([request, outcome]) => `${request} ${outcome}`),
           printed,
@@ -1886,15 +1923,67 @@ it('fails every later request at once once the daemon is lost under a request an
         expect(answers[2]?.[2], printed).toBe('Daemon process terminated and closed the connection');
         expect(code, printed).toBe(0);
       } finally {
-        // The record names this test process, and the fixture's retirement stops the daemon a record names.
-        await rm(recordPath(workspace), { force: true });
-        refusing.close();
-        daemon.close();
+        await lost.close();
       }
     },
     FIXTURE_WORKSPACE,
   );
 });
+
+/** A host client that asks for the project graph once and says how the request ended. */
+const GRAPH_ONCE = `
+const { writeSync } = require('node:fs');
+const { createProjectGraphAsync } = require(process.env.NX_PROJECT_GRAPH);
+createProjectGraphAsync({ exitOnError: false }).then(
+  () => writeSync(1, 'graph\\tanswered\\n'),
+  (error) => writeSync(1, 'graph\\tfailed\\t' + String(error?.message ?? error).split('\\n')[0] + '\\n'),
+).then(() => process.exit(0));
+`;
+
+/** A host client that says whether it would use the daemon. */
+const ENABLED = `
+const { writeSync } = require('node:fs');
+const { daemonClient } = require(process.env.NX_DAEMON_CLIENT);
+writeSync(1, 'enabled\\t' + daemonClient.enabled() + '\\n');
+process.exit(0);
+`;
+
+//#region smoo/cowshed!n/lost-daemon-never-disabled
+/**
+ * 2026-12-10: a land stopped its target checkout's daemon under a host client's project-graph request. The client's
+ * write failed with EPIPE, Nx tagged that loss an internal daemon error and wrote its workspace `disabled` marker, and
+ * every later client of the checkout ran without a daemon until `nx reset`. A consumer's dev session, whose build-input
+ * watch needs a daemon, refused to watch from then on, while a daemon started by hand ran beside it. The stop belongs to
+ * whoever stopped the daemon, not to the workspace: the command continues without a daemon, and the next client uses one.
+ */
+it('leaves the next client its daemon once a daemon is lost under a project-graph request', async () => {
+  await withNxFixture(
+    'nx-daemon-validity-lost-graph-',
+    async ({ socketDirectory, workspace }) => {
+      await fixtureWorkspace(workspace);
+      const lost = await lostDaemon(workspace, socketDirectory);
+      try {
+        const graph = await hostClient(
+          GRAPH_ONCE,
+          'the client asking for the graph to exit',
+          workspace,
+          socketDirectory,
+        );
+        expect(
+          said(graph.printed, 'graph').map(([outcome]) => outcome),
+          graph.printed,
+        ).toEqual(['answered']);
+        expect(graph.code, graph.printed).toBe(0);
+        const next = await hostClient(ENABLED, 'the next client to exit', workspace, socketDirectory);
+        expect(said(next.printed, 'enabled'), `${graph.printed}\n${next.printed}`).toEqual([['true']]);
+      } finally {
+        await lost.close();
+      }
+    },
+    FIXTURE_WORKSPACE,
+  );
+});
+//#endregion smoo/cowshed!n/lost-daemon-never-disabled
 
 /** A client of the installed daemon client that asks once and says how the request ended. */
 const ASK_ONCE = `
