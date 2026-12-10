@@ -591,30 +591,46 @@ pub struct AfterRequest {
 /// The caller variables a declared command keeps: identity, never the caller's project shell.
 pub const IDENTITY: [&str; 6] = ["HOME", "USER", "LOGNAME", "TERM", "LANG", "SSH_AUTH_SOCK"];
 
-/// The host bootstrap `PATH` for a declared command: the installed cowshed, the host's Nix
-/// profile and program directories, then the host's system `PATH` as [`crate::host_path`] lists
-/// it for a job (04_sandbox.md, "The host's system PATH"), never a retyped copy: on macOS that is
-/// the installed developer directory's `usr/bin` ahead of `/usr/bin`, so `git` is the developer
-/// directory's own and never the `xcode-select` shim (01c_macos.md, "The `/usr/bin`
-/// developer-tool shims"). Nothing of the caller's.
+/// The host bootstrap `PATH` for a declared command: the installed cowshed, then the host's Nix
+/// profile and program directories in their own order, with the host's system `PATH` as
+/// [`crate::host_path`] lists it for a job (04_sandbox.md, "The host's system PATH") merged in,
+/// never a retyped copy. On macOS that list puts the installed developer directory's `usr/bin`
+/// ahead of `/usr/bin`, so `git` is the developer directory's own and never the `xcode-select`
+/// shim (01c_macos.md, "The `/usr/bin` developer-tool shims"). Nothing of the caller's.
 pub fn bootstrap_path(home: &Path) -> io::Result<Vec<PathBuf>> {
-    let system = crate::host_path::job_directories(home)?;
-    let mut directories = vec![crate::host_dirs::installed_binary_directory(home)];
-    let profiles: Vec<PathBuf> = crate::host_path::setuid_directories()
-        .into_iter()
-        .chain(crate::capabilities::host_program_directories(home))
-        .filter(|directory| !system.contains(directory))
-        .collect();
-    for directory in profiles
-        .into_iter()
-        .chain(system)
-        .chain(["/usr/sbin", "/sbin"].map(PathBuf::from))
-    {
+    Ok(merged_path(
+        crate::host_dirs::installed_binary_directory(home),
+        crate::host_path::setuid_directories()
+            .into_iter()
+            .chain(crate::capabilities::host_program_directories(home))
+            .collect(),
+        crate::host_path::job_directories(home)?,
+    ))
+}
+
+/// `installed`, then `programs` in their order, with each directory of `system` they lack placed
+/// just ahead of the first later `system` directory they hold, else at the end: both lists keep
+/// their own order, and no directory appears twice.
+fn merged_path(installed: PathBuf, programs: Vec<PathBuf>, system: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut directories = vec![installed];
+    for directory in programs {
         if !directories.contains(&directory) {
             directories.push(directory);
         }
     }
-    Ok(directories)
+    for (index, directory) in system.iter().enumerate() {
+        if directories.contains(directory) {
+            continue;
+        }
+        let ahead_of = system[index + 1..]
+            .iter()
+            .find_map(|later| directories.iter().position(|held| held == later));
+        match ahead_of {
+            Some(position) => directories.insert(position, directory.clone()),
+            None => directories.push(directory.clone()),
+        }
+    }
+    directories
 }
 
 /// The pure environment: the caller's identity variables `caller` answers, and `path`.
@@ -831,16 +847,6 @@ mod tests {
         let home = Path::new("/home/u");
         let path = bootstrap_path(home).expect("the bootstrap PATH");
         assert_eq!(path[0], crate::host_dirs::installed_binary_directory(home));
-        let system = crate::host_path::job_directories(home).expect("the host's system PATH");
-        assert_eq!(
-            path.iter()
-                .filter(|directory| system.contains(directory))
-                .collect::<Vec<_>>(),
-            system.iter().collect::<Vec<_>>(),
-            "the system directories are host_path's, in its order"
-        );
-        assert!(path.contains(&PathBuf::from("/usr/bin")));
-        assert!(path.contains(&PathBuf::from("/sbin")));
         for wrapper in crate::host_path::setuid_directories() {
             let wrapper_pos = path
                 .iter()
@@ -856,6 +862,106 @@ mod tests {
                     wrapper.display()
                 );
             }
+        }
+    }
+
+    /// The bootstrap PATH keeps the host's program directories in their order, the setuid-wrapper
+    /// directories first, and merges in the host's system PATH ahead of the next directory of it
+    /// they hold: on macOS the developer directory's programs go ahead of `/usr/bin` and
+    /// `/usr/sbin`, `/sbin` follow from that list; on Linux the wrappers lead, the Nix profiles
+    /// keep their order and the one profile the program directories lack goes ahead of the next
+    /// profile in the system list.
+    #[test]
+    fn the_bootstrap_path_keeps_the_program_order_and_merges_the_system_path_in_its_order() {
+        let paths = |list: &[&str]| list.iter().map(PathBuf::from).collect::<Vec<_>>();
+        let installed = "/home/u/Library/Application Support/dev.cowshed/bin";
+        for (platform, programs, system, expected) in [
+            (
+                "macOS",
+                paths(&[
+                    "/home/u/.nix-profile/bin",
+                    "/home/u/.local/state/nix/profile/bin",
+                    "/etc/profiles/per-user/u/bin",
+                    "/nix/var/nix/profiles/per-user/u/profile/bin",
+                    "/run/current-system/sw/bin",
+                    "/nix/var/nix/profiles/default/bin",
+                    "/opt/homebrew/bin",
+                    "/usr/local/bin",
+                    "/usr/bin",
+                    "/bin",
+                ]),
+                paths(&[
+                    "/Applications/Xcode.app/Contents/Developer/usr/bin",
+                    "/usr/bin",
+                    "/bin",
+                    "/usr/sbin",
+                    "/sbin",
+                ]),
+                paths(&[
+                    installed,
+                    "/home/u/.nix-profile/bin",
+                    "/home/u/.local/state/nix/profile/bin",
+                    "/etc/profiles/per-user/u/bin",
+                    "/nix/var/nix/profiles/per-user/u/profile/bin",
+                    "/run/current-system/sw/bin",
+                    "/nix/var/nix/profiles/default/bin",
+                    "/opt/homebrew/bin",
+                    "/usr/local/bin",
+                    "/Applications/Xcode.app/Contents/Developer/usr/bin",
+                    "/usr/bin",
+                    "/bin",
+                    "/usr/sbin",
+                    "/sbin",
+                ]),
+            ),
+            (
+                "Linux",
+                paths(&[
+                    "/run/wrappers/bin",
+                    "/home/u/.nix-profile/bin",
+                    "/home/u/.local/state/nix/profile/bin",
+                    "/etc/profiles/per-user/u/bin",
+                    "/nix/var/nix/profiles/per-user/u/profile/bin",
+                    "/run/current-system/sw/bin",
+                    "/nix/var/nix/profiles/default/bin",
+                    "/opt/homebrew/bin",
+                    "/usr/local/bin",
+                    "/usr/bin",
+                    "/bin",
+                ]),
+                paths(&[
+                    "/home/u/.nix-profile/bin",
+                    "/nix/profile/bin",
+                    "/home/u/.local/state/nix/profile/bin",
+                    "/etc/profiles/per-user/u/bin",
+                    "/nix/var/nix/profiles/default/bin",
+                    "/run/current-system/sw/bin",
+                    "/usr/local/bin",
+                    "/usr/bin",
+                    "/bin",
+                ]),
+                paths(&[
+                    installed,
+                    "/run/wrappers/bin",
+                    "/home/u/.nix-profile/bin",
+                    "/nix/profile/bin",
+                    "/home/u/.local/state/nix/profile/bin",
+                    "/etc/profiles/per-user/u/bin",
+                    "/nix/var/nix/profiles/per-user/u/profile/bin",
+                    "/run/current-system/sw/bin",
+                    "/nix/var/nix/profiles/default/bin",
+                    "/opt/homebrew/bin",
+                    "/usr/local/bin",
+                    "/usr/bin",
+                    "/bin",
+                ]),
+            ),
+        ] {
+            assert_eq!(
+                merged_path(PathBuf::from(installed), programs, system),
+                expected,
+                "{platform}"
+            );
         }
     }
 
