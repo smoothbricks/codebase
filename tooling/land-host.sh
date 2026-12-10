@@ -185,8 +185,15 @@ gate_workspace() {
   began=$(date +%s)
   # The landing gate is never CPU-capped: it is the run that moves main. It runs as a gate job, whose class's priority
   # outranks background execs. Its Nx run serves its own CPU pool, so its tasks' runners together stay within its
-  # cores. Nothing here caps a width.
-  gate_job bun nx run-many -t gate --parallel="$(getconf _NPROCESSORS_ONLN)" --nx-bail=false --outputStyle=static-failures-only >"$output" 2>&1 || gate_status=$?
+  # cores. Nothing here caps a width. Its width is the CPUs this job may use, as Bun's availableParallelism counts them:
+  # the process's CPU affinity, which a cgroup cpuset narrows on Linux. `getconf _NPROCESSORS_ONLN` counts every CPU
+  # the host has online, 32 on a CI runner whose job may use 8.
+  cores=$(bun -e 'process.stdout.write(String(require("node:os").availableParallelism()))') || {
+    cores_status=$?
+    say "could not read how many CPUs this job may use (bun exited $cores_status); the land stops"
+    exit "$cores_status"
+  }
+  gate_job bun nx run-many -t gate --parallel="$cores" --nx-bail=false --outputStyle=static-failures-only >"$output" 2>&1 || gate_status=$?
   # The gate's task hashes are read now, straight after the gate, red or green, from the run summary the gate's own Nx
   # began (one an earlier invocation began is refused). The cache never blocks a land (05_gateway.md, "Publication"):
   # hashes that cannot be read are said, and the land goes on unpublished.
