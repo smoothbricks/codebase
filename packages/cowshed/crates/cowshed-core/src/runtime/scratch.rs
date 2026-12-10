@@ -327,8 +327,11 @@ impl ScratchClient {
         let host_home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|| sandbox.home.clone());
-        let path_dirs = crate::declared_land::bootstrap_path(&host_home);
-        let bootstrap_path = match std::env::join_paths(path_dirs) {
+        let path_dirs = crate::declared_land::bootstrap_path(&host_home)
+            .map_err(|error| format!("cannot list the host's system PATH: {error}"));
+        let bootstrap_path = match path_dirs
+            .and_then(|dirs| std::env::join_paths(dirs).map_err(|error| error.to_string()))
+        {
             Ok(path) => path,
             Err(error) => {
                 return ScratchOutcome::Fallback {

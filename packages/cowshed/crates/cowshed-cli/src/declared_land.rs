@@ -1265,7 +1265,13 @@ pub(crate) fn pure_environment(
     caller: impl Fn(&str) -> Option<OsString>,
 ) -> Result<Vec<(OsString, OsString)>> {
     let home = cowshed_core::gateway_sessions::canonical_home()?;
-    let path = std::env::join_paths(declared::bootstrap_path(&home)).map_err(|error| {
+    let directories = declared::bootstrap_path(&home).map_err(|error| {
+        CowshedError::environment_missing(
+            format!("cannot list the host's system PATH: {error}"),
+            "check the account database's entry for this user",
+        )
+    })?;
+    let path = std::env::join_paths(directories).map_err(|error| {
         CowshedError::internal(format!("cannot build the bootstrap PATH: {error}"))
     })?;
     Ok(declared::pure_environment(caller, path))

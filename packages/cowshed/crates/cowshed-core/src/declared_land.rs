@@ -592,19 +592,29 @@ pub struct AfterRequest {
 pub const IDENTITY: [&str; 6] = ["HOME", "USER", "LOGNAME", "TERM", "LANG", "SSH_AUTH_SOCK"];
 
 /// The host bootstrap `PATH` for a declared command: the installed cowshed, the host's Nix
-/// profile and program directories, the system directories; nothing of the caller's.
-pub fn bootstrap_path(home: &Path) -> Vec<PathBuf> {
+/// profile and program directories, then the host's system `PATH` as [`crate::host_path`] lists
+/// it for a job (04_sandbox.md, "The host's system PATH"), never a retyped copy: on macOS that is
+/// the installed developer directory's `usr/bin` ahead of `/usr/bin`, so `git` is the developer
+/// directory's own and never the `xcode-select` shim (01c_macos.md, "The `/usr/bin`
+/// developer-tool shims"). Nothing of the caller's.
+pub fn bootstrap_path(home: &Path) -> io::Result<Vec<PathBuf>> {
+    let system = crate::host_path::job_directories(home)?;
     let mut directories = vec![crate::host_dirs::installed_binary_directory(home)];
-    for directory in crate::host_path::setuid_directories()
+    let profiles: Vec<PathBuf> = crate::host_path::setuid_directories()
         .into_iter()
         .chain(crate::capabilities::host_program_directories(home))
+        .filter(|directory| !system.contains(directory))
+        .collect();
+    for directory in profiles
+        .into_iter()
+        .chain(system)
         .chain(["/usr/sbin", "/sbin"].map(PathBuf::from))
     {
         if !directories.contains(&directory) {
             directories.push(directory);
         }
     }
-    directories
+    Ok(directories)
 }
 
 /// The pure environment: the caller's identity variables `caller` answers, and `path`.
@@ -818,10 +828,16 @@ mod tests {
             ]
             .map(|(name, value)| (OsString::from(name), OsString::from(value)))
         );
-        let path = bootstrap_path(Path::new("/home/u"));
+        let home = Path::new("/home/u");
+        let path = bootstrap_path(home).expect("the bootstrap PATH");
+        assert_eq!(path[0], crate::host_dirs::installed_binary_directory(home));
+        let system = crate::host_path::job_directories(home).expect("the host's system PATH");
         assert_eq!(
-            path[0],
-            crate::host_dirs::installed_binary_directory(Path::new("/home/u"))
+            path.iter()
+                .filter(|directory| system.contains(directory))
+                .collect::<Vec<_>>(),
+            system.iter().collect::<Vec<_>>(),
+            "the system directories are host_path's, in its order"
         );
         assert!(path.contains(&PathBuf::from("/usr/bin")));
         assert!(path.contains(&PathBuf::from("/sbin")));

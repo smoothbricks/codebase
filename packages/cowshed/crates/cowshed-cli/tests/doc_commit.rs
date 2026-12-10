@@ -378,6 +378,38 @@ fn a_markdown_patch_commits_exactly_its_paths_under_the_ref_turn() {
     );
 }
 
+/// The commands a doc commit runs find `git` on the declared bootstrap `PATH`, whose system
+/// directories are the host's system `PATH` as `host_path` lists it (04_sandbox.md, "The host's
+/// system PATH"): on macOS the installed developer directory's `usr/bin` ahead of `/usr/bin`, so
+/// `git` is the developer directory's own and never `/usr/bin/git`, the `xcode-select` shim that
+/// asks xcrun for the tool on every run (01c_macos.md, "The `/usr/bin` developer-tool shims").
+/// The declared check records the `git` its environment resolves, the one every git step of the
+/// hold runs.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_doc_commits_git_is_never_the_usr_bin_developer_tool_shim() {
+    let repo = Repo::new(
+        "paths = [\"*.md\"]\ncheck = [\"sh\", \"-c\", \"command -v git > ../git-resolved\"]\n",
+    );
+    let patch = repo.file("notes.diff", NOTES_PATCH);
+    let output = repo.run(&[
+        "doc-commit",
+        "-m",
+        "docs: add notes",
+        "--patch",
+        patch.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{}", said(&output));
+    let resolved = fs::read_to_string(repo.root.join("git-resolved"))
+        .expect("the check recorded the git it resolves");
+    assert_ne!(
+        resolved.trim(),
+        "/usr/bin/git",
+        "a doc commit's git is the xcode-select shim: {}",
+        said(&output)
+    );
+}
+
 /// A patch that also writes code is refused before main's tree is touched.
 #[test]
 fn a_patch_that_writes_code_is_refused_and_main_is_untouched() {
