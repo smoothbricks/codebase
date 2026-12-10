@@ -45,6 +45,10 @@ zeroize = "1"
 security-framework = "3"
 security-framework-sys = "2"
 
+[[bin]]
+name = "cowshed-gateway-gate"
+path = "src/bin/gate.rs"
+test = false
 [dev-dependencies]
 cowshed-apfs = { path = "../cowshed-apfs" }
 cowshed-os = { path = "../cowshed-os", features = ["test-hooks"] }

@@ -1620,6 +1620,57 @@ fn a_land_turn_command_holds_the_outside_lock() {
     );
 }
 
+/// `land-turn` keeps its caller's environment, and its gate runs nothing of it: a shell gate would
+/// run `$BASH_ENV` (CircleCI exports one for every step) and import exported functions before its
+/// first line. With the bind expired, nothing may run: neither the environment file nor, through
+/// an exported `read`, the command itself.
+#[test]
+fn a_gate_runs_nothing_of_the_callers_shell_environment_before_its_bind_is_answered() {
+    let mut failures = Vec::new();
+    for (case, cut) in [
+        ("control: bound", None),
+        ("BASH_ENV", Some(1)),
+        ("exported read", Some(1)),
+    ] {
+        let repo = Repo::new("paths = [\"*.md\"]\n");
+        let marker = repo.root.join("ran");
+        let env_file = repo.file("bash-env", &format!("echo env >> '{}'\n", marker.display()));
+        let stand_in = StandInGateway::start(250, cut);
+        let turn = format!("{TURN}.ref");
+        let script = format!("echo command >> '{}'", marker.display());
+        let mut command = repo.command_ignoring_sigterm(&[
+            "land-turn",
+            &turn,
+            "--gateway-socket",
+            stand_in.socket.to_str().unwrap(),
+            "--workspace",
+            "bashenv",
+            "--",
+            "sh",
+            "-c",
+            &script,
+        ]);
+        match case {
+            "BASH_ENV" | "control: bound" => {
+                command.env("BASH_ENV", &env_file);
+            }
+            _ => {
+                command.env("BASH_FUNC_read%%", "() { return 0; }");
+            }
+        }
+        let output = command.output_bounded().expect("run land-turn");
+        let ran = fs::read_to_string(&marker).ok();
+        if cut.is_none() {
+            continue;
+        }
+        if ran.is_some() {
+            failures.push(format!("{case}: ran before the bind was answered: {ran:?}"));
+        }
+        assert!(!output.status.success(), "{case}: {}", said(&output));
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// RE2: guarded put-back after a lost turn skips a path another holder rewrote after the loss,
 /// names it as "changed by another holder after the loss", and restores the remaining paths
 /// (comparing by content, not mtime).

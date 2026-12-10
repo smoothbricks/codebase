@@ -7,6 +7,11 @@ use cowshed_cli::run::{Ending, prepare, run_interruptible};
 const INTERRUPTED_SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 fn main() {
+    // A bound command's gate (05_gateway.md "Land turns") becomes its command by exec with the
+    // environment and descriptors its holder gave it: answered before anything else touches them.
+    if let Some(code) = cowshed_core::land_turn::dispatch_gate() {
+        std::process::exit(code);
+    }
     // Setup runs this binary as root for one thing, naming the volume it adopts: answered before
     // anything else, so the root process starts nothing (`volume_name`).
     if let Some(code) = cowshed_cli::volume_name::dispatch() {

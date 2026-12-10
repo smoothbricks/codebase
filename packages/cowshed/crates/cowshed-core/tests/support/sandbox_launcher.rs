@@ -13,9 +13,24 @@ use std::path::{Path, PathBuf};
 /// `cowshed-core`'s own unit tests and into its dependants' alike.
 const NAME: &str = "cowshed-sandbox-exec";
 
+/// Name this process's bound-command gate through `name_gate`, which is
+/// `cowshed_core::land_turn::name_gate` as the including crate spells it: the same
+/// `cowshed-sandbox-exec`, which answers the gate verb. Naming is idempotent.
+/// Only an includer whose fixtures start a bound command calls it.
+#[allow(dead_code)]
+pub(crate) fn name_gate<E: std::fmt::Display>(name_gate: fn(&Path) -> Result<(), E>) {
+    let executable = executable();
+    if let Err(error) = name_gate(&executable) {
+        panic!(
+            "cannot name the bound-command gate {}: {error}",
+            executable.display()
+        );
+    }
+}
 /// Name this process's launcher through `name_launcher`, which is
 /// `cowshed_core::sandbox::name_launcher` as the including crate spells it. Naming is idempotent,
 /// so every fixture of a process may call this.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn name<E: std::fmt::Display>(name_launcher: fn(&Path) -> Result<(), E>) {
     let executable = executable();
     if let Err(error) = name_launcher(&executable) {

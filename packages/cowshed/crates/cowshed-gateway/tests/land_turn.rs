@@ -288,7 +288,7 @@ async fn turns_pass_in_the_order_asked_and_a_waiter_is_told_who_holds_the_turn()
 async fn a_process_the_bound_command_leaves_running_holds_no_turn() {
     let (_gateway, _root, socket) = gateway().await;
     let mut first = take_free(&socket, "first").await;
-    let mut command = land_turn::GatedCommand::new("sh").expect("open the gate's pipes");
+    let mut command = gated("sh");
     command
         .args(["-c", "sleep 600 </dev/null >/dev/null 2>&1 & echo $!"])
         .stdout(std::process::Stdio::piped());
@@ -331,7 +331,7 @@ async fn a_process_the_bound_command_leaves_running_holds_no_turn() {
 async fn a_bound_command_holds_the_turn_after_its_asker_ends_its_hold() {
     let (_gateway, _root, socket) = gateway().await;
     let mut first = take_free(&socket, "first").await;
-    let mut command = land_turn::GatedCommand::new("sh").expect("open the gate's pipes");
+    let mut command = gated("sh");
     command
         .args(["-c", "read line"])
         .stdin(std::process::Stdio::piped());
@@ -372,7 +372,7 @@ async fn a_bound_command_holds_the_turn_after_its_asker_ends_its_hold() {
 async fn a_command_holds_the_turn_from_its_start_whatever_its_asker_does_next() {
     let (_gateway, _root, socket) = gateway().await;
     let first = take_free(&socket, "first").await;
-    let mut command = land_turn::GatedCommand::new("sh").expect("open the gate's pipes");
+    let mut command = gated("sh");
     command
         .args(["-c", "exec cat >/dev/null"])
         .stdin(std::process::Stdio::piped());
@@ -1454,7 +1454,7 @@ async fn the_recorded_install_restart_never_cuts_a_turn_asked_after_its_read() {
     let mut turn = awaiting("the land's turn of the new gateway", land)
         .await
         .expect("the land task");
-    let mut gate = land_turn::GatedCommand::new("sh").expect("open the gate's pipes");
+    let mut gate = gated("sh");
     gate.args(["-c", "exec cat >/dev/null"])
         .stdin(std::process::Stdio::piped());
     let (gate, opening) = turn.bind_at_exec(gate);
@@ -1478,6 +1478,14 @@ async fn the_recorded_install_restart_never_cuts_a_turn_asked_after_its_read() {
         ended = gate.wait_bounded() => assert!(ended.expect("the gate ends").success()),
     }
     turn.end("exited 0".to_owned()).expect("end turn");
+}
+
+/// `program` behind a gate: this test process names the gate Cargo builds for this crate's tests
+/// (`cowshed-gateway-gate`), as a program that links cowshed-core and is not the cowshed binary.
+fn gated(program: &str) -> land_turn::GatedCommand {
+    land_turn::name_gate(Path::new(env!("CARGO_BIN_EXE_cowshed-gateway-gate")))
+        .expect("name the gate");
+    land_turn::GatedCommand::new(program).expect("open the gate's pipes")
 }
 
 /// Connect raw to `socket` and ask for a resumable land turn (`"resumable": true`), returning the

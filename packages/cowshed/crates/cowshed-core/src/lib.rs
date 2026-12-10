@@ -78,7 +78,7 @@ pub(crate) mod calm_pressure;
 #[cfg(test)]
 #[path = "../tests/support/lock_program.rs"]
 mod lock_program;
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[path = "../tests/support/sandbox_launcher.rs"]
 mod sandbox_launcher;
 #[cfg(all(test, target_os = "macos"))]
