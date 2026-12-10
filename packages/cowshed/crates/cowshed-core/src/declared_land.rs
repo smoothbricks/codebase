@@ -591,7 +591,8 @@ pub struct AfterRequest {
 /// The caller variables a declared command keeps: identity, never the caller's project shell.
 pub const IDENTITY: [&str; 6] = ["HOME", "USER", "LOGNAME", "TERM", "LANG", "SSH_AUTH_SOCK"];
 
-/// The host bootstrap `PATH` for a declared command: the installed cowshed, then the host's Nix
+/// The host bootstrap `PATH` for a declared command: the installed cowshed, then the host's
+/// setuid-wrapper directories ([`crate::host_path::setuid_directories`]) and Nix
 /// profile and program directories in their own order, with the host's system `PATH` as
 /// [`crate::host_path`] lists it for a job (04_sandbox.md, "The host's system PATH") merged in,
 /// never a retyped copy. On macOS that list puts the installed developer directory's `usr/bin`

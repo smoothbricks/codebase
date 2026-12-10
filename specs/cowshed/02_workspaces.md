@@ -1388,16 +1388,19 @@ unchanged.
 **The declared commands' environment.** Every command a declared land or a doc commit runs (gate, edit, check, commit,
 push, after) runs with nothing of the caller's shell. The environment is cleared; `HOME`, `USER`, `LOGNAME`, `TERM`,
 `LANG` and `SSH_AUTH_SOCK` are passed on when the caller has them; `PATH` is the host bootstrap path (the installed
-cowshed's directory, the host's Nix profile and program directories, then the host's system `PATH` as `host_path` lists
-it for a job, 04_sandbox.md "The host's system PATH": on macOS the developer directory's `usr/bin` ahead of `/usr/bin`,
-so `git` is never the `xcode-select` shim); the command runs in main's checkout as `direnv exec <main> <argv…>` when
-main has an `.envrc`, so it sees exactly main's devenv and never the caller's, and as `<argv…>` when it has none. It
-gets the held-command policies ("Held locks": `NX_DAEMON_START=never`, git's automatic gc, maintenance and fsmonitor
-off). The caller's environment is only identity: a gate that passes in one agent's shell and fails in another's has not
-gated anything. A train's proof, the land's gate run early as a gate-class host exec (05_gateway.md "A train's proof is
-gate-class work"), gets the same identity and bootstrap `PATH`; its argv runs as given in the train's checkout, so it
-names its own `direnv exec .`, and as every host exec it gets `NX_DAEMON_START=never` (07_api.md "Task server scheduling
-and trusted host gates"). It holds no lock, so the git policies of a held command do not apply to it.
+cowshed's directory, the host's setuid-wrapper directories (NixOS's `/run/wrappers/bin`, which a sandboxed job omits
+because `no_new_privs` strips the wrapper's privilege), the host's Nix profile and program directories in their order,
+with the host's system `PATH` as `host_path` lists it for a job merged in, each of its directories ahead of the next one
+already listed (04_sandbox.md "The host's system PATH"): on macOS the developer directory's `usr/bin` ahead of
+`/usr/bin`, so `git` is never the `xcode-select` shim); the command runs in main's checkout as
+`direnv exec <main> <argv…>` when main has an `.envrc`, so it sees exactly main's devenv and never the caller's, and as
+`<argv…>` when it has none. It gets the held-command policies ("Held locks": `NX_DAEMON_START=never`, git's automatic
+gc, maintenance and fsmonitor off). The caller's environment is only identity: a gate that passes in one agent's shell
+and fails in another's has not gated anything. A train's proof, the land's gate run early as a gate-class host exec
+(05_gateway.md "A train's proof is gate-class work"), gets the same identity and bootstrap `PATH`; its argv runs as
+given in the train's checkout, so it names its own `direnv exec .`, and as every host exec it gets
+`NX_DAEMON_START=never` (07_api.md "Task server scheduling and trusted host gates"). It holds no lock, so the git
+policies of a held command do not apply to it.
 
 With `[land]` declared, a land into main refuses the primitive's caller-side options with exit 2 naming the route:
 `--check` (the declared gate is the check), `--target`, `--expected-workspace-incarnation`, `--expected-source-head`,
