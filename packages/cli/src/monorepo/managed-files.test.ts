@@ -29,7 +29,7 @@ const REPO_ROOT = join(import.meta.dir, '..', '..', '..', '..');
 const ARCHITECTURE_SCOPED_PREFIX = '${{ runner.os }}-${{ runner.arch }}-';
 const NODE_MODULES_CACHE_KEY = "${{ hashFiles('.npmrc', 'bun.lock', 'package.json', 'packages/*/package.json') }}";
 const CACHE_ACTIONS = [
-  { name: 'setup-devenv', osKeyLines: 2 },
+  { name: 'setup-devenv', osKeyLines: 1 },
   { name: 'cache-nix-devenv', osKeyLines: 3 },
   { name: 'save-nix-devenv', osKeyLines: 0 },
   { name: 'cache-node-modules', osKeyLines: 2 },
@@ -491,21 +491,40 @@ describe('managed cache actions', () => {
       ),
       'utf8',
     );
-    const input = (name: string) =>
-      template
-        .split('\n')
-        .map((line) => line.trim())
-        .find((line) => line.startsWith(`${name}: `))
-        ?.slice(name.length + 2);
-    const primaryKey = input('primary-key');
-    const restorePrefix = input('restore-prefixes-first-match');
+    const action = typia.assert<{
+      runs: {
+        steps: Array<{
+          id?: string;
+          uses?: string;
+          env?: Record<string, string>;
+          run?: string;
+          with?: Record<string, string | boolean>;
+        }>;
+      };
+    }>(Bun.YAML.parse(template));
+    const keyStep = action.runs.steps.find((step) => step.id === 'nix-store-key');
+    const restorePrefix = keyStep?.env?.RESTORE_PREFIX;
+    const shellFiles = keyStep?.env?.SHELL_FILES;
     const pinsHash = "${{ hashFiles('tooling/direnv/devenv.lock', 'tooling/direnv/devenv.yaml') }}";
 
     // A hash has a fixed length, so a prefix that ends right after it matches only stores saved from these pins.
     expect(restorePrefix).toEndWith(`-${pinsHash}-`);
-    expect(primaryKey).toStartWith(restorePrefix ?? 'no restore prefix');
+    expect(keyStep?.run).toContain('echo "primary=$RESTORE_PREFIX$SHELL_FILES"');
     // devenv.lock locks the overlay as a path without a narHash, so only hashing it directly notices an edit.
-    expect(primaryKey).toContain("'tooling/direnv/nixpkgs-overlay/**'");
+    expect(shellFiles).toContain("'tooling/direnv/nixpkgs-overlay/**'");
+    // The lookup, the restore and the save name one key, so a store saved under it is the one the next job finds.
+    const storeSteps = action.runs.steps.filter((step) => step.uses?.startsWith('nix-community/cache-nix-action/'));
+    expect(storeSteps.map((step) => step.uses?.split('@')[0])).toEqual([
+      'nix-community/cache-nix-action/restore',
+      'nix-community/cache-nix-action/restore',
+      'nix-community/cache-nix-action/save',
+    ]);
+    for (const step of storeSteps) {
+      expect(step.with?.['primary-key']).toBe('${{ steps.nix-store-key.outputs.primary }}');
+    }
+    expect(storeSteps[1]?.with?.['restore-prefixes-first-match']).toBe(
+      '${{ steps.nix-store-key.outputs.restore-prefix }}',
+    );
   });
 });
 
