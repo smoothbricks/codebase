@@ -93,8 +93,6 @@ where
         Edit::Patch(_) => None,
     };
     let state = Scratch::new()?;
-    std::fs::write(state.path("message"), &message)
-        .map_err(|error| state.failed("write the commit message", &error))?;
     let socket = args
         .gateway_socket
         .clone()
@@ -106,6 +104,7 @@ where
         environment: &environment,
         turn: &mut turn,
         state: &state,
+        message: &message,
     };
     let held = hold.run(&edit, icm.as_deref(), doc, output).await;
     let ended = match &held {
@@ -534,6 +533,10 @@ struct Hold<'a> {
     environment: &'a [(OsString, OsString)],
     turn: &'a mut RefTurn,
     state: &'a Scratch,
+    /// The commit message, given to `git commit -F -` on its stdin: the hold writes a bound
+    /// command's stdin only once the gateway has answered its bind, so a commit the gateway does
+    /// not bind reads no message and never writes main's ref.
+    message: &'a [u8],
 }
 
 impl Hold<'_> {
@@ -694,14 +697,12 @@ impl Hold<'_> {
                     written.staged = true;
                 }
             }
-            let message = self.state.path("message");
-            let mut argv: Vec<OsString> = ["git", "--literal-pathspecs", "commit", "--only", "-F"]
-                .map(OsString::from)
-                .to_vec();
-            argv.push(message.into_os_string());
-            argv.push(OsString::from("--"));
+            let mut argv: Vec<OsString> =
+                ["git", "--literal-pathspecs", "commit", "--only", "-F", "-", "--"]
+                    .map(OsString::from)
+                    .to_vec();
             argv.extend(paths.iter().map(OsString::from));
-            let (status, stdout) = self.declared(&argv, None).await?;
+            let (status, stdout) = self.declared(&argv, Some(self.message)).await?;
             if !status.success() {
                 return Err(CowshedError::conflict(
                     format!(
@@ -1457,15 +1458,18 @@ pub(crate) async fn run_split(
     }
 }
 
-/// Send SIGTERM to the command `pid` for `reason`, reap it within the reap bound, and answer the
-/// error that says so: the reason, the signal and how the command ended; a signal that did not
-/// reach it is said instead of the signal.
+/// Close the command `pid`'s stdin, send it SIGTERM for `reason`, reap it within the reap bound,
+/// and answer the error that says so: the reason, the signal and how the command ended; a signal
+/// that did not reach it is said instead of the signal. A command that waits on its stdin before
+/// it writes (the commit, reading its message) then reads its end and stops by its own work even
+/// where the signal cannot stop it.
 async fn stopped(
     child: &mut tokio::process::Child,
     pid: libc::pid_t,
     program: &str,
     reason: &str,
 ) -> CowshedError {
+    drop(child.stdin.take());
     let signalled = crate::land_turn::forward(pid, libc::SIGTERM, program);
     let ended = format!(
         " and {}",

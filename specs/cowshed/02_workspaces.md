@@ -1443,8 +1443,11 @@ it has ended:
    refused, since committing it would commit someone else's edit and putting it back would destroy it.
 4. `[doc] check`, when declared, runs with the admitted paths appended; a nonzero exit refuses. It may rewrite those
    paths (a formatter), and a path outside them that it writes is refused.
-5. Exactly those paths are committed: `git add -A -- <paths>` in main, then `git commit --only -F <msg> -- <paths>` in
-   main's pure environment with the repository's own hooks on.
+5. Exactly those paths are committed: `git add -A -- <paths>` in main, then `git commit --only -F - -- <paths>` in
+   main's pure environment with the repository's own hooks on. The commit reads its message on stdin, and the hold
+   writes it only once the gateway has bound the commit: a bound command runs from its exec, before its bind is
+   answered, so a commit given its message any earlier could write main's ref after the gateway expired the turn at its
+   bind. One the gateway does not bind has its stdin closed before its SIGTERM, reads no message and writes nothing.
 
 Whatever stops the hold short of the commit puts every path the edit or the check wrote back: a path `HEAD` has is
 restored in the index and the tree, a path it created goes, a held path gets its copied bytes back, and the refusal

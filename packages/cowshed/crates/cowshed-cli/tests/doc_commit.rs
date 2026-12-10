@@ -159,7 +159,24 @@ impl Repo {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(cowshed());
+        self.in_test_environment(Command::new(cowshed()), args)
+    }
+
+    /// `cowshed <args>` started with SIGTERM ignored. An ignored disposition is inherited across
+    /// fork and exec, and cowshed watches no signal it inherited as ignored, so every command the
+    /// doc commit spawns ignores SIGTERM from its first instruction and ends only by its own
+    /// work: it stands for a command that finishes before the signal lands, the losing side of a
+    /// race with the turn's loss, every time.
+    fn command_ignoring_sigterm(&self, args: &[&str]) -> Command {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("trap '' TERM && exec \"$0\" \"$@\"")
+            .arg(cowshed());
+        self.in_test_environment(command, args)
+    }
+
+    fn in_test_environment(&self, mut command: Command, args: &[&str]) -> Command {
         let path = format!(
             "{}:{}",
             self.root.join("bin").display(),
@@ -1314,8 +1331,13 @@ fn doc_commit_expiry_during_check_names_bound_signals_check_and_puts_back() {
 }
 
 /// RE1 (post-add commit bind): when `git apply`, `check`, and `git add` succeed and the gateway
-/// cuts with `expired` when `git commit` binds, the doc commit fails naming the bound and puts
-/// back the staged edit cleanly.
+/// cuts with `expired` when `git commit` binds, the doc commit fails naming the bound, main's
+/// HEAD never moves, and the staged edit is put back cleanly. The commit runs outside the turn
+/// from its exec until its bind is answered (05_gateway.md "Land turns": the asker reads the
+/// answer once the spawn has returned), so it must not be able to write before that answer: its
+/// doc commit here runs with SIGTERM ignored ([`Repo::command_ignoring_sigterm`]), which makes a
+/// commit that can write in that window win the race every time instead of under load only
+/// (smoothbricks CI 2026-12-09 and 2026-12-10).
 #[test]
 fn doc_commit_expiry_at_commit_bind_names_bound_and_puts_back_staged_edit() {
     let repo = Repo::new("paths = [\"*.md\"]\ncheck = [\"true\"]\n");
@@ -1326,7 +1348,7 @@ fn doc_commit_expiry_at_commit_bind_names_bound_and_puts_back_staged_edit() {
     let stand_in = StandInGateway::start(250, Some(9));
     let patch = repo.file("notes.diff", NOTES_PATCH);
     let output = repo
-        .command(&[
+        .command_ignoring_sigterm(&[
             "doc-commit",
             "-m",
             "docs: re1 commit bind",
