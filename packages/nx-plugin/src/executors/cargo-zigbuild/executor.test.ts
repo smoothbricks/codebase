@@ -4,7 +4,10 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from
 import { basename, dirname, join } from 'node:path';
 import { BUILD_INPUTS_FILE, type BuildInputRecord, cargoBuildInputs } from '@smoothbricks/build-inputs';
 import { outsideTreesTmpdir } from '@smoothbricks/cargo-retain/testing/outside-trees';
+import { createCpuPool } from '../bounded-exec/cpu-pool.js';
+import { readInheritedCpuPool } from '../bounded-exec/pool-environment.js';
 import {
+  acquireZigbuildCpuPool,
   artifactFile,
   buildInputsOf,
   cargoTriple,
@@ -265,5 +268,26 @@ describe('cargo-zigbuild executor', () => {
         expect((await readdir(directory)).sort()).toEqual([BUILD_INPUTS_FILE, basename(output)]);
       }
     });
+  });
+
+  it('leases tokens from an inherited CPU pool into a dedicated sub-pool FIFO so siblings cannot starve rustc', async () => {
+    const made = await createCpuPool(4, new Promise<void>(() => {}), null);
+    if (!made.ok) throw new Error(made.error);
+    try {
+      const leased = await acquireZigbuildCpuPool({ ...made.pool.environment }, 'cowshed:napi-x64-linux');
+      if (!leased.ok) throw new Error(leased.error);
+      try {
+        expect(leased.value.env.CARGO_BUILD_JOBS).toBe('4');
+        expect(leased.value.env.CARGO_MAKEFLAGS).toMatch(/^-j --jobserver-auth=fifo:\/\S+$/);
+        expect(leased.value.env.CARGO_MAKEFLAGS).not.toBe(made.pool.environment.CARGO_MAKEFLAGS);
+        const subPool = readInheritedCpuPool(leased.value.env);
+        expect(subPool?.tokens).toBe(4);
+        expect(subPool?.socket).not.toBe(readInheritedCpuPool(made.pool.environment)?.socket);
+      } finally {
+        await leased.value.release();
+      }
+    } finally {
+      await made.pool.close();
+    }
   });
 });

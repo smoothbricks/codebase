@@ -15,6 +15,8 @@ import type { CargoLockResolve } from '@smoothbricks/build-inputs/cargo-closure'
 import type { Result } from '@smoothbricks/cargo-retain';
 import typia from 'typia';
 import { CargoMetadataError, readCargoResolve } from '../../cargo-source-hash.js';
+import { createCpuPool, takeParentCpuTokens } from '../bounded-exec/cpu-pool.js';
+import { readInheritedCpuPool } from '../bounded-exec/pool-environment.js';
 import type { CargoZigbuildOptions } from './schema.js';
 
 interface CargoZigbuildContext {
@@ -133,6 +135,64 @@ export function zigbuildEnv(env: NodeJS.ProcessEnv, target: string): NodeJS.Proc
   return Object.fromEntries(Object.entries(env).filter(([name]) => !owned.has(name)));
 }
 
+export interface ZigbuildCpuLease {
+  readonly env: NodeJS.ProcessEnv;
+  readonly release: () => Promise<void>;
+}
+
+/**
+ * Lease tokens from the enclosing run's CPU pool (`BOUNDED_EXEC_CPU_POOL`) when one is served, giving
+ * `cargo-zigbuild` its own uncontested jobserver FIFO and `CARGO_BUILD_JOBS`. Without this lease, a sibling
+ * `bounded-exec` task can drain every token byte out of the parent FIFO while `cargo-zigbuild` holds Cargo's
+ * `.cargo-build-lock`, starving `rustc` down to a single core while the sibling sleeps on the same lock.
+ */
+export async function acquireZigbuildCpuPool(
+  baseEnv: NodeJS.ProcessEnv,
+  task?: string,
+): Promise<Result<ZigbuildCpuLease, string>> {
+  const inherited = readInheritedCpuPool(baseEnv);
+  if (inherited === null) {
+    return { ok: true, value: { env: baseEnv, release: async () => {} } };
+  }
+  const grant = await takeParentCpuTokens(inherited, inherited.tokens, null, {
+    ...(task === undefined ? {} : { task }),
+  });
+  if (!grant.granted) {
+    if (grant.cause === 'absent') {
+      return { ok: true, value: { env: baseEnv, release: async () => {} } };
+    }
+    return {
+      ok: false,
+      error: `cowshed: cpu-pool parent pool refused: ${grant.reason}; refusing to run the command`,
+    };
+  }
+  const created = await createCpuPool(grant.tokens, grant.closed, null);
+  if (!created.ok) {
+    grant.release();
+    return {
+      ok: false,
+      error: `cowshed: cpu pool unavailable: ${created.error}; refusing to run the command`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      env: {
+        ...baseEnv,
+        ...created.pool.environment,
+        CARGO_BUILD_JOBS: String(grant.tokens),
+      },
+      release: async () => {
+        try {
+          await created.pool.close();
+        } finally {
+          grant.release();
+        }
+      },
+    },
+  };
+}
+
 /**
  * The artifact file one cargo JSON message names, or null when the message is
  * about anything else. `manifestPath` must be canonical, as cargo reports it.
@@ -234,37 +294,47 @@ export default async function cargoZigbuildExecutor(
   const artifact = zigbuildArtifact(options);
   const args = zigbuildArgs(options, manifestPath);
   const command = `cargo-zigbuild ${args.join(' ')}`;
-
-  // Cargo discovers `.cargo/config.toml` from its working directory upward,
-  // so the crate's own directory sees every config a build of it would.
-  const child = spawn('cargo-zigbuild', args, {
-    cwd: path.dirname(manifestPath),
-    env: zigbuildEnv(process.env, options.target),
-    stdio: ['ignore', 'pipe', 'inherit'],
-  });
-  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: a cargo-zigbuild build lasts as long as its work; the operator's interrupt or the enclosing runner's bound ends a hung one
-  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
-    child.once('error', reject);
-    child.once('close', (code, signal) => resolve({ code, signal }));
-  });
-
-  let built: string | null = null;
-  for await (const line of createInterface({ input: child.stdout })) {
-    built = artifactFile(line, manifestPath, artifact) ?? built;
+  const taskId = producer === undefined ? undefined : `${producer.project}:${producer.target}`;
+  const cpuLease = await acquireZigbuildCpuPool(zigbuildEnv(process.env, options.target), taskId);
+  if (!cpuLease.ok) {
+    console.error(`${command}: ${cpuLease.error}`);
+    return { success: false };
   }
 
+  let built: string | null = null;
   let status: { code: number | null; signal: NodeJS.Signals | null };
   try {
-    status = await exited;
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
-      console.error(
-        `${command}: cargo-zigbuild is not on PATH, which every managed devenv shell carries; run the target in the ` +
-          "checkout's shell: direnv exec <checkout> nx run <project>:<target>",
-      );
-      return { success: false };
+    // Cargo discovers `.cargo/config.toml` from its working directory upward,
+    // so the crate's own directory sees every config a build of it would.
+    const child = spawn('cargo-zigbuild', args, {
+      cwd: path.dirname(manifestPath),
+      env: cpuLease.value.env,
+      stdio: ['ignore', 'pipe', 'inherit'],
+    });
+    // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: a cargo-zigbuild build lasts as long as its work; the operator's interrupt or the enclosing runner's bound ends a hung one
+    const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, signal) => resolve({ code, signal }));
+    });
+
+    for await (const line of createInterface({ input: child.stdout })) {
+      built = artifactFile(line, manifestPath, artifact) ?? built;
     }
-    throw error;
+
+    try {
+      status = await exited;
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && error.code === 'ENOENT') {
+        console.error(
+          `${command}: cargo-zigbuild is not on PATH, which every managed devenv shell carries; run the target in the ` +
+            "checkout's shell: direnv exec <checkout> nx run <project>:<target>",
+        );
+        return { success: false };
+      }
+      throw error;
+    }
+  } finally {
+    await cpuLease.value.release();
   }
   if (status.code !== 0) {
     console.error(`${command}: exited with ${status.signal ?? `status ${status.code}`}`);
@@ -272,6 +342,7 @@ export default async function cargoZigbuildExecutor(
     if (remedy !== null) console.error(remedy);
     return { success: false };
   }
+
   if (built === null) {
     const wanted = artifact.kind === 'bin' ? `binary ${artifact.name}` : 'cdylib';
     console.error(`${command}: cargo reported no ${wanted} artifact for ${options.package} at ${manifestPath}`);
