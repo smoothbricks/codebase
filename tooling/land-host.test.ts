@@ -12,7 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Call } from './land-host.plan.ts';
 
@@ -42,7 +42,7 @@ const TASK = 'cowshed:cargo-test-cowshed-core-shard1';
 // The landing gate is never CPU-limited, so the wrapper asks the kernel for the core count
 // rather than carrying a constant. The fixture does the same, which means it asserts that the
 // wrapper reads the host - not that it passes some number this file happens to know.
-const CORES = String(spawnSync('sysctl', ['-n', 'hw.ncpu'], { encoding: 'utf8' }).stdout).trim();
+const CORES = String(availableParallelism());
 const GATE = ['run-many', '-t', 'gate', `--parallel=${CORES}`, '--nx-bail=false', '--outputStyle=static-failures-only'];
 const DAEMON_STOP: Call = { args: ['daemon', '--stop'], exit: 0 };
 const passingRun = (args: readonly string[]): Call => ({ args, exit: 0 });
