@@ -32,3 +32,20 @@ pub(super) fn wait_for_exit(pid: u32) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Move a freshly started workspace supervisor out of the gateway's unit cgroup and into the
+/// delegated jobs unit's controller leaf when [`DELEGATED_CGROUP_UNIT_ENV`] is configured, so
+/// restarting the gateway unit never encounters lingering supervisors in its cgroup.
+pub(super) fn enter_delegated_cgroup() -> io::Result<()> {
+    use crate::runtime::job_cgroup::{CgroupAuthority, DELEGATED_CGROUP_UNIT_ENV};
+
+    let Some(unit) = std::env::var_os(DELEGATED_CGROUP_UNIT_ENV) else {
+        return Ok(());
+    };
+    if unit.is_empty() {
+        return Ok(());
+    }
+    CgroupAuthority::delegated()
+        .map(|_| ())
+        .map_err(|error| io::Error::other(format!("enter delegated cgroup: {error}")))
+}

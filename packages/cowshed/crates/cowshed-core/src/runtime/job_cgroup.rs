@@ -86,6 +86,12 @@ pub const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
 /// The leaf of the delegated cgroup that holds the controller process itself.
 pub const CONTROLLER_LEAF: &str = "controller";
 
+/// The sibling systemd unit that holds the delegated cgroup subtree for workspace supervisors and
+/// jobs on Linux (05_gateway.md "On Linux"). When set, [`CgroupAuthority::delegated`] resolves
+/// that sibling unit's cgroup beside this process's own unit so restarting the gateway unit never
+/// collides with populated delegated sub-cgroups.
+pub const DELEGATED_CGROUP_UNIT_ENV: &str = "COWSHED_CGROUP_UNIT";
+
 /// `CGROUP2_SUPER_MAGIC` from `include/uapi/linux/magic.h`. A 32-bit kernel constant: glibc types
 /// `statfs.f_type` as signed `__fsword_t` and musl as `c_ulong`, so it is compared by value.
 const CGROUP2_SUPER_MAGIC: u32 = 0x6367_7270;
@@ -438,6 +444,44 @@ fn enable_controllers(path: &Path) -> Result<()> {
     fs::write(&control, Controller::ENABLED_REQUEST).map_err(failed("write", &control))
 }
 
+/// Resolve the delegated cgroup root from this process's own cgroup path and an optional sibling
+/// unit name ([`DELEGATED_CGROUP_UNIT_ENV`]).
+fn resolve_delegated_root(own: &Path, delegated_unit: Option<&OsStr>) -> Result<PathBuf> {
+    let base = match own.file_name() {
+        Some(leaf) if leaf == OsStr::new(CONTROLLER_LEAF) => own
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| own.to_path_buf()),
+        _ => own.to_path_buf(),
+    };
+    let Some(unit) = delegated_unit.filter(|unit| !unit.is_empty()) else {
+        return Ok(base);
+    };
+    let mut components = Path::new(unit).components();
+    let valid_single_name = matches!(
+        (components.next(), components.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    );
+    if !valid_single_name {
+        return Err(CgroupError::Malformed {
+            path: PathBuf::from(unit),
+            detail: format!("{DELEGATED_CGROUP_UNIT_ENV} must name a single sibling cgroup unit"),
+        });
+    }
+    if base.file_name() == Some(unit) {
+        return Ok(base);
+    }
+    base.parent()
+        .map(|parent| parent.join(unit))
+        .ok_or_else(|| CgroupError::Malformed {
+            path: base.clone(),
+            detail: format!(
+                "cannot resolve sibling cgroup unit {}",
+                Path::new(unit).display()
+            ),
+        })
+}
+
 /// The controller's authority over the cgroup subtree delegated to it.
 #[derive(Debug)]
 pub struct CgroupAuthority {
@@ -472,13 +516,8 @@ impl CgroupAuthority {
         let membership = fs::read_to_string("/proc/self/cgroup")
             .map_err(failed("read", Path::new("/proc/self/cgroup")))?;
         let own = mount.join(unified_membership(&membership)?.trim_start_matches('/'));
-        let root = match own.file_name() {
-            Some(leaf) if leaf == OsStr::new(CONTROLLER_LEAF) => own
-                .parent()
-                .map(Path::to_path_buf)
-                .unwrap_or_else(|| own.clone()),
-            _ => own,
-        };
+        let delegated_unit = std::env::var_os(DELEGATED_CGROUP_UNIT_ENV);
+        let root = resolve_delegated_root(&own, delegated_unit.as_deref())?;
         Self::delegated_at(root)
     }
 
@@ -2155,5 +2194,42 @@ mod tests {
             matches!(refused, Err(CgroupError::NotDelegated { .. })),
             "{refused:?}"
         );
+    }
+
+    #[test]
+    fn delegated_root_resolves_sibling_jobs_unit_and_rejects_traversal() {
+        let slice =
+            Path::new("/sys/fs/cgroup/user.slice/user-1000.slice/user@1000.service/app.slice");
+        let gateway = slice.join("dev.cowshed.gateway.service");
+        let jobs = slice.join("dev.cowshed.gateway-jobs.service");
+        let jobs_leaf = jobs.join(CONTROLLER_LEAF);
+
+        assert_eq!(resolve_delegated_root(&gateway, None).unwrap(), gateway);
+        assert_eq!(resolve_delegated_root(&jobs_leaf, None).unwrap(), jobs);
+        assert_eq!(
+            resolve_delegated_root(
+                &gateway,
+                Some(OsStr::new("dev.cowshed.gateway-jobs.service"))
+            )
+            .unwrap(),
+            jobs
+        );
+        assert_eq!(
+            resolve_delegated_root(
+                &jobs_leaf,
+                Some(OsStr::new("dev.cowshed.gateway-jobs.service"))
+            )
+            .unwrap(),
+            jobs
+        );
+        for bad in ["../escape", "a/b", ".", ".."] {
+            assert!(
+                matches!(
+                    resolve_delegated_root(&gateway, Some(OsStr::new(bad))),
+                    Err(CgroupError::Malformed { .. })
+                ),
+                "{bad:?}"
+            );
+        }
     }
 }

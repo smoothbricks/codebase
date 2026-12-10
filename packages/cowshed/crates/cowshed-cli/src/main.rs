@@ -27,11 +27,14 @@ fn main() {
     // The gateway host launchd runs (05_gateway.md "The gateway host") does nothing but run its
     // child, so it runs before anything else: one thread, no warm-host registration.
     let mut host = std::env::args_os().skip(1);
-    if host
-        .next()
-        .is_some_and(|verb| verb == cowshed_cli::gateway_host::VERB)
-    {
-        cowshed_cli::gateway_host::run(&host.collect::<Vec<_>>());
+    match host.next() {
+        Some(verb) if verb == cowshed_cli::gateway_host::VERB => {
+            cowshed_cli::gateway_host::run(&host.collect::<Vec<_>>());
+        }
+        Some(verb) if verb == cowshed_cli::gateway_host::HOLD_VERB => {
+            cowshed_cli::gateway_host::hold();
+        }
+        _ => {}
     }
     // A declared land's after-land child pushes main and runs the repository's after commands,
     // detached from the land that started it (02_workspaces.md "A declared land" step 6).

@@ -69,6 +69,12 @@ pub fn manager_socket_path(store_root: &Path) -> PathBuf {
     store_root.join("run").join("manager.sock")
 }
 
+/// Place a starting workspace supervisor in its platform's delegated cgroup root when configured,
+/// separating its lifetime from the gateway service unit's own restarts.
+pub fn enter_delegated_cgroup() -> io::Result<()> {
+    platform::enter_delegated_cgroup()
+}
+
 /// What starts a workspace's supervisor process.
 pub trait SupervisorSpawner: Send + Sync + 'static {
     /// Start the supervisor of `workspace`, handing it `report`: the write end of the pipe on

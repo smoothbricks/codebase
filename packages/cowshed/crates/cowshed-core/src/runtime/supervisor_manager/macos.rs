@@ -42,3 +42,8 @@ pub(super) fn wait_for_exit(pid: u32) -> io::Result<()> {
         other => other,
     }
 }
+
+/// macOS does not use Linux cgroup v2 unit separation.
+pub(super) fn enter_delegated_cgroup() -> io::Result<()> {
+    Ok(())
+}

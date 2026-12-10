@@ -43,6 +43,10 @@ use macos as platform;
 /// the host, followed by its child's argv.
 pub const VERB: &str = "__gateway-host";
 
+/// The hidden verb the Linux delegated jobs cgroup unit runs: blocks in `sigwait` until stopped,
+/// keeping the delegated cgroup alive with zero CPU and no external binary dependencies.
+pub const HOLD_VERB: &str = "__cgroup-holder";
+
 /// The signals the service manager and an operator end a job with, passed on to the child
 /// unchanged.
 const FORWARDED: [libc::c_int; 4] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT];
@@ -59,6 +63,39 @@ pub fn run(child: &[OsString]) -> ! {
             std::process::exit(EXIT_FAILED);
         }
     }
+}
+
+/// Hold the Linux delegated jobs cgroup open until a termination signal arrives, then exit 0.
+/// Runs before anything else in `main`, while the process has one thread.
+pub fn hold() -> ! {
+    match wait_until_stopped() {
+        Ok(()) => std::process::exit(0),
+        Err(error) => {
+            cowshed_os::eprintln!("cowshed cgroup holder: {error}");
+            cowshed_os::stderr::flush();
+            std::process::exit(EXIT_FAILED);
+        }
+    }
+}
+
+fn wait_until_stopped() -> io::Result<()> {
+    let mut waited = empty_signal_set();
+    for signal in FORWARDED {
+        // SAFETY: `waited` is an initialised signal set and `signal` a valid signal number.
+        unsafe { libc::sigaddset(&mut waited, signal) };
+    }
+    // SAFETY: `waited` is initialised; the old mask is not asked for.
+    let blocked = unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &waited, std::ptr::null_mut()) };
+    if blocked != 0 {
+        return Err(io::Error::from_raw_os_error(blocked));
+    }
+    let mut signal = 0;
+    // SAFETY: `waited` is initialised and every signal in it is blocked.
+    let waited_for = unsafe { libc::sigwait(&waited, &mut signal) };
+    if waited_for != 0 {
+        return Err(io::Error::from_raw_os_error(waited_for));
+    }
+    Ok(())
 }
 
 /// The host's own failure, before its child could run or be waited for: the manager's "exited

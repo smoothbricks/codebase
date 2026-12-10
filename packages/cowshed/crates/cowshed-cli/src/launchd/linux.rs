@@ -18,7 +18,7 @@ use super::{
     LaunchAgentTarget, LaunchctlOutput, LaunchdServiceStatus, Mutation, PRIVATE_DIRECTORY_MODE,
     RequiredDirectory, ServiceLifecycle, is_unsafe_xml_control,
 };
-use cowshed_core::runtime::job_cgroup::{CONTROLLER_LEAF, Controller};
+use cowshed_core::runtime::job_cgroup::{CONTROLLER_LEAF, Controller, DELEGATED_CGROUP_UNIT_ENV};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -92,10 +92,60 @@ pub(super) fn required_directories(spec: &LaunchAgentSpec) -> Vec<RequiredDirect
         .collect()
 }
 
+/// The companion label that holds the delegated cgroup subtree for a gateway's workspace
+/// supervisors and job cgroups (`<label>-jobs.service`).
+fn jobs_label(label: &str) -> String {
+    format!("{label}-jobs")
+}
+
+/// The delegated jobs unit named in `spec`'s environment, when `spec` is a gateway unit whose
+/// supervisors and jobs live in a separate companion unit.
+fn delegated_jobs_unit(spec: &LaunchAgentSpec) -> Option<&str> {
+    spec.environment
+        .iter()
+        .find(|(name, _)| name == DELEGATED_CGROUP_UNIT_ENV)
+        .map(|(_, value)| value.as_str())
+}
+
+/// The companion delegated cgroup holder unit for a gateway spec, so restarting the gateway unit
+/// never collides with populated delegated sub-cgroups in systemd 260+.
+pub(super) fn companion_spec(spec: &LaunchAgentSpec) -> Option<LaunchAgentSpec> {
+    delegated_jobs_unit(spec)?;
+    let label = jobs_label(spec.label());
+    let target = LaunchAgentTarget {
+        plist_path: spec.launch_agents_directory().join(unit_name(&label)),
+        label,
+    };
+    Some(LaunchAgentSpec {
+        target,
+        executable: spec.executable.clone(),
+        arguments: vec![crate::gateway_host::HOLD_VERB.to_owned()],
+        environment: Vec::new(),
+        lifecycle: ServiceLifecycle::KeepAlive,
+        standard_error_path: spec.standard_error_path.clone(),
+        soft_number_of_files: None,
+        exit_timeout: None,
+    })
+}
+
+/// The companion delegated cgroup holder target of `target`, when `target` is a gateway unit.
+pub(super) fn companion_target(target: &LaunchAgentTarget) -> Option<LaunchAgentTarget> {
+    let label = jobs_label(target.label());
+    Some(LaunchAgentTarget {
+        plist_path: target.launch_agents_directory().join(unit_name(&label)),
+        label,
+    })
+}
+
 /// The gateway unit's environment: `PATH`, which the unit writes ahead of the user manager's
-/// own (`definition_bytes`), is the directory of the `bun` setup found, and
-/// `CREDENTIALS_DIRECTORY` is where the gateway's credential provider reads its records.
-pub(super) fn gateway_environment(home: &Path, bun: &BunDirectory) -> Vec<(String, String)> {
+/// own (`definition_bytes`), is the directory of the `bun` setup found, `CREDENTIALS_DIRECTORY`
+/// is where the gateway's credential provider reads its records, and `COWSHED_CGROUP_UNIT` names
+/// the companion delegated jobs unit (`<label>-jobs.service`).
+pub(super) fn gateway_environment(
+    home: &Path,
+    label: &str,
+    bun: &BunDirectory,
+) -> Vec<(String, String)> {
     vec![
         (
             "PATH".to_owned(),
@@ -110,6 +160,10 @@ pub(super) fn gateway_environment(home: &Path, bun: &BunDirectory) -> Vec<(Strin
                 .to_str()
                 .expect("validated home paths are UTF-8")
                 .to_owned(),
+        ),
+        (
+            DELEGATED_CGROUP_UNIT_ENV.to_owned(),
+            unit_name(&jobs_label(label)),
         ),
     ]
 }
@@ -148,6 +202,14 @@ pub(super) fn definition_bytes(spec: &LaunchAgentSpec) -> Vec<u8> {
     let mut unit = String::from("[Unit]\nDescription=cowshed ");
     push_escaped(&mut unit, spec.label(), Word::Verbatim);
     unit.push('\n');
+    let jobs_unit = delegated_jobs_unit(spec);
+    if let Some(jobs_unit) = jobs_unit {
+        unit.push_str("Requires=");
+        push_escaped(&mut unit, jobs_unit, Word::Verbatim);
+        unit.push_str("\nAfter=");
+        push_escaped(&mut unit, jobs_unit, Word::Verbatim);
+        unit.push('\n');
+    }
     if spec.lifecycle == ServiceLifecycle::KeepAlive {
         unit.push_str("StartLimitIntervalSec=0\n");
     }
@@ -184,16 +246,19 @@ pub(super) fn definition_bytes(spec: &LaunchAgentSpec) -> Vec<u8> {
         writeln!(unit, "TimeoutStopSec={}", exit_timeout.as_secs())
             .expect("writing into a String cannot fail");
     }
-    unit.push_str("KillMode=process\nDelegate=");
-    for (index, controller) in Controller::ENABLED.iter().enumerate() {
-        if index > 0 {
-            unit.push(' ');
+    unit.push_str("KillMode=process\n");
+    if jobs_unit.is_none() {
+        unit.push_str("Delegate=");
+        for (index, controller) in Controller::ENABLED.iter().enumerate() {
+            if index > 0 {
+                unit.push(' ');
+            }
+            unit.push_str(controller.name());
         }
-        unit.push_str(controller.name());
+        unit.push_str("\nDelegateSubgroup=");
+        unit.push_str(CONTROLLER_LEAF);
+        unit.push('\n');
     }
-    unit.push_str("\nDelegateSubgroup=");
-    unit.push_str(CONTROLLER_LEAF);
-    unit.push('\n');
     if let Some(soft) = spec.soft_number_of_files {
         writeln!(unit, "LimitNOFILE={soft}:infinity").expect("writing into a String cannot fail");
     }
@@ -417,6 +482,8 @@ mod tests {
         let expected = concat!(
             "[Unit]\n",
             "Description=cowshed dev.cowshed.gateway\n",
+            "Requires=dev.cowshed.gateway-jobs.service\n",
+            "After=dev.cowshed.gateway-jobs.service\n",
             "StartLimitIntervalSec=0\n",
             "\n",
             "[Service]\n",
@@ -424,12 +491,11 @@ mod tests {
             "ExecStart=\"/host/home/Library/Application Support/dev.cowshed/bin/cowshed-gateway-host\" \"__gateway-host\" \"/host/home/Library/Application Support/dev.cowshed/bin/cowshed\" \"gateway\" \"run\"\n",
             "Environment=\"PATH=/etc/profiles/per-user/operator/bin:/run/wrappers/bin:%h/.nix-profile/bin:/nix/profile/bin:%h/.local/state/nix/profile/bin:/etc/profiles/per-user/%u/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin\"\n",
             "Environment=\"CREDENTIALS_DIRECTORY=/host/home/Library/Application Support/dev.cowshed/credentials\"\n",
+            "Environment=\"COWSHED_CGROUP_UNIT=dev.cowshed.gateway-jobs.service\"\n",
             "Restart=always\n",
             "RestartSec=1\n",
             "TimeoutStopSec=30\n",
             "KillMode=process\n",
-            "Delegate=cpu memory io pids\n",
-            "DelegateSubgroup=controller\n",
             "LimitNOFILE=245760:infinity\n",
             "StandardError=append:/host/home/Library/Logs/cowshed/daemon-stderr.log\n",
             "\n",
@@ -437,6 +503,34 @@ mod tests {
             "WantedBy=default.target\n",
         );
         assert_eq!(String::from_utf8(spec.plist_bytes()).unwrap(), expected);
+
+        let companion = spec.companion().expect("Linux gateway companion jobs unit");
+        assert_eq!(
+            companion.plist_path(),
+            Path::new("/host/home/.config/systemd/user/dev.cowshed.gateway-jobs.service")
+        );
+        let expected_companion = concat!(
+            "[Unit]\n",
+            "Description=cowshed dev.cowshed.gateway-jobs\n",
+            "StartLimitIntervalSec=0\n",
+            "\n",
+            "[Service]\n",
+            "Type=exec\n",
+            "ExecStart=\"/host/home/Library/Application Support/dev.cowshed/bin/cowshed-gateway-host\" \"__cgroup-holder\"\n",
+            "Restart=always\n",
+            "RestartSec=1\n",
+            "KillMode=process\n",
+            "Delegate=cpu memory io pids\n",
+            "DelegateSubgroup=controller\n",
+            "StandardError=append:/host/home/Library/Logs/cowshed/daemon-stderr.log\n",
+            "\n",
+            "[Install]\n",
+            "WantedBy=default.target\n",
+        );
+        assert_eq!(
+            String::from_utf8(companion.plist_bytes()).unwrap(),
+            expected_companion
+        );
     }
 
     /// A service that runs once is not restarted, states no stop timeout or descriptor limit of

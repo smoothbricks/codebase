@@ -69,9 +69,23 @@ pub(super) fn required_directories(_spec: &LaunchAgentSpec) -> Vec<RequiredDirec
     Vec::new()
 }
 
+/// macOS uses launchd without a companion Linux cgroup holder unit.
+pub(super) fn companion_spec(_spec: &LaunchAgentSpec) -> Option<LaunchAgentSpec> {
+    None
+}
+
+/// macOS uses launchd without a companion Linux cgroup holder target.
+pub(super) fn companion_target(_target: &LaunchAgentTarget) -> Option<LaunchAgentTarget> {
+    None
+}
+
 /// The gateway agent's `PATH`: the directory of the `bun` setup found ahead of the one launchd
 /// gives an agent that states none, so the daemon's other children resolve as they always did.
-pub(super) fn gateway_environment(_home: &Path, bun: &BunDirectory) -> Vec<(String, String)> {
+pub(super) fn gateway_environment(
+    _home: &Path,
+    _label: &str,
+    bun: &BunDirectory,
+) -> Vec<(String, String)> {
     let path = format!(
         "{}:{}",
         bun.path().to_str().expect("validated paths are UTF-8"),

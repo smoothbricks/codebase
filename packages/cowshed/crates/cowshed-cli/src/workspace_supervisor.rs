@@ -45,6 +45,12 @@ pub async fn run(arguments: &[OsString]) -> i32 {
 }
 
 async fn serve(arguments: &[OsString]) -> Result<()> {
+    cowshed_core::runtime::supervisor_manager::enter_delegated_cgroup().map_err(|error| {
+        CowshedError::environment_missing(
+            format!("workspace supervisor cgroup placement failed: {error}"),
+            "run `cowshed setup` to install the delegated jobs unit, then retry",
+        )
+    })?;
     let [project, workspace] = arguments else {
         return Err(CowshedError::usage(
             format!("{VERB} takes a project root and a workspace name"),

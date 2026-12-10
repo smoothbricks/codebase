@@ -902,6 +902,7 @@ where
         // Held until the restarted gateway serves: it took the listeners before it bound anything.
         let _carrying = carry_listeners(&paths.control_socket, downgrade);
         ensure_required_directories(&mut executor, &spec)?;
+        ensure_companion_unit(&mut executor, &spec)?;
         let written = executor.execute_install(&plan).map_err(launchd_error)?;
         install_and_activate_gateway(
             &mut executor,
@@ -1100,6 +1101,14 @@ pub fn remove_launch_agent(target: &LaunchAgentTarget) -> Result<RemovalOutcome>
     executor
         .execute_install(&plan_remove(target, installed))
         .map_err(launchd_error)?;
+    if let Some(companion) = target.companion()
+        && fs::symlink_metadata(companion.plist_path()).is_ok()
+    {
+        deactivate_launch_agent(&mut executor, effective_uid(), &companion)?;
+        executor
+            .execute_install(&plan_remove(&companion, true))
+            .map_err(launchd_error)?;
+    }
     Ok(if installed {
         RemovalOutcome::Removed
     } else {
@@ -3484,8 +3493,10 @@ async fn refresh_gateway_from<C: LaunchctlCommand>(
         if !binary_is_stale {
             install_gateway_host(executor, &executable, &candidate.source, identity, false)?;
         }
-        // So are the directories the definition needs before the manager can start it.
+        // So are the directories the definition needs before the manager can start it, and any
+        // companion unit (e.g. the Linux delegated jobs cgroup holder).
         ensure_required_directories(executor, &spec)?;
+        ensure_companion_unit(executor, &spec)?;
         if !restarts {
             return Ok(None);
         }
@@ -3823,6 +3834,38 @@ pub(crate) fn inspect_install_state(target: &LaunchAgentTarget) -> Result<Observ
             plist: None,
         }),
     }
+}
+
+/// Write `spec`'s companion unit definition when the platform splits delegated cgroup ownership
+/// out of the gateway unit (Linux `<label>-jobs.service`). Never restarts a running companion:
+/// the gateway unit's `Requires=` starts it on demand and leaves live jobs untouched across
+/// gateway upgrades.
+fn ensure_companion_unit<F, C>(
+    executor: &mut LaunchdExecutor<F, C>,
+    spec: &LaunchAgentSpec,
+) -> Result<()>
+where
+    F: LaunchdFilesystem,
+    C: LaunchctlCommand,
+{
+    let Some(companion) = spec.companion() else {
+        return Ok(());
+    };
+    let observed = inspect_install_state(companion.target())?;
+    let plan = plan_install(
+        &companion,
+        InstallState {
+            launch_agents_directory_mode: observed.directory_mode,
+            plist: observed.plist.as_ref().map(|plist| ExistingPlist {
+                bytes: &plist.bytes,
+                mode: plist.mode,
+            }),
+        },
+    );
+    if !plan.is_noop() {
+        executor.execute_install(&plan).map_err(launchd_error)?;
+    }
+    Ok(())
 }
 
 /// Make the directories `spec`'s definition needs before the service manager can start it
