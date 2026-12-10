@@ -10,7 +10,7 @@ import {
 import { cargoCrossTestTripleFromArchiveTarget } from './cross-check-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
 import type { PackageTargetPolicyOptions, ResolvedProjectTargets } from './package-target-policy.js';
-import { listWorkspacePackageJsonPaths } from './tsconfig-references-policy.js';
+import { listWildcardWorkspacePackageJsonPaths } from './tsconfig-references-policy.js';
 import { isTestRunnerTargetName } from './workspace-config-policy.js';
 import { loadWorkspaceNx } from './workspace-index.js';
 
@@ -82,7 +82,7 @@ export function applyBoundedTestTargetPolicy(
 
 export function applyWorkspaceBoundedTestTargetPolicy(root: string, options: PackageTargetPolicyOptions = {}): boolean {
   let changed = false;
-  for (const packageJsonPath of listWorkspacePackageJsonPaths(root)) {
+  for (const packageJsonPath of listWildcardWorkspacePackageJsonPaths(root)) {
     const packageJson = readPackageJson(packageJsonPath);
     const projectJsonPath = projectJsonPathForPackageJson(packageJsonPath);
     const projectJson = existsSync(projectJsonPath) ? readProjectJson(projectJsonPath) : undefined;
@@ -120,7 +120,7 @@ export function checkWorkspaceBoundedTestTargetPolicy(
   options: PackageTargetPolicyOptions = {},
 ): BoundedTestPolicyIssue[] {
   const issues: BoundedTestPolicyIssue[] = [];
-  for (const packageJsonPath of listWorkspacePackageJsonPaths(root)) {
+  for (const packageJsonPath of listWildcardWorkspacePackageJsonPaths(root)) {
     const packageJson = readPackageJson(packageJsonPath);
     const projectJsonPath = projectJsonPathForPackageJson(packageJsonPath);
     const projectJson = existsSync(projectJsonPath) ? readProjectJson(projectJsonPath) : undefined;
@@ -178,7 +178,7 @@ export function checkWorkspaceCargoTestReachabilityPolicy(
   options: PackageTargetPolicyOptions = {},
 ): BoundedTestPolicyIssue[] {
   const issues: BoundedTestPolicyIssue[] = [];
-  for (const packageJsonPath of listWorkspacePackageJsonPaths(root)) {
+  for (const packageJsonPath of listWildcardWorkspacePackageJsonPaths(root)) {
     const packageJson = readPackageJson(packageJsonPath);
     const projectJsonPath = projectJsonPathForPackageJson(packageJsonPath);
     const projectJson = existsSync(projectJsonPath) ? readProjectJson(projectJsonPath) : undefined;

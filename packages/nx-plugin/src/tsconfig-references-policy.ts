@@ -623,6 +623,14 @@ export function listWorkspacePackageJsonPaths(root: string, patterns?: readonly 
   return paths.sort((a, b) => a.localeCompare(b));
 }
 
+/** List workspace package.json paths under wildcard (`/*`) workspace roots while honoring `!` exclusions. */
+export function listWildcardWorkspacePackageJsonPaths(root: string): string[] {
+  const patterns = readRootWorkspacePatterns(root).filter(
+    (pattern) => pattern.startsWith('!') || pattern.endsWith('/*'),
+  );
+  return listWorkspacePackageJsonPaths(root, patterns);
+}
+
 function readRootWorkspacePatterns(root: string): string[] {
   const reader = diskTsconfigReader(root);
   const rootPkg = reader.readJson('package.json');

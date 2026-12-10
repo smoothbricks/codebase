@@ -4,7 +4,7 @@ import { getProjects, readJson, type Tree, updateJson } from 'nx/src/devkit-expo
 import { boundedTestScriptAlias } from './bounded-test-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
 import { isNonSourceDirectory } from './source-directories.js';
-import { listWorkspacePackageJsonPaths } from './tsconfig-references-policy.js';
+import { listWildcardWorkspacePackageJsonPaths } from './tsconfig-references-policy.js';
 import {
   BUILD_OUTPUT_DEPENDENCIES,
   isBuildOutputTargetName,
@@ -89,7 +89,7 @@ function readJsonObject(path: string): Record<string, unknown> | null {
 
 function getWorkspacePackageNames(root: string): Set<string> {
   const names = new Set<string>();
-  for (const packageJsonPath of listWorkspacePackageJsonPaths(root)) {
+  for (const packageJsonPath of listWildcardWorkspacePackageJsonPaths(root)) {
     const pkg = readJsonObject(packageJsonPath);
     if (!pkg) {
       continue;
@@ -206,7 +206,7 @@ function projectNamesFromOptions(options: PackageTargetPolicyOptions): ReadonlyS
  */
 function collectWorkspaceProjectNames(root: string, options: PackageTargetPolicyOptions): ReadonlySet<string> {
   const names = new Set(projectNamesFromOptions(options) ?? []);
-  for (const packageJsonPath of listWorkspacePackageJsonPaths(root)) {
+  for (const packageJsonPath of listWildcardWorkspacePackageJsonPaths(root)) {
     const pkg = readJsonObject(packageJsonPath);
     const projectName = pkg ? packageNxProjectName(pkg) : null;
     if (projectName) {
@@ -1220,7 +1220,7 @@ export function checkPackageTargetPolicy(root: string, options: PackageTargetPol
   const workspaceNames = getWorkspacePackageNames(root);
   const projectNames = collectWorkspaceProjectNames(root, options);
 
-  for (const packageJsonPath of listWorkspacePackageJsonPaths(root)) {
+  for (const packageJsonPath of listWildcardWorkspacePackageJsonPaths(root)) {
     const pkg = readJsonObject(packageJsonPath);
     if (!pkg) {
       continue;
@@ -1242,7 +1242,7 @@ export function applyPackageTargetPolicy(root: string, options: PackageTargetPol
   const workspaceNames = getWorkspacePackageNames(root);
   const projectNames = collectWorkspaceProjectNames(root, options);
 
-  for (const packageJsonPath of listWorkspacePackageJsonPaths(root)) {
+  for (const packageJsonPath of listWildcardWorkspacePackageJsonPaths(root)) {
     const pkg = readJsonObject(packageJsonPath);
     if (!pkg) {
       continue;
