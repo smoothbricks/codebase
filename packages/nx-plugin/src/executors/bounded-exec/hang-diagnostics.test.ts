@@ -195,12 +195,12 @@ function scriptedHost(
       tree = trees[1] ?? tree;
     },
     async probe(file, args, timeoutMs) {
-      if (file === 'sudo' && args[1] === 'sample') {
+      if (file === 'sudo' && args[1] === '/usr/bin/sample') {
         const pid = Number(args[2]);
         samples.push({ pid, args, timeoutMs });
         return sample(pid);
       }
-      if (file === 'sudo' && args[1] === 'fs_usage') {
+      if (file === 'sudo' && args[1] === '/usr/bin/fs_usage') {
         traces.push({ pid: Number(args.at(-1)), args, timeoutMs });
         return exited(FS_USAGE_REPORT);
       }
@@ -654,7 +654,7 @@ describe('pre-expiry hang diagnostics', () => {
     const capture = await capturing;
     expect(capture.outcome, capture.text).toBe('holders');
     expect(calls.map((call) => call.file)).toEqual(['sudo']);
-    expect(samples[1]?.args).toEqual(['-n', 'sample', '303', '1', '-file', '/dev/stdout']);
+    expect(samples[1]?.args).toEqual(['-n', '/usr/bin/sample', '303', '1', '-file', '/dev/stdout']);
     // Each sample may run until the closing reading has its one second left of the capture window.
     for (const sample of samples) expect(sample.timeoutMs).toBeLessThanOrEqual(HANG_CAPTURE_MS - 1_000);
     expect(capture.text.indexOf('stack sample pid 303 (1s; binary image list omitted):')).toBeLessThan(
@@ -688,7 +688,9 @@ describe('pre-expiry hang diagnostics', () => {
     };
     const { host, traces } = scriptedHost([[root, child, stuck]], [exited('', 1)]);
     const capture = await captureHangDiagnostics(request(), host);
-    expect(traces.map((trace) => trace.args)).toEqual([['-n', 'fs_usage', '-w', '-t', '5', '-f', 'filesys', '303']]);
+    expect(traces.map((trace) => trace.args)).toEqual([
+      ['-n', '/usr/bin/fs_usage', '-w', '-t', '5', '-f', 'filesys', '303'],
+    ]);
     for (const trace of traces) expect(trace.timeoutMs).toBeLessThanOrEqual(HANG_CAPTURE_MS - 1_000);
     expect(capture.text).toContain('fs_usage pid 303 (5s of file-system calls):');
     expect(capture.text).toContain('/fixture/store/image.dmg');

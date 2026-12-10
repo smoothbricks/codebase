@@ -259,8 +259,11 @@ export function captureHangDiagnostics(
      */
     const sampleStack = async (pid: number): Promise<void> => {
       const name = `stack sample pid ${pid}`;
-      // `-file /dev/stdout` writes the report to the probe's pipe alone, not also to a root-owned file in /tmp.
-      const args = ['-n', 'sample', String(pid), String(SAMPLE_SECONDS), '-file', '/dev/stdout'];
+      // `-file /dev/stdout` writes the report to the probe's pipe alone, not also to a root-owned file in /tmp. sudo
+      // resolves a bare name through the caller's PATH, and cowshed's macOS system PATH puts the developer directory's
+      // `usr/bin` ahead of `/usr/bin`; that directory has a `sample` of its own, which no sudo grant names. These
+      // darwin-only tools are asked for at the one path a grant names, `/usr/bin`.
+      const args = ['-n', '/usr/bin/sample', String(pid), String(SAMPLE_SECONDS), '-file', '/dev/stdout'];
       const result = await probe(name, 'sudo', args, endsAtMs - awakeNow() - READING_RESERVE_MS);
       if (finished) return;
       const report = callGraph(result.stdout);
@@ -294,7 +297,7 @@ export function captureHangDiagnostics(
       await Promise.all(
         waiting.map(async ({ pid }) => {
           const name = `fs_usage pid ${pid}`;
-          const args = ['-n', 'fs_usage', '-w', '-t', String(FS_USAGE_SECONDS), '-f', 'filesys', String(pid)];
+          const args = ['-n', '/usr/bin/fs_usage', '-w', '-t', String(FS_USAGE_SECONDS), '-f', 'filesys', String(pid)];
           const result = await probe(name, 'sudo', args, limitMs);
           if (finished) return;
           if (result.stdout.trim() !== '') {
