@@ -145,6 +145,11 @@ impl Fixture {
         scratch: FixtureRoot,
         memory_pressure: cowshed_core::host_pressure::Source,
     ) -> Self {
+        // A land or doc commit this process serves in-process starts its bound commands behind a
+        // gate: this test process is not the cowshed binary, so it names the cowshed under test,
+        // which answers the gate verb (05_gateway.md "The bound command's gate"). Idempotent.
+        cowshed_core::land_turn::name_gate(&cowshed())
+            .expect("name the cowshed under test as this process's bound-command gate");
         let checkout = scratch.path().join("checkout");
         let store = scratch.path().join("store");
         let granted = scratch.path().join("granted");
