@@ -33,6 +33,11 @@ pub use platform::service_path;
 /// fails.
 pub use platform::job_directories;
 
+/// Directories holding set-user-ID wrappers that unsandboxed host commands (declared land,
+/// `--host` gate jobs) must resolve ahead of non-setuid system profiles, but sandboxed jobs
+/// omit because `no_new_privs` strips the wrapper's privilege.
+pub use platform::setuid_directories;
+
 /// The name of the user this process runs as, which a per-user directory is spelt with. `None`
 /// when the account database has no entry for the uid.
 pub fn user_name() -> io::Result<Option<OsString>> {

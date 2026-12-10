@@ -121,6 +121,14 @@ pub fn job_directories(home: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(job_directories_of(home, super::user_name()?.as_deref()))
 }
 
+pub fn setuid_directories() -> Vec<PathBuf> {
+    DIRECTORIES
+        .iter()
+        .filter(|directory| directory.programs == Programs::SetUserId)
+        .filter_map(|directory| directory.place.spelt(Path::new(""), None))
+        .collect()
+}
+
 /// [`job_directories`] for the user named `user`, when the account database names one.
 fn job_directories_of(home: &Path, user: Option<&OsStr>) -> Vec<PathBuf> {
     DIRECTORIES

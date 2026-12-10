@@ -31,6 +31,10 @@ pub fn job_directories(_home: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(job_directories_behind(developer))
 }
 
+pub fn setuid_directories() -> Vec<PathBuf> {
+    Vec::new()
+}
+
 /// [`job_directories`] on a host whose developer directory is `developer`.
 fn job_directories_behind(developer: Option<&Path>) -> Vec<PathBuf> {
     developer

@@ -595,8 +595,9 @@ pub const IDENTITY: [&str; 6] = ["HOME", "USER", "LOGNAME", "TERM", "LANG", "SSH
 /// profile and program directories, the system directories; nothing of the caller's.
 pub fn bootstrap_path(home: &Path) -> Vec<PathBuf> {
     let mut directories = vec![crate::host_dirs::installed_binary_directory(home)];
-    for directory in crate::capabilities::host_program_directories(home)
+    for directory in crate::host_path::setuid_directories()
         .into_iter()
+        .chain(crate::capabilities::host_program_directories(home))
         .chain(["/usr/sbin", "/sbin"].map(PathBuf::from))
     {
         if !directories.contains(&directory) {
@@ -824,6 +825,22 @@ mod tests {
         );
         assert!(path.contains(&PathBuf::from("/usr/bin")));
         assert!(path.contains(&PathBuf::from("/sbin")));
+        for wrapper in crate::host_path::setuid_directories() {
+            let wrapper_pos = path
+                .iter()
+                .position(|dir| dir == &wrapper)
+                .expect("setuid wrapper directory present on host bootstrap PATH");
+            if let Some(sys_pos) = path
+                .iter()
+                .position(|dir| dir == Path::new("/run/current-system/sw/bin"))
+            {
+                assert!(
+                    wrapper_pos < sys_pos,
+                    "setuid wrapper {} must precede /run/current-system/sw/bin in host bootstrap PATH",
+                    wrapper.display()
+                );
+            }
+        }
     }
 
     #[test]
