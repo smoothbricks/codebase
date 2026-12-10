@@ -569,9 +569,12 @@ const GATE_UNRUNNABLE: i32 = 127;
 const GATE_USAGE: i32 = 64;
 
 /// The executable this process starts each gate as: its own image when its `main` answers
-/// [`GATE_VERB`] ([`dispatch_gate`], the cowshed binary), else the one it named ([`name_gate`]).
-/// The first stands for the life of the process.
-static GATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+/// [`GATE_VERB`] ([`dispatch_gate`], the cowshed binary), resolved once at startup through every
+/// link to the file it started from (`bin/cowshed` names a content-named build), so its gates run
+/// the build that started it whatever an install repoints since; else the one it named
+/// ([`name_gate`]). The first stands for the life of the process; one that could not be resolved
+/// keeps why.
+static GATE: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock::new();
 
 /// Run this process as a bound command's gate when its arguments name one: `Some` exit code of a
 /// gate that ended without running its command (one that runs it becomes the command and never
@@ -582,9 +585,11 @@ pub fn dispatch_gate() -> Option<i32> {
     if arguments.next().is_some_and(|verb| verb == GATE_VERB) {
         return Some(gate_main(arguments));
     }
-    if let Ok(own) = std::env::current_exe() {
-        let _ = GATE.set(own);
-    }
+    let _ = GATE.set(
+        std::env::current_exe()
+            .and_then(std::fs::canonicalize)
+            .map_err(|error| format!("cannot resolve this executable's file: {error}")),
+    );
     None
 }
 
@@ -592,15 +597,17 @@ pub fn dispatch_gate() -> Option<i32> {
 /// executable whose `main` answers [`GATE_VERB`] through [`dispatch_gate`] (a test process names
 /// the `cowshed-sandbox-exec` built with it). Naming the same file again changes nothing.
 pub fn name_gate(executable: &Path) -> io::Result<()> {
-    let named = GATE.get_or_init(|| executable.to_owned());
-    if named == executable {
+    let named = GATE.get_or_init(|| Ok(executable.to_owned()));
+    if named.as_deref() == Ok(executable) {
         Ok(())
     } else {
         Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!(
                 "this process's gate is {}, not {}",
-                named.display(),
+                named
+                    .as_ref()
+                    .map_or_else(|reason| reason.clone(), |named| named.display().to_string()),
                 executable.display()
             ),
         ))
@@ -709,13 +716,22 @@ impl GatedCommand {
     /// fails when this process names no gate ([`dispatch_gate`], [`name_gate`]).
     pub fn new(program: impl AsRef<std::ffi::OsStr>) -> io::Result<Self> {
         use std::os::fd::AsRawFd as _;
-        let gate = GATE.get().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::NotFound,
-                "this process names no bound-command gate: the cowshed binary is its own, and a \
-                 program that links cowshed-core names one with name_gate",
-            )
-        })?;
+        let gate = match GATE.get() {
+            Some(Ok(gate)) => gate,
+            Some(Err(reason)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("this process has no bound-command gate: {reason}"),
+                ));
+            }
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "this process names no bound-command gate: the cowshed binary is its own, \
+                     and a program that links cowshed-core names one with name_gate",
+                ));
+            }
+        };
         let go = std::io::pipe()?;
         let report = std::io::pipe()?;
         let mut command = std::process::Command::new(gate);

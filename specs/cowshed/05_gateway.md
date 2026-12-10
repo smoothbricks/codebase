@@ -651,6 +651,30 @@ ahead changes, and every 90 s between (the land watchdog's cadence), from the ga
 waited once the turn is its own. `--gateway-socket <path>` names another gateway's queue than the host's, as for
 `disk-command`.
 
+**The bound command's gate.** A bound command starts as its asker's gate and becomes the command only once the asker has
+read the gateway's answer to its bind. The gate is the cowshed binary, answering the hidden verb `__bound-gate` first in
+its `main`, before anything else touches its environment or descriptors, as `__name-volume`, `__gateway-host` and
+`__land-after` are answered: `<cowshed> __bound-gate <go> <report> <program> [argument…]`. `<go>` and `<report>` are the
+numbers of the gate's ends of two pipes the asker opened, numbers the asker holds open, so no descriptor the command
+inherits can hold them and the gate takes none of a caller's (a `land-turn` command keeps its caller's descriptors). The
+asker writes one line to the go pipe once the gateway has bound the gate's pid; the gate reads it, closes the go end,
+marks the report end close-on-exec and execs `<program>` as found on the command's own `PATH`. The command keeps its
+argv, its whole environment and every descriptor it would inherit without a gate; its ignored signals stay ignored, and
+SIGPIPE is at its default, as a spawn leaves it. A gate whose go pipe ends unwritten (its bind refused or expired, or
+its asker gone) exits 125 without running anything. One whose exec fails writes the errno to the report pipe and exits
+127 when no such program exists, else 126, so the asker tells a command that never started from one that ran, and
+`land-turn` says its command did not start (exit 104). The gate is a binary, not a shell: `sh -c` runs a caller's
+`$BASH_ENV` and exported functions before its first line, `-p` rewrites an exported `SHELLOPTS`, every shell changes
+`SHLVL`, `_` or `PWD`, and dash and mksh take no descriptor above 9 in a redirection. The cowshed binary starts its
+gates as its own image, resolved once at startup through every link (`bin/cowshed`) to the content-named file it started
+from, so a gate runs the build that started it whatever an install repoints since. A program that links `cowshed-core`
+and is not the cowshed binary names its gate, once: `land_turn::name_gate(<absolute path>)`, first naming wins, a second
+name is refused. A Rust test of `cowshed-core` or `cowshed-cli` names the `cowshed-sandbox-exec` built from the same
+`cowshed-core`, which answers the verb too (04_sandbox.md, "The launcher"), and one of `cowshed-gateway` names
+`cowshed-gateway-gate`, a binary of that crate that Cargo builds for its tests and that is the gate and nothing else. A
+process that named none starts no bound command: building it fails with an error that says so, and nothing runs ungated
+in its place. No distribution carries either test gate.
+
 **Fencing, handoff snapshot and resume.** When an install waits for the turns ("The read fences the turns"), the gateway
 sends `{"turn":"fence"}` on every unfenced resumable ticket's connection (held and queued). The asker's `Turn` driver
 reads the connection continuously — even while a land runs a step such as `service.land` that does not poll `lost()` —

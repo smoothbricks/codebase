@@ -1505,13 +1505,14 @@ the gateway, and the same exit code 6 on a grant that intersects the deny set.
   the running image, so a launch runs the build that rendered its profile whatever has been installed, repointed or
   pruned since. Only a binary that answers the verb is given that launcher, so no other process ever starts its own
   image as one. A program that links `cowshed-core` and is not the cowshed binary (a Rust test binary is one) names the
-  `cowshed-sandbox-exec` built from the same `cowshed-core`, a binary of that crate whose `main` is the launcher and
-  nothing else and which takes the same command line without the verb: `sandbox::name_launcher(<absolute path>)`, first
-  naming wins, a second name is refused. A process that named none starts no sandboxed command: the launch fails with a
-  typed error (`LauncherError::Unnamed`, reported as a missing environment) that says so, and nothing runs unsandboxed
-  in its place. The Node addon names none and needs none: it links the capability client, and a program that links
-  cowshed as a library opens no project in-process (11_shell.md, Protocol), so its launches are the `cowshed` it starts.
-  No distribution carries `cowshed-sandbox-exec`.
+  `cowshed-sandbox-exec` built from the same `cowshed-core`, a binary of that crate whose `main` is the launcher and the
+  bound command's gate (05_gateway.md "The bound command's gate") and nothing else, and which takes the launcher's
+  command line without the verb: `sandbox::name_launcher(<absolute path>)`, first naming wins, a second name is refused.
+  A process that named none starts no sandboxed command: the launch fails with a typed error (`LauncherError::Unnamed`,
+  reported as a missing environment) that says so, and nothing runs unsandboxed in its place. The Node addon names none
+  and needs none: it links the capability client, and a program that links cowshed as a library opens no project
+  in-process (11_shell.md, Protocol), so its launches are the `cowshed` it starts. No distribution carries
+  `cowshed-sandbox-exec`.
 
   _Why not one shipped launcher for every process._ Measured 2026-11-21 on kernel 6.18: starting the 49.7 MB static
   cowshed as a launcher that refuses its command line takes 0.86 ms, a 0.4 MB static binary 0.76 ms, so a dedicated
