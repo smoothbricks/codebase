@@ -111,6 +111,8 @@ store_artifacts! {
     BuildVolumeRecord,
     /// `build/<id>.dmg.hold`: the lock its jobs hold.
     BuildVolumeHold,
+    /// `build/<id>.dmg.written`: the directory/ZFS build-volume write-instant mark.
+    BuildVolumeWritten,
     /// `build/.deleting/<id>.dmg`: a released build volume waiting for the gateway's cleanup.
     ReleasedBuildVolume,
     /// `build/.compacting/lock`: the seed compaction's one-at-a-time lock.
@@ -161,6 +163,7 @@ impl StoreArtifact {
             | Self::RetiredCaKey
             | Self::ExecTemp
             | Self::BuildVolumeHold
+            | Self::BuildVolumeWritten
             | Self::CompactionLock
             | Self::EarlierBackgroundRecord
             | Self::StagedGrants
@@ -311,6 +314,11 @@ fn build_file(name: &str) -> Option<StoreArtifact> {
         .is_some_and(crate::build_volume::is_image_name)
     {
         Some(StoreArtifact::BuildVolumeHold)
+    } else if name
+        .strip_suffix(crate::storage::directory::build_volumes::WRITTEN_SUFFIX)
+        .is_some_and(crate::build_volume::is_image_name)
+    {
+        Some(StoreArtifact::BuildVolumeWritten)
     } else {
         is_publication_temp(name).then_some(StoreArtifact::PublicationTemp)
     }

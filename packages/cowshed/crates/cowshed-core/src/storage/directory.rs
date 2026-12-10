@@ -24,7 +24,7 @@
 //! read-only mount or an extent map: those requests are refused with
 //! [`ApfsStorageError::Unsupported`], never answered with a success nothing backs.
 
-mod build_volumes;
+pub(crate) mod build_volumes;
 mod recovery;
 mod runtime_host;
 pub(crate) mod zfs;

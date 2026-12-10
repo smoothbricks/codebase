@@ -39,7 +39,7 @@ use cowshed_os::process::Holder;
 
 /// The record beside a build volume of the write instant it holds everything up to
 /// (`mark_seed_written`). It speaks only while the tree is unchanged since it was written.
-const WRITTEN_SUFFIX: &str = ".written";
+pub(crate) const WRITTEN_SUFFIX: &str = ".written";
 const WRITTEN_VERSION: u32 = 1;
 
 #[derive(Debug, Deserialize, Serialize)]

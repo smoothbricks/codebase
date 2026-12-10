@@ -30976,6 +30976,10 @@ mod terminal_project_cleanup_tests {
             StoreArtifact::BuildVolumeImage => file(&build.image(&volume)),
             StoreArtifact::BuildVolumeRecord => file(&build.record(&volume)),
             StoreArtifact::BuildVolumeHold => file(&build.hold_path(&volume)),
+            StoreArtifact::BuildVolumeWritten => file(&crate::metadata::append_suffix(
+                &build.image(&volume),
+                crate::storage::directory::build_volumes::WRITTEN_SUFFIX,
+            )),
             StoreArtifact::ReleasedBuildVolume => file(&build.released(&volume)),
             StoreArtifact::CompactionLock => file(
                 &build
