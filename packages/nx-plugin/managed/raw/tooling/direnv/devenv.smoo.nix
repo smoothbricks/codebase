@@ -607,10 +607,18 @@ in {
   # rather than maintained beside it — smoo's syncRootRuntimeVersions reads the
   # shell's Node major, so this line moves them.
   #
-  # Reading which version this resolves to: devenv.lock has TWO nixpkgs nodes and
-  # the obvious one is a decoy. `.nodes.nixpkgs` is not what `pkgs` is; the
-  # authoritative path is `.nodes.root.inputs.nixpkgs`, which indirects to
-  # `nixpkgs_2`.
+  # The patch release comes from the Go input's exact revision (`goPkgs`), not from
+  # the fleet nixpkgs, which locks 26.7.0. Below 26.8.0 Node's CommonJS resolver
+  # stops its realpath walk at the first path component it has cached whenever the
+  # process's last stat, of any file, was of a socket or a fifo (nodejs/node#51142,
+  # fixed in 26.8.0 by nodejs/node#65113), and returns the rest of the path
+  # unresolved. A cargo-zigbuild task closes its CPU sub-pool, which removes that
+  # pool's socket and jobserver fifo, and then loads Nx's native binding to read its
+  # Cargo resolution: the require stops at the isolated install's `node_modules/nx`
+  # symlink and finds no `@nx/nx-<platform>` package beside it. A bump of the fleet
+  # nixpkgs would move rustc and bun too; the Go input's release-26.05 revision
+  # carries 26.13.1, prebuilt for every system the fleet uses.
+  # `executors/cargo-zigbuild/executor.test.ts` holds the shell's Node to it.
   packages =
     [
       goPkgs.go_1_27
@@ -619,7 +627,7 @@ in {
       # both by checkout path inside the shell and from git hooks outside it.
       typecheckTsc
       typecheckTscSource
-      pkgs.nodejs_26
+      goPkgs.nodejs_26
       pkgs.binaryen
       # The managed Bun of the overlay above: shell entry, the git hooks and
       # every repository's `bun` commands run it.

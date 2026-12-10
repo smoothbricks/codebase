@@ -2788,6 +2788,16 @@ runners in turn, which waited 261, 473, 664 and 887 s for it, and the run took 2
   thread that served the run for the silence bound plus a heartbeat (20 s): the runner stays queued and is granted once
   the holder returns its token.
 
+  <a id="smoo/cowshed!n/a-closed-sub-pool-leaves-its-holder-whole"></a>**A closed sub-pool leaves its holder's process
+  whole.** A `cargo-zigbuild` task serves its grant the same way, to the Cargo it starts, and closes that sub-pool
+  before it reads its Cargo resolution in the same process, a read that loads Nx's native binding from the workspace.
+  Closing removes the sub-pool's socket and fifo, and nothing the holder resolves afterwards depends on it: the shell's
+  Node is one whose module resolution does not read the stat of whatever file the process stat'ed last. Node before
+  26.8.0 does (nodejs/node#51142): after a stat of a socket or a fifo its CommonJS resolver returns a path unresolved
+  past the first component it has cached, so `nx/src/native` loads from the `node_modules/nx` symlink of an isolated
+  install and finds no `@nx/nx-<platform>` package beside it. The plugin's `cargo-zigbuild/executor.test.ts` holds this
+  under the shell's Node, with the compiled modules Nx loads.
+
   The run's pool also charges memory, since leaves whose peaks together exceed the run's memory must not start side by
   side. Each leaf is charged its task's last recorded memory peak, and a leaf is granted only while the charged peaks of
   the leaves holding grants plus its own fit the run's memory: CPU tokens and memory are both required for a grant, and

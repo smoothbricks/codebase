@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'bun:test';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BUILD_INPUTS_FILE, type BuildInputRecord, cargoBuildInputs } from '@smoothbricks/build-inputs';
 import { outsideTreesTmpdir } from '@smoothbricks/cargo-retain/testing/outside-trees';
 import { createCpuPool } from '../bounded-exec/cpu-pool.js';
@@ -20,6 +21,8 @@ import {
 } from './executor.js';
 
 const MANIFEST = '/repo/packages/cowshed/crates/cowshed-cli/Cargo.toml';
+const PACKAGE_ROOT = fileURLToPath(new URL('../../..', import.meta.url));
+const WORKSPACE_ROOT = resolve(PACKAGE_ROOT, '../..');
 
 /** One `compiler-artifact` line in the shape cargo prints it, trimmed to stable fields. */
 function artifactLine(fields: {
@@ -290,4 +293,30 @@ describe('cargo-zigbuild executor', () => {
       await made.pool.close();
     }
   });
+
+  //#region smoo/cowshed!n/a-closed-sub-pool-leaves-its-holder-whole
+  it("leaves the executor able to load Nx's native binding once its CPU lease closes, under the shell's Node", () => {
+    // Nx forks the executor with the Node the shell puts on PATH, and the executor reads its Cargo resolution, which
+    // loads Nx's native binding from the workspace, in the process that just closed its sub-pool's socket and fifo.
+    // The child runs the compiled modules Nx loads, in that order.
+    const dist = (module: string): string => JSON.stringify(pathToFileURL(join(PACKAGE_ROOT, 'dist', module)).href);
+    const program = [
+      `import { createCpuPool } from ${dist('executors/bounded-exec/cpu-pool.js')};`,
+      `import { acquireZigbuildCpuPool } from ${dist('executors/cargo-zigbuild/executor.js')};`,
+      `import { loadWorkspaceNx } from ${dist('workspace-index.js')};`,
+      'const parent = await createCpuPool(2, new Promise(() => {}), null);',
+      'if (!parent.ok) throw new Error(parent.error);',
+      "const leased = await acquireZigbuildCpuPool({ ...parent.pool.environment }, 'cowshed:helper-bin-x64-linux');",
+      'if (!leased.ok) throw new Error(leased.error);',
+      'await leased.value.release();',
+      'try {',
+      `  process.stdout.write(String(loadWorkspaceNx(${JSON.stringify(WORKSPACE_ROOT)}, 'nx/src/native').IS_WASM));`,
+      '} finally {',
+      '  await parent.pool.close();',
+      '}',
+    ].join('\n');
+    const child = spawnSync('node', ['--input-type=module', '--eval', program], { encoding: 'utf8' });
+    expect({ status: child.status, stdout: child.stdout }, child.stderr).toEqual({ status: 0, stdout: 'false' });
+  });
+  //#endregion smoo/cowshed!n/a-closed-sub-pool-leaves-its-holder-whole
 });
