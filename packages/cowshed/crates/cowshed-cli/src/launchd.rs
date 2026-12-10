@@ -348,6 +348,12 @@ impl LaunchAgentTarget {
             .parent()
             .expect("validated plist paths always have a parent")
     }
+
+    /// The companion service target on platforms that split delegated cgroup ownership out of the
+    /// gateway unit (Linux `<label>-jobs.service`; `None` on macOS).
+    pub fn companion(&self) -> Option<Self> {
+        platform::companion_target(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -463,12 +469,13 @@ impl LaunchAgentSpec {
         executable: &HostStableExecutable,
         bun: &BunDirectory,
     ) -> Result<Self, LaunchdError> {
-        let environment = platform::gateway_environment(executable.home(), bun);
+        let label = namespace.launchd_label("gateway");
+        let environment = platform::gateway_environment(executable.home(), &label, bun);
         let mut spec = Self::assemble(
             executable.home(),
             &executable.gateway_host(),
             AgentDefinition {
-                label: namespace.launchd_label("gateway"),
+                label,
                 arguments: vec![
                     crate::gateway_host::VERB.into(),
                     executable
@@ -501,6 +508,12 @@ impl LaunchAgentSpec {
     /// The launchctl control target this definition installs, for `stop` and `status`.
     pub fn target(&self) -> &LaunchAgentTarget {
         &self.target
+    }
+
+    /// The companion service definition on platforms that split delegated cgroup ownership out of
+    /// the gateway unit (Linux `<label>-jobs.service`; `None` on macOS).
+    pub fn companion(&self) -> Option<Self> {
+        platform::companion_spec(self)
     }
 
     pub fn executable(&self) -> &Path {
