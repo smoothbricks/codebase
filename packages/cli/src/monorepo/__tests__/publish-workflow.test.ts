@@ -1011,7 +1011,13 @@ describe('publish workflow definition', () => {
     expect(native).toContain('  publish-on-linux:');
     expect(native).toContain('  publish-on-linux:\n    needs: [linux-release-candidate, macos-platform]');
     expect(linuxCandidate).not.toContain('needs:');
-    expect(macosPlatform).not.toContain('needs:');
+    // The legs restore the Nix store one job builds before them, under a deadline that is that build's alone.
+    expect(macosPlatform).toContain('    needs: [macos-devenv]');
+    const macosDevenv = native.slice(native.indexOf('  macos-devenv:'), native.indexOf('  linux-release-candidate:'));
+    expect(macosDevenv).toContain('  macos-devenv:\n    runs-on: macos-latest\n    timeout-minutes: 90');
+    expect(macosDevenv).toContain('          store-only: true');
+    expect(macosDevenv).not.toContain('needs:');
+    expect(macosDevenv).not.toContain('smoo release');
     expect(linuxCandidate).not.toContain('smoo release repair-pending');
     expect(linuxCandidate).toContain('smoo release version');
     expect(linuxCandidate).toContain('smoo github-ci nx-run-many --targets build --projects');

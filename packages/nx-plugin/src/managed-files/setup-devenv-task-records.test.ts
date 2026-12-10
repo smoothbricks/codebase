@@ -242,7 +242,7 @@ describe('matrix starting-push task records', () => {
 
 describe('the inputs that name the scope a run starts from', () => {
   test('the action declares them and hands them to the step that copies the records', () => {
-    expect(setupDevenvInputNames()).toEqual(['cache-scope', 'records-workflow', 'records-job']);
+    expect(setupDevenvInputNames()).toEqual(['cache-scope', 'records-workflow', 'records-job', 'store-only']);
     expect(locate?.get('env')).toMatchObject({
       CACHE_SCOPE: '${{ inputs.cache-scope || github.job }}',
       RECORDS_WORKFLOW: '${{ inputs.records-workflow }}',

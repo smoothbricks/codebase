@@ -938,7 +938,7 @@ defaults:
   run:
     working-directory: tooling/direnv
 
-jobs:
+jobs:${renderMacosDevenvJob(options)}
   linux-release-candidate:
 ${renderRunsOnLine(options.runsOn)}
     timeout-minutes: 90
@@ -1485,12 +1485,15 @@ function macosTestArchitecture(architectures: readonly string[]): string | undef
   return architectures.includes(MACOS_RUNNER_ARCHITECTURE) ? MACOS_RUNNER_ARCHITECTURE : architectures[0];
 }
 
+/** The macOS jobs' runner: smoo.github.macosRunsOn, or macos-latest. */
+function macosRunsOnLine(options: PublishWorkflowDefinitionOptions): string {
+  return options.macosRunsOn === undefined ? '    runs-on: macos-latest' : renderRunsOnLine(options.macosRunsOn);
+}
+
 function renderMacosJobHeaderLines(options: PublishWorkflowDefinitionOptions): string {
   if (options.platformProducer?.kind === 'linux-cross') return renderRunsOnLine(options.runsOn);
   const architectures = macosPlatformArchitectures(options);
-  const lines = [
-    options.macosRunsOn === undefined ? '    runs-on: macos-latest' : renderRunsOnLine(options.macosRunsOn),
-  ];
+  const lines = [macosRunsOnLine(options)];
   if (architectures.length >= 2) {
     lines.push(
       '    strategy:',
@@ -1501,6 +1504,69 @@ function renderMacosJobHeaderLines(options: PublishWorkflowDefinitionOptions): s
       `        arch: [${architectures.join(', ')}]`,
     );
   }
+  lines.push(`    needs: [${MACOS_DEVENV_JOB}]`);
+  return lines.join('\n');
+}
+
+const MACOS_DEVENV_JOB = 'macos-devenv';
+
+/**
+ * The job that makes sure the actions cache holds the macOS legs' Nix store before they start. The legs restore that
+ * store; without it each leg builds the shell's own derivations from source (scriptc and its runtimes, mbx, tsc), which
+ * no public substituter has. Measured on a cold store: 64 minutes of setup, leaving a leg about 25 minutes of its
+ * 90 before it was cancelled with nothing saved. Here the build has the whole deadline to itself, and the store is
+ * saved as soon as the shell exists. Every leg runs on the same runner image, so one store serves them all. When the
+ * cache already holds the store, the job only looks its key up. Empty when Linux cross-compiles the platform outputs.
+ */
+function renderMacosDevenvJob(options: PublishWorkflowDefinitionOptions): string {
+  if (options.platformProducer?.kind === 'linux-cross') return '';
+  let stepNumber = 3;
+  const lines = [
+    '',
+    `  ${MACOS_DEVENV_JOB}:`,
+    macosRunsOnLine(options),
+    '    timeout-minutes: 90',
+    '    permissions:',
+    '      contents: read',
+    '      id-token: none',
+    '    env:',
+    `      LMAO_GIT_REVISION: ${githubExpression('github.sha')}`,
+    `      GH_TOKEN: ${githubExpression('github.token')}${remoteCacheJobEnv(options, 'public')}${cargoCredentialsJobEnv(options)}${privateNpmInstallJobEnv(options)}`,
+    '    steps:',
+    '      # Step 1: GitHub adds "Set up job" automatically',
+    '      # Step 2',
+    '      - name: 📥 Checkout dispatch commit',
+    `        uses: ${githubActionPins.checkout.ref} # ${githubActionPins.checkout.version}`,
+    '        with:',
+    `          ref: ${githubExpression('github.sha')}`,
+    '          # The shell builds from this tree alone; no later step reads or writes a remote.',
+    '          persist-credentials: false',
+  ];
+  const cargoCredentials = cargoCredentialsStepLines(options);
+  if (cargoCredentials.length > 0) {
+    lines.push('', `      # Step ${stepNumber++}`, ...cargoCredentials);
+  }
+  const siblingSourceCheckouts = siblingSourceCheckoutStepLines(options);
+  if (siblingSourceCheckouts.length > 0) {
+    lines.push('', `      # Step ${stepNumber++}`, ...siblingSourceCheckouts);
+  }
+  lines.push(
+    '',
+    `      # Step ${stepNumber++}`,
+    '      - name: 🧱 Build the macOS Nix store',
+    '        id: setup',
+    ...setupDevenvUsesLines(),
+    `          cache-scope: ${MACOS_DEVENV_JOB}`,
+    '          store-only: true',
+    '',
+    `      # Step ${stepNumber}`,
+    '      - name: 🧹 Cleanup and cache Nix/devenv',
+    '        if: always()',
+    '        uses: ./.github/actions/save-nix-devenv',
+    '        with:',
+    `          devenv-cache-hit: ${githubExpression('steps.setup.outputs.devenv-cache-hit')}`,
+    '',
+  );
   return lines.join('\n');
 }
 

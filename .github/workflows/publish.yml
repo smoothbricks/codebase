@@ -33,6 +33,50 @@ defaults:
     working-directory: tooling/direnv
 
 jobs:
+  macos-devenv:
+    runs-on: macos-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: none
+    env:
+      LMAO_GIT_REVISION: ${{ github.sha }}
+      GH_TOKEN: ${{ github.token }}
+      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
+      NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN: ${{ secrets.NX_REMOTE_CACHE_TOKEN }}
+      MBX_REMOTE_URL: ${{ vars.MBX_REMOTE_SERVER }}
+      MBX_REMOTE_NAMESPACE: smoothbricks
+      # prettier-ignore
+      MBX_REMOTE_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.MBX_REMOTE_TOKEN || secrets.MBX_REMOTE_READ_TOKEN }}
+      # prettier-ignore
+      MBX_REMOTE_TRUST_WRITES: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    steps:
+      # Step 1: GitHub adds "Set up job" automatically
+      # Step 2
+      - name: 📥 Checkout dispatch commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          # The shell builds from this tree alone; no later step reads or writes a remote.
+          persist-credentials: false
+
+      # Step 3
+      - name: 🧱 Build the macOS Nix store
+        id: setup
+        uses: ./.github/actions/setup-devenv
+        with:
+          records-workflow: CI
+          records-job: main
+          cache-scope: macos-devenv
+          store-only: true
+
+      # Step 4
+      - name: 🧹 Cleanup and cache Nix/devenv
+        if: always()
+        uses: ./.github/actions/save-nix-devenv
+        with:
+          devenv-cache-hit: ${{ steps.setup.outputs.devenv-cache-hit }}
+
   linux-release-candidate:
     runs-on:
       ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
@@ -233,6 +277,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [arm64, x64]
+    needs: [macos-devenv]
     timeout-minutes: 90
     permissions:
       contents: read

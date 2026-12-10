@@ -4,6 +4,7 @@ description: >
   runner (eval SQLite + shell scripts). On host-nix runners (NIX_REMOTE=daemon + /var/cache/ci) skips Nix install and
   the store cache (host store). On ephemeral runners installs a single-user Nix and restores /nix itself from the
   actions cache: store paths and the Nix database come back as files, so no NAR is imported and no daemon is needed.
+  With store-only, a job only makes sure the store cache holds this shell, for the jobs that need it.
 
 inputs:
   cache-scope:
@@ -24,6 +25,14 @@ inputs:
     description: The job or cache-scope identity of that workflow. Blank means this job's cache scope.
     required: false
     default: ''
+  store-only:
+    description: >
+      'true' makes this job only make sure the Nix store cache holds this shell, so the jobs that need it restore it
+      instead of building it. On an ephemeral runner the job looks the store's key up first; when the cache holds it,
+      nothing else runs. Otherwise the job builds the shell and saves the store, under a deadline that is the build's
+      alone.
+    required: false
+    default: 'false'
 
 outputs:
   devenv-cache-hit:
@@ -353,14 +362,14 @@ runs:
           keep-env-derivations = true
 
     # The store itself, restored as files: /nix/store plus the Nix database,
-    # merged into the fresh install. The post phase collects garbage down to the
-    # live closure and saves when the primary key missed.
+    # merged into the fresh install. The save after the shell build collects
+    # garbage down to the live closure and saves when the primary key missed.
     #
     # CONTENT ONLY — never the Nix profiles. `~/.nix-profile` and
     # ~/.local/state/nix/profiles are mutable places whose whole job is to be
     # gcroots, and restoring a previous run's copies over a freshly installed
-    # single-user Nix de-roots the Nix binary that is currently running. The post
-    # phase then garbage-collects it and cache-nix-action's own `nix --version`
+    # single-user Nix de-roots the Nix binary that is currently running. The save
+    # then garbage-collects it and cache-nix-action's own `nix --version`
     # probe fails, at which point it skips the upload and still reports the step
     # as a success — so the store cache silently stops being written and every
     # later run pays a cold shell. Measured exactly that way: run 34371205556
@@ -389,20 +398,46 @@ runs:
     # relative path with no narHash: an overlay edit moved neither the lock nor
     # the key, so every later run got an exact hit on a stale store that was
     # never saved again. nix-v7 keeps the bare nix-v6- prefix of the old layout
-    # from restoring a store saved under this one.
-    - name: 🧊 Cache Nix store
-      id: nix-cache
+    # from restoring a store saved under this one. The lookup, the restore and
+    # the save below all read the key from this step.
+    - name: 🔑 Nix store key
+      id: nix-store-key
       if: steps.runner-kind.outputs.host != 'true'
-      uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+      shell: bash
+      env:
+        # prettier-ignore
+        RESTORE_PREFIX: ${{ runner.os }}-${{ runner.arch }}-nix-v7-${{ hashFiles('tooling/direnv/devenv.lock', 'tooling/direnv/devenv.yaml') }}-
+        # prettier-ignore
+        SHELL_FILES: ${{ hashFiles('tooling/direnv/devenv.nix', 'tooling/direnv/devenv.smoo.nix', 'tooling/direnv/nixpkgs-overlay/**') }}
+      run: |
+        echo "restore-prefix=$RESTORE_PREFIX" >> "$GITHUB_OUTPUT"
+        echo "primary=$RESTORE_PREFIX$SHELL_FILES" >> "$GITHUB_OUTPUT"
+
+    # A store-only job asks only whether the cache holds this shell's store. When
+    # it does, the lookup is the whole job: nothing is restored, and every step
+    # below is skipped. The steps below read its hit as their gate; in any other
+    # job the lookup does not run and its hit is empty.
+    - name: 🔎 Look up the Nix store
+      id: nix-store-lookup
+      if: steps.runner-kind.outputs.host != 'true' && inputs.store-only == 'true'
+      uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569 # v7
       with:
         paths: |
           /nix
           ~/.cache/nix
-        # prettier-ignore
-        primary-key: ${{ runner.os }}-${{ runner.arch }}-nix-v7-${{ hashFiles('tooling/direnv/devenv.lock', 'tooling/direnv/devenv.yaml') }}-${{ hashFiles('tooling/direnv/devenv.nix', 'tooling/direnv/devenv.smoo.nix', 'tooling/direnv/nixpkgs-overlay/**') }}
-        # prettier-ignore
-        restore-prefixes-first-match: ${{ runner.os }}-${{ runner.arch }}-nix-v7-${{ hashFiles('tooling/direnv/devenv.lock', 'tooling/direnv/devenv.yaml') }}-
-        gc-max-store-size: 1G
+        primary-key: ${{ steps.nix-store-key.outputs.primary }}
+        lookup-only: true
+
+    - name: 🧊 Restore Nix store
+      id: nix-cache
+      if: steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true'
+      uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+      with:
+        paths: |
+          /nix
+          ~/.cache/nix
+        primary-key: ${{ steps.nix-store-key.outputs.primary }}
+        restore-prefixes-first-match: ${{ steps.nix-store-key.outputs.restore-prefix }}
 
     # cache-nix-action unpacks through sudo, so the directory it creates on the
     # way to ~/.cache/nix, ~/.cache itself, belongs to root. Every later step runs
@@ -410,7 +445,7 @@ runs:
     # cargo-fetch stamp under ~/.cache/smoo) fails with EACCES. ~/.cache/nix inside
     # it stays the runner's.
     - name: 🏠 Give ~/.cache back to the runner
-      if: steps.runner-kind.outputs.host != 'true'
+      if: steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true'
       shell: bash
       run: |
         mkdir -p "$HOME/.cache"
@@ -423,7 +458,7 @@ runs:
         fi
 
     - name: ⚡ Enable Cachix
-      if: steps.runner-kind.outputs.host != 'true'
+      if: steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true'
       uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
       with:
         name: devenv
@@ -436,6 +471,7 @@ runs:
     # no profiles, and only a store saved from the same pins (devenv.lock,
     # devenv.yaml).
     - name: 🧰 Install devenv
+      if: steps.nix-store-lookup.outputs.hit-primary-key != 'true'
       shell: bash
       working-directory: ${{ env.DEVENV_WORKDIR }}/tooling/direnv
       env:
@@ -445,28 +481,52 @@ runs:
     # node_modules + ttsc plugin binaries: GH Actions cache on ephemeral runners.
     # Host runners keep those under the /var/cache/ci bind (bun / ttsc env).
     - name: 📦 Cache node_modules
-      if: steps.runner-kind.outputs.host != 'true'
+      if: steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true'
       uses: ./.github/actions/cache-node-modules
 
     # Only the restore is here: save-nix-devenv saves the plugins when the job ends, after the tasks that run later
     # have compiled theirs too.
     - name: 🧊 Cache ttsc plugins
-      if: steps.runner-kind.outputs.host != 'true'
+      if: steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true'
       uses: ./.github/actions/cache-ttsc-plugins
 
     - name: 🐚 Build devenv shell
+      if: steps.nix-store-lookup.outputs.hit-primary-key != 'true'
       shell: bash
       working-directory: ${{ env.DEVENV_WORKDIR }}/tooling/direnv
       env:
         SMOO_ROOT_BUILD_INPUTS: ${{ steps.runner-kind.outputs.host != 'true' }}
       run: ./github-actions-bootstrap.sh build-shell
+    # Saved as soon as the shell is built, whatever the rest of the job does.
+    # The combined cache-nix-action saved in its post phase, which runs only
+    # after a green job (post-if: success()), so a job that went red or hit its
+    # timeout after a cold build never saved the store it built, and every later
+    # run built it from source again. Measured on Publish run 48616467200: each
+    # macOS leg spent 64 minutes in this setup, 55 of them compiling the shell's
+    # own derivations one after another (scriptc's four runtimes 35 min, mbx and
+    # its crates 9, tsc 3.5, coreutils-tee 3.7, scriptc 2), and was cancelled at
+    # its timeout before any save. The save looks the key up first and does
+    # nothing when another job already saved it.
+    - name: 🧊 Save Nix store
+      if: >-
+        steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true' &&
+        steps.nix-cache.outputs.hit-primary-key != 'true'
+      uses: nix-community/cache-nix-action/save@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+      with:
+        paths: |
+          /nix
+          ~/.cache/nix
+        primary-key: ${{ steps.nix-store-key.outputs.primary }}
+        gc-max-store-size: 1G
 
     # smoo.mbxRemote: the job env names the mbx remote cache, and Cargo reaches it only through mbx's Cargo shim, so the
     # shim goes first on PATH for every later step. mbx setup runs under a scratch HOME, where Linux's XDG_DATA_HOME and
     # macOS's Application Support name the same directory, so it writes none of the runner's editor or mise
     # configuration and the shim's path is known rather than parsed from its output. The shim records the shell's mbx.
     - name: 🦀 Route Cargo through mbx
-      if: env.MBX_REMOTE_URL != '' && hashFiles('Cargo.lock') != ''
+      if: >-
+        steps.nix-store-lookup.outputs.hit-primary-key != 'true' && env.MBX_REMOTE_URL != '' && hashFiles('Cargo.lock')
+        != ''
       shell: bash
       run: |
         if ! mbx=$(command -v mbx); then
