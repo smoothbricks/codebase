@@ -132,7 +132,7 @@ import {
   timingsSuiteInputs,
 } from './test-timings.js';
 import { assertUpstreamBasePrecondition } from './test-walk-policy.js';
-import { GIT_FORMAT_STAGED_FILE, readTidyHookPatterns } from './tidy-sources.js';
+import { readTidyHookPatterns, tidyPatternsInput } from './tidy-sources.js';
 import {
   nativeToolCommand,
   nativeToolDependsOn,
@@ -2661,7 +2661,7 @@ async function createProjectTargets(
           `{workspaceRoot}/${name}`,
           `{projectRoot}/${name}`,
         ]),
-        ...(runsTidy ? [`{workspaceRoot}/${GIT_FORMAT_STAGED_FILE}`, TIDY_INPUT] : []),
+        ...(runsTidy ? [tidyPatternsInput(), TIDY_INPUT] : []),
         ...(eslint?.configImports ?? []).map((path) => `{workspaceRoot}/${path}`),
         // Every path a typed config of this project can have, whether or not a file is there: one added or removed
         // re-keys the lint, and a sibling project's keys nothing here. Then what the selected one loads.

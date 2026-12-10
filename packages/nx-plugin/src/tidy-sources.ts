@@ -3,11 +3,24 @@ import { join, posix } from 'node:path';
 import { minimatch } from 'minimatch';
 import { parse as parseYaml } from 'yaml';
 import { TIDY_SOURCES_TOKEN } from './executors/all-verdicts/schema.js';
-import { shellWord } from './runtime-input.js';
+import { runtimeInput, shellWord } from './runtime-input.js';
 import { freshIndexedFiles } from './workspace-index.js';
 
 /** The commit-hook config that owns which workspace files tidy formats and excludes. */
 export const GIT_FORMAT_STAGED_FILE = '.git-format-staged.yml';
+
+/**
+ * What an inferred tidy `lint` reads of {@link GIT_FORMAT_STAGED_FILE}, as an Nx runtime input: the
+ * `formatters.tidy.patterns` {@link readTidyHookPatterns} returns (`null` when absent), which select the files the
+ * check verifies. The tidy binary reads none of the file, and a repository's other tables in it (its own gates,
+ * readers, other formatters) are no lint's input, so hashing the whole file re-keyed every lint on edits none reads.
+ */
+export const TIDY_PATTERNS_COMMAND = 'node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-tidy-patterns.js';
+
+/** The runtime input of the tidy patterns an inferred `lint` checks by, a fresh value for each caller. */
+export function tidyPatternsInput(): { runtime: string } {
+  return runtimeInput(TIDY_PATTERNS_COMMAND);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);

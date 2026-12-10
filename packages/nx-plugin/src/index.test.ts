@@ -51,6 +51,7 @@ import {
 } from './index.js';
 import { scriptcVersionInput, shellWord } from './runtime-input.js';
 import { bunTestFileNamesInput } from './test-timings.js';
+import { GIT_FORMAT_STAGED_FILE, tidyPatternsInput } from './tidy-sources.js';
 import { nativeToolDependsOn, resolveNativeTools } from './tool-bins.js';
 import { isRecord } from './type-guards.js';
 import { applyWorkspaceConfig, isTestRunnerTargetName, RELEASE_CONFIGURATION } from './workspace-config-policy.js';
@@ -2387,6 +2388,9 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(rustLint.dependsOn).toEqual(['cargo-lint']);
       expect(rustLint.options?.commands).toEqual([tidy]);
       expect(rust.lint?.inputs).toContainEqual({ env: 'SMOO_TIDY' });
+      // Keyed on the tidy patterns it reads, never on the whole hook file a repository's other tables share.
+      expect(rust.lint?.inputs).toContainEqual(tidyPatternsInput());
+      expect(rust.lint?.inputs).not.toContain(`{workspaceRoot}/${GIT_FORMAT_STAGED_FILE}`);
       expect(rust.lint?.inputs).not.toContainEqual({ env: 'SMOO_LINT_BUN' });
 
       // A JavaScript source gives a project its ESLint command the moment the graph sees it, with no tsconfig to

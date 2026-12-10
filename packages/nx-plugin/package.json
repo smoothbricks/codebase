@@ -376,6 +376,7 @@
     "smoo-nx-root-ignore-scope": "./dist/bin/smoo-nx-root-ignore-scope.js",
     "smoo-nx-runtime-input-runs": "./dist/bin/smoo-nx-runtime-input-runs.js",
     "smoo-nx-runtime-inputs": "./dist/bin/smoo-nx-runtime-inputs.js",
+    "smoo-nx-tidy-patterns": "./dist/bin/smoo-nx-tidy-patterns.js",
     "smoo-nx-tsconfig-inputs": "./dist/bin/smoo-nx-tsconfig-inputs.js"
   },
   "generators": "./generators.json",
