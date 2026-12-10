@@ -578,18 +578,23 @@ static GATE: std::sync::OnceLock<Result<PathBuf, String>> = std::sync::OnceLock:
 
 /// Run this process as a bound command's gate when its arguments name one: `Some` exit code of a
 /// gate that ended without running its command (one that runs it becomes the command and never
-/// returns), `None` when this process is no gate, which then starts its gates as its own image.
-/// The binary answers this first, before anything else touches its environment or descriptors.
+/// returns), `None` when this process is no gate, which then names its own image as its gate
+/// ([`name_gate`]), resolved once through every link to the file it started from (`bin/cowshed`
+/// names a content-named build), so its gates run the build that started it. The binary answers
+/// this first, before anything else touches its environment or descriptors.
 pub fn dispatch_gate() -> Option<i32> {
     let mut arguments = std::env::args_os().skip(1);
     if arguments.next().is_some_and(|verb| verb == GATE_VERB) {
         return Some(gate_main(arguments));
     }
-    let _ = GATE.set(
-        std::env::current_exe()
-            .and_then(std::fs::canonicalize)
-            .map_err(|error| format!("cannot resolve this executable's file: {error}")),
-    );
+    let named = match std::env::current_exe().and_then(std::fs::canonicalize) {
+        Ok(own) => name_gate(&own).map_err(|error| error.to_string()),
+        Err(error) => Err(format!("cannot resolve this executable's file: {error}")),
+    };
+    // A naming this one lost to keeps the first; an image that cannot be resolved is kept as why.
+    if let Err(reason) = named {
+        let _ = GATE.set(Err(reason));
+    }
     None
 }
 

@@ -665,15 +665,16 @@ its asker gone) exits 125 without running anything. One whose exec fails writes 
 127 when no such program exists, else 126, so the asker tells a command that never started from one that ran, and
 `land-turn` says its command did not start (exit 104). The gate is a binary, not a shell: `sh -c` runs a caller's
 `$BASH_ENV` and exported functions before its first line, `-p` rewrites an exported `SHELLOPTS`, every shell changes
-`SHLVL`, `_` or `PWD`, and dash and mksh take no descriptor above 9 in a redirection. The cowshed binary starts its
-gates as its own image, resolved once at startup through every link (`bin/cowshed`) to the content-named file it started
-from, so a gate runs the build that started it whatever an install repoints since. A program that links `cowshed-core`
-and is not the cowshed binary names its gate, once: `land_turn::name_gate(<absolute path>)`, first naming wins, a second
-name is refused. A Rust test of `cowshed-core` or `cowshed-cli` names the `cowshed-sandbox-exec` built from the same
-`cowshed-core`, which answers the verb too (04_sandbox.md, "The launcher"), and one of `cowshed-gateway` names
-`cowshed-gateway-gate`, a binary of that crate that Cargo builds for its tests and that is the gate and nothing else. A
-process that named none starts no bound command: building it fails with an error that says so, and nothing runs ungated
-in its place. No distribution carries either test gate.
+`SHLVL`, `_` or `PWD`, and dash and mksh take no descriptor above 9 in a redirection. Every process names its gate once,
+through `land_turn::name_gate(<absolute path>)`, first naming wins, a second name is refused. The cowshed binary names,
+in `dispatch_gate`, its own image, resolved once at startup through every link (`bin/cowshed`) to the content-named file
+it started from, so a gate runs the build that started it whatever an install repoints since. A program that links
+`cowshed-core` and is not the cowshed binary names another, built from the same `cowshed-core`. A Rust test of
+`cowshed-core` or `cowshed-cli` names the `cowshed-sandbox-exec` built from the same `cowshed-core`, which answers the
+verb too (04_sandbox.md, "The launcher"), and one of `cowshed-gateway` names `cowshed-gateway-gate`, a binary of that
+crate that Cargo builds for its tests and that is the gate and nothing else. A process that named none starts no bound
+command: building it fails with an error that says so, and nothing runs ungated in its place. No distribution carries
+either test gate.
 
 **Fencing, handoff snapshot and resume.** When an install waits for the turns ("The read fences the turns"), the gateway
 sends `{"turn":"fence"}` on every unfenced resumable ticket's connection (held and queued). The asker's `Turn` driver
