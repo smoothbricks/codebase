@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, sep } from 'node:path';
 import {
+  type ParseConfigHost,
   type ParsedCommandLine,
   parseJsonConfigFileContent,
   readConfigFile,
@@ -39,9 +40,84 @@ export interface EslintSources {
  * graph construction dies reading `sys.readFile`. The plugin declares TypeScript 6, whose
  * `sys` this uses, so the resolution is the one this package's manifest promises.
  */
-function readDeclaration(declaration: string): ParsedCommandLine {
-  const readResult = readConfigFile(declaration, typescriptSys.readFile);
-  return parseJsonConfigFileContent(readResult.config, typescriptSys, dirname(declaration));
+/** Per-graph-pass cache shared across every project's `eslintSources` lookup. */
+export interface EslintSourcesCache {
+  readonly bySourcePrefix: ReadonlyMap<string, readonly string[]>;
+  readonly host: ParseConfigHost;
+}
+
+/**
+ * Pre-bucket indexed source paths by `src/` prefix (O(N) once per graph instead of O(projects * N))
+ * and share a memoized TypeScript `ParseConfigHost` across every project's tsconfig reads.
+ */
+export function createEslintSourcesCache(indexed: ReadonlySet<string>): EslintSourcesCache {
+  const bySourcePrefix = new Map<string, string[]>();
+  const addToPrefix = (prefix: string, path: string): void => {
+    const rest = path.slice(prefix.length);
+    if (rest.split('/').slice(0, -1).some(isNonSourceDirectory)) return;
+    let bucket = bySourcePrefix.get(prefix);
+    if (bucket === undefined) {
+      bucket = [];
+      bySourcePrefix.set(prefix, bucket);
+    }
+    bucket.push(path);
+  };
+  for (const path of indexed) {
+    if (path.startsWith('src/')) {
+      addToPrefix('src/', path);
+    }
+    let searchFrom = 0;
+    for (;;) {
+      const idx = path.indexOf('/src/', searchFrom);
+      if (idx < 0) break;
+      addToPrefix(path.slice(0, idx + 5), path);
+      searchFrom = idx + 5;
+    }
+  }
+
+  const fileExistsCache = new Map<string, boolean>();
+  const readFileCache = new Map<string, string | undefined>();
+  const readDirCache = new Map<string, readonly string[]>();
+
+  const host: ParseConfigHost = {
+    useCaseSensitiveFileNames: typescriptSys.useCaseSensitiveFileNames,
+    fileExists(path: string): boolean {
+      let cached = fileExistsCache.get(path);
+      if (cached === undefined) {
+        cached = typescriptSys.fileExists(path);
+        fileExistsCache.set(path, cached);
+      }
+      return cached;
+    },
+    readFile(path: string): string | undefined {
+      if (readFileCache.has(path)) return readFileCache.get(path);
+      const text = typescriptSys.readFile(path);
+      readFileCache.set(path, text);
+      return text;
+    },
+    readDirectory(
+      rootDir: string,
+      extensions: readonly string[],
+      excludes: readonly string[] | undefined,
+      includes: readonly string[],
+      depth?: number,
+    ): readonly string[] {
+      const key = `${rootDir}\0${extensions.join(',')}\0${excludes?.join(',') ?? ''}\0${includes.join(',')}\0${depth ?? ''}`;
+      let cached = readDirCache.get(key);
+      if (cached === undefined) {
+        cached = typescriptSys.readDirectory(rootDir, extensions, excludes, includes, depth);
+        readDirCache.set(key, cached);
+      }
+      return cached;
+    },
+  };
+
+  return { bySourcePrefix, host };
+}
+
+function readDeclaration(declaration: string, host: ParseConfigHost = typescriptSys): ParsedCommandLine {
+  const readResult = readConfigFile(declaration, (path) => host.readFile(path));
+  return parseJsonConfigFileContent(readResult.config, host, dirname(declaration));
 }
 
 /** The workspace-relative POSIX path of `absolute`, or null when it lies outside the workspace. */
@@ -74,15 +150,26 @@ function walkedInput({ directory, recursive }: WalkedDirectory): string {
  * not ESLint's. Which index `indexed` comes from is the caller's: the graph's to describe a project, the filesystem's
  * now to run ESLint on it.
  */
-export function eslintSources(workspaceRoot: string, projectRoot: string, indexed: ReadonlySet<string>): EslintSources {
+export function eslintSources(
+  workspaceRoot: string,
+  projectRoot: string,
+  indexed: ReadonlySet<string>,
+  cache?: EslintSourcesCache,
+): EslintSources {
   const files = new Set<string>();
   const sourcePrefix = projectRoot === '.' ? 'src/' : `${posix.normalize(projectRoot)}/src/`;
-  for (const path of indexed) {
-    if (
-      path.startsWith(sourcePrefix) &&
-      !path.slice(sourcePrefix.length).split('/').slice(0, -1).some(isNonSourceDirectory)
-    ) {
+  if (cache !== undefined) {
+    for (const path of cache.bySourcePrefix.get(sourcePrefix) ?? []) {
       files.add(path);
+    }
+  } else {
+    for (const path of indexed) {
+      if (
+        path.startsWith(sourcePrefix) &&
+        !path.slice(sourcePrefix.length).split('/').slice(0, -1).some(isNonSourceDirectory)
+      ) {
+        files.add(path);
+      }
     }
   }
   const inputs: string[] = [];
@@ -99,7 +186,7 @@ export function eslintSources(workspaceRoot: string, projectRoot: string, indexe
     // A program can live anywhere the declaration selects, not just src.
     // Use the compiler's file set and the existing declaration-chain hasher,
     // so inherited includes and files outside this project keep their keys.
-    const program = readDeclaration(declaration);
+    const program = readDeclaration(declaration, cache?.host);
     const errors = program.errors.filter(({ code }) => code !== NO_INPUTS_FOUND);
     if (errors.length > 0) {
       throw new Error(

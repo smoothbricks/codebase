@@ -12,6 +12,7 @@ import {
   compiledInFiles,
   dependencyClosure,
   HASH_SKIPPED_DIRECTORIES,
+  hydrateIncludeScans,
   type LocalCargoPackage,
   readCargoResolve,
   retainIncludeScans,
@@ -172,6 +173,7 @@ export interface CargoClosureSource {
 export async function indexedCargoSources(workspaceRoot: string): Promise<CargoSourceIndex> {
   const [root, files] = await Promise.all([realpath(workspaceRoot), indexedFileData(workspaceRoot)]);
   const index = cargoSourceIndex(root, files);
+  hydrateIncludeScans(workspaceRoot, index);
   retainIncludeScans(index);
   return index;
 }

@@ -52,6 +52,7 @@ import {
 } from './cargo-closure-input.js';
 import { cargoFetchCommand, cargoFetchedInput } from './cargo-fetched-input.js';
 import { CARGO_PRODUCER_METADATA, postTasksExecution as postCargoRetention } from './cargo-retention-hook.js';
+import { persistIncludeScans } from './cargo-source-hash.js';
 import { readCargoTestGeneratedInputs } from './cargo-test-generated-inputs.js';
 import {
   CARGO_TOOLCHAIN_NAMED_INPUT,
@@ -95,7 +96,12 @@ import {
 import { type DependencyManifest, directDependencyManifests } from './dependency-manifests.js';
 import { eslintConfigClosure } from './eslint-config-closure.js';
 import type { EslintFileSet } from './eslint-file-set.js';
-import { ESLINT_SOURCES_GLOB, eslintSources } from './eslint-sources.js';
+import {
+  createEslintSourcesCache,
+  ESLINT_SOURCES_GLOB,
+  eslintSources,
+  type EslintSourcesCache,
+} from './eslint-sources.js';
 import {
   ALL_VERDICTS_EXECUTOR,
   type AllVerdictsOptions,
@@ -298,15 +304,20 @@ const NODE_MODULES_SEGMENT = /(?:^|\/)node_modules(?:\/|$)/;
  * which is the silence above. The ancestors this cannot name as a fileset are
  * the two kinds Nx has no fileset for; see {@link configChainInput}.
  */
-function typescriptConfigChainInputs(configPaths: readonly string[], workspaceRoot: string): TypescriptConfigChain {
+function typescriptConfigChainInputs(
+  configPaths: readonly string[],
+  workspaceRoot: string,
+  parsedConfigs?: Map<string, unknown>,
+): TypescriptConfigChain {
   const chain: TypescriptConfigChainParts = {
     inputs: new Set([WORKSPACE_TSCONFIG_BASE_INPUT]),
     extendsLoads: [],
     transformLoads: [],
   };
   const walked = new Set<string>();
+  const cache = parsedConfigs ?? new Map<string, unknown>();
   for (const configPath of configPaths) {
-    addTypescriptConfigAncestors(configPath, workspaceRoot, chain, walked);
+    addTypescriptConfigAncestors(configPath, workspaceRoot, chain, walked, cache);
   }
   return { inputs: [...chain.inputs], extendsLoads: chain.extendsLoads, transformLoads: chain.transformLoads };
 }
@@ -328,8 +339,14 @@ interface TypescriptConfigChainParts {
 }
 
 /** The bare transform plugin specifiers one config names (`compilerOptions.plugins[].transform`). */
-function typescriptTransforms(configPath: string): string[] {
+function readCachedTsconfig(configPath: string, cache: Map<string, unknown>): unknown {
+  if (cache.has(configPath)) return cache.get(configPath);
   const config: unknown = readJsonFile(configPath, { expectComments: true });
+  cache.set(configPath, config);
+  return config;
+}
+
+function typescriptTransforms(config: unknown): string[] {
   if (!isRecord(config) || !isRecord(config.compilerOptions) || !Array.isArray(config.compilerOptions.plugins)) {
     return [];
   }
@@ -355,14 +372,16 @@ function addTypescriptConfigAncestors(
   workspaceRoot: string,
   chain: TypescriptConfigChainParts,
   walked: Set<string>,
+  parsedConfigs: Map<string, unknown>,
 ): void {
   if (walked.has(configPath)) return;
   walked.add(configPath);
   const directory = relative(workspaceRoot, dirname(configPath)).replaceAll('\\', '/') || '.';
-  for (const transform of typescriptTransforms(configPath)) {
+  const config = readCachedTsconfig(configPath, parsedConfigs);
+  for (const transform of typescriptTransforms(config)) {
     chain.transformLoads.push({ directory, name: specifierPackage(transform) });
   }
-  for (const specifier of typescriptConfigExtends(configPath)) {
+  for (const specifier of typescriptConfigExtends(configPath, config)) {
     const ancestor = resolveTypescriptConfigExtends(specifier, configPath);
     const input = configChainInput(ancestor, configPath, workspaceRoot);
     if (input === null) {
@@ -370,13 +389,12 @@ function addTypescriptConfigAncestors(
       continue;
     }
     chain.inputs.add(input);
-    addTypescriptConfigAncestors(ancestor.path, workspaceRoot, chain, walked);
+    addTypescriptConfigAncestors(ancestor.path, workspaceRoot, chain, walked, parsedConfigs);
   }
 }
 
 /** What one config extends: a single specifier, or the ordered list TypeScript 5.0 added. */
-function typescriptConfigExtends(configPath: string): string[] {
-  const config: unknown = readJsonFile(configPath, { expectComments: true });
+function typescriptConfigExtends(configPath: string, config: unknown): string[] {
   if (!isRecord(config)) throw new Error(`${configPath} is not a TypeScript configuration object`);
   const extended = config.extends;
   if (extended === undefined) return [];
@@ -565,6 +583,8 @@ interface EslintWorkspace {
   readonly typedConfigs: Map<string, TypedEslintConfig | null>;
   /** Nearest existing `tsconfig.json` at or above each directory asked about, workspace-relative, or `null` for none. */
   readonly nearestTsconfigs: Map<string, string | null>;
+  /** Pre-bucketed `src/` file index and memoized TypeScript config host shared across this pass. */
+  readonly sourcesCache: EslintSourcesCache;
 }
 
 /**
@@ -592,13 +612,15 @@ async function eslintWorkspace(workspaceRoot: string): Promise<EslintWorkspace |
   if (configs.length === 0) return null;
   const indexed = new Set(await globIndexedFiles(workspaceRoot, [ESLINT_SOURCES_GLOB, '**/*.json']));
   const closure = eslintConfigClosure(workspaceRoot, configs, indexed);
+  const sources = new Set([...indexed].filter((path) => !path.endsWith('.json')));
   return {
     indexed,
-    sources: new Set([...indexed].filter((path) => !path.endsWith('.json'))),
+    sources,
     configImports: closure.files,
     configScopes: bunLoadScopes(workspaceRoot, closure.packageLoads),
     typedConfigs: new Map(),
     nearestTsconfigs: new Map(),
+    sourcesCache: createEslintSourcesCache(sources),
   };
 }
 
@@ -676,6 +698,7 @@ function lintTsconfigInputs(
   projectRoot: string,
   workspaceRoot: string,
   eslint: EslintWorkspace,
+  parsedTsconfigs: Map<string, unknown>,
 ): string[] {
   const candidates = new Set<string>();
   const resolvedConfigs = new Set<string>();
@@ -695,16 +718,25 @@ function lintTsconfigInputs(
   }
   const sortedCandidates = [...candidates].sort();
   if (resolvedConfigs.size === 0) return sortedCandidates;
-  const chainInputs = typescriptConfigChainInputs([...resolvedConfigs], workspaceRoot).inputs.filter(
+  const chainInputs = typescriptConfigChainInputs([...resolvedConfigs], workspaceRoot, parsedTsconfigs).inputs.filter(
     (input) => !candidates.has(input),
   );
   return [...sortedCandidates, ...chainInputs];
+}
+
+type TidyLintMode = 'none' | 'token' | 'project';
+
+function resolveTidyLintMode(workspaceRoot: string): TidyLintMode {
+  if (!TIDY_CONFIG_FILES.some((name) => existsSync(join(workspaceRoot, name)))) return 'none';
+  return readTidyHookPatterns(workspaceRoot) !== null ? 'token' : 'project';
 }
 
 function projectLintCommands(
   projectRoot: string,
   workspaceRoot: string,
   eslint: EslintWorkspace | null,
+  tidyMode: TidyLintMode,
+  parsedTsconfigs: Map<string, unknown>,
 ): {
   commands: string[];
   inputs: string[];
@@ -722,9 +754,9 @@ function projectLintCommands(
   let runsTidy = false;
   let usesTidyToken = false;
   const quote = (path: string) => `'${path.replaceAll("'", "'\"'\"'")}'`;
-  if (TIDY_CONFIG_FILES.some((name) => existsSync(join(workspaceRoot, name)))) {
+  if (tidyMode !== 'none') {
     runsTidy = true;
-    if (readTidyHookPatterns(workspaceRoot) !== null) {
+    if (tidyMode === 'token') {
       usesTidyToken = true;
       commands.push(tidyCommand(`check --skip-unknown ${TIDY_SOURCES_TOKEN}`));
     } else {
@@ -732,7 +764,7 @@ function projectLintCommands(
     }
   }
   if (eslint !== null) {
-    const sources = eslintSources(workspaceRoot, projectRoot, eslint.sources);
+    const sources = eslintSources(workspaceRoot, projectRoot, eslint.sources, eslint.sourcesCache);
     inputs.push(...sources.inputs);
     // The commands name no file: a graph the daemon serves past a deletion or an addition would hand the linter a
     // pattern no file matches, or leave a new file unlinted. The all-verdicts executor resolves the token when it runs,
@@ -747,7 +779,7 @@ function projectLintCommands(
         files: sources.files,
       };
       commands.push(eslintFileSet.command);
-      tsconfigInputs = lintTsconfigInputs(eslintFileSet.files, projectRoot, workspaceRoot, eslint);
+      tsconfigInputs = lintTsconfigInputs(eslintFileSet.files, projectRoot, workspaceRoot, eslint, parsedTsconfigs);
       // The sources include files no typed block matches, which ESLint would otherwise warn it ignored.
       typed = nearestTypedConfig(workspaceRoot, projectRoot, eslint);
       if (typed !== null) {
@@ -1399,6 +1431,8 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
       throw new AggregateCreateNodesError([[null, error instanceof Error ? error : new Error(String(error))]], results);
     }
     const versionless = versionlessManifestPolicy(context);
+    const tidyMode = resolveTidyLintMode(context.workspaceRoot);
+    const parsedTsconfigs = new Map<string, unknown>();
 
     await Promise.all(
       projectConfigurationFiles.map(async (packageJsonPath) => {
@@ -1423,6 +1457,8 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
               cargoWorkspaces,
               eslint,
               versionless,
+              tidyMode,
+              parsedTsconfigs,
             ),
           ]);
         } catch (error) {
@@ -1444,6 +1480,9 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
         const [file, result] = rootResult;
         results[rootIndex] = [file, { ...result, externalNodes: { ...lockfileNodes, ...result.externalNodes } }];
       }
+    }
+    if (cargoWorkspaces.length > 0) {
+      persistIncludeScans(context.workspaceRoot);
     }
     if (errors.length > 0) {
       throw new AggregateCreateNodesError(errors, results);
@@ -1822,6 +1861,8 @@ async function createProjectTargets(
   cargoWorkspaces: readonly CargoWorkspace[],
   eslint: EslintWorkspace | null,
   versionless: VersionlessManifestPolicy | null,
+  tidyMode: TidyLintMode,
+  parsedTsconfigs: Map<string, unknown>,
 ) {
   const projectRoot = dirname(packageJsonPath);
   const absoluteProjectRoot = join(workspaceRoot, projectRoot);
@@ -1881,6 +1922,7 @@ async function createProjectTargets(
   const typescriptConfigChain = typescriptConfigChainInputs(
     [...(hasLibTsconfig ? [libTsconfigPath] : []), ...(hasTestTsconfig ? [testTsconfigPath] : [])],
     workspaceRoot,
+    parsedTsconfigs,
   );
   // The packages a TypeScript task loads by name beyond its sources' imports, each keyed by the lock scope that
   // declares it where it loads (bun-lock-scope.ts): the project's own node keys its own declarations, and a root
@@ -2640,7 +2682,7 @@ async function createProjectTargets(
     typed: typedLint,
     runsTidy,
     usesTidyToken,
-  } = projectLintCommands(projectRoot, workspaceRoot, eslint);
+  } = projectLintCommands(projectRoot, workspaceRoot, eslint, tidyMode, parsedTsconfigs);
   // The typed ESLint pass runs from the root's node_modules/.bin, and each linter loads the packages its
   // configs name; the jiti that reads a TypeScript config's loads is ESLint's.
   const runsEslint = eslintFileSet !== null;

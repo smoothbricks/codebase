@@ -5,10 +5,14 @@ import {
   accessSync,
   constants,
   existsSync,
+  mkdirSync,
   readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
+  rmSync,
   statSync,
+  writeFileSync,
   writeSync,
 } from 'node:fs';
 import { lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -33,7 +37,8 @@ import { workspaceDataDirectoryForWorkspace } from 'nx/src/utils/cache-directory
 import { CARGO_TOOLCHAIN_PIN_INPUTS } from './cargo-toolchain-policy.js';
 import { describeTeardown, killProcessGroupNow, TEARDOWN_PATIENCE } from './process-group.js';
 import { rustTokens } from './rust-tokens.js';
-import { loadWorkspaceNx } from './workspace-index.js';
+import { isRecord } from './type-guards.js';
+import { indexDataDirectory, loadWorkspaceNx } from './workspace-index.js';
 
 const cargoResolveEvents = channel('@smoothbricks/nx-plugin:cargo-resolve');
 
@@ -1351,12 +1356,90 @@ export function cargoSourceIndex(root: string, files: Iterable<FileData>): Cargo
  * not seen yet is scanned but never remembered under the hash of the bytes it replaced. Entries leave when no index
  * holds their hash any longer ({@link retainIncludeScans}); nothing expires by time.
  */
+const INCLUDE_SCANS_CACHE_VERSION = 1;
+const INCLUDE_SCANS_CACHE_FILE = 'cargo-include-scans.json';
+
 const includeScans = new Map<string, readonly string[]>();
+const hydratedIncludeScanDirs = new Set<string>();
+const hashArrayByRoot = new Map<string, (input: string[]) => string>();
+let includeScansDirty = false;
+
+function workspaceHashArray(root: string): (input: string[]) => string {
+  let fn = hashArrayByRoot.get(root);
+  if (fn === undefined) {
+    const native = loadWorkspaceNx(root, 'nx/src/native');
+    fn = (input: string[]) => native.hashArray(input);
+    hashArrayByRoot.set(root, fn);
+  }
+  return fn;
+}
+
+/** Hydrate persisted Rust include scans for `workspaceRoot` once per process, keeping only hashes in `index`. */
+export function hydrateIncludeScans(workspaceRoot: string, index: CargoSourceIndex): void {
+  const dir = indexDataDirectory(workspaceRoot);
+  if (hydratedIncludeScanDirs.has(dir)) return;
+  hydratedIncludeScanDirs.add(dir);
+  const held = new Set(index.rustSources.values());
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(join(dir, INCLUDE_SCANS_CACHE_FILE), 'utf8'));
+  } catch {
+    return;
+  }
+  if (!isRecord(parsed) || parsed.version !== INCLUDE_SCANS_CACHE_VERSION || !Array.isArray(parsed.records)) {
+    return;
+  }
+  for (const record of parsed.records as readonly unknown[]) {
+    if (!Array.isArray(record) || record.length !== 2) continue;
+    const [hash, spellings] = record as readonly unknown[];
+    if (
+      typeof hash !== 'string' ||
+      !held.has(hash) ||
+      !Array.isArray(spellings) ||
+      !spellings.every((s): s is string => typeof s === 'string')
+    ) {
+      continue;
+    }
+    includeScans.set(hash, spellings);
+  }
+}
+
+/** Persist content-hash keyed Rust include scans to workspace-data when updated during this graph pass. */
+export function persistIncludeScans(workspaceRoot: string): void {
+  if (!includeScansDirty) return;
+  includeScansDirty = false;
+  const dir = indexDataDirectory(workspaceRoot);
+  const cachePath = join(dir, INCLUDE_SCANS_CACHE_FILE);
+  const temporary = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+  const records: [string, readonly string[]][] = [];
+  for (const [hash, spellings] of includeScans) {
+    records.push([hash, spellings]);
+  }
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(temporary, JSON.stringify({ version: INCLUDE_SCANS_CACHE_VERSION, records }), {
+      flag: 'wx',
+      mode: 0o600,
+    });
+    renameSync(temporary, cachePath);
+  } catch {
+    try {
+      rmSync(temporary, { force: true });
+    } catch {
+      // Disposable cache; a failed write only costs a cold scan next run.
+    }
+  }
+}
 
 /** Forgets the scan of every source text `index` no longer holds. */
 export function retainIncludeScans(index: CargoSourceIndex): void {
   const held = new Set(index.rustSources.values());
-  for (const hash of includeScans.keys()) if (!held.has(hash)) includeScans.delete(hash);
+  for (const hash of includeScans.keys()) {
+    if (!held.has(hash)) {
+      includeScans.delete(hash);
+      includeScansDirty = true;
+    }
+  }
 }
 
 function includeSpellingsOf(root: string, source: string, hash: string): readonly string[] {
@@ -1364,7 +1447,10 @@ function includeSpellingsOf(root: string, source: string, hash: string): readonl
   if (known !== undefined) return known;
   const text = readFileSync(source, 'utf8');
   const spellings = includeSpellings(text);
-  if (loadWorkspaceNx(root, 'nx/src/native').hashArray([text]) === hash) includeScans.set(hash, spellings);
+  if (workspaceHashArray(root)([text]) === hash) {
+    includeScans.set(hash, spellings);
+    includeScansDirty = true;
+  }
   return spellings;
 }
 
