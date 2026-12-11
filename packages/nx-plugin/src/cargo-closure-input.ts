@@ -392,7 +392,13 @@ async function closureInputsForMembers(
     const unglobbable = [...packageDirectories, ...files, ...compiledPaths].find((path) => GLOB_SYNTAX.test(path));
     if (unglobbable !== undefined) throw new Error(`${unglobbable} contains glob syntax, so no fileset can name it`);
     // Literal paths, so each matches exactly itself in the index.
-    const held = new Set(compiledPaths.length === 0 ? [] : await globIndexedFiles(source.workspaceRoot, compiledPaths));
+    const { allFiles } = source.sources;
+    const held =
+      compiledPaths.length === 0
+        ? new Set<string>()
+        : allFiles !== undefined
+          ? new Set(compiledPaths.filter((path) => allFiles.has(path)))
+          : new Set(await globIndexedFiles(source.workspaceRoot, compiledPaths));
     compiledFiles = indexedCompiledFiles(compiledIn, held);
   } catch (error) {
     throw new CargoClosureInputError(projectRoot, error);

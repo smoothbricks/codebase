@@ -148,9 +148,13 @@ export function updateVersionlessCrateManifest(hash: Hash, manifest: Buffer): vo
  * that sibling's version, so a release does invalidate it. That is the honest
  * answer: the dependency the digest describes really did change.
  */
-export async function hashVersionlessCrateManifests(projectRoot: string, workspaceRoot: string): Promise<string> {
+export async function hashVersionlessCrateManifests(
+  projectRoot: string,
+  workspaceRoot: string,
+  indexedManifests?: ReadonlySet<string>,
+): Promise<string> {
   const manifests = await Promise.all(
-    (await listCrateManifests(projectRoot, workspaceRoot)).map(async (path) => ({
+    (await listCrateManifests(projectRoot, workspaceRoot, indexedManifests)).map(async (path) => ({
       path,
       bytes: await readFile(join(workspaceRoot, projectRoot, path)),
     })),
@@ -177,8 +181,21 @@ export async function hashVersionlessCrateManifests(projectRoot: string, workspa
  * would otherwise hash as a smaller manifest set, the silent staleness this
  * module exists to avoid; the caller degrades to the raw manifests instead.
  */
-async function listCrateManifests(projectRoot: string, workspaceRoot: string): Promise<string[]> {
+async function listCrateManifests(
+  projectRoot: string,
+  workspaceRoot: string,
+  indexedManifests?: ReadonlySet<string>,
+): Promise<string[]> {
   const prefix = projectRoot === '.' ? '' : `${posix.normalize(projectRoot)}/`;
+  if (indexedManifests !== undefined) {
+    const matched: string[] = [];
+    for (const file of indexedManifests) {
+      if (prefix === '' || file.startsWith(prefix)) {
+        matched.push(file.slice(prefix.length));
+      }
+    }
+    return matched.sort();
+  }
   const pattern = [`${prefix}**/${CARGO_MANIFEST}`];
   const files = await globIndexedFiles(workspaceRoot, pattern);
   return files.map((file) => file.slice(prefix.length)).sort();

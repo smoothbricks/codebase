@@ -120,11 +120,24 @@ function erasedType(node: ts.Node): boolean {
   }
   return ts.isTypeNode(node);
 }
-/** Extract runtime module specifiers (surviving TypeScript type erasure) from a JS/TS source file. */
-export function runtimeImportSpecifiers(path: string, text: string): string[] {
-  if (loaderOf(path) === undefined || text.includes('\0')) return [];
+interface SourceFileAnalysis {
+  readonly imports: readonly string[];
+  readonly literalTails: readonly string[];
+}
+
+/** Single-pass TypeScript AST scan extracting both runtime import specifiers and non-specifier literal tails. */
+function analyzeSourceFile(path: string, text: string): SourceFileAnalysis {
+  const canRunImports = loaderOf(path) !== undefined && !text.includes('\0');
   const source = ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKindOf(path));
   const runs = new Set<string>();
+  const tails = new Set<string>();
+  const addTail = (part: string) => {
+    const segments = part.split('/').filter((segment) => segment !== '' && segment !== '.' && segment !== '..');
+    const last = segments.at(-1);
+    if (last === undefined) return;
+    tails.add(last);
+    if (segments.length > 1) tails.add(`${segments.at(-2)}/${last}`);
+  };
   const specifier = (node: ts.Node): string | undefined => {
     if (
       (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
@@ -153,72 +166,68 @@ export function runtimeImportSpecifiers(path: string, text: string): string[] {
   };
   const visit = (node: ts.Node, inheritedRuntime: boolean): void => {
     let executes = inheritedRuntime;
-    const erased =
-      ts.canHaveModifiers(node) &&
-      ts
-        .getModifiers(node)
-        ?.some(
-          ({ kind }) =>
-            kind === ts.SyntaxKind.DeclareKeyword ||
-            (kind === ts.SyntaxKind.AbstractKeyword && !ts.isClassDeclaration(node) && !ts.isClassExpression(node)),
-        );
-    if (erasedType(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || erased) {
-      executes = false;
-    }
-    if (ts.isImportDeclaration(node)) {
-      const clause = node.importClause;
-      if (clause !== undefined) {
-        const bindings = clause.namedBindings;
-        executes &&=
-          !clause.isTypeOnly &&
-          (clause.name !== undefined ||
-            bindings === undefined ||
-            ts.isNamespaceImport(bindings) ||
-            bindings.elements.length === 0 ||
-            bindings.elements.some((element) => !element.isTypeOnly));
+    if (canRunImports && executes) {
+      const erased =
+        ts.canHaveModifiers(node) &&
+        ts
+          .getModifiers(node)
+          ?.some(
+            ({ kind }) =>
+              kind === ts.SyntaxKind.DeclareKeyword ||
+              (kind === ts.SyntaxKind.AbstractKeyword && !ts.isClassDeclaration(node) && !ts.isClassExpression(node)),
+          );
+      if (erasedType(node) || ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node) || erased) {
+        executes = false;
       }
-    } else if (ts.isExportDeclaration(node)) {
-      const clause = node.exportClause;
-      executes &&=
-        !node.isTypeOnly &&
-        (clause === undefined ||
-          ts.isNamespaceExport(clause) ||
-          clause.elements.length === 0 ||
-          clause.elements.some((element) => !element.isTypeOnly));
-    } else if (ts.isImportEqualsDeclaration(node) || ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) {
-      executes &&= !node.isTypeOnly;
+      if (ts.isImportDeclaration(node)) {
+        const clause = node.importClause;
+        if (clause !== undefined) {
+          const bindings = clause.namedBindings;
+          executes &&=
+            !clause.isTypeOnly &&
+            (clause.name !== undefined ||
+              bindings === undefined ||
+              ts.isNamespaceImport(bindings) ||
+              bindings.elements.length === 0 ||
+              bindings.elements.some((element) => !element.isTypeOnly));
+        }
+      } else if (ts.isExportDeclaration(node)) {
+        const clause = node.exportClause;
+        executes &&=
+          !node.isTypeOnly &&
+          (clause === undefined ||
+            ts.isNamespaceExport(clause) ||
+            clause.elements.length === 0 ||
+            clause.elements.some((element) => !element.isTypeOnly));
+      } else if (ts.isImportEqualsDeclaration(node) || ts.isImportSpecifier(node) || ts.isExportSpecifier(node)) {
+        executes &&= !node.isTypeOnly;
+      }
+      const named = specifier(node);
+      if (named !== undefined && executes) runs.add(named);
     }
-    const named = specifier(node);
-    if (named !== undefined && executes) runs.add(named);
+    if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && !isSpecifierNode(node)) {
+      addTail(node.text);
+    } else if (ts.isTemplateExpression(node)) {
+      addTail(node.head.text);
+      for (const span of node.templateSpans) addTail(span.literal.text);
+    }
     ts.forEachChild(node, (child) => visit(child, executes));
   };
-  visit(source, !source.isDeclarationFile);
-  return [...runs];
+  visit(source, canRunImports && !source.isDeclarationFile);
+  return { imports: [...runs], literalTails: [...tails] };
+}
+
+/** Extract runtime module specifiers (surviving TypeScript type erasure) from a JS/TS source file. */
+export function runtimeImportSpecifiers(path: string, text: string): string[] {
+  if (loaderOf(path) === undefined || text.includes('\0')) return [];
+  return [...analyzeSourceFile(path, text).imports];
 }
 
 /**
  * Last path segment (file name) and last two segments (directory tail) of non-specifier string literals in `path`.
  */
 export function literalTails(path: string, text: string): string[] {
-  const tails = new Set<string>();
-  const add = (part: string) => {
-    const segments = part.split('/').filter((segment) => segment !== '' && segment !== '.' && segment !== '..');
-    const last = segments.at(-1);
-    if (last === undefined) return;
-    tails.add(last);
-    if (segments.length > 1) tails.add(`${segments.at(-2)}/${last}`);
-  };
-  const visit = (node: ts.Node): void => {
-    if ((ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) && !isSpecifierNode(node)) {
-      add(node.text);
-    } else if (ts.isTemplateExpression(node)) {
-      add(node.head.text);
-      for (const span of node.templateSpans) add(span.literal.text);
-    }
-    ts.forEachChild(node, visit);
-  };
-  visit(ts.createSourceFile(path, text, ts.ScriptTarget.Latest, true, scriptKindOf(path)));
-  return [...tails];
+  return [...analyzeSourceFile(path, text).literalTails];
 }
 
 const TEST_NAMED = /(?:^|\/)__tests__\/|\.(?:test|spec)\.[^/]+$/u;
@@ -345,6 +354,7 @@ export interface TestReadSource {
   readonly listed: ReadonlySet<string>;
   owner(path: string): string;
   runImports(path: string): readonly string[];
+  readonly literalTails?: (path: string) => readonly string[];
   text(path: string): string;
   readonly resolvePreload?: (specifier: string) => string | undefined;
 }
@@ -368,30 +378,54 @@ function stemOf(name: string): string {
   return dot <= 0 ? name : name.slice(0, dot);
 }
 
+interface ProjectReadIndex {
+  readonly byName: ReadonlyMap<string, readonly string[]>;
+  readonly byDirectory: ReadonlyMap<string, readonly string[]>;
+  readonly filesUnderDir: ReadonlyMap<string, readonly string[]>;
+}
+
+function buildProjectReadIndex(projectRoot: string, listed: ReadonlySet<string>): ProjectReadIndex {
+  const byName = new Map<string, string[]>();
+  const byDirectory = new Map<string, string[]>();
+  const filesUnderDir = new Map<string, string[]>();
+  const pushUnique = (map: Map<string, string[]>, key: string, value: string) => {
+    const list = map.get(key);
+    if (list === undefined) map.set(key, [value]);
+    else if (!list.includes(value)) list.push(value);
+  };
+  const pushFile = (map: Map<string, string[]>, key: string, value: string) => {
+    const list = map.get(key);
+    if (list === undefined) map.set(key, [value]);
+    else list.push(value);
+  };
+  for (const path of listed) {
+    if (!under(path, projectRoot)) continue;
+    const isProd = isProductionPath(path, projectRoot);
+    if (!isProd) {
+      const name = posix.basename(path);
+      pushUnique(byName, name, path);
+      if (stemOf(name) !== name) pushUnique(byName, stemOf(name), path);
+    }
+    for (let directory = posix.dirname(path); under(directory, projectRoot); directory = posix.dirname(directory)) {
+      pushFile(filesUnderDir, directory, path);
+      if (directory === projectRoot) break;
+      if (!isProd) {
+        pushUnique(byDirectory, `${posix.basename(posix.dirname(directory))}/${posix.basename(directory)}`, directory);
+      }
+    }
+  }
+  return { byName, byDirectory, filesUnderDir };
+}
+
 /** Close test entries over relative imports and non-production project files/directories named by string literals. */
 export function readTestClosure(
   projectRoot: string,
   entries: TestReadEntries,
   source: TestReadSource,
   sealed: ReadonlySet<string>,
+  precomputedIndex?: ProjectReadIndex,
 ): TestReadsResult<TestReadSet> {
-  const own = [...source.listed].filter((path) => under(path, projectRoot) && !isProductionPath(path, projectRoot));
-  const byName = new Map<string, string[]>();
-  const byDirectory = new Map<string, string[]>();
-  const index = (map: Map<string, string[]>, key: string, value: string) => {
-    const list = map.get(key);
-    if (list === undefined) map.set(key, [value]);
-    else if (!list.includes(value)) list.push(value);
-  };
-  for (const path of own) {
-    const name = posix.basename(path);
-    index(byName, name, path);
-    if (stemOf(name) !== name) index(byName, stemOf(name), path);
-    for (let directory = posix.dirname(path); under(directory, projectRoot); directory = posix.dirname(directory)) {
-      if (directory === projectRoot) break;
-      index(byDirectory, `${posix.basename(posix.dirname(directory))}/${posix.basename(directory)}`, directory);
-    }
-  }
+  const { byName, byDirectory, filesUnderDir } = precomputedIndex ?? buildProjectReadIndex(projectRoot, source.listed);
   const files = new Set<string>();
   const directories = new Set<string>();
   const queue: string[] = [];
@@ -403,10 +437,16 @@ export function readTestClosure(
   const reachDirectory = (directory: string) => {
     if (directories.has(directory)) return;
     directories.add(directory);
-    for (const path of source.listed) if (under(path, directory)) reach(path);
+    const indexed = filesUnderDir.get(directory);
+    if (indexed !== undefined) {
+      for (const path of indexed) reach(path);
+    } else {
+      for (const path of source.listed) if (under(path, directory)) reach(path);
+    }
   };
   const reachLiterals = (path: string) => {
-    for (const tail of literalTails(path, source.text(path))) {
+    const tails = source.literalTails !== undefined ? source.literalTails(path) : literalTails(path, source.text(path));
+    for (const tail of tails) {
       if (tail.includes('/')) for (const directory of byDirectory.get(tail) ?? []) reachDirectory(directory);
       else for (const named of byName.get(tail) ?? byName.get(stemOf(tail)) ?? []) reach(named);
     }
@@ -587,10 +627,11 @@ export function projectTestReads(
   if (!targets.ok) return targets;
   const namedInputs: Record<string, string[]> = {};
   const sealed = new Set(targets.value.flatMap((target) => target.testFilesModule ?? []));
+  const projectIndex = targets.value.length > 0 ? buildProjectReadIndex(projectRoot, source.listed) : undefined;
   for (const target of targets.value) {
     const entries = testCommandEntries(target, source, testFilesOf);
     if (!entries.ok) return { ok: false, reason: `${projectRoot}:${target.name}: ${entries.reason}` };
-    const closure = readTestClosure(projectRoot, entries.value, source, sealed);
+    const closure = readTestClosure(projectRoot, entries.value, source, sealed, projectIndex);
     if (!closure.ok) return { ok: false, reason: `${projectRoot}:${target.name}: ${closure.reason}` };
     namedInputs[`${TEST_READS_PREFIX}${target.name}`] = [...readSetInputs(closure.value), ...DEPENDENCY_PATCHES];
   }
@@ -618,6 +659,11 @@ function loadTestFiles(workspaceRoot: string): TestFilesResolver {
   };
 }
 
+const fileAnalysisMemo = new Map<
+  string,
+  { readonly file: string; readonly hash: string; readonly analysis: SourceFileAnalysis }
+>();
+
 export const createNodesV2: CreateNodesV2 = [
   '**/package.json',
   async (packageJsonPaths, _options, context) => {
@@ -639,7 +685,18 @@ export const createNodesV2: CreateNodesV2 = [
     if (optedInPaths.length === 0) return [];
 
     const fileData = await indexedFileData(workspaceRoot);
-    const listed = new Set(fileData.map(({ file }) => file));
+    const listed = new Set<string>();
+    const hashByFile = new Map<string, string>();
+    for (const { file, hash } of fileData) {
+      listed.add(file);
+      hashByFile.set(file, hash);
+    }
+    // Prune stale entries from the process-local content-hash memo.
+    for (const [key, entry] of fileAnalysisMemo) {
+      if (key.startsWith(`${workspaceRoot}\0`) && hashByFile.get(entry.file) !== entry.hash) {
+        fileAnalysisMemo.delete(key);
+      }
+    }
     const projectRoots = [...new Set(packageJsonPaths.map((path) => posix.dirname(path)))].sort(
       (a, b) => b.length - a.length,
     );
@@ -650,7 +707,7 @@ export const createNodesV2: CreateNodesV2 = [
       }
     }
     const texts = new Map<string, string>();
-    const importsCache = new Map<string, readonly string[]>();
+    const analysisCache = new Map<string, SourceFileAnalysis>();
     const readText = (path: string): string => {
       let text = texts.get(path);
       if (text === undefined) {
@@ -658,6 +715,25 @@ export const createNodesV2: CreateNodesV2 = [
         texts.set(path, text);
       }
       return text;
+    };
+    const analyze = (path: string): SourceFileAnalysis => {
+      let cached = analysisCache.get(path);
+      if (cached !== undefined) return cached;
+      const hash = hashByFile.get(path);
+      const memoKey = `${workspaceRoot}\0${path}`;
+      if (hash !== undefined) {
+        const memoized = fileAnalysisMemo.get(memoKey);
+        if (memoized !== undefined && memoized.hash === hash) {
+          analysisCache.set(path, memoized.analysis);
+          return memoized.analysis;
+        }
+      }
+      cached = analyzeSourceFile(path, readText(path));
+      analysisCache.set(path, cached);
+      if (hash !== undefined) {
+        fileAnalysisMemo.set(memoKey, { file: path, hash, analysis: cached });
+      }
+      return cached;
     };
     const source: TestReadSource = {
       listed,
@@ -668,12 +744,10 @@ export const createNodesV2: CreateNodesV2 = [
         return '.';
       },
       runImports(path) {
-        let cached = importsCache.get(path);
-        if (cached === undefined) {
-          cached = runtimeImportSpecifiers(path, readText(path));
-          importsCache.set(path, cached);
-        }
-        return cached;
+        return analyze(path).imports;
+      },
+      literalTails(path) {
+        return analyze(path).literalTails;
       },
       text: readText,
       resolvePreload: (specifier) => resolveWorkspacePreload(specifier, packages, listed),

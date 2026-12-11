@@ -1244,6 +1244,8 @@ export interface CargoSourceIndex {
    * its place in a package (`discoveredTargets`), relative to the workspace root.
    */
   readonly resolution: ReadonlySet<string>;
+  /** Every workspace-relative file path present in Nx's file index. */
+  readonly allFiles?: ReadonlySet<string>;
 }
 
 /**
@@ -1328,7 +1330,9 @@ export function cargoSourceIndex(root: string, files: Iterable<FileData>): Cargo
   const packageDirectories = new Set<string>();
   const rustSources = new Map<string, string>();
   const rustFiles: string[] = [];
+  const allFiles = new Set<string>();
   for (const { file, hash } of files) {
+    allFiles.add(file);
     if (isManifest(file)) {
       manifests.add(file);
       packageDirectories.add(dirname(join(root, file)));
@@ -1338,7 +1342,7 @@ export function cargoSourceIndex(root: string, files: Iterable<FileData>): Cargo
     }
   }
   const resolution = new Set([...manifests, ...discoveredTargets(manifests, rustFiles)]);
-  return { manifests, packageDirectories, rustSources, resolution };
+  return { manifests, packageDirectories, rustSources, resolution, allFiles };
 }
 
 /**

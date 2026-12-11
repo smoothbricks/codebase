@@ -1320,9 +1320,13 @@ function versionlessManifestPolicy(context: CreateNodesContextV2): VersionlessMa
  * Handing back the empty list leaves the raw manifests in the fileset — one
  * cache miss per release, which is what the workspace has today.
  */
-async function versionlessCrateInputs(projectRoot: string, workspaceRoot: string): Promise<string[]> {
+async function versionlessCrateInputs(
+  projectRoot: string,
+  workspaceRoot: string,
+  indexedManifests?: ReadonlySet<string>,
+): Promise<string[]> {
   try {
-    const digest = await hashVersionlessCrateManifests(projectRoot, workspaceRoot);
+    const digest = await hashVersionlessCrateManifests(projectRoot, workspaceRoot, indexedManifests);
     return [VERSIONLESS_CRATE_EXCLUSION, `${VERSIONLESS_CRATE_DIGEST_PREFIX}${digest}`];
   } catch (error) {
     // Out loud: a silent degrade here reads as "the release stopped costing a
@@ -1858,7 +1862,9 @@ async function createProjectTargets(
   // transitive half `^production`.
   const hasCrateManifests = isCargoProject || existsSync(cargoTomlPath);
   const crateInputs =
-    versionless !== null && hasCrateManifests ? await versionlessCrateInputs(projectRoot, workspaceRoot) : [];
+    versionless !== null && hasCrateManifests
+      ? await versionlessCrateInputs(projectRoot, workspaceRoot, cargoWorkspaces[0]?.closureSource.indexed)
+      : [];
   const versionlessProjectInputs =
     versionless === null
       ? []
