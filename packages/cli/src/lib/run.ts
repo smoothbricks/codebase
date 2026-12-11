@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { accessSync, constants, existsSync, statSync } from 'node:fs';
+import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { $ } from 'bun';
 
@@ -25,10 +25,11 @@ export async function runStatus(
   env?: Record<string, string>,
   unsetEnv?: readonly string[],
 ): Promise<number> {
-  const invocation = resolveCommandInvocation(cwd, command, args);
+  const effectiveEnv = mergeEnv(env, unsetEnv);
+  const invocation = resolveCommandInvocation(cwd, command, args, effectiveEnv);
   let shell = $`${invocation.command} ${invocation.args}`.cwd(cwd).nothrow();
   if (env || unsetEnv) {
-    shell = shell.env(mergeEnv(env, unsetEnv));
+    shell = shell.env(effectiveEnv);
   }
   const result = quiet ? await shell.quiet() : await shell;
   return result.exitCode;
@@ -41,12 +42,13 @@ export async function runInteractiveStatus(
   env?: Record<string, string>,
   unsetEnv?: readonly string[],
 ): Promise<number> {
-  const invocation = resolveCommandInvocation(cwd, command, args);
+  const effectiveEnv = mergeEnv(env, unsetEnv);
+  const invocation = resolveCommandInvocation(cwd, command, args, effectiveEnv);
   // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: a command the operator's terminal runs (a build, a push, a publish) with its stdio inherited lasts as long as its work; the operator's interrupt or the enclosing runner's bound ends a hung one
   return new Promise((resolve, reject) => {
     const child = spawn(invocation.command, invocation.args, {
       cwd,
-      env: mergeEnv(env, unsetEnv),
+      env: effectiveEnv,
       stdio: 'inherit',
     });
     child.on('error', reject);
@@ -73,12 +75,13 @@ export async function runInteractiveCapturingStderr(
   env?: Record<string, string>,
   unsetEnv?: readonly string[],
 ): Promise<{ exitCode: number; stderr: string }> {
-  const invocation = resolveCommandInvocation(cwd, command, args);
+  const effectiveEnv = mergeEnv(env, unsetEnv);
+  const invocation = resolveCommandInvocation(cwd, command, args, effectiveEnv);
   // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: a command the operator's terminal runs (a build, a push, a publish) with its stdin and stdout inherited lasts as long as its work; the operator's interrupt or the enclosing runner's bound ends a hung one
   const { promise, resolve, reject } = Promise.withResolvers<{ exitCode: number; stderr: string }>();
   const child = spawn(invocation.command, invocation.args, {
     cwd,
-    env: mergeEnv(env, unsetEnv),
+    env: effectiveEnv,
     stdio: ['inherit', 'inherit', 'pipe'],
   });
   const stderr: Buffer[] = [];
@@ -104,10 +107,11 @@ export async function runResult(
   env?: Record<string, string>,
   unsetEnv?: readonly string[],
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  const invocation = resolveCommandInvocation(cwd, command, args);
+  const effectiveEnv = mergeEnv(env, unsetEnv);
+  const invocation = resolveCommandInvocation(cwd, command, args, effectiveEnv);
   let shell = $`${invocation.command} ${invocation.args}`.cwd(cwd).nothrow().quiet();
   if (env || unsetEnv) {
-    shell = shell.env(mergeEnv(env, unsetEnv));
+    shell = shell.env(effectiveEnv);
   }
   const result = await shell;
   return {
@@ -170,8 +174,63 @@ export function mergeEnv(env?: Record<string, string>, unsetEnv?: readonly strin
   return merged;
 }
 
-function resolveCommandInvocation(root: string, command: string, args: string[]): { command: string; args: string[] } {
-  const localCommand = join(root, 'node_modules', '.bin', command);
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!statSync(candidate).isFile()) {
+      return false;
+    }
+    accessSync(candidate, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sameDirectory(left: string, right: string): boolean {
+  if (resolve(left) === resolve(right)) {
+    return true;
+  }
+  try {
+    const a = statSync(left);
+    const b = statSync(right);
+    return a.dev === b.dev && a.ino === b.ino;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveCommandInvocation(
+  root: string,
+  command: string,
+  args: string[],
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): { command: string; args: string[] } {
+  if (command.includes('/') || command.includes('\\')) {
+    return { command, args };
+  }
+  const repoToolingCommand = join(root, 'tooling', command);
+  if (isExecutableFile(repoToolingCommand)) {
+    return { command: repoToolingCommand, args };
+  }
+  const runnerToolBin = env.RUNNER_TOOL_BIN;
+  if (runnerToolBin) {
+    const runnerCommand = join(runnerToolBin, command);
+    if (isExecutableFile(runnerCommand)) {
+      return { command: runnerCommand, args };
+    }
+  }
+  const localBin = join(root, 'node_modules', '.bin');
+  const pathEntries = (env.PATH ?? '').split(delimiter).filter((entry) => entry.length > 0);
+  const localBinIndex = pathEntries.findIndex((entry) => sameDirectory(entry, localBin));
+  if (localBinIndex > 0) {
+    for (const entry of pathEntries.slice(0, localBinIndex)) {
+      const candidate = join(entry, command);
+      if (isExecutableFile(candidate)) {
+        return { command: candidate, args };
+      }
+    }
+  }
+  const localCommand = join(localBin, command);
   if (existsSync(localCommand)) {
     return { command: localCommand, args };
   }

@@ -97,6 +97,48 @@ describe('managed repo-path', () => {
     });
   });
 
+  it('places RUNNER_TOOL_BIN behind repo tooling/ and ahead of node_modules/.bin when present', async () => {
+    await withRepoPath(async (fixture) => {
+      const runnerBin = join(fixture.root, 'runner-bin');
+      await executable(join(runnerBin, 'nx'), 'runner-nx');
+      await executable(join(fixture.root, 'node_modules/.bin/nx'), 'local-nx');
+
+      const result = spawnSync(join(fixture.tools, 'bash'), [fixture.helper, '--print'], {
+        encoding: 'utf8',
+        env: { HOME: fixture.home, PATH: fixture.tools, RUNNER_TOOL_BIN: runnerBin },
+      });
+      expect(result.status).toBe(0);
+      expect(result.stderr).toBe('');
+      const printed = result.stdout.trimEnd().split('\n');
+      expect(printed).toEqual([
+        fixture.entries[0],
+        fixture.entries[1],
+        fixture.entries[2],
+        runnerBin,
+        fixture.entries[3],
+        fixture.entries[4],
+      ]);
+
+      const pathWithRunner = spawnSync(join(fixture.tools, 'bash'), [fixture.helper], {
+        encoding: 'utf8',
+        env: { HOME: fixture.home, PATH: fixture.tools, RUNNER_TOOL_BIN: runnerBin },
+      }).stdout.trimEnd();
+      const pickedRunner = spawnSync(join(fixture.tools, 'bash'), ['-c', 'nx'], {
+        encoding: 'utf8',
+        env: { HOME: fixture.home, PATH: pathWithRunner },
+      });
+      expect(pickedRunner.stdout).toBe('runner-nx\n');
+
+      // Repo-owned tooling/nx beats RUNNER_TOOL_BIN.
+      await executable(join(fixture.root, 'tooling/nx'), 'repo-nx');
+      const pickedRepo = spawnSync(join(fixture.tools, 'bash'), ['-c', 'nx'], {
+        encoding: 'utf8',
+        env: { HOME: fixture.home, PATH: pathWithRunner },
+      });
+      expect(pickedRepo.stdout).toBe('repo-nx\n');
+    });
+  });
+
   it.each([false, true])(
     'keeps active Python ahead of the profile and installed Cargo first (served=%p)',
     async (served) => {

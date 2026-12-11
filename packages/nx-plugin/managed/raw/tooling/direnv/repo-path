@@ -25,6 +25,14 @@ entries=(
   "$profile/bin"
   "$root/tooling/git-hooks"
   "$root/tooling"
+)
+
+# Optional runner-provided tool overlay sits behind repo-owned tooling/ and ahead of node_modules/.bin.
+if [[ -n "${RUNNER_TOOL_BIN:-}" && -d "${RUNNER_TOOL_BIN}" ]]; then
+  entries+=("$RUNNER_TOOL_BIN")
+fi
+
+entries+=(
   "$root/tooling/node_modules/.bin"
   "$root/node_modules/.bin"
 )
