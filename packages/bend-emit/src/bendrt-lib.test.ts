@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { emitBendRtLibrary } from './bendrt-lib.ts';
+import { emitBendRtLibrary } from './bendrt-lib.js';
 
 function findBendMain(): string | null {
   const envDir = process.env.AXE_BEND2 || process.env.BEND2_DIR;
