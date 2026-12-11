@@ -1,11 +1,11 @@
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, posix } from 'node:path';
 import type { CreateNodesResultV2, CreateNodesV2 } from 'nx/src/devkit-exports.js';
 import { parseJson } from 'nx/src/utils/json.js';
 import ts from 'typescript';
 import { isRecord } from './type-guards.js';
-import { indexedFileData } from './workspace-index.js';
+import { indexDataDirectory, indexedFileData } from './workspace-index.js';
 
 /** Opt-in prefix for a test target's derived read-closure named input: `testReads-<target>`. */
 export const TEST_READS_PREFIX = 'testReads-';
@@ -640,10 +640,15 @@ export function projectTestReads(
 
 function loadTestFiles(workspaceRoot: string): TestFilesResolver {
   const load = createRequire(join(workspaceRoot, 'package.json'));
+  const loadedInPass = new Map<string, unknown>();
   return (module, projectRoot, args) => {
     const path = join(workspaceRoot, module);
-    delete load.cache[load.resolve(path)];
-    const exported: unknown = load(path);
+    let exported = loadedInPass.get(path);
+    if (exported === undefined) {
+      delete load.cache[load.resolve(path)];
+      exported = load(path);
+      loadedInPass.set(path, exported);
+    }
     const testFiles = isRecord(exported) ? exported.testFiles : undefined;
     if (typeof testFiles !== 'function') return { ok: false, reason: `${module} exports no testFiles function` };
     const answer: unknown = testFiles(join(workspaceRoot, projectRoot), args);
@@ -659,10 +664,81 @@ function loadTestFiles(workspaceRoot: string): TestFilesResolver {
   };
 }
 
-const fileAnalysisMemo = new Map<
-  string,
-  { readonly file: string; readonly hash: string; readonly analysis: SourceFileAnalysis }
->();
+const TEST_READS_SCAN_CACHE_VERSION = 1;
+const TEST_READS_SCAN_CACHE_FILE = 'test-reads-scans.json';
+
+interface PersistedAnalysisEntry {
+  readonly file: string;
+  readonly hash: string;
+  readonly analysis: SourceFileAnalysis;
+}
+
+const fileAnalysisMemo = new Map<string, PersistedAnalysisEntry>();
+const hydratedWorkspaces = new Set<string>();
+
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item): item is string => typeof item === 'string');
+}
+
+function loadPersistedTestReadsScans(workspaceRoot: string, hashByFile: ReadonlyMap<string, string>): void {
+  if (hydratedWorkspaces.has(workspaceRoot)) return;
+  hydratedWorkspaces.add(workspaceRoot);
+  const cachePath = join(indexDataDirectory(workspaceRoot), TEST_READS_SCAN_CACHE_FILE);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(cachePath, 'utf8'));
+  } catch {
+    return;
+  }
+  if (!isRecord(parsed) || parsed.version !== TEST_READS_SCAN_CACHE_VERSION || !Array.isArray(parsed.records)) {
+    return;
+  }
+  for (const record of parsed.records) {
+    if (!Array.isArray(record) || record.length !== 4) continue;
+    const [file, hash, imports, tails] = record as readonly unknown[];
+    if (
+      typeof file !== 'string' ||
+      typeof hash !== 'string' ||
+      !isStringArray(imports) ||
+      !isStringArray(tails) ||
+      hashByFile.get(file) !== hash
+    ) {
+      continue;
+    }
+    fileAnalysisMemo.set(`${workspaceRoot}\0${file}`, {
+      file,
+      hash,
+      analysis: { imports, literalTails: tails },
+    });
+  }
+}
+
+function persistTestReadsScans(workspaceRoot: string, hashByFile: ReadonlyMap<string, string>): void {
+  const records: [string, string, readonly string[], readonly string[]][] = [];
+  const prefix = `${workspaceRoot}\0`;
+  for (const [key, entry] of fileAnalysisMemo) {
+    if (!key.startsWith(prefix)) continue;
+    if (hashByFile.get(entry.file) !== entry.hash) continue;
+    records.push([entry.file, entry.hash, entry.analysis.imports, entry.analysis.literalTails]);
+  }
+  const dir = indexDataDirectory(workspaceRoot);
+  const cachePath = join(dir, TEST_READS_SCAN_CACHE_FILE);
+  const temporary = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(temporary, JSON.stringify({ version: TEST_READS_SCAN_CACHE_VERSION, records }), {
+      flag: 'wx',
+      mode: 0o600,
+    });
+    renameSync(temporary, cachePath);
+  } catch {
+    try {
+      rmSync(temporary, { force: true });
+    } catch {
+      // Disposable cache; a failed write only costs a cold scan next run.
+    }
+  }
+}
 
 export const createNodesV2: CreateNodesV2 = [
   '**/package.json',
@@ -691,10 +767,13 @@ export const createNodesV2: CreateNodesV2 = [
       listed.add(file);
       hashByFile.set(file, hash);
     }
+    loadPersistedTestReadsScans(workspaceRoot, hashByFile);
     // Prune stale entries from the process-local content-hash memo.
+    let cacheDirty = false;
     for (const [key, entry] of fileAnalysisMemo) {
       if (key.startsWith(`${workspaceRoot}\0`) && hashByFile.get(entry.file) !== entry.hash) {
         fileAnalysisMemo.delete(key);
+        cacheDirty = true;
       }
     }
     const projectRoots = [...new Set(packageJsonPaths.map((path) => posix.dirname(path)))].sort(
@@ -732,6 +811,7 @@ export const createNodesV2: CreateNodesV2 = [
       analysisCache.set(path, cached);
       if (hash !== undefined) {
         fileAnalysisMemo.set(memoKey, { file: path, hash, analysis: cached });
+        cacheDirty = true;
       }
       return cached;
     };
@@ -753,7 +833,7 @@ export const createNodesV2: CreateNodesV2 = [
       resolvePreload: (specifier) => resolveWorkspacePreload(specifier, packages, listed),
     };
     const testFilesOf = loadTestFiles(workspaceRoot);
-    return packageJsonPaths.map((path): CreateNodesResultV2[number] => {
+    const results = packageJsonPaths.map((path): CreateNodesResultV2[number] => {
       const projectRoot = posix.dirname(path);
       const manifest = manifests.get(path);
       if (!optedInPaths.includes(path) || manifest === undefined) return [path, {}];
@@ -761,6 +841,10 @@ export const createNodesV2: CreateNodesV2 = [
       if (!reads.ok) throw new Error(`test-reads: ${reads.reason}`);
       return [path, { projects: { [projectRoot]: { namedInputs: reads.value } } }];
     });
+    if (cacheDirty) {
+      persistTestReadsScans(workspaceRoot, hashByFile);
+    }
+    return results;
   },
 ];
 

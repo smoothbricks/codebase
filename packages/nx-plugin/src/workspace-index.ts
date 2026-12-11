@@ -139,7 +139,7 @@ export function freshIndexedFileData(workspaceRoot: string): FileData[] {
  * this workspace's files, as the other root's (CI's Lint, run 42738719423: the compiled-in fixtures found no crate).
  * Any other root walks under Nx's default for it, inside itself.
  */
-function indexDataDirectory(workspaceRoot: string): string {
+export function indexDataDirectory(workspaceRoot: string): string {
   return isDaemonWorkspace(workspaceRoot)
     ? loadWorkspaceNx(workspaceRoot, 'nx/src/utils/cache-directory').workspaceDataDirectoryForWorkspace(workspaceRoot)
     : join(workspaceRoot, '.nx', 'workspace-data');
