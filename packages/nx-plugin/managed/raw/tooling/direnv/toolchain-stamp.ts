@@ -33,13 +33,22 @@
  * exported variables: leave probes and cache invalidation to final shell entry,
  * after tasks and project hooks have settled the toolchain.
  */
-import { existsSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { join, resolve } from 'node:path';
 import { $ } from 'bun';
 
 const root = resolve(`${process.env.DEVENV_ROOT ?? process.cwd()}/../..`);
 const target = join(root, 'target');
-if (!process.env.DEVENV_SKIP_TASKS && existsSync(target)) {
+if (!process.env.DEVENV_SKIP_TASKS && isOwnedWritableTargetDir(target)) {
   const stamp = join(target, '.toolchain-stamp');
   const identity = await toolchainIdentity();
   const recorded = existsSync(stamp) ? readFileSync(stamp, 'utf8') : null;
@@ -55,7 +64,33 @@ if (!process.env.DEVENV_SKIP_TASKS && existsSync(target)) {
   }
 }
 
+/**
+ * Only maintain a local, owned, writable `target/` directory.
+ * Symlinked targets (e.g. mbx-managed target caches outside the sandbox) or read-only
+ * directories are managed by their own cache key and must never break shell entry with EACCES.
+ */
+function isOwnedWritableTargetDir(targetDir: string): boolean {
+  try {
+    const st = lstatSync(targetDir);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    accessSync(targetDir, constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function toolchainIdentity(): Promise<string> {
+  // Fast path: devenv already pins the exact Nix store profile path in DEVENV_PROFILE,
+  // so avoid spawning rustc/cc subprocesses on every shell entry.
+  const profile = process.env.DEVENV_PROFILE ?? '';
+  if (profile.length > 0) {
+    return [
+      `DEVENV_PROFILE=${profile}`,
+      `SDKROOT=${process.env.SDKROOT ?? ''}`,
+      `DEVELOPER_DIR=${process.env.DEVELOPER_DIR ?? ''}`,
+    ].join('\n');
+  }
   const rustc = await $`rustc -Vv`.quiet().nothrow().text();
   const cc = (await $`cc --version`.quiet().nothrow().text()).split('\n')[0] ?? '';
   return [

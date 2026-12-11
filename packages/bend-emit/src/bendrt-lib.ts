@@ -136,12 +136,13 @@ export function parseBendRtFidTable(
   const lines = cSource.split('\n');
   let fidTableLine = '';
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!;
+    const line = lines[i] ?? '';
     if (line.startsWith('#define FID_')) {
       const parts = line.trim().split(/\s+/);
-      if (parts.length === 3) {
-        const macro = parts[1]!;
-        const num = Number.parseInt(parts[2]!, 10);
+      const macro = parts[1];
+      const numStr = parts[2];
+      if (parts.length === 3 && macro !== undefined && numStr !== undefined) {
+        const num = Number.parseInt(numStr, 10);
         if (Number.isFinite(num)) {
           const bendName = macro.slice(4); // strip FID_
           fids.set(bendName, { fidMacro: macro, fid: num });
@@ -189,6 +190,7 @@ export function emitBendRtLibrary(options: BendRtLibOptions): BendRtLibResult {
     const proc = spawnSync('bun', [bendMain, options.bendFile, '-o', tmpC], {
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
+      timeout: 120_000,
     });
     if (proc.status !== 0) {
       const combined = `${proc.stdout ?? ''}\n${proc.stderr ?? ''}`.trim();

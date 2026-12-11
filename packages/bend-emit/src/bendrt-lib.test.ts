@@ -83,11 +83,12 @@ test('emitBendRtLibrary emits linkable BendRT C library with zero-spawn in-proce
 
     const cc = spawnSync('cc', ['-O2', '-pthread', libC, driverC, '-o', exe], {
       encoding: 'utf8',
+      timeout: 60_000,
     });
     if (cc.status !== 0) {
       throw new Error(`cc failed:\n${cc.stdout}\n${cc.stderr}`);
     }
-    const run = spawnSync(exe, [], { encoding: 'utf8' });
+    const run = spawnSync(exe, [], { encoding: 'utf8', timeout: 30_000 });
     expect(run.status).toBe(0);
     expect(run.stdout.trim()).toBe('376 1572352');
   } finally {
