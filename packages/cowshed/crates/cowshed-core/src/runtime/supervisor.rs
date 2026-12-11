@@ -241,6 +241,9 @@ pub struct WorkspaceSupervisorConfig {
     /// How long the shed may go unused before the keeper stops its Nx daemon: main's
     /// `.cowshed.toml` `[nx] daemon_idle` (04_sandbox.md, "The Nx daemon stays on").
     pub nx_daemon_idle: NxDaemonIdle,
+    /// Whether the supervisor keeps a stock Nx daemon inside sheds: main's
+    /// .cowshed.toml [nx] daemon (default: builtin).
+    pub nx_daemon_mode: crate::storage::bootstrap::NxDaemonMode,
     /// Host-side scratch provider declared in main's `.cowshed.toml` `[scratch]`
     /// (04_sandbox.md, 06_cli.md). `None` keeps the store `TMPDIR`.
     pub scratch: Option<super::scratch::ScratchProviderConfig>,
@@ -443,6 +446,7 @@ impl Default for WorkspaceSupervisorConfig {
             #[cfg(target_os = "macos")]
             host_cpu: crate::host_cpu::Source::Kernel,
             nx_daemon_idle: NxDaemonIdle::DEFAULT,
+            nx_daemon_mode: crate::storage::bootstrap::NxDaemonMode::Builtin,
             scratch: None,
             host_job_path: HostJobPath::Host,
         }
@@ -4818,6 +4822,7 @@ impl WorkspaceSupervisor {
         let nx_daemon = NxDaemonKeeper::for_role(
             WorkspaceRole::for_name(&config.authority.workspace),
             config.nx_daemon_idle,
+            config.nx_daemon_mode,
         );
         let mut inherited_groups = config.inherited_groups;
         let group_ledger = config
@@ -13823,6 +13828,7 @@ mod lifecycle_commitment_tests {
             #[cfg(target_os = "macos")]
             host_cpu: defaults.host_cpu,
             nx_daemon_idle: defaults.nx_daemon_idle,
+            nx_daemon_mode: defaults.nx_daemon_mode,
             scratch: None,
             host_job_path: defaults.host_job_path,
         };

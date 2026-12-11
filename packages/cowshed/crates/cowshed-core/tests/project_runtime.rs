@@ -2774,6 +2774,7 @@ fn supervisor_config_of(
         #[cfg(target_os = "macos")]
         host_cpu: cowshed_core::host_cpu::Source::Kernel,
         nx_daemon_idle: cowshed_core::runtime::supervisor::NxDaemonIdle::DEFAULT,
+        nx_daemon_mode: cowshed_core::storage::bootstrap::NxDaemonMode::Builtin,
         scratch: None,
         host_job_path: cowshed_core::runtime::HostJobPath::Host,
     }

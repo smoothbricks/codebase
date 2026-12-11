@@ -42,6 +42,7 @@ use crate::capabilities::nx;
 use crate::error::{CowshedError, Result};
 use crate::metadata::WorkspaceRole;
 use crate::sandbox::SandboxConfig;
+use crate::storage::bootstrap::NxDaemonMode;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -564,7 +565,14 @@ impl NxDaemonKeeper {
     /// supervisor started for anything else (a failed `rm` restoring the workspace, an ensure
     /// that runs nothing) would otherwise launch a daemon whose start processes then hold the
     /// mount.
-    pub(crate) fn for_role(role: WorkspaceRole, idle: NxDaemonIdle) -> Option<Self> {
+    pub(crate) fn for_role(
+        role: WorkspaceRole,
+        idle: NxDaemonIdle,
+        mode: NxDaemonMode,
+    ) -> Option<Self> {
+        if mode == NxDaemonMode::External {
+            return None;
+        }
         match role {
             WorkspaceRole::Main => None,
             WorkspaceRole::Workspace => {
@@ -1356,8 +1364,24 @@ mod tests {
     const NO_PROJECT: &str = "/cowshed-test-no-such-nx-project";
 
     fn keeper() -> NxDaemonKeeper {
-        NxDaemonKeeper::for_role(WorkspaceRole::Workspace, NxDaemonIdle::DEFAULT)
-            .expect("a shed keeps a daemon")
+        NxDaemonKeeper::for_role(
+            WorkspaceRole::Workspace,
+            NxDaemonIdle::DEFAULT,
+            NxDaemonMode::Builtin,
+        )
+        .expect("a shed keeps a daemon")
+    }
+
+    #[test]
+    fn external_daemon_mode_keeps_no_daemon_for_workspace() {
+        assert!(
+            NxDaemonKeeper::for_role(
+                WorkspaceRole::Workspace,
+                NxDaemonIdle::DEFAULT,
+                NxDaemonMode::External,
+            )
+            .is_none()
+        );
     }
 
     async fn judge(keeper: &mut NxDaemonKeeper, working: bool, daemon: Probe) -> Verdict {
@@ -2805,8 +2829,9 @@ mod lifecycle_authority_tests {
         assert!(!workers.is_empty(), "the daemon forked its plugin workers");
 
         let idle = NxDaemonIdle::new(Duration::from_secs(90)).expect("a positive bound");
-        let mut keeper = NxDaemonKeeper::for_role(WorkspaceRole::Workspace, idle)
-            .expect("a shed keeps a daemon");
+        let mut keeper =
+            NxDaemonKeeper::for_role(WorkspaceRole::Workspace, idle, NxDaemonMode::Builtin)
+                .expect("a shed keeps a daemon");
         assert_eq!(probe(&record), Probe::Live);
         assert_eq!(
             keeper.judge(&root, None, Probe::Live).await,

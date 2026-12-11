@@ -10943,6 +10943,7 @@ self.finish_retire_intent(&workspace).await?;
                 })
             }),
             nx_daemon_idle: main_config.nx_daemon_idle(),
+            nx_daemon_mode: main_config.nx_daemon_mode(),
             scratch,
             host_job_path: super::supervisor::HostJobPath::Host,
         };

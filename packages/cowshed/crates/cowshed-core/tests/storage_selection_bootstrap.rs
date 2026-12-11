@@ -475,6 +475,36 @@ fn nx_remote_cache_defaults_to_builtin_and_accepts_external() {
     }
 }
 
+#[test]
+fn nx_daemon_mode_defaults_to_builtin_and_accepts_external() {
+    use cowshed_core::storage::bootstrap::{NxDaemonMode, NxRemoteCacheMode};
+    assert_eq!(
+        parse_cowshed_config("").unwrap().nx_daemon_mode(),
+        NxDaemonMode::Builtin
+    );
+    assert_eq!(
+        parse_cowshed_config("[nx]\ndaemon = \"builtin\"\n")
+            .unwrap()
+            .nx_daemon_mode(),
+        NxDaemonMode::Builtin
+    );
+    assert_eq!(
+        parse_cowshed_config("[nx]\ndaemon = \"external\"\n")
+            .unwrap()
+            .nx_daemon_mode(),
+        NxDaemonMode::External
+    );
+    let combined = parse_cowshed_config(
+        "[nx]\ndaemon_idle = \"10m\"\nremote_cache = \"external\"\ndaemon = \"external\"\n",
+    )
+    .unwrap();
+    assert_eq!(combined.nx_remote_cache(), NxRemoteCacheMode::External);
+    assert_eq!(combined.nx_daemon_mode(), NxDaemonMode::External);
+    for source in ["[nx]\ndaemon = \"disabled\"\n", "[nx]\ndaemon = false\n"] {
+        assert!(parse_cowshed_config(source).is_err(), "{source:?}");
+    }
+}
+
 /// `[caches] home` reuses `[sandbox] deny`'s parsing: an array of HOME-relative paths of
 /// plain components, normalized, sorted and deduplicated; an empty, absolute or escaping entry is
 /// refused, and so is a section without its key.
