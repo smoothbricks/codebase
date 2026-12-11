@@ -26,6 +26,7 @@ interface ManagedFileDescriptor {
   executable?: boolean;
   releasePackagesOnly?: boolean;
   cloudflareDeployOnly?: boolean;
+  nxPatchOnly?: boolean;
 }
 
 export interface ManagedFileContext {
@@ -62,6 +63,8 @@ export interface ManagedFileContext {
   remoteCache?: PackageRemoteCacheConfig;
   /** Declared mbx remote cache from the root smoo config; absent means Cargo builds without mbx. */
   mbxRemote?: PackageMbxRemoteConfig;
+  /** Task runner owning workspace execution: 'nx' (default) or 'external'. */
+  taskRunner?: 'nx' | 'external';
   /**
    * Cross-built test archives the graph can produce, one per foreign target
    * triple the cargo workspace declares. Empty for a repository that declares
@@ -94,6 +97,7 @@ const managedFiles: ManagedFileDescriptor[] = [
     kind: 'raw',
     source: managedNxPatch.path,
     target: managedNxPatch.path,
+    nxPatchOnly: true,
   },
   {
     kind: 'raw',
@@ -334,6 +338,9 @@ export const managedFileTargetsForTest = managedFiles.map(({ target, executable 
  * Cloudflare has no preview stage to clean up.
  */
 function managedFileApplies(file: ManagedFileDescriptor, context: ManagedFileContext): boolean {
+  if (file.nxPatchOnly === true && context.taskRunner === 'external') {
+    return false;
+  }
   if (file.releasePackagesOnly === true && !context.hasReleasePackages && !context.hasProductionDeployTargets) {
     return false;
   }

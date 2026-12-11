@@ -390,6 +390,34 @@ describe('root smoo monorepo policy', () => {
     }
   });
 
+  it('skips required overrides.nx and patchedDependencies.nx when smoo.taskRunner is external', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'smoo-package-policy-'));
+    try {
+      await writeJson(
+        join(root, 'package.json'),
+        validRootPackage({
+          smoo: { taskRunner: 'external' },
+          overrides: {},
+          patchedDependencies: {},
+        }),
+      );
+      const errors = captureConsoleErrors();
+
+      validateRootPackagePolicy(root);
+      const nxErrors = errors.filter(
+        (line) => line.includes('overrides.nx') || line.includes('patchedDependencies.nx@'),
+      );
+      expect(nxErrors).toEqual([]);
+
+      applyNxPatchDefaults(root);
+      const rootPackage = await readJson(join(root, 'package.json'));
+      expect(rootPackage.overrides).toEqual({});
+      expect(rootPackage.patchedDependencies).toEqual({});
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('rejects broad production named inputs and fixes them precisely', async () => {
     const root = await mkdtemp(join(tmpdir(), 'smoo-package-policy-'));
     try {

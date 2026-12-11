@@ -323,6 +323,8 @@ export interface PackageSmooConfig {
   privateNpm?: PackagePrivateNpmConfig;
   /** Declared self-hosted Nx remote cache; absent means local caching only. */
   remoteCache?: PackageRemoteCacheConfig;
+  /** Task runner owning workspace execution: `'nx'` (default) or `'external'` (skips managed Nx patch/override requirements). */
+  taskRunner?: 'nx' | 'external';
   /** Declared mbx remote cache for Cargo builds; absent means CI builds Cargo without mbx. */
   mbxRemote?: PackageMbxRemoteConfig;
   /** Provider-neutral local secret commands. CI supplies these variables externally. */

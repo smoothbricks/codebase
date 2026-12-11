@@ -291,4 +291,16 @@ describe('managed-files generator', () => {
       format.mockRestore();
     }
   });
+  it('omits managed patches/nx@24.1.1.patch when smoo.taskRunner is external', async () => {
+    const tree = workspace();
+    updateJson<PackageJson>(tree, 'package.json', (pkg) => ({
+      ...pkg,
+      smoo: { ...pkg.smoo, taskRunner: 'external' },
+    }));
+
+    await generate(tree);
+
+    expect(tree.exists('patches/nx@24.1.1.patch')).toBe(false);
+    expect(tree.exists('patches/ttsc@0.39.3.patch')).toBe(true);
+  });
 });

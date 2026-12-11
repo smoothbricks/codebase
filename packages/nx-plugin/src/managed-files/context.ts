@@ -78,6 +78,7 @@ export function deriveManagedFileContext(
     cargoCredentials,
     remoteCache: manifest?.smoo?.remoteCache,
     mbxRemote: manifest?.smoo?.mbxRemote,
+    taskRunner: manifest?.smoo?.taskRunner,
     macosPlatformArchitectures: MACOS_PLATFORM_TARGET_GLOBS.some((glob) => releasePlatformTargetGlobs.includes(glob))
       ? macosPlatformArchitecturesForTest(targetNames)
       : [],

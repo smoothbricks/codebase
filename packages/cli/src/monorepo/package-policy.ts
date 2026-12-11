@@ -165,10 +165,14 @@ export function applyNxPatchDefaults(root: string): void {
   if (!rootPackage) {
     return;
   }
+  const externalRunner = rootPackage.smoo?.taskRunner === 'external';
   const overrides = rootPackage.overrides ?? {};
   const patches = rootPackage.patchedDependencies ?? {};
-  let changed = setStringProperty(overrides, 'nx', managedNxPatch.version);
-  changed = setStringProperty(patches, managedNxPatch.key, managedNxPatch.path) || changed;
+  let changed = false;
+  if (!externalRunner) {
+    changed = setStringProperty(overrides, 'nx', managedNxPatch.version) || changed;
+    changed = setStringProperty(patches, managedNxPatch.key, managedNxPatch.path) || changed;
+  }
   for (const key of Object.keys(patches)) {
     if (key.startsWith('nx@') && key !== managedNxPatch.key) {
       delete patches[key];
@@ -180,8 +184,12 @@ export function applyNxPatchDefaults(root: string): void {
     delete developerLinks.nx;
     changed = true;
   }
-  rootPackage.overrides = overrides;
-  rootPackage.patchedDependencies = patches;
+  if (!externalRunner || Object.keys(overrides).length > 0) {
+    rootPackage.overrides = overrides;
+  }
+  if (!externalRunner || Object.keys(patches).length > 0) {
+    rootPackage.patchedDependencies = patches;
+  }
   if (changed) {
     writeJsonObject(rootPackagePath, rootPackage);
     console.log('updated        package.json nx patch policy');
@@ -1012,16 +1020,19 @@ function validateRootNxScriptInference(rootPackage: PackageJson): number {
 
 function validateNxPatchPolicy(rootPackage: PackageJson): number {
   let failures = 0;
-  if (rootPackage.overrides?.nx !== managedNxPatch.version) {
-    console.error(`package.json overrides.nx must be ${managedNxPatch.version}; run smoo monorepo update`);
-    failures++;
-  }
+  const externalRunner = rootPackage.smoo?.taskRunner === 'external';
   const patches = rootPackage.patchedDependencies ?? {};
-  if (patches[managedNxPatch.key] !== managedNxPatch.path) {
-    console.error(
-      `package.json patchedDependencies.${managedNxPatch.key} must be ${managedNxPatch.path}; run smoo monorepo update`,
-    );
-    failures++;
+  if (!externalRunner) {
+    if (rootPackage.overrides?.nx !== managedNxPatch.version) {
+      console.error(`package.json overrides.nx must be ${managedNxPatch.version}; run smoo monorepo update`);
+      failures++;
+    }
+    if (patches[managedNxPatch.key] !== managedNxPatch.path) {
+      console.error(
+        `package.json patchedDependencies.${managedNxPatch.key} must be ${managedNxPatch.path}; run smoo monorepo update`,
+      );
+      failures++;
+    }
   }
   for (const key of Object.keys(patches)) {
     if (key.startsWith('nx@') && key !== managedNxPatch.key) {
