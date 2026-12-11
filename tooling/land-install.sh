@@ -78,6 +78,29 @@ cs() {
   cowshed --project "$main" "$@"
 }
 
+# On Linux, detached after-land jobs and 'cowshed exec --host' run in a clean environment without XDG_RUNTIME_DIR or
+# DBUS_SESSION_BUS_ADDRESS, which 'systemctl --user' needs to reach the user systemd manager. Restore /run/user/<uid>
+# when its user bus or systemd socket is present and the inherited XDG_RUNTIME_DIR does not hold one.
+ensure_linux_user_bus() {
+  [ "$(uname -s)" = Linux ] || return 0
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && { [ -S "$XDG_RUNTIME_DIR/bus" ] || [ -S "$XDG_RUNTIME_DIR/systemd/private" ]; }; then
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$XDG_RUNTIME_DIR/bus" ]; then
+      DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+      export DBUS_SESSION_BUS_ADDRESS
+    fi
+    return 0
+  fi
+  linux_runtime_dir="/run/user/$(id -u)"
+  if [ -S "$linux_runtime_dir/bus" ] || [ -S "$linux_runtime_dir/systemd/private" ]; then
+    XDG_RUNTIME_DIR=$linux_runtime_dir
+    export XDG_RUNTIME_DIR
+    if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -S "$linux_runtime_dir/bus" ]; then
+      DBUS_SESSION_BUS_ADDRESS="unix:path=$linux_runtime_dir/bus"
+      export DBUS_SESSION_BUS_ADDRESS
+    fi
+  fi
+}
+
 # One land-status line for $head on stdout: record KIND [WHY [COMMAND]].
 record() {
   bun "$here/land-install.ts" record "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$head" "$@"
@@ -246,7 +269,7 @@ if [ "$cli" = unsupported ]; then
 fi
 target=${cli% *}
 platform=${cli#* }
-
+ensure_linux_user_bus
 stage=$(bun "$here/land-install.ts" stage-dir "$main" "$head")
 binary=$stage/dist/bin/$platform/cowshed
 command=$(bun "$here/land-install.ts" command "$main" "$binary")

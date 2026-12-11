@@ -18,8 +18,10 @@ use super::{
     LaunchAgentTarget, LaunchctlOutput, LaunchdServiceStatus, Mutation, PRIVATE_DIRECTORY_MODE,
     RequiredDirectory, ServiceLifecycle, is_unsafe_xml_control,
 };
+use cowshed_core::gateway_sessions::effective_uid;
 use cowshed_core::runtime::job_cgroup::{CONTROLLER_LEAF, Controller, DELEGATED_CGROUP_UNIT_ENV};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 
 /// `systemctl`, found on `PATH`: a distribution keeps it wherever it likes.
@@ -329,6 +331,77 @@ pub(super) fn control_arguments(
         ControlAction::Print => &["--user", "show", unit, SHOWN_PROPERTIES],
     };
     words.iter().copied().map(OsString::from).collect()
+}
+
+/// Ensures `systemctl --user` can reach the calling user's systemd manager even when invoked from
+/// a clean environment (such as `cowshed exec --host` or a detached after-land job) where
+/// `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS` were stripped.
+pub(super) fn prepare_control_command(command: &mut std::process::Command) {
+    let current_xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let current_dbus = std::env::var_os("DBUS_SESSION_BUS_ADDRESS");
+    let (xdg, dbus) = resolve_user_bus_env(
+        effective_uid(),
+        current_xdg.as_deref(),
+        current_dbus.as_deref(),
+        Path::new("/run/user"),
+    );
+    if let Some(dir) = xdg {
+        command.env("XDG_RUNTIME_DIR", dir);
+    }
+    if let Some(addr) = dbus {
+        command.env("DBUS_SESSION_BUS_ADDRESS", addr);
+    }
+}
+
+fn is_socket(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .map(|meta| meta.file_type().is_socket())
+        .unwrap_or(false)
+}
+
+fn has_user_manager_socket(dir: &Path) -> bool {
+    is_socket(&dir.join("bus")) || is_socket(&dir.join("systemd").join("private"))
+}
+
+fn dbus_address_for(dir: &Path) -> Option<OsString> {
+    let bus = dir.join("bus");
+    if !is_socket(&bus) {
+        return None;
+    }
+    let mut addr = OsString::from("unix:path=");
+    addr.push(bus.as_os_str());
+    Some(addr)
+}
+
+/// Pure resolver for the Linux user systemd/D-Bus environment variables passed to `systemctl --user`.
+fn resolve_user_bus_env(
+    uid: u32,
+    current_xdg: Option<&Path>,
+    current_dbus: Option<&OsStr>,
+    runtime_root: &Path,
+) -> (Option<PathBuf>, Option<OsString>) {
+    let dbus_missing = current_dbus.is_none_or(OsStr::is_empty);
+    if let Some(dir) = current_xdg
+        && !dir.as_os_str().is_empty()
+        && has_user_manager_socket(dir)
+    {
+        let dbus = if dbus_missing {
+            dbus_address_for(dir)
+        } else {
+            None
+        };
+        return (None, dbus);
+    }
+    let fallback = runtime_root.join(uid.to_string());
+    if !has_user_manager_socket(&fallback) {
+        return (None, None);
+    }
+    let dbus = if dbus_missing {
+        dbus_address_for(&fallback)
+    } else {
+        None
+    };
+    (Some(fallback), dbus)
 }
 
 /// The loaded state `systemctl show` answered. It exits 0 for a unit the manager has never
@@ -912,5 +985,53 @@ mod tests {
             print_hint(1000, "dev.cowshed.gateway"),
             "systemctl --user show dev.cowshed.gateway.service"
         );
+    }
+
+    #[test]
+    fn resolves_linux_user_bus_env_when_stripped_or_invalid() {
+        use std::os::unix::net::UnixListener;
+
+        let root = std::env::temp_dir().join(format!("b{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let uid = 42_u32;
+        let user_dir = root.join(uid.to_string());
+        std::fs::create_dir_all(&user_dir).expect("create fake runtime dir");
+        let bus_path = user_dir.join("bus");
+        let _listener = UnixListener::bind(&bus_path).expect("bind fake user bus socket");
+
+        // Stripped environment restores both XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS.
+        let (xdg, dbus) = resolve_user_bus_env(uid, None, None, &root);
+        assert_eq!(xdg.as_deref(), Some(user_dir.as_path()));
+        assert_eq!(
+            dbus.as_deref(),
+            Some(OsStr::new(&format!("unix:path={}", bus_path.display())))
+        );
+
+        // Stale XDG_RUNTIME_DIR without sockets falls back to runtime_root/<uid>.
+        let stale = root.join("stale");
+        std::fs::create_dir_all(&stale).expect("create stale dir");
+        let (xdg, dbus) = resolve_user_bus_env(uid, Some(&stale), None, &root);
+        assert_eq!(xdg.as_deref(), Some(user_dir.as_path()));
+        assert!(dbus.is_some());
+
+        // Valid inherited XDG_RUNTIME_DIR is kept; missing DBUS is filled from it.
+        let (xdg, dbus) = resolve_user_bus_env(uid, Some(&user_dir), None, &root);
+        assert_eq!(xdg, None);
+        assert_eq!(
+            dbus.as_deref(),
+            Some(OsStr::new(&format!("unix:path={}", bus_path.display())))
+        );
+
+        // Explicit DBUS_SESSION_BUS_ADDRESS is preserved untouched.
+        let (xdg, dbus) = resolve_user_bus_env(
+            uid,
+            Some(&user_dir),
+            Some(OsStr::new("unix:path=/custom")),
+            &root,
+        );
+        assert_eq!(xdg, None);
+        assert_eq!(dbus, None);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

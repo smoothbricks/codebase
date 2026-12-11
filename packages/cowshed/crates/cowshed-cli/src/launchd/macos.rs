@@ -199,6 +199,9 @@ pub(super) fn control_arguments(
     }
 }
 
+/// macOS `launchctl` reaches launchd by uid (`gui/<uid>`) without extra environment variables.
+pub(super) fn prepare_control_command(_command: &mut std::process::Command) {}
+
 /// The loaded state `launchctl print` answered. A normal non-zero exit means the service is
 /// absent; signal termination remains an operational error.
 pub(super) fn service_status(

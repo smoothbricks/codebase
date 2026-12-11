@@ -1506,8 +1506,10 @@ impl LaunchctlCommand for NativeLaunchctlCommand {
         // The child's role is its tool, the op's first word.
         let op = deadline.op();
         let role = op.split_once(' ').map_or(op, |(tool, _)| tool);
-        let output =
-            deadline::output_within(role, Command::new(executable).args(arguments), deadline)?;
+        let mut command = Command::new(executable);
+        command.args(arguments);
+        platform::prepare_control_command(&mut command);
+        let output = deadline::output_within(role, &mut command, deadline)?;
         let status = if output.status.success() {
             CommandStatus::Success
         } else if let Some(code) = output.status.code() {

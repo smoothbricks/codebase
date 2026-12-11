@@ -608,6 +608,7 @@ gateway)
   cwd=elsewhere
   [ "$(pwd)" = / ] && cwd=/
   echo "gateway status [cwd $cwd]" >>"$FIX_STATE/cowshed.log"
+  echo "[xdg \${XDG_RUNTIME_DIR:-unset}] [dbus \${DBUS_SESSION_BUS_ADDRESS:-unset}]" >>"$FIX_STATE/status-env.log"
   if [ -f "$FIX_STATE/installed-status.json" ]; then cat "$FIX_STATE/installed-status.json"; else cat "$FIX_STATE/status.json"; fi
   ;;
 *) exit 64 ;;
@@ -735,7 +736,12 @@ interface Install {
   approve(directory: string, envrc: string): void;
   /** What a stand-in logged, one entry per call. */
   log(name: string): readonly string[];
-  run(options?: { readonly machine?: string; readonly args?: readonly string[] }): Run;
+  run(options?: {
+    readonly machine?: string;
+    readonly system?: string;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly args?: readonly string[];
+  }): Run;
   /** The same run, started and not waited for, so another install can be started while it works. */
   start(options?: { readonly machine?: string; readonly args?: readonly string[] }): Promise<Run>;
 }
@@ -803,15 +809,29 @@ function fixture(changed: readonly string[] = [COWSHED_CHANGE]): Install {
   // The operator approved main's .envrc.
   approve(main, MAIN_ENVRC);
   const script = join(main, 'tooling/land-install.sh');
-  const environment = (machine: string | undefined): NodeJS.ProcessEnv => ({
-    ...process.env,
-    ...GIT_ENV,
-    PATH: `${bin}:${process.env.PATH}`,
-    FIX_BUN: bun,
-    FIX_NX: nx,
-    FIX_STATE: state,
-    FIX_MACHINE: machine ?? 'arm64',
-  });
+  const environment = (options: {
+    readonly machine?: string;
+    readonly system?: string;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+  }): NodeJS.ProcessEnv => {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...GIT_ENV,
+      PATH: `${bin}:${process.env.PATH}`,
+      FIX_BUN: bun,
+      FIX_NX: nx,
+      FIX_STATE: state,
+      FIX_MACHINE: options.machine ?? 'arm64',
+    };
+    if (options.system !== undefined) env.FIX_SYSTEM = options.system;
+    if (options.env !== undefined) {
+      for (const [key, value] of Object.entries(options.env)) {
+        if (value === undefined) delete env[key];
+        else env[key] = value;
+      }
+    }
+    return env;
+  };
   return {
     main,
     before,
@@ -829,7 +849,7 @@ function fixture(changed: readonly string[] = [COWSHED_CHANGE]): Install {
       const run = spawnSync('sh', [script, ...(options.args ?? [before, head])], {
         cwd: main,
         encoding: 'utf8',
-        env: environment(options.machine),
+        env: environment(options),
       });
       return { status: run.status ?? -1, stdout: run.stdout, stderr: run.stderr };
     },
@@ -837,7 +857,7 @@ function fixture(changed: readonly string[] = [COWSHED_CHANGE]): Install {
       const { promise, resolve } = Promise.withResolvers<Run>();
       const child = spawn('sh', [script, ...(options.args ?? [before, head])], {
         cwd: main,
-        env: environment(options.machine),
+        env: environment(options),
       });
       let stdout = '';
       let stderr = '';
@@ -1637,5 +1657,26 @@ describe('land-install.sh', () => {
     expect(run.stdout).toBe('');
     expect(run.stderr).toContain('usage: land-install.sh <before> <head>');
     expect(install.log('nx.log')).toEqual([]);
+  });
+
+  it('restores Linux XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS from /run/user/<uid> when stripped', () => {
+    if (process.platform !== 'linux' || typeof process.getuid !== 'function') return;
+    const runtimeDir = `/run/user/${process.getuid()}`;
+    const hasBus = existsSync(join(runtimeDir, 'bus'));
+    const hasSystemd = existsSync(join(runtimeDir, 'systemd', 'private'));
+    if (!hasBus && !hasSystemd) return;
+    const install = fixture();
+    const run = install.run({
+      system: 'Linux',
+      machine: 'x86_64',
+      env: { XDG_RUNTIME_DIR: undefined, DBUS_SESSION_BUS_ADDRESS: undefined },
+    });
+    expect(run.status, run.stderr).toBe(0);
+    expect(onlyLine(run.stdout).text).toBe('installed');
+    const statusLine = install.log('status-env.log')[0];
+    expect(statusLine).toContain(`[xdg ${runtimeDir}]`);
+    if (hasBus) {
+      expect(statusLine).toContain(`[dbus unix:path=${runtimeDir}/bus]`);
+    }
   });
 });
