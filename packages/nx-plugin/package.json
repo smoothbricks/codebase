@@ -351,6 +351,12 @@
       "development": "./src/managed-files/context.ts",
       "import": "./dist/managed-files/context.js",
       "default": "./dist/managed-files/context.js"
+    },
+    "./executors": {
+      "types": "./dist/executors/index.d.ts",
+      "development": "./src/executors/index.ts",
+      "import": "./dist/executors/index.js",
+      "default": "./dist/executors/index.js"
     }
   },
   "bin": {

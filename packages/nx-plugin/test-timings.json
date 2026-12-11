@@ -58,6 +58,7 @@
     "src/nx-foreign-workspace-env.test.ts": 927,
     "src/cross-check-policy.test.ts": 899,
     "src/nx-cache-kept-outputs.test.ts": 892,
+    "src/executors/index.test.ts": 100,
     "src/executors/all-verdicts/executor.test.ts": 833,
     "src/bin/smoo-nx-suite-minimum.test.ts": 820,
     "src/nx-resident-graph-workers.test.ts": 817,
