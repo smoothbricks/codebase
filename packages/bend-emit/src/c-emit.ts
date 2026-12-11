@@ -20,7 +20,7 @@ export type CNatUnOp = 'double' | 'popcount' | 'ctz_z0' | 'ctz_z64';
 export type CU32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
 export type CU32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
 export type CU32ShiftOp = 'shl' | 'shr';
-export type CU32ToNatOp = 'to_nat' | 'popcount' | 'ctz';
+export type CU32ToNatOp = 'to_nat' | 'popcount' | 'ctz' | 'log2';
 export type CU32Op = CU32BinOp | CU32UnOp | CU32ShiftOp | CU32ToNatOp | 'from_nat';
 
 export type CExpr =
@@ -67,6 +67,9 @@ export interface CProgramInput {
   readonly prefix: string;
   readonly modelName: string;
   readonly emittedBy: string;
+  readonly arena?: boolean;
+  readonly closureDigest?: string;
+  readonly provenLaws?: readonly string[];
   readonly fns: readonly CFn[];
   readonly exportedNames: ReadonlySet<string>;
   readonly adts: readonly CAdtTy[];
@@ -285,6 +288,7 @@ function topoSortAdts(
   adts: readonly CAdtTy[],
   adtCtors: (adt: CAdtTy) => readonly CCtorInfo[],
   tyName: (t: CTy) => string,
+  recursiveAdts: ReadonlySet<string>,
   refuse: (what: string) => never,
 ): CAdtTy[] {
   const byKey = new Map<string, CAdtTy>();
@@ -304,7 +308,10 @@ function topoSortAdts(
     for (const c of adtCtors(a)) {
       for (const f of c.fields) {
         if (f.ty.k === 'adt') {
-          const dep = byKey.get(tyName(f.ty));
+          const depKey = tyName(f.ty);
+          // Recursive ADTs are stored by pointer in arena mode, so they do not create a value-size dependency cycle.
+          if (recursiveAdts.has(depKey)) continue;
+          const dep = byKey.get(depKey);
           if (dep !== undefined) visit(dep);
         }
       }
@@ -613,6 +620,34 @@ function cU32Helpers(ops: ReadonlySet<CU32Op>): string {
 #endif
 }`);
   }
+  if (ops.has('log2')) {
+    parts.push(`static inline uint64_t bend_u32_log2(uint32_t a) {
+  if (a == UINT32_C(0)) {
+    return UINT64_C(0);
+  }
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_clz)
+  return (uint64_t)(31 - __builtin_clz((unsigned int)a));
+#else
+  uint32_t x = a;
+  uint64_t c = UINT64_C(0);
+  while (x > UINT32_C(1)) {
+    x >>= 1u;
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+#else
+  uint32_t x = a;
+  uint64_t c = UINT64_C(0);
+  while (x > UINT32_C(1)) {
+    x >>= 1u;
+    c += UINT64_C(1);
+  }
+  return c;
+#endif
+}`);
+  }
   return parts.length > 0 ? `${parts.join('\n\n')}\n\n` : '';
 }
 
@@ -626,6 +661,9 @@ export function emitC11(input: CProgramInput): CEmission {
     prefix,
     modelName,
     emittedBy,
+    arena = false,
+    closureDigest,
+    provenLaws,
     fns,
     exportedNames,
     adts,
@@ -643,18 +681,25 @@ export function emitC11(input: CProgramInput): CEmission {
   if (exportedNames.size === 0 || fns.length === 0) {
     refuse('C11 target requires at least one exported function (--fns)');
   }
-  if (lists.length > 0) {
-    const first = lists[0];
-    refuse(
-      `C11 target does not support heap-allocated ${first !== undefined ? showRawTy(first) : 'List'} (pure value-level C11 has no allocator)`,
-    );
+  const hasHeapTypes = lists.length > 0 || recursiveAdts.size > 0;
+  if (!arena) {
+    if (lists.length > 0) {
+      const first = lists[0];
+      refuse(
+        `C11 target does not support heap-allocated ${first !== undefined ? showRawTy(first) : 'List'} (pure value-level C11 has no allocator; pass --c-arena for freestanding bump-arena allocation)`,
+      );
+    }
+    if (recursiveAdts.size > 0) {
+      const names = [...recursiveAdts].sort().join(', ');
+      refuse(
+        `C11 target does not support recursive ADT ${names} (pure value-level C11 has no allocator; pass --c-arena for freestanding bump-arena allocation)`,
+      );
+    }
   }
-  if (recursiveAdts.size > 0) {
-    const names = [...recursiveAdts].sort().join(', ');
-    refuse(`C11 target does not support recursive ADT ${names} (pure value-level C11 has no allocator)`);
-  }
+  const useArena = arena && hasHeapTypes;
+  const arenaType = `${prefix}_Arena`;
 
-  const sortedAdts = topoSortAdts(adts, adtCtors, tyName, refuse);
+  const sortedAdts = topoSortAdts(adts, adtCtors, tyName, useArena ? recursiveAdts : new Set<string>(), refuse);
 
   // Track C ordinary-namespace identifiers to prevent silent collisions.
   const globalIds = new Map<string, string>();
@@ -707,6 +752,31 @@ export function emitC11(input: CProgramInput): CEmission {
     layouts.push(layout);
   }
 
+  const listStructName = (t: CTy): string => `${prefix}_${tyName(t)}`;
+  const isRecAdt = (t: CTy): boolean => t.k === 'adt' && useArena && recursiveAdts.has(tyName(t));
+  const listTypes: { readonly ty: Extract<CTy, { k: 'list' }>; readonly key: string; readonly structName: string }[] =
+    [];
+  if (useArena) {
+    claimGlobal(arenaType, 'freestanding bump arena type');
+    claimGlobal(`${prefix}_arena_init`, 'freestanding bump arena init');
+    claimGlobal(`${prefix}_arena_alloc`, 'freestanding bump arena allocator');
+    for (const l of lists) {
+      if (l.k !== 'list') continue;
+      const key = tyName(l);
+      const structName = listStructName(l);
+      claimGlobal(structName, `list node ${showRawTy(l)}`);
+      claimGlobal(`${prefix}_cons_${key}`, `list cons helper ${showRawTy(l)}`);
+      claimGlobal(`${prefix}_append_${key}`, `list append helper ${showRawTy(l)}`);
+      listTypes.push({ ty: l, key, structName });
+    }
+    for (const layout of layouts) {
+      if (!recursiveAdts.has(layout.key)) continue;
+      for (const c of layout.ctors) {
+        claimGlobal(`${layout.cType}_mk_${id(c.name)}`, `recursive ADT constructor ${layout.key}.${c.name}`);
+      }
+    }
+  }
+
   const cTy = (t: CTy): string => {
     switch (t.k) {
       case 'nat':
@@ -716,11 +786,12 @@ export function emitC11(input: CProgramInput): CEmission {
       case 'bool':
         return 'bool';
       case 'list':
-        return refuse(`C11 target does not support heap-allocated ${showRawTy(t)}`);
+        if (!useArena) return refuse(`C11 target does not support heap-allocated ${showRawTy(t)}`);
+        return `${listStructName(t)} *`;
       case 'adt': {
         const layout = layoutMap.get(tyName(t));
         if (layout === undefined) return refuse(`C11 target missing ADT layout for ${showRawTy(t)}`);
-        return layout.cType;
+        return recursiveAdts.has(layout.key) && useArena ? `${layout.cType} *` : layout.cType;
       }
     }
   };
@@ -737,7 +808,51 @@ export function emitC11(input: CProgramInput): CEmission {
 
   // Emit type declarations (shared identically between header and .c file).
   let typeDecls = '';
+  if (useArena) {
+    typeDecls += `#ifndef BEND_MAYBE_UNUSED
+#if defined(__clang__) || defined(__GNUC__)
+#define BEND_MAYBE_UNUSED __attribute__((unused))
+#else
+#define BEND_MAYBE_UNUSED
+#endif
+#endif
+
+typedef struct {
+  uint8_t *buf;
+  size_t cap;
+  size_t pos;
+  bool oom;
+} ${arenaType};
+
+static inline BEND_MAYBE_UNUSED ${arenaType} ${prefix}_arena_init(uint8_t *buf, size_t cap) {
+  return ((${arenaType}){ .buf = buf, .cap = cap, .pos = 0, .oom = false });
+}
+
+static inline BEND_MAYBE_UNUSED void *${prefix}_arena_alloc(${arenaType} *a, size_t size, size_t align) {
+  if (a == NULL || a->oom) return NULL;
+  size_t mask = align > 1 ? (align - 1) : 0;
+  size_t off = (a->pos + mask) & ~mask;
+  if (off < a->pos || off > a->cap || size > (a->cap - off)) {
+    a->oom = true;
+    return NULL;
+  }
+  a->pos = off + size;
+  return (void *)(a->buf + off);
+}
+
+`;
+    for (const l of listTypes) {
+      typeDecls += `typedef struct ${l.structName}_s ${l.structName};\n`;
+    }
+    for (const layout of layouts) {
+      if (recursiveAdts.has(layout.key)) {
+        typeDecls += `typedef struct ${layout.cType}_s ${layout.cType};\n`;
+      }
+    }
+    if (listTypes.length > 0 || recursiveAdts.size > 0) typeDecls += '\n';
+  }
   for (const layout of layouts) {
+    const rec = useArena && recursiveAdts.has(layout.key);
     if (layout.kind === 'empty') {
       typeDecls += `typedef uint8_t ${layout.cType};\n\n`;
     } else if (layout.kind === 'enum') {
@@ -745,20 +860,86 @@ export function emitC11(input: CProgramInput): CEmission {
     } else if (layout.kind === 'product') {
       const ctor = layout.ctors[0];
       if (ctor === undefined) continue;
-      typeDecls += `typedef struct {\n${ctor.fields.map((f) => `  ${cTy(f.ty)} ${f.cName};`).join('\n')}\n} ${layout.cType};\n\n`;
+      if (rec) {
+        typeDecls += `struct ${layout.cType}_s {\n${ctor.fields.map((f) => `  ${cTy(f.ty)} ${f.cName};`).join('\n')}\n};\n\n`;
+      } else {
+        typeDecls += `typedef struct {\n${ctor.fields.map((f) => `  ${cTy(f.ty)} ${f.cName};`).join('\n')}\n} ${layout.cType};\n\n`;
+      }
     } else {
       const payloadCtors = layout.ctors.filter((c) => c.fields.length > 0);
       typeDecls += `typedef enum {\n${layout.ctors.map((c, i) => `  ${c.constName} = ${i}`).join(',\n')}\n} ${layout.tagType};\n\n`;
-      typeDecls += `typedef struct {\n  ${layout.tagType} tag;\n  union {\n${payloadCtors
+      const body = `  ${layout.tagType} tag;\n  union {\n${payloadCtors
         .map(
           (c) =>
             `    struct {\n${c.fields.map((f) => `      ${cTy(f.ty)} ${f.cName};`).join('\n')}\n    } ${c.memberName};`,
         )
-        .join('\n')}\n  } payload;\n} ${layout.cType};\n\n`;
+        .join('\n')}\n  } payload;`;
+      if (rec) {
+        typeDecls += `struct ${layout.cType}_s {\n${body}\n};\n\n`;
+      } else {
+        typeDecls += `typedef struct {\n${body}\n} ${layout.cType};\n\n`;
+      }
     }
   }
-  const formatParams = (params: readonly CParam[]): string =>
-    params.length === 0 ? 'void' : params.map((p) => `${cTy(p.ty)} ${cVar(p.name)}`).join(', ');
+  if (useArena) {
+    for (const l of listTypes) {
+      const elC = cTy(l.ty.el);
+      typeDecls += `struct ${l.structName}_s {\n  ${elC} head;\n  ${l.structName} *tail;\n};\n\n`;
+      typeDecls += `static inline BEND_MAYBE_UNUSED ${l.structName} *${prefix}_cons_${l.key}(${arenaType} *a, ${elC} head, ${l.structName} *tail) {
+  ${l.structName} *node = (${l.structName} *)${prefix}_arena_alloc(a, sizeof(${l.structName}), _Alignof(${l.structName}));
+  if (node == NULL) return NULL;
+  node->head = head;
+  node->tail = tail;
+  return node;
+}
+
+static inline BEND_MAYBE_UNUSED ${l.structName} *${prefix}_append_${l.key}(${arenaType} *a, ${l.structName} *xs, ${l.structName} *ys) {
+  ${l.structName} *head = NULL;
+  ${l.structName} **end = &head;
+  for (; xs != NULL; xs = xs->tail) {
+    ${l.structName} *node = (${l.structName} *)${prefix}_arena_alloc(a, sizeof(${l.structName}), _Alignof(${l.structName}));
+    if (node == NULL) return NULL;
+    node->head = xs->head;
+    node->tail = NULL;
+    *end = node;
+    end = &node->tail;
+  }
+  *end = ys;
+  return head;
+}
+
+`;
+    }
+    for (const layout of layouts) {
+      if (!recursiveAdts.has(layout.key)) continue;
+      for (const c of layout.ctors) {
+        const mkName = `${layout.cType}_mk_${id(c.name)}`;
+        const params = [`${arenaType} *a`, ...c.fields.map((f) => `${cTy(f.ty)} ${f.cName}`)].join(', ');
+        let initLines = '';
+        if (layout.kind === 'product') {
+          initLines = c.fields.map((f) => `  node->${f.cName} = ${f.cName};`).join('\n');
+        } else {
+          const fieldLines = c.fields.map((f) => `  node->payload.${c.memberName}.${f.cName} = ${f.cName};`).join('\n');
+          initLines = `  node->tag = ${c.constName};${fieldLines.length > 0 ? `\n${fieldLines}` : ''}`;
+        }
+        typeDecls += `static inline BEND_MAYBE_UNUSED ${layout.cType} *${mkName}(${params}) {
+  ${layout.cType} *node = (${layout.cType} *)${prefix}_arena_alloc(a, sizeof(${layout.cType}), _Alignof(${layout.cType}));
+  if (node == NULL) return NULL;
+${initLines}
+  return node;
+}
+
+`;
+      }
+    }
+  }
+  const formatParams = (params: readonly CParam[]): string => {
+    const parts = [
+      ...(useArena ? [`${arenaType} *bend_arena`] : []),
+      ...params.map((p) => `${cTy(p.ty)} ${cVar(p.name)}`),
+    ];
+    return parts.length === 0 ? 'void' : parts.join(', ');
+  };
 
   let usesUnreachable = false;
 
@@ -789,14 +970,28 @@ export function emitC11(input: CProgramInput): CEmission {
       case 'cmp':
         return `(${cExpr(e.a)} ${e.op} ${cExpr(e.b)})`;
       case 'nil':
-      case 'cons':
-      case 'append':
-        return refuse(`C11 target does not support List operation ${e.k}`);
+        if (!useArena) return refuse('C11 target does not support List operation nil');
+        return 'NULL';
+      case 'cons': {
+        if (!useArena) return refuse('C11 target does not support List operation cons');
+        const listKey = tyName({ k: 'list', el: e.el });
+        return `${prefix}_cons_${listKey}(bend_arena, ${cExpr(e.h)}, ${cExpr(e.t)})`;
+      }
+      case 'append': {
+        if (!useArena) return refuse('C11 target does not support List operation append');
+        const listKey = tyName({ k: 'list', el: e.el });
+        return `${prefix}_append_${listKey}(bend_arena, ${cExpr(e.a)}, ${cExpr(e.b)})`;
+      }
       case 'ctor': {
         const layout = layoutMap.get(tyName(e.ty));
         if (layout === undefined) return refuse(`C11 target missing ADT layout for ${showRawTy(e.ty)}`);
         const c = layout.ctors.find((x) => x.name === e.ctor);
         if (c === undefined) return refuse(`unknown constructor ${e.ctor} of ${showRawTy(e.ty)}`);
+        if (isRecAdt(e.ty)) {
+          const mkName = `${layout.cType}_mk_${id(c.name)}`;
+          const callArgs = ['bend_arena', ...c.fields.map((_f, i) => cExpr(e.args[i] ?? refuse('missing field')))];
+          return `${mkName}(${callArgs.join(', ')})`;
+        }
         if (layout.kind === 'enum') {
           return c.constName;
         }
@@ -820,7 +1015,8 @@ export function emitC11(input: CProgramInput): CEmission {
       case 'call': {
         const targetName = fnCName.get(e.f);
         if (targetName === undefined) return refuse(`C11 target missing function ${e.f}`);
-        return `${targetName}(${e.args.map(cExpr).join(', ')})`;
+        const callArgs = [...(useArena ? ['bend_arena'] : []), ...e.args.map(cExpr)];
+        return `${targetName}(${callArgs.join(', ')})`;
       }
     }
   };
@@ -832,7 +1028,7 @@ export function emitC11(input: CProgramInput): CEmission {
     return `${ind}BEND_UNREACHABLE();\n`;
   };
 
-  const cStmt = (s: CStmt, used: ReadonlySet<string>, ind: string, tco: CTcoCtx | null): string => {
+  const cStmt = (s: CStmt, retTy: CTy, used: ReadonlySet<string>, ind: string, tco: CTcoCtx | null): string => {
     switch (s.k) {
       case 'ret':
         if (tco !== null && s.e.k === 'call' && s.e.f === tco.name) {
@@ -848,7 +1044,7 @@ export function emitC11(input: CProgramInput): CEmission {
         }
         return `${ind}return ${cExpr(s.e)};\n`;
       case 'let':
-        return `${ind}${cTy(s.ty)} ${cVar(s.n)} = ${cExpr(s.e)};\n${cStmt(s.body, used, ind, tco)}`;
+        return `${ind}${cTy(s.ty)} ${cVar(s.n)} = ${cExpr(s.e)};\n${cStmt(s.body, retTy, used, ind, tco)}`;
       case 'unreachable':
         return emitUnreachable(ind);
       case 'match': {
@@ -856,9 +1052,9 @@ export function emitC11(input: CProgramInput): CEmission {
         const arm = (ctorName: string): CArm | undefined => s.arms.find((a) => a.ctor === ctorName);
         const emitBranch = (a: CArm | undefined, ind2: string): string =>
           a !== undefined
-            ? cStmt(a.body, used, ind2, tco)
+            ? cStmt(a.body, retTy, used, ind2, tco)
             : s.dflt !== null
-              ? cStmt(s.dflt, used, ind2, tco)
+              ? cStmt(s.dflt, retTy, used, ind2, tco)
               : emitUnreachable(ind2);
 
         if (s.ty.k === 'nat') {
@@ -876,32 +1072,49 @@ export function emitC11(input: CProgramInput): CEmission {
           return refuse('C11 target does not support pattern matching directly on U32');
         }
         if (s.ty.k === 'list') {
-          return refuse(`C11 target does not support matching on ${showRawTy(s.ty)}`);
+          if (!useArena) return refuse(`C11 target does not support matching on ${showRawTy(s.ty)}`);
+          const nilArm = arm('Nil');
+          const conArm = arm('Con');
+          let conBinds = '';
+          const hb = conArm?.binds[0];
+          const tb = conArm?.binds[1];
+          if (hb !== undefined && used.has(hb.n)) {
+            conBinds += `${ind}  ${cTy(hb.ty)} ${cVar(hb.n)} = ${scrut}->head;\n`;
+          }
+          if (tb !== undefined && used.has(tb.n)) {
+            conBinds += `${ind}  ${cTy(tb.ty)} ${cVar(tb.n)} = ${scrut}->tail;\n`;
+          }
+          return `${ind}if (${scrut} == NULL) {\n${emitBranch(nilArm, `${ind}  `)}${ind}} else {\n${conBinds}${emitBranch(conArm, `${ind}  `)}${ind}}\n`;
         }
         const layout = layoutMap.get(tyName(s.ty));
         if (layout === undefined) return refuse(`C11 target missing ADT layout for ${showRawTy(s.ty)}`);
+        const recPtr = isRecAdt(s.ty);
+        const nullGuard = recPtr
+          ? `${ind}if (${scrut} == NULL) { static const ${cTy(retTy)} bend_oom_zero; return bend_oom_zero; }\n`
+          : '';
+        const memberOp = recPtr ? '->' : '.';
         if (layout.kind === 'empty') {
-          return s.dflt !== null ? cStmt(s.dflt, used, ind, tco) : emitUnreachable(ind);
+          return s.dflt !== null ? cStmt(s.dflt, retTy, used, ind, tco) : emitUnreachable(ind);
         }
         if (layout.kind === 'product') {
           const c = layout.ctors[0];
           if (c === undefined) return emitUnreachable(ind);
           const a = arm(c.name);
           if (a === undefined) {
-            return s.dflt !== null ? cStmt(s.dflt, used, ind, tco) : emitUnreachable(ind);
+            return s.dflt !== null ? cStmt(s.dflt, retTy, used, ind, tco) : emitUnreachable(ind);
           }
-          let out = `${ind}{\n`;
+          let out = `${nullGuard}${ind}{\n`;
           a.binds.forEach((b, i) => {
             if (!used.has(b.n)) return;
             const f = c.fields[i];
             if (f === undefined) refuse(`missing field ${i} of ${c.name}`);
-            out += `${ind}  ${cTy(b.ty)} ${cVar(b.n)} = ${scrut}.${f.cName};\n`;
+            out += `${ind}  ${cTy(b.ty)} ${cVar(b.n)} = ${scrut}${memberOp}${f.cName};\n`;
           });
-          out += `${cStmt(a.body, used, `${ind}  `, tco)}${ind}}\n`;
+          out += `${cStmt(a.body, retTy, used, `${ind}  `, tco)}${ind}}\n`;
           return out;
         }
-        const switchExpr = layout.kind === 'enum' ? scrut : `${scrut}.tag`;
-        let out = `${ind}switch (${switchExpr}) {\n`;
+        const switchExpr = layout.kind === 'enum' ? scrut : `${scrut}${memberOp}tag`;
+        let out = `${nullGuard}${ind}switch (${switchExpr}) {\n`;
         for (const a of s.arms) {
           const c = layout.ctors.find((x) => x.name === a.ctor);
           if (c === undefined) return refuse(`unknown constructor ${a.ctor} of ${showRawTy(s.ty)}`);
@@ -910,11 +1123,12 @@ export function emitC11(input: CProgramInput): CEmission {
             if (!used.has(b.n)) return;
             const f = c.fields[i];
             if (f === undefined) refuse(`missing field ${i} of ${c.name}`);
-            out += `${ind}    ${cTy(b.ty)} ${cVar(b.n)} = ${scrut}.payload.${c.memberName}.${f.cName};\n`;
+            out += `${ind}    ${cTy(b.ty)} ${cVar(b.n)} = ${scrut}${memberOp}payload.${c.memberName}.${f.cName};\n`;
           });
-          out += `${cStmt(a.body, used, `${ind}    `, tco)}${ind}  }\n`;
+          out += `${cStmt(a.body, retTy, used, `${ind}    `, tco)}${ind}  }\n`;
         }
-        const dfltBody = s.dflt !== null ? cStmt(s.dflt, used, `${ind}    `, tco) : emitUnreachable(`${ind}    `);
+        const dfltBody =
+          s.dflt !== null ? cStmt(s.dflt, retTy, used, `${ind}    `, tco) : emitUnreachable(`${ind}    `);
         out += `${ind}  default: {\n${dfltBody}${ind}  }\n${ind}}\n`;
         return out;
       }
@@ -939,21 +1153,28 @@ export function emitC11(input: CProgramInput): CEmission {
 
     const used = new Set<string>();
     collectUsedVars(f.body, used);
-    const unusedSilencers = f.params
-      .filter((p) => !used.has(p.name))
-      .map((p) => `  (void)${cVar(p.name)};\n`)
-      .join('');
+    const unusedSilencers = [
+      ...(useArena ? ['  (void)bend_arena;\n'] : []),
+      ...f.params.filter((p) => !used.has(p.name)).map((p) => `  (void)${cVar(p.name)};\n`),
+    ].join('');
 
     const linkage = isExported ? '' : 'static ';
     if (f.tailRecursive) {
       const tco: CTcoCtx = { name: f.name, params: f.params };
-      fnDefs.push(`${linkage}${sigLine} {\n${unusedSilencers}  for (;;) {\n${cStmt(f.body, used, '    ', tco)}  }\n}`);
+      fnDefs.push(
+        `${linkage}${sigLine} {\n${unusedSilencers}  for (;;) {\n${cStmt(f.body, f.ret, used, '    ', tco)}  }\n}`,
+      );
     } else {
-      fnDefs.push(`${linkage}${sigLine} {\n${unusedSilencers}${cStmt(f.body, used, '  ', null)}}`);
+      fnDefs.push(`${linkage}${sigLine} {\n${unusedSilencers}${cStmt(f.body, f.ret, used, '  ', null)}}`);
     }
   }
 
-  const provenance = `/* GENERATED by bend-emit from a checked Bend book. Do not edit. */\n/* Model: ${sanitizeCComment(modelName)}, checked by bend2 before emission. */\n/* ${sanitizeCComment(emittedBy)} */\n`;
+  const digestLine = closureDigest ? `/* Closure-BLAKE3: ${sanitizeCComment(closureDigest)} */\n` : '';
+  const lawsLine =
+    provenLaws !== undefined && provenLaws.length > 0
+      ? `/* Proven-Laws: ${sanitizeCComment(provenLaws.join(', '))} */\n`
+      : '';
+  const provenance = `/* GENERATED by bend-emit from a checked Bend book. Do not edit. */\n/* Model: ${sanitizeCComment(modelName)}, checked by bend2 before emission. */\n${digestLine}${lawsLine}/* ${sanitizeCComment(emittedBy)} */\n`;
 
   const header = `${provenance}#pragma once
 

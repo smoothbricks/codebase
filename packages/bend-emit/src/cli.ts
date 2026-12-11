@@ -1,5 +1,37 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+
+function writeFileIfChanged(filePath: string, content: string): boolean {
+  mkdirSync(dirname(filePath), { recursive: true });
+  if (existsSync(filePath)) {
+    try {
+      if (readFileSync(filePath, 'utf8') === content) return false;
+    } catch {
+      // Fall through and rewrite.
+    }
+  }
+  writeFileSync(filePath, content, 'utf8');
+  return true;
+}
+
+function verifyWithBendKernel(file: string, bendMainOverride: string): void {
+  const bendMain = bendMainOverride || (process.env.AXE_BEND2 ? join(process.env.AXE_BEND2, 'bend2', 'main.ts') : '');
+  if (!bendMain || !existsSync(bendMain)) {
+    throw new Error(
+      'bend-emit refuses: --verify-kernel requires --bend-main <path/to/bend2/main.ts> or AXE_BEND2 pointing at a Bend2 checkout',
+    );
+  }
+  const res = spawnSync(process.execPath, [bendMain, file, '--verdict'], {
+    encoding: 'utf8',
+    maxBuffer: 1 << 24,
+    timeout: 120_000,
+  });
+  const combined = ((res.stdout ?? '') + (res.stderr ?? '')).trim();
+  if (res.status !== 0 || !combined.includes('ALL PROOFS CHECK')) {
+    throw new Error(`bend-emit refuses: BendTT kernel verification failed for ${file}:\n${combined}`);
+  }
+}
 import { blake3Hex } from './blake3.js';
 import {
   type ArtifactManifestEntry,
@@ -98,7 +130,7 @@ export async function run(argv: readonly string[]): Promise<void> {
   const outdir = hasOutdir ? second : '';
   const rest = hasOutdir ? argv.slice(2) : argv.slice(1);
   const usage =
-    'bend-emit refuses: usage: bend-emit <model.bend> [<outdir>] --fns a,b [--laws x,y] [--require-laws | --code-only] [--rust-module path | --ts-module path | --go-module path | [--c-module out.c] [--c-header out.h] [--bc out.bc] [--c-prefix name] [--target triple] [--clang path] [--thin-lto]] [--machine name:init=f,step=g,input=T[,handled=h]] [--cap N] [--no-corpus [all|a,b]] [--manifest path]';
+    'bend-emit refuses: usage: bend-emit <model.bend> [<outdir>] --fns a,b [--laws x,y] [--require-laws | --proven-kernel | --code-only] [--verify-kernel] [--bend-main path] [--rust-module path | --ts-module path | --sts-module path | --go-module path | [--c-module out.c] [--c-header out.h] [--bc out.bc] [--c-prefix name] [--c-arena] [--target triple] [--clang path] [--thin-lto]] [--machine name:init=f,step=g,input=T[,handled=h]] [--cap N] [--no-corpus [all|a,b]] [--manifest path]';
   if (file === undefined || file.startsWith('-')) {
     throw new Error(usage);
   }
@@ -147,28 +179,43 @@ export async function run(argv: readonly string[]): Promise<void> {
   };
   const rustPath = opt('--rust-module');
   const tsPath = opt('--ts-module');
+  const stsPath = opt('--sts-module');
   const goPath = opt('--go-module');
   const cModulePath = optRequired('--c-module');
   const cHeaderPath = optRequired('--c-header');
   const bcPath = optRequired('--bc');
   const cPrefix = optRequired('--c-prefix');
+  const cArena = rest.includes('--c-arena');
   const bcTarget = optRequired('--target');
   const bcClang = optRequired('--clang');
   const bcThinLto = rest.includes('--thin-lto');
   const requireLaws = rest.includes('--require-laws');
+  const provenKernel = rest.includes('--proven-kernel');
   const codeOnly = rest.includes('--code-only');
+  const verifyKernel = rest.includes('--verify-kernel');
+  const bendMainPath = optRequired('--bend-main');
   const rawLaws = rest.includes('--laws') ? optRequired('--laws') : '';
   const selectedLaws = rawLaws.split(',').filter(Boolean);
   if (requireLaws && codeOnly) {
     throw new Error('bend-emit refuses: cannot combine --require-laws and --code-only');
   }
+  if (provenKernel && (requireLaws || codeOnly)) {
+    throw new Error('bend-emit refuses: cannot combine --proven-kernel with --require-laws or --code-only');
+  }
   if (rest.includes('--laws') && selectedLaws.length === 0) {
     throw new Error('bend-emit refuses: --laws requires at least one law name');
   }
-  const claimMode: ClaimMode | undefined = requireLaws ? 'claimed' : codeOnly ? 'code-only' : undefined;
+  const claimMode: ClaimMode | undefined = requireLaws
+    ? 'claimed'
+    : provenKernel
+      ? 'proven-kernel'
+      : codeOnly
+        ? 'code-only'
+        : undefined;
   const nonCModules = [
     ...(rustPath ? ['--rust-module'] : []),
     ...(tsPath ? ['--ts-module'] : []),
+    ...(stsPath ? ['--sts-module'] : []),
     ...(goPath ? ['--go-module'] : []),
   ];
   const isCMode = Boolean(cModulePath || cHeaderPath || bcPath);
@@ -178,20 +225,23 @@ export async function run(argv: readonly string[]): Promise<void> {
   if (!isCMode && nonCModules.length === 0 && !hasOutdir) {
     throw new Error(usage);
   }
-  if (cPrefix && !isCMode) {
-    throw new Error('bend-emit refuses: --c-prefix requires --c-module, --c-header, or --bc');
+  if ((cPrefix || cArena) && !isCMode) {
+    throw new Error('bend-emit refuses: --c-prefix and --c-arena require --c-module, --c-header, or --bc');
   }
   if ((bcTarget || bcClang || bcThinLto) && !bcPath) {
     throw new Error('bend-emit refuses: --target, --clang, and --thin-lto require --bc');
   }
+  if (verifyKernel) {
+    verifyWithBendKernel(file, bendMainPath);
+  }
   const book = await checkBendFile(file);
-  const moduleKind = rustPath ? 'rust-module' : tsPath ? 'ts-module' : 'go-module';
+  const moduleKind = rustPath ? 'rust-module' : tsPath ? 'ts-module' : stsPath ? 'sts-module' : 'go-module';
   const modulePath = opt(`--${moduleKind}`);
   const manifestPath = opt('--manifest');
   const modelName = opt('--model-name') || basename(file);
   const stem = basename(file, '.bend');
   const machines = opts('--machine').map(parseMachineSpec);
-  const pathFlags = new Set(['--manifest', '--c-module', '--c-header', '--bc', '--clang']);
+  const pathFlags = new Set(['--manifest', '--c-module', '--c-header', '--bc', '--clang', '--bend-main']);
   const filteredFlags = rest.filter((arg, i) => {
     if (modulePath && arg === modulePath) return false;
     if (pathFlags.has(arg)) return false;
@@ -206,6 +256,7 @@ export async function run(argv: readonly string[]): Promise<void> {
           modelName,
           flags: filteredFlags,
           ...(cPrefix ? { prefix: cPrefix } : {}),
+          ...(cArena ? { arena: true } : {}),
           ...(bcTarget ? { targetTriple: bcTarget } : {}),
           ...(bcThinLto ? { thinLto: true } : {}),
           ...(bcPath ? { optLevel: '2' as const } : {}),
@@ -231,22 +282,19 @@ export async function run(argv: readonly string[]): Promise<void> {
   });
   const writeManifest = (manifest: EmitManifest): void => {
     if (!manifestPath) return;
-    mkdirSync(dirname(manifestPath), { recursive: true });
-    writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    writeFileIfChanged(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   };
   const counts = `${emission.functions} fns, ${emission.laws} laws`;
   if (emission.kind === 'c-module') {
     const written: string[] = [];
     const artifacts: ArtifactManifestEntry[] = [];
     if (cModulePath) {
-      mkdirSync(dirname(cModulePath), { recursive: true });
-      writeFileSync(cModulePath, emission.source);
+      writeFileIfChanged(cModulePath, emission.source);
       written.push(cModulePath);
       artifacts.push({ kind: 'c-source', file: basename(cModulePath), digest: blake3Hex(emission.source) });
     }
     if (cHeaderPath) {
-      mkdirSync(dirname(cHeaderPath), { recursive: true });
-      writeFileSync(cHeaderPath, emission.header);
+      writeFileIfChanged(cHeaderPath, emission.header);
       written.push(cHeaderPath);
       artifacts.push({ kind: 'c-header', file: basename(cHeaderPath), digest: blake3Hex(emission.header) });
     }
@@ -266,8 +314,7 @@ export async function run(argv: readonly string[]): Promise<void> {
     return;
   }
   if (emission.kind === 'module') {
-    mkdirSync(dirname(modulePath), { recursive: true });
-    writeFileSync(modulePath, emission.source);
+    writeFileIfChanged(modulePath, emission.source);
     const artifacts: ArtifactManifestEntry[] = emission.manifest.artifacts.map((a) => ({
       ...a,
       file: basename(modulePath),

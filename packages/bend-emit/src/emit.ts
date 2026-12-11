@@ -376,6 +376,10 @@ const INTRINSIC_SEMANTICS: ReadonlyMap<string, string> = new Map([
   ['U32.from_nat', 'u32.from_nat.wrap.v1'],
   ['U32.popcount', 'u32.popcount.v1'],
   ['U32.ctz', 'u32.ctz.z32.v1'],
+  ['U32.log2', 'u32.log2.z0.v1'],
+  ['U32.is_zero', 'u32.is_zero.v1'],
+  ['U32.is_even', 'u32.is_even.v1'],
+  ['U32.clamp', 'u32.clamp.v1'],
 ]);
 
 function ctorLayoutFieldNames(c: Bend.Ctr, adtParamCount: number): string[] {
@@ -619,7 +623,7 @@ type NatUnOp = 'double' | 'popcount' | 'ctz_z0' | 'ctz_z64';
 type U32BinOp = 'add' | 'sub' | 'mul' | 'div' | 'mod' | 'bit_and' | 'bit_or' | 'bit_xor' | 'min' | 'max';
 type U32UnOp = 'inc' | 'not' | 'shl1' | 'shr1';
 type U32ShiftOp = 'shl' | 'shr';
-type U32ToNatOp = 'to_nat' | 'popcount' | 'ctz';
+type U32ToNatOp = 'to_nat' | 'popcount' | 'ctz' | 'log2';
 type U32Op = CU32Op;
 
 type Expr =
@@ -808,6 +812,7 @@ const BASE_U32_TO_NAT: ReadonlyMap<string, U32ToNatOp> = new Map([
   ['U32.to_nat', 'to_nat'],
   ['U32.popcount', 'popcount'],
   ['U32.ctz', 'ctz'],
+  ['U32.log2', 'log2'],
 ]);
 
 const INTRINSIC = new Set([
@@ -821,6 +826,9 @@ const INTRINSIC = new Set([
   ...BASE_U32_CMP.keys(),
   ...BASE_U32_TO_NAT.keys(),
   'U32.from_nat',
+  'U32.is_zero',
+  'U32.is_even',
+  'U32.clamp',
 ]);
 
 function compileSpine(t0: H, args: H[], env: Map<string, Ty>, ret: Ty): Stmt {
@@ -952,6 +960,35 @@ function expr(t0: H, env: Map<string, Ty>, want: Ty): Expr {
         if (x === undefined) refuse('U32.from_nat arity');
         USED_BASE_U32.add(h.k);
         return { k: 'u32fromnat', a: expr(x, env, NAT) };
+      }
+      if (h.k === 'U32.is_zero') {
+        const [x] = all;
+        if (x === undefined) refuse('U32.is_zero arity');
+        USED_BASE_U32.add(h.k);
+        return { k: 'cmp', op: '==', ty: 'u32', a: expr(x, env, U32), b: { k: 'u32', v: 0 } };
+      }
+      if (h.k === 'U32.is_even') {
+        const [x] = all;
+        if (x === undefined) refuse('U32.is_even arity');
+        USED_BASE_U32.add(h.k);
+        return {
+          k: 'cmp',
+          op: '==',
+          ty: 'u32',
+          a: { k: 'u32bin', op: 'bit_and', a: expr(x, env, U32), b: { k: 'u32', v: 1 } },
+          b: { k: 'u32', v: 0 },
+        };
+      }
+      if (h.k === 'U32.clamp') {
+        const [x, lo, hi] = all;
+        if (x === undefined || lo === undefined || hi === undefined) refuse('U32.clamp arity');
+        USED_BASE_U32.add(h.k);
+        return {
+          k: 'u32bin',
+          op: 'min',
+          a: { k: 'u32bin', op: 'max', a: expr(x, env, U32), b: expr(lo, env, U32) },
+          b: expr(hi, env, U32),
+        };
       }
       if (h.k === 'List.append') {
         const [x, y] = all.slice(all.length - 2);
@@ -1170,23 +1207,14 @@ function evalU32Shift(op: U32ShiftOp, a0: number, n: number): number {
 function evalU32ToNat(op: U32ToNatOp, a0: number): number {
   const a = a0 >>> 0;
   if (op === 'to_nat') return a;
+  if (op === 'log2') return a === 0 ? 0 : 31 - Math.clz32(a);
   if (op === 'popcount') {
     let x = a;
-    let c = 0;
-    while (x !== 0) {
-      x = (x & (x - 1)) >>> 0;
-      c += 1;
-    }
-    return c;
+    x = (x - ((x >>> 1) & 0x55555555)) >>> 0;
+    x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0;
+    return Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24;
   }
-  if (a === 0) return 32;
-  let x = a;
-  let c = 0;
-  while ((x & 1) === 0) {
-    x >>>= 1;
-    c += 1;
-  }
-  return c;
+  return a === 0 ? 32 : 31 - Math.clz32((a & (-a | 0)) >>> 0);
 }
 
 function evalU32FromNat(n: number): number {
@@ -1472,6 +1500,38 @@ function verifyUsedBaseU32Intrinsics(): void {
         const got = bendToU32(Bend.App(Bend.Ref(k), Bend.Lit('Nat', n)));
         const want = evalU32FromNat(n);
         if (got !== want) refuse(`Base intrinsic ${k}(${n}) evaluated to ${got}, expected ${want}`);
+      }
+      continue;
+    }
+    if (k === 'U32.is_zero') {
+      for (const u of words) {
+        const got = bendToBool(Bend.App(Bend.Ref(k), Bend.Lit('U32', u)));
+        const want = u >>> 0 === 0;
+        if (got !== want) refuse(`Base intrinsic ${k}(${u}) evaluated to ${got}, expected ${want}`);
+      }
+      continue;
+    }
+    if (k === 'U32.is_even') {
+      for (const u of words) {
+        const got = bendToBool(Bend.App(Bend.Ref(k), Bend.Lit('U32', u)));
+        const want = ((u >>> 0) & 1) === 0;
+        if (got !== want) refuse(`Base intrinsic ${k}(${u}) evaluated to ${got}, expected ${want}`);
+      }
+      continue;
+    }
+    if (k === 'U32.clamp') {
+      const triples: readonly [number, number, number][] = [
+        [0, 5, 10],
+        [7, 5, 10],
+        [15, 5, 10],
+        [0xffffffff, 0, 0x80000000],
+      ];
+      for (const [x, lo, hi] of triples) {
+        const got = bendToU32(
+          Bend.App(Bend.App(Bend.App(Bend.Ref(k), Bend.Lit('U32', x)), Bend.Lit('U32', lo)), Bend.Lit('U32', hi)),
+        );
+        const want = evalU32Bin('min', evalU32Bin('max', x, lo), hi);
+        if (got !== want) refuse(`Base intrinsic ${k}(${x}, ${lo}, ${hi}) evaluated to ${got}, expected ${want}`);
       }
     }
   }
@@ -2410,6 +2470,7 @@ function rsU32Helpers(ops: ReadonlySet<U32Op>): string {
   if (ops.has('from_nat')) o += 'fn u32_from_nat(n: u64) -> u32 { n as u32 }\n';
   if (ops.has('popcount')) o += 'fn u32_popcount(a: u32) -> u64 { a.count_ones() as u64 }\n';
   if (ops.has('ctz')) o += 'fn u32_ctz(a: u32) -> u64 { a.trailing_zeros() as u64 }\n';
+  if (ops.has('log2')) o += 'fn u32_log2(a: u32) -> u64 { if a == 0 { 0 } else { (31 - a.leading_zeros()) as u64 } }\n';
   return o;
 }
 
@@ -2980,9 +3041,11 @@ function tsU32Helpers(ops: ReadonlySet<U32Op>, ex: string): string {
   if (ops.has('to_nat')) o += `${ex}function u32_to_nat(a: number): number { return a >>> 0; }\n`;
   if (ops.has('from_nat')) o += `${ex}function u32_from_nat(n: number): number { return n >>> 0; }\n`;
   if (ops.has('popcount'))
-    o += `${ex}function u32_popcount(a: number): number { let x = a >>> 0; let c = 0; while (x !== 0) { x = (x & (x - 1)) >>> 0; c++; } return c; }\n`;
+    o += `${ex}function u32_popcount(a: number): number { let x = a >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\n`;
   if (ops.has('ctz'))
-    o += `${ex}function u32_ctz(a: number): number { let x = a >>> 0; if (x === 0) return 32; let c = 0; while ((x & 1) === 0) { x >>>= 1; c++; } return c; }\n`;
+    o += `${ex}function u32_ctz(a: number): number { const x = a >>> 0; return x === 0 ? 32 : (31 - Math.clz32((x & (-x | 0)) >>> 0)); }\n`;
+  if (ops.has('log2'))
+    o += `${ex}function u32_log2(a: number): number { const x = a >>> 0; return x === 0 ? 0 : (31 - Math.clz32(x)); }\n`;
   return o;
 }
 
@@ -3047,16 +3110,204 @@ function emitTsMachines(p: Program): string {
   return o;
 }
 
-function emitTs(p: Program, module: string | null = null): string {
-  const ex = module !== null ? 'export ' : '';
-  let o = `// GENERATED by bend-emit from a checked Bend book. Do not edit.\n${module ?? ''}`;
-  o += `export type List<T> = { readonly $: "Nil" } | { readonly $: "Con"; readonly head: T; readonly tail: List<T> };\n${ex}const NIL: { readonly $: "Nil" } = { $: "Nil" };\n`;
-  o += tsNatHelpers(p.natOps, ex);
-  o += tsU32Helpers(p.u32Ops, ex);
-  o += `${ex}function list_append<T>(a: List<T>, b: List<T>): List<T> { const xs: T[] = []; for (let c = a; c.$ === "Con"; c = c.tail) xs.push(c.head); let r = b; for (let i = xs.length - 1; i >= 0; i--) { const h = xs[i]; if (h === undefined) throw new Error("index"); r = { $: "Con", head: h, tail: r }; } return r; }\n`;
-  o += `${ex}function show_Nat(x: number): string { return String(x); }\n${ex}function show_Bool(x: boolean): string { return String(x); }\n`;
-  if (p.hasU32) {
-    o += `${ex}function show_U32(x: number): string { return String(x >>> 0); }\n`;
+function collectUsesListAppend(fns: readonly Fn[]): boolean {
+  let used = false;
+  const walkExpr = (e: Expr): void => {
+    if (e.k === 'append') used = true;
+    for (const c of children(e)) walkExpr(c);
+  };
+  const walkStmt = (s: Stmt): void => {
+    switch (s.k) {
+      case 'ret':
+        walkExpr(s.e);
+        break;
+      case 'let':
+        walkExpr(s.e);
+        walkStmt(s.body);
+        break;
+      case 'unreachable':
+        break;
+      case 'match':
+        for (const a of s.arms) walkStmt(a.body);
+        if (s.dflt !== null) walkStmt(s.dflt);
+        break;
+    }
+  };
+  for (const f of fns) walkStmt(f.body);
+  return used;
+}
+
+// Pure Scoped TypeScript (STS) 48-bit exact Nat helpers with zero BigInt usage.
+// Compiles cleanly under scriptc --tier static-only with zero dynamic fallbacks.
+function stsNatHelpers(ops: ReadonlySet<NatBinOp | NatUnOp>): string {
+  let o = '';
+  if (ops.has('add') || ops.has('double'))
+    o +=
+      'function nat_add(a: number, b: number): number { const s = a + b; if (!(s < 281474976710656)) throw new Error("Nat past 2^48"); return s; }\n';
+  if (ops.has('double')) o += 'function nat_double(a: number): number { return nat_add(a, a); }\n';
+  if (ops.has('sub')) o += 'function nat_sub(a: number, b: number): number { return a > b ? a - b : 0; }\n';
+  if (ops.has('mul'))
+    o +=
+      'function nat_mul(a: number, b: number): number { const p = a * b; if (!(p < 281474976710656)) throw new Error("Nat past 2^48"); return p; }\n';
+  if (ops.has('div'))
+    o += 'function nat_div(a: number, b: number): number { return b === 0 ? 0 : Math.floor(a / b); }\n';
+  if (ops.has('mod')) o += 'function nat_mod(a: number, b: number): number { return b === 0 ? a : a % b; }\n';
+  if (ops.has('bit_and'))
+    o +=
+      'function nat_bit_and(a: number, b: number): number { const aLo = a % 16777216; const bLo = b % 16777216; const aHi = Math.floor(a / 16777216); const bHi = Math.floor(b / 16777216); return (((aHi & bHi) >>> 0) * 16777216) + ((aLo & bLo) >>> 0); }\n';
+  if (ops.has('bit_or'))
+    o +=
+      'function nat_bit_or(a: number, b: number): number { const aLo = a % 16777216; const bLo = b % 16777216; const aHi = Math.floor(a / 16777216); const bHi = Math.floor(b / 16777216); return (((aHi | bHi) >>> 0) * 16777216) + ((aLo | bLo) >>> 0); }\n';
+  if (ops.has('bit_xor'))
+    o +=
+      'function nat_bit_xor(a: number, b: number): number { const aLo = a % 16777216; const bLo = b % 16777216; const aHi = Math.floor(a / 16777216); const bHi = Math.floor(b / 16777216); return (((aHi ^ bHi) >>> 0) * 16777216) + ((aLo ^ bLo) >>> 0); }\n';
+  if (ops.has('shl'))
+    o +=
+      'function nat_shl(a: number, b: number): number { if (a === 0) return 0; if (b >= 48) throw new Error("Nat past 2^48"); const r = a * (2 ** b); if (!(r < 281474976710656)) throw new Error("Nat past 2^48"); return r; }\n';
+  if (ops.has('shr'))
+    o += 'function nat_shr(a: number, b: number): number { return b >= 48 ? 0 : Math.floor(a / (2 ** b)); }\n';
+  if (ops.has('popcount'))
+    o +=
+      'function nat_pop24(v: number): number { let x = v >>> 0; x = (x - ((x >>> 1) & 0x55555555)) >>> 0; x = ((x & 0x33333333) + ((x >>> 2) & 0x33333333)) >>> 0; return (Math.imul(((x + (x >>> 4)) & 0x0f0f0f0f) >>> 0, 0x01010101) >>> 24); }\nfunction nat_popcount(a: number): number { return nat_pop24(a % 16777216) + nat_pop24(Math.floor(a / 16777216)); }\n';
+  if (ops.has('ctz_z0'))
+    o +=
+      'function nat_ctz_z0(a: number): number { if (a === 0) return 0; const lo = (a % 16777216) >>> 0; if (lo !== 0) return 31 - Math.clz32((lo & (-lo | 0)) >>> 0); const hi = Math.floor(a / 16777216) >>> 0; return 24 + (31 - Math.clz32((hi & (-hi | 0)) >>> 0)); }\n';
+  if (ops.has('ctz_z64'))
+    o +=
+      'function nat_ctz_z64(a: number): number { if (a === 0) return 64; const lo = (a % 16777216) >>> 0; if (lo !== 0) return 31 - Math.clz32((lo & (-lo | 0)) >>> 0); const hi = Math.floor(a / 16777216) >>> 0; return 24 + (31 - Math.clz32((hi & (-hi | 0)) >>> 0)); }\n';
+  return o;
+}
+
+function stsExpr(e: Expr): string {
+  switch (e.k) {
+    case 'var':
+      return e.n;
+    case 'nat':
+      return String(e.v);
+    case 'u32':
+      return String(e.v >>> 0);
+    case 'bool':
+      return String(e.v);
+    case 'natbin':
+      return `nat_${e.op}(${stsExpr(e.a)}, ${stsExpr(e.b)})`;
+    case 'natun':
+      return `nat_${e.op}(${stsExpr(e.a)})`;
+    case 'u32bin':
+      return `u32_${e.op}(${stsExpr(e.a)}, ${stsExpr(e.b)})`;
+    case 'u32un':
+      return `u32_${e.op}(${stsExpr(e.a)})`;
+    case 'u32shift':
+      return `u32_${e.op}(${stsExpr(e.a)}, ${stsExpr(e.b)})`;
+    case 'u32tonat':
+      return `u32_${e.op}(${stsExpr(e.a)})`;
+    case 'u32fromnat':
+      return `u32_from_nat(${stsExpr(e.a)})`;
+    case 'cmp':
+      return e.ty === 'u32'
+        ? `(((${stsExpr(e.a)}) >>> 0) ${tsRel(e.op)} ((${stsExpr(e.b)}) >>> 0))`
+        : `(${stsExpr(e.a)} ${tsRel(e.op)} ${stsExpr(e.b)})`;
+    case 'append':
+      return `list_append(${stsExpr(e.a)}, ${stsExpr(e.b)})`;
+    case 'nil':
+      return 'NIL';
+    case 'cons':
+      return `{ $: "Con", head: ${stsExpr(e.h)}, tail: ${stsExpr(e.t)} }`;
+    case 'ctor': {
+      const info = ctorInfoFor(e.ctor, e.ty);
+      return `{ $: "${e.ctor}"${info.fields.map((f, i) => `, ${f.name}: ${stsExpr(e.args[i] ?? refuse('missing field'))}`).join('')} }`;
+    }
+    case 'call':
+      return `${id(e.f)}(${e.args.map(stsExpr).join(', ')})`;
+  }
+}
+
+function stsStmt(s: Stmt, ind: string, tco: TcoCtx | null): string {
+  switch (s.k) {
+    case 'ret':
+      if (tco !== null && s.e.k === 'call' && s.e.f === tco.name) {
+        const temps = s.e.args
+          .map(
+            (a, i) => `${ind}const __t${i}: ${tsTy(tco.params[i]?.ty ?? refuse('tail call arity'))} = ${stsExpr(a)};\n`,
+          )
+          .join('');
+        const assigns = tco.params.map((p, i) => `${ind}${p.name} = __t${i};\n`).join('');
+        return `${temps}${assigns}${ind}continue tail;\n`;
+      }
+      return `${ind}return ${stsExpr(s.e)};\n`;
+    case 'let':
+      return `${ind}const ${s.n}: ${tsTy(s.ty)} = ${stsExpr(s.e)};\n${stsStmt(s.body, ind, tco)}`;
+    case 'unreachable':
+      return `${ind}throw new Error("unreachable");\n`;
+    case 'match': {
+      const t = s.ty;
+      const arm = (c: string): Arm | undefined => s.arms.find((a) => a.ctor === c);
+      const body = (a: Arm | undefined, ind2: string): string =>
+        a !== undefined
+          ? stsStmt(a.body, ind2, tco)
+          : s.dflt !== null
+            ? stsStmt(s.dflt, ind2, tco)
+            : `${ind2}throw new Error("unreachable");\n`;
+      if (t.k === 'nat') {
+        const pb = arm('Succ')?.binds[0];
+        const succ = body(arm('Succ'), `${ind}  `);
+        const bound =
+          pb !== undefined && new RegExp(`\\b${pb.n}\\b`).test(succ)
+            ? `${ind}  const ${pb.n}: number = ${s.scrut} - 1;\n`
+            : '';
+        return `${ind}if (${s.scrut} === 0) {\n${body(arm('Zero'), `${ind}  `)}${ind}} else {\n${bound}${succ}${ind}}\n`;
+      }
+      if (t.k === 'bool')
+        return `${ind}if (${s.scrut}) {\n${body(arm('True'), `${ind}  `)}${ind}} else {\n${body(arm('False'), `${ind}  `)}${ind}}\n`;
+      if (t.k === 'u32') return refuse('STS target does not support pattern matching directly on U32');
+      const ctors =
+        t.k === 'list'
+          ? [
+              { name: 'Nil', fields: [] },
+              { name: 'Con', fields: [{ name: 'head' }, { name: 'tail' }] },
+            ]
+          : adtCtors(t);
+      let out = `${ind}switch (${s.scrut}.$) {\n`;
+      for (const c of ctors) {
+        const a = arm(c.name);
+        out += `${ind}  case "${c.name}": {\n`;
+        const arms = body(a, `${ind}    `);
+        a?.binds.forEach((b, i) => {
+          if (new RegExp(`\\b${b.n}\\b`).test(arms))
+            out += `${ind}    const ${b.n}: ${tsTy(b.ty)} = ${s.scrut}.${c.fields[i]?.name ?? refuse('field')};\n`;
+        });
+        out += `${arms}${ind}  }\n`;
+      }
+      return `${out}${ind}}\n`;
+    }
+  }
+}
+
+function emitSts(
+  p: Pick<Program, 'fns' | 'adts' | 'lists' | 'natOps' | 'u32Ops'>,
+  meta: {
+    readonly header: string;
+    readonly modelName: string;
+    readonly closureDigest: string;
+    readonly provenLaws: readonly string[];
+    readonly exportedNames: ReadonlySet<string>;
+  },
+): string {
+  const usesLists = p.lists.length > 0;
+  const usesAppend = usesLists && collectUsesListAppend(p.fns);
+  let o = `// GENERATED by bend-emit (sts-module) from a checked Bend book. Do not edit.\n${meta.header}`;
+  o += `export const BEND_MODEL_NAME: string = ${JSON.stringify(meta.modelName)};\n`;
+  o += `export const BEND_CLOSURE_DIGEST: string = ${JSON.stringify(meta.closureDigest)};\n`;
+  o += `export const BEND_PROVEN_LAWS: readonly string[] = [${meta.provenLaws.map((l) => JSON.stringify(l)).join(', ')}];\n`;
+  if (usesLists) {
+    o +=
+      'export type List<T> = { readonly $: "Nil" } | { readonly $: "Con"; readonly head: T; readonly tail: List<T> };\n';
+    o += 'export const NIL: { readonly $: "Nil" } = { $: "Nil" };\n';
+  }
+  o += stsNatHelpers(p.natOps);
+  o += tsU32Helpers(p.u32Ops, '');
+  if (usesAppend) {
+    o +=
+      'function list_append<T>(a: List<T>, b: List<T>): List<T> { const xs: T[] = []; for (let c = a; c.$ === "Con"; c = c.tail) xs.push(c.head); let r = b; for (let i = xs.length - 1; i >= 0; i--) { const h = xs[i]; if (h === undefined) throw new Error("index"); r = { $: "Con", head: h, tail: r }; } return r; }\n';
   }
   for (const a of p.adts) {
     const an = tyName(a);
@@ -3064,16 +3315,56 @@ function emitTs(p: Program, module: string | null = null): string {
     o += `export type ${an} = ${ctors
       .map((c) => `{ readonly $: "${c.name}"${c.fields.map((f) => `; readonly ${f.name}: ${tsTy(f.ty)}`).join('')} }`)
       .join(' | ')};\n`;
-    o += `${ex}function show_${an}(x: ${an}): string {\n  switch (x.$) {\n${ctors
-      .map(
-        (c) =>
-          `    case "${c.name}": return ${c.fields.length ? `"${c.name}(" + ${c.fields.map((f) => `show_${tyName(f.ty)}(x.${f.name})`).join(` + "," + `)} + ")"` : `"${c.name}"`};\n`,
-      )
-      .join('')}  }\n}\n`;
   }
-  for (const l of p.lists) {
-    if (l.k !== 'list') continue;
-    o += `${ex}function show_${tyName(l)}(x: ${tsTy(l)}): string { const xs: string[] = []; for (let c = x; c.$ === "Con"; c = c.tail) xs.push(show_${tyName(l.el)}(c.head)); return "[" + xs.join(",") + "]"; }\n`;
+  for (const f of p.fns) {
+    const exp = meta.exportedNames.has(f.name) ? 'export ' : '';
+    if (f.tailRecursive) {
+      const tco: TcoCtx = { name: f.name, params: f.params };
+      o += `\n${exp}function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n  tail: for (;;) {\n${stsStmt(f.body, '    ', tco)}  }\n}\n`;
+    } else {
+      o += `\n${exp}function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${stsStmt(f.body, '  ', null)}}\n`;
+    }
+  }
+  return o;
+}
+
+function emitTs(p: Program, module: string | null = null, kernelOnly = false): string {
+  const ex = module !== null ? 'export ' : '';
+  let o = `// GENERATED by bend-emit from a checked Bend book. Do not edit.\n${module ?? ''}`;
+  if (!kernelOnly || p.lists.length > 0) {
+    o += `export type List<T> = { readonly $: "Nil" } | { readonly $: "Con"; readonly head: T; readonly tail: List<T> };\n${ex}const NIL: { readonly $: "Nil" } = { $: "Nil" };\n`;
+  }
+  o += kernelOnly ? stsNatHelpers(p.natOps) : tsNatHelpers(p.natOps, ex);
+  o += tsU32Helpers(p.u32Ops, kernelOnly ? '' : ex);
+  if (!kernelOnly || (p.lists.length > 0 && collectUsesListAppend(p.fns))) {
+    o += `${kernelOnly ? '' : ex}function list_append<T>(a: List<T>, b: List<T>): List<T> { const xs: T[] = []; for (let c = a; c.$ === "Con"; c = c.tail) xs.push(c.head); let r = b; for (let i = xs.length - 1; i >= 0; i--) { const h = xs[i]; if (h === undefined) throw new Error("index"); r = { $: "Con", head: h, tail: r }; } return r; }\n`;
+  }
+  if (!kernelOnly) {
+    o += `${ex}function show_Nat(x: number): string { return String(x); }\n${ex}function show_Bool(x: boolean): string { return String(x); }\n`;
+    if (p.hasU32) {
+      o += `${ex}function show_U32(x: number): string { return String(x >>> 0); }\n`;
+    }
+  }
+  for (const a of p.adts) {
+    const an = tyName(a);
+    const ctors = adtCtors(a);
+    o += `export type ${an} = ${ctors
+      .map((c) => `{ readonly $: "${c.name}"${c.fields.map((f) => `; readonly ${f.name}: ${tsTy(f.ty)}`).join('')} }`)
+      .join(' | ')};\n`;
+    if (!kernelOnly) {
+      o += `${ex}function show_${an}(x: ${an}): string {\n  switch (x.$) {\n${ctors
+        .map(
+          (c) =>
+            `    case "${c.name}": return ${c.fields.length ? `"${c.name}(" + ${c.fields.map((f) => `show_${tyName(f.ty)}(x.${f.name})`).join(` + "," + `)} + ")"` : `"${c.name}"`};\n`,
+        )
+        .join('')}  }\n}\n`;
+    }
+  }
+  if (!kernelOnly) {
+    for (const l of p.lists) {
+      if (l.k !== 'list') continue;
+      o += `${ex}function show_${tyName(l)}(x: ${tsTy(l)}): string { const xs: string[] = []; for (let c = x; c.$ === "Con"; c = c.tail) xs.push(show_${tyName(l.el)}(c.head)); return "[" + xs.join(",") + "]"; }\n`;
+    }
   }
   for (const f of p.fns) {
     if (f.tailRecursive) {
@@ -3083,6 +3374,7 @@ function emitTs(p: Program, module: string | null = null): string {
       o += `\nexport function ${id(f.name)}(${f.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): ${tsTy(f.ret)} {\n${tsStmt(f.body, '  ', null)}}\n`;
     }
   }
+  if (kernelOnly) return o;
   for (const l of p.laws) {
     o += `\nexport function law_${id(l.name)}(${l.params.map((x) => `${x.name}: ${tsTy(x.ty)}`).join(', ')}): [boolean, string] {\n`;
     for (const h of l.hyps)
@@ -3230,6 +3522,8 @@ function goU32OpFn(op: U32Op): string {
       return 'u32Popcount';
     case 'ctz':
       return 'u32Ctz';
+    case 'log2':
+      return 'u32Log2';
   }
 }
 
@@ -3387,6 +3681,8 @@ function goU32Helpers(ops: ReadonlySet<U32Op>): string {
   if (ops.has('from_nat')) out += 'func u32FromNat(n uint64) uint32 { return uint32(n) }\n';
   if (ops.has('popcount')) out += 'func u32Popcount(a uint32) uint64 { return uint64(bits.OnesCount32(a)) }\n';
   if (ops.has('ctz')) out += 'func u32Ctz(a uint32) uint64 { return uint64(bits.TrailingZeros32(a)) }\n';
+  if (ops.has('log2'))
+    out += 'func u32Log2(a uint32) uint64 { if a == 0 { return 0 }; return uint64(31 - bits.LeadingZeros32(a)) }\n';
   return out;
 }
 
@@ -3540,7 +3836,8 @@ function emitGo(p: Program, module: string | null = null): string {
     p.natOps.has('ctz_z0') ||
     p.natOps.has('ctz_z64') ||
     p.u32Ops.has('popcount') ||
-    p.u32Ops.has('ctz');
+    p.u32Ops.has('ctz') ||
+    p.u32Ops.has('log2');
   let out = `// Code generated by bend-emit from a checked Bend book. DO NOT EDIT.\n${module ?? ''}package ${module === null ? 'main' : 'bendmodel'}\n`;
   const imports: string[] = [];
   if (needBits) imports.push('"math/bits"');
@@ -3577,7 +3874,7 @@ function emitGo(p: Program, module: string | null = null): string {
 type Target =
   | { readonly kind: 'all'; readonly stem: string }
   | {
-      readonly kind: 'rust-module' | 'ts-module' | 'go-module';
+      readonly kind: 'rust-module' | 'ts-module' | 'sts-module' | 'go-module';
       readonly modelName: string;
       readonly flags: readonly string[];
     }
@@ -3588,16 +3885,18 @@ type Target =
       readonly prefix?: string;
       readonly targetTriple?: string;
       readonly thinLto?: boolean;
+      readonly arena?: boolean;
       readonly optLevel?: '0' | '1' | '2' | '3' | 's' | 'z';
     };
 
-export type ClaimMode = 'claimed' | 'code-only';
+export type ClaimMode = 'claimed' | 'proven-kernel' | 'code-only';
 
 export interface TargetManifestBinding {
   readonly kind: Target['kind'];
   readonly prefix?: string;
   readonly targetTriple?: string;
   readonly thinLto?: boolean;
+  readonly arena?: boolean;
   readonly optLevel?: string;
   readonly cap: number;
   readonly listLength: number;
@@ -3619,6 +3918,7 @@ export interface ArtifactManifestEntry {
     | 'bitcode'
     | 'rust-module'
     | 'ts-module'
+    | 'sts-module'
     | 'go-module'
     | 'rust'
     | 'goose'
@@ -3808,6 +4108,12 @@ function emitBook({
   if (claimMode === 'claimed' && names.length === 0) {
     refuse('--require-laws requires at least one proven law (--laws)');
   }
+  if (claimMode === 'proven-kernel' && names.length === 0) {
+    refuse('--proven-kernel requires at least one proven law (--laws)');
+  }
+  if (claimMode === 'proven-kernel' && functions.length === 0) {
+    refuse('--proven-kernel requires at least one exported function (--fns)');
+  }
   if (machineSpecs.length > 0 && target.kind !== 'ts-module') {
     refuse(`machines are only supported for ts-module, not ${target.kind}`);
   }
@@ -3960,14 +4266,15 @@ function emitBook({
     coveredByLaws: [...(provenLawsByRoot.get(r) ?? [])].sort(),
   }));
 
-  if (claimMode === 'claimed') {
+  if (claimMode === 'claimed' || claimMode === 'proven-kernel') {
+    const flagName = claimMode === 'proven-kernel' ? '--proven-kernel' : '--require-laws';
     const unproven = lawEntries.filter((l) => !l.proven).map((l) => l.name);
     if (unproven.length > 0) {
-      refuse(`--require-laws refuses unproven law(s): ${unproven.join(', ')}`);
+      refuse(`${flagName} refuses unproven law(s): ${unproven.join(', ')}`);
     }
     const uncovered = rootEntries.filter((r) => r.coveredByLaws.length === 0).map((r) => r.name);
     if (uncovered.length > 0) {
-      refuse(`--require-laws refuses selected root function(s) not covered by any proven law: ${uncovered.join(', ')}`);
+      refuse(`${flagName} refuses selected root function(s) not covered by any proven law: ${uncovered.join(', ')}`);
     }
   }
 
@@ -3976,11 +4283,13 @@ function emitBook({
   const resolvedClaimMode: ClaimMode =
     claimMode === 'code-only'
       ? 'code-only'
-      : claimMode === 'claimed'
-        ? 'claimed'
-        : allProven && allRootsCovered
+      : claimMode === 'proven-kernel'
+        ? 'proven-kernel'
+        : claimMode === 'claimed'
           ? 'claimed'
-          : 'code-only';
+          : allProven && allRootsCovered
+            ? 'claimed'
+            : 'code-only';
 
   const emissionClosureDigest = blake3Hex(
     JSON.stringify([
@@ -4008,6 +4317,7 @@ function emitBook({
       ? { targetTriple: target.targetTriple }
       : {}),
     ...(target.kind === 'c-module' && target.thinLto ? { thinLto: true } : {}),
+    ...(target.kind === 'c-module' && target.arena ? { arena: true } : {}),
     ...(target.kind === 'c-module' && target.optLevel !== undefined ? { optLevel: target.optLevel } : {}),
     cap,
     listLength: LIST_LEN,
@@ -4107,6 +4417,9 @@ function emitBook({
       prefix,
       modelName: target.modelName,
       emittedBy,
+      ...(target.arena ? { arena: true } : {}),
+      closureDigest: emissionClosureDigest,
+      provenLaws: lawEntries.filter((l) => l.proven).map((l) => l.name),
       fns: cFns,
       exportedNames: cExported,
       adts: cTypes.adts,
@@ -4133,20 +4446,103 @@ function emitBook({
     };
   }
   const model = `Model: ${target.modelName}, checked by bend2 before emission.\n`;
+  const selectKernelClosure = (
+    targetLabel: string,
+  ): {
+    fns: Fn[];
+    exported: Set<string>;
+    types: ReturnType<typeof collectTypes>;
+    natOps: Set<NatBinOp | NatUnOp>;
+    u32Ops: Set<U32Op>;
+  } => {
+    if (functions.length === 0) {
+      refuse(`${targetLabel} requires at least one exported function (--fns)`);
+    }
+    const exported = new Set<string>();
+    const reachable = new Set<string>();
+    const q: string[] = [];
+    for (const fnName of functions) {
+      if (INTRINSIC.has(fnName)) {
+        refuse(`${targetLabel} cannot export intrinsic ${fnName} directly (wrap it in a def)`);
+      }
+      if (!loweredMap.has(fnName)) {
+        refuse(`${targetLabel}: function ${fnName} not found`);
+      }
+      exported.add(fnName);
+      if (!reachable.has(fnName)) {
+        reachable.add(fnName);
+        q.push(fnName);
+      }
+    }
+    while (q.length > 0) {
+      const k = q.pop();
+      if (k === undefined) continue;
+      const f = loweredMap.get(k);
+      if (f === undefined) continue;
+      for (const callee of calls(f.body)) {
+        if (!reachable.has(callee) && loweredMap.has(callee)) {
+          reachable.add(callee);
+          q.push(callee);
+        }
+      }
+    }
+    const kFns = lowered.filter((f) => reachable.has(f.name));
+    const kTypes = collectTypes({ fns: kFns, laws: [], cases: new Map() });
+    const kNatOps = collectNatOps({ fns: kFns, laws: [] });
+    const kU32Ops = collectU32Ops({ fns: kFns, laws: [] });
+    return { fns: kFns, exported, types: kTypes, natOps: kNatOps, u32Ops: kU32Ops };
+  };
+
+  if (target.kind === 'sts-module') {
+    const k = selectKernelClosure('STS target');
+    const source = emitSts(
+      { fns: k.fns, adts: k.types.adts, lists: k.types.lists, natOps: k.natOps, u32Ops: k.u32Ops },
+      {
+        header: `/* eslint-disable -- generated by bend-emit from a book bend2 checked */\n// ${model}// ${emittedBy}`,
+        modelName: resolvedModelName,
+        closureDigest: emissionClosureDigest,
+        provenLaws: lawEntries.filter((l) => l.proven).map((l) => l.name),
+        exportedNames: k.exported,
+      },
+    );
+    const manifest = buildManifest([{ kind: 'sts-module', digest: blake3Hex(source) }]);
+    return { kind: 'module', functions: k.fns.length, laws: laws.length, manifest, source };
+  }
+
+  const kernelOnly = claimMode === 'proven-kernel';
+  const emitProg: Program = kernelOnly
+    ? (() => {
+        const k = selectKernelClosure(target.kind);
+        return {
+          ...prog,
+          fns: k.fns,
+          laws: [],
+          cases: new Map(),
+          machines: [],
+          adts: k.types.adts,
+          lists: k.types.lists,
+          hasU32: k.types.hasU32,
+          natOps: k.natOps,
+          u32Ops: k.u32Ops,
+        };
+      })()
+    : prog;
+
   if (target.kind === 'go-module') {
-    const source = emitGo(prog, `// ${model}// ${emittedBy}`);
+    const source = emitGo(emitProg, `// ${model}// ${emittedBy}`);
     const manifest = buildManifest([{ kind: 'go-module', digest: blake3Hex(source) }]);
-    return { kind: 'module', functions: order.length, laws: laws.length, manifest, source };
+    return { kind: 'module', functions: emitProg.fns.length, laws: laws.length, manifest, source };
   }
   const source =
     target.kind === 'rust-module'
-      ? emitRust(prog, `//! ${model}//! ${emittedBy}`)
+      ? emitRust(emitProg, `//! ${model}//! ${emittedBy}`)
       : emitTs(
-          prog,
+          emitProg,
           `/* eslint-disable -- generated by bend-emit from a book bend2 checked; the repository lints its drivers, not the emitter's code */\n// ${model}// ${emittedBy}`,
+          kernelOnly,
         );
   const manifest = buildManifest([{ kind: target.kind, digest: blake3Hex(source) }]);
-  return { kind: 'module', functions: order.length, laws: laws.length, manifest, source };
+  return { kind: 'module', functions: emitProg.fns.length, laws: laws.length, manifest, source };
 }
 
 // The generated runner: builds each target (its own step; a check never builds),

@@ -16,11 +16,15 @@ bend-emit <model.bend> <outdir> --fns a,b --laws x,y [--manifest path]
   `--adt-depth N` bounds enumerated nesting depth for recursive user ADTs (default 2). `--no-corpus x,y` leaves those
   laws' enumerated cases to their binding.
 - `--props N` sets seeded draws per law (default 200). `--prop-len N` sets their list length bound (default 12).
-- `--rust-module path`, `--ts-module path` or `--go-module path` writes one binding module instead of standalone
-  drivers. `--model-name name` supplies the model's name in its provenance header and manifest (the default is the input
-  basename).
-- `--c-module out.c`, `--c-header out.h`, and `--bc out.bc` emit pure, reentrant, lock-free, freestanding C11
-  (`<stdbool.h>`, `<stddef.h>`, `<stdint.h>` only; zero allocator, zero `main`, zero `abort`/`exit`) and/or linkable
+- `--rust-module path`, `--ts-module path`, `--sts-module path`, or `--go-module path` writes one binding module instead
+  of standalone drivers. `--sts-module` emits pure Scoped TypeScript (dead-helper elimination, zero
+  `Rng`/`gen_*`/`show_*`/`BigInt`, zero `as const`, exported `BEND_CLOSURE_DIGEST`/`BEND_PROVEN_LAWS`) built for
+  zero-warning `scriptc --tier static-only` native compilation. `--proven-kernel` verifies all `--laws` proofs and
+  root-function coverage while emitting kernel-only code; `--verify-kernel` runs the pinned Lean BendTT `--verdict`
+  kernel before emission. `--model-name name` supplies the model's name in its provenance header and manifest (the
+  default is the input basename).
+- `--c-module out.c`, `--c-header out.h`, `--c-arena`, and `--bc out.bc` emit pure, reentrant, lock-free, freestanding
+  C11 (`<stdbool.h>`, `<stddef.h>`, `<stdint.h>` only; zero allocator, zero `main`, zero `abort`/`exit`) and/or linkable
   LLVM bitcode compiled via `clang -std=c11 -O2 -emit-llvm -c`. Exported functions and ADT types are prefixed by
   `--c-prefix name` (default derived from `--model-name`), while transitive helpers are emitted `static` so multiple
   books link into one binary with zero symbol collisions. `--target triple`, `--clang path` (default `CC` or `clang` on
