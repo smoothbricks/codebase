@@ -2,7 +2,7 @@
 // proven without a process.
 
 import { describe, expect, it } from 'bun:test';
-import { hashList, succeededHashes } from '../nx-publish.js';
+import { chunkHashesForArgv, hashList, succeededHashes } from '../nx-publish.js';
 
 const task = (hash: unknown, status: unknown = 0) => ({
   taskId: 'app:build',
@@ -100,4 +100,16 @@ describe('hashList', () => {
       expect(hashList(text).kind).toBe('refused');
     }
   });
+});
+
+it('chunkHashesForArgv keeps every batch under Linux 128 KiB MAX_ARG_STRLEN without dropping or duplicating hashes', () => {
+  const big = Array.from({ length: 3000 }, (_, i) => `hash_${String(i).padStart(59, '0')}`);
+  expect(JSON.stringify(big).length).toBeGreaterThan(180 * 1024);
+  const chunks = chunkHashesForArgv(big);
+  expect(chunks.length).toBeGreaterThan(2);
+  for (const ch of chunks) {
+    expect(JSON.stringify(ch).length).toBeLessThanOrEqual(64 * 1024);
+  }
+  expect(chunks.flat()).toEqual(big);
+  expect(chunkHashesForArgv([])).toEqual([[]]);
 });

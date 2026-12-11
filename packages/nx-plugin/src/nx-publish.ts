@@ -12,6 +12,51 @@ const USAGE = 'usage: smoo-nx-publish hashes RUN_JSON SINCE_EPOCH | publish CHEC
 /** A task hash as the gateway's cache route takes it (05_gateway.md). */
 const TASK_HASH = /^[A-Za-z0-9_-]{1,128}$/;
 
+/** Stay well below Linux's 128 KiB per-argument execve(2) limit (`MAX_ARG_STRLEN`) so large land gates never hit E2BIG. */
+const MAX_BRIDGE_ARG_BYTES = 64 * 1024;
+
+/** Split a hash list into argv-safe batches while preserving at least one batch (even for empty input). */
+export function chunkHashesForArgv(
+  hashes: readonly string[],
+  maxBytes = MAX_BRIDGE_ARG_BYTES,
+): readonly (readonly string[])[] {
+  if (hashes.length === 0) return [[]];
+  const chunks: string[][] = [];
+  let cur: string[] = [];
+  let curBytes = 2; // "[]"
+  for (const hash of hashes) {
+    // Each JSON element costs quotes + hash + comma (upper bound).
+    const cost = hash.length + 3;
+    if (cur.length > 0 && curBytes + cost > maxBytes) {
+      chunks.push(cur);
+      cur = [];
+      curBytes = 2;
+    }
+    cur.push(hash);
+    curBytes += cost;
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks;
+}
+
+function parsePublishCounts(
+  stdout: string,
+): { readonly published: number; readonly existing: number; readonly skipped: number } | null {
+  try {
+    const parsed: unknown = JSON.parse(stdout.trim());
+    if (
+      isRecord(parsed) &&
+      typeof parsed.published === 'number' &&
+      typeof parsed.existing === 'number' &&
+      typeof parsed.skipped === 'number'
+    ) {
+      return { published: parsed.published, existing: parsed.existing, skipped: parsed.skipped };
+    }
+  } catch {
+    // Fall through to raw stdout passthrough.
+  }
+  return null;
+}
 // One cached producer copies the unchanged canonical cowshed scripts outside the TypeScript output tree.
 const PUBLISH_ASSETS = fileURLToPath(new URL('../runtime/nx-publish/', import.meta.url));
 
@@ -138,9 +183,27 @@ async function main(argv: readonly string[]): Promise<number> {
     if (!isAbsolute(first)) return fail(`the checkout must be an absolute path, not ${first}`);
     const list = hashList(readFileSync(second, 'utf8'));
     if (list.kind === 'refused') return fail(list.why);
-    const bridge = await runBridge([first, JSON.stringify(list.hashes)]);
-    process.stdout.write(bridge.stdout);
-    return bridge.status;
+    const chunks = chunkHashesForArgv(list.hashes);
+    let published = 0;
+    let existing = 0;
+    let skipped = 0;
+    for (const chunk of chunks) {
+      const bridge = await runBridge([first, JSON.stringify(chunk)]);
+      if (bridge.status !== 0) {
+        process.stdout.write(bridge.stdout);
+        return bridge.status;
+      }
+      const counts = parsePublishCounts(bridge.stdout);
+      if (counts === null) {
+        process.stdout.write(bridge.stdout);
+        return 0;
+      }
+      published += counts.published;
+      existing += counts.existing;
+      skipped += counts.skipped;
+    }
+    process.stdout.write(`${JSON.stringify({ published, existing, skipped })}\n`);
+    return 0;
   }
   process.stderr.write(USAGE);
   return 64;
