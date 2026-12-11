@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { emitBendRtLibrary } from './bendrt-lib.js';
 
 function writeFileIfChanged(filePath: string, content: string): boolean {
   mkdirSync(dirname(filePath), { recursive: true });
@@ -130,7 +131,7 @@ export async function run(argv: readonly string[]): Promise<void> {
   const outdir = hasOutdir ? second : '';
   const rest = hasOutdir ? argv.slice(2) : argv.slice(1);
   const usage =
-    'bend-emit refuses: usage: bend-emit <model.bend> [<outdir>] --fns a,b [--laws x,y] [--require-laws | --proven-kernel | --code-only] [--verify-kernel] [--bend-main path] [--rust-module path | --ts-module path | --sts-module path | --go-module path | [--c-module out.c] [--c-header out.h] [--bc out.bc] [--c-prefix name] [--c-arena] [--target triple] [--clang path] [--thin-lto]] [--machine name:init=f,step=g,input=T[,handled=h]] [--cap N] [--no-corpus [all|a,b]] [--manifest path]';
+    'bend-emit refuses: usage: bend-emit <model.bend> [<outdir>] --fns a,b [--laws x,y] [--require-laws | --proven-kernel | --code-only] [--verify-kernel] [--bend-main path] [--rust-module path | --ts-module path | --sts-module path | --go-module path | --bendrt-lib out.c | [--c-module out.c] [--c-header out.h] [--bc out.bc] [--c-prefix name] [--c-arena] [--target triple] [--clang path] [--thin-lto]] [--machine name:init=f,step=g,input=T[,handled=h]] [--cap N] [--no-corpus [all|a,b]] [--manifest path]';
   if (file === undefined || file.startsWith('-')) {
     throw new Error(usage);
   }
@@ -181,6 +182,7 @@ export async function run(argv: readonly string[]): Promise<void> {
   const tsPath = opt('--ts-module');
   const stsPath = opt('--sts-module');
   const goPath = opt('--go-module');
+  const bendRtLibPath = optRequired('--bendrt-lib');
   const cModulePath = optRequired('--c-module');
   const cHeaderPath = optRequired('--c-header');
   const bcPath = optRequired('--bc');
@@ -233,6 +235,29 @@ export async function run(argv: readonly string[]): Promise<void> {
   }
   if (verifyKernel) {
     verifyWithBendKernel(file, bendMainPath);
+  }
+  if (bendRtLibPath) {
+    if (rustPath || tsPath || stsPath || goPath || cModulePath || bcPath) {
+      throw new Error('bend-emit refuses: cannot combine --bendrt-lib with other module output targets');
+    }
+    const fns = opt('--fns').split(',').filter(Boolean);
+    const emitted = emitBendRtLibrary({
+      bendFile: file,
+      ...(bendMainPath ? { bendMain: bendMainPath } : {}),
+      ...(cPrefix ? { prefix: cPrefix } : {}),
+      functions: fns,
+      modelName: opt('--model-name') || basename(file),
+    });
+    writeFileIfChanged(bendRtLibPath, emitted.source);
+    const written = [bendRtLibPath];
+    if (cHeaderPath) {
+      writeFileIfChanged(cHeaderPath, emitted.header);
+      written.push(cHeaderPath);
+    }
+    console.log(
+      `bend-emit: ${written.join(', ')}: BendRT C library (${emitted.exports.length} exported fns, prefix ${emitted.prefix})`,
+    );
+    return;
   }
   const book = await checkBendFile(file);
   const moduleKind = rustPath ? 'rust-module' : tsPath ? 'ts-module' : stsPath ? 'sts-module' : 'go-module';
