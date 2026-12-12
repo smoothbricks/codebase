@@ -1356,7 +1356,8 @@ describe('publish workflow definition', () => {
             steps: Array<{
               uses?: string;
               if?: string;
-              with?: { name?: string; 'include-hidden-files'?: boolean };
+              'continue-on-error'?: boolean;
+              with?: { name?: string; 'include-hidden-files'?: boolean; 'retention-days'?: number };
             }>;
           }
         >;
@@ -1395,6 +1396,11 @@ describe('publish workflow definition', () => {
           : ['trace-results-${{ github.run_id }}'];
         expect(selected.map((step) => step.with?.name).sort()).toEqual(expectedNames.sort());
         for (const step of selected) {
+          if (step.with?.name === 'trace-results-${{ github.run_id }}') {
+            // Diagnostics only: an exhausted artifact quota must not fail the release run.
+            expect(step['continue-on-error']).toBe(true);
+            expect(step.with['retention-days']).toBe(5);
+          }
           if (step.with?.name !== 'publish-release-state-${{ github.run_id }}') {
             expect(step.with?.['include-hidden-files']).toBe(true);
           }

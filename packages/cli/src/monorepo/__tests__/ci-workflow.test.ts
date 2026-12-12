@@ -123,7 +123,14 @@ describe('CI workflow definition', () => {
               run?: string;
               uses?: string;
               if?: string;
-              with?: { name?: string; path?: string; 'include-hidden-files'?: boolean; 'if-no-files-found'?: string };
+              'continue-on-error'?: boolean;
+              with?: {
+                name?: string;
+                path?: string;
+                'include-hidden-files'?: boolean;
+                'if-no-files-found'?: string;
+                'retention-days'?: number;
+              };
             }>;
           };
         };
@@ -141,7 +148,15 @@ describe('CI workflow definition', () => {
       expect(uploadIndex).toBeGreaterThanOrEqual(0);
       expect(cleanupIndex).toBeGreaterThan(uploadIndex);
       const upload = steps[uploadIndex];
-      expect(upload?.if).toBe('always()');
+      // GitHub stores every upload in its artifact quota, self-hosted runner or not: a green
+      // run keeps its traces unless debug logging was asked for, and a refused upload never
+      // turns the run red.
+      expect(upload?.if).toBe("failure() || runner.debug == '1'");
+      const uploads = (failed: boolean, debug: string) =>
+        Boolean(new Function('failure', 'runner', `return ${upload?.if};`)(() => failed, { debug }));
+      expect([uploads(false, ''), uploads(true, ''), uploads(false, '1')]).toEqual([false, true, true]);
+      expect(upload?.['continue-on-error']).toBe(true);
+      expect(upload?.with?.['retention-days']).toBe(5);
       expect(upload?.with?.['include-hidden-files']).toBe(true);
       expect(upload?.with?.['if-no-files-found']).toBe('ignore');
       expect(upload?.with?.path?.trim().split('\n')).toEqual([

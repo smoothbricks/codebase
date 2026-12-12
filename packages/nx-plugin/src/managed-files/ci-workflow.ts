@@ -577,10 +577,11 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
           "  ${{ job.status == 'failure' && format('{0}/project-graph.json', env.NX_WORKSPACE_DATA_DIRECTORY || '.nx/workspace-data') || '' }}",
           "  ${{ job.status == 'failure' && format('{0}/d/daemon.log', env.NX_WORKSPACE_DATA_DIRECTORY || '.nx/workspace-data') || '' }}",
           'if-no-files-found: ignore',
-          'retention-days: 14',
+          `retention-days: ${TRACE_DB_RETENTION_DAYS}`,
           'include-hidden-files: true',
         ],
-        'always()',
+        TRACE_DB_UPLOAD_CONDITION,
+        true,
       );
     case CiWorkflowStepKind.SaveNixDevenv:
       return [
@@ -1540,12 +1541,27 @@ ${renderCiWorkflowSteps(followUpCleanupStep(numbers), options)}`;
  */
 export const TRACE_DB_ARTIFACT_GLOB = 'packages/*/.cache/lmao/trace-results.db*';
 
+/**
+ * Trace DBs are read to debug a red run, so a green run keeps them unless
+ * someone asks for debug logging (a re-run with debug logging, or the
+ * `ACTIONS_STEP_DEBUG` variable). `actions/upload-artifact` stores in GitHub's
+ * artifact storage even on self-hosted runners, and a plan's quota counts every
+ * stored byte for as long as it is retained: uploading on every run filled the
+ * Free plan's 500 MB and failed green runs on this step.
+ */
+export const TRACE_DB_UPLOAD_CONDITION = "failure() || runner.debug == '1'";
+
+/** Long enough to read a red run after a weekend, short enough to keep the stored total small. */
+export const TRACE_DB_RETENTION_DAYS = 5;
+
 export function artifactStepLines(
   provider: PackageSmooGithub['actionsProvider'],
   name: string,
   kind: 'upload' | 'download',
   inputs: readonly string[],
   condition = 'success()',
+  // Diagnostics only: a refused upload (an exhausted quota) must not fail the run it describes.
+  continueOnError = false,
 ): string[] {
   // Local adapters keep both providers in GitHub's workflow grammar while
   // Forgejo runs its exact pinned clients without the GitHub GHES rejection.
@@ -1560,6 +1576,7 @@ export function artifactStepLines(
   return [
     `      - name: ${name}`,
     `        if: ${condition}`,
+    ...(continueOnError ? ['        continue-on-error: true'] : []),
     `        uses: ${action}`,
     '        with:',
     ...inputs.map((input) => `          ${input}`),
