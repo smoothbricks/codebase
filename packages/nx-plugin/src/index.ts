@@ -2065,7 +2065,7 @@ async function createProjectTargets(
         ...typecheck.inputs,
         '{projectRoot}/tsconfig.test.json',
       ],
-      dependsOn: ['typecheck', ...typecheck.dependsOn],
+      dependsOn: ['^*-js', ...(cargoWasmConfig ? ['cargo-wasm'] : []), 'typecheck', ...typecheck.dependsOn],
       options: {
         command: typecheck.command('-p tsconfig.test.json --noEmit'),
         cwd: projectRoot,
@@ -2642,12 +2642,15 @@ async function createProjectTargets(
   }
   if (targets['typecheck-tests']) {
     if (hasLibTsconfig) {
-      // Test configs may resolve the package's own `./index.js` through dist, so the
-      // current-project declaration output is rebuilt first, not only the
-      // dependency-project outputs reached through typecheck.
-      targets['typecheck-tests'].dependsOn = ['tsc-js', 'typecheck', ...typecheck.dependsOn];
+      // Test configs may resolve both upstream workspace declarations and the
+      // package's own `./index.js` through dist, so upstream `*-js` lanes and the
+      // current-project declaration output are rebuilt first, even when a package
+      // overrides `tsc-js` or `typecheck`.
+      targets['typecheck-tests'].dependsOn = ['^*-js', 'tsc-js', 'typecheck', ...typecheck.dependsOn];
     } else if (targets.build) {
-      targets['typecheck-tests'].dependsOn = ['build', ...typecheck.dependsOn];
+      // Even when a package overrides `build` and drops `^build`, test typechecking
+      // still requires upstream `*-js` declaration outputs first.
+      targets['typecheck-tests'].dependsOn = ['^*-js', 'build', ...typecheck.dependsOn];
     }
   }
 

@@ -337,7 +337,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
 
       expect(targets['typecheck-tests']?.executor).toBe('nx:run-commands');
       expect(targets['typecheck-tests']?.cache).toBe(true);
-      expect(targets['typecheck-tests']?.dependsOn).toEqual(['tsc-js', 'typecheck']);
+      expect(targets['typecheck-tests']?.dependsOn).toEqual(['^*-js', 'tsc-js', 'typecheck']);
       expect(targets['typecheck-tests']?.options).toMatchObject({
         command: `${typecheckCompiler} -p tsconfig.test.json --noEmit`,
         cwd: 'packages/example',
@@ -478,7 +478,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(project?.namedInputs).not.toHaveProperty('typecheckCompiler');
       expect(targets['typecheck-tests']?.options).toMatchObject({ command: 'ttsc -p tsconfig.test.json --noEmit' });
       expect(targets['typecheck-tests']?.inputs).toContainEqual({ env: 'SMOO_TYPECHECK_TSC' });
-      expect(targets['typecheck-tests']?.dependsOn).toEqual(['tsc-js', 'typecheck', 'tools:plugins']);
+      expect(targets['typecheck-tests']?.dependsOn).toEqual(['^*-js', 'tsc-js', 'typecheck', 'tools:plugins']);
       expect(targets['typecheck-tests:watch']?.options).toMatchObject({
         command: 'ttsc -p tsconfig.test.json --noEmit --watch',
       });
@@ -1517,7 +1517,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
 
       const targets = await inferProjectTargets(workspace, 'packages/example/package.json');
 
-      expect(targets['typecheck-tests']?.dependsOn).toEqual(['tsc-js', 'typecheck']);
+      expect(targets['typecheck-tests']?.dependsOn).toEqual(['^*-js', 'tsc-js', 'typecheck']);
     } finally {
       await workspace.cleanup();
     }
@@ -5001,6 +5001,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(emitless?.targets?.['tsc-js']).toBeUndefined();
       expect(emitless?.targets?.typecheck).toBeUndefined();
       expect(emitless?.targets?.['typecheck-tests']?.executor).toBe('nx:run-commands');
+      expect(emitless?.targets?.['typecheck-tests']?.dependsOn).toEqual(['^*-js', 'typecheck']);
       expect(emitless?.targets?.['typecheck-tests']?.options?.command).toContain('-p tsconfig.test.json --noEmit');
 
       // Project with tsconfig.lib.json that declares its own tsc-js keeps the real inferred typecheck.
