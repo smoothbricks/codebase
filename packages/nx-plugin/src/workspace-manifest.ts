@@ -209,6 +209,9 @@ export interface VariableCacheOrigin {
   serverVariable: RepositorySecretName;
 }
 
+/** How CI jobs authenticate to a declared remote cache. */
+export type RemoteCacheAuth = 'token' | 'oidc';
+
 /** What every declaration carries, whichever way it names the public origin. */
 export interface RemoteCacheDeclaration {
   /**
@@ -221,12 +224,24 @@ export interface RemoteCacheDeclaration {
    */
   internalServer?: string;
   /**
+   * Authentication mode for managed CI jobs. Default `'token'` injects
+   * `NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN` from `tokenSecret`.
+   * `'oidc'` grants `id-token: write` on cache-reading CI jobs so clients mint
+   * keyless OIDC tokens and makes `tokenSecret` optional.
+   */
+  auth?: RemoteCacheAuth;
+  /**
    * Repository secret holding the cache token, and the same variable name a
    * developer shell resolves locally (an ambient value or a `smoo.secrets`
-   * entry). A read-only token here keeps an untrusted context reading the
-   * cache without being able to publish into it.
+   * entry). Required when `auth` is omitted or `'token'`; optional when
+   * `auth` is `'oidc'`.
    */
-  tokenSecret: RepositorySecretName;
+  tokenSecret?: RepositorySecretName;
+  /**
+   * Additional job environment variable names that receive the resolved remote
+   * cache server origin alongside `NX_SELF_HOSTED_REMOTE_CACHE_SERVER`.
+   */
+  extraServerEnv?: readonly RepositorySecretName[];
 }
 
 /**

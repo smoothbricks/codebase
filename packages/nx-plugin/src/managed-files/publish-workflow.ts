@@ -944,7 +944,7 @@ ${renderRunsOnLine(options.runsOn)}
     timeout-minutes: 90
     permissions:
       contents: write
-      id-token: none
+      id-token: ${options.remoteCache?.auth === 'oidc' ? 'write' : 'none'}
     outputs:
       mode: ${githubExpression('steps.version.outputs.mode')}
       release-sha: ${githubExpression('steps.release-state.outputs.sha')}
@@ -959,7 +959,7 @@ ${renderMacosJobHeaderLines(options)}
     timeout-minutes: 90
     permissions:
       contents: read
-      id-token: none
+      id-token: ${options.remoteCache?.auth === 'oidc' ? 'write' : 'none'}
     env:
       LMAO_GIT_REVISION: ${githubExpression('github.sha')}
       GH_TOKEN: ${githubExpression('github.token')}${remoteCacheJobEnv(options, options.platformProducer?.kind === 'linux-cross' ? 'internal' : 'public')}${cargoCredentialsJobEnv(options)}${privateNpmInstallJobEnv(options)}
@@ -1528,7 +1528,7 @@ function renderMacosDevenvJob(options: PublishWorkflowDefinitionOptions): string
     '    timeout-minutes: 90',
     '    permissions:',
     '      contents: read',
-    '      id-token: none',
+    `      id-token: ${options.remoteCache?.auth === 'oidc' ? 'write' : 'none'}`,
     '    env:',
     `      LMAO_GIT_REVISION: ${githubExpression('github.sha')}`,
     `      GH_TOKEN: ${githubExpression('github.token')}${remoteCacheJobEnv(options, 'public')}${cargoCredentialsJobEnv(options)}${privateNpmInstallJobEnv(options)}`,

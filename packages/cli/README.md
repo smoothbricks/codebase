@@ -1513,9 +1513,13 @@ One Nx self-hosted remote cache shared by every runner and every developer shell
   container-bridge address. Same declaration as a git origin's `internalMirror` — it says those runners sit inside that
   network — so every generated job on them takes it, while a job on any other runner (the GitHub-hosted macOS legs and
   npm publisher, a macOS cross-test job) and shells outside keep `server`. Omitted means CI uses `server` too.
+- `auth`: optional authentication mode — `"token"` (default) or `"oidc"`. Under `"oidc"`, managed CI jobs that read the
+  cache receive `id-token: write` so clients mint keyless OIDC tokens, and `tokenSecret` becomes optional.
 - `tokenSecret`: the repository secret holding the cache token, and the variable name a developer shell resolves locally
-  (an ambient value, or a `smoo.secrets` entry). A read-only token is the honest choice for an untrusted context: it
-  reads the cache and cannot publish into it.
+  (an ambient value, or a `smoo.secrets` entry). Required for `auth: "token"`; optional for `auth: "oidc"`. A read-only
+  token is the honest choice for an untrusted context: it reads the cache and cannot publish into it.
+- `extraServerEnv`: optional array of additional upper-case environment variable names that receive the resolved remote
+  cache origin alongside `NX_SELF_HOSTED_REMOTE_CACHE_SERVER` in managed CI jobs.
 
 Both generated workflows put `NX_SELF_HOSTED_REMOTE_CACHE_SERVER` and `NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN` in
 every job env that runs Nx. The pair is emitted whole or not at all: Nx enables its cache on a nonempty server alone,

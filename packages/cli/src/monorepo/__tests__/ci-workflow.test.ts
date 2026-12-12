@@ -647,6 +647,62 @@ describe('CI workflow definition', () => {
     ).toThrow('serverVariable');
   });
 
+  it('supports keyless OIDC remote cache auth and extraServerEnv for both literal and variable origins', () => {
+    const literalRendered = renderCiWorkflowYaml(
+      options({
+        remoteCache: {
+          server: 'https://nx-cache.example.net',
+          auth: 'oidc',
+          extraServerEnv: ['EXTRA_CAS_URL'],
+        },
+      }),
+    );
+    expect(Bun.YAML.parse(literalRendered)).toMatchObject({
+      permissions: { 'id-token': 'write' },
+      jobs: {
+        main: {
+          env: {
+            NX_SELF_HOSTED_REMOTE_CACHE_SERVER: 'https://nx-cache.example.net',
+            EXTRA_CAS_URL: 'https://nx-cache.example.net',
+          },
+        },
+      },
+    });
+    expect(literalRendered).not.toContain('NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN');
+
+    const varRendered = renderCiWorkflowYaml(
+      options({
+        remoteCache: {
+          serverVariable: 'NX_REMOTE_CACHE_SERVER',
+          auth: 'oidc',
+        },
+      }),
+    );
+    expect(Bun.YAML.parse(varRendered)).toMatchObject({
+      permissions: { 'id-token': 'write' },
+      jobs: {
+        main: {
+          env: {
+            NX_SELF_HOSTED_REMOTE_CACHE_SERVER: '${{ vars.NX_REMOTE_CACHE_SERVER }}',
+          },
+        },
+      },
+    });
+    expect(varRendered).not.toContain('NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN');
+
+    expect(() =>
+      renderCiWorkflowYaml(
+        options({
+          remoteCache: {
+            server: 'https://nx-cache.example.net',
+            auth: 'oidc',
+            extraServerEnv: ['NX_SELF_HOSTED_REMOTE_CACHE_SERVER'],
+          },
+        }),
+      ),
+    ).toThrow('duplicates');
+  });
+
   it('gives every job the mbx remote cache, with the write token only on the default branch own runs', () => {
     const lane =
       "(github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)";

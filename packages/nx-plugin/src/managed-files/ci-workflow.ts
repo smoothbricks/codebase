@@ -296,7 +296,7 @@ permissions:
   # actions:write lets the drift step dispatch the managed-files workflow.
   actions: write
   contents: read
-${options.deploy ? '  deployments: write\n' : ''}  statuses: write
+${options.deploy ? '  deployments: write\n' : ''}${options.remoteCache?.auth === 'oidc' ? '  id-token: write\n' : ''}  statuses: write
 
 concurrency:
   # One in-flight run per pull request, and per ref for pushes. Pushes to the first
@@ -695,10 +695,16 @@ export function remoteCacheJobEnvLines(config: PackageRemoteCacheConfig | undefi
   const normalized = normalizeRemoteCache(config);
   const server =
     reach === 'internal' ? (normalized.internalServer ?? publicCacheOrigin(normalized)) : publicCacheOrigin(normalized);
-  return [
-    `      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${server}\n`,
-    `      NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN: ${githubExpression(`secrets.${normalized.tokenSecret}`)}\n`,
-  ].join('');
+  const lines = [`      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${server}\n`];
+  if (normalized.tokenSecret !== undefined) {
+    lines.push(
+      `      NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN: ${githubExpression(`secrets.${normalized.tokenSecret}`)}\n`,
+    );
+  }
+  for (const extraEnv of normalized.extraServerEnv ?? []) {
+    lines.push(`      ${extraEnv}: ${server}\n`);
+  }
+  return lines.join('');
 }
 
 /**
@@ -737,10 +743,37 @@ export function normalizeRemoteCache(config: PackageRemoteCacheConfig): PackageR
       );
     }
   }
-  if (!/^[A-Z_][A-Z0-9_]*$/.test(config.tokenSecret)) {
+  const auth = config.auth ?? 'token';
+  if (auth !== 'token' && auth !== 'oidc') {
+    throw new Error(`smoo.remoteCache.auth must be "token" or "oidc", got ${JSON.stringify(config.auth)}`);
+  }
+  if (auth === 'token') {
+    if (typeof config.tokenSecret !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(config.tokenSecret)) {
+      throw new Error(
+        `smoo.remoteCache needs an upper-case secret name for tokenSecret, got ${JSON.stringify(config.tokenSecret)}`,
+      );
+    }
+  } else if (config.tokenSecret !== undefined && !/^[A-Z_][A-Z0-9_]*$/.test(config.tokenSecret)) {
     throw new Error(
       `smoo.remoteCache needs an upper-case secret name for tokenSecret, got ${JSON.stringify(config.tokenSecret)}`,
     );
+  }
+  if (config.extraServerEnv !== undefined) {
+    if (!Array.isArray(config.extraServerEnv)) {
+      throw new Error('smoo.remoteCache.extraServerEnv must be an array of upper-case variable names');
+    }
+    const seen = new Set<string>(['NX_SELF_HOSTED_REMOTE_CACHE_SERVER']);
+    for (const envName of config.extraServerEnv) {
+      if (typeof envName !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(envName)) {
+        throw new Error(
+          `smoo.remoteCache.extraServerEnv needs upper-case variable names, got ${JSON.stringify(envName)}`,
+        );
+      }
+      if (seen.has(envName)) {
+        throw new Error(`smoo.remoteCache.extraServerEnv duplicates ${envName}`);
+      }
+      seen.add(envName);
+    }
   }
   return config;
 }

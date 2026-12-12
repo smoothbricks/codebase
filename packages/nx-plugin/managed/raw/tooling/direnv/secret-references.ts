@@ -296,8 +296,10 @@ function parseSecretSpec(name: string, spec: unknown): SecretSpec {
  */
 export interface RemoteCacheSpec {
   readonly origin: { readonly server: string } | { readonly serverVariable: string };
-  /** Variable holding the cache token: an ambient value, or a `smoo.secrets` entry in group `nx-cache`. */
-  readonly tokenSecret: string;
+  readonly auth: 'token' | 'oidc';
+  /** Variable holding the cache token, or null when keyless OIDC is declared with no static tokenSecret. */
+  readonly tokenSecret: string | null;
+  readonly extraServerEnv: readonly string[];
 }
 
 /**
@@ -316,6 +318,10 @@ export function parseSmooRemoteCache(packageJson: unknown): RemoteCacheSpec | nu
   }
   const server = remoteCache.server;
   const serverVariable = remoteCache.serverVariable;
+  const auth = remoteCache.auth ?? 'token';
+  if (auth !== 'token' && auth !== 'oidc') {
+    throw new Error('smoo.remoteCache.auth must be "token" or "oidc"');
+  }
   const tokenSecret = remoteCache.tokenSecret;
   if (server !== undefined && serverVariable !== undefined) {
     throw new Error('smoo.remoteCache names its public origin twice; declare server or serverVariable, not both');
@@ -337,10 +343,31 @@ export function parseSmooRemoteCache(packageJson: unknown): RemoteCacheSpec | nu
   } else {
     origin = { server };
   }
-  if (typeof tokenSecret !== 'string' || !ENV_NAME.test(tokenSecret)) {
-    throw new Error('smoo.remoteCache.tokenSecret must name the environment variable holding the cache token');
+  let parsedTokenSecret: string | null = null;
+  if (auth === 'token') {
+    if (typeof tokenSecret !== 'string' || !ENV_NAME.test(tokenSecret)) {
+      throw new Error('smoo.remoteCache.tokenSecret must name the environment variable holding the cache token');
+    }
+    parsedTokenSecret = tokenSecret;
+  } else if (tokenSecret !== undefined) {
+    if (typeof tokenSecret !== 'string' || !ENV_NAME.test(tokenSecret)) {
+      throw new Error('smoo.remoteCache.tokenSecret must name the environment variable holding the cache token');
+    }
+    parsedTokenSecret = tokenSecret;
   }
-  return { origin, tokenSecret };
+  const extraServerEnv: string[] = [];
+  if (remoteCache.extraServerEnv !== undefined) {
+    if (!Array.isArray(remoteCache.extraServerEnv)) {
+      throw new Error('smoo.remoteCache.extraServerEnv must be an array of upper-case variable names');
+    }
+    for (const envName of remoteCache.extraServerEnv) {
+      if (typeof envName !== 'string' || !ENV_NAME.test(envName)) {
+        throw new Error('smoo.remoteCache.extraServerEnv must contain upper-case environment variable names');
+      }
+      extraServerEnv.push(envName);
+    }
+  }
+  return { origin, auth, tokenSecret: parsedTokenSecret, extraServerEnv };
 }
 
 /** Every `${VAR}` referenced from `.npmrc` text; an absent file contributes nothing. */
