@@ -122,6 +122,38 @@ export function isCompositeTsconfig(reader: TsconfigReader, path: string): boole
 }
 
 /**
+ * Resolve a workspace package's primary composite project tsconfig path, if any:
+ * `tsconfig.lib.json` when it resolves `composite: true`, otherwise `tsconfig.build.json` when it resolves
+ * `composite: true`.
+ */
+export function compositeProjectTsconfigPath(reader: TsconfigReader, packageRoot: string): string | null {
+  const libPath = posix.join(packageRoot, 'tsconfig.lib.json');
+  if (isCompositeTsconfig(reader, libPath)) return libPath;
+  const buildPath = posix.join(packageRoot, 'tsconfig.build.json');
+  if (isCompositeTsconfig(reader, buildPath)) return buildPath;
+  return null;
+}
+
+/**
+ * Collect workspace package roots whose primary composite tsconfig is `tsconfig.build.json` (no composite
+ * `tsconfig.lib.json`). Only those packages' `tsconfig.build.json` references are managed automatically; manual
+ * `tsconfig.build.json` references to external packages or packages with a composite `tsconfig.lib.json` are preserved.
+ */
+export function collectManagedBuildRoots(
+  reader: TsconfigReader,
+  workspacePackages: readonly WorkspacePackageManifest[],
+): Set<string> {
+  const roots = new Set<string>();
+  for (const pkg of workspacePackages) {
+    const compositePath = compositeProjectTsconfigPath(reader, pkg.path);
+    if (compositePath !== null && compositePath.endsWith('/tsconfig.build.json')) {
+      roots.add(pkg.path);
+    }
+  }
+  return roots;
+}
+
+/**
  * Whether `config` is a TypeScript solution tsconfig: `files: []` and no non-empty `include`. Solution configs only
  * coordinate child projects via `references` and compile no source files of their own.
  */
@@ -132,8 +164,8 @@ export function isSolutionTsconfig(config: Record<string, unknown> | null): bool
 }
 
 /**
- * Collect relative `tsconfig.lib.json` reference paths for every direct workspace dependency listed in `fields` whose
- * `tsconfig.lib.json` resolves `composite: true`. Skips self-references and preserves declaration order.
+ * Collect relative composite project reference paths (`tsconfig.lib.json`, else `tsconfig.build.json`) for every
+ * direct workspace dependency listed in `fields`. Skips self-references and preserves declaration order.
  */
 export function collectWorkspaceDependencyReferencePaths(
   reader: TsconfigReader,
@@ -149,8 +181,8 @@ export function collectWorkspaceDependencyReferencePaths(
     for (const depName of Object.keys(deps)) {
       const depPkg = packagesByName.get(depName);
       if (!depPkg || depPkg.path === packageRoot) continue;
-      const depTsconfig = posix.join(depPkg.path, 'tsconfig.lib.json');
-      if (!isCompositeTsconfig(reader, depTsconfig)) continue;
+      const depTsconfig = compositeProjectTsconfigPath(reader, depPkg.path);
+      if (depTsconfig === null) continue;
       const refPath = posix.relative(packageRoot, depTsconfig);
       if (!paths.includes(refPath)) paths.push(refPath);
     }
@@ -217,6 +249,7 @@ export function applyLibTsconfigReferences(
     readonly packageRoot: string;
     readonly desiredPaths: readonly string[];
     readonly workspacePackageRoots: ReadonlySet<string>;
+    readonly managedBuildRoots?: ReadonlySet<string>;
   },
 ): boolean {
   const canonicalKey = (refPath: string): string => posix.normalize(posix.join(options.packageRoot, refPath));
@@ -225,15 +258,18 @@ export function applyLibTsconfigReferences(
     canonicalKey,
     isManagedReference(refPath) {
       const target = canonicalKey(refPath);
-      return target.endsWith('/tsconfig.lib.json') && options.workspacePackageRoots.has(posix.dirname(target));
+      const dir = posix.dirname(target);
+      if (target.endsWith('/tsconfig.lib.json') && options.workspacePackageRoots.has(dir)) return true;
+      if (target.endsWith('/tsconfig.build.json') && options.managedBuildRoots?.has(dir) === true) return true;
+      return false;
     },
   });
 }
 
 /**
  * Reconcile a package's `tsconfig.test.json` references against its own composite `tsconfig.lib.json` and all direct
- * workspace dependencies (including `devDependencies`), removing stale workspace `tsconfig.lib.json` references while
- * preserving custom references.
+ * workspace dependencies (including `devDependencies`), removing stale managed workspace references while preserving
+ * custom references.
  */
 export function applyTestTsconfigReferences(
   tsconfigTest: Record<string, unknown>,
@@ -241,6 +277,7 @@ export function applyTestTsconfigReferences(
     readonly packageRoot: string;
     readonly desiredPaths: readonly string[];
     readonly workspacePackageRoots: ReadonlySet<string>;
+    readonly managedBuildRoots?: ReadonlySet<string>;
   },
 ): boolean {
   return applyLibTsconfigReferences(tsconfigTest, options);
@@ -341,9 +378,7 @@ export function findCompositeReferenceCycles(
   workspacePackages: readonly WorkspacePackageManifest[],
   reader: TsconfigReader,
 ): string[][] {
-  const compositePackages = workspacePackages.filter((pkg) =>
-    isCompositeTsconfig(reader, posix.join(pkg.path, 'tsconfig.lib.json')),
-  );
+  const compositePackages = workspacePackages.filter((pkg) => compositeProjectTsconfigPath(reader, pkg.path) !== null);
   const packagesByName = new Map<string, WorkspacePackageManifest>();
   for (const pkg of compositePackages) {
     if (pkg.name) packagesByName.set(pkg.name, pkg);
@@ -418,6 +453,7 @@ export function evaluateTsconfigReferences(
 ): TsconfigReferencesEvaluation {
   const sortedPackages = [...workspacePackages].sort((a, b) => a.path.localeCompare(b.path));
   const workspacePackageRoots = new Set(sortedPackages.map((pkg) => pkg.path));
+  const managedBuildRoots = collectManagedBuildRoots(reader, sortedPackages);
   const packagesByName = new Map<string, WorkspacePackageManifest>();
   for (const pkg of sortedPackages) {
     if (pkg.name) packagesByName.set(pkg.name, pkg);
@@ -430,7 +466,7 @@ export function evaluateTsconfigReferences(
     const first = cycle[0];
     if (first !== undefined) {
       issues.push({
-        path: posix.join(first, 'tsconfig.lib.json'),
+        path: compositeProjectTsconfigPath(reader, first) ?? posix.join(first, 'tsconfig.lib.json'),
         message: `circular TypeScript project reference cycle: ${cycle.join(' -> ')}`,
       });
     }
@@ -438,7 +474,6 @@ export function evaluateTsconfigReferences(
 
   const desiredRootPackageRoots: string[] = [];
   const managedRootPackageRoots = new Set<string>();
-
   for (const pkg of sortedPackages) {
     const libPath = posix.join(pkg.path, 'tsconfig.lib.json');
     const pkgTsconfigPath = posix.join(pkg.path, 'tsconfig.json');
@@ -466,11 +501,39 @@ export function evaluateTsconfigReferences(
           packageRoot: pkg.path,
           desiredPaths,
           workspacePackageRoots,
+          managedBuildRoots,
         });
         updates.push({ target: libPath, after, changed });
         if (changed) {
           issues.push({
             path: libPath,
+            message: describeReferenceDrift(beforePaths, referencePathsOf(after)),
+          });
+        }
+      }
+    } else if (managedBuildRoots.has(pkg.path)) {
+      const buildPath = posix.join(pkg.path, 'tsconfig.build.json');
+      const buildTsconfig = reader.readJson(buildPath);
+      if (buildTsconfig) {
+        const desiredPaths = collectWorkspaceDependencyReferencePaths(
+          reader,
+          pkg.path,
+          pkg.pkg,
+          packagesByName,
+          LIB_DEPENDENCY_FIELDS,
+        );
+        const beforePaths = referencePathsOf(buildTsconfig);
+        const after = structuredClone(buildTsconfig);
+        const changed = applyLibTsconfigReferences(after, {
+          packageRoot: pkg.path,
+          desiredPaths,
+          workspacePackageRoots,
+          managedBuildRoots,
+        });
+        updates.push({ target: buildPath, after, changed });
+        if (changed) {
+          issues.push({
+            path: buildPath,
             message: describeReferenceDrift(beforePaths, referencePathsOf(after)),
           });
         }

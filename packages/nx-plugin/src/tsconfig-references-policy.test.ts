@@ -587,4 +587,77 @@ describe('automatic TS project-reference synchronization (Disk & managed-files g
       include: ['scripts/**/*.ts'],
     });
   });
+
+  it('syncs composite tsconfig.build.json workspace dependencies into lib, build, and test tsconfigs', async () => {
+    const root = await makeTempWorkspace();
+    await writeJsonFs(join(root, 'package.json'), { name: '@scope/root', workspaces: ['packages/*'] });
+    await writeJsonFs(join(root, 'tsconfig.base.json'), { compilerOptions: { composite: true } });
+
+    await writeJsonFs(join(root, 'packages/leaf/package.json'), { name: '@scope/leaf' });
+    await writeJsonFs(join(root, 'packages/leaf/tsconfig.build.json'), { extends: '../../tsconfig.base.json' });
+
+    await writeJsonFs(join(root, 'packages/mid/package.json'), {
+      name: '@scope/mid',
+      dependencies: { '@scope/leaf': 'workspace:*' },
+    });
+    await writeJsonFs(join(root, 'packages/mid/tsconfig.build.json'), { extends: '../../tsconfig.base.json' });
+
+    await writeJsonFs(join(root, 'packages/app/package.json'), {
+      name: '@scope/app',
+      dependencies: { '@scope/mid': 'workspace:*' },
+      devDependencies: { '@scope/leaf': 'workspace:*' },
+      scripts: { test: 'bun test' },
+    });
+    await writeJsonFs(join(root, 'packages/app/tsconfig.json'), {
+      files: [],
+      references: [{ path: './tsconfig.lib.json' }],
+    });
+    await writeJsonFs(join(root, 'packages/app/tsconfig.lib.json'), {
+      extends: '../../tsconfig.base.json',
+      references: [{ path: '../leaf/tsconfig.build.json' }],
+    });
+    await writeJsonFs(join(root, 'packages/app/tsconfig.test.json'), {
+      extends: '../../tsconfig.base.json',
+      compilerOptions: {
+        composite: false,
+        declaration: false,
+        declarationMap: false,
+        emitDeclarationOnly: false,
+        noEmit: true,
+        types: ['bun'],
+      },
+      include: ['src/**/*.test.ts'],
+    });
+    await mkdir(join(root, 'packages/app/src'), { recursive: true });
+    await writeFile(join(root, 'packages/app/src/app.test.ts'), 'export {};\n');
+
+    const beforeIssues = checkTypecheckTestPolicy(root);
+    expect(beforeIssues.some((issue) => issue.path === join(root, 'packages/mid/tsconfig.build.json'))).toBe(true);
+    expect(beforeIssues.some((issue) => issue.path === join(root, 'packages/app/tsconfig.lib.json'))).toBe(true);
+    expect(beforeIssues.some((issue) => issue.path === join(root, 'packages/app/tsconfig.test.json'))).toBe(true);
+
+    const tree = new FsTree(root, false);
+    const results = await generateManagedFiles(tree, {
+      leaf: { root: 'packages/leaf', targets: {} },
+      mid: { root: 'packages/mid', targets: {} },
+      app: { root: 'packages/app', targets: { test: { options: { command: 'bun test' } } } },
+    });
+    assertNoManagedConflicts(results);
+    flushChanges(root, tree.listChanges());
+
+    expect((await readJsonFs(join(root, 'packages/mid/tsconfig.build.json'))).references).toEqual([
+      { path: '../leaf/tsconfig.build.json' },
+    ]);
+    // Stale devDep build ref removed, direct prod build ref added
+    expect((await readJsonFs(join(root, 'packages/app/tsconfig.lib.json'))).references).toEqual([
+      { path: '../mid/tsconfig.build.json' },
+    ]);
+    expect((await readJsonFs(join(root, 'packages/app/tsconfig.test.json'))).references).toEqual([
+      { path: './tsconfig.lib.json' },
+      { path: '../mid/tsconfig.build.json' },
+      { path: '../leaf/tsconfig.build.json' },
+    ]);
+
+    expect(checkTypecheckTestPolicy(root)).toEqual([]);
+  });
 });

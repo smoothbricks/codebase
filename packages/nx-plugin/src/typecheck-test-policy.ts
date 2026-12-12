@@ -16,6 +16,7 @@ import {
 } from './test-program.js';
 import {
   applyTestTsconfigReferences,
+  collectManagedBuildRoots,
   collectWorkspaceDependencyReferencePaths,
   collectWorkspacePackagesFromDisk,
   collectWorkspacePackagesFromTree,
@@ -188,6 +189,7 @@ export function applyTypecheckTestDefaults(
     /** Workspace package roots when reconciling against the workspace (removes stale workspace lib refs). */
     packageRoot?: string;
     workspacePackageRoots?: ReadonlySet<string>;
+    managedBuildRoots?: ReadonlySet<string>;
     /** Where the project's sources and tests are: the include is derived from it. */
     program: TestProgram;
     /** The file did not exist: a fresh program gets the globs of where the tests live. */
@@ -259,6 +261,7 @@ export function applyTypecheckTestDefaults(
         packageRoot: options.packageRoot,
         desiredPaths: options.referencePaths,
         workspacePackageRoots: options.workspacePackageRoots,
+        managedBuildRoots: options.managedBuildRoots,
       }) || changed;
   } else {
     for (const referencePath of options.referencePaths) {
@@ -347,6 +350,7 @@ export function renderTypecheckTestFiles(tree: Tree, listing: readonly string[])
   const reader = treeTsconfigReader(tree);
   const { packages, patterns } = collectWorkspacePackagesFromTree(tree);
   const workspacePackageRoots = new Set(packages.map((pkg) => pkg.path));
+  const managedBuildRoots = collectManagedBuildRoots(reader, packages);
   const packagesByName = indexWorkspacePackagesByName(packages);
   const projects = getProjects(tree);
   const sources = typeScriptSourcesByProject(
@@ -390,6 +394,7 @@ export function renderTypecheckTestFiles(tree: Tree, listing: readonly string[])
       referencePaths,
       packageRoot: config.root,
       workspacePackageRoots,
+      managedBuildRoots,
       program,
       isNew,
     });
@@ -512,8 +517,8 @@ export function checkTypecheckTestPolicy(root: string): NxPolicyIssue[] {
   const reader = diskTsconfigReader(root);
   const { packages, patterns } = collectWorkspacePackagesFromDisk(root);
   const workspacePackageRoots = new Set(packages.map((pkg) => pkg.path));
+  const managedBuildRoots = collectManagedBuildRoots(reader, packages);
   const packagesByName = indexWorkspacePackagesByName(packages);
-
   // Files as they are on disk now, through the same ignore rules as the Tree listing.
   const sources = typeScriptSourcesByProject(
     freshIndexedFiles(root, SOURCE_LISTING_GLOBS),
@@ -566,6 +571,7 @@ export function checkTypecheckTestPolicy(root: string): NxPolicyIssue[] {
             referencePaths,
             packageRoot: packagePath,
             workspacePackageRoots,
+            managedBuildRoots,
             program,
           })
         ) {
