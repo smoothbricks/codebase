@@ -42,23 +42,13 @@ function ensureInitialized(): void {
   // Keep initialization transactional so a failed entropy provider can be retried.
   const bytes = new Uint8Array(THREAD_ID_BYTES);
 
-  // Use Web Crypto API - available in browsers, Node 19+, Deno, Bun, Workers
+  // Use Web Crypto API - available in browsers, Node 19+, Deno, Bun, Workers.
+  // Keeping this free of require('node:crypto') prevents browser/workerd bundlers
+  // from dragging ~900 KB of crypto-browserify / stream / buffer polyfills into Workers.
   if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
     crypto.getRandomValues(bytes);
     threadIdBytes = bytes;
     return;
-  }
-
-  // For Node.js < 19, try to use node:crypto
-  try {
-    const nodeCrypto = require('node:crypto');
-    if (nodeCrypto && typeof nodeCrypto.randomFillSync === 'function') {
-      nodeCrypto.randomFillSync(bytes);
-      threadIdBytes = bytes;
-      return;
-    }
-  } catch {
-    // node:crypto not available
   }
 
   throw new Error(
