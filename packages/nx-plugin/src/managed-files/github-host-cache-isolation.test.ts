@@ -204,4 +204,43 @@ describe('host CI mutable cache isolation', () => {
     ]);
     expect(mutablePaths('main')).toEqual(mutablePaths());
   });
+
+  test('exports a shared CI_CAS_ROOT across concurrent host scopes', () => {
+    const bind = mkdtempSync(join(tmpdir(), 'setup-devenv-cas-'));
+    try {
+      const locateStep = scopedSteps[0];
+      if (locateStep === undefined) throw new Error('missing locate step');
+      const run = locateStep.slice(locateStep.indexOf('      run: |\n') + '      run: |\n'.length);
+      const readCasRoot = (cacheScope: string, scopeRef: string): string => {
+        const githubEnv = join(bind, `github-env-${cacheScope}-${scopeRef}`);
+        const result = Bun.spawnSync([BASH, '-ceu', run], {
+          cwd: bind,
+          env: {
+            ...process.env,
+            NX_CACHE_BIND: join(bind, 'nx'),
+            CI_CAS_BIND: join(bind, 'cas'),
+            NX_CACHE_REPO: 'example/app',
+            CACHE_SCOPE: cacheScope,
+            SCOPE_REF: scopeRef,
+            BASE_REF: '',
+            RECORDS_WORKFLOW: '',
+            RECORDS_JOB: '',
+            GITHUB_WORKFLOW: 'CI',
+            GITHUB_JOB: 'main',
+            GITHUB_ENV: githubEnv,
+            RUNNER_OS: 'Linux',
+            RUNNER_ARCH: 'X64',
+          },
+        });
+        expect(result.exitCode, result.stderr.toString()).toBe(0);
+        const value = /^CI_CAS_ROOT=(.+)$/m.exec(readFileSync(githubEnv, 'utf8'))?.[1];
+        if (value === undefined) throw new Error('setup-devenv omitted CI_CAS_ROOT');
+        return value;
+      };
+      expect(readCasRoot('leg-a', '101')).toBe(join(bind, 'cas'));
+      expect(readCasRoot('leg-b', '202')).toBe(join(bind, 'cas'));
+    } finally {
+      rmSync(bind, { recursive: true, force: true });
+    }
+  });
 });

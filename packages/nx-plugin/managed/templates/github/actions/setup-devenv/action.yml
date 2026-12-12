@@ -131,6 +131,7 @@ runs:
       shell: bash
       env:
         NX_CACHE_BIND: /var/cache/ci/nx
+        CI_CAS_BIND: /var/cache/ci/cas
         NX_CACHE_REPO: ${{ github.repository }}
         CACHE_SCOPE: ${{ inputs.cache-scope || github.job }}
         SCOPE_REF: ${{ github.event.pull_request.number || github.ref }}
@@ -177,17 +178,21 @@ runs:
           done
           if [ "$copied" -gt 0 ]; then echo "task records: $copied from the $from_workflow scope of $from_ref"; fi
         fi
-        mkdir -p "$NX_CACHE_ROOT/cache" "$NX_CACHE_ROOT/workspace-data"
+        ci_cas_root="${CI_CAS_BIND:-$(dirname "$NX_CACHE_BIND")/cas}"
+        mkdir -p "$NX_CACHE_ROOT/cache" "$NX_CACHE_ROOT/workspace-data" "$ci_cas_root"
         {
           echo "NX_CACHE_DIRECTORY=$NX_CACHE_ROOT/cache"
           echo "NX_WORKSPACE_DATA_DIRECTORY=$NX_CACHE_ROOT/workspace-data"
+          # Content-addressed build caches are safe to share across concurrent
+          # workflows and pull requests on the same host runner.
+          echo "CI_CAS_ROOT=$ci_cas_root"
           # Nx's own eviction. It drops artifacts and their DB rows together, so
           # never age this tree out with tmpfiles: deleting artifacts alone is a
           # silent miss, but deleting the DB orphans every artifact.
           echo "NX_MAX_CACHE_SIZE=20GB"
         } >> "$GITHUB_ENV"
         echo "nx cache   : $NX_CACHE_ROOT"
-
+        echo "ci cas     : $ci_cas_root"
     # Host runners keep devenv's state on the shared bind, next to the Nx cache:
     # .devenv (eval SQLite, gc roots, profile) and .direnv survive the job, so
     # the next job on this host evaluates nothing and downloads nothing. The
