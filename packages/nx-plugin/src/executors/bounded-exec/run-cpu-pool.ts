@@ -1,10 +1,10 @@
-import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import { logger } from 'nx/src/devkit-exports.js';
 import type { PostTasksExecutionContext, PreTasksExecutionContext } from 'nx/src/project-graph/plugins/public-api.js';
 import type { CpuPoolThreadData, CpuPoolThreadReport } from './cpu-pool-thread.js';
 import type { CloseOutcome, CpuPool } from './cpu-pool.js';
+import { physicalCores } from './host-cores.js';
 import { readRunMemory, type RunMemory, type RunMemoryReading, RunMemoryUnreadable } from './host-memory.js';
 import { mbxPool } from './mbx-pool.js';
 import { readInheritedCpuPool } from './pool-environment.js';
@@ -64,12 +64,19 @@ type ThreadState =
  * executor's) takes from that one; with mbx, its pool is the host's one ledger, and a run pool beside it would count
  * every leaf twice. Otherwise one token per core, or the inherited positive count when that is fewer.
  */
+/** Nix sandbox builder core budget (`--cores N`); `0` means unconstrained. */
+export const NIX_BUILD_CORES_ENV = 'NIX_BUILD_CORES';
+
 export function runPoolTokens(env: Readonly<NodeJS.ProcessEnv>, cores: number): number | null {
   if (readInheritedCpuPool(env) !== null || mbxPool(env) !== null) {
     return null;
   }
+  let ceiling = cores;
   const inherited = parseInheritedTokens(env[CPU_TOKENS_ENV]);
-  return inherited === null ? cores : Math.min(inherited, cores);
+  if (inherited !== null) ceiling = Math.min(ceiling, inherited);
+  const nixCores = parseInheritedTokens(env[NIX_BUILD_CORES_ENV]);
+  if (nixCores !== null) ceiling = Math.min(ceiling, nixCores);
+  return ceiling;
 }
 
 /**
@@ -81,7 +88,7 @@ export function runPoolTokens(env: Readonly<NodeJS.ProcessEnv>, cores: number): 
 export async function serveRunCpuPool(
   context: Pick<PreTasksExecutionContext, 'id'>,
   env: NodeJS.ProcessEnv = process.env,
-  cores: number = availableParallelism(),
+  cores: number = physicalCores(),
   readMemory: () => Promise<RunMemoryReading> = readRunMemory,
 ): Promise<void> {
   const tokens = runPoolTokens(env, cores);

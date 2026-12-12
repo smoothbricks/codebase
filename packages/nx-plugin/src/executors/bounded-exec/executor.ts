@@ -1,7 +1,7 @@
 import { type ChildProcess, type IOType, spawn } from 'node:child_process';
 import { accessSync, constants } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { availableParallelism, constants as osConstants, tmpdir, userInfo } from 'node:os';
+import { constants as osConstants, tmpdir, userInfo } from 'node:os';
 import { delimiter, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { createInterface } from 'node:readline';
 import { Duplex, Readable } from 'node:stream';
@@ -43,6 +43,7 @@ import { GATEWAY_SOCKET } from './gateway-lease.js';
 import { declaredGoTests, goRunSummaryText } from './go-run-summary.js';
 import type { HangDiagnostics } from './hang-diagnostics.js';
 import { captureHangDiagnostics, HANG_CAPTURE_MS } from './hang-diagnostics.js';
+import { physicalCores } from './host-cores.js';
 import { type LeafPeak, PEAK_FD, peakWaiter, readWaiterReport, underWaiter } from './leaf-peak.js';
 import type { LockWait } from './lock-wait.js';
 import {
@@ -810,7 +811,7 @@ async function runCommand(
     // The wait is one span line, as cowshed's own spans read. Every Nx run that inherits no pool serves its own
     // (`run-cpu-pool.ts`), so a task takes its tokens from a parent's pool; a command that inherits none runs exactly as
     // asked and nothing is said.
-    const cores = availableParallelism();
+    const cores = physicalCores();
     const mbx = mbxPool(process.env);
     const demand = runnerDemand(requested, options.parallelism, cores, process.env, options.env);
     const asked = Date.now();

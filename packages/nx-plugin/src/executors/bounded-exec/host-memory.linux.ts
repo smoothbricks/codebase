@@ -69,9 +69,13 @@ export async function linuxRunMemory(read: (path: string) => Promise<FileRead>):
   }
   const mounts = await read(MOUNTINFO);
   if (!mounts.ok) return unreadable(MOUNTINFO, mounts);
-  const mount = cgroup2Mounts(mounts.text).find(
-    ({ root }) => root === '/' || path === root || path.startsWith(`${root}/`),
-  );
+  const cgroupMounts = cgroup2Mounts(mounts.text);
+  if (cgroupMounts.length === 0) {
+    // No cgroup v2 hierarchy is mounted in this mount namespace (e.g. a Nix build sandbox without /sys):
+    // fall back to MemTotal, as on a host with no cgroup v2 hierarchy.
+    return { ok: true, memory: least };
+  }
+  const mount = cgroupMounts.find(({ root }) => root === '/' || path === root || path.startsWith(`${root}/`));
   if (mount === undefined) {
     return failed('unmounted', path, `${MOUNTINFO} lists no cgroup2 mount that shows the run's cgroup`);
   }

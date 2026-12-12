@@ -101,8 +101,21 @@ it("reads the run's memory as the least finite memory.max of its cgroup and its 
       },
     },
     {
-      name: 'a cgroup v2 hierarchy mounted nowhere',
-      files: { '/proc/meminfo': MEMINFO, '/proc/self/cgroup': '0::/a\n', '/proc/self/mountinfo': '' },
+      name: 'a mount namespace with no cgroup v2 mount (e.g. a Nix build sandbox): MemTotal',
+      files: {
+        '/proc/meminfo': MEMINFO,
+        '/proc/self/cgroup': '0::/system.slice/nix-daemon.service\n',
+        '/proc/self/mountinfo': '',
+      },
+      reading: { ok: true, memory: { bytes: 64 * GiB, source: '/proc/meminfo MemTotal' } },
+    },
+    {
+      name: "a cgroup v2 mount that does not show the run's cgroup",
+      files: {
+        '/proc/meminfo': MEMINFO,
+        '/proc/self/cgroup': '0::/a\n',
+        '/proc/self/mountinfo': '30 24 0:26 /other /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw\n',
+      },
       reading: {
         ok: false,
         error: {

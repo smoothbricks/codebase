@@ -5,10 +5,11 @@ import { join } from 'node:path';
 import { ownedSocketDirectory } from '../../testing.js';
 import { takeParentCpuTokens } from './cpu-pool.js';
 import { holdLease } from './gateway-lease.js';
+import { parseLinuxPhysicalCores, physicalCores } from './host-cores.js';
 import { type RunMemoryError, RunMemoryUnreadable } from './host-memory.js';
 import { CONTROL_MS, CpuLeaseWait, HEARTBEAT_MS, HEARTBEAT_SILENCE_MS } from './lease-wait.js';
 import { CPU_POOL_ENV, readInheritedCpuPool } from './pool-environment.js';
-import { closeRunCpuPool, runPoolTokens, serveRunCpuPool } from './run-cpu-pool.js';
+import { closeRunCpuPool, NIX_BUILD_CORES_ENV, runPoolTokens, serveRunCpuPool } from './run-cpu-pool.js';
 import { CPU_TOKENS_ENV } from './runner-sizing.js';
 
 describe("an Nx run's own CPU pool", () => {
@@ -17,6 +18,14 @@ describe("an Nx run's own CPU pool", () => {
       { name: 'no inherited count', env: {}, cores: 4, tokens: 4 },
       { name: "a cowshed job's smaller count", env: { [CPU_TOKENS_ENV]: '3' }, cores: 8, tokens: 3 },
       { name: 'never more than the cores', env: { [CPU_TOKENS_ENV]: '16' }, cores: 8, tokens: 8 },
+      { name: 'a Nix build sandbox --cores ceiling', env: { [NIX_BUILD_CORES_ENV]: '4' }, cores: 32, tokens: 4 },
+      {
+        name: 'NIX_BUILD_CORES above physical cores (e.g. 64 HT on 32 cores)',
+        env: { [NIX_BUILD_CORES_ENV]: '64' },
+        cores: 32,
+        tokens: 32,
+      },
+      { name: 'NIX_BUILD_CORES=0 means unconstrained', env: { [NIX_BUILD_CORES_ENV]: '0' }, cores: 32, tokens: 32 },
       {
         name: "a pool the run inherits, an enclosing executor's",
         env: { [CPU_POOL_ENV]: '/parent/pool.sock', [CPU_TOKENS_ENV]: '2' },
@@ -28,6 +37,32 @@ describe("an Nx run's own CPU pool", () => {
     for (const check of cases) {
       expect(runPoolTokens(check.env, check.cores), check.name).toBe(check.tokens);
     }
+  });
+
+  it('counts physical cores on Linux (excluding hyperthreads) and clamps to available parallelism', () => {
+    // 32 physical cores x 2 hyperthreads = 64 logical CPUs on one socket.
+    const smtSingleSocket = Array.from(
+      { length: 64 },
+      (_, i) => `processor\t: ${i}\nphysical id\t: 0\nsiblings\t: 64\ncore id\t\t: ${i % 32}\ncpu cores\t: 32\n`,
+    ).join('\n');
+    expect(parseLinuxPhysicalCores(smtSingleSocket)).toBe(32);
+    expect(physicalCores({ platform: 'linux', logical: 64, readCpuinfo: () => smtSingleSocket })).toBe(32);
+    // Affinity / cpuset narrower than physical cores still caps the count.
+    expect(physicalCores({ platform: 'linux', logical: 4, readCpuinfo: () => smtSingleSocket })).toBe(4);
+
+    // Dual-socket 2 x 16 physical cores (64 threads).
+    const dualSocket = Array.from({ length: 64 }, (_, i) => {
+      const socket = Math.floor(i / 32);
+      const core = i % 16;
+      return `processor\t: ${i}\nphysical id\t: ${socket}\ncore id\t\t: ${core}\ncpu cores\t: 16\n`;
+    }).join('\n');
+    expect(parseLinuxPhysicalCores(dualSocket)).toBe(32);
+
+    // Non-x86 / VM cpuinfo without topology fields falls back to logical parallelism.
+    expect(parseLinuxPhysicalCores('processor\t: 0\nBogoMIPS\t: 48.00\n')).toBeNull();
+    expect(physicalCores({ platform: 'linux', logical: 16, readCpuinfo: () => 'processor\t: 0\n' })).toBe(16);
+    expect(physicalCores({ platform: 'linux', logical: 16, readCpuinfo: () => null })).toBe(16);
+    expect(physicalCores({ platform: 'darwin', logical: 14, readCpuinfo: () => smtSingleSocket })).toBe(14);
   });
 
   it('serves its tasks one pool of one token per core, so a second runner waits for the first', async () => {
