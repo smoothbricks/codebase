@@ -239,6 +239,33 @@ describe('host CI mutable cache isolation', () => {
       };
       expect(readCasRoot('leg-a', '101')).toBe(join(bind, 'cas'));
       expect(readCasRoot('leg-b', '202')).toBe(join(bind, 'cas'));
+
+      // When CI_CAS_BIND sits under an unwritable parent (e.g. root-owned /var/cache/ci),
+      // fall back cleanly to $NX_CACHE_BIND/cas.
+      const unwritableCas = join(bind, 'blocked-file', 'cas');
+      Bun.write(join(bind, 'blocked-file'), 'not-a-dir');
+      const fallbackEnv = join(bind, 'github-env-fallback');
+      const fallback = Bun.spawnSync([BASH, '-ceu', run], {
+        cwd: bind,
+        env: {
+          ...process.env,
+          NX_CACHE_BIND: join(bind, 'nx'),
+          CI_CAS_BIND: unwritableCas,
+          NX_CACHE_REPO: 'example/app',
+          CACHE_SCOPE: 'fallback',
+          SCOPE_REF: '303',
+          BASE_REF: '',
+          RECORDS_WORKFLOW: '',
+          RECORDS_JOB: '',
+          GITHUB_WORKFLOW: 'CI',
+          GITHUB_JOB: 'main',
+          GITHUB_ENV: fallbackEnv,
+          RUNNER_OS: 'Linux',
+          RUNNER_ARCH: 'X64',
+        },
+      });
+      expect(fallback.exitCode, fallback.stderr.toString()).toBe(0);
+      expect(/^CI_CAS_ROOT=(.+)$/m.exec(readFileSync(fallbackEnv, 'utf8'))?.[1]).toBe(join(bind, 'nx', 'cas'));
     } finally {
       rmSync(bind, { recursive: true, force: true });
     }

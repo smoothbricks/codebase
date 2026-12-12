@@ -55,8 +55,7 @@ const codebaseWorkflowOptions: PublishWorkflowDefinitionOptions = {
   runsOn: [...nixosRunsOn],
   remoteCache: {
     serverVariable: 'NX_REMOTE_CACHE_SERVER',
-    internalServer: 'http://10.89.0.1:8765',
-    tokenSecret: 'NX_REMOTE_CACHE_TOKEN',
+    auth: 'oidc',
   },
   mbxRemote: {
     serverVariable: 'MBX_REMOTE_SERVER',

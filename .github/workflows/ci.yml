@@ -10,6 +10,7 @@ permissions:
   # actions:write lets the drift step dispatch the managed-files workflow.
   actions: write
   contents: read
+  id-token: write
   statuses: write
 
 concurrency:
@@ -36,8 +37,7 @@ jobs:
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     env:
       GH_TOKEN: ${{ github.token }}
-      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: http://10.89.0.1:8765
-      NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN: ${{ secrets.NX_REMOTE_CACHE_TOKEN }}
+      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
       MBX_REMOTE_URL: http://127.0.0.1:8766
       MBX_REMOTE_NAMESPACE: smoothbricks
       # prettier-ignore
