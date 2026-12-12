@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { emitBendRtLibrary } from './bendrt-lib.js';
 
 function findBendMain(): string | null {
-  const envDir = process.env.AXE_BEND2 || process.env.BEND2_DIR;
+  const envDir = process.env.BEND2_DIR;
   if (!envDir) return null;
   return join(envDir, 'bend2', 'main.ts');
 }

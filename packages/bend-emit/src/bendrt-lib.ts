@@ -65,11 +65,9 @@ function defaultPrefix(bendFile: string): string {
 
 function resolveBendMain(explicit?: string): string {
   if (explicit && explicit.length > 0) return explicit;
-  const envDir = process.env.AXE_BEND2 || process.env.BEND2_DIR;
+  const envDir = process.env.BEND2_DIR;
   if (envDir && envDir.length > 0) return join(envDir, 'bend2', 'main.ts');
-  throw new Error(
-    'bend-emit refuses: --bendrt-lib requires --bend-main <path/to/bend2/main.ts> or AXE_BEND2 / BEND2_DIR',
-  );
+  throw new Error('bend-emit refuses: --bendrt-lib requires --bend-main <path/to/bend2/main.ts> or BEND2_DIR');
 }
 
 /**

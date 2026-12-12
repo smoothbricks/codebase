@@ -17,10 +17,10 @@ function writeFileIfChanged(filePath: string, content: string): boolean {
 }
 
 function verifyWithBendKernel(file: string, bendMainOverride: string): void {
-  const bendMain = bendMainOverride || (process.env.AXE_BEND2 ? join(process.env.AXE_BEND2, 'bend2', 'main.ts') : '');
+  const bendMain = bendMainOverride || (process.env.BEND2_DIR ? join(process.env.BEND2_DIR, 'bend2', 'main.ts') : '');
   if (!bendMain || !existsSync(bendMain)) {
     throw new Error(
-      'bend-emit refuses: --verify-kernel requires --bend-main <path/to/bend2/main.ts> or AXE_BEND2 pointing at a Bend2 checkout',
+      'bend-emit refuses: --verify-kernel requires --bend-main <path/to/bend2/main.ts> or BEND2_DIR pointing at a Bend2 checkout',
     );
   }
   const res = spawnSync(process.execPath, [bendMain, file, '--verdict'], {
