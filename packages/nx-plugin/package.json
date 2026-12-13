@@ -392,39 +392,9 @@
   },
   "nx": {
     "targets": {
-      "tsc-js": {
-        "//": "The Cowshed backstop export is checked-in JavaScript and declarations, not a Cowshed emit output.",
-        "dependsOn": [
-          {
-            "projects": [
-              "build-inputs",
-              "cargo-retain",
-              "lmao",
-              "procinfo",
-              "validation"
-            ],
-            "target": "*-js"
-          }
-        ],
-        "inputs": [
-          "...",
-          "{workspaceRoot}/packages/cowshed/crates/cowshed-os/test-backstop.js",
-          "{workspaceRoot}/packages/cowshed/crates/cowshed-os/test-backstop.d.ts"
-        ]
-      },
       "build": {
         "dependsOn": [
-          {
-            "projects": [
-              "build-inputs",
-              "cargo-retain",
-              "lmao",
-              "procinfo",
-              "validation"
-            ],
-            "target": "build"
-          },
-          "tsc-js",
+          "...",
           "copy-nx-publish-assets"
         ]
       },
@@ -927,7 +897,6 @@
     "@nx/js": "24.1.1",
     "@smoothbricks/build-inputs": "workspace:*",
     "@smoothbricks/cargo-retain": "workspace:*",
-    "@smoothbricks/cowshed": "workspace:*",
     "@smoothbricks/procinfo": "workspace:*",
     "jsonc-parser": "^3.3.1",
     "minimatch": "10.2.5",

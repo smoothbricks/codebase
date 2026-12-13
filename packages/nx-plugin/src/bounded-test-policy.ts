@@ -1,6 +1,5 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from '@smoothbricks/cowshed/test-backstop';
 import {
   CARGO_TEST_BUILD_TARGET,
   CARGO_TEST_TARGET,
@@ -10,11 +9,12 @@ import {
 import { cargoCrossTestTripleFromArchiveTarget } from './cross-check-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
 import type { PackageTargetPolicyOptions, ResolvedProjectTargets } from './package-target-policy.js';
+import { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from './test-backstop.js';
 import { isTestRunnerTargetName } from './workspace-config-policy.js';
 import { loadWorkspaceNx } from './workspace-index.js';
 import { listWildcardWorkspacePackageJsonPaths } from './workspace-paths.js';
 
-export { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from '@smoothbricks/cowshed/test-backstop';
+export { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from './test-backstop.js';
 export const BOUNDED_TEST_EXECUTOR = '@smoothbricks/nx-plugin:bounded-exec';
 /**
  * Deletes Bun's per-test deadline: 5000 ms unless the command sets one, and Bun ignores a bunfig `[test] timeout`, so

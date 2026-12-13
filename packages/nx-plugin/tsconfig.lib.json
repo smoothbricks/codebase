@@ -14,7 +14,6 @@
   "references": [
     { "path": "../build-inputs/tsconfig.lib.json" },
     { "path": "../cargo-retain/tsconfig.lib.json" },
-    { "path": "../cowshed/tsconfig.lib.json" },
     { "path": "../procinfo/tsconfig.lib.json" }
   ]
 }
