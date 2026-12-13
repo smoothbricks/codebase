@@ -254,6 +254,9 @@ is the host-installed CLI of `packages/cowshed`.
 Ownership: arrow-builder owns generic buffers and Arrow conversion; LMAO owns spans, tracing, contexts and span-tree
 conversion. The specs below own the rest, not a handwritten API or enum inventory here.
 
+- `docs/engineering/README.md`: cross-workspace engineering disciplines (`1-base`..`9-verification` layer DAG, `vis:*`
+  vs. `dist:internal` leaf bundling, root fixes, Aspects over bare primitives, cache-last derivation taxonomy, LMAO
+  `SpanContext` DI, and test-first / dedup-before-bench under-load performance gates).
 - `specs/lmao/00_package_architecture.md`: package ownership, dependency direction and allocation strategy.
 - `specs/lmao/01a_trace_schema_system.md`: storage by schema kind, raw-string lanes and cold-path encoding.
 - `specs/lmao/01l_op_context_pattern.md`: inference-preserving contexts and Op authoring.
