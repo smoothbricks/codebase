@@ -155,6 +155,10 @@ devenv_path_and_caches() {
 }
 
 build_devenv_shell() {
+  if [ "${SMOO_TEST_RUNTIME_ONLY:-false}" = true ]; then
+    build_test_runtime
+    return 0
+  fi
   local since
   since="$(date +%s)"
   # The installs are devenv tasks, and a failed task does not fail

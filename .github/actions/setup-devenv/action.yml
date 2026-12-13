@@ -595,8 +595,8 @@ runs:
       working-directory: ${{ env.DEVENV_WORKDIR }}/tooling/direnv
       env:
         SMOO_ROOT_BUILD_INPUTS: ${{ steps.runner-kind.outputs.host != 'true' }}
-      run:
-        ./github-actions-bootstrap.sh ${{ inputs.test-runtime-only == 'true' && 'build-test-runtime' || 'build-shell' }}
+        SMOO_TEST_RUNTIME_ONLY: ${{ inputs.test-runtime-only }}
+      run: ./github-actions-bootstrap.sh build-shell
     # Saved as soon as the shell is built, whatever the rest of the job does.
     # The combined cache-nix-action saved in its post phase, which runs only
     # after a green job (post-if: success()), so a job that went red or hit its
