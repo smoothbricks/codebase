@@ -2434,7 +2434,7 @@ it('renders declared deploy secrets on the production deploy step of every deplo
   }
 });
 
-test('linux-cross with macosVerify runs a lightweight test-runtime-only macos-verify job before publish-on-linux', () => {
+it('linux-cross with macosVerify runs a lightweight test-runtime-only macos-verify job before publish-on-linux', () => {
   const rendered = renderPublishWorkflowYaml({
     repoName: '@smoothbricks/codebase',
     platformTargetGlobs: ['*-macos', '*-linux'],

@@ -394,6 +394,7 @@ async function execCommand(
   },
 ): Promise<ExecResult> {
   const start = Date.now();
+  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: child execution is bounded by options.timeoutMs when set and by the enclosing workflow/kilnx job timeout otherwise
   return new Promise<ExecResult>((resolve) => {
     const child = spawn(command, [...args], {
       cwd: options.cwd,
