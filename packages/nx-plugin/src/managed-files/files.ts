@@ -196,6 +196,12 @@ const managedFiles: ManagedFileDescriptor[] = [
   },
   {
     kind: 'raw',
+    source: 'tooling/direnv/nix-post-build-hook.sh',
+    target: 'tooling/direnv/nix-post-build-hook.sh',
+    executable: true,
+  },
+  {
+    kind: 'raw',
     source: 'tooling/git-hooks/pre-commit.sh',
     target: 'tooling/git-hooks/pre-commit.sh',
     executable: true,

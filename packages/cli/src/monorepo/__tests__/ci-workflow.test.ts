@@ -1342,6 +1342,19 @@ describe('renderCiWorkflowYaml with cross-built test archives', () => {
       ),
     ).toThrow('must share one directory');
   });
+
+  it('runs macos-cross-tests with setup-devenv test-runtime-only: true so no compilers build on macOS', () => {
+    const rendered = renderCiWorkflowYaml(
+      options({
+        crossTestArchives: [{ triple: 'aarch64-apple-darwin', path: cargoArchive('aarch64-apple-darwin') }],
+      }),
+    );
+    const parsed = typia.assert<{
+      jobs: Record<string, { steps: Array<{ uses?: string; with?: Record<string, unknown> }> }>;
+    }>(Bun.YAML.parse(rendered));
+    const setup = parsed.jobs['macos-cross-tests']?.steps.find((s) => s.uses === './.github/actions/setup-devenv');
+    expect(setup?.with?.['test-runtime-only']).toBe(true);
+  });
 });
 
 function crossTestJob(rendered: string): string {

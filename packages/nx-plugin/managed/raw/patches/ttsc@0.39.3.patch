@@ -1640,6 +1640,14 @@ index 5bd767f9e44ef8c4a5d6fab071dc95501bca7df8..ee9194071cd96a642c30bfe6e0846594
   *
   * File descriptors avoid spawnSync's piped maxBuffer ceiling. Reading after
   * exit still allocates complete output and is subject to filesystem, Buffer and
+@@ -50,6 +52,6 @@
+ function captureProcessOutput(env = process.env, ownedDirectory, projectRoot = process.cwd(), additionalProjectRoots = []) {
+     if (ownedDirectory !== undefined) {
+-        node_fs_1.default.mkdirSync(ownedDirectory);
++        node_fs_1.default.mkdirSync(ownedDirectory, { recursive: true });
+         return openCapture(ownedDirectory);
+     }
+     const recordRoot = env.TTSC_PLUGIN_DESCRIPTOR_LOAD === "1"
 @@ -81,6 +83,7 @@ function captureProcessOutput(env = process.env, ownedDirectory, projectRoot = p
  function openCapture(directory) {
      const stdoutPath = node_path_1.default.join(directory, "stdout");

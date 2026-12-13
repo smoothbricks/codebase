@@ -33,6 +33,13 @@ inputs:
       alone.
     required: false
     default: 'false'
+  test-runtime-only:
+    description: >
+      'true' realizes only outputs.testRuntimeProfile (bun, node, cargo-nextest, plus any repo-declared smoo.testRuntime
+      tools such as S3 emulators) without compiling rustc/go/tsc/scriptc/mbx. Intended for cross-compiled test
+      verification legs (e.g. macOS jobs running Linux-built artifacts).
+    required: false
+    default: 'false'
 
 outputs:
   devenv-cache-hit:
@@ -370,6 +377,87 @@ runs:
           keep-derivations = true
           keep-env-derivations = true
 
+    # Wire nix.cache (or SMOO_NIX_CACHE_URL) as an extra Nix binary cache and
+    # configure tooling/direnv/nix-post-build-hook.sh so ephemeral runners
+    # substitute prebuilt closures AND stream newly built derivations mid-build
+    # instead of losing work on timeouts.
+    - name: 🔑 Configure Nix binary cache
+      if: steps.runner-kind.outputs.host != 'true'
+      shell: bash
+      run: |
+        nix_cache_url="${SMOO_NIX_CACHE_URL:-}"
+        remote_server="${NX_SELF_HOSTED_REMOTE_CACHE_SERVER:-}"
+        if [ -z "$nix_cache_url" ] && [ -n "$remote_server" ]; then
+          case "$remote_server" in
+            *"://nx."*) nix_cache_url="${remote_server/"://nx."/"://nix."}" ;;
+          esac
+        fi
+        if [ -z "$nix_cache_url" ]; then
+          exit 0
+        fi
+        nix_cache_url="${nix_cache_url%/}"
+        nix_conf="${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
+        mkdir -p "$(dirname "$nix_conf")"
+
+        pub_key="$(curl -fsSL --max-time 10 "${nix_cache_url}/public-key" 2>/dev/null | tr -d '\r\n' || true)"
+        if [ -n "$pub_key" ]; then
+          {
+            echo "extra-substituters = ${nix_cache_url}"
+            echo "extra-trusted-public-keys = ${pub_key}"
+          } >> "$nix_conf"
+        fi
+
+        if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          auth_origin="${remote_server:-$nix_cache_url}"
+          auth_origin="${auth_origin%/}"
+          sep='?'
+          case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
+          oidc_json="$(curl -fsSL --max-time 15 \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${auth_origin}" 2>/dev/null || true)"
+          oidc_token=""
+          if [ -n "$oidc_json" ] && command -v python3 >/dev/null 2>&1; then
+            oidc_token="$(printf '%s' "$oidc_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("value",""), end="")' 2>/dev/null || true)"
+          elif [ -n "$oidc_json" ] && command -v node >/dev/null 2>&1; then
+            oidc_token="$(printf '%s' "$oidc_json" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(typeof d?.value==="string"?d.value:"");' 2>/dev/null || true)"
+          fi
+          if [ -n "$oidc_token" ]; then
+            echo "::add-mask::$oidc_token"
+            exch_body="$(mktemp)"
+            exch_code="$(curl -sS --max-time 15 -o "$exch_body" -w '%{http_code}' \
+              -X POST -H "Authorization: Bearer $oidc_token" \
+              "${auth_origin}/v1/auth/oidc-exchange" 2>/dev/null || echo "000")"
+            session_token=""
+            if [ "$exch_code" = "200" ]; then
+              if command -v python3 >/dev/null 2>&1; then
+                session_token="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("token",""), end="")' "$exch_body" 2>/dev/null || true)"
+              elif command -v node >/dev/null 2>&1; then
+                session_token="$(node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(typeof d?.token==="string"?d.token:"");' "$exch_body" 2>/dev/null || true)"
+              fi
+            fi
+            rm -f "$exch_body"
+            nix_token="${session_token:-$oidc_token}"
+            echo "::add-mask::$nix_token"
+            token_file="$RUNNER_TEMP/smoo-nix-cache-token"
+            netrc_file="$RUNNER_TEMP/smoo-nix-netrc"
+            umask 077
+            printf '%s\n' "$nix_token" > "$token_file"
+            nix_host="${nix_cache_url#*://}"
+            nix_host="${nix_host%%/*}"
+            printf 'machine %s login oauth2 password %s\n' "$nix_host" "$nix_token" > "$netrc_file"
+            echo "netrc-file = ${netrc_file}" >> "$nix_conf"
+            hook_path="$GITHUB_WORKSPACE/tooling/direnv/nix-post-build-hook.sh"
+            if [ -x "$hook_path" ]; then
+              echo "post-build-hook = ${hook_path}" >> "$nix_conf"
+            fi
+            {
+              echo "SMOO_NIX_CACHE_URL=${nix_cache_url}"
+              echo "SMOO_NIX_CACHE_TOKEN_FILE=${token_file}"
+            } >> "$GITHUB_ENV"
+            echo "configured Nix binary cache ${nix_cache_url} with OIDC netrc + mid-build post-build-hook"
+          fi
+        fi
+
     # The store itself, restored as files: /nix/store plus the Nix database,
     # merged into the fresh install. The save after the shell build collects
     # garbage down to the live closure and saves when the primary key missed.
@@ -415,7 +503,7 @@ runs:
       shell: bash
       env:
         # prettier-ignore
-        RESTORE_PREFIX: ${{ runner.os }}-${{ runner.arch }}-nix-v7-${{ hashFiles('tooling/direnv/devenv.lock', 'tooling/direnv/devenv.yaml') }}-
+        RESTORE_PREFIX: ${{ runner.os }}-${{ runner.arch }}-nix-v7${{ inputs.test-runtime-only == 'true' && '-test-runtime' || '' }}-${{ hashFiles('tooling/direnv/devenv.lock', 'tooling/direnv/devenv.yaml') }}-
         # prettier-ignore
         SHELL_FILES: ${{ hashFiles('tooling/direnv/devenv.nix', 'tooling/direnv/devenv.smoo.nix', 'tooling/direnv/nixpkgs-overlay/**') }}
       run: |
@@ -496,7 +584,9 @@ runs:
     # Only the restore is here: save-nix-devenv saves the plugins when the job ends, after the tasks that run later
     # have compiled theirs too.
     - name: 🧊 Cache ttsc plugins
-      if: steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true'
+      if: >-
+        steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true' &&
+        inputs.test-runtime-only != 'true'
       uses: ./.github/actions/cache-ttsc-plugins
 
     - name: 🐚 Build devenv shell
@@ -505,7 +595,8 @@ runs:
       working-directory: ${{ env.DEVENV_WORKDIR }}/tooling/direnv
       env:
         SMOO_ROOT_BUILD_INPUTS: ${{ steps.runner-kind.outputs.host != 'true' }}
-      run: ./github-actions-bootstrap.sh build-shell
+      run:
+        ./github-actions-bootstrap.sh ${{ inputs.test-runtime-only == 'true' && 'build-test-runtime' || 'build-shell' }}
     # Saved as soon as the shell is built, whatever the rest of the job does.
     # The combined cache-nix-action saved in its post phase, which runs only
     # after a green job (post-if: success()), so a job that went red or hit its
@@ -534,8 +625,8 @@ runs:
     # configuration and the shim's path is known rather than parsed from its output. The shim records the shell's mbx.
     - name: 🦀 Route Cargo through mbx
       if: >-
-        steps.nix-store-lookup.outputs.hit-primary-key != 'true' && env.MBX_REMOTE_URL != '' && hashFiles('Cargo.lock')
-        != ''
+        steps.nix-store-lookup.outputs.hit-primary-key != 'true' && inputs.test-runtime-only != 'true' &&
+        env.MBX_REMOTE_URL != '' && hashFiles('Cargo.lock') != ''
       shell: bash
       run: |
         if ! mbx=$(command -v mbx); then

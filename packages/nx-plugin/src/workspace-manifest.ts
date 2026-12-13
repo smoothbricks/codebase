@@ -68,13 +68,19 @@ export interface PackageSmooGithub {
   previewUrls?: PreviewUrlTemplate[];
   /** macOS platform job runs-on labels (string or label list). Default: macos-latest. */
   macosRunsOn?: string | string[];
-  /** Opt in to building foreign platform artifacts on Linux without native-host runtime tests. */
+  /** Opt in to building foreign platform artifacts on Linux (optionally verified by a lightweight macos-verify leg). */
   platformProducer?: {
     kind: 'linux-cross';
     /** Required shell preflight, run from the repository root before toolchain setup or builds. */
     preflight: string;
     /** Toolchain environment on the Linux foreign-platform producer, such as an SDK path. */
     env?: StringMap;
+    /**
+     * When true, publish.yml adds a lightweight macos-verify job after Linux cross-compilation
+     * that boots only outputs.testRuntimeProfile (zero compilers) and runs
+     * @smoothbricks/nx-plugin/platform-test-runner before publish-on-linux publishes.
+     */
+    macosVerify?: boolean;
   };
   /**
    * Platform target families the RELEASE workflow must not produce, as target

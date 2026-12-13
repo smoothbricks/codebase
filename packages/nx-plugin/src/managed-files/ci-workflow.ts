@@ -1414,6 +1414,10 @@ function renderCrossTestExecutionJob(options: CiWorkflowDefinitionOptions): stri
     },
     { kind: CiWorkflowStepKind.CrossTests, name: '🧪 Cross-Target Unit Tests', number: numbers.middle + 1 },
   ];
+  const setupYaml = renderCiWorkflowSteps(followUpSetupSteps(options, numbers), options).replace(
+    '        uses: ./.github/actions/setup-devenv',
+    '        uses: ./.github/actions/setup-devenv\n        with:\n          test-runtime-only: true',
+  );
   return `
   macos-cross-tests:
     name: Unit Tests (${archives.map((archive) => archive.triple).join(', ')})
@@ -1424,7 +1428,7 @@ ${options.macosRunsOn === undefined ? '    runs-on: macos-latest' : renderRunsOn
     env:
       GH_TOKEN: \${{ github.token }}
 ${remoteCacheJobEnvLines(options.remoteCache, 'public')}${mbxRemoteJobEnvLines(options.mbxRemote, 'public')}${cargoCredentialJobEnvLines(options.cargoCredentials)}${privateNpmReadTokenJobEnv(options)}    steps:
-${renderCiWorkflowSteps(followUpSetupSteps(options, numbers), options)}
+${setupYaml}
 ${renderCiWorkflowSteps(middleSteps, options)}
 ${renderCiWorkflowSteps(followUpCleanupStep(numbers), options)}`;
 }

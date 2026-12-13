@@ -2433,3 +2433,51 @@ it('renders declared deploy secrets on the production deploy step of every deplo
     expect({ shape, elsewhere }).toEqual({ shape, elsewhere: [] });
   }
 });
+
+test('linux-cross with macosVerify runs a lightweight test-runtime-only macos-verify job before publish-on-linux', () => {
+  const rendered = renderPublishWorkflowYaml({
+    repoName: '@smoothbricks/codebase',
+    platformTargetGlobs: ['*-macos', '*-linux'],
+    macosPlatformArchitectures: ['arm64', 'x64'],
+    runsOn: ['nixos-latest-x64', 'self-hosted'],
+    remoteCache: { serverVariable: 'NX_REMOTE_CACHE_SERVER', auth: 'oidc' },
+    platformProducer: {
+      kind: 'linux-cross',
+      preflight: 'test -d "$SMOO_DARWIN_SDK"',
+      macosVerify: true,
+    },
+  });
+
+  // No slow macos-devenv compiler build job
+  expect(rendered).not.toContain('  macos-devenv:');
+
+  const parsed = typia.assert<{
+    jobs: Record<
+      string,
+      {
+        needs?: string[];
+        'runs-on'?: unknown;
+        'timeout-minutes'?: number;
+        steps: Array<{ name?: string; uses?: string; with?: Record<string, unknown>; run?: string }>;
+      }
+    >;
+  }>(Bun.YAML.parse(rendered));
+
+  expect(Object.keys(parsed.jobs)).toEqual([
+    'linux-release-candidate',
+    'cross-platform',
+    'macos-verify',
+    'publish-on-linux',
+  ]);
+  expect(
+    parsed.jobs['cross-platform']?.steps.some((s) => s.run?.includes('smoo-nx-platform-test-runner.js plan')),
+  ).toBe(true);
+  const verify = parsed.jobs['macos-verify'];
+  expect(verify?.needs).toEqual(['linux-release-candidate', 'cross-platform']);
+  expect(verify?.['runs-on']).toBe('macos-latest');
+  expect(verify?.['timeout-minutes']).toBe(30);
+  const setupStep = verify?.steps.find((s) => s.uses === './.github/actions/setup-devenv');
+  expect(setupStep?.with?.['test-runtime-only']).toBe(true);
+  expect(verify?.steps.some((s) => s.run?.includes('smoo-nx-platform-test-runner.js run --manifest'))).toBe(true);
+  expect(parsed.jobs['publish-on-linux']?.needs).toEqual(['linux-release-candidate', 'cross-platform', 'macos-verify']);
+});

@@ -126,6 +126,98 @@
       "aarch64-unknown-linux-musl"
     ];
   };
+
+  # Pure-Nix Linux -> macOS (arm64 + x64) cross-compilation toolchain.
+  # Fetches Apple's MacOSX26.4 SDK directly via nixpkgs's fetch-sdk.nix
+  # (cached on cache.nixos.org; works on bread GARM/Forgejo runners AND
+  # public GitHub ubuntu-latest contributor runners with zero MacBook uploads)
+  # and wraps clang-unwrapped + ld64.lld with -Wl,-adhoc_codesign.
+  darwinCross =
+    if pkgs.stdenv.hostPlatform.isLinux
+    then let
+      appleSdkDir = "${pkgs.path}/pkgs/by-name/ap/apple-sdk";
+      sdkVersions = builtins.fromJSON (builtins.readFile "${appleSdkDir}/metadata/versions.json");
+      fetchSDK = pkgs.callPackage "${appleSdkDir}/common/fetch-sdk.nix" {};
+      sdk = fetchSDK sdkVersions."26";
+      clang = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+      lld = "${pkgs.llvmPackages.lld}/bin/ld64.lld";
+      mkDarwinCc = {
+        name,
+        targetPrefix,
+        arch,
+      }:
+        pkgs.writeShellScriptBin name ''
+          set -euo pipefail
+          sdk="''${SDKROOT:-${sdk}}"
+          deploy="''${MACOSX_DEPLOYMENT_TARGET:-11.0}"
+          case "$deploy" in
+            *.*.*) platform_min="$deploy" ;;
+            *.*) platform_min="''${deploy}.0" ;;
+            *) platform_min="''${deploy}.0.0" ;;
+          esac
+          is_compile_only=0
+          for arg in "$@"; do
+            if [ "$arg" = "-c" ] || [ "$arg" = "-E" ] || [ "$arg" = "-S" ]; then
+              is_compile_only=1
+              break
+            fi
+          done
+          if [ "$is_compile_only" -eq 1 ]; then
+            exec ${clang} \
+              --target="${targetPrefix}''${deploy}" \
+              -isysroot "$sdk" \
+              -Qunused-arguments \
+              "$@"
+          else
+            exec ${clang} \
+              --target="${targetPrefix}''${deploy}" \
+              -isysroot "$sdk" \
+              -fuse-ld=${lld} \
+              -L"$sdk/usr/lib" \
+              -F"$sdk/System/Library/Frameworks" \
+              -Wl,-arch,${arch} \
+              -Wl,-platform_version,macos,"$platform_min",${sdkVersions."26".version} \
+              -Wl,-adhoc_codesign \
+              -Qunused-arguments \
+              "$@"
+          fi
+        '';
+      aarch64Cc = mkDarwinCc {
+        name = "aarch64-apple-darwin-cc";
+        targetPrefix = "arm64-apple-macos";
+        arch = "arm64";
+      };
+      x86_64Cc = mkDarwinCc {
+        name = "x86_64-apple-darwin-cc";
+        targetPrefix = "x86_64-apple-macos";
+        arch = "x86_64";
+      };
+    in {
+      inherit sdk aarch64Cc x86_64Cc;
+      llvmAr = "${pkgs.llvmPackages.bintools-unwrapped}/bin/llvm-ar";
+      packages = [
+        aarch64Cc
+        x86_64Cc
+        pkgs.llvmPackages.lld
+        pkgs.llvmPackages.bintools-unwrapped
+        pkgs.llvmPackages.llvm
+      ];
+    }
+    else null;
+
+  # Shared runtime tools needed to execute prebuilt test binaries and JS/TS test
+  # suites without pulling compilers (rustc, go, tsc, scriptc, mbx, zig) into
+  # minimal macOS verification legs.
+  baseTestRuntimePackages = [
+    goPkgs.nodejs_26
+    pkgs.bun
+    smooLintBunBin
+    pkgs.cargo-nextest
+    pkgs.perl
+    pkgs.git
+    pkgs.coreutils
+    pkgs.jq
+  ];
 in {
   # The one evaluation of the nixpkgs-go package set, as a module argument. A
   # repository's devenv.nix that needs this Go takes `goPkgs` instead of
@@ -152,6 +244,25 @@ in {
       # from target and build-script propagation.
       options.smoo.rust.stripStdenvCc =
         lib.mkEnableOption "stripping Nix stdenv.cc from the Darwin Rust toolchain (for Apple linker with languages.c disabled)";
+      options.smoo.testRuntime = {
+        packages = lib.mkOption {
+          type = lib.types.listOf lib.types.package;
+          default = [];
+          description = ''
+            Runtime tools and test emulators (e.g. S3 emulators, curl-impersonate)
+            needed to execute prebuilt tests on lightweight test-runtime runners
+            without building compilers. Automatically merged into `packages`.
+          '';
+        };
+        env = lib.mkOption {
+          type = lib.types.attrsOf lib.types.str;
+          default = {};
+          description = ''
+            Environment variables exported alongside `smoo.testRuntime.packages`
+            in both the default shell and `outputs.testRuntimeEnv`.
+          '';
+        };
+      };
       options.languages.rust.toolchainPackage = lib.mkOption {
         apply = toolchain:
           if pkgs.stdenv.hostPlatform.isDarwin
@@ -423,8 +534,31 @@ in {
     # to the child before Playwright imports. Darwin keeps its native browser path.
     (lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = lib.getExe pkgs.chromium;
+      SMOO_DARWIN_SDK = "${darwinCross.sdk}";
+      CC_aarch64_apple_darwin = "${darwinCross.aarch64Cc}/bin/aarch64-apple-darwin-cc";
+      AR_aarch64_apple_darwin = darwinCross.llvmAr;
+      CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER = "${darwinCross.aarch64Cc}/bin/aarch64-apple-darwin-cc";
+      CC_x86_64_apple_darwin = "${darwinCross.x86_64Cc}/bin/x86_64-apple-darwin-cc";
+      AR_x86_64_apple_darwin = darwinCross.llvmAr;
+      CARGO_TARGET_X86_64_APPLE_DARWIN_LINKER = "${darwinCross.x86_64Cc}/bin/x86_64-apple-darwin-cc";
     })
+    config.smoo.testRuntime.env
   ];
+
+  # Lightweight runtime-only closure for executing prebuilt tests (e.g. macOS
+  # verification legs after Linux cross-compilation) while preserving every
+  # runtime tool declared in `smoo.testRuntime` (S3 emulators, bun, nextest, etc.).
+  outputs.testRuntimeProfile = pkgs.buildEnv {
+    name = "smoo-test-runtime";
+    paths = baseTestRuntimePackages ++ config.smoo.testRuntime.packages;
+    ignoreCollisions = true;
+  };
+  outputs.testRuntimeEnv = pkgs.writeText "smoo-test-runtime-env.json" (builtins.toJSON (
+    {
+      SMOO_LINT_BUN = "${pkgs.smooBun}/bin/bun";
+    }
+    // config.smoo.testRuntime.env
+  ));
 
   # devenv's Cachix integration adds one substituter, devenv.cachix.org, whose
   # signing key it fetches from the Cachix API whenever its per-user key file
@@ -489,7 +623,11 @@ in {
         "wasm32-unknown-unknown"
         "x86_64-unknown-linux-gnu"
       ]
-      ++ linuxToolchain.languages.rust.targets;
+      ++ linuxToolchain.languages.rust.targets
+      ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+        "aarch64-apple-darwin"
+        "x86_64-apple-darwin"
+      ];
   };
 
   # The Linux Rust toolchain is cargo-zigbuild driving zig, plus the Linux
@@ -669,7 +807,8 @@ in {
       # runs in every shell and in the land gate's Nx graph.
       pkgs.cargo-zigbuild
     ]
-    ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [pkgs.chromium];
+    ++ config.smoo.testRuntime.packages
+    ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux ([pkgs.chromium] ++ darwinCross.packages);
 
   # devenv wraps the Python interpreter to find native libraries in
   # `languages.python.libraries`, whose default is this checkout's

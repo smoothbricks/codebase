@@ -277,11 +277,41 @@ persist_devenv_environment() {
   echo "devenv environment persisted for later steps:${persisted:- (none)}"
 }
 
+build_test_runtime() {
+  local since out_file profile_path env_json_path
+  since="$(date +%s)"
+  out_file="$(mktemp)"
+  devenv build outputs.testRuntimeProfile outputs.testRuntimeEnv > "$out_file"
+  profile_path="$(nix eval --raw --impure --expr 'let d = builtins.fromJSON (builtins.readFile "'"$out_file"'"); in d.testRuntimeProfile or d."outputs.testRuntimeProfile" or ""')"
+  env_json_path="$(nix eval --raw --impure --expr 'let d = builtins.fromJSON (builtins.readFile "'"$out_file"'"); in d.testRuntimeEnv or d."outputs.testRuntimeEnv" or ""')"
+  rm -f "$out_file"
+  if [ -z "$profile_path" ] || [ ! -d "$profile_path/bin" ]; then
+    echo "build-test-runtime: failed to resolve outputs.testRuntimeProfile from devenv build" >&2
+    exit 1
+  fi
+  export PATH="$profile_path/bin:$PATH"
+  if [ -n "${GITHUB_PATH:-}" ]; then
+    printf '%s\n' "$profile_path/bin" >> "$GITHUB_PATH"
+  fi
+  if [ -n "$env_json_path" ] && [ -r "$env_json_path" ] && [ -n "${GITHUB_ENV:-}" ]; then
+    while IFS= read -r kv; do
+      [ -n "$kv" ] || continue
+      printf '%s\n' "$kv" >> "$GITHUB_ENV"
+    done < <(jq -r 'to_entries[] | "\(.key)=\(.value)"' "$env_json_path")
+  fi
+  # Install workspace JS/TS dependencies (no cargo fetch, no compilers).
+  (cd "$repo_root" && bun "$repo_root/tooling/direnv/setup-environment.ts")
+  if [ "${SMOO_ROOT_BUILD_INPUTS:-false}" = true ]; then
+    root_build_inputs "$since"
+  fi
+}
+
 case "${1:-}" in
   install-devenv) install_devenv ;;
   build-shell) build_devenv_shell ;;
+  build-test-runtime) build_test_runtime ;;
   *)
-    echo "Usage: $0 {install-devenv|build-shell}" >&2
+    echo "Usage: $0 {install-devenv|build-shell|build-test-runtime}" >&2
     exit 1
     ;;
 esac

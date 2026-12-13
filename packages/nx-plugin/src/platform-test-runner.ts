@@ -1,0 +1,760 @@
+/**
+ * Cross-platform test manifest planner and lightweight native executor.
+ *
+ * Exported as `@smoothbricks/nx-plugin/platform-test-runner` so both `smoo`-managed
+ * CI/publish workflows and `kilnx` (local or `nxrd`-dispatched remote macOS verification)
+ * execute the exact same planning and execution code:
+ *
+ *  1. Linux producer phase (`planPlatformTestManifest`):
+ *     Inspects the workspace project graph + collected platform outputs and emits a
+ *     deterministic `platform-test-manifest.json` naming:
+ *       - cross-compiled `cargo-nextest` archives (`.cache/nextest/archive-<triple>.tar.zst`)
+ *       - regular TypeScript / Bun / Node platform test targets (`napi-test`,
+ *         `launcher-test`, `cache-advisor-test`, etc.) that exercise prebuilt native
+ *         addons or CLIs without invoking compilers or an Nx daemon
+ *       - Mach-O / ELF binary verification checks (`file`, `otool -L`, `codesign --verify`)
+ *
+ *  2. Native test-runtime phase (`runPlatformTestManifest`):
+ *     Runs inside the repo's `outputs.testRuntimeProfile` (carrying `bun`, `node`,
+ *     `cargo-nextest`, plus any repo-declared `smoo.testRuntime` emulators such as S3
+ *     emulators) with zero compilers and zero Nx daemon startup, executing every planned
+ *     check and returning a structured `PlatformTestVerdict`.
+ */
+
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import typia from 'typia';
+
+export const PLATFORM_TEST_MANIFEST_FILENAME = 'platform-test-manifest.json';
+
+export type TargetBinaryFormat = 'macho' | 'elf';
+export type TargetArch = 'arm64' | 'x64';
+
+export interface PlatformNextestArchiveEntry {
+  readonly project: string;
+  readonly target: string;
+  /** Path to `.tar.zst` archive relative to workspace root. */
+  readonly archivePath: string;
+  /** Working directory relative to workspace root (default `.`). */
+  readonly cwd: string;
+  /** Optional nextest tool config path relative to workspace root. */
+  readonly toolConfigPath?: string;
+  /** Additional arguments forwarded to `cargo-nextest nextest run`. */
+  readonly extraArgs?: readonly string[];
+  readonly idleTimeoutMs?: number;
+  readonly killAfterMs?: number;
+}
+
+export interface PlatformTsTestEntry {
+  readonly project: string;
+  readonly target: string;
+  /** Working directory relative to workspace root. */
+  readonly cwd: string;
+  /** Shell command to execute (e.g. `bun test ...` or `node ...`). */
+  readonly command: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly idleTimeoutMs?: number;
+  readonly killAfterMs?: number;
+}
+
+export interface PlatformBinaryCheckEntry {
+  /** Binary path relative to workspace root. */
+  readonly path: string;
+  readonly expectedArch: TargetArch;
+  readonly expectedFormat: TargetBinaryFormat;
+  /** Optional argv to smoke-execute when running on a matching native host. */
+  readonly smokeArgs?: readonly string[];
+}
+
+export interface PlatformTestManifest {
+  readonly version: 1;
+  readonly targetTriple: string;
+  readonly targetArch: TargetArch;
+  readonly targetFormat: TargetBinaryFormat;
+  readonly sourceSha?: string;
+  readonly nextestArchives: readonly PlatformNextestArchiveEntry[];
+  readonly tsTests: readonly PlatformTsTestEntry[];
+  readonly binaryChecks: readonly PlatformBinaryCheckEntry[];
+}
+
+export interface MinimalProjectTarget {
+  readonly executor?: string;
+  readonly options?: Readonly<Record<string, unknown>>;
+}
+
+export interface MinimalProjectNode {
+  readonly root: string;
+  readonly targets?: Readonly<Record<string, MinimalProjectTarget>>;
+}
+
+export interface PlanPlatformTestManifestInput {
+  readonly workspaceRoot: string;
+  readonly targetTriple: string;
+  readonly projects: Readonly<Record<string, MinimalProjectNode>>;
+  /** Project names to include; empty or omitted selects all projects in `projects`. */
+  readonly selectedProjects?: readonly string[];
+  readonly sourceSha?: string;
+  /** Optional relative paths to cross-built nextest archives to include. */
+  readonly nextestArchives?: readonly {
+    readonly project: string;
+    readonly target?: string;
+    readonly archivePath: string;
+    readonly cwd?: string;
+    readonly toolConfigPath?: string;
+    readonly extraArgs?: readonly string[];
+  }[];
+  /**
+   * Optional workspace-relative directories holding materialized platform outputs
+   * (e.g. `packages/cowshed/dist/bin/darwin-arm64`) to scan for binary checks.
+   */
+  readonly binaryRoots?: readonly string[];
+}
+
+export interface PlatformTestItemVerdict {
+  readonly kind: 'binary-check' | 'nextest-archive' | 'ts-test';
+  readonly id: string;
+  readonly ok: boolean;
+  readonly durationMs: number;
+  readonly exitCode: number | null;
+  readonly skipped?: boolean;
+  readonly detail?: string;
+}
+
+export interface PlatformTestVerdict {
+  readonly version: 1;
+  readonly ok: boolean;
+  readonly targetTriple: string;
+  readonly hostPlatform: string;
+  readonly hostArch: string;
+  readonly durationMs: number;
+  readonly items: readonly PlatformTestItemVerdict[];
+}
+
+export interface RunPlatformTestManifestOptions {
+  readonly workspaceRoot: string;
+  readonly env?: NodeJS.ProcessEnv;
+  /** Override host platform/arch detection (used in unit tests). */
+  readonly hostPlatform?: NodeJS.Platform;
+  readonly hostArch?: string;
+  /** Stop immediately on first failing item (default false: run all checks and report full verdict). */
+  readonly failFast?: boolean;
+  /** Optional path to write JSON verdict report. */
+  readonly verdictPath?: string;
+  /** Suppress streaming child stdout/stderr (default false). */
+  readonly quiet?: boolean;
+}
+
+const PLATFORM_TS_TEST_TARGETS = new Set(['napi-test', 'launcher-test', 'cache-advisor-test']);
+const EXCLUDED_TS_TEST_PREFIXES = ['cargo-', 'typecheck', 'lint', 'host-', 'build', 'napi-arm64', 'napi-x64'];
+
+export function parseTargetTripleMeta(triple: string): {
+  arch: TargetArch;
+  format: TargetBinaryFormat;
+  dirName: string;
+} {
+  const arch: TargetArch = triple.startsWith('aarch64-') || triple.startsWith('arm64-') ? 'arm64' : 'x64';
+  const isDarwin = triple.includes('apple-darwin') || triple.endsWith('-macos');
+  const format: TargetBinaryFormat = isDarwin ? 'macho' : 'elf';
+  const dirName = isDarwin ? `darwin-${arch}` : `linux-${arch}-gnu`;
+  return { arch, format, dirName };
+}
+
+function resolveInterpolatedCwd(rawCwd: unknown, projectRoot: string): string {
+  if (typeof rawCwd !== 'string' || rawCwd.trim().length === 0) {
+    return projectRoot || '.';
+  }
+  return rawCwd.replaceAll('{projectRoot}', projectRoot).replaceAll('{workspaceRoot}', '.').replace(/^\.\//, '') || '.';
+}
+
+function extractStringRecord(raw: unknown): Readonly<Record<string, string>> | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw)) {
+    if (typeof v === 'string') {
+      out[k] = v;
+      count += 1;
+    }
+  }
+  return count > 0 ? out : undefined;
+}
+
+function isRunnableTsTestCommand(command: string): boolean {
+  const trimmed = command.trim();
+  return (
+    trimmed.startsWith('bun test') ||
+    trimmed.startsWith('node --test') ||
+    trimmed.startsWith('node scripts/') ||
+    trimmed.startsWith('bun scripts/')
+  );
+}
+
+function shouldIncludeTsTestTarget(targetName: string, target: MinimalProjectTarget): boolean {
+  if (EXCLUDED_TS_TEST_PREFIXES.some((prefix) => targetName.startsWith(prefix))) {
+    return false;
+  }
+  const command = target.options?.['command'];
+  if (typeof command !== 'string' || !isRunnableTsTestCommand(command)) {
+    return false;
+  }
+  if (PLATFORM_TS_TEST_TARGETS.has(targetName)) {
+    return true;
+  }
+  return targetName.endsWith('-test') || targetName === 'test';
+}
+
+function collectPlatformBinaries(
+  workspaceRoot: string,
+  scanDirs: readonly string[],
+  expectedArch: TargetArch,
+  expectedFormat: TargetBinaryFormat,
+): PlatformBinaryCheckEntry[] {
+  const results: PlatformBinaryCheckEntry[] = [];
+  const seen = new Set<string>();
+
+  const walk = (absDir: string): void => {
+    if (!existsSync(absDir)) return;
+    const entries = readdirSync(absDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const absPath = path.join(absDir, entry.name);
+      if (entry.isDirectory()) {
+        walk(absPath);
+        continue;
+      }
+      if (!entry.isFile()) continue;
+      if (
+        entry.name.endsWith('.json') ||
+        entry.name.endsWith('.d.ts') ||
+        entry.name.endsWith('.js') ||
+        entry.name.endsWith('.cjs') ||
+        entry.name.endsWith('.mjs') ||
+        entry.name.endsWith('.map') ||
+        entry.name.endsWith('.txt') ||
+        entry.name.endsWith('.md')
+      ) {
+        continue;
+      }
+      const st = statSync(absPath);
+      const isNodeAddon = entry.name.endsWith('.node') || entry.name.endsWith('.dylib') || entry.name.endsWith('.so');
+      const isExecutable = (st.mode & 0o111) !== 0;
+      if (!isNodeAddon && !isExecutable) continue;
+      const rel = path.relative(workspaceRoot, absPath).split(path.sep).join('/');
+      if (seen.has(rel)) continue;
+      seen.add(rel);
+      results.push({ path: rel, expectedArch, expectedFormat });
+    }
+  };
+
+  for (const relDir of scanDirs) {
+    walk(path.resolve(workspaceRoot, relDir));
+  }
+  return results;
+}
+
+export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): PlatformTestManifest {
+  const { arch, format, dirName } = parseTargetTripleMeta(input.targetTriple);
+  const selectedSet =
+    input.selectedProjects !== undefined && input.selectedProjects.length > 0 ? new Set(input.selectedProjects) : null;
+
+  const projectNames = Object.keys(input.projects)
+    .filter((name) => selectedSet === null || selectedSet.has(name))
+    .sort();
+
+  const nextestArchives: PlatformNextestArchiveEntry[] = [];
+  const seenArchives = new Set<string>();
+
+  if (input.nextestArchives !== undefined) {
+    for (const item of input.nextestArchives) {
+      const rel = item.archivePath.split('\\').join('/');
+      if (seenArchives.has(rel)) continue;
+      seenArchives.add(rel);
+      nextestArchives.push({
+        project: item.project,
+        target: item.target ?? `cargo-cross-test-${input.targetTriple}`,
+        archivePath: rel,
+        cwd: item.cwd ?? '.',
+        ...(item.toolConfigPath === undefined ? {} : { toolConfigPath: item.toolConfigPath }),
+        ...(item.extraArgs === undefined ? {} : { extraArgs: [...item.extraArgs] }),
+      });
+    }
+  } else {
+    const defaultArchive = `.cache/nextest/archive-${input.targetTriple}.tar.zst`;
+    if (existsSync(path.resolve(input.workspaceRoot, defaultArchive))) {
+      seenArchives.add(defaultArchive);
+      nextestArchives.push({
+        project: '@workspace',
+        target: `cargo-cross-test-${input.targetTriple}`,
+        archivePath: defaultArchive,
+        cwd: '.',
+      });
+    }
+    for (const projectName of projectNames) {
+      const node = input.projects[projectName];
+      if (node === undefined) continue;
+      const projArchive = path.posix.join(node.root || '.', defaultArchive).replace(/^\.\//, '');
+      if (!seenArchives.has(projArchive) && existsSync(path.resolve(input.workspaceRoot, projArchive))) {
+        seenArchives.add(projArchive);
+        nextestArchives.push({
+          project: projectName,
+          target: `cargo-cross-test-${input.targetTriple}`,
+          archivePath: projArchive,
+          cwd: node.root || '.',
+        });
+      }
+    }
+  }
+
+  const tsTests: PlatformTsTestEntry[] = [];
+  const autoBinaryRoots: string[] = [];
+
+  for (const projectName of projectNames) {
+    const node = input.projects[projectName];
+    if (node === undefined) continue;
+    const projectRoot = node.root.split('\\').join('/').replace(/^\.\//, '');
+    autoBinaryRoots.push(
+      path.posix.join(projectRoot, 'dist/bin', dirName),
+      path.posix.join(projectRoot, 'dist/native', dirName),
+    );
+    const targets = node.targets ?? {};
+    for (const targetName of Object.keys(targets).sort()) {
+      const target = targets[targetName];
+      if (target === undefined || !shouldIncludeTsTestTarget(targetName, target)) continue;
+      const command = String(target.options?.['command'] ?? '').trim();
+      const cwd = resolveInterpolatedCwd(target.options?.['cwd'], projectRoot);
+      const rawEnv = extractStringRecord(target.options?.['env']);
+      const env =
+        rawEnv === undefined
+          ? undefined
+          : Object.fromEntries(Object.entries(rawEnv).filter(([k]) => k !== 'NAPI_DEBUG_ADDON'));
+      const idleTimeoutMs =
+        typeof target.options?.['idleTimeoutMs'] === 'number' ? target.options['idleTimeoutMs'] : undefined;
+      const killAfterMs =
+        typeof target.options?.['killAfterMs'] === 'number' ? target.options['killAfterMs'] : undefined;
+      tsTests.push({
+        project: projectName,
+        target: targetName,
+        cwd,
+        command,
+        ...(env !== undefined && Object.keys(env).length > 0 ? { env } : {}),
+        ...(idleTimeoutMs === undefined ? {} : { idleTimeoutMs }),
+        ...(killAfterMs === undefined ? {} : { killAfterMs }),
+      });
+    }
+  }
+
+  const binaryScanDirs = input.binaryRoots !== undefined ? input.binaryRoots : autoBinaryRoots;
+  const binaryChecks = collectPlatformBinaries(input.workspaceRoot, binaryScanDirs, arch, format);
+
+  return {
+    version: 1,
+    targetTriple: input.targetTriple,
+    targetArch: arch,
+    targetFormat: format,
+    ...(input.sourceSha === undefined ? {} : { sourceSha: input.sourceSha }),
+    nextestArchives,
+    tsTests,
+    binaryChecks,
+  };
+}
+
+export function writePlatformTestManifest(filePath: string, manifest: PlatformTestManifest): void {
+  mkdirSync(path.dirname(filePath), { recursive: true });
+  writeFileSync(filePath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+}
+
+const validatePlatformTestManifest = typia.createValidate<PlatformTestManifest>();
+
+export function readPlatformTestManifest(filePath: string): PlatformTestManifest {
+  const raw: unknown = JSON.parse(readFileSync(filePath, 'utf8'));
+  const checked = validatePlatformTestManifest(raw);
+  if (!checked.success) {
+    const details = checked.errors.map((err) => `${err.path}: expected ${err.expected}`).join('; ');
+    throw new Error(`${filePath}: invalid platform test manifest (${details})`);
+  }
+  return checked.data;
+}
+
+interface ExecResult {
+  readonly exitCode: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly durationMs: number;
+}
+
+async function execCommand(
+  command: string,
+  args: readonly string[],
+  options: {
+    readonly cwd: string;
+    readonly env: NodeJS.ProcessEnv;
+    readonly captureOutput: boolean;
+    readonly quiet: boolean;
+    readonly timeoutMs?: number;
+  },
+): Promise<ExecResult> {
+  const start = Date.now();
+  return new Promise<ExecResult>((resolve) => {
+    const child = spawn(command, [...args], {
+      cwd: options.cwd,
+      env: options.env,
+      stdio: options.captureOutput ? ['ignore', 'pipe', 'pipe'] : options.quiet ? 'ignore' : 'inherit',
+    });
+    let stdout = '';
+    let stderr = '';
+    if (options.captureOutput) {
+      child.stdout?.setEncoding('utf8');
+      child.stdout?.on('data', (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr?.setEncoding('utf8');
+      child.stderr?.on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    if (options.timeoutMs !== undefined && options.timeoutMs > 0) {
+      timer = setTimeout(() => {
+        child.kill('SIGTERM');
+      }, options.timeoutMs);
+    }
+    child.once('error', (err) => {
+      if (timer !== undefined) clearTimeout(timer);
+      resolve({
+        exitCode: 127,
+        stdout,
+        stderr: `${stderr}${stderr.length > 0 ? '\n' : ''}${err.message}`,
+        durationMs: Date.now() - start,
+      });
+    });
+    child.once('close', (code) => {
+      if (timer !== undefined) clearTimeout(timer);
+      resolve({ exitCode: code, stdout, stderr, durationMs: Date.now() - start });
+    });
+  });
+}
+
+function matchesBinaryHeader(
+  fileOutput: string,
+  expectedFormat: TargetBinaryFormat,
+  expectedArch: TargetArch,
+): boolean {
+  const lower = fileOutput.toLowerCase();
+  if (expectedFormat === 'macho') {
+    if (!lower.includes('mach-o')) return false;
+    return expectedArch === 'arm64' ? lower.includes('arm64') : lower.includes('x86_64');
+  }
+  if (!lower.includes('elf')) return false;
+  return expectedArch === 'arm64'
+    ? lower.includes('aarch64') || lower.includes('arm aarch64')
+    : lower.includes('x86-64');
+}
+
+async function runBinaryCheck(
+  entry: PlatformBinaryCheckEntry,
+  workspaceRoot: string,
+  env: NodeJS.ProcessEnv,
+  hostPlatform: NodeJS.Platform,
+  hostArch: string,
+  quiet: boolean,
+): Promise<PlatformTestItemVerdict> {
+  const start = Date.now();
+  const absPath = path.resolve(workspaceRoot, entry.path);
+  if (!existsSync(absPath)) {
+    return {
+      kind: 'binary-check',
+      id: entry.path,
+      ok: false,
+      durationMs: Date.now() - start,
+      exitCode: 1,
+      detail: `missing binary: ${entry.path}`,
+    };
+  }
+
+  const fileRes = await execCommand('file', ['-b', absPath], {
+    cwd: workspaceRoot,
+    env,
+    captureOutput: true,
+    quiet: true,
+    timeoutMs: 15_000,
+  });
+  if (fileRes.exitCode === 0) {
+    const desc = fileRes.stdout.trim();
+    if (!matchesBinaryHeader(desc, entry.expectedFormat, entry.expectedArch)) {
+      return {
+        kind: 'binary-check',
+        id: entry.path,
+        ok: false,
+        durationMs: Date.now() - start,
+        exitCode: 1,
+        detail: `unexpected binary header (${desc}); expected ${entry.expectedFormat}/${entry.expectedArch}`,
+      };
+    }
+  } else {
+    const magic = readFileSync(absPath).subarray(0, 4);
+    const isMacho =
+      (magic[0] === 0xcf && magic[1] === 0xfa && magic[2] === 0xed && magic[3] === 0xfe) ||
+      (magic[0] === 0xfe && magic[1] === 0xed && magic[2] === 0xfa && magic[3] === 0xcf);
+    const isElf = magic[0] === 0x7f && magic[1] === 0x45 && magic[2] === 0x4c && magic[3] === 0x46;
+    if ((entry.expectedFormat === 'macho' && !isMacho) || (entry.expectedFormat === 'elf' && !isElf)) {
+      return {
+        kind: 'binary-check',
+        id: entry.path,
+        ok: false,
+        durationMs: Date.now() - start,
+        exitCode: 1,
+        detail: `binary magic mismatch for ${entry.expectedFormat}`,
+      };
+    }
+  }
+
+  if (hostPlatform === 'darwin' && entry.expectedFormat === 'macho') {
+    const otoolRes = await execCommand('/usr/bin/otool', ['-L', absPath], {
+      cwd: workspaceRoot,
+      env,
+      captureOutput: true,
+      quiet: true,
+      timeoutMs: 15_000,
+    });
+    if (otoolRes.exitCode !== 0) {
+      return {
+        kind: 'binary-check',
+        id: entry.path,
+        ok: false,
+        durationMs: Date.now() - start,
+        exitCode: otoolRes.exitCode,
+        detail: `otool -L failed: ${otoolRes.stderr.trim()}`,
+      };
+    }
+    if (otoolRes.stdout.includes('/nix/store/')) {
+      return {
+        kind: 'binary-check',
+        id: entry.path,
+        ok: false,
+        durationMs: Date.now() - start,
+        exitCode: 1,
+        detail: `Mach-O binary references /nix/store dylibs:\n${otoolRes.stdout.trim()}`,
+      };
+    }
+    const signRes = await execCommand('/usr/bin/codesign', ['--verify', '--strict', absPath], {
+      cwd: workspaceRoot,
+      env,
+      captureOutput: true,
+      quiet: true,
+      timeoutMs: 15_000,
+    });
+    if (signRes.exitCode !== 0) {
+      const resign = await execCommand('/usr/bin/codesign', ['--force', '--sign', '-', absPath], {
+        cwd: workspaceRoot,
+        env,
+        captureOutput: true,
+        quiet: true,
+        timeoutMs: 15_000,
+      });
+      if (resign.exitCode !== 0) {
+        return {
+          kind: 'binary-check',
+          id: entry.path,
+          ok: false,
+          durationMs: Date.now() - start,
+          exitCode: resign.exitCode,
+          detail: `codesign failed: ${resign.stderr.trim()}`,
+        };
+      }
+    }
+  }
+
+  const nativeArchMatches =
+    (entry.expectedArch === 'arm64' && hostArch === 'arm64') || (entry.expectedArch === 'x64' && hostArch === 'x64');
+  const nativeOsMatches =
+    (entry.expectedFormat === 'macho' && hostPlatform === 'darwin') ||
+    (entry.expectedFormat === 'elf' && hostPlatform === 'linux');
+
+  if (entry.smokeArgs !== undefined && nativeArchMatches && nativeOsMatches) {
+    const smoke = await execCommand(absPath, entry.smokeArgs, {
+      cwd: workspaceRoot,
+      env,
+      captureOutput: false,
+      quiet,
+      timeoutMs: 30_000,
+    });
+    if (smoke.exitCode !== 0) {
+      return {
+        kind: 'binary-check',
+        id: entry.path,
+        ok: false,
+        durationMs: Date.now() - start,
+        exitCode: smoke.exitCode,
+        detail: `smoke command exited ${String(smoke.exitCode)}`,
+      };
+    }
+  }
+
+  return {
+    kind: 'binary-check',
+    id: entry.path,
+    ok: true,
+    durationMs: Date.now() - start,
+    exitCode: 0,
+  };
+}
+
+export async function runPlatformTestManifest(
+  manifest: PlatformTestManifest,
+  options: RunPlatformTestManifestOptions,
+): Promise<PlatformTestVerdict> {
+  const runStart = Date.now();
+  const hostPlatform = options.hostPlatform ?? process.platform;
+  const hostArch = options.hostArch ?? process.arch;
+  const baseEnv: NodeJS.ProcessEnv = { ...process.env, ...options.env };
+  const quiet = options.quiet === true;
+  const failFast = options.failFast === true;
+  const items: PlatformTestItemVerdict[] = [];
+
+  const log = (msg: string): void => {
+    if (!quiet) console.log(msg);
+  };
+
+  for (const check of manifest.binaryChecks) {
+    log(`[platform-test-runner] binary-check ${check.path} (${check.expectedFormat}/${check.expectedArch})`);
+    const verdict = await runBinaryCheck(check, options.workspaceRoot, baseEnv, hostPlatform, hostArch, quiet);
+    items.push(verdict);
+    if (!verdict.ok && failFast) break;
+  }
+
+  const shouldContinue = (): boolean => !failFast || items.every((item) => item.ok);
+  const canExecuteNative =
+    ((manifest.targetFormat === 'macho' && hostPlatform === 'darwin') ||
+      (manifest.targetFormat === 'elf' && hostPlatform === 'linux')) &&
+    ((manifest.targetArch === 'arm64' && hostArch === 'arm64') ||
+      (manifest.targetArch === 'x64' && hostArch === 'x64'));
+
+  if (shouldContinue()) {
+    for (const archive of manifest.nextestArchives) {
+      const id = `${archive.project}:${archive.target}`;
+      if (!canExecuteNative) {
+        items.push({
+          kind: 'nextest-archive',
+          id,
+          ok: true,
+          skipped: true,
+          durationMs: 0,
+          exitCode: 0,
+          detail: `skipped native execution on ${hostPlatform}/${hostArch} for ${manifest.targetTriple}`,
+        });
+        continue;
+      }
+      const absArchive = path.resolve(options.workspaceRoot, archive.archivePath);
+      if (!existsSync(absArchive)) {
+        items.push({
+          kind: 'nextest-archive',
+          id,
+          ok: false,
+          durationMs: 0,
+          exitCode: 1,
+          detail: `missing nextest archive: ${archive.archivePath}`,
+        });
+        if (failFast) break;
+        continue;
+      }
+      const cwd = path.resolve(options.workspaceRoot, archive.cwd);
+      const args = [
+        'nextest',
+        'run',
+        '--archive-file',
+        absArchive,
+        '--workspace-remap',
+        '.',
+        '--no-tests=pass',
+        '--user-config-file',
+        'none',
+        ...(archive.toolConfigPath !== undefined
+          ? ['--tool-config-file', `smoo:${path.resolve(options.workspaceRoot, archive.toolConfigPath)}`]
+          : []),
+        ...(archive.extraArgs ?? []),
+      ];
+      log(`[platform-test-runner] nextest ${id} (${archive.archivePath})`);
+      const res = await execCommand('cargo-nextest', args, {
+        cwd,
+        env: baseEnv,
+        captureOutput: false,
+        quiet,
+        timeoutMs: archive.idleTimeoutMs,
+      });
+      items.push({
+        kind: 'nextest-archive',
+        id,
+        ok: res.exitCode === 0,
+        durationMs: res.durationMs,
+        exitCode: res.exitCode,
+        ...(res.exitCode === 0 ? {} : { detail: `cargo-nextest exited with ${String(res.exitCode)}` }),
+      });
+      if (res.exitCode !== 0 && failFast) break;
+    }
+  }
+
+  if (shouldContinue()) {
+    for (const tsTest of manifest.tsTests) {
+      const id = `${tsTest.project}:${tsTest.target}`;
+      if (!canExecuteNative) {
+        items.push({
+          kind: 'ts-test',
+          id,
+          ok: true,
+          skipped: true,
+          durationMs: 0,
+          exitCode: 0,
+          detail: `skipped native execution on ${hostPlatform}/${hostArch} for ${manifest.targetTriple}`,
+        });
+        continue;
+      }
+      const cwd = path.resolve(options.workspaceRoot, tsTest.cwd);
+      const testEnv: NodeJS.ProcessEnv = { ...baseEnv, ...tsTest.env };
+      log(`[platform-test-runner] ts-test ${id} (${tsTest.cwd}): ${tsTest.command}`);
+      const res = await execCommand('bash', ['-lc', tsTest.command], {
+        cwd,
+        env: testEnv,
+        captureOutput: false,
+        quiet,
+        timeoutMs: tsTest.idleTimeoutMs,
+      });
+      items.push({
+        kind: 'ts-test',
+        id,
+        ok: res.exitCode === 0,
+        durationMs: res.durationMs,
+        exitCode: res.exitCode,
+        ...(res.exitCode === 0 ? {} : { detail: `command exited with ${String(res.exitCode)}` }),
+      });
+      if (res.exitCode !== 0 && failFast) break;
+    }
+  }
+
+  const verdict: PlatformTestVerdict = {
+    version: 1,
+    ok: items.every((item) => item.ok),
+    targetTriple: manifest.targetTriple,
+    hostPlatform,
+    hostArch,
+    durationMs: Date.now() - runStart,
+    items,
+  };
+
+  if (options.verdictPath !== undefined) {
+    mkdirSync(path.dirname(options.verdictPath), { recursive: true });
+    writeFileSync(options.verdictPath, `${JSON.stringify(verdict, null, 2)}\n`, 'utf8');
+  }
+
+  return verdict;
+}
+
+export function renderPlatformTestRunnerScript(manifestRelativePath = PLATFORM_TEST_MANIFEST_FILENAME): string {
+  return `#!/usr/bin/env bash
+# Generated by @smoothbricks/nx-plugin/platform-test-runner.
+# Executes cross-compiled nextest archives, regular TS/Bun platform tests, and
+# binary verification inside the repo's lightweight testRuntimeProfile.
+set -euo pipefail
+MANIFEST="\${1:-${manifestRelativePath}}"
+exec bun node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js run --manifest "$MANIFEST" "\${@:2}"
+`;
+}

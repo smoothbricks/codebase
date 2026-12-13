@@ -964,10 +964,10 @@ ${renderMacosJobHeaderLines(options)}
       LMAO_GIT_REVISION: ${githubExpression('github.sha')}
       GH_TOKEN: ${githubExpression('github.token')}${remoteCacheJobEnv(options, options.platformProducer?.kind === 'linux-cross' ? 'internal' : 'public')}${cargoCredentialsJobEnv(options)}${privateNpmInstallJobEnv(options)}
     steps:
-${renderMacosPlatformSteps(options)}
+${renderMacosPlatformSteps(options)}${renderMacosVerifyJob(options)}
 
   publish-on-linux:
-    needs: [linux-release-candidate, ${options.platformProducer?.kind === 'linux-cross' ? 'cross-platform' : 'macos-platform'}]
+    needs: [${publishJobNeeds(options).join(', ')}]
 ${publishJobRunsOnLine(options)}
     timeout-minutes: 90
     permissions:
@@ -1222,6 +1222,15 @@ function renderMacosPlatformSteps(options: PublishWorkflowDefinitionOptions): st
     )}" --projects "$SMOO_RELEASE_PROJECTS" --ref "${githubExpression('github.sha')}" --targets "${macosPlatformTargetSelector(options)}" --output`,
     `          "${githubExpression('runner.temp')}/macos-platform-outputs" --github-output "$GITHUB_OUTPUT"`,
   );
+  if (options.platformProducer?.kind === 'linux-cross' && options.platformProducer.macosVerify === true) {
+    lines.push(
+      '',
+      `      # Step ${stepNumber++}`,
+      '      - name: 📋 Plan macOS platform test manifest',
+      '        run:',
+      `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}" --projects "${githubExpression('steps.platform-outputs.outputs.projects')}" --output "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-manifest.json"`,
+    );
+  }
   if (options.platformProducer?.kind !== 'linux-cross') {
     lines.push('', `      # Step ${stepNumber++}`, '      - name: 🧪 Unit test selected macOS and iOS packages');
     if (isMatrix) {
@@ -1483,6 +1492,93 @@ function macosPlatformArchitectures(options: PublishWorkflowDefinitionOptions): 
 
 function macosTestArchitecture(architectures: readonly string[]): string | undefined {
   return architectures.includes(MACOS_RUNNER_ARCHITECTURE) ? MACOS_RUNNER_ARCHITECTURE : architectures[0];
+}
+
+function hasLinuxCrossMacosVerify(options: PublishWorkflowDefinitionOptions): boolean {
+  return options.platformProducer?.kind === 'linux-cross' && options.platformProducer.macosVerify === true;
+}
+
+function publishJobNeeds(options: PublishWorkflowDefinitionOptions): string[] {
+  const producer = options.platformProducer?.kind === 'linux-cross' ? 'cross-platform' : 'macos-platform';
+  return hasLinuxCrossMacosVerify(options)
+    ? ['linux-release-candidate', producer, 'macos-verify']
+    : ['linux-release-candidate', producer];
+}
+
+/**
+ * Lightweight macOS verification job paired with a linux-cross producer (macosVerify: true).
+ * Boots only outputs.testRuntimeProfile (bun, node, cargo-nextest, plus any repo-declared
+ * smoo.testRuntime emulators) with zero compilers, applies Linux-built outputs, and executes
+ * @smoothbricks/nx-plugin/platform-test-runner before publish-on-linux publishes.
+ */
+function renderMacosVerifyJob(options: PublishWorkflowDefinitionOptions): string {
+  if (!hasLinuxCrossMacosVerify(options)) return '';
+  const runId = githubExpression('github.run_id');
+  const temp = githubExpression('runner.temp');
+  const mode = 'needs.linux-release-candidate.outputs.mode';
+  const releaseSha = githubExpression('needs.linux-release-candidate.outputs.release-sha');
+  const macosArtifacts = macosPlatformArtifactNames(options);
+  const macosCurrentArgs = macosArtifacts.map((name) => `"${temp}/verify-artifacts/${name}/current"`).join(' ');
+  const primaryManifest = `${temp}/verify-artifacts/${macosArtifacts[0]}/platform-test-manifest.json`;
+  return `
+
+  macos-verify:
+    needs: [linux-release-candidate, cross-platform]
+${macosRunsOnLine(options)}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: ${options.remoteCache?.auth === 'oidc' ? 'write' : 'none'}
+    env:
+      LMAO_GIT_REVISION: ${githubExpression('github.sha')}
+      GH_TOKEN: ${githubExpression('github.token')}${remoteCacheJobEnv(options, 'public')}${privateNpmInstallJobEnv(options)}
+    steps:
+      # Step 1: GitHub adds "Set up job" automatically
+      # Step 2
+      - name: 📥 Checkout dispatch commit
+        uses: ${githubActionPins.checkout.ref} # ${githubActionPins.checkout.version}
+        with:
+          ref: ${githubExpression('github.sha')}
+          persist-credentials: false
+
+      # Step 3
+      - name: 🧱 Setup Nix test runtime
+        id: setup
+        uses: ./.github/actions/setup-devenv
+        with:
+          test-runtime-only: true
+          cache-scope: macos-verify
+
+      # Step 4
+${artifactStepLines(options.actionsProvider, '📥 Download Linux-built release and macOS outputs', 'download', [
+  `pattern: publish-*-${runId}`,
+  `path: ${temp}/verify-artifacts`,
+  'merge-multiple: false',
+]).join('\n')}
+
+      # Step 5
+      - name: 📦 Apply verified build and macOS outputs
+        if: ${mode} != 'none'
+        run:
+          smoo github-ci apply-outputs --source-sha "${releaseSha}" "${temp}/verify-artifacts/publish-release-outputs-${runId}" &&
+          smoo github-ci apply-outputs --source-sha "${githubExpression('github.sha')}" ${macosCurrentArgs}
+
+      # Step 6
+      - name: 🧪 Verify macOS binaries and platform tests
+        if: ${mode} != 'none'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          if [ -f "${primaryManifest}" ]; then
+            bun node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js run --manifest "${primaryManifest}"
+          fi
+
+      # Step 7
+      - name: 🧹 Cleanup and cache Nix/devenv
+        if: always()
+        uses: ./.github/actions/save-nix-devenv
+        with:
+          devenv-cache-hit: ${githubExpression('steps.setup.outputs.devenv-cache-hit')}`;
 }
 
 /** The macOS jobs' runner: smoo.github.macosRunsOn, or macos-latest. */
