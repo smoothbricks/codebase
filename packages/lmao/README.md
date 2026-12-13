@@ -66,7 +66,7 @@ console.log(result.success ? result.value : result.error);
 
 ## Core API
 
-### Schema (`S` + `defineLogSchema`)
+### Schema (`S` + `defineLogSchema` + `extendSchema`)
 
 | Builder         | Use                                             |
 | --------------- | ----------------------------------------------- |
@@ -75,6 +75,9 @@ console.log(result.success ? result.value : result.error);
 | `S.text()`      | Mostly-unique strings (no dictionary).          |
 | `S.number()`    | Numeric column.                                 |
 | `S.boolean()`   | Boolean column (bit-packed).                    |
+
+Use `extendSchema(base, extraFields)` to compose a new `LogSchema` (preserving `base.library`) or plain field record
+with duplicate-key conflict detection.
 
 ### `defineOpContext`
 
@@ -283,15 +286,15 @@ used as a value rather than a statement of its own is a compile error in every m
 
 ## Package exports
 
-| Import                                                          | Provides                                                                                                                                                                                                             |
-| --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `@smoothbricks/lmao`                                            | Core API: `defineOpContext`, `defineLogSchema`, `defineFeatureFlags`, `S`, `JsBufferStrategy`, all tracers, Arrow conversion, results (`Ok`/`Err`/`defineCodeError`), `InMemoryFlagEvaluator`, entry-type constants. |
-| `@smoothbricks/lmao/node`                                       | `createTraceRoot` using `process.hrtime.bigint()`.                                                                                                                                                                   |
-| `@smoothbricks/lmao/es`                                         | `createTraceRoot` using `performance.now()` (browser/Deno/Workers).                                                                                                                                                  |
-| `@smoothbricks/lmao/sqlite`, `/sqlite/node`                     | SQLite/D1 tracers and database factories.                                                                                                                                                                            |
-| `@smoothbricks/lmao/cloudflare`                                 | Cloudflare trace-sink adapters (`DiagnosticDrainTracer`, `ClassSplitTracer`, transports). _Partially implemented._                                                                                                   |
-| `@smoothbricks/lmao/errors*`                                    | `Transient`, `Blocked`, `defineCodeError`, backoff/retry helpers.                                                                                                                                                    |
-| `@smoothbricks/lmao/testing`, `/testing/bun`, `/testing/vitest` | Trace-testing query API and runner harnesses.                                                                                                                                                                        |
+| Import                                                          | Provides                                                                                                                                                                                                                             |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `@smoothbricks/lmao`                                            | Core API: `defineOpContext`, `defineLogSchema`, `extendSchema`, `defineFeatureFlags`, `S`, `JsBufferStrategy`, all tracers, Arrow conversion, results (`Ok`/`Err`/`defineCodeError`), `InMemoryFlagEvaluator`, entry-type constants. |
+| `@smoothbricks/lmao/node`                                       | `createTraceRoot` using `process.hrtime.bigint()`.                                                                                                                                                                                   |
+| `@smoothbricks/lmao/es`                                         | `createTraceRoot` using `performance.now()` (browser/Deno/Workers).                                                                                                                                                                  |
+| `@smoothbricks/lmao/sqlite`, `/sqlite/node`                     | SQLite/D1 tracers and database factories.                                                                                                                                                                                            |
+| `@smoothbricks/lmao/cloudflare`                                 | Cloudflare trace-sink adapters (`DiagnosticDrainTracer`, `ClassSplitTracer`, transports). _Partially implemented._                                                                                                                   |
+| `@smoothbricks/lmao/errors*`                                    | `Transient`, `Blocked`, `defineCodeError`, backoff/retry helpers.                                                                                                                                                                    |
+| `@smoothbricks/lmao/testing`, `/testing/bun`, `/testing/vitest` | Trace-testing query API and runner harnesses.                                                                                                                                                                                        |
 
 ### Companion packages
 

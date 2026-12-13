@@ -20,9 +20,8 @@ export declare const DEFINED_LOG_SCHEMA_BRAND: unique symbol;
  *
  * Includes:
  * - All original schema fields (T)
- * - Extension methods (extend)
  * - Validation methods (validate, parse, safeParse)
- * - LogSchema methods (fieldEntries, fieldCount, fieldNames, fields)
+ * - LogSchema columns (`fields`, `_columnNames`, `_columns`, `_columnCount`, `library`)
  * - Brand marker for type detection in InferSchema
  */
 export type DefinedLogSchema<T extends SchemaFields> = LogSchema<T> & {

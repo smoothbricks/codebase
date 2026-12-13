@@ -72,9 +72,8 @@ type ExtractSchemaFields<T> =
 
 /**
  * Filter out function keys from a schema type.
- * Methods like validate, parse, safeParse, extend are added by defineLogSchema
+ * Methods like validate, parse, and safeParse are added by defineLogSchema
  * but should not be treated as schema fields for iteration.
- *
  * Works on LogSchema fields or plain schema objects.
  */
 type SchemaFieldKeys<T> =

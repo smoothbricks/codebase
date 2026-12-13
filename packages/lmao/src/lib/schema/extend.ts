@@ -18,20 +18,22 @@ export function extendSchema<T extends SchemaFields, U extends SchemaFields>(
 export function extendSchema<T extends SchemaFields, U extends SchemaFields>(base: T, extension: U): T & U;
 
 /**
- * Merge two log schemas with conflict detection
+ * Merge two log schemas with conflict detection.
  *
- * This performs shallow merge and validates:
- * - No conflicting field names
+ * Performs a shallow merge preserving field declaration order and validates that
+ * extension field names do not conflict with existing base fields. When `base` is
+ * a `LogSchema`, returns a new `LogSchema` preserving `base.library`.
  *
- * Example:
+ * @example
  * ```typescript
- * const base = { requestId: S.category() };
- * const httpAttrs = { httpStatus: S.number(), httpMethod: S.enum(['GET', 'POST']) };
- * const combined = extendSchema(base, httpAttrs);
- * // Result: { requestId, httpStatus, httpMethod }
+ * const base = defineLogSchema({ requestId: S.category() });
+ * const combined = extendSchema(base, {
+ *   httpStatus: S.number(),
+ *   httpMethod: S.enum(['GET', 'POST']),
+ * });
  * ```
  *
- * @param base - Base log schema (LogSchema or plain object)
+ * @param base - Base log schema (`LogSchema` or plain fields record)
  * @param extension - Additional attributes to add
  * @returns Merged schema
  * @throws Error if field names conflict
@@ -40,26 +42,24 @@ export function extendSchema<U extends SchemaFields>(
   base: LogSchema | SchemaFields,
   extension: U,
 ): LogSchema | SchemaFields {
-  // Extract base fields (from LogSchema.fields or plain object)
-  const baseFields = base instanceof LogSchema ? base.fields : base;
-  const baseKeys = new Set(Object.keys(baseFields));
+  const isLog = base instanceof LogSchema;
+  const baseFields = isLog ? base.fields : base;
+  const baseEntries = Object.entries(baseFields);
+  const baseKeys = new Set<string>(baseEntries.map(([k]) => k));
+  const extensionEntries = Object.entries(extension);
 
-  // Check for field name conflicts
-  for (const key of Object.keys(extension)) {
+  for (const [key] of extensionEntries) {
     if (baseKeys.has(key)) {
       throw new Error(
         `Schema conflict: attribute '${key}' already exists in base schema. ` +
-          `Base schema has: ${Object.keys(baseFields).join(', ')}`,
+          `Base schema has: ${Array.from(baseKeys).join(', ')}`,
       );
     }
   }
 
-  // Perform shallow merge
-  const merged = { ...baseFields, ...extension };
-
-  // If base was LogSchema, return LogSchema; otherwise return plain object
-  if (base instanceof LogSchema) {
-    return new LogSchema(merged);
+  const merged: SchemaFields = Object.fromEntries([...baseEntries, ...extensionEntries]);
+  if (isLog) {
+    return new LogSchema(merged, base.library);
   }
   return merged;
 }

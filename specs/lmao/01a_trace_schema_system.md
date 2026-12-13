@@ -132,7 +132,8 @@ const { defineOp, defineOps } = httpContext;
 
 **Why This Design**:
 
-- **Composable**: Base logSchema can be extended for specific domains
+- **Composable**: Base `LogSchema` instances and plain field records can be extended for specific domains via
+  `extendSchema(base, extension)` (preserving `base.library` and rejecting conflicting column names)
 - **Type-safe**: Full TypeScript inference for tag operations
 - **Masking rules**: Sensitive data automatically masked during serialization
 - **Columnar storage**: Schema drives efficient TypedArray column generation
@@ -140,9 +141,12 @@ const { defineOp, defineOps } = httpContext;
 The schema DSL is one field builder, `S`, owned by `@smoothbricks/arrow-builder`
 (`packages/arrow-builder/src/lib/schema/builder.ts`) and extended by lmao with feature flags and its MessagePack kind
 (`packages/lmao/src/lib/schema/builder.ts`). `defineLogSchema()` (validation + inference) is
-`packages/lmao/src/lib/schema/defineLogSchema.ts`. The authoring surface is **`defineLogSchema(...)` +
-`defineOpContext({ logSchema, deps, flags, ctx })` → `{ defineOp, defineOps }`**
-(`packages/lmao/src/lib/defineOpContext.ts`). User context is the `ctx` config field (runtime defaults).
+`packages/lmao/src/lib/schema/defineLogSchema.ts`, and `extendSchema()` (conflict-checked composition) is
+`packages/lmao/src/lib/schema/extend.ts`. `LogSchema` implements the `ColumnSchema` structure directly without generic
+class inheritance so static compilers (`scriptc`) can lower schemas cleanly. The authoring surface is
+**`defineLogSchema(...)` + `extendSchema(...)` + `defineOpContext({ logSchema, deps, flags, ctx })` →
+`{ defineOp, defineOps }`** (`packages/lmao/src/lib/defineOpContext.ts`). User context is the `ctx` config field
+(runtime defaults).
 
 ### Fields and kinds <a id="smoo/lmao!n/schema-fields"></a>
 

@@ -13,7 +13,7 @@ their subpaths.
 
 | Import | Provides |
 |---|---|
-| `@smoothbricks/lmao` | Core API: `defineOpContext`, `defineLogSchema`, `defineFeatureFlags`, `S`, `JsBufferStrategy`, all tracers (`StdioTracer`, `TestTracer`, `ArrayQueueTracer`, `CompositeTracer`, `SQLiteTracer`, `SQLiteAsyncTracer`, `NoOpTracer`), `convertSpanTreeToArrowTable` / `convertToArrowTable`, `FlushScheduler`, results (`Ok`/`Err`/`defineCodeError`), `Transient`, `Blocked`, backoff helpers, `InMemoryFlagEvaluator`, entry-type constants. |
+| `@smoothbricks/lmao` | Core API: `defineOpContext`, `defineLogSchema`, `extendSchema`, `defineFeatureFlags`, `S`, `JsBufferStrategy`, all tracers (`StdioTracer`, `TestTracer`, `ArrayQueueTracer`, `CompositeTracer`, `SQLiteTracer`, `SQLiteAsyncTracer`, `NoOpTracer`), `convertSpanTreeToArrowTable` / `convertToArrowTable`, `FlushScheduler`, results (`Ok`/`Err`/`defineCodeError`), `Transient`, `Blocked`, backoff helpers, `InMemoryFlagEvaluator`, entry-type constants. |
 | `@smoothbricks/lmao/node` | `createTraceRoot` using `process.hrtime.bigint()` (Node). |
 | `@smoothbricks/lmao/es` | `createTraceRoot` using `performance.now()` (browser, Deno, Workers). |
 | `@smoothbricks/lmao/sqlite` | `SQLiteTracer`, `SQLiteAsyncTracer`, and `createD1SQLiteDatabase`. |

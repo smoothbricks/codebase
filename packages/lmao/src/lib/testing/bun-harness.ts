@@ -55,6 +55,7 @@ import { JsBufferStrategy } from '../JsBufferStrategy.js';
 import type { SpanContext } from '../opContext/spanContextTypes.js';
 import type { DepsConfig, FeatureFlagSchema, OpContext, OpContextBinding, OpContextOf } from '../opContext/types.js';
 import { S } from '../schema/builder.js';
+import { extendSchema } from '../schema/extend.js';
 import { LogSchema } from '../schema/LogSchema.js';
 import type { SchemaFields } from '../schema/types.js';
 import { isSpanContext } from '../spanContext.js';
@@ -180,7 +181,7 @@ function extendBindingLogSchema<
   const extendedBinding: OpContextBinding<LogSchema<TFields & TExt>, FF, Deps, UserCtx> = {
     logBinding: {
       ...binding.logBinding,
-      logSchema: binding.logBinding.logSchema.extend(extension),
+      logSchema: extendSchema(binding.logBinding.logSchema, extension),
     },
     flags: binding.flags,
     ctxDefaults: binding.ctxDefaults,
@@ -629,7 +630,7 @@ export function initTraceTestRun<B extends OpContextBinding>(opContext: B, optio
     options?.extraTestColumns === undefined
       ? buildHarnessSchemaExtensions(opContext, undefined)
       : buildHarnessSchemaExtensions(opContext, options.extraTestColumns);
-  const extendedSchema = opContext.logBinding.logSchema.extend(harnessSchema);
+  const extendedSchema = extendSchema(opContext.logBinding.logSchema, harnessSchema);
   const extendedBinding: OpContextBinding = {
     ...opContext,
     logBinding: { ...opContext.logBinding, logSchema: extendedSchema },

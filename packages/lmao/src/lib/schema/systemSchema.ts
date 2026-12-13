@@ -166,7 +166,7 @@ export function mergeWithSystemSchema<T extends Record<string, unknown>>(userSch
   const userFields = userSchema instanceof LogSchema ? userSchema.fields : userSchema;
 
   const conflictingSystemKeys = userKeys.filter((key) => {
-    // Only check if it's a schema field (not a method like validate/parse/extend)
+    // Only check if it's a schema field (not a method like validate/parse)
     const value = userFields[key];
     return systemKeys.has(key) && typeof value !== 'function';
   });

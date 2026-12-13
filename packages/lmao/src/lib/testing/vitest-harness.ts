@@ -40,6 +40,7 @@ import { JsBufferStrategy } from '../JsBufferStrategy.js';
 import type { SpanContext } from '../opContext/spanContextTypes.js';
 import type { OpContextBinding, OpContextOf } from '../opContext/types.js';
 import { S } from '../schema/builder.js';
+import { extendSchema } from '../schema/extend.js';
 import { isSpanContext } from '../spanContext.js';
 import type { AsyncSQLiteDatabase, SyncSQLiteDatabase } from '../sqlite/sqlite-db.js';
 import type { SQLiteWriterConfig } from '../sqlite/sqlite-writer.js';
@@ -387,7 +388,7 @@ export function makeVitestTestTracer<B extends OpContextBinding>(config: VitestH
   }
 
   function createExtendedBinding(): B {
-    const extendedSchema = binding.logBinding.logSchema.extend({ describe: S.category() });
+    const extendedSchema = extendSchema(binding.logBinding.logSchema, { describe: S.category() });
     const extendedBinding: B = {
       ...binding,
       logBinding: { ...binding.logBinding, logSchema: extendedSchema },

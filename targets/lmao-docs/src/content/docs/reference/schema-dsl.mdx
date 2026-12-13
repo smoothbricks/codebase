@@ -8,7 +8,7 @@ created: '2026-07-21T09:58:49.227Z'
 modified: '2026-07-21T09:58:49.227Z'
 ---
 
-Import `S`, `defineLogSchema`, and `defineFeatureFlags` from `@smoothbricks/lmao`.
+Import `S`, `defineLogSchema`, `extendSchema`, and `defineFeatureFlags` from `@smoothbricks/lmao`.
 
 ## `defineLogSchema({ ... })`
 
@@ -24,6 +24,20 @@ const appSchema = defineLogSchema({
 });
 ```
 
+## `extendSchema(base, extension)`
+
+Composes an existing `LogSchema` (or plain field record) with additional columns, throwing on duplicate field names and
+preserving `base.library` when `base` is a `LogSchema`.
+
+```ts
+import { S, defineLogSchema, extendSchema } from '@smoothbricks/lmao';
+
+const baseSchema = defineLogSchema({ requestId: S.category() });
+const httpSchema = extendSchema(baseSchema, {
+  httpStatus: S.number(),
+  httpMethod: S.enum(['GET', 'POST']),
+});
+```
 ## Field types (`S`)
 
 | Builder                            | Type             | Notes                                                                                      |

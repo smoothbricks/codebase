@@ -86,13 +86,13 @@ describe('defineLogSchema with Sury', () => {
     }
   });
 
-  test('supports schema extension', () => {
+  test('supports schema extension via extendSchema', () => {
     const base = defineLogSchema({
       requestId: S.category(),
     });
 
-    const extended = base.extend({ duration: S.number() });
-    // extend() returns a new LogSchema instance, fields are in .fields
+    const extended = extendSchema(base, { duration: S.number() });
+    // extendSchema() returns a new LogSchema instance, fields are in .fields
     expect(extended.fields).toHaveProperty('requestId');
     expect(extended.fields).toHaveProperty('duration');
   });
@@ -211,7 +211,7 @@ describe('defineLogSchema with Sury', () => {
 
     // A schema nothing tags through may use the name: defining and extending it never refuses.
     expect(logSchema._columnNames).toContain(name);
-    expect(new LogSchema({ requestId: S.category() }).extend(fields)._columnNames).toContain(name);
+    expect(extendSchema(new LogSchema({ requestId: S.category() }), fields)._columnNames).toContain(name);
     expect(Object.keys(extendSchema({ requestId: S.category() }, fields))).toContain(name);
 
     // The op context builds the setters that the name would shadow, so it refuses with the reserved-name message.
@@ -225,29 +225,33 @@ describe('defineLogSchema with Sury', () => {
   });
   //#endregion smoo/lmao!n/schema-fields
 
-  test('fluent extend API works', () => {
-    const base = new LogSchema({
-      requestId: S.category(),
-    });
+  test('extendSchema works on LogSchema instances and preserves library', () => {
+    const base = new LogSchema(
+      {
+        requestId: S.category(),
+      },
+      'http-lib',
+    );
 
-    const extended = base.extend({
+    const extended = extendSchema(base, {
       httpStatus: S.number(),
     });
 
     expect(extended.fields).toHaveProperty('requestId');
     expect(extended.fields).toHaveProperty('httpStatus');
+    expect(extended.library).toBe('http-lib');
   });
 
-  test('chained extensions work', () => {
+  test('chained extendSchema calls work', () => {
     const base = new LogSchema({
       requestId: S.category(),
     });
 
-    const withHttp = base.extend({
+    const withHttp = extendSchema(base, {
       httpStatus: S.number(),
     });
 
-    const withDb = withHttp.extend({
+    const withDb = extendSchema(withHttp, {
       dbQuery: S.text().mask('sql'),
     });
 

@@ -15,6 +15,7 @@ import {
 } from '../runtimeHint.js';
 import { S } from '../schema/builder.js';
 import { defineLogSchema } from '../schema/defineLogSchema.js';
+import { extendSchema } from '../schema/extend.js';
 import { getSpanBufferClass } from '../spanBuffer.js';
 import { createSpanContextClass } from '../spanContext.js';
 import { TestTracer } from '../tracers/TestTracer.js';
@@ -145,7 +146,7 @@ describe('startup-hoisted enum lookup metadata', () => {
 
   it('separates extended schemas while remapped plans reuse the extended schema descriptor', () => {
     const base = defineLogSchema({ operation: S.enum(['READ', 'WRITE']) });
-    const extended = base.extend({ phase: S.enum(['QUEUED', 'RUNNING', 'DONE']) });
+    const extended = extendSchema(base, { phase: S.enum(['QUEUED', 'RUNNING', 'DONE']) });
     const baseLookup = resolveEnumLookupDescriptor(base);
     const extendedLookup = resolveEnumLookupDescriptor(extended);
 
