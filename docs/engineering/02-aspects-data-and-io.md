@@ -11,6 +11,21 @@ option bags, and unbranded `Map<string, ...>` keys:
 - **Single-boundary ingress & direct uniform keys:** Unvalidated inputs parse once at the boundary; hand-rolled
   narrowing helpers (`isRecord`, `asObj`, `asStr`) and re-hashing or hex-roundtripping already-uniform cryptographic
   digests are banned.
+- **Compiler-owned typed-AST lint passes retiring ESLint + `eslint-stdout`:** Formatting belongs to `tidy`, while ESLint
+  and `eslint-stdout` retire onto typed-AST compiler lint passes that run directly on the typechecked AST across `src/`,
+  `tooling/`, and `*.test.ts`. Four hard anti-slop rules are enforced mechanically everywhere:
+  1. **Closed concrete schemas only:** Ban `any`, `Record<string, any>`, `Record<string, unknown>`,
+     `Readonly<Record<string, unknown>>`, open index signatures (`{ [k: string]: any | unknown }`), and
+     `Map<string, any | unknown>`; declare closed concrete schemas instead.
+  2. **No hand-rolled typeguards or property probing:** Ban hand-written `x is T` / `asserts x is T` typeguards outside
+     proven Aspect/schema mints, and ban manual narrowing helpers (`isRecord`, `isPlainRecord`, `asRecord`, `asObj`,
+     `asStr`, `reqStr`, `optStr`, and `typeof x === 'object' && x !== null` property probing).
+  3. **No open-typed Typia boundaries:** Refuse `typia.is<T>`, `typia.createIs<T>`, `typia.assert<T>`,
+     `typia.validate<T>`, and `typia.json.*<T>` whenever `T` is or contains `any`, `unknown`,
+     `Record<string, any | unknown>`, or an open index signature.
+  4. **No bare domain primitives:** Reject bare `string`, `number`, or `Uint8Array` for paths, digests, IDs, ports,
+     durations, byte counts, tokens, or URLs on exported boundaries, persistent records, class fields, and collection
+     keys.
 
 ## 2.2 Four-Class State Taxonomy: Source vs. Enriched Derivation vs. Projection vs. Cache
 
