@@ -3,8 +3,9 @@
 ## 1.1 Closed Single-Digit `1..9` Layer Taxonomy
 
 Every workspace package belongs to one single-digit layer folder under `packages/<1..9>-<layer>/<pkg>`. Upward edges
-(`toLayer > fromLayer`), layer `0`, multi-digit prefixes (`10..99`), intra-layer cycles, and imports from Layers `1..8`
-into `9-verification` are refused:
+(`toLayer > fromLayer`), layer `0`, multi-digit prefixes (`10..99`), intra-layer cycles, imports from Layers `1..8` into
+`9-verification`, and **cross-package relative imports** (`../../other-pkg/src/...` bypassing
+`package.json#dependencies` and `package.json#exports`) are refused at write, lint, and compile time:
 
 | Layer   | Folder           | Owns in SmoothBricks                                                                                                                                                                                                                              |
 | ------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
