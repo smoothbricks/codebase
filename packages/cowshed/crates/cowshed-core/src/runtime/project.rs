@@ -7381,7 +7381,7 @@ self.finish_retire_intent(&workspace).await?;
         mount: &Path,
     ) -> Result<Vec<crate::capabilities::RelPath>> {
         if let Some(targets) = self.current_mbx_targets(mount).await? {
-            return Ok(targets);
+            return crate::build_volume::managed_targets::with_root_target(targets);
         }
         if let Some((at, fingerprint, targets)) = self.clone_source_targets.take() {
             let checked = at.clone();
@@ -7393,11 +7393,11 @@ self.finish_retire_intent(&workspace).await?;
                 CowshedError::internal(format!("build state task failed: {error}"))
             })??;
             if at == mount && current == fingerprint {
-                return Ok(targets);
+                return crate::build_volume::managed_targets::with_root_target(targets);
             }
         }
         let (volumes, at) = (self.build_volumes()?, mount.to_owned());
-        let mut targets = crate::storage::lifecycle::dispatch_blocking(move || {
+        let targets = crate::storage::lifecycle::dispatch_blocking(move || {
             Ok::<_, CowshedError>(
                 volumes
                     .state_of(&at)?
@@ -7408,10 +7408,7 @@ self.finish_retire_intent(&workspace).await?;
         .await
         .map_err(|error| CowshedError::internal(format!("build state task failed: {error}")))??;
         let recorded = targets.len();
-        let root = crate::capabilities::RelPath::new("target")?;
-        if !targets.contains(&root) {
-            targets.push(root);
-        }
+        let targets = crate::build_volume::managed_targets::with_root_target(targets)?;
         cowshed_os::eprintln!(
             "cowshed: {} records no Cargo targets mbx manages at its current inputs; this clone \
              drops the inherited links of the {} target(s) earlier discoveries recorded and of the \

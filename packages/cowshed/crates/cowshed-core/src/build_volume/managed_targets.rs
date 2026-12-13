@@ -92,6 +92,20 @@ pub async fn drop_inherited_in(
             )
         })?
 }
+
+/// Ensure the root `target` path is always checked as a drop candidate for cloned checkouts.
+///
+/// [`drop_inherited`] unlinks a candidate only when it is a symlink to `<managed_root>/v1/<digest>`,
+/// so including `target` is safe for non-Cargo or non-mbx checkouts and prevents a fork from
+/// inheriting the source's managed root `target` link even when a prior discovery recorded a partial
+/// target list (for example after a transient root `cargo metadata` failure).
+pub fn with_root_target(mut candidates: Vec<RelPath>) -> Result<Vec<RelPath>> {
+    let root = RelPath::new("target")?;
+    if !candidates.contains(&root) {
+        candidates.push(root);
+    }
+    Ok(candidates)
+}
 /// Whether every component of `parent` under `tree_root` is a real directory: a symlinked ancestor
 /// would direct the unlink outside the clone, so such a candidate is left alone.
 fn real_directories(tree_root: &Path, parent: &Path) -> Result<bool> {
@@ -347,5 +361,24 @@ mod tests {
                 .unwrap()
                 .is_symlink()
         );
+    }
+
+    #[test]
+    fn with_root_target_appends_root_once_and_drops_inherited_root_link() {
+        let nested = vec![rel("packages/nested/target")];
+        let with_root = with_root_target(nested).unwrap();
+        assert_eq!(
+            with_root,
+            vec![rel("packages/nested/target"), rel("target")]
+        );
+        // Idempotent when `target` is already present.
+        assert_eq!(with_root_target(with_root.clone()).unwrap(), with_root);
+
+        let fixture = fixture();
+        let root_target = source_target(&fixture, &digest(7));
+        symlink(&root_target, fixture.tree.join("target")).unwrap();
+        let dropped = drop_inherited(&fixture.tree, &with_root, &fixture.managed).unwrap();
+        assert_eq!(dropped, [PathBuf::from("target")]);
+        assert!(root_target.is_dir(), "the managed payload stays");
     }
 }
