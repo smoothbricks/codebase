@@ -371,14 +371,15 @@ export async function runBoundedExec(
   // clear removes them.
   const lastWalls = directory !== null ? await readLastWalls(directory) : new Map<string, number>();
   const phases = options.nativeTest === undefined ? options : nativeTestPhases(options);
+  const exclusive = options.exclusive === true;
   return runUntilNotKilledForMemory(
     (alone) =>
       runCommand(phases, context, killer, tempVolume, inherited, captureDiagnostics, owner, queueHost, cpuReader, {
         lastPeak,
         lastWalls,
-        alone,
+        alone: alone || exclusive,
       }),
-    inherited !== null,
+    inherited !== null && !exclusive,
     context.record?.task.id,
   );
 }

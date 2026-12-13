@@ -102,6 +102,11 @@ export interface BoundedExecCommand {
    * `BOUNDED_EXEC_CPU_POOL`.
    */
   parallelism?: number;
+  /**
+   * Run this task alone in its parent CPU pool (draining sibling leases before starting and holding exclusivity
+   * until exit). Intended for dedicated wall-clock benchmark targets so they run on an uncontested host.
+   */
+  exclusive?: boolean;
   forwardAllArgs?: boolean;
   args?: string | string[];
   __unparsed__?: string[];

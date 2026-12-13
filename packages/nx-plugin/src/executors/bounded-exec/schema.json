@@ -86,6 +86,11 @@
       "minimum": 1,
       "description": "Requested threads or processes before inherited runner ceilings: positive NEXTEST_TEST_THREADS and CARGO_BUILD_JOBS cap their respective runners, and configured counts may only lower an inherited ceiling. Omit to let the command decide (nextest and cargo one per core, `bun test --parallel=N` N, anything else one). Runner concurrency is min(bounded request, tokens its parent CPU pool grants); the actual held grant reaches the command as BOUNDED_EXEC_CPU_TOKENS (and bounds child compilers/runtimes via CARGO_BUILD_JOBS, GOMAXPROCS, RAYON_NUM_THREADS, TOKIO_WORKER_THREADS, RUST_TEST_THREADS, and NEXTEST_TEST_THREADS on reserved/process leaves), with its sub-pool in BOUNDED_EXEC_CPU_POOL."
     },
+    "exclusive": {
+      "type": "boolean",
+      "default": false,
+      "description": "Run this task alone in its parent CPU pool (draining active sibling leases before starting and blocking sibling admission until exit). Intended for dedicated wall-clock benchmark targets."
+    },
     "forwardAllArgs": {
       "type": "boolean",
       "default": true,

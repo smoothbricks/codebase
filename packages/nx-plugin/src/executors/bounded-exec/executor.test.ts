@@ -4035,6 +4035,34 @@ const arrive = (test) => new Promise((resolve, reject) => {
     expect(result.terminalOutput).toContain(`status=ok tokens=2/${nextestWant} runner=nextest memory=4 charged=8`);
   });
 
+  describe('exclusive quiet-tail execution', () => {
+    it('asks the parent CPU pool for alone=true on the first run when exclusive is set', async () => {
+      const workspace = await createWorkspace();
+      const pool = await fakePool();
+      try {
+        const result = await runBoundedExec(
+          {
+            command: 'echo quiet-bench',
+            exclusive: true,
+            timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
+          },
+          {
+            ...workspace.context,
+            record: { task: { id: 'app:bench', hash: null }, directory: join(workspace.root, 'bench') },
+          },
+          createProcessTreeKiller(),
+          null,
+          pool.inherited,
+        );
+        expect(result.success).toBe(true);
+        expect(result.terminalOutput).toContain('quiet-bench');
+        expect(pool.requests.map((request) => request.alone)).toEqual([true]);
+      } finally {
+        await pool.close();
+      }
+    });
+  });
+
   describe('a command the kernel killed', () => {
     const task = { id: 'app:test', hash: null };
 
