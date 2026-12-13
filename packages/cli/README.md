@@ -1248,9 +1248,13 @@ must stay synchronized with those comments. Composite action internals do not ch
 
 Only CI's Build invocation enables `NX_VERBOSE_LOGGING=true`, so Nx prints the underlying project-graph exception
 instead of only its generic title; target selection, status/step links, daemon choice and cache behavior are unchanged.
-Before cleanup, the existing trace artifact upload also retains the current workspace-data `project-graph.json` and
-`d/daemon.log` when present on a failed job, honoring `NX_WORKSPACE_DATA_DIRECTORY`. These are diagnostic records, not a
-successful build or a freshness verdict.
+Before cleanup, CI uploads every package's lmao trace DB as the `trace-results-<run id>` artifact, kept 5 days, only
+when the job failed or debug logging was asked for (a re-run with debug logging, or the `ACTIONS_STEP_DEBUG` variable):
+`actions/upload-artifact` stores in GitHub's artifact storage even from self-hosted runners, and that storage counts
+against the plan's quota for as long as an artifact is kept. The step continues on error, so a refused upload never
+fails the run it describes; the publish workflow's failure-only upload does the same. On a failed job the upload also
+retains the current workspace-data `project-graph.json` and `d/daemon.log` when present, honoring
+`NX_WORKSPACE_DATA_DIRECTORY`. These are diagnostic records, not a successful build or a freshness verdict.
 
 Managed CI setup is split across local composite actions:
 
