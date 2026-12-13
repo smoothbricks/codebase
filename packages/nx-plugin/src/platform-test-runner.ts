@@ -712,7 +712,7 @@ export async function runPlatformTestManifest(
       const cwd = path.resolve(options.workspaceRoot, tsTest.cwd);
       const testEnv: NodeJS.ProcessEnv = { ...baseEnv, ...tsTest.env };
       log(`[platform-test-runner] ts-test ${id} (${tsTest.cwd}): ${tsTest.command}`);
-      const res = await execCommand('bash', ['-lc', tsTest.command], {
+      const res = await execCommand('bash', ['-c', tsTest.command], {
         cwd,
         env: testEnv,
         captureOutput: false,
