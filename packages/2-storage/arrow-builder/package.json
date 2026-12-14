@@ -53,6 +53,25 @@
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
         }
+      },
+      "bench": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": false,
+        "metadata": {
+          "ungated": {
+            "kind": "bench"
+          }
+        },
+        "dependsOn": [
+          "build"
+        ],
+        "options": {
+          "command": "bun run benchmarks/apache-vs-flechette.bench.ts",
+          "cwd": "{projectRoot}",
+          "exclusive": true,
+          "timeoutMs": 600000,
+          "killAfterMs": 10000
+        }
       }
     },
     "tags": [

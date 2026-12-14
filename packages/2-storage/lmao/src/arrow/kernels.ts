@@ -7,7 +7,7 @@
 //   annotations erased at runtime, not checked guarantees; runtime boundary guards
 //   (`isArenaMetaSlab`, `isArrowFileEnvelope`, `isPow2BucketTable`) enforce admission at cold boundaries.
 // - What is checked: the 16 standalone kernels `scripts/build-wasm.mjs` exports compile under
-//   scriptc's `static-only` tier into a WASM32 module with zero imports (`dist/kernels.wasm`), so
+//   scriptc's `static-only` tier into a WASM32 module with zero imports (`dist/wasm/kernels.wasm`), so
 //   they have no allocator to call, and the parity test compares each one with its TypeScript form.
 // - Zero `node:*` imports.
 

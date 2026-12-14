@@ -1079,8 +1079,8 @@ describe('scriptc/WASM32 scalar kernels (WebAssembly.instantiate)', () => {
     }
   });
 
-  test('instantiates dist/kernels.wasm (no skip) and matches TypeScript kernels 100%', async () => {
-    const wasmPath = join(PACKAGE_ROOT, 'dist', 'kernels.wasm');
+  test('instantiates dist/wasm/kernels.wasm (no skip) and matches TypeScript kernels 100%', async () => {
+    const wasmPath = join(PACKAGE_ROOT, 'dist', 'wasm', 'kernels.wasm');
     expect(existsSync(wasmPath)).toBe(true);
 
     const raw = readFileSync(wasmPath);
@@ -1109,7 +1109,7 @@ describe('scriptc/WASM32 scalar kernels (WebAssembly.instantiate)', () => {
   });
 
   test('caches compiled WebAssembly.Module by content digest and rejects wrong-arity / non-numeric exports', async () => {
-    const wasmPath = join(PACKAGE_ROOT, 'dist', 'kernels.wasm');
+    const wasmPath = join(PACKAGE_ROOT, 'dist', 'wasm', 'kernels.wasm');
     expect(existsSync(wasmPath)).toBe(true);
     const raw = readFileSync(wasmPath);
     const copy1 = new Uint8Array(raw.byteLength);
@@ -2020,7 +2020,7 @@ describe('arena phase claims (startup slabs, warmed entry write, overflow/slow p
 
 describe('scriptc/WASM32 kernels match the TypeScript kernels on all 16 exports', () => {
   test('every compiled function export agrees with its TypeScript kernel on results and on written memory', async () => {
-    const raw = readFileSync(join(PACKAGE_ROOT, 'dist', 'kernels.wasm'));
+    const raw = readFileSync(join(PACKAGE_ROOT, 'dist', 'wasm', 'kernels.wasm'));
     const bytes = new Uint8Array(raw.byteLength);
     bytes.set(raw);
     const loaded = await instantiateWasmKernels(bytes);

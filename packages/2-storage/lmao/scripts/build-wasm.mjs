@@ -1,32 +1,33 @@
 #!/usr/bin/env node
 // Reproducible `scriptc` WASM32 builder for `@smoothbricks/lmao/arrow` hot kernels.
 //
-// Compiles `packages/lmao/src/arrow/kernels.ts` with the devenv-pinned SmoothBricks
+// Compiles `packages/2-storage/lmao/src/arrow/kernels.ts` with the devenv-pinned SmoothBricks
 // `scriptc` fork (`SCRIPTC_TARGET=wasm32-wasi --tier static-only --keep-exports --emit obj`)
 // and links all 16 standalone kernels with `wasm-ld --no-entry --gc-sections` into a
-// zero-import WebAssembly 1.0 binary (`dist/kernels.wasm`).
+// zero-import WebAssembly 1.0 binary (`dist/wasm/kernels.wasm`).
 //
 // `scriptc` (the flake pinned in devenv) and `zig` (whose bundled lld is `zig wasm-ld`) are the
 // ones the devenv shell puts on PATH. The `kernels-wasm` Nx target keys them the way every other
 // target keys devenv-provided tools: the `cargoToolchain` named input.
 //
 // Usage:
-//   node scripts/build-wasm.mjs [--out dist/kernels.wasm]
+//   node scripts/build-wasm.mjs [--out dist/wasm/kernels.wasm]
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 const packageRoot = resolve(import.meta.dirname, '..');
+const workspaceRoot = resolve(packageRoot, '..', '..', '..');
 const entryPath = join(packageRoot, 'src', 'arrow', 'kernels.ts');
 
 const outArgIdx = process.argv.indexOf('--out');
 const outPath =
   outArgIdx >= 0 && process.argv[outArgIdx + 1]
     ? resolve(packageRoot, process.argv[outArgIdx + 1])
-    : join(packageRoot, 'dist', 'kernels.wasm');
+    : join(packageRoot, 'dist', 'wasm', 'kernels.wasm');
 
 const EXPORTED_KERNELS = [
   'align8Kernel',
@@ -56,7 +57,11 @@ try {
     'scriptc',
     ['build', entryPath, '--tier', 'static-only', '--keep-exports', '--emit', 'obj', '-o', objPath],
     {
-      env: { ...process.env, SCRIPTC_TARGET: 'wasm32-wasi' },
+      env: {
+        ...process.env,
+        SCRIPTC_TARGET: 'wasm32-wasi',
+        SCRIPTC_CODEGEN_SERVER: process.env.SCRIPTC_CODEGEN_SERVER ?? '0',
+      },
       stdio: 'pipe',
     },
   );
@@ -103,8 +108,28 @@ try {
     throw new Error('Generated scriptc WASM32 binary failed scalar self-check assertions');
   }
 
-  mkdirSync(dirname(outPath), { recursive: true });
+  const outDir = dirname(outPath);
+  mkdirSync(outDir, { recursive: true });
   writeFileSync(outPath, wasmBytes);
+
+  // Record every source file this build reads into .build-inputs.json beside kernels.wasm so developer links judge the
+  // artifact by content (specs/cli/01_workspace_reconciliation.md, "Declared developer link pins").
+  const recorded = spawnSync(
+    process.execPath,
+    [
+      join(workspaceRoot, 'packages', '4-devtools', 'build-inputs', 'dist', 'ts', 'bin', 'smoo-nx-build-inputs.js'),
+      '--input',
+      import.meta.filename,
+      '--input',
+      entryPath,
+      '--output',
+      outDir,
+    ],
+    { stdio: ['ignore', 'inherit', 'inherit'] },
+  );
+  if (recorded.status !== 0) {
+    throw new Error(`could not record the inputs of ${outDir} (smoo-nx-build-inputs exited ${recorded.status})`);
+  }
 
   const sha256 = createHash('sha256').update(wasmBytes).digest('hex');
   console.log(

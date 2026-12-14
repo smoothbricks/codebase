@@ -211,16 +211,25 @@
         "executor": "nx:run-commands",
         "cache": true,
         "dependsOn": [
-          "^build"
+          "^build",
+          {
+            "projects": [
+              "build-inputs"
+            ],
+            "target": "build"
+          }
         ],
         "inputs": [
+          "{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.ts",
+          "!{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.test.ts",
           "{projectRoot}/scripts/build-wasm.mjs",
           "{projectRoot}/src/arrow/kernels.ts",
           "^production",
           "cargoToolchain"
         ],
         "outputs": [
-          "{projectRoot}/dist/kernels.wasm"
+          "{projectRoot}/dist/wasm/kernels.wasm",
+          "{projectRoot}/dist/wasm/.build-inputs.json"
         ],
         "options": {
           "command": "node scripts/build-wasm.mjs",
@@ -331,6 +340,25 @@
           "command": "bun test --timeout=0",
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "bench": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": false,
+        "metadata": {
+          "ungated": {
+            "kind": "bench"
+          }
+        },
+        "dependsOn": [
+          "build"
+        ],
+        "options": {
+          "command": "bun run benchmarks/log-call-path.bench.ts --quick",
+          "cwd": "{projectRoot}",
+          "exclusive": true,
+          "timeoutMs": 600000,
           "killAfterMs": 10000
         }
       },
