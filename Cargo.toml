@@ -119,15 +119,20 @@ debug = 2
 [profile.debugging.build-override]
 debug = 2
 
+# Parallel ThinLTO for native release binaries and N-API addons: fat LTO with
+# codegen-units = 1 serialized every cross-target release link onto 1 core (~33m
+# across 8 Linux/macOS targets). Keep fat LTO + codegen-units = 1 on wasm-release
+# below where binary size dominates.
 [profile.release]
-lto = true
-codegen-units = 1
+lto = "thin"
 
 # The shipped columine wasm, and nothing else, builds with this profile: it
 # compiles only wasm32 units, so it duplicates no dev or release unit. Size
 # wins everywhere except the VM and parser hot paths.
 [profile.wasm-release]
 inherits = "release"
+lto = true
+codegen-units = 1
 opt-level = "z"
 panic = "abort"
 
