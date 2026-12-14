@@ -178,6 +178,7 @@ fn start_supervisor(
         git_worktree_repository: None,
         main_mount: None,
         build_volume_mount: None,
+        build_cache_read_only: None,
         repository_caches: Vec::new(),
         program_directories: Vec::new(),
         capabilities: Default::default(),
@@ -498,11 +499,8 @@ s.recv(16)
 
     // End the land's gate job on supervisor 1; supervisor 2 restores all withdrawn token bytes.
     gate_w.write_all(b"go\n").await.unwrap();
-    if let Err(error) = gate_w.shutdown().await
-        && error.kind() != std::io::ErrorKind::NotConnected
-    {
-        panic!("shutdown gate stdin socket: {error}");
-    }
+    drop(gate_r);
+    drop(gate_w);
     let ended = within_silence("gate exit", sup_gate.wait(gate_job))
         .await
         .unwrap();

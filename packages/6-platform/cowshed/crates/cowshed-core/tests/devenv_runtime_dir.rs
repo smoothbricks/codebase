@@ -121,6 +121,7 @@ fn workspace(root: &Path, port_base: u16) -> SandboxConfig {
         git_worktree_repository: None,
         main_mount: None,
         build_volume_mount: None,
+        build_cache_read_only: None,
         repository_caches: Vec::new(),
         program_directories,
         capabilities: Default::default(),

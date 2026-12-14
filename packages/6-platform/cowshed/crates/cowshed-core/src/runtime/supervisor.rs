@@ -415,6 +415,7 @@ impl Default for WorkspaceSupervisorConfig {
                 git_worktree_repository: None,
                 main_mount: None,
                 build_volume_mount: None,
+                build_cache_read_only: None,
                 repository_caches: Vec::new(),
                 program_directories: Vec::new(),
                 capabilities: Default::default(),
@@ -2012,12 +2013,14 @@ fn private_environment_error(error: io::Error) -> CowshedError {
 
 /// Points [`sandbox_runtime_link`] at the runtime dir. Host-side, before the child spawns;
 /// idempotent.
+#[cfg(all(test, target_os = "macos"))]
 async fn link_runtime_dir(sandbox: &SandboxConfig, runtime_dir: &Path) -> Result<()> {
     point_runtime_link(&sandbox_runtime_link(sandbox), runtime_dir).await
 }
 
 /// [`point_runtime_link_blocking`] on the blocking pool, so the actor awaits it with its thread
 /// free (`off_actor`).
+#[cfg(test)]
 async fn point_runtime_link(link: &Path, runtime_dir: &Path) -> Result<()> {
     let (link, runtime_dir) = (link.to_owned(), runtime_dir.to_owned());
     off_actor::run(move || point_runtime_link_blocking(&link, &runtime_dir)).await
@@ -2590,16 +2593,6 @@ pub(super) async fn sandbox_environment(
     host_job_path: &HostJobPath,
 ) -> Result<SandboxEnvironment> {
     let private_root = sandbox.workspace_mount.join(".cowshed");
-    // This directory contains controller-published credentials and Git policy. Reject an
-    // inherited symlink before any host-side preparation writes through it.
-    crate::storage::verify_no_symlinks(&sandbox.workspace_mount, &private_root).map_err(
-        |error| {
-            CowshedError::integrity(
-                format!("unsafe workspace metadata directory: {error}"),
-                "repair the workspace metadata directory and reattach",
-            )
-        },
-    )?;
     // direnv approval and tool state use the already-authorized exec-temp
     // carve-back for read-only jobs, not a new workspace-wide write grant.
     let environment_root = match sandbox.mode {
@@ -2615,52 +2608,123 @@ pub(super) async fn sandbox_environment(
     let runtime_link = sandbox_runtime_link(sandbox);
     let shared_runtime = shared_daemon_runtime_dir(sandbox);
     let shared_alias = shared_daemon_runtime_link(sandbox);
-    let environment = prepare_private_environment(
-        &sandbox.workspace_mount,
-        environment_root,
-        Some((&shared_alias, &shared_runtime)),
-        &sandbox.capabilities.contribution,
-    )?;
-    // TMPDIR must exist even when read-write environment state lives elsewhere.
-    if sandbox.mode == crate::sandbox::RunSandboxMode::ReadWrite {
-        AnchoredDirectory::create(&sandbox.exec_temp_dir).map_err(private_environment_error)?;
-    }
-    let token_path = sandbox
-        .workspace_mount
-        .join(crate::workspace_credentials::WORKSPACE_TOKEN_PATH);
-    let encoded_token = tokio::fs::read_to_string(&token_path)
-        .await
-        .map_err(|error| {
-            CowshedError::integrity(
-                format!(
-                    "cannot read workspace token {}: {error}",
-                    token_path.display()
-                ),
-                "reattach the workspace to mint fresh credentials",
+
+    // Batch every host-side filesystem read, directory setup, runtime link update and client
+    // wiring publication into one blocking segment rather than hopping the blocking pool per call.
+    let prepared = {
+        let sandbox = sandbox.clone();
+        let host_job_path = host_job_path.clone();
+        let private_root = private_root.clone();
+        let environment_root = environment_root.to_path_buf();
+        let private_runtime = private_runtime.clone();
+        let runtime_link = runtime_link.clone();
+        let shared_runtime = shared_runtime.clone();
+        let shared_alias = shared_alias.clone();
+        off_actor::run(move || {
+            // This directory contains controller-published credentials and Git policy. Reject an
+            // inherited symlink before any host-side preparation writes through it.
+            crate::storage::verify_no_symlinks(&sandbox.workspace_mount, &private_root).map_err(
+                |error| {
+                    CowshedError::integrity(
+                        format!("unsafe workspace metadata directory: {error}"),
+                        "repair the workspace metadata directory and reattach",
+                    )
+                },
+            )?;
+            let environment = prepare_private_environment(
+                &sandbox.workspace_mount,
+                &environment_root,
+                Some((&shared_alias, &shared_runtime)),
+                &sandbox.capabilities.contribution,
+            )?;
+            // TMPDIR must exist even when read-write environment state lives elsewhere.
+            if sandbox.mode == crate::sandbox::RunSandboxMode::ReadWrite {
+                AnchoredDirectory::create(&sandbox.exec_temp_dir)
+                    .map_err(private_environment_error)?;
+            }
+            let token_path = sandbox
+                .workspace_mount
+                .join(crate::workspace_credentials::WORKSPACE_TOKEN_PATH);
+            let encoded_token = std::fs::read_to_string(&token_path).map_err(|error| {
+                CowshedError::integrity(
+                    format!(
+                        "cannot read workspace token {}: {error}",
+                        token_path.display()
+                    ),
+                    "reattach the workspace to mint fresh credentials",
+                )
+            })?;
+            let workspace_token = WorkspaceToken::parse(encoded_token.trim()).map_err(|error| {
+                CowshedError::integrity(
+                    format!(
+                        "workspace token is malformed at {}: {error}",
+                        token_path.display()
+                    ),
+                    "reattach the workspace to mint fresh credentials",
+                )
+            })?;
+            point_runtime_link_blocking(&runtime_link, &private_runtime)?;
+            if names_runtime_alias(&sandbox.capabilities.contribution, &shared_alias) {
+                point_runtime_link_blocking(&shared_alias, &shared_runtime)?;
+            }
+            // Identity is the workspace's own published file or nothing at all. A workspace minted
+            // before capture existed keeps the empty device and fails an authorless commit loudly,
+            // rather than silently borrowing whatever the controller's user happens to be.
+            let git_identity = crate::git::workspace_git_identity_config(&sandbox.workspace_mount)?;
+            let path = bootstrap_path(&sandbox, &host_job_path)?;
+            let build_cache = crate::storage::bootstrap::native::provisioned_build_cache();
+            let nx_remote_cache_mode = sandbox.nx_remote_cache_mode()?;
+            // Publish the public workspace CA plus platform roots before any child runs.
+            let anchor = sandbox
+                .workspace_mount
+                .join(crate::workspace_credentials::CA_CERTIFICATE_PATH);
+            let workspace_ca = match std::fs::read(&anchor) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    return Err(CowshedError::integrity(
+                        format!("cannot read workspace CA {}: {error}", anchor.display()),
+                        "reattach the workspace to mint fresh credentials",
+                    ));
+                }
+            };
+            let system_bundle = match &workspace_ca {
+                Some(_) => crate::workspace_clients::system_trust_bundle().map_err(|error| {
+                    CowshedError::environment_missing(
+                        format!(
+                            "cannot read the platform trust bundle {}: {error}",
+                            crate::workspace_clients::SYSTEM_TRUST_BUNDLE
+                        ),
+                        "restore the platform CA bundle, then retry cowshed exec",
+                    )
+                })?,
+                None => Vec::new(),
+            };
+            crate::workspace_clients::publish_client_wiring(
+                &environment,
+                &crate::workspace_clients::ClientWiring {
+                    workspace_ca: workspace_ca.as_deref(),
+                    system_bundle: &system_bundle,
+                },
             )
-        })?;
-    let workspace_token = WorkspaceToken::parse(encoded_token.trim()).map_err(|error| {
-        CowshedError::integrity(
-            format!(
-                "workspace token is malformed at {}: {error}",
-                token_path.display()
-            ),
-            "reattach the workspace to mint fresh credentials",
-        )
-    })?;
-    link_runtime_dir(sandbox, &private_runtime).await?;
-    if names_runtime_alias(&sandbox.capabilities.contribution, &shared_alias) {
-        point_runtime_link(&shared_alias, &shared_runtime).await?;
-    }
+            .map_err(private_environment_error)?;
+            Ok((
+                workspace_token,
+                git_identity,
+                path,
+                build_cache,
+                nx_remote_cache_mode,
+                workspace_ca.is_some(),
+            ))
+        })
+        .await?
+    };
+    let (workspace_token, git_identity, path, build_cache, nx_remote_cache_mode, has_workspace_ca) =
+        prepared;
     // Host-side preparation: adopted bindings are controller metadata, not child-readable
     // files. The Git directory probe runs under the narrower GitDiscovery child profile.
     // Read again only when the store's routes or the grants moved (workspace_git_fetch).
     let git_fetch_config = crate::workspace_git_fetch::refresh_git_fetch_config(sandbox).await?;
-    // Identity is the workspace's own published file or nothing at all. A workspace minted
-    // before capture existed keeps the empty device and fails an authorless commit loudly,
-    // rather than silently borrowing whatever the controller's user happens to be.
-    let git_identity = crate::git::workspace_git_identity_config(&sandbox.workspace_mount)?;
-    let path = bootstrap_path(sandbox, host_job_path)?;
     // What the workspace records: a block's base is its gateway and the block is exported; a
     // workspace with none names its launch's connector and exports no port variable.
     let gateway =
@@ -2702,14 +2766,14 @@ pub(super) async fn sandbox_environment(
     // it, and `.cowshed/workspace.json` marks a workspace. A caller's stale value (a host shell
     // that sourced an older `.cowshed/env`) is withheld, not forwarded.
     withheld.push(WORKSPACE_TOKEN_ENV);
-    match crate::storage::bootstrap::native::provisioned_build_cache() {
+    match build_cache {
         Some(root) => own(
             crate::workspace_environment::BUILD_CACHE_ENV,
             root.as_os_str(),
         ),
         None => withheld.push(crate::workspace_environment::BUILD_CACHE_ENV),
     }
-    match sandbox.nx_remote_cache_mode()? {
+    match nx_remote_cache_mode {
         crate::storage::bootstrap::NxRemoteCacheMode::Builtin => {
             if sandbox
                 .capabilities
@@ -2765,42 +2829,8 @@ pub(super) async fn sandbox_environment(
         }
     }
     let mut defaults = BTreeMap::new();
-    // Publish the public workspace CA plus platform roots before any child runs.
-    let anchor = sandbox
-        .workspace_mount
-        .join(crate::workspace_credentials::CA_CERTIFICATE_PATH);
-    let workspace_ca = match tokio::fs::read(&anchor).await {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(CowshedError::integrity(
-                format!("cannot read workspace CA {}: {error}", anchor.display()),
-                "reattach the workspace to mint fresh credentials",
-            ));
-        }
-    };
-    let system_bundle = match &workspace_ca {
-        Some(_) => crate::workspace_clients::system_trust_bundle().map_err(|error| {
-            CowshedError::environment_missing(
-                format!(
-                    "cannot read the platform trust bundle {}: {error}",
-                    crate::workspace_clients::SYSTEM_TRUST_BUNDLE
-                ),
-                "restore the platform CA bundle, then retry cowshed exec",
-            )
-        })?,
-        None => Vec::new(),
-    };
-    crate::workspace_clients::publish_client_wiring(
-        &environment,
-        &crate::workspace_clients::ClientWiring {
-            workspace_ca: workspace_ca.as_deref(),
-            system_bundle: &system_bundle,
-        },
-    )
-    .map_err(private_environment_error)?;
     let mut appended = BTreeMap::new();
-    if workspace_ca.is_some() {
+    if has_workspace_ca {
         let bundle = environment_root.join(
             crate::workspace_clients::TRUST_BUNDLE_NAME
                 .to_str()
@@ -11828,6 +11858,7 @@ mod workspace_toolchain_tests {
             git_worktree_repository: None,
             main_mount: None,
             build_volume_mount: None,
+            build_cache_read_only: None,
             repository_caches: Vec::new(),
             capabilities: Default::default(),
         }

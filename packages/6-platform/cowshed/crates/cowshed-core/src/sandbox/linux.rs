@@ -329,6 +329,14 @@ fn compile(
             &policy_and_secrets,
         )?;
     }
+    if !git && let Some(build_cache) = &config.build_cache_read_only {
+        rules.admit(
+            build_cache,
+            Scope::Subtree,
+            Access::Read,
+            &policy_and_secrets,
+        )?;
+    }
     let contribution = &config.capabilities.contribution;
     for cache in &contribution.shared_caches {
         if let Some(access) = granted(cache.access) {
@@ -991,6 +999,64 @@ mod tests {
                 deny: PathBuf::from("/private/cowshed"),
             })
         );
+    }
+
+    #[test]
+    fn external_runner_build_cache_is_admitted_read_only_for_workspace_roles_only() {
+        let build_cache = PathBuf::from(crate::storage::host_config::BUILD_CACHE_MOUNTPOINT);
+        let mbx_store = build_cache.join("mbx");
+        let mut sandbox = with_contribution(
+            vec![grant(
+                mbx_store.to_str().unwrap(),
+                GrantScope::Subtree,
+                GrantAccess::ReadWrite,
+            )],
+            &[],
+        );
+        sandbox.build_cache_read_only = Some(build_cache.clone());
+        validate_sandbox_config(&sandbox).unwrap();
+
+        for role in [
+            SandboxProfileRole::ExecutedChild,
+            SandboxProfileRole::TrustedSupervisor,
+        ] {
+            let profile = compiled(&sandbox, role);
+            assert_eq!(
+                at(&profile, build_cache.to_str().unwrap()),
+                [(Scope::Subtree, Access::Read)],
+                "{role:?} must mount build-cache CAS read-only"
+            );
+            assert_eq!(
+                at(&profile, mbx_store.to_str().unwrap()),
+                [(Scope::Subtree, Access::ReadWrite)],
+                "{role:?} keeps mbx read-write"
+            );
+            assert!(!covered(&profile, "/private/cowshed/store"));
+        }
+
+        for role in [
+            SandboxProfileRole::GitDiscovery,
+            SandboxProfileRole::GitDiscoveryGitOnly,
+        ] {
+            let profile = compiled(&sandbox, role);
+            assert!(
+                at(&profile, build_cache.to_str().unwrap()).is_empty(),
+                "{role:?} must not mount build-cache CAS"
+            );
+        }
+
+        for forbidden in ["/private/cowshed", "/private/cowshed/store"] {
+            let mut bad = config(RunSandboxMode::ReadWrite);
+            bad.build_cache_read_only = Some(PathBuf::from(forbidden));
+            assert_eq!(
+                validate_sandbox_config(&bad),
+                Err(SandboxError::GrantIntersectsDeny {
+                    grant: PathBuf::from(forbidden),
+                    deny: PathBuf::from("/private/cowshed"),
+                }),
+                "{forbidden}"
+            );
+        }
     }
 
     #[test]

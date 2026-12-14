@@ -427,6 +427,16 @@ pub(super) fn render(
             ),
         );
     }
+    if !matches!(
+        role,
+        SandboxProfileRole::GitDiscovery | SandboxProfileRole::GitDiscoveryGitOnly
+    ) && let Some(build_cache) = &config.build_cache_read_only
+    {
+        for ancestor in build_cache.ancestors().skip(1) {
+            push_literal_rule(&mut profile, "allow file-read-metadata", ancestor)?;
+        }
+        push_subpath_rule(&mut profile, "allow file-read*", build_cache)?;
+    }
     // Every tool-specific authority is a detected capability's contribution (15_capabilities.md):
     // its shared caches with their access where the host keeps them, their ancestors beneath HOME
     // metadata only, and its exact grants. Configuration, credentials and binaries a tool keeps

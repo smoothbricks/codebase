@@ -200,6 +200,11 @@ pub struct SandboxConfig {
     /// from a repository-controlled symlink while rendering policy; the controller resolves
     /// the checkout's current owned volume through its validated project layout.
     pub build_volume_mount: Option<PathBuf>,
+    /// Controller-selected shared build-cache volume root mounted read-only for external
+    /// task-runner content-addressed caches (CAS), never a user grant. Only non-GitDiscovery
+    /// workspace roles receive this read-only subtree; writable subtrees on the same volume
+    /// (such as `mbx/`) are granted separately by their capability.
+    pub build_cache_read_only: Option<PathBuf>,
     /// `[caches] home` from main's `.cowshed.toml`: HOME-relative directories the repository's
     /// own tooling caches into, shared read-write into every sandbox of the project. Never a
     /// workspace's copy of the file.
@@ -266,6 +271,7 @@ impl SandboxConfig {
             git_worktree_repository: self.git_worktree_repository.clone(),
             main_mount: self.main_mount.clone(),
             build_volume_mount: self.build_volume_mount.clone(),
+            build_cache_read_only: self.build_cache_read_only.clone(),
             repository_caches: self.repository_caches.clone(),
             program_directories: self.program_directories.clone(),
             capabilities,
@@ -409,6 +415,11 @@ pub fn workspace_sandbox(workspace: WorkspaceSandbox<'_>) -> crate::Result<Sandb
     let mut deny: Vec<PathBuf> = grants.deny.iter().chain(repository_deny).cloned().collect();
     deny.sort();
     deny.dedup();
+    let main_config = crate::storage::bootstrap::main_cowshed_config(main_mount)?;
+    let build_cache_read_only = external_runner_build_cache(
+        &main_config,
+        crate::storage::bootstrap::native::provisioned_build_cache(),
+    );
     let import_main = mount != main_mount;
     let mut config = SandboxConfig {
         home: home.to_path_buf(),
@@ -450,6 +461,7 @@ pub fn workspace_sandbox(workspace: WorkspaceSandbox<'_>) -> crate::Result<Sandb
         git_worktree_repository,
         main_mount: import_main.then(|| main_mount.to_path_buf()),
         build_volume_mount,
+        build_cache_read_only,
         repository_caches: repository_caches.to_vec(),
         program_directories: program_directories.to_vec(),
         capabilities: DetectedCapabilities::default(),
@@ -612,6 +624,21 @@ fn profile_policy(
             });
         }
     }
+    if let Some(build_cache) = &config.build_cache_read_only {
+        validate_path(build_cache)?;
+        if paths_intersect(build_cache, &config.workspace_mount) {
+            return Err(SandboxError::InvalidPath {
+                path: build_cache.clone(),
+                reason: "a read-only build cache must be outside the source workspace",
+            });
+        }
+        if paths_intersect(build_cache, &config.store_root) {
+            return Err(SandboxError::GrantIntersectsDeny {
+                grant: build_cache.clone(),
+                deny: config.store_root.clone(),
+            });
+        }
+    }
     let hard_denies = hard_denies(&config.home, &config.mount_root, &config.additional_denies)?;
     if let Some(volume) = &config.build_volume_mount
         && let Some(deny) = hard_denies.iter().find(|deny| {
@@ -626,6 +653,21 @@ fn profile_policy(
     {
         return Err(SandboxError::GrantIntersectsDeny {
             grant: volume.clone(),
+            deny: deny.as_ref().to_owned(),
+        });
+    }
+    if let Some(build_cache) = &config.build_cache_read_only
+        && let Some(deny) = hard_denies.iter().find(|deny| {
+            let boundary = deny.as_ref();
+            !platform::capability_grant_exempt_from_boundary(
+                build_cache,
+                boundary,
+                &config.additional_denies,
+            ) && paths_intersect(build_cache, boundary)
+        })
+    {
+        return Err(SandboxError::GrantIntersectsDeny {
+            grant: build_cache.clone(),
             deny: deny.as_ref().to_owned(),
         });
     }
@@ -1019,6 +1061,16 @@ fn paths_intersect(left: &Path, right: &Path) -> bool {
     left.starts_with(right) || right.starts_with(left)
 }
 
+fn external_runner_build_cache(
+    config: &crate::storage::bootstrap::CowshedConfig,
+    provisioned: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let external = config.nx_remote_cache()
+        == crate::storage::bootstrap::NxRemoteCacheMode::External
+        || config.nx_daemon_mode() == crate::storage::bootstrap::NxDaemonMode::External;
+    external.then_some(provisioned).flatten()
+}
+
 fn is_build_volume_mount(mount_root: &Path, volume: &Path) -> bool {
     volume.strip_prefix(mount_root).is_ok_and(|relative| {
         relative.starts_with(".build")
@@ -1158,6 +1210,7 @@ pub(crate) mod tests {
             git_worktree_repository: None,
             main_mount: None,
             build_volume_mount: None,
+            build_cache_read_only: None,
             repository_caches: Vec::new(),
             program_directories: Vec::new(),
             capabilities: DetectedCapabilities::default(),
@@ -2737,6 +2790,125 @@ if ({writable}) {{
             })
             .collect();
         config
+    }
+
+    #[test]
+    fn external_runner_build_cache_enables_only_when_external_and_provisioned() {
+        let cache = PathBuf::from(crate::storage::host_config::BUILD_CACHE_MOUNTPOINT);
+        let builtin = crate::storage::bootstrap::parse_cowshed_config("").unwrap();
+        let external_cache =
+            crate::storage::bootstrap::parse_cowshed_config("[nx]\nremote_cache = \"external\"\n")
+                .unwrap();
+        let external_daemon =
+            crate::storage::bootstrap::parse_cowshed_config("[nx]\ndaemon = \"external\"\n")
+                .unwrap();
+
+        assert_eq!(
+            external_runner_build_cache(&builtin, Some(cache.clone())),
+            None
+        );
+        assert_eq!(external_runner_build_cache(&external_cache, None), None);
+        assert_eq!(
+            external_runner_build_cache(&external_cache, Some(cache.clone())),
+            Some(cache.clone())
+        );
+        assert_eq!(
+            external_runner_build_cache(&external_daemon, Some(cache.clone())),
+            Some(cache.clone())
+        );
+
+        let mut valid = config(RunSandboxMode::ReadWrite);
+        valid.build_cache_read_only = Some(cache.clone());
+        validate_sandbox_config(&valid).unwrap();
+        assert_eq!(
+            valid
+                .with_capabilities(DetectedCapabilities::default())
+                .build_cache_read_only,
+            Some(cache)
+        );
+
+        let mut intersects_store = config(RunSandboxMode::ReadWrite);
+        intersects_store.build_cache_read_only = Some(intersects_store.store_root.join("cas"));
+        assert_eq!(
+            validate_sandbox_config(&intersects_store),
+            Err(SandboxError::GrantIntersectsDeny {
+                grant: intersects_store.store_root.join("cas"),
+                deny: intersects_store.store_root.clone(),
+            })
+        );
+
+        let mut intersects_secret = config(RunSandboxMode::ReadWrite);
+        intersects_secret.build_cache_read_only = Some(PathBuf::from("/Users/tester/.ssh/cas"));
+        assert_eq!(
+            validate_sandbox_config(&intersects_secret),
+            Err(SandboxError::GrantIntersectsDeny {
+                grant: PathBuf::from("/Users/tester/.ssh/cas"),
+                deny: PathBuf::from("/Users/tester/.ssh"),
+            })
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_mounts_external_runner_build_cache_read_only_for_workspace_roles_only() {
+        let build_cache = PathBuf::from(crate::storage::host_config::BUILD_CACHE_MOUNTPOINT);
+        let mbx_store = build_cache.join("mbx");
+        let mut sandbox = with_contribution(
+            vec![grant(
+                mbx_store.to_str().unwrap(),
+                GrantScope::Subtree,
+                GrantAccess::ReadWrite,
+            )],
+            &[],
+        );
+        sandbox.build_cache_read_only = Some(build_cache.clone());
+        let expected_read = format!("(allow file-read* (subpath \"{}\"))", build_cache.display());
+        let forbidden_write = format!(
+            "(allow file-read* file-write* (subpath \"{}\"))",
+            build_cache.display()
+        );
+        let expected_mbx_write = format!(
+            "(allow file-read* file-write* (subpath \"{}\"))",
+            mbx_store.display()
+        );
+        let expected_parent_meta = format!(
+            "(allow file-read-metadata (literal \"{}\"))",
+            build_cache.parent().unwrap().display()
+        );
+
+        for role in [
+            SandboxProfileRole::ExecutedChild,
+            SandboxProfileRole::TrustedSupervisor,
+        ] {
+            let profile = seatbelt_profile(&sandbox, role).unwrap().into_text();
+            assert!(
+                profile.contains(&expected_read),
+                "{role:?}: missing {expected_read}"
+            );
+            assert!(
+                profile.contains(&expected_parent_meta),
+                "{role:?}: missing {expected_parent_meta}"
+            );
+            assert!(
+                !profile.contains(&forbidden_write),
+                "{role:?}: build-cache root must stay read-only"
+            );
+            assert!(
+                profile.contains(&expected_mbx_write),
+                "{role:?}: mbx subtree stays read-write"
+            );
+        }
+
+        for role in [
+            SandboxProfileRole::GitDiscovery,
+            SandboxProfileRole::GitDiscoveryGitOnly,
+        ] {
+            let profile = seatbelt_profile(&sandbox, role).unwrap().into_text();
+            assert!(
+                !profile.contains(&expected_read),
+                "{role:?}: git discovery must not mount build-cache CAS"
+            );
+        }
     }
 
     /// A plain repository detects no capability, and its profile names no tool: no shared cache

@@ -252,6 +252,7 @@ impl ControllerGitPolicy {
             git_worktree_repository: None,
             main_mount: None,
             build_volume_mount: None,
+            build_cache_read_only: None,
             repository_caches: Vec::new(),
             // Controller Git detects no capability, so it resolves no program.
             program_directories: Vec::new(),

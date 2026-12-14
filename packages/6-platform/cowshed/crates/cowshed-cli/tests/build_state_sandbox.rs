@@ -120,6 +120,7 @@ fn installed_cli_fixture(label: &str) -> (Scratch, SandboxConfig, PathBuf) {
         git_worktree_repository: None,
         main_mount: None,
         build_volume_mount: Some(volume),
+        build_cache_read_only: None,
         repository_caches: Vec::new(),
         program_directories: Vec::new(),
         capabilities: Default::default(),

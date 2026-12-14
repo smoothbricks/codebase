@@ -154,21 +154,30 @@ async fn sweep_once(
     use std::os::unix::ffi::OsStrExt as _;
 
     unheld.retain(|path, _| sweep.bundles.binary_search(path).is_ok());
+    let bundles = sweep.bundles.clone();
+    let observed = tokio::task::spawn_blocking(move || {
+        let mut entries = Vec::with_capacity(bundles.len());
+        for bundle in bundles {
+            match std::fs::symlink_metadata(&bundle) {
+                Ok(metadata) => entries.push((bundle, metadata)),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(inspect_error(&bundle, &error)),
+            }
+        }
+        Ok(entries)
+    })
+    .await
+    .map_err(|error| CowshedError::internal(format!("bundle inspection task failed: {error}")))??;
     let mut held = Vec::new();
-    for bundle in &sweep.bundles {
-        let metadata = match tokio::fs::symlink_metadata(bundle).await {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(inspect_error(bundle, &error)),
-        };
+    for (bundle, metadata) in observed {
         let file = BundleFile::of(&metadata);
         if unheld
-            .get(bundle)
+            .get(&bundle)
             .is_some_and(|verdict| verdict.file == file && verdict.tip == sweep.tip)
         {
             continue;
         }
-        let tips = match measure(sweep, bundle).await {
+        let tips = match measure(sweep, &bundle).await {
             Ok(tips) => tips,
             Err(error) => {
                 cowshed_os::eprintln!(
@@ -181,7 +190,7 @@ async fn sweep_once(
         };
         if !crate::git::bundle_is_held(&tips) {
             unheld.insert(
-                bundle.clone(),
+                bundle,
                 Unheld {
                     file,
                     tip: sweep.tip.clone(),
@@ -189,39 +198,51 @@ async fn sweep_once(
             );
             continue;
         }
-        unheld.remove(bundle);
+        unheld.remove(&bundle);
         let mut identity = sha2::Sha256::new();
         identity.update(bundle.as_os_str().as_bytes());
         identity.update(metadata.len().to_le_bytes());
         if delete {
-            match tokio::fs::remove_file(bundle).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(delete_error(bundle, &error)),
+            let bundle_path = bundle.clone();
+            let project_root = sweep.project_root.clone();
+            let removed = tokio::task::spawn_blocking(move || {
+                match std::fs::remove_file(&bundle_path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+                    Err(error) => return Err(delete_error(&bundle_path, &error)),
+                }
+                let sidecar = crate::storage::recovery::abandon_bundle_sidecar(&bundle_path);
+                match std::fs::remove_file(&sidecar) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(delete_error(&sidecar, &error)),
+                }
+                let workspace = bundle_path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .and_then(|stem| stem.rsplit_once('-'))
+                    .map_or("", |(workspace, _)| workspace);
+                crate::storage::deletion_log::log_deletion(
+                    &project_root,
+                    crate::storage::deletion_log::DeletionOp::RemoveAbandonedBundle,
+                    crate::storage::deletion_log::DeletionKind::Other,
+                    workspace,
+                    None,
+                    &bundle_path,
+                );
+                Ok(true)
+            })
+            .await
+            .map_err(|error| {
+                CowshedError::internal(format!("bundle deletion task failed: {error}"))
+            })??;
+            if !removed {
+                continue;
             }
-            let sidecar = crate::storage::recovery::abandon_bundle_sidecar(bundle);
-            match tokio::fs::remove_file(&sidecar).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(delete_error(&sidecar, &error)),
-            }
-            let workspace = bundle
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .and_then(|stem| stem.rsplit_once('-'))
-                .map_or("", |(workspace, _)| workspace);
-            crate::storage::deletion_log::log_deletion(
-                &sweep.project_root,
-                crate::storage::deletion_log::DeletionOp::RemoveAbandonedBundle,
-                crate::storage::deletion_log::DeletionKind::Other,
-                workspace,
-                None,
-                bundle,
-            );
         }
         held.push(GcCandidate {
             identity: Sha256Digest::from_bytes(identity.finalize().into()),
-            path: bundle.clone(),
+            path: bundle,
             bytes: metadata.blocks().saturating_mul(512),
             reason: GcReason::HeldBundle,
         });

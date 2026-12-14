@@ -541,6 +541,7 @@ fn config(root: &TempRoot) -> WorkspaceSupervisorConfig {
             git_worktree_repository: None,
             main_mount: None,
             build_volume_mount: None,
+            build_cache_read_only: None,
             repository_caches: Vec::new(),
             program_directories: Vec::new(),
             capabilities: Default::default(),
@@ -13285,7 +13286,7 @@ s.recv(16)
 
         async fn finish(mut self, handle: &WorkspaceSupervisorHandle) {
             let _ = self.writer.write_all(b"go\n").await;
-            let _ = self.writer.shutdown().await;
+            drop(self.writer);
             let ended = within_backstop("gate job exit", handle.wait(self.job_id))
                 .await
                 .unwrap();
@@ -14119,7 +14120,7 @@ for pid in children:
 
         async fn stop(mut self, handle: &WorkspaceSupervisorHandle) {
             let _ = self.writer.write_all(b"stop\n").await;
-            let _ = self.writer.shutdown().await;
+            drop(self.writer);
             let ended = within_backstop("cpu burner exit", handle.wait(self.job_id))
                 .await
                 .unwrap();

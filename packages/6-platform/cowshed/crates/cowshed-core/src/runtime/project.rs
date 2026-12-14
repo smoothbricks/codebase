@@ -10043,17 +10043,23 @@ self.finish_retire_intent(&workspace).await?;
     }
 
     async fn verify_checkout_identity(&self, path: &Path, description: &str) -> Result<()> {
-        let path_metadata = tokio::fs::symlink_metadata(path).await.map_err(|_| {
-            CowshedError::conflict(
-                format!("{description} is not the exact retained checkout directory"),
-                "restore the exact .pre-cowshed tree or move the collision aside",
-            )
-        })?;
         let main_mount = self.workspace_mount_path(&main_name())?;
-        let resolved =
-            resolve_checkout_identity_path(path, &path_metadata, &main_mount, description).await?;
-        let path = resolved.as_path();
-        let git = crate::git::GitRepository::discover(self.git.store_root(), path)
+        let candidate_path = path.to_path_buf();
+        let desc = description.to_owned();
+        let resolved = tokio::task::spawn_blocking(move || {
+            let path_metadata = std::fs::symlink_metadata(&candidate_path).map_err(|_| {
+                CowshedError::conflict(
+                    format!("{desc} is not the exact retained checkout directory"),
+                    "restore the exact .pre-cowshed tree or move the collision aside",
+                )
+            })?;
+            resolve_checkout_identity_path(&candidate_path, &path_metadata, &main_mount, &desc)
+        })
+        .await
+        .map_err(|error| {
+            CowshedError::internal(format!("checkout identity task failed: {error}"))
+        })??;
+        let git = crate::git::GitRepository::discover(self.git.store_root(), &resolved)
             .await
             .map_err(|_| {
                 CowshedError::conflict(
@@ -10061,18 +10067,27 @@ self.finish_retire_intent(&workspace).await?;
                     "restore the exact .pre-cowshed tree or move the collision aside",
                 )
             })?;
-        let candidate_root = tokio::fs::canonicalize(path).await.map_err(|_| {
-            CowshedError::conflict(
-                format!("{description} cannot be resolved as an exact checkout root"),
-                "restore the exact .pre-cowshed tree or move the collision aside",
-            )
-        })?;
-        let discovered_root = tokio::fs::canonicalize(git.root()).await.map_err(|_| {
-            CowshedError::conflict(
-                format!("{description} has no resolvable Git root"),
-                "restore the exact .pre-cowshed tree or move the collision aside",
-            )
-        })?;
+        let git_root = git.root().to_path_buf();
+        let desc = description.to_owned();
+        let (candidate_root, discovered_root) = tokio::task::spawn_blocking(move || {
+            let candidate_root = std::fs::canonicalize(&resolved).map_err(|_| {
+                CowshedError::conflict(
+                    format!("{desc} cannot be resolved as an exact checkout root"),
+                    "restore the exact .pre-cowshed tree or move the collision aside",
+                )
+            })?;
+            let discovered_root = std::fs::canonicalize(&git_root).map_err(|_| {
+                CowshedError::conflict(
+                    format!("{desc} has no resolvable Git root"),
+                    "restore the exact .pre-cowshed tree or move the collision aside",
+                )
+            })?;
+            Ok::<_, CowshedError>((candidate_root, discovered_root))
+        })
+        .await
+        .map_err(|error| {
+            CowshedError::internal(format!("checkout canonicalize task failed: {error}"))
+        })??;
         if candidate_root != discovered_root {
             return Err(CowshedError::conflict(
                 format!("{description} is nested inside another checkout"),
@@ -18675,28 +18690,32 @@ impl<H: RuntimeStorageHost> ProjectRuntimeHost for StorageProjectRuntimeHost<H> 
         let root = crate::host_dirs::repo_mirrors(&self.home).join(
             crate::repository::encode_component(url.as_str()).map_err(native_integrity_error)?,
         );
-        if tokio::fs::try_exists(&root).await.map_err(|error| {
-            CowshedError::environment_missing(error.to_string(), "check cache permissions")
-        })? {
-            let store_root = self.git.store_root().to_path_buf();
-            let mirror_root = root.clone();
-            let mut command = tokio::task::spawn_blocking(move || {
-                crate::git::sandboxed_git_command_at(&store_root, &mirror_root)
-            })
-            .await
-            .map_err(|error| {
-                CowshedError::internal(format!("mirror git build task failed: {error}"))
-            })??;
+        let store_root = self.git.store_root().to_path_buf();
+        let mirror_root = root.clone();
+        let prepared = tokio::task::spawn_blocking(move || {
+            if mirror_root.try_exists().map_err(|error| {
+                CowshedError::environment_missing(error.to_string(), "check cache permissions")
+            })? {
+                let command = crate::git::sandboxed_git_command_at(&store_root, &mirror_root)?;
+                Ok::<_, CowshedError>(Some(command))
+            } else {
+                let parent = mirror_root
+                    .parent()
+                    .ok_or_else(|| CowshedError::internal("mirror root has no parent"))?;
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    CowshedError::environment_missing(error.to_string(), "check cache permissions")
+                })?;
+                Ok(None)
+            }
+        })
+        .await
+        .map_err(|error| {
+            CowshedError::internal(format!("mirror preparation task failed: {error}"))
+        })??;
+        if let Some(mut command) = prepared {
             command.args(["fetch", "--prune", "--progress", "origin"]);
             transfer_mirror("update mirror", command, &root).await?;
         } else {
-            let parent = root
-                .parent()
-                .ok_or_else(|| CowshedError::internal("mirror root has no parent"))?
-                .to_path_buf();
-            tokio::fs::create_dir_all(&parent).await.map_err(|error| {
-                CowshedError::environment_missing(error.to_string(), "check cache permissions")
-            })?;
             let mut command = std::process::Command::new(crate::git::resolved_git_program());
             command
                 .args(["clone", "--mirror", "--progress", url.as_str()])
@@ -23782,22 +23801,32 @@ async fn roll_back(
     use self::invoke_git as invoke;
 
     let _ = invoke(store_root, root, &["rebase", "--abort"]).await;
-    for path in rebase_state {
-        if path.exists() {
-            let _ = tokio::fs::remove_dir_all(path).await;
+    let to_remove = rebase_state.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        for path in to_remove {
+            if path.exists() {
+                let _ = std::fs::remove_dir_all(&path);
+            }
         }
-    }
+    })
+    .await;
     let _ = invoke(store_root, root, &["symbolic-ref", "HEAD", source_ref]).await;
     let _ = invoke(store_root, root, &["reset", "--hard", source_head.as_str()]).await;
 
-    let mut failures = Vec::new();
-    for path in rebase_state {
-        match tokio::fs::try_exists(path).await {
-            Ok(false) => {}
-            Ok(true) => failures.push(format!("{} still exists", path.display())),
-            Err(error) => failures.push(format!("cannot inspect {}: {error}", path.display())),
+    let to_check = rebase_state.clone();
+    let mut failures = tokio::task::spawn_blocking(move || {
+        let mut failures = Vec::new();
+        for path in to_check {
+            match path.try_exists() {
+                Ok(false) => {}
+                Ok(true) => failures.push(format!("{} still exists", path.display())),
+                Err(error) => failures.push(format!("cannot inspect {}: {error}", path.display())),
+            }
         }
-    }
+        failures
+    })
+    .await
+    .map_err(|error| CowshedError::internal(format!("rebase rollback check failed: {error}")))?;
     let restored_ref = invoke(store_root, root, &["symbolic-ref", "--quiet", "HEAD"]).await?;
     if !restored_ref.status.success()
         || String::from_utf8_lossy(&restored_ref.stdout).trim_end() != source_ref
@@ -24918,6 +24947,7 @@ mod grant_unit_tests {
             git_worktree_repository: None,
             main_mount: None,
             build_volume_mount: None,
+            build_cache_read_only: None,
             repository_caches: Vec::new(),
             program_directories: Vec::new(),
             capabilities: Default::default(),
@@ -27074,20 +27104,20 @@ fn cowshed_upstream_finding(
 /// main's own mount. It is accepted only when it resolves to precisely that mount, and the
 /// identity checks then run against the resolved target. Every other symlink is an unrelated path
 /// standing where the checkout belongs, and stays a conflict — the check narrows, never inverts.
-async fn resolve_checkout_identity_path(
+fn resolve_checkout_identity_path(
     path: &Path,
     path_metadata: &std::fs::Metadata,
     main_mount: &Path,
     description: &str,
 ) -> Result<PathBuf> {
     if path_metadata.file_type().is_symlink() {
-        let target = tokio::fs::canonicalize(path).await.map_err(|_| {
+        let target = std::fs::canonicalize(path).map_err(|_| {
             CowshedError::conflict(
                 format!("{description} is a symlink that does not resolve"),
                 "restore the exact .pre-cowshed tree or move the collision aside",
             )
         })?;
-        let canonical_main = tokio::fs::canonicalize(main_mount).await.map_err(|_| {
+        let canonical_main = std::fs::canonicalize(main_mount).map_err(|_| {
             CowshedError::conflict(
                 format!("{description} cannot be compared against main's mount"),
                 "restore the exact .pre-cowshed tree or move the collision aside",
@@ -29839,7 +29869,6 @@ mod binding_tests {
         let metadata = std::fs::symlink_metadata(&checkout).expect("symlink metadata");
         let resolved =
             resolve_checkout_identity_path(&checkout, &metadata, &main_mount, "checkout")
-                .await
                 .expect("adopted symlink is accepted");
         assert_eq!(
             resolved,
@@ -29851,7 +29880,6 @@ mod binding_tests {
         std::os::unix::fs::symlink(&elsewhere, &checkout).expect("foreign symlink");
         let metadata = std::fs::symlink_metadata(&checkout).expect("symlink metadata");
         resolve_checkout_identity_path(&checkout, &metadata, &main_mount, "checkout")
-            .await
             .expect_err("a foreign symlink is not the adopted checkout");
 
         // A real directory is inspected in place, exactly as before.
@@ -29860,7 +29888,6 @@ mod binding_tests {
         let metadata = std::fs::symlink_metadata(&checkout).expect("directory metadata");
         assert_eq!(
             resolve_checkout_identity_path(&checkout, &metadata, &main_mount, "checkout")
-                .await
                 .expect("a real directory is accepted"),
             checkout
         );

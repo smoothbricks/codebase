@@ -418,6 +418,7 @@ mod tests {
             git_worktree_repository: None,
             main_mount: None,
             build_volume_mount: None,
+            build_cache_read_only: None,
             repository_caches: Vec::new(),
             program_directories: fixture.program_directories.clone(),
             capabilities: super::super::DetectedCapabilities {

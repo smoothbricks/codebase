@@ -5654,30 +5654,32 @@ async fn read_patch_ids(sidecar: &Path) -> Result<Option<AbandonPatchIds>> {
 /// synced beside its final name, then renamed into place, so the final name never holds a partial
 /// sidecar.
 async fn publish_patch_ids(sidecar: &Path, patch_ids: &AbandonPatchIds) -> Result<()> {
-    use tokio::io::AsyncWriteExt as _;
-    let failed = |error: std::io::Error| {
-        CowshedError::environment_missing(
-            format!(
-                "cannot write abandonment bundle sidecar {}: {error}",
-                sidecar.display()
-            ),
-            "repair the cowshed store and retry removal",
-        )
-    };
-    let mut staged = StagedBundle::beside(sidecar)?;
-    let mut file = tokio::fs::File::create(&staged.path)
-        .await
-        .map_err(failed)?;
-    file.write_all(patch_ids.render().as_bytes())
-        .await
-        .map_err(failed)?;
-    file.sync_all().await.map_err(failed)?;
-    drop(file);
-    tokio::fs::rename(&staged.path, sidecar)
-        .await
-        .map_err(failed)?;
-    staged.settled = true;
-    Ok(())
+    let sidecar = sidecar.to_path_buf();
+    let rendered = patch_ids.render();
+    tokio::task::spawn_blocking(move || {
+        use std::io::Write as _;
+        let failed = |error: std::io::Error| {
+            CowshedError::environment_missing(
+                format!(
+                    "cannot write abandonment bundle sidecar {}: {error}",
+                    sidecar.display()
+                ),
+                "repair the cowshed store and retry removal",
+            )
+        };
+        let mut staged = StagedBundle::beside(&sidecar)?;
+        let mut file = std::fs::File::create(&staged.path).map_err(failed)?;
+        file.write_all(rendered.as_bytes()).map_err(failed)?;
+        file.sync_all().map_err(failed)?;
+        drop(file);
+        std::fs::rename(&staged.path, &sidecar).map_err(failed)?;
+        staged.settled = true;
+        Ok(())
+    })
+    .await
+    .map_err(|error| {
+        CowshedError::internal(format!("abandon bundle sidecar task failed: {error}"))
+    })?
 }
 
 /// `error`, once the file a failed write left at `path` is removed; a removal that fails too is
