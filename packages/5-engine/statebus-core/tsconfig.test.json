@@ -20,6 +20,9 @@
   "references": [
     {
       "path": "./tsconfig.lib.json"
+    },
+    {
+      "path": "../../4-devtools/cli/tsconfig.lib.json"
     }
   ]
 }

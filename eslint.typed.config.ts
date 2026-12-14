@@ -5,7 +5,7 @@ import { deadlinePlugin } from './tooling/checks/no-unbounded-wait.ts';
 // The config ESLint runs for the type-directed custom rules, and nothing else. `bun lint` runs eslint.config.ts, but
 // hands a rule written in JavaScript no TypeScript program (`parserServices.program` is null), so a rule that walks one
 // runs here. Neither linter's config lookup reaches a file of this name; each project's inferred `lint` passes it to
-// ESLint with `-c` (packages/nx-plugin/README.md, "Lint commands are inferred per project").
+// ESLint with `-c` (packages/4-devtools/nx-plugin/README.md, "Lint commands are inferred per project").
 export default tseslint.config(
   {
     ignores: [

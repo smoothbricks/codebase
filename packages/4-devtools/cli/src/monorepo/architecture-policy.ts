@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, posix, relative, resolve } from 'node:path';
+import typia from 'typia';
 import type { PackageExports, PackageJson } from '../lib/json.js';
-import { readJson } from '../lib/json.js';
 import {
   getWorkspacePackages,
   getWorkspacePatterns,
@@ -213,8 +213,33 @@ function checkLayerFoldersAndDag(root: string, packages: readonly PackageInfo[])
 }
 
 interface Token {
-  readonly kind: 'ident' | 'string' | 'punct';
+  readonly kind: 'ident' | 'string' | 'number' | 'regex' | 'punct';
   readonly value: string;
+}
+
+const REGEX_PRECEDING_KEYWORDS = new Set([
+  'return',
+  'case',
+  'throw',
+  'in',
+  'instanceof',
+  'typeof',
+  'void',
+  'delete',
+  'new',
+  'yield',
+  'await',
+  'of',
+  'else',
+  'do',
+]);
+
+function canStartRegexLiteral(prev: Token | undefined): boolean {
+  if (prev === undefined) return true;
+  if (prev.kind === 'ident') return REGEX_PRECEDING_KEYWORDS.has(prev.value);
+  if (prev.kind === 'punct')
+    return prev.value !== ')' && prev.value !== ']' && prev.value !== '}' && prev.value !== '`';
+  return false;
 }
 
 function tokenizeJs(source: string): Token[] {
@@ -236,6 +261,36 @@ function tokenizeJs(source: string): Token[] {
       i += 2;
       while (i < len && !(source[i] === '*' && source[i + 1] === '/')) i++;
       i += 2;
+      continue;
+    }
+    if (ch === '/' && canStartRegexLiteral(tokens[tokens.length - 1])) {
+      i++;
+      let inClass = false;
+      while (i < len) {
+        const c = source[i] ?? '';
+        if (c === '\\') {
+          i += 2;
+          continue;
+        }
+        if (c === '\n' || c === '\r') break;
+        if (c === '[') {
+          inClass = true;
+        } else if (c === ']' && inClass) {
+          inClass = false;
+        } else if (c === '/' && !inClass) {
+          i++;
+          while (i < len && /[A-Za-z]/.test(source[i] ?? '')) i++;
+          break;
+        }
+        i++;
+      }
+      tokens.push({ kind: 'regex', value: '' });
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      i++;
+      while (i < len && /[0-9A-Za-z_.]/.test(source[i] ?? '')) i++;
+      tokens.push({ kind: 'number', value: '' });
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -390,7 +445,7 @@ function checkCrossPackageRelativeImports(root: string, packages: readonly Packa
   const findings: ArchitectureFinding[] = [];
   for (const pkg of packages) {
     const pkgRoot = join(root, pkg.path);
-    for (const sub of ['src', 'test', 'tests']) {
+    for (const sub of ['src', 'test', 'tests', 'scripts', 'benchmarks']) {
       const subDir = join(pkgRoot, sub);
       if (existsSync(subDir)) {
         walkPackageSources(root, pkgRoot, subDir, findings);
@@ -537,6 +592,14 @@ function tsOutDirOverlapsNativeOutput(tsOutDir: string, nativeOutput: DistOutput
   );
 }
 
+interface TsconfigLibOutDir {
+  readonly compilerOptions?: {
+    readonly outDir?: string;
+  };
+}
+
+const isTsconfigLibOutDir = typia.createIs<TsconfigLibOutDir>();
+
 function readTsconfigOutDir(pkgRoot: string): string | null {
   const libConfigPath = join(pkgRoot, 'tsconfig.lib.json');
   if (!existsSync(libConfigPath)) {
@@ -544,19 +607,15 @@ function readTsconfigOutDir(pkgRoot: string): string | null {
   }
   let parsed: unknown;
   try {
-    parsed = readJson(libConfigPath);
+    parsed = Bun.JSONC.parse(readFileSync(libConfigPath, 'utf8'));
   } catch {
     return null;
   }
-  if (typeof parsed !== 'object' || parsed === null) {
+  if (!isTsconfigLibOutDir(parsed)) {
     return null;
   }
-  const compilerOptions: unknown = Reflect.get(parsed, 'compilerOptions');
-  if (typeof compilerOptions !== 'object' || compilerOptions === null) {
-    return null;
-  }
-  const outDir: unknown = Reflect.get(compilerOptions, 'outDir');
-  if (typeof outDir !== 'string') return null;
+  const outDir = parsed.compilerOptions?.outDir;
+  if (outDir === undefined) return null;
   const entry = normalizeDistOutput(outDir);
   return entry ? entry.path : null;
 }
@@ -574,7 +633,7 @@ function nativeDistOutputsFromManifest(pkgJson: PackageJson): DistOutputEntry[] 
       for (const output of outputs) {
         if (typeof output !== 'string') continue;
         const entry = normalizeDistOutput(output);
-        if (entry !== null && entry.path !== 'dist/ts') {
+        if (entry !== null) {
           outputsByKey.set(`${entry.isFile ? 'f' : 'd'}:${entry.path}`, entry);
         }
       }
@@ -592,8 +651,8 @@ function checkMultiplatformExports(root: string, packages: readonly PackageInfo[
 
     // No `#*` subpath `imports` in published packages.
     if (!pkg.private) {
-      const importsField: unknown = Reflect.get(pkg.json, 'imports');
-      if (typeof importsField === 'object' && importsField !== null) {
+      const importsField = pkg.json.imports;
+      if (importsField !== undefined) {
         const hashKeys = Object.keys(importsField).filter((key) => key.startsWith('#'));
         if (hashKeys.length > 0) {
           findings.push({

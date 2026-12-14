@@ -9,6 +9,16 @@ export function isMergeDriverKind(value: string): value is MergeDriverKind {
   return value === 'cargo-toml' || value === 'json-manifest' || value === 'barrel-index';
 }
 
+export type StructuralMergeResult =
+  | { readonly kind: 'merged'; readonly text: string }
+  | { readonly kind: 'conflict'; readonly reason: string }
+  | { readonly kind: 'fallback' };
+
+type StepOutcome<T> =
+  | { readonly kind: 'ok'; readonly value: T }
+  | { readonly kind: 'conflict'; readonly reason: string }
+  | { readonly kind: 'fallback' };
+
 type JsonPrimitive = string | number | boolean | null;
 type JsonObject = { [key: string]: JsonValue };
 type JsonValue = JsonPrimitive | JsonValue[] | JsonObject;
@@ -50,9 +60,6 @@ function deepEqual(left: JsonValue, right: JsonValue): boolean {
   return false;
 }
 
-const CONFLICT = Symbol('merge-conflict');
-type MergeOutcome<T> = T | typeof CONFLICT;
-
 function arrayElementKey(value: JsonValue): string | null {
   if (value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     return `p:${JSON.stringify(value)}`;
@@ -79,12 +86,13 @@ function mergeJsonArrays(
   base: readonly JsonValue[],
   ours: readonly JsonValue[],
   theirs: readonly JsonValue[],
-): MergeOutcome<JsonValue[]> {
+  path: string,
+): StepOutcome<JsonValue[]> {
   const baseMap = indexUniqueArray(base);
   const oursMap = indexUniqueArray(ours);
   const theirsMap = indexUniqueArray(theirs);
   if (baseMap === null || oursMap === null || theirsMap === null) {
-    return CONFLICT;
+    return { kind: 'fallback' };
   }
 
   const orderedKeys: string[] = [];
@@ -106,42 +114,40 @@ function mergeJsonArrays(
 
     if (oVal !== undefined && tVal !== undefined) {
       if (bVal !== undefined) {
-        const value = mergeJsonValue(bVal, oVal, tVal);
-        if (value === CONFLICT) return CONFLICT;
-        merged.push(value);
+        const outcome = mergeJsonValue(bVal, oVal, tVal, `${path}[${key}]`);
+        if (outcome.kind !== 'ok') return outcome;
+        merged.push(outcome.value);
       } else if (deepEqual(oVal, tVal)) {
         merged.push(oVal);
       } else {
-        return CONFLICT;
+        return { kind: 'conflict', reason: `divergent additions at ${path}[${key}]` };
       }
       continue;
     }
 
     if (oVal !== undefined && tVal === undefined) {
       if (bVal === undefined) {
-        // Added in ours.
         merged.push(oVal);
       } else if (deepEqual(oVal, bVal)) {
         // Deleted in theirs, unchanged in ours -> delete.
       } else {
-        return CONFLICT;
+        return { kind: 'conflict', reason: `edit vs delete at ${path}[${key}]` };
       }
       continue;
     }
 
     if (oVal === undefined && tVal !== undefined) {
       if (bVal === undefined) {
-        // Added in theirs.
         merged.push(tVal);
       } else if (deepEqual(tVal, bVal)) {
         // Deleted in ours, unchanged in theirs -> delete.
       } else {
-        return CONFLICT;
+        return { kind: 'conflict', reason: `delete vs edit at ${path}[${key}]` };
       }
     }
   }
 
-  return merged;
+  return { kind: 'ok', value: merged };
 }
 
 function isSortedStrings(keys: readonly string[]): boolean {
@@ -170,8 +176,9 @@ function mergeJsonObjects(
   base: JsonObject,
   ours: JsonObject,
   theirs: JsonObject,
+  path: string,
   parentKey?: string,
-): MergeOutcome<JsonObject> {
+): StepOutcome<JsonObject> {
   const keys: string[] = [];
   const seen = new Set<string>();
   const addKey = (key: string): void => {
@@ -194,6 +201,7 @@ function mergeJsonObjects(
 
   const merged: JsonObject = {};
   for (const key of keys) {
+    const keyPath = path === '' ? key : `${path}.${key}`;
     const inBase = Object.hasOwn(base, key);
     const inOurs = Object.hasOwn(ours, key);
     const inTheirs = Object.hasOwn(theirs, key);
@@ -203,17 +211,17 @@ function mergeJsonObjects(
 
     if (inOurs && inTheirs && oVal !== undefined && tVal !== undefined) {
       if (inBase && bVal !== undefined) {
-        const value = mergeJsonValue(bVal, oVal, tVal, key);
-        if (value === CONFLICT) return CONFLICT;
-        merged[key] = value;
+        const outcome = mergeJsonValue(bVal, oVal, tVal, keyPath, key);
+        if (outcome.kind !== 'ok') return outcome;
+        merged[key] = outcome.value;
       } else if (deepEqual(oVal, tVal)) {
         merged[key] = oVal;
       } else if (isJsonObject(oVal) && isJsonObject(tVal)) {
-        const value = mergeJsonObjects({}, oVal, tVal, key);
-        if (value === CONFLICT) return CONFLICT;
-        merged[key] = value;
+        const outcome = mergeJsonObjects({}, oVal, tVal, keyPath, key);
+        if (outcome.kind !== 'ok') return outcome;
+        merged[key] = outcome.value;
       } else {
-        return CONFLICT;
+        return { kind: 'conflict', reason: `divergent additions for key "${keyPath}"` };
       }
       continue;
     }
@@ -224,7 +232,7 @@ function mergeJsonObjects(
       } else if (bVal !== undefined && deepEqual(oVal, bVal)) {
         // Deleted in theirs.
       } else {
-        return CONFLICT;
+        return { kind: 'conflict', reason: `edit vs delete for key "${keyPath}"` };
       }
       continue;
     }
@@ -235,35 +243,36 @@ function mergeJsonObjects(
       } else if (bVal !== undefined && deepEqual(tVal, bVal)) {
         // Deleted in ours.
       } else {
-        return CONFLICT;
+        return { kind: 'conflict', reason: `delete vs edit for key "${keyPath}"` };
       }
     }
   }
-  return merged;
+  return { kind: 'ok', value: merged };
 }
 
 function mergeJsonValue(
   base: JsonValue,
   ours: JsonValue,
   theirs: JsonValue,
+  path: string,
   parentKey?: string,
-): MergeOutcome<JsonValue> {
+): StepOutcome<JsonValue> {
   if (deepEqual(ours, theirs)) {
-    return ours;
+    return { kind: 'ok', value: ours };
   }
   if (deepEqual(ours, base)) {
-    return theirs;
+    return { kind: 'ok', value: theirs };
   }
   if (deepEqual(theirs, base)) {
-    return ours;
+    return { kind: 'ok', value: ours };
   }
   if (isJsonObject(base) && isJsonObject(ours) && isJsonObject(theirs)) {
-    return mergeJsonObjects(base, ours, theirs, parentKey);
+    return mergeJsonObjects(base, ours, theirs, path, parentKey);
   }
   if (Array.isArray(base) && Array.isArray(ours) && Array.isArray(theirs)) {
-    return mergeJsonArrays(base, ours, theirs);
+    return mergeJsonArrays(base, ours, theirs, path);
   }
-  return CONFLICT;
+  return { kind: 'conflict', reason: `divergent values at "${path || '<root>'}"` };
 }
 
 function detectIndent(text: string): string {
@@ -273,18 +282,18 @@ function detectIndent(text: string): string {
 
 /**
  * Structural 3-way merge for strict JSON manifests (`package.json`, `tsconfig*.json`).
- * Returns `null` on real conflicts or JSONC input containing comments so the caller
- * can delegate to `git merge-file`.
+ * Returns `'fallback'` for JSONC or non-keyable arrays so `git merge-file` handles them,
+ * and `'conflict'` on true semantic conflicts (which `runMergeDriver` never lets exit 0).
  */
-export function mergeJsonManifestText(base: string, ours: string, theirs: string): { merged: string } | null {
+export function mergeJsonManifestText(base: string, ours: string, theirs: string): StructuralMergeResult {
   if (ours === theirs) {
-    return { merged: ours };
+    return { kind: 'merged', text: ours };
   }
   if (ours === base) {
-    return { merged: theirs };
+    return { kind: 'merged', text: theirs };
   }
   if (theirs === base) {
-    return { merged: ours };
+    return { kind: 'merged', text: ours };
   }
   let baseVal: JsonValue | null;
   let oursVal: JsonValue | null;
@@ -294,18 +303,21 @@ export function mergeJsonManifestText(base: string, ours: string, theirs: string
     oursVal = parseJsonValue(ours);
     theirsVal = parseJsonValue(theirs);
   } catch {
-    return null;
+    return { kind: 'fallback' };
   }
   if (baseVal === null || oursVal === null || theirsVal === null) {
-    return null;
+    return { kind: 'fallback' };
   }
-  const merged = mergeJsonValue(baseVal, oursVal, theirsVal);
-  if (merged === CONFLICT) {
-    return null;
+  const outcome = mergeJsonValue(baseVal, oursVal, theirsVal, '');
+  if (outcome.kind === 'conflict') {
+    return outcome;
+  }
+  if (outcome.kind === 'fallback') {
+    return { kind: 'fallback' };
   }
   const indent = detectIndent(ours);
   const trailingNewline = ours.endsWith('\n') || theirs.endsWith('\n') ? '\n' : '';
-  return { merged: `${JSON.stringify(merged, null, indent)}${trailingNewline}` };
+  return { kind: 'merged', text: `${JSON.stringify(outcome.value, null, indent)}${trailingNewline}` };
 }
 
 interface TomlSection {
@@ -334,8 +346,12 @@ function splitTomlSections(text: string): TomlSection[] {
 
 interface TomlEntry {
   key: string;
-  block: string;
+  leading: string;
   valueLine: string;
+}
+
+function formatTomlEntry(leading: string, valueLine: string): string {
+  return leading === '' ? valueLine : `${leading}\n${valueLine}`;
 }
 
 function parseTomlKeyEntries(body: string): { entries: Map<string, TomlEntry>; trailing: string } | null {
@@ -372,8 +388,7 @@ function parseTomlKeyEntries(body: string): { entries: Map<string, TomlEntry>; t
       return null;
     }
     const valueText = valueLines.join('\n');
-    const block = pending.length > 0 ? `${pending.join('\n')}\n${valueText}` : valueText;
-    entries.set(key, { key, block, valueLine: valueText });
+    entries.set(key, { key, leading: pending.join('\n'), valueLine: valueText });
     pending = [];
     index++;
   }
@@ -410,13 +425,34 @@ function countBracketDelta(line: string): number {
   return delta;
 }
 
+interface TomlArrayItem {
+  readonly key: string;
+  readonly line: string;
+  /** Line normalized without optional trailing comma after the string literal so comment/indent edits still compare cleanly. */
+  readonly canonical: string;
+}
+
+function ensureTomlArrayItemTrailingComma(line: string): string {
+  const match = /^(\s*"[^"]+")(,?)(\s*(?:#.*)?)$/.exec(line);
+  if (!match?.[1]) {
+    return line;
+  }
+  const valuePart = match[1];
+  const commaPart = match[2] ?? '';
+  const suffixPart = match[3] ?? '';
+  if (commaPart.includes(',')) {
+    return line;
+  }
+  return `${valuePart},${suffixPart}`;
+}
+
 function parseMultilineStringArray(valueBlock: string): {
   prefix: string;
-  items: { key: string; line: string }[];
+  items: TomlArrayItem[];
   suffix: string;
 } | null {
   const lines = valueBlock.split('\n');
-  if (lines.length < 3) {
+  if (lines.length < 2) {
     return null;
   }
   const first = lines[0];
@@ -424,7 +460,7 @@ function parseMultilineStringArray(valueBlock: string): {
   if (first === undefined || last === undefined || !first.trimEnd().endsWith('[') || last.trim() !== ']') {
     return null;
   }
-  const items: { key: string; line: string }[] = [];
+  const items: TomlArrayItem[] = [];
   const seen = new Set<string>();
   for (let i = 1; i < lines.length - 1; i++) {
     const line = lines[i] ?? '';
@@ -432,30 +468,31 @@ function parseMultilineStringArray(valueBlock: string): {
     if (trimmed === '' || trimmed.startsWith('#')) {
       return null;
     }
-    const strMatch = /^"([^"]+)",?\s*(#.*)?$/.exec(trimmed);
-    if (!strMatch?.[1]) {
+    const strMatch = /^(\s*"([^"]+)")(,?)(\s*(?:#.*)?)$/.exec(line);
+    if (!strMatch?.[1] || !strMatch[2]) {
       return null;
     }
-    const key = strMatch[1];
+    const key = strMatch[2];
     if (seen.has(key)) {
       return null;
     }
     seen.add(key);
-    items.push({ key, line });
+    const canonical = `${strMatch[1]}${strMatch[4] ?? ''}`;
+    items.push({ key, line, canonical });
   }
   return { prefix: first, items, suffix: last };
 }
 
-function mergeTomlStringArray(base: string, ours: string, theirs: string): string | null {
+function mergeTomlStringArray(base: string, ours: string, theirs: string, keyName: string): StepOutcome<string> {
   const bArr = parseMultilineStringArray(base);
   const oArr = parseMultilineStringArray(ours);
   const tArr = parseMultilineStringArray(theirs);
   if (bArr === null || oArr === null || tArr === null) {
-    return null;
+    return { kind: 'fallback' };
   }
-  const bMap = new Map(bArr.items.map((item) => [item.key, item.line]));
-  const oMap = new Map(oArr.items.map((item) => [item.key, item.line]));
-  const tMap = new Map(tArr.items.map((item) => [item.key, item.line]));
+  const bMap = new Map(bArr.items.map((item) => [item.key, item]));
+  const oMap = new Map(oArr.items.map((item) => [item.key, item]));
+  const tMap = new Map(tArr.items.map((item) => [item.key, item]));
 
   const keys: string[] = [];
   const seen = new Set<string>();
@@ -472,37 +509,67 @@ function mergeTomlStringArray(base: string, ours: string, theirs: string): strin
 
   const mergedLines: string[] = [];
   for (const key of keys) {
-    const inBase = bMap.has(key);
-    const oLine = oMap.get(key);
-    const tLine = tMap.get(key);
-    if (oLine !== undefined && tLine !== undefined) {
-      mergedLines.push(oLine);
-    } else if (oLine !== undefined) {
-      if (!inBase) {
-        mergedLines.push(oLine);
+    const bItem = bMap.get(key);
+    const oItem = oMap.get(key);
+    const tItem = tMap.get(key);
+
+    if (oItem !== undefined && tItem !== undefined) {
+      if (bItem !== undefined) {
+        if (oItem.canonical === tItem.canonical || tItem.canonical === bItem.canonical) {
+          mergedLines.push(oItem.line);
+        } else if (oItem.canonical === bItem.canonical) {
+          mergedLines.push(tItem.line);
+        } else {
+          return { kind: 'conflict', reason: `divergent edits to ${keyName} array entry "${key}"` };
+        }
+      } else if (oItem.canonical === tItem.canonical) {
+        mergedLines.push(oItem.line);
+      } else {
+        return { kind: 'conflict', reason: `divergent additions to ${keyName} array entry "${key}"` };
       }
-      // If inBase and absent in theirs -> deleted by theirs.
-    } else if (tLine !== undefined) {
-      if (!inBase) {
-        mergedLines.push(tLine);
+      continue;
+    }
+
+    if (oItem !== undefined && tItem === undefined) {
+      if (bItem === undefined) {
+        mergedLines.push(oItem.line);
+      } else if (oItem.canonical === bItem.canonical) {
+        // Unchanged in ours, deleted in theirs -> omit.
+      } else {
+        return { kind: 'conflict', reason: `edit vs delete on ${keyName} array entry "${key}"` };
       }
-      // If inBase and absent in ours -> deleted by ours.
+      continue;
+    }
+
+    if (oItem === undefined && tItem !== undefined) {
+      if (bItem === undefined) {
+        mergedLines.push(tItem.line);
+      } else if (tItem.canonical === bItem.canonical) {
+        // Deleted in ours, unchanged in theirs -> omit.
+      } else {
+        return { kind: 'conflict', reason: `delete vs edit on ${keyName} array entry "${key}"` };
+      }
     }
   }
 
-  return [oArr.prefix, ...mergedLines, oArr.suffix].join('\n');
+  // Every non-final array element must terminate with a comma (preserving trailing `# comment`).
+  const formattedLines = mergedLines.map((line, idx) =>
+    idx < mergedLines.length - 1 ? ensureTomlArrayItemTrailingComma(line) : line,
+  );
+
+  return { kind: 'ok', value: [oArr.prefix, ...formattedLines, oArr.suffix].join('\n') };
 }
 
-function mergeTomlSectionBody(base: string, ours: string, theirs: string): string | null {
-  if (ours === theirs) return ours;
-  if (ours === base) return theirs;
-  if (theirs === base) return ours;
+function mergeTomlSectionBody(base: string, ours: string, theirs: string, sectionHeader: string): StepOutcome<string> {
+  if (ours === theirs) return { kind: 'ok', value: ours };
+  if (ours === base) return { kind: 'ok', value: theirs };
+  if (theirs === base) return { kind: 'ok', value: ours };
 
   const bParsed = parseTomlKeyEntries(base);
   const oParsed = parseTomlKeyEntries(ours);
   const tParsed = parseTomlKeyEntries(theirs);
   if (bParsed === null || oParsed === null || tParsed === null) {
-    return null;
+    return { kind: 'fallback' };
   }
 
   const keys: string[] = [];
@@ -518,6 +585,7 @@ function mergeTomlSectionBody(base: string, ours: string, theirs: string): strin
     }
   }
 
+  const label = sectionHeader === '' ? '<root>' : sectionHeader;
   const blocks: string[] = [];
   for (const key of keys) {
     const bEntry = bParsed.entries.get(key);
@@ -525,63 +593,91 @@ function mergeTomlSectionBody(base: string, ours: string, theirs: string): strin
     const tEntry = tParsed.entries.get(key);
 
     if (oEntry !== undefined && tEntry !== undefined) {
-      if (oEntry.valueLine === tEntry.valueLine) {
-        blocks.push(oEntry.block);
-      } else if (bEntry !== undefined && oEntry.valueLine === bEntry.valueLine) {
-        blocks.push(tEntry.block);
-      } else if (bEntry !== undefined && tEntry.valueLine === bEntry.valueLine) {
-        blocks.push(oEntry.block);
-      } else if (bEntry !== undefined) {
-        const mergedArray = mergeTomlStringArray(bEntry.valueLine, oEntry.valueLine, tEntry.valueLine);
-        if (mergedArray === null) {
-          return null;
-        }
-        const leadingPrefix = oEntry.block.slice(0, oEntry.block.length - oEntry.valueLine.length);
-        blocks.push(`${leadingPrefix}${mergedArray}`);
+      let mergedLeading: string;
+      if (oEntry.leading === tEntry.leading || (bEntry !== undefined && tEntry.leading === bEntry.leading)) {
+        mergedLeading = oEntry.leading;
+      } else if (bEntry !== undefined && oEntry.leading === bEntry.leading) {
+        mergedLeading = tEntry.leading;
       } else {
-        return null;
+        return { kind: 'conflict', reason: `divergent leading comments above ${label} key "${key}"` };
       }
+
+      let mergedValue: string;
+      if (oEntry.valueLine === tEntry.valueLine) {
+        mergedValue = oEntry.valueLine;
+      } else if (bEntry !== undefined && oEntry.valueLine === bEntry.valueLine) {
+        mergedValue = tEntry.valueLine;
+      } else if (bEntry !== undefined && tEntry.valueLine === bEntry.valueLine) {
+        mergedValue = oEntry.valueLine;
+      } else if (bEntry !== undefined) {
+        const arrayOutcome = mergeTomlStringArray(
+          bEntry.valueLine,
+          oEntry.valueLine,
+          tEntry.valueLine,
+          `${label}.${key}`,
+        );
+        if (arrayOutcome.kind === 'ok') {
+          mergedValue = arrayOutcome.value;
+        } else if (arrayOutcome.kind === 'conflict') {
+          return arrayOutcome;
+        } else {
+          return { kind: 'conflict', reason: `divergent edits to ${label} key "${key}"` };
+        }
+      } else {
+        return { kind: 'conflict', reason: `divergent additions for ${label} key "${key}"` };
+      }
+
+      blocks.push(formatTomlEntry(mergedLeading, mergedValue));
       continue;
     }
 
     if (oEntry !== undefined && tEntry === undefined) {
       if (bEntry === undefined) {
-        blocks.push(oEntry.block);
-      } else if (oEntry.valueLine === bEntry.valueLine) {
+        blocks.push(formatTomlEntry(oEntry.leading, oEntry.valueLine));
+      } else if (oEntry.valueLine === bEntry.valueLine && oEntry.leading === bEntry.leading) {
         // Deleted in theirs.
       } else {
-        return null;
+        return { kind: 'conflict', reason: `edit vs delete on ${label} key "${key}"` };
       }
       continue;
     }
 
     if (oEntry === undefined && tEntry !== undefined) {
       if (bEntry === undefined) {
-        blocks.push(tEntry.block);
-      } else if (tEntry.valueLine === bEntry.valueLine) {
+        blocks.push(formatTomlEntry(tEntry.leading, tEntry.valueLine));
+      } else if (tEntry.valueLine === bEntry.valueLine && tEntry.leading === bEntry.leading) {
         // Deleted in ours.
       } else {
-        return null;
+        return { kind: 'conflict', reason: `delete vs edit on ${label} key "${key}"` };
       }
     }
   }
 
-  const trailing = oParsed.trailing === bParsed.trailing ? tParsed.trailing : oParsed.trailing;
-  if (blocks.length === 0) {
-    return trailing;
+  let trailing: string;
+  if (oParsed.trailing === tParsed.trailing || tParsed.trailing === bParsed.trailing) {
+    trailing = oParsed.trailing;
+  } else if (oParsed.trailing === bParsed.trailing) {
+    trailing = tParsed.trailing;
+  } else {
+    return { kind: 'conflict', reason: `divergent trailing comments in ${label}` };
   }
-  return trailing === '' ? blocks.join('\n') : `${blocks.join('\n')}\n${trailing}`;
+
+  if (blocks.length === 0) {
+    return { kind: 'ok', value: trailing };
+  }
+  return { kind: 'ok', value: trailing === '' ? blocks.join('\n') : `${blocks.join('\n')}\n${trailing}` };
 }
 
 /**
  * Comment-preserving structural 3-way merge for `Cargo.toml` manifests.
  * Merges disjoint section additions, table key additions/deletions, and multiline
- * string-list arrays (such as `[workspace] members`). Returns `null` on real conflicts.
+ * string-list arrays (such as `[workspace] members`). Returns `'conflict'` on real
+ * semantic conflicts and `'fallback'` only on unsupported syntax (e.g., `[[bin]]`).
  */
-export function mergeCargoTomlText(base: string, ours: string, theirs: string): { merged: string } | null {
-  if (ours === theirs) return { merged: ours };
-  if (ours === base) return { merged: theirs };
-  if (theirs === base) return { merged: ours };
+export function mergeCargoTomlText(base: string, ours: string, theirs: string): StructuralMergeResult {
+  if (ours === theirs) return { kind: 'merged', text: ours };
+  if (ours === base) return { kind: 'merged', text: theirs };
+  if (theirs === base) return { kind: 'merged', text: ours };
 
   const bSections = splitTomlSections(base);
   const oSections = splitTomlSections(ours);
@@ -603,7 +699,7 @@ export function mergeCargoTomlText(base: string, ours: string, theirs: string): 
   const oMap = indexSections(oSections);
   const tMap = indexSections(tSections);
   if (bMap === null || oMap === null || tMap === null) {
-    return null;
+    return { kind: 'fallback' };
   }
 
   const headers: string[] = [];
@@ -625,14 +721,18 @@ export function mergeCargoTomlText(base: string, ours: string, theirs: string): 
     const oBody = oMap.get(header);
     const tBody = tMap.get(header);
 
-    let mergedBody: string | null = null;
+    let mergedBody: string | undefined;
     if (oBody !== undefined && tBody !== undefined) {
       if (bBody !== undefined) {
-        mergedBody = mergeTomlSectionBody(bBody, oBody, tBody);
+        const outcome = mergeTomlSectionBody(bBody, oBody, tBody, header);
+        if (outcome.kind !== 'ok') {
+          return outcome;
+        }
+        mergedBody = outcome.value;
       } else if (oBody === tBody) {
         mergedBody = oBody;
       } else {
-        return null;
+        return { kind: 'conflict', reason: `divergent additions of section ${header || '<root>'}` };
       }
     } else if (oBody !== undefined && tBody === undefined) {
       if (bBody === undefined) {
@@ -640,7 +740,7 @@ export function mergeCargoTomlText(base: string, ours: string, theirs: string): 
       } else if (oBody === bBody) {
         continue;
       } else {
-        return null;
+        return { kind: 'conflict', reason: `edit vs delete on section ${header || '<root>'}` };
       }
     } else if (oBody === undefined && tBody !== undefined) {
       if (bBody === undefined) {
@@ -648,12 +748,12 @@ export function mergeCargoTomlText(base: string, ours: string, theirs: string): 
       } else if (tBody === bBody) {
         continue;
       } else {
-        return null;
+        return { kind: 'conflict', reason: `delete vs edit on section ${header || '<root>'}` };
       }
     }
 
-    if (mergedBody === null) {
-      return null;
+    if (mergedBody === undefined) {
+      continue;
     }
     if (header === '') {
       if (mergedBody !== '') {
@@ -664,12 +764,41 @@ export function mergeCargoTomlText(base: string, ours: string, theirs: string): 
     }
   }
 
-  return { merged: output.join('\n') };
+  return { kind: 'merged', text: output.join('\n') };
 }
 
 interface BarrelDocument {
   headerComments: string[];
   statements: string[];
+}
+
+function stripTrailingLineComment(line: string): string {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === '\\') escaped = true;
+      else if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '\\') escaped = true;
+      else if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === '/' && line[i + 1] === '/') {
+      return line.slice(0, i).trimEnd();
+    }
+  }
+  return line;
 }
 
 function parseBarrelFile(text: string): BarrelDocument | null {
@@ -682,6 +811,7 @@ function parseBarrelFile(text: string): BarrelDocument | null {
 
   for (const line of lines) {
     const trimmed = line.trim();
+    const code = stripTrailingLineComment(trimmed);
     if (current.length === 0) {
       if (trimmed === '') {
         if (inHeader && headerComments.length > 0) {
@@ -696,16 +826,16 @@ function parseBarrelFile(text: string): BarrelDocument | null {
         headerComments.push(line);
         continue;
       }
-      if (!/^export\s+(?:type\s+)?(?:\*|\{)/.test(trimmed)) {
+      if (!/^export\s+(?:type\s+)?(?:\*|\{)/.test(code)) {
         return null;
       }
       inHeader = false;
       current.push(line);
-      for (const ch of trimmed) {
+      for (const ch of code) {
         if (ch === '{') braceDepth++;
         else if (ch === '}') braceDepth--;
       }
-      if (braceDepth === 0 && /from\s+['"][^'"]+['"];?$/.test(trimmed)) {
+      if (braceDepth === 0 && /from\s+['"][^'"]+['"];?$/.test(code)) {
         statements.push(current.join('\n'));
         current = [];
       }
@@ -713,11 +843,11 @@ function parseBarrelFile(text: string): BarrelDocument | null {
     }
 
     current.push(line);
-    for (const ch of trimmed) {
+    for (const ch of code) {
       if (ch === '{') braceDepth++;
       else if (ch === '}') braceDepth--;
     }
-    if (braceDepth === 0 && /from\s+['"][^'"]+['"];?$/.test(trimmed)) {
+    if (braceDepth === 0 && /from\s+['"][^'"]+['"];?$/.test(code)) {
       statements.push(current.join('\n'));
       current = [];
     }
@@ -729,26 +859,57 @@ function parseBarrelFile(text: string): BarrelDocument | null {
   return { headerComments, statements };
 }
 
-function normalizeStatementKey(stmt: string): string {
-  return stmt.replace(/\s+/g, ' ').trim();
+function barrelStatementKey(stmt: string): string | null {
+  const stripped = stmt
+    .split('\n')
+    .map((line) => stripTrailingLineComment(line).trim())
+    .filter((line) => line !== '')
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const namedMatch = /^export\s+(type\s+)?\{[\s\S]*\}\s*from\s+['"]([^'"]+)['"];?$/.exec(stripped);
+  if (namedMatch?.[2]) {
+    const isType = namedMatch[1] !== undefined;
+    return `named:${isType ? 'type' : 'value'}:${namedMatch[2]}`;
+  }
+  const starMatch = /^export\s+(type\s+)?\*(?:\s+as\s+[A-Za-z_$][A-Za-z0-9_$]*)?\s+from\s+['"]([^'"]+)['"];?$/.exec(
+    stripped,
+  );
+  if (starMatch?.[2]) {
+    return `star:${stripped.replace(/;$/, '')}`;
+  }
+  return null;
+}
+
+function indexBarrelStatements(statements: readonly string[]): Map<string, string> | null {
+  const map = new Map<string, string>();
+  for (const stmt of statements) {
+    const key = barrelStatementKey(stmt);
+    if (key === null || map.has(key)) {
+      // Duplicate named export statements targeting the same module in one file -> fallback.
+      return null;
+    }
+    map.set(key, stmt);
+  }
+  return map;
 }
 
 /**
  * Structural 3-way merge for pure TypeScript barrel `index.ts` files (files containing
  * only leading comments and `export ... from '...'` re-export statements).
- * Returns `null` if any side contains non-barrel statements so the caller delegates
- * cleanly to `git merge-file`.
+ * Returns `'fallback'` for non-barrel files so `git merge-file` handles normal code,
+ * and `'conflict'` when both sides touch named exports targeting the same module specifier.
  */
-export function mergeBarrelIndexText(base: string, ours: string, theirs: string): { merged: string } | null {
-  if (ours === theirs) return { merged: ours };
-  if (ours === base) return { merged: theirs };
-  if (theirs === base) return { merged: ours };
+export function mergeBarrelIndexText(base: string, ours: string, theirs: string): StructuralMergeResult {
+  if (ours === theirs) return { kind: 'merged', text: ours };
+  if (ours === base) return { kind: 'merged', text: theirs };
+  if (theirs === base) return { kind: 'merged', text: ours };
 
   const bDoc = parseBarrelFile(base);
   const oDoc = parseBarrelFile(ours);
   const tDoc = parseBarrelFile(theirs);
   if (bDoc === null || oDoc === null || tDoc === null) {
-    return null;
+    return { kind: 'fallback' };
   }
 
   const bHeader = bDoc.headerComments.join('\n');
@@ -760,12 +921,15 @@ export function mergeBarrelIndexText(base: string, ours: string, theirs: string)
   } else if (oHeader === bHeader) {
     mergedHeader = tHeader;
   } else {
-    return null;
+    return { kind: 'conflict', reason: 'divergent barrel header comments' };
   }
 
-  const bSet = new Set(bDoc.statements.map(normalizeStatementKey));
-  const oMap = new Map(oDoc.statements.map((stmt) => [normalizeStatementKey(stmt), stmt]));
-  const tMap = new Map(tDoc.statements.map((stmt) => [normalizeStatementKey(stmt), stmt]));
+  const bMap = indexBarrelStatements(bDoc.statements);
+  const oMap = indexBarrelStatements(oDoc.statements);
+  const tMap = indexBarrelStatements(tDoc.statements);
+  if (bMap === null || oMap === null || tMap === null) {
+    return { kind: 'fallback' };
+  }
 
   const keys: string[] = [];
   const seen = new Set<string>();
@@ -782,18 +946,39 @@ export function mergeBarrelIndexText(base: string, ours: string, theirs: string)
 
   const mergedStatements: string[] = [];
   for (const key of keys) {
-    const inBase = bSet.has(key);
+    const bStmt = bMap.get(key);
     const oStmt = oMap.get(key);
     const tStmt = tMap.get(key);
+
     if (oStmt !== undefined && tStmt !== undefined) {
-      mergedStatements.push(oStmt);
-    } else if (oStmt !== undefined) {
-      if (!inBase) {
+      if (oStmt === tStmt || (bStmt !== undefined && tStmt === bStmt)) {
         mergedStatements.push(oStmt);
-      }
-    } else if (tStmt !== undefined) {
-      if (!inBase) {
+      } else if (bStmt !== undefined && oStmt === bStmt) {
         mergedStatements.push(tStmt);
+      } else {
+        return { kind: 'conflict', reason: `concurrent divergent re-exports for "${key}"` };
+      }
+      continue;
+    }
+
+    if (oStmt !== undefined && tStmt === undefined) {
+      if (bStmt === undefined) {
+        mergedStatements.push(oStmt);
+      } else if (oStmt === bStmt) {
+        // Deleted in theirs.
+      } else {
+        return { kind: 'conflict', reason: `edit vs delete on re-export "${key}"` };
+      }
+      continue;
+    }
+
+    if (oStmt === undefined && tStmt !== undefined) {
+      if (bStmt === undefined) {
+        mergedStatements.push(tStmt);
+      } else if (tStmt === bStmt) {
+        // Deleted in ours.
+      } else {
+        return { kind: 'conflict', reason: `delete vs edit on re-export "${key}"` };
       }
     }
   }
@@ -805,20 +990,26 @@ export function mergeBarrelIndexText(base: string, ours: string, theirs: string)
   if (mergedStatements.length > 0) {
     parts.push(mergedStatements.join('\n'));
   }
-  return { merged: parts.length === 0 ? '' : `${parts.join('\n\n')}\n` };
+  return { kind: 'merged', text: parts.length === 0 ? '' : `${parts.join('\n\n')}\n` };
+}
+
+function ensureTrailingNewline(text: string): string {
+  return text === '' || text.endsWith('\n') ? text : `${text}\n`;
 }
 
 /**
  * Git custom merge driver entrypoint (`%O %A %B [%P]`).
- * Writes merged content back into `oursPath` (`%A`) and returns `0` on clean merge,
- * or delegates to `git merge-file` when a real conflict or unsupported syntax is found.
+ * Writes merged content back into `oursPath` (`%A`) and returns `0` on clean merge.
+ * Delegates to `git merge-file` on `'fallback'`. On `'conflict'`, always exits `1`
+ * (writing explicit conflict markers if `git merge-file` would have merged non-overlapping
+ * hunks cleanly with duplicate keys or semantic conflicts).
  */
 export function runMergeDriver(kind: MergeDriverKind, basePath: string, oursPath: string, theirsPath: string): number {
   const base = readFileSync(basePath, 'utf8');
   const ours = readFileSync(oursPath, 'utf8');
   const theirs = readFileSync(theirsPath, 'utf8');
 
-  let result: { merged: string } | null;
+  let result: StructuralMergeResult;
   switch (kind) {
     case 'json-manifest':
       result = mergeJsonManifestText(base, ours, theirs);
@@ -831,14 +1022,30 @@ export function runMergeDriver(kind: MergeDriverKind, basePath: string, oursPath
       break;
   }
 
-  if (result !== null) {
-    writeFileSync(oursPath, result.merged, 'utf8');
+  if (result.kind === 'merged') {
+    writeFileSync(oursPath, result.text, 'utf8');
     return 0;
   }
 
-  const fallback = spawnSync('git', ['merge-file', oursPath, basePath, theirsPath], {
+  if (result.kind === 'fallback') {
+    const fallback = spawnSync('git', ['merge-file', oursPath, basePath, theirsPath], {
+      stdio: 'inherit',
+      timeout: 30_000,
+    });
+    return fallback.status ?? 1;
+  }
+
+  console.error(`merge-driver (${kind}): conflict: ${result.reason}`);
+  const merged = spawnSync('git', ['merge-file', oursPath, basePath, theirsPath], {
     stdio: 'inherit',
     timeout: 30_000,
   });
-  return fallback.status ?? 1;
+  if (merged.status !== 0) {
+    return 1;
+  }
+  // git merge-file succeeded textually on non-overlapping hunks that still carry a semantic conflict
+  // (e.g. duplicate keys added in different positions); refuse silent exit 0 and write conflict markers.
+  const marked = `<<<<<<< ours\n${ensureTrailingNewline(ours)}=======\n${ensureTrailingNewline(theirs)}>>>>>>> theirs\n`;
+  writeFileSync(oursPath, marked, 'utf8');
+  return 1;
 }

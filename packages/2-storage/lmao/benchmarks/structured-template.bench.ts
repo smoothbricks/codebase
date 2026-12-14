@@ -6,19 +6,18 @@
  * production SpanContext/WriterState and verifies evaluation order plus stored
  * semantics before Mitata starts timing.
  *
- * Run: bun packages/lmao-ttsc/benchmarks/structured-template.bench.ts --quick
+ * Run: bun packages/2-storage/lmao/benchmarks/structured-template.bench.ts --quick
  */
 
 import { bench, do_not_optimize, group, run, summary } from 'mitata';
-import { registerBenchmarkVocabulary } from '../../lmao/benchmarks/vocabularyFixture.ts';
-import type { WriterState } from '../../lmao/src/lib/codegen/fixedPositionWriterGenerator.ts';
-import { resolveMessage } from '../../lmao/src/lib/resolveMessage.ts';
+import type { WriterState } from '../src/lib/codegen/fixedPositionWriterGenerator.ts';
+import { resolveMessage } from '../src/lib/resolveMessage.ts';
 import {
   RUNTIME_HINT_ANALYZED_VALID,
   RUNTIME_HINT_LOG,
   RUNTIME_HINT_MESSAGE_LAYOUT_DYNAMIC_ONLY,
   RUNTIME_HINT_MESSAGE_LAYOUT_STATIC_ONLY,
-} from '../../lmao/src/lib/runtimeHint.ts';
+} from '../src/lib/runtimeHint.ts';
 import {
   createSpanBuffer,
   createTraceRoot,
@@ -31,7 +30,8 @@ import {
   type SpanBuffer,
   type SpanLoggerImpl,
   TestTracer,
-} from '../../lmao/src/node.ts';
+} from '../src/node.ts';
+import { registerBenchmarkVocabulary } from './vocabularyFixture.ts';
 
 const QUICK = process.argv.includes('--quick');
 const FORMAT = process.argv.includes('--json') ? 'json' : process.argv.includes('--markdown') ? 'markdown' : 'mitata';

@@ -6,13 +6,12 @@
  * direct cases model the current transformer seam: WriterState allocates the
  * row, then generated code stores the packed header and proven fields.
  *
- * Run: bun packages/lmao-ttsc/benchmarks/log-inline.bench.ts --quick
+ * Run: bun packages/2-storage/lmao/benchmarks/log-inline.bench.ts --quick
  */
 
 import { bench, do_not_optimize, group, run } from 'mitata';
-import { registerBenchmarkVocabulary } from '../../lmao/benchmarks/vocabularyFixture.ts';
-import type { WriterState } from '../../lmao/src/lib/codegen/fixedPositionWriterGenerator.ts';
-import { resolveMessage } from '../../lmao/src/lib/resolveMessage.ts';
+import type { WriterState } from '../src/lib/codegen/fixedPositionWriterGenerator.ts';
+import { resolveMessage } from '../src/lib/resolveMessage.ts';
 import {
   type MessageLayoutFamily,
   RUNTIME_HINT_ANALYZED_VALID,
@@ -22,7 +21,7 @@ import {
   RUNTIME_HINT_MESSAGE_LAYOUT_STATIC_ONLY,
   RUNTIME_HINT_MESSAGE_PHYSICAL_PACKED,
   RUNTIME_HINT_RESULT,
-} from '../../lmao/src/lib/runtimeHint.ts';
+} from '../src/lib/runtimeHint.ts';
 import {
   createSpanBuffer,
   createTraceRoot,
@@ -36,7 +35,8 @@ import {
   type SpanBuffer,
   type SpanLoggerImpl,
   TestTracer,
-} from '../../lmao/src/node.ts';
+} from '../src/node.ts';
+import { registerBenchmarkVocabulary } from './vocabularyFixture.ts';
 
 const QUICK = process.argv.includes('--quick');
 const FORMAT = process.argv.includes('--json') ? 'json' : process.argv.includes('--markdown') ? 'markdown' : 'mitata';

@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * After a land moves main: rebuild exactly the build units developer links judge stale in this checkout, so a link
- * from another checkout keeps describing HEAD (packages/nx-plugin/managed/raw/tooling/direnv/developer-links.ts,
+ * from another checkout keeps describing HEAD (packages/4-devtools/nx-plugin/managed/raw/tooling/direnv/developer-links.ts,
  * staleBuilds). The list is the judge's own: every workspace package's stale units and the rebuild each names, run
  * once each. After a gated land every one is an Nx cache hit, so the window in which a link refuses is seconds.
  */

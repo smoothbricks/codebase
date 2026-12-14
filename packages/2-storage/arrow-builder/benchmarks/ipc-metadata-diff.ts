@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { tableToIPC } from '@uwdata/flechette';
-import { MessageHeader } from '../../../extern/flechette/src/constants.js';
-import { decodeMessage } from '../../../extern/flechette/src/decode/message.js';
+import { MessageHeader } from '@uwdata/flechette/src/constants.js';
+import { decodeMessage } from '@uwdata/flechette/src/decode/message.js';
 import {
   createDictionary16Data,
   createFloat64Data,

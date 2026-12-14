@@ -3892,6 +3892,7 @@ const arrive = (test) => new Promise((resolve, reject) => {
     const everywhere = new Set([
       '/opt/bin/cowshed',
       '/elsewhere/cowshed',
+      '/workspace/packages/6-platform/cowshed/bin/cowshed',
       '/workspace/packages/cowshed/bin/cowshed',
       '/workspace/node_modules/@smoothbricks/cowshed/bin/cowshed',
     ]);
@@ -3915,9 +3916,11 @@ const arrive = (test) => new Promise((resolve, reject) => {
     expect(select(undefined, undefined, ':/usr/bin')).toBeUndefined();
     everywhere.delete('/elsewhere/cowshed');
     everywhere.add('/workspace/cowshed');
-    expect(select(undefined, undefined, ':/usr/bin')).toBe('/workspace/packages/cowshed/bin/cowshed');
+    expect(select(undefined, undefined, ':/usr/bin')).toBe('/workspace/packages/6-platform/cowshed/bin/cowshed');
     everywhere.delete('/workspace/cowshed');
-    // 4. Only when PATH provides none does the workspace's own launcher answer.
+    // 4. Only when PATH provides none does the workspace's own launcher answer (layered first, then flat).
+    expect(select(undefined, undefined, '/usr/bin')).toBe('/workspace/packages/6-platform/cowshed/bin/cowshed');
+    everywhere.delete('/workspace/packages/6-platform/cowshed/bin/cowshed');
     expect(select(undefined, undefined, '/usr/bin')).toBe('/workspace/packages/cowshed/bin/cowshed');
     // 5. A linked workspace's launcher answers when the workspace has none of its own.
     everywhere.delete('/workspace/packages/cowshed/bin/cowshed');

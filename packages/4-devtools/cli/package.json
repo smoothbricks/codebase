@@ -41,6 +41,13 @@
       "import": "./dist/monorepo/git-config.js",
       "default": "./dist/monorepo/git-config.js"
     },
+    "./monorepo/published-exports": {
+      "types": "./dist/monorepo/published-exports.d.ts",
+      "bun": "./src/monorepo/published-exports.ts",
+      "development": "./src/monorepo/published-exports.ts",
+      "import": "./dist/monorepo/published-exports.js",
+      "default": "./dist/monorepo/published-exports.js"
+    },
     "./release/pack": {
       "types": "./dist/release/pack.d.ts",
       "development": "./src/release/pack.ts",

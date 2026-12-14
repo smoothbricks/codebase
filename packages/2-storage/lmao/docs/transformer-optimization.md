@@ -6,9 +6,9 @@ extrapolate the measured tag-write numbers to the newer span setup or Op-local l
 claimed for either path without a dedicated benchmark.
 
 Measured on Apple M5 Max, bun/JSC. The tag-write numbers below come from
-`packages/lmao-ttsc/benchmarks/inline-vs-codegen.bench.ts`; boundary numbers are cited from
-`packages/lmao/benchmarks/wasm-boundary.bench.ts`. They are historical evidence for those exact shapes only. No result
-in this document measures the shipped Op-local template-ID pipeline.
+`packages/2-storage/lmao/benchmarks/inline-vs-codegen.bench.ts`; boundary numbers are cited from
+`packages/2-storage/lmao/benchmarks/wasm-boundary.bench.ts`. They are historical evidence for those exact shapes only.
+No result in this document measures the shipped Op-local template-ID pipeline.
 
 ## Bench: 6 tag writes (1 enum, 2 category, 2 number, 1 bool)
 
@@ -203,8 +203,8 @@ cannot write. That is a memory/layout specialization, not another export-call ba
 unimplemented pending semantic coverage for dynamic access, `.with(...)`, composed libraries, and untransformed callers.
 
 **Measured result (Apple M5 Max, Bun 1.3.14, three Mitata runs).** The retained
-`packages/lmao/benchmarks/wasm-boundary.bench.ts` compares balanced allocate/start/free cycles using identical logical
-identity, system, u8, u32, and f64 storage:
+`packages/2-storage/lmao/benchmarks/wasm-boundary.bench.ts` compares balanced allocate/start/free cycles using identical
+logical identity, system, u8, u32, and f64 storage:
 
 | Cycle             | Separate allocations | Superblock |                  Result |
 | ----------------- | -------------------: | ---------: | ----------------------: |

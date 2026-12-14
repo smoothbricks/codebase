@@ -5,17 +5,17 @@
  * WriterState. It compares the generic object fallback, the generated fluent
  * writer, direct transformer output, and the staged batching candidate.
  *
- * Run: bun packages/lmao-ttsc/benchmarks/inline-vs-codegen.bench.ts --quick
+ * Run: bun packages/2-storage/lmao/benchmarks/inline-vs-codegen.bench.ts --quick
  */
 
 import { bench, do_not_optimize, group, run } from 'mitata';
-import type { WriterState } from '../../lmao/src/lib/codegen/fixedPositionWriterGenerator.ts';
-import type { TagWriter as ContextTagWriter } from '../../lmao/src/lib/opContext/spanContextTypes.ts';
+import type { WriterState } from '../src/lib/codegen/fixedPositionWriterGenerator.ts';
+import type { TagWriter as ContextTagWriter } from '../src/lib/opContext/spanContextTypes.ts';
 import {
   RUNTIME_HINT_ANALYZED_VALID,
   RUNTIME_HINT_MESSAGE_LAYOUT_DYNAMIC_ONLY,
   RUNTIME_HINT_TAG,
-} from '../../lmao/src/lib/runtimeHint.ts';
+} from '../src/lib/runtimeHint.ts';
 import {
   createSpanBuffer,
   createTraceRoot,
@@ -26,7 +26,7 @@ import {
   S,
   type SpanBuffer,
   TestTracer,
-} from '../../lmao/src/node.ts';
+} from '../src/node.ts';
 
 const CAPACITY = 64;
 const FORMAT = process.argv.includes('--json') ? 'json' : process.argv.includes('--markdown') ? 'markdown' : 'mitata';

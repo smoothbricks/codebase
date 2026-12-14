@@ -8,7 +8,7 @@ enforces it** ("review" means the lead who briefed you, or a maintainer, checks 
 files this card points at, and a scoped rule there is more precise than a generic sentence here: name a conflict and fix
 it at the owner. `CLAUDE.md` is a symlink to this file. `bun`, `nx` and `cargo` come from the repo's devenv: in a shed
 `cowshed exec` supplies them; on `main`, or under `cowshed exec --host`, wrap the command in `direnv exec .`. `cowshed`
-is the host-installed CLI of `packages/cowshed`.
+is the host-installed CLI of `packages/6-platform/cowshed`.
 
 ## Words used below
 
@@ -16,13 +16,13 @@ is the host-installed CLI of `packages/cowshed`.
   hand off to it (or to a maintainer if you have no lead).
 - **Owner**: whoever was assigned a path or unit in a brief; a path nobody owns belongs to the lead who is working on
   it. Ask the lead when you're unsure.
-- **cowshed**: the workspace tool, built in this repository (`packages/cowshed`). A **shed** is one cowshed workspace: a
-  warm copy-on-write clone of `main` with its own branch and build volume. `cowshed fork <ws> --project <checkout>`
-  creates one, `cowshed path <ws>` prints its directory, `cowshed rm <ws>` retires it; `<ws>` is the shed's name (its
-  `.cowshed/workspace.json` `workspace` field, whose `role` says shed or main). **main** is the shared checkout
-  (`cowshed path main`); while agents work concurrently, none edits code there (rule 3). These commands run from the
-  trusted host shell: a sandboxed worker's cowshed CLI is refused at its first write, so it hands fork, land, `rm` and
-  `gc` to its lead.
+- **cowshed**: the workspace tool, built in this repository (`packages/6-platform/cowshed`). A **shed** is one cowshed
+  workspace: a warm copy-on-write clone of `main` with its own branch and build volume.
+  `cowshed fork <ws> --project <checkout>` creates one, `cowshed path <ws>` prints its directory, `cowshed rm <ws>`
+  retires it; `<ws>` is the shed's name (its `.cowshed/workspace.json` `workspace` field, whose `role` says shed or
+  main). **main** is the shared checkout (`cowshed path main`); while agents work concurrently, none edits code there
+  (rule 3). These commands run from the trusted host shell: a sandboxed worker's cowshed CLI is refused at its first
+  write, so it hands fork, land, `rm` and `gc` to its lead.
 - **cowshed exec**: `cowshed exec <ws> -- <cmd>` runs a build, test or bench as a cowshed job: its class sets the
   priority the kernel schedules it at, and its own jobserver (`--want`, at most one token per core) bounds the compiler
   and test threads it starts. Name `--want <n>` on every build, test suite or Nx run you start: the job then waits its
@@ -101,7 +101,7 @@ is the host-installed CLI of `packages/cowshed`.
    expensive host fixture stays out of ordinary test dependencies; the land gate reaches its dedicated target when its
    inputs change. A test tears down the fixtures it physically owns on every exit path. _Enforced by: `cowshed exec`;
    the root `lint` policies `TEST-CLOCK-ORACLE` (deadlines and elapsed-time asserts) and `TEST-ONE-WALK` (duplicate
-   walks), on changed tests only (`packages/nx-plugin/README.md`); review for the test boundary._
+   walks), on changed tests only (`packages/4-devtools/nx-plugin/README.md`); review for the test boundary._
 6. **Workarounds.** When a step fails, or you are about to make a failing, slow or blocked step pass without fixing its
    cause (a sleep used as a wait; a retry or rerun around the failure; a bound raised, or a check skipped or waived, to
    get a pass; a fallback; an env var, a lock or marker file, a wrapper protocol or hook; test serialization; SIGSTOP or
@@ -160,7 +160,7 @@ is the host-installed CLI of `packages/cowshed`.
    inference → thread the precise type from input through storage to the returned value, and fix the source API, not the
    caller. No `as any`, `as unknown as`, or `JSON.parse(...) as T`; `as const`, `satisfies` and an `unknown` generic
    default that preserves inference are fine. _Enforced by: ESLint `@typescript-eslint/no-unsafe-type-assertion` on
-   `packages/*/src` and every module of `tooling/` (each project's inferred `lint` target)._
+   `packages/*/*/src` and every module of `tooling/` (each project's inferred `lint` target)._
 10. **Boundaries.** When you parse bytes, JSON, a fixture or a payload from another process, language or file → validate
     with code generated from the owning schema (Typia `validate`/`createValidate` for TypeScript envelopes and JSON, the
     owning generated codec or schema validator for wire and domain payloads, never a second validator) and return a
@@ -260,11 +260,13 @@ conversion. The specs below own the rest, not a handwritten API or enum inventor
 - `specs/lmao/00_package_architecture.md`: package ownership, dependency direction and allocation strategy.
 - `specs/lmao/01a_trace_schema_system.md`: storage by schema kind, raw-string lanes and cold-path encoding.
 - `specs/lmao/01l_op_context_pattern.md`: inference-preserving contexts and Op authoring.
-- `packages/lmao/README.md`: tracer wiring, trace-testing and the TraceQuery/SQLite inspection entry.
-- `packages/nx-plugin/README.md`: inferred targets, Cargo closures, runtime inputs and build-state output safety.
+- `packages/2-storage/lmao/README.md`: tracer wiring, trace-testing and the TraceQuery/SQLite inspection entry.
+- `packages/4-devtools/nx-plugin/README.md`: inferred targets, Cargo closures, runtime inputs and build-state output
+  safety.
 - `specs/cowshed/16_build_volumes.md`: workspace-owned build state, warm forks, seed compaction and adoption.
-- `packages/cowshed/skills/cowshed/SKILL.md`: the shed workflow: fork, exec, land, and what to do when `rm` refuses.
-- `packages/cowshed/docs/agents.md`: workspace ownership and the agent-facing CLI workflow.
+- `packages/6-platform/cowshed/skills/cowshed/SKILL.md`: the shed workflow: fork, exec, land, and what to do when `rm`
+  refuses.
+- `packages/6-platform/cowshed/docs/agents.md`: workspace ownership and the agent-facing CLI workflow.
 - `tooling/land-host.sh` and `tooling/land-host.test.ts`: the declared land gate and its refusal evidence.
 
 ## Documentation custody

@@ -6,7 +6,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { prunePublishedExports } from '../../../4-devtools/cli/src/monorepo/published-exports.ts';
+import { prunePublishedExports } from '@smoothbricks/cli/monorepo/published-exports';
 
 const root = fileURLToPath(new URL('../../../..', import.meta.url));
 /** Runs one step and logs its wall time, on failure too, so a slow run names the step that was slow. */

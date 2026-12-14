@@ -173,7 +173,7 @@ try {
   await Bun.write(
     projectPath,
     JSON.stringify({
-      extends: resolve(benchmarkDir, '../../../../tsconfig.base.json'),
+      extends: resolve(benchmarkDir, '../../../../../tsconfig.base.json'),
       compilerOptions: {
         composite: false,
         declaration: false,

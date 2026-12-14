@@ -212,6 +212,7 @@ export type TempVolume = Pick<
 
 /** Workspace-provided cowshed launchers, in the order a workspace that provides one names them. */
 const WORKSPACE_COWSHED_LAUNCHERS = [
+  'packages/6-platform/cowshed/bin/cowshed',
   'packages/cowshed/bin/cowshed',
   'node_modules/@smoothbricks/cowshed/bin/cowshed',
 ] as const;

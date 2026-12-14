@@ -8,12 +8,12 @@ import { linkedRebuilds } from './rebuild-linked.js';
 let root = '';
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-it('asks the link judge about every workspace package and runs each rebuild it names once', () => {
+it('asks the link judge about every layered workspace package and runs each rebuild it names once', () => {
   root = mkdtempSync(join(tmpdir(), 'rebuild-linked-'));
   for (const [directory, name] of [
-    ['cowshed', '@smoothbricks/cowshed'],
-    ['cli', '@smoothbricks/cli'],
-    ['unnamed', undefined],
+    ['6-platform/cowshed', '@smoothbricks/cowshed'],
+    ['4-devtools/cli', '@smoothbricks/cli'],
+    ['1-base/unnamed', undefined],
   ] as const) {
     mkdirSync(join(root, 'packages', directory), { recursive: true });
     writeFileSync(
@@ -30,17 +30,21 @@ it('asks the link judge about every workspace package and runs each rebuild it n
     unit,
     rebuild,
     workspaceRoot: root,
-    input: 'packages/cowshed/package.json',
+    input: 'packages/6-platform/cowshed/package.json',
     change: 'changed',
   });
   const rebuilds = linkedRebuilds(root, (packageName) => {
     asked.push(packageName);
     return packageName === '@smoothbricks/cowshed'
       ? [
-          stale(packageName, 'packages/cowshed/.cache/bin/darwin-arm64', 'nx run cowshed:cli-arm64-macos'),
-          stale(packageName, 'packages/cowshed/.cache/native-dev/darwin-arm64', 'nx run cowshed:napi-arm64-macos'),
-          stale(packageName, 'packages/cowshed/dist/ts', 'nx run cowshed:build'),
-          stale(packageName, 'packages/cowshed/dist/ts/bin', 'nx run cowshed:build'),
+          stale(packageName, 'packages/6-platform/cowshed/.cache/bin/darwin-arm64', 'nx run cowshed:cli-arm64-macos'),
+          stale(
+            packageName,
+            'packages/6-platform/cowshed/.cache/native-dev/darwin-arm64',
+            'nx run cowshed:napi-arm64-macos',
+          ),
+          stale(packageName, 'packages/6-platform/cowshed/dist/ts', 'nx run cowshed:build'),
+          stale(packageName, 'packages/6-platform/cowshed/dist/ts/bin', 'nx run cowshed:build'),
         ]
       : [];
   });
@@ -50,4 +54,22 @@ it('asks the link judge about every workspace package and runs each rebuild it n
     'nx run cowshed:cli-arm64-macos',
     'nx run cowshed:napi-arm64-macos',
   ]);
+});
+
+it('also discovers flat single-level packages/<pkg> checkouts alongside layered ones', () => {
+  root = mkdtempSync(join(tmpdir(), 'rebuild-linked-flat-'));
+  for (const [directory, name] of [
+    ['legacy-pkg', '@smoothbricks/legacy'],
+    ['4-devtools/cli', '@smoothbricks/cli'],
+  ] as const) {
+    mkdirSync(join(root, 'packages', directory), { recursive: true });
+    writeFileSync(join(root, 'packages', directory, 'package.json'), JSON.stringify({ name }));
+  }
+  const asked: string[] = [];
+  const rebuilds = linkedRebuilds(root, (packageName) => {
+    asked.push(packageName);
+    return [];
+  });
+  expect(asked.sort()).toEqual(['@smoothbricks/cli', '@smoothbricks/legacy']);
+  expect(rebuilds).toEqual([]);
 });

@@ -393,6 +393,7 @@ export interface PackageJson extends PackageCatalogs {
   files?: string[];
   bin?: string | StringMap;
   exports?: PackageExports;
+  imports?: PackageExportMap;
   workspaces?: string[] | PackageWorkspacesObject;
   dependencies?: StringMap;
   devDependencies?: StringMap;

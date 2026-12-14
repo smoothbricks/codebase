@@ -191,4 +191,54 @@ describe('architecture policy gates', () => {
       },
     );
   });
+
+  it('scans scripts/ and benchmarks/ and handles regex literals containing quotes before imports', () => {
+    withTempWorkspace(
+      {
+        'package.json': JSON.stringify({ name: '@test/root', private: true, workspaces: ['packages/*/*'] }),
+        'packages/1-base/a/package.json': JSON.stringify({ name: '@test/a', version: '0.1.0' }),
+        'packages/2-storage/b/package.json': JSON.stringify({ name: '@test/b', version: '0.1.0' }),
+        'packages/2-storage/b/scripts/check.mjs': [
+          "const re = /don't/;",
+          'const ratio = 10 / 2;',
+          "import { x } from '../../1-base/a/src/index.js';",
+          'export { re, ratio, x };',
+        ].join('\n'),
+        'packages/2-storage/b/benchmarks/run.bench.ts':
+          "import { y } from '../../1-base/a/src/index.js';\nexport { y };\n",
+      },
+      (root) => {
+        const findings = evaluateArchitecturePolicy(root).filter((f) => f.code === 'REL-IMPORT-CROSS-PKG');
+        expect(findings.map((f) => f.subject).sort()).toEqual([
+          'packages/2-storage/b/benchmarks/run.bench.ts',
+          'packages/2-storage/b/scripts/check.mjs',
+        ]);
+      },
+    );
+  });
+
+  it('rejects native target outputting directly into dist/ts and parses JSONC tsconfig.lib.json', () => {
+    withTempWorkspace(
+      {
+        'package.json': JSON.stringify({ name: '@test/root', private: true, workspaces: ['packages/*/*'] }),
+        'packages/1-base/lib/package.json': JSON.stringify({
+          name: '@test/lib',
+          version: '0.1.0',
+          nx: {
+            targets: {
+              'scriptc-x64-linux': {
+                outputs: ['{projectRoot}/dist/ts'],
+              },
+            },
+          },
+        }),
+        'packages/1-base/lib/tsconfig.lib.json':
+          '{\n  // JSONC comment\n  "compilerOptions": { "outDir": "dist/ts", },\n}\n',
+      },
+      (root) => {
+        const codes = new Set(evaluateArchitecturePolicy(root).map((f) => f.code));
+        expect(codes.has('MULTIPLAT-DISJOINT-DIST')).toBe(true);
+      },
+    );
+  });
 });
