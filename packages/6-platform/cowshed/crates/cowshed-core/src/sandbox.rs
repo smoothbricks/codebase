@@ -236,6 +236,17 @@ impl SandboxConfig {
         Ok(crate::storage::bootstrap::main_cowshed_config(main_root)?.nx_remote_cache())
     }
 
+    /// `[gateway.services.<name>]` from main's `.cowshed.toml`: trusted from main's checkout
+    /// alone, never from a fork's copy.
+    pub fn host_services(
+        &self,
+    ) -> crate::Result<Vec<crate::storage::bootstrap::HostServiceConfig>> {
+        let main_root = self.main_mount.as_deref().unwrap_or(&self.workspace_mount);
+        Ok(crate::storage::bootstrap::main_cowshed_config(main_root)?
+            .host_services()
+            .to_vec())
+    }
+
     /// [`Self::configure_capabilities_for`] a command at the workspace root: the snapshot a
     /// supervisor starts with.
     pub fn configure_capabilities(&mut self) -> crate::Result<()> {

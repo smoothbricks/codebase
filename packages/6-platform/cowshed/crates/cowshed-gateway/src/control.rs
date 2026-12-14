@@ -21,10 +21,11 @@ use cowshed_os::deadline::{self, Peer, PeerStream, WaitError};
 
 use cowshed_gateway_types::{
     DISK_LEASE_OP, DaemonStatus, DiskClass, EgressGrant, EgressMode, FIRST_LAUNCH_OP, FirstLaunch,
-    FirstLaunchProbe, HostPattern, LeaseClass, LeaseState, MirrorRoute, PhaseShare, RAM_DETACH_OP,
-    RAM_LEASE_OP, RamAttachRefusal, RamDetached, RamDiskAttached, RamDiskDevice, RamDiskEntry,
-    RamDiskSectors, RamDisks, TASK_ADMIT_OP, TaskClass, TaskGrant, TaskOutcome, TaskQueueStatus,
-    TaskRunCaps, WorkspaceCa, WorkspaceEndpoint, WorkspacePolicy, WorkspaceSession, WorkspaceToken,
+    FirstLaunchProbe, HostPattern, HostServiceRoute, LeaseClass, LeaseState, MirrorRoute,
+    PhaseShare, RAM_DETACH_OP, RAM_LEASE_OP, RamAttachRefusal, RamDetached, RamDiskAttached,
+    RamDiskDevice, RamDiskEntry, RamDiskSectors, RamDisks, TASK_ADMIT_OP, TaskClass, TaskGrant,
+    TaskOutcome, TaskQueueStatus, TaskRunCaps, WorkspaceCa, WorkspaceEndpoint, WorkspacePolicy,
+    WorkspaceSession, WorkspaceToken,
 };
 
 use crate::{
@@ -971,6 +972,34 @@ impl EndpointWire {
 struct PolicyWire {
     grants: Vec<GrantWire>,
     mirrors: Vec<MirrorWire>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    host_services: Vec<HostServiceWire>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HostServiceWire {
+    name: String,
+    port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bearer_token_file: Option<PathBuf>,
+}
+
+impl From<&HostServiceRoute> for HostServiceWire {
+    fn from(route: &HostServiceRoute) -> Self {
+        Self {
+            name: route.name.clone(),
+            port: route.target.port,
+            bearer_token_file: route.bearer_token_file.clone(),
+        }
+    }
+}
+
+impl HostServiceWire {
+    fn to_route(&self) -> Result<HostServiceRoute, ControlError> {
+        HostServiceRoute::loopback(self.name.clone(), self.port, self.bearer_token_file.clone())
+            .map_err(|error| ControlError::InvalidSession(error.to_string()))
+    }
 }
 
 impl From<&WorkspacePolicy> for PolicyWire {
@@ -978,6 +1007,11 @@ impl From<&WorkspacePolicy> for PolicyWire {
         Self {
             grants: policy.grants.iter().map(GrantWire::from).collect(),
             mirrors: policy.mirrors.iter().map(MirrorWire::from).collect(),
+            host_services: policy
+                .host_services
+                .iter()
+                .map(HostServiceWire::from)
+                .collect(),
         }
     }
 }
@@ -994,6 +1028,11 @@ impl PolicyWire {
                 .mirrors
                 .iter()
                 .map(MirrorWire::to_route)
+                .collect::<Result<_, _>>()?,
+            host_services: self
+                .host_services
+                .iter()
+                .map(HostServiceWire::to_route)
                 .collect::<Result<_, _>>()?,
         };
         policy

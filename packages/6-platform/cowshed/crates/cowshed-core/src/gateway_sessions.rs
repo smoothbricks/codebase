@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use cowshed_gateway_types::{
-    CanonicalHost, ConfigError, DaemonStatus, EgressGrant, WorkspaceCa, WorkspaceEndpoint,
-    WorkspacePolicy, WorkspaceSession, WorkspaceToken,
+    CanonicalHost, ConfigError, DaemonStatus, EgressGrant, HostServiceRoute, WorkspaceCa,
+    WorkspaceEndpoint, WorkspacePolicy, WorkspaceSession, WorkspaceToken,
 };
 use sha2::{Digest as _, Sha256};
 
@@ -409,9 +409,19 @@ pub fn stable_workspace_id(
 /// with no standing grants. An explicit rule matching that host and port replaces the default,
 /// including an opaque rule. Private registries still require their own grants and admission.
 pub fn policy_from_grants(grants: &GrantSet) -> Result<WorkspacePolicy> {
+    policy_from_grants_and_services(grants, &[])
+}
+
+/// Explicit egress grants, anonymous public npm reads on HTTPS port 443, and any host loopback
+/// services declared in main's `.cowshed.toml`.
+pub fn policy_from_grants_and_services(
+    grants: &GrantSet,
+    host_services: &[HostServiceRoute],
+) -> Result<WorkspacePolicy> {
     let mut policy = WorkspacePolicy {
         grants: Vec::new(),
         mirrors: Vec::new(),
+        host_services: host_services.to_vec(),
     };
     for rule in &grants.egress {
         for &port in rule.effective_ports() {
@@ -506,7 +516,7 @@ fn session_snapshot_from_fact(fact: GatewaySessionFact) -> Result<WorkspaceSessi
             "cowshed doctor --json",
         )
     })?;
-    let policy = policy_from_grants(&fact.grants)?;
+    let policy = policy_from_grants_and_services(&fact.grants, &fact.host_services)?;
     // The endpoint is judged last: an invalid token, CA or policy is named before it.
     let endpoint =
         session_endpoint(fact.port_block, &fact.store, &fact.incarnation).map_err(|error| {

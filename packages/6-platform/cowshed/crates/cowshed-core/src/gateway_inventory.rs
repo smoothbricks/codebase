@@ -115,6 +115,8 @@ pub struct GatewaySessionFact {
     pub mount_id: u64,
     pub mount: PathBuf,
     pub grants: GrantSet,
+    /// Host loopback services declared in main's `.cowshed.toml` (`[gateway.services.<name>]`).
+    pub host_services: Vec<cowshed_gateway_types::HostServiceRoute>,
     /// macOS: the block whose base the gateway listens on. `None` for a Linux workspace, which
     /// holds no block and is served on its incarnation's socket in `store`.
     pub port_block: Option<PortBlock>,
@@ -269,6 +271,7 @@ impl fmt::Debug for GatewaySessionFact {
             .field("mount_id", &self.mount_id)
             .field("mount", &self.mount)
             .field("grants", &self.grants)
+            .field("host_services", &self.host_services)
             .field("port_block", &self.port_block)
             .field("store", &self.store)
             .field("credentials", &self.credentials)
@@ -2227,15 +2230,20 @@ impl NativeGatewayInventory {
                 message: error.to_string(),
             })?
             .grants;
-        self.load_session_fact(
-            &layout,
-            &owned_repo_ids,
-            &project_grants,
-            derived,
-            metadata,
-            &mount,
-        )
-        .map(Some)
+        let main_mount = if workspace.is_main() {
+            Some(mount.clone())
+        } else {
+            authoritative_checkout_path(&layout, repo_id)?
+        };
+        let host_services = load_project_host_services(main_mount.as_deref())?;
+        let project_context = ProjectSessionContext {
+            layout: &layout,
+            owned_repo_ids: &owned_repo_ids,
+            project_grants: &project_grants,
+            host_services: &host_services,
+        };
+        self.load_session_fact(&project_context, derived, metadata, &mount)
+            .map(Some)
     }
 
     fn load_derived(&self, repo_id: &RepoId) -> Result<DerivedInventory, GatewayInventoryError> {
@@ -2338,6 +2346,18 @@ impl NativeGatewayInventory {
                 message: error.to_string(),
             })?
             .grants;
+        let main_volume = crate::storage::apfs::volume_key(repo_id, &WorkspaceName::main());
+        let main_mount = match mount_paths.get(&main_volume) {
+            Some(path) => Some(path.clone()),
+            None => authoritative_checkout_path(&layout, repo_id)?,
+        };
+        let host_services = load_project_host_services(main_mount.as_deref())?;
+        let project_context = ProjectSessionContext {
+            layout: &layout,
+            owned_repo_ids: &owned_repo_ids,
+            project_grants: &project_grants,
+            host_services: &host_services,
+        };
         let mut inventory = AttachedInventory::default();
         for workspace in derived {
             match workspace.mount_state {
@@ -2370,9 +2390,7 @@ impl NativeGatewayInventory {
             // `mnt/<owner>/<repo>/` — and `ApfsExecutionHost::mounts` only reports a volume as
             // mounted when the kernel has it at exactly that path.
             inventory.attached.push(self.load_session_fact(
-                &layout,
-                &owned_repo_ids,
-                &project_grants,
+                &project_context,
                 workspace,
                 metadata,
                 mount,
@@ -2383,9 +2401,7 @@ impl NativeGatewayInventory {
 
     fn load_session_fact(
         &self,
-        layout: &StorageLayout,
-        owned_repo_ids: &OwnedRepoIds,
-        project_grants: &crate::project_policy::ProjectGrants,
+        project: &ProjectSessionContext<'_>,
         workspace: DerivedWorkspace,
         metadata: DetachedWorkspaceMetadata,
         mount: &Path,
@@ -2396,20 +2412,21 @@ impl NativeGatewayInventory {
                 message: "gateway session workspace is not mounted".to_owned(),
             });
         };
-        let image_paths = canonical_image_paths(layout, &workspace.workspace)?;
+        let image_paths = canonical_image_paths(project.layout, &workspace.workspace)?;
         let port_block = recorded_port_block(workspace.workspace.repo(), &metadata)?;
         let credentials = read_gateway_workspace_credentials(
-            owned_repo_ids,
+            project.owned_repo_ids,
             &workspace.workspace,
             mount,
             image_paths.ca_private_key(),
         )?;
-        let project_policy = &layout.project().policy;
-        let grants = crate::project_policy::effective_grants(&metadata.grants, project_grants)
-            .map_err(|error| GatewayInventoryError::InvalidMetadata {
-                path: project_policy.clone(),
-                message: error.to_string(),
-            })?;
+        let project_policy = &project.layout.project().policy;
+        let grants =
+            crate::project_policy::effective_grants(&metadata.grants, project.project_grants)
+                .map_err(|error| GatewayInventoryError::InvalidMetadata {
+                    path: project_policy.clone(),
+                    message: error.to_string(),
+                })?;
         Ok(GatewaySessionFact {
             repo_id: workspace.workspace.repo().clone(),
             workspace: workspace.workspace.name().clone(),
@@ -2419,11 +2436,45 @@ impl NativeGatewayInventory {
             mount_id,
             mount: mount.to_owned(),
             grants,
+            host_services: project.host_services.to_vec(),
             port_block,
             store: self.storage.store().to_owned(),
             credentials,
         })
     }
+}
+
+struct ProjectSessionContext<'a> {
+    layout: &'a StorageLayout,
+    owned_repo_ids: &'a OwnedRepoIds,
+    project_grants: &'a crate::project_policy::ProjectGrants,
+    host_services: &'a [cowshed_gateway_types::HostServiceRoute],
+}
+
+fn load_project_host_services(
+    main_mount: Option<&Path>,
+) -> Result<Vec<cowshed_gateway_types::HostServiceRoute>, GatewayInventoryError> {
+    let Some(main_mount) = main_mount else {
+        return Ok(Vec::new());
+    };
+    let config = crate::storage::bootstrap::main_cowshed_config(main_mount).map_err(|error| {
+        GatewayInventoryError::InvalidMetadata {
+            path: main_mount.join(".cowshed.toml"),
+            message: error.to_string(),
+        }
+    })?;
+    config
+        .host_services()
+        .iter()
+        .map(|service| {
+            service
+                .to_gateway_route()
+                .map_err(|error| GatewayInventoryError::InvalidMetadata {
+                    path: main_mount.join(".cowshed.toml"),
+                    message: error.to_string(),
+                })
+        })
+        .collect()
 }
 
 /// The recorded projects no positive pending retirement removes from the gateway's mounts: an

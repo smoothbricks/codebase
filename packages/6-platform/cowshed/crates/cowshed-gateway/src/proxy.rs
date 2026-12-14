@@ -34,7 +34,8 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 
 use cowshed_gateway_types::{
-    CanonicalHost, CanonicalTarget, EgressMode, TargetScheme, raw_path_admissible,
+    CanonicalHost, CanonicalTarget, EgressMode, TargetScheme, parse_host_service_request_path,
+    raw_path_admissible,
 };
 
 use crate::{
@@ -259,6 +260,16 @@ async fn handle_request(
     }
     if audit_kind == AuditKind::Sim {
         return Ok(handle_sim_request(request, context, admission, request_deadline).await);
+    }
+    if admission.host_service && is_websocket_upgrade(&request) {
+        return Ok(handle_host_service_websocket(
+            request,
+            context,
+            admission,
+            admitted_at,
+            request_deadline,
+        )
+        .await);
     }
     let health = upstream_health(&context, &admission.target).await;
     if admission.protocol.is_some() {
@@ -2024,6 +2035,10 @@ async fn prepare_upstream_request(
             parts.headers.insert(record.header_name.clone(), value);
         }
     }
+    if let Some(token_path) = admission.host_service_bearer_file.as_deref() {
+        let value = read_host_service_bearer_header(token_path).await?;
+        parts.headers.insert(header::AUTHORIZATION, value);
+    }
     let (version, uri) = upstream_request_target(transport, &admission.target, path).map_err(
         |error| match error {
             UpstreamUriError::RawTransport => StatusCode::BAD_GATEWAY,
@@ -2034,7 +2049,7 @@ async fn prepare_upstream_request(
     parts.uri = uri;
     let body = Limited::new(
         body,
-        if admission.nx {
+        if admission.nx || admission.host_service {
             MAX_NX_REQUEST_BODY
         } else {
             MAX_REQUEST_BODY
@@ -2308,9 +2323,507 @@ fn request_target(
     {
         return Ok((RequestTarget::LocalNx, path, AuditKind::Http));
     }
+    if fixed.is_none()
+        && request.uri().scheme().is_none()
+        && request.uri().authority().is_none()
+        && parse_host_service_request_path(&path).is_some()
+    {
+        return Ok((RequestTarget::LocalHostService, path, AuditKind::Http));
+    }
     Err(RequestError::bad(
         "generic proxy requests require absolute-form URI",
     ))
+}
+
+fn is_websocket_upgrade<B>(request: &Request<B>) -> bool {
+    if request.method() != Method::GET || request.version() != Version::HTTP_11 {
+        return false;
+    }
+    let has_upgrade_ws = request
+        .headers()
+        .get_all(header::UPGRADE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .any(|value| value.trim().eq_ignore_ascii_case("websocket"));
+    if !has_upgrade_ws {
+        return false;
+    }
+    request
+        .headers()
+        .get_all(header::CONNECTION)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+}
+
+async fn read_host_service_bearer_header(
+    path: &std::path::Path,
+) -> Result<HeaderValue, StatusCode> {
+    let raw = tokio::fs::read_to_string(path)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let token = raw.trim_end_matches(['\r', '\n']);
+    if token.is_empty() || token.bytes().any(|byte| matches!(byte, b'\r' | b'\n' | 0)) {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+async fn handle_host_service_websocket(
+    mut request: Request<Incoming>,
+    context: AcceptContext,
+    admission: Admission,
+    admitted_at: Instant,
+    request_deadline: Instant,
+) -> Response<ResponseBody> {
+    let audit_kind = admission.audit_kind;
+    if upstream_health(&context, &admission.target).await == UpstreamHealth::Offline {
+        complete_now(
+            &context,
+            admission,
+            AuditStatus::Offline,
+            Some(StatusCode::SERVICE_UNAVAILABLE),
+            Some("upstream-offline"),
+            0,
+            audit_kind,
+        )
+        .await;
+        return problem(StatusCode::SERVICE_UNAVAILABLE, "upstream is offline", None);
+    }
+    let bearer = match admission.host_service_bearer_file.as_deref() {
+        Some(path) => match read_host_service_bearer_header(path).await {
+            Ok(value) => Some(value),
+            Err(status) => {
+                complete_now(
+                    &context,
+                    admission,
+                    AuditStatus::Failed,
+                    Some(status),
+                    Some("host-service-bearer-failed"),
+                    0,
+                    audit_kind,
+                )
+                .await;
+                return problem(status, "host service credential could not be loaded", None);
+            }
+        },
+        None => None,
+    };
+    let authorized = AuthorizedTarget {
+        target: admission.target.clone(),
+        purpose: UpstreamPurpose::OpaqueTcp,
+        private_network_authorized: admission.private_network_authorized,
+    };
+    let upstream = match timeout_at(
+        stage_deadline(request_deadline, context.timeouts.connect),
+        context.connector.connect(&authorized),
+    )
+    .await
+    {
+        Ok(Ok(connection)) => connection,
+        Ok(Err(_)) => {
+            complete_now(
+                &context,
+                admission,
+                AuditStatus::Failed,
+                Some(StatusCode::BAD_GATEWAY),
+                Some("connect-failed"),
+                0,
+                audit_kind,
+            )
+            .await;
+            return problem(StatusCode::BAD_GATEWAY, "upstream connection failed", None);
+        }
+        Err(_) => {
+            complete_now(
+                &context,
+                admission,
+                AuditStatus::TimedOut,
+                Some(StatusCode::GATEWAY_TIMEOUT),
+                Some("connect-timeout"),
+                0,
+                audit_kind,
+            )
+            .await;
+            return problem(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream connect timed out",
+                None,
+            );
+        }
+    };
+    if upstream.transport != NegotiatedTransport::Raw {
+        complete_now(
+            &context,
+            admission,
+            AuditStatus::Failed,
+            Some(StatusCode::BAD_GATEWAY),
+            Some("upstream-protocol"),
+            0,
+            audit_kind,
+        )
+        .await;
+        return problem(
+            StatusCode::BAD_GATEWAY,
+            "upstream connector returned non-raw transport for websocket upgrade",
+            None,
+        );
+    }
+    let mut upstream_io = upstream.io;
+
+    let mut wire_req = Vec::with_capacity(512);
+    wire_req.extend_from_slice(b"GET ");
+    wire_req.extend_from_slice(admission.upstream_path.as_bytes());
+    wire_req.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    wire_req.extend_from_slice(admission.target.authority().as_bytes());
+    wire_req.extend_from_slice(b"\r\n");
+    for (name, value) in request.headers() {
+        let lower = name.as_str();
+        if matches!(
+            lower,
+            "host"
+                | "proxy-authorization"
+                | "proxy-connection"
+                | "keep-alive"
+                | "transfer-encoding"
+                | "content-length"
+                | "traceparent"
+                | "tracestate"
+        ) {
+            continue;
+        }
+        if bearer.is_some() && lower == "authorization" {
+            continue;
+        }
+        let val_bytes = value.as_bytes();
+        if val_bytes.contains(&b'\r') || val_bytes.contains(&b'\n') {
+            continue;
+        }
+        wire_req.extend_from_slice(name.as_str().as_bytes());
+        wire_req.extend_from_slice(b": ");
+        wire_req.extend_from_slice(val_bytes);
+        wire_req.extend_from_slice(b"\r\n");
+    }
+    if let (Some(trace_id), Some(span_id)) =
+        (admission.trace_id.as_deref(), admission.upstream_span_id)
+    {
+        let traceparent = serialize_traceparent(trace_id, span_id, admission.trace_flags);
+        wire_req.extend_from_slice(b"traceparent: ");
+        wire_req.extend_from_slice(traceparent.as_bytes());
+        wire_req.extend_from_slice(b"\r\n");
+        if let Some(tracestate) = admission.tracestate.as_deref() {
+            wire_req.extend_from_slice(b"tracestate: ");
+            wire_req.extend_from_slice(tracestate.as_bytes());
+            wire_req.extend_from_slice(b"\r\n");
+        }
+    }
+    if let Some(auth_value) = bearer.as_ref() {
+        wire_req.extend_from_slice(b"authorization: ");
+        wire_req.extend_from_slice(auth_value.as_bytes());
+        wire_req.extend_from_slice(b"\r\n");
+    }
+    wire_req.extend_from_slice(b"\r\n");
+
+    let send_result = timeout_at(
+        stage_deadline(request_deadline, context.timeouts.connect),
+        async {
+            upstream_io.write_all(&wire_req).await?;
+            upstream_io.flush().await
+        },
+    )
+    .await;
+    match send_result {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+            complete_now(
+                &context,
+                admission,
+                AuditStatus::Failed,
+                Some(StatusCode::BAD_GATEWAY),
+                Some("ws-upgrade-send-failed"),
+                0,
+                audit_kind,
+            )
+            .await;
+            return problem(
+                StatusCode::BAD_GATEWAY,
+                "upstream websocket upgrade write failed",
+                None,
+            );
+        }
+        Err(_) => {
+            complete_now(
+                &context,
+                admission,
+                AuditStatus::TimedOut,
+                Some(StatusCode::GATEWAY_TIMEOUT),
+                Some("ws-upgrade-send-timeout"),
+                0,
+                audit_kind,
+            )
+            .await;
+            return problem(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream websocket upgrade write timed out",
+                None,
+            );
+        }
+    }
+
+    let read_result = timeout_at(
+        stage_deadline(request_deadline, context.timeouts.response_headers),
+        read_http1_head(&mut upstream_io, MAX_HEADER_BYTES),
+    )
+    .await;
+    let (head_bytes, trailing_bytes) = match read_result {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(_)) => {
+            complete_now(
+                &context,
+                admission,
+                AuditStatus::Failed,
+                Some(StatusCode::BAD_GATEWAY),
+                Some("ws-upgrade-response-failed"),
+                0,
+                audit_kind,
+            )
+            .await;
+            return problem(
+                StatusCode::BAD_GATEWAY,
+                "upstream websocket upgrade response failed",
+                None,
+            );
+        }
+        Err(_) => {
+            complete_now(
+                &context,
+                admission,
+                AuditStatus::TimedOut,
+                Some(StatusCode::GATEWAY_TIMEOUT),
+                Some("ws-upgrade-response-timeout"),
+                0,
+                audit_kind,
+            )
+            .await;
+            return problem(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream websocket upgrade response timed out",
+                None,
+            );
+        }
+    };
+
+    let (status, response_headers) = match parse_http1_response_head(&head_bytes) {
+        Ok(parsed) => parsed,
+        Err(()) => {
+            complete_now(
+                &context,
+                admission,
+                AuditStatus::Failed,
+                Some(StatusCode::BAD_GATEWAY),
+                Some("ws-upgrade-response-invalid"),
+                0,
+                audit_kind,
+            )
+            .await;
+            return problem(
+                StatusCode::BAD_GATEWAY,
+                "upstream websocket upgrade response is invalid",
+                None,
+            );
+        }
+    };
+
+    if status != StatusCode::SWITCHING_PROTOCOLS {
+        let mut builder = Response::builder().status(status);
+        for (name, value) in response_headers {
+            if matches!(
+                name.as_str(),
+                "connection"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "transfer-encoding"
+                    | "content-length"
+            ) {
+                continue;
+            }
+            builder = builder.header(name, value);
+        }
+        let body_len = trailing_bytes.len() as u64;
+        complete_now(
+            &context,
+            admission,
+            AuditStatus::Completed,
+            Some(status),
+            Some("ws-upgrade-rejected"),
+            body_len,
+            audit_kind,
+        )
+        .await;
+        let body = Full::new(Bytes::from(trailing_bytes))
+            .map_err(|never| -> BoxError { match never {} })
+            .boxed();
+        return builder
+            .body(ProxyBody::boxed(body))
+            .unwrap_or_else(|_| problem(status, "upstream rejected websocket upgrade", None));
+    }
+
+    let client_upgrade = hyper::upgrade::on(&mut request);
+    let mut builder = Response::builder().status(StatusCode::SWITCHING_PROTOCOLS);
+    for (name, value) in response_headers {
+        builder = builder.header(name, value);
+    }
+    let response = match builder.body(ProxyBody::boxed(
+        Empty::<Bytes>::new()
+            .map_err(|never| -> BoxError { match never {} })
+            .boxed(),
+    )) {
+        Ok(response) => response,
+        Err(_) => {
+            complete_now(
+                &context,
+                admission,
+                AuditStatus::Failed,
+                Some(StatusCode::BAD_GATEWAY),
+                Some("ws-upgrade-response-build"),
+                0,
+                audit_kind,
+            )
+            .await;
+            return problem(
+                StatusCode::BAD_GATEWAY,
+                "failed to build websocket upgrade response",
+                None,
+            );
+        }
+    };
+
+    tokio::spawn(async move {
+        let mut audit_stop = watch_for_audit_stop(&context);
+        let mut connection_stop = watch_for_session_stop(&context);
+        let upgraded = match timeout(context.timeouts.request_headers, client_upgrade).await {
+            Ok(Ok(upgraded)) => upgraded,
+            _ => {
+                complete_now(
+                    &context,
+                    admission,
+                    AuditStatus::Failed,
+                    Some(StatusCode::SWITCHING_PROTOCOLS),
+                    Some("ws-client-upgrade-failed"),
+                    0,
+                    audit_kind,
+                )
+                .await;
+                return;
+            }
+        };
+        let mut client = TokioIo::new(upgraded);
+        let mut bytes = trailing_bytes.len() as u64;
+        if !trailing_bytes.is_empty() && client.write_all(&trailing_bytes).await.is_err() {
+            complete_now(
+                &context,
+                admission,
+                AuditStatus::Failed,
+                Some(StatusCode::SWITCHING_PROTOCOLS),
+                Some("ws-trailing-write-failed"),
+                0,
+                audit_kind,
+            )
+            .await;
+            return;
+        }
+        let outcome = tokio::select! {
+            result = tokio::io::copy_bidirectional(&mut client, &mut upstream_io) => {
+                match result {
+                    Ok((from_client, from_upstream)) => {
+                        bytes = bytes
+                            .saturating_add(from_client)
+                            .saturating_add(from_upstream);
+                        (AuditStatus::Completed, None)
+                    }
+                    Err(_) => (AuditStatus::Failed, Some("ws-tunnel-io")),
+                }
+            }
+            _ = tokio::time::sleep_until(admitted_at + context.timeouts.tunnel_total) => {
+                (AuditStatus::TimedOut, Some("tunnel-total-timeout"))
+            }
+            _ = connection_stop.changed() => {
+                (AuditStatus::Cancelled, Some("session-rotated"))
+            }
+            _ = audit_stop.changed() => {
+                (AuditStatus::Cancelled, Some("audit-unavailable"))
+            }
+        };
+        complete_now(
+            &context,
+            admission,
+            outcome.0,
+            Some(StatusCode::SWITCHING_PROTOCOLS),
+            outcome.1,
+            bytes,
+            audit_kind,
+        )
+        .await;
+    });
+
+    response
+}
+
+async fn read_http1_head<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(pos) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            let trailing = buf.split_off(pos + 4);
+            buf.truncate(pos);
+            return Ok((buf, trailing));
+        }
+        if buf.len() >= max_bytes {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "HTTP response head exceeds size limit",
+            ));
+        }
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "EOF while reading HTTP response head",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn parse_http1_response_head(
+    head: &[u8],
+) -> Result<(StatusCode, Vec<(HeaderName, HeaderValue)>), ()> {
+    let text = std::str::from_utf8(head).map_err(|_| ())?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().ok_or(())?;
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().ok_or(())?;
+    if !version.starts_with("HTTP/1.") {
+        return Err(());
+    }
+    let code_str = parts.next().ok_or(())?;
+    let code: u16 = code_str.parse().map_err(|_| ())?;
+    let status = StatusCode::from_u16(code).map_err(|_| ())?;
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name_raw, value_raw) = line.split_once(':').ok_or(())?;
+        let name = HeaderName::from_bytes(name_raw.trim().as_bytes()).map_err(|_| ())?;
+        let value = HeaderValue::from_str(value_raw.trim()).map_err(|_| ())?;
+        headers.push((name, value));
+    }
+    Ok((status, headers))
 }
 
 fn local_request_kind(path: &str) -> Option<AuditKind> {

@@ -229,6 +229,7 @@ mod probe {
                     .map_err(|error| format!("registry grant: {error}"))?,
             ],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         };
         let (ca, ca_pem) = workspace_ca()?;
         let ca_path = state.join("ca.pem");

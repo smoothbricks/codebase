@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     fmt,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -572,6 +572,7 @@ pub(crate) enum RequestTarget {
     Generic(CanonicalTarget),
     LocalSim,
     LocalNx,
+    LocalHostService,
 }
 
 #[derive(Clone, Debug)]
@@ -592,7 +593,9 @@ impl RequestIntent {
     pub(crate) fn refusal_status(&self, otherwise: StatusCode) -> StatusCode {
         match self.target {
             RequestTarget::LocalNx => crate::nx_cache::unavailable_status(&self.method),
-            RequestTarget::Generic(_) | RequestTarget::LocalSim => otherwise,
+            RequestTarget::Generic(_)
+            | RequestTarget::LocalSim
+            | RequestTarget::LocalHostService => otherwise,
         }
     }
 }
@@ -622,6 +625,10 @@ pub(crate) struct Admission {
     pub private_network_authorized: bool,
     /// Whether this request is the project Nx cache route's.
     pub nx: bool,
+    /// Whether this request targets a configured host loopback service (`/svc/<name>`).
+    pub host_service: bool,
+    /// Optional host file carrying a bearer token injected on upstream requests for this service.
+    pub host_service_bearer_file: Option<PathBuf>,
     pub audit_kind: AuditKind,
     pub method: Method,
     pub request_path: String,
@@ -660,6 +667,8 @@ struct AdmissionSeed {
     credential_allowed: bool,
     private_network_authorized: bool,
     nx: bool,
+    host_service: bool,
+    host_service_bearer_file: Option<PathBuf>,
     audit_kind: AuditKind,
     method: Method,
     request_path: String,
@@ -691,6 +700,8 @@ impl AdmissionSeed {
             credential_allowed: self.credential_allowed,
             private_network_authorized: self.private_network_authorized,
             nx: self.nx,
+            host_service: self.host_service,
+            host_service_bearer_file: self.host_service_bearer_file,
             audit_kind: self.audit_kind,
             method: self.method,
             request_path: self.request_path,
@@ -2064,13 +2075,16 @@ impl Actor {
             return;
         };
         let is_nx = matches!(intent.target, RequestTarget::LocalNx);
+        let is_host_service = matches!(intent.target, RequestTarget::LocalHostService);
         // The selected listener or socket already named this workspace, and with it the project.
-        // The Nx cache route takes no credential (05_gateway.md "`/nx/v1/cache/{hash}`").
+        // Local origin routes (`/nx/*`, `/svc/*`) take no proxy credential (05_gateway.md).
         let authenticated = match &authentication {
-            Authentication::Bearer(_) if is_nx => true,
+            Authentication::Bearer(_) if is_nx || is_host_service => true,
             Authentication::Bearer(Some(token)) => session.token.matches_encoded(token),
             Authentication::Bearer(None) => false,
-            Authentication::Generation(generation) => *generation == session.generation && !is_nx,
+            Authentication::Generation(generation) => {
+                *generation == session.generation && !is_nx && !is_host_service
+            }
         };
         if !authenticated {
             let status = intent.refusal_status(StatusCode::PROXY_AUTHENTICATION_REQUIRED);
@@ -3015,70 +3029,92 @@ fn build_seed(
     intent: &RequestIntent,
     nx_backend: Option<&NxCacheBackend>,
 ) -> Result<AdmissionSeed, (&'static str, Option<String>)> {
-    let (target, mode, protocol, credential_allowed, private_network_authorized, upstream_path) =
-        match &intent.target {
-            RequestTarget::Generic(target) => {
-                let grant = session
-                    .policy
-                    .authorize(target, &intent.method, &intent.path)
-                    .map_err(|denial| match denial {
-                        PolicyDenial::InvalidPath => ("request path is ambiguous", None),
-                        PolicyDenial::NotGranted { hint } => {
-                            ("destination is not granted", Some(hint))
-                        }
-                    })?;
-                let npm = if grant.mode == EgressMode::Intercept && intent.npm_mirror {
-                    session.policy.resolve_npm_registry(target, &intent.path)
-                } else {
-                    None
-                };
-                (
-                    target.clone(),
-                    grant.mode,
-                    npm.as_ref().map(|_| MirrorProtocol::Npm),
-                    npm.as_ref()
-                        .map_or(grant.mode == EgressMode::Intercept, |route| {
-                            route.credentialed
-                        }),
-                    grant.host.is_exact(),
-                    intent.path.clone(),
-                )
+    let (
+        target,
+        mode,
+        protocol,
+        credential_allowed,
+        private_network_authorized,
+        upstream_path,
+        host_service_bearer_file,
+    ) = match &intent.target {
+        RequestTarget::Generic(target) => {
+            let grant = session
+                .policy
+                .authorize(target, &intent.method, &intent.path)
+                .map_err(|denial| match denial {
+                    PolicyDenial::InvalidPath => ("request path is ambiguous", None),
+                    PolicyDenial::NotGranted { hint } => ("destination is not granted", Some(hint)),
+                })?;
+            let npm = if grant.mode == EgressMode::Intercept && intent.npm_mirror {
+                session.policy.resolve_npm_registry(target, &intent.path)
+            } else {
+                None
+            };
+            (
+                target.clone(),
+                grant.mode,
+                npm.as_ref().map(|_| MirrorProtocol::Npm),
+                npm.as_ref()
+                    .map_or(grant.mode == EgressMode::Intercept, |route| {
+                        route.credentialed
+                    }),
+                grant.host.is_exact(),
+                intent.path.clone(),
+                None,
+            )
+        }
+        RequestTarget::LocalNx => {
+            let hash = crate::nx_cache::route_hash(&intent.path)
+                .ok_or(("Nx cache path is invalid", None))?;
+            let backend = nx_backend.ok_or(("project Nx cache backend is unavailable", None))?;
+            if !crate::nx_cache::serves(&intent.method) {
+                return Err(("Nx cache accepts only GET, HEAD and PUT", None));
             }
-            RequestTarget::LocalNx => {
-                let hash = crate::nx_cache::route_hash(&intent.path)
-                    .ok_or(("Nx cache path is invalid", None))?;
-                let backend =
-                    nx_backend.ok_or(("project Nx cache backend is unavailable", None))?;
-                if !crate::nx_cache::serves(&intent.method) {
-                    return Err(("Nx cache accepts only GET, HEAD and PUT", None));
-                }
-                (
-                    backend.target(),
-                    EgressMode::Intercept,
-                    None,
-                    false,
-                    true,
-                    format!("/v1/cache/{hash}"),
-                )
+            (
+                backend.target(),
+                EgressMode::Intercept,
+                None,
+                false,
+                true,
+                format!("/v1/cache/{hash}"),
+                None,
+            )
+        }
+        RequestTarget::LocalSim => {
+            if intent.method != Method::POST || intent.path != "/sim" {
+                return Err(("simulator broker accepts only POST /sim", None));
             }
-            RequestTarget::LocalSim => {
-                if intent.method != Method::POST || intent.path != "/sim" {
-                    return Err(("simulator broker accepts only POST /sim", None));
-                }
-                (
-                    CanonicalTarget {
-                        scheme: TargetScheme::Http,
-                        host: CanonicalHost::Dns("simulator.local".to_owned()),
-                        port: 80,
-                    },
-                    EgressMode::Intercept,
-                    None,
-                    false,
-                    false,
-                    intent.path.clone(),
-                )
-            }
-        };
+            (
+                CanonicalTarget {
+                    scheme: TargetScheme::Http,
+                    host: CanonicalHost::Dns("simulator.local".to_owned()),
+                    port: 80,
+                },
+                EgressMode::Intercept,
+                None,
+                false,
+                false,
+                intent.path.clone(),
+                None,
+            )
+        }
+        RequestTarget::LocalHostService => {
+            let (route, upstream_path) = session
+                .policy
+                .resolve_host_service(&intent.path)
+                .ok_or(("host service is not configured", None))?;
+            (
+                route.target.clone(),
+                EgressMode::Intercept,
+                None,
+                false,
+                true,
+                upstream_path,
+                route.bearer_token_file.clone(),
+            )
+        }
+    };
     Ok(AdmissionSeed {
         workspace_id: workspace_id.to_owned(),
         repo_id: session.repo_id.clone(),
@@ -3091,6 +3127,8 @@ fn build_seed(
         credential_allowed,
         private_network_authorized,
         nx: matches!(intent.target, RequestTarget::LocalNx),
+        host_service: matches!(intent.target, RequestTarget::LocalHostService),
+        host_service_bearer_file,
         audit_kind: match protocol {
             Some(MirrorProtocol::Npm) => AuditKind::Npm,
             None => intent.audit_kind,
@@ -3141,7 +3179,7 @@ fn denial_draft(
 ) -> AuditDraft {
     let host = match &intent.target {
         RequestTarget::Generic(target) => Some(target.authority()),
-        RequestTarget::LocalSim | RequestTarget::LocalNx => None,
+        RequestTarget::LocalSim | RequestTarget::LocalNx | RequestTarget::LocalHostService => None,
     };
     AuditDraft {
         workspace_id: workspace_id.to_owned(),

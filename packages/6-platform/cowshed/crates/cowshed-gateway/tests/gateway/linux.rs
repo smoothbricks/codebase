@@ -83,6 +83,7 @@ async fn linux_data_socket_root_is_enforced_and_serves_requests() {
     let policy = WorkspacePolicy {
         grants: vec![grant("linux-request.test", upstream_port)],
         mirrors: Vec::new(),
+        host_services: Vec::new(),
     };
     let (installed, token, _) = session(
         "linux-request",
@@ -287,6 +288,7 @@ async fn a_request_through_a_workspace_socket_reaches_its_granted_upstream() {
             WorkspacePolicy {
                 grants: vec![grant("socket.test", upstream_port)],
                 mirrors: Vec::new(),
+                host_services: Vec::new(),
             },
         )
         .await;
@@ -334,6 +336,7 @@ async fn a_request_without_the_sessions_token_is_refused_at_its_socket() {
     let policy = WorkspacePolicy {
         grants: vec![grant("socket.test", upstream_port)],
         mirrors: Vec::new(),
+        host_services: Vec::new(),
     };
     let _raven = fixture.install("raven", RAVEN, 42, policy.clone()).await;
     let crow = fixture.install("crow", CROW, 43, policy).await;
@@ -374,5 +377,151 @@ async fn a_request_without_the_sessions_token_is_refused_at_its_socket() {
     .await;
     assert!(own.starts_with("HTTP/1.1 200"), "{own}");
     captured.recv().await.expect("the sibling's own request");
+    fixture.gateway.drain().await.expect("drain gateway");
+}
+
+#[tokio::test]
+async fn host_service_route_proxies_http_and_websocket_with_host_bearer_auth() {
+    use cowshed_gateway_types::HostServiceRoute;
+    use tokio::net::TcpListener;
+
+    let token_dir = secure_fixture_dir(&format!("cowshed-host-svc-token-{}", std::process::id()));
+    let token_file = token_dir.path().join("bearer-token");
+    std::fs::write(&token_file, "host-secret-token\n").expect("write host bearer token");
+
+    let (http_port, mut http_captured, _http_upstream) = http_fixture(1, None).await;
+
+    let ws_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ws upstream");
+    let ws_port = ws_listener.local_addr().expect("ws addr").port();
+    let (ws_head_tx, ws_head_rx) = tokio::sync::oneshot::channel::<String>();
+    let ws_server = tokio::spawn(async move {
+        let (mut stream, _) = ws_listener.accept().await.expect("accept ws upstream");
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut tmp).await.expect("read ws head");
+            assert!(n > 0, "unexpected EOF before upgrade head");
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        let head = String::from_utf8_lossy(&buf).into_owned();
+        let _ = ws_head_tx.send(head);
+        let reply = concat!(
+            "HTTP/1.1 101 Switching Protocols\r\n",
+            "Upgrade: websocket\r\n",
+            "Connection: Upgrade\r\n",
+            "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n",
+            "X-Service-Slots: 12\r\n",
+            "\r\n",
+        );
+        stream.write_all(reply.as_bytes()).await.expect("write 101");
+        stream.flush().await.expect("flush 101");
+
+        let mut payload = [0u8; 4];
+        stream.read_exact(&mut payload).await.expect("read ws ping");
+        assert_eq!(&payload, b"ping");
+        stream.write_all(b"pong").await.expect("write ws pong");
+        stream.flush().await.expect("flush ws pong");
+    });
+
+    let fixture = StoreGateway::start("host-service").await;
+    let policy = WorkspacePolicy {
+        grants: Vec::new(),
+        mirrors: Vec::new(),
+        host_services: vec![
+            HostServiceRoute::loopback("cache", http_port, Some(token_file.clone()))
+                .expect("cache route"),
+            HostServiceRoute::loopback("daemon", ws_port, Some(token_file.clone()))
+                .expect("daemon route"),
+        ],
+    };
+    let _token = fixture.install("raven", RAVEN, 44, policy).await;
+    let socket = fixture.socket(RAVEN);
+
+    // 1. HTTP request to /svc/cache forwards stripped path + query and replaces Authorization
+    //    with the host-side bearer token without requiring Proxy-Authorization.
+    let http_req = concat!(
+        "GET /svc/cache/v1/items?k=1 HTTP/1.1\r\n",
+        "Host: 127.0.0.1:7644\r\n",
+        "Authorization: Bearer spoofed-client-token\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+    );
+    let http_resp = socket_request(&socket, http_req.to_owned()).await;
+    assert!(http_resp.starts_with("HTTP/1.1 200"), "{http_resp}");
+    let seen = http_captured.recv().await.expect("captured http request");
+    assert!(seen.starts_with("GET /v1/items?k=1 HTTP/1.1\r\n"), "{seen}");
+    assert!(
+        seen.to_ascii_lowercase()
+            .contains("authorization: bearer host-secret-token\r\n"),
+        "{seen}"
+    );
+
+    // 2. Unconfigured host service is refused with 403.
+    let unknown_req = concat!(
+        "GET /svc/unknown/health HTTP/1.1\r\n",
+        "Host: 127.0.0.1:7644\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+    );
+    let unknown_resp = socket_request(&socket, unknown_req.to_owned()).await;
+    assert!(unknown_resp.starts_with("HTTP/1.1 403"), "{unknown_resp}");
+
+    // 3. WebSocket upgrade to /svc/daemon/ws/stream injects host bearer auth, preserves custom
+    //    101 response headers, and tunnels bidirectional bytes.
+    let mut ws_client = UnixStream::connect_bounded(&socket)
+        .await
+        .expect("connect workspace socket for ws");
+    let ws_req = concat!(
+        "GET /svc/daemon/ws/stream HTTP/1.1\r\n",
+        "Host: 127.0.0.1:7644\r\n",
+        "Upgrade: websocket\r\n",
+        "Connection: Upgrade\r\n",
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n",
+        "Sec-WebSocket-Version: 13\r\n",
+        "\r\n",
+    );
+    ws_client
+        .write_all(ws_req.as_bytes())
+        .await
+        .expect("write ws upgrade");
+    ws_client.flush().await.expect("flush ws upgrade");
+
+    let mut resp_buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    while !resp_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = ws_client.read(&mut tmp).await.expect("read ws 101");
+        assert!(n > 0, "unexpected EOF waiting for 101");
+        resp_buf.extend_from_slice(&tmp[..n]);
+    }
+    let resp_head = String::from_utf8_lossy(&resp_buf);
+    assert!(resp_head.starts_with("HTTP/1.1 101"), "{resp_head}");
+    assert!(
+        resp_head
+            .to_ascii_lowercase()
+            .contains("x-service-slots: 12"),
+        "{resp_head}"
+    );
+
+    let seen_ws_head = ws_head_rx.await.expect("upstream ws head");
+    assert!(
+        seen_ws_head.starts_with("GET /ws/stream HTTP/1.1\r\n"),
+        "{seen_ws_head}"
+    );
+    assert!(
+        seen_ws_head
+            .to_ascii_lowercase()
+            .contains("authorization: bearer host-secret-token\r\n"),
+        "{seen_ws_head}"
+    );
+
+    ws_client.write_all(b"ping").await.expect("send ping");
+    ws_client.flush().await.expect("flush ping");
+    let mut pong = [0u8; 4];
+    ws_client.read_exact(&mut pong).await.expect("read pong");
+    assert_eq!(&pong, b"pong");
+    drop(ws_client);
+    ws_server.await.expect("ws server finished");
     fixture.gateway.drain().await.expect("drain gateway");
 }

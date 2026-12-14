@@ -51,10 +51,11 @@ pub use control::{
 /// and friends name the same items whether a caller links the daemon or only the types crate.
 pub use cowshed_gateway_types::{
     CanonicalHost, CanonicalTarget, ConfigError, DaemonStatus, EgressGrant, EgressMode,
-    HostPattern, InvalidRepoId, MACOS_PORT_MAX, MACOS_PORT_MIN, MirrorProtocol, MirrorRoute,
-    NEW_PORT_BLOCK_SIZE, PolicyError, ResolvedMirrorRoute, SessionStatus, StartupHeal,
+    HostPattern, HostServiceRoute, InvalidRepoId, MACOS_PORT_MAX, MACOS_PORT_MIN, MirrorProtocol,
+    MirrorRoute, NEW_PORT_BLOCK_SIZE, PolicyError, ResolvedMirrorRoute, SessionStatus, StartupHeal,
     SupervisorRecovery, TOKEN_BYTES, TargetScheme, WorkspaceCa, WorkspaceEndpoint, WorkspacePolicy,
-    WorkspaceSession, WorkspaceToken, is_macos_port_block, normalize_path, validate_repo_id,
+    WorkspaceSession, WorkspaceToken, is_macos_port_block, is_valid_host_service_name,
+    normalize_path, parse_host_service_request_path, validate_repo_id,
 };
 pub use disk_lease::DiskLeaseLimits;
 pub use interfaces::{

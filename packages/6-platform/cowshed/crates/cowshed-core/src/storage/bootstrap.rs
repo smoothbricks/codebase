@@ -366,6 +366,10 @@ pub struct CowshedConfig {
     /// `[scratch]`: host-side provider command supplying an exec host's scratch directory
     /// (04_sandbox.md, 06_cli.md). Trusted only from main's checkout, like `[land]` and `[doc]`.
     scratch: Option<ScratchDeclaration>,
+    /// `[gateway.services.<name>]`: trusted host loopback HTTP/WebSocket services proxied by the
+    /// workspace gateway at `/svc/<name>` with optional host-side bearer token injection.
+    /// Trusted only from main's checkout.
+    host_services: Vec<HostServiceConfig>,
 }
 
 impl CowshedConfig {
@@ -435,6 +439,51 @@ impl CowshedConfig {
     /// The declared scratch provider, `None` for a repository that declares none.
     pub fn scratch(&self) -> Option<&ScratchDeclaration> {
         self.scratch.as_ref()
+    }
+
+    /// `[gateway.services.<name>]`: trusted host loopback services declared by main's `.cowshed.toml`.
+    pub fn host_services(&self) -> &[HostServiceConfig] {
+        &self.host_services
+    }
+}
+
+/// One `[gateway.services.<name>]` entry from main's `.cowshed.toml`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostServiceConfig {
+    name: String,
+    upstream_port: u16,
+    bearer_token_file: Option<PathBuf>,
+    env: std::collections::BTreeMap<String, String>,
+}
+
+impl HostServiceConfig {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn upstream_port(&self) -> u16 {
+        self.upstream_port
+    }
+
+    pub fn bearer_token_file(&self) -> Option<&Path> {
+        self.bearer_token_file.as_deref()
+    }
+
+    pub fn env(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.env
+    }
+
+    pub fn to_gateway_route(
+        &self,
+    ) -> std::result::Result<
+        cowshed_gateway_types::HostServiceRoute,
+        cowshed_gateway_types::PolicyError,
+    > {
+        cowshed_gateway_types::HostServiceRoute::loopback(
+            self.name.clone(),
+            self.upstream_port,
+            self.bearer_token_file.clone(),
+        )
     }
 }
 
@@ -512,8 +561,25 @@ struct ConfigFile {
     land: Option<LandSection>,
     doc: Option<DocSection>,
     scratch: Option<ScratchSection>,
+    gateway: Option<GatewaySection>,
     #[serde(default)]
     capabilities: BTreeMap<CapabilityId, CapabilitySection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GatewaySection {
+    #[serde(default)]
+    services: BTreeMap<String, HostServiceSection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HostServiceSection {
+    upstream: Spanned<String>,
+    bearer_token_file: Option<Spanned<String>>,
+    #[serde(default)]
+    env: BTreeMap<String, Spanned<String>>,
 }
 
 #[derive(Deserialize)]
@@ -716,6 +782,10 @@ pub fn parse_cowshed_config(input: &str) -> Result<CowshedConfig, ConfigError> {
         .scratch
         .map(|section| scratch_declaration(input, section))
         .transpose()?;
+    let host_services = match file.gateway {
+        None => Vec::new(),
+        Some(section) => host_services_declaration(input, section)?,
+    };
     Ok(CowshedConfig {
         substrate,
         sandbox_deny,
@@ -730,7 +800,118 @@ pub fn parse_cowshed_config(input: &str) -> Result<CowshedConfig, ConfigError> {
         land,
         doc,
         scratch,
+        host_services,
     })
+}
+
+fn parse_loopback_http_port(raw: &str) -> std::result::Result<u16, String> {
+    let rest = raw
+        .strip_prefix("http://127.0.0.1:")
+        .ok_or_else(|| "upstream must be http://127.0.0.1:<port>".to_owned())?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("upstream must be http://127.0.0.1:<port> with no path or suffix".to_owned());
+    }
+    let port: u16 = rest
+        .parse()
+        .map_err(|_| "upstream port must be an integer 1..=65535".to_owned())?;
+    if port == 0 {
+        return Err("upstream port must be non-zero".to_owned());
+    }
+    Ok(port)
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn host_services_declaration(
+    input: &str,
+    section: GatewaySection,
+) -> Result<Vec<HostServiceConfig>, ConfigError> {
+    if section.services.is_empty() {
+        return Err(ConfigError::EmptySection("gateway"));
+    }
+    let mut out = Vec::with_capacity(section.services.len());
+    for (name, svc) in section.services {
+        let upstream_line = line_of(input, &svc.upstream);
+        if !cowshed_gateway_types::is_valid_host_service_name(&name) {
+            return Err(ConfigError::InvalidDeclaration {
+                section: "gateway",
+                key: "services",
+                line: upstream_line,
+                reason: format!(
+                    "service name {name:?} must be 1..=32 lowercase letters, digits, '-' or '_' and not reserved"
+                ),
+            });
+        }
+        let upstream_port = parse_loopback_http_port(svc.upstream.get_ref()).map_err(|reason| {
+            ConfigError::InvalidDeclaration {
+                section: "gateway",
+                key: "upstream",
+                line: upstream_line,
+                reason,
+            }
+        })?;
+        let bearer_token_file = svc
+            .bearer_token_file
+            .map(|entry| {
+                let line = line_of(input, &entry);
+                let raw = entry.into_inner();
+                let path = PathBuf::from(&raw);
+                if raw.is_empty()
+                    || raw.contains('\0')
+                    || !path.is_absolute()
+                    || path
+                        .components()
+                        .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+                {
+                    return Err(ConfigError::InvalidDeclaration {
+                        section: "gateway",
+                        key: "bearer_token_file",
+                        line,
+                        reason: "bearer_token_file must be a canonical absolute path".to_owned(),
+                    });
+                }
+                Ok(path)
+            })
+            .transpose()?;
+        let mut env = BTreeMap::new();
+        for (var, val_spanned) in svc.env {
+            let line = line_of(input, &val_spanned);
+            if !is_valid_env_name(&var) {
+                return Err(ConfigError::InvalidDeclaration {
+                    section: "gateway",
+                    key: "env",
+                    line,
+                    reason: format!("environment variable name {var:?} is invalid"),
+                });
+            }
+            let val = val_spanned.into_inner();
+            if val.is_empty() || val.contains(['\0', '\n', '\r']) {
+                return Err(ConfigError::InvalidDeclaration {
+                    section: "gateway",
+                    key: "env",
+                    line,
+                    reason: format!(
+                        "environment value for {var:?} must be a single non-empty line"
+                    ),
+                });
+            }
+            env.insert(var, val);
+        }
+        out.push(HostServiceConfig {
+            name,
+            upstream_port,
+            bearer_token_file,
+            env,
+        });
+    }
+    Ok(out)
 }
 
 /// `[scratch]`: a literal provider argv list with at least its program and no `{…}` slots.

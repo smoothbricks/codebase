@@ -1143,6 +1143,29 @@ for the project; `install` accepts drop-directory artifacts only and remains hum
 `boot` are dev-side controller operations and are not gateway grant verbs. Dev-side headless simulators are reached
 directly. Unknown verbs are rejected before broker forwarding, and every decision is audited.
 
+### `/svc/<name>` — declared host loopback services
+
+Main's `.cowshed.toml` may declare `[gateway.services.<name>]` entries that expose specific host loopback HTTP and
+WebSocket services into every workspace of that repository through its existing gateway endpoint (`127.0.0.1:7644`
+inside a Linux job's private network namespace; `127.0.0.1:<port_block_base>` on macOS). Only main's `.cowshed.toml` is
+trusted; a shed's copy is never read.
+
+Each entry declares:
+
+- `upstream = "http://127.0.0.1:<port>"` — restricted to IPv4 loopback with a non-zero port and no path or query.
+- `bearer_token_file = "/abs/path"` (optional) — an absolute host path whose trimmed content the gateway injects as
+  `Authorization: Bearer <token>` on every forwarded HTTP request and WebSocket upgrade, replacing any client-supplied
+  `Authorization` header so the raw secret never enters the sandbox.
+- `env = { VAR = "...{gateway}..." }` (optional) — environment variables exported into sandboxed `cowshed exec` jobs,
+  with `{gateway}` expanded to `127.0.0.1:<gateway_port>`.
+
+Service names are 1–32 lowercase ASCII letters, digits, `-` or `_`, excluding reserved gateway prefixes (`nx`, `sim`).
+Requests to `/svc/<name>` or `/svc/<name>/<rest>` authenticate by workspace listener/socket identity (no proxy
+credential header is required), strip the `/svc/<name>` prefix before forwarding to `127.0.0.1:<port>`, and deny
+unconfigured names with `403`. HTTP/1.1 `Upgrade: websocket` requests are upgraded to a bidirectional stream against the
+upstream loopback TCP socket while preserving upstream `101 Switching Protocols` response headers and enforcing
+`tunnel_total`, session rotation, and audit fail-closed shutdown.
+
 ### Granted egress — intercept (default) or `--opaque`
 
 Proxy-aware clients use their platform endpoint. On CONNECT, the gateway canonicalizes the authority as DNS-name plus

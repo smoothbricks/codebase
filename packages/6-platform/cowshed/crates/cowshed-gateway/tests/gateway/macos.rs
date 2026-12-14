@@ -772,6 +772,7 @@ async fn allow_deny_malformed_token_and_audit_fields() {
     let policy = WorkspacePolicy {
         grants: vec![grant("allowed.test", upstream_port)],
         mirrors: Vec::new(),
+        host_services: Vec::new(),
     };
     let (session, token, _) = session(
         "raven",
@@ -902,6 +903,7 @@ async fn connect_accepts_basic_proxy_credentials_and_challenges_without_them() {
     let policy = WorkspacePolicy {
         grants: vec![grant("basic.test", upstream_port)],
         mirrors: Vec::new(),
+        host_services: Vec::new(),
     };
     let (session, token, _) = session(
         "raven",
@@ -982,6 +984,7 @@ async fn curl_tunnels_with_proxy_userinfo_and_fails_fast_without_it() {
     let policy = WorkspacePolicy {
         grants: vec![grant("secure.test", upstream_port)],
         mirrors: Vec::new(),
+        host_services: Vec::new(),
     };
     let (session, token, _) = session(
         "raven",
@@ -1071,6 +1074,7 @@ async fn node_native_fetch_uses_the_workspace_proxy_environment() {
         WorkspacePolicy {
             grants: vec![grant("node-fetch.test", upstream_port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -1159,6 +1163,7 @@ async fn endpoint_identity_precedes_token_authentication() {
     let policy_a = WorkspacePolicy {
         grants: vec![grant("isolated.test", upstream_port)],
         mirrors: Vec::new(),
+        host_services: Vec::new(),
     };
     let policy_b = policy_a.clone();
     let (session_a, token_a, _) = session(
@@ -1234,6 +1239,7 @@ async fn a_restored_or_removed_workspace_token_authenticates_nowhere() {
     let policy = WorkspacePolicy {
         grants: vec![grant("isolated.test", upstream_port)],
         mirrors: Vec::new(),
+        host_services: Vec::new(),
     };
     let proxied = |endpoint: SocketAddr, token: &str| {
         proxy_request(
@@ -1322,6 +1328,7 @@ async fn eight_intercept_tunnels_do_not_starve_their_own_registry_requests() {
         WorkspacePolicy {
             grants: vec![grant("registry.test", upstream_port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -1418,6 +1425,7 @@ async fn native_registry_requests_use_one_admitted_proxy_path_and_cache() {
             )
             .expect("registry route"),
         ],
+        host_services: Vec::new(),
     };
     let (installed, token, _) = session(
         "registry",
@@ -1519,6 +1527,7 @@ async fn a_conditional_registry_request_is_answered_304_by_the_gateway_and_audit
             )
             .expect("registry route"),
         ],
+        host_services: Vec::new(),
     };
     let (installed, token, _) = session(
         "conditional",
@@ -1655,6 +1664,7 @@ async fn intercepted_tarball_is_refused_before_its_last_bytes_escape_on_digest_m
             )
             .expect("registry route"),
         ],
+        host_services: Vec::new(),
     };
     let (installed, token, certificate) = session(
         "tampered-registry",
@@ -1750,6 +1760,7 @@ async fn opaque_connect_preserves_bytes_exactly() {
     let policy = WorkspacePolicy {
         grants: vec![EgressGrant::opaque("pinned.test", upstream_port).expect("opaque grant")],
         mirrors: Vec::new(),
+        host_services: Vec::new(),
     };
     let (session, token, _) = session(
         "opaque",
@@ -1817,6 +1828,7 @@ async fn intercept_injects_only_gateway_headers_and_validates_sni() {
     let policy = WorkspacePolicy {
         grants: vec![grant("secure.test", upstream_port)],
         mirrors: Vec::new(),
+        host_services: Vec::new(),
     };
     let (session, token, ca_certificate) = session(
         "secure",
@@ -1905,6 +1917,7 @@ async fn a_scoped_packument_carries_the_held_credential_and_forwards_its_bytes_u
         WorkspacePolicy {
             grants: vec![grant("registry.test", upstream_port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), session).await;
@@ -1964,6 +1977,7 @@ async fn a_request_outside_the_credential_scope_is_refused_and_carries_no_creden
         WorkspacePolicy {
             grants: vec![grant("scope.test", upstream_port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), session).await;
@@ -2025,6 +2039,7 @@ async fn dead_upstream_is_refused_without_connecting() {
         WorkspacePolicy {
             grants: vec![grant("offline.test", 443)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), session).await;
@@ -2077,6 +2092,7 @@ async fn active_queue_and_overflow_limits_are_enforced() {
         WorkspacePolicy {
             grants: vec![grant("queue.test", upstream_port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), session).await;
@@ -2164,6 +2180,7 @@ async fn queued_request_timeout_cancels_without_leaking_a_slot() {
                 grant("queued.test", 443),
             ],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), session).await;
@@ -2689,6 +2706,7 @@ async fn audit_failure_is_fail_closed_drains_and_stops_the_gateway() {
         WorkspacePolicy {
             grants: vec![grant("audit-active.test", upstream_port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -2754,6 +2772,7 @@ async fn opaque_rejects_non_tls_missing_and_mismatched_sni_without_connector_cal
                 EgressGrant::opaque("127.0.0.1", 444).expect("opaque IP grant"),
             ],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -2841,6 +2860,7 @@ async fn active_error_and_disconnect_paths_reclaim_single_permit() {
             WorkspacePolicy {
                 grants: vec![grant("connect-failure.test", 443)],
                 mirrors: Vec::new(),
+                host_services: Vec::new(),
             },
         );
         let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -2895,6 +2915,7 @@ async fn active_error_and_disconnect_paths_reclaim_single_permit() {
             WorkspacePolicy {
                 grants: vec![grant("credential-failure.test", upstream_port)],
                 mirrors: Vec::new(),
+                host_services: Vec::new(),
             },
         );
         let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -2942,6 +2963,7 @@ async fn active_error_and_disconnect_paths_reclaim_single_permit() {
             WorkspacePolicy {
                 grants: vec![grant("header-failure.test", upstream_port)],
                 mirrors: Vec::new(),
+                host_services: Vec::new(),
             },
         );
         let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -2984,6 +3006,7 @@ async fn active_error_and_disconnect_paths_reclaim_single_permit() {
             WorkspacePolicy {
                 grants: vec![grant("disconnect.test", upstream_port)],
                 mirrors: Vec::new(),
+                host_services: Vec::new(),
             },
         );
         let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -3048,6 +3071,7 @@ async fn queued_disconnect_and_drain_reclaim_all_capacity() {
                 grant("queued-cancel.test", 443),
             ],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -3133,6 +3157,7 @@ async fn client_tls_failures_reclaim_permits_and_pre_admission_denials_are_audit
         WorkspacePolicy {
             grants: vec![grant("client-tls.test", 443)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -3203,6 +3228,7 @@ async fn h2_intercept_and_upstream_preserve_streaming_trailers_and_authority() {
         WorkspacePolicy {
             grants: vec![grant("secure-h2.test", upstream_port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -3311,6 +3337,7 @@ async fn upstream_tls_alpn_selects_h1_fallback_without_downgrading_h2() {
         WorkspacePolicy {
             grants: vec![grant("fallback.test", upstream_port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -3378,6 +3405,7 @@ async fn missing_upstream_alpn_fails_without_sending_http1_bytes() {
         WorkspacePolicy {
             grants: vec![grant("no-alpn.test", upstream_port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -3435,6 +3463,7 @@ async fn missing_downstream_alpn_serves_http1_for_registry_clients() {
         WorkspacePolicy {
             grants: vec![grant("downstream.test", port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -3512,6 +3541,7 @@ async fn h2_session_cancellation_closes_stream_and_is_audited() {
         WorkspacePolicy {
             grants: vec![grant("cancel-h2.test", upstream_port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -3598,6 +3628,7 @@ async fn h2_audit_failure_hard_stops_the_negotiated_connection() {
         WorkspacePolicy {
             grants: vec![grant("audit-h2.test", port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;
@@ -3655,6 +3686,7 @@ async fn direct_https_proxy_uses_negotiated_upstream_h2() {
         WorkspacePolicy {
             grants: vec![grant("direct-h2.test", upstream_port)],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         },
     );
     let endpoint = install_in_free_block(&gateway.handle(), installed).await;

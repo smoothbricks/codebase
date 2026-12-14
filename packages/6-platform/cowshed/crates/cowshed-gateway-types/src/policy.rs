@@ -1,4 +1,11 @@
-use std::{collections::BTreeSet, fmt, net::IpAddr, str::FromStr, sync::LazyLock};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    net::{IpAddr, Ipv4Addr},
+    path::{Component, Path, PathBuf},
+    str::FromStr,
+    sync::LazyLock,
+};
 
 use http::{Method, uri::Authority};
 use serde::{Deserialize, Serialize};
@@ -368,10 +375,108 @@ impl MirrorRoute {
     }
 }
 
+/// Reserved `/svc/<name>` names that collide with other local gateway routes.
+const RESERVED_HOST_SERVICE_NAMES: [&str; 2] = ["nx", "sim"];
+
+/// Whether `name` is a valid `/svc/<name>` host service slug (`[a-z0-9][a-z0-9_-]{0,31}`).
+pub fn is_valid_host_service_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 || RESERVED_HOST_SERVICE_NAMES.contains(&name) {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-' || *b == b'_')
+}
+
+/// Parse a local gateway `/svc/<name>[/<rest>][?<query>]` request path into `(service_name, upstream_path_and_query)`.
+pub fn parse_host_service_request_path(path_and_query: &str) -> Option<(&str, String)> {
+    let rest = path_and_query.strip_prefix("/svc/")?;
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let name = &rest[..end];
+    if !is_valid_host_service_name(name) {
+        return None;
+    }
+    let tail = &rest[end..];
+    let upstream_path = if tail.is_empty() {
+        "/".to_owned()
+    } else if tail.starts_with('?') {
+        format!("/{tail}")
+    } else {
+        tail.to_owned()
+    };
+    Some((name, upstream_path))
+}
+
+fn validate_host_service_token_path(path: &Path) -> Result<(), PolicyError> {
+    if !path.is_absolute()
+        || path.as_os_str().to_string_lossy().contains('\0')
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err(PolicyError::InvalidHostServiceTokenFile);
+    }
+    Ok(())
+}
+
+/// A trusted host loopback HTTP/WebSocket service mounted at `/svc/<name>` on the workspace
+/// gateway endpoint (`127.0.0.1:7644` on Linux, `127.0.0.1:<port_block_base>` on macOS).
+///
+/// Configured only from `main`'s `.cowshed.toml`; the gateway reads `bearer_token_file` on the
+/// host and injects `Authorization: Bearer <token>` so sandboxed jobs never read host secret files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HostServiceRoute {
+    pub name: String,
+    pub target: CanonicalTarget,
+    pub bearer_token_file: Option<PathBuf>,
+}
+
+impl HostServiceRoute {
+    pub fn loopback(
+        name: impl Into<String>,
+        port: u16,
+        bearer_token_file: Option<PathBuf>,
+    ) -> Result<Self, PolicyError> {
+        let route = Self {
+            name: name.into(),
+            target: CanonicalTarget {
+                scheme: TargetScheme::Http,
+                host: CanonicalHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                port,
+            },
+            bearer_token_file,
+        };
+        route.validate()?;
+        Ok(route)
+    }
+
+    pub fn validate(&self) -> Result<(), PolicyError> {
+        if !is_valid_host_service_name(&self.name) {
+            return Err(PolicyError::InvalidHostServiceName);
+        }
+        if self.target.scheme != TargetScheme::Http
+            || self.target.host != CanonicalHost::Ip(IpAddr::V4(Ipv4Addr::LOCALHOST))
+            || self.target.port == 0
+        {
+            return Err(PolicyError::InvalidHostServiceTarget);
+        }
+        if let Some(path) = &self.bearer_token_file {
+            validate_host_service_token_path(path)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct WorkspacePolicy {
     pub grants: Vec<EgressGrant>,
     pub mirrors: Vec<MirrorRoute>,
+    pub host_services: Vec<HostServiceRoute>,
 }
 
 impl WorkspacePolicy {
@@ -381,6 +486,13 @@ impl WorkspacePolicy {
         }
         for route in &self.mirrors {
             route.validate()?;
+        }
+        let mut service_names = BTreeSet::new();
+        for service in &self.host_services {
+            service.validate()?;
+            if !service_names.insert(service.name.as_str()) {
+                return Err(PolicyError::DuplicateHostService);
+            }
         }
         for (index, left) in self.mirrors.iter().enumerate() {
             for right in &self.mirrors[index + 1..] {
@@ -473,6 +585,17 @@ impl WorkspacePolicy {
             credentialed,
             admitted_prefix,
         })
+    }
+
+    /// Resolves a local `/svc/<name>[/<rest>][?<query>]` request against the workspace's declared
+    /// host loopback services.
+    pub fn resolve_host_service(
+        &self,
+        path_and_query: &str,
+    ) -> Option<(&HostServiceRoute, String)> {
+        let (name, upstream_path) = parse_host_service_request_path(path_and_query)?;
+        let route = self.host_services.iter().find(|svc| svc.name == name)?;
+        Some((route, upstream_path))
     }
 }
 
@@ -663,6 +786,16 @@ pub enum PolicyError {
     InvalidOrigin,
     #[error("npm mirror scopes must not overlap on the same origin")]
     OverlappingMirrorScope,
+    #[error(
+        "host service name must be 1..=32 lowercase letters, digits, '-' or '_' and not reserved"
+    )]
+    InvalidHostServiceName,
+    #[error("host service upstream must be http://127.0.0.1:<non-zero-port>")]
+    InvalidHostServiceTarget,
+    #[error("host service bearer_token_file must be a canonical absolute path")]
+    InvalidHostServiceTokenFile,
+    #[error("host service names must be unique")]
+    DuplicateHostService,
 }
 
 #[cfg(test)]
@@ -849,6 +982,7 @@ mod tests {
                     .expect("fixture prefix"),
             ],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         };
         let target = CanonicalTarget::from_authority("registry.test:443", TargetScheme::Https)
             .expect("fixture target");
@@ -906,6 +1040,7 @@ mod tests {
                 &["/react", "/react/-/", "/@scope/"],
                 false,
             )],
+            host_services: Vec::new(),
         };
         policy.validate().expect("valid typed route");
         let registry = https("registry.npmjs.org");
@@ -932,6 +1067,7 @@ mod tests {
         let policy = WorkspacePolicy {
             grants: Vec::new(),
             mirrors: vec![npm_route("registry.npmjs.org", &["/@scope/"], true)],
+            host_services: Vec::new(),
         };
         policy.validate().expect("valid typed route");
         let registry = https("registry.npmjs.org");
@@ -982,6 +1118,7 @@ mod tests {
                 npm_route("npm.company.test", &["/@company/"], true),
                 npm_route("npm.other.test", &["/@other/"], true),
             ],
+            host_services: Vec::new(),
         };
         policy.validate().expect("disjoint private scopes");
         let company = policy
@@ -1045,7 +1182,8 @@ mod tests {
         assert!(matches!(
             WorkspacePolicy {
                 grants: Vec::new(),
-                mirrors: vec![left, right]
+                mirrors: vec![left, right],
+                host_services: Vec::new(),
             }
             .validate(),
             Err(PolicyError::OverlappingMirrorScope)

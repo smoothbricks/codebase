@@ -2016,3 +2016,84 @@ fn scratch_provider_declaration_accepts_literal_argv_and_refuses_slots_or_empty(
         assert!(error.contains(expected), "{input:?}: {error}");
     }
 }
+
+#[test]
+fn gateway_services_declaration_validates_loopback_upstreams_bearer_files_and_env() {
+    let config = parse_cowshed_config(
+        r#"
+[gateway.services.daemon]
+upstream = "http://127.0.0.1:8769"
+bearer_token_file = "/run/daemon-secret"
+env = { DAEMON_WS_URL = "ws://{gateway}/svc/daemon/ws" }
+
+[gateway.services.cache]
+upstream = "http://127.0.0.1:8765"
+env = { CACHE_URL = "http://{gateway}/svc/cache" }
+"#,
+    )
+    .unwrap();
+    assert_eq!(config.host_services().len(), 2);
+    let cache = config
+        .host_services()
+        .iter()
+        .find(|svc| svc.name() == "cache")
+        .expect("cache service");
+    assert_eq!(cache.upstream_port(), 8765);
+    assert!(cache.bearer_token_file().is_none());
+    let daemon = config
+        .host_services()
+        .iter()
+        .find(|svc| svc.name() == "daemon")
+        .expect("daemon service");
+    assert_eq!(daemon.upstream_port(), 8769);
+    assert_eq!(
+        daemon.bearer_token_file(),
+        Some(Path::new("/run/daemon-secret"))
+    );
+    assert_eq!(
+        daemon.env().get("DAEMON_WS_URL").map(String::as_str),
+        Some("ws://{gateway}/svc/daemon/ws")
+    );
+    let route = daemon.to_gateway_route().expect("gateway route");
+    assert_eq!(route.name, "daemon");
+    assert_eq!(route.target.port, 8769);
+
+    for (input, expected) in [
+        ("[gateway]\n", "the [gateway] section sets nothing"),
+        (
+            "[gateway.services.nx]\nupstream = \"http://127.0.0.1:8769\"\n",
+            "not reserved",
+        ),
+        (
+            "[gateway.services.BadName]\nupstream = \"http://127.0.0.1:8769\"\n",
+            "lowercase",
+        ),
+        (
+            "[gateway.services.daemon]\nupstream = \"http://10.0.0.1:8769\"\n",
+            "http://127.0.0.1:<port>",
+        ),
+        (
+            "[gateway.services.daemon]\nupstream = \"http://127.0.0.1:0\"\n",
+            "non-zero",
+        ),
+        (
+            "[gateway.services.daemon]\nupstream = \"http://127.0.0.1:8769/path\"\n",
+            "no path or suffix",
+        ),
+        (
+            "[gateway.services.daemon]\nupstream = \"http://127.0.0.1:8769\"\nbearer_token_file = \"relative/secret\"\n",
+            "absolute path",
+        ),
+        (
+            "[gateway.services.daemon]\nupstream = \"http://127.0.0.1:8769\"\nenv = { \"1BAD\" = \"x\" }\n",
+            "environment variable name \"1BAD\" is invalid",
+        ),
+        (
+            "[gateway.services.daemon]\nupstream = \"http://127.0.0.1:8769\"\nunknown = 1\n",
+            "unknown field `unknown`",
+        ),
+    ] {
+        let error = parse_cowshed_config(input).expect_err(input).to_string();
+        assert!(error.contains(expected), "{input:?}: {error}");
+    }
+}

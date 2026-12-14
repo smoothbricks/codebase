@@ -2674,6 +2674,7 @@ pub(super) async fn sandbox_environment(
             let path = bootstrap_path(&sandbox, &host_job_path)?;
             let build_cache = crate::storage::bootstrap::native::provisioned_build_cache();
             let nx_remote_cache_mode = sandbox.nx_remote_cache_mode()?;
+            let host_services = sandbox.host_services()?;
             // Publish the public workspace CA plus platform roots before any child runs.
             let anchor = sandbox
                 .workspace_mount
@@ -2714,13 +2715,21 @@ pub(super) async fn sandbox_environment(
                 path,
                 build_cache,
                 nx_remote_cache_mode,
+                host_services,
                 workspace_ca.is_some(),
             ))
         })
         .await?
     };
-    let (workspace_token, git_identity, path, build_cache, nx_remote_cache_mode, has_workspace_ca) =
-        prepared;
+    let (
+        workspace_token,
+        git_identity,
+        path,
+        build_cache,
+        nx_remote_cache_mode,
+        host_services,
+        has_workspace_ca,
+    ) = prepared;
     // Host-side preparation: adopted bindings are controller metadata, not child-readable
     // files. The Git directory probe runs under the narrower GitDiscovery child profile.
     // Read again only when the store's routes or the grants moved (workspace_git_fetch).
@@ -2799,6 +2808,18 @@ pub(super) async fn sandbox_environment(
             }
         }
         crate::storage::bootstrap::NxRemoteCacheMode::External => {}
+    }
+    if !host_services.is_empty() {
+        let gateway_host = format!(
+            "127.0.0.1:{}",
+            crate::workspace_environment::gateway_client_port(sandbox.port_block)
+        );
+        for service in &host_services {
+            for (var, template) in service.env() {
+                let expanded = template.replace("{gateway}", &gateway_host);
+                own(var, OsStr::new(&expanded));
+            }
+        }
     }
 
     // The caller may have sourced a different checkout's mbx-enabled host environment.

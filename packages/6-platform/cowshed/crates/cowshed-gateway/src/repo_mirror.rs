@@ -1554,6 +1554,7 @@ mod tests {
                 path_prefixes: vec![prefix.to_owned()],
             }],
             mirrors: Vec::new(),
+            host_services: Vec::new(),
         };
         policy.validate().expect("policy");
         policy

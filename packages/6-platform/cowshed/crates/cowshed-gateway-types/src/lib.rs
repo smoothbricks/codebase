@@ -33,9 +33,10 @@ pub use disk_lease::{
 };
 pub use first_launch::{FIRST_LAUNCH_OP, FirstLaunch, FirstLaunchProbe};
 pub use policy::{
-    CanonicalHost, CanonicalTarget, EgressGrant, EgressMode, HostPattern, MirrorProtocol,
-    MirrorRoute, PolicyDenial, PolicyError, ResolvedMirrorRoute, TargetScheme, WorkspacePolicy,
-    decode_percent, mirror_scope_matches, normalize_path, path_matches_prefix, raw_path_admissible,
+    CanonicalHost, CanonicalTarget, EgressGrant, EgressMode, HostPattern, HostServiceRoute,
+    MirrorProtocol, MirrorRoute, PolicyDenial, PolicyError, ResolvedMirrorRoute, TargetScheme,
+    WorkspacePolicy, decode_percent, is_valid_host_service_name, mirror_scope_matches,
+    normalize_path, parse_host_service_request_path, path_matches_prefix, raw_path_admissible,
 };
 
 pub use ram_disk::{

@@ -1106,6 +1106,7 @@ fn native_registry_policy_is_typed_exact_and_scope_bound() {
             )
             .expect("valid npm route"),
         ],
+        host_services: Vec::new(),
     };
     policy.validate().expect("valid typed route");
     let resolved = policy
@@ -1149,6 +1150,7 @@ fn disjoint_private_scopes_coexist_without_shadowing_public_baselines() {
             )
             .expect("other npm route"),
         ],
+        host_services: Vec::new(),
     };
     policy.validate().expect("disjoint private scopes");
 
