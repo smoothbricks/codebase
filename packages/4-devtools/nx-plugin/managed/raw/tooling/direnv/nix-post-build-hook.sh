@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Managed by `smoo monorepo`. Nix `post-build-hook` streaming newly built store
-# paths to `nix.cache.hyperide.ai` (OIDC-authenticated PUT with server-side
+# paths to the configured remote Nix cache (OIDC-authenticated PUT with server-side
 # Ed25519 signing) immediately as each derivation finishes, so timed-out or
 # interrupted CI jobs never lose already-built derivations.
 set -eu
