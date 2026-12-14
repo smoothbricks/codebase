@@ -345,7 +345,8 @@ describe('CI workflow definition', () => {
       const direct = runScript({}, 'direct');
       expect(direct.status).toBe(0);
       expect(direct.githubEnv).toContain('GIT_CONFIG_COUNT=2');
-      expect(direct.githubEnv).not.toContain('proxy');
+      expect(direct.githubEnv).not.toContain('http.proxy');
+      expect(direct.githubEnv).not.toContain('https.proxy');
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

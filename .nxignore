@@ -29,6 +29,7 @@ modules/
 !/packages/9-verification/lmao-expo-benchmark/.gitignore
 !/packages/3-compiler/lmao-ttsc/examples/.gitignore
 !/packages/3-compiler/lmao-ttsc/plugin/.gitignore
+!/packages/3-compiler/ttsc-lint-anti-slop/plugin/.gitignore
 !/packages/2-storage/lmao/.cargo
 !/packages/2-storage/lmao/.planning
 !/targets/lmao-docs/.gitignore

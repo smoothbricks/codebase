@@ -368,6 +368,13 @@ test('real server bounds published bytes and reports evicted entries as 404', as
         const seconds = key === 'old' ? 100 : 200;
         await utimes(join(root, 'entries', key), seconds, seconds);
       }
+      if (key === 'middle') {
+        // Mark `middle` visited so SIEVE deterministically skips it and evicts `old` even when
+        // `old` and `middle` were published within the same filesystem timestamp tick.
+        const visited = await fetch(`${running.origin}/v1/cache/middle`);
+        expect(visited.status).toBe(200);
+        await visited.arrayBuffer();
+      }
     }
     const names = (await readdir(join(root, 'entries'))).filter((name) => !name.startsWith('.'));
     let bytes = 0;
