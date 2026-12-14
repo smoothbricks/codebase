@@ -85,6 +85,12 @@ test('normalizeNixBinaryCache validates URLs and Ed25519 keys and renderNixBinar
   ]);
   expect(multi).toHaveLength(2);
 
+  const multiKeysScript = renderNixBinaryCacheScript({
+    url: 'https://nix.example.test',
+    publicKeys: [validKey, secondKey],
+  });
+  expect(multiKeysScript).toContain(`SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS='${validKey} ${secondKey}'`);
+
   expect(() => normalizeNixBinaryCache([])).toThrow(/at least one/);
   expect(() => normalizeNixBinaryCache({ url: 'https://nix.example.test/', publicKey: validKey })).toThrow(
     /trailing slash/,

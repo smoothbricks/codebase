@@ -354,7 +354,10 @@
     },
     "nixBinaryCache": {
       "url": "https://nix.cache.hyperide.ai",
-      "publicKey": "bread.hyperide.ai-1:DyfpGe1i3bgdyqsXcqwfW2/FaW30N8dZ0B0JXbqWpwo="
+      "publicKeys": [
+        "smoothbricks-public-1:yJDEIAjZOhhu7XavToEuRg7uKbJBQtXGqmKZV76Wwqc=",
+        "bread.hyperide.ai-1:DyfpGe1i3bgdyqsXcqwfW2/FaW30N8dZ0B0JXbqWpwo="
+      ]
     },
     "github": {
       "runsOn": [

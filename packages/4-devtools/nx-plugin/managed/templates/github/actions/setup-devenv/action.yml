@@ -377,108 +377,6 @@ runs:
           keep-derivations = true
           keep-env-derivations = true
 
-    # Wire nix.cache (or SMOO_NIX_CACHE_URL) as an extra Nix binary cache and
-    # configure tooling/direnv/nix-post-build-hook.sh so ephemeral runners
-    # substitute prebuilt closures AND stream newly built derivations mid-build
-    # instead of losing work on timeouts.
-    - name: 🔑 Configure Nix binary cache
-      if: steps.runner-kind.outputs.host != 'true'
-      shell: bash
-      run: |
-        nix_conf="${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
-        mkdir -p "$(dirname "$nix_conf")"
-
-        pinned_substituters=""
-        pinned_keys=""
-        if [ -f tooling/direnv/nix-binary-cache.sh ]; then
-          # shellcheck source=/dev/null
-          . ./tooling/direnv/nix-binary-cache.sh
-          pinned_substituters="${SMOO_NIX_EXTRA_SUBSTITUTERS:-}"
-          pinned_keys="${SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS:-}"
-        fi
-        if [ -n "$pinned_substituters" ] && [ -n "$pinned_keys" ]; then
-          {
-            echo "extra-substituters = ${pinned_substituters}"
-            echo "extra-trusted-public-keys = ${pinned_keys}"
-          } >> "$nix_conf"
-        fi
-
-        nix_cache_url="${SMOO_NIX_CACHE_URL:-}"
-        remote_server="${NX_SELF_HOSTED_REMOTE_CACHE_SERVER:-}"
-        if [ -z "$nix_cache_url" ] && [ -n "$remote_server" ]; then
-          case "$remote_server" in
-            *"://nx."*) nix_cache_url="$(printf '%s' "$remote_server" | sed 's|://nx\.|://nix.|')" ;;
-          esac
-        fi
-        if [ -z "$nix_cache_url" ] && [ -n "$pinned_substituters" ]; then
-          nix_cache_url="${pinned_substituters%% *}"
-        fi
-        if [ -z "$nix_cache_url" ]; then
-          exit 0
-        fi
-        nix_cache_url="${nix_cache_url%/}"
-
-        if [ -z "$pinned_keys" ]; then
-          pub_key="$(curl -fsSL --max-time 10 "${nix_cache_url}/public-key" 2>/dev/null | tr -d '\r\n' || true)"
-          if [ -n "$pub_key" ]; then
-            {
-              echo "extra-substituters = ${nix_cache_url}"
-              echo "extra-trusted-public-keys = ${pub_key}"
-            } >> "$nix_conf"
-          fi
-        fi
-
-        if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-          auth_origin="${NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE:-${remote_server:-$nix_cache_url}}"
-          auth_origin="${auth_origin%/}"
-          sep='?'
-          case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
-          oidc_json="$(curl -fsSL --max-time 15 \
-            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${auth_origin}" 2>/dev/null || true)"
-          oidc_token=""
-          if [ -n "$oidc_json" ] && command -v python3 >/dev/null 2>&1; then
-            oidc_token="$(printf '%s' "$oidc_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("value",""), end="")' 2>/dev/null || true)"
-          elif [ -n "$oidc_json" ] && command -v node >/dev/null 2>&1; then
-            oidc_token="$(printf '%s' "$oidc_json" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(typeof d?.value==="string"?d.value:"");' 2>/dev/null || true)"
-          fi
-          if [ -n "$oidc_token" ]; then
-            echo "::add-mask::$oidc_token"
-            exch_body="$(mktemp)"
-            exch_code="$(curl -sS --max-time 15 -o "$exch_body" -w '%{http_code}' \
-              -X POST -H "Authorization: Bearer $oidc_token" \
-              "${auth_origin}/v1/auth/oidc-exchange" 2>/dev/null || echo "000")"
-            session_token=""
-            if [ "$exch_code" = "200" ]; then
-              if command -v python3 >/dev/null 2>&1; then
-                session_token="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("token",""), end="")' "$exch_body" 2>/dev/null || true)"
-              elif command -v node >/dev/null 2>&1; then
-                session_token="$(node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(typeof d?.token==="string"?d.token:"");' "$exch_body" 2>/dev/null || true)"
-              fi
-            fi
-            rm -f "$exch_body"
-            nix_token="${session_token:-$oidc_token}"
-            echo "::add-mask::$nix_token"
-            token_file="$RUNNER_TEMP/smoo-nix-cache-token"
-            netrc_file="$RUNNER_TEMP/smoo-nix-netrc"
-            umask 077
-            printf '%s\n' "$nix_token" > "$token_file"
-            nix_host="${nix_cache_url#*://}"
-            nix_host="${nix_host%%/*}"
-            printf 'machine %s login oauth2 password %s\n' "$nix_host" "$nix_token" > "$netrc_file"
-            echo "netrc-file = ${netrc_file}" >> "$nix_conf"
-            hook_path="$GITHUB_WORKSPACE/tooling/direnv/nix-post-build-hook.sh"
-            if [ -x "$hook_path" ]; then
-              echo "post-build-hook = ${hook_path}" >> "$nix_conf"
-            fi
-            {
-              echo "SMOO_NIX_CACHE_URL=${nix_cache_url}"
-              echo "SMOO_NIX_CACHE_TOKEN_FILE=${token_file}"
-            } >> "$GITHUB_ENV"
-            echo "configured Nix binary cache ${nix_cache_url} with OIDC netrc + mid-build post-build-hook"
-          fi
-        fi
-
     # The store itself, restored as files: /nix/store plus the Nix database,
     # merged into the fresh install. The save after the shell build collects
     # garbage down to the live closure and saves when the primary key missed.
@@ -580,6 +478,110 @@ runs:
       uses: cachix/cachix-action@38b082610b782e7e93e209c35fd730d399dee866 # v17
       with:
         name: devenv
+
+    # Must run AFTER `cachix use devenv` above: cachix rewrites ~/.config/nix/nix.conf
+    # with only cache.nixos.org + devenv.cachix.org, wiping any earlier extra-substituters.
+    # Wire nix.cache (or SMOO_NIX_CACHE_URL) as an extra Nix binary cache and
+    # configure tooling/direnv/nix-post-build-hook.sh so ephemeral runners
+    # substitute prebuilt closures AND stream newly built derivations mid-build
+    # instead of losing work on timeouts.
+    - name: 🔑 Configure Nix binary cache
+      if: steps.runner-kind.outputs.host != 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true'
+      shell: bash
+      run: |
+        nix_conf="${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
+        mkdir -p "$(dirname "$nix_conf")"
+
+        pinned_substituters=""
+        pinned_keys=""
+        if [ -f tooling/direnv/nix-binary-cache.sh ]; then
+          # shellcheck source=/dev/null
+          . ./tooling/direnv/nix-binary-cache.sh
+          pinned_substituters="${SMOO_NIX_EXTRA_SUBSTITUTERS:-}"
+          pinned_keys="${SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS:-}"
+        fi
+        if [ -n "$pinned_substituters" ] && [ -n "$pinned_keys" ]; then
+          {
+            echo "extra-substituters = ${pinned_substituters}"
+            echo "extra-trusted-public-keys = ${pinned_keys}"
+          } >> "$nix_conf"
+        fi
+
+        nix_cache_url="${SMOO_NIX_CACHE_URL:-}"
+        remote_server="${NX_SELF_HOSTED_REMOTE_CACHE_SERVER:-}"
+        if [ -z "$nix_cache_url" ] && [ -n "$remote_server" ]; then
+          case "$remote_server" in
+            *"://nx."*) nix_cache_url="$(printf '%s' "$remote_server" | sed 's|://nx\.|://nix.|')" ;;
+          esac
+        fi
+        if [ -z "$nix_cache_url" ] && [ -n "$pinned_substituters" ]; then
+          nix_cache_url="${pinned_substituters%% *}"
+        fi
+        if [ -z "$nix_cache_url" ]; then
+          exit 0
+        fi
+        nix_cache_url="${nix_cache_url%/}"
+
+        if [ -z "$pinned_keys" ]; then
+          pub_key="$(curl -fsSL --max-time 10 "${nix_cache_url}/public-key" 2>/dev/null | tr -d '\r\n' || true)"
+          if [ -n "$pub_key" ]; then
+            {
+              echo "extra-substituters = ${nix_cache_url}"
+              echo "extra-trusted-public-keys = ${pub_key}"
+            } >> "$nix_conf"
+          fi
+        fi
+
+        if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          auth_origin="${NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE:-${remote_server:-$nix_cache_url}}"
+          auth_origin="${auth_origin%/}"
+          sep='?'
+          case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
+          oidc_json="$(curl -fsSL --max-time 15 \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${auth_origin}" 2>/dev/null || true)"
+          oidc_token=""
+          if [ -n "$oidc_json" ] && command -v python3 >/dev/null 2>&1; then
+            oidc_token="$(printf '%s' "$oidc_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("value",""), end="")' 2>/dev/null || true)"
+          elif [ -n "$oidc_json" ] && command -v node >/dev/null 2>&1; then
+            oidc_token="$(printf '%s' "$oidc_json" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(typeof d?.value==="string"?d.value:"");' 2>/dev/null || true)"
+          fi
+          if [ -n "$oidc_token" ]; then
+            echo "::add-mask::$oidc_token"
+            exch_body="$(mktemp)"
+            exch_code="$(curl -sS --max-time 15 -o "$exch_body" -w '%{http_code}' \
+              -X POST -H "Authorization: Bearer $oidc_token" \
+              "${auth_origin}/v1/auth/oidc-exchange" 2>/dev/null || echo "000")"
+            session_token=""
+            if [ "$exch_code" = "200" ]; then
+              if command -v python3 >/dev/null 2>&1; then
+                session_token="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("token",""), end="")' "$exch_body" 2>/dev/null || true)"
+              elif command -v node >/dev/null 2>&1; then
+                session_token="$(node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(typeof d?.token==="string"?d.token:"");' "$exch_body" 2>/dev/null || true)"
+              fi
+            fi
+            rm -f "$exch_body"
+            nix_token="${session_token:-$oidc_token}"
+            echo "::add-mask::$nix_token"
+            token_file="$RUNNER_TEMP/smoo-nix-cache-token"
+            netrc_file="$RUNNER_TEMP/smoo-nix-netrc"
+            umask 077
+            printf '%s\n' "$nix_token" > "$token_file"
+            nix_host="${nix_cache_url#*://}"
+            nix_host="${nix_host%%/*}"
+            printf 'machine %s login oauth2 password %s\n' "$nix_host" "$nix_token" > "$netrc_file"
+            echo "netrc-file = ${netrc_file}" >> "$nix_conf"
+            hook_path="$GITHUB_WORKSPACE/tooling/direnv/nix-post-build-hook.sh"
+            if [ -x "$hook_path" ]; then
+              echo "post-build-hook = ${hook_path}" >> "$nix_conf"
+            fi
+            {
+              echo "SMOO_NIX_CACHE_URL=${nix_cache_url}"
+              echo "SMOO_NIX_CACHE_TOKEN_FILE=${token_file}"
+            } >> "$GITHUB_ENV"
+            echo "configured Nix binary cache ${nix_cache_url} with OIDC netrc + mid-build post-build-hook"
+          fi
+        fi
 
     # A host runner's devenv belongs to its image, so install-devenv accepts
     # whatever is on PATH there. On an ephemeral runner it is held to

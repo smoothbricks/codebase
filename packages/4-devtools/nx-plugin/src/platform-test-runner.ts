@@ -219,7 +219,8 @@ function adaptNativeTestCommandForRuntimeLeg(workspaceRoot: string, cwd: string,
   const keptFiles: string[] = [];
   let sawFileArg = false;
   for (let i = 2; i < tokens.length; i += 1) {
-    const token = tokens[i]!;
+    const token = tokens[i];
+    if (token === undefined) continue;
     if (token.startsWith('-')) {
       keptFlags.push(token);
       continue;

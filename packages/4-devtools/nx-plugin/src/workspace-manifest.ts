@@ -349,8 +349,10 @@ export interface DeveloperLinkSnapshotDeclaration {
 export interface PackageNixBinaryCacheEntry {
   /** Credential-free http(s) substituter URL without trailing slash, query, or fragment. */
   url: string;
-  /** Nix signing public key line (`<key-name>:<base64-ed25519-pubkey>`). */
-  publicKey: string;
+  /** Single Nix signing public key line (`<key-name>:<base64-ed25519-pubkey>`). */
+  publicKey?: string;
+  /** Multiple Nix signing public key lines for one substituter (e.g. dedicated public key + fleet key). */
+  publicKeys?: string[];
 }
 
 export type PackageNixBinaryCacheConfig = PackageNixBinaryCacheEntry | PackageNixBinaryCacheEntry[];

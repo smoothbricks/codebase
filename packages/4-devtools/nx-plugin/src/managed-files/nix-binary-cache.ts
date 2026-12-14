@@ -1,4 +1,4 @@
-import type { PackageNixBinaryCacheConfig, PackageNixBinaryCacheEntry } from '../workspace-manifest.js';
+import type { PackageNixBinaryCacheConfig } from '../workspace-manifest.js';
 
 const NIX_PUBLIC_KEY_PATTERN = /^[A-Za-z0-9._-]+:([A-Za-z0-9+/]+={0,2})$/;
 
@@ -44,27 +44,42 @@ function assertNixPublicKey(value: string): string {
   return value;
 }
 
+export interface NormalizedNixBinaryCacheEntry {
+  readonly url: string;
+  readonly publicKeys: readonly string[];
+}
+
 /** Validates and normalizes `smoo.nixBinaryCache` into a non-empty deduplicated list. */
-export function normalizeNixBinaryCache(config: PackageNixBinaryCacheConfig): PackageNixBinaryCacheEntry[] {
+export function normalizeNixBinaryCache(config: PackageNixBinaryCacheConfig): NormalizedNixBinaryCacheEntry[] {
   const rawList = Array.isArray(config) ? config : [config];
   if (rawList.length === 0) {
     throw new Error('smoo.nixBinaryCache must name at least one { url, publicKey } entry or be omitted');
   }
   const seenUrls = new Set<string>();
   const seenKeys = new Set<string>();
-  const normalized: PackageNixBinaryCacheEntry[] = [];
+  const normalized: NormalizedNixBinaryCacheEntry[] = [];
   for (const entry of rawList) {
     const url = assertNixCacheUrl(entry.url);
-    const publicKey = assertNixPublicKey(entry.publicKey);
     if (seenUrls.has(url)) {
       throw new Error(`smoo.nixBinaryCache duplicates url ${JSON.stringify(url)}`);
     }
-    if (seenKeys.has(publicKey)) {
-      throw new Error(`smoo.nixBinaryCache duplicates publicKey ${JSON.stringify(publicKey)}`);
+    const rawKeys: string[] = [];
+    if (entry.publicKey !== undefined) rawKeys.push(entry.publicKey);
+    if (entry.publicKeys !== undefined) rawKeys.push(...entry.publicKeys);
+    if (rawKeys.length === 0) {
+      throw new Error(`smoo.nixBinaryCache entry for ${JSON.stringify(url)} must specify publicKey or publicKeys`);
+    }
+    const validatedKeys: string[] = [];
+    for (const rawKey of rawKeys) {
+      const key = assertNixPublicKey(rawKey);
+      if (seenKeys.has(key)) {
+        throw new Error(`smoo.nixBinaryCache duplicates publicKey ${JSON.stringify(key)}`);
+      }
+      seenKeys.add(key);
+      validatedKeys.push(key);
     }
     seenUrls.add(url);
-    seenKeys.add(publicKey);
-    normalized.push({ url, publicKey });
+    normalized.push({ url, publicKeys: validatedKeys });
   }
   return normalized;
 }
@@ -77,7 +92,7 @@ export function normalizeNixBinaryCache(config: PackageNixBinaryCacheConfig): Pa
 export function renderNixBinaryCacheScript(config: PackageNixBinaryCacheConfig): string {
   const entries = normalizeNixBinaryCache(config);
   const substituters = entries.map((entry) => entry.url).join(' ');
-  const publicKeys = entries.map((entry) => entry.publicKey).join(' ');
+  const publicKeys = entries.flatMap((entry) => entry.publicKeys).join(' ');
   return [
     '# Managed by `smoo monorepo` from package.json `smoo.nixBinaryCache`.',
     '# Sourced by `.envrc`, `tooling/devenv`, and `.github/actions/setup-devenv`.',
