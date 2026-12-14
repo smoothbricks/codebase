@@ -78,9 +78,7 @@
     "src/release/__tests__/core-properties.test.ts": 17,
     "src/monorepo/consumed-scope.test.ts": 16,
     "src/monorepo/public-denylist-parsers.test.ts": 15,
-
     "src/monorepo/merge-driver.test.ts": 15,
-
     "src/monorepo/architecture-policy.test.ts": 35,
     "src/wrangler/stage-records.test.ts": 15,
     "src/monorepo/cargo-fetch-bound.property.test.ts": 14,
@@ -119,6 +117,7 @@
     "src/release/__tests__/dispatch.test.ts": 3,
     "src/lint/typed-ast-linter.test.ts": 850,
     "src/monorepo/binary-leak-scan.test.ts": 35,
-    "src/monorepo/bundle-internal-deps.test.ts": 35
+    "src/monorepo/bundle-internal-deps.test.ts": 35,
+    "src/release/__tests__/git-package-json.test.ts": 110
   }
 }
