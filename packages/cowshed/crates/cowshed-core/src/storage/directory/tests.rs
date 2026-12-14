@@ -1045,3 +1045,35 @@ fn a_command_name_is_spelled_for_sudoers_or_refused() {
         );
     }
 }
+
+#[test]
+fn gc_plan_fencing_ignores_volatile_block_allocation_drift_and_rejects_identity_change() {
+    use crate::repository::RepoId;
+    use crate::storage::lifecycle::{
+        StorageGcCandidate, StorageGcOptions, StorageGcPlan, StorageGcReason, StorageGcRetained,
+    };
+    let repo = RepoId::parse("fixture/directory").unwrap();
+    let observed_at = std::time::SystemTime::UNIX_EPOCH;
+    let plan_with = |identity: [u8; 32], bytes: u64, reason: StorageGcReason| StorageGcPlan {
+        repo: repo.clone(),
+        observed_at,
+        options: StorageGcOptions::default(),
+        candidates: vec![StorageGcCandidate::new(
+            identity,
+            PathBuf::from("/store/sessions/.trash/gone-1.dmg"),
+            bytes,
+            reason,
+        )],
+        lock_paths: vec![PathBuf::from("/store/locks/gone.lock")],
+        examined: 1,
+        retained: StorageGcRetained::default(),
+        root_held_mountpoints: Vec::new(),
+    };
+    let before = plan_with([0x11; 32], 512, StorageGcReason::RetiredWorkspace);
+    let after_txg = plan_with([0x11; 32], 4608, StorageGcReason::RetiredWorkspace);
+    let mutated = plan_with([0x22; 32], 512, StorageGcReason::RetiredWorkspace);
+    let different_reason = plan_with([0x11; 32], 512, StorageGcReason::OrphanSessionImage);
+    assert!(before.same_targets(&after_txg));
+    assert!(!before.same_targets(&mutated));
+    assert!(!before.same_targets(&different_reason));
+}

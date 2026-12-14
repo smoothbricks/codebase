@@ -691,18 +691,23 @@ fn binding_id(image: &Path) -> Result<u64, ApfsStorageError> {
 /// the payload is. A clone shares blocks with its source on a copy-on-write filesystem; like
 /// `st_blocks`, this reports each file's own allocation, not unique host blocks.
 pub(crate) fn allocated_tree_bytes(image: &Path) -> io::Result<u64> {
+    image_tree_usage(image).map(|usage| usage.allocated)
+}
+
+pub(super) fn image_tree_usage(image: &Path) -> io::Result<TreeUsage> {
     let root = if fs::symlink_metadata(image)?.file_type().is_symlink() {
         fs::read_link(image)?
     } else {
         image.to_owned()
     };
-    tree_usage(&root).map(|usage| usage.allocated)
+    tree_usage(&root)
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct TreeUsage {
-    logical: u64,
-    allocated: u64,
+pub(super) struct TreeUsage {
+    pub(super) logical: u64,
+    pub(super) allocated: u64,
+    pub(super) entries: u64,
 }
 
 fn tree_usage(root: &Path) -> io::Result<TreeUsage> {
@@ -720,6 +725,7 @@ fn tree_usage(root: &Path) -> io::Result<TreeUsage> {
             continue;
         }
         let overflow = || io::Error::other("tree byte accounting overflow");
+        usage.entries = usage.entries.checked_add(1).ok_or_else(overflow)?;
         if metadata.is_file() {
             usage.logical = usage
                 .logical

@@ -26,7 +26,7 @@ use macos as platform;
 use platform::tree_crosses_device;
 
 use super::{
-    DirectoryExecutionHost, MountPointState, allocated_tree_bytes, host_error, mount_point_state,
+    DirectoryExecutionHost, MountPointState, host_error, image_tree_usage, mount_point_state,
     observed_mount, read_metadata, require_home,
 };
 use crate::metadata::{
@@ -91,7 +91,10 @@ fn payload_gc_paths(image: &Path) -> Vec<PathBuf> {
 
 /// The identity of one reclamation, fencing it against any change between preview and
 /// execution: every associated path's kind, inode, size and modification time, the content of
-/// every record, the target of every link, and each directory's allocated bytes.
+/// every record, the target of every link, and each directory's logical byte and entry counts.
+/// Physical block allocation (`st_blocks`) is kept only as advisory reporting in `bytes` because
+/// copy-on-write filesystems (such as ZFS) update `st_blocks` asynchronously across TXG commits
+/// without any file or metadata mutation.
 fn gc_candidate(
     reason: StorageGcReason,
     path: &Path,
@@ -117,8 +120,11 @@ fn gc_candidate(
         hasher.update(metadata.mtime_nsec().to_le_bytes());
         let allocated = if metadata.is_dir() {
             hasher.update(b"directory");
-            allocated_tree_bytes(item)
-                .map_err(|error| io_error("measure GC candidate", item, error))?
+            let usage = image_tree_usage(item)
+                .map_err(|error| io_error("measure GC candidate", item, error))?;
+            hasher.update(usage.logical.to_le_bytes());
+            hasher.update(usage.entries.to_le_bytes());
+            usage.allocated
         } else if metadata.file_type().is_symlink() {
             hasher.update(b"symlink");
             let target = fs::read_link(item)
@@ -126,8 +132,11 @@ fn gc_candidate(
             hasher.update(target.as_os_str().as_encoded_bytes());
             // A mount record at an image path stands for the payload it names.
             if is_image_path(item) {
-                allocated_tree_bytes(item)
-                    .map_err(|error| io_error("measure GC candidate", item, error))?
+                let usage = image_tree_usage(item)
+                    .map_err(|error| io_error("measure GC candidate", item, error))?;
+                hasher.update(usage.logical.to_le_bytes());
+                hasher.update(usage.entries.to_le_bytes());
+                usage.allocated
             } else {
                 metadata.blocks().saturating_mul(512)
             }
@@ -147,7 +156,6 @@ fn gc_candidate(
                 item.display()
             )));
         };
-        hasher.update(allocated.to_le_bytes());
         bytes = bytes
             .checked_add(allocated)
             .ok_or(ApfsStorageError::InvalidPlan(
@@ -985,7 +993,7 @@ impl DirectoryExecutionHost {
             plan.lock_paths(),
             plan.options(),
         )?;
-        if current != plan {
+        if !current.same_targets(&plan) {
             return Err(ApfsStorageError::GcPlanStale);
         }
         let mut report = StorageGcReport {

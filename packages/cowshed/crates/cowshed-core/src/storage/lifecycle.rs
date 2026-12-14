@@ -610,6 +610,29 @@ impl StorageGcPlan {
     pub const fn retained_active(&self) -> usize {
         self.retained.active
     }
+
+    /// Whether two GC plans name the exact same store state and targets to reclaim, ignoring
+    /// advisory `st_blocks` byte estimates that copy-on-write filesystems (such as ZFS) update
+    /// asynchronously when a transaction group commits without mutating any file or metadata.
+    pub(crate) fn same_targets(&self, other: &Self) -> bool {
+        self.repo == other.repo
+            && self.observed_at == other.observed_at
+            && self.options == other.options
+            && self.lock_paths == other.lock_paths
+            && self.examined == other.examined
+            && self.retained == other.retained
+            && self.root_held_mountpoints == other.root_held_mountpoints
+            && self.candidates.len() == other.candidates.len()
+            && self
+                .candidates
+                .iter()
+                .zip(&other.candidates)
+                .all(|(left, right)| {
+                    left.identity == right.identity
+                        && left.path == right.path
+                        && left.reason == right.reason
+                })
+    }
 }
 
 /// A GC candidate left untouched after an item-local failure.
