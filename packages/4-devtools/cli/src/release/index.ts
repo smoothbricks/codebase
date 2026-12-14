@@ -15,7 +15,6 @@ import {
 import { assertCollectedOutputsApplied } from '../github-ci/outputs.js';
 import { assertNoConflictMarkers } from '../lib/conflict-markers.js';
 import { withDevenvEnv } from '../lib/devenv.js';
-import { parsePackageJsonText } from '../lib/json.js';
 import { describeRemoteHttpTimeout, remoteChild, RemoteHttpTimeoutError, remoteRequest } from '../lib/remote-http.js';
 import {
   decode,
@@ -106,6 +105,7 @@ import {
   undetermined,
 } from './durable-state.js';
 import { commitReleaseWithFirstReleases } from './first-release.js';
+import { readPackageJsonAtRef } from './git-package-json.js';
 import {
   createOrUpdateGithubRelease,
   DEPENDENCY_ONLY_RELEASE_NOTES,
@@ -396,7 +396,7 @@ async function readIncomingFirstReleaseNames(root: string, stateDir: string | un
   if (fetched.exitCode !== 0) return new Set();
   const names = new Set<string>();
   for (const pkg of releasePackages(root)) {
-    const version = await packageVersionAtRef(root, pkg.path, incomingSha);
+    const version = await packageVersionAtRef(root, pkg.path, incomingSha, pkg.name);
     if (version && !version.includes('-') && !(await hasAnyReleaseTag(root, pkg.projectName))) {
       names.add(pkg.name);
     }
@@ -411,18 +411,12 @@ async function runtimeDepsAtRef(
 ): Promise<Map<string, string[]>> {
   const depsByName = new Map<string, string[]>();
   for (const pkg of packages) {
-    const result = await $`git show ${`${ref}:${pkg.path}/package.json`}`.cwd(root).quiet().nothrow();
-    if (result.exitCode !== 0) continue;
-    try {
-      const parsed = parsePackageJsonText(decode(result.stdout));
-      if (!parsed) continue;
-      depsByName.set(pkg.name, [
-        ...Object.keys(parsed.dependencies ?? {}),
-        ...Object.keys(parsed.optionalDependencies ?? {}),
-      ]);
-    } catch {
-      // Unreadable manifest: leave empty so packing reports the package error directly.
-    }
+    const parsed = await readPackageJsonAtRef(root, ref, pkg.path, pkg.name);
+    if (!parsed) continue;
+    depsByName.set(pkg.name, [
+      ...Object.keys(parsed.dependencies ?? {}),
+      ...Object.keys(parsed.optionalDependencies ?? {}),
+    ]);
   }
   return depsByName;
 }
@@ -1198,20 +1192,17 @@ async function releasePackageAtRef<Package extends ReleasePackageInfo>(
   pkg: Package,
   ref: string,
 ): Promise<Package | null> {
-  const version = await packageVersionAtRef(root, pkg.path, ref);
+  const version = await packageVersionAtRef(root, pkg.path, ref, pkg.name);
   return version ? { ...pkg, version } : null;
 }
 
-async function packageVersionAtRef(root: string, packagePath: string, ref: string): Promise<string | null> {
-  const result = await $`git show ${`${ref}:${packagePath}/package.json`}`.cwd(root).quiet().nothrow();
-  if (result.exitCode !== 0) {
-    return null;
-  }
-  try {
-    return parsePackageJsonText(decode(result.stdout))?.version ?? null;
-  } catch {
-    return null;
-  }
+async function packageVersionAtRef(
+  root: string,
+  packagePath: string,
+  ref: string,
+  packageName?: string,
+): Promise<string | null> {
+  return (await readPackageJsonAtRef(root, ref, packagePath, packageName))?.version ?? null;
 }
 
 /** What the commit at `ref` lists as released, when it is a release commit; null for any other commit. */
@@ -1235,7 +1226,7 @@ async function releasePackagesChangedAtRef<Package extends ReleasePackageInfo>(
   }
   const changed: Package[] = [];
   for (const pkg of packages) {
-    if (releasedByCommit(pkg, await packageVersionAtRef(root, pkg.path, `${ref}^`), listed)) {
+    if (releasedByCommit(pkg, await packageVersionAtRef(root, pkg.path, `${ref}^`, pkg.name), listed)) {
       changed.push(pkg);
     }
   }
@@ -1547,7 +1538,8 @@ function releaseRetagShell(root: string, remote: string) {
     listReleasePackages: () => releasePackages(root),
     resolveRef: (ref: string) => gitSha(root, ref),
     resolveDispatchRef: (branch: string) => remoteBranchSha(root, remote, branch),
-    packageVersionAtRef: (packagePath: string, ref: string) => packageVersionAtRef(root, packagePath, ref),
+    packageVersionAtRef: (packagePath: string, ref: string, packageName?: string) =>
+      packageVersionAtRef(root, packagePath, ref, packageName),
     npmVersionExists: (name: string, version: string) => npmVersionExists(root, name, version),
     githubReleaseExists: (tag: string) => githubReleaseExists(root, tag),
     remoteTagObject: (tag: string) => remoteReleaseTagObject(root, remote, tag),
@@ -1741,7 +1733,8 @@ async function listOwnedReleaseTagRecords(root: string, ref: string, label: stri
   return collectOwnedReleaseTagRecords(releasePackages(root), ref, {
     listReleaseTagsByCreatorDate: async () => tags,
     isAncestor: (ancestor, descendant) => gitIsAncestor(root, ancestor, descendant),
-    packageVersionAtRef: (packagePath, tagRef) => packageVersionAtRef(root, packagePath, tagRef),
+    packageVersionAtRef: (packagePath, tagRef, packageName) =>
+      packageVersionAtRef(root, packagePath, tagRef, packageName),
     durableTagState: (pkg, tag) => durableReleaseTagState(root, pkg, tag),
   });
 }

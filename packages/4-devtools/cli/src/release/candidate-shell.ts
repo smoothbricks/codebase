@@ -2,11 +2,12 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { $ } from 'bun';
 import type { NxJson, NxProjectJson, PackageJson } from '../lib/json.js';
-import { parseNxJsonText, parseNxProjectJsonText, parsePackageJsonText } from '../lib/json.js';
+import { parseNxJsonText, parseNxProjectJsonText } from '../lib/json.js';
 import { decode, runText } from '../lib/run.js';
 import { readPackageJson } from '../lib/workspace.js';
 import { resolveBuildInputPatterns } from './build-inputs.js';
 import type { AutoReleaseCandidateShell } from './candidates.js';
+import { readPackageJsonAtRef } from './git-package-json.js';
 
 /** The git- and Nx-backed shell the release candidate rules read the repository through. */
 export async function releaseCandidateShell(root: string): Promise<AutoReleaseCandidateShell> {
@@ -14,7 +15,7 @@ export async function releaseCandidateShell(root: string): Promise<AutoReleaseCa
     gitRefExists: (ref) => gitRefExists(root, ref),
     latestStableReleaseRef: (projectName) => latestStableReleaseRef(root, projectName),
     packageChangedFilesSince: (ref, packagePath) => packageChangedFilesSince(root, ref, packagePath),
-    packageJsonAtRef: (ref, packagePath) => packageJsonAtRef(root, ref, packagePath),
+    packageJsonAtRef: (ref, packagePath, packageName) => readPackageJsonAtRef(root, ref, packagePath, packageName),
     currentPackageJson: (packagePath) => currentPackageJson(root, packagePath),
     packageBuildInputPatterns: (projectName, packagePath) => packageBuildInputPatterns(root, projectName, packagePath),
     packageHasHistory: (packagePath) => packageHasHistory(root, packagePath),
@@ -59,18 +60,6 @@ async function packageChangedFilesSince(root: string, ref: string, packagePath: 
     .map((path) => path.trim())
     .filter(Boolean)
     .map((path) => (path.startsWith(packagePrefix) ? path.slice(packagePrefix.length) : path));
-}
-
-async function packageJsonAtRef(root: string, ref: string, packagePath: string): Promise<PackageJson | null> {
-  const result = await $`git show ${`${ref}:${packagePath}/package.json`}`.cwd(root).quiet().nothrow();
-  if (result.exitCode !== 0) {
-    return null;
-  }
-  try {
-    return parsePackageJsonText(decode(result.stdout));
-  } catch {
-    return null;
-  }
 }
 
 async function currentPackageJson(root: string, packagePath: string): Promise<PackageJson | null> {

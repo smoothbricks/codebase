@@ -20,7 +20,7 @@ export interface RetagUnpublishedShell<Package extends Omit<ReleasePackageInfo, 
   listReleasePackages(): Package[];
   resolveRef(ref: string): Promise<string>;
   resolveDispatchRef(branch: string): Promise<string | null>;
-  packageVersionAtRef(packagePath: string, ref: string): Promise<string | null>;
+  packageVersionAtRef(packagePath: string, ref: string, packageName?: string): Promise<string | null>;
   npmVersionExists(name: string, version: string): Promise<boolean>;
   githubReleaseExists(tag: string): Promise<boolean>;
   remoteTagObject(tag: string): Promise<string | null>;
@@ -61,7 +61,7 @@ export async function retagUnpublished<Package extends Omit<ReleasePackageInfo, 
     if (!match) {
       throw new Error(`Release tag ${tag} does not match an owned release package.`);
     }
-    const versionAtRef = await shell.packageVersionAtRef(match.pkg.path, options.toRef);
+    const versionAtRef = await shell.packageVersionAtRef(match.pkg.path, options.toRef, match.pkg.name);
     if (versionAtRef !== match.version) {
       throw new Error(
         `Release tag ${tag} cannot move to ${options.toRef}: ${match.pkg.path}/package.json has version ${

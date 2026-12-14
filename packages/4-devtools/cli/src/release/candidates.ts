@@ -6,7 +6,7 @@ export interface AutoReleaseCandidateShell {
   gitRefExists(ref: string): Promise<boolean>;
   latestStableReleaseRef(projectName: string): Promise<string | null>;
   packageChangedFilesSince(ref: string, packagePath: string): Promise<string[]>;
-  packageJsonAtRef(ref: string, packagePath: string): Promise<PackageJson | null>;
+  packageJsonAtRef(ref: string, packagePath: string, packageName?: string): Promise<PackageJson | null>;
   currentPackageJson(packagePath: string): Promise<PackageJson | null>;
   packageBuildInputPatterns(projectName: string, packagePath: string): Promise<string[]>;
   packageHasHistory(packagePath: string): Promise<boolean>;
@@ -195,7 +195,7 @@ async function packageHasReleasableChangesSince<Package extends ReleasePackageIn
   const buildInputPatterns = await shell.packageBuildInputPatterns(pkg.projectName, pkg.path);
   for (const changedFile of changedFiles) {
     if (changedFile === 'package.json') {
-      const previousManifest = await shell.packageJsonAtRef(ref, pkg.path);
+      const previousManifest = await shell.packageJsonAtRef(ref, pkg.path, pkg.name);
       if (!previousManifest || !currentManifest || releasableManifestChanged(previousManifest, currentManifest)) {
         return true;
       }

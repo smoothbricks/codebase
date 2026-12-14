@@ -50,7 +50,7 @@ export interface DurableTagState {
 export interface ReleasePlanningShell {
   listReleaseTagsByCreatorDate(): Promise<GitReleaseTagInfo[]>;
   isAncestor(ancestor: string, descendant: string): Promise<boolean>;
-  packageVersionAtRef(packagePath: string, ref: string): Promise<string | null>;
+  packageVersionAtRef(packagePath: string, ref: string, packageName?: string): Promise<string | null>;
   durableTagState(pkg: ReleasePackageInfo, tag: string): Promise<DurableTagState>;
 }
 
@@ -238,7 +238,7 @@ export async function collectOwnedReleaseTagRecords<Package extends Omit<Release
       continue;
     }
     candidatesPerPackage.set(match.pkg.name, (candidatesPerPackage.get(match.pkg.name) ?? 0) + 1);
-    const versionAtTag = await shell.packageVersionAtRef(match.pkg.path, tag.sha);
+    const versionAtTag = await shell.packageVersionAtRef(match.pkg.path, tag.sha, match.pkg.name);
     if (versionAtTag !== match.version) {
       throw new Error(
         `Release tag ${tag.name} points at ${tag.sha.slice(0, 12)}, but ${match.pkg.path}/package.json has version ${
