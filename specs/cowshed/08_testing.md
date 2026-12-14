@@ -145,17 +145,17 @@ No mounts, no root, no network — pure functions with table-driven cases:
   cross-project refusal, malicious marker-only refusal, and overlapping active-mount ambiguity, plus macOS/Linux
   `PortBlock` presence. Capability-wire tests freeze `project.workspaceAt` and reject local CLI inference.
 - **Unserved workspace serve** (02_workspaces.md, "Workspace environment"): `repo-path.test.ts` in
-  `packages/nx-plugin/src/managed-files/` generates `.cowshed/env` files, inherited `TMPDIR` and `COWSHED_RUNTIME_LINK`
-  values, workspace names, and what the installed cowshed's `exec <ws> -- true` does: write a generated file, or fail
-  with a generated status and error. It proves the managed PATH writer leaves a served file alone and otherwise runs
-  that start exactly once, from the checkout, through the installed cowshed rather than the checkout's launcher, with
-  neither inherited value and no stdin; that it enters when the start serves the file, and refuses, naming the
-  workspace, each missing entry or the start's status and error, when the start fails or leaves the file unserved.
-  `unserved-workspace-hooks.test.ts` beside it runs a real `git commit` through the managed hooks in an interrupted-fork
-  fixture whose build link names main's Nx state, from a shell bound to main. A start that serves the fork lets the hook
-  past its PATH writer; a failing start refuses by name and makes no commit. Either way main's daemon record bytes and
-  its live `d.sock` are untouched. The cli package's `nx-socket-dir.test.ts` proves the socket owner refuses an unserved
-  workspace and a runtime link that leads to another checkout.
+  `packages/4-devtools/nx-plugin/src/managed-files/` generates `.cowshed/env` files, inherited `TMPDIR` and
+  `COWSHED_RUNTIME_LINK` values, workspace names, and what the installed cowshed's `exec <ws> -- true` does: write a
+  generated file, or fail with a generated status and error. It proves the managed PATH writer leaves a served file
+  alone and otherwise runs that start exactly once, from the checkout, through the installed cowshed rather than the
+  checkout's launcher, with neither inherited value and no stdin; that it enters when the start serves the file, and
+  refuses, naming the workspace, each missing entry or the start's status and error, when the start fails or leaves the
+  file unserved. `unserved-workspace-hooks.test.ts` beside it runs a real `git commit` through the managed hooks in an
+  interrupted-fork fixture whose build link names main's Nx state, from a shell bound to main. A start that serves the
+  fork lets the hook past its PATH writer; a failing start refuses by name and makes no commit. Either way main's daemon
+  record bytes and its live `d.sock` are untouched. The cli package's `nx-socket-dir.test.ts` proves the socket owner
+  refuses an unserved workspace and a runtime link that leads to another checkout.
 - **GC plan purity and revalidation**: preview fixtures freeze candidate identity/path/allocated-byte/reason ordering
   and byte sums, and compare repeated previews. Dry-run preserves every image, sidecar, fact, and metadata byte.
   Incarnation/size changes and a held lifecycle lock make execution return stale-plan `Conflict` before mutation; a
@@ -410,13 +410,13 @@ A fixture that waits for a file or directory to change waits on a kernel watch i
 never on Bun's `fs.watch`. On darwin, Bun 1.4.3's `fs.watch` is one FSEvents stream per process. The stream starts
 since-now after the call returns and restarts whenever a watcher is added or removed; it missed 24 of 1000 single
 creates made 0-100 ms after the wait was armed. The nx-plugin tests use `whenFound` and `whenChanged`
-(`packages/nx-plugin/src/__tests__/path-change.ts`). It runs a waker process that holds a kqueue `EVFILT_VNODE` watch on
-darwin or an inotify watch on linux, and writes one byte once the watch is armed and one after every event. Each byte
-re-judges the whole predicate, and the first judgment comes only after the watch is armed, so no change can fall between
-a read and its wait. Judgments run one at a time; a change reported during one brings another after it. A watch that
-cannot be armed fails the wait with the syscall and its errno; it never falls back to another watcher. A caller that
-stops waiting aborts the wait. Either way, the waker is killed and its exit awaited before the wait settles, so no waker
-outlives its fixture. The leg's watchdog stays the only hang bound.
+(`packages/4-devtools/nx-plugin/src/__tests__/path-change.ts`). It runs a waker process that holds a kqueue
+`EVFILT_VNODE` watch on darwin or an inotify watch on linux, and writes one byte once the watch is armed and one after
+every event. Each byte re-judges the whole predicate, and the first judgment comes only after the watch is armed, so no
+change can fall between a read and its wait. Judgments run one at a time; a change reported during one brings another
+after it. A watch that cannot be armed fails the wait with the syscall and its errno; it never falls back to another
+watcher. A caller that stops waiting aborts the wait. Either way, the waker is killed and its exit awaited before the
+wait settles, so no waker outlives its fixture. The leg's watchdog stays the only hang bound.
 
 Known limitation: dead-run reclaim of the shared Nx fixture root enumerates live processes with `ps`, and the installed
 cowshed workspace denies that spawn, so reclaim cannot run there. A focused hook proof may use the host's direnv only to
@@ -559,9 +559,9 @@ names the real one, `cowshed-sandbox-exec`, built from the sources under test, n
 sandboxed command or controller Git calls `tests/support/sandbox_launcher.rs`'s `name` first (`cowshed-core`'s
 `sandbox::tests::fixture_store` and `name_launcher` do, as do `cowshed-cli`'s install-basis fixture and
 `tests/landing.rs`), which is idempotent. In a native Nx lane the launcher is the artifact of
-`cowshed:sandbox-exec-bin`, `packages/cowshed/.cache/sandbox-exec/cowshed-sandbox-exec`, which the `cowshed-core` and
-`cowshed-cli` test targets depend on and which is keyed on the same crate closure they compile. In a direct Cargo run it
-is the nearest `cowshed-sandbox-exec` in a directory above the test executable, where
+`cowshed:sandbox-exec-bin`, `packages/6-platform/cowshed/.cache/sandbox-exec/cowshed-sandbox-exec`, which the
+`cowshed-core` and `cowshed-cli` test targets depend on and which is keyed on the same crate closure they compile. In a
+direct Cargo run it is the nearest `cowshed-sandbox-exec` in a directory above the test executable, where
 `cargo build -p cowshed-core --bin cowshed-sandbox-exec` and any `cargo test -p cowshed-core` that builds every target
 put it. A missing launcher fails the test with both commands; one built from other sandbox sources refuses every launch
 with exit 65 and both builds named, so a stale launcher is never what a test measured. The product reads no environment
@@ -571,21 +571,22 @@ binaries that run controller Git or a supervised command still have to make that
 
 Some cowshed tests run real Nx installs: cowshed-core's, cowshed-cli's (its real-APFS ones included) and
 cowshed-gateway's (its host-controller ones included) run the repository's own, patched by its carried
-`patches/nx@*.patch`, and cowshed-core's also each other version a cowshed Nx boundary declares (`packages/nx-23.2.1`).
-The cache keys of the targets that run them name the Nx they run: nx.json `targetDefaults` `cargo-test-cowshed-core-*`,
-`cargo-test-cowshed-cli-*`, `cargo-test-cowshed-gateway` and `cargo-test-group-real-apfs-host` add the lockfile node
-`npm:nx@24.1.1`, and for cowshed-core `npm:nx@23.2.1`, with every package each reaches in bun.lock, and the carried
-patch files; `cowshed:host-controller-test` already keys every lockfile package and adds the carried patch files. A
-change to either, a patch-only one included, reruns those targets (the real-APFS host group and the host-controller lane
-whole, each one target) while every other cowshed cargo test target keeps its cache. The cli and gateway keys repeat
-`cargo-test-cowshed-*`'s `dependsOn`, as Nx applies one `targetDefaults` entry to a target, and the gateway's names its
-single unsharded target exactly: sharding that crate renames it and needs the key to follow. After an Nx bump that
-leaves a name in the list uninstalled, every run that hashes these targets fails with Nx's "The externalDependency
-'nx@24.1.1' … could not be found" until the list follows. <a id="smoo/cowshed!n/patch-bytes-in-keys"></a> An Nx task
-that reaches a registered Bun patch through the external package it keys also keys the patch's bytes, not its path. No
-package edge changes when its patch changes. A task that cannot reach that installed version keeps its key. A target
-that already keys the actual outputs in place of a package's version continues to key those outputs. The regression uses
-real Nx, including a patch-only edit served by the same daemon with the lockfile unchanged.
+`patches/nx@*.patch`, and cowshed-core's also each other version a cowshed Nx boundary declares
+(`packages/4-devtools/nx-23.2.1`). The cache keys of the targets that run them name the Nx they run: nx.json
+`targetDefaults` `cargo-test-cowshed-core-*`, `cargo-test-cowshed-cli-*`, `cargo-test-cowshed-gateway` and
+`cargo-test-group-real-apfs-host` add the lockfile node `npm:nx@24.1.1`, and for cowshed-core `npm:nx@23.2.1`, with
+every package each reaches in bun.lock, and the carried patch files; `cowshed:host-controller-test` already keys every
+lockfile package and adds the carried patch files. A change to either, a patch-only one included, reruns those targets
+(the real-APFS host group and the host-controller lane whole, each one target) while every other cowshed cargo test
+target keeps its cache. The cli and gateway keys repeat `cargo-test-cowshed-*`'s `dependsOn`, as Nx applies one
+`targetDefaults` entry to a target, and the gateway's names its single unsharded target exactly: sharding that crate
+renames it and needs the key to follow. After an Nx bump that leaves a name in the list uninstalled, every run that
+hashes these targets fails with Nx's "The externalDependency 'nx@24.1.1' … could not be found" until the list follows.
+<a id="smoo/cowshed!n/patch-bytes-in-keys"></a> An Nx task that reaches a registered Bun patch through the external
+package it keys also keys the patch's bytes, not its path. No package edge changes when its patch changes. A task that
+cannot reach that installed version keeps its key. A target that already keys the actual outputs in place of a package's
+version continues to key those outputs. The regression uses real Nx, including a patch-only edit served by the same
+daemon with the lockfile unchanged.
 
 Nx-backed host-controller probes share `tests/support/nx_reads.rs`: it walks the checkout's pinned Bun-installed Nx
 package and its reachable package-private namespaces, admitting only the required external Bun-store payloads and
@@ -773,19 +774,19 @@ since a test-name filter given to one run of both would select nothing in the he
 `cargo test --frozen -p cowshed-core --lib storage::directory::zfs_tests -- --ignored`. Each must report its named tests
 run, one and two; a run that reports none proves nothing.
 
-The Nx target `cowshed:apfs-test-root` (`packages/cowshed/scripts/apfs-test-root.ts`) gives a host `cowshed setup` has
-not run on, such as a CI runner that cannot answer setup's interactive authorization prompt, the three directories of
-setup's workspace mount root: `/private/var/folders/cowshed` (root:wheel 0755), the user's `<uid>` directory below it
-and `mnt` below that (the user's, 0700). The build-cache volume's `shared` parent is setup's alone: no test mounts over
-the host's build-cache volume (below). Every target that runs a test creating a scratch root depends on it: the cargo
-test shards of the `cowshed-*` crates, both real-APFS groups, `host-controller-test` and `integration-apfs`. It creates
-only what is missing, by `sudo -n` for the prefix and the per-user root and as the user for `mnt`, refuses a link, a
-non-directory or a foreign owner rather than writing through it, and with a directory missing and `sudo -n` refused
-fails naming the exact commands to run. It never looks at `t` or a test namespace's directory: the fixtures make them,
-and a `cowshed exec` sandbox, where the shards run too, denies it. On a host setup has been through it checks and
-changes nothing. It is cached on host state: its `--probe` runtime input is `provisioned` when all three directories are
-as required, and a value of that run alone while any is missing, so a cached run stands only for a provisioned host and
-a fresh runner never replays a skip.
+The Nx target `cowshed:apfs-test-root` (`packages/6-platform/cowshed/scripts/apfs-test-root.ts`) gives a host
+`cowshed setup` has not run on, such as a CI runner that cannot answer setup's interactive authorization prompt, the
+three directories of setup's workspace mount root: `/private/var/folders/cowshed` (root:wheel 0755), the user's `<uid>`
+directory below it and `mnt` below that (the user's, 0700). The build-cache volume's `shared` parent is setup's alone:
+no test mounts over the host's build-cache volume (below). Every target that runs a test creating a scratch root depends
+on it: the cargo test shards of the `cowshed-*` crates, both real-APFS groups, `host-controller-test` and
+`integration-apfs`. It creates only what is missing, by `sudo -n` for the prefix and the per-user root and as the user
+for `mnt`, refuses a link, a non-directory or a foreign owner rather than writing through it, and with a directory
+missing and `sudo -n` refused fails naming the exact commands to run. It never looks at `t` or a test namespace's
+directory: the fixtures make them, and a `cowshed exec` sandbox, where the shards run too, denies it. On a host setup
+has been through it checks and changes nothing. It is cached on host state: its `--probe` runtime input is `provisioned`
+when all three directories are as required, and a value of that run alone while any is missing, so a cached run stands
+only for a provisioned host and a fresh runner never replays a skip.
 
 Build-cache volume provisioning is proved the same way, at its own boundaries: setup's and doctor's cells (absent,
 present-by-label, prototype adopted by UUID, mis-mounted, unencrypted, masked mountpoint, foreign parent, foreign
@@ -935,15 +936,15 @@ the selected child's complete `wait4` lifetime, not a pre-exit self-report; cach
 and retain their isolation, allocation/cache-hit and kernel-terminal empty-census negative controls.
 
 Test tasks run under `@smoothbricks/nx-plugin:bounded-exec`, which on a macOS host gives each task a `TMPDIR` lease on
-one RAM-backed volume (`packages/nx-plugin/README.md`). Real-APFS scratch roots stay in their namespaces' directories
-below `/private/var/folders/cowshed/<uid>`, and the user's template, the lane pools and the sweep's lock and record in
-its `t`, whatever `TMPDIR` a runner has: every run's sweep must see every dead run, not only those of one task's lease,
-and finds them as the per-user root's entries that parse as a test namespace whose owner is gone: its pid names no
-process, or names one born at another instant than the start time the root's `.owner` record holds; a clone reaches its
-template by `clonefile`, which cannot cross volumes (that root is on Data, as the template is); and Darwin's socket
-bound must not depend on the runner's `TMPDIR`. The roots are beside the workspace mount root because Spotlight's `mds`
-admits no volume whose mount path contains `/var/folders/`, and keeps one `AppleAPFSVolume` right for every volume it
-admits until it exits: a fixture volume mounted under `/private/tmp` left one each (01a_apfs.md, "Spotlight media
+one RAM-backed volume (`packages/4-devtools/nx-plugin/README.md`). Real-APFS scratch roots stay in their namespaces'
+directories below `/private/var/folders/cowshed/<uid>`, and the user's template, the lane pools and the sweep's lock and
+record in its `t`, whatever `TMPDIR` a runner has: every run's sweep must see every dead run, not only those of one
+task's lease, and finds them as the per-user root's entries that parse as a test namespace whose owner is gone: its pid
+names no process, or names one born at another instant than the start time the root's `.owner` record holds; a clone
+reaches its template by `clonefile`, which cannot cross volumes (that root is on Data, as the template is); and Darwin's
+socket bound must not depend on the runner's `TMPDIR`. The roots are beside the workspace mount root because Spotlight's
+`mds` admits no volume whose mount path contains `/var/folders/`, and keeps one `AppleAPFSVolume` right for every volume
+it admits until it exits: a fixture volume mounted under `/private/tmp` left one each (01a_apfs.md, "Spotlight media
 references"). Production names only `mnt` and `ram<revision>` there and reads neither `t` nor a namespace's directory.
 
 The directory-backend mounted-temp recovery proofs keep their real backing images in this owned APFS root too, not in
@@ -980,19 +981,19 @@ owns their package-scoped selection filters, and the code-time wrapper rules sel
 exceptions shards exclude those filters. The root `host-e2e` target depends on both groups and on
 `cowshed:host-napi-test`; the root `gate` target depends on every project's `lint`, `test` and `build` plus `host-e2e`
 and cowshed's `cli-native` and `napi-native` in their `production` configuration (the shipping producers, built in the
-same Nx graph; `packages/nx-plugin/README.md`, "Cargo profiles"). The declared land gate (`tooling/land-host.sh --gate`,
-`[land] gate`) runs `nx run-many -t gate --parallel=$(sysctl -n hw.ncpu)` after rebasing and stopping the workspace's
-daemon. **The landing gate is never CPU-limited**: it runs at the core count, at gate class (05_gateway.md, "Classes"),
-with no QoS clamp, no I/O throttle and no outer deadline, because it is the run that moves main. Measured 2026-10-16:
-the same gate took 40 minutes capped at `--parallel=2` under `taskpolicy -b` and 4m44s uncapped, and two per-test
-timeouts that reproduced in every capped run did not reproduce once the cap was removed - the failures were the cap, not
-the tests. Exploratory runs are the ones that get limited, and they are limited by being stopped rather than by being
-niced. This reaches the same checks as naming the ordinary targets, both host groups and `cowshed:host-napi-test`
-explicitly, but Nx owns the target list. Ordinary `test` remains free of the expensive host groups and of that proof:
-Rule 2 keeps the inner loop cheap, while the explicit land gate includes host coverage and each proof replays from cache
-unless its own inputs changed. `nx run-many -t host-e2e` is the focused host proof. Every test has one runner, and
-non-macOS inference supplies neither APFS runner; package-declared placeholders and explicit dependency edges may
-remain.
+same Nx graph; `packages/4-devtools/nx-plugin/README.md`, "Cargo profiles"). The declared land gate
+(`tooling/land-host.sh --gate`, `[land] gate`) runs `nx run-many -t gate --parallel=$(sysctl -n hw.ncpu)` after rebasing
+and stopping the workspace's daemon. **The landing gate is never CPU-limited**: it runs at the core count, at gate class
+(05_gateway.md, "Classes"), with no QoS clamp, no I/O throttle and no outer deadline, because it is the run that moves
+main. Measured 2026-10-16: the same gate took 40 minutes capped at `--parallel=2` under `taskpolicy -b` and 4m44s
+uncapped, and two per-test timeouts that reproduced in every capped run did not reproduce once the cap was removed - the
+failures were the cap, not the tests. Exploratory runs are the ones that get limited, and they are limited by being
+stopped rather than by being niced. This reaches the same checks as naming the ordinary targets, both host groups and
+`cowshed:host-napi-test` explicitly, but Nx owns the target list. Ordinary `test` remains free of the expensive host
+groups and of that proof: Rule 2 keeps the inner loop cheap, while the explicit land gate includes host coverage and
+each proof replays from cache unless its own inputs changed. `nx run-many -t host-e2e` is the focused host proof. Every
+test has one runner, and non-macOS inference supplies neither APFS runner; package-declared placeholders and explicit
+dependency edges may remain.
 
 `cowshed:host-napi-test` is the built addon's host proof, run against this checkout's launcher and development CLI
 build, which is why it depends on `cli-native`. `host.napi.test.ts` runs `openHost`: each host row answers what its verb
@@ -1054,12 +1055,12 @@ preventing false hang kills on CPU-active work stretched by host contention whil
 unbounded in-test compiles at that hard ceiling, where the snapshot below names them. Finished tests and explicit
 `moved` records reset both `idleTimeoutMs` and `cpuActiveTimeoutMs`. There is no count-multiplied outer wall-clock
 budget and no per-test bound kills a test: a Bun leg deletes Bun's own 5000 ms per-test deadline with `--timeout=0`, and
-no test carries one of its own (`packages/nx-plugin/README.md`, "Bounded Test Targets"). A group's runner carries
-`--no-tests=fail`, so a filter that selects nothing fails rather than passing a run of no test. The RAM host walk and
-real-process CPU-pool production-wiring proofs run in `test-host`, outside the four pure Bun shards, with the existing
-case bounds, and so do the Nx daemon proofs that apply their own Seatbelt profile (a refused daemon stop, a stopped
-FSEvents stream), which `sandbox_apply` refuses inside a cowshed job. The shards exclude `*-host.test.ts`; the host
-target names each owned host file.
+no test carries one of its own (`packages/4-devtools/nx-plugin/README.md`, "Bounded Test Targets"). A group's runner
+carries `--no-tests=fail`, so a filter that selects nothing fails rather than passing a run of no test. The RAM host
+walk and real-process CPU-pool production-wiring proofs run in `test-host`, outside the four pure Bun shards, with the
+existing case bounds, and so do the Nx daemon proofs that apply their own Seatbelt profile (a refused daemon stop, a
+stopped FSEvents stream), which `sandbox_apply` refuses inside a cowshed job. The shards exclude `*-host.test.ts`; the
+host target names each owned host file.
 
 Drain fixtures read report publications on native directory-write events and await the serving task and resident's
 completion directly. CPU-admission holders announce readiness on stdout before blocking on their open stdin; consumers
@@ -1223,22 +1224,22 @@ restored and hit: a busy-volume skip, an unattributed run summary or a failed ch
 
 **Host limit.** The host's disk-image attach pool runs out (01a_apfs.md, "How the APFS host degrades" §2), and the suite
 stops spending into a spent one. The harness owns a lane-wide fixture pool
-(`packages/cowshed/crates/cowshed-apfs/tests/support/blank_image.rs`): it attaches each scenario image in its registry
-once per lane run and hands tests handles to mounts of an already-attached volume, so a test cannot attach an image of
-its own through the fixture API — the API hands out shared-fixture handles only, and no per-test attach helper is in
-tests' reach. Seeding a store clones the blank template and attaches nothing. Tests that inherently prove attach or
-detach behaviour keep their own attach through the production host; they are few and name that in their docs. Fixtures
-attach once per scenario and share; tests pay the fewest attach cycles that prove their behaviour. The pool refuses to
-attach past its registry, whose size — computed in code from the registry itself — is the lane's attach bound, so a new
-per-test attach fails the lane instead of silently spending the pool. A test whose setup and subject match a neighbour's
-becomes assertions in that neighbour rather than a separate test, and anything that does not need a real device is a
-pure or unit test with no image at all: the real-device lane holds a few scenario tests per fixture, not a test per
-behaviour. Fixtures attach through the production path, in the kernel (01a_apfs.md, "Mounts"), which draws nothing from
-the DiskImages2 pool, and the lane creates no image with a disk tool. The lane stays `--no-fail-fast`, so its ordinary
-failures still run to the end. The leaked-device delta across a lane run (`ioclasscount AppleDiskImageDevice` against
-the registered devices, before and after) is the check that no disk-image command still leaks on a clean run; it must
-be 0. Nothing refuses an attach on the media count: fixtures attach in the kernel, which waits on no IOMedia
-notification (01a_apfs.md, "The IOMedia match-notification ceiling").
+(`packages/6-platform/cowshed/crates/cowshed-apfs/tests/support/blank_image.rs`): it attaches each scenario image in its
+registry once per lane run and hands tests handles to mounts of an already-attached volume, so a test cannot attach an
+image of its own through the fixture API — the API hands out shared-fixture handles only, and no per-test attach helper
+is in tests' reach. Seeding a store clones the blank template and attaches nothing. Tests that inherently prove attach
+or detach behaviour keep their own attach through the production host; they are few and name that in their docs.
+Fixtures attach once per scenario and share; tests pay the fewest attach cycles that prove their behaviour. The pool
+refuses to attach past its registry, whose size — computed in code from the registry itself — is the lane's attach
+bound, so a new per-test attach fails the lane instead of silently spending the pool. A test whose setup and subject
+match a neighbour's becomes assertions in that neighbour rather than a separate test, and anything that does not need a
+real device is a pure or unit test with no image at all: the real-device lane holds a few scenario tests per fixture,
+not a test per behaviour. Fixtures attach through the production path, in the kernel (01a_apfs.md, "Mounts"), which
+draws nothing from the DiskImages2 pool, and the lane creates no image with a disk tool. The lane stays
+`--no-fail-fast`, so its ordinary failures still run to the end. The leaked-device delta across a lane run
+(`ioclasscount AppleDiskImageDevice` against the registered devices, before and after) is the check that no disk-image
+command still leaks on a clean run; it must be 0. Nothing refuses an attach on the media count: fixtures attach in the
+kernel, which waits on no IOMedia notification (01a_apfs.md, "The IOMedia match-notification ceiling").
 `real_apfs_making_room_detaches_the_least_recently_used_idle_session_and_warns_by_name` proves making room
 (02_workspaces.md) on the real kernel: the cap is its decision input, set just short of its namespace's own count, and
 every count is read from the registry, never faked. Its namespace counts only the media its store's images register
@@ -1271,9 +1272,9 @@ images concurrently, one holder per image: each release is an unmount under the 
 under its storage lease, and those classes exclude each other (05_gateway.md, "Disk-lifecycle lease"), so releasing a
 CLI fixture's main, build and workspace images one after another waited for a phase change at every step on a loaded
 host. Each real-substrate lane that runs sweeps its dead predecessors first, before any of its fixtures starts:
-`packages/cowshed/scripts/apfs-test-sweep.ts` runs the declared sweep synchronously under `t/sweep.lock`, writing
-`sweep.run` only after the full pass completes. The lanes run it as nextest's `apfs-sweep` setup script, scoped by
-filters in `.config/nextest.toml`. A lane replayed from Nx's cache runs no tests or setup and so sweeps nothing; no
+`packages/6-platform/cowshed/scripts/apfs-test-sweep.ts` runs the declared sweep synchronously under `t/sweep.lock`,
+writing `sweep.run` only after the full pass completes. The lanes run it as nextest's `apfs-sweep` setup script, scoped
+by filters in `.config/nextest.toml`. A lane replayed from Nx's cache runs no tests or setup and so sweeps nothing; no
 standalone sweep action exists to run, or be cached, for it. A second lane of the same run takes the lock after the
 first and finds nothing left. The setup owns cleanup through completion; a failed or killed setup starts no tests and
 leaves uncompleted work for the next setup. A fixture owns and tears down only its own root: no constructor starts a

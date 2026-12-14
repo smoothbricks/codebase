@@ -6,4 +6,4 @@
 package-scope	@conloca
 repository	git-format-staged
 repository	git-backup
-line	packages/bitmosaic/crates/bitmosaic/README.md	MIT OR Apache-2.0. The component was extracted from the minigraf fork; the original license notices and attribution are
+line	packages/1-base/bitmosaic/crates/bitmosaic/README.md	MIT OR Apache-2.0. The component was extracted from the minigraf fork; the original license notices and attribution are

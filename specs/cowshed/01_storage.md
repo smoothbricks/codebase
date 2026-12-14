@@ -260,10 +260,10 @@ A `bounded-exec` task's RAM `TMPDIR` is at most **65 bytes**, leaving **38** of 
 65 is each layout's worst case, a test namespace's at the largest uid (and pid): `/private/var/folders/cowshed/` (29), a
 u32 uid (10), `/<ns>` (8), `/ram3` (5), and 13 bytes below it; production's worst case is 57. A lease whose task
 directory would be longer is refused before anything is made (`lease-path-budget`,
-`packages/nx-plugin/src/executors/bounded-exec/ram-temp.ts`), so a layout change that breaks the rule fails at the
-lease, never at a later bind. The per-user root bounds it from below: its 39 bytes are `cowshed setup`'s, and mds keeps
-a right for any volume mounted outside `/var/folders/` (01a_apfs.md). 38 bytes hold no fixture tree, so a test that
-binds a socket for a fixture below `TMPDIR` binds it through a short runtime alias (08_testing.md, "Fixtures";
+`packages/4-devtools/nx-plugin/src/executors/bounded-exec/ram-temp.ts`), so a layout change that breaks the rule fails
+at the lease, never at a later bind. The per-user root bounds it from below: its 39 bytes are `cowshed setup`'s, and mds
+keeps a right for any volume mounted outside `/var/folders/` (01a_apfs.md). 38 bytes hold no fixture tree, so a test
+that binds a socket for a fixture below `TMPDIR` binds it through a short runtime alias (08_testing.md, "Fixtures";
 04_sandbox.md, "Fixture roots under /tmp"), as Nx's own 95-byte socket check requires too.
 
 ## Runtime state: derived, never stored

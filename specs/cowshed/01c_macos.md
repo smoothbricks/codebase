@@ -13,11 +13,11 @@ substrate, [01b_zfs.md](./01b_zfs.md) its ZFS alternative, and every other owner
   (_measured_), a statement the owner makes with no source beyond itself (_owner text_), or a comment in the code.
 - **Rule** — what cowshed does about it, in one sentence.
 - **Owners** — the spec sections or user docs that specify the mechanism, then the code that implements it; code paths
-  are relative to `packages/cowshed/crates/` unless they start with `packages/`. _No spec owner_ means no spec section
-  states the rule: the code, its comments and any user doc the entry links are its only statements. _Unlanded_ means the
-  owner text exists only in a change that has not landed on main: the entry names the change by its commit subject and
-  links only owner text that is on main, and the land that brings the text replaces the marker with links. _No code
-  owner_ means a spec section states the rule and no code implements it.
+  are relative to `packages/6-platform/cowshed/crates/` unless they start with `packages/`. _No spec owner_ means no
+  spec section states the rule: the code, its comments and any user doc the entry links are its only statements.
+  _Unlanded_ means the owner text exists only in a change that has not landed on main: the entry names the change by its
+  commit subject and links only owner text that is on main, and the land that brings the text replaces the marker with
+  links. _No code owner_ means a spec section states the rule and no code implements it.
 
 An entry exists because a macOS behavior forced a rule in cowshed. A new entry names the fact and the rule in one
 sentence each and links the owner, which keeps the mechanism, its constants and its evidence.
@@ -224,8 +224,8 @@ Find the symptom in the left column and follow the link.
   the old image until the user removes it after verification, never through `compact`, `defrag` or a sparse-file copy.
 - **Owners.** [01a_apfs.md §Images](./01a_apfs.md#images), “Space reclamation”;
   [02_workspaces.md §Re-adoption: space reclamation](./02_workspaces.md#re-adoption-space-reclamation);
-  [docs/cli.md §`cowshed adopt`](../../packages/cowshed/docs/cli.md#cowshed-adopt) (the retained old image);
-  [docs/troubleshooting.md §Disk usage](../../packages/cowshed/docs/troubleshooting.md#disk-usage). Code:
+  [docs/cli.md §`cowshed adopt`](../../packages/6-platform/cowshed/docs/cli.md#cowshed-adopt) (the retained old image);
+  [docs/troubleshooting.md §Disk usage](../../packages/6-platform/cowshed/docs/troubleshooting.md#disk-usage). Code:
   [`cowshed-core/src/storage/apfs/native/re_adopt.rs`].
 
 ### Case sensitivity is fixed at format time
@@ -294,7 +294,7 @@ Find the symptom in the left column and follow the link.
 - **Owners.**
   [01a_apfs.md §Ownership, identity, and the volume label](./01a_apfs.md#ownership-identity-and-the-volume-label);
   [05_gateway.md §Disk-lifecycle lease](./05_gateway.md#disk-lifecycle-lease) (the refusal);
-  [docs/cli.md §`cowshed disk-command <diskutil|hdiutil> -- <args...>`](../../packages/cowshed/docs/cli.md#cowshed-disk-command-diskutilhdiutil----args)
+  [docs/cli.md §`cowshed disk-command <diskutil|hdiutil> -- <args...>`](../../packages/6-platform/cowshed/docs/cli.md#cowshed-disk-command-diskutilhdiutil----args)
   (exit 101). Code: [`cowshed-apfs/src/disk_lease.rs`] `refuse_volume_rename`; [`cowshed-apfs/src/mounts.rs`]
   `set_volume_name`.
 
@@ -387,7 +387,7 @@ Find the symptom in the left column and follow the link.
   `disk-image-attach-budget`, and nothing in cowshed kills a helper.
 - **Owners.** [01a_apfs.md §How the APFS host degrades](./01a_apfs.md#how-the-apfs-host-degrades) (item 2);
   [06_cli.md §Onboarding and repair](./06_cli.md#onboarding-and-repair) (names the probe);
-  [docs/troubleshooting.md §Every attach fails with `error code 150`](../../packages/cowshed/docs/troubleshooting.md#every-attach-fails-with-error-code-150).
+  [docs/troubleshooting.md §Every attach fails with `error code 150`](../../packages/6-platform/cowshed/docs/troubleshooting.md#every-attach-fails-with-error-code-150).
   Code: [`cowshed-apfs/src/disk_image_helpers.rs`]; [`cowshed-apfs/src/attach_budget.rs`];
   [`cowshed-cli/src/runtime/macos.rs`] `orphaned_disk_image_helpers_finding`, `disk_image_attach_budget_finding`. See
   also [Every image attach is in-kernel, never DiskImages2](#every-image-attach-is-in-kernel-never-diskimages2),
@@ -407,7 +407,7 @@ Find the symptom in the left column and follow the link.
   [01a_apfs.md §The IOMedia match-notification ceiling](./01a_apfs.md#the-iomedia-match-notification-ceiling);
   [01a_apfs.md §How the APFS host degrades](./01a_apfs.md#how-the-apfs-host-degrades) (item 2, never on a timer);
   [02_workspaces.md §Making room for an attach](./02_workspaces.md#making-room-for-an-attach);
-  [docs/troubleshooting.md §A verb warns about IOKit's media match-notification queue, or `cowshed doctor` warns `media-notification-cap`](../../packages/cowshed/docs/troubleshooting.md#a-verb-warns-about-iokits-media-match-notification-queue-or-cowshed-doctor-warns-media-notification-cap).
+  [docs/troubleshooting.md §A verb warns about IOKit's media match-notification queue, or `cowshed doctor` warns `media-notification-cap`](../../packages/6-platform/cowshed/docs/troubleshooting.md#a-verb-warns-about-iokits-media-match-notification-queue-or-cowshed-doctor-warns-media-notification-cap).
   Code: [`cowshed-apfs/src/media_cap.rs`]; [`cowshed-core/src/media_room.rs`]; [`cowshed-apfs/src/attach_budget.rs`].
   See also [Every image attach is in-kernel, never DiskImages2](#every-image-attach-is-in-kernel-never-diskimages2),
   [DiskImages2 helpers map kernel memory (error 150)](#diskimages2-helpers-map-kernel-memory-error-150).
@@ -423,7 +423,7 @@ Find the symptom in the left column and follow the link.
 - **Owners.** [01a_apfs.md §How the APFS host degrades](./01a_apfs.md#how-the-apfs-host-degrades);
   [05_gateway.md §Disk-lifecycle lease](./05_gateway.md#disk-lifecycle-lease);
   [01a_apfs.md §Dedicated store volume](./01a_apfs.md#dedicated-store-volume) (host-storage planning from the kernel);
-  [docs/troubleshooting.md §An attach is slow, or stderr says `disk-lease … unleased=`](../../packages/cowshed/docs/troubleshooting.md#an-attach-is-slow-or-stderr-says-disk-lease--unleased).
+  [docs/troubleshooting.md §An attach is slow, or stderr says `disk-lease … unleased=`](../../packages/6-platform/cowshed/docs/troubleshooting.md#an-attach-is-slow-or-stderr-says-disk-lease--unleased).
   Code: [`cowshed-gateway/src/disk_lease.rs`]; [`cowshed-gateway-types/src/disk_lease.rs`] `DiskClass`;
   [`cowshed-apfs/src/disk_lease.rs`].
 
@@ -438,7 +438,7 @@ Find the symptom in the left column and follow the link.
 - **Owners.** [01a_apfs.md §How the APFS host degrades](./01a_apfs.md#how-the-apfs-host-degrades), “A disk-image command
   is detached from its caller”; [05_gateway.md §Disk-lifecycle lease](./05_gateway.md#disk-lifecycle-lease);
   [06_cli.md §Commands](./06_cli.md#commands), “cowshed disk-command”;
-  [docs/cli.md §`cowshed disk-command <diskutil|hdiutil> -- <args...>`](../../packages/cowshed/docs/cli.md#cowshed-disk-command-diskutilhdiutil----args);
+  [docs/cli.md §`cowshed disk-command <diskutil|hdiutil> -- <args...>`](../../packages/6-platform/cowshed/docs/cli.md#cowshed-disk-command-diskutilhdiutil----args);
   [07_api.md §Host operations](./07_api.md#host-operations) (`host.diskCommand`). Code: [`cowshed-apfs/src/lib.rs`]
   `is_disk_image_command`, `PastDeadline`, `spawn_disk_child`; [`cowshed-cli/src/disk_command.rs`].
 
@@ -520,7 +520,7 @@ Find the symptom in the left column and follow the link.
 - **Owners.** [01a_apfs.md §The vnode table](./01a_apfs.md#the-vnode-table) (the floor, the full cache and doctor's
   findings); [01a_apfs.md §Owned-registry release boundary](./01a_apfs.md#owned-registry-release-boundary) (a child
   failure names a saturated vnode table);
-  [docs/troubleshooting.md §A disk child is still running, or `did not finish within` its budget](../../packages/cowshed/docs/troubleshooting.md#a-disk-child-is-still-running-or-did-not-finish-within-its-budget);
+  [docs/troubleshooting.md §A disk child is still running, or `did not finish within` its budget](../../packages/6-platform/cowshed/docs/troubleshooting.md#a-disk-child-is-still-running-or-did-not-finish-within-its-budget);
   [06_cli.md §Onboarding and repair](./06_cli.md#onboarding-and-repair) (names the probe). Code:
   [`cowshed-core/src/vnodes.rs`]; [`cowshed-core/src/error.rs`] `storage_failure`; [`cowshed-cli/src/runtime.rs`]
   `vnode_table_finding`.
@@ -540,13 +540,13 @@ Find the symptom in the left column and follow the link.
 - **Owners.** [01a_apfs.md §Spotlight media references](./01a_apfs.md#spotlight-media-references);
   [01a_apfs.md §Stable workspace mount root](./01a_apfs.md#stable-workspace-mount-root);
   [08_testing.md §Integration tests (real substrate)](./08_testing.md#integration-tests-real-substrate);
-  [docs/troubleshooting.md §`cowshed doctor` warns `departed-volume-references`](../../packages/cowshed/docs/troubleshooting.md#cowshed-doctor-warns-departed-volume-references);
-  [docs/cli.md §`cowshed setup [--uninstall] [--force] [--downgrade]`](../../packages/cowshed/docs/cli.md#cowshed-setup---uninstall---force---downgrade)
+  [docs/troubleshooting.md §`cowshed doctor` warns `departed-volume-references`](../../packages/6-platform/cowshed/docs/troubleshooting.md#cowshed-doctor-warns-departed-volume-references);
+  [docs/cli.md §`cowshed setup [--uninstall] [--force] [--downgrade]`](../../packages/6-platform/cowshed/docs/cli.md#cowshed-setup---uninstall---force---downgrade)
   (the fixed physical path and Spotlight admission); [01_storage.md §Directory layout](./01_storage.md#directory-layout)
   (the canonical mount root). Code: [`cowshed-core/src/storage/host_config/macos.rs`] `MACOS_MOUNT_PREFIX`;
   [`cowshed-os/src/scratch.rs`] `macos_scratch_root`; [`cowshed-apfs/src/attach_budget.rs`] `DEPARTED_ATTRIBUTION_HINT`;
   [`cowshed-cli/src/runtime/macos.rs`] `departed_volume_references_finding`;
-  [`packages/nx-plugin/src/executors/bounded-exec/ram-temp.ts`] `ramTempPaths`.
+  [`packages/4-devtools/nx-plugin/src/executors/bounded-exec/ram-temp.ts`] `ramTempPaths`.
 
 ### Spotlight indexing opt-outs
 
@@ -604,8 +604,9 @@ Find the symptom in the left column and follow the link.
 - **Owners.** _No spec owner_ for the path table and the restart.
   [05_gateway.md §Lost mounts](./05_gateway.md#lost-mounts) for the remount and the RAM release.
   [16_build_volumes.md §The Nx daemon stays on](./16_build_volumes.md#the-nx-daemon-stays-on), “A daemon answers from
-  the files as they are” (the lost-probe rule). Code: [`packages/nx-plugin/src/nx-daemon-watch-stream-host.test.ts`].
-  See also [`fseventsd` keeps a persistent event log per volume](#fseventsd-keeps-a-persistent-event-log-per-volume).
+  the files as they are” (the lost-probe rule). Code:
+  [`packages/4-devtools/nx-plugin/src/nx-daemon-watch-stream-host.test.ts`]. See also
+  [`fseventsd` keeps a persistent event log per volume](#fseventsd-keeps-a-persistent-event-log-per-volume).
 
 ### A root-owned `.fseventsd` lands on a bare mountpoint
 
@@ -616,7 +617,7 @@ Find the symptom in the left column and follow the link.
   `deferred` output, while a gc preview lists the same cleanup as `deferred` and `doctor` reports
   `root-held-event-debris` (info), neither renaming.
 - **Owners.** [01a_apfs.md §Retired mountpoint debris](./01a_apfs.md#retired-mountpoint-debris);
-  [docs/cli.md §`cowshed gc`](../../packages/cowshed/docs/cli.md#cowshed-gc). Code:
+  [docs/cli.md §`cowshed gc`](../../packages/6-platform/cowshed/docs/cli.md#cowshed-gc). Code:
   [`cowshed-core/src/storage/apfs/native.rs`] `plan_stray_cleanup`, `retain_root_held_mountpoint`;
   [`cowshed-core/src/storage/recovery.rs`] `ROOT_HELD_MOUNT_PREFIX`; [`cowshed-core/src/runtime/project.rs`]
   `root_held_finding`, `root_held_deferred`.
@@ -637,7 +638,7 @@ Find the symptom in the left column and follow the link.
 - **Owners.** [01a_apfs.md §Images](./01a_apfs.md#images), “Time Machine”;
   [01a_apfs.md §Dedicated store volume](./01a_apfs.md#dedicated-store-volume);
   [01a_apfs.md §Rejected APFS alternatives](./01a_apfs.md#rejected-apfs-alternatives);
-  [docs/troubleshooting.md §Backup and durability (read once, remember forever)](../../packages/cowshed/docs/troubleshooting.md#backup-and-durability-read-once-remember-forever);
+  [docs/troubleshooting.md §Backup and durability (read once, remember forever)](../../packages/6-platform/cowshed/docs/troubleshooting.md#backup-and-durability-read-once-remember-forever);
   [01b_zfs.md §One pool, one root](./01b_zfs.md#one-pool-one-root) (the same rule for a ZFS file vdev on Data).
 
 ## The store volume and its accounts
@@ -658,7 +659,7 @@ Find the symptom in the left column and follow the link.
   [06_cli.md §Onboarding and repair](./06_cli.md#onboarding-and-repair);
   [01a_apfs.md §Mount and per-volume policy](./01a_apfs.md#mount-and-per-volume-policy) (the `noauto`, `nobrowse` and
   FileVault rows);
-  [docs/cli.md §`cowshed setup [--uninstall] [--force] [--downgrade]`](../../packages/cowshed/docs/cli.md#cowshed-setup---uninstall---force---downgrade).
+  [docs/cli.md §`cowshed setup [--uninstall] [--force] [--downgrade]`](../../packages/6-platform/cowshed/docs/cli.md#cowshed-setup---uninstall---force---downgrade).
   Code: [`cowshed-core/src/storage/bootstrap/native/macos.rs`] `desired_mount_service`, `MOUNT_SERVICE_LABEL`;
   [`cowshed-core/src/storage/bootstrap/native/macos/keychain.rs`]; [`cowshed-core/src/storage/fstab.rs`] `build_fstab`.
 
@@ -671,7 +672,7 @@ Find the symptom in the left column and follow the link.
   its `Encrypted` as its FileVault state, and a reserved volume that registers any other role, or no role, is refused
   (`ReservedVolumeRole`) rather than guessed.
 - **Owners.** [01a_apfs.md §Dedicated store volume](./01a_apfs.md#dedicated-store-volume) (the registry table);
-  [docs/troubleshooting.md §`cowshed ls` takes tens of seconds; `cowshed fork` or `doctor` takes a minute](../../packages/cowshed/docs/troubleshooting.md#cowshed-ls-takes-tens-of-seconds-cowshed-fork-or-doctor-takes-a-minute)
+  [docs/troubleshooting.md §`cowshed ls` takes tens of seconds; `cowshed fork` or `doctor` takes a minute](../../packages/6-platform/cowshed/docs/troubleshooting.md#cowshed-ls-takes-tens-of-seconds-cowshed-fork-or-doctor-takes-a-minute)
   (the reserved volumes' FileVault state). Code: [`cowshed-core/src/storage/bootstrap/native/macos.rs`]
   `reserved_volume_file_vault`.
 
@@ -723,7 +724,7 @@ Find the symptom in the left column and follow the link.
   missing, and `cowshed setup` remounts it.
 - **Owners.** [01a_apfs.md §Dedicated store volume](./01a_apfs.md#dedicated-store-volume);
   [01a_apfs.md §Rejected APFS alternatives](./01a_apfs.md#rejected-apfs-alternatives);
-  [docs/gateway.md §Start at login (launchd)](../../packages/cowshed/docs/gateway.md#start-at-login-launchd).
+  [docs/gateway.md §Start at login (launchd)](../../packages/6-platform/cowshed/docs/gateway.md#start-at-login-launchd).
 
 ## launchd, privileges and credentials
 
@@ -736,8 +737,8 @@ Find the symptom in the left column and follow the link.
   once launchd lets go, and a headless dedicated account is specified to run the gateway as a LaunchDaemon instead.
 - **Owners.** [05_gateway.md §Placement and identity](./05_gateway.md#placement-and-identity);
   [14_nix.md §Posture B — dedicated `dev` uid (recommended hardening)](./14_nix.md#posture-b--dedicated-dev-uid-recommended-hardening);
-  [docs/gateway.md §Start at login (launchd)](../../packages/cowshed/docs/gateway.md#start-at-login-launchd);
-  [docs/troubleshooting.md §A command says "the cowshed daemon is build X; this cowshed is build Y"](../../packages/cowshed/docs/troubleshooting.md#a-command-says-the-cowshed-daemon-is-build-x-this-cowshed-is-build-y).
+  [docs/gateway.md §Start at login (launchd)](../../packages/6-platform/cowshed/docs/gateway.md#start-at-login-launchd);
+  [docs/troubleshooting.md §A command says "the cowshed daemon is build X; this cowshed is build Y"](../../packages/6-platform/cowshed/docs/troubleshooting.md#a-command-says-the-cowshed-daemon-is-build-x-this-cowshed-is-build-y).
   Code: [`cowshed-cli/src/launchd.rs`] `bootstrap_hint`; [`cowshed-cli/src/launchd/macos.rs`] `gui_domain`.
 
 ### `KeepAlive` restarts whatever the plist names
@@ -750,7 +751,7 @@ Find the symptom in the left column and follow the link.
   build. The root storage daemon `dev.cowshed.storage` has no `KeepAlive`: a boot run that refuses exits once with its
   refusal logged, instead of respawning every 10 s.
 - **Owners.** [05_gateway.md §The installed cowshed](./05_gateway.md#the-installed-cowshed);
-  [docs/gateway.md §Start at login (launchd)](../../packages/cowshed/docs/gateway.md#start-at-login-launchd);
+  [docs/gateway.md §Start at login (launchd)](../../packages/6-platform/cowshed/docs/gateway.md#start-at-login-launchd);
   [01a_apfs.md §Dedicated store volume](./01a_apfs.md#dedicated-store-volume) (the storage daemon). Code:
   [`cowshed-cli/src/launchd.rs`] `ServiceLifecycle`, `HostStableExecutable`, `replace_symlink`;
   [`cowshed-core/src/storage/bootstrap/native/macos.rs`] `desired_mount_service`; [`cowshed-cli/src/gateway_service.rs`]
@@ -764,8 +765,8 @@ Find the symptom in the left column and follow the link.
   the job, and only then is the agent bootstrapped again; the gateway states `ExitTimeOut` 30 s, longer than its 20 s
   drain.
 - **Owners.** [05_gateway.md §The installed cowshed](./05_gateway.md#the-installed-cowshed);
-  [docs/gateway.md §Start at login (launchd)](../../packages/cowshed/docs/gateway.md#start-at-login-launchd). Code:
-  [`cowshed-cli/src/gateway_service.rs`] `deactivate_launch_agent`; [`cowshed-cli/src/agent_cycle.rs`];
+  [docs/gateway.md §Start at login (launchd)](../../packages/6-platform/cowshed/docs/gateway.md#start-at-login-launchd).
+  Code: [`cowshed-cli/src/gateway_service.rs`] `deactivate_launch_agent`; [`cowshed-cli/src/agent_cycle.rs`];
   [`cowshed-gateway-types/src/lib.rs`] `GATEWAY_EXIT_TIMEOUT`. See also
   [`launchctl` answers 113 and 37 at the edges](#launchctl-answers-113-and-37-at-the-edges).
 
@@ -778,8 +779,8 @@ Find the symptom in the left column and follow the link.
   one it holds, leave one in teardown alone and name it — and judges a bootout by the process and the job, not by its
   exit status.
 - **Owners.** [05_gateway.md §The installed cowshed](./05_gateway.md#the-installed-cowshed);
-  [docs/gateway.md §Start at login (launchd)](../../packages/cowshed/docs/gateway.md#start-at-login-launchd). Code:
-  [`cowshed-cli/src/gateway_service.rs`] `deactivate_launch_agent`; [`cowshed-cli/src/agent_cycle.rs`]. See also
+  [docs/gateway.md §Start at login (launchd)](../../packages/6-platform/cowshed/docs/gateway.md#start-at-login-launchd).
+  Code: [`cowshed-cli/src/gateway_service.rs`] `deactivate_launch_agent`; [`cowshed-cli/src/agent_cycle.rs`]. See also
   [Bootout waits `ExitTimeOut`](#bootout-waits-exittimeout).
 
 ### `ProcessType` fixes the QoS band of every descendant
@@ -816,7 +817,7 @@ Find the symptom in the left column and follow the link.
   wrapper that appends each child's exit status: `macos.rs` states them.
   [06_cli.md §CLI Contract](./06_cli.md#cli-contract) (rule 3);
   [06_cli.md §Onboarding and repair](./06_cli.md#onboarding-and-repair);
-  [docs/cli.md §`cowshed setup [--uninstall] [--force] [--downgrade]`](../../packages/cowshed/docs/cli.md#cowshed-setup---uninstall---force---downgrade).
+  [docs/cli.md §`cowshed setup [--uninstall] [--force] [--downgrade]`](../../packages/6-platform/cowshed/docs/cli.md#cowshed-setup---uninstall---force---downgrade).
   Code: [`cowshed-core/src/storage/bootstrap/native/macos.rs`] `AuthorizationExecuteWithPrivileges`;
   [`cowshed-cli/src/setup_service.rs`] `AUTHORIZATION_ANNOUNCEMENT`.
 
@@ -830,7 +831,7 @@ Find the symptom in the left column and follow the link.
   `cowshed unlock`, unlocks the keychain.
 - **Owners.** [05_gateway.md §Credentials](./05_gateway.md#credentials);
   [14_nix.md §Posture B — dedicated `dev` uid (recommended hardening)](./14_nix.md#posture-b--dedicated-dev-uid-recommended-hardening);
-  [docs/gateway.md §Credentials (credential-store-held, never in workspaces)](../../packages/cowshed/docs/gateway.md#credentials-credential-store-held-never-in-workspaces).
+  [docs/gateway.md §Credentials (credential-store-held, never in workspaces)](../../packages/6-platform/cowshed/docs/gateway.md#credentials-credential-store-held-never-in-workspaces).
   Code: [`cowshed-gateway/src/platform.rs`] `KeychainCredentialProvider`; [`cowshed-gateway/src/proxy.rs`].
 
 ## Code signing and first launch
@@ -854,7 +855,7 @@ Find the symptom in the left column and follow the link.
   “{"op":"first-launch"}” (the `first-launch` op);
   [06_cli.md §Onboarding and repair](./06_cli.md#onboarding-and-repair), “`first-launch` reads whether” (the
   `first-launch` check);
-  [docs/troubleshooting.md §New binaries start slowly in `cowshed exec`, or `cowshed doctor` warns `first-launch-scan`](../../packages/cowshed/docs/troubleshooting.md#new-binaries-start-slowly-in-cowshed-exec-or-cowshed-doctor-warns-first-launch-scan).
+  [docs/troubleshooting.md §New binaries start slowly in `cowshed exec`, or `cowshed doctor` warns `first-launch-scan`](../../packages/6-platform/cowshed/docs/troubleshooting.md#new-binaries-start-slowly-in-cowshed-exec-or-cowshed-doctor-warns-first-launch-scan).
   Code: [`cowshed-cli/src/gateway_host.rs`] `VERB`; [`cowshed-cli/src/first_launch.rs`] `measure`, `judge`;
   [`cowshed-cli/src/runtime.rs`] `first_launch_finding`.
 
@@ -876,7 +877,7 @@ Find the symptom in the left column and follow the link.
   host's path, signature and designated requirement);
   [06_cli.md §Onboarding and repair](./06_cli.md#onboarding-and-repair), “`first-launch` reads whether” (the
   `first-launch` check);
-  [docs/troubleshooting.md §New binaries start slowly in `cowshed exec`, or `cowshed doctor` warns `first-launch-scan`](../../packages/cowshed/docs/troubleshooting.md#new-binaries-start-slowly-in-cowshed-exec-or-cowshed-doctor-warns-first-launch-scan).
+  [docs/troubleshooting.md §New binaries start slowly in `cowshed exec`, or `cowshed doctor` warns `first-launch-scan`](../../packages/6-platform/cowshed/docs/troubleshooting.md#new-binaries-start-slowly-in-cowshed-exec-or-cowshed-doctor-warns-first-launch-scan).
   Code: [`cowshed-cli/src/code_signing.rs`] `GATEWAY_HOST_IDENTIFIER`; [`cowshed-cli/src/gateway_host.rs`] `VERB`;
   [`cowshed-cli/src/first_launch.rs`] `judge`.
 
@@ -905,8 +906,8 @@ Find the symptom in the left column and follow the link.
   clearing any quarantine attribute — the steps `14_nix.md` specifies as a `cowshed app promote` verb that requires a
   Developer-ID signature unless forced.
 - **Owners.** _No code owner_. [14_nix.md §macOS desktop apps: three lanes](./14_nix.md#macos-desktop-apps-three-lanes);
-  [docs/desktop.md §Lane 3: use it yourself](../../packages/cowshed/docs/desktop.md#lane-3-use-it-yourself);
-  [docs/desktop.md §Signing](../../packages/cowshed/docs/desktop.md#signing).
+  [docs/desktop.md §Lane 3: use it yourself](../../packages/6-platform/cowshed/docs/desktop.md#lane-3-use-it-yourself);
+  [docs/desktop.md §Signing](../../packages/6-platform/cowshed/docs/desktop.md#signing).
 
 ## Seatbelt
 
@@ -948,7 +949,7 @@ Find the symptom in the left column and follow the link.
 - **Owners.** [04_sandbox.md §Baseline (closed) profile](./04_sandbox.md#baseline-closed-profile);
   [04_sandbox.md §Trusted supervisor and child profiles](./04_sandbox.md#trusted-supervisor-and-child-profiles) (the
   Read policy); [04_sandbox.md §devenv / Nix inside the sandbox](./04_sandbox.md#devenv--nix-inside-the-sandbox);
-  [docs/README.md §The cache model in one paragraph](../../packages/cowshed/docs/README.md#the-cache-model-in-one-paragraph)
+  [docs/README.md §The cache model in one paragraph](../../packages/6-platform/cowshed/docs/README.md#the-cache-model-in-one-paragraph)
   (dyld needs the store entries' metadata). Code: [`cowshed-core/src/sandbox.rs`] `seatbelt_profile`.
 
 ### A set-user-ID program cannot run sandboxed
@@ -973,7 +974,7 @@ Find the symptom in the left column and follow the link.
   workspace.
 - **Owners.** [04_sandbox.md §Process inspection](./04_sandbox.md#process-inspection);
   [00_overview.md §Goals](./00_overview.md#goals);
-  [docs/gateway.md §Client wiring (files, not hand-written env)](../../packages/cowshed/docs/gateway.md#client-wiring-files-not-hand-written-env)
+  [docs/gateway.md §Client wiring (files, not hand-written env)](../../packages/6-platform/cowshed/docs/gateway.md#client-wiring-files-not-hand-written-env)
   (the workspace token a sibling reads this way is worth nothing there). Code:
   [`cowshed-core/src/workspace_environment.rs`] `gateway_proxy_url`.
 
@@ -1071,7 +1072,7 @@ Find the symptom in the left column and follow the link.
   for a holder whose release has not yet completed (11_shell.md §Protocol).
 - **Owners.** [11_shell.md §Protocol](./11_shell.md#protocol);
   [02_workspaces.md §Held locks: `cowshed lock` and `cowshed lock-holders`](./02_workspaces.md#held-locks-cowshed-lock-and-cowshed-lock-holders);
-  [docs/disk-image-lifetime.md §Apple's expectations and close ownership](../../packages/cowshed/docs/disk-image-lifetime.md#apples-expectations-and-close-ownership)
+  [docs/disk-image-lifetime.md §Apple's expectations and close ownership](../../packages/6-platform/cowshed/docs/disk-image-lifetime.md#apples-expectations-and-close-ownership)
   (the raw-volume pin). Code: [`cowshed-os/src/fork_lock.rs`]; [`cowshed-core/clippy.toml`]. See also
   [Darwin has no `pipe2` and no `SOCK_CLOEXEC`](#darwin-has-no-pipe2-and-no-sock_cloexec),
   [`copyfile(3)` opens its descriptors without `O_CLOEXEC`](#copyfile3-opens-its-descriptors-without-o_cloexec).
@@ -1139,9 +1140,9 @@ Find the symptom in the left column and follow the link.
   nothing behind is repeated while the kernel still lists members of the group.
 - **Owners.** [11_shell.md §Shell activation and process reuse](./11_shell.md#shell-activation-and-process-reuse),
   “Script jobs”;
-  [packages/nx-plugin/README.md §Bounded Test Targets](../../packages/nx-plugin/README.md#bounded-test-targets) (the
-  repeated kill). Code: [`cowshed-shell/src/script.rs`] `child`; [`cowshed-core/src/runtime/job_groups.rs`]
-  `kill_owned`; [`packages/nx-plugin/src/process-group.ts`] `judgeReap`.
+  [packages/4-devtools/nx-plugin/README.md §Bounded Test Targets](../../packages/4-devtools/nx-plugin/README.md#bounded-test-targets)
+  (the repeated kill). Code: [`cowshed-shell/src/script.rs`] `child`; [`cowshed-core/src/runtime/job_groups.rs`]
+  `kill_owned`; [`packages/4-devtools/nx-plugin/src/process-group.ts`] `judgeReap`.
 
 ### kqueue cannot name a child
 
@@ -1214,8 +1215,8 @@ Find the symptom in the left column and follow the link.
   [04_sandbox.md §Baseline (closed) profile](./04_sandbox.md#baseline-closed-profile);
   [04_sandbox.md §Grant file: `<image>.grants.json`](./04_sandbox.md#grant-file-imagegrantsjson) (the range ends below
   the ephemeral range);
-  [docs/cli.md §Dev servers inside workspaces](../../packages/cowshed/docs/cli.md#dev-servers-inside-workspaces) (the
-  port-0 preload). Code: [`cowshed-gateway-types/src/session.rs`] `MACOS_PORT_MIN`, `MACOS_PORT_MAX`;
+  [docs/cli.md §Dev servers inside workspaces](../../packages/6-platform/cowshed/docs/cli.md#dev-servers-inside-workspaces)
+  (the port-0 preload). Code: [`cowshed-gateway-types/src/session.rs`] `MACOS_PORT_MIN`, `MACOS_PORT_MAX`;
   [`cowshed-core/src/metadata.rs`] `PortAllocation`; [`cowshed-core/src/port_zero.rs`].
 
 ### macOS-native TLS ignores environment trust anchors
@@ -1228,7 +1229,7 @@ Find the symptom in the left column and follow the link.
 - **Owners.** [04_sandbox.md §Egress-interception trust anchors](./04_sandbox.md#egress-interception-trust-anchors);
   [03_caches.md §Wiring](./03_caches.md#wiring);
   [05_gateway.md §Granted egress — intercept (default) or `--opaque`](./05_gateway.md#granted-egress--intercept-default-or---opaque);
-  [docs/gateway.md §Client wiring (files, not hand-written env)](../../packages/cowshed/docs/gateway.md#client-wiring-files-not-hand-written-env).
+  [docs/gateway.md §Client wiring (files, not hand-written env)](../../packages/6-platform/cowshed/docs/gateway.md#client-wiring-files-not-hand-written-env).
   Code: [`cowshed-core/src/capabilities/cargo.rs`] `CA_ENV`.
 
 ## RAM disks
@@ -1245,10 +1246,11 @@ Find the symptom in the left column and follow the link.
   than `hw.memsize`.
 - **Owners.** [05_gateway.md §RAM disks](./05_gateway.md#ram-disks);
   [11_shell.md §Shell activation and process reuse](./11_shell.md#shell-activation-and-process-reuse) (retirement);
-  [packages/nx-plugin/README.md §Bounded Test Targets](../../packages/nx-plugin/README.md#bounded-test-targets) (the RAM
-  temp volume). Code: [`cowshed-apfs/src/ram_disk.rs`] `SystemRamDisks`; [`cowshed-gateway-types/src/ram_disk.rs`]
-  `RamAttachRefusal`; [`packages/nx-plugin/src/executors/bounded-exec/ram-attach.ts`] `attachRamDisk`;
-  [`packages/nx-plugin/src/executors/bounded-exec/ram-detach.ts`] `detachGatewayRamDisk`.
+  [packages/4-devtools/nx-plugin/README.md §Bounded Test Targets](../../packages/4-devtools/nx-plugin/README.md#bounded-test-targets)
+  (the RAM temp volume). Code: [`cowshed-apfs/src/ram_disk.rs`] `SystemRamDisks`;
+  [`cowshed-gateway-types/src/ram_disk.rs`] `RamAttachRefusal`;
+  [`packages/4-devtools/nx-plugin/src/executors/bounded-exec/ram-attach.ts`] `attachRamDisk`;
+  [`packages/4-devtools/nx-plugin/src/executors/bounded-exec/ram-detach.ts`] `detachGatewayRamDisk`.
 
 ## Tools and toolchain
 
@@ -1282,87 +1284,107 @@ Find the symptom in the left column and follow the link.
   [01b_zfs.md §Inherited, never set per dataset](./01b_zfs.md#inherited-never-set-per-dataset);
   [01b_zfs.md §Mount root and Spotlight](./01b_zfs.md#mount-root-and-spotlight).
 
-[`cowshed-apfs/src/attach_budget.rs`]: ../../packages/cowshed/crates/cowshed-apfs/src/attach_budget.rs
-[`cowshed-apfs/src/disk_image_helpers.rs`]: ../../packages/cowshed/crates/cowshed-apfs/src/disk_image_helpers.rs
-[`cowshed-apfs/src/disk_lease.rs`]: ../../packages/cowshed/crates/cowshed-apfs/src/disk_lease.rs
-[`cowshed-apfs/src/image.rs`]: ../../packages/cowshed/crates/cowshed-apfs/src/image.rs
-[`cowshed-apfs/src/lib.rs`]: ../../packages/cowshed/crates/cowshed-apfs/src/lib.rs
-[`cowshed-apfs/src/media_cap.rs`]: ../../packages/cowshed/crates/cowshed-apfs/src/media_cap.rs
-[`cowshed-apfs/src/mounts.rs`]: ../../packages/cowshed/crates/cowshed-apfs/src/mounts.rs
-[`cowshed-apfs/src/ram_disk.rs`]: ../../packages/cowshed/crates/cowshed-apfs/src/ram_disk.rs
-[`cowshed-apfs/src/release_authority.rs`]: ../../packages/cowshed/crates/cowshed-apfs/src/release_authority.rs
-[`cowshed-apfs/src/template.rs`]: ../../packages/cowshed/crates/cowshed-apfs/src/template.rs
-[`cowshed-cli/src/agent_cycle.rs`]: ../../packages/cowshed/crates/cowshed-cli/src/agent_cycle.rs
-[`cowshed-cli/src/code_signing.rs`]: ../../packages/cowshed/crates/cowshed-cli/src/code_signing.rs
-[`cowshed-cli/src/disk_command.rs`]: ../../packages/cowshed/crates/cowshed-cli/src/disk_command.rs
-[`cowshed-cli/src/first_launch.rs`]: ../../packages/cowshed/crates/cowshed-cli/src/first_launch.rs
-[`cowshed-cli/src/gateway_host.rs`]: ../../packages/cowshed/crates/cowshed-cli/src/gateway_host.rs
-[`cowshed-cli/src/gateway_service.rs`]: ../../packages/cowshed/crates/cowshed-cli/src/gateway_service.rs
-[`cowshed-cli/src/launchd.rs`]: ../../packages/cowshed/crates/cowshed-cli/src/launchd.rs
-[`cowshed-cli/src/runtime.rs`]: ../../packages/cowshed/crates/cowshed-cli/src/runtime.rs
-[`cowshed-cli/src/setup_service.rs`]: ../../packages/cowshed/crates/cowshed-cli/src/setup_service.rs
-[`cowshed-core/clippy.toml`]: ../../packages/cowshed/crates/cowshed-core/clippy.toml
-[`cowshed-core/src/build_volume/nx.rs`]: ../../packages/cowshed/crates/cowshed-core/src/build_volume/nx.rs
-[`cowshed-core/src/capabilities/cargo.rs`]: ../../packages/cowshed/crates/cowshed-core/src/capabilities/cargo.rs
-[`cowshed-core/src/copy.rs`]: ../../packages/cowshed/crates/cowshed-core/src/copy.rs
-[`cowshed-core/src/copy/native/macos.rs`]: ../../packages/cowshed/crates/cowshed-core/src/copy/native/macos.rs
-[`cowshed-core/src/error.rs`]: ../../packages/cowshed/crates/cowshed-core/src/error.rs
-[`cowshed-core/src/exec.rs`]: ../../packages/cowshed/crates/cowshed-core/src/exec.rs
-[`cowshed-core/src/git.rs`]: ../../packages/cowshed/crates/cowshed-core/src/git.rs
-[`cowshed-core/src/lease_holder.rs`]: ../../packages/cowshed/crates/cowshed-core/src/lease_holder.rs
-[`cowshed-core/src/media_room.rs`]: ../../packages/cowshed/crates/cowshed-core/src/media_room.rs
-[`cowshed-core/src/metadata.rs`]: ../../packages/cowshed/crates/cowshed-core/src/metadata.rs
-[`cowshed-core/src/port_zero.cjs`]: ../../packages/cowshed/crates/cowshed-core/src/port_zero.cjs
-[`cowshed-core/src/port_zero.rs`]: ../../packages/cowshed/crates/cowshed-core/src/port_zero.rs
-[`cowshed-core/src/runtime/child_fence.rs`]: ../../packages/cowshed/crates/cowshed-core/src/runtime/child_fence.rs
-[`cowshed-core/src/runtime/command_start.rs`]: ../../packages/cowshed/crates/cowshed-core/src/runtime/command_start.rs
-[`cowshed-core/src/runtime/daemon_watch.rs`]: ../../packages/cowshed/crates/cowshed-core/src/runtime/daemon_watch.rs
-[`cowshed-core/src/runtime/job_accounting.rs`]: ../../packages/cowshed/crates/cowshed-core/src/runtime/job_accounting.rs
-[`cowshed-core/src/runtime/job_groups.rs`]: ../../packages/cowshed/crates/cowshed-core/src/runtime/job_groups.rs
+[`cowshed-apfs/src/attach_budget.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-apfs/src/attach_budget.rs
+[`cowshed-apfs/src/disk_image_helpers.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-apfs/src/disk_image_helpers.rs
+[`cowshed-apfs/src/disk_lease.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-apfs/src/disk_lease.rs
+[`cowshed-apfs/src/image.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-apfs/src/image.rs
+[`cowshed-apfs/src/lib.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-apfs/src/lib.rs
+[`cowshed-apfs/src/media_cap.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-apfs/src/media_cap.rs
+[`cowshed-apfs/src/mounts.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-apfs/src/mounts.rs
+[`cowshed-apfs/src/ram_disk.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-apfs/src/ram_disk.rs
+[`cowshed-apfs/src/release_authority.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-apfs/src/release_authority.rs
+[`cowshed-apfs/src/template.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-apfs/src/template.rs
+[`cowshed-cli/src/agent_cycle.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-cli/src/agent_cycle.rs
+[`cowshed-cli/src/code_signing.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-cli/src/code_signing.rs
+[`cowshed-cli/src/disk_command.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-cli/src/disk_command.rs
+[`cowshed-cli/src/first_launch.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-cli/src/first_launch.rs
+[`cowshed-cli/src/gateway_host.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-cli/src/gateway_host.rs
+[`cowshed-cli/src/gateway_service.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-cli/src/gateway_service.rs
+[`cowshed-cli/src/launchd.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-cli/src/launchd.rs
+[`cowshed-cli/src/runtime.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-cli/src/runtime.rs
+[`cowshed-cli/src/setup_service.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-cli/src/setup_service.rs
+[`cowshed-core/clippy.toml`]: ../../packages/6-platform/cowshed/crates/cowshed-core/clippy.toml
+[`cowshed-core/src/build_volume/nx.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/build_volume/nx.rs
+[`cowshed-core/src/capabilities/cargo.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/capabilities/cargo.rs
+[`cowshed-core/src/copy.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/copy.rs
+[`cowshed-core/src/copy/native/macos.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/copy/native/macos.rs
+[`cowshed-core/src/error.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/error.rs
+[`cowshed-core/src/exec.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/exec.rs
+[`cowshed-core/src/git.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/git.rs
+[`cowshed-core/src/lease_holder.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/lease_holder.rs
+[`cowshed-core/src/media_room.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/media_room.rs
+[`cowshed-core/src/metadata.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/metadata.rs
+[`cowshed-core/src/port_zero.cjs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/port_zero.cjs
+[`cowshed-core/src/port_zero.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/port_zero.rs
+[`cowshed-core/src/runtime/child_fence.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/runtime/child_fence.rs
+[`cowshed-core/src/runtime/command_start.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/runtime/command_start.rs
+[`cowshed-core/src/runtime/daemon_watch.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/runtime/daemon_watch.rs
+[`cowshed-core/src/runtime/job_accounting.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/runtime/job_accounting.rs
+[`cowshed-core/src/runtime/job_groups.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/runtime/job_groups.rs
 [`cowshed-core/src/runtime/job_unattributed.rs`]:
-  ../../packages/cowshed/crates/cowshed-core/src/runtime/job_unattributed.rs
-[`cowshed-core/src/runtime/process_events.rs`]: ../../packages/cowshed/crates/cowshed-core/src/runtime/process_events.rs
-[`cowshed-core/src/runtime/process_tree.rs`]: ../../packages/cowshed/crates/cowshed-core/src/runtime/process_tree.rs
-[`cowshed-core/src/runtime/process_usage.rs`]: ../../packages/cowshed/crates/cowshed-core/src/runtime/process_usage.rs
-[`cowshed-core/src/runtime/project.rs`]: ../../packages/cowshed/crates/cowshed-core/src/runtime/project.rs
-[`cowshed-core/src/runtime/supervisor.rs`]: ../../packages/cowshed/crates/cowshed-core/src/runtime/supervisor.rs
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/runtime/job_unattributed.rs
+[`cowshed-core/src/runtime/process_events.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/runtime/process_events.rs
+[`cowshed-core/src/runtime/process_tree.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/runtime/process_tree.rs
+[`cowshed-core/src/runtime/process_usage.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/runtime/process_usage.rs
+[`cowshed-core/src/runtime/project.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/runtime/project.rs
+[`cowshed-core/src/runtime/supervisor.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/runtime/supervisor.rs
 [`cowshed-core/src/runtime/supervisor_socket.rs`]:
-  ../../packages/cowshed/crates/cowshed-core/src/runtime/supervisor_socket.rs
-[`cowshed-core/src/sandbox.rs`]: ../../packages/cowshed/crates/cowshed-core/src/sandbox.rs
-[`cowshed-core/src/storage/apfs/extents.rs`]: ../../packages/cowshed/crates/cowshed-core/src/storage/apfs/extents.rs
-[`cowshed-core/src/storage/apfs/native.rs`]: ../../packages/cowshed/crates/cowshed-core/src/storage/apfs/native.rs
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/runtime/supervisor_socket.rs
+[`cowshed-core/src/sandbox.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/sandbox.rs
+[`cowshed-core/src/storage/apfs/extents.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/apfs/extents.rs
+[`cowshed-core/src/storage/apfs/native.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/apfs/native.rs
 [`cowshed-core/src/storage/apfs/native/re_adopt.rs`]:
-  ../../packages/cowshed/crates/cowshed-core/src/storage/apfs/native/re_adopt.rs
-[`cowshed-core/src/storage/apfs/release.rs`]: ../../packages/cowshed/crates/cowshed-core/src/storage/apfs/release.rs
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/apfs/native/re_adopt.rs
+[`cowshed-core/src/storage/apfs/release.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/apfs/release.rs
 [`cowshed-core/src/storage/bootstrap/native/macos.rs`]:
-  ../../packages/cowshed/crates/cowshed-core/src/storage/bootstrap/native/macos.rs
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/bootstrap/native/macos.rs
 [`cowshed-core/src/storage/bootstrap/native/macos/keychain.rs`]:
-  ../../packages/cowshed/crates/cowshed-core/src/storage/bootstrap/native/macos/keychain.rs
-[`cowshed-core/src/storage/fstab.rs`]: ../../packages/cowshed/crates/cowshed-core/src/storage/fstab.rs
-[`cowshed-core/src/storage/host_config.rs`]: ../../packages/cowshed/crates/cowshed-core/src/storage/host_config.rs
-[`cowshed-core/src/storage/lifecycle.rs`]: ../../packages/cowshed/crates/cowshed-core/src/storage/lifecycle.rs
-[`cowshed-core/src/storage/mod.rs`]: ../../packages/cowshed/crates/cowshed-core/src/storage/mod.rs
-[`cowshed-core/src/storage/recovery.rs`]: ../../packages/cowshed/crates/cowshed-core/src/storage/recovery.rs
-[`cowshed-core/src/vnodes.rs`]: ../../packages/cowshed/crates/cowshed-core/src/vnodes.rs
-[`cowshed-gateway-types/src/disk_lease.rs`]: ../../packages/cowshed/crates/cowshed-gateway-types/src/disk_lease.rs
-[`cowshed-gateway-types/src/lib.rs`]: ../../packages/cowshed/crates/cowshed-gateway-types/src/lib.rs
-[`cowshed-gateway-types/src/ram_disk.rs`]: ../../packages/cowshed/crates/cowshed-gateway-types/src/ram_disk.rs
-[`cowshed-gateway-types/src/session.rs`]: ../../packages/cowshed/crates/cowshed-gateway-types/src/session.rs
-[`cowshed-gateway/src/disk_lease.rs`]: ../../packages/cowshed/crates/cowshed-gateway/src/disk_lease.rs
-[`cowshed-gateway/src/platform.rs`]: ../../packages/cowshed/crates/cowshed-gateway/src/platform.rs
-[`cowshed-gateway/src/proxy.rs`]: ../../packages/cowshed/crates/cowshed-gateway/src/proxy.rs
-[`cowshed-os/src/fork_lock.rs`]: ../../packages/cowshed/crates/cowshed-os/src/fork_lock.rs
-[`cowshed-os/src/fsio.rs`]: ../../packages/cowshed/crates/cowshed-os/src/fsio.rs
-[`procinfo/src/lib.rs`]: ../../packages/procinfo/crates/procinfo/src/lib.rs
-[`cowshed-os/src/scratch.rs`]: ../../packages/cowshed/crates/cowshed-os/src/scratch.rs
-[`cowshed-shell/src/script.rs`]: ../../packages/cowshed/crates/cowshed-shell/src/script.rs
-[`cowshed-shell/tests/script_host.rs`]: ../../packages/cowshed/crates/cowshed-shell/tests/script_host.rs
-[`packages/nx-plugin/src/executors/bounded-exec/ram-attach.ts`]:
-  ../../packages/nx-plugin/src/executors/bounded-exec/ram-attach.ts
-[`packages/nx-plugin/src/executors/bounded-exec/ram-detach.ts`]:
-  ../../packages/nx-plugin/src/executors/bounded-exec/ram-detach.ts
-[`packages/nx-plugin/src/executors/bounded-exec/ram-temp.ts`]:
-  ../../packages/nx-plugin/src/executors/bounded-exec/ram-temp.ts
-[`packages/nx-plugin/src/nx-daemon-watch-stream-host.test.ts`]:
-  ../../packages/nx-plugin/src/nx-daemon-watch-stream-host.test.ts
-[`packages/nx-plugin/src/process-group.ts`]: ../../packages/nx-plugin/src/process-group.ts
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/bootstrap/native/macos/keychain.rs
+[`cowshed-core/src/storage/fstab.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/fstab.rs
+[`cowshed-core/src/storage/host_config.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/host_config.rs
+[`cowshed-core/src/storage/lifecycle.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/lifecycle.rs
+[`cowshed-core/src/storage/mod.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/mod.rs
+[`cowshed-core/src/storage/recovery.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/recovery.rs
+[`cowshed-core/src/vnodes.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-core/src/vnodes.rs
+[`cowshed-gateway-types/src/disk_lease.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-gateway-types/src/disk_lease.rs
+[`cowshed-gateway-types/src/lib.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-gateway-types/src/lib.rs
+[`cowshed-gateway-types/src/ram_disk.rs`]:
+  ../../packages/6-platform/cowshed/crates/cowshed-gateway-types/src/ram_disk.rs
+[`cowshed-gateway-types/src/session.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-gateway-types/src/session.rs
+[`cowshed-gateway/src/disk_lease.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-gateway/src/disk_lease.rs
+[`cowshed-gateway/src/platform.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-gateway/src/platform.rs
+[`cowshed-gateway/src/proxy.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-gateway/src/proxy.rs
+[`cowshed-os/src/fork_lock.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-os/src/fork_lock.rs
+[`cowshed-os/src/fsio.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-os/src/fsio.rs
+[`procinfo/src/lib.rs`]: ../../packages/4-devtools/procinfo/crates/procinfo/src/lib.rs
+[`cowshed-os/src/scratch.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-os/src/scratch.rs
+[`cowshed-shell/src/script.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-shell/src/script.rs
+[`cowshed-shell/tests/script_host.rs`]: ../../packages/6-platform/cowshed/crates/cowshed-shell/tests/script_host.rs
+[`packages/4-devtools/nx-plugin/src/executors/bounded-exec/ram-attach.ts`]:
+  ../../packages/4-devtools/nx-plugin/src/executors/bounded-exec/ram-attach.ts
+[`packages/4-devtools/nx-plugin/src/executors/bounded-exec/ram-detach.ts`]:
+  ../../packages/4-devtools/nx-plugin/src/executors/bounded-exec/ram-detach.ts
+[`packages/4-devtools/nx-plugin/src/executors/bounded-exec/ram-temp.ts`]:
+  ../../packages/4-devtools/nx-plugin/src/executors/bounded-exec/ram-temp.ts
+[`packages/4-devtools/nx-plugin/src/nx-daemon-watch-stream-host.test.ts`]:
+  ../../packages/4-devtools/nx-plugin/src/nx-daemon-watch-stream-host.test.ts
+[`packages/4-devtools/nx-plugin/src/process-group.ts`]: ../../packages/4-devtools/nx-plugin/src/process-group.ts

@@ -4,5 +4,5 @@
     "types": [],
     "skipLibCheck": true
   },
-  "include": ["packages/lmao/examples/**/*"]
+  "include": ["packages/2-storage/lmao/examples/**/*"]
 }

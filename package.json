@@ -43,10 +43,10 @@
     "build:watch": "nx run-many -t build --watch",
     "check:linux": "env -i HOME=\"$HOME\" USER=\"$USER\" LOGNAME=\"$LOGNAME\" TERM=\"$TERM\" LANG=\"$LANG\" SSH_AUTH_SOCK=\"$SSH_AUTH_SOCK\" PATH=\"$PATH\" direnv exec \"$PWD\" nx run-many -t cargo-lint-cross",
     "clean:node_modules": "rm -rf node_modules && find e* t* p* -type d -name node_modules -print0 | xargs -0 rm -rvf",
-    "clean:trace-db": "bun -e \"import { rmSync } from 'node:fs'; import { dirname, join } from 'node:path'; import { TRACE_DB_DIRECTORY } from './packages/lmao/src/lib/sqlite/trace-db-path.ts'; for (const manifest of new Bun.Glob('{package.json,tooling/package.json,{packages,targets}/*/package.json}').scanSync()) { rmSync(join(dirname(manifest), TRACE_DB_DIRECTORY), { recursive: true, force: true }); }\"",
+    "clean:trace-db": "bun -e \"import { rmSync } from 'node:fs'; import { dirname, join } from 'node:path'; import { TRACE_DB_DIRECTORY } from './packages/2-storage/lmao/src/lib/sqlite/trace-db-path.ts'; for (const manifest of new Bun.Glob('{package.json,tooling/package.json,packages/*/*/package.json,targets/*/package.json}').scanSync()) { rmSync(join(dirname(manifest), TRACE_DB_DIRECTORY), { recursive: true, force: true }); }\"",
     "format:changed": "git-format-staged --config .git-format-staged.yml --also-unstaged",
     "format:staged": "git-format-staged --config .git-format-staged.yml",
-    "link:all": "bun run build:all && for pkg in packages/*; do (cd $pkg && bun link); done",
+    "link:all": "bun run build:all && for pkg in packages/*/*; do (cd $pkg && bun link); done",
     "lint": "nx run-many -t lint",
     "lint:fix": "git-format-staged --config .git-format-staged.yml --unstaged",
     "list:nx-build-targets": "nx show projects | xargs -n1 nx show project --json | jq -r  '.name as $name | .targets | to_entries[] | \"\\($name):\\(.key)\"'",
@@ -54,7 +54,7 @@
     "reload:direnv": "rm -rf tooling/direnv/.{direnv,devenv}; direnv reload",
     "reload:node_modules": "tooling/rm_node_modules; bun install",
     "show:tree": "tree --gitignore -d",
-    "unlink:all": "for pkg in packages/*; do (cd $pkg && bun unlink); done",
+    "unlink:all": "for pkg in packages/*/*; do (cd $pkg && bun unlink); done",
     "update:cargo-lock": "cargo update",
     "update:devenv": "smoo devenv update"
   },
@@ -64,7 +64,7 @@
     ]
   },
   "workspaces": [
-    "packages/*",
+    "packages/*/*",
     "targets/*",
     "tooling"
   ],
@@ -151,12 +151,12 @@
           "{workspaceRoot}/**/tests/**/*",
           "{workspaceRoot}/**/test/**/*",
           "{workspaceRoot}/**/nx-it/**/*",
-          "{workspaceRoot}/packages/nx-plugin/src/test-walk-policy.ts",
-          "{workspaceRoot}/packages/nx-plugin/src/bin/smoo-nx-test-walks.ts",
-          "{workspaceRoot}/packages/nx-plugin/src/test-clock-policy.ts",
-          "{workspaceRoot}/packages/nx-plugin/src/bounded-test-policy.ts",
-          "{workspaceRoot}/packages/nx-plugin/src/bin/smoo-nx-test-clocks.ts",
-          "{workspaceRoot}/packages/validation/src/bun/preload.ts",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/src/test-walk-policy.ts",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/src/bin/smoo-nx-test-walks.ts",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/src/test-clock-policy.ts",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/src/bounded-test-policy.ts",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/src/bin/smoo-nx-test-clocks.ts",
+          "{workspaceRoot}/packages/1-base/validation/src/bun/preload.ts",
           {
             "env": "SMOO_TYPECHECK_TSC"
           }
@@ -164,8 +164,8 @@
         "options": {
           "commands": [
             "\"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}\" check --skip-unknown {tidySources}",
-            "bun packages/nx-plugin/src/bin/smoo-nx-test-walks.ts",
-            "bun --preload ./packages/validation/src/bun/preload.ts packages/nx-plugin/src/bin/smoo-nx-test-clocks.ts"
+            "bun packages/4-devtools/nx-plugin/src/bin/smoo-nx-test-walks.ts",
+            "bun --preload ./packages/1-base/validation/src/bun/preload.ts packages/4-devtools/nx-plugin/src/bin/smoo-nx-test-clocks.ts"
           ]
         }
       },
@@ -186,8 +186,8 @@
         "inputs": [
           "{workspaceRoot}/tooling/checks/no-unbounded-wait.ts",
           "{workspaceRoot}/tooling/checks/no-unbounded-wait.fixtures.ts",
-          "{workspaceRoot}/packages/lmao/src/lib/errors/Deadline.ts",
-          "{workspaceRoot}/packages/lmao/src/lib/result.ts",
+          "{workspaceRoot}/packages/2-storage/lmao/src/lib/errors/Deadline.ts",
+          "{workspaceRoot}/packages/2-storage/lmao/src/lib/result.ts",
           "{workspaceRoot}/bun.lock",
           "{workspaceRoot}/patches/**/*",
           "!{workspaceRoot}/patches/**/*.md"
@@ -202,11 +202,11 @@
         "cache": true,
         "inputs": [
           "{workspaceRoot}/tooling/checks/lint-rules.fixtures.ts",
-          "{workspaceRoot}/packages/validation/src/bun/preload.ts",
+          "{workspaceRoot}/packages/1-base/validation/src/bun/preload.ts",
           "{workspaceRoot}/eslint.config.ts",
           "{workspaceRoot}/tooling/checks/no-unbounded-wait.ts",
           "{workspaceRoot}/tsconfig*.json",
-          "{workspaceRoot}/packages/cli/tsconfig*.json",
+          "{workspaceRoot}/packages/4-devtools/cli/tsconfig*.json",
           "{workspaceRoot}/tooling/tsconfig*.json",
           {
             "env": "SMOO_LINT_BUN"
@@ -214,7 +214,7 @@
           "{workspaceRoot}/bun.lock"
         ],
         "options": {
-          "command": "bun --preload ./packages/validation/src/bun/preload.ts tooling/checks/lint-rules.fixtures.ts",
+          "command": "bun --preload ./packages/1-base/validation/src/bun/preload.ts tooling/checks/lint-rules.fixtures.ts",
           "cwd": "{workspaceRoot}"
         }
       },
@@ -225,7 +225,7 @@
           "{workspaceRoot}/**/*"
         ],
         "options": {
-          "command": "bun packages/nx-plugin/src/bin/smoo-nx-forbidden-spellings.ts",
+          "command": "bun packages/4-devtools/nx-plugin/src/bin/smoo-nx-forbidden-spellings.ts",
           "cwd": "{workspaceRoot}"
         }
       },
@@ -284,9 +284,9 @@
         ],
         "inputs": [
           "{workspaceRoot}/**/*",
-          "{workspaceRoot}/packages/nx-plugin/runtime-input.sh",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/runtime-input.sh",
           {
-            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh sh -c 'for directory in packages/*/dist-test targets/*/dist-test tooling/dist-test; do if [ -d \"$directory\" ]; then echo \"$directory\"; fi; done'"
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh sh -c 'for directory in packages/*/*/dist-test targets/*/dist-test tooling/dist-test; do if [ -d \"$directory\" ]; then echo \"$directory\"; fi; done'"
           }
         ],
         "outputs": [],
@@ -294,7 +294,7 @@
           "command": "smoo monorepo check --warn",
           "cwd": "{workspaceRoot}"
         },
-        "//": "MONOREPO: the package conventions and managed-file drift that publish's 'Check managed monorepo files' step refuses on, run in the root lint where lands are judged instead of first at publish. It runs smoo from packages/cli/dist (tooling/smoo) and its project graph loads the Nx plugin from packages/nx-plugin/dist, so it depends on the tsc-js emit that writes each, whose ^*-js orders the emits they import: an emit Nx restores in the same graph replaces its dist, and a read meanwhile fails with ENOENT. Cached on the whole tree, which holds every manifest, lock and managed file it reads and every source those emits compile, so their outputs add nothing to the key, and on the gitignored dist-test directories it refuses, which no file input sees. The devenv release check asks the remote on every run, but a pushed release tag is permanent and Nx caches no failure, so a cached pass cannot outlive what it judged; it needs the remote reachable and fails rather than passes offline."
+        "//": "MONOREPO: the package conventions and managed-file drift that publish's 'Check managed monorepo files' step refuses on, run in the root lint where lands are judged instead of first at publish. It runs smoo from packages/4-devtools/cli/dist (tooling/smoo) and its project graph loads the Nx plugin from packages/4-devtools/nx-plugin/dist, so it depends on the tsc-js emit that writes each, whose ^*-js orders the emits they import: an emit Nx restores in the same graph replaces its dist, and a read meanwhile fails with ENOENT. Cached on the whole tree, which holds every manifest, lock and managed file it reads and every source those emits compile, so their outputs add nothing to the key, and on the gitignored dist-test directories it refuses, which no file input sees. The devenv release check asks the remote on every run, but a pushed release tag is permanent and Nx caches no failure, so a cached pass cannot outlive what it judged; it needs the remote reachable and fails rather than passes offline."
       },
       "local-registry": {
         "executor": "@nx/js:verdaccio",

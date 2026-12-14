@@ -156,11 +156,11 @@ are the same either way.
 
 ## 11. Behavioral acceptance
 
-`packages/money` tests cover, each fenced with the id of its section: the list's fields for USD, JPY, BHD, BTC, USDC and
-ETH and a publish run keeping a withdrawn entry and refusing a changed code, type, base scale or policy, a lowered
-`runtimeDecimals` and a `wide` turned off; a subset refusing an unknown code; amounts of two currencies, and of a union,
-failing to compile, and narrowing by `currency`; arithmetic staying a number while safe and widening exactly past 2^53;
-each refusal of `money`, `parseAmount` and the cell codec; every rounding mode with its remainder; `convertFx` turning
-1.00 USD at 0.92 into 0.92 EUR; `allocateProportional` summing to its total; `identityText` equal across a raised
-`runtimeDecimals`; the canonical variant for a base value, a large round ETH amount, a finer BTC amount after a raise,
-and a wide ETH amount; and a cell round trip for every variant.
+`packages/1-base/money` tests cover, each fenced with the id of its section: the list's fields for USD, JPY, BHD, BTC,
+USDC and ETH and a publish run keeping a withdrawn entry and refusing a changed code, type, base scale or policy, a
+lowered `runtimeDecimals` and a `wide` turned off; a subset refusing an unknown code; amounts of two currencies, and of
+a union, failing to compile, and narrowing by `currency`; arithmetic staying a number while safe and widening exactly
+past 2^53; each refusal of `money`, `parseAmount` and the cell codec; every rounding mode with its remainder;
+`convertFx` turning 1.00 USD at 0.92 into 0.92 EUR; `allocateProportional` summing to its total; `identityText` equal
+across a raised `runtimeDecimals`; the canonical variant for a base value, a large round ETH amount, a finer BTC amount
+after a raise, and a wide ETH amount; and a cell round trip for every variant.

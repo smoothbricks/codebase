@@ -32,7 +32,76 @@
         "verdaccio": "6.8.0",
       },
     },
-    "packages/arrow-builder": {
+    "packages/1-base/aspects": {
+      "name": "@smoothbricks/aspects",
+      "version": "0.1.0-next.0",
+      "dependencies": {
+        "@scriptc/types": "^0.4.17",
+      },
+    },
+    "packages/1-base/bitmosaic": {
+      "name": "@smoothbricks/bitmosaic",
+      "version": "0.0.0",
+    },
+    "packages/1-base/columine": {
+      "name": "@smoothbricks/columine",
+      "version": "0.4.2",
+      "devDependencies": {
+        "@smoothbricks/validation": "workspace:*",
+        "@uwdata/flechette": "^2.8.1",
+        "typescript": "^6.0.3",
+      },
+    },
+    "packages/1-base/duration": {
+      "name": "@smoothbricks/duration",
+      "version": "0.1.11",
+      "dependencies": {
+        "@smoothbricks/time": "workspace:*",
+        "tslib": "^2.9.1",
+      },
+      "devDependencies": {
+        "@smoothbricks/validation": "workspace:*",
+      },
+    },
+    "packages/1-base/money": {
+      "name": "@smoothbricks/money",
+      "version": "0.2.1",
+      "dependencies": {
+        "tslib": "^2.9.1",
+      },
+      "devDependencies": {
+        "@smoothbricks/validation": "workspace:*",
+        "typia": "15.5.0",
+      },
+      "peerDependencies": {
+        "typia": "15.5.0",
+      },
+      "optionalPeers": [
+        "typia",
+      ],
+    },
+    "packages/1-base/time": {
+      "name": "@smoothbricks/time",
+      "version": "0.2.1",
+      "dependencies": {
+        "tslib": "^2.9.1",
+      },
+      "devDependencies": {
+        "@smoothbricks/validation": "workspace:*",
+      },
+    },
+    "packages/1-base/validation": {
+      "name": "@smoothbricks/validation",
+      "version": "0.1.16",
+      "dependencies": {
+        "@ttsc/unplugin": "0.39.3",
+        "tslib": "^2.9.1",
+        "ttsc": "0.39.3",
+        "typescript": "^6.0.3",
+        "typia": "15.5.0",
+      },
+    },
+    "packages/2-storage/arrow-builder": {
       "name": "@smoothbricks/arrow-builder",
       "version": "0.2.1",
       "dependencies": {
@@ -47,14 +116,32 @@
         "mitata": "^1.0.34",
       },
     },
-    "packages/aspects": {
-      "name": "@smoothbricks/aspects",
-      "version": "0.1.0-next.0",
+    "packages/2-storage/lmao": {
+      "name": "@smoothbricks/lmao",
+      "version": "0.7.2",
       "dependencies": {
-        "@scriptc/types": "^0.4.17",
+        "@msgpack/msgpack": "^3.1.3",
+        "@neophi/sieve-cache": "^1.5.0",
+        "@smoothbricks/arrow-builder": "workspace:*",
+        "@smoothbricks/aspects": "workspace:*",
+        "@smoothbricks/validation": "workspace:*",
+        "@uwdata/flechette": "^2.8.1",
+        "tslib": "^2.9.1",
+        "typia": "15.5.0",
       },
+      "devDependencies": {
+        "fast-check": "^4.11.0",
+        "mitata": "^1.0.34",
+        "vitest": "^5.1.2",
+      },
+      "peerDependencies": {
+        "vitest": "^4.1.11 || ^5.0.0",
+      },
+      "optionalPeers": [
+        "vitest",
+      ],
     },
-    "packages/bend-emit": {
+    "packages/3-compiler/bend-emit": {
       "name": "@smoothbricks/bend-emit",
       "version": "0.0.7",
       "bin": {
@@ -64,11 +151,21 @@
         "typescript": "^6.0.3",
       },
     },
-    "packages/bitmosaic": {
-      "name": "@smoothbricks/bitmosaic",
-      "version": "0.0.0",
+    "packages/3-compiler/lmao-ttsc": {
+      "name": "@smoothbricks/lmao-ttsc",
+      "version": "0.1.21",
+      "dependencies": {
+        "@ttsc/unplugin": "0.39.3",
+        "ttsc": "0.39.3",
+        "typescript": "^6.0.3",
+      },
+      "devDependencies": {
+        "@smoothbricks/lmao": "workspace:*",
+        "@smoothbricks/validation": "workspace:*",
+        "mitata": "^1.0.34",
+      },
     },
-    "packages/build-inputs": {
+    "packages/4-devtools/build-inputs": {
       "name": "@smoothbricks/build-inputs",
       "version": "0.0.5",
       "bin": {
@@ -81,7 +178,7 @@
         "@smoothbricks/cargo-retain": "workspace:*",
       },
     },
-    "packages/cargo-retain": {
+    "packages/4-devtools/cargo-retain": {
       "name": "@smoothbricks/cargo-retain",
       "version": "0.0.4",
       "bin": {
@@ -95,7 +192,7 @@
         "@smoothbricks/validation": "workspace:*",
       },
     },
-    "packages/cli": {
+    "packages/4-devtools/cli": {
       "name": "@smoothbricks/cli",
       "version": "0.13.27",
       "bin": {
@@ -121,47 +218,7 @@
         "fast-check": "^4.11.0",
       },
     },
-    "packages/columine": {
-      "name": "@smoothbricks/columine",
-      "version": "0.4.2",
-      "devDependencies": {
-        "@smoothbricks/validation": "workspace:*",
-        "@uwdata/flechette": "^2.8.1",
-        "typescript": "^6.0.3",
-      },
-    },
-    "packages/cowshed": {
-      "name": "@smoothbricks/cowshed",
-      "version": "0.5.5",
-      "bin": {
-        "cowshed": "./bin/cowshed",
-      },
-      "dependencies": {
-        "@smoothbricks/nx-cache-server": "workspace:*",
-        "typia": "15.5.0",
-      },
-      "devDependencies": {
-        "@napi-rs/cli": "3.7.3",
-        "@smoothbricks/bend-emit": "workspace:*",
-        "@smoothbricks/lmao": "workspace:*",
-        "@smoothbricks/validation": "workspace:*",
-        "@types/node": "catalog:",
-        "nx": "24.1.1",
-        "typescript": "^6.0.3",
-      },
-    },
-    "packages/duration": {
-      "name": "@smoothbricks/duration",
-      "version": "0.1.11",
-      "dependencies": {
-        "@smoothbricks/time": "workspace:*",
-        "tslib": "^2.9.1",
-      },
-      "devDependencies": {
-        "@smoothbricks/validation": "workspace:*",
-      },
-    },
-    "packages/eslint-stdout": {
+    "packages/4-devtools/eslint-stdout": {
       "name": "eslint-stdout",
       "version": "1.1.6-next.0",
       "bin": {
@@ -174,7 +231,7 @@
         "eslint": ">=5.0.0",
       },
     },
-    "packages/failure-summary": {
+    "packages/4-devtools/failure-summary": {
       "name": "@smoothbricks/failure-summary",
       "version": "0.0.2",
       "bin": {
@@ -184,54 +241,7 @@
         "tslib": "^2.9.1",
       },
     },
-    "packages/lmao": {
-      "name": "@smoothbricks/lmao",
-      "version": "0.7.2",
-      "dependencies": {
-        "@msgpack/msgpack": "^3.1.3",
-        "@neophi/sieve-cache": "^1.5.0",
-        "@smoothbricks/arrow-builder": "workspace:*",
-        "@smoothbricks/aspects": "workspace:*",
-        "@smoothbricks/validation": "workspace:*",
-        "@uwdata/flechette": "^2.8.1",
-        "tslib": "^2.9.1",
-        "typia": "15.5.0",
-      },
-      "devDependencies": {
-        "fast-check": "^4.11.0",
-        "mitata": "^1.0.34",
-        "vitest": "^5.1.2",
-      },
-      "peerDependencies": {
-        "vitest": "^4.1.11 || ^5.0.0",
-      },
-      "optionalPeers": [
-        "vitest",
-      ],
-    },
-    "packages/lmao-expo-benchmark": {
-      "name": "@smoothbricks/lmao-expo-benchmark",
-      "version": "0.0.0",
-      "dependencies": {
-        "@expo/metro-runtime": "57.0.3",
-        "@smoothbricks/lmao": "workspace:*",
-        "expo": "57.0.4",
-        "fast-text-encoding": "1.0.6",
-        "react": "^19.3.1",
-        "react-dom": "^19.3.1",
-        "react-native": "0.86.0",
-        "react-native-get-random-values": "2.0.0",
-        "react-native-web": "0.21.2",
-      },
-      "devDependencies": {
-        "@smoothbricks/lmao-ttsc": "workspace:*",
-        "@ttsc/metro": "0.39.3",
-        "@types/react": "^19.3.3",
-        "ttsc": "0.39.3",
-        "typescript": "^6.0.3",
-      },
-    },
-    "packages/lmao-inspector": {
+    "packages/4-devtools/lmao-inspector": {
       "name": "@smoothbricks/lmao-inspector",
       "version": "0.1.21",
       "dependencies": {
@@ -248,38 +258,7 @@
         "tamagui": ">=2.0.0-rc.0",
       },
     },
-    "packages/lmao-ttsc": {
-      "name": "@smoothbricks/lmao-ttsc",
-      "version": "0.1.21",
-      "dependencies": {
-        "@ttsc/unplugin": "0.39.3",
-        "ttsc": "0.39.3",
-        "typescript": "^6.0.3",
-      },
-      "devDependencies": {
-        "@smoothbricks/lmao": "workspace:*",
-        "@smoothbricks/validation": "workspace:*",
-        "mitata": "^1.0.34",
-      },
-    },
-    "packages/money": {
-      "name": "@smoothbricks/money",
-      "version": "0.2.1",
-      "dependencies": {
-        "tslib": "^2.9.1",
-      },
-      "devDependencies": {
-        "@smoothbricks/validation": "workspace:*",
-        "typia": "15.5.0",
-      },
-      "peerDependencies": {
-        "typia": "15.5.0",
-      },
-      "optionalPeers": [
-        "typia",
-      ],
-    },
-    "packages/nextest-extract": {
+    "packages/4-devtools/nextest-extract": {
       "name": "@smoothbricks/nextest-extract",
       "version": "0.0.3",
       "bin": {
@@ -292,14 +271,14 @@
         "@smoothbricks/cargo-retain": "workspace:*",
       },
     },
-    "packages/nx-23.2.1": {
+    "packages/4-devtools/nx-23.2.1": {
       "name": "@smoothbricks/nx-23.2.1",
       "version": "0.0.0",
       "devDependencies": {
         "nx-23.2.1": "npm:nx@23.2.1",
       },
     },
-    "packages/nx-cache-server": {
+    "packages/4-devtools/nx-cache-server": {
       "name": "@smoothbricks/nx-cache-server",
       "version": "0.1.5",
       "bin": {
@@ -313,7 +292,7 @@
         "typia": "15.5.0",
       },
     },
-    "packages/nx-plugin": {
+    "packages/4-devtools/nx-plugin": {
       "name": "@smoothbricks/nx-plugin",
       "version": "0.7.25",
       "bin": {
@@ -341,6 +320,7 @@
         "smoo-nx-runtime-inputs": "./dist/bin/smoo-nx-runtime-inputs.js",
         "smoo-nx-tidy-patterns": "./dist/bin/smoo-nx-tidy-patterns.js",
         "smoo-nx-tsconfig-inputs": "./dist/bin/smoo-nx-tsconfig-inputs.js",
+        "smoo-nx-platform-test-runner": "./dist/bin/smoo-nx-platform-test-runner.js",
       },
       "dependencies": {
         "@nx/js": "24.1.1",
@@ -363,7 +343,69 @@
         "fast-check": "^4.11.0",
       },
     },
-    "packages/opencode-entangled": {
+    "packages/4-devtools/procinfo": {
+      "name": "@smoothbricks/procinfo",
+      "version": "0.1.2-0",
+      "devDependencies": {
+        "@napi-rs/cli": "3.7.3",
+        "@types/node": "catalog:",
+      },
+    },
+    "packages/5-engine/statebus-core": {
+      "name": "@smoothbricks/statebus-core",
+      "version": "0.1.9",
+      "dependencies": {
+        "@tldraw/state": "^3.15.5",
+        "tslib": "^2.9.1",
+      },
+      "devDependencies": {
+        "mitata": "^1.0.34",
+        "typescript": "^6.0.3",
+      },
+    },
+    "packages/5-engine/statebus-data-loader": {
+      "name": "@smoothbricks/statebus-data-loader",
+      "version": "0.1.5",
+      "dependencies": {
+        "@smoothbricks/statebus-core": "workspace:*",
+        "tslib": "^2.9.1",
+      },
+      "devDependencies": {
+        "fast-check": "^4.11.0",
+      },
+    },
+    "packages/5-engine/statebus-navigation-core": {
+      "name": "@smoothbricks/statebus-navigation-core",
+      "version": "0.1.2",
+      "dependencies": {
+        "tslib": "^2.9.1",
+      },
+      "devDependencies": {
+        "@smoothbricks/statebus-core": "workspace:*",
+        "fast-check": "^4.11.0",
+      },
+    },
+    "packages/6-platform/cowshed": {
+      "name": "@smoothbricks/cowshed",
+      "version": "0.5.5",
+      "bin": {
+        "cowshed": "./bin/cowshed",
+      },
+      "dependencies": {
+        "@smoothbricks/nx-cache-server": "workspace:*",
+        "typia": "15.5.0",
+      },
+      "devDependencies": {
+        "@napi-rs/cli": "3.7.3",
+        "@smoothbricks/bend-emit": "workspace:*",
+        "@smoothbricks/lmao": "workspace:*",
+        "@smoothbricks/validation": "workspace:*",
+        "@types/node": "catalog:",
+        "nx": "24.1.1",
+        "typescript": "^6.0.3",
+      },
+    },
+    "packages/7-adapter/opencode-entangled": {
       "name": "@smoothbricks/opencode-entangled",
       "version": "0.1.12",
       "dependencies": {
@@ -376,38 +418,7 @@
         "typescript": "^6.0.3",
       },
     },
-    "packages/procinfo": {
-      "name": "@smoothbricks/procinfo",
-      "version": "0.1.2-0",
-      "devDependencies": {
-        "@napi-rs/cli": "3.7.3",
-        "@types/node": "catalog:",
-      },
-    },
-    "packages/statebus-core": {
-      "name": "@smoothbricks/statebus-core",
-      "version": "0.1.9",
-      "dependencies": {
-        "@tldraw/state": "^3.15.5",
-        "tslib": "^2.9.1",
-      },
-      "devDependencies": {
-        "mitata": "^1.0.34",
-        "typescript": "^6.0.3",
-      },
-    },
-    "packages/statebus-data-loader": {
-      "name": "@smoothbricks/statebus-data-loader",
-      "version": "0.1.5",
-      "dependencies": {
-        "@smoothbricks/statebus-core": "workspace:*",
-        "tslib": "^2.9.1",
-      },
-      "devDependencies": {
-        "fast-check": "^4.11.0",
-      },
-    },
-    "packages/statebus-navigation-browser": {
+    "packages/7-adapter/statebus-navigation-browser": {
       "name": "@smoothbricks/statebus-navigation-browser",
       "version": "0.1.3",
       "dependencies": {
@@ -425,18 +436,7 @@
         "react-dom": "^19.3.1",
       },
     },
-    "packages/statebus-navigation-core": {
-      "name": "@smoothbricks/statebus-navigation-core",
-      "version": "0.1.2",
-      "dependencies": {
-        "tslib": "^2.9.1",
-      },
-      "devDependencies": {
-        "@smoothbricks/statebus-core": "workspace:*",
-        "fast-check": "^4.11.0",
-      },
-    },
-    "packages/statebus-react": {
+    "packages/7-adapter/statebus-react": {
       "name": "@smoothbricks/statebus-react",
       "version": "0.1.9",
       "dependencies": {
@@ -456,7 +456,7 @@
         "react": ">=18.0.0",
       },
     },
-    "packages/statebus-tanstack-query": {
+    "packages/7-adapter/statebus-tanstack-query": {
       "name": "@smoothbricks/statebus-tanstack-query",
       "version": "0.1.5",
       "dependencies": {
@@ -472,25 +472,26 @@
         "@tanstack/query-core": "^5.108.7",
       },
     },
-    "packages/time": {
-      "name": "@smoothbricks/time",
-      "version": "0.2.1",
+    "packages/9-verification/lmao-expo-benchmark": {
+      "name": "@smoothbricks/lmao-expo-benchmark",
+      "version": "0.0.0",
       "dependencies": {
-        "tslib": "^2.9.1",
+        "@expo/metro-runtime": "57.0.3",
+        "@smoothbricks/lmao": "workspace:*",
+        "expo": "57.0.4",
+        "fast-text-encoding": "1.0.6",
+        "react": "^19.3.1",
+        "react-dom": "^19.3.1",
+        "react-native": "0.86.0",
+        "react-native-get-random-values": "2.0.0",
+        "react-native-web": "0.21.2",
       },
       "devDependencies": {
-        "@smoothbricks/validation": "workspace:*",
-      },
-    },
-    "packages/validation": {
-      "name": "@smoothbricks/validation",
-      "version": "0.1.16",
-      "dependencies": {
-        "@ttsc/unplugin": "0.39.3",
-        "tslib": "^2.9.1",
+        "@smoothbricks/lmao-ttsc": "workspace:*",
+        "@ttsc/metro": "0.39.3",
+        "@types/react": "^19.3.3",
         "ttsc": "0.39.3",
         "typescript": "^6.0.3",
-        "typia": "15.5.0",
       },
     },
     "targets/lmao-docs": {
@@ -1838,67 +1839,67 @@
 
     "@sinonjs/fake-timers": ["@sinonjs/fake-timers@15.4.0", "", { "dependencies": { "@sinonjs/commons": "^3.0.1" } }, "sha512-DsG+8/LscQIQg68J6Ef3dv10u6nVyetYn923s3/sus5eaGfTo1of5WMZSLf0UJc9KDuKPilPH0UDJCjvNbDNCA=="],
 
-    "@smoothbricks/arrow-builder": ["@smoothbricks/arrow-builder@workspace:packages/arrow-builder"],
+    "@smoothbricks/arrow-builder": ["@smoothbricks/arrow-builder@workspace:packages/2-storage/arrow-builder"],
 
-    "@smoothbricks/aspects": ["@smoothbricks/aspects@workspace:packages/aspects"],
+    "@smoothbricks/aspects": ["@smoothbricks/aspects@workspace:packages/1-base/aspects"],
 
-    "@smoothbricks/bend-emit": ["@smoothbricks/bend-emit@workspace:packages/bend-emit"],
+    "@smoothbricks/bend-emit": ["@smoothbricks/bend-emit@workspace:packages/3-compiler/bend-emit"],
 
-    "@smoothbricks/bitmosaic": ["@smoothbricks/bitmosaic@workspace:packages/bitmosaic"],
+    "@smoothbricks/bitmosaic": ["@smoothbricks/bitmosaic@workspace:packages/1-base/bitmosaic"],
 
-    "@smoothbricks/build-inputs": ["@smoothbricks/build-inputs@workspace:packages/build-inputs"],
+    "@smoothbricks/build-inputs": ["@smoothbricks/build-inputs@workspace:packages/4-devtools/build-inputs"],
 
-    "@smoothbricks/cargo-retain": ["@smoothbricks/cargo-retain@workspace:packages/cargo-retain"],
+    "@smoothbricks/cargo-retain": ["@smoothbricks/cargo-retain@workspace:packages/4-devtools/cargo-retain"],
 
-    "@smoothbricks/cli": ["@smoothbricks/cli@workspace:packages/cli"],
+    "@smoothbricks/cli": ["@smoothbricks/cli@workspace:packages/4-devtools/cli"],
 
-    "@smoothbricks/columine": ["@smoothbricks/columine@workspace:packages/columine"],
+    "@smoothbricks/columine": ["@smoothbricks/columine@workspace:packages/1-base/columine"],
 
-    "@smoothbricks/cowshed": ["@smoothbricks/cowshed@workspace:packages/cowshed"],
+    "@smoothbricks/cowshed": ["@smoothbricks/cowshed@workspace:packages/6-platform/cowshed"],
 
-    "@smoothbricks/duration": ["@smoothbricks/duration@workspace:packages/duration"],
+    "@smoothbricks/duration": ["@smoothbricks/duration@workspace:packages/1-base/duration"],
 
-    "@smoothbricks/failure-summary": ["@smoothbricks/failure-summary@workspace:packages/failure-summary"],
+    "@smoothbricks/failure-summary": ["@smoothbricks/failure-summary@workspace:packages/4-devtools/failure-summary"],
 
-    "@smoothbricks/lmao": ["@smoothbricks/lmao@workspace:packages/lmao"],
+    "@smoothbricks/lmao": ["@smoothbricks/lmao@workspace:packages/2-storage/lmao"],
 
-    "@smoothbricks/lmao-expo-benchmark": ["@smoothbricks/lmao-expo-benchmark@workspace:packages/lmao-expo-benchmark"],
+    "@smoothbricks/lmao-expo-benchmark": ["@smoothbricks/lmao-expo-benchmark@workspace:packages/9-verification/lmao-expo-benchmark"],
 
-    "@smoothbricks/lmao-inspector": ["@smoothbricks/lmao-inspector@workspace:packages/lmao-inspector"],
+    "@smoothbricks/lmao-inspector": ["@smoothbricks/lmao-inspector@workspace:packages/4-devtools/lmao-inspector"],
 
-    "@smoothbricks/lmao-ttsc": ["@smoothbricks/lmao-ttsc@workspace:packages/lmao-ttsc"],
+    "@smoothbricks/lmao-ttsc": ["@smoothbricks/lmao-ttsc@workspace:packages/3-compiler/lmao-ttsc"],
 
-    "@smoothbricks/money": ["@smoothbricks/money@workspace:packages/money"],
+    "@smoothbricks/money": ["@smoothbricks/money@workspace:packages/1-base/money"],
 
-    "@smoothbricks/nextest-extract": ["@smoothbricks/nextest-extract@workspace:packages/nextest-extract"],
+    "@smoothbricks/nextest-extract": ["@smoothbricks/nextest-extract@workspace:packages/4-devtools/nextest-extract"],
 
-    "@smoothbricks/nx-23.2.1": ["@smoothbricks/nx-23.2.1@workspace:packages/nx-23.2.1"],
+    "@smoothbricks/nx-23.2.1": ["@smoothbricks/nx-23.2.1@workspace:packages/4-devtools/nx-23.2.1"],
 
-    "@smoothbricks/nx-cache-server": ["@smoothbricks/nx-cache-server@workspace:packages/nx-cache-server"],
+    "@smoothbricks/nx-cache-server": ["@smoothbricks/nx-cache-server@workspace:packages/4-devtools/nx-cache-server"],
 
-    "@smoothbricks/nx-plugin": ["@smoothbricks/nx-plugin@workspace:packages/nx-plugin"],
+    "@smoothbricks/nx-plugin": ["@smoothbricks/nx-plugin@workspace:packages/4-devtools/nx-plugin"],
 
-    "@smoothbricks/opencode-entangled": ["@smoothbricks/opencode-entangled@workspace:packages/opencode-entangled"],
+    "@smoothbricks/opencode-entangled": ["@smoothbricks/opencode-entangled@workspace:packages/7-adapter/opencode-entangled"],
 
-    "@smoothbricks/procinfo": ["@smoothbricks/procinfo@workspace:packages/procinfo"],
+    "@smoothbricks/procinfo": ["@smoothbricks/procinfo@workspace:packages/4-devtools/procinfo"],
 
-    "@smoothbricks/statebus-core": ["@smoothbricks/statebus-core@workspace:packages/statebus-core"],
+    "@smoothbricks/statebus-core": ["@smoothbricks/statebus-core@workspace:packages/5-engine/statebus-core"],
 
-    "@smoothbricks/statebus-data-loader": ["@smoothbricks/statebus-data-loader@workspace:packages/statebus-data-loader"],
+    "@smoothbricks/statebus-data-loader": ["@smoothbricks/statebus-data-loader@workspace:packages/5-engine/statebus-data-loader"],
 
-    "@smoothbricks/statebus-navigation-browser": ["@smoothbricks/statebus-navigation-browser@workspace:packages/statebus-navigation-browser"],
+    "@smoothbricks/statebus-navigation-browser": ["@smoothbricks/statebus-navigation-browser@workspace:packages/7-adapter/statebus-navigation-browser"],
 
-    "@smoothbricks/statebus-navigation-core": ["@smoothbricks/statebus-navigation-core@workspace:packages/statebus-navigation-core"],
+    "@smoothbricks/statebus-navigation-core": ["@smoothbricks/statebus-navigation-core@workspace:packages/5-engine/statebus-navigation-core"],
 
-    "@smoothbricks/statebus-react": ["@smoothbricks/statebus-react@workspace:packages/statebus-react"],
+    "@smoothbricks/statebus-react": ["@smoothbricks/statebus-react@workspace:packages/7-adapter/statebus-react"],
 
-    "@smoothbricks/statebus-tanstack-query": ["@smoothbricks/statebus-tanstack-query@workspace:packages/statebus-tanstack-query"],
+    "@smoothbricks/statebus-tanstack-query": ["@smoothbricks/statebus-tanstack-query@workspace:packages/7-adapter/statebus-tanstack-query"],
 
-    "@smoothbricks/time": ["@smoothbricks/time@workspace:packages/time"],
+    "@smoothbricks/time": ["@smoothbricks/time@workspace:packages/1-base/time"],
 
     "@smoothbricks/tooling": ["@smoothbricks/tooling@workspace:tooling"],
 
-    "@smoothbricks/validation": ["@smoothbricks/validation@workspace:packages/validation"],
+    "@smoothbricks/validation": ["@smoothbricks/validation@workspace:packages/1-base/validation"],
 
     "@solid-primitives/event-listener": ["@solid-primitives/event-listener@2.4.8", "", { "dependencies": { "@solid-primitives/utils": "^6.4.3" }, "peerDependencies": { "solid-js": "^1.6.12" } }, "sha512-t+OuPMGShvq8t7awSbDZ4IpwT/R/i/yQqGsM7ONaPb1H0D86c+MxZyP1vZyc/A3lJK+PE+ZndG8D5vSjnT7/vw=="],
 
@@ -3004,7 +3005,7 @@
 
     "eslint-scope": ["eslint-scope@8.4.0", "", { "dependencies": { "esrecurse": "^4.3.0", "estraverse": "^5.2.0" } }, "sha512-sNXOfKCn74rt8RICKMvJS7XKV/Xk9kA7DyJr8mJik3S7Cwgy3qlkkmyS2uQB3jiJg6VNdZd/pDBJu0nvG2NlTg=="],
 
-    "eslint-stdout": ["eslint-stdout@workspace:packages/eslint-stdout"],
+    "eslint-stdout": ["eslint-stdout@workspace:packages/4-devtools/eslint-stdout"],
 
     "eslint-visitor-keys": ["eslint-visitor-keys@4.2.1", "", {}, "sha512-Uhdk5sfqcee/9H/rCOJikYz67o0a2Tw2hGRPOG2Y1R2dg7brRe1uG0yaNQDHu+TO/uQPF/5eCapvYSmHUjt7JQ=="],
 

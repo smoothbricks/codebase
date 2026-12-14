@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [dependencies]
-v1 = { package = "bitmosaic", path = "../../../../../packages/bitmosaic/crates/bitmosaic" }
+v1 = { package = "bitmosaic", path = "../../../../../packages/1-base/bitmosaic/crates/bitmosaic" }
 # With the feature `small-forms`: an implementation of small forms to measure beside the repository's crate.
 # small = { package = "bitmosaic", path = "/path/to/that/crate" }
 

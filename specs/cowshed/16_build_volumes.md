@@ -1131,13 +1131,13 @@ unit's export.
       fast-forward: the index's tracked files (`git ls-files --cached`) and every regular file on disk that a declared
       Nx output names, for every target and configuration of the landing checkout's resolved graph, fallback outputs
       included, whether or not a run selected the task (the plugin's `existingOutputFiles`,
-      `packages/nx-plugin/README.md`, "Cowshed Build-State Output Policy"). A root whose package graph does not resolve
-      `@smoothbricks/nx-plugin` has no policy naming its outputs, so only its tracked files are reconciled and stderr
-      says so, while any other failure to enumerate them, a plugin present but throwing or missing a module of its own
-      included, refuses the land before the fast-forward, with the target unmoved. The enumeration runs as a read-write
-      job of the landing workspace, in the shell its other jobs activated (`11_shell.md`, "Shell activation and process
-      reuse"). Read-only jobs can reuse that same verified activation with their private environment paths rebound, but
-      never evaluate on a miss: they require one read-write entry first.
+      `packages/4-devtools/nx-plugin/README.md`, "Cowshed Build-State Output Policy"). A root whose package graph does
+      not resolve `@smoothbricks/nx-plugin` has no policy naming its outputs, so only its tracked files are reconciled
+      and stderr says so, while any other failure to enumerate them, a plugin present but throwing or missing a module
+      of its own included, refuses the land before the fast-forward, with the target unmoved. The enumeration runs as a
+      read-write job of the landing workspace, in the shell its other jobs activated (`11_shell.md`, "Shell activation
+      and process reuse"). Read-only jobs can reuse that same verified activation with their private environment paths
+      rebound, but never evaluate on a miss: they require one read-write entry first.
       <a id="smoo/cowshed!n/land-helper-runtime"></a>Its runtime is the one the workspace's other jobs reach, chosen as
       the Nx daemon's `node` is (`04_sandbox.md`, the Nx daemon keeper): in a shed whose shell is activated, `node`, the
       one that shell declares; in one without, the first executable `node` on the job's bootstrap PATH, else its `bun`,
@@ -1527,11 +1527,11 @@ seed the lane base already had and builds the folded delta incrementally, as an 
   own collection (checkout gone, `target.max_age`, `target.max_size`, store budget; 03_caches.md, "mbx"). A detached
   shed whose mount path is absent may look gone to mbx, so its managed target can be collected while the shed exists;
   its next build restores from the store [INFERENCE: mbx's "checkout is gone" test is path existence; Open questions].
-  The Nx plugin's Cargo retention and its post-run purge (`packages/nx-plugin/README.md`, "Cargo Workspace Layouts") do
-  not run in a project with the mbx capability: mbx collects unused units and whole managed targets itself (unused units
-  only where the volume records access times; Open questions, "`noatime`"), and a second collector over the same
-  directory would only add work (measured: a post-run purge of 73 superseded generations outran a host gate's 10-minute
-  bound). Without mbx, Cargo does not bound its target directory: it keeps every unit generation a later build
+  The Nx plugin's Cargo retention and its post-run purge (`packages/4-devtools/nx-plugin/README.md`, "Cargo Workspace
+  Layouts") do not run in a project with the mbx capability: mbx collects unused units and whole managed targets itself
+  (unused units only where the volume records access times; Open questions, "`noatime`"), and a second collector over
+  the same directory would only add work (measured: a post-run purge of 73 superseded generations outran a host gate's
+  10-minute bound). Without mbx, Cargo does not bound its target directory: it keeps every unit generation a later build
   superseded, and rustc keeps every split-debuginfo object set it writes (rust-lang/rust#161824), so a Rust project
   without mbx keeps the Nx plugin's Cargo retention, which reclaims superseded generations after each run that built;
   cowshed does not prune target directories.
@@ -1544,7 +1544,7 @@ Each rule states what is enforced and why. Each has an enforcing test or check; 
 
 ### Read-only cache-reuse advisor
 
-`node packages/cowshed/bin/cache-advisor.cjs --workspace <checkout> --main <main-checkout> -- [bun] nx run-many <args>`
+`node packages/6-platform/cowshed/bin/cache-advisor.cjs --workspace <checkout> --main <main-checkout> -- [bun] nx run-many <args>`
 advises an operator before a gate; it never rebases, restores outputs, replaces or deletes an image. It accepts an
 explicit `run-many` argv, including project selection, configuration and task overrides, not shell text or
 package-script indirection. It runs in the workspace's ordinary activated toolchain environment. Its one JSON report is
@@ -1632,10 +1632,10 @@ fallback for genuine incapacity (no usable Nx cache, no weightable selected task
 not merely an unresolved key. The advisor does not implement the space policy or adopt an image. Probe wall time and
 graph/hash-pass wall time are reported separately.
 
-- **Enforced by**: `packages/cowshed/scripts/cache-advisor.test.cjs`, using real stock Nx and a running fixture daemon,
-  asymmetric cache entries, cloned histories and a deferred dependency-output task. Candidate state bytes and
-  `task_details` counts stay unchanged, the daemon's pid and record survive, the mean and totals match known samples,
-  and a runtime descendant cannot write the fixture source.
+- **Enforced by**: `packages/6-platform/cowshed/scripts/cache-advisor.test.cjs`, using real stock Nx and a running
+  fixture daemon, asymmetric cache entries, cloned histories and a deferred dependency-output task. Candidate state
+  bytes and `task_details` counts stay unchanged, the daemon's pid and record survive, the mean and totals match known
+  samples, and a runtime descendant cannot write the fixture source.
 
 ### Every checkout has exactly one Nx state
 
@@ -1699,8 +1699,8 @@ map, and the probe's bookkeeping must not reach either candidate image.
   daemon, not to the workspace, so the carried Nx patch tags a lost connection `daemonLost`: the command continues
   without a daemon for its own process, and the next client starts or dials one (`patches/README.md`, "A lost daemon
   ends the command").
-  - **Enforced by**: `packages/nx-plugin/src/nx-daemon-validity.test.ts`, "leaves the next client its daemon once a
-    daemon is lost under a project-graph request".
+  - **Enforced by**: `packages/4-devtools/nx-plugin/src/nx-daemon-validity.test.ts`, "leaves the next client its daemon
+    once a daemon is lost under a project-graph request".
 - The keeper runs the checkout's installed Nx foreground server as one admitted background job. Its original job
   birth/group is the only ledger ownership proof; a daemon record never enrolls a new process. That maintenance job is
   excluded from user-activity and idle checks, while quiescence and retirement stop and wait for it through the ordinary
@@ -1727,12 +1727,12 @@ map, and the probe's bookkeeping must not reach either candidate image.
   is seen as the stream delivers it; one the stream drops is in the next command's walk. Linux inotify has no daemon
   between the kernel and the watcher that can stop serving it, so there the daemon only settles its watch, and an
   overflow is Nx 24's own rescan. (`patches/README.md`, "A stopped watcher stream is never served from".)
-  - **Enforced by**: `packages/nx-plugin/src/nx-daemon-watch-stream-host.test.ts` (`nx-plugin:test-host`).
+  - **Enforced by**: `packages/4-devtools/nx-plugin/src/nx-daemon-watch-stream-host.test.ts` (`nx-plugin:test-host`).
 - An isolated plugin's full file-index read uses the index of its graph host. A daemon keeps one watched index; a CLI
   building the graph itself already publishes its index for workers. A kept worker reads that publication again only
   when its indexed files change. An old snapshot cannot answer for a missing current index, even when a newly tracked
   file was not in the previous one. Worker reads neither start another watcher nor widen a task's declared inputs.
-  - **Enforced by**: `packages/nx-plugin/src/nx-daemon-validity.test.ts`.
+  - **Enforced by**: `packages/4-devtools/nx-plugin/src/nx-daemon-validity.test.ts`.
 - **Accepted property**: an Nx client sends its whole environment to the daemon in every message
   (`daemon/client/client.js` `getDaemonEnv`), and the daemon applies it to its own `process.env`
   (`daemon/server/handle-client-env.js`). In a workspace whose daemon runs inside the sandbox, a host client's
@@ -1744,8 +1744,8 @@ map, and the probe's bookkeeping must not reach either candidate image.
   global configuration, for one) then fails there, and Nx 24.0.6 would hash the failure's text as the key. 04_sandbox.md
   states the contract that keeps one tree's key identical from every client: inputs are hermetic, and every input runs
   through `@smoothbricks/nx-plugin`'s `runtime-input.sh`, which makes a failed input an Nx error.
-  - **Enforced by**: `packages/nx-plugin/src/runtime-input.test.ts`, which plants a failing input through real Nx, with
-    and without the daemon, and refuses a runtime input in this repository that bypasses the wrapper.
+  - **Enforced by**: `packages/4-devtools/nx-plugin/src/runtime-input.test.ts`, which plants a failing input through
+    real Nx, with and without the daemon, and refuses a runtime input in this repository that bypasses the wrapper.
     - **Runtime inputs run only declared programs.** Nx hashes on a developer's Mac, on a NixOS runner and in the
       sandbox; only devenv's Nix profile and the checkout's own programs are the same in all three, with `/bin/sh` and
       `/usr/bin/env`, which NixOS keeps. A host-shipped program such as macOS's `shasum` (Perl, not coreutils) hashes on
@@ -1753,11 +1753,11 @@ map, and the probe's bookkeeping must not reach either candidate image.
       `invalid utf-8 sequence of 1 bytes from index 0`; the carried Nx patch adds the tasks it was hashing and their
       runtime inputs. `smoo github-ci` prints the reports runtime-input.sh retained after a failed Nx run, which name
       the failed command and its cause.
-  - **Enforced by**: `packages/nx-plugin/src/runtime-input.test.ts`, which judges this repository's declared runtime
-    inputs on the PATH `tooling/direnv/repo-path` declares (no `/usr/bin` or `/bin`) and refuses a program found outside
-    `/nix`, the checkout and the home, one nothing provides, and one only a workspace package's build output provides
-    through `node_modules/.bin` (`hostPrograms`, `@smoothbricks/nx-plugin/runtime-input-policy`), and reads a planted
-    failure's report back after real Nx refuses it with an error naming the task and its runtime input.
+  - **Enforced by**: `packages/4-devtools/nx-plugin/src/runtime-input.test.ts`, which judges this repository's declared
+    runtime inputs on the PATH `tooling/direnv/repo-path` declares (no `/usr/bin` or `/bin`) and refuses a program found
+    outside `/nix`, the checkout and the home, one nothing provides, and one only a workspace package's build output
+    provides through `node_modules/.bin` (`hostPrograms`, `@smoothbricks/nx-plugin/runtime-input-policy`), and reads a
+    planted failure's report back after real Nx refuses it with an error naming the task and its runtime input.
 
 ### One Cargo environment on every path
 
@@ -1800,7 +1800,7 @@ Concretely:
   (`tooling/direnv/compiler-variables.sh`), so a host shell, `direnv exec`, a sandboxed job's shell and the land's pure
   shell agree. A host-gate job runs its argv in exactly its caller's environment, so its Cargo is the checkout's only
   through that shell: its caller is the shell, or its argv enters it, as the land's `direnv exec <checkout>` does.
-  - **Enforced by**: `packages/cli/src/monorepo/compiler-variables.test.ts`; and the land. Before gating,
+  - **Enforced by**: `packages/4-devtools/cli/src/monorepo/compiler-variables.test.ts`; and the land. Before gating,
     `tooling/land-host.sh` compares the shed's dev-profile build-script records with what Cargo sees in the gate's
     shell, the shell main's seed is built in, and names each variable they disagree on, its recorded and current values
     and the packages whose scripts read it (`@smoothbricks/nx-plugin/cargo-build-script-env`, which a real Cargo build
@@ -1844,13 +1844,13 @@ Concretely:
   own target directory.
 - **Every use of a unit is recorded.** `CARGO_UNSTABLE_MTIME_ON_USE=true` (`-Zmtime-on-use`) makes a build stamp the
   fingerprint hash file of every unit it uses, `Fresh` ones included. Cargo output retention
-  (`packages/nx-plugin/README.md`, "Cargo Workspace Layouts") reads that stamp as the unit's last use; without it a
-  unit's last use is its last compile, and a unit that a branch switch keeps reusing looks as old as its build. The
-  Cargo capability owns it for every job of a Cargo project, so a caller's value never turns it off, and the workspace
-  environment cowshed provides exports it for host shells. Measured on a two-crate workspace: the unit directory names
-  and every fingerprint byte are those of a build without it, a build with it and one without are each `Fresh` over the
-  other's units, and a no-op `cargo build -p a` stamps `a`'s hash file and not an unrelated unit's. Stable Cargo (1.95.0
-  and 1.97.0) ignores the variable without a warning, so it is exported unconditionally.
+  (`packages/4-devtools/nx-plugin/README.md`, "Cargo Workspace Layouts") reads that stamp as the unit's last use;
+  without it a unit's last use is its last compile, and a unit that a branch switch keeps reusing looks as old as its
+  build. The Cargo capability owns it for every job of a Cargo project, so a caller's value never turns it off, and the
+  workspace environment cowshed provides exports it for host shells. Measured on a two-crate workspace: the unit
+  directory names and every fingerprint byte are those of a build without it, a build with it and one without are each
+  `Fresh` over the other's units, and a no-op `cargo build -p a` stamps `a`'s hash file and not an unrelated unit's.
+  Stable Cargo (1.95.0 and 1.97.0) ignores the variable without a warning, so it is exported unconditionally.
 - **Enforced by**: a test that builds a fixture workspace in one checkout and the same tree in a second checkout at
   another path, from a host shell with `CI=true` exported and from a sandboxed job, and requires every compilation of
   the second build to be an mbx store hit, and without mbx, requires every unit `Fresh` in a cloned build volume. The
@@ -1874,10 +1874,10 @@ every mtime. A file-by-file copy that restamps files in walk order (`cp -c -R`) 
 - **Enforced by**: the fork test above runs on a cloned build volume and requires every unit `Fresh`.
 - Cargo keeps its default mtime freshness in host shells, jobs and every checkout. That is sound because every producer
   of a Cargo-read input gives changed bytes a fresh mtime: an Nx cache restore stamps what it writes
-  (`packages/nx-plugin/README.md`, "A restored output is newer than the output it replaces"); a fork clones its sources
-  and build state from one tree ("Source and build state arrive together"); and a land harmonizes the target's source
-  mtimes with the landing checkout's under the target's image lock, before the landing volume is frozen as its seed or
-  adopted as its build volume (Land step 5.3). A Cargo run whose directory has none of the checkout's
+  (`packages/4-devtools/nx-plugin/README.md`, "A restored output is newer than the output it replaces"); a fork clones
+  its sources and build state from one tree ("Source and build state arrive together"); and a land harmonizes the
+  target's source mtimes with the landing checkout's under the target's image lock, before the landing volume is frozen
+  as its seed or adopted as its build volume (Land step 5.3). A Cargo run whose directory has none of the checkout's
   `.cargo/config.toml` above it, such as a scratch workspace under `CARGO_TARGET_TMPDIR` (which resolves into the build
   volume), builds without the workspace's linker or `[env]`; the cowshed-core capability probe therefore stages its
   workspace inside the checkout, under `.cache/capability-probe/`, where Cargo finds those files itself (08_testing.md).
@@ -1900,9 +1900,9 @@ workspace root.
   directory, which silently detaches the checkout from its build volume; declaring the link itself as an output caches
   the symlink, not the bytes, so a hit restores nothing. Task outputs belong on the source volume (`dist/`,
   `.cache/<tool>/`), where the source image carries them to forks.
-- The API generator is published directly by Cargo's artifact directory into `packages/cowshed/.cache/api-generator`. Nx
-  caches that source-owned directory; generation, drift checks and the executed DTO/validator regression invoke that
-  published binary, never a borrowed executable under `target/`.
+- The API generator is published directly by Cargo's artifact directory into
+  `packages/6-platform/cowshed/.cache/api-generator`. Nx caches that source-owned directory; generation, drift checks
+  and the executed DTO/validator regression invoke that published binary, never a borrowed executable under `target/`.
 - **Enforced by**: the consuming repository's Nx lint calls the plugin's `refuseOutputsUnderBuildState` validator with
   its already resolved graph (including project overrides), `cowshed build-state --json` path records, and its workspace
   root. A refusal names the target, output, and build-state path. The plugin's final-graph `createMetadata` hook calls
@@ -1952,7 +1952,7 @@ An Nx task hash must not change between checkouts of the same tree.
   that reaches the project, depending on whether a build ran in that checkout. The inferred ESLint command carries no
   such list: the files of one moment outlive it in a graph the daemon serves past an event its watcher missed, so the
   command names a placeholder that its executor resolves against a fresh index when it runs
-  (`packages/nx-plugin/README.md`, lint inference).
+  (`packages/4-devtools/nx-plugin/README.md`, lint inference).
 - A target that runs no package from `node_modules` declares `externalDependencies: []`; otherwise a lockfile edit
   re-keys it.
 - **Enforced by**: step 2b of every land (100% hits on main) and the fork test (100% hits in a fresh fork).
@@ -2064,10 +2064,10 @@ A host moves to this model in one release, in this order:
 4. **What is deleted with it.** sccache, with its four patches, its daemon and its wiring, and the smoo sccache-patches
    check. For projects with the mbx capability, the Nx plugin's automatic Cargo retention, its purge with it: the
    `postTasksExecution` hook step does nothing where the run's environment is the canonical mbx one (Garbage collection;
-   `packages/nx-plugin/README.md`, "Cargo Workspace Layouts"; enforced by
-   `packages/nx-plugin/src/cargo-retention-hook.test.ts`). Rust projects without mbx keep it. SmoothBricks' macOS dev
-   shell carries mbx's Cargo shim (`tooling/direnv/devenv.nix`); its Linux shell, which CI uses outside cowshed's shared
-   store, keeps plain Cargo.
+   `packages/4-devtools/nx-plugin/README.md`, "Cargo Workspace Layouts"; enforced by
+   `packages/4-devtools/nx-plugin/src/cargo-retention-hook.test.ts`). Rust projects without mbx keep it. SmoothBricks'
+   macOS dev shell carries mbx's Cargo shim (`tooling/direnv/devenv.nix`); its Linux shell, which CI uses outside
+   cowshed's shared store, keeps plain Cargo.
 5. **The linker wrapper goes only if linking through mbx is faster.** After a project's mbx cutover, on one host, it
    links the same fixtures (two test binaries of the project's largest dependency graphs) both ways: through the
    repository's wrapper, and through Apple's clang driver ("One Cargo environment on every path"). Each way is timed on

@@ -1,1 +1,1 @@
-../../packages/nx-plugin/managed/raw/tooling/git-hooks/pre-push.sh
+../../packages/4-devtools/nx-plugin/managed/raw/tooling/git-hooks/pre-push.sh

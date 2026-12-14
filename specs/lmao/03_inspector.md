@@ -2,9 +2,9 @@
 
 ## Overview <a id="smoo/lmao!n/inspector.overview"></a>
 
-`packages/lmao-inspector` is a standalone trace viewer package built with Tamagui. It provides components for searching,
-streaming, and visualizing LMAO traces with client-side Arrow processing. Designed for embedding in any Expo app (web or
-native).
+`packages/4-devtools/lmao-inspector` is a standalone trace viewer package built with Tamagui. It provides components for
+searching, streaming, and visualizing LMAO traces with client-side Arrow processing. Designed for embedding in any Expo
+app (web or native).
 
 The inspector complements the server-side DuckDB query engine (`02_query_engine.md`) with a browser-native query path:
 instead of Lambda + S3 queries, the inspector streams or downloads Arrow RecordBatches directly to the browser and

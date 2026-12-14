@@ -313,7 +313,7 @@ it**:
 ### Privileged helper
 
 Every substrate mutation goes through `cowshed-helper`, a root binary that links only libc and is auditable in one
-sitting (`packages/cowshed/crates/cowshed-helper`). Delegation cannot replace it: `zfs allow` covers
+sitting (`packages/6-platform/cowshed/crates/cowshed-helper`). Delegation cannot replace it: `zfs allow` covers
 create/snapshot/clone/destroy but **not `mount(2)`**, which Linux gates on `CAP_SYS_ADMIN` regardless of delegation, and
 in a container whose dataset tree is zoned to its user namespace (`zfs zone`) delegation grants nothing at all: measured
 2026-11-21 on OpenZFS 2.4.3, a user holding `create,snapshot,clone,destroy,mount,rename,promote,userprop` on a zoned

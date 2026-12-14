@@ -24,8 +24,8 @@ import {
   cargoSourceIndex,
   type CompiledCargoInput,
   compiledInFiles,
-} from '../../packages/nx-plugin/src/cargo-source-hash.ts';
-import { freshIndexedFileData } from '../../packages/nx-plugin/src/workspace-index.ts';
+} from '../../packages/4-devtools/nx-plugin/src/cargo-source-hash.ts';
+import { freshIndexedFileData } from '../../packages/4-devtools/nx-plugin/src/workspace-index.ts';
 import { repoRelative } from './spec-links.ts';
 
 const REPO_ROOT = resolve(import.meta.dir, '..', '..');

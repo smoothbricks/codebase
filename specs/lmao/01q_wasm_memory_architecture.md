@@ -2,9 +2,9 @@
 
 This spec defines the WASM memory architecture for SpanBuffer storage. The allocator, TypeScript wrapper, generated WASM
 buffer strategy, packed span-superblock setup, trace-root writer, and synchronous conversion/release flow live under
-`packages/lmao/src/lib/wasm/`. `PhysicalLayoutPlan` lives in `packages/lmao/src/lib/physicalLayoutPlan.ts`.
-`VocabularyBinding`, `ArrowLease`, and the memory-epoch pin govern Arrow output lifetime below. The Implementation Map
-names the source regions.
+`packages/2-storage/lmao/src/lib/wasm/`. `PhysicalLayoutPlan` lives in
+`packages/2-storage/lmao/src/lib/physicalLayoutPlan.ts`. `VocabularyBinding`, `ArrowLease`, and the memory-epoch pin
+govern Arrow output lifetime below. The Implementation Map names the source regions.
 
 ## Phase Contract <a id="smoo/lmao!n/wasm-mem.status-contract"></a>
 
@@ -84,9 +84,9 @@ allocator:
   process's resident footprint is the sum of per-context peaks plus each co-resident subsystem's own peak-sizing
   behavior. Sizing a shared process adds those declared peaks; it never assumes sharing.
 - **The tier ceiling bounds block growth.** Capacity tiers stop at 512; a span that outgrows its buffer chains an
-  identity-free overflow superblock (`packages/lmao/src/lib/wasm/WasmBufferStrategy.ts:169-178`) rather than minting a
-  larger block, so one pathological trace grows by chaining instead of permanently raising a context's worst-case block
-  size.
+  identity-free overflow superblock (`packages/2-storage/lmao/src/lib/wasm/WasmBufferStrategy.ts:169-178`) rather than
+  minting a larger block, so one pathological trace grows by chaining instead of permanently raising a context's
+  worst-case block size.
 
 ## Memory Layout <a id="smoo/lmao!n/wasm-mem.memory-layout"></a>
 
@@ -785,16 +785,16 @@ concurrency.
 
 ## Implementation Map <a id="smoo/lmao!n/wasm-mem.implementation-map"></a>
 
-The architecture spans a Rust WASM allocator (`packages/lmao/crates/lmao-wasm`) and a TypeScript surface (buffer
-strategy, span buffer, codegen). It integrates with `TestTracer` / `StdioTracer` / `ArrayQueueTracer` via
+The architecture spans a Rust WASM allocator (`packages/2-storage/lmao/crates/lmao-wasm`) and a TypeScript surface
+(buffer strategy, span buffer, codegen). It integrates with `TestTracer` / `StdioTracer` / `ArrayQueueTracer` via
 `WasmBufferStrategy`, with `defineOpContext()` and the logging API (tag, log, ok, err, span), with Arrow conversion via
 `convertSpanTreeToArrowTable()`, and with schema generation (`S.enum`, `S.category`, `S.text`, `S.number`, `S.boolean`).
 The pieces below are the commitments — what lives where, the file:symbol map.
 
 ### WASM Allocator Module <a id="smoo/lmao!n/wasm-mem.allocator"></a>
 
-Lives in Rust (`packages/lmao/crates/lmao-wasm/src/lib.rs`), with the allocation core in
-`packages/lmao/crates/lmao-arena/src/raw.rs`:
+Lives in Rust (`packages/2-storage/lmao/crates/lmao-wasm/src/lib.rs`), with the allocation core in
+`packages/2-storage/lmao/crates/lmao-arena/src/raw.rs`:
 
 - Header initialization: `init()`, `reset()`
 - Exact-size allocation: `alloc_exact(byte_len, alignment)`, `free_exact(offset, byte_len, alignment)`
@@ -811,7 +811,7 @@ Lives in Rust (`packages/lmao/crates/lmao-wasm/src/lib.rs`), with the allocation
 
 #### TypeScript wrapper <a id="smoo/lmao!n/wasm-mem.ts-allocator"></a>
 
-TypeScript wrapper (`packages/lmao/src/lib/wasm/wasmAllocator.ts`):
+TypeScript wrapper (`packages/2-storage/lmao/src/lib/wasm/wasmAllocator.ts`):
 
 - `createWasmAllocator(options)` - async factory
 - `createWasmAllocatorSync(wasmModule, options)` - sync factory
@@ -822,7 +822,7 @@ TypeScript wrapper (`packages/lmao/src/lib/wasm/wasmAllocator.ts`):
 
 ### OpContext Integration <a id="smoo/lmao!n/wasm-mem.strategy"></a>
 
-`WasmBufferStrategy` (`packages/lmao/src/lib/wasm/WasmBufferStrategy.ts`):
+`WasmBufferStrategy` (`packages/2-storage/lmao/src/lib/wasm/WasmBufferStrategy.ts`):
 
 - `WasmBufferStrategy` owns `WebAssembly.Memory` + allocator instance
 - Exposes typed views: `u8`, `u32`, `f64`, `i64` (cached, recreated after grow)
@@ -832,7 +832,7 @@ TypeScript wrapper (`packages/lmao/src/lib/wasm/wasmAllocator.ts`):
 
 ### SpanBuffer <a id="smoo/lmao!n/wasm-mem.spanbuffer"></a>
 
-`WasmSpanBuffer` (`packages/lmao/src/lib/wasm/wasmSpanBuffer.ts`) — this region also covers
+`WasmSpanBuffer` (`packages/2-storage/lmao/src/lib/wasm/wasmSpanBuffer.ts`) — this region also covers
 [SpanLogger Codegen](#spanlogger-codegen), which is generated in the same file:
 
 - `WasmSpanBufferInstance` extends `AnySpanBuffer` for full API compatibility
@@ -863,16 +863,16 @@ Code generation in `wasmSpanBuffer.ts`:
 
 ### Span Lifecycle Writer <a id="smoo/lmao!n/wasm-mem.trace-root"></a>
 
-`WasmTraceRoot` (`packages/lmao/src/lib/wasm/wasmTraceRoot.ts`) writes span lifecycle events directly into WASM memory
-via allocator exports. `create_and_start_span` performs allocation plus the first `span_start`; a one-shot buffer marker
-lets the physical appender add message storage without restamping the lifecycle rows. `span_start` remains the fallback
-for non-prestarted buffers; `span_end_ok`, `span_end_err`, and `write_log_entry` own later lifecycle writes.
-`WasmTraceRoot` implements `ITraceRoot` for `SpanContext`/`Tracer` compatibility; factories are `createWasmTraceRoot()`
-/ `createWasmTraceRootFactory()`.
+`WasmTraceRoot` (`packages/2-storage/lmao/src/lib/wasm/wasmTraceRoot.ts`) writes span lifecycle events directly into
+WASM memory via allocator exports. `create_and_start_span` performs allocation plus the first `span_start`; a one-shot
+buffer marker lets the physical appender add message storage without restamping the lifecycle rows. `span_start` remains
+the fallback for non-prestarted buffers; `span_end_ok`, `span_end_err`, and `write_log_entry` own later lifecycle
+writes. `WasmTraceRoot` implements `ITraceRoot` for `SpanContext`/`Tracer` compatibility; factories are
+`createWasmTraceRoot()` / `createWasmTraceRootFactory()`.
 
 ### Trace Completion <a id="smoo/lmao!n/wasm-mem.trace-completion-2"></a>
 
-In `WasmBufferStrategy` (`packages/lmao/src/lib/wasm/WasmBufferStrategy.ts`):
+In `WasmBufferStrategy` (`packages/2-storage/lmao/src/lib/wasm/WasmBufferStrategy.ts`):
 
 - `releaseBuffer(buf)` - called when trace completes; collects every segment with `walkSpanTree`
 - Hands the frees to `topology.release(finalizer)`, which runs them at once, or when the last `ArrowLease` on the tree

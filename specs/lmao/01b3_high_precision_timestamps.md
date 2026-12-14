@@ -10,13 +10,14 @@ overhead. The design captures a single time anchor at trace root creation, then 
 subsequent timestamps.
 
 The anchored-timestamp design is the `TraceRoot` **class** (`ITraceRoot` interface in
-`packages/lmao/src/lib/traceRoot.ts`), with two platform classes: `packages/lmao/src/lib/traceRoot.node.ts`
-(`process.hrtime.bigint()`, pure-JS writes) and `packages/lmao/src/lib/traceRoot.es.ts` (`performance.now()`). Each
-exposes `getTimestampNanos(): Nanoseconds`, the per-trace anchor (`anchorEpochNanos`, `anchorPerfNow`), and the
+`packages/2-storage/lmao/src/lib/traceRoot.ts`), with two platform classes:
+`packages/2-storage/lmao/src/lib/traceRoot.node.ts` (`process.hrtime.bigint()`, pure-JS writes) and
+`packages/2-storage/lmao/src/lib/traceRoot.es.ts` (`performance.now()`). Each exposes
+`getTimestampNanos(): Nanoseconds`, the per-trace anchor (`anchorEpochNanos`, `anchorPerfNow`), and the
 span-start/span-end/log write methods. Anchors and `trace_id` live in a single `_system` `ArrayBuffer` (offsets
 `TRACE_ROOT_*_OFFSET` in `traceRoot.ts`) so the WASM path can read them without BigInt extraction. The
 `getTimestampNanos()` method is the API; the function-style sketches below show its arithmetic. Behaviour is pinned by
-`packages/lmao/src/lib/__tests__/timestamp.test.ts`.
+`packages/2-storage/lmao/src/lib/__tests__/timestamp.test.ts`.
 
 **Native acceleration is WASM, not NAPI.** TraceRoot writes stay in plain JS; the WASM allocator is the native fast
 path.
@@ -331,14 +332,14 @@ export function createTraceRoot(trace_id: string, tracer: TracerLifecycleHooks):
 - Entry points (`node.ts`, `es.ts`) re-export the matching `createTraceRoot` factory; `Tracer` calls it
 - No runtime platform detection — the platform is chosen at import time (which factory) for zero overhead
 
-**The anchor is the wall clock to sub-millisecond precision** (`wallClockNanos`, `packages/lmao/src/lib/wallClock.ts`).
-`BigInt(Date.now()) * 1_000_000n` is the wall clock truncated to the millisecond, so a trace anchored on it is stamped
-up to 1 ms early throughout. A span's parent may be another process's span stamped with an exact wall-clock read (a Rust
-writer reads `CLOCK_REALTIME` at every boundary), and the early anchor made a child that started microseconds after its
-cross-process parent read as starting before it. `performance.timeOrigin + performance.now()` carries the
-sub-millisecond digits but is the process-start wall clock advanced by the monotonic clock, so it drifts by whatever the
-host slewed or stepped since the process started. The anchor is that estimate held inside the millisecond `Date.now()`
-names, read after it: exact to the performance clock while the drift stays under a millisecond, never more than that
-millisecond wrong when it does not, and a wall-clock step re-anchors the next trace. A runtime without
-`performance.timeOrigin` anchors on the millisecond. Within a trace nothing changes: every stamp is the anchor plus the
-monotonic delta.
+**The anchor is the wall clock to sub-millisecond precision** (`wallClockNanos`,
+`packages/2-storage/lmao/src/lib/wallClock.ts`). `BigInt(Date.now()) * 1_000_000n` is the wall clock truncated to the
+millisecond, so a trace anchored on it is stamped up to 1 ms early throughout. A span's parent may be another process's
+span stamped with an exact wall-clock read (a Rust writer reads `CLOCK_REALTIME` at every boundary), and the early
+anchor made a child that started microseconds after its cross-process parent read as starting before it.
+`performance.timeOrigin + performance.now()` carries the sub-millisecond digits but is the process-start wall clock
+advanced by the monotonic clock, so it drifts by whatever the host slewed or stepped since the process started. The
+anchor is that estimate held inside the millisecond `Date.now()` names, read after it: exact to the performance clock
+while the drift stays under a millisecond, never more than that millisecond wrong when it does not, and a wall-clock
+step re-anchors the next trace. A runtime without `performance.timeOrigin` anchors on the millisecond. Within a trace
+nothing changes: every stamp is the anchor plus the monotonic delta.

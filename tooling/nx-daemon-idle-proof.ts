@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import type { DaemonProcessJson } from 'nx/src/daemon/cache';
 import typia from 'typia';
-import { findNxWorkspaceRoot } from '../packages/nx-plugin/src/ensure-built.js';
+import { findNxWorkspaceRoot } from '../packages/4-devtools/nx-plugin/src/ensure-built.js';
 import {
   awaitExit,
   isRunning,
@@ -18,7 +18,7 @@ import {
   processesOf,
   processTree,
   stopNxDaemon,
-} from '../packages/nx-plugin/src/testing.js';
+} from '../packages/4-devtools/nx-plugin/src/testing.js';
 
 const root = findNxWorkspaceRoot(process.cwd());
 if (root === null) throw new Error('run the host proof from its owning Nx checkout');

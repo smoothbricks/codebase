@@ -32,7 +32,7 @@ since setup and gateway start install that build and gateway status compares it 
 value of `--project` are not verbs; the original argv is passed unchanged.
 
 Without an install, or for `setup` and `gateway`, the package's source authority picks its own build
-(packages/nx-plugin/README.md, "Cargo profiles"). A checkout holds the tracked entry of the CLI's own crate,
+(packages/4-devtools/nx-plugin/README.md, "Cargo profiles"). A checkout holds the tracked entry of the CLI's own crate,
 `crates/cowshed-cli/src/main.rs`, which a published package never ships, and runs its development build,
 `.cache/bin/<platform>/cowshed`; a published package runs its release build, `dist/bin/<platform>/cowshed`, restoring an
 execute bit a publish dropped. A launcher invoked from within its own checkout always keeps that development authority,
@@ -440,7 +440,7 @@ is still registered with `<device>` as its whole disk. Otherwise nothing is deta
 wrapper exit and `refused … nothing was detached`. A device name that was recycled while the command queued for
 admission is never detached. The window that remains, from that read to `hdiutil`'s own open of the name, is the one
 every cowshed release has. A caller that detaches a device it did not just attach itself uses this, never `-force`
-(`packages/nx-plugin/README.md`, RAM temp).
+(`packages/4-devtools/nx-plugin/README.md`, RAM temp).
 
 `disk-command` is a macOS verb: `diskutil` and `hdiutil` are that platform's tools. On Linux neither exists, and the
 verb exits with the wrapper's 104, as for any tool the host lacks.

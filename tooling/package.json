@@ -11,9 +11,9 @@
           "default",
           "^production",
           "{workspaceRoot}/tsconfig.base.json",
-          "{workspaceRoot}/packages/nx-plugin/src/testing.ts",
-          "{workspaceRoot}/packages/nx-plugin/src/ensure-built.ts",
-          "{workspaceRoot}/packages/nx-plugin/src/managed-assets.ts",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/src/testing.ts",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/src/ensure-built.ts",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/src/managed-assets.ts",
           {
             "externalDependencies": [
               "ttsc",
@@ -54,7 +54,7 @@
           },
           "{workspaceRoot}/patches/**/*",
           "!{workspaceRoot}/patches/**/*.md",
-          "{workspaceRoot}/packages/nx-plugin/runtime-input.sh",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/runtime-input.sh",
           {
             "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh bun --revision"
           },
@@ -152,7 +152,7 @@
         ],
         "outputs": [],
         "options": {
-          "command": "bun packages/nx-plugin/src/disk-command-policy.ts .",
+          "command": "bun packages/4-devtools/nx-plugin/src/disk-command-policy.ts .",
           "cwd": "{workspaceRoot}"
         }
       },

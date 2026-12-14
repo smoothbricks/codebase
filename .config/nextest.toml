@@ -107,7 +107,7 @@ run-wrapper = 'real-apfs-code-30s'
 # The real-image lanes sweep dead runs with the declared APFS executable before running tests.
 # See specs/cowshed/08_testing.md, "Integration tests".
 [scripts.setup.apfs-sweep]
-command = { command-line = "bun packages/cowshed/scripts/apfs-test-sweep.ts", relative-to = "none" }
+command = { command-line = "bun packages/6-platform/cowshed/scripts/apfs-test-sweep.ts", relative-to = "none" }
 
 [[profile.default.scripts]]
 filter = '(package(cowshed-apfs-tests) and test(/real_apfs_/)) or (package(cowshed-core) and test(/real_apfs_/)) or (package(cowshed-cli) and test(/real_apfs_/)) or test(/host_controller_/)'

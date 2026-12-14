@@ -442,7 +442,7 @@ naming.
 ## Package Dependencies <a id="smoo/lmao!n/lmao-arch-package-dependencies"></a>
 
 ```json
-// packages/arrow-builder/package.json
+// packages/2-storage/arrow-builder/package.json
 {
   "name": "@smoothbricks/arrow-builder",
   "dependencies": {
@@ -451,7 +451,7 @@ naming.
   // NO @smoothbricks/lmao dependency!
 }
 
-// packages/lmao/package.json
+// packages/2-storage/lmao/package.json
 {
   "name": "@smoothbricks/lmao",
   "dependencies": {

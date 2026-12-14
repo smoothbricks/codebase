@@ -5,7 +5,7 @@
  * Like the executor it asks ttsc to rewrite no output that already holds its bytes (TTSC_WRITE_IF_CHANGED); it prunes
  * nothing, so it needs no emitted-file list.
  */
-import { EMIT_OVERRIDES } from '../packages/nx-plugin/src/executors/typescript-emit/emit-overrides.js';
+import { EMIT_OVERRIDES } from '../packages/4-devtools/nx-plugin/src/executors/typescript-emit/emit-overrides.js';
 
 const ttsc = Bun.spawn(['ttsc', '-p', 'tsconfig.lib.json', '--emit', ...EMIT_OVERRIDES], {
   env: { ...process.env, TTSC_WRITE_IF_CHANGED: '1' },

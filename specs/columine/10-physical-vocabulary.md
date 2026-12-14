@@ -295,10 +295,10 @@ every index against its dictionary's length.
 
 ## 9. The generated host table
 
-`packages/columine/src/event-processor-abi.generated.ts` is written from the Rust definitions (the plane table with each
-plane's carriers, the descriptor layout, limits, status and creation-failure codes, the caller-built batch header, the
-unit codes, the metadata keys) by `columine-event-processor/tests/host_abi.rs` under `UPDATE_GENERATED=1`, and that test
-fails when the committed file differs. No host number is typed by hand.
+`packages/1-base/columine/src/event-processor-abi.generated.ts` is written from the Rust definitions (the plane table
+with each plane's carriers, the descriptor layout, limits, status and creation-failure codes, the caller-built batch
+header, the unit codes, the metadata keys) by `columine-event-processor/tests/host_abi.rs` under `UPDATE_GENERATED=1`,
+and that test fails when the committed file differs. No host number is typed by hand.
 
 A schema holds at most `MAX_SCHEMA_FIELDS` (2,048) physical fields and its Schema message at most
 `MAX_SCHEMA_MESSAGE_BYTES` (1,024 bytes a field: 2 MiB); creation refuses one field or one byte more by name

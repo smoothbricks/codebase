@@ -1,0 +1,73 @@
+# git-format-staged configuration for SmoothBricks-style monorepos
+
+formatters:
+  # ESLint for Astro files (run first as it only handles .astro files)
+  eslint:
+    command: "eslint-stdout '{}'"
+    patterns:
+      - '*.astro'
+      - '!.*' # Exclude hidden files
+
+  # tidy for JS/TS, JSON, HTML, CSS, GraphQL, Markdown, YAML, Vue, Handlebars.
+  # smoo's managed-file and JSON writers run this exact command (tidyHookArguments), so every
+  # file they write is a fixed point of the hook; a test pins the two together.
+  tidy:
+    command: "tidy up --skip-unknown '--stdin={}'"
+    patterns:
+      - '*.js'
+      - '*.cjs'
+      - '*.mjs'
+      - '*.ts'
+      - '*.cts'
+      - '*.mts'
+      - '*.jsx'
+      - '*.tsx'
+      - '*.json'
+      - '*.jsonc'
+      - '*.json5'
+      - '*.html'
+      - '*.htm'
+      - '*.css'
+      - '*.scss'
+      - '*.less'
+      - '*.pcss'
+      - '*.postcss'
+      - '*.graphql'
+      - '*.gql'
+      - '*.graphqls'
+      - '*.md'
+      - '*.markdown'
+      - '*.yml'
+      - '*.yaml'
+      - '*.vue'
+      - '*.handlebars'
+      - '*.hbs'
+      # Workflow templates carry __SMOO_*__ placeholders in key position and are
+      # not YAML until rendered; the rendered copies are formatted on write.
+      - '!packages/4-devtools/nx-plugin/managed/templates/github/workflows/*.yml'
+      # Vendored upstream bend2 sources and bend-emit generated model files keep
+      # their producer's layout verbatim.
+      - '!packages/3-compiler/bend-emit/vendor/**'
+      - '!packages/4-devtools/nx-plugin/src/__tests__/*-model.ts'
+
+  # rustfmt for Rust files
+  rustfmt:
+    command: 'rustfmt --edition 2024'
+    patterns:
+      - '*.rs'
+
+  # gofmt for Go compiler and tooling sources
+  gofmt:
+    command: 'gofmt'
+    patterns:
+      - '*.go'
+
+  # Alejandra for Nix files
+  alejandra:
+    command: 'alejandra'
+    patterns:
+      - '*.nix'
+
+settings:
+  update_working_tree: true
+  show_commands: true # Verbose output

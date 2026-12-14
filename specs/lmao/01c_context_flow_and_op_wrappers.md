@@ -298,7 +298,7 @@ abstract class Tracer<T extends LogSchema> {
 }
 ```
 
-**Concrete implementations** (from `packages/lmao/src/lib/tracers/`):
+**Concrete implementations** (from `packages/2-storage/lmao/src/lib/tracers/`):
 
 - `TestTracer` - Accumulates root buffers in `rootBuffers` array for inspection
 - `NoOpTracer` - Supported no-op implementation; useful for API/overhead comparison, but repo policy prefers observable

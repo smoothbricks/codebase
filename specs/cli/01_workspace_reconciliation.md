@@ -5,10 +5,10 @@ Reconciliation separates synchronization of the installed toolset from installat
 
 ## Self-hosted shell bootstrap
 
-SmoothBricks' PATH launcher imports the built CLI from `packages/cli/dist`, exactly as the published binary does. It
-loads no source transformer and has no source fallback. Shell entry, not each CLI invocation, owns missing or stale
-outputs: after the install and developer-link tasks, `tooling/direnv/enter-shell.ts` emits the Nx plugin, CLI and their
-required `workspace:*` runtime entries, dependency first and once per package. Every package uses
+SmoothBricks' PATH launcher imports the built CLI from `packages/4-devtools/cli/dist`, exactly as the published binary
+does. It loads no source transformer and has no source fallback. Shell entry, not each CLI invocation, owns missing or
+stale outputs: after the install and developer-link tasks, `tooling/direnv/enter-shell.ts` emits the Nx plugin, CLI and
+their required `workspace:*` runtime entries, dependency first and once per package. Every package uses
 `ttsc -p tsconfig.lib.json --emit`. Bootstrap invokes neither Nx nor smoo, so it needs no project graph or pre-existing
 CLI build.
 

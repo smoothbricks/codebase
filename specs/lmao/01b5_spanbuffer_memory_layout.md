@@ -240,7 +240,7 @@ function copyThreadIdTo(dest: Uint8Array, offset: number): void {
 
 ### Constructor Implementation <a id="smoo/lmao!n/spanbuffer-layout.constructor"></a>
 
-The constructor is generated. `getSpanBufferClass` (`packages/lmao/src/lib/spanBuffer.ts`) builds the
+The constructor is generated. `getSpanBufferClass` (`packages/2-storage/lmao/src/lib/spanBuffer.ts`) builds the
 `constructorPreamble` string passed to arrow-builder's `getColumnBufferClass`, and `SpanBufferConstructor` (same file)
 is the parameter list:
 `(capacity, stats, parent, isChained, callsiteMetadata, opMetadata, traceRoot, vocabularyGeneration)`. `spanName` is
@@ -502,8 +502,8 @@ reporting includes object/tree/view overhead, backing stores, lazy columns, and 
 
 **Purpose**: Provide the authoritative interface definition that can be extended with schema-generated columns.
 
-**PACKAGE**: This interface is defined in **lmao** (`packages/lmao/src/lib/types.ts`). It extends arrow-builder's
-`AnyColumnBuffer` with span-specific properties (tree structure, identity, context).
+**PACKAGE**: This interface is defined in **lmao** (`packages/2-storage/lmao/src/lib/types.ts`). It extends
+arrow-builder's `AnyColumnBuffer` with span-specific properties (tree structure, identity, context).
 
 **CRITICAL**: Column properties are **direct properties** on the SpanBuffer via lazy getters (no nested
 `columns: Record<...>`). This design provides zero indirection for hot path access.
@@ -611,7 +611,7 @@ const values = buffer.getColumnIfAllocated('userId');
 
 **Purpose**: Factory functions for creating SpanBuffer instances with correct identity and hierarchy.
 
-**PACKAGE**: All buffer creation functions are in **lmao** (`packages/lmao/src/lib/spanBuffer.ts`).
+**PACKAGE**: All buffer creation functions are in **lmao** (`packages/2-storage/lmao/src/lib/spanBuffer.ts`).
 
 ### createSpanBuffer - Root Buffer Creation <a id="smoo/lmao!n/spanbuffer-layout.create-root"></a>
 
@@ -701,7 +701,7 @@ explicitly accounted contiguous copy.
 TraceRoot is created once per trace and shared by reference across all spans. It provides timestamp anchoring and tracer
 lifecycle hooks.
 
-`ITraceRoot` (`packages/lmao/src/lib/traceRoot.ts`) is fenced under the high-precision-timestamp node
+`ITraceRoot` (`packages/2-storage/lmao/src/lib/traceRoot.ts`) is fenced under the high-precision-timestamp node
 `smoo/lmao!n/trace-root-timestamps` ([01b3](./01b3_high_precision_timestamps.md)), so this heading shares that fence.
 The interface also carries `_system` (backing anchor buffer) and the `writeSpanStart`/`writeSpanEnd`/`writeLogEntry`/
 `getTimestampNanos` write API beyond the four read-only fields sketched below; `tracer` is `TracerLifecycleHooks`, which

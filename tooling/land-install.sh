@@ -142,7 +142,7 @@ stage_release() {
     cp -p "$helper" "$stage.partial/dist/bin/$platform/cowshed-helper" &&
     cp -p "$built.build" "$stage.partial/dist/bin/$platform/cowshed.build" &&
     cp -p "$bundle" "$stage.partial/$server" &&
-    cp -p "$shed/packages/cowshed/nix/mbx/flake.nix" "$shed/packages/cowshed/nix/mbx/flake.lock" "$stage.partial/nix/mbx/" &&
+    cp -p "$shed/packages/6-platform/cowshed/nix/mbx/flake.nix" "$shed/packages/6-platform/cowshed/nix/mbx/flake.lock" "$stage.partial/nix/mbx/" &&
     mv "$stage.partial" "$stage" &&
     prune_stages
 }
@@ -179,9 +179,9 @@ build_in_shed() {
     record failed "the production build of cowshed:$target exited $build_status"
     return 3
   fi
-  built=$shed/packages/cowshed/dist/bin/$platform/cowshed
-  helper=$shed/packages/cowshed/dist/bin/$platform/cowshed-helper
-  bundle=$shed/packages/nx-cache-server/dist/server/nx-cache-server.js
+  built=$shed/packages/6-platform/cowshed/dist/bin/$platform/cowshed
+  helper=$shed/packages/6-platform/cowshed/dist/bin/$platform/cowshed-helper
+  bundle=$shed/packages/4-devtools/nx-cache-server/dist/server/nx-cache-server.js
   if [ ! -x "$built" ] || [ ! -x "$helper" ] || [ ! -f "$built.build" ] || [ ! -f "$bundle" ]; then
     record failed "the production build left no $built, no $helper, no release record $built.build or no $bundle"
     return 3

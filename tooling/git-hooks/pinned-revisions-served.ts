@@ -1,1 +1,1 @@
-../../packages/nx-plugin/managed/raw/tooling/git-hooks/pinned-revisions-served.ts
+../../packages/4-devtools/nx-plugin/managed/raw/tooling/git-hooks/pinned-revisions-served.ts

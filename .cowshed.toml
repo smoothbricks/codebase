@@ -31,7 +31,7 @@ state = [".cache/ttsc-plugins"]
 # temp volume that nx-plugin's provider takes and settles (packages/nx-plugin/README.md, RAM temp), instead of the
 # store directory on the SSD, where sandboxed scratch was the bulk of the host's write traffic. Main's built copy, which
 # `[land] after` rebuilds; a provider that fails or refuses leaves the store TMPDIR, said once.
-provider = ["bun", "packages/nx-plugin/dist/executors/bounded-exec/scratch-provider.js"]
+provider = ["bun", "packages/4-devtools/nx-plugin/dist/executors/bounded-exec/scratch-provider.js"]
 
 [land]
 # The declared land (specs/cowshed/02_workspaces.md "A declared land"): `cowshed land <ws>` takes this land turn,

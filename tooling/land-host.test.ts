@@ -32,10 +32,10 @@ import type { Call } from './land-host.plan.ts';
 const tooling = import.meta.dir;
 const repo = dirname(tooling);
 // The plugin packages a derived copy of the canonical cowshed bridge; fixtures load the built payload.
-const BRIDGE = 'packages/cowshed/crates/cowshed-core/src/build_volume';
-const PUBLISHER = 'packages/nx-plugin/dist/bin/smoo-nx-publish.js';
-const PUBLISHER_MODULE = 'packages/nx-plugin/dist/nx-publish.js';
-const RUNTIME_ASSETS = 'packages/nx-plugin/runtime/nx-publish';
+const BRIDGE = 'packages/6-platform/cowshed/crates/cowshed-core/src/build_volume';
+const PUBLISHER = 'packages/4-devtools/nx-plugin/dist/bin/smoo-nx-publish.js';
+const PUBLISHER_MODULE = 'packages/4-devtools/nx-plugin/dist/nx-publish.js';
+const RUNTIME_ASSETS = 'packages/4-devtools/nx-plugin/runtime/nx-publish';
 const bun = process.execPath;
 
 const TASK = 'cowshed:cargo-test-cowshed-core-shard1';
@@ -246,8 +246,8 @@ function fixture({ replayFails = false, publishFails = false }: FixtureOptions =
     cpSync(join(repo, file), join(main, file));
   }
   // The failure reporter is main's native build of the failure-summary package (tooling:test depends on its build).
-  mkdirSync(join(main, 'packages'), { recursive: true });
-  symlinkSync(join(repo, 'packages/failure-summary'), join(main, 'packages/failure-summary'));
+  mkdirSync(join(main, 'packages/4-devtools'), { recursive: true });
+  symlinkSync(join(repo, 'packages/4-devtools/failure-summary'), join(main, 'packages/4-devtools/failure-summary'));
   writeFileSync(join(main, 'nx.json'), '{}\n');
   writeFileSync(join(main, 'package.json'), '{}\n');
   writeFileSync(join(main, '.envrc'), '# approved\n');
@@ -431,7 +431,7 @@ describe('land-host.sh --gate', () => {
 
   it('keeps the failing gate status and raw diagnostics when the reporter is unavailable', () => {
     const gate = fixture();
-    rmSync(join(gate.main, 'packages/failure-summary'));
+    rmSync(join(gate.main, 'packages/4-devtools/failure-summary'));
     const failed = failedRun('error: original failure', 9);
     const run = gate.gate([
       DAEMON_STOP,

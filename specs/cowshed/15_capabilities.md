@@ -323,9 +323,9 @@ Each detector returns data through one `CapabilityContribution`:
   exit or signal, so `bun install && nx ...` uses those links in one job. A link the declaration made and no longer
   names, one whose text still matches its `node_modules/.smoo-declared-links` receipt while the root manifest's
   `smoo.developerLinks` no longer names its package, is the declaration's and not a developer link
-  (packages/cli/README.md, "Declared Links"): no snapshot captures it, so neither the wrapper nor terminal cleanup
-  restores it, the install leaves the version it installs, and the wrapper names it on stderr. A snapshot taken while
-  the manifest still named the package keeps such a link as the declaration's, its declaration kept even when the
+  (packages/4-devtools/cli/README.md, "Declared Links"): no snapshot captures it, so neither the wrapper nor terminal
+  cleanup restores it, the install leaves the version it installs, and the wrapper names it on stderr. A snapshot taken
+  while the manifest still named the package keeps such a link as the declaration's, its declaration kept even when the
   capture could not read the link's target, and a restore that finds the manifest naming that package no more leaves
   what the install put there and names it the same way, before it plans any other link. A dropped declaration so sticks
   under a job admitted before the drop too, such as the workspace's kept Nx daemon, whose end once put the provider

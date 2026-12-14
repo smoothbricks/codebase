@@ -2,7 +2,7 @@
 import { mkdir, readdir, readFile, readlink, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { $ } from 'bun';
-import { EMIT_OVERRIDES } from '../../packages/nx-plugin/src/executors/typescript-emit/emit-overrides.js';
+import { EMIT_OVERRIDES } from '../../packages/4-devtools/nx-plugin/src/executors/typescript-emit/emit-overrides.js';
 
 const devenvRoot = process.env.DEVENV_ROOT;
 if (!devenvRoot) {
@@ -121,8 +121,8 @@ async function bootstrapPackages(): Promise<BootstrapPackage[]> {
       dependencies,
     });
   };
-  await visit(path.join(projectRoot, 'packages/nx-plugin'), true);
-  await visit(path.join(projectRoot, 'packages/cli'), false);
+  await visit(path.join(projectRoot, 'packages/4-devtools/nx-plugin'), true);
+  await visit(path.join(projectRoot, 'packages/4-devtools/cli'), false);
   return ordered;
 }
 

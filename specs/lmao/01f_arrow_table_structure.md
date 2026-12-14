@@ -318,8 +318,8 @@ two-column design provides significant benefits over a single combined path:
    - `package_file` → actual source file relative to that package.json
 
 5. **TypeScript transformer compatibility**: The transformer resolves the nearest `package.json` once per source file
-   (`nearestPackage` in `packages/lmao-ttsc/plugin/driver/lmao.go`), which yields the package name and the file path
-   relative to it. Storing them separately avoids redundant string concatenation.
+   (`nearestPackage` in `packages/3-compiler/lmao-ttsc/plugin/driver/lmao.go`), which yields the package name and the
+   file path relative to it. Storing them separately avoids redundant string concatenation.
 
 ### Relation to Operations (Ops) <a id="smoo/lmao!n/arrow-table-module-id.ops"></a>
 
@@ -365,7 +365,8 @@ The build script rejects CR or LF in `LMAO_GIT_REVISION` with an explicit panic 
 
 `defineOp(name, fn, metadata?)` takes the attribution as its third argument, and the transformer fills it at every
 `defineOp` call site. Without it, `defineOp` derives `package_file`, `line` and a package name from its caller's stack
-frame and sets `git_sha` to `'runtime'`. The result is one `OpMetadata` per op (`packages/lmao/src/lib/op.ts`):
+frame and sets `git_sha` to `'runtime'`. The result is one `OpMetadata` per op
+(`packages/2-storage/lmao/src/lib/op.ts`):
 
 ```typescript
 interface OpMetadata {
@@ -394,9 +395,9 @@ defineOp('createUser', createUserFn, {
 
 ### Pre-encoded Entries <a id="smoo/lmao!n/arrow-table-module-id.context-props"></a>
 
-`createOpMetadata` (`packages/lmao/src/lib/opContext/defineOp.ts`) builds `package_name_entry`, `package_file_entry` and
-`git_sha_entry` once per op through the global string interner, so ops sharing a package share its UTF-8 bytes, and
-Arrow conversion builds these dictionaries without re-encoding a string per span.
+`createOpMetadata` (`packages/2-storage/lmao/src/lib/opContext/defineOp.ts`) builds `package_name_entry`,
+`package_file_entry` and `git_sha_entry` once per op through the global string interner, so ops sharing a package share
+its UTF-8 bytes, and Arrow conversion builds these dictionaries without re-encoding a string per span.
 
 ## Span Definition <a id="smoo/lmao!n/arrow-table-span-id"></a>
 
@@ -652,7 +653,7 @@ ORDER BY span_id;
 
 During Arrow conversion, each identity column is one TypedArray over every row of the batch. Each buffer fills its own
 `_writeIndex` rows from its identity getters, so the identity is read once per buffer, never per row
-(`buildNonDictIdentityColumns` in `packages/lmao/src/lib/convertToArrow.ts`):
+(`buildNonDictIdentityColumns` in `packages/2-storage/lmao/src/lib/convertToArrow.ts`):
 
 ```typescript
 // thread_id and span_id: constant per buffer, never null
@@ -873,7 +874,7 @@ log.info('User {userId} created with {itemCount} items', { userId: 123, itemCoun
 The `entry_type` column uses a dictionary-encoded enum that covers all possible trace events. For complete definitions
 and low-level API details, see **[Entry Types and Logging Primitives](./01h_entry_types_and_logging_primitives.md)**.
 
-**Entry Types** (26 total, `ENTRY_TYPE_NAMES` in `packages/lmao/crates/lmao-core/schema/systemSchema.ts`):
+**Entry Types** (26 total, `ENTRY_TYPE_NAMES` in `packages/2-storage/lmao/crates/lmao-core/schema/systemSchema.ts`):
 
 - **Span lifecycle** (5): `span-start`, `span-ok`, `span-err`, `span-exception`, `span-retry`
 - **Log levels** (5): `trace`, `debug`, `info`, `warn`, `error`
@@ -914,9 +915,9 @@ same Arrow table, same query tools, same export path.
 | 1000      | 0         | @myco/http   | buffer-capacity   |         | 64           |
 
 Buffer rows come from each SpanBuffer class's `stats` (`createCapacityStatsTable`,
-`packages/lmao/src/lib/arrow/capacityStats.ts`): four rows per class, `period-start` (value: the period start in ns),
-`buffer-writes`, `buffer-spans` and `buffer-capacity`, attributed to the class's `OpMetadata`. They belong to no span,
-so `thread_id` and `span_id` are 0 and the parent columns are null. Utilization is the capacity tuner's signal,
+`packages/2-storage/lmao/src/lib/arrow/capacityStats.ts`): four rows per class, `period-start` (value: the period start
+in ns), `buffer-writes`, `buffer-spans` and `buffer-capacity`, attributed to the class's `OpMetadata`. They belong to no
+span, so `thread_id` and `span_id` are 0 and the parent columns are null. Utilization is the capacity tuner's signal,
 `buffer-writes / (buffer-spans × (buffer-capacity − 2))`: here 2800 / (47 × 62) ≈ 0.96.
 
 **Why This Design**:
@@ -1305,11 +1306,11 @@ efficiency and shared dictionaries.
 
 ## Implementation <a id="smoo/lmao!n/arrow-table-impl"></a>
 
-The conversion lives in `packages/lmao/src/lib/convertToArrow.ts` (`convertSpanTreeToArrowTable`, the two-pass tree walk
-of [01k](./01k_tree_walker_and_arrow_conversion.md)). The back-end is `@uwdata/flechette`. Final contiguous TypedArrays
-are wrapped by bounded views; overflow chains are wrapped chunk by chunk, and the one explicit bulk copy is for a
-consumer that requires one contiguous region (the copy contract above). UTF-8/dictionary construction owns its output,
-and every copied boundary is explicit. Helpers live in `packages/arrow-builder/src/lib/arrow/data.ts`:
+The conversion lives in `packages/2-storage/lmao/src/lib/convertToArrow.ts` (`convertSpanTreeToArrowTable`, the two-pass
+tree walk of [01k](./01k_tree_walker_and_arrow_conversion.md)). The back-end is `@uwdata/flechette`. Final contiguous
+TypedArrays are wrapped by bounded views; overflow chains are wrapped chunk by chunk, and the one explicit bulk copy is
+for a consumer that requires one contiguous region (the copy contract above). UTF-8/dictionary construction owns its
+output, and every copied boundary is explicit. Helpers live in `packages/2-storage/arrow-builder/src/lib/arrow/data.ts`:
 
 - `createUint8Data` / `createUint16Data` / `createUint32Data` / `createInt32Data` / `createFloat64Data` /
   `createBoolData` — primitive columns borrow bounded `values.subarray(0, length)` payloads under the applicable
@@ -1318,8 +1319,8 @@ and every copied boundary is explicit. Helpers live in `packages/arrow-builder/s
 - `createDictionary8Data` / `createDictionary16Data` / `createDictionary32Data` — dictionary columns: an index array +
   the shared UTF-8 dictionary `Column`, the index width chosen by unique count.
 - `concatenateUint8Arrays` / `concatenateFloat64Arrays` / `concatenateNullBitmaps`
-  (`packages/lmao/src/lib/arrow/utils.ts`) — buffer-chain concatenation across overflow buffers (one copy, still cheaper
-  than per-value `append()`).
+  (`packages/2-storage/lmao/src/lib/arrow/utils.ts`) — buffer-chain concatenation across overflow buffers (one copy,
+  still cheaper than per-value `append()`).
 
 `convertToArrow.ts` itself drives `buildColumn` / `buildData` / `buildTable` over these primitives, plus
 `buildTimestampColumn`, `buildEntryTypeColumn`, `buildPerBufferDictColumn`, and `buildBinaryColumnFromBuffers` for the

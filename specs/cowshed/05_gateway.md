@@ -239,17 +239,18 @@ same hint follows a link it could not replace. With no `cowshed` on `PATH` the h
 **One artifact.** The daemon runs the stable name and the typed `cowshed` reaches it, so they are the same bytes, and
 only an install changes them: `setup`, or `gateway start`, which installs the running build the same way but leaves the
 `PATH` entry alone. A rebuild in a checkout changes nothing on `PATH` until a setup runs from that build. This exists
-because `~/.bun/bin/cowshed` was once a hand-made link to a checkout's `packages/cowshed/bin/cowshed`, the launcher that
-runs that checkout's build (06_cli.md "Launcher"): every rebuild there changed the CLI every agent used while the daemon
-kept the build setup had installed, the daemon then refused the CLI's verbs ("the cowshed daemon is build X; this
-cowshed is build Y", 11_shell.md), and a removal refused half-way failed its own state restoration too.
+because `~/.bun/bin/cowshed` was once a hand-made link to a checkout's `packages/6-platform/cowshed/bin/cowshed`, the
+launcher that runs that checkout's build (06_cli.md "Launcher"): every rebuild there changed the CLI every agent used
+while the daemon kept the build setup had installed, the daemon then refused the CLI's verbs ("the cowshed daemon is
+build X; this cowshed is build Y", 11_shell.md), and a removal refused half-way failed its own state restoration too.
 
 `cowshed setup` typed at a shell therefore runs the installed copy itself, and installs nothing: it says so, and names
 the remedy. To install another build, run that build's own binary by its path — a release build's
-`dist/bin/<platform>/cowshed setup`; a checkout's `packages/cowshed/bin/cowshed` runs its development build, which setup
-refuses (06_cli.md "Launcher"). Such a run still repairs everything else, the plist included, and restarts a gateway
-that answers while running other bytes than the build it leaves installed (status `executableSha256`): launchd keeps a
-running process whatever the stable name now says, so this is what ends the disagreement the build refusal names.
+`dist/bin/<platform>/cowshed setup`; a checkout's `packages/6-platform/cowshed/bin/cowshed` runs its development build,
+which setup refuses (06_cli.md "Launcher"). Such a run still repairs everything else, the plist included, and restarts a
+gateway that answers while running other bytes than the build it leaves installed (status `executableSha256`): launchd
+keeps a running process whatever the stable name now says, so this is what ends the disagreement the build refusal
+names.
 
 **Install order and rollback.** Every install holds the install slot (below). An install that replaces the running build
 refuses a debug build and a build that does not contain the installed one (below) before anything is installed. With the
@@ -830,17 +831,18 @@ kernel wakes them all and the first to retry wins, and it names no holder in ord
 **A publish holds the land turn.** A release workflow that versions, tags and pushes a release commit onto main from a
 CI runner (smoothbricks' `publish.yml`, about 45 minutes) writes the push remote's main once, at the end of its run, and
 refuses a main that moved while it built: its tags and tarballs describe the release commit's tree and its platform legs
-built the dispatch commit (packages/cli/PUBLISH.md, "Invariants"), so it never rebases onto commits it did not build.
-Measured 2026-11-10: run 42752601857 failed at its final push, "Release branch main diverged", because a land pushed
-main while it ran. The runner cannot take the host's turn, so the host takes it for the run: from main's checkout,
+built the dispatch commit (packages/4-devtools/cli/PUBLISH.md, "Invariants"), so it never rebases onto commits it did
+not build. Measured 2026-11-10: run 42752601857 failed at its final push, "Release branch main diverged", because a land
+pushed main while it ran. The runner cannot take the host's turn, so the host takes it for the run: from main's
+checkout,
 `cowshed land-turn <repo> --workspace publish -- direnv exec . smoo release dispatch [--bump <bump>] [--projects <list>]`
-dispatches the workflow and exits only once its run has completed, with the run's verdict (packages/cli/README.md,
-`smoo release dispatch`). Lands queue behind it as behind any land, and the first one after it finds the release commit
-on the remote and fast-forwards main to it (02_workspaces.md "A declared land" step 3). A land pushes after its turn
-ends, so the turn alone does not fence a push already pending: the dispatch refuses while main's head is a commit the
-remote's branch does not hold, and is run again once that push has landed. A publish takes no ref turn: a doc commit
-moves main's checkout, never the remote, so it never breaks the run's push. The dispatch holds the turn for the whole
-run, so its caller starts it in a session of its own, as a land's (above).
+dispatches the workflow and exits only once its run has completed, with the run's verdict
+(packages/4-devtools/cli/README.md, `smoo release dispatch`). Lands queue behind it as behind any land, and the first
+one after it finds the release commit on the remote and fast-forwards main to it (02_workspaces.md "A declared land"
+step 3). A land pushes after its turn ends, so the turn alone does not fence a push already pending: the dispatch
+refuses while main's head is a commit the remote's branch does not hold, and is run again once that push has landed. A
+publish takes no ref turn: a doc commit moves main's checkout, never the remote, so it never breaks the run's push. The
+dispatch holds the turn for the whole run, so its caller starts it in a session of its own, as a land's (above).
 
 **A ticket's life is said.** Measured 2026-10-21: a land queued for 635 s vanished with its agent's session, its log
 stopping mid-wait, and nothing recorded it, so it read as running for half an hour while it did not exist. The gateway
@@ -1615,10 +1617,10 @@ the handshake bound.
   `output_within`, `run_by_progress` and its `run_to_log` and `output_by_progress`, `connect_unix`) or
   `cowshed_os::flock` (`exclusive`, `queued`). A kept site allows `clippy::disallowed_methods` for its one item or
   statement beside `// WHY unbounded: <what ends the wait>`, and `cowshed:wait-why` (WAIT-WHY,
-  `packages/nx-plugin/src/wait-why-policy.ts`, a dependency of `cowshed:lint`) refuses the allow without it, and refuses
-  a reason that records `debt:`: that names a stall the site leaves, not an end, so the site is bounded instead. Tests
-  wait through `cowshed_os::test_backstop`'s helpers, bounded by the no-progress backstop; a test keeps a raw wait, with
-  its WHY, only where a helper thread would change what it measures.
+  `packages/4-devtools/nx-plugin/src/wait-why-policy.ts`, a dependency of `cowshed:lint`) refuses the allow without it,
+  and refuses a reason that records `debt:`: that names a stall the site leaves, not an end, so the site is bounded
+  instead. Tests wait through `cowshed_os::test_backstop`'s helpers, bounded by the no-progress backstop; a test keeps a
+  raw wait, with its WHY, only where a helper thread would change what it measures.
 
 ## Disk-lifecycle lease
 
@@ -3329,7 +3331,7 @@ detached. A watch that cannot start, or whose kernel events fail, says so on std
 mount then waits for a verb or the next start.
 
 A RAM temp volume is no held workspace: its disk is its keeping caller's ("RAM disks"), and a lost mount of it is
-settled through its leases (`packages/nx-plugin/README.md`, RAM temp).
+settled through its leases (`packages/4-devtools/nx-plugin/README.md`, RAM temp).
 
 The regression is `cowshed-cli`'s `real_apfs_a_removal_under_the_lost_mount_watch_leaves_a_held_build_detach_unpinned`.
 One real fixture proves that the watch remounts its independently unmounted shed at the recorded path, leaves the shed's

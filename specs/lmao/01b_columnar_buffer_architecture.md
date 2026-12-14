@@ -62,9 +62,10 @@ Span completion entry types (all written to row 1):
 7. **writeIndex starts at 2**: After span initialization, ready for event appends
 
 The row-0/row-1/writeIndex=2 contract is written by the `ITraceRoot` primitives `_writeSpanStart` and `_writeSpanEnd`
-(declared in `packages/lmao/src/lib/traceRoot.ts`; implemented in `traceRoot.node.ts` and `traceRoot.es.ts`; see
-[01b3](./01b3_high_precision_timestamps.md)). Row 1 is pre-initialized to `span-exception` in `traceRoot.node.ts:98-101`
-and overwritten on completion by `_writeSpanEnd`; `spanContext.ts` holds the `writeSpanEnd` entry point.
+(declared in `packages/2-storage/lmao/src/lib/traceRoot.ts`; implemented in `traceRoot.node.ts` and `traceRoot.es.ts`;
+see [01b3](./01b3_high_precision_timestamps.md)). Row 1 is pre-initialized to `span-exception` in
+`traceRoot.node.ts:98-101` and overwritten on completion by `_writeSpanEnd`; `spanContext.ts` holds the `writeSpanEnd`
+entry point.
 
 ### ctx.tag Semantics (Datadog/Jaeger Pattern) <a id="smoo/lmao!n/buffer-arch-ctx-tag-semantics"></a>
 

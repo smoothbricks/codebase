@@ -11,23 +11,23 @@ import { deadlinePlugin } from './tooling/checks/no-unbounded-wait.ts';
  * test code.
  */
 const packageSources = [
-  'packages/*/src/**/*.ts',
-  'packages/*/src/**/*.tsx',
-  'packages/lmao/crates/lmao-core/schema/*.ts',
+  'packages/*/*/src/**/*.ts',
+  'packages/*/*/src/**/*.tsx',
+  'packages/2-storage/lmao/crates/lmao-core/schema/*.ts',
 ];
 export const UNBOUNDED_WAIT_SOURCES = {
   files: packageSources,
   ignores: [
     // The primitive's own module is the bound.
-    'packages/lmao/src/lib/errors/Deadline.ts',
+    'packages/2-storage/lmao/src/lib/errors/Deadline.ts',
     // WHY unbounded: test code and the fixtures only tests load wait under the bound the test runner puts on a test
     // that stops finishing (specs/cowshed/08_testing.md).
-    'packages/*/src/**/*.test.ts',
-    'packages/*/src/**/*.test.tsx',
-    'packages/*/src/**/__tests__/**',
-    'packages/*/src/**/testing/**',
-    'packages/nx-plugin/src/testing.ts',
-    'packages/nx-plugin/src/executors/bounded-exec/ram-temp-fixtures.ts',
+    'packages/*/*/src/**/*.test.ts',
+    'packages/*/*/src/**/*.test.tsx',
+    'packages/*/*/src/**/__tests__/**',
+    'packages/*/*/src/**/testing/**',
+    'packages/4-devtools/nx-plugin/src/testing.ts',
+    'packages/4-devtools/nx-plugin/src/executors/bounded-exec/ram-temp-fixtures.ts',
   ],
 };
 
@@ -98,16 +98,16 @@ export default tseslint.config(
       '**/dist-*/**',
       '**/node_modules/**',
       '**/*.disabled.ts',
-      'packages/bend-emit/vendor/**',
+      'packages/3-compiler/bend-emit/vendor/**',
       'tooling/npm-prune-versions.ts',
     ],
   },
   // Non-type-aware baseline rules for JS modules across packages and tooling.
   {
     files: [
-      'packages/*/src/**/*.{js,cjs,mjs,jsx}',
-      'packages/cowshed/crates/cowshed-core/src/build_volume/*.js',
-      'packages/nx-plugin/runtime/**/*.js',
+      'packages/*/*/src/**/*.{js,cjs,mjs,jsx}',
+      'packages/6-platform/cowshed/crates/cowshed-core/src/build_volume/*.js',
+      'packages/4-devtools/nx-plugin/runtime/**/*.js',
       'tooling/**/*.{js,cjs,mjs}',
     ],
     rules: jsBaselineRules,
@@ -163,11 +163,11 @@ export default tseslint.config(
     linterOptions: { reportUnusedDisableDirectives: 'off' },
   },
   {
-    files: ['packages/*/src/**/*.test.ts', 'packages/*/src/**/*.test.tsx', 'packages/*/src/**/__tests__/**/*.ts'],
+    files: ['packages/*/*/src/**/*.test.ts', 'packages/*/*/src/**/*.test.tsx', 'packages/*/*/src/**/__tests__/**/*.ts'],
     languageOptions: {
       parserOptions: {
         projectService: false,
-        project: ['./packages/*/tsconfig.test.json'],
+        project: ['./packages/*/*/tsconfig.test.json'],
         tsconfigRootDir: import.meta.dirname,
       },
     },

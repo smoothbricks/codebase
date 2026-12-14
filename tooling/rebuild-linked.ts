@@ -15,11 +15,25 @@ export function linkedRebuilds(
   judge: (packageName: string, directory: string) => readonly StaleBuild[],
 ): string[] {
   const rebuilds = new Set<string>();
-  for (const entry of readdirSync(join(root, 'packages'), { withFileTypes: true })) {
+  const packagesRoot = join(root, 'packages');
+  const candidateDirs: string[] = [];
+  for (const entry of readdirSync(packagesRoot, { withFileTypes: true })) {
     if (!entry.isDirectory()) continue;
-    const directory = join(root, 'packages', entry.name);
+    const directory = join(packagesRoot, entry.name);
+    if (existsSync(join(directory, 'package.json'))) {
+      candidateDirs.push(directory);
+      continue;
+    }
+    for (const nested of readdirSync(directory, { withFileTypes: true })) {
+      if (!nested.isDirectory()) continue;
+      const nestedDir = join(directory, nested.name);
+      if (existsSync(join(nestedDir, 'package.json'))) {
+        candidateDirs.push(nestedDir);
+      }
+    }
+  }
+  for (const directory of candidateDirs) {
     const manifestPath = join(directory, 'package.json');
-    if (!existsSync(manifestPath)) continue;
     const manifest: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
     const name = typeof manifest === 'object' && manifest !== null ? Reflect.get(manifest, 'name') : undefined;
     if (typeof name !== 'string') continue;

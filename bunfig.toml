@@ -7,4 +7,4 @@ preload = ["@smoothbricks/validation/bun/preload"]
 
 [test]
 # Register native ttsc routing before the tracing preload imports source modules.
-preload = ["@smoothbricks/validation/bun/preload", "./packages/lmao/src/bun/trace-preload.ts"]
+preload = ["@smoothbricks/validation/bun/preload", "./packages/2-storage/lmao/src/bun/trace-preload.ts"]

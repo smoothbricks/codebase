@@ -262,9 +262,9 @@ LMAO results serve two purposes with one pair of classes:
 1. **`Result<V, E>` type** - For type-safe error handling with `isErr(Tag)` discrimination
 2. **`Ok`/`Err`** - For fluent result builders that write row 1 eagerly (returned by `ctx.ok()`/`ctx.err()`)
 
-`Result<V, E>` is the union `Ok<V> | Err<E>` (`packages/lmao/src/lib/result.ts`). The same `Ok`/`Err` instances are both
-the type-safe result (`isOk`/`isErr(Tag)`/`map`/`match`/`unwrapOr`) and the fluent buffer-row-1 writer
-(`.with()`/`.message()`/`.line()`) — there is no separate fluent-builder class.
+`Result<V, E>` is the union `Ok<V> | Err<E>` (`packages/2-storage/lmao/src/lib/result.ts`). The same `Ok`/`Err`
+instances are both the type-safe result (`isOk`/`isErr(Tag)`/`map`/`match`/`unwrapOr`) and the fluent buffer-row-1
+writer (`.with()`/`.message()`/`.line()`) — there is no separate fluent-builder class.
 
 ### Result Type
 

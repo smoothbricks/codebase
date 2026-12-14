@@ -448,7 +448,7 @@ the rename left it, its startup listing finding it there (05_gateway.md, "Deleti
 
 The native qualification runs ten complete attach/mount/busy-refusal/holder-close/forget cycles. Every cycle records
 `ioclasscount` before and after and proves that the owned image is no longer registered while its archive remains. The
-[recorded run](../../packages/cowshed/docs/project-retirement-counts.json) kept `AppleDiskImageDevice` and
+[recorded run](../../packages/6-platform/cowshed/docs/project-retirement-counts.json) kept `AppleDiskImageDevice` and
 `DIDeviceIOUserClient` at 163 in every pair, and `IOMedia` at 176; `AppleAPFSVolume` grew by one per detach, 2185
 to 2195. That departed-volume retention is separate from image-device leaks and from retained archive bytes; the run
 performed no daemon restart or helper kill and does not claim to fix Disk Arbitration's retained volume references.

@@ -63,14 +63,14 @@ Linux-aarch64 | Linux-arm64) platform=linux-arm64 ;;
 Linux-x86_64) platform=linux-x64 ;;
 *) platform="unsupported-$(uname -s)-$(uname -m)" ;;
 esac
-failure_summary="$here/../packages/failure-summary/dist/bin/$platform/smoo-nx-failures"
+failure_summary="$here/../packages/4-devtools/failure-summary/dist/bin/$platform/smoo-nx-failures"
 head=$(git -C "$checkout" rev-parse HEAD)
 # The commit <workspace> was rebased onto, where its own commits begin. Main may have gained a doc commit since: the
 # fast-forward then refuses, and cowshed rebases onto it and gates again. The workspace holds no object main gained
 # after the rebase, so main's objects are read beside its own (an alternate, never a fetch: this script moves neither).
 base=$(GIT_ALTERNATE_OBJECT_DIRECTORIES="$(git -C "$main" rev-parse --absolute-git-dir)/objects" git -C "$checkout" merge-base HEAD "$(git -C "$main" rev-parse HEAD)")
 started=$(date +%s)
-publisher="$here/../packages/nx-plugin/dist/bin/smoo-nx-publish.js"
+publisher="$here/../packages/4-devtools/nx-plugin/dist/bin/smoo-nx-publish.js"
 
 
 say() {

@@ -126,10 +126,11 @@ one flush into messages.
 - Consumers must deduplicate by `chunk_id`.
 
 `chunk_id` is a deterministic FNV-1a hash of a canonical, sorted serialization of the envelope fields
-(`buildTraceChunkEnvelope` in `packages/lmao/src/lib/archive/chunkEnvelope.ts`). The Queues lane sets `chunk_ref` to a
-content hash of the message's rows (`QueuesFallbackTransport` in `packages/lmao/src/lib/cloudflare/diagnosticDrain.ts`),
-so a retried send of the same rows yields an identical id. At-least-once delivery and consumer dedup are queue-transport
-contracts, satisfied by the consumer keying on this `chunk_id`.
+(`buildTraceChunkEnvelope` in `packages/2-storage/lmao/src/lib/archive/chunkEnvelope.ts`). The Queues lane sets
+`chunk_ref` to a content hash of the message's rows (`QueuesFallbackTransport` in
+`packages/2-storage/lmao/src/lib/cloudflare/diagnosticDrain.ts`), so a retried send of the same rows yields an identical
+id. At-least-once delivery and consumer dedup are queue-transport contracts, satisfied by the consumer keying on this
+`chunk_id`.
 
 ## Failure Handling <a id="smoo/lmao!n/cf-fetch-wrapper-failure-handling"></a>
 
@@ -145,9 +146,9 @@ not this package.
 Queue consumers should route drained `TraceChunkQueueMessage`s into an archival flow built on LMAO's data-plane
 primitives:
 
-- LMAO owns data-plane chunk primitives in `packages/lmao/src/lib/archive/`: `buildTraceChunkEnvelope` (`chunk_id`),
-  `inspectPartitionCardinality` / `splitChunkByPartition` (partition inspection and split), and `compactTraceChunks`
-  (compaction).
+- LMAO owns data-plane chunk primitives in `packages/2-storage/lmao/src/lib/archive/`: `buildTraceChunkEnvelope`
+  (`chunk_id`), `inspectPartitionCardinality` / `splitChunkByPartition` (partition inspection and split), and
+  `compactTraceChunks` (compaction).
 
 1. Persists immutable Arrow chunks (for example to R2) with append-only catalog records.
 2. Periodically compacts small chunks into time-windowed Arrow/Parquet files.
@@ -185,9 +186,9 @@ async function flushTraceBatch<B extends OpContextBinding>(
 }
 ```
 
-`DiagnosticDrainTracer.flush()` (`packages/lmao/src/lib/cloudflare/diagnosticDrain.ts`) runs this routine with the
-`enqueue` seam as its constructor-injected transport, and reports a failed send through its `onSendError` hook instead
-of rejecting.
+`DiagnosticDrainTracer.flush()` (`packages/2-storage/lmao/src/lib/cloudflare/diagnosticDrain.ts`) runs this routine with
+the `enqueue` seam as its constructor-injected transport, and reports a failed send through its `onSendError` hook
+instead of rejecting.
 
 ## Related <a id="smoo/lmao!n/cf-fetch-wrapper-related"></a>
 

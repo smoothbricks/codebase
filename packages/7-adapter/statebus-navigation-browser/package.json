@@ -1,0 +1,99 @@
+{
+  "name": "@smoothbricks/statebus-navigation-browser",
+  "version": "0.1.3",
+  "type": "module",
+  "description": "Explicitly owned browser history and URL-observation adapter for StateBus navigation.",
+  "license": "MIT",
+  "author": "SmoothBricks Contributors",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smoothbricks/codebase.git",
+    "directory": "packages/7-adapter/statebus-navigation-browser"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "development": "./src/index.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist",
+    "src",
+    "!**/*.tsbuildinfo"
+  ],
+  "dependencies": {
+    "@smoothbricks/statebus-navigation-core": "workspace:*",
+    "tslib": "^2.9.1"
+  },
+  "devDependencies": {
+    "@smoothbricks/statebus-core": "workspace:*",
+    "@smoothbricks/statebus-react": "workspace:*",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "fast-check": "^4.11.0",
+    "playwright": "^1.65.2",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "scripts": {
+    "test": "nx run statebus-navigation-browser:test --outputStyle=stream"
+  },
+  "nx": {
+    "name": "statebus-navigation-browser",
+    "tags": [
+      "npm:public",
+      "wiring:enforced"
+    ],
+    "targets": {
+      "lint": {},
+      "test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "options": {
+          "command": "bun test --timeout=0",
+          "cwd": "{projectRoot}/src",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "test-browser": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "dependsOn": [
+          "...",
+          "build",
+          {
+            "target": "build",
+            "projects": [
+              "cli"
+            ]
+          }
+        ],
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh sh -c 'if [ -n \"${PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH:-}\" ]; then printf \"configured-chromium\\n\"; else printf \"managed-chromium\\n\"; fi'"
+          }
+        ],
+        "parallelism": false,
+        "options": {
+          "command": "smoo playwright run bun test --timeout=0 browser",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      }
+    }
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

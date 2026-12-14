@@ -15,9 +15,9 @@ store's cells and not a call into the store.
 ## 1. The seam
 
 **Two layers, and no third.** The logical seam every lane implements is `TraceRootFactory`
-(`packages/lmao/src/lib/traceRoot.ts`) with its four monomorphic primitives (`_timestampNow`, `_appendLogEntry`,
-`_writeSpanStart`, `_writeSpanEnd`). The physical seam for row storage is `ThreadSpanBufferBinding`
-(`packages/lmao/src/lib/wasm/threadSpanBuffer.ts`), which is provider-neutral and string-level:
+(`packages/2-storage/lmao/src/lib/traceRoot.ts`) with its four monomorphic primitives (`_timestampNow`,
+`_appendLogEntry`, `_writeSpanStart`, `_writeSpanEnd`). The physical seam for row storage is `ThreadSpanBufferBinding`
+(`packages/2-storage/lmao/src/lib/wasm/threadSpanBuffer.ts`), which is provider-neutral and string-level:
 
 - **Lifecycle, as calls:** `openSpan`, `openSpanStatic`, `end`, `appendLog`, `appendLogStatic`, `setScope`,
   `setCompletionMessage`, `intern`, `reset`, `free`. Each is one call into the store. What crosses: integers (span id,
@@ -57,9 +57,10 @@ per value, each far costlier than a store, to move a value into memory JavaScrip
 
 ## 2. The registration inversion
 
-**Host-first adoption by conformance, in `packages/lmao/src/lib/span-buffer/aot/{abi.ts,v1.ts}`.** The realm-global slot
-`Symbol.for('@smoothbricks/lmao/span-buffer/aot/v1')` stays the single ABI point that compiler-generated code reads
-(`packages/lmao-ttsc/plugin/driver/spanbuffer_aot.go`). Rules, decided once at realm setup:
+**Host-first adoption by conformance, in `packages/2-storage/lmao/src/lib/span-buffer/aot/{abi.ts,v1.ts}`.** The
+realm-global slot `Symbol.for('@smoothbricks/lmao/span-buffer/aot/v1')` stays the single ABI point that
+compiler-generated code reads (`packages/3-compiler/lmao-ttsc/plugin/driver/spanbuffer_aot.go`). Rules, decided once at
+realm setup:
 
 - empty slot → `v1` installs lmao's frozen default (non-enumerable, non-configurable, non-writable);
 - occupant conforming to `SpanBufferAotRuntime` (`abi.ts`) → `v1` adopts it and installs nothing — generated writers
@@ -80,7 +81,7 @@ exported from lmao (a second way to do the same thing; the slot plus evaluation 
 ## 3. Span start
 
 **Span start lives with the buffer allocator of each lane; the compiler never emits it.** ttsc's only span-adjacent
-output is the generated `span_id` getter (`packages/lmao-ttsc/plugin/driver/spanbuffer_aot.go`).
+output is the generated `span_id` getter (`packages/3-compiler/lmao-ttsc/plugin/driver/spanbuffer_aot.go`).
 
 - **Browser / Node / react-native (JS heap):** `writeSpanStart` at buffer creation through the class-carried lifecycle
   writers (`buffer._appenders.writeSpanStart`, installed once per generated buffer class prototype by
@@ -139,9 +140,9 @@ and pays a call or a trap per value for it.
 **One compiler output serves all five lanes; there is no second artifact.** The emitted call shapes are lane-neutral:
 
 - Static templates lower to `_infoTemplate(denseIndex)`-family calls
-  (`packages/lmao/src/lib/codegen/spanLoggerGenerator.ts`); on JS-heap lanes they store a `u16` local id, on the thread
-  lane the id routes to `appendLogStatic` as a one-based `VocabularyId` (0 in a packed header means "this row's message
-  is dynamic"). A provider whose store holds no copy of the process vocabulary resolves the id with
+  (`packages/2-storage/lmao/src/lib/codegen/spanLoggerGenerator.ts`); on JS-heap lanes they store a `u16` local id, on
+  the thread lane the id routes to `appendLogStatic` as a one-based `VocabularyId` (0 in a packed header means "this
+  row's message is dynamic"). A provider whose store holds no copy of the process vocabulary resolves the id with
   `threadVocabularyText` and interns the text once.
 - `loginline.go`'s emitted `$$l._writeIndex = $$i;` and the direct message/line stores are writes against the _buffer
   the slot runtime materialized_. On JS-heap lanes those are real TypedArray/array stores; on the thread lane the
@@ -201,7 +202,7 @@ providers is authority, not speed.
   overflow block included. Each per-element symbol makes `calls ≤ 2` with `grow = 0`, and the itemized residue after
   warmup is first-seen interns, owned by the arena. Every native-row-store lane (wasm, plain-Bun `thread_ffi`, an
   embedding host) shows the same symbols with the same counts. JS-heap lanes are outside the Rust census; their gate is
-  the ABBA harness floors (`packages/lmao/benchmarks/abba-lanes.ts`, floors, not means).
+  the ABBA harness floors (`packages/2-storage/lmao/benchmarks/abba-lanes.ts`, floors, not means).
 - **Tier-1 twin row:**
 
 | Rule       | Input                                      | Pass condition                                                                                                                                               | Start tier  |

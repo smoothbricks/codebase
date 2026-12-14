@@ -1135,7 +1135,8 @@ run (its CPU pool and reservation endpoints) is a child of the run that ends wit
 run takes none of it along (`patches/README.md`, "A run's task hooks run in its own process"). A hook a worker runs sets
 `process.env` as Nx expects, and the patched worker records those writes whatever the isolation setting and the daemon
 say, so the environment a `preTasksExecution` publishes reaches the run's task processes whether or not the client has a
-daemon (`patches/README.md`, "Event-driven daemon validity"; `packages/nx-plugin/src/nx-local-plugin-hook-env.test.ts`).
+daemon (`patches/README.md`, "Event-driven daemon validity";
+`packages/4-devtools/nx-plugin/src/nx-local-plugin-hook-env.test.ts`).
 
 A graph-request failure, including a local plugin load refusal, is answered without stopping the daemon. Where local
 plugins load in workers, a source fix can retry graph preparation without replacing that daemon or unrelated plugin
@@ -1167,16 +1168,16 @@ at once (pinned Nx 24.0.6, `daemon/client/client.js` and `daemon/server/server.j
 
 One escape exists, for tests only: a test whose subject is a daemon's retirement must be able to create what it retires.
 A fixture `nx` spawned with the named `FIXTURE_STARTS_ITS_OWN_DAEMON` option
-(`packages/cli/src/release/__tests__/helpers/fixture-repo.ts`) runs without `NX_DAEMON_START`, so its client starts the
-fixture's own daemon; that one child alone, never the job or any other fixture `nx`, which keep the rule. The daemon is
-started with `SMOO_FIXTURE_NX_DAEMON` naming its fixture root, and the test proves the daemon it retires carries it, so
-it cannot pass on a daemon some other run left. The escape is named at every call site because an invisible one would
-become the leak the rule exists to stop: the fixture-environment test
-(`packages/cli/src/release/__tests__/fixture-repo.test.ts`) proves that only the escape drops `NX_DAEMON_START`, and
-`packages/nx-plugin/src/nx-daemon-start-never.test.ts` proves that a client under it starts no daemon. An explicit
-`nx daemon --start` is a start like any other: under `NX_DAEMON_START=never` the patched Nx refuses it as policy,
-exiting 1 with a reason naming the variable and the fixture escape, so the escape is the only path by which a job's
-process starts a daemon.
+(`packages/4-devtools/cli/src/release/__tests__/helpers/fixture-repo.ts`) runs without `NX_DAEMON_START`, so its client
+starts the fixture's own daemon; that one child alone, never the job or any other fixture `nx`, which keep the rule. The
+daemon is started with `SMOO_FIXTURE_NX_DAEMON` naming its fixture root, and the test proves the daemon it retires
+carries it, so it cannot pass on a daemon some other run left. The escape is named at every call site because an
+invisible one would become the leak the rule exists to stop: the fixture-environment test
+(`packages/4-devtools/cli/src/release/__tests__/fixture-repo.test.ts`) proves that only the escape drops
+`NX_DAEMON_START`, and `packages/4-devtools/nx-plugin/src/nx-daemon-start-never.test.ts` proves that a client under it
+starts no daemon. An explicit `nx daemon --start` is a start like any other: under `NX_DAEMON_START=never` the patched
+Nx refuses it as policy, exiting 1 with a reason naming the variable and the fixture escape, so the escape is the only
+path by which a job's process starts a daemon.
 
 One Nx state per checkout. Every job of an Nx project (`nx.json`, 15_capabilities.md), read-write or read-only, gets
 `NX_WORKSPACE_DATA_DIRECTORY` and `NX_CACHE_DIRECTORY` naming the checkout's own `<project>/.nx/workspace-data` and
@@ -1193,7 +1194,7 @@ task history from the checked-in plugins, which any read-write job would run any
 client under the client's own boundary. The supervisor binds `NX_WORKSPACE_ROOT_PATH` to the Nx project root: the
 workspace, or the capability's override directory. The managed shell publishes the same owner beside its socket
 override, so a wrapper entering another root discards that owner's state locations rather than sharing its daemon
-(`packages/nx-plugin/README.md`).
+(`packages/4-devtools/nx-plugin/README.md`).
 
 Build-volume write authority is a controller-only `build_volume_mount` selected for each job, not a filesystem grant in
 a repository's configuration or a path accepted from a job request. It names exactly one physical mount beneath the
@@ -1342,8 +1343,8 @@ An open request connection, registered watcher or graph listener retains the dae
 request connection resets the full idle interval. A plugin worker, and the daemon itself, is the daemon's client only
 while it waits on a reply: code the daemon runs that reaches Nx through another copy of the nx package (a sync generator
 of a plugin linked from outside the checkout) asks the daemon over its own socket, and a connection it kept would retain
-the daemon for life, so each lets go of its connection once its request queue drains (packages/nx-plugin README, "The
-daemon is its own client only while it waits on a reply"). The non-default, uncached target
+the daemon for life, so each lets go of its connection once its request queue drains (packages/4-devtools/nx-plugin
+README, "The daemon is its own client only while it waits on a reply"). The non-default, uncached target
 `bun nx run tooling:nx-daemon-idle-proof` compiles `tooling/nx-daemon-idle-proof.ts` with the canonical Typia transform,
 then exercises a connected silent client past five minutes and the daemon's departure five minutes after disconnection,
 using its real kernel process and daemon log. It stays outside the ordinary bounded test shards.
@@ -1402,9 +1403,9 @@ the record names it. Containment, the untrusted record and land adoption would e
 sandbox profile and held-lock commands keep `NX_DAEMON_START=never` for some clients; racing starters and the idle stop
 keep the patch's claim hunks and the keeper's stop. Letting stock Nx start the daemon moves work into cowshed instead of
 removing any, and the patch keeps its daemon hunks (`patches/README.md`, "Can the daemon hunks be dropped?"). Code paths
-are relative to `packages/cowshed/crates/cowshed-core/src/`, specs to `specs/cowshed/` and Nx files to `dist/src/` of
-the then pinned Nx 23.2.1; line numbers are those of commit `d2dc2aaef9`. Nx 24 moved some of that code, and its patch
-carries the same daemon hunks on it.
+are relative to `packages/6-platform/cowshed/crates/cowshed-core/src/`, specs to `specs/cowshed/` and Nx files to
+`dist/src/` of the then pinned Nx 23.2.1; line numbers are those of commit `d2dc2aaef9`. Nx 24 moved some of that code,
+and its patch carries the same daemon hunks on it.
 
 - **Containment.** On macOS a job owns its held leader's group plus every life its process fold holds running, in the
   group or not (`runtime/process_events.rs:543-561`), and those lives "remain owned after setsid, reparenting, exec, or

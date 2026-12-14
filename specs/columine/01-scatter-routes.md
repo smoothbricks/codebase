@@ -36,8 +36,8 @@ Nothing is deduplicated, deferred or grouped by key or route, so one reduce over
 byte-identical to reducing its rows one call at a time, in arrival order; only the change flags differ, because they
 record what the last call changed. The probe form reads its probe slot as it stands at each element, so it keeps this
 equivalence while no other block of the program writes the probe slot within the batch.
-`packages/columine/crates/columine-vm/tests/scatter_fold.rs` pins the equivalence for all three opcodes: a case table
-that also checks the resulting fields, and a property test per opcode over random rows.
+`packages/1-base/columine/crates/columine-vm/tests/scatter_fold.rs` pins the equivalence for all three opcodes: a case
+table that also checks the resulting fields, and a property test per opcode over random rows.
 
 ## Admission and verification
 

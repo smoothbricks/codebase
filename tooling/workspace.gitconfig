@@ -23,7 +23,7 @@
 
 [smoothbricks]
 	# Shapes no text of this public repository carries, judged as publicDenylist patterns by the pre-commit,
-	# commit-msg and pre-push hooks (packages/cli/README.md, "check-public-denylist"). A shape names no private
+	# commit-msg and pre-push hooks (packages/4-devtools/cli/README.md, "check-public-denylist"). A shape names no private
 	# value, so unlike a private project name it may be committed: every clone, shed and push then reads it.
 	# public-denylist-hooks.test.ts reads these values and proves that each one refuses and passes ordinary text.
 	# A chat message id.

@@ -2,7 +2,7 @@ name: StateBus browser tests
 on:
   pull_request:
     paths:
-      - 'packages/statebus-*/**'
+      - 'packages/*/statebus-*/**'
       - 'bun.lock'
       - 'package.json'
       - 'tsconfig*.json'
@@ -10,11 +10,11 @@ on:
       - '.github/actions/setup-devenv/**'
       - '.github/actions/cache-node-modules/**'
       - 'tooling/direnv/**'
-      - 'packages/nx-plugin/managed/raw/tooling/direnv/**'
+      - 'packages/4-devtools/nx-plugin/managed/raw/tooling/direnv/**'
   push:
     branches: [main]
     paths:
-      - 'packages/statebus-*/**'
+      - 'packages/*/statebus-*/**'
       - 'bun.lock'
       - 'package.json'
       - 'tsconfig*.json'
@@ -22,7 +22,7 @@ on:
       - '.github/actions/setup-devenv/**'
       - '.github/actions/cache-node-modules/**'
       - 'tooling/direnv/**'
-      - 'packages/nx-plugin/managed/raw/tooling/direnv/**'
+      - 'packages/4-devtools/nx-plugin/managed/raw/tooling/direnv/**'
 permissions:
   contents: read
 concurrency:

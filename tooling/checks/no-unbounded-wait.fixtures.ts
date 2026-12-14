@@ -29,8 +29,8 @@ const fixtures: Record<string, string> = {
       typeRoots: [join(workspace, 'node_modules/@types')],
       types: ['node', 'bun'],
       paths: {
-        '@smoothbricks/lmao/result': [join(workspace, 'packages/lmao/src/lib/result.ts')],
-        '@smoothbricks/lmao/errors/Deadline': [join(workspace, 'packages/lmao/src/lib/errors/Deadline.ts')],
+        '@smoothbricks/lmao/result': [join(workspace, 'packages/2-storage/lmao/src/lib/result.ts')],
+        '@smoothbricks/lmao/errors/Deadline': [join(workspace, 'packages/2-storage/lmao/src/lib/errors/Deadline.ts')],
       },
       skipLibCheck: true,
     },

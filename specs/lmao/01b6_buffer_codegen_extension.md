@@ -31,8 +31,8 @@ allows code generation while a worker's top-level modules evaluate and refuses i
 (`EvalError: Code generation from strings disallowed for this context`), so a module-init probe alone answers wrongly
 there.
 
-`packages/arrow-builder/src/lib/buffer/codegenCapability.ts` decides once, at module init, and every build site reads
-that single decision through `activeMaterializerMode()`:
+`packages/2-storage/arrow-builder/src/lib/buffer/codegenCapability.ts` decides once, at module init, and every build
+site reads that single decision through `activeMaterializerMode()`:
 
 1. workerd selects **closure** without probing. Either of two documented Workers runtime signals identifies it:
    `navigator.userAgent === 'Cloudflare-Workers'` (global_navigator, default since compatibility date 2022-03-21;
@@ -45,11 +45,11 @@ that single decision through `activeMaterializerMode()`:
 The decision is fixed for the process, so one schema never has both class kinds live. Build sites do not catch
 `EvalError`: a refusal on the compiled path is a selection bug and surfaces as one. `setMaterializerModeOverride` forces
 a mode for parity suites (forcing `compiled` where codegen is unsupported throws), and class caches are keyed by mode.
-`packages/arrow-builder/src/lib/buffer/__tests__/workerdRequestCodegen.test.ts` (ColumnBuffer/ColumnWriter) and
-`packages/lmao/src/lib/__tests__/workerd-request-codegen.test.ts` (every class above) reproduce workerd's policy in a
-fresh process — codegen allowed while modules evaluate, refused afterwards — and require each class to build and write,
-both when `navigator` identifies workerd and when only `WebSocketPair` does. With neither signal the same process fails
-with `EvalError` on its first class build, which shows that the refusal reaches the compiled path.
+`packages/2-storage/arrow-builder/src/lib/buffer/__tests__/workerdRequestCodegen.test.ts` (ColumnBuffer/ColumnWriter)
+and `packages/2-storage/lmao/src/lib/__tests__/workerd-request-codegen.test.ts` (every class above) reproduce workerd's
+policy in a fresh process — codegen allowed while modules evaluate, refused afterwards — and require each class to build
+and write, both when `navigator` identifies workerd and when only `WebSocketPair` does. With neither signal the same
+process fails with `EvalError` on its first class build, which shows that the refusal reaches the compiled path.
 
 ## ColumnBuffer Extension Mechanism <a id="smoo/lmao!n/buffer-codegen-extension-mechanism"></a>
 
@@ -100,7 +100,7 @@ Properties are declared inside `constructorCode`, so they land in the fixed hidd
 ### Usage Example (lmao extending arrow-builder)
 
 ```typescript
-// PACKAGE: lmao (packages/lmao/src/lib/spanBuffer.ts)
+// PACKAGE: lmao (packages/2-storage/lmao/src/lib/spanBuffer.ts)
 // This code lives in lmao but calls arrow-builder's getColumnBufferClass()
 const SpanBufferClass = getColumnBufferClass(schema, {
   constructorParams: 'stats, parent, isChained, callsiteMetadata, opMetadata, traceRoot, vocabularyGeneration',
@@ -274,7 +274,7 @@ This enables V8 to:
 **Purpose**: Extend the base buffer with typed columns based on tag attribute schemas.
 
 **PACKAGE**: This section describes **lmao**-level code that uses arrow-builder's extension mechanism. The factory
-functions (`createSpanBuffer`, `getSpanBufferClass`) live in `packages/lmao/src/lib/spanBuffer.ts`.
+functions (`createSpanBuffer`, `getSpanBufferClass`) live in `packages/2-storage/lmao/src/lib/spanBuffer.ts`.
 
 **See Also**: [Trace Schema System](./01a_trace_schema_system.md) for how schemas are defined.
 
@@ -301,7 +301,7 @@ interface ComposedSpanBuffer extends SpanBuffer {
 
 ### createSpanBuffer Factory <a id="smoo/lmao!n/buffer-codegen-create-factory"></a>
 
-`createSpanBuffer` (`packages/lmao/src/lib/spanBuffer.ts`) takes
+`createSpanBuffer` (`packages/2-storage/lmao/src/lib/spanBuffer.ts`) takes
 `(schema, traceRoot, opMetadata, capacity?, plannedClass?)`. A compiler-planned class
 (`opMetadata._physicalLayoutPlan.SpanBufferClass`) is used when present, and its capacity hint is validated when the
 runtime hint is decoded. Direct calls resolve capacity with `resolveSpanBufferCapacity`, which applies
@@ -359,10 +359,10 @@ export function createSpanBuffer<T extends LogSchema>(
 
 ### getSpanBufferClass Generator <a id="smoo/lmao!n/buffer-codegen-get-class"></a>
 
-`getSpanBufferClass` (`packages/lmao/src/lib/spanBuffer.ts`) generates one class per schema and cache key (materializer
-mode, message layout family, physical layout, eager-column key), cached in a `WeakMap` keyed by schema. The
-`constructorParams` are `stats, parent, isChained, callsiteMetadata, opMetadata, traceRoot, vocabularyGeneration`, and
-the injected `dependencies` are `copyThreadIdTo`, `getThreadId`, `EMPTY_SCOPE`, and `checkCapacityTuning`. The span
+`getSpanBufferClass` (`packages/2-storage/lmao/src/lib/spanBuffer.ts`) generates one class per schema and cache key
+(materializer mode, message layout family, physical layout, eager-column key), cached in a `WeakMap` keyed by schema.
+The `constructorParams` are `stats, parent, isChained, callsiteMetadata, opMetadata, traceRoot, vocabularyGeneration`,
+and the injected `dependencies` are `copyThreadIdTo`, `getThreadId`, `EMPTY_SCOPE`, and `checkCapacityTuning`. The span
 counter is `globalThis.globalSpanCounter`, module-level and per worker. The full constructor body lives in
 [01b5 §Constructor Implementation](./01b5_spanbuffer_memory_layout.md#smoo/lmao!n/spanbuffer-layout.constructor).
 
@@ -420,10 +420,10 @@ export function getSpanBufferClass<T extends LogSchema>(
 
 ### createOverflowBuffer (Overflow Chaining) <a id="smoo/lmao!n/buffer-codegen-overflow"></a>
 
-`createOverflowBuffer` (`packages/lmao/src/lib/spanBuffer.ts`) creates the continuation buffer when the current buffer
-fills. It reads capacity from the class's static `stats.capacity`, 8-aligned, and passes the original buffer as `parent`
-so the chain shares identity. It copies `_callsiteMetadata`, `_opMetadata`, `_traceRoot`, and `_vocabularyGeneration`
-from the original, links the chain through `buffer._overflow`, and registers the link with
+`createOverflowBuffer` (`packages/2-storage/lmao/src/lib/spanBuffer.ts`) creates the continuation buffer when the
+current buffer fills. It reads capacity from the class's static `stats.capacity`, 8-aligned, and passes the original
+buffer as `parent` so the chain shares identity. It copies `_callsiteMetadata`, `_opMetadata`, `_traceRoot`, and
+`_vocabularyGeneration` from the original, links the chain through `buffer._overflow`, and registers the link with
 `buffer._traceRoot._topology.adoptOverflow`.
 
 ```typescript

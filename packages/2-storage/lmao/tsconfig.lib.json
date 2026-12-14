@@ -1,0 +1,27 @@
+{
+  "extends": "../../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "dist/ts",
+    "tsBuildInfoFile": "dist/ts/tsconfig.lib.tsbuildinfo",
+    "emitDeclarationOnly": false,
+    "forceConsistentCasingInFileNames": true,
+    "types": [],
+    "lib": ["es2022", "esnext.error", "webworker"],
+    "skipLibCheck": true,
+    "customConditions": []
+  },
+  "include": ["src/**/*.ts", "crates/lmao-core/schema/*.ts"],
+  "exclude": ["src/**/__tests__/**", "src/**/*.test.ts", "src/**/*.spec.ts", "src/test-suite-tracer.ts"],
+  "references": [
+    {
+      "path": "../../1-base/aspects/tsconfig.lib.json"
+    },
+    {
+      "path": "../../1-base/validation/tsconfig.lib.json"
+    },
+    {
+      "path": "../arrow-builder/tsconfig.lib.json"
+    }
+  ]
+}

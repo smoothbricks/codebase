@@ -211,7 +211,7 @@ const ruleFixtures = [
 ] as const;
 
 const scopedPaths = [
-  { scope: 'packages', filename: 'packages/cli/src/lint-rules-fixture.ts' },
+  { scope: 'packages', filename: 'packages/4-devtools/cli/src/lint-rules-fixture.ts' },
   { scope: 'tooling', filename: 'tooling/checks/lint-rules-fixture.ts' },
 ] as const;
 
@@ -237,7 +237,7 @@ const unscopedSource = [
   'export const c = { a: 1 } as { a: number };',
   '',
 ].join('\n');
-assertNoCheckedRules('outside every config block', 'packages/cli/lint-rules-fixture.ts', unscopedSource);
+assertNoCheckedRules('outside every config block', 'packages/4-devtools/cli/lint-rules-fixture.ts', unscopedSource);
 
 if (failures > 0) {
   console.error(`lint-rules fixtures: ${failures} failed`);

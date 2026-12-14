@@ -2,7 +2,7 @@ name: StateBus package contracts
 on:
   pull_request:
     paths:
-      - 'packages/statebus-*/**'
+      - 'packages/*/statebus-*/**'
       - 'bun.lock'
       - 'package.json'
       - 'tsconfig*.json'
@@ -10,11 +10,11 @@ on:
       - '.github/actions/setup-devenv/**'
       - '.github/actions/cache-node-modules/**'
       - 'tooling/direnv/**'
-      - 'packages/nx-plugin/managed/raw/tooling/direnv/**'
+      - 'packages/4-devtools/nx-plugin/managed/raw/tooling/direnv/**'
   push:
     branches: [main]
     paths:
-      - 'packages/statebus-*/**'
+      - 'packages/*/statebus-*/**'
       - 'bun.lock'
       - 'package.json'
       - 'tsconfig*.json'
@@ -22,7 +22,7 @@ on:
       - '.github/actions/setup-devenv/**'
       - '.github/actions/cache-node-modules/**'
       - 'tooling/direnv/**'
-      - 'packages/nx-plugin/managed/raw/tooling/direnv/**'
+      - 'packages/4-devtools/nx-plugin/managed/raw/tooling/direnv/**'
 permissions:
   contents: read
 concurrency:
@@ -52,7 +52,7 @@ jobs:
           statebus-core,statebus-react,statebus-data-loader,statebus-tanstack-query,statebus-navigation-core,statebus-navigation-browser,lmao,arrow-builder,validation
           --output-style=static
       - name: Verify actual packed consumers against a fresh registry graph
-        working-directory: packages/statebus-core
+        working-directory: packages/5-engine/statebus-core
         run: bun scripts/verify-packages.mjs --fresh
       - name: Record exact-interest phase diagnostics in both engine orderings
         env:
@@ -69,8 +69,8 @@ jobs:
           mkdir -p .cache/statebus-packages
           git archive HEAD | gzip > .cache/statebus-packages/source.tar.gz
           git rev-parse HEAD > .cache/statebus-packages/revision.txt
-          if [ -d packages/statebus-core/.cache/benchmarks ]; then
-            cp packages/statebus-core/.cache/benchmarks/exact-interest-*.json .cache/statebus-packages/
+          if [ -d packages/5-engine/statebus-core/.cache/benchmarks ]; then
+            cp packages/5-engine/statebus-core/.cache/benchmarks/exact-interest-*.json .cache/statebus-packages/
           fi
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: always()

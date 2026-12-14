@@ -553,8 +553,8 @@ This ensures all entries for a span are contiguous in the Arrow table.
 
 When libraries use prefixed schemas (see [Library Integration Pattern](./01e_library_integration_pattern.md)), every
 span buffer in the tree is still a canonical SpanBuffer with its own library schema and storage layout. A prefixed or
-mapped span carries an immutable `RemapDescriptor` (`packages/lmao/src/lib/logBinding.ts`) that only cold Arrow
-conversion reads:
+mapped span carries an immutable `RemapDescriptor` (`packages/2-storage/lmao/src/lib/logBinding.ts`) that only cold
+Arrow conversion reads:
 
 ```typescript
 /** Dense cold-path remap entry with schema and canonical storage property metadata. */
@@ -595,9 +595,9 @@ The walker passes each span's descriptor to the visitor (see Tree Walking). Pass
 columns from `columns`; column reads resolve an output name through `sourceNames` and read the canonical
 `valuesProperty`/`nullsProperty` of the child buffer. An output name the descriptor does not map is null on a remapped
 span's rows; it never falls back to a same-named source column. A span without a descriptor is read by its own field
-names. `createRemapDescriptor(sourceSchema, outputToSourceMapping)` (`packages/lmao/src/lib/library.ts`) builds the
-descriptor once from the fully composed `.prefix()`/`.mapColumns()` mapping, so nested library composition yields one
-descriptor per span, not a chain of views.
+names. `createRemapDescriptor(sourceSchema, outputToSourceMapping)` (`packages/2-storage/lmao/src/lib/library.ts`)
+builds the descriptor once from the fully composed `.prefix()`/`.mapColumns()` mapping, so nested library composition
+yields one descriptor per span, not a chain of views.
 
 ### Buffer Registration <a id="smoo/lmao!n/arrow-tree-walker.op-registration"></a>
 
@@ -777,7 +777,7 @@ This specification integrates with:
 
 ## References <a id="smoo/lmao!n/arrow-tree-walker.references"></a>
 
-- **Implementation**: `/packages/lmao/src/lib/convertToArrow.ts`
-- **Buffer types**: `/packages/arrow-builder/src/lib/buffer/types.ts`
+- **Implementation**: `/packages/2-storage/lmao/src/lib/convertToArrow.ts`
+- **Buffer types**: `/packages/2-storage/arrow-builder/src/lib/buffer/types.ts`
 - **Package architecture**: `/specs/lmao/00_package_architecture.md`
 - **Arrow table structure**: `/specs/lmao/01f_arrow_table_structure.md`

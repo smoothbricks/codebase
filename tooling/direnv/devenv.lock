@@ -44,11 +44,11 @@
         "mbx": "mbx_2"
       },
       "locked": {
-        "path": "../../packages/cowshed/nix/mbx",
+        "path": "../../packages/6-platform/cowshed/nix/mbx",
         "type": "path"
       },
       "original": {
-        "path": "../../packages/cowshed/nix/mbx",
+        "path": "../../packages/6-platform/cowshed/nix/mbx",
         "type": "path"
       },
       "parent": []

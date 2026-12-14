@@ -99,7 +99,7 @@ const processUser = defineOp('processUser', async ({ tag }, userData) => {
 
 ## Codegen Architecture <a id="smoo/lmao!n/codegen-architecture"></a>
 
-The runtime codegen lives in `packages/lmao/src/lib/codegen/`. `fixedPositionWriterGenerator.ts` generates the
+The runtime codegen lives in `packages/2-storage/lmao/src/lib/codegen/`. `fixedPositionWriterGenerator.ts` generates the
 **TagWriter** (row 0) and **ResultWriter** (row 1) fluent setters — both the object-based `with({...})` and the
 per-field `tag.userId()` setters, with compile-time enum→index mapping, cached per schema (`WeakMap`). The TagWriter
 class is a source-authored constructor with schema-driven prototype methods and runs no `new Function()` under either
@@ -225,9 +225,9 @@ const processUser = defineOp('processUser', async ({ log, tag, scope, span, ok, 
 
 ### _setScope() as Function (NOT stored in buffer columns)
 
-The generated `_setScope()` method (`generateSetScopeMethod` in `packages/lmao/src/lib/codegen/spanLoggerGenerator.ts`)
-is **SEPARATE from buffer columns**. Scope values live in the span buffer's `_scopeValues`, an immutable frozen object,
-not in TypedArrays.
+The generated `_setScope()` method (`generateSetScopeMethod` in
+`packages/2-storage/lmao/src/lib/codegen/spanLoggerGenerator.ts`) is **SEPARATE from buffer columns**. Scope values live
+in the span buffer's `_scopeValues`, an immutable frozen object, not in TypedArrays.
 
 Each call publishes a new snapshot:
 

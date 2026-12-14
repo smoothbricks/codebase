@@ -1,0 +1,1554 @@
+{
+  "name": "@smoothbricks/cowshed",
+  "version": "0.5.5",
+  "type": "module",
+  "sideEffects": false,
+  "scripts": {
+    "emit-land-turn-law": "bun scripts/emit-land-turn-law.ts",
+    "emit-zfs-substrate-law": "bun scripts/emit-zfs-substrate-law.ts",
+    "emit-apfs-substrate-law": "bun scripts/emit-apfs-substrate-law.ts",
+    "test": "nx run cowshed:test --outputStyle=stream",
+    "cowshed": "nx run cowshed:cli-native && bin/cowshed"
+  },
+  "bin": {
+    "cowshed": "./bin/cowshed"
+  },
+  "main": "./dist/ts/index.js",
+  "types": "./dist/ts/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/ts/index.d.ts",
+      "import": "./dist/ts/index.js",
+      "default": "./dist/ts/index.js"
+    },
+    "./declaration-ir": {
+      "types": "./dist/ts/declaration-ir.generated.d.ts",
+      "import": "./dist/ts/declaration-ir.generated.js",
+      "default": "./dist/ts/declaration-ir.generated.js"
+    },
+    "./validators": {
+      "types": "./dist/ts/validators.generated.d.ts",
+      "import": "./dist/ts/validators.generated.js",
+      "default": "./dist/ts/validators.generated.js"
+    },
+    "./test-backstop": {
+      "types": "./crates/cowshed-os/test-backstop.d.ts",
+      "default": "./crates/cowshed-os/test-backstop.js"
+    }
+  },
+  "files": [
+    "bin",
+    "dist",
+    "skills",
+    "nix",
+    "crates/cowshed-os/test-backstop.d.ts",
+    "crates/cowshed-os/test-backstop.js"
+  ],
+  "napi": {
+    "binaryName": "cowshed",
+    "targets": [
+      "aarch64-apple-darwin",
+      "x86_64-apple-darwin",
+      "aarch64-unknown-linux-gnu",
+      "x86_64-unknown-linux-gnu"
+    ]
+  },
+  "nx": {
+    "name": "cowshed",
+    "targets": {
+      "cache-advisor-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "{projectRoot}/bin/cache-advisor.cjs",
+          "{projectRoot}/scripts/cache-advisor.test.cjs",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/runtime-input.sh",
+          {
+            "externalDependencies": [
+              "nx"
+            ]
+          },
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh node --version"
+          },
+          "{workspaceRoot}/patches/**/*",
+          "!{workspaceRoot}/patches/**/*.md"
+        ],
+        "outputs": [],
+        "options": {
+          "command": "node --check packages/6-platform/cowshed/bin/cache-advisor.cjs && node --test packages/6-platform/cowshed/scripts/cache-advisor.test.cjs",
+          "cwd": ".",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "wire-fixtures-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "{projectRoot}/scripts/wire-fixtures.sh",
+          "{projectRoot}/scripts/wire-fixtures.test.cjs",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/runtime-input.sh",
+          {
+            "externalDependencies": []
+          },
+          {
+            "env": "SMOO_TIDY"
+          },
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh node --version"
+          }
+        ],
+        "outputs": [],
+        "//": "Witness that cowshed:wire-fixtures publishes the corpus whole: cowshed:lint reads crates/cowshed-core/wire-fixtures.json while it regenerates, so a reader must see the old or the new formatted file, never the raw render.",
+        "options": {
+          "command": "node --test packages/6-platform/cowshed/scripts/wire-fixtures.test.cjs",
+          "cwd": ".",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "ram-fixture": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "dependsOn": [
+          {
+            "target": "cargo-fetch",
+            "projects": [
+              "@smoothbricks/codebase"
+            ]
+          }
+        ],
+        "inputs": [
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/crates/**/*",
+          "cargoToolchain"
+        ],
+        "outputs": [
+          "{projectRoot}/.cache/ram-fixture/"
+        ],
+        "options": {
+          "command": "cargo build --frozen -p cowshed-gateway --example ram_fixture -Z unstable-options --artifact-dir packages/6-platform/cowshed/.cache/ram-fixture",
+          "cwd": "{workspaceRoot}"
+        }
+      },
+      "api-generator": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "dependsOn": [
+          {
+            "target": "cargo-fetch",
+            "projects": [
+              "@smoothbricks/codebase"
+            ]
+          }
+        ],
+        "inputs": [
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/crates/cowshed-api-gen/**/*",
+          "cargoToolchain"
+        ],
+        "outputs": [
+          "{projectRoot}/.cache/api-generator/"
+        ],
+        "options": {
+          "command": "cargo build --frozen -p cowshed-api-gen -Z unstable-options --artifact-dir packages/6-platform/cowshed/.cache/api-generator",
+          "cwd": "{workspaceRoot}"
+        }
+      },
+      "api-generate": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "dependsOn": [
+          "api-generator"
+        ],
+        "inputs": [
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed",
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/crates/cowshed-api-gen/**/*",
+          "{projectRoot}/crates/cowshed-core/**/*.rs",
+          "{projectRoot}/crates/cowshed-gateway-types/**/*.rs",
+          "{projectRoot}/crates/cowshed-cli/src/args.rs",
+          "{projectRoot}/package.json",
+          "{workspaceRoot}/tidy.json",
+          {
+            "env": "SMOO_TIDY"
+          },
+          "cargoToolchain"
+        ],
+        "outputs": [
+          "{projectRoot}/src/api.generated.ts",
+          "{projectRoot}/src/validators.generated.ts",
+          "{projectRoot}/src/reader.generated.ts",
+          "{projectRoot}/src/native.generated.ts",
+          "{projectRoot}/src/declaration-ir.generated.ts",
+          "{projectRoot}/crates/cowshed-napi/src/operations.generated.rs",
+          "{projectRoot}/crates/cowshed-core/src/api/served.generated.rs",
+          "{projectRoot}/crates/cowshed-core/src/api/reader.generated.rs",
+          "{projectRoot}/src/cli-parity.generated.ts"
+        ],
+        "options": {
+          "command": "packages/6-platform/cowshed/.cache/api-generator/cowshed-api-gen write packages/6-platform/cowshed",
+          "cwd": "{workspaceRoot}"
+        }
+      },
+      "api-check": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "dependsOn": [
+          "...",
+          "api-generator"
+        ],
+        "inputs": [
+          "...",
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed",
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/crates/cowshed-api-gen/**/*",
+          "{projectRoot}/crates/cowshed-core/**/*.rs",
+          "{projectRoot}/crates/cowshed-gateway-types/**/*.rs",
+          "{projectRoot}/crates/cowshed-cli/src/args.rs",
+          "{projectRoot}/package.json",
+          "{workspaceRoot}/tidy.json",
+          {
+            "env": "SMOO_TIDY"
+          },
+          "{projectRoot}/src/api.generated.ts",
+          "{projectRoot}/src/validators.generated.ts",
+          "{projectRoot}/src/reader.generated.ts",
+          "{projectRoot}/src/native.generated.ts",
+          "{projectRoot}/src/declaration-ir.generated.ts",
+          "{projectRoot}/crates/cowshed-napi/src/operations.generated.rs",
+          "{projectRoot}/crates/cowshed-core/src/api/served.generated.rs",
+          "{projectRoot}/crates/cowshed-core/src/api/reader.generated.rs",
+          "{projectRoot}/src/cli-parity.generated.ts",
+          "cargoToolchain"
+        ],
+        "options": {
+          "command": "packages/6-platform/cowshed/.cache/api-generator/cowshed-api-gen check packages/6-platform/cowshed",
+          "cwd": "{workspaceRoot}",
+          "timeoutMs": 120000,
+          "killAfterMs": 10000
+        }
+      },
+      "tsc-js": {
+        "dependsOn": [
+          "...",
+          "api-check"
+        ]
+      },
+      "typecheck": {
+        "dependsOn": [
+          "...",
+          "api-check"
+        ]
+      },
+      "typecheck-tests": {
+        "dependsOn": [
+          "...",
+          "api-check"
+        ]
+      },
+      "wait-why": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "inputs": [
+          "{projectRoot}/crates/**/*.rs",
+          "{projectRoot}/crates/*/clippy.toml",
+          "!{projectRoot}/**/target/**",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/src/wait-why-policy.ts",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/src/rust-tokens.ts",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh bun --version"
+          },
+          "{workspaceRoot}/patches/**/*",
+          "!{workspaceRoot}/patches/**/*.md"
+        ],
+        "outputs": [],
+        "options": {
+          "command": "bun packages/4-devtools/nx-plugin/src/wait-why-policy.ts packages/6-platform/cowshed/crates",
+          "cwd": "{workspaceRoot}"
+        },
+        "//": "WAIT-WHY (specs/cowshed/05_gateway.md, Deadlines, Enforcement): clippy refuses the waits each crate's clippy.toml disallows; this refuses a kept one without an adjacent // WHY unbounded: that says what ends it. The note is not an option: nx:run-commands forwards every option it does not know to the command as an argument, and the check reads each argument as a crates directory."
+      },
+      "lint": {
+        "dependsOn": [
+          "...",
+          "api-check",
+          "wait-why"
+        ]
+      },
+      "build": {
+        "//": "Replaces the inferred build's native edges: build is the TypeScript library and its dependencies. The CLI is its own target, cli-native, the host's development build under .cache/bin/<platform> that the package launcher runs, so an ordinary build compiles no Rust; the shipping trees come from each platform target's production configuration.",
+        "dependsOn": [
+          "^build",
+          "tsc-js"
+        ]
+      },
+      "refresh-harnesses": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "//": "Cached on upstream vercel-labs/skills main, the revision the script reads, and on the script: generated.rs is its output.",
+        "inputs": [
+          "{projectRoot}/scripts/refresh-harnesses.ts",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/runtime-input.sh",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh git ls-remote https://github.com/vercel-labs/skills refs/heads/main"
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/crates/cowshed-cli/src/skill/generated.rs"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "command": "bun scripts/refresh-harnesses.ts"
+        }
+      },
+      "cli-arm64-macos": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "inputs": [
+          "{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.ts",
+          "!{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.test.ts",
+          "{projectRoot}/**/*.rs",
+          "!{projectRoot}/crates/cowshed-cli/tests/**/*.rs",
+          "{projectRoot}/skills/cowshed/SKILL.md",
+          "{projectRoot}/crates/**/*.js",
+          "{projectRoot}/**/Cargo.toml",
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/.cargo/config.toml",
+          "{projectRoot}/scripts/*.sh",
+          "!{projectRoot}/**/target/**",
+          {
+            "json": "{projectRoot}/package.json"
+          },
+          {
+            "externalDependencies": [
+              "@napi-rs/cli",
+              "bun-lock-runtime:packages/4-devtools/build-inputs"
+            ]
+          },
+          "cargoToolchain"
+        ],
+        "//": "outputDir is the tree this configuration writes: .cache/bin/<platform> by default, dist/bin/<platform> in production (specs/cowshed/06_cli.md, Launcher). One option feeds the declared output, napi's --output-dir and the receipt's --output, so the three cannot name different trees. The compile and receipt use the N-API CLI and build-inputs, not the CLI integration targets or their Nextest tooling. The binary is cached by its sources alone and replayed for every commit that left them unchanged; the commit it is installed as is cli-record-arm64-macos's record beside it (specs/cowshed/05_gateway.md, Build records and the basis), so this target's outputs are the binary and its input record by name, never the directory the record shares.",
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed",
+          "{projectRoot}/{options.outputDir}/.build-inputs.json"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/darwin-arm64",
+          "command": "napi build --bin cowshed --target aarch64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info aarch64-apple-darwin/debug/cowshed.d --output {args.outputDir}"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/darwin-arm64",
+            "command": "napi build --release --bin cowshed --target aarch64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info aarch64-apple-darwin/release/cowshed.d --output {args.outputDir}"
+          }
+        }
+      },
+      "cli-x64-macos": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "inputs": [
+          "{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.ts",
+          "!{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.test.ts",
+          "{projectRoot}/**/*.rs",
+          "{projectRoot}/skills/cowshed/SKILL.md",
+          "{projectRoot}/crates/**/*.js",
+          "{projectRoot}/**/Cargo.toml",
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/.cargo/config.toml",
+          "{projectRoot}/scripts/*.sh",
+          "!{projectRoot}/**/target/**",
+          "{projectRoot}/package.json",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "cargoToolchain"
+        ],
+        "//": "outputDir is the tree this configuration writes: .cache/bin/<platform> by default, dist/bin/<platform> in production (specs/cowshed/06_cli.md, Launcher). One option feeds the declared output, napi's --output-dir and the receipt's --output, so the three cannot name different trees.",
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed",
+          "{projectRoot}/{options.outputDir}/.build-inputs.json"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/darwin-x64",
+          "command": "napi build --bin cowshed --target x86_64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info x86_64-apple-darwin/debug/cowshed.d --output {args.outputDir}"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/darwin-x64",
+            "command": "napi build --release --bin cowshed --target x86_64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info x86_64-apple-darwin/release/cowshed.d --output {args.outputDir}"
+          }
+        }
+      },
+      "cli-arm64-linux": {
+        "executor": "@smoothbricks/nx-plugin:cargo-zigbuild",
+        "cache": true,
+        "inputs": [
+          "{projectRoot}/**/*.rs",
+          "{projectRoot}/skills/cowshed/SKILL.md",
+          "{projectRoot}/crates/**/*.js",
+          "{projectRoot}/**/Cargo.toml",
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/.cargo/config.toml",
+          "!{projectRoot}/**/target/**",
+          "{projectRoot}/package.json",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "cargoToolchain"
+        ],
+        "//": "output is the file this configuration writes: .cache/bin/<platform>/cowshed by default, dist/bin/<platform>/cowshed in production (specs/cowshed/06_cli.md, Launcher). The declared output is its directory, which {options.output}/.. resolves to, so the tree is restored whole and reads the same option the executor writes through.",
+        "outputs": [
+          "{options.output}",
+          "{options.output}/../.build-inputs.json"
+        ],
+        "options": {
+          "target": "aarch64-unknown-linux-musl",
+          "manifestPath": "{projectRoot}/crates/cowshed-cli/Cargo.toml",
+          "package": "cowshed-cli",
+          "bin": "cowshed",
+          "output": "{projectRoot}/.cache/bin/linux-arm64/cowshed"
+        },
+        "configurations": {
+          "production": {
+            "release": true,
+            "output": "{projectRoot}/dist/bin/linux-arm64/cowshed"
+          }
+        }
+      },
+      "cli-x64-linux": {
+        "executor": "@smoothbricks/nx-plugin:cargo-zigbuild",
+        "cache": true,
+        "inputs": [
+          "{projectRoot}/**/*.rs",
+          "{projectRoot}/skills/cowshed/SKILL.md",
+          "{projectRoot}/crates/**/*.js",
+          "{projectRoot}/**/Cargo.toml",
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/.cargo/config.toml",
+          "!{projectRoot}/**/target/**",
+          "{projectRoot}/package.json",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "cargoToolchain"
+        ],
+        "//": "output is the file this configuration writes: .cache/bin/<platform>/cowshed by default, dist/bin/<platform>/cowshed in production (specs/cowshed/06_cli.md, Launcher). The declared output is its directory, which {options.output}/.. resolves to, so the tree is restored whole and reads the same option the executor writes through.",
+        "outputs": [
+          "{options.output}",
+          "{options.output}/../.build-inputs.json"
+        ],
+        "options": {
+          "target": "x86_64-unknown-linux-musl",
+          "manifestPath": "{projectRoot}/crates/cowshed-cli/Cargo.toml",
+          "package": "cowshed-cli",
+          "bin": "cowshed",
+          "output": "{projectRoot}/.cache/bin/linux-x64/cowshed"
+        },
+        "configurations": {
+          "production": {
+            "release": true,
+            "output": "{projectRoot}/dist/bin/linux-x64/cowshed"
+          }
+        }
+      },
+      "helper-bin-arm64-macos": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "inputs": [
+          "{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.ts",
+          "!{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.test.ts",
+          "{projectRoot}/crates/cowshed-helper/**/*.rs",
+          "{projectRoot}/**/Cargo.toml",
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/.cargo/config.toml",
+          "{projectRoot}/scripts/*.sh",
+          "!{projectRoot}/**/target/**",
+          {
+            "json": "{projectRoot}/package.json"
+          },
+          {
+            "externalDependencies": [
+              "@napi-rs/cli",
+              "bun-lock-runtime:packages/4-devtools/build-inputs"
+            ]
+          },
+          "cargoToolchain"
+        ],
+        "//": "cowshed-helper, the root binary every ZFS mutation goes through (specs/cowshed/09_substrates.md, Privileged helper), built as cli-arm64-macos builds cowshed. It writes a tree of its own, .cache/helper/<platform>/debug by default and .cache/helper/<platform>/release in production, because an output directory holds one .build-inputs.json and the tree cowshed is built into holds cowshed's; helper-arm64-macos puts the binary beside cowshed.",
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed-helper",
+          "{projectRoot}/{options.outputDir}/.build-inputs.json"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/helper/darwin-arm64/debug",
+          "command": "napi build --bin cowshed-helper --target aarch64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info aarch64-apple-darwin/debug/cowshed-helper.d --output {args.outputDir}"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": ".cache/helper/darwin-arm64/release",
+            "command": "napi build --release --bin cowshed-helper --target aarch64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info aarch64-apple-darwin/release/cowshed-helper.d --output {args.outputDir}"
+          }
+        }
+      },
+      "helper-bin-x64-macos": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "inputs": [
+          "{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.ts",
+          "!{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.test.ts",
+          "{projectRoot}/crates/cowshed-helper/**/*.rs",
+          "{projectRoot}/**/Cargo.toml",
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/.cargo/config.toml",
+          "{projectRoot}/scripts/*.sh",
+          "!{projectRoot}/**/target/**",
+          "{projectRoot}/package.json",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "cargoToolchain"
+        ],
+        "//": "helper-bin-arm64-macos for the x64 macOS helper.",
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed-helper",
+          "{projectRoot}/{options.outputDir}/.build-inputs.json"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/helper/darwin-x64/debug",
+          "command": "napi build --bin cowshed-helper --target x86_64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info x86_64-apple-darwin/debug/cowshed-helper.d --output {args.outputDir}"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": ".cache/helper/darwin-x64/release",
+            "command": "napi build --release --bin cowshed-helper --target x86_64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info x86_64-apple-darwin/release/cowshed-helper.d --output {args.outputDir}"
+          }
+        }
+      },
+      "helper-bin-arm64-linux": {
+        "executor": "@smoothbricks/nx-plugin:cargo-zigbuild",
+        "cache": true,
+        "inputs": [
+          "{projectRoot}/**/*.rs",
+          "{projectRoot}/**/Cargo.toml",
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/.cargo/config.toml",
+          "!{projectRoot}/**/target/**",
+          "{projectRoot}/package.json",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "cargoToolchain"
+        ],
+        "//": "helper-bin-arm64-macos for the arm64 Linux helper, built as cli-arm64-linux builds cowshed. The executor writes .build-inputs.json into the directory of its output, which is why that directory is the helper's own.",
+        "outputs": [
+          "{options.output}",
+          "{options.output}/../.build-inputs.json"
+        ],
+        "options": {
+          "target": "aarch64-unknown-linux-musl",
+          "manifestPath": "{projectRoot}/crates/cowshed-helper/Cargo.toml",
+          "package": "cowshed-helper",
+          "bin": "cowshed-helper",
+          "output": "{projectRoot}/.cache/helper/linux-arm64/debug/cowshed-helper"
+        },
+        "configurations": {
+          "production": {
+            "release": true,
+            "output": "{projectRoot}/.cache/helper/linux-arm64/release/cowshed-helper"
+          }
+        }
+      },
+      "helper-bin-x64-linux": {
+        "executor": "@smoothbricks/nx-plugin:cargo-zigbuild",
+        "cache": true,
+        "inputs": [
+          "{projectRoot}/**/*.rs",
+          "{projectRoot}/**/Cargo.toml",
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{workspaceRoot}/.cargo/config.toml",
+          "{projectRoot}/.cargo/config.toml",
+          "!{projectRoot}/**/target/**",
+          "{projectRoot}/package.json",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "cargoToolchain"
+        ],
+        "//": "helper-bin-arm64-linux for the x64 Linux helper.",
+        "outputs": [
+          "{options.output}",
+          "{options.output}/../.build-inputs.json"
+        ],
+        "options": {
+          "target": "x86_64-unknown-linux-musl",
+          "manifestPath": "{projectRoot}/crates/cowshed-helper/Cargo.toml",
+          "package": "cowshed-helper",
+          "bin": "cowshed-helper",
+          "output": "{projectRoot}/.cache/helper/linux-x64/debug/cowshed-helper"
+        },
+        "configurations": {
+          "production": {
+            "release": true,
+            "output": "{projectRoot}/.cache/helper/linux-x64/release/cowshed-helper"
+          }
+        }
+      },
+      "helper-arm64-macos": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "ownedBy": "cowshed:cli-native"
+        },
+        "//": "cowshed-helper beside cli-arm64-macos's binary, <outputDir>/cowshed-helper: a build's distribution carries the helper in the platform directory that holds cowshed, where setup's storage bootstrap finds it and its install copies it from (specs/cowshed/09_substrates.md, Privileged helper). It copies what helper-bin-arm64-macos built in the same configuration, through a name beside the destination, so the path never holds a partial file. cli-record-arm64-macos depends on it, so cli-native, the aggregate build, the publish jobs and the land's install build the helper with the binary.",
+        "dependsOn": [
+          "helper-bin-arm64-macos"
+        ],
+        "inputs": [
+          {
+            "dependentTasksOutputFiles": "**/cowshed-helper",
+            "transitive": false
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed-helper"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/darwin-arm64",
+          "built": ".cache/helper/darwin-arm64/debug",
+          "command": "mkdir -p {args.outputDir} && cp {args.built}/cowshed-helper {args.outputDir}/cowshed-helper.partial && chmod 0755 {args.outputDir}/cowshed-helper.partial && mv {args.outputDir}/cowshed-helper.partial {args.outputDir}/cowshed-helper"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/darwin-arm64",
+            "built": ".cache/helper/darwin-arm64/release"
+          }
+        }
+      },
+      "helper-x64-macos": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "ownedBy": "cowshed:cli-native"
+        },
+        "//": "helper-arm64-macos for helper-bin-x64-macos.",
+        "dependsOn": [
+          "helper-bin-x64-macos"
+        ],
+        "inputs": [
+          {
+            "dependentTasksOutputFiles": "**/cowshed-helper",
+            "transitive": false
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed-helper"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/darwin-x64",
+          "built": ".cache/helper/darwin-x64/debug",
+          "command": "mkdir -p {args.outputDir} && cp {args.built}/cowshed-helper {args.outputDir}/cowshed-helper.partial && chmod 0755 {args.outputDir}/cowshed-helper.partial && mv {args.outputDir}/cowshed-helper.partial {args.outputDir}/cowshed-helper"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/darwin-x64",
+            "built": ".cache/helper/darwin-x64/release"
+          }
+        }
+      },
+      "helper-arm64-linux": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "ownedBy": "cowshed:cli-native"
+        },
+        "//": "helper-arm64-macos for helper-bin-arm64-linux.",
+        "dependsOn": [
+          "helper-bin-arm64-linux"
+        ],
+        "inputs": [
+          {
+            "dependentTasksOutputFiles": "**/cowshed-helper",
+            "transitive": false
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed-helper"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/linux-arm64",
+          "built": ".cache/helper/linux-arm64/debug",
+          "command": "mkdir -p {args.outputDir} && cp {args.built}/cowshed-helper {args.outputDir}/cowshed-helper.partial && chmod 0755 {args.outputDir}/cowshed-helper.partial && mv {args.outputDir}/cowshed-helper.partial {args.outputDir}/cowshed-helper"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/linux-arm64",
+            "built": ".cache/helper/linux-arm64/release"
+          }
+        }
+      },
+      "helper-x64-linux": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "ownedBy": "cowshed:cli-native"
+        },
+        "//": "helper-arm64-macos for helper-bin-x64-linux.",
+        "dependsOn": [
+          "helper-bin-x64-linux"
+        ],
+        "inputs": [
+          {
+            "dependentTasksOutputFiles": "**/cowshed-helper",
+            "transitive": false
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed-helper"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/linux-x64",
+          "built": ".cache/helper/linux-x64/debug",
+          "command": "mkdir -p {args.outputDir} && cp {args.built}/cowshed-helper {args.outputDir}/cowshed-helper.partial && chmod 0755 {args.outputDir}/cowshed-helper.partial && mv {args.outputDir}/cowshed-helper.partial {args.outputDir}/cowshed-helper"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/linux-x64",
+            "built": ".cache/helper/linux-x64/release"
+          }
+        }
+      },
+      "cli-record-arm64-macos": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "ownedBy": "cowshed:cli-native"
+        },
+        "//": "The release record beside cli-arm64-macos's binary, <outputDir>/cowshed.build: the commit HEAD names, its commit time and the binary's SHA-256 (scripts/release-record.ts; specs/cowshed/05_gateway.md, Build records and the basis). Keyed on HEAD and on the binary's bytes, so the binary itself stays cached by its sources while every commit gets its own record; it runs in milliseconds. Its name ends in the platform, so cli-native, the aggregate build and the publish jobs run it beside cli-arm64-macos, in the same configuration. It depends on helper-arm64-macos as well, which the record does not read: a recorded build is a whole distribution, cowshed with its helper beside it.",
+        "dependsOn": [
+          "cli-arm64-macos",
+          "helper-arm64-macos"
+        ],
+        "inputs": [
+          "{projectRoot}/scripts/release-record.ts",
+          "bunToolchain",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git rev-parse HEAD"
+          },
+          {
+            "dependentTasksOutputFiles": "**/cowshed",
+            "transitive": false
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed.build"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/darwin-arm64",
+          "command": "bun scripts/release-record.ts {args.outputDir}/cowshed"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/darwin-arm64"
+          }
+        }
+      },
+      "cli-record-x64-macos": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "ownedBy": "cowshed:cli-native"
+        },
+        "//": "cli-record-arm64-macos for cli-x64-macos.",
+        "dependsOn": [
+          "cli-x64-macos",
+          "helper-x64-macos"
+        ],
+        "inputs": [
+          "{projectRoot}/scripts/release-record.ts",
+          "bunToolchain",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git rev-parse HEAD"
+          },
+          {
+            "dependentTasksOutputFiles": "**/cowshed",
+            "transitive": false
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed.build"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/darwin-x64",
+          "command": "bun scripts/release-record.ts {args.outputDir}/cowshed"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/darwin-x64"
+          }
+        }
+      },
+      "cli-record-arm64-linux": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "ownedBy": "cowshed:cli-native"
+        },
+        "//": "cli-record-arm64-macos for cli-arm64-linux.",
+        "dependsOn": [
+          "cli-arm64-linux",
+          "helper-arm64-linux"
+        ],
+        "inputs": [
+          "{projectRoot}/scripts/release-record.ts",
+          "bunToolchain",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git rev-parse HEAD"
+          },
+          {
+            "dependentTasksOutputFiles": "**/cowshed",
+            "transitive": false
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed.build"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/linux-arm64",
+          "command": "bun scripts/release-record.ts {args.outputDir}/cowshed"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/linux-arm64"
+          }
+        }
+      },
+      "cli-record-x64-linux": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "ownedBy": "cowshed:cli-native"
+        },
+        "//": "cli-record-arm64-macos for cli-x64-linux.",
+        "dependsOn": [
+          "cli-x64-linux",
+          "helper-x64-linux"
+        ],
+        "inputs": [
+          "{projectRoot}/scripts/release-record.ts",
+          "bunToolchain",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh env GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git rev-parse HEAD"
+          },
+          {
+            "dependentTasksOutputFiles": "**/cowshed",
+            "transitive": false
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/{options.outputDir}/cowshed.build"
+        ],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "outputDir": ".cache/bin/linux-x64",
+          "command": "bun scripts/release-record.ts {args.outputDir}/cowshed"
+        },
+        "configurations": {
+          "production": {
+            "outputDir": "dist/bin/linux-x64"
+          }
+        }
+      },
+      "release-record-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "{projectRoot}/scripts/release-record.ts",
+          "{projectRoot}/scripts/release-record.test.ts",
+          "bunToolchain"
+        ],
+        "outputs": [],
+        "//": "Unit tests of release-record.ts against temporary git repositories. Runs from the project root on an explicit path, with an empty Bun config, as apfs-test-root-test does: the package bunfig.toml preloads LMAO's hooks, which a script test has no use for.",
+        "options": {
+          "command": "bun test --config=/dev/null --timeout=0 ./scripts/release-record.test.ts",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "host-napi-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "default",
+          "^dependencyDefault",
+          "{workspaceRoot}/patches/**/*",
+          "!{workspaceRoot}/patches/**/*.md"
+        ],
+        "dependsOn": [
+          "...",
+          "napi-debug",
+          "tsc-js",
+          "cli-native",
+          "^build"
+        ],
+        "//": "openHost and the typed launchers end to end: the built addon starts the package launcher's cowshed host, and each launcher spawns its verb through the package launcher, so the launcher's binary must be this checkout's build, the cli-native development build under .cache/bin/<platform>. It needs a Mac: host.diskCommand runs the real hdiutil. The root host-e2e aggregate reaches it and gate reaches it through that; test never does, because the Linux CI job runs test (specs/cowshed/08_testing.md, CI).",
+        "options": {
+          "command": "bun test --config=../bunfig.napi-test.toml --timeout=0 host.napi.test.ts launchers.napi.test.ts",
+          "cwd": "{projectRoot}/src",
+          "env": {
+            "NAPI_DEBUG_ADDON": "1"
+          },
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "napi-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "default",
+          "^dependencyDefault",
+          "{workspaceRoot}/patches/**/*",
+          "!{workspaceRoot}/patches/**/*.md",
+          "{workspaceRoot}/.config/nextest.toml",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/nextest.toml",
+          "cargoClosure",
+          "cargoToolchain"
+        ],
+        "dependsOn": [
+          "...",
+          "napi-debug",
+          "tsc-js",
+          "^build"
+        ],
+        "options": {
+          "command": "bun test --config=../bunfig.napi-test.toml --timeout=0 native.test.ts attachment.napi.test.ts",
+          "cwd": "{projectRoot}/src",
+          "env": {
+            "NAPI_DEBUG_ADDON": "1"
+          },
+          "nativeTest": {
+            "cargoArgs": [
+              "-p",
+              "cowshed-core",
+              "--test",
+              "project_runtime"
+            ]
+          }
+        }
+      },
+      "launcher-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "default",
+          "^dependencyDefault",
+          "{workspaceRoot}/patches/**/*",
+          "!{workspaceRoot}/patches/**/*.md"
+        ],
+        "//": "dependsOn ^build so lmao/dist exists: bunfig.napi-test.toml preloads @smoothbricks/lmao/bun/trace-preload, and without the edge a cold cache runs this target before lmao:build.",
+        "dependsOn": [
+          "...",
+          "^build",
+          "typecheck-tests"
+        ],
+        "options": {
+          "command": "bun test --config=../bunfig.napi-test.toml --timeout=0 launcher.test.ts platform.test.ts",
+          "cwd": "{projectRoot}/src",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "wire-fixtures": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "//": "The napi wire corpus is DERIVED from cowshed-core's DTOs: regenerating it is a build step with declared inputs, never a recipe an author has to remember after changing a DTO. Runs ahead of the cowshed-napi test fixture because crates/cowshed-napi includes the file with include_str!, so the corpus has to be current before any test binary compiles it in. The Rust assertion that the committed file equals what core serializes stays as the proof; this target is what keeps it true.",
+        "dependsOn": [
+          "api-check",
+          {
+            "target": "cargo-fetch",
+            "projects": [
+              "@smoothbricks/codebase"
+            ]
+          }
+        ],
+        "inputs": [
+          "{workspaceRoot}/Cargo.toml",
+          {
+            "externalDependencies": [
+              "cargo-lock:packages/6-platform/cowshed",
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "{projectRoot}/crates/cowshed-core/**/*.rs",
+          "{projectRoot}/crates/cowshed-core/Cargo.toml",
+          "{projectRoot}/crates/cowshed-napi/**/*.rs",
+          "{projectRoot}/crates/cowshed-napi/Cargo.toml",
+          "{workspaceRoot}/tidy.json",
+          {
+            "env": "SMOO_TIDY"
+          },
+          "{projectRoot}/scripts/wire-fixtures.sh",
+          "!{projectRoot}/**/target/**",
+          "cargoToolchain"
+        ],
+        "outputs": [
+          "{projectRoot}/crates/cowshed-core/wire-fixtures.json"
+        ],
+        "options": {
+          "command": "sh scripts/wire-fixtures.sh",
+          "cwd": "packages/6-platform/cowshed"
+        }
+      },
+      "capability-probe": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "//": "rustc's verdict on the cowshed-core capability probe: each file of crates/cowshed-core/tests/capability_probe is a crate that must not compile, and scripts/capability-probe.sh checks them all with one cargo and writes what rustc said of each. public_api_contracts' lesser_capabilities_fail_to_compile_with_coordinator_authority reads that file and judges it, so no test compiles anything: cowshed-core's dependency build takes minutes on a cold runner, and no runner's progress bound is spent on it. Every cowshed-core runner depends on this target and keys on its output (nx.json targetDefaults), because which runner holds the test follows from the plugin's partition of the crate, not from anything declared here. Nx resolves one targetDefaults key per target, the most specific glob, so the cargo-test-cowshed-core-* key restates the apfs-test-root edge of cargo-test-cowshed-*.",
+        "dependsOn": [
+          {
+            "target": "cargo-fetch",
+            "projects": [
+              "@smoothbricks/codebase"
+            ]
+          }
+        ],
+        "inputs": [
+          "cargoClosure",
+          "cargoToolchain",
+          "{projectRoot}/scripts/capability-probe.sh"
+        ],
+        "outputs": [
+          "{projectRoot}/{options.verdict}"
+        ],
+        "options": {
+          "verdict": ".cache/capability-probe/diagnostics.json",
+          "command": "sh scripts/capability-probe.sh {args.verdict}",
+          "cwd": "{projectRoot}"
+        }
+      },
+      "capability-probe-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "{projectRoot}/scripts/capability-probe.sh",
+          "{projectRoot}/scripts/capability-probe.test.cjs",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/runtime-input.sh",
+          {
+            "externalDependencies": []
+          },
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh node --version"
+          },
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh jq --version"
+          }
+        ],
+        "outputs": [],
+        "//": "Witness that cowshed:capability-probe publishes a verdict only when rustc answered for every case, exactly the errors rustc located in each case's crate, and leaves no verdict and no staged workspace behind when it refuses. Nx caches what the script wrote and every cowshed-core runner keys on it, so a non-answer published as an answer would fail the test on every run until an input changed. Cargo is faked at its published interface; the real compiler run is the capability-probe target.",
+        "options": {
+          "command": "node --test packages/6-platform/cowshed/scripts/capability-probe.test.cjs",
+          "cwd": ".",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "declaration-model-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "dependsOn": [
+          "...",
+          "typecheck-tests"
+        ],
+        "inputs": [
+          "...",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "default",
+          "^production",
+          "{workspaceRoot}/tidy.json",
+          "{workspaceRoot}/eslint.config.*",
+          "{workspaceRoot}/tsconfig*.json",
+          {
+            "dependentTasksOutputFiles": "**/*",
+            "transitive": true
+          },
+          "{workspaceRoot}/patches/**/*",
+          "!{workspaceRoot}/patches/**/*.md",
+          {
+            "env": "SMOO_TIDY"
+          },
+          {
+            "env": "SMOO_LINT_BUN"
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "//": "The public declaration IR runs its source lint before the real admission oracle, using the actual prebuilt owner generator and one Typia world. It needs no N-API wire corpus or native runtime fixture. Its typia plugin warmth is the fixture segment below, shared with wire-test.",
+        "options": {
+          "command": "\"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}\" check --skip-unknown declaration-model.test.ts && \"${SMOO_LINT_BUN:?is unset, enter the devenv shell (devenv.smoo.nix fetches the lint Bun)}\" lint --no-script --type-aware --no-warn-ignored -f stylish declaration-model.test.ts && bun test --config=../bunfig.toml --timeout=0 declaration-model.test.ts",
+          "cwd": "{projectRoot}/src",
+          "fixtureCommand": "bun --preload @smoothbricks/lmao/bun/preload ../scripts/warm-ttsc-plugins.mjs",
+          "fixtureTimeoutMs": 600000,
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "wire-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/6-platform/cowshed"
+            ]
+          },
+          "default",
+          "^dependencyDefault",
+          "{workspaceRoot}/patches/**/*",
+          "!{workspaceRoot}/patches/**/*.md",
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "dependsOn": [
+          "...",
+          "typecheck-tests",
+          "wire-fixtures"
+        ],
+        "//": "Runs from source under the typia transform because the validators under test are the point. Depends on wire-fixtures (the corpus is a generated output, current by construction) and not on cargo-test: the Rust half proves the same corpus through include_str!, and cowshed:test already joins both legs; a cargo-test edge here only meant an unrelated Rust failure deleted this target from the run. Its typia plugin warmth is the fixture segment below: the first load through the compiler preload compiles the native plugin for minutes on a cold Go cache, in a cache outside Nx outputs, so it runs as this task's build interval under a 600s budget, where a cache hit restores the verdict without warming anything.",
+        "options": {
+          "command": "bun test --config=../bunfig.toml --timeout=0 wire-contract.test.ts exec.test.ts",
+          "cwd": "{projectRoot}/src",
+          "fixtureCommand": "bun --preload @smoothbricks/lmao/bun/preload ../scripts/warm-ttsc-plugins.mjs",
+          "fixtureTimeoutMs": 600000,
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "release-check": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "//": "The package's release gate: smoo release pack runs it in the publishing job after every platform's prebuilt outputs are applied and before the tarball is packed, and refuses a gate that declares dependsOn or is not cached on a runtime digest of the packed bytes, so it judges the bytes that get packed, never a rebuild, and a replay stands for exactly those bytes. It judges the shipping trees under dist/bin and dist/native (the execute bits that survive the artifact round trip, and the addons), and a missing or empty tree fails it: it used to pass by finding nothing. The development builds under .cache/bin are never shipped.",
+        "inputs": [
+          "{projectRoot}/scripts/verify-packaged-bin-bits.ts",
+          "{projectRoot}/src/platform.ts",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/runtime-input.sh",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh bun packages/6-platform/cowshed/scripts/verify-packaged-bin-bits.ts --digest"
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [],
+        "options": {
+          "command": "bun scripts/verify-packaged-bin-bits.ts",
+          "cwd": "{projectRoot}",
+          "timeoutMs": 120000,
+          "killAfterMs": 10000
+        }
+      },
+      "test": {
+        "executor": "nx:noop",
+        "//": "Replaces the inferred test. This joins the ordinary Rust crate suite and the built-addon tests without making one wait for the other. The root's host-e2e aggregate owns the serial real-image groups and host-napi-test, and gate reaches them without adding them to ordinary test. They replay from cache unless their own inputs change.",
+        "dependsOn": [
+          "cargo-test",
+          "napi-test",
+          "launcher-test",
+          "cache-advisor-test",
+          "wire-fixtures-test",
+          "capability-probe-test",
+          "apfs-test-root-test",
+          "release-record-test",
+          "wire-test",
+          "declaration-model-test"
+        ]
+      },
+      "apfs-test-root": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "//": "Makes sure the per-user mount root that real-image fixtures keep their scratch trees below exists, as cowshed setup makes it: /private/var/folders/cowshed, its <uid> directory, and mnt inside that (specs/cowshed/08_testing.md, Integration tests). The fixtures make t themselves, and a cowshed exec sandbox denies it, so it is never touched here. On a host setup has been through it only checks, and changes nothing. The directories are host state, not an Nx output, so the cache key is the --probe runtime input: provisioned on a host with all three as required, and a value of its own run while any is missing, so a fresh runner never replays a skip. It does nothing off macOS. The note is not an option: nx:run-commands forwards every option it does not know to the command as an argument.",
+        "inputs": [
+          "{projectRoot}/scripts/apfs-test-root.ts",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/runtime-input.sh",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh bun packages/6-platform/cowshed/scripts/apfs-test-root.ts --probe"
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [],
+        "options": {
+          "command": "bun scripts/apfs-test-root.ts",
+          "cwd": "{projectRoot}"
+        }
+      },
+      "apfs-test-root-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "{projectRoot}/scripts/apfs-test-root.ts",
+          "{projectRoot}/scripts/apfs-test-root.test.ts",
+          "{projectRoot}/crates/cowshed-core/src/storage/host_config.rs",
+          "{projectRoot}/crates/cowshed-core/src/storage/bootstrap/native/macos.rs",
+          "{projectRoot}/crates/cowshed-os/src/scratch.rs",
+          "bunToolchain",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh uname -s"
+          }
+        ],
+        "outputs": [],
+        "//": "Unit tests of apfs-test-root.ts: every decision against an in-memory host, the real lstat and install against a temporary directory, and pins of its paths and modes to the Rust code that makes and refuses them. Runs from the project root on an explicit path, with an empty Bun config: the package bunfig.toml preloads LMAO's compiler and trace hooks, which a script test has no use for and which would make it wait on lmao's build. The host OS is an input because a darwin-only case skips elsewhere, and a result cached there must not replay here.",
+        "options": {
+          "command": "bun test --config=/dev/null --timeout=0 ./scripts/apfs-test-root.test.ts",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      },
+      "host-controller-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "dependsOn": [
+          "...",
+          "cli-native",
+          "napi-native",
+          "tsc-js",
+          "apfs-test-root",
+          "apfs-test-sweep-bin",
+          {
+            "projects": [
+              "nx-cache-server"
+            ],
+            "target": "bundle"
+          }
+        ],
+        "inputs": [
+          "...",
+          "default",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/nextest.toml",
+          "{workspaceRoot}/.config/nextest.toml",
+          "cargoClosure",
+          "cargoToolchain",
+          {
+            "dependentTasksOutputFiles": "**/*",
+            "transitive": true
+          },
+          "{workspaceRoot}/patches/nx@*.patch",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/runtime-input.sh",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh uname -sr"
+          }
+        ],
+        "//": "Run from an unsandboxed host-controller shell: controller fixtures require file-link, deliberately denied to every workspace supervisor and child. The launcher sets private TMPDIR and uses the native fixture's local binaries.",
+        "options": {
+          "command": "bun packages/6-platform/cowshed/scripts/host-controller-test.ts",
+          "cwd": ".",
+          "nativeTest": {
+            "cargoArgs": [
+              "-p",
+              "cowshed-core",
+              "-p",
+              "cowshed-cli",
+              "-p",
+              "cowshed-shell",
+              "-p",
+              "cowshed-gateway"
+            ]
+          }
+        }
+      },
+      "integration-apfs": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "//": "Cache the native integration verdict on the crate closure, the toolchain and the host kernel it exercises.",
+        "inputs": [
+          "cargoClosure",
+          "cargoToolchain",
+          "{workspaceRoot}/.config/nextest.toml",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/nextest.toml",
+          {
+            "dependentTasksOutputFiles": "**/apfs-test-sweep/cowshed-test-sweep",
+            "transitive": false
+          },
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/runtime-input.sh",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh uname -sr"
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [],
+        "dependsOn": [
+          "...",
+          "apfs-test-root",
+          "apfs-test-sweep-bin"
+        ],
+        "options": {
+          "cwd": ".",
+          "nativeTest": {
+            "cargoArgs": [
+              "-p",
+              "cowshed-core",
+              "--test",
+              "apfs_integration"
+            ],
+            "selectionArgs": [
+              "--profile",
+              "integration-apfs"
+            ],
+            "runArgs": [
+              "--no-capture"
+            ]
+          }
+        }
+      },
+      "apfs-test-sweep-bin": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "inputs": [
+          "cargoClosure",
+          "cargoToolchain",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh rustc -vV"
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/.cache/apfs-test-sweep/cowshed-test-sweep"
+        ],
+        "dependsOn": [
+          {
+            "projects": [
+              "@smoothbricks/codebase"
+            ],
+            "target": "cargo-fetch"
+          }
+        ],
+        "options": {
+          "cwd": ".",
+          "command": "cargo --frozen build -p cowshed-apfs --bin cowshed-test-sweep -Z unstable-options --artifact-dir packages/6-platform/cowshed/.cache/apfs-test-sweep"
+        }
+      },
+      "sandbox-exec-bin": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "//": "cowshed-sandbox-exec, the sandbox launcher of a program that links cowshed-core and is not the cowshed binary (specs/cowshed/04_sandbox.md, Linux enforcement, The launcher). A Rust test binary is such a program: on Linux its fixtures name this artifact before they launch a sandboxed command (crates/cowshed-core/tests/support/sandbox_launcher.rs), so every cargo-test lane of cowshed-core and cowshed-cli depends on it. It is keyed on the crate closure it is built from, the same sources those lanes compile, because a launcher refuses a profile another build of the sandbox wrote. The cowshed binary is its own launcher and no distribution carries this one.",
+        "inputs": [
+          "cargoClosure",
+          "cargoToolchain",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh rustc -vV"
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/.cache/sandbox-exec/cowshed-sandbox-exec"
+        ],
+        "dependsOn": [
+          {
+            "projects": [
+              "@smoothbricks/codebase"
+            ],
+            "target": "cargo-fetch"
+          }
+        ],
+        "options": {
+          "cwd": ".",
+          "command": "cargo --frozen build -p cowshed-core --bin cowshed-sandbox-exec -Z unstable-options --artifact-dir packages/6-platform/cowshed/.cache/sandbox-exec"
+        }
+      },
+      "benchmark-apfs": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "//": "Cached on the crate closure, the toolchain and the host kernel it exercises.",
+        "inputs": [
+          "cargoClosure",
+          "cargoToolchain",
+          "{workspaceRoot}/packages/4-devtools/nx-plugin/runtime-input.sh",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh uname -sr"
+          },
+          {
+            "externalDependencies": []
+          }
+        ],
+        "outputs": [],
+        "options": {
+          "cwd": "packages/6-platform/cowshed",
+          "command": "cargo run --release -p cowshed-core --bin apfs-benchmark"
+        }
+      }
+    },
+    "tags": [
+      "npm:public"
+    ]
+  },
+  "dependencies": {
+    "@smoothbricks/nx-cache-server": "workspace:*",
+    "typia": "15.5.0"
+  },
+  "devDependencies": {
+    "@napi-rs/cli": "3.7.3",
+    "@smoothbricks/bend-emit": "workspace:*",
+    "@smoothbricks/lmao": "workspace:*",
+    "@smoothbricks/validation": "workspace:*",
+    "@types/node": "catalog:",
+    "nx": "24.1.1",
+    "typescript": "^6.0.3"
+  },
+  "description": "Warm git workspaces: instant isolated copy-on-write workspaces with layered sandboxing (CLI, Rust API, NAPI bindings)",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smoothbricks/codebase.git",
+    "directory": "packages/6-platform/cowshed"
+  }
+}

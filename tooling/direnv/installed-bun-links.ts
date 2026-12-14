@@ -1,1 +1,1 @@
-../../packages/nx-plugin/managed/raw/tooling/direnv/installed-bun-links.ts
+../../packages/4-devtools/nx-plugin/managed/raw/tooling/direnv/installed-bun-links.ts

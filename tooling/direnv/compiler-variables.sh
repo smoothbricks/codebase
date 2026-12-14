@@ -1,1 +1,1 @@
-../../packages/nx-plugin/managed/raw/tooling/direnv/compiler-variables.sh
+../../packages/4-devtools/nx-plugin/managed/raw/tooling/direnv/compiler-variables.sh

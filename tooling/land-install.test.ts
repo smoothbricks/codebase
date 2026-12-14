@@ -65,11 +65,11 @@ describe('cliTarget', () => {
 
 describe('cowshedChanged', () => {
   const cases: readonly (readonly [string, string, string, Wanted])[] = [
-    ['cowshed itself is affected', '["cowshed","tooling"]', 'packages/cowshed/crates/a.rs', 'yes'],
+    ['cowshed itself is affected', '["cowshed","tooling"]', 'packages/6-platform/cowshed/crates/a.rs', 'yes'],
     [
       'a dependency changed, so cowshed is affected',
       '["nx-cache-server","cowshed"]',
-      'packages/nx-cache-server/a.ts',
+      'packages/4-devtools/nx-cache-server/a.ts',
       'yes',
     ],
     ['cowshed is not affected', '["tooling","@smoothbricks/codebase"]', 'tooling/land-host.sh', 'no'],
@@ -625,8 +625,8 @@ run)
   case $2 in
   nx-cache-server:bundle)
     [ ! -f "$FIX_STATE/bundle-fails" ] || exit 1
-    mkdir -p packages/nx-cache-server/dist/server
-    echo "server bundle" >packages/nx-cache-server/dist/server/nx-cache-server.js
+    mkdir -p packages/4-devtools/nx-cache-server/dist/server
+    echo "server bundle" >packages/4-devtools/nx-cache-server/dist/server/nx-cache-server.js
     ;;
   cowshed:cli-record-*-macos:production | cowshed:cli-record-*-linux:production)
     [ ! -f "$FIX_STATE/build-fails" ] || exit 1
@@ -640,12 +640,12 @@ run)
     os=$(echo "$2" | cut -d- -f4 | cut -d: -f1)
     platform_os=darwin
     [ "$os" = linux ] && platform_os=linux
-    mkdir -p "packages/cowshed/dist/bin/$platform_os-$arch"
-    cp "$FIX_STATE/staged.sh" "packages/cowshed/dist/bin/$platform_os-$arch/cowshed"
-    chmod +x "packages/cowshed/dist/bin/$platform_os-$arch/cowshed"
-    cp "$FIX_STATE/staged.sh" "packages/cowshed/dist/bin/$platform_os-$arch/cowshed-helper"
-    chmod +x "packages/cowshed/dist/bin/$platform_os-$arch/cowshed-helper"
-    echo "release record" >"packages/cowshed/dist/bin/$platform_os-$arch/cowshed.build"
+    mkdir -p "packages/6-platform/cowshed/dist/bin/$platform_os-$arch"
+    cp "$FIX_STATE/staged.sh" "packages/6-platform/cowshed/dist/bin/$platform_os-$arch/cowshed"
+    chmod +x "packages/6-platform/cowshed/dist/bin/$platform_os-$arch/cowshed"
+    cp "$FIX_STATE/staged.sh" "packages/6-platform/cowshed/dist/bin/$platform_os-$arch/cowshed-helper"
+    chmod +x "packages/6-platform/cowshed/dist/bin/$platform_os-$arch/cowshed-helper"
+    echo "release record" >"packages/6-platform/cowshed/dist/bin/$platform_os-$arch/cowshed.build"
     ;;
   *) exit 97 ;;
   esac
@@ -753,7 +753,7 @@ afterEach(() => {
   }
 });
 
-const COWSHED_CHANGE = 'packages/cowshed/crates/cowshed-cli/src/main.rs';
+const COWSHED_CHANGE = 'packages/6-platform/cowshed/crates/cowshed-cli/src/main.rs';
 /** The .envrc of the main repository a fixture starts with. */
 const MAIN_ENVRC = '# approved\n';
 
@@ -771,11 +771,11 @@ function fixture(changed: readonly string[] = [COWSHED_CHANGE]): Install {
   for (const file of ['land-install.sh', 'land-install.ts', 'land-decide.ts', 'land-envrc.sh']) {
     cpSync(join(tooling, file), join(main, 'tooling', file));
   }
-  writeFileSync(join(main, '.gitignore'), '.cache\npackages/*/dist\n');
+  writeFileSync(join(main, '.gitignore'), '.cache\npackages/*/*/dist\n');
   writeFileSync(join(main, '.envrc'), MAIN_ENVRC);
-  mkdirSync(join(main, 'packages/cowshed/nix/mbx'), { recursive: true });
-  writeFileSync(join(main, 'packages/cowshed/nix/mbx/flake.nix'), '{ outputs = _: { }; }\n');
-  writeFileSync(join(main, 'packages/cowshed/nix/mbx/flake.lock'), '{}\n');
+  mkdirSync(join(main, 'packages/6-platform/cowshed/nix/mbx'), { recursive: true });
+  writeFileSync(join(main, 'packages/6-platform/cowshed/nix/mbx/flake.nix'), '{ outputs = _: { }; }\n');
+  writeFileSync(join(main, 'packages/6-platform/cowshed/nix/mbx/flake.lock'), '{}\n');
   git(main, 'init', '-q', '-b', 'main');
   git(main, 'add', '.');
   git(main, 'commit', '-q', '-m', 'chore: start');
@@ -958,7 +958,7 @@ describe('land-install.sh', () => {
       NX_BUNDLE(install),
       `run cowshed:cli-record-arm64-macos:production --outputStyle=static-failures-only [cwd ${install.shed}]`,
     ]);
-    expect(existsSync(join(install.main, 'packages/cowshed/dist'))).toBe(false);
+    expect(existsSync(join(install.main, 'packages/6-platform/cowshed/dist'))).toBe(false);
     expect(readdirSync(install.sheds)).toEqual([install.shed]);
     expect(git(join(install.sheds, install.shed), 'rev-parse', 'HEAD')).toBe(install.head);
     // Readiness is read before the build; the stage is assembled inside the lock, which found it empty.

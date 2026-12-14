@@ -15,10 +15,10 @@
   "exclude": ["node_modules", "npm-prune-versions.ts"],
   "references": [
     {
-      "path": "../packages/cli/tsconfig.lib.json"
+      "path": "../packages/4-devtools/cli/tsconfig.lib.json"
     },
-    { "path": "../packages/failure-summary/tsconfig.lib.json" },
-    { "path": "../packages/validation/tsconfig.lib.json" },
-    { "path": "../packages/nx-plugin/tsconfig.lib.json" }
+    { "path": "../packages/4-devtools/failure-summary/tsconfig.lib.json" },
+    { "path": "../packages/1-base/validation/tsconfig.lib.json" },
+    { "path": "../packages/4-devtools/nx-plugin/tsconfig.lib.json" }
   ]
 }

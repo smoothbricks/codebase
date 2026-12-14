@@ -899,11 +899,12 @@ protocol projections; adapters never maintain request/result field copies. Run `
 the repository root. Its declared generator writes `src/api.generated.ts`, `src/validators.generated.ts`,
 `src/reader.generated.ts`, `src/native.generated.ts`, `src/declaration-ir.generated.ts`, `src/cli-parity.generated.ts`,
 `crates/cowshed-core/src/api/served.generated.rs`, `crates/cowshed-core/src/api/reader.generated.rs` and
-`crates/cowshed-napi/src/operations.generated.rs` under `packages/cowshed`. The underlying write command is
-`packages/cowshed/.cache/api-generator/cowshed-api-gen write packages/cowshed`; the target builds that canonical
-generator first when needed. Generated files are changed only by this generator. Handwritten TypeScript capability
-facades call the generated adapters with the generated DTO types; they do not redefine protocol records. The operation
-corpus covers the same operation table; CLI/N-API option parity is its own gate (see "CLI and N-API option parity").
+`crates/cowshed-napi/src/operations.generated.rs` under `packages/6-platform/cowshed`. The underlying write command is
+`packages/6-platform/cowshed/.cache/api-generator/cowshed-api-gen write packages/6-platform/cowshed`; the target builds
+that canonical generator first when needed. Generated files are changed only by this generator. Handwritten TypeScript
+capability facades call the generated adapters with the generated DTO types; they do not redefine protocol records. The
+operation corpus covers the same operation table; CLI/N-API option parity is its own gate (see "CLI and N-API option
+parity").
 
 ### Substrates
 

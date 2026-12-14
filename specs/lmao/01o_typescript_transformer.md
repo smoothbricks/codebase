@@ -4,17 +4,18 @@ The LMAO TypeScript transformer performs compile-time rewrites that remove runti
 is available. The optimizations below describe emitted code and runtime contracts; they do not imply an unmeasured
 speedup.
 
-The sole compiler implementation is the native ttsc/tsgo plugin in `packages/lmao-ttsc/plugin/driver/`. Bun build and
-runtime hosts load that plugin through the package's `@ttsc/unplugin` adapters; there is no parallel TypeScript
-compiler-API transformer. The plugin performs Promise-preserving fixed-arity span lowering, packed runtime hints,
-global-vocabulary registration of literal log templates and span names, and the line, metadata, tag, log, and result
-transformations. Its Go suite and Bun integration tests assert the transformed output, which is the contract for emitted
-code.
+The sole compiler implementation is the native ttsc/tsgo plugin in `packages/3-compiler/lmao-ttsc/plugin/driver/`. Bun
+build and runtime hosts load that plugin through the package's `@ttsc/unplugin` adapters; there is no parallel
+TypeScript compiler-API transformer. The plugin performs Promise-preserving fixed-arity span lowering, packed runtime
+hints, global-vocabulary registration of literal log templates and span names, and the line, metadata, tag, log, and
+result transformations. Its Go suite and Bun integration tests assert the transformed output, which is the contract for
+emitted code.
 
 Destructured-context rewriting (§3) rewrites a first parameter that destructures `span` into `__ctx`
-(`packages/lmao-ttsc/plugin/driver/destructured.go`). `spanAutoN` is an internal, explicit runtime seam. Automatic
-`ctx.span(...)` → `spanAutoN(...)` lowering is disabled because `span()`'s retry-aware envelope must not silently
-degrade to a synchronous return (01c). Root `trace()` callsites keep the op's own result kind for the same reason.
+(`packages/3-compiler/lmao-ttsc/plugin/driver/destructured.go`). `spanAutoN` is an internal, explicit runtime seam.
+Automatic `ctx.span(...)` → `spanAutoN(...)` lowering is disabled because `span()`'s retry-aware envelope must not
+silently degrade to a synchronous return (01c). Root `trace()` callsites keep the op's own result kind for the same
+reason.
 
 The global vocabulary ABI in §6.2 is the only representation of a literal log message: there is no Op-local template
 table and no per-Op `u16` ID lane (§6.1). No performance improvement is claimed without the §6.2 benchmark gates.
@@ -53,21 +54,21 @@ the transform as Go source inside the npm package; the consumer's ttsc builds it
 
 - **Discovery**: `package.json` carries the `ttsc.plugin` marker —
   `"ttsc": { "plugin": { "transform": "@smoothbricks/lmao-ttsc/ttsc-plugin" } }`
-  (`packages/lmao-ttsc/package.json:30-34`).
+  (`packages/3-compiler/lmao-ttsc/package.json:30-34`).
 - **Descriptor**: `plugin.cjs` is a CJS factory returning
   `{ name, source: path.resolve(context.dirname, 'plugin', 'driver'), stage: 'transform' }`
-  (`packages/lmao-ttsc/plugin.cjs:17-22`). The `source` names the library package, which is what makes ttsc link the
-  transform into a shared compiler host rather than spawn a second executable transform host.
+  (`packages/3-compiler/lmao-ttsc/plugin.cjs:17-22`). The `source` names the library package, which is what makes ttsc
+  link the transform into a shared compiler host rather than spawn a second executable transform host.
 - **Source and build**: `plugin/driver/` holds the Go transform and `plugin/host/` the standalone sidecar; `plugin/` is
   the Go module root. The consumer's ttsc compiles the library from source, cache-keyed by
   ttsc/tsgo/platform/Go-toolchain/source hash; the `go.work` it builds against is generated
-  (`packages/lmao-ttsc/scripts/gen-go-work.mjs`).
+  (`packages/3-compiler/lmao-ttsc/scripts/gen-go-work.mjs`).
 - **Checker access**: the plugin reads resolved types through the typescript-go shims — `GetTypeAtLocation` and
-  `GetResolvedSignature` provenance checks (`packages/lmao-ttsc/plugin/driver/optimization.go:814-843`) — so every proof
-  below is a checker proof, not a syntactic heuristic.
+  `GetResolvedSignature` provenance checks (`packages/3-compiler/lmao-ttsc/plugin/driver/optimization.go:814-843`) — so
+  every proof below is a checker proof, not a syntactic heuristic.
 - **Conformance**: the output-asserting suite is ordinary `go test` beside the source
-  (`packages/lmao-ttsc/plugin/driver/template_test.go`, `driver/tag_capability_test.go`, …). The running invariant is
-  the transformed output those tests assert.
+  (`packages/3-compiler/lmao-ttsc/plugin/driver/template_test.go`, `driver/tag_capability_test.go`, …). The running
+  invariant is the transformed output those tests assert.
 
 ### Library Package plus Thin Main <a id="smoo/lmao!n/transformer-library-main"></a>
 
@@ -79,21 +80,23 @@ toolchain optimization suite) is a hard packaging requirement. The library form 
 unchanged by the split; only the registration seam differs.
 
 `plugin/driver` is `package lmao`; its `init()` registers a plugin implementing `driver.ProgramPlugin`,
-`driver.CheckingProgramPlugin`, and `driver.EmitTransformPlugin` (`packages/lmao-ttsc/plugin/driver/lmao.go:56-152`).
-`ApplyProgram` and `CheckProgram` are strictly read-only: both validate configuration, read `ctx.Env("NODE_ENV")`, and
-run whole-program LMAO analysis so diagnostics (including `LMAO_MULTIPLE_DEFINE_MODULE`) fail closed without mutating
-`Program` parse trees. `ApplyProgram` caches the finalized compilation for `EmitTransform`; `CheckProgram` discards it
-so resident check hosts never retain closed `Program`s. AST rewriting runs per emitted file in `EmitTransform` via a
-non-mutating `EmitContext` `NodeVisitor` backed by the per-emit `NodeFactory`. Every synthesized binding resolves to a
-plain deterministic identifier (`generatedBindingName`, `plugin/driver/vocabulary_registration.go:88-100`) so bindings
-never collide with user identifiers across emit contexts. `plugin/host` is the standalone sidecar — it imports the
-library for the registration and dispatches `build`/`transform`/`check` to `utility.Run*`, the same host the linked
-build runs inside, so both lanes emit the same bytes.
+`driver.CheckingProgramPlugin`, and `driver.EmitTransformPlugin`
+(`packages/3-compiler/lmao-ttsc/plugin/driver/lmao.go:56-152`). `ApplyProgram` and `CheckProgram` are strictly
+read-only: both validate configuration, read `ctx.Env("NODE_ENV")`, and run whole-program LMAO analysis so diagnostics
+(including `LMAO_MULTIPLE_DEFINE_MODULE`) fail closed without mutating `Program` parse trees. `ApplyProgram` caches the
+finalized compilation for `EmitTransform`; `CheckProgram` discards it so resident check hosts never retain closed
+`Program`s. AST rewriting runs per emitted file in `EmitTransform` via a non-mutating `EmitContext` `NodeVisitor` backed
+by the per-emit `NodeFactory`. Every synthesized binding resolves to a plain deterministic identifier
+(`generatedBindingName`, `plugin/driver/vocabulary_registration.go:88-100`) so bindings never collide with user
+identifiers across emit contexts. `plugin/host` is the standalone sidecar — it imports the library for the registration
+and dispatches `build`/`transform`/`check` to `utility.Run*`, the same host the linked build runs inside, so both lanes
+emit the same bytes.
 
 The tsconfig plugin entry accepts no plugin-specific keys. `validateEntryConfig` rejects any key beyond ttsc's
 `transform`/`enabled` transport keys with `LMAO1010`, naming the lowest-sorting offender so the diagnostic does not
-depend on Go's randomized map iteration (`packages/lmao-ttsc/plugin/driver/lmao.go:154-168`). The one compile-time
-switch the transform reads, trace-level elision (§6.3), comes from the compile's `NODE_ENV`, not from the entry.
+depend on Go's randomized map iteration (`packages/3-compiler/lmao-ttsc/plugin/driver/lmao.go:154-168`). The one
+compile-time switch the transform reads, trace-level elision (§6.3), comes from the compile's `NODE_ENV`, not from the
+entry.
 
 ### Composition with Sibling Emit Transforms <a id="smoo/lmao!n/transformer-sibling-composition"></a>
 
@@ -156,17 +159,17 @@ never stored as a property on the context.
 
 ### 2. Monomorphic span() Rewriting <a id="smoo/lmao!n/transformer-span-rewrite"></a>
 
-The span rewrite (`buildSpanRewrite`, `packages/lmao-ttsc/plugin/driver/lmao.go`) conservatively lowers supported calls
-to the Promise-based `span0`–`span8` ABI. It requires at most eight trailing arguments, a stable receiver (`identifier`
-or `this`) whose checker type is a proven LMAO context, and an op position that is one of exactly two proven forms
-(`plugin/driver/optimization.go`, `opSpans`/`fnSpans`):
+The span rewrite (`buildSpanRewrite`, `packages/3-compiler/lmao-ttsc/plugin/driver/lmao.go`) conservatively lowers
+supported calls to the Promise-based `span0`–`span8` ABI. It requires at most eight trailing arguments, a stable
+receiver (`identifier` or `this`) whose checker type is a proven LMAO context, and an op position that is one of exactly
+two proven forms (`plugin/driver/optimization.go`, `opSpans`/`fnSpans`):
 
 - a checker-proved `Op` represented by a stable identifier with LMAO declaration provenance. Its callsite plan and
   function are read from the Op: `op.callsitePlan` and `op.fn`.
 - an inline arrow or function expression. A literal has no callsite plan of its own, so it inherits the RECEIVER's —
   `receiver._physicalLayoutPlan` — and is itself the function operand. That is what the runtime dispatcher does for a
   closure target: `resolveSpanTarget` falls back to `self._physicalLayoutPlan` when the target is not an Op
-  (`packages/lmao/src/lib/spanContext.ts:163-185`), and dispatches to the same `spanN`.
+  (`packages/2-storage/lmao/src/lib/spanContext.ts:163-185`), and dispatches to the same `spanN`.
 
 A receiver whose checker type is a SUBCLASS of a context type is not a proven context, so both forms decline it.
 
@@ -204,10 +207,10 @@ A checker-proven literal span name lowers its name operand to the registered voc
 (§6.2). The member form registers the name at `plugin/driver/optimization.go:900-903` and lowers it at
 `plugin/driver/lmao.go:418-421`; the re-rooted form (§3) follows the same rule. A dynamic span name is not registered
 and keeps its string operand. The child context's source is exactly `callsitePlan.newCtx0(receiver)`: with no overrides
-the plan's factory returns the receiver itself (`packages/lmao/src/lib/physicalLayoutPlan.ts:139`), and `_spanPre`
-builds the child `SpanContextClass` over it (`packages/lmao/src/lib/spanContext.ts:1179-1216`). It is not a copied or
-merged object. Because `spanN` remains Promise-based, the lowered call preserves the public `span()` scheduling
-contract.
+the plan's factory returns the receiver itself (`packages/2-storage/lmao/src/lib/physicalLayoutPlan.ts:139`), and
+`_spanPre` builds the child `SpanContextClass` over it (`packages/2-storage/lmao/src/lib/spanContext.ts:1179-1216`). It
+is not a copied or merged object. Because `spanN` remains Promise-based, the lowered call preserves the public `span()`
+scheduling contract.
 
 #### Evaluation and safety bailouts
 
@@ -285,10 +288,10 @@ and `_logBinding` are always rebound to the child span.
 
 ### 3. Destructured Context Rewriting <a id="smoo/lmao!n/transformer-destructured-context"></a>
 
-The destructured-context pass (`packages/lmao-ttsc/plugin/driver/destructured.go`) replaces a first parameter that
-destructures `span` with `__ctx`, rebinds the remaining properties as the first body statement, and re-roots each bare
-`span(...)` onto `__ctx` so the §2 lowering applies. The pass decides only the receiver; `buildSpanRewrite` still emits
-the call, so there is exactly one span lowering in the transform and the two forms cannot drift.
+The destructured-context pass (`packages/3-compiler/lmao-ttsc/plugin/driver/destructured.go`) replaces a first parameter
+that destructures `span` with `__ctx`, rebinds the remaining properties as the first body statement, and re-roots each
+bare `span(...)` onto `__ctx` so the §2 lowering applies. The pass decides only the receiver; `buildSpanRewrite` still
+emits the call, so there is exactly one span lowering in the transform and the two forms cannot drift.
 
 A parameter qualifies when its CHECKER TYPE is a proven LMAO context — not when the literal is passed to a particular
 callee. That is stronger than an `op`/`defineOp`/`defineOps` whitelist: it cannot admit a same-named foreign function,
@@ -331,7 +334,8 @@ would change destructuring semantics:
 - no `span` binding exists.
 
 Soundness of the re-rooting: the runtime installs `span` as an own property holding a closure over `self`, never over
-`this` (`packages/lmao/src/lib/spanContext.ts:895-1047`), so a callee-position `span(a, b)` is exactly `ctx.span(a, b)`.
+`this` (`packages/2-storage/lmao/src/lib/spanContext.ts:895-1047`), so a callee-position `span(a, b)` is exactly
+`ctx.span(a, b)`.
 
 A concise arrow body is converted to a block with an explicit `return` only when a rebinding statement must be
 prepended; with no residual properties the body stays concise. Only a destructured PARAMETER is rewritten — a body-level
@@ -342,8 +346,8 @@ vocabulary index. The `spanN` name operand is typed `string | number`, so the ru
 
 ### 4. `with()` Bulk Setter Unrolling <a id="smoo/lmao!n/transformer-tag-chain-inline"></a>
 
-The `ctx.tag` chain inliner (`packages/lmao-ttsc/plugin/driver/taginline.go`) transforms tag setter chains — including
-the `with()` bulk setter — into **direct columnar buffer writes** (not chained setter calls). It only fires in
+The `ctx.tag` chain inliner (`packages/3-compiler/lmao-ttsc/plugin/driver/taginline.go`) transforms tag setter chains —
+including the `with()` bulk setter — into **direct columnar buffer writes** (not chained setter calls). It only fires in
 **statement context** (an `ExpressionStatement` whose expression is a `ctx.tag…` chain); a tag chain assigned to a
 variable is left alone.
 

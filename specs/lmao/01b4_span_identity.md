@@ -145,9 +145,9 @@ Worker B (thread_id: 0xCCC): span_id 1, 2...              (all traces combined)
 
 The thread-local counter is a **per-realm singleton in the generated buffer-class constructor** (not a hand-written
 module variable): each SpanBuffer construction does `const spanId = ++globalThis.globalSpanCounter` (lazily initialised
-to `0`, so the first span on a realm gets `1`), in `packages/lmao/src/lib/spanBuffer.ts`'s `constructorPreamble`. ES
-modules are one-per-realm, so each worker/Worker gets its own counter and its own `thread_id` (from `threadId.ts`) with
-zero coordination.
+to `0`, so the first span on a realm gets `1`), in `packages/2-storage/lmao/src/lib/spanBuffer.ts`'s
+`constructorPreamble`. ES modules are one-per-realm, so each worker/Worker gets its own counter and its own `thread_id`
+(from `threadId.ts`) with zero coordination.
 
 ```typescript
 // In the generated SpanBuffer constructor (spanBuffer.ts constructorPreamble):
@@ -392,7 +392,7 @@ await trace('handle-request', overrides, handleRequest, request);
 ### SpanBuffer Integration
 
 The identity is a **packed byte section** inside the buffer's `_system` ArrayBuffer. The generated buffer class in
-`packages/lmao/src/lib/spanBuffer.ts` lays it out as `[threadId(8)][spanId(4)]` for a CHILD (12 bytes) and
+`packages/2-storage/lmao/src/lib/spanBuffer.ts` lays it out as `[threadId(8)][spanId(4)]` for a CHILD (12 bytes) and
 `[threadId(8)][spanId(4)][traceIdLen(1)][traceId(N)]` for a ROOT (13 + N bytes). A CHAINED overflow buffer **shares**
 the parent's `_identity` reference. `span_id` is a `uint32` getter reading bytes `[8:12]`. `thread_id` returns the
 buffer's `_threadId` field, the same `uint64` the identity holds at bytes `[0:8]` (`copyThreadIdTo` copies those bytes
@@ -403,7 +403,7 @@ O(1) **pointer** comparisons (`this === other._parent`), the "parent ancestry vi
 `SpanIdentity` method.
 
 ```typescript
-// Generated getters (packages/lmao/src/lib/spanBuffer.ts):
+// Generated getters (packages/2-storage/lmao/src/lib/spanBuffer.ts):
 interface SpanBuffer {
   // TraceId is a shared string reference (zero-copy across spans), held by the trace root
   get trace_id(): TraceId; // this._traceRoot.trace_id
@@ -422,7 +422,7 @@ interface SpanBuffer {
 }
 ```
 
-> The `SpanIdentity` **interface** (`packages/lmao/src/lib/traceId.ts`:
+> The `SpanIdentity` **interface** (`packages/2-storage/lmao/src/lib/traceId.ts`:
 > `{ trace_id, span_id: number, thread_id: bigint }`, with `extractSpanIdentity(buffer)`) is a **separate, flat
 > external-correlation shape** — the value handed to external systems (distributed trace headers, error reporting). It
 > is **not** the in-buffer identity and carries no comparison methods.

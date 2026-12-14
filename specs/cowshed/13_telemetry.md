@@ -3,16 +3,16 @@
 cowshed's observability is **distributed tracing into Arrow columns**, not a text logfile. Every lifecycle operation,
 every job (but a caller-owned one, whose caller keeps its record: 11_shell.md), and every gateway request is a span;
 spans carry W3C trace context across cowshed's boundaries; and the spans flush as Arrow record batches that are
-queryable, assertable, and cheap to retain. The substrate is **lmao** (`packages/lmao`) — a spans-first tracer with
-deterministic Arrow encoding, arena-backed buffers, and a tracer-agnostic query surface (`lmao-query`). There is no OTel
-collector and no telemetry daemon; OTLP export, if ever wanted, is a projection from the Arrow store.
+queryable, assertable, and cheap to retain. The substrate is **lmao** (`packages/2-storage/lmao`) — a spans-first tracer
+with deterministic Arrow encoding, arena-backed buffers, and a tracer-agnostic query surface (`lmao-query`). There is no
+OTel collector and no telemetry daemon; OTLP export, if ever wanted, is a projection from the Arrow store.
 
 ## Why lmao, not text logs
 
 Text logs record _that_ things happened. Columns make cowshed's behavior a **dataset**: the same artifact answers
 debugging (span waterfalls), security (audit joins), and fleet ops (SLOs from real usage). lmao is the right substrate
 specifically because it is trace-first and **deterministic** — with an injected `Clock` and `Entropy` it emits
-bit-identical trace bytes for a given `(build, seed, config)` (see `packages/lmao`).
+bit-identical trace bytes for a given `(build, seed, config)` (see `packages/2-storage/lmao`).
 
 **Dependency honesty**: cowshed takes from lmao only `lmao-core`'s dependency-free value types: the deadline and retry
 vocabulary (`Deadline`, `LatencyClass`, `RetryClass`, `BlockedReason`; specs/lmao/01r_transient_errors_and_retry.md,

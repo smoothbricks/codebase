@@ -38,14 +38,14 @@ creates SpanBuffers; ops with the same physical layout share one generated class
 
 ## Self-Tuning Architecture <a id="smoo/lmao!n/buffer-tuning-capacity"></a>
 
-**Utilization ratchet.** `checkCapacityTuning` calls `shouldTuneCapacity` (`packages/lmao/src/lib/capacityTuning.ts`),
-which adjusts capacity from one utilization signal: `utilization = totalWrites / (spansCreated × (capacity − 2))`.
-Capacity doubles when utilization exceeds `GROW_THRESHOLD = 1.5` and halves when it falls below
-`SHRINK_THRESHOLD = 0.5`, bounded by `MIN_CAPACITY = 8` and `MAX_CAPACITY = 1024`. Tuning requires at least
-`MIN_SPANS_FOR_TUNING = 10` spans, and stats reset after each adjustment. The ratchet is the whole capacity tuner: it
-does not predict growth from write-rate history, classify workloads, compact live buffers, or coordinate capacity across
-buffer classes. Memory-pressure and idle response are `FlushScheduler` concerns
-([§FlushScheduler Design](#smoo/lmao!n/buffer-tuning-flush)), not capacity-tuner concerns.
+**Utilization ratchet.** `checkCapacityTuning` calls `shouldTuneCapacity`
+(`packages/2-storage/lmao/src/lib/capacityTuning.ts`), which adjusts capacity from one utilization signal:
+`utilization = totalWrites / (spansCreated × (capacity − 2))`. Capacity doubles when utilization exceeds
+`GROW_THRESHOLD = 1.5` and halves when it falls below `SHRINK_THRESHOLD = 0.5`, bounded by `MIN_CAPACITY = 8` and
+`MAX_CAPACITY = 1024`. Tuning requires at least `MIN_SPANS_FOR_TUNING = 10` spans, and stats reset after each
+adjustment. The ratchet is the whole capacity tuner: it does not predict growth from write-rate history, classify
+workloads, compact live buffers, or coordinate capacity across buffer classes. Memory-pressure and idle response are
+`FlushScheduler` concerns ([§FlushScheduler Design](#smoo/lmao!n/buffer-tuning-flush)), not capacity-tuner concerns.
 
 ### Performance contract
 
@@ -240,7 +240,7 @@ their overflow chains; live buffers are never compacted or resized in place.
 **All buffer capacities MUST be multiples of 8.**
 
 `getAlignedCapacity` rounds up to a multiple of 8 with `Math.ceil(elementCount / 8) * 8`
-(`packages/arrow-builder/src/lib/buffer/bufferHelpers.ts`, fenced
+(`packages/2-storage/arrow-builder/src/lib/buffer/bufferHelpers.ts`, fenced
 [`smoo/lmao!n/buffer-perf-cache-alignment`](./01b1_buffer_performance_optimizations.md#smoo/lmao!n/buffer-perf-cache-alignment))
 inside the generated constructor. `createOverflowBuffer` re-applies it
 ([01b5](./01b5_spanbuffer_memory_layout.md#smoo/lmao!n/spanbuffer-layout.create-overflow)). Self-tuning capacities are
@@ -266,8 +266,8 @@ explicit alignment ensures correctness for any custom capacity input.
 ## Initial Capacity Selection
 
 Every generated span buffer class starts its `SpanBufferStats.capacity` at `DEFAULT_BUFFER_CAPACITY = 8`
-(`packages/arrow-builder/src/lib/buffer/types.ts`), the ratchet's minimum. The utilization ratchet moves it from there;
-no environment probe picks a different starting capacity.
+(`packages/2-storage/arrow-builder/src/lib/buffer/types.ts`), the ratchet's minimum. The utilization ratchet moves it
+from there; no environment probe picks a different starting capacity.
 
 ## Performance Monitoring
 
@@ -604,8 +604,8 @@ describe('Lazy-to-eager column promotion', () => {
 Buffer statistics are logged periodically (every 100 flushes by default) to provide visibility into buffer tuning
 performance. Statistics use structured entry types with the `uint64_value` system column for efficient columnar storage.
 
-Statistics are built by `createCapacityStatsTable` (`packages/lmao/src/lib/arrow/capacityStats.ts`) and driven from
-`FlushScheduler.doFlush` via `CAPACITY_STATS_FLUSH_INTERVAL = 100`.
+Statistics are built by `createCapacityStatsTable` (`packages/2-storage/lmao/src/lib/arrow/capacityStats.ts`) and driven
+from `FlushScheduler.doFlush` via `CAPACITY_STATS_FLUSH_INTERVAL = 100`.
 
 ### Entry Types
 
@@ -686,9 +686,9 @@ ORDER BY utilization DESC
 
 Before each capacity-tuning check, which may reset the stats, the Tracer's `onStatsWillResetFor` hook is called.
 
-The hook is declared on `TracerLifecycleHooks` (`packages/lmao/src/lib/traceRoot.ts`) and implemented by every tracer
-(`TestTracer`, `StdioTracer`, `ArrayQueueTracer`, `SQLiteTracer`, `SQLiteAsyncTracer`, `NoOpTracer`, `CompositeTracer`).
-It is invoked from the generated `getOrCreateOverflow` method
+The hook is declared on `TracerLifecycleHooks` (`packages/2-storage/lmao/src/lib/traceRoot.ts`) and implemented by every
+tracer (`TestTracer`, `StdioTracer`, `ArrayQueueTracer`, `SQLiteTracer`, `SQLiteAsyncTracer`, `NoOpTracer`,
+`CompositeTracer`). It is invoked from the generated `getOrCreateOverflow` method
 ([01b5 §Constructor](./01b5_spanbuffer_memory_layout.md#smoo/lmao!n/spanbuffer-layout.constructor)), which calls
 `tracer.onStatsWillResetFor(this)` then `checkCapacityTuning(stats)`.
 

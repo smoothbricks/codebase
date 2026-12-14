@@ -39,8 +39,8 @@ const buildMarker = 'node_modules/.cache/smoo/dist-verified';
  */
 function staleCheckout() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'smoo-enter-shell-')));
-  const plugin = join(root, 'packages/nx-plugin');
-  for (const directory of [plugin, join(root, 'packages/cli')]) {
+  const plugin = join(root, 'packages/4-devtools/nx-plugin');
+  for (const directory of [plugin, join(root, 'packages/4-devtools/cli')]) {
     mkdirSync(join(directory, 'src'), { recursive: true });
     mkdirSync(join(directory, 'dist'), { recursive: true });
     writeFileSync(join(directory, 'package.json'), '{}');
@@ -52,7 +52,7 @@ function staleCheckout() {
     utimesSync(marker, new Date(0), new Date(0));
   }
 
-  const cli = join(root, 'packages/cli');
+  const cli = join(root, 'packages/4-devtools/cli');
   writeFileSync(
     join(cli, 'package.json'),
     JSON.stringify({ dependencies: { '@smoothbricks/nx-plugin': 'workspace:*' } }),
@@ -303,7 +303,7 @@ it('the environment capture pass rebuilds nothing, the entry proper still does',
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'smoo-enter-shell-')));
   try {
     for (const name of ['nx-plugin', 'cli']) {
-      const directory = join(root, 'packages', name);
+      const directory = join(root, 'packages/4-devtools', name);
       mkdirSync(join(directory, 'src'), { recursive: true });
       writeFileSync(join(directory, 'package.json'), '{}');
       writeFileSync(join(directory, 'tsconfig.lib.json'), '{}');
@@ -366,13 +366,13 @@ it('a stale, unbuilt or emptied workspace dependency is rebuilt before the plugi
     };
     const never = new Date(0);
     const later = new Date(Date.now() + 60_000);
-    const plugin = join(root, 'packages/nx-plugin');
-    const tool = join(root, 'packages/tool');
-    const kept = join(root, 'packages/kept');
-    const unbuilt = join(root, 'packages/unbuilt');
-    const wiped = join(root, 'packages/wiped');
-    const cli = join(root, 'packages/cli');
-    const cliOnly = join(root, 'packages/cli-only');
+    const plugin = join(root, 'packages/4-devtools/nx-plugin');
+    const tool = join(root, 'packages/4-devtools/tool');
+    const kept = join(root, 'packages/4-devtools/kept');
+    const unbuilt = join(root, 'packages/4-devtools/unbuilt');
+    const wiped = join(root, 'packages/4-devtools/wiped');
+    const cli = join(root, 'packages/4-devtools/cli');
+    const cliOnly = join(root, 'packages/4-devtools/cli-only');
     packageAt(cliOnly, {}, never);
     packageAt(
       cli,
@@ -587,12 +587,12 @@ it('a census that cannot be taken, or another holder of the Nx state, defers the
   try {
     manage();
     // A package outside the plugin's closure that the CLI also depends on.
-    const standalone = join(root, 'packages/standalone');
+    const standalone = join(root, 'packages/4-devtools/standalone');
     mkdirSync(join(standalone, 'src'), { recursive: true });
     writeFileSync(join(standalone, 'package.json'), '{}');
     writeFileSync(join(standalone, 'tsconfig.lib.json'), '{}');
     writeFileSync(join(standalone, 'src/index.ts'), 'export {};\n');
-    const cli = join(root, 'packages/cli');
+    const cli = join(root, 'packages/4-devtools/cli');
     writeFileSync(
       join(cli, 'package.json'),
       JSON.stringify({
@@ -617,7 +617,7 @@ it('a census that cannot be taken, or another holder of the Nx state, defers the
       `cowshed tree-holders ${volume}\` exited 1: cowshed: the process table cannot be read: Operation not permitted`,
     );
     deferred();
-    expect(outage.stderr).toContain('! Not rebuilding packages/nx-plugin, packages/cli:');
+    expect(outage.stderr).toContain('! Not rebuilding packages/4-devtools/nx-plugin, packages/4-devtools/cli:');
     expect(readFileSync(join(standalone, 'dist/index.js'), 'utf8')).toBe('export {};\n');
 
     rmSync(join(root, 'census-error'));

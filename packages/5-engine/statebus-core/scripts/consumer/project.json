@@ -1,0 +1,33 @@
+{
+  "name": "statebus-consumer",
+  "projectType": "application",
+  "targets": {
+    "lint": {
+      "executor": "nx:run-commands",
+      "cache": true,
+      "inputs": [
+        "default",
+        "{workspaceRoot}/tidy.json",
+        {
+          "env": "SMOO_TIDY"
+        },
+        {
+          "externalDependencies": []
+        }
+      ],
+      "options": {
+        "command": "\"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}\" check --skip-unknown packages/5-engine/statebus-core/scripts/consumer",
+        "cwd": "{workspaceRoot}"
+      }
+    },
+    "test": {
+      "executor": "nx:noop",
+      "dependsOn": [
+        {
+          "target": "verify-packages",
+          "projects": ["statebus-core"]
+        }
+      ]
+    }
+  }
+}

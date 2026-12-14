@@ -90,8 +90,8 @@ Writes are never remapped at runtime, because a remap on the write path would co
 1. **The library Op writes its own canonical SpanBuffer** with the unprefixed schema (`{ status, method }`), so
    transformed code works unchanged
 2. **`.prefix()` / `.mapColumns()` build one immutable `RemapDescriptor`** with
-   `createRemapDescriptor(sourceSchema, outputToSourceMapping)` (`packages/lmao/src/lib/library.ts`) and clone the
-   group's Ops with it, so each mapped Op's callsite plan carries the descriptor
+   `createRemapDescriptor(sourceSchema, outputToSourceMapping)` (`packages/2-storage/lmao/src/lib/library.ts`) and clone
+   the group's Ops with it, so each mapped Op's callsite plan carries the descriptor
 3. **Child span setup attaches the descriptor** to the raw child buffer as `childBuffer._remapDescriptor`; no buffer is
    wrapped
 4. **The child registers in the trace topology** (`parentBuffer._traceRoot._topology.registerChild(parent, child)`),
@@ -100,7 +100,7 @@ Writes are never remapped at runtime, because a remap on the write path would co
    each output column name to its source column through the descriptor
 
 ```typescript
-// packages/lmao/src/lib/logBinding.ts
+// packages/2-storage/lmao/src/lib/logBinding.ts
 type RemappedColumn = readonly [
   outputName: string,
   sourceName: string,
@@ -194,7 +194,7 @@ arrays. An overflow segment shares its span's node, and the walk hands every seg
 **Critical Design Point**: The **called Op's callsite plan** decides how its child buffer is built. The plan is sealed
 once, when the Op is defined or cloned by `.prefix()` / `.mapColumns()`, and holds the Op's `SpanBufferClass` and
 schema, its `SpanContextClass`, its capacity tier and its `remapDescriptor`. `span()` hands the target Op's plan to the
-parent context's child setup (`_spanPre`, `packages/lmao/src/lib/spanContext.ts`).
+parent context's child setup (`_spanPre`, `packages/2-storage/lmao/src/lib/spanContext.ts`).
 
 ### What Child Setup Does
 
@@ -366,7 +366,8 @@ export default {
 ## Shared Columns Across Libraries <a id="smoo/lmao!n/library-integration-shared-columns"></a>
 
 Multiple libraries can write to the same column when they have semantically similar data. The rule is the column
-composition's (`composeColumns`, `packages/arrow-builder/src/lib/schema/columns.ts`), which lmao's Op groups call:
+composition's (`composeColumns`, `packages/2-storage/arrow-builder/src/lib/schema/columns.ts`), which lmao's Op groups
+call:
 
 - A column holds one type. Two fields share a column only when their types are equal (`typeText`), and the refusal of
   unequal types names both contributors, both fields and both types.

@@ -138,7 +138,7 @@ jobs:
         # ttsc needs only the package tsconfig -- the bootstrap the shell entry
         # runs (tooling/direnv/enter-shell.ts) -- and emits as the typescript-emit
         # executor does (EMIT_OVERRIDES), so dist holds no build info.
-        working-directory: packages/nx-plugin
+        working-directory: packages/4-devtools/nx-plugin
         run: bun ../../tooling/ttsc-emit.ts
 
       # Step 6
@@ -206,7 +206,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: trace-results-${{ github.run_id }}
-          path: packages/*/.cache/lmao/trace-results.db*
+          path: packages/**/.cache/lmao/trace-results.db*
           if-no-files-found: ignore
           retention-days: 14
           include-hidden-files: true
@@ -301,7 +301,7 @@ jobs:
           ref: ${{ github.sha }}
           fetch-depth: 0
           # build-platform-outputs fetches the release branch and tags from origin
-          # (packages/cli/src/release/index.ts:335). This job pushes nothing, but a private origin refuses
+          # (packages/4-devtools/cli/src/release/index.ts:335). This job pushes nothing, but a private origin refuses
           # that fetch without the checkout credential, so it stays persisted.
           persist-credentials: true
 
@@ -327,7 +327,7 @@ jobs:
         # ttsc needs only the package tsconfig -- the bootstrap the shell entry
         # runs (tooling/direnv/enter-shell.ts) -- and emits as the typescript-emit
         # executor does (EMIT_OVERRIDES), so dist holds no build info.
-        working-directory: packages/nx-plugin
+        working-directory: packages/4-devtools/nx-plugin
         run: bun ../../tooling/ttsc-emit.ts
 
       # Step 5
@@ -452,7 +452,7 @@ jobs:
         # ttsc needs only the package tsconfig -- the bootstrap the shell entry
         # runs (tooling/direnv/enter-shell.ts) -- and emits as the typescript-emit
         # executor does (EMIT_OVERRIDES), so dist holds no build info.
-        working-directory: packages/nx-plugin
+        working-directory: packages/4-devtools/nx-plugin
         run: bun ../../tooling/ttsc-emit.ts
 
       # --- Repair -------------------------------------------------------------

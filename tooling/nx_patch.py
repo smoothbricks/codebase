@@ -108,7 +108,7 @@ def main() -> None:
         print(f"Nx no-op regeneration: zero diff, {len(generated)} bytes, sha256 {digest}")
     else:
         patch.write_bytes(generated)
-        (ROOT / "packages/nx-plugin/managed/raw" / patch.relative_to(ROOT)).write_bytes(generated)
+        (ROOT / "packages/4-devtools/nx-plugin/managed/raw" / patch.relative_to(ROOT)).write_bytes(generated)
         print(f"Regenerated {patch.relative_to(ROOT)} and its managed copy: {len(generated)} bytes, sha256 {digest}")
 
 

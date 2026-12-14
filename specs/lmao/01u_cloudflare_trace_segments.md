@@ -379,10 +379,11 @@ a `Tracer` subclass whose `flush()` drains completed buffers and sends **rows** 
 wrapper schedules `flush()` via `ctx.waitUntil`. The Queues-fallback sink instead batches the rows into messages, each
 one 01t chunk envelope plus its rows. Both are constructor-injected transports — the tracer API is unchanged.
 
-Exported as `@smoothbricks/lmao/cloudflare` from `packages/lmao/src/lib/cloudflare/`: `DiagnosticDrainTracer` +
-`PipelinesStreamTransport`/`QueuesFallbackTransport` (this section), `CollectorClient`/`FakeCollectorClient` (§Delivery
-Classes, §Zero-Loss Sources), and `ClassSplitTracer` with an injected `DeliveryClassifier` — the spec fixes the classes,
-not the classification mechanism, so the row→class mapping stays a constructor-injected seam.
+Exported as `@smoothbricks/lmao/cloudflare` from `packages/2-storage/lmao/src/lib/cloudflare/`:
+`DiagnosticDrainTracer` + `PipelinesStreamTransport`/`QueuesFallbackTransport` (this section),
+`CollectorClient`/`FakeCollectorClient` (§Delivery Classes, §Zero-Loss Sources), and `ClassSplitTracer` with an injected
+`DeliveryClassifier` — the spec fixes the classes, not the classification mechanism, so the row→class mapping stays a
+constructor-injected seam.
 
 ## Spec Cross-Impacts <a id="smoo/lmao!n/cf-trace-segments-cross"></a>
 

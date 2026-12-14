@@ -224,9 +224,9 @@ requires that no opener can run. POSIX locks are process-scoped: simultaneous sa
 different SQLite libraries in one process are outside this contract, as are unrelated path creators. The sink, gate and
 draft share one directory/filesystem, including when that directory is cowshed build state.
 
-**Enforced by:** `packages/lmao/src/lib/sqlite/__tests__/sqlite-writer-concurrent-open.test.ts` holds the gate, plants
-abandoned draft sidecars, releases 32 mixed Node/Bun process openers, kills the holder and requires one WAL inode, every
-committed row, integrity, no remaining drafts and the unchanged gate inode. The same walk runs inside the
+**Enforced by:** `packages/2-storage/lmao/src/lib/sqlite/__tests__/sqlite-writer-concurrent-open.test.ts` holds the
+gate, plants abandoned draft sidecars, releases 32 mixed Node/Bun process openers, kills the holder and requires one WAL
+inode, every committed row, integrity, no remaining drafts and the unchanged gate inode. The same walk runs inside the
 file-link-denying cowshed profile; the fileless and existing-reader cases retain their existing-mode behavior.
 
 ### Writers of one sink <a id="smoo/lmao!n/sqlite-shared-writers"></a>
@@ -251,9 +251,9 @@ Bun reaches flock through `bun:ffi` in the C library it has loaded. Node has no 
 has one on Windows: there a connection carries no write lock, and its writer waits on SQLite's lock with the 10-second
 `busy_timeout`, as does any writer against a process that writes the sink without the lock.
 
-**Enforced by:** `packages/lmao/src/lib/sqlite/__tests__/sqlite-writer-shared-sink.test.ts` stops one writer process
-inside its commit for four times the SQLite lock wait of eight sibling writer processes and requires every one to exit 0
-with its trace in the sink, and requires a flush at a write lock to take one turn per 4,096 rows.
+**Enforced by:** `packages/2-storage/lmao/src/lib/sqlite/__tests__/sqlite-writer-shared-sink.test.ts` stops one writer
+process inside its commit for four times the SQLite lock wait of eight sibling writer processes and requires every one
+to exit 0 with its trace in the sink, and requires a flush at a write lock to take one turn per 4,096 rows.
 
 ## The Op + Span Pattern <a id="smoo/lmao!n/lmao-trace-the-op-span-pattern"></a>
 

@@ -302,8 +302,8 @@ rights against the live I/O Registry after successful release, with the same mds
   RAM temp volume at `/Volumes` and its `/private/tmp` staging mount, and smoke projects adopted under `/private/tmp`.
   So every real-APFS test fixture mounts below its test namespace's directory `/private/var/folders/cowshed/<uid>/<ns>`
   (08_testing.md) and the RAM temp at `/private/var/folders/cowshed/<uid>/ram3` (a test namespace's at `<ns>/ram3`), its
-  leaf naming the revision (`packages/nx-plugin/README.md`); a main's mount at its checkout path is the one cowshed
-  mount mds still admits, once per remount.
+  leaf naming the revision (`packages/4-devtools/nx-plugin/README.md`); a main's mount at its checkout path is the one
+  cowshed mount mds still admits, once per remount.
 
 Cowshed must not depend on mds releasing these references to finish unmount, eject, reclamation or publication.
 Attachment presence is the kernel's current registered image/device mapping, not the class's still-live instance count.
@@ -664,16 +664,17 @@ For every mounted attachment:
 ### Mount and per-volume policy
 
 Main/personal workspaces and live build targets share the
-[image backend](../../packages/cowshed/crates/cowshed-apfs/src/lib.rs) (`MacOsApfsBackend::mount`); the
-[build host](../../packages/cowshed/crates/cowshed-core/src/storage/apfs/native/build_volumes.rs) always passes
-`browse = false`. **Build seeds remain detached clones** of a quiet live volume, beside it in `build/` with a sidecar
-recording the tree it was built at: the landing workspace's at every land, whether through `cowshed land` or a
+[image backend](../../packages/6-platform/cowshed/crates/cowshed-apfs/src/lib.rs) (`MacOsApfsBackend::mount`); the
+[build host](../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/apfs/native/build_volumes.rs) always
+passes `browse = false`. **Build seeds remain detached clones** of a quiet live volume, beside it in `build/` with a
+sidecar recording the tree it was built at: the landing workspace's at every land, whether through `cowshed land` or a
 fast-forward outside it, and otherwise the target's own (`runtime/build_volumes.rs::freeze_seed`/`capture` and
 `clone_build_volume`; 16_build_volumes.md "Targets and seeds"). They inherit filesystem contents and markers, not active
-mount flags. A [blank template](../../packages/cowshed/crates/cowshed-core/src/storage/apfs/native/blank_template.rs) is
+mount flags. A
+[blank template](../../packages/6-platform/cowshed/crates/cowshed-core/src/storage/apfs/native/blank_template.rs) is
 formatted, verified and detached **without ever being mounted**. The
-[bounded-exec RAM volume](../../packages/nx-plugin/src/executors/bounded-exec/ram-temp.ts) is a separate APFS volume,
-not a `.dmg` image.
+[bounded-exec RAM volume](../../packages/4-devtools/nx-plugin/src/executors/bounded-exec/ram-temp.ts) is a separate APFS
+volume, not a `.dmg` image.
 
 The table distinguishes options cowshed requests from flags the kernel supplies. Seeing `nodev`, `nosuid` or `journaled`
 in `mount` output does not mean cowshed passed an option with that name. Likewise, no indexing or backup command is

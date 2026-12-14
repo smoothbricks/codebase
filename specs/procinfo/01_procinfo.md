@@ -16,9 +16,9 @@ stalled in the kernel can hold; past the bound the answer is `unread`, with why.
 record, never from a walk of the processes that might hold the file open: such a census asks every process, and one
 stalled in the kernel stalls it.
 
-It is a Rust crate, `procinfo` (`packages/procinfo/crates/procinfo`), and an npm package, `@smoothbricks/procinfo`,
-whose addon crate `procinfo-napi` binds every fact of the crate. cowshed's Rust crates link the `procinfo` crate;
-cowshed never builds `procinfo-napi`. nx-plugin's bounded executor depends on the npm package.
+It is a Rust crate, `procinfo` (`packages/4-devtools/procinfo/crates/procinfo`), and an npm package,
+`@smoothbricks/procinfo`, whose addon crate `procinfo-napi` binds every fact of the crate. cowshed's Rust crates link
+the `procinfo` crate; cowshed never builds `procinfo-napi`. nx-plugin's bounded executor depends on the npm package.
 
 Waiting for a process to exit (cowshed-os `ExitWatch`: a kqueue `NOTE_EXIT` on Darwin, a pidfd on Linux), cgroup v2
 readings and signals, and every job-control decision stay in cowshed: they are the job runner's, not facts.

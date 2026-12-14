@@ -70,12 +70,13 @@ summaries MUST be commit-message-ready.
 
 These six patterns (monomorphic access, hidden-class stability + in-object property ordering, inline caching, cache-line
 alignment, sequential access) are structural properties of the **generated** SpanBuffer class. `getSpanBufferClass`
-(`packages/lmao/src/lib/spanBuffer.ts`) orders the hottest properties first in its `constructorPreamble`, which
-`generateColumnBufferClass` (`packages/arrow-builder/src/lib/buffer/columnBufferGenerator.ts:268`) places at the top of
-the generated constructor ([01b5](./01b5_spanbuffer_memory_layout.md#smoo/lmao!n/spanbuffer-layout.constructor)), and
-emits monomorphic per-column getters/setters with a fixed hidden-class shape
+(`packages/2-storage/lmao/src/lib/spanBuffer.ts`) orders the hottest properties first in its `constructorPreamble`,
+which `generateColumnBufferClass` (`packages/2-storage/arrow-builder/src/lib/buffer/columnBufferGenerator.ts:268`)
+places at the top of the generated constructor
+([01b5](./01b5_spanbuffer_memory_layout.md#smoo/lmao!n/spanbuffer-layout.constructor)), and emits monomorphic per-column
+getters/setters with a fixed hidden-class shape
 ([01b6](./01b6_buffer_codegen_extension.md#smoo/lmao!n/buffer-codegen.generate-class)). Cache-line alignment is
-`getAlignedCapacity` (`packages/arrow-builder/src/lib/buffer/bufferHelpers.ts:26`). The code blocks below are
+`getAlignedCapacity` (`packages/2-storage/arrow-builder/src/lib/buffer/bufferHelpers.ts:26`). The code blocks below are
 **Example** `BAD`/`GOOD` teaching snippets, not literal source.
 
 ### 1. Monomorphic Array Access
@@ -222,8 +223,8 @@ class BufferWriter {
 
 **WHY**: CPUs load memory in 64-byte cache lines. Aligned access = fewer cache misses.
 
-`getAlignedCapacity` (`packages/arrow-builder/src/lib/buffer/bufferHelpers.ts`) rounds capacity up to a multiple of 8,
-which is both the null-bitmap byte-boundary requirement
+`getAlignedCapacity` (`packages/2-storage/arrow-builder/src/lib/buffer/bufferHelpers.ts`) rounds capacity up to a
+multiple of 8, which is both the null-bitmap byte-boundary requirement
 ([01b2 §Multiple of 8](./01b2_buffer_self_tuning.md#smoo/lmao!n/buffer-tuning-multiple-of-8)) and 64-byte cache-line
 alignment for `BigInt64Array`. The `alignedCapacity` / `byteOffset % 64` sketch below is an **Example**.
 
@@ -1130,7 +1131,7 @@ The system uses a two-tier architecture for efficient string handling:
 
 ### StringInterner (arrow-builder owns) <a id="smoo/lmao!n/buffer-perf-interner"></a>
 
-Located in `packages/arrow-builder/src/lib/arrow/interner.ts`.
+Located in `packages/2-storage/arrow-builder/src/lib/arrow/interner.ts`.
 
 A global `Map<string, Uint8Array>` that caches UTF-8 pre-encoded bytes for known strings.
 
@@ -1195,7 +1196,7 @@ buffer.line(0, lineNumber); // Direct TypedArray write, NOT stored as property
 
 ### Utf8Cache (lmao owns) <a id="smoo/lmao!n/buffer-perf-utf8-cache"></a>
 
-Located in `packages/lmao/src/lib/utf8Cache.ts`.
+Located in `packages/2-storage/lmao/src/lib/utf8Cache.ts`.
 
 A SIEVE-based cache for runtime strings (category/text column values like userIds, error messages) that implements the
 `Utf8Encoder` interface from arrow-builder.
@@ -1233,7 +1234,7 @@ The interner is for finite, known strings; the cache is for unbounded, runtime s
 
 ### DictionaryBuilder (arrow-builder owns) <a id="smoo/lmao!n/buffer-perf-dictionary"></a>
 
-Located in `packages/arrow-builder/src/lib/arrow/dictionary.ts`.
+Located in `packages/2-storage/arrow-builder/src/lib/arrow/dictionary.ts`.
 
 Builds Arrow dictionaries efficiently with a 2nd-occurrence caching pattern:
 
@@ -1290,7 +1291,7 @@ waiting until the 2nd occurrence, we avoid wasting memory on truly unique string
 `OpMetadata` stores pre-encoded UTF-8 for its attribution strings:
 
 ```typescript
-// createOpMetadata (once per defineOp at startup, packages/lmao/src/lib/opContext/defineOp.ts)
+// createOpMetadata (once per defineOp at startup, packages/2-storage/lmao/src/lib/opContext/defineOp.ts)
 function createOpMetadata(name, package_name, package_file, git_sha, line): OpMetadata {
   return {
     name,

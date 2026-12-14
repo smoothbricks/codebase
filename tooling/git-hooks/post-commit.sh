@@ -1,1 +1,1 @@
-../../packages/nx-plugin/managed/raw/tooling/git-hooks/post-commit.sh
+../../packages/4-devtools/nx-plugin/managed/raw/tooling/git-hooks/post-commit.sh
