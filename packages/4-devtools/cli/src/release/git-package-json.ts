@@ -70,22 +70,22 @@ async function resolveCommitSha(root: string, ref: string): Promise<string | nul
   return sha.length > 0 ? sha : null;
 }
 
-async function batchReadGitBlobs(root: string, blobShas: readonly string[]): Promise<Map<string, string>> {
+function batchReadGitBlobs(root: string, blobShas: readonly string[]): Map<string, string> {
   const contents = new Map<string, string>();
   if (blobShas.length === 0) {
     return contents;
   }
-  const proc = Bun.spawn(['git', 'cat-file', '--batch'], {
+  const child = Bun.spawnSync(['git', 'cat-file', '--batch'], {
     cwd: root,
     stdin: new TextEncoder().encode(`${blobShas.join('\n')}\n`),
     stdout: 'pipe',
     stderr: 'ignore',
+    timeout: 30_000,
   });
-  const stdout = new Uint8Array(await new Response(proc.stdout).arrayBuffer());
-  const exitCode = await proc.exited;
-  if (exitCode !== 0) {
+  if (child.exitCode !== 0) {
     return contents;
   }
+  const stdout = new Uint8Array(child.stdout);
   const textDecoder = new TextDecoder();
   let offset = 0;
   while (offset < stdout.length) {
@@ -138,7 +138,7 @@ async function buildWorkspaceManifestIndex(root: string, commitSha: string): Pro
       blobEntries.push({ sha, path: filePath });
     }
   }
-  const blobs = await batchReadGitBlobs(
+  const blobs = batchReadGitBlobs(
     root,
     blobEntries.map((entry) => entry.sha),
   );
