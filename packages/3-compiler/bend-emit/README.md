@@ -17,12 +17,16 @@ bend-emit <model.bend> <outdir> --fns a,b --laws x,y [--manifest path]
   laws' enumerated cases to their binding.
 - `--props N` sets seeded draws per law (default 200). `--prop-len N` sets their list length bound (default 12).
 - `--rust-module path`, `--ts-module path`, `--sts-module path`, or `--go-module path` writes one binding module instead
-  of standalone drivers. `--sts-module` emits pure Scoped TypeScript (dead-helper elimination, zero
-  `Rng`/`gen_*`/`show_*`/`BigInt`, zero `as const`, exported `BEND_CLOSURE_DIGEST`/`BEND_PROVEN_LAWS`) built for
-  zero-warning `scriptc --tier static-only` native compilation. `--proven-kernel` verifies all `--laws` proofs and
-  root-function coverage while emitting kernel-only code; `--verify-kernel` runs the pinned Lean BendTT `--verdict`
-  kernel before emission. `--model-name name` supplies the model's name in its provenance header and manifest (the
-  default is the input basename).
+  of standalone drivers. `--sts-module` (and `--ts-module --proven-kernel`) emits pure Scoped TypeScript (dead-helper
+  elimination, zero `Rng`/`gen_*`/`show_*`/`BigInt`, zero `as const`, zero `any`/`Record<string, unknown>`, exported
+  `BEND_MODEL_NAME`/`BEND_CLOSURE_DIGEST`/`BEND_PROVEN_LAWS`/`BEND_NEGATIVE_CHECKS`) built for zero-warning
+  `scriptc --tier static-only` native compilation. `--proven-kernel` verifies all `--laws` proofs, root-function
+  coverage, and mandatory negative counterexample theorem rejection (each proven law's falsified claim must fail Bend2
+  verification cleanly so vacuous proofs cannot pass) while emitting kernel-only code; `--counterexample path`
+  (repeatable) additionally verifies that an external negative counterexample Bend book parses, typechecks its claim
+  signatures, and fails Bend2 proof checking cleanly; `--verify-kernel` runs the pinned Lean BendTT `--verdict` kernel
+  before emission. `--model-name name` supplies the model's name in its provenance header and manifest (the default is
+  the input basename).
 - `--c-module out.c`, `--c-header out.h`, `--c-arena`, and `--bc out.bc` emit pure, reentrant, lock-free, freestanding
   C11 (`<stdbool.h>`, `<stddef.h>`, `<stdint.h>` only; zero allocator, zero `main`, zero `abort`/`exit`) and/or linkable
   LLVM bitcode compiled via `clang -std=c11 -O2 -emit-llvm -c`. Exported functions and ADT types are prefixed by

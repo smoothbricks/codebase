@@ -65,19 +65,15 @@ function evalBendBool(book: Bend.Book, term: Bend.HTerm): boolean {
   throw new Error(`expected Bool value, got ${cur.$}`);
 }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null;
-}
-
-function parseJsonRecord(raw: string): Record<string, unknown> {
+function parseJsonObject(raw: string): object {
   const parsed: unknown = JSON.parse(raw);
-  if (!isRecord(parsed)) throw new Error('expected JSON object');
+  if (typeof parsed !== 'object' || parsed === null) throw new Error('expected JSON object');
   return parsed;
 }
 
 function getExportFn(mod: unknown, name: string): (...args: unknown[]) => unknown {
-  if (!isRecord(mod)) throw new Error('imported module is not an object');
-  const fn = mod[name];
+  if (typeof mod !== 'object' || mod === null) throw new Error('imported module is not an object');
+  const fn: unknown = Reflect.get(mod, name);
   if (typeof fn !== 'function') throw new Error(`missing function export ${name}`);
   return (...args: unknown[]): unknown => Reflect.apply(fn, undefined, args);
 }
@@ -96,10 +92,14 @@ function callBool(mod: unknown, name: string, ...args: unknown[]): boolean {
 
 function callDefinednessPassed(mod: unknown, name: string): boolean {
   const res = getExportFn(mod, name)();
-  if (!isRecord(res) || typeof res.passed !== 'boolean') {
+  if (typeof res !== 'object' || res === null) {
     throw new Error(`expected LawStats from ${name}`);
   }
-  return res.passed;
+  const passed: unknown = Reflect.get(res, 'passed');
+  if (typeof passed !== 'boolean') {
+    throw new Error(`expected LawStats.passed boolean from ${name}`);
+  }
+  return passed;
 }
 
 // ---------------------------------------------------------------------------
@@ -407,7 +407,7 @@ law open_law:
     expect(existsSync(bcPath)).toBe(true);
     expect(existsSync(manifestPath)).toBe(true);
 
-    const manifest = parseJsonRecord(readFileSync(manifestPath, 'utf8'));
+    const manifest = parseJsonObject(readFileSync(manifestPath, 'utf8'));
     expect(manifest).toMatchObject({
       claimMode: 'claimed',
       target: { kind: 'c-module', prefix: 'kchk', optLevel: '2' },
@@ -438,7 +438,7 @@ law open_law:
       '--manifest',
       codeOnlyManifestPath,
     ]);
-    expect(parseJsonRecord(readFileSync(codeOnlyManifestPath, 'utf8'))).toMatchObject({
+    expect(parseJsonObject(readFileSync(codeOnlyManifestPath, 'utf8'))).toMatchObject({
       claimMode: 'code-only',
       laws: [],
     });
@@ -454,7 +454,7 @@ law open_law:
       '--manifest',
       legacyManifestPath,
     ]);
-    expect(parseJsonRecord(readFileSync(legacyManifestPath, 'utf8'))).toMatchObject({
+    expect(parseJsonObject(readFileSync(legacyManifestPath, 'utf8'))).toMatchObject({
       claimMode: 'code-only',
     });
 

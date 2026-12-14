@@ -2,6 +2,17 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { emitBendRtLibrary } from './bendrt-lib.js';
+import { blake3Hex } from './blake3.js';
+import {
+  type ArtifactManifestEntry,
+  checkBendFile,
+  type ClaimMode,
+  compileCToBitcode,
+  type EmitManifest,
+  type MachineSpec,
+  type NegativeCounterexampleResult,
+  verifyNegativeCounterexample,
+} from './emit.js';
 
 function writeFileIfChanged(filePath: string, content: string): boolean {
   mkdirSync(dirname(filePath), { recursive: true });
@@ -33,15 +44,6 @@ function verifyWithBendKernel(file: string, bendMainOverride: string): void {
     throw new Error(`bend-emit refuses: BendTT kernel verification failed for ${file}:\n${combined}`);
   }
 }
-import { blake3Hex } from './blake3.js';
-import {
-  type ArtifactManifestEntry,
-  checkBendFile,
-  type ClaimMode,
-  compileCToBitcode,
-  type EmitManifest,
-  type MachineSpec,
-} from './emit.js';
 
 function parseMachineSpec(raw: string): MachineSpec {
   const colon = raw.indexOf(':');
@@ -131,7 +133,7 @@ export async function run(argv: readonly string[]): Promise<void> {
   const outdir = hasOutdir ? second : '';
   const rest = hasOutdir ? argv.slice(2) : argv.slice(1);
   const usage =
-    'bend-emit refuses: usage: bend-emit <model.bend> [<outdir>] --fns a,b [--laws x,y] [--require-laws | --proven-kernel | --code-only] [--verify-kernel] [--bend-main path] [--rust-module path | --ts-module path | --sts-module path | --go-module path | --bendrt-lib out.c | [--c-module out.c] [--c-header out.h] [--bc out.bc] [--c-prefix name] [--c-arena] [--target triple] [--clang path] [--thin-lto]] [--machine name:init=f,step=g,input=T[,handled=h]] [--cap N] [--no-corpus [all|a,b]] [--manifest path]';
+    'bend-emit refuses: usage: bend-emit <model.bend> [<outdir>] --fns a,b [--laws x,y] [--require-laws | --proven-kernel | --code-only] [--counterexample path] [--verify-kernel] [--bend-main path] [--rust-module path | --ts-module path | --sts-module path | --go-module path | --bendrt-lib out.c | [--c-module out.c] [--c-header out.h] [--bc out.bc] [--c-prefix name] [--c-arena] [--target triple] [--clang path] [--thin-lto]] [--machine name:init=f,step=g,input=T[,handled=h]] [--cap N] [--no-corpus [all|a,b]] [--manifest path]';
   if (file === undefined || file.startsWith('-')) {
     throw new Error(usage);
   }
@@ -169,7 +171,7 @@ export async function run(argv: readonly string[]): Promise<void> {
     for (let i = 0; i < rest.length; i++) {
       if (rest[i] === name) {
         const val = rest[i + 1];
-        if (val === undefined || val === '') {
+        if (val === undefined || val === '' || val.startsWith('-')) {
           throw new Error(`bend-emit refuses: ${name} requires a value`);
         }
         values.push(val);
@@ -196,6 +198,7 @@ export async function run(argv: readonly string[]): Promise<void> {
   const codeOnly = rest.includes('--code-only');
   const verifyKernel = rest.includes('--verify-kernel');
   const bendMainPath = optRequired('--bend-main');
+  const counterexamplePaths = opts('--counterexample');
   const rawLaws = rest.includes('--laws') ? optRequired('--laws') : '';
   const selectedLaws = rawLaws.split(',').filter(Boolean);
   if (requireLaws && codeOnly) {
@@ -224,17 +227,24 @@ export async function run(argv: readonly string[]): Promise<void> {
   if (nonCModules.length > 1 || (isCMode && nonCModules.length > 0)) {
     throw new Error('bend-emit refuses: cannot combine multiple module output targets in one invocation');
   }
-  if (!isCMode && nonCModules.length === 0 && !hasOutdir) {
+  if (!isCMode && !bendRtLibPath && nonCModules.length === 0 && !hasOutdir) {
     throw new Error(usage);
   }
-  if ((cPrefix || cArena) && !isCMode) {
-    throw new Error('bend-emit refuses: --c-prefix and --c-arena require --c-module, --c-header, or --bc');
+  if (cPrefix && !isCMode && !bendRtLibPath) {
+    throw new Error('bend-emit refuses: --c-prefix requires --c-module, --c-header, --bc, or --bendrt-lib');
+  }
+  if (cArena && !isCMode) {
+    throw new Error('bend-emit refuses: --c-arena requires --c-module, --c-header, or --bc');
   }
   if ((bcTarget || bcClang || bcThinLto) && !bcPath) {
     throw new Error('bend-emit refuses: --target, --clang, and --thin-lto require --bc');
   }
   if (verifyKernel) {
     verifyWithBendKernel(file, bendMainPath);
+  }
+  const counterexamples: NegativeCounterexampleResult[] = [];
+  for (const cePath of counterexamplePaths) {
+    counterexamples.push(await verifyNegativeCounterexample(cePath));
   }
   if (bendRtLibPath) {
     if (rustPath || tsPath || stsPath || goPath || cModulePath || bcPath) {
@@ -266,7 +276,15 @@ export async function run(argv: readonly string[]): Promise<void> {
   const modelName = opt('--model-name') || basename(file);
   const stem = basename(file, '.bend');
   const machines = opts('--machine').map(parseMachineSpec);
-  const pathFlags = new Set(['--manifest', '--c-module', '--c-header', '--bc', '--clang', '--bend-main']);
+  const pathFlags = new Set([
+    '--manifest',
+    '--c-module',
+    '--c-header',
+    '--bc',
+    '--clang',
+    '--bend-main',
+    '--counterexample',
+  ]);
   const filteredFlags = rest.filter((arg, i) => {
     if (modulePath && arg === modulePath) return false;
     if (pathFlags.has(arg)) return false;
@@ -297,6 +315,7 @@ export async function run(argv: readonly string[]): Promise<void> {
     functions: opt('--fns').split(',').filter(Boolean),
     laws: selectedLaws,
     ...(claimMode !== undefined ? { claimMode } : {}),
+    ...(counterexamples.length > 0 ? { counterexamples } : {}),
     machines,
     cap: parseNonNegativeInt('--cap', 400),
     listLength: parseNonNegativeInt('--len', 3),

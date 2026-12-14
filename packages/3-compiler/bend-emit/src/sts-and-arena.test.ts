@@ -1,10 +1,11 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import ts from 'typescript';
 import { run } from './cli.js';
-import { checkBendFile, compileCToBitcode } from './emit.js';
+import { checkBendFile, compileCToBitcode, verifyNegativeCounterexample } from './emit.js';
 
 function withTempDir<T>(fn: (dir: string) => Promise<T>): Promise<T> {
   const dir = mkdtempSync(join(tmpdir(), 'bend-emit-sts-arena-'));
@@ -17,21 +18,110 @@ function findTool(name: string): string | null {
   return res.status === 0 && p.length > 0 ? p : null;
 }
 
-function isRecord(v: unknown): v is Record<string, unknown> {
-  return typeof v === 'object' && v !== null;
+function hasStringProp(obj: object, key: string): string {
+  const val: unknown = Reflect.get(obj, key);
+  if (typeof val !== 'string') throw new Error(`expected string property ${key}`);
+  return val;
 }
 
-function parseJsonRecord(raw: string): Record<string, unknown> {
-  const parsed: unknown = JSON.parse(raw);
-  if (!isRecord(parsed)) throw new Error('expected JSON object');
-  return parsed;
+function hasStringArrayProp(obj: object, key: string): string[] {
+  const val: unknown = Reflect.get(obj, key);
+  if (!Array.isArray(val) || !val.every((item): item is string => typeof item === 'string')) {
+    throw new Error(`expected string[] property ${key}`);
+  }
+  return val;
 }
 
 function getExportFn(mod: unknown, name: string): (...args: unknown[]) => unknown {
-  if (!isRecord(mod)) throw new Error('expected module object');
-  const fn = mod[name];
+  if (typeof mod !== 'object' || mod === null) throw new Error('expected module object');
+  const fn: unknown = Reflect.get(mod, name);
   if (typeof fn !== 'function') throw new Error(`missing exported function ${name}`);
   return (...args: unknown[]): unknown => Reflect.apply(fn, undefined, args);
+}
+
+interface ParsedManifestSummary {
+  readonly modelName: string;
+  readonly claimMode: string;
+  readonly closureDigest: string;
+  readonly target: {
+    readonly kind: string;
+    readonly arena?: boolean;
+    readonly thinLto?: boolean;
+  };
+  readonly roots: readonly { readonly name: string; readonly coveredByLaws: readonly string[] }[];
+  readonly laws: readonly { readonly name: string; readonly proven: boolean }[];
+  readonly negativeChecks: readonly {
+    readonly kind: string;
+    readonly name: string;
+    readonly rejectedDef: string;
+    readonly digest: string;
+    readonly passed: boolean;
+  }[];
+}
+
+function asObject(v: unknown, label: string): object {
+  if (typeof v !== 'object' || v === null) throw new Error(`expected object for ${label}`);
+  return v;
+}
+
+function parseManifestJson(raw: string): ParsedManifestSummary {
+  const parsed = asObject(JSON.parse(raw), 'manifest');
+  const targetObj = asObject(Reflect.get(parsed, 'target'), 'manifest.target');
+  const rawRoots: unknown = Reflect.get(parsed, 'roots');
+  const rawLaws: unknown = Reflect.get(parsed, 'laws');
+  const rawNeg: unknown = Reflect.get(parsed, 'negativeChecks');
+  if (!Array.isArray(rawRoots) || !Array.isArray(rawLaws) || !Array.isArray(rawNeg)) {
+    throw new Error('manifest JSON missing required arrays');
+  }
+  const arenaVal: unknown = Reflect.get(targetObj, 'arena');
+  const thinLtoVal: unknown = Reflect.get(targetObj, 'thinLto');
+  return {
+    modelName: hasStringProp(parsed, 'modelName'),
+    claimMode: hasStringProp(parsed, 'claimMode'),
+    closureDigest: hasStringProp(parsed, 'closureDigest'),
+    target: {
+      kind: hasStringProp(targetObj, 'kind'),
+      ...(typeof arenaVal === 'boolean' ? { arena: arenaVal } : {}),
+      ...(typeof thinLtoVal === 'boolean' ? { thinLto: thinLtoVal } : {}),
+    },
+    roots: rawRoots.map((r) => {
+      const ro = asObject(r, 'root');
+      return { name: hasStringProp(ro, 'name'), coveredByLaws: hasStringArrayProp(ro, 'coveredByLaws') };
+    }),
+    laws: rawLaws.map((l) => {
+      const lo = asObject(l, 'law');
+      const proven: unknown = Reflect.get(lo, 'proven');
+      if (typeof proven !== 'boolean') throw new Error('expected boolean law.proven');
+      return { name: hasStringProp(lo, 'name'), proven };
+    }),
+    negativeChecks: rawNeg.map((c) => {
+      const co = asObject(c, 'negativeCheck');
+      const passed: unknown = Reflect.get(co, 'passed');
+      if (typeof passed !== 'boolean') throw new Error('expected boolean negativeCheck.passed');
+      return {
+        kind: hasStringProp(co, 'kind'),
+        name: hasStringProp(co, 'name'),
+        rejectedDef: hasStringProp(co, 'rejectedDef'),
+        digest: hasStringProp(co, 'digest'),
+        passed,
+      };
+    }),
+  };
+}
+
+function strictTypeErrors(file: string): string[] {
+  const program = ts.createProgram([file], {
+    strict: true,
+    noUnusedLocals: true,
+    noEmit: true,
+    target: ts.ScriptTarget.ES2022,
+    module: ts.ModuleKind.ESNext,
+    lib: ['lib.es2022.d.ts'],
+    types: [],
+  });
+  return ts
+    .getPreEmitDiagnostics(program)
+    .map((d) => `${d.start ?? 0}: ${ts.flattenDiagnosticMessageText(d.messageText, '\n')}`);
 }
 
 const INTERVAL_BOOK = `import Base
@@ -107,7 +197,7 @@ test('sts-module + --proven-kernel emits zero-bloat static STS with closure prov
     ]);
 
     const src = readFileSync(stsPath, 'utf8');
-    // Zero test harness bloat: no Rng, no gen_*, no show_*, no BigInt, no unused List/NIL, no unused_helper.
+    // Zero test harness bloat and zero slop types: no Rng, no gen_*, no show_*, no BigInt, no any/Record<string, unknown>.
     expect(src).not.toContain('class Rng');
     expect(src).not.toContain('gen_');
     expect(src).not.toContain('show_');
@@ -115,39 +205,48 @@ test('sts-module + --proven-kernel emits zero-bloat static STS with closure prov
     expect(src).not.toContain('export type List');
     expect(src).not.toContain('unused_helper');
     expect(src).not.toContain('as const');
+    expect(src).not.toContain('Record<string, unknown>');
+    expect(src).not.toMatch(/:\s*any\b/);
+    expect(src).not.toContain('as any');
     // Only selected root functions are exported; internal helpers stay private.
     expect(src).toContain('export function can_elide_mask(');
     expect(src).toContain('export function bit_width_u32(');
     expect(src).toContain('export function clamp_even(');
     expect(src).toContain('function is_pow2_mask(');
     expect(src).not.toContain('export function is_pow2_mask(');
-    // Provenance constants exported directly in the STS module.
+    // Provenance header & constants exported directly in the STS module.
+    expect(src).toContain('// Closure digest (blake3):');
+    expect(src).toContain('// Negative counterexample checks:');
     expect(src).toContain('export const BEND_CLOSURE_DIGEST: string =');
     expect(src).toContain('export const BEND_PROVEN_LAWS: readonly string[] =');
+    expect(src).toContain('export const BEND_NEGATIVE_CHECKS: readonly string[] =');
+    expect(strictTypeErrors(stsPath)).toEqual([]);
 
-    const manifest = parseJsonRecord(readFileSync(manifestPath, 'utf8'));
+    const manifest = parseManifestJson(readFileSync(manifestPath, 'utf8'));
     expect(manifest.claimMode).toBe('proven-kernel');
-    const targetObj = manifest.target;
-    expect(isRecord(targetObj) ? targetObj.kind : null).toBe('sts-module');
-    const lawList = Array.isArray(manifest.laws) ? manifest.laws : [];
-    expect(lawList).toHaveLength(3);
-    expect(lawList.every((l) => isRecord(l) && l.proven === true)).toBe(true);
-    const rootList = Array.isArray(manifest.roots) ? manifest.roots : [];
-    expect(rootList.map((r) => (isRecord(r) && typeof r.name === 'string' ? r.name : '')).sort()).toEqual([
-      'bit_width_u32',
-      'can_elide_mask',
-      'clamp_even',
-    ]);
-    expect(rootList.every((r) => isRecord(r) && Array.isArray(r.coveredByLaws) && r.coveredByLaws.length > 0)).toBe(
-      true,
-    );
+    expect(manifest.target.kind).toBe('sts-module');
+    expect(manifest.laws).toHaveLength(3);
+    expect(manifest.laws.every((l) => l.proven === true)).toBe(true);
+    expect(manifest.negativeChecks).toHaveLength(3);
+    expect(manifest.negativeChecks.every((c) => c.kind === 'falsified-law' && c.passed === true)).toBe(true);
+    expect(manifest.roots.map((r) => r.name).sort()).toEqual(['bit_width_u32', 'can_elide_mask', 'clamp_even']);
+    expect(manifest.roots.every((r) => r.coveredByLaws.length > 0)).toBe(true);
 
     // Execute directly in Bun and verify U32.log2 / is_zero / is_even / clamp semantics.
     const mod: unknown = await import(stsPath);
-    expect(isRecord(mod)).toBe(true);
-    if (!isRecord(mod)) return;
-    expect(mod.BEND_CLOSURE_DIGEST).toBe(manifest.closureDigest);
-    expect(mod.BEND_PROVEN_LAWS).toEqual(['top_never_elides', 'zero_width_is_zero', 'clamp_even_at_zero']);
+    expect(typeof mod === 'object' && mod !== null).toBe(true);
+    if (typeof mod !== 'object' || mod === null) return;
+    expect(hasStringProp(mod, 'BEND_CLOSURE_DIGEST')).toBe(manifest.closureDigest);
+    expect(hasStringArrayProp(mod, 'BEND_PROVEN_LAWS')).toEqual([
+      'top_never_elides',
+      'zero_width_is_zero',
+      'clamp_even_at_zero',
+    ]);
+    expect(hasStringArrayProp(mod, 'BEND_NEGATIVE_CHECKS')).toEqual([
+      'falsified-law:top_never_elides',
+      'falsified-law:zero_width_is_zero',
+      'falsified-law:clamp_even_at_zero',
+    ]);
     const canElideMask = getExportFn(mod, 'can_elide_mask');
     const bitWidthU32 = getExportFn(mod, 'bit_width_u32');
     const clampEven = getExportFn(mod, 'clamp_even');
@@ -163,9 +262,10 @@ test('sts-module + --proven-kernel emits zero-bloat static STS with closure prov
     expect(clampEven(7, 4, 10)).toBe(false);
     expect(clampEven(99, 4, 10)).toBe(true);
 
-    // Content-addressed skip-unchanged: re-emitting preserves mtime.
+    // Content-addressed skip-unchanged: backdate mtime deterministically (no sleep) and verify re-emit preserves it.
+    const backdated = new Date(1_700_000_000_000);
+    utimesSync(stsPath, backdated, backdated);
     const mtimeBefore = statSync(stsPath).mtimeMs;
-    await Bun.sleep(20);
     await run([
       bendPath,
       '--fns',
@@ -179,18 +279,37 @@ test('sts-module + --proven-kernel emits zero-bloat static STS with closure prov
     expect(statSync(stsPath).mtimeMs).toBe(mtimeBefore);
 
     // Verify zero-warning static-only compilation with scriptc when available on PATH.
+    // Emit LLVM IR directly from scriptc (--emit=llvm works inside read-only /tmp sandboxes where
+    // the out-of-process codegen helper's /tmp capture is unavailable) and compile to .o with clang.
     const scriptc = findTool('scriptc');
     if (scriptc !== null) {
-      const objPath = join(dir, 'interval.o');
+      const llPath = join(dir, 'interval.ll');
       const sc = spawnSync(
         scriptc,
-        ['build', stsPath, '--tier', 'static-only', '--keep-exports', '--emit=obj', '-o', objPath],
+        ['build', stsPath, '--tier', 'static-only', '--keep-exports', '--emit=llvm', '-o', llPath],
         { encoding: 'utf8' },
       );
       expect(sc.status).toBe(0);
       expect(sc.stderr).not.toContain('SC6101');
       expect(sc.stderr).not.toContain('SC6001');
-      expect(existsSync(objPath)).toBe(true);
+      expect(existsSync(llPath)).toBe(true);
+      const llSrc = readFileSync(llPath, 'utf8');
+      expect(llSrc).toContain('can_elide_mask');
+      expect(llSrc).toContain('bit_width_u32');
+      expect(llSrc).toContain('clamp_even');
+      const clang = findTool('clang');
+      if (clang !== null) {
+        const objPath = join(dir, 'interval.o');
+        const cc = spawnSync(
+          clang,
+          ['-Wno-unused-command-line-argument', '-Wno-override-module', '-O2', '-c', llPath, '-o', objPath],
+          {
+            encoding: 'utf8',
+          },
+        );
+        expect(cc.status).toBe(0);
+        expect(existsSync(objPath)).toBe(true);
+      }
     }
   });
 });
@@ -337,11 +456,10 @@ def sample_sum_zero():
     expect(hSrc).toContain('et_tree_sum(et_Arena *bend_arena');
     expect(existsSync(bcPath)).toBe(true);
 
-    const manifest = parseJsonRecord(readFileSync(manifestPath, 'utf8'));
+    const manifest = parseManifestJson(readFileSync(manifestPath, 'utf8'));
     expect(manifest.claimMode).toBe('proven-kernel');
-    const targetObj = manifest.target;
-    expect(isRecord(targetObj) ? targetObj.arena : null).toBe(true);
-    expect(isRecord(targetObj) ? targetObj.thinLto : null).toBe(true);
+    expect(manifest.target.arena).toBe(true);
+    expect(manifest.target.thinLto).toBe(true);
 
     // Compile and run a freestanding C11 test driver with strict warnings (-Wall -Wextra -Werror).
     const clang = findTool('clang');
@@ -494,5 +612,275 @@ test('compileCToBitcode with U32.log2 succeeds', async () => {
     const bcPath = join(dir, 'log2.bc');
     compileCToBitcode({ source: em.source, outPath: bcPath, thinLto: true });
     expect(existsSync(bcPath)).toBe(true);
+  });
+});
+
+test('--proven-kernel + --ts-module emits clean pure-TS production kernel with provenance header and zero slop', async () => {
+  await withTempDir(async (dir) => {
+    const bendPath = join(dir, 'interval.bend');
+    const tsPath = join(dir, 'interval.kernel.ts');
+    const manifestPath = join(dir, 'interval.manifest.json');
+    writeFileSync(bendPath, INTERVAL_BOOK, 'utf8');
+
+    await run([
+      bendPath,
+      '--fns',
+      'can_elide_mask,bit_width_u32',
+      '--laws',
+      'top_never_elides,zero_width_is_zero',
+      '--proven-kernel',
+      '--ts-module',
+      tsPath,
+      '--manifest',
+      manifestPath,
+    ]);
+
+    const src = readFileSync(tsPath, 'utf8');
+    expect(src).toContain('// GENERATED by bend-emit (ts-module)');
+    expect(src).toContain('export const BEND_MODEL_NAME: string =');
+    expect(src).toContain('export const BEND_CLOSURE_DIGEST: string =');
+    expect(src).toContain('export const BEND_PROVEN_LAWS: readonly string[] =');
+    expect(src).toContain('export const BEND_NEGATIVE_CHECKS: readonly string[] =');
+    expect(src).toContain('export function can_elide_mask(');
+    expect(src).toContain('export function bit_width_u32(');
+    expect(src).not.toContain('export function is_pow2_mask(');
+    expect(src).not.toContain('class Rng');
+    expect(src).not.toContain('gen_');
+    expect(src).not.toContain('show_');
+    expect(src).not.toContain('BigInt');
+    expect(src).not.toContain('as const');
+    expect(src).not.toContain('Record<string, unknown>');
+    expect(src).not.toMatch(/:\s*any\b/);
+    expect(strictTypeErrors(tsPath)).toEqual([]);
+
+    const manifest = parseManifestJson(readFileSync(manifestPath, 'utf8'));
+    expect(manifest.claimMode).toBe('proven-kernel');
+    expect(manifest.target.kind).toBe('ts-module');
+    expect(manifest.negativeChecks.map((c) => `${c.kind}:${c.rejectedDef}`)).toEqual([
+      'falsified-law:top_never_elides',
+      'falsified-law:zero_width_is_zero',
+    ]);
+  });
+});
+
+test('--proven-kernel mandatory negative counterexample verification rejects vacuous Empty-absurd laws', async () => {
+  await withTempDir(async (dir) => {
+    const vacPath = join(dir, 'vacuous_proven.bend');
+    writeFileSync(
+      vacPath,
+      `import Base
+
+def id_nat(+n: Nat) -> Nat:
+  n
+
+law vacuous_empty_law:
+  for h: Empty
+  {id_nat(0n) == 0n : Nat}
+
+def vacuous_empty_law(h):
+  match h:
+`,
+      'utf8',
+    );
+    await expect(
+      run([
+        vacPath,
+        '--fns',
+        'id_nat',
+        '--laws',
+        'vacuous_empty_law',
+        '--proven-kernel',
+        '--sts-module',
+        join(dir, 'vac.sts.ts'),
+      ]),
+    ).rejects.toThrow(/negative counterexample check failed for law vacuous_empty_law/);
+  });
+});
+
+test('negative counterexample theorem verification (--counterexample & verifyNegativeCounterexample) accepts genuine falsification and fails closed on every invalid class', async () => {
+  await withTempDir(async (dir) => {
+    const modelPath = join(dir, 'interval.bend');
+    writeFileSync(modelPath, INTERVAL_BOOK, 'utf8');
+
+    // 1. Valid negative counterexample: well-typed falsified property cleanly rejected by Bend2 def_check.
+    const validCePath = join(dir, 'interval_counterexample.bend');
+    writeFileSync(
+      validCePath,
+      `import Base
+import ./interval.bend as M
+
+law false_top_elides:
+  {M.can_elide_mask(M.Top{}, 1) == True{} : Bool}
+
+def false_top_elides():
+  {==}
+`,
+      'utf8',
+    );
+    const ceRes = await verifyNegativeCounterexample(validCePath);
+    expect(ceRes.rejectedDef).toBe('false_top_elides');
+    expect(ceRes.digest).toMatch(/^[0-9a-f]{64}$/);
+    expect(ceRes.diagnostic).toContain('Error:');
+
+    // Wired end-to-end through CLI --counterexample + --proven-kernel + --sts-module + --manifest.
+    const stsPath = join(dir, 'interval.sts.ts');
+    const manifestPath = join(dir, 'interval.manifest.json');
+    await run([
+      modelPath,
+      '--fns',
+      'can_elide_mask',
+      '--laws',
+      'top_never_elides',
+      '--proven-kernel',
+      '--counterexample',
+      validCePath,
+      '--sts-module',
+      stsPath,
+      '--manifest',
+      manifestPath,
+    ]);
+    const src = readFileSync(stsPath, 'utf8');
+    expect(src).toContain('counterexample-book:false_top_elides');
+    expect(src).not.toContain(dir);
+    const manifest = parseManifestJson(readFileSync(manifestPath, 'utf8'));
+    expect(manifest.negativeChecks).toEqual([
+      {
+        kind: 'falsified-law',
+        name: 'top_never_elides',
+        rejectedDef: 'top_never_elides',
+        digest: expect.stringMatching(/^[0-9a-f]{64}$/),
+        passed: true,
+      },
+      {
+        kind: 'counterexample-book',
+        name: 'interval_counterexample.bend',
+        rejectedDef: 'false_top_elides',
+        digest: ceRes.digest,
+        passed: true,
+      },
+    ]);
+
+    // 2. True property in counterexample file MUST fail closed (unexpectedly passed Bend2).
+    const trueCePath = join(dir, 'true_claim.bend');
+    writeFileSync(
+      trueCePath,
+      `import Base
+import ./interval.bend as M
+
+law actually_true:
+  {M.can_elide_mask(M.Top{}, 1) == False{} : Bool}
+
+def actually_true():
+  {==}
+`,
+      'utf8',
+    );
+    await expect(verifyNegativeCounterexample(trueCePath)).rejects.toThrow(/unexpectedly passed Bend2 verification/);
+    await expect(
+      run([
+        modelPath,
+        '--fns',
+        'can_elide_mask',
+        '--laws',
+        'top_never_elides',
+        '--proven-kernel',
+        '--counterexample',
+        trueCePath,
+        '--sts-module',
+        join(dir, 'should_not_exist.ts'),
+      ]),
+    ).rejects.toThrow(/unexpectedly passed Bend2 verification/);
+    expect(existsSync(join(dir, 'should_not_exist.ts'))).toBe(false);
+
+    // 3. ?TODO hole in counterexample file MUST fail closed.
+    const holeCePath = join(dir, 'hole_claim.bend');
+    writeFileSync(
+      holeCePath,
+      `import Base
+import ./interval.bend as M
+
+law hole_falsified:
+  {M.can_elide_mask(M.Top{}, 1) == True{} : Bool}
+
+def hole_falsified():
+  ?TODO
+`,
+      'utf8',
+    );
+    await expect(verifyNegativeCounterexample(holeCePath)).rejects.toThrow(/unexpectedly passed Bend2 verification/);
+
+    // 4. Unfilled law with no def proof attempt MUST fail closed.
+    const unfilledCePath = join(dir, 'unfilled_claim.bend');
+    writeFileSync(
+      unfilledCePath,
+      `import Base
+import ./interval.bend as M
+
+law unfilled_falsified:
+  {M.can_elide_mask(M.Top{}, 1) == True{} : Bool}
+`,
+      'utf8',
+    );
+    await expect(verifyNegativeCounterexample(unfilledCePath)).rejects.toThrow(/declares no proof attempt/);
+
+    // 5. Ill-typed theorem statement (typo / undefined symbol) MUST fail closed before proof check.
+    const illTypedCePath = join(dir, 'ill_typed_claim.bend');
+    writeFileSync(
+      illTypedCePath,
+      `import Base
+import ./interval.bend as M
+
+law typo_claim:
+  {M.no_such_function(M.Top{}, 1) == True{} : Bool}
+
+def typo_claim():
+  {==}
+`,
+      'utf8',
+    );
+    await expect(verifyNegativeCounterexample(illTypedCePath)).rejects.toThrow(/ill-typed declaration typo_claim/);
+
+    // 6. Syntax error or missing file MUST fail closed (never treated as a counterexample rejection).
+    const syntaxCePath = join(dir, 'syntax_err.bend');
+    writeFileSync(syntaxCePath, 'import Base\ndef broken(:\n', 'utf8');
+    await expect(verifyNegativeCounterexample(syntaxCePath)).rejects.toThrow(/failed to parse\/load/);
+    await expect(verifyNegativeCounterexample(join(dir, 'missing.bend'))).rejects.toThrow(/could not be read/);
+
+    // 7. Broken non-proof helper def in counterexample file MUST fail closed.
+    const badHelperCePath = join(dir, 'bad_helper.bend');
+    writeFileSync(
+      badHelperCePath,
+      `import Base
+
+def broken_helper(+n: Nat) -> Bool:
+  n
+
+law falsified_after_helper:
+  {0n == 1n : Nat}
+
+def falsified_after_helper():
+  {==}
+`,
+      'utf8',
+    );
+    await expect(verifyNegativeCounterexample(badHelperCePath)).rejects.toThrow(
+      /failed in non-proof helper broken_helper/,
+    );
+  });
+});
+
+test('CLI --bendrt-lib accepts --c-prefix without requiring an outdir or --c-header', async () => {
+  await withTempDir(async (dir) => {
+    const modelPath = join(dir, 'interval.bend');
+    writeFileSync(modelPath, INTERVAL_BOOK, 'utf8');
+    const prevBendDir = process.env.BEND2_DIR;
+    delete process.env.BEND2_DIR;
+    try {
+      await expect(
+        run([modelPath, '--bendrt-lib', join(dir, 'rt.c'), '--c-prefix', 'iv', '--fns', 'bit_width_u32']),
+      ).rejects.toThrow(/--bendrt-lib requires --bend-main/);
+    } finally {
+      if (prevBendDir !== undefined) process.env.BEND2_DIR = prevBendDir;
+    }
   });
 });

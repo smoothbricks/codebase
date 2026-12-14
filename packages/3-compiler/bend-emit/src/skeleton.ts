@@ -130,7 +130,7 @@ function asIsTrueTerm(book: Bend.Book, t0: H): H | null {
   return null;
 }
 
-function isProofDef(book: Bend.Book, t: Bend.Def): boolean {
+export function isProofDef(book: Bend.Book, t: Bend.Def): boolean {
   if (t.b === true || t.i !== undefined) return false;
   let cur = Bend.term_force(t.T);
   let d = 0;
