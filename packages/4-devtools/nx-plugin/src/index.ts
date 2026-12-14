@@ -811,8 +811,8 @@ function projectLintCommands(
         // Native TypeScript Compiler API typed-AST lint pass (retires ESLint + eslint-stdout).
         const nativeCommand =
           eslint.nativeTypedLinter === 'local-entry'
-            ? `bun ${LOCAL_TYPED_LINTER_ENTRY} ${ESLINT_SOURCES_TOKEN}`
-            : `smoo lint ${ESLINT_SOURCES_TOKEN}`;
+            ? `bun ${LOCAL_TYPED_LINTER_ENTRY} --strict-boundaries ${ESLINT_SOURCES_TOKEN}`
+            : `smoo lint --strict-boundaries ${ESLINT_SOURCES_TOKEN}`;
         eslintFileSet = {
           command: nativeCommand,
           files: sources.files,

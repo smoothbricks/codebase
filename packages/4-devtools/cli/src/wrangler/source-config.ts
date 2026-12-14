@@ -27,6 +27,7 @@ export interface WranglerSourceConfig {
   document: WranglerDocument;
 }
 
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Wrangler source config preserves arbitrary user-declared Wrangler fields
 const isWranglerDocument = typia.createIs<WranglerDocument>();
 
 /**

@@ -51,7 +51,7 @@ export interface ToolContext {
 }
 
 interface RegistryPackument {
-  versions: Record<string, unknown>;
+  versions: Record<string, { version?: string }>;
   'dist-tags'?: Record<string, string>;
 }
 

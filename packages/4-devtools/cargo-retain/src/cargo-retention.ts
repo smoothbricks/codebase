@@ -207,6 +207,7 @@ export interface CargoFingerprint {
   }[];
   readonly [field: string]: unknown;
 }
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Cargo internal .fingerprint JSON carries arbitrary toolchain fields
 const validateFingerprint = typia.createValidate<CargoFingerprint>();
 
 interface CargoMetadata {

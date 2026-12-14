@@ -102,6 +102,7 @@ async function writeWorkspace(workspace: string, nxJson: unknown, { tool, other 
   await write('packages/lib/package.json', json({ name: 'lib', dependencies: { tool: '*' } }));
 }
 
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- test probe reads opaque Nx graph packageEdges/lib JSON
 const parseMeasured = typia.json.createAssertParse<Measured>();
 interface Measured {
   readonly hash: string;

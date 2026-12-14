@@ -5,7 +5,7 @@ import typia from 'typia';
 import { isSmooExecutorName, parseSmooExecutorSpec, runSmooExecutor, SMOO_EXECUTOR_NAMES } from './index.js';
 
 interface ExecutorsManifest {
-  readonly executors: Record<string, unknown>;
+  readonly executors: Record<string, { readonly implementation: string }>;
 }
 
 const parseExecutorsManifest = typia.json.createAssertParse<ExecutorsManifest>();

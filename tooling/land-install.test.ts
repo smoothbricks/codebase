@@ -1532,6 +1532,7 @@ describe('land-install.sh', () => {
     const deadline = Date.now() + 30_000;
     while (!condition()) {
       if (Date.now() > deadline) throw new Error('the awaited state never came');
+      // smoo-lint-ignore NO-TIMER-TEST-WAITS -- polls external land-install child process state
       await Bun.sleep(25);
     }
   }

@@ -114,11 +114,12 @@ function buildProgram(): Command {
           options.antiSlop === 'all' || options.antiSlop === 'off' || options.antiSlop === 'changed'
             ? options.antiSlop
             : 'changed';
-        runTypedAstLintCli(await findRepoRoot(), files, {
+        const resolvedFiles = files.map((file) => resolve(process.cwd(), file));
+        runTypedAstLintCli(await findRepoRoot(), resolvedFiles, {
           antiSlop: mode,
           baseRef: options.base,
           checkUnboundedWaits: options.unboundedWait !== false,
-          checkUnbrandedBoundaries: options.strictBoundaries === true || mode === 'all',
+          checkUnbrandedBoundaries: options.strictBoundaries === true || mode !== 'off',
           json: options.json === true,
         });
       },

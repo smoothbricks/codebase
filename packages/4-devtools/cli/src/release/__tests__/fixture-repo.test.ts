@@ -26,6 +26,7 @@ import {
   type ReleaseDispatchOptions,
   type ReleaseDispatchShell,
 } from '../dispatch.js';
+import { pushReleaseRefs } from '../index.js';
 import { completeReleaseAtHead, type ReleaseRepairShell, repairPendingTargets } from '../orchestration.js';
 import {
   FIXTURE_DAEMON_MARKER,
@@ -467,6 +468,57 @@ describe('a decoupled publish dispatch', () => {
 
       expect(await shell.outcome(0)).toEqual({ conclusion: 'success' });
       expect(shell.dispatches).toBe(1);
+    });
+  });
+
+  it('reconciles a diverged remote branch via an in-memory merge commit while keeping HEAD and tracked files strictly at releaseSha', async () => {
+    await withFixtureRepo(async (main) => {
+      const remote = await publishFixture(main);
+      const runner = join(main, 'runner-push-race');
+      await git(main, ['clone', '--branch', 'main', remote, runner]);
+      await git(runner, ['config', 'user.name', 'Test User']);
+      await git(runner, ['config', 'user.email', 'test@example.com']);
+
+      // Release commit on the runner.
+      await writePackage(runner, '@scope/cli', 'packages/cli', '0.2.0');
+      await git(runner, ['add', 'packages/cli/package.json']);
+      await git(runner, ['commit', '-m', 'chore(release): publish']);
+      const releaseSha = await gitOutput(runner, ['rev-parse', 'HEAD']);
+      const pkgBefore = await readFile(join(runner, 'packages/cli/package.json'), 'utf8');
+
+      // Concurrent unrelated push lands on origin/main while the release builds.
+      await writeFile(join(main, 'concurrent-land.md'), 'landed while release built\n');
+      await git(main, ['add', 'concurrent-land.md']);
+      await git(main, ['commit', '-m', 'docs: concurrent land']);
+      await git(main, ['push', 'origin', 'main']);
+      const remoteSha = await gitOutput(main, ['rev-parse', 'HEAD']);
+
+      const pkg: ReleasePackageInfo = {
+        name: '@scope/cli',
+        projectName: 'cli',
+        path: 'packages/cli',
+        version: '0.2.0',
+      };
+      const pushed = await pushReleaseRefs(runner, [pkg]);
+      expect(pushed).toBe(true);
+
+      // HEAD, tracked files, and working tree must stay strictly at releaseSha for publishPackage.
+      expect(await gitOutput(runner, ['rev-parse', 'HEAD'])).toBe(releaseSha);
+      expect(await readFile(join(runner, 'packages/cli/package.json'), 'utf8')).toBe(pkgBefore);
+      expect(existsSync(join(runner, 'concurrent-land.md'))).toBe(false);
+      expect(await gitOutput(runner, ['status', '--porcelain'])).toBe('');
+
+      // Remote release tag stays anchored strictly to releaseSha.
+      const remoteTagLine = await gitOutput(runner, ['ls-remote', '--tags', 'origin', 'refs/tags/cli@0.2.0^{}']);
+      expect(remoteTagLine).toBe(`${releaseSha}\trefs/tags/cli@0.2.0^{}`);
+
+      // Remote main is a merge commit preserving both releaseSha and remoteSha as parents.
+      await git(runner, ['fetch', 'origin', 'main']);
+      const mergedTip = await gitOutput(runner, ['rev-parse', 'origin/main']);
+      expect(mergedTip).not.toBe(releaseSha);
+      expect(mergedTip).not.toBe(remoteSha);
+      const parents = (await gitOutput(runner, ['rev-list', '--parents', '-n', '1', mergedTip])).split(' ').slice(1);
+      expect(parents).toEqual([releaseSha, remoteSha]);
     });
   });
 });

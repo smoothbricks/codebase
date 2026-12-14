@@ -8,5 +8,6 @@ import { censusStart, SAME_TICK_NS } from '../ensure-built-witness.js';
  */
 export async function pastTick(): Promise<void> {
   const proven = censusStart() + 1_000_000n + SAME_TICK_NS;
+  // smoo-lint-ignore NO-TIMER-TEST-WAITS -- waits for real filesystem mtime clock tick
   while (censusStart() < proven) await Bun.sleep(1);
 }

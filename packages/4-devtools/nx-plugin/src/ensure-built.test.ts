@@ -992,6 +992,7 @@ await new Promise<void>((resolve, reject) => process.stdout.write(JSON.stringify
           NX_SOCKET_DIR: fixtureSocketDir,
         });
         expect(noDaemon.code, noDaemon.stdout + noDaemon.stderr).toBe(0);
+        // smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- EnsureBuiltProbeResult embeds Nx TaskOverrides
         const noDaemonResult = typia.json.assertParse<EnsureBuiltProbeResult>(noDaemon.stdout);
         expect(noDaemonResult, noDaemonLabel).toMatchObject({
           disposition: 'failed',
@@ -1120,6 +1121,7 @@ await new Promise<void>((resolve, reject) => process.stdout.write(JSON.stringify
           ...ownEnv,
         });
         expect(probed.code, probed.stdout + probed.stderr).toBe(0);
+        // smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- EnsureBuiltProbeResult embeds Nx TaskOverrides
         const receipt = typia.json.assertParse<{
           hit: EnsureBuiltProbeResult;
           toolFileOpens: number;

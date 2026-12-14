@@ -98,6 +98,7 @@ interface LoadedConfig {
   config: CargoConfig;
 }
 
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Cargo.toml dependency values can be arbitrary string/table/inherited TOML
 const validateCargoManifest = typia.createValidate<CargoManifest>();
 const validateCargoConfig = typia.createValidate<CargoConfig>();
 const validateRustToolchainFile = typia.createValidate<RustToolchainFile>();

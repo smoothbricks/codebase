@@ -234,6 +234,7 @@ async function gitResult(
   let timedOut = false;
   // Rejects only when the group could not be ended; its pipes would then never close.
   const unended = Promise.withResolvers<never>();
+  // smoo-lint-ignore NO-TIMER-TEST-WAITS -- hung fixture git process-group kill watchdog
   const timeout = setTimeout(() => {
     timedOut = true;
     // `git` may exit after spawning a transport or hook which still owns its

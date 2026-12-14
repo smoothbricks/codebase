@@ -13,6 +13,7 @@ export interface FlatWranglerConfig extends StageConfigFields {
   env?: unknown;
 }
 
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Wrangler JSON config preserves arbitrary user-declared Wrangler fields
 const parseFlatWranglerConfigText = typia.json.createValidateParse<FlatWranglerConfig>();
 
 /** Reads a build-generated Wrangler JSON, refusing anything that is not already resolved for one stage. */

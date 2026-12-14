@@ -150,9 +150,13 @@ export interface StageConfigFields {
   [key: string]: unknown;
 }
 
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Wrangler environment config preserves arbitrary user-declared Cloudflare bindings
 const isWranglerEnvironment = typia.createIs<WranglerEnvironment>();
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Wrangler binding entries are open Cloudflare JSON records
 const isUnknownRecord = typia.createIs<Record<string, unknown>>();
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Wrangler binding arrays contain open Cloudflare JSON records
 const isUnknownRows = typia.createIs<Record<string, unknown>[]>();
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Wrangler routes allow string or open route config records
 const isRouteRows = typia.createIs<Array<string | Record<string, unknown>>>();
 
 export interface LiveKvNamespace {

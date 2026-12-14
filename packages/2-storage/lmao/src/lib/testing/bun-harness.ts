@@ -444,7 +444,7 @@ export function getActiveSuiteTracer(): ActiveBunTestTracer | null {
 export function installBunTestTracing(tracer: ActiveBunTestTracer): void {
   _activeSuiteTracer = tracer;
   tracer.setup();
-  mock.module('bun:test', () => tracer.createBunTestMock(bunTest));
+  void mock.module('bun:test', () => tracer.createBunTestMock(bunTest));
 }
 
 export function makeBunTestSuiteTracer<B extends OpContextBinding>(

@@ -56,7 +56,13 @@
       },
       "bench": {
         "executor": "@smoothbricks/nx-plugin:bounded-exec",
-        "cache": false,
+        "cache": true,
+        "inputs": [
+          "default",
+          "^production",
+          "bunToolchain"
+        ],
+        "outputs": [],
         "metadata": {
           "ungated": {
             "kind": "bench"

@@ -43,6 +43,7 @@ async function fixture() {
     );
     // Killing a hung install must not satisfy the expected authentication failure.
     let timedOut = false;
+    // smoo-lint-ignore NO-TIMER-TEST-WAITS -- hung child-process kill watchdog
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill();
@@ -93,7 +94,7 @@ describe('Bun private registry authentication contract', () => {
       expect(await install()).toBe(0);
       expect(requests).toBe(0);
     } finally {
-      server.stop(true);
+      await server.stop(true);
     }
   });
 
@@ -146,8 +147,8 @@ describe('Bun private registry authentication contract', () => {
       expect(authorizationHeaders.every((value) => value === null)).toBe(true);
       expect(await Bun.file(join(workspace, 'node_modules/example-public/package.json')).exists()).toBe(true);
     } finally {
-      publicRegistry.stop(true);
-      privateRegistry.stop(true);
+      await publicRegistry.stop(true);
+      await privateRegistry.stop(true);
     }
   });
 
@@ -175,7 +176,7 @@ describe('Bun private registry authentication contract', () => {
       expect(requests).toBeGreaterThan(0);
       expect(await Bun.file(join(workspace, 'node_modules/@example/private/package.json')).exists()).toBe(false);
     } finally {
-      server.stop(true);
+      await server.stop(true);
     }
   });
 
@@ -220,7 +221,7 @@ describe('Bun private registry authentication contract', () => {
       expect(requests).toBe(0);
       expect(await readFile(join(workspace, 'bun.lock'), 'utf8')).toBe(lock);
     } finally {
-      server.stop(true);
+      await server.stop(true);
     }
   });
 });

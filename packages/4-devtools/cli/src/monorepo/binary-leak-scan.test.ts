@@ -3,8 +3,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getWorkspacePackages } from '../lib/workspace.js';
-import { assertPackedArtifact, packReleaseTarball } from '../release/pack.js';
-import { formatBinaryLeakFindings, isNativeBinaryBytes, scanBinaryBytesForVisLeaks } from './binary-leak-scan.js';
+import { packReleaseTarball } from '../release/pack.js';
+import {
+  checkBinaryLeaks,
+  formatBinaryLeakFindings,
+  isNativeBinaryBytes,
+  scanBinaryBytesForVisLeaks,
+} from './binary-leak-scan.js';
+import { PUBLIC_DENYLIST_ENV } from './public-denylist.js';
 
 /** Build a minimal valid 64-bit little-endian ELF binary with `.shstrtab` and `.rodata` sections. */
 function buildSyntheticElf64(rodataPayload: string): Uint8Array {
@@ -172,21 +178,89 @@ describe('VIS-BINARY-LEAK scanner', () => {
       expect(pkg).toBeDefined();
       if (!pkg) return;
 
-      const { tarball, cleanup } = await packReleaseTarball(
-        root,
-        pkg,
-        {},
-        {
-          loadProjects: async () => ({}),
-          runNx: async () => undefined,
-        },
-      );
-      try {
-        await expect(assertPackedArtifact(root, tarball, pkg)).rejects.toThrow(/\[VIS-BINARY-LEAK\]/);
-      } finally {
-        await cleanup();
-      }
+      await expect(
+        packReleaseTarball(
+          root,
+          pkg,
+          {},
+          {
+            loadProjects: async () => ({}),
+            runNx: async () => undefined,
+          },
+        ),
+      ).rejects.toThrow(/\[VIS-BINARY-LEAK\]/);
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces configured publicDenylist patterns in packReleaseTarball and checkBinaryLeaks', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'smoo-vis-binary-denylist-'));
+    const prevDenylist = process.env[PUBLIC_DENYLIST_ENV];
+    process.env[PUBLIC_DENYLIST_ENV] = '\\btop-secret-codename\\b';
+    try {
+      writeFileSync(
+        join(root, 'package.json'),
+        `${JSON.stringify(
+          {
+            name: 'fixture-root',
+            private: true,
+            repository: { type: 'git', url: 'https://github.com/example/fixture.git' },
+            workspaces: ['packages/*/*'],
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      const pkgDir = join(root, 'packages/6-platform/sample-cli');
+      mkdirSync(join(pkgDir, 'dist/bin/linux-x64'), { recursive: true });
+      mkdirSync(join(pkgDir, 'dist/ts'), { recursive: true });
+      writeFileSync(
+        join(pkgDir, 'package.json'),
+        `${JSON.stringify(
+          {
+            name: '@fixture/sample-cli',
+            version: '1.0.0',
+            type: 'module',
+            repository: { type: 'git', url: 'https://github.com/example/fixture.git' },
+            exports: {
+              '.': { types: './dist/ts/index.d.ts', import: './dist/ts/index.js', default: './dist/ts/index.js' },
+            },
+            files: ['dist'],
+            nx: { name: 'sample-cli', tags: ['npm:public'] },
+          },
+          null,
+          2,
+        )}\n`,
+      );
+      writeFileSync(join(pkgDir, 'dist/ts/index.js'), 'export const ok = true;\n');
+      writeFileSync(join(pkgDir, 'dist/ts/index.d.ts'), 'export declare const ok: boolean;\n');
+      const binaryPath = join(pkgDir, 'dist/bin/linux-x64/cowshed');
+      writeFileSync(binaryPath, buildSyntheticElf64('banner mentioning top-secret-codename'));
+
+      expect(() => checkBinaryLeaks(root, [binaryPath])).toThrow(/\[VIS-BINARY-LEAK\].*denylist.*top-secret-codename/);
+
+      const pkg = getWorkspacePackages(root).find((entry) => entry.name === '@fixture/sample-cli');
+      expect(pkg).toBeDefined();
+      if (!pkg) return;
+
+      await expect(
+        packReleaseTarball(
+          root,
+          pkg,
+          {},
+          {
+            loadProjects: async () => ({}),
+            runNx: async () => undefined,
+          },
+        ),
+      ).rejects.toThrow(/\[VIS-BINARY-LEAK\].*denylist.*top-secret-codename/);
+    } finally {
+      if (prevDenylist === undefined) {
+        delete process.env[PUBLIC_DENYLIST_ENV];
+      } else {
+        process.env[PUBLIC_DENYLIST_ENV] = prevDenylist;
+      }
       rmSync(root, { recursive: true, force: true });
     }
   });

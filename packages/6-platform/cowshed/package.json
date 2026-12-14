@@ -1201,7 +1201,7 @@
           "default",
           "^production",
           "{workspaceRoot}/tidy.json",
-          "{workspaceRoot}/eslint.config.*",
+          "{workspaceRoot}/packages/4-devtools/cli/src/lint/**/*.ts",
           "{workspaceRoot}/tsconfig*.json",
           {
             "dependentTasksOutputFiles": "**/*",
@@ -1213,15 +1213,12 @@
             "env": "SMOO_TIDY"
           },
           {
-            "env": "SMOO_LINT_BUN"
-          },
-          {
             "env": "SMOO_TYPECHECK_TSC"
           }
         ],
         "//": "The public declaration IR runs its source lint before the real admission oracle, using the actual prebuilt owner generator and one Typia world. It needs no N-API wire corpus or native runtime fixture. Its typia plugin warmth is the fixture segment below, shared with wire-test.",
         "options": {
-          "command": "\"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}\" check --skip-unknown declaration-model.test.ts && \"${SMOO_LINT_BUN:?is unset, enter the devenv shell (devenv.smoo.nix fetches the lint Bun)}\" lint --no-script --type-aware --no-warn-ignored -f stylish declaration-model.test.ts && bun test --config=../bunfig.toml --timeout=0 declaration-model.test.ts",
+          "command": "\"${SMOO_TIDY:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}\" check --skip-unknown declaration-model.test.ts && smoo lint declaration-model.test.ts && bun test --config=../bunfig.toml --timeout=0 declaration-model.test.ts",
           "cwd": "{projectRoot}/src",
           "fixtureCommand": "bun --preload @smoothbricks/lmao/bun/preload ../scripts/warm-ttsc-plugins.mjs",
           "fixtureTimeoutMs": 600000,

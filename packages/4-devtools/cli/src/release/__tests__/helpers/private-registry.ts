@@ -235,7 +235,7 @@ async function startFixtureRegistry(options: { root: string; owner: string }): P
       return requests.filter((request) => request.path.includes(name));
     },
     stop() {
-      server.stop(true);
+      void server.stop(true);
     },
   };
 }

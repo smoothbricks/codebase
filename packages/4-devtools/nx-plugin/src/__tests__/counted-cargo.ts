@@ -112,6 +112,7 @@ export function guardEvent<T>(
       reject(new Error(`${what}: no event within ${timeoutMs} ms\n${spans()}\n${details}`));
     };
     // Kept referenced: when nothing else is left to wake the process, the report still comes.
+    // smoo-lint-ignore NO-TIMER-TEST-WAITS -- process-exit timeout watchdog for child cargo run
     const timer = setTimeout(() => void report(), timeoutMs);
     const disarm = () => clearTimeout(timer);
     if (signal?.aborted) disarm();

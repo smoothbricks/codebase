@@ -31,6 +31,7 @@ export interface LiveVersionProbe {
   versions(): Promise<unknown>;
 }
 
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Wrangler CLI versions JSON emits open object items narrowed per field below
 const isUnknownRecord = typia.createIs<Record<string, unknown>>();
 
 /**

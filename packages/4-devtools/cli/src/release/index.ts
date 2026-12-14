@@ -1269,7 +1269,7 @@ async function previousReleaseTag(root: string, pkg: ReleasePackage, currentTag:
   );
 }
 
-async function ensureLocalReleaseTags(root: string, packages: ReleasePackage[]): Promise<void> {
+async function ensureLocalReleaseTags(root: string, packages: readonly ReleasePackageInfo[]): Promise<void> {
   for (const pkg of packages) {
     const tag = releaseTag(pkg);
     if (await gitRefExists(root, `refs/tags/${tag}`)) {
@@ -1295,7 +1295,7 @@ function isNonFastForwardPushError(stderr: string): boolean {
   return /non-fast-forward|fetch first|failed to push some refs|stale info/i.test(stderr);
 }
 
-async function pushReleaseRefs(root: string, packages: ReleasePackage[]): Promise<boolean> {
+export async function pushReleaseRefs(root: string, packages: readonly ReleasePackageInfo[]): Promise<boolean> {
   const branch = await releaseBranch(root);
   const remote = await releaseRemote(root, branch);
   const releaseSha = await gitHead(root);
@@ -1316,27 +1316,44 @@ async function pushReleaseRefs(root: string, packages: ReleasePackage[]): Promis
     if (branchPush === 'diverged') {
       // A local cowshed land pushed to the release branch while this release built.
       // Keep every release tag anchored to the exact validated commit (`releaseSha`) and
-      // reconcile the branch tip via a clean merge commit so both `releaseSha` and the
-      // concurrent land remain ancestors of the release branch.
-      await run('git', ['reset', '--hard', releaseSha], root);
-      const merged = await runResult(
-        'git',
-        ['merge', '--no-edit', '-m', `chore(release): merge ${remoteRef} into release`, remoteRef],
-        root,
-      );
-      if (merged.exitCode !== 0) {
-        await runResult('git', ['merge', '--abort'], root);
-        await run('git', ['reset', '--hard', releaseSha], root);
+      // reconcile the branch tip via an in-memory merge commit (`git merge-tree --write-tree`
+      // + `git commit-tree`) so `HEAD`, the index, and the working tree stay strictly at
+      // `releaseSha` for the subsequent `publishPackage` step.
+      const remoteSha = await gitSha(root, remoteRef);
+      const mergeTree = await runResult('git', ['merge-tree', '--write-tree', releaseSha, remoteSha], root);
+      if (mergeTree.exitCode !== 0) {
         throw new Error(
           divergedReleaseBranchMessage({
             branch,
             remoteRef,
             head: releaseSha,
-            remoteSha: await gitSha(root, remoteRef),
+            remoteSha,
           }),
         );
       }
-      pushTip = await gitHead(root);
+      const treeSha = mergeTree.stdout.trim().split('\n')[0]?.trim() ?? '';
+      if (!/^[0-9a-f]{40,64}$/.test(treeSha)) {
+        throw new Error(`git merge-tree --write-tree returned unexpected tree OID: ${mergeTree.stdout.trim()}`);
+      }
+      const commitTree = await runResult(
+        'git',
+        [
+          'commit-tree',
+          treeSha,
+          '-p',
+          releaseSha,
+          '-p',
+          remoteSha,
+          '-m',
+          `chore(release): merge ${remoteRef} into release`,
+        ],
+        root,
+      );
+      if (commitTree.exitCode !== 0) {
+        printCommandOutput(commitTree.stdout, commitTree.stderr);
+        throw new Error(`git commit-tree failed with exit code ${commitTree.exitCode}`);
+      }
+      pushTip = commitTree.stdout.trim();
       refspecs.push(`${pushTip}:refs/heads/${branch}`);
     } else if (branchPush === 'push') {
       refspecs.push(`${releaseSha}:refs/heads/${branch}`);

@@ -1,6 +1,19 @@
 #!/usr/bin/env bun
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
 import { runTypedAstLintCli } from './typed-ast-linter.js';
+
+function findWorkspaceRoot(startDir: string): string {
+  let dir = resolve(startDir);
+  for (;;) {
+    if (existsSync(join(dir, 'nx.json')) || existsSync(join(dir, '.git'))) {
+      return dir;
+    }
+    const parent = dirname(dir);
+    if (parent === dir) return resolve(startDir);
+    dir = parent;
+  }
+}
 
 const args = process.argv.slice(2);
 let antiSlop: 'all' | 'changed' | 'off' = 'changed';
@@ -27,14 +40,14 @@ for (let i = 0; i < args.length; i++) {
   } else if (arg === '--json') {
     json = true;
   } else if (!arg.startsWith('-')) {
-    files.push(arg);
+    files.push(resolve(process.cwd(), arg));
   }
 }
 
-runTypedAstLintCli(resolve(process.cwd()), files, {
+runTypedAstLintCli(findWorkspaceRoot(process.cwd()), files, {
   antiSlop,
   baseRef,
   checkUnboundedWaits,
-  checkUnbrandedBoundaries: checkUnbrandedBoundaries || antiSlop === 'all',
+  checkUnbrandedBoundaries: checkUnbrandedBoundaries || antiSlop !== 'off',
   json,
 });

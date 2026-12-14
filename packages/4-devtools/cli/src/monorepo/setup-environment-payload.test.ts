@@ -111,7 +111,7 @@ async function publishedRegistry(): Promise<PublishedRegistry> {
       served = on ? tampered : real;
     },
     close: () => {
-      server.stop(true);
+      void server.stop(true);
       void rm(scratch, { recursive: true, force: true });
     },
   };

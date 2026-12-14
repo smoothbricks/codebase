@@ -60,7 +60,6 @@ interface Daemon {
 
 interface Manifest {
   readonly version: string;
-  readonly [field: string]: unknown;
 }
 
 interface DaemonRequest {
@@ -249,8 +248,7 @@ function pluginInference(version: string): string {
 
 /** The fields of the JSON `nx show project` prints that the local-plugin walk reads: the target names alone. */
 interface ShownProject {
-  readonly targets: { readonly [target: string]: unknown };
-  readonly [field: string]: unknown;
+  readonly targets: Record<string, { readonly executor?: string }>;
 }
 
 /** A local CJS plugin's entry: it appends one mark to `evals` as it loads, then infers its helper's target everywhere. */
@@ -1664,6 +1662,7 @@ it('keeps an idle daemon off the lockfiles, record, and socket between its safet
         // The one real-clock wait. The daemon is a separate OS process whose idle behaviour exists only in wall-clock
         // time, so no injected or fake clock can reach it; the window has to be measured against the real clock.
         const observation = Promise.withResolvers<void>();
+        // smoo-lint-ignore NO-TIMER-TEST-WAITS -- observes real daemon safety interval in separate OS process
         setTimeout(observation.resolve, OBSERVATION_MS);
         await observation.promise;
         const observed = (await readFile(log, 'utf8'))

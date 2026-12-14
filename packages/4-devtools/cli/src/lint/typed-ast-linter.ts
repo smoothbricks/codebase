@@ -49,7 +49,7 @@ export interface TypedLintOptions {
   readonly baseRef?: string;
   /** Whether to run `no-unbounded-wait` checks on non-test production source files (defaults to true). */
   readonly checkUnboundedWaits?: boolean;
-  /** Whether to enforce `HTS-UNBRANDED-BOUNDARY` on exported functions (defaults to `antiSlop === 'all'`). */
+  /** Whether to enforce `HTS-UNBRANDED-BOUNDARY` on exported functions (defaults to `antiSlop !== 'off'`). */
   readonly checkUnbrandedBoundaries?: boolean;
 }
 
@@ -258,7 +258,10 @@ function describeOpenType(checker: ts.TypeChecker, type: ts.Type, seen = new Set
   }
   const sym = type.getSymbol();
   const symName = sym?.name ?? '';
-  // Skip standard library built-ins like Date/RegExp/Uint8Array/Promise methods.
+  // Skip call signatures / function types and standard library built-ins.
+  if (type.getCallSignatures().length > 0) {
+    return null;
+  }
   if (
     symName === 'Date' ||
     symName === 'RegExp' ||
@@ -283,7 +286,11 @@ function describeOpenType(checker: ts.TypeChecker, type: ts.Type, seen = new Set
     const decl = prop.valueDeclaration ?? prop.declarations?.[0];
     if (decl === undefined) continue;
     const declFile = decl.getSourceFile().fileName;
-    if (/[\\/]typescript[\\/]lib[\\/]/.test(declFile) || /[\\/]@types[\\/]node[\\/]/.test(declFile)) {
+    if (
+      /[\\/]typescript[\\/]lib[\\/]/.test(declFile) ||
+      /[\\/]@types[\\/]node[\\/]/.test(declFile) ||
+      /[\\/]node_modules[\\/]/.test(declFile)
+    ) {
       continue;
     }
     const propType = checker.getTypeOfSymbolAtLocation(prop, decl);
@@ -293,13 +300,97 @@ function describeOpenType(checker: ts.TypeChecker, type: ts.Type, seen = new Set
   return null;
 }
 
-function isObjectNotNullProbe(node: ts.BinaryExpression): boolean {
-  if (node.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken) return false;
-  const text = node.getText();
-  return (
-    /typeof\s+[A-Za-z_$][\w$]*\s*===\s*['"]object['"]/.test(text) &&
-    /[A-Za-z_$][\w$]*\s*!==\s*null|null\s*!==\s*[A-Za-z_$][\w$]*/.test(text)
-  );
+function unwrapParens(expr: ts.Expression): ts.Expression {
+  let current = expr;
+  while (ts.isParenthesizedExpression(current)) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function flattenAndOperands(expr: ts.Expression, out: ts.Expression[]): void {
+  const inner = unwrapParens(expr);
+  if (ts.isBinaryExpression(inner) && inner.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken) {
+    flattenAndOperands(inner.left, out);
+    flattenAndOperands(inner.right, out);
+    return;
+  }
+  out.push(inner);
+}
+
+function extractTypeofObjectSubject(expr: ts.Expression): string | null {
+  const inner = unwrapParens(expr);
+  if (!ts.isBinaryExpression(inner)) return null;
+  if (
+    inner.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken &&
+    inner.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsToken
+  ) {
+    return null;
+  }
+  const matchSide = (lhs: ts.Expression, rhs: ts.Expression): string | null => {
+    const l = unwrapParens(lhs);
+    const r = unwrapParens(rhs);
+    if (!ts.isTypeOfExpression(l) || !ts.isStringLiteral(r) || r.text !== 'object') return null;
+    const subject = unwrapParens(l.expression);
+    return ts.isIdentifier(subject) ? subject.text : null;
+  };
+  return matchSide(inner.left, inner.right) ?? matchSide(inner.right, inner.left);
+}
+
+function extractNotNullSubject(expr: ts.Expression): string | null {
+  const inner = unwrapParens(expr);
+  if (!ts.isBinaryExpression(inner)) return null;
+  if (
+    inner.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+    inner.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsToken
+  ) {
+    return null;
+  }
+  const matchSide = (lhs: ts.Expression, rhs: ts.Expression): string | null => {
+    const l = unwrapParens(lhs);
+    const r = unwrapParens(rhs);
+    if (r.kind !== ts.SyntaxKind.NullKeyword) return null;
+    return ts.isIdentifier(l) ? l.text : null;
+  };
+  return matchSide(inner.left, inner.right) ?? matchSide(inner.right, inner.left);
+}
+
+/**
+ * Find `typeof x === 'object' && x !== null` probes in a top-level `&&` chain, returning at most
+ * one anchor node per subject identifier so chained `&&` expressions never emit duplicate findings.
+ */
+function findObjectNotNullProbeAnchors(node: ts.BinaryExpression): ts.Node[] {
+  if (node.operatorToken.kind !== ts.SyntaxKind.AmpersandAmpersandToken) return [];
+  // Only inspect the outermost `&&` chain; nested left/right `&&` nodes are flattened here.
+  if (
+    node.parent !== undefined &&
+    ts.isBinaryExpression(node.parent) &&
+    node.parent.operatorToken.kind === ts.SyntaxKind.AmpersandAmpersandToken
+  ) {
+    return [];
+  }
+  const operands: ts.Expression[] = [];
+  flattenAndOperands(node, operands);
+  const typeofSites = new Map<string, ts.Expression>();
+  const notNullSites = new Map<string, ts.Expression>();
+  for (const operand of operands) {
+    const typeofSubject = extractTypeofObjectSubject(operand);
+    if (typeofSubject !== null && !typeofSites.has(typeofSubject)) {
+      typeofSites.set(typeofSubject, operand);
+    }
+    const notNullSubject = extractNotNullSubject(operand);
+    if (notNullSubject !== null && !notNullSites.has(notNullSubject)) {
+      notNullSites.set(notNullSubject, operand);
+    }
+  }
+  const anchors: ts.Node[] = [];
+  for (const [subject, typeofNode] of typeofSites) {
+    const notNullNode = notNullSites.get(subject);
+    if (notNullNode !== undefined) {
+      anchors.push(typeofNode.pos <= notNullNode.pos ? typeofNode : notNullNode);
+    }
+  }
+  return anchors;
 }
 
 function isAspectOrValidationModule(relFile: string): boolean {
@@ -307,7 +398,12 @@ function isAspectOrValidationModule(relFile: string): boolean {
 }
 
 function isPromiseLikeType(checker: ts.TypeChecker, type: ts.Type): boolean {
-  if (type.isUnion()) return type.types.some((member) => isPromiseLikeType(checker, member));
+  if (type.isUnion()) {
+    const nonNullish = type.types.filter(
+      (member) => (member.flags & (ts.TypeFlags.Undefined | ts.TypeFlags.Null | ts.TypeFlags.Void)) === 0,
+    );
+    return nonNullish.length > 0 && nonNullish.every((member) => isPromiseLikeType(checker, member));
+  }
   const sym = type.getSymbol();
   if (sym?.name === 'Promise' || sym?.name === 'PromiseLike') return true;
   const thenProp = checker.getPropertyOfType(type, 'then');
@@ -413,6 +509,23 @@ function isOpenBagTypeNode(node: ts.TypeNode): string | null {
   return null;
 }
 
+function isAmbientDeclaration(node: ts.Node): boolean {
+  let current: ts.Node | undefined = node;
+  while (current !== undefined) {
+    if (ts.canHaveModifiers(current)) {
+      const mods = ts.getModifiers(current);
+      if (mods?.some((m) => m.kind === ts.SyntaxKind.DeclareKeyword) === true) {
+        return true;
+      }
+    }
+    if ((current.flags & ts.NodeFlags.GlobalAugmentation) !== 0) {
+      return true;
+    }
+    current = current.parent;
+  }
+  return false;
+}
+
 function isExportedFunction(node: ts.FunctionDeclaration | ts.VariableStatement): boolean {
   const modifiers = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
   return modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword) === true;
@@ -439,11 +552,16 @@ function lintSourceFile(
     return antiSlopLines.has(pos.line + 1);
   };
 
+  const seenFindings = new Set<string>();
   const report = (node: ts.Node, rule: TypedLintRuleId, message: string): void => {
     const pos = file.getLineAndCharacterOfPosition(node.getStart(file));
     const line = pos.line + 1;
+    const column = pos.character + 1;
     if (isSuppressed(suppressions, line, rule)) return;
-    findings.push({ file: relFile, line, column: pos.character + 1, rule, message });
+    const key = `${line}:${column}:${rule}`;
+    if (seenFindings.has(key)) return;
+    seenFindings.add(key);
+    findings.push({ file: relFile, line, column, rule, message });
   };
 
   if (isTs && checkUnboundedWaits && !UNBOUNDED_WAIT_IGNORED_PATTERNS.some((pattern) => pattern.test(relFile))) {
@@ -464,7 +582,8 @@ function lintSourceFile(
       report(node, 'NO-DEBUGGER', 'NO-DEBUGGER: remove debugger statement.');
     } else if (
       ts.isVariableDeclarationList(node) &&
-      (node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using | ts.NodeFlags.AwaitUsing)) === 0
+      (node.flags & (ts.NodeFlags.Let | ts.NodeFlags.Const | ts.NodeFlags.Using | ts.NodeFlags.AwaitUsing)) === 0 &&
+      !isAmbientDeclaration(node)
     ) {
       report(node, 'NO-VAR', 'NO-VAR: use const or let instead of var.');
     } else if (ts.isCatchClause(node) && node.block.statements.length === 0) {
@@ -526,8 +645,8 @@ function lintSourceFile(
         }
       }
 
-      // NO-TYPIA-ON-OPEN-BAG (enforced under anti-slop)
-      if (lineHasAntiSlop(node) && ts.isCallExpression(node)) {
+      // NO-TYPIA-ON-OPEN-BAG (always enforced hermetically across every file)
+      if (ts.isCallExpression(node)) {
         const typiaHit = isTypiaCall(node);
         if (typiaHit !== null && node.typeArguments && node.typeArguments.length > 0) {
           const targetArg = node.typeArguments[0];
@@ -545,8 +664,8 @@ function lintSourceFile(
         }
       }
 
-      // NO-FLOATING-PROMISE (strict mode / anti-slop)
-      if (lineHasAntiSlop(node) && ts.isExpressionStatement(node) && !isHandledPromiseStatement(node)) {
+      // NO-FLOATING-PROMISE (always enforced hermetically across every file)
+      if (ts.isExpressionStatement(node) && !isHandledPromiseStatement(node)) {
         if (ts.isCallExpression(node.expression)) {
           const exprType = checker.getTypeAtLocation(node.expression);
           if (isPromiseLikeType(checker, exprType)) {
@@ -559,7 +678,52 @@ function lintSourceFile(
         }
       }
 
-      // 3. Hard anti-slop rules
+      // HTS-UNBRANDED-BOUNDARY (enforced hermetically across exported boundaries outside Aspect mints)
+      if (checkUnbrandedBoundaries && !inAspectMint && ts.isFunctionDeclaration(node) && isExportedFunction(node)) {
+        for (const param of node.parameters) {
+          if (!ts.isIdentifier(param.name) || param.type === undefined) continue;
+          const hint = BRANDED_PARAM_HINTS[param.name.text];
+          if (hint === undefined) continue;
+          const isBareString = hint.primitive === 'string' && param.type.kind === ts.SyntaxKind.StringKeyword;
+          const isBareNumber = hint.primitive === 'number' && param.type.kind === ts.SyntaxKind.NumberKeyword;
+          if (isBareString || isBareNumber) {
+            report(
+              param,
+              'HTS-UNBRANDED-BOUNDARY',
+              `HTS-UNBRANDED-BOUNDARY: exported parameter \`${param.name.text}: ${hint.primitive}\` uses a bare primitive; accept \`${hint.aspect}\` from @smoothbricks/aspects.`,
+            );
+          }
+        }
+      }
+
+      // NO-TIMER-TEST-WAITS in *.test.ts (always enforced hermetically across every test file)
+      if (isTestFile && ts.isCallExpression(node)) {
+        const exprText = node.expression.getText(file);
+        if (exprText === 'setTimeout' || exprText === 'setInterval' || exprText === 'Bun.sleep') {
+          report(
+            node.expression,
+            'NO-TIMER-TEST-WAITS',
+            `NO-TIMER-TEST-WAITS: \`${exprText}\` is banned in tests; advance on readiness/completion signals or an injected clock.`,
+          );
+        } else if (
+          ts.isPropertyAccessExpression(node.expression) &&
+          (node.expression.name.text === 'toBeLessThan' || node.expression.name.text === 'toBeLessThanOrEqual') &&
+          ts.isCallExpression(node.expression.expression) &&
+          ts.isIdentifier(node.expression.expression.expression) &&
+          node.expression.expression.expression.text === 'expect'
+        ) {
+          const subjectText = node.expression.expression.arguments[0]?.getText(file) ?? '';
+          if (/\b(?:elapsed|durationMs|wallClock|latencyMs)\b|performance\.now\(\)|Date\.now\(\)/.test(subjectText)) {
+            report(
+              node,
+              'NO-TIMER-TEST-WAITS',
+              'NO-TIMER-TEST-WAITS: bare wall-clock performance assertions are banned inside parallel tests; use deterministic op counts or Class 3 A-B-B-A benchmarks.',
+            );
+          }
+        }
+      }
+
+      // 3. Diff-ratcheted anti-slop rules (NO-ANY-OR-UNKNOWN-BAG, NO-HANDROLLED-TYPEGUARD)
       if (lineHasAntiSlop(node)) {
         // Rule 1: NO-ANY-OR-UNKNOWN-BAG
         if (ts.isTypeNode(node)) {
@@ -618,56 +782,15 @@ function lintSourceFile(
               'NO-HANDROLLED-TYPEGUARD',
               `NO-HANDROLLED-TYPEGUARD: calling manual narrowing helper \`${node.expression.text}\` is banned; use a closed Typia schema.`,
             );
-          } else if (ts.isBinaryExpression(node) && isObjectNotNullProbe(node)) {
-            report(
-              node,
-              'NO-HANDROLLED-TYPEGUARD',
-              'NO-HANDROLLED-TYPEGUARD: manual `typeof x === "object" && x !== null` probing is banned; validate once with Typia.',
-            );
-          }
-        }
-
-        // Rule 4: HTS-UNBRANDED-BOUNDARY
-        if (checkUnbrandedBoundaries && ts.isFunctionDeclaration(node) && isExportedFunction(node)) {
-          for (const param of node.parameters) {
-            if (!ts.isIdentifier(param.name) || param.type === undefined) continue;
-            const hint = BRANDED_PARAM_HINTS[param.name.text];
-            if (hint === undefined) continue;
-            const isBareString = hint.primitive === 'string' && param.type.kind === ts.SyntaxKind.StringKeyword;
-            const isBareNumber = hint.primitive === 'number' && param.type.kind === ts.SyntaxKind.NumberKeyword;
-            if (isBareString || isBareNumber) {
-              report(
-                param,
-                'HTS-UNBRANDED-BOUNDARY',
-                `HTS-UNBRANDED-BOUNDARY: exported parameter \`${param.name.text}: ${hint.primitive}\` uses a bare primitive; accept \`${hint.aspect}\` from @smoothbricks/aspects.`,
-              );
-            }
-          }
-        }
-
-        // Rule 5: NO-TIMER-TEST-WAITS in *.test.ts
-        if (isTestFile && ts.isCallExpression(node)) {
-          const exprText = node.expression.getText(file);
-          if (exprText === 'setTimeout' || exprText === 'setInterval' || exprText === 'Bun.sleep') {
-            report(
-              node.expression,
-              'NO-TIMER-TEST-WAITS',
-              `NO-TIMER-TEST-WAITS: \`${exprText}\` is banned in tests; advance on readiness/completion signals or an injected clock.`,
-            );
-          } else if (
-            ts.isPropertyAccessExpression(node.expression) &&
-            (node.expression.name.text === 'toBeLessThan' || node.expression.name.text === 'toBeLessThanOrEqual') &&
-            ts.isCallExpression(node.expression.expression) &&
-            ts.isIdentifier(node.expression.expression.expression) &&
-            node.expression.expression.expression.text === 'expect'
-          ) {
-            const subjectText = node.expression.expression.arguments[0]?.getText(file) ?? '';
-            if (/\b(?:elapsed|durationMs|wallClock|latencyMs)\b|performance\.now\(\)|Date\.now\(\)/.test(subjectText)) {
-              report(
-                node,
-                'NO-TIMER-TEST-WAITS',
-                'NO-TIMER-TEST-WAITS: bare wall-clock performance assertions are banned inside parallel tests; use deterministic op counts or Class 3 A-B-B-A benchmarks.',
-              );
+          } else if (ts.isBinaryExpression(node)) {
+            for (const anchor of findObjectNotNullProbeAnchors(node)) {
+              if (lineHasAntiSlop(anchor)) {
+                report(
+                  anchor,
+                  'NO-HANDROLLED-TYPEGUARD',
+                  'NO-HANDROLLED-TYPEGUARD: manual `typeof x === "object" && x !== null` probing is banned; validate once with Typia.',
+                );
+              }
             }
           }
         }
@@ -699,15 +822,35 @@ function resolveNearestTsconfig(root: string, filePath: string): string | null {
   }
 }
 
+/** Resolve the git base ref for `--anti-slop changed`, falling back to `HEAD~1` when on `main`. */
+export function resolveChangedBaseRef(root: string, baseRef?: string): string {
+  if (baseRef !== undefined && baseRef.trim().length > 0) {
+    return baseRef.trim();
+  }
+  const head = spawnSync('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root, encoding: 'utf8', timeout: 10_000 });
+  const headSha = head.status === 0 ? head.stdout.trim() : '';
+  // smoo-lint-ignore WAIT-SYNC-CHILD -- WHY unbounded: local git merge-base reads local refs only
+  const mb = spawnSync('git', ['merge-base', 'HEAD', 'main'], { cwd: root, encoding: 'utf8', timeout: 10_000 });
+  const mbSha = mb.status === 0 ? mb.stdout.trim() : '';
+  if (mbSha.length > 0 && mbSha !== headSha) {
+    return mbSha;
+  }
+  // When HEAD is already on `main` (merge-base === HEAD), fall back to `HEAD~1` so the tip commit
+  // is still judged rather than silently skipping diff-ratcheted anti-slop rules.
+  const parent = spawnSync('git', ['rev-parse', '--verify', 'HEAD~1'], {
+    cwd: root,
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  if (parent.status === 0 && parent.stdout.trim().length > 0) {
+    return parent.stdout.trim();
+  }
+  return headSha.length > 0 ? headSha : 'HEAD';
+}
+
 /** Map each workspace-relative path to `'all'` (new/untracked file) or the set of 1-based added/changed lines. */
 function changedLinesSinceBase(root: string, baseRef?: string): Map<string, 'all' | Set<number>> {
-  const resolvedBase =
-    baseRef ??
-    (() => {
-      // smoo-lint-ignore WAIT-SYNC-CHILD -- WHY unbounded: local git merge-base reads local refs only
-      const mb = spawnSync('git', ['merge-base', 'HEAD', 'main'], { cwd: root, encoding: 'utf8', timeout: 10_000 });
-      return mb.status === 0 ? mb.stdout.trim() : 'HEAD';
-    })();
+  const resolvedBase = resolveChangedBaseRef(root, baseRef);
   const changed = new Map<string, 'all' | Set<number>>();
 
   // New files added since base + untracked files get full-file anti-slop enforcement.
@@ -811,11 +954,16 @@ export function lintFilesWithTypedAst(
 ): TypedLintFinding[] {
   const antiSlopMode = options.antiSlop ?? 'changed';
   const checkUnboundedWaits = options.checkUnboundedWaits ?? true;
-  const checkUnbrandedBoundaries = options.checkUnbrandedBoundaries ?? antiSlopMode === 'all';
+  const checkUnbrandedBoundaries = options.checkUnbrandedBoundaries ?? antiSlopMode !== 'off';
   const changedMap = antiSlopMode === 'changed' ? changedLinesSinceBase(root, options.baseRef) : null;
 
+  const effectiveInputs: readonly string[] =
+    files.length === 0 && changedMap !== null
+      ? [...changedMap.keys()].filter((rel) => /\.(?:[mc]?[jt]sx?)$/.test(rel))
+      : files;
+
   const grouped = new Map<string, string[]>();
-  for (const input of files) {
+  for (const input of effectiveInputs) {
     const abs = isAbsolute(input) ? input : resolve(root, input);
     const rel = relative(root, abs).replaceAll('\\', '/');
     if (IGNORED_PATH_PATTERNS.some((pattern) => pattern.test(rel))) continue;

@@ -161,9 +161,12 @@ describe('dist:internal pack-time bundling', () => {
         // publint + post-pack artifact verification passes on the tarball.
         await assertPackedArtifact(root, tarball, hostPkg);
 
-        // Extracted tarball executes standalone without node_modules.
+        // Extracted tarball executes standalone without node_modules and rewrites `.d.ts` imports to `.js` (nodenext).
         const extracted = await runResult('tar', ['-xzf', tarball, '-C', extractDir], root);
         expect(extracted.exitCode).toBe(0);
+        const packedDts = readFileSync(join(extractDir, 'package/dist/index.d.ts'), 'utf8');
+        expect(packedDts).toContain('./_internal/fixture__internal-leaf/index.js');
+        expect(packedDts).not.toContain('.d.ts');
         const loadedModule: unknown = await import(join(extractDir, 'package/dist/index.js'));
         const loaded = typia.assert<{ readonly answer: number }>(loadedModule);
         expect(loaded.answer).toBe(84);

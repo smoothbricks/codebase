@@ -159,8 +159,10 @@ is the host-installed CLI of `packages/6-platform/cowshed`.
 9. **Types.** When you are about to write `as`, a sentinel value, or an `unknown` default that does not preserve
    inference → thread the precise type from input through storage to the returned value, and fix the source API, not the
    caller. No `as any`, `as unknown as`, or `JSON.parse(...) as T`; `as const`, `satisfies` and an `unknown` generic
-   default that preserves inference are fine. _Enforced by: ESLint `@typescript-eslint/no-unsafe-type-assertion` on
-   `packages/*/*/src` and every module of `tooling/` (each project's inferred `lint` target)._
+   default that preserves inference are fine. _Enforced by: the native TypeScript Compiler API typed-AST linter
+   (`smoo lint`, `NO-UNSAFE-TYPE-ASSERTION`, `NO-ANY-OR-UNKNOWN-BAG`, `NO-HANDROLLED-TYPEGUARD`, `NO-TYPIA-ON-OPEN-BAG`,
+   `HTS-UNBRANDED-BOUNDARY`) on `packages/*/*/src` and every module of `tooling/` (each project's inferred `lint`
+   target)._
 10. **Boundaries.** When you parse bytes, JSON, a fixture or a payload from another process, language or file → validate
     with code generated from the owning schema (Typia `validate`/`createValidate` for TypeScript envelopes and JSON, the
     owning generated codec or schema validator for wire and domain payloads, never a second validator) and return a
@@ -230,12 +232,11 @@ is the host-installed CLI of `packages/6-platform/cowshed`.
   file), fast-forwards main under the ref turn (rebasing and gating again when main moved), retires `<ws>`, then pushes
   and runs the declared after-land commands, detached. `--no-push` skips the push.
 - **Publish:** from main's checkout in the trusted host shell,
-  `cowshed land-turn smoothbricks --workspace publish -- direnv exec . smoo release dispatch [--bump <bump>] [--projects <a,b>]`,
-  in a session of its own (`setsid`, output to a file); never `gh workflow run publish.yml`. The release pushes its
-  version commit onto main at the end of its ~45 min run and refuses a main that moved meanwhile, so the dispatch holds
-  the land turn until the run completes and lands queue behind it (`specs/cowshed/05_gateway.md`, "A publish holds the
-  land turn"). It refuses while main holds a commit the remote lacks (a land's push still pending); dispatch again once
-  it is pushed.
+  `direnv exec . smoo release dispatch [--bump <bump>] [--projects <a,b>]` (never `gh workflow run publish.yml`). A
+  publish never holds the land turn (`specs/cowshed/05_gateway.md`, "A publish never holds the land turn"): GitHub
+  Actions' `concurrency` group serializes concurrent `publish.yml` dispatches, and `publish.yml`'s bounded push-race
+  retry loop reconciles the release branch tip if a local `cowshed land` pushed while the release built while keeping
+  every release tag anchored to the validated release commit.
 - **Doc commit (Markdown only):** `cowshed doc-commit -m 'docs: summary' (--patch <file> | --icm <program>)` from
   `main`; the edit is the input, never main's tree. It takes only the ref turn and runs no gate of its own, and it
   refuses a path that is not Markdown or that main holds uncommitted. The declared `[doc] check` also refuses an edit

@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getWorkspacePackages } from '../lib/workspace.js';
+import { loadConfiguredPublicDenylistPatterns } from './public-denylist.js';
 
 /** Finding code for leaked host paths, private names, or internal visibility terms in compiled binaries. */
 const VIS_BINARY_LEAK_CODE = 'VIS-BINARY-LEAK';
@@ -380,11 +381,12 @@ export function checkBinaryLeaks(root: string, binaryPaths: readonly string[]): 
     throw new Error('check-binary-leak requires at least one binary path.');
   }
   const privatePackageNames = workspacePrivatePackageNames(root);
+  const denylistPatterns = loadConfiguredPublicDenylistPatterns(root);
   const allFindings: BinaryLeakFinding[] = [];
   for (const inputPath of binaryPaths) {
     const resolved = inputPath.startsWith('/') ? inputPath : join(root, inputPath);
     const bytes = new Uint8Array(readFileSync(resolved));
-    allFindings.push(...scanBinaryBytesForVisLeaks(inputPath, bytes, { privatePackageNames }));
+    allFindings.push(...scanBinaryBytesForVisLeaks(inputPath, bytes, { privatePackageNames, denylistPatterns }));
   }
   if (allFindings.length > 0) {
     throw new Error(formatBinaryLeakFindings(allFindings).join('\n'));

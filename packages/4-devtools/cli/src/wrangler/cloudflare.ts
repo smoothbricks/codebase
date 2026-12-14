@@ -103,6 +103,7 @@ interface CloudflareEnvelope {
   result_info?: CloudflareResultInfo;
 }
 
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Cloudflare API envelope carries endpoint-specific result payloads validated by caller
 const parseCloudflareEnvelope = typia.json.createIsParse<CloudflareEnvelope>();
 /** A body with nothing to read: empty, or the bare `null` some endpoints answer with. */
 const EMPTY_BODY = /^\s*(?:null)?\s*$/;

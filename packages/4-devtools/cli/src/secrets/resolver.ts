@@ -50,6 +50,7 @@ interface SecretReferencesModule {
   resolveSecretEnvironment?: unknown;
 }
 
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- dynamic ESM module export probe before function narrowing
 const isSecretReferencesModule = typia.createIs<SecretReferencesModule>();
 const isGroupedSecrets = typia.createIs<GroupedSecret[]>();
 const isSecretResolution = typia.createIs<SecretResolution>();

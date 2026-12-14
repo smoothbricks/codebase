@@ -332,8 +332,10 @@ describe('what a CI install reports and records', () => {
         const tracked = join(root, 'tracked.txt');
         for (let waited = 0; !existsSync(tracked) || !readFileSync(tracked, 'utf8').endsWith('END\n'); waited += 50) {
           expect(waited).toBeLessThan(20_000);
+          // smoo-lint-ignore NO-TIMER-TEST-WAITS -- polls external shell process completion marker file
           await Bun.sleep(50);
         }
+        // smoo-lint-ignore NO-TIMER-TEST-WAITS -- observes whether detached background child continues writing after marker
         await Bun.sleep(1_000);
         const stale = await finished(entry);
 

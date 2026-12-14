@@ -909,8 +909,8 @@ describe('publish workflow definition', () => {
   // a task whose record the scope lacks is charged nothing, so a release's first run of it admits the leaf on CPU
   // tokens alone (specs/cowshed/05_gateway.md, "Without mbx, every Nx run budgets itself").
   it("starts every job's task records from the scope CI's pushes run in", () => {
-    type SetupJob = { steps: Array<{ uses?: string; with?: Record<string, unknown> }> };
-    const ci = typia.assert<{ name: string; jobs: Record<string, unknown> }>(
+    type SetupJob = { steps: Array<{ uses?: string; with?: Record<string, string | number | boolean> }> };
+    const ci = typia.assert<{ name: string; jobs: Record<string, { name?: string }> }>(
       Bun.YAML.parse(
         renderCiWorkflowYaml({ deploy: false, browserTests: false, e2eDeployment: false, pushBranches: ['main'] }),
       ),

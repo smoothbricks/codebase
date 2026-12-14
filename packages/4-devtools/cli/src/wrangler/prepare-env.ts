@@ -53,6 +53,7 @@ interface WranglerSecretRow {
 }
 
 const isWranglerTomlRoot = typia.createIs<WranglerTomlRoot>();
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Wrangler env block preserves arbitrary user-declared Cloudflare bindings
 const isWranglerEnvBlock = typia.createIs<WranglerEnvBlock>();
 const isWranglerKvRow = typia.createIs<WranglerKvRow>();
 const isWranglerD1Row = typia.createIs<WranglerD1Row>();

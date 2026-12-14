@@ -26,10 +26,17 @@ function hasStringProp(obj: object, key: string): string {
 
 function hasStringArrayProp(obj: object, key: string): string[] {
   const val: unknown = Reflect.get(obj, key);
-  if (!Array.isArray(val) || !val.every((item): item is string => typeof item === 'string')) {
+  if (!Array.isArray(val)) {
     throw new Error(`expected string[] property ${key}`);
   }
-  return val;
+  const result: string[] = [];
+  for (const item of val) {
+    if (typeof item !== 'string') {
+      throw new Error(`expected string[] property ${key}`);
+    }
+    result.push(item);
+  }
+  return result;
 }
 
 function getExportFn(mod: unknown, name: string): (...args: unknown[]) => unknown {
@@ -234,7 +241,8 @@ test('sts-module + --proven-kernel emits zero-bloat static STS with closure prov
 
     // Execute directly in Bun and verify U32.log2 / is_zero / is_even / clamp semantics.
     const mod: unknown = await import(stsPath);
-    expect(typeof mod === 'object' && mod !== null).toBe(true);
+    expect(typeof mod).toBe('object');
+    expect(mod).not.toBeNull();
     if (typeof mod !== 'object' || mod === null) return;
     expect(hasStringProp(mod, 'BEND_CLOSURE_DIGEST')).toBe(manifest.closureDigest);
     expect(hasStringArrayProp(mod, 'BEND_PROVEN_LAWS')).toEqual([

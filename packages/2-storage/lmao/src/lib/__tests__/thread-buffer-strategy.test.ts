@@ -122,7 +122,7 @@ describe('ThreadBufferStrategy', () => {
     tracer.trace_fn(12, 'root', {}, (ctx) => {
       ctx.log.info('hello').count(3).user('ada');
       ctx.setScope({ user: 'scoped' });
-      ctx.span('child', (child) => {
+      void ctx.span('child', (child) => {
         child.log.info('nested');
         return child.ok(1);
       });
@@ -354,7 +354,7 @@ describe('a span the row store refuses to open', () => {
       ctx.tag.count(99);
       ctx.log.info('dropped').count(5).user('ada');
       ctx.setScope({ user: 'scoped' });
-      ctx.span('child', (child) => {
+      void ctx.span('child', (child) => {
         child.tag.count(98);
         child.log.info('nested');
         return child.ok(2);

@@ -28,6 +28,7 @@ import {
 } from '../monorepo/binary-leak-scan.js';
 import { collectDistInternalClosure, isDistInternalPackage } from '../monorepo/bundle-internal-deps.js';
 import { readPackedPackageJson, validatePackedWorkspaceDependencies } from '../monorepo/packed-manifest.js';
+import { loadConfiguredPublicDenylistPatterns } from '../monorepo/public-denylist.js';
 import { withPublishManifest } from '../monorepo/publish-manifest.js';
 import { loadNxProjects, type NxProjects, projectTargetsFromNxProjects } from '../nx/index.js';
 
@@ -118,6 +119,11 @@ export async function packReleaseTarball(
     );
     if (failures.length > 0) {
       throw new Error(failures.join('\n'));
+    }
+    const files = await listTarballFiles(root, tarball);
+    const binaryLeakFailures = await scanTarballBinariesForVisLeaks(root, tarball, pkg, files);
+    if (binaryLeakFailures.length > 0) {
+      throw new Error(binaryLeakFailures.join('\n'));
     }
     return { tarball, cleanup };
   } catch (error) {
@@ -308,7 +314,12 @@ function assertOwnedPackage(rootRepository: RepositoryInfo | null, pkg: PackageI
  * resolution reuses the existing publint packed-export validation; the Wasm
  * walk names the missing asset directly.
  */
-export async function assertPackedArtifact(root: string, tarball: string, pkg: PackageInfo): Promise<void> {
+export async function assertPackedArtifact(
+  root: string,
+  tarball: string,
+  pkg: PackageInfo,
+  options: { skipBinaryLeakScan?: boolean } = {},
+): Promise<void> {
   const manifest = await readPackedPackageJson(root, tarball, pkg.name);
   const failures: string[] = [];
   for (const field of workspaceDependencyFields) {
@@ -344,8 +355,10 @@ export async function assertPackedArtifact(root: string, tarball: string, pkg: P
   for (const message of lint.messages) {
     failures.push(`${pkg.path}: publint ${message.type} ${message.code}: ${formatMessage(message, lint.pkg)}`);
   }
-  const binaryLeakFailures = await scanTarballBinariesForVisLeaks(root, tarball, pkg, files);
-  failures.push(...binaryLeakFailures);
+  if (options.skipBinaryLeakScan !== true) {
+    const binaryLeakFailures = await scanTarballBinariesForVisLeaks(root, tarball, pkg, files);
+    failures.push(...binaryLeakFailures);
+  }
   if (failures.length > 0) {
     throw new Error(failures.join('\n'));
   }
@@ -376,6 +389,7 @@ async function scanTarballBinariesForVisLeaks(
     }
     const isPublic = pkg.tags.includes('npm:public');
     const privatePackageNames = isPublic ? workspacePrivatePackageNames(root) : [];
+    const denylistPatterns = isPublic ? loadConfiguredPublicDenylistPatterns(root) : [];
     const findings: string[] = [];
     for (const candidate of candidates) {
       const fullPath = join(extractDir, candidate);
@@ -386,7 +400,10 @@ async function scanTarballBinariesForVisLeaks(
         continue;
       }
       if (!isNativeBinaryBytes(bytes)) continue;
-      const leaks = scanBinaryBytesForVisLeaks(`${pkg.name}:${candidate}`, bytes, { privatePackageNames });
+      const leaks = scanBinaryBytesForVisLeaks(`${pkg.name}:${candidate}`, bytes, {
+        privatePackageNames,
+        denylistPatterns,
+      });
       findings.push(...formatBinaryLeakFindings(leaks));
     }
     return findings;
@@ -456,7 +473,7 @@ export async function releasePack(
   for (const pkg of closure) {
     const { tarball, cleanup } = await packReleaseTarball(root, pkg, {}, nx);
     try {
-      await assertPackedArtifact(root, tarball, pkg);
+      await assertPackedArtifact(root, tarball, pkg, { skipBinaryLeakScan: true });
       const fileName = tarballFileName(pkg);
       await copyFile(tarball, join(outputDir, fileName));
       const sha256 = createHash('sha256')

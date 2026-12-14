@@ -132,7 +132,7 @@ export function fixture(options: {
     state: (id: string | number) => channel.read(address(id)),
     async tick() {
       bus.dispatchEvents();
-      await Bun.sleep(0);
+      await new Promise<void>((resolve) => queueMicrotask(resolve));
       bus.dispatchEvents();
     },
     dispose() {

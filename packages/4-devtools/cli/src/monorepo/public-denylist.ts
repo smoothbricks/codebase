@@ -245,6 +245,21 @@ function configuredPatterns(root: string, env: Environment): { patterns: string[
   };
 }
 
+/**
+ * Load configured `smoothbricks.publicDenylist` / `SMOOTHBRICKS_PUBLIC_DENYLIST` patterns as
+ * case-insensitive `RegExp` instances for artifact/binary leak scanning.
+ */
+export function loadConfiguredPublicDenylistPatterns(root: string, env: Environment = process.env): RegExp[] {
+  const configured = configuredPatterns(root, env);
+  if ('failure' in configured) {
+    throw new Error(`public denylist patterns could not be loaded: ${configured.failure.trimEnd()}`);
+  }
+  return configured.patterns.map((pattern) => {
+    const normalized = pattern.startsWith('(?i)') ? pattern.slice(4) : pattern;
+    return new RegExp(normalized, 'i');
+  });
+}
+
 /** Fail closed, including when local discovery, the index, or a configured regex cannot be read. */
 export async function scanPublicCommitDenylist(
   root: string,

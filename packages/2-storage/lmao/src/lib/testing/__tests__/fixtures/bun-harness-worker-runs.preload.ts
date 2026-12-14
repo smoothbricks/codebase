@@ -23,7 +23,7 @@ if (entry === 'instance') {
   suite.setupBunTestSuiteTracing();
 } else if (entry === 'global') {
   initTraceTestRun(binding, { sqlite });
-  mock.module('bun:test', () => createBunTestMock(bunTest));
+  void mock.module('bun:test', () => createBunTestMock(bunTest));
 } else {
   throw new Error('LMAO_FIXTURE_ENTRY is instance or global');
 }

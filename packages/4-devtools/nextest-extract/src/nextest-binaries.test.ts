@@ -153,14 +153,20 @@ describe('ensureNextestBinaries', () => {
     const { root, file, key, target } = await checkout();
     try {
       let builds = 0;
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
       const slow = async (): Promise<Materialization> => {
         builds += 1;
-        await new Promise((resolve) => setTimeout(resolve, 300));
+        started.resolve();
+        await release.promise;
         return built(target)();
       };
-      const readiness = await Promise.all(
+      const pending = Promise.all(
         [1, 2, 3].map(() => ensureNextestBinaries(file, key, root, slow, async () => target)),
       );
+      await started.promise;
+      release.resolve();
+      const readiness = await pending;
       expect(builds).toBe(1);
       expect(readiness.map((ready) => ready.kind).sort()).toEqual(['materialized', 'present', 'present']);
       expect(readiness.find((ready) => ready.kind === 'materialized')).toMatchObject({ held: null, absent: 2 });

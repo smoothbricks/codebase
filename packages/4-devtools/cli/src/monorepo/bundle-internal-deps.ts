@@ -250,14 +250,15 @@ function collectFilesRecursive(dir: string, predicate: (file: string) => boolean
 function rewriteModuleSpecifiers(
   content: string,
   filePath: string,
-  isDeclaration: boolean,
   specifierToAbsoluteTarget: ReadonlyMap<string, { readonly js: string; readonly types: string }>,
 ): { content: string; changed: boolean } {
   let changed = false;
   const rewrite = (specifier: string): string => {
     const target = specifierToAbsoluteTarget.get(specifier);
     if (target === undefined) return specifier;
-    const dest = isDeclaration ? target.types : target.js;
+    // Under `moduleResolution: "nodenext"`, relative imports in emitted `.d.ts` files must use
+    // the runtime `.js` extension (e.g. `./_internal/<leaf>/index.js`) rather than `.d.ts`.
+    const dest = target.js;
     let rel = toPosix(relative(dirname(filePath), dest));
     if (!rel.startsWith('.')) {
       rel = `./${rel}`;
@@ -396,8 +397,7 @@ export async function stageBundledInternalDeps(
     );
     for (const filePath of distFiles) {
       const original = readFileSync(filePath, 'utf8');
-      const isDecl = /\.d\.[mc]?ts$/.test(filePath);
-      const rewritten = rewriteModuleSpecifiers(original, filePath, isDecl, specifierMap);
+      const rewritten = rewriteModuleSpecifiers(original, filePath, specifierMap);
       if (rewritten.changed) {
         const insideInternal = toPosix(relative(internalRoot, filePath));
         const isInsideInternal = !insideInternal.startsWith('..') && insideInternal !== '..';

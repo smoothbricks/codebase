@@ -724,6 +724,7 @@ function latestRefusal(root: string, target: string): string | null {
 /** The task graph the producer's previous published receipt recorded, whatever its validity now, or `null` when none reads. */
 function previousTaskGraph(root: string, target: string): TaskGraph | null {
   try {
+    // smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- PublishedReceipt embeds Nx TaskOverrides (arbitrary CLI override bag)
     const record = typia.json.isParse<PublishedReceipt>(readFileSync(recordPath(root, target, 'published'), 'utf8'));
     return record === null || record.version !== 1 ? null : record.taskGraph;
   } catch {
@@ -744,6 +745,7 @@ function validatedReceipt(root: string, target: string): ReceiptEvidence<EnsureB
     throw error;
   }
   try {
+    // smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- PublishedReceipt embeds Nx TaskOverrides (arbitrary CLI override bag)
     const record = typia.json.isParse<PublishedReceipt>(text);
     if (record === null || record.version !== 1) {
       if (typia.json.isParse<LegacyPublishedReceiptHeader>(text) !== null)

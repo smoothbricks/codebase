@@ -56,6 +56,7 @@ interface Measured {
   readonly edges: unknown;
   readonly tasks: { readonly [K in keyof typeof targets]: string };
 }
+// smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- test probe reads opaque Nx graph edges JSON
 const parseMeasured = typia.json.createAssertParse<Measured>();
 
 //#region smoo/cowshed!n/patch-bytes-in-keys

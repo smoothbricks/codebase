@@ -205,7 +205,7 @@ describe('host CI mutable cache isolation', () => {
     expect(mutablePaths('main')).toEqual(mutablePaths());
   });
 
-  test('exports a shared CI_CAS_ROOT across concurrent host scopes', () => {
+  test('exports a shared CI_CAS_ROOT across concurrent host scopes', async () => {
     const bind = mkdtempSync(join(tmpdir(), 'setup-devenv-cas-'));
     try {
       const locateStep = scopedSteps[0];
@@ -243,7 +243,7 @@ describe('host CI mutable cache isolation', () => {
       // When CI_CAS_BIND sits under an unwritable parent (e.g. root-owned /var/cache/ci),
       // fall back cleanly to $NX_CACHE_BIND/cas.
       const unwritableCas = join(bind, 'blocked-file', 'cas');
-      Bun.write(join(bind, 'blocked-file'), 'not-a-dir');
+      await Bun.write(join(bind, 'blocked-file'), 'not-a-dir');
       const fallbackEnv = join(bind, 'github-env-fallback');
       const fallback = Bun.spawnSync([BASH, '-ceu', run], {
         cwd: bind,
