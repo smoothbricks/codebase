@@ -4,6 +4,7 @@ import {
   type Allowlist,
   parseAddedLines,
   parseAllowlist,
+  parseMultiFileAddedLines,
   PUBLIC_DENYLIST_ALLOWLIST_PATH,
   publicReferencePatterns,
   referenceExemption,
@@ -212,6 +213,146 @@ describe('parseAddedLines', () => {
   it('reads nothing from an empty diff or from headers before the first hunk', () => {
     expect(parseAddedLines('a.txt', '')).toEqual([]);
     expect(parseAddedLines('a.txt', 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n')).toEqual([]);
+  });
+});
+
+describe('parseMultiFileAddedLines', () => {
+  const DELETED_FILE = [
+    'diff --git a/old.txt b/old.txt',
+    'deleted file mode 100644',
+    'index 1111111..0000000',
+    '--- a/old.txt',
+    '+++ /dev/null',
+    '@@ -1,2 +0,0 @@',
+    '-secret-consumer',
+    '-second',
+    '\\ No newline at end of file',
+    '',
+  ].join('\n');
+
+  const BINARY_FILE = [
+    'diff --git a/asset.bin b/asset.bin',
+    'new file mode 100644',
+    'index 0000000..1234567',
+    'Binary files /dev/null and b/asset.bin differ',
+    '',
+  ].join('\n');
+
+  const MODE_ONLY = ['diff --git a/script.sh b/script.sh', 'old mode 100644', 'new mode 100755', ''].join('\n');
+
+  const SPACED_AND_BRACKETED = [
+    'diff --git a/notes[1]: extra.txt b/notes[1]: extra.txt',
+    'index 78c7cf6..ca7ecd0 100644',
+    '--- a/notes[1]: extra.txt\t',
+    '+++ b/notes[1]: extra.txt\t',
+    '@@ -1 +1 @@',
+    '-first',
+    '+secret-consumer',
+    '@@ -5 +5 @@ fourth',
+    '-fifth',
+    '+Secret-Consumer',
+    '',
+  ].join('\n');
+
+  const TRAILING_SPACE = [
+    'diff --git a/trailing .txt  b/trailing .txt ',
+    'new file mode 100644',
+    'index 0000000..de98044',
+    '--- /dev/null',
+    '+++ b/trailing .txt \t',
+    '@@ -0,0 +1 @@',
+    '+kept trailing space',
+    '',
+  ].join('\n');
+
+  const LITERAL_DEV_NULL = [
+    'diff --git a/dev/null b/dev/null',
+    'new file mode 100644',
+    'index 0000000..de98044',
+    '--- /dev/null',
+    '+++ b/dev/null',
+    '@@ -0,0 +1 @@',
+    '+not a deletion',
+    '',
+  ].join('\n');
+
+  it('matches parseAddedLines across combined additions, modifications, deletions, type changes, binaries, modes and spaced paths', () => {
+    const patches: readonly { readonly path: string; readonly diff: string }[] = [
+      { path: 'fresh.txt', diff: NEW_FILE },
+      { path: 'old.txt', diff: DELETED_FILE },
+      { path: 'asset.bin', diff: BINARY_FILE },
+      { path: 'notes.txt', diff: TWO_HUNKS },
+      { path: 'script.sh', diff: MODE_ONLY },
+      { path: 'link.txt', diff: TYPE_CHANGE },
+      { path: 'notes[1]: extra.txt', diff: SPACED_AND_BRACKETED },
+      { path: 'trailing .txt ', diff: TRAILING_SPACE },
+      { path: 'dev/null', diff: LITERAL_DEV_NULL },
+    ];
+
+    const expected = patches.flatMap(({ path, diff }) => parseAddedLines(path, diff));
+    const combined = patches.map(({ diff }) => diff).join('');
+
+    expect(parseMultiFileAddedLines(combined)).toEqual(expected);
+    expect(expected).toEqual([
+      added('fresh.txt', 1, 'a'),
+      added('fresh.txt', 2, 'b'),
+      added('fresh.txt', 3, 'c'),
+      added('notes.txt', 1, 'secret-consumer'),
+      added('notes.txt', 5, 'Secret-Consumer'),
+      added('link.txt', 1, 'neutral text'),
+      added('notes[1]: extra.txt', 1, 'secret-consumer'),
+      added('notes[1]: extra.txt', 5, 'Secret-Consumer'),
+      added('trailing .txt ', 1, 'kept trailing space'),
+      added('dev/null', 1, 'not a deletion'),
+    ]);
+  });
+
+  it('keeps header-like added lines inside a hunk on the current file without corrupting subsequent files', () => {
+    const headerLike = [
+      'diff --git a/notes.txt b/notes.txt',
+      '--- a/notes.txt',
+      '+++ b/notes.txt',
+      '@@ -0,0 +1,5 @@',
+      '+@@ -379,36 +384,111 @@',
+      '+diff --git a/hijacked.txt b/hijacked.txt',
+      '+++ b/hijacked.txt',
+      '+++ /dev/null',
+      '+after-fake-headers',
+      '',
+    ].join('\n');
+
+    expect(parseMultiFileAddedLines(headerLike)).toEqual(parseAddedLines('notes.txt', headerLike));
+    expect(parseMultiFileAddedLines(`${headerLike}${NEW_FILE}`)).toEqual([
+      ...parseAddedLines('notes.txt', headerLike),
+      ...parseAddedLines('fresh.txt', NEW_FILE),
+    ]);
+  });
+
+  it('counts context lines when present in a wider multi-file diff', () => {
+    const contextDiff = [
+      'diff --git a/ctx.txt b/ctx.txt',
+      'index de98044..7be73ce 100644',
+      '--- a/ctx.txt',
+      '+++ b/ctx.txt',
+      '@@ -1,3 +1,3 @@',
+      ' a',
+      '-b',
+      '+B',
+      ' c',
+      '',
+    ].join('\n');
+
+    expect(parseMultiFileAddedLines(`${contextDiff}${NEW_FILE}`)).toEqual([
+      ...parseAddedLines('ctx.txt', contextDiff),
+      ...parseAddedLines('fresh.txt', NEW_FILE),
+    ]);
+  });
+
+  it('reads nothing from an empty diff, binary-only diff, deletion-only diff or headers without hunks', () => {
+    expect(parseMultiFileAddedLines('')).toEqual([]);
+    expect(parseMultiFileAddedLines(BINARY_FILE)).toEqual([]);
+    expect(parseMultiFileAddedLines(DELETED_FILE)).toEqual([]);
+    expect(parseMultiFileAddedLines('diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n')).toEqual([]);
   });
 });
 

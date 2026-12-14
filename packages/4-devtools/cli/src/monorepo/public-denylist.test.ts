@@ -724,10 +724,17 @@ describe('commit-time public denylist', () => {
       await stage(ws, {
         'context.txt': 'keep secret-consumer as old context\nnew neutral line\n',
         'notes[1]: extra.txt': 'secret-consumer\nsecond\nthird\nfourth\nSecret-Consumer\n',
+        'café notes.txt': 'secret-consumer\n',
+        'header-like.txt': '++ b/hijacked.txt\nsecret-consumer\n',
+        'quoted"name.txt': 'secret-consumer\n',
+        'back\\slash.txt': 'secret-consumer\n',
+        'tab\tname.txt': 'secret-consumer\n',
         message: 'secret-consumer\n',
         'staged-neutral.txt': 'neutral\n',
         'staged-secret.txt': 'secret-consumer\n',
       });
+      await writeFile(join(ws.root, 'asset.bin'), Buffer.from([0x00, 0x01, 0x02, 0x03]));
+      git(ws, 'add', '--', 'asset.bin');
       git(ws, 'rm', '--quiet', 'removed.txt');
       git(ws, 'mv', 'old.txt', 'new.txt');
       await rm(join(ws.root, 'secret-consumer.txt'));
@@ -768,6 +775,22 @@ describe('commit-time public denylist', () => {
             'staged:notes[1]: extra.txt:1:secret-consumer',
             'staged:notes[1]: extra.txt:5:Secret-Consumer',
           ],
+          'café notes.txt': ['staged:café notes.txt:1:secret-consumer'],
+        },
+      },
+      {
+        name: 'skips binary files and keeps header-like added lines attributed to their own file',
+        denied: {
+          'asset.bin': [],
+          'header-like.txt': ['staged:header-like.txt:2:secret-consumer'],
+        },
+      },
+      {
+        name: 'falls back to single-file diffs for paths git C-quotes in diff headers',
+        denied: {
+          'quoted"name.txt': ['staged:quoted"name.txt:1:secret-consumer'],
+          'back\\slash.txt': ['staged:back\\slash.txt:1:secret-consumer'],
+          'tab\tname.txt': ['staged:tab\tname.txt:1:secret-consumer'],
         },
       },
       {
@@ -783,6 +806,58 @@ describe('commit-time public denylist', () => {
 
     it('judges nothing else', () => {
       expect(rows).toHaveLength(cases.flatMap((row) => Object.values(row.denied).flat()).length);
+    });
+
+    it('ignores user diff.noprefix and diff.mnemonicPrefix configuration in batched diffs', async () => {
+      const configured = await copyOf(template);
+      await sibling(configured);
+      git(configured, 'config', 'diff.noprefix', 'true');
+      git(configured, 'config', 'diff.mnemonicPrefix', 'true');
+      await stage(configured, { 'notes[1]: extra.txt': 'secret-consumer\n' });
+
+      expect(await scanStaged(configured)).toEqual({
+        outcome: 'denied',
+        matches: 'staged:notes[1]: extra.txt:1:secret-consumer\n',
+      });
+    });
+
+    it('scans staged commits across multiple path batches without dropping violations', async () => {
+      const large = await copyOf(template);
+      await sibling(large);
+      const env = environment();
+      const neutralBlob = Bun.spawnSync(['git', 'hash-object', '-w', '--stdin'], {
+        cwd: large.root,
+        env,
+        stdin: Buffer.from('neutral\n'),
+      })
+        .stdout.toString()
+        .trim();
+      const secretBlob = Bun.spawnSync(['git', 'hash-object', '-w', '--stdin'], {
+        cwd: large.root,
+        env,
+        stdin: Buffer.from('secret-consumer\n'),
+      })
+        .stdout.toString()
+        .trim();
+      const entries: string[] = [];
+      for (let index = 0; index < 520; index++) {
+        const padded = String(index).padStart(4, '0');
+        const blob = index === 3 || index === 515 ? secretBlob : neutralBlob;
+        entries.push(`100644 ${blob}\tbatch/file-${padded}.txt`);
+      }
+      const update = Bun.spawnSync(['git', 'update-index', '--index-info'], {
+        cwd: large.root,
+        env,
+        stdin: Buffer.from(`${entries.join('\n')}\n`),
+      });
+      if (update.exitCode !== 0) {
+        throw new Error(`git update-index failed: ${update.stderr.toString()}`);
+      }
+
+      expect(await scanStaged(large, env)).toEqual({
+        outcome: 'denied',
+        matches: 'staged:batch/file-0003.txt:1:secret-consumer\nstaged:batch/file-0515.txt:1:secret-consumer\n',
+      });
     });
 
     it('handles an initial commit with no HEAD', async () => {

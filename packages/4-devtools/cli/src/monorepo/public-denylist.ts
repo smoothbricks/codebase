@@ -654,6 +654,58 @@ function stagedDiffBase(root: string, env: Environment): { base: string | null }
   return { failure: `git merge-base --is-ancestor ${incoming} ${ref}: ${ancestry.stderr}` };
 }
 
+/** Maximum staged paths passed to a single batched `git diff --cached` invocation. */
+const DIFF_PATH_BATCH_SIZE = 500;
+/** Maximum cumulative path bytes per batched `git diff --cached` invocation to stay well below OS ARG_MAX. */
+const DIFF_PATH_BATCH_MAX_BYTES = 64 * 1024;
+const HUNK_HEADER = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+
+/**
+ * Whether `git -c core.quotePath=false diff` C-quotes `path` in `+++` headers (ASCII control characters
+ * including `\t`, `\n`, `\r`, DEL, `"`, or `\`). Routing these to a single-file diff avoids parsing C-quoted
+ * headers and guarantees a trailing `\t` on `+++ b/<path>` is strictly git's space-in-path delimiter.
+ */
+function needsSingleFileDiff(path: string): boolean {
+  for (let index = 0; index < path.length; index++) {
+    const code = path.charCodeAt(index);
+    if (code < 0x20 || code === 0x7f || code === 0x22 || code === 0x5c) return true;
+  }
+  return false;
+}
+
+function runBatchDiff(
+  root: string,
+  base: readonly string[],
+  batch: readonly string[],
+  env: Environment,
+  lines: AddedLine[],
+): { failure: string } | null {
+  const diff = git(
+    root,
+    [
+      '-c',
+      'core.quotePath=false',
+      '--literal-pathspecs',
+      'diff',
+      '--cached',
+      ...base,
+      '--src-prefix=a/',
+      '--dst-prefix=b/',
+      '--no-color',
+      '--no-ext-diff',
+      '--no-textconv',
+      '--no-renames',
+      '--unified=0',
+      '--',
+      ...batch,
+    ],
+    env,
+  );
+  if (diff.exitCode !== 0) return { failure: `git diff --cached: ${diff.stderr}` };
+  for (const added of parseMultiFileAddedLines(diff.stdout)) lines.push(added);
+  return null;
+}
+
 function addedIndexLines(root: string, env: Environment): { lines: AddedLine[] } | { failure: string } {
   const diffBase = stagedDiffBase(root, env);
   if ('failure' in diffBase) return diffBase;
@@ -667,27 +719,54 @@ function addedIndexLines(root: string, env: Environment): { lines: AddedLine[] }
   );
   if (paths.exitCode !== 0) return { failure: `git diff --cached --name-only: ${paths.stderr}` };
   const lines: AddedLine[] = [];
+  let batch: string[] = [];
+  let batchBytes = 0;
   for (const path of paths.stdout.split('\0')) {
     if (path === '') continue;
-    const diff = git(
-      root,
-      [
-        '--literal-pathspecs',
-        'diff',
-        '--cached',
-        ...base,
-        '--no-color',
-        '--no-ext-diff',
-        '--no-textconv',
-        '--no-renames',
-        '--unified=0',
-        '--',
-        path,
-      ],
-      env,
-    );
-    if (diff.exitCode !== 0) return { failure: `${path}: git diff --cached: ${diff.stderr}` };
-    for (const added of parseAddedLines(path, diff.stdout)) lines.push(added);
+    if (needsSingleFileDiff(path)) {
+      if (batch.length > 0) {
+        const failed = runBatchDiff(root, base, batch, env, lines);
+        if (failed !== null) return failed;
+        batch = [];
+        batchBytes = 0;
+      }
+      const diff = git(
+        root,
+        [
+          '--literal-pathspecs',
+          'diff',
+          '--cached',
+          ...base,
+          '--no-color',
+          '--no-ext-diff',
+          '--no-textconv',
+          '--no-renames',
+          '--unified=0',
+          '--',
+          path,
+        ],
+        env,
+      );
+      if (diff.exitCode !== 0) return { failure: `${path}: git diff --cached: ${diff.stderr}` };
+      for (const added of parseAddedLines(path, diff.stdout)) lines.push(added);
+      continue;
+    }
+    const pathBytes = Buffer.byteLength(path) + 1;
+    if (
+      batch.length >= DIFF_PATH_BATCH_SIZE ||
+      (batch.length > 0 && batchBytes + pathBytes > DIFF_PATH_BATCH_MAX_BYTES)
+    ) {
+      const failed = runBatchDiff(root, base, batch, env, lines);
+      if (failed !== null) return failed;
+      batch = [];
+      batchBytes = 0;
+    }
+    batch.push(path);
+    batchBytes += pathBytes;
+  }
+  if (batch.length > 0) {
+    const failed = runBatchDiff(root, base, batch, env, lines);
+    if (failed !== null) return failed;
   }
   return { lines };
 }
@@ -702,7 +781,7 @@ export function parseAddedLines(path: string, diff: string): AddedLine[] {
   let line = 0;
   let inHunk = false;
   for (const row of diff.split('\n')) {
-    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(row);
+    const hunk = HUNK_HEADER.exec(row);
     if (hunk) {
       line = Number(hunk[1]);
       inHunk = true;
@@ -713,6 +792,53 @@ export function parseAddedLines(path: string, diff: string): AddedLine[] {
       line++;
     } else if (inHunk && row.startsWith(' ')) {
       line++;
+    }
+  }
+  return lines;
+}
+
+/**
+ * The lines a multi-file `git -c core.quotePath=false diff --src-prefix=a/ --dst-prefix=b/ --unified=0` adds,
+ * numbered as in each new file. Each `diff --git ` row resets file and hunk state, `+++ b/<path>` (stripping git's
+ * trailing tab delimiter for paths containing spaces) names the file for subsequent hunks, and deletions
+ * (`+++ /dev/null`) and binary files emit nothing. Only rows inside a hunk count as added lines, so file headers
+ * and header-like added text (`+++ b/...`, `diff --git ...`) never interfere with one another.
+ */
+export function parseMultiFileAddedLines(diff: string): AddedLine[] {
+  const lines: AddedLine[] = [];
+  let currentPath: string | null = null;
+  let line = 0;
+  let inHunk = false;
+  for (const row of diff.split('\n')) {
+    if (inHunk) {
+      if (row.startsWith('+')) {
+        if (currentPath !== null) {
+          lines.push({ path: currentPath, line, text: row.slice(1) });
+          line++;
+        }
+        continue;
+      }
+      if (row.startsWith('-')) continue;
+      if (row.startsWith(' ')) {
+        line++;
+        continue;
+      }
+      if (row.startsWith('\\')) continue;
+    }
+    if (row.startsWith('diff --git ')) {
+      currentPath = null;
+      inHunk = false;
+    } else if (!inHunk && row.startsWith('+++ b/')) {
+      const raw = row.slice(6);
+      currentPath = raw.endsWith('\t') ? raw.slice(0, -1) : raw;
+    } else if (!inHunk && row === '+++ /dev/null') {
+      currentPath = null;
+    } else if (row.startsWith('@@ ')) {
+      const hunk = HUNK_HEADER.exec(row);
+      if (hunk && currentPath !== null) {
+        line = Number(hunk[1]);
+        inHunk = true;
+      }
     }
   }
   return lines;
