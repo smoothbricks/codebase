@@ -201,6 +201,25 @@ function grep(cwd: string, args: string[], env: Environment, subject: string): J
   }
 }
 
+function rgStdin(cwd: string, args: string[], payload: Uint8Array, env: Environment, subject: string): Judged {
+  const child = Bun.spawnSync(
+    ['rg', '--no-config', '--color=never', '--text', '-i', '-n', '--no-filename', ...args, '-'],
+    { cwd, env, stdin: payload, timeout: 30_000 },
+  );
+  // ripgrep: 0 = matches, 1 = none, 2 (or other) = error (bad pattern, missing binary, etc.) — fail closed.
+  switch (child.exitCode) {
+    case 0:
+      return { rows: child.stdout.toString() };
+    case 1:
+      return { rows: '' };
+    default: {
+      const detail = child.stderr.toString().trim();
+      const status = child.signalCode ? `signal ${child.signalCode}` : `exit ${String(child.exitCode)}`;
+      return { failure: `rg ${subject}: ${detail || status}` };
+    }
+  }
+}
+
 // Bun.spawnSync rather than the shared runResult: the scan's environment is the whole child
 // environment, not an overlay on this process's, so a caller can withhold inherited git variables.
 function git(root: string, args: string[], env: Environment): { exitCode: number; stdout: string; stderr: string } {
@@ -299,7 +318,16 @@ export async function scanPublicCommitDenylist(
       if ('failure' in staged) return { outcome: 'failed', reason: staged.failure };
       lines = staged.lines;
     }
-    const judged = await judgeAddedLines(lines, configured.patterns, siblings.patterns, homePattern, allowlist, env);
+    const judged = judgeAddedLines(
+      root,
+      lines,
+      configured.patterns,
+      siblings.names,
+      siblings.patterns,
+      homePattern,
+      allowlist,
+      env,
+    );
     if ('failure' in judged) return { outcome: 'failed', reason: judged.failure };
     return judged.rows === ''
       ? { outcome: 'clean', patterns: configured.patterns.length + siblings.patterns.length + 1 }
@@ -478,14 +506,26 @@ function recordedSiblingProjects(
   return { names: value === '' ? [] : value.split('/') };
 }
 
-async function siblingPatterns(root: string, env: Environment): Promise<{ patterns: string[] } | { failure: string }> {
+async function siblingPatterns(
+  root: string,
+  env: Environment,
+): Promise<{ names: string[]; patterns: string[] } | { failure: string }> {
   const project = await checkoutProject(root);
   if ('failure' in project) return project;
   const view = await discoverSiblingProjects(project.root, env);
   if ('failure' in view) return view;
   const siblings = 'names' in view ? view : recordedSiblingProjects(root, project, view.withheld, env);
   if ('failure' in siblings) return siblings;
-  return { patterns: siblings.names.flatMap((name) => siblingTerm(name) ?? []) };
+  const names: string[] = [];
+  const patterns: string[] = [];
+  for (const name of siblings.names) {
+    const term = siblingTerm(name);
+    if (term !== null) {
+      names.push(name);
+      patterns.push(term);
+    }
+  }
+  return { names, patterns };
 }
 
 /** What {@link recordSiblingProjects} recorded, and whether the checkout's config held another value before. */
@@ -899,118 +939,94 @@ export function referenceExemption(line: AddedLine, allowlist: Allowlist, refere
   return { wholeLine: false, spans };
 }
 
-async function judgeAddedLines(
+function judgeAddedLines(
+  root: string,
   lines: readonly AddedLine[],
   configured: readonly string[],
+  siblingNames: readonly string[],
   siblings: readonly string[],
   homePattern: string,
   allowlist: Allowlist,
   env: Environment,
-): Promise<Judged> {
-  const scratch = await mkdtemp(join(tmpdir(), 'smoo-public-denylist-'));
+): Judged {
   const scratchEnv = standaloneGitEnvironment(env);
-  try {
-    // Explicit PCRE policy and HOME are authoritative on original bytes. The repo allowlist
-    // exempts only automatically discovered sibling terms, never explicit clone configuration.
-    await writeFile(join(scratch, 'lines'), lines.map((line) => line.text).join('\n'));
-    const strict = grep(
-      scratch,
-      [
-        '--no-index',
-        '--no-exclude-standard',
-        '--color=never',
-        '-a',
-        '-i',
-        '-P',
-        '-n',
-        '-e',
-        homePattern,
-        ...configured.flatMap((pattern) => ['-e', pattern]),
-        '--',
-        'lines',
-      ],
+  // Explicit PCRE policy and HOME are authoritative on original bytes. The repo allowlist
+  // exempts only automatically discovered sibling terms, never explicit clone configuration.
+  const payload = Buffer.from(lines.length === 0 ? '' : `${lines.map((line) => line.text).join('\n')}\n`);
+  const strict = rgStdin(
+    root,
+    ['--pcre2', '-e', homePattern, ...configured.flatMap((pattern) => ['-e', pattern])],
+    payload,
+    scratchEnv,
+    'HOME / configured added lines / message',
+  );
+  if ('failure' in strict) return strict;
+  const matched = new Set<number>();
+  if (lines.length > 0 && siblingNames.length > 0) {
+    // Every sibling pattern is `(?<!\w)<escapedName>(?!\w)` (case-insensitive), so any matching
+    // line must contain the literal sibling name. SIMD fixed-string prefiltering (`rg -i -F -o`)
+    // narrows millions of lines to candidates in milliseconds before exact JS word-boundary and
+    // allowlist byte-span checks run on only those candidate lines.
+    const candidates = rgStdin(
+      root,
+      ['-F', '--only-matching', ...siblingNames.flatMap((name) => ['-e', name])],
+      payload,
       scratchEnv,
-      'HOME / configured added lines / message',
+      'sibling reference candidates',
     );
-    if ('failure' in strict) return strict;
-    const matched = new Set<number>();
-    if (siblings.length > 0) {
-      // Every sibling regex consumes a nonempty, escaped directory name, so --only-matching
-      // enumerates real byte spans without the zero-width ambiguity of arbitrary user PCRE.
-      const spans = grep(
-        scratch,
-        [
-          '--no-index',
-          '--no-exclude-standard',
-          '--color=never',
-          '-a',
-          '-i',
-          '-P',
-          '-n',
-          '--column',
-          '--only-matching',
-          ...siblings.flatMap((pattern) => ['-e', pattern]),
-          '--',
-          'lines',
-        ],
-        scratchEnv,
-        'sibling reference spans',
-      );
-      if ('failure' in spans) return spans;
-      if (spans.rows !== '') {
-        const references = publicReferencePatterns(allowlist);
-        const exemptions = new Map<number, Exemption>();
-        const siblingRegexes = siblings.map((pattern) => new RegExp(pattern, SIBLING_MATCH_FLAGS));
-        const flagged = new Set<number>();
-        for (const row of spans.rows.split('\n')) {
-          if (row === '') continue;
-          const found = /^lines:(\d+):(\d+):/.exec(row);
-          if (!found) return { failure: `git grep returned an unrecognized match diagnostic: ${row}` };
-          const index = Number(found[1]) - 1;
-          if (!lines[index]) return { failure: `git grep returned an out-of-range line: ${index + 1}` };
-          flagged.add(index);
+    if ('failure' in candidates) return candidates;
+    if (candidates.rows !== '') {
+      const references = publicReferencePatterns(allowlist);
+      const exemptions = new Map<number, Exemption>();
+      const siblingRegexes = siblings.map((pattern) => new RegExp(pattern, SIBLING_MATCH_FLAGS));
+      const flagged = new Set<number>();
+      for (const row of candidates.rows.split('\n')) {
+        if (row === '') continue;
+        const found = /^(\d+):/.exec(row);
+        if (!found) return { failure: `rg returned an unrecognized match diagnostic: ${row}` };
+        const index = Number(found[1]) - 1;
+        if (!lines[index]) return { failure: `rg returned an out-of-range line: ${index + 1}` };
+        flagged.add(index);
+      }
+      for (const index of flagged) {
+        const line = lines[index];
+        if (!line) return { failure: `rg returned an out-of-range line: ${index + 1}` };
+        let exemption = exemptions.get(index);
+        if (!exemption) {
+          exemption = referenceExemption(line, allowlist, references);
+          exemptions.set(index, exemption);
         }
-        for (const index of flagged) {
-          const line = lines[index];
-          if (!line) return { failure: `git grep returned an out-of-range line: ${index + 1}` };
-          let exemption = exemptions.get(index);
-          if (!exemption) {
-            exemption = referenceExemption(line, allowlist, references);
-            exemptions.set(index, exemption);
+        if (exemption.wholeLine) continue;
+        let unexempted = false;
+        for (const siblingRegex of siblingRegexes) {
+          siblingRegex.lastIndex = 0;
+          let match = siblingRegex.exec(line.text);
+          while (match !== null) {
+            const start = Buffer.byteLength(line.text.slice(0, match.index));
+            const end = start + Buffer.byteLength(match[0]);
+            if (!exemption.spans.some((allowed) => start >= allowed.start && end <= allowed.end)) unexempted = true;
+            match = siblingRegex.exec(line.text);
           }
-          if (exemption.wholeLine) continue;
-          // git grep's --column is unreliable for later matches on a line, so recompute
-          // sibling spans with the same patterns before judging allowlist containment.
-          let unexempted = false;
-          for (const siblingRegex of siblingRegexes) {
-            let match = siblingRegex.exec(line.text);
-            while (match !== null) {
-              const start = Buffer.byteLength(line.text.slice(0, match.index));
-              const end = start + Buffer.byteLength(match[0]);
-              if (!exemption.spans.some((allowed) => start >= allowed.start && end <= allowed.end)) unexempted = true;
-              match = siblingRegex.exec(line.text);
-            }
-          }
-          if (unexempted) matched.add(index);
         }
+        if (unexempted) matched.add(index);
       }
     }
-    for (const row of strict.rows.split('\n')) {
-      if (row === '') continue;
-      const found = /^lines:(\d+):/.exec(row);
-      if (!found) return { failure: `git grep returned an unrecognized line diagnostic: ${row}` };
-      matched.add(Number(found[1]) - 1);
-    }
-    let diagnostics = '';
-    for (const index of [...matched].sort((left, right) => left - right)) {
-      const line = lines[index];
-      if (!line) return { failure: `git grep returned an out-of-range line: ${index + 1}` };
-      diagnostics += `${line.path === '' ? 'message' : `staged:${line.path}`}:${line.line}:${line.text}\n`;
-    }
-    return { rows: diagnostics };
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
   }
+  for (const row of strict.rows.split('\n')) {
+    if (row === '') continue;
+    const found = /^(\d+):/.exec(row);
+    if (!found) return { failure: `rg returned an unrecognized line diagnostic: ${row}` };
+    const index = Number(found[1]) - 1;
+    if (!lines[index]) return { failure: `rg returned an out-of-range line: ${index + 1}` };
+    matched.add(index);
+  }
+  let diagnostics = '';
+  for (const index of [...matched].sort((left, right) => left - right)) {
+    const line = lines[index];
+    if (!line) return { failure: `rg returned an out-of-range line: ${index + 1}` };
+    diagnostics += `${line.path === '' ? 'message' : `staged:${line.path}`}:${line.line}:${line.text}\n`;
+  }
+  return { rows: diagnostics };
 }
 
 function escapeRegex(text: string): string {
