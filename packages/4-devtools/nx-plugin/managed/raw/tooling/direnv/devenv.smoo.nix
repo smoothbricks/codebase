@@ -218,6 +218,7 @@
     pkgs.git
     pkgs.coreutils
     pkgs.jq
+    pkgs.ripgrep
   ];
 in {
   # The one evaluation of the nixpkgs-go package set, as a module argument. A
@@ -779,6 +780,8 @@ in {
       # Pinned Oxlint binary for .oxlintrc.json / oxlint.config.ts and Oxlint
       # JS plugins that bun lint (eslint.config.* reader) does not execute.
       pkgs.oxlint
+      # Pinned ripgrep (+pcre2) used by smoo public-denylist commit hooks and tests.
+      pkgs.ripgrep
       # Smoo's GitHub Actions validator uses the managed prebuilt package above.
       pkgs.jactionlint
       # Keep jactionlint's default shell and Python checks in the same pinned closure.
