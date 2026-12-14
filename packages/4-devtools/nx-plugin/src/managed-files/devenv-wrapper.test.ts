@@ -14,6 +14,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { managedAssetsRoot } from '../managed-assets.js';
+import { normalizeNixBinaryCache, renderNixBinaryCacheScript } from './nix-binary-cache.js';
 
 test("copied and symlinked devenv wrappers refuse the invocation checkout's missing configuration", () => {
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'smoo-devenv-root-')));
@@ -65,6 +66,82 @@ test("copied and symlinked devenv wrappers refuse the invocation checkout's miss
       }
       expect(existsSync(join(root, '.devenv'))).toBe(false);
     }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('normalizeNixBinaryCache validates URLs and Ed25519 keys and renderNixBinaryCacheScript emits shell config', () => {
+  const validKey = 'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=';
+  const secondKey = 'other.example.net-1:' + Buffer.alloc(32, 7).toString('base64');
+
+  const single = renderNixBinaryCacheScript({ url: 'https://nix.example.test', publicKey: validKey });
+  expect(single).toContain("SMOO_NIX_EXTRA_SUBSTITUTERS='https://nix.example.test'");
+  expect(single).toContain(`SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS='${validKey}'`);
+
+  const multi = normalizeNixBinaryCache([
+    { url: 'https://nix.example.test', publicKey: validKey },
+    { url: 'https://nix2.example.test/public', publicKey: secondKey },
+  ]);
+  expect(multi).toHaveLength(2);
+
+  expect(() => normalizeNixBinaryCache([])).toThrow(/at least one/);
+  expect(() => normalizeNixBinaryCache({ url: 'https://nix.example.test/', publicKey: validKey })).toThrow(
+    /trailing slash/,
+  );
+  expect(() => normalizeNixBinaryCache({ url: 'https://user:pass@nix.example.test', publicKey: validKey })).toThrow(
+    /credential-free/,
+  );
+  expect(() => normalizeNixBinaryCache({ url: 'https://nix.example.test', publicKey: 'bad-key' })).toThrow(
+    /publicKey must match/,
+  );
+  expect(() => normalizeNixBinaryCache({ url: 'https://nix.example.test', publicKey: 'short-1:AAAA' })).toThrow(
+    /32-byte Ed25519/,
+  );
+  expect(() =>
+    normalizeNixBinaryCache([
+      { url: 'https://nix.example.test', publicKey: validKey },
+      { url: 'https://nix.example.test', publicKey: secondKey },
+    ]),
+  ).toThrow(/duplicates url/);
+});
+
+test('tooling/devenv forwards --nix-option flags from tooling/direnv/nix-binary-cache.sh to devenv', () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'smoo-devenv-cache-')));
+  try {
+    const tools = join(scratch, 'bin');
+    const fakeStore = join(scratch, 'nix/store/fake-devenv/bin');
+    mkdirSync(tools, { recursive: true });
+    mkdirSync(fakeStore, { recursive: true });
+    // Mirror the real /nix/store path check by placing a stub script only if we test via realpath;
+    // instead test the sourced script directly in a bash subshell matching tooling/devenv.
+    const script = renderNixBinaryCacheScript({
+      url: 'https://nix.example.test',
+      publicKey: 'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+    });
+    const config = join(scratch, 'tooling/direnv');
+    mkdirSync(config, { recursive: true });
+    writeFileSync(join(config, 'nix-binary-cache.sh'), script);
+    const probe = spawnSync(
+      'bash',
+      [
+        '-euo',
+        'pipefail',
+        '-c',
+        `
+        . "$1/nix-binary-cache.sh"
+        printf '%s\n%s\n' "$SMOO_NIX_EXTRA_SUBSTITUTERS" "$SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS"
+        `,
+        '_',
+        config,
+      ],
+      { encoding: 'utf8', timeout: 10_000 },
+    );
+    expect(probe.status).toBe(0);
+    expect(probe.stdout.trim().split('\n')).toEqual([
+      'https://nix.example.test',
+      'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+    ]);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

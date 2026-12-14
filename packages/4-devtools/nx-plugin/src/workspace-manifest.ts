@@ -340,11 +340,28 @@ export interface DeveloperLinkSnapshotDeclaration {
   snapshot: (string & typia.tags.Pattern<'^[0-9a-f]{64}$'>) | DeveloperLinkSnapshot;
 }
 
+/**
+ * One public Nix binary cache substituter (`smoo.nixBinaryCache`).
+ * Managed `.envrc`, `tooling/devenv`, and `setup-devenv` pass these as
+ * `extra-substituters` and `extra-trusted-public-keys` so contributors and
+ * ephemeral CI runners pull prebuilt Nix closures without manual configuration.
+ */
+export interface PackageNixBinaryCacheEntry {
+  /** Credential-free http(s) substituter URL without trailing slash, query, or fragment. */
+  url: string;
+  /** Nix signing public key line (`<key-name>:<base64-ed25519-pubkey>`). */
+  publicKey: string;
+}
+
+export type PackageNixBinaryCacheConfig = PackageNixBinaryCacheEntry | PackageNixBinaryCacheEntry[];
+
 export interface PackageSmooConfig {
   github?: PackageSmooGithub;
   privateNpm?: PackagePrivateNpmConfig;
   /** Declared self-hosted Nx remote cache; absent means local caching only. */
   remoteCache?: PackageRemoteCacheConfig;
+  /** Declared public Nix binary cache substituter(s) wired into managed .envrc, tooling/devenv, and setup-devenv. */
+  nixBinaryCache?: PackageNixBinaryCacheConfig;
   /** Task runner owning workspace execution: `'nx'` (default) or `'external'` (skips managed Nx patch/override requirements). */
   taskRunner?: 'nx' | 'external';
   /** Declared mbx remote cache for Cargo builds; absent means CI builds Cargo without mbx. */

@@ -25,10 +25,61 @@ smoo_require_devenv() {
   log_error "devenv built no environment (see above): this checkout's shell is not entered"
   return 1
 }
+smoo_devenv_args=()
+if [ -f nix-binary-cache.sh ]; then
+  # shellcheck source=/dev/null
+  . ./nix-binary-cache.sh
+  if [ -n "${SMOO_NIX_EXTRA_SUBSTITUTERS-}" ] && [ -n "${SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS-}" ]; then
+    smoo_devenv_args+=(
+      --nix-option extra-substituters "$SMOO_NIX_EXTRA_SUBSTITUTERS"
+      --nix-option extra-trusted-public-keys "$SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS"
+    )
+    if [ -z "${CI-}" ] && [ -z "${SMOO_NIX_CACHE_QUIET-}" ] && has nix; then
+      smoo_nix_cfg="$(nix config show 2>/dev/null || true)"
+      smoo_nix_user="${USER:-$(id -un 2>/dev/null || true)}"
+      smoo_nix_trusted=0
+      smoo_nix_trusted_users="$(printf '%s\n' "$smoo_nix_cfg" | sed -n 's/^trusted-users = //p')"
+      smoo_nix_substituters="$(printf '%s\n' "$smoo_nix_cfg" | sed -n 's/^substituters = //p') $(printf '%s\n' "$smoo_nix_cfg" | sed -n 's/^trusted-substituters = //p')"
+      for smoo_u in $smoo_nix_trusted_users; do
+        if [ "$smoo_u" = "*" ] || [ "$smoo_u" = "$smoo_nix_user" ]; then
+          smoo_nix_trusted=1
+          break
+        fi
+        case "$smoo_u" in
+          @*)
+            if id -Gn 2>/dev/null | tr ' ' '\n' | grep -qx "${smoo_u#@}"; then
+              smoo_nix_trusted=1
+              break
+            fi
+            ;;
+        esac
+      done
+      if [ "$smoo_nix_trusted" -eq 0 ]; then
+        smoo_nix_missing=0
+        for smoo_sub in $SMOO_NIX_EXTRA_SUBSTITUTERS; do
+          case " $smoo_nix_substituters " in
+            *" $smoo_sub "*|*" ${smoo_sub}/ "*) ;;
+            *) smoo_nix_missing=1 ;;
+          esac
+        done
+        if [ "$smoo_nix_missing" -eq 1 ]; then
+          log_status "Nix daemon does not trust '${smoo_nix_user}' (ignoring repo binary cache: $SMOO_NIX_EXTRA_SUBSTITUTERS). To pull prebuilt binaries, add to /etc/nix/nix.conf (or nix.settings) and restart nix-daemon: extra-substituters = $SMOO_NIX_EXTRA_SUBSTITUTERS | extra-trusted-public-keys = $SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS"
+        fi
+      fi
+      unset smoo_nix_cfg smoo_nix_user smoo_nix_trusted smoo_nix_trusted_users smoo_nix_substituters smoo_u smoo_nix_missing smoo_sub
+    fi
+  fi
+  unset SMOO_NIX_EXTRA_SUBSTITUTERS SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS
+fi
 trap 'smoo_require_devenv; __dump_at_exit' EXIT
-use devenv
+if [ "${#smoo_devenv_args[@]}" -gt 0 ]; then
+  use devenv "${smoo_devenv_args[@]}"
+else
+  use devenv
+fi
 trap __dump_at_exit EXIT
 unset -f smoo_require_devenv
+unset smoo_devenv_args
 popd >/dev/null
 
 # devenv hands direnv only the files its evaluation read; a directory a devenv
@@ -56,7 +107,8 @@ watch_file \
   tooling/direnv/compiler-variables.sh \
   tooling/direnv/setup-environment.ts \
   tooling/direnv/secret-references.ts \
-  tooling/direnv/toolchain-stamp.ts
+  tooling/direnv/toolchain-stamp.ts \
+  tooling/direnv/nix-binary-cache.sh
 
 # bun.lock records where each patch lives and never what it says, and `bun install`
 # applies the bytes of the patches the root package.json's patchedDependencies

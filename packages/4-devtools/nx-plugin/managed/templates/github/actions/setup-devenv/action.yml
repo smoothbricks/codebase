@@ -385,6 +385,24 @@ runs:
       if: steps.runner-kind.outputs.host != 'true'
       shell: bash
       run: |
+        nix_conf="${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
+        mkdir -p "$(dirname "$nix_conf")"
+
+        pinned_substituters=""
+        pinned_keys=""
+        if [ -f tooling/direnv/nix-binary-cache.sh ]; then
+          # shellcheck source=/dev/null
+          . ./tooling/direnv/nix-binary-cache.sh
+          pinned_substituters="${SMOO_NIX_EXTRA_SUBSTITUTERS:-}"
+          pinned_keys="${SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS:-}"
+        fi
+        if [ -n "$pinned_substituters" ] && [ -n "$pinned_keys" ]; then
+          {
+            echo "extra-substituters = ${pinned_substituters}"
+            echo "extra-trusted-public-keys = ${pinned_keys}"
+          } >> "$nix_conf"
+        fi
+
         nix_cache_url="${SMOO_NIX_CACHE_URL:-}"
         remote_server="${NX_SELF_HOSTED_REMOTE_CACHE_SERVER:-}"
         if [ -z "$nix_cache_url" ] && [ -n "$remote_server" ]; then
@@ -392,23 +410,22 @@ runs:
             *"://nx."*) nix_cache_url="${remote_server/"://nx."/"://nix."}" ;;
           esac
         fi
+        if [ -z "$nix_cache_url" ] && [ -n "$pinned_substituters" ]; then
+          nix_cache_url="${pinned_substituters%% *}"
+        fi
         if [ -z "$nix_cache_url" ]; then
           exit 0
         fi
         nix_cache_url="${nix_cache_url%/}"
-        public_substituter="${nix_cache_url}/public"
-        nix_conf="${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
-        mkdir -p "$(dirname "$nix_conf")"
 
-        pub_key="$(curl -fsSL --max-time 10 "${public_substituter}/public-key" 2>/dev/null | tr -d '\r\n' || true)"
-        if [ -z "$pub_key" ]; then
+        if [ -z "$pinned_keys" ]; then
           pub_key="$(curl -fsSL --max-time 10 "${nix_cache_url}/public-key" 2>/dev/null | tr -d '\r\n' || true)"
-        fi
-        if [ -n "$pub_key" ]; then
-          {
-            echo "extra-substituters = ${public_substituter} ${nix_cache_url}"
-            echo "extra-trusted-public-keys = ${pub_key}"
-          } >> "$nix_conf"
+          if [ -n "$pub_key" ]; then
+            {
+              echo "extra-substituters = ${nix_cache_url}"
+              echo "extra-trusted-public-keys = ${pub_key}"
+            } >> "$nix_conf"
+          fi
         fi
 
         if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then

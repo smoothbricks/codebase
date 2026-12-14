@@ -380,6 +380,7 @@ describe('the managed .envrc', () => {
     'case "$1" in',
     "  direnvrc) cat <<'RC'",
     'use_devenv() {',
+    '  if [ -n "${STUB_DEVENV_ARGS-}" ]; then printf "%s\\n" "$@" > "$STUB_DEVENV_ARGS"; fi',
     '  if ! env=$(devenv direnv-export); then',
     '    log_error "failed to build the devenv environment. see above."',
     '    exit 0',
@@ -472,6 +473,30 @@ describe('the managed .envrc', () => {
       expect(entered.exitCode, entered.stderr).toBe(0);
       expect(entered.exported.DEVENV_ROOT).toBe(join(root, 'tooling', 'direnv'));
     });
+  });
+
+  it('passes --nix-option substituter and public key to use devenv when tooling/direnv/nix-binary-cache.sh exists', async () => {
+    const cacheScript = [
+      "SMOO_NIX_EXTRA_SUBSTITUTERS='https://nix.example.test'",
+      "SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS='cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE='",
+      '',
+    ].join('\n');
+    await withEnvrcCheckout(
+      { 'package.json': '{}', 'tooling/direnv/nix-binary-cache.sh': cacheScript },
+      async ({ root, enter }) => {
+        const argsFile = join(root, '.stub-devenv-args');
+        const entered = enter({ STUB_DEVENV_ARGS: argsFile, SMOO_NIX_CACHE_QUIET: '1' });
+        expect(entered.exitCode, entered.stderr).toBe(0);
+        expect(readFileSync(argsFile, 'utf8').trim().split('\n')).toEqual([
+          '--nix-option',
+          'extra-substituters',
+          'https://nix.example.test',
+          '--nix-option',
+          'extra-trusted-public-keys',
+          'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+        ]);
+      },
+    );
   });
 
   // bun.lock records where each patch lives and never what it says, so a pull or a rebase that changes only a patch

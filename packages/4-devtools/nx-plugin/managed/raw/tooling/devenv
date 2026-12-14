@@ -53,8 +53,24 @@ if [ -z "$DEVENV_BIN" ]; then
     exit 1
 fi
 
+NIX_CACHE_ARGS=()
+if [ -f "$DEVENV_DIR/nix-binary-cache.sh" ]; then
+    # shellcheck source=/dev/null
+    . "$DEVENV_DIR/nix-binary-cache.sh"
+    if [ -n "${SMOO_NIX_EXTRA_SUBSTITUTERS-}" ] && [ -n "${SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS-}" ]; then
+        NIX_CACHE_ARGS=(
+            --nix-option extra-substituters "$SMOO_NIX_EXTRA_SUBSTITUTERS"
+            --nix-option extra-trusted-public-keys "$SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS"
+        )
+    fi
+    unset SMOO_NIX_EXTRA_SUBSTITUTERS SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS
+fi
+
 # If we're in a project, just run devenv
 if [ -f devenv.nix ]; then
+  if [ "${#NIX_CACHE_ARGS[@]}" -gt 0 ]; then
+    exec "$DEVENV_BIN" "${NIX_CACHE_ARGS[@]}" "$@"
+  fi
   exec "$DEVENV_BIN" "$@"
 fi
 
@@ -76,7 +92,13 @@ github = \"$(gh auth token)\"
 " > .gh-auth && (nvfetcher -k .gh-auth -o _sources || true) && rm .gh-auth)
     fi
 
+    if [ "${#NIX_CACHE_ARGS[@]}" -gt 0 ]; then
+      exec "$DEVENV_BIN" "${NIX_CACHE_ARGS[@]}" "$@"
+    fi
     exec "$DEVENV_BIN" "$@"
 fi
 
+if [ "${#NIX_CACHE_ARGS[@]}" -gt 0 ]; then
+  exec "$DEVENV_BIN" "${NIX_CACHE_ARGS[@]}" "$@"
+fi
 exec "$DEVENV_BIN" "$@"

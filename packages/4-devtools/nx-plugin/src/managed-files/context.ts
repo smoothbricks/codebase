@@ -91,6 +91,7 @@ export function deriveManagedFileContext(
     sourceCheckouts,
     cargoCredentials,
     remoteCache: manifest?.smoo?.remoteCache,
+    nixBinaryCache: manifest?.smoo?.nixBinaryCache,
     mbxRemote: manifest?.smoo?.mbxRemote,
     taskRunner: manifest?.smoo?.taskRunner,
     macosPlatformArchitectures: MACOS_PLATFORM_TARGET_GLOBS.some((glob) => releasePlatformTargetGlobs.includes(glob))

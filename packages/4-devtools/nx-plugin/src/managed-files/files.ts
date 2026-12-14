@@ -5,6 +5,7 @@ import type {
   NonEmptyArray,
   PackageCargoCredentialsConfig,
   PackageMbxRemoteConfig,
+  PackageNixBinaryCacheConfig,
   PackagePrivateNpmConfig,
   PackageRemoteCacheConfig,
   PackageSmooGithub,
@@ -13,6 +14,7 @@ import type {
 } from '../workspace-manifest.js';
 import { type CiCrossTestArchive, privateNpmReadTokenJobEnv, renderCiWorkflowYaml } from './ci-workflow.js';
 import { renderRunsOnLine } from './github-runs-on.js';
+import { renderNixBinaryCacheScript } from './nix-binary-cache.js';
 import { renderPrPreviewCleanupWorkflowYaml, renderPrStageSweepWorkflowYaml } from './pr-preview-cleanup-workflow.js';
 import { renderPublishWorkflowYaml } from './publish-workflow.js';
 import type { ManagedFile } from './tree.js';
@@ -27,6 +29,7 @@ interface ManagedFileDescriptor {
   releasePackagesOnly?: boolean;
   cloudflareDeployOnly?: boolean;
   nxPatchOnly?: boolean;
+  nixBinaryCacheOnly?: boolean;
 }
 
 export interface ManagedFileContext {
@@ -61,6 +64,8 @@ export interface ManagedFileContext {
   cargoCredentials?: PackageCargoCredentialsConfig;
   /** Declared self-hosted Nx remote cache from the root smoo config; absent means local caching only. */
   remoteCache?: PackageRemoteCacheConfig;
+  /** Declared public Nix binary cache substituter(s) from the root smoo config; absent omits nix-binary-cache.sh. */
+  nixBinaryCache?: PackageNixBinaryCacheConfig;
   /** Declared mbx remote cache from the root smoo config; absent means Cargo builds without mbx. */
   mbxRemote?: PackageMbxRemoteConfig;
   /** Task runner owning workspace execution: 'nx' (default) or 'external'. */
@@ -199,6 +204,12 @@ const managedFiles: ManagedFileDescriptor[] = [
     source: 'tooling/direnv/nix-post-build-hook.sh',
     target: 'tooling/direnv/nix-post-build-hook.sh',
     executable: true,
+  },
+  {
+    kind: 'generated',
+    source: 'nix-binary-cache',
+    target: 'tooling/direnv/nix-binary-cache.sh',
+    nixBinaryCacheOnly: true,
   },
   {
     kind: 'raw',
@@ -347,6 +358,9 @@ function managedFileApplies(file: ManagedFileDescriptor, context: ManagedFileCon
   if (file.nxPatchOnly === true && context.taskRunner === 'external') {
     return false;
   }
+  if (file.nixBinaryCacheOnly === true && context.nixBinaryCache === undefined) {
+    return false;
+  }
   if (file.releasePackagesOnly === true && !context.hasReleasePackages && !context.hasProductionDeployTargets) {
     return false;
   }
@@ -381,6 +395,12 @@ export function renderManagedWorkflowForTest(
 
 function getManagedContent(file: ManagedFileDescriptor, context: ManagedFileContext): string {
   if (file.kind === 'generated') {
+    if (file.source === 'nix-binary-cache') {
+      if (context.nixBinaryCache === undefined) {
+        throw new Error('nix-binary-cache managed file requires smoo.nixBinaryCache');
+      }
+      return renderNixBinaryCacheScript(context.nixBinaryCache);
+    }
     if (file.source === 'ci-workflow') {
       return renderCiWorkflowYaml({
         actionsProvider: context.actionsProvider,
