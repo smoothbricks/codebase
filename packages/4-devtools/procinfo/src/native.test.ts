@@ -197,10 +197,19 @@ describe('childPids', () => {
 describe('cpuTimeNs and startedUs', () => {
   it("read this process's CPU time as it rises, a child's start inside its spawn, and neither once it is reaped", async () => {
     const used = cpuTimeNs(process.pid);
+    expect(used).not.toBeNull();
+    const baseline = used ?? 0n;
+    // Linux /proc/<pid>/stat counts utime + stime in USER_HZ (typically 10 ms) clock ticks, so a
+    // fixed iteration count can finish inside one tick; spin in small chunks until a tick registers.
     let sum = 0;
-    for (let step = 0; step < 1_000_000; step += 1) sum = (sum * 31 + step) % 1_000_003;
+    let afterWork = baseline;
+    const deadline = Date.now() + 500;
+    while (afterWork <= baseline && Date.now() < deadline) {
+      for (let step = 0; step < 250_000; step += 1) sum = (sum * 31 + step) % 1_000_003;
+      afterWork = cpuTimeNs(process.pid) ?? 0n;
+    }
     expect(sum).toBeGreaterThanOrEqual(0);
-    expect(cpuTimeNs(process.pid)).toBeGreaterThan(used ?? 0n);
+    expect(afterWork).toBeGreaterThan(baseline);
     const before = Date.now();
     const { child, pid } = await started('echo up; exec sleep 600');
     const after = Date.now();
