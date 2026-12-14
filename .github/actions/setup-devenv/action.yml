@@ -396,19 +396,23 @@ runs:
           exit 0
         fi
         nix_cache_url="${nix_cache_url%/}"
+        public_substituter="${nix_cache_url}/public"
         nix_conf="${XDG_CONFIG_HOME:-$HOME/.config}/nix/nix.conf"
         mkdir -p "$(dirname "$nix_conf")"
 
-        pub_key="$(curl -fsSL --max-time 10 "${nix_cache_url}/public-key" 2>/dev/null | tr -d '\r\n' || true)"
+        pub_key="$(curl -fsSL --max-time 10 "${public_substituter}/public-key" 2>/dev/null | tr -d '\r\n' || true)"
+        if [ -z "$pub_key" ]; then
+          pub_key="$(curl -fsSL --max-time 10 "${nix_cache_url}/public-key" 2>/dev/null | tr -d '\r\n' || true)"
+        fi
         if [ -n "$pub_key" ]; then
           {
-            echo "extra-substituters = ${nix_cache_url}"
+            echo "extra-substituters = ${public_substituter} ${nix_cache_url}"
             echo "extra-trusted-public-keys = ${pub_key}"
           } >> "$nix_conf"
         fi
 
         if [ -n "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] && [ -n "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-          auth_origin="${remote_server:-$nix_cache_url}"
+          auth_origin="${NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE:-${remote_server:-$nix_cache_url}}"
           auth_origin="${auth_origin%/}"
           sep='?'
           case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
@@ -658,9 +662,12 @@ runs:
         if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
           echo "::warning::Remote cache $NX_SELF_HOSTED_REMOTE_CACHE_SERVER has no static token and GitHub Actions OIDC env is unavailable; continuing with local cache only"
           echo "NX_SELF_HOSTED_REMOTE_CACHE_SERVER=" >> "$GITHUB_ENV"
+          echo "NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE=" >> "$GITHUB_ENV"
           exit 0
         fi
-        audience="${NX_SELF_HOSTED_REMOTE_CACHE_SERVER%/}"
+        audience="${NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE:-$NX_SELF_HOSTED_REMOTE_CACHE_SERVER}"
+        audience="${audience%/}"
+        exchange_server="${NX_SELF_HOSTED_REMOTE_CACHE_SERVER%/}"
         sep='?'
         case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
         if ! oidc_token=$(curl -fsSL \
@@ -669,6 +676,7 @@ runs:
           | bun -e 'const d = JSON.parse(await Bun.stdin.text()); if (typeof d?.value !== "string" || d.value.length === 0) process.exit(1); process.stdout.write(d.value);'); then
           echo "::warning::Failed to mint GitHub Actions OIDC token for $audience; continuing with local cache only"
           echo "NX_SELF_HOSTED_REMOTE_CACHE_SERVER=" >> "$GITHUB_ENV"
+          echo "NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE=" >> "$GITHUB_ENV"
           exit 0
         fi
         echo "::add-mask::$oidc_token"
@@ -676,7 +684,7 @@ runs:
         trap 'rm -f "$exch_body"' EXIT
         exch_status=$(curl -sS -o "$exch_body" -w '%{http_code}' \
           -X POST -H "Authorization: Bearer $oidc_token" \
-          "${audience}/v1/auth/oidc-exchange" || echo "000")
+          "${exchange_server}/v1/auth/oidc-exchange" || echo "000")
         if [ "$exch_status" = "200" ]; then
           if session_info=$(bun -e 'const d = JSON.parse(await Bun.file(process.argv[1]).text()); if (typeof d?.token !== "string" || d.token.length === 0) process.exit(1); process.stdout.write(d.token + "\n" + String(d.ttlSeconds ?? 0));' "$exch_body"); then
             session_token="${session_info%%$'\n'*}"

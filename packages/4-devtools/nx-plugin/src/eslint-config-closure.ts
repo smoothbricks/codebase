@@ -200,14 +200,20 @@ function jitiTransform(instance: Jiti.Jiti, source: string, filename: string): s
  * isolates packages need not hoist to the workspace root.
  */
 function workspaceJiti(workspaceRoot: string): typeof Jiti {
+  const workspaceRequire = createRequire(join(workspaceRoot, 'package.json'));
   try {
-    const eslint = createRequire(join(workspaceRoot, 'package.json')).resolve('eslint');
+    const eslint = workspaceRequire.resolve('eslint');
     const jiti: typeof Jiti = createRequire(eslint)('jiti');
     return jiti;
-  } catch (error) {
-    throw new Error(
-      `ESLint loads a TypeScript config through jiti, which the ESLint ${workspaceRoot} resolves cannot import: ${error instanceof Error ? error.message : String(error)}`,
-    );
+  } catch {
+    try {
+      const jiti: typeof Jiti = workspaceRequire('jiti');
+      return jiti;
+    } catch (error) {
+      throw new Error(
+        `ESLint loads a TypeScript config through jiti, which the workspace ${workspaceRoot} resolves cannot import: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
   }
 }
 

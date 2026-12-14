@@ -105,4 +105,28 @@ describe('resolveCommandInvocation precedence', () => {
     mkdirSync(join(root, 'tooling', 'direnv'), { recursive: true });
     expect(resolveCommandInvocation(root, 'direnv', [], { PATH: '' }).command).toBe('direnv');
   });
+
+  it('honors smoo.taskRunner=external PATH-first resolution and SMOO_STOCK_NX=1 override', () => {
+    const root = mkdtempSync(join(tmpdir(), 'smoo-run-external-'));
+    dirs.push(root);
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ name: 'ext', smoo: { taskRunner: 'external' } }));
+    const localBin = join(root, 'node_modules', '.bin');
+    const externalBin = join(root, 'external-bin');
+    const localNx = join(localBin, 'nx');
+    const externalNx = join(externalBin, 'nx');
+    makeExec(localNx);
+    makeExec(externalNx);
+
+    // With smoo.taskRunner="external", PATH wins even when node_modules/.bin is absent from PATH.
+    expect(resolveCommandInvocation(root, 'nx', ['run-many'], { PATH: externalBin }).command).toBe(externalNx);
+
+    // Inside `smoo release`, SMOO_STOCK_NX=1 forces stock node_modules/.bin/nx over PATH and RUNNER_TOOL_BIN.
+    expect(
+      resolveCommandInvocation(root, 'nx', ['release', 'version'], {
+        PATH: externalBin,
+        RUNNER_TOOL_BIN: externalBin,
+        SMOO_STOCK_NX: '1',
+      }).command,
+    ).toBe(localNx);
+  });
 });

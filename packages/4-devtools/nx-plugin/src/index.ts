@@ -1951,48 +1951,94 @@ async function createProjectTargets(
           ...crateInputs,
           ...(projectRoot === '.' ? ROOT_LOCKFILE_EXCLUSIONS : []),
         ];
-  // The options a TypeScript task's answer really depends on, which is the
-  // whole `extends` chain of the configs its commands name and not just those
-  // two files. Resolved once per project: every target below shares it.
-  const typescriptConfigChain = typescriptConfigChainInputs(
+  // Narrow each TypeScript target's `extends` inputs to the config its command actually loads:
+  // `tsc-js` / `typecheck` read only `tsconfig.lib.json`, `typecheck-tests` reads only `tsconfig.test.json`,
+  // and `lint` reads the union of both so a test-only base tsconfig edit never invalidates `tsc-js`.
+  const libConfigChain = typescriptConfigChainInputs(
+    hasLibTsconfig ? [libTsconfigPath] : [],
+    workspaceRoot,
+    parsedTsconfigs,
+  );
+  const testConfigChain = typescriptConfigChainInputs(
+    hasTestTsconfig ? [testTsconfigPath] : [],
+    workspaceRoot,
+    parsedTsconfigs,
+  );
+  const allConfigChain = typescriptConfigChainInputs(
     [...(hasLibTsconfig ? [libTsconfigPath] : []), ...(hasTestTsconfig ? [testTsconfigPath] : [])],
     workspaceRoot,
     parsedTsconfigs,
   );
-  // The packages a TypeScript task loads by name beyond its sources' imports, each keyed by the lock scope that
-  // declares it where it loads (bun-lock-scope.ts): the project's own node keys its own declarations, and a root
-  // declaration is named by itself, so no task is keyed on root tooling it never loads. A check reads the @types and
-  // tslib TypeScript finds by ancestry and the installed configs its chain extends. The emit also runs ttsc from the
-  // root's node_modules/.bin, and ttsc loads the TypeScript API from the project and each transform plugin its
-  // configs name.
   const manifests = manifestsAbove(workspaceRoot, projectRoot);
   const rootManifests = manifests.filter((manifest) => manifest.root === '.');
-  const checkScopes = [
-    ...bunLoadInput(manifests, typescriptLoads(manifests)).externalDependencies,
-    ...bunLoadScopes(workspaceRoot, typescriptConfigChain.extendsLoads),
-  ];
-  const checkScopeInput = bunScopeInput(projectRoot, checkScopes);
-  const emitScopeInput = bunScopeInput(
+  const baseTsLoadScopes = bunLoadInput(manifests, typescriptLoads(manifests)).externalDependencies;
+  const libCheckScopes = [...baseTsLoadScopes, ...bunLoadScopes(workspaceRoot, libConfigChain.extendsLoads)];
+  const testCheckScopes = [...baseTsLoadScopes, ...bunLoadScopes(workspaceRoot, testConfigChain.extendsLoads)];
+  const allCheckScopes = [...baseTsLoadScopes, ...bunLoadScopes(workspaceRoot, allConfigChain.extendsLoads)];
+  const libCheckScopeInput = bunScopeInput(projectRoot, libCheckScopes);
+  const testCheckScopeInput = bunScopeInput(projectRoot, testCheckScopes);
+  const allCheckScopeInput = bunScopeInput(projectRoot, allCheckScopes);
+  const libEmitScopeInput = bunScopeInput(
     projectRoot,
-    checkScopes,
+    libCheckScopes,
     bunLoadInput(manifests, ['typescript']).externalDependencies,
     bunLoadInput(rootManifests, ['ttsc', '@typescript/native']).externalDependencies,
-    bunLoadScopes(workspaceRoot, typescriptConfigChain.transformLoads),
+    bunLoadScopes(workspaceRoot, libConfigChain.transformLoads),
   );
   const toolchainInputs = [
     ...RELEASE_REWRITTEN_WORKSPACE_INPUTS,
-    emitScopeInput,
+    libEmitScopeInput,
     ...TYPESCRIPT_PATCH_INPUTS,
-    ...typescriptConfigChain.inputs,
+    ...libConfigChain.inputs,
   ];
-  const checkInputs =
+  const libCheckInputs =
     versionless === null
       ? toolchainInputs
       : [
           ...TYPESCRIPT_PATCH_INPUTS,
-          ...typescriptConfigChain.inputs,
+          ...libConfigChain.inputs,
           ...VERSIONLESS_TOOLCHAIN_MANIFEST_INPUTS,
-          checkScopeInput,
+          libCheckScopeInput,
+        ];
+  const testCheckInputs =
+    versionless === null
+      ? [
+          ...RELEASE_REWRITTEN_WORKSPACE_INPUTS,
+          bunScopeInput(
+            projectRoot,
+            testCheckScopes,
+            bunLoadInput(manifests, ['typescript']).externalDependencies,
+            bunLoadInput(rootManifests, ['ttsc', '@typescript/native']).externalDependencies,
+            bunLoadScopes(workspaceRoot, testConfigChain.transformLoads),
+          ),
+          ...TYPESCRIPT_PATCH_INPUTS,
+          ...testConfigChain.inputs,
+        ]
+      : [
+          ...TYPESCRIPT_PATCH_INPUTS,
+          ...testConfigChain.inputs,
+          ...VERSIONLESS_TOOLCHAIN_MANIFEST_INPUTS,
+          testCheckScopeInput,
+        ];
+  const checkInputs =
+    versionless === null
+      ? [
+          ...RELEASE_REWRITTEN_WORKSPACE_INPUTS,
+          bunScopeInput(
+            projectRoot,
+            allCheckScopes,
+            bunLoadInput(manifests, ['typescript']).externalDependencies,
+            bunLoadInput(rootManifests, ['ttsc', '@typescript/native']).externalDependencies,
+            bunLoadScopes(workspaceRoot, allConfigChain.transformLoads),
+          ),
+          ...TYPESCRIPT_PATCH_INPUTS,
+          ...allConfigChain.inputs,
+        ]
+      : [
+          ...TYPESCRIPT_PATCH_INPUTS,
+          ...allConfigChain.inputs,
+          ...VERSIONLESS_TOOLCHAIN_MANIFEST_INPUTS,
+          allCheckScopeInput,
         ];
   const selfProduction = versionless === null ? 'production' : VERSIONLESS_PRODUCTION_INPUT;
   const selfDefault = versionless === null ? 'default' : VERSIONLESS_DEFAULT_INPUT;
@@ -2060,7 +2106,7 @@ async function createProjectTargets(
           inputs: [
             selfProduction,
             dependencyProduction,
-            ...checkInputs,
+            ...libCheckInputs,
             ...typecheck.inputs,
             '{projectRoot}/tsconfig.lib.json',
           ],
@@ -2096,7 +2142,7 @@ async function createProjectTargets(
       inputs: [
         selfDefault,
         dependencyProduction,
-        ...checkInputs,
+        ...testCheckInputs,
         ...typecheck.inputs,
         '{projectRoot}/tsconfig.test.json',
       ],

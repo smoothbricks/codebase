@@ -652,6 +652,7 @@ describe('CI workflow definition', () => {
       options({
         remoteCache: {
           server: 'https://nx-cache.example.net',
+          internalServer: 'http://10.89.0.1:8765',
           auth: 'oidc',
           extraServerEnv: ['EXTRA_CAS_URL'],
         },
@@ -661,9 +662,11 @@ describe('CI workflow definition', () => {
       permissions: { 'id-token': 'write' },
       jobs: {
         main: {
+          if: "${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}",
           env: {
-            NX_SELF_HOSTED_REMOTE_CACHE_SERVER: 'https://nx-cache.example.net',
-            EXTRA_CAS_URL: 'https://nx-cache.example.net',
+            NX_SELF_HOSTED_REMOTE_CACHE_SERVER: 'http://10.89.0.1:8765',
+            NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: 'https://nx-cache.example.net',
+            EXTRA_CAS_URL: 'http://10.89.0.1:8765',
           },
         },
       },
@@ -684,6 +687,7 @@ describe('CI workflow definition', () => {
         main: {
           env: {
             NX_SELF_HOSTED_REMOTE_CACHE_SERVER: '${{ vars.NX_REMOTE_CACHE_SERVER }}',
+            NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: '${{ vars.NX_REMOTE_CACHE_SERVER }}',
           },
         },
       },

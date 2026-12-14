@@ -170,6 +170,13 @@ export function validateToolConfig(root: string): number {
   );
 }
 
+function requiredRootDevDependencies(pkg: PackageJson): RequiredDependency[] {
+  if (pkg.smoo?.taskRunner === 'external') {
+    return rootDevDependencies.filter((dep) => dep.name !== 'nx' && dep.name !== '@nx/js');
+  }
+  return rootDevDependencies;
+}
+
 export async function applyRootDevDependencyDefaults(root: string, context: ToolContext): Promise<void> {
   const pkg = context.rootPackage;
   if (!pkg) {
@@ -177,7 +184,7 @@ export async function applyRootDevDependencyDefaults(root: string, context: Tool
   }
   let changed = false;
   const devDependencies = ensureDependencyMap(pkg, 'devDependencies');
-  for (const dependency of rootDevDependencies) {
+  for (const dependency of requiredRootDevDependencies(pkg)) {
     const current = dependencyVersion(pkg, 'devDependencies', devDependencies, dependency.name)?.version;
     if (current === undefined || !satisfiesDependencyPolicy(context.policy, current, dependency)) {
       const version = await resolveDependencyVersion(context.policy, dependency);
@@ -208,7 +215,7 @@ async function applyRootPackageToolDefaults(root: string, context: ToolContext):
   let dependencyChanged = false;
   let workspaceChanged = false;
   const devDependencies = ensureDependencyMap(pkg, 'devDependencies');
-  for (const dependency of rootDevDependencies) {
+  for (const dependency of requiredRootDevDependencies(pkg)) {
     const current = dependencyVersion(pkg, 'devDependencies', devDependencies, dependency.name)?.version;
     if (current === undefined || !satisfiesDependencyPolicy(context.policy, current, dependency)) {
       const version = await resolveDependencyVersion(context.policy, dependency);
@@ -316,7 +323,7 @@ export function validateRootDevDependencies(policy: ToolPolicy, rootPackage: Pac
   }
   const devDependencies = pkg.devDependencies;
   let failures = 0;
-  for (const dependency of rootDevDependencies) {
+  for (const dependency of requiredRootDevDependencies(pkg)) {
     const declared = dependencyVersion(pkg, 'devDependencies', devDependencies, dependency.name);
     if (declared === undefined) {
       console.error(`package.json devDependencies.${dependency.name} must be defined`);

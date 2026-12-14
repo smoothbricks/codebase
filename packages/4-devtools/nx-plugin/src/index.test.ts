@@ -1001,17 +1001,10 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         'versionlessDefault',
         { input: 'versionlessProduction', dependencies: true },
         ...checkToolchain,
-        ...[
-          'tidy.json',
-          'tidy.jsonc',
-          'tidy.toml',
-          'eslint.config.js',
-          'eslint.config.mjs',
-          'eslint.config.cjs',
-          'eslint.config.ts',
-          'eslint.config.mts',
-          'eslint.config.cts',
-        ].flatMap((name) => [`{workspaceRoot}/${name}`, `{projectRoot}/${name}`]),
+        ...['tidy.json', 'tidy.jsonc', 'tidy.toml'].flatMap((name) => [
+          `{workspaceRoot}/${name}`,
+          `{projectRoot}/${name}`,
+        ]),
       ]);
 
       // The guard this whole treatment lives or dies on. A declaration emit is
@@ -1233,16 +1226,18 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
 
       const targets = await inferProjectTargets(workspace, 'packages/example/package.json');
 
-      // Every file in the chain, once, whichever config reached it.
-      const configChain = [
+      // Each compile target hashes only the extends chain of the tsconfig it actually loads;
+      // lint hashes the union of both.
+      const libConfigChain = ['{workspaceRoot}/tsconfig.base.json', '{workspaceRoot}/packages/tsconfig.base.json'];
+      const testConfigChain = [
         '{workspaceRoot}/tsconfig.base.json',
-        '{workspaceRoot}/packages/tsconfig.base.json',
         '{workspaceRoot}/packages/example/tsconfig.strict.json',
+        '{workspaceRoot}/packages/tsconfig.base.json',
       ];
       const checkToolchain = [
         '{workspaceRoot}/patches/**/*',
         '!{workspaceRoot}/patches/**/*.md',
-        ...configChain,
+        ...testConfigChain,
         {
           json: '{workspaceRoot}/package.json',
           excludeFields: [
@@ -1273,8 +1268,7 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         { env: 'SMOO_TYPECHECK_TSC' },
         '{projectRoot}/tsconfig.test.json',
       ]);
-      // An emit reads the same options, and a stale artifact is worse than a
-      // stale verdict.
+      // tsc-js narrows its extends inputs to tsconfig.lib.json alone (excluding tsconfig.strict.json).
       expect(targets['tsc-js']?.inputs).toEqual([
         'production',
         '^production',
@@ -1282,13 +1276,13 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
         { externalDependencies: ['bun-lock:packages/example'] },
         '{workspaceRoot}/patches/**/*',
         '!{workspaceRoot}/patches/**/*.md',
-        ...configChain,
+        ...libConfigChain,
         { env: 'SMOO_TYPECHECK_TSC' },
         '{projectRoot}/tsconfig.lib.json',
       ]);
-      // Typed lint runs the same program (`projectService`), so its verdict
-      // moves with the same files.
-      expect(targets.lint?.inputs).toEqual(expect.arrayContaining(configChain));
+      expect(targets['tsc-js']?.inputs).not.toContain('{workspaceRoot}/packages/example/tsconfig.strict.json');
+      // Typed lint runs over both library and test programs, so its verdict moves with the union.
+      expect(targets.lint?.inputs).toEqual(expect.arrayContaining(testConfigChain));
     } finally {
       await workspace.cleanup();
     }
@@ -5432,14 +5426,14 @@ function hashes(target: TargetConfiguration | undefined, path: string): boolean 
   );
 }
 
-/** This repository's ESLint, linked into config fixtures: its config loader brings the jiti it loads TypeScript with. */
-const ESLINT_DIRECTORY = dirname(createRequire(import.meta.url).resolve('eslint/package.json'));
+/** This repository's jiti, linked into config fixtures so TypeScript config-closure tests exercise the real loader. */
+const JITI_DIRECTORY = dirname(createRequire(import.meta.url).resolve('jiti/package.json'));
 
 /**
- * A project ESLint lints, and the rule-module shapes an ESLint config can
- * reach beside files it must not key: a `.js` module with a TypeScript
- * sibling that imports a missing file, a directory entered through its
- * manifest's `main`, and a workspace member a package name reaches through
+ * A project linted with a legacy ESLint config, and the rule-module shapes an
+ * ESLint config can reach beside files it must not key: a `.js` module with a
+ * TypeScript sibling that imports a missing file, a directory entered through
+ * its manifest's `main`, and a workspace member a package name reaches through
  * `node_modules`. One file beside the rule modules that no config loaded
  * re-keyed 44 lint targets of a downstream workspace in one land.
  */
@@ -5458,7 +5452,7 @@ async function writeConfigLoadFixture(workspace: WorkspaceFixture): Promise<void
   await workspace.write('tooling/checks/darwin-native-archive.fixtures.ts', 'export const fixture = 1;\n');
   await mkdir(join(root, 'node_modules/@review'), { recursive: true });
   await symlink('../../tooling/checks/rules', join(root, 'node_modules/@review/rules'));
-  await symlink(ESLINT_DIRECTORY, join(root, 'node_modules/eslint'));
+  await symlink(JITI_DIRECTORY, join(root, 'node_modules/jiti'));
 }
 
 /**
@@ -5471,7 +5465,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const config = process.argv[1];
 const loaded = new Set();
 if (/\\.[mc]?ts$/.test(config)) {
-  const require = createRequire(createRequire(config).resolve('eslint'));
+  const require = createRequire(config);
   await require('jiti').createJiti(config, { moduleCache: true, fsCache: false }).import(config);
   for (const file of Object.keys(require.cache)) loaded.add(file);
 } else {

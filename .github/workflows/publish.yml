@@ -33,49 +33,6 @@ defaults:
     working-directory: tooling/direnv
 
 jobs:
-  macos-devenv:
-    runs-on: macos-latest
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      LMAO_GIT_REVISION: ${{ github.sha }}
-      GH_TOKEN: ${{ github.token }}
-      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
-      MBX_REMOTE_URL: ${{ vars.MBX_REMOTE_SERVER }}
-      MBX_REMOTE_NAMESPACE: smoothbricks
-      # prettier-ignore
-      MBX_REMOTE_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.MBX_REMOTE_TOKEN || secrets.MBX_REMOTE_READ_TOKEN }}
-      # prettier-ignore
-      MBX_REMOTE_TRUST_WRITES: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-    steps:
-      # Step 1: GitHub adds "Set up job" automatically
-      # Step 2
-      - name: 📥 Checkout dispatch commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ github.sha }}
-          # The shell builds from this tree alone; no later step reads or writes a remote.
-          persist-credentials: false
-
-      # Step 3
-      - name: 🧱 Build the macOS Nix store
-        id: setup
-        uses: ./.github/actions/setup-devenv
-        with:
-          records-workflow: CI
-          records-job: main
-          cache-scope: macos-devenv
-          store-only: true
-
-      # Step 4
-      - name: 🧹 Cleanup and cache Nix/devenv
-        if: always()
-        uses: ./.github/actions/save-nix-devenv
-        with:
-          devenv-cache-hit: ${{ steps.setup.outputs.devenv-cache-hit }}
-
   linux-release-candidate:
     runs-on:
       ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
@@ -91,6 +48,7 @@ jobs:
       LMAO_GIT_REVISION: ${{ github.sha }}
       GH_TOKEN: ${{ github.token }}
       NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
+      NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: ${{ vars.NX_REMOTE_CACHE_SERVER }}
       MBX_REMOTE_URL: http://127.0.0.1:8766
       MBX_REMOTE_NAMESPACE: smoothbricks
       # prettier-ignore
@@ -267,15 +225,10 @@ jobs:
         with:
           devenv-cache-hit: ${{ steps.setup.outputs.devenv-cache-hit }}
 
-  macos-platform:
-    runs-on: macos-latest
-    strategy:
-      # One architecture per runner: a leg that fails still leaves the other
-      # architecture uploaded for inspection.
-      fail-fast: false
-      matrix:
-        arch: [arm64, x64]
-    needs: [macos-devenv]
+  cross-platform:
+    runs-on:
+      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      fromJSON('["nixos-latest-x64","self-hosted"]') || 'ubuntu-latest' }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -284,7 +237,8 @@ jobs:
       LMAO_GIT_REVISION: ${{ github.sha }}
       GH_TOKEN: ${{ github.token }}
       NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
-      MBX_REMOTE_URL: ${{ vars.MBX_REMOTE_SERVER }}
+      NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: ${{ vars.NX_REMOTE_CACHE_SERVER }}
+      MBX_REMOTE_URL: http://127.0.0.1:8766
       MBX_REMOTE_NAMESPACE: smoothbricks
       # prettier-ignore
       MBX_REMOTE_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.MBX_REMOTE_TOKEN || secrets.MBX_REMOTE_READ_TOKEN }}
@@ -305,7 +259,14 @@ jobs:
           # that fetch without the checkout credential, so it stays persisted.
           persist-credentials: true
 
-      # Step 3. Composite action internals do not affect top-level job step
+      # Step 3
+      - name: Check cross-platform toolchain prerequisites
+        working-directory: .
+        run: |
+          set -euo pipefail
+          test -n "${SMOO_DARWIN_SDK:-}" && test -d "$SMOO_DARWIN_SDK"
+
+      # Step 4. Composite action internals do not affect top-level job step
       # anchors; update these comments if top-level steps move.
       - name: 🧱 Setup Nix/devenv
         id: setup
@@ -313,9 +274,8 @@ jobs:
         with:
           records-workflow: CI
           records-job: main
-          cache-scope: macos-platform-${{ matrix.arch }}
 
-      # Step 4
+      # Step 5
       - name: 🏗️ Build smoo Nx version actions
         # Nx Release loads @smoothbricks/nx-plugin/version-actions through the
         # export map in its own node process, and versioning runs before the
@@ -330,13 +290,13 @@ jobs:
         working-directory: packages/4-devtools/nx-plugin
         run: bun ../../tooling/ttsc-emit.ts
 
-      # Step 5
+      # Step 6
       - name: 🤖 Configure release author
         run:
           git config user.name "github-actions[bot]" && git config user.email
           "41898282+github-actions[bot]@users.noreply.github.com"
 
-      # Step 6
+      # Step 7
       - name: 🔢 Version release
         id: version
         env:
@@ -345,29 +305,22 @@ jobs:
           smoo release version --bump "${{ inputs.bump }}" --projects "$SMOO_RELEASE_PROJECTS" --dry-run "${{
           inputs.dry_run }}" --github-output "$GITHUB_OUTPUT"
 
-      # Step 7
-      - name: 🍎 Build selected macOS and iOS release outputs (${{ matrix.arch }})
+      # Step 8
+      - name: 🍎 Build selected macOS and iOS release outputs
         id: platform-outputs
         env:
           SMOO_RELEASE_PROJECTS: ${{ inputs.projects }}
         run:
           smoo release build-platform-outputs --bump "${{ inputs.bump }}" --projects "$SMOO_RELEASE_PROJECTS" --ref "${{
-          github.sha }}" --targets "*-${{ matrix.arch }}-macos" --output "${{ runner.temp }}/macos-platform-outputs"
-          --github-output "$GITHUB_OUTPUT"
-
-      # Step 8
-      - name: 🧪 Unit test selected macOS and iOS packages
-        # Only the runner-native leg can execute what it built; the foreign
-        # architecture ships as an artifact without running here.
-        if: matrix.arch == 'arm64' && steps.platform-outputs.outputs.projects != ''
-        run: smoo github-ci nx-run-many --targets test --projects "${{ steps.platform-outputs.outputs.projects }}"
+          github.sha }}" --targets "*-macos" --output "${{ runner.temp }}/macos-platform-outputs" --github-output
+          "$GITHUB_OUTPUT"
 
       # Step 9
-      - name: 📤 Upload macOS platform outputs (${{ matrix.arch }})
+      - name: 📤 Upload macOS platform outputs
         if: success()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: publish-macos-${{ matrix.arch }}-outputs-${{ github.run_id }}
+          name: publish-macos-outputs-${{ github.run_id }}
           path: ${{ runner.temp }}/macos-platform-outputs
           if-no-files-found: error
           retention-days: 1
@@ -384,7 +337,7 @@ jobs:
           devenv-cache-hit: ${{ steps.setup.outputs.devenv-cache-hit }}
 
   publish-on-linux:
-    needs: [linux-release-candidate, macos-platform]
+    needs: [linux-release-candidate, cross-platform]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:
@@ -394,6 +347,7 @@ jobs:
       LMAO_GIT_REVISION: ${{ github.sha }}
       GH_TOKEN: ${{ github.token }}
       NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
+      NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: ${{ vars.NX_REMOTE_CACHE_SERVER }}
       MBX_REMOTE_URL: ${{ vars.MBX_REMOTE_SERVER }}
       MBX_REMOTE_NAMESPACE: smoothbricks
       # prettier-ignore
@@ -461,8 +415,7 @@ jobs:
       - name: 🧯 Repair pending releases
         run:
           smoo release repair-pending --ref "${{ github.sha }}" --platform-outputs "${{ runner.temp
-          }}/publish-artifacts/publish-macos-arm64-outputs-${{ github.run_id }}/repairs,${{ runner.temp
-          }}/publish-artifacts/publish-macos-x64-outputs-${{ github.run_id }}/repairs" --incoming-release-state "${{
+          }}/publish-artifacts/publish-macos-outputs-${{ github.run_id }}/repairs" --incoming-release-state "${{
           runner.temp }}/publish-artifacts/publish-release-state-${{ github.run_id }}" --dry-run "${{ inputs.dry_run }}"
 
       # Step 8
@@ -500,8 +453,7 @@ jobs:
         if: needs.linux-release-candidate.outputs.mode != 'none'
         run:
           smoo github-ci apply-outputs --source-sha "${{ github.sha }}" "${{ runner.temp
-          }}/publish-artifacts/publish-macos-arm64-outputs-${{ github.run_id }}/current" "${{ runner.temp
-          }}/publish-artifacts/publish-macos-x64-outputs-${{ github.run_id }}/current"
+          }}/publish-artifacts/publish-macos-outputs-${{ github.run_id }}/current"
 
       # --- Release ------------------------------------------------------------
 
@@ -522,9 +474,8 @@ jobs:
         run:
           smoo release publish --prebuilt "${{ runner.temp }}/publish-artifacts/publish-release-outputs-${{
           github.run_id }}" "${{ runner.temp }}/publish-artifacts/publish-linux-outputs-${{ github.run_id }}" "${{
-          runner.temp }}/publish-artifacts/publish-macos-arm64-outputs-${{ github.run_id }}/current" "${{ runner.temp
-          }}/publish-artifacts/publish-macos-x64-outputs-${{ github.run_id }}/current" --bump "${{ inputs.bump }}"
-          --dry-run "${{ inputs.dry_run }}"
+          runner.temp }}/publish-artifacts/publish-macos-outputs-${{ github.run_id }}/current" --bump "${{ inputs.bump
+          }}" --dry-run "${{ inputs.dry_run }}"
 
       # --- Cleanup ------------------------------------------------------------
 

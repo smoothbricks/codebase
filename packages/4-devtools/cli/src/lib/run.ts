@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { accessSync, constants, existsSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, readFileSync, statSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { $ } from 'bun';
@@ -199,6 +199,29 @@ function sameDirectory(left: string, right: string): boolean {
   }
 }
 
+function hasExternalTaskRunner(root: string, env: Readonly<Record<string, string | undefined>>): boolean {
+  if (env.SMOO_TASK_RUNNER === 'external') {
+    return true;
+  }
+  const manifestPath = join(root, 'package.json');
+  if (!existsSync(manifestPath)) {
+    return false;
+  }
+  try {
+    const raw = readFileSync(manifestPath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && parsed !== undefined) {
+      const smoo: unknown = Reflect.get(parsed, 'smoo');
+      if (smoo !== null && smoo !== undefined) {
+        return Reflect.get(smoo, 'taskRunner') === 'external';
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export function resolveCommandInvocation(
   root: string,
   command: string,
@@ -207,6 +230,13 @@ export function resolveCommandInvocation(
 ): { command: string; args: string[] } {
   if (command.includes('/') || command.includes('\\')) {
     return { command, args };
+  }
+  const localBin = join(root, 'node_modules', '.bin');
+  const localCommand = join(localBin, command);
+  // Inside `smoo release`, `SMOO_STOCK_NX=1` forces stock `node_modules/.bin/nx`
+  // so release versioning APIs bypass any external task-runner shim on PATH.
+  if (command === 'nx' && env.SMOO_STOCK_NX === '1' && existsSync(localCommand)) {
+    return { command: localCommand, args };
   }
   const repoToolingCommand = join(root, 'tooling', command);
   if (isExecutableFile(repoToolingCommand)) {
@@ -219,7 +249,6 @@ export function resolveCommandInvocation(
       return { command: runnerCommand, args };
     }
   }
-  const localBin = join(root, 'node_modules', '.bin');
   const pathEntries = (env.PATH ?? '').split(delimiter).filter((entry) => entry.length > 0);
   const localBinIndex = pathEntries.findIndex((entry) => sameDirectory(entry, localBin));
   if (localBinIndex > 0) {
@@ -229,8 +258,16 @@ export function resolveCommandInvocation(
         return { command: candidate, args };
       }
     }
+  } else if (command === 'nx' && hasExternalTaskRunner(root, env)) {
+    // External task runners (`smoo.taskRunner = "external"`) resolve PATH-first even
+    // when `node_modules/.bin` is absent from PATH.
+    for (const entry of pathEntries) {
+      const candidate = join(entry, command);
+      if (isExecutableFile(candidate)) {
+        return { command: candidate, args };
+      }
+    }
   }
-  const localCommand = join(localBin, command);
   if (existsSync(localCommand)) {
     return { command: localCommand, args };
   }

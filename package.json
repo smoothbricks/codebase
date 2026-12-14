@@ -356,7 +356,11 @@
       "runsOn": [
         "nixos-latest-x64",
         "self-hosted"
-      ]
+      ],
+      "platformProducer": {
+        "kind": "linux-cross",
+        "preflight": "test -n \"${SMOO_DARWIN_SDK:-}\" && test -d \"$SMOO_DARWIN_SDK\""
+      }
     }
   }
 }

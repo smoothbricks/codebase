@@ -1059,7 +1059,10 @@ function nxVersionArgs(run: NxVersionRun): string[] {
  * top level git reports from the child's cwd, so the relative path is empty.
  */
 async function runNxRelease(root: string, args: string[]): Promise<void> {
-  await run('nx', ['release', ...args, '--verbose'], root, { NX_WORKSPACE_ROOT_PATH: root });
+  await run('nx', ['release', ...args, '--verbose'], root, {
+    NX_WORKSPACE_ROOT_PATH: root,
+    SMOO_STOCK_NX: '1',
+  });
 }
 
 async function runNxReleaseVersionPreview(

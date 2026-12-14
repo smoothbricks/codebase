@@ -38,6 +38,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
+      NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: ${{ vars.NX_REMOTE_CACHE_SERVER }}
       MBX_REMOTE_URL: http://127.0.0.1:8766
       MBX_REMOTE_NAMESPACE: smoothbricks
       # prettier-ignore

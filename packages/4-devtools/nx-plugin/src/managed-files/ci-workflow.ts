@@ -693,9 +693,12 @@ export function remoteCacheJobEnvLines(config: PackageRemoteCacheConfig | undefi
     return '';
   }
   const normalized = normalizeRemoteCache(config);
-  const server =
-    reach === 'internal' ? (normalized.internalServer ?? publicCacheOrigin(normalized)) : publicCacheOrigin(normalized);
+  const publicOrigin = publicCacheOrigin(normalized);
+  const server = reach === 'internal' ? (normalized.internalServer ?? publicOrigin) : publicOrigin;
   const lines = [`      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${server}\n`];
+  if (normalized.auth === 'oidc') {
+    lines.push(`      NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: ${publicOrigin}\n`);
+  }
   if (normalized.tokenSecret !== undefined) {
     lines.push(
       `      NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN: ${githubExpression(`secrets.${normalized.tokenSecret}`)}\n`,
@@ -762,7 +765,7 @@ export function normalizeRemoteCache(config: PackageRemoteCacheConfig): PackageR
     if (!Array.isArray(config.extraServerEnv)) {
       throw new Error('smoo.remoteCache.extraServerEnv must be an array of upper-case variable names');
     }
-    const seen = new Set<string>(['NX_SELF_HOSTED_REMOTE_CACHE_SERVER']);
+    const seen = new Set<string>(['NX_SELF_HOSTED_REMOTE_CACHE_SERVER', 'NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE']);
     for (const envName of config.extraServerEnv) {
       if (typeof envName !== 'string' || !/^[A-Z_][A-Z0-9_]*$/.test(envName)) {
         throw new Error(
