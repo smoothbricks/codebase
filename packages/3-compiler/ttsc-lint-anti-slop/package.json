@@ -1,0 +1,125 @@
+{
+  "name": "@smoothbricks/ttsc-lint-anti-slop",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./ttsc-plugin": {
+      "types": "./plugin.d.cts",
+      "require": "./plugin.cjs",
+      "default": "./plugin.cjs"
+    }
+  },
+  "ttsc": {
+    "plugin": {
+      "transform": "@smoothbricks/ttsc-lint-anti-slop/ttsc-plugin"
+    }
+  },
+  "files": [
+    "dist",
+    "plugin.cjs",
+    "plugin.d.cts",
+    "plugin",
+    "!**/*.tsbuildinfo"
+  ],
+  "dependencies": {
+    "ttsc": "0.39.3",
+    "typescript": "^6.0.3"
+  },
+  "nx": {
+    "name": "ttsc-lint-anti-slop",
+    "sourceRoot": "packages/3-compiler/ttsc-lint-anti-slop/src",
+    "projectType": "library",
+    "targets": {
+      "lint": {
+        "dependsOn": [
+          "go-vet",
+          "tsc-js",
+          "typecheck",
+          "typecheck-tests"
+        ]
+      },
+      "go-vet": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/3-compiler/ttsc-lint-anti-slop"
+            ]
+          },
+          "{projectRoot}/plugin/**/*.go",
+          "{projectRoot}/plugin/go.mod",
+          "{projectRoot}/scripts/gen-go-work.mjs",
+          "{workspaceRoot}/patches/**/*",
+          "!{workspaceRoot}/patches/**/*.md"
+        ],
+        "options": {
+          "command": "bun ../scripts/gen-go-work.mjs && go vet ./...",
+          "cwd": "{projectRoot}/plugin",
+          "timeoutMs": 600000,
+          "killAfterMs": 10000
+        }
+      },
+      "go-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/3-compiler/ttsc-lint-anti-slop"
+            ]
+          },
+          "{projectRoot}/plugin/**/*.go",
+          "{projectRoot}/plugin/go.mod",
+          "{projectRoot}/scripts/gen-go-work.mjs",
+          "{workspaceRoot}/patches/**/*",
+          "!{workspaceRoot}/patches/**/*.md"
+        ],
+        "options": {
+          "command": "bun ../scripts/gen-go-work.mjs && go test ./...",
+          "cwd": "{projectRoot}/plugin",
+          "timeoutMs": 600000,
+          "killAfterMs": 10000
+        }
+      },
+      "test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "dependsOn": [
+          "...",
+          "go-test"
+        ],
+        "options": {
+          "command": "bun ../scripts/gen-go-work.mjs && go test ./...",
+          "cwd": "{projectRoot}/plugin",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      }
+    },
+    "tags": [
+      "npm:public",
+      "wiring:enforced"
+    ]
+  },
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smoothbricks/codebase.git",
+    "directory": "packages/3-compiler/ttsc-lint-anti-slop"
+  },
+  "scripts": {
+    "test": "nx run ttsc-lint-anti-slop:test --outputStyle=stream"
+  }
+}

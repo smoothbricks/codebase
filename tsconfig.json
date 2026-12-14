@@ -30,6 +30,7 @@
     { "path": "./packages/4-devtools/nextest-extract" },
     { "path": "./packages/4-devtools/nx-cache-server" },
     { "path": "./packages/4-devtools/procinfo" },
-    { "path": "./packages/6-platform/cowshed-sandbox" }
+    { "path": "./packages/6-platform/cowshed-sandbox" },
+    { "path": "./packages/3-compiler/ttsc-lint-anti-slop" }
   ]
 }

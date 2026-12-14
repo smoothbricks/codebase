@@ -158,6 +158,14 @@
         "mitata": "^1.0.34",
       },
     },
+    "packages/3-compiler/ttsc-lint-anti-slop": {
+      "name": "@smoothbricks/ttsc-lint-anti-slop",
+      "version": "0.1.0",
+      "dependencies": {
+        "ttsc": "0.39.3",
+        "typescript": "^6.0.3",
+      },
+    },
     "packages/4-devtools/build-inputs": {
       "name": "@smoothbricks/build-inputs",
       "version": "0.0.5",
@@ -1884,6 +1892,8 @@
     "@smoothbricks/time": ["@smoothbricks/time@workspace:packages/1-base/time"],
 
     "@smoothbricks/tooling": ["@smoothbricks/tooling@workspace:tooling"],
+
+    "@smoothbricks/ttsc-lint-anti-slop": ["@smoothbricks/ttsc-lint-anti-slop@workspace:packages/3-compiler/ttsc-lint-anti-slop"],
 
     "@smoothbricks/validation": ["@smoothbricks/validation@workspace:packages/1-base/validation"],
 
