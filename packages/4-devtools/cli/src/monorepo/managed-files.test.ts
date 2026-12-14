@@ -537,6 +537,8 @@ const context = (overrides: Partial<ManagedFileContext>): ManagedFileContext => 
   hasProductionPushDeployTargets: false,
   hasBrowserTestTargets: false,
   hasE2eDeploymentTargets: false,
+  hasReact: false,
+  hasEslintConfig: false,
   ciPushBranches: ['main'],
   ciRunsOn: 'ubuntu-latest',
   macosRunsOn: 'macos-latest',
@@ -699,6 +701,8 @@ describe('CI workflow rendering by repo shape', () => {
     expect(renderManagedWorkflowForTest('publish-workflow', shape)).not.toContain('Deploy production');
     expect(managedFileTargetsForContext(shape)).not.toContain('.github/workflows/pr-preview-cleanup.yml');
     expect(managedFileTargetsForContext(shape)).not.toContain('.github/workflows/pr-stage-sweep.yml');
+    expect(managedFileTargetsForContext(shape)).not.toContain('.oxlintrc.json');
+    expect(managedFileTargetsForContext({ ...shape, hasReact: true })).toContain('.oxlintrc.json');
   });
 
   it('adds the preview cleanup and sweep workflows only where a cloudflare stage deploy makes preview stages', () => {

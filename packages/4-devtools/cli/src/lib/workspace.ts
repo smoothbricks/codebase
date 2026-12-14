@@ -259,6 +259,20 @@ function listWorkspacePackageJsonPaths(root: string, workspacePatterns: string[]
   return paths;
 }
 
+export function listWorkspaceManifestPaths(root: string): string[] {
+  const paths: string[] = [];
+  const rootManifest = join(root, 'package.json');
+  try {
+    if (statSync(rootManifest).isFile()) {
+      paths.push(rootManifest);
+    }
+  } catch {
+    // missing root manifest
+  }
+  paths.push(...listWorkspacePackageJsonPaths(root, getWorkspacePatterns(root)));
+  return paths;
+}
+
 export function listPackageJsonRecords(root: string): PackageInfo[] {
   const rootPackage = readPackageJson(join(root, 'package.json'));
   if (!rootPackage) {

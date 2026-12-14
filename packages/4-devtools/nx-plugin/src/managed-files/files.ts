@@ -20,6 +20,7 @@ import {
 } from './ci-workflow.js';
 import { renderRunsOnLine } from './github-runs-on.js';
 import { renderNixBinaryCacheScript } from './nix-binary-cache.js';
+import { renderOxlintConfigJson } from './oxlint-config.js';
 import { renderPrPreviewCleanupWorkflowYaml, renderPrStageSweepWorkflowYaml } from './pr-preview-cleanup-workflow.js';
 import { renderPublishWorkflowYaml } from './publish-workflow.js';
 import type { ManagedFile } from './tree.js';
@@ -35,6 +36,7 @@ interface ManagedFileDescriptor {
   cloudflareDeployOnly?: boolean;
   nxPatchOnly?: boolean;
   nixBinaryCacheOnly?: boolean;
+  reactOnly?: boolean;
 }
 
 export interface ManagedFileContext {
@@ -44,6 +46,8 @@ export interface ManagedFileContext {
   hasBrowserTestTargets: boolean;
   hasE2eDeploymentTargets: boolean;
   hasProductionPushDeployTargets: boolean;
+  hasReact: boolean;
+  hasEslintConfig: boolean;
   stagingDeployProvider?: 'cloudflare';
   productionDeployProvider?: 'cloudflare';
   ciPushBranches: NonEmptyArray<string>;
@@ -271,6 +275,12 @@ const managedFiles: ManagedFileDescriptor[] = [
   },
   {
     kind: 'generated',
+    source: 'oxlint-config',
+    target: '.oxlintrc.json',
+    reactOnly: true,
+  },
+  {
+    kind: 'generated',
     source: 'ci-workflow',
     target: '.github/workflows/ci.yml',
   },
@@ -368,6 +378,9 @@ function managedFileApplies(file: ManagedFileDescriptor, context: ManagedFileCon
   if (file.nixBinaryCacheOnly === true && context.nixBinaryCache === undefined) {
     return false;
   }
+  if (file.reactOnly === true && !context.hasReact) {
+    return false;
+  }
   if (file.releasePackagesOnly === true && !context.hasReleasePackages && !context.hasProductionDeployTargets) {
     return false;
   }
@@ -407,6 +420,9 @@ function getManagedContent(file: ManagedFileDescriptor, context: ManagedFileCont
         throw new Error('nix-binary-cache managed file requires smoo.nixBinaryCache');
       }
       return renderNixBinaryCacheScript(context.nixBinaryCache);
+    }
+    if (file.source === 'oxlint-config') {
+      return renderOxlintConfigJson({ hasEslintConfig: context.hasEslintConfig });
     }
     if (file.source === 'ci-workflow') {
       return renderCiWorkflowYaml({

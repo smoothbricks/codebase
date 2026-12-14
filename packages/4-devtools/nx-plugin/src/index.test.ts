@@ -2708,6 +2708,55 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
     }
   });
 
+  it('keys .oxlintrc.json jsPlugins on bun.lock scopes for bare npm specifiers and workspace files for relative paths', async () => {
+    const workspace = await createWorkspace();
+    try {
+      await workspace.write(
+        'package.json',
+        `${JSON.stringify({
+          name: 'root',
+          private: true,
+          devDependencies: {
+            'oxlint-plugin-react-doctor': '^0.9.23',
+            'eslint-plugin-react-you-might-not-need-an-effect': '^1.4.0',
+          },
+        })}\n`,
+      );
+      await workspace.write(
+        '.oxlintrc.json',
+        `${JSON.stringify({
+          jsPlugins: [
+            'oxlint-plugin-react-doctor',
+            {
+              name: 'react-you-might-not-need-an-effect',
+              specifier: 'eslint-plugin-react-you-might-not-need-an-effect',
+            },
+            './tooling/checks/local-plugin.mjs',
+            { name: 'local-obj', specifier: './tooling/checks/local-object-plugin.mjs' },
+          ],
+          rules: {},
+        })}\n`,
+      );
+      await workspace.write('tooling/checks/local-plugin.mjs', 'export default {};\n');
+      await workspace.write('tooling/checks/local-object-plugin.mjs', 'export default {};\n');
+      await workspace.write('packages/app/package.json', '{"name":"app"}\n');
+      await workspace.write('packages/app/src/index.ts', 'export const value = 1;\n');
+
+      const targets = await inferProjectTargets(workspace, 'packages/app/package.json');
+      expect(targets.lint?.inputs).toContainEqual({
+        externalDependencies: [
+          'bun-lock:packages/app',
+          'eslint-plugin-react-you-might-not-need-an-effect',
+          'oxlint-plugin-react-doctor',
+        ],
+      });
+      expect(targets.lint?.inputs).toContain('{workspaceRoot}/tooling/checks/local-plugin.mjs');
+      expect(targets.lint?.inputs).toContain('{workspaceRoot}/tooling/checks/local-object-plugin.mjs');
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
   it('keys external nearest tsconfig.json files and their extends chains for bun lint type-aware runs', async () => {
     const workspace = await createWorkspace();
     try {

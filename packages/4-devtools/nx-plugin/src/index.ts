@@ -115,6 +115,7 @@ import { closeRunCpuPool, serveRunCpuPool } from './executors/bounded-exec/run-c
 import { boundedCommand } from './executors/bounded-exec/schema.js';
 import { ffiPathProblem } from './executors/scriptc-native/ffi-paths.js';
 import type { ScriptcNativeFfi } from './executors/scriptc-native/schema.js';
+import { extractOxlintJsonJsPlugins } from './managed-files/oxlint-config.js';
 import { hashVersionlessCrateManifests } from './manifest-hash.js';
 import {
   type CargoTestPiece,
@@ -155,6 +156,7 @@ import {
   RELEASE_CONFIGURATION,
 } from './workspace-config-policy.js';
 import { globIndexedFiles } from './workspace-index.js';
+import { ESLINT_CONFIG_FILES, OXLINT_CONFIG_FILES } from './workspace-manifest.js';
 
 /** Makes a version live and proves it answers; never cached. */
 export const DEPLOY_TARGET = 'deploy';
@@ -538,15 +540,6 @@ const VERSIONLESS_DEFAULT_INPUT = 'versionlessDefault';
 const JSON_INPUT_MINIMUM_NX = [23, 2] as const;
 
 const TIDY_CONFIG_FILES = ['tidy.json', 'tidy.jsonc', 'tidy.toml'];
-const ESLINT_CONFIG_FILES = [
-  'eslint.config.js',
-  'eslint.config.mjs',
-  'eslint.config.cjs',
-  'eslint.config.ts',
-  'eslint.config.mts',
-  'eslint.config.cts',
-];
-const OXLINT_CONFIG_FILES = ['.oxlintrc.json', 'oxlint.config.ts'] as const;
 /**
  * A config neither `bun lint` nor ESLint's lookup reaches, for the rules only ESLint can run: `bun lint` hands a
  * JavaScript rule no TypeScript program, so a type-directed custom rule is configured here and ESLint is passed the
@@ -706,7 +699,9 @@ function nearestTypedConfig(
 /**
  * The Oxlint config that applies to `projectRoot`: the one in the nearest directory at or above it, or `null`.
  * When the config is TypeScript (`oxlint.config.ts`), its transitive imports and lock scopes are computed so any
- * change to a local plugin or helper it loads re-keys the lint target.
+ * change to a local plugin or helper it loads re-keys the lint target. When the config is JSON (`.oxlintrc.json`),
+ * its `jsPlugins` entries are parsed so bare npm specifiers key their `bun.lock` scopes and relative paths key
+ * their workspace files.
  */
 function nearestOxlintConfig(workspaceRoot: string, projectRoot: string, eslint: EslintWorkspace): OxlintConfig | null {
   for (const directory of typedConfigDirectories(projectRoot)) {
@@ -725,13 +720,36 @@ function nearestOxlintConfig(workspaceRoot: string, projectRoot: string, eslint:
         const closure = eslintConfigClosure(workspaceRoot, [config], eslint.indexed);
         oxlint = { config, imports: closure.files, scopes: bunLoadScopes(workspaceRoot, closure.packageLoads) };
       } else {
-        oxlint = { config, imports: [], scopes: [] };
+        oxlint = oxlintJsonConfigClosure(workspaceRoot, config, directory);
       }
       eslint.oxlintConfigs.set(directory, oxlint);
     }
     if (oxlint !== null) return oxlint;
   }
   return null;
+}
+
+function oxlintJsonConfigClosure(workspaceRoot: string, config: string, directory: string): OxlintConfig {
+  let parsed: unknown;
+  try {
+    parsed = readJsonFile(join(workspaceRoot, config));
+  } catch {
+    return { config, imports: [], scopes: [] };
+  }
+  const { barePackages, relativePaths } = extractOxlintJsonJsPlugins(parsed);
+  const imports = new Set<string>();
+  for (const relativePath of relativePaths) {
+    const resolved = posix.normalize(posix.join(directory, relativePath));
+    if (!resolved.startsWith('../') && !posix.isAbsolute(resolved)) {
+      imports.add(resolved);
+    }
+  }
+  const packageLoads: PackageLoad[] = barePackages.map((name) => ({ directory, name }));
+  return {
+    config,
+    imports: [...imports].sort(),
+    scopes: bunLoadScopes(workspaceRoot, packageLoads),
+  };
 }
 
 /** `projectRoot`, then each directory above it up to the workspace root (`.`): where a typed config of it can be. */

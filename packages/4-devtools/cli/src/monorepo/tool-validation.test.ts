@@ -12,6 +12,7 @@ import {
   applyToolingPackageDefaults,
   readToolContext,
   ttscCowshedCacheFailure,
+  validateAntiSlopTooling,
   validateDevenvPackages,
   validateToolConfig,
   validateToolingPackage,
@@ -22,7 +23,9 @@ const registryVersions: Record<string, string[]> = {
   '@nx/js': ['24.1.1'],
   '@smoothbricks/cli': ['0.10.3', '0.10.4'],
   '@smoothbricks/nx-plugin': ['0.3.0'],
+  'eslint-plugin-react-you-might-not-need-an-effect': ['1.4.0'],
   nx: ['24.1.1'],
+  'oxlint-plugin-react-doctor': ['0.9.23'],
   ttsc: ['0.25.0'],
   typescript: ['6.0.3'],
   // alias package is not fetched from registry under this name when using fallback
@@ -754,6 +757,281 @@ describe('ttsc cowshed cache declaration', () => {
   });
 });
 //#endregion smoo/cowshed!n/repository-placed-caches
+
+describe('React Oxlint devDependencies and anti-slop tooling validation', () => {
+  beforeEach(() => {
+    globalThis.fetch = mockRegistryFetch;
+  });
+
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+  });
+
+  it('requires React Oxlint plugins in root devDependencies only when the workspace uses React', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'smoo-react-deps-'));
+    try {
+      await writeJson(join(root, 'package.json'), {
+        name: '@fixture/react-app',
+        version: '0.0.0',
+        private: true,
+        workspaces: ['packages/*', 'tooling'],
+        devDependencies: {
+          '@nx/js': '24.1.1',
+          '@smoothbricks/nx-plugin': '^0.3.0',
+          nx: '24.1.1',
+          ttsc: '0.25.0',
+          typescript: '^6.0.3',
+          '@typescript/native': 'npm:typescript@^7.0.2',
+        },
+      });
+      await writeJson(join(root, 'packages/web/package.json'), {
+        name: '@fixture/web',
+        version: '0.0.0',
+        dependencies: { react: '^19.0.0' },
+      });
+      await writeFile(join(root, 'bun.lock'), lockfileWithTtsc('0.25.0'));
+      await writeJson(join(root, 'tooling/package.json'), {
+        name: '@fixture/tooling',
+        private: true,
+        dependencies: { '@smoothbricks/cli': await currentCliRange() },
+      });
+      const devenvPath = join(root, 'tooling/direnv/devenv.nix');
+      await mkdir(dirname(devenvPath), { recursive: true });
+      await writeFile(
+        devenvPath,
+        '{pkgs, ...}: {\n  packages = with pkgs; [\n    git\n    git-format-staged\n    jq\n    alejandra\n    coreutils\n    gnutar\n  ];\n}\n',
+      );
+
+      expect(validateToolConfig(root)).toBe(2);
+      await applyToolConfigDefaults(root);
+      expect(validateToolConfig(root)).toBe(0);
+
+      const updated = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
+      expect(updated.devDependencies['oxlint-plugin-react-doctor']).toBe('^0.9.23');
+      expect(updated.devDependencies['eslint-plugin-react-you-might-not-need-an-effect']).toBe('^1.4.0');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces plugin-to-config integrity across .oxlintrc.json and oxlint.config.ts (fail-closed)', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'smoo-oxlint-integrity-'));
+    const errors = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await writeJson(join(root, 'package.json'), {
+        name: '@fixture/app',
+        version: '0.0.0',
+        private: true,
+        workspaces: ['packages/*'],
+        devDependencies: {
+          'oxlint-plugin-react-doctor': '^0.9.23',
+        },
+      });
+      await writeJson(join(root, 'packages/web/package.json'), {
+        name: '@fixture/web',
+        version: '0.0.0',
+        devDependencies: {
+          'eslint-plugin-react-you-might-not-need-an-effect': '^1.4.0',
+        },
+      });
+
+      // Root .oxlintrc.json references an uninstalled plugin + a relative path (allowed).
+      await writeJson(join(root, '.oxlintrc.json'), {
+        jsPlugins: [
+          'oxlint-plugin-react-doctor',
+          { name: 'missing', specifier: 'oxlint-plugin-uninstalled' },
+          './tooling/local.mjs',
+        ],
+      });
+      // Package oxlint.config.ts references installed plugin + uninstalled imported plugin.
+      await writeFile(
+        join(root, 'packages/web/oxlint.config.ts'),
+        [
+          "import installed from 'eslint-plugin-react-you-might-not-need-an-effect';",
+          "import missingPkg from '@acme/uninstalled-plugin/subpath';",
+          'export default { jsPlugins: [installed, missingPkg] };',
+        ].join('\n'),
+      );
+
+      expect(validateAntiSlopTooling(root)).toBe(2);
+      const messages = errors.mock.calls.map((call) => String(call[0]));
+      expect(messages.some((line) => line.includes('oxlint-plugin-uninstalled'))).toBe(true);
+      expect(messages.some((line) => line.includes('@acme/uninstalled-plugin'))).toBe(true);
+      expect(messages.some((line) => line.includes('oxlint-plugin-react-doctor'))).toBe(false);
+      expect(messages.some((line) => line.includes('eslint-plugin-react-you-might-not-need-an-effect'))).toBe(false);
+
+      // Declare both missing plugins and verify clean pass.
+      await writeJson(join(root, 'package.json'), {
+        name: '@fixture/app',
+        version: '0.0.0',
+        private: true,
+        workspaces: ['packages/*'],
+        devDependencies: {
+          'oxlint-plugin-react-doctor': '^0.9.23',
+          'oxlint-plugin-uninstalled': '^1.0.0',
+          '@acme/uninstalled-plugin': '^1.0.0',
+        },
+      });
+      errors.mockClear();
+      expect(validateAntiSlopTooling(root)).toBe(0);
+    } finally {
+      errors.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces the zero-overlap guard when eslint.config.* or bunfig.toml [lint] is active alongside .oxlintrc.json', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'smoo-oxlint-overlap-'));
+    const errors = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await writeJson(join(root, 'package.json'), {
+        name: '@fixture/app',
+        version: '0.0.0',
+        private: true,
+        workspaces: ['packages/*'],
+      });
+      await writeJson(join(root, '.oxlintrc.json'), {
+        categories: { correctness: 'error' },
+        rules: {},
+      });
+
+      // Standalone Oxlint without eslint.config.* or bunfig.toml [lint] is allowed.
+      expect(validateAntiSlopTooling(root)).toBe(0);
+
+      // Adding eslint.config.mjs activates the zero-overlap guard.
+      await writeFile(join(root, 'eslint.config.mjs'), 'export default [];\n');
+      expect(validateAntiSlopTooling(root)).toBe(1);
+      expect(errors.mock.calls.map((call) => String(call[0])).join('\n')).toContain('correctness');
+
+      // Setting all 7 built-in categories to "off" satisfies the guard.
+      await writeJson(join(root, '.oxlintrc.json'), {
+        categories: {
+          correctness: 'off',
+          suspicious: 'off',
+          pedantic: 'off',
+          perf: 'off',
+          style: 'off',
+          restriction: 'off',
+          nursery: 'off',
+        },
+        rules: {},
+      });
+      errors.mockClear();
+      expect(validateAntiSlopTooling(root)).toBe(0);
+
+      // Replacing eslint.config.mjs with bunfig.toml [lint] also enforces the guard.
+      await rm(join(root, 'eslint.config.mjs'));
+      await writeFile(join(root, 'bunfig.toml'), '[lint]\nrules = {}\n');
+      await writeJson(join(root, '.oxlintrc.json'), { rules: {} });
+      expect(validateAntiSlopTooling(root)).toBe(1);
+    } finally {
+      errors.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses test-file any / no-unsafe-* escape hatches in eslint.config.* and bunfig.toml [lint]', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'smoo-test-escape-'));
+    const errors = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await writeJson(join(root, 'package.json'), {
+        name: '@fixture/app',
+        version: '0.0.0',
+        private: true,
+        workspaces: ['packages/*'],
+      });
+      await writeFile(
+        join(root, 'eslint.config.mjs'),
+        `export default [
+  {
+    files: ['**/*.test.ts'],
+    rules: {
+      '@typescript-eslint/no-explicit-any': 'off',
+      '@typescript-eslint/no-unsafe-assignment': 0,
+      '@typescript-eslint/no-unsafe-member-access': ['off'],
+      '@typescript-eslint/no-unused-vars': 'off',
+    },
+  },
+];\n`,
+      );
+      await writeFile(
+        join(root, 'bunfig.toml'),
+        `[lint]
+[[lint.overrides]]
+files = ["*.test.ts"]
+[lint.overrides.rules]
+"no-explicit-any" = "off"
+"no-unsafe-call" = 0
+`,
+      );
+
+      expect(validateAntiSlopTooling(root)).toBe(5);
+      const output = errors.mock.calls.map((call) => String(call[0])).join('\n');
+      expect(output).toContain('@typescript-eslint/no-explicit-any');
+      expect(output).toContain('@typescript-eslint/no-unsafe-assignment');
+      expect(output).toContain('@typescript-eslint/no-unsafe-member-access');
+      expect(output).toContain('no-explicit-any');
+      expect(output).toContain('no-unsafe-call');
+      expect(output).not.toContain('no-unused-vars');
+
+      // Enabling rules as errors (or removing the escape hatch) passes.
+      await writeFile(
+        join(root, 'eslint.config.mjs'),
+        `export default [{ files: ['**/*.test.ts'], rules: { '@typescript-eslint/no-explicit-any': 'error' } }];\n`,
+      );
+      await writeFile(
+        join(root, 'bunfig.toml'),
+        `[lint]\n[[lint.overrides]]\nfiles = ["*.test.ts"]\n[lint.overrides.rules]\n"no-explicit-any" = "error"\n`,
+      );
+      errors.mockClear();
+      expect(validateAntiSlopTooling(root)).toBe(0);
+    } finally {
+      errors.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses "hyperf": false waivers in root or workspace member package.json', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'smoo-hyperf-waiver-'));
+    const errors = spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await writeJson(join(root, 'package.json'), {
+        name: '@fixture/app',
+        version: '0.0.0',
+        private: true,
+        workspaces: ['packages/*'],
+        hyperf: false,
+      });
+      await writeJson(join(root, 'packages/lib/package.json'), {
+        name: '@fixture/lib',
+        version: '0.0.0',
+        hyperf: false,
+      });
+
+      expect(validateAntiSlopTooling(root)).toBe(2);
+      const output = errors.mock.calls.map((call) => String(call[0])).join('\n');
+      expect(output).toContain('package.json');
+      expect(output).toContain('packages/lib/package.json');
+
+      await writeJson(join(root, 'package.json'), {
+        name: '@fixture/app',
+        version: '0.0.0',
+        private: true,
+        workspaces: ['packages/*'],
+      });
+      await writeJson(join(root, 'packages/lib/package.json'), {
+        name: '@fixture/lib',
+        version: '0.0.0',
+        hyperf: true,
+      });
+      errors.mockClear();
+      expect(validateAntiSlopTooling(root)).toBe(0);
+    } finally {
+      errors.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+});
 
 async function currentCliRange(): Promise<string> {
   return `^${registryLatestTags['@smoothbricks/cli']}`;

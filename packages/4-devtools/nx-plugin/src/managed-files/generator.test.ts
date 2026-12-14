@@ -6,11 +6,12 @@ import { join } from 'node:path';
 import { readJson, type Tree, updateJson } from 'nx/src/devkit-exports.js';
 import { createTreeWithEmptyWorkspace } from 'nx/src/devkit-testing-exports.js';
 import { flushChanges, FsTree } from 'nx/src/generators/tree.js';
-import type { PackageJson } from '../workspace-manifest.js';
+import { type PackageJson, REACT_WORKSPACE_PACKAGES, workspaceUsesReact } from '../workspace-manifest.js';
 import type { WorkspaceProjects } from './context.js';
 import { generateManagedFiles } from './generator.js';
 import { INLINE_LOCAL_BEGIN, INLINE_LOCAL_END, LOCAL_SECTION_MARKER } from './managed-content.js';
 import * as managedFormat from './managed-format.js';
+import { OXLINT_BUILT_IN_CATEGORIES, REACT_OXLINT_JS_PLUGINS } from './oxlint-config.js';
 import { renderPublishWorkflowYaml } from './publish-workflow.js';
 import { assertNoManagedConflicts } from './tree.js';
 
@@ -302,5 +303,62 @@ describe('managed-files generator', () => {
 
     expect(tree.exists('patches/nx@24.1.1.patch')).toBe(false);
     expect(tree.exists('patches/ttsc@0.39.3.patch')).toBe(true);
+  });
+
+  it('detects React workspaces across root and member dependency sections', () => {
+    expect(workspaceUsesReact({ name: 'root' }, [{ name: 'lib', dependencies: { typescript: '^6.0.0' } }])).toBe(false);
+    for (const reactPkg of REACT_WORKSPACE_PACKAGES) {
+      expect(workspaceUsesReact({ dependencies: { [reactPkg]: '^1.0.0' } }, [])).toBe(true);
+      expect(workspaceUsesReact({}, [{ devDependencies: { [reactPkg]: '^1.0.0' } }])).toBe(true);
+      expect(workspaceUsesReact({}, [{ peerDependencies: { [reactPkg]: '>=18.0.0' } }])).toBe(true);
+      expect(workspaceUsesReact({}, [{ optionalDependencies: { [reactPkg]: '^1.0.0' } }])).toBe(true);
+    }
+  });
+
+  it('emits managed .oxlintrc.json only for React workspaces and disables built-in categories alongside ESLint or bun lint', async () => {
+    const nonReact = workspace();
+    await generate(nonReact);
+    expect(nonReact.exists('.oxlintrc.json')).toBe(false);
+
+    const reactStandalone = workspace();
+    updateJson<PackageJson>(reactStandalone, 'packages/library/package.json', (pkg) => ({
+      ...pkg,
+      peerDependencies: { react: '>=19.0.0' },
+    }));
+    await generate(reactStandalone);
+    expect(reactStandalone.exists('.oxlintrc.json')).toBe(true);
+    const standaloneParsed = readJson<{
+      categories?: Record<string, string>;
+      jsPlugins?: string[];
+      rules?: Record<string, string>;
+    }>(reactStandalone, '.oxlintrc.json');
+    expect(standaloneParsed.categories).toBeUndefined();
+    expect(standaloneParsed.jsPlugins).toEqual([...REACT_OXLINT_JS_PLUGINS]);
+    expect(standaloneParsed.rules?.['react-doctor/no-derived-state-effect']).toBe('error');
+    expect(standaloneParsed.rules?.['react-you-might-not-need-an-effect/no-derived-state']).toBe('error');
+
+    const reactWithEslint = workspace();
+    reactWithEslint.write('eslint.config.mjs', 'export default [];\n');
+    updateJson<PackageJson>(reactWithEslint, 'packages/library/package.json', (pkg) => ({
+      ...pkg,
+      dependencies: { next: '^15.0.0' },
+    }));
+    await generate(reactWithEslint);
+    const eslintParsed = readJson<{ categories?: Record<string, string> }>(reactWithEslint, '.oxlintrc.json');
+    for (const category of OXLINT_BUILT_IN_CATEGORIES) {
+      expect(eslintParsed.categories?.[category]).toBe('off');
+    }
+
+    const reactWithBunLint = workspace();
+    reactWithBunLint.write('bunfig.toml', '[lint]\nrules = {}\n');
+    updateJson<PackageJson>(reactWithBunLint, 'package.json', (pkg) => ({
+      ...pkg,
+      devDependencies: { expo: '^57.0.0' },
+    }));
+    await generate(reactWithBunLint);
+    const bunLintParsed = readJson<{ categories?: Record<string, string> }>(reactWithBunLint, '.oxlintrc.json');
+    for (const category of OXLINT_BUILT_IN_CATEGORIES) {
+      expect(bunLintParsed.categories?.[category]).toBe('off');
+    }
   });
 });

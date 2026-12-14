@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
 import { createProjectGraphAsync, getProjects, joinPathFragments, readJson, type Tree } from 'nx/src/devkit-exports.js';
 import { renderTypecheckTestFiles, treeSourceListing } from '../typecheck-test-policy.js';
-import type { PackageJson } from '../workspace-manifest.js';
+import { ESLINT_CONFIG_FILES, type PackageJson } from '../workspace-manifest.js';
 import { deriveManagedFileContext, type WorkspaceProjects } from './context.js';
 import { type ManagedFileContext, renderManagedFiles } from './files.js';
 import { formatManagedContent } from './managed-format.js';
+import { hasBunfigLintSection } from './oxlint-config.js';
 import { inspectManagedPaths } from './paths.js';
 import { renderedOnChange } from './render-memo.js';
 import { assertNoManagedConflicts, type FileResult, type ManagedPathInfo, stageManagedFiles } from './tree.js';
@@ -28,9 +29,18 @@ export async function generateManagedFiles(
       const path = joinPathFragments(root, 'package.json');
       return tree.exists(path) ? [readJson<PackageJson>(tree, path)] : [];
     });
+  const hasEslintConfig =
+    ESLINT_CONFIG_FILES.some((name) => tree.exists(name)) || hasBunfigLintSection(tree.read('bunfig.toml', 'utf8'));
   return generateManagedFilesForContext(
     tree,
-    deriveManagedFileContext(manifest, packages, projects, tree.exists('bun.lock'), tree.read('.npmrc', 'utf8') ?? ''),
+    deriveManagedFileContext(
+      manifest,
+      packages,
+      projects,
+      tree.exists('bun.lock'),
+      tree.read('.npmrc', 'utf8') ?? '',
+      hasEslintConfig,
+    ),
     pathInfo,
   );
 }

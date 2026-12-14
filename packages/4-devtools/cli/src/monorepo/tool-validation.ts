@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 
 import { dirname, join } from 'node:path';
 import { managedAssetsRoot } from '@smoothbricks/nx-plugin/managed-assets';
 import { managedTtscPatch } from '@smoothbricks/nx-plugin/managed-files/files';
+import { workspaceUsesReact } from '@smoothbricks/nx-plugin/workspace-manifest';
 import typia from 'typia';
 import { cliPackageVersion, isSmoothBricksCodebasePackageName } from '../lib/cli-package.js';
 import {
@@ -14,7 +15,10 @@ import {
   writeJsonObject,
 } from '../lib/json.js';
 import { describeRemoteHttpTimeout, remoteRequest } from '../lib/remote-http.js';
-import { type PackageJson, readPackageJsonObject } from '../lib/workspace.js';
+import { getWorkspacePackageManifests, type PackageJson, readPackageJsonObject } from '../lib/workspace.js';
+import { validateAntiSlopTooling } from './anti-slop-validation.js';
+
+export { validateAntiSlopTooling } from './anti-slop-validation.js';
 
 interface RequiredDependency {
   name: string;
@@ -89,6 +93,16 @@ const rootDevDependencies: RequiredDependency[] = [
   { name: '@typescript/native', fallbackVersion: 'npm:typescript@^7.0.2' },
 ];
 
+const reactRootDevDependencies: RequiredDependency[] = [
+  { name: 'oxlint-plugin-react-doctor', fallbackVersion: '^0.9.23', minimumVersion: '0.9.0', prefix: '^' },
+  {
+    name: 'eslint-plugin-react-you-might-not-need-an-effect',
+    fallbackVersion: '^1.4.0',
+    minimumVersion: '1.4.0',
+    prefix: '^',
+  },
+];
+
 const cliPackageName = '@smoothbricks/cli';
 
 // Go, Node and Bun are deliberately absent: ./devenv.smoo.nix supplies them, and
@@ -160,21 +174,27 @@ export function applyCliPinnedPackageDefaults(root: string): boolean {
 export function validateToolConfig(root: string): number {
   const context = readToolContext(root);
   return (
-    validateRootDevDependencies(context.policy, context.rootPackage) +
+    validateRootDevDependencies(context.policy, context.rootPackage, root) +
     validateCliPinnedPackages(root) +
     validateTtscPatch(root, context.rootPackage) +
     validateTtscCowshedCache(root) +
     validateToolingPackage(root, context.policy) +
     validateToolingWorkspace(context.rootPackage) +
-    validateDevenvPackages(root)
+    validateDevenvPackages(root) +
+    validateAntiSlopTooling(root)
   );
 }
 
-function requiredRootDevDependencies(pkg: PackageJson): RequiredDependency[] {
-  if (pkg.smoo?.taskRunner === 'external') {
-    return rootDevDependencies.filter((dep) => dep.name !== 'nx' && dep.name !== '@nx/js');
+function requiredRootDevDependencies(root: string | undefined, pkg: PackageJson): RequiredDependency[] {
+  const base =
+    pkg.smoo?.taskRunner === 'external'
+      ? rootDevDependencies.filter((dep) => dep.name !== 'nx' && dep.name !== '@nx/js')
+      : rootDevDependencies;
+  const memberManifests = root !== undefined ? getWorkspacePackageManifests(root).map((entry) => entry.json) : [];
+  if (!workspaceUsesReact(pkg, memberManifests)) {
+    return base;
   }
-  return rootDevDependencies;
+  return [...base, ...reactRootDevDependencies];
 }
 
 export async function applyRootDevDependencyDefaults(root: string, context: ToolContext): Promise<void> {
@@ -184,7 +204,7 @@ export async function applyRootDevDependencyDefaults(root: string, context: Tool
   }
   let changed = false;
   const devDependencies = ensureDependencyMap(pkg, 'devDependencies');
-  for (const dependency of requiredRootDevDependencies(pkg)) {
+  for (const dependency of requiredRootDevDependencies(root, pkg)) {
     const current = dependencyVersion(pkg, 'devDependencies', devDependencies, dependency.name)?.version;
     if (current === undefined || !satisfiesDependencyPolicy(context.policy, current, dependency)) {
       const version = await resolveDependencyVersion(context.policy, dependency);
@@ -215,7 +235,7 @@ async function applyRootPackageToolDefaults(root: string, context: ToolContext):
   let dependencyChanged = false;
   let workspaceChanged = false;
   const devDependencies = ensureDependencyMap(pkg, 'devDependencies');
-  for (const dependency of requiredRootDevDependencies(pkg)) {
+  for (const dependency of requiredRootDevDependencies(root, pkg)) {
     const current = dependencyVersion(pkg, 'devDependencies', devDependencies, dependency.name)?.version;
     if (current === undefined || !satisfiesDependencyPolicy(context.policy, current, dependency)) {
       const version = await resolveDependencyVersion(context.policy, dependency);
@@ -315,7 +335,11 @@ export function applyDevenvPackageDefaults(root: string): void {
   }
 }
 
-export function validateRootDevDependencies(policy: ToolPolicy, rootPackage: PackageJson | null): number {
+export function validateRootDevDependencies(
+  policy: ToolPolicy,
+  rootPackage: PackageJson | null,
+  root?: string,
+): number {
   const pkg = rootPackage;
   if (!pkg) {
     console.error('package.json not found or invalid');
@@ -323,7 +347,7 @@ export function validateRootDevDependencies(policy: ToolPolicy, rootPackage: Pac
   }
   const devDependencies = pkg.devDependencies;
   let failures = 0;
-  for (const dependency of requiredRootDevDependencies(pkg)) {
+  for (const dependency of requiredRootDevDependencies(root, pkg)) {
     const declared = dependencyVersion(pkg, 'devDependencies', devDependencies, dependency.name);
     if (declared === undefined) {
       console.error(`package.json devDependencies.${dependency.name} must be defined`);

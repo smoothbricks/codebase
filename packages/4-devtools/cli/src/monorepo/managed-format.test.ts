@@ -45,6 +45,8 @@ const context = (overrides: Partial<ManagedFileContext> = {}): ManagedFileContex
   hasProductionPushDeployTargets: false,
   hasBrowserTestTargets: false,
   hasE2eDeploymentTargets: false,
+  hasReact: false,
+  hasEslintConfig: false,
   ciPushBranches: ['main'],
   ciRunsOn: 'ubuntu-latest',
   macosRunsOn: 'macos-latest',

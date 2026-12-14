@@ -308,6 +308,12 @@
       "import": "./dist/managed-files/private-npm-policy.js",
       "default": "./dist/managed-files/private-npm-policy.js"
     },
+    "./managed-files/oxlint-config": {
+      "types": "./dist/managed-files/oxlint-config.d.ts",
+      "development": "./src/managed-files/oxlint-config.ts",
+      "import": "./dist/managed-files/oxlint-config.js",
+      "default": "./dist/managed-files/oxlint-config.js"
+    },
     "./cargo-lock-slice": {
       "types": "./dist/cargo-lock-slice.d.ts",
       "development": "./src/cargo-lock-slice.ts",

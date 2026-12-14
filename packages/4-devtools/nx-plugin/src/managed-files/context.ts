@@ -11,6 +11,7 @@ import {
   type PackageJson,
   type PackageSmooGithub,
   workspacePackagePatterns,
+  workspaceUsesReact,
 } from '../workspace-manifest.js';
 import { isPublishablePackage, repositoryInfo } from '../workspace-package-policy.js';
 import type { CiCrossTestArchive, CiGoCrossTestManifest } from './ci-workflow.js';
@@ -30,6 +31,7 @@ export function deriveManagedFileContext(
   nxProjects: WorkspaceProjects,
   hasBunLock: boolean,
   npmrc: string,
+  hasEslintConfig = false,
 ): ManagedFileContext {
   const rootRepository = repositoryInfo(manifest);
   const github = manifest?.smoo?.github;
@@ -78,6 +80,8 @@ export function deriveManagedFileContext(
     hasBrowserTestTargets: hasExactTargetForTest(targetNames, 'test-browser'),
     hasE2eDeploymentTargets: hasExactTargetForTest(targetNames, 'e2e-deployment'),
     hasProductionPushDeployTargets: anyProjectHasTagForTest(nxProjects, PRODUCTION_PUSH_DEPLOY_TAG),
+    hasReact: workspaceUsesReact(manifest, packages),
+    hasEslintConfig,
     stagingDeployProvider: stagingDeploy.provider,
     productionDeployProvider: productionDeploy.provider,
     ciPushBranches: ciPushBranches(github),
