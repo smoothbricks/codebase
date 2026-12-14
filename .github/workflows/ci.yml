@@ -90,15 +90,49 @@ jobs:
         run: smoo github-ci nx-smart --target test --name "Unit Tests" --step 8
 
       # Step 9
-      - name: 🌐 Browser Tests
-        run: smoo github-ci nx-smart --target test-browser --name "Browser Tests" --step 9
+      - name: Check cross-platform toolchain prerequisites
+        working-directory: .
+        run: |
+          set -euo pipefail
+          test "$(uname -s)" = Linux && test -f tooling/direnv/devenv.smoo.nix
 
       # Step 10
+      - name: 🍎 Cross-build macOS arm64 verification outputs
+        run:
+          smoo github-ci nx-run-many --targets build --collect-outputs "${{ runner.temp }}/ci-macos-verify/build" &&
+          smoo github-ci nx-run-many --targets "*-arm64-macos" --configuration production --collect-outputs "${{
+          runner.temp }}/ci-macos-verify/macos"
+
+      # Step 11
+      - name: 📋 Plan macOS verification manifest
+        working-directory: .
+        run:
+          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target
+          aarch64-apple-darwin --source-sha "${{ github.sha }}" --output "${{ runner.temp
+          }}/ci-macos-verify/platform-test-manifest.json" --stage-runner "${{ runner.temp
+          }}/ci-macos-verify/platform-test-runner.mjs"
+
+      # Step 12
+      - name: 📤 Upload macOS verification outputs
+        if: success()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: ci-macos-verify-${{ github.run_id }}
+          path: ${{ runner.temp }}/ci-macos-verify
+          if-no-files-found: error
+          retention-days: 1
+          include-hidden-files: true
+
+      # Step 13
+      - name: 🌐 Browser Tests
+        run: smoo github-ci nx-smart --target test-browser --name "Browser Tests" --step 13
+
+      # Step 14
       - name: 🩺 Check monorepo policies and managed-file drift
         id: managed-drift
         run: smoo monorepo check --warn
 
-      # Step 11
+      # Step 15
       - name: 🔁 Dispatch managed-file drift healing
         if: >-
           ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}',
@@ -106,7 +140,7 @@ jobs:
           steps.managed-drift.outputs.drifted != '0' }}
         run: smoo github-ci dispatch-workflow --workflow managed-files.yml --ref "$GITHUB_REF_NAME"
 
-      # Step 12
+      # Step 16
       # Nx's database cache needs artifact files and .nx/workspace-data DB
       # metadata restored together; GitHub Actions cache is only the archive
       # transport. Save runs only after prior required steps succeed on the default
@@ -128,7 +162,7 @@ jobs:
             .nx/workspace-data/*.db*
           key: ${{ runner.os }}-${{ runner.arch }}-nx-db-v1-${{ github.sha }}
 
-      # Step 13
+      # Step 17
       - name: 📎 Upload trace DBs
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -144,10 +178,70 @@ jobs:
 
       # --- Cleanup ------------------------------------------------------------
 
-      # Step 14
+      # Step 18
       - name: 🧹 Cleanup and cache Nix/devenv
         # always() still saves after a red job. Nix NAR is ephemeral-only;
         # devenv eval-cache also saves on host-nix when setup missed.
+        if: always()
+        uses: ./.github/actions/save-nix-devenv
+        with:
+          devenv-cache-hit: ${{ steps.setup.outputs.devenv-cache-hit }}
+
+  macos-verify:
+    name: Verify macOS (arm64)
+    needs: main
+    runs-on: macos-latest
+    timeout-minutes: 30
+    if: ${{ needs.main.result == 'success' }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
+      NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: ${{ vars.NX_REMOTE_CACHE_SERVER }}
+    steps:
+      # Step 1: GitHub adds "Set up job" automatically
+      # Step 2
+      - name: 📥 Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      # Step 3
+      - name: 🧱 Setup Nix test runtime
+        id: setup
+        uses: ./.github/actions/setup-devenv
+        with:
+          test-runtime-only: true
+          cache-scope: macos-verify
+
+      # Step 4
+      - name: 📥 Download macOS verification outputs
+        if: success()
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: ci-macos-verify-${{ github.run_id }}
+          path: ${{ runner.temp }}/ci-macos-verify
+
+      # Step 5
+      - name: 📦 Apply macOS verification outputs
+        working-directory: .
+        run: |
+          set -euo pipefail
+          if [ -f "${{ runner.temp }}/ci-macos-verify/platform-test-runner.mjs" ] && [ -f "${{ runner.temp }}/ci-macos-verify/platform-test-manifest.json" ]; then
+            node "${{ runner.temp }}/ci-macos-verify/platform-test-runner.mjs" apply --source-sha "${{ github.sha }}" "${{ runner.temp }}/ci-macos-verify/build" "${{ runner.temp }}/ci-macos-verify/macos"
+          fi
+
+      # Step 6
+      - name: 🧪 Verify macOS binaries and platform tests
+        working-directory: .
+        run: |
+          set -euo pipefail
+          if [ -f "${{ runner.temp }}/ci-macos-verify/platform-test-runner.mjs" ] && [ -f "${{ runner.temp }}/ci-macos-verify/platform-test-manifest.json" ]; then
+            bun "${{ runner.temp }}/ci-macos-verify/platform-test-runner.mjs" run --manifest "${{ runner.temp }}/ci-macos-verify/platform-test-manifest.json"
+          fi
+
+      # Step 7
+      - name: 🧹 Cleanup and cache Nix/devenv
         if: always()
         uses: ./.github/actions/save-nix-devenv
         with:

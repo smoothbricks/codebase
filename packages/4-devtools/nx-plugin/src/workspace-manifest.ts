@@ -76,9 +76,10 @@ export interface PackageSmooGithub {
     /** Toolchain environment on the Linux foreign-platform producer, such as an SDK path. */
     env?: StringMap;
     /**
-     * When true, publish.yml adds a lightweight macos-verify job after Linux cross-compilation
-     * that boots only outputs.testRuntimeProfile (zero compilers) and runs
-     * @smoothbricks/nx-plugin/platform-test-runner before publish-on-linux publishes.
+     * Controls the lightweight macos-verify job (outputs.testRuntimeProfile, zero compilers)
+     * paired with Linux cross-compilation in both ci.yml and publish.yml. When omitted, smoo
+     * auto-detects cross-buildable macOS targets from the workspace graph and enables it;
+     * set to false to opt out explicitly.
      */
     macosVerify?: boolean;
   };

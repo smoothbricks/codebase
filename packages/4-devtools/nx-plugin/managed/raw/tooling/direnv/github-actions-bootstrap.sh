@@ -293,9 +293,9 @@ build_test_runtime() {
     echo "build-test-runtime: failed to resolve outputs.testRuntimeProfile from devenv build" >&2
     exit 1
   fi
-  export PATH="$profile_path/bin:$PATH"
+  export PATH="$repo_root/tooling:$repo_root/node_modules/.bin:$profile_path/bin:$PATH"
   if [ -n "${GITHUB_PATH:-}" ]; then
-    printf '%s\n' "$profile_path/bin" >> "$GITHUB_PATH"
+    printf '%s\n%s\n%s\n' "$profile_path/bin" "$repo_root/node_modules/.bin" "$repo_root/tooling" >> "$GITHUB_PATH"
   fi
   if [ -n "$env_json_path" ] && [ -r "$env_json_path" ] && [ -n "${GITHUB_ENV:-}" ]; then
     while IFS= read -r kv; do

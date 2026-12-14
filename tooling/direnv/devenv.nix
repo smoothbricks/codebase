@@ -62,7 +62,7 @@ in {
       # Pinned SmoothBricks scriptc fork (provides `scriptc` with wasm32-wasi & --keep-exports).
       (
         if pkgs.stdenv.hostPlatform.isLinux
-        then inputs.scriptc.packages.${pkgs.stdenv.hostPlatform.system}.scriptc-linux-musl
+        then inputs.scriptc.packages.${pkgs.stdenv.hostPlatform.system}.scriptc-cross
         else inputs.scriptc.packages.${pkgs.stdenv.hostPlatform.system}.default
       )
       # Go comes from ./devenv.smoo.nix (languages.go), one version for every

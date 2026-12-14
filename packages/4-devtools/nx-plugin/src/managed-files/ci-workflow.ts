@@ -7,6 +7,7 @@ import {
   cargoCrossTestTargetName,
 } from '../cross-check-policy.js';
 import { PRODUCTION_PUSH_DEPLOY_TAG } from '../deploy-policy.js';
+import { MACOS_PLATFORM_TARGET_GLOBS } from '../platform-targets.js';
 import type {
   LiteralCacheOrigin,
   NonEmptyArray,
@@ -69,6 +70,9 @@ export enum CiWorkflowStepKind {
   UploadCrossTestArchives = 'upload-cross-test-archives',
   DownloadCrossTestArchives = 'download-cross-test-archives',
   CrossTests = 'cross-tests',
+  MacosVerifyBuild = 'macos-verify-build',
+  MacosVerifyPlan = 'macos-verify-plan',
+  UploadMacosVerifyOutputs = 'upload-macos-verify-outputs',
   ManagedFilesCheck = 'managed-files-check',
   ManagedFilesDispatch = 'managed-files-dispatch',
   Deploy = 'deploy',
@@ -173,6 +177,13 @@ export interface CiWorkflowDefinitionOptions extends DeployStepSecretConfig {
    */
   crossTestArchives?: readonly CiCrossTestArchive[];
   /**
+   * Platform target globs present in the workspace graph (e.g. `['*-macos', '*-linux']`).
+   * Paired with `platformProducer.kind === 'linux-cross'`, any macOS target glob auto-enables
+   * Linux cross-build + lightweight `test-runtime-only: true` `macos-verify` unless
+   * `platformProducer.macosVerify === false`.
+   */
+  platformTargetGlobs?: readonly string[];
+  /**
    * macOS runner labels for the darwin execution job
    * (`smoo.github.macosRunsOn`, the same labels the publish workflow's macOS
    * legs use). Default macos-latest.
@@ -222,13 +233,15 @@ export function defineCiWorkflow(options: CiWorkflowDefinitionOptions): CiWorkfl
     { kind: CiWorkflowStepKind.Lint, name: '🔍 Lint' },
     { kind: CiWorkflowStepKind.UnitTests, name: '🧪 Unit Tests' },
   );
-  if (options.crossTestArchives?.length) {
-    if (options.platformProducer !== undefined) {
-      steps.push({
-        kind: CiWorkflowStepKind.CrossToolchainPreflight,
-        name: 'Check cross-platform toolchain prerequisites',
-      });
-    }
+  const hasCrossArchives = Boolean(options.crossTestArchives?.length);
+  const hasMacosVerify = hasCiLinuxCrossMacosVerify(options);
+  if ((hasCrossArchives || hasMacosVerify) && options.platformProducer !== undefined) {
+    steps.push({
+      kind: CiWorkflowStepKind.CrossToolchainPreflight,
+      name: 'Check cross-platform toolchain prerequisites',
+    });
+  }
+  if (hasCrossArchives) {
     steps.push({ kind: CiWorkflowStepKind.CrossTestArchives, name: '🎯 Build cross-target test archives' });
     // The artifact has exactly one consumer, the execution job below. A triple
     // with no native runner here is already proved by the build above, so
@@ -238,6 +251,13 @@ export function defineCiWorkflow(options: CiWorkflowDefinitionOptions): CiWorkfl
     if (darwinCrossTestArchives(options).length > 0) {
       steps.push({ kind: CiWorkflowStepKind.UploadCrossTestArchives, name: '📤 Upload cross-target test archives' });
     }
+  }
+  if (hasMacosVerify) {
+    steps.push(
+      { kind: CiWorkflowStepKind.MacosVerifyBuild, name: '🍎 Cross-build macOS arm64 verification outputs' },
+      { kind: CiWorkflowStepKind.MacosVerifyPlan, name: '📋 Plan macOS verification manifest' },
+      { kind: CiWorkflowStepKind.UploadMacosVerifyOutputs, name: '📤 Upload macOS verification outputs' },
+    );
   }
   if (options.browserTests) {
     steps.push({ kind: CiWorkflowStepKind.BrowserTests, name: '🌐 Browser Tests' });
@@ -278,6 +298,7 @@ export function renderCiWorkflowYaml(options: CiWorkflowDefinitionOptions): stri
     renderCiWorkflowHeader(options),
     renderCiWorkflowSteps(steps, options),
     renderCrossTestExecutionJob(options),
+    renderCiMacosVerifyJob(options),
     renderE2eDeploymentJob(options),
     renderProductionDeployJob(options),
   ].join('');
@@ -519,6 +540,29 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
         `      - name: ${step.name}`,
         `        run: smoo github-ci nx-run-many --targets "${darwinCrossTestTargetNames(options).join(',')}"`,
       ];
+    case CiWorkflowStepKind.MacosVerifyBuild:
+      return [
+        `      - name: ${step.name}`,
+        ...platformProducerStepEnvLines(options),
+        '        run:',
+        `          smoo github-ci nx-run-many --targets build --collect-outputs "${githubExpression('runner.temp')}/ci-macos-verify/build" &&`,
+        `          smoo github-ci nx-run-many --targets "*-arm64-macos" --configuration production --collect-outputs "${githubExpression('runner.temp')}/ci-macos-verify/macos"`,
+      ];
+    case CiWorkflowStepKind.MacosVerifyPlan:
+      return [
+        `      - name: ${step.name}`,
+        '        working-directory: .',
+        '        run:',
+        `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}" --output "${githubExpression('runner.temp')}/ci-macos-verify/platform-test-manifest.json" --stage-runner "${githubExpression('runner.temp')}/ci-macos-verify/platform-test-runner.mjs"`,
+      ];
+    case CiWorkflowStepKind.UploadMacosVerifyOutputs:
+      return artifactStepLines(options.actionsProvider, step.name, 'upload', [
+        `name: ci-macos-verify-${githubExpression('github.run_id')}`,
+        `path: ${githubExpression('runner.temp')}/ci-macos-verify`,
+        'if-no-files-found: error',
+        'retention-days: 1',
+        'include-hidden-files: true',
+      ]);
     case CiWorkflowStepKind.ManagedFilesCheck:
       // Runs on every event, pull requests included: the package policies fail the job, since
       // nothing heals them, while --warn keeps managed-file drift non-blocking and publishes the
@@ -1514,6 +1558,87 @@ function crossTestArchiveDirectory(options: CiWorkflowDefinitionOptions): string
   }
   const [directory] = [...directories];
   return (directory ?? './').replace(/\/$/, '');
+}
+
+function hasCiLinuxCrossMacosVerify(options: CiWorkflowDefinitionOptions): boolean {
+  return (
+    options.platformProducer?.kind === 'linux-cross' &&
+    MACOS_PLATFORM_TARGET_GLOBS.some((glob) => options.platformTargetGlobs?.includes(glob) === true) &&
+    options.platformProducer.macosVerify !== false
+  );
+}
+
+/**
+ * Lightweight zero-compiler macOS verification job for CI when a repository declares
+ * `platformProducer.kind === 'linux-cross'` and owns cross-buildable macOS targets.
+ * Boots only `outputs.testRuntimeProfile` (`test-runtime-only: true`), applies the
+ * Linux-built outputs through the staged standalone runner (zero Nx), and runs Mach-O
+ * checks plus native macOS test suites on Apple Silicon.
+ */
+function renderCiMacosVerifyJob(options: CiWorkflowDefinitionOptions): string {
+  if (!hasCiLinuxCrossMacosVerify(options)) return '';
+  const runId = githubExpression('github.run_id');
+  const temp = githubExpression('runner.temp');
+  const artifactDir = `${temp}/ci-macos-verify`;
+  const runner = `${artifactDir}/platform-test-runner.mjs`;
+  const manifest = `${artifactDir}/platform-test-manifest.json`;
+  return `
+  macos-verify:
+    name: Verify macOS (arm64)
+    needs: main
+${options.macosRunsOn === undefined ? '    runs-on: macos-latest' : renderRunsOnLine(options.macosRunsOn)}
+    timeout-minutes: ${CROSS_TEST_JOB_TIMEOUT_MINUTES}
+    if: ${githubExpression("needs.main.result == 'success'")}
+    env:
+      GH_TOKEN: ${githubExpression('github.token')}
+${remoteCacheJobEnvLines(options.remoteCache, 'public')}${privateNpmReadTokenJobEnv(options)}    steps:
+      # Step 1: GitHub adds "Set up job" automatically
+      # Step 2
+      - name: 📥 Checkout
+        uses: ${githubActionPins.checkout.ref} # ${githubActionPins.checkout.version}
+        with:
+          ref: ${githubExpression('github.sha')}
+          persist-credentials: false
+
+      # Step 3
+      - name: 🧱 Setup Nix test runtime
+        id: setup
+        uses: ./.github/actions/setup-devenv
+        with:
+          test-runtime-only: true
+          cache-scope: macos-verify
+
+      # Step 4
+${artifactStepLines(options.actionsProvider, '📥 Download macOS verification outputs', 'download', [
+  `name: ci-macos-verify-${runId}`,
+  `path: ${artifactDir}`,
+]).join('\n')}
+
+      # Step 5
+      - name: 📦 Apply macOS verification outputs
+        working-directory: .
+        run: |
+          set -euo pipefail
+          if [ -f "${runner}" ] && [ -f "${manifest}" ]; then
+            node "${runner}" apply --source-sha "${githubExpression('github.sha')}" "${artifactDir}/build" "${artifactDir}/macos"
+          fi
+
+      # Step 6
+      - name: 🧪 Verify macOS binaries and platform tests
+        working-directory: .
+        run: |
+          set -euo pipefail
+          if [ -f "${runner}" ] && [ -f "${manifest}" ]; then
+            bun "${runner}" run --manifest "${manifest}"
+          fi
+
+      # Step 7
+      - name: 🧹 Cleanup and cache Nix/devenv
+        if: always()
+        uses: ./.github/actions/save-nix-devenv
+        with:
+          devenv-cache-hit: ${githubExpression('steps.setup.outputs.devenv-cache-hit')}
+`;
 }
 
 function renderE2eDeploymentJob(options: CiWorkflowDefinitionOptions): string {

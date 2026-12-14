@@ -402,6 +402,7 @@ function getManagedContent(file: ManagedFileDescriptor, context: ManagedFileCont
         e2eSecrets: context.ciE2eSecrets,
         productionOnPush: context.hasProductionPushDeployTargets,
         crossTestArchives: context.crossTestArchives,
+        platformTargetGlobs: context.platformTargetGlobs,
         macosRunsOn: context.macosRunsOn,
         platformProducer: context.platformProducer,
       });

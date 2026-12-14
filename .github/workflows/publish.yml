@@ -65,195 +65,6 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-          # No remote is read or written from this job: the clone is complete and the
-          # candidate commit leaves only as the transferred bundle.
-          persist-credentials: false
-
-      # Step 3. Composite action internals do not affect top-level job step
-      # anchors; update these comments if top-level steps move.
-      - name: 🧱 Setup Nix/devenv
-        id: setup
-        uses: ./.github/actions/setup-devenv
-        with:
-          records-workflow: CI
-          records-job: main
-
-      # Step 4
-      - name: 🤖 Configure release author
-        run:
-          git config user.name "github-actions[bot]" && git config user.email
-          "41898282+github-actions[bot]@users.noreply.github.com"
-
-      # Step 5
-      - name: 🏗️ Build smoo Nx version actions
-        # Nx Release loads @smoothbricks/nx-plugin/version-actions through the
-        # export map in its own node process, and versioning runs before the
-        # build phase, so the hook must exist in dist first. Downstream
-        # consumers install the published package and skip this bootstrap.
-        #
-        # `nx` cannot do it: the project graph loads this very plugin, so
-        # `nx build nx-plugin` deadlocks on the executor it is building.
-        # ttsc needs only the package tsconfig -- the bootstrap the shell entry
-        # runs (tooling/direnv/enter-shell.ts) -- and emits as the typescript-emit
-        # executor does (EMIT_OVERRIDES), so dist holds no build info.
-        working-directory: packages/4-devtools/nx-plugin
-        run: bun ../../../tooling/ttsc-emit.ts
-
-      # Step 6
-      - name: 🧭 Plan release
-        id: plan
-        env:
-          SMOO_RELEASE_PROJECTS: ${{ inputs.projects }}
-        run:
-          smoo release version --bump "${{ inputs.bump }}" --projects "$SMOO_RELEASE_PROJECTS" --dry-run "true"
-          --github-output "$GITHUB_OUTPUT"
-
-      # --- Validation ---------------------------------------------------------
-
-      # Release validation intentionally does not restore persisted Nx task
-      # cache. Nx may reuse tasks produced earlier in this same job, but publish
-      # never relies on task outputs restored from CI cache. version runs before
-      # validation so the commit completed below is the commit that was checked.
-
-      # Step 7
-      - name: ✅ Check managed monorepo files (${{ steps.plan.outputs.mode }})
-        if: steps.plan.outputs.mode != 'none'
-        run: smoo monorepo check --warn
-
-      # Step 8
-      - name: 🔍 Lint (${{ steps.plan.outputs.mode }})
-        if: steps.plan.outputs.mode != 'none'
-        run: smoo github-ci nx-run-many --targets lint --projects "${{ steps.plan.outputs.projects }}"
-
-      # Step 9
-      - name: 🧪 Unit Tests (${{ steps.plan.outputs.mode }})
-        if: steps.plan.outputs.mode != 'none'
-        run: smoo github-ci nx-run-many --targets test --projects "${{ steps.plan.outputs.projects }}"
-
-      # Step 10
-      - name: 🔢 Version release
-        id: version
-        env:
-          SMOO_RELEASE_PROJECTS: ${{ inputs.projects }}
-        run:
-          smoo release version --bump "${{ inputs.bump }}" --projects "$SMOO_RELEASE_PROJECTS" --dry-run "${{
-          inputs.dry_run }}" --github-output "$GITHUB_OUTPUT"
-
-      # Step 11
-      - name: 🔒 Capture candidate release SHA
-        id: release-state
-        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
-
-      # Step 12
-      - name: 🔨 Build (${{ steps.version.outputs.mode }})
-        if: steps.version.outputs.mode != 'none'
-        run:
-          smoo github-ci nx-run-many --targets build --projects "${{ steps.version.outputs.projects }}" --configuration
-          production --collect-outputs "${{ runner.temp }}/release-build-outputs"
-
-      # Step 13
-      - name: 🐧 Build supplemental Linux targets
-        if: steps.version.outputs.mode != 'none'
-        run:
-          smoo github-ci nx-run-many --targets "*-linux" --projects "${{ steps.version.outputs.projects }}"
-          --configuration production --collect-outputs "${{ runner.temp }}/linux-platform-outputs"
-
-      # Step 14
-      - name: 📎 Upload trace DBs
-        if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: trace-results-${{ github.run_id }}
-          path: packages/**/.cache/lmao/trace-results.db*
-          if-no-files-found: ignore
-          retention-days: 14
-          include-hidden-files: true
-
-      # Step 15
-      - name: ✅ Validate monorepo config (${{ steps.version.outputs.mode }})
-        if: steps.version.outputs.mode != 'none'
-        run: smoo monorepo validate --projects "${{ steps.version.outputs.projects }}" --repairs-pending
-
-      # --- Candidate transfer --------------------------------------------------
-
-      # Step 16
-      - name: 📦 Bundle validated release state
-        run:
-          mkdir -p "${{ runner.temp }}/publish-release-state" && git bundle create "${{ runner.temp
-          }}/publish-release-state/release-state.bundle" HEAD --tags && git rev-parse HEAD > "${{ runner.temp
-          }}/publish-release-state/release-head"
-
-      # Step 17
-      - name: 📤 Upload validated release state
-        if: success()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: publish-release-state-${{ github.run_id }}
-          path: ${{ runner.temp }}/publish-release-state
-          if-no-files-found: error
-          retention-days: 1
-
-      # Step 18
-      - name: 📤 Upload validated build outputs
-        if: steps.version.outputs.mode != 'none'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: publish-release-outputs-${{ github.run_id }}
-          path: ${{ runner.temp }}/release-build-outputs
-          if-no-files-found: error
-          retention-days: 1
-          include-hidden-files: true
-
-      # Step 19
-      - name: 📤 Upload supplemental Linux outputs
-        if: steps.version.outputs.mode != 'none'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: publish-linux-outputs-${{ github.run_id }}
-          path: ${{ runner.temp }}/linux-platform-outputs
-          if-no-files-found: error
-          retention-days: 1
-          include-hidden-files: true
-
-      # --- Cleanup ------------------------------------------------------------
-
-      # Step 20
-      - name: 🧹 Cleanup and cache Nix/devenv
-        # success() is default; always() still saves GH Nix cache after a red job.
-        if: always()
-        uses: ./.github/actions/save-nix-devenv
-        with:
-          devenv-cache-hit: ${{ steps.setup.outputs.devenv-cache-hit }}
-
-  cross-platform:
-    runs-on:
-      ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
-      fromJSON('["nixos-latest-x64","self-hosted"]') || 'ubuntu-latest' }}
-    timeout-minutes: 90
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      LMAO_GIT_REVISION: ${{ github.sha }}
-      GH_TOKEN: ${{ github.token }}
-      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
-      NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: ${{ vars.NX_REMOTE_CACHE_SERVER }}
-      MBX_REMOTE_URL: http://127.0.0.1:8766
-      MBX_REMOTE_NAMESPACE: smoothbricks
-      # prettier-ignore
-      MBX_REMOTE_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.MBX_REMOTE_TOKEN || secrets.MBX_REMOTE_READ_TOKEN }}
-      # prettier-ignore
-      MBX_REMOTE_TRUST_WRITES: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
-    steps:
-      # --- Setup --------------------------------------------------------------
-
-      # Step 1: GitHub adds "Set up job" automatically
-      # Step 2
-      - name: 📥 Checkout dispatch commit
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
           # build-platform-outputs fetches the release branch and tags from origin
           # (packages/4-devtools/cli/src/release/index.ts:335). This job pushes nothing, but a private origin refuses
           # that fetch without the checkout credential, so it stays persisted.
@@ -276,6 +87,12 @@ jobs:
           records-job: main
 
       # Step 5
+      - name: 🤖 Configure release author
+        run:
+          git config user.name "github-actions[bot]" && git config user.email
+          "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # Step 6
       - name: 🏗️ Build smoo Nx version actions
         # Nx Release loads @smoothbricks/nx-plugin/version-actions through the
         # export map in its own node process, and versioning runs before the
@@ -290,13 +107,38 @@ jobs:
         working-directory: packages/4-devtools/nx-plugin
         run: bun ../../../tooling/ttsc-emit.ts
 
-      # Step 6
-      - name: 🤖 Configure release author
-        run:
-          git config user.name "github-actions[bot]" && git config user.email
-          "41898282+github-actions[bot]@users.noreply.github.com"
-
       # Step 7
+      - name: 🧭 Plan release
+        id: plan
+        env:
+          SMOO_RELEASE_PROJECTS: ${{ inputs.projects }}
+        run:
+          smoo release version --bump "${{ inputs.bump }}" --projects "$SMOO_RELEASE_PROJECTS" --dry-run "true"
+          --github-output "$GITHUB_OUTPUT"
+
+      # --- Validation ---------------------------------------------------------
+
+      # Release validation intentionally does not restore persisted Nx task
+      # cache. Nx may reuse tasks produced earlier in this same job, but publish
+      # never relies on task outputs restored from CI cache. version runs before
+      # validation so the commit completed below is the commit that was checked.
+
+      # Step 8
+      - name: ✅ Check managed monorepo files (${{ steps.plan.outputs.mode }})
+        if: steps.plan.outputs.mode != 'none'
+        run: smoo monorepo check --warn
+
+      # Step 9
+      - name: 🔍 Lint (${{ steps.plan.outputs.mode }})
+        if: steps.plan.outputs.mode != 'none'
+        run: smoo github-ci nx-run-many --targets lint --projects "${{ steps.plan.outputs.projects }}"
+
+      # Step 10
+      - name: 🧪 Unit Tests (${{ steps.plan.outputs.mode }})
+        if: steps.plan.outputs.mode != 'none'
+        run: smoo github-ci nx-run-many --targets test --projects "${{ steps.plan.outputs.projects }}"
+
+      # Step 11
       - name: 🔢 Version release
         id: version
         env:
@@ -305,7 +147,26 @@ jobs:
           smoo release version --bump "${{ inputs.bump }}" --projects "$SMOO_RELEASE_PROJECTS" --dry-run "${{
           inputs.dry_run }}" --github-output "$GITHUB_OUTPUT"
 
-      # Step 8
+      # Step 12
+      - name: 🔒 Capture candidate release SHA
+        id: release-state
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      # Step 13
+      - name: 🔨 Build (${{ steps.version.outputs.mode }})
+        if: steps.version.outputs.mode != 'none'
+        run:
+          smoo github-ci nx-run-many --targets build --projects "${{ steps.version.outputs.projects }}" --configuration
+          production --collect-outputs "${{ runner.temp }}/release-build-outputs"
+
+      # Step 14
+      - name: 🐧 Build supplemental Linux targets
+        if: steps.version.outputs.mode != 'none'
+        run:
+          smoo github-ci nx-run-many --targets "*-linux" --projects "${{ steps.version.outputs.projects }}"
+          --configuration production --collect-outputs "${{ runner.temp }}/linux-platform-outputs"
+
+      # Step 15
       - name: 🍎 Build selected macOS and iOS release outputs
         id: platform-outputs
         env:
@@ -315,7 +176,74 @@ jobs:
           github.sha }}" --targets "*-macos" --output "${{ runner.temp }}/macos-platform-outputs" --github-output
           "$GITHUB_OUTPUT"
 
-      # Step 9
+      # Step 16
+      - name: 📋 Plan macOS platform test manifest
+        if: steps.platform-outputs.outputs.projects != ''
+        working-directory: .
+        run:
+          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target
+          aarch64-apple-darwin --source-sha "${{ github.sha }}" --projects "${{ steps.platform-outputs.outputs.projects
+          }}" --output "${{ runner.temp }}/macos-platform-outputs/platform-test-manifest.json" --stage-runner "${{
+          runner.temp }}/macos-platform-outputs/platform-test-runner.mjs"
+
+      # Step 17
+      - name: 📎 Upload trace DBs
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: trace-results-${{ github.run_id }}
+          path: packages/**/.cache/lmao/trace-results.db*
+          if-no-files-found: ignore
+          retention-days: 14
+          include-hidden-files: true
+
+      # Step 18
+      - name: ✅ Validate monorepo config (${{ steps.version.outputs.mode }})
+        if: steps.version.outputs.mode != 'none'
+        run: smoo monorepo validate --projects "${{ steps.version.outputs.projects }}" --repairs-pending
+
+      # --- Candidate transfer --------------------------------------------------
+
+      # Step 19
+      - name: 📦 Bundle validated release state
+        run:
+          mkdir -p "${{ runner.temp }}/publish-release-state" && git bundle create "${{ runner.temp
+          }}/publish-release-state/release-state.bundle" HEAD --tags && git rev-parse HEAD > "${{ runner.temp
+          }}/publish-release-state/release-head"
+
+      # Step 20
+      - name: 📤 Upload validated release state
+        if: success()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: publish-release-state-${{ github.run_id }}
+          path: ${{ runner.temp }}/publish-release-state
+          if-no-files-found: error
+          retention-days: 1
+
+      # Step 21
+      - name: 📤 Upload validated build outputs
+        if: steps.version.outputs.mode != 'none'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: publish-release-outputs-${{ github.run_id }}
+          path: ${{ runner.temp }}/release-build-outputs
+          if-no-files-found: error
+          retention-days: 1
+          include-hidden-files: true
+
+      # Step 22
+      - name: 📤 Upload supplemental Linux outputs
+        if: steps.version.outputs.mode != 'none'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: publish-linux-outputs-${{ github.run_id }}
+          path: ${{ runner.temp }}/linux-platform-outputs
+          if-no-files-found: error
+          retention-days: 1
+          include-hidden-files: true
+
+      # Step 23
       - name: 📤 Upload macOS platform outputs
         if: success()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
@@ -328,7 +256,7 @@ jobs:
 
       # --- Cleanup ------------------------------------------------------------
 
-      # Step 10
+      # Step 24
       - name: 🧹 Cleanup and cache Nix/devenv
         # success() is default; always() still saves GH Nix cache after a red job.
         if: always()
@@ -336,8 +264,80 @@ jobs:
         with:
           devenv-cache-hit: ${{ steps.setup.outputs.devenv-cache-hit }}
 
+  macos-verify:
+    needs: [linux-release-candidate]
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      LMAO_GIT_REVISION: ${{ github.sha }}
+      GH_TOKEN: ${{ github.token }}
+      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
+      NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: ${{ vars.NX_REMOTE_CACHE_SERVER }}
+      MBX_REMOTE_URL: ${{ vars.MBX_REMOTE_SERVER }}
+      MBX_REMOTE_NAMESPACE: smoothbricks
+      # prettier-ignore
+      MBX_REMOTE_TOKEN: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.MBX_REMOTE_TOKEN || secrets.MBX_REMOTE_READ_TOKEN }}
+      # prettier-ignore
+      MBX_REMOTE_TRUST_WRITES: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+    steps:
+      # Step 1: GitHub adds "Set up job" automatically
+      # Step 2
+      - name: 📥 Checkout dispatch commit
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      # Step 3
+      - name: 🧱 Setup Nix test runtime
+        id: setup
+        uses: ./.github/actions/setup-devenv
+        with:
+          test-runtime-only: true
+          cache-scope: macos-verify
+
+      # Step 4
+      - name: 📥 Download Linux-built release and macOS outputs
+        if: success()
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: publish-*-${{ github.run_id }}
+          path: ${{ runner.temp }}/verify-artifacts
+          merge-multiple: false
+
+      # Step 5
+      - name: 📦 Apply verified build and macOS outputs
+        if: needs.linux-release-candidate.outputs.mode != 'none'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          if [ -f "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" ] && [ -f "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-manifest.json" ]; then
+            node "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" apply --source-sha "${{ needs.linux-release-candidate.outputs.release-sha }}" "${{ runner.temp }}/verify-artifacts/publish-release-outputs-${{ github.run_id }}"
+            node "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" apply --source-sha "${{ github.sha }}" "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/current"
+          fi
+
+      # Step 6
+      - name: 🧪 Verify macOS binaries and platform tests
+        if: needs.linux-release-candidate.outputs.mode != 'none'
+        working-directory: .
+        run: |
+          set -euo pipefail
+          if [ -f "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" ] && [ -f "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-manifest.json" ]; then
+            bun "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" run --manifest "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-manifest.json"
+          fi
+
+      # Step 7
+      - name: 🧹 Cleanup and cache Nix/devenv
+        if: always()
+        uses: ./.github/actions/save-nix-devenv
+        with:
+          devenv-cache-hit: ${{ steps.setup.outputs.devenv-cache-hit }}
+
   publish-on-linux:
-    needs: [linux-release-candidate, cross-platform]
+    needs: [linux-release-candidate, macos-verify]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:

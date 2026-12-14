@@ -1,9 +1,11 @@
 import { describe, expect, test } from 'bun:test';
+import { createHash } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import typia from 'typia';
 import {
+  applyCollectedOutputsZeroNx,
   planPlatformTestManifest,
   readPlatformTestManifest,
   renderPlatformTestRunnerScript,
@@ -171,6 +173,99 @@ describe('@smoothbricks/nx-plugin/platform-test-runner', () => {
       expect(renderPlatformTestRunnerScript('custom.json')).toContain(
         'smoo-nx-platform-test-runner.js run --manifest "$MANIFEST"',
       );
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('applyCollectedOutputsZeroNx verifies manifest digests and rejects mismatches or escapes', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'smoo-ptr-apply-'));
+    try {
+      const workspace = path.join(root, 'ws');
+      const artifact = path.join(root, 'artifact');
+      const staged = path.join(artifact, 'workspace/packages/4-devtools/procinfo/dist/native/darwin-arm64');
+      mkdirSync(workspace, { recursive: true });
+      mkdirSync(staged, { recursive: true });
+      const payload = Buffer.from('macho-addon-bytes');
+      const sha256 = createHash('sha256').update(payload).digest('hex');
+      const rel = 'packages/4-devtools/procinfo/dist/native/darwin-arm64/procinfo.darwin-arm64.node';
+      writeFileSync(path.join(artifact, 'workspace', rel), payload);
+      const sourceSha = 'a'.repeat(40);
+      writeFileSync(
+        path.join(artifact, 'manifest.json'),
+        JSON.stringify({
+          version: 4,
+          sourceSha,
+          packageVersions: {},
+          files: [
+            {
+              project: 'procinfo',
+              target: 'napi-arm64-macos',
+              output: 'dist/',
+              path: rel,
+              size: payload.length,
+              mode: 0o644,
+              sha256,
+            },
+          ],
+        }),
+      );
+
+      const applied = applyCollectedOutputsZeroNx(workspace, [artifact], sourceSha);
+      expect(applied).toBe(1);
+      expect(readFileSync(path.join(workspace, rel))).toEqual(payload);
+
+      expect(() => applyCollectedOutputsZeroNx(workspace, [artifact], 'b'.repeat(40))).toThrow(/expected/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('injects NAPI_RS_NATIVE_LIBRARY_PATH for napi-test when a matching .node addon is in binaryChecks', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'smoo-ptr-napi-env-'));
+    try {
+      const pkgSrc = path.join(root, 'packages/4-devtools/procinfo/src');
+      const addonDir = path.join(root, 'packages/4-devtools/procinfo/dist/native/linux-x64-gnu');
+      mkdirSync(pkgSrc, { recursive: true });
+      mkdirSync(addonDir, { recursive: true });
+      const addonPath = path.join(addonDir, 'procinfo.linux-x64-gnu.node');
+      writeFileSync(addonPath, 'stub');
+      writeFileSync(
+        path.join(pkgSrc, 'native.test.ts'),
+        `import { expect, test } from 'bun:test';
+test('gets NAPI_RS_NATIVE_LIBRARY_PATH', () => {
+  expect(process.env.NAPI_RS_NATIVE_LIBRARY_PATH).toBe(${JSON.stringify(addonPath)});
+});
+`,
+      );
+      const isArm64 = process.arch === 'arm64';
+      const verdict = await runPlatformTestManifest(
+        {
+          version: 1,
+          targetTriple: isArm64 ? 'aarch64-unknown-linux-gnu' : 'x86_64-unknown-linux-gnu',
+          targetArch: isArm64 ? 'arm64' : 'x64',
+          targetFormat: 'elf',
+          nextestArchives: [],
+          binaryChecks: [
+            {
+              path: 'packages/4-devtools/procinfo/dist/native/linux-x64-gnu/procinfo.linux-x64-gnu.node',
+              expectedArch: isArm64 ? 'arm64' : 'x64',
+              expectedFormat: 'elf',
+            },
+          ],
+          tsTests: [
+            {
+              project: 'procinfo',
+              target: 'napi-test',
+              cwd: 'packages/4-devtools/procinfo/src',
+              command: 'bun test native.test.ts',
+            },
+          ],
+        },
+        { workspaceRoot: root, quiet: true },
+      );
+      const tsItem = verdict.items.find((i) => i.kind === 'ts-test');
+      expect(tsItem?.ok).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

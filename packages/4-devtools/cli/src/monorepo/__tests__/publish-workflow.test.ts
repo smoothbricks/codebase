@@ -218,13 +218,15 @@ const deployOnlyShape: ProducerShape = {
     privateNpm: { scope: '@acme', readTokenEnv: 'READ_ENV', publishTokenEnv: 'PUBLISH_ENV' },
   },
 };
-/** The producer is one of three jobs: the Linux candidate before it and the final publisher after it are not its. */
+/** The linux-cross producer collapses into linux-release-candidate; macos-verify and publish-on-linux are not its. */
 const dedicatedShape: ProducerShape = {
-  shape: 'dedicated cross producer job',
-  job: 'cross-platform',
-  unrelatedJobs: ['linux-release-candidate', 'publish-on-linux'],
-  // The publisher credential lives in the final job, which the producer does not own: only the version steps declare.
-  owners: { SMOO_RELEASE_PROJECTS: ['🔢 Version release', '🍎 Build selected macOS and iOS release outputs'] },
+  shape: 'collapsed linux-cross candidate job',
+  job: 'linux-release-candidate',
+  unrelatedJobs: ['macos-verify', 'publish-on-linux'],
+  // The publisher credential lives in the final job, which the producer does not own: plan/version/platform steps declare.
+  owners: {
+    SMOO_RELEASE_PROJECTS: ['🧭 Plan release', '🔢 Version release', '🍎 Build selected macOS and iOS release outputs'],
+  },
   options: {
     repoName: '@smoothbricks/codebase',
     platformTargetGlobs: ['*-macos', '*-linux'],
@@ -474,7 +476,7 @@ describe('publish workflow definition', () => {
     expect(Bun.YAML.parse(platform)).toMatchObject({
       jobs: {
         'linux-release-candidate': { env: internalEnv },
-        'cross-platform': { env: internalEnv },
+        'macos-verify': { env: publicEnv },
         'publish-on-linux': { env: publicEnv },
       },
     });
@@ -516,7 +518,6 @@ describe('publish workflow definition', () => {
     expect(Bun.YAML.parse(platform)).toMatchObject({
       jobs: {
         'linux-release-candidate': { env: { MBX_REMOTE_URL: 'http://127.0.0.1:8766', ...token } },
-        'cross-platform': { env: { MBX_REMOTE_URL: 'http://127.0.0.1:8766', ...token } },
         'publish-on-linux': { env: { MBX_REMOTE_URL: 'https://mbx-cache.example.net', ...token } },
       },
     });
@@ -530,7 +531,7 @@ describe('publish workflow definition', () => {
     expect(Bun.YAML.parse(platform)).toMatchObject({
       jobs: {
         'linux-release-candidate': { env: provenanceEnv },
-        'cross-platform': { env: provenanceEnv },
+        'macos-verify': { env: provenanceEnv },
         'publish-on-linux': { env: provenanceEnv },
       },
     });
@@ -928,6 +929,7 @@ describe('publish workflow definition', () => {
       );
       expect(setups.length).toBeGreaterThan(0);
       for (const setup of setups) {
+        if (setup.with?.['test-runtime-only'] === true) continue;
         expect(setup.with).toMatchObject({ 'records-workflow': CI_WORKFLOW_NAME, 'records-job': CI_JOB_ID });
       }
     }
@@ -1274,7 +1276,9 @@ describe('publish workflow definition', () => {
           expect({ ...who, leaked }).toEqual({ ...who, leaked: [] });
           declaring += present.length;
         }
-        expect({ shape, job: name, declaring: declaring > 0 }).toEqual({ shape, job: name, declaring: true });
+        if (name !== 'macos-verify') {
+          expect({ shape, job: name, declaring: declaring > 0 }).toEqual({ shape, job: name, declaring: true });
+        }
       }
 
       // GitHub rejects a repeated `env` or a repeated key, and the YAML parser here keeps the last without a word,
@@ -2449,8 +2453,8 @@ it('renders declared deploy secrets on the production deploy step of every deplo
   }
 });
 
-it('linux-cross with macosVerify runs a lightweight test-runtime-only macos-verify job before publish-on-linux', () => {
-  const rendered = renderPublishWorkflowYaml({
+it('linux-cross collapses into linux-release-candidate and auto-enables test-runtime-only macos-verify unless opted out', () => {
+  const baseOptions: PublishWorkflowDefinitionOptions = {
     repoName: '@smoothbricks/codebase',
     platformTargetGlobs: ['*-macos', '*-linux'],
     macosPlatformArchitectures: ['arm64', 'x64'],
@@ -2459,40 +2463,73 @@ it('linux-cross with macosVerify runs a lightweight test-runtime-only macos-veri
     platformProducer: {
       kind: 'linux-cross',
       preflight: 'test -d "$SMOO_DARWIN_SDK"',
-      macosVerify: true,
     },
-  });
+  };
+  for (const macosVerify of [undefined, true] as const) {
+    const rendered = renderPublishWorkflowYaml({
+      ...baseOptions,
+      platformProducer: {
+        kind: 'linux-cross',
+        preflight: 'test -d "$SMOO_DARWIN_SDK"',
+        ...(macosVerify === undefined ? {} : { macosVerify }),
+      },
+    });
 
-  // No slow macos-devenv compiler build job
-  expect(rendered).not.toContain('  macos-devenv:');
+    // No slow macos-devenv compiler build job and no duplicate cross-platform Linux job
+    expect(rendered).not.toContain('  macos-devenv:');
+    expect(rendered).not.toContain('  cross-platform:');
 
-  const parsed = typia.assert<{
-    jobs: Record<
-      string,
-      {
-        needs?: string[];
-        'runs-on'?: unknown;
-        'timeout-minutes'?: number;
-        steps: Array<{ name?: string; uses?: string; with?: Record<string, unknown>; run?: string }>;
-      }
-    >;
-  }>(Bun.YAML.parse(rendered));
+    const parsed = typia.assert<{
+      jobs: Record<
+        string,
+        {
+          needs?: string[];
+          'runs-on'?: unknown;
+          'timeout-minutes'?: number;
+          steps: Array<{
+            name?: string;
+            uses?: string;
+            'working-directory'?: string;
+            with?: { 'test-runtime-only'?: boolean; 'cache-scope'?: string; name?: string; path?: string };
+            run?: string;
+          }>;
+        }
+      >;
+    }>(Bun.YAML.parse(rendered));
 
-  expect(Object.keys(parsed.jobs)).toEqual([
-    'linux-release-candidate',
-    'cross-platform',
-    'macos-verify',
-    'publish-on-linux',
-  ]);
-  expect(
-    parsed.jobs['cross-platform']?.steps.some((s) => s.run?.includes('smoo-nx-platform-test-runner.js plan')),
-  ).toBe(true);
-  const verify = parsed.jobs['macos-verify'];
-  expect(verify?.needs).toEqual(['linux-release-candidate', 'cross-platform']);
-  expect(verify?.['runs-on']).toBe('macos-latest');
-  expect(verify?.['timeout-minutes']).toBe(30);
-  const setupStep = verify?.steps.find((s) => s.uses === './.github/actions/setup-devenv');
-  expect(setupStep?.with?.['test-runtime-only']).toBe(true);
-  expect(verify?.steps.some((s) => s.run?.includes('smoo-nx-platform-test-runner.js run --manifest'))).toBe(true);
-  expect(parsed.jobs['publish-on-linux']?.needs).toEqual(['linux-release-candidate', 'cross-platform', 'macos-verify']);
+    expect(Object.keys(parsed.jobs)).toEqual(['linux-release-candidate', 'macos-verify', 'publish-on-linux']);
+    const planStep = parsed.jobs['linux-release-candidate']?.steps.find((s) =>
+      s.run?.includes('smoo-nx-platform-test-runner.js plan'),
+    );
+    expect(planStep?.['working-directory']).toBe('.');
+    expect(planStep?.run).toContain('--stage-runner');
+
+    const verify = parsed.jobs['macos-verify'];
+    expect(verify?.needs).toEqual(['linux-release-candidate']);
+    expect(verify?.['runs-on']).toBe('macos-latest');
+    expect(verify?.['timeout-minutes']).toBe(30);
+    const setupStep = verify?.steps.find((s) => s.uses === './.github/actions/setup-devenv');
+    expect(setupStep?.with?.['test-runtime-only']).toBe(true);
+    expect(verify?.steps.some((s) => s.run?.includes('platform-test-runner.mjs" apply'))).toBe(true);
+    expect(verify?.steps.some((s) => s.run?.includes('platform-test-runner.mjs" run --manifest'))).toBe(true);
+    expect(parsed.jobs['publish-on-linux']?.needs).toEqual(['linux-release-candidate', 'macos-verify']);
+  }
+
+  // Explicit opt-out via macosVerify: false omits macos-verify while keeping single Linux job.
+  const optedOut = typia.assert<{
+    jobs: Record<string, { needs?: string[] }>;
+  }>(
+    Bun.YAML.parse(
+      renderPublishWorkflowYaml({
+        ...baseOptions,
+        platformProducer: {
+          kind: 'linux-cross',
+          preflight: 'test -d "$SMOO_DARWIN_SDK"',
+          macosVerify: false,
+        },
+      }),
+    ),
+  );
+  expect(Object.keys(optedOut.jobs)).toEqual(['linux-release-candidate', 'publish-on-linux']);
+  expect(optedOut.jobs['publish-on-linux']?.needs).toEqual(['linux-release-candidate']);
 });

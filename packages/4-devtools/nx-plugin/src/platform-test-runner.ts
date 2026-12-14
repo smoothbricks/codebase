@@ -22,7 +22,18 @@
  */
 
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import {
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
 import typia from 'typia';
 
@@ -190,6 +201,28 @@ function isRunnableTsTestCommand(command: string): boolean {
   );
 }
 
+const COMPILER_PRELOAD_SPECIFIERS = ['@smoothbricks/validation/bun/preload', '@smoothbricks/lmao/bun/preload'];
+
+function usesCompilerPreload(workspaceRoot: string, cwd: string, command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed.startsWith('bun test')) return false;
+  const configMatch = /--config(?:=|\s+)([^\s'"]+)/.exec(trimmed);
+  const absCwd = path.resolve(workspaceRoot, cwd);
+  const configPath =
+    configMatch?.[1] !== undefined
+      ? configMatch[1] === '/dev/null'
+        ? null
+        : path.resolve(absCwd, configMatch[1])
+      : path.join(absCwd, 'bunfig.toml');
+  if (configPath === null || !existsSync(configPath)) return false;
+  try {
+    const text = readFileSync(configPath, 'utf8');
+    return COMPILER_PRELOAD_SPECIFIERS.some((spec) => text.includes(spec));
+  } catch {
+    return false;
+  }
+}
+
 function shouldIncludeTsTestTarget(targetName: string, target: MinimalProjectTarget): boolean {
   if (EXCLUDED_TS_TEST_PREFIXES.some((prefix) => targetName.startsWith(prefix))) {
     return false;
@@ -322,6 +355,7 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
       if (target === undefined || !shouldIncludeTsTestTarget(targetName, target)) continue;
       const command = String(target.options?.['command'] ?? '').trim();
       const cwd = resolveInterpolatedCwd(target.options?.['cwd'], projectRoot);
+      if (usesCompilerPreload(input.workspaceRoot, cwd, command)) continue;
       const rawEnv = extractStringRecord(target.options?.['env']);
       const env =
         rawEnv === undefined
@@ -711,6 +745,17 @@ export async function runPlatformTestManifest(
       }
       const cwd = path.resolve(options.workspaceRoot, tsTest.cwd);
       const testEnv: NodeJS.ProcessEnv = { ...baseEnv, ...tsTest.env };
+      if (tsTest.target === 'napi-test' && !testEnv['NAPI_RS_NATIVE_LIBRARY_PATH']) {
+        const projectRoot = tsTest.cwd.replace(/\/src$/, '');
+        const matchingAddon = manifest.binaryChecks.find(
+          (check) =>
+            check.path.endsWith('.node') &&
+            (check.path.startsWith(`${projectRoot}/`) || check.path.includes(`/${tsTest.project}/`)),
+        );
+        if (matchingAddon !== undefined) {
+          testEnv['NAPI_RS_NATIVE_LIBRARY_PATH'] = path.resolve(options.workspaceRoot, matchingAddon.path);
+        }
+      }
       log(`[platform-test-runner] ts-test ${id} (${tsTest.cwd}): ${tsTest.command}`);
       const res = await execCommand('bash', ['-c', tsTest.command], {
         cwd,
@@ -747,6 +792,101 @@ export async function runPlatformTestManifest(
   }
 
   return verdict;
+}
+
+export interface ZeroNxCollectedOutputFile {
+  readonly path: string;
+  readonly size: number;
+  readonly mode: number;
+  readonly sha256: string;
+}
+
+export interface ZeroNxCollectedOutputsManifest {
+  readonly version: 4;
+  readonly sourceSha: string;
+  readonly files: readonly ZeroNxCollectedOutputFile[];
+}
+
+const validateCollectedOutputsManifest = typia.createValidate<ZeroNxCollectedOutputsManifest>();
+
+/**
+ * Zero-Nx, zero-compiler overlay of `smoo github-ci --collect-outputs` artifact trees.
+ * Verifies `manifest.json` `sourceSha`, file sizes, SHA-256 digests, and path confinement
+ * before copying files into `workspaceRoot` with their recorded POSIX permissions.
+ */
+export function applyCollectedOutputsZeroNx(
+  workspaceRoot: string,
+  directories: readonly string[],
+  expectedSourceSha: string,
+): number {
+  if (directories.length === 0) {
+    throw new Error('At least one collected output directory is required.');
+  }
+  if (!/^[0-9a-f]{40}$/i.test(expectedSourceSha)) {
+    throw new Error(
+      `Expected source SHA must be a 40-character git commit SHA, got ${JSON.stringify(expectedSourceSha)}`,
+    );
+  }
+  const resolvedRoot = path.resolve(workspaceRoot);
+  const seenDestinations = new Map<string, string>();
+  let applied = 0;
+
+  for (const dir of directories) {
+    const resolvedDir = path.resolve(dir);
+    const manifestPath = path.join(resolvedDir, 'manifest.json');
+    if (!existsSync(manifestPath)) {
+      throw new Error(`Missing collected outputs manifest at ${manifestPath}`);
+    }
+    const raw: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
+    const checked = validateCollectedOutputsManifest(raw);
+    if (!checked.success) {
+      const details = checked.errors.map((err) => `${err.path}: expected ${err.expected}`).join('; ');
+      throw new Error(`Invalid collected outputs manifest ${manifestPath}: ${details}`);
+    }
+    const manifest = checked.data;
+    if (manifest.sourceSha !== expectedSourceSha) {
+      throw new Error(
+        `Collected outputs manifest ${manifestPath} is for SHA ${manifest.sourceSha}, expected ${expectedSourceSha}`,
+      );
+    }
+    const stagedRoot = path.join(resolvedDir, 'workspace');
+    for (const file of manifest.files) {
+      const normalizedRel = file.path.split('\\').join('/');
+      if (normalizedRel.startsWith('/') || normalizedRel.split('/').includes('..') || normalizedRel.length === 0) {
+        throw new Error(`Refusing unsafe collected output path ${JSON.stringify(file.path)} in ${manifestPath}`);
+      }
+      const existingSource = seenDestinations.get(normalizedRel);
+      if (existingSource !== undefined && existingSource !== file.sha256) {
+        throw new Error(`Conflicting staged output for ${normalizedRel} across collected trees`);
+      }
+      const srcPath = path.resolve(stagedRoot, normalizedRel);
+      if (!srcPath.startsWith(`${stagedRoot}${path.sep}`)) {
+        throw new Error(`Staged file escapes artifact root: ${srcPath}`);
+      }
+      const st = lstatSync(srcPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        throw new Error(`Refusing non-regular staged output ${srcPath}`);
+      }
+      if (st.size !== file.size) {
+        throw new Error(`Size mismatch for ${normalizedRel}: expected ${String(file.size)}, got ${String(st.size)}`);
+      }
+      const bytes = readFileSync(srcPath);
+      const digest = createHash('sha256').update(bytes).digest('hex');
+      if (digest !== file.sha256) {
+        throw new Error(`SHA-256 mismatch for ${normalizedRel}: expected ${file.sha256}, got ${digest}`);
+      }
+      const destPath = path.resolve(resolvedRoot, normalizedRel);
+      if (!destPath.startsWith(`${resolvedRoot}${path.sep}`)) {
+        throw new Error(`Destination path escapes workspace root: ${destPath}`);
+      }
+      mkdirSync(path.dirname(destPath), { recursive: true });
+      copyFileSync(srcPath, destPath);
+      chmodSync(destPath, file.mode & 0o7777);
+      seenDestinations.set(normalizedRel, file.sha256);
+      applied += 1;
+    }
+  }
+  return applied;
 }
 
 export function renderPlatformTestRunnerScript(manifestRelativePath = PLATFORM_TEST_MANIFEST_FILENAME): string {

@@ -956,9 +956,12 @@ ${renderRunsOnLine(options.runsOn)}
       LMAO_GIT_REVISION: ${githubExpression('github.sha')}
       GH_TOKEN: ${githubExpression('github.token')}${remoteCacheJobEnv(options, 'internal')}${cargoCredentialsJobEnv(options)}${privateNpmInstallJobEnv(options)}
     steps:
-${renderLinuxReleaseCandidateSteps(steps, options)}
+${renderLinuxReleaseCandidateSteps(steps, options)}${
+    usesSingleLinuxCrossCandidate(options)
+      ? ''
+      : `
 
-  ${options.platformProducer?.kind === 'linux-cross' ? 'cross-platform' : 'macos-platform'}:
+  macos-platform:
 ${renderMacosJobHeaderLines(options)}
     timeout-minutes: 90
     permissions:
@@ -966,9 +969,10 @@ ${renderMacosJobHeaderLines(options)}
       id-token: ${options.remoteCache?.auth === 'oidc' ? 'write' : 'none'}
     env:
       LMAO_GIT_REVISION: ${githubExpression('github.sha')}
-      GH_TOKEN: ${githubExpression('github.token')}${remoteCacheJobEnv(options, options.platformProducer?.kind === 'linux-cross' ? 'internal' : 'public')}${cargoCredentialsJobEnv(options)}${privateNpmInstallJobEnv(options)}
+      GH_TOKEN: ${githubExpression('github.token')}${remoteCacheJobEnv(options, 'public')}${cargoCredentialsJobEnv(options)}${privateNpmInstallJobEnv(options)}
     steps:
-${renderMacosPlatformSteps(options)}${renderMacosVerifyJob(options)}
+${renderMacosPlatformSteps(options)}`
+  }${renderMacosVerifyJob(options)}
 
   publish-on-linux:
     needs: [${publishJobNeeds(options).join(', ')}]
@@ -990,6 +994,8 @@ function renderLinuxReleaseCandidateSteps(
   options: PublishWorkflowDefinitionOptions,
 ): string {
   const lines: string[] = [];
+  const linuxCross = usesSingleLinuxCrossCandidate(options);
+  const producer = linuxCross ? options.platformProducer : undefined;
   let stepNumber = 2;
   for (const step of steps) {
     if (
@@ -1019,9 +1025,18 @@ function renderLinuxReleaseCandidateSteps(
         '        with:',
         `          ref: ${githubExpression('github.sha')}`,
         '          fetch-depth: 0',
-        '          # No remote is read or written from this job: the clone is complete and the',
-        '          # candidate commit leaves only as the transferred bundle.',
-        '          persist-credentials: false',
+        ...(linuxCross
+          ? [
+              '          # build-platform-outputs fetches the release branch and tags from origin',
+              '          # (packages/4-devtools/cli/src/release/index.ts:335). This job pushes nothing, but a private origin refuses',
+              '          # that fetch without the checkout credential, so it stays persisted.',
+              '          persist-credentials: true',
+            ]
+          : [
+              '          # No remote is read or written from this job: the clone is complete and the',
+              '          # candidate commit leaves only as the transferred bundle.',
+              '          persist-credentials: false',
+            ]),
       );
     } else if (step.kind === PublishWorkflowStepKind.Build) {
       lines.push(
@@ -1036,6 +1051,9 @@ function renderLinuxReleaseCandidateSteps(
       lines.push(...yamlLinesForStep(step, options));
     }
     stepNumber += 1;
+    if (producer && step.kind === PublishWorkflowStepKind.Checkout) {
+      lines.push('', `      # Step ${stepNumber++}`, ...platformProducerPreflightStepLines(producer));
+    }
     if (step.kind === PublishWorkflowStepKind.VersionRelease) {
       lines.push(
         '',
@@ -1060,6 +1078,32 @@ function renderLinuxReleaseCandidateSteps(
         )}" ${RELEASE_BUILD_ARGUMENT} --collect-outputs "${githubExpression('runner.temp')}/linux-platform-outputs"`,
       );
       stepNumber += 1;
+    }
+    if (step.kind === PublishWorkflowStepKind.Build && linuxCross) {
+      lines.push(
+        '',
+        `      # Step ${stepNumber++}`,
+        '      - name: 🍎 Build selected macOS and iOS release outputs',
+        '        id: platform-outputs',
+        '        env:',
+        `          SMOO_RELEASE_PROJECTS: ${githubExpression('inputs.projects')}`,
+        '        run:',
+        `          smoo release build-platform-outputs --bump "${githubExpression(
+          'inputs.bump',
+        )}" --projects "$SMOO_RELEASE_PROJECTS" --ref "${githubExpression('github.sha')}" --targets "${macosPlatformTargetSelector(options)}" --output`,
+        `          "${githubExpression('runner.temp')}/macos-platform-outputs" --github-output "$GITHUB_OUTPUT"`,
+      );
+      if (hasLinuxCrossMacosVerify(options)) {
+        lines.push(
+          '',
+          `      # Step ${stepNumber++}`,
+          '      - name: 📋 Plan macOS platform test manifest',
+          "        if: steps.platform-outputs.outputs.projects != ''",
+          '        working-directory: .',
+          '        run:',
+          `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}" --projects "${githubExpression('steps.platform-outputs.outputs.projects')}" --output "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-manifest.json" --stage-runner "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-runner.mjs"`,
+        );
+      }
     }
     lines.push('');
   }
@@ -1115,6 +1159,19 @@ function renderLinuxReleaseCandidateSteps(
       ),
     );
   }
+  if (linuxCross) {
+    lines.push(
+      '',
+      `      # Step ${stepNumber++}`,
+      ...artifactStepLines(options.actionsProvider, '📤 Upload macOS platform outputs', 'upload', [
+        `name: publish-macos-outputs-${githubExpression('github.run_id')}`,
+        `path: ${githubExpression('runner.temp')}/macos-platform-outputs`,
+        'if-no-files-found: error',
+        'retention-days: 1',
+        'include-hidden-files: true',
+      ]),
+    );
+  }
   lines.push(
     '',
     '      # --- Cleanup ------------------------------------------------------------',
@@ -1127,7 +1184,7 @@ function renderLinuxReleaseCandidateSteps(
     '        with:',
     `          devenv-cache-hit: ${githubExpression('steps.setup.outputs.devenv-cache-hit')}`,
   );
-  return lines.join('\n').trimEnd();
+  return mergeProducerStepEnvironment(lines, producer).join('\n').trimEnd();
 }
 
 function renderMacosPlatformSteps(options: PublishWorkflowDefinitionOptions): string {
@@ -1498,22 +1555,34 @@ function macosTestArchitecture(architectures: readonly string[]): string | undef
   return architectures.includes(MACOS_RUNNER_ARCHITECTURE) ? MACOS_RUNNER_ARCHITECTURE : architectures[0];
 }
 
+function usesSingleLinuxCrossCandidate(options: PublishWorkflowDefinitionOptions): boolean {
+  return options.platformProducer?.kind === 'linux-cross';
+}
+
 function hasLinuxCrossMacosVerify(options: PublishWorkflowDefinitionOptions): boolean {
-  return options.platformProducer?.kind === 'linux-cross' && options.platformProducer.macosVerify === true;
+  return (
+    usesSingleLinuxCrossCandidate(options) &&
+    hasMacosPlatformTargets(options) &&
+    options.platformProducer?.macosVerify !== false
+  );
 }
 
 function publishJobNeeds(options: PublishWorkflowDefinitionOptions): string[] {
-  const producer = options.platformProducer?.kind === 'linux-cross' ? 'cross-platform' : 'macos-platform';
-  return hasLinuxCrossMacosVerify(options)
-    ? ['linux-release-candidate', producer, 'macos-verify']
-    : ['linux-release-candidate', producer];
+  if (usesSingleLinuxCrossCandidate(options)) {
+    return hasLinuxCrossMacosVerify(options)
+      ? ['linux-release-candidate', 'macos-verify']
+      : ['linux-release-candidate'];
+  }
+  return ['linux-release-candidate', 'macos-platform'];
 }
 
 /**
- * Lightweight macOS verification job paired with a linux-cross producer (macosVerify: true).
+ * Lightweight macOS verification job paired with a linux-cross producer (auto-enabled whenever
+ * cross-buildable macOS targets exist unless macosVerify is explicitly false).
  * Boots only outputs.testRuntimeProfile (bun, node, cargo-nextest, plus any repo-declared
- * smoo.testRuntime emulators) with zero compilers, applies Linux-built outputs, and executes
- * @smoothbricks/nx-plugin/platform-test-runner before publish-on-linux publishes.
+ * smoo.testRuntime emulators) with zero compilers and zero Nx daemon startup, applies verified
+ * Linux-built outputs through the staged standalone runner, and runs platform verification before
+ * publish-on-linux publishes.
  */
 function renderMacosVerifyJob(options: PublishWorkflowDefinitionOptions): string {
   if (!hasLinuxCrossMacosVerify(options)) return '';
@@ -1523,11 +1592,13 @@ function renderMacosVerifyJob(options: PublishWorkflowDefinitionOptions): string
   const releaseSha = githubExpression('needs.linux-release-candidate.outputs.release-sha');
   const macosArtifacts = macosPlatformArtifactNames(options);
   const macosCurrentArgs = macosArtifacts.map((name) => `"${temp}/verify-artifacts/${name}/current"`).join(' ');
-  const primaryManifest = `${temp}/verify-artifacts/${macosArtifacts[0]}/platform-test-manifest.json`;
+  const primaryArtifact = `${temp}/verify-artifacts/${macosArtifacts[0]}`;
+  const primaryManifest = `${primaryArtifact}/platform-test-manifest.json`;
+  const primaryRunner = `${primaryArtifact}/platform-test-runner.mjs`;
   return `
 
   macos-verify:
-    needs: [linux-release-candidate, cross-platform]
+    needs: [linux-release-candidate]
 ${macosRunsOnLine(options)}
     timeout-minutes: 30
     permissions:
@@ -1563,9 +1634,13 @@ ${artifactStepLines(options.actionsProvider, '📥 Download Linux-built release 
       # Step 5
       - name: 📦 Apply verified build and macOS outputs
         if: ${mode} != 'none'
-        run:
-          smoo github-ci apply-outputs --source-sha "${releaseSha}" "${temp}/verify-artifacts/publish-release-outputs-${runId}" &&
-          smoo github-ci apply-outputs --source-sha "${githubExpression('github.sha')}" ${macosCurrentArgs}
+        working-directory: .
+        run: |
+          set -euo pipefail
+          if [ -f "${primaryRunner}" ] && [ -f "${primaryManifest}" ]; then
+            node "${primaryRunner}" apply --source-sha "${releaseSha}" "${temp}/verify-artifacts/publish-release-outputs-${runId}"
+            node "${primaryRunner}" apply --source-sha "${githubExpression('github.sha')}" ${macosCurrentArgs}
+          fi
 
       # Step 6
       - name: 🧪 Verify macOS binaries and platform tests
@@ -1573,8 +1648,8 @@ ${artifactStepLines(options.actionsProvider, '📥 Download Linux-built release 
         working-directory: .
         run: |
           set -euo pipefail
-          if [ -f "${primaryManifest}" ]; then
-            bun node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js run --manifest "${primaryManifest}"
+          if [ -f "${primaryRunner}" ] && [ -f "${primaryManifest}" ]; then
+            bun "${primaryRunner}" run --manifest "${primaryManifest}"
           fi
 
       # Step 7

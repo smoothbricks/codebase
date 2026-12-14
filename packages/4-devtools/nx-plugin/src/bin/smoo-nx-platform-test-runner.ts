@@ -1,8 +1,11 @@
 #!/usr/bin/env node
-import { chmodSync, existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import typia from 'typia';
 import {
+  applyCollectedOutputsZeroNx,
   type MinimalProjectNode,
   planPlatformTestManifest,
   PLATFORM_TEST_MANIFEST_FILENAME,
@@ -25,6 +28,8 @@ interface GraphJsonEnvelope {
 
 interface PackageJsonEnvelope {
   readonly name?: string;
+  readonly napi?: { readonly binaryName?: string; readonly targets?: readonly string[] };
+  readonly scriptc?: { readonly entries?: Readonly<Record<string, string>> };
   readonly nx?: { readonly name?: string; readonly targets?: MinimalProjectNode['targets'] };
 }
 
@@ -43,39 +48,103 @@ function readMultiArg(args: readonly string[], flag: string): string[] {
   return out;
 }
 
-function discoverWorkspaceProjects(workspaceRoot: string, graphJsonPath?: string): Record<string, MinimalProjectNode> {
+const SKIP_PACKAGE_DIRS = new Set(['node_modules', 'dist', '.cache', 'target', 'crates', 'src', 'test-fixtures']);
+
+function collectPackageDirs(baseDir: string, depth: number, out: string[]): void {
+  if (depth > 2 || !existsSync(baseDir)) return;
+  for (const entry of readdirSync(baseDir, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.startsWith('.') || SKIP_PACKAGE_DIRS.has(entry.name)) continue;
+    const candidate = path.join(baseDir, entry.name);
+    if (existsSync(path.join(candidate, 'package.json'))) {
+      out.push(candidate);
+      continue;
+    }
+    if (depth < 2) {
+      collectPackageDirs(candidate, depth + 1, out);
+    }
+  }
+}
+
+function discoverWorkspaceProjects(
+  workspaceRoot: string,
+  graphJsonPath?: string,
+): { readonly projects: Record<string, MinimalProjectNode>; readonly nativeProjects: readonly string[] } {
   if (graphJsonPath !== undefined) {
     const parsed = assertGraphJson(JSON.parse(readFileSync(graphJsonPath, 'utf8')));
-    if (parsed.projects !== undefined) return { ...parsed.projects };
+    if (parsed.projects !== undefined) return { projects: { ...parsed.projects }, nativeProjects: [] };
     if (parsed.graph?.nodes !== undefined) {
       const out: Record<string, MinimalProjectNode> = {};
       for (const [name, node] of Object.entries(parsed.graph.nodes)) {
         if (node.data !== undefined) out[name] = node.data;
       }
-      return out;
+      return { projects: out, nativeProjects: [] };
     }
   }
 
   const projects: Record<string, MinimalProjectNode> = {};
+  const nativeProjects: string[] = [];
   const pkgsDir = path.join(workspaceRoot, 'packages');
-  if (!existsSync(pkgsDir)) return projects;
+  if (!existsSync(pkgsDir)) return { projects, nativeProjects };
 
-  for (const entry of readdirSync(pkgsDir, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const pkgJsonPath = path.join(pkgsDir, entry.name, 'package.json');
-    if (!existsSync(pkgJsonPath)) continue;
+  const packageDirs: string[] = [];
+  collectPackageDirs(pkgsDir, 1, packageDirs);
+
+  for (const absDir of packageDirs) {
+    const pkgJsonPath = path.join(absDir, 'package.json');
     try {
       const parsed = assertPackageJson(JSON.parse(readFileSync(pkgJsonPath, 'utf8')));
-      const projectName = parsed.nx?.name ?? parsed.name ?? entry.name;
+      const relRoot = path.relative(workspaceRoot, absDir).split(path.sep).join('/');
+      const projectName = parsed.nx?.name ?? parsed.name ?? path.basename(absDir);
+      const targets: Record<string, NonNullable<MinimalProjectNode['targets']>[string]> = {
+        ...(parsed.nx?.targets ?? {}),
+      };
+      if (
+        parsed.napi !== undefined &&
+        !('napi-test' in targets) &&
+        existsSync(path.join(absDir, 'src/native.test.ts'))
+      ) {
+        const configFlag = existsSync(path.join(absDir, 'bunfig.napi-test.toml'))
+          ? ' --config=../bunfig.napi-test.toml'
+          : ' --config=../bunfig.toml';
+        targets['napi-test'] = {
+          executor: '@smoothbricks/nx-plugin:bounded-exec',
+          options: {
+            command: `bun test${configFlag} --timeout=0 native.test.ts`,
+            cwd: `${relRoot}/src`,
+          },
+        };
+      }
+      const hasNativeTarget =
+        parsed.napi !== undefined ||
+        parsed.scriptc !== undefined ||
+        Object.keys(targets).some((name) => name.endsWith('-macos') || name.endsWith('-darwin'));
+      if (hasNativeTarget) {
+        nativeProjects.push(projectName);
+      }
       projects[projectName] = {
-        root: `packages/${entry.name}`,
-        ...(parsed.nx?.targets === undefined ? {} : { targets: parsed.nx.targets }),
+        root: relRoot,
+        ...(Object.keys(targets).length === 0 ? {} : { targets }),
       };
     } catch {
       // skip malformed package.json
     }
   }
-  return projects;
+  return { projects, nativeProjects };
+}
+
+function stageStandaloneRunner(destPath: string): void {
+  const selfPath = fileURLToPath(import.meta.url);
+  const absDest = path.resolve(destPath);
+  mkdirSync(path.dirname(absDest), { recursive: true });
+  const built = spawnSync('bun', ['build', selfPath, '--target=node', '--outfile', absDest], {
+    stdio: 'inherit',
+    timeout: 60_000,
+  });
+  if (built.error) throw built.error;
+  if (built.status !== 0) {
+    throw new Error(`bun build standalone platform-test-runner exited ${String(built.status ?? built.signal)}`);
+  }
+  chmodSync(absDest, 0o755);
 }
 
 async function main(): Promise<void> {
@@ -111,19 +180,50 @@ async function main(): Promise<void> {
       return { project: spec.slice(0, colon), archivePath: spec.slice(colon + 1) };
     });
 
-    const projects = discoverWorkspaceProjects(workspaceRoot, readArg(rest, '--graph'));
+    const { projects, nativeProjects } = discoverWorkspaceProjects(workspaceRoot, readArg(rest, '--graph'));
+    const effectiveProjects =
+      selectedProjects !== undefined ? selectedProjects : nativeProjects.length > 0 ? nativeProjects : undefined;
     const manifest = planPlatformTestManifest({
       workspaceRoot,
       targetTriple,
       projects,
-      ...(selectedProjects === undefined ? {} : { selectedProjects }),
+      ...(effectiveProjects === undefined ? {} : { selectedProjects: effectiveProjects }),
       ...(readArg(rest, '--source-sha') === undefined ? {} : { sourceSha: readArg(rest, '--source-sha') }),
       ...(archiveSpecs.length === 0 ? {} : { nextestArchives: archiveSpecs }),
       ...(binaryRoots === undefined ? {} : { binaryRoots }),
     });
     writePlatformTestManifest(path.resolve(outputPath), manifest);
+    const stageRunnerPath = readArg(rest, '--stage-runner');
+    if (stageRunnerPath !== undefined && stageRunnerPath.length > 0) {
+      stageStandaloneRunner(stageRunnerPath);
+    }
     console.log(
       `planned ${manifest.binaryChecks.length} binary check(s), ${manifest.nextestArchives.length} nextest archive(s), ${manifest.tsTests.length} TS test target(s) -> ${outputPath}`,
+    );
+    return;
+  }
+
+  if (subcommand === 'apply') {
+    const sourceSha = readArg(rest, '--source-sha');
+    if (sourceSha === undefined || sourceSha.length === 0) {
+      console.error('smoo-nx-platform-test-runner apply: --source-sha <sha> is required');
+      process.exit(2);
+    }
+    const directories: string[] = [];
+    for (let i = 0; i < rest.length; i += 1) {
+      const arg = rest[i];
+      if (arg === undefined) continue;
+      if (arg === '--source-sha' || arg === '--workspace-root') {
+        i += 1;
+        continue;
+      }
+      if (!arg.startsWith('-')) {
+        directories.push(arg);
+      }
+    }
+    const count = applyCollectedOutputsZeroNx(workspaceRoot, directories, sourceSha);
+    console.log(
+      `[platform-test-runner] applied ${String(count)} verified output file(s) for ${sourceSha.slice(0, 12)}`,
     );
     return;
   }
@@ -169,7 +269,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  console.error('Usage: smoo-nx-platform-test-runner <plan|run|render-script> [options]');
+  console.error('Usage: smoo-nx-platform-test-runner <plan|apply|run|render-script> [options]');
   process.exit(2);
 }
 

@@ -1362,6 +1362,58 @@ describe('renderCiWorkflowYaml with cross-built test archives', () => {
     const setup = parsed.jobs['macos-cross-tests']?.steps.find((s) => s.uses === './.github/actions/setup-devenv');
     expect(setup?.with?.['test-runtime-only']).toBe(true);
   });
+
+  it('auto-enables test-runtime-only macos-verify in CI when linux-cross has macOS targets unless macosVerify is false', () => {
+    const rendered = renderCiWorkflowYaml(
+      options({
+        platformTargetGlobs: ['*-macos', '*-linux'],
+        platformProducer: {
+          kind: 'linux-cross',
+          preflight: 'test "$(uname -s)" = Linux',
+        },
+      }),
+    );
+    const parsed = typia.assert<{
+      jobs: Record<
+        string,
+        {
+          needs?: string;
+          'runs-on'?: unknown;
+          steps: Array<{
+            name?: string;
+            uses?: string;
+            'working-directory'?: string;
+            with?: { 'test-runtime-only'?: boolean; 'cache-scope'?: string; name?: string; path?: string };
+            run?: string;
+          }>;
+        }
+      >;
+    }>(Bun.YAML.parse(rendered));
+    expect(Object.keys(parsed.jobs)).toEqual(['main', 'macos-verify']);
+    expect(parsed.jobs.main?.steps.some((s) => s.run?.includes('--targets "*-arm64-macos"'))).toBe(true);
+    const planStep = parsed.jobs.main?.steps.find((s) => s.run?.includes('smoo-nx-platform-test-runner.js plan'));
+    expect(planStep?.['working-directory']).toBe('.');
+    expect(planStep?.run).toContain('--stage-runner');
+    const verify = parsed.jobs['macos-verify'];
+    expect(verify?.needs).toBe('main');
+    expect(verify?.['runs-on']).toBe('macos-latest');
+    const setup = verify?.steps.find((s) => s.uses === './.github/actions/setup-devenv');
+    expect(setup?.with?.['test-runtime-only']).toBe(true);
+    expect(verify?.steps.some((s) => s.run?.includes('platform-test-runner.mjs" apply'))).toBe(true);
+    expect(verify?.steps.some((s) => s.run?.includes('platform-test-runner.mjs" run --manifest'))).toBe(true);
+
+    const optedOut = renderCiWorkflowYaml(
+      options({
+        platformTargetGlobs: ['*-macos', '*-linux'],
+        platformProducer: {
+          kind: 'linux-cross',
+          preflight: 'test "$(uname -s)" = Linux',
+          macosVerify: false,
+        },
+      }),
+    );
+    expect(optedOut).not.toContain('macos-verify:');
+  });
 });
 
 function crossTestJob(rendered: string): string {

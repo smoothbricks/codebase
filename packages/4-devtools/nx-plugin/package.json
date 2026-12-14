@@ -671,7 +671,7 @@
           "cwd": "{projectRoot}"
         }
       },
-      "ttsc-plugin-hosts": {
+      "ttsc-plugin-hosts-own": {
         "executor": "nx:run-commands",
         "cache": true,
         "metadata": {
@@ -684,9 +684,37 @@
           "{projectRoot}/tsconfig.lib.json",
           "{projectRoot}/tsconfig.test.json",
           "{workspaceRoot}/tsconfig.base.json",
+          "bunToolchain",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh go version"
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/.cache/ttsc-plugin-hosts-parts/own/plugins/*/plugin"
+        ],
+        "options": {
+          "command": "bun src/__tests__/prepare-ttsc-plugin-hosts.ts --group own",
+          "cwd": "{projectRoot}",
+          "env": {
+            "TTSC_CACHE_DIR": ".cache/ttsc-plugin-hosts-parts/own"
+          }
+        }
+      },
+      "ttsc-plugin-hosts-typia": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "smooTaskKind": "test"
+        },
+        "inputs": [
+          "{projectRoot}/src/__tests__/prepare-ttsc-plugin-hosts.ts",
+          "{projectRoot}/src/__tests__/ttsc-cache-dir.ts",
+          "{projectRoot}/package.json",
+          "{workspaceRoot}/tsconfig.base.json",
           "{projectRoot}/src/__tests__/typescript-emit-fixtures.ts",
-          "{projectRoot}/src/__tests__/dialect-plugin/**/*",
-          "{projectRoot}/src/__tests__/side-output-plugin/**/*",
           "{workspaceRoot}/packages/3-compiler/lmao-ttsc/package.json",
           "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin.cjs",
           "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin/**/*",
@@ -699,15 +727,91 @@
           }
         ],
         "outputs": [
-          "{projectRoot}/.cache/ttsc-plugin-hosts/plugins/*/plugin"
+          "{projectRoot}/.cache/ttsc-plugin-hosts-parts/typia/plugins/*/plugin"
         ],
         "options": {
-          "command": "bun src/__tests__/prepare-ttsc-plugin-hosts.ts",
+          "command": "bun src/__tests__/prepare-ttsc-plugin-hosts.ts --group typia",
           "cwd": "{projectRoot}",
           "env": {
-            "TTSC_CACHE_DIR": ".cache/ttsc-plugin-hosts"
+            "TTSC_CACHE_DIR": ".cache/ttsc-plugin-hosts-parts/typia"
           }
         }
+      },
+      "ttsc-plugin-hosts-side-output": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "smooTaskKind": "test"
+        },
+        "inputs": [
+          "{projectRoot}/src/__tests__/prepare-ttsc-plugin-hosts.ts",
+          "{projectRoot}/src/__tests__/ttsc-cache-dir.ts",
+          "{projectRoot}/package.json",
+          "{workspaceRoot}/tsconfig.base.json",
+          "{projectRoot}/src/__tests__/typescript-emit-fixtures.ts",
+          "{projectRoot}/src/__tests__/side-output-plugin/**/*",
+          "bunToolchain",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh go version"
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/.cache/ttsc-plugin-hosts-parts/side-output/plugins/*/plugin"
+        ],
+        "options": {
+          "command": "bun src/__tests__/prepare-ttsc-plugin-hosts.ts --group side-output",
+          "cwd": "{projectRoot}",
+          "env": {
+            "TTSC_CACHE_DIR": ".cache/ttsc-plugin-hosts-parts/side-output"
+          }
+        }
+      },
+      "ttsc-plugin-hosts-dialect": {
+        "executor": "nx:run-commands",
+        "cache": true,
+        "metadata": {
+          "smooTaskKind": "test"
+        },
+        "inputs": [
+          "{projectRoot}/src/__tests__/prepare-ttsc-plugin-hosts.ts",
+          "{projectRoot}/src/__tests__/ttsc-cache-dir.ts",
+          "{projectRoot}/package.json",
+          "{workspaceRoot}/tsconfig.base.json",
+          "{projectRoot}/src/__tests__/typescript-emit-fixtures.ts",
+          "{projectRoot}/src/__tests__/dialect-plugin/**/*",
+          "bunToolchain",
+          {
+            "runtime": "sh node_modules/@smoothbricks/nx-plugin/runtime-input.sh go version"
+          },
+          {
+            "env": "SMOO_TYPECHECK_TSC"
+          }
+        ],
+        "outputs": [
+          "{projectRoot}/.cache/ttsc-plugin-hosts-parts/dialect/plugins/*/plugin"
+        ],
+        "options": {
+          "command": "bun src/__tests__/prepare-ttsc-plugin-hosts.ts --group dialect",
+          "cwd": "{projectRoot}",
+          "env": {
+            "TTSC_CACHE_DIR": ".cache/ttsc-plugin-hosts-parts/dialect"
+          }
+        }
+      },
+      "ttsc-plugin-hosts": {
+        "executor": "nx:noop",
+        "metadata": {
+          "smooTaskKind": "test"
+        },
+        "dependsOn": [
+          "ttsc-plugin-hosts-own",
+          "ttsc-plugin-hosts-typia",
+          "ttsc-plugin-hosts-side-output",
+          "ttsc-plugin-hosts-dialect"
+        ]
       },
       "go-progress-stdlib-cache": {
         "executor": "nx:run-commands",
