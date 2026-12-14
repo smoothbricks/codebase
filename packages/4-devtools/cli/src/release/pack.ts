@@ -20,6 +20,13 @@ import {
   runtimeDependencyFields,
   workspaceDependencyFields,
 } from '../lib/workspace.js';
+import {
+  formatBinaryLeakFindings,
+  isNativeBinaryBytes,
+  scanBinaryBytesForVisLeaks,
+  workspacePrivatePackageNames,
+} from '../monorepo/binary-leak-scan.js';
+import { collectDistInternalClosure, isDistInternalPackage } from '../monorepo/bundle-internal-deps.js';
 import { readPackedPackageJson, validatePackedWorkspaceDependencies } from '../monorepo/packed-manifest.js';
 import { withPublishManifest } from '../monorepo/publish-manifest.js';
 import { loadNxProjects, type NxProjects, projectTargetsFromNxProjects } from '../nx/index.js';
@@ -232,6 +239,36 @@ export function resolvePackClosure(root: string, projects: string): PackageInfo[
         if (!dep) {
           continue;
         }
+        if (field === 'dependencies' && isDistInternalPackage(dep)) {
+          assertOwnedPackage(
+            rootRepository,
+            dep,
+            `${pkg.name}: foreign-repository dist:internal edge ${field}.${depName} is not allowed.`,
+          );
+          const internalClosure = collectDistInternalClosure(root, pkg.json, workspace);
+          for (const wsDep of internalClosure.transitiveWorkspaceDeps) {
+            if (!publishableNames.has(wsDep.name)) {
+              throw new Error(
+                `${pkg.name}: unpublishable transitive runtime edge via ${depName} -> ${wsDep.name} (${wsDep.projectName} is not publishable).`,
+              );
+            }
+            assertOwnedPackage(
+              rootRepository,
+              wsDep,
+              `${pkg.name}: foreign-repository transitive runtime edge via ${depName} -> ${wsDep.name} is not allowed.`,
+            );
+            if (isPublic && wsDep.tags.includes('npm:private')) {
+              throw new Error(
+                `${pkg.name}: public-to-private transitive runtime edge via ${depName} -> ${wsDep.name} is not allowed.`,
+              );
+            }
+            if (!closure.has(wsDep.name)) {
+              closure.set(wsDep.name, wsDep);
+              queue.push(wsDep);
+            }
+          }
+          continue;
+        }
         if (!publishableNames.has(dep.name)) {
           throw new Error(
             `${pkg.name}: unpublishable internal runtime edge ${field}.${depName} (${dep.projectName} is not publishable).`,
@@ -307,8 +344,54 @@ export async function assertPackedArtifact(root: string, tarball: string, pkg: P
   for (const message of lint.messages) {
     failures.push(`${pkg.path}: publint ${message.type} ${message.code}: ${formatMessage(message, lint.pkg)}`);
   }
+  const binaryLeakFailures = await scanTarballBinariesForVisLeaks(root, tarball, pkg, files);
+  failures.push(...binaryLeakFailures);
   if (failures.length > 0) {
     throw new Error(failures.join('\n'));
+  }
+}
+
+async function scanTarballBinariesForVisLeaks(
+  root: string,
+  tarball: string,
+  pkg: PackageInfo,
+  files: ReadonlySet<string>,
+): Promise<string[]> {
+  const candidates = [...files].filter(
+    (entry) =>
+      entry.startsWith('package/dist/bin/') ||
+      entry.startsWith('package/dist-bin/') ||
+      entry.endsWith('.node') ||
+      entry.endsWith('.dylib') ||
+      entry.endsWith('.so'),
+  );
+  if (candidates.length === 0) {
+    return [];
+  }
+  const extractDir = await mkdtemp(join(tmpdir(), 'smoo-bin-scan-'));
+  try {
+    const extract = await runResult('tar', ['-xzf', tarball, '-C', extractDir, ...candidates], root);
+    if (extract.exitCode !== 0) {
+      return [`${pkg.path}: failed to extract binary entries from ${tarball} for VIS-BINARY-LEAK scan`];
+    }
+    const isPublic = pkg.tags.includes('npm:public');
+    const privatePackageNames = isPublic ? workspacePrivatePackageNames(root) : [];
+    const findings: string[] = [];
+    for (const candidate of candidates) {
+      const fullPath = join(extractDir, candidate);
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(await readFile(fullPath));
+      } catch {
+        continue;
+      }
+      if (!isNativeBinaryBytes(bytes)) continue;
+      const leaks = scanBinaryBytesForVisLeaks(`${pkg.name}:${candidate}`, bytes, { privatePackageNames });
+      findings.push(...formatBinaryLeakFindings(leaks));
+    }
+    return findings;
+  } finally {
+    await rm(extractDir, { recursive: true, force: true });
   }
 }
 
@@ -385,7 +468,7 @@ export async function releasePack(
         version: pkg.version,
         tarball: fileName,
         sha256,
-        runtimeDependencies: runtimeDependencyNames(pkg).sort(),
+        runtimeDependencies: runtimeDependencyNames(root, pkg).sort(),
       });
     } finally {
       await cleanup();
@@ -398,12 +481,25 @@ export async function releasePack(
   await verifyReleasePackManifest(outputDir);
 }
 
-function runtimeDependencyNames(pkg: PackageInfo): string[] {
+function runtimeDependencyNames(root: string, pkg: PackageInfo): string[] {
+  const workspace = getWorkspacePackages(root);
+  const byName = new Map(workspace.map((entry) => [entry.name, entry]));
   const names = new Set<string>();
   for (const field of runtimeDependencyFields) {
     for (const name of Object.keys(pkg.json[field] ?? {})) {
+      const dep = byName.get(name);
+      if (field === 'dependencies' && dep !== undefined && isDistInternalPackage(dep)) {
+        continue;
+      }
       names.add(name);
     }
+  }
+  const internalClosure = collectDistInternalClosure(root, pkg.json, workspace);
+  for (const name of Object.keys(internalClosure.hoistedExternalDeps)) {
+    names.add(name);
+  }
+  for (const wsDep of internalClosure.transitiveWorkspaceDeps) {
+    names.add(wsDep.name);
   }
   return [...names];
 }

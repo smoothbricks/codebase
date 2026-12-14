@@ -205,6 +205,15 @@ function buildProgram(): Command {
       await checkPublicDenylist(root, revisions.length > 0 ? revisions : ['HEAD'], options.remote);
     });
   monorepo
+    .command('check-binary-leak <paths...>')
+    .description(
+      'Scan native ELF/Mach-O binaries (.rodata/symbol sections) for VIS-BINARY-LEAK host paths or private names',
+    )
+    .action(async (paths: string[]) => {
+      const { checkBinaryLeaks } = await import('./monorepo/binary-leak-scan.js');
+      checkBinaryLeaks(await findRepoRoot(), paths);
+    });
+  monorepo
     .command('record-sibling-projects')
     .description(
       'record the Git repositories beside the project in its git config, for commit hooks whose view cannot list them; run on the host',

@@ -3,6 +3,11 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { type PackageJson, parsePackageJsonText } from '../lib/json.js';
 import { getWorkspacePackages, workspaceDependencyFields } from '../lib/workspace.js';
+import {
+  collectDistInternalClosure,
+  stageBundledInternalDeps,
+  stripBundledInternalDependencies,
+} from './bundle-internal-deps.js';
 import { prunePublishedExports } from './published-exports.js';
 
 export { prunePublishedExports } from './published-exports.js';
@@ -28,7 +33,12 @@ export { prunePublishedExports } from './published-exports.js';
 export async function withPublishManifest<T>(
   packageDir: string,
   fn: () => Promise<T>,
-  options: { log?: boolean; publishConfigRegistry?: string; workspaceRoot?: string } = {},
+  options: {
+    log?: boolean;
+    publishConfigRegistry?: string;
+    workspaceRoot?: string;
+    pinWorkspaceDeps?: boolean;
+  } = {},
 ): Promise<T> {
   const manifestPath = join(packageDir, 'package.json');
   const originalText = readFileSync(manifestPath, 'utf8');
@@ -38,20 +48,38 @@ export async function withPublishManifest<T>(
     return fn();
   }
   const { manifest: exported, adjustments } = prunePublishedExports(parsed);
-  const { manifest, pins }: { manifest: PackageJson; pins: readonly string[] } =
+  const internalClosure =
     options.workspaceRoot === undefined
-      ? { manifest: exported, pins: [] }
-      : pinWorkspaceDependencies(options.workspaceRoot, exported);
+      ? { internalDeps: [], hoistedExternalDeps: {}, transitiveWorkspaceDeps: [] }
+      : collectDistInternalClosure(options.workspaceRoot, exported);
+  const { manifest: strippedManifest, stripped, hoisted } = stripBundledInternalDependencies(exported, internalClosure);
+  const shouldPin = options.workspaceRoot !== undefined && options.pinWorkspaceDeps !== false;
+  const { manifest, pins }: { manifest: PackageJson; pins: readonly string[] } = !shouldPin
+    ? { manifest: strippedManifest, pins: [] }
+    : pinWorkspaceDependencies(options.workspaceRoot ?? '', strippedManifest);
   if (options.publishConfigRegistry) {
     manifest.publishConfig = { ...(manifest.publishConfig ?? {}), registry: options.publishConfigRegistry };
   }
   const registryChanged = options.publishConfigRegistry !== undefined;
-  if (adjustments.length === 0 && pins.length === 0 && !registryChanged) {
+  const hasInternalBundles = internalClosure.internalDeps.length > 0;
+  if (
+    adjustments.length === 0 &&
+    pins.length === 0 &&
+    stripped.length === 0 &&
+    !registryChanged &&
+    !hasInternalBundles
+  ) {
     return fn();
   }
   if (options.log) {
     if (adjustments.length > 0) {
       console.log(`${manifest.name}: adjusting published exports for pack: ${adjustments.join(', ')}`);
+    }
+    if (stripped.length > 0) {
+      console.log(`${manifest.name}: bundling dist:internal leaves for pack: ${stripped.join(', ')}`);
+    }
+    if (hoisted.length > 0) {
+      console.log(`${manifest.name}: hoisting dist:internal dependencies for pack: ${hoisted.join(', ')}`);
     }
     if (pins.length > 0) {
       console.log(`${manifest.name}: pinning workspace dependencies for pack: ${pins.join(', ')}`);
@@ -60,11 +88,16 @@ export async function withPublishManifest<T>(
       console.log(`${manifest.name}: setting publishConfig.registry for pack`);
     }
   }
+  const stagedBundle =
+    hasInternalBundles && options.workspaceRoot !== undefined
+      ? await stageBundledInternalDeps(options.workspaceRoot, packageDir, internalClosure.internalDeps)
+      : { bundledNames: [], restore: () => undefined };
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   try {
     return await fn();
   } finally {
     writeFileSync(manifestPath, originalText);
+    stagedBundle.restore();
   }
 }
 

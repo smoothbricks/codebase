@@ -5,6 +5,7 @@ import { getWorkspacePackages, runtimeDependencyFields, workspaceDependencyField
 import { releaseCandidateShell } from '../release/candidate-shell.js';
 import { packagePinFreshness } from '../release/candidates.js';
 import { npmVersionExists } from '../release/index.js';
+import { isDistInternalPackage } from './bundle-internal-deps.js';
 import { publishPackDependencyVersion } from './publish-manifest.js';
 
 export async function readPackedPackageJson(root: string, tarball: string, packageName: string): Promise<PackageJson> {
@@ -55,6 +56,14 @@ export function validatePackedWorkspaceDependencies(
       const packedRange = packedDependencies?.[name];
       if (sourceRange !== 'workspace:*') {
         failures.push(`${sourcePackage.path}: source ${field}.${name} must use workspace:*`);
+      }
+      if (field === 'dependencies' && isDistInternalPackage(dep)) {
+        if (packedRange !== undefined) {
+          failures.push(
+            `${sourcePackage.path}: packed ${field}.${name} must be stripped because ${dep.projectName} is dist:internal (bundled into dist/)`,
+          );
+        }
+        continue;
       }
       // install: what a day-to-day pack embeds (each dependency's own manifest version)
       // publish: what the publish manifest pins (unpublished -next → last stable tag)
