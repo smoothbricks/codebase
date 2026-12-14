@@ -217,21 +217,21 @@ export async function prepareEphemeralTaskSandbox(
 
   const writeGrants: string[] = [stateHomeDir];
   if (options.writeGrants !== undefined) {
-    for (let i: Int32 = 0; i < (options.writeGrants.length | 0); i = (i + 1) | 0) {
+    for (let i = 0; i < options.writeGrants.length; i += 1) {
       writeGrants.push(options.writeGrants[i]);
     }
   }
 
   const additionalDenies: string[] = [profileDir];
   if (options.additionalDenies !== undefined) {
-    for (let i: Int32 = 0; i < (options.additionalDenies.length | 0); i = (i + 1) | 0) {
+    for (let i = 0; i < options.additionalDenies.length; i += 1) {
       additionalDenies.push(options.additionalDenies[i]);
     }
   }
 
   const capabilityGrants: CapabilityGrant[] = [{ path: preloadPath, scope: 'literal', access: 'read' }];
   if (options.capabilityGrants !== undefined) {
-    for (let i: Int32 = 0; i < (options.capabilityGrants.length | 0); i = (i + 1) | 0) {
+    for (let i = 0; i < options.capabilityGrants.length; i += 1) {
       capabilityGrants.push(options.capabilityGrants[i]);
     }
   }

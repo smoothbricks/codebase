@@ -101,8 +101,9 @@ const HEX_CHARS = '0123456789abcdef';
 /**
  * Encode `bytes[0..count]` as lowercase hexadecimal.
  */
-export function hexLower(bytes: Uint8Array, count: Int32 = bytes.length | 0): string {
-  const limit: Int32 = count < (bytes.length | 0) ? count | 0 : bytes.length | 0;
+export function hexLower(bytes: Uint8Array, count: number = bytes.length): string {
+  const c: Int32 = count | 0;
+  const limit: Int32 = c < (bytes.length | 0) ? c : bytes.length | 0;
   let out = '';
   for (let i: Int32 = 0; i < limit; i = (i + 1) | 0) {
     const b: Int32 = bytes[i] | 0;

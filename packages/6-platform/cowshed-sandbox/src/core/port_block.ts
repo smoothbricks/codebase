@@ -55,7 +55,7 @@ export function ctz32(x: Int32): NoThrow<Int32> {
  * A port block is `size` contiguous ports from `base`, where `size` is a power of two >= 2,
  * `base` is aligned to `size`, and `base + size - 1 <= 65535`.
  */
-export function isPortBlock(base: number, size: number): NoThrow<boolean> {
+export function isPortBlock(base: number, size: number): boolean {
   if (!Number.isInteger(base) || !Number.isInteger(size)) {
     return false;
   }
@@ -74,7 +74,7 @@ export function isPortBlock(base: number, size: number): NoThrow<boolean> {
 }
 
 /** A macOS workspace port block additionally lies inside `MACOS_PORT_MIN..=MACOS_PORT_MAX`. */
-export function isMacosPortBlock(base: number, size: number): NoThrow<boolean> {
+export function isMacosPortBlock(base: number, size: number): boolean {
   if (!isPortBlock(base, size)) {
     return false;
   }
@@ -143,7 +143,7 @@ export function portBlockPorts(block: PortBlock): Result<readonly number[], Inva
  */
 export function macosPortBlockCandidates(
   allocation: PortAllocation,
-  size: Int32 = NEW_PORT_BLOCK_SIZE,
+  size: number = NEW_PORT_BLOCK_SIZE,
 ): readonly PortBlock[] {
   const start: Int32 = portAllocationStart(allocation);
   const end: Int32 = portAllocationEnd(allocation);
@@ -168,7 +168,7 @@ export class PortBlockBitset {
   readonly words: Uint32Array;
   private occupied: Int32;
 
-  constructor(capacity: Int32) {
+  constructor(capacity: number) {
     const cap: Int32 = capacity > 0 ? capacity | 0 : 0;
     this.capacity = cap;
     const wordCount: Int32 = ((cap + 31) >>> 5) | 0;
@@ -182,7 +182,7 @@ export class PortBlockBitset {
   }
 
   /** True if `slot` is in bounds and currently marked occupied. */
-  isOccupied(slot: Int32): NoThrow<boolean> {
+  isOccupied(slot: number): NoThrow<boolean> {
     const s: Int32 = slot | 0;
     if (s < 0 || s >= this.capacity) {
       return false;
@@ -193,7 +193,7 @@ export class PortBlockBitset {
   }
 
   /** Mark `slot` as occupied. Returns `true` if it transitioned from free -> occupied. */
-  markOccupied(slot: Int32): NoThrow<boolean> {
+  markOccupied(slot: number): NoThrow<boolean> {
     const s: Int32 = slot | 0;
     if (s < 0 || s >= this.capacity) {
       return false;
@@ -210,7 +210,7 @@ export class PortBlockBitset {
   }
 
   /** Release `slot`. Returns `true` if it transitioned from occupied -> free. */
-  release(slot: Int32): NoThrow<boolean> {
+  release(slot: number): NoThrow<boolean> {
     const s: Int32 = slot | 0;
     if (s < 0 || s >= this.capacity) {
       return false;

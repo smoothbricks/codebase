@@ -4,7 +4,6 @@
 // processes can bind them via `port-zero.cjs` / `COWSHED_PORT_BASE`.
 
 import { createServer, type Server } from 'node:net';
-import type { Int32 } from '@scriptc/types';
 import {
   macosPortBlockCandidates,
   NEW_PORT_BLOCK_SIZE,
@@ -44,7 +43,7 @@ function getErrnoCode(error: unknown): string | undefined {
   return typeof code === 'string' ? code : undefined;
 }
 
-function bindLoopbackPort(port: Int32): Promise<Result<Server, { readonly code: string; readonly message: string }>> {
+function bindLoopbackPort(port: number): Promise<Result<Server, { readonly code: string; readonly message: string }>> {
   // smoo-lint-ignore WAIT-PROMISE -- WHY unbounded: local loopback bind(2)/listen(2) settles immediately from the kernel with listening or error
   return new Promise((resolve) => {
     const server = createServer();
@@ -72,7 +71,7 @@ function closeServer(server: Server): Promise<void> {
 }
 
 async function closeAllServers(servers: readonly Server[]): Promise<void> {
-  for (let i: Int32 = 0; i < (servers.length | 0); i = (i + 1) | 0) {
+  for (let i = 0; i < servers.length; i += 1) {
     await closeServer(servers[i]);
   }
 }
@@ -85,9 +84,9 @@ export async function claimKernelPortBlock(
   allocation: PortAllocation = 'fixture',
   options?: ClaimPortBlockOptions,
 ): Promise<Result<ClaimedPortBlock, PortClaimError>> {
-  const size: Int32 = (options?.size ?? NEW_PORT_BLOCK_SIZE) | 0;
+  const size = (options?.size ?? NEW_PORT_BLOCK_SIZE) | 0;
   const candidates = macosPortBlockCandidates(allocation, size);
-  const total: Int32 = candidates.length | 0;
+  const total = candidates.length;
   if (total === 0) {
     return err({
       code: 'PortBlocksExhausted',
@@ -99,7 +98,7 @@ export async function claimKernelPortBlock(
   const sharedBitset = options?.bitset;
   const probeBitset = new PortBlockBitset(total);
   if (sharedBitset !== undefined) {
-    for (let i: Int32 = 0; i < total; i = (i + 1) | 0) {
+    for (let i = 0; i < total; i += 1) {
       if (sharedBitset.isOccupied(i)) {
         probeBitset.markOccupied(i);
       }
@@ -107,7 +106,7 @@ export async function claimKernelPortBlock(
   }
 
   while (true) {
-    const slot: Int32 = fromEnd ? probeBitset.allocateLastFree() : probeBitset.allocateFirstFree();
+    const slot = fromEnd ? probeBitset.allocateLastFree() : probeBitset.allocateFirstFree();
     if (slot < 0) {
       return err({
         code: 'PortBlocksExhausted',
@@ -119,12 +118,12 @@ export async function claimKernelPortBlock(
     }
 
     const block = candidates[slot];
-    const endPort: Int32 = portBlockLast(block);
+    const endPort = portBlockLast(block);
     const bound: Server[] = [];
     let busy = false;
     let fatalError: PortClaimError | null = null;
 
-    for (let port: Int32 = block.base | 0; port <= endPort; port = (port + 1) | 0) {
+    for (let port = block.base | 0; port <= endPort; port += 1) {
       const bindRes = await bindLoopbackPort(port);
       if (bindRes.ok) {
         bound.push(bindRes.value);
