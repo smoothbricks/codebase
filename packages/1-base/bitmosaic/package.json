@@ -8,6 +8,11 @@
       "bench": {
         "executor": "nx:run-commands",
         "cache": true,
+        "metadata": {
+          "ungated": {
+            "kind": "bench"
+          }
+        },
         "//": "Cached on the crate closure and toolchain it measures: a rerun with unchanged inputs measures nothing new.",
         "inputs": [
           "cargoClosure",
@@ -25,6 +30,11 @@
       "fuzz": {
         "executor": "nx:run-commands",
         "cache": true,
+        "metadata": {
+          "ungated": {
+            "kind": "operator"
+          }
+        },
         "//": "Cached on the crate closure, the fuzz targets and their regressions, the toolchain and cargo-fuzz: an unchanged tree has nothing new to search. The corpus and artifacts it writes stay local (fuzz/.gitignore).",
         "inputs": [
           "cargoClosure",
