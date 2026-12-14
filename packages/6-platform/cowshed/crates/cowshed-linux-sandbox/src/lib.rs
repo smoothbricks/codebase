@@ -85,35 +85,12 @@ pub fn launcher_main(parameters: Parameters<'_>) -> i32 {
     }
 }
 
-/// C-ABI launcher entrypoint for binaries that embed this crate.
-///
-/// Returns `-1` when this process's argv is not a launcher invocation (and always `-1` on
-/// non-Linux targets). When argv starts with [`VERB`] on Linux, a successful launch replaces this
-/// process via `exec` and never returns; a failed launch returns its non-negative exit code
-/// (`64`, `65`, or `71`).
-#[unsafe(no_mangle)]
-pub extern "C" fn cowshed_linux_sandbox_dispatch() -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        match std::panic::catch_unwind(|| launcher::dispatch(DEFAULT_PARAMETERS)) {
-            Ok(Some(code)) => code,
-            Ok(None) => -1,
-            Err(_) => 71,
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        -1
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn c_abi_dispatch_returns_minus_one_when_not_a_launcher_invocation() {
-        assert_eq!(cowshed_linux_sandbox_dispatch(), -1);
+    fn dispatch_returns_none_when_not_a_launcher_invocation() {
         assert_eq!(dispatch(DEFAULT_PARAMETERS), None);
     }
 
