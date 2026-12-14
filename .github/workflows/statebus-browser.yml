@@ -25,6 +25,7 @@ on:
       - 'packages/4-devtools/nx-plugin/managed/raw/tooling/direnv/**'
 permissions:
   contents: read
+  id-token: write
 concurrency:
   group: statebus-browser-${{ github.ref }}
   cancel-in-progress: true
@@ -34,6 +35,8 @@ jobs:
     timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}
+      NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
+      NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: ${{ vars.NX_REMOTE_CACHE_SERVER }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:

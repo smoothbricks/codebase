@@ -407,7 +407,7 @@ runs:
         remote_server="${NX_SELF_HOSTED_REMOTE_CACHE_SERVER:-}"
         if [ -z "$nix_cache_url" ] && [ -n "$remote_server" ]; then
           case "$remote_server" in
-            *"://nx."*) nix_cache_url="${remote_server/"://nx."/"://nix."}" ;;
+            *"://nx."*) nix_cache_url="$(printf '%s' "$remote_server" | sed 's|://nx\.|://nix.|')" ;;
           esac
         fi
         if [ -z "$nix_cache_url" ] && [ -n "$pinned_substituters" ]; then
@@ -618,6 +618,54 @@ runs:
         SMOO_ROOT_BUILD_INPUTS: ${{ steps.runner-kind.outputs.host != 'true' }}
         SMOO_TEST_RUNTIME_ONLY: ${{ inputs.test-runtime-only }}
       run: ./github-actions-bootstrap.sh build-shell
+
+    # On self-hosted NixOS runners with a loopback nix-public-signer daemon
+    # (127.0.0.1:5002), countersign this public repo's devenv profile closure
+    # with the dedicated public signing key so Harmonia serves it anonymously
+    # to ubuntu-latest, fork PRs, and contributors without touching private repos.
+    - name: 🔏 Countersign public Nix closure on host
+      if: >-
+        steps.runner-kind.outputs.host == 'true' && steps.nix-store-lookup.outputs.hit-primary-key != 'true' &&
+        inputs.test-runtime-only != 'true'
+      shell: bash
+      run: |
+        if [ ! -f tooling/direnv/nix-binary-cache.sh ]; then
+          exit 0
+        fi
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          exit 0
+        fi
+        profile_link="${DEVENV_WORKDIR:-$PWD}/tooling/direnv/.devenv/profile"
+        if [ ! -L "$profile_link" ] && [ ! -e "$profile_link" ]; then
+          exit 0
+        fi
+        profile_path="$(realpath "$profile_link" 2>/dev/null || true)"
+        case "$profile_path" in
+          /nix/store/*) ;;
+          *) exit 0 ;;
+        esac
+        sep='?'
+        case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
+        oidc_json="$(curl -fsSL --max-time 10 \
+          -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=nix-public-signer" 2>/dev/null || true)"
+        oidc_token=""
+        if [ -n "$oidc_json" ] && command -v jq >/dev/null 2>&1; then
+          oidc_token="$(printf '%s' "$oidc_json" | jq -r '.value // empty' 2>/dev/null || true)"
+        elif [ -n "$oidc_json" ] && command -v python3 >/dev/null 2>&1; then
+          oidc_token="$(printf '%s' "$oidc_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("value",""), end="")' 2>/dev/null || true)"
+        fi
+        if [ -z "$oidc_token" ]; then
+          exit 0
+        fi
+        echo "::add-mask::$oidc_token"
+        payload="$(printf '{"paths":["%s"]}' "$profile_path")"
+        code="$(curl -sS --max-time 120 -o /dev/null -w '%{http_code}' \
+          -X POST -H "Authorization: Bearer $oidc_token" -H "Content-Type: application/json" \
+          --data "$payload" "http://127.0.0.1:5002/sign" 2>/dev/null || echo "000")"
+        if [ "$code" = "200" ]; then
+          echo "countersigned public Nix closure: $profile_path"
+        fi
     # Saved as soon as the shell is built, whatever the rest of the job does.
     # The combined cache-nix-action saved in its post phase, which runs only
     # after a green job (post-if: success()), so a job that went red or hit its

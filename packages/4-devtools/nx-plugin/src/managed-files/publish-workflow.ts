@@ -29,7 +29,7 @@ import {
   mbxRemoteJobEnvLines,
   remoteCacheJobEnvLines,
   sourceCheckoutsStepLines,
-  TRACE_DB_ARTIFACT_GLOB,
+  TRACE_DB_ARTIFACT_GLOBS,
 } from './ci-workflow.js';
 import { GITHUB_HOSTED_LINUX_RUNNER, renderRunsOnLine, type WorkflowRunsOn } from './github-runs-on.js';
 
@@ -695,7 +695,8 @@ function yamlLinesForStep(step: PublishWorkflowStep, options: PublishWorkflowDef
         'upload',
         [
           `name: trace-results-${githubExpression('github.run_id')}`,
-          `path: ${TRACE_DB_ARTIFACT_GLOB}`,
+          'path: |',
+          ...TRACE_DB_ARTIFACT_GLOBS.map((glob) => `  ${glob}`),
           'if-no-files-found: ignore',
           'retention-days: 14',
           'include-hidden-files: true',

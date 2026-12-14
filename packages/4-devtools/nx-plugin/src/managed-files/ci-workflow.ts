@@ -314,10 +314,7 @@ ${renderYamlList(options.pushBranches.map(yamlScalar), 6)}
   pull_request:
 
 permissions:
-  # actions:write lets the drift step dispatch the managed-files workflow.
-  actions: write
   contents: read
-${options.deploy ? '  deployments: write\n' : ''}${options.remoteCache?.auth === 'oidc' ? '  id-token: write\n' : ''}  statuses: write
 
 concurrency:
   # One in-flight run per pull request, and per ref for pushes. Pushes to the first
@@ -336,6 +333,11 @@ jobs:
     name: Validate
 ${renderRunsOnLine(options.runsOn)}
     timeout-minutes: 45
+    permissions:
+      # actions:write lets the drift step dispatch the managed-files workflow.
+      actions: write
+      contents: read
+${options.deploy ? '      deployments: write\n' : ''}${options.remoteCache?.auth === 'oidc' ? '      id-token: write\n' : ''}      statuses: write
 ${
   options.privateNpm?.readTokenEnv ||
   options.cargoCredentials !== undefined ||
@@ -617,7 +619,7 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
         [
           'name: trace-results-${{ github.run_id }}',
           'path: |',
-          `  ${TRACE_DB_ARTIFACT_GLOB}`,
+          ...TRACE_DB_ARTIFACT_GLOBS.map((glob) => `  ${glob}`),
           "  ${{ job.status == 'failure' && format('{0}/project-graph.json', env.NX_WORKSPACE_DATA_DIRECTORY || '.nx/workspace-data') || '' }}",
           "  ${{ job.status == 'failure' && format('{0}/d/daemon.log', env.NX_WORKSPACE_DATA_DIRECTORY || '.nx/workspace-data') || '' }}",
           'if-no-files-found: ignore',
@@ -1471,7 +1473,7 @@ function renderCrossTestExecutionJob(options: CiWorkflowDefinitionOptions): stri
     needs: main
 ${options.macosRunsOn === undefined ? '    runs-on: macos-latest' : renderRunsOnLine(options.macosRunsOn)}
     timeout-minutes: ${CROSS_TEST_JOB_TIMEOUT_MINUTES}
-    if: \${{ needs.main.result == 'success' }}
+${options.remoteCache?.auth === 'oidc' ? '    permissions:\n      contents: read\n      id-token: write\n' : ''}    if: \${{ needs.main.result == 'success' }}
     env:
       GH_TOKEN: \${{ github.token }}
 ${remoteCacheJobEnvLines(options.remoteCache, 'public')}${mbxRemoteJobEnvLines(options.mbxRemote, 'public')}${cargoCredentialJobEnvLines(options.cargoCredentials)}${privateNpmReadTokenJobEnv(options)}    steps:
@@ -1650,6 +1652,9 @@ function renderE2eDeploymentJob(options: CiWorkflowDefinitionOptions): string {
     needs: main
 ${renderRunsOnLine(options.runsOn)}
     timeout-minutes: 15
+    permissions:
+      contents: read
+${options.remoteCache?.auth === 'oidc' ? '      id-token: write\n' : ''}      statuses: write
 ${environmentLine(options.environments?.staging)}    if: \${{ needs.main.result == 'success' && needs.main.outputs.deployment-stage != '' }}
     env:
       GH_TOKEN: \${{ github.token }}
@@ -1681,6 +1686,10 @@ function renderProductionDeployJob(options: CiWorkflowDefinitionOptions): string
     needs: ${needs}
 ${renderRunsOnLine(options.runsOn)}
     timeout-minutes: 30
+    permissions:
+      contents: read
+      deployments: write
+${options.remoteCache?.auth === 'oidc' ? '      id-token: write\n' : ''}      statuses: write
     # prettier-ignore
     if: \${{ !cancelled() && github.event_name == 'push' && github.ref == ${stagingRefLiteral(options)} && needs.main.result == 'success'${e2eGate} }}
 ${environmentLine(options.environments?.production)}    env:
@@ -1703,7 +1712,17 @@ ${renderCiWorkflowSteps(followUpCleanupStep(numbers), options)}`;
  * import them at runtime (lmao is not a runtime dependency), so a test pins
  * this glob to them.
  */
-export const TRACE_DB_ARTIFACT_GLOB = 'packages/**/.cache/lmao/trace-results.db*';
+/**
+ * Depth-bounded globs covering flat (`packages/<pkg>`) and layered (`packages/<layer>/<pkg>`)
+ * workspace layouts without `packages/**`, which caused `actions/upload-artifact` to spend
+ * 4-6 minutes walking nested `node_modules/` and Rust `target/` trees.
+ */
+export const TRACE_DB_ARTIFACT_GLOBS = [
+  'packages/*/.cache/lmao/trace-results.db*',
+  'packages/*/*/.cache/lmao/trace-results.db*',
+] as const;
+
+export const TRACE_DB_ARTIFACT_GLOB = TRACE_DB_ARTIFACT_GLOBS.join('\n');
 
 export function artifactStepLines(
   provider: PackageSmooGithub['actionsProvider'],

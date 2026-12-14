@@ -145,7 +145,8 @@ describe('CI workflow definition', () => {
       expect(upload?.with?.['include-hidden-files']).toBe(true);
       expect(upload?.with?.['if-no-files-found']).toBe('ignore');
       expect(upload?.with?.path?.trim().split('\n')).toEqual([
-        'packages/**/.cache/lmao/trace-results.db*',
+        'packages/*/.cache/lmao/trace-results.db*',
+        'packages/*/*/.cache/lmao/trace-results.db*',
         "${{ job.status == 'failure' && format('{0}/project-graph.json', env.NX_WORKSPACE_DATA_DIRECTORY || '.nx/workspace-data') || '' }}",
         "${{ job.status == 'failure' && format('{0}/d/daemon.log', env.NX_WORKSPACE_DATA_DIRECTORY || '.nx/workspace-data') || '' }}",
       ]);
@@ -659,9 +660,9 @@ describe('CI workflow definition', () => {
       }),
     );
     expect(Bun.YAML.parse(literalRendered)).toMatchObject({
-      permissions: { 'id-token': 'write' },
       jobs: {
         main: {
+          permissions: { 'id-token': 'write' },
           if: "${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}",
           env: {
             NX_SELF_HOSTED_REMOTE_CACHE_SERVER: 'http://10.89.0.1:8765',
@@ -682,9 +683,9 @@ describe('CI workflow definition', () => {
       }),
     );
     expect(Bun.YAML.parse(varRendered)).toMatchObject({
-      permissions: { 'id-token': 'write' },
       jobs: {
         main: {
+          permissions: { 'id-token': 'write' },
           env: {
             NX_SELF_HOSTED_REMOTE_CACHE_SERVER: '${{ vars.NX_REMOTE_CACHE_SERVER }}',
             NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: '${{ vars.NX_REMOTE_CACHE_SERVER }}',

@@ -23,6 +23,10 @@ runs:
     # checkout may claim it current. A `!node_modules/.smoo-install` path cannot do this: actions/cache
     # archives a listed directory whole and drops excludes inside it (actions/toolkit#713), so Publish
     # run 39143439571 still restored the stamp and skipped the install.
-    - name: Drop the restored install stamp
+    - name: Drop the restored install stamp and stale dangling links
       shell: bash
-      run: rm -f node_modules/.smoo-install
+      run: |
+        rm -f node_modules/.smoo-install
+        if [ -d node_modules ]; then
+          find node_modules -maxdepth 2 -type l ! -exec test -e {} \; -delete 2>/dev/null || true
+        fi
