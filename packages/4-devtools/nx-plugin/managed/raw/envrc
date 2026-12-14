@@ -30,10 +30,17 @@ if [ -f nix-binary-cache.sh ]; then
   # shellcheck source=/dev/null
   . ./nix-binary-cache.sh
   if [ -n "${SMOO_NIX_EXTRA_SUBSTITUTERS-}" ] && [ -n "${SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS-}" ]; then
-    smoo_devenv_args+=(
-      --nix-option extra-substituters "$SMOO_NIX_EXTRA_SUBSTITUTERS"
-      --nix-option extra-trusted-public-keys "$SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS"
-    )
+    # Pass one --nix-option per token: devenv's clap parser splits --nix-option values on
+    # whitespace before pairing (chunks(2)), so a space-separated multi-key string shifts
+    # subsequent --nix-option pairs and fails with "Failed to set nix option: <key2> = ...".
+    # Nix's extra-* settings append on repeated --option flags.
+    for smoo_sub in $SMOO_NIX_EXTRA_SUBSTITUTERS; do
+      smoo_devenv_args+=(--nix-option extra-substituters "$smoo_sub")
+    done
+    for smoo_key in $SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS; do
+      smoo_devenv_args+=(--nix-option extra-trusted-public-keys "$smoo_key")
+    done
+    unset smoo_sub smoo_key
     if [ -z "${CI-}" ] && [ -z "${SMOO_NIX_CACHE_QUIET-}" ] && has nix; then
       smoo_nix_cfg="$(nix config show 2>/dev/null || true)"
       smoo_nix_user="${USER:-$(id -un 2>/dev/null || true)}"

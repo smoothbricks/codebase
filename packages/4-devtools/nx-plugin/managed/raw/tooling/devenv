@@ -54,17 +54,29 @@ if [ -z "$DEVENV_BIN" ]; then
 fi
 
 NIX_CACHE_ARGS=()
-if [ -f "$DEVENV_DIR/nix-binary-cache.sh" ]; then
+smoo_has_cache_opt=0
+for smoo_arg in "$@"; do
+    if [ "$smoo_arg" = "extra-substituters" ]; then
+        smoo_has_cache_opt=1
+        break
+    fi
+done
+if [ "$smoo_has_cache_opt" -eq 0 ] && [ -f "$DEVENV_DIR/nix-binary-cache.sh" ]; then
     # shellcheck source=/dev/null
     . "$DEVENV_DIR/nix-binary-cache.sh"
     if [ -n "${SMOO_NIX_EXTRA_SUBSTITUTERS-}" ] && [ -n "${SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS-}" ]; then
-        NIX_CACHE_ARGS=(
-            --nix-option extra-substituters "$SMOO_NIX_EXTRA_SUBSTITUTERS"
-            --nix-option extra-trusted-public-keys "$SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS"
-        )
+        # Emit one --nix-option per token (devenv splits whitespace inside --nix-option values).
+        for smoo_sub in $SMOO_NIX_EXTRA_SUBSTITUTERS; do
+            NIX_CACHE_ARGS+=(--nix-option extra-substituters "$smoo_sub")
+        done
+        for smoo_key in $SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS; do
+            NIX_CACHE_ARGS+=(--nix-option extra-trusted-public-keys "$smoo_key")
+        done
+        unset smoo_sub smoo_key
     fi
     unset SMOO_NIX_EXTRA_SUBSTITUTERS SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS
 fi
+unset smoo_has_cache_opt smoo_arg
 
 # If we're in a project, just run devenv
 if [ -f devenv.nix ]; then

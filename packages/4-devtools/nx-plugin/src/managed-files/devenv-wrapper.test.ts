@@ -148,6 +148,39 @@ test('tooling/devenv forwards --nix-option flags from tooling/direnv/nix-binary-
       'https://nix.example.test',
       'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
     ]);
+
+    // Verify multi-key configs emit one --nix-option flag per token (never whitespace inside a value)
+    const multiScript = renderNixBinaryCacheScript({
+      url: 'https://nix.example.test',
+      publicKeys: [
+        'pub-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+        'fleet-1:AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=',
+      ],
+    });
+    writeFileSync(join(config, 'nix-binary-cache.sh'), multiScript);
+    const bashScript = [
+      '. "$1/nix-binary-cache.sh"',
+      'args=()',
+      'for sub in $SMOO_NIX_EXTRA_SUBSTITUTERS; do args+=(--nix-option extra-substituters "$sub"); done',
+      'for key in $SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS; do args+=(--nix-option extra-trusted-public-keys "$key"); done',
+      'printf "%s\n" "${args[@]}"',
+    ].join('\n');
+    const multiProbe = spawnSync('bash', ['-euo', 'pipefail', '-c', bashScript, '_', config], {
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    expect(multiProbe.status).toBe(0);
+    expect(multiProbe.stdout.trim().split('\n')).toEqual([
+      '--nix-option',
+      'extra-substituters',
+      'https://nix.example.test',
+      '--nix-option',
+      'extra-trusted-public-keys',
+      'pub-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+      '--nix-option',
+      'extra-trusted-public-keys',
+      'fleet-1:AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=',
+    ]);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
