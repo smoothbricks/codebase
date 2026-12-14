@@ -951,6 +951,33 @@ describe('published packages depend only on published workspace packages', () =>
       await rm(root, { recursive: true, force: true });
     }
   });
+
+  it('accepts a private dist:internal workspace leaf in dependencies of a publishable package', async () => {
+    const root = await createWorkspace({
+      rootName: '@smoothbricks/codebase',
+      packages: [
+        {
+          dir: 'leaf',
+          name: '@smoothbricks/leaf',
+          private: true,
+          nx: { name: 'leaf', tags: ['dist:internal'] },
+        },
+        {
+          dir: 'sdk',
+          name: '@smoothbricks/sdk',
+          nx: { name: 'sdk', tags: ['npm:public'] },
+          dependencies: { '@smoothbricks/leaf': 'workspace:*' },
+        },
+      ],
+    });
+    try {
+      const errors = captureConsoleErrors();
+      expect(validateWorkspaceDependencies(root)).toBe(0);
+      expect(errors).toEqual([]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('workspace package script policy', () => {

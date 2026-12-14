@@ -61,6 +61,7 @@ import {
   workspaceDependencyFields,
 } from '../lib/workspace.js';
 import type { ProjectTargets } from '../nx/index.js';
+import { isDistInternalPackage } from './bundle-internal-deps.js';
 
 /**
  * Packages that must exist exactly once in a consumer's module graph. A library
@@ -796,7 +797,7 @@ export function validateWorkspaceDependencies(root: string, options: PackageTarg
   failures += validateCiSkipTags(root, options);
   failures += validateCargoCrossLintTargets(root, options);
   const workspacePackages = getWorkspacePackages(root);
-  const workspaceNames = new Set(workspacePackages.map((pkg) => pkg.name));
+  const workspaceByName = new Map(workspacePackages.map((pkg) => [pkg.name, pkg]));
   const publishableNames = new Set(listPublishablePackages(root).map((pkg) => pkg.name));
   for (const pkg of listPackageJsonRecords(root)) {
     for (const field of workspaceDependencyFields) {
@@ -805,21 +806,24 @@ export function validateWorkspaceDependencies(root: string, options: PackageTarg
         continue;
       }
       for (const [name, range] of Object.entries(dependencies)) {
-        if (workspaceNames.has(name) && range !== 'workspace:*') {
+        const depPkg = workspaceByName.get(name);
+        if (depPkg !== undefined && range !== 'workspace:*') {
           console.error(`${pkg.path}: ${field}.${name} must use workspace:*`);
           failures++;
         }
         // A shipped package's runtime dependency must ship through the same
-        // release, or every publish pins whatever someone once pushed by hand:
-        // a downstream CLI released against an untagged client library for months.
+        // release (or be a private dist:internal leaf bundled into dist/ at pack
+        // time via dependencies), or every publish pins whatever someone once
+        // pushed by hand.
         if (
           field !== 'devDependencies' &&
           publishableNames.has(pkg.name) &&
-          workspaceNames.has(name) &&
-          !publishableNames.has(name)
+          depPkg !== undefined &&
+          !publishableNames.has(name) &&
+          !(field === 'dependencies' && isDistInternalPackage(depPkg))
         ) {
           console.error(
-            `${pkg.path}: ${field}.${name} is a workspace package the release never publishes (no npm:public/npm:private tag); tag it, or drop the dependency.`,
+            `${pkg.path}: ${field}.${name} is a workspace package the release never publishes (no npm:public/npm:private/dist:internal tag); tag it, or drop the dependency.`,
           );
           failures++;
         }

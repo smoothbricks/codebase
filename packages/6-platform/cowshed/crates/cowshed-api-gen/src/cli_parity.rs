@@ -143,6 +143,10 @@ const SETUP_DIALOG: &str = "setup's administrator authorization (the macOS dialo
                             on Linux) is a human step a library caller cannot provide (06_cli.md, \
                             rule 3)";
 
+const EPHEMERAL_SANDBOX: &str = "daemonless ephemeral directory sandboxing runs in-process without \
+                                 a Coordinator wire session; programmatic embedders call \
+                                 @smoothbricks/cowshed/sandbox directly";
+
 /// Every leaf verb and argument of the CLI, and its counterpart.
 #[rustfmt::skip]
 pub const PARITY: &[Row] = &[
@@ -402,6 +406,15 @@ pub const PARITY: &[Row] = &[
 
     row("skill install", "", field(&[("host.skillInstall", "")], &[member("Host.skillInstall")])),
     row("skill install", "harness", field(&[("host.skillInstall", "harnesses")], &[argument("Host.skillInstall", 0, "harnesses")])),
+
+    row("sandbox", "", Counterpart::CliOnly { reason: EPHEMERAL_SANDBOX }),
+    row("sandbox", "dir", Counterpart::CliOnly { reason: EPHEMERAL_SANDBOX }),
+    row("sandbox", "cwd", Counterpart::CliOnly { reason: EPHEMERAL_SANDBOX }),
+    row("sandbox", "read", Counterpart::CliOnly { reason: EPHEMERAL_SANDBOX }),
+    row("sandbox", "env", Counterpart::CliOnly { reason: EPHEMERAL_SANDBOX }),
+    row("sandbox", "ro", Counterpart::CliOnly { reason: EPHEMERAL_SANDBOX }),
+    row("sandbox", "loopback-any", Counterpart::CliOnly { reason: EPHEMERAL_SANDBOX }),
+    row("sandbox", "argv", Counterpart::CliOnly { reason: EPHEMERAL_SANDBOX }),
 ];
 
 /// What the check found, for the generator's one summary line.
