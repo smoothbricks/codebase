@@ -546,6 +546,7 @@ const ESLINT_CONFIG_FILES = [
   'eslint.config.mts',
   'eslint.config.cts',
 ];
+const OXLINT_CONFIG_FILES = ['.oxlintrc.json', 'oxlint.config.ts'] as const;
 /**
  * A config neither `bun lint` nor ESLint's lookup reaches, for the rules only ESLint can run: `bun lint` hands a
  * JavaScript rule no TypeScript program, so a type-directed custom rule is configured here and ESLint is passed the
@@ -570,6 +571,16 @@ interface TypedEslintConfig {
   readonly scopes: readonly string[];
 }
 
+/** An Oxlint config and what it loads (when TypeScript): the keys of the Oxlint pass that runs it. */
+interface OxlintConfig {
+  /** The config file, workspace-relative. */
+  readonly config: string;
+  /** The workspace modules it loads, transitively, workspace-relative and sorted; the config excluded. */
+  readonly imports: readonly string[];
+  /** The lock scopes of the installed packages those modules load by name, each where its module loads it; sorted. */
+  readonly scopes: readonly string[];
+}
+
 /** What the lint reads in this workspace and what its configuration loads. */
 interface EslintWorkspace {
   /** Whether a legacy `eslint.config.*` file is present at the workspace root. */
@@ -586,6 +597,8 @@ interface EslintWorkspace {
   readonly configScopes: readonly string[];
   /** The typed config each directory asked about holds, `null` for none: each closure is walked once per graph. */
   readonly typedConfigs: Map<string, TypedEslintConfig | null>;
+  /** The Oxlint config each directory asked about holds, `null` for none: each closure is walked once per graph. */
+  readonly oxlintConfigs: Map<string, OxlintConfig | null>;
   /** Nearest existing `tsconfig.json` at or above each directory asked about, workspace-relative, or `null` for none. */
   readonly nearestTsconfigs: Map<string, string | null>;
   /** Pre-bucketed `src/` file index and memoized TypeScript config host shared across this pass. */
@@ -628,8 +641,17 @@ async function eslintWorkspace(workspaceRoot: string): Promise<EslintWorkspace |
   const configs = ESLINT_CONFIG_FILES.filter((name) => existsSync(join(workspaceRoot, name)));
   const hasEslintConfig = configs.length > 0;
   const nativeTypedLinter = hasEslintConfig ? null : resolveNativeTypedLinter(workspaceRoot);
-  if (!hasEslintConfig && nativeTypedLinter === null) return null;
-  const indexed = new Set(await globIndexedFiles(workspaceRoot, [ESLINT_SOURCES_GLOB, '**/*.json']));
+  const hasRootOxlintConfig = OXLINT_CONFIG_FILES.some((name) => existsSync(join(workspaceRoot, name)));
+  if (!hasEslintConfig && nativeTypedLinter === null && !hasRootOxlintConfig) {
+    const oxlintFiles = await globIndexedFiles(
+      workspaceRoot,
+      OXLINT_CONFIG_FILES.map((name) => `**/${name}`),
+    );
+    if (oxlintFiles.length === 0) return null;
+  }
+  const indexed = new Set(
+    await globIndexedFiles(workspaceRoot, [ESLINT_SOURCES_GLOB, '**/*.json', '**/.oxlintrc.json']),
+  );
   const closure = hasEslintConfig
     ? eslintConfigClosure(workspaceRoot, configs, indexed)
     : { files: [], packageLoads: [] };
@@ -642,6 +664,7 @@ async function eslintWorkspace(workspaceRoot: string): Promise<EslintWorkspace |
     configImports: closure.files,
     configScopes: hasEslintConfig ? bunLoadScopes(workspaceRoot, closure.packageLoads) : [],
     typedConfigs: new Map(),
+    oxlintConfigs: new Map(),
     nearestTsconfigs: new Map(),
     sourcesCache: createEslintSourcesCache(sources),
   };
@@ -676,6 +699,37 @@ function nearestTypedConfig(
       eslint.typedConfigs.set(directory, typed);
     }
     if (typed !== null) return typed;
+  }
+  return null;
+}
+
+/**
+ * The Oxlint config that applies to `projectRoot`: the one in the nearest directory at or above it, or `null`.
+ * When the config is TypeScript (`oxlint.config.ts`), its transitive imports and lock scopes are computed so any
+ * change to a local plugin or helper it loads re-keys the lint target.
+ */
+function nearestOxlintConfig(workspaceRoot: string, projectRoot: string, eslint: EslintWorkspace): OxlintConfig | null {
+  for (const directory of typedConfigDirectories(projectRoot)) {
+    let oxlint = eslint.oxlintConfigs.get(directory);
+    if (oxlint === undefined) {
+      const configs = OXLINT_CONFIG_FILES.map((name) => posix.join(directory, name)).filter(
+        (candidate) => eslint.indexed.has(candidate) || existsSync(join(workspaceRoot, candidate)),
+      );
+      const [config] = configs;
+      if (configs.length > 1) {
+        throw new Error(`${configs.join(' and ')} are both the Oxlint config of ${directory}: keep one`);
+      }
+      if (config === undefined) {
+        oxlint = null;
+      } else if (config.endsWith('.ts')) {
+        const closure = eslintConfigClosure(workspaceRoot, [config], eslint.indexed);
+        oxlint = { config, imports: closure.files, scopes: bunLoadScopes(workspaceRoot, closure.packageLoads) };
+      } else {
+        oxlint = { config, imports: [], scopes: [] };
+      }
+      eslint.oxlintConfigs.set(directory, oxlint);
+    }
+    if (oxlint !== null) return oxlint;
   }
   return null;
 }
@@ -766,6 +820,8 @@ function projectLintCommands(
   tsconfigInputs: string[];
   eslintFileSet: EslintFileSet | null;
   typed: TypedEslintConfig | null;
+  oxlint: OxlintConfig | null;
+  hasLintSources: boolean;
   runsTidy: boolean;
   usesTidyToken: boolean;
 } {
@@ -774,6 +830,8 @@ function projectLintCommands(
   let tsconfigInputs: string[] = [];
   let eslintFileSet: EslintFileSet | null = null;
   let typed: TypedEslintConfig | null = null;
+  let oxlint: OxlintConfig | null = null;
+  let hasLintSources = false;
   let runsTidy = false;
   let usesTidyToken = false;
   const quote = (path: string) => `'${path.replaceAll("'", "'\"'\"'")}'`;
@@ -793,6 +851,7 @@ function projectLintCommands(
     // pattern no file matches, or leave a new file unlinted. The all-verdicts executor resolves the token when it runs,
     // and the list beside the command is the file set this graph resolved, for the inspectors that read it.
     if (sources.files.length > 0) {
+      hasLintSources = true;
       if (eslint.hasEslintConfig) {
         // Legacy workspace ESLint path (`eslint.config.*`).
         eslintFileSet = {
@@ -820,9 +879,22 @@ function projectLintCommands(
         commands.push(eslintFileSet.command);
         tsconfigInputs = lintTsconfigInputs(eslintFileSet.files, projectRoot, workspaceRoot, eslint, parsedTsconfigs);
       }
+      oxlint = nearestOxlintConfig(workspaceRoot, projectRoot, eslint);
+      if (oxlint !== null) {
+        const command = eslint.hasEslintConfig
+          ? `oxlint -A all -A nursery -c ${quote(oxlint.config)} ${ESLINT_SOURCES_TOKEN}`
+          : `oxlint -c ${quote(oxlint.config)} ${ESLINT_SOURCES_TOKEN}`;
+        commands.push(command);
+        if (eslintFileSet === null) {
+          eslintFileSet = {
+            command,
+            files: sources.files,
+          };
+        }
+      }
     }
   }
-  return { commands, inputs, tsconfigInputs, eslintFileSet, typed, runsTidy, usesTidyToken };
+  return { commands, inputs, tsconfigInputs, eslintFileSet, typed, oxlint, hasLintSources, runsTidy, usesTidyToken };
 }
 
 type NapiArchitecture = 'arm64' | 'x64';
@@ -2764,17 +2836,21 @@ async function createProjectTargets(
     tsconfigInputs: lintTsconfig,
     eslintFileSet,
     typed: typedLint,
+    oxlint: oxlintLint,
+    hasLintSources,
     runsTidy,
     usesTidyToken,
   } = projectLintCommands(projectRoot, workspaceRoot, eslint, tidyMode, parsedTsconfigs);
   // The typed ESLint pass runs from the root's node_modules/.bin, and each linter loads the packages its
   // configs name; the jiti that reads a TypeScript config's loads is ESLint's.
   const runsEslint = eslintFileSet !== null && eslint?.hasEslintConfig === true;
-  const runsNativeTypedLinter = eslintFileSet !== null && eslint?.hasEslintConfig !== true;
+  const runsNativeTypedLinter =
+    eslintFileSet !== null && eslint?.hasEslintConfig !== true && eslint?.nativeTypedLinter !== null;
   const lintScopes = [
     ...bunLoadInput(rootManifests, [...(runsEslint ? ['eslint'] : [])]).externalDependencies,
     ...(runsEslint ? (eslint?.configScopes ?? []) : []),
     ...(typedLint?.scopes ?? []),
+    ...(oxlintLint?.scopes ?? []),
   ];
   // Every lint tool reaches its own verdict in one run: run-commands would end the
   // other tools once one fails, and their findings would surface a run later.
@@ -2807,9 +2883,24 @@ async function createProjectTargets(
         ...(typedLint?.imports ?? [])
           .filter((path) => !ESLINT_CONFIG_FILES.includes(path) && eslint?.configImports.includes(path) !== true)
           .map((path) => `{workspaceRoot}/${path}`),
+        // Every path an Oxlint config of this project can have, whether or not a file is there: adding or removing
+        // `.oxlintrc.json` or `oxlint.config.ts` re-keys the lint without churning Rust-only projects.
+        ...(hasLintSources ? typedConfigDirectories(projectRoot) : []).flatMap((directory) =>
+          OXLINT_CONFIG_FILES.map((name) => `{workspaceRoot}/${posix.join(directory, name)}`),
+        ),
+        ...(oxlintLint?.imports ?? [])
+          .filter(
+            (path) =>
+              !ESLINT_CONFIG_FILES.includes(path) &&
+              eslint?.configImports.includes(path) !== true &&
+              typedLint?.imports.includes(path) !== true,
+          )
+          .map((path) => `{workspaceRoot}/${path}`),
         ...(lintScopes.length > 0 ? [bunScopeInput(projectRoot, lintScopes)] : []),
         // Legacy bun lint binary input only when ESLint config mode is active.
         ...(runsEslint ? [LINT_BUN_INPUT] : []),
+        // Oxlint binary on PATH (from devenv), keyed by its reported version when an Oxlint config applies.
+        ...(oxlintLint !== null ? [runtimeInput('oxlint --version')] : []),
         // The type-aware linter reads the nearest tsconfig.json above each linted file and its `extends` chain.
         ...lintTsconfig,
       ],

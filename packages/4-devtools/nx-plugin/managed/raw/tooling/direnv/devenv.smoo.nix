@@ -776,6 +776,9 @@ in {
       # The pinned tidy formatter: profile/bin precedes /usr/bin on PATH so it
       # shadows macOS's HTML /usr/bin/tidy in shells and git hooks alike.
       pkgs.tidy
+      # Pinned Oxlint binary for .oxlintrc.json / oxlint.config.ts and Oxlint
+      # JS plugins that bun lint (eslint.config.* reader) does not execute.
+      pkgs.oxlint
       # Smoo's GitHub Actions validator uses the managed prebuilt package above.
       pkgs.jactionlint
       # Keep jactionlint's default shell and Python checks in the same pinned closure.

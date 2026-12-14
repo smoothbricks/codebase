@@ -49,7 +49,7 @@ import {
   pluginInstalledIn,
   scriptcBinModules,
 } from './index.js';
-import { scriptcVersionInput, shellWord } from './runtime-input.js';
+import { runtimeInput, scriptcVersionInput, shellWord } from './runtime-input.js';
 import { bunTestFileNamesInput } from './test-timings.js';
 import { GIT_FORMAT_STAGED_FILE, tidyPatternsInput } from './tidy-sources.js';
 import { nativeToolDependsOn, resolveNativeTools } from './tool-bins.js';
@@ -2496,12 +2496,14 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       });
       expect(lint?.options?.commands).toEqual([lint?.metadata?.eslintFileSet.command]);
       // The tests directory is keyed as a glob; the index, which holds no ignored file, decides what it hashes. The
-      // project's typed-config candidates are keyed beside it and are no program file.
+      // project's typed-config and Oxlint-config candidates are keyed beside it and are no program file.
       const programInputs = (lint?.inputs ?? []).filter(
         (input): input is string =>
           typeof input === 'string' &&
           input.startsWith('{workspaceRoot}/packages/example/') &&
-          !input.includes('/eslint.typed.config.'),
+          !input.includes('/eslint.typed.config.') &&
+          !input.endsWith('/.oxlintrc.json') &&
+          !input.endsWith('/oxlint.config.ts'),
       );
       expect(programInputs).toEqual(['{workspaceRoot}/packages/example/tests/**/*.{js,jsx,cjs,mjs,ts,tsx,cts,mts}']);
     } finally {
@@ -2601,6 +2603,106 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // the root's config loads is not this lint's.
       expect(nearest.lint?.inputs).toContain('{workspaceRoot}/eslint.typed.config.mjs');
       expect(keyedTooling(nearest.lint)).toEqual([]);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it('adds one PATH-resolved Oxlint pass over the nearest .oxlintrc.json or oxlint.config.ts alongside tidy and bun lint', async () => {
+    const workspace = await createWorkspace();
+    try {
+      await workspace.write('tidy.json', '{}\n');
+      await workspace.write('eslint.config.mjs', 'export default [{ files: ["**/*.ts"] }];\n');
+      for (const name of ['owner', 'plain']) {
+        await workspace.write(`packages/${name}/package.json`, `{"name":"${name}"}\n`);
+        await workspace.write(`packages/${name}/src/index.ts`, 'export const value = 1;\n');
+      }
+      const oxlintVersion = runtimeInput('oxlint --version');
+      const oxlintPass = (config: string) => `oxlint -A all -A nursery -c '${config}' {eslintSources}`;
+
+      // No Oxlint config anywhere: tidy and bun lint run, and oxlint is absent from commands and inputs.
+      const withoutOxlint = await inferProjectTargets(workspace, 'packages/plain/package.json');
+      expect(withoutOxlint.lint?.options?.commands).toEqual([
+        `${TIDY_CHECK_PREFIX} 'packages/plain'`,
+        BUN_LINT_COMMAND,
+      ]);
+      expect(withoutOxlint.lint?.inputs).not.toContainEqual(oxlintVersion);
+      expect(withoutOxlint.lint?.inputs).not.toContainEqual({ env: 'SMOO_OXLINT' });
+      for (const candidate of [
+        '.oxlintrc.json',
+        'oxlint.config.ts',
+        'packages/.oxlintrc.json',
+        'packages/plain/.oxlintrc.json',
+        'packages/plain/oxlint.config.ts',
+      ]) {
+        expect({ candidate, keyed: hashes(withoutOxlint.lint, candidate) }).toEqual({ candidate, keyed: true });
+      }
+      expect(hashes(withoutOxlint.lint, 'packages/owner/.oxlintrc.json')).toBe(false);
+
+      // A project's own .oxlintrc.json adds the Oxlint pass (with built-in categories disabled beside bun lint)
+      // and runtimeInput('oxlint --version') to that project alone, with no SMOO_OXLINT env var.
+      const ownerConfig = 'packages/owner/.oxlintrc.json';
+      await workspace.write(ownerConfig, '{"rules":{}}\n');
+      const owner = await inferProjectTargets(workspace, 'packages/owner/package.json');
+      expect(owner.lint?.options?.commands).toEqual([
+        `${TIDY_CHECK_PREFIX} 'packages/owner'`,
+        BUN_LINT_COMMAND,
+        oxlintPass(ownerConfig),
+      ]);
+      expect(owner.lint?.options?.eslintProjectRoot).toBe('packages/owner');
+      expect(owner.lint?.inputs).toContainEqual(oxlintVersion);
+      expect(owner.lint?.inputs).not.toContainEqual({ env: 'SMOO_OXLINT' });
+      expect(owner.lint?.inputs).toContain(`{workspaceRoot}/${ownerConfig}`);
+      const plain = await inferProjectTargets(workspace, 'packages/plain/package.json');
+      expect(plain.lint?.options?.commands).toEqual([`${TIDY_CHECK_PREFIX} 'packages/plain'`, BUN_LINT_COMMAND]);
+      expect(plain.lint?.inputs).not.toContainEqual(oxlintVersion);
+      expect(plain.lint?.inputs).not.toContainEqual({ env: 'SMOO_OXLINT' });
+
+      // A workspace-root oxlint.config.ts applies to every project with none nearer, keying its imports; nearest wins.
+      await mkdir(join(workspace.context.workspaceRoot, 'node_modules'), { recursive: true });
+      await symlink(JITI_DIRECTORY, join(workspace.context.workspaceRoot, 'node_modules/jiti'));
+      await workspace.write(
+        'oxlint.config.ts',
+        "import { plugin } from './tooling/checks/oxlint-plugin.mjs';\nexport default { jsPlugins: [plugin] };\n",
+      );
+      await workspace.write('tooling/checks/package.json', '{"type":"module"}\n');
+      await workspace.write('tooling/checks/oxlint-plugin.mjs', 'export const plugin = {};\n');
+      const rooted = await inferProjectTargets(workspace, 'packages/plain/package.json');
+      expect(rooted.lint?.options?.commands).toEqual([
+        `${TIDY_CHECK_PREFIX} 'packages/plain'`,
+        BUN_LINT_COMMAND,
+        oxlintPass('oxlint.config.ts'),
+      ]);
+      expect(rooted.lint?.inputs).toContainEqual(oxlintVersion);
+      expect(rooted.lint?.inputs).not.toContainEqual({ env: 'SMOO_OXLINT' });
+      expect(rooted.lint?.inputs).toContain('{workspaceRoot}/oxlint.config.ts');
+      expect(keyedTooling(rooted.lint)).toEqual(['tooling/checks/oxlint-plugin.mjs', 'tooling/checks/package.json']);
+      const nearest = await inferProjectTargets(workspace, 'packages/owner/package.json');
+      expect(nearest.lint?.options?.commands).toEqual([
+        `${TIDY_CHECK_PREFIX} 'packages/owner'`,
+        BUN_LINT_COMMAND,
+        oxlintPass(ownerConfig),
+      ]);
+      expect(nearest.lint?.inputs).toContainEqual(oxlintVersion);
+      expect(nearest.lint?.inputs).not.toContainEqual({ env: 'SMOO_OXLINT' });
+      expect(keyedTooling(nearest.lint)).toEqual([]);
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
+  it('infers Oxlint lint targets even in workspaces with no eslint.config.*', async () => {
+    const workspace = await createWorkspace();
+    try {
+      await workspace.write('.oxlintrc.json', '{"rules":{}}\n');
+      await workspace.write('packages/app/package.json', '{"name":"app"}\n');
+      await workspace.write('packages/app/src/index.ts', 'export const value = 1;\n');
+      const targets = await inferProjectTargets(workspace, 'packages/app/package.json');
+      expect(targets.lint?.options?.commands).toEqual(["oxlint -c '.oxlintrc.json' {eslintSources}"]);
+      expect(targets.lint?.options?.eslintProjectRoot).toBe('packages/app');
+      expect(targets.lint?.inputs).toContainEqual(runtimeInput('oxlint --version'));
+      expect(targets.lint?.inputs).not.toContainEqual({ env: 'SMOO_OXLINT' });
+      expect(targets.lint?.inputs).not.toContainEqual({ env: 'SMOO_LINT_BUN' });
     } finally {
       await workspace.cleanup();
     }
