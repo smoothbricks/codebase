@@ -1,17 +1,12 @@
-//! The mount namespace of a launch: the directories it hides (04_sandbox.md, "Linux
-//! enforcement").
+//! The mount namespace of a launch: the directories it hides and the workspace denies it enforces.
 //!
-//! Landlock decides opens, never `connect(2)` on a pathname Unix socket (measured on kernel 6.18,
-//! Landlock ABI 7: a job under a full ruleset reached the user's D-Bus socket and started a
-//! process outside its sandbox through the user service manager). What a launch must not connect
-//! to is therefore hidden by name: each such directory gets an empty read-only tmpfs mounted
-//! over it in the launch's own mount namespace, and the paths beneath it the policy does admit
-//! are bound back into that tmpfs from descriptors opened before it covered them.
+//! Landlock decides opens, never `connect(2)` on a pathname Unix socket. What a launch must not
+//! connect to is therefore hidden by name: each such directory gets an empty read-only tmpfs
+//! mounted over it in the launch's own mount namespace, and the paths beneath it the policy does
+//! admit are bound back into that tmpfs from descriptors opened before it covered them.
 //!
 //! Every mount of the namespace is made a slave of the host's first, so nothing mounted here
-//! reaches the host and a host-side unmount still propagates in: a workspace dataset mounted
-//! before the launch unmounts from the host while the launch runs, unless the launch itself
-//! holds it busy, as it would without a namespace (measured with `zfs unmount`).
+//! reaches the host and a host-side unmount still propagates in.
 
 use std::ffi::{CStr, CString};
 use std::fs::{self, DirBuilder, File, OpenOptions};
@@ -21,7 +16,8 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 
-use super::failure::Failure;
+use crate::failure::Failure;
+use crate::open_path::open_path;
 
 /// Linux new-mount-API constants (kernel >= 5.2; Landlock ABI 3 already requires >= 5.19).
 const FSOPEN_CLOEXEC: libc::c_uint = 0x0000_0001;
@@ -44,22 +40,24 @@ const ST_RELATIME_BIT: libc::c_ulong = 0x1000;
 
 /// One directory hidden behind an empty tmpfs, and the paths beneath it that stay reachable.
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Mask {
-    pub(super) directory: PathBuf,
+pub struct Mask {
+    pub directory: PathBuf,
     /// Sorted, none beneath another: a kept directory is bound with everything in it.
-    pub(super) kept: Vec<PathBuf>,
+    pub kept: Vec<PathBuf>,
 }
 
 /// The user's runtime directory, where the user service manager, the session bus and the user's
 /// agents listen.
-pub(super) fn user_runtime_directory(uid: u32) -> PathBuf {
+#[must_use]
+pub fn user_runtime_directory(uid: u32) -> PathBuf {
     PathBuf::from(format!("/run/user/{uid}"))
 }
 
 /// What to hide and what to keep: each of `directories` not beneath another of them, with every
 /// path of `reachable` strictly beneath it. A reachable path that is a hidden directory itself,
 /// or above one, keeps nothing of it: the mask is the narrower decision.
-pub(super) fn masks(directories: &[PathBuf], reachable: &[PathBuf]) -> Vec<Mask> {
+#[must_use]
+pub fn masks(directories: &[PathBuf], reachable: &[PathBuf]) -> Vec<Mask> {
     outermost(directories)
         .into_iter()
         .map(|directory| {
@@ -91,7 +89,8 @@ fn outermost<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Vec<&'a PathBu
 }
 
 /// Whether `error` says the path names nothing.
-pub(super) fn is_absent(error: &io::Error) -> bool {
+#[must_use]
+pub fn is_absent(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -101,11 +100,11 @@ pub(super) fn is_absent(error: &io::Error) -> bool {
 /// Enter a mount namespace of this process's own, hide `masks`, and enforce workspace-relative
 /// `deny` (read+write denied) and `deny_write` (read-only) paths in it. The caller holds
 /// `CAP_SYS_ADMIN` over its user namespace, and is one thread.
-pub(super) fn enter(
-    masks: &[Mask],
-    deny: &[PathBuf],
-    deny_write: &[PathBuf],
-) -> Result<(), Failure> {
+///
+/// # Errors
+///
+/// Returns [`Failure`] if entering the mount namespace or installing any mount overlay fails.
+pub fn enter(masks: &[Mask], deny: &[PathBuf], deny_write: &[PathBuf]) -> Result<(), Failure> {
     // SAFETY: unshare takes flags only.
     if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
         return Err(Failure::last("enter", "a mount namespace"));
@@ -376,7 +375,7 @@ fn hide(mask: &Mask) -> Result<(), Failure> {
     }
     let mut kept = Vec::with_capacity(mask.kept.len());
     for path in &mask.kept {
-        let held = match cowshed_os::fsio::open_path(path) {
+        let held = match open_path(path) {
             Ok(held) => File::from(held),
             Err(error) if is_absent(&error) => continue,
             Err(error) => return Err(Failure::new("open", path.display(), error)),

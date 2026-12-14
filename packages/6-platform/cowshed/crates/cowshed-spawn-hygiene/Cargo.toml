@@ -1,0 +1,22 @@
+[package]
+name = "cowshed-spawn-hygiene"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+# Minimal process spawn hygiene primitives:
+# - `fork_lock`: process-wide RwLock guarding child spawns against concurrent descriptor creation
+#   and release (`ForkLock`, `Fenced<T>`, `Spawn`, `Run`, and optional `RunAsync`).
+# - `descriptors`: post-`fork` zero-allocation `pre_exec` close-on-exec descriptor sweep
+#   (`prepare_child_descriptors`).
+[dependencies]
+libc = "0.2"
+tokio = { workspace = true, optional = true }
+
+[features]
+tokio = ["dep:tokio"]
+# Test-support probes (`held_exclusive`, `held_shared`, `hold_exclusive`, `spawn_count`).
+test-hooks = []
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

@@ -10,6 +10,7 @@ pub mod copy;
 pub mod declared_land;
 pub mod developer_links;
 pub mod doctor;
+pub mod ephemeral_sandbox;
 pub mod error;
 pub mod exec;
 pub mod gate_watch;

@@ -1,4 +1,4 @@
-//! The launcher, the Linux counterpart of `sandbox-exec` (04_sandbox.md, "Linux enforcement"):
+//! The launcher, the Linux counterpart of `sandbox-exec`:
 //! `[-D BUILD_VOLUME=<path>] -f <profile> -- <command> [argument…]`, as the whole command line
 //! of `cowshed-sandbox-exec` ([`main`]) and after the verb `__sandbox-exec` of a binary that is
 //! its own launcher ([`dispatch`]). Both are this one function, [`run`].
@@ -25,14 +25,13 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use super::connector;
-use super::failure::Failure;
-use super::landlock::{Abi, Network, Ruleset};
-use super::mounts;
-use super::profile::{Access, ExecAuthority, Profile, Scope};
-
-/// The first argument of a launcher invocation.
-pub(in crate::sandbox) const VERB: &str = "__sandbox-exec";
+use crate::connector;
+use crate::failure::Failure;
+use crate::landlock::{Abi, Network, Ruleset};
+use crate::mounts;
+use crate::open_path::open_path;
+use crate::profile::{Access, ExecAuthority, Profile, Scope};
+use crate::{Parameters, VERB};
 
 /// `EX_USAGE`.
 const EXIT_USAGE: i32 = 64;
@@ -41,28 +40,29 @@ const EXIT_PROFILE: i32 = 65;
 /// `EX_OSERR`.
 const EXIT_SYSTEM: i32 = 71;
 
-/// One launch as its command line names it.
-#[derive(Debug, Eq, PartialEq)]
-pub(super) struct Invocation {
-    pub(super) profile: PathBuf,
-    pub(super) build_volume: Option<PathBuf>,
-    pub(super) scratch_dir: Option<PathBuf>,
-    pub(super) scratch_parent: Option<PathBuf>,
-    /// The command and its arguments: never empty.
-    pub(super) command: Vec<OsString>,
+/// Write one diagnostic line to stderr in a single `write(2)` buffer so concurrent processes
+/// sharing one stderr file never interleave partial lines.
+fn write_stderr_line(message: fmt::Arguments<'_>) {
+    let mut line = String::new();
+    let _ = fmt::write(&mut line, message);
+    line.push('\n');
+    let _ = io::stderr().write_all(line.as_bytes());
 }
 
-/// The parameter names a launcher accepts with `-D NAME=<path>`.
-#[derive(Clone, Copy)]
-pub(in crate::sandbox) struct Parameters<'a> {
-    pub(in crate::sandbox) build_volume: &'a str,
-    pub(in crate::sandbox) scratch_dir: &'a str,
-    pub(in crate::sandbox) scratch_parent: &'a str,
+/// One launch as its command line names it.
+#[derive(Debug, Eq, PartialEq)]
+pub struct Invocation {
+    pub profile: PathBuf,
+    pub build_volume: Option<PathBuf>,
+    pub scratch_dir: Option<PathBuf>,
+    pub scratch_parent: Option<PathBuf>,
+    /// The command and its arguments: never empty.
+    pub command: Vec<OsString>,
 }
 
 /// A command line that is not a launch.
 #[derive(Debug, Eq, PartialEq)]
-pub(super) struct Usage(&'static str);
+pub struct Usage(&'static str);
 
 impl fmt::Display for Usage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -74,8 +74,15 @@ impl fmt::Display for Usage {
     }
 }
 
+impl std::error::Error for Usage {}
+
 /// The launch `arguments` name: a launcher's whole command line, a binary's after [`VERB`].
-pub(super) fn parse(
+///
+/// # Errors
+///
+/// Returns [`Usage`] when the command line omits `-f <profile>`, `--`, or the command, or names
+/// unknown flags or duplicate bindings.
+pub fn parse(
     arguments: impl IntoIterator<Item = OsString>,
     parameters: Parameters<'_>,
 ) -> Result<Invocation, Usage> {
@@ -144,7 +151,8 @@ pub(super) fn parse(
 /// Run this process as a launcher when its first argument is [`VERB`]: the exit code of a
 /// launch that failed, or `None` when this process is not a launcher. A launch that succeeds
 /// never returns.
-pub(in crate::sandbox) fn dispatch(parameters: Parameters<'_>) -> Option<i32> {
+#[must_use]
+pub fn dispatch(parameters: Parameters<'_>) -> Option<i32> {
     let mut arguments = std::env::args_os().skip(1);
     if arguments.next()? != VERB {
         return None;
@@ -154,7 +162,8 @@ pub(in crate::sandbox) fn dispatch(parameters: Parameters<'_>) -> Option<i32> {
 
 /// Run this process, which is a launcher and nothing else: the exit code of a launch that
 /// failed. A launch that succeeds never returns.
-pub(in crate::sandbox) fn main(parameters: Parameters<'_>) -> i32 {
+#[must_use]
+pub fn main(parameters: Parameters<'_>) -> i32 {
     run(std::env::args_os().skip(1), parameters)
 }
 
@@ -162,15 +171,15 @@ fn run(arguments: impl Iterator<Item = OsString>, parameters: Parameters<'_>) ->
     let invocation = match parse(arguments, parameters) {
         Ok(invocation) => invocation,
         Err(usage) => {
-            cowshed_os::eprintln!("cowshed: {usage}");
+            write_stderr_line(format_args!("cowshed: {usage}"));
             return EXIT_USAGE;
         }
     };
     let refused = |cause: &dyn fmt::Display| {
-        cowshed_os::eprintln!(
+        write_stderr_line(format_args!(
             "cowshed: cannot launch under the sandbox profile {}: {cause}",
             invocation.profile.display()
-        );
+        ));
         EXIT_PROFILE
     };
     let profile = match fs::read_to_string(&invocation.profile) {
@@ -193,14 +202,14 @@ fn run(arguments: impl Iterator<Item = OsString>, parameters: Parameters<'_>) ->
         ));
     }
     let failure = enter(&profile, &invocation);
-    cowshed_os::eprintln!("cowshed: {failure}");
+    write_stderr_line(format_args!("cowshed: {failure}"));
     EXIT_SYSTEM
 }
 
 /// Why a launch did not become its command.
 #[derive(Debug)]
 enum LaunchFailure {
-    Unsupported(super::landlock::Unsupported),
+    Unsupported(crate::landlock::Unsupported),
     System(Failure),
     /// The command itself could not start: said as `sandbox-exec` says it.
     Exec {
@@ -359,7 +368,7 @@ fn allow(
     access: Access,
     exec: bool,
 ) -> Result<(), Failure> {
-    let named = match cowshed_os::fsio::open_path(path) {
+    let named = match open_path(path) {
         Ok(named) => File::from(named),
         Err(error) if mounts::is_absent(&error) => return Ok(()),
         Err(error) => return Err(Failure::new("open", path.display(), error)),
@@ -436,7 +445,8 @@ fn loopback_up() -> io::Result<()> {
 
 /// The file an exec of `program` starts: `program` itself when it names a path, else the first
 /// entry of `search` (a `PATH`) that holds a file of that name.
-pub(super) fn resolve_program(
+#[must_use]
+pub fn resolve_program(
     program: &Path,
     search: Option<&OsStr>,
     is_file: impl Fn(&Path) -> bool,
@@ -484,7 +494,11 @@ const INTERPRETER_LIMIT: u64 = 4096;
 /// `read(offset, length)`. `None` for a static image and for anything that is not such an image
 /// (a script, another class or byte order): an exec of it then starts nothing this function
 /// would have admitted.
-pub(super) fn elf_interpreter(
+///
+/// # Errors
+///
+/// Returns any I/O error from `read`, or `InvalidData` for a malformed ELF header.
+pub fn elf_interpreter(
     read: impl Fn(u64, usize) -> io::Result<Vec<u8>>,
 ) -> io::Result<Option<PathBuf>> {
     let header = match read(0, 64) {
@@ -538,12 +552,7 @@ pub(super) fn elf_interpreter(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const PARAMETERS: Parameters<'static> = Parameters {
-        build_volume: "BUILD_VOLUME",
-        scratch_dir: "SCRATCH_DIR",
-        scratch_parent: "SCRATCH_PARENT",
-    };
+    use crate::DEFAULT_PARAMETERS;
 
     fn arguments(arguments: &[&str]) -> Vec<OsString> {
         arguments.iter().map(OsString::from).collect()
@@ -554,7 +563,7 @@ mod tests {
         assert_eq!(
             parse(
                 arguments(&["-f", "/s/run/profiles/a.sb", "--", "true"]),
-                PARAMETERS
+                DEFAULT_PARAMETERS
             ),
             Ok(Invocation {
                 profile: PathBuf::from("/s/run/profiles/a.sb"),
@@ -581,7 +590,7 @@ mod tests {
                     "echo -- -f",
                     "--",
                 ]),
-                PARAMETERS
+                DEFAULT_PARAMETERS
             ),
             Ok(Invocation {
                 profile: PathBuf::from("a.sb"),
@@ -634,7 +643,7 @@ mod tests {
             ),
             (&["true"][..], "an option without its value"),
         ] {
-            let usage = parse(arguments(line), PARAMETERS).unwrap_err();
+            let usage = parse(arguments(line), DEFAULT_PARAMETERS).unwrap_err();
             assert_eq!(usage, Usage(why), "{line:?}");
             assert!(usage.to_string().contains("-f <profile> --"), "{usage}");
         }

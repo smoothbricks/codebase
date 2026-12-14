@@ -8,6 +8,7 @@ publish.workspace = true
 # lock and lifecycle spans; process facts are procinfo's. Below both `cowshed-apfs` and `cowshed-core`, so the
 # disk-image layer builds without the workspace controller.
 [dependencies]
+cowshed-spawn-hygiene = { path = "../cowshed-spawn-hygiene", features = ["tokio"] }
 libc = "0.2"
 procinfo.workspace = true
 # The deadline vocabulary only (13_telemetry.md, "Dependency honesty"): lmao-core has no dependencies.
@@ -26,7 +27,7 @@ rustix = { version = "1", features = ["fs"] }
 # its test build only, so no shipped artifact counts syncs. `test_backstop` is not behind it: two
 # constants cost a binary nothing, and a test-only feature on a crate this low would give a
 # feature-unifying workspace two unit sets for everything above it.
-test-hooks = []
+test-hooks = ["cowshed-spawn-hygiene/test-hooks"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

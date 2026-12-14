@@ -21,13 +21,6 @@
 //! namespaces, the loopback connector, the hidden directories, then the ruleset. Linux has no
 //! system launcher, so a process launches through the one its own program named ([`NAMED`]).
 
-mod connector;
-mod failure;
-mod landlock;
-mod launcher;
-mod mounts;
-mod profile;
-
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -39,7 +32,14 @@ use super::{
 };
 use crate::capabilities::{GrantAccess, GrantScope};
 use cowshed_gateway_types::WorkspaceEndpoint;
-use profile::{Access, ExecAuthority, Profile, Rule, Scope};
+#[cfg(test)]
+use cowshed_linux_sandbox::mounts;
+use cowshed_linux_sandbox::profile::{self, Access, ExecAuthority, Profile, Rule, Scope};
+use cowshed_linux_sandbox::{Parameters, VERB as LAUNCHER_VERB, launcher};
+
+const _: () = assert!(
+    cowshed_linux_sandbox::LINUX_CONNECTOR_PORT == cowshed_gateway_types::LINUX_CONNECTOR_PORT
+);
 
 /// The kernel's name for the running executable: the image itself, whatever its path names now.
 const THIS_EXECUTABLE: &str = "/proc/self/exe";
@@ -71,7 +71,7 @@ static NAMED: OnceLock<Launcher> = OnceLock::new();
 fn own_launcher() -> Launcher {
     Launcher {
         program: PathBuf::from(THIS_EXECUTABLE),
-        verb: Some(launcher::VERB),
+        verb: Some(LAUNCHER_VERB),
     }
 }
 
@@ -462,7 +462,7 @@ pub(super) fn validate(policy: &ProfilePolicy<'_>) -> Result<(), SandboxError> {
     compile(policy, &MainSnapshotStore::Absent, false).map(drop)
 }
 
-const LAUNCHER_PARAMETERS: launcher::Parameters<'static> = launcher::Parameters {
+const LAUNCHER_PARAMETERS: Parameters<'static> = Parameters {
     build_volume: BUILD_VOLUME_PARAM,
     scratch_dir: SCRATCH_DIR_PARAM,
     scratch_parent: SCRATCH_PARENT_PARAM,

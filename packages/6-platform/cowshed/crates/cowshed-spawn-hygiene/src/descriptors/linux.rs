@@ -5,10 +5,7 @@
 use std::io;
 use std::process::Command;
 
-use super::{
-    DESCRIPTOR_PREPARATION_ERRNO, SUPERVISOR_FD_CEILING, SpawnFailure, WrapperStage,
-    mark_descriptor_close_on_exec,
-};
+use super::{DESCRIPTOR_PREPARATION_ERRNO, SUPERVISOR_FD_CEILING, mark_descriptor_close_on_exec};
 
 pub(super) fn mark_non_stdio_close_on_exec(limit: libc::rlim_t) -> io::Result<()> {
     mark_non_stdio_close_on_exec_with(
@@ -22,12 +19,8 @@ pub(super) fn mark_non_stdio_close_on_exec(limit: libc::rlim_t) -> io::Result<()
     )
 }
 
-pub(super) fn prepare_child_descriptors(command: &mut Command) -> Result<(), SpawnFailure> {
-    let descriptor_limit = descriptor_limit().map_err(|source| SpawnFailure {
-        stage: WrapperStage::PrepareChildDescriptors,
-        source,
-    })?;
-
+pub(super) fn prepare_child_descriptors(command: &mut Command) -> io::Result<()> {
+    let descriptor_limit = descriptor_limit()?;
     install_cloexec_pre_exec(command, descriptor_limit, mark_non_stdio_close_on_exec);
     Ok(())
 }
@@ -130,9 +123,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::cell::RefCell;
     use std::fs;
+
+    use super::*;
 
     #[test]
     fn descriptor_limit_reports_the_kernel_soft_limit() {

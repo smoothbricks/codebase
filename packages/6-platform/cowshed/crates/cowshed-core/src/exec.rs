@@ -7,14 +7,6 @@ use std::process::{Command, ExitStatus, Stdio};
 use crate::repository::is_lexically_canonical;
 use crate::sandbox::{SandboxConfig, SandboxError, SandboxProfileRole, seatbelt_profile};
 use cowshed_os::fork_lock::Spawn as _;
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "linux")]
-use linux as platform;
-#[cfg(target_os = "macos")]
-use macos as platform;
 mod profile_file;
 
 pub use profile_file::{ProfileFile, ProfileLaunch, collect_profiles, profile_directory};
@@ -174,58 +166,19 @@ impl From<SpawnFailure> for ExecError {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemSpawnRunner;
 
-const DESCRIPTOR_PREPARATION_ERRNO: libc::c_int = libc::EOWNERDEAD;
-const SUPERVISOR_FD_CEILING: usize = 4_096;
-#[cfg(all(test, target_os = "macos"))]
-use macos::{mark_macos_non_stdio_close_on_exec, validate_fd_listing_size};
-
-fn mark_descriptor_close_on_exec_with<Fcntl, LastError>(
-    descriptor: libc::c_int,
-    mut fcntl: Fcntl,
-    last_error: LastError,
-) -> io::Result<()>
-where
-    Fcntl: FnMut(libc::c_int, libc::c_int, libc::c_int) -> libc::c_int,
-    LastError: Fn() -> io::Error,
-{
-    let flags = fcntl(descriptor, libc::F_GETFD, 0);
-    if flags == -1 {
-        let error = last_error();
-        if error.raw_os_error() == Some(libc::EBADF) {
-            return Ok(());
-        }
-        return Err(error);
-    }
-    if flags & libc::FD_CLOEXEC == 0 {
-        let result = fcntl(descriptor, libc::F_SETFD, flags + libc::FD_CLOEXEC);
-        if result == -1 {
-            return Err(last_error());
-        }
-    }
-    Ok(())
-}
-
-fn mark_descriptor_close_on_exec(descriptor: libc::c_int) -> io::Result<()> {
-    mark_descriptor_close_on_exec_with(
-        descriptor,
-        |descriptor, command, argument| {
-            // SAFETY: fcntl accepts any integer descriptor; invalid descriptors report EBADF.
-            unsafe { libc::fcntl(descriptor, command, argument) }
-        },
-        io::Error::last_os_error,
-    )
-}
-
 /// Mark every non-stdio descriptor of `command`'s child close-on-exec between fork and exec: the
 /// one boundary a detached child (a deletion child, a declared land's after-land child) passes, so
 /// it holds no lock or ticket of the verb that started it (05_gateway.md "Deleting released images").
 pub fn prepare_child_descriptors(command: &mut Command) -> Result<(), SpawnFailure> {
-    platform::prepare_child_descriptors(command)
+    cowshed_spawn_hygiene::prepare_child_descriptors(command).map_err(|source| SpawnFailure {
+        stage: WrapperStage::PrepareChildDescriptors,
+        source,
+    })
 }
 
 pub(crate) fn classify_spawn_error(source: io::Error) -> SpawnFailure {
     SpawnFailure {
-        stage: if source.raw_os_error() == Some(DESCRIPTOR_PREPARATION_ERRNO) {
+        stage: if cowshed_spawn_hygiene::is_descriptor_preparation_error(&source) {
             WrapperStage::PrepareChildDescriptors
         } else {
             WrapperStage::Spawn
@@ -565,182 +518,6 @@ mod tests {
             -1
         );
         assert!(status.success());
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn descriptor_listing_accepts_low_and_high_bounds() {
-        let entry_size = std::mem::size_of::<libc::proc_fdinfo>();
-        let capacity = 2 * entry_size;
-
-        assert_eq!(validate_fd_listing_size(0, capacity).unwrap(), 0);
-        assert_eq!(
-            validate_fd_listing_size(entry_size as libc::c_int, capacity).unwrap(),
-            1
-        );
-        assert_eq!(
-            validate_fd_listing_size(capacity as libc::c_int, capacity).unwrap(),
-            2
-        );
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn descriptor_listing_rejects_negative_misaligned_and_overflow_sizes() {
-        let entry_size = std::mem::size_of::<libc::proc_fdinfo>();
-        let capacity = 2 * entry_size;
-
-        assert!(validate_fd_listing_size(-1, capacity).is_err());
-        for invalid in [
-            entry_size - 1,
-            capacity - 1,
-            capacity + 1,
-            capacity + entry_size,
-        ] {
-            let error = validate_fd_listing_size(invalid as libc::c_int, capacity).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-            assert_eq!(
-                error.to_string(),
-                "open descriptor listing exceeds the supervisor FD ceiling"
-            );
-        }
-    }
-
-    #[test]
-    fn descriptor_cloexec_preserves_existing_flags() {
-        let descriptor = 17;
-        let original_flags = 0b1010;
-        let invocations = RefCell::new(Vec::new());
-
-        mark_descriptor_close_on_exec_with(
-            descriptor,
-            |actual_descriptor, command, argument| {
-                invocations
-                    .borrow_mut()
-                    .push((actual_descriptor, command, argument));
-                if command == libc::F_GETFD {
-                    original_flags
-                } else {
-                    0
-                }
-            },
-            || panic!("successful fcntl calls must not read errno"),
-        )
-        .unwrap();
-
-        assert_eq!(
-            invocations.into_inner(),
-            vec![
-                (descriptor, libc::F_GETFD, 0),
-                (descriptor, libc::F_SETFD, original_flags | libc::FD_CLOEXEC)
-            ]
-        );
-    }
-
-    #[test]
-    fn descriptor_cloexec_skips_an_already_marked_descriptor() {
-        let invocations = std::cell::Cell::new(0);
-
-        mark_descriptor_close_on_exec_with(
-            17,
-            |_, command, _| {
-                invocations.set(invocations.get() + 1);
-                assert_eq!(command, libc::F_GETFD);
-                0b1010 | libc::FD_CLOEXEC
-            },
-            || panic!("successful fcntl calls must not read errno"),
-        )
-        .unwrap();
-
-        assert_eq!(invocations.get(), 1);
-    }
-
-    #[test]
-    fn descriptor_cloexec_handles_closed_descriptors_and_propagates_errors() {
-        mark_descriptor_close_on_exec(-1).unwrap();
-        mark_descriptor_close_on_exec_with(
-            17,
-            |_, _, _| -1,
-            || io::Error::from_raw_os_error(libc::EBADF),
-        )
-        .unwrap();
-
-        let get_error = mark_descriptor_close_on_exec_with(
-            17,
-            |_, _, _| -1,
-            || io::Error::from_raw_os_error(libc::EIO),
-        )
-        .unwrap_err();
-        assert_eq!(get_error.raw_os_error(), Some(libc::EIO));
-
-        let invocation = std::cell::Cell::new(0_u8);
-        let set_error = mark_descriptor_close_on_exec_with(
-            17,
-            |_, _, _| {
-                let current = invocation.get();
-                invocation.set(current + 1);
-                if current == 0 { 0 } else { -1 }
-            },
-            || io::Error::from_raw_os_error(libc::EPERM),
-        )
-        .unwrap_err();
-        assert_eq!(set_error.raw_os_error(), Some(libc::EPERM));
-        assert_eq!(invocation.get(), 2);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_descriptor_preparation_marks_real_non_stdio_descriptor_close_on_exec() {
-        use std::os::fd::AsRawFd;
-
-        let tree = TestTree::new();
-        let file = fs::File::open(&tree.root).unwrap();
-        let descriptor = file.as_raw_fd();
-        let original = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
-        assert_ne!(original, -1);
-        assert_ne!(
-            unsafe { libc::fcntl(descriptor, libc::F_SETFD, original & !libc::FD_CLOEXEC) },
-            -1
-        );
-        let mut descriptors = Box::<[libc::proc_fdinfo]>::new_uninit_slice(SUPERVISOR_FD_CEILING);
-
-        mark_macos_non_stdio_close_on_exec(&mut descriptors).unwrap();
-        let prepared = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
-        assert_ne!(
-            unsafe { libc::fcntl(descriptor, libc::F_SETFD, original) },
-            -1
-        );
-
-        assert_ne!(prepared, -1);
-        assert_ne!(prepared & libc::FD_CLOEXEC, 0);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn macos_descriptor_preparation_never_marks_stderr_close_on_exec() {
-        let original = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_GETFD) };
-        assert_ne!(original, -1);
-        assert_ne!(
-            unsafe {
-                libc::fcntl(
-                    libc::STDERR_FILENO,
-                    libc::F_SETFD,
-                    original & !libc::FD_CLOEXEC,
-                )
-            },
-            -1
-        );
-        let mut descriptors = Box::<[libc::proc_fdinfo]>::new_uninit_slice(SUPERVISOR_FD_CEILING);
-
-        mark_macos_non_stdio_close_on_exec(&mut descriptors).unwrap();
-        let prepared = unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_GETFD) };
-        assert_ne!(
-            unsafe { libc::fcntl(libc::STDERR_FILENO, libc::F_SETFD, original) },
-            -1
-        );
-
-        assert_ne!(prepared, -1);
-        assert_eq!(prepared & libc::FD_CLOEXEC, 0);
     }
 
     #[test]

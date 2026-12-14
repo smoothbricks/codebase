@@ -114,6 +114,12 @@ pub fn controller_state(home: &Path) -> [PathBuf; 2] {
     [support_directory(home), cache_directory(home)]
 }
 
+/// The host's default per-user workspace mount root:
+/// `/private/var/folders/cowshed/<uid>/mnt` on macOS, `<home>/.cowshed/mnt` on Linux.
+pub fn default_mount_root(home: &Path) -> PathBuf {
+    crate::storage::host_config::canonical_mount_root(home)
+}
+
 #[cfg(test)]
 mod install_wait_tests {
     use super::*;

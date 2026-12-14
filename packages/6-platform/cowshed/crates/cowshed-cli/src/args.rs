@@ -10,6 +10,7 @@ use cowshed_core::api::{
 };
 use cowshed_core::metadata::{EgressMode, EgressRule, MetadataError, WorkspaceName};
 use cowshed_core::repository::RepoId;
+use cowshed_core::sandbox::RunSandboxMode;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::num::{NonZeroU16, NonZeroUsize};
@@ -64,6 +65,7 @@ pub static COMMAND_GROUPS: &[CommandGroup] = &[
         commands: &[
             &BUILD_STATE,
             &DISK_COMMAND,
+            &SANDBOX,
             &LAND_TURN,
             &SUBTREE_ROOT,
             &RETIRE_DESCENDANTS,
@@ -132,6 +134,10 @@ pub enum Command {
     /// One `diskutil` or `hdiutil` invocation through cowshed's disk runner, for a caller that is
     /// not cowshed: no project, no daemon, the tool's own bytes and exit status.
     DiskCommand(DiskCommandArgs),
+    /// `sandbox --dir <path> [--cwd <rel>] [--read <path>]... [--env <KEY=VALUE>]... [--ro] [--loopback-any] -- <cmd...>`:
+    /// run one command confined to an arbitrary host directory without adopting a project or
+    /// contacting the daemon.
+    Sandbox(SandboxArgs),
     /// `land-turn <repo> -- <cmd...>`: one command run as its repository's land turn, in the order
     /// the lands asked, for a caller that is not cowshed: no project, no daemon, no runtime.
     LandTurn(LandTurnArgs),
@@ -216,6 +222,7 @@ impl Command {
             | Self::Setup(_)
             | Self::Gateway(_)
             | Self::DiskCommand(_)
+            | Self::Sandbox(_)
             | Self::LandTurn(_)
             | Self::AwaitTurns(_)
             | Self::WithdrawInstall(_)
@@ -273,6 +280,19 @@ pub struct DiskCommandArgs {
     pub registry_entry: Option<u64>,
     /// An explicitly selected gateway for disk admission; absent uses the host gateway.
     pub gateway_socket: Option<PathBuf>,
+}
+
+/// `sandbox --dir <path> [--cwd <rel>] [--read <path>]... [--env <KEY=VALUE>]... [--ro] [--loopback-any] -- <cmd...>`:
+/// an ephemeral directory sandbox invocation.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SandboxArgs {
+    pub dir: PathBuf,
+    pub cwd: Option<PathBuf>,
+    pub read: Vec<PathBuf>,
+    pub env: Vec<(String, String)>,
+    pub mode: RunSandboxMode,
+    pub loopback_any: bool,
+    pub argv: Vec<OsString>,
 }
 
 /// `land-turn <repo> [--workspace <ws>] [--outside-lock <path>] [--gateway-socket <path>] -- <cmd...>`:
@@ -1133,6 +1153,22 @@ pub fn cli_command() -> ClapCommand {
                 ),
         )
         .subcommand(
+            leaf("sandbox")
+                .arg(value_once("dir"))
+                .arg(value_once("cwd"))
+                .arg(append_value("read"))
+                .arg(append_value("env"))
+                .arg(flag("ro"))
+                .arg(flag("loopback-any"))
+                .arg(
+                    Arg::new("argv")
+                        .value_parser(value_parser!(OsString))
+                        .num_args(0..)
+                        .last(true)
+                        .allow_hyphen_values(true),
+                ),
+        )
+        .subcommand(
             leaf("land-turn")
                 .arg(positional("repo", 0..=1))
                 .arg(value("workspace"))
@@ -1340,6 +1376,7 @@ fn cli_from_matches(matches: ArgMatches) -> Result<Cli, UsageError> {
         "doc-commit" => parse_doc_commit(leaf)?,
         "doctor" => parse_doctor(leaf)?,
         "disk-command" => parse_disk_command(leaf, &global)?,
+        "sandbox" => parse_sandbox(leaf, &global)?,
         "land-turn" => parse_land_turn(leaf, &global)?,
         "subtree-root" => parse_subtree_root(leaf, &global)?,
         "retire-descendants" => parse_retire_descendants(leaf, &global)?,
@@ -1436,7 +1473,7 @@ fn translate_clap(error: clap::Error, args: &[OsString]) -> UsageError {
                     )
                 }
                 Some(spec)
-                    if matches!(spec.name, "land-turn" | "lock" | "hold")
+                    if matches!(spec.name, "land-turn" | "lock" | "hold" | "sandbox")
                         && !token.starts_with('-') =>
                 {
                     UsageError::new(
@@ -1793,6 +1830,130 @@ fn parse_disk_command(matches: &ArgMatches, global: &GlobalOptions) -> Result<Co
         args,
         registry_entry,
         gateway_socket,
+    }))
+}
+
+const SANDBOX: CommandSpec = CommandSpec {
+    name: "sandbox",
+    missing: "sandbox requires --dir <path> and a command after `--`",
+    args: "",
+    trailing: "-- <cmd...>",
+    summary: "run a command in an ephemeral directory sandbox",
+    about: &[
+        "Runs one argv command confined to an arbitrary host directory without adopting a project, creating a workspace, or contacting the cowshed daemon. Host $HOME, secrets (~/.ssh, ~/Desktop, ~/Library/Keychains), cowshed mounts, and /private/cowshed stay denied.",
+        "Each invocation prepares a private temporary state root outside `--dir` with its own HOME, XDG_* directories, TMPDIR, and sandbox profile, and removes it when the command exits. On macOS without `--loopback-any`, a free fixture port block is claimed for the child's lifetime and port-zero preload options are appended to NODE_OPTIONS and BUN_OPTIONS.",
+        "Child stdout and stderr pass through untouched and the child's exit code is cowshed's; `--json` and `--project` are refused.",
+    ],
+    options: &[
+        Opt {
+            spelling: "--dir <path>",
+            meaning: "host directory exposed as the sandboxed root",
+        },
+        Opt {
+            spelling: "--cwd <rel>",
+            meaning: "working directory inside `--dir` instead of the root",
+        },
+        Opt {
+            spelling: "--read <path>",
+            meaning: "additional host path granted read-only access (repeatable)",
+        },
+        Opt {
+            spelling: "--env <KEY=VALUE>",
+            meaning: "environment variable to pass to the child (repeatable)",
+        },
+        Opt {
+            spelling: "--ro",
+            meaning: "expose `--dir` read-only instead of read-write",
+        },
+        Opt {
+            spelling: "--loopback-any",
+            meaning: "allow outbound localhost TCP to any port instead of claiming a port block",
+        },
+    ],
+};
+
+fn parse_sandbox(matches: &ArgMatches, global: &GlobalOptions) -> Result<Command, UsageError> {
+    const USAGE: &CommandSpec = &SANDBOX;
+    reject_project(
+        global,
+        USAGE,
+        "--project is not valid for sandbox: it names no project",
+    )?;
+    if global.json {
+        return Err(UsageError::new(
+            "sandbox writes no JSON envelope: its output is the command's own bytes and cowshed's stderr lines; drop --json",
+            USAGE,
+        ));
+    }
+    let dir = os(matches, "dir")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| UsageError::new("sandbox requires --dir <path>", USAGE))?;
+    let cwd = match os(matches, "cwd") {
+        None => None,
+        Some(value) if value.is_empty() => {
+            return Err(UsageError::new("--cwd must not be empty", USAGE));
+        }
+        Some(value) => Some(PathBuf::from(value)),
+    };
+    let mut read = Vec::new();
+    if let Some(values) = matches.get_many::<OsString>("read") {
+        for value in values {
+            if value.is_empty() {
+                return Err(UsageError::new("--read must not be empty", USAGE));
+            }
+            read.push(PathBuf::from(value));
+        }
+    }
+    let mut env = Vec::new();
+    if let Some(values) = matches.get_many::<OsString>("env") {
+        for value in values {
+            let text = value.to_str().ok_or_else(|| {
+                UsageError::new("--env requires a UTF-8 KEY=VALUE assignment", USAGE)
+            })?;
+            let Some((key, val)) = text.split_once('=') else {
+                return Err(UsageError::new(
+                    format!("--env expects KEY=VALUE; got `{text}`"),
+                    USAGE,
+                ));
+            };
+            if key.is_empty() || key.contains('\0') || val.contains('\0') {
+                return Err(UsageError::new(
+                    format!("--env expects a non-empty variable name in KEY=VALUE; got `{text}`"),
+                    USAGE,
+                ));
+            }
+            env.push((key.to_owned(), val.to_owned()));
+        }
+    }
+    let argv: Vec<OsString> = matches
+        .get_many::<OsString>("argv")
+        .map(|values| values.cloned().collect())
+        .unwrap_or_default();
+    if argv.is_empty() {
+        return Err(UsageError::new(
+            if matches.contains_id("argv") {
+                "sandbox requires a command after `--`"
+            } else {
+                "sandbox requires `--` before the command"
+            },
+            USAGE,
+        ));
+    }
+    let mode = if flagged(matches, "ro") {
+        RunSandboxMode::ReadOnly
+    } else {
+        RunSandboxMode::ReadWrite
+    };
+    let loopback_any = flagged(matches, "loopback-any");
+    Ok(Command::Sandbox(SandboxArgs {
+        dir,
+        cwd,
+        read,
+        env,
+        mode,
+        loopback_any,
+        argv,
     }))
 }
 
@@ -6318,6 +6479,7 @@ mod tests {
             (&["controller"], Required),
             (&["skill", "install"], NotUsed),
             (&["land-turn", "repo", "--", "true"], NotUsed),
+            (&["sandbox", "--dir", "/tmp/work", "--", "true"], NotUsed),
             (&["lock", "/tmp/x.lock", "--", "true"], NotUsed),
             (&["lock-holders", "/tmp/x.lock"], NotUsed),
             (
@@ -6753,6 +6915,121 @@ mod tests {
         assert_eq!(
             parse_args(["disk-command", "--help"]).unwrap().command,
             Command::Help(help::command_named("disk-command"))
+        );
+    }
+
+    #[test]
+    fn sandbox_parses_flags_repeatable_options_and_child_argv() {
+        let cli = parse_args([
+            "sandbox",
+            "--dir",
+            "/tmp/work",
+            "--cwd",
+            "sub",
+            "--read",
+            "/opt/data",
+            "--read",
+            "/opt/extra",
+            "--env",
+            "FOO=bar=baz",
+            "--env",
+            "EMPTY=",
+            "--ro",
+            "--loopback-any",
+            "--",
+            "echo",
+            "--json",
+            "--dir",
+            "literal",
+        ])
+        .expect("sandbox parses");
+        assert_eq!(cli.command.project_discovery(), ProjectDiscovery::NotUsed);
+        assert_eq!(
+            cli.command,
+            Command::Sandbox(SandboxArgs {
+                dir: PathBuf::from("/tmp/work"),
+                cwd: Some(PathBuf::from("sub")),
+                read: vec![PathBuf::from("/opt/data"), PathBuf::from("/opt/extra")],
+                env: vec![
+                    ("FOO".to_owned(), "bar=baz".to_owned()),
+                    ("EMPTY".to_owned(), String::new()),
+                ],
+                mode: RunSandboxMode::ReadOnly,
+                loopback_any: true,
+                argv: ["echo", "--json", "--dir", "literal"]
+                    .map(OsString::from)
+                    .to_vec(),
+            })
+        );
+
+        let defaults = parse_args(["sandbox", "--dir", "/tmp/work", "--", "true"])
+            .expect("sandbox defaults parse");
+        assert_eq!(
+            defaults.command,
+            Command::Sandbox(SandboxArgs {
+                dir: PathBuf::from("/tmp/work"),
+                cwd: None,
+                read: Vec::new(),
+                env: Vec::new(),
+                mode: RunSandboxMode::ReadWrite,
+                loopback_any: false,
+                argv: vec![OsString::from("true")],
+            })
+        );
+
+        for (argv, said) in [
+            (&["sandbox", "--", "true"][..], "--dir"),
+            (&["sandbox", "--dir", "/tmp/work", "true"][..], "`--`"),
+            (&["sandbox", "--dir", "/tmp/work", "--"][..], "`--`"),
+            (
+                &[
+                    "sandbox",
+                    "--dir",
+                    "/tmp/work",
+                    "--env",
+                    "NOEQUALS",
+                    "--",
+                    "true",
+                ][..],
+                "KEY=VALUE",
+            ),
+            (
+                &[
+                    "sandbox",
+                    "--dir",
+                    "/tmp/work",
+                    "--env",
+                    "=val",
+                    "--",
+                    "true",
+                ][..],
+                "KEY=VALUE",
+            ),
+            (
+                &["--json", "sandbox", "--dir", "/tmp/work", "--", "true"][..],
+                "--json",
+            ),
+            (
+                &[
+                    "--project",
+                    "/w",
+                    "sandbox",
+                    "--dir",
+                    "/tmp/work",
+                    "--",
+                    "true",
+                ][..],
+                "--project",
+            ),
+        ] {
+            let error = parse_args(argv.iter().copied()).expect_err("refused");
+            assert!(error.message.contains(said), "{argv:?}: {}", error.message);
+            assert_eq!(error.exit_code(), 2, "{argv:?}");
+        }
+
+        assert_eq!(
+            parse_args(["sandbox", "--help"]).unwrap().command,
+            Command::Help(help::command_named("sandbox"))
         );
     }
 }

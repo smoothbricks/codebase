@@ -1,5 +1,5 @@
-//! Landlock as a launch uses it (04_sandbox.md, "Linux enforcement"): which kernel ABI is
-//! enough, which access rights each class of rule holds at it, and the three system calls.
+//! Landlock as a launch uses it: which kernel ABI is enough, which access rights each class of
+//! rule holds at it, and the three system calls.
 //!
 //! A ruleset handles every filesystem right the running ABI knows, so whatever no rule grants is
 //! refused, rights this code never grants included. ABI 3 is required: below it a ruleset cannot
@@ -12,10 +12,10 @@ use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd as _, BorrowedFd, FromRawFd as _, OwnedFd};
 
-use super::profile::Access;
+use crate::profile::Access;
 
 /// The lowest Landlock ABI a launch runs under.
-pub(super) const REQUIRED_ABI: u32 = 3;
+pub const REQUIRED_ABI: u32 = 3;
 
 const EXECUTE: u64 = 1 << 0;
 const WRITE_FILE: u64 = 1 << 1;
@@ -85,14 +85,11 @@ struct PathBeneathAttr {
 
 /// Why this kernel cannot hold a launch's policy.
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum Unsupported {
+pub enum Unsupported {
     /// The kernel has no Landlock, or it is disabled: the probe's errno.
-    Absent {
-        errno: i32,
-    },
-    Old {
-        found: u32,
-    },
+    Absent { errno: i32 },
+    /// The running kernel's Landlock ABI is older than [`REQUIRED_ABI`].
+    Old { found: u32 },
 }
 
 impl fmt::Display for Unsupported {
@@ -111,14 +108,21 @@ impl fmt::Display for Unsupported {
     }
 }
 
+impl std::error::Error for Unsupported {}
+
 /// A Landlock ABI that is enough for a launch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Abi(u32);
+pub struct Abi(u32);
 
 impl Abi {
     /// Whether the ABI the kernel answered (or the errno it refused the question with) is
     /// enough.
-    pub(super) fn admit(probed: Result<u32, i32>) -> Result<Self, Unsupported> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unsupported::Old`] or [`Unsupported::Absent`] when the probed ABI is below
+    /// [`REQUIRED_ABI`] or Landlock is unavailable.
+    pub fn admit(probed: Result<u32, i32>) -> Result<Self, Unsupported> {
         match probed {
             Ok(found) if found >= REQUIRED_ABI => Ok(Self(found)),
             Ok(found) => Err(Unsupported::Old { found }),
@@ -127,7 +131,11 @@ impl Abi {
     }
 
     /// The running kernel's ABI, when it is enough.
-    pub(super) fn probe() -> Result<Self, Unsupported> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Unsupported`] if Landlock is absent or below [`REQUIRED_ABI`].
+    pub fn probe() -> Result<Self, Unsupported> {
         // SAFETY: a null attribute of size zero with the version flag is the documented query;
         // the kernel reads no memory for it.
         let answered = unsafe {
@@ -147,7 +155,8 @@ impl Abi {
 
     /// Every filesystem right this ABI decides: what a ruleset handles, so what no rule grants
     /// is refused.
-    pub(super) fn handled_filesystem(self) -> u64 {
+    #[must_use]
+    pub fn handled_filesystem(self) -> u64 {
         if self.0 >= 5 {
             FILESYSTEM_ABI_3 | IOCTL_DEV
         } else {
@@ -156,7 +165,8 @@ impl Abi {
     }
 
     /// TCP bind and connect, where this ABI decides them (ABI 4).
-    pub(super) fn handled_network(self) -> u64 {
+    #[must_use]
+    pub fn handled_network(self) -> u64 {
         if self.0 >= 4 {
             NET_BIND_TCP | NET_CONNECT_TCP
         } else {
@@ -166,7 +176,8 @@ impl Abi {
 
     /// Signals and abstract Unix sockets confined to the domain, where this ABI scopes them
     /// (ABI 6).
-    pub(super) fn scopes(self) -> u64 {
+    #[must_use]
+    pub fn scopes(self) -> u64 {
         if self.0 >= 6 {
             SCOPE_ABSTRACT_UNIX_SOCKET | SCOPE_SIGNAL
         } else {
@@ -177,7 +188,8 @@ impl Abi {
     /// The rights a rule of `access` holds at this ABI on a directory or on anything else.
     /// `exec` is whether reading there also starts programs. Zero means the rule has nothing to
     /// say at this ABI and is not added.
-    pub(super) fn rights(self, access: Access, exec: bool, directory: bool) -> u64 {
+    #[must_use]
+    pub fn rights(self, access: Access, exec: bool, directory: bool) -> u64 {
         let read = READ_FILE | READ_DIR | if exec { EXECUTE } else { 0 };
         let wanted = match access {
             Access::Read => read,
@@ -208,7 +220,7 @@ impl Abi {
 
 /// Whether a ruleset also closes TCP.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Network {
+pub enum Network {
     /// TCP is left to the launch's network namespace.
     Unrestricted,
     /// No TCP bind or connect from here on, where the ABI decides them: the connector's, which
@@ -217,12 +229,18 @@ pub(super) enum Network {
 }
 
 /// A ruleset being filled, then enforced on this thread and everything it starts.
-pub(super) struct Ruleset {
+#[derive(Debug)]
+pub struct Ruleset {
     descriptor: OwnedFd,
 }
 
 impl Ruleset {
-    pub(super) fn create(abi: Abi, network: Network) -> io::Result<Self> {
+    /// Create a fresh Landlock ruleset handling every right supported by `abi`.
+    ///
+    /// # Errors
+    ///
+    /// Returns any OS error from `landlock_create_ruleset(2)`.
+    pub fn create(abi: Abi, network: Network) -> io::Result<Self> {
         let attributes = RulesetAttr {
             handled_access_fs: abi.handled_filesystem(),
             handled_access_net: match network {
@@ -252,7 +270,11 @@ impl Ruleset {
 
     /// Grant `rights` on the file `beneath` names and, when it is a directory, on everything
     /// beneath it. No rights is no rule.
-    pub(super) fn allow(&self, beneath: BorrowedFd<'_>, rights: u64) -> io::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// Returns any OS error from `landlock_add_rule(2)`.
+    pub fn allow(&self, beneath: BorrowedFd<'_>, rights: u64) -> io::Result<()> {
         if rights == 0 {
             return Ok(());
         }
@@ -281,7 +303,11 @@ impl Ruleset {
     /// Enforce the ruleset on this thread from now on, across every exec. `no_new_privs` goes
     /// with it: the kernel requires it of an unprivileged caller, and a set-user-ID program
     /// would otherwise leave the policy.
-    pub(super) fn restrict_self(self) -> io::Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// Returns any OS error from `prctl(PR_SET_NO_NEW_PRIVS)` or `landlock_restrict_self(2)`.
+    pub fn restrict_self(self) -> io::Result<()> {
         let (set, unused): (libc::c_ulong, libc::c_ulong) = (1, 0);
         // SAFETY: PR_SET_NO_NEW_PRIVS takes integers only.
         if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, set, unused, unused, unused) } != 0 {

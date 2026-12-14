@@ -17,9 +17,7 @@ use serde::{Deserialize, Serialize};
 /// built before its last change, and a profile file outlives the build that wrote it. So every
 /// profile carries its writer's build and a launcher refuses any other, by name, before it
 /// enforces anything: what a field means is never guessed across builds.
-///
-/// The sources are `sandbox/linux.rs` and every file of `sandbox/linux` ([`SOURCES`]).
-pub(super) const BUILD: Build = Build(digest(SOURCES));
+pub const BUILD: Build = Build(digest(SOURCES));
 
 /// A source of the Linux sandbox by its path from this file, and its text.
 macro_rules! sources {
@@ -31,13 +29,13 @@ macro_rules! sources {
 /// What [`BUILD`] digests. A file this list missed would let two builds that differ in it pass
 /// for one, so `every_source_of_the_linux_sandbox_is_in_its_build` holds it to the directory.
 const SOURCES: &[(&str, &[u8])] = sources![
-    "../linux.rs",
     "connector.rs",
-    "escape_tests.rs",
     "failure.rs",
     "landlock.rs",
     "launcher.rs",
+    "lib.rs",
     "mounts.rs",
+    "open_path.rs",
     "profile.rs",
 ];
 
@@ -63,7 +61,7 @@ const fn digest(sources: &[(&str, &[u8])]) -> u64 {
 
 /// A build of the Linux sandbox ([`BUILD`]), spelled as sixteen hexadecimal digits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Build(u64);
+pub struct Build(u64);
 
 impl fmt::Display for Build {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -93,7 +91,7 @@ impl<'de> Deserialize<'de> for Build {
 /// both rules' access.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) enum Access {
+pub enum Access {
     /// Read files and list directories; start programs too where exec follows read
     /// ([`ExecAuthority::FollowsRead`]).
     Read,
@@ -113,7 +111,7 @@ pub(super) enum Access {
 /// How far a rule reaches from its path.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) enum Scope {
+pub enum Scope {
     /// The path and everything beneath it.
     Subtree,
     /// The path alone, when it is not a directory. Landlock has no rule for one directory
@@ -125,16 +123,16 @@ pub(super) enum Scope {
 /// an inode, never to a spelling.
 #[derive(Clone, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Rule {
-    pub(super) path: String,
-    pub(super) scope: Scope,
-    pub(super) access: Access,
+pub struct Rule {
+    pub path: String,
+    pub scope: Scope,
+    pub access: Access,
 }
 
 /// Which programs a launch may start.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "kebab-case")]
-pub(super) enum ExecAuthority {
+pub enum ExecAuthority {
     /// A program starts exactly where it is read.
     FollowsRead,
     /// Only the launched program, its ELF interpreter and the `libexec/git-core` beside it
@@ -146,41 +144,41 @@ pub(super) enum ExecAuthority {
 /// Everything one launch enforces.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Profile {
+pub struct Profile {
     /// The build that wrote this profile: the only one whose launcher enforces it.
-    pub(super) build: Build,
-    pub(super) exec: ExecAuthority,
+    pub build: Build,
+    pub exec: ExecAuthority,
     /// Sorted and free of duplicates, so one authority renders one text.
-    pub(super) rules: Vec<Rule>,
+    pub rules: Vec<Rule>,
     /// Whether the launch binds a build volume, read-write as a subtree.
-    pub(super) build_volume: bool,
+    pub build_volume: bool,
     /// Whether the launch binds a per-host scratch directory, read-write as a subtree.
     #[serde(default)]
-    pub(super) scratch_dir: bool,
+    pub scratch_dir: bool,
     /// Directories hidden behind an empty read-only tmpfs in the launch's mount namespace: what
     /// lies there is controller sockets no job may connect to. Landlock at ABI 7 does not decide
     /// `connect(2)` on a pathname socket, so hiding the name is what closes it. Every rule path
     /// and socket beneath a mask is bound back into it.
-    pub(super) masks: Vec<String>,
+    pub masks: Vec<String>,
     /// Workspace-relative paths denied to both reads and writes, hidden in the launch's mount
     /// namespace behind an empty read-only mode-0000 tmpfs (directories) or a read-only mode-0000
     /// empty file from a detached tmpfs (files), with nothing bound back beneath them.
     #[serde(default)]
-    pub(super) deny: Vec<String>,
+    pub deny: Vec<String>,
     /// Workspace-relative paths denied to writes, bind-mounted read-only in the launch's mount
     /// namespace.
     #[serde(default)]
-    pub(super) deny_write: Vec<String>,
+    pub deny_write: Vec<String>,
     /// The controller-selected sockets the launch connects to; kept reachable beneath a mask.
-    pub(super) sockets: Vec<String>,
+    pub sockets: Vec<String>,
     /// The workspace's gateway socket, the loopback connector's one upstream. `None` runs no
     /// connector: the launch has loopback and nothing else.
-    pub(super) gateway: Option<String>,
+    pub gateway: Option<String>,
 }
 
 /// Why a profile file is not one this launcher enforces.
 #[derive(Debug, Eq, PartialEq)]
-pub(super) enum ProfileError {
+pub enum ProfileError {
     Malformed(String),
     /// Another build wrote it.
     Build {
@@ -200,12 +198,25 @@ impl fmt::Display for ProfileError {
     }
 }
 
+impl std::error::Error for ProfileError {}
+
 impl Profile {
-    pub(super) fn to_text(&self) -> Result<String, serde_json::Error> {
+    /// Serialize this profile as compact JSON.
+    ///
+    /// # Errors
+    ///
+    /// Returns any JSON serialization error.
+    pub fn to_text(&self) -> Result<String, serde_json::Error> {
         serde_json::to_string(self)
     }
 
-    pub(super) fn parse(text: &str) -> Result<Self, ProfileError> {
+    /// Parse a JSON profile written by this exact sandbox build.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ProfileError::Build`] when another build wrote the profile, or
+    /// [`ProfileError::Malformed`] when the JSON does not match this build's schema.
+    pub fn parse(text: &str) -> Result<Self, ProfileError> {
         /// The writer alone, so another build's profile is named as one whatever else it holds.
         #[derive(Deserialize)]
         struct Written {
@@ -288,21 +299,19 @@ mod tests {
         );
     }
 
-    /// The build digests `sandbox/linux.rs` and every file beside this one: a source added to
-    /// the directory and left out of [`SOURCES`] would change what a launcher does without
-    /// changing its build.
+    /// The build digests every source file of this crate: a source added to `src/` and left out
+    /// of [`SOURCES`] would change what a launcher does without changing its build.
     #[test]
     fn every_source_of_the_linux_sandbox_is_in_its_build() {
         let directory = std::path::PathBuf::from(
             std::env::var_os("CARGO_MANIFEST_DIR")
                 .expect("cargo and nextest export CARGO_MANIFEST_DIR to the test process"),
         )
-        .join("src/sandbox/linux");
+        .join("src");
         let mut present: Vec<String> = std::fs::read_dir(&directory)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
-        present.push("../linux.rs".to_owned());
         present.sort();
         let mut listed: Vec<&str> = SOURCES.iter().map(|(path, _)| *path).collect();
         listed.sort_unstable();

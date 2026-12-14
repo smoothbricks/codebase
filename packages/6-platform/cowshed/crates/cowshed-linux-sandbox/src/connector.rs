@@ -1,4 +1,4 @@
-//! The loopback connector of a launch (04_sandbox.md, "Linux enforcement").
+//! The loopback connector of a launch.
 //!
 //! A launch's network namespace has loopback and nothing else. Its clients speak HTTP to a
 //! proxy, so one process inside the namespace listens on `127.0.0.1:7644` and copies each
@@ -24,14 +24,13 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use super::failure::Failure;
-use super::landlock::{Abi, Network, Ruleset};
-use cowshed_gateway_types::LINUX_CONNECTOR_PORT;
+use crate::LINUX_CONNECTOR_PORT;
+use crate::failure::Failure;
+use crate::landlock::{Abi, Network, Ruleset};
 
 /// The one address the connector binds: never another address, never another port
 /// ([`LINUX_CONNECTOR_PORT`], the port every Linux job's environment names).
-pub(super) const ADDRESS: SocketAddrV4 =
-    SocketAddrV4::new(Ipv4Addr::LOCALHOST, LINUX_CONNECTOR_PORT);
+pub const ADDRESS: SocketAddrV4 = SocketAddrV4::new(Ipv4Addr::LOCALHOST, LINUX_CONNECTOR_PORT);
 
 /// How long the launcher waits for the connector to say it serves. Everything before that is a
 /// handful of system calls on this process's own descriptors.
@@ -42,10 +41,20 @@ const READY: &[u8] = b"ok";
 
 const WHAT: &str = "the loopback connector";
 
+/// Convert a remaining duration to a `poll(2)` millisecond timeout, rounding sub-millisecond
+/// remainders up so `poll` never returns `0` before the deadline elapses.
+fn poll_timeout(within: Duration) -> libc::c_int {
+    let millis = within
+        .as_millis()
+        .saturating_add(u128::from(!within.subsec_nanos().is_multiple_of(1_000_000)));
+    libc::c_int::try_from(millis).unwrap_or(libc::c_int::MAX)
+}
+
 /// Whether an accepted connection is one the connector serves: it arrived on [`ADDRESS`] from
 /// an IPv4 loopback peer. In a namespace whose only interface is loopback nothing else can
 /// arrive; a connection that somehow did is closed with no byte sent upstream.
-pub(super) fn admitted(local: Option<SocketAddr>, peer: Option<SocketAddr>) -> bool {
+#[must_use]
+pub fn admitted(local: Option<SocketAddr>, peer: Option<SocketAddr>) -> bool {
     matches!(
         (local, peer),
         (Some(SocketAddr::V4(local)), Some(SocketAddr::V4(peer)))
@@ -54,7 +63,11 @@ pub(super) fn admitted(local: Option<SocketAddr>, peer: Option<SocketAddr>) -> b
 }
 
 /// The connector's listener, bound in the calling process's network namespace.
-pub(super) fn bind() -> io::Result<TcpListener> {
+///
+/// # Errors
+///
+/// Returns any OS error binding [`ADDRESS`].
+pub fn bind() -> io::Result<TcpListener> {
     TcpListener::bind(ADDRESS)
 }
 
@@ -126,7 +139,12 @@ impl Upstream {
 /// Start the connector serving `listener` towards the gateway socket `upstream`, and return
 /// once it serves. The caller is one thread, in the launch's user and network namespaces, and
 /// is the process the connector's life is tied to.
-pub(super) fn start(listener: TcpListener, upstream: &Path, abi: Abi) -> Result<(), Failure> {
+///
+/// # Errors
+///
+/// Returns [`Failure`] if forking, reaping the intermediate child, or starting the connector
+/// fails.
+pub fn start(listener: TcpListener, upstream: &Path, abi: Abi) -> Result<(), Failure> {
     let upstream = Upstream::at(upstream)
         .map_err(|cause| Failure::new("name the gateway socket", upstream.display(), cause))?;
     let (mut ready, report) =
@@ -168,22 +186,57 @@ pub(super) fn start(listener: TcpListener, upstream: &Path, abi: Abi) -> Result<
 
 /// Collect the launcher's own first fork, which exits as soon as it has forked the connector.
 fn reap(pid: libc::pid_t) -> io::Result<()> {
-    use cowshed_os::deadline;
-    const ROLE: &str = "connector fork";
-    let id =
-        u32::try_from(pid).map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    let budget = deadline::start("start loopback connector", deadline::REAP);
-    deadline::await_exit(ROLE, id, &budget, deadline::Progress::Nothing)
-        .and_then(|()| {
-            deadline::collect_exited(ROLE, id, &budget, deadline::Progress::Nothing, || {
-                collect(pid)
-            })
-        })
-        .map_err(io::Error::from)
+    // Open a pidfd before polling so exit notification is event-driven with zero spin-loop.
+    // SAFETY: `pidfd_open` takes integer arguments only.
+    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, libc::c_long::from(pid), 0_i64) };
+    let pidfd = libc::c_int::try_from(pidfd)
+        .ok()
+        .filter(|descriptor| *descriptor >= 0)
+        .map(|descriptor| {
+            // SAFETY: the kernel just returned this fresh close-on-exec descriptor.
+            unsafe { OwnedFd::from_raw_fd(descriptor) }
+        });
+    let until = Instant::now() + READY_WITHIN;
+    if let Some(pidfd) = pidfd {
+        loop {
+            if collect(pid)?.is_some() {
+                return Ok(());
+            }
+            let Some(remaining) = until.checked_duration_since(Instant::now()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "connector fork did not exit within its bound",
+                ));
+            };
+            let mut watched = libc::pollfd {
+                fd: pidfd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `watched` is one live pollfd.
+            match unsafe { libc::poll(&raw mut watched, 1, poll_timeout(remaining)) } {
+                -1 => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error);
+                }
+                _ => {
+                    if collect(pid)?.is_some() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    // `pidfd_open` returned `ESRCH` because the intermediate fork already exited; collect it now.
+    if collect(pid)?.is_some() {
+        return Ok(());
+    }
+    Err(io::Error::last_os_error())
 }
 
-// WHY unbounded: `WNOHANG` returns at once.
-#[allow(clippy::disallowed_methods)]
 fn collect(pid: libc::pid_t) -> io::Result<Option<()>> {
     // SAFETY: `pid` is this process's own child and a null status pointer is allowed.
     match unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } {
@@ -213,13 +266,7 @@ fn await_ready(ready: &mut io::PipeReader) -> Result<(), Failure> {
             revents: 0,
         };
         // SAFETY: `watched` is one live pollfd.
-        match unsafe {
-            libc::poll(
-                &raw mut watched,
-                1,
-                cowshed_os::deadline::poll_timeout(remaining),
-            )
-        } {
+        match unsafe { libc::poll(&raw mut watched, 1, poll_timeout(remaining)) } {
             0 => continue,
             -1 => {
                 let error = io::Error::last_os_error();
@@ -507,8 +554,9 @@ fn end_direction(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::net::{Ipv6Addr, SocketAddrV6};
+
+    use super::*;
 
     fn v4(address: [u8; 4], port: u16) -> Option<SocketAddr> {
         Some(SocketAddr::V4(SocketAddrV4::new(

@@ -277,6 +277,7 @@ fn needs_daemon_of_this_build(command: &Command) -> bool {
         | Command::Setup(_)
         | Command::Gateway(_)
         | Command::DiskCommand(_)
+        | Command::Sandbox(_)
         | Command::LandTurn(_)
         | Command::AwaitTurns(_)
         | Command::WithdrawInstall(_)
@@ -351,6 +352,7 @@ fn runtime_open_mode(command: &Command) -> RuntimeOpenMode {
         | Command::Setup(_)
         | Command::Gateway(_)
         | Command::DiskCommand(_)
+        | Command::Sandbox(_)
         | Command::LandTurn(_)
         | Command::AwaitTurns(_)
         | Command::WithdrawInstall(_)
@@ -479,6 +481,7 @@ fn runtime_recovery_scope(command: &Command) -> Result<RecoveryScope> {
         | Command::Setup(_)
         | Command::Gateway(_)
         | Command::DiskCommand(_)
+        | Command::Sandbox(_)
         | Command::LandTurn(_)
         | Command::AwaitTurns(_)
         | Command::WithdrawInstall(_)
@@ -2407,6 +2410,9 @@ where
         )),
         Command::DiskCommand(_) => Err(CowshedError::internal(
             "disk-command names no project and is dispatched before the runtime bridge",
+        )),
+        Command::Sandbox(_) => Err(CowshedError::internal(
+            "sandbox names no project and is dispatched before the runtime bridge",
         )),
         Command::LandTurn(_) => Err(CowshedError::internal(
             "land-turn names no project and is dispatched before the runtime bridge",

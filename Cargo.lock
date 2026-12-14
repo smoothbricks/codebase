@@ -925,7 +925,9 @@ dependencies = [
  "cowshed-apfs",
  "cowshed-gateway-types",
  "cowshed-helper",
+ "cowshed-linux-sandbox",
  "cowshed-os",
+ "cowshed-spawn-hygiene",
  "getrandom 0.3.4",
  "libc",
  "libsqlite3-sys",
@@ -1018,6 +1020,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cowshed-linux-sandbox"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cowshed-napi"
 version = "0.1.0"
 dependencies = [
@@ -1039,6 +1050,7 @@ dependencies = [
 name = "cowshed-os"
 version = "0.1.0"
 dependencies = [
+ "cowshed-spawn-hygiene",
  "libc",
  "lmao-core",
  "procinfo",
@@ -1067,6 +1079,14 @@ dependencies = [
  "serde_json",
  "tokio",
  "uuid",
+]
+
+[[package]]
+name = "cowshed-spawn-hygiene"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tokio",
 ]
 
 [[package]]

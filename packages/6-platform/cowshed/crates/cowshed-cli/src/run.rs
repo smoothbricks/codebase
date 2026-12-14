@@ -327,6 +327,11 @@ async fn run_command(parsed: args::Cli, interrupts: InterruptPolicy) -> Result<i
     if let args::Command::DiskCommand(disk) = &parsed.command {
         return Ok(crate::disk_command::dispatch(disk, &mut output).await);
     }
+    // An ephemeral directory sandbox for callers without an adopted project: no project discovery
+    // and no daemon contact, so it works anywhere on the host.
+    if let args::Command::Sandbox(sandbox) = &parsed.command {
+        return Ok(crate::sandbox_command::dispatch(sandbox, &mut output).await);
+    }
     // A land turn queues behind the repository's other lands and may wait a long time, so like
     // disk-command it is answered before anything asks the daemon.
     if let args::Command::LandTurn(land) = &parsed.command {
