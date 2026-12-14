@@ -32,6 +32,12 @@ declare namespace typia {
   }
 }
 declare function jsonStsCreateIsParse<T>(): (input: string) => T | null;
+declare class TextEncoder {
+  encode(input?: string): Uint8Array;
+}
+declare const Buffer: {
+  byteLength(string: string | Uint8Array, encoding?: string): number;
+};
 `
 
 func analyzeFixture(t *testing.T, files map[string]string) []Finding {
@@ -619,5 +625,465 @@ func TestCheckProgramAndApplyProgramReadOnlyParity(t *testing.T) {
 	lintDiags := Diagnostics(prog, root)
 	if len(lintDiags) != 1 || lintDiags[0].Code != CodeHtsUnbrandedBoundary || !lintDiags[0].IsError() {
 		t.Fatalf("unexpected driver diagnostics: %+v", lintDiags)
+	}
+}
+
+const aspectBrandModule = `
+declare const ASPECT_BRAND: unique symbol;
+
+export interface AspectMarker<Tags extends string> {
+  readonly [ASPECT_BRAND]: { readonly [K in Tags]: true };
+}
+
+export type Aspect<T, Tags extends string> = T & AspectMarker<Tags>;
+export type WithAspect<T, Tag extends string> = T & AspectMarker<Tag>;
+
+export type Ascii = 'Ascii';
+export type Utf8 = 'Utf8';
+export type HexLower = 'HexLower';
+export type NoAsciiUpper = 'NoAsciiUpper';
+export type NonEmpty = 'NonEmpty';
+export type Pow2Length = 'Pow2Length';
+export type NonZero = 'NonZero';
+export type CompactJws = 'CompactJws';
+export type ValidSemVer = 'ValidSemVer';
+export type SortOrder = 'asc' | 'desc';
+export type Sorted<Order extends SortOrder = 'asc', Key extends string = 'self'> = ` + "`Sorted(${Order},${Key})`" + `;
+export type StrictlySorted<Order extends SortOrder = 'asc', Key extends string = 'self'> = ` + "`StrictlySorted(${Order},${Key})`" + `;
+export type BoundedInt<Min extends number, Max extends number> = ` + "`BoundedInt(${Min},${Max})`" + `;
+export type ExactByteLength<N extends number> = ` + "`ExactByteLength(${N})`" + `;
+
+export type JwtToken = Aspect<string, Ascii | Utf8 | NonEmpty | CompactJws>;
+export type SemVer = Aspect<string, Ascii | Utf8 | NonEmpty | ValidSemVer>;
+export type NetworkPort = Aspect<number, BoundedInt<1, 65535> | NonZero>;
+export type Digest32Bytes = Aspect<Uint8Array, ExactByteLength<32> | NonEmpty>;
+export type CheckFree<T> = T;
+export type Steady<T> = T;
+`
+
+func TestRule801ProAspectParseDontValidate(t *testing.T) {
+	findings := analyzeFixture(t, map[string]string{
+		"src/aspects.ts": aspectBrandModule,
+		"src/validators_bad.ts": `
+const HEX64_RE = /^[0-9a-f]{64}$/;
+
+export function isDigest32(buf: Uint8Array): boolean {
+  return buf.length === 32;
+}
+
+export function ensureDigest32(buf: Uint8Array): Uint8Array {
+  if (buf.byteLength !== 32) {
+    throw new Error("expected 32 bytes");
+  }
+  return buf;
+}
+
+export function isHex64Inline(s: string): boolean {
+  return /^[0-9a-fA-F]{64}$/.test(s);
+}
+
+export function ensureHex64Const(s: string): string {
+  if (!HEX64_RE.test(s)) {
+    throw new Error("bad hex64");
+  }
+  return s;
+}
+
+export function isValidPort(port: number): boolean {
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+export function parseRawPort(raw: string): number {
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error("bad port");
+  }
+  return port;
+}
+
+export function isPow2(n: number): boolean {
+  return n > 0 && (n & (n - 1)) === 0;
+}
+
+export function isNonEmptyStr(s: string): boolean {
+  return s.length > 0;
+}
+
+export function requireNonEmpty(s: string): string {
+  if (s.trim().length === 0) {
+    throw new Error("empty");
+  }
+  return s;
+}
+
+export function isAsciiText(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) >= 0x80) return false;
+  }
+  return true;
+}
+
+export function isAsciiRegex(s: string): boolean {
+  return /^[\x00-\x7f]*$/.test(s);
+}
+
+export const isAsciiBytesRaw = (b: Uint8Array): boolean => {
+  for (let i = 0; i < b.length; i++) {
+    if ((b[i] & 0x80) !== 0) return false;
+  }
+  return true;
+};
+`,
+		"src/validators_good.ts": `
+import type { Aspect, Ascii, NetworkPort, Pow2Length } from "./aspects";
+
+/** @establish NetworkPort */
+export function isNetworkPort(port: number): port is NetworkPort {
+  return Number.isInteger(port) && port >= 1 && port <= 65535;
+}
+
+export function parsePortSafe(raw: number): NetworkPort | null {
+  if (!isNetworkPort(raw)) return null;
+  return raw;
+}
+
+export function parsePortResult(raw: number): { readonly ok: true; readonly value: NetworkPort } | { readonly ok: false; readonly error: string } {
+  if (!isNetworkPort(raw)) return { ok: false, error: "bad port" };
+  return { ok: true, value: raw };
+}
+
+/** @establish Ascii */
+export function isAsciiMint(s: string): s is Aspect<string, Ascii> {
+  for (let i = 0; i < s.length; i++) {
+    if (s.charCodeAt(i) >= 0x80) return false;
+  }
+  return true;
+}
+
+/** @establish Pow2Length */
+export function isPow2Mint(n: number): n is Aspect<number, Pow2Length> {
+  return n > 0 && (n & (n - 1)) === 0;
+}
+
+// Closed union narrowing must NOT trigger 801 or 105!
+export function isClosedUnionString(x: string | number): boolean {
+  return typeof x === "string";
+}
+
+// Normal business logic with empty early-return must NOT trigger 801.
+export function sumAll(xs: readonly number[]): number {
+  if (xs.length === 0) return 0;
+  let total = 0;
+  for (let i = 0; i < xs.length; i++) {
+    total += xs[i];
+  }
+  return total;
+}
+
+// Inline callback predicates must NOT trigger 801.
+export function filterNonEmpty(items: readonly string[]): readonly string[] {
+  return items.filter((s) => s.length > 0);
+}
+`,
+	})
+
+	if got := countRule(findings, RuleProAspectParseDontValidate); got != 12 {
+		t.Fatalf("expected 12 PRO-ASPECT-PARSE-DONT-VALIDATE findings in validators_bad.ts, got %d: %v", got, findings)
+	}
+	for _, f := range findings {
+		if f.File == "src/validators_good.ts" {
+			t.Errorf("unexpected finding in src/validators_good.ts: %s", f)
+		}
+		if f.Rule == RuleProAspectParseDontValidate && f.Code != CodeProAspectParseDontValidate {
+			t.Errorf("expected code %d, got %d", CodeProAspectParseDontValidate, f.Code)
+		}
+	}
+}
+
+func TestRule802ProAspectNoBrandStripping(t *testing.T) {
+	findings := analyzeFixture(t, map[string]string{
+		"src/aspects.ts": aspectBrandModule,
+		"src/internal.ts": `
+import type { Aspect, Ascii, Digest32Bytes, JwtToken, NetworkPort, Sorted } from "./aspects";
+
+export function consumeString(s: string): number { return s.length; }
+export function consumeNumber(n: number): number { return n + 1; }
+export function consumeBytes(b: Uint8Array): number { return b.byteLength; }
+export function consumeArray(xs: readonly number[]): number { return xs.length; }
+
+export function preserveAscii(s: Aspect<string, Ascii>): number { return s.length; }
+export function preservePort(p: NetworkPort): number { return p; }
+export function genericPreserve<T extends string>(s: T): T { return s; }
+
+export interface RawSocket {
+  write(data: Uint8Array): void;
+}
+export function writeFile(path: string, data: string): void {
+  void [path, data];
+}
+
+export function testCalls(
+  jwt: JwtToken,
+  port: NetworkPort,
+  digest: Digest32Bytes,
+  sorted: Aspect<readonly number[], Sorted<'asc'>>,
+  plainStr: string,
+  plainNum: number,
+  socket: RawSocket,
+): void {
+  // Bad: strips [ASPECT_BRAND] into internal workspace functions taking bare primitives
+  consumeString(jwt);
+  consumeNumber(port);
+  consumeBytes(digest);
+  consumeArray(sorted);
+
+  // Good: preserves brand, uses generic, uses raw I/O sink, or passes unbranded arg
+  preserveAscii(jwt);
+  preservePort(port);
+  genericPreserve(jwt);
+  socket.write(digest);
+  writeFile("out.txt", jwt);
+  consumeString(plainStr);
+  consumeNumber(plainNum);
+}
+`,
+	})
+
+	if got := countRule(findings, RuleProAspectNoBrandStripping); got != 4 {
+		t.Fatalf("expected 4 PRO-ASPECT-NO-BRAND-STRIPPING findings (string, number, Uint8Array, readonly T[]), got %d: %v", got, findings)
+	}
+	for _, f := range findings {
+		if f.Rule == RuleProAspectNoBrandStripping && f.Code != CodeProAspectNoBrandStripping {
+			t.Errorf("expected code %d, got %d", CodeProAspectNoBrandStripping, f.Code)
+		}
+	}
+}
+
+func TestRule803ProAspectSortedAlgorithmicBypass(t *testing.T) {
+	findings := analyzeFixture(t, map[string]string{
+		"src/aspects.ts": aspectBrandModule,
+		"src/sorted.ts": `
+import type { Aspect, Sorted, StrictlySorted } from "./aspects";
+
+export function badSortedScans(
+  sorted: Aspect<readonly number[], Sorted<'asc'>>,
+  strict: Aspect<readonly number[], StrictlySorted<'asc'>>,
+  raw: number[],
+  target: number,
+) {
+  const a = sorted.find((x) => x === target);
+  const b = sorted.findIndex((x) => x === target);
+  const c = strict.includes(target);
+  const d = strict.indexOf(target);
+  const e = Math.min(...sorted);
+  const f = Math.max(...strict);
+
+  // Unbranded .sort() / .toSorted() scanned linearly
+  const g = raw.slice().sort((x, y) => x - y).find((x) => x === target);
+  const copied = raw.slice().sort((x, y) => x - y);
+  const h = copied.includes(target);
+  const k = Math.min(...copied);
+
+  raw.sort((x, y) => x - y);
+  const m = raw.indexOf(target);
+
+  return { a, b, c, d, e, f, g, h, k, m };
+}
+
+export function goodScans(
+  sorted: Aspect<readonly number[], Sorted<'asc'>>,
+  unsorted: number[],
+  target: number,
+) {
+  // Unsorted array linear scans are fine
+  const a = unsorted.find((x) => x === target);
+  const b = unsorted.includes(target);
+  const c = Math.min(...unsorted);
+  const d = Math.min(1, target);
+
+  // O(1) boundary read and O(log n) binary search on Sorted array are fine
+  const first = sorted[0];
+  let lo = 0;
+  let hi = sorted.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    if (sorted[mid] === target) return mid;
+    if (sorted[mid] < target) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return { a, b, c, d, first };
+}
+`,
+	})
+
+	if got := countRule(findings, RuleProAspectSortedAlgoBypass); got != 10 {
+		t.Fatalf("expected 10 PRO-ASPECT-SORTED-ALGORITHMIC-BYPASS findings, got %d: %v", got, findings)
+	}
+	for _, f := range findings {
+		if f.Rule == RuleProAspectSortedAlgoBypass && f.Code != CodeProAspectSortedAlgoBypass {
+			t.Errorf("expected code %d, got %d", CodeProAspectSortedAlgoBypass, f.Code)
+		}
+	}
+}
+
+func TestRule804ProAspectAsciiUtf8Bypass(t *testing.T) {
+	findings := analyzeFixture(t, map[string]string{
+		"src/aspects.ts": aspectBrandModule,
+		"src/ascii.ts": `
+import type { Aspect, Ascii, HexLower, JwtToken, NoAsciiUpper, SemVer, Utf8 } from "./aspects";
+
+export function badAsciiOps(
+  ascii: Aspect<string, Ascii>,
+  hexLower: Aspect<string, HexLower>,
+  noUpper: Aspect<string, NoAsciiUpper>,
+  jwt: JwtToken,
+  ver: SemVer,
+) {
+  const enc = new TextEncoder();
+  const b1 = new TextEncoder().encode(ascii);
+  const b2 = enc.encode(jwt);
+  const b3 = enc.encode(ver);
+  const b4 = enc.encode(hexLower);
+
+  const l1 = Buffer.byteLength(ascii);
+  const l2 = Buffer.byteLength(jwt, "utf8");
+  const l3 = Buffer.byteLength(ver);
+  const l4 = Buffer.byteLength(hexLower);
+
+  const eq1 = noUpper.toLowerCase() === "abc";
+  const eq2 = hexLower.toLowerCase() === "deadbeef";
+  const eq3 = ascii.toLowerCase() === "ok";
+  const eq4 = jwt.toLowerCase() === "tok";
+  const eq5 = ver.toLowerCase() === "1.0.0";
+
+  return { b1, b2, b3, b4, l1, l2, l3, l4, eq1, eq2, eq3, eq4, eq5 };
+}
+
+export function goodUtf8AndPlainOps(
+  plain: string,
+  utf8Only: Aspect<string, Utf8>,
+  hexLower: Aspect<string, HexLower>,
+) {
+  const enc = new TextEncoder();
+  const b1 = enc.encode(plain);
+  const b2 = enc.encode(utf8Only);
+  const l1 = Buffer.byteLength(plain);
+  const l2 = Buffer.byteLength(utf8Only);
+  // Non-UTF8 hex decoding length is distinct from string.length
+  const l3 = Buffer.byteLength(hexLower, "hex");
+  const eq1 = plain.toLowerCase() === "abc";
+  const eq2 = utf8Only.toLowerCase() === "abc";
+  return { b1, b2, l1, l2, l3, eq1, eq2 };
+}
+`,
+	})
+
+	if got := countRule(findings, RuleProAspectAsciiUtf8Bypass); got != 13 {
+		t.Fatalf("expected 13 PRO-ASPECT-ASCII-UTF8-BYPASS findings, got %d: %v", got, findings)
+	}
+	for _, f := range findings {
+		if f.Rule == RuleProAspectAsciiUtf8Bypass && f.Code != CodeProAspectAsciiUtf8Bypass {
+			t.Errorf("expected code %d, got %d", CodeProAspectAsciiUtf8Bypass, f.Code)
+		}
+	}
+}
+
+func TestRule805ProAspectNumericPow2NonZero(t *testing.T) {
+	findings := analyzeFixture(t, map[string]string{
+		"src/aspects.ts": aspectBrandModule,
+		"src/numeric.ts": `
+import type { Aspect, CheckFree, NetworkPort, NonEmpty, NonZero, Pow2Length } from "./aspects";
+
+export function badInLoop(cap: number, b: number, buf: Uint8Array, n: number): number {
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    acc += i % cap;
+    acc += i % buf.length;
+    acc += (i / b) | 0;
+    acc += Math.trunc(i / b);
+  }
+  return acc;
+}
+
+/** @steady */
+export function badSteady(a: number, cap: number, b: number): number {
+  return (a % cap) + ((a / b) | 0);
+}
+
+/** @checkfree */
+export function badCheckfree(a: number, b: number): number {
+  return Math.trunc(a / b);
+}
+
+export function badCheckFreeWrapper(a: number, cap: number): CheckFree<number> {
+  return a % cap;
+}
+
+export function goodBrandedAndCold(
+  capPow2: Aspect<number, Pow2Length>,
+  bufPow2: Aspect<Uint8Array, Pow2Length>,
+  nonZero: Aspect<number, NonZero>,
+  port: NetworkPort,
+  nonEmptyBuf: Aspect<Uint8Array, NonEmpty>,
+  unbrandedCap: number,
+  unbrandedDiv: number,
+  n: number,
+): number {
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    acc += i % capPow2;
+    acc += i % bufPow2.length;
+    acc += i % 16;
+    acc += i % 10;
+    acc += (i / nonZero) | 0;
+    acc += (i / port) | 0;
+    acc += Math.trunc(i / nonEmptyBuf.length);
+    acc += Math.trunc(i / 4);
+  }
+  // Cold path outside loop / @steady / @checkfree is allowed
+  const coldMod = n % unbrandedCap;
+  const coldDiv = (n / unbrandedDiv) | 0;
+  const coldTrunc = Math.trunc(n / unbrandedDiv);
+  return acc + coldMod + coldDiv + coldTrunc;
+}
+`,
+	})
+
+	// badInLoop (4) + badSteady (2) + badCheckfree (1) + badCheckFreeWrapper (1) = 8 findings; 0 in goodBrandedAndCold!
+	if got := countRule(findings, RuleProAspectNumericPow2NonZero); got != 8 {
+		t.Fatalf("expected 8 PRO-ASPECT-NUMERIC-POW2-NONZERO findings, got %d: %v", got, findings)
+	}
+	for _, f := range findings {
+		if f.Rule == RuleProAspectNumericPow2NonZero && f.Code != CodeProAspectNumericPow2NonZero {
+			t.Errorf("expected code %d, got %d", CodeProAspectNumericPow2NonZero, f.Code)
+		}
+	}
+}
+
+func TestCheckerCleanlinessClosedUnionsAndNoIdSuffixGuessing(t *testing.T) {
+	findings := analyzeFixture(t, map[string]string{
+		"src/clean.ts": `
+export interface Box { readonly value: number; }
+
+// Closed union narrowing must NOT trigger NO-HANDROLLED-TYPEGUARD (105) or PRO-ASPECT-PARSE-DONT-VALIDATE (801).
+export function narrowClosedUnion(x: string | Box | null): number {
+  if (typeof x === "object" && x !== null) {
+    return x.value;
+  }
+  if (typeof x === "string") {
+    return x.length;
+  }
+  return 0;
+}
+
+// Generic *Id names must NOT trigger HTS-UNBRANDED-BOUNDARY (106).
+export function lookupByIds(userId: string, sessionId: string, requestId: number): string {
+  return userId + ":" + sessionId + ":" + String(requestId);
+}
+`,
+	})
+
+	if len(findings) != 0 {
+		t.Fatalf("expected 0 findings for closed union narrowing and non-boundary *Id params, got %d: %v", len(findings), findings)
 	}
 }
