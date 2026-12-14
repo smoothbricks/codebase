@@ -130,6 +130,9 @@ nx) shift; exec "$FIX_BUN" "$FIX_FAKE_NX" "$@" ;;
 esac
 exec "$FIX_BUN" "$@"
 `,
+  nx: `#!/bin/sh
+exec "$FIX_BUN" "$FIX_FAKE_NX" "$@"
+`,
   cowshed: `#!/bin/sh
 # Every call is logged as its subcommand and first argument: the gate's route is cowshed's, so a gate asks for no
 # rebase and no land, and anything but 'path' and 'exec' is refused.

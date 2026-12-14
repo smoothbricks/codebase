@@ -193,7 +193,7 @@ gate_workspace() {
     say "could not read how many CPUs this job may use (bun exited $cores_status); the land stops"
     exit "$cores_status"
   }
-  gate_job bun nx run-many -t gate --parallel="$cores" --nx-bail=false --outputStyle=static-failures-only >"$output" 2>&1 || gate_status=$?
+  gate_job nx run-many -t gate --parallel="$cores" --nx-bail=false --outputStyle=static-failures-only >"$output" 2>&1 || gate_status=$?
   # The gate's task hashes are read now, straight after the gate, red or green, from the run summary the gate's own Nx
   # began (one an earlier invocation began is refused). The cache never blocks a land (05_gateway.md, "Publication"):
   # hashes that cannot be read are said, and the land goes on unpublished.
@@ -213,7 +213,7 @@ gate_workspace() {
   shipping_check_began=$(date +%s)
   say "checking the shipping CLI and addon bytes the gate built with cowshed:release-check"
   shipping_status=0
-  gate_job bun nx run cowshed:release-check --outputStyle=static-failures-only >&2 || shipping_status=$?
+  gate_job nx run cowshed:release-check --outputStyle=static-failures-only >&2 || shipping_status=$?
   capture_hashes 02-shipping-check.json "$shipping_check_began" "the shipping guard's"
   if [ "$shipping_status" -ne 0 ]; then
     say "shipping release-check exited $shipping_status after $(($(date +%s) - shipping_check_began))s; the land stops"

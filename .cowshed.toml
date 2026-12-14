@@ -48,7 +48,7 @@ push = "codebase"
 # main's git config: a fork's sandboxed commit hooks cannot list main's parent and judge the names its clone of that
 # config carries (packages/4-devtools/cli/README.md, "Formatting And Git Hooks"). Then the install of a land that changed cowshed.
 after = [
-  ["bun", "nx", "run-many", "-t", "build", "--outputStyle=static-failures-only"],
+  ["nx", "run-many", "-t", "build", "--outputStyle=static-failures-only"],
   ["bun", "tooling/rebuild-linked.ts"],
   ["smoo", "monorepo", "record-sibling-projects"],
   ["sh", "tooling/land-install.sh", "{before}", "{head}"],
