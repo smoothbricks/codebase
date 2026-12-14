@@ -97,7 +97,7 @@ jobs:
         # runs (tooling/direnv/enter-shell.ts) -- and emits as the typescript-emit
         # executor does (EMIT_OVERRIDES), so dist holds no build info.
         working-directory: packages/4-devtools/nx-plugin
-        run: bun ../../tooling/ttsc-emit.ts
+        run: bun ../../../tooling/ttsc-emit.ts
 
       # Step 6
       - name: 🧭 Plan release
@@ -264,7 +264,7 @@ jobs:
         working-directory: .
         run: |
           set -euo pipefail
-          test -n "${SMOO_DARWIN_SDK:-}" && test -d "$SMOO_DARWIN_SDK"
+          test "$(uname -s)" = Linux && test -f tooling/direnv/devenv.smoo.nix
 
       # Step 4. Composite action internals do not affect top-level job step
       # anchors; update these comments if top-level steps move.
@@ -288,7 +288,7 @@ jobs:
         # runs (tooling/direnv/enter-shell.ts) -- and emits as the typescript-emit
         # executor does (EMIT_OVERRIDES), so dist holds no build info.
         working-directory: packages/4-devtools/nx-plugin
-        run: bun ../../tooling/ttsc-emit.ts
+        run: bun ../../../tooling/ttsc-emit.ts
 
       # Step 6
       - name: 🤖 Configure release author
@@ -407,7 +407,7 @@ jobs:
         # runs (tooling/direnv/enter-shell.ts) -- and emits as the typescript-emit
         # executor does (EMIT_OVERRIDES), so dist holds no build info.
         working-directory: packages/4-devtools/nx-plugin
-        run: bun ../../tooling/ttsc-emit.ts
+        run: bun ../../../tooling/ttsc-emit.ts
 
       # --- Repair -------------------------------------------------------------
 

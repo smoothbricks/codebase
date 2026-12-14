@@ -639,7 +639,7 @@ function yamlLinesForStep(step: PublishWorkflowStep, options: PublishWorkflowDef
         '        # runs (tooling/direnv/enter-shell.ts) -- and emits as the typescript-emit',
         '        # executor does (EMIT_OVERRIDES), so dist holds no build info.',
         '        working-directory: packages/4-devtools/nx-plugin',
-        '        run: bun ../../tooling/ttsc-emit.ts',
+        '        run: bun ../../../tooling/ttsc-emit.ts',
       ];
     case PublishWorkflowStepKind.RepairPendingReleases:
       return [
@@ -1185,7 +1185,7 @@ function renderMacosPlatformSteps(options: PublishWorkflowDefinitionOptions): st
       '        # runs (tooling/direnv/enter-shell.ts) -- and emits as the typescript-emit',
       '        # executor does (EMIT_OVERRIDES), so dist holds no build info.',
       '        working-directory: packages/4-devtools/nx-plugin',
-      '        run: bun ../../tooling/ttsc-emit.ts',
+      '        run: bun ../../../tooling/ttsc-emit.ts',
     );
   }
   lines.push(
@@ -1342,7 +1342,7 @@ function renderFinalLinuxPublishSteps(options: PublishWorkflowDefinitionOptions)
       '        # runs (tooling/direnv/enter-shell.ts) -- and emits as the typescript-emit',
       '        # executor does (EMIT_OVERRIDES), so dist holds no build info.',
       '        working-directory: packages/4-devtools/nx-plugin',
-      '        run: bun ../../tooling/ttsc-emit.ts',
+      '        run: bun ../../../tooling/ttsc-emit.ts',
     );
   }
   lines.push(

@@ -359,7 +359,7 @@
       ],
       "platformProducer": {
         "kind": "linux-cross",
-        "preflight": "test -n \"${SMOO_DARWIN_SDK:-}\" && test -d \"$SMOO_DARWIN_SDK\""
+        "preflight": "test \"$(uname -s)\" = Linux && test -f tooling/direnv/devenv.smoo.nix"
       }
     }
   }

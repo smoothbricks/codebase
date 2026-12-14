@@ -55,7 +55,7 @@ const codebaseWorkflowOptions: PublishWorkflowDefinitionOptions = {
   runsOn: [...nixosRunsOn],
   platformProducer: {
     kind: 'linux-cross',
-    preflight: 'test -n "${SMOO_DARWIN_SDK:-}" && test -d "$SMOO_DARWIN_SDK"',
+    preflight: 'test "$(uname -s)" = Linux && test -f tooling/direnv/devenv.smoo.nix',
   },
   remoteCache: {
     serverVariable: 'NX_REMOTE_CACHE_SERVER',
@@ -892,7 +892,7 @@ describe('publish workflow definition', () => {
     // versions must materialize that one package first -- never the whole CLI
     // dependency chain, which is what this step used to build.
     for (const job of [...candidates, finalJob]) {
-      expect(job).toContain('        run: bun ../../tooling/ttsc-emit.ts');
+      expect(job).toContain('        run: bun ../../../tooling/ttsc-emit.ts');
       expect(job).not.toContain('run: nx build');
     }
     for (const candidate of candidates) {
