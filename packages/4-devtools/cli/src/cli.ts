@@ -399,7 +399,9 @@ function buildProgram(): Command {
     });
   release
     .command('dispatch')
-    .description('Start publish.yml on the release branch and hold until its run completes')
+    .description(
+      'Start publish.yml on the release branch (serialized by workflow_dispatch concurrency, never holding cowshed land-turn)',
+    )
     .addOption(bumpOption().default('auto'))
     .option(
       '--projects <projects>',
@@ -412,8 +414,16 @@ function buildProgram(): Command {
     )
     .option('--remote <remote>', 'git remote whose branch the run releases')
     .option('--branch <branch>', 'branch the run is dispatched on')
+    .option('--no-wait', 'print the created run URL and exit immediately without waiting for completion')
     .action(
-      async (options: { bump: string; projects?: string; dryRun?: boolean; remote?: string; branch?: string }) => {
+      async (options: {
+        bump: string;
+        projects?: string;
+        dryRun?: boolean;
+        remote?: string;
+        branch?: string;
+        wait?: boolean;
+      }) => {
         const { releaseDispatch } = await import('./release/index.js');
         await releaseDispatch(await findRepoRoot(), { ...options, dryRun: options.dryRun === true });
       },

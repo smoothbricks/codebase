@@ -736,14 +736,15 @@ export interface ReleaseDispatchCommandOptions {
   dryRun?: boolean;
   remote?: string;
   branch?: string;
+  wait?: boolean;
 }
 
-/** `smoo release dispatch`: start `publish.yml` on the release branch and hold until its run completes. */
+/** `smoo release dispatch`: start `publish.yml` on the release branch without holding any local `cowshed land-turn`. */
 export async function releaseDispatch(root: string, options: ReleaseDispatchCommandOptions): Promise<void> {
   const source = resolveSourceRepository(root);
   if (source.kind !== 'github') {
     throw new Error(
-      `smoo release dispatch holds GitHub Actions runs only; this repository's source is ${source.kind}.`,
+      `smoo release dispatch supports GitHub Actions runs only; this repository's source is ${source.kind}.`,
     );
   }
   const branch = options.branch ?? (await releaseBranch(root));
@@ -753,6 +754,7 @@ export async function releaseDispatch(root: string, options: ReleaseDispatchComm
     remote,
     branch,
     inputs: { bump: releaseBumpArg(options.bump), projects: options.projects ?? '', dryRun: options.dryRun === true },
+    wait: options.wait,
   });
 }
 
@@ -1275,46 +1277,117 @@ async function ensureLocalReleaseTags(root: string, packages: ReleasePackage[]):
   }
 }
 
+const DEFAULT_RELEASE_PUSH_MAX_ATTEMPTS = 5;
+
+function releasePushMaxAttempts(): number {
+  const raw = process.env.SMOO_RELEASE_PUSH_MAX_ATTEMPTS;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_RELEASE_PUSH_MAX_ATTEMPTS;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 1 ? parsed : DEFAULT_RELEASE_PUSH_MAX_ATTEMPTS;
+}
+
+function isNonFastForwardPushError(stderr: string): boolean {
+  return /non-fast-forward|fetch first|failed to push some refs|stale info/i.test(stderr);
+}
+
 async function pushReleaseRefs(root: string, packages: ReleasePackage[]): Promise<boolean> {
   const branch = await releaseBranch(root);
   const remote = await releaseRemote(root, branch);
-  await fetchReleaseRefs(root, remote, branch);
+  const releaseSha = await gitHead(root);
   await ensureLocalReleaseTags(root, packages);
-  const refspecs: string[] = [];
   const remoteRef = `${remote}/${branch}`;
-  const head = await gitHead(root);
-  const remoteExists = await gitRefExists(root, remoteRef);
-  const branchPush = classifyReleaseBranchPush({
-    remoteExists,
-    headIsAncestorOfRemote: remoteExists && (await gitIsAncestor(root, head, remoteRef)),
-    remoteIsAncestorOfHead: remoteExists && (await gitIsAncestor(root, remoteRef, head)),
-  });
-  if (branchPush === 'diverged') {
-    throw new Error(
-      divergedReleaseBranchMessage({ branch, remoteRef, head, remoteSha: await gitSha(root, remoteRef) }),
-    );
-  }
-  if (branchPush === 'push') {
-    refspecs.push(`HEAD:refs/heads/${branch}`);
-  }
-  for (const pkg of packages) {
-    const tag = releaseTag(pkg);
-    if (!(await remoteReleaseTagExists(root, remote, tag))) {
-      refspecs.push(`refs/tags/${tag}:refs/tags/${tag}`);
+  const maxAttempts = releasePushMaxAttempts();
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    await fetchReleaseRefs(root, remote, branch);
+    const refspecs: string[] = [];
+    const remoteExists = await gitRefExists(root, remoteRef);
+    const branchPush = classifyReleaseBranchPush({
+      remoteExists,
+      headIsAncestorOfRemote: remoteExists && (await gitIsAncestor(root, releaseSha, remoteRef)),
+      remoteIsAncestorOfHead: remoteExists && (await gitIsAncestor(root, remoteRef, releaseSha)),
+    });
+    let pushTip = releaseSha;
+    if (branchPush === 'diverged') {
+      // A local cowshed land pushed to the release branch while this release built.
+      // Keep every release tag anchored to the exact validated commit (`releaseSha`) and
+      // reconcile the branch tip via a clean merge commit so both `releaseSha` and the
+      // concurrent land remain ancestors of the release branch.
+      await run('git', ['reset', '--hard', releaseSha], root);
+      const merged = await runResult(
+        'git',
+        ['merge', '--no-edit', '-m', `chore(release): merge ${remoteRef} into release`, remoteRef],
+        root,
+      );
+      if (merged.exitCode !== 0) {
+        await runResult('git', ['merge', '--abort'], root);
+        await run('git', ['reset', '--hard', releaseSha], root);
+        throw new Error(
+          divergedReleaseBranchMessage({
+            branch,
+            remoteRef,
+            head: releaseSha,
+            remoteSha: await gitSha(root, remoteRef),
+          }),
+        );
+      }
+      pushTip = await gitHead(root);
+      refspecs.push(`${pushTip}:refs/heads/${branch}`);
+    } else if (branchPush === 'push') {
+      refspecs.push(`${releaseSha}:refs/heads/${branch}`);
     }
+    for (const pkg of packages) {
+      const tag = releaseTag(pkg);
+      if (!(await remoteReleaseTagExists(root, remote, tag))) {
+        refspecs.push(`refs/tags/${tag}:refs/tags/${tag}`);
+      }
+    }
+    if (refspecs.length === 0) {
+      console.log('Release branch and tags are already present on the remote.');
+      return false;
+    }
+    const pushed = await runResult('git', ['push', '--atomic', remote, ...refspecs], root);
+    if (pushed.exitCode === 0) {
+      return true;
+    }
+    if (attempt < maxAttempts && isNonFastForwardPushError(pushed.stderr)) {
+      console.log(
+        `Release ref push raced with a concurrent push to ${remoteRef} (attempt ${attempt}/${maxAttempts}); retrying.`,
+      );
+      continue;
+    }
+    printCommandOutput(pushed.stdout, pushed.stderr);
+    throw new Error(`git push --atomic ${remote} ${refspecs.join(' ')} failed with exit code ${pushed.exitCode}`);
   }
-  if (refspecs.length === 0) {
-    console.log('Release branch and tags are already present on the remote.');
-    return false;
-  }
-  await run('git', ['push', '--atomic', remote, ...refspecs], root);
-  return true;
+  return false;
 }
 
 async function pushCurrentBranch(root: string): Promise<void> {
   const branch = await releaseBranch(root);
   const remote = await releaseRemote(root, branch);
-  await run('git', ['push', remote, `HEAD:refs/heads/${branch}`], root);
+  const remoteRef = `${remote}/${branch}`;
+  const maxAttempts = releasePushMaxAttempts();
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const pushed = await runResult('git', ['push', remote, `HEAD:refs/heads/${branch}`], root);
+    if (pushed.exitCode === 0) {
+      return;
+    }
+    if (attempt < maxAttempts && isNonFastForwardPushError(pushed.stderr)) {
+      console.log(
+        `Post-release branch push raced with ${remoteRef} (attempt ${attempt}/${maxAttempts}); fetching and rebasing.`,
+      );
+      await fetchReleaseRefs(root, remote, branch);
+      const rebased = await runResult('git', ['rebase', remoteRef], root);
+      if (rebased.exitCode !== 0) {
+        await runResult('git', ['rebase', '--abort'], root);
+        printCommandOutput(rebased.stdout, rebased.stderr);
+        throw new Error(`git rebase ${remoteRef} failed during post-release push retry.`);
+      }
+      continue;
+    }
+    printCommandOutput(pushed.stdout, pushed.stderr);
+    throw new Error(`git push ${remote} HEAD:refs/heads/${branch} failed with exit code ${pushed.exitCode}`);
+  }
 }
 
 function releaseCompletionShell(root: string, prebuiltOutputs?: string[]): ReleaseCompletionShell<ReleasePackage> {

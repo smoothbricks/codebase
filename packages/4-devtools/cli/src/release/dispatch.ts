@@ -32,33 +32,29 @@ export interface ReleaseDispatchOptions {
   readonly remote: string;
   readonly branch: string;
   readonly inputs: PublishWorkflowInputs;
+  /** When false, print the dispatched run URL and return immediately without waiting. Defaults to true. */
+  readonly wait?: boolean;
 }
 
 /**
- * Start the publish workflow and hold until its run completes (specs/cowshed/05_gateway.md "A publish holds the land
- * turn"). The run versions, tags and pushes a release commit onto the branch it was dispatched on, and that push
- * refuses a branch that moved while the run built (`classifyReleaseBranchPush`). Run as the command of the
- * repository's land turn, this process keeps the turn until the run has ended, so no land moves the branch under it.
- * One push stays outside every turn: a land pushes main after its turn ends. So the dispatch first refuses a checkout
- * whose HEAD the remote's branch does not hold, since that commit's push would land while the run builds.
+ * Start the publish workflow on the remote release branch without holding any local `cowshed land-turn`
+ * (specs/cowshed/05_gateway.md "A publish never holds the land turn"). Concurrent dispatches are serialized
+ * by the workflow's GitHub Actions `concurrency` group (`release-${{ github.ref }}`), and concurrent local
+ * `cowshed land` pushes during the build are reconciled by the publish job's bounded push-race retry loop.
  */
 export async function dispatchRelease(shell: ReleaseDispatchShell, options: ReleaseDispatchOptions): Promise<void> {
   const { workflow, remote, branch } = options;
-  const head = await shell.head();
   const remoteHead = await shell.fetchRemoteHead(branch);
   if (remoteHead === null) {
     throw new Error(`Cannot dispatch ${workflow}: ${remote} has no branch ${branch}.`);
   }
-  if (!(await shell.isAncestor(head, remoteHead))) {
-    throw new Error(
-      `Cannot dispatch ${workflow}: HEAD is at ${head.slice(0, 12)}, which ${remote}/${branch} at ${remoteHead.slice(0, 12)} does not hold. ` +
-        `Its push would move ${branch} while the release builds, and the release's own push would then refuse the diverged branch. ` +
-        `Wait for the pending push (a land pushes ${branch} after its turn ends) or push ${branch}, then dispatch again.`,
-    );
-  }
   const run = await shell.dispatchPublishWorkflow(workflow, branch, options.inputs);
+  if (options.wait === false) {
+    shell.log(`Dispatched ${workflow} on ${branch} at ${remoteHead.slice(0, 12)}: ${run.url}.`);
+    return;
+  }
   shell.log(
-    `Dispatched ${workflow} on ${branch} at ${remoteHead.slice(0, 12)}: ${run.url}. Holding until it completes.`,
+    `Dispatched ${workflow} on ${branch} at ${remoteHead.slice(0, 12)}: ${run.url}. Waiting for completion (local lands remain unblocked).`,
   );
   const conclusion = await shell.awaitPublishRun(run);
   if (conclusion !== 'success') {

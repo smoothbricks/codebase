@@ -7,7 +7,7 @@ import {
   type ReleaseDispatchShell,
 } from '../dispatch.js';
 
-describe('a held publish dispatch', () => {
+describe('decoupled publish dispatch', () => {
   it('reads the run gh workflow run created from its output', () => {
     expect(
       publishRunFromDispatchOutput(
@@ -17,13 +17,22 @@ describe('a held publish dispatch', () => {
     expect(publishRunFromDispatchOutput('✓ Created workflow_dispatch event for publish.yml at main\n')).toBeNull();
   });
 
-  it('fails with the run when the run did not conclude success', async () => {
+  it('dispatches without requiring local HEAD to match remote or holding any land turn', async () => {
+    const shell = new RecordingDispatchShell('success', 'remote-sha');
+
+    await dispatchRelease(shell, { ...options(), wait: false });
+    expect(shell.dispatched).toEqual([{ workflow: 'publish.yml', branch: 'main', inputs: options().inputs }]);
+    expect(shell.awaited).toBe(0);
+  });
+
+  it('fails with the run when awaiting and the run did not conclude success', async () => {
     const shell = new RecordingDispatchShell('failure');
 
     await expect(dispatchRelease(shell, options())).rejects.toThrow(
       'publish.yml run https://github.com/smoothbricks/codebase/actions/runs/7 concluded failure.',
     );
     expect(shell.dispatched).toEqual([{ workflow: 'publish.yml', branch: 'main', inputs: options().inputs }]);
+    expect(shell.awaited).toBe(1);
   });
 
   it('refuses a remote without the release branch before dispatching', async () => {
@@ -48,6 +57,7 @@ function options() {
 class RecordingDispatchShell implements ReleaseDispatchShell {
   readonly dispatched: Array<{ workflow: string; branch: string; inputs: PublishWorkflowInputs }> = [];
   readonly logs: string[] = [];
+  awaited = 0;
 
   constructor(
     private readonly conclusion: string,
@@ -72,6 +82,7 @@ class RecordingDispatchShell implements ReleaseDispatchShell {
   }
 
   async awaitPublishRun(): Promise<string> {
+    this.awaited += 1;
     return this.conclusion;
   }
 

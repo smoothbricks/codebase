@@ -455,60 +455,18 @@ describe('release planning with fixture git repositories', () => {
   });
 });
 
-describe('a publish dispatched as the land turn command', () => {
-  it('holds the turn until its run ends, so a land queued behind it never moves main under the release push', async () => {
+describe('a decoupled publish dispatch', () => {
+  it('dispatches on the remote release branch without blocking local lands or refusing unpushed local commits', async () => {
     await withFixtureRepo(async (main) => {
       const remote = await publishFixture(main);
-      const turn = new LandTurn();
       const shell = new LocalPublishShell(main, remote);
-      // Boxed: a deferred resolved with a promise adopts it, and would wait for the land itself.
-      const landAsked = Promise.withResolvers<{ landing: Promise<void> }>();
-      // The candidate builds until a land has either moved main or is queued behind the publish's turn.
-      shell.buildWindow = async () => {
-        await Promise.race([turn.contended(), (await landAsked.promise).landing]);
-      };
-
-      const publishing = turn.hold(() => dispatchRelease(shell, publishOptions()));
-      // The land asks once the publish is past its dispatch: returned, or holding the turn on its run.
-      await Promise.race([publishing, shell.awaiting.promise]);
-      const landing = turn.hold(() => landFastForward(main, 'land.md')).then(() => pushMain(main));
-      landAsked.resolve({ landing });
-      await Promise.all([publishing, landing]);
-
-      expect(await shell.outcome(0)).toEqual({ conclusion: 'success' });
-      expect(await gitOutput(remote, ['log', '--format=%s', 'main'])).toBe(
-        ['land.md', 'chore(release): publish', 'release cli 0.1.0'].join('\n'),
-      );
-      expect(await gitOutput(remote, ['rev-parse', 'cli@0.2.0^{commit}'])).toBe(
-        await gitOutput(remote, ['rev-parse', 'main~1']),
-      );
-    });
-  });
-
-  it('refuses to dispatch while main holds a landed commit its remote lacks, and releases on top once it is pushed', async () => {
-    await withFixtureRepo(async (main) => {
-      const remote = await publishFixture(main);
-      const turn = new LandTurn();
-      const shell = new LocalPublishShell(main, remote);
-      // A land fast-forwarded main and ended its turn; its push runs after the turn, detached.
+      // Local main holds an unpushed commit; decoupled dispatch still dispatches against remote/main.
       await landFastForward(main, 'landed.md');
-      const landed = await gitOutput(main, ['rev-parse', 'HEAD']);
-      const pushed = await gitOutput(remote, ['rev-parse', 'main']);
-      shell.buildWindow = () => pushMain(main);
-
-      await expect(turn.hold(() => dispatchRelease(shell, publishOptions()))).rejects.toThrow(
-        `Cannot dispatch publish.yml: HEAD is at ${landed.slice(0, 12)}, which origin/main at ${pushed.slice(0, 12)} does not hold.`,
-      );
-      expect(shell.dispatches).toBe(0);
-
-      await pushMain(main);
       shell.buildWindow = async () => {};
-      await turn.hold(() => dispatchRelease(shell, publishOptions()));
+      await dispatchRelease(shell, publishOptions());
 
       expect(await shell.outcome(0)).toEqual({ conclusion: 'success' });
-      expect(await gitOutput(remote, ['log', '--format=%s', 'main'])).toBe(
-        ['chore(release): publish', 'landed.md', 'release cli 0.1.0'].join('\n'),
-      );
+      expect(shell.dispatches).toBe(1);
     });
   });
 });
@@ -754,39 +712,6 @@ async function landFastForward(main: string, file: string): Promise<void> {
   await writeFile(join(main, file), `${file}\n`);
   await git(main, ['add', file]);
   await git(main, ['commit', '-m', file]);
-}
-
-/** A land's detached push of main (step 6). */
-async function pushMain(main: string): Promise<void> {
-  await git(main, ['push', 'origin', 'main']);
-}
-
-/**
- * The repository's land turn as the gateway keeps it (05_gateway.md "Land turns", laws `one_holder` and `fifo`): the
- * first ticket holds the turn until its command ends, and each later ticket waits in the order it asked.
- */
-class LandTurn {
-  private tail: Promise<void> = Promise.resolve();
-  private tickets = 0;
-  private readonly contention = Promise.withResolvers<void>();
-
-  hold<T>(command: () => Promise<T>): Promise<T> {
-    this.tickets += 1;
-    if (this.tickets > 1) {
-      this.contention.resolve();
-    }
-    const turn = this.tail.then(command);
-    const release = () => {
-      this.tickets -= 1;
-    };
-    this.tail = turn.then(release, release);
-    return turn;
-  }
-
-  /** Settles once a ticket waits behind the holder. */
-  contended(): Promise<void> {
-    return this.contention.promise;
-  }
 }
 
 type PublishRunOutcome = { conclusion: 'success' } | { conclusion: 'failure'; reason: string };

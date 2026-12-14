@@ -755,6 +755,10 @@ function tagReleaseStepLines(name: string): string[] {
     `      - name: ${name}`,
     '        # Ordered before the publish below so an interrupted release stays',
     '        # detectable by the repair step at the top of this job on a later run.',
+    '        # Concurrent workflow_dispatch runs serialize via concurrency; push races',
+    '        # against local cowshed lands retry up to SMOO_RELEASE_PUSH_MAX_ATTEMPTS.',
+    '        env:',
+    "          SMOO_RELEASE_PUSH_MAX_ATTEMPTS: '5'",
     `        run: smoo release tag --dry-run "${githubExpression('inputs.dry_run')}"`,
   ];
 }

@@ -1723,17 +1723,14 @@ Versioning:
   version. Pass `--push` to update remote tags with `--force-with-lease`; pass `--dispatch` to also start `publish.yml`
   with `bump=auto`. Dispatch validates that the target ref is already the remote branch head so the workflow will
   publish the same commit that was retagged. It does not hold the run; to keep lands off the branch while it runs, retag
-  with `--push` and start the run with `smoo release dispatch` under the land turn (below).
+  with `--push` and start the run with `smoo release dispatch` (below).
 - `smoo release dispatch` starts `publish.yml` on the release branch with the `bump`, `projects` and `dry_run` inputs
-  given as `--bump`, `--projects` and `--dry-run`, then holds until the run completes and exits with its verdict:
-  nonzero, naming the run, unless it concluded `success`. The run pushes its release commit at its end and refuses a
-  branch that moved while it built (`Release branch main diverged`), so a repository that serializes its lands under a
-  turn dispatches through it as that turn's command, and its lands queue behind the run (smoothbricks:
-  `cowshed land-turn smoothbricks --workspace publish -- direnv exec . smoo release dispatch`,
-  `specs/cowshed/05_gateway.md` "A publish holds the land turn"). It first fetches the remote branch and refuses while
-  `HEAD` is a commit that branch does not hold, since that commit's push would move the branch during the run. It holds
-  GitHub Actions runs only: it reads the created run from `gh workflow run` and asks `gh run view` every 30 s until the
-  run completes.
+  given as `--bump`, `--projects` and `--dry-run` without holding any local `cowshed land-turn`
+  (`specs/cowshed/05_gateway.md` "A publish never holds the land turn"). Concurrent dispatches serialize via the
+  workflow's GitHub Actions `concurrency` group (`release-${{ github.ref }}`), and local `cowshed land` runs proceed
+  unblocked while the publish job's bounded push-race retry loop reconciles concurrent branch pushes. Pass `--no-wait`
+  to print the created run URL and exit immediately; otherwise it waits for the run (`gh run view` every 30 s) and exits
+  nonzero unless it concluded `success`.
 
 ### Repair Process
 
