@@ -1,0 +1,71 @@
+{
+  "name": "@smoothbricks/cowshed-sandbox",
+  "private": true,
+  "version": "0.0.1",
+  "description": "Pure Static TypeScript CoWShed sandbox policy, 4-layer macOS Seatbelt SBPL and Linux Landlock compilers, port-block claimer, port-zero preload, and ephemeral sandbox runner.",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "scriptc": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./core": {
+      "scriptc": "./src/core/index.ts",
+      "types": "./dist/core/index.d.ts",
+      "import": "./dist/core/index.js",
+      "default": "./dist/core/index.js"
+    },
+    "./host": {
+      "scriptc": "./src/host/index.ts",
+      "types": "./dist/host/index.d.ts",
+      "import": "./dist/host/index.js",
+      "default": "./dist/host/index.js"
+    }
+  },
+  "dependencies": {
+    "@scriptc/types": "^0.4.17"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:"
+  },
+  "files": [
+    "dist",
+    "src",
+    "!**/*.tsbuildinfo"
+  ],
+  "scripts": {
+    "test": "nx run cowshed-sandbox:test --outputStyle=stream"
+  },
+  "nx": {
+    "name": "cowshed-sandbox",
+    "targets": {
+      "lint": {},
+      "test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "options": {
+          "command": "bun test --timeout=0",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      }
+    },
+    "tags": [
+      "dist:internal",
+      "vis:public-oss"
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smoothbricks/codebase.git",
+    "directory": "packages/6-platform/cowshed-sandbox"
+  }
+}

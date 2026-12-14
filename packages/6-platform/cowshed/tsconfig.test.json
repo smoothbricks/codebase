@@ -32,6 +32,7 @@
     },
     {
       "path": "../../3-compiler/bend-emit/tsconfig.lib.json"
-    }
+    },
+    { "path": "../cowshed-sandbox/tsconfig.lib.json" }
   ]
 }

@@ -31,6 +31,18 @@
       "import": "./dist/ts/validators.generated.js",
       "default": "./dist/ts/validators.generated.js"
     },
+    "./sandbox": {
+      "scriptc": "./src/sandbox.ts",
+      "types": "./dist/ts/sandbox.d.ts",
+      "import": "./dist/ts/sandbox.js",
+      "default": "./dist/ts/sandbox.js"
+    },
+    "./sandbox-core": {
+      "scriptc": "./src/sandbox-core.ts",
+      "types": "./dist/ts/sandbox-core.d.ts",
+      "import": "./dist/ts/sandbox-core.js",
+      "default": "./dist/ts/sandbox-core.js"
+    },
     "./test-backstop": {
       "types": "./crates/cowshed-os/test-backstop.d.ts",
       "default": "./crates/cowshed-os/test-backstop.js"
@@ -1526,6 +1538,7 @@
     ]
   },
   "dependencies": {
+    "@smoothbricks/cowshed-sandbox": "workspace:*",
     "@smoothbricks/nx-cache-server": "workspace:*",
     "typia": "15.5.0"
   },
