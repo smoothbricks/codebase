@@ -1811,23 +1811,37 @@ function gitTree(): WiringTree {
 
 /** What the worktree adds or modifies since `base`, untracked files included as added. */
 function gitChanges(base: string, tree: WiringTree): WiringChange[] {
-  const diff = git(['diff', '--name-status', '-z', '--no-renames', base]);
+  const diff = git(['-c', 'diff.renameLimit=0', 'diff', '--name-status', '-z', '-M35%', base]);
   if (!diff.ok) throw new WiringInputError(diff.err);
   const untracked = git(['ls-files', '--others', '--exclude-standard', '-z']);
   if (!untracked.ok) throw new WiringInputError(untracked.err);
   const parts = diff.out.split('\0').filter((p) => p !== '');
-  const statuses: [string, string][] = [];
-  for (let i = 0; i + 1 < parts.length; i += 2) statuses.push([parts[i] ?? '', parts[i + 1] ?? '']);
-  for (const path of untracked.out.split('\0')) if (path !== '') statuses.push(['A', path]);
+  const entries: { status: string; oldPath: string; path: string }[] = [];
+  for (let i = 0; i < parts.length;) {
+    const status = parts[i] ?? '';
+    if (status.startsWith('R') || status.startsWith('C')) {
+      const oldPath = parts[i + 1] ?? '';
+      const path = parts[i + 2] ?? '';
+      entries.push({ status, oldPath, path });
+      i += 3;
+    } else {
+      const path = parts[i + 1] ?? '';
+      entries.push({ status, oldPath: path, path });
+      i += 2;
+    }
+  }
+  for (const path of untracked.out.split('\0')) {
+    if (path !== '') entries.push({ status: 'A', oldPath: path, path });
+  }
   const out: WiringChange[] = [];
-  for (const [status, path] of statuses) {
+  for (const { status, oldPath, path } of entries) {
     const after = status === 'D' ? undefined : tree.textOf(path);
     if (after === undefined) continue;
     if (status === 'A') {
       out.push({ path, before: undefined, after });
       continue;
     }
-    const shown = git(['show', `${base}:${path}`]);
+    const shown = git(['show', `${base}:${oldPath}`]);
     if (!shown.ok) throw new WiringInputError(shown.err);
     out.push({ path, before: shown.out, after });
   }
