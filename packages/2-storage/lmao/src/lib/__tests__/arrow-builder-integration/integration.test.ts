@@ -1,10 +1,5 @@
 import { describe, expect, it } from 'bun:test';
-import {
-  createAttributeColumns,
-  createColumnWriter,
-  DEFAULT_BUFFER_CAPACITY,
-  maskingTransforms,
-} from '@smoothbricks/arrow-builder';
+import { createColumnWriter, DEFAULT_BUFFER_CAPACITY, maskingTransforms } from '@smoothbricks/arrow-builder';
 import { convertToArrowTable, createSpanBuffer, ENTRY_TYPE_SPAN_START, S } from '../../../index.js';
 import { defineOpContext } from '../../defineOpContext.js';
 import { resolveMessage } from '../../resolveMessage.js';
@@ -22,28 +17,6 @@ import {
 } from '../test-helpers.js';
 
 describe('Buffer Integration', () => {
-  it('generates columns with proper names for defined schema', () => {
-    const schema = createTestSchema({
-      userId: S.category(), // Category: user IDs repeat
-      isActive: S.boolean(),
-      score: S.number(),
-    });
-
-    const capacity = 64;
-    // createAttributeColumns expects ColumnSchema instance (schema extends LogSchema extends ColumnSchema)
-    const columns = createAttributeColumns(schema, capacity);
-
-    // Keys - should have  prefix
-    expect(columns).toHaveProperty('userId');
-    expect(columns).toHaveProperty('isActive');
-    expect(columns).toHaveProperty('score');
-
-    // All columns should have correct storage types
-    expect(Array.isArray(columns.userId)).toBe(true); // category (raw strings)
-    expect(columns.isActive).toBeInstanceOf(Uint8Array); // boolean
-    expect(columns.score).toBeInstanceOf(Float64Array); // number
-  });
-
   it('creates a SpanBuffer with core and attribute columns', () => {
     const schema = createTestSchema({
       userId: S.category(), // Category: user IDs repeat

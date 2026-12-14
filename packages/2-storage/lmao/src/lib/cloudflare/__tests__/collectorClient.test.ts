@@ -18,8 +18,9 @@ const rows: TraceRow[] = [
   },
 ];
 
-function tick(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+async function flushMicrotasks(): Promise<void> {
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
 }
 
 describe('CollectorClient contract (via FakeCollectorClient)', () => {
@@ -43,7 +44,7 @@ describe('CollectorClient contract (via FakeCollectorClient)', () => {
         return result;
       });
 
-      await tick();
+      await flushMicrotasks();
       // No ack yet — the send-before-response contract means the caller is still blocked here.
       expect(settled).toBe(false);
       expect(client.pendingCount).toBe(1);

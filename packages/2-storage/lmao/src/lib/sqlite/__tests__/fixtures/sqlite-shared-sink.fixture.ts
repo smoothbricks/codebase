@@ -18,12 +18,33 @@ import { openWalDatabase } from '../../sqlite-wal.js';
  * Each phase is announced as a line on stdout, written synchronously because the next statement blocks the thread.
  */
 const [dbPath, role, lockWaitMs] = process.argv.slice(2);
-if (!dbPath || (role !== 'holder' && role !== 'writer') || !lockWaitMs) {
-  throw new Error('expected a sink path, holder or writer, and the lock wait in milliseconds');
+if (!dbPath || (role !== 'holder' && role !== 'writer' && role !== 'probe') || !lockWaitMs) {
+  throw new Error('expected a sink path, holder/writer/probe, and the lock wait in milliseconds');
 }
 
 function announce(phase: string): void {
   writeSync(1, `${phase}\n`);
+}
+
+if (role === 'probe') {
+  const database = new Database(dbPath);
+  try {
+    database.exec(`PRAGMA busy_timeout = ${Number(lockWaitMs)}`);
+    try {
+      database.exec('BEGIN IMMEDIATE');
+      database.exec('ROLLBACK');
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (/SQLITE_BUSY|database is locked/i.test(message)) {
+        announce('busy');
+        process.exit(0);
+      }
+      throw error;
+    }
+    throw new Error('probe acquired write lock while holder was active');
+  } finally {
+    database.close();
+  }
 }
 
 let holdCommit = false;

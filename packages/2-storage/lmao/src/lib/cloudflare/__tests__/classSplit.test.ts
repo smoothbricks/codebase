@@ -60,8 +60,9 @@ function makeHarness(options?: { diagnosticsFail?: boolean }): Harness {
   return { tracer, collector, diagnosticBatches, diagnosticErrors, lateFailures };
 }
 
-function tick(): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, 0));
+async function flushMicrotasks(): Promise<void> {
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
+  await new Promise<void>((resolve) => queueMicrotask(resolve));
 }
 
 describe('ClassSplitTracer', () => {
@@ -91,7 +92,7 @@ describe('ClassSplitTracer', () => {
         return result;
       });
 
-      await tick();
+      await flushMicrotasks();
       // Send-before-response: the request must still be blocked here.
       expect(settledFlag).toBe(false);
       expect(collector.pendingCount).toBe(1);

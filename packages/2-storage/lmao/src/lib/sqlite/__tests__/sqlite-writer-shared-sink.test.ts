@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isRecord } from '@smoothbricks/validation';
+import typia from 'typia';
 import { createTestTracerOptions } from '../../__tests__/test-helpers.js';
 import { defineOpContext } from '../../defineOpContext.js';
 import { defineLogSchema } from '../../schema/defineLogSchema.js';
@@ -13,14 +13,18 @@ import { shareSinkWriteLock } from '../sqlite-write-lock.js';
 
 const fixture = fileURLToPath(new URL('./fixtures/sqlite-shared-sink.fixture.ts', import.meta.url));
 const WRITERS = 8;
-/** SQLite's lock wait on each writer's connection; the holder's transaction stays open for several of them. */
-const LOCK_WAIT_MS = 250;
+/** SQLite's lock wait on each writer's connection; the un-flocked probe waits 5x longer before reporting SQLITE_BUSY. */
+const LOCK_WAIT_MS = 20;
+const PROBE_LOCK_WAIT_MS = 5 * LOCK_WAIT_MS;
 
-type Phase = 'ready' | 'writing' | 'holding';
+const assertTableCount = typia.createAssert<{ readonly tables: number }>();
+const assertRowCount = typia.createAssert<{ readonly rows: number }>();
 
-function start(dbPath: string, role: 'holder' | 'writer') {
+type Phase = 'ready' | 'writing' | 'holding' | 'busy';
+
+function start(dbPath: string, role: 'holder' | 'writer' | 'probe', lockWaitMs = LOCK_WAIT_MS) {
   const child = Bun.spawn({
-    cmd: [process.execPath, fixture, dbPath, role, String(LOCK_WAIT_MS)],
+    cmd: [process.execPath, fixture, dbPath, role, String(lockWaitMs)],
     stdin: 'pipe',
     stdout: 'pipe',
     stderr: 'pipe',
@@ -29,6 +33,7 @@ function start(dbPath: string, role: 'holder' | 'writer') {
     ready: Promise.withResolvers(),
     writing: Promise.withResolvers(),
     holding: Promise.withResolvers(),
+    busy: Promise.withResolvers(),
   };
   async function readPhases(): Promise<string> {
     const decoder = new TextDecoder();
@@ -36,7 +41,9 @@ function start(dbPath: string, role: 'holder' | 'writer') {
     for await (const chunk of child.stdout) {
       stdout += decoder.decode(chunk, { stream: true });
       for (const line of stdout.split('\n')) {
-        if (line === 'ready' || line === 'writing' || line === 'holding') phases[line].resolve();
+        if (line === 'ready' || line === 'writing' || line === 'holding' || line === 'busy') {
+          phases[line].resolve();
+        }
       }
     }
     return stdout;
@@ -62,10 +69,11 @@ describe('SQLiteTraceWriter processes sharing one sink', () => {
   it('flushes a trace at a write lock in turns of at most 4,096 rows', async () => {
     const db = new Database(':memory:');
     const countRows = () => {
-      const table = db.query("SELECT COUNT(*) AS tables FROM sqlite_schema WHERE name = 'spans'").get();
-      if (!isRecord(table) || table.tables !== 1) return 0;
-      const row = db.query('SELECT COUNT(*) AS rows FROM spans').get();
-      if (!isRecord(row) || typeof row.rows !== 'number') throw new Error('COUNT(*) returned no number');
+      const table = assertTableCount(
+        db.query("SELECT COUNT(*) AS tables FROM sqlite_schema WHERE name = 'spans'").get(),
+      );
+      if (table.tables !== 1) return 0;
+      const row = assertRowCount(db.query('SELECT COUNT(*) AS rows FROM spans').get());
       return row.rows;
     };
     /** Rows each hold of the lock committed, in order. */
@@ -101,6 +109,7 @@ describe('SQLiteTraceWriter processes sharing one sink', () => {
     const dbPath = join(directory, 'traces.db');
     const writers = Array.from({ length: WRITERS }, () => start(dbPath, 'writer'));
     let holder: ReturnType<typeof start> | undefined;
+    let probe: ReturnType<typeof start> | undefined;
     try {
       // Every writer has opened the sink and created its table before the holder's transaction opens.
       await Promise.all(writers.map((writer) => writer.reached('ready')));
@@ -108,9 +117,12 @@ describe('SQLiteTraceWriter processes sharing one sink', () => {
       await holder.reached('holding');
       for (const writer of writers) writer.child.stdin.end();
       await Promise.all(writers.map((writer) => writer.reached('writing')));
-      // The subject is a wait longer than the writers' SQLite lock wait, so the holder's transaction stays open for a
-      // multiple of it. A writer that gives up ends the hold at once: its exit status is the failure.
-      await Promise.race([Bun.sleep(4 * LOCK_WAIT_MS), ...writers.map((writer) => writer.result)]);
+      // An un-flocked SQLite probe waits 5x the writers' busy_timeout and exits only after SQLite itself rejects with
+      // SQLITE_BUSY, proving the holder's transaction outlasted every writer's SQLite lock wait with zero timer sleeps.
+      probe = start(dbPath, 'probe', PROBE_LOCK_WAIT_MS);
+      await Promise.race([probe.reached('busy'), ...writers.map((writer) => writer.result)]);
+      const probeResult = await probe.result;
+      expect(probeResult.exitCode, probeResult.output).toBe(0);
       holder.child.stdin.end();
       for (const { exitCode, output } of await Promise.all([holder, ...writers].map((worker) => worker.result))) {
         expect(exitCode, output).toBe(0);
@@ -132,10 +144,10 @@ describe('SQLiteTraceWriter processes sharing one sink', () => {
         db.close();
       }
     } finally {
-      for (const worker of [holder, ...writers]) {
+      for (const worker of [holder, probe, ...writers]) {
         if (worker && worker.child.exitCode === null) worker.child.kill();
       }
-      await Promise.all([holder, ...writers].map((worker) => worker?.result));
+      await Promise.all([holder, probe, ...writers].map((worker) => worker?.result));
       await rm(directory, { recursive: true, force: true });
     }
   });
