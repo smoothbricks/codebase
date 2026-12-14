@@ -2233,7 +2233,7 @@ impl NativeGatewayInventory {
         let main_mount = if workspace.is_main() {
             Some(mount.clone())
         } else {
-            authoritative_checkout_path(&layout, repo_id)?
+            authoritative_checkout_path(&layout, repo_id).ok().flatten()
         };
         let host_services = load_project_host_services(main_mount.as_deref())?;
         let project_context = ProjectSessionContext {

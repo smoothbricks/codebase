@@ -3829,6 +3829,8 @@ mod tests {
             credential_allowed: false,
             private_network_authorized: false,
             nx: false,
+            host_service: false,
+            host_service_bearer_file: None,
             audit_kind: AuditKind::Connect,
             method,
             request_path: "/".to_owned(),
