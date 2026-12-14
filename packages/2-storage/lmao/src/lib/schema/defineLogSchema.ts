@@ -65,28 +65,25 @@ function validateObject<T extends SchemaFields>(
   data: unknown,
   columns: Iterable<readonly [string, Field]>,
 ): InferSchema<T> {
-  if (!isUnknownRecord(data)) {
+  if (typeof data !== 'object' || data === null) {
     throw new Error(`Expected object, got ${data === null ? 'null' : typeof data}`);
   }
-  const result: Record<string, unknown> = {};
+  const validatedEntries: [string, unknown][] = [];
   for (const [key, field] of columns) {
-    const judged = validateField(key, field, data[key]);
+    const judged = validateField(key, field, Reflect.get(data, key));
     if (!judged.ok) {
       const { path, expected, observed } = judged.error;
       throw new Error(`Field "${path}": expected ${expected}, got ${observed}`);
     }
-    result[key] = judged.value;
+    validatedEntries.push([key, judged.value]);
   }
+  const result: object = Object.fromEntries(validatedEntries);
   assertValidatedObject<T>(result, columns);
   return result;
 }
 
-function isUnknownRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null;
-}
-
 function assertValidatedObject<T extends SchemaFields>(
-  value: Record<string, unknown>,
+  value: object,
   columns: Iterable<readonly [string, Field]>,
 ): asserts value is InferSchema<T> {
   for (const [key] of columns) {

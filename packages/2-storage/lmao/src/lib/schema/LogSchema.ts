@@ -6,7 +6,7 @@
  * and carries the owning library name under which a field's identity is written.
  */
 
-import type { ColumnEntry, ColumnSchema, Field } from '@smoothbricks/arrow-builder';
+import type { ColumnEntry, ColumnSchema } from '@smoothbricks/arrow-builder';
 import type { SchemaFields } from './types.js';
 
 /** The library name of a log schema that names none: it traces, and publishes no field list. */
@@ -35,7 +35,7 @@ export class LogSchema<T extends SchemaFields = SchemaFields> implements ColumnS
   constructor(fields: T, library: string = UNNAMED_LIBRARY) {
     this.fields = fields;
     this._columnNames = Object.keys(fields);
-    this._columns = Object.entries<Field>(fields);
+    this._columns = this._columnNames.map((name): ColumnEntry => [name, fields[name]]);
     this.library = library;
   }
 

@@ -40,7 +40,7 @@ export { getAlignedCapacity } from './bufferHelpers.js';
 // Re-export types for consumers
 export type { AnyColumnBuffer, ColumnBuffer };
 
-/** Schema should always be a ColumnSchema instance (LogSchema extends ColumnSchema). */
+/** Schema should always be a ColumnSchema instance (LogSchema implements ColumnSchema structurally). */
 function assertIsColumnSchema(schema: ColumnSchema): void {
   if (!isColumnSchema(schema)) {
     throw new Error(

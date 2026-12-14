@@ -10,12 +10,13 @@
  */
 
 import { describe, expect, test } from 'bun:test';
-import { getMaskTransform } from '@smoothbricks/arrow-builder';
+import { ColumnSchema, getMaskTransform, isColumnSchema } from '@smoothbricks/arrow-builder';
 import { defineOpContext } from '../../defineOpContext.js';
 import { S } from '../builder.js';
 import { defineLogSchema } from '../defineLogSchema.js';
 import { extendSchema } from '../extend.js';
-import { LogSchema } from '../LogSchema.js';
+import { isLogSchema, LogSchema } from '../LogSchema.js';
+import { mergeWithSystemSchema } from '../systemSchema.js';
 
 //#region smoo/lmao!n/schema-log-schema
 describe('defineLogSchema with Sury', () => {
@@ -267,6 +268,41 @@ describe('defineLogSchema with Sury', () => {
     expect(() => {
       extendSchema(base, extension);
     }).toThrow(/conflict/i);
+
+    expect(() => {
+      extendSchema(new LogSchema(base, 'http-lib'), extension);
+    }).toThrow(/conflict/i);
+  });
+
+  test('LogSchema implements ColumnSchema structurally without generic class inheritance', () => {
+    const schema = defineLogSchema({ requestId: S.category(), status: S.number() }, { library: 'net-lib' });
+
+    expect(schema instanceof LogSchema).toBe(true);
+    expect(schema instanceof ColumnSchema).toBe(false);
+    expect(isLogSchema(schema)).toBe(true);
+    expect(isColumnSchema(schema)).toBe(true);
+    expect(schema.library).toBe('net-lib');
+    expect(schema._columnNames).toEqual(['requestId', 'status']);
+    expect(schema._columnCount).toBe(2);
+    expect(schema._columns.map(([name]) => name)).toEqual(['requestId', 'status']);
+
+    const extended = extendSchema(schema, { ok: S.boolean() });
+    expect(extended instanceof LogSchema).toBe(true);
+    expect(extended instanceof ColumnSchema).toBe(false);
+    expect(isLogSchema(extended)).toBe(true);
+    expect(isColumnSchema(extended)).toBe(true);
+    expect(extended.library).toBe('net-lib');
+    expect(extended._columnNames).toEqual(['requestId', 'status', 'ok']);
+    expect(schema._columnNames).toEqual(['requestId', 'status']);
+  });
+
+  test('mergeWithSystemSchema merges user fields and rejects system or reserved conflicts', () => {
+    const merged = mergeWithSystemSchema({ requestId: S.category() });
+    expect(merged.message).toBeDefined();
+    expect(merged.requestId).toBeDefined();
+
+    expect(() => mergeWithSystemSchema({ message: S.text() })).toThrow(/system schema fields/);
+    expect(() => mergeWithSystemSchema({ trace_id: S.text() })).toThrow(/reserved system column names/);
   });
 
   test('complex nested schema validation', () => {

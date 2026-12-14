@@ -15,7 +15,7 @@ import type {
 } from '@smoothbricks/arrow-builder';
 import { S as ArrowS } from '@smoothbricks/arrow-builder';
 import { type DefinedLogSchema, defineLogSchema } from './defineLogSchema.js';
-import { type Field, LogSchema } from './types.js';
+import type { Field, SchemaFields } from './types.js';
 
 export * from '../../../crates/lmao-core/schema/systemSchema.js';
 
@@ -157,13 +157,13 @@ export const systemSchema: DefinedLogSchema<SystemSchemaFieldTypes> = defineLogS
  *
  * Warns if user schema conflicts with system schema fields or reserved column names.
  */
-export function mergeWithSystemSchema<T extends Record<string, unknown>>(userSchema: T): SystemSchemaFieldTypes & T {
+export function mergeWithSystemSchema<T extends SchemaFields>(userSchema: T): SystemSchemaFieldTypes & T {
   // Check for conflicts between user schema and system schema
   // Use fieldNames to get only actual field names, not ColumnSchema properties or methods
   const systemKeys = new Set(systemSchema._columnNames);
   const reservedKeys = RESERVED_SYSTEM_COLUMN_NAMES;
-  const userKeys = userSchema instanceof LogSchema ? userSchema._columnNames : Object.keys(userSchema);
-  const userFields = userSchema instanceof LogSchema ? userSchema.fields : userSchema;
+  const userKeys = Object.keys(userSchema);
+  const userFields = userSchema;
 
   const conflictingSystemKeys = userKeys.filter((key) => {
     // Only check if it's a schema field (not a method like validate/parse)

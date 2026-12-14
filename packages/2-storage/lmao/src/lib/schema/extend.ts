@@ -44,20 +44,26 @@ export function extendSchema<U extends SchemaFields>(
 ): LogSchema | SchemaFields {
   const isLog = base instanceof LogSchema;
   const baseFields = isLog ? base.fields : base;
-  const baseEntries = Object.entries(baseFields);
-  const baseKeys = new Set<string>(baseEntries.map(([k]) => k));
-  const extensionEntries = Object.entries(extension);
+  const baseKeyList = isLog ? base._columnNames : Object.keys(baseFields);
+  const baseKeys = new Set<string>(baseKeyList);
+  const extensionKeyList = Object.keys(extension);
 
-  for (const [key] of extensionEntries) {
+  for (const key of extensionKeyList) {
     if (baseKeys.has(key)) {
       throw new Error(
         `Schema conflict: attribute '${key}' already exists in base schema. ` +
-          `Base schema has: ${Array.from(baseKeys).join(', ')}`,
+          `Base schema has: ${baseKeyList.join(', ')}`,
       );
     }
   }
 
-  const merged: SchemaFields = Object.fromEntries([...baseEntries, ...extensionEntries]);
+  const merged: SchemaFields = {};
+  for (const key of baseKeyList) {
+    merged[key] = baseFields[key];
+  }
+  for (const key of extensionKeyList) {
+    merged[key] = extension[key];
+  }
   if (isLog) {
     return new LogSchema(merged, base.library);
   }
