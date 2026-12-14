@@ -55,16 +55,18 @@ fi
 
 NIX_CACHE_ARGS=()
 smoo_has_cache_opt=0
+smoo_has_hook_opt=0
 for smoo_arg in "$@"; do
     if [ "$smoo_arg" = "extra-substituters" ]; then
         smoo_has_cache_opt=1
-        break
+    elif [ "$smoo_arg" = "post-build-hook" ]; then
+        smoo_has_hook_opt=1
     fi
 done
-if [ "$smoo_has_cache_opt" -eq 0 ] && [ -f "$DEVENV_DIR/nix-binary-cache.sh" ]; then
+if [ -f "$DEVENV_DIR/nix-binary-cache.sh" ] && { [ "$smoo_has_cache_opt" -eq 0 ] || [ "$smoo_has_hook_opt" -eq 0 ]; }; then
     # shellcheck source=/dev/null
     . "$DEVENV_DIR/nix-binary-cache.sh"
-    if [ -n "${SMOO_NIX_EXTRA_SUBSTITUTERS-}" ] && [ -n "${SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS-}" ]; then
+    if [ "$smoo_has_cache_opt" -eq 0 ] && [ -n "${SMOO_NIX_EXTRA_SUBSTITUTERS-}" ] && [ -n "${SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS-}" ]; then
         # Emit one --nix-option per token (devenv splits whitespace inside --nix-option values).
         for smoo_sub in $SMOO_NIX_EXTRA_SUBSTITUTERS; do
             NIX_CACHE_ARGS+=(--nix-option extra-substituters "$smoo_sub")
@@ -74,9 +76,38 @@ if [ "$smoo_has_cache_opt" -eq 0 ] && [ -f "$DEVENV_DIR/nix-binary-cache.sh" ]; 
         done
         unset smoo_sub smoo_key
     fi
+    if [ "$smoo_has_hook_opt" -eq 0 ] && [ -n "${SMOO_NIX_EXTRA_SUBSTITUTERS-}" ] && [ -x "$DEVENV_DIR/nix-post-build-hook.sh" ]; then
+        smoo_nix_trusted=0
+        if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+            smoo_nix_trusted=1
+        elif command -v nix >/dev/null 2>&1; then
+            smoo_nix_cfg="$(nix config show 2>/dev/null || true)"
+            smoo_nix_user="${USER:-$(id -un 2>/dev/null || true)}"
+            smoo_nix_trusted_users="$(printf '%s\n' "$smoo_nix_cfg" | sed -n 's/^trusted-users = //p')"
+            for smoo_u in $smoo_nix_trusted_users; do
+                if [ "$smoo_u" = "*" ] || [ "$smoo_u" = "$smoo_nix_user" ]; then
+                    smoo_nix_trusted=1
+                    break
+                fi
+                case "$smoo_u" in
+                    @*)
+                        if id -Gn 2>/dev/null | tr ' ' '\n' | grep -Fqx -- "${smoo_u#@}"; then
+                            smoo_nix_trusted=1
+                            break
+                        fi
+                        ;;
+                esac
+            done
+            unset smoo_nix_cfg smoo_nix_user smoo_nix_trusted_users smoo_u
+        fi
+        if [ "$smoo_nix_trusted" -eq 1 ]; then
+            NIX_CACHE_ARGS+=(--nix-option post-build-hook "$DEVENV_DIR/nix-post-build-hook.sh")
+        fi
+        unset smoo_nix_trusted
+    fi
     unset SMOO_NIX_EXTRA_SUBSTITUTERS SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS
 fi
-unset smoo_has_cache_opt smoo_arg
+unset smoo_has_cache_opt smoo_has_hook_opt smoo_arg
 
 # If we're in a project, just run devenv
 if [ -f devenv.nix ]; then

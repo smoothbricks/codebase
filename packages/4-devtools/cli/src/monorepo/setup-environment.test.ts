@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'bun:test';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
-import { copyFile, cp, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, cp, mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { whenFound } from '@smoothbricks/nx-plugin/testing/path-change';
@@ -406,6 +406,8 @@ describe('the managed .envrc', () => {
   }
   interface EnvrcCheckout {
     readonly root: string;
+    /** Stub binary directory prepended to PATH for this checkout. */
+    readonly bin: string;
     /** One `direnv export json` in the checkout, under the environment a shell carries (`shell`). */
     readonly enter: (shell?: Readonly<Record<string, string>>) => Entry;
     /** How many times the stubbed devenv built an environment. */
@@ -447,6 +449,7 @@ describe('the managed .envrc', () => {
       expect(Bun.spawnSync(['direnv', 'allow', root], { env }).exitCode).toBe(0);
       await run({
         root,
+        bin,
         enter: (shell = {}) => {
           const result = Bun.spawnSync(['direnv', 'export', 'json'], { cwd: root, env: { ...env, ...shell } });
           const stdout = result.stdout.toString().trim();
@@ -495,6 +498,90 @@ describe('the managed .envrc', () => {
           'extra-trusted-public-keys',
           'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
         ]);
+      },
+    );
+  });
+
+  it('passes --nix-option post-build-hook to use devenv only when trusted, executable, and not in CI', async () => {
+    const cacheScript = [
+      "SMOO_NIX_EXTRA_SUBSTITUTERS='https://nix.example.test'",
+      "SMOO_NIX_EXTRA_TRUSTED_PUBLIC_KEYS='cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE='",
+      '',
+    ].join('\n');
+    await withEnvrcCheckout(
+      {
+        'package.json': '{}',
+        'tooling/direnv/nix-binary-cache.sh': cacheScript,
+        'tooling/direnv/nix-post-build-hook.sh': '#!/usr/bin/env bash\nexit 0\n',
+      },
+      async ({ root, bin, enter }) => {
+        const hookPath = join(root, 'tooling', 'direnv', 'nix-post-build-hook.sh');
+        await chmod(hookPath, 0o755);
+        const argsFile = join(root, '.stub-devenv-args');
+        const nixStub = join(bin, 'nix');
+
+        const setNixTrusted = async (trustedUsers: string) => {
+          await writeFile(
+            nixStub,
+            `#!/bin/sh\nif [ "$1" = "config" ] && [ "$2" = "show" ]; then\n  printf 'trusted-users = %s\\n' ${JSON.stringify(trustedUsers)}\n  printf 'substituters = https://cache.nixos.org\\n'\nfi\n`,
+            { mode: 0o755 },
+          );
+        };
+
+        // Trusted user + SMOO_NIX_CACHE_QUIET=1 still computes trusted and appends post-build-hook.
+        await setNixTrusted('root alice');
+        const trusted = enter({ STUB_DEVENV_ARGS: argsFile, SMOO_NIX_CACHE_QUIET: '1', USER: 'alice' });
+        expect(trusted.exitCode, trusted.stderr).toBe(0);
+        expect(readFileSync(argsFile, 'utf8').trim().split('\n')).toEqual([
+          '--nix-option',
+          'extra-substituters',
+          'https://nix.example.test',
+          '--nix-option',
+          'extra-trusted-public-keys',
+          'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+          '--nix-option',
+          'post-build-hook',
+          hookPath,
+        ]);
+
+        // CI=true omits post-build-hook even when trusted (setup-devenv configures nix.conf in CI).
+        const ci = enter({ STUB_DEVENV_ARGS: argsFile, CI: 'true', USER: 'alice' });
+        expect(ci.exitCode, ci.stderr).toBe(0);
+        expect(readFileSync(argsFile, 'utf8').trim().split('\n')).toEqual([
+          '--nix-option',
+          'extra-substituters',
+          'https://nix.example.test',
+          '--nix-option',
+          'extra-trusted-public-keys',
+          'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+        ]);
+
+        // Untrusted user omits post-build-hook and warns when SMOO_NIX_CACHE_QUIET is unset.
+        await setNixTrusted('root bob');
+        const untrusted = enter({ STUB_DEVENV_ARGS: argsFile, USER: 'alice' });
+        expect(untrusted.exitCode, untrusted.stderr).toBe(0);
+        expect(readFileSync(argsFile, 'utf8').trim().split('\n')).toEqual([
+          '--nix-option',
+          'extra-substituters',
+          'https://nix.example.test',
+          '--nix-option',
+          'extra-trusted-public-keys',
+          'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+        ]);
+        expect(untrusted.stderr).toContain("Nix daemon does not trust 'alice'");
+
+        // Untrusted user with SMOO_NIX_CACHE_QUIET=1 omits both post-build-hook and the warning.
+        const untrustedQuiet = enter({ STUB_DEVENV_ARGS: argsFile, SMOO_NIX_CACHE_QUIET: '1', USER: 'alice' });
+        expect(untrustedQuiet.exitCode, untrustedQuiet.stderr).toBe(0);
+        expect(readFileSync(argsFile, 'utf8').trim().split('\n')).toEqual([
+          '--nix-option',
+          'extra-substituters',
+          'https://nix.example.test',
+          '--nix-option',
+          'extra-trusted-public-keys',
+          'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+        ]);
+        expect(untrustedQuiet.stderr).not.toContain('Nix daemon does not trust');
       },
     );
   });

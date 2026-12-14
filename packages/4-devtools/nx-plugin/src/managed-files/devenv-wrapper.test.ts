@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -182,6 +183,247 @@ test('tooling/devenv forwards --nix-option flags from tooling/direnv/nix-binary-
       'fleet-1:AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=',
     ]);
   } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('tooling/devenv passes --nix-option post-build-hook only when user is Nix-trusted, hook is executable, and caller did not pass one', () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'smoo-devenv-hook-')));
+  try {
+    const tools = join(scratch, 'bin');
+    mkdirSync(tools);
+    for (const name of ['bash', 'dirname', 'realpath', 'which', 'id', 'sed', 'tr', 'grep']) {
+      const executable = Bun.which(name);
+      if (executable === null) throw new Error(`${name} must be on PATH`);
+      symlinkSync(executable, join(tools, name));
+    }
+    const bashBin = Bun.which('bash');
+    if (bashBin === null) throw new Error('bash must be on PATH');
+    const realStoreBinary = realpathSync(bashBin);
+    if (!realStoreBinary.startsWith('/nix/store/')) {
+      throw new Error(`expected bash under /nix/store, got ${realStoreBinary}`);
+    }
+    symlinkSync(realStoreBinary, join(tools, 'devenv'));
+
+    const root = join(scratch, 'repo');
+    const config = join(root, 'tooling/direnv');
+    const wrapper = join(root, 'tooling/devenv');
+    const hookPath = join(config, 'nix-post-build-hook.sh');
+    mkdirSync(config, { recursive: true });
+    writeFileSync(wrapper, readFileSync(join(managedAssetsRoot, 'raw/tooling/devenv')), { mode: 0o755 });
+    writeFileSync(join(config, 'devenv.nix'), '{}\n');
+    writeFileSync(
+      join(config, 'nix-binary-cache.sh'),
+      renderNixBinaryCacheScript({
+        url: 'https://nix.example.test',
+        publicKey: 'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+      }),
+    );
+    writeFileSync(hookPath, '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+
+    const nixStub = join(tools, 'nix');
+    const runWrapper = (args: readonly string[], trustedUsers: string | null) => {
+      if (trustedUsers === null) {
+        rmSync(nixStub, { force: true });
+      } else {
+        writeFileSync(
+          nixStub,
+          `#!/usr/bin/env bash\nif [ "$1" = "config" ] && [ "$2" = "show" ]; then\n  printf 'trusted-users = %s\\n' ${JSON.stringify(trustedUsers)}\nfi\n`,
+          { mode: 0o755 },
+        );
+      }
+      return spawnSync(
+        join(tools, 'bash'),
+        ['-c', 'exec() { printf "%s\\n" "$@"; exit 0; }; source "$0" "$@"', wrapper, ...args],
+        {
+          cwd: root,
+          encoding: 'utf8',
+          env: { PATH: tools, HOME: scratch, USER: 'alice' },
+          timeout: 10_000,
+        },
+      );
+    };
+
+    // a) trusted user + executable hook -> passes --nix-option post-build-hook <path>
+    const trusted = runWrapper(['version'], 'root alice');
+    expect(trusted.status, trusted.stderr).toBe(0);
+    expect(trusted.stdout.trim().split('\n')).toEqual([
+      realStoreBinary,
+      '--nix-option',
+      'extra-substituters',
+      'https://nix.example.test',
+      '--nix-option',
+      'extra-trusted-public-keys',
+      'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+      '--nix-option',
+      'post-build-hook',
+      hookPath,
+      'version',
+    ]);
+
+    // b) untrusted user -> omits post-build-hook
+    const untrusted = runWrapper(['version'], 'root bob');
+    expect(untrusted.status, untrusted.stderr).toBe(0);
+    expect(untrusted.stdout.trim().split('\n')).toEqual([
+      realStoreBinary,
+      '--nix-option',
+      'extra-substituters',
+      'https://nix.example.test',
+      '--nix-option',
+      'extra-trusted-public-keys',
+      'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+      'version',
+    ]);
+
+    // b2) nix absent from PATH -> does not assume trusted, omits post-build-hook
+    const noNix = runWrapper(['version'], null);
+    expect(noNix.status, noNix.stderr).toBe(0);
+    expect(noNix.stdout).not.toContain('post-build-hook');
+
+    // c) explicit caller --nix-option post-build-hook -> does not duplicate it
+    const explicit = runWrapper(['--nix-option', 'post-build-hook', '/custom/hook.sh', 'version'], 'root alice');
+    expect(explicit.status, explicit.stderr).toBe(0);
+    const explicitLines = explicit.stdout.trim().split('\n');
+    expect(explicitLines.filter((line) => line === 'post-build-hook')).toHaveLength(1);
+    expect(explicitLines).toEqual([
+      realStoreBinary,
+      '--nix-option',
+      'extra-substituters',
+      'https://nix.example.test',
+      '--nix-option',
+      'extra-trusted-public-keys',
+      'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+      '--nix-option',
+      'post-build-hook',
+      '/custom/hook.sh',
+      'version',
+    ]);
+
+    // Non-executable hook -> omitted even when trusted
+    chmodSync(hookPath, 0o644);
+    const nonExec = runWrapper(['version'], '*');
+    expect(nonExec.status, nonExec.stderr).toBe(0);
+    expect(nonExec.stdout).not.toContain('post-build-hook');
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test('nix-post-build-hook.sh fails open silently (exit 0, empty stdout/stderr) on missing auth, dead socket, bad URL, and nonexistent OUT_PATHS', async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'smoo-post-build-hook-')));
+  let server: ReturnType<typeof Bun.serve> | undefined;
+  let unixServer: ReturnType<typeof Bun.listen> | undefined;
+  try {
+    const config = join(scratch, 'tooling/direnv');
+    mkdirSync(config, { recursive: true });
+    const hook = join(config, 'nix-post-build-hook.sh');
+    writeFileSync(hook, readFileSync(join(managedAssetsRoot, 'raw/tooling/direnv/nix-post-build-hook.sh')), {
+      mode: 0o755,
+    });
+    writeFileSync(
+      join(config, 'nix-binary-cache.sh'),
+      renderNixBinaryCacheScript({
+        url: 'http://127.0.0.1:1',
+        publicKey: 'cache.example.test-1:AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=',
+      }),
+    );
+
+    const stateDir = join(scratch, 'state/smoothpeer');
+    mkdirSync(stateDir, { recursive: true });
+    const deadSock = join(stateDir, 'broker.sock');
+    // A Unix socket peer that closes immediately simulates a broken/dead broker without timing out.
+    unixServer = Bun.listen({
+      unix: deadSock,
+      socket: {
+        open(socket) {
+          socket.end();
+        },
+        data() {},
+      },
+    });
+
+    // A local cache server that rejects uploads with 401/500.
+    server = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch() {
+        return new Response('unauthorized', { status: 401 });
+      },
+    });
+
+    const tokenFile = join(scratch, 'token');
+    writeFileSync(tokenFile, 'expired-jwt-token\n');
+    const bashBin = Bun.which('bash');
+    if (bashBin === null) throw new Error('bash must be on PATH');
+    const realStorePath = realpathSync(bashBin);
+
+    const cases: readonly { readonly name: string; readonly env: Record<string, string> }[] = [
+      {
+        name: 'missing auth and nonexistent OUT_PATHS',
+        env: {
+          HOME: scratch,
+          XDG_STATE_HOME: join(scratch, 'empty-state'),
+          OUT_PATHS: '/nonexistent',
+        },
+      },
+      {
+        name: 'dead broker socket',
+        env: {
+          HOME: scratch,
+          XDG_STATE_HOME: join(scratch, 'state'),
+          OUT_PATHS: '/nonexistent',
+        },
+      },
+      {
+        name: 'unreachable cache URL with token and real store path',
+        env: {
+          HOME: scratch,
+          SMOO_NIX_CACHE_URL: 'http://127.0.0.1:1',
+          SMOO_NIX_CACHE_TOKEN_FILE: tokenFile,
+          OUT_PATHS: realStorePath,
+        },
+      },
+      {
+        name: 'HTTP 401 cache server with token and real store path',
+        env: {
+          HOME: scratch,
+          SMOO_NIX_CACHE_URL: `http://127.0.0.1:${server.port}`,
+          SMOO_NIX_CACHE_TOKEN_FILE: tokenFile,
+          OUT_PATHS: realStorePath,
+        },
+      },
+      {
+        name: 'unreadable token file and bad URL',
+        env: {
+          HOME: scratch,
+          XDG_STATE_HOME: join(scratch, 'empty-state'),
+          SMOO_NIX_CACHE_URL: 'not a valid url',
+          SMOO_NIX_CACHE_TOKEN_FILE: join(scratch, 'does-not-exist'),
+          OUT_PATHS: '/nonexistent',
+        },
+      },
+    ];
+
+    for (const tc of cases) {
+      const proc = Bun.spawn([hook], {
+        cwd: scratch,
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin', ...tc.env },
+        stdout: 'pipe',
+        stderr: 'pipe',
+        stdin: 'ignore',
+      });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      expect(exitCode, tc.name).toBe(0);
+      expect(stdout, tc.name).toBe('');
+      expect(stderr, tc.name).toBe('');
+    }
+  } finally {
+    unixServer?.stop(true);
+    await server?.stop(true);
     rmSync(scratch, { recursive: true, force: true });
   }
 });

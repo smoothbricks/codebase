@@ -41,27 +41,34 @@ if [ -f nix-binary-cache.sh ]; then
       smoo_devenv_args+=(--nix-option extra-trusted-public-keys "$smoo_key")
     done
     unset smoo_sub smoo_key
-    if [ -z "${CI-}" ] && [ -z "${SMOO_NIX_CACHE_QUIET-}" ] && has nix; then
-      smoo_nix_cfg="$(nix config show 2>/dev/null || true)"
-      smoo_nix_user="${USER:-$(id -un 2>/dev/null || true)}"
+    if [ -z "${CI-}" ]; then
       smoo_nix_trusted=0
-      smoo_nix_trusted_users="$(printf '%s\n' "$smoo_nix_cfg" | sed -n 's/^trusted-users = //p')"
-      smoo_nix_substituters="$(printf '%s\n' "$smoo_nix_cfg" | sed -n 's/^substituters = //p') $(printf '%s\n' "$smoo_nix_cfg" | sed -n 's/^trusted-substituters = //p')"
-      for smoo_u in $smoo_nix_trusted_users; do
-        if [ "$smoo_u" = "*" ] || [ "$smoo_u" = "$smoo_nix_user" ]; then
-          smoo_nix_trusted=1
-          break
-        fi
-        case "$smoo_u" in
-          @*)
-            if id -Gn 2>/dev/null | tr ' ' '\n' | grep -qx "${smoo_u#@}"; then
-              smoo_nix_trusted=1
-              break
-            fi
-            ;;
-        esac
-      done
-      if [ "$smoo_nix_trusted" -eq 0 ]; then
+      smoo_nix_cfg=""
+      smoo_nix_user="${USER:-$(id -un 2>/dev/null || true)}"
+      if [ "$(id -u 2>/dev/null || echo 1)" = "0" ]; then
+        smoo_nix_trusted=1
+      elif has nix; then
+        smoo_nix_cfg="$(nix config show 2>/dev/null || true)"
+        smoo_nix_trusted_users="$(printf '%s\n' "$smoo_nix_cfg" | sed -n 's/^trusted-users = //p')"
+        for smoo_u in $smoo_nix_trusted_users; do
+          if [ "$smoo_u" = "*" ] || [ "$smoo_u" = "$smoo_nix_user" ]; then
+            smoo_nix_trusted=1
+            break
+          fi
+          case "$smoo_u" in
+            @*)
+              if id -Gn 2>/dev/null | tr ' ' '\n' | grep -Fqx -- "${smoo_u#@}"; then
+                smoo_nix_trusted=1
+                break
+              fi
+              ;;
+          esac
+        done
+      fi
+      if [ "$smoo_nix_trusted" -eq 1 ] && [ -x "$PWD/nix-post-build-hook.sh" ]; then
+        smoo_devenv_args+=(--nix-option post-build-hook "$PWD/nix-post-build-hook.sh")
+      elif [ "$smoo_nix_trusted" -eq 0 ] && [ -z "${SMOO_NIX_CACHE_QUIET-}" ] && has nix; then
+        smoo_nix_substituters="$(printf '%s\n' "$smoo_nix_cfg" | sed -n 's/^substituters = //p') $(printf '%s\n' "$smoo_nix_cfg" | sed -n 's/^trusted-substituters = //p')"
         smoo_nix_missing=0
         for smoo_sub in $SMOO_NIX_EXTRA_SUBSTITUTERS; do
           case " $smoo_nix_substituters " in
