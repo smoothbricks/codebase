@@ -1,14 +1,14 @@
 /**
- * Standard network, authentication-token, and SemVer aspect brands and pure
- * zero-regex runtime boundary admission predicates.
+ * Standard network and SemVer aspect brands and pure zero-regex runtime
+ * boundary admission predicates.
  */
 
 import type { Aspect } from './brands.js';
 import type { Ascii, NoAsciiUpper, NoC0Control, NoJsonEscape, Utf8 } from './bytes.js';
 import type { NonEmpty } from './memory.js';
-import type { BoundedInt, Int32, NonZero } from './numeric.js';
+import type { BoundedInt, NonZero } from './numeric.js';
 
-// ── Network, Auth & Version Aspect Tags ──────────────────────────────────────
+// ── Network & Version Aspect Tags ────────────────────────────────────────────
 
 /** TCP/UDP port outside the WHATWG Fetch browser-blocked port list. */
 export type UnblockedPort = 'UnblockedPort';
@@ -22,19 +22,16 @@ export type ValidHttpsUrl = 'ValidHttpsUrl';
 /** Syntactically valid Semantic Version (`MAJOR.MINOR.PATCH[-prerelease][+build]`). */
 export type ValidSemVer = 'ValidSemVer';
 
-/** Syntactically valid 3-segment base64url compact JWS/JWT (`header.payload.signature`). */
-export type CompactJws = 'CompactJws';
-
 // ── Branded Value Types ──────────────────────────────────────────────────────
 
 /** Valid non-zero TCP/UDP port (`1..65535`). */
-export type NetworkPort = Aspect<Int32, BoundedInt<1, 65535> | NonZero>;
+export type NetworkPort = Aspect<number, BoundedInt<1, 65535> | NonZero>;
 
 /** Alias for a valid non-zero loopback port (`1..65535`). */
 export type LoopbackPort = NetworkPort;
 
 /** Valid TCP/UDP port (`1..65535`) proven outside the browser-blocked port set. */
-export type UnblockedNetworkPort = Aspect<Int32, BoundedInt<1, 65535> | NonZero | UnblockedPort>;
+export type UnblockedNetworkPort = Aspect<number, BoundedInt<1, 65535> | NonZero | UnblockedPort>;
 
 /** Valid lowercase `*.localhost` hostname safe for local reverse proxies and JSON/TLS SNI. */
 export type LocalhostHostname = Aspect<
@@ -48,16 +45,13 @@ export type HttpsUrl = Aspect<string, Ascii | Utf8 | NoC0Control | NonEmpty | Va
 /** Valid Semantic Version string (`MAJOR.MINOR.PATCH[-pre][+build]`). */
 export type SemVer = Aspect<string, Ascii | Utf8 | NoC0Control | NoJsonEscape | NonEmpty | ValidSemVer>;
 
-/** Valid compact 3-segment base64url JWT string (`header.payload.signature`). */
-export type JwtToken = Aspect<string, Ascii | Utf8 | NoC0Control | NoJsonEscape | NonEmpty | CompactJws>;
-
 // ── WHATWG Fetch Browser-Blocked Ports (Sorted Ascending for Binary Search) ─
 
 const BROWSER_BLOCKED_PORTS: readonly number[] = [
   1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109, 110,
   111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532,
-  540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 5060, 5061, 6000,
-  6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
+  540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061,
+  6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
 ];
 
 function isBrowserBlockedPort(port: number): boolean {
@@ -86,14 +80,35 @@ function isLowerAlphaNum(code: number): boolean {
   return (code >= 0x61 && code <= 0x7a) || isDigit(code);
 }
 
-function isBase64UrlChar(code: number): boolean {
+function isAlphaNum(code: number): boolean {
+  return (code >= 0x41 && code <= 0x5a) || (code >= 0x61 && code <= 0x7a) || isDigit(code);
+}
+
+function isHexChar(code: number): boolean {
+  return isDigit(code) || (code >= 0x41 && code <= 0x46) || (code >= 0x61 && code <= 0x66);
+}
+
+function isRegNameChar(code: number): boolean {
+  // RFC 3986 reg-name / hostname characters without delimiters or forbidden host code points.
   return (
-    (code >= 0x41 && code <= 0x5a) ||
-    (code >= 0x61 && code <= 0x7a) ||
-    isDigit(code) ||
+    isAlphaNum(code) ||
     code === 0x2d || // '-'
-    code === 0x5f // '_'
+    code === 0x2e || // '.'
+    code === 0x5f || // '_'
+    code === 0x7e // '~'
   );
+}
+
+function isValidPortSlice(value: string, start: number, end: number): boolean {
+  const len = end - start;
+  if (len < 1 || len > 5) return false;
+  let port = 0;
+  for (let i = start; i < end; i += 1) {
+    const c = value.charCodeAt(i);
+    if (!isDigit(c)) return false;
+    port = port * 10 + (c - 0x30);
+  }
+  return port >= 1 && port <= 65_535;
 }
 
 function isSemVerIdentChar(code: number): boolean {
@@ -121,12 +136,14 @@ export function isNetworkPort(value: number): value is NetworkPort {
 }
 
 /**
- * Verifies that a valid `NetworkPort` is not in the WHATWG Fetch browser-blocked port list.
+ * Verifies that `port` is a valid TCP/UDP port (`1..65535`) outside the WHATWG Fetch
+ * browser-blocked port list. Accepts both an unbranded `number` and an already-admitted
+ * `NetworkPort`.
  *
- * @establish UnblockedPort
+ * @establish BoundedInt(1,65535), NonZero, UnblockedPort
  */
-export function isUnblockedPort(port: NetworkPort): port is UnblockedNetworkPort {
-  return !isBrowserBlockedPort(port);
+export function isUnblockedPort(port: number): port is UnblockedNetworkPort {
+  return isNetworkPort(port) && !isBrowserBlockedPort(port);
 }
 
 /**
@@ -162,8 +179,9 @@ export function isLocalhostHostname(value: string): value is LocalhostHostname {
 const HTTPS_SCHEME = 'https:' + '//';
 
 /**
- * Verifies that `value` is an ASCII HTTPS URL with a non-empty authority host
- * and no whitespace or C0 control characters.
+ * Verifies that `value` is an ASCII HTTPS URL with a valid non-empty authority host
+ * (reg-name/IPv4 or bracketed IPv6, optional valid `1..65535` port) and no whitespace
+ * or C0/DEL control characters.
  *
  * @establish Ascii, Utf8, NoC0Control, NonEmpty, ValidHttpsUrl
  */
@@ -171,15 +189,71 @@ export function isHttpsUrl(value: string): value is HttpsUrl {
   if (!value.startsWith(HTTPS_SCHEME) || value.length <= HTTPS_SCHEME.length) {
     return false;
   }
-  let hostEnd = value.length;
+  let authorityEnd = value.length;
   for (let i = HTTPS_SCHEME.length; i < value.length; i += 1) {
     const c = value.charCodeAt(i);
     if (c <= 0x20 || c >= 0x7f) return false;
-    if (hostEnd === value.length && (c === 0x2f || c === 0x3f || c === 0x23)) {
-      hostEnd = i;
+    if (authorityEnd === value.length && (c === 0x2f || c === 0x3f || c === 0x23)) {
+      authorityEnd = i;
     }
   }
-  return hostEnd > HTTPS_SCHEME.length;
+  if (authorityEnd <= HTTPS_SCHEME.length) return false;
+
+  // Locate optional userinfo separator `@` and reject backslashes in authority.
+  let hostStart = HTTPS_SCHEME.length;
+  for (let i = HTTPS_SCHEME.length; i < authorityEnd; i += 1) {
+    const c = value.charCodeAt(i);
+    if (c === 0x5c) return false; // '\' forbidden in authority
+    if (c === 0x40) {
+      hostStart = i + 1;
+    }
+  }
+  if (hostStart >= authorityEnd) return false;
+
+  // Bracketed IPv6 literal host (`[::1]` or `[::1]:8443`).
+  if (value.charCodeAt(hostStart) === 0x5b) {
+    let closeBracket = -1;
+    let colonCount = 0;
+    for (let i = hostStart + 1; i < authorityEnd; i += 1) {
+      const c = value.charCodeAt(i);
+      if (c === 0x5d) {
+        closeBracket = i;
+        break;
+      }
+      if (c === 0x3a) {
+        colonCount += 1;
+      } else if (!isHexChar(c) && c !== 0x2e) {
+        return false;
+      }
+    }
+    if (closeBracket <= hostStart + 2 || colonCount < 2) return false;
+    if (closeBracket + 1 === authorityEnd) return true;
+    if (value.charCodeAt(closeBracket + 1) !== 0x3a) return false;
+    return isValidPortSlice(value, closeBracket + 2, authorityEnd);
+  }
+
+  // Reg-name / IPv4 host with optional `:port`.
+  let hostEnd = authorityEnd;
+  for (let i = hostStart; i < authorityEnd; i += 1) {
+    if (value.charCodeAt(i) === 0x3a) {
+      hostEnd = i;
+      break;
+    }
+  }
+  if (hostEnd <= hostStart) return false;
+  if (hostEnd < authorityEnd && !isValidPortSlice(value, hostEnd + 1, authorityEnd)) {
+    return false;
+  }
+
+  let hasAlphaNum = false;
+  if (value.charCodeAt(hostStart) === 0x2e) return false;
+  for (let i = hostStart; i < hostEnd; i += 1) {
+    const c = value.charCodeAt(i);
+    if (!isRegNameChar(c)) return false;
+    if (c === 0x2e && i > hostStart && value.charCodeAt(i - 1) === 0x2e) return false;
+    if (isAlphaNum(c)) hasAlphaNum = true;
+  }
+  return hasAlphaNum;
 }
 
 /**
@@ -236,22 +310,4 @@ export function isSemVer(value: string): value is SemVer {
     isNonNegativeIntSegment(core, dot1 + 1, dot2) &&
     isNonNegativeIntSegment(core, dot2 + 1, core.length)
   );
-}
-
-/**
- * Verifies that `value` is a 3-segment base64url compact JWT (`header.payload.signature`).
- *
- * @establish Ascii, Utf8, NoC0Control, NoJsonEscape, NonEmpty, CompactJws
- */
-export function isJwtToken(value: string): value is JwtToken {
-  const dot1 = value.indexOf('.');
-  if (dot1 <= 0) return false;
-  const dot2 = value.indexOf('.', dot1 + 1);
-  if (dot2 <= dot1 + 1 || dot2 >= value.length - 1) return false;
-  if (value.indexOf('.', dot2 + 1) !== -1) return false;
-  for (let i = 0; i < value.length; i += 1) {
-    if (i === dot1 || i === dot2) continue;
-    if (!isBase64UrlChar(value.charCodeAt(i))) return false;
-  }
-  return true;
 }

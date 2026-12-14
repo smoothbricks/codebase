@@ -43,3 +43,43 @@ export function narrowAspect<T, U extends T>(value: T, guard: AspectGuard<T, U>)
   }
   return value;
 }
+
+/** Structured diagnostic payload returned by total aspect validation on failure. */
+export interface AspectValidationError<Code extends string = string> {
+  readonly code: Code;
+  readonly operation: string;
+  readonly subject: string;
+  readonly message: string;
+}
+
+/** Successful outcome of a total boundary validation returning an aspect-branded value. */
+export interface AspectOk<T> {
+  readonly ok: true;
+  readonly value: T;
+}
+
+/** Failed outcome of a total boundary validation carrying structured error diagnostics. */
+export interface AspectErr<Code extends string = string> {
+  readonly ok: false;
+  readonly error: AspectValidationError<Code>;
+}
+
+/** Total discriminated-union validation result (zero exceptions, zero dependencies). */
+export type AspectResult<T, Code extends string = string> = AspectOk<T> | AspectErr<Code>;
+
+/**
+ * Total non-throwing checked boundary admission helper returning a typed `AspectResult`.
+ *
+ * Evaluates `guard(value)` at runtime and returns `{ ok: true, value }` on success,
+ * or `{ ok: false, error }` with structured diagnostic fields on failure.
+ */
+export function validateAspect<T, U extends T, Code extends string = string>(
+  value: T,
+  guard: AspectGuard<T, U>,
+  error: AspectValidationError<Code>,
+): AspectResult<U, Code> {
+  if (!guard(value)) {
+    return { ok: false, error };
+  }
+  return { ok: true, value };
+}

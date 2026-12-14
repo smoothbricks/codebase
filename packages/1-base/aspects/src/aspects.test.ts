@@ -5,35 +5,82 @@ import {
   type Aspect,
   ASPECT_PACKAGE_NAME,
   ASPECT_SPEC_VERSION,
+  type AspectErr,
+  type AspectOk,
+  type AspectResult,
+  type AspectValidationError,
   assertAspect,
   type BitWidth,
+  type Blake3,
+  type Blake3Bytes,
+  type Blake3Hex,
   type BlockQuotientSummary,
   type BoundedInt,
+  type ByteCount,
+  type ByteCountTag,
   type CheckFree,
+  type CollisionResistant,
+  type CompactJws,
   type ConstantValue,
+  type CryptographicDigest,
+  type Digest32Bytes,
   type Disjoint,
+  type DurationMs,
+  type DurationMsTag,
   type ExactByteLength,
   type HasAspect,
   hasMinByteLength,
+  type HexDigest64,
   type HexLower,
+  type HttpsUrl,
   type Int32,
   type Int64,
   isAsciiBytes,
+  isAsciiString,
+  isBlake3Bytes,
+  isBlake3Hex,
+  isBoundedInt,
+  isByteCount,
+  isDurationMs,
+  isHex64Lower,
   isHexLowerBytes,
+  isHttpsUrl,
+  isJwtToken,
+  isLocalhostHostname,
+  isNetworkPort,
   isNoAsciiUpperBytes,
   isNoC0ControlBytes,
+  isNoJsonEscapeBytes,
+  isNoJsonEscapeString,
+  isNonZeroByteCount,
+  isNonZeroDurationMs,
   isNonZeroI32,
+  isNoPercentOrPlusBytes,
   isPow2Length,
+  isSemVer,
+  isSha256Bytes,
+  isSha256Hex,
   isSortedAscU32,
+  isSortedDescU32,
   isStrictlySortedAscU32,
+  isUnblockedPort,
+  type JwtToken,
+  type LocalhostHostname,
+  type LoopbackPort,
   type MinByteLength,
   type Monotone,
   narrowAspect,
+  type NetworkPort,
   type NoAsciiUpper,
   type NoC0Control,
+  type NoJsonEscape,
   type NonEmpty,
   type NonEscaping,
+  type NonNegative,
   type NonZero,
+  type NonZeroByteCount,
+  type NonZeroDurationMs,
+  type NoPercentOrPlus,
   type NoThrow,
   type Pow2Length,
   type ReadOnlyView,
@@ -41,7 +88,12 @@ import {
   type RegionKind,
   type RelRef,
   type ResidualBitWidth,
+  type SafeSubdomain,
   type SafeUInt53,
+  type SemVer,
+  type Sha256,
+  type Sha256Bytes,
+  type Sha256Hex,
   type SingleOwner,
   type Sorted,
   type SortedAsc,
@@ -52,8 +104,14 @@ import {
   type StripAspects,
   type UInt32,
   type UInt64,
+  type UnblockedNetworkPort,
+  type UnblockedPort,
+  type UniformDistribution,
   type UniqueKeys,
   type Utf8,
+  validateAspect,
+  type ValidHttpsUrl,
+  type ValidSemVer,
   type WithAspect,
 } from './index.js';
 
@@ -79,8 +137,18 @@ describe('@smoothbricks/aspects metadata & zero-overhead contracts', () => {
     expect(Object.getOwnPropertySymbols(admitted)).toHaveLength(0);
   });
 
-  it('keeps package sources free of node:* imports and runtime dependencies', async () => {
-    const sourceFiles = ['brands.ts', 'memory.ts', 'numeric.ts', 'bytes.ts', 'contracts.ts', 'index.ts'];
+  it('keeps package sources free of node:* imports, runtime dependencies, and MULTIPLAT violations', async () => {
+    const sourceFiles = [
+      'auth.ts',
+      'brands.ts',
+      'bytes.ts',
+      'contracts.ts',
+      'digests.ts',
+      'index.ts',
+      'memory.ts',
+      'network.ts',
+      'numeric.ts',
+    ];
     for (const file of sourceFiles) {
       const content = await Bun.file(new URL(`./${file}`, import.meta.url)).text();
       expect(content).not.toMatch(/['"]node:/);
@@ -93,12 +161,17 @@ describe('@smoothbricks/aspects metadata & zero-overhead contracts', () => {
     expect(emittedNumericJs).not.toMatch(/^\s*(?:import|export)\b.*@scriptc\/types/m);
     expect(pkg.sideEffects).toBe(false);
     expect(pkg.license).toBe('MIT');
+    expect(pkg.imports).toBeUndefined();
+    expect(Object.keys(pkg.exports['.'])).toEqual(['scriptc', 'types', 'import', 'default']);
     expect(pkg.exports['.']).toEqual({
+      scriptc: './src/index.ts',
       types: './dist/index.d.ts',
       import: './dist/index.js',
       default: './dist/index.js',
     });
+    expect(Object.keys(pkg.exports['./source'])).toEqual(['scriptc', 'types', 'import', 'default']);
     expect(pkg.exports['./source']).toEqual({
+      scriptc: './src/index.ts',
       types: './src/index.ts',
       import: './src/index.ts',
       default: './src/index.ts',
@@ -106,7 +179,7 @@ describe('@smoothbricks/aspects metadata & zero-overhead contracts', () => {
   });
 });
 
-describe('isAsciiBytes', () => {
+describe('isAsciiBytes & isAsciiString', () => {
   it('accepts empty and all 7-bit ASCII bytes 0x00..0x7f including control bytes', () => {
     expect(isAsciiBytes(new Uint8Array(0))).toBe(true);
 
@@ -125,6 +198,21 @@ describe('isAsciiBytes', () => {
     expect(isAsciiBytes(utf8('É'))).toBe(false);
     expect(isAsciiBytes(utf8('café'))).toBe(false);
     expect(isAsciiBytes(new Uint8Array([0x41, 0x42, 0x80]))).toBe(false);
+  });
+
+  it('validates 7-bit ASCII strings with isAsciiString', () => {
+    expect(isAsciiString('')).toBe(true);
+    let allAsciiStr = '';
+    for (let i = 0; i < 128; i++) {
+      allAsciiStr += String.fromCharCode(i);
+    }
+    expect(isAsciiString(allAsciiStr)).toBe(true);
+    expect(isAsciiString('hello, world! 0123456789')).toBe(true);
+
+    expect(isAsciiString('\u0080')).toBe(false);
+    expect(isAsciiString('café')).toBe(false);
+    expect(isAsciiString('😀')).toBe(false);
+    expect(isAsciiString('abc\u0080')).toBe(false);
   });
 });
 
@@ -197,6 +285,70 @@ describe('isNoC0ControlBytes', () => {
   });
 });
 
+describe('isNoJsonEscapeBytes, isNoJsonEscapeString & isNoPercentOrPlusBytes', () => {
+  it('accepts empty, safe printable ASCII, DEL 0x7f, and UTF-8 bytes in isNoJsonEscapeBytes', () => {
+    expect(isNoJsonEscapeBytes(new Uint8Array(0))).toBe(true);
+    const safeBytes: number[] = [];
+    for (let b = 0x20; b <= 0x7f; b++) {
+      if (b === 0x22 || b === 0x5c) continue;
+      safeBytes.push(b);
+    }
+    expect(isNoJsonEscapeBytes(new Uint8Array(safeBytes))).toBe(true);
+    expect(isNoJsonEscapeBytes(utf8('hello/world:123_café-😀'))).toBe(true);
+  });
+
+  it('rejects C0 controls 0x00..0x1f, double-quote 0x22, and backslash 0x5c in isNoJsonEscapeBytes', () => {
+    for (let b = 0x00; b <= 0x1f; b++) {
+      expect(isNoJsonEscapeBytes(new Uint8Array([b]))).toBe(false);
+      expect(isNoJsonEscapeBytes(new Uint8Array([0x61, b]))).toBe(false);
+    }
+    expect(isNoJsonEscapeBytes(new Uint8Array([0x22]))).toBe(false);
+    expect(isNoJsonEscapeBytes(utf8('say "hi"'))).toBe(false);
+    expect(isNoJsonEscapeBytes(new Uint8Array([0x5c]))).toBe(false);
+    expect(isNoJsonEscapeBytes(utf8('a\\b'))).toBe(false);
+  });
+
+  it('accepts safe ASCII, Unicode, and valid surrogate pairs in isNoJsonEscapeString', () => {
+    expect(isNoJsonEscapeString('')).toBe(true);
+    expect(isNoJsonEscapeString("plain text 0123 !#$%&'()*+,-./:;<=>?@[]^_`{|}~")).toBe(true);
+    expect(isNoJsonEscapeString('café 日本語 😀🚀')).toBe(true);
+    expect(isNoJsonEscapeString('\u007f')).toBe(true);
+  });
+
+  it('rejects C0 controls, quote, backslash, and unpaired UTF-16 surrogates in isNoJsonEscapeString', () => {
+    for (let c = 0x00; c <= 0x1f; c++) {
+      expect(isNoJsonEscapeString(String.fromCharCode(c))).toBe(false);
+      expect(isNoJsonEscapeString(`ok${String.fromCharCode(c)}`)).toBe(false);
+    }
+    expect(isNoJsonEscapeString('"')).toBe(false);
+    expect(isNoJsonEscapeString('a"b')).toBe(false);
+    expect(isNoJsonEscapeString('\\')).toBe(false);
+    expect(isNoJsonEscapeString('a\\b')).toBe(false);
+    // Unpaired surrogates
+    expect(isNoJsonEscapeString('\ud800')).toBe(false);
+    expect(isNoJsonEscapeString('\ud800a')).toBe(false);
+    expect(isNoJsonEscapeString('\udc00')).toBe(false);
+    expect(isNoJsonEscapeString('a\udfff')).toBe(false);
+    expect(isNoJsonEscapeString('\udc00\ud800')).toBe(false);
+  });
+
+  it('validates isNoPercentOrPlusBytes and confirms HexLower implies NoJsonEscape & NoPercentOrPlus', () => {
+    expect(isNoPercentOrPlusBytes(new Uint8Array(0))).toBe(true);
+    expect(isNoPercentOrPlusBytes(utf8('abc-123_./:='))).toBe(true);
+    expect(isNoPercentOrPlusBytes(new Uint8Array([0x24, 0x26, 0x2a, 0x2c]))).toBe(true);
+    expect(isNoPercentOrPlusBytes(utf8('100%'))).toBe(false);
+    expect(isNoPercentOrPlusBytes(utf8('a+b'))).toBe(false);
+
+    const hex = utf8('0123456789abcdef');
+    const acceptNoJsonAndNoPct = (b: Aspect<Uint8Array, NoJsonEscape | NoPercentOrPlus>): number => b.byteLength;
+    if (isHexLowerBytes(hex)) {
+      expect(acceptNoJsonAndNoPct(hex)).toBe(16);
+    } else {
+      throw new Error('Expected lowercase hex bytes to pass isHexLowerBytes');
+    }
+  });
+});
+
 describe('hasMinByteLength', () => {
   it('checks exact byteLength across Uint8Array, Int32Array, and sliced DataView', () => {
     const empty = new Uint8Array(0);
@@ -234,6 +386,7 @@ describe('isPow2Length', () => {
     expect(isPow2Length({ length: 1 << 30 })).toBe(true);
     expect(isPow2Length({ length: 0x8000_0000 })).toBe(true);
     expect(isPow2Length({ length: 2 ** 32 })).toBe(true);
+    expect(isPow2Length({ length: 2 ** 52 })).toBe(true);
   });
 
   it('rejects 0, -0, 3, non-pow2, negative, fractional, NaN, and Infinity lengths', () => {
@@ -244,6 +397,8 @@ describe('isPow2Length', () => {
     expect(isPow2Length({ length: (1 << 30) + 1 })).toBe(false);
     expect(isPow2Length({ length: 0x8000_0001 })).toBe(false);
     expect(isPow2Length({ length: 2 ** 32 + 1 })).toBe(false);
+    expect(isPow2Length({ length: 2 ** 52 + 1 })).toBe(false);
+    expect(isPow2Length({ length: 2 ** 53 })).toBe(false);
     expect(isPow2Length({ length: -0 })).toBe(false);
     expect(isPow2Length({ length: -1 })).toBe(false);
     expect(isPow2Length({ length: -2 })).toBe(false);
@@ -302,9 +457,20 @@ describe('isSortedAscU32 & isStrictlySortedAscU32', () => {
     expect(isStrictlySortedAscU32(new Uint32Array([1, 2, 2, 5]))).toBe(false);
     expect(isStrictlySortedAscU32(new Uint32Array([3, 2, 1]))).toBe(false);
   });
+
+  it('accepts non-increasing and rejects ascending arrays in isSortedDescU32', () => {
+    expect(isSortedDescU32(new Uint32Array(0))).toBe(true);
+    expect(isSortedDescU32(new Uint32Array([42]))).toBe(true);
+    expect(isSortedDescU32(new Uint32Array([10, 5, 5, 1, 0]))).toBe(true);
+    expect(isSortedDescU32(new Uint32Array([0xffff_ffff, 0x8000_0000, 0x7fff_ffff, 1, 0]))).toBe(true);
+
+    expect(isSortedDescU32(new Uint32Array([1, 2]))).toBe(false);
+    expect(isSortedDescU32(new Uint32Array([5, 3, 4]))).toBe(false);
+    expect(isSortedDescU32(new Uint32Array([0x7fff_ffff, 0x8000_0000]))).toBe(false);
+  });
 });
 
-describe('assertAspect & narrowAspect checked boundary helpers', () => {
+describe('assertAspect, narrowAspect & validateAspect checked boundary helpers', () => {
   it('returns the narrowed value on pass and throws RangeError on fail', () => {
     const okBytes = utf8('abc123');
     const narrowed = assertAspect(okBytes, isAsciiBytes);
@@ -325,6 +491,29 @@ describe('assertAspect & narrowAspect checked boundary helpers', () => {
     const dup = new Uint32Array([1, 2, 2]);
     expect(narrowAspect(dup, isStrictlySortedAscU32)).toBeUndefined();
     expect<Uint32Array | undefined>(narrowAspect(dup, isSortedAscU32)).toBe(dup);
+  });
+
+  it('returns typed AspectResult (AspectOk / AspectErr) from validateAspect without throwing', () => {
+    const errSpec: AspectValidationError<'INVALID_DURATION_MS'> = {
+      code: 'INVALID_DURATION_MS',
+      operation: 'parseTimeout',
+      subject: 'timeoutMs',
+      message: 'timeoutMs must be a non-negative safe integer',
+    };
+
+    const okRes: AspectResult<DurationMs, 'INVALID_DURATION_MS'> = validateAspect(250, isDurationMs, errSpec);
+    expect(okRes.ok).toBe(true);
+    if (okRes.ok) {
+      const narrowedOk: AspectOk<DurationMs> = okRes;
+      expect<number>(narrowedOk.value).toBe(250);
+    }
+
+    const errRes: AspectResult<DurationMs, 'INVALID_DURATION_MS'> = validateAspect(-1, isDurationMs, errSpec);
+    expect(errRes.ok).toBe(false);
+    if (!errRes.ok) {
+      const narrowedErr: AspectErr<'INVALID_DURATION_MS'> = errRes;
+      expect(narrowedErr.error).toEqual(errSpec);
+    }
   });
 });
 
@@ -492,109 +681,404 @@ describe('compile-time nominal brand & anti-forgery contracts', () => {
   });
 });
 
-describe('@smoothbricks/aspects standard digests, ByteCount, and network/auth brands', () => {
-  it('validates Blake3/Sha256 hex & byte digests carrying UniformDistribution and CollisionResistant', async () => {
-    const mod = await import('./index.js');
-    const hex64 = 'a'.repeat(64);
+describe('@smoothbricks/aspects standard digests, ByteCount, DurationMs, network, SemVer & auth brands', () => {
+  it('validates Blake3/Sha256 hex & byte digests carrying UniformDistribution and CollisionResistant', () => {
+    const hex64 = '0123456789abcdef'.repeat(4);
     const bytes32 = new Uint8Array(32);
+    const offsetSlice32 = new Uint8Array(64).subarray(16, 48);
 
-    expect(mod.isHex64Lower(hex64)).toBe(true);
-    expect(mod.isHex64Lower('A'.repeat(64))).toBe(false);
-    expect(mod.isHex64Lower('a'.repeat(63))).toBe(false);
+    expect(isHex64Lower(hex64)).toBe(true);
+    expect(isHex64Lower('a'.repeat(64))).toBe(true);
+    expect(isHex64Lower('')).toBe(false);
+    expect(isHex64Lower('A'.repeat(64))).toBe(false);
+    expect(isHex64Lower(`${'a'.repeat(63)}A`)).toBe(false);
+    expect(isHex64Lower(`${'a'.repeat(63)}g`)).toBe(false);
+    expect(isHex64Lower(`${'a'.repeat(63)}/`)).toBe(false);
+    expect(isHex64Lower(`${'a'.repeat(63)}:`)).toBe(false);
+    expect(isHex64Lower(`${'a'.repeat(63)}\``)).toBe(false);
+    expect(isHex64Lower('a'.repeat(63))).toBe(false);
+    expect(isHex64Lower('a'.repeat(65))).toBe(false);
 
-    expect(mod.isBlake3Hex(hex64)).toBe(true);
-    expect(mod.isSha256Hex(hex64)).toBe(true);
-    expect(mod.isBlake3Bytes(bytes32)).toBe(true);
-    expect(mod.isSha256Bytes(bytes32)).toBe(true);
-    expect(mod.isBlake3Bytes(new Uint8Array(31))).toBe(false);
-    expect(mod.isSha256Bytes(new Uint8Array(33))).toBe(false);
+    expect(isBlake3Hex(hex64)).toBe(true);
+    expect(isBlake3Hex('A'.repeat(64))).toBe(false);
+    expect(isBlake3Hex('a'.repeat(63))).toBe(false);
+    expect(isSha256Hex(hex64)).toBe(true);
+    expect(isSha256Hex('G'.repeat(64))).toBe(false);
 
-    // Compile-time check: Blake3Bytes & Blake3Hex satisfy UniformDistribution + CollisionResistant.
-    const acceptUniformBytes = (_b: Aspect<Uint8Array, import('./index.js').UniformDistribution>): void => {};
-    const acceptUniformStr = (_s: Aspect<string, import('./index.js').UniformDistribution>): void => {};
-    const acceptBlake3Only = (_b: import('./index.js').Blake3Bytes): void => {};
-    if (mod.isBlake3Bytes(bytes32)) {
+    expect(isBlake3Bytes(bytes32)).toBe(true);
+    expect(isBlake3Bytes(offsetSlice32)).toBe(true);
+    expect(isBlake3Bytes(new Uint8Array(0))).toBe(false);
+    expect(isBlake3Bytes(new Uint8Array(31))).toBe(false);
+    expect(isBlake3Bytes(new Uint8Array(33))).toBe(false);
+
+    expect(isSha256Bytes(bytes32)).toBe(true);
+    expect(isSha256Bytes(offsetSlice32)).toBe(true);
+    expect(isSha256Bytes(new Uint8Array(0))).toBe(false);
+    expect(isSha256Bytes(new Uint8Array(31))).toBe(false);
+    expect(isSha256Bytes(new Uint8Array(33))).toBe(false);
+
+    // Compile-time checks: algorithm separation & UniformDistribution/CollisionResistant propagation.
+    const acceptUniformBytes = (_b: Aspect<Uint8Array, UniformDistribution>): void => {};
+    const acceptCollisionBytes = (_b: Aspect<Uint8Array, CollisionResistant>): void => {};
+    const acceptDigest32 = (_b: Digest32Bytes): void => {};
+    const acceptHexDigest64 = (_s: HexDigest64): void => {};
+    const acceptUniformStr = (_s: Aspect<string, UniformDistribution | NoJsonEscape>): void => {};
+    const acceptBlake3Only = (_b: Blake3Bytes): void => {};
+    const acceptBlake3HexOnly = (_s: Blake3Hex): void => {};
+    const acceptSha256HexOnly = (_s: Sha256Hex): void => {};
+
+    if (isBlake3Bytes(bytes32)) {
       acceptUniformBytes(bytes32);
+      acceptCollisionBytes(bytes32);
+      acceptDigest32(bytes32);
       acceptBlake3Only(bytes32);
     }
-    if (mod.isBlake3Hex(hex64)) {
+    if (isBlake3Hex(hex64)) {
       acceptUniformStr(hex64);
+      acceptHexDigest64(hex64);
+      acceptBlake3HexOnly(hex64);
     }
-    const verifyAlgorithmSeparation = (sha: import('./index.js').Sha256Bytes, raw: Uint8Array): void => {
+    if (isSha256Hex(hex64)) {
+      acceptHexDigest64(hex64);
+      acceptSha256HexOnly(hex64);
+    }
+
+    type _DigestTags = Blake3 | Sha256 | CryptographicDigest;
+    const digestTagSample: _DigestTags = 'Blake3';
+    expect(digestTagSample).toBe('Blake3');
+
+    const verifyAlgorithmSeparation = (sha: Sha256Bytes, shaHex: Sha256Hex, raw: Uint8Array): void => {
       acceptUniformBytes(sha);
+      acceptDigest32(sha);
       // @ts-expect-error Sha256Bytes cannot satisfy Blake3Bytes
       acceptBlake3Only(sha);
+      // @ts-expect-error Sha256Hex cannot satisfy Blake3Hex
+      acceptBlake3HexOnly(shaHex);
       // @ts-expect-error unbranded Uint8Array cannot satisfy UniformDistribution
       acceptUniformBytes(raw);
     };
     expect(typeof verifyAlgorithmSeparation).toBe('function');
   });
 
-  it('validates ByteCount, NonZeroByteCount, and isBoundedInt', async () => {
-    const mod = await import('./index.js');
-    expect(mod.isByteCount(0)).toBe(true);
-    expect(mod.isByteCount(1024)).toBe(true);
-    expect(mod.isByteCount(-1)).toBe(false);
-    expect(mod.isByteCount(1.5)).toBe(false);
-    expect(mod.isByteCount(Number.POSITIVE_INFINITY)).toBe(false);
+  it('validates ByteCount, NonZeroByteCount, DurationMs, NonZeroDurationMs, and isBoundedInt', () => {
+    expect(isByteCount(0)).toBe(true);
+    expect(isByteCount(1)).toBe(true);
+    expect(isByteCount(1024)).toBe(true);
+    expect(isByteCount(Number.MAX_SAFE_INTEGER)).toBe(true);
+    expect(isByteCount(-1)).toBe(false);
+    expect(isByteCount(0.5)).toBe(false);
+    expect(isByteCount(1.5)).toBe(false);
+    expect(isByteCount(Number.MAX_SAFE_INTEGER + 1)).toBe(false);
+    expect(isByteCount(Number.NaN)).toBe(false);
+    expect(isByteCount(Number.POSITIVE_INFINITY)).toBe(false);
+    expect(isByteCount(Number.NEGATIVE_INFINITY)).toBe(false);
 
-    expect(mod.isNonZeroByteCount(0)).toBe(false);
-    expect(mod.isNonZeroByteCount(1)).toBe(true);
-    expect(mod.isNonZeroByteCount(-5)).toBe(false);
+    expect(isNonZeroByteCount(0)).toBe(false);
+    expect(isNonZeroByteCount(-0)).toBe(false);
+    expect(isNonZeroByteCount(1)).toBe(true);
+    expect(isNonZeroByteCount(Number.MAX_SAFE_INTEGER)).toBe(true);
+    expect(isNonZeroByteCount(Number.MAX_SAFE_INTEGER + 1)).toBe(false);
+    expect(isNonZeroByteCount(-5)).toBe(false);
+    expect(isNonZeroByteCount(1.25)).toBe(false);
 
-    expect(mod.isBoundedInt(42, 1, 100)).toBe(true);
-    expect(mod.isBoundedInt(0, 1, 100)).toBe(false);
-    expect(mod.isBoundedInt(101, 1, 100)).toBe(false);
-    expect(mod.isBoundedInt(1.5, 1, 100)).toBe(false);
+    expect(isDurationMs(0)).toBe(true);
+    expect(isDurationMs(1)).toBe(true);
+    expect(isDurationMs(60_000)).toBe(true);
+    expect(isDurationMs(Number.MAX_SAFE_INTEGER)).toBe(true);
+    expect(isDurationMs(-1)).toBe(false);
+    expect(isDurationMs(0.1)).toBe(false);
+    expect(isDurationMs(Number.MAX_SAFE_INTEGER + 1)).toBe(false);
+    expect(isDurationMs(Number.NaN)).toBe(false);
+    expect(isDurationMs(Number.POSITIVE_INFINITY)).toBe(false);
+    expect(isDurationMs(Number.NEGATIVE_INFINITY)).toBe(false);
+
+    expect(isNonZeroDurationMs(0)).toBe(false);
+    expect(isNonZeroDurationMs(-0)).toBe(false);
+    expect(isNonZeroDurationMs(1)).toBe(true);
+    expect(isNonZeroDurationMs(5_000)).toBe(true);
+    expect(isNonZeroDurationMs(Number.MAX_SAFE_INTEGER)).toBe(true);
+    expect(isNonZeroDurationMs(Number.MAX_SAFE_INTEGER + 1)).toBe(false);
+    expect(isNonZeroDurationMs(-10)).toBe(false);
+    expect(isNonZeroDurationMs(2.5)).toBe(false);
+    expect(isNonZeroDurationMs(Number.NaN)).toBe(false);
+
+    expect(isBoundedInt(1, 1, 100)).toBe(true);
+    expect(isBoundedInt(42, 1, 100)).toBe(true);
+    expect(isBoundedInt(100, 1, 100)).toBe(true);
+    expect(isBoundedInt(-10, -10, 10)).toBe(true);
+    expect(isBoundedInt(0, 1, 100)).toBe(false);
+    expect(isBoundedInt(101, 1, 100)).toBe(false);
+    expect(isBoundedInt(1.5, 1, 100)).toBe(false);
+    expect(isBoundedInt(5, 1.5, 10)).toBe(false);
+    expect(isBoundedInt(5, 1, 10.5)).toBe(false);
+    expect(isBoundedInt(5, 10, 1)).toBe(false);
+
+    // Compile-time nominal separation: ByteCount and DurationMs cannot be interchanged.
+    const acceptByteCount = (n: ByteCount): number => n;
+    const acceptDurationMs = (n: DurationMs): number => n;
+    const acceptNonNegative = (n: Aspect<SafeUInt53, NonNegative>): number => n;
+
+    type _NumericTags = ByteCountTag | DurationMsTag;
+    const numTagSample: _NumericTags = 'DurationMs';
+    expect(numTagSample).toBe('DurationMs');
+
+    const verifyUnitSeparation = (
+      bytes: ByteCount,
+      nzBytes: NonZeroByteCount,
+      ms: DurationMs,
+      nzMs: NonZeroDurationMs,
+    ): void => {
+      acceptByteCount(nzBytes);
+      acceptDurationMs(nzMs);
+      acceptNonNegative(bytes);
+      acceptNonNegative(ms);
+      // @ts-expect-error ByteCount cannot satisfy DurationMs
+      acceptDurationMs(bytes);
+      // @ts-expect-error DurationMs cannot satisfy ByteCount
+      acceptByteCount(ms);
+      // @ts-expect-error plain number cannot satisfy DurationMs
+      acceptDurationMs(100);
+    };
+    expect(typeof verifyUnitSeparation).toBe('function');
   });
 
-  it('validates NetworkPort, UnblockedPort, LocalhostHostname, HttpsUrl, SemVer, and JwtToken', async () => {
-    const mod = await import('./index.js');
+  it('validates NetworkPort, LoopbackPort, and UnblockedPort boundaries', () => {
+    expect(isNetworkPort(1)).toBe(true);
+    expect(isNetworkPort(80)).toBe(true);
+    expect(isNetworkPort(443)).toBe(true);
+    expect(isNetworkPort(8080)).toBe(true);
+    expect(isNetworkPort(65_535)).toBe(true);
 
-    expect(mod.isNetworkPort(1)).toBe(true);
-    expect(mod.isNetworkPort(8080)).toBe(true);
-    expect(mod.isNetworkPort(65_535)).toBe(true);
-    expect(mod.isNetworkPort(0)).toBe(false);
-    expect(mod.isNetworkPort(65_536)).toBe(false);
-    expect(mod.isNetworkPort(80.5)).toBe(false);
+    expect(isNetworkPort(0)).toBe(false);
+    expect(isNetworkPort(-0)).toBe(false);
+    expect(isNetworkPort(-1)).toBe(false);
+    expect(isNetworkPort(65_536)).toBe(false);
+    expect(isNetworkPort(0x1_0000_0050)).toBe(false); // 2^32 + 80 wraps via | 0
+    expect(isNetworkPort(80.5)).toBe(false);
+    expect(isNetworkPort(Number.NaN)).toBe(false);
+    expect(isNetworkPort(Number.POSITIVE_INFINITY)).toBe(false);
 
-    for (const [port, expectedUnblocked] of [
-      [8080, true],
-      [22, false],
-      [6000, false],
-    ] as readonly (readonly [number, boolean])[]) {
-      expect(mod.isNetworkPort(port)).toBe(true);
-      if (mod.isNetworkPort(port)) {
-        expect(mod.isUnblockedPort(port)).toBe(expectedUnblocked);
-      }
+    // Direct number calls & NetworkPort-narrowed calls on isUnblockedPort:
+    const blockedSamples = [1, 7, 21, 22, 25, 53, 110, 465, 587, 993, 2049, 4190, 5060, 6000, 6667, 6697, 10080];
+    for (const port of blockedSamples) {
+      expect(isNetworkPort(port)).toBe(true);
+      expect(isUnblockedPort(port)).toBe(false);
     }
 
-    expect(mod.isLocalhostHostname('app.localhost')).toBe(true);
-    expect(mod.isLocalhostHostname('feat-1.api.localhost')).toBe(true);
-    expect(mod.isLocalhostHostname('localhost')).toBe(false);
-    expect(mod.isLocalhostHostname('App.localhost')).toBe(false);
-    expect(mod.isLocalhostHostname('-bad.localhost')).toBe(false);
-    expect(mod.isLocalhostHostname('bad..localhost')).toBe(false);
-    expect(mod.isLocalhostHostname('cache.test')).toBe(false);
+    const unblockedSamples = [2, 24, 80, 443, 3000, 4189, 4191, 6001, 8080, 10079, 10081, 65_535];
+    for (const port of unblockedSamples) {
+      expect(isNetworkPort(port)).toBe(true);
+      expect(isUnblockedPort(port)).toBe(true);
+    }
 
+    // Out-of-range / non-integer values rejected directly by isUnblockedPort:
+    expect(isUnblockedPort(0)).toBe(false);
+    expect(isUnblockedPort(-1)).toBe(false);
+    expect(isUnblockedPort(65_536)).toBe(false);
+    expect(isUnblockedPort(8080.5)).toBe(false);
+    expect(isUnblockedPort(Number.NaN)).toBe(false);
+
+    const acceptPort = (p: NetworkPort): number => p;
+    const acceptLoopback = (p: LoopbackPort): number => p;
+    const acceptUnblocked = (p: UnblockedNetworkPort): number => p;
+    const portTag: UnblockedPort = 'UnblockedPort';
+    expect(portTag).toBe('UnblockedPort');
+
+    const candidate = 8080;
+    if (isUnblockedPort(candidate)) {
+      expect(acceptPort(candidate)).toBe(8080);
+      expect(acceptLoopback(candidate)).toBe(8080);
+      expect(acceptUnblocked(candidate)).toBe(8080);
+    }
+
+    const verifyPortSeparation = (netPort: NetworkPort): void => {
+      acceptPort(netPort);
+      // @ts-expect-error NetworkPort alone cannot satisfy UnblockedNetworkPort
+      acceptUnblocked(netPort);
+    };
+    expect(typeof verifyPortSeparation).toBe('function');
+  });
+
+  it('validates LocalhostHostname boundaries', () => {
+    const label63 = 'a'.repeat(63);
+    const label64 = 'a'.repeat(64);
+    // Max total DNS length = 253: 63 + '.' + 63 + '.' + 63 + '.' + 51 + '.localhost' (10) = 253
+    const max253 = `${label63}.${label63}.${label63}.${'b'.repeat(51)}.localhost`;
+    const over254 = `${label63}.${label63}.${label63}.${'b'.repeat(52)}.localhost`;
+    expect(max253.length).toBe(253);
+    expect(over254.length).toBe(254);
+
+    expect(isLocalhostHostname('a.localhost')).toBe(true);
+    expect(isLocalhostHostname('0.localhost')).toBe(true);
+    expect(isLocalhostHostname('app.localhost')).toBe(true);
+    expect(isLocalhostHostname('feat-1.api-v2.localhost')).toBe(true);
+    expect(isLocalhostHostname(`${label63}.localhost`)).toBe(true);
+    expect(isLocalhostHostname(max253)).toBe(true);
+
+    expect(isLocalhostHostname('')).toBe(false);
+    expect(isLocalhostHostname('localhost')).toBe(false);
+    expect(isLocalhostHostname('.localhost')).toBe(false);
+    expect(isLocalhostHostname('App.localhost')).toBe(false);
+    expect(isLocalhostHostname('app.LOCALHOST')).toBe(false);
+    expect(isLocalhostHostname('-bad.localhost')).toBe(false);
+    expect(isLocalhostHostname('bad-.localhost')).toBe(false);
+    expect(isLocalhostHostname('bad..localhost')).toBe(false);
+    expect(isLocalhostHostname('a.-b.localhost')).toBe(false);
+    expect(isLocalhostHostname('a_b.localhost')).toBe(false);
+    expect(isLocalhostHostname('a b.localhost')).toBe(false);
+    expect(isLocalhostHostname(`${label64}.localhost`)).toBe(false);
+    expect(isLocalhostHostname(over254)).toBe(false);
+    expect(isLocalhostHostname('cache.test')).toBe(false);
+    expect(isLocalhostHostname('café.localhost')).toBe(false);
+
+    const subTag: SafeSubdomain = 'SafeSubdomain';
+    const acceptLocalhost = (h: LocalhostHostname): string => h;
+    expect(subTag).toBe('SafeSubdomain');
+    const validHost = 'api.localhost';
+    if (isLocalhostHostname(validHost)) {
+      expect(acceptLocalhost(validHost)).toBe('api.localhost');
+    }
+  });
+
+  it('validates HttpsUrl authority, port, IPv6, and control-char boundaries', () => {
     const httpsPrefix = 'https:' + '//';
     const httpPrefix = 'http:' + '//';
-    expect(mod.isHttpsUrl(`${httpsPrefix}cache.test/v1/cache`)).toBe(true);
-    expect(mod.isHttpsUrl(`${httpPrefix}cache.test`)).toBe(false);
-    expect(mod.isHttpsUrl(httpsPrefix)).toBe(false);
-    expect(mod.isHttpsUrl(`${httpsPrefix}cache.test/bad space`)).toBe(false);
 
-    expect(mod.isSemVer('1.2.3')).toBe(true);
-    expect(mod.isSemVer('0.1.0-alpha.1+build.42')).toBe(true);
-    expect(mod.isSemVer('01.2.3')).toBe(false);
-    expect(mod.isSemVer('1.2')).toBe(false);
-    expect(mod.isSemVer('1.2.3-')).toBe(false);
-    expect(mod.isSemVer('1.2.3+')).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}cache.test`)).toBe(true);
+    expect(isHttpsUrl(`${httpsPrefix}cache.test/v1/cache`)).toBe(true);
+    expect(isHttpsUrl(`${httpsPrefix}cache.test:443/v1?key=1&mode=fast#top`)).toBe(true);
+    expect(isHttpsUrl(`${httpsPrefix}sub.example.com./path`)).toBe(true);
+    expect(isHttpsUrl(`${httpsPrefix}user:pass@cache.test:8443/api`)).toBe(true);
+    expect(isHttpsUrl(`${httpsPrefix}[::1]/health`)).toBe(true);
+    expect(isHttpsUrl(`${httpsPrefix}[::1]:8443/health`)).toBe(true);
+    expect(isHttpsUrl(`${httpsPrefix}[2001:db8::1]:443/v1`)).toBe(true);
 
-    expect(mod.isJwtToken('eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig_123-abc')).toBe(true);
-    expect(mod.isJwtToken('only.two')).toBe(false);
-    expect(mod.isJwtToken('a.b.c.d')).toBe(false);
-    expect(mod.isJwtToken('a..c')).toBe(false);
-    expect(mod.isJwtToken('a.b.c+bad')).toBe(false);
+    expect(isHttpsUrl('')).toBe(false);
+    expect(isHttpsUrl(`${httpPrefix}cache.test`)).toBe(false);
+    expect(isHttpsUrl('HTTPS://cache.test')).toBe(false);
+    expect(isHttpsUrl(httpsPrefix)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}?q=1`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}#frag`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}:443/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}user@/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}.example.com/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}a..b.com/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}cache.test:/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}cache.test:0/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}cache.test:65536/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}cache.test:abc/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}[::1/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}[]/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}[::1]extra/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}[::1]:99999/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}cache.test\\evil/path`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}cache.test/bad space`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}cache.test/bad\tchar`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}cache.test/bad\nchar`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}cache.test/bad\x7f`)).toBe(false);
+    expect(isHttpsUrl(`${httpsPrefix}café.test/path`)).toBe(false);
+
+    const urlTag: ValidHttpsUrl = 'ValidHttpsUrl';
+    const acceptHttps = (u: HttpsUrl): string => u;
+    expect(urlTag).toBe('ValidHttpsUrl');
+    const validUrl = `${httpsPrefix}cache.test/ok`;
+    if (isHttpsUrl(validUrl)) {
+      expect(acceptHttps(validUrl)).toBe(validUrl);
+    }
+  });
+
+  it('validates SemVer 2.0.0 boundaries', () => {
+    const validSemVers = [
+      '0.0.0',
+      '1.2.3',
+      '10.20.30',
+      '0.1.0-0',
+      '0.1.0-alpha',
+      '0.1.0-alpha.1',
+      '0.1.0-01a',
+      '0.1.0-alpha-1.beta-2',
+      '0.1.0-alpha.1+build.42',
+      '1.0.0+001',
+      '1.0.0+20130313144700',
+      '1.0.0-beta+exp.sha.5114f85',
+    ];
+    for (const v of validSemVers) {
+      expect(isSemVer(v)).toBe(true);
+    }
+
+    const invalidSemVers = [
+      '',
+      '1',
+      '1.2',
+      '1.2.3.4',
+      'v1.2.3',
+      '01.2.3',
+      '1.02.3',
+      '1.2.03',
+      '1.2.3-',
+      '1.2.3+',
+      '1.2.3-01',
+      '1.2.3-alpha.01',
+      '1.2.3-a..b',
+      '1.2.3-.a',
+      '1.2.3-a.',
+      '1.2.3+a..b',
+      '1.2.3+.a',
+      '1.2.3+a.',
+      '1.2.3+a+b',
+      '1.2.3-a_b',
+      '1.2.3+a_b',
+      '1.2.3 ',
+      ' 1.2.3',
+    ];
+    for (const v of invalidSemVers) {
+      expect(isSemVer(v)).toBe(false);
+    }
+
+    const semverTag: ValidSemVer = 'ValidSemVer';
+    const acceptSemVer = (v: SemVer): string => v;
+    expect(semverTag).toBe('ValidSemVer');
+    const validVer = '1.2.3-rc.1';
+    if (isSemVer(validVer)) {
+      expect(acceptSemVer(validVer)).toBe('1.2.3-rc.1');
+    }
+  });
+
+  it('validates JwtToken compact 3-segment base64url boundaries', () => {
+    expect(isJwtToken('eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig_123-abc')).toBe(true);
+    expect(isJwtToken('A.B.C')).toBe(true);
+    expect(isJwtToken('abc_DEF-012.xyz_789-UVW.0123456789-_AZaz')).toBe(true);
+
+    expect(isJwtToken('')).toBe(false);
+    expect(isJwtToken('single')).toBe(false);
+    expect(isJwtToken('only.two')).toBe(false);
+    expect(isJwtToken('a.b.c.d')).toBe(false);
+    expect(isJwtToken('.b.c')).toBe(false);
+    expect(isJwtToken('a..c')).toBe(false);
+    expect(isJwtToken('a.b.')).toBe(false);
+    expect(isJwtToken('a.b.c+bad')).toBe(false);
+    expect(isJwtToken('a.b.c/bad')).toBe(false);
+    expect(isJwtToken('a.b.c=')).toBe(false);
+    expect(isJwtToken('a.b.c ')).toBe(false);
+    expect(isJwtToken('a.b.c\n')).toBe(false);
+    expect(isJwtToken('a.b.café')).toBe(false);
+
+    const jwsTag: CompactJws = 'CompactJws';
+    const acceptJwt = (t: JwtToken): string => t;
+    expect(jwsTag).toBe('CompactJws');
+    const sample = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig_123-abc';
+    if (isJwtToken(sample)) {
+      expect(acceptJwt(sample)).toBe(sample);
+    }
+
+    // Compile-time check: unbranded string or SemVer cannot forge JwtToken.
+    const verifyJwtSeparation = (ver: SemVer, raw: string): void => {
+      // @ts-expect-error SemVer cannot satisfy JwtToken
+      acceptJwt(ver);
+      // @ts-expect-error unbranded string cannot satisfy JwtToken
+      acceptJwt(raw);
+    };
+    expect(typeof verifyJwtSeparation).toBe('function');
   });
 });

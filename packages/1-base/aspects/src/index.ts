@@ -7,6 +7,7 @@
  * @packageDocumentation
  */
 
+export { type CompactJws, isJwtToken, type JwtToken } from './auth.js';
 export type { Aspect, AspectMarker, HasAspect, StripAspects, WithAspect } from './brands.js';
 export {
   type Ascii,
@@ -15,12 +16,17 @@ export {
   type HexLower,
   hasMinByteLength,
   isAsciiBytes,
+  isAsciiString,
   isHexLowerBytes,
   isNoAsciiUpperBytes,
   isNoC0ControlBytes,
+  isNoJsonEscapeBytes,
+  isNoJsonEscapeString,
+  isNoPercentOrPlusBytes,
   isNonZeroI32,
   isPow2Length,
   isSortedAscU32,
+  isSortedDescU32,
   isStrictlySortedAscU32,
   type Monotone,
   type NoAsciiUpper,
@@ -35,7 +41,18 @@ export {
   type UniqueKeys,
   type Utf8,
 } from './bytes.js';
-export { ASPECT_PACKAGE_NAME, ASPECT_SPEC_VERSION, type AspectGuard, assertAspect, narrowAspect } from './contracts.js';
+export {
+  ASPECT_PACKAGE_NAME,
+  ASPECT_SPEC_VERSION,
+  type AspectErr,
+  type AspectGuard,
+  type AspectOk,
+  type AspectResult,
+  type AspectValidationError,
+  assertAspect,
+  narrowAspect,
+  validateAspect,
+} from './contracts.js';
 export {
   type Blake3,
   type Blake3Bytes,
@@ -69,15 +86,12 @@ export type {
   SingleOwner,
 } from './memory.js';
 export {
-  type CompactJws,
   type HttpsUrl,
   isHttpsUrl,
-  isJwtToken,
   isLocalhostHostname,
   isNetworkPort,
   isSemVer,
   isUnblockedPort,
-  type JwtToken,
   type LocalhostHostname,
   type LoopbackPort,
   type NetworkPort,
@@ -94,16 +108,22 @@ export {
   type BitWidth,
   type BoundedInt,
   type ByteCount,
+  type ByteCountTag,
   type CheckFree,
+  type DurationMs,
+  type DurationMsTag,
   type Immutable,
   type Int32,
   type Int64,
   isBoundedInt,
   isByteCount,
+  isDurationMs,
   isNonZeroByteCount,
+  isNonZeroDurationMs,
   type NonNegative,
   type NonZero,
   type NonZeroByteCount,
+  type NonZeroDurationMs,
   type NoThrow,
   type ProgramLifetime,
   type ResidualBitWidth,

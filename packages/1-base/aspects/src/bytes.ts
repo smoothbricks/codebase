@@ -7,7 +7,7 @@
 
 import type { Aspect, WithAspect } from './brands.js';
 import type { MinByteLength, NonEmpty, Pow2Length } from './memory.js';
-import type { Int32, NonZero } from './numeric.js';
+import type { NonZero } from './numeric.js';
 
 // ── Byte-Class Aspect Tags ───────────────────────────────────────────────────
 
@@ -88,15 +88,30 @@ export function isAsciiBytes<T extends Uint8Array>(bytes: T): bytes is WithAspec
 }
 
 /**
+ * Verifies that every code unit in `value` is 7-bit ASCII (`< 0x80`).
+ * An empty string vacuously satisfies `Ascii` (and `Utf8`), without implying `NonEmpty`.
+ *
+ * @establish Ascii, Utf8
+ */
+export function isAsciiString(value: string): value is Aspect<string, Ascii | Utf8> {
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) >= 0x80) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Verifies that every byte in `bytes` is lowercase ASCII hexadecimal:
  * `0x30..0x39` (`'0'..'9'`) or `0x61..0x66` (`'a'..'f'`).
- * Implies `Ascii`, `Utf8`, `NoAsciiUpper`, and `NoC0Control`.
+ * Implies `Ascii`, `Utf8`, `NoAsciiUpper`, `NoC0Control`, `NoPercentOrPlus`, and `NoJsonEscape`.
  *
- * @establish HexLower, Ascii, Utf8, NoAsciiUpper, NoC0Control
+ * @establish HexLower, Ascii, Utf8, NoAsciiUpper, NoC0Control, NoPercentOrPlus, NoJsonEscape
  */
 export function isHexLowerBytes<T extends Uint8Array>(
   bytes: T,
-): bytes is WithAspect<T, HexLower | Ascii | Utf8 | NoAsciiUpper | NoC0Control> {
+): bytes is WithAspect<T, HexLower | Ascii | Utf8 | NoAsciiUpper | NoC0Control | NoPercentOrPlus | NoJsonEscape> {
   for (let i = 0; i < bytes.length; i++) {
     const b = bytes[i];
     const isDigit = b >= 0x30 && b <= 0x39;
@@ -141,6 +156,66 @@ export function isNoC0ControlBytes<T extends Uint8Array>(bytes: T): bytes is Wit
 }
 
 /**
+ * Verifies that no byte in `bytes` is `'%'` (`0x25`) or `'+'` (`0x2b`).
+ *
+ * @establish NoPercentOrPlus
+ */
+export function isNoPercentOrPlusBytes<T extends Uint8Array>(bytes: T): bytes is WithAspect<T, NoPercentOrPlus> {
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b === 0x25 || b === 0x2b) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies that no byte in `bytes` requires RFC 8259 JSON string escaping
+ * (`'"'` `0x22`, `'\\'` `0x5c`, or C0 control bytes `0x00..0x1f`).
+ *
+ * @establish NoJsonEscape
+ */
+export function isNoJsonEscapeBytes<T extends Uint8Array>(bytes: T): bytes is WithAspect<T, NoJsonEscape> {
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    if (b <= 0x1f || b === 0x22 || b === 0x5c) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies that `value` contains no characters requiring RFC 8259 JSON string escaping
+ * (`'"'` `0x22`, `'\\'` `0x5c`, C0 control code units `0x00..0x1f`) and no lone UTF-16
+ * surrogates (`0xd800..0xdfff` unpaired). Valid surrogate pairs are accepted.
+ *
+ * @establish NoJsonEscape, Utf8
+ */
+export function isNoJsonEscapeString(value: string): value is Aspect<string, NoJsonEscape | Utf8> {
+  for (let i = 0; i < value.length; i++) {
+    const c = value.charCodeAt(i);
+    if (c <= 0x1f || c === 0x22 || c === 0x5c) {
+      return false;
+    }
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 >= value.length) {
+        return false;
+      }
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) {
+        return false;
+      }
+      i++;
+    } else if (c >= 0xdc00 && c <= 0xdfff) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Verifies that `minBytes` is a non-negative safe integer and `view.byteLength >= minBytes`.
  * Always measures bytes (`byteLength`), never TypedArray element counts.
  *
@@ -163,9 +238,7 @@ export function hasMinByteLength<T extends ArrayBufferView, N extends number>(
  *
  * @establish Pow2Length, NonEmpty
  */
-export function isPow2Length<T extends { readonly length: number }>(
-  value: T,
-): value is WithAspect<T, Pow2Length | NonEmpty> {
+export function isPow2Length<T extends ArrayLike<unknown>>(value: T): value is WithAspect<T, Pow2Length | NonEmpty> {
   const len = value.length;
   if (!Number.isSafeInteger(len) || len <= 0) {
     return false;
@@ -183,7 +256,7 @@ export function isPow2Length<T extends { readonly length: number }>(
  *
  * @establish NonZero
  */
-export function isNonZeroI32(value: number): value is Aspect<Int32, NonZero> {
+export function isNonZeroI32(value: number): value is Aspect<number, NonZero> {
   return value !== 0 && (value | 0) === value;
 }
 
@@ -213,6 +286,21 @@ export function isStrictlySortedAscU32<T extends Uint32Array>(
 ): values is WithAspect<T, StrictlySorted<'asc'> | SortedAsc | UniqueKeys> {
   for (let i = 1; i < values.length; i++) {
     if (values[i - 1] >= values[i]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Verifies that `values` is sorted in non-increasing unsigned 32-bit order (`values[i - 1] >= values[i]`).
+ * Empty and singleton arrays are vacuously sorted; duplicate adjacent values are permitted.
+ *
+ * @establish Sorted(desc,self)
+ */
+export function isSortedDescU32<T extends Uint32Array>(values: T): values is WithAspect<T, SortedDesc> {
+  for (let i = 1; i < values.length; i++) {
+    if (values[i - 1] < values[i]) {
       return false;
     }
   }

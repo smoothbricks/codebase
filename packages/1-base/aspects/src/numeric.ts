@@ -9,7 +9,6 @@
 
 export type { Acyclic, AcyclicObject, Immutable, Int32, NoThrow, ProgramLifetime } from '@scriptc/types';
 
-import type { Int32 } from '@scriptc/types';
 import type { Aspect } from './brands.js';
 
 // ── Additional Scalar Domain Aliases ─────────────────────────────────────────
@@ -34,27 +33,61 @@ export type NonZero = 'NonZero';
 /** Proves a numeric value is non-negative (`v >= 0`). */
 export type NonNegative = 'NonNegative';
 
+/** Nominal domain tag distinguishing byte counts from other non-negative safe integers. */
+export type ByteCountTag = 'ByteCount';
+
+/** Nominal domain tag distinguishing millisecond durations from other non-negative safe integers. */
+export type DurationMsTag = 'DurationMs';
+
 /** Non-negative exact IEEE-754 safe-integer byte count (`0 <= v <= Number.MAX_SAFE_INTEGER`). */
-export type ByteCount = Aspect<SafeUInt53, NonNegative>;
+export type ByteCount = Aspect<SafeUInt53, NonNegative | ByteCountTag>;
 
 /** Strictly positive exact IEEE-754 safe-integer byte count (`1 <= v <= Number.MAX_SAFE_INTEGER`). */
-export type NonZeroByteCount = Aspect<SafeUInt53, NonNegative | NonZero>;
+export type NonZeroByteCount = Aspect<SafeUInt53, NonNegative | NonZero | ByteCountTag>;
+
+/** Non-negative exact IEEE-754 safe-integer duration in milliseconds (`0 <= v <= Number.MAX_SAFE_INTEGER`). */
+export type DurationMs = Aspect<SafeUInt53, NonNegative | DurationMsTag>;
+
+/** Strictly positive exact IEEE-754 safe-integer duration in milliseconds (`1 <= v <= Number.MAX_SAFE_INTEGER`). */
+export type NonZeroDurationMs = Aspect<SafeUInt53, NonNegative | NonZero | DurationMsTag>;
 
 /**
- * Verifies that `value` is a non-negative exact safe integer (`0 <= value <= Number.MAX_SAFE_INTEGER`).
+ * Verifies that `value` is a non-negative exact safe integer byte count
+ * (`0 <= value <= Number.MAX_SAFE_INTEGER`).
  *
- * @establish NonNegative
+ * @establish NonNegative, ByteCount
  */
 export function isByteCount(value: number): value is ByteCount {
   return Number.isSafeInteger(value) && value >= 0;
 }
 
 /**
- * Verifies that `value` is a strictly positive exact safe integer (`1 <= value <= Number.MAX_SAFE_INTEGER`).
+ * Verifies that `value` is a strictly positive exact safe integer byte count
+ * (`1 <= value <= Number.MAX_SAFE_INTEGER`).
  *
- * @establish NonNegative, NonZero
+ * @establish NonNegative, NonZero, ByteCount
  */
 export function isNonZeroByteCount(value: number): value is NonZeroByteCount {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+/**
+ * Verifies that `value` is a non-negative exact safe integer duration in milliseconds
+ * (`0 <= value <= Number.MAX_SAFE_INTEGER`).
+ *
+ * @establish NonNegative, DurationMs
+ */
+export function isDurationMs(value: number): value is DurationMs {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+
+/**
+ * Verifies that `value` is a strictly positive exact safe integer duration in milliseconds
+ * (`1 <= value <= Number.MAX_SAFE_INTEGER`).
+ *
+ * @establish NonNegative, NonZero, DurationMs
+ */
+export function isNonZeroDurationMs(value: number): value is NonZeroDurationMs {
   return Number.isSafeInteger(value) && value > 0;
 }
 
@@ -67,7 +100,7 @@ export function isBoundedInt<Min extends number, Max extends number>(
   value: number,
   min: Min,
   max: Max,
-): value is Aspect<Int32, BoundedInt<Min, Max>> {
+): value is Aspect<number, BoundedInt<Min, Max>> {
   return (value | 0) === value && (min | 0) === min && (max | 0) === max && value >= min && value <= max;
 }
 
