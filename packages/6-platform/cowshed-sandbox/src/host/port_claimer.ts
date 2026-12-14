@@ -23,13 +23,13 @@ export interface PortClaimError {
 
 export interface ClaimedPortBlock {
   readonly block: PortBlock;
-  readonly slot: Int32;
+  readonly slot: number;
   release(): Promise<void>;
 }
 
 export interface ClaimPortBlockOptions {
   /** Power-of-two block size (default `NEW_PORT_BLOCK_SIZE = 64`). */
-  readonly size?: Int32;
+  readonly size?: number;
   /** Scan from highest candidate down (defaults to `true` for `'fixture'`, `false` for `'host'`). */
   readonly fromEnd?: boolean;
   /** Optional shared `PortBlockBitset` across in-process claimants for O(1) slot coordination. */
@@ -85,7 +85,7 @@ export async function claimKernelPortBlock(
   allocation: PortAllocation = 'fixture',
   options?: ClaimPortBlockOptions,
 ): Promise<Result<ClaimedPortBlock, PortClaimError>> {
-  const size: Int32 = options?.size ?? NEW_PORT_BLOCK_SIZE;
+  const size: Int32 = (options?.size ?? NEW_PORT_BLOCK_SIZE) | 0;
   const candidates = macosPortBlockCandidates(allocation, size);
   const total: Int32 = candidates.length | 0;
   if (total === 0) {
