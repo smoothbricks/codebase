@@ -212,6 +212,7 @@
     goPkgs.nodejs_26
     pkgs.bun
     smooLintBunBin
+    pkgs.tidy
     pkgs.cargo-nextest
     pkgs.perl
     pkgs.git
@@ -556,6 +557,7 @@ in {
   outputs.testRuntimeEnv = pkgs.writeText "smoo-test-runtime-env.json" (builtins.toJSON (
     {
       SMOO_LINT_BUN = "${pkgs.smooBun}/bin/bun";
+      SMOO_TIDY = "${pkgs.tidy}/bin/tidy";
     }
     // config.smoo.testRuntime.env
   ));

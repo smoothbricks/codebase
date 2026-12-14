@@ -1414,6 +1414,22 @@ describe('renderCiWorkflowYaml with cross-built test archives', () => {
       }),
     );
     expect(optedOut).not.toContain('macos-verify:');
+
+    const withOidc = renderCiWorkflowYaml(
+      options({
+        runsOn: ['nixos-latest-x64', 'self-hosted'],
+        platformProducer: { kind: 'linux-cross', preflight: 'test "$(uname -s)" = Linux' },
+        platformTargetGlobs: ['*-macos'],
+        remoteCache: { serverVariable: 'NX_REMOTE_CACHE_SERVER', auth: 'oidc' },
+      }),
+    );
+    expect(Bun.YAML.parse(withOidc)).toMatchObject({
+      jobs: {
+        'macos-verify': {
+          permissions: { contents: 'read', 'id-token': 'write' },
+        },
+      },
+    });
   });
 });
 

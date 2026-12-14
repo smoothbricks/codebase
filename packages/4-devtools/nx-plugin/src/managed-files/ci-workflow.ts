@@ -1590,7 +1590,7 @@ function renderCiMacosVerifyJob(options: CiWorkflowDefinitionOptions): string {
     needs: main
 ${options.macosRunsOn === undefined ? '    runs-on: macos-latest' : renderRunsOnLine(options.macosRunsOn)}
     timeout-minutes: ${CROSS_TEST_JOB_TIMEOUT_MINUTES}
-    if: ${githubExpression("needs.main.result == 'success'")}
+${options.remoteCache?.auth === 'oidc' ? '    permissions:\n      contents: read\n      id-token: write\n' : ''}    if: ${githubExpression("needs.main.result == 'success'")}
     env:
       GH_TOKEN: ${githubExpression('github.token')}
 ${remoteCacheJobEnvLines(options.remoteCache, 'public')}${privateNpmReadTokenJobEnv(options)}    steps:

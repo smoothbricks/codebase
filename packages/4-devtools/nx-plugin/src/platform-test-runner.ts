@@ -202,6 +202,45 @@ function isRunnableTsTestCommand(command: string): boolean {
 }
 
 const COMPILER_PRELOAD_SPECIFIERS = ['@smoothbricks/validation/bun/preload', '@smoothbricks/lmao/bun/preload'];
+const NATIVE_TEST_FIXTURE_ENV = 'BOUNDED_EXEC_FIXTURE_DIR';
+
+/**
+ * A target with `options.nativeTest` compiles Rust test binaries via `bounded-exec` and
+ * exports `BOUNDED_EXEC_FIXTURE_DIR` to its launcher. In a zero-compiler verification leg
+ * that fixture does not exist, so strip explicit test file arguments that require it (while
+ * retaining pure addon tests such as `native.test.ts`). Returns `null` when nothing runnable
+ * remains.
+ */
+function adaptNativeTestCommandForRuntimeLeg(workspaceRoot: string, cwd: string, command: string): string | null {
+  const tokens = command.trim().split(/\s+/);
+  if (tokens[0] !== 'bun' || tokens[1] !== 'test') return null;
+  const absCwd = path.resolve(workspaceRoot, cwd);
+  const keptFlags: string[] = ['bun', 'test'];
+  const keptFiles: string[] = [];
+  let sawFileArg = false;
+  for (let i = 2; i < tokens.length; i += 1) {
+    const token = tokens[i]!;
+    if (token.startsWith('-')) {
+      keptFlags.push(token);
+      continue;
+    }
+    sawFileArg = true;
+    const filePath = path.resolve(absCwd, token);
+    let requiresFixture = false;
+    if (existsSync(filePath)) {
+      try {
+        requiresFixture = readFileSync(filePath, 'utf8').includes(NATIVE_TEST_FIXTURE_ENV);
+      } catch {
+        requiresFixture = false;
+      }
+    }
+    if (!requiresFixture) {
+      keptFiles.push(token);
+    }
+  }
+  if (!sawFileArg || keptFiles.length === 0) return null;
+  return [...keptFlags, ...keptFiles].join(' ');
+}
 
 function usesCompilerPreload(workspaceRoot: string, cwd: string, command: string): boolean {
   const trimmed = command.trim();
@@ -353,9 +392,14 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
     for (const targetName of Object.keys(targets).sort()) {
       const target = targets[targetName];
       if (target === undefined || !shouldIncludeTsTestTarget(targetName, target)) continue;
-      const command = String(target.options?.['command'] ?? '').trim();
+      let command = String(target.options?.['command'] ?? '').trim();
       const cwd = resolveInterpolatedCwd(target.options?.['cwd'], projectRoot);
       if (usesCompilerPreload(input.workspaceRoot, cwd, command)) continue;
+      if (target.options?.['nativeTest'] !== undefined) {
+        const adapted = adaptNativeTestCommandForRuntimeLeg(input.workspaceRoot, cwd, command);
+        if (adapted === null) continue;
+        command = adapted;
+      }
       const rawEnv = extractStringRecord(target.options?.['env']);
       const env =
         rawEnv === undefined

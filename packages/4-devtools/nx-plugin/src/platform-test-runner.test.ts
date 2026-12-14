@@ -102,6 +102,56 @@ describe('@smoothbricks/nx-plugin/platform-test-runner', () => {
     }
   });
 
+  test('strips BOUNDED_EXEC_FIXTURE_DIR-only files from nativeTest-backed bun test targets while keeping pure addon tests', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'smoo-ptr-native-fixture-'));
+    try {
+      mkdirSync(path.join(root, 'packages/demo/src'), { recursive: true });
+      writeFileSync(path.join(root, 'packages/demo/src/native.test.ts'), 'export const ok = true;\n');
+      writeFileSync(
+        path.join(root, 'packages/demo/src/attachment.napi.test.ts'),
+        'const dir = process.env.BOUNDED_EXEC_FIXTURE_DIR;\n',
+      );
+      const manifest = planPlatformTestManifest({
+        workspaceRoot: root,
+        targetTriple: 'aarch64-apple-darwin',
+        projects: {
+          demo: {
+            root: 'packages/demo',
+            targets: {
+              'napi-test': {
+                executor: '@smoothbricks/nx-plugin:bounded-exec',
+                options: {
+                  command:
+                    'bun test --config=../bunfig.napi-test.toml --timeout=0 native.test.ts attachment.napi.test.ts',
+                  cwd: '{projectRoot}/src',
+                  nativeTest: { cargoArgs: ['-p', 'demo'] },
+                },
+              },
+              'host-only-test': {
+                executor: '@smoothbricks/nx-plugin:bounded-exec',
+                options: {
+                  command: 'bun test attachment.napi.test.ts',
+                  cwd: '{projectRoot}/src',
+                  nativeTest: { cargoArgs: ['-p', 'demo'] },
+                },
+              },
+            },
+          },
+        },
+      });
+      expect(manifest.tsTests).toEqual([
+        {
+          project: 'demo',
+          target: 'napi-test',
+          cwd: 'packages/demo/src',
+          command: 'bun test --config=../bunfig.napi-test.toml --timeout=0 native.test.ts',
+        },
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('executes regular TS/Bun tests inside ambient testRuntime env and writes structured verdict JSON', async () => {
     const root = mkdtempSync(path.join(tmpdir(), 'smoo-ptr-run-'));
     try {
