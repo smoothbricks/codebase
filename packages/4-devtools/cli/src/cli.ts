@@ -90,6 +90,40 @@ function buildProgram(): Command {
     .showHelpAfterError()
     .addHelpText('after', '\n  nx-<tool> [args...]  run a SmoothBricks Nx tool: its smoo-nx-<tool> bin');
 
+  program
+    .command('lint [files...]')
+    .description('Run the native TypeScript Compiler API typed-AST linter over source and test files')
+    .option('--anti-slop <mode>', 'anti-slop enforcement scope: all, changed, or off', 'changed')
+    .option('--base <ref>', 'git base ref for --anti-slop=changed')
+    .option('--no-unbounded-wait', 'disable unbounded-wait checks')
+    .option('--strict-boundaries', 'enable HTS-UNBRANDED-BOUNDARY exported parameter checks')
+    .option('--json', 'emit JSON findings array')
+    .action(
+      async (
+        files: string[],
+        options: {
+          antiSlop?: string;
+          base?: string;
+          unboundedWait?: boolean;
+          strictBoundaries?: boolean;
+          json?: boolean;
+        },
+      ) => {
+        const { runTypedAstLintCli } = await import('./lint/typed-ast-linter.js');
+        const mode =
+          options.antiSlop === 'all' || options.antiSlop === 'off' || options.antiSlop === 'changed'
+            ? options.antiSlop
+            : 'changed';
+        runTypedAstLintCli(await findRepoRoot(), files, {
+          antiSlop: mode,
+          baseRef: options.base,
+          checkUnboundedWaits: options.unboundedWait !== false,
+          checkUnbrandedBoundaries: options.strictBoundaries === true || mode === 'all',
+          json: options.json === true,
+        });
+      },
+    );
+
   const monorepo = program.command('monorepo').description('Manage SmoothBricks-style monorepos');
   monorepo
     .command('init')
@@ -291,7 +325,7 @@ function buildProgram(): Command {
       sub.option(opt.flag, opt.description);
     }
     sub.option('--dry-run', 'preview changes without writing');
-    sub.action(async (name: string, options: Record<string, unknown>) => {
+    sub.action(async (name: string, options: Record<string, string | boolean | undefined>) => {
       const { generate } = await import('./generate/index.js');
       await generate(await findRepoRoot(), variantName, name, options);
     });

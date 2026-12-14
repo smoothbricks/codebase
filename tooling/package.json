@@ -171,10 +171,5 @@
     "@smoothbricks/nx-plugin": "workspace:*",
     "@smoothbricks/validation": "workspace:*",
     "typia": "15.5.0"
-  },
-  "devDependencies": {
-    "@typescript-eslint/parser": "^8.75.0",
-    "eslint": "^10.16.0",
-    "typescript-eslint": "^8.75.0"
   }
 }

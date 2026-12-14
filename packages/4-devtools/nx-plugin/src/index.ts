@@ -18,6 +18,7 @@ import {
 import { AggregateCreateNodesError } from 'nx/src/project-graph/error-types.js';
 import { resolveNxTokensInOptions } from 'nx/src/project-graph/utils/project-configuration/target-merging.js';
 import { parse as parseToml } from 'smol-toml';
+import typia from 'typia';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from './bounded-test-policy.js';
 import { refuseOverlappingOutputs } from './build-state-output-policy.js';
 import { builtOutputLockfileDependencies, builtOutputLockfileNodes } from './built-output-packages.js';
@@ -571,6 +572,10 @@ interface TypedEslintConfig {
 
 /** What the lint reads in this workspace and what its configuration loads. */
 interface EslintWorkspace {
+  /** Whether a legacy `eslint.config.*` file is present at the workspace root. */
+  readonly hasEslintConfig: boolean;
+  /** Whether the native TypeScript Compiler API typed-AST linter runs in place of ESLint. */
+  readonly nativeTypedLinter: 'local-entry' | 'smoo-cli' | null;
   /** The JavaScript, TypeScript and JSON files of Nx's workspace file index: what a config closure may load. */
   readonly indexed: ReadonlySet<string>;
   /** The JavaScript and TypeScript files of Nx's workspace file index. */
@@ -587,37 +592,55 @@ interface EslintWorkspace {
   readonly sourcesCache: EslintSourcesCache;
 }
 
-/**
- * The ESLint sources and config closure of Nx's workspace file index, listed
- * once per graph computation; `null` when no workspace ESLint config enables the lint.
- *
- * The lists the graph records for a project (its lint target's metadata, and
- * the inputs that name its program files) are drawn from the index, not from a
- * walk of the tree. A walk also listed gitignored generated modules a build had
- * left on disk, so every such task's key depended on whether a build had run in
- * that checkout: one workspace's graph listed them and a fresh fork's did not,
- * which alone re-keyed 197 of 510 gate tasks. Drawing them from the index makes
- * the plugin and the hasher agree on one file set. What the lint command runs
- * on is in no graph: the executor reads it when the command runs
- * (eslint-sources.ts).
- *
- * The configs key every lint target with exactly the workspace files they
- * load (eslint-config-closure.ts): a glob over the directory holding a
- * config's rule modules keyed every file beside them, and one test fixture
- * there re-keyed 44 lint targets in one land. The packages they load by name
- * key it by the lock scope declaring each where it loads (bun-lock-scope.ts).
- */
+const LOCAL_TYPED_LINTER_ENTRY = 'packages/4-devtools/cli/src/lint/cli-entry.ts';
+
+interface RootCliManifest {
+  readonly dependencies?: Readonly<Record<string, string>>;
+  readonly devDependencies?: Readonly<Record<string, string>>;
+}
+
+const isRootCliManifest = typia.createIs<RootCliManifest>();
+
+function resolveNativeTypedLinter(workspaceRoot: string): 'local-entry' | 'smoo-cli' | null {
+  if (existsSync(join(workspaceRoot, LOCAL_TYPED_LINTER_ENTRY))) {
+    return 'local-entry';
+  }
+  const rootManifestPath = join(workspaceRoot, 'package.json');
+  if (existsSync(rootManifestPath)) {
+    try {
+      const rootManifest: unknown = readJsonFile(rootManifestPath);
+      if (isRootCliManifest(rootManifest)) {
+        if (
+          rootManifest.devDependencies?.['@smoothbricks/cli'] !== undefined ||
+          rootManifest.dependencies?.['@smoothbricks/cli'] !== undefined
+        ) {
+          return 'smoo-cli';
+        }
+      }
+    } catch {
+      // Ignore unreadable root manifest.
+    }
+  }
+  return null;
+}
+
 async function eslintWorkspace(workspaceRoot: string): Promise<EslintWorkspace | null> {
   const configs = ESLINT_CONFIG_FILES.filter((name) => existsSync(join(workspaceRoot, name)));
-  if (configs.length === 0) return null;
+  const hasEslintConfig = configs.length > 0;
+  const nativeTypedLinter = hasEslintConfig ? null : resolveNativeTypedLinter(workspaceRoot);
+  if (!hasEslintConfig && nativeTypedLinter === null) return null;
   const indexed = new Set(await globIndexedFiles(workspaceRoot, [ESLINT_SOURCES_GLOB, '**/*.json']));
-  const closure = eslintConfigClosure(workspaceRoot, configs, indexed);
+  const closure = hasEslintConfig
+    ? eslintConfigClosure(workspaceRoot, configs, indexed)
+    : { files: [], packageLoads: [] };
   const sources = new Set([...indexed].filter((path) => !path.endsWith('.json')));
   return {
+    hasEslintConfig,
+    nativeTypedLinter,
     indexed,
     sources,
     configImports: closure.files,
-    configScopes: bunLoadScopes(workspaceRoot, closure.packageLoads),
+    configScopes: hasEslintConfig ? bunLoadScopes(workspaceRoot, closure.packageLoads) : [],
     typedConfigs: new Map(),
     nearestTsconfigs: new Map(),
     sourcesCache: createEslintSourcesCache(sources),
@@ -770,20 +793,32 @@ function projectLintCommands(
     // pattern no file matches, or leave a new file unlinted. The all-verdicts executor resolves the token when it runs,
     // and the list beside the command is the file set this graph resolved, for the inspectors that read it.
     if (sources.files.length > 0) {
-      // The pinned lint Bun (`SMOO_LINT_BUN`, devenv.smoo.nix) reads the workspace's eslint.config.* itself, the
-      // nearest above each file, and builds its own types. `--no-script`: a root `lint` script would run instead of
-      // the linter. `--no-warn-ignored`: sources can include files `eslint.config.*` ignores. `-f stylish` is ESLint's
-      // own report, which is what the readers of this output parse.
-      eslintFileSet = {
-        command: lintBunCommand(`lint --no-script --type-aware --no-warn-ignored -f stylish ${ESLINT_SOURCES_TOKEN}`),
-        files: sources.files,
-      };
-      commands.push(eslintFileSet.command);
-      tsconfigInputs = lintTsconfigInputs(eslintFileSet.files, projectRoot, workspaceRoot, eslint, parsedTsconfigs);
-      // The sources include files no typed block matches, which ESLint would otherwise warn it ignored.
-      typed = nearestTypedConfig(workspaceRoot, projectRoot, eslint);
-      if (typed !== null) {
-        commands.push(`eslint --no-config-lookup --no-warn-ignored -c ${quote(typed.config)} ${ESLINT_SOURCES_TOKEN}`);
+      if (eslint.hasEslintConfig) {
+        // Legacy workspace ESLint path (`eslint.config.*`).
+        eslintFileSet = {
+          command: lintBunCommand(`lint --no-script --type-aware --no-warn-ignored -f stylish ${ESLINT_SOURCES_TOKEN}`),
+          files: sources.files,
+        };
+        commands.push(eslintFileSet.command);
+        tsconfigInputs = lintTsconfigInputs(eslintFileSet.files, projectRoot, workspaceRoot, eslint, parsedTsconfigs);
+        typed = nearestTypedConfig(workspaceRoot, projectRoot, eslint);
+        if (typed !== null) {
+          commands.push(
+            `eslint --no-config-lookup --no-warn-ignored -c ${quote(typed.config)} ${ESLINT_SOURCES_TOKEN}`,
+          );
+        }
+      } else if (eslint.nativeTypedLinter !== null) {
+        // Native TypeScript Compiler API typed-AST lint pass (retires ESLint + eslint-stdout).
+        const nativeCommand =
+          eslint.nativeTypedLinter === 'local-entry'
+            ? `bun ${LOCAL_TYPED_LINTER_ENTRY} ${ESLINT_SOURCES_TOKEN}`
+            : `smoo lint ${ESLINT_SOURCES_TOKEN}`;
+        eslintFileSet = {
+          command: nativeCommand,
+          files: sources.files,
+        };
+        commands.push(eslintFileSet.command);
+        tsconfigInputs = lintTsconfigInputs(eslintFileSet.files, projectRoot, workspaceRoot, eslint, parsedTsconfigs);
       }
     }
   }
@@ -2688,7 +2723,8 @@ async function createProjectTargets(
   } = projectLintCommands(projectRoot, workspaceRoot, eslint, tidyMode, parsedTsconfigs);
   // The typed ESLint pass runs from the root's node_modules/.bin, and each linter loads the packages its
   // configs name; the jiti that reads a TypeScript config's loads is ESLint's.
-  const runsEslint = eslintFileSet !== null;
+  const runsEslint = eslintFileSet !== null && eslint?.hasEslintConfig === true;
+  const runsNativeTypedLinter = eslintFileSet !== null && eslint?.hasEslintConfig !== true;
   const lintScopes = [
     ...bunLoadInput(rootManifests, [...(runsEslint ? ['eslint'] : [])]).externalDependencies,
     ...(runsEslint ? (eslint?.configScopes ?? []) : []),
@@ -2708,24 +2744,27 @@ async function createProjectTargets(
         dependencyProduction,
         ...checkInputs,
         ...lintProgramInputs,
-        ...[...TIDY_CONFIG_FILES, ...ESLINT_CONFIG_FILES].flatMap((name) => [
+        ...[...TIDY_CONFIG_FILES, ...(runsEslint ? ESLINT_CONFIG_FILES : [])].flatMap((name) => [
           `{workspaceRoot}/${name}`,
           `{projectRoot}/${name}`,
         ]),
         ...(runsTidy ? [tidyPatternsInput(), TIDY_INPUT] : []),
+        ...(runsNativeTypedLinter && eslint?.nativeTypedLinter === 'local-entry'
+          ? ['{workspaceRoot}/packages/4-devtools/cli/src/lint/**/*.ts']
+          : []),
         ...(eslint?.configImports ?? []).map((path) => `{workspaceRoot}/${path}`),
         // Every path a typed config of this project can have, whether or not a file is there: one added or removed
         // re-keys the lint, and a sibling project's keys nothing here. Then what the selected one loads.
-        ...(eslintFileSet === null ? [] : typedConfigDirectories(projectRoot)).flatMap((directory) =>
+        ...(runsEslint ? typedConfigDirectories(projectRoot) : []).flatMap((directory) =>
           ESLINT_TYPED_CONFIG_FILES.map((name) => `{workspaceRoot}/${posix.join(directory, name)}`),
         ),
         ...(typedLint?.imports ?? [])
           .filter((path) => !ESLINT_CONFIG_FILES.includes(path) && eslint?.configImports.includes(path) !== true)
           .map((path) => `{workspaceRoot}/${path}`),
         ...(lintScopes.length > 0 ? [bunScopeInput(projectRoot, lintScopes)] : []),
-        // The linter and its built-in rules are the lint Bun binary, keyed by its store path.
-        ...(eslintFileSet === null ? [] : [LINT_BUN_INPUT]),
-        // The lint Bun's type-aware rules read the nearest tsconfig.json above each linted file and its `extends` chain.
+        // Legacy bun lint binary input only when ESLint config mode is active.
+        ...(runsEslint ? [LINT_BUN_INPUT] : []),
+        // The type-aware linter reads the nearest tsconfig.json above each linted file and its `extends` chain.
         ...lintTsconfig,
       ],
       ...(lintCommands.length > 0

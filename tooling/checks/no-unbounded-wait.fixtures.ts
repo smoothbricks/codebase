@@ -1,17 +1,16 @@
 /// <reference types="bun" />
 // Planted fixtures for tooling/checks/no-unbounded-wait.ts: a small typed program in a temp directory, linted by the
-// real rules through the real typescript-eslint parser against the workspace's own @types/node, bun-types and lmao
+// pure TypeScript Compiler API unbounded-wait checker against the workspace's own @types/node, bun-types and lmao
 // Deadline module, so each unbounded spelling is refused, its bounded spelling passes, and a directive without its
-// reason is itself refused. A rule that stopped firing looks exactly like a clean tree, so every refusal is pinned.
+// reason is itself refused. Zero ESLint dependency.
 //
 // (kept as fixtures, not *.test.ts: the name must stay invisible to bun test globs, since no package tsconfig owns
 // this directory.)
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { ESLint } from 'eslint';
-import tseslint from 'typescript-eslint';
-import { deadlinePlugin } from './no-unbounded-wait.ts';
+import ts from 'typescript';
+import { lintUnboundedWaits } from './no-unbounded-wait.ts';
 
 const workspace = dirname(dirname(import.meta.dir));
 const root = mkdtempSync(join(tmpdir(), 'no-unbounded-wait-'));
@@ -86,7 +85,7 @@ export async function wait(file: string, signal: AbortSignal) {
   await once(child, 'close');
   await once(child, 'exit', { signal });
   await once(new EventEmitter(), 'ready');
-  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: the gateway owns the socket's end
+  // smoo-lint-ignore WAIT-* -- WHY unbounded: the gateway owns the socket's end
   await once(connect('/gateway.sock'), 'close');
 }
 `,
@@ -170,7 +169,7 @@ export async function bounded(path: string, file: string, url: string) {
 `,
   'src/directives.ts': `import { connect } from 'node:net';
 export function directives(path: string) {
-  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: the supervisor's EOF ends this wait
+  // smoo-lint-ignore WAIT-* -- WHY unbounded: the supervisor's EOF ends this wait
   connect(path);
   // eslint-disable-next-line deadline/no-unbounded-wait
   connect(path);
@@ -188,37 +187,19 @@ try {
     mkdirSync(dirname(join(root, file)), { recursive: true });
     writeFileSync(join(root, file), source);
   }
-  const eslint = new ESLint({
-    cwd: root,
-    overrideConfigFile: true,
-    overrideConfig: [
-      {
-        files: ['src/**/*.ts'],
-        languageOptions: {
-          parser: tseslint.parser,
-          parserOptions: { projectService: true, tsconfigRootDir: root },
-        },
-        plugins: { deadline: deadlinePlugin },
-        linterOptions: { reportUnusedDisableDirectives: 'error' },
-        rules: { 'deadline/no-unbounded-wait': 'error', 'deadline/unbounded-wait-why': 'error' },
-      },
-    ],
-  });
-  const results = await eslint.lintFiles(['src/**/*.ts']);
-  /** Each finding as `<line> <rule id>`, the id each message opens with (`directive` for ESLint's own). */
+  const read = ts.readConfigFile(join(root, 'tsconfig.json'), ts.sys.readFile);
+  const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, root);
+  const program = ts.createProgram(parsed.fileNames, parsed.options);
+  const checker = program.getTypeChecker();
+
   const findings = (file: string): string[] => {
-    const result = results.find((candidate) => candidate.filePath === join(root, 'src', file));
-    if (result === undefined) return [`no lint result for ${file}`];
-    return result.messages.map((message) =>
-      message.fatal === true
-        ? `${message.line} fatal: ${message.message}`
-        : `${message.line} ${message.ruleId === null ? 'directive' : message.message.slice(0, message.message.indexOf(':'))}`,
-    );
+    const sf = program.getSourceFile(join(root, 'src', file));
+    if (sf === undefined) return [`no source file for ${file}`];
+    return lintUnboundedWaits(checker, sf).map((diag) => `${diag.line} ${diag.code}`);
   };
+
   const expected: Record<string, readonly string[]> = {
-    // fetch without a signal is refused; one that carries it (literal, typed value, spread) passes.
     'fetch.ts': ['2 WAIT-FETCH', '3 WAIT-FETCH', '4 WAIT-FETCH'],
-    // Every node, tls and Bun socket connect is refused, never a local namesake.
     'connect.ts': [
       '4 WAIT-CONNECT',
       '5 WAIT-CONNECT',
@@ -227,7 +208,6 @@ try {
       '8 WAIT-CONNECT',
       '9 WAIT-CONNECT',
     ],
-    // A child call that waits for its end without timeout is refused.
     'children.ts': [
       '4 WAIT-SYNC-CHILD',
       '5 WAIT-SYNC-CHILD',
@@ -237,17 +217,13 @@ try {
       '9 WAIT-SYNC-CHILD',
       '10 WAIT-SYNC-CHILD',
     ],
-    // A child's exit and a peer's event without a signal are refused; a kept wait with its reason passes.
     'exit.ts': ['6 WAIT-EXIT', '8 WAIT-EVENT'],
-    // A promise settled only from a peer callback is refused, never one a timer, an abort or its body can settle.
     'promises.ts': ['5 WAIT-PROMISE', '9 WAIT-PROMISE', '10 WAIT-PROMISE', '13 WAIT-PROMISE'],
-    // A named listener is followed to the peer calls that run it.
     'named.ts': ['4 WAIT-PROMISE'],
-    // Inside deadline and idle every wait passes but a signal-less fetch and a synchronous child.
     'bounded.ts': ['14 WAIT-FETCH', '15 WAIT-SYNC-CHILD'],
-    // A directive that disables the rule without its scope or its reason is refused.
-    'directives.ts': ['5 WAIT-WHY', '7 WAIT-WHY', '9 WAIT-WHY', '10 WAIT-WHY'],
+    'directives.ts': ['5 WAIT-WHY', '7 WAIT-WHY', '9 WAIT-WHY', '10 WAIT-WHY', '9 WAIT-CONNECT', '11 WAIT-CONNECT'],
   };
+
   for (const [file, want] of Object.entries(expected)) {
     const got = findings(file);
     if (JSON.stringify(got) !== JSON.stringify(want)) {

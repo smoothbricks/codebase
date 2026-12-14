@@ -116,6 +116,9 @@
     "src/release/__tests__/publish-plan.test.ts": 4,
     "src/release/__tests__/retag-unpublished.test.ts": 4,
     "src/secrets/repository.test.ts": 4,
-    "src/release/__tests__/dispatch.test.ts": 3
+    "src/release/__tests__/dispatch.test.ts": 3,
+    "src/lint/typed-ast-linter.test.ts": 850,
+    "src/monorepo/binary-leak-scan.test.ts": 35,
+    "src/monorepo/bundle-internal-deps.test.ts": 35
   }
 }

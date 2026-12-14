@@ -20,7 +20,8 @@ export interface PlannedTaskInputs {
 }
 
 const NAMED = 5;
-const BUN_LINT_COMMAND = /\bbun lint\b|\$\{SMOO_LINT_BUN\b[^}]*\}"? lint\b/;
+const BUN_LINT_COMMAND =
+  /\bbun lint\b|\$\{SMOO_LINT_BUN\b[^}]*\}"? lint\b|\bsmoo lint\b|cli\/src\/lint\/cli-entry\.ts\b/;
 
 function listed(files: readonly string[]): string {
   const named = files.slice(0, NAMED).join(', ');

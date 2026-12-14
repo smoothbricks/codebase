@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import typia from 'typia';
 import { runResult } from '../lib/run.js';
 import { getWorkspacePackages } from '../lib/workspace.js';
 import { assertPackedArtifact, packReleaseTarball, resolvePackClosure } from '../release/pack.js';
@@ -163,7 +164,8 @@ describe('dist:internal pack-time bundling', () => {
         // Extracted tarball executes standalone without node_modules.
         const extracted = await runResult('tar', ['-xzf', tarball, '-C', extractDir], root);
         expect(extracted.exitCode).toBe(0);
-        const loaded = (await import(join(extractDir, 'package/dist/index.js'))) as { answer: number };
+        const loadedModule: unknown = await import(join(extractDir, 'package/dist/index.js'));
+        const loaded = typia.assert<{ readonly answer: number }>(loadedModule);
         expect(loaded.answer).toBe(84);
       } finally {
         await cleanupTarball();

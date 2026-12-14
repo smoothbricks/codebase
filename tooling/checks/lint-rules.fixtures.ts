@@ -1,246 +1,218 @@
 /// <reference types="bun" />
-// Planted fixtures for eslint.config.ts under the pinned lint Bun (`SMOO_LINT_BUN`): a config naming a rule `bun lint`
-// silently ignores would pass every tree, so each kept rule is proven to fire on planted stdin source against the
-// workspace's real eslint.config.ts, its clean twin is proven to pass, and a path outside every block is proven
-// unscoped. Nothing is written to disk; `--stdin-filename` names the virtual path.
+// Planted fixtures for the native TypeScript Compiler API typed-AST linter (packages/4-devtools/cli/src/lint/typed-ast-linter.ts).
+// Proves every core and anti-slop rule fires red on planted bad source and passes on its clean twin (60-second substitution test).
 //
 // (kept as fixtures, not *.test.ts: the name must stay invisible to bun test globs, since no package tsconfig owns
 // this directory.)
-import { spawnSync } from 'node:child_process';
-import { dirname } from 'node:path';
-import typia from 'typia';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import {
+  lintFilesWithTypedAst,
+  type TypedLintRuleId,
+} from '../../packages/4-devtools/cli/src/lint/typed-ast-linter.ts';
 
-interface LintMessage {
-  readonly ruleId?: string | null;
-  readonly line?: number;
-  readonly message: string;
-  readonly fatal?: boolean;
-}
-
-interface LintFileResult {
-  readonly filePath: string;
-  readonly messages: readonly LintMessage[];
-}
-
-interface FixtureCase {
-  readonly label: string;
+interface RuleFixture {
+  readonly name: string;
   readonly filename: string;
   readonly bad: string;
-  readonly expected: readonly string[];
+  readonly expectedRule: TypedLintRuleId;
   readonly clean: string;
 }
 
-const parseLintReport = typia.json.createAssertParse<readonly LintFileResult[]>();
-const CHECKED_RULES: ReadonlySet<string> = new Set([
-  '@typescript-eslint/no-unsafe-type-assertion',
-  '@typescript-eslint/consistent-type-assertions',
-  '@typescript-eslint/no-explicit-any',
-  '@typescript-eslint/no-non-null-assertion',
-  'prefer-template',
-  'no-param-reassign',
-  'no-else-return',
-  'one-var',
-  'no-restricted-globals',
-]);
-
-function requireLintBun(): string {
-  const value = process.env.SMOO_LINT_BUN;
-  if (!value) {
-    console.error('SMOO_LINT_BUN is unset; enter the devenv shell (devenv.smoo.nix fetches the lint Bun)');
-    process.exit(1);
-  }
-  return value;
-}
-
-const lintBun = requireLintBun();
-
 const workspace = dirname(dirname(import.meta.dir));
+const root = mkdtempSync(join(tmpdir(), 'smoo-typed-lint-fixtures-'));
 let failures = 0;
 
-function lintStdin(filename: string, source: string): { status: number; messages: readonly LintMessage[] } | string {
-  const result = spawnSync(
-    lintBun,
-    ['lint', '--no-script', '--type-aware', '-f', 'json', '--stdin', '--stdin-filename', filename],
-    {
-      cwd: workspace,
-      encoding: 'utf8',
-      input: source,
-      timeout: 60_000,
-    },
-  );
-  if (result.error !== undefined) {
-    return `spawn error: ${result.error.message}${result.stderr ? `\n  stderr: ${result.stderr.trim()}` : ''}`;
-  }
-  if (result.signal !== null) {
-    return `killed by signal ${result.signal}${result.stderr ? `\n  stderr: ${result.stderr.trim()}` : ''}`;
-  }
-  if (result.status !== 0 && result.status !== 1) {
-    return `exited ${String(result.status)}\n  stdout: ${result.stdout.trim()}\n  stderr: ${result.stderr.trim()}`;
-  }
-  let report: readonly LintFileResult[];
-  try {
-    report = parseLintReport(result.stdout);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    return `invalid JSON output: ${detail}\n  stdout: ${result.stdout.trim()}\n  stderr: ${result.stderr.trim()}`;
-  }
-  return {
-    status: result.status,
-    messages: report.flatMap((file) => file.messages),
-  };
-}
-
-function formatRuleFindings(messages: readonly LintMessage[]): string[] {
-  const findings: string[] = [];
-  for (const message of messages) {
-    if (message.fatal === true) {
-      findings.push(`${message.line ?? 0} fatal: ${message.message}`);
-    } else if (typeof message.ruleId === 'string') {
-      findings.push(`${message.line ?? 0} ${message.ruleId}`);
-    }
-  }
-  return findings;
-}
-
-function formatCheckedFindings(messages: readonly LintMessage[]): string[] {
-  const findings: string[] = [];
-  for (const message of messages) {
-    if (message.fatal === true) {
-      findings.push(`${message.line ?? 0} fatal: ${message.message}`);
-    } else if (typeof message.ruleId === 'string' && CHECKED_RULES.has(message.ruleId)) {
-      findings.push(`${message.line ?? 0} ${message.ruleId}`);
-    }
-  }
-  return findings;
-}
-
-function assertBad(label: string, filename: string, source: string, expected: readonly string[]): void {
-  const run = lintStdin(filename, source);
-  if (typeof run === 'string') {
-    failures += 1;
-    console.error(`FAIL ${label} (bad, ${filename})\n  ${run}`);
-    return;
-  }
-  const actual = formatRuleFindings(run.messages);
-  if (run.status !== 1 || JSON.stringify(actual) !== JSON.stringify(expected)) {
-    failures += 1;
-    console.error(
-      `FAIL ${label} (bad, ${filename})\n  exit:     ${run.status} (expected 1)\n  expected: ${JSON.stringify(expected)}\n  actual:   ${JSON.stringify(actual)}`,
-    );
-  }
-}
-
-function assertNoCheckedRules(label: string, filename: string, source: string): void {
-  const run = lintStdin(filename, source);
-  if (typeof run === 'string') {
-    failures += 1;
-    console.error(`FAIL ${label} (${filename})\n  ${run}`);
-    return;
-  }
-  const actual = formatCheckedFindings(run.messages);
-  if (run.status !== 0 || actual.length > 0) {
-    failures += 1;
-    console.error(
-      `FAIL ${label} (${filename})\n  exit:     ${run.status} (expected 0)\n  expected: []\n  actual:   ${JSON.stringify(actual)}`,
-    );
-  }
-}
-
-const ruleFixtures = [
+const ruleFixtures: readonly RuleFixture[] = [
   {
-    name: 'no-unsafe-type-assertion',
+    name: 'NO-UNSAFE-TYPE-ASSERTION (unknown -> string)',
+    filename: 'src/unsafe-assert.ts',
     bad: 'const x: unknown = 1; export const y = x as string;\n',
-    expected: ['1 @typescript-eslint/no-unsafe-type-assertion'],
+    expectedRule: 'NO-UNSAFE-TYPE-ASSERTION',
     clean: 'export const y = 1 as number;\n',
   },
   {
-    name: 'consistent-type-assertions (angle-bracket)',
+    name: 'CONSISTENT-TYPE-ASSERTIONS (angle-bracket)',
+    filename: 'src/angle-assert.ts',
     bad: 'export const y = <number>1;\n',
-    expected: ['1 @typescript-eslint/consistent-type-assertions'],
+    expectedRule: 'CONSISTENT-TYPE-ASSERTIONS',
     clean: 'export const y = 1 as number;\n',
   },
   {
-    name: 'consistent-type-assertions (object-literal)',
+    name: 'CONSISTENT-TYPE-ASSERTIONS (object-literal)',
+    filename: 'src/obj-assert.ts',
     bad: 'export const o = { a: 1 } as { a: number };\n',
-    expected: ['1 @typescript-eslint/consistent-type-assertions'],
+    expectedRule: 'CONSISTENT-TYPE-ASSERTIONS',
     clean: 'export const o: { a: number } = { a: 1 };\n',
   },
   {
-    name: 'no-explicit-any',
+    name: 'NO-EXPLICIT-ANY',
+    filename: 'src/explicit-any.ts',
     bad: 'export const value: any = 1;\n',
-    expected: ['1 @typescript-eslint/no-explicit-any'],
-    clean: 'export const value: unknown = 1;\n',
+    expectedRule: 'NO-EXPLICIT-ANY',
+    clean: 'export const value: number = 1;\n',
   },
   {
-    name: 'no-non-null-assertion',
+    name: 'NO-NON-NULL-ASSERTION',
+    filename: 'src/non-null.ts',
     bad: 'export function first(xs: string[]): string { return xs[0]!; }\n',
-    expected: ['1 @typescript-eslint/no-non-null-assertion'],
+    expectedRule: 'NO-NON-NULL-ASSERTION',
     clean: 'export function first(xs: string[]): string { return xs[0] ?? ""; }\n',
   },
   {
-    name: 'prefer-template',
-    bad: 'export function greet(name: string): string { return "hi " + name; }\n',
-    expected: ['1 prefer-template'],
-    // eslint-disable-next-line no-template-curly-in-string -- fixture asserts literal template source text
-    clean: 'export function greet(name: string): string { return `hi ${name}`; }\n',
+    name: 'NO-ANY-OR-UNKNOWN-BAG (Record<string, unknown>)',
+    filename: 'src/open-bag-record.ts',
+    bad: 'export type Bag = Record<string, unknown>;\n',
+    expectedRule: 'NO-ANY-OR-UNKNOWN-BAG',
+    clean: 'export interface ClosedBag { readonly id: string; }\n',
   },
   {
-    name: 'no-param-reassign',
-    bad: 'export function inc(x: number): number { x = x + 1; return x; }\n',
-    expected: ['1 no-param-reassign'],
-    clean: 'export function inc(x: number): number { const next = x + 1; return next; }\n',
+    name: 'NO-ANY-OR-UNKNOWN-BAG (open index signature)',
+    filename: 'src/open-bag-index.ts',
+    bad: 'export interface OpenMap { [k: string]: unknown; }\n',
+    expectedRule: 'NO-ANY-OR-UNKNOWN-BAG',
+    clean: 'export interface ClosedMap { readonly name: string; }\n',
   },
   {
-    name: 'no-else-return',
-    bad: 'export function sign(x: number): number { if (x > 0) { return 1; } else { return -1; } }\n',
-    expected: ['1 no-else-return'],
-    clean: 'export function sign(x: number): number { if (x > 0) { return 1; } return -1; }\n',
+    name: 'NO-ANY-OR-UNKNOWN-BAG (Map<string, unknown>)',
+    filename: 'src/open-bag-map.ts',
+    bad: 'export const bag: Map<string, unknown> = new Map();\n',
+    expectedRule: 'NO-ANY-OR-UNKNOWN-BAG',
+    clean: 'export const bag: Map<string, number> = new Map();\n',
   },
   {
-    name: 'one-var',
-    bad: 'export function pair(): number { const a = 1, b = 2; return a + b; }\n',
-    expected: ['1 one-var'],
-    clean: 'export function pair(): number { const a = 1; const b = 2; return a + b; }\n',
+    name: 'NO-HANDROLLED-TYPEGUARD (x is T predicate)',
+    filename: 'src/handrolled-predicate.ts',
+    bad: 'export function checkUser(x: unknown): x is { name: string } { return typeof x === "string"; }\n',
+    expectedRule: 'NO-HANDROLLED-TYPEGUARD',
+    clean: 'export function checkName(x: string): boolean { return x.length > 0; }\n',
   },
   {
-    name: 'no-restricted-globals (Number namespace)',
+    name: 'NO-HANDROLLED-TYPEGUARD (isRecord helper)',
+    filename: 'src/handrolled-isrecord.ts',
+    bad: 'export function isRecord(x: unknown): boolean { return Boolean(x); }\n',
+    expectedRule: 'NO-HANDROLLED-TYPEGUARD',
+    clean: 'export function isNonEmpty(x: string): boolean { return x.length > 0; }\n',
+  },
+  {
+    name: 'NO-HANDROLLED-TYPEGUARD (typeof object && !== null probe)',
+    filename: 'src/handrolled-probe.ts',
+    bad: 'export function probe(x: unknown): boolean { return typeof x === "object" && x !== null; }\n',
+    expectedRule: 'NO-HANDROLLED-TYPEGUARD',
+    clean: 'export function probe(x: string | null): boolean { return x !== null; }\n',
+  },
+  {
+    name: 'NO-TYPIA-ON-OPEN-BAG (typia.is<Record<string, unknown>>)',
+    filename: 'src/typia-open-bag.ts',
+    bad: 'import typia from "typia";\nexport const check = typia.createIs<Record<string, unknown>>();\n',
+    expectedRule: 'NO-TYPIA-ON-OPEN-BAG',
+    clean:
+      'import typia from "typia";\nexport interface Payload { readonly ok: boolean; }\nexport const check = typia.createIs<Payload>();\n',
+  },
+  {
+    name: 'NO-TYPIA-ON-OPEN-BAG (nested unknown property)',
+    filename: 'src/typia-nested-unknown.ts',
+    bad: 'import typia from "typia";\ninterface Envelope { readonly data: unknown; }\nexport const check = typia.createValidate<Envelope>();\n',
+    expectedRule: 'NO-TYPIA-ON-OPEN-BAG',
+    clean:
+      'import typia from "typia";\ninterface Envelope { readonly data: string; }\nexport const check = typia.createValidate<Envelope>();\n',
+  },
+  {
+    name: 'NO-TIMER-TEST-WAITS (setTimeout in *.test.ts)',
+    filename: 'src/sample.test.ts',
+    bad: 'export async function wait(): Promise<void> { await new Promise((r) => setTimeout(r, 10)); }\n',
+    expectedRule: 'NO-TIMER-TEST-WAITS',
+    clean: 'export async function wait(ready: Promise<void>): Promise<void> { await ready; }\n',
+  },
+  {
+    name: 'NO-TIMER-TEST-WAITS (wall-clock perf bound in *.test.ts)',
+    filename: 'src/perf.test.ts',
+    bad: 'declare function expect(v: number): { toBeLessThan(n: number): void };\nexport function bench(elapsed: number): void { expect(elapsed).toBeLessThan(50); }\n',
+    expectedRule: 'NO-TIMER-TEST-WAITS',
+    clean:
+      'declare function expect(v: number): { toBeLessThan(n: number): void };\nexport function bench(ops: number): void { expect(ops).toBeLessThan(50); }\n',
+  },
+  {
+    name: 'HTS-UNBRANDED-BOUNDARY (bare port: number)',
+    filename: 'src/unbranded-port.ts',
+    bad: 'export function listen(port: number): number { return port; }\n',
+    expectedRule: 'HTS-UNBRANDED-BOUNDARY',
+    clean:
+      'type NetworkPort = number & { readonly __brand: "NetworkPort" };\nexport function listen(port: NetworkPort): NetworkPort { return port; }\n',
+  },
+  {
+    name: 'NO-RESTRICTED-GLOBALS (isNaN)',
+    filename: 'src/restricted-global.ts',
     bad: 'export function check(x: number): boolean { return isNaN(x); }\n',
-    expected: ['1 no-restricted-globals'],
+    expectedRule: 'NO-RESTRICTED-GLOBALS',
     clean: 'export function check(x: number): boolean { return Number.isNaN(x); }\n',
   },
-] as const;
+  {
+    name: 'NO-FLOATING-PROMISE',
+    filename: 'src/floating-promise.ts',
+    bad: 'async function work(): Promise<void> {}\nexport function start(): void { work(); }\n',
+    expectedRule: 'NO-FLOATING-PROMISE',
+    clean: 'async function work(): Promise<void> {}\nexport async function start(): Promise<void> { await work(); }\n',
+  },
+];
 
-const scopedPaths = [
-  { scope: 'packages', filename: 'packages/4-devtools/cli/src/lint-rules-fixture.ts' },
-  { scope: 'tooling', filename: 'tooling/checks/lint-rules-fixture.ts' },
-] as const;
+try {
+  writeFileSync(
+    join(root, 'tsconfig.json'),
+    JSON.stringify({
+      compilerOptions: {
+        strict: true,
+        noEmit: true,
+        target: 'ES2022',
+        module: 'Preserve',
+        moduleResolution: 'Bundler',
+        skipLibCheck: true,
+        typeRoots: [join(workspace, 'node_modules/@types')],
+        paths: {
+          typia: [join(workspace, 'node_modules/typia/lib/index.d.ts')],
+        },
+      },
+      include: ['src/**/*.ts'],
+    }),
+  );
 
-const cases: FixtureCase[] = scopedPaths.flatMap(({ scope, filename }) =>
-  ruleFixtures.map((fixture) => ({
-    label: `${scope}: ${fixture.name}`,
-    filename,
-    bad: fixture.bad,
-    expected: fixture.expected,
-    clean: fixture.clean,
-  })),
-);
+  for (const fixture of ruleFixtures) {
+    const abs = join(root, fixture.filename);
+    mkdirSync(dirname(abs), { recursive: true });
 
-for (const fixture of cases) {
-  assertBad(fixture.label, fixture.filename, fixture.bad, fixture.expected);
-  assertNoCheckedRules(`${fixture.label} (clean)`, fixture.filename, fixture.clean);
+    writeFileSync(abs, fixture.bad);
+    const badFindings = lintFilesWithTypedAst(root, [fixture.filename], {
+      antiSlop: 'all',
+      checkUnboundedWaits: false,
+      checkUnbrandedBoundaries: true,
+    });
+    if (!badFindings.some((f) => f.rule === fixture.expectedRule)) {
+      failures += 1;
+      console.error(
+        `FAIL ${fixture.name} (bad)\n  expected rule: ${fixture.expectedRule}\n  actual: ${JSON.stringify(badFindings)}`,
+      );
+    }
+
+    writeFileSync(abs, fixture.clean);
+    const cleanFindings = lintFilesWithTypedAst(root, [fixture.filename], {
+      antiSlop: 'all',
+      checkUnboundedWaits: false,
+      checkUnbrandedBoundaries: true,
+    });
+    if (cleanFindings.length > 0) {
+      failures += 1;
+      console.error(`FAIL ${fixture.name} (clean)\n  expected: []\n  actual: ${JSON.stringify(cleanFindings)}`);
+    }
+  }
+} finally {
+  rmSync(root, { recursive: true, force: true });
 }
-
-const unscopedSource = [
-  'const x: unknown = 1;',
-  'export const a = x as string;',
-  'export const b = <number>1;',
-  'export const c = { a: 1 } as { a: number };',
-  '',
-].join('\n');
-assertNoCheckedRules('outside every config block', 'packages/4-devtools/cli/lint-rules-fixture.ts', unscopedSource);
 
 if (failures > 0) {
   console.error(`lint-rules fixtures: ${failures} failed`);
   process.exit(1);
 }
-console.log('lint-rules fixtures: every kept rule fired, every clean twin and unscoped path passed');
+console.log(
+  `lint-rules fixtures: all ${ruleFixtures.length} typed-AST rules fired on bad source and passed clean twins`,
+);

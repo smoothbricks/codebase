@@ -12,7 +12,6 @@
     "node": ">=26.0.0"
   },
   "devDependencies": {
-    "@nx/eslint": "24.1.1",
     "@nx/expo": "24.1.1",
     "@nx/js": "24.1.1",
     "@smoothbricks/nx-plugin": "workspace:*",
@@ -21,12 +20,7 @@
     "@swc/helpers": "0.5.24",
     "@types/bun": "1.4.5",
     "@types/node": "catalog:",
-    "@typescript-eslint/eslint-plugin": "^8.75.0",
-    "@typescript-eslint/parser": "^8.75.0",
     "@typescript/native": "npm:typescript@^7.0.2",
-    "astro-eslint-parser": "^1.2.2",
-    "eslint": "^10.16.0",
-    "eslint-stdout": "workspace:*",
     "jiti": "^2.7.0",
     "mitata": "^1.0.34",
     "npm-packlist": "11.3.2",
@@ -34,7 +28,6 @@
     "tslib": "^2.9.1",
     "ttsc": "0.39.3",
     "typescript": "^6.0.3",
-    "typescript-eslint": "^8.75.0",
     "typia": "15.5.0",
     "verdaccio": "6.8.0"
   },
@@ -186,6 +179,7 @@
         "inputs": [
           "{workspaceRoot}/tooling/checks/no-unbounded-wait.ts",
           "{workspaceRoot}/tooling/checks/no-unbounded-wait.fixtures.ts",
+          "{workspaceRoot}/packages/4-devtools/cli/src/lint/unbounded-wait.ts",
           "{workspaceRoot}/packages/2-storage/lmao/src/lib/errors/Deadline.ts",
           "{workspaceRoot}/packages/2-storage/lmao/src/lib/result.ts",
           "{workspaceRoot}/bun.lock",
@@ -202,15 +196,11 @@
         "cache": true,
         "inputs": [
           "{workspaceRoot}/tooling/checks/lint-rules.fixtures.ts",
+          "{workspaceRoot}/packages/4-devtools/cli/src/lint/**/*.ts",
           "{workspaceRoot}/packages/1-base/validation/src/bun/preload.ts",
-          "{workspaceRoot}/eslint.config.ts",
-          "{workspaceRoot}/tooling/checks/no-unbounded-wait.ts",
           "{workspaceRoot}/tsconfig*.json",
           "{workspaceRoot}/packages/4-devtools/cli/tsconfig*.json",
           "{workspaceRoot}/tooling/tsconfig*.json",
-          {
-            "env": "SMOO_LINT_BUN"
-          },
           "{workspaceRoot}/bun.lock"
         ],
         "options": {

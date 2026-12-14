@@ -1,13 +1,6 @@
 # git-format-staged configuration for SmoothBricks-style monorepos
 
 formatters:
-  # ESLint for Astro files (run first as it only handles .astro files)
-  eslint:
-    command: "eslint-stdout '{}'"
-    patterns:
-      - '*.astro'
-      - '!.*' # Exclude hidden files
-
   # tidy for JS/TS, JSON, HTML, CSS, GraphQL, Markdown, YAML, Vue, Handlebars.
   # smoo's managed-file and JSON writers run this exact command (tidyHookArguments), so every
   # file they write is a fixed point of the hook; a test pins the two together.

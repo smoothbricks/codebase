@@ -128,7 +128,9 @@ async function validateAttw(root: string, pkg: PackageInfo, packed: { path: stri
   if (!isAttwAnalysis(analysis) || analysis.types === false) {
     return 0;
   }
-  const problems = (analysis.problems ?? []).filter(isReportedAttwProblem);
+  const problems = (analysis.problems ?? []).filter(
+    (problem) => isAttwProblem(problem) && isReportedAttwProblem(problem),
+  );
   if (problems.length === 0) {
     return 0;
   }
@@ -145,8 +147,8 @@ interface AttwCore {
 }
 
 interface AttwAnalysis {
-  types?: unknown;
-  problems?: unknown[];
+  types?: boolean | object;
+  problems?: AttwProblem[];
 }
 
 interface AttwProblem {
@@ -155,23 +157,17 @@ interface AttwProblem {
   entrypoint?: string;
 }
 
-interface AttwCoreExport {
-  Package?: unknown;
-  checkPackage?: unknown;
-}
-
 const isAttwAnalysis = typia.createIs<AttwAnalysis>();
 const isAttwProblem = typia.createIs<AttwProblem>();
-const isAttwCoreExport = typia.createIs<AttwCoreExport>();
 
 async function loadAttwCore(): Promise<AttwCore> {
   const packageJson = fileURLToPath(import.meta.resolve('@arethetypeswrong/core/package.json'));
   const core: unknown = await import(pathToFileURL(join(dirname(packageJson), 'dist', 'index.js')).href);
-  if (!isAttwCoreExport(core)) {
+  if (core === null || core === undefined) {
     throw new Error('@arethetypeswrong/core does not expose the expected API');
   }
-  const PackageConstructor = core.Package;
-  const checkPackage = core.checkPackage;
+  const PackageConstructor: unknown = Reflect.get(core, 'Package');
+  const checkPackage: unknown = Reflect.get(core, 'checkPackage');
   if (typeof PackageConstructor !== 'function' || typeof checkPackage !== 'function') {
     throw new Error('@arethetypeswrong/core does not expose the expected API');
   }
@@ -232,10 +228,7 @@ function readJsonFile(path: string): PackageJson {
   return parsed;
 }
 
-function isReportedAttwProblem(problem: unknown): problem is AttwProblem {
-  if (!isAttwProblem(problem)) {
-    return false;
-  }
+function isReportedAttwProblem(problem: AttwProblem): boolean {
   const flag = attwProblemFlag(problem.kind);
   if (flag === 'cjs-resolves-to-esm') {
     return false;

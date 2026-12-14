@@ -75,14 +75,6 @@ const rootDevDependencies: RequiredDependency[] = [
     prefix: '^',
     useWorkspaceRangeInCodebase: true,
   },
-  { name: 'eslint', fallbackVersion: '^10.15.0', minimumVersion: '10.15.0', prefix: '^' },
-  {
-    name: 'eslint-stdout',
-    fallbackVersion: '^1.1.1',
-    minimumVersion: '1.1.1',
-    prefix: '^',
-    useWorkspaceRangeInCodebase: true,
-  },
   { name: 'nx', fallbackVersion: '24.1.1', minimumVersion: '24.0.0' },
   // ttsc participates in cache keys and vendors the Go SDK that
   // `smoo monorepo check` matches against devenv's pinned Go, so it is an exact

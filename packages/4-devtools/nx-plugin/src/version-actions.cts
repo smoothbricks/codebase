@@ -21,6 +21,7 @@ type SmoothbricksVersionActionsClass = JsVersionActionsClass & {
   ): ProjectGraphDependency[];
 };
 
+// smoo-lint-ignore NO-UNSAFE-TYPE-ASSERTION -- CJS require() of @nx/js version-actions returns any
 const nxJsVersionActions = require('@nx/js/src/release/version-actions') as JsVersionActionsClass & {
   default?: JsVersionActionsClass;
 };

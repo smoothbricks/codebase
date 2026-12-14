@@ -17,7 +17,14 @@ import { assertNoConflictMarkers } from '../lib/conflict-markers.js';
 import { withDevenvEnv } from '../lib/devenv.js';
 import { parsePackageJsonText } from '../lib/json.js';
 import { describeRemoteHttpTimeout, remoteChild, RemoteHttpTimeoutError, remoteRequest } from '../lib/remote-http.js';
-import { decode, run, runInteractiveCapturingStderr, runInteractiveStatus, runResult } from '../lib/run.js';
+import {
+  decode,
+  printCommandOutput,
+  run,
+  runInteractiveCapturingStderr,
+  runInteractiveStatus,
+  runResult,
+} from '../lib/run.js';
 import {
   getWorkspacePackages,
   listPublicReleasePackages,
@@ -573,7 +580,7 @@ export async function configureTrustedPublishers<Package extends ReleasePackageI
     const packageStates = await Promise.all(
       selectedPackages.map(async (pkg) => ((await shell.packageExists(pkg.name)) ? null : pkg.name)),
     );
-    const missingPackages = packageStates.filter((name): name is string => name !== null);
+    const missingPackages = packageStates.filter((name) => name !== null);
     if (missingPackages.length > 0) {
       throw new Error(
         'npm trusted publishing can only be configured after packages exist on the registry. ' +
@@ -1113,15 +1120,10 @@ async function previewNxVersion(root: string, run: NxVersionRun): Promise<Releas
       releasePreviewChangelogs.set(projectName, changelog.contents);
     }
     const packagesByProject = new Map(releasePackages(root).map((pkg) => [pkg.projectName, pkg]));
-    return Object.entries(result.projectsVersionData)
-      .map(([projectName, data]) => {
-        const pkg = packagesByProject.get(projectName);
-        if (!pkg || !data.newVersion) {
-          return null;
-        }
-        return { ...pkg, version: data.newVersion };
-      })
-      .filter((pkg): pkg is ReleasePackage => pkg !== null);
+    return Object.entries(result.projectsVersionData).flatMap(([projectName, data]) => {
+      const pkg = packagesByProject.get(projectName);
+      return pkg && data.newVersion ? [{ ...pkg, version: data.newVersion }] : [];
+    });
   });
 }
 
@@ -1175,7 +1177,7 @@ export async function releasePackagesAtRef<Package extends ReleasePackageInfo>(
   const packagesAtRef: Array<Package | null> = await Promise.all(
     packages.map((pkg) => releasePackageAtRef(root, pkg, ref)),
   );
-  const presentPackages = packagesAtRef.filter((pkg): pkg is Package => pkg !== null);
+  const presentPackages = packagesAtRef.flatMap((pkg) => (pkg === null ? [] : [pkg]));
   const tags = new Set(await gitTagsAtRef(root, ref));
   const taggedPackages = presentPackages.filter((pkg) => tags.has(releaseTag(pkg)));
   if (taggedPackages.length > 0) {
@@ -1787,9 +1789,10 @@ async function buildReleaseCandidate(root: string, packages: ReleasePackage[]): 
 }
 
 async function listMissingGithubReleasePackages(root: string, packages: ReleasePackage[]): Promise<ReleasePackage[]> {
-  return (
-    await Promise.all(packages.map(async (pkg) => ((await githubReleaseExists(root, releaseTag(pkg))) ? null : pkg)))
-  ).filter((pkg): pkg is ReleasePackage => pkg !== null);
+  const results = await Promise.all(
+    packages.map(async (pkg) => ((await githubReleaseExists(root, releaseTag(pkg))) ? null : pkg)),
+  );
+  return results.flatMap((pkg) => (pkg === null ? [] : [pkg]));
 }
 
 async function createGithubRelease(root: string, pkg: ReleasePackage, dryRun: boolean): Promise<string | null> {

@@ -22,8 +22,6 @@ const registryVersions: Record<string, string[]> = {
   '@nx/js': ['24.1.1'],
   '@smoothbricks/cli': ['0.10.3', '0.10.4'],
   '@smoothbricks/nx-plugin': ['0.3.0'],
-  eslint: ['10.15.0'],
-  'eslint-stdout': ['1.1.1', '1.1.2'],
   nx: ['24.1.1'],
   ttsc: ['0.25.0'],
   typescript: ['6.0.3'],
@@ -86,7 +84,6 @@ describe('tool configuration validation', () => {
       const devenv = await readFile(join(root, 'tooling/direnv/devenv.nix'), 'utf8');
       expect(rootPackage.devDependencies['@smoothbricks/cli']).toBeUndefined();
       expect(rootPackage.devDependencies['@smoothbricks/nx-plugin']).toBe('workspace:*');
-      expect(rootPackage.devDependencies['eslint-stdout']).toBe('workspace:*');
       expect(rootPackage.devDependencies.nx).toBe('24.1.1');
       expect(rootPackage.devDependencies.ttsc).toBe('9.9.9');
       expect(rootPackage.devDependencies.typescript).toBe('^6.0.3');
@@ -291,8 +288,6 @@ ${extra}  ];
           '@nx/js': '24.1.1',
           '@smoothbricks/nx-plugin': '^0.4.0',
           '@types/bun': '1.3.99',
-          eslint: '^10.15.0',
-          'eslint-stdout': await currentEslintStdoutRange(),
           nx: '24.1.0',
           ttsc: '0.25.0',
           typescript: '^6.0.0',
@@ -352,8 +347,6 @@ ${extra}  ];
           '@nx/js': '24.1.1',
           '@smoothbricks/nx-plugin': '^0.4.0',
           '@types/bun': '1.3.99',
-          eslint: '^10.15.0',
-          'eslint-stdout': await currentEslintStdoutRange(),
           nx: '24.1.0',
           ttsc: managedTtscPatch.version,
           typescript: '^6.0.0',
@@ -416,14 +409,12 @@ ${extra}  ];
         private: true,
         workspaces: {
           packages: ['packages/*', 'tooling'],
-          // nx is below the 24.0.0 minimum, eslint has no entry: both fail, and both are repaired here.
-          catalog: { nx: '23.2.1', ttsc: '0.25.0', typescript: '^6.0.0' },
+          // nx is below the 24.0.0 minimum, typescript has no entry: both fail, and both are repaired here.
+          catalog: { nx: '23.2.1', ttsc: '0.25.0' },
         },
         devDependencies: {
           '@nx/js': '24.1.1',
           '@smoothbricks/nx-plugin': '^0.4.0',
-          eslint: 'catalog:',
-          'eslint-stdout': await currentEslintStdoutRange(),
           nx: 'catalog:',
           ttsc: 'catalog:',
           typescript: 'catalog:',
@@ -449,13 +440,12 @@ ${extra}  ];
       const rootPackage = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
       expect(rootPackage.devDependencies).toMatchObject({
         nx: 'catalog:',
-        eslint: 'catalog:',
         ttsc: 'catalog:',
         typescript: 'catalog:',
       });
       expect(rootPackage.workspaces).toEqual({
         packages: ['packages/*', 'tooling'],
-        catalog: { nx: '24.1.1', eslint: '^10.15.0', ttsc: '0.25.0', typescript: '^6.0.0' },
+        catalog: { nx: '24.1.1', ttsc: '0.25.0', typescript: '^6.0.3' },
       });
     } finally {
       await rm(root, { recursive: true, force: true });
@@ -551,7 +541,7 @@ ${extra}  ];
     }
   });
 
-  it('uses published smoo and eslint formatter ranges in user repos', async () => {
+  it('uses published smoo ranges in user repos', async () => {
     const root = await mkdtemp(join(tmpdir(), 'smoo-tool-validation-'));
     try {
       await writeJson(join(root, 'package.json'), {
@@ -561,7 +551,6 @@ ${extra}  ];
         workspaces: ['packages/*', 'tooling'],
         devDependencies: {
           '@nx/js': '24.1.1',
-          eslint: '^10.15.0',
           nx: '24.1.0',
           ttsc: '0.25.0',
           typescript: '^6.0.0',
@@ -574,7 +563,6 @@ ${extra}  ];
 
       const rootPackage = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
       const toolingPackage = JSON.parse(await readFile(join(root, 'tooling/package.json'), 'utf8'));
-      expect(rootPackage.devDependencies['eslint-stdout']).toBe(await currentEslintStdoutRange());
       expect(rootPackage.devDependencies['@smoothbricks/nx-plugin']).toBe(await currentNxPluginRange());
       expect(rootPackage.devDependencies['@typescript/native']).toBe('npm:typescript@^7.0.2');
       expect(rootPackage.patchedDependencies?.['ttsc@0.19.3']).toBeUndefined();
@@ -771,11 +759,6 @@ async function currentCliRange(): Promise<string> {
   return `^${registryLatestTags['@smoothbricks/cli']}`;
 }
 
-async function currentEslintStdoutRange(): Promise<string> {
-  const pkg = JSON.parse(await readFile(new URL('../../../eslint-stdout/package.json', import.meta.url), 'utf8'));
-  return `^${latestPatchVersion('eslint-stdout', pkg.version) ?? pkg.version}`;
-}
-
 const mockRegistryFetch = Object.assign(
   (input: string | URL | Request): Promise<Response> => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
@@ -800,18 +783,6 @@ const mockRegistryFetch = Object.assign(
   },
   { preconnect: realFetch.preconnect },
 ) satisfies typeof fetch;
-
-function latestPatchVersion(packageName: string, version: string): string | null {
-  const [major, minor] = version.split('.');
-  if (!major || !minor) {
-    return null;
-  }
-  return (
-    (registryVersions[packageName] ?? [])
-      .filter((candidate) => candidate.startsWith(`${major}.${minor}.`))
-      .sort((left, right) => compareDotVersions(right, left))[0] ?? null
-  );
-}
 
 function compareDotVersions(left: string, right: string): number {
   const leftParts = left.split('.').map(Number);

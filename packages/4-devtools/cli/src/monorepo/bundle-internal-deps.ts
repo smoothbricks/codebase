@@ -207,7 +207,7 @@ function leafSubpathTargets(pkg: PackageInfo): Map<string, SubpathTarget> {
   const exportsField = pkg.json.exports;
   if (typeof exportsField === 'string') {
     targets.set('.', { js: exportsField, types: pkg.json.types });
-  } else if (exportsField !== null && exportsField !== undefined && typeof exportsField === 'object') {
+  } else if (exportsField !== null && exportsField !== undefined) {
     const entries = Object.entries(exportsField);
     if (entries.some(([key]) => key.startsWith('.'))) {
       for (const [subpath, entry] of entries) {
@@ -225,9 +225,6 @@ function leafSubpathTargets(pkg: PackageInfo): Map<string, SubpathTarget> {
         targets.set('.', { js, types });
       }
     }
-  }
-  if (targets.size === 0 && typeof pkg.json.main === 'string') {
-    targets.set('.', { js: pkg.json.main, types: pkg.json.types });
   }
   return targets;
 }

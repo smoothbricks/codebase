@@ -104,7 +104,7 @@ export function stagedDeletedPublicPackages(root: string): string[] {
   const manifests = (deleted.stdout ?? '')
     .split('\n')
     .map((line) => line.trim())
-    .filter((line) => /^packages\/[^/]+\/package\.json$/.test(line));
+    .filter((line) => /^packages\/(?:[^/]+\/){1,2}package\.json$/.test(line));
   const names: string[] = [];
   for (const manifest of manifests) {
     // The manifest is gone from the worktree, so its tags are only readable at HEAD.
