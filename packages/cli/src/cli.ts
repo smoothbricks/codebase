@@ -259,6 +259,19 @@ function buildProgram(): Command {
         await setupTestTracing(await findRepoRoot(), options);
       },
     );
+
+  monorepo
+    .command('merge-driver <kind> <base> <ours> <theirs> [pathname]')
+    .description('Structural 3-way git merge driver for Cargo.toml, JSON manifests, and barrel index.ts files')
+    .action(async (kind: string, base: string, ours: string, theirs: string) => {
+      const { isMergeDriverKind, MERGE_DRIVER_KINDS, runMergeDriver } = await import('./monorepo/merge-driver.js');
+      if (!isMergeDriverKind(kind)) {
+        throw new InvalidArgumentError(
+          `Unsupported merge driver kind "${kind}"; expected one of: ${MERGE_DRIVER_KINDS.join(', ')}`,
+        );
+      }
+      process.exitCode = runMergeDriver(kind, base, ours, theirs);
+    });
   // `smoo g` / `smoo generate` — subcommands are driven by the variant
   // registry in src/generate/index.ts. To add a new variant, add an entry
   // there; the CLI wiring below picks it up automatically.

@@ -1670,6 +1670,16 @@ async function keepRepositoryConfig(root: string): Promise<void> {
     // (merge=smoo-newer-pins); implemented in tooling/direnv/merge-newer-pins.sh.
     { key: 'merge.smoo-newer-pins.name', value: 'keep the newer devenv/nvfetcher runtime pins' },
     { key: 'merge.smoo-newer-pins.driver', value: 'bash tooling/direnv/merge-newer-pins.sh %O %A %B %P' },
+
+    { key: 'merge.smoo-cargo-toml.name', value: 'Structural 3-way merge for Cargo.toml manifests' },
+    { key: 'merge.smoo-cargo-toml.driver', value: 'smoo monorepo merge-driver cargo-toml %O %A %B %P' },
+    {
+      key: 'merge.smoo-json-manifest.name',
+      value: 'Structural 3-way merge for package.json and tsconfig*.json manifests',
+    },
+    { key: 'merge.smoo-json-manifest.driver', value: 'smoo monorepo merge-driver json-manifest %O %A %B %P' },
+    { key: 'merge.smoo-barrel-index.name', value: 'Structural 3-way merge for TypeScript barrel index.ts files' },
+    { key: 'merge.smoo-barrel-index.driver', value: 'smoo monorepo merge-driver barrel-index %O %A %B %P' },
   ];
   const keys = `^(${settings.map((setting) => setting.key.replaceAll('.', '\\.')).join('|')})$`;
   const read = await $`git config --file ${configFile} --get-regexp ${keys}`.cwd(outside).quiet().nothrow();

@@ -6,3 +6,11 @@
 tooling/direnv/nixpkgs-overlay/_sources/generated.json  merge=smoo-newer-pins
 tooling/direnv/nixpkgs-overlay/_sources/generated.nix   merge=smoo-newer-pins
 tooling/direnv/devenv.lock                              merge=smoo-newer-pins
+
+# Structural 3-way merge drivers for workspace manifests and barrel files.
+# Drivers are defined in tooling/workspace.gitconfig and installed by `smoo`
+# devenv setup, implemented by `smoo monorepo merge-driver`.
+Cargo.toml                                              merge=smoo-cargo-toml
+package.json                                            merge=smoo-json-manifest
+tsconfig*.json                                          merge=smoo-json-manifest
+index.ts                                                merge=smoo-barrel-index

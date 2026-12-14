@@ -36,3 +36,15 @@
 	publicDenylist = "(?<![A-Za-z0-9])train[-_ ]?[0-9]"
 	# A path into the developer's Dev directory, spelled from the home directory with a tilde or HOME.
 	publicDenylist = "(?:~|[$]HOME|[$][{]HOME[}])/Dev(?![A-Za-z0-9_])"
+	
+[merge "smoo-cargo-toml"]
+	name = Structural 3-way merge for Cargo.toml manifests
+	driver = smoo monorepo merge-driver cargo-toml %O %A %B %P
+
+[merge "smoo-json-manifest"]
+	name = Structural 3-way merge for package.json and tsconfig*.json manifests
+	driver = smoo monorepo merge-driver json-manifest %O %A %B %P
+
+[merge "smoo-barrel-index"]
+	name = Structural 3-way merge for TypeScript barrel index.ts files
+	driver = smoo monorepo merge-driver barrel-index %O %A %B %P

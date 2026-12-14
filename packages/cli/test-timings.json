@@ -78,6 +78,8 @@
     "src/release/__tests__/core-properties.test.ts": 17,
     "src/monorepo/consumed-scope.test.ts": 16,
     "src/monorepo/public-denylist-parsers.test.ts": 15,
+
+    "src/monorepo/merge-driver.test.ts": 15,
     "src/wrangler/stage-records.test.ts": 15,
     "src/monorepo/cargo-fetch-bound.property.test.ts": 14,
     "src/wrangler/cloudflare.test.ts": 14,
