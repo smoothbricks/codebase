@@ -35,7 +35,9 @@ use cowshed_gateway_types::WorkspaceEndpoint;
 #[cfg(test)]
 use cowshed_linux_sandbox::mounts;
 use cowshed_linux_sandbox::profile::{self, Access, ExecAuthority, Profile, Rule, Scope};
-use cowshed_linux_sandbox::{Parameters, VERB as LAUNCHER_VERB, launcher};
+use cowshed_linux_sandbox::{
+    DEFAULT_PARAMETERS as LAUNCHER_PARAMETERS, VERB as LAUNCHER_VERB, launcher,
+};
 
 const _: () = assert!(
     cowshed_linux_sandbox::LINUX_CONNECTOR_PORT == cowshed_gateway_types::LINUX_CONNECTOR_PORT
@@ -462,10 +464,12 @@ pub(super) fn validate(policy: &ProfilePolicy<'_>) -> Result<(), SandboxError> {
     compile(policy, &MainSnapshotStore::Absent, false).map(drop)
 }
 
-const LAUNCHER_PARAMETERS: Parameters<'static> = Parameters {
-    build_volume: BUILD_VOLUME_PARAM,
-    scratch_dir: SCRATCH_DIR_PARAM,
-    scratch_parent: SCRATCH_PARENT_PARAM,
+const _: () = {
+    assert!(
+        LAUNCHER_PARAMETERS.build_volume.len() == BUILD_VOLUME_PARAM.len()
+            && LAUNCHER_PARAMETERS.scratch_dir.len() == SCRATCH_DIR_PARAM.len()
+            && LAUNCHER_PARAMETERS.scratch_parent.len() == SCRATCH_PARENT_PARAM.len()
+    );
 };
 
 pub(super) fn render(

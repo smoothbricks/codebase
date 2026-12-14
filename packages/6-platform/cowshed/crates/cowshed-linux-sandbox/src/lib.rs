@@ -6,8 +6,6 @@
 //! - [`failure`]: structured system-call failure diagnostics.
 //! - On Linux: `open_path` (musl-safe `O_PATH | O_CLOEXEC`), `landlock`, `mounts`,
 //!   `connector`, and `launcher`.
-//! - [`cowshed_linux_sandbox_dispatch`]: C-ABI entrypoint returning `-1` when argv is not a
-//!   launcher invocation (and always `-1` on non-Linux targets).
 
 #[cfg(target_os = "linux")]
 pub mod connector;
