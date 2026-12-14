@@ -1483,8 +1483,12 @@ async fn the_recorded_install_restart_never_cuts_a_turn_asked_after_its_read() {
 /// `program` behind a gate: this test process names the gate Cargo builds for this crate's tests
 /// (`cowshed-gateway-gate`), as a program that links cowshed-core and is not the cowshed binary.
 fn gated(program: &str) -> land_turn::GatedCommand {
-    land_turn::name_gate(Path::new(env!("CARGO_BIN_EXE_cowshed-gateway-gate")))
-        .expect("name the gate");
+    let gate = PathBuf::from(
+        std::env::var_os("CARGO_BIN_EXE_cowshed-gateway-gate").expect(
+            "cargo and nextest set CARGO_BIN_EXE_cowshed-gateway-gate for an integration test",
+        ),
+    );
+    land_turn::name_gate(&gate).expect("name the gate");
     land_turn::GatedCommand::new(program).expect("open the gate's pipes")
 }
 

@@ -1431,7 +1431,7 @@ async fn serve_fenced_read<R, W>(
     };
     let answered = write_response(&mut writer, &answer).await;
     let Some(fence) = fence else {
-        let _ = writer.shutdown().await;
+        drop(writer);
         return;
     };
     hold_fence(reader, writer, fence, answered.is_ok()).await;
@@ -1500,7 +1500,7 @@ async fn serve_waiting_fence<R, W>(
                 ..success()
             };
             let _ = write_response(&mut writer, &answer).await;
-            let _ = writer.shutdown().await;
+            drop(writer);
         }
         None => {
             let _ = write_response(&mut writer, &stopped()).await;
@@ -1512,12 +1512,8 @@ async fn serve_waiting_fence<R, W>(
 /// once it is lifted, so the install that reads that end knows no later ask meets the fence. An
 /// install whose answer was not `answered` is gone. A connection that is aborted, a drain's, lifts
 /// it as it goes.
-async fn hold_fence<R, W>(
-    mut reader: R,
-    mut writer: W,
-    fence: crate::land_turn::Fence,
-    answered: bool,
-) where
+async fn hold_fence<R, W>(mut reader: R, writer: W, fence: crate::land_turn::Fence, answered: bool)
+where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
@@ -1536,7 +1532,7 @@ async fn hold_fence<R, W>(
         }
     }
     fence.lift().await;
-    let _ = writer.shutdown().await;
+    drop(writer);
 }
 /// Hold one lease for this connection — a disk lease or a task unit — whose stake is `stake`:
 /// answer `queued` at once, the `granted` answer once the scheduler admits it, then hold until the
@@ -1871,7 +1867,7 @@ async fn serve_request<W>(
             }
         }
     }
-    let _ = writer.shutdown().await;
+    drop(writer);
 }
 
 /// The heartbeat of one control connection (05_gateway.md, "Deadlines"): every

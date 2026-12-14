@@ -2228,7 +2228,6 @@ async fn serve_numbered<R, W, F>(
                     format_bound(bound_ms)
                 ));
                 let _ = write(writer, &TurnAnswer::Expired { bound_ms }).await;
-                let _ = writer.shutdown().await;
                 return;
             }
             () = asker_gone.as_mut() => break,
@@ -2855,8 +2854,6 @@ mod tests {
             WaitResolution::Withdrawn { .. } => panic!("install was withdrawn instead of fenced"),
         }
 
-        let _ = cli_a_w.shutdown().await;
-        let _ = cli_b_w.shutdown().await;
         drop(lines_a);
         drop(lines_b);
         drop(cli_a_w);
@@ -2932,7 +2929,6 @@ mod tests {
             "refused bind must not bind the child pid: {snap:?}"
         );
 
-        let _ = cli_w.shutdown().await;
         drop(lines);
         drop(cli_w);
         let _ = child.start_kill();
@@ -3011,7 +3007,6 @@ mod tests {
             "ticket fenced mark must clear after unfence: {snap:?}"
         );
 
-        let _ = cli_w.shutdown().await;
         drop(lines);
         drop(cli_w);
         let _ = tokio::time::timeout(cowshed_os::test_backstop::NO_PROGRESS, task)
