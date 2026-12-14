@@ -326,7 +326,7 @@ describe('the per-user mount root the real-image fixtures keep their scratch tre
       if (platform === 'darwin' && typeof addon?.options?.command === 'string') {
         const writer = `packages/4-devtools/build-inputs/dist/bin/${platform}-${arch}/smoo-nx-build-inputs`;
         expect(addon.options.command, `${platform} ${arch}`).toContain(
-          `${writer.slice('packages/'.length)} --manifest-path`,
+          `${writer.slice('packages/4-devtools/'.length)} --manifest-path`,
         );
         const globs = (addon.inputs ?? []).flatMap((input) =>
           typeof input === 'object' && 'dependentTasksOutputFiles' in input ? [input.dependentTasksOutputFiles] : [],

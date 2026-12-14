@@ -520,6 +520,8 @@ mod tests {
     use super::super::tests::{config, grant, with_contribution};
     use super::super::{profile_policy, validate_sandbox_config};
     use super::*;
+    #[cfg(target_os = "linux")]
+    use cowshed_linux_sandbox::connector;
 
     fn compiled(config: &SandboxConfig, role: SandboxProfileRole) -> Profile {
         compile(

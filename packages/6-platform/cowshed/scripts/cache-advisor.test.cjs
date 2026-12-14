@@ -81,7 +81,7 @@ test(
       fs.mkdirSync(path.join(workspace, 'node_modules/@smoothbricks'), { recursive: true });
       fs.symlinkSync(path.join(repo, 'node_modules/nx'), path.join(workspace, 'node_modules/nx'));
       fs.symlinkSync(
-        path.join(repo, 'packages/nx-plugin'),
+        path.join(repo, 'packages/4-devtools/nx-plugin'),
         path.join(workspace, 'node_modules/@smoothbricks/nx-plugin'),
       );
       json(path.join(workspace, 'package.json'), { name: 'advisor-fixture', private: true });

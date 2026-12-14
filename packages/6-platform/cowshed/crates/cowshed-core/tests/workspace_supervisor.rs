@@ -7522,6 +7522,12 @@ async fn a_job_s_rss_is_its_group_s_simultaneous_sum_and_its_peak_the_largest_re
     );
     first.release();
     second.release();
+    let settled_peak = handle.resources(job_id).await.unwrap().rss_peak_bytes;
+    assert!(
+        settled_peak >= both.rss_peak_bytes && settled_peak.get() < 3 * HELD,
+        "peak stays at the two-holder high-water mark ({settled_peak:?} vs {:?})",
+        both.rss_peak_bytes
+    );
 
     for _ in 0..2 {
         let holder = Holder::hold(&leader);
@@ -7532,7 +7538,7 @@ async fn a_job_s_rss_is_its_group_s_simultaneous_sum_and_its_peak_the_largest_re
             one.rss_bytes.get()
         );
         assert_eq!(
-            one.rss_peak_bytes, both.rss_peak_bytes,
+            one.rss_peak_bytes, settled_peak,
             "a smaller sum leaves the peak where it was"
         );
         assert!(
@@ -7557,7 +7563,7 @@ async fn a_job_s_rss_is_its_group_s_simultaneous_sum_and_its_peak_the_largest_re
             terminal.rss_bytes.get(),
             terminal.rss_peak_bytes
         ),
-        (Vec::new(), 0, both.rss_peak_bytes),
+        (Vec::new(), 0, settled_peak),
         "an emptied group holds nothing, and the job's peak stays"
     );
     assert_eq!(

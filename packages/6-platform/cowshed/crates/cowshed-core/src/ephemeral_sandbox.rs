@@ -715,6 +715,8 @@ mod tests {
         let rendered = seatbelt_profile(config, SandboxProfileRole::ExecutedChild)
             .unwrap()
             .into_text();
+        #[cfg(not(target_os = "macos"))]
+        assert!(!rendered.is_empty());
         #[cfg(target_os = "macos")]
         {
             assert!(
