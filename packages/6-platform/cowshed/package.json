@@ -1,6 +1,6 @@
 {
   "name": "@smoothbricks/cowshed",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "type": "module",
   "sideEffects": false,
   "scripts": {
