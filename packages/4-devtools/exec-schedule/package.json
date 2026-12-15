@@ -1,0 +1,119 @@
+{
+  "name": "@smoothbricks/exec-schedule",
+  "version": "0.0.1-next.0",
+  "description": "Zero-dependency, Bend2-proven execution scheduling, memory admission, I/O staging, runner sizing, bounds, and Linux host resource readers.",
+  "type": "module",
+  "sideEffects": false,
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/smoothbricks/codebase.git",
+    "directory": "packages/4-devtools/exec-schedule"
+  },
+  "main": "./dist/index.js",
+  "module": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "scriptc": "./src/index.ts",
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    },
+    "./sizing-kernel": {
+      "scriptc": "./src/sizing-kernel.ts",
+      "types": "./dist/sizing-kernel.d.ts",
+      "import": "./dist/sizing-kernel.js",
+      "default": "./dist/sizing-kernel.js"
+    },
+    "./pool-kernel": {
+      "scriptc": "./src/pool-kernel.ts",
+      "types": "./dist/pool-kernel.d.ts",
+      "import": "./dist/pool-kernel.js",
+      "default": "./dist/pool-kernel.js"
+    },
+    "./admission": {
+      "scriptc": "./src/admission.ts",
+      "types": "./dist/admission.d.ts",
+      "import": "./dist/admission.js",
+      "default": "./dist/admission.js"
+    },
+    "./staging-gate": {
+      "scriptc": "./src/staging-gate.ts",
+      "types": "./dist/staging-gate.d.ts",
+      "import": "./dist/staging-gate.js",
+      "default": "./dist/staging-gate.js"
+    },
+    "./bounds": {
+      "scriptc": "./src/bounds.ts",
+      "types": "./dist/bounds.d.ts",
+      "import": "./dist/bounds.js",
+      "default": "./dist/bounds.js"
+    },
+    "./memory-retry": {
+      "scriptc": "./src/memory-retry.ts",
+      "types": "./dist/memory-retry.d.ts",
+      "import": "./dist/memory-retry.js",
+      "default": "./dist/memory-retry.js"
+    },
+    "./suite-minimum": {
+      "scriptc": "./src/suite-minimum.ts",
+      "types": "./dist/suite-minimum.d.ts",
+      "import": "./dist/suite-minimum.js",
+      "default": "./dist/suite-minimum.js"
+    },
+    "./runner-sizing": {
+      "scriptc": "./src/runner-sizing.ts",
+      "types": "./dist/runner-sizing.d.ts",
+      "import": "./dist/runner-sizing.js",
+      "default": "./dist/runner-sizing.js"
+    },
+    "./host-cores": {
+      "scriptc": "./src/host-cores.ts",
+      "types": "./dist/host-cores.d.ts",
+      "import": "./dist/host-cores.js",
+      "default": "./dist/host-cores.js"
+    },
+    "./host-memory-linux": {
+      "scriptc": "./src/host-memory-linux.ts",
+      "types": "./dist/host-memory-linux.d.ts",
+      "import": "./dist/host-memory-linux.js",
+      "default": "./dist/host-memory-linux.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "!**/*.tsbuildinfo"
+  ],
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "fast-check": "^4.11.0"
+  },
+  "scripts": {
+    "test": "nx run exec-schedule:test --outputStyle=stream"
+  },
+  "nx": {
+    "name": "exec-schedule",
+    "targets": {
+      "lint": {},
+      "test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "options": {
+          "command": "bun test --timeout=0",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
+        }
+      }
+    },
+    "tags": [
+      "npm:public",
+      "wiring:enforced"
+    ]
+  }
+}

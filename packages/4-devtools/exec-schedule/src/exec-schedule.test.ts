@@ -1,0 +1,336 @@
+import { describe, expect, it } from 'bun:test';
+import fc from 'fast-check';
+import {
+  admit,
+  admitBackfill,
+  admitKib,
+  chargeAt,
+  chargeAtKib,
+  IdleBesideStarved,
+  KIB,
+  type MemoryLedger,
+  place,
+  type PoolAsk,
+  tokensFittingKib,
+} from './admission.js';
+import {
+  admissionWaitMs,
+  earliestBound,
+  effectiveCpuActiveMs,
+  NO_ADMISSION_WAIT,
+  stepAdmissionWait,
+  stepBounds,
+  UNARMED,
+} from './bounds.js';
+import { parseLinuxPhysicalCores, physicalCores } from './host-cores.js';
+import {
+  type FileRead,
+  linuxLiveUsage,
+  linuxPeakBytes,
+  linuxResidentUsage,
+  linuxRunMemory,
+  parseCgroupMemoryMaxBytes,
+  parseLinuxPsi,
+  parseZfsArcstats,
+  readLeafCgroupStats,
+  readLinuxEffectiveMemory,
+} from './host-memory-linux.js';
+import { killedFromOutside } from './memory-retry.js';
+import * as poolKernel from './pool-kernel.js';
+import { runnerDemand, sizeRunner } from './runner-sizing.js';
+import * as sizingKernel from './sizing-kernel.js';
+import { admitStaging } from './staging-gate.js';
+import { fewestThreadsWithin, suiteMinimum, suiteWall, wholeSuiteMinimum } from './suite-minimum.js';
+
+const GiB = 1024 ** 3;
+const TiB = 1024 ** 4;
+
+describe('disjoint proven kernels', () => {
+  it('exports disjoint proven laws for sizing-kernel and pool-kernel', () => {
+    const sizing = new Set(sizingKernel.BEND_PROVEN_LAWS);
+    const pool = new Set(poolKernel.BEND_PROVEN_LAWS);
+    expect(sizing.size).toBe(17);
+    expect(pool.size).toBe(19);
+    for (const law of sizing) {
+      expect(pool.has(law)).toBe(false);
+    }
+  });
+});
+
+describe('KiB-normalized admission, affine scaling, and WaitMemory backfill', () => {
+  it('handles multi-TiB hosts without 48-bit Nat overflow in chargeAt / admit', () => {
+    const queue: PoolAsk[] = [
+      { want: 64, memory: 8 * GiB, parallelism: 1 },
+      { want: 64, memory: 8 * GiB, parallelism: 1 },
+    ];
+    const result = admit(queue, 128, { capacity: 4 * TiB, held: 0 });
+    expect(result.waiting).toBeNull();
+    expect(result.grants.map((g) => ({ tokens: g.tokens, charge: g.charge }))).toEqual([
+      { tokens: 64, charge: 512 * GiB },
+      { tokens: 64, charge: 512 * GiB },
+    ]);
+    expect(chargeAt({ want: 64, memory: 8 * GiB, parallelism: 1 }, 64)).toBe(512 * GiB);
+  });
+
+  it('supports affine (baseMemory, perTokenMemory) scaling alongside proportional fallback', () => {
+    const affineAsk: PoolAsk = {
+      want: 16,
+      memory: 0,
+      baseMemory: 2 * GiB,
+      perTokenMemory: 512 * 1024 * 1024,
+    };
+    expect(chargeAt(affineAsk, 4)).toBe(4 * GiB);
+    expect(
+      tokensFittingKib(
+        { want: 16, memory: 0, baseMemory: 2 * 1024 * 1024, perTokenMemory: 512 * 1024 },
+        16,
+        4 * 1024 * 1024,
+      ),
+    ).toBe(4);
+    expect(chargeAtKib({ want: 4, memory: 1000, parallelism: 2 }, 4)).toBe(2000);
+
+    const res = admit([affineAsk], 16, { capacity: 5 * GiB, held: 0 });
+    expect(res.waiting).toBeNull();
+    expect(res.grants).toHaveLength(1);
+    expect(res.grants[0]?.tokens).toBe(6);
+    expect(res.grants[0]?.charge).toBe(5 * GiB);
+  });
+
+  it('defaults to strict FIFO on WaitMemory and backfills smaller requests only when allowBackfill=true', () => {
+    const queue: PoolAsk[] = [
+      { want: 1, memory: 6 * GiB },
+      { want: 1, memory: 2 * GiB },
+      { want: 1, memory: 1 * GiB },
+    ];
+    const ledger: MemoryLedger = { capacity: 8 * GiB, held: 4 * GiB };
+
+    const fifo = admit(queue, 8, ledger);
+    expect(fifo.grants).toHaveLength(0);
+    expect(fifo.waiting).toBe('memory');
+
+    const backfilled = admitBackfill(queue, 8, ledger);
+    expect(backfilled.waiting).toBe('memory');
+    expect(backfilled.grants.map((g) => g.request)).toEqual([queue[1], queue[2]]);
+    expect(backfilled.grants.reduce((sum, g) => sum + g.charge, 0)).toBe(3 * GiB);
+  });
+
+  it('keeps WaitAlone strictly exclusive even when allowBackfill=true', () => {
+    const aloneHead: PoolAsk = { want: 2, memory: 0, alone: true };
+    const small: PoolAsk = { want: 1, memory: 0 };
+
+    const blockedByHold = admitBackfill([small], 8, null, { holders: 1, alone: true });
+    expect(blockedByHold.grants).toEqual([]);
+    expect(blockedByHold.waiting).toBe('alone');
+
+    const blockedHead = admitBackfill([aloneHead, small], 8, null, { holders: 1, alone: false });
+    expect(blockedHead.grants).toEqual([]);
+    expect(blockedHead.waiting).toBe('alone');
+
+    const grantedHead = admitBackfill([aloneHead, small], 8, null, { holders: 0, alone: false });
+    expect(grantedHead.grants.map((g) => g.request)).toEqual([aloneHead]);
+    expect(grantedHead.waiting).toBe('alone');
+  });
+
+  it('conserves CPU tokens and respects KiB capacity over random queues with and without backfill', () => {
+    const askArb = fc.record({
+      want: fc.integer({ min: 1, max: 6 }),
+      memory: fc.integer({ min: 0, max: 32 }),
+      alone: fc.boolean(),
+      lend: fc.boolean(),
+      left: fc.integer({ min: 0, max: 500 }),
+    });
+    fc.assert(
+      fc.property(
+        fc.array(askArb, { maxLength: 16 }),
+        fc.integer({ min: 0, max: 12 }),
+        fc.integer({ min: 1, max: 32 }),
+        fc.boolean(),
+        (arrivals, free, cap, backfill) => {
+          const queue: PoolAsk[] = [];
+          for (const a of arrivals) {
+            queue.splice(place(queue, a), 0, a);
+          }
+          const res = admitKib(queue, free, { capacity: cap, held: 0 }, { holders: 0, alone: false }, true, backfill);
+          const used = res.grants.reduce((s, g) => s + g.tokens, 0);
+          expect(used).toBeLessThanOrEqual(free);
+          const idle = new IdleBesideStarved(0);
+          idle.observe(10, free - used, res.waiting !== null);
+          expect(idle.tokenMs(20)).toBeGreaterThanOrEqual(0);
+        },
+      ),
+      { seed: 20261215 },
+    );
+  });
+});
+
+describe('staging-gate decoupled I/O slots', () => {
+  it('admits staging asks independently of CPU tokens and conserves slots and KiB memory', () => {
+    const asks = [
+      { slots: 2, memoryKib: 1024 },
+      { slots: 2, memoryKib: 2048 },
+      { slots: 1, memoryKib: 512 },
+    ];
+    const r1 = admitStaging(asks, 3, { capacityKib: 4096, heldKib: 0 });
+    expect(r1.grants).toHaveLength(1);
+    expect(r1.freeSlots).toBe(1);
+    expect(r1.heldKib).toBe(1024);
+    expect(r1.waiting).toBe('slots');
+
+    const r2 = admitStaging(asks, 8, { capacityKib: 2500, heldKib: 0 });
+    expect(r2.grants).toHaveLength(1);
+    expect(r2.freeSlots).toBe(6);
+    expect(r2.waiting).toBe('memory');
+  });
+});
+
+describe('runner-sizing for ttsc, scriptc, and zig multi-core runners', () => {
+  it('classifies and sizes ttsc, scriptc, and zig invocations cleanly', () => {
+    const ttsc = runnerDemand('ttsc -p tsconfig.lib.json --emit', undefined, 16, { GOMAXPROCS: '8' });
+    expect(ttsc).toEqual({ kind: 'ttsc', want: 8 });
+    expect(sizeRunner(ttsc, 'ttsc -p tsconfig.lib.json --emit', 4)).toEqual({
+      command: 'ttsc -p tsconfig.lib.json --emit',
+      env: { BOUNDED_EXEC_CPU_TOKENS: '4', GOMAXPROCS: '4' },
+    });
+
+    const scriptc = runnerDemand('scriptc build --jobs=12 src/main.ts', undefined, 16, {});
+    expect(scriptc).toEqual({ kind: 'scriptc', want: 12 });
+    expect(sizeRunner(scriptc, 'scriptc build --jobs=12 src/main.ts', 6)).toEqual({
+      command: 'scriptc build --jobs=6 src/main.ts',
+      env: {
+        BOUNDED_EXEC_CPU_TOKENS: '6',
+        RAYON_NUM_THREADS: '6',
+        TOKIO_WORKER_THREADS: '6',
+        GOMAXPROCS: '6',
+      },
+    });
+
+    const zig = runnerDemand('zig build -Doptimize=ReleaseFast', undefined, 16, {});
+    expect(zig).toEqual({ kind: 'zig', want: 16 });
+    expect(sizeRunner(zig, 'zig build -Doptimize=ReleaseFast', 5)).toEqual({
+      command: 'zig build -j5 -Doptimize=ReleaseFast',
+      env: { BOUNDED_EXEC_CPU_TOKENS: '5' },
+    });
+  });
+});
+
+describe('bounds, memory-retry, and suite-minimum', () => {
+  it('evaluates bounds transitions, outside OOM detection, and hoisted LPT suite minimum', () => {
+    expect(effectiveCpuActiveMs({ idleMs: 1000 })).toBe(3000);
+    const armed = stepBounds(
+      UNARMED,
+      { idleMs: 1000, totalMs: 5000 },
+      {
+        kind: 'spawn',
+        at: 100,
+        wallAt: 200,
+        testing: true,
+        fixture: false,
+        queued: false,
+        fixtureFirst: false,
+      },
+    );
+    expect(earliestBound(armed, 100, 200)).toEqual({ kind: 'idle', remainingMs: 1000 });
+
+    const waiting = stepAdmissionWait(NO_ADMISSION_WAIT, { kind: 'snapshot', at: 10, waiting: true });
+    const stopped = stepAdmissionWait(waiting, { kind: 'stop', at: 35 });
+    expect(admissionWaitMs(stopped, 999)).toBe(25);
+
+    expect(killedFromOutside({ sentSignal: false, bounded: false, exitSignal: 'SIGKILL', code: 137 })).toBe(true);
+    expect(killedFromOutside({ sentSignal: true, bounded: false, exitSignal: 'SIGKILL', code: 137 })).toBe(false);
+
+    const manyShort = new Array<number>(6_000).fill(300);
+    expect(suiteWall(manyShort, 18)).toBe(100_200);
+    expect(suiteMinimum(manyShort, 18, 180_000)).toBe(1);
+    expect(fewestThreadsWithin(manyShort, 18, 130_200)).toBe(14);
+    expect(wholeSuiteMinimum(manyShort, 18, 180_000, 30_000)).toBe(14);
+  });
+});
+
+describe('host-cores and host-memory-linux', () => {
+  it('parses physical cores excluding hyperthreads and clamps to logical availability', () => {
+    const cpuinfo = Array.from(
+      { length: 16 },
+      (_, i) => `processor\t: ${i}\nphysical id\t: 0\ncore id\t: ${i % 8}\ncpu cores\t: 8\n`,
+    ).join('\n');
+    expect(parseLinuxPhysicalCores(cpuinfo)).toBe(8);
+    expect(physicalCores({ platform: 'linux', logical: 16, readCpuinfo: () => cpuinfo })).toBe(8);
+    expect(physicalCores({ platform: 'linux', logical: 4, readCpuinfo: () => cpuinfo })).toBe(4);
+  });
+
+  it('parses cgroup v2 limits, ZFS ARC, PSI pressure, effective memory, and leaf cgroup stats', async () => {
+    expect(parseCgroupMemoryMaxBytes('max\n')).toBeNull();
+    expect(parseCgroupMemoryMaxBytes('9223372036854771712\n')).toBeNull();
+    expect(parseCgroupMemoryMaxBytes(`${16 * GiB}\n`)).toBe(BigInt(16 * GiB));
+
+    const arc = parseZfsArcstats('name type data\nsize 4 21474836480\nc_min 4 4294967296\n');
+    expect(arc).toEqual({
+      sizeBytes: 20 * GiB,
+      cMinBytes: 4 * GiB,
+      reclaimableBytes: 16 * GiB,
+    });
+
+    const psi = parseLinuxPsi(
+      'some avg10=10.00 avg60=5.00 avg300=1.00 total=12345\nfull avg10=5.00 avg60=2.00 avg300=0.50 total=6789\n',
+    );
+    expect(psi?.some.avg10).toBe(10);
+    expect(psi?.full?.avg10).toBe(5);
+
+    const files: Record<string, string> = {
+      '/proc/meminfo': `MemTotal:       ${64 * 1024 * 1024} kB\nMemAvailable:   ${16 * 1024 * 1024} kB\nAnonPages:      ${10 * 1024 * 1024} kB\nShmem:          ${1 * 1024 * 1024} kB\n`,
+      '/proc/self/cgroup': '0::/job-1\n',
+      '/proc/self/mountinfo': '30 24 0:26 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n',
+      '/sys/fs/cgroup/job-1/memory.max': `${48 * GiB}\n`,
+      '/sys/fs/cgroup/job-1/memory.current': `${8 * GiB}\n`,
+      '/sys/fs/cgroup/job-1/memory.stat': `anon ${6 * GiB}\nshmem ${1 * GiB}\n`,
+      '/proc/spl/kstat/zfs/arcstats': `size 4 ${20 * GiB}\nc_min 4 ${4 * GiB}\n`,
+      '/proc/pressure/memory':
+        'some avg10=10.00 avg60=0.00 avg300=0.00 total=100\nfull avg10=5.00 avg60=0.00 avg300=0.00 total=50\n',
+      '/proc/pressure/cpu': 'some avg10=2.50 avg60=1.00 avg300=0.50 total=400\n',
+      '/proc/42/status': 'Name:\tbun\nVmRSS:\t  512 kB\n',
+      '/sys/fs/cgroup/leaf/memory.peak': '2048000\n',
+      '/sys/fs/cgroup/leaf/memory.current': '1024000\n',
+      '/sys/fs/cgroup/leaf/memory.events': 'low 0\nhigh 1\nmax 2\noom 1\noom_kill 1\n',
+      '/sys/fs/cgroup/leaf/cpu.stat':
+        'usage_usec 9000\nuser_usec 6000\nsystem_usec 3000\nnr_throttled 2\nthrottled_usec 400\n',
+      '/sys/fs/cgroup/leaf/io.stat':
+        '259:0 rbytes=1000 wbytes=2000 rios=10 wios=20\n259:1 rbytes=500 wbytes=300 rios=5 wios=3\n',
+    };
+    const readSync = (p: string): FileRead =>
+      files[p] === undefined ? { ok: false, code: 'ENOENT', message: 'missing' } : { ok: true, text: files[p] };
+    const readAsync = async (p: string): Promise<FileRead> => readSync(p);
+
+    const runMem = await linuxRunMemory(readAsync);
+    expect(runMem).toEqual({ ok: true, memory: { bytes: 48 * GiB, source: '/sys/fs/cgroup/job-1/memory.max' } });
+    expect(linuxLiveUsage(readSync, '/sys/fs/cgroup/job-1/memory.max')).toEqual({
+      ok: true,
+      usage: { anon: 6 * GiB, shmem: 1 * GiB, source: '/sys/fs/cgroup/job-1/memory.stat' },
+    });
+    expect(linuxResidentUsage(readSync, 42)).toEqual({ ok: true, bytes: 512 * KIB, source: '/proc/42/status' });
+    expect(linuxPeakBytes(1024, '1.3.9')).toBe(1024 * KIB);
+    expect(linuxPeakBytes(1024, '1.4.6')).toBe(1024);
+
+    const effective = await readLinuxEffectiveMemory(readAsync);
+    expect(effective).not.toBeNull();
+    // hostPool = min(64 GiB, 16 GiB avail + 16 GiB ZFS reclaimable) = 32 GiB; cgroupHeadroom = 40 GiB -> raw = 32 GiB
+    // penalty = (5*2 + 10*0.5)/100 = 0.15 -> pressureFactor = 0.85
+    expect(effective?.pressureFactor).toBeCloseTo(0.85, 6);
+    expect(effective?.effectiveAvailableBytes).toBe(Math.floor(32 * GiB * 0.85));
+
+    const leaf = readLeafCgroupStats('/sys/fs/cgroup/leaf', readSync);
+    expect(leaf).toEqual({
+      memoryPeakBytes: 2_048_000,
+      memoryCurrentBytes: 1_024_000,
+      oomKillCount: 1,
+      oomCount: 1,
+      cpuUsageUsec: 9000,
+      cpuUserUsec: 6000,
+      cpuSystemUsec: 3000,
+      cpuNrThrottled: 2,
+      cpuThrottledUsec: 400,
+      ioReadBytes: 1500,
+      ioWriteBytes: 2300,
+      ioReadOps: 15,
+      ioWriteOps: 23,
+    });
+  });
+});

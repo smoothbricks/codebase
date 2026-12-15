@@ -223,6 +223,14 @@
         "fast-check": "^4.11.0",
       },
     },
+    "packages/4-devtools/exec-schedule": {
+      "name": "@smoothbricks/exec-schedule",
+      "version": "0.0.1-next.0",
+      "devDependencies": {
+        "@types/node": "catalog:",
+        "fast-check": "^4.11.0",
+      },
+    },
     "packages/4-devtools/failure-summary": {
       "name": "@smoothbricks/failure-summary",
       "version": "0.0.4-next.0",
@@ -312,12 +320,14 @@
         "smoo-nx-runtime-inputs": "./dist/bin/smoo-nx-runtime-inputs.js",
         "smoo-nx-tidy-patterns": "./dist/bin/smoo-nx-tidy-patterns.js",
         "smoo-nx-tsconfig-inputs": "./dist/bin/smoo-nx-tsconfig-inputs.js",
+        "smoo-nx-cross-test-archive": "./dist/bin/smoo-nx-cross-test-archive.js",
         "smoo-nx-platform-test-runner": "./dist/bin/smoo-nx-platform-test-runner.js",
       },
       "dependencies": {
         "@nx/js": "24.1.1",
         "@smoothbricks/build-inputs": "workspace:*",
         "@smoothbricks/cargo-retain": "workspace:*",
+        "@smoothbricks/exec-schedule": "workspace:*",
         "@smoothbricks/procinfo": "workspace:*",
         "jsonc-parser": "^3.3.1",
         "minimatch": "10.2.5",
@@ -1895,6 +1905,8 @@
     "@smoothbricks/cowshed-sandbox": ["@smoothbricks/cowshed-sandbox@workspace:packages/6-platform/cowshed-sandbox"],
 
     "@smoothbricks/duration": ["@smoothbricks/duration@workspace:packages/1-base/duration"],
+
+    "@smoothbricks/exec-schedule": ["@smoothbricks/exec-schedule@workspace:packages/4-devtools/exec-schedule"],
 
     "@smoothbricks/failure-summary": ["@smoothbricks/failure-summary@workspace:packages/4-devtools/failure-summary"],
 

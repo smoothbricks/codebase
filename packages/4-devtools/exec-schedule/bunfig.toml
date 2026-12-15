@@ -1,0 +1,3 @@
+[test]
+# Zero runtime dependencies and no transform callsites; no preload needed.
+root = "src"

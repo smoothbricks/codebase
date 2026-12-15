@@ -138,6 +138,9 @@ export function mbxLeaf(pool: MbxPool, demand: Demand, command: string, testGate
     case 'vitest':
     case 'go-test':
     case 'go-build':
+    case 'ttsc':
+    case 'scriptc':
+    case 'zig':
       return null;
     case 'cargo':
     case 'cargo-mutants':

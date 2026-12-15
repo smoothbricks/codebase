@@ -1,6 +1,6 @@
+import { cpu_progress_threshold_ms, cpu_sample_interval_ms } from '@smoothbricks/exec-schedule/sizing-kernel';
 import * as procinfo from '@smoothbricks/procinfo';
 import { atClockDeadline } from './awake-clock.js';
-import { cpu_progress_threshold_ms, cpu_sample_interval_ms } from './schedule-kernel.js';
 
 /**
  * Native kernel CPU liveness observer for `bounded-exec` (specs/cowshed/08_testing.md, "Integration tests").

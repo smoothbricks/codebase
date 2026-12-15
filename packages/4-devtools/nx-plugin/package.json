@@ -54,13 +54,6 @@
       "import": "./dist/executors/bounded-exec/verdict.js",
       "default": "./dist/executors/bounded-exec/verdict.js"
     },
-    "./schedule-kernel": {
-      "scriptc": "./src/executors/bounded-exec/schedule-kernel.ts",
-      "types": "./dist/executors/bounded-exec/schedule-kernel.d.ts",
-      "development": "./src/executors/bounded-exec/schedule-kernel.ts",
-      "import": "./dist/executors/bounded-exec/schedule-kernel.js",
-      "default": "./dist/executors/bounded-exec/schedule-kernel.js"
-    },
     "./host-cores": {
       "scriptc": "./src/executors/bounded-exec/host-cores.ts",
       "types": "./dist/executors/bounded-exec/host-cores.d.ts",
@@ -1117,6 +1110,7 @@
     "@nx/js": "24.1.1",
     "@smoothbricks/build-inputs": "workspace:*",
     "@smoothbricks/cargo-retain": "workspace:*",
+    "@smoothbricks/exec-schedule": "workspace:*",
     "@smoothbricks/procinfo": "workspace:*",
     "jsonc-parser": "^3.3.1",
     "minimatch": "10.2.5",

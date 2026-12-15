@@ -3,34 +3,95 @@
   "compileOnSave": false,
   "files": [],
   "references": [
-    { "path": "./packages/2-storage/arrow-builder" },
-    { "path": "./packages/1-base/aspects" },
-    { "path": "./packages/2-storage/lmao" },
-    { "path": "./packages/1-base/duration" },
-    { "path": "./packages/1-base/columine" },
-    { "path": "./packages/1-base/money" },
-    { "path": "./packages/4-devtools/lmao-inspector" },
-    { "path": "./packages/4-devtools/nx-plugin" },
-    { "path": "./packages/1-base/time" },
-    { "path": "./packages/1-base/validation" },
-    { "path": "./packages/7-adapter/opencode-entangled" },
-    { "path": "./packages/5-engine/statebus-core" },
-    { "path": "./packages/7-adapter/statebus-react" },
-    { "path": "./packages/4-devtools/cli" },
-    { "path": "./packages/6-platform/cowshed" },
-    { "path": "./packages/3-compiler/lmao-ttsc" },
-    { "path": "./packages/5-engine/statebus-data-loader" },
-    { "path": "./packages/7-adapter/statebus-tanstack-query" },
-    { "path": "./packages/5-engine/statebus-navigation-core" },
-    { "path": "./packages/7-adapter/statebus-navigation-browser" },
-    { "path": "./packages/3-compiler/bend-emit" },
-    { "path": "./packages/4-devtools/build-inputs" },
-    { "path": "./packages/4-devtools/cargo-retain" },
-    { "path": "./packages/4-devtools/failure-summary" },
-    { "path": "./packages/4-devtools/nextest-extract" },
-    { "path": "./packages/4-devtools/nx-cache-server" },
-    { "path": "./packages/4-devtools/procinfo" },
-    { "path": "./packages/6-platform/cowshed-sandbox" },
-    { "path": "./packages/3-compiler/ttsc-lint-anti-slop" }
+    {
+      "path": "./packages/1-base/aspects"
+    },
+    {
+      "path": "./packages/1-base/columine"
+    },
+    {
+      "path": "./packages/1-base/duration"
+    },
+    {
+      "path": "./packages/1-base/money"
+    },
+    {
+      "path": "./packages/1-base/time"
+    },
+    {
+      "path": "./packages/1-base/validation"
+    },
+    {
+      "path": "./packages/2-storage/arrow-builder"
+    },
+    {
+      "path": "./packages/2-storage/lmao"
+    },
+    {
+      "path": "./packages/3-compiler/bend-emit"
+    },
+    {
+      "path": "./packages/3-compiler/lmao-ttsc"
+    },
+    {
+      "path": "./packages/3-compiler/ttsc-lint-anti-slop"
+    },
+    {
+      "path": "./packages/4-devtools/build-inputs"
+    },
+    {
+      "path": "./packages/4-devtools/cargo-retain"
+    },
+    {
+      "path": "./packages/4-devtools/cli"
+    },
+    {
+      "path": "./packages/4-devtools/exec-schedule"
+    },
+    {
+      "path": "./packages/4-devtools/failure-summary"
+    },
+    {
+      "path": "./packages/4-devtools/lmao-inspector"
+    },
+    {
+      "path": "./packages/4-devtools/nextest-extract"
+    },
+    {
+      "path": "./packages/4-devtools/nx-cache-server"
+    },
+    {
+      "path": "./packages/4-devtools/nx-plugin"
+    },
+    {
+      "path": "./packages/4-devtools/procinfo"
+    },
+    {
+      "path": "./packages/5-engine/statebus-core"
+    },
+    {
+      "path": "./packages/5-engine/statebus-data-loader"
+    },
+    {
+      "path": "./packages/5-engine/statebus-navigation-core"
+    },
+    {
+      "path": "./packages/6-platform/cowshed"
+    },
+    {
+      "path": "./packages/6-platform/cowshed-sandbox"
+    },
+    {
+      "path": "./packages/7-adapter/opencode-entangled"
+    },
+    {
+      "path": "./packages/7-adapter/statebus-navigation-browser"
+    },
+    {
+      "path": "./packages/7-adapter/statebus-react"
+    },
+    {
+      "path": "./packages/7-adapter/statebus-tanstack-query"
+    }
   ]
 }

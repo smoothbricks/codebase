@@ -4,12 +4,12 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { mkdtemp, open, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { compile_budget } from '@smoothbricks/exec-schedule/pool-kernel';
 import { createCpuPool } from './cpu-pool.js';
 import { readRunMemory } from './host-memory.js';
 import { FIXTURE_DIRECTORY_ENV, FIXTURE_STORE_ENV } from './native-test.js';
 import { askParentPool, describeGrant } from './parent-grant.js';
 import type { InheritedCpuPool } from './pool-environment.js';
-import { compile_budget } from './schedule-kernel.js';
 
 const MIB = 1024 * 1024;
 const LOCK_POLL_MS = 250;

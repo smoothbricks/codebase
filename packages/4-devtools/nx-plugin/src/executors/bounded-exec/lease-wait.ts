@@ -1,5 +1,5 @@
+import { lease_look_at, lease_remaining_ms } from '@smoothbricks/exec-schedule/pool-kernel';
 import type { tags } from 'typia';
-import { lease_look_at, lease_remaining_ms } from './schedule-kernel.js';
 
 /** Peer wait classes from specs/cowshed/05_gateway.md, "Deadlines". */
 export const CONTROL_MS = 5_000;

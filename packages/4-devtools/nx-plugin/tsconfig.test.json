@@ -27,8 +27,17 @@
     {
       "path": "../../1-base/validation/tsconfig.lib.json"
     },
-    { "path": "../cargo-retain/tsconfig.lib.json" },
-    { "path": "../build-inputs/tsconfig.lib.json" },
-    { "path": "../procinfo/tsconfig.lib.json" }
+    {
+      "path": "../cargo-retain/tsconfig.lib.json"
+    },
+    {
+      "path": "../build-inputs/tsconfig.lib.json"
+    },
+    {
+      "path": "../procinfo/tsconfig.lib.json"
+    },
+    {
+      "path": "../exec-schedule/tsconfig.lib.json"
+    }
   ]
 }

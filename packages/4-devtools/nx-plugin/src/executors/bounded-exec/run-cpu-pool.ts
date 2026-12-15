@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
+import { cap_ceiling, combine_ceilings } from '@smoothbricks/exec-schedule/sizing-kernel';
 import { logger } from 'nx/src/devkit-exports.js';
 import type { PostTasksExecutionContext, PreTasksExecutionContext } from 'nx/src/project-graph/plugins/public-api.js';
 import type { CpuPoolThreadData, CpuPoolThreadReport } from './cpu-pool-thread.js';
@@ -9,7 +10,6 @@ import { readRunMemory, type RunMemory, type RunMemoryReading, RunMemoryUnreadab
 import { mbxPool } from './mbx-pool.js';
 import { readInheritedCpuPool } from './pool-environment.js';
 import { CPU_TOKENS_ENV, parseInheritedTokens } from './runner-sizing.js';
-import { cap_ceiling, combine_ceilings } from './schedule-kernel.js';
 
 /**
  * The CPU pool of an Nx run (specs/cowshed/05_gateway.md, "Host scheduling", "Parallelism inside a job", "Every Nx run
