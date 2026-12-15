@@ -112,7 +112,9 @@ export async function serveRunReservations(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
   if (mbxPool(env) === null) {
-    if (mbxHold(env)) await learnHeldGate(env);
+    // Both held mbx jobs and CI runs routing Cargo through mbx's remote-cache shim (`MBX_REMOTE_URL`)
+    // can gate nextest cases through `mbx-test-runner` so starved shards borrow idle cpu-pool tokens.
+    if (mbxHold(env) || Boolean(env.MBX_REMOTE_URL)) await learnHeldGate(env);
     return;
   }
   const started = await startEndpoint(env);

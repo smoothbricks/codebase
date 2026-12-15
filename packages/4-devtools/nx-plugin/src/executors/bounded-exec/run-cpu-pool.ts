@@ -67,16 +67,22 @@ type ThreadState =
 /** Nix sandbox builder core budget (`--cores N`); `0` means unconstrained. */
 export const NIX_BUILD_CORES_ENV = 'NIX_BUILD_CORES';
 
+/** Explicit environment core ceiling (`BOUNDED_EXEC_CPU_TOKENS` / `NIX_BUILD_CORES`), or `null` when unconstrained. */
+export function runPoolCeiling(env: Readonly<NodeJS.ProcessEnv>): number | null {
+  let ceiling: number | null = null;
+  const inherited = parseInheritedTokens(env[CPU_TOKENS_ENV]);
+  if (inherited !== null) ceiling = inherited;
+  const nixCores = parseInheritedTokens(env[NIX_BUILD_CORES_ENV]);
+  if (nixCores !== null) ceiling = ceiling === null ? nixCores : Math.min(ceiling, nixCores);
+  return ceiling;
+}
+
 export function runPoolTokens(env: Readonly<NodeJS.ProcessEnv>, cores: number): number | null {
   if (readInheritedCpuPool(env) !== null || mbxPool(env) !== null) {
     return null;
   }
-  let ceiling = cores;
-  const inherited = parseInheritedTokens(env[CPU_TOKENS_ENV]);
-  if (inherited !== null) ceiling = Math.min(ceiling, inherited);
-  const nixCores = parseInheritedTokens(env[NIX_BUILD_CORES_ENV]);
-  if (nixCores !== null) ceiling = Math.min(ceiling, nixCores);
-  return ceiling;
+  const ceiling = runPoolCeiling(env);
+  return ceiling === null ? cores : Math.min(cores, ceiling);
 }
 
 /**
@@ -88,10 +94,11 @@ export function runPoolTokens(env: Readonly<NodeJS.ProcessEnv>, cores: number): 
 export async function serveRunCpuPool(
   context: Pick<PreTasksExecutionContext, 'id'>,
   env: NodeJS.ProcessEnv = process.env,
-  cores: number = physicalCores(),
+  cores?: number,
   readMemory: () => Promise<RunMemoryReading> = readRunMemory,
 ): Promise<void> {
-  const tokens = runPoolTokens(env, cores);
+  const initialCores = cores ?? physicalCores();
+  const tokens = runPoolTokens(env, initialCores);
   if (tokens === null) {
     return;
   }
@@ -99,7 +106,10 @@ export async function serveRunCpuPool(
   if (!memory.ok) {
     throw new RunMemoryUnreadable(memory.error);
   }
-  const served = await servePoolThread(tokens, memory.memory);
+  // When `cores` was not pinned explicitly by a caller/test, let the pool expand as `physicalCores()`
+  // grows (e.g. Incus container cpuset expanding after sibling jobs finish), bounded by env ceilings.
+  const maxTokens = cores === undefined ? runPoolCeiling(env) : undefined;
+  const served = await servePoolThread(tokens, memory.memory, maxTokens);
   if (!served.ok) {
     logger.warn(
       `bounded-exec: this run's CPU pool failed (${served.error}); its tasks are sized only by the ceilings they inherit`,
@@ -118,9 +128,9 @@ export async function serveRunCpuPool(
  * has said how its pool closed fails whichever wait is open, a later close returns that failure, and a thread lost while
  * its pool serves is said at once.
  */
-function servePoolThread(tokens: number, memory: RunMemory): Promise<ServedPool> {
+function servePoolThread(tokens: number, memory: RunMemory, maxTokens?: number | null): Promise<ServedPool> {
   const thread = new Worker(THREAD_ENTRY, {
-    workerData: { tokens, memory } satisfies CpuPoolThreadData,
+    workerData: { tokens, memory, ...(maxTokens === undefined ? {} : { maxTokens }) } satisfies CpuPoolThreadData,
     ...THREAD_PRELOAD,
   });
   return new Promise<ServedPool>((served) => {

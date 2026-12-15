@@ -1,5 +1,6 @@
 import { parentPort, workerData } from 'node:worker_threads';
 import { type CloseOutcome, createCpuPool, describeIdle } from './cpu-pool.js';
+import { physicalCores } from './host-cores.js';
 import type { RunMemory } from './host-memory.js';
 
 /**
@@ -18,6 +19,12 @@ import type { RunMemory } from './host-memory.js';
 export interface CpuPoolThreadData {
   readonly tokens: number;
   readonly memory: RunMemory;
+  /**
+   * When present, the pool grows dynamically as `physicalCores()` increases (e.g. container cpuset
+   * expansion): `null` means uncapped by env ceilings, a number caps growth at that ceiling.
+   * `undefined` disables dynamic growth (used by deterministic fixed-size tests).
+   */
+  readonly maxTokens?: number | null;
 }
 
 /** What the thread says, in order: the pool serves or failed; after the host's close, how the pool closed. */
@@ -33,7 +40,22 @@ if (host === null) {
 const report = (message: CpuPoolThreadReport): void => host.postMessage(message);
 const data: CpuPoolThreadData = workerData;
 // The pool lives until its host closes it, or with the thread.
-const made = await createCpuPool(data.tokens, new Promise<void>(() => {}), data.memory);
+const maxTokens = data.maxTokens;
+const refreshCapacity =
+  maxTokens === undefined
+    ? undefined
+    : () => {
+        const current = physicalCores();
+        return maxTokens === null ? current : Math.min(current, maxTokens);
+      };
+const made = await createCpuPool(
+  data.tokens,
+  new Promise<void>(() => {}),
+  data.memory,
+  undefined,
+  undefined,
+  refreshCapacity,
+);
 if (made.ok) {
   const { pool } = made;
   host.once('message', () => {

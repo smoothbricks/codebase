@@ -5061,6 +5061,44 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
     }
   });
 
+  it('splits integration-heavy crates into lib and <=3-test cross archive slices under 100MB', async () => {
+    const workspace = await createWorkspace();
+    try {
+      await workspace.write('packages/ferris/package.json', '{"name":"ferris"}\n');
+      await workspace.write(
+        'packages/ferris/Cargo.toml',
+        '[workspace]\nmembers = ["crates/ferris-core"]\n\n' +
+          '[workspace.metadata.smoothbricks.test]\n' +
+          'cross-targets = [{ target = "aarch64-apple-darwin", cargo = "scripts/cargo-for-nextest.sh" }]\n',
+      );
+      await workspace.write('packages/ferris/crates/ferris-core/Cargo.toml', '[package]\nname = "ferris-core"\n');
+      await workspace.write('packages/ferris/scripts/cargo-for-nextest.sh', '#!/bin/sh\nexec cargo "$@"\n');
+      await workspace.write('packages/ferris/crates/ferris-core/src/lib.rs', 'pub fn x() -> u32 { 1 }\n');
+      for (const name of ['a', 'b', 'c', 'd', 'e']) {
+        await workspace.write(`packages/ferris/crates/ferris-core/tests/${name}.rs`, '#[test] fn ok() {}\n');
+      }
+
+      const targets = await inferProjectTargets(workspace, 'packages/ferris/package.json');
+      const agg = targets['cargo-cross-test-archive-aarch64-apple-darwin'];
+      expect(agg?.dependsOn).toEqual([
+        'cargo-cross-test-crate-archive-ferris-core-lib-aarch64-apple-darwin',
+        'cargo-cross-test-crate-archive-ferris-core-tests1-aarch64-apple-darwin',
+        'cargo-cross-test-crate-archive-ferris-core-tests2-aarch64-apple-darwin',
+      ]);
+      expect(
+        String(targets['cargo-cross-test-crate-archive-ferris-core-lib-aarch64-apple-darwin']?.options?.command),
+      ).toContain('-p ferris-core --lib --target aarch64-apple-darwin');
+      expect(
+        String(targets['cargo-cross-test-crate-archive-ferris-core-tests1-aarch64-apple-darwin']?.options?.command),
+      ).toContain('-p ferris-core --test a --test b --test c --target aarch64-apple-darwin');
+      expect(
+        String(targets['cargo-cross-test-crate-archive-ferris-core-tests2-aarch64-apple-darwin']?.options?.command),
+      ).toContain('-p ferris-core --test d --test e --target aarch64-apple-darwin');
+    } finally {
+      await workspace.cleanup();
+    }
+  });
+
   it('refuses a cross-targets declaration that cannot name a target or a file', async () => {
     const workspace = await createWorkspace();
     try {

@@ -26,13 +26,16 @@ export function parseLinuxPhysicalCores(cpuinfo: string): number | null {
     }
   }
 
-  if (corePairs.size > 0) return corePairs.size;
-  if (socketCores.size > 0) {
-    let total = 0;
-    for (const count of socketCores.values()) total += count;
-    return total > 0 ? total : null;
-  }
-  return null;
+  let socketTotal = 0;
+  for (const count of socketCores.values()) socketTotal += count;
+  // Inside Linux containers with LXCFS (e.g. Incus `limits.cpu`), `/proc/cpuinfo`
+  // exposes only the transient cpuset subset of logical CPUs (often sibling HT pairs
+  // from one socket), making `corePairs.size` half the container's allotted vCPUs
+  // while `cpu cores` still reports the socket's real physical core count. Taking
+  // the max before clamping by `availableParallelism()` preserves bare-metal SMT
+  // deduplication (32 physical on 64-thread host) without halving container vCPUs.
+  const physical = Math.max(corePairs.size, socketTotal);
+  return physical > 0 ? physical : null;
 }
 
 function readCpuinfoSync(): string | null {

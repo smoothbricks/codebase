@@ -49,6 +49,7 @@ import type { LockWait } from './lock-wait.js';
 import {
   askedCores,
   MBX_GRANT_FD,
+  mbxHold,
   mbxIdleGated,
   mbxLeaf,
   mbxPool,
@@ -1096,7 +1097,17 @@ async function runCommand(
       ...(await grantMemoryEnvironment(grant?.charged ?? null, process.env)),
       ...(leaf?.kind === 'cargo' ? { MBX_GRANT_FD: String(MBX_GRANT_FD) } : {}),
       ...(progressChannel === null ? {} : { [PROGRESS_SOCKET_ENV]: progressChannel.socket }),
-      ...(caseGate === null ? {} : { [TEST_GATE_ENV]: caseGate.socket }),
+      ...(caseGate === null
+        ? {}
+        : {
+            [TEST_GATE_ENV]: caseGate.socket,
+            // Outside an active `MBX_SCHEDULER=1` session (e.g. CI with `MBX_REMOTE_URL` routing Cargo
+            // through mbx), mbx only injects `mbx-test-runner` when `MBX_SCHEDULER_TESTS=1` is set;
+            // `MBX_SCHED_DISABLE=1` ensures mbx-test-runner talks solely to our `MBX_TEST_GATE` socket.
+            ...(lender !== null && mbx === null && !mbxHold(process.env)
+              ? { MBX_SCHED_DISABLE: '1', MBX_SCHEDULER_TESTS: '1' }
+              : {}),
+          }),
     };
     // A fixture rides as segment 0 of the lifecycle. Without the channel (Windows) it is plain shell text ahead
     // of the command: the progress bound runs during it and its own ceiling does not. Under mbx a reserved leaf's

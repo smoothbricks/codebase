@@ -640,6 +640,35 @@ describe('the parent-held CPU pool', () => {
     await expect(createCpuPool(0, NEVER, null)).rejects.toBeInstanceOf(RangeError);
   });
 
+  it('grows dynamically when refreshCapacity reports newly available cores and wakes queued waiters', async () => {
+    let availableCores = 1;
+    const closed = new Promise<void>(() => {});
+    const made = await createCpuPool(1, closed, null, undefined, undefined, () => availableCores);
+    expect(made.ok).toBe(true);
+    if (!made.ok) return;
+    const inherited = readInheritedCpuPool(made.pool.environment);
+    if (inherited === null) throw new Error('expected inherited pool');
+    try {
+      const first = childOf(inherited.socket, JSON.stringify({ op: 'cpu-pool', want: 1 }));
+      expect(await first.next()).toEqual(QUEUED);
+      expect(await first.next()).toEqual({ ok: true, lease: 'granted', tokens: 1 });
+      const second = childOf(inherited.socket, JSON.stringify({ op: 'cpu-pool', want: 2 }));
+      expect(await second.next()).toEqual(QUEUED);
+      // Simulate Incus restoring vCPUs mid-run: next drain (triggered by a third arrival or heartbeat)
+      // expands the fifo and admits the waiting leaf with the newly freed tokens.
+      availableCores = 3;
+      const third = childOf(inherited.socket, JSON.stringify({ op: 'cpu-pool', want: 1 }));
+      expect(await third.next()).toEqual(QUEUED);
+      expect(await second.next()).toEqual({ ok: true, lease: 'granted', tokens: 2 });
+      first.socket.destroy();
+      expect(await third.next()).toEqual({ ok: true, lease: 'granted', tokens: 1 });
+      second.socket.destroy();
+      third.socket.destroy();
+    } finally {
+      await made.pool.close();
+    }
+  });
+
   it("lends a 1-token pool's implicit slot to a socket child, since its fifo holds no byte", async () => {
     const { pool, parent } = await openPool(1);
     expect(jobserverClient(jobserverFifo(pool)).take(1)).toBe(0);

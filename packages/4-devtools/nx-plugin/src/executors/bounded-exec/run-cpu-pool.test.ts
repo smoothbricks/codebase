@@ -50,6 +50,17 @@ describe("an Nx run's own CPU pool", () => {
     // Affinity / cpuset narrower than physical cores still caps the count.
     expect(physicalCores({ platform: 'linux', logical: 4, readCpuinfo: () => smtSingleSocket })).toBe(4);
 
+    // LXCFS inside an Incus container (32 vCPU on a 32-core/64-thread host): /proc/cpuinfo only lists
+    // the cpuset's logical CPUs (often HT sibling pairs), so corePairs.size is half the container's vCPUs
+    // while cpu cores still reports 32. physicalCores() must not halve the container's allotted vCPUs.
+    const lxcfs16 = Array.from(
+      { length: 16 },
+      (_, i) => `processor\t: ${i}\nphysical id\t: 0\nsiblings\t: 64\ncore id\t\t: ${i % 8}\ncpu cores\t: 32\n`,
+    ).join('\n');
+    expect(parseLinuxPhysicalCores(lxcfs16)).toBe(32);
+    expect(physicalCores({ platform: 'linux', logical: 16, readCpuinfo: () => lxcfs16 })).toBe(16);
+    expect(physicalCores({ platform: 'linux', logical: 32, readCpuinfo: () => lxcfs16 })).toBe(32);
+
     // Dual-socket 2 x 16 physical cores (64 threads).
     const dualSocket = Array.from({ length: 64 }, (_, i) => {
       const socket = Math.floor(i / 32);

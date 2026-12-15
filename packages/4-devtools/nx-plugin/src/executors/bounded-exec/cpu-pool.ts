@@ -478,6 +478,7 @@ export async function createCpuPool(
   memory: RunMemory | null,
   liveUsage: (bound: string) => LiveUsageReading = readLiveUsage,
   lending: Lending = LENDING,
+  refreshCapacity?: () => number,
 ): Promise<{ ok: true; pool: CpuPool; summary: () => PoolSummary } | { ok: false; error: string }> {
   if (!Number.isSafeInteger(tokens) || tokens < 1) {
     throw new RangeError(`a CPU pool holds a positive safe integer of tokens, not ${tokens}`);
@@ -500,8 +501,9 @@ export async function createCpuPool(
     return { ok: false, error: fifo.error };
   }
   const jobserver = fifo.fd;
+  let capacity = tokens;
   // The pool reads at most what it holds at once: the fifo carries no more of its tokens than that.
-  const scratch = Buffer.allocUnsafe(tokens);
+  let scratch = Buffer.allocUnsafe(capacity);
   // The holder's implicit first token, while a socket child holds it.
   let slotLent = false;
   // The bytes the children holding grants are charged, against `memory`.
@@ -531,6 +533,9 @@ export async function createCpuPool(
   let progress = 0;
   const heartbeat = setInterval(() => {
     progress += 1;
+    if (syncCapacity()) {
+      drain(0);
+    }
     for (const { child } of queue) {
       if (child.socket.writable) child.socket.write(frame({ ok: true, progress }));
     }
@@ -553,6 +558,19 @@ export async function createCpuPool(
     } catch (error) {
       fail(`its jobserver fifo did not take back ${count} tokens: ${describe(error)}`);
     }
+  };
+
+  // In containers whose cpuset expands mid-run as sibling jobs finish (e.g. Incus `limits.cpu`),
+  // grow the live pool's jobserver fifo so queued/lending leaves immediately use newly freed cores.
+  const syncCapacity = (): boolean => {
+    if (closing || refreshCapacity === undefined) return false;
+    const next = refreshCapacity();
+    if (!Number.isSafeInteger(next) || next <= capacity) return false;
+    const added = next - capacity;
+    capacity = next;
+    scratch = Buffer.allocUnsafe(capacity);
+    returnTokens(added);
+    return true;
   };
 
   const stopWatching = (): void => {
@@ -586,6 +604,7 @@ export async function createCpuPool(
       stopWatching();
       return;
     }
+    syncCapacity();
     // A child that half-closed or failed while queued leaves the line. Its `close` finds it gone from the queue.
     for (let at = queue.length - 1; at >= 0; at -= 1) {
       if (queue[at]?.child.socket.writable === false) queue.splice(at, 1);
@@ -662,7 +681,7 @@ export async function createCpuPool(
       stopWatching();
     }
     returnTokens(inHand);
-    idle.observe(lending.now(), tokens - heldTokens, starvedHolders > 0 || queue.at(-1)?.lend === true);
+    idle.observe(lending.now(), Math.max(0, capacity - heldTokens), starvedHolders > 0 || queue.at(-1)?.lend === true);
   }
 
   const refuse = (child: Child, error: string): void => {

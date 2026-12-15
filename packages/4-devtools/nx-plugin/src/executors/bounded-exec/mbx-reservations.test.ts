@@ -135,6 +135,26 @@ describe("an Nx run's mbx reservation endpoint", () => {
     }
   });
 
+  it('learns whether mbx gates test cases when MBX_REMOTE_URL routes Cargo through mbx without MBX_SCHEDULER', async () => {
+    const mbx = await standInMbx(
+      `exec '${process.execPath}' -e '
+const server = require("node:net").createServer((client) => client.on("data", () => client.write(JSON.stringify({ type: "capabilities", test_gate: true }) + "\\n")));
+server.listen(process.argv.at(-1), () => console.log("listening"));
+process.stdin.on("end", () => process.exit(0));
+process.stdin.resume();
+' "$2"`,
+    );
+    try {
+      const env: NodeJS.ProcessEnv = { PATH: mbx.env.PATH, MBX_REMOTE_URL: 'https://mbx-cache.example.test' };
+      await serveRunReservations({ id: 'run-remote-gate' }, env);
+      expect(env[TEST_GATE_SERVED_ENV]).toBe('1');
+      expect(env).not.toHaveProperty(RESERVATIONS_ENV);
+      expect(env).not.toHaveProperty(RESERVATIONS_UNSERVED_ENV);
+    } finally {
+      await rm(mbx.root, { recursive: true, force: true });
+    }
+  });
+
   it('is not started without mbx’s pool', async () => {
     const mbx = await standInMbx('exit 97');
     try {

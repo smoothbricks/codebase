@@ -4,6 +4,7 @@ import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } fr
 import { buildClosure } from '@smoothbricks/build-inputs/cargo-closure';
 import { readNxJson } from 'nx/src/config/nx-json.js';
 import { parse as parseToml, type TomlTable } from 'smol-toml';
+import typia from 'typia';
 import {
   type CargoResolve,
   type CargoSourceIndex,
@@ -622,6 +623,101 @@ export const CARGO_TEST_TARGET = 'cargo-test';
  * same string.
  */
 export const CARGO_TEST_BUILD_TARGET = 'cargo-test-build';
+
+/** One independently archived slice of a Cargo crate's cross-compiled test targets. */
+export interface CargoCrateArchiveSlice {
+  /** Unique slice identifier used in the Nx target name and `.tar.zst` filename. */
+  readonly id: string;
+  /** Arguments passed to `cargo-nextest nextest archive` selecting this slice's binaries. */
+  readonly selectionArgs: string;
+}
+
+const MAX_INTEGRATION_TESTS_PER_ARCHIVE = 3;
+const SPLIT_CRATE_INTEGRATION_TEST_THRESHOLD = 4;
+
+interface CargoCrateArchiveManifest {
+  readonly package?: {
+    readonly autotests?: boolean;
+    readonly autobins?: boolean;
+  };
+  readonly lib?: {
+    readonly name?: string;
+    readonly path?: string;
+  };
+  readonly bin?: readonly {
+    readonly name?: string;
+  }[];
+  readonly test?: readonly {
+    readonly name?: string;
+  }[];
+}
+
+const isCargoCrateArchiveManifest = typia.createIs<CargoCrateArchiveManifest>();
+
+/**
+ * Partitions a Cargo crate's cross-compiled test binaries into cacheable archive slices so
+ * integration-heavy crates (e.g. 12-28 `tests/*.rs` binaries statically linking the crate) stay
+ * well below Cloudflare's 100 MB remote-cache payload ceiling while improving cache granularity.
+ */
+export function cargoCrateArchiveSlices(
+  absoluteWorkspaceRoot: string,
+  memberDir: string,
+  packageName: string,
+): CargoCrateArchiveSlice[] {
+  const crateDir = join(absoluteWorkspaceRoot, memberDir);
+  const manifestPath = join(crateDir, 'Cargo.toml');
+  if (!existsSync(manifestPath)) {
+    return [{ id: packageName, selectionArgs: `-p ${packageName}` }];
+  }
+  const parsed: unknown = parseToml(readFileSync(manifestPath, 'utf-8'));
+  if (!isCargoCrateArchiveManifest(parsed)) {
+    return [{ id: packageName, selectionArgs: `-p ${packageName}` }];
+  }
+  const autotests = parsed.package?.autotests !== false;
+  const autobins = parsed.package?.autobins !== false;
+  const integrationTests = new Set<string>();
+  for (const entry of parsed.test ?? []) {
+    if (typeof entry.name === 'string' && entry.name.length > 0) {
+      integrationTests.add(entry.name);
+    }
+  }
+  const testsDir = join(crateDir, 'tests');
+  if (autotests && existsSync(testsDir)) {
+    for (const entry of readdirSync(testsDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.rs')) {
+        integrationTests.add(entry.name.slice(0, -'.rs'.length));
+      } else if (entry.isDirectory() && existsSync(join(testsDir, entry.name, 'main.rs'))) {
+        integrationTests.add(entry.name);
+      }
+    }
+  }
+  const sortedTests = [...integrationTests].sort();
+  if (sortedTests.length <= SPLIT_CRATE_INTEGRATION_TEST_THRESHOLD) {
+    return [{ id: packageName, selectionArgs: `-p ${packageName}` }];
+  }
+  const hasLib = parsed.lib !== undefined || existsSync(join(crateDir, 'src/lib.rs'));
+  const hasBins =
+    (parsed.bin?.length ?? 0) > 0 ||
+    (autobins && (existsSync(join(crateDir, 'src/main.rs')) || existsSync(join(crateDir, 'src/bin'))));
+  const slices: CargoCrateArchiveSlice[] = [];
+  if (hasLib || hasBins) {
+    const flags = [...(hasLib ? ['--lib'] : []), ...(hasBins ? ['--bins'] : [])].join(' ');
+    slices.push({
+      id: `${packageName}-lib`,
+      selectionArgs: `-p ${packageName} ${flags}`,
+    });
+  }
+  for (let index = 0; index < sortedTests.length; index += MAX_INTEGRATION_TESTS_PER_ARCHIVE) {
+    const chunk = sortedTests.slice(index, index + MAX_INTEGRATION_TESTS_PER_ARCHIVE);
+    const part = Math.floor(index / MAX_INTEGRATION_TESTS_PER_ARCHIVE) + 1;
+    slices.push({
+      id: `${packageName}-tests${part}`,
+      selectionArgs: `-p ${packageName} ${chunk.map((name) => `--test ${name}`).join(' ')}`,
+    });
+  }
+  return slices.length > 0 ? slices : [{ id: packageName, selectionArgs: `-p ${packageName}` }];
+}
+
 /**
  * One foreign target triple this cargo workspace also archives its tests for.
  */

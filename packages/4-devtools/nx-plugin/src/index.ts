@@ -66,6 +66,7 @@ import {
   attributeCargoWorkspacePackages,
   type AttributedCargoWorkspacePackage,
   CARGO_TEST_TARGET,
+  cargoCrateArchiveSlices,
   type CargoCrossTestTarget,
   type CargoInputsCache,
   cargoPackageTestInputs,
@@ -1387,17 +1388,21 @@ async function createCargoCrossTestTargets(
   > = {};
   const leafArchiveNames: string[] = [];
   const leafRunnerNames: string[] = [];
+  const absoluteCargoRoot = join(workspaceRoot, projectRoot);
   for (const plan of plans) {
     const pkgName = plan.package.name;
     const reads = await cargoTestRunnerInputs(workspaceRoot, cargoWorkspace, [plan.package.dir]);
-    const archiveFile = cargoCrossTestArchiveFile(triple, pkgName);
-    const leafArchiveName = cargoCrossTestCrateArchiveTargetName(pkgName, triple);
-    const leafRunnerName = cargoCrossTestCrateTargetName(pkgName, triple);
     const lockNode = cargoLockNodeName(posix.join(projectRoot, plan.package.dir));
-    out[leafArchiveName] = makeArchiveTarget(archiveFile, `-p ${pkgName}`, reads.inputs, reads.dependsOn, []);
-    out[leafRunnerName] = makeRunnerTarget(archiveFile, lockNode);
-    leafArchiveNames.push(leafArchiveName);
-    leafRunnerNames.push(leafRunnerName);
+    const slices = cargoCrateArchiveSlices(absoluteCargoRoot, plan.package.dir, pkgName);
+    for (const slice of slices) {
+      const archiveFile = cargoCrossTestArchiveFile(triple, slice.id);
+      const leafArchiveName = cargoCrossTestCrateArchiveTargetName(slice.id, triple);
+      const leafRunnerName = cargoCrossTestCrateTargetName(slice.id, triple);
+      out[leafArchiveName] = makeArchiveTarget(archiveFile, slice.selectionArgs, reads.inputs, reads.dependsOn, []);
+      out[leafRunnerName] = makeRunnerTarget(archiveFile, lockNode);
+      leafArchiveNames.push(leafArchiveName);
+      leafRunnerNames.push(leafRunnerName);
+    }
   }
   out[cargoCrossTestArchiveTargetName(triple)] = {
     executor: 'nx:noop',
