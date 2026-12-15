@@ -1,6 +1,6 @@
 {
   "name": "@smoothbricks/opencode-entangled",
-  "version": "0.1.12",
+  "version": "0.1.13-next.0",
   "description": "OpenCode plugin for Entangled literate programming",
   "type": "module",
   "sideEffects": false,

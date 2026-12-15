@@ -1,6 +1,6 @@
 {
   "name": "@smoothbricks/aspects",
-  "version": "0.1.0",
+  "version": "0.1.1-next.0",
   "description": "Zero-runtime-dependency phantom aspect brand types (re-exporting @scriptc/types contracts) and sound runtime boundary admission predicates for portable TypeScript.",
   "type": "module",
   "sideEffects": false,
