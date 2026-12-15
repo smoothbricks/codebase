@@ -1237,17 +1237,39 @@ function targetRunIn(text: string, project: string, name: string): boolean {
   const p = escapeRegExp(project);
   if (project !== '' && new RegExp(`(?<![\\w@/.-])${p}:${n}(?![\\w:-])`).test(text)) return true;
   if (project !== '' && new RegExp(`\\bnx\\s+${n}\\s+["']?${p}(?![\\w@/.-])`).test(text)) return true;
-  for (const line of text.split('\n')) {
-    // Only an Nx invocation's `-t`: `tar -t` or `sort -t` names no target.
-    if (!/\bnx\b|\brun-many\b|\baffected\b/.test(line)) continue;
-    for (const m of line.matchAll(/(?:^|[\s"'])(?:-t|--targets?)(?:=|\s+)([\w:-]+(?:(?:,|\s+)(?!-)[\w:-]+)*)/g)) {
-      if (!(m[1] ?? '').split(/[,\s]+/).includes(name)) continue;
-      const scoped = /(?:^|[\s"'])(?:-p|--projects?)(?:=|\s+)(\S+)/.exec(line)?.[1];
-      if (
-        scoped === undefined ||
-        scoped.split(',').some((s) => s === project || s.includes('*') || s.startsWith('tag:'))
-      )
-        return true;
+  // Unfold Prettier-wrapped YAML `run:` scalars so `--targets\n  "name"` stays on its invocation, then split compound
+  // shell chains (`&&`, `||`, `;`) so `--projects` from one leg never narrows or widens a sibling leg.
+  const logicalLines: string[] = [];
+  let runIndent: number | null = null;
+  for (const raw of text.split('\n')) {
+    const trimmed = raw.trim();
+    const indent = raw.length - raw.trimStart().length;
+    if (runIndent !== null) {
+      if (trimmed === '') continue;
+      if (indent > runIndent) {
+        logicalLines[logicalLines.length - 1] = `${logicalLines[logicalLines.length - 1]} ${trimmed}`;
+        continue;
+      }
+      runIndent = null;
+    }
+    logicalLines.push(raw);
+    if (/^(?:-\s+)?run:\s*$/.test(trimmed)) runIndent = indent;
+  }
+  for (const logical of logicalLines) {
+    for (const segment of logical.split(/&&|\|\||;/)) {
+      // Only an Nx invocation's `-t`: `tar -t` or `sort -t` names no target.
+      if (!/\bnx\b|\brun-many\b|\baffected\b/.test(segment)) continue;
+      for (const m of segment.matchAll(
+        /(?:^|[\s"'])(?:-t|--targets?)(?:=|\s+)["']?([\w:-]+(?:(?:,|\s+)(?!-)[\w:-]+)*)["']?/g,
+      )) {
+        if (!(m[1] ?? '').split(/[,\s]+/).includes(name)) continue;
+        const scopedRaw = /(?:^|[\s"'])(?:-p|--projects?)(?:=|\s+)["']?([^\s"']+)["']?/.exec(segment)?.[1];
+        if (
+          scopedRaw === undefined ||
+          scopedRaw.split(',').some((s) => s === project || s.includes('*') || s.startsWith('tag:'))
+        )
+          return true;
+      }
     }
   }
   if (project === '') return false;
