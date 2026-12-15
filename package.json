@@ -21,17 +21,17 @@
     "@types/bun": "1.4.5",
     "@types/node": "catalog:",
     "@typescript/native": "npm:typescript@^7.0.2",
+    "eslint-plugin-react-you-might-not-need-an-effect": "^1.4.0",
     "jiti": "^2.7.0",
     "mitata": "^1.0.34",
     "npm-packlist": "11.3.2",
     "nx": "24.1.1",
+    "oxlint-plugin-react-doctor": "^0.9.23",
     "tslib": "^2.9.1",
     "ttsc": "0.40.1",
     "typescript": "^6.0.3",
     "typia": "15.6.0",
-    "verdaccio": "6.8.0",
-    "oxlint-plugin-react-doctor": "^0.9.23",
-    "eslint-plugin-react-you-might-not-need-an-effect": "^1.4.0"
+    "verdaccio": "6.8.0"
   },
   "scripts": {
     "build:all": "nx run-many -t build",
