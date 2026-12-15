@@ -51,7 +51,7 @@ jobs:
       # Step 1: GitHub adds "Set up job" automatically
       # Step 2
       - name: 📥 Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Full history includes blobs needed by nx affected after checkout credentials are removed.
           fetch-depth: 0
@@ -69,7 +69,7 @@ jobs:
       # Sets the base and head SHAs required for the nx affected commands
       - name: 🧭 Set Nx SHAs
         if: github.server_url == 'https://github.com' || endsWith(github.api_url, '/api/v3')
-        uses: nrwl/nx-set-shas@afb73a62d26e41464e9254689e1fd6122ee683c1 # v5.0.1
+        uses: nrwl/nx-set-shas@e602fada7ad5987b0f7b1905e7a99ea1c661514c # v5.1.0
         with:
           workflow-id: ci.yml
 
@@ -117,7 +117,7 @@ jobs:
       # Step 12
       - name: 📤 Upload macOS verification outputs
         if: success()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ci-macos-verify-${{ github.run_id }}
           path: ${{ runner.temp }}/ci-macos-verify
@@ -157,7 +157,7 @@ jobs:
           ${{ steps.setup.outputs.host-runner != 'true' && github.event_name == 'push' && github.ref ==
           format('refs/heads/{0}', github.event.repository.default_branch) && steps.nx-cache.outputs.cache-hit != 'true'
           }}
-        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             .nx/cache
@@ -167,7 +167,7 @@ jobs:
       # Step 17
       - name: 📎 Upload trace DBs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trace-results-${{ github.run_id }}
           path: |
@@ -207,7 +207,7 @@ jobs:
       # Step 1: GitHub adds "Set up job" automatically
       # Step 2
       - name: 📥 Checkout
-        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -223,7 +223,7 @@ jobs:
       # Step 4
       - name: 📥 Download macOS verification outputs
         if: success()
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ci-macos-verify-${{ github.run_id }}
           path: ${{ runner.temp }}/ci-macos-verify

@@ -33,24 +33,24 @@ export const githubActionPins: Readonly<
   >
 > = {
   checkout: {
-    ref: 'actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd',
-    version: 'v6.0.2',
-  },
-  nxSetShas: {
-    ref: 'nrwl/nx-set-shas@afb73a62d26e41464e9254689e1fd6122ee683c1',
-    version: 'v5.0.1',
-  },
-  cacheSave: {
-    ref: 'actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae',
-    version: 'v5.0.5',
-  },
-  uploadArtifact: {
-    ref: 'actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a',
+    ref: 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1',
     version: 'v7.0.1',
   },
+  nxSetShas: {
+    ref: 'nrwl/nx-set-shas@e602fada7ad5987b0f7b1905e7a99ea1c661514c',
+    version: 'v5.1.0',
+  },
+  cacheSave: {
+    ref: 'actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9',
+    version: 'v6.1.0',
+  },
+  uploadArtifact: {
+    ref: 'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9',
+    version: 'v7.0.2',
+  },
   downloadArtifact: {
-    ref: 'actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c',
-    version: 'v8.0.1',
+    ref: 'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333',
+    version: 'v8.0.2',
   },
 };
 

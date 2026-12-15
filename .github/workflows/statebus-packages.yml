@@ -38,7 +38,7 @@ jobs:
       NX_SELF_HOSTED_REMOTE_CACHE_SERVER: ${{ vars.NX_REMOTE_CACHE_SERVER }}
       NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE: ${{ vars.NX_REMOTE_CACHE_SERVER }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The nx-plugin refuses every Nx run in this repository until it finds the upstream main to diff
           # against (its test-walk precondition). A pull request's default one-commit checkout has no main ref;
@@ -75,7 +75,7 @@ jobs:
           if [ -d packages/5-engine/statebus-core/.cache/benchmarks ]; then
             cp packages/5-engine/statebus-core/.cache/benchmarks/exact-interest-*.json .cache/statebus-packages/
           fi
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: statebus-package-contracts
