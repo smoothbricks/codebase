@@ -200,9 +200,6 @@ type PublishWorkflowStepInput = Omit<PublishWorkflowStep, 'number'>;
 
 export function definePublishWorkflow(options: PublishWorkflowDefinitionOptions = {}): PublishWorkflowDefinition {
   const versionMode = githubExpression('steps.version.outputs.mode');
-  // Steps that run before the bump must label themselves from the plan: the
-  // version step's outputs do not exist yet, so the interpolation renders empty.
-  const planMode = githubExpression('steps.plan.outputs.mode');
   if (options.release === false) {
     return { steps: defineDeployOnlyWorkflowSteps(options) };
   }
@@ -253,18 +250,18 @@ export function definePublishWorkflow(options: PublishWorkflowDefinitionOptions 
       { kind: PublishWorkflowStepKind.PlanRelease, name: '🧭 Plan release', id: 'plan' },
       {
         kind: PublishWorkflowStepKind.CheckManagedMonorepoFiles,
-        name: `✅ Check managed monorepo files (${planMode})`,
+        name: '✅ Check managed monorepo files',
         condition: 'plan-mode-not-none',
       },
       {
         kind: PublishWorkflowStepKind.Lint,
-        name: `🔍 Lint (${planMode})`,
+        name: '🔍 Lint',
         condition: 'plan-mode-not-none',
         nxTarget: 'lint',
       },
       {
         kind: PublishWorkflowStepKind.UnitTests,
-        name: `🧪 Unit Tests (${planMode})`,
+        name: '🧪 Unit Tests',
         condition: 'plan-mode-not-none',
         nxTarget: 'test',
       },

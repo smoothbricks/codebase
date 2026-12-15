@@ -848,9 +848,7 @@ describe('publish workflow definition', () => {
     expect(singleJob).toContain('# Step 16\n      - name: 📦 Publish release (${{ steps.version.outputs.mode }})');
     expect(singleJob).toContain('# Step 17\n      - name: 🧹 Cleanup and cache Nix/devenv');
     expect(linuxCandidate).toContain('# Step 11\n      - name: 🔒 Capture candidate release SHA');
-    expect(linuxCandidate).toContain(
-      '# Step 7\n      - name: ✅ Check managed monorepo files (${{ steps.plan.outputs.mode }})',
-    );
+    expect(linuxCandidate).toContain('# Step 7\n      - name: ✅ Check managed monorepo files');
     expect(linuxCandidate).toContain('# Step 20\n      - name: 🧹 Cleanup and cache Nix/devenv');
     expect(macosPlatform).toContain('# Step 6\n      - name: 🔢 Version release');
     expect(macosPlatform).toContain('# Step 7\n      - name: 🍎 Build selected macOS and iOS release outputs');
@@ -1778,8 +1776,8 @@ describe('publish workflow definition', () => {
         .map((step) => [step.name, step]),
     );
     const dependencies = [
-      '🔍 Lint (${{ steps.plan.outputs.mode }})',
-      '🧪 Unit Tests (${{ steps.plan.outputs.mode }})',
+      '🔍 Lint',
+      '🧪 Unit Tests',
       '🔨 Build (${{ steps.version.outputs.mode }})',
       '🐧 Build supplemental Linux targets',
       '📤 Upload validated build outputs',

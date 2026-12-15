@@ -124,17 +124,17 @@ jobs:
       # validation so the commit completed below is the commit that was checked.
 
       # Step 8
-      - name: ✅ Check managed monorepo files (${{ steps.plan.outputs.mode }})
+      - name: ✅ Check managed monorepo files
         if: steps.plan.outputs.mode != 'none'
         run: smoo monorepo check --warn
 
       # Step 9
-      - name: 🔍 Lint (${{ steps.plan.outputs.mode }})
+      - name: 🔍 Lint
         if: steps.plan.outputs.mode != 'none'
         run: smoo github-ci nx-run-many --targets lint --projects "${{ steps.plan.outputs.projects }}"
 
       # Step 10
-      - name: 🧪 Unit Tests (${{ steps.plan.outputs.mode }})
+      - name: 🧪 Unit Tests
         if: steps.plan.outputs.mode != 'none'
         run: smoo github-ci nx-run-many --targets test --projects "${{ steps.plan.outputs.projects }}"
 
