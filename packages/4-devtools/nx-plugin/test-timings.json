@@ -184,6 +184,7 @@
     "src/host-controller-wiring.test.ts": 12,
     "src/nx-daemon-idle-cpu.test.ts": 12,
     "src/bun-file-packages.test.ts": 11,
-    "src/managed-files/trace-db-artifact.test.ts": 10
+    "src/managed-files/trace-db-artifact.test.ts": 10,
+    "src/cross-test-archive.test.ts": 25
   }
 }

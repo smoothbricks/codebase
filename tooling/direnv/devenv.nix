@@ -45,7 +45,7 @@ in {
       coreutils # GNU coreutils (9.12+ includes upstream tee EAGAIN fix)
       git # Git hooks and repository inspection
       gh # GitHub Actions and release inspection
-      direnv # Cowshed .envrc activation; hosted CI has no ambient direnv
+      # direnv is declared in smoo.testRuntime.packages below (merged into both full shell & test-runtime-only).
       # The managed shell's uv installer is exercised against the real producer in
       # packages/cli's shell-entry tests; those tests must find uv on PATH in CI,
       # where no ambient profile provides it.
@@ -133,6 +133,14 @@ in {
   };
   # Keep Nix's stdenv.cc out of the Darwin Rust toolchain's propagated inputs too.
   smoo.rust.stripStdenvCc = true;
+
+  # Runtime tools needed by prebuilt cross-compiled tests on test-runtime-only runners (e.g. macOS verify):
+  # - direnv: cowshed-shell script_host tests exercise real .envrc activation
+  # - python314 + pyarrow: lmao-arrow and columine-arrow IPC oracle tests spawn `python3 -c 'import pyarrow'`
+  smoo.testRuntime.packages = [
+    pkgs.direnv
+    (pkgs.python314.withPackages (ps: [ps.pyarrow]))
+  ];
 
   # The managed module supplies fleet-wide WASM and Linux targets, including
   # every Linux artifact triple (its linux toolchain). Add only the macOS

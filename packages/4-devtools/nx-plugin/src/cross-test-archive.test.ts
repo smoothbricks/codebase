@@ -40,6 +40,11 @@ describe('cross-test-archive zero-lock slicing', () => {
         'build-script-out-dirs': {},
         'build-script-info': {},
         'linked-paths': [],
+        platforms: {
+          host: { platform: { triple: 'x86_64-unknown-linux-gnu' } },
+          targets: [{ platform: { triple: 'aarch64-apple-darwin' } }],
+        },
+        'target-platform': 'aarch64-apple-darwin',
       },
       'rust-binaries': {
         alpha: {
@@ -65,6 +70,14 @@ describe('cross-test-archive zero-lock slicing', () => {
           kind: 'test',
           'binary-path': '/ws/target/aarch64-apple-darwin/debug/deps/t2-333',
           'build-platform': 'target',
+        },
+        'alpha-proc-macro': {
+          'binary-id': 'alpha-proc-macro',
+          'binary-name': 'alpha_proc_macro',
+          'package-id': 'path+file:///ws/crates/alpha#0.1.0',
+          kind: 'proc-macro',
+          'binary-path': '/ws/target/debug/deps/alpha_proc_macro-000',
+          'build-platform': 'host',
         },
         beta: {
           'binary-id': 'beta',

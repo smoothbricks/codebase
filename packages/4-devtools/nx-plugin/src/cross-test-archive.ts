@@ -240,6 +240,11 @@ export function filterSliceMetadata(
   const selectAllTargets = !selection.lib && !selection.bins && selection.tests.length === 0;
   const testNames = new Set(selection.tests);
   const targetDir = binariesMetadata['rust-build-meta']['target-directory'];
+  const hostTriple = binariesMetadata['rust-build-meta'].platforms?.host?.platform?.triple;
+  const targetTriple =
+    binariesMetadata['rust-build-meta']['target-platform'] ??
+    binariesMetadata['rust-build-meta'].platforms?.targets?.[0]?.platform?.triple;
+  const isCrossTarget = hostTriple !== undefined && targetTriple !== undefined && hostTriple !== targetTriple;
 
   const filteredBinaries: Record<string, NextestRustBinary> = {};
   const filesByArchiveRel = new Map<string, string>();
@@ -255,6 +260,9 @@ export function filterSliceMetadata(
 
   for (const [id, binary] of Object.entries(binariesMetadata['rust-binaries'])) {
     if (binary['package-id'] !== pkgId) continue;
+    // Proc-macro unit-test binaries are compiled for the Linux host (`build-platform: "host"`)
+    // and cannot execute on a foreign target host (e.g. macOS arm64 exits 126).
+    if (isCrossTarget && binary['build-platform'] === 'host') continue;
     const matches =
       selectAllTargets ||
       (selection.lib && (binary.kind === 'lib' || binary.kind === 'proc-macro')) ||

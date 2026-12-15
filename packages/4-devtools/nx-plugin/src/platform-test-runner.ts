@@ -853,9 +853,9 @@ export async function runPlatformTestManifest(
       const nextestConfigPath = path.join(cwd, '.config/nextest.toml');
       const hasRuntimeOnlyProfile =
         existsSync(nextestConfigPath) && readFileSync(nextestConfigPath, 'utf8').includes('[profile.runtime-only]');
-      const cargoOnPath = await isCommandAvailable('cargo', cwd, baseEnv);
-      const useRuntimeOnlyProfile =
-        hasRuntimeOnlyProfile && !cargoOnPath && !(archive.extraArgs ?? []).includes('--profile');
+      // Prebuilt archives run via `cargo-nextest --archive-file` without Cargo driving them (CARGO is unset
+      // even when Homebrew puts a `cargo` shim on ambient PATH), so select `runtime-only` whenever declared.
+      const useRuntimeOnlyProfile = hasRuntimeOnlyProfile && !(archive.extraArgs ?? []).includes('--profile');
       const args = [
         'nextest',
         'run',
@@ -1114,17 +1114,6 @@ interface PrebuiltGoTestsManifest {
 
 const validatePrebuiltGoTestsManifest = typia.createValidate<PrebuiltGoTestsManifest>();
 
-async function isCommandAvailable(command: string, cwd: string, env: NodeJS.ProcessEnv): Promise<boolean> {
-  const res = await execCommand('sh', ['-c', `command -v "$1" >/dev/null 2>&1`, '_', command], {
-    cwd,
-    env,
-    captureOutput: true,
-    quiet: true,
-    timeoutMs: 5_000,
-  });
-  return res.exitCode === 0;
-}
-
 async function prepareDarwinNextestRuntime(
   workspaceRoot: string,
   absArchives: readonly string[],
@@ -1168,6 +1157,9 @@ async function prepareDarwinNextestRuntime(
         }
       }
     }
+  }
+  if (existsSync(sweepDest)) {
+    env.COWSHED_TEST_SWEEP = sweepDest;
   }
 }
 

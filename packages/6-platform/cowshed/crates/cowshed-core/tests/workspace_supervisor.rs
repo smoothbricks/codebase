@@ -13408,24 +13408,36 @@ s.recv(16)
         .await;
     }
 
+    /// Jobserver `want` bounded to the host's online cores (e.g. 3 cores on GitHub `macos-15`
+    /// runners clamps `want=4` to 3 -> 2 fifo bytes), returning `(want, fifo_bytes, fifo_bytes_u32)`.
+    fn jobserver_test_budget() -> (usize, usize, u32) {
+        let cores = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(4);
+        let want = cores.clamp(2, 4);
+        let fifo = want - 1;
+        (want, fifo, u32::try_from(fifo).unwrap())
+    }
+
     /// Red (a): a background jobserver client has its fifo drained while a land's gate runs
     /// (including a token returned while the gate is running), and gets every token byte back
     /// within one heartbeat of the gate's end, with `job.tokens.withdrawn` and
     /// `job.tokens.restored` span rows.
     #[tokio::test]
     async fn land_gate_drains_and_restores_background_jobserver_tokens() {
+        let (want, fifo, fifo_u32) = jobserver_test_budget();
         let mut fixture = start_fixture("gate-drain-bg", false);
         let mut bg = JobserverClient::start(
             &fixture.handle,
             &fixture.root,
             "bg",
             ExecClass::Background,
-            4,
+            want,
         )
         .await;
-        assert_eq!(bg.fionread().await, 3, "want=4 puts 3 token bytes in fifo");
+        assert_eq!(bg.fionread().await, fifo, "want={want} puts {fifo} token bytes in fifo");
         bg.hold(1).await;
-        assert_eq!(bg.fionread().await, 2);
+        assert_eq!(bg.fionread().await, fifo - 1);
 
         let gate = GateJob::start(
             &fixture.handle,
@@ -13447,23 +13459,23 @@ s.recv(16)
             }
         );
 
-        wait_for_withdrawn(&fixture.handle, bg.job_id, 2).await;
+        wait_for_withdrawn(&fixture.handle, bg.job_id, fifo_u32 - 1).await;
         assert_eq!(
             bg.fionread().await,
             0,
-            "the 2 free token bytes are drained from the fifo"
+            "the free token bytes are drained from the fifo"
         );
 
         // Return the held token while the gate still runs: the server drains it immediately too.
         bg.return_tokens(1).await;
-        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        wait_for_withdrawn(&fixture.handle, bg.job_id, fifo_u32).await;
         assert_eq!(
             bg.fionread().await,
             0,
-            "the returned 3rd token byte is drained too"
+            "the returned token byte is drained too"
         );
 
-        // Wait on fifo readability for all 3 token bytes to come back once the gate ends.
+        // Wait on fifo readability for all token bytes to come back once the gate ends.
         let gate_id = gate.job_id;
         gate.finish(&fixture.handle).await;
         assert_eq!(
@@ -13472,7 +13484,7 @@ s.recv(16)
                 job_id: gate_id.get(),
             }
         );
-        bg.wait_tokens(3).await;
+        bg.wait_tokens(fifo).await;
 
         let bg_id = bg.job_id;
         bg.exit(&fixture.handle).await;
@@ -13488,8 +13500,8 @@ s.recv(16)
             .filter(|row| row.entry_type == "info" && row.message == "job.tokens.restored")
             .map(|row| row.tokens.expect("tokens column on job.tokens.restored"))
             .collect();
-        assert_eq!(withdrawn, 3, "all 3 token bytes withdrawn: {rows:?}");
-        assert_eq!(restored, vec![3], "all 3 token bytes restored: {rows:?}");
+        assert_eq!(withdrawn, fifo_u32, "all {fifo_u32} token bytes withdrawn: {rows:?}");
+        assert_eq!(restored, vec![fifo_u32], "all {fifo_u32} token bytes restored: {rows:?}");
 
         fixture
             .handle
@@ -13505,6 +13517,7 @@ s.recv(16)
     ///   drained, and once past 120 s it is drained on the next heartbeat.
     #[tokio::test]
     async fn land_gate_token_withdrawal_scope() {
+        let (want, fifo, fifo_u32) = jobserver_test_budget();
         let mut fixture = start_fixture("gate-drain-scope", true);
         let mbx = fixture.mbx.as_ref().expect("TestMbx installed");
         let mut bg = JobserverClient::start(
@@ -13512,7 +13525,7 @@ s.recv(16)
             &fixture.root,
             "bg",
             ExecClass::Background,
-            4,
+            want,
         )
         .await;
         let mut gate_worker = JobserverClient::start(
@@ -13520,7 +13533,7 @@ s.recv(16)
             &fixture.root,
             "gate-worker",
             ExecClass::Gate,
-            4,
+            want,
         )
         .await;
         let mut interactive = JobserverClient::start(
@@ -13528,7 +13541,7 @@ s.recv(16)
             &fixture.root,
             "interactive",
             ExecClass::Interactive,
-            4,
+            want,
         )
         .await;
 
@@ -13562,7 +13575,7 @@ s.recv(16)
             None,
             "a train's proof with lander: None must not send gate-start"
         );
-        assert_eq!(bg.fionread().await, 3);
+        assert_eq!(bg.fionread().await, fifo);
         proof.finish(&fixture.handle).await;
         assert_eq!(
             fixture.gateway.try_recv_event(),
@@ -13587,16 +13600,16 @@ s.recv(16)
                 job_id: land_gate.job_id.get(),
             }
         );
-        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        wait_for_withdrawn(&fixture.handle, bg.job_id, fifo_u32).await;
         assert_eq!(bg.fionread().await, 0);
         assert_eq!(
             gate_worker.fionread().await,
-            3,
+            fifo,
             "gate-class job is never drained"
         );
         assert_eq!(
             interactive.fionread().await,
-            3,
+            fifo,
             "interactive job inside its 120 s band is never drained"
         );
 
@@ -13616,7 +13629,7 @@ s.recv(16)
             .to_string(),
         );
         fixture.gateway.push_heartbeat().await;
-        wait_for_withdrawn(&fixture.handle, interactive.job_id, 3).await;
+        wait_for_withdrawn(&fixture.handle, interactive.job_id, fifo_u32).await;
         assert_eq!(
             interactive.fionread().await,
             0,
@@ -13624,7 +13637,7 @@ s.recv(16)
         );
         assert_eq!(
             gate_worker.fionread().await,
-            3,
+            fifo,
             "gate-class job is still never drained"
         );
 
@@ -13636,8 +13649,8 @@ s.recv(16)
                 job_id: gate_id.get(),
             }
         );
-        bg.wait_tokens(3).await;
-        interactive.wait_tokens(3).await;
+        bg.wait_tokens(fifo).await;
+        interactive.wait_tokens(fifo).await;
 
         let gate_worker_id = gate_worker.job_id;
         bg.exit(&fixture.handle).await;
@@ -14860,6 +14873,7 @@ os.read(0, 1)
     /// on macOS clears `PRIO_DARWIN_BG` (back to its pre-set ceiling, `job.darwinbg.cleared`).
     #[tokio::test]
     async fn gateway_silence_restores_tokens_and_clears_darwinbg_within_silence_bound() {
+        let (want, fifo, fifo_u32) = jobserver_test_budget();
         #[cfg(target_os = "macos")]
         let mut fixture = start_burner_fixture("gate-silence");
         #[cfg(not(target_os = "macos"))]
@@ -14869,7 +14883,7 @@ os.read(0, 1)
             &fixture.root,
             "bg",
             ExecClass::Background,
-            4,
+            want,
         )
         .await;
         #[cfg(target_os = "macos")]
@@ -14894,7 +14908,7 @@ os.read(0, 1)
             }
         );
 
-        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        wait_for_withdrawn(&fixture.handle, bg.job_id, fifo_u32).await;
         assert_eq!(bg.fionread().await, 0);
 
         #[cfg(target_os = "macos")]
@@ -14917,7 +14931,7 @@ os.read(0, 1)
         fixture.gateway.go_silent();
 
         // Wait on fifo readability across the real 15 s silence bound.
-        bg.wait_tokens_backstop(3).await;
+        bg.wait_tokens_backstop(fifo).await;
 
         #[cfg(target_os = "macos")]
         {
@@ -14961,7 +14975,7 @@ os.read(0, 1)
             bg_rows.iter().any(|row| {
                 row.entry_type == "info"
                     && row.message == "job.tokens.restored"
-                    && row.tokens == Some(3)
+                    && row.tokens == Some(fifo_u32)
             }),
             "missing job.tokens.restored(3) after gateway silence: {bg_rows:?}"
         );
@@ -14978,13 +14992,14 @@ os.read(0, 1)
     /// restore tokens once `deadline::HEARTBEAT_SILENCE` elapses from the gateway's last frame.
     #[tokio::test]
     async fn land_gate_local_commands_do_not_extend_gateway_silence() {
+        let (want, fifo, fifo_u32) = jobserver_test_budget();
         let mut fixture = start_fixture("gate-silence-cmds", false);
         let mut bg = JobserverClient::start(
             &fixture.handle,
             &fixture.root,
             "bg",
             ExecClass::Background,
-            4,
+            want,
         )
         .await;
         let lander = Some(JobLander {
@@ -14998,7 +15013,7 @@ os.read(0, 1)
                 job_id: land_gate.job_id.get(),
             }
         );
-        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        wait_for_withdrawn(&fixture.handle, bg.job_id, fifo_u32).await;
         assert_eq!(bg.fionread().await, 0);
 
         // Gateway stops sending frames without closing the socket.
@@ -15012,7 +15027,7 @@ os.read(0, 1)
         let root_ref = &fixture.root;
         let bg_id = bg.job_id;
         let wait_tokens_back =
-            bg.wait_tokens_within(3, deadline::HEARTBEAT_SILENCE + deadline::HEARTBEAT);
+            bg.wait_tokens_within(fifo, deadline::HEARTBEAT_SILENCE + deadline::HEARTBEAT);
         let local_commands = async {
             let mut n = 0_u64;
             loop {
@@ -15048,9 +15063,9 @@ os.read(0, 1)
             bg_rows.iter().any(|row| {
                 row.entry_type == "info"
                     && row.message == "job.tokens.restored"
-                    && row.tokens == Some(3)
+                    && row.tokens == Some(fifo_u32)
             }),
-            "missing job.tokens.restored(3) after silent gateway with local commands: {bg_rows:?}"
+            "missing job.tokens.restored({fifo_u32}) after silent gateway with local commands: {bg_rows:?}"
         );
         fixture
             .handle
@@ -15066,6 +15081,7 @@ os.read(0, 1)
     /// and replays active local gates.
     #[tokio::test]
     async fn land_gate_gateway_restart_reconnects_only_on_hello() {
+        let (want, fifo, fifo_u32) = jobserver_test_budget();
         let mut fixture = start_fixture("ghr", false);
         let sup_sock = fixture.root.join("s.sock");
         let sup_listener = supervisor_socket::bind(&sup_sock)
@@ -15083,7 +15099,7 @@ os.read(0, 1)
             &fixture.root,
             "bg",
             ExecClass::Background,
-            4,
+            want,
         )
         .await;
         let lander = Some(JobLander {
@@ -15097,7 +15113,7 @@ os.read(0, 1)
                 job_id: land_gate.job_id.get(),
             }
         );
-        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        wait_for_withdrawn(&fixture.handle, bg.job_id, fifo_u32).await;
         assert_eq!(bg.fionread().await, 0);
 
         // Close gateway #1: supervisor observes EOF, turns span off, and restores tokens.
@@ -15114,7 +15130,7 @@ os.read(0, 1)
             },
         )
         .await;
-        bg.wait_tokens(3).await;
+        bg.wait_tokens(fifo).await;
 
         // Bind gateway #2 on the same store socket without sending `hello` yet. Run a local
         // gate job while disconnected: neither a timer nor local commands may reconnect before
@@ -15145,7 +15161,7 @@ os.read(0, 1)
             }
         );
         assert_eq!(gateway_2.connection_count(), 1);
-        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        wait_for_withdrawn(&fixture.handle, bg.job_id, fifo_u32).await;
         assert_eq!(bg.fionread().await, 0);
 
         // Ending `land_gate` restores `bg`'s tokens through gateway #2.
@@ -15157,7 +15173,7 @@ os.read(0, 1)
                 job_id: gate_id.get(),
             }
         );
-        bg.wait_tokens(3).await;
+        bg.wait_tokens(fifo).await;
 
         bg.exit(&fixture.handle).await;
         gateway_2.close().await;
@@ -15343,6 +15359,7 @@ os.read(0, 1)
     /// behind an actor turn stalled inside `SpawnSink::spawn`.
     #[tokio::test]
     async fn land_gate_span_off_does_not_wait_behind_a_stalled_spawn() {
+        let (want, fifo, fifo_u32) = jobserver_test_budget();
         let (mut fixture, entered_rx, mut release_guard) = start_stalling_fixture(
             "gate-stall-tok",
             super::host_process_sink::HostProcessSpawnSink,
@@ -15353,7 +15370,7 @@ os.read(0, 1)
             &fixture.root,
             "bg",
             ExecClass::Background,
-            4,
+            want,
         )
         .await;
         let lander = Some(JobLander {
@@ -15367,7 +15384,7 @@ os.read(0, 1)
                 job_id: land_gate.job_id.get(),
             }
         );
-        wait_for_withdrawn(&fixture.handle, bg.job_id, 3).await;
+        wait_for_withdrawn(&fixture.handle, bg.job_id, fifo_u32).await;
         assert_eq!(bg.fionread().await, 0);
 
         // Start a marked gate job whose spawn stalls inside the actor's admission turn. Await
@@ -15410,7 +15427,7 @@ os.read(0, 1)
         // Gateway goes silent while the actor is stalled inside `spawn`. Tokens must come back
         // within the silence bound without waiting for the stalled turn to end.
         fixture.gateway.go_silent();
-        bg.wait_tokens_within(3, deadline::HEARTBEAT_SILENCE + deadline::HEARTBEAT)
+        bg.wait_tokens_within(fifo, deadline::HEARTBEAT_SILENCE + deadline::HEARTBEAT)
             .await;
 
         // Release the stall, finish all jobs, and verify the actor records `job.tokens.restored`.
@@ -15433,9 +15450,9 @@ os.read(0, 1)
             bg_rows.iter().any(|row| {
                 row.entry_type == "info"
                     && row.message == "job.tokens.restored"
-                    && row.tokens == Some(3)
+                    && row.tokens == Some(fifo_u32)
             }),
-            "missing job.tokens.restored(3) after stalled-spawn silence: {bg_rows:?}"
+            "missing job.tokens.restored({fifo_u32}) after stalled-spawn silence: {bg_rows:?}"
         );
         fixture
             .handle

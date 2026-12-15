@@ -299,6 +299,12 @@ fn keeper_executable() -> std::io::Result<PathBuf> {
     if current.file_name().is_some_and(|name| name == NAME) {
         return Ok(current);
     }
+    if let Some(configured) = std::env::var_os("COWSHED_TEST_SWEEP").filter(|value| !value.is_empty()) {
+        let candidate = PathBuf::from(configured);
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
     if std::env::var_os("BOUNDED_EXEC_FIXTURE_DIR").is_some() {
         let manifest = std::env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| {
             std::io::Error::other("native test fixture has no Cargo manifest directory")
