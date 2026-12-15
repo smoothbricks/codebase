@@ -123,9 +123,10 @@
         }
       },
       "ram-fixture": {
-        "executor": "nx:run-commands",
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
         "cache": true,
         "dependsOn": [
+          "...",
           {
             "target": "cargo-fetch",
             "projects": [
@@ -149,13 +150,16 @@
         ],
         "options": {
           "command": "cargo build --frozen -p cowshed-gateway --example ram_fixture -Z unstable-options --artifact-dir packages/6-platform/cowshed/.cache/ram-fixture",
-          "cwd": "{workspaceRoot}"
+          "cwd": "{workspaceRoot}",
+          "timeoutMs": 1200000,
+          "killAfterMs": 10000
         }
       },
       "api-generator": {
-        "executor": "nx:run-commands",
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
         "cache": true,
         "dependsOn": [
+          "...",
           {
             "target": "cargo-fetch",
             "projects": [
@@ -179,7 +183,9 @@
         ],
         "options": {
           "command": "cargo build --frozen -p cowshed-api-gen -Z unstable-options --artifact-dir packages/6-platform/cowshed/.cache/api-generator",
-          "cwd": "{workspaceRoot}"
+          "cwd": "{workspaceRoot}",
+          "timeoutMs": 1200000,
+          "killAfterMs": 10000
         }
       },
       "api-generate": {
@@ -1103,10 +1109,11 @@
         }
       },
       "wire-fixtures": {
-        "executor": "nx:run-commands",
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
         "cache": true,
         "//": "The napi wire corpus is DERIVED from cowshed-core's DTOs: regenerating it is a build step with declared inputs, never a recipe an author has to remember after changing a DTO. Runs ahead of the cowshed-napi test fixture because crates/cowshed-napi includes the file with include_str!, so the corpus has to be current before any test binary compiles it in. The Rust assertion that the committed file equals what core serializes stays as the proof; this target is what keeps it true.",
         "dependsOn": [
+          "...",
           "api-check",
           {
             "target": "cargo-fetch",
@@ -1140,14 +1147,18 @@
         ],
         "options": {
           "command": "sh scripts/wire-fixtures.sh",
-          "cwd": "packages/6-platform/cowshed"
+          "cwd": "packages/6-platform/cowshed",
+          "parallelism": 4,
+          "timeoutMs": 1200000,
+          "killAfterMs": 10000
         }
       },
       "capability-probe": {
-        "executor": "nx:run-commands",
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
         "cache": true,
         "//": "rustc's verdict on the cowshed-core capability probe: each file of crates/cowshed-core/tests/capability_probe is a crate that must not compile, and scripts/capability-probe.sh checks them all with one cargo and writes what rustc said of each. public_api_contracts' lesser_capabilities_fail_to_compile_with_coordinator_authority reads that file and judges it, so no test compiles anything: cowshed-core's dependency build takes minutes on a cold runner, and no runner's progress bound is spent on it. Every cowshed-core runner depends on this target and keys on its output (nx.json targetDefaults), because which runner holds the test follows from the plugin's partition of the crate, not from anything declared here. Nx resolves one targetDefaults key per target, the most specific glob, so the cargo-test-cowshed-core-* key restates the apfs-test-root edge of cargo-test-cowshed-*.",
         "dependsOn": [
+          "...",
           {
             "target": "cargo-fetch",
             "projects": [
@@ -1161,12 +1172,14 @@
           "{projectRoot}/scripts/capability-probe.sh"
         ],
         "outputs": [
-          "{projectRoot}/{options.verdict}"
+          "{projectRoot}/.cache/capability-probe/diagnostics.json"
         ],
         "options": {
-          "verdict": ".cache/capability-probe/diagnostics.json",
-          "command": "sh scripts/capability-probe.sh {args.verdict}",
-          "cwd": "{projectRoot}"
+          "command": "sh scripts/capability-probe.sh .cache/capability-probe/diagnostics.json",
+          "cwd": "{projectRoot}",
+          "parallelism": 4,
+          "timeoutMs": 1200000,
+          "killAfterMs": 10000
         }
       },
       "capability-probe-test": {
@@ -1453,7 +1466,7 @@
         }
       },
       "apfs-test-sweep-bin": {
-        "executor": "nx:run-commands",
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
         "cache": true,
         "inputs": [
           "cargoClosure",
@@ -1469,6 +1482,7 @@
           "{projectRoot}/.cache/apfs-test-sweep/cowshed-test-sweep"
         ],
         "dependsOn": [
+          "...",
           {
             "projects": [
               "@smoothbricks/codebase"
@@ -1478,11 +1492,13 @@
         ],
         "options": {
           "cwd": ".",
-          "command": "cargo --frozen build -p cowshed-apfs --bin cowshed-test-sweep -Z unstable-options --artifact-dir packages/6-platform/cowshed/.cache/apfs-test-sweep"
+          "command": "cargo --frozen build -p cowshed-apfs --bin cowshed-test-sweep -Z unstable-options --artifact-dir packages/6-platform/cowshed/.cache/apfs-test-sweep",
+          "timeoutMs": 1200000,
+          "killAfterMs": 10000
         }
       },
       "sandbox-exec-bin": {
-        "executor": "nx:run-commands",
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
         "cache": true,
         "//": "cowshed-sandbox-exec, the sandbox launcher of a program that links cowshed-core and is not the cowshed binary (specs/cowshed/04_sandbox.md, Linux enforcement, The launcher). A Rust test binary is such a program: on Linux its fixtures name this artifact before they launch a sandboxed command (crates/cowshed-core/tests/support/sandbox_launcher.rs), so every cargo-test lane of cowshed-core and cowshed-cli depends on it. It is keyed on the crate closure it is built from, the same sources those lanes compile, because a launcher refuses a profile another build of the sandbox wrote. The cowshed binary is its own launcher and no distribution carries this one.",
         "inputs": [
@@ -1499,6 +1515,7 @@
           "{projectRoot}/.cache/sandbox-exec/cowshed-sandbox-exec"
         ],
         "dependsOn": [
+          "...",
           {
             "projects": [
               "@smoothbricks/codebase"
@@ -1508,7 +1525,9 @@
         ],
         "options": {
           "cwd": ".",
-          "command": "cargo --frozen build -p cowshed-core --bin cowshed-sandbox-exec -Z unstable-options --artifact-dir packages/6-platform/cowshed/.cache/sandbox-exec"
+          "command": "cargo --frozen build -p cowshed-core --bin cowshed-sandbox-exec -Z unstable-options --artifact-dir packages/6-platform/cowshed/.cache/sandbox-exec",
+          "timeoutMs": 1200000,
+          "killAfterMs": 10000
         }
       },
       "benchmark-apfs": {
