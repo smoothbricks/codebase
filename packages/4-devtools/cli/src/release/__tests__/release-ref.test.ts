@@ -208,6 +208,26 @@ describe('the release commit of a release with first releases', () => {
       expect(released.map((pkg) => `${pkg.projectName}@${pkg.version}`)).toEqual(['c@2.3.0']);
     });
   });
+
+  it('lists zero-diff Nx-versioned packages whose manifests already match their derived version', async () => {
+    await withFixtureRepo(async (root) => {
+      await writeFirstReleaseWorkspace(root, [
+        { ...a, version: '1.1.0' },
+        { ...c, version: '2.3.0' },
+      ]);
+      await git(root, ['add', '-A']);
+      await git(root, ['commit', '-m', 'chore: half-tagged previous release left 1.1.0 on disk']);
+
+      const firstReleases = listReleasePackages(root).filter((pkg) => pkg.projectName === 'c');
+      await commitReleaseWithFirstReleases(root, firstReleases, [{ projectName: 'a', version: '1.1.0' }]);
+
+      expect(await gitOutput(root, ['show', '-s', '--format=%B', 'HEAD'])).toBe(
+        ['chore(release): publish', '', '- project: a 1.1.0', '', '- project: c 2.3.0'].join('\n'),
+      );
+      const released = await releasePackagesAtRef(root, listReleasePackages(root), 'HEAD');
+      expect(released.map((pkg) => `${pkg.projectName}@${pkg.version}`)).toEqual(['a@1.1.0', 'c@2.3.0']);
+    });
+  });
 });
 
 describe('replacing the version of a manifest', () => {

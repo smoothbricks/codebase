@@ -81,6 +81,7 @@ export interface MonorepoPack {
 export interface ValidatePackRunHooks {
   packs?: readonly MonorepoPack[];
   runBuild?: (ctx: MonorepoContext, options?: ValidatePackOptions) => Promise<number> | number;
+  onCheckFailed?: (label: string, failures: number) => void;
 }
 
 export interface ValidatePackResult {
@@ -261,23 +262,33 @@ export async function runValidatePacks(
     await runFixPhase(ctx, selectedPacks, 'pre-build', 'fixPreBuild');
     const buildFailures = await build(ctx, options);
     if (buildFailures > 0) {
+      hooks.onCheckFailed?.('build', buildFailures);
       return { failures: buildFailures, failedChecks: 1 };
     }
     await runFixPhase(ctx, selectedPacks, 'post-build', 'fixPostBuild');
-    return runValidationPhases(ctx, selectedPacks, options, false);
+    return runValidationPhases(ctx, selectedPacks, options, false, hooks.onCheckFailed);
   }
 
-  const preBuild = await runValidationPhase(ctx, selectedPacks, options, 'pre-build', 'validatePreBuild', false);
+  const preBuild = await runValidationPhase(
+    ctx,
+    selectedPacks,
+    options,
+    'pre-build',
+    'validatePreBuild',
+    false,
+    hooks.onCheckFailed,
+  );
   if (preBuild.failures > 0 && options.failFast) {
     return preBuild;
   }
   const buildFailures = await build(ctx, options);
   if (buildFailures > 0) {
+    hooks.onCheckFailed?.('build', buildFailures);
     return { failures: preBuild.failures + buildFailures, failedChecks: preBuild.failedChecks + 1 };
   }
   return sumResults(
     preBuild,
-    await runValidationPhase(ctx, selectedPacks, options, 'post-build', 'validatePostBuild', true),
+    await runValidationPhase(ctx, selectedPacks, options, 'post-build', 'validatePostBuild', true, hooks.onCheckFailed),
   );
 }
 
@@ -286,6 +297,7 @@ async function runValidationPhases(
   selectedPacks: readonly MonorepoPack[],
   options: ValidatePackOptions,
   printedBefore: boolean,
+  onCheckFailed?: (label: string, failures: number) => void,
 ): Promise<ValidatePackResult> {
   const preBuild = await runValidationPhase(
     ctx,
@@ -294,13 +306,14 @@ async function runValidationPhases(
     'pre-build',
     'validatePreBuild',
     printedBefore,
+    onCheckFailed,
   );
   if (preBuild.failures > 0 && options.failFast) {
     return preBuild;
   }
   return sumResults(
     preBuild,
-    await runValidationPhase(ctx, selectedPacks, options, 'post-build', 'validatePostBuild', true),
+    await runValidationPhase(ctx, selectedPacks, options, 'post-build', 'validatePostBuild', true, onCheckFailed),
   );
 }
 
@@ -311,6 +324,7 @@ async function runValidationPhase(
   phase: 'pre-build' | 'post-build',
   method: 'validatePreBuild' | 'validatePostBuild',
   printedBefore: boolean,
+  onCheckFailed?: (label: string, failures: number) => void,
 ): Promise<ValidatePackResult> {
   let failures = 0;
   let failedChecks = 0;
@@ -350,6 +364,7 @@ async function runValidationPhase(
     failures += packFailures;
     if (packFailures > 0) {
       failedChecks++;
+      onCheckFailed?.(label, packFailures);
     }
     if (!options.verbose && packFailures > 0) {
       printCheckHeading(label, true);

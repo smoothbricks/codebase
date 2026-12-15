@@ -990,27 +990,24 @@ async function versionRelease(
     return runNxReleaseVersionPreview(root, plan);
   }
 
-  // Nx owns local release mutation: package versions, bun.lock updates, and the
-  // release commit. Tagging is deliberately withheld (`--git-tag=false`): this
-  // runs in every release-candidate job before Build, Lint, and Unit Tests, so a
-  // tag written here would survive a red candidate and collide on the next run.
-  // `smoo release tag` creates the tags once, in the publishing job.
-  if (plan.nx.length > 0) {
-    await runNxRelease(root, nxVersionArgs(nxVersionRun(plan)));
+  // Nx computes and stages version mutations for tagged packages, and smoo writes
+  // the single release commit listing every Nx-versioned package plus any first
+  // releases. Tagging is deliberately withheld: `smoo release tag` creates tags
+  // once, in the publishing job, after Build, Lint, and Unit Tests pass.
+  const versionedByNx = plan.nx.length === 0 ? [] : await executeNxVersion(root, nxVersionRun(plan));
+  if (versionedByNx.length > 0 || plan.firstReleases.length > 0) {
+    await commitReleaseWithFirstReleases(root, plan.firstReleases, versionedByNx);
   }
-  // A first release has no commits for Nx to derive a bump from, so smoo versions it and writes the one release commit
-  // once it is in, with whatever Nx staged.
-  if (plan.firstReleases.length > 0) {
-    await commitReleaseWithFirstReleases(root, plan.firstReleases);
-  }
-  return [];
+  return versionedByNx;
 }
 
 /**
- * The `nx release version` run a plan asks of Nx. The real run's arguments and the dry run's options both come from it,
- * so the preview cannot report what `smoo release version` would not write. Nx versions the plan's own packages and
- * commits them, unless the plan has first releases too: those join the one release commit, which smoo then writes, so
- * Nx only stages.
+ * The `nx release version` run a plan asks of Nx. The real run and the dry run
+ * share this shape so the preview cannot report what `smoo release version`
+ * would not write. Nx always stages without committing so smoo writes one
+ * release commit that records every Nx-versioned package (including zero-diff
+ * packages whose manifest already matched the derived version) and every first
+ * release.
  */
 interface NxVersionRun {
   specifier: string | undefined;
@@ -1020,25 +1017,36 @@ interface NxVersionRun {
 }
 
 function nxVersionRun(plan: ReleaseVersionPlan<ReleasePackage>): NxVersionRun {
-  const smooCommits = plan.firstReleases.length > 0;
   return {
     specifier: plan.bump === 'auto' ? undefined : plan.bump,
     projects: plan.nx.map((pkg) => pkg.projectName),
-    gitCommit: !smooCommits,
-    stageChanges: smooCommits,
+    gitCommit: false,
+    stageChanges: true,
   };
 }
 
-function nxVersionArgs(run: NxVersionRun): string[] {
-  return [
-    'version',
-    ...(run.specifier === undefined ? [] : [run.specifier]),
-    `--projects=${run.projects.join(',')}`,
-    `--git-commit=${run.gitCommit}`,
-    ...(run.stageChanges ? ['--stage-changes=true'] : []),
-    '--git-tag=false',
-    '--git-push=false',
-  ];
+async function executeNxVersion(root: string, run: NxVersionRun): Promise<ReleasePackage[]> {
+  return withNxWorkspaceRoot(root, async () => {
+    const { createAPI } = await importWorkspaceNx(root, 'src/command-line/release/version.js');
+    const result = await createAPI(
+      {},
+      false,
+    )({
+      specifier: run.specifier,
+      projects: run.projects,
+      gitCommit: false,
+      stageChanges: true,
+      gitTag: false,
+      gitPush: false,
+      dryRun: false,
+      verbose: true,
+    });
+    const packagesByProject = new Map(releasePackages(root).map((pkg) => [pkg.projectName, pkg]));
+    return Object.entries(result.projectsVersionData).flatMap(([projectName, data]) => {
+      const pkg = packagesByProject.get(projectName);
+      return pkg && data.newVersion ? [{ ...pkg, version: data.newVersion }] : [];
+    });
+  });
 }
 
 /**

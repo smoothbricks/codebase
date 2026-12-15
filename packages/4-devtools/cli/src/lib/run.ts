@@ -304,3 +304,14 @@ export function decode(bytes: Uint8Array): string {
 function trimTrailingNewline(value: string): string {
   return value.endsWith('\n') ? value.slice(0, -1) : value;
 }
+
+/**
+ * An expected CLI failure whose diagnostic details have already been rendered for the operator.
+ * `reportFatal` prints only its message — never an internal JS stack trace.
+ */
+export class CliDiagnosticError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CliDiagnosticError';
+  }
+}

@@ -18,6 +18,7 @@ import { releaseCommitParagraphs, releasedByCommit } from './core.js';
 export async function commitReleaseWithFirstReleases(
   root: string,
   firstReleases: readonly PackageInfo[],
+  versionedByNx: readonly Pick<PackageInfo, 'projectName' | 'version'>[] = [],
 ): Promise<void> {
   for (const pkg of firstReleases) {
     const text = readFileSync(pkg.packageJsonPath, 'utf8');
@@ -34,13 +35,25 @@ export async function commitReleaseWithFirstReleases(
   // Nx versions a package whose dependency it bumps from the version on disk, a first release included, and writes that
   // version into bun.lock too. The manifests are final now, and the lockfile follows them.
   syncBunLockfileVersions(root, { log: false, stage: true });
-  await run('git', ['add', '--', ...firstReleases.map((pkg) => pkg.packageJsonPath)], root);
+  if (firstReleases.length > 0) {
+    await run('git', ['add', '--', ...firstReleases.map((pkg) => pkg.packageJsonPath)], root);
+  }
 
   const shell = await releaseCandidateShell(root);
-  const listed = new Map(firstReleases.map((pkg) => [pkg.projectName, pkg.version]));
+  // Record every package Nx versioned alongside first releases: when a manifest on disk already holds the version Nx
+  // derived from its previous tag (for example after an interrupted or half-tagged release), writing it produces zero
+  // git diff, so the commit trailer is the only record keeping that package in the release. First releases override any
+  // dependent bump Nx may have computed from their pre-release manifest.
+  const listed = new Map<string, string>();
+  for (const pkg of versionedByNx) {
+    listed.set(pkg.projectName, pkg.version);
+  }
+  for (const pkg of firstReleases) {
+    listed.set(pkg.projectName, pkg.version);
+  }
   const released: PackageInfo[] = [];
   for (const pkg of listReleasePackages(root)) {
-    const versionBefore = (await shell.packageJsonAtRef('HEAD', pkg.path))?.version ?? null;
+    const versionBefore = (await shell.packageJsonAtRef('HEAD', pkg.path, pkg.name))?.version ?? null;
     if (releasedByCommit(pkg, versionBefore, listed)) {
       released.push(pkg);
     }

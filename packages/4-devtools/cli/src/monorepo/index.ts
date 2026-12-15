@@ -1,5 +1,5 @@
 import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
-import { run } from '../lib/run.js';
+import { CliDiagnosticError, run } from '../lib/run.js';
 import { getWorkspacePackages, listReleasePackages } from '../lib/workspace.js';
 import { type ProjectTargets, readProjectTargets } from '../nx/index.js';
 import { validateArchitecturePolicy } from './architecture-policy.js';
@@ -102,6 +102,7 @@ export async function initMonorepo(root: string, options: InitOptions): Promise<
 }
 
 export async function validateMonorepo(root: string, options: ValidateOptions = {}): Promise<void> {
+  const failedChecks: Array<{ label: string; failures: number }> = [];
   const result = await runValidatePacks(
     {
       root,
@@ -111,12 +112,21 @@ export async function validateMonorepo(root: string, options: ValidateOptions = 
       repairsPending: options.repairsPending,
     },
     options,
+    {
+      onCheckFailed: (label, failures) => {
+        failedChecks.push({ label, failures });
+      },
+    },
   );
   if (result.failures > 0) {
     const checkNoun = result.failedChecks === 1 ? 'check' : 'checks';
     const problemNoun = result.failures === 1 ? 'problem' : 'problems';
-    throw new Error(
-      `\n🔴 Monorepo validation failed: ${result.failedChecks} ${checkNoun} failed with ${result.failures} ${problemNoun}.`,
+    const details = failedChecks
+      .map((check) => `${check.label} (${check.failures} ${check.failures === 1 ? 'problem' : 'problems'})`)
+      .join(', ');
+    const suffix = details ? `: ${details}` : '';
+    throw new CliDiagnosticError(
+      `\n🔴 Monorepo validation failed: ${result.failedChecks} ${checkNoun} failed with ${result.failures} ${problemNoun}${suffix}.`,
     );
   }
   if (options.verbose) {

@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { Command, CommanderError, InvalidArgumentError, Option } from 'commander';
 import { variants } from './generate/index.js';
 import { cliPackageVersion } from './lib/cli-package.js';
-import { decode, findRepoRoot, printCommandOutput } from './lib/run.js';
+import { CliDiagnosticError, decode, findRepoRoot, printCommandOutput } from './lib/run.js';
 import { RELEASE_BUMPS } from './release/core.js';
 import { type DeploymentStage, parseDeploymentStage, parsePullRequestNumber } from './wrangler/stage.js';
 
@@ -42,6 +42,10 @@ export async function runCli(argv = process.argv.slice(2)): Promise<void> {
 export function reportFatal(error: unknown): void {
   if (!(error instanceof Error)) {
     console.error(error);
+    return;
+  }
+  if (error instanceof CliDiagnosticError) {
+    console.error(error.message);
     return;
   }
   console.error(error.stack ?? error.message);

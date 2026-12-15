@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { reportFatal, runCli } from './cli.js';
-import { mergeEnv } from './lib/run.js';
+import { CliDiagnosticError, mergeEnv } from './lib/run.js';
 
 const originalConsoleError = console.error;
 
@@ -25,6 +25,25 @@ describe('CLI fatal error reporting', () => {
     reportFatal(failure);
 
     expect(output).toEqual([[failure]]);
+  });
+
+  it('prints only the message with no stack trace for CliDiagnosticError', () => {
+    const output: unknown[][] = [];
+    console.error = (...args: unknown[]) => {
+      output.push(args);
+    };
+
+    reportFatal(
+      new CliDiagnosticError(
+        '\n🔴 Monorepo validation failed: 1 check failed with 5 problems: packed-package-manifest (post-build) (5 problems).',
+      ),
+    );
+
+    expect(output).toEqual([
+      [
+        '\n🔴 Monorepo validation failed: 1 check failed with 5 problems: packed-package-manifest (post-build) (5 problems).',
+      ],
+    ]);
   });
 });
 
