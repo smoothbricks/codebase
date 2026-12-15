@@ -315,9 +315,10 @@ export async function githubCiApplyOutputs(
   root: string,
   directories: string[],
   expectedSourceSha: string,
+  projects?: ProjectTargets[],
 ): Promise<void> {
   const { applyCollectedOutputs } = await loadOutputBoundary();
-  await applyCollectedOutputs(root, directories, expectedSourceSha);
+  await applyCollectedOutputs(root, directories, expectedSourceSha, projects);
 }
 
 async function loadOutputBoundary() {

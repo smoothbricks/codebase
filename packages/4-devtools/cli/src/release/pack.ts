@@ -91,7 +91,7 @@ function tarballFileName(pkg: Pick<PackageInfo, 'name' | 'version'>): string {
 export async function packReleaseTarball(
   root: string,
   pkg: PackageInfo,
-  options: { publishConfigRegistry?: string } = {},
+  options: { publishConfigRegistry?: string; skipReleaseCheck?: boolean } = {},
   nx: ReleasePackNx = WORKSPACE_NX,
 ): Promise<{ tarball: string; cleanup: () => Promise<void> }> {
   const tempDir = await mkdtemp(join(tmpdir(), 'smoo-pack-'));
@@ -100,7 +100,9 @@ export async function packReleaseTarball(
     await rm(tempDir, { recursive: true, force: true });
   };
   try {
-    await runReleaseCheckGate(root, pkg, nx);
+    if (options.skipReleaseCheck !== true) {
+      await runReleaseCheckGate(root, pkg, nx);
+    }
     console.log(`${pkg.name}@${pkg.version}: packing with bun pm pack`);
     await withPublishManifest(
       join(root, pkg.path),
@@ -166,7 +168,11 @@ export function releaseCheckGateRefusal(projectName: string, gate: NxTargetConfi
  *
  * Undeclared packages pack exactly as before.
  */
-async function runReleaseCheckGate(root: string, pkg: PackageInfo, nx: ReleasePackNx): Promise<void> {
+export async function runReleaseCheckGate(
+  root: string,
+  pkg: PackageInfo,
+  nx: ReleasePackNx = WORKSPACE_NX,
+): Promise<void> {
   const projects = await nx.loadProjects(root);
   const gate = projects[pkg.projectName]?.targets?.['release-check'];
   if (!gate) {

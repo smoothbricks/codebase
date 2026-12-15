@@ -302,9 +302,9 @@ describe('release planning with fixture git repositories', () => {
       const shell = new LocalGitRepairShell(runner);
       const summaries = await repairPendingTargets(shell, pending, restoreRef, false);
 
-      expect(shell.checkouts).toEqual([githubOnlySha, npmAndGithubSha, restoreRef]);
-      expect(shell.devenvLoads).toBe(3);
-      expect(shell.devenvRefs).toEqual([githubOnlySha, npmAndGithubSha, headSha]);
+      expect(shell.checkouts).toEqual([npmAndGithubSha, restoreRef]);
+      expect(shell.devenvLoads).toBe(2);
+      expect(shell.devenvRefs).toEqual([npmAndGithubSha, headSha]);
       await expect(readFile(join(runner, '.generated-tool-ref'), 'utf8')).resolves.toBe(`${headSha}\n`);
       expect(shell.builds).toEqual([{ head: npmAndGithubSha, packages: ['@scope/b'] }]);
       expect(shell.publishes).toEqual([{ name: '@scope/b', version: '2.0.0-beta.1', distTag: 'next', dryRun: false }]);

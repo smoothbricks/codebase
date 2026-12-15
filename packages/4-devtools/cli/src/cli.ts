@@ -347,12 +347,19 @@ function buildProgram(): Command {
     .option('--dry-run [dryRun]', 'run without pushing, publishing, or writing GitHub Releases', dryRunOption)
     .option('--ref <ref>', 'fixed release graph ref to inspect')
     .option('--platform-outputs <paths>', 'comma-separated cross-platform repair output roots grouped by release SHA')
+    .option('--repair-outputs <path>', 'prebuilt Linux repair outputs directory produced by linux-release-candidate')
     .option(
       '--incoming-release-state <path>',
       'directory holding release-head and release-state.bundle for the release arriving in this run',
     )
     .action(
-      async (options: { dryRun?: boolean; incomingReleaseState?: string; platformOutputs?: string; ref?: string }) => {
+      async (options: {
+        dryRun?: boolean;
+        incomingReleaseState?: string;
+        platformOutputs?: string;
+        repairOutputs?: string;
+        ref?: string;
+      }) => {
         // The source self-hosting shim has no Typia transform; release commands import transformed output validators.
         const { releaseRepairPending } = await import('./release/index.js');
         await releaseRepairPending(await findRepoRoot(), { ...options, dryRun: options.dryRun === true });
@@ -368,6 +375,8 @@ function buildProgram(): Command {
     )
     .requiredOption('--targets <targets>', 'comma-separated Nx platform target names or globs')
     .requiredOption('--output <path>', 'output directory for current and repair artifacts')
+    .option('--repair-outputs <path>', 'output directory for prebuilt Linux repair outputs alongside platform repairs')
+    .option('--repair-linux-targets <targets>', 'comma-separated supplemental Linux target globs for repairs')
     .option('--ref <ref>', 'fixed release graph ref to inspect')
     .option('--github-output <path>', 'append selected current platform projects to a GitHub Actions output file')
     .action(
@@ -376,6 +385,8 @@ function buildProgram(): Command {
         projects?: string;
         githubOutput?: string;
         output: string;
+        repairOutputs?: string;
+        repairLinuxTargets?: string;
         ref?: string;
         targets: string;
       }) => {
@@ -384,6 +395,16 @@ function buildProgram(): Command {
         await releaseCollectPlatformOutputs(await findRepoRoot(), options);
       },
     );
+  release
+    .command('build-repair-outputs')
+    .description('Build prebuilt Linux outputs for pending npm-missing historical releases')
+    .requiredOption('--output <path>', 'output directory for prebuilt repair artifacts')
+    .option('--linux-targets <targets>', 'comma-separated supplemental Linux target globs for repairs')
+    .option('--ref <ref>', 'fixed release graph ref to inspect')
+    .action(async (options: { output: string; linuxTargets?: string; ref?: string }) => {
+      const { releaseCollectRepairOutputs } = await import('./release/index.js');
+      await releaseCollectRepairOutputs(await findRepoRoot(), options);
+    });
   release
     .command('version')
     .description('Bump release package versions and create the release commit; writes no tags')

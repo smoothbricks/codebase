@@ -35,6 +35,23 @@ describe('GitHub release helpers', () => {
     });
   });
 
+  it('passes an explicit to ref when rendering changelog notes for a historical tag', () => {
+    expect(nxProjectChangelogArgs(stable, 'pkg@1.2.2', false, 'pkg@1.2.3')).toEqual({
+      version: '1.2.3',
+      projects: ['pkg'],
+      to: 'pkg@1.2.3',
+      gitCommit: false,
+      gitTag: false,
+      gitPush: false,
+      stageChanges: false,
+      createRelease: false,
+      forceChangelogGeneration: true,
+      deleteVersionPlans: false,
+      dryRun: false,
+      from: 'pkg@1.2.2',
+    });
+  });
+
   it('marks the Nx changelog request as a first release when there is no previous tag', () => {
     expect(nxProjectChangelogArgs(stable, null, true)).toEqual({
       version: '1.2.3',

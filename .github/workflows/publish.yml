@@ -65,9 +65,9 @@ jobs:
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-          # build-platform-outputs fetches the release branch and tags from origin
-          # (packages/4-devtools/cli/src/release/index.ts:335). This job pushes nothing, but a private origin refuses
-          # that fetch without the checkout credential, so it stays persisted.
+          # Prebuilt repair planning (build-platform-outputs / build-repair-outputs)
+          # fetches the release branch and tags from origin. This job pushes nothing,
+          # but a private origin refuses that fetch without the checkout credential.
           persist-credentials: true
 
       # Step 3
@@ -173,8 +173,8 @@ jobs:
           SMOO_RELEASE_PROJECTS: ${{ inputs.projects }}
         run:
           smoo release build-platform-outputs --bump "${{ inputs.bump }}" --projects "$SMOO_RELEASE_PROJECTS" --ref "${{
-          github.sha }}" --targets "*-macos" --output "${{ runner.temp }}/macos-platform-outputs" --github-output
-          "$GITHUB_OUTPUT"
+          github.sha }}" --targets "*-macos" --output "${{ runner.temp }}/macos-platform-outputs" --repair-outputs "${{
+          runner.temp }}/repair-build-outputs" --repair-linux-targets "*-linux" --github-output "$GITHUB_OUTPUT"
 
       # Step 16
       - name: 📋 Plan macOS platform test manifest
@@ -256,9 +256,20 @@ jobs:
           retention-days: 1
           include-hidden-files: true
 
+      # Step 24
+      - name: 📤 Upload repair build outputs
+        if: success()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: publish-repair-outputs-${{ github.run_id }}
+          path: ${{ runner.temp }}/repair-build-outputs
+          if-no-files-found: error
+          retention-days: 1
+          include-hidden-files: true
+
       # --- Cleanup ------------------------------------------------------------
 
-      # Step 24
+      # Step 25
       - name: 🧹 Cleanup and cache Nix/devenv
         # success() is default; always() still saves GH Nix cache after a red job.
         if: always()
@@ -417,8 +428,9 @@ jobs:
       - name: 🧯 Repair pending releases
         run:
           smoo release repair-pending --ref "${{ github.sha }}" --platform-outputs "${{ runner.temp
-          }}/publish-artifacts/publish-macos-outputs-${{ github.run_id }}/repairs" --incoming-release-state "${{
-          runner.temp }}/publish-artifacts/publish-release-state-${{ github.run_id }}" --dry-run "${{ inputs.dry_run }}"
+          }}/publish-artifacts/publish-macos-outputs-${{ github.run_id }}/repairs" --repair-outputs "${{ runner.temp
+          }}/publish-artifacts/publish-repair-outputs-${{ github.run_id }}" --incoming-release-state "${{ runner.temp
+          }}/publish-artifacts/publish-release-state-${{ github.run_id }}" --dry-run "${{ inputs.dry_run }}"
 
       # Step 8
       - name: ♻️ Restore validated release state

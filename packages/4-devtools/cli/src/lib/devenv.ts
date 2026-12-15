@@ -1,8 +1,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { $ } from 'bun';
-import { decode, mergeEnv, printCommandOutput } from './run.js';
+import { decode, runInteractiveStatus } from './run.js';
 
 type EnvSnapshot = Record<string, string>;
 
@@ -31,15 +30,17 @@ async function loadDevenvEnv(root: string): Promise<EnvSnapshot> {
   const envPath = join(tempDir, 'env');
   try {
     // A login shell reloads host profiles and can replace the selected Nix toolchain in PATH.
-    const result = await $`devenv shell -- bash -c ${'env -0 > "$1"'} bash ${envPath}`
-      .cwd(join(root, 'tooling', 'direnv'))
-      .env(mergeEnv(undefined, CHECKOUT_OWNED_TTSC_VARS))
-      .quiet()
-      .nothrow();
-    if (result.exitCode !== 0) {
-      printCommandOutput(decode(result.stdout), decode(result.stderr));
+    // Stream stdio live so Nix realization progress is visible instead of buffered silently.
+    const exitCode = await runInteractiveStatus(
+      'devenv',
+      ['shell', '--', 'bash', '-c', 'env -0 > "$1"', 'bash', envPath],
+      join(root, 'tooling', 'direnv'),
+      undefined,
+      CHECKOUT_OWNED_TTSC_VARS,
+    );
+    if (exitCode !== 0) {
       throw new Error(
-        `devenv shell failed with exit code ${result.exitCode}. Ensure devenv is installed and the tooling/direnv shell is valid.`,
+        `devenv shell failed with exit code ${exitCode}. Ensure devenv is installed and the tooling/direnv shell is valid.`,
       );
     }
     return parseNulEnv(await readFile(envPath));

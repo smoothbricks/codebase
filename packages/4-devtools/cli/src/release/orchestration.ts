@@ -17,7 +17,7 @@ export interface ReleaseSummary<Package extends ReleasePackageInfo = ReleasePack
 
 export interface ReleaseCompletionShell<Package extends ReleasePackageInfo = ReleasePackageInfo> {
   gitHead(): Promise<string>;
-  pushReleaseRefs(packages: Package[]): Promise<boolean>;
+  pushReleaseRefs(packages: Package[], targetRef?: string): Promise<boolean>;
   listNpmMissingPackages(packages: Package[]): Promise<Package[]>;
   buildReleaseCandidate(packages: Package[]): Promise<void>;
   publishPackage(pkg: Package, distTag: string, dryRun: boolean): Promise<void>;
@@ -293,38 +293,64 @@ export function deferRepairPackagesAwaitingIncomingFirstReleases<Package extends
   };
 }
 
+export interface RepairPendingOptions {
+  /**
+   * When true, a fast producer job already built and validated every npm-missing
+   * repair target's outputs. This runner only checks out npm-missing targets to
+   * apply those prebuilt outputs and pack/publish, never entering historical
+   * devenv shells or compiling anything.
+   */
+  prebuiltRepairs?: boolean;
+}
+
 export async function repairPendingTargets<Package extends ReleasePackageInfo>(
   shell: ReleaseRepairShell<Package>,
   targets: Array<ReleaseTarget<Package>>,
   restoreRef: string,
   dryRun: boolean,
+  options: RepairPendingOptions = {},
 ): Promise<Array<ReleaseSummary<Package>>> {
   if (dryRun) {
     return targets.map((target) => repairDryRunSummary(target));
   }
 
+  const prebuiltRepairs = options.prebuiltRepairs === true;
   const summaries: Array<ReleaseSummary<Package>> = [];
+  let checkedOutHistorical = false;
+  let loadedHistoricalDevenv = false;
   try {
     for (const target of targets) {
-      await shell.checkout(target.sha);
       if (target.packages.length === 0) {
         throw new Error(`Release commit ${target.sha} has no release packages after checkout.`);
       }
+      const needsNpm = target.npmPackages.length > 0;
+      if (needsNpm) {
+        await shell.checkout(target.sha);
+        checkedOutHistorical = true;
+      }
       shell.beforeRepairTarget?.(target);
       try {
-        summaries.push(
-          await shell.withDevenvEnv(async () => {
-            await shell.prepareRepairTarget?.(target);
-            return completeRepairTargetAtHead(shell, target, dryRun);
-          }),
-        );
+        if (needsNpm && !prebuiltRepairs) {
+          loadedHistoricalDevenv = true;
+          summaries.push(
+            await shell.withDevenvEnv(async () => {
+              await shell.prepareRepairTarget?.(target);
+              return completeRepairTargetAtHead(shell, target, dryRun);
+            }),
+          );
+        } else {
+          await shell.prepareRepairTarget?.(target);
+          summaries.push(await completeRepairTargetAtHead(shell, target, dryRun));
+        }
       } finally {
         shell.afterRepairTarget?.(target);
       }
     }
   } finally {
-    await shell.checkout(restoreRef);
-    if (targets.length > 0) {
+    if (checkedOutHistorical) {
+      await shell.checkout(restoreRef);
+    }
+    if (loadedHistoricalDevenv) {
       // Loading devenv at a historical release can rebuild ignored tool outputs
       // from that checkout. Refresh after restoring HEAD so later release phases
       // cannot combine the current CLI with an older Nx plugin build.
@@ -388,10 +414,10 @@ export async function completeRepairTargetAtHead<Package extends ReleasePackageI
   dryRun: boolean,
 ): Promise<ReleaseSummary<Package>> {
   return completePlannedRelease(shell, {
-    sha: await shell.gitHead(),
+    sha: target.sha,
     dryRun,
     packages: target.packages,
-    pushed: dryRun ? false : await shell.pushReleaseRefs(target.packages),
+    pushed: dryRun ? false : await shell.pushReleaseRefs(target.packages, target.sha),
     npmMissingPackages: target.npmPackages,
     githubMissingPackages: target.githubPackages,
     rerunRequired: false,

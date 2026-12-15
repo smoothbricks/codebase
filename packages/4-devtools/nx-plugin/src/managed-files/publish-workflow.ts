@@ -1023,18 +1023,10 @@ function renderLinuxReleaseCandidateSteps(
         '        with:',
         `          ref: ${githubExpression('github.sha')}`,
         '          fetch-depth: 0',
-        ...(linuxCross
-          ? [
-              '          # build-platform-outputs fetches the release branch and tags from origin',
-              '          # (packages/4-devtools/cli/src/release/index.ts:335). This job pushes nothing, but a private origin refuses',
-              '          # that fetch without the checkout credential, so it stays persisted.',
-              '          persist-credentials: true',
-            ]
-          : [
-              '          # No remote is read or written from this job: the clone is complete and the',
-              '          # candidate commit leaves only as the transferred bundle.',
-              '          persist-credentials: false',
-            ]),
+        '          # Prebuilt repair planning (build-platform-outputs / build-repair-outputs)',
+        '          # fetches the release branch and tags from origin. This job pushes nothing,',
+        '          # but a private origin refuses that fetch without the checkout credential.',
+        '          persist-credentials: true',
       );
     } else if (step.kind === PublishWorkflowStepKind.Build) {
       lines.push(
@@ -1078,6 +1070,9 @@ function renderLinuxReleaseCandidateSteps(
       stepNumber += 1;
     }
     if (step.kind === PublishWorkflowStepKind.Build && linuxCross) {
+      const repairLinuxArg = hasLinuxPlatformTargets(options)
+        ? ` --repair-linux-targets "${LINUX_PLATFORM_TARGET_GLOBS.join(',')}"`
+        : '';
       lines.push(
         '',
         `      # Step ${stepNumber++}`,
@@ -1089,7 +1084,7 @@ function renderLinuxReleaseCandidateSteps(
         `          smoo release build-platform-outputs --bump "${githubExpression(
           'inputs.bump',
         )}" --projects "$SMOO_RELEASE_PROJECTS" --ref "${githubExpression('github.sha')}" --targets "${macosPlatformTargetSelector(options)}" --output`,
-        `          "${githubExpression('runner.temp')}/macos-platform-outputs" --github-output "$GITHUB_OUTPUT"`,
+        `          "${githubExpression('runner.temp')}/macos-platform-outputs" --repair-outputs "${githubExpression('runner.temp')}/repair-build-outputs"${repairLinuxArg} --github-output "$GITHUB_OUTPUT"`,
       );
       if (hasLinuxCrossMacosVerify(options)) {
         lines.push(
@@ -1102,6 +1097,17 @@ function renderLinuxReleaseCandidateSteps(
           `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}" --projects "${githubExpression('steps.platform-outputs.outputs.projects')}" --output "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-manifest.json" --stage-runner "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-runner.mjs"`,
         );
       }
+    } else if (step.kind === PublishWorkflowStepKind.Build) {
+      const linuxTargetsArg = hasLinuxPlatformTargets(options)
+        ? ` --linux-targets "${LINUX_PLATFORM_TARGET_GLOBS.join(',')}"`
+        : '';
+      lines.push(
+        '',
+        `      # Step ${stepNumber++}`,
+        '      - name: 🛠️ Build pending repair outputs',
+        '        run:',
+        `          smoo release build-repair-outputs --ref "${githubExpression('github.sha')}" --output "${githubExpression('runner.temp')}/repair-build-outputs"${linuxTargetsArg}`,
+      );
     }
     lines.push('');
   }
@@ -1171,6 +1177,15 @@ function renderLinuxReleaseCandidateSteps(
     );
   }
   lines.push(
+    '',
+    `      # Step ${stepNumber++}`,
+    ...artifactStepLines(options.actionsProvider, '📤 Upload repair build outputs', 'upload', [
+      `name: publish-repair-outputs-${githubExpression('github.run_id')}`,
+      `path: ${githubExpression('runner.temp')}/repair-build-outputs`,
+      'if-no-files-found: error',
+      'retention-days: 1',
+      'include-hidden-files: true',
+    ]),
     '',
     '      # --- Cleanup ------------------------------------------------------------',
     '',
@@ -1410,7 +1425,9 @@ function renderFinalLinuxPublishSteps(options: PublishWorkflowDefinitionOptions)
     `          smoo release repair-pending --ref "${githubExpression('github.sha')}" --platform-outputs`,
     `          "${macosPlatformArtifactNames(options)
       .map((name) => `${githubExpression('runner.temp')}/publish-artifacts/${name}/repairs`)
-      .join(',')}" --incoming-release-state`,
+      .join(',')}" --repair-outputs`,
+    `          "${githubExpression('runner.temp')}/publish-artifacts/publish-repair-outputs-${githubExpression('github.run_id')}"`,
+    `          --incoming-release-state`,
     `          "${githubExpression('runner.temp')}/publish-artifacts/publish-release-state-${githubExpression('github.run_id')}"`,
     `          --dry-run "${githubExpression('inputs.dry_run')}"`,
     '',

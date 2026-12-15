@@ -841,7 +841,7 @@ describe('publish workflow definition', () => {
     const finalJob = platform.slice(platform.indexOf('  publish-on-linux:'));
 
     expect(stepAnchorNumbers(singleJob)).toEqual(Array.from({ length: 17 }, (_, index) => index + 1));
-    expect(stepAnchorNumbers(linuxCandidate)).toEqual(Array.from({ length: 20 }, (_, index) => index + 1));
+    expect(stepAnchorNumbers(linuxCandidate)).toEqual(Array.from({ length: 22 }, (_, index) => index + 1));
     expect(stepAnchorNumbers(macosPlatform)).toEqual(Array.from({ length: 10 }, (_, index) => index + 1));
     expect(stepAnchorNumbers(finalJob)).toEqual(Array.from({ length: 14 }, (_, index) => index + 1));
     expect(singleJob).toContain('# Step 15\n      - name: 🏷️ Tag release');
@@ -849,7 +849,7 @@ describe('publish workflow definition', () => {
     expect(singleJob).toContain('# Step 17\n      - name: 🧹 Cleanup and cache Nix/devenv');
     expect(linuxCandidate).toContain('# Step 11\n      - name: 🔒 Capture candidate release SHA');
     expect(linuxCandidate).toContain('# Step 7\n      - name: ✅ Check managed monorepo files');
-    expect(linuxCandidate).toContain('# Step 20\n      - name: 🧹 Cleanup and cache Nix/devenv');
+    expect(linuxCandidate).toContain('# Step 22\n      - name: 🧹 Cleanup and cache Nix/devenv');
     expect(macosPlatform).toContain('# Step 6\n      - name: 🔢 Version release');
     expect(macosPlatform).toContain('# Step 7\n      - name: 🍎 Build selected macOS and iOS release outputs');
     expect(macosPlatform).toContain('# Step 10\n      - name: 🧹 Cleanup and cache Nix/devenv');
@@ -1065,6 +1065,7 @@ describe('publish workflow definition', () => {
     expect(foldedRunCommand(finalJob, '🧯 Repair pending releases')).toBe(
       'smoo release repair-pending --ref "${{ github.sha }}" --platform-outputs ' +
         '"${{ runner.temp }}/publish-artifacts/publish-macos-outputs-${{ github.run_id }}/repairs" ' +
+        '--repair-outputs "${{ runner.temp }}/publish-artifacts/publish-repair-outputs-${{ github.run_id }}" ' +
         '--incoming-release-state "${{ runner.temp }}/publish-artifacts/publish-release-state-${{ github.run_id }}" ' +
         '--dry-run "${{ inputs.dry_run }}"',
     );
@@ -1124,8 +1125,8 @@ describe('publish workflow definition', () => {
       expect(workflow.jobs[job]['timeout-minutes']).toBe(minutes);
     }
     const expectedPersist: Record<string, boolean> = {
-      // The candidate reads and writes no remote: the clone is complete.
-      'linux-release-candidate': false,
+      // Prebuilt repair planning fetches origin's release branch and tags, which a private origin refuses anonymously.
+      'linux-release-candidate': true,
       // build-platform-outputs fetches origin's release branch and tags, which a private origin refuses anonymously.
       'macos-platform': true,
       // smoo publish and pending-release repair push release refs.
@@ -1140,7 +1141,7 @@ describe('publish workflow definition', () => {
       }
     }
     expect(rendered).not.toContain('blob:none');
-    expect(rendered).toContain('# No remote is read or written from this job: the clone is complete and the');
+    expect(rendered).toContain('# Prebuilt repair planning (build-platform-outputs / build-repair-outputs)');
     expect(rendered).toContain('# build-platform-outputs fetches the release branch and tags from origin');
     expect(rendered).toContain('# smoo publish and pending-release repair push release refs.');
     const steps = Object.values(workflow.jobs).flatMap((job) => job.steps);
@@ -1407,6 +1408,7 @@ describe('publish workflow definition', () => {
               'publish-release-outputs-${{ github.run_id }}',
               'publish-linux-outputs-${{ github.run_id }}',
               'publish-macos-outputs-${{ github.run_id }}',
+              'publish-repair-outputs-${{ github.run_id }}',
             ]
           : ['trace-results-${{ github.run_id }}'];
         expect(selected.map((step) => step.with?.name).sort()).toEqual(expectedNames.sort());
@@ -1453,6 +1455,7 @@ describe('publish workflow definition', () => {
       'smoo release repair-pending --ref "${{ github.sha }}" --platform-outputs ' +
         '"${{ runner.temp }}/publish-artifacts/publish-macos-arm64-outputs-${{ github.run_id }}/repairs,' +
         '${{ runner.temp }}/publish-artifacts/publish-macos-x64-outputs-${{ github.run_id }}/repairs" ' +
+        '--repair-outputs "${{ runner.temp }}/publish-artifacts/publish-repair-outputs-${{ github.run_id }}" ' +
         '--incoming-release-state "${{ runner.temp }}/publish-artifacts/publish-release-state-${{ github.run_id }}" ' +
         '--dry-run "${{ inputs.dry_run }}"',
     );
@@ -2327,7 +2330,7 @@ it('keeps job-local step anchors contiguous once Cargo credentials add a setup s
   // Each job gains exactly one step over the credential-free counts, and the
   // hand-numbered platform renderers must renumber with it.
   expect(stepAnchorNumbers(singleJob)).toEqual(Array.from({ length: 18 }, (_, index) => index + 1));
-  expect(stepAnchorNumbers(linuxCandidate)).toEqual(Array.from({ length: 21 }, (_, index) => index + 1));
+  expect(stepAnchorNumbers(linuxCandidate)).toEqual(Array.from({ length: 23 }, (_, index) => index + 1));
   expect(stepAnchorNumbers(macosPlatform)).toEqual(Array.from({ length: 11 }, (_, index) => index + 1));
   expect(stepAnchorNumbers(finalJob)).toEqual(Array.from({ length: 15 }, (_, index) => index + 1));
 });

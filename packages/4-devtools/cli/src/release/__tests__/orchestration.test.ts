@@ -49,15 +49,30 @@ describe('release orchestration', () => {
     expect(summaries[0]?.githubReleases.map((pkg) => pkg.name)).toEqual(['@scope/prerelease']);
   });
 
-  it('skips build and publish for GitHub-only repair targets', async () => {
+  it('skips checkout, devenv, build, and publish for GitHub-only repair targets', async () => {
     const target = releaseTarget('github-only', [prerelease], [], [prerelease]);
     const shell = new RecordingRepairShell();
 
     await repairPendingTargets(shell, [target], 'restore-ref', false);
 
+    expect(shell.checkouts).toEqual([]);
+    expect(shell.devenvLoads).toBe(0);
     expect(shell.builds).toEqual([]);
     expect(shell.publishes).toEqual([]);
     expect(shell.githubCreates).toEqual([{ name: '@scope/prerelease', dryRun: false }]);
+  });
+
+  it('skips historical devenv loads when npm repairs use prebuilt outputs', async () => {
+    const target = releaseTarget('older-release', [stable], [stable], [stable]);
+    const shell = new RecordingRepairShell();
+
+    await repairPendingTargets(shell, [target], 'restore-ref', false, { prebuiltRepairs: true });
+
+    expect(shell.checkouts).toEqual(['older-release', 'restore-ref']);
+    expect(shell.devenvLoads).toBe(0);
+    expect(shell.builds).toEqual([['@scope/stable']]);
+    expect(shell.publishes).toEqual([{ name: '@scope/stable', distTag: 'latest', dryRun: false }]);
+    expect(shell.githubCreates).toEqual([{ name: '@scope/stable', dryRun: false }]);
   });
 
   it('dry-run repair reports planned targets without checkout, devenv, build, publish, or GitHub calls', async () => {

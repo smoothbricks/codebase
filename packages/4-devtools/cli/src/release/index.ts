@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { appendFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -70,7 +70,7 @@ import {
   RELEASE_CONFIGURATION,
 } from '@smoothbricks/nx-plugin/workspace-config-policy';
 import { ciApiContext } from '../github-ci/api.js';
-import { readProjectTargets } from '../nx/index.js';
+import { type ProjectTargets, readProjectTargets } from '../nx/index.js';
 import {
   bootstrapNpmPackages,
   type BootstrapNpmPackagesOptions,
@@ -132,7 +132,7 @@ import {
   runReleaseTag,
   runReleaseVersion,
 } from './orchestration.js';
-import { packReleaseTarball } from './pack.js';
+import { packReleaseTarball, runReleaseCheckGate } from './pack.js';
 import {
   assertPrivatePackage,
   npmPackageExists as npmPackageExistsOnRegistry,
@@ -183,6 +183,8 @@ export interface ReleaseRepairPendingOptions {
   incomingReleaseState?: string;
   /** Comma-separated collected-output roots, one per platform matrix leg. */
   platformOutputs?: string;
+  /** Directory of prebuilt repair outputs (`build`, optional `linux`, `project-targets.json`) grouped by release SHA. */
+  repairOutputs?: string;
   ref?: string;
 }
 
@@ -192,9 +194,35 @@ export interface ReleasePlatformOutputsOptions {
   projects?: string;
   githubOutput?: string;
   output: string;
+  /** Optional directory where repair `build` (and optional Linux) outputs are collected alongside platform repairs. */
+  repairOutputs?: string;
+  /** Optional comma-separated Linux platform target globs to collect into `repairOutputs` (e.g. `*-linux`). */
+  repairLinuxTargets?: string;
   ref?: string;
   targets: string;
 }
+
+export interface ReleaseRepairOutputsOptions {
+  /** Output directory where repair `build` (and optional Linux) outputs are collected by release SHA. */
+  output: string;
+  /** Optional comma-separated Linux platform target globs to collect alongside `build` (e.g. `*-linux`). */
+  linuxTargets?: string;
+  ref?: string;
+}
+
+interface RepairOutputsManifestEntry {
+  sha: string;
+  hasLinuxOutputs: boolean;
+  releaseCheckVerified: boolean;
+}
+
+interface RepairOutputsManifest {
+  version: 1;
+  targets: RepairOutputsManifestEntry[];
+}
+
+const parseRepairOutputsManifestText = typia.json.createIsParse<RepairOutputsManifest>();
+const parseProjectTargetsText = typia.json.createIsParse<ProjectTargets[]>();
 
 export interface ReleaseTrustPublisherOptions {
   dryRun?: boolean;
@@ -371,11 +399,14 @@ export async function releaseRepairPending(root: string, options: ReleaseRepairP
   }
   logPendingReleaseTargets(targets, REPAIR_LABEL);
   const platformOutputs = platformOutputRoots(root, options.platformOutputs);
+  const repairOutputsRoot = options.repairOutputs ? resolve(root, options.repairOutputs) : undefined;
+  const repairManifest = repairOutputsRoot ? await readRepairOutputsManifest(repairOutputsRoot) : undefined;
   const summaries = await repairPendingTargets(
-    releaseRepairShell(root, platformOutputs),
+    releaseRepairShell(root, platformOutputs, repairOutputsRoot, repairManifest),
     targets,
     restoreRef,
     options.dryRun === true,
+    { prebuiltRepairs: repairOutputsRoot !== undefined },
   );
   await writeRepairSummary(summaries, options.dryRun === true);
 }
@@ -456,23 +487,53 @@ export async function releaseCollectPlatformOutputs(
     allowEmptyProjects: true,
   });
 
-  // Only a macOS runner can produce these, and the Linux publishing job that
-  // repairs a pending release cannot. So this builds the macOS half for every
-  // still-incomplete release alongside the current one; nothing is repaired here.
+  // Build repair outputs for every still-incomplete release alongside the current
+  // one on this producer runner; nothing is published or mutated remotely here.
   console.log(`${PLATFORM_OUTPUTS_LABEL}: planning repair outputs from ${releaseRef}.`);
   const targets = await listPendingReleaseTargets(root, releaseRef, PLATFORM_OUTPUTS_LABEL);
   logPendingReleaseTargets(targets, PLATFORM_OUTPUTS_LABEL);
+  const repairOutputRoot = options.repairOutputs ? resolve(root, options.repairOutputs) : undefined;
+  const repairEntries: RepairOutputsManifestEntry[] = [];
   await collectRepairPlatformOutputs(
-    releaseRepairOutputsShell(root, options.targets, join(outputRoot, 'repairs')),
+    releaseRepairOutputsShell(root, {
+      platformTargets: options.targets,
+      platformOutputRoot: join(outputRoot, 'repairs'),
+      repairOutputRoot,
+      repairLinuxTargets: options.repairLinuxTargets,
+      recordedEntries: repairEntries,
+    }),
     targets,
     restoreRef,
   );
+  if (repairOutputRoot) {
+    await writeRepairOutputsManifest(repairOutputRoot, repairEntries);
+  }
   if (options.githubOutput) {
     const projects = [
       ...new Set(currentRuns.runs.flatMap((run) => run.projects.map((project) => project.project))),
     ].sort((left, right) => left.localeCompare(right));
     await appendFile(options.githubOutput, `projects=${projects.join(',')}\n`);
   }
+}
+
+export async function releaseCollectRepairOutputs(root: string, options: ReleaseRepairOutputsOptions): Promise<void> {
+  const restoreRef = await gitHead(root);
+  const releaseRef = await fetchReleaseRepairRef(root, REPAIR_LABEL, options.ref);
+  console.log(`${REPAIR_LABEL}: planning prebuilt Linux repair outputs from ${releaseRef}.`);
+  const targets = await listPendingReleaseTargets(root, releaseRef, REPAIR_LABEL);
+  logPendingReleaseTargets(targets, REPAIR_LABEL);
+  const repairOutputRoot = resolve(root, options.output);
+  const repairEntries: RepairOutputsManifestEntry[] = [];
+  await collectRepairPlatformOutputs(
+    releaseRepairOutputsShell(root, {
+      repairOutputRoot,
+      repairLinuxTargets: options.linuxTargets,
+      recordedEntries: repairEntries,
+    }),
+    targets,
+    restoreRef,
+  );
+  await writeRepairOutputsManifest(repairOutputRoot, repairEntries);
 }
 
 export async function releaseTrustPublisher(root: string, options: ReleaseTrustPublisherOptions): Promise<void> {
@@ -795,11 +856,17 @@ async function listUnpublishedPackages(root: string, packages: ReleasePackage[])
   return states.filter((state) => !state.published).map((state) => state.pkg);
 }
 
-async function publishPackedPackage(root: string, pkg: ReleasePackage, tag: string, dryRun: boolean): Promise<void> {
+async function publishPackedPackage(
+  root: string,
+  pkg: ReleasePackage,
+  tag: string,
+  dryRun: boolean,
+  options: { skipReleaseCheck?: boolean } = {},
+): Promise<void> {
   const destination = selectPublishDestination(root, pkg);
   if (destination.kind === 'private') {
     assertPrivatePackage(pkg, destination.registry);
-    await publishPrivatePackedPackage(root, pkg, tag, dryRun, destination.registry);
+    await publishPrivatePackedPackage(root, pkg, tag, dryRun, destination.registry, options);
     return;
   }
   // Public trusted publishing requires the package's publisher binding to
@@ -820,7 +887,7 @@ async function publishPackedPackage(root: string, pkg: ReleasePackage, tag: stri
     pkg,
     {
       publish: async () => {
-        const { tarball, cleanup } = await packReleaseTarball(root, pkg);
+        const { tarball, cleanup } = await packReleaseTarball(root, pkg, options);
         try {
           await runNpmPublish(root, ['publish', tarball, ...args.slice(1)]);
         } finally {
@@ -863,8 +930,12 @@ async function publishPrivatePackedPackage(
   tag: string,
   dryRun: boolean,
   registry: PrivateNpmRegistry,
+  options: { skipReleaseCheck?: boolean } = {},
 ): Promise<void> {
-  const { tarball, cleanup } = await packReleaseTarball(root, pkg, { publishConfigRegistry: registry.registry });
+  const { tarball, cleanup } = await packReleaseTarball(root, pkg, {
+    publishConfigRegistry: registry.registry,
+    skipReleaseCheck: options.skipReleaseCheck,
+  });
   try {
     const args = privateNpmPublishArgs(tarball, tag, registry);
     if (dryRun) {
@@ -1268,16 +1339,20 @@ async function previousReleaseTag(root: string, pkg: ReleasePackage, currentTag:
   );
 }
 
-async function ensureLocalReleaseTags(root: string, packages: readonly ReleasePackageInfo[]): Promise<void> {
+async function ensureLocalReleaseTags(
+  root: string,
+  packages: readonly ReleasePackageInfo[],
+  targetRef = 'HEAD',
+): Promise<void> {
   for (const pkg of packages) {
     const tag = releaseTag(pkg);
     if (await gitRefExists(root, `refs/tags/${tag}`)) {
-      if (!(await gitTagPointsAt(root, tag, 'HEAD'))) {
-        throw new Error(`Release tag ${tag} exists but does not point at HEAD.`);
+      if (!(await gitTagPointsAt(root, tag, targetRef))) {
+        throw new Error(`Release tag ${tag} exists but does not point at ${targetRef}.`);
       }
       continue;
     }
-    await run('git', ['tag', '-a', tag, '-m', tag, 'HEAD'], root);
+    await run('git', ['tag', '-a', tag, '-m', tag, targetRef], root);
   }
 }
 
@@ -1294,11 +1369,15 @@ function isNonFastForwardPushError(stderr: string): boolean {
   return /non-fast-forward|fetch first|failed to push some refs|stale info/i.test(stderr);
 }
 
-export async function pushReleaseRefs(root: string, packages: readonly ReleasePackageInfo[]): Promise<boolean> {
+export async function pushReleaseRefs(
+  root: string,
+  packages: readonly ReleasePackageInfo[],
+  targetRef = 'HEAD',
+): Promise<boolean> {
   const branch = await releaseBranch(root);
   const remote = await releaseRemote(root, branch);
-  const releaseSha = await gitHead(root);
-  await ensureLocalReleaseTags(root, packages);
+  const releaseSha = await gitSha(root, targetRef);
+  await ensureLocalReleaseTags(root, packages, targetRef);
   const remoteRef = `${remote}/${branch}`;
   const maxAttempts = releasePushMaxAttempts();
 
@@ -1416,7 +1495,7 @@ function releaseCompletionShell(root: string, prebuiltOutputs?: string[]): Relea
   const projectTargets = prebuilt ? readProjectTargets(root) : Promise.resolve([]);
   return {
     gitHead: () => gitHead(root),
-    pushReleaseRefs: (packages) => pushReleaseRefs(root, packages),
+    pushReleaseRefs: (packages, targetRef) => pushReleaseRefs(root, packages, targetRef),
     listNpmMissingPackages: (packages) => listUnpublishedPackages(root, packages),
     buildReleaseCandidate: (packages) =>
       prepareReleaseCandidate(
@@ -1479,16 +1558,71 @@ function releaseTargetCheckoutShell(root: string) {
  * and `apply-outputs` can verify them together. A leg that built nothing for a
  * pending sha still contributes an empty manifest; a missing leg is an error.
  */
-function releaseRepairShell(root: string, platformOutputs: readonly string[]): ReleaseRepairShell<ReleasePackage> {
+async function writeRepairOutputsManifest(
+  repairOutputRoot: string,
+  entries: readonly RepairOutputsManifestEntry[],
+): Promise<void> {
+  await mkdir(repairOutputRoot, { recursive: true });
+  const manifest: RepairOutputsManifest = { version: 1, targets: [...entries] };
+  await writeFile(join(repairOutputRoot, 'repairs-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+}
+
+async function readRepairOutputsManifest(repairOutputRoot: string): Promise<RepairOutputsManifest> {
+  const manifestPath = join(repairOutputRoot, 'repairs-manifest.json');
+  const text = await readFile(manifestPath, 'utf8');
+  const parsed = parseRepairOutputsManifestText(text);
+  if (!parsed) {
+    throw new Error(`Invalid repair outputs manifest at ${manifestPath}.`);
+  }
+  return parsed;
+}
+
+async function readRepairProjectTargets(repairOutputRoot: string, sha: string): Promise<ProjectTargets[]> {
+  const targetsPath = join(repairOutputRoot, sha, 'project-targets.json');
+  const text = await readFile(targetsPath, 'utf8');
+  const parsed = parseProjectTargetsText(text);
+  if (!parsed) {
+    throw new Error(`Invalid repair project targets manifest at ${targetsPath}.`);
+  }
+  return parsed;
+}
+
+function releaseRepairShell(
+  root: string,
+  platformOutputs: readonly string[],
+  repairOutputsRoot?: string,
+  repairManifest?: RepairOutputsManifest,
+): ReleaseRepairShell<ReleasePackage> {
+  let currentReleaseCheckVerified = false;
   return {
     ...releaseCompletionShell(root),
     ...releaseTargetCheckoutShell(root),
     buildReleaseCandidate: async (packages) => {
+      const sourceSha = await gitHead(root);
+      const outputs = platformOutputs.map((base) => join(base, sourceSha));
+      if (repairOutputsRoot && repairManifest) {
+        const entry = repairManifest.targets.find((candidate) => candidate.sha === sourceSha);
+        if (!entry) {
+          throw new Error(
+            `Prebuilt repair outputs for ${sourceSha} are missing from ${repairOutputsRoot}; rebuild repairs on the producer runner.`,
+          );
+        }
+        currentReleaseCheckVerified = entry.releaseCheckVerified;
+        const targetRepairDir = join(repairOutputsRoot, sourceSha);
+        const dirs = [
+          join(targetRepairDir, 'build'),
+          ...(entry.hasLinuxOutputs ? [join(targetRepairDir, 'linux')] : []),
+          ...outputs,
+        ];
+        const projectTargets = await readRepairProjectTargets(repairOutputsRoot, sourceSha);
+        console.log(`Repair pending releases: applying prebuilt outputs from ${dirs.join(', ')}.`);
+        await githubCiApplyOutputs(root, dirs, sourceSha, projectTargets);
+        return;
+      }
+
       // Build first: a package build may replace its entire output directory.
       // Foreign artifacts must be the final overlay before the pack gate.
       await buildReleaseCandidate(root, packages);
-      const sourceSha = await gitHead(root);
-      const outputs = platformOutputs.map((base) => join(base, sourceSha));
       if (outputs.length === 0) {
         // No producer job handed outputs over, so this runner is the producer:
         // build the platform legs at the checked-out ref. `build` alone gives a
@@ -1520,22 +1654,68 @@ function releaseRepairShell(root: string, platformOutputs: readonly string[]): R
       console.log(`Repair pending releases: applying cross-platform outputs from ${outputs.join(', ')}.`);
       await githubCiApplyOutputs(root, outputs, sourceSha);
     },
+    publishPackage: (pkg, distTag, dryRun) =>
+      publishPackedPackage(root, pkg, distTag, dryRun, { skipReleaseCheck: currentReleaseCheckVerified }),
   };
+}
+
+interface ReleaseRepairOutputsShellOptions {
+  platformTargets?: string;
+  platformOutputRoot?: string;
+  repairOutputRoot?: string;
+  repairLinuxTargets?: string;
+  recordedEntries?: RepairOutputsManifestEntry[];
 }
 
 function releaseRepairOutputsShell(
   root: string,
-  targetGlobs: string,
-  outputRoot: string,
+  options: ReleaseRepairOutputsShellOptions,
 ): ReleaseRepairOutputsShell<ReleasePackage> {
   return {
     ...releaseTargetCheckoutShell(root),
     collectRepairTargetOutputs: async (target) => {
-      await githubCiNxRunMany(root, {
-        targets: targetGlobs,
-        projects: releasePackageProjects(target.npmPackages),
-        configuration: RELEASE_CONFIGURATION,
-        collectOutputs: join(outputRoot, target.sha),
+      const projects = releasePackageProjects(target.npmPackages);
+      const hasLinuxOutputs = Boolean(options.repairOutputRoot && options.repairLinuxTargets);
+      if (options.repairOutputRoot) {
+        const targetRepairDir = join(options.repairOutputRoot, target.sha);
+        await mkdir(targetRepairDir, { recursive: true });
+        await githubCiNxRunMany(root, {
+          targets: 'build',
+          projects,
+          configuration: RELEASE_CONFIGURATION,
+          collectOutputs: join(targetRepairDir, 'build'),
+        });
+        if (options.repairLinuxTargets) {
+          await githubCiNxRunMany(root, {
+            targets: options.repairLinuxTargets,
+            projects,
+            configuration: RELEASE_CONFIGURATION,
+            collectOutputs: join(targetRepairDir, 'linux'),
+            allowEmptyProjects: true,
+          });
+        }
+        const resolvedProjects = await readProjectTargets(root);
+        await writeFile(join(targetRepairDir, 'project-targets.json'), JSON.stringify(resolvedProjects));
+      }
+      if (options.platformOutputRoot && options.platformTargets) {
+        await githubCiNxRunMany(root, {
+          targets: options.platformTargets,
+          projects,
+          configuration: RELEASE_CONFIGURATION,
+          collectOutputs: join(options.platformOutputRoot, target.sha),
+        });
+      }
+      let releaseCheckVerified = false;
+      if (options.repairOutputRoot && options.platformOutputRoot && options.platformTargets) {
+        for (const pkg of target.npmPackages) {
+          await runReleaseCheckGate(root, pkg);
+        }
+        releaseCheckVerified = true;
+      }
+      options.recordedEntries?.push({
+        sha: target.sha,
+        hasLinuxOutputs,
+        releaseCheckVerified,
       });
     },
   };
@@ -1827,10 +2007,10 @@ async function createGithubRelease(root: string, pkg: ReleasePackage, dryRun: bo
     }
     const previousTag = await previousReleaseTag(root, pkg, currentTag);
     if (dryRun) {
-      await renderNxProjectChangelogContents({ root, pkg, previousTag, dryRun });
+      await renderNxProjectChangelogContents({ root, pkg, previousTag, toRef: currentTag, dryRun });
       return null;
     }
-    const contents = await renderNxProjectChangelogContents({ root, pkg, previousTag, dryRun });
+    const contents = await renderNxProjectChangelogContents({ root, pkg, previousTag, toRef: currentTag, dryRun });
     await createOrUpdateGithubRelease(pkg, contents, {
       githubReleaseExists: (tag) => githubReleaseExists(root, tag),
       runGhRelease: (args) => run('gh', args, root),
@@ -1847,10 +2027,10 @@ async function createGithubRelease(root: string, pkg: ReleasePackage, dryRun: bo
   }
   const previousTag = await previousReleaseTag(root, pkg, currentTag);
   if (dryRun) {
-    await renderNxProjectChangelogContents({ root, pkg, previousTag, dryRun });
+    await renderNxProjectChangelogContents({ root, pkg, previousTag, toRef: currentTag, dryRun });
     return null;
   }
-  const contents = await renderNxProjectChangelogContents({ root, pkg, previousTag, dryRun });
+  const contents = await renderNxProjectChangelogContents({ root, pkg, previousTag, toRef: currentTag, dryRun });
   const endpoint = requireSourceReleaseEndpoint(source, root);
   console.log(`Forgejo release auth: using ${endpoint.envName} against ${new URL(endpoint.repositoryApi).origin}.`);
   // The write below needs this lookup's own body (the release id lives in it),

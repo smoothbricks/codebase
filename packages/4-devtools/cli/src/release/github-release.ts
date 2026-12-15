@@ -26,6 +26,7 @@ export interface RenderNxProjectChangelogInput<Package extends ReleasePackageInf
   root: string;
   pkg: Package;
   previousTag: string | null;
+  toRef?: string;
   dryRun: boolean;
 }
 
@@ -41,7 +42,7 @@ export async function renderNxProjectChangelogContents(input: RenderNxProjectCha
     const result = await createAPI(
       nxRenderOnlyReleaseConfig,
       false,
-    )(nxProjectChangelogArgs(input.pkg, input.previousTag, input.dryRun));
+    )(nxProjectChangelogArgs(input.pkg, input.previousTag, input.dryRun, input.toRef));
     return projectChangelogContents(result, input.pkg.projectName);
   });
 }
@@ -65,10 +66,16 @@ export async function createOrUpdateGithubRelease(
   }
 }
 
-export function nxProjectChangelogArgs(pkg: ReleasePackageInfo, previousTag: string | null, dryRun: boolean) {
+export function nxProjectChangelogArgs(
+  pkg: ReleasePackageInfo,
+  previousTag: string | null,
+  dryRun: boolean,
+  toRef?: string,
+) {
   const base = {
     version: pkg.version,
     projects: [pkg.projectName],
+    ...(toRef ? { to: toRef } : {}),
     gitCommit: false,
     gitTag: false,
     gitPush: false,
