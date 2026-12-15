@@ -302,7 +302,7 @@ describe('managed-files generator', () => {
     await generate(tree);
 
     expect(tree.exists('patches/nx@24.1.1.patch')).toBe(false);
-    expect(tree.exists('patches/ttsc@0.39.3.patch')).toBe(true);
+    expect(tree.exists('patches/ttsc@0.40.1.patch')).toBe(true);
   });
 
   it('detects React workspaces across root and member dependency sections', () => {

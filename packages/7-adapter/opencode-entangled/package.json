@@ -22,7 +22,7 @@
   "dependencies": {
     "@opencode-ai/plugin": "^1.19.6",
     "fenceparser": "^2.2.0",
-    "typia": "15.5.0"
+    "typia": "15.6.0"
   },
   "devDependencies": {
     "@smoothbricks/validation": "workspace:*",

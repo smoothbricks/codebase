@@ -405,7 +405,7 @@ compiler API, so workspace `typescript` stays on TypeScript 6. Because the root 
 ([oven-sh/bun#33834](https://github.com/oven-sh/bun/issues/33834)): TypeScript 7 under the unscoped name breaks Nx API
 calls such as `readConfigFile`.
 
-For `ttsc@0.39.3`, smoo temporarily distributes `patches/ttsc@0.39.3.patch` and registers it in the root
+For `ttsc@0.40.1`, smoo temporarily distributes `patches/ttsc@0.40.1.patch` and registers it in the root
 `patchedDependencies` before `smoo monorepo update` runs Bun installation; it removes every other `ttsc@` registration.
 The patch repairs import-extension handling during the compiler's internal forced-emission diagnostic pass; user
 `--noEmit` still writes no output. It also makes a source-plugin build lock waiter inspect the holder before it reports
@@ -463,7 +463,7 @@ A plugin build's key names the Go SDK it builds with. Stock ttsc 0.39.3 now carr
 ([samchon/ttsc#1914](https://github.com/samchon/ttsc/pull/1914)), lazy descriptor build-chain loading
 ([samchon/ttsc#1915](https://github.com/samchon/ttsc/pull/1915)), and warm-start ancestor/clock-reference deferral
 ([samchon/ttsc#1916](https://github.com/samchon/ttsc/pull/1916)). Two performance repairs remain carried in the patch on
-0.39.3 because upstream either declined or gated them:
+0.40.1 because upstream either declined or gated them:
 
 - A plugin source or executable in a Nix store path proves its recorded content digest by the store path and its top
   directory's identity ([samchon/ttsc#1902](https://github.com/samchon/ttsc/pull/1902)): a valid store path is

@@ -1559,7 +1559,7 @@
   "dependencies": {
     "@smoothbricks/cowshed-sandbox": "workspace:*",
     "@smoothbricks/nx-cache-server": "workspace:*",
-    "typia": "15.5.0"
+    "typia": "15.6.0"
   },
   "devDependencies": {
     "@napi-rs/cli": "3.7.3",

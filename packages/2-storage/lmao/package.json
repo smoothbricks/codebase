@@ -172,7 +172,7 @@
     "@smoothbricks/validation": "workspace:*",
     "@uwdata/flechette": "^2.8.1",
     "tslib": "^2.9.1",
-    "typia": "15.5.0"
+    "typia": "15.6.0"
   },
   "scripts": {
     "bench": "bun run benchmarks/*.bench.ts",

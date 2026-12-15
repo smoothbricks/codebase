@@ -1,17 +1,8 @@
 diff --git a/driver/emit_plugin.go b/driver/emit_plugin.go
-index b591fec81f1d033cf2679c167b2acdf36267de76..bf1ff54966267ed44be81ffc7796591ab5e4ec39 100644
+index d879ac5..a63ee07 100644
 --- a/driver/emit_plugin.go
 +++ b/driver/emit_plugin.go
-@@ -232,7 +232,7 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
-   if err := p.ApplyLinkedPlugins(); err != nil {
-     return nil, err
-   }
--  linked, err := p.plugins.emitTransforms()
-+  linked, err := p.LinkedEmitTransforms()
-   if err != nil {
-     return nil, err
-   }
-@@ -251,8 +251,13 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
+@@ -312,8 +312,13 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
    }
    // noEmit returned above, so this applies exactly noEmitOnError's
    // whole-program diagnostic gate.
@@ -24,9 +15,9 @@ index b591fec81f1d033cf2679c167b2acdf36267de76..bf1ff54966267ed44be81ffc7796591a
 +    }
 +    preEmitWithdrawn = true
    }
-   hasTransform := false
-   for _, transform := range transforms {
-@@ -386,9 +391,16 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
+   if !selected.active {
+     correctSourceMap := p.NewSourceMapCorrector()
+@@ -437,9 +442,16 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
    // that has no declarations to write at all.
    if !options.GetEmitDeclarations() && !p.emitsBuildInfo() {
      if result := handleNoEmit(context.Background(), p.TSProgram); result != nil {
@@ -45,7 +36,7 @@ index b591fec81f1d033cf2679c167b2acdf36267de76..bf1ff54966267ed44be81ffc7796591a
    }
  
    // What the build information this pass writes does and does not claim.
-@@ -407,25 +419,32 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
+@@ -458,25 +470,32 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
    // `shimcompiler.EmitFreshWithBuildInfo`), so this asymmetry costs a ttsc
    // rebuild nothing.
    var wfMu sync.Mutex
@@ -96,7 +87,7 @@ index b591fec81f1d033cf2679c167b2acdf36267de76..bf1ff54966267ed44be81ffc7796591a
    var diagnostics []Diagnostic
    if result != nil && len(result.Diagnostics) != 0 {
      var err error
-@@ -434,7 +453,13 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
+@@ -485,7 +504,13 @@ func (p *Program) EmitWithPluginTransformers(transforms []PluginTransform, write
        return diagnostics, err
      }
    }
@@ -112,7 +103,7 @@ index b591fec81f1d033cf2679c167b2acdf36267de76..bf1ff54966267ed44be81ffc7796591a
  
  // writePluginEmitOutput writes one artifact of the hand-assembled emit, passing
 diff --git a/driver/emit_plugin_output.go b/driver/emit_plugin_output.go
-index 7ea3ab95b2305a30e9e176ee1721a5895cd5f63a..b4fd6b83e603ac163afdb853afe2d35706e5bee0 100644
+index 7ea3ab9..b4fd6b8 100644
 --- a/driver/emit_plugin_output.go
 +++ b/driver/emit_plugin_output.go
 @@ -56,6 +56,11 @@ func (e *PluginEmitError) Error() string {
@@ -129,7 +120,7 @@ index 7ea3ab95b2305a30e9e176ee1721a5895cd5f63a..b4fd6b83e603ac163afdb853afe2d357
      return diagnostics, nil
 diff --git a/driver/force_emit_analysis_options_test.go b/driver/force_emit_analysis_options_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..e44b7fe9ae49f3e35f50ffbefcde26f4928ce7bf
+index 0000000..e44b7fe
 --- /dev/null
 +++ b/driver/force_emit_analysis_options_test.go
 @@ -0,0 +1,70 @@
@@ -204,19 +195,10 @@ index 0000000000000000000000000000000000000000..e44b7fe9ae49f3e35f50ffbefcde26f4
 +	}
 +}
 diff --git a/driver/plugins.go b/driver/plugins.go
-index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab7450ae9657 100644
+index 0ef76e8..80271d1 100644
 --- a/driver/plugins.go
 +++ b/driver/plugins.go
-@@ -9,6 +9,8 @@ import (
-   "sort"
-   "strings"
-   "sync"
-+
-+  "github.com/microsoft/typescript-go/shim/ast"
- )
- 
- // LinkedPluginsEnv is the environment variable ttsc sets to pass the JSON
-@@ -157,6 +159,11 @@ type PluginContext struct {
+@@ -163,6 +163,11 @@ type PluginContext struct {
    // Entry is this registration's JSON-decoded manifest value.
    Entry PluginEntry
  
@@ -228,15 +210,15 @@ index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab74
    // Tsconfig names the compiler configuration selected for this project.
    Tsconfig string
  
-@@ -171,6 +178,7 @@ type PluginContext struct {
+@@ -177,6 +182,7 @@ type PluginContext struct {
    reportFileComplete             func(string)
    reportEveryFileComplete        func()
    readEnvironment                func(string) (string, bool)
 +  reportHostOutput               func(string)
- }
- 
- // ReportObservationIncomplete declares that this hook's input population could
-@@ -233,6 +241,24 @@ func (ctx PluginContext) Env(name string) (string, bool) {
+   reportWorkspaceChecks          func(string, []string, map[string]string)
+   reportLinkedCheckInputProof    func(LinkedCheckInputProof)
+   checkState                     *any
+@@ -310,6 +316,24 @@ func (ctx PluginContext) Env(name string) (string, bool) {
    return ctx.readEnvironment(name)
  }
  
@@ -261,7 +243,7 @@ index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab74
  // ReportHostInputHash declares the exact file state consumed by a native
  // plugin. hash is a lowercase SHA-256 digest for an observed file and nil for
  // a missing candidate. Conflicting observations are retained as host inputs
-@@ -575,11 +601,29 @@ type EmitTransformPlugin interface {
+@@ -659,11 +683,29 @@ type EmitTransformPlugin interface {
    EmitTransform(PluginContext) (PluginTransform, error)
  }
  
@@ -279,63 +261,43 @@ index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab74
 +  // LoweredDiagnostics returns the diagnostics, among those given, whose cause
 +  // this plugin's ProgramPlugin removes. It reads the parse tree the checker
 +  // judged, before any ProgramPlugin applies.
-+  LoweredDiagnostics(*Program, PluginContext, []*ast.Diagnostic) []*ast.Diagnostic
++  LoweredDiagnostics(*Program, PluginContext, []*shimast.Diagnostic) []*shimast.Diagnostic
 +}
 +
  type linkedPluginState struct {
-   cwd          string
-   declarations *pluginFileDeclarations
-   entries      []PluginEntry
-   inputs       *pluginHostInputScopes
-+  outputs      *pluginHostOutputs
-   tsconfig     string
+   cwd              string
+   declarations     *pluginFileDeclarations
+   entries          []PluginEntry
+   inputs           *pluginHostInputScopes
++  outputs          *pluginHostOutputs
+   transformScopes  *linkedTransformProjects
+   tsconfig         string
+   checkDiagnostics string
+@@ -1032,16 +1074,22 @@ func ParsePluginEntries(input string) ([]PluginEntry, error) {
+   return entries, nil
  }
  
-@@ -916,28 +960,37 @@ func RegisterPlugin(plugin any) {
-   pluginRegistry = append(pluginRegistry, plugin)
- }
- 
--// loadLinkedPluginState reads the linked-plugin manifest from the environment
--// and returns the hydrated state. Returns a zero-entry state (not an error)
--// when the environment variable is absent or empty.
--func loadLinkedPluginState(cwd, tsconfigPath string) (linkedPluginState, error) {
--  input := strings.TrimSpace(os.Getenv(LinkedPluginsEnv))
-+// loadLinkedPluginState reads the linked-plugin manifest from overrideJSON
-+// when non-empty, or from the environment variable otherwise, and returns the
-+// hydrated state. Returns a zero-entry state (not an error) when both are
-+// empty.
-+func loadLinkedPluginState(cwd, tsconfigPath, overrideJSON string) (linkedPluginState, error) {
-+  source := LinkedPluginsEnv
-+  input := strings.TrimSpace(overrideJSON)
-+  if input != "" {
-+    source = "LoadProgramOptions.LinkedPluginsJSON"
-+  } else {
-+    input = strings.TrimSpace(os.Getenv(LinkedPluginsEnv))
-+  }
-   if input == "" {
-     return linkedPluginState{
-       cwd:          cwd,
-       declarations: newPluginFileDeclarations(),
-       inputs:       newPluginHostInputScopes(),
-+      outputs:      newPluginHostOutputs(),
-       tsconfig:     tsconfigPath,
-     }, nil
-   }
-   var entries []PluginEntry
-   if err := json.Unmarshal([]byte(input), &entries); err != nil {
--    return linkedPluginState{}, fmt.Errorf("ttsc driver: invalid %s: %w", LinkedPluginsEnv, err)
-+    return linkedPluginState{}, fmt.Errorf("ttsc driver: invalid %s: %w", source, err)
-   }
-   return linkedPluginState{
+-func loadLinkedPluginState(cwd, tsconfigPath string, prepared *[]PluginEntry) (linkedPluginState, error) {
++func loadLinkedPluginState(cwd, tsconfigPath string, prepared *[]PluginEntry, overrideJSON string) (linkedPluginState, error) {
+   state := linkedPluginState{
      cwd:          cwd,
      declarations: newPluginFileDeclarations(),
-     entries:      entries,
      inputs:       newPluginHostInputScopes(),
 +    outputs:      newPluginHostOutputs(),
      tsconfig:     tsconfigPath,
-   }, nil
- }
-@@ -956,7 +1009,7 @@ func (state linkedPluginState) sourcePreamble() (string, error) {
+   }
+   var err error
+   if prepared != nil {
+     state.entries = *prepared
++  } else if trimmed := strings.TrimSpace(overrideJSON); trimmed != "" {
++    state.entries, err = ParsePluginEntries(trimmed)
++    if err != nil {
++      return linkedPluginState{}, fmt.Errorf("ttsc driver: invalid LoadProgramOptions.LinkedPluginsJSON: %w", err)
++    }
+   } else {
+     state.entries, err = ParsePluginEntries(os.Getenv(LinkedPluginsEnv))
+     if err != nil {
+@@ -1072,7 +1120,7 @@ func (state linkedPluginState) sourcePreamble() (string, error) {
      if !ok {
        continue
      }
@@ -344,7 +306,7 @@ index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab74
      if err != nil {
        return "", err
      }
-@@ -977,7 +1030,7 @@ func (state linkedPluginState) apply(prog *Program) error {
+@@ -1096,7 +1144,7 @@ func (state linkedPluginState) apply(prog *Program) error {
      if !ok {
        continue
      }
@@ -353,16 +315,16 @@ index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab74
        return err
      }
    }
-@@ -994,7 +1047,7 @@ func (state linkedPluginState) check(prog *Program) error {
+@@ -1123,7 +1171,7 @@ func (state linkedPluginState) check(prog *Program) error {
        return fmt.Errorf("ttsc driver: linked plugin entry %d was requested but no linked plugin registered at that position", index)
      }
      if checking, ok := plugin.(CheckingProgramPlugin); ok {
--      if err := checking.CheckProgram(prog, state.contextAt(index, entry)); err != nil {
-+      if err := checking.CheckProgram(prog, state.contextAt(index, entry, prog)); err != nil {
+-      if err := checking.CheckProgram(prog, state.contextWithInputs(index, entry, state.inputs.newScope(checkingHook))); err != nil {
++      if err := checking.CheckProgram(prog, state.contextWithInputs(index, entry, state.inputs.newScope(checkingHook), prog)); err != nil {
          return err
        }
        continue
-@@ -1003,7 +1056,7 @@ func (state linkedPluginState) check(prog *Program) error {
+@@ -1132,7 +1180,7 @@ func (state linkedPluginState) check(prog *Program) error {
      if !ok {
        continue
      }
@@ -371,25 +333,25 @@ index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab74
        return err
      }
    }
-@@ -1044,7 +1097,7 @@ func (state linkedPluginState) hasProgramPlugins() bool {
- // emitTransforms collects an emit-phase PluginTransform from every registered
- // EmitTransformPlugin, in registration order. Entries that do not implement
- // EmitTransformPlugin, or whose transform is nil, are skipped.
--func (state linkedPluginState) emitTransforms() ([]PluginTransform, error) {
-+func (state linkedPluginState) emitTransforms(prog *Program) ([]PluginTransform, error) {
-   var out []PluginTransform
-   for index, entry := range state.entries {
-     plugin, ok := registeredPlugin(index)
-@@ -1055,7 +1108,7 @@ func (state linkedPluginState) emitTransforms() ([]PluginTransform, error) {
+@@ -1160,7 +1208,7 @@ func (state *linkedPluginState) diagnostics(prog *Program) []Diagnostic {
+     }
+     plugin, ok := state.pluginAt(index)
+     if checker, compatible := plugin.(linkedDiagnosticPlugin); ok && compatible {
+-      context := state.contextWithInputs(index, entry, state.inputs.newScope(diagnosticHook))
++      context := state.contextWithInputs(index, entry, state.inputs.newScope(diagnosticHook), prog)
+       if state.checkState == nil {
+         state.checkState = make([]any, len(state.entries))
+       }
+@@ -1276,7 +1324,7 @@ func (state linkedPluginState) emitTransforms(program *Program, host []PluginTra
      if !ok {
        continue
      }
--    transform, err := emitter.EmitTransform(state.contextAt(index, entry))
-+    transform, err := emitter.EmitTransform(state.contextAt(index, entry, prog))
-     if err != nil {
-       return nil, err
-     }
-@@ -1066,6 +1119,46 @@ func (state linkedPluginState) emitTransforms() ([]PluginTransform, error) {
+-    context := state.contextAt(index, entry)
++    context := state.contextAt(index, entry, program)
+     project := -1
+     if state.transformScopes != nil {
+       project = state.transformScopes.Entries[index]
+@@ -1305,6 +1353,46 @@ func (state linkedPluginState) emitTransforms(program *Program, host []PluginTra
    return out, nil
  }
  
@@ -399,13 +361,13 @@ index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab74
 +// diagnostic it names that it was not given is ignored, so a plugin can only
 +// withdraw a diagnostic, never add one. An entry with no registration is
 +// skipped here: apply reports it.
-+func (state linkedPluginState) dropLoweredDiagnostics(prog *Program, in []*ast.Diagnostic) (kept, withdrawn []*ast.Diagnostic) {
++func (state linkedPluginState) dropLoweredDiagnostics(prog *Program, in []*shimast.Diagnostic) (kept, withdrawn []*shimast.Diagnostic) {
 +  kept = in
 +  for index, entry := range state.entries {
 +    if len(kept) == 0 {
 +      break
 +    }
-+    plugin, ok := registeredPlugin(index)
++    plugin, ok := state.pluginAt(index)
 +    if !ok {
 +      continue
 +    }
@@ -413,14 +375,14 @@ index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab74
 +    if !ok {
 +      continue
 +    }
-+    lowered := map[*ast.Diagnostic]struct{}{}
++    lowered := map[*shimast.Diagnostic]struct{}{}
 +    for _, diagnostic := range judge.LoweredDiagnostics(prog, state.contextAt(index, entry, prog), kept) {
 +      lowered[diagnostic] = struct{}{}
 +    }
 +    if len(lowered) == 0 {
 +      continue
 +    }
-+    next := make([]*ast.Diagnostic, 0, len(kept))
++    next := make([]*shimast.Diagnostic, 0, len(kept))
 +    for _, diagnostic := range kept {
 +      if _, drop := lowered[diagnostic]; drop {
 +        withdrawn = append(withdrawn, diagnostic)
@@ -436,19 +398,24 @@ index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab74
  // registeredPlugin returns the plugin registered at position index, or
  // (nil, false) when the index is out of range. Registration order matches
  // the order of linked Go init() calls.
-@@ -1085,12 +1178,19 @@ func registeredPlugin(index int) (any, bool) {
+@@ -1324,15 +1412,22 @@ func registeredPlugin(index int) (any, bool) {
  // and program hooks are the same plugin's claim and must not be attributed
  // separately. Environment reads go to the generation ledger, which fixes one
  // value per name for every hook.
 -func (state linkedPluginState) contextAt(index int, entry PluginEntry) PluginContext {
+-  return state.contextWithInputs(index, entry, state.inputs.newScope(programHook))
 +func (state *linkedPluginState) resetGeneration() {
 +  state.declarations = newPluginFileDeclarations()
 +  state.inputs = newPluginHostInputScopes()
 +  state.outputs = newPluginHostOutputs()
+ }
+ 
+-func (state linkedPluginState) contextWithInputs(index int, entry PluginEntry, inputs *pluginHostInputs) PluginContext {
++func (state linkedPluginState) contextAt(index int, entry PluginEntry, prog *Program) PluginContext {
++  return state.contextWithInputs(index, entry, state.inputs.newScope(programHook), prog)
 +}
 +
-+func (state linkedPluginState) contextAt(index int, entry PluginEntry, prog *Program) PluginContext {
-   inputs := state.inputs.newScope()
++func (state linkedPluginState) contextWithInputs(index int, entry PluginEntry, inputs *pluginHostInputs, prog *Program) PluginContext {
    declaration := state.declarations.forPlugin(index)
    return PluginContext{
      Cwd:                            state.cwd,
@@ -457,7 +424,7 @@ index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab74
      Tsconfig:                       state.tsconfig,
      reportHostInput:                inputs.add,
      reportHostInputHash:            inputs.addHash,
-@@ -1103,7 +1203,43 @@ func (state linkedPluginState) contextAt(index int, entry PluginEntry) PluginCon
+@@ -1345,7 +1440,43 @@ func (state linkedPluginState) contextWithInputs(index int, entry PluginEntry, i
      reportFileComplete:             declaration.addComplete,
      reportEveryFileComplete:        declaration.completeEveryFile,
      readEnvironment:                state.inputs.readEnvironment,
@@ -502,10 +469,10 @@ index 1990ac31207b0b53469c21eef599d92d9033efcb..442aa851b2a309820a7d96e68745ab74
  
  // hostInputs returns the exact native configuration inputs reported in this
 diff --git a/driver/program.go b/driver/program.go
-index 83777dd55dd0c0404eca0e0fab247f1047b116b9..5175e2e8148a8593e57d804b3a65bf7f85b8a143 100644
+index 587d33b..6fe2259 100644
 --- a/driver/program.go
 +++ b/driver/program.go
-@@ -410,6 +410,11 @@ type LoadProgramOptions struct {
+@@ -446,6 +446,11 @@ type LoadProgramOptions struct {
    // visible to the program and to incremental UpdateProgram calls.
    FS vfs.FS
  
@@ -517,16 +484,16 @@ index 83777dd55dd0c0404eca0e0fab247f1047b116b9..5175e2e8148a8593e57d804b3a65bf7f
    // OnFailureInputs receives the actual CLI/config input observations if this
    // load exits after observation starts but before a Program is acquired. It
    // runs synchronously once; it does not report a completed source population.
-@@ -664,7 +669,7 @@ func loadProgram(cwd, tsconfigPath string, options LoadProgramOptions, allowBatc
+@@ -814,7 +819,7 @@ func loadProgram(cwd, tsconfigPath string, options LoadProgramOptions, allowBatc
    if err != nil {
      return nil, nil, err
    }
--  pluginState, err := loadLinkedPluginState(cwd, tsconfigPath)
-+  pluginState, err := loadLinkedPluginState(cwd, tsconfigPath, options.LinkedPluginsJSON)
+-  pluginState, err := loadLinkedPluginState(cwd, tsconfigPath, options.LinkedPlugins)
++  pluginState, err := loadLinkedPluginState(cwd, tsconfigPath, options.LinkedPlugins, options.LinkedPluginsJSON)
    if err != nil {
      return nil, nil, err
    }
-@@ -861,6 +866,12 @@ func forceEmit(parsed *tsoptions.ParsedCommandLine) {
+@@ -1071,6 +1076,12 @@ func forceEmit(parsed *tsoptions.ParsedCommandLine) {
    options := parsed.ParsedConfig.CompilerOptions
    options.NoEmit = core.TSFalse
    options.EmitDeclarationOnly = core.TSFalse
@@ -539,7 +506,7 @@ index 83777dd55dd0c0404eca0e0fab247f1047b116b9..5175e2e8148a8593e57d804b3a65bf7f
  }
  
  // forceNoEmit sets noEmit so the program type-checks without writing files.
-@@ -1118,6 +1129,18 @@ func (p *Program) HasLinkedProgramPlugins() bool {
+@@ -1355,6 +1366,25 @@ func (p *Program) HasLinkedProgramPlugins() bool {
    return p != nil && p.plugins.hasProgramPlugins()
  }
  
@@ -552,13 +519,20 @@ index 83777dd55dd0c0404eca0e0fab247f1047b116b9..5175e2e8148a8593e57d804b3a65bf7f
 +  if p == nil || p.TSProgram == nil {
 +    return nil, errors.New("driver: nil program")
 +  }
-+  return p.plugins.emitTransforms(p)
++  selected, err := p.plugins.emitTransforms(p, nil)
++  if err != nil {
++    return nil, err
++  }
++  if len(selected.chains) == 0 {
++    return nil, nil
++  }
++  return selected.chains[0], nil
 +}
 +
  // PluginHostInputs returns the union of native file paths reported by linked
  // hooks while this Program was loaded or transformed. Each scope is copied
  // separately; this is not an atomic snapshot across concurrently reporting hooks
-@@ -1345,6 +1368,13 @@ func (p *Program) diagnostics(files []*ast.SourceFile) []Diagnostic {
+@@ -1648,6 +1678,13 @@ func (p *Program) diagnostics(files []*ast.SourceFile) []Diagnostic {
      }
    }
    raw = filterDiagnostics(raw)
@@ -574,7 +548,7 @@ index 83777dd55dd0c0404eca0e0fab247f1047b116b9..5175e2e8148a8593e57d804b3a65bf7f
    // preamble correction happens inside convertProgramDiagnostics, once the
 diff --git a/driver/resolve_module_name_test.go b/driver/resolve_module_name_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..8dc8d3b5aef5857a77768962545c81fe597b0c22
+index 0000000..8dc8d3b
 --- /dev/null
 +++ b/driver/resolve_module_name_test.go
 @@ -0,0 +1,86 @@
@@ -665,7 +639,7 @@ index 0000000000000000000000000000000000000000..8dc8d3b5aef5857a77768962545c81fe
 +	}
 +}
 diff --git a/driver/rewrite.go b/driver/rewrite.go
-index 79be74d24e879da216ad680d23ecfeb5f11a29db..b050c9b5a0f610ed4829f8f7ffe1c13d9e35b916 100644
+index 79be74d..b050c9b 100644
 --- a/driver/rewrite.go
 +++ b/driver/rewrite.go
 @@ -204,6 +204,9 @@ func (p *Program) EmitAllRaw(writeFile shimcompiler.WriteFile) (*shimcompiler.Em
@@ -774,10 +748,10 @@ index 79be74d24e879da216ad680d23ecfeb5f11a29db..b050c9b5a0f610ed4829f8f7ffe1c13d
  
  func defaultWriteFile(fileName, text string) error {
 diff --git a/driver/session.go b/driver/session.go
-index e0c8205276e59ce14dd3d29be229de4970e6cf06..403260249fb4d21cd27feb6eeda2a4b35f8c4178 100644
+index 5d27a3a..05811b6 100644
 --- a/driver/session.go
 +++ b/driver/session.go
-@@ -136,6 +136,9 @@ func (s *Session) Apply(absPath, content string) bool {
+@@ -153,6 +153,9 @@ func (s *Session) Apply(absPath, content string) bool {
      s.prog.Checker = checker
      s.prog.checkerRelease = release
      s.prog.Host = newHost
@@ -789,7 +763,7 @@ index e0c8205276e59ce14dd3d29be229de4970e6cf06..403260249fb4d21cd27feb6eeda2a4b3
    return reused
 diff --git a/driver/session_linked_plugins_test.go b/driver/session_linked_plugins_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..e0c2f1924c73060cd700eb8f86632ce895213f0f
+index 0000000..e0c2f19
 --- /dev/null
 +++ b/driver/session_linked_plugins_test.go
 @@ -0,0 +1,318 @@
@@ -1111,9 +1085,22 @@ index 0000000000000000000000000000000000000000..e0c2f1924c73060cd700eb8f86632ce8
 +		t.Fatalf("expected side-output.json via writeHostOutputs on JS-only emit, got %+v", emitted)
 +	}
 +}
+diff --git a/driver/source_transform.go b/driver/source_transform.go
+index f12a2c1..b8a3d6b 100644
+--- a/driver/source_transform.go
++++ b/driver/source_transform.go
+@@ -41,7 +41,7 @@ func (state linkedPluginState) sourceTransforms() []sourceTransformPlugin {
+ func (p *Program) projectSources() error {
+   files := p.sourceFilesRaw()
+   for index, plugin := range p.sourceTransforms {
+-    project, err := plugin.SourceTransform(p.plugins.contextAt(index, p.plugins.entries[index]))
++    project, err := plugin.SourceTransform(p.plugins.contextAt(index, p.plugins.entries[index], p))
+     if err != nil {
+       return err
+     }
 diff --git a/driver/withdrawn_diagnostics.go b/driver/withdrawn_diagnostics.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..6d0e66ab0afa62f2b27fb11a9620eafaa12c95f4
+index 0000000..6d0e66a
 --- /dev/null
 +++ b/driver/withdrawn_diagnostics.go
 @@ -0,0 +1,50 @@
@@ -1168,7 +1155,7 @@ index 0000000000000000000000000000000000000000..6d0e66ab0afa62f2b27fb11a9620eafa
 +  return nil
 +}
 diff --git a/lib/TtscCompiler.d.ts b/lib/TtscCompiler.d.ts
-index 841eef0c769c4f4718042ae154a41668dc87566e..abd3eefc524203e75fb68db43a2bb5ab7699612e 100644
+index 08c0fd6..168dcd3 100644
 --- a/lib/TtscCompiler.d.ts
 +++ b/lib/TtscCompiler.d.ts
 @@ -17,6 +17,8 @@ import type { ITtscCompilerTransformation } from "./structures/ITtscCompilerTran
@@ -1234,10 +1221,10 @@ index 841eef0c769c4f4718042ae154a41668dc87566e..abd3eefc524203e75fb68db43a2bb5ab
       * Remove compiled cache artifacts for this compiler instance.
       *
 diff --git a/lib/TtscCompiler.js b/lib/TtscCompiler.js
-index ef10c7714781557e30c5ef41f4248f1b8cf3b99a..8c9ccf8ab96c0ad67e92853bf4a4277b3794cdda 100644
+index 382a084..d1c6918 100644
 --- a/lib/TtscCompiler.js
 +++ b/lib/TtscCompiler.js
-@@ -38,6 +38,8 @@ const resolveSourceBuildCachePaths_1 = require("./plugin/internal/source/resolve
+@@ -39,6 +39,8 @@ const resolveSourceBuildCachePaths_1 = require("./plugin/internal/source/resolve
   *
   * - {@link TtscCompiler.prepare}: build configured Go source plugins into the
   *   cache before a later compile.
@@ -1246,7 +1233,7 @@ index ef10c7714781557e30c5ef41f4248f1b8cf3b99a..8c9ccf8ab96c0ad67e92853bf4a4277b
   * - {@link TtscCompiler.clean}: remove the cache owned by this compiler context.
   * - {@link TtscCompiler.compile}: compile the configured project and return a
   *   structured result instead of terminal text.
-@@ -46,10 +48,11 @@ const resolveSourceBuildCachePaths_1 = require("./plugin/internal/source/resolve
+@@ -47,10 +49,11 @@ const resolveSourceBuildCachePaths_1 = require("./plugin/internal/source/resolve
   * - {@link TtscCompiler.transformAsync}: the same transform on a worker thread,
   *   for hosts that keep serving other work meanwhile.
   *
@@ -1262,7 +1249,7 @@ index ef10c7714781557e30c5ef41f4248f1b8cf3b99a..8c9ccf8ab96c0ad67e92853bf4a4277b
   *
   * @evidence contracts/common.md#principled-implementation A constructor-owned project context fixes selectors and JSON plugin payloads while methods preserve compiler success/failure/exception distinctions; real source/native owners supply compilation rather than the class inferring validity from partial output.
   * @evidence contracts/common.md#clear-and-simple-design The public methods represent preparation, cleanup and compilation lifecycles; private helpers own context views, path bases and result adaptation, keeping selection policy stable across calls.
-@@ -99,19 +102,53 @@ class TtscCompiler {
+@@ -100,19 +103,53 @@ class TtscCompiler {
       * @evidence contracts/performance.md#bound-retention-and-release-resources A fresh operation context transfers to loading/building and its result paths transfer to the caller; cache artifacts remain with the cache owner until clean, with no new persistent preparation registry.
       */
      prepare() {
@@ -1320,20 +1307,10 @@ index ef10c7714781557e30c5ef41f4248f1b8cf3b99a..8c9ccf8ab96c0ad67e92853bf4a4277b
      /**
       * Remove compiled cache artifacts for this compiler instance.
 diff --git a/lib/compiler/internal/build/BuildExecution.js b/lib/compiler/internal/build/BuildExecution.js
-index b4e5f9b349ac6fa510d4176b333059fd39021538..f7f270535cad2578f4a7f8d6dfda3a47abfd637a 100644
+index 3389e67..2f02199 100644
 --- a/lib/compiler/internal/build/BuildExecution.js
 +++ b/lib/compiler/internal/build/BuildExecution.js
-@@ -429,7 +429,8 @@ var BuildExecution;
-             const compiled = buildWithNativeCompilerPlugins(buildOptions, execution, compilers, timing);
-             const result = (0, appendBuildOutput_1.appendBuildOutput)(checked, compiled);
-             if (compiled.status !== 0 &&
--                compiled.typeScriptDiagnosticsReported !== true) {
-+                compiled.typeScriptDiagnosticsReported !== true &&
-+                !PluginFailureDiagnostics_1.PluginFailureDiagnostics.transformHostReported(compiled)) {
-                 return appendTypeScriptDiagnosticsAfterPluginFailure(result, buildOptions, execution);
-             }
-             return result;
-@@ -471,17 +472,18 @@ var BuildExecution;
+@@ -585,17 +585,18 @@ var BuildExecution;
       * A transform host's `check` verb is the only producer of its own findings
       * (an invalid typia call site, for example), so an analysis build still runs
       * it once. Its output follows the check plugins' output, and a failed host
@@ -1356,9 +1333,9 @@ index b4e5f9b349ac6fa510d4176b333059fd39021538..f7f270535cad2578f4a7f8d6dfda3a47
       * @evidenceExclude contracts/performance.md#reuse-equivalent-work A transform host loads its own Program per run; nothing here is retained between runs.
       * @evidence contracts/performance.md#bound-retention-and-release-resources The returned result transfers to the caller; no process or buffer is retained.
       */
-@@ -493,7 +495,8 @@ var BuildExecution;
-         const compiled = buildWithNativeCompilerPlugins(buildOptions, execution, compilers, timing);
-         const result = (0, appendBuildOutput_1.appendBuildOutput)(checked, compiled);
+@@ -624,7 +625,8 @@ var BuildExecution;
+     function completeNativeTransform(checked, compiled, buildOptions, execution) {
+         const result = (0, appendBuildOutput_1.appendBuildOutput)(checked, compiled, execution.projectRoot);
          return compiled.status === 0 ||
 -            compiled.typeScriptDiagnosticsReported === true
 +            compiled.typeScriptDiagnosticsReported === true ||
@@ -1366,7 +1343,7 @@ index b4e5f9b349ac6fa510d4176b333059fd39021538..f7f270535cad2578f4a7f8d6dfda3a47
              ? result
              : appendTypeScriptDiagnosticsAfterPluginFailure(result, buildOptions, execution);
      }
-@@ -627,11 +630,16 @@ var BuildExecution;
+@@ -758,11 +760,16 @@ var BuildExecution;
       * can propagate before that result merge. NoEmit prevents compiler emission,
       * not unrelated native/cache effects or incremental metadata writes.
       *
@@ -1388,13 +1365,15 @@ index b4e5f9b349ac6fa510d4176b333059fd39021538..f7f270535cad2578f4a7f8d6dfda3a47
       *
       * @evidence contracts/common.md#principled-implementation An independent no-emit pass adds only unreported diagnostics, seeds an otherwise unstructured plugin failure when needed and restores the original failure status after output merging.
       * @evidence contracts/common.md#clear-and-simple-design Recovery policy, compiler execution and diagnostic identity comparison are separate shared operations, with one result merge preserving the failed producer's ownership.
-@@ -1349,16 +1357,22 @@ var BuildExecution;
-             cwd: execution.projectRoot,
-             env,
-             encoding: "utf8",
-+            reportWithdrawnDiagnostics: true,
-         });
-         BuildTiming_1.BuildTiming.recordTiming(timing, timingLabel, startedAt);
+@@ -1536,6 +1543,7 @@ var BuildExecution;
+                 cwd: execution.projectRoot,
+                 env,
+                 encoding: "utf8",
++                reportWithdrawnDiagnostics: true,
+             });
+             if (programFilesReport !== undefined &&
+                 res.status !== null &&
+@@ -1550,11 +1558,16 @@ var BuildExecution;
          if (res.error) {
              throw new Error(`${label}: failed to spawn ${plugin.binary}: ${res.error.message}`);
          }
@@ -1412,7 +1391,7 @@ index b4e5f9b349ac6fa510d4176b333059fd39021538..f7f270535cad2578f4a7f8d6dfda3a47
          const result = diagnosticsToken === undefined
              ? captured
 diff --git a/lib/compiler/internal/build/CompilerDiagnostics.js b/lib/compiler/internal/build/CompilerDiagnostics.js
-index 41017580431084dd18ae9e555d4ef32082714b38..3ddaba4ddd0942baa6fdbfc47fdb398b9d05150a 100644
+index 4101758..3ddaba4 100644
 --- a/lib/compiler/internal/build/CompilerDiagnostics.js
 +++ b/lib/compiler/internal/build/CompilerDiagnostics.js
 @@ -28,6 +28,9 @@ var CompilerDiagnostics;
@@ -1437,7 +1416,7 @@ index 41017580431084dd18ae9e555d4ef32082714b38..3ddaba4ddd0942baa6fdbfc47fdb398b
          if (diagnostics.length === 0)
              return null;
 diff --git a/lib/compiler/internal/build/PluginFailureDiagnostics.d.ts b/lib/compiler/internal/build/PluginFailureDiagnostics.d.ts
-index 5e14b4e8c5711f79cb6a9d6cecb9d2437d59c09f..21bab396ed818cc68cbfa20c036f168bf684479e 100644
+index 5e14b4e..21bab39 100644
 --- a/lib/compiler/internal/build/PluginFailureDiagnostics.d.ts
 +++ b/lib/compiler/internal/build/PluginFailureDiagnostics.d.ts
 @@ -30,6 +30,27 @@ export declare namespace PluginFailureDiagnostics {
@@ -1469,7 +1448,7 @@ index 5e14b4e8c5711f79cb6a9d6cecb9d2437d59c09f..21bab396ed818cc68cbfa20c036f168b
       * Remove this transform invocation's completion token from captured output. A
       * host frames the token and JSON receipt with a leading and trailing newline
 diff --git a/lib/compiler/internal/build/PluginFailureDiagnostics.js b/lib/compiler/internal/build/PluginFailureDiagnostics.js
-index 94d156ff241688bb0038172a95b1c8366f29488d..40b36c7f3c274a46813353bfbedf0aa8726fb3cc 100644
+index 94d156f..40b36c7 100644
 --- a/lib/compiler/internal/build/PluginFailureDiagnostics.js
 +++ b/lib/compiler/internal/build/PluginFailureDiagnostics.js
 @@ -41,6 +41,30 @@ var PluginFailureDiagnostics;
@@ -1504,19 +1483,19 @@ index 94d156ff241688bb0038172a95b1c8366f29488d..40b36c7f3c274a46813353bfbedf0aa8
       * Remove this transform invocation's completion token from captured output. A
       * host frames the token and JSON receipt with a leading and trailing newline
 diff --git a/lib/compiler/internal/build/appendBuildOutput.js b/lib/compiler/internal/build/appendBuildOutput.js
-index 84e1479b24b2ddec5d79c9d4d6190b532aea1325..4276ae8f593fbbd2f915001f5be270044b8dee12 100644
+index 86e6972..9f2236f 100644
 --- a/lib/compiler/internal/build/appendBuildOutput.js
 +++ b/lib/compiler/internal/build/appendBuildOutput.js
-@@ -9,6 +9,8 @@ const normalizeBuildOutput_1 = require("./normalizeBuildOutput");
-  *
-  * - `status`: the right status wins unless it is 0 (failure propagates).
-  * - `diagnostics`: concatenated left then right.
+@@ -13,6 +13,8 @@ const normalizeBuildOutput_1 = require("./normalizeBuildOutput");
+  * - `diagnostics`: concatenated left then right. When both reports use the
+  *   supplied diagnostic directory, repeated complete TypeScript reports appear
+  *   once in the structured diagnostics and streams.
 + * - `withdrawnDiagnostics`: concatenated left then right, present when either
 + *   phase's host withdrew one.
   * - `emittedFiles`: right wins when present, otherwise left is kept.
   * - `emittedSources`: only the right phase's proof survives. An unknown later
   *   producer must not inherit an earlier phase's source ownership.
-@@ -43,6 +45,15 @@ function appendBuildOutput(left, right) {
+@@ -54,6 +56,15 @@ function appendBuildOutput(left, right, diagnosticCwd) {
      return (0, normalizeBuildOutput_1.normalizeBuildOutput)({
          graph: mergeCheckGraphs(left.graph, right.graph),
          diagnostics: [...left.diagnostics, ...right.diagnostics],
@@ -1533,7 +1512,7 @@ index 84e1479b24b2ddec5d79c9d4d6190b532aea1325..4276ae8f593fbbd2f915001f5be27004
          emittedSources: right.emittedSources,
          emittedSourceProofFailures: right.emittedSourceProofFailures,
 diff --git a/lib/compiler/internal/build/normalizeBuildOutput.js b/lib/compiler/internal/build/normalizeBuildOutput.js
-index 889d79686b3b8a830e69695f8370e36d109e50b6..0fc1166d503630090b48ab54809d06d886d6a6c7 100644
+index 889d796..0fc1166 100644
 --- a/lib/compiler/internal/build/normalizeBuildOutput.js
 +++ b/lib/compiler/internal/build/normalizeBuildOutput.js
 @@ -1,6 +1,7 @@
@@ -1545,7 +1524,7 @@ index 889d79686b3b8a830e69695f8370e36d109e50b6..0fc1166d503630090b48ab54809d06d8
  /**
   * Normalise a raw spawn result into a `TtscBuildResult`.
 diff --git a/lib/compiler/internal/build/runtimeBuildEnvironment.d.ts b/lib/compiler/internal/build/runtimeBuildEnvironment.d.ts
-index 2765fdc7b9cade345b87f8a8814053f946ea3720..735684c1d4805347bc8b44f7a73d0986213205e6 100644
+index 2765fdc..735684c 100644
 --- a/lib/compiler/internal/build/runtimeBuildEnvironment.d.ts
 +++ b/lib/compiler/internal/build/runtimeBuildEnvironment.d.ts
 @@ -61,10 +61,15 @@ export declare function runtimeBuildEnvironment(env: NodeJS.ProcessEnv): [string
@@ -1569,7 +1548,7 @@ index 2765fdc7b9cade345b87f8a8814053f946ea3720..735684c1d4805347bc8b44f7a73d0986
       * @param name Variable name, matched case-insensitively on Windows.
       */
 diff --git a/lib/compiler/internal/build/runtimeBuildEnvironment.js b/lib/compiler/internal/build/runtimeBuildEnvironment.js
-index fc1b3a3d9e4047de3cf32bf696a26940c03bc976..0942917d4c2d8deb8e128a0a07eb64a27e2b93dd 100644
+index fc1b3a3..0942917 100644
 --- a/lib/compiler/internal/build/runtimeBuildEnvironment.js
 +++ b/lib/compiler/internal/build/runtimeBuildEnvironment.js
 @@ -95,10 +95,15 @@ function runtimeBuildEnvironment(env) {
@@ -1626,7 +1605,7 @@ index fc1b3a3d9e4047de3cf32bf696a26940c03bc976..0942917d4c2d8deb8e128a0a07eb64a2
  //# sourceMappingURL=runtimeBuildEnvironment.js.map
 \ No newline at end of file
 diff --git a/lib/compiler/internal/captureProcessOutput.js b/lib/compiler/internal/captureProcessOutput.js
-index 5bd767f9e44ef8c4a5d6fab071dc95501bca7df8..ee9194071cd96a642c30bfe6e08465942e7d989c 100644
+index 5bd767f..988283e 100644
 --- a/lib/compiler/internal/captureProcessOutput.js
 +++ b/lib/compiler/internal/captureProcessOutput.js
 @@ -14,7 +14,9 @@ const SourceBuildCacheLayout_1 = require("../../plugin/internal/source/SourceBui
@@ -1640,7 +1619,8 @@ index 5bd767f9e44ef8c4a5d6fab071dc95501bca7df8..ee9194071cd96a642c30bfe6e0846594
   *
   * File descriptors avoid spawnSync's piped maxBuffer ceiling. Reading after
   * exit still allocates complete output and is subject to filesystem, Buffer and
-@@ -50,6 +52,6 @@
+@@ -49,7 +51,7 @@ const SidecarEnvironment_1 = require("./sharedHost/SidecarEnvironment");
+  */
  function captureProcessOutput(env = process.env, ownedDirectory, projectRoot = process.cwd(), additionalProjectRoots = []) {
      if (ownedDirectory !== undefined) {
 -        node_fs_1.default.mkdirSync(ownedDirectory);
@@ -1681,7 +1661,7 @@ index 5bd767f9e44ef8c4a5d6fab071dc95501bca7df8..ee9194071cd96a642c30bfe6e0846594
  /** Attempt closure without replacing the acquisition or process outcome. */
 diff --git a/lib/compiler/internal/sharedHost/WITHDRAWN_DIAGNOSTICS_PATH_ENV.js b/lib/compiler/internal/sharedHost/WITHDRAWN_DIAGNOSTICS_PATH_ENV.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..557e3eaf1e05ff7f9cb4d231699b4f7a91fcc345
+index 0000000..557e3ea
 --- /dev/null
 +++ b/lib/compiler/internal/sharedHost/WITHDRAWN_DIAGNOSTICS_PATH_ENV.js
 @@ -0,0 +1,12 @@
@@ -1699,7 +1679,7 @@ index 0000000000000000000000000000000000000000..557e3eaf1e05ff7f9cb4d231699b4f7a
 +//# sourceMappingURL=WITHDRAWN_DIAGNOSTICS_PATH_ENV.js.map
 \ No newline at end of file
 diff --git a/lib/compiler/internal/spawnNative.js b/lib/compiler/internal/spawnNative.js
-index f0093de5ebe04d10f84c8d45668966d9aa9a9afb..dd639f744be7abe8a83c0ee948fbf8f35876bd40 100644
+index f0093de..dd639f7 100644
 --- a/lib/compiler/internal/spawnNative.js
 +++ b/lib/compiler/internal/spawnNative.js
 @@ -5,6 +5,8 @@ const isSpawnSyncFdExhaustion_1 = require("../../internal/isSpawnSyncFdExhaustio
@@ -1750,7 +1730,7 @@ index f0093de5ebe04d10f84c8d45668966d9aa9a9afb..dd639f744be7abe8a83c0ee948fbf8f3
      }
      finally {
 diff --git a/lib/index.d.ts b/lib/index.d.ts
-index d1ff216728cabb19e31b7f92c41d4e3ce4a4da1c..f34457f312aef166d6a3cdc240bb1863f7069df1 100644
+index d1ff216..f34457f 100644
 --- a/lib/index.d.ts
 +++ b/lib/index.d.ts
 @@ -10,6 +10,7 @@
@@ -1762,7 +1742,7 @@ index d1ff216728cabb19e31b7f92c41d4e3ce4a4da1c..f34457f312aef166d6a3cdc240bb1863
  export { resolveCompilerEnvironment } from "./compiler/resolveCompilerEnvironment";
  export * from "./TtscServiceRequestOptions";
 diff --git a/lib/index.js b/lib/index.js
-index d69b165476942be7c2604b1db569114d95b8fec6..55c582cb61d11bb48d099dd7d48de74eb22fd094 100644
+index d69b165..55c582c 100644
 --- a/lib/index.js
 +++ b/lib/index.js
 @@ -27,6 +27,7 @@ exports.serializeCompilerError = exports.resolveCompilerEnvironment = void 0;
@@ -1774,10 +1754,10 @@ index d69b165476942be7c2604b1db569114d95b8fec6..55c582cb61d11bb48d099dd7d48de74e
  var resolveCompilerEnvironment_1 = require("./compiler/resolveCompilerEnvironment");
  Object.defineProperty(exports, "resolveCompilerEnvironment", { enumerable: true, get: function () { return resolveCompilerEnvironment_1.resolveCompilerEnvironment; } });
 diff --git a/lib/internal/javascriptRuntimeCapabilities.js b/lib/internal/javascriptRuntimeCapabilities.js
-index b6baf7f105379760a9de159b926e6d688b581227..909a6e952e30af4559e46461dc00e473e4f27ea6 100644
+index 4e85455..0f5502a 100644
 --- a/lib/internal/javascriptRuntimeCapabilities.js
 +++ b/lib/internal/javascriptRuntimeCapabilities.js
-@@ -52,6 +52,19 @@ const spawnSyncWithLowDescriptors_1 = require("./spawnSyncWithLowDescriptors");
+@@ -53,6 +53,19 @@ const spawnSyncWithLowDescriptors_1 = require("./spawnSyncWithLowDescriptors");
   * @evidence contracts/performance.md#bound-retention-and-release-resources The synchronous probe owns child completion and fallback captures; finally attempts capture close/removal, whose helper suppresses cleanup failures, so native/file release is unconfirmed on failure. Capability entries retain absolute spellings and path/identity text with no eviction quota; failed identity validation can remove an entry. Returned capability copies transfer to callers.
   */
  function javascriptRuntimeCapabilities(runtime, env, cwd, identities, onProof, additionalProjectRoots) {
@@ -1798,10 +1778,10 @@ index b6baf7f105379760a9de159b926e6d688b581227..909a6e952e30af4559e46461dc00e473
      // which would refuse the cache and run in the probe (#1740).
      const effectiveEnv = TtsxNodeOptions_1.TtsxNodeOptions.forHelpers(SidecarEnvironment_1.SidecarEnvironment.merge(process.env, env));
 diff --git a/lib/plugin/internal/load/loadProjectPlugins.d.ts b/lib/plugin/internal/load/loadProjectPlugins.d.ts
-index 489fa27bca7ae6111aaada1a2473428da1fd84fb..534f077dd84482e8786ef29ba7b4ed270acbe62e 100644
+index a031591..6562ec6 100644
 --- a/lib/plugin/internal/load/loadProjectPlugins.d.ts
 +++ b/lib/plugin/internal/load/loadProjectPlugins.d.ts
-@@ -47,6 +47,8 @@ import { PluginContentIdentities } from "../source/PluginContentIdentities";
+@@ -48,6 +48,8 @@ import { PluginContentIdentities } from "../source/PluginContentIdentities";
   *   native environment-name identity. Defaults to `process.env` for CLI
   *   callers, so ambient behavior is unchanged.
   * @param options.file - Path to the tsconfig/jsconfig file.
@@ -1810,7 +1790,7 @@ index 489fa27bca7ae6111aaada1a2473428da1fd84fb..534f077dd84482e8786ef29ba7b4ed27
   * @param options.pluginConfigDir - Caller-declared consumer directory for
   *   plugin packages, factory contexts and config-file discovery.
   * @param options.projectRoot - Override the source root, native working
-@@ -74,6 +76,12 @@ export declare function loadProjectPlugins(options: {
+@@ -75,6 +77,12 @@ export declare function loadProjectPlugins(options: {
      env?: NodeJS.ProcessEnv;
      /** Explicit project config, resolved from cwd. */
      file?: string;
@@ -1824,63 +1804,83 @@ index 489fa27bca7ae6111aaada1a2473428da1fd84fb..534f077dd84482e8786ef29ba7b4ed27
       * Record store the caller already opened for this invocation, so its later
       * native spawns share it; the loader opens its own when omitted.
 diff --git a/lib/plugin/internal/load/loadProjectPlugins.js b/lib/plugin/internal/load/loadProjectPlugins.js
-index 4dcb495321145939771532f7d9fd90d490b40a9a..727be2b4b9e0a7bc6c7283741f17008af9709a2b 100644
+index f39040b..7cf0894 100644
 --- a/lib/plugin/internal/load/loadProjectPlugins.js
 +++ b/lib/plugin/internal/load/loadProjectPlugins.js
-@@ -589,9 +589,17 @@ function loadProjectPlugins(options) {
-                 : []),
+@@ -656,9 +656,17 @@ function loadProjectPlugins(options) {
+                 kind: "linked",
+             })),
          ];
-         const nativePlugins = (() => {
-+            // Each source build the load makes; with `goModulesOnly` the same requests
-+            // download their Go modules instead, and the load returns no plugin.
-+            const sourceStep = (request) => {
-+                if (options.goModulesOnly !== true)
-+                    return (0, buildSourcePlugin_1.buildSourcePlugin)(request);
-+                buildSourcePlugin_1.buildSourcePlugin.downloadModules(request);
-+                return undefined;
-+            };
-             const builtTransformHosts = new Map();
-             for (const record of transformHosts) {
++        // Each source build the load makes; with `goModulesOnly` the same requests
++        // download their Go modules instead, and the load returns no plugin.
++        const sourceStep = (request) => {
++            if (options.goModulesOnly !== true)
++                return (0, buildSourcePlugin_1.buildSourcePlugin)(request);
++            buildSourcePlugin_1.buildSourcePlugin.downloadModules(request);
++            return undefined;
++        };
+         const link = (contributors) => {
+             const utilityModule = (0, resolvePluginGoModule_1.resolvePluginGoModule)(utility.source, utility.label);
+-            return (0, buildSourcePlugin_1.buildSourcePlugin)({
++            return sourceStep({
+                 baseDir: context.projectRoot,
+                 cacheDir: options.cacheDir,
+                 contributors,
+@@ -719,7 +727,7 @@ function loadProjectPlugins(options) {
+                 const extraContributors = record === sharedTransformHost
+                     ? sharedLinkedContributors
+                     : linkedContributors;
 -                builtTransformHosts.set(record, (0, buildSourcePlugin_1.buildSourcePlugin)({
 +                builtTransformHosts.set(record, sourceStep({
                      baseDir: context.projectRoot,
                      cacheDir: options.cacheDir,
-                     contributors: mergeContributors(record.contributors, hostContributors),
-@@ -612,7 +620,7 @@ function loadProjectPlugins(options) {
-                 }));
-             }
-             const fallbackDriverHost = transformHosts.length === 0 && linkedContributors.length !== 0
--                ? (0, buildSourcePlugin_1.buildSourcePlugin)({
-+                ? sourceStep({
-                     baseDir: context.projectRoot,
-                     cacheDir: options.cacheDir,
-                     contributors: linkedContributors,
-@@ -636,12 +644,12 @@ function loadProjectPlugins(options) {
-             const selectedTransformHost = transformHosts.length === 0
+                     contributors: mergeContributors(record.contributors, extraContributors.length === 0 ? undefined : extraContributors),
+@@ -748,14 +756,14 @@ function loadProjectPlugins(options) {
                  ? fallbackDriverHost
                  : builtTransformHosts.get(transformHosts[0]);
--            return records.map((record) => {
-+            return records.flatMap((record) => {
-                 const binary = record.stage === "transform" && record.kind === "linked"
-                     ? selectedTransformHost
-                     : record.stage === "transform"
-                         ? builtTransformHosts.get(record)
--                        : (0, buildSourcePlugin_1.buildSourcePlugin)({
-+                        : sourceStep({
-                             baseDir: context.projectRoot,
-                             cacheDir: options.cacheDir,
-                             contributors: record.contributors,
-@@ -660,6 +668,8 @@ function loadProjectPlugins(options) {
-                             ttscVersion,
-                             tsgoVersion,
-                         });
-+                if (options.goModulesOnly === true)
+             let standalone;
+-            const selected = records.map((record) => {
++            const selected = records.flatMap((record) => {
+                 const describeRecord = describe(record, record.kind === "linked" && fallbackDriverHost !== undefined);
+                 const executable = () => {
+                     const binary = record.stage === "transform" && record.kind === "linked"
+                         ? selectedTransformHost
+                         : record.stage === "transform"
+                             ? builtTransformHosts.get(record)
+-                            : (0, buildSourcePlugin_1.buildSourcePlugin)({
++                            : sourceStep({
+                                 baseDir: context.projectRoot,
+                                 cacheDir: options.cacheDir,
+                                 contributors: record.contributors,
+@@ -774,11 +782,17 @@ function loadProjectPlugins(options) {
+                                 ttscVersion,
+                                 tsgoVersion,
+                             });
++                    if (options.goModulesOnly === true)
++                        return undefined;
+                     if (binary === undefined) {
+                         throw new Error(`ttsc: plugin "${record.label}" is a linked Go package, but no compiler host is available`);
+                     }
+                     return binary;
+                 };
++                if (options.goModulesOnly === true) {
++                    executable();
 +                    return [];
-                 if (binary === undefined) {
-                     throw new Error(`ttsc: plugin "${record.label}" is a linked Go package, but no compiler host is available`);
-                 }
++                }
+                 if (record === sharedCheck &&
+                     adapter !== undefined &&
+                     selectedTransformHost !== undefined) {
+@@ -794,6 +808,8 @@ function loadProjectPlugins(options) {
+                     binary: executable(),
+                 };
+             });
++            if (options.goModulesOnly === true)
++                return [];
+             const ordered = orderNativePlugins(selected);
+             if (standalone !== undefined &&
+                 options.skipStandaloneCheck !== true &&
 diff --git a/lib/plugin/internal/source/GoSourceInputs.js b/lib/plugin/internal/source/GoSourceInputs.js
-index 0bdc4d10dfbce7d8130d787f48814e1b16ef9012..eb0b4325087ed8868c6f3ee6afadce839cc6fe31 100644
+index 0bdc4d1..eb0b432 100644
 --- a/lib/plugin/internal/source/GoSourceInputs.js
 +++ b/lib/plugin/internal/source/GoSourceInputs.js
 @@ -82,6 +82,16 @@ var GoSourceInputs;
@@ -1901,7 +1901,7 @@ index 0bdc4d10dfbce7d8130d787f48814e1b16ef9012..eb0b4325087ed8868c6f3ee6afadce83
          // (`go mod edit`, `go env`) call goBuildEnv with no cache root
          // and inherit ambient GOCACHE rather than receiving the managed build
 diff --git a/lib/plugin/internal/source/NativeSourcePackages.d.ts b/lib/plugin/internal/source/NativeSourcePackages.d.ts
-index 109a754ebad27871990bd23d5d49171ee5e9f1f3..66b7883ede3ad8a11effb1d996145bd4a7262e48 100644
+index 464b075..ae8dfa8 100644
 --- a/lib/plugin/internal/source/NativeSourcePackages.d.ts
 +++ b/lib/plugin/internal/source/NativeSourcePackages.d.ts
 @@ -7,12 +7,12 @@ import { SourcePluginWorkspace } from "./SourcePluginWorkspace";
@@ -1919,7 +1919,7 @@ index 109a754ebad27871990bd23d5d49171ee5e9f1f3..66b7883ede3ad8a11effb1d996145bd4
   * @evidence contracts/performance.md#reuse-equivalent-work Entries are deduplicated within a contextual observation; callers group equivalent module contexts for one load. With a record store, a successful selection is answered across loads and processes under an identity built from the content of everything Go reads, so any source, overlay, contributor, manifest, Go variable or toolchain change observes Go again (#1721); erroneous selections are never recorded. Cold admission uses the already prepared real build workspace.
   * @evidence contracts/performance.md#bound-retention-and-release-resources Each metadata scratch has finally-based retirement-aware cleanup, and capture resources belong to spawnGoTool. Unknown native retirement retains scratch under the existing scope; results and complete output remain caller-owned with no independent byte ceiling.
   */
-@@ -80,15 +80,17 @@ export declare namespace NativeSourcePackages {
+@@ -82,15 +82,17 @@ export declare namespace NativeSourcePackages {
          currentWitnessReadings?: Map<string, string>;
      }
      /**
@@ -1941,7 +1941,7 @@ index 109a754ebad27871990bd23d5d49171ee5e9f1f3..66b7883ede3ad8a11effb1d996145bd4
       * @evidence contracts/performance.md#bound-retention-and-release-resources Finally releases owned scratch through retirement authority; unknown native closure defers removal and capture cleanup remains delegated.
       */
      function inspect(opts: {
-@@ -176,6 +178,11 @@ export declare namespace NativeSourcePackages {
+@@ -178,6 +180,11 @@ export declare namespace NativeSourcePackages {
          pluginName: string;
          projectRoot?: string;
          additionalProjectRoots?: readonly string[];
@@ -1954,7 +1954,7 @@ index 109a754ebad27871990bd23d5d49171ee5e9f1f3..66b7883ede3ad8a11effb1d996145bd4
      /**
       * Require a valid production package and agreement with requested ownership.
 diff --git a/lib/plugin/internal/source/NativeSourcePackages.js b/lib/plugin/internal/source/NativeSourcePackages.js
-index 3961324388288c66e38d8f230dea47012d82612d..922b8f7a6d2d7d5f4248234a80488cdd1fefab59 100644
+index 600b17d..ea40b8a 100644
 --- a/lib/plugin/internal/source/NativeSourcePackages.js
 +++ b/lib/plugin/internal/source/NativeSourcePackages.js
 @@ -21,6 +21,8 @@ const PluginContentIdentities_1 = require("./PluginContentIdentities");
@@ -2002,7 +2002,7 @@ index 3961324388288c66e38d8f230dea47012d82612d..922b8f7a6d2d7d5f4248234a80488cdd
       * @evidence contracts/performance.md#bound-retention-and-release-resources Finally releases owned scratch through retirement authority; unknown native closure defers removal and capture cleanup remains delegated.
       */
      function inspect(opts) {
-@@ -110,6 +114,25 @@ var NativeSourcePackages;
+@@ -112,6 +116,29 @@ var NativeSourcePackages;
                  fenceRoot: scratch,
                  retainedPaths: [scratch],
              });
@@ -2011,24 +2011,28 @@ index 3961324388288c66e38d8f230dea47012d82612d..922b8f7a6d2d7d5f4248234a80488cdd
 +            // contributor at its entry and hides what a copy would leave out, so no
 +            // module byte is copied. Anything the overlay cannot present exactly is
 +            // observed in a copy, as before.
-+            const overlay = identity === undefined || opts.proposal === true
++            const overlay = selection === undefined || opts.proposal === true
 +                ? undefined
 +                : inPlaceOverlay(moduleRoot, opts.packages, opts.pluginName);
-+            if (overlay !== undefined && identity !== undefined)
++            if (overlay !== undefined && selection !== undefined)
 +                return observeInPlace({
 +                    opts,
 +                    env,
 +                    goBinary,
 +                    moduleRoot,
 +                    scratch,
++                    overlays,
 +                    overlay,
-+                    identity,
++                    selection,
++                    useOrigin,
++                    workspace,
++                    workspaceIdentity,
 +                    sourceRoots,
 +                });
              SourcePluginWorkspace_1.SourcePluginWorkspace.materialize(moduleRoot, scratch);
              // An answer is recorded only for the copy its identity describes: a
              // module edited between the identity reading and the copy observed
-@@ -316,6 +339,7 @@ var NativeSourcePackages;
+@@ -318,6 +345,7 @@ var NativeSourcePackages;
          const result = (0, spawnGoTool_1.spawnGoTool)(opts.goBinary, [
              "list",
              ...GoSourceInputs_1.GoSourceInputs.BUILD_FLAGS,
@@ -2036,7 +2040,7 @@ index 3961324388288c66e38d8f230dea47012d82612d..922b8f7a6d2d7d5f4248234a80488cdd
              "-find",
              "-e",
              "-json=Dir,Name,GoFiles,CgoFiles,Error",
-@@ -335,11 +359,11 @@ var NativeSourcePackages;
+@@ -337,11 +365,11 @@ var NativeSourcePackages;
              throw new Error(`ttsc: selecting Go packages for plugin "${opts.pluginName}" failed:\n${result.stderr || result.stdout}`);
          const packages = parse(result.stdout);
          const selected = new Map(packages.map((input) => [
@@ -2050,7 +2054,7 @@ index 3961324388288c66e38d8f230dea47012d82612d..922b8f7a6d2d7d5f4248234a80488cdd
              const input = selected.get(dir);
              if (input === undefined)
                  throw new Error(`ttsc: Go returned no package metadata for ${dir}`);
-@@ -552,4 +576,121 @@ function recallSelection(value, moduleRoot, count) {
+@@ -554,4 +582,143 @@ function recallSelection(value, moduleRoot, count) {
          return undefined;
      }
  }
@@ -2110,9 +2114,24 @@ index 3961324388288c66e38d8f230dea47012d82612d..922b8f7a6d2d7d5f4248234a80488cdd
 + * as a recalled answer reports them.
 + */
 +function observeInPlace(props) {
-+    const { opts, env, goBinary, moduleRoot, scratch, identity, sourceRoots } = props;
++    const { opts, env, goBinary, moduleRoot, scratch, overlays, selection, useOrigin, workspaceIdentity, sourceRoots } = props;
++    const identity = selection.identity;
++    let workspace = props.workspace;
 +    const reader = SourcePluginWorkspace_1.SourcePluginWorkspace.createGoModReader(goBinary, opts.pluginName, env, opts.readers, opts.identities, opts.projectRoot);
-+    SourcePluginWorkspace_1.SourcePluginWorkspace.writeGoWork(scratch, selectionOverlayDirs(env), goBinary, opts.pluginName, env, reader, SourcePluginWorkspace_1.SourcePluginWorkspace.compilerSource(env), opts.projectRoot, sourceRoots, moduleRoot);
++    SourcePluginWorkspace_1.SourcePluginWorkspace.writeGoWork(scratch, overlays, goBinary, opts.pluginName, env, reader, SourcePluginWorkspace_1.SourcePluginWorkspace.compilerSource(env), opts.projectRoot, sourceRoots, moduleRoot);
++    let freshWorkspace;
++    if (!useOrigin && workspace === undefined) {
++        freshWorkspace = GoWorkspaceEnvironment_1.GoWorkspaceEnvironment.observe({
++            directory: scratch,
++            env,
++            goBinary,
++            identities: opts.identities,
++            projectRoot: opts.projectRoot,
++        });
++        GoEnvironmentReading_1.GoEnvironmentReading.reportRecovery(GoWorkspaceEnvironment_1.GoWorkspaceEnvironment.externalWitness(scratch, freshWorkspace.witness, opts.env), scratch);
++        if (freshWorkspace.qualified)
++            workspace = freshWorkspace;
++    }
 +    const overlayFile = node_path_1.default.join(scratch, "overlay.json");
 +    node_fs_1.default.writeFileSync(overlayFile, JSON.stringify({ Replace: props.overlay }), "utf8");
 +    const observed = NativeSourcePackages.read({
@@ -2141,9 +2160,16 @@ index 3961324388288c66e38d8f230dea47012d82612d..922b8f7a6d2d7d5f4248234a80488cdd
 +            PluginContentIdentities_1.PluginContentIdentities.sourceDirectory(opts.identities, input.source) === identity.entries.find((entry) => entry[0] === input.entry)?.[2]);
 +    if (held &&
 +        observed.every((input) => input.Error === undefined) &&
-+        JSON.stringify(overlayDigests(env, opts.identities)) ===
-+            JSON.stringify(identity.overlays))
-+        PluginLoadAnswers_1.PluginLoadAnswers.write(opts.identities, SELECTION_ANSWER, identity, relative);
++        JSON.stringify(overlayDigests(overlays, opts.identities)) ===
++            JSON.stringify(identity.overlays) &&
++        PluginBuildEnvironmentWitness_1.PluginBuildEnvironmentWitness.reusable(selection.witness) &&
++        (useOrigin ||
++            (workspace !== undefined &&
++                PluginBuildEnvironmentWitness_1.PluginBuildEnvironmentWitness.reusable(workspace.witness)))) {
++        if (freshWorkspace !== undefined)
++            GoWorkspaceEnvironment_1.GoWorkspaceEnvironment.remember(opts.identities, workspaceIdentity, scratch, freshWorkspace);
++        PluginLoadAnswers_1.PluginLoadAnswers.write(opts.identities, SELECTION_ANSWER, [identity, workspace?.value ?? null], relative);
++    }
 +    return relative.map((input) => ({
 +        ...input,
 +        Dir: input.Dir === undefined ? undefined : node_path_1.default.resolve(moduleRoot, input.Dir),
@@ -2174,7 +2200,7 @@ index 3961324388288c66e38d8f230dea47012d82612d..922b8f7a6d2d7d5f4248234a80488cdd
  //# sourceMappingURL=NativeSourcePackages.js.map
 \ No newline at end of file
 diff --git a/lib/plugin/internal/source/PluginBuildEnvironmentReadings.js b/lib/plugin/internal/source/PluginBuildEnvironmentReadings.js
-index ffafc3d7d8d41d80a5b33318a2ac913390899cc9..c5fe133547d79db6940e59e80ae62386191fd36b 100644
+index ffafc3d..c5fe133 100644
 --- a/lib/plugin/internal/source/PluginBuildEnvironmentReadings.js
 +++ b/lib/plugin/internal/source/PluginBuildEnvironmentReadings.js
 @@ -21,10 +21,10 @@ const pluginBuildEnvironment_1 = require("./pluginBuildEnvironment");
@@ -2202,7 +2228,7 @@ index ffafc3d7d8d41d80a5b33318a2ac913390899cc9..c5fe133547d79db6940e59e80ae62386
          const retire = () => {
              if (worker === created)
 diff --git a/lib/plugin/internal/source/PluginContentIdentities.d.ts b/lib/plugin/internal/source/PluginContentIdentities.d.ts
-index 3d0d457f8ee6bd06f1949cf3e91d0e40363cc077..9e9b0a5e142b677529b1895dcccd642910959e92 100644
+index 9021e5f..5967a0e 100644
 --- a/lib/plugin/internal/source/PluginContentIdentities.d.ts
 +++ b/lib/plugin/internal/source/PluginContentIdentities.d.ts
 @@ -27,8 +27,19 @@ import type { IPluginSourceListing } from "./IPluginSourceListing";
@@ -2240,10 +2266,10 @@ index 3d0d457f8ee6bd06f1949cf3e91d0e40363cc077..9e9b0a5e142b677529b1895dcccd6429
      /**
       * One population's metadata signature and whether every stamp in it is
 diff --git a/lib/plugin/internal/source/PluginContentIdentities.js b/lib/plugin/internal/source/PluginContentIdentities.js
-index ca8a2fceb10613aa85a4e7230a74fb02156e0a6a..73d3bf753da38ff583558ebd5f4d520bbb18a15d 100644
+index 25274b1..9764470 100644
 --- a/lib/plugin/internal/source/PluginContentIdentities.js
 +++ b/lib/plugin/internal/source/PluginContentIdentities.js
-@@ -45,8 +45,19 @@ const ttscPackageVersion_1 = require("./ttscPackageVersion");
+@@ -46,8 +46,19 @@ const ttscPackageVersion_1 = require("./ttscPackageVersion");
   * an ordinary process.
   *
   * Content is read when a device has no reference, a stamp is not separable, or
@@ -2265,7 +2291,7 @@ index ca8a2fceb10613aa85a4e7230a74fb02156e0a6a..73d3bf753da38ff583558ebd5f4d520b
   *
   * Records live in single-file cache parts (`SourceBuildCacheLayout`), so the
   * opportunistic collector ages them out and `ttsc clean` removes them. Their
-@@ -156,6 +167,7 @@ var PluginContentIdentities;
+@@ -157,6 +168,7 @@ var PluginContentIdentities;
                  references,
                  listings,
                  version: (0, ttscPackageVersion_1.ttscPackageVersion)(),
@@ -2273,7 +2299,7 @@ index ca8a2fceb10613aa85a4e7230a74fb02156e0a6a..73d3bf753da38ff583558ebd5f4d520b
              };
              temporaryMinters.set(store, ensureTemporary);
              return store;
-@@ -244,7 +256,8 @@ var PluginContentIdentities;
+@@ -245,7 +257,8 @@ var PluginContentIdentities;
              return read();
          const file = recordFile(store, kind, subject);
          const known = readRecord(file);
@@ -2283,7 +2309,7 @@ index ca8a2fceb10613aa85a4e7230a74fb02156e0a6a..73d3bf753da38ff583558ebd5f4d520b
          if (before?.separable === true) {
              if (known !== undefined &&
                  known.signature === before.signature &&
-@@ -280,7 +293,8 @@ var PluginContentIdentities;
+@@ -281,7 +294,8 @@ var PluginContentIdentities;
          // On a miss, a listing borrowed from disk cannot supply both sides of
          // publication. Confirm its population with a fresh walk.
          const after = before?.separable === true
@@ -2293,7 +2319,7 @@ index ca8a2fceb10613aa85a4e7230a74fb02156e0a6a..73d3bf753da38ff583558ebd5f4d520b
              : undefined;
          const recorded = before?.separable === true &&
              after?.separable === true &&
-@@ -612,6 +626,61 @@ var PluginContentIdentities;
+@@ -668,6 +682,61 @@ var PluginContentIdentities;
      const FORMAT = "ttsc-content-identity-v1";
      /** Directory below the system temporary directory that holds its probes. */
      const TEMPORARY_REFERENCE_DIRNAME = "ttsc-clock-references";
@@ -2356,10 +2382,10 @@ index ca8a2fceb10613aa85a4e7230a74fb02156e0a6a..73d3bf753da38ff583558ebd5f4d520b
      const temporaryMinters = new WeakMap();
      // The temporary-volume reference lives in one directory reused by every
 diff --git a/lib/plugin/internal/source/SourcePluginWorkspace.d.ts b/lib/plugin/internal/source/SourcePluginWorkspace.d.ts
-index 01f0b5e68400b2166e5b0f41608c46e69cd34924..3dff366e68c08042368b93f9675ad10933661f24 100644
+index e7d64a4..a0a997f 100644
 --- a/lib/plugin/internal/source/SourcePluginWorkspace.d.ts
 +++ b/lib/plugin/internal/source/SourcePluginWorkspace.d.ts
-@@ -57,6 +57,10 @@ export declare namespace SourcePluginWorkspace {
+@@ -59,6 +59,10 @@ export declare namespace SourcePluginWorkspace {
       * declaring that compiler module is written as a workspace `replace`
       * directive instead of a `use` entry.
       *
@@ -2370,7 +2396,7 @@ index 01f0b5e68400b2166e5b0f41608c46e69cd34924..3dff366e68c08042368b93f9675ad109
       * @evidence contracts/common.md#principled-implementation Actual manifest records drive managed overlay filtering and replacement admission; Go work use supplies required directives.
       * @evidence contracts/common.md#clear-and-simple-design The writer shares one reader across source/overlay queries and delegates manifest interpretation to Go.
       * @evidence contracts/common.md#prohibited-implementation-shortcuts No ancestor workspace or fixed Go version substitutes for this generated workspace; Go errors propagate.
-@@ -66,7 +70,7 @@ export declare namespace SourcePluginWorkspace {
+@@ -68,7 +72,7 @@ export declare namespace SourcePluginWorkspace {
       * @evidence contracts/performance.md#reuse-equivalent-work A supplied reader shares manifest observations with the same prepared-context caller; otherwise a private reader is allocated.
       * @evidence contracts/performance.md#bound-retention-and-release-resources Workspace files belong to the caller's scratch; captures are released by spawnGoTool and module records by the reader's enclosing load.
       */
@@ -2380,10 +2406,10 @@ index 01f0b5e68400b2166e5b0f41608c46e69cd34924..3dff366e68c08042368b93f9675ad109
          readonly modulePath: string;
      }
 diff --git a/lib/plugin/internal/source/SourcePluginWorkspace.js b/lib/plugin/internal/source/SourcePluginWorkspace.js
-index 3f1bac0cadb9b37db3230827c64a63a9f12a73db..439d3e1201eb9a0a8ac2f6b7c1f9617462a40107 100644
+index 3c8f111..1e26a71 100644
 --- a/lib/plugin/internal/source/SourcePluginWorkspace.js
 +++ b/lib/plugin/internal/source/SourcePluginWorkspace.js
-@@ -168,6 +168,10 @@ var SourcePluginWorkspace;
+@@ -176,6 +176,10 @@ var SourcePluginWorkspace;
       * declaring that compiler module is written as a workspace `replace`
       * directive instead of a `use` entry.
       *
@@ -2394,7 +2420,7 @@ index 3f1bac0cadb9b37db3230827c64a63a9f12a73db..439d3e1201eb9a0a8ac2f6b7c1f96174
       * @evidence contracts/common.md#principled-implementation Actual manifest records drive managed overlay filtering and replacement admission; Go work use supplies required directives.
       * @evidence contracts/common.md#clear-and-simple-design The writer shares one reader across source/overlay queries and delegates manifest interpretation to Go.
       * @evidence contracts/common.md#prohibited-implementation-shortcuts No ancestor workspace or fixed Go version substitutes for this generated workspace; Go errors propagate.
-@@ -177,11 +181,12 @@ var SourcePluginWorkspace;
+@@ -185,11 +189,12 @@ var SourcePluginWorkspace;
       * @evidence contracts/performance.md#reuse-equivalent-work A supplied reader shares manifest observations with the same prepared-context caller; otherwise a private reader is allocated.
       * @evidence contracts/performance.md#bound-retention-and-release-resources Workspace files belong to the caller's scratch; captures are released by spawnGoTool and module records by the reader's enclosing load.
       */
@@ -2410,7 +2436,7 @@ index 3f1bac0cadb9b37db3230827c64a63a9f12a73db..439d3e1201eb9a0a8ac2f6b7c1f96174
          // A TypeScript 7.1 target overlays bridges and facades. Each facade shares
          // its module path with a 7.0 shim that the ttsc module's own go.mod
          // replaces, so the shims become workspace replacements, which override
-@@ -213,7 +218,7 @@ var SourcePluginWorkspace;
+@@ -221,7 +226,7 @@ var SourcePluginWorkspace;
                  (modulePath !== null &&
                      !SourcePluginAdmission_1.SourcePluginAdmission.isManagedModule(modulePath)));
          });
@@ -2420,7 +2446,7 @@ index 3f1bac0cadb9b37db3230827c64a63a9f12a73db..439d3e1201eb9a0a8ac2f6b7c1f96174
              OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
              useLines.push(`\t${(0, formatGoWorkPath_1.formatGoWorkPath)(dir)}`);
 diff --git a/lib/plugin/internal/source/buildSourcePlugin.d.ts b/lib/plugin/internal/source/buildSourcePlugin.d.ts
-index a6f7cfbf02d5235b848690cd1d2deb9d478a9046..7fb4eabb684223a3ca449ef9f84929257ffbbf1c 100644
+index a6f7cfb..7fb4eab 100644
 --- a/lib/plugin/internal/source/buildSourcePlugin.d.ts
 +++ b/lib/plugin/internal/source/buildSourcePlugin.d.ts
 @@ -113,3 +113,29 @@ export declare function buildSourcePlugin(opts: {
@@ -2454,7 +2480,7 @@ index a6f7cfbf02d5235b848690cd1d2deb9d478a9046..7fb4eabb684223a3ca449ef9f8492925
 +    function downloadModules(opts: Parameters<typeof buildSourcePlugin>[0]): void;
 +}
 diff --git a/lib/plugin/internal/source/buildSourcePlugin.js b/lib/plugin/internal/source/buildSourcePlugin.js
-index ed109f0afe30fd4907fab824c822951e81d04803..1f6609d11823f5a2892a1c20ef8007438ddd30e8 100644
+index 63350f0..1ea1cce 100644
 --- a/lib/plugin/internal/source/buildSourcePlugin.js
 +++ b/lib/plugin/internal/source/buildSourcePlugin.js
 @@ -148,8 +148,67 @@ function buildSourcePlugin(opts) {
@@ -2527,7 +2553,7 @@ index ed109f0afe30fd4907fab824c822951e81d04803..1f6609d11823f5a2892a1c20ef800743
      OwnedSynchronousProcess_1.OwnedSynchronousProcess.checkpoint();
      const { dir, entry, source } = resolveSourceBuildTarget(opts);
      const overlayDirs = [
-@@ -223,6 +282,23 @@ function buildSourcePluginAttempt(opts, env, sourceDigests, environmentDigests,
+@@ -228,6 +287,26 @@ function buildSourcePluginAttempt(opts, env, sourceDigests, environmentDigests,
      }
      if (!unchanged)
          throw pluginBuildEnvironmentChanged(opts.pluginName);
@@ -2542,16 +2568,19 @@ index ed109f0afe30fd4907fab824c822951e81d04803..1f6609d11823f5a2892a1c20ef800743
 +        identities,
 +        originKey,
 +        overlayDirs,
++        settled,
 +        source,
 +    };
 +}
 +/** One fresh toolchain reading and its guarded cache admission or build. */
 +function buildSourcePluginAttempt(opts, env, sourceDigests, environmentDigests, retainRecoveryWitness) {
-+    const { compiler, contributors, dir, entry, environmentWitness, goBinary, goModReader, identities, originKey, overlayDirs, source, } = keySourceBuild(opts, env, sourceDigests, environmentDigests, retainRecoveryWitness);
++    const keyed = keySourceBuild(opts, env, sourceDigests, environmentDigests, retainRecoveryWitness);
++    const { compiler, contributors, dir, entry, environmentWitness, goBinary, goModReader, identities, originKey, overlayDirs, source } = keyed;
++    let settled = keyed.settled;
      const paths = (0, resolveSourceBuildCachePaths_1.resolveSourceBuildCachePaths)(opts.baseDir, opts.cacheDir, env);
      SourcePluginAdmission_1.SourcePluginAdmission.requireCachesOutsideSources([paths.root, paths.goBuildRoot], [...sourceDigests.keys()]);
      let preparedDirectory;
-@@ -1045,6 +1121,29 @@ function runGoBuild(cwd, entry, binaryName, pluginName, goBinary, goBuildCacheRo
+@@ -1055,6 +1134,29 @@ function runGoBuild(cwd, entry, binaryName, pluginName, goBinary, goBuildCacheRo
          throw new Error(`ttsc: building plugin "${pluginName}" via "go build" failed:\n${result.stderr || result.stdout}`);
      }
  }
@@ -2582,7 +2611,7 @@ index ed109f0afe30fd4907fab824c822951e81d04803..1f6609d11823f5a2892a1c20ef800743
  function shouldManageSourceBuildCaches(paths, cacheDir, env) {
      return (!cacheDir && !env.TTSC_CACHE_DIR && paths.goBuildRootSource === "ttsc-cache");
 diff --git a/lib/plugin/internal/source/collectPluginSourceFiles.d.ts b/lib/plugin/internal/source/collectPluginSourceFiles.d.ts
-index 16014a353cfff0e64fce2948328e1c79c674d6ed..95ef51ecdb54b330ce7feebb6b2e57956fd43f07 100644
+index 16014a3..95ef51e 100644
 --- a/lib/plugin/internal/source/collectPluginSourceFiles.d.ts
 +++ b/lib/plugin/internal/source/collectPluginSourceFiles.d.ts
 @@ -23,7 +23,11 @@
@@ -2599,7 +2628,7 @@ index 16014a353cfff0e64fce2948328e1c79c674d6ed..95ef51ecdb54b330ce7feebb6b2e5795
   * A caller that keeps the population as a listing (`IPluginSourceListing`)
   * passes `visit`, which sees each directory the walk lists just before its
 diff --git a/lib/plugin/internal/source/collectPluginSourceFiles.js b/lib/plugin/internal/source/collectPluginSourceFiles.js
-index dd71e6b7bef41d0a0d1cdba04cdda0bb040637a3..91df173fabeee96d88ee8321f217044c0d368732 100644
+index dd71e6b..91df173 100644
 --- a/lib/plugin/internal/source/collectPluginSourceFiles.js
 +++ b/lib/plugin/internal/source/collectPluginSourceFiles.js
 @@ -32,7 +32,11 @@ const readPluginSourceDirectory_1 = require("./readPluginSourceDirectory");
@@ -2643,7 +2672,7 @@ index dd71e6b7bef41d0a0d1cdba04cdda0bb040637a3..91df173fabeee96d88ee8321f217044c
  //# sourceMappingURL=collectPluginSourceFiles.js.map
 \ No newline at end of file
 diff --git a/lib/plugin/internal/source/hashPluginBuildEnvironment.js b/lib/plugin/internal/source/hashPluginBuildEnvironment.js
-index 9aa954c5221adf1cd4db4867fd942dd05e7a2fc7..7e66cf4f1e9b0a084db3291ed7c937839c1e3a0a 100644
+index 9aa954c..7e66cf4 100644
 --- a/lib/plugin/internal/source/hashPluginBuildEnvironment.js
 +++ b/lib/plugin/internal/source/hashPluginBuildEnvironment.js
 @@ -127,6 +127,21 @@ const GO_BUILD_ENV_KEYS = [
@@ -2724,7 +2753,7 @@ index 9aa954c5221adf1cd4db4867fd942dd05e7a2fc7..7e66cf4f1e9b0a084db3291ed7c93783
              continue;
          const value = env[key];
 diff --git a/lib/plugin/internal/source/inspectPluginBuildLock.js b/lib/plugin/internal/source/inspectPluginBuildLock.js
-index d432b6ad15aad071b4132590983e508f5b32b1f6..1fa67ea9180f8c044f1255fd979e9c1fe7e793df 100644
+index d432b6a..1fa67ea 100644
 --- a/lib/plugin/internal/source/inspectPluginBuildLock.js
 +++ b/lib/plugin/internal/source/inspectPluginBuildLock.js
 @@ -65,9 +65,16 @@ function inspectPluginBuildLock(lockDir, observeOutput = false) {
@@ -2769,7 +2798,7 @@ index d432b6ad15aad071b4132590983e508f5b32b1f6..1fa67ea9180f8c044f1255fd979e9c1f
   * Whether a path lookup proves absence. Permission and sharing failures are
   * inconclusive, never evidence of a released or old abandoned generation.
 diff --git a/lib/plugin/internal/source/waitForPluginBinary.js b/lib/plugin/internal/source/waitForPluginBinary.js
-index ab53ea6407b7fcef2275d5ec1ed95858aca3c984..9d2149c78a25481ef07045fe701cbf8c3bb7c1b0 100644
+index ab53ea6..9d2149c 100644
 --- a/lib/plugin/internal/source/waitForPluginBinary.js
 +++ b/lib/plugin/internal/source/waitForPluginBinary.js
 @@ -46,31 +46,28 @@ function waitForPluginBinary(opts) {
@@ -2818,7 +2847,7 @@ index ab53ea6407b7fcef2275d5ec1ed95858aca3c984..9d2149c78a25481ef07045fe701cbf8c
              idle.generation = lock.fence.generation;
 diff --git a/lib/plugin/resolveLinkedTransformPlugins.d.ts b/lib/plugin/resolveLinkedTransformPlugins.d.ts
 new file mode 100644
-index 0000000000000000000000000000000000000000..4f1bb7446adac8cac39e0d48f883737c6d75d6b4
+index 0000000..4f1bb74
 --- /dev/null
 +++ b/lib/plugin/resolveLinkedTransformPlugins.d.ts
 @@ -0,0 +1,27 @@
@@ -2851,7 +2880,7 @@ index 0000000000000000000000000000000000000000..4f1bb7446adac8cac39e0d48f883737c
 +}): string;
 diff --git a/lib/plugin/resolveLinkedTransformPlugins.js b/lib/plugin/resolveLinkedTransformPlugins.js
 new file mode 100644
-index 0000000000000000000000000000000000000000..9d95790fdf73631c8db8464e99c460b7ea2658ad
+index 0000000..9d95790
 --- /dev/null
 +++ b/lib/plugin/resolveLinkedTransformPlugins.js
 @@ -0,0 +1,51 @@
@@ -2907,7 +2936,7 @@ index 0000000000000000000000000000000000000000..9d95790fdf73631c8db8464e99c460b7
 +    return NativePluginArguments_1.NativePluginArguments.serializeNativePlugins(linked);
 +}
 diff --git a/utility/host.go b/utility/host.go
-index 4dc7605d794b75a9b8284752ae745b188f1505d6..4502847feed272ea116f34d0a651fdb219ba3150 100644
+index a889def..cb70b3f 100644
 --- a/utility/host.go
 +++ b/utility/host.go
 @@ -7,8 +7,10 @@ import (
@@ -2921,7 +2950,7 @@ index 4dc7605d794b75a9b8284752ae745b188f1505d6..4502847feed272ea116f34d0a651fdb2
    shimcompiler "github.com/microsoft/typescript-go/shim/compiler"
    shimprinter "github.com/microsoft/typescript-go/shim/printer"
    shimtspath "github.com/microsoft/typescript-go/shim/tspath"
-@@ -276,7 +278,10 @@ func RunBuildWithIO(args []string, stdout, stderr io.Writer) int {
+@@ -295,7 +297,10 @@ func RunBuildWithIO(args []string, stdout, stderr io.Writer) int {
      opts.quiet = false // --verbose overrides the default --quiet=true
    }
    if !opts.quiet {
@@ -2933,7 +2962,7 @@ index 4dc7605d794b75a9b8284752ae745b188f1505d6..4502847feed272ea116f34d0a651fdb2
    }
    writeFile, finishPreamble := makeSourcePreambleWriteFile(prog)
    var snapshot func() map[string][]string
-@@ -326,6 +331,18 @@ func RunBuildWithIO(args []string, stdout, stderr io.Writer) int {
+@@ -345,6 +350,18 @@ func RunBuildWithIO(args []string, stdout, stderr io.Writer) int {
    }
    if !opts.quiet {
      fmt.Fprintf(opts.stdout, "// ttsc utility: emitted=%d files\n", len(emittedFiles))
@@ -2952,13 +2981,14 @@ index 4dc7605d794b75a9b8284752ae745b188f1505d6..4502847feed272ea116f34d0a651fdb2
      driver.WriteEnvironmentInputsSummary(opts.stdout, "// ttsc utility: ", prog)
    }
    return 0
-@@ -410,16 +427,33 @@ func RunTransformWithIO(args []string, stdout, stderr io.Writer) int {
-     if err := prog.ApplyLinkedPlugins(); err != nil {
+@@ -444,16 +461,34 @@ func transformProject(opts hostOptions) (int, *driver.Program) {
        fmt.Fprintln(opts.stderr, err)
        diags = append(diags, driver.Diagnostic{Message: err.Error()})
+       hasErrors = true
 +    } else if linkedTransforms, err := prog.LinkedEmitTransforms(); err != nil {
 +      fmt.Fprintln(opts.stderr, err)
 +      diags = append(diags, driver.Diagnostic{Message: err.Error()})
++      hasErrors = true
      } else {
        out.SourceMaps = map[string]json.RawMessage{}
        for _, file := range prog.SourceFiles() {
@@ -2990,7 +3020,7 @@ index 4dc7605d794b75a9b8284752ae745b188f1505d6..4502847feed272ea116f34d0a651fdb2
          out.TypeScript[key] = text
 diff --git a/utility/linkedemit/emit_transform_test.go b/utility/linkedemit/emit_transform_test.go
 new file mode 100644
-index 0000000000000000000000000000000000000000..2840828bffeb97ab28c3a32c988f40b7d9b56933
+index 0000000..2840828
 --- /dev/null
 +++ b/utility/linkedemit/emit_transform_test.go
 @@ -0,0 +1,104 @@
@@ -3099,7 +3129,7 @@ index 0000000000000000000000000000000000000000..2840828bffeb97ab28c3a32c988f40b7
 +	})
 +}
 diff --git a/utility/serve.go b/utility/serve.go
-index ae4bd0e8a7c905a61be77075861373ef231ae1f2..499c09347b73461e939597d186cd121e3eb57a85 100644
+index db961ef..c366190 100644
 --- a/utility/serve.go
 +++ b/utility/serve.go
 @@ -8,6 +8,7 @@ import (
@@ -3110,14 +3140,15 @@ index ae4bd0e8a7c905a61be77075861373ef231ae1f2..499c09347b73461e939597d186cd121e
    shimprinter "github.com/microsoft/typescript-go/shim/printer"
    shimtspath "github.com/microsoft/typescript-go/shim/tspath"
  
-@@ -180,10 +181,32 @@ func buildServeCache(opts hostOptions) (map[string]string, bool) {
-     fmt.Fprintln(os.Stderr, err)
-     return nil, false
+@@ -218,10 +219,33 @@ func buildServeCache(opts hostOptions) (map[string]string, *driver.Program, bool
+     _ = prog.Close()
+     return nil, nil, false
    }
 +  linkedTransforms, err := prog.LinkedEmitTransforms()
 +  if err != nil {
 +    fmt.Fprintln(os.Stderr, err)
-+    return nil, false
++    _ = prog.Close()
++    return nil, nil, false
 +  }
    printer := shimprinter.NewPrinter(shimprinter.PrinterOptions{}, shimprinter.PrintHandlers{}, nil)
    cache := map[string]string{}

@@ -67,7 +67,7 @@
   },
   "dependencies": {
     "tslib": "^2.9.1",
-    "typia": "15.5.0"
+    "typia": "15.6.0"
   },
   "devDependencies": {
     "@smoothbricks/validation": "workspace:*"

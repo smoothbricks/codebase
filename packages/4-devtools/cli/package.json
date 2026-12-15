@@ -102,7 +102,7 @@
     "toml-eslint-parser": "^1.0.3",
     "tslib": "^2.9.1",
     "typescript": "^6.0.3",
-    "typia": "15.5.0"
+    "typia": "15.6.0"
   },
   "devDependencies": {
     "fast-check": "^4.11.0"

@@ -26,9 +26,9 @@
     "npm-packlist": "11.3.2",
     "nx": "24.1.1",
     "tslib": "^2.9.1",
-    "ttsc": "0.39.3",
+    "ttsc": "0.40.1",
     "typescript": "^6.0.3",
-    "typia": "15.5.0",
+    "typia": "15.6.0",
     "verdaccio": "6.8.0"
   },
   "scripts": {
@@ -326,12 +326,12 @@
     "@conloca/content-api@0.1.16": "patches/@conloca%2Fcontent-api@0.1.16.patch",
     "@conloca/astro-cms@0.1.16": "patches/@conloca%2Fastro-cms@0.1.16.patch",
     "nx@24.1.1": "patches/nx@24.1.1.patch",
-    "ttsc@0.39.3": "patches/ttsc@0.39.3.patch",
-    "typia@15.5.0": "patches/typia@15.5.0.patch",
-    "@typia/interface@15.5.0": "patches/@typia%2Finterface@15.5.0.patch"
+    "ttsc@0.40.1": "patches/ttsc@0.40.1.patch",
+    "typia@15.6.0": "patches/typia@15.6.0.patch",
+    "@typia/interface@15.6.0": "patches/@typia%2Finterface@15.6.0.patch"
   },
   "overrides": {
-    "typia": "15.5.0",
+    "typia": "15.6.0",
     "nx": "24.1.1"
   },
   "trustedDependencies": [

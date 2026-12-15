@@ -170,6 +170,6 @@
     "@smoothbricks/failure-summary": "workspace:*",
     "@smoothbricks/nx-plugin": "workspace:*",
     "@smoothbricks/validation": "workspace:*",
-    "typia": "15.5.0"
+    "typia": "15.6.0"
   }
 }

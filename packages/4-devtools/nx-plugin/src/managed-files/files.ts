@@ -91,9 +91,9 @@ export interface ManagedFileContext {
 
 /** Temporary upstream compiler repairs distributed to smoo-managed Bun workspaces. */
 export const managedTtscPatch = {
-  version: '0.39.3',
-  key: 'ttsc@0.39.3',
-  path: 'patches/ttsc@0.39.3.patch',
+  version: '0.40.1',
+  key: 'ttsc@0.40.1',
+  path: 'patches/ttsc@0.40.1.patch',
 } as const;
 
 /** Maintained Nx 24.1.1 repairs, applied as an ordinary Bun patchedDependency over the registry release. */
