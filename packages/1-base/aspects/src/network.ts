@@ -54,7 +54,7 @@ const BROWSER_BLOCKED_PORTS: readonly number[] = [
   6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080,
 ];
 
-function isBrowserBlockedPort(port: number): boolean {
+function isBrowserBlockedPort(port: NetworkPort): boolean {
   let lo = 0;
   let hi = BROWSER_BLOCKED_PORTS.length - 1;
   while (lo <= hi) {
@@ -99,6 +99,7 @@ function isRegNameChar(code: number): boolean {
   );
 }
 
+// invariant: internal URL port-slice validator called only from @establish isHttpsUrl
 function isValidPortSlice(value: string, start: number, end: number): boolean {
   const len = end - start;
   if (len < 1 || len > 5) return false;

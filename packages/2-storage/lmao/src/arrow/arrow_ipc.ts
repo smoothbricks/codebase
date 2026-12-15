@@ -1542,127 +1542,144 @@ export function arenaSliceToRecordBatch(arena: SpanArena, startRow = 0, endRow =
     const attrNulls = sliceValidityBitmapKernel(attr.valid, s, n, attrValidSlice);
     const validity = attrNulls > 0 ? attrValidSlice : null;
 
-    if (attr.kind === 'dict_u32') {
-      const f: ArrowField = {
-        name: attr.name,
-        type: { kind: 'dictionary', id: nextDictId, indexType: 'uint32', valueType: 'utf8' },
-        nullable: true,
-      };
-      nextDictId += 1;
-      fields.push(f);
-      columns.push({
-        field: f,
-        length: n,
-        nullCount: attrNulls,
-        validity,
-        values: attr.u32Values ? attr.u32Values.slice(s, e) : new Uint32Array(n),
-        dictionary: sharedDict,
-      });
-    } else if (attr.kind === 'utf8') {
-      const f: ArrowField = { name: attr.name, type: { kind: 'utf8' }, nullable: true };
-      fields.push(f);
-      const offsets = new Int32Array(n + 1);
-      let totalBytes = 0;
-      const ids = attr.u32Values;
-      for (let r = 0; r < n; r += 1) {
-        if (ids !== undefined && getValidityBitKernel(attrValidSlice, r) !== 0) {
-          const sid = ids[s + r] | 0;
-          totalBytes += (arena.strings.offsets[sid + 1] - arena.strings.offsets[sid]) | 0;
+    switch (attr.kind) {
+      case 'dict_u32': {
+        const f: ArrowField = {
+          name: attr.name,
+          type: { kind: 'dictionary', id: nextDictId, indexType: 'uint32', valueType: 'utf8' },
+          nullable: true,
+        };
+        nextDictId += 1;
+        fields.push(f);
+        columns.push({
+          field: f,
+          length: n,
+          nullCount: attrNulls,
+          validity,
+          values: attr.u32Values ? attr.u32Values.slice(s, e) : new Uint32Array(n),
+          dictionary: sharedDict,
+        });
+        break;
+      }
+      case 'utf8': {
+        const f: ArrowField = { name: attr.name, type: { kind: 'utf8' }, nullable: true };
+        fields.push(f);
+        const offsets = new Int32Array(n + 1);
+        let totalBytes = 0;
+        const ids = attr.u32Values;
+        for (let r = 0; r < n; r += 1) {
+          if (ids !== undefined && getValidityBitKernel(attrValidSlice, r) !== 0) {
+            const sid = ids[s + r] | 0;
+            totalBytes += (arena.strings.offsets[sid + 1] - arena.strings.offsets[sid]) | 0;
+          }
+          offsets[r + 1] = totalBytes;
         }
-        offsets[r + 1] = totalBytes;
-      }
-      const dataBytes = new Uint8Array(totalBytes);
-      let pos = 0;
-      for (let r = 0; r < n; r += 1) {
-        if (ids !== undefined && getValidityBitKernel(attrValidSlice, r) !== 0) {
-          const sid = ids[s + r] | 0;
-          const slice = arena.strings.bytesOf(sid);
-          dataBytes.set(slice, pos);
-          pos += slice.byteLength;
+        const dataBytes = new Uint8Array(totalBytes);
+        let pos = 0;
+        for (let r = 0; r < n; r += 1) {
+          if (ids !== undefined && getValidityBitKernel(attrValidSlice, r) !== 0) {
+            const sid = ids[s + r] | 0;
+            const slice = arena.strings.bytesOf(sid);
+            dataBytes.set(slice, pos);
+            pos += slice.byteLength;
+          }
         }
+        columns.push({
+          field: f,
+          length: n,
+          nullCount: attrNulls,
+          validity,
+          offsets,
+          dataBytes,
+        });
+        break;
       }
-      columns.push({
-        field: f,
-        length: n,
-        nullCount: attrNulls,
-        validity,
-        offsets,
-        dataBytes,
-      });
-    } else if (attr.kind === 'f64') {
-      const f: ArrowField = { name: attr.name, type: { kind: 'float64' }, nullable: true };
-      fields.push(f);
-      columns.push({
-        field: f,
-        length: n,
-        nullCount: attrNulls,
-        validity,
-        values: attr.f64Values ? attr.f64Values.slice(s, e) : new Float64Array(n),
-      });
-    } else if (attr.kind === 'i64') {
-      const f: ArrowField = { name: attr.name, type: { kind: 'int64' }, nullable: true };
-      fields.push(f);
-      columns.push({
-        field: f,
-        length: n,
-        nullCount: attrNulls,
-        validity,
-        values: attr.i64Values ? attr.i64Values.slice(s, e) : new BigInt64Array(n),
-      });
-    } else if (attr.kind === 'timestamp_ns') {
-      const f: ArrowField = {
-        name: attr.name,
-        type: { kind: 'timestamp', unit: 'ns', timezone: 'UTC' },
-        nullable: true,
-      };
-      fields.push(f);
-      columns.push({
-        field: f,
-        length: n,
-        nullCount: attrNulls,
-        validity,
-        values: attr.i64Values ? attr.i64Values.slice(s, e) : new BigInt64Array(n),
-      });
-    } else if (attr.kind === 'u32') {
-      const f: ArrowField = { name: attr.name, type: { kind: 'uint32' }, nullable: true };
-      fields.push(f);
-      columns.push({
-        field: f,
-        length: n,
-        nullCount: attrNulls,
-        validity,
-        values: attr.u32Values ? attr.u32Values.slice(s, e) : new Uint32Array(n),
-      });
-    } else if (attr.kind === 'bool') {
-      const f: ArrowField = { name: attr.name, type: { kind: 'bool' }, nullable: true };
-      fields.push(f);
-      const boolSlice = new Uint8Array(bmpBytes);
-      if (attr.boolBitmap !== undefined) {
-        sliceValidityBitmapKernel(attr.boolBitmap, s, n, boolSlice);
+      case 'f64': {
+        const f: ArrowField = { name: attr.name, type: { kind: 'float64' }, nullable: true };
+        fields.push(f);
+        columns.push({
+          field: f,
+          length: n,
+          nullCount: attrNulls,
+          validity,
+          values: attr.f64Values ? attr.f64Values.slice(s, e) : new Float64Array(n),
+        });
+        break;
       }
-      columns.push({
-        field: f,
-        length: n,
-        nullCount: attrNulls,
-        validity,
-        values: boolSlice,
-      });
-    } else if (attr.kind === 'fixed_binary') {
-      const f: ArrowField = {
-        name: attr.name,
-        type: { kind: 'fixed_size_binary', byteWidth: attr.byteWidth },
-        nullable: true,
-      };
-      fields.push(f);
-      columns.push({
-        field: f,
-        length: n,
-        nullCount: attrNulls,
-        validity,
-        dataBytes: attr.fixedBytes
-          ? attr.fixedBytes.slice(s * attr.byteWidth, e * attr.byteWidth)
-          : new Uint8Array(n * attr.byteWidth),
-      });
+      case 'i64': {
+        const f: ArrowField = { name: attr.name, type: { kind: 'int64' }, nullable: true };
+        fields.push(f);
+        columns.push({
+          field: f,
+          length: n,
+          nullCount: attrNulls,
+          validity,
+          values: attr.i64Values ? attr.i64Values.slice(s, e) : new BigInt64Array(n),
+        });
+        break;
+      }
+      case 'timestamp_ns': {
+        const f: ArrowField = {
+          name: attr.name,
+          type: { kind: 'timestamp', unit: 'ns', timezone: 'UTC' },
+          nullable: true,
+        };
+        fields.push(f);
+        columns.push({
+          field: f,
+          length: n,
+          nullCount: attrNulls,
+          validity,
+          values: attr.i64Values ? attr.i64Values.slice(s, e) : new BigInt64Array(n),
+        });
+        break;
+      }
+      case 'u32': {
+        const f: ArrowField = { name: attr.name, type: { kind: 'uint32' }, nullable: true };
+        fields.push(f);
+        columns.push({
+          field: f,
+          length: n,
+          nullCount: attrNulls,
+          validity,
+          values: attr.u32Values ? attr.u32Values.slice(s, e) : new Uint32Array(n),
+        });
+        break;
+      }
+      case 'bool': {
+        const f: ArrowField = { name: attr.name, type: { kind: 'bool' }, nullable: true };
+        fields.push(f);
+        const boolSlice = new Uint8Array(bmpBytes);
+        if (attr.boolBitmap !== undefined) {
+          sliceValidityBitmapKernel(attr.boolBitmap, s, n, boolSlice);
+        }
+        columns.push({
+          field: f,
+          length: n,
+          nullCount: attrNulls,
+          validity,
+          values: boolSlice,
+        });
+        break;
+      }
+      case 'fixed_binary': {
+        const f: ArrowField = {
+          name: attr.name,
+          type: { kind: 'fixed_size_binary', byteWidth: attr.byteWidth },
+          nullable: true,
+        };
+        fields.push(f);
+        columns.push({
+          field: f,
+          length: n,
+          nullCount: attrNulls,
+          validity,
+          dataBytes: attr.fixedBytes
+            ? attr.fixedBytes.slice(s * attr.byteWidth, e * attr.byteWidth)
+            : new Uint8Array(n * attr.byteWidth),
+        });
+        break;
+      }
     }
   }
 

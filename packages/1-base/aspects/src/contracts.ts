@@ -11,7 +11,7 @@ export const ASPECT_PACKAGE_NAME = '@smoothbricks/aspects';
 /** Specification version of the aspect brand and admission contract. */
 export const ASPECT_SPEC_VERSION = 1;
 
-/** A sound runtime predicate narrowing `T` to an aspect-bearing subtype `U`. */
+/** @establish A sound runtime predicate narrowing `T` to an aspect-bearing subtype `U`. */
 export type AspectGuard<T, U extends T> = (value: T) => value is U;
 
 /**

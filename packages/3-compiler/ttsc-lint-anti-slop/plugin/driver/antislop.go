@@ -6,27 +6,23 @@
 // non-declaration, non-node_modules SourceFiles using the live TypeScript-Go
 // Checker to enforce:
 //
-//   - Core typed-ast-linter rules (9001..9010): NO-EXPLICIT-ANY,
+//   - Core type-safety rules (9001..9004): NO-EXPLICIT-ANY,
 //     NO-UNSAFE-TYPE-ASSERTION, CONSISTENT-TYPE-ASSERTIONS,
-//     NO-NON-NULL-ASSERTION, NO-DEBUGGER, NO-VAR, NO-EVAL, NO-EMPTY-CATCH,
-//     NO-RESTRICTED-GLOBALS, NO-TIMER-TEST-WAITS.
+//     NO-NON-NULL-ASSERTION.
 //   - Stratum I semantic rules (101..107): NO-ANY-OR-UNKNOWN-BAG,
 //     NO-TYPIA-ON-OPEN-BAG, TYPE-LAUNDERING-FLOW, NO-KNOWN-VALUE-WIDENING,
-//     NO-HANDROLLED-TYPEGUARD, HTS-UNBRANDED-BOUNDARY, NO-MANUAL-TAG-DISPATCH.
-//   - Stratum VII convention-over-config rules (701..703):
-//     SLOP-ENV-READ-OUTSIDE-CONFIG-BOUNDARY, SLOP-UNDECLARED-OR-ESCAPE-ENV-VAR,
-//     SLOP-ENV-SPRAWL-PREFER-CONFIG-FILE.
-//   - Stratum VIII Tier-A Pro-Aspect rules (801..805):
+//     NO-HANDROLLED-TYPEGUARD, UNBRANDED-BOUNDARY, NO-MANUAL-TAG-DISPATCH.
+//   - Portable @smoothbricks/aspects rules (801..803):
 //     PRO-ASPECT-PARSE-DONT-VALIDATE, PRO-ASPECT-NO-BRAND-STRIPPING,
-//     PRO-ASPECT-SORTED-ALGORITHMIC-BYPASS, PRO-ASPECT-ASCII-UTF8-BYPASS,
-//     PRO-ASPECT-NUMERIC-POW2-NONZERO.
+//     PRO-ASPECT-SORTED-ALGORITHMIC-BYPASS.
 //
-// By design this plugin avoids duplicating formatting (tidy), bun:test focused
-// or conditional test lints, single-file syntactic bun/no-cast-to-brand, or
-// top-level module-scope bun/no-env-at-module-scope.
+// Purely syntactic rules (debugger, var, eval, empty catch, restricted globals,
+// timer test waits), repo-specific env policies, and STS AOT-only optimization
+// rules (ASCII/UTF-8 and Pow2/NonZero lowering) are intentionally out of scope.
 package antislop
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -52,30 +48,18 @@ const (
 	CodeNoUnsafeTypeAssertion int32 = 9002
 	CodeConsistentTypeAsserts int32 = 9003
 	CodeNoNonNullAssertion    int32 = 9004
-	CodeNoDebugger            int32 = 9005
-	CodeNoVar                 int32 = 9006
-	CodeNoEval                int32 = 9007
-	CodeNoEmptyCatch          int32 = 9008
-	CodeNoRestrictedGlobals   int32 = 9009
-	CodeNoTimerTestWaits      int32 = 9010
 
 	CodeNoAnyOrUnknownBag     int32 = 101
 	CodeNoTypiaOnOpenBag      int32 = 102
 	CodeTypeLaunderingFlow    int32 = 103
 	CodeNoKnownValueWidening  int32 = 104
 	CodeNoHandrolledTypeguard int32 = 105
-	CodeHtsUnbrandedBoundary  int32 = 106
+	CodeUnbrandedBoundary     int32 = 106
 	CodeNoManualTagDispatch   int32 = 107
 
-	CodeSlopEnvOutsideBoundary int32 = 701
-	CodeSlopUndeclaredEnvVar   int32 = 702
-	CodeSlopEnvSprawl          int32 = 703
-
-	CodeProAspectParseDontValidate  int32 = 801
-	CodeProAspectNoBrandStripping   int32 = 802
-	CodeProAspectSortedAlgoBypass   int32 = 803
-	CodeProAspectAsciiUtf8Bypass    int32 = 804
-	CodeProAspectNumericPow2NonZero int32 = 805
+	CodeProAspectParseDontValidate int32 = 801
+	CodeProAspectNoBrandStripping  int32 = 802
+	CodeProAspectSortedAlgoBypass  int32 = 803
 )
 
 const (
@@ -83,30 +67,18 @@ const (
 	RuleNoUnsafeTypeAssertion = "NO-UNSAFE-TYPE-ASSERTION"
 	RuleConsistentTypeAsserts = "CONSISTENT-TYPE-ASSERTIONS"
 	RuleNoNonNullAssertion    = "NO-NON-NULL-ASSERTION"
-	RuleNoDebugger            = "NO-DEBUGGER"
-	RuleNoVar                 = "NO-VAR"
-	RuleNoEval                = "NO-EVAL"
-	RuleNoEmptyCatch          = "NO-EMPTY-CATCH"
-	RuleNoRestrictedGlobals   = "NO-RESTRICTED-GLOBALS"
-	RuleNoTimerTestWaits      = "NO-TIMER-TEST-WAITS"
 
 	RuleNoAnyOrUnknownBag     = "NO-ANY-OR-UNKNOWN-BAG"
 	RuleNoTypiaOnOpenBag      = "NO-TYPIA-ON-OPEN-BAG"
 	RuleTypeLaunderingFlow    = "TYPE-LAUNDERING-FLOW"
 	RuleNoKnownValueWidening  = "NO-KNOWN-VALUE-WIDENING"
 	RuleNoHandrolledTypeguard = "NO-HANDROLLED-TYPEGUARD"
-	RuleHtsUnbrandedBoundary  = "HTS-UNBRANDED-BOUNDARY"
+	RuleUnbrandedBoundary     = "UNBRANDED-BOUNDARY"
 	RuleNoManualTagDispatch   = "NO-MANUAL-TAG-DISPATCH"
 
-	RuleSlopEnvOutsideBoundary = "SLOP-ENV-READ-OUTSIDE-CONFIG-BOUNDARY"
-	RuleSlopUndeclaredEnvVar   = "SLOP-UNDECLARED-OR-ESCAPE-ENV-VAR"
-	RuleSlopEnvSprawl          = "SLOP-ENV-SPRAWL-PREFER-CONFIG-FILE"
-
-	RuleProAspectParseDontValidate  = "PRO-ASPECT-PARSE-DONT-VALIDATE"
-	RuleProAspectNoBrandStripping   = "PRO-ASPECT-NO-BRAND-STRIPPING"
-	RuleProAspectSortedAlgoBypass   = "PRO-ASPECT-SORTED-ALGORITHMIC-BYPASS"
-	RuleProAspectAsciiUtf8Bypass    = "PRO-ASPECT-ASCII-UTF8-BYPASS"
-	RuleProAspectNumericPow2NonZero = "PRO-ASPECT-NUMERIC-POW2-NONZERO"
+	RuleProAspectParseDontValidate = "PRO-ASPECT-PARSE-DONT-VALIDATE"
+	RuleProAspectNoBrandStripping  = "PRO-ASPECT-NO-BRAND-STRIPPING"
+	RuleProAspectSortedAlgoBypass  = "PRO-ASPECT-SORTED-ALGORITHMIC-BYPASS"
 )
 
 func init() {
@@ -176,9 +148,73 @@ func validateEntryConfig(config map[string]any) error {
 	return nil
 }
 
-// Check analyzes prog and returns nil if clean or a formatted multi-line error listing all findings.
+type antiSlopBaseline struct {
+	Version int            `json:"version"`
+	Entries map[string]int `json:"entries"`
+}
+
+func loadAntiSlopBaseline(startDir string) (string, *antiSlopBaseline) {
+	if startDir == "" || os.Getenv("SMOO_ANTI_SLOP_IGNORE_BASELINE") == "1" {
+		return "", nil
+	}
+	dir, err := filepath.Abs(startDir)
+	if err != nil {
+		return "", nil
+	}
+	for {
+		candidate := filepath.Join(dir, ".config", "anti-slop-baseline.json")
+		if data, readErr := os.ReadFile(candidate); readErr == nil {
+			var parsed antiSlopBaseline
+			if jsonErr := json.Unmarshal(data, &parsed); jsonErr == nil && parsed.Version == 1 && parsed.Entries != nil {
+				return dir, &parsed
+			}
+			return "", nil
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", nil
+		}
+		dir = parent
+	}
+}
+
+func filterFindingsWithBaseline(findings []Finding, cwd string) []Finding {
+	if len(findings) == 0 {
+		return nil
+	}
+	baselineRoot, baseline := loadAntiSlopBaseline(cwd)
+	if baseline == nil {
+		return findings
+	}
+	keyFor := func(f Finding) string {
+		abs := f.File
+		if !filepath.IsAbs(abs) && cwd != "" {
+			abs = filepath.Join(cwd, f.File)
+		}
+		rel := filepath.ToSlash(abs)
+		if r, err := filepath.Rel(baselineRoot, abs); err == nil {
+			rel = filepath.ToSlash(r)
+		}
+		return fmt.Sprintf("%s:AS%04d", rel, f.Code)
+	}
+	counts := map[string]int{}
+	for _, f := range findings {
+		counts[keyFor(f)]++
+	}
+	var remaining []Finding
+	for _, f := range findings {
+		k := keyFor(f)
+		if allowed, ok := baseline.Entries[k]; ok && counts[k] <= allowed {
+			continue
+		}
+		remaining = append(remaining, f)
+	}
+	return remaining
+}
+
+// Check analyzes prog and returns nil if clean or a formatted multi-line error listing all unbaselined findings.
 func Check(prog *driver.Program, cwd string) error {
-	findings := AnalyzeProgram(prog, cwd)
+	findings := filterFindingsWithBaseline(AnalyzeProgram(prog, cwd), cwd)
 	if len(findings) == 0 {
 		return nil
 	}
@@ -207,15 +243,24 @@ func AnalyzeProgram(prog *driver.Program, cwd string) []Finding {
 	if prog == nil || prog.TSProgram == nil || prog.Checker == nil {
 		return nil
 	}
-	// Collect non-declaration, non-ignored files in deterministic order.
+	// Collect non-declaration, non-ignored files owned by this compilation root (cwd) in deterministic order.
 	var files []*shimast.SourceFile
 	for _, sf := range prog.TSProgram.SourceFiles() {
 		if sf == nil || sf.IsDeclarationFile {
 			continue
 		}
-		fileName := filepath.ToSlash(string(sf.FileName()))
+		rawName := string(sf.FileName())
+		fileName := filepath.ToSlash(rawName)
 		if isIgnoredFilePath(fileName) {
 			continue
+		}
+		if cwd != "" {
+			if rel, err := filepath.Rel(cwd, rawName); err == nil {
+				relSlash := filepath.ToSlash(rel)
+				if relSlash == ".." || strings.HasPrefix(relSlash, "../") {
+					continue
+				}
+			}
 		}
 		files = append(files, sf)
 	}
@@ -224,15 +269,13 @@ func AnalyzeProgram(prog *driver.Program, cwd string) []Finding {
 	})
 
 	a := &programAnalyzer{
-		checker:       prog.Checker,
-		cwd:           cwd,
-		pkgEnvTracker: map[string]*packageEnvSprawl{},
-		seenKeys:      map[string]struct{}{},
+		checker:  prog.Checker,
+		cwd:      cwd,
+		seenKeys: map[string]struct{}{},
 	}
 	for _, sf := range files {
 		a.analyzeFile(sf)
 	}
-	a.finalizeEnvSprawl()
 
 	sort.Slice(a.findings, func(i, j int) bool {
 		fi, fj := a.findings[i], a.findings[j]
@@ -253,24 +296,11 @@ func AnalyzeProgram(prog *driver.Program, cwd string) []Finding {
 	return a.findings
 }
 
-type envReadRecord struct {
-	key  string
-	sf   *shimast.SourceFile
-	node *shimast.Node
-	rel  string
-}
-
-type packageEnvSprawl struct {
-	seen  map[string]struct{}
-	order []envReadRecord
-}
-
 type programAnalyzer struct {
-	checker       *shimchecker.Checker
-	cwd           string
-	findings      []Finding
-	seenKeys      map[string]struct{}
-	pkgEnvTracker map[string]*packageEnvSprawl
+	checker  *shimchecker.Checker
+	cwd      string
+	findings []Finding
+	seenKeys map[string]struct{}
 }
 
 func (a *programAnalyzer) relPath(sf *shimast.SourceFile) string {
@@ -290,8 +320,7 @@ func (a *programAnalyzer) report(sf *shimast.SourceFile, node *shimast.Node, cod
 	if sf == nil || node == nil {
 		return
 	}
-	// Rule 702 (tool-binary / escape env var overrides) is NEVER suppressible.
-	if code != CodeSlopUndeclaredEnvVar && hasInvariantComment(sf, node) {
+	if hasInvariantComment(sf, node) {
 		return
 	}
 	pos := nodeTokenStart(sf, node)
@@ -412,12 +441,24 @@ func lineHasInvariantReason(line string) bool {
 		return false
 	}
 	lower := strings.ToLower(commentPart)
-	idx := strings.Index(lower, "invariant:")
-	if idx < 0 {
-		return false
+	if idx := strings.Index(lower, "invariant:"); idx >= 0 {
+		reason := strings.TrimSpace(commentPart[idx+len("invariant:"):])
+		if len(reason) >= 2 {
+			return true
+		}
 	}
-	reason := strings.TrimSpace(commentPart[idx+len("invariant:"):])
-	return len(reason) >= 2
+	for _, marker := range []string{"smoo-lint-ignore", "eslint-disable-next-line"} {
+		if idx := strings.Index(lower, marker); idx >= 0 {
+			rest := strings.TrimSpace(commentPart[idx+len(marker):])
+			if dash := strings.Index(rest, "--"); dash >= 0 {
+				reason := strings.TrimSpace(rest[dash+2:])
+				if len(reason) >= 2 {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func isStatementOrDeclBoundary(k shimast.Kind) bool {
@@ -440,11 +481,8 @@ func isStatementOrDeclBoundary(k shimast.Kind) bool {
 }
 
 // isInEstablishMint reports whether node lives inside (or on) a declaration
-// carrying an `@establish` JSDoc tag, or inside a dedicated Aspect/Validation mint package.
-func isInEstablishMint(sf *shimast.SourceFile, relFile string, node *shimast.Node) bool {
-	if isAspectOrValidationModule(relFile) {
-		return true
-	}
+// carrying an `@establish` JSDoc tag.
+func isInEstablishMint(sf *shimast.SourceFile, _ string, node *shimast.Node) bool {
 	text := sf.Text()
 	lines := strings.Split(text, "\n")
 	for cur := node; cur != nil && cur.Kind != shimast.KindSourceFile; cur = cur.Parent {
@@ -518,10 +556,7 @@ func isIgnoredFilePath(slashPath string) bool {
 	if strings.Contains(slashPath, "/dist/") || strings.Contains(slashPath, "/dist-") {
 		return true
 	}
-	if strings.HasSuffix(slashPath, ".disabled.ts") {
-		return true
-	}
-	if strings.Contains(slashPath, "packages/3-compiler/bend-emit/vendor/") {
+	if strings.HasSuffix(slashPath, ".disabled.ts") || strings.HasSuffix(slashPath, ".generated.ts") || strings.HasSuffix(slashPath, ".generated.tsx") {
 		return true
 	}
 	return false
@@ -532,43 +567,6 @@ func isTypeScriptFile(relFile string) bool {
 		strings.HasSuffix(relFile, ".tsx") ||
 		strings.HasSuffix(relFile, ".mts") ||
 		strings.HasSuffix(relFile, ".cts")
-}
-
-func isTestFile(relFile string) bool {
-	return strings.HasSuffix(relFile, ".test.ts") ||
-		strings.HasSuffix(relFile, ".test.tsx") ||
-		strings.HasSuffix(relFile, ".spec.ts") ||
-		strings.HasSuffix(relFile, ".spec.tsx") ||
-		strings.Contains(relFile, "/__tests__/") ||
-		strings.HasPrefix(relFile, "__tests__/")
-}
-
-func isAspectOrValidationModule(relFile string) bool {
-	return strings.HasPrefix(relFile, "packages/1-base/aspects/") ||
-		strings.HasPrefix(relFile, "packages/1-base/validation/") ||
-		strings.Contains(relFile, "/packages/1-base/aspects/") ||
-		strings.Contains(relFile, "/packages/1-base/validation/")
-}
-
-func isPureCoreLayerPath(slashPath string) bool {
-	for _, seg := range []string{"1-base", "2-storage", "3-compiler", "5-engine"} {
-		if strings.Contains(slashPath, "/"+seg+"/") || strings.HasPrefix(slashPath, seg+"/") || strings.HasPrefix(slashPath, "packages/"+seg+"/") {
-			return true
-		}
-	}
-	return false
-}
-
-func isAllowedEnvConfigBoundaryBase(filePath string) bool {
-	base := filepath.Base(filePath)
-	switch base {
-	case "config.ts", "config.mts", "config.cts", "config.js",
-		"cli.ts", "cli.mts", "cli.cts", "cli.js",
-		"env.ts", "env.mts", "env.cts", "env.js",
-		"main.ts", "main.mts", "main.cts", "main.js":
-		return true
-	}
-	return false
 }
 
 func isStdlibOrExternalDecl(decl *shimast.Node) bool {
@@ -587,24 +585,6 @@ func isStdlibOrExternalDecl(decl *shimast.Node) bool {
 		strings.HasSuffix(p, "/lib.es5.d.ts") ||
 		strings.Contains(p, "/lib.es") ||
 		strings.Contains(p, "/lib.dom")
-}
-
-func nearestPackageDir(filePath string, fallback string) string {
-	dir := filepath.Dir(filePath)
-	for {
-		if _, err := os.Stat(filepath.Join(dir, "package.json")); err == nil {
-			return dir
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-		dir = parent
-	}
-	if fallback != "" {
-		return fallback
-	}
-	return filepath.Dir(filePath)
 }
 
 // ============================================================================
@@ -935,10 +915,21 @@ func describeOpenBagType(chk *shimchecker.Checker, t *shimchecker.Type, allowBar
 		symName = shimast.SymbolNameOf(sym)
 	}
 
-	// Skip opaque built-in objects
+	// Skip opaque built-in objects and stdlib iterator defaults (TReturn/TNext default to any in lib.es2015.iterable).
 	switch symName {
 	case "Date", "RegExp", "Uint8Array", "Int8Array", "Uint16Array", "Uint32Array", "Float32Array", "Float64Array",
-		"ArrayBuffer", "SharedArrayBuffer", "DataView", "Function", "Error", "URL":
+		"ArrayBuffer", "SharedArrayBuffer", "DataView", "Function", "Error", "URL",
+		"Event", "MessageEvent", "CustomEvent", "CloseEvent", "ErrorEvent", "AbortSignal", "AbortController", "ReadableStream", "WritableStream":
+		return ""
+	case "Iterable", "AsyncIterable", "Iterator", "AsyncIterator", "IterableIterator", "AsyncIterableIterator", "Generator", "AsyncGenerator":
+		if (t.ObjectFlags() & shimchecker.ObjectFlagsReference) != 0 {
+			args := chk.GetTypeArguments(t)
+			if len(args) > 0 {
+				if hit := describeOpenBagType(chk, args[0], allowBareUnknown, seen, depth+1); hit != "" {
+					return symName + "<" + hit + ">"
+				}
+			}
+		}
 		return ""
 	case "Promise", "PromiseLike", "Set", "ReadonlySet":
 		for _, arg := range chk.GetTypeArguments(t) {
@@ -966,6 +957,22 @@ func describeOpenBagType(chk *shimchecker.Checker, t *shimchecker.Type, allowBar
 		return ""
 	}
 
+	// For general annotations (Rule 101, allowBareUnknown=true), avoid cascading an open-bag error
+	// from a named class/interface's internal fields onto every caller/consumer signature that references
+	// that class/interface (the open-bag field is already reported at its own declaration).
+	// Still recurse into anonymous object types, type-alias literals, generic type arguments, and all
+	// Typia validation schemas (Rule 102, allowBareUnknown=false).
+	if allowBareUnknown && sym != nil && (symbolFlags(sym)&(shimast.SymbolFlagsClass|shimast.SymbolFlagsInterface)) != 0 {
+		if (t.ObjectFlags() & shimchecker.ObjectFlagsReference) != 0 {
+			for _, arg := range chk.GetTypeArguments(t) {
+				if hit := describeOpenBagType(chk, arg, allowBareUnknown, seen, depth+1); hit != "" {
+					return symName + "<" + hit + ">"
+				}
+			}
+		}
+		return ""
+	}
+
 	// Check object properties (skipping stdlib/node_modules declarations).
 	if (flags & shimchecker.TypeFlagsObject) != 0 {
 		for _, prop := range chk.GetPropertiesOfType(t) {
@@ -973,10 +980,10 @@ func describeOpenBagType(chk *shimchecker.Checker, t *shimchecker.Type, allowBar
 				continue
 			}
 			var decl *shimast.Node
-			if prop.ValueDeclaration != nil {
-				decl = prop.ValueDeclaration
-			} else if len(prop.Declarations) > 0 {
-				decl = prop.Declarations[0]
+			if vd := symbolValueDeclaration(prop); vd != nil {
+				decl = vd
+			} else if decls := symbolDeclarations(prop); len(decls) > 0 {
+				decl = decls[0]
 			}
 			if decl == nil || isStdlibOrExternalDecl(decl) {
 				continue
@@ -1030,10 +1037,10 @@ func isAspectBrandProp(prop *shimast.Symbol) bool {
 		return false
 	}
 	// Exclude stdlib-declared internal properties.
-	if prop.ValueDeclaration != nil && isStdlibOrExternalDecl(prop.ValueDeclaration) {
+	if vd := symbolValueDeclaration(prop); vd != nil && isStdlibOrExternalDecl(vd) {
 		return false
 	}
-	if len(prop.Declarations) > 0 && isStdlibOrExternalDecl(prop.Declarations[0]) {
+	if decls := symbolDeclarations(prop); len(decls) > 0 && isStdlibOrExternalDecl(decls[0]) {
 		return false
 	}
 	return true
@@ -1281,22 +1288,16 @@ func matchUnbrandedBoundaryHint(name string) (boundaryHint, bool) {
 	if h, ok := exactBoundaryHints[name]; ok {
 		return h, true
 	}
-	if len(name) > len("Path") && strings.HasSuffix(name, "Path") {
-		return boundaryHint{
-			expectedPrimitives: map[string]bool{"string": true},
-			aspectSuggestion:   "BrandedPath",
-		}, true
-	}
 	if name == "digest" || (len(name) > len("Digest") && strings.HasSuffix(name, "Digest")) {
 		return boundaryHint{
 			expectedPrimitives: map[string]bool{"string": true, "Uint8Array": true},
-			aspectSuggestion:   "BrandedDigest",
+			aspectSuggestion:   "Digest32Bytes",
 		}, true
 	}
 	if name == "url" || (len(name) > len("Url") && (strings.HasSuffix(name, "Url") || strings.HasSuffix(name, "URL"))) {
 		return boundaryHint{
 			expectedPrimitives: map[string]bool{"string": true},
-			aspectSuggestion:   "BrandedUrl",
+			aspectSuggestion:   "HttpsUrl",
 		}, true
 	}
 	return boundaryHint{}, false
@@ -1305,23 +1306,6 @@ func matchUnbrandedBoundaryHint(name string) (boundaryHint, bool) {
 // ============================================================================
 // Per-File AST + Checker Walker
 // ============================================================================
-
-var restrictedGlobals = map[string]string{
-	"isNaN":      "Use Number.isNaN instead.",
-	"isFinite":   "Use Number.isFinite instead.",
-	"parseInt":   "Use Number.parseInt instead.",
-	"parseFloat": "Use Number.parseFloat instead.",
-}
-
-var bannedManualNarrowingNames = map[string]bool{
-	"isRecord":      true,
-	"isPlainRecord": true,
-	"asRecord":      true,
-	"asObj":         true,
-	"asStr":         true,
-	"reqStr":        true,
-	"optStr":        true,
-}
 
 var envGlobalIdentifiers = map[string]bool{
 	"process":    true,
@@ -1335,11 +1319,19 @@ var envGlobalIdentifiers = map[string]bool{
 	"self":       true,
 }
 
+var bannedManualNarrowingNames = map[string]bool{
+	"isRecord":      true,
+	"isPlainRecord": true,
+	"asRecord":      true,
+	"asObj":         true,
+	"asStr":         true,
+	"reqStr":        true,
+	"optStr":        true,
+}
+
 func (a *programAnalyzer) analyzeFile(sf *shimast.SourceFile) {
 	relFile := a.relPath(sf)
 	isTs := isTypeScriptFile(relFile)
-	isTest := isTestFile(relFile)
-	pkgDir := nearestPackageDir(string(sf.FileName()), a.cwd)
 
 	// Precompute SSA symbol provenance for Stratum I Rule 103 (TYPE-LAUNDERING-FLOW),
 	// file-level regex constants for Rule 801, and .sort()/.toSorted() results for Rule 803.
@@ -1351,53 +1343,17 @@ func (a *programAnalyzer) analyzeFile(sf *shimast.SourceFile) {
 		regexConstants = collectFileRegexConstants(a.checker, sf)
 		sortedAfterPos = buildSortedResultTracker(a.checker, sf)
 	}
-	sfLines := strings.Split(sf.Text(), "\n")
 
-	var visit func(node *shimast.Node, fnDepth, loopDepth int, inHotFn bool)
-	visit = func(node *shimast.Node, fnDepth, loopDepth int, inHotFn bool) {
+	var visit func(node *shimast.Node)
+	visit = func(node *shimast.Node) {
 		if node == nil {
 			return
 		}
 
-		// Track function/method body depth for Stratum VII Rule 701 (do not duplicate top-level bun/no-env-at-module-scope),
-		// loop depth and @steady/@checkfree hot-function context for Stratum VIII Rule 805.
-		childFnDepth := fnDepth
-		childLoopDepth := loopDepth
-		childInHotFn := inHotFn
-		if isFunctionLikeBodyOwner(node.Kind) {
-			childFnDepth = fnDepth + 1
-			childLoopDepth = 0
-			childInHotFn = isHotAnnotatedFunction(sf, sfLines, node)
-		} else if isLoopStatementKind(node.Kind) {
-			childLoopDepth = loopDepth + 1
-		}
-
-		// --- Core JS/TS hygiene rules (9005..9009) ---
 		switch node.Kind {
-		case shimast.KindDebuggerStatement:
-			a.report(sf, node, CodeNoDebugger, RuleNoDebugger, "remove debugger statement.")
-
-		case shimast.KindVariableDeclarationList:
-			if (node.Flags&(shimast.NodeFlagsLet|shimast.NodeFlagsConst|shimast.NodeFlagsUsing|shimast.NodeFlagsAwaitUsing)) == 0 &&
-				!isAmbientDeclaration(node) {
-				a.report(sf, node, CodeNoVar, RuleNoVar, "use const or let instead of var.")
-			}
-
-		case shimast.KindCatchClause:
-			cc := node.AsCatchClause()
-			if cc.Block != nil {
-				blk := cc.Block.AsBlock()
-				if blk != nil && (blk.Statements == nil || len(blk.Statements.Nodes) == 0) {
-					txt := nodeText(sf, cc.Block)
-					if !strings.Contains(txt, "//") && !strings.Contains(txt, "/*") {
-						a.report(sf, cc.Block, CodeNoEmptyCatch, RuleNoEmptyCatch, "empty catch block swallows errors silently.")
-					}
-				}
-			}
-
 		case shimast.KindCallExpression:
 			ce := node.AsCallExpression()
-			a.checkCallExpression(sf, relFile, isTs, isTest, ce, sortedAfterPos, loopDepth > 0 || inHotFn)
+			a.checkCallExpression(sf, relFile, isTs, ce, sortedAfterPos)
 
 		case shimast.KindNewExpression:
 			if isTs {
@@ -1407,24 +1363,13 @@ func (a *programAnalyzer) analyzeFile(sf *shimast.SourceFile) {
 			}
 		}
 
-		// --- Stratum VII Env Reads (701..703) ---
-		a.checkEnvReadNode(sf, relFile, isTest, pkgDir, node, fnDepth)
-
 		// --- TypeScript Semantic Rules ---
 		if isTs {
 			a.checkTypeScriptNode(sf, relFile, node, launderOrigins)
 
-			// --- Stratum VIII Rule 801: PRO-ASPECT-PARSE-DONT-VALIDATE ---
+			// --- Rule 801: PRO-ASPECT-PARSE-DONT-VALIDATE ---
 			if isProAspectValidatorCandidate(node) && !isInEstablishMint(sf, relFile, node) {
 				a.checkProAspectParseDontValidate(sf, node, regexConstants)
-			}
-
-			// --- Stratum VIII Rule 804 (.toLowerCase() equality) & Rule 805 (hot % / (a/b)|0) ---
-			if node.Kind == shimast.KindBinaryExpression {
-				a.checkProAspectAsciiUtf8BypassEquality(sf, node)
-				if (loopDepth > 0 || inHotFn) && !isInEstablishMint(sf, relFile, node) {
-					a.checkProAspectNumericPow2NonZeroBinary(sf, node)
-				}
 			}
 		}
 
@@ -1439,12 +1384,12 @@ func (a *programAnalyzer) analyzeFile(sf *shimast.SourceFile) {
 		}
 
 		node.ForEachChild(func(child *shimast.Node) bool {
-			visit(child, childFnDepth, childLoopDepth, childInHotFn)
+			visit(child)
 			return false
 		})
 	}
 
-	visit(sf.AsNode(), 0, 0, false)
+	visit(sf.AsNode())
 }
 
 func isFunctionLikeBodyOwner(k shimast.Kind) bool {
@@ -1508,69 +1453,28 @@ func isConstAssertion(asExpr *shimast.AsExpression) bool {
 }
 
 // ============================================================================
-// Call Expression Checks (NO-EVAL, NO-RESTRICTED-GLOBALS, NO-TIMER-TEST-WAITS,
-// NO-TYPIA-ON-OPEN-BAG, NO-HANDROLLED-TYPEGUARD, NO-KNOWN-VALUE-WIDENING)
+// Call Expression Checks (NO-TYPIA-ON-OPEN-BAG, NO-HANDROLLED-TYPEGUARD,
+// NO-KNOWN-VALUE-WIDENING, PRO-ASPECT-NO-BRAND-STRIPPING, PRO-ASPECT-SORTED)
 // ============================================================================
 
-func (a *programAnalyzer) checkCallExpression(sf *shimast.SourceFile, relFile string, isTs, isTest bool, ce *shimast.CallExpression, sortedAfterPos map[*shimast.Symbol]int, inHotContext bool) {
+func (a *programAnalyzer) checkCallExpression(sf *shimast.SourceFile, relFile string, isTs bool, ce *shimast.CallExpression, sortedAfterPos map[*shimast.Symbol]int) {
 	if ce == nil || ce.Expression == nil {
 		return
 	}
 	callee := unwrapParens(ce.Expression)
 
-	// NO-EVAL & NO-RESTRICTED-GLOBALS & banned manual narrowing helper calls
-	if callee.Kind == shimast.KindIdentifier {
+	// Banned manual narrowing helper calls (Rule 105)
+	if isTs && callee.Kind == shimast.KindIdentifier {
 		name := callee.AsIdentifier().Text
-		if name == "eval" {
-			a.report(sf, callee, CodeNoEval, RuleNoEval, "eval() is forbidden.")
-		} else if hint, ok := restrictedGlobals[name]; ok {
-			sym := a.checker.GetSymbolAtLocation(callee)
-			isGlobal := sym == nil || len(sym.Declarations) == 0 || isStdlibOrExternalDecl(sym.Declarations[0])
-			if isGlobal {
-				a.report(sf, callee, CodeNoRestrictedGlobals, RuleNoRestrictedGlobals, hint)
-			}
-		} else if isTs && bannedManualNarrowingNames[name] && !isInEstablishMint(sf, relFile, ce.AsNode()) {
+		if bannedManualNarrowingNames[name] && !isInEstablishMint(sf, relFile, ce.AsNode()) {
 			a.report(sf, callee, CodeNoHandrolledTypeguard, RuleNoHandrolledTypeguard,
 				fmt.Sprintf("calling manual narrowing helper %q is banned; validate once at the boundary with Typia.", name))
 		}
-	} else if callee.Kind == shimast.KindPropertyAccessExpression {
-		pa := callee.AsPropertyAccessExpression()
-		if pa.Expression != nil && pa.Expression.Kind == shimast.KindIdentifier && pa.Name() != nil {
-			recv := pa.Expression.AsIdentifier().Text
-			prop := pa.Name().Text()
-			if (recv == "globalThis" || recv == "window") && prop == "eval" {
-				a.report(sf, callee, CodeNoEval, RuleNoEval, "eval() is forbidden.")
-			}
-		}
 	}
 
-	// NO-TIMER-TEST-WAITS (9010) in *.test.ts
-	if isTest {
-		calleeText := nodeText(sf, callee)
-		if calleeText == "setTimeout" || calleeText == "setInterval" || calleeText == "Bun.sleep" {
-			a.report(sf, callee, CodeNoTimerTestWaits, RuleNoTimerTestWaits,
-				fmt.Sprintf("%q is banned in tests; advance on readiness/completion signals or an injected clock.", calleeText))
-		} else if callee.Kind == shimast.KindPropertyAccessExpression {
-			pa := callee.AsPropertyAccessExpression()
-			if pa.Name() != nil && (pa.Name().Text() == "toBeLessThan" || pa.Name().Text() == "toBeLessThanOrEqual") &&
-				pa.Expression != nil && pa.Expression.Kind == shimast.KindCallExpression {
-				inner := pa.Expression.AsCallExpression()
-				if inner.Expression != nil && inner.Expression.Kind == shimast.KindIdentifier &&
-					inner.Expression.AsIdentifier().Text == "expect" &&
-					inner.Arguments != nil && len(inner.Arguments.Nodes) > 0 {
-					subj := nodeText(sf, inner.Arguments.Nodes[0])
-					if looksLikeWallClockExpr(subj) {
-						a.report(sf, ce.AsNode(), CodeNoTimerTestWaits, RuleNoTimerTestWaits,
-							"bare wall-clock performance assertions are banned inside parallel tests; use deterministic op counts or Class 3 benchmarks.")
-					}
-				}
-			}
-		}
-	}
-
-	// NO-TYPIA-ON-OPEN-BAG (102)
 	if isTs {
-		if typiaLabel, ok := matchTypiaOrJsonStsCall(ce); ok {
+		// NO-TYPIA-ON-OPEN-BAG (102)
+		if typiaLabel, ok := matchTypiaCall(ce); ok {
 			if ce.TypeArguments != nil && len(ce.TypeArguments.Nodes) > 0 {
 				targetArg := ce.TypeArguments.Nodes[0]
 				resolved := a.checker.GetTypeFromTypeNode(targetArg)
@@ -1584,23 +1488,10 @@ func (a *programAnalyzer) checkCallExpression(sf *shimast.SourceFile, relFile st
 		// NO-KNOWN-VALUE-WIDENING (104)
 		a.checkKnownValueWideningOnCall(sf, relFile, ce.AsNode(), ce.Expression, ce.Arguments)
 
-		// Stratum VIII Tier-A Pro-Aspect call checks (802, 803, 804, 805)
+		// Portable @smoothbricks/aspects call checks (802, 803)
 		a.checkProAspectNoBrandStripping(sf, relFile, ce.AsNode(), ce.Expression, ce.Arguments)
 		a.checkProAspectSortedAlgoBypass(sf, ce, sortedAfterPos)
-		a.checkProAspectAsciiUtf8BypassCall(sf, ce)
-		if inHotContext && !isInEstablishMint(sf, relFile, ce.AsNode()) {
-			a.checkProAspectNumericPow2NonZeroCall(sf, ce)
-		}
 	}
-}
-
-func looksLikeWallClockExpr(s string) bool {
-	for _, tok := range []string{"elapsed", "durationMs", "wallClock", "latencyMs", "performance.now()", "Date.now()"} {
-		if strings.Contains(s, tok) {
-			return true
-		}
-	}
-	return false
 }
 
 var typiaMethods = map[string]bool{
@@ -1620,15 +1511,9 @@ var typiaMethods = map[string]bool{
 	"validateStringify": true, "createValidateStringify": true,
 }
 
-func matchTypiaOrJsonStsCall(ce *shimast.CallExpression) (string, bool) {
+func matchTypiaCall(ce *shimast.CallExpression) (string, bool) {
 	expr := unwrapParens(ce.Expression)
-	if expr == nil {
-		return "", false
-	}
-	if expr.Kind == shimast.KindIdentifier && expr.AsIdentifier().Text == "jsonStsCreateIsParse" {
-		return "jsonStsCreateIsParse", true
-	}
-	if expr.Kind != shimast.KindPropertyAccessExpression {
+	if expr == nil || expr.Kind != shimast.KindPropertyAccessExpression {
 		return "", false
 	}
 	pa := expr.AsPropertyAccessExpression()
@@ -1636,9 +1521,6 @@ func matchTypiaOrJsonStsCall(ce *shimast.CallExpression) (string, bool) {
 		return "", false
 	}
 	method := pa.Name().Text()
-	if method == "jsonStsCreateIsParse" {
-		return "jsonStsCreateIsParse", true
-	}
 	if !typiaMethods[method] {
 		return "", false
 	}
@@ -1727,7 +1609,8 @@ func (a *programAnalyzer) checkKnownValueWideningOnCall(sf *shimast.SourceFile, 
 		if paramType == nil {
 			continue
 		}
-		if (paramType.Flags()&shimchecker.TypeFlagsUnknown) != 0 || isDirectOpenBagType(a.checker, paramType) {
+		if (paramType.Flags()&shimchecker.TypeFlagsUnknown) != 0 ||
+			(isDirectOpenBagType(a.checker, paramType) && !isDirectOpenBagType(a.checker, argType) && argType != paramType) {
 			a.report(sf, arg, CodeNoKnownValueWidening, RuleNoKnownValueWidening,
 				fmt.Sprintf("concrete value (%s) widened into %s parameter; thread a concrete or generic type instead.", a.checker.TypeToString(argType), a.checker.TypeToString(paramType)))
 		}
@@ -1742,7 +1625,7 @@ func isWideningExemptCallee(callee *shimast.Node) bool {
 	if u.Kind == shimast.KindIdentifier {
 		name := u.AsIdentifier().Text
 		switch name {
-		case "expect", "jsonStsCreateIsParse", "assert", "String", "Boolean", "Number":
+		case "expect", "assert", "String", "Boolean", "Number":
 			return true
 		}
 	}
@@ -1856,7 +1739,7 @@ func (a *programAnalyzer) checkTypeScriptNode(sf *shimast.SourceFile, relFile st
 		if ta.Type != nil {
 			a.checkOpenBagTypeNode(sf, ta.Type)
 		}
-		// Exported object type alias fields for HTS-UNBRANDED-BOUNDARY
+		// Exported object type alias fields for UNBRANDED-BOUNDARY
 		if isExportedDeclaration(node) && ta.Type != nil && ta.Type.Kind == shimast.KindTypeLiteral && !isInEstablishMint(sf, relFile, node) {
 			tl := ta.Type.AsTypeLiteralNode()
 			if tl.Members != nil {
@@ -1982,7 +1865,7 @@ func (a *programAnalyzer) checkUnbrandedBoundaryParam(sf *shimast.SourceFile, pa
 	}
 	prim := unbrandedBoundaryPrimitive(a.checker, resolved)
 	if prim != "" && hint.expectedPrimitives[prim] {
-		a.report(sf, paramNode, CodeHtsUnbrandedBoundary, RuleHtsUnbrandedBoundary,
+		a.report(sf, paramNode, CodeUnbrandedBoundary, RuleUnbrandedBoundary,
 			fmt.Sprintf("exported parameter `%s: %s` uses a bare primitive; accept branded `%s` instead.", name, prim, hint.aspectSuggestion))
 	}
 }
@@ -2004,7 +1887,7 @@ func (a *programAnalyzer) checkUnbrandedBoundaryProperty(sf *shimast.SourceFile,
 	}
 	prim := unbrandedBoundaryPrimitive(a.checker, resolved)
 	if prim != "" && hint.expectedPrimitives[prim] {
-		a.report(sf, propNode, CodeHtsUnbrandedBoundary, RuleHtsUnbrandedBoundary,
+		a.report(sf, propNode, CodeUnbrandedBoundary, RuleUnbrandedBoundary,
 			fmt.Sprintf("exported field `%s: %s` uses a bare primitive; use branded `%s` instead.", name, prim, hint.aspectSuggestion))
 	}
 }
@@ -2329,320 +2212,9 @@ func extractTagDispatchKey(sf *shimast.SourceFile, expr *shimast.Node) string {
 // Stratum VII: Convention-over-Config Env Boundary Rules (701..703)
 // ============================================================================
 
-func isEnvObjectExpr(node *shimast.Node) bool {
-	u := unwrapParens(node)
-	if u == nil || u.Kind != shimast.KindPropertyAccessExpression {
-		return false
-	}
-	pa := u.AsPropertyAccessExpression()
-	if pa.Expression == nil || pa.Expression.Kind != shimast.KindIdentifier || pa.Name() == nil {
-		return false
-	}
-	recv := pa.Expression.AsIdentifier().Text
-	return (recv == "process" || recv == "Bun") && pa.Name().Text() == "env"
-}
-
-func (a *programAnalyzer) checkEnvReadNode(sf *shimast.SourceFile, relFile string, isTest bool, pkgDir string, node *shimast.Node, fnDepth int) {
-	switch node.Kind {
-	case shimast.KindPropertyAccessExpression:
-		pa := node.AsPropertyAccessExpression()
-		if !isEnvObjectExpr(pa.Expression) || pa.Name() == nil {
-			return
-		}
-		key := pa.Name().Text()
-		if key == "hasOwnProperty" || key == "toString" || key == "valueOf" {
-			return
-		}
-		a.recordEnvRead(sf, relFile, isTest, pkgDir, node, key, fnDepth)
-
-	case shimast.KindElementAccessExpression:
-		ea := node.AsElementAccessExpression()
-		if !isEnvObjectExpr(ea.Expression) {
-			return
-		}
-		key := ""
-		if ea.ArgumentExpression != nil {
-			arg := unwrapParens(ea.ArgumentExpression)
-			if arg.Kind == shimast.KindStringLiteral || arg.Kind == shimast.KindNoSubstitutionTemplateLiteral {
-				key = arg.Text()
-			}
-		}
-		a.recordEnvRead(sf, relFile, isTest, pkgDir, node, key, fnDepth)
-
-	case shimast.KindVariableDeclaration:
-		vd := node.AsVariableDeclaration()
-		if vd.Initializer == nil || !isEnvObjectExpr(vd.Initializer) {
-			return
-		}
-		if vd.Name() == nil || vd.Name().Kind != shimast.KindObjectBindingPattern {
-			return
-		}
-		bp := vd.Name().AsBindingPattern()
-		if bp.Elements == nil {
-			return
-		}
-		for _, elem := range bp.Elements.Nodes {
-			be := elem.AsBindingElement()
-			if be == nil {
-				continue
-			}
-			key := ""
-			if be.PropertyName != nil {
-				if be.PropertyName.Kind == shimast.KindIdentifier {
-					key = be.PropertyName.AsIdentifier().Text
-				} else if be.PropertyName.Kind == shimast.KindStringLiteral {
-					key = be.PropertyName.Text()
-				}
-			} else if be.Name() != nil && be.Name().Kind == shimast.KindIdentifier {
-				key = be.Name().AsIdentifier().Text
-			}
-			if key != "" {
-				a.recordEnvRead(sf, relFile, isTest, pkgDir, elem, key, fnDepth)
-			}
-		}
-	}
-}
-
-func (a *programAnalyzer) recordEnvRead(sf *shimast.SourceFile, relFile string, isTest bool, pkgDir string, node *shimast.Node, key string, fnDepth int) {
-	// Rule 702: SLOP-UNDECLARED-OR-ESCAPE-ENV-VAR — ALWAYS enforced (never suppressible, any scope, any file).
-	if key != "" && isEscapeOrBinaryOverrideEnvVar(key) {
-		a.report(sf, node, CodeSlopUndeclaredEnvVar, RuleSlopUndeclaredEnvVar,
-			fmt.Sprintf("escape-hatch or binary-override environment variable %q is banned; resolve tools and behavior by convention or typed config.", key))
-	}
-
-	if isTest {
-		return
-	}
-
-	// Rule 701: SLOP-ENV-READ-OUTSIDE-CONFIG-BOUNDARY.
-	// Scoped to function/method-body env reads so we do not duplicate top-level
-	// module-scope `bun/no-env-at-module-scope`. Enforced everywhere outside
-	// config.ts/cli.ts/env.ts/main.ts AND unconditionally inside pure/core layers
-	// (1-base, 2-storage, 3-compiler, 5-engine).
-	if fnDepth > 0 {
-		slashFull := filepath.ToSlash(string(sf.FileName()))
-		inPureCore := isPureCoreLayerPath(relFile) || isPureCoreLayerPath(slashFull)
-		allowedBoundary := isAllowedEnvConfigBoundaryBase(relFile)
-		if inPureCore {
-			a.report(sf, node, CodeSlopEnvOutsideBoundary, RuleSlopEnvOutsideBoundary,
-				fmt.Sprintf("environment read (%s) inside pure/core layer %q is forbidden; pass typed options from the entry boundary.", envKeyLabel(key), relFile))
-		} else if !allowedBoundary {
-			a.report(sf, node, CodeSlopEnvOutsideBoundary, RuleSlopEnvOutsideBoundary,
-				fmt.Sprintf("environment read (%s) inside %q is outside the config boundary (config.ts, cli.ts, env.ts, main.ts); inject typed config instead.", envKeyLabel(key), relFile))
-		}
-	}
-
-	// Rule 703: Track distinct non-secret env vars per package for sprawl detection.
-	if key != "" && !isSecretOrAmbientEnvVar(key) && !hasInvariantComment(sf, node) {
-		tracker := a.pkgEnvTracker[pkgDir]
-		if tracker == nil {
-			tracker = &packageEnvSprawl{seen: map[string]struct{}{}}
-			a.pkgEnvTracker[pkgDir] = tracker
-		}
-		if _, exists := tracker.seen[key]; !exists {
-			tracker.seen[key] = struct{}{}
-			tracker.order = append(tracker.order, envReadRecord{
-				key:  key,
-				sf:   sf,
-				node: node,
-				rel:  relFile,
-			})
-		}
-	}
-}
-
-func (a *programAnalyzer) finalizeEnvSprawl() {
-	pkgDirs := make([]string, 0, len(a.pkgEnvTracker))
-	for dir := range a.pkgEnvTracker {
-		pkgDirs = append(pkgDirs, dir)
-	}
-	sort.Strings(pkgDirs)
-
-	for _, dir := range pkgDirs {
-		tracker := a.pkgEnvTracker[dir]
-		if len(tracker.order) < 4 {
-			continue
-		}
-		names := make([]string, len(tracker.order))
-		for i, rec := range tracker.order {
-			names[i] = rec.key
-		}
-		sort.Strings(names)
-		// Report deterministically on the 4th+ distinct non-secret env var site.
-		for _, rec := range tracker.order[3:] {
-			a.report(rec.sf, rec.node, CodeSlopEnvSprawl, RuleSlopEnvSprawl,
-				fmt.Sprintf("package reads %d distinct non-secret environment variables (%s); consolidate configuration into a typed config file.",
-					len(tracker.order), strings.Join(names, ", ")))
-		}
-	}
-}
-
-func envKeyLabel(key string) string {
-	if key == "" {
-		return "dynamic key"
-	}
-	return key
-}
-
-func isEscapeOrBinaryOverrideEnvVar(key string) bool {
-	if key == "SMOO_OXLINT" || strings.HasPrefix(key, "SMOO_OXLINT_") {
-		return true
-	}
-	for _, suffix := range []string{"_BIN", "_BIN_PATH", "_EXECUTABLE", "_OVERRIDE"} {
-		if strings.HasSuffix(key, suffix) {
-			return true
-		}
-	}
-	for _, prefix := range []string{"ENABLE_", "DISABLE_", "USE_LEGACY_", "FALLBACK_", "SKIP_"} {
-		if strings.HasPrefix(key, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-var ambientStandardEnvVars = map[string]bool{
-	"NODE_ENV":              true,
-	"CI":                    true,
-	"HOME":                  true,
-	"PATH":                  true,
-	"PWD":                   true,
-	"TERM":                  true,
-	"TZ":                    true,
-	"NO_COLOR":              true,
-	"FORCE_COLOR":           true,
-	"DEBUG":                 true,
-	"DATABASE_URL":          true,
-	"REDIS_URL":             true,
-	"SENTRY_DSN":            true,
-	"NPM_TOKEN":             true,
-	"GITHUB_TOKEN":          true,
-	"AWS_ACCESS_KEY_ID":     true,
-	"AWS_SECRET_ACCESS_KEY": true,
-}
-
-func isSecretOrAmbientEnvVar(key string) bool {
-	if ambientStandardEnvVars[key] {
-		return true
-	}
-	upper := strings.ToUpper(key)
-	for _, tok := range []string{"_SECRET", "_TOKEN", "_API_KEY", "_PRIVATE_KEY", "_PASSWORD", "_PASSWD", "_CREDENTIAL", "_AUTH_KEY", "_SIGNING_KEY"} {
-		if strings.Contains(upper, tok) {
-			return true
-		}
-	}
-	if strings.HasSuffix(upper, "_KEY") {
-		return true
-	}
-	return false
-}
-
 // ============================================================================
-// Stratum VIII: Tier-A @smoothbricks/aspects Pro-Aspect Rules (801..805)
+// Portable @smoothbricks/aspects Rules (801..803)
 // ============================================================================
-
-func isLoopStatementKind(k shimast.Kind) bool {
-	switch k {
-	case shimast.KindForStatement,
-		shimast.KindForInStatement,
-		shimast.KindForOfStatement,
-		shimast.KindWhileStatement,
-		shimast.KindDoStatement:
-		return true
-	}
-	return false
-}
-
-func containsJSDocTag(s, tag string) bool {
-	idx := 0
-	for {
-		pos := strings.Index(s[idx:], tag)
-		if pos < 0 {
-			return false
-		}
-		abs := idx + pos
-		after := abs + len(tag)
-		validBefore := abs == 0 || !isIdentChar(s[abs-1])
-		validAfter := after >= len(s) || !isIdentChar(s[after])
-		if validBefore && validAfter {
-			return true
-		}
-		idx = abs + len(tag)
-	}
-}
-
-func isIdentChar(ch byte) bool {
-	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-'
-}
-
-func hasJSDocTagAbove(sf *shimast.SourceFile, lines []string, node *shimast.Node, tags ...string) bool {
-	if node == nil {
-		return false
-	}
-	text := sf.Text()
-	rawPos := node.Pos()
-	tokStart := nodeTokenStart(sf, node)
-	if rawPos >= 0 && tokStart > rawPos && tokStart <= len(text) {
-		trivia := strings.ToLower(text[rawPos:tokStart])
-		for _, tag := range tags {
-			if containsJSDocTag(trivia, tag) {
-				return true
-			}
-		}
-	}
-	lineIdx := shimscanner.GetECMALineOfPosition(sf, tokStart)
-	for prev := lineIdx - 1; prev >= 0 && prev >= lineIdx-20; prev-- {
-		trimmed := strings.TrimSpace(lines[prev])
-		if trimmed == "" {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "/**") || strings.HasPrefix(trimmed, "/*") || strings.HasPrefix(trimmed, "*") || strings.HasPrefix(trimmed, "//") || strings.HasSuffix(trimmed, "*/") {
-			lower := strings.ToLower(trimmed)
-			for _, tag := range tags {
-				if containsJSDocTag(lower, tag) {
-					return true
-				}
-			}
-			continue
-		}
-		break
-	}
-	return false
-}
-
-// isHotAnnotatedFunction reports whether a function-like node carries `@steady` or `@checkfree`
-// JSDoc annotations (or returns a `Steady<...>` / `CheckFree<...>` claim wrapper).
-func isHotAnnotatedFunction(sf *shimast.SourceFile, lines []string, node *shimast.Node) bool {
-	if node == nil {
-		return false
-	}
-	if hasJSDocTagAbove(sf, lines, node, "@steady", "@checkfree", "@check-free") {
-		return true
-	}
-	// Check enclosing variable declaration/statement for `/** @steady */ const fn = (...) => ...`.
-	if node.Parent != nil && node.Parent.Kind == shimast.KindVariableDeclaration {
-		if hasJSDocTagAbove(sf, lines, node.Parent, "@steady", "@checkfree", "@check-free") {
-			return true
-		}
-		if node.Parent.Parent != nil && node.Parent.Parent.Kind == shimast.KindVariableDeclarationList &&
-			node.Parent.Parent.Parent != nil && node.Parent.Parent.Parent.Kind == shimast.KindVariableStatement {
-			if hasJSDocTagAbove(sf, lines, node.Parent.Parent.Parent, "@steady", "@checkfree", "@check-free") {
-				return true
-			}
-		}
-	}
-	// Check `Steady<...>` / `CheckFree<...>` return type wrapper syntax.
-	if retTypeNode := node.Type(); retTypeNode != nil && retTypeNode.Kind == shimast.KindTypeReference {
-		tr := retTypeNode.AsTypeReferenceNode()
-		if tr.TypeName != nil && tr.TypeName.Kind == shimast.KindIdentifier {
-			name := tr.TypeName.AsIdentifier().Text
-			if name == "Steady" || name == "CheckFree" {
-				return true
-			}
-		}
-	}
-	return false
-}
 
 func parseIntLiteralString(raw string) (int64, bool) {
 	cleaned := strings.ReplaceAll(strings.TrimSpace(raw), "_", "")
@@ -2675,17 +2247,6 @@ func parseNumericLiteralExpr(expr *shimast.Node) (int64, bool) {
 		}
 	}
 	return 0, false
-}
-
-func parseNumberLiteralType(chk *shimchecker.Checker, t *shimchecker.Type) (int64, bool) {
-	if t == nil || (t.Flags()&shimchecker.TypeFlagsNumberLiteral) == 0 {
-		return 0, false
-	}
-	return parseIntLiteralString(chk.TypeToString(t))
-}
-
-func isPowerOfTwoInt(v int64) bool {
-	return v > 0 && (v&(v-1)) == 0
 }
 
 // collectFileRegexConstants records `const RE = /.../` and `const RE = new RegExp("...")`
@@ -3818,306 +3379,5 @@ func (a *programAnalyzer) checkProAspectSortedAlgoBypass(sf *shimast.SourceFile,
 				return
 			}
 		}
-	}
-}
-
-// ----------------------------------------------------------------------------
-// Rule 804: PRO-ASPECT-ASCII-UTF8-BYPASS
-// ----------------------------------------------------------------------------
-
-func matchAsciiUtf8Aspect(tags map[string]bool) string {
-	for _, k := range []string{"HexLower", "JwtToken", "CompactJws", "SemVer", "ValidSemVer", "Ascii"} {
-		if tags[k] {
-			return k
-		}
-	}
-	return ""
-}
-
-func matchLowercaseAspect(tags map[string]bool) string {
-	for _, k := range []string{"NoAsciiUpper", "HexLower", "JwtToken", "CompactJws", "SemVer", "ValidSemVer", "Ascii"} {
-		if tags[k] {
-			return k
-		}
-	}
-	return ""
-}
-
-func isTextEncoderExpr(chk *shimchecker.Checker, expr *shimast.Node) bool {
-	u := unwrapParens(expr)
-	if u == nil {
-		return false
-	}
-	if u.Kind == shimast.KindNewExpression {
-		ne := u.AsNewExpression()
-		callee := unwrapParens(ne.Expression)
-		if callee != nil && callee.Kind == shimast.KindIdentifier && callee.AsIdentifier().Text == "TextEncoder" {
-			return true
-		}
-	}
-	if t := chk.GetTypeAtLocation(u); t != nil {
-		sym := t.Symbol()
-		if sym == nil {
-			sym = shimchecker.Type_getTypeNameSymbol(t)
-		}
-		if sym != nil && shimast.SymbolNameOf(sym) == "TextEncoder" {
-			return true
-		}
-	}
-	return false
-}
-
-func (a *programAnalyzer) checkProAspectAsciiUtf8BypassCall(sf *shimast.SourceFile, ce *shimast.CallExpression) {
-	if ce == nil || ce.Expression == nil || ce.Arguments == nil || len(ce.Arguments.Nodes) == 0 {
-		return
-	}
-	callee := unwrapParens(ce.Expression)
-	if callee == nil || callee.Kind != shimast.KindPropertyAccessExpression {
-		return
-	}
-	pa := callee.AsPropertyAccessExpression()
-	if pa.Name() == nil || pa.Expression == nil {
-		return
-	}
-	method := pa.Name().Text()
-	arg0 := unwrapParens(ce.Arguments.Nodes[0])
-	if arg0 == nil {
-		return
-	}
-
-	// 1. `TextEncoder.encode(x)`
-	if method == "encode" && isTextEncoderExpr(a.checker, pa.Expression) {
-		argType := a.checker.GetTypeAtLocation(arg0)
-		if tag := matchAsciiUtf8Aspect(collectAspectTags(a.checker, argType)); tag != "" {
-			a.report(sf, ce.AsNode(), CodeProAspectAsciiUtf8Bypass, RuleProAspectAsciiUtf8Bypass,
-				fmt.Sprintf("`TextEncoder.encode()` on %s-branded string bypasses 7-bit ASCII invariant; copy char codes directly without UTF-8 encoding.", tag))
-		}
-		return
-	}
-
-	// 2. `Buffer.byteLength(x[, encoding])`
-	if method == "byteLength" && pa.Expression.Kind == shimast.KindIdentifier && pa.Expression.AsIdentifier().Text == "Buffer" {
-		if len(ce.Arguments.Nodes) >= 2 {
-			encArg := unwrapParens(ce.Arguments.Nodes[1])
-			if encArg != nil && (encArg.Kind == shimast.KindStringLiteral || encArg.Kind == shimast.KindNoSubstitutionTemplateLiteral) {
-				enc := strings.ToLower(encArg.Text())
-				if enc != "utf8" && enc != "utf-8" && enc != "ascii" && enc != "latin1" {
-					return
-				}
-			}
-		}
-		argType := a.checker.GetTypeAtLocation(arg0)
-		if tag := matchAsciiUtf8Aspect(collectAspectTags(a.checker, argType)); tag != "" {
-			a.report(sf, ce.AsNode(), CodeProAspectAsciiUtf8Bypass, RuleProAspectAsciiUtf8Bypass,
-				fmt.Sprintf("`Buffer.byteLength()` on %s-branded string is redundant; ASCII strings satisfy `byteLength === length`.", tag))
-		}
-		return
-	}
-}
-
-func (a *programAnalyzer) checkProAspectAsciiUtf8BypassEquality(sf *shimast.SourceFile, node *shimast.Node) {
-	be := node.AsBinaryExpression()
-	if be == nil || be.OperatorToken == nil {
-		return
-	}
-	op := be.OperatorToken.Kind
-	if op != shimast.KindEqualsEqualsEqualsToken && op != shimast.KindExclamationEqualsEqualsToken &&
-		op != shimast.KindEqualsEqualsToken && op != shimast.KindExclamationEqualsToken {
-		return
-	}
-	checkSide := func(side *shimast.Node) {
-		u := unwrapParens(side)
-		if u == nil || u.Kind != shimast.KindCallExpression {
-			return
-		}
-		ce := u.AsCallExpression()
-		if ce.Arguments != nil && len(ce.Arguments.Nodes) != 0 {
-			return
-		}
-		callee := unwrapParens(ce.Expression)
-		if callee == nil || callee.Kind != shimast.KindPropertyAccessExpression {
-			return
-		}
-		pa := callee.AsPropertyAccessExpression()
-		if pa.Name() == nil || pa.Name().Text() != "toLowerCase" || pa.Expression == nil {
-			return
-		}
-		recvType := a.checker.GetTypeAtLocation(pa.Expression)
-		if tag := matchLowercaseAspect(collectAspectTags(a.checker, recvType)); tag != "" {
-			a.report(sf, u, CodeProAspectAsciiUtf8Bypass, RuleProAspectAsciiUtf8Bypass,
-				fmt.Sprintf("`.toLowerCase()` in equality on %s-branded string bypasses static case/ASCII invariant; compare directly or use zero-alloc ASCII comparison.", tag))
-		}
-	}
-	checkSide(be.Left)
-	checkSide(be.Right)
-}
-
-// ----------------------------------------------------------------------------
-// Rule 805: PRO-ASPECT-NUMERIC-POW2-NONZERO
-// ----------------------------------------------------------------------------
-
-func isProvenPow2Expr(chk *shimchecker.Checker, expr *shimast.Node) bool {
-	u := unwrapParens(expr)
-	if u == nil {
-		return false
-	}
-	if v, ok := parseNumericLiteralExpr(u); ok {
-		return isPowerOfTwoInt(v)
-	}
-	t := chk.GetTypeAtLocation(u)
-	if v, ok := parseNumberLiteralType(chk, t); ok && isPowerOfTwoInt(v) {
-		return true
-	}
-	if tags := collectAspectTags(chk, t); tags["Pow2Length"] {
-		return true
-	}
-	// `buf.length` / `buf.byteLength` where `buf` carries `Pow2Length`
-	if u.Kind == shimast.KindPropertyAccessExpression {
-		pa := u.AsPropertyAccessExpression()
-		if pa.Name() != nil && (pa.Name().Text() == "length" || pa.Name().Text() == "byteLength") {
-			recvT := chk.GetTypeAtLocation(pa.Expression)
-			if tags := collectAspectTags(chk, recvT); tags["Pow2Length"] {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isProvenNonZeroTags(tags map[string]bool) bool {
-	if tags["NonZero"] || tags["Pow2Length"] {
-		return true
-	}
-	for tag := range tags {
-		if strings.HasPrefix(tag, "BoundedInt(") && strings.HasSuffix(tag, ")") {
-			inner := tag[len("BoundedInt(") : len(tag)-1]
-			parts := strings.Split(inner, ",")
-			if len(parts) == 2 {
-				lo, ok1 := parseIntLiteralString(parts[0])
-				hi, ok2 := parseIntLiteralString(parts[1])
-				if ok1 && ok2 && (lo > 0 || hi < 0) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func isProvenNonEmptyTags(tags map[string]bool) bool {
-	if tags["NonEmpty"] || tags["Pow2Length"] {
-		return true
-	}
-	for tag := range tags {
-		for _, prefix := range []string{"MinByteLength(", "ExactByteLength("} {
-			if strings.HasPrefix(tag, prefix) && strings.HasSuffix(tag, ")") {
-				inner := tag[len(prefix) : len(tag)-1]
-				if v, ok := parseIntLiteralString(inner); ok && v >= 1 {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func isProvenNonZeroExpr(chk *shimchecker.Checker, expr *shimast.Node) bool {
-	u := unwrapParens(expr)
-	if u == nil {
-		return false
-	}
-	if v, ok := parseNumericLiteralExpr(u); ok {
-		return v != 0
-	}
-	t := chk.GetTypeAtLocation(u)
-	if v, ok := parseNumberLiteralType(chk, t); ok && v != 0 {
-		return true
-	}
-	if isProvenNonZeroTags(collectAspectTags(chk, t)) {
-		return true
-	}
-	// `buf.length` / `buf.byteLength` where `buf` carries `NonEmpty` / `Pow2Length` / `MinByteLength(>=1)`
-	if u.Kind == shimast.KindPropertyAccessExpression {
-		pa := u.AsPropertyAccessExpression()
-		if pa.Name() != nil && (pa.Name().Text() == "length" || pa.Name().Text() == "byteLength") {
-			recvT := chk.GetTypeAtLocation(pa.Expression)
-			if isProvenNonEmptyTags(collectAspectTags(chk, recvT)) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (a *programAnalyzer) checkProAspectNumericPow2NonZeroBinary(sf *shimast.SourceFile, node *shimast.Node) {
-	be := node.AsBinaryExpression()
-	if be == nil || be.OperatorToken == nil {
-		return
-	}
-	op := be.OperatorToken.Kind
-
-	// 1. `% cap` or `%= cap`
-	if op == shimast.KindPercentToken || op == shimast.KindPercentEqualsToken {
-		capExpr := unwrapParens(be.Right)
-		if capExpr == nil {
-			return
-		}
-		// Raw numeric literals cannot carry a Pow2Length brand (e.g. `n % 10`, `i % 16`).
-		if _, isLit := parseNumericLiteralExpr(capExpr); isLit {
-			return
-		}
-		if !isProvenPow2Expr(a.checker, capExpr) {
-			a.report(sf, node, CodeProAspectNumericPow2NonZero, RuleProAspectNumericPow2NonZero,
-				fmt.Sprintf("modulo `%% %s` inside loop/@steady/@checkfree path lacks `Pow2Length` aspect; brand capacity with `Pow2Length` to enable bitmask strength reduction.", nodeText(sf, capExpr)))
-		}
-		return
-	}
-
-	// 2. `(a / b) | 0` or `0 | (a / b)`
-	if op == shimast.KindBarToken {
-		var divExpr *shimast.Node
-		if v, ok := parseNumericLiteralExpr(be.Right); ok && v == 0 {
-			divExpr = unwrapParens(be.Left)
-		} else if v, ok := parseNumericLiteralExpr(be.Left); ok && v == 0 {
-			divExpr = unwrapParens(be.Right)
-		}
-		if divExpr != nil && divExpr.Kind == shimast.KindBinaryExpression {
-			dbe := divExpr.AsBinaryExpression()
-			if dbe.OperatorToken != nil && dbe.OperatorToken.Kind == shimast.KindSlashToken {
-				divisor := unwrapParens(dbe.Right)
-				if !isProvenNonZeroExpr(a.checker, divisor) {
-					a.report(sf, node, CodeProAspectNumericPow2NonZero, RuleProAspectNumericPow2NonZero,
-						fmt.Sprintf("integer division `(%s) | 0` by unbranded divisor `%s` inside loop/@steady/@checkfree path lacks `NonZero` aspect; brand divisor with `NonZero`.", nodeText(sf, divExpr), nodeText(sf, divisor)))
-				}
-			}
-		}
-	}
-}
-
-func (a *programAnalyzer) checkProAspectNumericPow2NonZeroCall(sf *shimast.SourceFile, ce *shimast.CallExpression) {
-	if ce == nil || ce.Expression == nil || ce.Arguments == nil || len(ce.Arguments.Nodes) != 1 {
-		return
-	}
-	callee := unwrapParens(ce.Expression)
-	if callee == nil || callee.Kind != shimast.KindPropertyAccessExpression {
-		return
-	}
-	pa := callee.AsPropertyAccessExpression()
-	if pa.Expression == nil || pa.Expression.Kind != shimast.KindIdentifier || pa.Expression.AsIdentifier().Text != "Math" ||
-		pa.Name() == nil || pa.Name().Text() != "trunc" {
-		return
-	}
-	arg := unwrapParens(ce.Arguments.Nodes[0])
-	if arg == nil || arg.Kind != shimast.KindBinaryExpression {
-		return
-	}
-	dbe := arg.AsBinaryExpression()
-	if dbe.OperatorToken == nil || dbe.OperatorToken.Kind != shimast.KindSlashToken {
-		return
-	}
-	divisor := unwrapParens(dbe.Right)
-	if !isProvenNonZeroExpr(a.checker, divisor) {
-		a.report(sf, ce.AsNode(), CodeProAspectNumericPow2NonZero, RuleProAspectNumericPow2NonZero,
-			fmt.Sprintf("`Math.trunc(%s)` by unbranded divisor `%s` inside loop/@steady/@checkfree path lacks `NonZero` aspect; brand divisor with `NonZero`.", nodeText(sf, arg), nodeText(sf, divisor)))
 	}
 }

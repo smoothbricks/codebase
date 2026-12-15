@@ -3236,16 +3236,21 @@ async function resolveCargoWasmConfig(
     }
 
     const rawTargets = rawConfig.targets;
-    if (
-      !Array.isArray(rawTargets) ||
-      rawTargets.length === 0 ||
-      !rawTargets.every((target) => typeof target === 'string')
-    ) {
+    if (!Array.isArray(rawTargets) || rawTargets.length === 0) {
       throw new Error(
         `${packageJsonPath}: ${manifestPath} smoothbricks.wasm-bindgen.targets must be a non-empty string array`,
       );
     }
-    const bindgenTargets = [...new Set(rawTargets as string[])];
+    const bindgenTargetSet = new Set<string>();
+    for (const target of rawTargets) {
+      if (typeof target !== 'string') {
+        throw new Error(
+          `${packageJsonPath}: ${manifestPath} smoothbricks.wasm-bindgen.targets must be a non-empty string array`,
+        );
+      }
+      bindgenTargetSet.add(target);
+    }
+    const bindgenTargets = [...bindgenTargetSet];
     const targets = bindgenTargets.map((bindgenTarget) => {
       const outputName = WASM_BINDGEN_OUTPUT_NAMES[bindgenTarget];
       if (!outputName) {
@@ -3349,14 +3354,17 @@ function resolveNapiConfig(
     throw new Error(`${packageJsonPath}: napi.binaryName must contain only letters, numbers, hyphens, or underscores`);
   }
   const rawTargets = packageJson.napi.targets;
-  if (
-    !Array.isArray(rawTargets) ||
-    rawTargets.length === 0 ||
-    !rawTargets.every((target) => typeof target === 'string')
-  ) {
+  if (!Array.isArray(rawTargets) || rawTargets.length === 0) {
     throw new Error(`${packageJsonPath}: napi.targets must be a non-empty array of target triples`);
   }
-  const targets = [...new Set(rawTargets as string[])];
+  const targetSet = new Set<string>();
+  for (const target of rawTargets) {
+    if (typeof target !== 'string') {
+      throw new Error(`${packageJsonPath}: napi.targets must be a non-empty array of target triples`);
+    }
+    targetSet.add(target);
+  }
+  const targets = [...targetSet];
   for (const target of targets) {
     if (!NAPI_TARGET_CONVENTIONS[target]) {
       throw new Error(`${packageJsonPath}: unsupported inferred napi target ${target}`);

@@ -145,10 +145,10 @@ export class BlockIndex {
     const lines = entry.content.split('\n');
     const expanded = lines.map((line) => {
       const match = line.match(/^(\s*)<<([^>]+)>>(\s*)$/);
-      if (!match) return line;
+      if (match === null) return line;
+      const refId = match[2];
+      if (refId === undefined) return line;
       const indent = match[1] ?? '';
-      // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- capture group 2 always exists when the regex matches
-      const refId = match[2]!;
       const inner = this.expandInner(refId, new Set(visited));
       // WHY: indent each line of the expanded block to match the reference's indentation
       if (!indent) return inner;

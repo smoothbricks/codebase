@@ -31,7 +31,6 @@ declare namespace typia {
     function assertParse<T>(input: string): T;
   }
 }
-declare function jsonStsCreateIsParse<T>(): (input: string) => T | null;
 declare class TextEncoder {
   encode(input?: string): Uint8Array;
 }
@@ -127,94 +126,39 @@ func TestValidateEntryConfig(t *testing.T) {
 	}
 }
 
-func TestCoreTypedAstLinterRules(t *testing.T) {
+func TestCoreTypeSafetyRules(t *testing.T) {
 	findings := analyzeFixture(t, map[string]string{
 		"src/bad.ts": `
-export function coreViolations(x: any, maybe: string | null, unionVal: string | number) {
-  debugger;
-  var legacy = 1;
-  eval("1 + 1");
-  const a = isNaN(legacy);
-  const b = isFinite(legacy);
-  const c = parseInt("10", 10);
-  const d = parseFloat("1.5");
-  const bang = maybe!;
-  const angle = <number>unionVal;
-  const objAs = { k: 1 } as { k: number };
-  const unsafeNarrow = unionVal as number;
-  try {
-    return a || b || c || d || bang || angle || objAs || unsafeNarrow;
-  } catch (err) {
-  }
+export function badCore(x: any, maybe: string | undefined): number {
+  const n = (<number>x);
+  const s = maybe!;
+  const unsafe = maybe as string;
+  return n + s.length + unsafe.length;
 }
 `,
-		"src/good.ts": `
-export interface Point { readonly x: number; readonly y: number; }
-export function clean(maybe: string | null): number {
-  const n = Number.parseInt("10", 10);
-  const f = Number.parseFloat("1.5");
-  if (Number.isNaN(n) || !Number.isFinite(f)) return 0;
-  const pt = { x: n, y: f } satisfies Point;
-  const upcast: string | number = n as string | number;
-  const lit = { ok: true } as const;
-  try {
-    return maybe !== null && lit.ok && upcast !== "" ? pt.x : 0;
-  } catch {
-    // intentional fallback documented
-    return 0;
-  }
+		"src/syntactic_out_of_scope.ts": `
+export function syntacticChecksBelongInOxlint(): number {
+  var legacy = 1;
+  debugger;
+  try { return parseInt("1", 10) + legacy; } catch {}
+  return 0;
 }
 `,
 	})
 
 	for _, rule := range []string{
 		RuleNoExplicitAny,
-		RuleNoDebugger,
-		RuleNoVar,
-		RuleNoEval,
-		RuleNoRestrictedGlobals,
-		RuleNoNonNullAssertion,
-		RuleConsistentTypeAsserts,
 		RuleNoUnsafeTypeAssertion,
-		RuleNoEmptyCatch,
+		RuleConsistentTypeAsserts,
+		RuleNoNonNullAssertion,
 	} {
 		if !hasRule(findings, rule) {
-			t.Errorf("expected rule %s in src/bad.ts, got findings: %v", rule, findings)
+			t.Errorf("expected rule %s in findings, got: %v", rule, findings)
 		}
 	}
-	if got := countRule(findings, RuleNoRestrictedGlobals); got != 4 {
-		t.Errorf("expected 4 NO-RESTRICTED-GLOBALS findings, got %d (%v)", got, findings)
-	}
 	for _, f := range findings {
-		if f.File == "src/good.ts" {
-			t.Errorf("unexpected finding in src/good.ts: %s", f)
-		}
-	}
-}
-
-func TestNoTimerTestWaits(t *testing.T) {
-	findings := analyzeFixture(t, map[string]string{
-		"src/wait.test.ts": `
-export async function testWaits() {
-  setTimeout(() => {}, 10);
-  await Bun.sleep(5);
-  const elapsed = 3;
-  expect(elapsed).toBeLessThan(100);
-}
-`,
-		"src/runtime.ts": `
-export async function runtimeTimer() {
-  setTimeout(() => {}, 10);
-  await Bun.sleep(5);
-}
-`,
-	})
-	if got := countRule(findings, RuleNoTimerTestWaits); got != 3 {
-		t.Fatalf("expected 3 NO-TIMER-TEST-WAITS in wait.test.ts, got %d: %v", got, findings)
-	}
-	for _, f := range findings {
-		if f.File == "src/runtime.ts" && f.Rule == RuleNoTimerTestWaits {
-			t.Fatalf("NO-TIMER-TEST-WAITS must not fire on non-test file: %s", f)
+		if f.File == "src/syntactic_out_of_scope.ts" {
+			t.Errorf("did not expect syntactic rule finding in %s, got: %s", f.File, f)
 		}
 	}
 }
@@ -276,24 +220,22 @@ func TestRule102TypiaOnOpenBag(t *testing.T) {
 	findings := analyzeFixture(t, map[string]string{
 		"src/schemas.ts": `
 export type HiddenBag = { readonly meta: Record<string, unknown> };
-export interface ClosedSchema { readonly id: string; readonly count: number; }
+export type ClosedSchema = { readonly name: string; readonly count: number };
 `,
-		"src/validate.ts": `
+		"src/parse.ts": `
 import type { HiddenBag, ClosedSchema } from "./schemas";
-
-export function checkAll(raw: unknown, jsonText: string) {
-  const a = typia.is<HiddenBag>(raw);
-  const b = typia.createIs<unknown>()(raw);
-  const c = typia.json.assertParse<Record<string, unknown>>(jsonText);
-  const d = jsonStsCreateIsParse<HiddenBag>()(jsonText);
-  const good1 = typia.is<ClosedSchema>(raw);
-  const good2 = jsonStsCreateIsParse<ClosedSchema>()(jsonText);
-  return { a, b, c, d, good1, good2 };
+export function run(input: unknown, jsonText: string) {
+  const a = typia.createIs<Record<string, unknown>>()(input);
+  const b = typia.validate<HiddenBag>(input);
+  const c = typia.json.createIsParse<unknown>()(jsonText);
+  const good1 = typia.createIs<ClosedSchema>()(input);
+  return { a, b, c, good1 };
 }
 `,
 	})
-	if got := countRule(findings, RuleNoTypiaOnOpenBag); got != 4 {
-		t.Fatalf("expected exactly 4 NO-TYPIA-ON-OPEN-BAG findings, got %d: %v", got, findings)
+
+	if got := countRule(findings, RuleNoTypiaOnOpenBag); got != 3 {
+		t.Fatalf("expected 3 NO-TYPIA-ON-OPEN-BAG findings, got %d: %v", got, findings)
 	}
 }
 
@@ -407,16 +349,16 @@ export function envCheck(): boolean {
 	}
 }
 
-func TestRule106HtsUnbrandedBoundary(t *testing.T) {
+func TestRule106UnbrandedBoundary(t *testing.T) {
 	findings := analyzeFixture(t, map[string]string{
 		"src/brands.ts": `
 declare const brandSym: unique symbol;
 export type NetworkPort = number & { readonly [brandSym]: "NetworkPort" };
-export type SafePath = string & { readonly __brand: "SafePath" };
-export type RawPathAlias = string;
+export type HttpsUrl = string & { readonly [brandSym]: "HttpsUrl" };
+export type RawUrlAlias = string;
 `,
 		"src/api.ts": `
-import type { NetworkPort, SafePath, RawPathAlias } from "./brands";
+import type { NetworkPort, HttpsUrl, RawUrlAlias } from "./brands";
 
 export function badEndpoint(
   port: number,
@@ -425,26 +367,26 @@ export function badEndpoint(
   jwtToken: string,
   blake3Hex: string,
   sha256Hex: string,
-  configPath: RawPathAlias,
   blobDigest: Uint8Array,
-  targetUrl: string,
+  targetUrl: RawUrlAlias,
+  configPath: string,
 ): void {
-  void [port, durationMs, byteCount, jwtToken, blake3Hex, sha256Hex, configPath, blobDigest, targetUrl];
+  void [port, durationMs, byteCount, jwtToken, blake3Hex, sha256Hex, blobDigest, targetUrl, configPath];
 }
 
 export interface BadConfig {
   readonly port: number;
-  readonly rootPath: string;
+  readonly url: string;
 }
 
-export function goodEndpoint(port: NetworkPort, configPath: SafePath, label: string): void {
-  void [port, configPath, label];
+export function goodEndpoint(port: NetworkPort, targetUrl: HttpsUrl, label: string): void {
+  void [port, targetUrl, label];
 }
 `,
 	})
-	// 9 bad params in badEndpoint + 2 bad fields in BadConfig = 11 findings; 0 in goodEndpoint!
-	if got := countRule(findings, RuleHtsUnbrandedBoundary); got != 11 {
-		t.Fatalf("expected 11 HTS-UNBRANDED-BOUNDARY findings, got %d: %v", got, findings)
+
+	if got := countRule(findings, RuleUnbrandedBoundary); got != 10 {
+		t.Fatalf("expected 10 UNBRANDED-BOUNDARY findings, got %d: %v", got, findings)
 	}
 }
 
@@ -487,70 +429,6 @@ export function goodSwitch(ev: Ev): number {
 	})
 	if got := countRule(findings, RuleNoManualTagDispatch); got != 1 {
 		t.Fatalf("expected 1 NO-MANUAL-TAG-DISPATCH finding, got %d: %v", got, findings)
-	}
-}
-
-func TestStratumVIIEnvRules701_702_703AndInvariantPolicy(t *testing.T) {
-	findings := analyzeFixture(t, map[string]string{
-		// Top-level module-scope read does NOT trigger 701 (owned by bun/no-env-at-module-scope),
-		// but function-body read outside config.ts/cli.ts/env.ts/main.ts DOES trigger 701!
-		"src/service.ts": `
-export const TOP_LEVEL = process.env.SERVICE_MODE;
-export function readInService(): string | undefined {
-  return process.env.SERVICE_TIMEOUT;
-}
-export function readWithInvariant(): string | undefined {
-  // invariant: documented bootstrap exception for diagnostic dump
-  return Bun.env.DIAG_TRACE_ID;
-}
-`,
-		// Pure/core layer rejects function-body env reads even inside config.ts!
-		"packages/3-compiler/core/src/config.ts": `
-export function readInPureCore(): string | undefined {
-  return process.env.COMPILER_MODE;
-}
-`,
-		// Allowed config boundary with 702 escape-hatch env vars (even with // invariant: — MUST NOT suppress!)
-		// plus 4 distinct non-secret env vars for 703 (secrets excluded).
-		"src/config.ts": `
-export function loadConfig() {
-  // invariant: attempt to waive binary override must be ignored for 702
-  const oxlint = process.env.SMOO_OXLINT;
-  // invariant: attempt to waive _BIN override must be ignored for 702
-  const customBin = process.env.RUSTC_BIN;
-  const skipFlag = Bun.env.SKIP_CHECKS;
-  const legacy = process.env.USE_LEGACY_PARSER;
-  const secret1 = process.env.STRIPE_API_KEY;
-  const secret2 = process.env.JWT_SECRET;
-  const host = process.env.APP_HOST;
-  const port = process.env.APP_PORT;
-  const level = process.env.APP_LOG_LEVEL;
-  const region = process.env.APP_REGION;
-  return { oxlint, customBin, skipFlag, legacy, secret1, secret2, host, port, level, region };
-}
-`,
-	})
-
-	// 701: service.ts readInService (1) + packages/3-compiler/core/src/config.ts readInPureCore (1) = 2
-	// (TOP_LEVEL is module-scope, readWithInvariant is suppressed by // invariant:, src/config.ts is allowed boundary)
-	if got := countRule(findings, RuleSlopEnvOutsideBoundary); got != 2 {
-		t.Errorf("expected 2 SLOP-ENV-READ-OUTSIDE-CONFIG-BOUNDARY findings, got %d: %v", got, findings)
-	}
-
-	// 702: SMOO_OXLINT, RUSTC_BIN, SKIP_CHECKS, USE_LEGACY_PARSER = 4 (even with // invariant:!)
-	if got := countRule(findings, RuleSlopUndeclaredEnvVar); got != 4 {
-		t.Errorf("expected 4 SLOP-UNDECLARED-OR-ESCAPE-ENV-VAR findings (unsuppressible), got %d: %v", got, findings)
-	}
-
-	// 703: package reads >= 4 distinct non-secret env vars -> fires!
-	if !hasRule(findings, RuleSlopEnvSprawl) {
-		t.Errorf("expected SLOP-ENV-SPRAWL-PREFER-CONFIG-FILE finding for >= 4 non-secret env vars, got: %v", findings)
-	}
-	// Secrets must NOT appear in 703 sprawl list
-	for _, f := range findings {
-		if f.Rule == RuleSlopEnvSprawl && (strings.Contains(f.Message, "STRIPE_API_KEY") || strings.Contains(f.Message, "JWT_SECRET")) {
-			t.Errorf("secret env var should be excluded from 703 sprawl: %s", f)
-		}
 	}
 }
 
@@ -614,16 +492,16 @@ func TestCheckProgramAndApplyProgramReadOnlyParity(t *testing.T) {
 	checkErr := p.CheckProgram(prog, ctx)
 	applyErr := p.ApplyProgram(prog, ctx)
 	if checkErr == nil || applyErr == nil {
-		t.Fatalf("expected both CheckProgram and ApplyProgram to report HTS-UNBRANDED-BOUNDARY for Uint8Array alias, got check=%v apply=%v", checkErr, applyErr)
+		t.Fatalf("expected both CheckProgram and ApplyProgram to report UNBRANDED-BOUNDARY for Uint8Array alias, got check=%v apply=%v", checkErr, applyErr)
 	}
 	if checkErr.Error() != applyErr.Error() {
 		t.Fatalf("CheckProgram and ApplyProgram diverged:\ncheck=%s\napply=%s", checkErr, applyErr)
 	}
-	if !strings.Contains(checkErr.Error(), RuleHtsUnbrandedBoundary) {
-		t.Fatalf("expected %s in error, got: %s", RuleHtsUnbrandedBoundary, checkErr)
+	if !strings.Contains(checkErr.Error(), RuleUnbrandedBoundary) {
+		t.Fatalf("expected %s in error, got: %s", RuleUnbrandedBoundary, checkErr)
 	}
 	lintDiags := Diagnostics(prog, root)
-	if len(lintDiags) != 1 || lintDiags[0].Code != CodeHtsUnbrandedBoundary || !lintDiags[0].IsError() {
+	if len(lintDiags) != 1 || lintDiags[0].Code != CodeUnbrandedBoundary || !lintDiags[0].IsError() {
 		t.Fatalf("unexpected driver diagnostics: %+v", lintDiags)
 	}
 }
@@ -926,140 +804,6 @@ export function goodScans(
 	}
 }
 
-func TestRule804ProAspectAsciiUtf8Bypass(t *testing.T) {
-	findings := analyzeFixture(t, map[string]string{
-		"src/aspects.ts": aspectBrandModule,
-		"src/ascii.ts": `
-import type { Aspect, Ascii, HexLower, JwtToken, NoAsciiUpper, SemVer, Utf8 } from "./aspects";
-
-export function badAsciiOps(
-  ascii: Aspect<string, Ascii>,
-  hexLower: Aspect<string, HexLower>,
-  noUpper: Aspect<string, NoAsciiUpper>,
-  jwt: JwtToken,
-  ver: SemVer,
-) {
-  const enc = new TextEncoder();
-  const b1 = new TextEncoder().encode(ascii);
-  const b2 = enc.encode(jwt);
-  const b3 = enc.encode(ver);
-  const b4 = enc.encode(hexLower);
-
-  const l1 = Buffer.byteLength(ascii);
-  const l2 = Buffer.byteLength(jwt, "utf8");
-  const l3 = Buffer.byteLength(ver);
-  const l4 = Buffer.byteLength(hexLower);
-
-  const eq1 = noUpper.toLowerCase() === "abc";
-  const eq2 = hexLower.toLowerCase() === "deadbeef";
-  const eq3 = ascii.toLowerCase() === "ok";
-  const eq4 = jwt.toLowerCase() === "tok";
-  const eq5 = ver.toLowerCase() === "1.0.0";
-
-  return { b1, b2, b3, b4, l1, l2, l3, l4, eq1, eq2, eq3, eq4, eq5 };
-}
-
-export function goodUtf8AndPlainOps(
-  plain: string,
-  utf8Only: Aspect<string, Utf8>,
-  hexLower: Aspect<string, HexLower>,
-) {
-  const enc = new TextEncoder();
-  const b1 = enc.encode(plain);
-  const b2 = enc.encode(utf8Only);
-  const l1 = Buffer.byteLength(plain);
-  const l2 = Buffer.byteLength(utf8Only);
-  // Non-UTF8 hex decoding length is distinct from string.length
-  const l3 = Buffer.byteLength(hexLower, "hex");
-  const eq1 = plain.toLowerCase() === "abc";
-  const eq2 = utf8Only.toLowerCase() === "abc";
-  return { b1, b2, l1, l2, l3, eq1, eq2 };
-}
-`,
-	})
-
-	if got := countRule(findings, RuleProAspectAsciiUtf8Bypass); got != 13 {
-		t.Fatalf("expected 13 PRO-ASPECT-ASCII-UTF8-BYPASS findings, got %d: %v", got, findings)
-	}
-	for _, f := range findings {
-		if f.Rule == RuleProAspectAsciiUtf8Bypass && f.Code != CodeProAspectAsciiUtf8Bypass {
-			t.Errorf("expected code %d, got %d", CodeProAspectAsciiUtf8Bypass, f.Code)
-		}
-	}
-}
-
-func TestRule805ProAspectNumericPow2NonZero(t *testing.T) {
-	findings := analyzeFixture(t, map[string]string{
-		"src/aspects.ts": aspectBrandModule,
-		"src/numeric.ts": `
-import type { Aspect, CheckFree, NetworkPort, NonEmpty, NonZero, Pow2Length } from "./aspects";
-
-export function badInLoop(cap: number, b: number, buf: Uint8Array, n: number): number {
-  let acc = 0;
-  for (let i = 0; i < n; i++) {
-    acc += i % cap;
-    acc += i % buf.length;
-    acc += (i / b) | 0;
-    acc += Math.trunc(i / b);
-  }
-  return acc;
-}
-
-/** @steady */
-export function badSteady(a: number, cap: number, b: number): number {
-  return (a % cap) + ((a / b) | 0);
-}
-
-/** @checkfree */
-export function badCheckfree(a: number, b: number): number {
-  return Math.trunc(a / b);
-}
-
-export function badCheckFreeWrapper(a: number, cap: number): CheckFree<number> {
-  return a % cap;
-}
-
-export function goodBrandedAndCold(
-  capPow2: Aspect<number, Pow2Length>,
-  bufPow2: Aspect<Uint8Array, Pow2Length>,
-  nonZero: Aspect<number, NonZero>,
-  port: NetworkPort,
-  nonEmptyBuf: Aspect<Uint8Array, NonEmpty>,
-  unbrandedCap: number,
-  unbrandedDiv: number,
-  n: number,
-): number {
-  let acc = 0;
-  for (let i = 0; i < n; i++) {
-    acc += i % capPow2;
-    acc += i % bufPow2.length;
-    acc += i % 16;
-    acc += i % 10;
-    acc += (i / nonZero) | 0;
-    acc += (i / port) | 0;
-    acc += Math.trunc(i / nonEmptyBuf.length);
-    acc += Math.trunc(i / 4);
-  }
-  // Cold path outside loop / @steady / @checkfree is allowed
-  const coldMod = n % unbrandedCap;
-  const coldDiv = (n / unbrandedDiv) | 0;
-  const coldTrunc = Math.trunc(n / unbrandedDiv);
-  return acc + coldMod + coldDiv + coldTrunc;
-}
-`,
-	})
-
-	// badInLoop (4) + badSteady (2) + badCheckfree (1) + badCheckFreeWrapper (1) = 8 findings; 0 in goodBrandedAndCold!
-	if got := countRule(findings, RuleProAspectNumericPow2NonZero); got != 8 {
-		t.Fatalf("expected 8 PRO-ASPECT-NUMERIC-POW2-NONZERO findings, got %d: %v", got, findings)
-	}
-	for _, f := range findings {
-		if f.Rule == RuleProAspectNumericPow2NonZero && f.Code != CodeProAspectNumericPow2NonZero {
-			t.Errorf("expected code %d, got %d", CodeProAspectNumericPow2NonZero, f.Code)
-		}
-	}
-}
-
 func TestCheckerCleanlinessClosedUnionsAndNoIdSuffixGuessing(t *testing.T) {
 	findings := analyzeFixture(t, map[string]string{
 		"src/clean.ts": `
@@ -1076,7 +820,7 @@ export function narrowClosedUnion(x: string | Box | null): number {
   return 0;
 }
 
-// Generic *Id names must NOT trigger HTS-UNBRANDED-BOUNDARY (106).
+// Generic *Id names must NOT trigger UNBRANDED-BOUNDARY (106).
 export function lookupByIds(userId: string, sessionId: string, requestId: number): string {
   return userId + ":" + sessionId + ":" + String(requestId);
 }
@@ -1085,5 +829,64 @@ export function lookupByIds(userId: string, sessionId: string, requestId: number
 
 	if len(findings) != 0 {
 		t.Fatalf("expected 0 findings for closed union narrowing and non-boundary *Id params, got %d: %v", len(findings), findings)
+	}
+}
+
+func TestStdlibIteratorsGeneratedFilesAndSuppressionComments(t *testing.T) {
+	findings := analyzeFixture(t, map[string]string{
+		"src/iterators.ts": `
+export function streamChunks(): AsyncIterable<Uint8Array> {
+	return {
+		async *[Symbol.asyncIterator]() {
+			yield new Uint8Array(1);
+		},
+	};
+}
+export function* pairs(): Generator<[number, number]> {
+	yield [1, 2];
+}
+// smoo-lint-ignore NO-EXPLICIT-ANY -- documented justification for wildcard variance
+export type WildcardA = any;
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- documented justification for wildcard variance
+export type WildcardB = any;
+`,
+		"src/bindings.generated.ts": `
+export type RawGenerated = Record<string, unknown>;
+`,
+	})
+	if len(findings) != 0 {
+		t.Fatalf("expected 0 findings for stdlib iterators, justified comments, and .generated.ts, got: %v", findings)
+	}
+}
+
+func TestZeroRegressionBaselineRatchet(t *testing.T) {
+	root := t.TempDir()
+	cfgDir := filepath.Join(root, ".config")
+	pkgDir := filepath.Join(root, "packages", "demo")
+	srcDir := filepath.Join(pkgDir, "src")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	baseline := `{"version":1,"entries":{"packages/demo/src/legacy.ts:AS9001":1}}`
+	if err := os.WriteFile(filepath.Join(cfgDir, "anti-slop-baseline.json"), []byte(baseline), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	atCap := []Finding{
+		{File: "src/legacy.ts", Line: 1, Column: 1, Code: CodeNoExplicitAny, Rule: RuleNoExplicitAny, Message: "any 1"},
+	}
+	if got := filterFindingsWithBaseline(atCap, pkgDir); len(got) != 0 {
+		t.Fatalf("expected legacy finding within baseline cap to pass, got %v", got)
+	}
+
+	regressed := []Finding{
+		{File: "src/legacy.ts", Line: 1, Column: 1, Code: CodeNoExplicitAny, Rule: RuleNoExplicitAny, Message: "any 1"},
+		{File: "src/legacy.ts", Line: 2, Column: 1, Code: CodeNoExplicitAny, Rule: RuleNoExplicitAny, Message: "any 2"},
+	}
+	if got := filterFindingsWithBaseline(regressed, pkgDir); len(got) != 2 {
+		t.Fatalf("expected regression above baseline cap to fail with both findings, got %v", got)
 	}
 }

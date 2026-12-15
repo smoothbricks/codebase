@@ -116,8 +116,9 @@ function testRootOf(file: string): string | null {
  * convention, whose program then selects nothing and is reported.
  */
 function programRoots(files: readonly string[]): string[] {
-  const roots = [...new Set(files.map(testRootOf).filter((root): root is string => root !== null))].sort();
-  if (roots.includes(PACKAGE_CONVENTION_ROOT)) return [PACKAGE_CONVENTION_ROOT];
+  const rootSet = new Set(files.map(testRootOf).filter((root): root is string => root !== null));
+  if (rootSet.has(PACKAGE_CONVENTION_ROOT)) return [PACKAGE_CONVENTION_ROOT];
+  const roots = [...rootSet].sort();
   return roots.length > 0 ? roots : [PACKAGE_CONVENTION_ROOT];
 }
 

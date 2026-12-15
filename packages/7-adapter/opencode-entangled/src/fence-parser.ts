@@ -46,9 +46,8 @@ function parseAttrString(raw: string): { id?: string; classes: string[]; rest: R
     // Match #id or .class token at current position
     if (ch === '#' || ch === '.') {
       const m = raw.slice(i).match(/^[#.][\w-]+/);
-      if (m) {
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- m[0] always exists when match() succeeds
-        const token = m[0]!;
+      const token = m?.[0];
+      if (token !== undefined) {
         if (token.startsWith('#')) {
           id = token.slice(1);
         } else {
@@ -129,9 +128,9 @@ export function parseFences(markdown: string): ParsedBlock[] {
       }
 
       const refMatch = bodyLine.match(NOWEB_REF_RE);
-      if (refMatch) {
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion -- capture group 1 always exists when the regex matches
-        refs.push(refMatch[1]!);
+      const refId = refMatch?.[1];
+      if (refId !== undefined) {
+        refs.push(refId);
       }
 
       bodyLines.push(bodyLine);

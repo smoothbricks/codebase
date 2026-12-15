@@ -83,19 +83,18 @@ export function lockWaits(tree: readonly OpenFile[], records: ReadonlyMap<string
   for (const path of lockCandidates(tree)) {
     const record = records.get(path);
     if (record?.state !== 'locked') continue;
-    const inTree = [...new Set(tree.filter((row) => isLockable(row) && row.path === path).map((row) => row.pid))].sort(
-      (a, b) => a - b,
-    );
+    const inTreeSet = new Set(tree.filter((row) => isLockable(row) && row.path === path).map((row) => row.pid));
+    const inTree = [...inTreeSet].sort((a, b) => a - b);
     if (record.locks.some((entry) => entry.kind !== null)) {
       const waiting = pidsOf(record.locks.filter((entry) => entry.waiting)).filter(
-        (pid): pid is number => pid !== null && inTree.includes(pid),
+        (pid): pid is number => pid !== null && inTreeSet.has(pid),
       );
       if (waiting.length === 0) continue;
       waits.push({ path, inTree, waiting, holders: pidsOf(record.locks.filter((entry) => !entry.waiting)) });
       continue;
     }
     const holders = pidsOf(record.locks);
-    if (holders.every((pid) => pid !== null && inTree.includes(pid)) && inTree.length < 2) continue;
+    if (holders.every((pid) => pid !== null && inTreeSet.has(pid)) && inTree.length < 2) continue;
     waits.push({ path, inTree, waiting: [], holders });
   }
   return waits;

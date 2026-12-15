@@ -853,31 +853,38 @@ static inline BEND_MAYBE_UNUSED void *${prefix}_arena_alloc(${arenaType} *a, siz
   }
   for (const layout of layouts) {
     const rec = useArena && recursiveAdts.has(layout.key);
-    if (layout.kind === 'empty') {
-      typeDecls += `typedef uint8_t ${layout.cType};\n\n`;
-    } else if (layout.kind === 'enum') {
-      typeDecls += `typedef enum {\n${layout.ctors.map((c, i) => `  ${c.constName} = ${i}`).join(',\n')}\n} ${layout.cType};\n\n`;
-    } else if (layout.kind === 'product') {
-      const ctor = layout.ctors[0];
-      if (ctor === undefined) continue;
-      if (rec) {
-        typeDecls += `struct ${layout.cType}_s {\n${ctor.fields.map((f) => `  ${cTy(f.ty)} ${f.cName};`).join('\n')}\n};\n\n`;
-      } else {
-        typeDecls += `typedef struct {\n${ctor.fields.map((f) => `  ${cTy(f.ty)} ${f.cName};`).join('\n')}\n} ${layout.cType};\n\n`;
+    switch (layout.kind) {
+      case 'empty':
+        typeDecls += `typedef uint8_t ${layout.cType};\n\n`;
+        break;
+      case 'enum':
+        typeDecls += `typedef enum {\n${layout.ctors.map((c, i) => `  ${c.constName} = ${i}`).join(',\n')}\n} ${layout.cType};\n\n`;
+        break;
+      case 'product': {
+        const ctor = layout.ctors[0];
+        if (ctor === undefined) continue;
+        if (rec) {
+          typeDecls += `struct ${layout.cType}_s {\n${ctor.fields.map((f) => `  ${cTy(f.ty)} ${f.cName};`).join('\n')}\n};\n\n`;
+        } else {
+          typeDecls += `typedef struct {\n${ctor.fields.map((f) => `  ${cTy(f.ty)} ${f.cName};`).join('\n')}\n} ${layout.cType};\n\n`;
+        }
+        break;
       }
-    } else {
-      const payloadCtors = layout.ctors.filter((c) => c.fields.length > 0);
-      typeDecls += `typedef enum {\n${layout.ctors.map((c, i) => `  ${c.constName} = ${i}`).join(',\n')}\n} ${layout.tagType};\n\n`;
-      const body = `  ${layout.tagType} tag;\n  union {\n${payloadCtors
-        .map(
-          (c) =>
-            `    struct {\n${c.fields.map((f) => `      ${cTy(f.ty)} ${f.cName};`).join('\n')}\n    } ${c.memberName};`,
-        )
-        .join('\n')}\n  } payload;`;
-      if (rec) {
-        typeDecls += `struct ${layout.cType}_s {\n${body}\n};\n\n`;
-      } else {
-        typeDecls += `typedef struct {\n${body}\n} ${layout.cType};\n\n`;
+      case 'tagged': {
+        const payloadCtors = layout.ctors.filter((c) => c.fields.length > 0);
+        typeDecls += `typedef enum {\n${layout.ctors.map((c, i) => `  ${c.constName} = ${i}`).join(',\n')}\n} ${layout.tagType};\n\n`;
+        const body = `  ${layout.tagType} tag;\n  union {\n${payloadCtors
+          .map(
+            (c) =>
+              `    struct {\n${c.fields.map((f) => `      ${cTy(f.ty)} ${f.cName};`).join('\n')}\n    } ${c.memberName};`,
+          )
+          .join('\n')}\n  } payload;`;
+        if (rec) {
+          typeDecls += `struct ${layout.cType}_s {\n${body}\n};\n\n`;
+        } else {
+          typeDecls += `typedef struct {\n${body}\n} ${layout.cType};\n\n`;
+        }
+        break;
       }
     }
   }

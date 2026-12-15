@@ -1389,9 +1389,10 @@ export function hydrateIncludeScans(workspaceRoot: string, index: CargoSourceInd
   if (!isRecord(parsed) || parsed.version !== INCLUDE_SCANS_CACHE_VERSION || !Array.isArray(parsed.records)) {
     return;
   }
-  for (const record of parsed.records as readonly unknown[]) {
+  for (const record of parsed.records) {
     if (!Array.isArray(record) || record.length !== 2) continue;
-    const [hash, spellings] = record as readonly unknown[];
+    const hash: unknown = record[0];
+    const spellings: unknown = record[1];
     if (
       typeof hash !== 'string' ||
       !held.has(hash) ||

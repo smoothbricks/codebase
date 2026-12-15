@@ -1,5 +1,6 @@
 declare const navigationRequestIdBrand: unique symbol;
 export type NavigationRequestId = string & { readonly [navigationRequestIdBrand]: true };
+/** @establish Mints a non-empty branded NavigationRequestId. */
 export function navigationRequestId(value: string): NavigationRequestId;
 export function navigationRequestId(value: string): string {
   if (value.length === 0) throw new RangeError('Navigation request ID must not be empty.');

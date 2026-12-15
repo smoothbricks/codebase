@@ -5,7 +5,7 @@ declare const fingerprintBrand: unique symbol;
 export type LoadRequestId = string & { readonly [requestIdBrand]: 'LoadRequestId' };
 export type LoadFingerprint = string & { readonly [fingerprintBrand]: 'LoadFingerprint' };
 
-/** Bind an ID from the composition's identity source. No wrapper or string copy is created. */
+/** @establish Bind an ID from the composition's identity source. No wrapper or string copy is created. */
 export function loadRequestId(value: string): LoadRequestId;
 export function loadRequestId(value: string): string {
   if (value.length === 0) throw new RangeError('A load request ID must not be empty.');
