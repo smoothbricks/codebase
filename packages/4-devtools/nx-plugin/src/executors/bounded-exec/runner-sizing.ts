@@ -21,6 +21,8 @@ export type RunnerKind =
   | WorkerFlagKind
   /** `cargo mutants`: its own jobserver's tasks, `--jobserver-tasks`, shared by the `--jobs` cargo processes it starts. */
   | 'cargo-mutants'
+  /** A Go build (`go build`, `smoo-nx-go-test-build`): sized via `GOMAXPROCS`. */
+  | 'go-build'
   /** A cargo build (`cargo build`/`test`/`clippy`/…, `nextest archive`, `napi build`): its jobs. */
   | 'cargo'
   /** Anything else, one `bun test` process included: one process unless it declares more. */
@@ -60,7 +62,8 @@ export type Demand =
   | { kind: 'bun-parallel'; want: number; concurrency?: ConcurrencyCeilings }
   | { kind: 'stryker'; want: number; concurrency?: ConcurrencyCeilings }
   | { kind: 'vitest'; want: number }
-  | { kind: 'go-test'; want: number };
+  | { kind: 'go-test'; want: number }
+  | { kind: 'go-build'; want: number };
 
 /** A runner a leaf reserves for under mbx (mbx-pool.ts, `mbxLeaf`): one that Cargo does not admit through mbx itself. */
 export type ReservedDemand = Extract<Demand, { kind: 'nextest' | 'bun-parallel' | 'stryker' | 'process' }>;
@@ -83,6 +86,7 @@ export const WANT_ENV = 'BOUNDED_EXEC_CPU_WANT';
 
 const CARGO_BUILD =
   /(?<=^|[\s;&|()])(?:cargo(?:\s+-\S+)*\s+(?:build|test|check|clippy|rustc|doc|run|nextest\s+archive)|napi\s+build)(?=\s|$)/;
+const GO_BUILD = /(?<=^|[\s;&|()])go\s+build(?=\s|$)|(?<=^|[\s;&|()'"`\/])smoo-nx-go-test-build(?:\.js)?(?=[\s'"`]|$)/;
 const TEST_THREADS = /--test-threads(?:=|\s+)(\d+)/g;
 /** nextest's `--no-capture` (`--nocapture` past `--`): it runs tests serially and ignores `--test-threads`. */
 const NO_CAPTURE = /(?<![\w-])--no-?capture(?![\w-])/;
@@ -175,7 +179,9 @@ export function runnerDemand(
       ? inheritedCeiling(inherited.NEXTEST_TEST_THREADS, configured?.NEXTEST_TEST_THREADS)
       : kind === 'cargo'
         ? inheritedCeiling(inherited.CARGO_BUILD_JOBS, configured?.CARGO_BUILD_JOBS)
-        : null;
+        : kind === 'go-build'
+          ? inheritedCeiling(inherited.GOMAXPROCS, configured?.GOMAXPROCS)
+          : null;
   const want = Math.max(1, Math.min(requested, ceiling ?? requested));
   const concurrency = readConcurrencyCeilings(inherited, configured);
   switch (kind) {
@@ -237,6 +243,9 @@ function runnerKind(command: string): RunnerKind {
   if (command.search(BUN_TEST) !== -1 && command.search(BUN_PARALLEL) !== -1) {
     return 'bun-parallel';
   }
+  if (GO_BUILD.test(command)) {
+    return 'go-build';
+  }
   return CARGO_BUILD.test(command) ? 'cargo' : 'process';
 }
 
@@ -279,6 +288,8 @@ function ownParallelism(
     case 'cargo-mutants':
       // Its compiles share its own jobserver (one task per core unless named); its `jobs` test runs need a thread each.
       return Math.max(namedCounts(invocationArgs(command, CARGO_MUTANTS), JOBSERVER_TASKS).at(-1) ?? cores, jobs);
+    case 'go-build':
+      return parseInheritedTokens(env.GOMAXPROCS) ?? cores;
     case 'cargo':
       return cores;
     case 'process':
@@ -393,6 +404,8 @@ export function sizeRunner(
         },
       };
     }
+    case 'go-build':
+      return { command, env: { [CPU_TOKENS_ENV]: held, GOMAXPROCS: count } };
     case 'stryker':
     case 'vitest':
     case 'go-test': {

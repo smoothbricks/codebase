@@ -630,6 +630,9 @@ export interface CargoCrateArchiveSlice {
   readonly id: string;
   /** Arguments passed to `cargo-nextest nextest archive` selecting this slice's binaries. */
   readonly selectionArgs: string;
+  readonly lib: boolean;
+  readonly bins: boolean;
+  readonly tests: readonly string[];
 }
 
 const MAX_INTEGRATION_TESTS_PER_ARCHIVE = 3;
@@ -666,12 +669,19 @@ export function cargoCrateArchiveSlices(
 ): CargoCrateArchiveSlice[] {
   const crateDir = join(absoluteWorkspaceRoot, memberDir);
   const manifestPath = join(crateDir, 'Cargo.toml');
+  const wholeCrate: CargoCrateArchiveSlice = {
+    id: packageName,
+    selectionArgs: `-p ${packageName}`,
+    lib: false,
+    bins: false,
+    tests: [],
+  };
   if (!existsSync(manifestPath)) {
-    return [{ id: packageName, selectionArgs: `-p ${packageName}` }];
+    return [wholeCrate];
   }
   const parsed: unknown = parseToml(readFileSync(manifestPath, 'utf-8'));
   if (!isCargoCrateArchiveManifest(parsed)) {
-    return [{ id: packageName, selectionArgs: `-p ${packageName}` }];
+    return [wholeCrate];
   }
   const autotests = parsed.package?.autotests !== false;
   const autobins = parsed.package?.autobins !== false;
@@ -693,7 +703,7 @@ export function cargoCrateArchiveSlices(
   }
   const sortedTests = [...integrationTests].sort();
   if (sortedTests.length <= SPLIT_CRATE_INTEGRATION_TEST_THRESHOLD) {
-    return [{ id: packageName, selectionArgs: `-p ${packageName}` }];
+    return [wholeCrate];
   }
   const hasLib = parsed.lib !== undefined || existsSync(join(crateDir, 'src/lib.rs'));
   const hasBins =
@@ -705,6 +715,9 @@ export function cargoCrateArchiveSlices(
     slices.push({
       id: `${packageName}-lib`,
       selectionArgs: `-p ${packageName} ${flags}`,
+      lib: hasLib,
+      bins: hasBins,
+      tests: [],
     });
   }
   for (let index = 0; index < sortedTests.length; index += MAX_INTEGRATION_TESTS_PER_ARCHIVE) {
@@ -713,9 +726,12 @@ export function cargoCrateArchiveSlices(
     slices.push({
       id: `${packageName}-tests${part}`,
       selectionArgs: `-p ${packageName} ${chunk.map((name) => `--test ${name}`).join(' ')}`,
+      lib: false,
+      bins: false,
+      tests: chunk,
     });
   }
-  return slices.length > 0 ? slices : [{ id: packageName, selectionArgs: `-p ${packageName}` }];
+  return slices.length > 0 ? slices : [wholeCrate];
 }
 
 /**

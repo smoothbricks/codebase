@@ -158,6 +158,23 @@ describe('runner sizing', () => {
       kind: 'go-test',
       want: 3,
     });
+    // Cross-compiling Go test binaries via smoo-nx-go-test-build or go build is multicore and sizes via GOMAXPROCS.
+    expect(
+      runnerDemand(
+        'bun ../scripts/gen-go-work.mjs && node "$PWD/../../../../node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-go-test-build.js" ../.cache/go-tests-aarch64-apple-darwin ./...',
+        undefined,
+        32,
+        {},
+      ),
+    ).toEqual({ kind: 'go-build', want: 32 });
+    expect(runnerDemand('go build ./...', undefined, 16, { GOMAXPROCS: '6' })).toEqual({
+      kind: 'go-build',
+      want: 6,
+    });
+    expect(sizeRunner({ kind: 'go-build', want: 32 }, 'node smoo-nx-go-test-build.js out ./...', 16)).toEqual({
+      command: 'node smoo-nx-go-test-build.js out ./...',
+      env: { BOUNDED_EXEC_CPU_TOKENS: '16', GOMAXPROCS: '16' },
+    });
   });
 
   it("asks for cargo-mutants' own jobserver, one task per core unless --jobserver-tasks names fewer", () => {

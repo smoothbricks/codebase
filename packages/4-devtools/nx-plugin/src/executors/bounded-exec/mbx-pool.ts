@@ -137,6 +137,7 @@ export function mbxLeaf(pool: MbxPool, demand: Demand, command: string, testGate
   switch (demand.kind) {
     case 'vitest':
     case 'go-test':
+    case 'go-build':
       return null;
     case 'cargo':
     case 'cargo-mutants':

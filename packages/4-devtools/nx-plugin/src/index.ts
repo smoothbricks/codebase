@@ -92,6 +92,8 @@ import {
   CARGO_LINT_CLIPPY_COMMAND,
   cargoCrossTestArchiveFile,
   cargoCrossTestArchiveTargetName,
+  cargoCrossTestBuildKeyFile,
+  cargoCrossTestBuildTargetName,
   cargoCrossTestCrateArchiveTargetName,
   cargoCrossTestCrateTargetName,
   cargoCrossTestTargetName,
@@ -1293,13 +1295,23 @@ async function createCargoCrossTestTargets(
   crossTarget: CargoCrossTestTarget,
   archiveInputs: NonNullable<TargetConfiguration['inputs']>,
   pluginInstalled: boolean,
+  projectName: string,
+  pluginProject: string | undefined,
 ): Promise<Record<string, TargetConfiguration>> {
   const projectRoot = cargoWorkspace.projectRoot;
   const { target: triple, cargo } = crossTarget;
   const archiveExecutor = 'nx:run-commands';
   const runExecutor = '@smoothbricks/nx-plugin:bounded-exec';
+  const archiveHelperRel = posix.join(
+    posix.relative(projectRoot, '.'),
+    'node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-cross-test-archive.js',
+  );
+  const pluginDep =
+    pluginProject !== undefined && pluginProject !== projectName
+      ? [{ projects: [pluginProject], target: 'build' }]
+      : [];
 
-  const makeArchiveTarget = (
+  const makeFallbackArchiveTarget = (
     archiveFile: string,
     selectionFlag: string,
     inputs: NonNullable<TargetConfiguration['inputs']>,
@@ -1366,7 +1378,7 @@ async function createCargoCrossTestTargets(
   if (plans.length === 0) {
     const archiveFile = cargoCrossTestArchiveFile(triple);
     return {
-      [cargoCrossTestArchiveTargetName(triple)]: makeArchiveTarget(
+      [cargoCrossTestArchiveTargetName(triple)]: makeFallbackArchiveTarget(
         archiveFile,
         '--workspace',
         archiveInputs,
@@ -1377,15 +1389,88 @@ async function createCargoCrossTestTargets(
     };
   }
 
-  // Split into one archive and one runner per Cargo crate so every cached
-  // archive stays well below the 100 MB remote-cache payload ceiling and
-  // editing one crate invalidates only that crate and its dependents.
+  // Two-stage zero-lock cross-test archiving:
+  //   1. `cargo-cross-test-build-<triple>` compiles every workspace test binary in ONE multicore
+  //      Cargo invocation across all CPU cores (eliminating per-slice `target/.cargo-lock` contention)
+  //      and writes a 64-byte deterministic build key beside the compiled metadata in `target/`.
+  //   2. Per-slice `cargo-cross-test-crate-archive-<slice>-<triple>` leaves pack each slice's
+  //      `.tar.zst` in parallel with zero Cargo invocations (falling back to `cargo-nextest archive`
+  //      only if `target/` lacks a matching build key or custom `archive.include` is configured).
+  const buildTargetName = cargoCrossTestBuildTargetName(triple);
+  const keyFile = cargoCrossTestBuildKeyFile(triple);
+  const buildCommand = `node ${archiveHelperRel} build --triple ${triple} --key-file ${keyFile} ${toolConfig}`;
+
+  const makeBuildTarget = () => ({
+    executor: archiveExecutor,
+    metadata: CARGO_PRODUCER_METADATA,
+    cache: true,
+    inputs: [
+      ...archiveInputs,
+      ...cargoToolchainInputs(),
+      ...(cargo === undefined ? [] : [`{projectRoot}/${cargo}`]),
+      cargoRuntimeInput(projectRoot, 'rustc -vV && cargo -V && cargo nextest --version'),
+      {
+        externalDependencies: cargoCommandNpmPackages({ executor: archiveExecutor }, buildCommand, pluginInstalled),
+      },
+      { externalDependencies: [cargoLockNodeName(projectRoot)] },
+    ],
+    outputs: [`{projectRoot}/${keyFile}`],
+    dependsOn: [CARGO_FETCH_TARGET, ...pluginDep],
+    options: {
+      command: buildCommand,
+      cwd: projectRoot,
+      ...(cargo === undefined ? {} : { env: { CARGO: cargo } }),
+    },
+  });
+
+  const makePackTarget = (
+    pkgName: string,
+    archiveFile: string,
+    sliceFlags: readonly string[],
+    inputs: NonNullable<TargetConfiguration['inputs']>,
+    extraDependsOn: TargetConfiguration['dependsOn'],
+  ) => {
+    const flags = sliceFlags.length > 0 ? ` ${sliceFlags.join(' ')}` : '';
+    const packCommand =
+      `node ${archiveHelperRel} pack --triple ${triple} --package ${pkgName} ` +
+      `--key-file ${keyFile} --archive-file ${archiveFile}${flags} ${toolConfig}`;
+    return {
+      executor: archiveExecutor,
+      metadata: CARGO_PRODUCER_METADATA,
+      cache: true,
+      inputs: [
+        ...inputs,
+        ...cargoToolchainInputs(),
+        ...(cargo === undefined ? [] : [`{projectRoot}/${cargo}`]),
+        cargoRuntimeInput(projectRoot, 'rustc -vV && cargo -V && cargo nextest --version'),
+        {
+          externalDependencies: cargoCommandNpmPackages({ executor: archiveExecutor }, packCommand, pluginInstalled),
+        },
+      ],
+      outputs: [`{projectRoot}/${archiveFile}`],
+      dependsOn: [CARGO_FETCH_TARGET, buildTargetName, ...pluginDep, ...(extraDependsOn ?? [])],
+      options: {
+        command: packCommand,
+        cwd: projectRoot,
+        ...(cargo === undefined ? {} : { env: { CARGO: cargo } }),
+      },
+    };
+  };
+
   const out: Record<
     string,
-    | ReturnType<typeof makeArchiveTarget>
+    | ReturnType<typeof makeBuildTarget>
+    | ReturnType<typeof makePackTarget>
     | ReturnType<typeof makeRunnerTarget>
-    | { executor: string; cache: boolean; outputs: string[]; dependsOn: string[] }
+    | {
+        executor: string;
+        cache: boolean;
+        inputs: { externalDependencies: string[] }[];
+        outputs: string[];
+        dependsOn: string[];
+      }
   > = {};
+  out[buildTargetName] = makeBuildTarget();
   const leafArchiveNames: string[] = [];
   const leafRunnerNames: string[] = [];
   const absoluteCargoRoot = join(workspaceRoot, projectRoot);
@@ -1398,7 +1483,12 @@ async function createCargoCrossTestTargets(
       const archiveFile = cargoCrossTestArchiveFile(triple, slice.id);
       const leafArchiveName = cargoCrossTestCrateArchiveTargetName(slice.id, triple);
       const leafRunnerName = cargoCrossTestCrateTargetName(slice.id, triple);
-      out[leafArchiveName] = makeArchiveTarget(archiveFile, slice.selectionArgs, reads.inputs, reads.dependsOn, []);
+      const sliceFlags = [
+        ...(slice.lib ? ['--lib'] : []),
+        ...(slice.bins ? ['--bins'] : []),
+        ...slice.tests.flatMap((name) => ['--test', name]),
+      ];
+      out[leafArchiveName] = makePackTarget(pkgName, archiveFile, sliceFlags, reads.inputs, reads.dependsOn);
       out[leafRunnerName] = makeRunnerTarget(archiveFile, lockNode);
       leafArchiveNames.push(leafArchiveName);
       leafRunnerNames.push(leafRunnerName);
@@ -2464,6 +2554,8 @@ async function createProjectTargets(
           crossTarget,
           [...workspaceCargoInputs, `{projectRoot}/${NEXTEST_REPO_CONFIG_PATH}`],
           pluginInstalledIn(workspaceRoot),
+          projectName,
+          nativeTools?.plugin,
         ),
       );
     }
