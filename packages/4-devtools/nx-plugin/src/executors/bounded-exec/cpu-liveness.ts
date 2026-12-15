@@ -1,5 +1,6 @@
 import * as procinfo from '@smoothbricks/procinfo';
 import { atClockDeadline } from './awake-clock.js';
+import { cpu_progress_threshold_ms, cpu_sample_interval_ms } from './schedule-kernel.js';
 
 /**
  * Native kernel CPU liveness observer for `bounded-exec` (specs/cowshed/08_testing.md, "Integration tests").
@@ -50,12 +51,12 @@ export interface CpuProgressReading {
 
 /** Sampling cadence for an idle bound: one quarter of `idleMs`, clamped to `[250 ms, 15 s]`. */
 export function cpuSampleIntervalMs(idleMs: number): number {
-  return Math.max(MIN_CPU_SAMPLE_INTERVAL_MS, Math.min(MAX_CPU_SAMPLE_INTERVAL_MS, Math.floor(idleMs / 4)));
+  return cpu_sample_interval_ms(Math.max(0, Math.floor(idleMs)));
 }
 
 /** Least total process-tree CPU time (ms) over `elapsedAwakeMs` that proves active CPU progress. */
 export function cpuProgressThresholdMs(elapsedAwakeMs: number): number {
-  return Math.max(MIN_CPU_LIVENESS_MS, Math.round(Math.max(0, elapsedAwakeMs) * CPU_LIVENESS_RATIO));
+  return cpu_progress_threshold_ms(Math.max(0, elapsedAwakeMs));
 }
 
 /**

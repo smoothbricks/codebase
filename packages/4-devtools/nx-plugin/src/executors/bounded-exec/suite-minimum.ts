@@ -1,21 +1,21 @@
-/**
- * The minimum a whole-suite test leaf names on its reservation (specs/cowshed/05_gateway.md, "A minimum for a whole
- * suite"): "the fewest threads at which its last recorded test walls, longest first, never leave 180 s without a test
- * finishing". The 180 s there is the leaf's own no-progress bound, `idleMs`.
- *
- * A grant never grows, so a suite that starts on one core runs every test in turn for its whole life: a suite of
- * minutes-long cases granted one core beside seventeen short leaves ran 21 minutes where its longest case is 8.5.
- */
-
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import {
+  fewest_threads_within,
+  type List,
+  NIL,
+  suite_minimum,
+  suite_wall,
+  whole_suite_minimum,
+} from './schedule-kernel.js';
 import { TEST_RESULTS_FILE } from './test-results.js';
 
 /**
- * Each test's wall as the task's last run closed it, by the test's id, from its results in `directory`; none for a
- * task that has not run, whose results are gone or cannot be read. They size a request and order a leaf's cases at its
- * gate (case-gate.ts), never a charge: a leaf with none names no minimum and starts as it did before it had any.
+ * The minimum a whole-suite test leaf names on its reservation (specs/cowshed/05_gateway.md, "A minimum for a whole
+ * suite"): delegates all LPT makespan and minimum-thread calculations to the Bend2-proven kernel
+ * (`schedule-kernel.ts`).
  */
+
 export async function readLastWalls(directory: string): Promise<Map<string, number>> {
   let text: string;
   try {
@@ -39,88 +39,28 @@ export async function readLastWalls(directory: string): Promise<Map<string, numb
   return walls;
 }
 
-/** When each test finishes on `threads` threads: longest first, each on the thread that frees first. */
-function finishTimes(wallsLongestFirst: readonly number[], threads: number): number[] {
-  const free = new Array<number>(threads).fill(0);
-  const finished: number[] = [];
-  for (const wall of wallsLongestFirst) {
-    let soonest = 0;
-    for (let thread = 1; thread < threads; thread++) {
-      if ((free[thread] ?? 0) < (free[soonest] ?? 0)) soonest = thread;
-    }
-    const end = (free[soonest] ?? 0) + wall;
-    free[soonest] = end;
-    finished.push(end);
+function wallsDescList(recordedWallsMs: readonly number[]): List<number> {
+  const sorted = [...recordedWallsMs].sort((a, b) => b - a);
+  let list: List<number> = NIL;
+  for (let i = sorted.length - 1; i >= 0; i -= 1) {
+    const value = sorted[i];
+    if (value !== undefined) list = { $: 'Con', head: value, tail: list };
   }
-  return finished.sort((a, b) => a - b);
+  return list;
 }
 
-/** Whether no span longer than `idleMs` passes without a test finishing, from the start to the last finish. */
-function keepsFinishing(finished: readonly number[], idleMs: number): boolean {
-  let last = 0;
-  for (const end of finished) {
-    if (end - last > idleMs) return false;
-    last = end;
-  }
-  return true;
-}
-
-/**
- * The fewest threads, from one to `want`, at which the recorded walls keep a test finishing within every `idleMs`;
- * `want` when none does (a single test longer than the bound finishes within it on no count). One, which is no
- * minimum, for a leaf with no recorded wall.
- */
 export function suiteMinimum(recordedWallsMs: readonly number[], want: number, idleMs: number): number {
-  if (recordedWallsMs.length === 0) return 1;
-  const longestFirst = [...recordedWallsMs].sort((a, b) => b - a);
-  const most = Math.min(want, longestFirst.length);
-  for (let threads = 1; threads <= most; threads++) {
-    if (keepsFinishing(finishTimes(longestFirst, threads), idleMs)) return threads;
-  }
-  return most;
+  return suite_minimum(wallsDescList(recordedWallsMs), Math.max(0, Math.floor(want)), idleMs);
 }
 
-/**
- * The LPT makespan of the recorded walls on `threads` threads: the last finish time when the walls run longest first,
- * each on the thread that frees first. Zero for a leaf with no recorded wall.
- */
 export function suiteWall(recordedWallsMs: readonly number[], threads: number): number {
-  if (recordedWallsMs.length === 0) return 0;
-  const longestFirst = [...recordedWallsMs].sort((a, b) => b - a);
-  return finishTimes(longestFirst, Math.min(Math.max(1, threads), longestFirst.length)).at(-1) ?? 0;
+  return suite_wall(wallsDescList(recordedWallsMs), Math.max(0, Math.floor(threads)));
 }
 
-/**
- * The fewest threads, from one to the lesser of `want` and the number of walls, at which the recorded walls' LPT wall
- * finishes within `targetMs`. A grant never grows, so a suite of many short tests keeps finishing on one core and runs
- * every test in turn unless its minimum also floors its wall. When no count reaches `targetMs` (a test longer than the
- * target, or an ask too small), the fewest threads that achieve the least wall over that range, so the leaf never asks
- * for threads that cannot shorten its wall. One, which is no minimum, for a leaf with no recorded wall.
- */
 export function fewestThreadsWithin(recordedWallsMs: readonly number[], want: number, targetMs: number): number {
-  if (recordedWallsMs.length === 0) return 1;
-  const longestFirst = [...recordedWallsMs].sort((a, b) => b - a);
-  const most = Math.min(want, longestFirst.length);
-  let bestThreads = 1;
-  let bestWall = Number.POSITIVE_INFINITY;
-  for (let threads = 1; threads <= most; threads++) {
-    const wall = finishTimes(longestFirst, threads).at(-1) ?? 0;
-    if (wall <= targetMs) return threads;
-    if (wall < bestWall) {
-      bestWall = wall;
-      bestThreads = threads;
-    }
-  }
-  return bestThreads;
+  return fewest_threads_within(wallsDescList(recordedWallsMs), Math.max(0, Math.floor(want)), targetMs);
 }
 
-/**
- * The reservation minimum a whole-suite leaf names over `recordedWallsMs`: the larger of its liveness minimum
- * (`suiteMinimum(walls, want, idleMs)` when `idleMs` is stated, else `1`) and its wall floor
- * (`fewestThreadsWithin(walls, want, suiteWall(walls, want) + agingMs)` when `agingMs` is stated, else `1`).
- * One (no minimum) when `recordedWallsMs` is empty or `want <= 1`. Refuses a non-finite or negative `idleMs` or
- * `agingMs`.
- */
 export function wholeSuiteMinimum(
   recordedWallsMs: readonly number[],
   want: number,
@@ -134,11 +74,12 @@ export function wholeSuiteMinimum(
     throw new RangeError(`agingMs must be a finite non-negative number, got ${String(agingMs)}`);
   }
   if (recordedWallsMs.length === 0 || !Number.isFinite(want) || want <= 1) return 1;
-  const cappedWant = Math.min(Math.floor(want), recordedWallsMs.length);
-  const liveness = idleMs === undefined ? 1 : suiteMinimum(recordedWallsMs, cappedWant, idleMs);
-  const floor =
-    agingMs === undefined || agingMs === null
-      ? 1
-      : fewestThreadsWithin(recordedWallsMs, cappedWant, suiteWall(recordedWallsMs, cappedWant) + agingMs);
-  return Math.max(liveness, floor);
+  return whole_suite_minimum(
+    wallsDescList(recordedWallsMs),
+    Math.floor(want),
+    idleMs !== undefined,
+    idleMs ?? 0,
+    agingMs !== undefined && agingMs !== null,
+    agingMs ?? 0,
+  );
 }

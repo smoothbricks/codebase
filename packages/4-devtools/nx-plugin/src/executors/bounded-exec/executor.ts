@@ -828,6 +828,8 @@ async function runCommand(
       mbx === null &&
       fixture !== null &&
       attempt.nativeCargoArgs !== undefined &&
+      context.record?.task.id !== undefined &&
+      /-shard\d+$/.test(context.record.task.id) &&
       process.platform !== 'win32'
     ) {
       const storeDir = join(workspaceDataDirectoryForWorkspace(context.root), 'native-fixture-metadata');

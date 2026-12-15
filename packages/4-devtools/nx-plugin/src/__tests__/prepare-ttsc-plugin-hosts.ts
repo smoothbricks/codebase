@@ -41,7 +41,7 @@ async function prepareFixture(host: keyof typeof PLUGIN_HOST_FIXTURES): Promise<
 async function runGroup(group: GroupName): Promise<void> {
   switch (group) {
     case 'own':
-      for (const tsconfig of ['tsconfig.test.json', 'tsconfig.lib.json']) {
+      for (const tsconfig of ['tsconfig.test.json', 'tsconfig.lib.json', 'tsconfig.json']) {
         prepare(`this package's ${tsconfig}`, process.cwd(), tsconfig);
       }
       return;

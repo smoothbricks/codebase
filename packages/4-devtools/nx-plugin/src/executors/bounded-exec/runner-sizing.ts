@@ -1,3 +1,4 @@
+import { cap_ceiling, clamp_positive, combine_ceilings, size_grant } from './schedule-kernel.js';
 import { BUN_TEST, GO_TEST_RUNNER, NEXTEST_RUN } from './verdict.js';
 
 /**
@@ -182,7 +183,7 @@ export function runnerDemand(
         : kind === 'go-build'
           ? inheritedCeiling(inherited.GOMAXPROCS, configured?.GOMAXPROCS)
           : null;
-  const want = Math.max(1, Math.min(requested, ceiling ?? requested));
+  const want = clamp_positive(Math.max(0, Math.floor(requested)), ceiling ?? 0);
   const concurrency = readConcurrencyCeilings(inherited, configured);
   switch (kind) {
     case 'cargo':
@@ -367,7 +368,7 @@ export function sizeRunner(
   tokens: number,
   gated = false,
 ): { command: string; env: Record<string, string> } {
-  const runnerCount = Math.min(tokens, demand.want);
+  const runnerCount = size_grant(demand.want, tokens, 0, false);
   const count = String(runnerCount);
   const held = String(tokens);
   switch (demand.kind) {
@@ -384,8 +385,8 @@ export function sizeRunner(
         command,
         env: {
           [CPU_TOKENS_ENV]: held,
-          RUST_TEST_THREADS: String(Math.min(runnerCount, rust ?? runnerCount)),
-          NEXTEST_TEST_THREADS: String(Math.min(runnerCount, nextest ?? runnerCount)),
+          RUST_TEST_THREADS: String(cap_ceiling(runnerCount, rust ?? 0)),
+          NEXTEST_TEST_THREADS: String(cap_ceiling(runnerCount, nextest ?? 0)),
         },
       };
     }
@@ -396,11 +397,11 @@ export function sizeRunner(
         command,
         env: {
           [CPU_TOKENS_ENV]: held,
-          RUST_TEST_THREADS: String(Math.min(tokens, rust ?? tokens)),
-          NEXTEST_TEST_THREADS: String(Math.min(tokens, nextest ?? tokens)),
-          GOMAXPROCS: String(Math.min(tokens, concurrency?.go ?? tokens)),
-          RAYON_NUM_THREADS: String(Math.min(tokens, concurrency?.rayon ?? tokens)),
-          TOKIO_WORKER_THREADS: String(Math.min(tokens, concurrency?.tokio ?? tokens)),
+          RUST_TEST_THREADS: String(cap_ceiling(tokens, rust ?? 0)),
+          NEXTEST_TEST_THREADS: String(cap_ceiling(tokens, nextest ?? 0)),
+          GOMAXPROCS: String(cap_ceiling(tokens, concurrency?.go ?? 0)),
+          RAYON_NUM_THREADS: String(cap_ceiling(tokens, concurrency?.rayon ?? 0)),
+          TOKIO_WORKER_THREADS: String(cap_ceiling(tokens, concurrency?.tokio ?? 0)),
         },
       };
     }
@@ -499,9 +500,8 @@ export function sizeRunnerToGrant(demand: ReservedDemand, command: string, gated
 
 /** A configured value may lower an inherited ceiling, never raise it. */
 function inheritedCeiling(inherited: string | undefined, configured: string | undefined): number | null {
-  const left = parseInheritedTokens(inherited);
-  const right = parseInheritedTokens(configured);
-  return left === null ? right : right === null ? left : Math.min(left, right);
+  const combined = combine_ceilings(parseInheritedTokens(inherited) ?? 0, parseInheritedTokens(configured) ?? 0);
+  return combined === 0 ? null : combined;
 }
 
 /**

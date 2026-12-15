@@ -1,3 +1,5 @@
+import { killed_from_outside } from './schedule-kernel.js';
+
 /**
  * A run again after the kernel killed the command for memory (specs/cowshed/05_gateway.md, "Host scheduling"). Only
  * when a pool lent the run its tokens and a SIGKILL that no bound of this executor and no signal it sent caused ended
@@ -34,7 +36,12 @@ export interface Ending {
  * it: a bound's own force-kill ends in 137 too, and is why `sentSignal` is read first.
  */
 export function killedFromOutside(ending: Ending): boolean {
-  return !ending.sentSignal && !ending.bounded && (ending.exitSignal === 'SIGKILL' || ending.code === 137);
+  return killed_from_outside(
+    ending.sentSignal,
+    ending.bounded,
+    ending.exitSignal === 'SIGKILL',
+    Math.max(0, Math.floor(ending.code)),
+  );
 }
 
 /**

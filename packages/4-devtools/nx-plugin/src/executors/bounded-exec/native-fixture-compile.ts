@@ -9,14 +9,9 @@ import { readRunMemory } from './host-memory.js';
 import { FIXTURE_DIRECTORY_ENV, FIXTURE_STORE_ENV } from './native-test.js';
 import { askParentPool, describeGrant } from './parent-grant.js';
 import type { InheritedCpuPool } from './pool-environment.js';
+import { compile_budget } from './schedule-kernel.js';
 
-const GIB = 1024 * 1024 * 1024;
-/** Memory budget per concurrent rustc job during singleflight native-test compilation (8 GiB/job). */
-const BYTES_PER_COMPILE_JOB = 8 * GIB;
-/** Upper cap on the memory charge reserved for a singleflight crate compilation. */
-const MAX_COMPILE_CHARGE_BYTES = 20 * GIB;
-/** Share of run memory charged to a crate compilation (keeps two heavy crates from stacking on 32 GiB). */
-const COMPILE_MEMORY_SHARE = 0.6;
+const MIB = 1024 * 1024;
 const LOCK_POLL_MS = 250;
 
 export interface CompileBudget {
@@ -25,19 +20,17 @@ export interface CompileBudget {
 }
 
 /**
- * Size a singleflight Rust crate test compilation to both available cores and container memory so
- * large crates (`cowshed-core`, ~9 GiB RSS per lib-test rustc) compile cleanly without OOM-killing
- * a 32 GiB CI container while scaling up on larger hosts.
+ * Size a sharded Rust crate's singleflight compilation via the proven `compile_budget` kernel
+ * (4096 MiB/job = 8 jobs on 32 GiB, 52% memory share capped at 18 GiB so two heavy sharded crates
+ * never stack while small unsharded crates and Bun shards fit beside it).
  */
 export function nativeCompileBudget(cores: number, runMemoryBytes: number | null): CompileBudget {
-  const safeCores = Math.max(1, cores);
-  if (runMemoryBytes === null || !Number.isFinite(runMemoryBytes) || runMemoryBytes <= 0) {
-    return { want: Math.min(safeCores, 4), charge: null };
-  }
-  const byMemory = Math.max(1, Math.floor(runMemoryBytes / BYTES_PER_COMPILE_JOB));
-  const want = Math.max(1, Math.min(safeCores, byMemory));
-  const charge = Math.min(Math.floor(runMemoryBytes * COMPILE_MEMORY_SHARE), MAX_COMPILE_CHARGE_BYTES);
-  return { want, charge: charge > 0 ? charge : null };
+  const memMib =
+    runMemoryBytes === null || !Number.isFinite(runMemoryBytes) || runMemoryBytes <= 0
+      ? 0
+      : Math.floor(runMemoryBytes / MIB);
+  const budget = compile_budget(Math.max(1, Math.floor(cores)), memMib);
+  return { want: budget.want, charge: budget.charge_mib > 0 ? budget.charge_mib * MIB : null };
 }
 
 export interface PrecompileNativeTestOptions {

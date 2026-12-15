@@ -9,6 +9,7 @@ import { readRunMemory, type RunMemory, type RunMemoryReading, RunMemoryUnreadab
 import { mbxPool } from './mbx-pool.js';
 import { readInheritedCpuPool } from './pool-environment.js';
 import { CPU_TOKENS_ENV, parseInheritedTokens } from './runner-sizing.js';
+import { cap_ceiling, combine_ceilings } from './schedule-kernel.js';
 
 /**
  * The CPU pool of an Nx run (specs/cowshed/05_gateway.md, "Host scheduling", "Parallelism inside a job", "Every Nx run
@@ -69,20 +70,18 @@ export const NIX_BUILD_CORES_ENV = 'NIX_BUILD_CORES';
 
 /** Explicit environment core ceiling (`BOUNDED_EXEC_CPU_TOKENS` / `NIX_BUILD_CORES`), or `null` when unconstrained. */
 export function runPoolCeiling(env: Readonly<NodeJS.ProcessEnv>): number | null {
-  let ceiling: number | null = null;
-  const inherited = parseInheritedTokens(env[CPU_TOKENS_ENV]);
-  if (inherited !== null) ceiling = inherited;
-  const nixCores = parseInheritedTokens(env[NIX_BUILD_CORES_ENV]);
-  if (nixCores !== null) ceiling = ceiling === null ? nixCores : Math.min(ceiling, nixCores);
-  return ceiling;
+  const combined = combine_ceilings(
+    parseInheritedTokens(env[CPU_TOKENS_ENV]) ?? 0,
+    parseInheritedTokens(env[NIX_BUILD_CORES_ENV]) ?? 0,
+  );
+  return combined === 0 ? null : combined;
 }
 
 export function runPoolTokens(env: Readonly<NodeJS.ProcessEnv>, cores: number): number | null {
   if (readInheritedCpuPool(env) !== null || mbxPool(env) !== null) {
     return null;
   }
-  const ceiling = runPoolCeiling(env);
-  return ceiling === null ? cores : Math.min(cores, ceiling);
+  return cap_ceiling(Math.max(1, Math.floor(cores)), runPoolCeiling(env) ?? 0);
 }
 
 /**

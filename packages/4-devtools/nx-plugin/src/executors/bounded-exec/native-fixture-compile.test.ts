@@ -9,21 +9,22 @@ import { readInheritedCpuPool } from './pool-environment.js';
 const GIB = 1024 * 1024 * 1024;
 
 describe('native-fixture-compile singleflight precompilation', () => {
-  it('bounds compile parallelism and memory charge to fit container memory', () => {
-    // 32 GiB container with 18 vCPUs: 4 rustc jobs, 19.2 GiB charge so two heavy crates do not stack.
+  it('bounds compile parallelism and memory charge to fit container memory via the proven kernel', () => {
+    const MIB = 1024 * 1024;
+    // 32 GiB container with 18 vCPUs: 8 rustc jobs, 52% charge (~16.64 GiB) so two heavy sharded crates do not stack.
     expect(nativeCompileBudget(18, 32 * GIB)).toEqual({
-      want: 4,
-      charge: Math.floor(32 * GIB * 0.6),
+      want: 8,
+      charge: Math.floor((32 * 1024 * 52) / 100) * MIB,
     });
-    // 128 GiB workstation with 32 cores: 16 rustc jobs, 20 GiB cap.
+    // 128 GiB workstation with 32 cores: 32 rustc jobs, 18 GiB cap.
     expect(nativeCompileBudget(32, 128 * GIB)).toEqual({
-      want: 16,
-      charge: 20 * GIB,
+      want: 32,
+      charge: 18 * GIB,
     });
     // Narrow core count still caps jobs below memory-derived parallelism.
     expect(nativeCompileBudget(2, 32 * GIB)).toEqual({
       want: 2,
-      charge: Math.floor(32 * GIB * 0.6),
+      charge: Math.floor((32 * 1024 * 52) / 100) * MIB,
     });
   });
 

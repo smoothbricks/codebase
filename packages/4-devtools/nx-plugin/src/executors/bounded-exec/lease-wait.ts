@@ -1,4 +1,5 @@
 import type { tags } from 'typia';
+import { lease_look_at, lease_remaining_ms } from './schedule-kernel.js';
 
 /** Peer wait classes from specs/cowshed/05_gateway.md, "Deadlines". */
 export const CONTROL_MS = 5_000;
@@ -90,8 +91,8 @@ export class CpuLeaseWait {
    */
   look(): void {
     const now = this.now();
-    if (this.state.kind === 'waiting' && now - this.looked > HEARTBEAT_SILENCE_MS + HEARTBEAT_MS) {
-      this.state = { ...this.state, at: Math.max(this.state.at, now - HEARTBEAT_SILENCE_MS + HEARTBEAT_MS) };
+    if (this.state.kind === 'waiting') {
+      this.state = { ...this.state, at: lease_look_at(this.state.at, now, this.looked) };
     }
     this.looked = now;
   }
@@ -99,7 +100,7 @@ export class CpuLeaseWait {
   /** Milliseconds until the current phase's bound, clipped at zero. */
   remainingMs(): number {
     const due = this.state.kind === 'sending' ? this.started + CONTROL_MS : this.state.at + HEARTBEAT_SILENCE_MS;
-    return Math.max(0, due - this.now());
+    return lease_remaining_ms(due, this.now());
   }
 
   /** No total queue age exists: an advancing heartbeat keeps the wait alive indefinitely. */

@@ -54,6 +54,26 @@
       "import": "./dist/executors/bounded-exec/verdict.js",
       "default": "./dist/executors/bounded-exec/verdict.js"
     },
+    "./schedule-kernel": {
+      "scriptc": "./src/executors/bounded-exec/schedule-kernel.ts",
+      "types": "./dist/executors/bounded-exec/schedule-kernel.d.ts",
+      "development": "./src/executors/bounded-exec/schedule-kernel.ts",
+      "import": "./dist/executors/bounded-exec/schedule-kernel.js",
+      "default": "./dist/executors/bounded-exec/schedule-kernel.js"
+    },
+    "./host-cores": {
+      "scriptc": "./src/executors/bounded-exec/host-cores.ts",
+      "types": "./dist/executors/bounded-exec/host-cores.d.ts",
+      "development": "./src/executors/bounded-exec/host-cores.ts",
+      "import": "./dist/executors/bounded-exec/host-cores.js",
+      "default": "./dist/executors/bounded-exec/host-cores.js"
+    },
+    "./host-memory": {
+      "types": "./dist/executors/bounded-exec/host-memory.d.ts",
+      "development": "./src/executors/bounded-exec/host-memory.ts",
+      "import": "./dist/executors/bounded-exec/host-memory.js",
+      "default": "./dist/executors/bounded-exec/host-memory.js"
+    },
     "./build-state-output-policy": {
       "types": "./dist/build-state-output-policy.d.ts",
       "development": "./src/build-state-output-policy.ts",
@@ -697,6 +717,18 @@
           },
           {
             "env": "SMOO_TYPECHECK_TSC"
+          },
+          "{projectRoot}/tsconfig.json",
+          "{workspaceRoot}/packages/3-compiler/lmao-ttsc/package.json",
+          "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin.cjs",
+          "{workspaceRoot}/packages/3-compiler/lmao-ttsc/plugin/**/*",
+          "{workspaceRoot}/packages/3-compiler/ttsc-lint-anti-slop/package.json",
+          "{workspaceRoot}/packages/3-compiler/ttsc-lint-anti-slop/plugin.cjs",
+          "{workspaceRoot}/packages/3-compiler/ttsc-lint-anti-slop/plugin/**/*",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/4-devtools/nx-plugin"
+            ]
           }
         ],
         "outputs": [
@@ -731,6 +763,14 @@
           },
           {
             "env": "SMOO_TYPECHECK_TSC"
+          },
+          "{workspaceRoot}/packages/3-compiler/ttsc-lint-anti-slop/package.json",
+          "{workspaceRoot}/packages/3-compiler/ttsc-lint-anti-slop/plugin.cjs",
+          "{workspaceRoot}/packages/3-compiler/ttsc-lint-anti-slop/plugin/**/*",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/4-devtools/nx-plugin"
+            ]
           }
         ],
         "outputs": [
@@ -763,6 +803,14 @@
           },
           {
             "env": "SMOO_TYPECHECK_TSC"
+          },
+          "{workspaceRoot}/packages/3-compiler/ttsc-lint-anti-slop/package.json",
+          "{workspaceRoot}/packages/3-compiler/ttsc-lint-anti-slop/plugin.cjs",
+          "{workspaceRoot}/packages/3-compiler/ttsc-lint-anti-slop/plugin/**/*",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/4-devtools/nx-plugin"
+            ]
           }
         ],
         "outputs": [
@@ -795,6 +843,14 @@
           },
           {
             "env": "SMOO_TYPECHECK_TSC"
+          },
+          "{workspaceRoot}/packages/3-compiler/ttsc-lint-anti-slop/package.json",
+          "{workspaceRoot}/packages/3-compiler/ttsc-lint-anti-slop/plugin.cjs",
+          "{workspaceRoot}/packages/3-compiler/ttsc-lint-anti-slop/plugin/**/*",
+          {
+            "externalDependencies": [
+              "bun-lock:packages/4-devtools/nx-plugin"
+            ]
           }
         ],
         "outputs": [
