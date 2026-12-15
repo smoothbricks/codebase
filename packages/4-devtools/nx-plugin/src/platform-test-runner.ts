@@ -69,6 +69,14 @@ export interface PlatformTsTestEntry {
   readonly killAfterMs?: number;
 }
 
+export interface PlatformGoTestManifestEntry {
+  readonly project: string;
+  readonly target: string;
+  /** Path to `go-tests.json` manifest written by `smoo-nx-go-test-build`, relative to workspace root. */
+  readonly manifestPath: string;
+  readonly timeoutMs?: number;
+}
+
 export interface PlatformBinaryCheckEntry {
   /** Binary path relative to workspace root. */
   readonly path: string;
@@ -85,6 +93,7 @@ export interface PlatformTestManifest {
   readonly targetFormat: TargetBinaryFormat;
   readonly sourceSha?: string;
   readonly nextestArchives: readonly PlatformNextestArchiveEntry[];
+  readonly goTestManifests?: readonly PlatformGoTestManifestEntry[];
   readonly tsTests: readonly PlatformTsTestEntry[];
   readonly binaryChecks: readonly PlatformBinaryCheckEntry[];
 }
@@ -115,6 +124,12 @@ export interface PlanPlatformTestManifestInput {
     readonly toolConfigPath?: string;
     readonly extraArgs?: readonly string[];
   }[];
+  /** Optional relative paths to cross-built Go test manifests (`go-tests.json`) to include. */
+  readonly goTestManifests?: readonly {
+    readonly project: string;
+    readonly target?: string;
+    readonly manifestPath: string;
+  }[];
   /**
    * Optional workspace-relative directories holding materialized platform outputs
    * (e.g. `packages/cowshed/dist/bin/darwin-arm64`) to scan for binary checks.
@@ -123,7 +138,7 @@ export interface PlanPlatformTestManifestInput {
 }
 
 export interface PlatformTestItemVerdict {
-  readonly kind: 'binary-check' | 'nextest-archive' | 'ts-test';
+  readonly kind: 'binary-check' | 'nextest-archive' | 'go-test' | 'ts-test';
   readonly id: string;
   readonly ok: boolean;
   readonly durationMs: number;
@@ -154,9 +169,20 @@ export interface RunPlatformTestManifestOptions {
   readonly verdictPath?: string;
   /** Suppress streaming child stdout/stderr (default false). */
   readonly quiet?: boolean;
+  /**
+   * Allow a manifest carrying binary checks with zero executable tests to pass (default false).
+   * Failing closed prevents native verification legs from silently degrading to Mach-O header checks.
+   */
+  readonly allowBinaryChecksOnly?: boolean;
 }
 
-const PLATFORM_TS_TEST_TARGETS = new Set(['napi-test', 'launcher-test', 'cache-advisor-test']);
+const PLATFORM_TS_TEST_TARGETS = new Set([
+  'napi-test',
+  'launcher-test',
+  'cache-advisor-test',
+  'native-test',
+  'test-native',
+]);
 const EXCLUDED_TS_TEST_PREFIXES = ['cargo-', 'typecheck', 'lint', 'host-', 'build', 'napi-arm64', 'napi-x64'];
 
 export function parseTargetTripleMeta(triple: string): {
@@ -256,8 +282,11 @@ function usesCompilerPreload(workspaceRoot: string, cwd: string, command: string
       : path.join(absCwd, 'bunfig.toml');
   if (configPath === null || !existsSync(configPath)) return false;
   try {
-    const text = readFileSync(configPath, 'utf8');
-    return COMPILER_PRELOAD_SPECIFIERS.some((spec) => text.includes(spec));
+    const uncommented = readFileSync(configPath, 'utf8')
+      .split(/\r?\n/)
+      .map((line) => line.replace(/#.*$/, ''))
+      .join('\n');
+    return COMPILER_PRELOAD_SPECIFIERS.some((spec) => uncommented.includes(spec));
   } catch {
     return false;
   }
@@ -274,7 +303,7 @@ function shouldIncludeTsTestTarget(targetName: string, target: MinimalProjectTar
   if (PLATFORM_TS_TEST_TARGETS.has(targetName)) {
     return true;
   }
-  return targetName.endsWith('-test') || targetName === 'test';
+  return targetName.endsWith('-test') || targetName.startsWith('test-native') || targetName === 'test';
 }
 
 function collectPlatformBinaries(
@@ -327,8 +356,7 @@ function collectPlatformBinaries(
 
 export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): PlatformTestManifest {
   const { arch, format, dirName } = parseTargetTripleMeta(input.targetTriple);
-  const selectedSet =
-    input.selectedProjects !== undefined && input.selectedProjects.length > 0 ? new Set(input.selectedProjects) : null;
+  const selectedSet = input.selectedProjects !== undefined ? new Set(input.selectedProjects) : null;
 
   const projectNames = Object.keys(input.projects)
     .filter((name) => selectedSet === null || selectedSet.has(name))
@@ -336,18 +364,23 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
 
   const nextestArchives: PlatformNextestArchiveEntry[] = [];
   const seenArchives = new Set<string>();
+  const defaultToolConfig = 'packages/4-devtools/nx-plugin/nextest.toml';
+  const resolvedDefaultToolConfig = existsSync(path.resolve(input.workspaceRoot, defaultToolConfig))
+    ? defaultToolConfig
+    : undefined;
 
   if (input.nextestArchives !== undefined) {
     for (const item of input.nextestArchives) {
       const rel = item.archivePath.split('\\').join('/');
       if (seenArchives.has(rel)) continue;
       seenArchives.add(rel);
+      const toolConfigPath = item.toolConfigPath ?? resolvedDefaultToolConfig;
       nextestArchives.push({
         project: item.project,
         target: item.target ?? `cargo-cross-test-${input.targetTriple}`,
         archivePath: rel,
         cwd: item.cwd ?? '.',
-        ...(item.toolConfigPath === undefined ? {} : { toolConfigPath: item.toolConfigPath }),
+        ...(toolConfigPath === undefined ? {} : { toolConfigPath }),
         ...(item.extraArgs === undefined ? {} : { extraArgs: [...item.extraArgs] }),
       });
     }
@@ -360,6 +393,7 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
         target: `cargo-cross-test-${input.targetTriple}`,
         archivePath: defaultArchive,
         cwd: '.',
+        ...(resolvedDefaultToolConfig === undefined ? {} : { toolConfigPath: resolvedDefaultToolConfig }),
       });
     }
     for (const projectName of projectNames) {
@@ -373,6 +407,37 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
           target: `cargo-cross-test-${input.targetTriple}`,
           archivePath: projArchive,
           cwd: node.root || '.',
+          ...(resolvedDefaultToolConfig === undefined ? {} : { toolConfigPath: resolvedDefaultToolConfig }),
+        });
+      }
+    }
+  }
+
+  const goTestManifests: PlatformGoTestManifestEntry[] = [];
+  const seenGoManifests = new Set<string>();
+  if (input.goTestManifests !== undefined) {
+    for (const item of input.goTestManifests) {
+      const rel = item.manifestPath.split('\\').join('/');
+      if (seenGoManifests.has(rel)) continue;
+      seenGoManifests.add(rel);
+      goTestManifests.push({
+        project: item.project,
+        target: item.target ?? `go-cross-test-${input.targetTriple}`,
+        manifestPath: rel,
+      });
+    }
+  } else {
+    const defaultGoManifest = `.cache/go-tests-${input.targetTriple}/go-tests.json`;
+    for (const projectName of Object.keys(input.projects).sort()) {
+      const node = input.projects[projectName];
+      if (node === undefined) continue;
+      const rel = path.posix.join(node.root || '.', defaultGoManifest).replace(/^\.\//, '');
+      if (!seenGoManifests.has(rel) && existsSync(path.resolve(input.workspaceRoot, rel))) {
+        seenGoManifests.add(rel);
+        goTestManifests.push({
+          project: projectName,
+          target: `go-cross-test-${input.targetTriple}`,
+          manifestPath: rel,
         });
       }
     }
@@ -432,6 +497,7 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
     targetFormat: format,
     ...(input.sourceSha === undefined ? {} : { sourceSha: input.sourceSha }),
     nextestArchives,
+    ...(goTestManifests.length === 0 ? {} : { goTestManifests }),
     tsTests,
     binaryChecks,
   };
@@ -738,9 +804,26 @@ export async function runPlatformTestManifest(
         continue;
       }
       const cwd = path.resolve(options.workspaceRoot, archive.cwd);
+      if (hostPlatform === 'darwin') {
+        await prepareDarwinNextestRuntime(
+          options.workspaceRoot,
+          absArchive,
+          manifest.targetTriple,
+          baseEnv,
+          quiet,
+          log,
+        );
+      }
+      const nextestConfigPath = path.join(cwd, '.config/nextest.toml');
+      const hasRuntimeOnlyProfile =
+        existsSync(nextestConfigPath) && readFileSync(nextestConfigPath, 'utf8').includes('[profile.runtime-only]');
+      const cargoOnPath = await isCommandAvailable('cargo', cwd, baseEnv);
+      const useRuntimeOnlyProfile =
+        hasRuntimeOnlyProfile && !cargoOnPath && !(archive.extraArgs ?? []).includes('--profile');
       const args = [
         'nextest',
         'run',
+        ...(useRuntimeOnlyProfile ? ['--profile', 'runtime-only'] : []),
         '--archive-file',
         absArchive,
         '--workspace-remap',
@@ -770,6 +853,27 @@ export async function runPlatformTestManifest(
         ...(res.exitCode === 0 ? {} : { detail: `cargo-nextest exited with ${String(res.exitCode)}` }),
       });
       if (res.exitCode !== 0 && failFast) break;
+    }
+  }
+
+  if (shouldContinue()) {
+    for (const goEntry of manifest.goTestManifests ?? []) {
+      const id = `${goEntry.project}:${goEntry.target}`;
+      if (!canExecuteNative) {
+        items.push({
+          kind: 'go-test',
+          id,
+          ok: true,
+          skipped: true,
+          durationMs: 0,
+          exitCode: 0,
+          detail: `skipped native execution on ${hostPlatform}/${hostArch} for ${manifest.targetTriple}`,
+        });
+        continue;
+      }
+      const verdict = await runGoTestManifestEntry(goEntry, options.workspaceRoot, baseEnv, quiet, log);
+      items.push(verdict);
+      if (!verdict.ok && failFast) break;
     }
   }
 
@@ -819,6 +923,24 @@ export async function runPlatformTestManifest(
       });
       if (res.exitCode !== 0 && failFast) break;
     }
+  }
+
+  const executableTestCount =
+    manifest.nextestArchives.length + (manifest.goTestManifests?.length ?? 0) + manifest.tsTests.length;
+  if (
+    canExecuteNative &&
+    manifest.binaryChecks.length > 0 &&
+    executableTestCount === 0 &&
+    options.allowBinaryChecksOnly !== true
+  ) {
+    items.push({
+      kind: 'binary-check',
+      id: 'platform-test-coverage',
+      ok: false,
+      durationMs: 0,
+      exitCode: 1,
+      detail: `refusing binary-check-only verification: ${String(manifest.binaryChecks.length)} binary check(s) planned with 0 executable tests`,
+    });
   }
 
   const verdict: PlatformTestVerdict = {
@@ -943,4 +1065,154 @@ set -euo pipefail
 MANIFEST="\${1:-${manifestRelativePath}}"
 exec bun node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js run --manifest "$MANIFEST" "\${@:2}"
 `;
+}
+
+interface PrebuiltGoTestsManifest {
+  readonly version: 1;
+  readonly tests: readonly {
+    readonly binary: string;
+    readonly dir: string;
+    readonly importPath: string;
+  }[];
+}
+
+const validatePrebuiltGoTestsManifest = typia.createValidate<PrebuiltGoTestsManifest>();
+
+async function isCommandAvailable(command: string, cwd: string, env: NodeJS.ProcessEnv): Promise<boolean> {
+  const res = await execCommand('sh', ['-c', `command -v "$1" >/dev/null 2>&1`, '_', command], {
+    cwd,
+    env,
+    captureOutput: true,
+    quiet: true,
+    timeoutMs: 5_000,
+  });
+  return res.exitCode === 0;
+}
+
+async function prepareDarwinNextestRuntime(
+  workspaceRoot: string,
+  absArchive: string,
+  targetTriple: string,
+  env: NodeJS.ProcessEnv,
+  quiet: boolean,
+  log: (msg: string) => void,
+): Promise<void> {
+  const apfsRootScript = path.join(workspaceRoot, 'packages/6-platform/cowshed/scripts/apfs-test-root.ts');
+  if (existsSync(apfsRootScript)) {
+    log('[platform-test-runner] provisioning Darwin APFS test root');
+    await execCommand('bun', [apfsRootScript], {
+      cwd: path.dirname(path.dirname(apfsRootScript)),
+      env,
+      captureOutput: false,
+      quiet,
+      timeoutMs: 60_000,
+    });
+  }
+  const sweepMember = `target/${targetTriple}/debug/cowshed-test-sweep`;
+  const sweepDest = path.join(workspaceRoot, 'packages/6-platform/cowshed/.cache/apfs-test-sweep/cowshed-test-sweep');
+  if (!existsSync(sweepDest)) {
+    const check = await execCommand('tar', ['-tf', absArchive, sweepMember], {
+      cwd: workspaceRoot,
+      env,
+      captureOutput: true,
+      quiet: true,
+      timeoutMs: 30_000,
+    });
+    if (check.exitCode === 0) {
+      mkdirSync(path.dirname(sweepDest), { recursive: true });
+      const extracted = await execCommand(
+        'sh',
+        ['-c', 'tar -xOf "$1" "$2" > "$3" && chmod 0755 "$3"', '_', absArchive, sweepMember, sweepDest],
+        { cwd: workspaceRoot, env, captureOutput: true, quiet: true, timeoutMs: 30_000 },
+      );
+      if (extracted.exitCode === 0) {
+        log(`[platform-test-runner] extracted ${sweepMember} -> ${path.relative(workspaceRoot, sweepDest)}`);
+      }
+    }
+  }
+}
+
+async function runGoTestManifestEntry(
+  entry: PlatformGoTestManifestEntry,
+  workspaceRoot: string,
+  env: NodeJS.ProcessEnv,
+  quiet: boolean,
+  log: (msg: string) => void,
+): Promise<PlatformTestItemVerdict> {
+  const start = Date.now();
+  const id = `${entry.project}:${entry.target}`;
+  const absManifest = path.resolve(workspaceRoot, entry.manifestPath);
+  if (!existsSync(absManifest)) {
+    return {
+      kind: 'go-test',
+      id,
+      ok: false,
+      durationMs: Date.now() - start,
+      exitCode: 1,
+      detail: `missing Go test manifest: ${entry.manifestPath}`,
+    };
+  }
+  const raw: unknown = JSON.parse(readFileSync(absManifest, 'utf8'));
+  const checked = validatePrebuiltGoTestsManifest(raw);
+  if (!checked.success) {
+    return {
+      kind: 'go-test',
+      id,
+      ok: false,
+      durationMs: Date.now() - start,
+      exitCode: 1,
+      detail: `invalid Go test manifest ${entry.manifestPath}`,
+    };
+  }
+  const baseDir = path.dirname(absManifest);
+  if (checked.data.tests.length === 0) {
+    return {
+      kind: 'go-test',
+      id,
+      ok: false,
+      durationMs: Date.now() - start,
+      exitCode: 1,
+      detail: `Go test manifest ${entry.manifestPath} lists 0 test binaries`,
+    };
+  }
+  for (const testBin of checked.data.tests) {
+    const absBin = path.resolve(baseDir, testBin.binary);
+    const absDir = path.resolve(baseDir, testBin.dir);
+    if (!existsSync(absBin)) {
+      return {
+        kind: 'go-test',
+        id,
+        ok: false,
+        durationMs: Date.now() - start,
+        exitCode: 1,
+        detail: `missing Go test binary: ${absBin}`,
+      };
+    }
+    chmodSync(absBin, 0o755);
+    log(`[platform-test-runner] go-test ${id} (${testBin.importPath})`);
+    const res = await execCommand(absBin, ['-test.v', '-test.timeout=10m'], {
+      cwd: absDir,
+      env,
+      captureOutput: false,
+      quiet,
+      timeoutMs: entry.timeoutMs ?? 600_000,
+    });
+    if (res.exitCode !== 0) {
+      return {
+        kind: 'go-test',
+        id,
+        ok: false,
+        durationMs: Date.now() - start,
+        exitCode: res.exitCode,
+        detail: `Go test binary ${testBin.importPath} exited with ${String(res.exitCode)}`,
+      };
+    }
+  }
+  return {
+    kind: 'go-test',
+    id,
+    ok: true,
+    durationMs: Date.now() - start,
+    exitCode: 0,
+  };
 }

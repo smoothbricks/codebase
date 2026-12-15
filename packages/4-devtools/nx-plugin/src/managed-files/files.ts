@@ -12,7 +12,12 @@ import type {
   PackageSmooGithubEnvironments,
   PackageSourceCheckoutConfig,
 } from '../workspace-manifest.js';
-import { type CiCrossTestArchive, privateNpmReadTokenJobEnv, renderCiWorkflowYaml } from './ci-workflow.js';
+import {
+  type CiCrossTestArchive,
+  type CiGoCrossTestManifest,
+  privateNpmReadTokenJobEnv,
+  renderCiWorkflowYaml,
+} from './ci-workflow.js';
 import { renderRunsOnLine } from './github-runs-on.js';
 import { renderNixBinaryCacheScript } from './nix-binary-cache.js';
 import { renderPrPreviewCleanupWorkflowYaml, renderPrStageSweepWorkflowYaml } from './pr-preview-cleanup-workflow.js';
@@ -76,6 +81,8 @@ export interface ManagedFileContext {
    * none, which renders a CI workflow with no cross steps and no macOS job.
    */
   crossTestArchives: CiCrossTestArchive[];
+  /** Cross-built Go test manifests discovered from `go-cross-test-build-<triple>` targets. */
+  goCrossTestManifests?: readonly CiGoCrossTestManifest[];
 }
 
 /** Temporary upstream compiler repairs distributed to smoo-managed Bun workspaces. */
@@ -422,6 +429,7 @@ function getManagedContent(file: ManagedFileDescriptor, context: ManagedFileCont
         e2eSecrets: context.ciE2eSecrets,
         productionOnPush: context.hasProductionPushDeployTargets,
         crossTestArchives: context.crossTestArchives,
+        goCrossTestManifests: context.goCrossTestManifests,
         platformTargetGlobs: context.platformTargetGlobs,
         macosRunsOn: context.macosRunsOn,
         platformProducer: context.platformProducer,
@@ -447,6 +455,8 @@ function getManagedContent(file: ManagedFileDescriptor, context: ManagedFileCont
         remoteCache: context.remoteCache,
         mbxRemote: context.mbxRemote,
         deploySecrets: context.ciDeploySecrets,
+        crossTestArchives: context.crossTestArchives,
+        goCrossTestManifests: context.goCrossTestManifests,
       });
     }
     if (file.source === 'pr-preview-cleanup-workflow' || file.source === 'pr-stage-sweep-workflow') {

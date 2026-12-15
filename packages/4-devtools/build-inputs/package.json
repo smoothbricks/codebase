@@ -48,6 +48,34 @@
           "cwd": "{projectRoot}",
           "idleTimeoutMs": 180000,
           "killAfterMs": 10000
+        },
+        "dependsOn": [
+          "...",
+          "native-test"
+        ]
+      },
+      "native-test": {
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
+        "cache": true,
+        "inputs": [
+          "...",
+          "default",
+          "^dependencyDefault",
+          "bunToolchain",
+          {
+            "dependentTasksOutputFiles": "**/*",
+            "transitive": true
+          }
+        ],
+        "dependsOn": [
+          "...",
+          "build"
+        ],
+        "options": {
+          "command": "bun test --config=/dev/null --timeout=0 ./src/__tests__/native-cli.differential.ts",
+          "cwd": "{projectRoot}",
+          "idleTimeoutMs": 180000,
+          "killAfterMs": 10000
         }
       }
     },

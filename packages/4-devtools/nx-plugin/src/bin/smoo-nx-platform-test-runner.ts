@@ -117,7 +117,9 @@ function discoverWorkspaceProjects(
       const hasNativeTarget =
         parsed.napi !== undefined ||
         parsed.scriptc !== undefined ||
-        Object.keys(targets).some((name) => name.endsWith('-macos') || name.endsWith('-darwin'));
+        Object.keys(targets).some(
+          (name) => name.endsWith('-macos') || name.endsWith('-darwin') || name.startsWith('go-cross-test-build-'),
+        );
       if (hasNativeTarget) {
         nativeProjects.push(projectName);
       }
@@ -158,14 +160,14 @@ async function main(): Promise<void> {
       console.error('smoo-nx-platform-test-runner plan: --target <triple> is required');
       process.exit(2);
     }
+    const projectsFlagPresent = rest.includes('--projects');
     const projectsRaw = readArg(rest, '--projects');
-    const selectedProjects =
-      projectsRaw === undefined || projectsRaw.trim().length === 0
-        ? undefined
-        : projectsRaw
-            .split(',')
-            .map((p) => p.trim())
-            .filter((p) => p.length > 0);
+    const selectedProjects = !projectsFlagPresent
+      ? undefined
+      : (projectsRaw ?? '')
+          .split(',')
+          .map((p) => p.trim())
+          .filter((p) => p.length > 0);
     const binaryRootsRaw = readArg(rest, '--binary-roots');
     const binaryRoots =
       binaryRootsRaw === undefined || binaryRootsRaw.trim().length === 0
@@ -179,6 +181,11 @@ async function main(): Promise<void> {
       if (colon <= 0) return { project: '@workspace', archivePath: spec };
       return { project: spec.slice(0, colon), archivePath: spec.slice(colon + 1) };
     });
+    const goTestSpecs = readMultiArg(rest, '--go-tests').map((spec) => {
+      const colon = spec.indexOf(':');
+      if (colon <= 0) return { project: '@workspace', manifestPath: spec };
+      return { project: spec.slice(0, colon), manifestPath: spec.slice(colon + 1) };
+    });
 
     const { projects, nativeProjects } = discoverWorkspaceProjects(workspaceRoot, readArg(rest, '--graph'));
     const effectiveProjects =
@@ -190,6 +197,7 @@ async function main(): Promise<void> {
       ...(effectiveProjects === undefined ? {} : { selectedProjects: effectiveProjects }),
       ...(readArg(rest, '--source-sha') === undefined ? {} : { sourceSha: readArg(rest, '--source-sha') }),
       ...(archiveSpecs.length === 0 ? {} : { nextestArchives: archiveSpecs }),
+      ...(goTestSpecs.length === 0 ? {} : { goTestManifests: goTestSpecs }),
       ...(binaryRoots === undefined ? {} : { binaryRoots }),
     });
     writePlatformTestManifest(path.resolve(outputPath), manifest);
@@ -198,7 +206,7 @@ async function main(): Promise<void> {
       stageStandaloneRunner(stageRunnerPath);
     }
     console.log(
-      `planned ${manifest.binaryChecks.length} binary check(s), ${manifest.nextestArchives.length} nextest archive(s), ${manifest.tsTests.length} TS test target(s) -> ${outputPath}`,
+      `planned ${manifest.binaryChecks.length} binary check(s), ${manifest.nextestArchives.length} nextest archive(s), ${manifest.goTestManifests?.length ?? 0} Go test manifest(s), ${manifest.tsTests.length} TS test target(s) -> ${outputPath}`,
     );
     return;
   }
@@ -233,12 +241,14 @@ async function main(): Promise<void> {
     const verdictPath = readArg(rest, '--verdict');
     const failFast = rest.includes('--fail-fast');
     const quiet = rest.includes('--quiet');
+    const allowBinaryChecksOnly = rest.includes('--allow-binary-checks-only');
     const manifest = readPlatformTestManifest(manifestPath);
     const verdict = await runPlatformTestManifest(manifest, {
       workspaceRoot,
       ...(verdictPath === undefined ? {} : { verdictPath: path.resolve(verdictPath) }),
       failFast,
       quiet,
+      allowBinaryChecksOnly,
     });
     const passed = verdict.items.filter((i) => i.ok && !i.skipped).length;
     const skipped = verdict.items.filter((i) => i.skipped).length;

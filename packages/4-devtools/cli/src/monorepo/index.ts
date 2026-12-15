@@ -7,6 +7,7 @@ import {
   applyCargoFeatureUnification,
   validateCargoCachePolicy,
   validateCargoToolchainInputs,
+  validateCrossCompiledTestGating,
 } from './cargo-policy.js';
 import {
   formatCommitMessage,
@@ -234,6 +235,7 @@ export async function checkPolicyFailures(root: string, projectTargets: ProjectT
     validateDevenvReleaseLock(root) +
     validateCargoCachePolicy(root) +
     validateCargoToolchainInputs(root, projectTargets) +
+    validateCrossCompiledTestGating(root, projectTargets) +
     validateArchitecturePolicy(root)
   );
 }

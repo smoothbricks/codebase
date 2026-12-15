@@ -103,15 +103,21 @@ jobs:
         run:
           smoo github-ci nx-run-many --targets build --collect-outputs "${{ runner.temp }}/ci-macos-verify/build" &&
           smoo github-ci nx-run-many --targets "*-arm64-macos" --configuration production --collect-outputs "${{
-          runner.temp }}/ci-macos-verify/macos"
+          runner.temp }}/ci-macos-verify/macos" && smoo github-ci nx-run-many --targets
+          "cargo-cross-test-archive-aarch64-apple-darwin" --collect-outputs "${{ runner.temp
+          }}/ci-macos-verify/cross-tests" && smoo github-ci nx-run-many --targets
+          "go-cross-test-build-aarch64-apple-darwin" --collect-outputs "${{ runner.temp }}/ci-macos-verify/go-tests"
 
       # Step 11
       - name: 📋 Plan macOS verification manifest
         working-directory: .
         run:
           node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target
-          aarch64-apple-darwin --source-sha "${{ github.sha }}" --output "${{ runner.temp
-          }}/ci-macos-verify/platform-test-manifest.json" --stage-runner "${{ runner.temp
+          aarch64-apple-darwin --source-sha "${{ github.sha }}" --archive
+          "@workspace:.cache/nextest/archive-aarch64-apple-darwin.tar.zst" --go-tests
+          "lmao-ttsc:packages/3-compiler/lmao-ttsc/.cache/go-tests-aarch64-apple-darwin/go-tests.json" --go-tests
+          "ttsc-lint-anti-slop:packages/3-compiler/ttsc-lint-anti-slop/.cache/go-tests-aarch64-apple-darwin/go-tests.json"
+          --output "${{ runner.temp }}/ci-macos-verify/platform-test-manifest.json" --stage-runner "${{ runner.temp
           }}/ci-macos-verify/platform-test-runner.mjs"
 
       # Step 12
@@ -234,7 +240,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ -f "${{ runner.temp }}/ci-macos-verify/platform-test-runner.mjs" ] && [ -f "${{ runner.temp }}/ci-macos-verify/platform-test-manifest.json" ]; then
-            node "${{ runner.temp }}/ci-macos-verify/platform-test-runner.mjs" apply --source-sha "${{ github.sha }}" "${{ runner.temp }}/ci-macos-verify/build" "${{ runner.temp }}/ci-macos-verify/macos"
+            node "${{ runner.temp }}/ci-macos-verify/platform-test-runner.mjs" apply --source-sha "${{ github.sha }}" "${{ runner.temp }}/ci-macos-verify/build" "${{ runner.temp }}/ci-macos-verify/macos" "${{ runner.temp }}/ci-macos-verify/cross-tests" "${{ runner.temp }}/ci-macos-verify/go-tests"
           fi
 
       # Step 6

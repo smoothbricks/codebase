@@ -271,3 +271,17 @@ export function cargoCrossTestTripleFromArchiveTarget(targetName: string): strin
     ? targetName.slice(CARGO_CROSS_TEST_ARCHIVE_PREFIX.length)
     : null;
 }
+
+/** The cached Nx target that cross-builds Go `go test -c` binaries + manifest for `triple`. */
+export function goCrossTestBuildTargetName(triple: string): string {
+  return `go-cross-test-build-${triple}`;
+}
+
+const GO_CROSS_TEST_BUILD_PREFIX = goCrossTestBuildTargetName('');
+
+/** Inverse of `goCrossTestBuildTargetName`; null for every other target. */
+export function goCrossTestTripleFromBuildTarget(targetName: string): string | null {
+  return targetName.startsWith(GO_CROSS_TEST_BUILD_PREFIX) && targetName.length > GO_CROSS_TEST_BUILD_PREFIX.length
+    ? targetName.slice(GO_CROSS_TEST_BUILD_PREFIX.length)
+    : null;
+}

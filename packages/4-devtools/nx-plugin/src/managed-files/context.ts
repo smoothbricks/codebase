@@ -1,4 +1,8 @@
-import { cargoCrossTestArchiveFile, cargoCrossTestTripleFromArchiveTarget } from '../cross-check-policy.js';
+import {
+  cargoCrossTestArchiveFile,
+  cargoCrossTestTripleFromArchiveTarget,
+  goCrossTestTripleFromBuildTarget,
+} from '../cross-check-policy.js';
 import { type DeploymentStage, PRODUCTION_PUSH_DEPLOY_TAG, stageDeploysProject } from '../deploy-policy.js';
 import { MACOS_PLATFORM_TARGET_GLOBS, PLATFORM_TARGET_GLOBS } from '../platform-targets.js';
 import {
@@ -9,7 +13,7 @@ import {
   workspacePackagePatterns,
 } from '../workspace-manifest.js';
 import { isPublishablePackage, repositoryInfo } from '../workspace-package-policy.js';
-import type { CiCrossTestArchive } from './ci-workflow.js';
+import type { CiCrossTestArchive, CiGoCrossTestManifest } from './ci-workflow.js';
 import type { ManagedFileContext } from './files.js';
 import { privateNpmWorkflowConfig } from './private-npm-policy.js';
 
@@ -99,6 +103,7 @@ export function deriveManagedFileContext(
       : [],
     privateNpm,
     crossTestArchives: crossTestArchivesForTest(nxProjects),
+    goCrossTestManifests: goCrossTestManifestsForTest(nxProjects),
   };
 }
 
@@ -138,6 +143,33 @@ export function crossTestArchivesForTest(projects: WorkspaceProjects): CiCrossTe
     }
   }
   return archives.sort((left, right) => left.triple.localeCompare(right.triple));
+}
+
+/**
+ * Cross-built Go test manifests discovered from `go-cross-test-build-<triple>`
+ * targets in the resolved Nx project graph.
+ */
+export function goCrossTestManifestsForTest(projects: WorkspaceProjects): CiGoCrossTestManifest[] {
+  const manifests: CiGoCrossTestManifest[] = [];
+  for (const [projectName, project] of Object.entries(projects)) {
+    const projectRoot = project.root;
+    for (const targetName of Object.keys(project.targets ?? {})) {
+      const triple = goCrossTestTripleFromBuildTarget(targetName);
+      if (triple === null) {
+        continue;
+      }
+      const file = `.cache/go-tests-${triple}/go-tests.json`;
+      manifests.push({
+        project: projectName,
+        triple,
+        target: targetName,
+        path: projectRoot === undefined || projectRoot === '.' ? file : `${projectRoot}/${file}`,
+      });
+    }
+  }
+  return manifests.sort((left, right) =>
+    left.triple === right.triple ? left.project.localeCompare(right.project) : left.triple.localeCompare(right.triple),
+  );
 }
 
 /**

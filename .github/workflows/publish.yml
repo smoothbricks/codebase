@@ -177,16 +177,33 @@ jobs:
           runner.temp }}/repair-build-outputs" --repair-linux-targets "*-linux" --github-output "$GITHUB_OUTPUT"
 
       # Step 16
+      - name: 🎯 Build macOS cross-target Rust test archives
+        if: steps.version.outputs.mode != 'none'
+        run:
+          smoo github-ci nx-run-many --targets "cargo-cross-test-archive-aarch64-apple-darwin" --collect-outputs "${{
+          runner.temp }}/macos-platform-outputs/cross-tests"
+
+      # Step 17
+      - name: 🐹 Build macOS cross-target Go test binaries
+        if: steps.version.outputs.mode != 'none'
+        run:
+          smoo github-ci nx-run-many --targets "go-cross-test-build-aarch64-apple-darwin" --collect-outputs "${{
+          runner.temp }}/macos-platform-outputs/go-tests"
+
+      # Step 18
       - name: 📋 Plan macOS platform test manifest
-        if: steps.platform-outputs.outputs.projects != ''
+        if: steps.version.outputs.mode != 'none'
         working-directory: .
         run:
           node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target
           aarch64-apple-darwin --source-sha "${{ github.sha }}" --projects "${{ steps.platform-outputs.outputs.projects
-          }}" --output "${{ runner.temp }}/macos-platform-outputs/platform-test-manifest.json" --stage-runner "${{
+          }}" --archive "@workspace:.cache/nextest/archive-aarch64-apple-darwin.tar.zst" --go-tests
+          "lmao-ttsc:packages/3-compiler/lmao-ttsc/.cache/go-tests-aarch64-apple-darwin/go-tests.json" --go-tests
+          "ttsc-lint-anti-slop:packages/3-compiler/ttsc-lint-anti-slop/.cache/go-tests-aarch64-apple-darwin/go-tests.json"
+          --output "${{ runner.temp }}/macos-platform-outputs/platform-test-manifest.json" --stage-runner "${{
           runner.temp }}/macos-platform-outputs/platform-test-runner.mjs"
 
-      # Step 17
+      # Step 19
       - name: 📎 Upload trace DBs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -199,21 +216,21 @@ jobs:
           retention-days: 14
           include-hidden-files: true
 
-      # Step 18
+      # Step 20
       - name: ✅ Validate monorepo config (${{ steps.version.outputs.mode }})
         if: steps.version.outputs.mode != 'none'
         run: smoo monorepo validate --projects "${{ steps.version.outputs.projects }}" --repairs-pending
 
       # --- Candidate transfer --------------------------------------------------
 
-      # Step 19
+      # Step 21
       - name: 📦 Bundle validated release state
         run:
           mkdir -p "${{ runner.temp }}/publish-release-state" && git bundle create "${{ runner.temp
           }}/publish-release-state/release-state.bundle" HEAD --tags && git rev-parse HEAD > "${{ runner.temp
           }}/publish-release-state/release-head"
 
-      # Step 20
+      # Step 22
       - name: 📤 Upload validated release state
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -223,7 +240,7 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # Step 21
+      # Step 23
       - name: 📤 Upload validated build outputs
         if: steps.version.outputs.mode != 'none'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -234,7 +251,7 @@ jobs:
           retention-days: 1
           include-hidden-files: true
 
-      # Step 22
+      # Step 24
       - name: 📤 Upload supplemental Linux outputs
         if: steps.version.outputs.mode != 'none'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -245,7 +262,7 @@ jobs:
           retention-days: 1
           include-hidden-files: true
 
-      # Step 23
+      # Step 25
       - name: 📤 Upload macOS platform outputs
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -256,7 +273,7 @@ jobs:
           retention-days: 1
           include-hidden-files: true
 
-      # Step 24
+      # Step 26
       - name: 📤 Upload repair build outputs
         if: success()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -269,7 +286,7 @@ jobs:
 
       # --- Cleanup ------------------------------------------------------------
 
-      # Step 25
+      # Step 27
       - name: 🧹 Cleanup and cache Nix/devenv
         # success() is default; always() still saves GH Nix cache after a red job.
         if: always()
@@ -329,7 +346,11 @@ jobs:
           set -euo pipefail
           if [ -f "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" ] && [ -f "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-manifest.json" ]; then
             node "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" apply --source-sha "${{ needs.linux-release-candidate.outputs.release-sha }}" "${{ runner.temp }}/verify-artifacts/publish-release-outputs-${{ github.run_id }}"
-            node "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" apply --source-sha "${{ github.sha }}" "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/current"
+            if [ -f "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/current/manifest.json" ]; then
+              node "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" apply --source-sha "${{ github.sha }}" "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/current"
+            fi
+            node "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" apply --source-sha "${{ needs.linux-release-candidate.outputs.release-sha }}" "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/cross-tests"
+            node "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/platform-test-runner.mjs" apply --source-sha "${{ needs.linux-release-candidate.outputs.release-sha }}" "${{ runner.temp }}/verify-artifacts/publish-macos-outputs-${{ github.run_id }}/go-tests"
           fi
 
       # Step 6

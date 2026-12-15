@@ -1,6 +1,7 @@
 /* eslint-disable no-template-curly-in-string -- GitHub Actions expressions are emitted literally. */
 
 import { isMap, isScalar, parseDocument } from 'yaml';
+import { cargoCrossTestArchiveTargetName } from '../cross-check-policy.js';
 import {
   LINUX_PLATFORM_TARGET_GLOBS,
   MACOS_PLATFORM_TARGET_GLOBS,
@@ -22,6 +23,8 @@ import {
   cargoCredentialStepLines,
   CI_JOB_ID,
   CI_WORKFLOW_NAME,
+  type CiCrossTestArchive,
+  type CiGoCrossTestManifest,
   CiWorkflowStepKind,
   type DeployStepSecretConfig,
   deployStepSecretEnvLines,
@@ -134,6 +137,10 @@ export interface PublishWorkflowDefinitionOptions extends DeployStepSecretConfig
    * dispatched on the default branch publishes what it compiles.
    */
   mbxRemote?: PackageMbxRemoteConfig;
+  /** Cross-built Cargo nextest archives (built on Linux and executed in macos-verify for linux-cross repos). */
+  crossTestArchives?: readonly CiCrossTestArchive[];
+  /** Cross-built Go test manifests (built on Linux and executed in macos-verify for linux-cross repos). */
+  goCrossTestManifests?: readonly CiGoCrossTestManifest[];
 }
 
 export interface PublishWorkflowInputs {
@@ -1087,14 +1094,43 @@ function renderLinuxReleaseCandidateSteps(
         `          "${githubExpression('runner.temp')}/macos-platform-outputs" --repair-outputs "${githubExpression('runner.temp')}/repair-build-outputs"${repairLinuxArg} --github-output "$GITHUB_OUTPUT"`,
       );
       if (hasLinuxCrossMacosVerify(options)) {
+        const darwinArchives = (options.crossTestArchives ?? []).filter((a) => a.triple.endsWith('-apple-darwin'));
+        const darwinGoManifests = (options.goCrossTestManifests ?? []).filter((m) =>
+          m.triple.endsWith('-apple-darwin'),
+        );
+        if (darwinArchives.length > 0) {
+          lines.push(
+            '',
+            `      # Step ${stepNumber++}`,
+            '      - name: 🎯 Build macOS cross-target Rust test archives',
+            "        if: steps.version.outputs.mode != 'none'",
+            '        run:',
+            `          smoo github-ci nx-run-many --targets "${darwinArchives.map((a) => cargoCrossTestArchiveTargetName(a.triple)).join(',')}" --collect-outputs "${githubExpression('runner.temp')}/macos-platform-outputs/cross-tests"`,
+          );
+        }
+        if (darwinGoManifests.length > 0) {
+          lines.push(
+            '',
+            `      # Step ${stepNumber++}`,
+            '      - name: 🐹 Build macOS cross-target Go test binaries',
+            "        if: steps.version.outputs.mode != 'none'",
+            '        run:',
+            `          smoo github-ci nx-run-many --targets "${[...new Set(darwinGoManifests.map((m) => m.target))].join(',')}" --collect-outputs "${githubExpression('runner.temp')}/macos-platform-outputs/go-tests"`,
+          );
+        }
+        const archiveArgs = darwinArchives.map((a) => ` --archive "@workspace:${a.path}"`).join('');
+        const goTestArgs = darwinGoManifests.map((m) => ` --go-tests "${m.project}:${m.path}"`).join('');
+        const hasCrossTests = darwinArchives.length > 0 || darwinGoManifests.length > 0;
         lines.push(
           '',
           `      # Step ${stepNumber++}`,
           '      - name: 📋 Plan macOS platform test manifest',
-          "        if: steps.platform-outputs.outputs.projects != ''",
+          hasCrossTests
+            ? "        if: steps.version.outputs.mode != 'none'"
+            : "        if: steps.platform-outputs.outputs.projects != ''",
           '        working-directory: .',
           '        run:',
-          `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}" --projects "${githubExpression('steps.platform-outputs.outputs.projects')}" --output "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-manifest.json" --stage-runner "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-runner.mjs"`,
+          `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}" --projects "${githubExpression('steps.platform-outputs.outputs.projects')}"${archiveArgs}${goTestArgs} --output "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-manifest.json" --stage-runner "${githubExpression('runner.temp')}/macos-platform-outputs/platform-test-runner.mjs"`,
         );
       }
     } else if (step.kind === PublishWorkflowStepKind.Build) {
@@ -1654,7 +1690,17 @@ ${artifactStepLines(options.actionsProvider, '📥 Download Linux-built release 
           set -euo pipefail
           if [ -f "${primaryRunner}" ] && [ -f "${primaryManifest}" ]; then
             node "${primaryRunner}" apply --source-sha "${releaseSha}" "${temp}/verify-artifacts/publish-release-outputs-${runId}"
-            node "${primaryRunner}" apply --source-sha "${githubExpression('github.sha')}" ${macosCurrentArgs}
+            if [ -f "${primaryArtifact}/current/manifest.json" ]; then
+              node "${primaryRunner}" apply --source-sha "${githubExpression('github.sha')}" ${macosCurrentArgs}
+            fi${
+              (options.crossTestArchives ?? []).some((a) => a.triple.endsWith('-apple-darwin'))
+                ? `\n            node "${primaryRunner}" apply --source-sha "${releaseSha}" "${primaryArtifact}/cross-tests"`
+                : ''
+            }${
+              (options.goCrossTestManifests ?? []).some((m) => m.triple.endsWith('-apple-darwin'))
+                ? `\n            node "${primaryRunner}" apply --source-sha "${releaseSha}" "${primaryArtifact}/go-tests"`
+                : ''
+            }
           fi
 
       # Step 6

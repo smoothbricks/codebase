@@ -8,6 +8,9 @@ members = [
   "packages/4-devtools/procinfo/crates/*",
 ]
 
+[workspace.metadata.smoothbricks.test]
+cross-targets = ["aarch64-apple-darwin"]
+
 [workspace.package]
 version = "0.0.1"
 edition = "2024"

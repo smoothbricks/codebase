@@ -320,4 +320,97 @@ test('gets NAPI_RS_NATIVE_LIBRARY_PATH', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('ignores commented compiler preload lines in bunfig.toml, includes native-test, and fails closed on binary-check-only manifests', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'smoo-ptr-comments-'));
+    try {
+      const pkgDir = path.join(root, 'packages/tool');
+      const binDir = path.join(pkgDir, 'dist/bin/linux-x64');
+      mkdirSync(binDir, { recursive: true });
+      writeFileSync(
+        path.join(pkgDir, 'bunfig.toml'),
+        '[test]\n# No preload: previously used @smoothbricks/validation/bun/preload\n',
+      );
+      const binPath = path.join(binDir, 'demo-bin');
+      writeFileSync(binPath, Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x02]));
+      chmodSync(binPath, 0o755);
+
+      const planned = planPlatformTestManifest({
+        workspaceRoot: root,
+        targetTriple: 'x86_64-unknown-linux-gnu',
+        projects: {
+          tool: {
+            root: 'packages/tool',
+            targets: {
+              test: { options: { command: 'bun test --timeout=0', cwd: '{projectRoot}' } },
+              'native-test': {
+                options: {
+                  command: 'bun test --config=/dev/null --timeout=0 ./src/__tests__/native.ts',
+                  cwd: '{projectRoot}',
+                },
+              },
+            },
+          },
+        },
+      });
+      expect(planned.tsTests.map((t) => t.target)).toEqual(['native-test', 'test']);
+
+      const headerOnly = planPlatformTestManifest({
+        workspaceRoot: root,
+        targetTriple: 'x86_64-unknown-linux-gnu',
+        binaryRoots: ['packages/tool/dist/bin/linux-x64'],
+        projects: { tool: { root: 'packages/tool', targets: {} } },
+      });
+      expect(headerOnly.binaryChecks).toHaveLength(1);
+      expect(headerOnly.tsTests).toHaveLength(0);
+      const verdict = await runPlatformTestManifest(headerOnly, {
+        workspaceRoot: root,
+        hostPlatform: 'linux',
+        hostArch: 'x64',
+        quiet: true,
+      });
+      expect(verdict.ok).toBe(false);
+      expect(verdict.items.some((i) => i.id === 'platform-test-coverage' && !i.ok)).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('executes cross-built goTestManifests directly without invoking the go toolchain', async () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'smoo-ptr-go-'));
+    try {
+      const goDir = path.join(root, 'packages/go-mod/.cache/go-tests-x86_64-unknown-linux-gnu');
+      const pkgDir = path.join(root, 'packages/go-mod/plugin/driver');
+      mkdirSync(goDir, { recursive: true });
+      mkdirSync(pkgDir, { recursive: true });
+      const fakeBin = path.join(goDir, 'demo.test');
+      writeFileSync(fakeBin, '#!/bin/sh\nexit 0\n');
+      chmodSync(fakeBin, 0o755);
+      writeFileSync(
+        path.join(goDir, 'go-tests.json'),
+        JSON.stringify({
+          version: 1,
+          tests: [{ binary: 'demo.test', dir: '../../plugin/driver', importPath: 'demo/driver' }],
+        }),
+      );
+      const planned = planPlatformTestManifest({
+        workspaceRoot: root,
+        targetTriple: 'x86_64-unknown-linux-gnu',
+        projects: { 'go-mod': { root: 'packages/go-mod', targets: {} } },
+      });
+      expect(planned.goTestManifests).toHaveLength(1);
+      const verdict = await runPlatformTestManifest(planned, {
+        workspaceRoot: root,
+        hostPlatform: 'linux',
+        hostArch: 'x64',
+        quiet: true,
+      });
+      expect(verdict.ok).toBe(true);
+      expect(verdict.items).toEqual([
+        expect.objectContaining({ kind: 'go-test', id: 'go-mod:go-cross-test-x86_64-unknown-linux-gnu', ok: true }),
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });

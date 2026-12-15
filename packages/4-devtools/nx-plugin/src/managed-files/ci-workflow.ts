@@ -117,6 +117,19 @@ export interface CiCrossTestArchive {
   path: string;
 }
 
+/**
+ * One foreign target triple's prebuilt Go test manifest (`go-tests.json`),
+ * built on the Linux producer via `go-cross-test-build-<triple>` and executed
+ * natively on the matching target runner with zero Go compiler installed.
+ */
+export interface CiGoCrossTestManifest {
+  project: string;
+  triple: string;
+  target: string;
+  /** Repository-relative path of `go-tests.json`, inside the target's declared output dir. */
+  path: string;
+}
+
 export interface CiWorkflowDefinitionOptions extends DeployStepSecretConfig {
   actionsProvider?: PackageSmooGithub['actionsProvider'];
   deploy: boolean;
@@ -176,6 +189,8 @@ export interface CiWorkflowDefinitionOptions extends DeployStepSecretConfig {
    * renders — no step, no job, no numbering shift.
    */
   crossTestArchives?: readonly CiCrossTestArchive[];
+  /** Cross-built Go test manifests (`go-cross-test-build-<triple>`) to build on Linux and run natively. */
+  goCrossTestManifests?: readonly CiGoCrossTestManifest[];
   /**
    * Platform target globs present in the workspace graph (e.g. `['*-macos', '*-linux']`).
    * Paired with `platformProducer.kind === 'linux-cross'`, any macOS target glob auto-enables
@@ -235,20 +250,21 @@ export function defineCiWorkflow(options: CiWorkflowDefinitionOptions): CiWorkfl
   );
   const hasCrossArchives = Boolean(options.crossTestArchives?.length);
   const hasMacosVerify = hasCiLinuxCrossMacosVerify(options);
+  const nonDarwinCrossArchives = crossTestArchives(options).filter(
+    (archive) => !archive.triple.endsWith(DARWIN_TRIPLE_SUFFIX),
+  );
   if ((hasCrossArchives || hasMacosVerify) && options.platformProducer !== undefined) {
     steps.push({
       kind: CiWorkflowStepKind.CrossToolchainPreflight,
       name: 'Check cross-platform toolchain prerequisites',
     });
   }
-  if (hasCrossArchives) {
+  // When macos-verify is active (linux-cross with macOS targets), it builds,
+  // uploads, and executes Darwin cross-test archives inside the single
+  // macos-verify job so CI does not boot a second redundant macOS runner.
+  if (hasCrossArchives && (!hasMacosVerify || nonDarwinCrossArchives.length > 0)) {
     steps.push({ kind: CiWorkflowStepKind.CrossTestArchives, name: '🎯 Build cross-target test archives' });
-    // The artifact has exactly one consumer, the execution job below. A triple
-    // with no native runner here is already proved by the build above, so
-    // uploading its archive would ship a file nothing in the run downloads —
-    // and would move the artifact's root off the directory the download
-    // restores to.
-    if (darwinCrossTestArchives(options).length > 0) {
+    if (!hasMacosVerify && darwinCrossTestArchives(options).length > 0) {
       steps.push({ kind: CiWorkflowStepKind.UploadCrossTestArchives, name: '📤 Upload cross-target test archives' });
     }
   }
@@ -495,17 +511,18 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
         '          set -euo pipefail',
         ...crossToolchainPreflight(options).map((line) => `          ${line}`),
       ];
-    case CiWorkflowStepKind.CrossTestArchives:
-      // Cross-COMPILES the workspace's test binaries for each declared foreign
-      // triple and packs them; runs nothing. `nx-run-many` rather than
-      // `nx-smart`, because an affected-graph selection would skip the archive
-      // on a commit that changed nothing Rust — and the sibling job that
-      // executes it has no way to build one.
+    case CiWorkflowStepKind.CrossTestArchives: {
+      const targets = (
+        hasCiLinuxCrossMacosVerify(options)
+          ? crossTestArchives(options).filter((archive) => !archive.triple.endsWith(DARWIN_TRIPLE_SUFFIX))
+          : crossTestArchives(options)
+      ).map((archive) => cargoCrossTestArchiveTargetName(archive.triple));
       return [
         `      - name: ${step.name}`,
         ...platformProducerStepEnvLines(options),
-        `        run: smoo github-ci nx-run-many --targets "${crossArchiveTargetNames(options).join(',')}"`,
+        `        run: smoo github-ci nx-run-many --targets "${targets.join(',')}"`,
       ];
+    }
     case CiWorkflowStepKind.UploadCrossTestArchives:
       // Exactly the archives the sibling job EXECUTES, which is what keeps the
       // artifact's root where the download expects it: upload-artifact roots an
@@ -542,21 +559,44 @@ function yamlLinesForStep(step: CiWorkflowStep, options: CiWorkflowDefinitionOpt
         `      - name: ${step.name}`,
         `        run: smoo github-ci nx-run-many --targets "${darwinCrossTestTargetNames(options).join(',')}"`,
       ];
-    case CiWorkflowStepKind.MacosVerifyBuild:
+    case CiWorkflowStepKind.MacosVerifyBuild: {
+      const darwinArchives = darwinCrossTestArchives(options);
+      const darwinGoManifests = darwinGoCrossTestManifests(options);
+      const commands = [
+        `smoo github-ci nx-run-many --targets build --collect-outputs "${githubExpression('runner.temp')}/ci-macos-verify/build"`,
+        `smoo github-ci nx-run-many --targets "*-arm64-macos" --configuration production --collect-outputs "${githubExpression('runner.temp')}/ci-macos-verify/macos"`,
+        ...(darwinArchives.length > 0
+          ? [
+              `smoo github-ci nx-run-many --targets "${darwinArchives.map((a) => cargoCrossTestArchiveTargetName(a.triple)).join(',')}" --collect-outputs "${githubExpression('runner.temp')}/ci-macos-verify/cross-tests"`,
+            ]
+          : []),
+        ...(darwinGoManifests.length > 0
+          ? [
+              `smoo github-ci nx-run-many --targets "${[...new Set(darwinGoManifests.map((m) => m.target))].join(',')}" --collect-outputs "${githubExpression('runner.temp')}/ci-macos-verify/go-tests"`,
+            ]
+          : []),
+      ];
       return [
         `      - name: ${step.name}`,
         ...platformProducerStepEnvLines(options),
         '        run:',
-        `          smoo github-ci nx-run-many --targets build --collect-outputs "${githubExpression('runner.temp')}/ci-macos-verify/build" &&`,
-        `          smoo github-ci nx-run-many --targets "*-arm64-macos" --configuration production --collect-outputs "${githubExpression('runner.temp')}/ci-macos-verify/macos"`,
+        ...commands.map((cmd, idx) => `          ${cmd}${idx < commands.length - 1 ? ' &&' : ''}`),
       ];
-    case CiWorkflowStepKind.MacosVerifyPlan:
+    }
+    case CiWorkflowStepKind.MacosVerifyPlan: {
+      const archiveArgs = darwinCrossTestArchives(options)
+        .map((archive) => ` --archive "@workspace:${archive.path}"`)
+        .join('');
+      const goTestArgs = darwinGoCrossTestManifests(options)
+        .map((manifest) => ` --go-tests "${manifest.project}:${manifest.path}"`)
+        .join('');
       return [
         `      - name: ${step.name}`,
         '        working-directory: .',
         '        run:',
-        `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}" --output "${githubExpression('runner.temp')}/ci-macos-verify/platform-test-manifest.json" --stage-runner "${githubExpression('runner.temp')}/ci-macos-verify/platform-test-runner.mjs"`,
+        `          node node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-platform-test-runner.js plan --target aarch64-apple-darwin --source-sha "${githubExpression('github.sha')}"${archiveArgs}${goTestArgs} --output "${githubExpression('runner.temp')}/ci-macos-verify/platform-test-manifest.json" --stage-runner "${githubExpression('runner.temp')}/ci-macos-verify/platform-test-runner.mjs"`,
       ];
+    }
     case CiWorkflowStepKind.UploadMacosVerifyOutputs:
       return artifactStepLines(options.actionsProvider, step.name, 'upload', [
         `name: ci-macos-verify-${githubExpression('github.run_id')}`,
@@ -1452,6 +1492,7 @@ const CROSS_TEST_ARCHIVE_ARTIFACT = `cross-test-archives-${githubExpression('git
  * nowhere to run it.
  */
 function renderCrossTestExecutionJob(options: CiWorkflowDefinitionOptions): string {
+  if (hasCiLinuxCrossMacosVerify(options)) return '';
   const archives = darwinCrossTestArchives(options);
   if (archives.length === 0) return '';
   const numbers = followUpStepNumbers(options, 2);
@@ -1507,10 +1548,6 @@ function crossTestArchives(options: CiWorkflowDefinitionOptions): CiCrossTestArc
   });
 }
 
-function crossArchiveTargetNames(options: CiWorkflowDefinitionOptions): string[] {
-  return crossTestArchives(options).map((archive) => cargoCrossTestArchiveTargetName(archive.triple));
-}
-
 /**
  * The declared preflight, as lines. A declaration with nothing in it is a
  * mechanism error, and it surfaces here at render time rather than as a step
@@ -1533,6 +1570,10 @@ function platformProducerStepEnvLines(options: CiWorkflowDefinitionOptions): str
 
 function darwinCrossTestArchives(options: CiWorkflowDefinitionOptions): CiCrossTestArchive[] {
   return crossTestArchives(options).filter((archive) => archive.triple.endsWith(DARWIN_TRIPLE_SUFFIX));
+}
+
+function darwinGoCrossTestManifests(options: CiWorkflowDefinitionOptions): CiGoCrossTestManifest[] {
+  return (options.goCrossTestManifests ?? []).filter((manifest) => manifest.triple.endsWith(DARWIN_TRIPLE_SUFFIX));
 }
 
 function darwinCrossTestTargetNames(options: CiWorkflowDefinitionOptions): string[] {
@@ -1622,7 +1663,9 @@ ${artifactStepLines(options.actionsProvider, '📥 Download macOS verification o
         run: |
           set -euo pipefail
           if [ -f "${runner}" ] && [ -f "${manifest}" ]; then
-            node "${runner}" apply --source-sha "${githubExpression('github.sha')}" "${artifactDir}/build" "${artifactDir}/macos"
+            node "${runner}" apply --source-sha "${githubExpression('github.sha')}" "${artifactDir}/build" "${artifactDir}/macos"${
+              darwinCrossTestArchives(options).length > 0 ? ` "${artifactDir}/cross-tests"` : ''
+            }${darwinGoCrossTestManifests(options).length > 0 ? ` "${artifactDir}/go-tests"` : ''}
           fi
 
       # Step 6

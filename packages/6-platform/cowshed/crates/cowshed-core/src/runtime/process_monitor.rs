@@ -1463,15 +1463,29 @@ mod tests {
     #[test]
     fn a_survived_sigkill_refusal_names_a_stopped_survivors_kernel_state() {
         use cowshed_os::fork_lock::Spawn as _;
-        let mut command = std::process::Command::new("cat");
+        use std::io::Read as _;
+        // Synchronize past exec + dynamic-linker startup before SIGSTOP: on Linux, stopping `cat`
+        // immediately after spawn can freeze `ld.so` while it still holds a shared-library fd
+        // (e.g. fd 3 libacl.so) open. The child writes one readiness byte, redirects stdout onto
+        // `/dev/null` (closing the readiness pipe so our read reaches EOF), and blocks on stdin.
+        let mut command = std::process::Command::new("sh");
         command
+            .args(["-c", "printf x; exec >/dev/null; read _"])
             .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
         // Close any non-CLOEXEC descriptors inherited from the test runner so the child's open
         // table is strictly its own stdio (fd 0 pipe, fd 1/2 /dev/null) on every host.
         crate::exec::prepare_child_descriptors(&mut command).unwrap();
         let mut child = command.spawn_locked().unwrap();
+        let mut ready = Vec::new();
+        child
+            .stdout
+            .take()
+            .expect("readiness pipe")
+            .read_to_end(&mut ready)
+            .expect("wait for child exec and stdout redirect");
+        assert_eq!(ready, b"x");
         let pid = child.id();
         let raw_pid = libc::pid_t::try_from(pid).unwrap();
         // SAFETY: a stop sent to this test's own child.

@@ -11,6 +11,7 @@ import {
   type CargoHakariShell,
   validateCargoCachePolicy,
   validateCargoToolchainInputs,
+  validateCrossCompiledTestGating,
 } from './cargo-policy.js';
 
 async function withFixture<T>(files: Record<string, string>, callback: (root: string) => T): Promise<T> {
@@ -704,5 +705,58 @@ describe('cargo toolchain identity policy', () => {
   it('terminates on a named input that references itself', async () => {
     const cyclic = JSON.stringify({ namedInputs: { rustWorkspace: ['rustWorkspace'] } });
     expect(await checkToolchain({ 'nx.json': cyclic }, [cargoLint(['rustWorkspace'])])).toMatchObject({ failures: 1 });
+  });
+});
+
+describe('cross-compiled macOS test gating policy', () => {
+  it('fails when linux-cross macOS targets lack Rust archives, Go cross-test builds, scriptc native-test, or disable macosVerify', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'smoo-cross-gating-'));
+    try {
+      await writeFile(
+        join(root, 'package.json'),
+        JSON.stringify({
+          name: '@fixture/root',
+          smoo: {
+            github: {
+              platformProducer: { kind: 'linux-cross', preflight: 'true', macosVerify: false },
+            },
+          },
+        }),
+      );
+      const projects = [
+        { project: '@fixture/root', targets: ['build'] },
+        { project: 'cowshed', targets: ['cli-arm64-macos'] },
+        { project: 'go-plugin', targets: ['go-test'] },
+        { project: 'tool', targets: ['scriptc-arm64-macos'], targetOptions: new Map() },
+      ];
+      expect(validateCrossCompiledTestGating(root, projects)).toBe(4);
+
+      await writeFile(
+        join(root, 'package.json'),
+        JSON.stringify({
+          name: '@fixture/root',
+          smoo: {
+            github: {
+              platformProducer: { kind: 'linux-cross', preflight: 'true' },
+            },
+          },
+        }),
+      );
+      const wired = [
+        { project: '@fixture/root', targets: ['cargo-cross-test-archive-aarch64-apple-darwin'] },
+        { project: 'cowshed', targets: ['cli-arm64-macos'] },
+        { project: 'go-plugin', targets: ['go-test', 'go-cross-test-build-aarch64-apple-darwin'] },
+        {
+          project: 'tool',
+          targets: ['scriptc-arm64-macos', 'native-test'],
+          targetOptions: new Map([
+            ['native-test', { command: 'bun test --config=/dev/null --timeout=0 ./src/__tests__/native.ts' }],
+          ]),
+        },
+      ];
+      expect(validateCrossCompiledTestGating(root, wired)).toBe(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 });

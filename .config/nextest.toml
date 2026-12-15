@@ -131,3 +131,9 @@ command = { command-line = "sh -c 'echo RUST_MIN_STACK=8388608 >> \"$NEXTEST_ENV
 [[profile.default.scripts]]
 filter = 'package(cowshed-core) or package(cowshed-cli) or package(cowshed-shell)'
 setup = 'production-stack'
+
+# Zero-compiler native verification profile used by `macos-verify` when `cargo` / `rustc` are
+# absent from `outputs.testRuntimeProfile`. Runs every Darwin unit and integration test except the
+# handful of tests that spawn a live `cargo` compiler or read `cowshed:capability-probe` output.
+[profile.runtime-only]
+default-filter = 'not (test(/compile_fail|fail_to_compile/) or test(=a_fork_drops_inherited_mbx_target_links) or test(=directory_a_fork_of_a_warm_target_is_all_fresh_and_all_hits_substrate_lifecycle) or test(=directory_a_noop_cargo_build_stamps_the_units_it_uses_and_no_others_substrate_lifecycle) or test(=directory_a_job_running_across_an_adoption_keeps_its_volume_and_later_jobs_get_the_new_one) or test(=directory_a_land_answers_before_its_previous_volume_is_released) or test(=directory_seed_freeze_skips_a_real_cargo_build_after_quiesce) or test(=directory_seed_freeze_skips_a_new_cargo_profile_created_after_enumeration) or test(=source_mtimes_make_cargo_rebuild_a_unit_the_fast_forward_left_stale) or test(=host_prune_removes_gitignored_only_deleted_crate_so_cargo_metadata_succeeds) or test(=a_shell_s_cargo_behind_the_mbx_route_names_its_workspace_root) or test(=a_shell_that_exports_only_cargo_is_asked_through_the_mbx_route) or test(=land_fast_forward_and_rebase_prune_orphaned_gitignored_manifest_dirs_for_cargo_workspace) or test(=rebase_continue_prunes_orphaned_gitignored_manifest_dir_after_conflict))'

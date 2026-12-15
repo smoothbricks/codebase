@@ -537,6 +537,7 @@ in {
     (lib.mkIf pkgs.stdenv.hostPlatform.isLinux {
       PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH = lib.getExe pkgs.chromium;
       SMOO_DARWIN_SDK = "${darwinCross.sdk}";
+      SDKROOT = "${darwinCross.sdk}";
       CC_aarch64_apple_darwin = "${darwinCross.aarch64Cc}/bin/aarch64-apple-darwin-cc";
       AR_aarch64_apple_darwin = darwinCross.llvmAr;
       CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER = "${darwinCross.aarch64Cc}/bin/aarch64-apple-darwin-cc";

@@ -7,6 +7,7 @@ import {
   applyCargoFeatureUnification,
   validateCargoCachePolicy,
   validateCargoToolchainInputs,
+  validateCrossCompiledTestGating,
 } from '../cargo-policy.js';
 import { validateConsumedScopedDependenciesExist, validateNoMachineLocalSpecifiers } from '../consumed-scope.js';
 import { validateDevenvReleaseLock } from '../devenv-release.js';
@@ -162,7 +163,8 @@ const packs: MonorepoPack[] = [
     // Post-build: the toolchain identity is read off the RESOLVED graph, which
     // means running the inference plugin, which means its dist has to exist.
     async validatePostBuild(ctx) {
-      return validateCargoToolchainInputs(ctx.root, await (ctx.readProjectTargets ?? readProjectTargets)(ctx.root));
+      const projects = await (ctx.readProjectTargets ?? readProjectTargets)(ctx.root);
+      return validateCargoToolchainInputs(ctx.root, projects) + validateCrossCompiledTestGating(ctx.root, projects);
     },
   },
   {

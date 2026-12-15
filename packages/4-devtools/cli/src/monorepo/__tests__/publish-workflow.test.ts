@@ -68,6 +68,21 @@ const codebaseWorkflowOptions: PublishWorkflowDefinitionOptions = {
     writeTokenSecret: 'MBX_REMOTE_TOKEN',
     readTokenSecret: 'MBX_REMOTE_READ_TOKEN',
   },
+  crossTestArchives: [{ triple: 'aarch64-apple-darwin', path: '.cache/nextest/archive-aarch64-apple-darwin.tar.zst' }],
+  goCrossTestManifests: [
+    {
+      project: 'lmao-ttsc',
+      triple: 'aarch64-apple-darwin',
+      target: 'go-cross-test-build-aarch64-apple-darwin',
+      path: 'packages/3-compiler/lmao-ttsc/.cache/go-tests-aarch64-apple-darwin/go-tests.json',
+    },
+    {
+      project: 'ttsc-lint-anti-slop',
+      triple: 'aarch64-apple-darwin',
+      target: 'go-cross-test-build-aarch64-apple-darwin',
+      path: 'packages/3-compiler/ttsc-lint-anti-slop/.cache/go-tests-aarch64-apple-darwin/go-tests.json',
+    },
+  ],
 };
 
 type ProducerStep = {
@@ -698,7 +713,8 @@ describe('publish workflow definition', () => {
       const runs = Object.values(workflow.jobs)
         .flatMap((job) => job.steps)
         .flatMap((step) => (step.run?.includes('smoo github-ci nx-run-many') ? [step.run] : []));
-      const isCheck = (run: string): boolean => /--targets (lint|test) /.test(run);
+      const isCheck = (run: string): boolean =>
+        /--targets (?:lint|test) |cargo-cross-test-archive-|go-cross-test-build-/.test(run);
       const builds = runs.filter((run) => !isCheck(run));
       const checks = runs.filter(isCheck);
       expect(builds.length).toBeGreaterThan(0);

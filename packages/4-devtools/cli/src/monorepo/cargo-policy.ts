@@ -13,6 +13,10 @@ import {
   carriesCargoToolchain,
   type ReachedInput,
 } from '@smoothbricks/nx-plugin/cargo-toolchain-policy';
+import {
+  cargoCrossTestArchiveTargetName,
+  goCrossTestBuildTargetName,
+} from '@smoothbricks/nx-plugin/cross-check-policy';
 import typia from 'typia';
 import { type NxJson, type NxTargetOptions, parseNxJsonText, parsePackageJsonText } from '../lib/json.js';
 import type { ProjectTargets } from '../nx/index.js';
@@ -1072,4 +1076,73 @@ function writeResolverUnification(workspaceDirectory: string): void {
   }
   writeFileSync(path, `${existing.replace(/\n*$/, '\n')}\n${RESOLVER_UNIFICATION_BLOCK}\n`);
   console.log(`updating       ${path}`);
+}
+
+const DARWIN_CROSS_TRIPLE = 'aarch64-apple-darwin';
+
+/**
+ * Every cross-compiled macOS target family in a `linux-cross` workspace must be gated by real
+ * native macOS tests — never just a Mach-O header check:
+ *   1. `smoo.github.platformProducer.macosVerify` may not be `false`.
+ *   2. Any workspace with Rust macOS targets (`cli-*-macos`, `napi-*-macos`, `helper-bin-*-macos`)
+ *      must expose `cargo-cross-test-archive-aarch64-apple-darwin` (declared via
+ *      `[workspace.metadata.smoothbricks.test] cross-targets = ["aarch64-apple-darwin"]`).
+ *   3. Any package with `go-test` must expose `go-cross-test-build-aarch64-apple-darwin`.
+ *   4. Any package shipping `scriptc-arm64-macos` must expose a runnable `native-test` target
+ *      (running `bun test` or `node --test` without a compiler preload) so macOS exercises the
+ *      compiled executable against real inputs.
+ */
+export function validateCrossCompiledTestGating(root: string, projects: readonly ProjectTargets[]): number {
+  const rootPkgPath = join(resolve(root), 'package.json');
+  if (!existsSync(rootPkgPath)) return 0;
+  const rootPkg = parsePackageJsonText(readFileSync(rootPkgPath, 'utf8'));
+  const producer = rootPkg?.smoo?.github?.platformProducer;
+  if (producer?.kind !== 'linux-cross') return 0;
+
+  const hasMacosTargets = projects.some((p) => [...p.targets].some((t) => t.endsWith('-macos') || t.endsWith('-ios')));
+  if (!hasMacosTargets) return 0;
+
+  let failures = 0;
+  if (producer.macosVerify === false) {
+    failures += report(
+      'package.json',
+      'smoo.github.platformProducer.macosVerify is false while the workspace ships cross-compiled macOS targets; macOS tests must gate releases.',
+    );
+  }
+
+  const hasRustMacosTargets = projects.some((p) =>
+    [...p.targets].some((t) => /^(?:cli|napi|helper-bin)-.*-macos$/.test(t)),
+  );
+  const darwinArchiveTarget = cargoCrossTestArchiveTargetName(DARWIN_CROSS_TRIPLE);
+  if (hasRustMacosTargets && !projects.some((p) => p.targets.includes(darwinArchiveTarget))) {
+    failures += report(
+      'Cargo.toml',
+      `workspace cross-compiles Rust targets for macOS without ${darwinArchiveTarget}; add [workspace.metadata.smoothbricks.test] cross-targets = ["${DARWIN_CROSS_TRIPLE}"] so macOS Rust tests gate CI and Publish.`,
+    );
+  }
+
+  const darwinGoTarget = goCrossTestBuildTargetName(DARWIN_CROSS_TRIPLE);
+  for (const project of projects) {
+    if (project.targets.includes('go-test') && !project.targets.includes(darwinGoTarget)) {
+      failures += report(
+        project.project,
+        `Go package declares go-test without ${darwinGoTarget}; cross-compile Go test binaries so macOS verification executes them.`,
+      );
+    }
+    if (project.targets.includes('scriptc-arm64-macos')) {
+      const nativeTest = project.targets.includes('native-test')
+        ? project.targetOptions?.get('native-test')
+        : undefined;
+      const command = commandsOf(nativeTest).trim();
+      const runsNativeSuite = command.startsWith('bun test') || command.startsWith('node --test');
+      if (!runsNativeSuite) {
+        failures += report(
+          project.project,
+          'package ships scriptc-arm64-macos without a runnable native-test target (bun test / node --test); add a zero-compiler differential native-test target so macOS verifies the compiled binary.',
+        );
+      }
+    }
+  }
+
+  return failures;
 }
