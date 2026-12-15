@@ -13435,7 +13435,11 @@ s.recv(16)
             want,
         )
         .await;
-        assert_eq!(bg.fionread().await, fifo, "want={want} puts {fifo} token bytes in fifo");
+        assert_eq!(
+            bg.fionread().await,
+            fifo,
+            "want={want} puts {fifo} token bytes in fifo"
+        );
         bg.hold(1).await;
         assert_eq!(bg.fionread().await, fifo - 1);
 
@@ -13500,8 +13504,15 @@ s.recv(16)
             .filter(|row| row.entry_type == "info" && row.message == "job.tokens.restored")
             .map(|row| row.tokens.expect("tokens column on job.tokens.restored"))
             .collect();
-        assert_eq!(withdrawn, fifo_u32, "all {fifo_u32} token bytes withdrawn: {rows:?}");
-        assert_eq!(restored, vec![fifo_u32], "all {fifo_u32} token bytes restored: {rows:?}");
+        assert_eq!(
+            withdrawn, fifo_u32,
+            "all {fifo_u32} token bytes withdrawn: {rows:?}"
+        );
+        assert_eq!(
+            restored,
+            vec![fifo_u32],
+            "all {fifo_u32} token bytes restored: {rows:?}"
+        );
 
         fixture
             .handle

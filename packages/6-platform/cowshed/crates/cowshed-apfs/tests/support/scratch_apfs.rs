@@ -299,7 +299,9 @@ fn keeper_executable() -> std::io::Result<PathBuf> {
     if current.file_name().is_some_and(|name| name == NAME) {
         return Ok(current);
     }
-    if let Some(configured) = std::env::var_os("COWSHED_TEST_SWEEP").filter(|value| !value.is_empty()) {
+    if let Some(configured) =
+        std::env::var_os("COWSHED_TEST_SWEEP").filter(|value| !value.is_empty())
+    {
         let candidate = PathBuf::from(configured);
         if candidate.is_file() {
             return Ok(candidate);
