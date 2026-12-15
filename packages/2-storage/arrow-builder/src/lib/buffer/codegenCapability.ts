@@ -43,6 +43,7 @@ const isWorkerd =
 /** Whether `new Function` runs in the module-init context. */
 function probeStringCodegen(): boolean {
   try {
+    // oxlint-disable-next-line react-doctor/no-eval -- feature-detects runtime JIT codegen availability
     const probe: unknown = new Function('return true;');
     if (typeof probe !== 'function') return false;
     const result: unknown = probe();

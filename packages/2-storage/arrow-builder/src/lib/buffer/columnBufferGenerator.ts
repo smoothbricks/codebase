@@ -459,6 +459,7 @@ function isColumnBufferConstructor(value: unknown): value is ColumnBufferConstru
 
 function compileColumnBufferFactory(...args: string[]): ColumnBufferFactory;
 function compileColumnBufferFactory(...args: string[]): unknown {
+  // oxlint-disable-next-line react-doctor/no-eval -- JIT codegen compiles static column buffer factory
   return new Function(...args);
 }
 

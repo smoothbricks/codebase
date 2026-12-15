@@ -503,6 +503,7 @@ function compileResultWriterClass(
     enumLookup,
   ).trim();
 
+  // oxlint-disable-next-line react-doctor/no-eval -- JIT codegen compiles static schema writer class
   const factory = new Function('helpers', 'enumLookup', classCode);
   return factory(bufferHelpers, enumLookup);
 }

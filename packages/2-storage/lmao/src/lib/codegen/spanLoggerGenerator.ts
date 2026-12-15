@@ -700,6 +700,7 @@ function compileSpanLoggerClass(
     enumLookup,
   );
   const classCode = generateStateBoundSpanLoggerClass(schema, extension).trim();
+  // oxlint-disable-next-line react-doctor/no-eval -- JIT codegen compiles static schema logger class
   return new Function('helpers', 'enumLookup', classCode)(SPAN_LOGGER_HELPERS, enumLookup);
 }
 

@@ -408,6 +408,7 @@ function isColumnWriterConstructor(value: unknown): value is ColumnWriterConstru
 
 function compileColumnWriterFactory(...args: string[]): ColumnWriterFactory;
 function compileColumnWriterFactory(...args: string[]): unknown {
+  // oxlint-disable-next-line react-doctor/no-eval -- JIT codegen compiles static column writer factory
   return new Function(...args);
 }
 

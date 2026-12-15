@@ -922,6 +922,7 @@ class WasmSpanBuffer {
 
 return WasmSpanBuffer;
 `;
+  // oxlint-disable-next-line react-doctor/no-eval -- JIT codegen compiles static schema class template
   const factory: unknown = new Function(classCode);
   if (typeof factory !== 'function') throw new Error('Expected WasmSpanBuffer factory function');
   return factory();
