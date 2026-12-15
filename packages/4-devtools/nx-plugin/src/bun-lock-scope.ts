@@ -1,5 +1,5 @@
-import { existsSync } from 'node:fs';
-import { join, posix } from 'node:path';
+import { existsSync, realpathSync } from 'node:fs';
+import { isAbsolute, join, posix, relative } from 'node:path';
 import {
   type CreateDependenciesContext,
   DependencyType,
@@ -171,10 +171,39 @@ export function specifierPackage(specifier: string): string {
   return (specifier.startsWith('@') ? parts.slice(0, 2) : parts.slice(0, 1)).join('/');
 }
 
-/** One manifest at or above a directory: its project root and the packages it declares. */
+/**
+ * If `node_modules/<packageName>` in `workspaceRoot` links to a workspace member directory outside every
+ * `node_modules`, returns its workspace-relative POSIX root; otherwise `null`.
+ */
+export function resolveWorkspaceMemberRoot(workspaceRoot: string, packageName: string): string | null {
+  try {
+    const resolvedWorkspace = realpathSync(workspaceRoot);
+    const resolvedPackage = realpathSync(join(workspaceRoot, 'node_modules', packageName));
+    const rel = relative(resolvedWorkspace, resolvedPackage).replaceAll('\\', '/');
+    if (
+      rel === '' ||
+      rel === '..' ||
+      rel.startsWith('../') ||
+      isAbsolute(rel) ||
+      rel.split('/').includes('node_modules')
+    ) {
+      return null;
+    }
+    return posix.normalize(rel);
+  } catch {
+    return null;
+  }
+}
+
+/** One manifest at or above a directory: its project root, declared packages, and any workspace-member roots. */
 export interface ManifestDeclarations {
   readonly root: string;
   readonly declared: ReadonlySet<string>;
+  /**
+   * Workspace-member declarations (`workspace:*`) mapped to their resolved workspace-relative root, or `null` when
+   * declared as a workspace member whose `node_modules` link is absent.
+   */
+  readonly workspaceRoots?: ReadonlyMap<string, string | null>;
 }
 
 /** The manifests at and above the workspace-relative `directory`, nearest first, ending with the root's. */
@@ -183,7 +212,18 @@ export function manifestsAbove(workspaceRoot: string, directory: string): Manife
   for (let current = posix.normalize(directory === '' ? '.' : directory); ; current = posix.dirname(current)) {
     const path = join(workspaceRoot, current, 'package.json');
     if (existsSync(path)) {
-      manifests.push({ root: current, declared: new Set(declaredSpecifiers(readJsonFile(path)).keys()) });
+      const specifiers = declaredSpecifiers(readJsonFile(path));
+      const workspaceRoots = new Map<string, string | null>();
+      for (const [name, specifier] of specifiers) {
+        if (specifier.startsWith('workspace:')) {
+          workspaceRoots.set(name, resolveWorkspaceMemberRoot(workspaceRoot, name));
+        }
+      }
+      manifests.push({
+        root: current,
+        declared: new Set(specifiers.keys()),
+        ...(workspaceRoots.size > 0 ? { workspaceRoots } : {}),
+      });
     }
     if (current === '.') return manifests;
   }
@@ -196,14 +236,20 @@ export function manifestsAbove(workspaceRoot: string, directory: string): Manife
  * lookup walks the directory's ancestors' `node_modules`, and bun's isolated
  * linker links into each exactly what its manifest declares, so the nearest
  * declaring manifest decides what loads. A member's declaration is keyed by its
- * lock-scope node. The root's is named by itself, and Nx keys that package's
- * node and what it reaches: the root's node would key the whole of the root's
- * tooling.
+ * lock-scope node. A root-level npm declaration is named by itself, while a
+ * root-level `workspace:*` declaration is keyed by that member's runtime
+ * lock-scope node (`bun-lock-runtime:<memberRoot>`), since Nx has no npm
+ * external node for a workspace project.
  */
 export function bunLoadScope(manifests: readonly ManifestDeclarations[], name: string): string | null {
   const declaring = manifests.find((manifest) => manifest.declared.has(name));
   if (declaring === undefined) return null;
-  return declaring.root === '.' ? name : bunLockNodeName(declaring.root);
+  if (declaring.root !== '.') return bunLockNodeName(declaring.root);
+  if (declaring.workspaceRoots?.has(name)) {
+    const memberRoot = declaring.workspaceRoots.get(name);
+    return memberRoot !== null && memberRoot !== undefined ? bunLockRuntimeNodeName(memberRoot) : null;
+  }
+  return name;
 }
 
 /** The lock scope of each package load, from the manifests above its directory; sorted, each once. */

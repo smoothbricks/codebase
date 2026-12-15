@@ -262,6 +262,26 @@ it('keys the loads of a directory each once, sorted, and nothing no manifest dec
   });
 });
 
+it('keys a root-level workspace:* declaration by the member runtime lock-scope node instead of an invalid npm external node', () => {
+  const rootWithWorkspacePlugin: ManifestDeclarations = {
+    root: '.',
+    declared: new Set(['ttsc', '@scope/ws-plugin', '@scope/unlinked-ws-plugin']),
+    workspaceRoots: new Map([
+      ['@scope/ws-plugin', 'packages/ws-plugin'],
+      ['@scope/unlinked-ws-plugin', null],
+    ]),
+  };
+  expect(bunLoadScope([member, rootWithWorkspacePlugin], '@scope/ws-plugin')).toBe(
+    bunLockRuntimeNodeName('packages/ws-plugin'),
+  );
+  expect(bunLoadScope([member, rootWithWorkspacePlugin], '@scope/unlinked-ws-plugin')).toBeNull();
+  expect(
+    bunLoadInput([member, rootWithWorkspacePlugin], ['ttsc', '@scope/ws-plugin', '@scope/unlinked-ws-plugin']),
+  ).toEqual({
+    externalDependencies: [bunLockRuntimeNodeName('packages/ws-plugin'), 'ttsc'],
+  });
+});
+
 it('names the @types and tslib a TypeScript compile finds by ancestry, never the root tooling', () => {
   expect(typescriptLoads([member, root])).toEqual(['@types/a', '@types/bun', 'tslib']);
 });

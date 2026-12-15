@@ -35,6 +35,7 @@ import {
   manifestsAbove,
   type PackageLoad,
   refuseUndeclaredImports,
+  resolveWorkspaceMemberRoot,
   specifierPackage,
   typescriptLoads,
 } from './bun-lock-scope.js';
@@ -382,7 +383,26 @@ function addTypescriptConfigAncestors(
   const directory = relative(workspaceRoot, dirname(configPath)).replaceAll('\\', '/') || '.';
   const config = readCachedTsconfig(configPath, parsedConfigs);
   for (const transform of typescriptTransforms(config)) {
-    chain.transformLoads.push({ directory, name: specifierPackage(transform) });
+    const pkgName = specifierPackage(transform);
+    chain.transformLoads.push({ directory, name: pkgName });
+    const memberRoot = resolveWorkspaceMemberRoot(workspaceRoot, pkgName);
+    if (memberRoot !== null) {
+      chain.inputs.add(`{workspaceRoot}/${memberRoot}/package.json`);
+      if (existsSync(join(workspaceRoot, memberRoot, 'plugin.cjs'))) {
+        chain.inputs.add(`{workspaceRoot}/${memberRoot}/plugin.cjs`);
+      }
+      if (existsSync(join(workspaceRoot, memberRoot, 'plugin'))) {
+        chain.inputs.add(`{workspaceRoot}/${memberRoot}/plugin/**/*`);
+        chain.inputs.add(`!{workspaceRoot}/${memberRoot}/plugin/go.work`);
+        chain.inputs.add(`!{workspaceRoot}/${memberRoot}/plugin/go.work.sum`);
+      }
+    }
+    if (
+      pkgName === '@smoothbricks/ttsc-lint-anti-slop' &&
+      existsSync(join(workspaceRoot, '.config/anti-slop-baseline.json'))
+    ) {
+      chain.inputs.add('{workspaceRoot}/.config/anti-slop-baseline.json');
+    }
   }
   for (const specifier of typescriptConfigExtends(configPath, config)) {
     const ancestor = resolveTypescriptConfigExtends(specifier, configPath);
