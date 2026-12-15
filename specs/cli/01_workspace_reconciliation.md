@@ -142,9 +142,9 @@ rules still apply.
 
 The directory-string form remains an explicit live link. The existing
 `{ directory, snapshot: { targets, artifactModules } }` form remains an explicit capture of current, attested provider
-bytes on each entry. Both forms keep their existing behavior; neither is a fixed pin. CI still uses lockfile-published
-packages and does not apply developer links. Managed-file drift checks remain independent: pinning changes their input,
-not which differences they accept.
+bytes on each entry. Both forms keep their existing behavior; neither is a fixed pin. Without `smoo.gitSources` (below),
+CI still uses lockfile-published packages and does not apply developer links. Managed-file drift checks remain
+independent: pinning changes their input, not which differences they accept.
 
 A developer link selects the package's whole install surface, its bins included. Bun links every installed package's
 declared bins into its tree's `node_modules/.bin` through the package's alias, and a link that replaces the package
@@ -206,6 +206,53 @@ succeeds with no step between. The environment-capture pass (`DEVENV_SKIP_TASKS`
 asks nothing, and a manifest that declares no links starts no process for the question. Only the planner's refusal stops
 entry: a failed install, or a link the tasks could not bring current, still loads the shell so the tools to repair it
 stay available.
+
+## Cross-repository Git-ref slices (`smoo.gitSources`)
+
+Bun's native Git dependency specifiers clone whole repository roots without selecting monorepo package subdirectories or
+building multi-target provider graphs (`tsc-js`, native binaries, and Rust NAPI/WASM outputs), while gating commits on
+registry semver releases stalls cross-repository changes. Root `package.json` `smoo.gitSources` pairs exact Git commit
+pins with `smoo.developerLinks` without changing `bun.lock`:
+
+```json
+{
+  "smoo": {
+    "gitSources": {
+      "provider": { "remote": "<git-remote-url>", "rev": "<40 lowercase hex digits>" }
+    },
+    "developerLinks": {
+      "@scope/pkg": "../provider/packages/1-base/pkg"
+    }
+  }
+}
+```
+
+1. **Unmodified `bun install` + immediate `postinstall` binding:** `dependencies` and `catalog` retain their baseline
+   registry specifiers so `bun install` and `bun.lock` run untouched. Root `postinstall`
+   (`bun tooling/direnv/developer-links.ts`) and `smoo monorepo link-git-sources` share the single managed
+   `developer-links.ts` implementation and reconcile `node_modules/<pkg>` plus `node_modules/.bin`
+   (`refreshDeveloperBins`) immediately after install:
+   - **Sibling checkout present on disk (default local development):** When `../<repoAlias>/...` exists beside the
+     consumer's main checkout (`linkAnchor`) and neither `CI` (`GITHUB_ACTIONS=true`) nor `--frozen-git-sources` is set,
+     `developer-links.ts` binds the live sibling directory and enforces `.build-inputs.json` currentness exactly as for
+     any live developer link.
+   - **CI, `--frozen-git-sources`, or absent sibling checkout:** When `smoo.gitSources.<repoAlias>` is declared for a
+     `../<repoAlias>/...` link and the sibling checkout is absent (or `CI` / `--frozen-git-sources` is active),
+     `developer-links.ts` / `smoo monorepo link-git-sources` reuses an already-verified `.cache/linked-snapshots` entry
+     matching `(remote, rev, directory)` when present; otherwise it shallow-fetches `rev`
+     (`git fetch --depth=1 --filter=blob:none`) into the host Git-source cache (`$COWSHED_BUILD_CACHE/smoo-git-sources`
+     when set, else `~/.cache/smoo/git-sources`), runs the minimal provider target closure via `bun` and `nx` (reusing
+     `NX_SELF_HOSTED_REMOTE_CACHE_SERVER` when configured), seals the verified package slice (`packedFiles` and
+     `.build-inputs.json`) into `.cache/linked-snapshots`, and binds `node_modules/<pkg>` and `node_modules/.bin`.
+2. **Remote-verified pinning vs. offline policy check (`UNPUSHED_LINK_REV`):** Following "Policy checks do not use the
+   network" above, `smoo monorepo check` stays completely offline: it verifies that every
+   `smoo.gitSources.<repoAlias>.rev` is 40 lowercase hex digits (never a branch or floating tag) and that every
+   `../<repoAlias>/...` entry using Git-source materialization names a declared `<repoAlias>`.
+   `smoo monorepo pin-git-sources` performs the network step when the pin moves: it reads each sibling checkout's `HEAD`
+   40-hex commit OID, verifies via `git ls-remote` / remote-tracking refs that `rev` is reachable on `remote` with zero
+   dirty or untracked files in the linked closure — refusing unpushed or dirty provider trees with `UNPUSHED_LINK_REV`
+   naming the unpushed commit or dirty paths — and writes `smoo.gitSources.<repoAlias>.rev`. Reaching the Git remote,
+   never a registry version bump, is the sole publication requirement to land a cross-repository change.
 
 ## Acceptance
 
