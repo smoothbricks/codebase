@@ -20,6 +20,7 @@ import {
   applyNxPatchDefaults,
   applyNxPluginDefaults,
   applyNxProjectNameDefaults,
+  applyPublicPackageDefaults,
   applyRootScriptDefaults,
   applyWorkspaceDependencyDefaults,
   listValidCommitScopes,
@@ -1862,6 +1863,45 @@ describe('workspace package script policy', () => {
     try {
       const resolvedTargetsByProject = new Map([['web', new Set(['build', 'lint', 'test'])]]);
       expect(validateWorkspaceDependencies(root, { resolvedTargetsByProject })).toBe(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps scriptc before types in public package export conditions', async () => {
+    const root = await createWorkspace({
+      rootName: '@fixture/root',
+      packages: [],
+    });
+    try {
+      const pkgPath = join(root, 'packages/lib/package.json');
+      await writeJson(pkgPath, {
+        name: '@fixture/lib',
+        version: '0.1.0',
+        exports: {
+          '.': {
+            default: './dist/index.js',
+            types: './dist/index.d.ts',
+            import: './dist/index.js',
+            scriptc: './src/index.ts',
+          },
+        },
+        nx: { name: 'lib', tags: ['npm:public'] },
+      });
+
+      applyPublicPackageDefaults(root);
+
+      const updated = await readJson(pkgPath);
+      expect(JSON.stringify(updated.exports)).toBe(
+        JSON.stringify({
+          '.': {
+            scriptc: './src/index.ts',
+            types: './dist/index.d.ts',
+            import: './dist/index.js',
+            default: './dist/index.js',
+          },
+        }),
+      );
     } finally {
       await rm(root, { recursive: true, force: true });
     }

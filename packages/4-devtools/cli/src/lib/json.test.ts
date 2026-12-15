@@ -74,6 +74,24 @@ describe('dependencyVersion through root catalogs', () => {
       catalogs: { ui: { react: '19.2.8' } },
     });
   });
+
+  it('keeps dependency keys alphabetically sorted when inserting a new entry', () => {
+    const root: PackageJson = {};
+    const dependencies: Record<string, string> = {
+      '@types/node': 'catalog:',
+      verdaccio: '6.8.0',
+    };
+    expect(setDependencyVersion(root, dependencies, 'oxlint-plugin-react-doctor', '^0.9.23')).toBe(true);
+    expect(setDependencyVersion(root, dependencies, 'eslint-plugin-react-you-might-not-need-an-effect', '^1.4.0')).toBe(
+      true,
+    );
+    expect(Object.keys(dependencies)).toEqual([
+      '@types/node',
+      'eslint-plugin-react-you-might-not-need-an-effect',
+      'oxlint-plugin-react-doctor',
+      'verdaccio',
+    ]);
+  });
 });
 
 describe('ciPushBranches', () => {

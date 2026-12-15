@@ -318,6 +318,29 @@ export function dependencyVersion(
 }
 
 /**
+ * Sorts a flat string map in place by ASCII codepoint order (matching sherif's `unordered-dependencies` rule).
+ * Returns true when the key order changed.
+ */
+export function sortStringMapInPlace(record: StringMap): boolean {
+  const keys = Object.keys(record);
+  const sorted = [...keys].sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  if (keys.every((key, index) => key === sorted[index])) {
+    return false;
+  }
+  const entries = new Map(keys.map((key) => [key, record[key]]));
+  for (const key of keys) {
+    delete record[key];
+  }
+  for (const key of sorted) {
+    const value = entries.get(key);
+    if (value !== undefined) {
+      record[key] = value;
+    }
+  }
+  return true;
+}
+
+/**
  * Write `name`'s version where Bun reads it: into the root catalog entry its `catalog:` value names, so the member
  * keeps its reference, otherwise over the value itself.
  */
@@ -329,5 +352,11 @@ export function setDependencyVersion(
 ): boolean {
   const value = dependencies[name];
   const catalog = value === undefined ? null : catalogName(value);
-  return setStringProperty(catalog === null ? dependencies : ensureRootCatalog(root, catalog), name, version);
+  const target = catalog === null ? dependencies : ensureRootCatalog(root, catalog);
+  const existed = Object.hasOwn(target, name);
+  const changed = setStringProperty(target, name, version);
+  if (changed && !existed) {
+    sortStringMapInPlace(target);
+  }
+  return changed;
 }

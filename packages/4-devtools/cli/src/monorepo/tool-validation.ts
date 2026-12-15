@@ -12,6 +12,7 @@ import {
   setDependencyVersion,
   setPackageStringField,
   setStringProperty,
+  sortStringMapInPlace,
   writeJsonObject,
 } from '../lib/json.js';
 import { describeRemoteHttpTimeout, remoteRequest } from '../lib/remote-http.js';
@@ -218,6 +219,7 @@ export async function applyRootDevDependencyDefaults(root: string, context: Tool
     delete devDependencies[cliPackageName];
     changed = true;
   }
+  changed = sortStringMapInPlace(devDependencies) || changed;
   changed = syncTtscPatch(pkg) || changed;
   if (changed) {
     writeJsonObject(join(root, 'package.json'), pkg);
@@ -246,6 +248,7 @@ async function applyRootPackageToolDefaults(root: string, context: ToolContext):
     delete devDependencies[cliPackageName];
     dependencyChanged = true;
   }
+  dependencyChanged = sortStringMapInPlace(devDependencies) || dependencyChanged;
   workspaceChanged = addWorkspacePattern(pkg, 'tooling');
   dependencyChanged = syncTtscPatch(pkg) || dependencyChanged;
   if (dependencyChanged || workspaceChanged) {
