@@ -3298,8 +3298,8 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       // shows up here rather than silently leaving the sweep below empty.
       expect(cached.map(([name]) => name).sort()).toEqual([
         'bench',
-        'cargo-cross-test-aarch64-apple-darwin',
-        'cargo-cross-test-archive-aarch64-apple-darwin',
+        'cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin',
+        'cargo-cross-test-crate-ferris-core-aarch64-apple-darwin',
         'cargo-fetch',
         'cargo-lint',
         'cargo-lint-cross',
@@ -3563,8 +3563,8 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
           expect([name, config]).toEqual([name, pluginNextestConfig]);
         }
         expect(configured.sort()).toEqual([
-          'cargo-cross-test-aarch64-apple-darwin',
-          'cargo-cross-test-archive-aarch64-apple-darwin',
+          'cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin',
+          'cargo-cross-test-crate-ferris-core-aarch64-apple-darwin',
         ]);
         inferred.push(JSON.stringify(project, null, 2));
       }
@@ -4982,16 +4982,39 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       await workspace.write('packages/ferris/scripts/cargo-for-nextest.sh', '#!/bin/sh\nexec cargo "$@"\n');
 
       const targets = await inferProjectTargets(workspace, 'packages/ferris/package.json');
-      const archive = targets['cargo-cross-test-archive-aarch64-apple-darwin'];
-      const run = targets['cargo-cross-test-aarch64-apple-darwin'];
+      const archiveAgg = targets['cargo-cross-test-archive-aarch64-apple-darwin'];
+      const runAgg = targets['cargo-cross-test-aarch64-apple-darwin'];
+      const archive = targets['cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin'];
+      const run = targets['cargo-cross-test-crate-ferris-core-aarch64-apple-darwin'];
 
-      // A distinct archive file, declared as this target's output: the host
-      // test build's metadata must survive a cross build and each must be cached as itself.
-      expect(archive?.outputs).toEqual(['{projectRoot}/.cache/nextest/archive-aarch64-apple-darwin.tar.zst']);
+      // Aggregates are lightweight nx:noop targets fanning out to per-crate leaves so
+      // every cached archive stays well below the 100 MB remote-cache payload ceiling.
+      expect(archiveAgg).toMatchObject({
+        executor: 'nx:noop',
+        cache: true,
+        inputs: [{ externalDependencies: [] }],
+        outputs: [],
+        dependsOn: ['cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin'],
+      });
+      expect(runAgg).toMatchObject({
+        executor: 'nx:noop',
+        cache: true,
+        inputs: [{ externalDependencies: [] }],
+        outputs: [],
+        dependsOn: ['cargo-cross-test-crate-ferris-core-aarch64-apple-darwin'],
+      });
+
+      // A distinct per-crate archive file, declared as this leaf target's output: the host
+      // test build's metadata must survive a cross build and each crate caches independently.
+      expect(archive?.outputs).toEqual([
+        '{projectRoot}/.cache/nextest/archive-aarch64-apple-darwin/ferris-core.tar.zst',
+      ]);
       expect(targets['cargo-test-ferris-core']?.outputs).toEqual([]);
       expect(archive?.cache).toBe(true);
-      // The lock-scope node the host test build names: the archive builds against the same locked crates.
-      expect(archive?.inputs).toContainEqual({ externalDependencies: ['cargo-lock:packages/ferris'] });
+      // Scoped to the crate's own lock-scope node, not the whole workspace.
+      expect(archive?.inputs).toContainEqual({
+        externalDependencies: ['cargo-lock:packages/ferris/crates/ferris-core'],
+      });
       expect(archive?.inputs).toContain('{projectRoot}/scripts/cargo-for-nextest.sh');
       expect(archive?.options?.env).toEqual({ CARGO: 'scripts/cargo-for-nextest.sh' });
       // The runner needs no driver: it never invokes cargo at all.
@@ -5000,14 +5023,14 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(run?.cache).toBe(true);
       expect(run?.outputs).toEqual([]);
       expect(run?.inputs).toContainEqual(
-        arrivedFileHashInput('packages/ferris/.cache/nextest/archive-aarch64-apple-darwin.tar.zst'),
+        arrivedFileHashInput('packages/ferris/.cache/nextest/archive-aarch64-apple-darwin/ferris-core.tar.zst'),
       );
       expect(run?.inputs).toContain('{projectRoot}/.config/nextest.toml');
       expect(archive?.options?.commands).toBeUndefined();
       // `cargo-nextest`, not `cargo nextest`: cargo overwrites CARGO for its
       // subcommands, and CARGO is the only seam a cross cargo driver has.
       expect(String(archive?.options?.command)).toMatch(
-        /^mkdir -p \.cache\/nextest && cargo-nextest nextest archive --workspace --target aarch64-apple-darwin --frozen --archive-file \.cache\/nextest\/archive-aarch64-apple-darwin\.tar\.zst --user-config-file none --tool-config-file "smoo:\$PWD\/.*nextest\.toml"$/,
+        /^mkdir -p \.cache\/nextest\/archive-aarch64-apple-darwin && cargo-nextest nextest archive -p ferris-core --target aarch64-apple-darwin --frozen --archive-file \.cache\/nextest\/archive-aarch64-apple-darwin\/ferris-core\.tar\.zst --user-config-file none --tool-config-file "smoo:\$PWD\/.*nextest\.toml"$/,
       );
       expect(archive?.configurations?.[RELEASE_CONFIGURATION]).toBeUndefined();
       expect(run?.configurations?.[RELEASE_CONFIGURATION]).toBeUndefined();
@@ -5016,16 +5039,22 @@ describe('@smoothbricks/nx-plugin inferred targets', () => {
       expect(archive?.dependsOn).toEqual(['cargo-fetch']);
       expect(run?.dependsOn).toEqual([]);
       expect(String(run?.options?.command)).toMatch(
-        /^cargo-nextest nextest run --archive-file \.cache\/nextest\/archive-aarch64-apple-darwin\.tar\.zst --workspace-remap \. --no-tests=pass --user-config-file none --tool-config-file "smoo:\$PWD\/.*nextest\.toml"$/,
+        /^cargo-nextest nextest run --archive-file \.cache\/nextest\/archive-aarch64-apple-darwin\/ferris-core\.tar\.zst --workspace-remap \. --no-tests=pass --user-config-file none --tool-config-file "smoo:\$PWD\/.*nextest\.toml"$/,
       );
       expect(run?.executor).toBe('@smoothbricks/nx-plugin:bounded-exec');
-      // Not a crate: the per-crate coverage policy reads `cargo-test-<name>`,
-      // so a triple must not land in that namespace, and neither target may
-      // join the test aggregate a host machine runs.
+      // Not a crate in `cargo-test-*`: neither aggregate nor leaf may land in
+      // that namespace or join the host test / build aggregates.
       expect(packageNameFromCargoTestTarget('cargo-cross-test-archive-aarch64-apple-darwin')).toBeNull();
       expect(packageNameFromCargoTestTarget('cargo-cross-test-aarch64-apple-darwin')).toBeNull();
+      expect(
+        packageNameFromCargoTestTarget('cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin'),
+      ).toBeNull();
+      expect(packageNameFromCargoTestTarget('cargo-cross-test-crate-ferris-core-aarch64-apple-darwin')).toBeNull();
       expect(targets['cargo-test']?.dependsOn).toEqual(['cargo-test-ferris-core']);
       expect(targets.build?.dependsOn ?? []).not.toContain('cargo-cross-test-archive-aarch64-apple-darwin');
+      expect(targets.build?.dependsOn ?? []).not.toContain(
+        'cargo-cross-test-crate-archive-ferris-core-aarch64-apple-darwin',
+      );
       expectNoSchedulerThrottle(targets);
     } finally {
       await workspace.cleanup();

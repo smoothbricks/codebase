@@ -369,46 +369,77 @@ export function planPlatformTestManifest(input: PlanPlatformTestManifestInput): 
     ? defaultToolConfig
     : undefined;
 
+  const pushArchiveOrDirectory = (
+    project: string,
+    archivePathRaw: string,
+    cwd: string,
+    targetOverride: string | undefined,
+    toolConfigOverride: string | undefined,
+    extraArgs: readonly string[] | undefined,
+  ): void => {
+    const rel = archivePathRaw.split('\\').join('/').replace(/\/$/, '');
+    const abs = path.resolve(input.workspaceRoot, rel);
+    const toolConfigPath = toolConfigOverride ?? resolvedDefaultToolConfig;
+    if (existsSync(abs) && statSync(abs).isDirectory()) {
+      const files = readdirSync(abs)
+        .filter((name) => name.endsWith('.tar.zst'))
+        .sort();
+      for (const file of files) {
+        const entryRel = path.posix.join(rel, file);
+        if (seenArchives.has(entryRel)) continue;
+        seenArchives.add(entryRel);
+        const crateName = file.slice(0, -'.tar.zst'.length);
+        nextestArchives.push({
+          project,
+          target: targetOverride ?? `cargo-cross-test-crate-${crateName}-${input.targetTriple}`,
+          archivePath: entryRel,
+          cwd,
+          ...(toolConfigPath === undefined ? {} : { toolConfigPath }),
+          ...(extraArgs === undefined ? {} : { extraArgs: [...extraArgs] }),
+        });
+      }
+      return;
+    }
+    if (seenArchives.has(rel)) return;
+    seenArchives.add(rel);
+    nextestArchives.push({
+      project,
+      target: targetOverride ?? `cargo-cross-test-${input.targetTriple}`,
+      archivePath: rel,
+      cwd,
+      ...(toolConfigPath === undefined ? {} : { toolConfigPath }),
+      ...(extraArgs === undefined ? {} : { extraArgs: [...extraArgs] }),
+    });
+  };
+
   if (input.nextestArchives !== undefined) {
     for (const item of input.nextestArchives) {
-      const rel = item.archivePath.split('\\').join('/');
-      if (seenArchives.has(rel)) continue;
-      seenArchives.add(rel);
-      const toolConfigPath = item.toolConfigPath ?? resolvedDefaultToolConfig;
-      nextestArchives.push({
-        project: item.project,
-        target: item.target ?? `cargo-cross-test-${input.targetTriple}`,
-        archivePath: rel,
-        cwd: item.cwd ?? '.',
-        ...(toolConfigPath === undefined ? {} : { toolConfigPath }),
-        ...(item.extraArgs === undefined ? {} : { extraArgs: [...item.extraArgs] }),
-      });
+      pushArchiveOrDirectory(
+        item.project,
+        item.archivePath,
+        item.cwd ?? '.',
+        item.target,
+        item.toolConfigPath,
+        item.extraArgs,
+      );
     }
   } else {
+    const defaultArchiveDir = `.cache/nextest/archive-${input.targetTriple}`;
     const defaultArchive = `.cache/nextest/archive-${input.targetTriple}.tar.zst`;
-    if (existsSync(path.resolve(input.workspaceRoot, defaultArchive))) {
-      seenArchives.add(defaultArchive);
-      nextestArchives.push({
-        project: '@workspace',
-        target: `cargo-cross-test-${input.targetTriple}`,
-        archivePath: defaultArchive,
-        cwd: '.',
-        ...(resolvedDefaultToolConfig === undefined ? {} : { toolConfigPath: resolvedDefaultToolConfig }),
-      });
+    if (existsSync(path.resolve(input.workspaceRoot, defaultArchiveDir))) {
+      pushArchiveOrDirectory('@workspace', defaultArchiveDir, '.', undefined, undefined, undefined);
+    } else if (existsSync(path.resolve(input.workspaceRoot, defaultArchive))) {
+      pushArchiveOrDirectory('@workspace', defaultArchive, '.', undefined, undefined, undefined);
     }
     for (const projectName of projectNames) {
       const node = input.projects[projectName];
       if (node === undefined) continue;
+      const projArchiveDir = path.posix.join(node.root || '.', defaultArchiveDir).replace(/^\.\//, '');
       const projArchive = path.posix.join(node.root || '.', defaultArchive).replace(/^\.\//, '');
-      if (!seenArchives.has(projArchive) && existsSync(path.resolve(input.workspaceRoot, projArchive))) {
-        seenArchives.add(projArchive);
-        nextestArchives.push({
-          project: projectName,
-          target: `cargo-cross-test-${input.targetTriple}`,
-          archivePath: projArchive,
-          cwd: node.root || '.',
-          ...(resolvedDefaultToolConfig === undefined ? {} : { toolConfigPath: resolvedDefaultToolConfig }),
-        });
+      if (existsSync(path.resolve(input.workspaceRoot, projArchiveDir))) {
+        pushArchiveOrDirectory(projectName, projArchiveDir, node.root || '.', undefined, undefined, undefined);
+      } else if (existsSync(path.resolve(input.workspaceRoot, projArchive))) {
+        pushArchiveOrDirectory(projectName, projArchive, node.root || '.', undefined, undefined, undefined);
       }
     }
   }
@@ -776,6 +807,21 @@ export async function runPlatformTestManifest(
       (manifest.targetArch === 'x64' && hostArch === 'x64'));
 
   if (shouldContinue()) {
+    if (canExecuteNative && hostPlatform === 'darwin' && manifest.nextestArchives.length > 0) {
+      const existingArchives = manifest.nextestArchives
+        .map((archive) => path.resolve(options.workspaceRoot, archive.archivePath))
+        .filter((absPath) => existsSync(absPath));
+      if (existingArchives.length > 0) {
+        await prepareDarwinNextestRuntime(
+          options.workspaceRoot,
+          existingArchives,
+          manifest.targetTriple,
+          baseEnv,
+          quiet,
+          log,
+        );
+      }
+    }
     for (const archive of manifest.nextestArchives) {
       const id = `${archive.project}:${archive.target}`;
       if (!canExecuteNative) {
@@ -804,16 +850,6 @@ export async function runPlatformTestManifest(
         continue;
       }
       const cwd = path.resolve(options.workspaceRoot, archive.cwd);
-      if (hostPlatform === 'darwin') {
-        await prepareDarwinNextestRuntime(
-          options.workspaceRoot,
-          absArchive,
-          manifest.targetTriple,
-          baseEnv,
-          quiet,
-          log,
-        );
-      }
       const nextestConfigPath = path.join(cwd, '.config/nextest.toml');
       const hasRuntimeOnlyProfile =
         existsSync(nextestConfigPath) && readFileSync(nextestConfigPath, 'utf8').includes('[profile.runtime-only]');
@@ -1091,7 +1127,7 @@ async function isCommandAvailable(command: string, cwd: string, env: NodeJS.Proc
 
 async function prepareDarwinNextestRuntime(
   workspaceRoot: string,
-  absArchive: string,
+  absArchives: readonly string[],
   targetTriple: string,
   env: NodeJS.ProcessEnv,
   quiet: boolean,
@@ -1111,22 +1147,25 @@ async function prepareDarwinNextestRuntime(
   const sweepMember = `target/${targetTriple}/debug/cowshed-test-sweep`;
   const sweepDest = path.join(workspaceRoot, 'packages/6-platform/cowshed/.cache/apfs-test-sweep/cowshed-test-sweep');
   if (!existsSync(sweepDest)) {
-    const check = await execCommand('tar', ['-tf', absArchive, sweepMember], {
-      cwd: workspaceRoot,
-      env,
-      captureOutput: true,
-      quiet: true,
-      timeoutMs: 30_000,
-    });
-    if (check.exitCode === 0) {
-      mkdirSync(path.dirname(sweepDest), { recursive: true });
-      const extracted = await execCommand(
-        'sh',
-        ['-c', 'tar -xOf "$1" "$2" > "$3" && chmod 0755 "$3"', '_', absArchive, sweepMember, sweepDest],
-        { cwd: workspaceRoot, env, captureOutput: true, quiet: true, timeoutMs: 30_000 },
-      );
-      if (extracted.exitCode === 0) {
-        log(`[platform-test-runner] extracted ${sweepMember} -> ${path.relative(workspaceRoot, sweepDest)}`);
+    for (const absArchive of absArchives) {
+      const check = await execCommand('tar', ['-tf', absArchive, sweepMember], {
+        cwd: workspaceRoot,
+        env,
+        captureOutput: true,
+        quiet: true,
+        timeoutMs: 30_000,
+      });
+      if (check.exitCode === 0) {
+        mkdirSync(path.dirname(sweepDest), { recursive: true });
+        const extracted = await execCommand(
+          'sh',
+          ['-c', 'tar -xOf "$1" "$2" > "$3" && chmod 0755 "$3"', '_', absArchive, sweepMember, sweepDest],
+          { cwd: workspaceRoot, env, captureOutput: true, quiet: true, timeoutMs: 30_000 },
+        );
+        if (extracted.exitCode === 0) {
+          log(`[platform-test-runner] extracted ${sweepMember} -> ${path.relative(workspaceRoot, sweepDest)}`);
+          break;
+        }
       }
     }
   }

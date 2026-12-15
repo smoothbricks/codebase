@@ -68,7 +68,7 @@ const codebaseWorkflowOptions: PublishWorkflowDefinitionOptions = {
     writeTokenSecret: 'MBX_REMOTE_TOKEN',
     readTokenSecret: 'MBX_REMOTE_READ_TOKEN',
   },
-  crossTestArchives: [{ triple: 'aarch64-apple-darwin', path: '.cache/nextest/archive-aarch64-apple-darwin.tar.zst' }],
+  crossTestArchives: [{ triple: 'aarch64-apple-darwin', path: '.cache/nextest/archive-aarch64-apple-darwin' }],
   goCrossTestManifests: [
     {
       project: 'lmao-ttsc',

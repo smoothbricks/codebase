@@ -246,30 +246,72 @@ export function cargoCrossTestArchiveTargetName(triple: string): string {
   return `cargo-cross-test-archive-${triple}`;
 }
 
-/** The bounded runner that executes one triple's archive. */
+/**
+ * Per-crate cross-compiled test archive target, sitting under `cargo-cross-test-`
+ * (so it never enters the `build` aggregate or per-crate `cargo-test-` coverage)
+ * and distinct from the workspace-level `cargo-cross-test-archive-<triple>`
+ * aggregate so each crate caches and uploads independently below Cloudflare's
+ * 100 MB remote-cache payload ceiling.
+ */
+export function cargoCrossTestCrateArchiveTargetName(packageName: string, triple: string): string {
+  return `cargo-cross-test-crate-archive-${packageName}-${triple}`;
+}
+
+/** The bounded runner that executes one triple's archive (or aggregates per-crate runners). */
 export function cargoCrossTestTargetName(triple: string): string {
   return `cargo-cross-test-${triple}`;
 }
 
+/** The bounded runner that executes one crate's cross-compiled test archive. */
+export function cargoCrossTestCrateTargetName(packageName: string, triple: string): string {
+  return `cargo-cross-test-crate-${packageName}-${triple}`;
+}
+
+/** Directory holding per-crate cross-compiled test archives for `triple`, relative to the cargo workspace root. */
+export function cargoCrossTestArchiveDir(triple: string): string {
+  return `.cache/nextest/archive-${triple}`;
+}
+
 /**
- * One archive file per triple, relative to the cargo workspace root: the only
- * test archives, since a same-platform run executes `cargo-test-build`'s binaries in place. Distinct
- * paths are what let both exist: each is a declared Nx output, so a single path
- * for two triples would let a restored cache serve one machine's binaries under
- * the other's name.
+ * Archive file path for `triple`, relative to the cargo workspace root.
+ * When `packageName` is provided, returns the per-crate archive inside
+ * `cargoCrossTestArchiveDir(triple)`; when omitted, returns the legacy
+ * workspace-wide archive path.
  */
-export function cargoCrossTestArchiveFile(triple: string): string {
-  return `.cache/nextest/archive-${triple}.tar.zst`;
+export function cargoCrossTestArchiveFile(triple: string, packageName?: string): string {
+  return packageName === undefined
+    ? `.cache/nextest/archive-${triple}.tar.zst`
+    : `${cargoCrossTestArchiveDir(triple)}/${packageName}.tar.zst`;
 }
 
 const CARGO_CROSS_TEST_ARCHIVE_PREFIX = cargoCrossTestArchiveTargetName('');
+const CARGO_CROSS_TEST_CRATE_ARCHIVE_PREFIX = 'cargo-cross-test-crate-archive-';
 
-/** Inverse of `cargoCrossTestArchiveTargetName`; null for every other target. */
+/** Inverse of `cargoCrossTestArchiveTargetName`; null for per-crate leaf archives and every other target. */
 export function cargoCrossTestTripleFromArchiveTarget(targetName: string): string | null {
   return targetName.startsWith(CARGO_CROSS_TEST_ARCHIVE_PREFIX) &&
     targetName.length > CARGO_CROSS_TEST_ARCHIVE_PREFIX.length
     ? targetName.slice(CARGO_CROSS_TEST_ARCHIVE_PREFIX.length)
     : null;
+}
+
+/** Whether `targetName` is a per-crate cross-test archive target for `triple`. */
+export function isCargoCrossTestCrateArchiveTargetForTriple(targetName: string, triple: string): boolean {
+  const suffix = `-${triple}`;
+  return (
+    targetName.startsWith(CARGO_CROSS_TEST_CRATE_ARCHIVE_PREFIX) &&
+    targetName.endsWith(suffix) &&
+    targetName.length > CARGO_CROSS_TEST_CRATE_ARCHIVE_PREFIX.length + suffix.length
+  );
+}
+
+/** Whether `targetName` is any cross-test archive target (aggregate or per-crate leaf). */
+export function isCargoCrossTestArchiveTarget(targetName: string): boolean {
+  return (
+    cargoCrossTestTripleFromArchiveTarget(targetName) !== null ||
+    (targetName.startsWith(CARGO_CROSS_TEST_CRATE_ARCHIVE_PREFIX) &&
+      targetName.length > CARGO_CROSS_TEST_CRATE_ARCHIVE_PREFIX.length)
+  );
 }
 
 /** The cached Nx target that cross-builds Go `go test -c` binaries + manifest for `triple`. */

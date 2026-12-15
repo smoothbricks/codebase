@@ -1,7 +1,9 @@
 import {
+  cargoCrossTestArchiveDir,
   cargoCrossTestArchiveFile,
   cargoCrossTestTripleFromArchiveTarget,
   goCrossTestTripleFromBuildTarget,
+  isCargoCrossTestCrateArchiveTargetForTriple,
 } from '../cross-check-policy.js';
 import { type DeploymentStage, PRODUCTION_PUSH_DEPLOY_TAG, stageDeploysProject } from '../deploy-policy.js';
 import { MACOS_PLATFORM_TARGET_GLOBS, PLATFORM_TARGET_GLOBS } from '../platform-targets.js';
@@ -134,15 +136,19 @@ export function crossTestArchivesForTest(projects: WorkspaceProjects): CiCrossTe
   const archives: CiCrossTestArchive[] = [];
   for (const project of Object.values(projects)) {
     const projectRoot = project.root;
-    for (const targetName of Object.keys(project.targets ?? {})) {
+    const projectTargetNames = Object.keys(project.targets ?? {});
+    for (const targetName of projectTargetNames) {
       const triple = cargoCrossTestTripleFromArchiveTarget(targetName);
       if (triple === null) {
         continue;
       }
-      const file = cargoCrossTestArchiveFile(triple);
+      const hasCrateArchives = projectTargetNames.some((candidate) =>
+        isCargoCrossTestCrateArchiveTargetForTriple(candidate, triple),
+      );
+      const output = hasCrateArchives ? cargoCrossTestArchiveDir(triple) : cargoCrossTestArchiveFile(triple);
       archives.push({
         triple,
-        path: projectRoot === undefined || projectRoot === '.' ? file : `${projectRoot}/${file}`,
+        path: projectRoot === undefined || projectRoot === '.' ? output : `${projectRoot}/${output}`,
       });
     }
   }

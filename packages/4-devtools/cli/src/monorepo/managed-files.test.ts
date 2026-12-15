@@ -88,6 +88,19 @@ describe('managed publish platform discovery', () => {
         path: 'packages/embedded/.cache/nextest/archive-thumbv7em-none-eabihf.tar.zst',
       },
     ]);
+    // When per-crate leaf archive targets exist beside the aggregate, the archive
+    // path is the directory holding each crate's independently cached .tar.zst.
+    expect(
+      crossTestArchivesForTest({
+        '@acme/codebase': {
+          root: '.',
+          targets: {
+            'cargo-cross-test-archive-aarch64-apple-darwin': {},
+            'cargo-cross-test-crate-archive-core-aarch64-apple-darwin': {},
+          },
+        },
+      }),
+    ).toEqual([{ triple: 'aarch64-apple-darwin', path: '.cache/nextest/archive-aarch64-apple-darwin' }]);
     // A repository with no cross declaration has no such target, so the CI
     // renderer gets an empty list and renders the workflow it renders today.
     expect(crossTestArchivesForTest({ '@acme/codebase': { root: '.', targets: { test: {} } } })).toEqual([]);

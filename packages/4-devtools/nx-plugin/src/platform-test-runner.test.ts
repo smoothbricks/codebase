@@ -376,6 +376,39 @@ test('gets NAPI_RS_NATIVE_LIBRARY_PATH', () => {
     }
   });
 
+  test('expands a per-crate nextest archive directory into sorted per-crate manifest entries', () => {
+    const root = mkdtempSync(path.join(tmpdir(), 'smoo-ptr-dir-'));
+    try {
+      const archiveDir = path.join(root, '.cache/nextest/archive-aarch64-apple-darwin');
+      mkdirSync(archiveDir, { recursive: true });
+      writeFileSync(path.join(archiveDir, 'zeta.tar.zst'), 'z');
+      writeFileSync(path.join(archiveDir, 'alpha.tar.zst'), 'a');
+      writeFileSync(path.join(archiveDir, 'ignore.txt'), 'not an archive');
+
+      const manifest = planPlatformTestManifest({
+        workspaceRoot: root,
+        targetTriple: 'aarch64-apple-darwin',
+        projects: {},
+        nextestArchives: [{ project: '@workspace', archivePath: '.cache/nextest/archive-aarch64-apple-darwin' }],
+      });
+
+      expect(
+        manifest.nextestArchives.map((entry) => ({ target: entry.target, archivePath: entry.archivePath })),
+      ).toEqual([
+        {
+          target: 'cargo-cross-test-crate-alpha-aarch64-apple-darwin',
+          archivePath: '.cache/nextest/archive-aarch64-apple-darwin/alpha.tar.zst',
+        },
+        {
+          target: 'cargo-cross-test-crate-zeta-aarch64-apple-darwin',
+          archivePath: '.cache/nextest/archive-aarch64-apple-darwin/zeta.tar.zst',
+        },
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test('executes cross-built goTestManifests directly without invoking the go toolchain', async () => {
     const root = mkdtempSync(path.join(tmpdir(), 'smoo-ptr-go-'));
     try {

@@ -2,6 +2,7 @@
 
 import { parse as parseYaml } from 'yaml';
 import {
+  cargoCrossTestArchiveDir,
   cargoCrossTestArchiveFile,
   cargoCrossTestArchiveTargetName,
   cargoCrossTestTargetName,
@@ -1544,14 +1545,17 @@ ${renderCiWorkflowSteps(followUpCleanupStep(numbers), options)}`;
  */
 function crossTestArchives(options: CiWorkflowDefinitionOptions): CiCrossTestArchive[] {
   return (options.crossTestArchives ?? []).map((archive) => {
-    const suffix = cargoCrossTestArchiveFile(archive.triple);
+    const fileSuffix = cargoCrossTestArchiveFile(archive.triple);
+    const dirSuffix = cargoCrossTestArchiveDir(archive.triple);
     const path = archive.path.split('\\').join('/');
     if (!/^[a-z0-9][a-z0-9._-]*$/.test(archive.triple)) {
       throw new Error(`smoo cross test archive triple must be a target triple, got ${JSON.stringify(archive.triple)}`);
     }
-    if (path !== suffix && !path.endsWith(`/${suffix}`)) {
+    const matchesFile = path === fileSuffix || path.endsWith(`/${fileSuffix}`);
+    const matchesDir = path === dirSuffix || path.endsWith(`/${dirSuffix}`);
+    if (!matchesFile && !matchesDir) {
       throw new Error(
-        `smoo cross test archive for ${archive.triple} must be a repository-relative ${suffix}, got ${archive.path}`,
+        `smoo cross test archive for ${archive.triple} must be a repository-relative ${fileSuffix} or ${dirSuffix}, got ${archive.path}`,
       );
     }
     if (path.startsWith('/') || path.split('/').includes('..')) {
@@ -1604,8 +1608,15 @@ function darwinCrossTestTargetNames(options: CiWorkflowDefinitionOptions): strin
  * refused here instead of restoring both archives one directory too high.
  */
 function crossTestArchiveDirectory(options: CiWorkflowDefinitionOptions): string {
+  const darwin = darwinCrossTestArchives(options);
+  if (darwin.length === 1) {
+    const only = darwin[0];
+    if (only !== undefined && !only.path.endsWith('.tar.zst')) {
+      return only.path.replace(/\/$/, '');
+    }
+  }
   const directories = new Set(
-    darwinCrossTestArchives(options).map((archive) => archive.path.slice(0, archive.path.lastIndexOf('/') + 1) || './'),
+    darwin.map((archive) => archive.path.slice(0, archive.path.lastIndexOf('/') + 1) || './'),
   );
   if (directories.size > 1) {
     throw new Error(
