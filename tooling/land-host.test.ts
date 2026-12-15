@@ -12,7 +12,7 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { availableParallelism, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { Call } from './land-host.plan.ts';
 
@@ -39,11 +39,13 @@ const RUNTIME_ASSETS = 'packages/4-devtools/nx-plugin/runtime/nx-publish';
 const bun = process.execPath;
 
 const TASK = 'cowshed:cargo-test-cowshed-core-shard1';
-// The landing gate is never CPU-limited, so the wrapper asks the kernel for the core count
-// rather than carrying a constant. The fixture does the same, which means it asserts that the
-// wrapper reads the host - not that it passes some number this file happens to know.
-const CORES = String(availableParallelism());
-const GATE = ['run-many', '-t', 'gate', `--parallel=${CORES}`, '--nx-bail=false', '--outputStyle=static-failures-only'];
+// The landing gate is never CPU-limited, so the wrapper asks the kernel for the live core count
+// rather than carrying a constant. The bun stub records what availableParallelism() returned during
+// the gate call and fake-nx resolves <CORES> against that exact live reading (avoiding races when
+// a container cpuset shifts between module load and child invocation).
+const GATE = ['run-many', '-t', 'gate', '--parallel=<CORES>', '--nx-bail=false', '--outputStyle=static-failures-only'];
+const gateCommand = (cores: string): string =>
+  `run-many -t gate --parallel=${cores} --nx-bail=false --outputStyle=static-failures-only`;
 const DAEMON_STOP: Call = { args: ['daemon', '--stop'], exit: 0 };
 const passingRun = (args: readonly string[]): Call => ({ args, exit: 0 });
 /** The shipping guard checks only the bytes the gate's own graph produced: it runs nothing else. */
@@ -127,6 +129,12 @@ exit 64
   bun: `#!/bin/sh
 case $1 in
 nx) shift; exec "$FIX_BUN" "$FIX_FAKE_NX" "$@" ;;
+-e)
+  out=$("$FIX_BUN" "$@") || exit $?
+  printf '%s' "$out" >"$FIX_STATE/cores.txt"
+  printf '%s' "$out"
+  exit 0
+  ;;
 esac
 exec "$FIX_BUN" "$@"
 `,
@@ -191,6 +199,8 @@ interface GateRun {
   readonly status: number;
   /** What the script said on stderr. */
   readonly log: string;
+  /** Live core count observed by land-host.sh when invoking the gate, or empty if not reached. */
+  readonly cores: string;
   /** The nx calls it made, in order. */
   readonly nx: readonly string[];
   /** The cowshed calls it made, in order, each as its subcommand and first argument. */
@@ -301,11 +311,13 @@ function fixture({ replayFails = false, publishFails = false }: FixtureOptions =
         if (match[1] !== undefined) roots.push(match[1]);
       }
       const nxLog = join(state, 'nx.log');
+      const coresLog = join(state, 'cores.txt');
       const replayLog = join(state, 'replay.args');
       const cowshedLog = join(state, 'cowshed.log');
       return {
         status: run.status ?? -1,
         log: run.stderr,
+        cores: existsSync(coresLog) ? readFileSync(coresLog, 'utf8').trim() : '',
         nx: existsSync(nxLog) ? readFileSync(nxLog, 'utf8').trimEnd().split('\n') : [],
         replayArgs: existsSync(replayLog) ? readFileSync(replayLog, 'utf8').trimEnd().split('\n') : undefined,
         cowshed: existsSync(cowshedLog) ? readFileSync(cowshedLog, 'utf8').trimEnd().split('\n') : [],
@@ -335,7 +347,7 @@ describe('land-host.sh --gate', () => {
     ]);
     expect(run.status, run.log).toBe(0);
     expect(run.log).toContain('gating');
-    expect(run.nx).toEqual(['daemon --stop', WIRING(base).join(' '), GATE.join(' '), ...SHIPPING_NX]);
+    expect(run.nx).toEqual(['daemon --stop', WIRING(base).join(' '), gateCommand(run.cores), ...SHIPPING_NX]);
     expect(new Set(run.cowshed.map((call) => call.split(' ')[0]))).toEqual(new Set(['path', 'exec']));
     expect(run.log).not.toContain('capture-prefix');
     expect(run.log).toContain('capture-suffix');
@@ -354,7 +366,7 @@ describe('land-host.sh --gate', () => {
     git(gate.main, 'commit', '-q', '-m', 'docs: a doc commit lands');
     const run = gate.gate([DAEMON_STOP, passingRun(WIRING(base)), passingRun(GATE), ...SHIPPING]);
     expect(run.status, run.log).toBe(0);
-    expect(run.nx).toEqual(['daemon --stop', WIRING(base).join(' '), GATE.join(' '), ...SHIPPING_NX]);
+    expect(run.nx).toEqual(['daemon --stop', WIRING(base).join(' '), gateCommand(run.cores), ...SHIPPING_NX]);
   });
 
   it('names the build-script environment the shed recorded and the gate shell does not give, and passes anyway', () => {
@@ -371,7 +383,7 @@ describe('land-host.sh --gate', () => {
     expect(run.log).toContain(
       'cargo-build-script-env: SMOO_LAND_PROBE: 1 build-script run(s) of ring recorded "/usr/bin/clang"; Cargo now sees unset',
     );
-    expect(run.nx).toEqual(['daemon --stop', WIRING(base).join(' '), GATE.join(' '), ...SHIPPING_NX]);
+    expect(run.nx).toEqual(['daemon --stop', WIRING(base).join(' '), gateCommand(run.cores), ...SHIPPING_NX]);
   });
 
   // Which diagnostics the summary keeps is the failure-summary package's; this gate proves what the script does with them.
@@ -394,7 +406,7 @@ describe('land-host.sh --gate', () => {
     expect(run.log).toContain('gate exited 7; the land stops');
     // This gate left no run summary, so no failed task is read and no commit named; the verdict stands.
     expect(run.log).toContain('could not read which tasks the gate failed');
-    expect(run.nx).toEqual(['daemon --stop', WIRING(before).join(' '), GATE.join(' ')]);
+    expect(run.nx).toEqual(['daemon --stop', WIRING(before).join(' '), gateCommand(run.cores)]);
     expect(git(gate.main, 'rev-parse', 'HEAD')).toBe(before);
     expect(git(gate.ws, 'rev-parse', 'HEAD')).toBe(gated);
     expect(existsSync(join(gate.ws, 'agent-todo/land-ledger.md'))).toBe(false);
@@ -410,7 +422,7 @@ describe('land-host.sh --gate', () => {
     expect(run.status, run.log).toBe(1);
     expect(run.log).toContain('could not replay the gate output');
     expect(run.replayArgs?.slice(0, -1)).toEqual(['--kill-after=1s', '10s', 'tail', '-c', '65536']);
-    expect(run.nx).toEqual(['daemon --stop', WIRING(before).join(' '), GATE.join(' ')]);
+    expect(run.nx).toEqual(['daemon --stop', WIRING(before).join(' '), gateCommand(run.cores)]);
   });
 
   it('stops before the gate when the wiring check refuses what the rebased tree adds', () => {
@@ -462,7 +474,7 @@ describe('land-host.sh --gate', () => {
       expect(run.nx).toEqual([
         'daemon --stop',
         WIRING(base).join(' '),
-        GATE.join(' '),
+        gateCommand(run.cores),
         ...calls.map((call) => call.args.join(' ')),
       ]);
       expect(readFileSync(join(gate.state, 'publish.args'), 'utf8')).toBe(

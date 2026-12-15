@@ -25,13 +25,22 @@ if (call === undefined) {
   process.stderr.write(`fake nx: unexpected call ${index + 1}: nx ${args.join(' ')}\n`);
   process.exit(98);
 }
+const coresPath = join(state, 'cores.txt');
+const liveCores = existsSync(coresPath) ? readFileSync(coresPath, 'utf8').trim() : null;
+const resolvedExpected = call.args.map((expected) =>
+  expected.includes('<CORES>') && liveCores !== null && /^[1-9]\d*$/.test(liveCores)
+    ? expected.replaceAll('<CORES>', liveCores)
+    : expected,
+);
 const matches =
-  call.args.length === args.length &&
-  call.args.every((expected, at) =>
+  resolvedExpected.length === args.length &&
+  resolvedExpected.every((expected, at) =>
     expected.endsWith('*') ? (args[at] ?? '').startsWith(expected.slice(0, -1)) : expected === args[at],
   );
 if (!matches) {
-  process.stderr.write(`fake nx: call ${index + 1} was nx ${args.join(' ')}, scripted nx ${call.args.join(' ')}\n`);
+  process.stderr.write(
+    `fake nx: call ${index + 1} was nx ${args.join(' ')}, scripted nx ${resolvedExpected.join(' ')}\n`,
+  );
   process.exit(97);
 }
 writeFileSync(counter, String(index + 1));
