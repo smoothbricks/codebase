@@ -427,3 +427,11 @@ test('nix-post-build-hook.sh fails open silently (exit 0, empty stdout/stderr) o
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+test('setup-devenv stages nix-post-build-hook.sh under RUNNER_TEMP so historical checkouts cannot delete it', () => {
+  const action = readFileSync(join(managedAssetsRoot, 'templates/github/actions/setup-devenv/action.yml'), 'utf8');
+  expect(action).toContain('hook_path="$RUNNER_TEMP/smoo-nix-post-build-hook.sh"');
+  expect(action).toContain('cp -L "$hook_src" "$hook_path"');
+  expect(action).toContain('echo "post-build-hook = ${hook_path}" >> "$nix_conf"');
+  expect(action).not.toContain('hook_path="$GITHUB_WORKSPACE/tooling/direnv/nix-post-build-hook.sh"');
+});

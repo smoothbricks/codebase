@@ -571,8 +571,14 @@ runs:
             nix_host="${nix_host%%/*}"
             printf 'machine %s login oauth2 password %s\n' "$nix_host" "$nix_token" > "$netrc_file"
             echo "netrc-file = ${netrc_file}" >> "$nix_conf"
-            hook_path="$GITHUB_WORKSPACE/tooling/direnv/nix-post-build-hook.sh"
-            if [ -x "$hook_path" ]; then
+            hook_src="$GITHUB_WORKSPACE/tooling/direnv/nix-post-build-hook.sh"
+            if [ -x "$hook_src" ]; then
+              # Stage outside $GITHUB_WORKSPACE so historical checkouts (e.g. release
+              # repair-pending switching to an older commit before this hook existed)
+              # never delete the file out from under nix.conf.
+              hook_path="$RUNNER_TEMP/smoo-nix-post-build-hook.sh"
+              cp -L "$hook_src" "$hook_path"
+              chmod 0755 "$hook_path"
               echo "post-build-hook = ${hook_path}" >> "$nix_conf"
             fi
             {
