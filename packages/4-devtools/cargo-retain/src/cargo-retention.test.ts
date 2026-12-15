@@ -1321,7 +1321,7 @@ async function supersedesOlderToolchain(fx: Churn, older: Toolchain, newer: Tool
 async function hashMtime(meta: string): Promise<number> {
   const fingerprints = join(meta, 'fingerprint');
   const hashes = (await readdir(fingerprints)).filter(
-    (name) => !name.endsWith('.json') && name !== 'invoked.timestamp' && !/^(dep|output)-/.test(name),
+    (name) => !name.endsWith('.json') && !name.endsWith('.timestamp') && !/^(dep|output)-/.test(name),
   );
   if (hashes.length === 0) throw new Error(`no hash file under ${fingerprints}`);
   const times = await Promise.all(hashes.map(async (name) => (await lstat(join(fingerprints, name))).mtimeMs));
@@ -1341,7 +1341,15 @@ async function reportsRecencyFromStampedUse(fx: Churn, stamping: boolean): Promi
   const used = (await Promise.all(['ret-mid', 'ret-leaf', 'ret-ext'].map((pkg) => metasOf(fx.target, pkg)))).flat();
   const unused = await metasOf(fx.target, 'ret-app');
   // A hash file with no compile stamp beside it has nothing to be newer than: that is no evidence either.
-  const stamps = [...used, ...unused].map((meta) => join(meta, 'fingerprint', 'invoked.timestamp'));
+  const stamps = (
+    await Promise.all(
+      [...used, ...unused].map(async (meta) => {
+        const dir = join(meta, 'fingerprint');
+        return (await readdir(dir)).filter((name) => name.endsWith('.timestamp')).map((name) => join(dir, name));
+      }),
+    )
+  ).flat();
+  check(stamps.length, 'every compiled unit writes a fingerprint timestamp').toBeGreaterThan(0);
   for (const stamp of stamps) await rm(stamp);
   check(planned(await retain(fx.ws, { apply: false, now: Date.now() })).recency, 'no compile stamps').toEqual(unknown);
   for (const stamp of stamps) await put(stamp, '');

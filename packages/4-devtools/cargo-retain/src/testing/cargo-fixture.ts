@@ -332,7 +332,7 @@ export async function emptyHash(meta: string): Promise<void> {
   for (const name of await readdir(fingerprints)) {
     if (
       !name.endsWith('.json') &&
-      name !== 'invoked.timestamp' &&
+      !name.endsWith('.timestamp') &&
       !name.startsWith('dep-') &&
       !name.startsWith('output-')
     ) {

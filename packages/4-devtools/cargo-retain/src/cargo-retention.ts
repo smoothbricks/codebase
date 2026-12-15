@@ -648,7 +648,9 @@ function scanProfile(profile: string, targetDir: string): Result<ProfileScan, st
         anomalies.push({ path, reason: 'no-fingerprint' });
         continue;
       }
-      const invoked = Math.max(
+      // Cargo 1.102+ writes per-unit `<kind>.timestamp` inside `fingerprint/`; older
+      // Cargo wrote a shared `fingerprint/invoked.timestamp` or `run/invoked.timestamp`.
+      const legacyInvoked = Math.max(
         files.some((file) => file.name === 'invoked.timestamp' && file.isFile())
           ? (mtimeMs(join(fingerprintDir, 'invoked.timestamp')) ?? 0)
           : 0,
@@ -686,6 +688,10 @@ function scanProfile(profile: string, targetDir: string): Result<ProfileScan, st
             root = observed;
           }
         }
+        const timestampName = `${kind}.timestamp`;
+        const invoked = files.some((file) => file.name === timestampName && file.isFile())
+          ? (mtimeMs(join(fingerprintDir, timestampName)) ?? 0)
+          : legacyInvoked;
         const hashTime = mtimeMs(hashPath) ?? 0;
         if (invoked > 0 && hashTime - invoked > RECENT_USE_MS) stamped += 1;
         meta.units.push({
@@ -718,7 +724,8 @@ function scanProfile(profile: string, targetDir: string): Result<ProfileScan, st
 
 /** rustc's `s-<start µs, base 36>-<random>-<svh>`, or `-working` in the svh's place while the session is unfinished. */
 const SESSION_NAME = /^s-([0-9a-z]+)-[0-9a-z]+-([0-9a-z]+)$/;
-const INCREMENTAL_NAME = /^(.+)-[0-9a-z]+$/;
+// Cargo <=1.101 named incremental dirs `<crate>-<hash>`; Cargo 1.102+ appends a slot suffix (e.g. `-main`).
+const INCREMENTAL_NAME = /^([^-]+)-[0-9a-z]+(?:-[0-9a-z_]+)?$/;
 
 /**
  * Every `<profile>/incremental/<crate>-<id>/` and what its session names say. A profile without `incremental/` has none.
