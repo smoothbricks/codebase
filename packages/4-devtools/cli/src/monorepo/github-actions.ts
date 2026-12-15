@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { readSmooGithub } from '../lib/json.js';
 import { printCommandOutput, runResult, runStatus } from '../lib/run.js';
 
 // The GitHub Actions inputs as git pathspecs: the YAML files directly in .github/workflows (GitHub loads no
@@ -49,10 +50,12 @@ export async function validateGitHubActions(root: string, verbose = false): Prom
   );
   // Explicit inputs only: repository mode walks the filesystem into ignored directories and lints what it
   // finds there. Given files, jactionlint still detects the project and the local callers of each action.
+  const forgejo = readSmooGithub(root)?.actionsProvider === 'forgejo';
   const args = [
     '--no-online',
     '--config-file',
     config ? join('.github', config) : '/dev/null',
+    ...(forgejo ? ['--ignore=missing-permissions'] : []),
     '--shellcheck',
     shellcheck,
     '--pyflakes',

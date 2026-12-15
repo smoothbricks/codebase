@@ -235,9 +235,11 @@ export function defineCiWorkflow(options: CiWorkflowDefinitionOptions): CiWorkfl
   if (options.sourceCheckouts?.length) {
     steps.push({ kind: CiWorkflowStepKind.SourceCheckouts, name: '📦 Check out sibling sources' });
   }
+  steps.push({ kind: CiWorkflowStepKind.SetupDevenv, name: '🧱 Setup Nix/devenv' });
+  if (options.actionsProvider !== 'forgejo') {
+    steps.push({ kind: CiWorkflowStepKind.SetNxShas, name: '🧭 Set Nx SHAs' });
+  }
   steps.push(
-    { kind: CiWorkflowStepKind.SetupDevenv, name: '🧱 Setup Nix/devenv' },
-    { kind: CiWorkflowStepKind.SetNxShas, name: '🧭 Set Nx SHAs' },
     { kind: CiWorkflowStepKind.RestoreNxCache, name: '🧠 Restore Nx cache' },
     { kind: CiWorkflowStepKind.Build, name: '🔨 Build' },
   );
@@ -321,6 +323,21 @@ export function renderCiWorkflowYaml(options: CiWorkflowDefinitionOptions): stri
 }
 
 function renderCiWorkflowHeader(options: CiWorkflowDefinitionOptions): string {
+  const forgejo = options.actionsProvider === 'forgejo';
+  const workflowPermissions = forgejo
+    ? ''
+    : `
+permissions:
+  contents: read
+`;
+  const mainPermissions = forgejo
+    ? ''
+    : `    permissions:
+      # actions:write lets the drift step dispatch the managed-files workflow.
+      actions: write
+      contents: read
+${options.deploy ? '      deployments: write\n' : ''}${options.remoteCache?.auth === 'oidc' ? '      id-token: write\n' : ''}      statuses: write
+`;
   return `name: ${CI_WORKFLOW_NAME}
 
 on:
@@ -328,10 +345,8 @@ on:
     branches:
 ${renderYamlList(options.pushBranches.map(yamlScalar), 6)}
   pull_request:
-
-permissions:
-  contents: read
-
+  workflow_dispatch:
+${workflowPermissions}
 concurrency:
   # One in-flight run per pull request, and per ref for pushes. Pushes to the first
   # push branch queue behind a running workflow instead of canceling it, so every
@@ -349,22 +364,17 @@ jobs:
     name: Validate
 ${renderRunsOnLine(options.runsOn)}
     timeout-minutes: 45
-    permissions:
-      # actions:write lets the drift step dispatch the managed-files workflow.
-      actions: write
-      contents: read
-${options.deploy ? '      deployments: write\n' : ''}${options.remoteCache?.auth === 'oidc' ? '      id-token: write\n' : ''}      statuses: write
-${
-  options.privateNpm?.readTokenEnv ||
-  options.cargoCredentials !== undefined ||
-  options.remoteCache !== undefined ||
-  options.mbxRemote !== undefined
-    ? `    # Fork PRs receive no secrets, so neither a private dependency install nor an
+${mainPermissions}${
+    options.privateNpm?.readTokenEnv ||
+    options.cargoCredentials !== undefined ||
+    options.remoteCache !== undefined ||
+    options.mbxRemote !== undefined
+      ? `    # Fork PRs receive no secrets, so neither a private dependency install nor an
     # authenticated remote cache read can run there.
     if: \${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
 `
-    : ''
-}${environmentLine(options.deploy ? options.environments?.staging : undefined)}${
+      : ''
+  }${environmentLine(options.deploy ? options.environments?.staging : undefined)}${
     options.e2eDeployment
       ? `    outputs:
       deployment-stage: ${githubExpression('steps.deploy.outputs.stage')}
@@ -392,7 +402,7 @@ export function privateNpmReadTokenJobEnv(options: Pick<CiWorkflowDefinitionOpti
 function renderCiWorkflowSteps(steps: CiWorkflowStep[], options: CiWorkflowDefinitionOptions): string {
   const lines: string[] = [];
   for (const step of steps) {
-    lines.push(...sectionLinesBefore(step));
+    lines.push(...sectionLinesBefore(step, options));
     lines.push(...commentLinesForStep(step));
     lines.push(...yamlLinesForStep(step, options));
     lines.push('');
@@ -400,8 +410,11 @@ function renderCiWorkflowSteps(steps: CiWorkflowStep[], options: CiWorkflowDefin
   return `${lines.join('\n').trimEnd()}\n`;
 }
 
-function sectionLinesBefore(step: CiWorkflowStep): string[] {
-  if (step.kind === CiWorkflowStepKind.SetNxShas) {
+function sectionLinesBefore(step: CiWorkflowStep, options: CiWorkflowDefinitionOptions): string[] {
+  if (
+    step.kind === CiWorkflowStepKind.SetNxShas ||
+    (options.actionsProvider === 'forgejo' && step.kind === CiWorkflowStepKind.RestoreNxCache)
+  ) {
     return ['      # --- Nx -----------------------------------------------------------------', ''];
   }
   if (step.kind === CiWorkflowStepKind.SaveNixDevenv) {
@@ -1514,7 +1527,7 @@ function renderCrossTestExecutionJob(options: CiWorkflowDefinitionOptions): stri
     needs: main
 ${options.macosRunsOn === undefined ? '    runs-on: macos-latest' : renderRunsOnLine(options.macosRunsOn)}
     timeout-minutes: ${CROSS_TEST_JOB_TIMEOUT_MINUTES}
-${options.remoteCache?.auth === 'oidc' ? '    permissions:\n      contents: read\n      id-token: write\n' : ''}    if: \${{ needs.main.result == 'success' }}
+${options.actionsProvider !== 'forgejo' && options.remoteCache?.auth === 'oidc' ? '    permissions:\n      contents: read\n      id-token: write\n' : ''}    if: \${{ needs.main.result == 'success' }}
     env:
       GH_TOKEN: \${{ github.token }}
 ${remoteCacheJobEnvLines(options.remoteCache, 'public')}${mbxRemoteJobEnvLines(options.mbxRemote, 'public')}${cargoCredentialJobEnvLines(options.cargoCredentials)}${privateNpmReadTokenJobEnv(options)}    steps:
@@ -1631,7 +1644,7 @@ function renderCiMacosVerifyJob(options: CiWorkflowDefinitionOptions): string {
     needs: main
 ${options.macosRunsOn === undefined ? '    runs-on: macos-latest' : renderRunsOnLine(options.macosRunsOn)}
     timeout-minutes: ${CROSS_TEST_JOB_TIMEOUT_MINUTES}
-${options.remoteCache?.auth === 'oidc' ? '    permissions:\n      contents: read\n      id-token: write\n' : ''}    if: ${githubExpression("needs.main.result == 'success'")}
+${options.actionsProvider !== 'forgejo' && options.remoteCache?.auth === 'oidc' ? '    permissions:\n      contents: read\n      id-token: write\n' : ''}    if: ${githubExpression("needs.main.result == 'success'")}
     env:
       GH_TOKEN: ${githubExpression('github.token')}
 ${remoteCacheJobEnvLines(options.remoteCache, 'public')}${privateNpmReadTokenJobEnv(options)}    steps:
@@ -1695,10 +1708,7 @@ function renderE2eDeploymentJob(options: CiWorkflowDefinitionOptions): string {
     needs: main
 ${renderRunsOnLine(options.runsOn)}
     timeout-minutes: 15
-    permissions:
-      contents: read
-${options.remoteCache?.auth === 'oidc' ? '      id-token: write\n' : ''}      statuses: write
-${environmentLine(options.environments?.staging)}    if: \${{ needs.main.result == 'success' && needs.main.outputs.deployment-stage != '' }}
+${options.actionsProvider === 'forgejo' ? '' : `    permissions:\n      contents: read\n${options.remoteCache?.auth === 'oidc' ? '      id-token: write\n' : ''}      statuses: write\n`}${environmentLine(options.environments?.staging)}    if: \${{ needs.main.result == 'success' && needs.main.outputs.deployment-stage != '' }}
     env:
       GH_TOKEN: \${{ github.token }}
 ${remoteCacheJobEnvLines(options.remoteCache, 'internal')}${mbxRemoteJobEnvLines(options.mbxRemote, 'internal')}${cargoCredentialJobEnvLines(options.cargoCredentials)}${privateNpmReadTokenJobEnv(options)}    steps:
@@ -1729,11 +1739,7 @@ function renderProductionDeployJob(options: CiWorkflowDefinitionOptions): string
     needs: ${needs}
 ${renderRunsOnLine(options.runsOn)}
     timeout-minutes: 30
-    permissions:
-      contents: read
-      deployments: write
-${options.remoteCache?.auth === 'oidc' ? '      id-token: write\n' : ''}      statuses: write
-    # prettier-ignore
+${options.actionsProvider === 'forgejo' ? '' : `    permissions:\n      contents: read\n      deployments: write\n${options.remoteCache?.auth === 'oidc' ? '      id-token: write\n' : ''}      statuses: write\n`}    # prettier-ignore
     if: \${{ !cancelled() && github.event_name == 'push' && github.ref == ${stagingRefLiteral(options)} && needs.main.result == 'success'${e2eGate} }}
 ${environmentLine(options.environments?.production)}    env:
       GH_TOKEN: \${{ github.token }}

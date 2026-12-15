@@ -1431,6 +1431,20 @@ describe('renderCiWorkflowYaml with cross-built test archives', () => {
         },
       },
     });
+
+    const forgejoRendered = renderCiWorkflowYaml(
+      options({
+        actionsProvider: 'forgejo',
+        runsOn: [...nixosRunsOn],
+        macosRunsOn: ['macos-arm64', 'self-hosted'],
+        platformProducer: { kind: 'linux-cross', preflight: 'test "$(uname -s)" = Linux' },
+        platformTargetGlobs: ['*-macos'],
+        remoteCache: { serverVariable: 'NX_REMOTE_CACHE_SERVER', auth: 'oidc' },
+      }),
+    );
+    expect(forgejoRendered).not.toContain('permissions:');
+    expect(forgejoRendered).not.toContain('nrwl/nx-set-shas');
+    expect(forgejoRendered).toContain('  workflow_dispatch:\n');
   });
 });
 

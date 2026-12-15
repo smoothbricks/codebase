@@ -1101,12 +1101,16 @@ function normalizeExportConditionOrder(value: PackageExports): boolean {
     changed = normalizeExportConditionOrder(child) || changed;
   }
   const keys = Object.keys(value);
-  if (!keys.includes('types') && !keys.includes('default')) {
+  if (keys.some((key) => key.startsWith('.'))) {
+    return changed;
+  }
+  if (!keys.includes('scriptc') && !keys.includes('types') && !keys.includes('default')) {
     return changed;
   }
   const ordered = [
+    ...(keys.includes('scriptc') ? ['scriptc'] : []),
     ...(keys.includes('types') ? ['types'] : []),
-    ...keys.filter((key) => key !== 'types' && key !== 'default'),
+    ...keys.filter((key) => key !== 'scriptc' && key !== 'types' && key !== 'default'),
     ...(keys.includes('default') ? ['default'] : []),
   ];
   if (keys.join('\n') === ordered.join('\n')) {

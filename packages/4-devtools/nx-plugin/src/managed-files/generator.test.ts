@@ -113,10 +113,20 @@ describe('managed-files generator', () => {
       expect(carriers.length).toBeGreaterThan(1);
       generated.write('.github/workflows/producer.yml', producer);
       flushChanges(root, generated.listChanges());
-      const result = Bun.spawnSync(['jactionlint', '--no-online', '--config-file', '/dev/null', '--strict-exit'], {
-        cwd: root,
-        env: process.env,
-      });
+      const result = Bun.spawnSync(
+        [
+          'jactionlint',
+          '--no-online',
+          '--config-file',
+          '/dev/null',
+          ...(actionsProvider === 'forgejo' ? ['--ignore=missing-permissions'] : []),
+          '--strict-exit',
+        ],
+        {
+          cwd: root,
+          env: process.env,
+        },
+      );
       expect(result.stderr.toString() + result.stdout.toString()).toBe('');
       expect(result.exitCode).toBe(0);
     }
