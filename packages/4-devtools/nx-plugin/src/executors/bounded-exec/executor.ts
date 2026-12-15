@@ -74,6 +74,7 @@ import {
   openCapture,
   TASK_ARTIFACTS_ENV,
 } from './mutation-report.js';
+import { precompileNativeTestOnce } from './native-fixture-compile.js';
 import {
   FIXTURE_DIRECTORY_ENV,
   FIXTURE_STORE_ENV,
@@ -373,6 +374,7 @@ export async function runBoundedExec(
   // clear removes them.
   const lastWalls = directory !== null ? await readLastWalls(directory) : new Map<string, number>();
   const phases = options.nativeTest === undefined ? options : nativeTestPhases(options);
+  const nativeCargoArgs = options.nativeTest?.cargoArgs;
   const exclusive = options.exclusive === true;
   return runUntilNotKilledForMemory(
     (alone) =>
@@ -380,6 +382,7 @@ export async function runBoundedExec(
         lastPeak,
         lastWalls,
         alone: alone || exclusive,
+        ...(nativeCargoArgs === undefined ? {} : { nativeCargoArgs }),
       }),
     inherited !== null && !exclusive,
     context.record?.task.id,
@@ -394,6 +397,7 @@ interface Attempt {
   readonly lastPeak: LastPeak | null;
   readonly lastWalls: ReadonlyMap<string, number>;
   readonly alone: boolean;
+  readonly nativeCargoArgs?: readonly string[];
 }
 
 /** One run of the command, from the pool's grant to its record. */
@@ -816,6 +820,30 @@ async function runCommand(
     // asked and nothing is said.
     const cores = physicalCores();
     const mbx = mbxPool(process.env);
+    // Singleflight per-crate precompilation under a run cpu-pool (without mbx scheduler): compile once
+    // with a memory-bounded job budget before admitting sibling shards so 16 shards of a large crate
+    // never pile up on target/.cargo-lock or OOM a 32 GiB container.
+    if (
+      inherited !== null &&
+      mbx === null &&
+      fixture !== null &&
+      attempt.nativeCargoArgs !== undefined &&
+      process.platform !== 'win32'
+    ) {
+      const storeDir = join(workspaceDataDirectoryForWorkspace(context.root), 'native-fixture-metadata');
+      await precompileNativeTestOnce({
+        cwd,
+        cargoArgs: attempt.nativeCargoArgs,
+        fixtureCommand: fixture.command,
+        fixtureTimeoutMs: fixture.timeoutMs,
+        storeDir,
+        inherited,
+        cores,
+        taskId: context.record?.task.id,
+        env: { ...process.env, ...targetEnv(options.env, appendStderr) },
+        appendStderr,
+      });
+    }
     const demand = runnerDemand(requested, options.parallelism, cores, process.env, options.env);
     const asked = Date.now();
     // A pool that answered and refused is a live budget, and running beside it would count the run twice: the run fails
