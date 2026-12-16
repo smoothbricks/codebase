@@ -12,7 +12,7 @@ import {
   realpathSync,
   rmSync,
 } from 'node:fs';
-import { isAbsolute, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Task } from 'nx/src/config/task-graph';
 import type { expandOutputs, HashInputs } from 'nx/src/native';
 import { CARGO_TOOLCHAIN_PIN_INPUTS, cargoRuntimeInput, cargoToolchainPathsInput } from './cargo-toolchain-policy.js';
@@ -422,6 +422,20 @@ export function producerOutputPaths(root: string, tasks: readonly Task[], expand
  * its other entries. A previous task that left this graph while its target still exists is not this producer's to
  * clean: `defined` says whether a task's target still exists. Returns the removed paths, relative to `root`.
  */
+/**
+ * All paths currently tracked in `root`'s git index, or `null` when git cannot prove them. Used to prevent historical
+ * orphan cleanup from ever deleting a former output that has since become tracked source.
+ */
+export function trackedSourcePaths(root: string): ReadonlySet<string> | null {
+  const listed = receiptGit(root, ['ls-files', '-z']);
+  if (!listed.ok) return null;
+  const tracked = new Set<string>();
+  for (const entry of listed.value.split('\0')) {
+    if (entry.length > 0) tracked.add(entry);
+  }
+  return tracked;
+}
+
 /** Minimal validated task fields needed to prune orphaned outputs from a previous (v1 or v2) receipt on upgrade. */
 export interface OrphanedOutputTask {
   readonly id: string;
@@ -434,34 +448,91 @@ export interface OrphanedOutputTask {
   readonly outputs: readonly string[];
 }
 
+function parseSafeRelativePath(path: string | undefined): string | null {
+  if (path === undefined || path === '' || path === '.' || isAbsolute(path)) return null;
+  if (path.split(/[\\/]/u).some((segment) => segment === '' || segment === '.' || segment === '..')) return null;
+  return path;
+}
+
+function isInsidePhysicalDir(parentReal: string, childReal: string): boolean {
+  const rel = relative(parentReal, childReal);
+  return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+}
+
+function ancestorsHaveNoSymlink(realRoot: string, relativePath: string): boolean {
+  const segments = relativePath.split('/');
+  let current = realRoot;
+  for (let index = 0; index < segments.length - 1; index += 1) {
+    const segment = segments[index];
+    if (segment === undefined) return false;
+    current = join(current, segment);
+    const stats = lstatSync(current, { throwIfNoEntry: false });
+    if (stats === undefined) return false;
+    if (stats.isSymbolicLink() || !stats.isDirectory()) return false;
+  }
+  return true;
+}
+
+function hasTrackedDescendant(tracked: ReadonlySet<string>, path: string): boolean {
+  const prefix = `${path}/`;
+  for (const entry of tracked) {
+    if (entry.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
 export function removeOrphanedOutputs(
   root: string,
   previous: readonly OrphanedOutputTask[],
   current: readonly Task[],
   expand: typeof expandOutputs,
   defined: (task: OrphanedOutputTask) => boolean,
+  tracked: ReadonlySet<string> = new Set(),
 ): string[] {
+  const realRoot = realpathSync(root);
   const declared = current.flatMap((task) => expand(root, task.outputs));
   const currentIds = new Set(current.map((task) => task.id));
   const removed: string[] = [];
-  function prune(path: string): void {
+  function prune(path: string, projectReal: string): void {
+    if (tracked.has(path)) return;
     if (declared.some((output) => path === output || path.startsWith(`${output}/`))) return;
-    const stats = lstatSync(join(root, path), { throwIfNoEntry: false });
+    if (!ancestorsHaveNoSymlink(realRoot, path)) return;
+    const full = join(realRoot, path);
+    const parentReal = realpathSync(dirname(full));
+    if (!isInsidePhysicalDir(projectReal, parentReal)) return;
+    const stats = lstatSync(full, { throwIfNoEntry: false });
     if (stats === undefined) return;
-    if (!declared.some((output) => output.startsWith(`${path}/`))) {
-      rmSync(join(root, path), { recursive: true, force: true });
+    const holdsDeclared = declared.some((output) => output.startsWith(`${path}/`));
+    const holdsTracked = hasTrackedDescendant(tracked, path);
+    if (!holdsDeclared && !holdsTracked) {
+      if (stats.isSymbolicLink()) {
+        rmSync(full, { force: true });
+      } else {
+        rmSync(full, { recursive: true, force: true });
+      }
       removed.push(path);
       return;
     }
-    if (stats.isDirectory()) for (const name of readdirSync(join(root, path))) prune(join(path, name));
+    if (stats.isDirectory() && !stats.isSymbolicLink()) {
+      for (const name of readdirSync(full)) prune(`${path}/${name}`, projectReal);
+    }
   }
   for (const task of previous) {
     if (!currentIds.has(task.id) && defined(task)) continue;
-    const project = task.projectRoot ?? '';
-    for (const output of expand(root, [...task.outputs])) {
-      if (isAbsolute(output) || output.split('/').includes('..')) continue;
-      if (project !== '' && project !== '.' && output !== project && !output.startsWith(`${project}/`)) continue;
-      prune(output);
+    const project = parseSafeRelativePath(task.projectRoot);
+    if (project === null) continue;
+    if (!ancestorsHaveNoSymlink(realRoot, `${project}/_`)) continue;
+    const projectStats = lstatSync(join(realRoot, project), { throwIfNoEntry: false });
+    if (projectStats === undefined || projectStats.isSymbolicLink() || !projectStats.isDirectory()) continue;
+    const projectReal = realpathSync(join(realRoot, project));
+    if (!isInsidePhysicalDir(realRoot, projectReal) || projectReal === realRoot) continue;
+    for (const expandedOutput of expand(root, [...task.outputs])) {
+      const output = parseSafeRelativePath(expandedOutput);
+      if (output === null) continue;
+      if (!output.startsWith(`${project}/`)) continue;
+      const lexical = resolve(realRoot, output);
+      if (!isInsidePhysicalDir(projectReal, lexical)) continue;
+      prune(output, projectReal);
     }
   }
   return removed.sort();

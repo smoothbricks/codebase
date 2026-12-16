@@ -195,6 +195,26 @@ function owningPublication(
 }
 
 /**
+ * Whether `path` is a directory where demonstrated benign scratch churn (`nx-watch-probe-*` / `.cache` in
+ * `node_modules`, or unpublished sibling scratch beside a package's declared `files`/`exports` outside expanded
+ * roots) may touch directory mtime without changing witnessed membership. Every other directory (such as `dist/`,
+ * `node_modules/.bin/`, scopes, undeclared packages, and product directories) fails closed on any mtime/member move.
+ */
+export function allowsBenignDirectoryChurn(
+  path: string,
+  roles: readonly WitnessRole[],
+  publications?: ReadonlyMap<string, PublicationSelection>,
+): boolean {
+  if (roles.includes('product')) return false;
+  if (roles.includes('resolution')) return basename(path) === 'node_modules';
+  if (roles.includes('publication') && publications !== undefined) {
+    const owned = owningPublication(path, publications);
+    return owned !== undefined && !insideExpandedRoot(path, owned[0], owned[1].expandedRoots);
+  }
+  return false;
+}
+
+/**
  * The sorted directory entries witnessed at `path` under the union of its {@link WitnessRole}s:
  * - `product`: strict full membership (`readdirSync`, including empty directories and `.cache`).
  * - `publication`: published entries selected by the owning package's re-expanded `files`/`exports` (or conservative
@@ -886,6 +906,7 @@ export function provenInstallationCensus(
           return expected !== undefined && expected === sha256OfFile(path);
         },
         sameMembers: (path) => {
+          if (!allowsBenignDirectoryChurn(path, ['publication'], selections)) return false;
           const read = reads.get(path);
           if (read?.entries === undefined) return false;
           const now = currentEntries(path, ['publication']);

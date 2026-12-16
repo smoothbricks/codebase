@@ -4,16 +4,17 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
+  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { basename, delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { NxJsonConfiguration } from 'nx/src/config/nx-json';
 import type { ProjectGraph } from 'nx/src/config/project-graph';
-import type { Task, TaskGraph } from 'nx/src/config/task-graph';
+import type { Task, TaskGraph, TaskGraphEdge } from 'nx/src/config/task-graph';
 import type { expandOutputs } from 'nx/src/native';
 import type { PostTasksExecutionContext, PreTasksExecutionContext } from 'nx/src/project-graph/plugins/public-api';
 import type { readModulePackageJsonWithoutFallbacks } from 'nx/src/utils/package-json';
@@ -28,8 +29,10 @@ import {
   type ReceiptEvidence,
   receiptNode,
   removeOrphanedOutputs,
+  trackedSourcePaths,
 } from './ensure-built-receipt.js';
 import {
+  allowsBenignDirectoryChurn,
   censusFileHashes,
   type CensusRead,
   censusStart,
@@ -91,7 +94,9 @@ interface ToolResolution {
   readonly target: string | null;
 }
 interface TargetBasis {
+  readonly rootId: string;
   readonly graph: TaskGraph;
+  readonly actualGraph: TaskGraph;
   readonly source: ProducerSourceWitness;
 }
 interface RunBasis {
@@ -124,10 +129,16 @@ interface LegacyPublishedReceiptHeader {
     };
   };
 }
-/** Minimal validated previous task graph (v1 or v2) read strictly for orphan cleanup on upgrade; never proof. */
+/** Minimal validated previous task graph (v1 or v2) bound to its producer and workspace, strictly for upgrade orphan cleanup. */
 interface PreviousPublishedTaskGraph {
   readonly version: 1 | 2;
   readonly disposition: 'published';
+  readonly receipt: {
+    readonly workspaceRoot: string;
+    readonly producer: {
+      readonly target: string;
+    };
+  };
   readonly taskGraph: {
     readonly tasks: Readonly<Record<string, OrphanedOutputTask>>;
   };
@@ -364,8 +375,9 @@ function nodeEvidenceOf(node: EnsureBuiltProducerToolNode): NodeDeltaEvidence {
 }
 /**
  * Structured deltas for every tool node, publication selection, missing candidate, or per-edge resolution that changed
- * since `tools` recorded it. Always re-expands publication globs unconditionally and fails closed on any unproven
- * inode replacement.
+ * since `tools` recorded it. Fails closed on any file `ctime` change (preventing original-inode move-aside/restore
+ * swaps), any unproven inode replacement, and any directory mtime move outside demonstrated scratch directories
+ * (`node_modules` and filtered publication roots outside expanded output roots).
  */
 function movedToolDeltas(
   nodes: readonly NodeWitness[],
@@ -375,9 +387,10 @@ function movedToolDeltas(
   const recorded = new Map(tools.flatMap((tool) => tool.nodes.map((node) => [node.path, node] as const)));
   const { selections, deltas: pubDeltas } = checkToolPublications(tools, expand);
   const currentEntries = (path: string, roles: readonly WitnessRole[]) => roleDirectoryMembers(path, roles, selections);
-  const matchesRecorded = (path: string): boolean => {
+  const matchesBenignDirectory = (path: string): boolean => {
     const node = recorded.get(path);
-    if (node === undefined) return false;
+    if (node === undefined || node.type !== 'directory') return false;
+    if (!allowsBenignDirectoryChurn(path, node.roles, selections)) return false;
     const now = receiptNode(path, path, undefined, undefined, undefined, node.roles, selections);
     return same(now, toolContent(node));
   };
@@ -388,8 +401,7 @@ function movedToolDeltas(
         const node = recorded.get(path);
         return node === undefined ? undefined : nodeEvidenceOf(node);
       },
-      sameOnCtime: matchesRecorded,
-      sameMembers: matchesRecorded,
+      sameMembers: matchesBenignDirectory,
       currentEntries,
     }),
     pubDeltas,
@@ -399,9 +411,9 @@ function movedToolDeltas(
   return [...nodeDeltas, ...missingDeltas, ...retargeted];
 }
 /**
- * The first tool nodes that moved since `tools` recorded them, or null when none did. A node whose ctime alone moved,
- * or a directory whose role-relevant membership may have, is compared with what `tools` recorded of it; any unproven
- * inode replacement fails closed.
+ * The first tool nodes that moved since `tools` recorded them, or null when none did. Fails closed on any file ctime
+ * move or inode replacement, and permits directory mtime moves only on demonstrated scratch containers whose witnessed
+ * membership is unchanged.
  */
 export function movedToolNodes(
   nodes: readonly NodeWitness[],
@@ -428,16 +440,58 @@ function effectiveConfiguration(
     projectGraph?.nodes[selector.project]?.data.targets?.[selector.target]?.defaultConfiguration
   );
 }
-function sortedEdgeIds(
-  edges: Readonly<Record<string, readonly { readonly id: string }[]>> | undefined,
+interface NormalizedTaskGraphEdge {
+  readonly id: string;
+  readonly waitFor: 'started' | 'ready';
+  readonly inputs: boolean;
+}
+function normalizedEdges(
+  edges: Readonly<Record<string, readonly TaskGraphEdge[]>> | undefined,
   id: string,
-): string[] {
-  return (edges?.[id] ?? []).map((edge) => edge.id).sort();
+): NormalizedTaskGraphEdge[] {
+  return (edges?.[id] ?? [])
+    .map((edge): NormalizedTaskGraphEdge => ({
+      id: edge.id,
+      waitFor: edge.waitFor ?? 'started',
+      inputs: edge.inputs !== false,
+    }))
+    .sort((left, right) => {
+      if (left.id !== right.id) return left.id < right.id ? -1 : 1;
+      if (left.waitFor !== right.waitFor) return left.waitFor < right.waitFor ? -1 : 1;
+      return Number(left.inputs) - Number(right.inputs);
+    });
+}
+function extractActualClosure(actual: TaskGraph, rootId: string): TaskGraph {
+  const reachable = new Set<string>();
+  const queue = [rootId];
+  for (let id = queue.pop(); id !== undefined; id = queue.pop()) {
+    if (reachable.has(id)) continue;
+    reachable.add(id);
+    for (const edge of actual.dependencies[id] ?? []) {
+      if (!reachable.has(edge.id)) queue.push(edge.id);
+    }
+    for (const edge of actual.continuousDependencies[id] ?? []) {
+      if (!reachable.has(edge.id)) queue.push(edge.id);
+    }
+  }
+  const tasks: Record<string, Task> = {};
+  const dependencies: Record<string, TaskGraphEdge[]> = {};
+  const continuousDependencies: Record<string, TaskGraphEdge[]> = {};
+  for (const id of [...reachable].sort()) {
+    const task = actual.tasks[id];
+    if (task !== undefined) tasks[id] = task;
+    dependencies[id] = [...(actual.dependencies[id] ?? [])];
+    continuousDependencies[id] = [...(actual.continuousDependencies[id] ?? [])];
+  }
+  const roots = [...reachable].filter(
+    (id) => (dependencies[id]?.length ?? 0) === 0 && (continuousDependencies[id]?.length ?? 0) === 0,
+  );
+  return { roots, tasks, dependencies, continuousDependencies };
 }
 /**
  * Whether `actual` scheduled `rootId` with the exact canonical dependency and continuous-dependency closure,
- * configurations, outputs and default overrides of `planned`: shared across pre-execution, post-execution, and
- * readonly receipt validation.
+ * normalized `(id, waitFor, inputs)` edge metadata, configurations, outputs and default overrides of `planned`:
+ * shared across pre-execution, post-execution, and readonly receipt validation.
  */
 function matchesCanonicalClosure(planned: TaskGraph, actual: TaskGraph, rootId: string): boolean {
   if (actual.tasks[rootId] === undefined) return false;
@@ -464,8 +518,8 @@ function matchesCanonicalClosure(planned: TaskGraph, actual: TaskGraph, rootId: 
       !defaultOverrides(actualTask) ||
       !same(actualTask.target, plannedTask.target) ||
       !same(actualTask.outputs, plannedTask.outputs) ||
-      !same(sortedEdgeIds(actual.dependencies, id), sortedEdgeIds(planned.dependencies, id)) ||
-      !same(sortedEdgeIds(actual.continuousDependencies, id), sortedEdgeIds(planned.continuousDependencies, id))
+      !same(normalizedEdges(actual.dependencies, id), normalizedEdges(planned.dependencies, id)) ||
+      !same(normalizedEdges(actual.continuousDependencies, id), normalizedEdges(planned.continuousDependencies, id))
     )
       return false;
   }
@@ -542,64 +596,107 @@ export function installedClosureTool(
   };
   for (const path of publicationNodes) addRole(path, 'publication');
   const absent = new Set<string>();
-  function witnessBinDir(binPath: string): void {
-    let stats: ReturnType<typeof lstatSync>;
-    try {
-      stats = lstatSync(binPath);
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR'].includes(String(error.code))) {
-        absent.add(binPath);
-        return;
+  const parseCandidateEntrypoints = typia.json.createIsParse<{
+    readonly main?: string;
+    readonly module?: string;
+    readonly bin?: string | Readonly<Record<string, string>>;
+    readonly exports?:
+      | string
+      | readonly (string | null)[]
+      | Readonly<Record<string, string | null | Readonly<Record<string, string | null>>>>;
+  }>();
+  function witnessSymlinkChain(
+    startPath: string,
+    role: WitnessRole,
+    stopAtPublishedPackageRoot = false,
+  ): string | null {
+    const seen = new Set<string>();
+    let current = startPath;
+    while (!seen.has(current)) {
+      seen.add(current);
+      let stats: ReturnType<typeof lstatSync>;
+      try {
+        stats = lstatSync(current);
+      } catch (error) {
+        if (error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR'].includes(String(error.code))) {
+          absent.add(current);
+          return null;
+        }
+        throw error;
       }
-      throw error;
+      if (!stats.isSymbolicLink()) {
+        if (!stopAtPublishedPackageRoot || !publishedPackageRoots.has(current)) addRole(current, role);
+        return current;
+      }
+      addRole(current, role);
+      const linkTarget = readlinkSync(current);
+      current = resolve(dirname(current), linkTarget);
     }
-    addRole(binPath, 'resolution');
-    const dirPath = stats.isSymbolicLink() ? realpathSync(binPath) : binPath;
-    if (dirPath !== binPath) addRole(dirPath, 'resolution');
-    if (lstatSync(dirPath).isDirectory()) {
-      for (const entry of roleDirectoryMembers(dirPath, ['resolution'])) addRole(join(dirPath, entry), 'resolution');
+    return null;
+  }
+  function witnessCandidateEntrypoints(packageDir: string): void {
+    const manifestPath = join(packageDir, 'package.json');
+    if (!existsSync(manifestPath)) {
+      absent.add(manifestPath);
+      return;
+    }
+    let parsed: ReturnType<typeof parseCandidateEntrypoints>;
+    try {
+      parsed = parseCandidateEntrypoints(readFileSync(manifestPath, 'utf8'));
+    } catch {
+      return;
+    }
+    if (parsed === null) return;
+    const targets = new Set<string>();
+    const addRel = (value: string | null | undefined) => {
+      if (typeof value !== 'string' || value.length === 0 || isAbsolute(value) || value.includes('*')) return;
+      const normalized = value.replace(/^\.\//u, '');
+      if (normalized.split(/[\\/]/u).includes('..')) return;
+      targets.add(resolve(packageDir, normalized));
+    };
+    addRel(parsed.main);
+    addRel(parsed.module);
+    if (typeof parsed.bin === 'string') addRel(parsed.bin);
+    else if (parsed.bin !== undefined) for (const binPath of Object.values(parsed.bin)) addRel(binPath);
+    if (typeof parsed.exports === 'string') addRel(parsed.exports);
+    else if (Array.isArray(parsed.exports)) for (const entry of parsed.exports) addRel(entry);
+    else if (parsed.exports !== undefined) {
+      for (const value of Object.values(parsed.exports)) {
+        if (typeof value === 'string' || value === null) addRel(value);
+        else for (const nested of Object.values(value)) addRel(nested);
+      }
+    }
+    for (const targetPath of targets) witnessSymlinkChain(targetPath, 'resolution', true);
+  }
+  function witnessBinDir(binPath: string): void {
+    const dirPath = witnessSymlinkChain(binPath, 'resolution');
+    if (dirPath !== null && lstatSync(dirPath).isDirectory()) {
+      for (const entry of roleDirectoryMembers(dirPath, ['resolution'])) {
+        witnessSymlinkChain(join(dirPath, entry), 'resolution');
+      }
     }
   }
-  function witnessNamespace(path: string, includeChildren: boolean): boolean {
-    let stats: ReturnType<typeof lstatSync>;
-    try {
-      stats = lstatSync(path);
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR'].includes(String(error.code))) {
-        absent.add(path);
-        return false;
-      }
-      throw error;
-    }
-    if (stats.isSymbolicLink()) {
-      addRole(path, 'resolution');
-      const physical = realpathSync(path);
-      if (!publishedPackageRoots.has(physical)) {
-        addRole(physical, 'resolution');
-        if (includeChildren && lstatSync(physical).isDirectory()) {
-          for (const childName of roleDirectoryMembers(physical, ['resolution'])) {
-            const child = join(physical, childName);
-            if (!publishedPackageRoots.has(child)) addRole(child, 'resolution');
-            if (basename(physical) === 'node_modules' && childName === '.bin') witnessBinDir(child);
-          }
-          if (basename(physical) === 'node_modules' && !existsSync(join(physical, '.bin'))) {
-            absent.add(join(physical, '.bin'));
-          }
+  function witnessNamespace(path: string, includeChildren: boolean, isCandidate = false): boolean {
+    const physical = witnessSymlinkChain(path, 'resolution', true);
+    if (physical === null) return false;
+    if (publishedPackageRoots.has(physical)) return true;
+    const stats = lstatSync(physical);
+    if (includeChildren && stats.isDirectory()) {
+      const isNodeModules = basename(physical) === 'node_modules';
+      for (const childName of roleDirectoryMembers(physical, ['resolution'])) {
+        const child = join(physical, childName);
+        if (isNodeModules && childName === '.bin') {
+          witnessBinDir(child);
+        } else if (isCandidate) {
+          witnessSymlinkChain(child, 'resolution', true);
+        } else if (!publishedPackageRoots.has(child)) {
+          addRole(child, 'resolution');
         }
       }
-      return true;
-    }
-    if (publishedPackageRoots.has(path)) return true;
-    addRole(path, 'resolution');
-    if (includeChildren && stats.isDirectory()) {
-      for (const childName of roleDirectoryMembers(path, ['resolution'])) {
-        const child = join(path, childName);
-        if (!publishedPackageRoots.has(child)) addRole(child, 'resolution');
-        if (basename(path) === 'node_modules' && childName === '.bin') witnessBinDir(child);
+      if (isNodeModules && !existsSync(join(physical, '.bin'))) {
+        absent.add(join(physical, '.bin'));
       }
-      if (basename(path) === 'node_modules' && !existsSync(join(path, '.bin'))) {
-        absent.add(join(path, '.bin'));
-      }
+      if (isCandidate) witnessCandidateEntrypoints(physical);
     }
     return true;
   }
@@ -615,18 +712,8 @@ export function installedClosureTool(
         else absent.add(scopeDir);
       }
       const candidate = join(directory, name);
-      if (dirExists) {
-        const candExists = witnessNamespace(candidate, true);
-        if (candExists) {
-          const physical = realpathSync(candidate);
-          if (lstatSync(physical).isDirectory() && !publishedPackageRoots.has(physical)) {
-            const manifest = join(physical, 'package.json');
-            if (!existsSync(manifest)) absent.add(manifest);
-          }
-        }
-      } else {
-        absent.add(candidate);
-      }
+      if (dirExists) witnessNamespace(candidate, true, true);
+      else absent.add(candidate);
     }
   }
   const publicationSelections = new Map<string, PublicationSelection>(
@@ -711,8 +798,18 @@ function toolsFor(
         skipped.push(candidate);
       }
       if (path === undefined) return { ok: false, detail: `Unbound producer executable ${name}` };
+      const chain: string[] = [];
+      const seen = new Set<string>();
+      for (let hop = path; !seen.has(hop);) {
+        seen.add(hop);
+        chain.push(hop);
+        const hopStats = lstatSync(hop);
+        if (!hopStats.isSymbolicLink()) break;
+        hop = resolve(dirname(hop), readlinkSync(hop));
+      }
       const physicalPath = realpathSync(path);
-      const entries = [...new Set([path, physicalPath])].map((entry) => toolNode(entry, census, ['resolution']));
+      if (!seen.has(physicalPath)) chain.push(physicalPath);
+      const entries = chain.map((entry) => toolNode(entry, census, ['resolution']));
       tools.push({
         kind: 'executable',
         name,
@@ -892,7 +989,10 @@ export async function preTasksExecution(
   try {
     const load = createWorkspaceNxRequire(context.workspaceRoot);
     const projectGraph = context.projectGraph;
-    const graphs = new Map<string, TaskGraph>();
+    const graphs = new Map<
+      string,
+      { readonly rootId: string; readonly planned: TaskGraph; readonly actual: TaskGraph }
+    >();
     for (const target of targets) {
       const selected = parseTargetSelector(target);
       if (selected === null) throw new Error(`Invalid declared producer target ${target}`);
@@ -905,7 +1005,13 @@ export async function preTasksExecution(
           task.target.configuration === expectedConfig,
       );
       if (root !== undefined) rootIds.set(target, root.id);
-      if (root !== undefined && matchesCanonicalClosure(graph, context.taskGraph, root.id)) graphs.set(target, graph);
+      if (root !== undefined && matchesCanonicalClosure(graph, context.taskGraph, root.id)) {
+        graphs.set(target, {
+          rootId: root.id,
+          planned: graph,
+          actual: extractActualClosure(context.taskGraph, root.id),
+        });
+      }
     }
     const selectedTargets = new Set(graphs.keys());
     if (graphs.size === 0) {
@@ -913,27 +1019,36 @@ export async function preTasksExecution(
       return;
     }
     // Before anything runs: what the producer's previous receipt declared and this graph no longer declares goes, so a
-    // layout change leaves no orphan in a published closure (removeOrphanedOutputs).
-    for (const [target, graph] of graphs) {
-      const previous = previousTaskGraph(context.workspaceRoot, target);
-      if (previous === null) continue;
-      const removed = removeOrphanedOutputs(
-        context.workspaceRoot,
-        previous,
-        Object.values(graph.tasks),
-        load('nx/src/native').expandOutputs,
-        (task) => projectGraph.nodes[task.target.project]?.data.targets?.[task.target.target] !== undefined,
-      );
-      if (removed.length > 0) {
-        process.stderr.write(
-          `producerReceipts: ${target}: removed outputs its previous receipt declared and no target declares now: ${removed.join(', ')}\n`,
+    // layout change leaves no orphan in a published closure (removeOrphanedOutputs). Guarded by tracked git paths so
+    // a former output that is now tracked source is never removed.
+    const tracked = trackedSourcePaths(context.workspaceRoot);
+    if (tracked !== null) {
+      for (const [target, entry] of graphs) {
+        const previous = previousTaskGraph(context.workspaceRoot, target);
+        if (previous === null) continue;
+        const removed = removeOrphanedOutputs(
+          context.workspaceRoot,
+          previous,
+          Object.values(entry.planned.tasks),
+          load('nx/src/native').expandOutputs,
+          (task) => projectGraph.nodes[task.target.project]?.data.targets?.[task.target.target] !== undefined,
+          tracked,
         );
+        if (removed.length > 0) {
+          process.stderr.write(
+            `producerReceipts: ${target}: removed outputs its previous receipt declared and no target declares now: ${removed.join(', ')}\n`,
+          );
+        }
       }
     }
     const outputs = new Map(
-      [...graphs].map(([target, graph]) => [
+      [...graphs].map(([target, entry]) => [
         target,
-        producerOutputPaths(context.workspaceRoot, Object.values(graph.tasks), load('nx/src/native').expandOutputs),
+        producerOutputPaths(
+          context.workspaceRoot,
+          Object.values(entry.planned.tasks),
+          load('nx/src/native').expandOutputs,
+        ),
       ]),
     );
     performance.mark('producerReceipts:source:start');
@@ -944,10 +1059,10 @@ export async function preTasksExecution(
       return;
     }
     const bases = new Map<string, TargetBasis>();
-    for (const [target, graph] of graphs) {
+    for (const [target, entry] of graphs) {
       const source = sources.value.get(target);
       if (source === undefined) throw new Error('Lost selected producer source basis');
-      bases.set(target, { graph, source });
+      bases.set(target, { rootId: entry.rootId, graph: entry.planned, actualGraph: entry.actual, source });
     }
     performance.mark('producerReceipts:tools:start');
     const tools = toolsFor(context.workspaceRoot, context.nxJsonConfiguration, projectGraph, [...bases.values()]);
@@ -1026,7 +1141,11 @@ export async function postTasksExecution(
       );
       continue;
     }
-    const graph: TaskGraph = { ...basis.graph, tasks: Object.fromEntries(tasks.map((task) => [task.id, task])) };
+    const graph: TaskGraph = { ...basis.actualGraph, tasks: Object.fromEntries(tasks.map((task) => [task.id, task])) };
+    if (!matchesCanonicalClosure(basis.graph, graph, basis.rootId)) {
+      refuse('Actual completed producer task graph edges/closure differ from canonical plan');
+      continue;
+    }
     const proof = providerInputProof(
       context.workspaceRoot,
       context.nxJsonConfiguration,
@@ -1138,7 +1257,9 @@ function previousTaskGraph(root: string, target: string): readonly OrphanedOutpu
     const record = typia.json.isParse<PreviousPublishedTaskGraph>(
       readFileSync(recordPath(root, target, 'published'), 'utf8'),
     );
-    return record === null ? null : Object.values(record.taskGraph.tasks);
+    if (record === null) return null;
+    if (record.receipt.workspaceRoot !== realpathSync(root) || record.receipt.producer.target !== target) return null;
+    return Object.values(record.taskGraph.tasks);
   } catch {
     return null;
   }

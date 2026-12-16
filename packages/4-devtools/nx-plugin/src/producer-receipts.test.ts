@@ -258,47 +258,37 @@ describe('actual producer completion evidence', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
-  it('refuses version 1 receipts as proof while still using their previous task graph for orphan cleanup on upgrade', async () => {
+  it('refuses version 1 receipts as proof, enforces workspace/producer ownership and tracked-source preservation during upgrade orphan cleanup', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'producer-v1-refusal-')));
     try {
       await symlink(join(repoRoot, 'node_modules'), join(root, 'node_modules'), 'dir');
+      expect(spawnSync('git', ['-C', root, 'init', '-q'], { encoding: 'utf8' }).status).toBe(0);
       const records = join(root, PRODUCER_RECORDS);
       await mkdir(records, { recursive: true });
       const name = createHash('sha256').update(JSON.stringify(task.id)).digest('hex');
       const receiptPath = join(records, `producer-receipt-${name}.json`);
-      // Legacy v1/producer-v1 receipt (predating tool stamps and witness roles) still carries taskGraph for orphan cleanup.
-      await writeFile(
-        receiptPath,
-        JSON.stringify({
-          version: 1,
-          disposition: 'published',
-          receipt: { producer: { version: 1, target: task.id } },
-          taskGraph: {
-            roots: ['app:build'],
-            tasks: {
-              'app:build': {
-                id: 'app:build',
-                target: { project: 'app', target: 'build' },
-                projectRoot: 'app',
-                outputs: ['app/dist/stale.txt'],
-              },
-            },
-            dependencies: { 'app:build': [] },
-            continuousDependencies: {},
-          },
-        }),
-      );
-      expect(readProducerReceipt(root, task.id)).toEqual({
-        ok: false,
-        detail: `Producer completion receipt at ${receiptPath} is legacy format version 1 (producer version 1), which predates tool stamps; rebuild the producer to publish a current receipt`,
-      });
-
-      // Upgrade orphan cleanup: preTasksExecution reads the legacy v1 taskGraph and prunes stale.txt.
       const stale = join(root, 'app', 'dist', 'stale.txt');
+      const nowTracked = join(root, 'app', 'dist', 'now-tracked.txt');
       const current = join(root, 'app', 'dist', 'current.txt');
+      const externalDir = join(root, 'external');
+      const externalFile = join(externalDir, 'keep.txt');
       await mkdir(join(root, 'app', 'dist'), { recursive: true });
+      await mkdir(externalDir, { recursive: true });
       await writeFile(stale, 'old layout\n');
+      await writeFile(nowTracked, 'former output now tracked source\n');
       await writeFile(current, 'new layout\n');
+      await writeFile(externalFile, 'outside project\n');
+      await symlink(externalDir, join(root, 'app', 'linked-out'), 'dir');
+      await writeFile(join(root, '.gitignore'), 'node_modules/\n.cache/\n');
+      expect(
+        spawnSync('git', ['-C', root, 'add', '.gitignore', 'app/dist/now-tracked.txt'], { encoding: 'utf8' }).status,
+      ).toBe(0);
+      expect(
+        spawnSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init'], {
+          encoding: 'utf8',
+        }).status,
+      ).toBe(0);
+
       const projectGraph: import('nx/src/config/project-graph').ProjectGraph = {
         nodes: {
           app: {
@@ -324,23 +314,72 @@ describe('actual producer completion evidence', () => {
         hash: 'new-hash',
         hashDetails: { command: 'noop', nodes: {} },
       };
-      await preTasksExecution(
-        { producerReceipts: { targets: ['app:build'] } },
-        {
-          id: 'upgrade-orphan-run',
-          workspaceRoot: root,
-          nxJsonConfiguration: {},
-          argv: ['nx', 'run', 'app:build'],
-          projectGraph,
-          taskGraph: {
-            roots: ['app:build'],
-            tasks: { 'app:build': currentTask },
-            dependencies: { 'app:build': [] },
-            continuousDependencies: {},
+      const runPre = (runId: string) =>
+        preTasksExecution(
+          { producerReceipts: { targets: ['app:build'] } },
+          {
+            id: runId,
+            workspaceRoot: root,
+            nxJsonConfiguration: {},
+            argv: ['nx', 'run', 'app:build'],
+            projectGraph,
+            taskGraph: {
+              roots: ['app:build'],
+              tasks: { 'app:build': currentTask },
+              dependencies: { 'app:build': [] },
+              continuousDependencies: {},
+            },
+          },
+        );
+      const legacyTaskGraph = {
+        roots: ['app:build'],
+        tasks: {
+          'app:build': {
+            id: 'app:build',
+            target: { project: 'app', target: 'build' },
+            projectRoot: 'app',
+            outputs: ['app/dist/stale.txt', 'app/dist/now-tracked.txt', 'app/linked-out/keep.txt'],
           },
         },
+        dependencies: { 'app:build': [] },
+        continuousDependencies: {},
+      };
+
+      // (a) A stale receipt belonging to a different workspace OR a different producer target MUST NOT delete outputs.
+      for (const foreign of [
+        { workspaceRoot: '/some/other/workspace', producer: { version: 1, target: task.id } },
+        { workspaceRoot: root, producer: { version: 1, target: 'other:build' } },
+      ]) {
+        await writeFile(
+          receiptPath,
+          JSON.stringify({ version: 1, disposition: 'published', receipt: foreign, taskGraph: legacyTaskGraph }),
+        );
+        await runPre(`foreign-orphan-${foreign.producer.target}`);
+        expect((await readdir(join(root, 'app', 'dist'))).sort()).toEqual([
+          'current.txt',
+          'now-tracked.txt',
+          'stale.txt',
+        ]);
+      }
+
+      // (b) Legacy v1/producer-v1 receipt bound to THIS workspace & target is still refused as proof,
+      // yet prunes ONLY untracked non-symlinked orphan `stale.txt`, preserving tracked `now-tracked.txt` & `external/keep.txt`.
+      await writeFile(
+        receiptPath,
+        JSON.stringify({
+          version: 1,
+          disposition: 'published',
+          receipt: { workspaceRoot: root, producer: { version: 1, target: task.id } },
+          taskGraph: legacyTaskGraph,
+        }),
       );
-      expect(await readdir(join(root, 'app', 'dist'))).toEqual(['current.txt']);
+      expect(readProducerReceipt(root, task.id)).toEqual({
+        ok: false,
+        detail: `Producer completion receipt at ${receiptPath} is legacy format version 1 (producer version 1), which predates tool stamps; rebuild the producer to publish a current receipt`,
+      });
+      await runPre('upgrade-orphan-run');
+      expect((await readdir(join(root, 'app', 'dist'))).sort()).toEqual(['current.txt', 'now-tracked.txt']);
+      expect(await readFile(externalFile, 'utf8')).toBe('outside project\n');
 
       // Legacy v1/producer-v2 receipt (predating witness roles) is also refused cleanly.
       await writeFile(
@@ -348,7 +387,7 @@ describe('actual producer completion evidence', () => {
         JSON.stringify({
           version: 1,
           disposition: 'published',
-          receipt: { producer: { version: 2, target: task.id } },
+          receipt: { workspaceRoot: root, producer: { version: 2, target: task.id } },
         }),
       );
       expect(readProducerReceipt(root, task.id)).toEqual({
@@ -619,6 +658,66 @@ describe('actual producer completion evidence', () => {
       if (!tampered.ok) {
         expect(tampered.detail).toContain('closure edges differ');
       }
+
+      // 5. Same-ID edge metadata changes (`waitFor: 'ready'` vs default `'started'`, and `inputs: false` vs default `true`)
+      // MUST be detected as unequal closures both in pre/post selection and in readonly receipt validation.
+      const waitForGraph: TaskGraph = {
+        ...saved.taskGraph,
+        dependencies: {
+          ...saved.taskGraph.dependencies,
+          [appBuildDev.id]: [{ id: depDefault.id, waitFor: 'ready' }],
+        },
+      };
+      await writeFile(receiptFile, JSON.stringify({ ...saved, taskGraph: waitForGraph }));
+      const tamperedWaitFor = readProducerReceipt(root, 'app:build');
+      expect(tamperedWaitFor.ok).toBe(false);
+      if (!tamperedWaitFor.ok) {
+        expect(tamperedWaitFor.detail).toContain('closure edges differ');
+      }
+
+      const inputsFalseGraph: TaskGraph = {
+        ...saved.taskGraph,
+        dependencies: {
+          ...saved.taskGraph.dependencies,
+          [appBuildDev.id]: [{ id: depDefault.id, inputs: false }],
+        },
+      };
+      await writeFile(receiptFile, JSON.stringify({ ...saved, taskGraph: inputsFalseGraph }));
+      const tamperedInputs = readProducerReceipt(root, 'app:build');
+      expect(tamperedInputs.ok).toBe(false);
+      if (!tamperedInputs.ok) {
+        expect(tamperedInputs.detail).toContain('closure edges differ');
+      }
+
+      // And preTasksExecution does not select an actual task graph whose same-ID edge has altered `inputs` or `waitFor`.
+      await rm(receiptFile);
+      for (const [label, alteredEdge] of [
+        ['waitFor', { id: depDefault.id, waitFor: 'ready' as const }],
+        ['inputs', { id: depDefault.id, inputs: false as const }],
+      ] as const) {
+        const alteredContext = {
+          ...defaultContext,
+          id: `altered-edge-${label}`,
+          taskGraph: {
+            ...defaultContext.taskGraph,
+            dependencies: { [appBuildDev.id]: [alteredEdge], [depDefault.id]: [] },
+          },
+        };
+        await preTasksExecution({ producerReceipts: { targets: ['app:build'] } }, alteredContext);
+        await postTasksExecution(
+          { producerReceipts: { targets: ['app:build'] } },
+          {
+            ...alteredContext,
+            taskResults: {
+              [depDefault.id]: { task: depDefault, status: 'success', code: 0 },
+              [appBuildDev.id]: { task: appBuildDev, status: 'success', code: 0 },
+            },
+            startTime: 10,
+            endTime: 20,
+          },
+        );
+        expect(readProducerReceipt(root, 'app:build').ok, `altered ${label} edge must not publish`).toBe(false);
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -820,12 +919,28 @@ describe("the producer hook's installed-closure census", () => {
       const tools2 = [closure(root, record, captured2)];
       expect(movedToolNodes(captured2, tools2)).toBeNull();
 
+      // 3b. Mutating the physical target `bin-a.sh` (bytes OR mode) behind the untouched `.bin` symlink MUST refuse.
+      await writeFile(binTargetA, '#!/bin/sh\necho MUTATED\n');
+      expect(movedToolNodes(captured2, tools2)).toContain(binTargetA);
+      await writeFile(binTargetA, '#!/bin/sh\necho A\n');
+      await pastTick();
+      const captured2b: NodeWitness[] = [];
+      const tools2b = [closure(root, record, captured2b)];
+      expect(movedToolNodes(captured2b, tools2b)).toBeNull();
+      await chmod(binTargetA, 0o644);
+      expect(movedToolNodes(captured2b, tools2b)).toContain(binTargetA);
+      await chmod(binTargetA, 0o755);
+      await pastTick();
+      const captured2c: NodeWitness[] = [];
+      const tools2c = [closure(root, record, captured2c)];
+      expect(movedToolNodes(captured2c, tools2c)).toBeNull();
+
       // 4. Changing an alternate/dependency package's entrypoint (`main` in `package.json`) MUST refuse.
       await writeFile(
         join(altPkg, 'package.json'),
         JSON.stringify({ name: 'alt-pkg', version: '1.0.0', main: './b.js' }),
       );
-      expect(movedToolNodes(captured2, tools2)).toContain(join(altPkg, 'package.json'));
+      expect(movedToolNodes(captured2c, tools2c)).toContain(join(altPkg, 'package.json'));
       await writeFile(
         join(altPkg, 'package.json'),
         JSON.stringify({ name: 'alt-pkg', version: '1.0.0', main: './a.js' }),
@@ -835,23 +950,37 @@ describe("the producer hook's installed-closure census", () => {
       const tools3 = [closure(root, record, captured3)];
       expect(movedToolNodes(captured3, tools3)).toBeNull();
 
-      // 5. Same-mode chmod (ctime-only move, same inode+bytes) passes cleanly.
-      await chmod(dist, 0o755);
-      expect(movedToolNodes(captured3, tools3)).toBeNull();
-
-      // 6. Middle-generation swap (replace live tool with B, then swap back to original bytes+mode on a new inode)
-      // MUST refuse: end-state byte/mode equality does not prove B never executed!
+      // 5. Original-inode move-aside / middle-generation read / restore MUST refuse:
+      // moving the original file aside, reading a different generation B, and renaming the ORIGINAL inode back leaves
+      // the same `ino`/`mtime`/`size`/`mode`/bytes with only `ctime` (and parent dir mtime) updated.
       const originalBytes = await readFile(dist, 'utf8');
+      const aside = join(root, 'dist-original.aside');
+      await rename(dist, aside);
+      await writeFile(dist, 'export const value = 777;\n');
+      await chmod(dist, 0o755);
+      expect(await readFile(dist, 'utf8')).toBe('export const value = 777;\n');
+      await rename(aside, dist);
+      expect(await readFile(dist, 'utf8')).toBe(originalBytes);
+      expect(movedToolNodes(captured3, tools3)).toContain(dist);
+
+      // Re-capture cleanly for new-inode middle-generation swap check.
+      await pastTick();
+      const captured3b: NodeWitness[] = [];
+      const tools3b = [closure(root, record, captured3b)];
+      expect(movedToolNodes(captured3b, tools3b)).toBeNull();
+
+      // 6. New-inode middle-generation swap (replace live tool with B, then swap back to original bytes+mode on a new inode)
+      // MUST refuse: end-state byte/mode equality does not prove B never executed!
       const mutated = `${dist}.mutated`;
       await writeFile(mutated, 'export const value = 999;\n');
       await chmod(mutated, 0o755);
       await rename(mutated, dist);
-      expect(movedToolNodes(captured3, tools3)).toBe(dist);
+      expect(movedToolNodes(captured3b, tools3b)).toContain(dist);
       const swappedBack = `${dist}.swapped-back`;
       await writeFile(swappedBack, originalBytes);
       await chmod(swappedBack, 0o755);
       await rename(swappedBack, dist);
-      expect(movedToolNodes(captured3, tools3)).toBe(dist);
+      expect(movedToolNodes(captured3b, tools3b)).toContain(dist);
 
       // Re-capture cleanly for remaining independent refusal checks.
       await pastTick();
@@ -897,6 +1026,7 @@ describe("the producer hook's installed-closure census", () => {
       expect(movedToolNodes(captured5, tools5)).toContain(pluginLink);
       await rm(pluginLink);
       await symlink(checkout, pluginLink, 'dir');
+      await pastTick();
 
       // 11. Same-tick byte rewrite (dated ahead so recorded stamp is `:unproven`) MUST refuse.
       const ahead = new Date(Date.now() + 60_000);

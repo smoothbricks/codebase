@@ -948,7 +948,7 @@ describe('published producer receipt validation', () => {
           },
         },
         {
-          name: 'a ctime-only chmod on a tool node during validation keeps the hit, while a byte rewrite refuses naming the node',
+          name: 'a ctime move on a tool node during execution/validation refuses (closing original-inode move-aside/restore swaps), while a settled same-mode chmod before validation keeps the hit',
           run: async () => {
             const past = new Date(Date.now() - 1000);
             await utimes(toolPath, past, past);
@@ -957,8 +957,9 @@ describe('published producer receipt validation', () => {
               { path: toolPath, stamp: nodeStamp(Object.assign(before, { ctimeNs: before.mtimeNs })) },
             ];
             chmodSync(toolPath, toolMode);
-            expect(movedToolNodes(observed, published.receipt.producer.tools)).toBeNull();
-            // Same-mode chmod before validation also re-reads and keeps the hit.
+            expect(movedToolNodes(observed, published.receipt.producer.tools)).toBe(toolPath);
+            // Same-mode chmod before validation (once past its change tick) re-reads bytes/mode and keeps the hit.
+            await pastTick();
             expect(readProducerReceipt(root, 'app:build')).toEqual({ ok: true, value: published.receipt });
             // A byte rewrite during validation refuses and names the tool node.
             const native = load('nx/src/native');
