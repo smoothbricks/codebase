@@ -17,6 +17,7 @@ import {
   readCargoResolve,
   retainIncludeScans,
 } from './cargo-source-hash.js';
+import { cargoLockNodeName, isCargoLockInput as isCargoLockInputPure } from './inference.js';
 import { CARGO_CLOSURE_INPUT, CARGO_LOCK_NODE_PREFIX } from './model.js';
 import { runtimeInput, shellWord } from './runtime-input.js';
 import { isRecord } from './type-guards.js';
@@ -28,22 +29,19 @@ import { globIndexedFiles, indexedFileData } from './workspace-index.js';
  * dependency closure of those crates, and the lock-scope node that stands for
  * the Cargo.lock entries the closure reaches ({@link cargoLockNode}).
  */
-export { CARGO_CLOSURE_INPUT, CARGO_LOCK_NODE_PREFIX };
-
-/** The lock-scope node for the crates under `directory`, workspace-relative (`.` for the root). */
-export function cargoLockNodeName(directory: string): string {
-  return `${CARGO_LOCK_NODE_PREFIX}${posix.normalize(directory === '' ? '.' : directory)}`;
-}
+export { CARGO_CLOSURE_INPUT, CARGO_LOCK_NODE_PREFIX, cargoLockNodeName };
 
 /** An input naming only lock-scope nodes: it keys a target on locked crates, never on npm packages. */
 export function isCargoLockInput(input: unknown): boolean {
   if (typeof input !== 'object' || input === null || !('externalDependencies' in input)) return false;
   const names: unknown = input.externalDependencies;
-  return (
-    Array.isArray(names) &&
-    names.length > 0 &&
-    names.every((name) => typeof name === 'string' && name.startsWith(CARGO_LOCK_NODE_PREFIX))
-  );
+  if (!Array.isArray(names) || names.length === 0) return false;
+  const strings: string[] = [];
+  for (const name of names) {
+    if (typeof name !== 'string') return false;
+    strings.push(name);
+  }
+  return isCargoLockInputPure({ externalDependencies: strings });
 }
 
 type Input = NonNullable<TargetConfiguration['inputs']>[number];

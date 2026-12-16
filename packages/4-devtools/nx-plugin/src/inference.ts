@@ -14,28 +14,42 @@ import {
   BOUNDED_EXEC_EXECUTOR,
   BOUNDED_TEST_IDLE_TIMEOUT_MS,
   BOUNDED_TEST_KILL_AFTER_MS,
+  boundedCommand,
   BUILD_OUTPUT_SEGMENTS,
   type BuildAggregateFacts,
+  BUN_LOCK_SCOPE_NAMED_INPUT,
+  CARGO_CLOSURE_INPUT,
   CARGO_CROSS_LINT_COMMAND,
   CARGO_CROSS_LINT_TARGET,
+  CARGO_FETCH_TARGET,
   CARGO_INPUTS,
   CARGO_LINT_CLIPPY_COMMAND,
+  CARGO_LOCK_NODE_PREFIX,
   CARGO_PRODUCER_METADATA,
   CARGO_TEST_GROUP_PREFIX,
   CARGO_TEST_TARGET,
+  CARGO_TOOLCHAIN_NAMED_INPUT,
   cargoFetchCommand,
   type CargoFetchTargetInferenceInput,
   cargoFrozen,
   type CargoMemberTargetInferenceInput,
   type CargoPieceSpec,
+  cargoRuntimeInput,
   type CargoSerialGroupSpec,
+  type CargoTargetFinalizationFacts,
   type CargoTargetRef,
   type CargoTestReadSpec,
+  cargoToolchainInputs,
   type CargoWorkspaceReadPlan,
+  type DeclaredTargetFacts,
+  type DeclaredTargetOptionFacts,
   ESLINT_CONFIG_FILES,
   ESLINT_SOURCES_TOKEN,
   ESLINT_TYPED_CONFIG_FILES,
+  type FinalizedProjectInference,
+  type FinalizeProjectInferenceFacts,
   GO_SCAN_SKIP_DIRS,
+  GO_TOOLCHAIN_NAMED_INPUT,
   goCrossTestBuildTargetName,
   type GoModuleDiscovery,
   type GoTargetInferenceInput,
@@ -52,12 +66,16 @@ import {
   type LintTargetInferenceFacts,
   LOCAL_TYPED_LINTER_ENTRY,
   MUTATION_TIMEOUT_MS,
+  type NamedInputsMap,
   type NapiPlatform,
   OXLINT_CONFIG_FILES,
   type PackageExportsValue,
   type PlannedLintCommands,
   PLUGIN_PACKAGE,
+  type ProjectNamedInputsFacts,
+  runsFrozenCargo,
   runtimeInput,
+  type TargetOptionsSpec,
   type TaskDependencySpec,
   type TaskInputSpec,
   TIDY_CONFIG_FILES,
@@ -70,20 +88,26 @@ import {
   TTSC_HOST_TSCONFIG_NAMES,
   TTSC_HOST_TSCONFIG_SKIP_DIRS,
   TTSC_PRELOAD_SPEC_PATTERN,
+  type TtscHostConfigEntry,
+  type TtscHostDiscoveryPlan,
   type TtscHostInferenceFacts,
+  type TtscPreloadedTestBinding,
   TYPECHECK_COMPILER_ENV,
   TYPECHECK_COMPILER_INPUT,
+  TYPECHECK_COMPILER_NAMED_INPUT,
   TYPESCRIPT_EMIT_EXECUTOR,
+  UNRESOLVED_CARGO_LOCK_INPUT,
+  VERSIONLESS_DEFAULT_INPUT,
+  VERSIONLESS_PRODUCTION_INPUT,
   type WorkspaceFs,
 } from './model.js';
 
-/** Pure POSIX path normalization matching `node:path.posix.normalize` for workspace-relative and absolute paths. */
+/** Pure POSIX path normalization matching `node:path.posix.normalize` (never rewrites literal backslashes). */
 export function posixNormalize(input: string): string {
-  const replaced = input.replaceAll('\\', '/');
-  if (replaced === '') return '.';
-  const isAbsolute = replaced.startsWith('/');
-  const trailingSlash = replaced.length > 1 && replaced.endsWith('/');
-  const parts = replaced.split('/');
+  if (input === '') return '.';
+  const isAbsolute = input.startsWith('/');
+  const trailingSlash = input.length > 1 && input.endsWith('/');
+  const parts = input.split('/');
   const stack: string[] = [];
   for (const part of parts) {
     if (part === '' || part === '.') continue;
@@ -114,25 +138,28 @@ export function posixJoin(...segments: readonly string[]): string {
   return posixNormalize(nonEmpty.join('/'));
 }
 
-/** Pure POSIX dirname matching `node:path.posix.dirname`. */
+/** Pure POSIX dirname matching `node:path.posix.dirname` (preserves literal backslashes and internal separators). */
 export function posixDirname(input: string): string {
-  const replaced = input.replaceAll('\\', '/');
-  if (replaced.length === 0) return '.';
-  let end = replaced.length;
-  while (end > 1 && replaced.charCodeAt(end - 1) === 47) {
-    end -= 1;
+  if (input.length === 0) return '.';
+  const hasRoot = input.charCodeAt(0) === 47;
+  let end = -1;
+  let matchedSlash = true;
+  for (let i = input.length - 1; i >= 1; i -= 1) {
+    if (input.charCodeAt(i) === 47) {
+      if (!matchedSlash) {
+        end = i;
+        break;
+      }
+    } else {
+      matchedSlash = false;
+    }
   }
-  const slash = replaced.lastIndexOf('/', end - 1);
-  if (slash === -1) return '.';
-  if (slash === 0) return '/';
-  let rootEnd = slash;
-  while (rootEnd > 1 && replaced.charCodeAt(rootEnd - 1) === 47) {
-    rootEnd -= 1;
-  }
-  return replaced.slice(0, rootEnd);
+  if (end === -1) return hasRoot ? '/' : '.';
+  if (hasRoot && end === 1) return '//';
+  return input.slice(0, end);
 }
 
-/** Pure POSIX relative path computation matching `node:path.posix.relative` for workspace-relative paths. */
+/** Pure POSIX relative path computation matching `node:path.posix.relative` for workspace-relative or absolute paths. */
 export function posixRelative(from: string, to: string): string {
   const fromNorm = posixNormalize(from).replace(/\/$/, '');
   const toNorm = posixNormalize(to).replace(/\/$/, '');
@@ -661,12 +688,18 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
         ? { executor: 'nx:noop', cache: true, outputs: [], dependsOn: aggregateDependencies }
         : createCargoTestTarget(cargoWorkspaceRoot);
 
+    const workspaceDeps =
+      readPlan.workspaceCargoReads.dependsOn !== undefined && readPlan.workspaceCargoReads.dependsOn.length > 0
+        ? { dependsOn: [...readPlan.workspaceCargoReads.dependsOn] }
+        : {};
+
     targets['cargo-lint'] = {
       executor: 'nx:run-commands',
       metadata: CARGO_PRODUCER_METADATA,
       cache: true,
-      inputs: [...readPlan.workspaceCargoInputs],
+      inputs: [...readPlan.workspaceCargoReads.inputs],
       outputs: [],
+      ...workspaceDeps,
       options: {
         commands: ['cargo fmt --all --check', CARGO_LINT_CLIPPY_COMMAND],
         cwd: cargoWorkspaceRoot,
@@ -678,8 +711,9 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
       executor: 'nx:run-commands',
       metadata: CARGO_PRODUCER_METADATA,
       cache: true,
-      inputs: [...readPlan.workspaceCargoInputs],
+      inputs: [...readPlan.workspaceCargoReads.inputs],
       outputs: [],
+      ...workspaceDeps,
       options: {
         command: CARGO_CROSS_LINT_COMMAND,
         cwd: cargoWorkspaceRoot,
@@ -690,8 +724,9 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
       executor: BOUNDED_EXEC_EXECUTOR,
       metadata: CARGO_PRODUCER_METADATA,
       cache: true,
-      inputs: [...readPlan.workspaceCargoInputs, '{projectRoot}/**/.cargo/mutants.toml'],
+      inputs: [...readPlan.workspaceCargoReads.inputs, '{projectRoot}/**/.cargo/mutants.toml'],
       outputs: [`{workspaceRoot}/${posixJoin(cargoWorkspaceRoot, 'mutants.out')}`],
+      ...workspaceDeps,
       options: { command: cargoFrozen('mutants --workspace'), cwd: cargoWorkspaceRoot, timeoutMs: MUTATION_TIMEOUT_MS },
     };
 
@@ -699,7 +734,8 @@ export function inferCargoWorkspaceTargets(input: CargoMemberTargetInferenceInpu
       executor: 'nx:run-commands',
       metadata: CARGO_PRODUCER_METADATA,
       cache: true,
-      inputs: [...readPlan.workspaceCargoInputs],
+      inputs: [...readPlan.workspaceCargoReads.inputs],
+      ...workspaceDeps,
       options: { command: cargoFrozen('bench --workspace'), cwd: cargoWorkspaceRoot },
     };
   }
@@ -829,6 +865,136 @@ export function packageExportsLiveTypeScript(exportsField: PackageExportsValue |
   return false;
 }
 
+function readStringMapField(source: object, key: string): Record<string, string> | undefined {
+  if (!(key in source)) return undefined;
+  const value: unknown = Reflect.get(source, key);
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [entryKey, entryValue] of Object.entries(value)) {
+    if (typeof entryValue === 'string') {
+      out[entryKey] = entryValue;
+    }
+  }
+  return out;
+}
+
+function parseExportsFieldValue(value: unknown): PackageExportsValue | undefined {
+  if (value === undefined) return undefined;
+  if (value === null || typeof value === 'string') return value;
+  if (Array.isArray(value)) {
+    const items: PackageExportsValue[] = [];
+    for (const item of value) {
+      const parsed = parseExportsFieldValue(item);
+      if (parsed !== undefined) items.push(parsed);
+    }
+    return items;
+  }
+  if (typeof value === 'object') {
+    const record: Record<string, PackageExportsValue | undefined> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      record[key] = parseExportsFieldValue(entry);
+    }
+    return record;
+  }
+  return undefined;
+}
+
+function parsePackageManifestForTtsc(text: string): {
+  readonly dependencies?: Readonly<Record<string, string>>;
+  readonly devDependencies?: Readonly<Record<string, string>>;
+  readonly exports?: PackageExportsValue;
+} | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null;
+  return {
+    dependencies: readStringMapField(parsed, 'dependencies'),
+    devDependencies: readStringMapField(parsed, 'devDependencies'),
+    exports: 'exports' in parsed ? parseExportsFieldValue(Reflect.get(parsed, 'exports')) : undefined,
+  };
+}
+
+/**
+ * Single canonical ttsc plugin-host discovery planner shared by `@smoothbricks/nx-plugin`
+ * inference (`index.ts`), `smoo-nx-prepare-ttsc-hosts.ts`, and downstream static consumers.
+ * Resolves workspace dependencies from each importer first (`resolveWorkspaceDepDir(fromDir, depName)`)
+ * and deduplicates visited directories by physical workspace-relative path.
+ */
+export function discoverTtscHostPlanFromFs(
+  fs: WorkspaceFs,
+  projectRoot: string,
+  resolveWorkspaceDepDir: (fromDir: string, depName: string) => string | null,
+): TtscHostDiscoveryPlan {
+  const normalizedProjectRoot = posixNormalize(projectRoot);
+  const ownConfigs: TtscHostConfigEntry[] = collectPackageHostTsconfigPathsFromFs(fs, normalizedProjectRoot).map(
+    (workspacePath) => ({
+      cwd: normalizedProjectRoot,
+      tsconfig: posixRelative(normalizedProjectRoot, workspacePath),
+      workspacePath,
+    }),
+  );
+
+  const depConfigs: TtscHostConfigEntry[] = [];
+  const liveDepPackageJsons: string[] = [];
+  const rootManifestPath = posixJoin(normalizedProjectRoot, 'package.json');
+  if (!fs.exists(rootManifestPath)) {
+    return { ownConfigs, depConfigs, liveDepPackageJsons };
+  }
+  const rootManifest = parsePackageManifestForTtsc(fs.readText(rootManifestPath));
+  if (rootManifest === null) {
+    return { ownConfigs, depConfigs, liveDepPackageJsons };
+  }
+
+  const queue: { fromDir: string; depName: string }[] = [];
+  const enqueue = (fromDir: string, map: Readonly<Record<string, string>> | undefined): void => {
+    if (map === undefined) return;
+    for (const depName of Object.keys(map)) {
+      queue.push({ fromDir, depName });
+    }
+  };
+  enqueue(normalizedProjectRoot, rootManifest.dependencies);
+  enqueue(normalizedProjectRoot, rootManifest.devDependencies);
+
+  const visitedDirs = new Set<string>([normalizedProjectRoot]);
+  while (queue.length > 0) {
+    const next = queue.shift();
+    if (next === undefined) continue;
+    const rawDepDir = resolveWorkspaceDepDir(next.fromDir, next.depName);
+    if (rawDepDir === null) continue;
+    const depDir = posixNormalize(rawDepDir);
+    if (visitedDirs.has(depDir)) continue;
+    visitedDirs.add(depDir);
+
+    const depManifestPath = posixJoin(depDir, 'package.json');
+    if (!fs.exists(depManifestPath)) continue;
+    const depManifest = parsePackageManifestForTtsc(fs.readText(depManifestPath));
+    if (depManifest === null) continue;
+    enqueue(depDir, depManifest.dependencies);
+    if (!packageExportsLiveTypeScript(depManifest.exports)) continue;
+
+    liveDepPackageJsons.push(depManifestPath);
+    for (const candidateName of ['tsconfig.lib.json', 'tsconfig.json'] as const) {
+      const candidatePath = posixJoin(depDir, candidateName);
+      if (fs.exists(candidatePath)) {
+        depConfigs.push({
+          cwd: depDir,
+          tsconfig: candidateName,
+          workspacePath: candidatePath,
+        });
+        break;
+      }
+    }
+  }
+
+  depConfigs.sort((left, right) => (left.cwd < right.cwd ? -1 : left.cwd > right.cwd ? 1 : 0));
+  liveDepPackageJsons.sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+  return { ownConfigs, depConfigs, liveDepPackageJsons };
+}
+
 /**
  * Pure inference of the cached `ttsc-plugin-hosts` producer target.
  */
@@ -875,10 +1041,18 @@ export function ttscPluginHostsCacheDirForCwd(projectRoot: string, effectiveCwd:
 
 /** `projectRoot`, then each directory above it up to the workspace root (`.`): where a typed/Oxlint config can live. */
 export function typedConfigDirectories(projectRoot: string): string[] {
+  if (projectRoot.startsWith('/')) {
+    throw new Error(
+      `typedConfigDirectories requires a workspace-relative projectRoot, got absolute path ${projectRoot}`,
+    );
+  }
   const directories: string[] = [];
-  for (let directory = posixNormalize(projectRoot); ; directory = posixDirname(directory)) {
+  for (let directory = posixNormalize(projectRoot); ;) {
     directories.push(directory);
     if (directory === '.') return directories;
+    const next = posixDirname(directory);
+    if (next === directory) return directories;
+    directory = next;
   }
 }
 
@@ -1104,4 +1278,388 @@ export function applyInferredTaskKindMetadata(
       target.metadata = { ...target.metadata, smooTaskKind: kind };
     }
   }
+}
+
+/** The lock-scope node for the crates under `directory`, workspace-relative (`.` for the root). */
+export function cargoLockNodeName(directory: string): string {
+  return `${CARGO_LOCK_NODE_PREFIX}${posixNormalize(directory === '' ? '.' : directory)}`;
+}
+
+/** True when `input` names only Cargo lock-scope nodes (`cargo-lock:*`). */
+export function isCargoLockInput(input: TaskInputSpec): boolean {
+  if (typeof input === 'string' || !('externalDependencies' in input)) return false;
+  let count = 0;
+  for (const name of input.externalDependencies) {
+    if (!name.startsWith(CARGO_LOCK_NODE_PREFIX)) return false;
+    count += 1;
+  }
+  return count > 0;
+}
+
+/**
+ * Everything a target actually runs, as one string. Collapses `options.command`, `options.commands`,
+ * and `options.nativeTest` once for every frozen-cargo, runtime-version, and npm-package query.
+ */
+export function targetCommandText(target: { readonly options?: TargetOptionsSpec }): string {
+  const options = target.options;
+  if (options === undefined) return '';
+  const parts: string[] = [];
+  if ('command' in options && typeof options.command === 'string') {
+    parts.push(options.command);
+  }
+  if ('nativeTest' in options && options.nativeTest !== undefined) {
+    parts.push('cargo --frozen nextest list');
+  }
+  if ('commands' in options && options.commands !== undefined) {
+    for (const entry of options.commands) {
+      parts.push(entry);
+    }
+  }
+  return parts.join('\n');
+}
+
+/**
+ * The npm packages a cached cargo target runs, for its `externalDependencies`.
+ */
+export function cargoCommandNpmPackages(
+  target: { readonly executor?: string },
+  commandText: string,
+  installed: boolean,
+): string[] {
+  const runsPlugin =
+    target.executor?.startsWith(`${PLUGIN_PACKAGE}:`) === true ||
+    commandText.includes(`node_modules/${PLUGIN_PACKAGE}/`);
+  return installed && runsPlugin ? [PLUGIN_PACKAGE] : [];
+}
+
+/**
+ * Whether a declared target replaces the command inferred for it.
+ */
+export function replacesDeclaredTargetCommand(
+  declared: DeclaredTargetFacts | undefined,
+  inferredExecutor: string | undefined,
+  configOption?: 'tsConfig',
+): boolean {
+  if (declared === undefined) return false;
+  if (declared.executor !== undefined && declared.executor !== inferredExecutor) return true;
+  if (declared.command !== undefined) return true;
+  const options = declared.options;
+  return (
+    options !== undefined &&
+    (options.command !== undefined ||
+      options.commands !== undefined ||
+      (configOption === 'tsConfig' && options.tsConfig !== undefined))
+  );
+}
+
+function extractOptionFactsFromSpec(
+  raw: TargetOptionsSpec | Partial<TargetOptionsSpec> | undefined,
+): DeclaredTargetOptionFacts | null {
+  if (raw === undefined) return null;
+  const command = 'command' in raw && typeof raw.command === 'string' ? raw.command : undefined;
+  const args = 'args' in raw && (typeof raw.args === 'string' || Array.isArray(raw.args)) ? raw.args : undefined;
+  const cwd = 'cwd' in raw && typeof raw.cwd === 'string' ? raw.cwd : undefined;
+  const env = 'env' in raw && raw.env !== undefined ? raw.env : undefined;
+  return {
+    ...(command !== undefined ? { command } : {}),
+    ...(args !== undefined ? { args } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
+    ...(env !== undefined ? { env } : {}),
+  };
+}
+
+function collectOptionRuns(
+  declared: DeclaredTargetFacts | undefined,
+  inferred: InferredTargetConfig | undefined,
+): DeclaredTargetOptionFacts[] {
+  const runs: DeclaredTargetOptionFacts[] = [];
+  if (declared !== undefined) {
+    if (declared.options !== undefined) runs.push(declared.options);
+    if (declared.configurations !== undefined) runs.push(...Object.values(declared.configurations));
+  }
+  if (inferred !== undefined) {
+    const inferredOpts = extractOptionFactsFromSpec(inferred.options);
+    if (inferredOpts !== null) runs.push(inferredOpts);
+    if (inferred.configurations !== undefined) {
+      for (const cfg of Object.values(inferred.configurations)) {
+        const cfgOpts = extractOptionFactsFromSpec(cfg);
+        if (cfgOpts !== null) runs.push(cfgOpts);
+      }
+    }
+  }
+  return runs;
+}
+
+/**
+ * Pure detection of Bun test targets that load a ttsc preload (via CLI flag or `bunfig.toml`).
+ */
+export function detectTtscPreloadedTestTargets(
+  fs: WorkspaceFs,
+  projectRoot: string,
+  targets: Readonly<Record<string, InferredTargetConfig>>,
+  declaredTargets: Readonly<Record<string, DeclaredTargetFacts>>,
+  resolveCwd: (rawCwd: string, targetName: string) => string,
+): TtscPreloadedTestBinding[] {
+  const preloaded: TtscPreloadedTestBinding[] = [];
+  for (const name of new Set([...Object.keys(targets), ...Object.keys(declaredTargets)])) {
+    if (name === 'ttsc-plugin-hosts' || name.startsWith('ttsc-plugin-hosts-') || name === 'release-check') continue;
+    for (const options of collectOptionRuns(declaredTargets[name], targets[name])) {
+      if (typeof options.command !== 'string') continue;
+      const command = boundedCommand({
+        command: options.command,
+        args:
+          typeof options.args === 'string' ? options.args : options.args !== undefined ? [...options.args] : undefined,
+      });
+      const effectiveCwd = typeof options.cwd === 'string' ? resolveCwd(options.cwd, name) || '.' : projectRoot;
+      if (bunTestCommandLoadsTtscPreloadFromFs(fs, command, effectiveCwd)) {
+        preloaded.push({ name, effectiveCwd });
+        break;
+      }
+    }
+  }
+  return preloaded;
+}
+
+/**
+ * Pure Cargo finalization pass: creates `cargo-fetch` when `frozenCargoManifests` is non-empty,
+ * wires the fetch prerequisite onto every frozen Cargo target, and appends Cargo toolchain,
+ * profile env, runtime version, npm-package, and lock-scope inputs onto every cached Cargo target.
+ */
+export function finalizeCargoTargets(
+  targets: Record<string, InferredTargetConfig>,
+  facts: CargoTargetFinalizationFacts,
+): void {
+  if (facts.frozenCargoManifests.length > 0 && facts.cargoFetchedRuntimeInput !== null) {
+    const sortedManifests = [...facts.frozenCargoManifests].sort();
+    targets[CARGO_FETCH_TARGET] = inferCargoFetchTarget({
+      projectRoot: facts.projectRoot,
+      manifests: sortedManifests,
+      fetchedRuntimeInput: facts.cargoFetchedRuntimeInput,
+    });
+    for (const [name, target] of Object.entries(targets)) {
+      if (name === CARGO_FETCH_TARGET) continue;
+      if (runsFrozenCargo(targetCommandText(target))) {
+        target.dependsOn = [CARGO_FETCH_TARGET, ...(target.dependsOn ?? [])];
+      }
+    }
+  } else if (facts.cargoWorkspaceRootProjectName !== null) {
+    const rootFetch = cargoTargetDependency(facts.projectName, {
+      projectName: facts.cargoWorkspaceRootProjectName,
+      targetName: CARGO_FETCH_TARGET,
+    });
+    for (const target of Object.values(targets)) {
+      if (runsFrozenCargo(targetCommandText(target))) {
+        target.dependsOn = [rootFetch, ...(target.dependsOn ?? [])];
+      }
+    }
+  }
+
+  for (const [name, target] of Object.entries(targets)) {
+    const text = targetCommandText(target);
+    if (!runsFrozenCargo(text) && name !== CARGO_FETCH_TARGET) continue;
+    target.outputs ??= [];
+    if (!target.cache) continue;
+    const rawOptions = target.options;
+    const cwd = rawOptions !== undefined && 'cwd' in rawOptions ? rawOptions.cwd : undefined;
+    const hasNativeTest = rawOptions !== undefined && 'nativeTest' in rawOptions && rawOptions.nativeTest !== undefined;
+    const versions = cargoRuntimeVersionSuffix(name, text);
+    const inputs = target.inputs ?? [...CARGO_INPUTS];
+    const namesPackages = inputs.some(
+      (input) => typeof input === 'object' && 'externalDependencies' in input && !isCargoLockInput(input),
+    );
+    const namesLock = inputs.some((input) => input === CARGO_CLOSURE_INPUT || isCargoLockInput(input));
+    const lockDirectory = typeof cwd === 'string' ? facts.resolveLockDirectory(cwd, name) || '.' : facts.projectRoot;
+    target.inputs = [
+      ...inputs,
+      ...cargoToolchainInputs(),
+      ...(hasNativeTest ? [{ env: 'CARGO_BUILD_TARGET' }, { env: 'NEXTEST_PROFILE' }] : []),
+      cargoRuntimeInput(lockDirectory, `rustc -vV && cargo -V${versions}`),
+      ...(namesPackages
+        ? []
+        : [{ externalDependencies: cargoCommandNpmPackages(target, text, facts.pluginInstalled) }]),
+      ...(namesLock
+        ? []
+        : facts.hasCargoSourcesUnder(lockDirectory)
+          ? [{ externalDependencies: [cargoLockNodeName(lockDirectory)] }]
+          : [UNRESOLVED_CARGO_LOCK_INPUT]),
+    ];
+  }
+}
+
+/**
+ * Pure finalization of `typecheck-tests.dependsOn` once `tsc-js` / `build` targets are known.
+ */
+export function finalizeTypecheckTestsDependencies(
+  targets: Record<string, InferredTargetConfig>,
+  hasLibTsconfig: boolean,
+  typecheckDependsOn: readonly string[],
+): void {
+  if (targets['typecheck-tests'] === undefined) return;
+  if (hasLibTsconfig) {
+    targets['typecheck-tests'].dependsOn = ['^*-js', 'tsc-js', 'typecheck', ...typecheckDependsOn];
+  } else if (targets.build !== undefined) {
+    targets['typecheck-tests'].dependsOn = ['^*-js', 'build', ...typecheckDependsOn];
+  }
+}
+
+/**
+ * Pure wiring of `ttsc-plugin-hosts` and each preloaded Bun test target's dependency and `TTSC_CACHE_DIR`.
+ */
+export function wireTtscPreloadedTestTargets(
+  targets: Record<string, InferredTargetConfig>,
+  declaredTargets: Readonly<Record<string, DeclaredTargetFacts>>,
+  projectRoot: string,
+  preloadedTests: readonly TtscPreloadedTestBinding[],
+  hostTarget: InferredTargetConfig | null,
+): void {
+  if (preloadedTests.length === 0) return;
+  const declaredHostTarget = declaredTargets['ttsc-plugin-hosts'];
+  const keepsSplitHostAggregate = declaredHostTarget?.executor === 'nx:noop';
+  if (!keepsSplitHostAggregate && hostTarget !== null) {
+    targets['ttsc-plugin-hosts'] = hostTarget;
+  }
+  for (const { name, effectiveCwd } of preloadedTests) {
+    const declaredSummary = declaredTargets[name];
+    const executor = declaredSummary?.executor !== undefined ? declaredSummary.executor : targets[name]?.executor;
+    if (targets[name]?.executor !== undefined && targets[name]?.executor !== executor) {
+      targets[name] = {};
+    }
+    targets[name] ??= {};
+    const target = targets[name];
+    const namedDeps = [...(target.dependsOn ?? []), ...(declaredSummary?.dependsOn ?? [])];
+    if (!namedDeps.includes('ttsc-plugin-hosts')) {
+      target.dependsOn = [...(target.dependsOn ?? []), 'ttsc-plugin-hosts'];
+    }
+    const relCacheDir = ttscPluginHostsCacheDirForCwd(projectRoot, effectiveCwd);
+    const rawOptions = target.options;
+    const existingEnv =
+      rawOptions !== undefined && 'env' in rawOptions && rawOptions.env !== undefined ? rawOptions.env : {};
+    if (existingEnv.TTSC_CACHE_DIR === undefined) {
+      target.options = {
+        ...target.options,
+        env: {
+          ...existingEnv,
+          TTSC_CACHE_DIR: relCacheDir,
+        },
+      };
+    }
+  }
+}
+
+/**
+ * Pure project-level `namedInputs` builder (`bunLockScope`, `typecheckCompiler`, versionless inputs,
+ * `cargoToolchain`, `goToolchain`, `cargoClosure`).
+ */
+export function inferProjectNamedInputs(facts: ProjectNamedInputsFacts): NamedInputsMap {
+  const allTargetNames = [...Object.keys(facts.targets), ...facts.declaredTargetNames];
+  const typecheckCompilerInputs =
+    facts.targets.typecheck === undefined ||
+    facts.targets.typecheck.executor !== 'nx:run-commands' ||
+    replacesDeclaredTargetCommand(facts.declaredTypecheck, facts.targets.typecheck.executor)
+      ? []
+      : facts.typecheckCompilerInputs;
+  return {
+    [BUN_LOCK_SCOPE_NAMED_INPUT]: [facts.projectBunLockInput],
+    ...(typecheckCompilerInputs.length === 0 ? {} : { [TYPECHECK_COMPILER_NAMED_INPUT]: [...typecheckCompilerInputs] }),
+    ...(facts.versionlessProjectInputs === null
+      ? {}
+      : {
+          [VERSIONLESS_PRODUCTION_INPUT]: ['production', ...facts.versionlessProjectInputs],
+          [VERSIONLESS_DEFAULT_INPUT]: ['default', ...facts.versionlessProjectInputs],
+        }),
+    ...(allTargetNames.some((name) => name.startsWith('cargo-') || name.startsWith('napi-'))
+      ? { [CARGO_TOOLCHAIN_NAMED_INPUT]: cargoToolchainInputs() }
+      : {}),
+    ...(facts.hasGoModule ||
+    allTargetNames.some(
+      (name) => name.startsWith('go-') || name === 'ttsc-plugin-hosts' || name.startsWith('ttsc-plugin-hosts-'),
+    )
+      ? { [GO_TOOLCHAIN_NAMED_INPUT]: goToolchainInputs() }
+      : {}),
+    ...(facts.cargoClosureInputs === null ? {} : { [CARGO_CLOSURE_INPUT]: [...facts.cargoClosureInputs] }),
+  };
+}
+
+/**
+ * Pure extraction of every `cargo-lock:<dir>` directory referenced across target inputs and named inputs.
+ */
+export function collectReferencedCargoLockDirectories(
+  inputLists: readonly (readonly TaskInputSpec[] | undefined)[],
+): string[] {
+  const directories = new Set<string>();
+  for (const inputs of inputLists) {
+    if (inputs === undefined) continue;
+    for (const input of inputs) {
+      if (typeof input !== 'object' || input === null || !('externalDependencies' in input)) continue;
+      for (const name of input.externalDependencies) {
+        if (name.startsWith(CARGO_LOCK_NODE_PREFIX)) {
+          directories.add(name.slice(CARGO_LOCK_NODE_PREFIX.length));
+        }
+      }
+    }
+  }
+  return [...directories].sort();
+}
+
+/**
+ * Complete shared pure finalization pass over a project's assembled targets and acquired facts.
+ * Runs Cargo fetch/toolchain/lock wiring, host-native aliases, build aggregate, `typecheck-tests`
+ * dependency wiring, `ttsc-plugin-hosts` consumer wiring, semantic task-kind metadata, project
+ * `namedInputs`, and referenced Cargo lock-scope directories in one canonical order.
+ */
+export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): FinalizedProjectInference {
+  const { targets, declaredTargets } = facts;
+  const declaredTargetNames = Object.keys(declaredTargets);
+
+  finalizeCargoTargets(targets, facts.cargo);
+
+  Object.assign(
+    targets,
+    inferHostNativeTargets({
+      declaredTargetNames,
+      inferredTargetNames: Object.keys(targets),
+      hostPlatform: facts.hostPlatform,
+      hasCargoNapi: targets['cargo-napi'] !== undefined,
+    }),
+  );
+
+  if (facts.hasOrdinaryBuildOutputTarget) {
+    targets.build = inferBuildAggregateTarget({
+      declaredTargetNames,
+      inferredTargetNames: Object.keys(targets),
+      hostPlatform: facts.hostPlatform,
+    });
+  }
+
+  finalizeTypecheckTestsDependencies(targets, facts.hasLibTsconfig, facts.typecheckDependsOn);
+
+  wireTtscPreloadedTestTargets(
+    targets,
+    declaredTargets,
+    facts.projectRoot,
+    facts.ttscPreloadedTests,
+    facts.ttscHostTarget,
+  );
+
+  applyInferredTaskKindMetadata(targets);
+
+  const namedInputs = inferProjectNamedInputs({
+    projectRoot: facts.projectRoot,
+    targets,
+    declaredTargetNames,
+    declaredTypecheck: declaredTargets.typecheck,
+    projectBunLockInput: facts.projectBunLockInput,
+    typecheckCompilerInputs: facts.typecheckCompilerInputs,
+    versionlessProjectInputs: facts.versionlessProjectInputs,
+    hasGoModule: facts.hasGoModule,
+    cargoClosureInputs: facts.cargoClosureInputs,
+  });
+
+  const referencedCargoLockDirectories = collectReferencedCargoLockDirectories([
+    ...Object.values(targets).map((target) => target.inputs),
+    ...Object.values(declaredTargets).map((target) => target.inputs),
+    ...Object.values(namedInputs),
+  ]);
+
+  return { targets, namedInputs, referencedCargoLockDirectories };
 }

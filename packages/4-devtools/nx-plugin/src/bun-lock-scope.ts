@@ -10,6 +10,9 @@ import {
   readJsonFile,
 } from 'nx/src/devkit-exports.js';
 import { TargetProjectLocator } from 'nx/src/plugins/js/project-graph/build-dependencies/target-project-locator.js';
+import { BUN_LOCK_SCOPE_NAMED_INPUT } from './model.js';
+
+export { BUN_LOCK_SCOPE_NAMED_INPUT };
 
 /**
  * Every bun lock-scope node's name starts with this; the rest is the root of
@@ -50,13 +53,6 @@ export function bunLockNodeName(projectRoot: string): string {
 /** The node of the workspace root manifest. */
 export const BUN_ROOT_LOCK_NODE = bunLockNodeName('.');
 
-/**
- * The named input every `package.json` project defines as its own lock-scope
- * input. `externalDependencies` takes no `{projectRoot}` token, so a
- * workspace-wide named input or target default names this to key each
- * project's targets on its own manifest's closure.
- */
-export const BUN_LOCK_SCOPE_NAMED_INPUT = 'bunLockScope';
 /** The input that keys a target on the bun.lock entries its project's manifest reaches. */
 export function bunLockInput(projectRoot: string): { externalDependencies: string[] } {
   return { externalDependencies: [bunLockNodeName(projectRoot)] };

@@ -22,7 +22,6 @@ import typia from 'typia';
 import { refuseOverlappingOutputs } from './build-state-output-policy.js';
 import { builtOutputLockfileDependencies, builtOutputLockfileNodes } from './built-output-packages.js';
 import {
-  BUN_LOCK_SCOPE_NAMED_INPUT,
   bunLoadInput,
   bunLoadScopes,
   bunLockDependencies,
@@ -40,14 +39,12 @@ import {
 } from './bun-lock-scope.js';
 import {
   CARGO_CLOSURE_INPUT,
-  CARGO_LOCK_NODE_PREFIX,
   cargoClosureInputs,
   type CargoClosureSource,
   cargoCrateClosureInputs,
   cargoLockNode,
   cargoLockNodeName,
   indexedCargoSources,
-  isCargoLockInput,
   parseCargoCrateClosures,
   resolveCargoClosureSource,
 } from './cargo-closure-input.js';
@@ -60,7 +57,7 @@ import {
   cargoCrateArchiveSlices,
   type CargoCrossTestTarget,
   type CargoInputsCache,
-  cargoPackageTestInputs,
+  cargoPackagesTestInputs,
   cargoProducerOutputInputs,
   createCargoInputsCache,
   exceptionalTestFilter,
@@ -85,17 +82,14 @@ import { closeRunReservations, serveRunReservations } from './executors/bounded-
 import { closeRunCpuPool, serveRunCpuPool } from './executors/bounded-exec/run-cpu-pool.js';
 import { ffiPathProblem } from './executors/scriptc-native/ffi-paths.js';
 import {
-  applyInferredTaskKindMetadata,
-  bunTestCommandLoadsTtscPreloadFromFs,
-  cargoRuntimeVersionSuffix,
-  cargoTargetDependency,
-  collectPackageHostTsconfigPathsFromFs,
+  cargoCommandNpmPackages,
+  collectReferencedCargoLockDirectories,
+  detectTtscPreloadedTestTargets,
   discoverGoModuleFromFs,
-  inferBuildAggregateTarget,
-  inferCargoFetchTarget,
+  discoverTtscHostPlanFromFs,
+  finalizeProjectInference,
   inferCargoWorkspaceTargets,
   inferGoTargets,
-  inferHostNativeTargets,
   inferLintTarget,
   inferTestNamespaceDefaults,
   inferTtscPluginHostsTarget,
@@ -103,12 +97,11 @@ import {
   isBuildOutputPackageJson,
   isManagedPackageJsonSource,
   isOutsideProjectRoot,
-  packageExportsLiveTypeScript,
   planProjectLintCommands,
+  replacesDeclaredTargetCommand,
   resolveHostPlatform,
   sameHostPlatform,
   scriptcTargetName,
-  ttscPluginHostsCacheDirForCwd,
   typecheckCommand,
   typedConfigDirectories,
   watchCommandFromTestCommand,
@@ -116,6 +109,7 @@ import {
 import { extractOxlintJsonJsPlugins } from './managed-files/oxlint-config.js';
 import { hashVersionlessCrateManifests } from './manifest-hash.js';
 import {
+  BOUNDED_EXEC_EXECUTOR,
   BOUNDED_TEST_IDLE_TIMEOUT_MS,
   BOUNDED_TEST_KILL_AFTER_MS,
   boundedCommand,
@@ -125,7 +119,6 @@ import {
   CARGO_PRODUCER_METADATA,
   CARGO_PROFILE_FLAG,
   CARGO_PROFILE_OUTPUT_DIR,
-  CARGO_TOOLCHAIN_NAMED_INPUT,
   CARGO_TOOLCHAIN_PIN_INPUTS,
   CARGO_WORKSPACE_PATTERN,
   cargoCrossTestArchiveFile,
@@ -144,43 +137,43 @@ import {
   type CargoTestReadSpec,
   cargoToolchainInputs,
   type CargoWorkspaceReadPlan,
+  type DeclaredTargetFacts,
+  type DeclaredTargetOptionFacts,
   DEPLOY_BUILD_TARGET,
   DEPLOY_TARGET,
   ESLINT_CONFIG_FILES,
   ESLINT_TYPED_CONFIG_FILES,
   EXECUTABLE_PLATFORM_DIRECTORY,
   EXTERNAL_RUST_CRATES_INPUT,
-  GO_TOOLCHAIN_NAMED_INPUT,
-  goToolchainInputs,
+  type InferredTargetConfig,
   isBuildOutputTargetName,
   type LintSubConfigFacts,
   LINUX_GLIBC_FLOOR,
   LOCAL_TYPED_LINTER_ENTRY,
   NAPI_TARGET_CONVENTIONS,
   type NapiPlatform,
+  type NativeTestOptions,
   NEXTEST_REPO_CONFIG_PATH,
   OXLINT_CONFIG_FILES,
-  type PackageExportsValue,
   type PlannedLintCommands,
   PLUGIN_NEXTEST_CONFIG_PATH,
   PLUGIN_PACKAGE,
   RELEASE_CONFIGURATION,
   RELEASE_REWRITTEN_WORKSPACE_INPUTS,
   ROOT_LOCKFILE_EXCLUSIONS,
-  runsFrozenCargo,
   runtimeInput,
   SCRIPTC_PLATFORMS,
   type ScriptcNativeFfi,
   scriptcVersionInput,
   shellWord,
+  type TaskDependencySpec,
+  type TaskInputSpec,
   TIDY_CONFIG_FILES,
   type TidyLintMode,
   TYPECHECK_COMPILER_INPUT,
-  TYPECHECK_COMPILER_NAMED_INPUT,
   type TypecheckCommandPlan,
   TYPESCRIPT_EMIT_EXECUTOR,
   TYPESCRIPT_PATCH_INPUTS,
-  UNRESOLVED_CARGO_LOCK_INPUT,
   VERSIONLESS_CRATE_DIGEST_PREFIX,
   VERSIONLESS_CRATE_EXCLUSION,
   VERSIONLESS_DEFAULT_INPUT,
@@ -225,7 +218,140 @@ import {
 import { typecheckRoute } from './typecheck-route.js';
 import { globIndexedFiles } from './workspace-index.js';
 
-export { DEPLOY_BUILD_TARGET, DEPLOY_TARGET };
+export { cargoCommandNpmPackages, DEPLOY_BUILD_TARGET, DEPLOY_TARGET };
+
+function resolveWorkspaceDepRelDir(workspaceReal: string, fromRelDir: string, depName: string): string | null {
+  const fromAbs = resolve(workspaceReal, fromRelDir);
+  for (const base of [fromAbs, workspaceReal]) {
+    const candidate = join(base, 'node_modules', depName);
+    if (!existsSync(candidate)) continue;
+    try {
+      const real = realpathSync(candidate);
+      const rel = relative(workspaceReal, real).replaceAll('\\', '/');
+      if (
+        rel === '' ||
+        rel === '..' ||
+        rel.startsWith('../') ||
+        isAbsolute(rel) ||
+        rel.split('/').includes('node_modules')
+      ) {
+        return null;
+      }
+      return rel;
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
+interface RawDeclaredOptionShape {
+  readonly command?: string;
+  readonly commands?: readonly string[];
+  readonly args?: string | readonly string[];
+  readonly cwd?: string;
+  readonly tsConfig?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly nativeTest?: NativeTestOptions;
+}
+
+interface RawDepEdgeShape {
+  readonly target: string;
+  readonly projects?: string | readonly string[];
+}
+
+interface RawDeclaredTargetShape {
+  readonly executor?: string;
+  readonly command?: string;
+  readonly dependsOn?: readonly (string | RawDepEdgeShape)[];
+  readonly inputs?: readonly TaskInputSpec[];
+  readonly options?: RawDeclaredOptionShape;
+  readonly configurations?: Readonly<Record<string, RawDeclaredOptionShape>>;
+}
+
+interface RawBoundedNativeTestOptionsShape {
+  readonly command?: string;
+  readonly cwd?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly nativeTest: NativeTestOptions;
+  readonly parallelism?: number;
+  readonly idleTimeoutMs?: number;
+  readonly killAfterMs?: number;
+}
+
+interface RawBoundedNativeTestTargetShape {
+  readonly executor: typeof BOUNDED_EXEC_EXECUTOR;
+  readonly options: RawBoundedNativeTestOptionsShape;
+}
+
+interface RawNapiDebugEnvOptions {
+  readonly env: { readonly NAPI_DEBUG_ADDON: '1' };
+}
+
+interface RawExecutorHolder {
+  readonly executor: string;
+}
+
+const isRawDeclaredTargetShape = typia.createIs<RawDeclaredTargetShape>();
+const isRawBoundedNativeTestTargetShape = typia.createIs<RawBoundedNativeTestTargetShape>();
+const isRawNapiDebugEnvOptions = typia.createIs<RawNapiDebugEnvOptions>();
+const isRawExecutorHolder = typia.createIs<RawExecutorHolder>();
+
+function toDeclaredOptionFacts(raw: RawDeclaredOptionShape): DeclaredTargetOptionFacts {
+  return {
+    ...(raw.command !== undefined ? { command: raw.command } : {}),
+    ...(raw.commands !== undefined ? { commands: [...raw.commands] } : {}),
+    ...(raw.args !== undefined ? { args: typeof raw.args === 'string' ? raw.args : [...raw.args] } : {}),
+    ...(raw.cwd !== undefined ? { cwd: raw.cwd } : {}),
+    ...(raw.tsConfig !== undefined ? { tsConfig: raw.tsConfig } : {}),
+    ...(raw.env !== undefined ? { env: { ...raw.env } } : {}),
+    ...(raw.nativeTest !== undefined ? { hasNativeTest: true } : {}),
+  };
+}
+
+function summarizeDeclaredTargets(packageJson: PackageJson): Record<string, DeclaredTargetFacts> {
+  const declaredTargets = packageJson.nx?.targets;
+  if (declaredTargets === undefined) return {};
+  const summary: Record<string, DeclaredTargetFacts> = {};
+  for (const [name, raw] of Object.entries(declaredTargets)) {
+    if (!isRawDeclaredTargetShape(raw)) {
+      summary[name] = {};
+      continue;
+    }
+    const configurations: Record<string, DeclaredTargetOptionFacts> = {};
+    if (raw.configurations !== undefined) {
+      for (const [cfgName, cfgRaw] of Object.entries(raw.configurations)) {
+        configurations[cfgName] = toDeclaredOptionFacts(cfgRaw);
+      }
+    }
+    const inputs: TaskInputSpec[] | undefined = raw.inputs === undefined ? undefined : [...raw.inputs];
+    let dependsOn: TaskDependencySpec[] | undefined;
+    if (raw.dependsOn !== undefined) {
+      dependsOn = [];
+      for (const entry of raw.dependsOn) {
+        if (typeof entry === 'string') dependsOn.push(entry);
+        else {
+          dependsOn.push({
+            target: entry.target,
+            ...(entry.projects !== undefined
+              ? { projects: typeof entry.projects === 'string' ? entry.projects : [...entry.projects] }
+              : {}),
+          });
+        }
+      }
+    }
+    const options = raw.options === undefined ? undefined : toDeclaredOptionFacts(raw.options);
+    summary[name] = {
+      ...(raw.executor !== undefined ? { executor: raw.executor } : {}),
+      ...(raw.command !== undefined ? { command: raw.command } : {}),
+      ...(dependsOn !== undefined ? { dependsOn } : {}),
+      ...(inputs !== undefined ? { inputs } : {}),
+      ...(options !== undefined ? { options } : {}),
+      ...(Object.keys(configurations).length > 0 ? { configurations } : {}),
+    };
+  }
+  return summary;
+}
 
 function nodeWorkspaceFs(workspaceRoot: string): WorkspaceFs {
   return {
@@ -825,22 +951,6 @@ export function arrivedFileHashInput(path: string): { runtime: string } {
 function sequence(steps: readonly string[]): string {
   return steps.join(' && ');
 }
-
-/**
- * Everything a target actually runs, as one string. `nx:run-commands` accepts
- * either spelling and inference asks four questions of the text — does it run
- * frozen cargo, which tool's version keys its cache, which target directories
- * does it write — so the two shapes collapse here once rather than at each ask.
- */
-function targetCommandText(target: TargetConfiguration): string {
-  const command: unknown = target.options?.command;
-  const commands: unknown = target.options?.commands;
-  return [
-    typeof command === 'string' ? command : '',
-    target.options?.nativeTest === undefined ? '' : 'cargo --frozen nextest list',
-    ...(Array.isArray(commands) ? commands.filter((entry) => typeof entry === 'string') : []),
-  ].join('\n');
-}
 /**
  * The N-API build's inputs beyond the Cargo sources: the toolchain identity,
  * the package's `napi` block, which names the binary and the targets, and the
@@ -922,7 +1032,7 @@ function createCargoWasmTarget(
   config: ResolvedCargoWasmConfig,
   repoRooted: boolean,
   cargoTargetDirectory: string,
-): TargetConfiguration {
+): InferredTargetConfig {
   const outputDirectory = repoRooted ? posix.join(projectRoot, OUTPUT_DIR_ARGUMENT) : OUTPUT_DIR_ARGUMENT;
   const cargoSelection = repoRooted ? `-p ${config.cargoPackage}` : `--manifest-path ${config.manifestPath}`;
   const buildCommand = (profile: CargoProfile): string =>
@@ -998,25 +1108,30 @@ function buildInputsToolInputs(
  * needs no cargo: `nextest run --archive-file` extracts prebuilt binaries and
  * never invokes cargo (measured, zero invocations).
  */
-async function createCargoCrossTestTargets(
+function createCargoCrossTestTargets(
   workspaceRoot: string,
   cargoWorkspace: CargoWorkspace,
+  readPlan: CargoWorkspaceReadPlan,
   toolConfig: string,
   crossTarget: CargoCrossTestTarget,
-  archiveInputs: NonNullable<TargetConfiguration['inputs']>,
   pluginInstalled: boolean,
   projectName: string,
   pluginProject: string | undefined,
-): Promise<Record<string, TargetConfiguration>> {
+): Record<string, InferredTargetConfig> {
   const projectRoot = cargoWorkspace.projectRoot;
   const { target: triple, cargo } = crossTarget;
   const archiveExecutor = 'nx:run-commands';
-  const runExecutor = '@smoothbricks/nx-plugin:bounded-exec';
+  const runExecutor = BOUNDED_EXEC_EXECUTOR;
+  const archiveInputs: TaskInputSpec[] = [
+    ...readPlan.workspaceCargoReads.inputs,
+    `{projectRoot}/${NEXTEST_REPO_CONFIG_PATH}`,
+  ];
+  const workspaceDependsOn = readPlan.workspaceCargoReads.dependsOn ?? [];
   const archiveHelperRel = posix.join(
     posix.relative(projectRoot, '.'),
     'node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-cross-test-archive.js',
   );
-  const pluginDep =
+  const pluginDep: TaskDependencySpec[] =
     pluginProject !== undefined && pluginProject !== projectName
       ? [{ projects: [pluginProject], target: 'build' }]
       : [];
@@ -1024,10 +1139,10 @@ async function createCargoCrossTestTargets(
   const makeFallbackArchiveTarget = (
     archiveFile: string,
     selectionFlag: string,
-    inputs: NonNullable<TargetConfiguration['inputs']>,
-    extraDependsOn: TargetConfiguration['dependsOn'],
+    inputs: readonly TaskInputSpec[],
+    extraDependsOn: readonly TaskDependencySpec[],
     lockNodes: string[],
-  ) => {
+  ): InferredTargetConfig => {
     const archiveCommand = sequence([
       `mkdir -p ${posix.dirname(archiveFile)}`,
       `cargo-nextest nextest archive ${selectionFlag} --target ${triple} --frozen ` +
@@ -1048,7 +1163,7 @@ async function createCargoCrossTestTargets(
         ...(lockNodes.length > 0 ? [{ externalDependencies: lockNodes }] : []),
       ],
       outputs: [`{projectRoot}/${archiveFile}`],
-      dependsOn: [CARGO_FETCH_TARGET, ...(extraDependsOn ?? [])],
+      dependsOn: [CARGO_FETCH_TARGET, ...extraDependsOn],
       options: {
         command: archiveCommand,
         cwd: projectRoot,
@@ -1057,7 +1172,7 @@ async function createCargoCrossTestTargets(
     };
   };
 
-  const makeRunnerTarget = (archiveFile: string, lockNode: string) => {
+  const makeRunnerTarget = (archiveFile: string, lockNode: string): InferredTargetConfig => {
     const runCommand =
       `cargo-nextest nextest run --archive-file ${archiveFile} --workspace-remap . ` +
       `--no-tests=pass --user-config-file none ${toolConfig}`;
@@ -1084,7 +1199,7 @@ async function createCargoCrossTestTargets(
     };
   };
 
-  const plans = [...cargoWorkspace.packages].sort((left, right) => left.package.name.localeCompare(right.package.name));
+  const plans = [...readPlan.packages].sort((left, right) => left.packageName.localeCompare(right.packageName));
   if (plans.length === 0) {
     const archiveFile = cargoCrossTestArchiveFile(triple);
     return {
@@ -1092,7 +1207,7 @@ async function createCargoCrossTestTargets(
         archiveFile,
         '--workspace',
         archiveInputs,
-        undefined,
+        workspaceDependsOn,
         [cargoLockNodeName(projectRoot)],
       ),
       [cargoCrossTestTargetName(triple)]: makeRunnerTarget(archiveFile, cargoLockNodeName(projectRoot)),
@@ -1110,7 +1225,7 @@ async function createCargoCrossTestTargets(
   const keyFile = cargoCrossTestBuildKeyFile(triple);
   const buildCommand = `node ${archiveHelperRel} build --triple ${triple} --key-file ${keyFile} ${toolConfig}`;
 
-  const makeBuildTarget = () => ({
+  const makeBuildTarget = (): InferredTargetConfig => ({
     executor: archiveExecutor,
     metadata: CARGO_PRODUCER_METADATA,
     cache: true,
@@ -1125,7 +1240,7 @@ async function createCargoCrossTestTargets(
       { externalDependencies: [cargoLockNodeName(projectRoot)] },
     ],
     outputs: [`{projectRoot}/${keyFile}`],
-    dependsOn: [CARGO_FETCH_TARGET, ...pluginDep],
+    dependsOn: [CARGO_FETCH_TARGET, ...pluginDep, ...workspaceDependsOn],
     options: {
       command: buildCommand,
       cwd: projectRoot,
@@ -1137,9 +1252,9 @@ async function createCargoCrossTestTargets(
     pkgName: string,
     archiveFile: string,
     sliceFlags: readonly string[],
-    inputs: NonNullable<TargetConfiguration['inputs']>,
-    extraDependsOn: TargetConfiguration['dependsOn'],
-  ) => {
+    inputs: readonly TaskInputSpec[],
+    extraDependsOn: readonly TaskDependencySpec[],
+  ): InferredTargetConfig => {
     const flags = sliceFlags.length > 0 ? ` ${sliceFlags.join(' ')}` : '';
     const packCommand =
       `node ${archiveHelperRel} pack --triple ${triple} --package ${pkgName} ` +
@@ -1158,7 +1273,7 @@ async function createCargoCrossTestTargets(
         },
       ],
       outputs: [`{projectRoot}/${archiveFile}`],
-      dependsOn: [CARGO_FETCH_TARGET, buildTargetName, ...pluginDep, ...(extraDependsOn ?? [])],
+      dependsOn: [CARGO_FETCH_TARGET, buildTargetName, ...pluginDep, ...extraDependsOn],
       options: {
         command: packCommand,
         cwd: projectRoot,
@@ -1167,28 +1282,15 @@ async function createCargoCrossTestTargets(
     };
   };
 
-  const out: Record<
-    string,
-    | ReturnType<typeof makeBuildTarget>
-    | ReturnType<typeof makePackTarget>
-    | ReturnType<typeof makeRunnerTarget>
-    | {
-        executor: string;
-        cache: boolean;
-        inputs: { externalDependencies: string[] }[];
-        outputs: string[];
-        dependsOn: string[];
-      }
-  > = {};
+  const out: Record<string, InferredTargetConfig> = {};
   out[buildTargetName] = makeBuildTarget();
   const leafArchiveNames: string[] = [];
   const leafRunnerNames: string[] = [];
   const absoluteCargoRoot = join(workspaceRoot, projectRoot);
   for (const plan of plans) {
-    const pkgName = plan.package.name;
-    const reads = await cargoTestRunnerInputs(workspaceRoot, cargoWorkspace, [plan.package.dir]);
-    const lockNode = cargoLockNodeName(posix.join(projectRoot, plan.package.dir));
-    const slices = cargoCrateArchiveSlices(absoluteCargoRoot, plan.package.dir, pkgName);
+    const pkgName = plan.packageName;
+    const lockNode = cargoLockNodeName(posix.join(projectRoot, plan.dir));
+    const slices = cargoCrateArchiveSlices(absoluteCargoRoot, plan.dir, pkgName);
     for (const slice of slices) {
       const archiveFile = cargoCrossTestArchiveFile(triple, slice.id);
       const leafArchiveName = cargoCrossTestCrateArchiveTargetName(slice.id, triple);
@@ -1198,7 +1300,13 @@ async function createCargoCrossTestTargets(
         ...(slice.bins ? ['--bins'] : []),
         ...slice.tests.flatMap((name) => ['--test', name]),
       ];
-      out[leafArchiveName] = makePackTarget(pkgName, archiveFile, sliceFlags, reads.inputs, reads.dependsOn);
+      out[leafArchiveName] = makePackTarget(
+        pkgName,
+        archiveFile,
+        sliceFlags,
+        plan.reads.inputs,
+        plan.reads.dependsOn ?? [],
+      );
       out[leafRunnerName] = makeRunnerTarget(archiveFile, lockNode);
       leafArchiveNames.push(leafArchiveName);
       leafRunnerNames.push(leafRunnerName);
@@ -1271,24 +1379,6 @@ export function pluginInstalledIn(
     workspaceProjectPlugins.set(workspaceRoot, workspaceProject);
   }
   return !workspaceProject;
-}
-/**
- * The npm packages a cached cargo target runs, for its `externalDependencies`.
- * Cargo runs none. A target this plugin's executor runs, or whose command reads
- * the installed plugin's files (the nextest tool config, the test-binaries
- * helper), runs the plugin. Without the input Nx keys every task whose
- * executor is not an `@nx/` one on every package in the lockfile, so a
- * lockfile-only commit re-ran every cargo verdict.
- */
-export function cargoCommandNpmPackages(
-  target: TargetConfiguration,
-  commandText: string,
-  installed: boolean,
-): string[] {
-  const runsPlugin =
-    target.executor?.startsWith(`${PLUGIN_PACKAGE}:`) === true ||
-    commandText.includes(`node_modules/${PLUGIN_PACKAGE}/`);
-  return installed && runsPlugin ? [PLUGIN_PACKAGE] : [];
 }
 
 /**
@@ -1711,8 +1801,8 @@ function scriptcPlatformTargets(
   packageJsonPath: string,
   projectRoot: string,
   libTsconfigPath: string,
-  toolchainInputs: NonNullable<TargetConfiguration['inputs']>,
-): Record<string, TargetConfiguration> {
+  toolchainInputs: readonly TaskInputSpec[],
+): Record<string, InferredTargetConfig> {
   if (packageJson.scriptc === undefined) {
     return {};
   }
@@ -1733,7 +1823,7 @@ function scriptcPlatformTargets(
   }
   const modules = scriptcBinModules(entries, packageJson.scriptc, packageJsonPath, javascriptRoot);
   const ffi = scriptcFfi(packageJson, packageJsonPath);
-  const targets: Record<string, TargetConfiguration> = {};
+  const targets: Record<string, InferredTargetConfig> = {};
   for (const platform of SCRIPTC_PLATFORMS) {
     const outputDirectory = `dist/bin/${EXECUTABLE_PLATFORM_DIRECTORY[platform.targetFamily][platform.architecture]}`;
     targets[scriptcTargetName(platform)] = {
@@ -1791,7 +1881,7 @@ async function createProjectTargets(
   if (typeof projectName !== 'string' || projectName.length === 0) {
     throw new Error(`${packageJsonPath} must declare a non-empty package or nx project name`);
   }
-  const targets: Record<string, TargetConfiguration> = {};
+  const targets: Record<string, InferredTargetConfig> = {};
   const validationTargets: string[] = [];
   const libTsconfigPath = join(absoluteProjectRoot, 'tsconfig.lib.json');
   const hasLibTsconfig = existsSync(libTsconfigPath);
@@ -1931,6 +2021,7 @@ async function createProjectTargets(
     repoRootPackages,
   );
   const declaredTargets = packageJson.nx?.targets ?? {};
+  const declaredTargetFacts = summarizeDeclaredTargets(packageJson);
   const cargoWasmConfig = await resolveCargoWasmConfig(
     absoluteProjectRoot,
     packageJsonPath,
@@ -1952,7 +2043,8 @@ async function createProjectTargets(
     binOutputs: hasLibTsconfig ? packageBinOutputs(packageJson, packageJsonPath) : [],
     hasCargoWasm: cargoWasmConfig !== null,
     replacesTscJsCommand:
-      hasLibTsconfig && replacesInferredCommand(declaredTargets['tsc-js'], TYPESCRIPT_EMIT_EXECUTOR, 'tsConfig'),
+      hasLibTsconfig &&
+      replacesDeclaredTargetCommand(declaredTargetFacts['tsc-js'], TYPESCRIPT_EMIT_EXECUTOR, 'tsConfig'),
     selfProduction,
     selfDefault,
     dependencyProduction,
@@ -2066,22 +2158,17 @@ async function createProjectTargets(
   // keep those edges now that targetDefaults.test.dependsOn is forbidden — it
   // replaced inferred cargo-test rather than merging.
   if (cargoWorkspace) {
-    const cargoReadPlan = await buildCargoWorkspaceReadPlan(
-      workspaceRoot,
-      cargoWorkspace,
-      projectRoot,
-      isCargoWorkspaceRoot,
-    );
+    const cargoReadPlan = await buildCargoWorkspaceReadPlan(workspaceRoot, cargoWorkspace);
     if (isCargoWorkspaceRoot) {
       for (const crossTarget of listCargoCrossTestTargets(join(workspaceRoot, cargoWorkspace.projectRoot))) {
         Object.assign(
           targets,
-          await createCargoCrossTestTargets(
+          createCargoCrossTestTargets(
             workspaceRoot,
             cargoWorkspace,
+            cargoReadPlan,
             nextestToolConfigArg(cargoWorkspace.projectRoot),
             crossTarget,
-            [...cargoReadPlan.workspaceCargoInputs, `{projectRoot}/${NEXTEST_REPO_CONFIG_PATH}`],
             pluginInstalledIn(workspaceRoot),
             projectName,
             nativeTools?.plugin,
@@ -2111,33 +2198,12 @@ async function createProjectTargets(
     ),
   );
 
-  // Every `cargoFrozen` command needs a registry cache holding the whole locked
-  // graph, and offline cargo checks that at RESOLUTION — so a dev-dependency no
-  // build ever downloaded takes down `cargo --frozen build` just as surely as
-  // `cargo --frozen test`. On an ephemeral runner the only thing that had been
-  // populating that cache was a preceding NON-frozen `napi build`, which
-  // downloads normal dependencies and never dev-dependencies; a workspace no
-  // platform target reaches got nothing at all. `cargo-fetch` states the
-  // precondition instead of inheriting it from another target's side effects.
-  //
-  // Derived from the command text rather than a curated list of target names:
-  // the fact that makes a target need this is that it runs frozen cargo, so a
-  // frozen target added later is covered without anyone remembering to. The edge
-  // goes on EVERY frozen target, so re-routing one target's `dependsOn` cannot
-  // strip another's precondition.
-  // Package-rooted workspaces fetch beside their package.json; members of a
-  // repository-root workspace all depend on the root project's one fetch.
-  //
-  // A package that REPLACES one of these `dependsOn` lists drops the edge with
-  // it (see the merge rules above) and gets its cold-cache failure back; `"..."`
-  // keeps it.
   for (const [name, declaration] of Object.entries(declaredTargets)) {
-    if (!isRecord(declaration) || declaration.executor !== '@smoothbricks/nx-plugin:bounded-exec') continue;
+    if (!isRawBoundedNativeTestTargetShape(declaration)) continue;
     const options = declaration.options;
-    if (!isRecord(options) || !isRecord(options.nativeTest)) continue;
     targets[name] ??= {};
     const target = targets[name];
-    target.executor = '@smoothbricks/nx-plugin:bounded-exec';
+    target.executor = BOUNDED_EXEC_EXECUTOR;
     target.cache ??= true;
     target.metadata = { ...target.metadata, ...CARGO_PRODUCER_METADATA, smooTaskKind: 'test' };
     target.inputs ??= [
@@ -2145,7 +2211,15 @@ async function createProjectTargets(
       `{workspaceRoot}/${posix.join(cargoWorkspace?.projectRoot ?? projectRoot, NEXTEST_REPO_CONFIG_PATH)}`,
       fileHashInput(PLUGIN_NEXTEST_CONFIG_PATH),
     ];
-    target.options = { ...target.options, ...options };
+    target.options = {
+      nativeTest: options.nativeTest,
+      ...(options.command === undefined ? {} : { command: options.command }),
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      ...(options.env === undefined ? {} : { env: { ...options.env } }),
+      ...(options.parallelism === undefined ? {} : { parallelism: options.parallelism }),
+      ...(options.idleTimeoutMs === undefined ? {} : { idleTimeoutMs: options.idleTimeoutMs }),
+      ...(options.killAfterMs === undefined ? {} : { killAfterMs: options.killAfterMs }),
+    };
   }
   const frozenCargoManifests = new Set<string>();
   if (isCargoWorkspace) {
@@ -2154,132 +2228,11 @@ async function createProjectTargets(
   if (inferCargoWasm && cargoWasmConfig && !isRepoRootedCargoProject) {
     frozenCargoManifests.add(cargoWasmConfig.manifestPath);
   }
-  if (frozenCargoManifests.size > 0) {
-    const sortedManifests = [...frozenCargoManifests].sort();
-    targets[CARGO_FETCH_TARGET] = inferCargoFetchTarget({
-      projectRoot,
-      manifests: sortedManifests,
-      fetchedRuntimeInput: cargoFetchedInput(projectRoot, sortedManifests),
-    });
-    for (const [name, target] of Object.entries(targets)) {
-      if (name === CARGO_FETCH_TARGET) {
-        continue;
-      }
-      const text = targetCommandText(target);
-      if (runsFrozenCargo(text)) {
-        target.dependsOn = [CARGO_FETCH_TARGET, ...(target.dependsOn ?? [])];
-      }
-    }
-  } else if (cargoWorkspace) {
-    const rootFetch = cargoTargetDependency(projectName, {
-      projectName: cargoWorkspace.rootProjectName,
-      targetName: CARGO_FETCH_TARGET,
-    });
-    for (const target of Object.values(targets)) {
-      const text = targetCommandText(target);
-      if (runsFrozenCargo(text)) {
-        target.dependsOn = [rootFetch, ...(target.dependsOn ?? [])];
-      }
-    }
-  }
 
-  // Cache verdicts and dedicated artifacts, never Cargo's shared mutable build
-  // directories. Resolve tool versions from the command's actual directory.
-  // Name the npm packages the command runs (cargoCommandNpmPackages) unless
-  // the target already does, and the Cargo.lock entries its crates reach (the
-  // lock-scope node of the directory it runs in) unless its inputs already do.
-  for (const [name, target] of Object.entries(targets)) {
-    const text = targetCommandText(target);
-    // `cargo-fetch` runs cargo unfrozen, as the one task that may reach the network, and is keyed like the rest.
-    if (!runsFrozenCargo(text) && name !== CARGO_FETCH_TARGET) continue;
-    target.outputs ??= [];
-    if (!target.cache) continue;
-    const cwd: unknown = target.options?.cwd;
-    const versions = cargoRuntimeVersionSuffix(name, text);
-    const inputs = target.inputs ?? [...CARGO_INPUTS];
-    const namesPackages = inputs.some(
-      (input) => typeof input === 'object' && 'externalDependencies' in input && !isCargoLockInput(input),
-    );
-    const namesLock = inputs.some((input) => input === CARGO_CLOSURE_INPUT || isCargoLockInput(input));
-    // Nx expands tokens in options, not in a runtime input synthesized from an option.
-    const lockDirectory =
-      typeof cwd === 'string'
-        ? resolveNxTokensInOptions({ cwd }, { root: projectRoot, name: projectName }, name).cwd || '.'
-        : projectRoot;
-    target.inputs = [
-      ...inputs,
-      ...cargoToolchainInputs(),
-      ...(target.options?.nativeTest === undefined ? [] : [{ env: 'CARGO_BUILD_TARGET' }, { env: 'NEXTEST_PROFILE' }]),
-      cargoRuntimeInput(lockDirectory, `rustc -vV && cargo -V${versions}`),
-      ...(namesPackages
-        ? []
-        : [{ externalDependencies: cargoCommandNpmPackages(target, text, pluginInstalledIn(workspaceRoot)) }]),
-      ...(namesLock
-        ? []
-        : cargoSourcesUnder(lockDirectory, cargoWorkspaces).length > 0
-          ? [{ externalDependencies: [cargoLockNodeName(lockDirectory)] }]
-          : // No project-rooted Cargo workspace claims these crates, so the plugin holds no resolve to scope.
-            [UNRESOLVED_CARGO_LOCK_INPUT]),
-    ];
-  }
-
-  Object.assign(
-    targets,
-    inferHostNativeTargets({
-      declaredTargetNames: Object.keys(declaredTargets),
-      inferredTargetNames: Object.keys(targets),
-      hostPlatform,
-      hasCargoNapi: targets['cargo-napi'] !== undefined,
-    }),
-  );
-
-  // A deploy is cached only while its stage serves what it would deploy; the build half beside it
-  // always is.
-  //
-  // Nx's cache answers "did this exact input set already produce an output". A deploy's real
-  // question is "is this exact version live", and the two agree only until someone rolls back:
-  // the workspace is then unchanged, so the hash is unchanged. No input repairs that. A `runtime`
-  // input cannot even learn WHICH STAGE is being deployed (Nx hashes runtime inputs with the env
-  // from `getTaskSpecificEnv`, which excludes the task coordinates, and input strings never
-  // interpolate `{args.*}`), and hashing the live tag in would never converge, because the
-  // deployed version is tagged with the hash. An executor's custom hasher is the one Nx API that
-  // sees `task.overrides`, so `wrangler-deploy`'s asks the question: it hashes the artifact and the
-  // stage, answers that hash only while the stage serves the version tagged with it, and otherwise
-  // adds a nonce, so the run misses and deploys (executors/wrangler-deploy/hasher.ts). The run
-  // still tags the artifact's version, so the next hash, with that version live, is the artifact's
-  // own: `deploy-stage` finds it live and changes nothing, and Nx caches that answer.
-  //
-  // So the target is split along the line the question falls on. `deploy-build` is purely
-  // file-derived — build the artifact and whatever the build registers. `deploy` checks live state
-  // on every run, in its hasher, and a cache hit replays only a deploy that would change nothing.
-  // That is what lets ordering be an ordinary `dependsOn: ["<other>:deploy"]` edge at any depth,
-  // and it is why such an edge must point at `deploy` and not at `deploy-build`: a dependent has
-  // to re-check liveness, not inherit someone else's build.
-  //
-  // Both are bases for a package-local declaration to land on, per the merge rules above: a
-  // declaration naming `cache`, `inputs` or `dependsOn` REPLACES what is set here and inherits
-  // everything it does not name, while Nx's `"..."` token expands to the inferred list at its
-  // position. So a project adding a cross-project edge writes
-  // `"dependsOn": ["...", "backend:deploy"]` and keeps both the edge below and this executor —
-  // measured, not assumed, against an inferred base.
-  //
-  // `deploy` is INFERRED for a private wrangler project rather than patched onto a hand-written
-  // one. The executor is a constant of the convention, not of the project: every consumer wrote
-  // the same `nx:run-commands` wrapper around `smoo wrangler deploy-stage`. `private: true` is the second half of the
-  // detection: a PUBLISHED package's wrangler manifest documents a binding for its consumers,
-  // so inferring a deploy from it would put a live `wrangler deploy` of someone's documentation
-  // one `nx run-many -t deploy` away. A published package that really is deployed declares
-  // `deploy` itself. `deploy-build` stays declaration-driven in the other direction, because
-  // only the project knows what building it means — the plugin supplies its POLICY (cache
-  // honestly) and nothing else.
   if (DEPLOY_BUILD_TARGET in declaredTargets) {
     targets[DEPLOY_BUILD_TARGET] = { cache: true };
   }
   if (isDeployableWranglerProject) {
-    // Naming only an edge that exists is tidiness, not a guard: Nx tolerates a `dependsOn` on a
-    // target the project lacks — measured, the task just runs alone — and a wrangler worker can
-    // legitimately have no build at all, since wrangler bundles its own TypeScript. Pointing at a
-    // target that is not there would only make `nx graph` claim a prerequisite nothing satisfies.
     const fileDerivedHalf =
       DEPLOY_BUILD_TARGET in declaredTargets
         ? DEPLOY_BUILD_TARGET
@@ -2296,32 +2249,6 @@ async function createProjectTargets(
     };
   }
 
-  if (hasOrdinaryBuildOutputTarget) {
-    targets.build = inferBuildAggregateTarget({
-      declaredTargetNames: Object.keys(declaredTargets),
-      inferredTargetNames: Object.keys(targets),
-      hostPlatform,
-    });
-  }
-  if (targets['typecheck-tests']) {
-    if (hasLibTsconfig) {
-      // Test configs may resolve both upstream workspace declarations and the
-      // package's own `./index.js` through dist, so upstream `*-js` lanes and the
-      // current-project declaration output are rebuilt first, even when a package
-      // overrides `tsc-js` or `typecheck`.
-      targets['typecheck-tests'].dependsOn = ['^*-js', 'tsc-js', 'typecheck', ...typecheck.dependsOn];
-    } else if (targets.build) {
-      // Even when a package overrides `build` and drops `^build`, test typechecking
-      // still requires upstream `*-js` declaration outputs first.
-      targets['typecheck-tests'].dependsOn = ['^*-js', 'build', ...typecheck.dependsOn];
-    }
-  }
-
-  // A Bun suite that `--shard` splits and a `--timings` manifest balances gets a
-  // check, which `lint` depends on, that the manifest names every file the
-  // shards run: Bun charges an unnamed file the median, and unnamed files
-  // cluster into one shard. Cached on the manifests, the bunfig and the names
-  // Bun's discovery would find, which include gitignored files no file input keys.
   const sharded = timingsShardedSuite(projectRoot, declaredTargets);
   if (!sharded.ok) {
     throw new Error(`${packageJsonPath}: ${sharded.error}`);
@@ -2335,7 +2262,7 @@ async function createProjectTargets(
         { externalDependencies: pluginInstalledIn(workspaceRoot) ? [PLUGIN_PACKAGE] : [] },
       ],
       outputs: [],
-      options: { cwd: sharded.suite.cwd, args: sharded.suite.args },
+      options: { cwd: sharded.suite.cwd, args: [...sharded.suite.args] },
     };
     validationTargets.push(SHARD_TIMINGS_TARGET);
   }
@@ -2365,11 +2292,6 @@ async function createProjectTargets(
     targets.lint = inferredLint;
   }
 
-  // A Linux leaf's peak waiter (its tree's children), an idle-bounded run's hang snapshot, the Darwin Node idle clock and the Cargo admission observer
-  // load the local procinfo addon (`childPids` and the other per-process facts, `awakeTimeMs`, `processLineages`). They
-  // can fail a run but do not change a passing command, so none keys its bytes (README,
-  // "Bounded exec key"). Declarations retain these prerequisites with Nx's ordinary "..." merge token. The wall-only
-  // release-check judges already built shipping artifacts and remains dependency-free.
   const addonProducers = nativeToolDependsOn(nativeTools, 'procinfo');
   if (addonProducers.length > 0) {
     const isProcinfoProject = addonProducers.some((dep) => {
@@ -2381,19 +2303,24 @@ async function createProjectTargets(
       const declared = declaredTargets[name];
       const executor =
         isRecord(declared) && declared.executor !== undefined ? declared.executor : targets[name]?.executor;
-      if (executor !== '@smoothbricks/nx-plugin:bounded-exec' || name === 'release-check') continue;
-      // The procinfo addon producer's own napi build targets cannot depend on procinfo:napi-native (circular).
+      if (executor !== BOUNDED_EXEC_EXECUTOR || name === 'release-check') continue;
       if (isProcinfoProject && (name === 'cargo-napi' || name.startsWith('napi-'))) continue;
-      const runs = [...targetOptionSets(declared), ...targetOptionSets(targets[name])];
+      const inferred = targets[name];
+      const runs = [
+        ...targetOptionSets(declared),
+        ...(inferred?.options !== undefined ? [{ ...inferred.options }] : []),
+        ...(inferred?.configurations !== undefined
+          ? Object.values(inferred.configurations).map((c) => ({ ...c }))
+          : []),
+      ];
       const needsAddon = runs.some(
         (options) =>
-          options.nativeTest !== undefined ||
+          ('nativeTest' in options && options.nativeTest !== undefined) ||
           runsAsCargoLeaf(boundedCommandLine(options) ?? '') ||
-          typeof options.idleTimeoutMs === 'number' ||
+          ('idleTimeoutMs' in options && typeof options.idleTimeoutMs === 'number') ||
           hostPlatform?.targetFamily === 'linux',
       );
       if (!needsAddon) continue;
-      // Nx discards an incompatible executor's inferred configuration; only the runtime prerequisites belong below it.
       if (targets[name]?.executor !== undefined && targets[name]?.executor !== executor) targets[name] = {};
       targets[name] ??= {};
       const target = targets[name];
@@ -2401,16 +2328,20 @@ async function createProjectTargets(
     }
   }
 
-  // The package's addon loader reads napi-debug's dev-profile addon when NAPI_DEBUG_ADDON=1 (createNapiTestTarget), so
-  // a target whose run sets it, in its declaration or its inference, runs after that build and keys the addon it writes.
   if (targets['napi-debug'] !== undefined) {
     for (const name of new Set([...Object.keys(targets), ...Object.keys(declaredTargets)])) {
       const declared = declaredTargets[name];
-      const runs = [...targetOptionSets(declared), ...targetOptionSets(targets[name])];
-      if (!runs.some((options) => isRecord(options.env) && options.env.NAPI_DEBUG_ADDON === '1')) continue;
+      const inferred = targets[name];
+      const runs = [
+        ...targetOptionSets(declared),
+        ...(inferred?.options !== undefined ? [{ ...inferred.options }] : []),
+        ...(inferred?.configurations !== undefined
+          ? Object.values(inferred.configurations).map((c) => ({ ...c }))
+          : []),
+      ];
+      if (!runs.some((options) => isRawNapiDebugEnvOptions(options))) continue;
       const executor =
         isRecord(declared) && declared.executor !== undefined ? declared.executor : targets[name]?.executor;
-      // Nx discards an incompatible executor's inferred configuration; only the addon prerequisite belongs below it.
       if (targets[name]?.executor !== undefined && targets[name]?.executor !== executor) {
         targets[name] = {};
       }
@@ -2429,156 +2360,97 @@ async function createProjectTargets(
     }
   }
 
-  // Bun test targets that load @smoothbricks/validation/bun/preload (directly or via lmao/cli preload)
-  // transform live TypeScript through ttsc native Go plugin hosts. Infer one cached `ttsc-plugin-hosts`
-  // producer per such package and wire each preloaded Bun test target to depend on it and read its
-  // `.cache/ttsc-plugin-hosts` directory, eliminating cold inline Go compilation during test progress bounds.
-  const ttscPreloadedTests: { name: string; effectiveCwd: string }[] = [];
-  for (const name of new Set([...Object.keys(targets), ...Object.keys(declaredTargets)])) {
-    if (name === 'ttsc-plugin-hosts' || name.startsWith('ttsc-plugin-hosts-') || name === 'release-check') continue;
-    const runs: TargetOptionObject[] = [];
-    const declared = declaredTargets[name];
-    if (isTargetWithOptions(declared)) {
-      if (declared.options !== undefined) runs.push(declared.options);
-      if (declared.configurations !== undefined) runs.push(...Object.values(declared.configurations));
+  const resolveTaskCwd = (rawCwd: string, targetName: string): string =>
+    resolveNxTokensInOptions({ cwd: rawCwd }, { root: projectRoot, name: projectName }, targetName).cwd || '.';
+  const ttscPreloadedTests = detectTtscPreloadedTestTargets(
+    fs,
+    projectRoot,
+    targets,
+    declaredTargetFacts,
+    resolveTaskCwd,
+  );
+  let ttscHostTarget: InferredTargetConfig | null = null;
+  if (ttscPreloadedTests.length > 0 && declaredTargetFacts['ttsc-plugin-hosts']?.executor !== 'nx:noop') {
+    const workspaceReal = realpathSync(workspaceRoot);
+    const hostPlan = discoverTtscHostPlanFromFs(fs, projectRoot, (fromDir, depName) =>
+      resolveWorkspaceDepRelDir(workspaceReal, fromDir, depName),
+    );
+    const hostChain: TypescriptConfigChainParts = { inputs: new Set(), extendsLoads: [], transformLoads: [] };
+    const hostWalked = new Set<string>();
+    for (const pkgPath of hostPlan.liveDepPackageJsons) {
+      hostChain.inputs.add(`{workspaceRoot}/${pkgPath}`);
     }
-    const inferred = targets[name];
-    if (inferred !== undefined) {
-      if (isTargetOptionObject(inferred.options)) runs.push(inferred.options);
-      if (inferred.configurations !== undefined) {
-        for (const cfg of Object.values(inferred.configurations)) {
-          if (isTargetOptionObject(cfg)) runs.push(cfg);
-        }
-      }
+    for (const entry of [...hostPlan.ownConfigs, ...hostPlan.depConfigs]) {
+      hostChain.inputs.add(`{workspaceRoot}/${entry.workspacePath}`);
+      addTypescriptConfigAncestors(
+        join(workspaceRoot, entry.workspacePath),
+        workspaceRoot,
+        hostChain,
+        hostWalked,
+        parsedTsconfigs,
+      );
     }
-    for (const options of runs) {
-      if (typeof options.command !== 'string') continue;
-      const command = boundedCommand({
-        command: options.command,
-        args:
-          typeof options.args === 'string' ? options.args : options.args !== undefined ? [...options.args] : undefined,
-      });
-      const rawCwd = options.cwd;
-      const effectiveCwd =
-        typeof rawCwd === 'string'
-          ? resolveNxTokensInOptions({ cwd: rawCwd }, { root: projectRoot, name: projectName }, name).cwd || '.'
-          : projectRoot;
-      if (bunTestCommandLoadsTtscPreloadFromFs(fs, command, effectiveCwd)) {
-        ttscPreloadedTests.push({ name, effectiveCwd });
-        break;
-      }
-    }
-  }
-  if (ttscPreloadedTests.length > 0) {
-    const declaredHostTarget = declaredTargets['ttsc-plugin-hosts'];
-    const keepsSplitHostAggregate =
-      isDeclaredTargetSummary(declaredHostTarget) && declaredHostTarget.executor === 'nx:noop';
-    if (!keepsSplitHostAggregate) {
-      const hostConfigPaths = collectPackageHostTsconfigPathsFromFs(fs, projectRoot);
-      const hostChain: TypescriptConfigChainParts = { inputs: new Set(), extendsLoads: [], transformLoads: [] };
-      const hostWalked = new Set<string>();
-      for (const relConfig of hostConfigPaths) {
-        hostChain.inputs.add(`{workspaceRoot}/${relConfig}`);
-        addTypescriptConfigAncestors(
-          join(workspaceRoot, relConfig),
-          workspaceRoot,
-          hostChain,
-          hostWalked,
-          parsedTsconfigs,
-        );
-      }
-      const depQueue = [
-        ...Object.keys(packageJson.dependencies ?? {}),
-        ...Object.keys(packageJson.devDependencies ?? {}),
-      ];
-      const seenDeps = new Set<string>();
-      while (depQueue.length > 0) {
-        const depName = depQueue.shift();
-        if (depName === undefined || seenDeps.has(depName)) continue;
-        seenDeps.add(depName);
-        const memberRoot = resolveWorkspaceMemberRoot(workspaceRoot, depName);
-        if (memberRoot === null || memberRoot === projectRoot) continue;
-        const memberPkgPath = join(workspaceRoot, memberRoot, 'package.json');
-        if (!existsSync(memberPkgPath)) continue;
-        const memberPkg: unknown = readJsonFile(memberPkgPath);
-        if (!isLiveSourcePackageManifest(memberPkg)) continue;
-        if (memberPkg.dependencies !== undefined) {
-          for (const transitive of Object.keys(memberPkg.dependencies)) depQueue.push(transitive);
-        }
-        if (!packageExportsLiveTypeScript(memberPkg.exports)) continue;
-        hostChain.inputs.add(`{workspaceRoot}/${memberRoot}/package.json`);
-        for (const candidateName of ['tsconfig.lib.json', 'tsconfig.json']) {
-          const candidateAbs = join(workspaceRoot, memberRoot, candidateName);
-          if (existsSync(candidateAbs)) {
-            hostChain.inputs.add(`{workspaceRoot}/${memberRoot}/${candidateName}`);
-            addTypescriptConfigAncestors(candidateAbs, workspaceRoot, hostChain, hostWalked, parsedTsconfigs);
-            break;
-          }
-        }
-      }
-      const pluginInstalled = pluginInstalledIn(workspaceRoot);
-      const pluginEdge =
-        !pluginInstalled && packageJson.name !== '@smoothbricks/nx-plugin' && nativeTools?.plugin !== undefined
-          ? [{ projects: [nativeTools.plugin], target: 'build' }]
-          : [];
-      targets['ttsc-plugin-hosts'] = inferTtscPluginHostsTarget({
-        projectRoot,
-        hostConfigInputs: [...hostChain.inputs],
-        hasBunToolchainNamedInput,
-        rootBunLockInput: bunLockInput('.'),
-        projectBunLockInput: bunLockInput(projectRoot),
-        pluginInstalled,
-        pluginDependsOn: pluginEdge,
-      });
-    }
-    for (const { name, effectiveCwd } of ttscPreloadedTests) {
-      const declared = declaredTargets[name];
-      const declaredSummary = isDeclaredTargetSummary(declared) ? declared : undefined;
-      const executor = declaredSummary?.executor !== undefined ? declaredSummary.executor : targets[name]?.executor;
-      if (targets[name]?.executor !== undefined && targets[name]?.executor !== executor) {
-        targets[name] = {};
-      }
-      targets[name] ??= {};
-      const target = targets[name];
-      const namedDeps = [...(target.dependsOn ?? []), ...(declaredSummary?.dependsOn ?? [])];
-      if (!namedDeps.includes('ttsc-plugin-hosts')) {
-        target.dependsOn = [...(target.dependsOn ?? []), 'ttsc-plugin-hosts'];
-      }
-      const relCacheDir = ttscPluginHostsCacheDirForCwd(projectRoot, effectiveCwd);
-      const existingEnv = isStringEnvMap(target.options?.env) ? target.options.env : {};
-      if (existingEnv.TTSC_CACHE_DIR === undefined) {
-        target.options = {
-          ...target.options,
-          env: {
-            ...existingEnv,
-            TTSC_CACHE_DIR: relCacheDir,
-          },
-        };
-      }
-    }
+    const pluginInstalled = pluginInstalledIn(workspaceRoot);
+    const pluginEdge =
+      !pluginInstalled && packageJson.name !== '@smoothbricks/nx-plugin' && nativeTools?.plugin !== undefined
+        ? [{ projects: [nativeTools.plugin], target: 'build' }]
+        : [];
+    ttscHostTarget = inferTtscPluginHostsTarget({
+      projectRoot,
+      hostConfigInputs: [...hostChain.inputs],
+      hasBunToolchainNamedInput,
+      rootBunLockInput: bunLockInput('.'),
+      projectBunLockInput: bunLockInput(projectRoot),
+      pluginInstalled,
+      pluginDependsOn: pluginEdge,
+    });
   }
 
-  // A plugin executor is a file the workspace plugin's own build writes, so a target that starts before that build
-  // ends loads the dist a previous build left: one without the executors the plugin gained since (a Linux CLI
-  // target failed "Could not resolve ./dist/executors/cargo-zigbuild/executor.js" in a checkout restored from a
-  // cache that predated it). Every such target of every project but the plugin takes the one edge, so no executor
-  // needs its own: the executors that build the plugin (the bootstrap ones) take none, the plugin's own targets
-  // are ordered by its own graph, and release-check stays dependency-free (specs/cowshed/06_cli.md,
-  // `release-check`). Declarations that replace `dependsOn` keep it with Nx's "..." token.
+  const closureSources = cargoSourcesUnder(projectRoot, cargoWorkspaces);
+  const cargoClosureInputsList =
+    closureSources.length > 0 ? await cargoClosureInputs(projectRoot, closureSources) : null;
+  const sortedFrozenManifests = [...frozenCargoManifests].sort();
+  const finalized = finalizeProjectInference({
+    projectName,
+    projectRoot,
+    targets,
+    declaredTargets: declaredTargetFacts,
+    hostPlatform,
+    hasLibTsconfig,
+    hasOrdinaryBuildOutputTarget,
+    typecheckDependsOn: typecheck.dependsOn,
+    typecheckCompilerInputs: typecheck.inputs,
+    cargo: {
+      projectName,
+      projectRoot,
+      frozenCargoManifests: sortedFrozenManifests,
+      cargoFetchedRuntimeInput:
+        sortedFrozenManifests.length > 0 ? cargoFetchedInput(projectRoot, sortedFrozenManifests) : null,
+      cargoWorkspaceRootProjectName: cargoWorkspace?.rootProjectName ?? null,
+      pluginInstalled: pluginInstalledIn(workspaceRoot),
+      hasCargoSourcesUnder: (lockDirectory) => cargoSourcesUnder(lockDirectory, cargoWorkspaces).some(() => true),
+      resolveLockDirectory: resolveTaskCwd,
+    },
+    ttscPreloadedTests,
+    ttscHostTarget,
+    hasGoModule: goModule !== null,
+    projectBunLockInput: bunLockInput(projectRoot),
+    versionlessProjectInputs: versionless === null ? null : versionlessProjectInputs,
+    cargoClosureInputs: cargoClosureInputsList,
+  });
+
   if (packageJson.name !== '@smoothbricks/nx-plugin') {
-    for (const name of new Set([...Object.keys(targets), ...Object.keys(declaredTargets)])) {
+    for (const name of new Set([...Object.keys(finalized.targets), ...Object.keys(declaredTargets)])) {
       if (name === 'release-check') continue;
       const declared = declaredTargets[name];
-      const executor =
-        isRecord(declared) && declared.executor !== undefined ? declared.executor : targets[name]?.executor;
+      const executor = isRawExecutorHolder(declared) ? declared.executor : finalized.targets[name]?.executor;
       const edge = pluginBuildDependsOn(nativeTools, executor);
       if (edge.length === 0) continue;
-      // Nx discards an incompatible executor's inferred configuration; only the edge belongs below it.
-      if (targets[name]?.executor !== undefined && targets[name]?.executor !== executor) {
-        targets[name] = {};
+      if (finalized.targets[name]?.executor !== undefined && finalized.targets[name]?.executor !== executor) {
+        finalized.targets[name] = {};
       }
-      targets[name] ??= {};
-      const target = targets[name];
+      finalized.targets[name] ??= {};
+      const target = finalized.targets[name];
       const present = new Set((target.dependsOn ?? []).map((dependency) => JSON.stringify(dependency)));
       target.dependsOn = [
         ...(target.dependsOn ?? []),
@@ -2586,61 +2458,9 @@ async function createProjectTargets(
       ];
     }
   }
-  // Publish each inferred target's semantic kind (`inferredTaskKind`) as metadata. Nx merges metadata beneath a
-  // declaration, so the final graph still says which tasks are build and which are test work after a package rewrites
-  // one. Fresh objects: `CARGO_PRODUCER_METADATA` is shared by every producer.
-  applyInferredTaskKindMetadata(targets);
 
-  // The inferred typecheck's compiler, named only where its command is the one inferred here: a declared typecheck
-  // that runs another command runs something this inference does not know.
-  const typecheckCompilerInputs =
-    targets.typecheck === undefined ||
-    targets.typecheck.executor !== 'nx:run-commands' ||
-    replacesInferredCommand(declaredTargets.typecheck, targets.typecheck.executor)
-      ? []
-      : typecheck.inputs;
-  // A declared target REPLACES the inferred input list, pin included, so a
-  // repository that hand-writes `inputs` for a cargo target silently loses its
-  // toolchain identity. Name the identity once here so such a declaration can
-  // reference it as `cargoToolchain` instead of restating entries that could
-  // drift from the plugin; `smoo monorepo validate` refuses a cached cargo
-  // target that does not reach it. Defined only for projects that
-  // HAVE cargo targets: a project's namedInputs definitions are hashed into
-  // its configuration hash, so defining it everywhere would invalidate every
-  // task in the repository to serve projects that can never reference it.
-  const namedInputs: Record<string, NonNullable<TargetConfiguration['inputs']>> = {
-    [BUN_LOCK_SCOPE_NAMED_INPUT]: [bunLockInput(projectRoot)],
-    ...(typecheckCompilerInputs.length === 0 ? {} : { [TYPECHECK_COMPILER_NAMED_INPUT]: [...typecheckCompilerInputs] }),
-    ...(versionless === null
-      ? {}
-      : {
-          [VERSIONLESS_PRODUCTION_INPUT]: ['production', ...versionlessProjectInputs],
-          [VERSIONLESS_DEFAULT_INPUT]: ['default', ...versionlessProjectInputs],
-        }),
-    ...([...Object.keys(targets), ...Object.keys(declaredTargets)].some(
-      (name) => name.startsWith('cargo-') || name.startsWith('napi-'),
-    )
-      ? { [CARGO_TOOLCHAIN_NAMED_INPUT]: cargoToolchainInputs() }
-      : {}),
-    ...(goModule !== null ||
-    [...Object.keys(targets), ...Object.keys(declaredTargets)].some(
-      (name) => name.startsWith('go-') || name === 'ttsc-plugin-hosts' || name.startsWith('ttsc-plugin-hosts-'),
-    )
-      ? { [GO_TOOLCHAIN_NAMED_INPUT]: goToolchainInputs() }
-      : {}),
-  };
-  // A custom Cargo target names this instead of a hand-kept crate list or a
-  // per-project runtime command: Cargo decides the closure once per graph
-  // computation and Nx hashes its files from its own index. Defined for a
-  // project with a workspace crate under its root — the same projects the
-  // `--closure <projectRoot>` command could describe.
-  const closureSources = cargoSourcesUnder(projectRoot, cargoWorkspaces);
-  if (closureSources.length > 0) {
-    namedInputs[CARGO_CLOSURE_INPUT] = await cargoClosureInputs(projectRoot, closureSources);
-  }
-  // Per-crate Cargo closures declared in `nx.metadata.cargoCrateClosures` reuse the Cargo resolves already computed
-  // for this graph pass (zero duplicate `cargo metadata` invocations) and fail closed on unknown crates or mutable
-  // path dependencies outside the Nx workspace.
+  const namedInputs = finalized.namedInputs;
+  const extraCargoLockDirs = new Set(finalized.referencedCargoLockDirectories);
   const rawCrateClosures = isRecord(packageJson.nx?.metadata) ? packageJson.nx.metadata.cargoCrateClosures : undefined;
   if (rawCrateClosures !== undefined) {
     const parsedClosures = parseCargoCrateClosures(rawCrateClosures, packageJsonPath);
@@ -2654,32 +2474,20 @@ async function createProjectTargets(
           `${packageJsonPath}: cargoCrateClosures key "${inputName}" collides with an inferred namedInput`,
         );
       }
-      namedInputs[inputName] = await cargoCrateClosureInputs(projectRoot, spec, allCargoSources, closureSources);
+      const crateInputsList = await cargoCrateClosureInputs(projectRoot, spec, allCargoSources, closureSources);
+      namedInputs[inputName] = crateInputsList;
+      for (const dir of collectReferencedCargoLockDirectories([crateInputsList])) {
+        extraCargoLockDirs.add(dir);
+      }
     }
   }
-  const externalNodes = await lockScopeNodes(
-    projectRoot,
-    [
-      ...Object.values(targets).map((target) => target.inputs),
-      ...Object.values(declaredTargets).map((target) => (isRecord(target) ? target.inputs : undefined)),
-      ...Object.values(namedInputs),
-    ],
-    cargoWorkspaces,
-  );
+  const externalNodes = await lockScopeNodes(projectRoot, [...extraCargoLockDirs], cargoWorkspaces);
   return {
     ...(Object.keys(externalNodes).length === 0 ? {} : { externalNodes }),
     projects: {
       [projectRoot]: {
         name: projectName,
-        targets,
-        // A named input is what `{ input, dependencies: true }` resolves in
-        // each DEPENDENCY's own context, so the dependency half needs one to
-        // exist per project. A `json` path interpolates `{projectRoot}` per
-        // project, but a `runtime` command does NOT — it reaches the shell
-        // literally — so a crate digest can only name its own root from here.
-        // Nx resolves a named input from the project first and nx.json second,
-        // so a workspace-wide definition still covers projects this plugin
-        // never inferred.
+        targets: finalized.targets,
         ...(Object.keys(namedInputs).length === 0 ? {} : { namedInputs }),
       },
     },
@@ -2706,26 +2514,16 @@ function cargoSourcesUnder(directory: string, cargoWorkspaces: readonly CargoWor
  */
 async function lockScopeNodes(
   projectRoot: string,
-  inputLists: readonly unknown[],
+  directories: readonly string[],
   cargoWorkspaces: readonly CargoWorkspace[],
 ): Promise<Record<string, ProjectGraphExternalNode>> {
-  const directories = new Set<string>();
-  for (const inputs of inputLists) {
-    if (!Array.isArray(inputs)) continue;
-    for (const input of inputs) {
-      if (!isRecord(input) || !Array.isArray(input.externalDependencies)) continue;
-      for (const name of input.externalDependencies) {
-        if (typeof name === 'string' && name.startsWith(CARGO_LOCK_NODE_PREFIX)) {
-          directories.add(name.slice(CARGO_LOCK_NODE_PREFIX.length));
-        }
-      }
-    }
-  }
   const own = bunLockNode(projectRoot);
   const runtime = bunLockRuntimeNode(projectRoot);
   const nodes: Record<string, ProjectGraphExternalNode> = { [own.name]: own, [runtime.name]: runtime };
   for (const node of await Promise.all(
-    [...directories].map((directory) => cargoLockNode(directory, cargoSourcesUnder(directory, cargoWorkspaces))),
+    [...new Set(directories)].map((directory) =>
+      cargoLockNode(directory, cargoSourcesUnder(directory, cargoWorkspaces)),
+    ),
   )) {
     nodes[node.name] = node;
   }
@@ -2935,7 +2733,7 @@ function createNapiTargets(
   hostPlatform: NapiPlatform | null,
   nativeTools: NativeTools | null,
   repoRooted: boolean,
-): Record<string, TargetConfiguration> {
+): Record<string, InferredTargetConfig> {
   // napi derives the addon filename ([name]) from the nearest package.json `napi`
   // field starting at the invocation cwd. A repository-root invocation runs where
   // no such field exists, so without an explicit path every repo-rooted build
@@ -2967,7 +2765,7 @@ function createNapiTargets(
   // The task that builds the executable recordInputs runs, when this workspace builds it.
   const buildInputsTool = nativeToolDependsOn(nativeTools, 'build-inputs');
   const recordedInputs = [...(cargoInputs ?? []), ...buildInputsToolInputs(nativeTools)];
-  const targets: Record<string, TargetConfiguration> = {};
+  const targets: Record<string, InferredTargetConfig> = {};
   const debugDirectory = '.cache/native-debug';
   for (const triple of config.targets) {
     const convention = NAPI_TARGET_CONVENTIONS[triple];
@@ -3108,7 +2906,7 @@ function boundedCommandLine(options: Record<string, unknown>): string | null {
   });
 }
 
-function createNapiTestTarget(projectRoot: string, hasDedicatedBunfig: boolean): TargetConfiguration {
+function createNapiTestTarget(projectRoot: string, hasDedicatedBunfig: boolean): InferredTargetConfig {
   const configFlag = hasDedicatedBunfig ? ' --config=../bunfig.napi-test.toml' : ' --config=../bunfig.toml';
   return {
     executor: '@smoothbricks/nx-plugin:bounded-exec',
@@ -3160,35 +2958,6 @@ async function readPackageJson(packageJsonPath: string): Promise<PackageJson> {
   };
 }
 
-interface LiveSourcePackageManifest {
-  readonly dependencies?: Readonly<Record<string, string>>;
-  readonly exports?: PackageExportsValue;
-}
-
-interface DeclaredTargetSummary {
-  readonly executor?: string;
-  readonly dependsOn?: readonly (
-    string | { readonly target: string; readonly projects?: string | readonly string[] }
-  )[];
-}
-
-interface TargetOptionObject {
-  readonly command?: string;
-  readonly args?: string | readonly string[];
-  readonly cwd?: string;
-}
-
-interface TargetWithOptions {
-  readonly options?: TargetOptionObject;
-  readonly configurations?: Readonly<Record<string, TargetOptionObject>>;
-}
-
-const isLiveSourcePackageManifest = typia.createIs<LiveSourcePackageManifest>();
-const isDeclaredTargetSummary = typia.createIs<DeclaredTargetSummary>();
-const isStringEnvMap = typia.createIs<Record<string, string>>();
-const isTargetOptionObject = typia.createIs<TargetOptionObject>();
-const isTargetWithOptions = typia.createIs<TargetWithOptions>();
-
 function inferTestWatchCommand(packageJson: PackageJson): string | null {
   const scriptCommand = packageJson.scripts?.test;
   if (typeof scriptCommand === 'string') {
@@ -3209,30 +2978,6 @@ function inferTestWatchCommand(packageJson: PackageJson): string | null {
   }
 
   return watchCommandFromTestCommand(options.command);
-}
-
-/**
- * Whether a target the project declares replaces the command inferred for it, as Nx merges the two: Nx keeps the
- * inferred command under a declaration that names the same executor and no command (one that only adds `dependsOn`
- * or `inputs`), and replaces it under any other executor, a top-level `command` (its run-commands shorthand), or
- * `options.command`/`options.commands`. `configOption` names an option that points the inferred executor at another
- * tsconfig, which replaces the program it checks just as well.
- */
-function replacesInferredCommand(
-  declared: unknown,
-  inferredExecutor: string | undefined,
-  configOption?: string,
-): boolean {
-  if (!isRecord(declared)) return false;
-  if (declared.executor !== undefined && declared.executor !== inferredExecutor) return true;
-  if (declared.command !== undefined) return true;
-  const options = declared.options;
-  return (
-    isRecord(options) &&
-    (options.command !== undefined ||
-      options.commands !== undefined ||
-      (configOption !== undefined && options[configOption] !== undefined))
-  );
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -3260,6 +3005,8 @@ interface CargoWorkspace {
   /** The content-keyed Cargo resolve, checked before publishing any project's closure. */
   closureSource: CargoClosureSource;
   generatedInputs: ReturnType<typeof readCargoTestGeneratedInputs>;
+  /** Single cached unified read-plan per Cargo workspace for root, cross-build, and member targets. */
+  readPlan?: Promise<CargoWorkspaceReadPlan>;
 }
 
 async function resolveCargoWorkspaces(
@@ -3354,76 +3101,75 @@ async function resolveCargoWorkspaces(
   );
 }
 
-async function buildCargoWorkspaceReadPlan(
+function buildCargoWorkspaceReadPlan(
   workspaceRoot: string,
   workspace: CargoWorkspace,
-  projectRoot: string,
-  isCargoWorkspaceRoot: boolean,
 ): Promise<CargoWorkspaceReadPlan> {
-  const cargoWorkspaceRoot = workspace.projectRoot;
-  let workspaceCargoInputs: CargoTestReadSpec['inputs'] = [];
-  const serialGroups: CargoSerialGroupReadPlan[] = [];
-  if (isCargoWorkspaceRoot) {
-    const workspaceInputs = [
-      ...new Set(
-        (
-          await Promise.all(
-            workspace.packages.map((plan) =>
-              cargoPackageTestInputs({
-                workspaceRoot,
-                absoluteProjectRoot: join(workspaceRoot, cargoWorkspaceRoot),
-                memberDir: plan.package.dir,
-                cache: workspace.inputsCache,
-                cargo: workspace.closureSource.cargo,
-                sources: workspace.closureSource.sources,
-              }),
-            ),
-          )
-        ).flat(),
-      ),
-    ];
+  if (workspace.readPlan !== undefined) return workspace.readPlan;
+  workspace.readPlan = (async () => {
+    const cargoWorkspaceRoot = workspace.projectRoot;
+    const allMemberDirs = workspace.packages.map((plan) => plan.package.dir);
+    const workspaceInputs =
+      allMemberDirs.length > 0
+        ? await cargoPackagesTestInputs({
+            workspaceRoot,
+            absoluteProjectRoot: join(workspaceRoot, cargoWorkspaceRoot),
+            memberDirs: allMemberDirs,
+            cache: workspace.inputsCache,
+            cargo: workspace.closureSource.cargo,
+            sources: workspace.closureSource.sources,
+          })
+        : [];
     const closureInputs = workspaceInputs.length > 0 ? workspaceInputs : [...CARGO_INPUTS];
-    workspaceCargoInputs = [...closureInputs, ...cargoProducerOutputInputs(closureInputs, cargoWorkspaceRoot)];
-    for (const group of workspace.serialGroups) {
-      const members = serialGroupMembers(workspace, group);
-      const reads = await cargoTestRunnerInputs(
-        workspaceRoot,
-        workspace,
-        members.map(({ dir }) => dir),
-      );
-      serialGroups.push({
-        group: {
-          group: group.group,
-          filter: group.filter,
-          scopeKind: group.scope.kind,
-          memberNames: members.map(({ name }) => name),
-          memberDirs: members.map(({ dir }) => dir),
-        },
-        reads,
-      });
-    }
-  }
-  const packages: CargoPackageReadPlan[] = await Promise.all(
-    workspace.packages.map(async (plan) => ({
-      packageName: plan.package.name,
-      dir: plan.package.dir,
-      projectName: plan.package.projectName,
-      projectRoot: plan.package.projectRoot,
-      pieces: plan.pieces,
-      reads:
-        plan.package.projectRoot === projectRoot
-          ? await cargoTestRunnerInputs(workspaceRoot, workspace, [plan.package.dir])
-          : { inputs: [] },
-    })),
-  );
-  return {
-    projectRoot: cargoWorkspaceRoot,
-    rootProjectName: workspace.rootProjectName,
-    packages,
-    serialGroups,
-    workspaceCargoInputs,
-    nextestCodeBoundInput: fileHashInput(PLUGIN_NEXTEST_CODE_BOUND),
-  };
+    const workspaceGenerated = workspace.generatedInputs.forLeaf(closureInputs, cargoWorkspaceRoot);
+    const workspaceCargoReads: CargoTestReadSpec = {
+      inputs: [
+        ...closureInputs,
+        ...cargoProducerOutputInputs(closureInputs, cargoWorkspaceRoot),
+        ...workspaceGenerated.inputs,
+      ],
+      ...(workspaceGenerated.dependsOn.length === 0 ? {} : { dependsOn: workspaceGenerated.dependsOn }),
+    };
+    const serialGroups: CargoSerialGroupReadPlan[] = await Promise.all(
+      workspace.serialGroups.map(async (group) => {
+        const members = serialGroupMembers(workspace, group);
+        const reads = await cargoTestRunnerInputs(
+          workspaceRoot,
+          workspace,
+          members.map(({ dir }) => dir),
+        );
+        return {
+          group: {
+            group: group.group,
+            filter: group.filter,
+            scopeKind: group.scope.kind,
+            memberNames: members.map(({ name }) => name),
+            memberDirs: members.map(({ dir }) => dir),
+          },
+          reads,
+        };
+      }),
+    );
+    const packages: CargoPackageReadPlan[] = await Promise.all(
+      workspace.packages.map(async (plan) => ({
+        packageName: plan.package.name,
+        dir: plan.package.dir,
+        projectName: plan.package.projectName,
+        projectRoot: plan.package.projectRoot,
+        pieces: plan.pieces,
+        reads: await cargoTestRunnerInputs(workspaceRoot, workspace, [plan.package.dir]),
+      })),
+    );
+    return {
+      projectRoot: cargoWorkspaceRoot,
+      rootProjectName: workspace.rootProjectName,
+      packages,
+      serialGroups,
+      workspaceCargoReads,
+      nextestCodeBoundInput: fileHashInput(PLUGIN_NEXTEST_CODE_BOUND),
+    };
+  })();
+  return workspace.readPlan;
 }
 
 /**
@@ -3464,28 +3210,20 @@ function serialGroupMembers(workspace: CargoWorkspace, group: SerialTestGroup): 
  * decides timeouts, groups and setup scripts: a cached verdict that ignored it
  * would survive the change that invalidates it.
  */
-interface CargoTestReads {
-  inputs: NonNullable<TargetConfiguration['inputs']>;
-  dependsOn?: TargetConfiguration['dependsOn'];
-}
 async function cargoTestRunnerInputs(
   workspaceRoot: string,
   workspace: CargoWorkspace,
   memberDirs: readonly string[],
-): Promise<CargoTestReads> {
+): Promise<CargoTestReadSpec> {
   const inputRoot = posix.join('{workspaceRoot}', workspace.projectRoot);
-  const sources = await Promise.all(
-    memberDirs.map((memberDir) =>
-      cargoPackageTestInputs({
-        workspaceRoot,
-        absoluteProjectRoot: join(workspaceRoot, workspace.projectRoot),
-        memberDir,
-        cache: workspace.inputsCache,
-        cargo: workspace.closureSource.cargo,
-        sources: workspace.closureSource.sources,
-      }),
-    ),
-  );
+  const sourcesRead = await cargoPackagesTestInputs({
+    workspaceRoot,
+    absoluteProjectRoot: join(workspaceRoot, workspace.projectRoot),
+    memberDirs,
+    cache: workspace.inputsCache,
+    cargo: workspace.closureSource.cargo,
+    sources: workspace.closureSource.sources,
+  });
   // With workspace feature unification a sibling manifest can change this selection's features. Keep those
   // manifests in the key, not unrelated sibling sources.
   const manifests: string[] = [];
@@ -3501,9 +3239,8 @@ async function cargoTestRunnerInputs(
   if (external.size > 0) {
     requireExternalRustCratesInput(workspaceRoot, posix.join(workspace.projectRoot, 'Cargo.toml'), external);
   }
-  const sourcesRead = sources.flat();
   const generated = workspace.generatedInputs.forLeaf(sourcesRead, workspace.projectRoot);
-  const inputs: CargoTestReads['inputs'] = [
+  const inputs: TaskInputSpec[] = [
     ...new Set([
       ...sourcesRead,
       ...manifests,

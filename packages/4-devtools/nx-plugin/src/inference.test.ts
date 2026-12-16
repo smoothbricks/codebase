@@ -1,18 +1,22 @@
 import { describe, expect, it } from 'bun:test';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
+import { useFixtureCargoHome } from '@smoothbricks/cargo-retain/testing/fixture-cargo-home';
 import typia from 'typia';
+import { prepareCargoFixture } from './__tests__/cargo-fixture.js';
 import { createNodesV2ForPlatform } from './index.js';
 import {
-  applyInferredTaskKindMetadata,
   boundedTestDefaults,
   boundedTimeoutDefaults,
   bunTestCommandLoadsTtscPreloadFromFs,
   cargoFetchInputs,
   cargoRuntimeVersionSuffix,
   collectPackageHostTsconfigPathsFromFs,
+  detectTtscPreloadedTestTargets,
   discoverGoModuleFromFs,
+  discoverTtscHostPlanFromFs,
+  finalizeProjectInference,
   inferBuildAggregateTarget,
   inferCargoFetchTarget,
   inferCargoWorkspaceTargets,
@@ -34,6 +38,7 @@ import {
   resolveHostPlatform,
   ttscPluginHostsCacheDirForCwd,
   typecheckCommand,
+  typedConfigDirectories,
   typescriptEmitWrites,
   watchCommandFromTestCommand,
 } from './inference.js';
@@ -42,23 +47,33 @@ import {
   BOUNDED_EXEC_EXECUTOR,
   BOUNDED_TEST_IDLE_TIMEOUT_MS,
   BOUNDED_TEST_KILL_AFTER_MS,
+  BUN_LOCK_SCOPE_NAMED_INPUT,
   CARGO_CROSS_LINT_TARGET,
   CARGO_FETCH_TARGET,
   CARGO_PRODUCER_METADATA,
   CARGO_TEST_GROUP_PREFIX,
   CARGO_TEST_TARGET,
+  CARGO_TOOLCHAIN_NAMED_INPUT,
+  cargoCrossTestBuildTargetName,
+  cargoFetchedInput,
   type CargoWorkspaceReadPlan,
   ESLINT_SOURCES_TOKEN,
+  GO_TOOLCHAIN_NAMED_INPUT,
   goCrossTestBuildTargetName,
   goToolchainInputs,
   PLUGIN_PACKAGE,
+  RELEASE_REWRITTEN_WORKSPACE_INPUTS,
   runtimeInput,
   TIDY_SOURCES_TOKEN,
   TYPECHECK_COMPILER_INPUT,
   TYPESCRIPT_EMIT_EXECUTOR,
+  TYPESCRIPT_PATCH_INPUTS,
+  WORKSPACE_TSCONFIG_BASE_INPUT,
   type WorkspaceDirEntry,
   type WorkspaceFs,
 } from './model.js';
+
+useFixtureCargoHome();
 
 function memoryWorkspaceFs(files: Readonly<Record<string, string>>): WorkspaceFs {
   const normalizedFiles = new Map<string, string>();
@@ -163,18 +178,40 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
     }
   });
 
-  it('matches node:path.posix across pure POSIX path helpers', () => {
-    const normalizeCases = ['', '.', './a/b', 'a/b/../c', 'a//b/c/', '/abs/x/../y', 'a\\b\\c'];
-    for (const sample of normalizeCases) {
-      expect(posixNormalize(sample)).toBe(posix.normalize(sample.replaceAll('\\', '/')));
+  it('matches node:path.posix across pure POSIX path helpers including repeated separators, backslashes, and absolute paths', () => {
+    const samples = [
+      '',
+      '.',
+      '/',
+      '///',
+      './a/b',
+      'a/b/../c',
+      'a//b',
+      'a//b/',
+      'a//b/c',
+      'a//b/c/',
+      '//a//b',
+      '///a',
+      'a///',
+      '/abs/x/../y',
+      'a\\b\\c',
+      'a\\b/c',
+      'a/b\\c',
+    ];
+    for (const sample of samples) {
+      expect(posixNormalize(sample), `normalize(${JSON.stringify(sample)})`).toBe(posix.normalize(sample));
+      expect(posixDirname(sample), `dirname(${JSON.stringify(sample)})`).toBe(posix.dirname(sample));
     }
     expect(posixJoin('packages/app', 'plugin', 'go.mod')).toBe(posix.join('packages/app', 'plugin', 'go.mod'));
     expect(posixJoin('.', 'tsconfig.lib.json')).toBe(posix.join('.', 'tsconfig.lib.json'));
-    expect(posixDirname('packages/app/src/index.ts')).toBe(posix.dirname('packages/app/src/index.ts'));
-    expect(posixDirname('tsconfig.json')).toBe(posix.dirname('tsconfig.json'));
+    expect(posixJoin('a\\b', 'c')).toBe(posix.join('a\\b', 'c'));
     expect(posixRelative('packages/app/plugin', '.')).toBe(posix.relative('packages/app/plugin', '.'));
     expect(posixRelative('packages/app/src', 'packages/app')).toBe(posix.relative('packages/app/src', 'packages/app'));
+    expect(posixRelative('/abs/a/b', '/abs/a/c')).toBe(posix.relative('/abs/a/b', '/abs/a/c'));
     expect(posixRelative('packages/app', 'packages/app')).toBe('');
+
+    expect(typedConfigDirectories('packages/a/b')).toEqual(['packages/a/b', 'packages/a', 'packages', '.']);
+    expect(() => typedConfigDirectories('/abs/project')).toThrow(/workspace-relative/);
 
     expect(isManagedPackageJsonSource('packages/nx-plugin/managed/raw/package.json')).toBe(true);
     expect(isBuildOutputPackageJson('packages/app/dist/package.json')).toBe(true);
@@ -276,7 +313,10 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
           reads: { inputs: ['{workspaceRoot}/packages/core/crates/core/**/*.rs'] },
         },
       ],
-      workspaceCargoInputs: ['{workspaceRoot}/packages/core/crates/core/**/*.rs'],
+      workspaceCargoReads: {
+        inputs: ['{workspaceRoot}/packages/core/crates/core/**/*.rs'],
+        dependsOn: [{ projects: ['codegen'], target: 'generate' }],
+      },
       nextestCodeBoundInput: runtimeInput('echo bound-hash'),
     };
 
@@ -304,8 +344,55 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       parallelism: 1,
     });
     expect(rootPlan.targets[CARGO_CROSS_LINT_TARGET]?.metadata).toEqual(CARGO_PRODUCER_METADATA);
+    expect(rootPlan.targets[CARGO_CROSS_LINT_TARGET]?.dependsOn).toEqual([
+      { projects: ['codegen'], target: 'generate' },
+    ]);
+    expect(rootPlan.targets['cargo-lint']?.dependsOn).toEqual([{ projects: ['codegen'], target: 'generate' }]);
     expect(rootPlan.targets.mutation?.executor).toBe(BOUNDED_EXEC_EXECUTOR);
+    expect(rootPlan.targets.mutation?.dependsOn).toEqual([{ projects: ['codegen'], target: 'generate' }]);
     expect(rootPlan.targets.bench?.executor).toBe('nx:run-commands');
+    expect(rootPlan.targets.bench?.dependsOn).toEqual([{ projects: ['codegen'], target: 'generate' }]);
+
+    const finalizedRoot = finalizeProjectInference({
+      projectName: '@example/root',
+      projectRoot: '.',
+      targets: { ...rootPlan.targets },
+      declaredTargets: {},
+      hostPlatform: resolveHostPlatform('darwin', 'arm64'),
+      hasLibTsconfig: false,
+      hasOrdinaryBuildOutputTarget: false,
+      typecheckDependsOn: [],
+      typecheckCompilerInputs: [],
+      cargo: {
+        projectName: '@example/root',
+        projectRoot: '.',
+        frozenCargoManifests: ['Cargo.toml'],
+        cargoFetchedRuntimeInput: cargoFetchedInput('.', ['Cargo.toml']),
+        cargoWorkspaceRootProjectName: '@example/root',
+        pluginInstalled: false,
+        hasCargoSourcesUnder: () => true,
+        resolveLockDirectory: (cwd) => cwd,
+      },
+      ttscPreloadedTests: [],
+      ttscHostTarget: null,
+      hasGoModule: false,
+      projectBunLockInput: { externalDependencies: ['bun-lock:.'] },
+      versionlessProjectInputs: null,
+      cargoClosureInputs: null,
+    });
+    expect(finalizedRoot.targets[CARGO_FETCH_TARGET]).toBeDefined();
+    expect(finalizedRoot.targets['cargo-lint']?.dependsOn).toEqual([
+      CARGO_FETCH_TARGET,
+      { projects: ['codegen'], target: 'generate' },
+    ]);
+    expect(finalizedRoot.targets[`${CARGO_TEST_GROUP_PREFIX}host-exclusive`]?.inputs).toContainEqual({
+      env: 'CARGO_BUILD_TARGET',
+    });
+    expect(finalizedRoot.targets[`${CARGO_TEST_GROUP_PREFIX}host-exclusive`]?.inputs).toContainEqual({
+      env: 'NEXTEST_PROFILE',
+    });
+    expect(finalizedRoot.namedInputs[CARGO_TOOLCHAIN_NAMED_INPUT]).toBeDefined();
+    expect(finalizedRoot.referencedCargoLockDirectories).toEqual(['.']);
 
     const memberPlan = inferCargoWorkspaceTargets({
       projectName: 'core',
@@ -488,22 +575,57 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
     });
   });
 
-  it('maintains parity between pure inference planners and createNodesV2 on a real workspace fixture', async () => {
+  it('maintains full targets, namedInputs, and edge parity between pure planners + finalizeProjectInference and createNodesV2', async () => {
     const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-inference-parity-'));
     try {
       mkdirSync(join(workspaceRoot, 'packages/demo/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'packages/demo/node_modules/@parity'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'packages/live-dep/src'), { recursive: true });
       writeFileSync(
         join(workspaceRoot, 'package.json'),
         JSON.stringify({ name: '@parity/root', private: true, workspaces: ['packages/*'] }),
       );
       writeFileSync(join(workspaceRoot, 'tsconfig.base.json'), JSON.stringify({ compilerOptions: { strict: true } }));
       writeFileSync(
+        join(workspaceRoot, 'packages/live-dep/package.json'),
+        JSON.stringify({
+          name: '@parity/live-dep',
+          exports: { '.': './src/index.ts' },
+        }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/live-dep/tsconfig.lib.json'),
+        JSON.stringify({ extends: '../../tsconfig.base.json' }),
+      );
+      writeFileSync(join(workspaceRoot, 'packages/live-dep/src/index.ts'), 'export const dep = 1;\n');
+      // Link live-dep ONLY under packages/demo/node_modules (not at workspace root) to prove importer-first resolution.
+      symlinkSync(
+        join(workspaceRoot, 'packages/live-dep'),
+        join(workspaceRoot, 'packages/demo/node_modules/@parity/live-dep'),
+      );
+      writeFileSync(
         join(workspaceRoot, 'packages/demo/package.json'),
         JSON.stringify({
           name: '@parity/demo',
           bin: { demo: 'dist/ts/bin/demo.js' },
+          dependencies: { '@parity/live-dep': 'workspace:*' },
           scripts: { test: 'bun test --timeout=0' },
+          nx: {
+            targets: {
+              test: {
+                executor: BOUNDED_EXEC_EXECUTOR,
+                options: {
+                  command: 'bun test --timeout=0',
+                  cwd: '{projectRoot}',
+                },
+              },
+            },
+          },
         }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/demo/bunfig.toml'),
+        '[test]\npreload = ["@smoothbricks/validation/bun/preload"]\n',
       );
       writeFileSync(
         join(workspaceRoot, 'packages/demo/tsconfig.lib.json'),
@@ -523,48 +645,300 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
 
       const [, createNodes] = createNodesV2ForPlatform('darwin', 'arm64');
       const results = await createNodes(
-        ['package.json', 'packages/demo/package.json'],
+        ['package.json', 'packages/demo/package.json', 'packages/live-dep/package.json'],
         {},
         {
           workspaceRoot,
           nxJsonConfiguration: {},
         },
       );
-      const demoResult = results.find(([file]) => file === 'packages/demo/package.json');
-      const demoTargets = demoResult?.[1].projects?.['packages/demo']?.targets;
-      expect(demoTargets).toBeDefined();
+      const demoProject = results.find(([file]) => file === 'packages/demo/package.json')?.[1].projects?.[
+        'packages/demo'
+      ];
+      expect(demoProject).toBeDefined();
 
-      const pureGo = inferGoTargets({
-        projectRoot: 'packages/demo',
-        goModule: {
-          goDir: '',
-          needsTtscGoWork: false,
-          referencesNodeModulesTtsc: false,
-          hasGoTests: true,
-          usesCgo: false,
-        },
-        pluginInstalled: false,
-        hasDeclaredTestTarget: false,
-        hasTestScript: true,
-        bunLockInput: { externalDependencies: ['bun-lock:packages/demo'] },
-      });
-      applyInferredTaskKindMetadata(pureGo.targets);
-      expect(demoTargets?.['go-vet']).toEqual(pureGo.targets['go-vet']);
-      expect(demoTargets?.['go-test']).toEqual(pureGo.targets['go-test']);
-      expect(demoTargets?.[goCrossTestBuildTargetName('aarch64-apple-darwin')]).toEqual(
-        pureGo.targets[goCrossTestBuildTargetName('aarch64-apple-darwin')],
+      // Importer-only live-TS workspace dependency is discovered and keyed on ttsc-plugin-hosts!
+      expect(demoProject?.targets?.['ttsc-plugin-hosts']?.inputs).toContain(
+        '{workspaceRoot}/packages/live-dep/package.json',
       );
-      expect(demoTargets?.['tsc-js']?.outputs).toEqual(inferTypescriptOutputs('dist/ts'));
-      expect(demoTargets?.['tsc-js']?.options).toEqual({
-        executableOutputs: ['dist/ts/bin/demo.js'],
-        tsConfig: 'tsconfig.lib.json',
-        cwd: 'packages/demo',
+      expect(demoProject?.targets?.['ttsc-plugin-hosts']?.inputs).toContain(
+        '{workspaceRoot}/packages/live-dep/tsconfig.lib.json',
+      );
+
+      // Reconstruct the exact same project purely through @smoothbricks/nx-plugin/inference planners + finalizeProjectInference!
+      const pureFs = memoryWorkspaceFs({
+        'package.json': readFileSync(join(workspaceRoot, 'package.json'), 'utf8'),
+        'tsconfig.base.json': readFileSync(join(workspaceRoot, 'tsconfig.base.json'), 'utf8'),
+        'packages/live-dep/package.json': readFileSync(join(workspaceRoot, 'packages/live-dep/package.json'), 'utf8'),
+        'packages/live-dep/tsconfig.lib.json': readFileSync(
+          join(workspaceRoot, 'packages/live-dep/tsconfig.lib.json'),
+          'utf8',
+        ),
+        'packages/demo/package.json': readFileSync(join(workspaceRoot, 'packages/demo/package.json'), 'utf8'),
+        'packages/demo/bunfig.toml': readFileSync(join(workspaceRoot, 'packages/demo/bunfig.toml'), 'utf8'),
+        'packages/demo/tsconfig.lib.json': readFileSync(join(workspaceRoot, 'packages/demo/tsconfig.lib.json'), 'utf8'),
+        'packages/demo/tsconfig.test.json': readFileSync(
+          join(workspaceRoot, 'packages/demo/tsconfig.test.json'),
+          'utf8',
+        ),
+        'packages/demo/go.mod': readFileSync(join(workspaceRoot, 'packages/demo/go.mod'), 'utf8'),
+        'packages/demo/demo.go': readFileSync(join(workspaceRoot, 'packages/demo/demo.go'), 'utf8'),
+        'packages/demo/demo_test.go': readFileSync(join(workspaceRoot, 'packages/demo/demo_test.go'), 'utf8'),
       });
-      expect(demoTargets?.['test-watch']?.options).toEqual({
-        command: 'bun test --watch --timeout=0',
-        cwd: 'packages/demo',
+      const hostPlan = discoverTtscHostPlanFromFs(pureFs, 'packages/demo', (fromDir, depName) =>
+        fromDir === 'packages/demo' && depName === '@parity/live-dep' ? 'packages/live-dep' : null,
+      );
+      expect(hostPlan.liveDepPackageJsons).toEqual(['packages/live-dep/package.json']);
+      expect(hostPlan.depConfigs).toEqual([
+        {
+          cwd: 'packages/live-dep',
+          tsconfig: 'tsconfig.lib.json',
+          workspacePath: 'packages/live-dep/tsconfig.lib.json',
+        },
+      ]);
+
+      const demoBunLock = { externalDependencies: ['bun-lock:packages/demo'] };
+      const rootBunLock = { externalDependencies: ['bun-lock:.'] };
+      const versionlessPackageInputs = [
+        '!{projectRoot}/package.json',
+        { json: '{projectRoot}/package.json', excludeFields: ['version'] },
+      ];
+      const versionlessRootManifestInput = {
+        json: '{workspaceRoot}/package.json',
+        excludeFields: [
+          'version',
+          'scripts',
+          'smoo',
+          'nx',
+          'dependencies',
+          'devDependencies',
+          'optionalDependencies',
+          'peerDependencies',
+          'overrides',
+          'resolutions',
+          'patchedDependencies',
+          'catalog',
+          'catalogs',
+          'workspaces.catalog',
+          'workspaces.catalogs',
+        ],
+      };
+      const checkInputs = [
+        ...TYPESCRIPT_PATCH_INPUTS,
+        WORKSPACE_TSCONFIG_BASE_INPUT,
+        versionlessRootManifestInput,
+        demoBunLock,
+      ];
+      const toolchainInputs = [
+        ...RELEASE_REWRITTEN_WORKSPACE_INPUTS,
+        demoBunLock,
+        ...TYPESCRIPT_PATCH_INPUTS,
+        WORKSPACE_TSCONFIG_BASE_INPUT,
+      ];
+      const tsPlan = inferTypescriptTargets({
+        projectRoot: 'packages/demo',
+        hasLibTsconfig: true,
+        hasTestTsconfig: true,
+        libOutDir: 'dist/ts',
+        binOutputs: ['dist/ts/bin/demo.js'],
+        hasCargoWasm: false,
+        replacesTscJsCommand: false,
+        selfProduction: 'versionlessProduction',
+        selfDefault: 'versionlessDefault',
+        dependencyProduction: '^production',
+        toolchainInputs,
+        libCheckInputs: checkInputs,
+        testCheckInputs: checkInputs,
+        compileEnvInputs: [],
+        typecheck: { command: typecheckCommand, inputs: [TYPECHECK_COMPILER_INPUT], dependsOn: [] },
+        testWatchCommand: 'bun test --watch --timeout=0',
       });
-      expect(demoTargets?.build?.dependsOn).toEqual(['^build', 'tsc-js']);
+      const goDiscovery = discoverGoModuleFromFs(pureFs, 'packages/demo');
+      if (goDiscovery === null) throw new Error('expected go discovery');
+      const goPlan = inferGoTargets({
+        projectRoot: 'packages/demo',
+        goModule: goDiscovery,
+        pluginInstalled: false,
+        hasDeclaredTestTarget: true,
+        hasTestScript: true,
+        bunLockInput: demoBunLock,
+      });
+      const declaredFacts = {
+        test: {
+          executor: BOUNDED_EXEC_EXECUTOR,
+          options: { command: 'bun test --timeout=0', cwd: '{projectRoot}' },
+        },
+      };
+      const assembled = { ...tsPlan.targets, ...goPlan.targets };
+      const lintTarget = inferLintTarget({
+        projectRoot: 'packages/demo',
+        validationTargets: [...tsPlan.validationTargets, ...goPlan.validationTargets],
+        planned: planProjectLintCommands({
+          projectRoot: 'packages/demo',
+          tidyMode: 'none',
+          sourceFiles: [],
+          sourceInputs: [],
+          hasEslintConfig: false,
+          nativeTypedLinter: null,
+          typedConfig: null,
+          oxlintConfig: null,
+          tsconfigInputs: [],
+        }),
+        hasEslintConfig: false,
+        nativeTypedLinter: null,
+        rootConfigImports: [],
+        selfDefault: 'versionlessDefault',
+        dependencyProduction: '^production',
+        checkInputs,
+        tidyPatternsInput: null,
+        lintScopeInput: null,
+      });
+      if (lintTarget !== null) assembled.lint = lintTarget;
+
+      const preloadedTests = detectTtscPreloadedTestTargets(
+        pureFs,
+        'packages/demo',
+        assembled,
+        declaredFacts,
+        (rawCwd) => rawCwd.replace('{projectRoot}', 'packages/demo'),
+      );
+      const ttscHostTarget = inferTtscPluginHostsTarget({
+        projectRoot: 'packages/demo',
+        hostConfigInputs: [
+          '{workspaceRoot}/packages/live-dep/package.json',
+          '{workspaceRoot}/packages/demo/tsconfig.lib.json',
+          WORKSPACE_TSCONFIG_BASE_INPUT,
+          '{workspaceRoot}/packages/demo/tsconfig.test.json',
+          '{workspaceRoot}/packages/live-dep/tsconfig.lib.json',
+        ],
+        hasBunToolchainNamedInput: false,
+        rootBunLockInput: rootBunLock,
+        projectBunLockInput: demoBunLock,
+        pluginInstalled: false,
+        pluginDependsOn: [],
+      });
+      const finalized = finalizeProjectInference({
+        projectName: '@parity/demo',
+        projectRoot: 'packages/demo',
+        targets: assembled,
+        declaredTargets: declaredFacts,
+        hostPlatform: resolveHostPlatform('darwin', 'arm64'),
+        hasLibTsconfig: true,
+        hasOrdinaryBuildOutputTarget: true,
+        typecheckDependsOn: [],
+        typecheckCompilerInputs: [TYPECHECK_COMPILER_INPUT],
+        cargo: {
+          projectName: '@parity/demo',
+          projectRoot: 'packages/demo',
+          frozenCargoManifests: [],
+          cargoFetchedRuntimeInput: null,
+          cargoWorkspaceRootProjectName: null,
+          pluginInstalled: false,
+          hasCargoSourcesUnder: () => false,
+          resolveLockDirectory: (cwd) => cwd,
+        },
+        ttscPreloadedTests: preloadedTests,
+        ttscHostTarget,
+        hasGoModule: true,
+        projectBunLockInput: demoBunLock,
+        versionlessProjectInputs: versionlessPackageInputs,
+        cargoClosureInputs: null,
+      });
+
+      // COMPLETE targets map AND COMPLETE namedInputs map must match createNodesV2 identically!
+      expect(demoProject?.targets).toEqual(finalized.targets);
+      expect(demoProject?.namedInputs).toEqual(finalized.namedInputs);
+      expect(finalized.namedInputs[BUN_LOCK_SCOPE_NAMED_INPUT]).toEqual([demoBunLock]);
+      expect(finalized.namedInputs[GO_TOOLCHAIN_NAMED_INPUT]).toEqual(goToolchainInputs());
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('propagates scoped generated Cargo reads to workspace compiles while keeping unrelated leaf keys unchanged', async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-cargo-gen-workspace-'));
+    try {
+      mkdirSync(join(workspaceRoot, 'crates/reader/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'crates/other/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'codegen'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'shared'), { recursive: true });
+      writeFileSync(
+        join(workspaceRoot, 'package.json'),
+        JSON.stringify({
+          name: 'repo',
+          private: true,
+          workspaces: ['codegen'],
+          nx: {
+            targets: {
+              'generated-sources': {
+                executor: 'nx:noop',
+                dependsOn: ['tools:codec'],
+                metadata: { cargoTestReads: { 'crates/reader/build.rs': ['shared/wire.js'] } },
+              },
+            },
+          },
+        }),
+      );
+      writeFileSync(join(workspaceRoot, 'codegen/package.json'), JSON.stringify({ name: 'tools', private: true }));
+      writeFileSync(
+        join(workspaceRoot, 'codegen/project.json'),
+        JSON.stringify({
+          targets: {
+            codec: { outputs: ['{workspaceRoot}/shared/wire.js'] },
+          },
+        }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'Cargo.toml'),
+        [
+          '[workspace]',
+          'resolver = "2"',
+          'members = ["crates/reader", "crates/other"]',
+          '[workspace.metadata.smoothbricks.test]',
+          'cross-targets = ["aarch64-unknown-linux-gnu"]',
+          '',
+        ].join('\n'),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'crates/reader/Cargo.toml'),
+        '[package]\nname = "reader"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(join(workspaceRoot, 'crates/reader/build.rs'), 'fn main() {}\n');
+      writeFileSync(join(workspaceRoot, 'crates/reader/src/lib.rs'), 'pub fn r() {}\n');
+      writeFileSync(
+        join(workspaceRoot, 'crates/other/Cargo.toml'),
+        '[package]\nname = "other"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(join(workspaceRoot, 'crates/other/src/lib.rs'), 'pub fn o() {}\n');
+      writeFileSync(join(workspaceRoot, 'shared/wire.js'), 'export const wire = 1;\n');
+      await prepareCargoFixture(workspaceRoot);
+
+      const [, createNodes] = createNodesV2ForPlatform('darwin', 'arm64');
+      const results = await createNodes(
+        ['package.json', 'codegen/package.json'],
+        { cargoTestGeneratedBy: 'repo:generated-sources' },
+        { workspaceRoot, nxJsonConfiguration: {} },
+      );
+      const rootTargets = results.find(([file]) => file === 'package.json')?.[1].projects?.['.']?.targets;
+      expect(rootTargets).toBeDefined();
+
+      const crossBuild = rootTargets?.[cargoCrossTestBuildTargetName('aarch64-unknown-linux-gnu')];
+      const workspaceCompileTargets = [
+        crossBuild,
+        rootTargets?.['cargo-lint'],
+        rootTargets?.[CARGO_CROSS_LINT_TARGET],
+        rootTargets?.mutation,
+        rootTargets?.bench,
+        rootTargets?.['cargo-test-reader'],
+      ];
+      for (const target of workspaceCompileTargets) {
+        expect(target?.dependsOn).toContain('tools:codec');
+        expect(target?.inputs).toContain('{workspaceRoot}/shared/wire.js');
+        expect(target?.inputs).toContainEqual({ dependentTasksOutputFiles: 'shared/wire.js', transitive: false });
+      }
+      // Unrelated crate leaf stays unaffected by reader's generated input!
+      expect(rootTargets?.['cargo-test-other']?.dependsOn).not.toContain('tools:codec');
+      expect(rootTargets?.['cargo-test-other']?.inputs).not.toContain('{workspaceRoot}/shared/wire.js');
     } finally {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }

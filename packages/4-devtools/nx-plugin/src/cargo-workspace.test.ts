@@ -9,6 +9,7 @@ import { indexedCargoSources } from './cargo-closure-input.js';
 import { readCargoResolve, resolutionIndexOf } from './cargo-source-hash.js';
 import {
   attributeCargoWorkspacePackages,
+  cargoPackagesTestInputs,
   cargoPackageTestInputs,
   cargoTestGroupTargetName,
   cargoTestPackageTargetName,
@@ -62,6 +63,66 @@ describe('Cargo workspace layouts', () => {
       expect(listCargoWorkspacePackages(root)).toEqual(packages);
       await write(root, 'Cargo.toml', '[package]\nname="standalone"\n[workspace]\n');
       expect(listCargoWorkspacePackages(root)).toEqual([{ name: 'standalone', dir: '.', testShards: 1 }]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('unions nested workspace members before deriving exclusions so workspace keys include nested members while unrelated parent runners still exclude them', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'nx-cargo-nested-member-'));
+    try {
+      await write(
+        root,
+        'Cargo.toml',
+        '[workspace]\nresolver = "2"\nmembers = ["crates/parent", "crates/parent/nested"]\nexclude = ["crates/parent/excluded-sample"]\n',
+      );
+      await write(
+        root,
+        'crates/parent/Cargo.toml',
+        '[package]\nname = "parent"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      await write(root, 'crates/parent/src/lib.rs', 'pub fn parent() {}\n');
+      await write(
+        root,
+        'crates/parent/nested/Cargo.toml',
+        '[package]\nname = "nested"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      await write(root, 'crates/parent/nested/src/lib.rs', 'pub fn nested() {}\n');
+      await write(
+        root,
+        'crates/parent/excluded-sample/Cargo.toml',
+        '[package]\nname = "excluded-sample"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      await write(root, 'crates/parent/excluded-sample/src/lib.rs', 'pub fn sample() {}\n');
+      await prepareCargoFixture(root);
+
+      const sources = await indexedCargoSources(root);
+      const cargo = await readCargoResolve(join(root, 'Cargo.toml'), root, resolutionIndexOf(root));
+
+      // Single parent crate runner STILL excludes nested member & excluded sample!
+      const parentOnly = await cargoPackageTestInputs({
+        workspaceRoot: root,
+        absoluteProjectRoot: root,
+        memberDir: 'crates/parent',
+        cargo,
+        sources,
+      });
+      expect(parentOnly).toContain('{workspaceRoot}/crates/parent/**/*');
+      expect(parentOnly).toContain('!{workspaceRoot}/crates/parent/nested/**');
+      expect(parentOnly).toContain('!{workspaceRoot}/crates/parent/excluded-sample/**');
+
+      // Multi-member workspace union keeps nested member (NO `!nested/**`) while still excluding non-member `excluded-sample`!
+      const unioned = await cargoPackagesTestInputs({
+        workspaceRoot: root,
+        absoluteProjectRoot: root,
+        memberDirs: ['crates/parent', 'crates/parent/nested'],
+        cargo,
+        sources,
+      });
+      expect(unioned).toContain('{workspaceRoot}/crates/parent/**/*');
+      expect(unioned).toContain('{workspaceRoot}/crates/parent/nested/**/*');
+      expect(unioned).not.toContain('!{workspaceRoot}/crates/parent/nested/**');
+      expect(unioned).toContain('!{workspaceRoot}/crates/parent/excluded-sample/**');
     } finally {
       await rm(root, { recursive: true, force: true });
     }

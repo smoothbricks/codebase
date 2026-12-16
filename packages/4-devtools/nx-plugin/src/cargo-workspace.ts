@@ -441,18 +441,40 @@ export function cargoProducerOutputInputs(
   return [...new Set(globs)].map((glob) => ({ dependentTasksOutputFiles: glob, transitive: false }));
 }
 
+export interface CargoPackagesTestInputsOptions extends Omit<CargoPackageTestInputsOptions, 'memberDir'> {
+  readonly memberDirs: readonly string[];
+}
+
 export function cargoPackageTestInputs(options: CargoPackageTestInputsOptions): Promise<string[]> {
+  return cargoPackagesTestInputs({
+    workspaceRoot: options.workspaceRoot,
+    absoluteProjectRoot: options.absoluteProjectRoot,
+    memberDirs: [options.memberDir],
+    cache: options.cache,
+    cargo: options.cargo,
+    sources: options.sources,
+  });
+}
+
+/**
+ * Union the Cargo closures of `memberDirs` BEFORE deriving negative exclusions for nested crates,
+ * so a nested workspace member is never shadowed by its parent crate's `!nested/**` exclusion while
+ * unrelated non-member nested crates stay excluded.
+ */
+export function cargoPackagesTestInputs(options: CargoPackagesTestInputsOptions): Promise<string[]> {
+  const uniqueDirs = [...new Set(options.memberDirs)].sort();
+  if (uniqueDirs.length === 0) return Promise.resolve([]);
   const cache = options.cache ?? createCargoInputsCache();
-  const key = `${options.absoluteProjectRoot}\0${options.memberDir}`;
+  const key = `${options.absoluteProjectRoot}\0${uniqueDirs.join('\0')}`;
   const cached = cache.results.get(key);
   if (cached !== undefined) return cached;
-  const derived = deriveCargoPackageTestInputs(options, cache);
+  const derived = deriveCargoPackagesTestInputs({ ...options, memberDirs: uniqueDirs }, cache);
   cache.results.set(key, derived);
   return derived;
 }
 
-async function deriveCargoPackageTestInputs(
-  { workspaceRoot, absoluteProjectRoot, memberDir, cargo, sources }: CargoPackageTestInputsOptions,
+async function deriveCargoPackagesTestInputs(
+  { workspaceRoot, absoluteProjectRoot, memberDirs, cargo, sources }: CargoPackagesTestInputsOptions,
   cache: CargoInputsCache,
 ): Promise<string[]> {
   // Every fileset is anchored at `{workspaceRoot}`, never `{projectRoot}`: Nx
@@ -471,24 +493,28 @@ async function deriveCargoPackageTestInputs(
     return parsed;
   };
   // Cargo reports canonical paths, so every path below is related to the canonical roots.
-  const [nxRoot, cargoRoot, crateDirectory] = await Promise.all([
+  const [nxRoot, cargoRoot, ...crateDirectories] = await Promise.all([
     realpath(workspaceRoot),
     realpath(absoluteProjectRoot),
-    realpath(join(absoluteProjectRoot, memberDir)),
+    ...memberDirs.map((memberDir) => realpath(join(absoluteProjectRoot, memberDir))),
   ]);
-  const crate = cargo.local.find((pkg) => pkg.directory === crateDirectory);
-  if (crate === undefined) {
-    throw new Error(`Cargo's resolve of ${join(absoluteProjectRoot, 'Cargo.toml')} holds no package at ${memberDir}`);
+  const crateIds: string[] = [];
+  for (let index = 0; index < memberDirs.length; index += 1) {
+    const memberDir = memberDirs[index];
+    const crateDirectory = crateDirectories[index];
+    const crate = cargo.local.find((pkg) => pkg.directory === crateDirectory);
+    if (crate === undefined) {
+      throw new Error(`Cargo's resolve of ${join(absoluteProjectRoot, 'Cargo.toml')} holds no package at ${memberDir}`);
+    }
+    crateIds.push(crate.id);
   }
-  // Exactly the crates Cargo builds for this crate's tests, read from Cargo's
-  // own resolve: the crate's normal, build and dev dependencies, and below it
+  // Exactly the crates Cargo builds for the selected crates' tests, read from Cargo's
+  // own resolve: their normal, build and dev dependencies, and below them
   // only normal and build ones (`buildClosure`), with the workspace's patches
-  // and replacements already applied. The closure, not the direct edge set: a
-  // test binary links every crate beneath it, and the chained cargo-test
-  // targets order runs without contributing to each other's hash. A
-  // dependency's own dev-dependencies never compile into this crate's test
-  // binaries, so an edit to one leaves this key alone.
-  const closure = buildClosure(cargo, [crate.id]);
+  // and replacements already applied. Unioning all selected crate closures BEFORE
+  // deriving nested-crate `!exclusions` ensures a nested workspace member is kept
+  // in workspace/multi-crate keys while unrelated nested crates remain excluded.
+  const closure = buildClosure(cargo, crateIds);
   const dirs = new Set<string>();
   const external = new Map<string, string>();
   const declaredSources = new Set<string>();
@@ -578,7 +604,7 @@ async function deriveCargoPackageTestInputs(
   // Arbitrary build-script reads outside package trees, custom output trees,
   // and ambient tools/environment require explicit target or named inputs.
   if (external.size > 0) {
-    requireExternalRustCratesInput(workspaceRoot, `${memberDir}/Cargo.toml`, external);
+    requireExternalRustCratesInput(workspaceRoot, `${memberDirs[0] ?? '.'}/Cargo.toml`, external);
     inputs.add(EXTERNAL_RUST_CRATES_INPUT);
   }
   return [...inputs];

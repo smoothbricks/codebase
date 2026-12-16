@@ -96,6 +96,7 @@ export const CARGO_TEST_EXCEPTIONS_SUFFIX = 'exceptions';
 export const CARGO_TEST_GROUP_PREFIX = 'cargo-test-group-';
 export const CARGO_CLOSURE_INPUT = 'cargoClosure';
 export const CARGO_LOCK_NODE_PREFIX = 'cargo-lock:';
+export const BUN_LOCK_SCOPE_NAMED_INPUT = 'bunLockScope';
 export const EXTERNAL_RUST_CRATES_INPUT = 'externalRustCrates';
 export const PLUGIN_NEXTEST_CONFIG_PATH = 'node_modules/@smoothbricks/nx-plugin/nextest.toml';
 export const NEXTEST_REPO_CONFIG_PATH = '.config/nextest.toml';
@@ -507,7 +508,8 @@ export interface CargoWorkspaceReadPlan {
   readonly rootProjectName: string;
   readonly packages: readonly CargoPackageReadPlan[];
   readonly serialGroups: readonly CargoSerialGroupReadPlan[];
-  readonly workspaceCargoInputs: readonly TaskInputSpec[];
+  /** Unified workspace-wide compile inputs and generator edges (from unioned crate closures + generated reads). */
+  readonly workspaceCargoReads: CargoTestReadSpec;
   readonly nextestCodeBoundInput: TaskInputSpec;
 }
 
@@ -616,6 +618,90 @@ export interface BuildAggregateFacts {
   readonly declaredTargetNames: readonly string[];
   readonly inferredTargetNames: readonly string[];
   readonly hostPlatform: NapiPlatform | null;
+}
+
+export interface TtscHostConfigEntry {
+  readonly cwd: string;
+  readonly tsconfig: string;
+  readonly workspacePath: string;
+}
+
+export interface TtscHostDiscoveryPlan {
+  readonly ownConfigs: readonly TtscHostConfigEntry[];
+  readonly depConfigs: readonly TtscHostConfigEntry[];
+  readonly liveDepPackageJsons: readonly string[];
+}
+
+export interface TtscPreloadedTestBinding {
+  readonly name: string;
+  readonly effectiveCwd: string;
+}
+
+export interface DeclaredTargetOptionFacts {
+  readonly command?: string;
+  readonly commands?: readonly string[];
+  readonly args?: string | readonly string[];
+  readonly cwd?: string;
+  readonly tsConfig?: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly hasNativeTest?: boolean;
+}
+
+export interface DeclaredTargetFacts {
+  readonly executor?: string;
+  readonly command?: string;
+  readonly dependsOn?: readonly TaskDependencySpec[];
+  readonly inputs?: readonly TaskInputSpec[];
+  readonly options?: DeclaredTargetOptionFacts;
+  readonly configurations?: Readonly<Record<string, DeclaredTargetOptionFacts>>;
+}
+
+export interface CargoTargetFinalizationFacts {
+  readonly projectName: string;
+  readonly projectRoot: string;
+  readonly frozenCargoManifests: readonly string[];
+  readonly cargoFetchedRuntimeInput: TaskInputSpec | null;
+  readonly cargoWorkspaceRootProjectName: string | null;
+  readonly pluginInstalled: boolean;
+  readonly hasCargoSourcesUnder: (lockDirectory: string) => boolean;
+  readonly resolveLockDirectory: (rawCwd: string, targetName: string) => string;
+}
+
+export interface ProjectNamedInputsFacts {
+  readonly projectRoot: string;
+  readonly targets: Readonly<Record<string, InferredTargetConfig>>;
+  readonly declaredTargetNames: readonly string[];
+  readonly declaredTypecheck: DeclaredTargetFacts | undefined;
+  readonly projectBunLockInput: TaskInputSpec;
+  readonly typecheckCompilerInputs: readonly TaskInputSpec[];
+  readonly versionlessProjectInputs: readonly TaskInputSpec[] | null;
+  readonly hasGoModule: boolean;
+  readonly cargoClosureInputs: readonly TaskInputSpec[] | null;
+}
+
+export interface FinalizeProjectInferenceFacts {
+  readonly projectName: string;
+  readonly projectRoot: string;
+  readonly targets: Record<string, InferredTargetConfig>;
+  readonly declaredTargets: Readonly<Record<string, DeclaredTargetFacts>>;
+  readonly hostPlatform: NapiPlatform | null;
+  readonly hasLibTsconfig: boolean;
+  readonly hasOrdinaryBuildOutputTarget: boolean;
+  readonly typecheckDependsOn: readonly string[];
+  readonly typecheckCompilerInputs: readonly TaskInputSpec[];
+  readonly cargo: CargoTargetFinalizationFacts;
+  readonly ttscPreloadedTests: readonly TtscPreloadedTestBinding[];
+  readonly ttscHostTarget: InferredTargetConfig | null;
+  readonly hasGoModule: boolean;
+  readonly projectBunLockInput: TaskInputSpec;
+  readonly versionlessProjectInputs: readonly TaskInputSpec[] | null;
+  readonly cargoClosureInputs: readonly TaskInputSpec[] | null;
+}
+
+export interface FinalizedProjectInference {
+  readonly targets: Record<string, InferredTargetConfig>;
+  readonly namedInputs: NamedInputsMap;
+  readonly referencedCargoLockDirectories: string[];
 }
 
 export interface HostNativeTargetFacts {
