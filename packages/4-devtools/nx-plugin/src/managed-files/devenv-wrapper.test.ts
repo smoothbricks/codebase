@@ -435,3 +435,175 @@ test('setup-devenv stages nix-post-build-hook.sh under RUNNER_TEMP so historical
   expect(action).toContain('echo "post-build-hook = ${hook_path}" >> "$nix_conf"');
   expect(action).not.toContain('hook_path="$GITHUB_WORKSPACE/tooling/direnv/nix-post-build-hook.sh"');
 });
+
+test('nix-post-build-hook.sh uploads valid NAR and narinfo with no deriver and multiple references for both zstd and bzip2', async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), 'smoo-post-build-upload-')));
+  let server: ReturnType<typeof Bun.serve> | undefined;
+  try {
+    const config = join(scratch, 'tooling/direnv');
+    const stubBin = join(config, '.devenv/profile/bin');
+    mkdirSync(stubBin, { recursive: true });
+    const hook = join(config, 'nix-post-build-hook.sh');
+    writeFileSync(hook, readFileSync(join(managedAssetsRoot, 'raw/tooling/direnv/nix-post-build-hook.sh')), {
+      mode: 0o755,
+    });
+
+    const storeHash = '0123456789abcdfghijklmnpqrsvwxyz';
+    const realOutPath = `/nix/store/${storeHash}-demo-pkg`;
+    const rawNarPayload = 'nix-archive-1-payload-bytes-for-post-build-hook-upload-test\n';
+    const expectedNarNix32 = '0a1b2c3d4e5f6g7h8i9j0k1l2m3n4p5q6r7s8v9w0x1y2z3a4b5c';
+    const expectedFileNix32 = '1z2y3x4w5v6s7r8q9p0n1m2l3k4j5i6h7g8f9d0c1b2a3z4y5x6w';
+    const refOne = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-dep-one';
+    const refTwo = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-dep-two';
+
+    // Stub `nix` placed in `${hook_dir}/.devenv/profile/bin` (first on the hook's PATH):
+    // returns SRI narHash, null deriver, and two references; simulates real `nix hash convert --to nix32`
+    // returning bare nix32 without the `sha256:` prefix.
+    writeFileSync(
+      join(stubBin, 'nix'),
+      [
+        '#!/bin/sh',
+        'set -eu',
+        'if [ "$1" = "path-info" ] && [ "$2" = "--json" ]; then',
+        `  printf '[{"path":"%s","narHash":"sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=","narSize":%d,"deriver":null,"references":["/nix/store/${refOne}","/nix/store/${refTwo}"]}]\\n' "$3" ${Buffer.byteLength(rawNarPayload)}`,
+        '  exit 0',
+        'fi',
+        'if [ "$1" = "hash" ] && [ "$2" = "convert" ]; then',
+        `  printf '%s\\n' '${expectedNarNix32}'`,
+        '  exit 0',
+        'fi',
+        'if [ "$1" = "store" ] && [ "$2" = "dump-path" ]; then',
+        `  printf '%s\\n' 'nix-archive-1-payload-bytes-for-post-build-hook-upload-test'`,
+        '  exit 0',
+        'fi',
+        'if [ "$1" = "hash" ] && [ "$2" = "file" ]; then',
+        `  printf '%s\\n' '${expectedFileNix32}'`,
+        '  exit 0',
+        'fi',
+        'exit 1',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+
+    const realNixStoreEntry = (() => {
+      const bashBin = Bun.which('bash');
+      if (bashBin !== null) {
+        const resolved = realpathSync(bashBin);
+        if (resolved.startsWith('/nix/store/')) {
+          const rest = resolved.slice('/nix/store/'.length);
+          const firstSeg = rest.split('/')[0];
+          if (firstSeg !== undefined && firstSeg.split('-')[0]?.length === 32) {
+            return `/nix/store/${firstSeg}`;
+          }
+        }
+      }
+      return realOutPath;
+    })();
+    const effectiveHash = realNixStoreEntry.slice('/nix/store/'.length).split('-')[0] ?? storeHash;
+
+    const tokenFile = join(scratch, 'token');
+    writeFileSync(tokenFile, 'test-upload-token\n');
+
+    for (const mode of [
+      { name: 'zstd', envCompression: 'zstd', ext: 'nar.zst', decompress: ['zstd', '-d', '-c'] as const },
+      { name: 'bzip2', envCompression: 'bzip2', ext: 'nar.bz2', decompress: ['bzip2', '-d', '-c'] as const },
+    ]) {
+      const seenMethods: string[] = [];
+      const uploads = new Map<string, { contentType: string | null; body: Uint8Array }>();
+      server = Bun.serve({
+        hostname: '127.0.0.1',
+        port: 0,
+        async fetch(request) {
+          const url = new URL(request.url);
+          seenMethods.push(`${request.method} ${url.pathname}`);
+          if (request.headers.get('authorization') !== 'Bearer test-upload-token') {
+            return new Response('unauthorized', { status: 401 });
+          }
+          if (request.method === 'HEAD') {
+            return new Response(null, { status: 404 });
+          }
+          if (request.method === 'PUT') {
+            const bytes = new Uint8Array(await request.arrayBuffer());
+            uploads.set(url.pathname, {
+              contentType: request.headers.get('content-type'),
+              body: bytes,
+            });
+            return new Response('ok', { status: 200 });
+          }
+          return new Response('not found', { status: 404 });
+        },
+      });
+
+      const proc = Bun.spawn([hook], {
+        cwd: scratch,
+        env: {
+          PATH: process.env.PATH ?? '/usr/bin:/bin',
+          HOME: scratch,
+          TMPDIR: scratch,
+          SMOO_NIX_CACHE_URL: `http://127.0.0.1:${server.port}`,
+          SMOO_NIX_CACHE_TOKEN_FILE: tokenFile,
+          SMOO_NIX_CACHE_COMPRESSION: mode.envCompression,
+          OUT_PATHS: realNixStoreEntry,
+        },
+        stdout: 'pipe',
+        stderr: 'pipe',
+        stdin: 'ignore',
+      });
+      const [exitCode, stdout, stderr] = await Promise.all([
+        proc.exited,
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+      ]);
+      await server.stop(true);
+      server = undefined;
+
+      expect(exitCode, mode.name).toBe(0);
+      expect(stdout, mode.name).toBe('');
+      expect(stderr, mode.name).toBe('');
+
+      const expectedNarPath = `/nar/${expectedFileNix32}.${mode.ext}`;
+      const expectedNarinfoPath = `/${effectiveHash}.narinfo`;
+      expect(seenMethods, mode.name).toEqual([
+        `HEAD ${expectedNarinfoPath}`,
+        `PUT ${expectedNarPath}`,
+        `PUT ${expectedNarinfoPath}`,
+      ]);
+
+      const narUpload = uploads.get(expectedNarPath);
+      expect(narUpload, `${mode.name} NAR upload`).toBeDefined();
+      expect(narUpload?.contentType, mode.name).toBe('application/x-nix-nar');
+      const decompressor = Bun.spawn([...mode.decompress], {
+        env: { PATH: `/opt/homebrew/bin:${process.env.PATH ?? '/usr/bin:/bin'}` },
+        stdin: narUpload?.body,
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+      const [decompExit, decompStdout] = await Promise.all([
+        decompressor.exited,
+        new Response(decompressor.stdout).text(),
+      ]);
+      expect(decompExit, `${mode.name} decompress`).toBe(0);
+      expect(decompStdout, `${mode.name} round-trip NAR`).toBe(rawNarPayload);
+
+      const narinfoUpload = uploads.get(expectedNarinfoPath);
+      expect(narinfoUpload, `${mode.name} narinfo upload`).toBeDefined();
+      expect(narinfoUpload?.contentType, mode.name).toBe('text/x-nix-narinfo');
+      const narinfoText = Buffer.from(narinfoUpload?.body ?? new Uint8Array()).toString('utf8');
+      const lines = narinfoText.trimEnd().split('\n');
+      expect(lines, mode.name).toEqual([
+        `StorePath: ${realNixStoreEntry}`,
+        `URL: nar/${expectedFileNix32}.${mode.ext}?hash=${effectiveHash}`,
+        `Compression: ${mode.name}`,
+        `FileHash: sha256:${expectedFileNix32}`,
+        `FileSize: ${String(narUpload?.body.byteLength ?? 0)}`,
+        `NarHash: sha256:${expectedNarNix32}`,
+        `NarSize: ${String(Buffer.byteLength(rawNarPayload))}`,
+        `References: ${refOne} ${refTwo}`,
+      ]);
+      expect(narinfoText, `${mode.name} omits empty Deriver`).not.toContain('Deriver:');
+    }
+  } finally {
+    await server?.stop(true);
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});

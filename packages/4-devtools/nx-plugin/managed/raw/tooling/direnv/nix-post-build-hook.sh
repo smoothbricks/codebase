@@ -63,15 +63,32 @@
 
   comp=""
   comp_ext=""
-  if command -v zstd >/dev/null 2>&1; then
-    comp="zstd"
-    comp_ext="nar.zst"
-  elif command -v bzip2 >/dev/null 2>&1; then
-    comp="bzip2"
-    comp_ext="nar.bz2"
-  else
-    exit 0
-  fi
+  case "${SMOO_NIX_CACHE_COMPRESSION:-}" in
+    bzip2)
+      command -v bzip2 >/dev/null 2>&1 || exit 0
+      comp="bzip2"
+      comp_ext="nar.bz2"
+      ;;
+    zstd)
+      command -v zstd >/dev/null 2>&1 || exit 0
+      comp="zstd"
+      comp_ext="nar.zst"
+      ;;
+    "")
+      if command -v zstd >/dev/null 2>&1; then
+        comp="zstd"
+        comp_ext="nar.zst"
+      elif command -v bzip2 >/dev/null 2>&1; then
+        comp="bzip2"
+        comp_ext="nar.bz2"
+      else
+        exit 0
+      fi
+      ;;
+    *)
+      exit 0
+      ;;
+  esac
 
   # Resolve auth token: CI token file first, else smoothpeer host OIDC broker socket.
   token=""
@@ -129,23 +146,40 @@
           ((.narSize // 0) | tostring),
           (.deriver // ""),
           ((.references // []) | map(sub("^/nix/store/"; "")) | join(" "))
-        ] | @tsv
+        ] | .[]
     ' 2>/dev/null)"; then
       exit 0
     fi
 
-    tab="$(printf '\t')"
-    IFS="$tab" read -r nar_hash nar_size deriver refs_raw <<EOF
+    nar_hash=""
+    nar_size=""
+    deriver=""
+    refs_raw=""
+    {
+      IFS= read -r nar_hash || true
+      IFS= read -r nar_size || true
+      IFS= read -r deriver || true
+      IFS= read -r refs_raw || true
+    } <<EOF
 $parsed
 EOF
     if [ -z "$nar_hash" ] || [ -z "$nar_size" ] || [ "$nar_size" = "0" ]; then
       exit 0
     fi
 
-    # Convert SRI narHash (sha256-...) to Nix base32 format (sha256:...) if needed.
+    # Convert SRI narHash (sha256-...) to Nix base32 format (sha256:<nix32>) if needed.
     case "$nar_hash" in
+      sha256:*) ;;
       sha256-*)
-        nar_hash="$(nix hash convert --hash-algo sha256 --to nix32 "$nar_hash" 2>/dev/null || echo "$nar_hash")"
+        nar_hash_conv="$(nix hash convert --hash-algo sha256 --to nix32 "$nar_hash" 2>/dev/null || true)"
+        case "$nar_hash_conv" in
+          sha256:*) nar_hash="$nar_hash_conv" ;;
+          "") exit 0 ;;
+          *) nar_hash="sha256:${nar_hash_conv}" ;;
+        esac
+        ;;
+      *)
+        nar_hash="sha256:${nar_hash}"
         ;;
     esac
 
@@ -162,17 +196,18 @@ EOF
       exit 0
     fi
     if [ "$comp" = "zstd" ]; then
-      if ! zstd -T0 -3 -q -o "$tmp_nar" "$tmp_raw" 2>/dev/null; then
+      if ! zstd -T0 -3 -q -c <"$tmp_raw" >"$tmp_nar" 2>/dev/null; then
         exit 0
       fi
     else
-      if ! bzip2 -c "$tmp_raw" >"$tmp_nar" 2>/dev/null; then
+      if ! bzip2 -c <"$tmp_raw" >"$tmp_nar" 2>/dev/null; then
         exit 0
       fi
     fi
 
     file_size="$(wc -c < "$tmp_nar" 2>/dev/null | tr -d ' ' || true)"
-    file_hash="$(nix hash file --type sha256 --base32 "$tmp_nar" 2>/dev/null || true)"
+    file_hash_raw="$(nix hash file --type sha256 --base32 "$tmp_nar" 2>/dev/null || true)"
+    file_hash="${file_hash_raw#sha256:}"
     if [ -z "$file_hash" ] || [ -z "$file_size" ] || [ "$file_size" = "0" ]; then
       exit 0
     fi
