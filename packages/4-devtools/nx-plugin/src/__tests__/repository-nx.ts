@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { publishFixtureSocketDirectory, retireFixtureSocketDirectory } from '../testing.js';
 import { nxFixtureRoot } from './fixture-nx-env.js';
@@ -11,26 +12,34 @@ export const REPOSITORY = fileURLToPath(new URL('../../../../..', import.meta.ur
 const VALIDATION_PRELOAD = fileURLToPath(import.meta.resolve('@smoothbricks/validation/bun/preload'));
 
 /**
- * What `script` (an ES module body, run by `bun -e` at the repository root) writes to stdout, run in this repository's own
- * Nx workspace as Nx builds it with this plugin: daemonless, in a child that exits when the script ends. Installed
- * plugins run in-process; source plugins use owned restartable workers. Workspace data and sockets belong to the fixture,
- * so it neither starts a daemon nor writes the checkout's graph cache.
+ * What `script` (an ES module body, run by `bun -e` at `workspaceRoot`, defaulting to the repository root) writes to
+ * stdout, run in an Nx workspace as Nx builds it with this plugin: daemonless, in a child that exits when the script
+ * ends. Installed plugins run in-process; source plugins use owned restartable workers. Workspace data, cache, native
+ * file cache and sockets belong to the fixture, so it neither starts a daemon nor writes the checkout's graph cache.
  * Each call costs a child process.
  */
-export async function runInRepositoryNx(script: string): Promise<string> {
+export async function runInRepositoryNx(script: string, workspaceRoot: string = REPOSITORY): Promise<string> {
   const data = await nxFixtureRoot('repository-nx-');
   try {
-    const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('NX_')));
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !key.startsWith('NX_') && !key.startsWith('MBX_')),
+    );
     const run = spawnSync(process.execPath, ['--preload', VALIDATION_PRELOAD, '-e', script], {
-      cwd: REPOSITORY,
+      cwd: workspaceRoot,
       encoding: 'utf8',
       maxBuffer: 256 * 1024 * 1024,
       env: {
         ...env,
+        FORCE_COLOR: 'true',
+        NO_COLOR: '1',
         NX_DAEMON: 'false',
+        NX_USE_LOCAL: 'true',
+        NX_WORKSPACE_ROOT_PATH: workspaceRoot,
         NX_ISOLATE_PLUGINS: 'false',
         NX_CACHE_PROJECT_GRAPH: 'false',
         NX_WORKSPACE_DATA_DIRECTORY: data,
+        NX_CACHE_DIRECTORY: join(data, 'cache'),
+        NX_NATIVE_FILE_CACHE_DIRECTORY: join(data, 'native-file-cache'),
         NX_SOCKET_DIR: await publishFixtureSocketDirectory(data),
       },
     });
