@@ -59,8 +59,8 @@ export {
   type NativeTestOptions,
   type ShellBoundedExecOptions,
 } from './executors/bounded-exec/schema.js';
-export { type ScriptcNativeFfi, type ScriptcNativeOptions } from './executors/scriptc-native/schema.js';
-export { type TypeScriptEmitOptions } from './executors/typescript-emit/schema.js';
+export type { ScriptcNativeFfi, ScriptcNativeOptions } from './executors/scriptc-native/schema.js';
+export type { TypeScriptEmitOptions } from './executors/typescript-emit/schema.js';
 export {
   carriesGoToolchain,
   GO_TOOLCHAIN_NAMED_INPUT,
@@ -669,6 +669,7 @@ export interface DeclaredTargetOptionFacts {
   readonly tsConfig?: string;
   readonly env?: Readonly<Record<string, string>>;
   readonly hasNativeTest?: boolean;
+  readonly nativeTest?: NativeTestOptions;
   readonly hasIdleTimeout?: boolean;
   readonly hasNapiDebugEnv?: boolean;
 }

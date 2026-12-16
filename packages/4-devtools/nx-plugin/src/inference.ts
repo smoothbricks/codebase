@@ -72,6 +72,7 @@ import {
   type NamedInputsMap,
   type NapiPlatform,
   type NativeBoundedExecOptions,
+  type NativeTestOptions,
   NEXTEST_REPO_CONFIG_PATH,
   OXLINT_CONFIG_FILES,
   type PackageExportsValue,
@@ -1003,6 +1004,30 @@ export function discoverTtscHostPlanFromFs(
 }
 
 /**
+ * Exact emitted JS runtime closure loaded by `node .../smoo-nx-prepare-ttsc-hosts.js` in a
+ * workspace that owns `@smoothbricks/nx-plugin`. Keying this exact set (rather than all of
+ * `dist/**`) guarantees any change to the launcher or its imported helpers invalidates
+ * `ttsc-plugin-hosts` while unrelated executor/plugin edits remain cache hits.
+ */
+export const TTSC_PREPARE_HOST_OUTPUT_GLOBS: readonly string[] = [
+  '**/dist/bin/smoo-nx-prepare-ttsc-hosts.js',
+  '**/dist/ttsc-host-node.js',
+  '**/dist/inference.js',
+  '**/dist/model.js',
+  '**/dist/cross-check-policy.js',
+  '**/dist/cargo-fetched-input.js',
+  '**/dist/cargo-toolchain-policy.js',
+  '**/dist/go-toolchain-policy.js',
+  '**/dist/platform-targets.js',
+  '**/dist/runtime-input.js',
+  '**/dist/test-backstop.js',
+  '**/dist/executors/all-verdicts/schema.js',
+  '**/dist/executors/bounded-exec/schema.js',
+  '**/dist/runner-sizing.js',
+  '**/dist/sizing-kernel.js',
+];
+
+/**
  * Pure inference of the cached `ttsc-plugin-hosts` producer target.
  */
 export function inferTtscPluginHostsTarget(facts: TtscHostInferenceFacts): InferredTargetConfig {
@@ -1025,7 +1050,10 @@ export function inferTtscPluginHostsTarget(facts: TtscHostInferenceFacts): Infer
       ...(facts.hasBunToolchainNamedInput || facts.projectRoot !== '.' ? [facts.projectBunLockInput] : []),
       ...(facts.pluginInstalled
         ? [{ externalDependencies: [PLUGIN_PACKAGE] }]
-        : [{ dependentTasksOutputFiles: '**/dist/**/*.js', transitive: true }]),
+        : TTSC_PREPARE_HOST_OUTPUT_GLOBS.map((glob) => ({
+            dependentTasksOutputFiles: glob,
+            transitive: true as const,
+          }))),
     ],
     outputs: ['{projectRoot}/.cache/ttsc-plugin-hosts/plugins/*/plugin'],
     ...(facts.pluginDependsOn.length > 0 ? { dependsOn: [...facts.pluginDependsOn] } : {}),
@@ -1564,8 +1592,9 @@ function describeCargoPackageSelection(selection: CargoPackageSelection): string
 /**
  * Pure merge pass for declared `bounded-exec` targets carrying `options.nativeTest`, preserving
  * compatible inferred options (`cwd`, `parallelism`, bounds, `env`), refusing package-selection
- * changes that would leave an inferred runner's Cargo closure stale, and falling back to Cargo
- * closure + nextest config inputs when no inputs were inferred.
+ * or Cargo-workspace `cwd` changes (whether base or configuration-level, and whether `executor`
+ * is explicit or inherited) that would leave an inferred runner's Cargo closure stale, and
+ * falling back to Cargo closure + nextest config inputs when no inputs were inferred.
  */
 export function applyDeclaredNativeTestTargets(
   targets: Record<string, InferredTargetConfig>,
@@ -1573,28 +1602,65 @@ export function applyDeclaredNativeTestTargets(
   projectRoot: string,
   cargoWorkspaceProjectRoot: string | null,
   pluginNextestConfigInput?: TaskInputSpec,
+  resolveCwd: (rawCwd: string, targetName: string) => string = (rawCwd) => rawCwd,
 ): void {
   for (const [name, declared] of Object.entries(declaredTargets)) {
-    if (declared.executor !== BOUNDED_EXEC_EXECUTOR || declared.nativeTestOptions === undefined) continue;
     const existingTarget = targets[name];
+    const effectiveExecutor = declared.executor ?? existingTarget?.executor;
+    if (effectiveExecutor !== BOUNDED_EXEC_EXECUTOR) continue;
     const inferredNativeTest =
       existingTarget?.options !== undefined &&
       'nativeTest' in existingTarget.options &&
       existingTarget.options.nativeTest !== undefined
         ? existingTarget.options.nativeTest
         : undefined;
+    const inferredCwd =
+      existingTarget?.options !== undefined &&
+      'cwd' in existingTarget.options &&
+      typeof existingTarget.options.cwd === 'string'
+        ? posixNormalize(existingTarget.options.cwd)
+        : undefined;
     if (inferredNativeTest !== undefined) {
       const inferredSelection = extractCargoPackageSelection(inferredNativeTest.cargoArgs);
-      const declaredSelection = extractCargoPackageSelection(declared.nativeTestOptions.nativeTest.cargoArgs);
-      if (!sameCargoPackageSelection(inferredSelection, declaredSelection)) {
-        throw new Error(
-          `${projectRoot}: target "${name}" overrides options.nativeTest.cargoArgs package selection ` +
-            `(${describeCargoPackageSelection(declaredSelection)}) in a way that diverges from the inferred ` +
-            `runner's Cargo closure (${describeCargoPackageSelection(inferredSelection)}); keep the inferred ` +
-            'package selection or declare a separate custom target name so cache inputs and lock scopes stay sound',
-        );
+      const validateOverride = (
+        location: string,
+        overrideNativeTest: NativeTestOptions | undefined,
+        overrideCwd: string | undefined,
+      ): void => {
+        if (overrideNativeTest !== undefined) {
+          const declaredSelection = extractCargoPackageSelection(overrideNativeTest.cargoArgs);
+          if (!sameCargoPackageSelection(inferredSelection, declaredSelection)) {
+            throw new Error(
+              `${projectRoot}: target "${name}" (${location}) overrides nativeTest.cargoArgs package selection ` +
+                `(${describeCargoPackageSelection(declaredSelection)}) in a way that diverges from the inferred ` +
+                `runner's Cargo closure (${describeCargoPackageSelection(inferredSelection)}); keep the inferred ` +
+                'package selection or declare a separate custom target name so cache inputs and lock scopes stay sound',
+            );
+          }
+        }
+        if (overrideCwd !== undefined && inferredCwd !== undefined) {
+          const resolvedOverrideCwd = posixNormalize(resolveCwd(overrideCwd, name) || '.');
+          if (resolvedOverrideCwd !== inferredCwd) {
+            throw new Error(
+              `${projectRoot}: target "${name}" (${location}) overrides cwd to "${resolvedOverrideCwd}", which ` +
+                `diverges from the inferred Cargo runner workspace "${inferredCwd}"; keep the inferred cwd or ` +
+                'declare a separate custom target name so cache inputs and lock scopes stay sound',
+            );
+          }
+        }
+      };
+      validateOverride(
+        'options',
+        declared.nativeTestOptions?.nativeTest ?? declared.options?.nativeTest,
+        declared.nativeTestOptions?.cwd ?? declared.options?.cwd,
+      );
+      if (declared.configurations !== undefined) {
+        for (const [cfgName, cfgFacts] of Object.entries(declared.configurations)) {
+          validateOverride(`configurations.${cfgName}`, cfgFacts.nativeTest, cfgFacts.cwd);
+        }
       }
     }
+    if (declared.nativeTestOptions === undefined) continue;
     targets[name] ??= {};
     const target = targets[name];
     target.executor = BOUNDED_EXEC_EXECUTOR;
@@ -1996,6 +2062,7 @@ export function finalizeProjectInference(facts: FinalizeProjectInferenceFacts): 
     facts.projectRoot,
     facts.cargoWorkspaceProjectRoot ?? null,
     facts.pluginNextestConfigInput,
+    facts.cargo.resolveLockDirectory,
   );
 
   wireProcinfoAddonConsumers(

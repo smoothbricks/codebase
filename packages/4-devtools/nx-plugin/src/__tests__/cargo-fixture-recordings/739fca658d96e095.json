@@ -20,6 +20,9 @@
             "targets": [
               {
                 "src_path": "<WORKSPACE_ROOT>/crates/a/src/lib.rs"
+              },
+              {
+                "src_path": "<WORKSPACE_ROOT>/crates/a/build.rs"
               }
             ],
             "governing_manifest_path": "<WORKSPACE_ROOT>/Cargo.toml"

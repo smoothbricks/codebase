@@ -403,15 +403,80 @@ export interface CargoPackageTestInputsOptions {
  * content, not by time: a Rust source's include scan by Nx's hash of it
  * (`compiledInFiles`), so a recomputation reads only the sources that changed.
  */
+export interface IndexedDirectoryChildren {
+  readonly directFiles: readonly string[];
+  readonly childDirs: readonly string[];
+}
+
 export interface CargoInputsCache {
   readonly manifests: Map<string, Promise<TomlTable>>;
   readonly nestedCrateDirs: Map<string, string[]>;
   readonly compiledInFiles: Map<string, CompiledCargoInput[]>;
   readonly results: Map<string, Promise<string[]>>;
+  readonly indexedChildrenByDir: WeakMap<CargoSourceIndex, Map<string, IndexedDirectoryChildren>>;
 }
 
 export function createCargoInputsCache(): CargoInputsCache {
-  return { manifests: new Map(), nestedCrateDirs: new Map(), compiledInFiles: new Map(), results: new Map() };
+  return {
+    manifests: new Map(),
+    nestedCrateDirs: new Map(),
+    compiledInFiles: new Map(),
+    results: new Map(),
+    indexedChildrenByDir: new WeakMap(),
+  };
+}
+
+function buildIndexedChildrenMap(nxRoot: string, sources: CargoSourceIndex): Map<string, IndexedDirectoryChildren> {
+  const mutable = new Map<string, { directFiles: Set<string>; childDirs: Set<string> }>();
+  const ensure = (dir: string): { directFiles: Set<string>; childDirs: Set<string> } => {
+    let entry = mutable.get(dir);
+    if (entry === undefined) {
+      entry = { directFiles: new Set(), childDirs: new Set() };
+      mutable.set(dir, entry);
+    }
+    return entry;
+  };
+  const recordPath = (absPath: string, isDir: boolean): void => {
+    const rel = relative(nxRoot, absPath);
+    if (rel === '' || isOutsideRoot(rel)) return;
+    const segments = rel.split(sep);
+    if (segments.some((seg) => NESTED_CRATE_SKIPPED.has(seg))) return;
+    let parent = nxRoot;
+    for (let i = 0; i < segments.length; i += 1) {
+      const segment = segments[i];
+      if (segment === undefined || segment === '') continue;
+      const isLast = i === segments.length - 1;
+      if (isLast && !isDir) {
+        ensure(parent).directFiles.add(segment);
+      } else {
+        ensure(parent).childDirs.add(segment);
+        parent = join(parent, segment);
+      }
+    }
+  };
+  if (sources.allFiles !== undefined) {
+    for (const relFile of sources.allFiles) {
+      recordPath(join(nxRoot, relFile), false);
+    }
+  } else {
+    for (const manifest of sources.manifests) {
+      recordPath(join(nxRoot, manifest), false);
+    }
+    for (const rustFile of sources.rustSources.keys()) {
+      recordPath(rustFile, false);
+    }
+  }
+  for (const pkgDir of sources.packageDirectories) {
+    recordPath(pkgDir, true);
+  }
+  const finalized = new Map<string, IndexedDirectoryChildren>();
+  for (const [dir, entry] of mutable) {
+    finalized.set(dir, {
+      directFiles: [...entry.directFiles].sort(),
+      childDirs: [...entry.childDirs].sort(),
+    });
+  }
+  return finalized;
 }
 
 /** A producer output a Cargo target hashes: the files one producer edge writes under one closure file set. */
@@ -556,25 +621,37 @@ async function deriveCargoPackagesTestInputs(
   const exclusions = new Set<string>();
   const sortedDirs = [...dirs].sort();
   // Pass 1: add selected crate globs and scan compiled-in reads across ALL selected crates
-  // BEFORE computing exclusions, so a file referenced by a deeper selected crate (e.g.
-  // `A/B/C/src/lib.rs` reading `A/B/schema.txt`) is known before excluding unselected `A/B`.
+  // BEFORE computing exclusions, separating file protection (every concrete read of selected
+  // crates, including in-tree reads that cross into an unselected nested crate) from whether
+  // an extra positive glob outside `absoluteDir` is needed.
+  const protectedFiles = new Set<string>();
+  const addProtected = (candidate: string): void => {
+    if (!isOutsideRoot(relative(nxRoot, candidate))) {
+      protectedFiles.add(candidate);
+    }
+  };
+  for (const pkg of cargo.local) {
+    if (!closure.has(pkg.id)) continue;
+    for (const source of [...pkg.sources, pkg.governingManifest]) {
+      addProtected(source);
+    }
+  }
   for (const dir of sortedDirs) {
     const absoluteDir = resolve(cargoRoot, dir);
     // Cargo packages can compile include_bytes!, headers, schemas and build.rs,
     // not only Rust sources. Nested packages are separate source owners.
     inputs.add(`${inputPath(absoluteDir)}/**/*`);
     // `include_str!("../../../skills/SKILL.md")` compiles a file the package's own
-    // fileset does not reach; a target that does not hash it serves a binary
-    // built from the file's old bytes.
+    // fileset does not reach; `include_str!("../b/schema.txt")` compiles a file inside
+    // a nested unselected crate. Protect EVERY concrete read from exclusion, and add
+    // extra positive globs for reads outside `absoluteDir`.
     for (const { file } of compiledInFiles(absoluteDir, sources, cache.compiledInFiles)) {
+      addProtected(file);
       if (isOutsideRoot(relative(absoluteDir, file))) declaredSources.add(file);
     }
   }
-  const protectedFiles = new Set<string>();
   for (const candidate of [...declaredSources, ...(preservedFiles ?? [])]) {
-    if (!isOutsideRoot(relative(nxRoot, candidate))) {
-      protectedFiles.add(candidate);
-    }
+    addProtected(candidate);
   }
   const hasSelectedDescendant = (relDir: string): boolean => {
     const prefix = relDir === '.' ? '' : `${relDir}/`;
@@ -593,45 +670,14 @@ async function deriveCargoPackagesTestInputs(
     }
     return false;
   };
-  const indexedChildrenOf = (
-    absoluteSubtree: string,
-  ): { readonly directFiles: string[]; readonly childDirs: string[] } => {
-    const directFiles = new Set<string>();
-    const childDirs = new Set<string>();
-    const subtreePrefix = `${absoluteSubtree}${sep}`;
-    const recordAbsolute = (absPath: string, isDir: boolean): void => {
-      if (!absPath.startsWith(subtreePrefix)) return;
-      const rest = absPath.slice(subtreePrefix.length);
-      const slash = rest.indexOf(sep);
-      if (slash === -1) {
-        if (NESTED_CRATE_SKIPPED.has(rest)) return;
-        if (isDir) childDirs.add(rest);
-        else directFiles.add(rest);
-      } else {
-        const firstSeg = rest.slice(0, slash);
-        if (!NESTED_CRATE_SKIPPED.has(firstSeg)) childDirs.add(firstSeg);
-      }
-    };
-    if (sources.allFiles !== undefined) {
-      for (const relFile of sources.allFiles) {
-        recordAbsolute(join(nxRoot, relFile), false);
-      }
-    } else {
-      for (const manifest of sources.manifests) {
-        recordAbsolute(join(nxRoot, manifest), false);
-      }
-      for (const rustFile of sources.rustSources.keys()) {
-        recordAbsolute(rustFile, false);
-      }
-    }
-    for (const pkgDir of sources.packageDirectories) {
-      recordAbsolute(pkgDir, true);
-    }
-    return {
-      directFiles: [...directFiles].sort(),
-      childDirs: [...childDirs].sort(),
-    };
-  };
+  let childrenMap = cache.indexedChildrenByDir.get(sources);
+  if (childrenMap === undefined) {
+    childrenMap = buildIndexedChildrenMap(nxRoot, sources);
+    cache.indexedChildrenByDir.set(sources, childrenMap);
+  }
+  const emptyChildren: IndexedDirectoryChildren = { directFiles: [], childDirs: [] };
+  const indexedChildrenOf = (absoluteSubtree: string): IndexedDirectoryChildren =>
+    childrenMap.get(absoluteSubtree) ?? emptyChildren;
   const excludeUnselectedSubtree = (absoluteSubtree: string, relSubtree: string): void => {
     if (!hasProtectedDescendant(absoluteSubtree, relSubtree)) {
       exclusions.add(`!${inputPath(absoluteSubtree)}/**`);

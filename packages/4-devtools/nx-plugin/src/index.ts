@@ -366,6 +366,7 @@ function extractDeclaredOptionFacts(rawOpt: unknown): DeclaredTargetOptionFacts 
   const tsConfig = isRawOptionTsConfigHolder(rawOpt) ? rawOpt.tsConfig : undefined;
   const env = isRawOptionEnvHolder(rawOpt) ? { ...rawOpt.env } : undefined;
   const hasNativeTest = isRawOptionNativeTestHolder(rawOpt);
+  const nativeTest = hasNativeTest ? rawOpt.nativeTest : undefined;
   const hasIdleTimeout = isRawOptionIdleTimeoutHolder(rawOpt);
   const hasNapiDebugEnv = isRawOptionNapiDebugHolder(rawOpt);
   return {
@@ -376,6 +377,7 @@ function extractDeclaredOptionFacts(rawOpt: unknown): DeclaredTargetOptionFacts 
     ...(tsConfig !== undefined ? { tsConfig } : {}),
     ...(env !== undefined ? { env } : {}),
     ...(hasNativeTest ? { hasNativeTest: true } : {}),
+    ...(nativeTest !== undefined ? { nativeTest } : {}),
     ...(hasIdleTimeout ? { hasIdleTimeout: true } : {}),
     ...(hasNapiDebugEnv ? { hasNapiDebugEnv: true } : {}),
   };
@@ -3052,7 +3054,7 @@ function buildCargoWorkspaceReadPlan(
     const cargoWorkspaceRoot = workspace.projectRoot;
     const allMemberDirs = workspace.packages.map((plan) => plan.package.dir);
     const workspaceManifests = workspace.closureSource.cargo.local.map((pkg) => pkg.manifest);
-    const workspaceInputs =
+    let workspaceInputs =
       allMemberDirs.length > 0
         ? await cargoPackagesTestInputs({
             workspaceRoot,
@@ -3064,8 +3066,26 @@ function buildCargoWorkspaceReadPlan(
             preservedFiles: workspaceManifests,
           })
         : [];
-    const closureInputs = workspaceInputs.length > 0 ? workspaceInputs : [...CARGO_INPUTS];
-    const workspaceGenerated = workspace.generatedInputs.forLeaf(closureInputs, cargoWorkspaceRoot);
+    let closureInputs = workspaceInputs.length > 0 ? workspaceInputs : [...CARGO_INPUTS];
+    let workspaceGenerated = workspace.generatedInputs.forLeaf(closureInputs, cargoWorkspaceRoot);
+    const workspaceGeneratedFiles = workspaceGenerated.inputs.flatMap((input) =>
+      typeof input === 'string' && input.startsWith('{workspaceRoot}/')
+        ? [join(workspace.closureSource.root, input.slice('{workspaceRoot}/'.length))]
+        : [],
+    );
+    if (allMemberDirs.length > 0 && workspaceGeneratedFiles.length > 0) {
+      workspaceInputs = await cargoPackagesTestInputs({
+        workspaceRoot,
+        absoluteProjectRoot: join(workspaceRoot, cargoWorkspaceRoot),
+        memberDirs: allMemberDirs,
+        cache: workspace.inputsCache,
+        cargo: workspace.closureSource.cargo,
+        sources: workspace.closureSource.sources,
+        preservedFiles: [...workspaceManifests, ...workspaceGeneratedFiles],
+      });
+      closureInputs = workspaceInputs.length > 0 ? workspaceInputs : [...CARGO_INPUTS];
+      workspaceGenerated = workspace.generatedInputs.forLeaf(closureInputs, cargoWorkspaceRoot);
+    }
     const workspaceCargoReads: CargoTestReadSpec = {
       inputs: [
         ...closureInputs,
@@ -3161,7 +3181,7 @@ async function cargoTestRunnerInputs(
 ): Promise<CargoTestReadSpec> {
   const inputRoot = posix.join('{workspaceRoot}', workspace.projectRoot);
   const workspaceManifests = workspace.closureSource.cargo.local.map((pkg) => pkg.manifest);
-  const sourcesRead = await cargoPackagesTestInputs({
+  let sourcesRead = await cargoPackagesTestInputs({
     workspaceRoot,
     absoluteProjectRoot: join(workspaceRoot, workspace.projectRoot),
     memberDirs,
@@ -3170,6 +3190,27 @@ async function cargoTestRunnerInputs(
     sources: workspace.closureSource.sources,
     preservedFiles: workspaceManifests,
   });
+  let generated = workspace.generatedInputs.forLeaf(sourcesRead, workspace.projectRoot);
+  // Protect any declared build-script read files (e.g. a build.rs reading a file inside
+  // an unselected nested crate) BEFORE emitting final exclusions so negative globs never
+  // suppress them or mask matching producer outputs.
+  const generatedReadFiles = generated.inputs.flatMap((input) =>
+    typeof input === 'string' && input.startsWith('{workspaceRoot}/')
+      ? [join(workspace.closureSource.root, input.slice('{workspaceRoot}/'.length))]
+      : [],
+  );
+  if (generatedReadFiles.length > 0) {
+    sourcesRead = await cargoPackagesTestInputs({
+      workspaceRoot,
+      absoluteProjectRoot: join(workspaceRoot, workspace.projectRoot),
+      memberDirs,
+      cache: workspace.inputsCache,
+      cargo: workspace.closureSource.cargo,
+      sources: workspace.closureSource.sources,
+      preservedFiles: [...workspaceManifests, ...generatedReadFiles],
+    });
+    generated = workspace.generatedInputs.forLeaf(sourcesRead, workspace.projectRoot);
+  }
   // With workspace feature unification a sibling manifest can change this selection's features. Keep those
   // manifests in the key, not unrelated sibling sources.
   const manifests: string[] = [];
@@ -3185,7 +3226,6 @@ async function cargoTestRunnerInputs(
   if (external.size > 0) {
     requireExternalRustCratesInput(workspaceRoot, posix.join(workspace.projectRoot, 'Cargo.toml'), external);
   }
-  const generated = workspace.generatedInputs.forLeaf(sourcesRead, workspace.projectRoot);
   const inputs: TaskInputSpec[] = [
     ...new Set([
       ...sourcesRead,
