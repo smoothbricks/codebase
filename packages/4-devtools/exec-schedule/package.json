@@ -36,6 +36,18 @@
       "import": "./dist/pool-kernel.js",
       "default": "./dist/pool-kernel.js"
     },
+    "./flight-kernel": {
+      "scriptc": "./src/flight-kernel.ts",
+      "types": "./dist/flight-kernel.d.ts",
+      "import": "./dist/flight-kernel.js",
+      "default": "./dist/flight-kernel.js"
+    },
+    "./retirement-kernel": {
+      "scriptc": "./src/retirement-kernel.ts",
+      "types": "./dist/retirement-kernel.d.ts",
+      "import": "./dist/retirement-kernel.js",
+      "default": "./dist/retirement-kernel.js"
+    },
     "./admission": {
       "scriptc": "./src/admission.ts",
       "types": "./dist/admission.d.ts",

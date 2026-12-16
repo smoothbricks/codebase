@@ -29,6 +29,7 @@ import {
   stepBounds,
   UNARMED,
 } from './bounds.js';
+import * as flightKernel from './flight-kernel.js';
 import { parseLinuxPhysicalCores, physicalCores } from './host-cores.js';
 import {
   type FileRead,
@@ -44,6 +45,7 @@ import {
 } from './host-memory-linux.js';
 import { killedFromOutside } from './memory-retry.js';
 import * as poolKernel from './pool-kernel.js';
+import * as retirementKernel from './retirement-kernel.js';
 import { runnerDemand, sizeRunner } from './runner-sizing.js';
 import * as sizingKernel from './sizing-kernel.js';
 import { admitStaging } from './staging-gate.js';
@@ -53,14 +55,25 @@ const GiB = 1024 ** 3;
 const TiB = 1024 ** 4;
 
 describe('disjoint proven kernels', () => {
-  it('exports disjoint proven laws for sizing-kernel and pool-kernel', () => {
-    const sizing = new Set(sizingKernel.BEND_PROVEN_LAWS);
-    const pool = new Set(poolKernel.BEND_PROVEN_LAWS);
-    expect(sizing.size).toBe(17);
-    expect(pool.size).toBe(33);
-    for (const law of sizing) {
-      expect(pool.has(law)).toBe(false);
+  it('exports disjoint proven laws for sizing-kernel, pool-kernel, flight-kernel, and retirement-kernel', () => {
+    const sets = [
+      { name: 'sizing', laws: new Set(sizingKernel.BEND_PROVEN_LAWS), expected: 17 },
+      { name: 'pool', laws: new Set(poolKernel.BEND_PROVEN_LAWS), expected: 33 },
+      { name: 'flight', laws: new Set(flightKernel.BEND_PROVEN_LAWS), expected: 10 },
+      { name: 'retirement', laws: new Set(retirementKernel.BEND_PROVEN_LAWS), expected: 8 },
+    ];
+    for (const { laws, expected } of sets) {
+      expect(laws.size).toBe(expected);
     }
+    for (let i = 0; i < sets.length; i++) {
+      for (let j = i + 1; j < sets.length; j++) {
+        for (const law of sets[i]?.laws ?? []) {
+          expect(sets[j]?.laws.has(law)).toBe(false);
+        }
+      }
+    }
+    expect(flightKernel.BEND_NEGATIVE_CHECKS).toHaveLength(10);
+    expect(retirementKernel.BEND_NEGATIVE_CHECKS).toHaveLength(8);
   });
 });
 
@@ -988,5 +1001,194 @@ describe('KiB APIs exact fit vs unrounded BigInt oracle and non-credible provena
       observations: [{ jobs: 4, peakBytes: 2 * GiB, source: 'tree', enforcedJobs: false }],
     });
     expect(est.basis).toBe('cold-rust');
+  });
+});
+
+describe('Bend2 proven singleflight_drain kernel (flight-kernel)', () => {
+  const allPhases: readonly flightKernel.FlightPhase[] = [
+    { $: 'FlightAbsent' },
+    { $: 'FlightRunning' },
+    { $: 'FlightSucceeded' },
+    { $: 'FlightFailed' },
+  ];
+
+  it('enforces singleflight join dispatch and closing rejection across all phases', () => {
+    for (const phase of allPhases) {
+      expect(flightKernel.flight_join_action(true, phase)).toEqual({ $: 'JoinRejectClosing' });
+    }
+    expect(flightKernel.flight_join_action(false, { $: 'FlightAbsent' })).toEqual({ $: 'JoinAsLeader' });
+    expect(flightKernel.flight_join_action(false, { $: 'FlightRunning' })).toEqual({ $: 'JoinAsFollower' });
+    expect(flightKernel.flight_join_action(false, { $: 'FlightSucceeded' })).toEqual({ $: 'JoinCacheHitReader' });
+    expect(flightKernel.flight_join_action(false, { $: 'FlightFailed' })).toEqual({ $: 'JoinCacheHitFailed' });
+  });
+
+  it('prevents directory deletion until shutdown, running flights, and active readers all drain cleanly', () => {
+    const running: flightKernel.PoolLifecycleState = {
+      $: 'PoolLifecycleState',
+      closing: false,
+      runningFlights: 1,
+      activeReaders: 0,
+    };
+    expect(flightKernel.pool_can_delete_dir(running)).toBe(false);
+
+    // Shutdown begins while flight is running: counts are preserved and dir cannot be deleted.
+    const closingRunning = flightKernel.pool_begin_shutdown(running);
+    expect(closingRunning).toEqual({
+      $: 'PoolLifecycleState',
+      closing: true,
+      runningFlights: 1,
+      activeReaders: 0,
+    });
+    expect(flightKernel.pool_can_delete_dir(closingRunning)).toBe(false);
+
+    // Leader completes with 2 followers: atomically reserves 3 reader leases BEFORE releasing runningFlights.
+    // Zero window where (runningFlights == 0, activeReaders == 0) while leader/followers copy!
+    const afterSuccess = flightKernel.flight_complete_step(closingRunning, true, 2);
+    expect(afterSuccess).toEqual({
+      $: 'PoolLifecycleState',
+      closing: true,
+      runningFlights: 0,
+      activeReaders: 3,
+    });
+    expect(flightKernel.pool_can_delete_dir(afterSuccess)).toBe(false);
+
+    // Releasing readers one by one enables deletion ONLY on the final release.
+    const r2 = flightKernel.flight_release_reader_step(afterSuccess);
+    expect(r2.activeReaders).toBe(2);
+    expect(flightKernel.pool_can_delete_dir(r2)).toBe(false);
+    const r1 = flightKernel.flight_release_reader_step(r2);
+    expect(r1.activeReaders).toBe(1);
+    expect(flightKernel.pool_can_delete_dir(r1)).toBe(false);
+    const r0 = flightKernel.flight_release_reader_step(r1);
+    expect(r0.activeReaders).toBe(0);
+    expect(flightKernel.pool_can_delete_dir(r0)).toBe(true);
+
+    // Extra release saturates safely at 0.
+    expect(flightKernel.flight_release_reader_step(r0)).toEqual(r0);
+
+    // Failed flight adds zero readers and enables deletion immediately when closing with no other work.
+    const afterFailure = flightKernel.flight_complete_step(closingRunning, false, 5);
+    expect(afterFailure).toEqual({
+      $: 'PoolLifecycleState',
+      closing: true,
+      runningFlights: 0,
+      activeReaders: 0,
+    });
+    expect(flightKernel.pool_can_delete_dir(afterFailure)).toBe(true);
+  });
+
+  it('holds all singleflight drain invariants across arbitrary state transitions', () => {
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.integer({ min: 0, max: 100 }),
+        fc.integer({ min: 0, max: 100 }),
+        fc.integer({ min: 0, max: 50 }),
+        (closing, runningFlights, activeReaders, followers) => {
+          const state: flightKernel.PoolLifecycleState = {
+            $: 'PoolLifecycleState',
+            closing,
+            runningFlights,
+            activeReaders,
+          };
+          expect(flightKernel.pool_can_delete_dir(state)).toBe(closing && runningFlights === 0 && activeReaders === 0);
+          const shut = flightKernel.pool_begin_shutdown(state);
+          expect(shut).toEqual({ $: 'PoolLifecycleState', closing: true, runningFlights, activeReaders });
+
+          const runningState: flightKernel.PoolLifecycleState = {
+            $: 'PoolLifecycleState',
+            closing,
+            runningFlights: runningFlights + 1,
+            activeReaders,
+          };
+          const ok = flightKernel.flight_complete_step(runningState, true, followers);
+          expect(ok.activeReaders).toBe(activeReaders + 1 + followers);
+          expect(flightKernel.pool_can_delete_dir(ok)).toBe(false);
+
+          const fail = flightKernel.flight_complete_step(runningState, false, followers);
+          expect(fail.activeReaders).toBe(activeReaders);
+          expect(fail.runningFlights).toBe(runningFlights);
+        },
+      ),
+      { seed: 20261218, numRuns: 200 },
+    );
+  });
+});
+
+describe('Bend2 proven owned_retirement kernel (retirement-kernel)', () => {
+  const allBirths: readonly retirementKernel.ParentBirthStatus[] = [
+    { $: 'BirthUnchanged' },
+    { $: 'BirthRecycled' },
+    { $: 'BirthDisappeared' },
+  ];
+  const allDecisions: readonly retirementKernel.ChildExpansionDecision[] = [
+    { $: 'AdmitChildren' },
+    { $: 'DiscardRecycled' },
+    { $: 'RecordUnresolvedGap' },
+  ];
+
+  it('enforces PID-birth fenced parent expansion across all status combinations', () => {
+    for (const postBirth of allBirths) {
+      for (const hasChildren of [false, true]) {
+        expect(retirementKernel.evaluate_parent_expansion(false, postBirth, hasChildren)).toEqual({
+          $: 'DiscardRecycled',
+        });
+      }
+    }
+    for (const preBirthOk of [false, true]) {
+      for (const hasChildren of [false, true]) {
+        expect(retirementKernel.evaluate_parent_expansion(preBirthOk, { $: 'BirthRecycled' }, hasChildren)).toEqual({
+          $: 'DiscardRecycled',
+        });
+      }
+    }
+    expect(retirementKernel.evaluate_parent_expansion(true, { $: 'BirthUnchanged' }, false)).toEqual({
+      $: 'AdmitChildren',
+    });
+    expect(retirementKernel.evaluate_parent_expansion(true, { $: 'BirthUnchanged' }, true)).toEqual({
+      $: 'AdmitChildren',
+    });
+    expect(retirementKernel.evaluate_parent_expansion(true, { $: 'BirthDisappeared' }, true)).toEqual({
+      $: 'RecordUnresolvedGap',
+    });
+    expect(retirementKernel.evaluate_parent_expansion(true, { $: 'BirthDisappeared' }, false)).toEqual({
+      $: 'DiscardRecycled',
+    });
+  });
+
+  it('keeps observation gaps strictly monotone and taints locks on any survivor or unproved gap', () => {
+    for (const decision of allDecisions) {
+      for (const probeFailed of [false, true]) {
+        expect(retirementKernel.merge_observation_gap(true, decision, probeFailed)).toBe(true);
+      }
+    }
+    expect(retirementKernel.merge_observation_gap(false, { $: 'AdmitChildren' }, false)).toBe(false);
+    expect(retirementKernel.merge_observation_gap(false, { $: 'DiscardRecycled' }, false)).toBe(false);
+    expect(retirementKernel.merge_observation_gap(false, { $: 'RecordUnresolvedGap' }, false)).toBe(true);
+    expect(retirementKernel.merge_observation_gap(false, { $: 'AdmitChildren' }, true)).toBe(true);
+
+    expect(retirementKernel.decide_lock_retirement(0, 0, false, false)).toEqual({ $: 'ClearOwner' });
+    expect(retirementKernel.decide_lock_retirement(0, 0, false, true)).toEqual({ $: 'ClearOwner' });
+    expect(retirementKernel.decide_lock_retirement(0, 0, true, true)).toEqual({ $: 'ClearOwner' });
+    expect(retirementKernel.decide_lock_retirement(0, 0, true, false)).toEqual({ $: 'TaintLocks' });
+    expect(retirementKernel.decide_lock_retirement(1, 0, false, true)).toEqual({ $: 'TaintLocks' });
+    expect(retirementKernel.decide_lock_retirement(0, 1, false, true)).toEqual({ $: 'TaintLocks' });
+  });
+
+  it('holds all ownership retirement invariants across arbitrary survivor counts and gap flags', () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 100 }),
+        fc.integer({ min: 0, max: 100 }),
+        fc.boolean(),
+        fc.boolean(),
+        (inGroup, outsideGroup, gap, proved) => {
+          const verdict = retirementKernel.decide_lock_retirement(inGroup, outsideGroup, gap, proved);
+          const shouldClear = inGroup === 0 && outsideGroup === 0 && (!gap || proved);
+          expect(verdict).toEqual(shouldClear ? { $: 'ClearOwner' } : { $: 'TaintLocks' });
+        },
+      ),
+      { seed: 20261219, numRuns: 200 },
+    );
   });
 });
