@@ -1075,6 +1075,7 @@
     "!src/**/*.test.ts",
     "!src/**/__tests__",
     "managed",
+    "runtime/darwin-libproc-shim.c",
     "runtime/nx-publish"
   ],
   "license": "MIT",

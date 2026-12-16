@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   type ChildExpansionDecision,
   decide_lock_retirement,
@@ -317,133 +318,232 @@ function readExecExit(
   return { status, stdout, stderr };
 }
 
-const DARWIN_PROBE_ENV = (): NodeJS.ProcessEnv => ({ ...process.env, LC_ALL: 'C', TZ: 'UTC' });
+const DARWIN_PROBE_ENV = (): NodeJS.ProcessEnv => ({
+  ...process.env,
+  COMMAND_MODE: 'unix2003',
+  LC_ALL: 'C',
+  TZ: 'UTC',
+});
 
-const DARWIN_LIBPROC_PATH = '/usr/lib/libproc.dylib';
 /** `PROC_PIDTBSDINFO` flavor for `proc_pidinfo`; `sizeof(struct proc_bsdinfo)` is 136 bytes on macOS LP64. */
 const PROC_PIDTBSDINFO = 3;
 const PROC_BSDINFO_BYTES = 136;
 const PROC_BSDINFO_START_SEC_OFFSET = 120;
 const PROC_BSDINFO_START_USEC_OFFSET = 128;
+const DARWIN_ESRCH = 3;
+const MAX_LIBPROC_PID_BUFFER_LEN = 0x0400_0000;
 
-function isProcessGone(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    const code = error instanceof Error && 'code' in error ? Reflect.get(error, 'code') : undefined;
-    return code === 'ESRCH';
-  }
+export interface DarwinLibprocListCall {
+  readonly count: number;
+  readonly errno: number;
 }
 
-function loadDarwinLibprocProbes(): DarwinScopedProbes | null {
-  let rawFfi: unknown;
-  try {
-    const req = createRequire(import.meta.url);
-    const bunFfi = 'bun:ffi';
-    rawFfi = req(bunFfi);
-  } catch {
-    return null;
-  }
-  if (typeof rawFfi !== 'object' || rawFfi === null) return null;
-  const dlopen: unknown = Reflect.get(rawFfi, 'dlopen');
-  const ptr: unknown = Reflect.get(rawFfi, 'ptr');
-  if (typeof dlopen !== 'function' || typeof ptr !== 'function') return null;
+export interface DarwinLibprocPidInfoCall {
+  readonly written: number;
+  readonly errno: number;
+}
 
-  let opened: unknown;
-  try {
-    opened = Reflect.apply(dlopen, rawFfi, [
-      DARWIN_LIBPROC_PATH,
-      {
-        proc_listchildpids: { args: ['i32', 'ptr', 'i32'], returns: 'i32' },
-        proc_listpgrppids: { args: ['i32', 'ptr', 'i32'], returns: 'i32' },
-        proc_pidinfo: { args: ['i32', 'i32', 'u64', 'ptr', 'i32'], returns: 'i32' },
-      },
-    ]);
-  } catch {
-    return null;
-  }
-  if (typeof opened !== 'object' || opened === null) return null;
-  const symbols: unknown = Reflect.get(opened, 'symbols');
-  if (typeof symbols !== 'object' || symbols === null) return null;
-  const listChild: unknown = Reflect.get(symbols, 'proc_listchildpids');
-  const listGroup: unknown = Reflect.get(symbols, 'proc_listpgrppids');
-  const pidInfo: unknown = Reflect.get(symbols, 'proc_pidinfo');
-  if (typeof listChild !== 'function' || typeof listGroup !== 'function' || typeof pidInfo !== 'function') {
-    return null;
-  }
+/**
+ * Low-level Darwin `libproc` syscall surface with atomic per-call `errno` capture, matching
+ * `@smoothbricks/procinfo`'s `listed_pids` and `bsd_info` contract 1:1.
+ */
+export interface DarwinLibprocApi {
+  readonly listGroup: (pgid: number, buf: Int32Array) => DarwinLibprocListCall;
+  readonly listChildren: (pid: number, buf: Int32Array) => DarwinLibprocListCall;
+  readonly pidBsdInfo: (pid: number, buf: Uint8Array) => DarwinLibprocPidInfoCall;
+}
 
-  let pidBuf = new Int32Array(256);
+/**
+ * Build strictly scoped Darwin probes on top of an atomic-`errno` `DarwinLibprocApi`:
+ * - `count <= 0` returns empty ONLY when `count === 0 && errno === 0` (so `EPERM` etc. NEVER masquerade as empty).
+ * - Rejects any returned PID `<= 0` with `malformed-proc-row`.
+ * - `startedUs` returns `{ kind: 'gone' }` ONLY when `proc_pidinfo` itself reports `errno === ESRCH (3)`.
+ * - `childPids` distinguishes gone vs childless ONLY after `count === 0 && errno === 0`, using `startedUs`'s own `ESRCH`.
+ */
+export function createDarwinLibprocProbes(api: DarwinLibprocApi): DarwinScopedProbes {
+  let pidBuf = new Int32Array(32);
   const bsdBuf = new Uint8Array(PROC_BSDINFO_BYTES);
   const bsdView = new DataView(bsdBuf.buffer, bsdBuf.byteOffset, bsdBuf.byteLength);
 
-  const readAddress = (view: ArrayBufferView): number | null => {
-    const addr: unknown = Reflect.apply(ptr, rawFfi, [view]);
-    return typeof addr === 'number' ? addr : null;
-  };
-
-  const listPids = (kind: 'child' | 'group', target: number): PidListProbeResult => {
-    const fn = kind === 'child' ? listChild : listGroup;
-    const label = kind === 'child' ? 'proc_listchildpids' : 'proc_listpgrppids';
+  const listPids = (kind: 'group' | 'child', target: number): PidListProbeResult => {
+    const label = kind === 'group' ? 'proc_listpgrppids' : 'proc_listchildpids';
     for (;;) {
-      const addr = readAddress(pidBuf);
-      if (addr === null) return { kind: 'error', reason: `bun:ffi ptr failed for ${label}` };
-      const count: unknown = Reflect.apply(fn, symbols, [target, addr, pidBuf.byteLength]);
-      if (typeof count !== 'number' || count < 0) {
-        return { kind: 'error', reason: `${label}(${target}) failed with ${String(count)}` };
+      const { count, errno } = kind === 'group' ? api.listGroup(target, pidBuf) : api.listChildren(target, pidBuf);
+      if (count <= 0) {
+        if (count === 0 && errno === 0) {
+          return { kind: 'ok', pids: [] };
+        }
+        return { kind: 'error', reason: `${label}(${target}) failed (count=${count}, errno=${errno})` };
       }
       if (count < pidBuf.length) {
-        return { kind: 'ok', pids: count === 0 ? [] : Array.from(pidBuf.subarray(0, count)) };
+        const pids = Array.from(pidBuf.subarray(0, count));
+        for (const pid of pids) {
+          if (!Number.isSafeInteger(pid) || pid <= 0) {
+            return {
+              kind: 'error',
+              reason: `malformed-proc-row: ${label}(${target}) returned invalid pid ${String(pid)}`,
+            };
+          }
+        }
+        return { kind: 'ok', pids };
       }
-      pidBuf = new Int32Array(pidBuf.length * 2);
+      const nextLen = pidBuf.length * 2;
+      if (nextLen > MAX_LIBPROC_PID_BUFFER_LEN) {
+        return { kind: 'error', reason: `${label}(${target}) buffer overflowed` };
+      }
+      pidBuf = new Int32Array(nextLen);
     }
+  };
+
+  const startedUs = (pid: number): BirthProbeResult => {
+    bsdBuf.fill(0);
+    const { written, errno } = api.pidBsdInfo(pid, bsdBuf);
+    if (written === PROC_BSDINFO_BYTES) {
+      const sec = bsdView.getBigUint64(PROC_BSDINFO_START_SEC_OFFSET, true);
+      const usec = bsdView.getBigUint64(PROC_BSDINFO_START_USEC_OFFSET, true);
+      const birthUs = Number(sec * 1_000_000n + usec);
+      if (!Number.isSafeInteger(birthUs) || birthUs < 0) {
+        return { kind: 'error', reason: `malformed-proc-row: out-of-range libproc start time for pid ${pid}` };
+      }
+      return { kind: 'ok', birthUs, precision: 'us' };
+    }
+    if (written > 0) {
+      return {
+        kind: 'error',
+        reason: `malformed-proc-row: proc_pidinfo(${pid}) returned ${written} bytes, expected ${PROC_BSDINFO_BYTES}`,
+      };
+    }
+    if (errno === DARWIN_ESRCH) {
+      return { kind: 'gone' };
+    }
+    return { kind: 'error', reason: `proc_pidinfo(${pid}) failed (written=${written}, errno=${errno})` };
   };
 
   return {
     groupPids: (pgid: number): PidListProbeResult => listPids('group', pgid),
     childPids: (pid: number): PidListProbeResult => {
       const res = listPids('child', pid);
-      if (res.kind === 'ok' && res.pids.length === 0 && isProcessGone(pid)) {
-        return { kind: 'gone' };
-      }
-      return res;
+      if (res.kind !== 'ok' || res.pids.length > 0) return res;
+      const birth = startedUs(pid);
+      if (birth.kind === 'gone') return { kind: 'gone' };
+      if (birth.kind === 'error') return birth;
+      return { kind: 'ok', pids: [] };
     },
-    startedUs: (pid: number): BirthProbeResult => {
-      const addr = readAddress(bsdBuf);
-      if (addr === null) return { kind: 'error', reason: `bun:ffi ptr failed for proc_pidinfo(${pid})` };
-      bsdBuf.fill(0);
-      // Argument `1n` matches `procinfo` (`findzomb = 1`) so exited-but-unreaped zombies are read too.
-      const written: unknown = Reflect.apply(pidInfo, symbols, [pid, PROC_PIDTBSDINFO, 1n, addr, bsdBuf.byteLength]);
-      if (written === PROC_BSDINFO_BYTES) {
-        const sec = bsdView.getBigUint64(PROC_BSDINFO_START_SEC_OFFSET, true);
-        const usec = bsdView.getBigUint64(PROC_BSDINFO_START_USEC_OFFSET, true);
-        const birthUs = Number(sec * 1_000_000n + usec);
-        if (!Number.isSafeInteger(birthUs) || birthUs < 0) {
-          return { kind: 'error', reason: `malformed-proc-row: out-of-range libproc start time for pid ${pid}` };
-        }
-        return { kind: 'ok', birthUs, precision: 'us' };
-      }
-      if (typeof written === 'number' && written > 0) {
-        return {
-          kind: 'error',
-          reason: `malformed-proc-row: proc_pidinfo(${pid}) returned ${written} bytes, expected ${PROC_BSDINFO_BYTES}`,
-        };
-      }
-      if (isProcessGone(pid)) return { kind: 'gone' };
-      return { kind: 'error', reason: `proc_pidinfo(${pid}) could not inspect live process` };
-    },
+    startedUs,
   };
 }
 
-function readDarwinGroupPids(pgid: number): PidListProbeResult {
+let cachedDarwinLibprocApi: DarwinLibprocApi | null | undefined;
+
+function loadDarwinLibprocApi(): DarwinLibprocApi | null {
+  if (cachedDarwinLibprocApi !== undefined) return cachedDarwinLibprocApi;
+  let rawFfi: unknown;
+  try {
+    const req = createRequire(import.meta.url);
+    const bunFfi = 'bun:ffi';
+    rawFfi = req(bunFfi);
+  } catch {
+    cachedDarwinLibprocApi = null;
+    return null;
+  }
+  if (typeof rawFfi !== 'object' || rawFfi === null) {
+    cachedDarwinLibprocApi = null;
+    return null;
+  }
+  const cc: unknown = Reflect.get(rawFfi, 'cc');
+  const ptr: unknown = Reflect.get(rawFfi, 'ptr');
+  if (typeof cc !== 'function' || typeof ptr !== 'function') {
+    cachedDarwinLibprocApi = null;
+    return null;
+  }
+
+  let opened: unknown;
+  try {
+    const shimPath = fileURLToPath(new URL('../../../runtime/darwin-libproc-shim.c', import.meta.url));
+    opened = cc({
+      source: shimPath,
+      library: ['proc'],
+      symbols: {
+        lp_list_pgrp: { args: ['i32', 'ptr', 'i32', 'ptr'], returns: 'i32' },
+        lp_list_child: { args: ['i32', 'ptr', 'i32', 'ptr'], returns: 'i32' },
+        lp_pidinfo: { args: ['i32', 'i32', 'u64', 'ptr', 'i32', 'ptr'], returns: 'i32' },
+      },
+    });
+  } catch {
+    cachedDarwinLibprocApi = null;
+    return null;
+  }
+  if (typeof opened !== 'object' || opened === null) {
+    cachedDarwinLibprocApi = null;
+    return null;
+  }
+  const symbols: unknown = Reflect.get(opened, 'symbols');
+  if (typeof symbols !== 'object' || symbols === null) {
+    cachedDarwinLibprocApi = null;
+    return null;
+  }
+  const listGroup: unknown = Reflect.get(symbols, 'lp_list_pgrp');
+  const listChild: unknown = Reflect.get(symbols, 'lp_list_child');
+  const pidInfo: unknown = Reflect.get(symbols, 'lp_pidinfo');
+  if (typeof listGroup !== 'function' || typeof listChild !== 'function' || typeof pidInfo !== 'function') {
+    cachedDarwinLibprocApi = null;
+    return null;
+  }
+
+  const errnoBuf = new Int32Array(1);
+  const readAddress = (view: ArrayBufferView): number | null => {
+    const addr: unknown = ptr(view);
+    return typeof addr === 'number' ? addr : null;
+  };
+
+  const invokeList = (kind: 'group' | 'child', target: number, buf: Int32Array): DarwinLibprocListCall => {
+    const bufAddr = readAddress(buf);
+    const errAddr = readAddress(errnoBuf);
+    if (bufAddr === null || errAddr === null) return { count: -1, errno: -1 };
+    errnoBuf[0] = 0;
+    const count: unknown =
+      kind === 'group'
+        ? listGroup(target, bufAddr, buf.byteLength, errAddr)
+        : listChild(target, bufAddr, buf.byteLength, errAddr);
+    return { count: typeof count === 'number' ? count : -1, errno: errnoBuf[0] ?? -1 };
+  };
+
+  cachedDarwinLibprocApi = {
+    listGroup: (pgid, buf) => invokeList('group', pgid, buf),
+    listChildren: (pid, buf) => invokeList('child', pid, buf),
+    pidBsdInfo: (pid, buf) => {
+      const bufAddr = readAddress(buf);
+      const errAddr = readAddress(errnoBuf);
+      if (bufAddr === null || errAddr === null) return { written: -1, errno: -1 };
+      errnoBuf[0] = 0;
+      // Argument `1n` matches `procinfo` (`findzomb = 1`) so exited-but-unreaped zombies are read too.
+      const written: unknown = pidInfo(pid, PROC_PIDTBSDINFO, 1n, bufAddr, buf.byteLength, errAddr);
+      return { written: typeof written === 'number' ? written : -1, errno: errnoBuf[0] ?? -1 };
+    },
+  };
+  return cachedDarwinLibprocApi;
+}
+
+function execDarwinPsGroup(pgid: number): string {
+  return execFileSync('ps', ['-o', 'pid=,ppid=,pgid=,lstart=', '-g', String(pgid)], {
+    encoding: 'utf8',
+    env: DARWIN_PROBE_ENV(),
+    maxBuffer: 4 * 1024 * 1024,
+    timeout: 5_000,
+  });
+}
+
+/**
+ * Enumerate live PIDs in macOS process group `pgid` via `COMMAND_MODE=unix2003 ps -g <pgid>`,
+ * validating that every returned row actually belongs to `pgid`.
+ */
+export function readDarwinGroupPids(
+  pgid: number,
+  runPs: (targetPgid: number) => string = execDarwinPsGroup,
+): PidListProbeResult {
   let out: string;
   try {
-    out = execFileSync('ps', ['-o', 'pid=,ppid=,pgid=,lstart=', '-g', String(pgid)], {
-      encoding: 'utf8',
-      env: DARWIN_PROBE_ENV(),
-      maxBuffer: 4 * 1024 * 1024,
-      timeout: 5_000,
-    });
+    out = runPs(pgid);
   } catch (error) {
     const exit = readExecExit(error);
     if (exit !== null && exit.status === 1 && exit.stdout.trim() === '' && exit.stderr.trim() === '') {
@@ -453,6 +553,14 @@ function readDarwinGroupPids(pgid: number): PidListProbeResult {
   }
   const parsed = parseDarwinPsTable(out);
   if (!parsed.ok) return { kind: 'error', reason: parsed.reason };
+  for (const row of parsed.rows) {
+    if (row.pgid !== pgid) {
+      return {
+        kind: 'error',
+        reason: `malformed-proc-row: macOS ps -g ${pgid} returned pid ${row.pid} with mismatched pgid ${row.pgid}`,
+      };
+    }
+  }
   return { kind: 'ok', pids: parsed.rows.map((row) => row.pid) };
 }
 
@@ -508,8 +616,8 @@ function readDarwinChildPids(pid: number, readPidBirth: (targetPid: number) => B
 }
 
 /**
- * Strictly scoped per-PID/PGID macOS OS probes (native `libproc` when on Bun, else scoped
- * `ps -g`/`ps -p`/`pgrep -P`), never scanning unrelated host processes.
+ * Strictly scoped per-PID/PGID macOS OS probes (native `libproc` with atomic `errno` when on Bun,
+ * else scoped `COMMAND_MODE=unix2003 ps -g`/`ps -p`/`pgrep -P`), never scanning unrelated host processes.
  */
 export interface DarwinScopedProbes {
   readonly groupPids: (pgid: number) => PidListProbeResult;
@@ -518,8 +626,8 @@ export interface DarwinScopedProbes {
 }
 
 function createDarwinOsProbes(): DarwinScopedProbes {
-  const libproc = loadDarwinLibprocProbes();
-  if (libproc !== null) return libproc;
+  const api = loadDarwinLibprocApi();
+  if (api !== null) return createDarwinLibprocProbes(api);
   return {
     groupPids: (pgid: number) => readDarwinGroupPids(pgid),
     childPids: (pid: number) => readDarwinChildPids(pid, readDarwinPsPid),

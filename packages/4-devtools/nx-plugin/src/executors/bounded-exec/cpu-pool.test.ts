@@ -25,11 +25,13 @@ import {
   type BirthIdentity,
   collectOwnedMembers,
   createDarwinBootstrapProbes,
+  createDarwinLibprocProbes,
   createHostOwnedMemberProbes,
   createLinuxBootstrapProbes,
   type DarwinScopedProbes,
   parseDarwinPsTable,
   parsePgrepPids,
+  readDarwinGroupPids,
   readLinuxProcGroupPids,
   retireOwnedMembers,
   signalVerifiedMember,
@@ -1765,6 +1767,158 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
         if (descPid > 0 && !descConfirmedDead) {
           try {
             process.kill(descPid, 'SIGKILL');
+          } catch {
+            // Already dead.
+          }
+        }
+      }
+    }
+
+    // Atomic `errno` contract for Darwin `libproc` (`createDarwinLibprocProbes`):
+    // - `count === 0, errno === 0` is empty; `count === 0, errno === 1 (EPERM)` MUST fail closed
+    //   and prevent `ClearOwner` in `retireOwnedMembers` for BOTH `groupPids` and `childPids`!
+    // - Returned PID `<= 0` MUST fail closed (`malformed-proc-row`).
+    // - `proc_pidinfo` `written === 0, errno === 3 (ESRCH)` is `gone`; `errno === 1 (EPERM)` is `error`.
+    const writeBsdBirth = (buf: Uint8Array, sec: bigint, usec: bigint): { written: number; errno: number } => {
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      dv.setBigUint64(120, sec, true);
+      dv.setBigUint64(128, usec, true);
+      return { written: 136, errno: 0 };
+    };
+    const lpEmptyOk = createDarwinLibprocProbes({
+      listGroup: () => ({ count: 0, errno: 0 }),
+      listChildren: () => ({ count: 0, errno: 0 }),
+      pidBsdInfo: (pid, buf) => (pid === 200 ? writeBsdBirth(buf, 1000n, 250n) : { written: 0, errno: 3 }),
+    });
+    expect(lpEmptyOk.groupPids(200)).toEqual({ kind: 'ok', pids: [] });
+    expect(lpEmptyOk.childPids(200)).toEqual({ kind: 'ok', pids: [] });
+    expect(lpEmptyOk.childPids(201)).toEqual({ kind: 'gone' });
+    expect(lpEmptyOk.startedUs(200)).toEqual({ kind: 'ok', birthUs: 1_000_000_250, precision: 'us' });
+    expect(lpEmptyOk.startedUs(201)).toEqual({ kind: 'gone' });
+
+    const lpGroupEperm = createDarwinLibprocProbes({
+      listGroup: () => ({ count: 0, errno: 1 }),
+      listChildren: () => ({ count: 0, errno: 0 }),
+      pidBsdInfo: () => ({ written: 0, errno: 3 }),
+    });
+    expect(lpGroupEperm.groupPids(200).kind).toBe('error');
+    const retireOnGroupEperm = await retireOwnedMembers({
+      selfPid: 100,
+      groupPid: 200,
+      rootPid: 200,
+      isChildAlive: () => false,
+      rootBirth: us(1_000_000_250),
+      knownBirths: new Map(),
+      maxRounds: 2,
+      pauseMs: 1,
+      probes: createDarwinBootstrapProbes(lpGroupEperm),
+      signalMember: () => {},
+    });
+    expect(retireOnGroupEperm.ok).toBe(false);
+    if (!retireOnGroupEperm.ok) {
+      expect(retireOnGroupEperm.reason).toContain('errno=1');
+    }
+
+    const lpChildEperm = createDarwinLibprocProbes({
+      listGroup: (_pgid, buf) => {
+        buf[0] = 200;
+        return { count: 1, errno: 0 };
+      },
+      listChildren: () => ({ count: 0, errno: 1 }),
+      pidBsdInfo: (pid, buf) => (pid === 200 ? writeBsdBirth(buf, 1000n, 250n) : { written: 0, errno: 3 }),
+    });
+    expect(lpChildEperm.childPids(200).kind).toBe('error');
+    const retireOnChildEperm = await retireOwnedMembers({
+      selfPid: 100,
+      groupPid: 200,
+      rootPid: 200,
+      isChildAlive: () => false,
+      rootBirth: us(1_000_000_250),
+      knownBirths: new Map([[200, us(1_000_000_250)]]),
+      maxRounds: 2,
+      pauseMs: 1,
+      probes: createDarwinBootstrapProbes(lpChildEperm),
+      signalMember: () => {},
+    });
+    expect(retireOnChildEperm.ok).toBe(false);
+    if (!retireOnChildEperm.ok) {
+      expect(retireOnChildEperm.reason).toContain('errno=1');
+    }
+
+    const lpBadPid = createDarwinLibprocProbes({
+      listGroup: (_pgid, buf) => {
+        buf[0] = 201;
+        buf[1] = 0;
+        return { count: 2, errno: 0 };
+      },
+      listChildren: (_pid, buf) => {
+        buf[0] = -4;
+        return { count: 1, errno: 0 };
+      },
+      pidBsdInfo: () => ({ written: 0, errno: 1 }),
+    });
+    const badGroupPidRes = lpBadPid.groupPids(200);
+    expect(badGroupPidRes.kind).toBe('error');
+    if (badGroupPidRes.kind === 'error') {
+      expect(badGroupPidRes.reason).toContain('malformed-proc-row');
+    }
+    const badChildPidRes = lpBadPid.childPids(200);
+    expect(badChildPidRes.kind).toBe('error');
+    if (badChildPidRes.kind === 'error') {
+      expect(badChildPidRes.reason).toContain('malformed-proc-row');
+    }
+    const epermPidInfoRes = lpBadPid.startedUs(1);
+    expect(epermPidInfoRes.kind).toBe('error');
+    if (epermPidInfoRes.kind === 'error') {
+      expect(epermPidInfoRes.reason).toContain('errno=1');
+    }
+
+    // Darwin `readDarwinGroupPids` rejects mismatched `row.pgid !== pgid` rows AND forces
+    // `COMMAND_MODE=unix2003` so an inherited `COMMAND_MODE=legacy` still finds surviving members
+    // of a leaderless process group!
+    const mismatchedPgidRes = readDarwinGroupPids(200, () => '201 1 999 Mon Dec 16 10:00:01 2026\n');
+    expect(mismatchedPgidRes.kind).toBe('error');
+    if (mismatchedPgidRes.kind === 'error') {
+      expect(mismatchedPgidRes.reason).toContain('mismatched pgid');
+    }
+    if (process.platform === 'darwin') {
+      const priorCommandMode = process.env.COMMAND_MODE;
+      const leader = spawn('/bin/sh', ['-c', 'sleep 30 >/dev/null 2>&1 </dev/null & echo "DESC:$!"'], {
+        detached: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      const leaderClosed = new Promise<void>((done) => leader.once('close', () => done()));
+      let survivingMemberPid = 0;
+      try {
+        survivingMemberPid = await new Promise<number>((resolve, reject) => {
+          let buf = '';
+          leader.stdout?.setEncoding('utf8');
+          leader.stdout?.on('data', (chunk: string) => {
+            buf += chunk;
+            const m = /DESC:(\d+)/.exec(buf);
+            if (m !== null) resolve(Number(m[1]));
+          });
+          void leaderClosed.then(() => {
+            const m = /DESC:(\d+)/.exec(buf);
+            if (m !== null) resolve(Number(m[1]));
+            else reject(new Error('leader exited before printing DESC'));
+          });
+        });
+        await leaderClosed;
+        const leaderPid = leader.pid;
+        if (leaderPid === undefined) throw new Error('missing leader pid');
+        process.env.COMMAND_MODE = 'legacy';
+        const leaderlessGroup = readDarwinGroupPids(leaderPid);
+        expect(leaderlessGroup.kind).toBe('ok');
+        if (leaderlessGroup.kind === 'ok') {
+          expect(leaderlessGroup.pids).toContain(survivingMemberPid);
+        }
+      } finally {
+        if (priorCommandMode === undefined) delete process.env.COMMAND_MODE;
+        else process.env.COMMAND_MODE = priorCommandMode;
+        if (survivingMemberPid > 0) {
+          try {
+            process.kill(survivingMemberPid, 'SIGKILL');
           } catch {
             // Already dead.
           }
