@@ -2,9 +2,10 @@ export * from './admission.js';
 export * from './bounds.js';
 export {
   flight_complete_step,
-  flight_join_action,
+  flight_join_step,
   flight_release_reader_step,
   type FlightJoinAction,
+  type FlightJoinResult,
   type FlightPhase,
   pool_begin_shutdown,
   pool_can_delete_dir,

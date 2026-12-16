@@ -918,6 +918,10 @@ async function runWithWaiterAndSubtree(
   const peakStream = waiter.kind === 'waiter' ? child.stdio.at(PEAK_FD) : null;
   const waiterReport =
     waiter.kind === 'waiter' ? readWaiterReport(peakStream instanceof Readable ? peakStream : null) : null;
+  let startedCommandPid: number | null = null;
+  void waiterReport?.started.then((pid) => {
+    startedCommandPid = pid;
+  });
 
   let stdoutBuffer = '';
   if (target.onStdoutLine !== undefined && child.stdout !== null) {
@@ -957,10 +961,28 @@ async function runWithWaiterAndSubtree(
   const terminateTree = (): Promise<void> => {
     if (termination !== null) return termination;
     termination = (async (): Promise<void> => {
-      const pid = child.pid;
-      if (pid !== undefined && process.platform !== 'win32') {
+      const waiterPid = child.pid;
+      if (waiterPid !== undefined && process.platform !== 'win32') {
+        // When `peak-waiter` guards a lock-bearing command, the command leads its OWN process
+        // group (`startedCommandPid`) outside `peak-waiter`'s group (`waiterPid`). Escalate
+        // against the command's group first so `peak-waiter` stays alive to retire any
+        // outside-group descendants and send `owner-retired` to `cpu-pool`.
+        let commandGroupPid = requireOwnerGuard ? startedCommandPid : null;
+        if (requireOwnerGuard && commandGroupPid === null && waiterReport !== null && !settled) {
+          let waitStartTimer: NodeJS.Timeout | undefined;
+          const resolved = await Promise.race([
+            waiterReport.started,
+            new Promise<null>((done) => {
+              waitStartTimer = setTimeout(() => done(null), Math.min(250, Math.max(50, killAfterMs)));
+              waitStartTimer.unref();
+            }),
+          ]);
+          clearTimeout(waitStartTimer);
+          commandGroupPid = resolved ?? startedCommandPid;
+        }
+        const targetGroup = commandGroupPid ?? waiterPid;
         try {
-          signalProcessGroup(pid, 'SIGTERM');
+          signalProcessGroup(targetGroup, 'SIGTERM');
         } catch {
           // Process group already exited.
         }
@@ -976,16 +998,39 @@ async function runWithWaiterAndSubtree(
           clearTimeout(graceTimer);
         }
         try {
-          const membersLeft = await killProcessGroup(pid, DEADLINE_PATIENCE, (group) => {
+          const membersLeft = await killProcessGroup(targetGroup, DEADLINE_PATIENCE, (group) => {
             signalProcessGroup(group, 'SIGKILL');
           });
           if (membersLeft) {
-            retireError ??= describeMembersLeft(pid);
+            retireError ??= describeMembersLeft(targetGroup);
           }
         } catch (error) {
-          retireError ??= `failed to kill compile process group ${pid}: ${error instanceof Error ? error.message : String(error)}`;
+          retireError ??= `failed to kill compile process group ${targetGroup}: ${error instanceof Error ? error.message : String(error)}`;
         }
-      } else if (pid !== undefined) {
+        if (targetGroup !== waiterPid && !settled) {
+          let reapTimer: NodeJS.Timeout | undefined;
+          await Promise.race([
+            exited,
+            new Promise<void>((done) => {
+              reapTimer = setTimeout(done, 5_000);
+              reapTimer.unref();
+            }),
+          ]);
+          clearTimeout(reapTimer);
+          if (!settled) {
+            try {
+              const waiterLeft = await killProcessGroup(waiterPid, DEADLINE_PATIENCE, (group) => {
+                signalProcessGroup(group, 'SIGKILL');
+              });
+              if (waiterLeft) {
+                retireError ??= describeMembersLeft(waiterPid);
+              }
+            } catch (error) {
+              retireError ??= `failed to kill compile waiter group ${waiterPid}: ${error instanceof Error ? error.message : String(error)}`;
+            }
+          }
+        }
+      } else if (waiterPid !== undefined) {
         try {
           child.kill('SIGKILL');
         } catch {
@@ -1072,19 +1117,25 @@ async function runWithWaiterAndSubtree(
       appendStderr(`cowshed: ${msg}\n`);
     }
   } else if (child.pid !== undefined && process.platform !== 'win32') {
-    try {
-      const membersLeft = await killProcessGroup(child.pid, DEADLINE_PATIENCE, (group) => {
-        signalProcessGroup(group, 'SIGKILL');
-      });
-      if (membersLeft) {
-        const msg = describeMembersLeft(child.pid);
+    const groupsToVerify =
+      requireOwnerGuard && startedCommandPid !== null && startedCommandPid !== child.pid
+        ? [startedCommandPid, child.pid]
+        : [child.pid];
+    for (const groupPid of groupsToVerify) {
+      try {
+        const membersLeft = await killProcessGroup(groupPid, DEADLINE_PATIENCE, (group) => {
+          signalProcessGroup(group, 'SIGKILL');
+        });
+        if (membersLeft) {
+          const msg = describeMembersLeft(groupPid);
+          retireError ??= msg;
+          appendStderr(`cowshed: ${msg}\n`);
+        }
+      } catch (error) {
+        const msg = `failed to verify compile process group ${groupPid} empty: ${error instanceof Error ? error.message : String(error)}`;
         retireError ??= msg;
         appendStderr(`cowshed: ${msg}\n`);
       }
-    } catch (error) {
-      const msg = `failed to verify compile process group ${child.pid} empty: ${error instanceof Error ? error.message : String(error)}`;
-      retireError ??= msg;
-      appendStderr(`cowshed: ${msg}\n`);
     }
   }
 

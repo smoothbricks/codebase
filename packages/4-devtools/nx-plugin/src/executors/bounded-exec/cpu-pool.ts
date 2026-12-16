@@ -6,8 +6,9 @@ import { connect, createServer, type Server, Socket } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import {
+  decide_lock_retirement,
   flight_complete_step,
-  flight_join_action,
+  flight_join_step,
   flight_release_reader_step,
   type FlightPhase,
   pool_begin_shutdown,
@@ -265,6 +266,7 @@ type Phase =
       readonly ownerToken: string | null;
       ownerGuard: Socket | null;
       ownerAttached: boolean;
+      ownerGuardLost: boolean;
       ownerRetired: boolean;
       tainted: boolean;
       retirementFailed: string | null;
@@ -1530,6 +1532,7 @@ export async function createCpuPool(
         ownerToken,
         ownerGuard: null,
         ownerAttached: false,
+        ownerGuardLost: false,
         ownerRetired: false,
         tainted: false,
         retirementFailed: null,
@@ -1620,10 +1623,11 @@ export async function createCpuPool(
         if (holder.ownerGuard === child.socket) {
           holder.ownerGuard = null;
         }
+        if (!holder.ownerRetired && !poolLifecycle.closing) {
+          holder.ownerGuardLost = true;
+          taintPhaseLocks(holder, `owner guard protocol error: ${error}`);
+        }
         if (holder.awaitingGuardRetire && !holder.ownerRetired) {
-          if (!poolLifecycle.closing) {
-            taintPhaseLocks(holder, `owner guard protocol error: ${error}`);
-          }
           releaseHoldingPhase(holder);
           settleRetirement(holder);
           if (!poolLifecycle.closing) drain(0);
@@ -1697,11 +1701,14 @@ export async function createCpuPool(
           if (holder.ownerGuard === socket) {
             holder.ownerGuard = null;
           }
+          if (!holder.ownerRetired && !poolLifecycle.closing) {
+            // Attached guard disconnected before affirmatively confirming `owner-retired: ok`
+            // (e.g. waiter force-killed while outside-group descendants could survive): taint
+            // immediately and keep `ownerGuardLost = true` so `clear-owner` MUST fail closed.
+            holder.ownerGuardLost = true;
+            taintPhaseLocks(holder, 'owner guard disconnected before confirming retirement');
+          }
           if (holder.awaitingGuardRetire && !holder.ownerRetired) {
-            if (!poolLifecycle.closing) {
-              // Holder died unexpectedly and the surviving parent guard closed WITHOUT confirming `owner-retired: ok`!
-              taintPhaseLocks(holder, 'owner guard closed before confirming retirement');
-            }
             releaseHoldingPhase(holder);
             settleRetirement(holder);
             if (!poolLifecycle.closing) drain(0);
@@ -1787,12 +1794,29 @@ export async function createCpuPool(
       // is allowed; any other second request destroys the connection and returns its tokens.
       if (child.phase.kind === 'holding') {
         if (isClearOwnerRequest(parsed) && parsed.version === CPU_POOL_PROTOCOL_VERSION) {
-          if (child.phase.tainted || child.phase.retirementFailed !== null) {
+          // Enforce the Bend2-proven `decide_lock_retirement` law: an attached owner guard MUST
+          // have affirmatively acknowledged retirement (`ownerRetired && !ownerGuardLost`) and
+          // recorded no observation gap before `clear-owner` may succeed.
+          const guardAcknowledged =
+            !child.phase.ownerAttached || (child.phase.ownerRetired && !child.phase.ownerGuardLost);
+          const observationGap = child.phase.tainted || child.phase.retirementFailed !== null;
+          const verdict = decide_lock_retirement(0, 0, observationGap, false, guardAcknowledged);
+          if (verdict.$ === 'TaintLocks') {
+            const reason =
+              child.phase.retirementFailed ??
+              (child.phase.ownerGuardLost
+                ? 'owner guard disconnected before confirming retirement'
+                : !guardAcknowledged
+                  ? 'owner guard has not confirmed retirement'
+                  : 'locks are tainted after unverified retirement');
+            if (!child.phase.tainted) {
+              taintPhaseLocks(child.phase, reason);
+            }
             socket.write(
               frame({
                 ok: false,
                 code: 'lock-tainted',
-                error: child.phase.retirementFailed ?? 'locks are tainted after unverified retirement',
+                error: reason,
               }),
             );
             return;
@@ -1921,9 +1945,10 @@ export async function createCpuPool(
               : existing.result.status === 'succeeded'
                 ? { $: 'FlightSucceeded' }
                 : { $: 'FlightFailed' };
-        const action = flight_join_action(poolLifecycle.closing, phase);
-        switch (action.$) {
+        const joined = flight_join_step(poolLifecycle, phase);
+        switch (joined.action.$) {
           case 'JoinRejectClosing': {
+            poolLifecycle = joined.state;
             refuse(child, 'cpu-pool is shutting down');
             return;
           }
@@ -1935,14 +1960,15 @@ export async function createCpuPool(
               refuse(child, `could not allocate pool-owned flight directory: ${describe(error)}`);
               return;
             }
+            poolLifecycle = joined.state;
             flights.set(parsed.flightKey, { kind: 'running', flightDir, leader: child, followers: new Set() });
-            poolLifecycle = { ...poolLifecycle, runningFlights: poolLifecycle.runningFlights + 1 };
             child.phase = { kind: 'flight-leader', flightKey: parsed.flightKey };
             socket.write(frame({ ok: true, flight: 'leader', server: process.pid, flightDir }));
             return;
           }
           case 'JoinAsFollower': {
             if (existing?.kind !== 'running') return;
+            poolLifecycle = joined.state;
             existing.followers.add(child);
             child.phase = { kind: 'flight-follower', flightKey: parsed.flightKey };
             socket.write(frame({ ok: true, flight: 'follower', server: process.pid }));
@@ -1950,13 +1976,14 @@ export async function createCpuPool(
           }
           case 'JoinCacheHitReader': {
             if (existing?.kind !== 'done') return;
+            poolLifecycle = joined.state;
             child.phase = { kind: 'flight-reader', flightKey: parsed.flightKey };
-            poolLifecycle = { ...poolLifecycle, activeReaders: poolLifecycle.activeReaders + 1 };
             socket.write(frame({ ok: true, flight: 'result', status: 'succeeded', flightDir: existing.flightDir }));
             return;
           }
           case 'JoinCacheHitFailed': {
             if (existing?.kind !== 'done' || existing.result.status !== 'failed') return;
+            poolLifecycle = joined.state;
             child.phase = { kind: 'done' };
             socket.end(
               frame({

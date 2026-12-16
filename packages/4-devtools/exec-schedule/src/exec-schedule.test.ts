@@ -59,8 +59,8 @@ describe('disjoint proven kernels', () => {
     const sets = [
       { name: 'sizing', laws: new Set(sizingKernel.BEND_PROVEN_LAWS), expected: 17 },
       { name: 'pool', laws: new Set(poolKernel.BEND_PROVEN_LAWS), expected: 33 },
-      { name: 'flight', laws: new Set(flightKernel.BEND_PROVEN_LAWS), expected: 10 },
-      { name: 'retirement', laws: new Set(retirementKernel.BEND_PROVEN_LAWS), expected: 8 },
+      { name: 'flight', laws: new Set(flightKernel.BEND_PROVEN_LAWS), expected: 14 },
+      { name: 'retirement', laws: new Set(retirementKernel.BEND_PROVEN_LAWS), expected: 11 },
     ];
     for (const { laws, expected } of sets) {
       expect(laws.size).toBe(expected);
@@ -72,8 +72,8 @@ describe('disjoint proven kernels', () => {
         }
       }
     }
-    expect(flightKernel.BEND_NEGATIVE_CHECKS).toHaveLength(10);
-    expect(retirementKernel.BEND_NEGATIVE_CHECKS).toHaveLength(8);
+    expect(flightKernel.BEND_NEGATIVE_CHECKS).toHaveLength(14);
+    expect(retirementKernel.BEND_NEGATIVE_CHECKS).toHaveLength(11);
   });
 });
 
@@ -1012,23 +1012,65 @@ describe('Bend2 proven singleflight_drain kernel (flight-kernel)', () => {
     { $: 'FlightFailed' },
   ];
 
-  it('enforces singleflight join dispatch and closing rejection across all phases', () => {
+  it('enforces singleflight join dispatch, accounting conservation, and closing rejection across all phases', () => {
+    const closingState: flightKernel.PoolLifecycleState = {
+      $: 'PoolLifecycleState',
+      closing: true,
+      runningFlights: 2,
+      activeReaders: 3,
+    };
     for (const phase of allPhases) {
-      expect(flightKernel.flight_join_action(true, phase)).toEqual({ $: 'JoinRejectClosing' });
+      expect(flightKernel.flight_join_step(closingState, phase)).toEqual({
+        $: 'FlightJoinResult',
+        state: closingState,
+        action: { $: 'JoinRejectClosing' },
+      });
     }
-    expect(flightKernel.flight_join_action(false, { $: 'FlightAbsent' })).toEqual({ $: 'JoinAsLeader' });
-    expect(flightKernel.flight_join_action(false, { $: 'FlightRunning' })).toEqual({ $: 'JoinAsFollower' });
-    expect(flightKernel.flight_join_action(false, { $: 'FlightSucceeded' })).toEqual({ $: 'JoinCacheHitReader' });
-    expect(flightKernel.flight_join_action(false, { $: 'FlightFailed' })).toEqual({ $: 'JoinCacheHitFailed' });
+
+    const openState: flightKernel.PoolLifecycleState = {
+      $: 'PoolLifecycleState',
+      closing: false,
+      runningFlights: 1,
+      activeReaders: 2,
+    };
+    expect(flightKernel.flight_join_step(openState, { $: 'FlightAbsent' })).toEqual({
+      $: 'FlightJoinResult',
+      state: { $: 'PoolLifecycleState', closing: false, runningFlights: 2, activeReaders: 2 },
+      action: { $: 'JoinAsLeader' },
+    });
+    expect(flightKernel.flight_join_step(openState, { $: 'FlightRunning' })).toEqual({
+      $: 'FlightJoinResult',
+      state: openState,
+      action: { $: 'JoinAsFollower' },
+    });
+    expect(flightKernel.flight_join_step(openState, { $: 'FlightSucceeded' })).toEqual({
+      $: 'FlightJoinResult',
+      state: { $: 'PoolLifecycleState', closing: false, runningFlights: 1, activeReaders: 3 },
+      action: { $: 'JoinCacheHitReader' },
+    });
+    expect(flightKernel.flight_join_step(openState, { $: 'FlightFailed' })).toEqual({
+      $: 'FlightJoinResult',
+      state: openState,
+      action: { $: 'JoinCacheHitFailed' },
+    });
   });
 
   it('prevents directory deletion until shutdown, running flights, and active readers all drain cleanly', () => {
-    const running: flightKernel.PoolLifecycleState = {
+    const initial: flightKernel.PoolLifecycleState = {
+      $: 'PoolLifecycleState',
+      closing: false,
+      runningFlights: 0,
+      activeReaders: 0,
+    };
+    const joined = flightKernel.flight_join_step(initial, { $: 'FlightAbsent' });
+    expect(joined.action).toEqual({ $: 'JoinAsLeader' });
+    const running = joined.state;
+    expect(running).toEqual({
       $: 'PoolLifecycleState',
       closing: false,
       runningFlights: 1,
       activeReaders: 0,
-    };
+    });
     expect(flightKernel.pool_can_delete_dir(running)).toBe(false);
 
     // Shutdown begins while flight is running: counts are preserved and dir cannot be deleted.
@@ -1077,39 +1119,112 @@ describe('Bend2 proven singleflight_drain kernel (flight-kernel)', () => {
     expect(flightKernel.pool_can_delete_dir(afterFailure)).toBe(true);
   });
 
-  it('holds all singleflight drain invariants across arbitrary state transitions', () => {
+  it('conserves running flights and reader leases across full stateful (join, follower, complete, disconnect, release, shutdown) sequences', () => {
+    type Op =
+      | { readonly kind: 'join'; readonly key: string }
+      | { readonly kind: 'follower-disconnect'; readonly key: string }
+      | { readonly kind: 'complete'; readonly key: string; readonly succeeded: boolean }
+      | { readonly kind: 'release-reader' }
+      | { readonly kind: 'shutdown' };
+
+    const keyArb = fc.constantFrom('k1', 'k2', 'k3');
+    const opArb: fc.Arbitrary<Op> = fc.oneof(
+      fc.record({ kind: fc.constant('join' as const), key: keyArb }),
+      fc.record({ kind: fc.constant('follower-disconnect' as const), key: keyArb }),
+      fc.record({ kind: fc.constant('complete' as const), key: keyArb, succeeded: fc.boolean() }),
+      fc.constant({ kind: 'release-reader' as const }),
+      fc.constant({ kind: 'shutdown' as const }),
+    );
+
     fc.assert(
-      fc.property(
-        fc.boolean(),
-        fc.integer({ min: 0, max: 100 }),
-        fc.integer({ min: 0, max: 100 }),
-        fc.integer({ min: 0, max: 50 }),
-        (closing, runningFlights, activeReaders, followers) => {
-          const state: flightKernel.PoolLifecycleState = {
-            $: 'PoolLifecycleState',
-            closing,
-            runningFlights,
-            activeReaders,
-          };
-          expect(flightKernel.pool_can_delete_dir(state)).toBe(closing && runningFlights === 0 && activeReaders === 0);
-          const shut = flightKernel.pool_begin_shutdown(state);
-          expect(shut).toEqual({ $: 'PoolLifecycleState', closing: true, runningFlights, activeReaders });
+      fc.property(fc.array(opArb, { minLength: 1, maxLength: 50 }), (ops) => {
+        let state: flightKernel.PoolLifecycleState = {
+          $: 'PoolLifecycleState',
+          closing: false,
+          runningFlights: 0,
+          activeReaders: 0,
+        };
+        const flights = new Map<string, { status: 'running' | 'succeeded' | 'failed'; followers: number }>();
+        let liveReaders = 0;
 
-          const runningState: flightKernel.PoolLifecycleState = {
-            $: 'PoolLifecycleState',
-            closing,
-            runningFlights: runningFlights + 1,
-            activeReaders,
-          };
-          const ok = flightKernel.flight_complete_step(runningState, true, followers);
-          expect(ok.activeReaders).toBe(activeReaders + 1 + followers);
-          expect(flightKernel.pool_can_delete_dir(ok)).toBe(false);
+        const runningCount = (): number => {
+          let count = 0;
+          for (const flight of flights.values()) {
+            if (flight.status === 'running') count += 1;
+          }
+          return count;
+        };
 
-          const fail = flightKernel.flight_complete_step(runningState, false, followers);
-          expect(fail.activeReaders).toBe(activeReaders);
-          expect(fail.runningFlights).toBe(runningFlights);
-        },
-      ),
+        for (const op of ops) {
+          if (op.kind === 'join') {
+            const existing = flights.get(op.key);
+            const phase: flightKernel.FlightPhase =
+              existing === undefined
+                ? { $: 'FlightAbsent' }
+                : existing.status === 'running'
+                  ? { $: 'FlightRunning' }
+                  : existing.status === 'succeeded'
+                    ? { $: 'FlightSucceeded' }
+                    : { $: 'FlightFailed' };
+            const res = flightKernel.flight_join_step(state, phase);
+            state = res.state;
+            if (res.action.$ === 'JoinAsLeader') {
+              flights.set(op.key, { status: 'running', followers: 0 });
+            } else if (res.action.$ === 'JoinAsFollower') {
+              if (existing !== undefined) existing.followers += 1;
+            } else if (res.action.$ === 'JoinCacheHitReader') {
+              liveReaders += 1;
+            }
+          } else if (op.kind === 'follower-disconnect') {
+            const existing = flights.get(op.key);
+            if (existing !== undefined && existing.status === 'running' && existing.followers > 0) {
+              existing.followers -= 1;
+            }
+          } else if (op.kind === 'complete') {
+            const existing = flights.get(op.key);
+            if (existing !== undefined && existing.status === 'running') {
+              const followers = existing.followers;
+              existing.followers = 0;
+              existing.status = op.succeeded ? 'succeeded' : 'failed';
+              state = flightKernel.flight_complete_step(state, op.succeeded, followers);
+              if (op.succeeded) liveReaders += 1 + followers;
+            }
+          } else if (op.kind === 'release-reader') {
+            if (liveReaders > 0) {
+              liveReaders -= 1;
+              state = flightKernel.flight_release_reader_step(state);
+            }
+          } else {
+            state = flightKernel.pool_begin_shutdown(state);
+          }
+
+          expect(state.runningFlights).toBe(runningCount());
+          expect(state.activeReaders).toBe(liveReaders);
+          expect(flightKernel.pool_can_delete_dir(state)).toBe(
+            state.closing && runningCount() === 0 && liveReaders === 0,
+          );
+        }
+
+        // Drain any remaining flights and readers after shutdown and confirm deletion unlocks at the exact end.
+        state = flightKernel.pool_begin_shutdown(state);
+        for (const flight of flights.values()) {
+          if (flight.status === 'running') {
+            const followers = flight.followers;
+            flight.followers = 0;
+            flight.status = 'succeeded';
+            state = flightKernel.flight_complete_step(state, true, followers);
+            liveReaders += 1 + followers;
+          }
+        }
+        while (liveReaders > 0) {
+          expect(flightKernel.pool_can_delete_dir(state)).toBe(false);
+          liveReaders -= 1;
+          state = flightKernel.flight_release_reader_step(state);
+        }
+        expect(state.runningFlights).toBe(0);
+        expect(state.activeReaders).toBe(0);
+        expect(flightKernel.pool_can_delete_dir(state)).toBe(true);
+      }),
       { seed: 20261218, numRuns: 200 },
     );
   });
@@ -1156,7 +1271,15 @@ describe('Bend2 proven owned_retirement kernel (retirement-kernel)', () => {
     });
   });
 
-  it('keeps observation gaps strictly monotone and taints locks on any survivor or unproved gap', () => {
+  it('keeps observation gaps strictly monotone, introduces gaps on probe/expansion failure, and taints on missing guard ack', () => {
+    for (const priorGap of [false, true]) {
+      for (const decision of allDecisions) {
+        expect(retirementKernel.merge_observation_gap(priorGap, decision, true)).toBe(true);
+      }
+      for (const probeFailed of [false, true]) {
+        expect(retirementKernel.merge_observation_gap(priorGap, { $: 'RecordUnresolvedGap' }, probeFailed)).toBe(true);
+      }
+    }
     for (const decision of allDecisions) {
       for (const probeFailed of [false, true]) {
         expect(retirementKernel.merge_observation_gap(true, decision, probeFailed)).toBe(true);
@@ -1164,27 +1287,28 @@ describe('Bend2 proven owned_retirement kernel (retirement-kernel)', () => {
     }
     expect(retirementKernel.merge_observation_gap(false, { $: 'AdmitChildren' }, false)).toBe(false);
     expect(retirementKernel.merge_observation_gap(false, { $: 'DiscardRecycled' }, false)).toBe(false);
-    expect(retirementKernel.merge_observation_gap(false, { $: 'RecordUnresolvedGap' }, false)).toBe(true);
-    expect(retirementKernel.merge_observation_gap(false, { $: 'AdmitChildren' }, true)).toBe(true);
 
-    expect(retirementKernel.decide_lock_retirement(0, 0, false, false)).toEqual({ $: 'ClearOwner' });
-    expect(retirementKernel.decide_lock_retirement(0, 0, false, true)).toEqual({ $: 'ClearOwner' });
-    expect(retirementKernel.decide_lock_retirement(0, 0, true, true)).toEqual({ $: 'ClearOwner' });
-    expect(retirementKernel.decide_lock_retirement(0, 0, true, false)).toEqual({ $: 'TaintLocks' });
-    expect(retirementKernel.decide_lock_retirement(1, 0, false, true)).toEqual({ $: 'TaintLocks' });
-    expect(retirementKernel.decide_lock_retirement(0, 1, false, true)).toEqual({ $: 'TaintLocks' });
+    expect(retirementKernel.decide_lock_retirement(0, 0, false, false, true)).toEqual({ $: 'ClearOwner' });
+    expect(retirementKernel.decide_lock_retirement(0, 0, false, false, false)).toEqual({ $: 'TaintLocks' });
+    expect(retirementKernel.decide_lock_retirement(0, 0, false, true, true)).toEqual({ $: 'ClearOwner' });
+    expect(retirementKernel.decide_lock_retirement(0, 0, false, true, false)).toEqual({ $: 'ClearOwner' });
+    expect(retirementKernel.decide_lock_retirement(0, 0, true, true, false)).toEqual({ $: 'ClearOwner' });
+    expect(retirementKernel.decide_lock_retirement(0, 0, true, false, true)).toEqual({ $: 'TaintLocks' });
+    expect(retirementKernel.decide_lock_retirement(1, 0, false, true, true)).toEqual({ $: 'TaintLocks' });
+    expect(retirementKernel.decide_lock_retirement(0, 1, false, true, true)).toEqual({ $: 'TaintLocks' });
   });
 
-  it('holds all ownership retirement invariants across arbitrary survivor counts and gap flags', () => {
+  it('holds all ownership retirement invariants across arbitrary survivor counts, gap, supervisor, and guard-ack flags', () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 100 }),
         fc.integer({ min: 0, max: 100 }),
         fc.boolean(),
         fc.boolean(),
-        (inGroup, outsideGroup, gap, proved) => {
-          const verdict = retirementKernel.decide_lock_retirement(inGroup, outsideGroup, gap, proved);
-          const shouldClear = inGroup === 0 && outsideGroup === 0 && (!gap || proved);
+        fc.boolean(),
+        (inGroup, outsideGroup, gap, proved, guardAck) => {
+          const verdict = retirementKernel.decide_lock_retirement(inGroup, outsideGroup, gap, proved, guardAck);
+          const shouldClear = inGroup === 0 && outsideGroup === 0 && (proved || (!gap && guardAck));
           expect(verdict).toEqual(shouldClear ? { $: 'ClearOwner' } : { $: 'TaintLocks' });
         },
       ),

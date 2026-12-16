@@ -1219,36 +1219,22 @@ describe('native-fixture-compile singleflight precompilation', () => {
       mkdirSync(unrelatedSibling, { recursive: true });
       writeFileSync(join(unrelatedSibling, 'sentinel.txt'), 'untouched\n');
       const pass1Readers: (() => Promise<void>)[] = [];
-      try {
-        const leader1 = precompileNativeTestOnce({
-          cwd: store,
-          workspaceRoot: store,
-          workspaceDataDir: store,
-          cargoArgs: ['-p', 'cowshed-orderly-pass'],
-          fixtureCommand: 'true',
-          fixtureTimeoutMs: 60_000,
-          storeDir: store,
-          inherited: inherited1,
-          cores: 4,
-          taskId: 'cowshed:leader1',
-          env: {},
-          appendStderr: () => {},
-          readMemoryBytes: async () => 32 * GIB,
-          runCompileMeasured: async (_env, fixtureDir) => {
-            passCompiles += 1;
-            leader1Entered.resolve();
-            await releaseLeader1.promise;
-            writeBundle(fixtureDir);
-            return { exitCode: 0, peakBytes: 2 * GIB };
-          },
+      const pass1Started: Promise<unknown>[] = [];
+      const pass1Abort = new AbortController();
+      const trackPass1 = <T extends Awaited<ReturnType<typeof precompileNativeTestOnce>>>(
+        p: Promise<T>,
+      ): Promise<T> => {
+        const tracked = p.then((out) => {
+          if (out.kind === 'compiled' || out.kind === 'waited' || out.kind === 'cached') {
+            pass1Readers.push(out.releaseArtifacts);
+          }
+          return out;
         });
-        await Promise.race([
-          leader1Entered.promise,
-          leader1.then((o) => {
-            throw new Error(`leader1 settled early: ${JSON.stringify(o)}`);
-          }),
-        ]);
-        const mkPassFollower = (idx: number, onSub: () => void) =>
+        pass1Started.push(tracked);
+        return tracked;
+      };
+      try {
+        const leader1 = trackPass1(
           precompileNativeTestOnce({
             cwd: store,
             workspaceRoot: store,
@@ -1259,16 +1245,49 @@ describe('native-fixture-compile singleflight precompilation', () => {
             storeDir: store,
             inherited: inherited1,
             cores: 4,
-            taskId: `cowshed:follower-${idx}`,
+            taskId: 'cowshed:leader1',
             env: {},
+            withdrawn: pass1Abort.signal,
             appendStderr: () => {},
             readMemoryBytes: async () => 32 * GIB,
-            onFollowerSubscribed: onSub,
-            runCompileMeasured: async () => {
+            runCompileMeasured: async (_env, fixtureDir) => {
               passCompiles += 1;
+              leader1Entered.resolve();
+              await releaseLeader1.promise;
+              writeBundle(fixtureDir);
               return { exitCode: 0, peakBytes: 2 * GIB };
             },
-          });
+          }),
+        );
+        await Promise.race([
+          leader1Entered.promise,
+          leader1.then((o) => {
+            throw new Error(`leader1 settled early: ${JSON.stringify(o)}`);
+          }),
+        ]);
+        const mkPassFollower = (idx: number, onSub: () => void) =>
+          trackPass1(
+            precompileNativeTestOnce({
+              cwd: store,
+              workspaceRoot: store,
+              workspaceDataDir: store,
+              cargoArgs: ['-p', 'cowshed-orderly-pass'],
+              fixtureCommand: 'true',
+              fixtureTimeoutMs: 60_000,
+              storeDir: store,
+              inherited: inherited1,
+              cores: 4,
+              taskId: `cowshed:follower-${idx}`,
+              env: {},
+              appendStderr: () => {},
+              readMemoryBytes: async () => 32 * GIB,
+              onFollowerSubscribed: onSub,
+              runCompileMeasured: async () => {
+                passCompiles += 1;
+                return { exitCode: 0, peakBytes: 2 * GIB };
+              },
+            }),
+          );
         const follower1a = mkPassFollower(1, () => f1Sub.resolve());
         const follower1b = mkPassFollower(2, () => f2Sub.resolve());
         await Promise.all([
@@ -1296,11 +1315,6 @@ describe('native-fixture-compile singleflight precompilation', () => {
         });
         releaseLeader1.resolve();
         const [outL1, outF1a, outF1b] = await Promise.all([leader1, follower1a, follower1b]);
-        for (const out of [outL1, outF1a, outF1b]) {
-          if (out.kind === 'compiled' || out.kind === 'waited' || out.kind === 'cached') {
-            pass1Readers.push(out.releaseArtifacts);
-          }
-        }
         expect(passCompiles).toBe(1);
         expect(outL1.kind).toBe('compiled');
         expect(outF1a.kind).toBe('waited');
@@ -1343,7 +1357,9 @@ describe('native-fixture-compile singleflight precompilation', () => {
         expect(existsSync(pool1Dir)).toBe(false);
         expect(readFileSync(join(unrelatedSibling, 'sentinel.txt'), 'utf8')).toBe('untouched\n');
       } finally {
+        pass1Abort.abort();
         releaseLeader1.resolve();
+        await Promise.allSettled(pass1Started);
         await Promise.allSettled(pass1Readers.map((r) => r()));
         await made1.pool.close();
         rmSync(unrelatedSibling, { recursive: true, force: true });
@@ -1361,36 +1377,24 @@ describe('native-fixture-compile singleflight precompilation', () => {
       const releaseLeader2 = Promise.withResolvers<void>();
       const f2aSub = Promise.withResolvers<void>();
       const f2bSub = Promise.withResolvers<void>();
+      const pass2Readers: (() => Promise<void>)[] = [];
+      const pass2Started: Promise<unknown>[] = [];
+      const pass2Abort = new AbortController();
+      const trackPass2 = <T extends Awaited<ReturnType<typeof precompileNativeTestOnce>>>(
+        p: Promise<T>,
+      ): Promise<T> => {
+        const tracked = p.then((out) => {
+          if (out.kind === 'compiled' || out.kind === 'waited' || out.kind === 'cached') {
+            pass2Readers.push(out.releaseArtifacts);
+          }
+          return out;
+        });
+        pass2Started.push(tracked);
+        return tracked;
+      };
 
       try {
-        const leader2 = precompileNativeTestOnce({
-          cwd: store,
-          workspaceRoot: store,
-          workspaceDataDir: store,
-          cargoArgs: ['-p', 'cowshed-orderly-fail'],
-          fixtureCommand: 'false',
-          fixtureTimeoutMs: 60_000,
-          storeDir: store,
-          inherited: inherited2,
-          cores: 4,
-          taskId: 'cowshed:leader2',
-          env: {},
-          appendStderr: () => {},
-          readMemoryBytes: async () => 32 * GIB,
-          runCompileMeasured: async () => {
-            failCompiles += 1;
-            leader2Entered.resolve();
-            await releaseLeader2.promise;
-            return { exitCode: 101, peakBytes: 2 * GIB };
-          },
-        });
-        await Promise.race([
-          leader2Entered.promise,
-          leader2.then((o) => {
-            throw new Error(`leader2 settled early: ${JSON.stringify(o)}`);
-          }),
-        ]);
-        const mkFailFollower = (idx: number, onSub: () => void) =>
+        const leader2 = trackPass2(
           precompileNativeTestOnce({
             cwd: store,
             workspaceRoot: store,
@@ -1401,16 +1405,48 @@ describe('native-fixture-compile singleflight precompilation', () => {
             storeDir: store,
             inherited: inherited2,
             cores: 4,
-            taskId: `cowshed:fail-follower-${idx}`,
+            taskId: 'cowshed:leader2',
             env: {},
+            withdrawn: pass2Abort.signal,
             appendStderr: () => {},
             readMemoryBytes: async () => 32 * GIB,
-            onFollowerSubscribed: onSub,
             runCompileMeasured: async () => {
               failCompiles += 1;
-              return { exitCode: 0, peakBytes: 2 * GIB };
+              leader2Entered.resolve();
+              await releaseLeader2.promise;
+              return { exitCode: 101, peakBytes: 2 * GIB };
             },
-          });
+          }),
+        );
+        await Promise.race([
+          leader2Entered.promise,
+          leader2.then((o) => {
+            throw new Error(`leader2 settled early: ${JSON.stringify(o)}`);
+          }),
+        ]);
+        const mkFailFollower = (idx: number, onSub: () => void) =>
+          trackPass2(
+            precompileNativeTestOnce({
+              cwd: store,
+              workspaceRoot: store,
+              workspaceDataDir: store,
+              cargoArgs: ['-p', 'cowshed-orderly-fail'],
+              fixtureCommand: 'false',
+              fixtureTimeoutMs: 60_000,
+              storeDir: store,
+              inherited: inherited2,
+              cores: 4,
+              taskId: `cowshed:fail-follower-${idx}`,
+              env: {},
+              appendStderr: () => {},
+              readMemoryBytes: async () => 32 * GIB,
+              onFollowerSubscribed: onSub,
+              runCompileMeasured: async () => {
+                failCompiles += 1;
+                return { exitCode: 0, peakBytes: 2 * GIB };
+              },
+            }),
+          );
         const follower2a = mkFailFollower(1, () => f2aSub.resolve());
         const follower2b = mkFailFollower(2, () => f2bSub.resolve());
         await Promise.all([
@@ -1431,16 +1467,167 @@ describe('native-fixture-compile singleflight precompilation', () => {
         const close2 = made2.pool.close();
         releaseLeader2.resolve();
         const [outL2, outF2a, outF2b] = await Promise.all([leader2, follower2a, follower2b]);
-        expect(await close2).toEqual({ ok: true });
+        // Assert failure outcomes BEFORE awaiting `close2` so an unexpected success (which acquires
+        // reader leases!) is caught immediately instead of hanging `close2`!
         expect(failCompiles).toBe(1);
         expect(outL2).toMatchObject({ kind: 'failed', exitCode: 101 });
         expect(outF2a).toMatchObject({ kind: 'failed', exitCode: 101 });
         expect(outF2b).toMatchObject({ kind: 'failed', exitCode: 101 });
+        expect(await close2).toEqual({ ok: true });
         expect(existsSync(dirname(inherited2.socket))).toBe(false);
       } finally {
+        pass2Abort.abort();
         releaseLeader2.resolve();
+        await Promise.allSettled(pass2Started);
+        await Promise.allSettled(pass2Readers.map((r) => r()));
         await made2.pool.close();
       }
+
+      // 2b) Teardown liveness proof: (a) an early follower refusal while a leader succeeds and
+      //     (b) an unexpected-success assertion failure MUST both surface the original error
+      //     promptly without hanging `pool.close()`!
+      const runWithSafeTeardown = async (
+        scenario: (args: {
+          inherited: NonNullable<ReturnType<typeof readInheritedCpuPool>>;
+          track: <T extends Awaited<ReturnType<typeof precompileNativeTestOnce>>>(p: Promise<T>) => Promise<T>;
+          abort: AbortController;
+          releaseLeader: { promise: Promise<void>; resolve: () => void };
+          poolClose: () => Promise<{ ok: boolean }>;
+        }) => Promise<void>,
+      ): Promise<Error> => {
+        const made = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
+        if (!made.ok) throw new Error(made.error);
+        const inh = readInheritedCpuPool(made.pool.environment);
+        if (inh === null) throw new Error('expected inherited pool');
+        const readers: (() => Promise<void>)[] = [];
+        const started: Promise<unknown>[] = [];
+        const abort = new AbortController();
+        const releaseLeader = Promise.withResolvers<void>();
+        const track = <T extends Awaited<ReturnType<typeof precompileNativeTestOnce>>>(p: Promise<T>): Promise<T> => {
+          const t = p.then((out) => {
+            if (out.kind === 'compiled' || out.kind === 'waited' || out.kind === 'cached') {
+              readers.push(out.releaseArtifacts);
+            }
+            return out;
+          });
+          started.push(t);
+          return t;
+        };
+        let caught: unknown;
+        try {
+          await scenario({
+            inherited: inh,
+            track,
+            abort,
+            releaseLeader,
+            poolClose: () => made.pool.close(),
+          });
+        } catch (error) {
+          caught = error;
+        } finally {
+          abort.abort();
+          releaseLeader.resolve();
+          await Promise.allSettled(started);
+          await Promise.allSettled(readers.map((r) => r()));
+          await made.pool.close();
+        }
+        if (!(caught instanceof Error)) {
+          throw new Error(`expected scenario error, got ${String(caught)}`);
+        }
+        return caught;
+      };
+
+      const earlyFollowerErr = await runWithSafeTeardown(async ({ inherited, track, releaseLeader }) => {
+        const entered = Promise.withResolvers<void>();
+        const leader = track(
+          precompileNativeTestOnce({
+            cwd: store,
+            workspaceRoot: store,
+            workspaceDataDir: store,
+            cargoArgs: ['-p', 'cowshed-teardown-early-follower'],
+            fixtureCommand: 'true',
+            fixtureTimeoutMs: 60_000,
+            storeDir: store,
+            inherited,
+            cores: 4,
+            taskId: 'cowshed:teardown-leader',
+            env: {},
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            runCompileMeasured: async (_env, fixtureDir) => {
+              entered.resolve();
+              await releaseLeader.promise;
+              writeBundle(fixtureDir);
+              return { exitCode: 0, peakBytes: 1 * GIB };
+            },
+          }),
+        );
+        await entered.promise;
+        // Inject an early follower refusal (aborted signal) while the leader finishes and acquires a reader lease.
+        const followerAbort = new AbortController();
+        followerAbort.abort();
+        const refusedFollower = await track(
+          precompileNativeTestOnce({
+            cwd: store,
+            workspaceRoot: store,
+            workspaceDataDir: store,
+            cargoArgs: ['-p', 'cowshed-teardown-early-follower'],
+            fixtureCommand: 'true',
+            fixtureTimeoutMs: 60_000,
+            storeDir: store,
+            inherited,
+            cores: 4,
+            taskId: 'cowshed:teardown-follower',
+            env: {},
+            withdrawn: followerAbort.signal,
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+          }),
+        );
+        releaseLeader.resolve();
+        await leader;
+        if (refusedFollower.kind === 'failed') {
+          throw new Error('injected-early-follower-refusal');
+        }
+      });
+      expect(earlyFollowerErr.message).toBe('injected-early-follower-refusal');
+
+      const unexpectedSuccessErr = await runWithSafeTeardown(async ({ inherited, track, releaseLeader, poolClose }) => {
+        const entered = Promise.withResolvers<void>();
+        const leader = track(
+          precompileNativeTestOnce({
+            cwd: store,
+            workspaceRoot: store,
+            workspaceDataDir: store,
+            cargoArgs: ['-p', 'cowshed-teardown-unexpected-pass'],
+            fixtureCommand: 'true',
+            fixtureTimeoutMs: 60_000,
+            storeDir: store,
+            inherited,
+            cores: 4,
+            taskId: 'cowshed:teardown-unexpected-pass',
+            env: {},
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            runCompileMeasured: async (_env, fixtureDir) => {
+              entered.resolve();
+              await releaseLeader.promise;
+              writeBundle(fixtureDir);
+              return { exitCode: 0, peakBytes: 1 * GIB };
+            },
+          }),
+        );
+        await entered.promise;
+        void poolClose();
+        releaseLeader.resolve();
+        const out = await leader;
+        // Checking outcome BEFORE awaiting `poolClose()` throws immediately; `finally` releases the
+        // individually tracked reader so `pool.close()` resolves without hanging!
+        if (out.kind !== 'failed') {
+          throw new Error('injected-unexpected-success');
+        }
+      });
+      expect(unexpectedSuccessErr.message).toBe('injected-unexpected-success');
 
       // 3) Contrast: explicit `AbortSignal` withdrawal MUST cancel cleanly instead of succeeding!
       const made3 = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
@@ -1624,7 +1811,9 @@ describe('native-fixture-compile singleflight precompilation', () => {
         { mode: 0o755 },
       );
       const savedMbx = process.env.COWSHED_MBX_SOCKET;
+      const savedMbxScheduler = process.env.MBX_SCHEDULER;
       delete process.env.COWSHED_MBX_SOCKET;
+      delete process.env.MBX_SCHEDULER;
       let gateSock: Socket | null = null;
       try {
         const makeExec = (shard: number) =>
@@ -1685,6 +1874,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         expect(existsSync(e2ePoolDir)).toBe(false);
       } finally {
         if (savedMbx !== undefined) process.env.COWSHED_MBX_SOCKET = savedMbx;
+        if (savedMbxScheduler !== undefined) process.env.MBX_SCHEDULER = savedMbxScheduler;
         gateSock?.destroy();
         for (const s of proxySockets) s.destroy();
         await new Promise<void>((done) => gateServer.close(() => done()));

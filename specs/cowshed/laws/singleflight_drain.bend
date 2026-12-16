@@ -24,6 +24,9 @@ type FlightJoinAction is Data:
   JoinCacheHitReader{}
   JoinCacheHitFailed{}
 
+type FlightJoinResult is Data:
+  FlightJoinResult{state: PoolLifecycleState, action: FlightJoinAction}
+
 def pred_nat(n: Nat) -> Nat:
   match n:
     case 0n:
@@ -36,21 +39,24 @@ def state_active_readers(state: PoolLifecycleState) -> Nat:
     case PoolLifecycleState{closing, runningFlights, activeReaders}:
       activeReaders
 
-# Decide how a new caller joins a singleflight key given shutdown state and current flight phase.
-def flight_join_action(closing: Bool, phase: FlightPhase) -> FlightJoinAction:
-  match closing:
-    case True{}:
-      JoinRejectClosing{}
-    case False{}:
-      match phase:
-        case FlightAbsent{}:
-          JoinAsLeader{}
-        case FlightRunning{}:
-          JoinAsFollower{}
-        case FlightSucceeded{}:
-          JoinCacheHitReader{}
-        case FlightFailed{}:
-          JoinCacheHitFailed{}
+# Atomically decide how a new caller joins a singleflight key AND update pool lifecycle counts
+# inside the proven kernel (zero external counter increments in callers).
+def flight_join_step(state: PoolLifecycleState, phase: FlightPhase) -> FlightJoinResult:
+  match state:
+    case PoolLifecycleState{closing, runningFlights, activeReaders}:
+      match closing:
+        case True{}:
+          FlightJoinResult{PoolLifecycleState{True{}, runningFlights, activeReaders}, JoinRejectClosing{}}
+        case False{}:
+          match phase:
+            case FlightAbsent{}:
+              FlightJoinResult{PoolLifecycleState{False{}, 1n+runningFlights, activeReaders}, JoinAsLeader{}}
+            case FlightRunning{}:
+              FlightJoinResult{PoolLifecycleState{False{}, runningFlights, activeReaders}, JoinAsFollower{}}
+            case FlightSucceeded{}:
+              FlightJoinResult{PoolLifecycleState{False{}, runningFlights, 1n+activeReaders}, JoinCacheHitReader{}}
+            case FlightFailed{}:
+              FlightJoinResult{PoolLifecycleState{False{}, runningFlights, activeReaders}, JoinCacheHitFailed{}}
 
 # Complete an in-flight leader:
 # - on success, reserve `1 + followerCount` active reader leases BEFORE releasing the running flight slot
@@ -99,17 +105,56 @@ def pool_can_delete_dir(state: PoolLifecycleState) -> Bool:
 # --- Machine-checked laws ---------------------------------------------------------------
 
 law closing_rejects_all_new_joins:
+  for +running: Nat
+  for +readers: Nat
   for +phase: FlightPhase
-  {flight_join_action(True{}, phase) == JoinRejectClosing{} : FlightJoinAction}
+  {flight_join_step(PoolLifecycleState{True{}, running, readers}, phase) == FlightJoinResult{PoolLifecycleState{True{}, running, readers}, JoinRejectClosing{}} : FlightJoinResult}
 
-def closing_rejects_all_new_joins(phase):
+def closing_rejects_all_new_joins(running, readers, phase):
   {==}
 
 law running_flight_never_spawns_second_leader:
-  for +state: PoolLifecycleState
-  {flight_join_action(False{}, FlightRunning{}) == JoinAsFollower{} : FlightJoinAction}
+  for +running: Nat
+  for +readers: Nat
+  {flight_join_step(PoolLifecycleState{False{}, running, readers}, FlightRunning{}) == FlightJoinResult{PoolLifecycleState{False{}, running, readers}, JoinAsFollower{}} : FlightJoinResult}
 
-def running_flight_never_spawns_second_leader(state):
+def running_flight_never_spawns_second_leader(running, readers):
+  {==}
+
+law join_leader_increments_running_by_one:
+  for +running: Nat
+  for +readers: Nat
+  {flight_join_step(PoolLifecycleState{False{}, running, readers}, FlightAbsent{}) == FlightJoinResult{PoolLifecycleState{False{}, 1n+running, readers}, JoinAsLeader{}} : FlightJoinResult}
+
+def join_leader_increments_running_by_one(running, readers):
+  {==}
+
+law join_cache_hit_increments_readers_by_one:
+  for +running: Nat
+  for +readers: Nat
+  {flight_join_step(PoolLifecycleState{False{}, running, readers}, FlightSucceeded{}) == FlightJoinResult{PoolLifecycleState{False{}, running, 1n+readers}, JoinCacheHitReader{}} : FlightJoinResult}
+
+def join_cache_hit_increments_readers_by_one(running, readers):
+  {==}
+
+law complete_success_adds_all_readers_and_decrements_running:
+  for +closing: Bool
+  for +r: Nat
+  for +readers: Nat
+  for +followers: Nat
+  {flight_complete_step(PoolLifecycleState{closing, 1n+r, readers}, True{}, followers) == PoolLifecycleState{closing, r, Nat.add(1n+followers, readers)} : PoolLifecycleState}
+
+def complete_success_adds_all_readers_and_decrements_running(closing, r, readers, followers):
+  {==}
+
+law complete_failure_decrements_running_and_preserves_readers:
+  for +closing: Bool
+  for +r: Nat
+  for +readers: Nat
+  for +followers: Nat
+  {flight_complete_step(PoolLifecycleState{closing, 1n+r, readers}, False{}, followers) == PoolLifecycleState{closing, r, readers} : PoolLifecycleState}
+
+def complete_failure_decrements_running_and_preserves_readers(closing, r, readers, followers):
   {==}
 
 law no_delete_while_running:

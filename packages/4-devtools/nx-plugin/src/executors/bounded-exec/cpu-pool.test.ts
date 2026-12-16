@@ -22,8 +22,12 @@ import { ownedSocketDirectory, socketNamespace } from '../../testing.js';
 import { type CpuPool, createCpuPool, joinCpuPoolFlight, takeParentCpuTokens, type TokenGrant } from './cpu-pool.js';
 import { type CpuLeaseProgress, type CpuLeaseQueued, HEARTBEAT_MS } from './lease-wait.js';
 import {
+  type BirthIdentity,
   collectOwnedMembers,
+  createDarwinBootstrapProbes,
   createHostOwnedMemberProbes,
+  createLinuxBootstrapProbes,
+  parseDarwinPsTable,
   readLinuxProcGroupPids,
   retireOwnedMembers,
 } from './owned-members.js';
@@ -1313,24 +1317,24 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
   });
 
   it('fails closed in collectOwnedMembers when membership probes fail and ignores PID-reused entries', async () => {
-    const knownBirths = new Map<number, number>([[200, 1_000_000]]);
-    // Unreadable group probe MUST fail closed (`ok: false`), never returning empty!
+    const us = (birthUs: number): BirthIdentity => ({ birthUs, precision: 'us' });
+    const knownBirths = new Map<number, BirthIdentity>([[200, us(1_000_000)]]);
+    // Unreadable group probe MUST fail closed (`ok: false`, `probeFailed: true`), never returning empty!
     const failedGroup = collectOwnedMembers({
       selfPid: 100,
       rootPid: 200,
       childAlive: true,
-      rootBirthUs: 1_000_000,
+      rootBirth: us(1_000_000),
       knownBirths,
       probes: {
         platform: 'darwin',
-        groupPids: () => {
-          throw new Error('EPERM reading process group');
-        },
-        childPids: () => [],
-        startedUs: () => 1_000_000,
+        groupPids: () => ({ kind: 'error', reason: 'EPERM reading process group' }),
+        childPids: () => ({ kind: 'ok', pids: [] }),
+        startedUs: () => ({ kind: 'ok', birthUs: 1_000_000, precision: 'us' }),
       },
     });
     expect(failedGroup.ok).toBe(false);
+    expect(failedGroup.probeFailed).toBe(true);
     if (!failedGroup.ok) {
       expect(failedGroup.reason).toContain('EPERM');
     }
@@ -1341,54 +1345,62 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       selfPid: 100,
       rootPid: 200,
       childAlive: false,
-      rootBirthUs: 1_000_000,
+      rootBirth: us(1_000_000),
       knownBirths,
       probes: {
         platform: 'darwin',
-        groupPids: () => [200, 300],
-        childPids: (pid) => (pid === 200 ? [999] : []),
-        startedUs: (pid) => (pid === 200 ? 9_999_999 : pid === 999 ? 9_999_999 : 2_000_000),
+        groupPids: () => ({ kind: 'ok', pids: [200, 300] }),
+        childPids: (pid) => ({ kind: 'ok', pids: pid === 200 ? [999] : [] }),
+        startedUs: (pid) =>
+          pid === 200
+            ? { kind: 'ok', birthUs: 9_999_999, precision: 'us' }
+            : pid === 999
+              ? { kind: 'ok', birthUs: 9_999_999, precision: 'us' }
+              : { kind: 'ok', birthUs: 2_000_000, precision: 'us' },
       },
     });
-    expect(reused).toMatchObject({ ok: true, members: [{ pid: 300, birthUs: 2_000_000 }] });
+    expect(reused).toMatchObject({
+      ok: true,
+      members: [{ pid: 300, birthUs: 2_000_000, precision: 'us', inGroup: true }],
+    });
     expect(knownBirths.has(200)).toBe(false);
     expect(knownBirths.has(999)).toBe(false);
 
-    // Dead PID (`startedUs === null`) MUST be evicted from `knownBirths` so it never grows monotonically.
-    const deadEvict = new Map<number, number>([
-      [501, 5_000_000],
-      [502, 5_100_000],
+    // Dead PID (`kind: 'gone'`) MUST be evicted from `knownBirths` so it never grows monotonically.
+    const deadEvict = new Map<number, BirthIdentity>([
+      [501, us(5_000_000)],
+      [502, us(5_100_000)],
     ]);
     const evictRes = collectOwnedMembers({
       selfPid: 100,
       rootPid: 200,
       childAlive: false,
-      rootBirthUs: 1_000_000,
+      rootBirth: us(1_000_000),
       knownBirths: deadEvict,
       probes: {
         platform: 'darwin',
-        groupPids: () => [],
-        childPids: () => [],
-        startedUs: (pid) => (pid === 502 ? 5_100_000 : null),
+        groupPids: () => ({ kind: 'ok', pids: [] }),
+        childPids: () => ({ kind: 'ok', pids: [] }),
+        startedUs: (pid) => (pid === 502 ? { kind: 'ok', birthUs: 5_100_000, precision: 'us' } : { kind: 'gone' }),
       },
     });
     expect(evictRes).toMatchObject({ ok: true, members: [{ pid: 502, birthUs: 5_100_000 }] });
     expect(deadEvict.has(501)).toBe(false);
     expect(deadEvict.has(502)).toBe(true);
 
-    // Parent disappearing mid-enumeration (`startedUs` valid before `childPids`, `null` after) while
+    // Parent disappearing mid-enumeration (`startedUs` ok before `childPids`, `gone` after) while
     // returning an outside-group child ID MUST fail closed as a persistent `unresolved-observation-gap`
     // even if a subsequent group probe would look empty — NEVER returning clean success OR signalling
     // the unverified child!
     let parentReads = 0;
     let groupCalls = 0;
-    const gapBirths = new Map<number, number>();
+    const gapBirths = new Map<number, BirthIdentity>();
     const signalledGap: number[] = [];
     const gapRetire = await retireOwnedMembers({
       selfPid: 100,
       rootPid: 200,
       isChildAlive: () => groupCalls === 0,
-      rootBirthUs: 1_000_000,
+      rootBirth: us(1_000_000),
       knownBirths: gapBirths,
       maxRounds: 3,
       pauseMs: 1,
@@ -1397,15 +1409,15 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
         groupPids: () => {
           groupCalls += 1;
           // Round 1 sees parent 200; round 2 would look empty because child 888 left the group!
-          return groupCalls === 1 ? [200] : [];
+          return { kind: 'ok', pids: groupCalls === 1 ? [200] : [] };
         },
-        childPids: (pid) => (pid === 200 ? [888] : []),
+        childPids: (pid) => ({ kind: 'ok', pids: pid === 200 ? [888] : [] }),
         startedUs: (pid) => {
           if (pid === 200) {
             parentReads += 1;
-            return parentReads === 1 ? 1_000_000 : null;
+            return parentReads === 1 ? { kind: 'ok', birthUs: 1_000_000, precision: 'us' } : { kind: 'gone' };
           }
-          return pid === 888 ? 8_000_000 : null;
+          return pid === 888 ? { kind: 'ok', birthUs: 8_000_000, precision: 'us' } : { kind: 'gone' };
         },
       },
       signalMember: (member) => {
@@ -1418,6 +1430,117 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     }
     expect(gapBirths.has(888)).toBe(false);
     expect(signalledGap).not.toContain(888);
+
+    // Probe failure AFTER a previously valid reading MUST feed into `observationGap` and fail closed
+    // (never silently evicting as `gone`!).
+    let secondReadCount = 0;
+    const afterValidBirths = new Map<number, BirthIdentity>([[410, us(4_100_000)]]);
+    const afterValidRetire = await retireOwnedMembers({
+      selfPid: 100,
+      rootPid: 200,
+      isChildAlive: () => false,
+      rootBirth: us(1_000_000),
+      knownBirths: afterValidBirths,
+      maxRounds: 3,
+      pauseMs: 1,
+      probes: {
+        platform: 'linux',
+        groupPids: () => ({ kind: 'ok', pids: [] }),
+        childPids: () => ({ kind: 'ok', pids: [] }),
+        startedUs: (pid) => {
+          if (pid !== 410) return { kind: 'gone' };
+          secondReadCount += 1;
+          return secondReadCount === 1
+            ? { kind: 'ok', birthUs: 4_100_000, precision: 'us' }
+            : { kind: 'error', reason: 'EACCES reading /proc/410/stat' };
+        },
+      },
+      signalMember: () => {},
+    });
+    expect(afterValidRetire.ok).toBe(false);
+    if (!afterValidRetire.ok) {
+      expect(afterValidRetire.reason).toContain('EACCES');
+    }
+    expect(afterValidBirths.has(410)).toBe(true);
+
+    // Whole-second `precision: 's'` fallback (Darwin `ps lstart`) MUST fail closed when verifying a
+    // remembered outside-group PID whose birth falls in the same 1-second bucket (cannot distinguish
+    // two lives in the same second) and MUST NOT signal that PID!
+    const coarseBirths = new Map<number, BirthIdentity>([[610, { birthUs: 1_700_000_000_000_000, precision: 's' }]]);
+    const coarseSignalled: number[] = [];
+    const coarseRetire = await retireOwnedMembers({
+      selfPid: 100,
+      rootPid: 200,
+      isChildAlive: () => false,
+      rootBirth: { birthUs: 1_700_000_000_000_000, precision: 's' },
+      knownBirths: coarseBirths,
+      maxRounds: 2,
+      pauseMs: 1,
+      probes: {
+        platform: 'darwin',
+        groupPids: () => ({ kind: 'ok', pids: [] }),
+        childPids: () => ({ kind: 'ok', pids: [] }),
+        startedUs: (pid) =>
+          pid === 610 ? { kind: 'ok', birthUs: 1_700_000_000_000_000, precision: 's' } : { kind: 'gone' },
+      },
+      signalMember: (member) => {
+        coarseSignalled.push(member.pid);
+      },
+    });
+    expect(coarseRetire.ok).toBe(false);
+    if (!coarseRetire.ok) {
+      expect(coarseRetire.reason).toContain('ambiguous-birth-precision');
+    }
+    expect(coarseSignalled).toEqual([]);
+
+    // Darwin bootstrap `parseDarwinPsTable` + `createDarwinBootstrapProbes`:
+    // (a) malformed `ps` row MUST fail closed (`malformed-proc-row`, feeding into `probeFailed: true`),
+    // (b) valid multi-process walk takes ONLY ONE `ps` snapshot per `collectOwnedMembers` pass!
+    const malformedPs = parseDarwinPsTable('101 1 101 Mon Dec 16 10:00:00 2026\nCORRUPT LINE\n');
+    expect(malformedPs.ok).toBe(false);
+    if (!malformedPs.ok) {
+      expect(malformedPs.reason).toContain('malformed-proc-row');
+    }
+    let darwinReads = 0;
+    const darwinSinglePass = createDarwinBootstrapProbes(() => {
+      darwinReads += 1;
+      return parseDarwinPsTable(
+        [
+          '200 100 200 Mon Dec 16 10:00:00 2026',
+          '201 200 200 Mon Dec 16 10:00:01 2026',
+          '202 201 200 Mon Dec 16 10:00:02 2026',
+        ].join('\n'),
+      );
+    });
+    const darwinWalk = collectOwnedMembers({
+      selfPid: 100,
+      groupPid: 200,
+      rootPid: 200,
+      childAlive: true,
+      rootBirth: null,
+      knownBirths: new Map(),
+      probes: darwinSinglePass,
+    });
+    expect(darwinWalk.ok).toBe(true);
+    expect(darwinReads).toBe(1);
+    if (darwinWalk.ok) {
+      expect(darwinWalk.members.map((m) => m.pid).sort((a, b) => a - b)).toEqual([200, 201, 202]);
+    }
+    const darwinMalformedProbes = createDarwinBootstrapProbes(() => parseDarwinPsTable('200 100 200 NOT_A_DATE_ROW\n'));
+    const darwinBadWalk = collectOwnedMembers({
+      selfPid: 100,
+      groupPid: 200,
+      rootPid: 200,
+      childAlive: false,
+      rootBirth: null,
+      knownBirths: new Map(),
+      probes: darwinMalformedProbes,
+    });
+    expect(darwinBadWalk.ok).toBe(false);
+    expect(darwinBadWalk.probeFailed).toBe(true);
+    if (!darwinBadWalk.ok) {
+      expect(darwinBadWalk.reason).toContain('malformed-proc-row');
+    }
 
     // Cold `procinfo` bootstrap fallback: when `@smoothbricks/procinfo` throws a missing-addon error
     // (e.g. cold checkout building `procinfo:napi-*` itself), `createHostOwnedMemberProbes` falls back
@@ -1445,6 +1568,7 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
         }),
       );
       let descPid = 0;
+      let descConfirmedDead = false;
       try {
         descPid = await new Promise<number>((resolve, reject) => {
           let buf = '';
@@ -1458,15 +1582,18 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
         });
         const rootPid = child.pid;
         if (rootPid === undefined) throw new Error('missing child pid');
-        const rootBirth = bootProbes.startedUs(rootPid);
-        expect(typeof rootBirth).toBe('number');
-        const bootBirths = new Map<number, number>();
+        const rootBirthRes = bootProbes.startedUs(rootPid);
+        expect(rootBirthRes.kind).toBe('ok');
+        const rootBirth: BirthIdentity | null =
+          rootBirthRes.kind === 'ok' ? { birthUs: rootBirthRes.birthUs, precision: rootBirthRes.precision } : null;
+        const bootBirths = new Map<number, BirthIdentity>();
         if (rootBirth !== null) bootBirths.set(rootPid, rootBirth);
         const found = collectOwnedMembers({
           selfPid: rootPid,
+          groupPid: rootPid,
           rootPid,
           childAlive: true,
-          rootBirthUs: rootBirth,
+          rootBirth,
           knownBirths: bootBirths,
           probes: bootProbes,
         });
@@ -1476,9 +1603,10 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
         }
         const retired = await retireOwnedMembers({
           selfPid: rootPid,
+          groupPid: rootPid,
           rootPid,
           isChildAlive: () => childAlive,
-          rootBirthUs: rootBirth,
+          rootBirth,
           knownBirths: bootBirths,
           probes: bootProbes,
           maxRounds: 20,
@@ -1498,6 +1626,7 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
           process.kill(descPid, 0);
         } catch {
           descStillAlive = false;
+          descConfirmedDead = true;
         }
         expect(descStillAlive).toBe(false);
       } finally {
@@ -1508,7 +1637,7 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
             // Already dead.
           }
         }
-        if (descPid > 0) {
+        if (descPid > 0 && !descConfirmedDead) {
           try {
             process.kill(descPid, 'SIGKILL');
           } catch {
@@ -1522,20 +1651,21 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     // be signalled & retired by `retireOwnedMembers`, and MUST fail closed if it survives!
     let outsideAlive = true;
     const signalledOutside: number[] = [];
-    const outsideBirths = new Map<number, number>([[600, 6_000_000]]);
+    const outsideBirths = new Map<number, BirthIdentity>([[600, us(6_000_000)]]);
     const retiredOutside = await retireOwnedMembers({
       selfPid: 100,
       rootPid: 200,
       isChildAlive: () => false,
-      rootBirthUs: 1_000_000,
+      rootBirth: us(1_000_000),
       knownBirths: outsideBirths,
       maxRounds: 3,
       pauseMs: 1,
       probes: {
         platform: 'linux',
-        groupPids: () => [],
-        childPids: () => [],
-        startedUs: (pid) => (pid === 600 && outsideAlive ? 6_000_000 : null),
+        groupPids: () => ({ kind: 'ok', pids: [] }),
+        childPids: () => ({ kind: 'ok', pids: [] }),
+        startedUs: (pid) =>
+          pid === 600 && outsideAlive ? { kind: 'ok', birthUs: 6_000_000, precision: 'us' } : { kind: 'gone' },
       },
       signalMember: (member) => {
         signalledOutside.push(member.pid);
@@ -1547,20 +1677,20 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     expect(outsideBirths.has(600)).toBe(false);
 
     // If the outside-group descendant refuses to die, `retireOwnedMembers` fails closed with `members-left`.
-    const stubbornBirths = new Map<number, number>([[700, 7_000_000]]);
+    const stubbornBirths = new Map<number, BirthIdentity>([[700, us(7_000_000)]]);
     const stubbornRes = await retireOwnedMembers({
       selfPid: 100,
       rootPid: 200,
       isChildAlive: () => false,
-      rootBirthUs: 1_000_000,
+      rootBirth: us(1_000_000),
       knownBirths: stubbornBirths,
       maxRounds: 2,
       pauseMs: 1,
       probes: {
         platform: 'linux',
-        groupPids: () => [],
-        childPids: () => [],
-        startedUs: (pid) => (pid === 700 ? 7_000_000 : null),
+        groupPids: () => ({ kind: 'ok', pids: [] }),
+        childPids: () => ({ kind: 'ok', pids: [] }),
+        startedUs: (pid) => (pid === 700 ? { kind: 'ok', birthUs: 7_000_000, precision: 'us' } : { kind: 'gone' }),
       },
       signalMember: () => {},
     });
@@ -1575,13 +1705,13 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       selfPid: 100,
       rootPid: 200,
       childAlive: false,
-      rootBirthUs: 1_000_000,
+      rootBirth: us(1_000_000),
       knownBirths: new Map(),
       probes: {
         platform: 'linux',
         groupPids: null,
-        childPids: () => [],
-        startedUs: () => null,
+        childPids: () => ({ kind: 'ok', pids: [] }),
+        startedUs: () => ({ kind: 'gone' }),
       },
     });
     expect(linuxNoGroup.ok).toBe(false);
@@ -1591,21 +1721,26 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
 
     // Root exited (`childAlive: false`) with a live reparented member in the group (`pgrp` match)
     // AND a surviving member tracked in `knownBirths` MUST both be reported!
-    const trackedBirths = new Map<number, number>([
-      [200, 1_000_000],
-      [450, 4_500_000],
+    const trackedBirths = new Map<number, BirthIdentity>([
+      [200, us(1_000_000)],
+      [450, us(4_500_000)],
     ]);
     const postRootExit = collectOwnedMembers({
       selfPid: 100,
       rootPid: 200,
       childAlive: false,
-      rootBirthUs: 1_000_000,
+      rootBirth: us(1_000_000),
       knownBirths: trackedBirths,
       probes: {
         platform: 'linux',
-        groupPids: () => [350],
-        childPids: () => [],
-        startedUs: (pid) => (pid === 350 ? 3_500_000 : pid === 450 ? 4_500_000 : null),
+        groupPids: () => ({ kind: 'ok', pids: [350] }),
+        childPids: () => ({ kind: 'ok', pids: [] }),
+        startedUs: (pid) =>
+          pid === 350
+            ? { kind: 'ok', birthUs: 3_500_000, precision: 'us' }
+            : pid === 450
+              ? { kind: 'ok', birthUs: 4_500_000, precision: 'us' }
+              : { kind: 'gone' },
       },
     });
     expect(postRootExit.ok).toBe(true);
@@ -1613,19 +1748,106 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       expect(postRootExit.members.map((m) => m.pid).sort((a, b) => a - b)).toEqual([350, 450]);
     }
 
-    // Synthetic Linux `/proc/<pid>/stat` parsing handles spaces/parens in comm and matches exact `pgrp`.
+    // Synthetic Linux `/proc/<pid>/stat` parsing handles spaces/parens in comm, matches exact `pgrp`,
+    // and FAILS CLOSED (`malformed-proc-row`, `probeFailed: true`) on malformed `/proc/<pid>/stat` lines!
     const fakeProc = await ownedSocketDirectory('fake-proc-', 'stat');
     mkdirSync(join(fakeProc, '101'), { recursive: true });
     mkdirSync(join(fakeProc, '202'), { recursive: true });
     mkdirSync(join(fakeProc, '303'), { recursive: true });
-    await writeFile(join(fakeProc, '101', 'stat'), '101 (my (weird) proc) S 1 777 777 0 -1\n');
-    await writeFile(join(fakeProc, '202', 'stat'), '202 (other) S 1 888 888 0 -1\n');
-    await writeFile(join(fakeProc, '303', 'stat'), '303 (child) R 101 777 777 0 -1\n');
+    const tailFields = '0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 12345';
+    await writeFile(join(fakeProc, '101', 'stat'), `101 (my (weird) proc) S 1 777 777 ${tailFields}\n`);
+    await writeFile(join(fakeProc, '202', 'stat'), `202 (other) S 1 888 888 ${tailFields}\n`);
+    await writeFile(join(fakeProc, '303', 'stat'), `303 (child) R 101 777 777 ${tailFields}\n`);
     try {
-      expect(readLinuxProcGroupPids(777, fakeProc).sort((a, b) => a - b)).toEqual([101, 303]);
+      const goodProc = readLinuxProcGroupPids(777, fakeProc);
+      expect(goodProc.kind).toBe('ok');
+      if (goodProc.kind === 'ok') {
+        expect([...goodProc.pids].sort((a, b) => a - b)).toEqual([101, 303]);
+      }
+      // Inject a malformed `/proc/404/stat` row (missing `)` / fields) -> MUST fail closed, never skip as gone!
+      mkdirSync(join(fakeProc, '404'), { recursive: true });
+      await writeFile(join(fakeProc, '404', 'stat'), '404 CORRUPT_NO_PAREN\n');
+      const badProc = readLinuxProcGroupPids(777, fakeProc);
+      expect(badProc.kind).toBe('error');
+      if (badProc.kind === 'error') {
+        expect(badProc.reason).toContain('malformed-proc-row');
+      }
+      const badLinuxWalk = collectOwnedMembers({
+        selfPid: 100,
+        groupPid: 777,
+        rootPid: 101,
+        childAlive: false,
+        rootBirth: null,
+        knownBirths: new Map(),
+        probes: createLinuxBootstrapProbes(fakeProc),
+      });
+      expect(badLinuxWalk.ok).toBe(false);
+      expect(badLinuxWalk.probeFailed).toBe(true);
+      if (!badLinuxWalk.ok) {
+        expect(badLinuxWalk.reason).toContain('malformed-proc-row');
+      }
     } finally {
       rmSync(fakeProc, { recursive: true, force: true });
     }
+  });
+
+  it('taints locks and refuses clear-owner + queued conflicting grants when an attached owner guard disconnects unacknowledged', async () => {
+    const made = await createCpuPool(4, NEVER, { bytes: 8 * 1024 ** 3, source: 'test' });
+    if (!made.ok) throw new Error(made.error);
+    pools.push(made.pool);
+    const parent = readInheritedCpuPool(made.pool.environment);
+    if (parent === null) throw new Error('expected inherited pool');
+
+    const lockId = 'cargo:guard-disconnect-taint';
+    const holder = await takeParentCpuTokens(parent, 1, null, { lockIds: [lockId] });
+    expect(holder.granted).toBe(true);
+    if (!holder.granted || holder.ownerToken === null) return;
+
+    // Attach owner guard (simulating `peak-waiter` owning a command with an outside-group child).
+    const guard = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'attach-owner', version: 2, ownerToken: holder.ownerToken }),
+    );
+    expect(await guard.next()).toEqual({ ok: true, owner: 'attached' });
+
+    // Queue a conflicting grant on the same Cargo lock.
+    const waiter = childOf(
+      parent.socket,
+      JSON.stringify({
+        op: 'cpu-pool',
+        version: 2,
+        want: 1,
+        memory: { kind: 'flat', bytes: 0 },
+        lockIds: [lockId],
+      }),
+    );
+    expect(await waiter.next()).toMatchObject({ ok: true, lease: 'queued' });
+
+    // Simulate forced waiter/guard disconnect BEFORE sending affirmative `owner-retired: { ok: true }`:
+    // the pool MUST taint immediately, refuse the queued conflicting waiter with `lock-tainted`,
+    // and refuse `clear-owner` from the still-alive holder (`missing_guard_ack_always_taints`)!
+    guard.socket.destroy();
+    await guard.closed;
+
+    const waiterReply = await waiter.next();
+    expect(waiterReply).toMatchObject({ ok: false, code: 'lock-tainted' });
+    expect(await holder.clearOwner?.()).toBe(false);
+
+    // Even after the holder releases its socket, a fresh conflicting request MUST still be refused!
+    holder.release();
+    await holder.closed;
+    const afterRelease = childOf(
+      parent.socket,
+      JSON.stringify({
+        op: 'cpu-pool',
+        version: 2,
+        want: 1,
+        memory: { kind: 'flat', bytes: 0 },
+        lockIds: [lockId],
+      }),
+    );
+    expect(await afterRelease.next()).toMatchObject({ ok: false, code: 'lock-tainted' });
+    await afterRelease.closed;
   });
 
   it('refuses clear-owner once a guard taints the grant and coerces zero exitCode on failed complete-flight', async () => {

@@ -4,6 +4,7 @@ import { decide_lock_retirement, merge_observation_gap } from '@smoothbricks/exe
 import { DEADLINE_PATIENCE } from '../../process-group.js';
 import { HOST_MEMORY } from './host-memory.js';
 import {
+  type BirthIdentity,
   collectOwnedMembers,
   HOST_OWNED_MEMBER_PROBES,
   retainDescendantBirths,
@@ -36,7 +37,7 @@ interface BunSubprocess {
 /** The two Bun APIs the waiter uses. */
 interface BunSpawner {
   readonly version: string;
-  spawn(argv: string[], options: { stdio: (number | 'inherit' | 'ignore')[] }): BunSubprocess;
+  spawn(argv: string[], options: { stdio: (number | 'inherit' | 'ignore')[]; detached?: boolean }): BunSubprocess;
 }
 
 function isBunSpawner(runtime: unknown): runtime is BunSpawner {
@@ -190,7 +191,13 @@ const ignore = (): void => {};
 for (const signal of IGNORED) process.on(signal, ignore);
 let child: BunSubprocess;
 try {
-  child = bun.spawn([file, ...args], { stdio });
+  // When guarding a lock-bearing command, place the command in its own process group (`detached`)
+  // so timeout/cancellation signals escalated against the command's group NEVER kill `peak-waiter`
+  // before it finishes retiring outside-group descendants and reporting `owner-retired`!
+  child = bun.spawn(
+    [file, ...args],
+    ownerGuard !== null && process.platform !== 'win32' ? { stdio, detached: true } : { stdio },
+  );
 } catch (error) {
   const reason = error instanceof Error ? error.message : String(error);
   await ownerGuard?.sendRetired(true);
@@ -200,30 +207,32 @@ try {
 }
 report({ started: child.pid });
 const root = child.pid;
-const knownBirths = new Map<number, number>();
-let rootBirthUs: number | null = null;
-try {
-  rootBirthUs = HOST_OWNED_MEMBER_PROBES.startedUs(root);
-  if (rootBirthUs !== null) {
-    knownBirths.set(root, rootBirthUs);
-  }
-} catch {
-  // Birth probe will be re-checked fail-closed during retirement inspection.
+const commandGroupPid = ownerGuard !== null && process.platform !== 'win32' ? root : process.pid;
+const knownBirths = new Map<number, BirthIdentity>();
+let rootBirth: BirthIdentity | null = null;
+let observationGap = false;
+let observationFailure: string | null = null;
+const initialRootBirth = HOST_OWNED_MEMBER_PROBES.startedUs(root);
+if (initialRootBirth.kind === 'ok') {
+  rootBirth = { birthUs: initialRootBirth.birthUs, precision: initialRootBirth.precision };
+  knownBirths.set(root, rootBirth);
+} else if (initialRootBirth.kind === 'error') {
+  observationGap = merge_observation_gap(observationGap, { $: 'AdmitChildren' }, true);
+  observationFailure ??= `membership-unreadable: could not read root birth identity for pid ${root}: ${initialRootBirth.reason}`;
 }
 
 let childExited = false;
 void child.exited.then(() => {
   childExited = true;
 });
-let observationGap = false;
-let observationFailure: string | null = null;
 const retainOwnedBirths = (): void => {
   if (ownerGuard === null) return;
   const retained = retainDescendantBirths({
     selfPid: process.pid,
+    groupPid: commandGroupPid,
     rootPid: root,
     childAlive: !childExited,
-    rootBirthUs,
+    rootBirth,
     knownBirths,
   });
   observationGap = merge_observation_gap(observationGap, retained.stepDecision, retained.probeFailed);
@@ -242,15 +251,19 @@ const retireOwnedSubtree = (): Promise<string | null> => {
   retirePromise = (async (): Promise<string | null> => {
     const result = await retireOwnedMembers({
       selfPid: process.pid,
+      groupPid: commandGroupPid,
       rootPid: root,
       isChildAlive: () => !childExited,
-      rootBirthUs,
+      rootBirth,
       knownBirths,
       maxRounds: DEADLINE_PATIENCE.rounds,
       pauseMs: DEADLINE_PATIENCE.pauseMs,
       signalRoot: () => {
-        if (rootBirthUs !== null) {
-          signalVerifiedMember({ pid: root, birthUs: rootBirthUs }, 'SIGKILL');
+        if (rootBirth !== null) {
+          signalVerifiedMember(
+            { pid: root, birthUs: rootBirth.birthUs, precision: rootBirth.precision, inGroup: true },
+            'SIGKILL',
+          );
         } else {
           try {
             process.kill(root, 'SIGKILL');
@@ -268,9 +281,10 @@ const retireOwnedSubtree = (): Promise<string | null> => {
     await child.exited;
     const postExit = collectOwnedMembers({
       selfPid: process.pid,
+      groupPid: commandGroupPid,
       rootPid: root,
       childAlive: false,
-      rootBirthUs,
+      rootBirth,
       knownBirths,
     });
     observationGap = merge_observation_gap(observationGap, postExit.stepDecision, postExit.probeFailed);
@@ -284,11 +298,12 @@ const retireOwnedSubtree = (): Promise<string | null> => {
       postExit.outsideGroupSurvivors,
       observationGap,
       false,
+      true,
     );
     if (verdict.$ === 'TaintLocks') {
       const msg =
         postExit.members.length > 0
-          ? `members-left in group ${process.pid}: [${postExit.members.map((m) => m.pid).join(', ')}]`
+          ? `members-left in group ${commandGroupPid}: [${postExit.members.map((m) => m.pid).join(', ')}]`
           : (observationFailure ?? 'unresolved observation gap during owned subtree retirement');
       report({ retireFailed: msg });
       await ownerGuard?.sendRetired(false, msg);
@@ -353,9 +368,10 @@ if (usage === undefined) {
 if (ownerGuard !== null) {
   const inspected = collectOwnedMembers({
     selfPid: process.pid,
+    groupPid: commandGroupPid,
     rootPid: root,
     childAlive: false,
-    rootBirthUs,
+    rootBirth,
     knownBirths,
   });
   observationGap = merge_observation_gap(observationGap, inspected.stepDecision, inspected.probeFailed);
@@ -367,6 +383,7 @@ if (ownerGuard !== null) {
     inspected.outsideGroupSurvivors,
     observationGap,
     false,
+    true,
   );
   if (verdict.$ === 'TaintLocks') {
     if (inspected.ok && inspected.members.length > 0) {

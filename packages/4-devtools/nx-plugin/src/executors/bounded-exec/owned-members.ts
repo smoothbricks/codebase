@@ -14,210 +14,325 @@ import { childPids, processGroups, startedUs } from '@smoothbricks/procinfo';
  * Process membership and birth-identity inspection for `peak-waiter.ts` (`specs/cowshed/11_shell.md`,
  * "Process identity and signal ownership").
  *
- * Never treats an unavailable or unreadable kernel membership query as an empty process set on ANY
- * platform (Darwin or Linux): fails closed so the owning `cpu-pool` taints conflicting locks instead
- * of releasing them while descendants may survive. Tracks each discovered process's immutable kernel
- * birth timestamp (`startedUs`), re-checks previously observed `knownBirths` even after the root
- * leader exits, and verifies birth identity immediately before signalling so PID reuse cannot hit
- * an unrelated process.
+ * Never treats an unavailable, malformed, or unreadable kernel membership query as an empty process
+ * set or a confirmed disappearance on ANY platform (Darwin or Linux): every probe returns a
+ * discriminated `{ kind: 'ok' | 'gone' | 'error' }` result so malformed rows and probe failures feed
+ * directly into the Bend2-proven `merge_observation_gap` + `decide_lock_retirement` kernels and
+ * taint conflicting locks instead of releasing them while descendants may survive.
  */
+
+/** Birth timestamp precision: `'us'` = kernel monotonic / microsecond identity; `'s'` = coarse whole-second `ps lstart`. */
+export type BirthPrecision = 'us' | 's';
+
+export interface BirthIdentity {
+  readonly birthUs: number;
+  readonly precision: BirthPrecision;
+}
+
+export type BirthProbeResult =
+  | { readonly kind: 'ok'; readonly birthUs: number; readonly precision: BirthPrecision }
+  | { readonly kind: 'gone' }
+  | { readonly kind: 'error'; readonly reason: string };
+
+export type PidListProbeResult =
+  | { readonly kind: 'ok'; readonly pids: readonly number[] }
+  | { readonly kind: 'gone' }
+  | { readonly kind: 'error'; readonly reason: string };
 
 export interface OwnedMemberProbes {
   readonly platform: NodeJS.Platform;
-  readonly groupPids: ((pgid: number) => number[]) | null;
-  readonly childPids: (pid: number) => number[];
-  readonly startedUs: (pid: number) => number | null;
+  /** Optional per-pass snapshot hook so OS bootstrap probes (e.g. Darwin `ps`) take ONE snapshot per pass. */
+  readonly beginPass?: () => OwnedMemberProbes;
+  /** True when `groupPids` is answered from the same snapshot as `childPids` at zero extra scan cost. */
+  readonly cheapGroupInPass?: boolean;
+  readonly groupPids: ((pgid: number) => PidListProbeResult) | null;
+  readonly childPids: (pid: number) => PidListProbeResult;
+  readonly startedUs: (pid: number) => BirthProbeResult;
 }
 
 interface LinuxProcStatRow {
   readonly pid: number;
   readonly ppid: number;
   readonly pgrp: number;
-  readonly startTicks: number | null;
+  readonly startTicks: number;
 }
 
-function readLinuxProcStat(pid: number, procRoot = '/proc'): LinuxProcStatRow | null {
+type LinuxProcStatResult =
+  | { readonly kind: 'ok'; readonly row: LinuxProcStatRow }
+  | { readonly kind: 'gone' }
+  | { readonly kind: 'error'; readonly reason: string };
+
+function describeError(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function readLinuxProcStat(pid: number, procRoot = '/proc'): LinuxProcStatResult {
+  const statPath = join(procRoot, String(pid), 'stat');
   let statText: string;
   try {
-    statText = readFileSync(join(procRoot, String(pid), 'stat'), 'utf8');
+    statText = readFileSync(statPath, 'utf8');
   } catch (error) {
     const code = error instanceof Error && 'code' in error ? Reflect.get(error, 'code') : undefined;
     if (code === 'ENOENT' || code === 'ESRCH') {
-      return null;
+      return { kind: 'gone' };
     }
-    throw error;
+    return { kind: 'error', reason: `could not read ${statPath}: ${describeError(error)}` };
   }
   const closeParen = statText.lastIndexOf(')');
-  if (closeParen === -1) return null;
+  if (closeParen === -1) {
+    return { kind: 'error', reason: `malformed-proc-row: missing ')' in ${statPath}` };
+  }
   // Fields after `)`: [0]=state, [1]=ppid, [2]=pgrp, ..., [19]=starttime (field 22 of /proc/[pid]/stat)
   const rest = statText
     .slice(closeParen + 1)
     .trim()
     .split(/\s+/);
-  const ppid = Number(rest[1]);
-  const pgrp = Number(rest[2]);
-  if (!Number.isSafeInteger(ppid) || !Number.isSafeInteger(pgrp)) {
-    return null;
-  }
+  const rawPpid = rest[1];
+  const rawPgrp = rest[2];
   const rawStart = rest[19];
-  const startTicks = rawStart !== undefined && Number.isSafeInteger(Number(rawStart)) ? Number(rawStart) : null;
-  return { pid, ppid, pgrp, startTicks };
+  if (
+    rawPpid === undefined ||
+    rawPgrp === undefined ||
+    rawStart === undefined ||
+    !/^\d+$/.test(rawPpid) ||
+    !/^\d+$/.test(rawPgrp) ||
+    !/^\d+$/.test(rawStart)
+  ) {
+    return { kind: 'error', reason: `malformed-proc-row: invalid ppid/pgrp/starttime fields in ${statPath}` };
+  }
+  const ppid = Number(rawPpid);
+  const pgrp = Number(rawPgrp);
+  const startTicks = Number(rawStart);
+  if (!Number.isSafeInteger(ppid) || !Number.isSafeInteger(pgrp) || !Number.isSafeInteger(startTicks)) {
+    return { kind: 'error', reason: `malformed-proc-row: out-of-range numeric fields in ${statPath}` };
+  }
+  return { kind: 'ok', row: { pid, ppid, pgrp, startTicks } };
 }
 
 /**
  * Enumerate every live process whose kernel `pgrp` matches `pgid` by reading `<procRoot>/<pid>/stat`
- * on Linux (where `@smoothbricks/procinfo` does not expose `processGroups`). Ignores transient
- * `ENOENT`/`ESRCH` as individual processes exit during the scan, and throws on unreadable `procRoot`
- * so callers fail closed.
+ * on Linux (where `@smoothbricks/procinfo` does not expose `processGroups`). Ignores ONLY confirmed
+ * disappearances (`ENOENT`/`ESRCH`), and fails closed on unreadable `procRoot` OR any malformed
+ * `/proc/<pid>/stat` row (`malformed-proc-row`).
  */
-export function readLinuxProcGroupPids(pgid: number, procRoot = '/proc'): number[] {
-  const entries = readdirSync(procRoot);
+export function readLinuxProcGroupPids(pgid: number, procRoot = '/proc'): PidListProbeResult {
+  let entries: string[];
+  try {
+    entries = readdirSync(procRoot);
+  } catch (error) {
+    return { kind: 'error', reason: `could not list ${procRoot}: ${describeError(error)}` };
+  }
   const members: number[] = [];
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
     const pid = Number(name);
     if (!Number.isSafeInteger(pid) || pid <= 0) continue;
-    const row = readLinuxProcStat(pid, procRoot);
-    if (row !== null && row.pgrp === pgid) {
+    const stat = readLinuxProcStat(pid, procRoot);
+    if (stat.kind === 'error') {
+      return stat;
+    }
+    if (stat.kind === 'ok' && stat.row.pgrp === pgid) {
       members.push(pid);
     }
   }
-  return members;
+  return { kind: 'ok', pids: members };
 }
 
-function readLinuxProcChildPids(parentPid: number, procRoot = '/proc'): number[] {
+function readLinuxProcChildPids(parentPid: number, procRoot = '/proc'): PidListProbeResult {
   const taskDir = join(procRoot, String(parentPid), 'task');
   try {
     const tasks = readdirSync(taskDir);
     const children = new Set<number>();
     let readAnyChildrenFile = false;
     for (const tid of tasks) {
+      const childrenPath = join(taskDir, tid, 'children');
       try {
-        const text = readFileSync(join(taskDir, tid, 'children'), 'utf8').trim();
+        const text = readFileSync(childrenPath, 'utf8').trim();
         readAnyChildrenFile = true;
         if (text === '') continue;
         for (const token of text.split(/\s+/)) {
+          if (!/^\d+$/.test(token)) {
+            return {
+              kind: 'error',
+              reason: `malformed-proc-row: non-numeric child pid ${JSON.stringify(token)} in ${childrenPath}`,
+            };
+          }
           const cid = Number(token);
-          if (Number.isSafeInteger(cid) && cid > 0) children.add(cid);
+          if (!Number.isSafeInteger(cid) || cid <= 0) {
+            return {
+              kind: 'error',
+              reason: `malformed-proc-row: invalid child pid ${JSON.stringify(token)} in ${childrenPath}`,
+            };
+          }
+          children.add(cid);
         }
       } catch (error) {
         const code = error instanceof Error && 'code' in error ? Reflect.get(error, 'code') : undefined;
         if (code === 'ENOENT' || code === 'ESRCH') continue;
-        throw error;
+        return { kind: 'error', reason: `could not read ${childrenPath}: ${describeError(error)}` };
       }
     }
-    if (readAnyChildrenFile) return [...children];
+    if (readAnyChildrenFile) return { kind: 'ok', pids: [...children] };
   } catch (error) {
     const code = error instanceof Error && 'code' in error ? Reflect.get(error, 'code') : undefined;
-    if (code === 'ENOENT' || code === 'ESRCH') return [];
+    if (code === 'ENOENT' || code === 'ESRCH') return { kind: 'gone' };
+    return { kind: 'error', reason: `could not list ${taskDir}: ${describeError(error)}` };
   }
-  const entries = readdirSync(procRoot);
+  let entries: string[];
+  try {
+    entries = readdirSync(procRoot);
+  } catch (error) {
+    return { kind: 'error', reason: `could not list ${procRoot}: ${describeError(error)}` };
+  }
   const children: number[] = [];
   for (const name of entries) {
     if (!/^\d+$/.test(name)) continue;
     const pid = Number(name);
     if (!Number.isSafeInteger(pid) || pid <= 0) continue;
-    const row = readLinuxProcStat(pid, procRoot);
-    if (row !== null && row.ppid === parentPid) {
+    const stat = readLinuxProcStat(pid, procRoot);
+    if (stat.kind === 'error') return stat;
+    if (stat.kind === 'ok' && stat.row.ppid === parentPid) {
       children.push(pid);
     }
   }
-  return children;
+  return { kind: 'ok', pids: children };
 }
 
-function createLinuxBootstrapProbes(procRoot = '/proc'): OwnedMemberProbes {
+export function createLinuxBootstrapProbes(procRoot = '/proc'): OwnedMemberProbes {
   return {
     platform: 'linux',
     groupPids: (pgid: number) => readLinuxProcGroupPids(pgid, procRoot),
     childPids: (pid: number) => readLinuxProcChildPids(pid, procRoot),
-    startedUs: (pid: number) => {
-      const row = readLinuxProcStat(pid, procRoot);
-      if (row === null) return null;
-      if (row.startTicks === null) {
-        throw new Error(`could not parse starttime in ${join(procRoot, String(pid), 'stat')}`);
-      }
-      return row.startTicks;
+    startedUs: (pid: number): BirthProbeResult => {
+      const stat = readLinuxProcStat(pid, procRoot);
+      if (stat.kind === 'gone') return { kind: 'gone' };
+      if (stat.kind === 'error') return stat;
+      return { kind: 'ok', birthUs: stat.row.startTicks, precision: 'us' };
     },
   };
 }
 
-interface DarwinPsRow {
+export interface DarwinPsRow {
   readonly pid: number;
   readonly ppid: number;
   readonly pgid: number;
   readonly birthUs: number;
 }
 
-function parseDarwinLstartUs(lstart: string): number {
+export type DarwinPsTableResult =
+  { readonly ok: true; readonly rows: readonly DarwinPsRow[] } | { readonly ok: false; readonly reason: string };
+
+function parseDarwinLstartUs(
+  lstart: string,
+): { readonly ok: true; readonly birthUs: number } | { readonly ok: false; readonly reason: string } {
   const normalized = lstart.trim().replace(/\s+/g, ' ');
   const ms = Date.parse(`${normalized} UTC`);
   if (!Number.isFinite(ms)) {
-    throw new Error(`could not parse macOS ps lstart timestamp: ${JSON.stringify(lstart)}`);
+    return { ok: false, reason: `malformed-proc-row: unparseable macOS ps lstart timestamp ${JSON.stringify(lstart)}` };
   }
-  return Math.trunc(ms) * 1000;
+  return { ok: true, birthUs: Math.trunc(ms) * 1000 };
 }
 
-function readDarwinPsTable(): DarwinPsRow[] {
-  const out = execFileSync('ps', ['-Ao', 'pid=,ppid=,pgid=,lstart='], {
-    encoding: 'utf8',
-    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
-    maxBuffer: 16 * 1024 * 1024,
-    timeout: 5_000,
-  });
+/**
+ * Parse `ps -Ao pid=,ppid=,pgid=,lstart=` stdout strictly: NEVER silently skips malformed rows,
+ * returning `{ ok: false, reason: 'malformed-proc-row: ...' }` so callers fail closed into
+ * `observationGap`.
+ */
+export function parseDarwinPsTable(stdout: string): DarwinPsTableResult {
   const rows: DarwinPsRow[] = [];
-  for (const rawLine of out.split('\n')) {
+  for (const rawLine of stdout.split('\n')) {
     const line = rawLine.trim();
     if (line.length === 0) continue;
     const match = /^(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/.exec(line);
-    if (match === null) continue;
+    if (match === null) {
+      return { ok: false, reason: `malformed-proc-row: unparseable macOS ps row ${JSON.stringify(line)}` };
+    }
     const pid = Number(match[1]);
     const ppid = Number(match[2]);
     const pgid = Number(match[3]);
     const lstart = match[4];
     if (
       !Number.isSafeInteger(pid) ||
+      pid <= 0 ||
       !Number.isSafeInteger(ppid) ||
       !Number.isSafeInteger(pgid) ||
       lstart === undefined
     ) {
-      continue;
+      return { ok: false, reason: `malformed-proc-row: out-of-range macOS ps row ${JSON.stringify(line)}` };
     }
-    rows.push({ pid, ppid, pgid, birthUs: parseDarwinLstartUs(lstart) });
+    const parsedLstart = parseDarwinLstartUs(lstart);
+    if (!parsedLstart.ok) return parsedLstart;
+    rows.push({ pid, ppid, pgid, birthUs: parsedLstart.birthUs });
   }
-  return rows;
+  return { ok: true, rows };
 }
 
-function readDarwinPsStartedUs(pid: number): number | null {
+function readDarwinPsTable(): DarwinPsTableResult {
+  let out: string;
   try {
-    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+    out = execFileSync('ps', ['-Ao', 'pid=,ppid=,pgid=,lstart='], {
       encoding: 'utf8',
       env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+      maxBuffer: 16 * 1024 * 1024,
       timeout: 5_000,
-    }).trim();
-    if (out.length === 0) return null;
-    return parseDarwinLstartUs(out);
+    });
   } catch (error) {
-    const status = error instanceof Error && 'status' in error ? Reflect.get(error, 'status') : undefined;
-    const stdout = error instanceof Error && 'stdout' in error ? Reflect.get(error, 'stdout') : undefined;
-    if (status === 1 && (stdout === undefined || String(stdout).trim() === '')) {
-      return null;
-    }
-    throw error;
+    return { ok: false, reason: `could not read macOS ps process table: ${describeError(error)}` };
   }
+  return parseDarwinPsTable(out);
 }
 
-function createDarwinBootstrapProbes(): OwnedMemberProbes {
+function buildDarwinSnapshotProbes(table: DarwinPsTableResult): OwnedMemberProbes {
+  if (!table.ok) {
+    const err = { kind: 'error' as const, reason: table.reason };
+    return {
+      platform: 'darwin',
+      cheapGroupInPass: true,
+      groupPids: () => err,
+      childPids: () => err,
+      startedUs: () => err,
+    };
+  }
+  const byPid = new Map<number, DarwinPsRow>();
+  const byPgid = new Map<number, number[]>();
+  const byPpid = new Map<number, number[]>();
+  for (const row of table.rows) {
+    byPid.set(row.pid, row);
+    const grp = byPgid.get(row.pgid);
+    if (grp !== undefined) grp.push(row.pid);
+    else byPgid.set(row.pgid, [row.pid]);
+    const ch = byPpid.get(row.ppid);
+    if (ch !== undefined) ch.push(row.pid);
+    else byPpid.set(row.ppid, [row.pid]);
+  }
   return {
     platform: 'darwin',
+    cheapGroupInPass: true,
+    groupPids: (pgid: number): PidListProbeResult => ({ kind: 'ok', pids: byPgid.get(pgid) ?? [] }),
+    childPids: (pid: number): PidListProbeResult =>
+      byPid.has(pid) ? { kind: 'ok', pids: byPpid.get(pid) ?? [] } : { kind: 'gone' },
+    startedUs: (pid: number): BirthProbeResult => {
+      const row = byPid.get(pid);
+      return row === undefined ? { kind: 'gone' } : { kind: 'ok', birthUs: row.birthUs, precision: 's' };
+    },
+  };
+}
+
+/**
+ * Darwin OS-native bootstrap probes backed by ONE `ps -Ao pid=,ppid=,pgid=,lstart=` snapshot per pass
+ * (`beginPass`), exposing honest whole-second `precision: 's'` birth granularity.
+ */
+export function createDarwinBootstrapProbes(
+  readTable: () => DarwinPsTableResult = readDarwinPsTable,
+): OwnedMemberProbes {
+  return {
+    platform: 'darwin',
+    cheapGroupInPass: true,
+    beginPass: () => buildDarwinSnapshotProbes(readTable()),
     groupPids: (pgid: number) =>
-      readDarwinPsTable()
-        .filter((r) => r.pgid === pgid)
-        .map((r) => r.pid),
-    childPids: (pid: number) =>
-      readDarwinPsTable()
-        .filter((r) => r.ppid === pid)
-        .map((r) => r.pid),
-    startedUs: (pid: number) => readDarwinPsStartedUs(pid),
+      buildDarwinSnapshotProbes(readTable()).groupPids?.(pgid) ?? { kind: 'error', reason: 'groupPids unavailable' },
+    childPids: (pid: number) => buildDarwinSnapshotProbes(readTable()).childPids(pid),
+    startedUs: (pid: number) => buildDarwinSnapshotProbes(readTable()).startedUs(pid),
   };
 }
 
@@ -237,14 +352,14 @@ export interface ProcinfoAdapter {
   readonly startedUs: (pid: number) => number | null;
 }
 
+const defaultProcessGroups = processGroups;
+
 /**
  * Construct host process-membership probes backed by `@smoothbricks/procinfo` when its native addon
  * is built, and falling back cleanly to an independent OS-native bootstrap probe (`/proc` on Linux,
- * `ps` on macOS) during cold checkouts (e.g. while building `procinfo:napi-*` itself). Still fails
- * closed if the OS-native probe fails or if the platform has no supported probe.
+ * single-snapshot `ps` on macOS) during cold checkouts (e.g. while building `procinfo:napi-*`
+ * itself). Still fails closed if the OS-native probe fails or returns malformed rows.
  */
-const defaultProcessGroups = processGroups;
-
 export function createHostOwnedMemberProbes(
   platform: NodeJS.Platform = process.platform,
   adapter: ProcinfoAdapter = {
@@ -252,6 +367,7 @@ export function createHostOwnedMemberProbes(
     childPids: (pid: number) => childPids(pid),
     startedUs: (pid: number) => startedUs(pid),
   },
+  darwinTableReader?: () => DarwinPsTableResult,
 ): OwnedMemberProbes {
   let fallback: OwnedMemberProbes | null = null;
   const getBootstrap = (): OwnedMemberProbes | null => {
@@ -261,63 +377,87 @@ export function createHostOwnedMemberProbes(
       return fallback;
     }
     if (platform === 'darwin') {
-      fallback = createDarwinBootstrapProbes();
+      fallback = createDarwinBootstrapProbes(darwinTableReader);
       return fallback;
     }
     return null;
   };
   let useBootstrap = false;
-  const runWithBootstrap = <T>(primary: () => T, secondary: (boot: OwnedMemberProbes) => T): T => {
-    if (useBootstrap) {
+  const makePassProbes = (passBoot: OwnedMemberProbes | null): OwnedMemberProbes => {
+    let activeBoot = passBoot;
+    const ensurePassBoot = (): OwnedMemberProbes | null => {
+      if (activeBoot !== null) return activeBoot;
       const boot = getBootstrap();
-      if (boot === null) {
-        throw new Error(`no OS-native process bootstrap probe is available on ${platform}`);
-      }
-      return secondary(boot);
-    }
-    try {
-      return primary();
-    } catch (error) {
-      if (isProcinfoAddonUnavailable(error)) {
-        const boot = getBootstrap();
-        if (boot !== null) {
-          useBootstrap = true;
-          return secondary(boot);
+      if (boot === null) return null;
+      activeBoot = boot.beginPass !== undefined ? boot.beginPass() : boot;
+      return activeBoot;
+    };
+    const runWithBootstrap = <T extends { readonly kind: 'ok' | 'gone' | 'error' }>(
+      primary: () => T,
+      secondary: (boot: OwnedMemberProbes) => T,
+      onError: (reason: string) => T,
+    ): T => {
+      if (useBootstrap) {
+        const boot = ensurePassBoot();
+        if (boot === null) {
+          return onError(`no OS-native process bootstrap probe is available on ${platform}`);
         }
+        return secondary(boot);
       }
-      throw error;
-    }
+      try {
+        return primary();
+      } catch (error) {
+        if (isProcinfoAddonUnavailable(error)) {
+          useBootstrap = true;
+          const boot = ensurePassBoot();
+          if (boot !== null) {
+            return secondary(boot);
+          }
+        }
+        return onError(describeError(error));
+      }
+    };
+    return {
+      platform,
+      cheapGroupInPass: useBootstrap && platform === 'darwin',
+      beginPass: () => makePassProbes(useBootstrap ? (getBootstrap()?.beginPass?.() ?? getBootstrap()) : null),
+      groupPids:
+        platform === 'linux' || platform === 'darwin' || adapter.groupPids !== null
+          ? (pgid: number): PidListProbeResult =>
+              runWithBootstrap<PidListProbeResult>(
+                () => {
+                  if (adapter.groupPids !== null) return { kind: 'ok', pids: adapter.groupPids(pgid) };
+                  if (platform === 'linux') return readLinuxProcGroupPids(pgid);
+                  return { kind: 'error', reason: `process group membership probe is unavailable on ${platform}` };
+                },
+                (boot) =>
+                  boot.groupPids === null
+                    ? {
+                        kind: 'error',
+                        reason: `process group membership bootstrap probe is unavailable on ${platform}`,
+                      }
+                    : boot.groupPids(pgid),
+                (reason) => ({ kind: 'error', reason }),
+              )
+          : null,
+      childPids: (pid: number): PidListProbeResult =>
+        runWithBootstrap<PidListProbeResult>(
+          () => ({ kind: 'ok', pids: adapter.childPids(pid) }),
+          (boot) => boot.childPids(pid),
+          (reason) => ({ kind: 'error', reason }),
+        ),
+      startedUs: (pid: number): BirthProbeResult =>
+        runWithBootstrap<BirthProbeResult>(
+          () => {
+            const birthUs = adapter.startedUs(pid);
+            return birthUs === null ? { kind: 'gone' } : { kind: 'ok', birthUs, precision: 'us' };
+          },
+          (boot) => boot.startedUs(pid),
+          (reason) => ({ kind: 'error', reason }),
+        ),
+    };
   };
-  return {
-    platform,
-    groupPids:
-      platform === 'linux' || platform === 'darwin' || adapter.groupPids !== null
-        ? (pgid: number) =>
-            runWithBootstrap(
-              () => {
-                if (adapter.groupPids !== null) return adapter.groupPids(pgid);
-                if (platform === 'linux') return readLinuxProcGroupPids(pgid);
-                throw new Error(`process group membership probe is unavailable on ${platform}`);
-              },
-              (boot) => {
-                if (boot.groupPids === null) {
-                  throw new Error(`process group membership bootstrap probe is unavailable on ${platform}`);
-                }
-                return boot.groupPids(pgid);
-              },
-            )
-        : null,
-    childPids: (pid: number) =>
-      runWithBootstrap(
-        () => adapter.childPids(pid),
-        (boot) => boot.childPids(pid),
-      ),
-    startedUs: (pid: number) =>
-      runWithBootstrap(
-        () => adapter.startedUs(pid),
-        (boot) => boot.startedUs(pid),
-      ),
-  };
+  return makePassProbes(null);
 }
 
 export const HOST_OWNED_MEMBER_PROBES: OwnedMemberProbes = createHostOwnedMemberProbes();
@@ -325,6 +465,8 @@ export const HOST_OWNED_MEMBER_PROBES: OwnedMemberProbes = createHostOwnedMember
 export interface VerifiedOwnedMember {
   readonly pid: number;
   readonly birthUs: number;
+  readonly precision: BirthPrecision;
+  readonly inGroup: boolean;
 }
 
 export type OwnedMembersOutcome =
@@ -347,15 +489,45 @@ export type OwnedMembersOutcome =
 
 export interface CollectOwnedMembersInput {
   readonly selfPid: number;
+  /** Process group ID of the owned command tree; defaults to `selfPid`. */
+  readonly groupPid?: number | undefined;
   readonly rootPid: number;
   readonly childAlive: boolean;
-  readonly rootBirthUs: number | null;
-  readonly knownBirths: Map<number, number>;
+  readonly rootBirth: BirthIdentity | null;
+  readonly knownBirths: Map<number, BirthIdentity>;
   readonly probes?: OwnedMemberProbes | undefined;
 }
 
-function describeError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+function sameWholeSecond(aUs: number, bUs: number): boolean {
+  return Math.floor(aUs / 1_000_000) === Math.floor(bUs / 1_000_000);
+}
+
+type BirthComparison = 'match' | 'recycled' | 'ambiguous-coarse';
+
+function compareBirthIdentity(
+  expected: BirthIdentity,
+  observed: BirthIdentity,
+  unreapedDirectRoot: boolean,
+  inOwnedGroup: boolean,
+): BirthComparison {
+  if (unreapedDirectRoot) {
+    // POSIX guarantees an unreaped direct child PID cannot be recycled before `waitpid`.
+    if (expected.precision === 'us' && observed.precision === 'us') {
+      return expected.birthUs === observed.birthUs ? 'match' : 'recycled';
+    }
+    return sameWholeSecond(expected.birthUs, observed.birthUs) ? 'match' : 'recycled';
+  }
+  if (expected.precision === 'us' && observed.precision === 'us') {
+    return expected.birthUs === observed.birthUs ? 'match' : 'recycled';
+  }
+  // At least one side only has whole-second `ps lstart` precision.
+  if (!sameWholeSecond(expected.birthUs, observed.birthUs)) {
+    return 'recycled';
+  }
+  // Same whole-second bucket: if the process is STILL inside our owned process group, group
+  // membership confirms ownership; outside our process group, whole-second `lstart` CANNOT
+  // distinguish our former descendant from a recycled PID started within the same second.
+  return inOwnedGroup ? 'match' : 'ambiguous-coarse';
 }
 
 function walkOwnedMembers(
@@ -375,32 +547,59 @@ function walkOwnedMembers(
   const admitIfOwned = (pid: number): { readonly ok: true } | { readonly ok: false; readonly reason: string } => {
     if (visited.has(pid)) return { ok: true };
     visited.add(pid);
-    let birth: number | null;
-    try {
-      birth = probes.startedUs(pid);
-    } catch (error) {
+    const birthRes = probes.startedUs(pid);
+    if (birthRes.kind === 'error') {
       return {
         ok: false,
-        reason: `membership-unreadable: could not read birth identity for pid ${pid}: ${describeError(error)}`,
+        reason: `membership-unreadable: could not read birth identity for pid ${pid}: ${birthRes.reason}`,
       };
     }
-    if (birth === null) {
+    if (birthRes.kind === 'gone') {
       input.knownBirths.delete(pid);
       return { ok: true };
     }
+    const observed: BirthIdentity = { birthUs: birthRes.birthUs, precision: birthRes.precision };
+    const inGroup = inGroupSet.has(pid);
+    const unreapedRoot = pid === input.rootPid && input.childAlive;
     const prior = input.knownBirths.get(pid);
-    const rootMismatch = pid === input.rootPid && input.rootBirthUs !== null && birth !== input.rootBirthUs;
-    const priorMismatch = prior !== undefined && prior !== birth;
-    if (rootMismatch || priorMismatch) {
-      // Proven law (`invalid_prebirth_never_admits`): reject recycled PID before expanding children.
-      lastDecision = evaluate_parent_expansion(false, { $: 'BirthRecycled' }, false);
-      input.knownBirths.delete(pid);
-      return { ok: true };
+
+    if (pid === input.rootPid && input.rootBirth !== null) {
+      const cmp = compareBirthIdentity(input.rootBirth, observed, unreapedRoot, inGroup);
+      if (cmp === 'ambiguous-coarse') {
+        return {
+          ok: false,
+          reason: `ambiguous-birth-precision: pid ${pid} matched root birth only at 1-second lstart resolution outside owned group`,
+        };
+      }
+      if (cmp === 'recycled') {
+        lastDecision = evaluate_parent_expansion(false, { $: 'BirthRecycled' }, false);
+        input.knownBirths.delete(pid);
+        return { ok: true };
+      }
     }
-    if (prior === undefined) {
-      input.knownBirths.set(pid, birth);
+    if (prior !== undefined) {
+      const cmp = compareBirthIdentity(prior, observed, unreapedRoot, inGroup);
+      if (cmp === 'ambiguous-coarse') {
+        return {
+          ok: false,
+          reason: `ambiguous-birth-precision: pid ${pid} matched prior birth only at 1-second lstart resolution outside owned group`,
+        };
+      }
+      if (cmp === 'recycled') {
+        // Proven law (`invalid_prebirth_never_admits`): reject recycled PID before expanding children.
+        lastDecision = evaluate_parent_expansion(false, { $: 'BirthRecycled' }, false);
+        input.knownBirths.delete(pid);
+        return { ok: true };
+      }
+    } else {
+      input.knownBirths.set(pid, observed);
     }
-    const member: VerifiedOwnedMember = { pid, birthUs: birth };
+    const member: VerifiedOwnedMember = {
+      pid,
+      birthUs: observed.birthUs,
+      precision: observed.precision,
+      inGroup,
+    };
     verifiedByPid.set(pid, member);
     stack.push(member);
     return { ok: true };
@@ -432,28 +631,33 @@ function walkOwnedMembers(
   while (stack.length > 0) {
     const cur = stack.pop();
     if (cur === undefined) continue;
-    let children: number[];
-    try {
-      children = probes.childPids(cur.pid);
-    } catch (error) {
+    const childRes = probes.childPids(cur.pid);
+    if (childRes.kind === 'error') {
       // Distinguish a transient exited descendant from a real kernel probe failure.
-      let aliveBirth: number | null;
-      try {
-        aliveBirth = probes.startedUs(cur.pid);
-      } catch (birthError) {
+      const aliveRes = probes.startedUs(cur.pid);
+      if (aliveRes.kind === 'error') {
         return {
           ok: false,
-          reason: `membership-unreadable: could not inspect child processes of ${cur.pid}: ${describeError(error)} (birth check failed: ${describeError(birthError)})`,
+          reason: `membership-unreadable: could not inspect child processes of ${cur.pid}: ${childRes.reason} (birth check failed: ${aliveRes.reason})`,
           inGroupSurvivors: 0,
           outsideGroupSurvivors: 0,
           stepDecision: lastDecision,
           probeFailed: true,
         };
       }
-      if ((cur.pid === input.rootPid && input.childAlive) || aliveBirth === cur.birthUs) {
+      const unreapedRoot = cur.pid === input.rootPid && input.childAlive;
+      const stillSame =
+        aliveRes.kind === 'ok' &&
+        compareBirthIdentity(
+          { birthUs: cur.birthUs, precision: cur.precision },
+          { birthUs: aliveRes.birthUs, precision: aliveRes.precision },
+          unreapedRoot,
+          cur.inGroup,
+        ) !== 'recycled';
+      if (unreapedRoot || stillSame) {
         return {
           ok: false,
-          reason: `membership-unreadable: could not read child processes of ${cur.pid}: ${describeError(error)}`,
+          reason: `membership-unreadable: could not read child processes of ${cur.pid}: ${childRes.reason}`,
           inGroupSurvivors: 0,
           outsideGroupSurvivors: 0,
           stepDecision: lastDecision,
@@ -464,27 +668,48 @@ function walkOwnedMembers(
       input.knownBirths.delete(cur.pid);
       continue;
     }
+    if (childRes.kind === 'gone') {
+      verifiedByPid.delete(cur.pid);
+      input.knownBirths.delete(cur.pid);
+      continue;
+    }
+    const children = childRes.pids;
     // Re-check parent birth identity after reading `childPids` via the Bend2-proven
     // `evaluate_parent_expansion` kernel so a recycled or disappeared parent NEVER admits unverified children!
-    let postBirth: number | null;
-    try {
-      postBirth = probes.startedUs(cur.pid);
-    } catch (error) {
+    const postRes = probes.startedUs(cur.pid);
+    if (postRes.kind === 'error') {
       return {
         ok: false,
-        reason: `membership-unreadable: could not re-verify birth identity for pid ${cur.pid}: ${describeError(error)}`,
+        reason: `membership-unreadable: could not re-verify birth identity for pid ${cur.pid}: ${postRes.reason}`,
         inGroupSurvivors: 0,
         outsideGroupSurvivors: 0,
         stepDecision: lastDecision,
         probeFailed: true,
       };
     }
-    const postStatus: ParentBirthStatus =
-      postBirth === null
-        ? { $: 'BirthDisappeared' }
-        : postBirth !== cur.birthUs
-          ? { $: 'BirthRecycled' }
-          : { $: 'BirthUnchanged' };
+    let postStatus: ParentBirthStatus;
+    if (postRes.kind === 'gone') {
+      postStatus = { $: 'BirthDisappeared' };
+    } else {
+      const unreapedRoot = cur.pid === input.rootPid && input.childAlive;
+      const cmp = compareBirthIdentity(
+        { birthUs: cur.birthUs, precision: cur.precision },
+        { birthUs: postRes.birthUs, precision: postRes.precision },
+        unreapedRoot,
+        cur.inGroup,
+      );
+      if (cmp === 'ambiguous-coarse' && children.length > 0) {
+        return {
+          ok: false,
+          reason: `ambiguous-birth-precision: parent pid ${cur.pid} cannot prove unchanged identity at 1-second resolution before admitting children`,
+          inGroupSurvivors: 0,
+          outsideGroupSurvivors: 0,
+          stepDecision: { $: 'RecordUnresolvedGap' },
+          probeFailed: true,
+        };
+      }
+      postStatus = cmp === 'recycled' ? { $: 'BirthRecycled' } : { $: 'BirthUnchanged' };
+    }
     const decision = evaluate_parent_expansion(true, postStatus, children.length > 0);
     lastDecision = decision;
     switch (decision.$) {
@@ -542,22 +767,45 @@ function walkOwnedMembers(
 }
 
 /**
- * Lightweight live-sampling descendant retention: walks only `rootPid` and previously tracked
+ * Lightweight live-sampling descendant retention: walks `rootPid` and previously tracked
  * `knownBirths` via `childPids` + `startedUs` (O(tree size), avoiding a full Linux `/proc` process
- * table scan every 250ms) while evicting dead identities and surfacing observation errors.
+ * table scan every 250ms) while taking at most ONE Darwin `ps` snapshot per pass when in bootstrap
+ * fallback mode.
  */
 export function retainDescendantBirths(input: CollectOwnedMembersInput): OwnedMembersOutcome {
-  const probes = input.probes ?? HOST_OWNED_MEMBER_PROBES;
-  return walkOwnedMembers(input, probes, []);
+  const baseProbes = input.probes ?? HOST_OWNED_MEMBER_PROBES;
+  const probes = baseProbes.beginPass !== undefined ? baseProbes.beginPass() : baseProbes;
+  const groupPid = input.groupPid ?? input.selfPid;
+  let group: readonly number[] = [];
+  if (probes.cheapGroupInPass && probes.groupPids !== null) {
+    const groupRes = probes.groupPids(groupPid);
+    if (groupRes.kind === 'error') {
+      return {
+        ok: false,
+        reason: `membership-unreadable: could not read process group ${groupPid}: ${groupRes.reason}`,
+        inGroupSurvivors: 0,
+        outsideGroupSurvivors: 0,
+        stepDecision: { $: 'AdmitChildren' },
+        probeFailed: true,
+      };
+    }
+    if (groupRes.kind === 'ok') {
+      group = groupRes.pids;
+    }
+  }
+  return walkOwnedMembers(input, probes, group);
 }
 
 /**
- * Enumerate every live process belonging to `selfPid`'s process group, descending from `rootPid`, or
- * previously recorded in `knownBirths`, validating immutable birth identity (`startedUs`) and failing
- * closed whenever group enumeration or kernel probes are unavailable or fail.
+ * Enumerate every live process belonging to `groupPid`'s (default `selfPid`'s) process group,
+ * descending from `rootPid`, or previously recorded in `knownBirths`, validating immutable birth
+ * identity (`startedUs`) and failing closed whenever group enumeration or kernel probes are
+ * unavailable, malformed, or ambiguous at whole-second resolution.
  */
 export function collectOwnedMembers(input: CollectOwnedMembersInput): OwnedMembersOutcome {
-  const probes = input.probes ?? HOST_OWNED_MEMBER_PROBES;
+  const baseProbes = input.probes ?? HOST_OWNED_MEMBER_PROBES;
+  const probes = baseProbes.beginPass !== undefined ? baseProbes.beginPass() : baseProbes;
+  const groupPid = input.groupPid ?? input.selfPid;
 
   // Fail closed on ALL platforms if process-group enumeration is unavailable: never assume empty
   // because reparented descendants can outlive an exited root leader (`11_shell.md`).
@@ -571,29 +819,28 @@ export function collectOwnedMembers(input: CollectOwnedMembersInput): OwnedMembe
       probeFailed: true,
     };
   }
-  let group: number[];
-  try {
-    group = probes.groupPids(input.selfPid);
-  } catch (error) {
+  const groupRes = probes.groupPids(groupPid);
+  if (groupRes.kind === 'error') {
     return {
       ok: false,
-      reason: `membership-unreadable: could not read process group ${input.selfPid}: ${describeError(error)}`,
+      reason: `membership-unreadable: could not read process group ${groupPid}: ${groupRes.reason}`,
       inGroupSurvivors: 0,
       outsideGroupSurvivors: 0,
       stepDecision: { $: 'AdmitChildren' },
       probeFailed: true,
     };
   }
-
+  const group = groupRes.kind === 'ok' ? groupRes.pids : [];
   return walkOwnedMembers(input, probes, group);
 }
 
 export interface RetireOwnedMembersInput {
   readonly selfPid: number;
+  readonly groupPid?: number | undefined;
   readonly rootPid: number;
   readonly isChildAlive: () => boolean;
-  readonly rootBirthUs: number | null;
-  readonly knownBirths: Map<number, number>;
+  readonly rootBirth: BirthIdentity | null;
+  readonly knownBirths: Map<number, BirthIdentity>;
   readonly probes?: OwnedMemberProbes | undefined;
   readonly maxRounds: number;
   readonly pauseMs: number;
@@ -612,6 +859,7 @@ export type RetireOwnedMembersResult = { readonly ok: true } | { readonly ok: fa
  */
 export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promise<RetireOwnedMembersResult> {
   const probes = input.probes ?? HOST_OWNED_MEMBER_PROBES;
+  const groupPid = input.groupPid ?? input.selfPid;
   const doSignal =
     input.signalMember ??
     ((member: VerifiedOwnedMember, sig: NodeJS.Signals) => signalVerifiedMember(member, sig, probes.startedUs));
@@ -620,9 +868,10 @@ export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promis
     const childAlive = input.isChildAlive();
     const inspected = collectOwnedMembers({
       selfPid: input.selfPid,
+      groupPid,
       rootPid: input.rootPid,
       childAlive,
-      rootBirthUs: input.rootBirthUs,
+      rootBirth: input.rootBirth,
       knownBirths: input.knownBirths,
       probes,
     });
@@ -631,14 +880,22 @@ export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promis
       if (childAlive) {
         if (input.signalRoot !== undefined) {
           input.signalRoot();
-        } else if (input.rootBirthUs !== null) {
-          doSignal({ pid: input.rootPid, birthUs: input.rootBirthUs }, 'SIGKILL');
+        } else if (input.rootBirth !== null) {
+          doSignal(
+            {
+              pid: input.rootPid,
+              birthUs: input.rootBirth.birthUs,
+              precision: input.rootBirth.precision,
+              inGroup: true,
+            },
+            'SIGKILL',
+          );
         }
       }
       return { ok: false, reason: inspected.reason };
     }
     const inGroupCount = inspected.inGroupSurvivors + (childAlive ? 1 : 0);
-    const verdict = decide_lock_retirement(inGroupCount, inspected.outsideGroupSurvivors, observationGap, false);
+    const verdict = decide_lock_retirement(inGroupCount, inspected.outsideGroupSurvivors, observationGap, false, true);
     if (verdict.$ === 'ClearOwner') {
       return { ok: true };
     }
@@ -648,8 +905,11 @@ export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promis
     if (childAlive) {
       if (input.signalRoot !== undefined) {
         input.signalRoot();
-      } else if (input.rootBirthUs !== null) {
-        doSignal({ pid: input.rootPid, birthUs: input.rootBirthUs }, 'SIGKILL');
+      } else if (input.rootBirth !== null) {
+        doSignal(
+          { pid: input.rootPid, birthUs: input.rootBirth.birthUs, precision: input.rootBirth.precision, inGroup: true },
+          'SIGKILL',
+        );
       }
     }
     if (round >= input.maxRounds) {
@@ -657,27 +917,35 @@ export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promis
       if (childAlive && !survivors.includes(input.rootPid)) survivors.unshift(input.rootPid);
       return {
         ok: false,
-        reason: `members-left in group ${input.selfPid}: [${survivors.join(', ')}]`,
+        reason: `members-left in group ${groupPid}: [${survivors.join(', ')}]`,
       };
     }
     await new Promise<void>((done) => setTimeout(done, input.pauseMs));
   }
-  return { ok: false, reason: `members-left in group ${input.selfPid}` };
+  return { ok: false, reason: `members-left in group ${groupPid}` };
 }
 
-/** Re-verify `pid`'s immutable birth timestamp immediately before signalling it (guards against PID reuse). */
+/**
+ * Re-verify `pid`'s immutable birth timestamp immediately before signalling it (guards against PID
+ * reuse). Refuses to signal an outside-group PID whose birth was verified only at coarse 1-second
+ * `ps lstart` granularity.
+ */
 export function signalVerifiedMember(
   member: VerifiedOwnedMember,
   signal: NodeJS.Signals,
-  startedUsProbe: (pid: number) => number | null = HOST_OWNED_MEMBER_PROBES.startedUs,
+  startedUsProbe: (pid: number) => BirthProbeResult = HOST_OWNED_MEMBER_PROBES.startedUs,
 ): void {
-  let currentBirth: number | null;
-  try {
-    currentBirth = startedUsProbe(member.pid);
-  } catch {
+  const current = startedUsProbe(member.pid);
+  if (current.kind !== 'ok') {
     return;
   }
-  if (currentBirth === null || currentBirth !== member.birthUs) {
+  const cmp = compareBirthIdentity(
+    { birthUs: member.birthUs, precision: member.precision },
+    { birthUs: current.birthUs, precision: current.precision },
+    false,
+    member.inGroup,
+  );
+  if (cmp !== 'match') {
     return;
   }
   try {
