@@ -138,6 +138,7 @@ import { checkRuntimePin, describeRuntimePinRefusal } from './runtime-pin.js';
 import { boundedCommand, type BoundedExecOptions, type ShellBoundedExecOptions } from './schema.js';
 import { readLastWalls, wholeSuiteMinimum } from './suite-minimum.js';
 import { createTestResultWriter, type TestResultWriter } from './test-result-writer.js';
+import { updateRecord } from './verdict-writer.js';
 import {
   type BoundedExecRecord,
   type BoundedExecTask,
@@ -153,7 +154,6 @@ import {
   type OperationalCause,
   readJunitReport,
   taskDirectory,
-  updateRecord,
   withJunitReport,
   writeRecord,
 } from './verdict.js';

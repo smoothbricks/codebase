@@ -37,7 +37,8 @@ import { parseWaiterKillAfterMs } from './owned-members.js';
 import { readLastPeak } from './peak-charge.js';
 import { recordPeakObservation } from './pool-admission.js';
 import { readInheritedCpuPool } from './pool-environment.js';
-import { readRecord, updateRecord, VERDICT_FILE } from './verdict.js';
+import { updateRecord } from './verdict-writer.js';
+import { readRecord, VERDICT_FILE } from './verdict.js';
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -2137,14 +2138,16 @@ describe('native-fixture-compile singleflight precompilation', () => {
       //     preserve all widths without lost updates!
       const crossDir = join(store, 'verdict-cross-proc');
       mkdirSync(crossDir, { recursive: true });
-      const verdictMod = fileURLToPath(new URL('../../../dist/executors/bounded-exec/verdict.js', import.meta.url));
+      const verdictWriterMod = fileURLToPath(
+        new URL('../../../dist/executors/bounded-exec/verdict-writer.js', import.meta.url),
+      );
       const poolAdmMod = fileURLToPath(
         new URL('../../../dist/executors/bounded-exec/pool-admission.js', import.meta.url),
       );
       const runChildUpdate = (jobs: number, peakBytes: number): Promise<number> =>
         new Promise((done, reject) => {
           const code = `
-            import { updateRecord } from ${JSON.stringify(verdictMod)};
+            import { updateRecord } from ${JSON.stringify(verdictWriterMod)};
             import { recordPeakObservation } from ${JSON.stringify(poolAdmMod)};
             for (let i = 0; i < 4; i += 1) {
               await updateRecord(${JSON.stringify(crossDir)}, (cur) => ({

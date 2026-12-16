@@ -32,7 +32,8 @@ import {
   type WorkloadClass,
 } from './pool-admission.js';
 import type { InheritedCpuPool } from './pool-environment.js';
-import { judgeOperationalFailure, judgeRun, taskDirectory, updateRecord } from './verdict.js';
+import { updateRecord } from './verdict-writer.js';
+import { judgeOperationalFailure, judgeRun, taskDirectory } from './verdict.js';
 
 const MIB = 1024 * 1024;
 const DEFAULT_KILL_AFTER_MS = 10_000;

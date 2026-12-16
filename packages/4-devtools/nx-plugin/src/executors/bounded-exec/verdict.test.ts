@@ -1,8 +1,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'bun:test';
 import { spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import fc from 'fast-check';
 import { onProgressClock } from '../../__tests__/progress-clock.js';
 import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../bounded-test-policy.js';
@@ -1031,5 +1032,53 @@ process.stdin.resume();
       ),
       { numRuns: 40 },
     );
+  });
+
+  it('keeps the public verdict read API free of nx/src/native so Bun bundles emit one JS entry with zero native assets', async () => {
+    const dir = resolve(import.meta.dir);
+    const entry = join(dir, 'verdict.ts');
+    const visited = new Set<string>();
+    const queue = [entry];
+    const importPattern =
+      /(?:import|export)\s+(?!type\b)(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]|import\(\s*['"]([^'"]+)['"]\s*\)/g;
+    while (queue.length > 0) {
+      const current = queue.shift();
+      if (current === undefined || visited.has(current)) continue;
+      visited.add(current);
+      const source = readFileSync(current, 'utf8');
+      expect(source).not.toContain('nx/src/native');
+      for (const match of source.matchAll(importPattern)) {
+        const spec = match[1] ?? match[2];
+        if (spec === undefined) continue;
+        expect(spec).not.toContain('nx/src/native');
+        if (spec.startsWith('./') || spec.startsWith('../')) {
+          const target = resolve(dirname(current), spec.replace(/\.js$/, '.ts'));
+          if (!existsSync(target)) {
+            throw new Error(`Unresolved relative import "${spec}" from ${current}`);
+          }
+          queue.push(target);
+        }
+      }
+    }
+
+    const distVerdict = resolve(dir, '../../../dist/executors/bounded-exec/verdict.js');
+    expect(existsSync(distVerdict)).toBe(true);
+    const scratch = await mkdtemp(join(tmpdir(), 'smoothbricks-verdict-bundle-'));
+    roots.push(scratch);
+    const bundleEntry = join(scratch, 'entry.ts');
+    const outdir = join(scratch, 'out');
+    await writeFile(
+      bundleEntry,
+      `import { readRecord } from ${JSON.stringify(distVerdict)};\nexport { readRecord };\n`,
+    );
+    const built = await Bun.build({
+      entrypoints: [bundleEntry],
+      outdir,
+      target: 'bun',
+      format: 'esm',
+    });
+    expect(built.success).toBe(true);
+    expect(built.outputs).toHaveLength(1);
+    expect(built.outputs.some((artifact) => artifact.path.endsWith('.node'))).toBe(false);
   });
 });
