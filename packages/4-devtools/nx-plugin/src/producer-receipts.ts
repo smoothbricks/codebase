@@ -764,7 +764,9 @@ const MAX_SYMLINK_HOPS = 40;
  * Resolve an absolute path component by component from `/` exactly as the OS kernel walks it: calls `lstatSync` on
  * every prefix, follows every intermediate directory and leaf symlink without lexically collapsing `..` across aliases,
  * notifies `onSymlink` for every symlink hop, `onDirectory` for every ordinary intermediate directory traversed,
- * `onTarget` for the final resolved physical node, and `onMissing` on `ENOENT`/`ENOTDIR`; throws on symlink cycles.
+ * `onTarget` for the final resolved physical node, and `onMissing` ONLY on genuinely absent `ENOENT` paths (returning
+ * `{ status: 'not-a-directory', nonDirPath }` on `ENOTDIR` without reporting an existing non-directory prefix as
+ * absent); throws on symlink cycles.
  */
 function walkPathPhysically(
   startPath: string,
@@ -774,7 +776,8 @@ function walkPathPhysically(
   onMissing: (path: string) => void,
 ):
   | { readonly status: 'resolved'; readonly physicalPath: string; readonly stats: BigIntStats }
-  | { readonly status: 'missing'; readonly missingPath: string } {
+  | { readonly status: 'missing'; readonly missingPath: string }
+  | { readonly status: 'not-a-directory'; readonly nonDirPath: string } {
   if (!isAbsolute(startPath)) throw new Error(`Expected absolute path for physical resolution: ${startPath}`);
   const initialSegments = startPath.split('/').filter((segment) => segment.length > 0);
   if (startPath.endsWith('/') && startPath.length > 1) initialSegments.push('.');
@@ -786,8 +789,7 @@ function walkPathPhysically(
     if (segment === '') continue;
     // Any further traversal ('.', '..', or child segment) requires `current` to be a real directory (else ENOTDIR).
     if (!currentIsDir) {
-      onMissing(current);
-      return { status: 'missing', missingPath: current };
+      return { status: 'not-a-directory', nonDirPath: current };
     }
     if (segment === '.') continue;
     if (segment === '..') {
@@ -800,9 +802,14 @@ function walkPathPhysically(
     try {
       stats = lstatSync(next, { bigint: true });
     } catch (error) {
-      if (error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR'].includes(String(error.code))) {
-        onMissing(next);
-        return { status: 'missing', missingPath: next };
+      if (error instanceof Error && 'code' in error) {
+        if (error.code === 'ENOENT') {
+          onMissing(next);
+          return { status: 'missing', missingPath: next };
+        }
+        if (error.code === 'ENOTDIR') {
+          return { status: 'not-a-directory', nonDirPath: current };
+        }
       }
       throw error;
     }
@@ -931,6 +938,14 @@ export function installedClosureTool(
       },
       (missingPath) => absent.add(missingPath),
     );
+    if (result.status === 'not-a-directory') {
+      // Never record an existing non-directory prefix in `absent` (which `lstatSync` would immediately see as
+      // newly resolved). Witness the blocking non-directory node directly and record the full unresolved lookup so
+      // revalidation stays green while ENOTDIR holds and refuses if the path later becomes resolvable.
+      addRole(result.nonDirPath, role);
+      recordedLookups.set(startPath, null);
+      return null;
+    }
     const resolved = result.status === 'resolved' ? result.physicalPath : null;
     if (recordLookup) recordedLookups.set(startPath, resolved);
     return resolved;

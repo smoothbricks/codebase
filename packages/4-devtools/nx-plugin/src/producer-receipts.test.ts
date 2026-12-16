@@ -1400,6 +1400,77 @@ describe("the producer hook's installed-closure census", () => {
     }
   });
 
+  it('keeps unchanged ENOTDIR .bin and module lookups valid without false missing->resolved refusals, and refuses once they become resolvable', async () => {
+    const { root } = await developerLinkedWorkspace();
+    try {
+      const checkout = join(root, 'checkout');
+      const modules = join(root, 'node_modules');
+      const record = join(root, 'census.json');
+      await mkdir(join(modules, '.bin'), { recursive: true });
+      // (a) `.bin` symlink traversing through an existing regular file (`ENOTDIR` on `blocker-file/child.sh` and `blocker-file/../sibling.sh`).
+      const blockerFile = join(root, 'blocker-file');
+      await writeFile(blockerFile, 'not a directory\n');
+      const siblingTool = join(root, 'sibling.sh');
+      await writeFile(siblingTool, '#!/bin/sh\necho sibling\n');
+      await chmod(siblingTool, 0o755);
+      const notDirChildLink = join(modules, '.bin', 'notdir-child');
+      const notDirParentLink = join(modules, '.bin', 'notdir-parent');
+      await symlink('../../blocker-file/child.sh', notDirChildLink);
+      await symlink('../../blocker-file/../sibling.sh', notDirParentLink);
+      // (b) Scoped optional dependency blocked by an existing regular file at `node_modules/@blocked-scope`.
+      const blockedScopeFile = join(modules, '@blocked-scope');
+      await writeFile(blockedScopeFile, 'not a scope directory\n');
+      await writeFile(
+        join(checkout, 'package.json'),
+        JSON.stringify({
+          name: '@smoothbricks/nx-plugin',
+          version: '0.0.0',
+          optionalDependencies: { '@blocked-scope/pkg': '1.0.0' },
+        }),
+      );
+      await pastTick();
+
+      const captured: NodeWitness[] = [];
+      const tool = closure(root, record, captured);
+      // Neither existing non-directory blocker may be recorded as `missing`.
+      expect(tool.missing).not.toContain(blockerFile);
+      expect(tool.missing).not.toContain(blockedScopeFile);
+      // Unchanged ENOTDIR lookups MUST pass revalidation cleanly.
+      expect(movedToolNodes(captured, [tool])).toBeNull();
+
+      // Making the `.bin` ENOTDIR lookup resolvable (replacing `blocker-file` with a directory + target) MUST refuse!
+      const retainedBlocker = join(root, 'blocker-file-retained');
+      await rename(blockerFile, retainedBlocker);
+      await mkdir(blockerFile);
+      await writeFile(join(blockerFile, 'child.sh'), '#!/bin/sh\necho now-resolved\n');
+      await chmod(join(blockerFile, 'child.sh'), 0o755);
+      const afterBinResolved = movedToolNodes(captured, [tool]);
+      expect(afterBinResolved).not.toBeNull();
+      expect(afterBinResolved).toContain(blockerFile);
+
+      // Restore blocker-file and capture fresh baseline for the scoped module ENOTDIR check.
+      await rm(blockerFile, { recursive: true, force: true });
+      await rename(retainedBlocker, blockerFile);
+      await pastTick();
+      const captured2: NodeWitness[] = [];
+      const tool2 = closure(root, record, captured2);
+      expect(movedToolNodes(captured2, [tool2])).toBeNull();
+
+      // Replacing `node_modules/@blocked-scope` with a directory + package makes `@blocked-scope/pkg` resolvable -> MUST refuse!
+      await rm(blockedScopeFile);
+      await mkdir(join(blockedScopeFile, 'pkg'), { recursive: true });
+      await writeFile(
+        join(blockedScopeFile, 'pkg', 'package.json'),
+        JSON.stringify({ name: '@blocked-scope/pkg', version: '1.0.0' }),
+      );
+      const afterScopeResolved = movedToolNodes(captured2, [tool2]);
+      expect(afterScopeResolved).not.toBeNull();
+      expect(afterScopeResolved).toContain(blockedScopeFile);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('knows the probe by the name the installed patched watch probe gives it, in the node_modules it writes it to', async () => {
     const probe = await readFile(
       fileURLToPath(import.meta.resolve('nx/src/daemon/server/file-watching/watch-probe.js')),
