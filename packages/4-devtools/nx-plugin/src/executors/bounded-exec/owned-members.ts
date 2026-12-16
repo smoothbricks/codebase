@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { childPids, processGroups, startedUs } from '@smoothbricks/procinfo';
@@ -21,6 +22,41 @@ export interface OwnedMemberProbes {
   readonly startedUs: (pid: number) => number | null;
 }
 
+interface LinuxProcStatRow {
+  readonly pid: number;
+  readonly ppid: number;
+  readonly pgrp: number;
+  readonly startTicks: number | null;
+}
+
+function readLinuxProcStat(pid: number, procRoot = '/proc'): LinuxProcStatRow | null {
+  let statText: string;
+  try {
+    statText = readFileSync(join(procRoot, String(pid), 'stat'), 'utf8');
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? Reflect.get(error, 'code') : undefined;
+    if (code === 'ENOENT' || code === 'ESRCH') {
+      return null;
+    }
+    throw error;
+  }
+  const closeParen = statText.lastIndexOf(')');
+  if (closeParen === -1) return null;
+  // Fields after `)`: [0]=state, [1]=ppid, [2]=pgrp, ..., [19]=starttime (field 22 of /proc/[pid]/stat)
+  const rest = statText
+    .slice(closeParen + 1)
+    .trim()
+    .split(/\s+/);
+  const ppid = Number(rest[1]);
+  const pgrp = Number(rest[2]);
+  if (!Number.isSafeInteger(ppid) || !Number.isSafeInteger(pgrp)) {
+    return null;
+  }
+  const rawStart = rest[19];
+  const startTicks = rawStart !== undefined && Number.isSafeInteger(Number(rawStart)) ? Number(rawStart) : null;
+  return { pid, ppid, pgrp, startTicks };
+}
+
 /**
  * Enumerate every live process whose kernel `pgrp` matches `pgid` by reading `<procRoot>/<pid>/stat`
  * on Linux (where `@smoothbricks/procinfo` does not expose `processGroups`). Ignores transient
@@ -34,43 +70,250 @@ export function readLinuxProcGroupPids(pgid: number, procRoot = '/proc'): number
     if (!/^\d+$/.test(name)) continue;
     const pid = Number(name);
     if (!Number.isSafeInteger(pid) || pid <= 0) continue;
-    let statText: string;
-    try {
-      statText = readFileSync(join(procRoot, name, 'stat'), 'utf8');
-    } catch (error) {
-      const code = error instanceof Error && 'code' in error ? Reflect.get(error, 'code') : undefined;
-      if (code === 'ENOENT' || code === 'ESRCH') {
-        continue;
-      }
-      throw error;
-    }
-    const closeParen = statText.lastIndexOf(')');
-    if (closeParen === -1) continue;
-    // Fields after `)`: [0]=state, [1]=ppid, [2]=pgrp
-    const rest = statText
-      .slice(closeParen + 1)
-      .trim()
-      .split(/\s+/);
-    const pgrp = Number(rest[2]);
-    if (Number.isSafeInteger(pgrp) && pgrp === pgid) {
+    const row = readLinuxProcStat(pid, procRoot);
+    if (row !== null && row.pgrp === pgid) {
       members.push(pid);
     }
   }
   return members;
 }
 
-const hostGroupPids = processGroups;
-export const HOST_OWNED_MEMBER_PROBES: OwnedMemberProbes = {
-  platform: process.platform,
-  groupPids:
-    hostGroupPids !== null
-      ? (pgid: number) => hostGroupPids.pids(pgid)
-      : process.platform === 'linux'
-        ? (pgid: number) => readLinuxProcGroupPids(pgid)
+function readLinuxProcChildPids(parentPid: number, procRoot = '/proc'): number[] {
+  const taskDir = join(procRoot, String(parentPid), 'task');
+  try {
+    const tasks = readdirSync(taskDir);
+    const children = new Set<number>();
+    let readAnyChildrenFile = false;
+    for (const tid of tasks) {
+      try {
+        const text = readFileSync(join(taskDir, tid, 'children'), 'utf8').trim();
+        readAnyChildrenFile = true;
+        if (text === '') continue;
+        for (const token of text.split(/\s+/)) {
+          const cid = Number(token);
+          if (Number.isSafeInteger(cid) && cid > 0) children.add(cid);
+        }
+      } catch (error) {
+        const code = error instanceof Error && 'code' in error ? Reflect.get(error, 'code') : undefined;
+        if (code === 'ENOENT' || code === 'ESRCH') continue;
+        throw error;
+      }
+    }
+    if (readAnyChildrenFile) return [...children];
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? Reflect.get(error, 'code') : undefined;
+    if (code === 'ENOENT' || code === 'ESRCH') return [];
+  }
+  const entries = readdirSync(procRoot);
+  const children: number[] = [];
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    const pid = Number(name);
+    if (!Number.isSafeInteger(pid) || pid <= 0) continue;
+    const row = readLinuxProcStat(pid, procRoot);
+    if (row !== null && row.ppid === parentPid) {
+      children.push(pid);
+    }
+  }
+  return children;
+}
+
+function createLinuxBootstrapProbes(procRoot = '/proc'): OwnedMemberProbes {
+  return {
+    platform: 'linux',
+    groupPids: (pgid: number) => readLinuxProcGroupPids(pgid, procRoot),
+    childPids: (pid: number) => readLinuxProcChildPids(pid, procRoot),
+    startedUs: (pid: number) => {
+      const row = readLinuxProcStat(pid, procRoot);
+      if (row === null) return null;
+      if (row.startTicks === null) {
+        throw new Error(`could not parse starttime in ${join(procRoot, String(pid), 'stat')}`);
+      }
+      return row.startTicks;
+    },
+  };
+}
+
+interface DarwinPsRow {
+  readonly pid: number;
+  readonly ppid: number;
+  readonly pgid: number;
+  readonly birthUs: number;
+}
+
+function parseDarwinLstartUs(lstart: string): number {
+  const normalized = lstart.trim().replace(/\s+/g, ' ');
+  const ms = Date.parse(`${normalized} UTC`);
+  if (!Number.isFinite(ms)) {
+    throw new Error(`could not parse macOS ps lstart timestamp: ${JSON.stringify(lstart)}`);
+  }
+  return Math.trunc(ms) * 1000;
+}
+
+function readDarwinPsTable(): DarwinPsRow[] {
+  const out = execFileSync('ps', ['-Ao', 'pid=,ppid=,pgid=,lstart='], {
+    encoding: 'utf8',
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+    maxBuffer: 16 * 1024 * 1024,
+    timeout: 5_000,
+  });
+  const rows: DarwinPsRow[] = [];
+  for (const rawLine of out.split('\n')) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    const match = /^(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/.exec(line);
+    if (match === null) continue;
+    const pid = Number(match[1]);
+    const ppid = Number(match[2]);
+    const pgid = Number(match[3]);
+    const lstart = match[4];
+    if (
+      !Number.isSafeInteger(pid) ||
+      !Number.isSafeInteger(ppid) ||
+      !Number.isSafeInteger(pgid) ||
+      lstart === undefined
+    ) {
+      continue;
+    }
+    rows.push({ pid, ppid, pgid, birthUs: parseDarwinLstartUs(lstart) });
+  }
+  return rows;
+}
+
+function readDarwinPsStartedUs(pid: number): number | null {
+  try {
+    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+      timeout: 5_000,
+    }).trim();
+    if (out.length === 0) return null;
+    return parseDarwinLstartUs(out);
+  } catch (error) {
+    const status = error instanceof Error && 'status' in error ? Reflect.get(error, 'status') : undefined;
+    const stdout = error instanceof Error && 'stdout' in error ? Reflect.get(error, 'stdout') : undefined;
+    if (status === 1 && (stdout === undefined || String(stdout).trim() === '')) {
+      return null;
+    }
+    throw error;
+  }
+}
+
+function createDarwinBootstrapProbes(): OwnedMemberProbes {
+  return {
+    platform: 'darwin',
+    groupPids: (pgid: number) =>
+      readDarwinPsTable()
+        .filter((r) => r.pgid === pgid)
+        .map((r) => r.pid),
+    childPids: (pid: number) =>
+      readDarwinPsTable()
+        .filter((r) => r.ppid === pid)
+        .map((r) => r.pid),
+    startedUs: (pid: number) => readDarwinPsStartedUs(pid),
+  };
+}
+
+function isProcinfoAddonUnavailable(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.message.includes('Could not load procinfo.') || error.message.includes('procinfo ships no addon')) {
+    return true;
+  }
+  const cause = 'cause' in error ? Reflect.get(error, 'cause') : undefined;
+  const causeCode = cause instanceof Error && 'code' in cause ? Reflect.get(cause, 'code') : undefined;
+  return causeCode === 'MODULE_NOT_FOUND' || causeCode === 'ERR_DLOPEN_FAILED' || causeCode === 'ENOENT';
+}
+
+export interface ProcinfoAdapter {
+  readonly groupPids: ((pgid: number) => number[]) | null;
+  readonly childPids: (pid: number) => number[];
+  readonly startedUs: (pid: number) => number | null;
+}
+
+/**
+ * Construct host process-membership probes backed by `@smoothbricks/procinfo` when its native addon
+ * is built, and falling back cleanly to an independent OS-native bootstrap probe (`/proc` on Linux,
+ * `ps` on macOS) during cold checkouts (e.g. while building `procinfo:napi-*` itself). Still fails
+ * closed if the OS-native probe fails or if the platform has no supported probe.
+ */
+const defaultProcessGroups = processGroups;
+
+export function createHostOwnedMemberProbes(
+  platform: NodeJS.Platform = process.platform,
+  adapter: ProcinfoAdapter = {
+    groupPids: defaultProcessGroups !== null ? (pgid: number) => defaultProcessGroups.pids(pgid) : null,
+    childPids: (pid: number) => childPids(pid),
+    startedUs: (pid: number) => startedUs(pid),
+  },
+): OwnedMemberProbes {
+  let fallback: OwnedMemberProbes | null = null;
+  const getBootstrap = (): OwnedMemberProbes | null => {
+    if (fallback !== null) return fallback;
+    if (platform === 'linux') {
+      fallback = createLinuxBootstrapProbes();
+      return fallback;
+    }
+    if (platform === 'darwin') {
+      fallback = createDarwinBootstrapProbes();
+      return fallback;
+    }
+    return null;
+  };
+  let useBootstrap = false;
+  const runWithBootstrap = <T>(primary: () => T, secondary: (boot: OwnedMemberProbes) => T): T => {
+    if (useBootstrap) {
+      const boot = getBootstrap();
+      if (boot === null) {
+        throw new Error(`no OS-native process bootstrap probe is available on ${platform}`);
+      }
+      return secondary(boot);
+    }
+    try {
+      return primary();
+    } catch (error) {
+      if (isProcinfoAddonUnavailable(error)) {
+        const boot = getBootstrap();
+        if (boot !== null) {
+          useBootstrap = true;
+          return secondary(boot);
+        }
+      }
+      throw error;
+    }
+  };
+  return {
+    platform,
+    groupPids:
+      platform === 'linux' || platform === 'darwin' || adapter.groupPids !== null
+        ? (pgid: number) =>
+            runWithBootstrap(
+              () => {
+                if (adapter.groupPids !== null) return adapter.groupPids(pgid);
+                if (platform === 'linux') return readLinuxProcGroupPids(pgid);
+                throw new Error(`process group membership probe is unavailable on ${platform}`);
+              },
+              (boot) => {
+                if (boot.groupPids === null) {
+                  throw new Error(`process group membership bootstrap probe is unavailable on ${platform}`);
+                }
+                return boot.groupPids(pgid);
+              },
+            )
         : null,
-  childPids: (pid: number) => childPids(pid),
-  startedUs: (pid: number) => startedUs(pid),
-};
+    childPids: (pid: number) =>
+      runWithBootstrap(
+        () => adapter.childPids(pid),
+        (boot) => boot.childPids(pid),
+      ),
+    startedUs: (pid: number) =>
+      runWithBootstrap(
+        () => adapter.startedUs(pid),
+        (boot) => boot.startedUs(pid),
+      ),
+  };
+}
+
+export const HOST_OWNED_MEMBER_PROBES: OwnedMemberProbes = createHostOwnedMemberProbes();
 
 export interface VerifiedOwnedMember {
   readonly pid: number;
@@ -79,7 +322,7 @@ export interface VerifiedOwnedMember {
 
 export type OwnedMembersOutcome =
   | { readonly ok: true; readonly members: readonly VerifiedOwnedMember[] }
-  | { readonly ok: false; readonly reason: string; readonly transient?: boolean };
+  | { readonly ok: false; readonly reason: string };
 
 export interface CollectOwnedMembersInput {
   readonly selfPid: number;
@@ -198,8 +441,7 @@ function walkOwnedMembers(
       input.knownBirths.delete(cur.pid);
       return {
         ok: false,
-        transient: true,
-        reason: `parent-disappeared: parent pid ${cur.pid} exited mid-enumeration while reading children`,
+        reason: `unresolved-observation-gap: parent pid ${cur.pid} exited mid-enumeration while reading children`,
       };
     }
     if (postBirth !== cur.birthUs) {
@@ -272,15 +514,15 @@ export type RetireOwnedMembersResult = { readonly ok: true } | { readonly ok: fa
 
 /**
  * Kill and verify retirement of every in-group AND outside-group (`knownBirths`) descendant of an
- * owned command. Retries transient `parent-disappeared` observation gaps within `maxRounds`, fails
- * closed immediately on non-transient probe errors, and reports failure if any member survives.
+ * owned command. Fails closed immediately on ANY membership probe failure or unresolved observation
+ * gap (never signalling unverified children or turning an empty retry after a disappearing parent
+ * into clean success), and reports failure if any member survives.
  */
 export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promise<RetireOwnedMembersResult> {
   const probes = input.probes ?? HOST_OWNED_MEMBER_PROBES;
   const doSignal =
     input.signalMember ??
     ((member: VerifiedOwnedMember, sig: NodeJS.Signals) => signalVerifiedMember(member, sig, probes.startedUs));
-  let lastTransientReason: string | null = null;
   for (let round = 0; round <= input.maxRounds; round += 1) {
     const childAlive = input.isChildAlive();
     const inspected = collectOwnedMembers({
@@ -299,14 +541,8 @@ export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promis
           doSignal({ pid: input.rootPid, birthUs: input.rootBirthUs }, 'SIGKILL');
         }
       }
-      if (inspected.transient === true && round < input.maxRounds) {
-        lastTransientReason = inspected.reason;
-        await new Promise<void>((done) => setTimeout(done, input.pauseMs));
-        continue;
-      }
       return { ok: false, reason: inspected.reason };
     }
-    lastTransientReason = null;
     if (!childAlive && inspected.members.length === 0) {
       return { ok: true };
     }
@@ -330,7 +566,7 @@ export async function retireOwnedMembers(input: RetireOwnedMembersInput): Promis
     }
     await new Promise<void>((done) => setTimeout(done, input.pauseMs));
   }
-  return { ok: false, reason: lastTransientReason ?? `members-left in group ${input.selfPid}` };
+  return { ok: false, reason: `members-left in group ${input.selfPid}` };
 }
 
 /** Re-verify `pid`'s immutable birth timestamp immediately before signalling it (guards against PID reuse). */

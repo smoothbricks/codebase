@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, jest } from 'bun:test';
+import { spawn } from 'node:child_process';
 import {
   chmodSync,
   closeSync,
@@ -20,7 +21,12 @@ import typia from 'typia';
 import { ownedSocketDirectory, socketNamespace } from '../../testing.js';
 import { type CpuPool, createCpuPool, joinCpuPoolFlight, takeParentCpuTokens, type TokenGrant } from './cpu-pool.js';
 import { type CpuLeaseProgress, type CpuLeaseQueued, HEARTBEAT_MS } from './lease-wait.js';
-import { collectOwnedMembers, readLinuxProcGroupPids, retireOwnedMembers } from './owned-members.js';
+import {
+  collectOwnedMembers,
+  createHostOwnedMemberProbes,
+  readLinuxProcGroupPids,
+  retireOwnedMembers,
+} from './owned-members.js';
 import { flatMemory } from './pool-admission.js';
 import { CPU_POOL_ENV, type InheritedCpuPool, readInheritedCpuPool } from './pool-environment.js';
 import { CPU_TOKENS_ENV } from './runner-sizing.js';
@@ -1370,19 +1376,29 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     expect(deadEvict.has(501)).toBe(false);
     expect(deadEvict.has(502)).toBe(true);
 
-    // Parent disappearing mid-enumeration (`startedUs` valid before `childPids`, `null` after) MUST
-    // fail closed as a transient observation gap (`parent-disappeared`) and NOT admit unverified children!
+    // Parent disappearing mid-enumeration (`startedUs` valid before `childPids`, `null` after) while
+    // returning an outside-group child ID MUST fail closed as a persistent `unresolved-observation-gap`
+    // even if a subsequent group probe would look empty — NEVER returning clean success OR signalling
+    // the unverified child!
     let parentReads = 0;
+    let groupCalls = 0;
     const gapBirths = new Map<number, number>();
-    const gapRes = collectOwnedMembers({
+    const signalledGap: number[] = [];
+    const gapRetire = await retireOwnedMembers({
       selfPid: 100,
       rootPid: 200,
-      childAlive: true,
+      isChildAlive: () => groupCalls === 0,
       rootBirthUs: 1_000_000,
       knownBirths: gapBirths,
+      maxRounds: 3,
+      pauseMs: 1,
       probes: {
         platform: 'darwin',
-        groupPids: () => [200],
+        groupPids: () => {
+          groupCalls += 1;
+          // Round 1 sees parent 200; round 2 would look empty because child 888 left the group!
+          return groupCalls === 1 ? [200] : [];
+        },
         childPids: (pid) => (pid === 200 ? [888] : []),
         startedUs: (pid) => {
           if (pid === 200) {
@@ -1392,13 +1408,115 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
           return pid === 888 ? 8_000_000 : null;
         },
       },
+      signalMember: (member) => {
+        signalledGap.push(member.pid);
+      },
     });
-    expect(gapRes.ok).toBe(false);
-    if (!gapRes.ok) {
-      expect(gapRes.transient).toBe(true);
-      expect(gapRes.reason).toContain('parent-disappeared');
+    expect(gapRetire.ok).toBe(false);
+    if (!gapRetire.ok) {
+      expect(gapRetire.reason).toContain('unresolved-observation-gap');
     }
     expect(gapBirths.has(888)).toBe(false);
+    expect(signalledGap).not.toContain(888);
+
+    // Cold `procinfo` bootstrap fallback: when `@smoothbricks/procinfo` throws a missing-addon error
+    // (e.g. cold checkout building `procinfo:napi-*` itself), `createHostOwnedMemberProbes` falls back
+    // to the OS-native probe (`ps` on macOS / `/proc` on Linux), discovers real descendants, and retires
+    // them cleanly!
+    if (process.platform === 'darwin' || process.platform === 'linux') {
+      const missingAddon = (): never => {
+        const cause = Object.assign(new Error('Cannot find module procinfo.node'), { code: 'MODULE_NOT_FOUND' });
+        throw new Error('Could not load procinfo.darwin-arm64.node from .cache/native-dev.', { cause });
+      };
+      const bootProbes = createHostOwnedMemberProbes(process.platform, {
+        groupPids: () => missingAddon(),
+        childPids: () => missingAddon(),
+        startedUs: () => missingAddon(),
+      });
+      const child = spawn('/bin/sh', ['-c', 'sleep 30 & echo "DESC:$!"; wait'], {
+        detached: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+      let childAlive = true;
+      const childClosed = new Promise<void>((done) =>
+        child.once('close', () => {
+          childAlive = false;
+          done();
+        }),
+      );
+      let descPid = 0;
+      try {
+        descPid = await new Promise<number>((resolve, reject) => {
+          let buf = '';
+          child.stdout?.setEncoding('utf8');
+          child.stdout?.on('data', (chunk: string) => {
+            buf += chunk;
+            const m = /DESC:(\d+)/.exec(buf);
+            if (m !== null) resolve(Number(m[1]));
+          });
+          void childClosed.then(() => reject(new Error('child exited before printing DESC')));
+        });
+        const rootPid = child.pid;
+        if (rootPid === undefined) throw new Error('missing child pid');
+        const rootBirth = bootProbes.startedUs(rootPid);
+        expect(typeof rootBirth).toBe('number');
+        const bootBirths = new Map<number, number>();
+        if (rootBirth !== null) bootBirths.set(rootPid, rootBirth);
+        const found = collectOwnedMembers({
+          selfPid: rootPid,
+          rootPid,
+          childAlive: true,
+          rootBirthUs: rootBirth,
+          knownBirths: bootBirths,
+          probes: bootProbes,
+        });
+        expect(found.ok).toBe(true);
+        if (found.ok) {
+          expect(found.members.some((m) => m.pid === descPid)).toBe(true);
+        }
+        const retired = await retireOwnedMembers({
+          selfPid: rootPid,
+          rootPid,
+          isChildAlive: () => childAlive,
+          rootBirthUs: rootBirth,
+          knownBirths: bootBirths,
+          probes: bootProbes,
+          maxRounds: 20,
+          pauseMs: 25,
+          signalRoot: () => {
+            try {
+              process.kill(-rootPid, 'SIGKILL');
+            } catch {
+              // Already exited.
+            }
+          },
+        });
+        expect(retired).toEqual({ ok: true });
+        await childClosed;
+        let descStillAlive = true;
+        try {
+          process.kill(descPid, 0);
+        } catch {
+          descStillAlive = false;
+        }
+        expect(descStillAlive).toBe(false);
+      } finally {
+        if (child.pid !== undefined && childAlive) {
+          try {
+            process.kill(-child.pid, 'SIGKILL');
+          } catch {
+            // Already dead.
+          }
+        }
+        if (descPid > 0) {
+          try {
+            process.kill(descPid, 'SIGKILL');
+          } catch {
+            // Already dead.
+          }
+        }
+      }
+    }
 
     // Known live descendant outside an otherwise empty process group (`groupPids` returns `[]`) MUST
     // be signalled & retired by `retireOwnedMembers`, and MUST fail closed if it survives!
@@ -1576,6 +1694,8 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     const unrelatedSibling = join(dirname(poolDir), `unrelated-sibling-${process.pid}-${Date.now()}`);
     mkdirSync(unrelatedSibling, { recursive: true });
     await writeFile(join(unrelatedSibling, 'keep.txt'), 'must-stay\n');
+    const acquiredReaders: (() => Promise<void>)[] = [];
+    const unfinishedLeaders: (() => void)[] = [];
     try {
       // 1) Overlong flightKey (> 256 chars) is refused explicitly, never truncated.
       const overlong = await joinCpuPoolFlight(parent, 'k'.repeat(257), 'overlong');
@@ -1598,6 +1718,11 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       const leader = await joinCpuPoolFlight(parent, 'flight:reader-handoff', 'leader');
       expect(leader.kind).toBe('leader');
       if (leader.kind !== 'leader') return;
+      let leaderDone = false;
+      unfinishedLeaders.push(() => {
+        if (!leaderDone) leader.abort();
+      });
+      acquiredReaders.push(() => leader.releaseArtifacts());
       expect(leader.flightDir.startsWith(join(poolDir, 'flights'))).toBe(true);
       await writeFile(join(leader.flightDir, 'artifact.bin'), 'payload-v1');
 
@@ -1605,13 +1730,20 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       const followerPromise = joinCpuPoolFlight(parent, 'flight:reader-handoff', 'follower', undefined, undefined, () =>
         followerSub.resolve(),
       );
-      await followerSub.promise;
+      await Promise.race([
+        followerSub.promise,
+        followerPromise.then((res) => {
+          throw new Error(`follower settled before subscribing: ${JSON.stringify(res)}`);
+        }),
+      ]);
       expect(await leader.complete({ status: 'succeeded' })).toEqual({ ok: true });
+      leaderDone = true;
       const follower = await followerPromise;
       expect(follower.kind).toBe('result');
       if (follower.kind !== 'result' || follower.flightDir === undefined || follower.releaseArtifacts === undefined) {
         return;
       }
+      acquiredReaders.push(() => follower.releaseArtifacts());
       expect(follower.flightDir).toBe(leader.flightDir);
 
       // Leader releases early; follower holds its reader lease across `pool.close()`.
@@ -1621,8 +1753,8 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
         closeSettled = true;
         return res;
       });
-      // Synchronize deterministically on `closing === true`: a new join request is immediately refused
-      // while `close()` is still waiting on the paused follower's reader lease!
+      // Synchronize deterministically on `closing === true`: a new join request observes pool absence
+      // immediately while `close()` is still waiting on the paused follower's reader lease!
       const afterClose = await joinCpuPoolFlight(parent, 'flight:after-close-probe', 'probe');
       expect(afterClose.kind === 'refused' || afterClose.kind === 'absent').toBe(true);
       expect(closeSettled).toBe(false);
@@ -1636,7 +1768,33 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       expect(existsSync(leader.flightDir)).toBe(false);
       expect(existsSync(poolDir)).toBe(false);
       expect(existsSync(join(unrelatedSibling, 'keep.txt'))).toBe(true);
+
+      // 4) Cleanup hygiene proof: injecting an error while a paused reader lease is held releases
+      //    readers in `finally` BEFORE `pool.close()` so the original error surfaces without hanging!
+      const madeErr = await createCpuPool(2, NEVER, { bytes: 8 * 1024 ** 3, source: 'test' });
+      if (!madeErr.ok) throw new Error(madeErr.error);
+      const errParent = readInheritedCpuPool(madeErr.pool.environment);
+      if (errParent === null) throw new Error('expected inherited pool');
+      const errReaders: (() => Promise<void>)[] = [];
+      let caught: Error | null = null;
+      try {
+        try {
+          const errLeader = await joinCpuPoolFlight(errParent, 'flight:err-cleanup', 'leader');
+          if (errLeader.kind !== 'leader') throw new Error('expected leader');
+          errReaders.push(() => errLeader.releaseArtifacts());
+          await errLeader.complete({ status: 'succeeded' });
+          throw new Error('injected-assertion-failure-while-holding-reader');
+        } finally {
+          await Promise.allSettled(errReaders.map((r) => r()));
+          expect(await madeErr.pool.close()).toEqual({ ok: true });
+        }
+      } catch (error) {
+        caught = error instanceof Error ? error : new Error(String(error));
+      }
+      expect(caught?.message).toBe('injected-assertion-failure-while-holding-reader');
     } finally {
+      for (const abortLeader of unfinishedLeaders) abortLeader();
+      await Promise.allSettled(acquiredReaders.map((r) => r()));
       await made.pool.close();
       rmSync(unrelatedSibling, { recursive: true, force: true });
     }

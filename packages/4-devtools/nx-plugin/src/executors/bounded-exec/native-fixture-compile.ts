@@ -1,7 +1,7 @@
 import { type IOType, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
-import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { cp, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path, { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
 import { Readable } from 'node:stream';
@@ -1417,7 +1417,12 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
   }
 
   const compileMs = Date.now() - compileStartedAt;
-  const operationalError = spawnError ?? retireError ?? cleanupError ?? beforeReleaseError;
+  const operationalError =
+    spawnError ??
+    retireError ??
+    cleanupError ??
+    beforeReleaseError ??
+    (cancelled ? 'precompile cancelled before completion' : null);
   const ok = !timedOut && !cancelled && operationalError === null && exitCode === 0;
   const grantedJobs = grant?.tokens ?? null;
 
@@ -1936,8 +1941,8 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
   let timedOut = false;
 
   try {
-    await rm(flightDir, { recursive: true, force: true }).catch(() => {});
-    await mkdir(flightDir, { recursive: true });
+    // Never delete or recreate `flightDir` on the client side: the `cpu-pool` server already
+    // allocated this fresh pool-owned directory and owns failure/shutdown cleanup.
     const baseEnv: NodeJS.ProcessEnv = {
       ...sanitizedEnv,
       [FIXTURE_DIRECTORY_ENV]: flightDir,
@@ -2005,9 +2010,6 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
     };
   } finally {
     options.withdrawn?.removeEventListener('abort', onWithdrawn);
-    if (terminal.status !== 'succeeded') {
-      await rm(flightDir, { recursive: true, force: true }).catch(() => {});
-    }
     completionStarting = true;
   }
 

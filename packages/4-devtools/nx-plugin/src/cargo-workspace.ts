@@ -43,40 +43,43 @@ interface CargoDepTable {
   readonly 'build-dependencies'?: Readonly<Record<string, string | CargoDepSpec>>;
 }
 
-interface CargoPackageTable {
-  readonly name?: string;
+interface CargoTargetDepMap {
+  readonly target?: Readonly<Record<string, CargoDepTable>>;
+}
+
+interface CargoPackageCore {
+  readonly name: string;
+}
+
+interface CargoPackageShardsShape {
   readonly metadata?: {
     readonly smoothbricks?: {
       readonly test?: {
-        readonly shards?: number | string | boolean | readonly (string | number | boolean)[];
+        readonly shards?: number;
       };
     };
   };
 }
 
-interface CargoCrossTargetEntry {
-  readonly target?: string;
+interface CargoCrossTargetValidEntry {
+  readonly target: string;
   readonly cargo?: string;
 }
 
-interface CargoWorkspaceTable {
+interface CargoWorkspaceCore {
   readonly members?: readonly string[];
   readonly exclude?: readonly string[];
   readonly dependencies?: Readonly<Record<string, string | CargoDepSpec>>;
+}
+
+interface CargoWorkspaceCrossTargetsShape {
   readonly metadata?: {
     readonly smoothbricks?: {
       readonly test?: {
-        readonly 'cross-targets'?:
-          string | number | boolean | readonly (string | number | boolean | CargoCrossTargetEntry)[];
+        readonly 'cross-targets'?: readonly (string | CargoCrossTargetValidEntry)[];
       };
     };
   };
-}
-
-interface CargoManifestTable extends CargoDepTable {
-  readonly workspace?: CargoWorkspaceTable;
-  readonly package?: CargoPackageTable;
-  readonly target?: Readonly<Record<string, CargoDepTable>>;
 }
 
 interface CargoConfigTable {
@@ -89,10 +92,15 @@ interface NextestGroupTable {
   readonly 'max-threads'?: number | string;
 }
 
+interface NextestPlatformTable {
+  readonly host?: string;
+  readonly target?: string;
+}
+
 interface NextestOverrideTable {
   readonly filter?: string;
   readonly 'test-group'?: string;
-  readonly platform?: string;
+  readonly platform?: string | NextestPlatformTable;
 }
 
 interface NextestProfileTable {
@@ -104,10 +112,15 @@ interface NextestConfigTable {
   readonly profile?: Readonly<Record<string, NextestProfileTable>>;
 }
 
-const isCargoManifestTable = typia.createIs<CargoManifestTable>();
+const isCargoWorkspaceCore = typia.createIs<CargoWorkspaceCore>();
+const isCargoPackageCore = typia.createIs<CargoPackageCore>();
+const isCargoPackageShardsShape = typia.createIs<CargoPackageShardsShape>();
+const isCargoWorkspaceCrossTargetsShape = typia.createIs<CargoWorkspaceCrossTargetsShape>();
+const isCargoDepTable = typia.createIs<CargoDepTable>();
+const isCargoTargetDepMap = typia.createIs<CargoTargetDepMap>();
 const isCargoConfigTable = typia.createIs<CargoConfigTable>();
 const isCargoDepSpec = typia.createIs<CargoDepSpec>();
-const isCargoCrossTargetEntry = typia.createIs<CargoCrossTargetEntry>();
+const isCargoCrossTargetValidEntry = typia.createIs<CargoCrossTargetValidEntry>();
 const isNextestConfigTable = typia.createIs<NextestConfigTable>();
 
 export function listCargoWorkspacePackages(absoluteProjectRoot: string): CargoWorkspacePackage[] {
@@ -115,14 +128,18 @@ export function listCargoWorkspacePackages(absoluteProjectRoot: string): CargoWo
   if (!existsSync(workspaceTomlPath)) {
     return [];
   }
-  const parsed: unknown = parseToml(readFileSync(workspaceTomlPath, 'utf-8'));
-  if (!isCargoManifestTable(parsed) || parsed.workspace === undefined) {
+  const parsed = parseToml(readFileSync(workspaceTomlPath, 'utf-8'));
+  if (parsed.workspace === undefined) {
     return [];
   }
+  if (!isCargoWorkspaceCore(parsed.workspace)) {
+    throw new Error(`${workspaceTomlPath}: malformed [workspace] table`);
+  }
+  const workspace = parsed.workspace;
   const excludedDirs = new Set<string>();
-  if (Array.isArray(parsed.workspace.exclude)) {
-    for (const excluded of parsed.workspace.exclude) {
-      if (typeof excluded === 'string' && excluded.length > 0) {
+  if (Array.isArray(workspace.exclude)) {
+    for (const excluded of workspace.exclude) {
+      if (typeof excluded === 'string' && excluded !== '') {
         for (const excludedDir of expandCargoMemberDirs(absoluteProjectRoot, excluded, false)) {
           excludedDirs.add(excludedDir);
         }
@@ -131,9 +148,9 @@ export function listCargoWorkspacePackages(absoluteProjectRoot: string): CargoWo
   }
   const packageDirs = new Set<string>();
   if (parsed.package !== undefined) packageDirs.add('.');
-  const members = Array.isArray(parsed.workspace.members) ? parsed.workspace.members : [];
+  const members = Array.isArray(workspace.members) ? workspace.members : [];
   for (const member of members) {
-    if (typeof member !== 'string' || member.length === 0) {
+    if (typeof member !== 'string' || member === '') {
       continue;
     }
     for (const memberDir of expandCargoMemberDirs(absoluteProjectRoot, member)) {
@@ -150,13 +167,12 @@ export function listCargoWorkspacePackages(absoluteProjectRoot: string): CargoWo
     if (!existsSync(crateTomlPath)) {
       continue;
     }
-    const crateParsed: unknown = memberDir === '.' ? parsed : parseToml(readFileSync(crateTomlPath, 'utf-8'));
-    if (
-      !isCargoManifestTable(crateParsed) ||
-      crateParsed.package === undefined ||
-      typeof crateParsed.package.name !== 'string'
-    ) {
+    const crateParsed = memberDir === '.' ? parsed : parseToml(readFileSync(crateTomlPath, 'utf-8'));
+    if (crateParsed.package === undefined) {
       continue;
+    }
+    if (!isCargoPackageCore(crateParsed.package)) {
+      throw new Error(`${crateTomlPath}: malformed [package] table (missing string package.name)`);
     }
     packages.push({
       name: crateParsed.package.name,
@@ -166,16 +182,18 @@ export function listCargoWorkspacePackages(absoluteProjectRoot: string): CargoWo
     // Cargo automatically includes in-workspace path dependencies as members,
     // except explicitly excluded packages.
     const dependencies: string[] = [];
-    enqueuePathDependencies(
-      crateParsed,
-      memberDir,
-      workspacePathDeps,
-      dependencies,
-      external,
-      absoluteProjectRoot,
-      absoluteProjectRoot,
-    );
-    if (crateParsed.target !== undefined) {
+    if (isCargoDepTable(crateParsed)) {
+      enqueuePathDependencies(
+        crateParsed,
+        memberDir,
+        workspacePathDeps,
+        dependencies,
+        external,
+        absoluteProjectRoot,
+        absoluteProjectRoot,
+      );
+    }
+    if (isCargoTargetDepMap(crateParsed) && crateParsed.target !== undefined) {
       for (const target of Object.values(crateParsed.target)) {
         enqueuePathDependencies(
           target,
@@ -218,17 +236,21 @@ export function classifyCargoWorkspaceMember(
   relativeCrateDir: string,
 ): CargoWorkspaceMembership {
   const workspaceTomlPath = join(absoluteWorkspaceRoot, 'Cargo.toml');
-  const parsed: unknown = parseToml(readFileSync(workspaceTomlPath, 'utf-8'));
-  if (!isCargoManifestTable(parsed) || parsed.workspace === undefined) {
+  const parsed = parseToml(readFileSync(workspaceTomlPath, 'utf-8'));
+  if (parsed.workspace === undefined) {
     return 'outside';
   }
+  if (!isCargoWorkspaceCore(parsed.workspace)) {
+    throw new Error(`${workspaceTomlPath}: malformed [workspace] table`);
+  }
+  const workspace = parsed.workspace;
   const normalizedRel = relativeCrateDir
     .split('\\')
     .join('/')
     .replace(/^\/+|\/+$/g, '');
   const excludedDirs = new Set<string>();
-  if (Array.isArray(parsed.workspace.exclude)) {
-    for (const excluded of parsed.workspace.exclude) {
+  if (Array.isArray(workspace.exclude)) {
+    for (const excluded of workspace.exclude) {
       if (typeof excluded === 'string' && excluded.length > 0) {
         for (const excludedDir of expandCargoMemberDirs(absoluteWorkspaceRoot, excluded, false)) {
           excludedDirs.add(excludedDir);
@@ -243,7 +265,7 @@ export function classifyCargoWorkspaceMember(
   if (packages.some((pkg) => pkg.dir === normalizedRel)) {
     return 'member';
   }
-  if (parsed.workspace.members === undefined) {
+  if (workspace.members === undefined) {
     return 'member';
   }
   return 'outside';
@@ -636,9 +658,13 @@ function enqueuePathDependencies(
   }
 }
 
-function workspacePathDependencies(parsed: unknown, root: string): Map<string, string> {
+function workspacePathDependencies(parsed: TomlTable, root: string): Map<string, string> {
   const deps = new Map<string, string>();
-  if (!isCargoManifestTable(parsed) || parsed.workspace?.dependencies === undefined) {
+  if (
+    parsed.workspace === undefined ||
+    !isCargoWorkspaceCore(parsed.workspace) ||
+    parsed.workspace.dependencies === undefined
+  ) {
     return deps;
   }
   for (const [name, spec] of Object.entries(parsed.workspace.dependencies)) {
@@ -715,12 +741,15 @@ function isOutsideRoot(path: string): boolean {
  * them (nextest-timings.ts). Defaulting to 1 keeps
  * small crates on a single target without paying another Cargo freshness check.
  */
-function readTestShards(cratePackage: CargoPackageTable, crateTomlPath: string): number {
+function readTestShards(cratePackage: unknown, crateTomlPath: string): number {
+  if (!isCargoPackageShardsShape(cratePackage)) {
+    throw new Error(`${crateTomlPath}: smoothbricks.test.shards must be an integer >= 1`);
+  }
   const shards = cratePackage.metadata?.smoothbricks?.test?.shards;
   if (shards === undefined) {
     return 1;
   }
-  if (typeof shards !== 'number' || !Number.isInteger(shards) || shards < 1) {
+  if (!Number.isInteger(shards) || shards < 1) {
     throw new Error(`${crateTomlPath}: smoothbricks.test.shards must be an integer >= 1, got ${String(shards)}`);
   }
   return shards;
@@ -891,20 +920,22 @@ export function listCargoCrossTestTargets(absoluteProjectRoot: string): CargoCro
   if (!existsSync(workspaceTomlPath)) {
     return [];
   }
-  const parsed: unknown = parseToml(readFileSync(workspaceTomlPath, 'utf-8'));
-  if (!isCargoManifestTable(parsed) || parsed.workspace === undefined) {
+  const parsed = parseToml(readFileSync(workspaceTomlPath, 'utf-8'));
+  if (parsed.workspace === undefined) {
     return [];
+  }
+  if (!isCargoWorkspaceCrossTargetsShape(parsed.workspace)) {
+    throw new Error(
+      `${workspaceTomlPath}: smoothbricks.test.cross-targets must be an array of target triples or { target, cargo? } tables`,
+    );
   }
   const declared = parsed.workspace.metadata?.smoothbricks?.test?.['cross-targets'];
   if (declared === undefined) {
     return [];
   }
-  if (!Array.isArray(declared)) {
-    throw new Error(`${workspaceTomlPath}: smoothbricks.test.cross-targets must be an array of target triples`);
-  }
   const crossTargets: CargoCrossTestTarget[] = [];
   for (const entry of declared) {
-    const target = typeof entry === 'string' ? entry : isCargoCrossTargetEntry(entry) ? entry.target : undefined;
+    const target = typeof entry === 'string' ? entry : isCargoCrossTargetValidEntry(entry) ? entry.target : undefined;
     // A triple becomes an Nx target NAME and an archive FILE name, so anything
     // a shell or Nx would have to quote is refused where it is declared rather
     // than emitted into a command.
@@ -914,11 +945,11 @@ export function listCargoCrossTestTargets(absoluteProjectRoot: string): CargoCro
           `"aarch64-apple-darwin", got ${JSON.stringify(entry)}`,
       );
     }
-    const cargo = isCargoCrossTargetEntry(entry) ? entry.cargo : undefined;
+    const cargo = isCargoCrossTargetValidEntry(entry) ? entry.cargo : undefined;
     // The driver is an input of every archive built through it, so it has to be
     // a path inside this workspace rather than a command line: `{projectRoot}/`
     // plus this string is what makes editing it invalidate the archive.
-    if (cargo !== undefined && (typeof cargo !== 'string' || cargo.length === 0 || !/^[\w./-]+$/.test(cargo))) {
+    if (cargo !== undefined && (typeof cargo !== 'string' || cargo === '' || !/^[\w./-]+$/.test(cargo))) {
       throw new Error(
         `${workspaceTomlPath}: smoothbricks.test.cross-targets ${target} cargo must be a path inside the ` +
           `cargo workspace, got ${JSON.stringify(cargo)}`,
@@ -1004,7 +1035,7 @@ export function packageNameFromCargoTestTarget(targetName: string): string | nul
 export function exceptionalTestFilter(nextestConfigPath: string): string | null {
   const parsed: unknown = parseToml(readFileSync(nextestConfigPath, 'utf-8'));
   if (!isNextestConfigTable(parsed)) {
-    return null;
+    throw new Error(`${nextestConfigPath}: malformed nextest configuration`);
   }
   const profiles = parsed.profile ?? {};
   const filters: string[] = [];
@@ -1082,7 +1113,7 @@ export function serialTestGroups(nextestConfigPath: string): SerialTestGroup[] {
   }
   const parsed: unknown = parseToml(readFileSync(nextestConfigPath, 'utf-8'));
   if (!isNextestConfigTable(parsed)) {
-    return [];
+    throw new Error(`${nextestConfigPath}: malformed nextest configuration`);
   }
   const declaredGroups = parsed['test-groups'] ?? {};
   const serial = Object.keys(declaredGroups)

@@ -10,9 +10,11 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { connect, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ownedSocketDirectory } from '../../testing.js';
 import { createCpuPool, takeParentCpuTokens } from './cpu-pool.js';
 import { createProcessTreeKiller, runBoundedExec } from './executor.js';
 import { holdLease } from './gateway-lease.js';
@@ -33,7 +35,7 @@ import {
 import { readLastPeak } from './peak-charge.js';
 import { recordPeakObservation } from './pool-admission.js';
 import { readInheritedCpuPool } from './pool-environment.js';
-import { updateRecord, VERDICT_FILE } from './verdict.js';
+import { readRecord, updateRecord, VERDICT_FILE } from './verdict.js';
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -858,8 +860,10 @@ describe('native-fixture-compile singleflight precompilation', () => {
       }
       expect(alive).toBe(false);
 
-      // 3) Cancellation / grant loss DURING onBeforeRelease snapshot MUST stay authoritative and abort!
+      // 3) Cancellation / grant loss DURING onBeforeRelease snapshot MUST stay authoritative, abort,
+      //    and persist a NON-PASSING verdict with unchanged `peakHistory`!
       const snapCancel = new AbortController();
+      const snapVerdictDir = join(store, 'verdict-snap-cancel');
       let snapshotInvoked = false;
       const snapRes = await runMeasuredCompile({
         label: 'rust-crate:snap-cancel',
@@ -870,6 +874,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         inherited,
         lockIds: ['cargo:test-snap-cancel'],
         timeoutMs: 10_000,
+        verdictDirectory: snapVerdictDir,
         withdrawn: snapCancel.signal,
         subtreeOwner: null,
         appendStderr: () => {},
@@ -884,6 +889,11 @@ describe('native-fixture-compile singleflight precompilation', () => {
       expect(snapshotInvoked).toBe(true);
       expect(snapRes.ok).toBe(false);
       expect(snapRes.cancelled).toBe(true);
+      const snapRec = await readRecord(snapVerdictDir);
+      expect(snapRec).not.toBeNull();
+      expect(snapRec?.verdict.outcome).not.toBe('passed');
+      expect(snapRec?.verdict.outcome).toBe('operational');
+      expect(snapRec?.peakHistory ?? []).toEqual([]);
 
       // 4) Failed owned-subtree retirement MUST fail operationally (ok: false) and NEVER train peakHistory!
       const retireVerdictDir = join(store, 'verdict-retire');
@@ -1208,6 +1218,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
       const unrelatedSibling = join(dirname(pool1Dir), `smoo-keep-sibling-${process.pid}-${Date.now()}`);
       mkdirSync(unrelatedSibling, { recursive: true });
       writeFileSync(join(unrelatedSibling, 'sentinel.txt'), 'untouched\n');
+      const pass1Readers: (() => Promise<void>)[] = [];
       try {
         const leader1 = precompileNativeTestOnce({
           cwd: store,
@@ -1285,6 +1296,11 @@ describe('native-fixture-compile singleflight precompilation', () => {
         });
         releaseLeader1.resolve();
         const [outL1, outF1a, outF1b] = await Promise.all([leader1, follower1a, follower1b]);
+        for (const out of [outL1, outF1a, outF1b]) {
+          if (out.kind === 'compiled' || out.kind === 'waited' || out.kind === 'cached') {
+            pass1Readers.push(out.releaseArtifacts);
+          }
+        }
         expect(passCompiles).toBe(1);
         expect(outL1.kind).toBe('compiled');
         expect(outF1a.kind).toBe('waited');
@@ -1296,7 +1312,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         await outL1.releaseArtifacts();
         await outF1b.releaseArtifacts();
         // Synchronize deterministically on `closing === true`: a new request against `inherited1`
-        // is refused immediately while `close1` is still waiting on `outF1a`'s reader lease!
+        // observes pool absence immediately while `close1` is still waiting on `outF1a`'s reader lease!
         const probeAfterClose = await precompileNativeTestOnce({
           cwd: store,
           workspaceRoot: store,
@@ -1328,6 +1344,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         expect(readFileSync(join(unrelatedSibling, 'sentinel.txt'), 'utf8')).toBe('untouched\n');
       } finally {
         releaseLeader1.resolve();
+        await Promise.allSettled(pass1Readers.map((r) => r()));
         await made1.pool.close();
         rmSync(unrelatedSibling, { recursive: true, force: true });
       }
@@ -1456,6 +1473,227 @@ describe('native-fixture-compile singleflight precompilation', () => {
         await made3.pool.close();
       }
       expect(existsSync(dirname(inherited3.socket))).toBe(false);
+
+      // 4) Spoofed `flightDir` from a malicious/mock server MUST NEVER cause the client to delete
+      //    unrelated data on disk on either start or compile failure!
+      const victimDir = join(store, 'victim-must-survive');
+      mkdirSync(victimDir, { recursive: true });
+      writeFileSync(join(victimDir, 'keep.txt'), 'precious-data\n');
+      const spoofSockDir = await ownedSocketDirectory('spoof-flight-', 'p.sock');
+      const spoofSocket = join(spoofSockDir, 'p.sock');
+      const spoofServer = createServer((sock) => {
+        let buf = '';
+        sock.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          for (let nl = buf.indexOf('\n'); nl !== -1; nl = buf.indexOf('\n')) {
+            const line = buf.slice(0, nl);
+            buf = buf.slice(nl + 1);
+            if (line.includes('"op":"join-flight"')) {
+              sock.write(
+                `${JSON.stringify({ ok: true, flight: 'leader', server: process.pid, flightDir: victimDir })}\n`,
+              );
+            } else if (line.includes('"op":"cpu-pool"')) {
+              sock.write(`${JSON.stringify({ ok: true, lease: 'granted', tokens: 2 })}\n`);
+            } else if (line.includes('"op":"complete-flight"')) {
+              sock.end(`${JSON.stringify({ ok: true, flight: 'recorded' })}\n`);
+            }
+          }
+        });
+      });
+      await new Promise<void>((done) => spoofServer.listen(spoofSocket, done));
+      try {
+        const spoofOut = await precompileNativeTestOnce({
+          cwd: store,
+          workspaceRoot: store,
+          workspaceDataDir: store,
+          cargoArgs: ['-p', 'cowshed-spoof'],
+          fixtureCommand: 'false',
+          fixtureTimeoutMs: 60_000,
+          storeDir: store,
+          inherited: { socket: spoofSocket, tokens: 4 },
+          cores: 4,
+          taskId: 'cowshed:spoof',
+          env: {},
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          runCompileMeasured: async () => ({ exitCode: 42, peakBytes: 1 * GIB }),
+        });
+        expect(spoofOut.kind).toBe('failed');
+        expect(readFileSync(join(victimDir, 'keep.txt'), 'utf8')).toBe('precious-data\n');
+      } finally {
+        await new Promise<void>((done) => spoofServer.close(() => done()));
+        rmSync(spoofSockDir, { recursive: true, force: true });
+      }
+
+      // 5) Real `runBoundedExec` end-to-end across `pool.close()` with 1 leader + 1 follower:
+      //    ONE compile, BOTH main commands exit 0 with materialized fixtures, and pool closes cleanly!
+      const e2eStore = mkdtempSync(join(tmpdir(), 'smoo-e2e-shutdown-'));
+      const fakeBin = join(e2eStore, 'bin');
+      mkdirSync(fakeBin, { recursive: true });
+      writeFileSync(
+        join(e2eStore, 'Cargo.toml'),
+        '[package]\nname = "e2e-shutdown-crate"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      const e2ePool = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
+      expect(e2ePool.ok).toBe(true);
+      if (!e2ePool.ok) return;
+      const e2eInherited = readInheritedCpuPool(e2ePool.pool.environment);
+      if (e2eInherited === null) throw new Error('expected inherited pool');
+      const e2ePoolDir = dirname(e2eInherited.socket);
+      const gateDir = await ownedSocketDirectory('e2e-gate-', 'g.sock');
+      const gateSocket = join(gateDir, 'g.sock');
+      const proxyDir = await ownedSocketDirectory('e2e-proxy-', 'p.sock');
+      const proxySocket = join(proxyDir, 'p.sock');
+      const leaderInFixture = Promise.withResolvers<Socket>();
+      const followerSubscribed = Promise.withResolvers<void>();
+      const gateServer = createServer((sock) => {
+        leaderInFixture.resolve(sock);
+      });
+      let proxyClosing = false;
+      const proxySockets = new Set<Socket>();
+      const proxyServer = createServer((client) => {
+        if (proxyClosing) {
+          client.destroy();
+          return;
+        }
+        proxySockets.add(client);
+        client.on('close', () => proxySockets.delete(client));
+        const upstream = connect(e2eInherited.socket);
+        proxySockets.add(upstream);
+        upstream.on('close', () => proxySockets.delete(upstream));
+        client.on('data', (c) => {
+          if (upstream.writable) upstream.write(c);
+        });
+        let upBuf = '';
+        upstream.on('data', (c) => {
+          upBuf += c.toString('utf8');
+          if (upBuf.includes('"flight":"follower"')) {
+            followerSubscribed.resolve();
+          }
+          if (client.writable) client.write(c);
+        });
+        upstream.on('error', () => client.destroy());
+        client.on('error', () => upstream.destroy());
+        upstream.on('close', () => client.end());
+        client.on('close', () => upstream.end());
+      });
+      await new Promise<void>((done) => gateServer.listen(gateSocket, done));
+      await new Promise<void>((done) => proxyServer.listen(proxySocket, done));
+      const compilesLog = join(e2eStore, 'compiles.log');
+      const targetDir = join(e2eStore, 'target');
+      const fakeMeta = JSON.stringify({
+        packages: [
+          {
+            id: 'e2e-shutdown-crate#0.1.0',
+            name: 'e2e-shutdown-crate',
+            manifest_path: join(e2eStore, 'Cargo.toml'),
+            targets: [{ kind: ['lib'] }],
+          },
+        ],
+        workspace_members: ['e2e-shutdown-crate#0.1.0'],
+        workspace_root: e2eStore,
+        build_directory: targetDir,
+        target_directory: targetDir,
+      });
+      const fakeBins = JSON.stringify({
+        'rust-build-meta': { 'target-directory': targetDir },
+        'rust-binaries': {},
+      });
+      const waitGateJs = `const net=require('node:net');const s=net.connect(${JSON.stringify(gateSocket)});s.on('close',()=>process.exit(0));`;
+      writeFileSync(
+        join(fakeBin, 'cargo'),
+        [
+          '#!/bin/sh',
+          'set -eu',
+          'if [ "${2:-}" = "metadata" ]; then',
+          "  cat <<'EOF'",
+          fakeMeta,
+          'EOF',
+          '  exit 0',
+          'fi',
+          'if [ "${2:-}" = "nextest" ] && [ "${3:-}" = "list" ]; then',
+          `  node -e ${JSON.stringify(waitGateJs)}`,
+          `  printf 'compiled\\n' >> ${JSON.stringify(compilesLog)}`,
+          "  cat <<'EOF'",
+          fakeBins,
+          'EOF',
+          '  exit 0',
+          'fi',
+          'exit 0',
+        ].join('\n'),
+        { mode: 0o755 },
+      );
+      const savedMbx = process.env.COWSHED_MBX_SOCKET;
+      delete process.env.COWSHED_MBX_SOCKET;
+      let gateSock: Socket | null = null;
+      try {
+        const makeExec = (shard: number) =>
+          runBoundedExec(
+            {
+              command: `test -f "$BOUNDED_EXEC_FIXTURE_DIR/binaries-metadata.json" && echo "MAIN_OK_${shard}"`,
+              cwd: e2eStore,
+              env: { PATH: `${fakeBin}:${process.env.PATH ?? ''}` },
+              timeoutMs: 30_000,
+              nativeTest: { cargoArgs: ['-p', 'e2e-shutdown-crate'] },
+            },
+            {
+              root: e2eStore,
+              record: {
+                task: { id: `e2e:test-shard${shard}`, hash: null },
+                directory: join(e2eStore, `rec-${shard}`),
+              },
+            },
+            createProcessTreeKiller(),
+            null,
+            { socket: proxySocket, tokens: 4 },
+          );
+        const execLeader = makeExec(1);
+        gateSock = await Promise.race([
+          leaderInFixture.promise,
+          execLeader.then((r) => {
+            throw new Error(`leader finished before entering fixture: ${r.terminalOutput}`);
+          }),
+        ]);
+        const execFollower = makeExec(2);
+        await Promise.race([
+          followerSubscribed.promise,
+          execFollower.then((r) => {
+            throw new Error(`follower finished before subscribing: ${r.terminalOutput}`);
+          }),
+        ]);
+
+        // Close the pool while leader is compiling and follower is waiting; verify the REAL pool
+        // socket stops listening immediately (`cause: 'absent'`, never accept-then-destroy)!
+        const closeE2e = e2ePool.pool.close();
+        const directProbe = await takeParentCpuTokens(e2eInherited, 1, null);
+        expect(directProbe.granted).toBe(false);
+        if (!directProbe.granted) {
+          expect(directProbe.cause).toBe('absent');
+        }
+        proxyClosing = true;
+        proxyServer.close();
+        rmSync(proxySocket, { force: true });
+        // Release leader's fixture compile; both leader & follower must materialize and run main to exit 0!
+        gateSock.end();
+        const [resLeader, resFollower] = await Promise.all([execLeader, execFollower]);
+        expect(resLeader.success, resLeader.terminalOutput).toBe(true);
+        expect(resFollower.success, resFollower.terminalOutput).toBe(true);
+        expect(resLeader.terminalOutput).toContain('MAIN_OK_1');
+        expect(resFollower.terminalOutput).toContain('MAIN_OK_2');
+        expect(readFileSync(compilesLog, 'utf8').trim().split('\n')).toHaveLength(1);
+        expect(await closeE2e).toEqual({ ok: true });
+        expect(existsSync(e2ePoolDir)).toBe(false);
+      } finally {
+        if (savedMbx !== undefined) process.env.COWSHED_MBX_SOCKET = savedMbx;
+        gateSock?.destroy();
+        for (const s of proxySockets) s.destroy();
+        await new Promise<void>((done) => gateServer.close(() => done()));
+        await new Promise<void>((done) => proxyServer.close(() => done()));
+        await e2ePool.pool.close();
+        rmSync(gateDir, { recursive: true, force: true });
+        rmSync(proxyDir, { recursive: true, force: true });
+        rmSync(e2eStore, { recursive: true, force: true });
+      }
     } finally {
       rmSync(store, { recursive: true, force: true });
     }

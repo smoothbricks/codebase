@@ -1,10 +1,10 @@
 import { writeSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
-import { startedUs } from '@smoothbricks/procinfo';
 import { DEADLINE_PATIENCE } from '../../process-group.js';
 import { HOST_MEMORY } from './host-memory.js';
 import {
   collectOwnedMembers,
+  HOST_OWNED_MEMBER_PROBES,
   retainDescendantBirths,
   retireOwnedMembers,
   signalVerifiedMember,
@@ -202,7 +202,7 @@ const root = child.pid;
 const knownBirths = new Map<number, number>();
 let rootBirthUs: number | null = null;
 try {
-  rootBirthUs = startedUs(root);
+  rootBirthUs = HOST_OWNED_MEMBER_PROBES.startedUs(root);
   if (rootBirthUs !== null) {
     knownBirths.set(root, rootBirthUs);
   }
@@ -224,7 +224,7 @@ const retainOwnedBirths = (): void => {
     rootBirthUs,
     knownBirths,
   });
-  if (!retained.ok && retained.transient !== true) {
+  if (!retained.ok) {
     observationFailure ??= retained.reason;
   }
 };
@@ -280,6 +280,11 @@ const retireOwnedSubtree = (): Promise<string | null> => {
       report({ retireFailed: msg });
       await ownerGuard?.sendRetired(false, msg);
       return msg;
+    }
+    if (observationFailure !== null) {
+      report({ retireFailed: observationFailure });
+      await ownerGuard?.sendRetired(false, observationFailure);
+      return observationFailure;
     }
     await ownerGuard?.sendRetired(true);
     return null;

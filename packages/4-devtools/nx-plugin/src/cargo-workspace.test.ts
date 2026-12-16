@@ -13,6 +13,7 @@ import {
   cargoTestGroupTargetName,
   cargoTestPackageTargetName,
   filterScope,
+  listCargoCrossTestTargets,
   listCargoWorkspacePackages,
   packageNameFromCargoTestTarget,
   SERIAL_TEST_GROUP_PLATFORM,
@@ -661,6 +662,63 @@ describe('nextest filter scopes', () => {
     ];
     for (const filter of workspace) {
       expect(filterScope(filter), JSON.stringify(filter)).toEqual({ kind: 'workspace' });
+    }
+  });
+
+  it('preserves serial test groups beside table-valued nextest platform overrides and throws path-specific errors on malformed shards or cross-targets', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'nx-cargo-validation-'));
+    try {
+      // 1) Valid Nextest table-valued `platform = { host = ... }` override beside a serial group override
+      //    MUST NOT fail config validation or erase serial test groups!
+      await write(
+        root,
+        '.config/nextest.toml',
+        [
+          '[test-groups.serial-mac]',
+          'max-threads = 1',
+          '',
+          '[[profile.default.overrides]]',
+          'platform = { host = "cfg(unix)", target = "cfg(target_os = \\"linux\\")" }',
+          'filter = "package(other)"',
+          'retries = 2',
+          '',
+          '[[profile.default.overrides]]',
+          `platform = '${SERIAL_TEST_GROUP_PLATFORM}'`,
+          'filter = "package(mac-only)"',
+          'test-group = "serial-mac"',
+          '',
+        ].join('\n'),
+      );
+      expect(serialTestGroups(join(root, '.config/nextest.toml'))).toEqual([
+        {
+          group: 'serial-mac',
+          filter: '(package(mac-only))',
+          scope: { kind: 'packages', packages: ['mac-only'] },
+        },
+      ]);
+
+      // 2) Malformed table-valued `shards` MUST throw an explicit error naming the crate Cargo.toml
+      //    instead of silently skipping the crate!
+      await write(root, 'Cargo.toml', '[workspace]\nmembers = ["crates/bad-shards"]\n');
+      await write(
+        root,
+        'crates/bad-shards/Cargo.toml',
+        '[package]\nname = "bad-shards"\n[package.metadata.smoothbricks.test]\nshards = { bad = 1 }\n',
+      );
+      expect(() => listCargoWorkspacePackages(root)).toThrow(
+        /crates\/bad-shards\/Cargo\.toml.*smoothbricks\.test\.shards/,
+      );
+
+      // 3) Mistyped `cross-targets` entry MUST throw an explicit error naming the workspace Cargo.toml
+      //    instead of silently returning `[]`!
+      await write(
+        root,
+        'Cargo.toml',
+        '[workspace]\nmembers = []\n[workspace.metadata.smoothbricks.test]\ncross-targets = [{ target = 123 }]\n',
+      );
+      expect(() => listCargoCrossTestTargets(root)).toThrow(/Cargo\.toml.*smoothbricks\.test\.cross-targets/);
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 });

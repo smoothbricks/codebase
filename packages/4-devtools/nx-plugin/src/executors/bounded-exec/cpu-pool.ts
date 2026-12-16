@@ -1220,6 +1220,7 @@ export async function createCpuPool(
   const pendingRetirements = new Set<Promise<void>>();
   // Pool-owned flight storage root inside `directory` (never trusting client-supplied paths).
   const flightsRoot = join(directory, 'flights');
+  const pendingFlightCleanups = new Set<Promise<void>>();
   let runningFlights = 0;
   let activeFlightReaders = 0;
   const flightDrainWaiters: (() => void)[] = [];
@@ -1402,7 +1403,14 @@ export async function createCpuPool(
     }
     existing.followers.clear();
     if (result.status === 'failed') {
-      void rm(existing.flightDir, { recursive: true, force: true }).catch(() => {});
+      const cleanup = rm(existing.flightDir, { recursive: true, force: true })
+        .catch((error) => {
+          failures.push(`failed flight directory ${existing.flightDir} was not removed: ${describe(error)}`);
+        })
+        .finally(() => {
+          pendingFlightCleanups.delete(cleanup);
+        });
+      pendingFlightCleanups.add(cleanup);
     }
     runningFlights = Math.max(0, runningFlights - 1);
     notifyFlightDrained();
@@ -2003,6 +2011,23 @@ export async function createCpuPool(
       idle.observe(lending.now(), 0, false);
       stopWatching();
       await started;
+      // Stop accepting new connections immediately while keeping already-connected flight/reader
+      // sockets open until they drain (`05_gateway.md`): unlinking `socketPath` ensures any post-
+      // precompile caller asking for a new CPU grant observes pool absence (`ENOENT`) cleanly rather
+      // than an accept-then-destroy transport error!
+      let serverClosed: Promise<void> | null = null;
+      if (listening) {
+        // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: resolves as soon as all already-accepted sockets close at the end of drain below
+        serverClosed = new Promise<void>((done) => {
+          server.close((error) => {
+            if (error) {
+              failures.push(`its socket did not close: ${error.message}`);
+            }
+            done();
+          });
+        });
+        await rm(socketPath, { force: true }).catch(() => {});
+      }
       // Settle every in-flight retirement deterministically on shutdown so shutdown NEVER hangs.
       for (const holder of [...activeRetirements.keys()]) {
         releaseHoldingPhase(holder);
@@ -2044,16 +2069,11 @@ export async function createCpuPool(
       if (pendingRetirements.size > 0) {
         await Promise.allSettled([...pendingRetirements]);
       }
-      if (listening) {
-        // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: every accepted socket was closed or destroyed just above, so the server closes without waiting on a peer
-        await new Promise<void>((done) => {
-          server.close((error) => {
-            if (error) {
-              failures.push(`its socket did not close: ${error.message}`);
-            }
-            done();
-          });
-        });
+      if (pendingFlightCleanups.size > 0) {
+        await Promise.allSettled([...pendingFlightCleanups]);
+      }
+      if (serverClosed !== null) {
+        await serverClosed;
       }
       try {
         let drained = readTokens(jobserver, scratch, scratch.length);
