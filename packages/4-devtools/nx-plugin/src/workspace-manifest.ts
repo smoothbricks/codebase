@@ -357,6 +357,14 @@ export interface PackageNixBinaryCacheEntry {
 
 export type PackageNixBinaryCacheConfig = PackageNixBinaryCacheEntry | PackageNixBinaryCacheEntry[];
 
+/** Pinned Git commit source for a sibling repository referenced by `smoo.developerLinks`. */
+export interface PackageGitSourceConfig {
+  /** Credential-free Git remote URL (or local path in offline fixtures) holding `rev`. */
+  remote: string;
+  /** Canonical 40-character lowercase hexadecimal Git commit OID. */
+  rev: string;
+}
+
 export interface PackageSmooConfig {
   github?: PackageSmooGithub;
   privateNpm?: PackagePrivateNpmConfig;
@@ -370,6 +378,8 @@ export interface PackageSmooConfig {
   mbxRemote?: PackageMbxRemoteConfig;
   /** Provider-neutral local secret commands. CI supplies these variables externally. */
   secrets?: Record<string, PackageSecretCommand>;
+  /** Exact 40-hex Git commit pins by sibling repository alias for postinstall/CI slice materialization. */
+  gitSources?: Record<string, PackageGitSourceConfig>;
   /**
    * Packages a developer machine runs from local checkouts (`name` or
    * `@scope/name` → its checkout directory) instead of the published

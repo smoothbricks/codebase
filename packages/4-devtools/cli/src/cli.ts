@@ -204,6 +204,25 @@ function buildProgram(): Command {
     await diffManagedFiles(await findRepoRoot());
   });
   monorepo
+    .command('link-git-sources')
+    .description(
+      'Reconcile smoo.developerLinks and smoo.gitSources, materializing pinned 40-hex Git-source slices when needed',
+    )
+    .option('--frozen-git-sources', 'bind pinned smoo.gitSources slices even when a local sibling checkout exists')
+    .action(async (options: { frozenGitSources?: boolean }) => {
+      const { linkGitSources } = await import('./monorepo/index.js');
+      await linkGitSources(await findRepoRoot(), { frozenGitSources: options.frozenGitSources });
+    });
+  monorepo
+    .command('pin-git-sources')
+    .description(
+      'Stamp smoo.gitSources.<alias>.rev from clean, remote-reachable sibling checkouts (refuses UNPUSHED_LINK_REV)',
+    )
+    .action(async () => {
+      const { pinGitSources } = await import('./monorepo/index.js');
+      await pinGitSources(await findRepoRoot());
+    });
+  monorepo
     .command('validate-commit-msg <commitMsgFile>')
     .option('--fix', 'format the commit message before validation')
     .action(async (commitMsgFile: string, options: { fix?: boolean }) => {

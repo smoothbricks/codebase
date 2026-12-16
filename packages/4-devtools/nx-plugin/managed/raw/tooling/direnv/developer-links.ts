@@ -120,6 +120,9 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  chmodSync,
+  constants,
+  copyFileSync,
   type Dirent,
   existsSync,
   lstatSync,
@@ -135,8 +138,13 @@ import {
   symlinkSync,
   writeFileSync,
 } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import type { BuildInputProducer, KeepDeveloperLinksOptions } from '@smoothbricks/nx-plugin/managed-assets';
+import type {
+  BuildInputProducer,
+  KeepDeveloperLinksOptions,
+  LinkGitSourcesOptions,
+} from '@smoothbricks/nx-plugin/managed-assets';
 import {
   linkAnchor,
   newestSealedSnapshot,
@@ -146,6 +154,7 @@ import {
   type ProducerProbe,
   recordedSnapshot,
   type SealedSnapshot,
+  SNAPSHOT_STORE,
   snapshotBinding,
   type SnapshotDeclaration,
   SnapshotRefusal,
@@ -241,8 +250,15 @@ export async function keepDeveloperLinks<T>(
       else restored.delete(link.path);
     }
     writeDeclaredRecord(root, restored);
-    if (succeeded && recorded.size > 0 && process.env.GITHUB_ACTIONS !== 'true') {
-      applyDeclaredLinks(root, await planDeclaredLinks(root));
+    if (
+      succeeded &&
+      process.env.SMOO_SKIP_GIT_SOURCES !== '1' &&
+      ((recorded.size > 0 && process.env.GITHUB_ACTIONS !== 'true') ||
+        hasDeclaredGitSources(root) ||
+        options?.frozenGitSources === true ||
+        process.env.SMOO_FROZEN_GIT_SOURCES === '1')
+    ) {
+      applyDeclaredLinks(root, await planDeclaredLinks(root, { frozenGitSources: options?.frozenGitSources }));
     }
     refreshDeveloperBins(root);
     if (options !== undefined || (succeeded && undeclared.size > 0)) {
@@ -548,7 +564,12 @@ export interface DeclaredLinksPlan {
  * enterShell prologue plans again (setup-environment.ts, `--links --refusal`),
  * so a refusal is read from the providers at that entry and none is kept.
  */
-export async function planDeclaredLinks(root: string): Promise<DeclaredLinksPlan> {
+export async function planDeclaredLinks(root: string, options?: LinkGitSourcesOptions): Promise<DeclaredLinksPlan> {
+  const gitSources = readDeclaredGitSources(root);
+  const ciRunner = process.env.GITHUB_ACTIONS === 'true';
+  if (ciRunner && gitSources.size === 0) {
+    return { changes: [], unavailable: [], reports: [] };
+  }
   const declared = readDeclaredLinks(root);
   if (declared.length === 0) {
     return { changes: [], unavailable: [], reports: [] };
@@ -557,58 +578,102 @@ export async function planDeclaredLinks(root: string): Promise<DeclaredLinksPlan
   const canonicalRoot = realpathSync(root);
   const trees = nodeModulesTrees(root);
   const recorded = readDeclaredRecord(root);
+  const frozenGit = ciRunner || options?.frozenGitSources === true || process.env.SMOO_FROZEN_GIT_SOURCES === '1';
+
+  // Group declarations that resolve through smoo.gitSources by sibling repository alias so each
+  // pinned repository commit is shallow-fetched, built, and sealed at most once per workspace.
+  const gitSubpathsByAlias = new Map<string, Set<string>>();
+  for (const { name, directory: relative, snapshot } of declared) {
+    if (typeof snapshot === 'string') continue;
+    const matched = matchDeclaredGitSource(relative, gitSources);
+    if (matched === undefined) continue;
+    const source = declaredTarget(root, anchor, relative);
+    if (!frozenGit && unavailableReason(source) === null) continue;
+    const installedAnywhere = trees.some(
+      (tree) => lstatSync(path.join(root, tree, name), { throwIfNoEntry: false }) !== undefined,
+    );
+    if (!installedAnywhere) continue;
+    const set = gitSubpathsByAlias.get(matched.alias) ?? new Set<string>();
+    set.add(matched.subpath);
+    gitSubpathsByAlias.set(matched.alias, set);
+  }
+  const materializedSlices = new Map<string, { readonly id: string; readonly root: string }>();
+  for (const [alias, subpaths] of gitSubpathsByAlias) {
+    const gs = gitSources.get(alias);
+    if (gs !== undefined && subpaths.size > 0) {
+      materializedSlices.set(alias, ensureGitSourceRepoSlice(root, alias, gs, [...subpaths].sort()));
+    }
+  }
+
   const probe: ProducerProbe = (target, providerRoot) =>
     pluginProbe(snapshotPluginRoot(root, declared))(target, providerRoot);
   const changes: DeclaredLinkChange[] = [];
   const unavailable: UnavailableDeclaredLink[] = [];
   const reports: string[] = [];
   for (const { name, directory: relative, snapshot } of declared) {
+    const matched = typeof snapshot === 'string' ? undefined : matchDeclaredGitSource(relative, gitSources);
+    if (ciRunner && matched === undefined && typeof snapshot !== 'string') {
+      continue;
+    }
     const source = declaredTarget(root, anchor, relative);
     const contained = containsPath(path.resolve(root), source);
     if (contained && typeof snapshot !== 'string') {
       assertOwnedPath(canonicalRoot, path.resolve(canonicalRoot, path.relative(path.resolve(root), source)));
     }
-    const reason = typeof snapshot === 'string' ? null : unavailableReason(source);
-    if (reason !== null) {
-      if (contained) assertNoInheritedBinding(root, anchor, name, relative, source);
-      unavailable.push({ kind: 'absent', name, target: source, reason });
-      continue;
-    }
-    let binding: DeclaredBinding = { kind: 'checkout', target: source };
-    // A live checkout runs whatever its last build wrote. Linking one whose build is older than its sources would say
-    // the checkout runs while older code does, so the link is refused and nothing is changed (a snapshot carries its
-    // own producer provenance instead).
-    if (snapshot === undefined) {
-      const stale = staleBuilds(name, source);
-      if (stale.length > 0) {
-        // The live build is older than its sources: serve the newest sealed snapshot of the package instead, named with
-        // the revision it holds and why, so shell entry goes on with a build that describes its own sources. With none
-        // sealed, the link is refused as before.
-        const fallback = newestSealedSnapshot(root, name, source);
-        if (fallback === null) throw new Error(staleBuildsRefusal(stale));
-        binding = { kind: 'snapshot', target: fallback.directory, id: fallback.id };
-        reports.push(
-          `! smoo.developerLinks ${name}: serving sealed snapshot ${fallback.id} of ${fallback.head}, the newest this checkout holds, because the live checkout's build is stale: ${staleBuildsRefusal(stale)}`,
-        );
-      }
-    }
-    if (snapshot !== undefined) {
-      const outcome = await snapshotBinding(root, name, source, snapshot, probe);
-      if (outcome.kind === 'refused') {
-        if (typeof snapshot === 'string')
-          throw new Error(`smoo.developerLinks ${name}: cannot resolve pinned snapshot ${snapshot}: ${outcome.reason}`);
-        const kept = keptSnapshots(root, trees, name, recorded);
-        changes.push(...kept.changes);
-        unavailable.push({ kind: 'snapshot-refused', name, source, reason: outcome.reason, ...kept.said });
+    const useGitSource = matched !== undefined && (frozenGit || unavailableReason(source) !== null);
+    let binding: DeclaredBinding;
+    if (useGitSource) {
+      const slice = materializedSlices.get(matched.alias);
+      if (slice === undefined) {
+        // Package is not installed in any node_modules tree of this workspace; nothing to bind.
         continue;
       }
-      binding = { kind: 'snapshot', target: outcome.directory, id: outcome.id };
-      if (outcome.report !== undefined) reports.push(`! smoo.developerLinks ${name}: ${outcome.report}`);
+      binding = { kind: 'snapshot', target: path.join(slice.root, matched.subpath), id: slice.id };
+    } else {
+      const reason = typeof snapshot === 'string' ? null : unavailableReason(source);
+      if (reason !== null) {
+        if (contained) assertNoInheritedBinding(root, anchor, name, relative, source);
+        unavailable.push({ kind: 'absent', name, target: source, reason });
+        continue;
+      }
+      binding = { kind: 'checkout', target: source };
+      // A live checkout runs whatever its last build wrote. Linking one whose build is older than its sources would say
+      // the checkout runs while older code does, so the link is refused and nothing is changed (a snapshot carries its
+      // own producer provenance instead).
+      if (snapshot === undefined) {
+        const stale = staleBuilds(name, source);
+        if (stale.length > 0) {
+          // The live build is older than its sources: serve the newest sealed snapshot of the package instead, named with
+          // the revision it holds and why, so shell entry goes on with a build that describes its own sources. With none
+          // sealed, the link is refused as before.
+          const fallback = newestSealedSnapshot(root, name, source);
+          if (fallback === null) throw new Error(staleBuildsRefusal(stale));
+          binding = { kind: 'snapshot', target: fallback.directory, id: fallback.id };
+          reports.push(
+            `! smoo.developerLinks ${name}: serving sealed snapshot ${fallback.id} of ${fallback.head}, the newest this checkout holds, because the live checkout's build is stale: ${staleBuildsRefusal(stale)}`,
+          );
+        }
+      }
+      if (snapshot !== undefined) {
+        const outcome = await snapshotBinding(root, name, source, snapshot, probe);
+        if (outcome.kind === 'refused') {
+          if (typeof snapshot === 'string')
+            throw new Error(
+              `smoo.developerLinks ${name}: cannot resolve pinned snapshot ${snapshot}: ${outcome.reason}`,
+            );
+          const kept = keptSnapshots(root, trees, name, recorded);
+          changes.push(...kept.changes);
+          unavailable.push({ kind: 'snapshot-refused', name, source, reason: outcome.reason, ...kept.said });
+          continue;
+        }
+        binding = { kind: 'snapshot', target: outcome.directory, id: outcome.id };
+        if (outcome.report !== undefined) reports.push(`! smoo.developerLinks ${name}: ${outcome.report}`);
+      }
     }
     const target = binding.target;
     // The live checkout a snapshot replaces, by physical identity: a link spelled through another path is the same one.
     const sourcePhysical =
-      binding.kind === 'snapshot' && typeof snapshot !== 'string' ? realpathSync(source) : undefined;
+      !useGitSource && binding.kind === 'snapshot' && typeof snapshot !== 'string' ? realpathSync(source) : undefined;
     for (const tree of trees) {
       const entry = path.join(tree, name);
       const at = path.join(root, entry);
@@ -1547,12 +1612,699 @@ function writeDeclaredRecord(root: string, recorded: ReadonlyMap<string, Declare
   }
 }
 
+export interface GitSourceDeclaration {
+  readonly remote: string;
+  readonly rev: string;
+}
+
+const GIT_SOURCE_ALIAS = /^[A-Za-z0-9._-]+$/;
+const GIT_COMMIT_OID = /^[0-9a-f]{40}$/;
+const GIT_SOURCE_RECEIPT = '.git-source-slice.json';
+
+interface GitSourceSliceCensusEntry {
+  readonly path: string;
+  readonly type: 'file' | 'symlink';
+  readonly executable?: boolean;
+  readonly sha256?: string;
+  readonly linkText?: string;
+}
+
+interface GitSourceSliceReceipt {
+  readonly version: 1;
+  readonly id: string;
+  readonly alias: string;
+  readonly remote: string;
+  readonly rev: string;
+  readonly platform: string;
+  readonly subpaths: readonly string[];
+  readonly census: readonly GitSourceSliceCensusEntry[];
+}
+
+export function readDeclaredGitSources(root: string): ReadonlyMap<string, GitSourceDeclaration> {
+  const manifestPath = path.join(root, 'package.json');
+  const manifest: unknown = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  const smoo = typeof manifest === 'object' && manifest !== null ? Reflect.get(manifest, 'smoo') : undefined;
+  const raw = typeof smoo === 'object' && smoo !== null ? Reflect.get(smoo, 'gitSources') : undefined;
+  if (raw === undefined) return new Map();
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error(`${manifestPath}: smoo.gitSources must map sibling repository aliases to { remote, rev }`);
+  }
+  const sources = new Map<string, GitSourceDeclaration>();
+  for (const [alias, entry] of Object.entries(raw)) {
+    if (!GIT_SOURCE_ALIAS.test(alias) || alias === '.' || alias === '..') {
+      throw new Error(`${manifestPath}: smoo.gitSources key ${JSON.stringify(alias)} is not a valid sibling alias`);
+    }
+    if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
+      throw new Error(`${manifestPath}: smoo.gitSources.${alias} must be an object with remote and rev`);
+    }
+    const remote: unknown = Reflect.get(entry, 'remote');
+    const rev: unknown = Reflect.get(entry, 'rev');
+    if (typeof remote !== 'string' || remote.trim().length === 0 || /\s/.test(remote)) {
+      throw new Error(`${manifestPath}: smoo.gitSources.${alias}.remote must be a non-empty Git remote URL`);
+    }
+    if (typeof rev !== 'string' || !GIT_COMMIT_OID.test(rev)) {
+      throw new Error(
+        `${manifestPath}: smoo.gitSources.${alias}.rev must be 40 lowercase hex digits, got ${JSON.stringify(rev)}`,
+      );
+    }
+    sources.set(alias, { remote, rev });
+  }
+  return sources;
+}
+
+export function hasDeclaredGitSources(root: string): boolean {
+  try {
+    return readDeclaredGitSources(root).size > 0;
+  } catch {
+    // Let planDeclaredLinks surface malformed smoo.gitSources instead of silently skipping on CI.
+    return true;
+  }
+}
+
+function matchDeclaredGitSource(
+  relativeDirectory: string,
+  gitSources: ReadonlyMap<string, GitSourceDeclaration>,
+): { readonly alias: string; readonly subpath: string; readonly gitSource: GitSourceDeclaration } | undefined {
+  const normalized = path.posix.normalize(relativeDirectory.replaceAll('\\', '/'));
+  if (!normalized.startsWith('../') || normalized.startsWith('../../')) return undefined;
+  const rest = normalized.slice(3);
+  const slash = rest.indexOf('/');
+  if (slash <= 0) return undefined;
+  const alias = rest.slice(0, slash);
+  const subpath = rest.slice(slash + 1);
+  if (subpath.length === 0 || subpath === '.' || subpath === '..' || subpath.startsWith('../')) return undefined;
+  const gitSource = gitSources.get(alias);
+  return gitSource === undefined ? undefined : { alias, subpath, gitSource };
+}
+
+function sha256HexOf(input: string | Uint8Array): string {
+  return createHash('sha256').update(input).digest('hex');
+}
+
+function resolveGitSourcesCacheRoot(): string {
+  const explicit = process.env.SMOO_GIT_SOURCES_CACHE;
+  if (explicit !== undefined && explicit.length > 0) return path.resolve(explicit);
+  const cowshedCache = process.env.COWSHED_BUILD_CACHE;
+  if (cowshedCache !== undefined && cowshedCache.length > 0) {
+    return path.join(path.resolve(cowshedCache), 'smoo-git-sources');
+  }
+  const ciCas = process.env.CI_CAS_ROOT;
+  if (ciCas !== undefined && ciCas.length > 0) {
+    return path.join(path.resolve(ciCas), 'smoo-git-sources');
+  }
+  const xdg = process.env.XDG_CACHE_HOME;
+  const base = xdg !== undefined && xdg.length > 0 ? path.resolve(xdg) : path.join(os.homedir(), '.cache');
+  return path.join(base, 'smoo', 'git-sources');
+}
+
+function ensureConsumerSnapshotStore(root: string): string {
+  const store = path.join(root, SNAPSHOT_STORE);
+  if (lstatSync(path.join(root, '.cowshed', 'build'), { throwIfNoEntry: false })?.isSymbolicLink() !== true) {
+    mkdirSync(store, { recursive: true });
+    return store;
+  }
+  const state = lstatSync(store, { throwIfNoEntry: false });
+  if (state?.isSymbolicLink() === true) return store;
+  if (state === undefined) mkdirSync(store, { recursive: true });
+  throw new Error(
+    `${store} is not on this checkout's build volume: declare "${SNAPSHOT_STORE}" in .cowshed.toml [build] state and run \`cowshed exec <workspace> -- true\` so its refresh links it`,
+  );
+}
+
+function withDirectoryLock<T>(lockDir: string, action: () => T): T {
+  mkdirSync(path.dirname(lockDir), { recursive: true });
+  const pidFile = path.join(lockDir, 'pid');
+  const waitCell = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      mkdirSync(lockDir);
+      writeFileSync(pidFile, `${process.pid}\n`);
+      break;
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+      try {
+        const holder = Number.parseInt(readFileSync(pidFile, 'utf8').trim(), 10);
+        if (Number.isInteger(holder) && holder > 0) {
+          try {
+            process.kill(holder, 0);
+          } catch (killError) {
+            if (killError instanceof Error && 'code' in killError && killError.code === 'ESRCH') {
+              rmSync(lockDir, { recursive: true, force: true });
+              continue;
+            }
+          }
+        }
+      } catch {
+        // Holder is still writing pid or already releasing; wait briefly and retry.
+      }
+      Atomics.wait(waitCell, 0, 0, 50);
+    }
+  }
+  try {
+    return action();
+  } finally {
+    rmSync(lockDir, { recursive: true, force: true });
+  }
+}
+
+function verifyGitSourceSlice(directory: string, expectedId: string): boolean {
+  try {
+    const raw: unknown = JSON.parse(readFileSync(path.join(directory, GIT_SOURCE_RECEIPT), 'utf8'));
+    if (typeof raw !== 'object' || raw === null) return false;
+    if (Reflect.get(raw, 'version') !== 1 || Reflect.get(raw, 'id') !== expectedId) return false;
+    const census: unknown = Reflect.get(raw, 'census');
+    if (!Array.isArray(census)) return false;
+    for (const item of census) {
+      if (typeof item !== 'object' || item === null) return false;
+      const rel: unknown = Reflect.get(item, 'path');
+      const kind: unknown = Reflect.get(item, 'type');
+      if (typeof rel !== 'string' || !containsPath(directory, path.join(directory, rel))) return false;
+      const full = path.join(directory, rel);
+      const st = lstatSync(full, { throwIfNoEntry: false });
+      if (st === undefined) return false;
+      if (kind === 'symlink') {
+        if (!st.isSymbolicLink() || readlinkSync(full) !== Reflect.get(item, 'linkText')) return false;
+      } else if (kind === 'file') {
+        if (!st.isFile() || sha256HexOf(readFileSync(full)) !== Reflect.get(item, 'sha256')) return false;
+      } else {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function copyTreeCloned(from: string, to: string): void {
+  mkdirSync(to, { recursive: true });
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    const src = path.join(from, entry.name);
+    const dst = path.join(to, entry.name);
+    if (entry.isDirectory()) copyTreeCloned(src, dst);
+    else if (entry.isSymbolicLink()) symlinkSync(readlinkSync(src), dst);
+    else if (entry.isFile()) {
+      copyFileSync(src, dst, constants.COPYFILE_FICLONE);
+      chmodSync(dst, (lstatSync(src).mode & 0o111) !== 0 ? 0o555 : 0o444);
+    }
+  }
+}
+
+function hasExecutableOnPath(binary: string): boolean {
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter)) {
+    if (dir.length === 0) continue;
+    const candidate = path.join(dir, binary);
+    try {
+      if (statSync(candidate).isFile()) return true;
+    } catch {
+      // keep scanning PATH
+    }
+  }
+  return false;
+}
+
+function runChecked(command: string, args: readonly string[], cwd: string, env: NodeJS.ProcessEnv, what: string): void {
+  const result = spawnSync(command, args, {
+    cwd,
+    env,
+    encoding: 'utf8',
+    maxBuffer: 256 * 1024 * 1024,
+    timeout: 900_000,
+  });
+  if (result.error !== undefined || result.status !== 0) {
+    const detail = [result.error?.message, result.stderr?.trim(), result.stdout?.trim()].filter(Boolean).join('\n');
+    throw new Error(`smoo.gitSources failed while ${what} (${command} ${args.join(' ')} in ${cwd}):\n${detail}`);
+  }
+}
+
+function providerBuildEnvironment(
+  consumerRoot: string,
+  cacheRoot: string,
+  worktree: string,
+  key: string,
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    GIT_TERMINAL_PROMPT: '0',
+    GITHUB_ACTIONS: 'true',
+    SMOO_SKIP_GIT_SOURCES: '1',
+    NX_DAEMON: 'false',
+    NX_WORKSPACE_ROOT_PATH: worktree,
+    NX_CACHE_DIRECTORY: path.join(cacheRoot, 'nx-cache', key, 'cache'),
+    NX_WORKSPACE_DATA_DIRECTORY: path.join(cacheRoot, 'nx-cache', key, 'workspace-data'),
+    TTSC_CACHE_DIR: path.join(cacheRoot, 'ttsc-plugins', key),
+    TTSC_GO_CACHE_DIR: process.env.TTSC_GO_CACHE_DIR || path.join(os.homedir(), '.cache', 'ttsc', 'go-build'),
+    CGO_ENABLED: process.env.CGO_ENABLED || '0',
+    GOFLAGS: process.env.GOFLAGS || '-trimpath',
+  };
+  delete env.GOROOT;
+  delete env.NX_SOCKET_DIR;
+  delete env.GIT_DIR;
+  delete env.GIT_WORK_TREE;
+  delete env.GIT_INDEX_FILE;
+  if (!env.TTSC_TSGO_BINARY || !existsSync(env.TTSC_TSGO_BINARY)) {
+    const candidateBin = path.join(consumerRoot, 'tooling', 'direnv', '.devenv', 'profile', 'bin', 'tsc');
+    if (existsSync(candidateBin)) env.TTSC_TSGO_BINARY = candidateBin;
+  }
+  if (!env.TTSC_TSGO_SOURCE || !existsSync(env.TTSC_TSGO_SOURCE)) {
+    const candidateSrc = path.join(consumerRoot, 'tooling', 'direnv', '.devenv', 'profile', 'tsc');
+    if (existsSync(candidateSrc)) env.TTSC_TSGO_SOURCE = candidateSrc;
+  }
+  mkdirSync(String(env.NX_CACHE_DIRECTORY), { recursive: true });
+  mkdirSync(String(env.NX_WORKSPACE_DATA_DIRECTORY), { recursive: true });
+  mkdirSync(String(env.TTSC_CACHE_DIR), { recursive: true });
+  mkdirSync(String(env.TTSC_GO_CACHE_DIR), { recursive: true });
+  return env;
+}
+
+function resolveConsumerBunCache(root: string): string | null {
+  const result = spawnSync('bun', ['pm', 'cache'], { cwd: root, encoding: 'utf8', timeout: 30_000 });
+  if (result.error !== undefined || result.status !== 0) return null;
+  return realpathOrNull(result.stdout.trim());
+}
+
+function collectTsconfigFiles(configFile: string, worktree: string): string[] {
+  if (!existsSync(configFile)) return [];
+  const collected: string[] = [];
+  const visit = (file: string) => {
+    if (!containsPath(worktree, file) || collected.includes(file) || !existsSync(file)) return;
+    collected.push(file);
+    let parsed: unknown;
+    try {
+      parsed = Bun.JSONC.parse(readFileSync(file, 'utf8'));
+    } catch {
+      return;
+    }
+    if (!isObject(parsed)) return;
+    const ext: unknown = Reflect.get(parsed, 'extends');
+    for (const item of Array.isArray(ext) ? ext : ext !== undefined ? [ext] : []) {
+      if (typeof item === 'string' && (item.startsWith('./') || item.startsWith('../'))) {
+        const resolved = path.resolve(path.dirname(file), item);
+        visit(path.extname(resolved) === '.json' ? resolved : `${resolved}.json`);
+      }
+    }
+    const refs: unknown = Reflect.get(parsed, 'references');
+    if (Array.isArray(refs)) {
+      for (const ref of refs) {
+        const refPath: unknown = isObject(ref) ? Reflect.get(ref, 'path') : undefined;
+        if (typeof refPath === 'string' && (refPath.startsWith('./') || refPath.startsWith('../'))) {
+          const resolved = path.resolve(path.dirname(file), refPath);
+          visit(
+            lstatSync(resolved, { throwIfNoEntry: false })?.isDirectory()
+              ? path.join(resolved, 'tsconfig.json')
+              : resolved,
+          );
+        }
+      }
+    }
+  };
+  visit(configFile);
+  return collected;
+}
+
+function ensureGitSourceRepoSlice(
+  consumerRoot: string,
+  alias: string,
+  gitSource: GitSourceDeclaration,
+  subpaths: readonly string[],
+): { readonly id: string; readonly root: string } {
+  const platform = `${process.platform}-${process.arch}`;
+  const sliceId = sha256HexOf(
+    JSON.stringify(['smoo-git-source-v1', alias, gitSource.remote, gitSource.rev, platform, subpaths]),
+  );
+  const store = ensureConsumerSnapshotStore(consumerRoot);
+  const sealed = path.join(store, sliceId);
+  if (verifyGitSourceSlice(sealed, sliceId)) {
+    return { id: sliceId, root: sealed };
+  }
+  const anchorStore = path.join(linkAnchor(consumerRoot), SNAPSHOT_STORE, sliceId);
+  if (anchorStore !== sealed && verifyGitSourceSlice(anchorStore, sliceId)) {
+    const scratch = mkdtempSync(path.join(store, '.import-git-'));
+    try {
+      const staged = path.join(scratch, sliceId);
+      copyTreeCloned(anchorStore, staged);
+      if (verifyGitSourceSlice(staged, sliceId)) {
+        try {
+          renameSync(staged, sealed);
+        } catch (error) {
+          if (!(error instanceof Error && 'code' in error && (error.code === 'EEXIST' || error.code === 'ENOTEMPTY')))
+            throw error;
+        }
+        return { id: sliceId, root: sealed };
+      }
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }
+
+  const cacheRoot = resolveGitSourcesCacheRoot();
+  const repoKey = `${sha256HexOf(gitSource.remote).slice(0, 16)}-${gitSource.rev.slice(0, 12)}`;
+  const lockDir = path.join(cacheRoot, 'locks', `${repoKey}.lock`);
+
+  return withDirectoryLock(lockDir, () => {
+    if (verifyGitSourceSlice(sealed, sliceId)) {
+      return { id: sliceId, root: sealed };
+    }
+    const worktree = path.join(cacheRoot, 'worktrees', repoKey);
+    const env = providerBuildEnvironment(consumerRoot, cacheRoot, worktree, repoKey);
+
+    const headCheck = spawnSync('git', ['-C', worktree, 'rev-parse', '--verify', 'HEAD'], {
+      encoding: 'utf8',
+      env,
+      timeout: 15_000,
+    });
+    if (headCheck.status !== 0 || headCheck.stdout.trim() !== gitSource.rev) {
+      rmSync(worktree, { recursive: true, force: true });
+      mkdirSync(worktree, { recursive: true });
+      runChecked('git', ['init', '--quiet', '--initial-branch=main'], worktree, env, `initializing ${alias} cache`);
+      runChecked(
+        'git',
+        ['fetch', '--quiet', '--depth=1', '--filter=blob:none', '--no-tags', '--', gitSource.remote, gitSource.rev],
+        worktree,
+        env,
+        `fetching ${alias}@${gitSource.rev} from ${gitSource.remote}`,
+      );
+      runChecked(
+        'git',
+        ['-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', '--force', gitSource.rev],
+        worktree,
+        env,
+        `checking out ${alias}@${gitSource.rev}`,
+      );
+    }
+
+    const installStamp = path.join(worktree, '.smoo-git-source-installed');
+    const expectedInstallStamp = `${gitSource.rev}\n${Bun.version}\n`;
+    if (!existsSync(installStamp) || readFileSync(installStamp, 'utf8') !== expectedInstallStamp) {
+      const hasLock = existsSync(path.join(worktree, 'bun.lock')) || existsSync(path.join(worktree, 'bun.lockb'));
+      runChecked(
+        'bun',
+        hasLock ? ['install', '--frozen-lockfile'] : ['install'],
+        worktree,
+        env,
+        `installing dependencies in ${alias}@${gitSource.rev.slice(0, 12)}`,
+      );
+      writeFileSync(installStamp, expectedInstallStamp);
+    }
+
+    // Discover the workspace package closure of the requested subpaths so we build only what is needed.
+    const workspacePkgDirs = new Set<string>();
+    const pendingWorkspaceDirs: string[] = [];
+    for (const subpath of subpaths) {
+      const targetDir = path.join(worktree, subpath);
+      if (!existsSync(path.join(targetDir, 'package.json'))) {
+        throw new Error(`smoo.gitSources.${alias} at ${gitSource.rev} has no package.json at ${subpath}`);
+      }
+      if (!subpath.startsWith('node_modules/')) {
+        pendingWorkspaceDirs.push(realpathSync(targetDir));
+      }
+    }
+    const canonicalWorktree = realpathSync(worktree);
+    while (pendingWorkspaceDirs.length > 0) {
+      const current = pendingWorkspaceDirs.pop();
+      if (current === undefined || workspacePkgDirs.has(current)) continue;
+      workspacePkgDirs.add(current);
+      for (const linkRel of packageLinks(current, 'node_modules')) {
+        const target = realpathOrNull(path.join(current, linkRel));
+        if (target === null || !containsPath(canonicalWorktree, target)) continue;
+        const relToRoot = path.relative(canonicalWorktree, target);
+        if (!relToRoot.startsWith(`node_modules${path.sep}`) && existsSync(path.join(target, 'package.json'))) {
+          pendingWorkspaceDirs.push(target);
+        }
+      }
+    }
+
+    const nxProjectsToBuild = new Set<string>();
+    const extraNxTargets = new Set<string>();
+    const scriptBuildDirs: string[] = [];
+    const isNxProvider = existsSync(path.join(worktree, 'nx.json'));
+    const testRuntimeOnly = process.env.SMOO_TEST_RUNTIME_ONLY === 'true';
+
+    for (const pkgDir of workspacePkgDirs) {
+      const pkgJson: unknown = JSON.parse(readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+      const pkgObj = isObject(pkgJson) ? pkgJson : {};
+      const pkgName = typeof Reflect.get(pkgObj, 'name') === 'string' ? String(Reflect.get(pkgObj, 'name')) : pkgDir;
+      const nxField = Reflect.get(pkgObj, 'nx');
+      const nxName = isObject(nxField) ? Reflect.get(nxField, 'name') : undefined;
+      const project = typeof nxName === 'string' && nxName.length > 0 ? nxName : pkgName;
+      const nxTargets =
+        isObject(nxField) && isObject(Reflect.get(nxField, 'targets')) ? Reflect.get(nxField, 'targets') : undefined;
+      const filesField = Reflect.get(pkgObj, 'files');
+      const publishesDist =
+        Array.isArray(filesField) &&
+        filesField.some((entry) => typeof entry === 'string' && (entry === 'dist' || entry.startsWith('dist/')));
+      const needsBuild =
+        (publishesDist && !existsSync(path.join(pkgDir, 'dist'))) || staleBuilds(pkgName, pkgDir).length > 0;
+      if (needsBuild) {
+        if (isNxProvider) {
+          nxProjectsToBuild.add(project);
+        } else {
+          const scripts = Reflect.get(pkgObj, 'scripts');
+          if (isObject(scripts) && typeof Reflect.get(scripts, 'build') === 'string') {
+            scriptBuildDirs.push(pkgDir);
+          }
+        }
+      }
+      if (
+        isNxProvider &&
+        isObject(nxTargets) &&
+        Reflect.get(nxTargets, 'cargo-thread-ffi') !== undefined &&
+        !testRuntimeOnly &&
+        hasExecutableOnPath('cargo') &&
+        !existsSync(path.join(worktree, '.cache', 'lmao-thread-ffi'))
+      ) {
+        extraNxTargets.add(`${project}:cargo-thread-ffi`);
+      }
+    }
+
+    if (
+      (nxProjectsToBuild.size > 0 || extraNxTargets.size > 0) &&
+      existsSync(path.join(worktree, 'Cargo.lock')) &&
+      !testRuntimeOnly &&
+      hasExecutableOnPath('cargo')
+    ) {
+      const cargoStamp = path.join(worktree, '.smoo-git-source-cargo-fetched');
+      if (!existsSync(cargoStamp) || readFileSync(cargoStamp, 'utf8').trim() !== gitSource.rev) {
+        if (existsSync(path.join(worktree, 'tooling', 'direnv', 'setup-environment.ts'))) {
+          runChecked(
+            'bun',
+            ['tooling/direnv/setup-environment.ts', '--cargo'],
+            worktree,
+            env,
+            `fetching Cargo crates in ${alias}`,
+          );
+        } else {
+          runChecked('cargo', ['fetch', '--locked'], worktree, env, `fetching Cargo crates in ${alias}`);
+        }
+        writeFileSync(cargoStamp, `${gitSource.rev}\n`);
+      }
+    }
+
+    if (nxProjectsToBuild.size > 0) {
+      const projectsArg = [...nxProjectsToBuild].sort().join(',');
+      if (testRuntimeOnly && !hasExecutableOnPath('scriptc')) {
+        const fullTry = spawnSync('bun', ['nx', 'run-many', '-t', 'build', '-p', projectsArg, '--outputStyle=static'], {
+          cwd: worktree,
+          env,
+          encoding: 'utf8',
+          maxBuffer: 256 * 1024 * 1024,
+          timeout: 900_000,
+        });
+        if (fullTry.status !== 0) {
+          runChecked(
+            'bun',
+            ['nx', 'run-many', '-t', 'tsc-js', '-p', projectsArg, '--outputStyle=static'],
+            worktree,
+            env,
+            `building TypeScript slices (${projectsArg}) in ${alias}`,
+          );
+        }
+      } else {
+        runChecked(
+          'bun',
+          ['nx', 'run-many', '-t', 'build', '-p', projectsArg, '--outputStyle=static'],
+          worktree,
+          env,
+          `building provider packages (${projectsArg}) in ${alias}@${gitSource.rev.slice(0, 12)}`,
+        );
+      }
+    }
+    for (const target of [...extraNxTargets].sort()) {
+      runChecked('bun', ['nx', 'run', target, '--outputStyle=static'], worktree, env, `building ${target} in ${alias}`);
+    }
+    for (const pkgDir of scriptBuildDirs) {
+      runChecked('bun', ['run', 'build'], pkgDir, env, `building ${path.relative(worktree, pkgDir)} in ${alias}`);
+    }
+
+    // Seal the slice into consumer .cache/linked-snapshots/<sliceId>
+    const bunCache = resolveConsumerBunCache(consumerRoot);
+    type SliceNode =
+      { readonly type: 'file'; readonly source: string } | { readonly type: 'symlink'; readonly linkText: string };
+    const nodes = new Map<string, SliceNode>();
+    const addedBunStoreEntries = new Set<string>();
+
+    const addFile = (absFile: string) => {
+      const rel = path.relative(canonicalWorktree, absFile);
+      if (containsPath(canonicalWorktree, absFile) && rel !== '') {
+        nodes.set(rel, { type: 'file', source: absFile });
+      }
+    };
+    const walkBunStoreEntry = (entryRoot: string) => {
+      if (addedBunStoreEntries.has(entryRoot) || !existsSync(entryRoot)) return;
+      addedBunStoreEntries.add(entryRoot);
+      const walk = (dir: string) => {
+        for (const item of directoryEntries(dir)) {
+          const full = path.join(dir, item.name);
+          const rel = path.relative(canonicalWorktree, full);
+          if (item.isSymbolicLink()) {
+            const target = realpathOrNull(full);
+            if (target !== null && bunCache !== null && containsPath(bunCache, target)) {
+              nodes.set(rel, { type: 'symlink', linkText: target });
+            } else if (target !== null && containsPath(canonicalWorktree, target)) {
+              const targetRel = path.relative(canonicalWorktree, target);
+              const segs = targetRel.split(path.sep);
+              if (segs[0] === 'node_modules' && segs[1] === '.bun' && segs[2] !== undefined) {
+                walkBunStoreEntry(path.join(canonicalWorktree, 'node_modules', '.bun', segs[2]));
+              }
+              nodes.set(rel, { type: 'symlink', linkText: path.relative(path.dirname(rel), targetRel) });
+            } else {
+              nodes.set(rel, { type: 'symlink', linkText: readlinkSync(full) });
+            }
+          } else if (item.isDirectory()) {
+            walk(full);
+          } else if (item.isFile()) {
+            addFile(full);
+          }
+        }
+      };
+      walk(entryRoot);
+    };
+
+    addFile(path.join(canonicalWorktree, 'package.json'));
+
+    for (const subpath of subpaths) {
+      const normalized = subpath.split('/').join(path.sep);
+      const segs = normalized.split(path.sep);
+      if (segs[0] === 'node_modules' && segs[1] === '.bun' && segs[2] !== undefined) {
+        walkBunStoreEntry(path.join(canonicalWorktree, 'node_modules', '.bun', segs[2]));
+      }
+    }
+
+    for (const pkgDir of workspacePkgDirs) {
+      addFile(path.join(pkgDir, 'package.json'));
+      const manifest: unknown = JSON.parse(readFileSync(path.join(pkgDir, 'package.json'), 'utf8'));
+      const manifestObj = isObject(manifest) ? manifest : {};
+      const filesField = Reflect.get(manifestObj, 'files');
+      if (Array.isArray(filesField) && filesField.length > 0) {
+        for (const file of packedFiles(pkgDir, {
+          name: Reflect.get(manifestObj, 'name'),
+          files: filesField,
+        })) {
+          addFile(file);
+        }
+      } else {
+        const walkPkg = (dir: string) => {
+          for (const item of directoryEntries(dir)) {
+            if (item.name === 'node_modules' || item.name === '.git' || item.name === 'target') continue;
+            const full = path.join(dir, item.name);
+            if (item.isDirectory()) walkPkg(full);
+            else if (item.isFile()) addFile(full);
+          }
+        };
+        walkPkg(pkgDir);
+      }
+      const distRecord = path.join(pkgDir, 'dist', BUILD_INPUTS_FILE);
+      if (existsSync(distRecord)) addFile(distRecord);
+      for (const cacheRecord of cachedBuildInputRecords(pkgDir)) addFile(cacheRecord);
+      for (const tsconfig of collectTsconfigFiles(path.join(pkgDir, 'tsconfig.json'), canonicalWorktree)) {
+        addFile(tsconfig);
+      }
+      for (const linkRel of packageLinks(pkgDir, 'node_modules')) {
+        const fullLink = path.join(pkgDir, linkRel);
+        const rel = path.relative(canonicalWorktree, fullLink);
+        const target = realpathOrNull(fullLink);
+        if (target === null) continue;
+        if (bunCache !== null && containsPath(bunCache, target)) {
+          nodes.set(rel, { type: 'symlink', linkText: target });
+        } else if (containsPath(canonicalWorktree, target)) {
+          const targetRel = path.relative(canonicalWorktree, target);
+          const segs = targetRel.split(path.sep);
+          if (segs[0] === 'node_modules' && segs[1] === '.bun' && segs[2] !== undefined) {
+            walkBunStoreEntry(path.join(canonicalWorktree, 'node_modules', '.bun', segs[2]));
+          }
+          nodes.set(rel, { type: 'symlink', linkText: path.relative(path.dirname(rel), targetRel) });
+        }
+      }
+    }
+
+    const ffiDir = path.join(canonicalWorktree, '.cache', 'lmao-thread-ffi');
+    if (existsSync(ffiDir)) {
+      for (const entry of directoryEntries(ffiDir)) {
+        const full = path.join(ffiDir, entry.name);
+        if (entry.isFile()) addFile(full);
+      }
+    }
+
+    const incoming = mkdtempSync(path.join(store, '.incoming-git-'));
+    try {
+      const census: GitSourceSliceCensusEntry[] = [];
+      for (const [rel, node] of [...nodes.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+        const dst = path.join(incoming, rel);
+        mkdirSync(path.dirname(dst), { recursive: true });
+        if (node.type === 'symlink') {
+          symlinkSync(node.linkText, dst);
+          census.push({ path: rel, type: 'symlink', linkText: node.linkText });
+        } else {
+          copyFileSync(node.source, dst, constants.COPYFILE_FICLONE);
+          const executable = (lstatSync(node.source).mode & 0o111) !== 0;
+          chmodSync(dst, executable ? 0o555 : 0o444);
+          census.push({ path: rel, type: 'file', executable, sha256: sha256HexOf(readFileSync(dst)) });
+        }
+      }
+      const receipt: GitSourceSliceReceipt = {
+        version: 1,
+        id: sliceId,
+        alias,
+        remote: gitSource.remote,
+        rev: gitSource.rev,
+        platform,
+        subpaths,
+        census,
+      };
+      writeFileSync(path.join(incoming, GIT_SOURCE_RECEIPT), `${JSON.stringify(receipt)}\n`, { mode: 0o444 });
+      try {
+        renameSync(incoming, sealed);
+      } catch (error) {
+        if (!(error instanceof Error && 'code' in error && (error.code === 'EEXIST' || error.code === 'ENOTEMPTY')))
+          throw error;
+        if (!verifyGitSourceSlice(sealed, sliceId)) {
+          throw new Error(`${sealed} exists and failed git-source slice verification for ${sliceId}`);
+        }
+      }
+      return { id: sliceId, root: sealed };
+    } finally {
+      rmSync(incoming, { recursive: true, force: true });
+    }
+  });
+}
+
+/**
+ * Reconciles `smoo.developerLinks` and `smoo.gitSources` for `root`.
+ */
+export async function linkGitSources(root: string, options?: LinkGitSourcesOptions): Promise<void> {
+  applyDeclaredLinks(root, await planDeclaredLinks(root, options));
+}
+
 /**
  * The root package's `postinstall`, `bun tooling/direnv/developer-links.ts`.
  * Bun runs it in the root it installed, so that root is the working
- * directory. A CI runner links nothing, as for setup-environment.ts `--links`.
+ * directory. Without `smoo.gitSources`, a CI runner links nothing.
  */
-if (import.meta.main && process.env.GITHUB_ACTIONS !== 'true') {
+if (
+  import.meta.main &&
+  process.env.SMOO_SKIP_GIT_SOURCES !== '1' &&
+  (process.env.GITHUB_ACTIONS !== 'true' || hasDeclaredGitSources(process.cwd()))
+) {
   const root = process.cwd();
   applyDeclaredLinks(root, await planDeclaredLinks(root));
 }

@@ -12,6 +12,7 @@ import {
 } from '../cargo-policy.js';
 import { validateConsumedScopedDependenciesExist, validateNoMachineLocalSpecifiers } from '../consumed-scope.js';
 import { validateDevenvReleaseLock } from '../devenv-release.js';
+import { validateGitSourcesPolicy } from '../git-sources.js';
 import { validateGitHubActions } from '../github-actions.js';
 import { syncBunLockfileVersions, validateBunLockfileVersions } from '../lockfile.js';
 import { validateDevenvModuleImport, warnOnManagedFileDrift } from '../managed-files.js';
@@ -187,7 +188,11 @@ const packs: MonorepoPack[] = [
   {
     name: 'consumed-scoped-dependencies',
     async validatePreBuild(ctx) {
-      return validateNoMachineLocalSpecifiers(ctx.root) + (await validateConsumedScopedDependenciesExist(ctx.root));
+      return (
+        validateNoMachineLocalSpecifiers(ctx.root) +
+        validateGitSourcesPolicy(ctx.root) +
+        (await validateConsumedScopedDependenciesExist(ctx.root))
+      );
     },
   },
   {

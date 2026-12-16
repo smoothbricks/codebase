@@ -30,6 +30,27 @@ describe('machine-local dependency specifiers', () => {
   });
 });
 
+it('rejects link:, file: and portal: specifiers in root catalog and named catalogs', async () => {
+  const root = await createWorkspace({
+    rootName: '@smoothbricks/codebase',
+    packages: [{ dir: 'app', name: '@smoothbricks/app', nx: { name: 'app' } }],
+    rootExtra: {
+      catalog: { '@smoothbricks/exec-schedule': 'link:@smoothbricks/exec-schedule' },
+      catalogs: { tools: { '@scope/tar': 'file:../tar.tgz' } },
+    },
+  });
+  try {
+    const errors = captureConsoleErrors();
+    expect(validateNoMachineLocalSpecifiers(root)).toBe(2);
+    expect(errors.join('\n')).toContain(
+      '.: catalog.@smoothbricks/exec-schedule is "link:@smoothbricks/exec-schedule", a machine-local specifier',
+    );
+    expect(errors.join('\n')).toContain('.: catalogs.tools.@scope/tar is "file:../tar.tgz", a machine-local specifier');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('rejects a link: override at the workspace root', async () => {
   const root = await createWorkspace({
     rootName: '@smoothbricks/codebase',

@@ -13,6 +13,7 @@ import { listPublishablePackages } from '../lib/workspace.js';
 import {
   readPackedPackageJson,
   validatePackedDependencyFreshness,
+  validatePackedDeveloperLinkDependencies,
   validatePackedExportConditions,
   validatePackedWorkspaceDependencies,
 } from './packed-manifest.js';
@@ -112,6 +113,7 @@ async function validatePackedManifest(
     ...validatePackedWorkspaceDependencies(root, pkg, packedPackage, { mode: 'install' }),
     ...validatePackedExportConditions(pkg, packedPackage),
     ...(await validatePackedDependencyFreshness(root, pkg, packedPackage, releasing, repairsPending)),
+    ...(await validatePackedDeveloperLinkDependencies(root, pkg, packedPackage)),
   ];
   for (const message of messages) {
     console.error(message);

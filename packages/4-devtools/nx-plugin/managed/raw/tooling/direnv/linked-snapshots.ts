@@ -361,7 +361,11 @@ export function packedFiles(
   const files: string[] = [];
   for (const pattern of packed.filter((pattern) => !pattern.startsWith('!'))) {
     let glob = pattern;
-    if (!/[*?[\]{}]/.test(pattern) && statSync(path.join(directory, pattern)).isDirectory()) glob = `${pattern}/**/*`;
+    if (
+      !/[*?[\]{}]/.test(pattern) &&
+      statSync(path.join(directory, pattern), { throwIfNoEntry: false })?.isDirectory() === true
+    )
+      glob = `${pattern}/**/*`;
     for (const file of new Bun.Glob(glob).scanSync({ cwd: directory, dot: true, onlyFiles: true })) {
       if (excluded.some((exclude) => exclude.match(file))) continue;
       files.push(path.resolve(directory, file));

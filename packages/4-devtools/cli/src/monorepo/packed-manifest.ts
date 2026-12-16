@@ -1,12 +1,24 @@
-import { type PackageExports, type PackageJson, parsePackageJsonText } from '../lib/json.js';
+import { existsSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+import { linkAnchor } from '@smoothbricks/nx-plugin/managed/direnv/linked-snapshots';
+import { type PackageExports, type PackageJson, parsePackageJsonText, readJsonObject } from '../lib/json.js';
 import { printCommandOutput, runResult } from '../lib/run.js';
 import type { PackageInfo } from '../lib/workspace.js';
-import { getWorkspacePackages, runtimeDependencyFields, workspaceDependencyFields } from '../lib/workspace.js';
+import {
+  getWorkspacePackages,
+  readPackageJson,
+  runtimeDependencyFields,
+  workspaceDependencyFields,
+} from '../lib/workspace.js';
 import { releaseCandidateShell } from '../release/candidate-shell.js';
 import { packagePinFreshness } from '../release/candidates.js';
 import { npmVersionExists } from '../release/index.js';
 import { isDistInternalPackage } from './bundle-internal-deps.js';
 import { publishPackDependencyVersion } from './publish-manifest.js';
+
+const PLACEHOLDER_RUNTIME_VERSION = /^(?:[0-9^~>=<\s]*0\.0\.0-(?:bootstrap|stage)(?:\.|$)|.*-next(?:\.|$))/;
+const MACHINE_LOCAL_RUNTIME_SPECIFIER = /^(?:link|file|portal):/;
+const PINNED_SEMVER_VERSION = /^(?:[~^]|>=)?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/;
 
 export async function readPackedPackageJson(root: string, tarball: string, packageName: string): Promise<PackageJson> {
   const result = await runResult('tar', ['-xOf', tarball, 'package/package.json'], root);
@@ -31,6 +43,7 @@ export function validatePackedWorkspaceDependencies(
 ): string[] {
   const mode = options.mode ?? 'publish';
   const workspacePackages = getWorkspacePackages(root);
+  const workspaceNames = new Set(workspacePackages.map((pkg) => pkg.name));
   const failures: string[] = [];
   for (const field of workspaceDependencyFields) {
     const sourceDependencies = sourcePackage.json[field];
@@ -42,6 +55,19 @@ export function validatePackedWorkspaceDependencies(
     for (const [name, range] of Object.entries(packedDependencies ?? {})) {
       if (range.startsWith('workspace:')) {
         failures.push(`${sourcePackage.path}: packed ${field}.${name} must not contain ${range}`);
+      } else if (field !== 'devDependencies' && MACHINE_LOCAL_RUNTIME_SPECIFIER.test(range)) {
+        failures.push(
+          `${sourcePackage.path}: packed ${field}.${name} must not contain machine-local specifier "${range}"`,
+        );
+      } else if (
+        field !== 'devDependencies' &&
+        !workspaceNames.has(name) &&
+        (/^0\.0\.0-(?:bootstrap|stage)(?:\.|$)/.test(range.replace(/^[~^>=<\s]+/, '')) ||
+          (mode === 'publish' && PLACEHOLDER_RUNTIME_VERSION.test(range)))
+      ) {
+        failures.push(
+          `${sourcePackage.path}: packed ${field}.${name} would ship "${range}", a placeholder or workspace-internal version rather than a real npm release; publish ${name} and pin the released version first.`,
+        );
       }
     }
 
@@ -168,4 +194,129 @@ export async function validatePackedDependencyFreshness(
     }
   }
   return failures;
+}
+
+/**
+ * Every runtime dependency of a publishable package that is declared in root
+ * `smoo.developerLinks` must resolve to an actual published npm release (never a
+ * `0.0.0-bootstrap.0` / `0.0.0-stage` / `-next` placeholder or an unpublished
+ * version), and when the linked provider Git repository is present with release
+ * tags, must have no unreleased changes since that tagged release.
+ */
+export async function validatePackedDeveloperLinkDependencies(
+  root: string,
+  sourcePackage: PackageInfo,
+  packedPackage: PackageJson,
+): Promise<string[]> {
+  const rootManifest = readJsonObject(join(root, 'package.json'));
+  const developerLinks = rootManifest?.smoo?.developerLinks;
+  if (!developerLinks || Object.keys(developerLinks).length === 0) {
+    return [];
+  }
+  const workspaceNames = new Set(getWorkspacePackages(root).map((pkg) => pkg.name));
+  const anchor = linkAnchor(root);
+  const failures: string[] = [];
+
+  for (const field of runtimeDependencyFields) {
+    for (const [name, range] of Object.entries(packedPackage[field] ?? {})) {
+      if (workspaceNames.has(name) || !Object.hasOwn(developerLinks, name)) continue;
+      const entry = developerLinks[name];
+      if (entry === undefined) continue;
+      if (PLACEHOLDER_RUNTIME_VERSION.test(range) || MACHINE_LOCAL_RUNTIME_SPECIFIER.test(range)) {
+        failures.push(
+          `${sourcePackage.path}: packed ${field}.${name} (declared in smoo.developerLinks) would ship "${range}", which is not a real npm release; publish ${name} to npm and update its version pin first.`,
+        );
+        continue;
+      }
+      const semverMatch = PINNED_SEMVER_VERSION.exec(range.trim());
+      const checkVersion = semverMatch?.[1];
+      if (checkVersion === undefined) {
+        failures.push(
+          `${sourcePackage.path}: packed ${field}.${name} (declared in smoo.developerLinks) must pin a concrete semver release on npm, got "${range}".`,
+        );
+        continue;
+      }
+      if (!(await npmVersionExists(root, name, checkVersion))) {
+        failures.push(
+          `${sourcePackage.path}: packed ${field}.${name} (declared in smoo.developerLinks) pins ${range}, but ${name}@${checkVersion} is not published on the npm registry; publish ${name} first.`,
+        );
+        continue;
+      }
+
+      const linkDirectory = typeof entry === 'string' ? entry : entry.directory;
+      const providerPkgDir = resolve(anchor, linkDirectory);
+      const providerPkgRecord = existsSync(join(providerPkgDir, 'package.json'))
+        ? readPackageJson(join(providerPkgDir, 'package.json'))
+        : null;
+      if (!providerPkgRecord) continue;
+
+      const topRes = await runResult('git', ['rev-parse', '--show-toplevel'], providerPkgDir);
+      const providerRepoRoot = topRes.exitCode === 0 ? topRes.stdout.trim() : '';
+      if (providerRepoRoot === '') continue;
+
+      const projectName = providerPkgRecord.json.nx?.name ?? name.replace(/^@[^/]+\//, '');
+      const providerRelPath = relative(providerRepoRoot, providerPkgDir).replaceAll('\\', '/');
+      const tagName = `${projectName}@${checkVersion}`;
+      const tagCheck = await runResult(
+        'git',
+        ['show-ref', '--verify', '--quiet', `refs/tags/${tagName}`],
+        providerRepoRoot,
+      );
+      if (
+        tagCheck.exitCode === 0 &&
+        (await providerPackageHasUnreleasedChanges(providerRepoRoot, providerRelPath, tagName))
+      ) {
+        failures.push(
+          `${sourcePackage.path}: packed ${field}.${name} pins ${range}, but linked provider ${providerRelPath} has unreleased changes since ${tagName}; release ${name} on npm and bump the pin before publishing ${sourcePackage.projectName}.`,
+        );
+      }
+    }
+  }
+  return failures;
+}
+
+async function providerPackageHasUnreleasedChanges(
+  providerRepoRoot: string,
+  providerRelPath: string,
+  tagName: string,
+): Promise<boolean> {
+  const diff = await runResult(
+    'git',
+    ['diff', '--name-only', `${tagName}..HEAD`, '--', providerRelPath],
+    providerRepoRoot,
+  );
+  if (diff.exitCode !== 0) return false;
+  const prefix = `${providerRelPath}/`;
+  for (const rawLine of diff.stdout.split('\n')) {
+    const changed = rawLine.trim();
+    if (changed === '') continue;
+    const local = changed.startsWith(prefix) ? changed.slice(prefix.length) : changed;
+    if (
+      local.endsWith('.md') ||
+      local.endsWith('.test.ts') ||
+      local.endsWith('.test.tsx') ||
+      local.endsWith('.spec.ts') ||
+      local.includes('/__tests__/') ||
+      local.startsWith('__tests__/') ||
+      local === 'tsconfig.test.json' ||
+      local === 'test-timings.json'
+    ) {
+      continue;
+    }
+    if (local === 'package.json') {
+      const taggedManifestRes = await runResult('git', ['show', `${tagName}:${changed}`], providerRepoRoot);
+      const headManifestRes = await runResult('git', ['show', `HEAD:${changed}`], providerRepoRoot);
+      const taggedJson = taggedManifestRes.exitCode === 0 ? parsePackageJsonText(taggedManifestRes.stdout) : null;
+      const headJson = headManifestRes.exitCode === 0 ? parsePackageJsonText(headManifestRes.stdout) : null;
+      if (taggedJson && headJson) {
+        const taggedCopy: PackageJson = { ...taggedJson, version: undefined };
+        const headCopy: PackageJson = { ...headJson, version: undefined };
+        if (JSON.stringify(taggedCopy) === JSON.stringify(headCopy)) {
+          continue;
+        }
+      }
+    }
+    return true;
+  }
+  return false;
 }

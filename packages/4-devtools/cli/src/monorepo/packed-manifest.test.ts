@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
-import { writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 import { listPublishablePackages, readPackageJson, workspaceDependencyFields } from '../lib/workspace.js';
 import { git } from '../release/__tests__/helpers/fixture-repo.js';
 import { withPackWorkspace } from '../release/__tests__/helpers/pack-workspace.js';
@@ -8,6 +8,7 @@ import { bunBinary, withPrivateNpmFixture } from '../release/__tests__/helpers/p
 import {
   readPackedPackageJson,
   validatePackedDependencyFreshness,
+  validatePackedDeveloperLinkDependencies,
   validatePackedWorkspaceDependencies,
 } from './packed-manifest.js';
 
@@ -130,5 +131,89 @@ describe('packed runtime dependency freshness', () => {
         ],
       },
     );
+  });
+
+  it('refuses publishable packages whose smoo.developerLinks runtime dependencies are bootstrap stubs, unpublished on npm, or stale against the linked provider', async () => {
+    await withPrivateNpmFixture(async (fixture) => {
+      await withPackWorkspace(
+        async (root) => {
+          await writeFile(join(root, '.npmrc'), `registry=${fixture.publicRegistry.registry}\n`);
+          const providerRoot = join(dirname(root), 'provider');
+          const providerPkgDir = join(providerRoot, 'packages/sched');
+          await mkdir(join(providerPkgDir, 'src'), { recursive: true });
+          await git(providerRoot, ['init', '--initial-branch=main']);
+          await git(providerRoot, ['config', 'user.name', 'Test']);
+          await git(providerRoot, ['config', 'user.email', 'test@example.com']);
+          await git(providerRoot, ['config', 'commit.gpgsign', 'false']);
+          await writeFile(
+            join(providerPkgDir, 'package.json'),
+            `${JSON.stringify({ name: '@ext.test/sched', version: '0.1.0', files: ['src'], nx: { name: 'sched' } }, null, 2)}\n`,
+          );
+          await writeFile(join(providerPkgDir, 'src/index.ts'), 'export const v = 1;\n');
+          await git(providerRoot, ['add', '.']);
+          await git(providerRoot, ['commit', '-qm', 'feat(sched): v0.1.0']);
+          await git(providerRoot, ['tag', 'sched@0.1.0']);
+
+          const rootPkgPath = join(root, 'package.json');
+          const rootPkg = readPackageJson(rootPkgPath);
+          if (!rootPkg) throw new Error('missing root manifest');
+          rootPkg.json.smoo = {
+            developerLinks: {
+              '@ext.test/sched': '../provider/packages/sched',
+            },
+          };
+          await writeFile(rootPkgPath, `${JSON.stringify(rootPkg.json, null, 2)}\n`);
+
+          const source = listPublishablePackages(root).find((pkg) => pkg.projectName === 'app');
+          if (!source) throw new Error('fixture app publisher is missing');
+
+          // 1. Bootstrap stub version 0.0.0-bootstrap.0 is refused
+          const bootstrapPacked = {
+            name: '@pub.test/app',
+            version: '1.0.0',
+            dependencies: { '@ext.test/sched': '0.0.0-bootstrap.0' },
+          };
+          expect(validatePackedWorkspaceDependencies(root, source, bootstrapPacked, { mode: 'install' })[0]).toContain(
+            'placeholder or workspace-internal version',
+          );
+          expect((await validatePackedDeveloperLinkDependencies(root, source, bootstrapPacked))[0]).toContain(
+            'not a real npm release',
+          );
+
+          // 2. Real semver 0.1.0 not yet published on the npm registry is refused
+          const releasedPacked = {
+            name: '@pub.test/app',
+            version: '1.0.0',
+            dependencies: { '@ext.test/sched': '0.1.0' },
+          };
+          expect(await validatePackedDeveloperLinkDependencies(root, source, releasedPacked)).toEqual([
+            'packages/app: packed dependencies.@ext.test/sched (declared in smoo.developerLinks) pins 0.1.0, but @ext.test/sched@0.1.0 is not published on the npm registry; publish @ext.test/sched first.',
+          ]);
+
+          // 3. Once published on npm at 0.1.0 and matching tag sched@0.1.0, validation passes
+          await fixture.publicRegistry.publishPackage({ name: '@ext.test/sched', version: '0.1.0' });
+          expect(await validatePackedDeveloperLinkDependencies(root, source, releasedPacked)).toEqual([]);
+
+          // 4. Unreleased source change in linked provider since sched@0.1.0 refuses publish
+          await writeFile(join(providerPkgDir, 'src/index.ts'), 'export const v = 2;\n');
+          await git(providerRoot, ['add', '.']);
+          await git(providerRoot, ['commit', '-qm', 'feat(sched): unreleased change']);
+          expect((await validatePackedDeveloperLinkDependencies(root, source, releasedPacked))[0]).toContain(
+            'has unreleased changes since sched@0.1.0',
+          );
+        },
+        {
+          packages: [
+            {
+              name: '@pub.test/app',
+              projectName: 'app',
+              path: 'packages/app',
+              version: '1.0.0',
+              tags: ['npm:public'],
+            },
+          ],
+        },
+      );
+    });
   });
 });

@@ -27,7 +27,11 @@ import {
   workspacePrivatePackageNames,
 } from '../monorepo/binary-leak-scan.js';
 import { collectDistInternalClosure, isDistInternalPackage } from '../monorepo/bundle-internal-deps.js';
-import { readPackedPackageJson, validatePackedWorkspaceDependencies } from '../monorepo/packed-manifest.js';
+import {
+  readPackedPackageJson,
+  validatePackedDeveloperLinkDependencies,
+  validatePackedWorkspaceDependencies,
+} from '../monorepo/packed-manifest.js';
 import { loadConfiguredPublicDenylistPatterns } from '../monorepo/public-denylist.js';
 import { withPublishManifest } from '../monorepo/publish-manifest.js';
 import { loadNxProjects, type NxProjects, projectTargetsFromNxProjects } from '../nx/index.js';
@@ -113,12 +117,11 @@ export async function packReleaseTarball(
         ...(options.publishConfigRegistry ? { publishConfigRegistry: options.publishConfigRegistry } : {}),
       },
     );
-    const failures = validatePackedWorkspaceDependencies(
-      root,
-      pkg,
-      await readPackedPackageJson(root, tarball, pkg.name),
-      { mode: 'publish' },
-    );
+    const packedJson = await readPackedPackageJson(root, tarball, pkg.name);
+    const failures = [
+      ...validatePackedWorkspaceDependencies(root, pkg, packedJson, { mode: 'publish' }),
+      ...(await validatePackedDeveloperLinkDependencies(root, pkg, packedJson)),
+    ];
     if (failures.length > 0) {
       throw new Error(failures.join('\n'));
     }

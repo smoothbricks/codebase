@@ -618,6 +618,71 @@ runs:
         inputs.test-runtime-only != 'true'
       uses: ./.github/actions/cache-ttsc-plugins
 
+    # smoo.remoteCache with auth: "oidc" sets NX_SELF_HOSTED_REMOTE_CACHE_SERVER without a static token.
+    # Mint ahead of Build devenv shell so smoo.gitSources postinstall provider builds also hit the remote Nx cache.
+    - name: 🔑 Mint OIDC session for remote Nx cache
+      if: >-
+        steps.nix-store-lookup.outputs.hit-primary-key != 'true' && env.NX_SELF_HOSTED_REMOTE_CACHE_SERVER != '' &&
+        env.NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN == ''
+      shell: bash
+      run: |
+        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+          echo "::warning::Remote cache $NX_SELF_HOSTED_REMOTE_CACHE_SERVER has no static token and GitHub Actions OIDC env is unavailable; continuing with local cache only"
+          echo "NX_SELF_HOSTED_REMOTE_CACHE_SERVER=" >> "$GITHUB_ENV"
+          echo "NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE=" >> "$GITHUB_ENV"
+          exit 0
+        fi
+        audience="${NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE:-$NX_SELF_HOSTED_REMOTE_CACHE_SERVER}"
+        audience="${audience%/}"
+        exchange_server="${NX_SELF_HOSTED_REMOTE_CACHE_SERVER%/}"
+        sep='?'
+        case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
+        oidc_json="$(curl -fsSL --max-time 15 \
+          -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${audience}" 2>/dev/null || true)"
+        oidc_token=""
+        if [ -n "$oidc_json" ] && command -v python3 >/dev/null 2>&1; then
+          oidc_token="$(printf '%s' "$oidc_json" | python3 -c 'import json,sys; d=json.load(sys.stdin); v=d.get("value",""); print(v if isinstance(v,str) else "", end="")' 2>/dev/null || true)"
+        elif [ -n "$oidc_json" ] && command -v node >/dev/null 2>&1; then
+          oidc_token="$(printf '%s' "$oidc_json" | node -e 'const d=JSON.parse(require("fs").readFileSync(0,"utf8")); process.stdout.write(typeof d?.value==="string"?d.value:"");' 2>/dev/null || true)"
+        fi
+        if [ -z "$oidc_token" ]; then
+          echo "::warning::Failed to mint GitHub Actions OIDC token for $audience; continuing with local cache only"
+          echo "NX_SELF_HOSTED_REMOTE_CACHE_SERVER=" >> "$GITHUB_ENV"
+          echo "NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE=" >> "$GITHUB_ENV"
+          exit 0
+        fi
+        echo "::add-mask::$oidc_token"
+        exch_body="$(mktemp)"
+        trap 'rm -f "$exch_body"' EXIT
+        exch_status="$(curl -sS --max-time 15 -o "$exch_body" -w '%{http_code}' \
+          -X POST -H "Authorization: Bearer $oidc_token" \
+          "${exchange_server}/v1/auth/oidc-exchange" 2>/dev/null || echo "000")"
+        if [ "$exch_status" = "200" ]; then
+          session_token=""
+          session_ttl="0"
+          if command -v python3 >/dev/null 2>&1; then
+            session_token="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); t=d.get("token",""); print(t if isinstance(t,str) else "", end="")' "$exch_body" 2>/dev/null || true)"
+            session_ttl="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("ttlSeconds",0), end="")' "$exch_body" 2>/dev/null || echo 0)"
+          elif command -v node >/dev/null 2>&1; then
+            session_token="$(node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(typeof d?.token==="string"?d.token:"");' "$exch_body" 2>/dev/null || true)"
+            session_ttl="$(node -e 'const d=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")); process.stdout.write(String(d?.ttlSeconds??0));' "$exch_body" 2>/dev/null || echo 0)"
+          fi
+          if [ -n "$session_token" ]; then
+            echo "::add-mask::$session_token"
+            echo "NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN=$session_token" >> "$GITHUB_ENV"
+            echo "exchanged GitHub Actions OIDC token for ${session_ttl}s remote cache session on $audience"
+            exit 0
+          fi
+        fi
+        if [ "$exch_status" = "404" ] || [ "$exch_status" = "405" ]; then
+          echo "NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN=$oidc_token" >> "$GITHUB_ENV"
+          echo "minted direct GitHub Actions OIDC token for remote cache $audience"
+        else
+          echo "::warning::Remote cache OIDC session exchange on $audience failed (HTTP $exch_status); continuing with local cache only"
+          echo "NX_SELF_HOSTED_REMOTE_CACHE_SERVER=" >> "$GITHUB_ENV"
+        fi
+
     - name: 🐚 Build devenv shell
       if: steps.nix-store-lookup.outputs.hit-primary-key != 'true'
       shell: bash
@@ -722,56 +787,3 @@ runs:
         fi
         echo "$shim" >> "$GITHUB_PATH"
         echo "Cargo runs through mbx ($mbx), remote $MBX_REMOTE_URL, namespace $MBX_REMOTE_NAMESPACE"
-
-    # smoo.remoteCache with auth: "oidc" sets NX_SELF_HOSTED_REMOTE_CACHE_SERVER without a static token.
-    # Mint a short-lived GitHub Actions OIDC JWT and exchange it via POST /v1/auth/oidc-exchange for a
-    # job-duration session token so 45-90 minute stock-Nx CI/publish runs never hit the 5-minute OIDC TTL.
-    - name: 🔑 Mint OIDC session for remote Nx cache
-      if: >-
-        steps.nix-store-lookup.outputs.hit-primary-key != 'true' && env.NX_SELF_HOSTED_REMOTE_CACHE_SERVER != '' &&
-        env.NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN == ''
-      shell: bash
-      run: |
-        if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
-          echo "::warning::Remote cache $NX_SELF_HOSTED_REMOTE_CACHE_SERVER has no static token and GitHub Actions OIDC env is unavailable; continuing with local cache only"
-          echo "NX_SELF_HOSTED_REMOTE_CACHE_SERVER=" >> "$GITHUB_ENV"
-          echo "NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE=" >> "$GITHUB_ENV"
-          exit 0
-        fi
-        audience="${NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE:-$NX_SELF_HOSTED_REMOTE_CACHE_SERVER}"
-        audience="${audience%/}"
-        exchange_server="${NX_SELF_HOSTED_REMOTE_CACHE_SERVER%/}"
-        sep='?'
-        case "$ACTIONS_ID_TOKEN_REQUEST_URL" in *\?*) sep='&' ;; esac
-        if ! oidc_token=$(curl -fsSL \
-          -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-          "${ACTIONS_ID_TOKEN_REQUEST_URL}${sep}audience=${audience}" \
-          | bun -e 'const d = JSON.parse(await Bun.stdin.text()); if (typeof d?.value !== "string" || d.value.length === 0) process.exit(1); process.stdout.write(d.value);'); then
-          echo "::warning::Failed to mint GitHub Actions OIDC token for $audience; continuing with local cache only"
-          echo "NX_SELF_HOSTED_REMOTE_CACHE_SERVER=" >> "$GITHUB_ENV"
-          echo "NX_SELF_HOSTED_REMOTE_CACHE_OIDC_AUDIENCE=" >> "$GITHUB_ENV"
-          exit 0
-        fi
-        echo "::add-mask::$oidc_token"
-        exch_body=$(mktemp)
-        trap 'rm -f "$exch_body"' EXIT
-        exch_status=$(curl -sS -o "$exch_body" -w '%{http_code}' \
-          -X POST -H "Authorization: Bearer $oidc_token" \
-          "${exchange_server}/v1/auth/oidc-exchange" || echo "000")
-        if [ "$exch_status" = "200" ]; then
-          if session_info=$(bun -e 'const d = JSON.parse(await Bun.file(process.argv[1]).text()); if (typeof d?.token !== "string" || d.token.length === 0) process.exit(1); process.stdout.write(d.token + "\n" + String(d.ttlSeconds ?? 0));' "$exch_body"); then
-            session_token="${session_info%%$'\n'*}"
-            session_ttl="${session_info#*$'\n'}"
-            echo "::add-mask::$session_token"
-            echo "NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN=$session_token" >> "$GITHUB_ENV"
-            echo "exchanged GitHub Actions OIDC token for ${session_ttl}s remote cache session on $audience"
-            exit 0
-          fi
-        fi
-        if [ "$exch_status" = "404" ] || [ "$exch_status" = "405" ]; then
-          echo "NX_SELF_HOSTED_REMOTE_CACHE_ACCESS_TOKEN=$oidc_token" >> "$GITHUB_ENV"
-          echo "minted direct GitHub Actions OIDC token for remote cache $audience"
-        else
-          echo "::warning::Remote cache OIDC session exchange on $audience failed (HTTP $exch_status); continuing with local cache only"
-          echo "NX_SELF_HOSTED_REMOTE_CACHE_SERVER=" >> "$GITHUB_ENV"
-        fi

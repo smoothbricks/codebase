@@ -16,9 +16,10 @@ import {
   validateBreakingDisclosure,
   validateCommitMessage,
 } from './commit-msg.js';
-import { keepDeveloperLinks } from './developer-links.js';
+import { keepDeveloperLinks, linkGitSources } from './developer-links.js';
 import { recordDevenvRelease, recordingResult, validateDevenvReleaseLock } from './devenv-release.js';
 import { applyWorkspaceGitConfig } from './git-config.js';
+import { pinGitSources, validateGitSourcesPolicy } from './git-sources.js';
 import { validateGoToolchainAgreement } from './go-toolchain.js';
 import { syncBunLockfileVersions } from './lockfile.js';
 import {
@@ -234,6 +235,7 @@ export async function checkPolicyFailures(root: string, projectTargets: ProjectT
     validateWorkspaceDependencies(root, { resolvedTargetsByProject: resolvedTargetsByProject(projectTargets) }) +
     validateDevenvModuleImport(root) +
     validateDevenvReleaseLock(root) +
+    validateGitSourcesPolicy(root) +
     validateCargoCachePolicy(root) +
     validateCargoToolchainInputs(root, projectTargets) +
     validateGoToolchainInputs(root, projectTargets) +
@@ -327,7 +329,7 @@ export async function setupTestTracing(
   }
 }
 
-export { applyWorkspaceGitConfig, syncBunLockfileVersions };
+export { applyWorkspaceGitConfig, linkGitSources, pinGitSources, syncBunLockfileVersions };
 
 const defaultSetupTestTracingShell: SetupTestTracingShell = {
   run,

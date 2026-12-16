@@ -34,6 +34,7 @@ import {
 import { type BoundedOutcome, runBounded } from './cargo-fetch-run.ts';
 import {
   applyDeclaredLinks,
+  hasDeclaredGitSources,
   hasStaleDeveloperLinks,
   keepDeveloperLinks,
   planDeclaredLinks,
@@ -227,6 +228,7 @@ const { values: flags } = parseArgs({
     check: { type: 'boolean' },
     workspace: { type: 'string' },
     refusal: { type: 'boolean' },
+    'frozen-git-sources': { type: 'boolean' },
     'repair-missing-payload': { type: 'string' },
   },
 });
@@ -254,9 +256,12 @@ try {
     if (error !== undefined) reportSetupFailure(error);
     process.exit(0);
   }
+  if (flags['frozen-git-sources'] === true) {
+    process.env.SMOO_FROZEN_GIT_SOURCES = '1';
+  }
   if (flags.links === true) {
-    // CI builds against the published packages its lockfile names; it never links them.
-    if (process.env.GITHUB_ACTIONS === 'true') {
+    // Without smoo.gitSources, CI builds against the published packages its lockfile names and links nothing.
+    if (process.env.GITHUB_ACTIONS === 'true' && !hasDeclaredGitSources(projectRoot)) {
       process.exit(0);
     }
     if (flags.refusal === true) {

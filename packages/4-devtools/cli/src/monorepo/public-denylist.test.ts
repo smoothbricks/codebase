@@ -1041,10 +1041,13 @@ describe('commit-time public denylist', () => {
   });
 
   describe('public references', () => {
-    const fixture = readFileSync(
+    const baseAllowlist = readFileSync(
       fileURLToPath(new URL('../../../../../tooling/public-denylist-allowlist.tsv', import.meta.url)),
       'utf8',
     ).replace(/^package-scope\t[^\n]+$/m, 'package-scope\t@public-cms');
+    const fixture = baseAllowlist.split('\n').some((line) => line.startsWith('line\t'))
+      ? baseAllowlist
+      : `${baseAllowlist.trimEnd()}\nline\tpackages/fixture/README.md\tMIT OR Apache-2.0. The component was extracted from the minigraf fork; the original license notices and attribution are\n`;
 
     /** The repository's own exact-line rule: its file, its exact text, and the project that text names. */
     const attribution = (() => {
