@@ -1953,80 +1953,147 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       expect(mismatchedPgidRes.reason).toContain('mismatched pgid');
     }
     if (process.platform === 'darwin') {
-      const priorCommandMode = process.env.COMMAND_MODE;
-      const gateDir = await ownedSocketDirectory('leaderless-grp-', 'gate');
-      const gateSock = join(gateDir, 'g.sock');
-      const activeSockets: Socket[] = [];
-      const memberReady = Promise.withResolvers<number>();
-      const memberDone = Promise.withResolvers<void>();
-      const gateServer = createServer((conn) => {
-        activeSockets.push(conn);
-        let buf = '';
-        conn.setEncoding('utf8');
-        conn.on('data', (chunk: string) => {
-          buf += chunk;
-          const nl = buf.indexOf('\n');
-          if (nl === -1) return;
-          const line = buf.slice(0, nl);
-          const match = /^READY:(\d+)$/.exec(line);
-          if (match !== null) {
-            memberReady.resolve(Number(match[1]));
-          } else {
-            memberReady.reject(new Error(`unexpected readiness line: ${JSON.stringify(line)}`));
-          }
+      const runLeaderlessGroupFixture = async (
+        memberScript: string,
+        onReady: (leaderPid: number, memberPid: number) => void,
+        onGateDir?: (dir: string) => void,
+      ): Promise<void> => {
+        const gateDir = await ownedSocketDirectory('leaderless-grp-', 'g.sock');
+        onGateDir?.(gateDir);
+        const gateSock = join(gateDir, 'g.sock');
+        const activeSockets: Socket[] = [];
+        let openSockets = 0;
+        let readySettled = false;
+        const memberReady = Promise.withResolvers<number>();
+        const allSocketsClosed = Promise.withResolvers<void>();
+        const rejectReady = (error: Error): void => {
+          if (readySettled) return;
+          readySettled = true;
+          memberReady.reject(error);
+        };
+        const gateServer = createServer((conn) => {
+          activeSockets.push(conn);
+          openSockets += 1;
+          let buf = '';
+          conn.setEncoding('utf8');
+          conn.on('data', (chunk: string) => {
+            if (readySettled) return;
+            buf += chunk;
+            const nl = buf.indexOf('\n');
+            if (nl === -1) return;
+            const line = buf.slice(0, nl);
+            const match = /^READY:(\d+)$/.exec(line);
+            if (match !== null) {
+              readySettled = true;
+              conn.write('ACK\n');
+              memberReady.resolve(Number(match[1]));
+            } else {
+              rejectReady(new Error(`unexpected readiness line: ${JSON.stringify(line)}`));
+            }
+          });
+          conn.once('close', () => {
+            rejectReady(new Error('member closed socket before sending complete READY record'));
+            openSockets -= 1;
+            if (openSockets === 0) allSocketsClosed.resolve();
+          });
         });
-        conn.once('close', () => memberDone.resolve());
-      });
-      await new Promise<void>((resolve, reject) => {
-        gateServer.once('error', reject);
-        gateServer.listen(gateSock, () => resolve());
-      });
-      const memberScript = [
+        await new Promise<void>((resolve, reject) => {
+          gateServer.once('error', reject);
+          gateServer.listen(gateSock, () => resolve());
+        });
+        const leaderScript = [
+          "import { spawn } from 'node:child_process';",
+          "const child = spawn(process.execPath, ['--config=/dev/null', '-e', process.argv[1], process.argv[2]], { stdio: ['ignore', 'pipe', 'ignore'] });",
+          'let out = "";',
+          "child.stdout.setEncoding('utf8');",
+          "child.stdout.on('data', (chunk) => { out += chunk; if (out.includes('ACKED\\n')) process.exit(0); });",
+          "child.once('error', () => process.exit(2));",
+          "child.once('exit', (code) => process.exit(code && code !== 0 ? code : 1));",
+        ].join(' ');
+        const leader = spawn(process.execPath, ['--config=/dev/null', '-e', leaderScript, memberScript, gateSock], {
+          detached: true,
+          stdio: 'ignore',
+        });
+        const leaderClosed = new Promise<number | null>((done) => {
+          leader.once('error', () => {
+            rejectReady(new Error('failed to spawn detached leader'));
+            done(1);
+          });
+          leader.once('close', (code, signal) => {
+            rejectReady(new Error(`leader exited (${String(code)}/${String(signal)}) before member sent READY`));
+            done(code);
+          });
+        });
+        try {
+          const [survivingMemberPid, leaderExit] = await Promise.all([memberReady.promise, leaderClosed]);
+          if (leaderExit !== 0) {
+            throw new Error(`detached leader exited non-zero (${String(leaderExit)})`);
+          }
+          const leaderPid = leader.pid;
+          if (leaderPid === undefined) throw new Error('missing leader pid');
+          onReady(leaderPid, survivingMemberPid);
+        } finally {
+          if (activeSockets.length > 0) {
+            for (const sock of activeSockets) sock.end();
+            if (openSockets > 0) await allSocketsClosed.promise;
+          }
+          await leaderClosed;
+          await new Promise<void>((done) => gateServer.close(() => done()));
+          rmSync(gateDir, { recursive: true, force: true });
+        }
+      };
+
+      const validMemberScript = [
         "import { connect } from 'node:net';",
         'const sock = connect(process.argv[1]);',
+        'let reply = "";',
+        "sock.setEncoding('utf8');",
         "sock.once('connect', () => sock.write('READY:' + String(process.pid) + '\\n'));",
+        "sock.on('data', (chunk) => { reply += chunk; if (reply.includes('ACK\\n')) process.stdout.write('ACKED\\n'); });",
         "sock.once('end', () => process.exit(0));",
         "sock.once('close', () => process.exit(0));",
         "sock.once('error', () => process.exit(1));",
       ].join(' ');
-      const leader = spawn(
-        '/bin/sh',
-        [
-          '-c',
-          '"$1" --config=/dev/null -e "$2" "$3" >/dev/null 2>&1 </dev/null &',
-          '--',
-          process.execPath,
-          memberScript,
-          gateSock,
-        ],
-        {
-          detached: true,
-          stdio: 'ignore',
-        },
-      );
-      const leaderClosed = new Promise<number | null>((done) => leader.once('close', (code) => done(code)));
+
+      const priorCommandMode = process.env.COMMAND_MODE;
       try {
-        const leaderExit = await leaderClosed;
-        expect(leaderExit).toBe(0);
-        const survivingMemberPid = await memberReady.promise;
-        const leaderPid = leader.pid;
-        if (leaderPid === undefined) throw new Error('missing leader pid');
-        process.env.COMMAND_MODE = 'legacy';
-        const leaderlessGroup = readDarwinGroupPids(leaderPid);
-        expect(leaderlessGroup.kind).toBe('ok');
-        if (leaderlessGroup.kind === 'ok') {
-          expect(leaderlessGroup.pids).toContain(survivingMemberPid);
-        }
+        await runLeaderlessGroupFixture(validMemberScript, (leaderPid, survivingMemberPid) => {
+          process.env.COMMAND_MODE = 'legacy';
+          const leaderlessGroup = readDarwinGroupPids(leaderPid);
+          expect(leaderlessGroup.kind).toBe('ok');
+          if (leaderlessGroup.kind === 'ok') {
+            expect(leaderlessGroup.pids).toContain(survivingMemberPid);
+          }
+        });
       } finally {
         if (priorCommandMode === undefined) delete process.env.COMMAND_MODE;
         else process.env.COMMAND_MODE = priorCommandMode;
-        if (activeSockets.length > 0) {
-          for (const sock of activeSockets) sock.end();
-          await memberDone.promise;
-        }
-        await new Promise<void>((done) => gateServer.close(() => done()));
-        rmSync(gateDir, { recursive: true, force: true });
       }
+
+      // Fast failure-before-READY case: premature member socket close / non-zero exit settles
+      // with an error promptly and runs cleanup without hanging!
+      const failingMemberScript = [
+        "import { connect } from 'node:net';",
+        'const sock = connect(process.argv[1]);',
+        "sock.once('connect', () => { sock.end(); process.exit(7); });",
+        "sock.once('error', () => process.exit(7));",
+      ].join(' ');
+      let prematureFailure: unknown = null;
+      let failedGateDir = '';
+      try {
+        await runLeaderlessGroupFixture(
+          failingMemberScript,
+          () => {},
+          (dir) => {
+            failedGateDir = dir;
+          },
+        );
+      } catch (error) {
+        prematureFailure = error;
+      }
+      expect(prematureFailure).toBeInstanceOf(Error);
+      expect(failedGateDir.length).toBeGreaterThan(0);
+      expect(existsSync(failedGateDir)).toBe(false);
     }
 
     // Known live descendant outside an otherwise empty process group (`groupPids` returns `[]`) MUST
