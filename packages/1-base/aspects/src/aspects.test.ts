@@ -1,7 +1,9 @@
 import { describe, expect, it } from 'bun:test';
 import {
   type Aligned,
+  asChildPid,
   type Ascii,
+  asLockFd,
   type Aspect,
   ASPECT_PACKAGE_NAME,
   ASPECT_SPEC_VERSION,
@@ -9,7 +11,14 @@ import {
   type AspectOk,
   type AspectResult,
   type AspectValidationError,
+  asPidFd,
+  asPosixAbsPath,
+  asPosixFd,
+  asPosixSignal,
   assertAspect,
+  asSharedMemFd,
+  asUnixListenerFd,
+  asUnixSocketFd,
   type BitWidth,
   type Blake3,
   type Blake3Bytes,
@@ -19,6 +28,7 @@ import {
   type ByteCount,
   type ByteCountTag,
   type CheckFree,
+  type ChildPid,
   type CollisionResistant,
   type CompactJws,
   type ConstantValue,
@@ -41,33 +51,45 @@ import {
   isBlake3Hex,
   isBoundedInt,
   isByteCount,
+  isChildPid,
   isDurationMs,
   isHex64Lower,
   isHexLowerBytes,
   isHttpsUrl,
   isJwtToken,
   isLocalhostHostname,
+  isLockFd,
   isNetworkPort,
   isNoAsciiUpperBytes,
   isNoC0ControlBytes,
   isNoJsonEscapeBytes,
   isNoJsonEscapeString,
+  isNonNegativeInt32,
   isNonZeroByteCount,
   isNonZeroDurationMs,
   isNonZeroI32,
   isNoPercentOrPlusBytes,
+  isPidFd,
+  isPosixAbsPath,
+  isPosixFd,
+  isPosixSignal,
   isPow2Length,
   isSemVer,
   isSha256Bytes,
   isSha256Hex,
+  isSharedMemFd,
   isSortedAscU32,
   isSortedDescU32,
   isStrictlySortedAscU32,
   isUnblockedPort,
+  isUnixListenerFd,
+  isUnixSocketFd,
   type JwtToken,
   type LocalhostHostname,
+  type LockFd,
   type LoopbackPort,
   type MinByteLength,
+  type MmapSharedView,
   type Monotone,
   narrowAspect,
   type NetworkPort,
@@ -82,6 +104,19 @@ import {
   type NonZeroDurationMs,
   type NoPercentOrPlus,
   type NoThrow,
+  type PidFd,
+  POSIX_SIGHUP,
+  POSIX_SIGINT,
+  POSIX_SIGKILL,
+  POSIX_SIGTERM,
+  POSIX_SIGUSR1,
+  POSIX_STDERR_FD,
+  POSIX_STDIN_FD,
+  POSIX_STDOUT_FD,
+  type PosixAbsPath,
+  type PosixBrand,
+  type PosixFd,
+  type PosixSignal,
   type Pow2Length,
   type ReadOnlyView,
   type Region,
@@ -94,6 +129,7 @@ import {
   type Sha256,
   type Sha256Bytes,
   type Sha256Hex,
+  type SharedMemFd,
   type SingleOwner,
   type Sorted,
   type SortedAsc,
@@ -108,6 +144,8 @@ import {
   type UnblockedPort,
   type UniformDistribution,
   type UniqueKeys,
+  type UnixListenerFd,
+  type UnixSocketFd,
   type Utf8,
   validateAspect,
   type ValidHttpsUrl,
@@ -148,6 +186,7 @@ describe('@smoothbricks/aspects metadata & zero-overhead contracts', () => {
       'memory.ts',
       'network.ts',
       'numeric.ts',
+      'posix.ts',
     ];
     for (const file of sourceFiles) {
       const content = await Bun.file(new URL(`./${file}`, import.meta.url)).text();
@@ -1080,5 +1119,260 @@ describe('@smoothbricks/aspects standard digests, ByteCount, DurationMs, network
       acceptJwt(raw);
     };
     expect(typeof verifyJwtSeparation).toBe('function');
+  });
+});
+
+describe('@smoothbricks/aspects POSIX handle brands & sound runtime admission guards', () => {
+  it('exports standard branded POSIX fd and signal constants', () => {
+    const acceptFd = (fd: PosixFd): number => fd;
+    const acceptSig = (sig: PosixSignal): number => sig;
+
+    expect(acceptFd(POSIX_STDIN_FD)).toBe(0);
+    expect(acceptFd(POSIX_STDOUT_FD)).toBe(1);
+    expect(acceptFd(POSIX_STDERR_FD)).toBe(2);
+
+    expect(acceptSig(POSIX_SIGHUP)).toBe(1);
+    expect(acceptSig(POSIX_SIGINT)).toBe(2);
+    expect(acceptSig(POSIX_SIGKILL)).toBe(9);
+    expect(acceptSig(POSIX_SIGUSR1)).toBe(10);
+    expect(acceptSig(POSIX_SIGTERM)).toBe(15);
+  });
+
+  it('validates non-negative int32 file descriptors across all fd guards and as* helpers', () => {
+    const validFds = [0, 1, 2, 3, 42, 1024, 0x7fffffff];
+    const invalidFds = [
+      -1,
+      -42,
+      -0x80000000,
+      0x80000000,
+      Number.MAX_SAFE_INTEGER,
+      1.5,
+      0.1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ];
+
+    for (const v of validFds) {
+      expect(isNonNegativeInt32(v)).toBe(true);
+      expect(isPosixFd(v)).toBe(true);
+      expect<number | undefined>(asPosixFd(v)).toBe(v);
+      expect(isUnixSocketFd(v)).toBe(true);
+      expect<number | undefined>(asUnixSocketFd(v)).toBe(v);
+      expect(isUnixListenerFd(v)).toBe(true);
+      expect<number | undefined>(asUnixListenerFd(v)).toBe(v);
+      expect(isSharedMemFd(v)).toBe(true);
+      expect<number | undefined>(asSharedMemFd(v)).toBe(v);
+      expect(isLockFd(v)).toBe(true);
+      expect<number | undefined>(asLockFd(v)).toBe(v);
+      expect(isPidFd(v)).toBe(true);
+      expect<number | undefined>(asPidFd(v)).toBe(v);
+    }
+
+    for (const v of invalidFds) {
+      expect(isNonNegativeInt32(v)).toBe(false);
+      expect(isPosixFd(v)).toBe(false);
+      expect(asPosixFd(v)).toBeUndefined();
+      expect(isUnixSocketFd(v)).toBe(false);
+      expect(asUnixSocketFd(v)).toBeUndefined();
+      expect(isUnixListenerFd(v)).toBe(false);
+      expect(asUnixListenerFd(v)).toBeUndefined();
+      expect(isSharedMemFd(v)).toBe(false);
+      expect(asSharedMemFd(v)).toBeUndefined();
+      expect(isLockFd(v)).toBe(false);
+      expect(asLockFd(v)).toBeUndefined();
+      expect(isPidFd(v)).toBe(false);
+      expect(asPidFd(v)).toBeUndefined();
+    }
+  });
+
+  it('validates ChildPid (1..0x7fffffff) and PosixSignal (1..64) boundaries', () => {
+    for (const pid of [1, 2, 12345, 0x7fffffff]) {
+      expect(isChildPid(pid)).toBe(true);
+      expect<number | undefined>(asChildPid(pid)).toBe(pid);
+    }
+    for (const badPid of [0, -0, -1, 0x80000000, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(isChildPid(badPid)).toBe(false);
+      expect(asChildPid(badPid)).toBeUndefined();
+    }
+
+    for (const sig of [1, 2, 9, 10, 15, 31, 64]) {
+      expect(isPosixSignal(sig)).toBe(true);
+      expect<number | undefined>(asPosixSignal(sig)).toBe(sig);
+    }
+    for (const badSig of [0, -0, -1, 65, 128, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(isPosixSignal(badSig)).toBe(false);
+      expect(asPosixSignal(badSig)).toBeUndefined();
+    }
+  });
+
+  it('validates PosixAbsPath boundaries (leading slash, non-empty, no NUL)', () => {
+    for (const p of ['/', '/tmp', '/tmp/sock.ipc', '/var/run/app/daemon.lock', '/a/b/c']) {
+      expect(isPosixAbsPath(p)).toBe(true);
+      expect<string | undefined>(asPosixAbsPath(p)).toBe(p);
+    }
+    for (const bad of ['', 'rel/path', './rel', '../up', 'tmp', '/tmp/a\0b', '\0/tmp', '/\0']) {
+      expect(isPosixAbsPath(bad)).toBe(false);
+      expect(asPosixAbsPath(bad)).toBeUndefined();
+    }
+  });
+
+  it('enforces compile-time subtyping, nominal separation, @scriptc/experimental interop, and StripAspects', () => {
+    type IsExact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+    type AssertTrue<T extends true> = T;
+
+    // StripAspects cleanly recovers raw runtime types for all POSIX branded types.
+    type _StripFd = AssertTrue<IsExact<StripAspects<PosixFd>, number>>;
+    type _StripUnixSocket = AssertTrue<IsExact<StripAspects<UnixSocketFd>, number>>;
+    type _StripUnixListener = AssertTrue<IsExact<StripAspects<UnixListenerFd>, number>>;
+    type _StripSharedMem = AssertTrue<IsExact<StripAspects<SharedMemFd>, number>>;
+    type _StripLock = AssertTrue<IsExact<StripAspects<LockFd>, number>>;
+    type _StripPidFd = AssertTrue<IsExact<StripAspects<PidFd>, number>>;
+    type _StripChildPid = AssertTrue<IsExact<StripAspects<ChildPid>, number>>;
+    type _StripSignal = AssertTrue<IsExact<StripAspects<PosixSignal>, number>>;
+    type _StripAbsPath = AssertTrue<IsExact<StripAspects<PosixAbsPath>, string>>;
+    type _StripMmapView = AssertTrue<IsExact<StripAspects<MmapSharedView>, Uint8Array>>;
+
+    // Exact structural interoperability with `@scriptc/experimental`'s `__hts_posix_brand` shape.
+    type ExperimentalUnixSocketFd = number & {
+      readonly __hts_posix_brand: { readonly PosixFd: true; readonly UnixSocketFd: true };
+    };
+    type _InteropToExp = AssertTrue<UnixSocketFd extends ExperimentalUnixSocketFd ? true : false>;
+    type _InteropFromExp = AssertTrue<ExperimentalUnixSocketFd extends UnixSocketFd ? true : false>;
+    type _BrandAliasCheck = AssertTrue<IsExact<PosixFd, number & PosixBrand<'PosixFd'>>>;
+
+    const acceptFd = (fd: PosixFd): number => fd;
+    const acceptSocket = (fd: UnixSocketFd): number => fd;
+    const acceptListener = (fd: UnixListenerFd): number => fd;
+    const acceptShm = (fd: SharedMemFd): number => fd;
+    const acceptLock = (fd: LockFd): number => fd;
+    const acceptPidFd = (fd: PidFd): number => fd;
+    const acceptPid = (pid: ChildPid): number => pid;
+    const acceptSig = (sig: PosixSignal): number => sig;
+    const acceptPath = (p: PosixAbsPath): string => p;
+    const acceptMmap = (v: MmapSharedView): number => v.byteLength;
+
+    const sock = asUnixSocketFd(4);
+    const listener = asUnixListenerFd(5);
+    const shm = asSharedMemFd(6);
+    const lock = asLockFd(7);
+    const pidFd = asPidFd(8);
+    const childPid = asChildPid(4242);
+    const absPath = asPosixAbsPath('/tmp/app.sock');
+
+    // Every specialized fd subtype IS assignable to PosixFd with zero casts.
+    if (
+      sock !== undefined &&
+      listener !== undefined &&
+      shm !== undefined &&
+      lock !== undefined &&
+      pidFd !== undefined
+    ) {
+      expect(acceptFd(sock)).toBe(4);
+      expect(acceptFd(listener)).toBe(5);
+      expect(acceptFd(shm)).toBe(6);
+      expect(acceptFd(lock)).toBe(7);
+      expect(acceptFd(pidFd)).toBe(8);
+      expect(acceptSocket(sock)).toBe(4);
+      expect(acceptListener(listener)).toBe(5);
+      expect(acceptShm(shm)).toBe(6);
+      expect(acceptLock(lock)).toBe(7);
+      expect(acceptPidFd(pidFd)).toBe(8);
+    } else {
+      throw new Error('Expected valid fds to admit');
+    }
+
+    if (childPid !== undefined && absPath !== undefined) {
+      expect(acceptPid(childPid)).toBe(4242);
+      expect(acceptPath(absPath)).toBe('/tmp/app.sock');
+    } else {
+      throw new Error('Expected valid ChildPid and PosixAbsPath to admit');
+    }
+
+    const verifyPosixBoundaries = (
+      rawNum: number,
+      rawStr: string,
+      rawBuf: Uint8Array,
+      fd: PosixFd,
+      unixSock: UnixSocketFd,
+      unixListener: UnixListenerFd,
+      shmFd: SharedMemFd,
+      lockFd: LockFd,
+      pFd: PidFd,
+      pid: ChildPid,
+      sig: PosixSignal,
+      mmap: MmapSharedView,
+      expSock: ExperimentalUnixSocketFd,
+    ): void => {
+      // Zero-cast interop in both directions.
+      acceptSocket(expSock);
+      acceptFd(expSock);
+      acceptMmap(mmap);
+      const _expFromAspects: ExperimentalUnixSocketFd = unixSock;
+      void _expFromAspects;
+
+      // @ts-expect-error raw number cannot be passed where PosixFd is expected
+      acceptFd(rawNum);
+      // @ts-expect-error raw number cannot be passed where UnixSocketFd is expected
+      acceptSocket(rawNum);
+      // @ts-expect-error raw number cannot be passed where ChildPid is expected
+      acceptPid(rawNum);
+      // @ts-expect-error raw number cannot be passed where PosixSignal is expected
+      acceptSig(rawNum);
+      // @ts-expect-error raw string cannot be passed where PosixAbsPath is expected
+      acceptPath(rawStr);
+      // @ts-expect-error raw Uint8Array cannot be passed where MmapSharedView is expected
+      acceptMmap(rawBuf);
+
+      // @ts-expect-error PosixFd cannot be passed where UnixSocketFd is expected
+      acceptSocket(fd);
+      // @ts-expect-error PosixFd cannot be passed where UnixListenerFd is expected
+      acceptListener(fd);
+      // @ts-expect-error PosixFd cannot be passed where SharedMemFd is expected
+      acceptShm(fd);
+      // @ts-expect-error PosixFd cannot be passed where LockFd is expected
+      acceptLock(fd);
+      // @ts-expect-error PosixFd cannot be passed where PidFd is expected
+      acceptPidFd(fd);
+
+      // @ts-expect-error UnixListenerFd is NOT assignable to UnixSocketFd
+      acceptSocket(unixListener);
+      // @ts-expect-error UnixSocketFd is NOT assignable to UnixListenerFd
+      acceptListener(unixSock);
+      // @ts-expect-error SharedMemFd is NOT assignable to LockFd
+      acceptLock(shmFd);
+      // @ts-expect-error LockFd is NOT assignable to PidFd
+      acceptPidFd(lockFd);
+      // @ts-expect-error PidFd is NOT assignable to SharedMemFd
+      acceptShm(pFd);
+
+      // @ts-expect-error ChildPid is NOT assignable to PosixFd
+      acceptFd(pid);
+      // @ts-expect-error PosixSignal is NOT assignable to PosixFd
+      acceptFd(sig);
+      // @ts-expect-error PosixSignal is NOT assignable to ChildPid
+      acceptPid(sig);
+      // @ts-expect-error ChildPid is NOT assignable to PosixSignal
+      acceptSig(pid);
+    };
+
+    expect(typeof verifyPosixBoundaries).toBe('function');
+
+    const posixTypeProofs: [
+      _StripFd,
+      _StripUnixSocket,
+      _StripUnixListener,
+      _StripSharedMem,
+      _StripLock,
+      _StripPidFd,
+      _StripChildPid,
+      _StripSignal,
+      _StripAbsPath,
+      _StripMmapView,
+      _InteropToExp,
+      _InteropFromExp,
+      _BrandAliasCheck,
+    ] = [true, true, true, true, true, true, true, true, true, true, true, true, true];
+    expect(posixTypeProofs).toHaveLength(13);
   });
 });
