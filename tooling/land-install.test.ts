@@ -36,7 +36,7 @@ import {
 
 // The decisions of the post-land install are plain calls, one table each. land-install.sh then runs for real over a
 // real git repository for main, with stand-ins on PATH because they are this machine's tooling, the build and the
-// cowshed it drives: 'uname' (the host), 'bun nx' (the Nx calls: the affected set in main, the cache server bundle and
+// cowshed it drives: 'uname' (the host), 'nx' (the Nx calls: the affected set in main, the cache server bundle and
 // the production build in the shed, which write the staged binary below), 'cowshed' (fork, path, exec, rebase, lock
 // and the installed gateway status over a directory of sheds, each logged in cowshed.log, and land-turn, which records
 // a land that has to wait for a turn another holds) and the production CLI itself, whose doctor, gateway status,
@@ -500,7 +500,7 @@ esac
 `,
   bun: `#!/bin/sh
 case $1 in
-nx) shift; exec "$FIX_NX" "$@" ;;
+nx) echo 'unexpected bun nx invocation; invoke nx via PATH' >&2; exit 98 ;;
 *) exec "$FIX_BUN" "$@" ;;
 esac
 `,
@@ -791,7 +791,7 @@ function fixture(changed: readonly string[] = [COWSHED_CHANGE]): Install {
     writeFileSync(join(bin, name), text);
     chmodSync(join(bin, name), 0o755);
   }
-  const nx = join(root, 'nx');
+  const nx = join(bin, 'nx');
   writeFileSync(nx, NX_STUB);
   chmodSync(nx, 0o755);
   const set = (name: string, text: string): void => writeFileSync(join(state, name), text);
@@ -819,7 +819,6 @@ function fixture(changed: readonly string[] = [COWSHED_CHANGE]): Install {
       ...GIT_ENV,
       PATH: `${bin}:${process.env.PATH}`,
       FIX_BUN: bun,
-      FIX_NX: nx,
       FIX_STATE: state,
       FIX_MACHINE: options.machine ?? 'arm64',
     };
@@ -880,7 +879,7 @@ const NX_BUNDLE = (install: Install): string =>
 
 /** What the install asks the installed cowshed, in the order a build in the shed asks it. */
 function cowshedCalls(install: Install) {
-  const hostExec = `exec ${install.shed} --host -- direnv exec . bun nx run`;
+  const hostExec = `exec ${install.shed} --host -- direnv exec . nx run`;
   const lock = join(install.main, '.cache', 'cowshed-release.lock');
   return {
     status: 'gateway status [cwd /]',
@@ -999,10 +998,10 @@ describe('land-install.sh', () => {
     // Nx and setup run in main's devenv, whatever environment started the script, and the build in the shed's; the
     // doctor and status reads need none.
     expect(install.log('direnv.log')).toEqual([
-      `exec ${install.main} bun nx show projects --affected --base=${install.before} --head=${install.head} --json`,
+      `exec ${install.main} nx show projects --affected --base=${install.before} --head=${install.head} --json`,
       `allow ${join(install.sheds, install.shed)}`,
-      'exec . bun nx run nx-cache-server:bundle --outputStyle=static-failures-only',
-      'exec . bun nx run cowshed:cli-record-arm64-macos:production --outputStyle=static-failures-only',
+      'exec . nx run nx-cache-server:bundle --outputStyle=static-failures-only',
+      'exec . nx run cowshed:cli-record-arm64-macos:production --outputStyle=static-failures-only',
       `exec ${install.main} ${binary} gateway await-turns -- ${binary} --json setup`,
     ]);
   });
@@ -1027,7 +1026,7 @@ describe('land-install.sh', () => {
       `run cowshed:cli-record-x64-macos:production --outputStyle=static-failures-only [cwd ${install.shed}]`,
     );
     expect(install.log('cowshed.log')).toContain(
-      `exec ${install.shed} --host -- direnv exec . bun nx run cowshed:cli-record-x64-macos:production --outputStyle=static-failures-only`,
+      `exec ${install.shed} --host -- direnv exec . nx run cowshed:cli-record-x64-macos:production --outputStyle=static-failures-only`,
     );
     expect(existsSync(join(install.stage, 'dist/bin/darwin-x64/cowshed'))).toBe(true);
   });
@@ -1466,10 +1465,10 @@ describe('land-install.sh', () => {
     // The approval comes after the re-point and before the first command that runs in the shed's devenv.
     const binary = join(install.main, '.cache', 'cowshed-release', second, 'dist/bin/darwin-arm64/cowshed');
     expect(install.log('direnv.log').slice(asked)).toEqual([
-      `exec ${install.main} bun nx show projects --affected --base=${install.head} --head=${second} --json`,
+      `exec ${install.main} nx show projects --affected --base=${install.head} --head=${second} --json`,
       `allow ${shed}`,
-      'exec . bun nx run nx-cache-server:bundle --outputStyle=static-failures-only',
-      'exec . bun nx run cowshed:cli-record-arm64-macos:production --outputStyle=static-failures-only',
+      'exec . nx run nx-cache-server:bundle --outputStyle=static-failures-only',
+      'exec . nx run cowshed:cli-record-arm64-macos:production --outputStyle=static-failures-only',
       `exec ${install.main} ${binary} gateway await-turns -- ${binary} --json setup`,
     ]);
   });
@@ -1495,7 +1494,7 @@ describe('land-install.sh', () => {
     // The shed was re-pointed and direnv's status was read; nothing ran in the shed's devenv and nothing was staged.
     expect(git(shed, 'rev-parse', 'HEAD')).toBe(second);
     expect(install.log('direnv.log').slice(asked)).toEqual([
-      `exec ${install.main} bun nx show projects --affected --base=${install.head} --head=${second} --json`,
+      `exec ${install.main} nx show projects --affected --base=${install.head} --head=${second} --json`,
       'status',
     ]);
     expect(install.log('nx.log').slice(built)).toEqual([
@@ -1519,10 +1518,10 @@ describe('land-install.sh', () => {
     expect(onlyLine(run.stdout).text).toBe('installed');
     const binary = join(install.main, '.cache', 'cowshed-release', second, 'dist/bin/darwin-arm64/cowshed');
     expect(install.log('direnv.log').slice(asked)).toEqual([
-      `exec ${install.main} bun nx show projects --affected --base=${install.head} --head=${second} --json`,
+      `exec ${install.main} nx show projects --affected --base=${install.head} --head=${second} --json`,
       'status',
-      'exec . bun nx run nx-cache-server:bundle --outputStyle=static-failures-only',
-      'exec . bun nx run cowshed:cli-record-arm64-macos:production --outputStyle=static-failures-only',
+      'exec . nx run nx-cache-server:bundle --outputStyle=static-failures-only',
+      'exec . nx run cowshed:cli-record-arm64-macos:production --outputStyle=static-failures-only',
       `exec ${install.main} ${binary} gateway await-turns -- ${binary} --json setup`,
     ]);
   });

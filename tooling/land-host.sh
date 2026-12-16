@@ -79,7 +79,7 @@ say() {
 
 # `nx <args>` in <workspace>'s own devenv. A gate takes no input, and a task that reads stdin must not eat the caller's.
 workspace_nx() {
-  (cd "$checkout" && direnv exec "$checkout" bun nx "$@" </dev/null)
+  (cd "$checkout" && direnv exec "$checkout" nx "$@" </dev/null)
 }
 
 # Replay only the final 64 KiB under a 10-second bound; a blocked reader never authorizes a land.
@@ -173,7 +173,7 @@ gate_workspace() {
   say "checking that $head wires what it adds since $base"
   wiring_began=$(date +%s)
   wiring_status=0
-  gate_job bun nx run @smoothbricks/codebase:wiring "--args=--base $base" --outputStyle=static-failures-only >&2 || wiring_status=$?
+  gate_job nx run @smoothbricks/codebase:wiring "--args=--base $base" --outputStyle=static-failures-only >&2 || wiring_status=$?
   capture_hashes 00-wiring.json "$wiring_began" "the wiring check's"
   if [ "$wiring_status" -ne 0 ]; then
     say "the wiring check exited $wiring_status; the land stops: wire or delete each item it names"

@@ -22,7 +22,7 @@ import type { Call } from './land-host.plan.ts';
 // machine's operator tooling and the gate itself: `cowshed` (a workspace is a git clone of main, already rebased as
 // cowshed's route leaves it; it answers `path`, logs every call and refuses any other, so a gate that asked for a
 // rebase or a land fails; the gate must run as `exec <ws> --class gate --host --`, at the workspace root, where the job
-// names Nx's cache directory in NX_CACHE_DIRECTORY), `direnv` (runs the command it is given) and `bun nx`
+// names Nx's cache directory in NX_CACHE_DIRECTORY), `direnv` (runs the command it is given) and `nx`
 // (land-host.fake-nx.ts plays back the calls a scenario scripts: its exact output, exit status and run summary rows). A
 // scenario names every nx call the gate may make, in order: a call it did not script fails the gate. node runs the
 // publisher, recording what the packaged publisher gave it and refusing when FIX_PUBLISH says so, and the workspace's
@@ -128,7 +128,7 @@ exit 64
 `,
   bun: `#!/bin/sh
 case $1 in
-nx) shift; exec "$FIX_BUN" "$FIX_FAKE_NX" "$@" ;;
+nx) echo 'unexpected bun nx invocation; invoke nx via PATH' >&2; exit 98 ;;
 -e)
   out=$("$FIX_BUN" "$@") || exit $?
   printf '%s' "$out" >"$FIX_STATE/cores.txt"

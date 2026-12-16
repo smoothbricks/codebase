@@ -5,7 +5,7 @@
 //       plans of every task it waits for, as one JSON object on stdout: {"<taskId>": ["<path>", ...]}.
 //
 // tooling/land-attribution.ts names the commits of the land that change these files. Only the failed tasks are asked
-// for, so a red costs one project graph and one hash plan per failed task. It runs under node, the runtime `bun nx`
+// for, so a red costs one project graph and one hash plan per failed task. It runs under node, the runtime `nx`
 // runs Nx's CLI in (its shebang), never bun: Nx reads an external package through the runtime's own module
 // resolution, and bun resolves some to another version node does (measured 2026-10-25 in a sibling workspace's lint:
 // `npm:@hughescr/stryker-bun-runner@1.4.0` under bun, the unversioned node under node, so every key hashing that
