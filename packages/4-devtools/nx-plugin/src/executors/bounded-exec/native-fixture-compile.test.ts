@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'bun:test';
+import { describe, expect, it, spyOn } from 'bun:test';
 import { spawn } from 'node:child_process';
 import {
   existsSync,
@@ -32,6 +32,7 @@ import {
   splitShellArgs,
   stableCompileCostKey,
 } from './native-fixture-compile.js';
+import { parseWaiterKillAfterMs } from './owned-members.js';
 import { readLastPeak } from './peak-charge.js';
 import { recordPeakObservation } from './pool-admission.js';
 import { readInheritedCpuPool } from './pool-environment.js';
@@ -276,22 +277,24 @@ describe('native-fixture-compile singleflight precompilation', () => {
         profile: 'debug',
         toolchain: `|||${process.platform}-${process.arch}`,
       });
-      const incomplete = await precompileNativeTestOnce({
-        cwd: store,
-        workspaceRoot: store,
-        workspaceDataDir: store,
-        cargoArgs: ['-p', 'cowshed-missing-artifacts'],
-        fixtureCommand: 'true',
-        fixtureTimeoutMs: 60_000,
-        storeDir: store,
-        inherited,
-        cores: 4,
-        taskId: 'cowshed:missing',
-        env: {},
-        appendStderr: () => {},
-        readMemoryBytes: async () => 32 * GIB,
-        runCompileMeasured: async () => ({ exitCode: 0, peakBytes: 2 * GIB }),
-      });
+      const incomplete = await tracker.track(
+        precompileNativeTestOnce({
+          cwd: store,
+          workspaceRoot: store,
+          workspaceDataDir: store,
+          cargoArgs: ['-p', 'cowshed-missing-artifacts'],
+          fixtureCommand: 'true',
+          fixtureTimeoutMs: 60_000,
+          storeDir: store,
+          inherited,
+          cores: 4,
+          taskId: 'cowshed:missing',
+          env: {},
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          runCompileMeasured: async () => ({ exitCode: 0, peakBytes: 2 * GIB }),
+        }),
+      );
       expect(incomplete.kind).toBe('failed');
       if (incomplete.kind === 'failed') {
         expect(incomplete.exitCode).not.toBe(0);
@@ -304,40 +307,42 @@ describe('native-fixture-compile singleflight precompilation', () => {
       }
 
       // Directory posing as a test binary MUST fail artifact validation with non-zero exitCode!
-      const dirAsBin = await precompileNativeTestOnce({
-        cwd: store,
-        workspaceRoot: store,
-        workspaceDataDir: store,
-        cargoArgs: ['-p', 'cowshed-dir-as-bin'],
-        fixtureCommand: 'true',
-        fixtureTimeoutMs: 60_000,
-        storeDir: store,
-        inherited,
-        cores: 4,
-        taskId: 'cowshed:dir-as-bin',
-        env: {},
-        appendStderr: () => {},
-        readMemoryBytes: async () => 32 * GIB,
-        runCompileMeasured: async (_env, fixtureDir) => {
-          const fakeTarget = join(store, 'target-dir-as-bin');
-          const dirInsteadOfBin = join(fakeTarget, 'debug', 'fake-test-bin');
-          mkdirSync(dirInsteadOfBin, { recursive: true });
-          writeFileSync(
-            join(fixtureDir, 'cargo-metadata.json'),
-            JSON.stringify({ packages: [], workspace_root: store, target_directory: fakeTarget }),
-          );
-          writeFileSync(
-            join(fixtureDir, 'binaries-metadata.json'),
-            JSON.stringify({
-              'rust-build-meta': { 'target-directory': fakeTarget },
-              'rust-binaries': {
-                'pkg::test': { 'binary-id': 'pkg::test', 'binary-path': dirInsteadOfBin },
-              },
-            }),
-          );
-          return { exitCode: 0, peakBytes: 2 * GIB };
-        },
-      });
+      const dirAsBin = await tracker.track(
+        precompileNativeTestOnce({
+          cwd: store,
+          workspaceRoot: store,
+          workspaceDataDir: store,
+          cargoArgs: ['-p', 'cowshed-dir-as-bin'],
+          fixtureCommand: 'true',
+          fixtureTimeoutMs: 60_000,
+          storeDir: store,
+          inherited,
+          cores: 4,
+          taskId: 'cowshed:dir-as-bin',
+          env: {},
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          runCompileMeasured: async (_env, fixtureDir) => {
+            const fakeTarget = join(store, 'target-dir-as-bin');
+            const dirInsteadOfBin = join(fakeTarget, 'debug', 'fake-test-bin');
+            mkdirSync(dirInsteadOfBin, { recursive: true });
+            writeFileSync(
+              join(fixtureDir, 'cargo-metadata.json'),
+              JSON.stringify({ packages: [], workspace_root: store, target_directory: fakeTarget }),
+            );
+            writeFileSync(
+              join(fixtureDir, 'binaries-metadata.json'),
+              JSON.stringify({
+                'rust-build-meta': { 'target-directory': fakeTarget },
+                'rust-binaries': {
+                  'pkg::test': { 'binary-id': 'pkg::test', 'binary-path': dirInsteadOfBin },
+                },
+              }),
+            );
+            return { exitCode: 0, peakBytes: 2 * GIB };
+          },
+        }),
+      );
       expect(dirAsBin.kind).toBe('failed');
       if (dirAsBin.kind === 'failed') {
         expect(dirAsBin.exitCode).not.toBe(0);
@@ -345,35 +350,37 @@ describe('native-fixture-compile singleflight precompilation', () => {
       }
 
       // Mismatched `target-directory` between cargo-metadata.json and binaries-metadata.json MUST fail closed!
-      const mismatchedTarget = await precompileNativeTestOnce({
-        cwd: store,
-        workspaceRoot: store,
-        workspaceDataDir: store,
-        cargoArgs: ['-p', 'cowshed-mismatched-target'],
-        fixtureCommand: 'true',
-        fixtureTimeoutMs: 60_000,
-        storeDir: store,
-        inherited,
-        cores: 4,
-        taskId: 'cowshed:mismatched-target',
-        env: {},
-        appendStderr: () => {},
-        readMemoryBytes: async () => 32 * GIB,
-        runCompileMeasured: async (_env, fixtureDir) => {
-          writeFileSync(
-            join(fixtureDir, 'cargo-metadata.json'),
-            JSON.stringify({ packages: [], workspace_root: store, target_directory: join(store, 'target-a') }),
-          );
-          writeFileSync(
-            join(fixtureDir, 'binaries-metadata.json'),
-            JSON.stringify({
-              'rust-build-meta': { 'target-directory': join(store, 'target-b') },
-              'rust-binaries': {},
-            }),
-          );
-          return { exitCode: 0, peakBytes: 2 * GIB };
-        },
-      });
+      const mismatchedTarget = await tracker.track(
+        precompileNativeTestOnce({
+          cwd: store,
+          workspaceRoot: store,
+          workspaceDataDir: store,
+          cargoArgs: ['-p', 'cowshed-mismatched-target'],
+          fixtureCommand: 'true',
+          fixtureTimeoutMs: 60_000,
+          storeDir: store,
+          inherited,
+          cores: 4,
+          taskId: 'cowshed:mismatched-target',
+          env: {},
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          runCompileMeasured: async (_env, fixtureDir) => {
+            writeFileSync(
+              join(fixtureDir, 'cargo-metadata.json'),
+              JSON.stringify({ packages: [], workspace_root: store, target_directory: join(store, 'target-a') }),
+            );
+            writeFileSync(
+              join(fixtureDir, 'binaries-metadata.json'),
+              JSON.stringify({
+                'rust-build-meta': { 'target-directory': join(store, 'target-b') },
+                'rust-binaries': {},
+              }),
+            );
+            return { exitCode: 0, peakBytes: 2 * GIB };
+          },
+        }),
+      );
       expect(mismatchedTarget.kind).toBe('failed');
       if (mismatchedTarget.kind === 'failed') {
         expect(mismatchedTarget.exitCode).not.toBe(0);
@@ -388,43 +395,45 @@ describe('native-fixture-compile singleflight precompilation', () => {
         profile: 'debug',
         toolchain: `|||${process.platform}-${process.arch}`,
       });
-      const escapedSymlink = await precompileNativeTestOnce({
-        cwd: store,
-        workspaceRoot: store,
-        workspaceDataDir: store,
-        cargoArgs: ['-p', 'cowshed-escaped-symlink'],
-        fixtureCommand: 'true',
-        fixtureTimeoutMs: 60_000,
-        storeDir: store,
-        inherited,
-        cores: 4,
-        taskId: 'cowshed:escaped-symlink',
-        env: {},
-        appendStderr: () => {},
-        readMemoryBytes: async () => 32 * GIB,
-        runCompileMeasured: async (_env, fixtureDir) => {
-          const fakeTarget = join(store, 'target-escaped');
-          const outsideDir = join(store, 'outside-secret');
-          mkdirSync(fakeTarget, { recursive: true });
-          mkdirSync(outsideDir, { recursive: true });
-          writeFileSync(join(outsideDir, 'evil-bin'), 'ELF');
-          symlinkSync(outsideDir, join(fakeTarget, 'debug'));
-          writeFileSync(
-            join(fixtureDir, 'cargo-metadata.json'),
-            JSON.stringify({ packages: [], workspace_root: store, target_directory: fakeTarget }),
-          );
-          writeFileSync(
-            join(fixtureDir, 'binaries-metadata.json'),
-            JSON.stringify({
-              'rust-build-meta': { 'target-directory': fakeTarget },
-              'rust-binaries': {
-                'pkg::escaped': { 'binary-id': 'pkg::escaped', 'binary-path': join(fakeTarget, 'debug', 'evil-bin') },
-              },
-            }),
-          );
-          return { exitCode: 0, peakBytes: 2 * GIB };
-        },
-      });
+      const escapedSymlink = await tracker.track(
+        precompileNativeTestOnce({
+          cwd: store,
+          workspaceRoot: store,
+          workspaceDataDir: store,
+          cargoArgs: ['-p', 'cowshed-escaped-symlink'],
+          fixtureCommand: 'true',
+          fixtureTimeoutMs: 60_000,
+          storeDir: store,
+          inherited,
+          cores: 4,
+          taskId: 'cowshed:escaped-symlink',
+          env: {},
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          runCompileMeasured: async (_env, fixtureDir) => {
+            const fakeTarget = join(store, 'target-escaped');
+            const outsideDir = join(store, 'outside-secret');
+            mkdirSync(fakeTarget, { recursive: true });
+            mkdirSync(outsideDir, { recursive: true });
+            writeFileSync(join(outsideDir, 'evil-bin'), 'ELF');
+            symlinkSync(outsideDir, join(fakeTarget, 'debug'));
+            writeFileSync(
+              join(fixtureDir, 'cargo-metadata.json'),
+              JSON.stringify({ packages: [], workspace_root: store, target_directory: fakeTarget }),
+            );
+            writeFileSync(
+              join(fixtureDir, 'binaries-metadata.json'),
+              JSON.stringify({
+                'rust-build-meta': { 'target-directory': fakeTarget },
+                'rust-binaries': {
+                  'pkg::escaped': { 'binary-id': 'pkg::escaped', 'binary-path': join(fakeTarget, 'debug', 'evil-bin') },
+                },
+              }),
+            );
+            return { exitCode: 0, peakBytes: 2 * GIB };
+          },
+        }),
+      );
       expect(escapedSymlink.kind).toBe('failed');
       if (escapedSymlink.kind === 'failed') {
         expect(escapedSymlink.exitCode).not.toBe(0);
@@ -438,144 +447,147 @@ describe('native-fixture-compile singleflight precompilation', () => {
 
       // Private `layout.toml` split mode: promoted `non-test-binaries` live inside `<flight>/final` (`target-dir`)
       // while test `rust-binaries` live inside `build-dir` (`cargo-metadata.json`'s `build_directory`).
-      const splitOk = await precompileNativeTestOnce({
-        cwd: store,
-        workspaceRoot: store,
-        workspaceDataDir: store,
-        cargoArgs: ['-p', 'cowshed-layout-split-ok'],
-        fixtureCommand: 'true',
-        fixtureTimeoutMs: 60_000,
-        storeDir: store,
-        inherited,
-        cores: 4,
-        taskId: 'cowshed:layout-split-ok',
-        env: {},
-        appendStderr: () => {},
-        readMemoryBytes: async () => 32 * GIB,
-        runCompileMeasured: async (_env, fixtureDir) => {
-          const finalDir = join(fixtureDir, 'final');
-          const sharedBuildDir = join(store, 'shared-build-dir');
-          mkdirSync(join(finalDir, 'debug'), { recursive: true });
-          mkdirSync(join(sharedBuildDir, 'debug', 'deps'), { recursive: true });
-          const promotedBin = join(finalDir, 'debug', 'tool-bin');
-          const testBin = join(sharedBuildDir, 'debug', 'deps', 'beta-test');
-          writeFileSync(promotedBin, 'ELF');
-          writeFileSync(testBin, 'ELF');
-          writeFileSync(
-            join(fixtureDir, 'layout.toml'),
-            `[build]\nbuild-dir = ${JSON.stringify(sharedBuildDir)}\ntarget-dir = ${JSON.stringify(finalDir)}\n`,
-          );
-          writeFileSync(
-            join(fixtureDir, 'cargo-metadata.json'),
-            JSON.stringify({
-              packages: [],
-              workspace_root: store,
-              target_directory: finalDir,
-              build_directory: sharedBuildDir,
-            }),
-          );
-          writeFileSync(
-            join(fixtureDir, 'binaries-metadata.json'),
-            JSON.stringify({
-              'rust-build-meta': {
-                'target-directory': finalDir,
-                'non-test-binaries': {
-                  pkg: [{ name: 'tool-bin', kind: 'bin', path: promotedBin }],
+      const splitOk = await tracker.track(
+        precompileNativeTestOnce({
+          cwd: store,
+          workspaceRoot: store,
+          workspaceDataDir: store,
+          cargoArgs: ['-p', 'cowshed-layout-split-ok'],
+          fixtureCommand: 'true',
+          fixtureTimeoutMs: 60_000,
+          storeDir: store,
+          inherited,
+          cores: 4,
+          taskId: 'cowshed:layout-split-ok',
+          env: {},
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          runCompileMeasured: async (_env, fixtureDir) => {
+            const finalDir = join(fixtureDir, 'final');
+            const sharedBuildDir = join(store, 'shared-build-dir');
+            mkdirSync(join(finalDir, 'debug'), { recursive: true });
+            mkdirSync(join(sharedBuildDir, 'debug', 'deps'), { recursive: true });
+            const promotedBin = join(finalDir, 'debug', 'tool-bin');
+            const testBin = join(sharedBuildDir, 'debug', 'deps', 'beta-test');
+            writeFileSync(promotedBin, 'ELF');
+            writeFileSync(testBin, 'ELF');
+            writeFileSync(
+              join(fixtureDir, 'layout.toml'),
+              `[build]\nbuild-dir = ${JSON.stringify(sharedBuildDir)}\ntarget-dir = ${JSON.stringify(finalDir)}\n`,
+            );
+            writeFileSync(
+              join(fixtureDir, 'cargo-metadata.json'),
+              JSON.stringify({
+                packages: [],
+                workspace_root: store,
+                target_directory: finalDir,
+                build_directory: sharedBuildDir,
+              }),
+            );
+            writeFileSync(
+              join(fixtureDir, 'binaries-metadata.json'),
+              JSON.stringify({
+                'rust-build-meta': {
+                  'target-directory': finalDir,
+                  'non-test-binaries': {
+                    pkg: [{ name: 'tool-bin', kind: 'bin', path: promotedBin }],
+                  },
                 },
-              },
-              'rust-binaries': {
-                'pkg::beta': { 'binary-id': 'pkg::beta', 'binary-path': testBin },
-              },
-            }),
-          );
-          return { exitCode: 0, peakBytes: 2 * GIB };
-        },
-      });
+                'rust-binaries': {
+                  'pkg::beta': { 'binary-id': 'pkg::beta', 'binary-path': testBin },
+                },
+              }),
+            );
+            return { exitCode: 0, peakBytes: 2 * GIB };
+          },
+        }),
+      );
       expect(splitOk.kind).toBe('compiled');
-      if (splitOk.kind === 'compiled') {
-        await splitOk.releaseArtifacts();
-      }
 
       // Mismatched `layout.toml` `build-dir` vs `cargo-metadata.json` `build_directory` MUST fail closed!
-      const splitMismatch = await precompileNativeTestOnce({
-        cwd: store,
-        workspaceRoot: store,
-        workspaceDataDir: store,
-        cargoArgs: ['-p', 'cowshed-layout-split-mismatch'],
-        fixtureCommand: 'true',
-        fixtureTimeoutMs: 60_000,
-        storeDir: store,
-        inherited,
-        cores: 4,
-        taskId: 'cowshed:layout-split-mismatch',
-        env: {},
-        appendStderr: () => {},
-        readMemoryBytes: async () => 32 * GIB,
-        runCompileMeasured: async (_env, fixtureDir) => {
-          const finalDir = join(fixtureDir, 'final');
-          const buildDirA = join(store, 'build-a');
-          const buildDirB = join(store, 'build-b');
-          mkdirSync(finalDir, { recursive: true });
-          mkdirSync(buildDirA, { recursive: true });
-          mkdirSync(buildDirB, { recursive: true });
-          writeFileSync(
-            join(fixtureDir, 'layout.toml'),
-            `[build]\nbuild-dir = ${JSON.stringify(buildDirA)}\ntarget-dir = ${JSON.stringify(finalDir)}\n`,
-          );
-          writeFileSync(
-            join(fixtureDir, 'cargo-metadata.json'),
-            JSON.stringify({
-              packages: [],
-              workspace_root: store,
-              target_directory: finalDir,
-              build_directory: buildDirB,
-            }),
-          );
-          writeFileSync(
-            join(fixtureDir, 'binaries-metadata.json'),
-            JSON.stringify({
-              'rust-build-meta': { 'target-directory': finalDir },
-              'rust-binaries': {},
-            }),
-          );
-          return { exitCode: 0, peakBytes: 2 * GIB };
-        },
-      });
+      const splitMismatch = await tracker.track(
+        precompileNativeTestOnce({
+          cwd: store,
+          workspaceRoot: store,
+          workspaceDataDir: store,
+          cargoArgs: ['-p', 'cowshed-layout-split-mismatch'],
+          fixtureCommand: 'true',
+          fixtureTimeoutMs: 60_000,
+          storeDir: store,
+          inherited,
+          cores: 4,
+          taskId: 'cowshed:layout-split-mismatch',
+          env: {},
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          runCompileMeasured: async (_env, fixtureDir) => {
+            const finalDir = join(fixtureDir, 'final');
+            const buildDirA = join(store, 'build-a');
+            const buildDirB = join(store, 'build-b');
+            mkdirSync(finalDir, { recursive: true });
+            mkdirSync(buildDirA, { recursive: true });
+            mkdirSync(buildDirB, { recursive: true });
+            writeFileSync(
+              join(fixtureDir, 'layout.toml'),
+              `[build]\nbuild-dir = ${JSON.stringify(buildDirA)}\ntarget-dir = ${JSON.stringify(finalDir)}\n`,
+            );
+            writeFileSync(
+              join(fixtureDir, 'cargo-metadata.json'),
+              JSON.stringify({
+                packages: [],
+                workspace_root: store,
+                target_directory: finalDir,
+                build_directory: buildDirB,
+              }),
+            );
+            writeFileSync(
+              join(fixtureDir, 'binaries-metadata.json'),
+              JSON.stringify({
+                'rust-build-meta': { 'target-directory': finalDir },
+                'rust-binaries': {},
+              }),
+            );
+            return { exitCode: 0, peakBytes: 2 * GIB };
+          },
+        }),
+      );
       expect(splitMismatch.kind).toBe('failed');
       if (splitMismatch.kind === 'failed') {
         expect(splitMismatch.error).toContain('layout.toml build-dir');
       }
 
       // Private `layout.toml` missing `build-dir` MUST fail closed!
-      const missingBuildDir = await precompileNativeTestOnce({
-        cwd: store,
-        workspaceRoot: store,
-        workspaceDataDir: store,
-        cargoArgs: ['-p', 'cowshed-layout-missing-build-dir'],
-        fixtureCommand: 'true',
-        fixtureTimeoutMs: 60_000,
-        storeDir: store,
-        inherited,
-        cores: 4,
-        taskId: 'cowshed:layout-missing-build-dir',
-        env: {},
-        appendStderr: () => {},
-        readMemoryBytes: async () => 32 * GIB,
-        runCompileMeasured: async (_env, fixtureDir) => {
-          const finalDir = join(fixtureDir, 'final');
-          mkdirSync(finalDir, { recursive: true });
-          writeFileSync(join(fixtureDir, 'layout.toml'), `[build]\ntarget-dir = ${JSON.stringify(finalDir)}\n`);
-          writeFileSync(
-            join(fixtureDir, 'cargo-metadata.json'),
-            JSON.stringify({ packages: [], workspace_root: store, target_directory: finalDir }),
-          );
-          writeFileSync(
-            join(fixtureDir, 'binaries-metadata.json'),
-            JSON.stringify({ 'rust-build-meta': { 'target-directory': finalDir }, 'rust-binaries': {} }),
-          );
-          return { exitCode: 0, peakBytes: 2 * GIB };
-        },
-      });
+      const missingBuildDir = await tracker.track(
+        precompileNativeTestOnce({
+          cwd: store,
+          workspaceRoot: store,
+          workspaceDataDir: store,
+          cargoArgs: ['-p', 'cowshed-layout-missing-build-dir'],
+          fixtureCommand: 'true',
+          fixtureTimeoutMs: 60_000,
+          storeDir: store,
+          inherited,
+          cores: 4,
+          taskId: 'cowshed:layout-missing-build-dir',
+          env: {},
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          runCompileMeasured: async (_env, fixtureDir) => {
+            const finalDir = join(fixtureDir, 'final');
+            mkdirSync(finalDir, { recursive: true });
+            writeFileSync(join(fixtureDir, 'layout.toml'), `[build]\ntarget-dir = ${JSON.stringify(finalDir)}\n`);
+            writeFileSync(
+              join(fixtureDir, 'cargo-metadata.json'),
+              JSON.stringify({ packages: [], workspace_root: store, target_directory: finalDir }),
+            );
+            writeFileSync(
+              join(fixtureDir, 'binaries-metadata.json'),
+              JSON.stringify({ 'rust-build-meta': { 'target-directory': finalDir }, 'rust-binaries': {} }),
+            );
+            return { exitCode: 0, peakBytes: 2 * GIB };
+          },
+        }),
+      );
       expect(missingBuildDir.kind).toBe('failed');
       if (missingBuildDir.kind === 'failed') {
         expect(missingBuildDir.exitCode).not.toBe(0);
@@ -583,45 +595,47 @@ describe('native-fixture-compile singleflight precompilation', () => {
       }
 
       // Symlink alias followed by `..` pointing to two distinct files MUST be rejected before lexical collapse!
-      const aliasDotDot = await precompileNativeTestOnce({
-        cwd: store,
-        workspaceRoot: store,
-        workspaceDataDir: store,
-        cargoArgs: ['-p', 'cowshed-alias-dotdot'],
-        fixtureCommand: 'true',
-        fixtureTimeoutMs: 60_000,
-        storeDir: store,
-        inherited,
-        cores: 4,
-        taskId: 'cowshed:alias-dotdot',
-        env: {},
-        appendStderr: () => {},
-        readMemoryBytes: async () => 32 * GIB,
-        runCompileMeasured: async (_env, fixtureDir) => {
-          const fakeTarget = join(store, 'target-alias-dotdot');
-          const outsideParent = join(store, 'outside-parent');
-          const outsideSub = join(outsideParent, 'sub');
-          mkdirSync(fakeTarget, { recursive: true });
-          mkdirSync(outsideSub, { recursive: true });
-          writeFileSync(join(fakeTarget, 'other'), 'LEXICAL-INSIDE');
-          writeFileSync(join(outsideParent, 'other'), 'OS-OUTSIDE');
-          symlinkSync(outsideSub, join(fakeTarget, 'alias'));
-          writeFileSync(
-            join(fixtureDir, 'cargo-metadata.json'),
-            JSON.stringify({ packages: [], workspace_root: store, target_directory: fakeTarget }),
-          );
-          writeFileSync(
-            join(fixtureDir, 'binaries-metadata.json'),
-            JSON.stringify({
-              'rust-build-meta': { 'target-directory': fakeTarget },
-              'rust-binaries': {
-                'pkg::alias': { 'binary-id': 'pkg::alias', 'binary-path': `${fakeTarget}/alias/../other` },
-              },
-            }),
-          );
-          return { exitCode: 0, peakBytes: 2 * GIB };
-        },
-      });
+      const aliasDotDot = await tracker.track(
+        precompileNativeTestOnce({
+          cwd: store,
+          workspaceRoot: store,
+          workspaceDataDir: store,
+          cargoArgs: ['-p', 'cowshed-alias-dotdot'],
+          fixtureCommand: 'true',
+          fixtureTimeoutMs: 60_000,
+          storeDir: store,
+          inherited,
+          cores: 4,
+          taskId: 'cowshed:alias-dotdot',
+          env: {},
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          runCompileMeasured: async (_env, fixtureDir) => {
+            const fakeTarget = join(store, 'target-alias-dotdot');
+            const outsideParent = join(store, 'outside-parent');
+            const outsideSub = join(outsideParent, 'sub');
+            mkdirSync(fakeTarget, { recursive: true });
+            mkdirSync(outsideSub, { recursive: true });
+            writeFileSync(join(fakeTarget, 'other'), 'LEXICAL-INSIDE');
+            writeFileSync(join(outsideParent, 'other'), 'OS-OUTSIDE');
+            symlinkSync(outsideSub, join(fakeTarget, 'alias'));
+            writeFileSync(
+              join(fixtureDir, 'cargo-metadata.json'),
+              JSON.stringify({ packages: [], workspace_root: store, target_directory: fakeTarget }),
+            );
+            writeFileSync(
+              join(fixtureDir, 'binaries-metadata.json'),
+              JSON.stringify({
+                'rust-build-meta': { 'target-directory': fakeTarget },
+                'rust-binaries': {
+                  'pkg::alias': { 'binary-id': 'pkg::alias', 'binary-path': `${fakeTarget}/alias/../other` },
+                },
+              }),
+            );
+            return { exitCode: 0, peakBytes: 2 * GIB };
+          },
+        }),
+      );
       expect(aliasDotDot.kind).toBe('failed');
       if (aliasDotDot.kind === 'failed') {
         expect(aliasDotDot.exitCode).not.toBe(0);
@@ -640,41 +654,41 @@ describe('native-fixture-compile singleflight precompilation', () => {
     if (!made.ok) return;
     const inherited = readInheritedCpuPool(made.pool.environment);
     if (inherited === null) throw new Error('expected inherited pool');
+    const tracker = createFlightTestTracker();
     try {
       let compiles = 0;
       const leaderEntered = Promise.withResolvers<void>();
       const releaseLeader = Promise.withResolvers<void>();
+      tracker.registerLatch(() => releaseLeader.resolve());
 
       const runOne = (shard: number) =>
-        precompileNativeTestOnce({
-          cwd: store,
-          workspaceRoot: store,
-          workspaceDataDir: store,
-          cargoArgs: ['-p', 'cowshed-broken'],
-          fixtureCommand: 'false',
-          fixtureTimeoutMs: 60_000,
-          storeDir: store,
-          inherited,
-          cores: 4,
-          taskId: `cowshed:shard${shard}`,
-          env: {},
-          appendStderr: () => {},
-          readMemoryBytes: async () => 32 * GIB,
-          runCompile: async () => {
-            compiles += 1;
-            leaderEntered.resolve();
-            await releaseLeader.promise;
-            return 101;
-          },
-        });
+        tracker.track(
+          precompileNativeTestOnce({
+            cwd: store,
+            workspaceRoot: store,
+            workspaceDataDir: store,
+            cargoArgs: ['-p', 'cowshed-broken'],
+            fixtureCommand: 'false',
+            fixtureTimeoutMs: 60_000,
+            storeDir: store,
+            inherited,
+            cores: 4,
+            taskId: `cowshed:shard${shard}`,
+            env: {},
+            withdrawn: tracker.signal,
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            runCompile: async () => {
+              compiles += 1;
+              leaderEntered.resolve();
+              await releaseLeader.promise;
+              return 101;
+            },
+          }),
+        );
 
       const first = runOne(1);
-      await Promise.race([
-        leaderEntered.promise,
-        first.then((o) => {
-          throw new Error(`first failing flight settled before entering leader compile: ${JSON.stringify(o)}`);
-        }),
-      ]);
+      await tracker.awaitEntered(leaderEntered.promise, first, 'first failing flight');
       const second = runOne(2);
       releaseLeader.resolve();
       const [o1, o2] = await Promise.all([first, second]);
@@ -687,7 +701,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
       expect(late).toMatchObject({ kind: 'failed', exitCode: 101 });
       expect(compiles).toBe(1);
     } finally {
-      await made.pool.close();
+      await tracker.cleanup(made.pool);
       rmSync(store, { recursive: true, force: true });
     }
   });
@@ -1366,21 +1380,23 @@ describe('native-fixture-compile singleflight precompilation', () => {
         await outF1b.releaseArtifacts();
         // Synchronize deterministically on `closing === true`: a new request against `inherited1`
         // observes pool absence immediately while `close1` is still waiting on `outF1a`'s reader lease!
-        const probeAfterClose = await precompileNativeTestOnce({
-          cwd: store,
-          workspaceRoot: store,
-          workspaceDataDir: store,
-          cargoArgs: ['-p', 'cowshed-after-close-probe'],
-          fixtureCommand: 'true',
-          fixtureTimeoutMs: 60_000,
-          storeDir: store,
-          inherited: inherited1,
-          cores: 4,
-          taskId: 'cowshed:probe',
-          env: {},
-          appendStderr: () => {},
-          readMemoryBytes: async () => 32 * GIB,
-        });
+        const probeAfterClose = await trackPass1(
+          precompileNativeTestOnce({
+            cwd: store,
+            workspaceRoot: store,
+            workspaceDataDir: store,
+            cargoArgs: ['-p', 'cowshed-after-close-probe'],
+            fixtureCommand: 'true',
+            fixtureTimeoutMs: 60_000,
+            storeDir: store,
+            inherited: inherited1,
+            cores: 4,
+            taskId: 'cowshed:probe',
+            env: {},
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+          }),
+        );
         expect(probeAfterClose.kind === 'failed' || probeAfterClose.kind === 'absent').toBe(true);
         expect(close1Settled).toBe(false);
 
@@ -1689,35 +1705,69 @@ describe('native-fixture-compile singleflight precompilation', () => {
       });
       expect(leaderRefusedBeforeStartErr.message).toContain('pre-refused leader settled before entering compile');
 
+      const negativeUnexpectedPassErr = await runWithSafeTeardown(async ({ inherited, tracker }) => {
+        // Negative validation case routed through `tracker.track(...)` that unexpectedly returns
+        // `'compiled'` (acquiring a live reader lease): asserting `failed` throws immediately and
+        // `tracker.cleanup(pool)` MUST release that reader before `pool.close()` without hanging!
+        const out = await tracker.track(
+          precompileNativeTestOnce({
+            cwd: store,
+            workspaceRoot: store,
+            workspaceDataDir: store,
+            cargoArgs: ['-p', 'cowshed-negative-unexpected-pass'],
+            fixtureCommand: 'true',
+            fixtureTimeoutMs: 60_000,
+            storeDir: store,
+            inherited,
+            cores: 4,
+            taskId: 'cowshed:negative-unexpected-pass',
+            env: {},
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            runCompileMeasured: async (_env, fixtureDir) => {
+              writeBundle(fixtureDir);
+              return { exitCode: 0, peakBytes: 1 * GIB };
+            },
+          }),
+        );
+        if (out.kind !== 'failed') {
+          throw new Error(`injected-negative-unexpected-pass:${out.kind}`);
+        }
+      });
+      expect(negativeUnexpectedPassErr.message).toBe('injected-negative-unexpected-pass:compiled');
+
       // 3) Contrast: explicit `AbortSignal` withdrawal MUST cancel cleanly instead of succeeding!
       const made3 = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
       expect(made3.ok).toBe(true);
       if (!made3.ok) return;
       const inherited3 = readInheritedCpuPool(made3.pool.environment);
       if (inherited3 === null) throw new Error('expected inherited pool');
+      const tracker3 = createFlightTestTracker();
       try {
         const withdraw = new AbortController();
         withdraw.abort();
-        const withdrawnOutcome = await precompileNativeTestOnce({
-          cwd: store,
-          workspaceRoot: store,
-          workspaceDataDir: store,
-          cargoArgs: ['-p', 'cowshed-withdrawn-contrast'],
-          fixtureCommand: 'true',
-          fixtureTimeoutMs: 60_000,
-          storeDir: store,
-          inherited: inherited3,
-          cores: 4,
-          taskId: 'cowshed:withdrawn',
-          env: {},
-          withdrawn: withdraw.signal,
-          appendStderr: () => {},
-          readMemoryBytes: async () => 32 * GIB,
-          runCompileMeasured: async () => ({ exitCode: 0, peakBytes: 2 * GIB }),
-        });
+        const withdrawnOutcome = await tracker3.track(
+          precompileNativeTestOnce({
+            cwd: store,
+            workspaceRoot: store,
+            workspaceDataDir: store,
+            cargoArgs: ['-p', 'cowshed-withdrawn-contrast'],
+            fixtureCommand: 'true',
+            fixtureTimeoutMs: 60_000,
+            storeDir: store,
+            inherited: inherited3,
+            cores: 4,
+            taskId: 'cowshed:withdrawn',
+            env: {},
+            withdrawn: withdraw.signal,
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            runCompileMeasured: async () => ({ exitCode: 0, peakBytes: 2 * GIB }),
+          }),
+        );
         expect(withdrawnOutcome.kind).toBe('failed');
       } finally {
-        await made3.pool.close();
+        await tracker3.cleanup(made3.pool);
       }
       expect(existsSync(dirname(inherited3.socket))).toBe(false);
 
@@ -1748,27 +1798,30 @@ describe('native-fixture-compile singleflight precompilation', () => {
         });
       });
       await new Promise<void>((done) => spoofServer.listen(spoofSocket, done));
+      const spoofTracker = createFlightTestTracker();
       try {
-        const spoofOut = await precompileNativeTestOnce({
-          cwd: store,
-          workspaceRoot: store,
-          workspaceDataDir: store,
-          cargoArgs: ['-p', 'cowshed-spoof'],
-          fixtureCommand: 'false',
-          fixtureTimeoutMs: 60_000,
-          storeDir: store,
-          inherited: { socket: spoofSocket, tokens: 4 },
-          cores: 4,
-          taskId: 'cowshed:spoof',
-          env: {},
-          appendStderr: () => {},
-          readMemoryBytes: async () => 32 * GIB,
-          runCompileMeasured: async () => ({ exitCode: 42, peakBytes: 1 * GIB }),
-        });
+        const spoofOut = await spoofTracker.track(
+          precompileNativeTestOnce({
+            cwd: store,
+            workspaceRoot: store,
+            workspaceDataDir: store,
+            cargoArgs: ['-p', 'cowshed-spoof'],
+            fixtureCommand: 'false',
+            fixtureTimeoutMs: 60_000,
+            storeDir: store,
+            inherited: { socket: spoofSocket, tokens: 4 },
+            cores: 4,
+            taskId: 'cowshed:spoof',
+            env: {},
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            runCompileMeasured: async () => ({ exitCode: 42, peakBytes: 1 * GIB }),
+          }),
+        );
         expect(spoofOut.kind).toBe('failed');
         expect(readFileSync(join(victimDir, 'keep.txt'), 'utf8')).toBe('precious-data\n');
       } finally {
-        await new Promise<void>((done) => spoofServer.close(() => done()));
+        await spoofTracker.cleanup({ close: () => new Promise<void>((done) => spoofServer.close(() => done())) });
         rmSync(spoofSockDir, { recursive: true, force: true });
       }
 
@@ -2818,6 +2871,179 @@ describe('native-fixture-compile singleflight precompilation', () => {
         );
         expect(cleanResult.success).toBe(true);
         expect(killCalls).toEqual([]);
+
+        // (4) `parseWaiterKillAfterMs` honors values > 30_000ms verbatim (no arbitrary 30s cap!).
+        expect(parseWaiterKillAfterMs('45000')).toBe(45_000);
+        expect(parseWaiterKillAfterMs('120000')).toBe(120_000);
+        expect(parseWaiterKillAfterMs('0')).toBe(0);
+        expect(parseWaiterKillAfterMs(undefined)).toBe(2_000);
+        expect(parseWaiterKillAfterMs('-5')).toBe(2_000);
+        expect(parseWaiterKillAfterMs('not-a-number')).toBe(2_000);
+
+        // (5) Independently SIGTERM-killed guarded child (NOT executor cancellation): `peak-waiter`
+        //     MUST remove its exact installed SIGTERM handler and re-raise SIGTERM so the parent
+        //     observes `signal: 'SIGTERM'` (not a numeric exit code)!
+        const selfSigtermRes = await runMeasuredCompile({
+          label: 'serial-cancel:child-self-sigterm',
+          workload: 'rust-precompile',
+          demandJobs: 2,
+          cwd: root,
+          env: { PATH: process.env.PATH },
+          inherited,
+          lockIds: ['cargo:child-self-sigterm-lock'],
+          verdictDirectory: join(root, 'verdict-self-sigterm'),
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          spawnTarget: () => ({
+            file: '/bin/sh',
+            args: ['-c', 'kill -TERM $$'],
+          }),
+        });
+        expect(selfSigtermRes.ok).toBe(false);
+        expect(selfSigtermRes.signal).toBe('SIGTERM');
+
+        // (6) Waiter exits WITHOUT a positive `ownerRetired` report (killed with SIGKILL) while a
+        //     detached descendant STILL keeps `stderr` open: `runMeasuredCompile` MUST observe
+        //     `exit` independently of stdio `close`, settle promptly with operational failure,
+        //     taint the lock (refusing a queued conflicting grant with `lock-tainted`), and send
+        //     ZERO post-exit signals to the dead waiter PID!
+        const orphanGateDir = await ownedSocketDirectory('orphan-stderr-', 'g.sock');
+        const orphanGateSock = join(orphanGateDir, 'g.sock');
+        const orphanReady = Promise.withResolvers<{ waiterPid: number; childPid: number; orphanPid: number }>();
+        const orphanServer = createServer((sock) => {
+          let obuf = '';
+          sock.on('data', (c) => {
+            obuf += c.toString('utf8');
+            const m = /WAITER:(\d+):CHILD:(\d+):ORPHAN:(\d+)/.exec(obuf);
+            if (m !== null) {
+              orphanReady.resolve({ waiterPid: Number(m[1]), childPid: Number(m[2]), orphanPid: Number(m[3]) });
+              sock.end();
+            }
+          });
+        });
+        await new Promise<void>((done) => orphanServer.listen(orphanGateSock, done));
+        let orphanPidToClean = 0;
+        let childPidToClean = 0;
+        let orphanCleaned = false;
+        let childCleaned = false;
+        const postExitAbort = new AbortController();
+        try {
+          const orphanNotify = join(root, 'notify-orphan.cjs');
+          writeFileSync(
+            orphanNotify,
+            [
+              `const { spawn } = require('node:child_process');`,
+              `const net = require('node:net');`,
+              // Spawn a detached sleeper inheriting stderr (fd 2) so stderr stays open even after `peak-waiter` dies!
+              `const orphan = spawn('/bin/sh', ['-c', 'sleep 30'], { detached: true, stdio: ['ignore', 'ignore', 2] });`,
+              `orphan.unref();`,
+              `const s = net.connect(${JSON.stringify(orphanGateSock)}, () => {`,
+              `  s.end('WAITER:' + process.env.WAITER_PID + ':CHILD:' + process.env.CHILD_PID + ':ORPHAN:' + orphan.pid + '\\n');`,
+              `});`,
+            ].join('\n'),
+          );
+          const orphanCompile = runMeasuredCompile({
+            label: 'serial-cancel:waiter-exit-open-stderr',
+            workload: 'rust-precompile',
+            demandJobs: 2,
+            cwd: root,
+            env: { PATH: process.env.PATH },
+            inherited,
+            lockIds: ['cargo:waiter-exit-open-stderr'],
+            verdictDirectory: join(root, 'verdict-orphan-stderr'),
+            withdrawn: postExitAbort.signal,
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            spawnTarget: () => ({
+              file: '/bin/sh',
+              args: [
+                '-c',
+                `WAITER_PID=$PPID CHILD_PID=$$ ${JSON.stringify(process.execPath)} ${JSON.stringify(orphanNotify)}; exec sleep 30`,
+              ],
+            }),
+          });
+          const { waiterPid, childPid, orphanPid } = await Promise.race([
+            orphanReady.promise,
+            orphanCompile.then((r) => {
+              throw new Error(`orphanCompile settled before orphan started: ${JSON.stringify(r)}`);
+            }),
+          ]);
+          orphanPidToClean = orphanPid;
+          childPidToClean = childPid;
+
+          // Queue a conflicting grant on the same Cargo lock BEFORE killing `peak-waiter`.
+          const conflictQueued = Promise.withResolvers<void>();
+          const conflictWaiter = holdLease(
+            inherited.socket,
+            {
+              op: 'cpu-pool',
+              version: 2,
+              want: 1,
+              task: 'conflict-orphan-stderr',
+              lockIds: ['cargo:waiter-exit-open-stderr'],
+            },
+            'conflict-orphan-stderr',
+            new CpuLeaseWait(),
+            () => conflictQueued.resolve(),
+          );
+          await Promise.race([
+            conflictQueued.promise,
+            conflictWaiter.then((g) => {
+              throw new Error(`conflictWaiter settled before queueing: ${JSON.stringify(g)}`);
+            }),
+          ]);
+
+          // Kill `peak-waiter` directly, THEN spy on `process.kill` to prove ZERO post-exit signals
+          // are ever sent to the dead `waiterPid`!
+          process.kill(waiterPid, 'SIGKILL');
+          const killSpy = spyOn(process, 'kill');
+          try {
+            // Must settle promptly on `exit` even though `orphanPid` still holds `stderr` open!
+            const orphanRes = await orphanCompile;
+            // Even aborting after exit must not signal the dead waiter PID.
+            postExitAbort.abort();
+            expect(orphanRes.ok).toBe(false);
+            expect(orphanRes.error ?? '').toContain('owner-guard waiter exited without confirming retirement');
+            const conflictRes = await conflictWaiter;
+            expect(conflictRes.granted).toBe(false);
+            if (!conflictRes.granted) {
+              expect(conflictRes.code).toBe('lock-tainted');
+            }
+            const signalsToWaiter = killSpy.mock.calls.filter(([pid]) => pid === waiterPid);
+            expect(signalsToWaiter).toEqual([]);
+          } finally {
+            killSpy.mockRestore();
+          }
+          try {
+            process.kill(-orphanPidToClean, 'SIGKILL');
+            orphanCleaned = true;
+          } catch {
+            orphanCleaned = true;
+          }
+          try {
+            process.kill(-childPidToClean, 'SIGKILL');
+            childCleaned = true;
+          } catch {
+            childCleaned = true;
+          }
+        } finally {
+          if (orphanPidToClean > 0 && !orphanCleaned) {
+            try {
+              process.kill(-orphanPidToClean, 'SIGKILL');
+            } catch {
+              // Already dead.
+            }
+          }
+          if (childPidToClean > 0 && !childCleaned) {
+            try {
+              process.kill(-childPidToClean, 'SIGKILL');
+            } catch {
+              // Already dead.
+            }
+          }
+          await new Promise<void>((done) => orphanServer.close(() => done()));
+          rmSync(orphanGateDir, { recursive: true, force: true });
+        }
       } finally {
         releaseAttach.resolve();
         for (const s of proxySockets) s.destroy();

@@ -940,7 +940,8 @@ async function runWithWaiterAndSubtree(
     });
   }
 
-  let settled = false;
+  let waiterExited = false;
+  let stdioClosed = false;
   let timedOut = false;
   let cancelled = false;
   let retireError: string | null = null;
@@ -949,16 +950,28 @@ async function runWithWaiterAndSubtree(
   let timeoutHandle: NodeJS.Timeout | undefined;
   let termination: Promise<void> | null = null;
 
+  const flushStdout = (): void => {
+    if (target.onStdoutLine !== undefined && stdoutBuffer.length > 0) {
+      target.onStdoutLine(stdoutBuffer);
+      stdoutBuffer = '';
+    }
+  };
+
   let resolveExit!: (status: { code: number | null; signal: NodeJS.Signals | null }) => void;
   const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((done) => {
     resolveExit = done;
+  });
+  let resolveClosed!: () => void;
+  const closed = new Promise<void>((done) => {
+    resolveClosed = done;
   });
 
   const terminateTree = (): Promise<void> => {
     if (termination !== null) return termination;
     termination = (async (): Promise<void> => {
       const waiterPid = child.pid;
-      if (waiterPid !== undefined && requireOwnerGuard && waiterReport !== null) {
+      if (waiterExited || waiterPid === undefined) return;
+      if (requireOwnerGuard && waiterReport !== null) {
         // Signal `peak-waiter` directly: it serializes cancellation with launch (preventing
         // spawn if still attaching, or escalating `SIGTERM -> killAfterMs -> SIGKILL` and
         // running `retireOwnedSubtree()` if already spawned) without guessing a PID-report timeout.
@@ -968,7 +981,7 @@ async function runWithWaiterAndSubtree(
           // Waiter already exited.
         }
         const waiterBudgetMs = Math.max(killAfterMs, 0) + 5_000;
-        if (!settled) {
+        if (!waiterExited) {
           let graceTimer: NodeJS.Timeout | undefined;
           await Promise.race([
             exited,
@@ -979,9 +992,10 @@ async function runWithWaiterAndSubtree(
           ]);
           clearTimeout(graceTimer);
         }
-        // Only if `peak-waiter` itself failed to acknowledge and exit within the escalation
-        // grace: force-kill the waiter (missing guard acknowledgement taints locks in `cpu-pool`).
-        if (!settled) {
+        // Only if `peak-waiter` itself failed to exit within the escalation grace (never
+        // signalling an already-reaped waiter PID): force-kill the waiter so missing guard
+        // acknowledgement taints locks in `cpu-pool`.
+        if (!waiterExited) {
           retireError ??= 'owner-guard waiter did not exit after cancellation';
           try {
             process.kill(waiterPid, 'SIGKILL');
@@ -991,13 +1005,13 @@ async function runWithWaiterAndSubtree(
         }
         return;
       }
-      if (waiterPid !== undefined && process.platform !== 'win32') {
+      if (process.platform !== 'win32') {
         try {
           signalProcessGroup(waiterPid, 'SIGTERM');
         } catch {
           // Process group already exited.
         }
-        if (!settled && killAfterMs > 0) {
+        if (!waiterExited && killAfterMs > 0) {
           let graceTimer: NodeJS.Timeout | undefined;
           await Promise.race([
             exited,
@@ -1018,7 +1032,7 @@ async function runWithWaiterAndSubtree(
         } catch (error) {
           retireError ??= `failed to kill compile process group ${waiterPid}: ${error instanceof Error ? error.message : String(error)}`;
         }
-      } else if (waiterPid !== undefined) {
+      } else {
         try {
           child.kill('SIGKILL');
         } catch {
@@ -1031,7 +1045,7 @@ async function runWithWaiterAndSubtree(
 
   if (timeoutMs !== undefined && timeoutMs > 0) {
     timeoutHandle = setTimeout(() => {
-      if (settled) return;
+      if (waiterExited) return;
       timedOut = true;
       appendStderr(`cowshed: compile timed out after ${timeoutMs}ms; terminating process tree\n`);
       void terminateTree();
@@ -1040,7 +1054,7 @@ async function runWithWaiterAndSubtree(
   }
 
   const onCancel = (): void => {
-    if (settled) return;
+    if (waiterExited) return;
     cancelled = true;
     appendStderr('cowshed: compile cancelled; terminating process tree\n');
     void terminateTree();
@@ -1056,24 +1070,38 @@ async function runWithWaiterAndSubtree(
   child.once('error', (error: NodeJS.ErrnoException) => {
     spawnErrorCode = error.code;
     spawnErrorMessage = error.message;
-    if (!settled) {
-      settled = true;
+    if (!waiterExited) {
+      waiterExited = true;
       resolveExit({ code: 1, signal: null });
+    }
+    if (!stdioClosed) {
+      stdioClosed = true;
+      resolveClosed();
     }
   });
 
-  child.once('close', (code, signal) => {
-    if (target.onStdoutLine !== undefined && stdoutBuffer.length > 0) {
-      target.onStdoutLine(stdoutBuffer);
-      stdoutBuffer = '';
-    }
-    if (!settled) {
-      settled = true;
+  // Observe process `exit` independently of stdio `close`: a surviving detached descendant keeping
+  // `stderr` open MUST NOT block waiter exit detection, supervisor retirement, or lock tainting!
+  child.once('exit', (code, signal) => {
+    if (!waiterExited) {
+      waiterExited = true;
       resolveExit({ code, signal });
     }
   });
 
-  // Always await real child reap + full termination before proceeding to subtree retirement.
+  child.once('close', (code, signal) => {
+    flushStdout();
+    if (!waiterExited) {
+      waiterExited = true;
+      resolveExit({ code, signal });
+    }
+    if (!stdioClosed) {
+      stdioClosed = true;
+      resolveClosed();
+    }
+  });
+
+  // Always await real child `exit` + any in-flight termination before proceeding to retirement.
   const status = await exited;
   clearTimeout(timeoutHandle);
   cancelSignal?.removeEventListener('abort', onCancel);
@@ -1081,7 +1109,8 @@ async function runWithWaiterAndSubtree(
     await termination;
   }
 
-  // Always verify owned-subtree retirement (or process-group emptiness) BEFORE returning/releasing grants!
+  let waiterRetiredOk = false;
+  // Always verify owned-subtree retirement BEFORE returning/releasing grants!
   if (owner !== null && admissionPromise !== null) {
     const admitted = await admissionPromise;
     if (admitted.kind === 'admitted') {
@@ -1094,6 +1123,8 @@ async function runWithWaiterAndSubtree(
         const msg = `supervisor refused compile subtree retirement (${retired.reason})`;
         retireError ??= msg;
         appendStderr(`cowshed: ${msg}\n`);
+      } else {
+        waiterRetiredOk = true;
       }
     } else if (admitted.kind === 'refused') {
       const msg = `supervisor refused compile subtree admission (${admitted.reason})`;
@@ -1116,6 +1147,8 @@ async function runWithWaiterAndSubtree(
     } else if (!waiterRetired.ok) {
       retireError ??= waiterRetired.reason;
       appendStderr(`cowshed: ${waiterRetired.reason}\n`);
+    } else {
+      waiterRetiredOk = true;
     }
   } else if ((timedOut || cancelled) && child.pid !== undefined && process.platform !== 'win32') {
     try {
@@ -1139,6 +1172,19 @@ async function runWithWaiterAndSubtree(
     if (waiterRetireErr !== null) {
       retireError ??= waiterRetireErr;
       appendStderr(`cowshed: ${waiterRetireErr}\n`);
+    }
+  }
+
+  // Drain output streams normally when retirement succeeded and exit was clean; otherwise destroy
+  // owned stream readers immediately so a surviving detached descendant keeping `stderr` open can
+  // NEVER hang settlement or delay lock tainting.
+  if (retireError === null && status.code === 0 && !timedOut && !cancelled && (!requireOwnerGuard || waiterRetiredOk)) {
+    await closed;
+  } else {
+    flushStdout();
+    if (!stdioClosed) {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
     }
   }
 

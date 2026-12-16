@@ -7,6 +7,7 @@ import {
   type BirthIdentity,
   collectOwnedMembers,
   HOST_OWNED_MEMBER_PROBES,
+  parseWaiterKillAfterMs,
   retainDescendantBirths,
   retireOwnedMembers,
   signalVerifiedMember,
@@ -85,9 +86,7 @@ const rawKillAfter = process.env[KILL_AFTER_ENV];
 delete process.env[OWNER_POOL_ENV];
 delete process.env[OWNER_TOKEN_ENV];
 delete process.env[KILL_AFTER_ENV];
-const parsedKillAfter = rawKillAfter !== undefined ? Number(rawKillAfter) : Number.NaN;
-const killAfterMs =
-  Number.isFinite(parsedKillAfter) && parsedKillAfter >= 0 ? Math.min(parsedKillAfter, 30_000) : 2_000;
+const killAfterMs = parseWaiterKillAfterMs(rawKillAfter);
 const wantsOwnerGuard =
   ownerPoolSocket !== undefined && ownerPoolSocket !== '' && ownerToken !== undefined && ownerToken !== '';
 
@@ -195,10 +194,11 @@ const onGuardedSignal = (sig: NodeJS.Signals): void => {
   cancelSignal ??= sig;
   cancelAfterSpawn?.(sig);
 };
-if (wantsOwnerGuard) {
-  for (const signal of IGNORED) process.on(signal, () => onGuardedSignal(signal));
-} else {
-  for (const signal of IGNORED) process.on(signal, ignore);
+const installedHandlers: readonly (readonly [NodeJS.Signals, () => void])[] = wantsOwnerGuard
+  ? IGNORED.map((signal) => [signal, () => onGuardedSignal(signal)] as const)
+  : IGNORED.map((signal) => [signal, ignore] as const);
+for (const [signal, handler] of installedHandlers) {
+  process.on(signal, handler);
 }
 
 let ownerGuard: OwnerGuardConnection | null = null;
@@ -494,7 +494,9 @@ if (ownerGuard !== null) {
   }
 }
 if (child.signalCode !== null) {
-  for (const signal of IGNORED) process.removeListener(signal, ignore);
+  for (const [signal, handler] of installedHandlers) {
+    process.off(signal, handler);
+  }
   process.kill(process.pid, child.signalCode);
 }
 process.exit(child.exitCode ?? 1);

@@ -21,6 +21,19 @@ import { childPids, processGroups, startedUs } from '@smoothbricks/procinfo';
  * taint conflicting locks instead of releasing them while descendants may survive.
  */
 
+/** Default grace period `peak-waiter.ts` gives a guarded command after `SIGTERM` before escalating to `SIGKILL`. */
+export const DEFAULT_WAITER_KILL_AFTER_MS = 2_000;
+
+/**
+ * Parse `BOUNDED_EXEC_KILL_AFTER_MS` for `peak-waiter.ts`: honors any finite non-negative
+ * millisecond grace period verbatim (matching `schema.json` and `executor.ts`, with no arbitrary cap).
+ */
+export function parseWaiterKillAfterMs(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === '') return DEFAULT_WAITER_KILL_AFTER_MS;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : DEFAULT_WAITER_KILL_AFTER_MS;
+}
+
 /** Birth timestamp precision: `'us'` = kernel monotonic / microsecond identity; `'s'` = coarse whole-second `ps lstart`. */
 export type BirthPrecision = 'us' | 's';
 
