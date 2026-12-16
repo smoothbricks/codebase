@@ -1025,7 +1025,7 @@ export function inferTtscPluginHostsTarget(facts: TtscHostInferenceFacts): Infer
       ...(facts.hasBunToolchainNamedInput || facts.projectRoot !== '.' ? [facts.projectBunLockInput] : []),
       ...(facts.pluginInstalled
         ? [{ externalDependencies: [PLUGIN_PACKAGE] }]
-        : [{ dependentTasksOutputFiles: '**/dist/bin/smoo-nx-prepare-ttsc-hosts.js', transitive: false }]),
+        : [{ dependentTasksOutputFiles: '**/dist/**/*.js', transitive: true }]),
     ],
     outputs: ['{projectRoot}/.cache/ttsc-plugin-hosts/plugins/*/plugin'],
     ...(facts.pluginDependsOn.length > 0 ? { dependsOn: [...facts.pluginDependsOn] } : {}),
@@ -1456,9 +1456,115 @@ export function mergeNativeTestTargetOptions(
   };
 }
 
+interface CargoPackageSelection {
+  readonly valid: boolean;
+  readonly workspace: boolean;
+  readonly packages: readonly string[];
+  readonly excludes: readonly string[];
+  readonly manifestPaths: readonly string[];
+}
+
+function extractCargoPackageSelection(cargoArgs: readonly string[]): CargoPackageSelection {
+  let workspace = false;
+  const packages = new Set<string>();
+  const excludes = new Set<string>();
+  const manifestPaths = new Set<string>();
+  for (let index = 0; index < cargoArgs.length; index += 1) {
+    const arg = cargoArgs[index];
+    if (arg === undefined || arg === '--') break;
+    if (arg === '--workspace' || arg === '--all') {
+      workspace = true;
+      continue;
+    }
+    if (arg === '-p' || arg === '--package') {
+      const value = cargoArgs[index + 1];
+      if (value === undefined || value.startsWith('-')) {
+        return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
+      }
+      packages.add(value);
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith('--package=')) {
+      const value = arg.slice('--package='.length);
+      if (value.length === 0) return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
+      packages.add(value);
+      continue;
+    }
+    if (arg.startsWith('-p=') || (arg.startsWith('-p') && arg.length > 2)) {
+      const value = arg.startsWith('-p=') ? arg.slice(3) : arg.slice(2);
+      if (value.length === 0) return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
+      packages.add(value);
+      continue;
+    }
+    if (arg === '--exclude') {
+      const value = cargoArgs[index + 1];
+      if (value === undefined || value.startsWith('-')) {
+        return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
+      }
+      excludes.add(value);
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith('--exclude=')) {
+      const value = arg.slice('--exclude='.length);
+      if (value.length === 0) return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
+      excludes.add(value);
+      continue;
+    }
+    if (arg === '--manifest-path') {
+      const value = cargoArgs[index + 1];
+      if (value === undefined || value.startsWith('-')) {
+        return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
+      }
+      manifestPaths.add(value);
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith('--manifest-path=')) {
+      const value = arg.slice('--manifest-path='.length);
+      if (value.length === 0) return { valid: false, workspace, packages: [], excludes: [], manifestPaths: [] };
+      manifestPaths.add(value);
+      continue;
+    }
+  }
+  return {
+    valid: true,
+    workspace,
+    packages: [...packages].sort(),
+    excludes: [...excludes].sort(),
+    manifestPaths: [...manifestPaths].sort(),
+  };
+}
+
+function sameCargoPackageSelection(left: CargoPackageSelection, right: CargoPackageSelection): boolean {
+  return (
+    left.valid &&
+    right.valid &&
+    left.workspace === right.workspace &&
+    left.packages.length === right.packages.length &&
+    left.packages.every((pkg, idx) => pkg === right.packages[idx]) &&
+    left.excludes.length === right.excludes.length &&
+    left.excludes.every((pkg, idx) => pkg === right.excludes[idx]) &&
+    left.manifestPaths.length === right.manifestPaths.length &&
+    left.manifestPaths.every((path, idx) => path === right.manifestPaths[idx])
+  );
+}
+
+function describeCargoPackageSelection(selection: CargoPackageSelection): string {
+  if (!selection.valid) return '<malformed package selection>';
+  const parts: string[] = [];
+  if (selection.workspace) parts.push('--workspace');
+  for (const pkg of selection.packages) parts.push(`-p ${pkg}`);
+  for (const pkg of selection.excludes) parts.push(`--exclude ${pkg}`);
+  for (const path of selection.manifestPaths) parts.push(`--manifest-path ${path}`);
+  return parts.length === 0 ? '<default workspace members>' : parts.join(' ');
+}
+
 /**
  * Pure merge pass for declared `bounded-exec` targets carrying `options.nativeTest`, preserving
- * compatible inferred options (`cwd`, `parallelism`, bounds, `env`) and falling back to Cargo
+ * compatible inferred options (`cwd`, `parallelism`, bounds, `env`), refusing package-selection
+ * changes that would leave an inferred runner's Cargo closure stale, and falling back to Cargo
  * closure + nextest config inputs when no inputs were inferred.
  */
 export function applyDeclaredNativeTestTargets(
@@ -1470,6 +1576,25 @@ export function applyDeclaredNativeTestTargets(
 ): void {
   for (const [name, declared] of Object.entries(declaredTargets)) {
     if (declared.executor !== BOUNDED_EXEC_EXECUTOR || declared.nativeTestOptions === undefined) continue;
+    const existingTarget = targets[name];
+    const inferredNativeTest =
+      existingTarget?.options !== undefined &&
+      'nativeTest' in existingTarget.options &&
+      existingTarget.options.nativeTest !== undefined
+        ? existingTarget.options.nativeTest
+        : undefined;
+    if (inferredNativeTest !== undefined) {
+      const inferredSelection = extractCargoPackageSelection(inferredNativeTest.cargoArgs);
+      const declaredSelection = extractCargoPackageSelection(declared.nativeTestOptions.nativeTest.cargoArgs);
+      if (!sameCargoPackageSelection(inferredSelection, declaredSelection)) {
+        throw new Error(
+          `${projectRoot}: target "${name}" overrides options.nativeTest.cargoArgs package selection ` +
+            `(${describeCargoPackageSelection(declaredSelection)}) in a way that diverges from the inferred ` +
+            `runner's Cargo closure (${describeCargoPackageSelection(inferredSelection)}); keep the inferred ` +
+            'package selection or declare a separate custom target name so cache inputs and lock scopes stay sound',
+        );
+      }
+    }
     targets[name] ??= {};
     const target = targets[name];
     target.executor = BOUNDED_EXEC_EXECUTOR;

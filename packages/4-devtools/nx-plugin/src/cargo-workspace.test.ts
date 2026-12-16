@@ -199,6 +199,20 @@ describe('Cargo workspace layouts', () => {
         'crates/a/b/c/src/lib.rs',
         'crates/a/src/lib.rs',
       ]);
+
+      // Creating an unindexed/ignored `.cache` scratch directory under `A/B` must never change
+      // the inferred exclusion list (derived strictly from Nx's file index, never live readdir).
+      await write(root, '.gitignore', '.cache/\n');
+      await write(root, 'crates/a/b/.cache/scratch.bin', 'ephemeral\n');
+      const afterUnindexed = await cargoPackagesTestInputs({
+        workspaceRoot: root,
+        absoluteProjectRoot: root,
+        memberDirs: ['crates/a', 'crates/a/b/c'],
+        cargo,
+        sources,
+      });
+      expect(afterUnindexed).toEqual(inputs);
+      expect(afterUnindexed.some((entry) => entry.includes('.cache'))).toBe(false);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

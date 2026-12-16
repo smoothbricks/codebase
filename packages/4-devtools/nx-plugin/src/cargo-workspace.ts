@@ -443,6 +443,11 @@ export function cargoProducerOutputInputs(
 
 export interface CargoPackagesTestInputsOptions extends Omit<CargoPackageTestInputsOptions, 'memberDir'> {
   readonly memberDirs: readonly string[];
+  /**
+   * Canonical absolute file paths (such as sibling workspace manifests added for feature
+   * unification) that negative exclusions for unselected nested crates must never suppress.
+   */
+  readonly preservedFiles?: readonly string[];
 }
 
 export function cargoPackageTestInputs(options: CargoPackageTestInputsOptions): Promise<string[]> {
@@ -464,17 +469,25 @@ export function cargoPackageTestInputs(options: CargoPackageTestInputsOptions): 
 export function cargoPackagesTestInputs(options: CargoPackagesTestInputsOptions): Promise<string[]> {
   const uniqueDirs = [...new Set(options.memberDirs)].sort();
   if (uniqueDirs.length === 0) return Promise.resolve([]);
+  const uniquePreserved = options.preservedFiles === undefined ? [] : [...new Set(options.preservedFiles)].sort();
   const cache = options.cache ?? createCargoInputsCache();
-  const key = `${options.absoluteProjectRoot}\0${uniqueDirs.join('\0')}`;
+  const key = `${options.absoluteProjectRoot}\0${uniqueDirs.join('\0')}\x01${uniquePreserved.join('\0')}`;
   const cached = cache.results.get(key);
   if (cached !== undefined) return cached;
-  const derived = deriveCargoPackagesTestInputs({ ...options, memberDirs: uniqueDirs }, cache);
+  const derived = deriveCargoPackagesTestInputs(
+    {
+      ...options,
+      memberDirs: uniqueDirs,
+      ...(uniquePreserved.length > 0 ? { preservedFiles: uniquePreserved } : {}),
+    },
+    cache,
+  );
   cache.results.set(key, derived);
   return derived;
 }
 
 async function deriveCargoPackagesTestInputs(
-  { workspaceRoot, absoluteProjectRoot, memberDirs, cargo, sources }: CargoPackagesTestInputsOptions,
+  { workspaceRoot, absoluteProjectRoot, memberDirs, cargo, sources, preservedFiles }: CargoPackagesTestInputsOptions,
   cache: CargoInputsCache,
 ): Promise<string[]> {
   // Every fileset is anchored at `{workspaceRoot}`, never `{projectRoot}`: Nx
@@ -541,6 +554,28 @@ async function deriveCargoPackagesTestInputs(
   // node, the lock entries its closure reaches (cargo-closure-input.ts).
   const inputs = new Set<string>([`${inputRoot}/Cargo.toml`]);
   const exclusions = new Set<string>();
+  const sortedDirs = [...dirs].sort();
+  // Pass 1: add selected crate globs and scan compiled-in reads across ALL selected crates
+  // BEFORE computing exclusions, so a file referenced by a deeper selected crate (e.g.
+  // `A/B/C/src/lib.rs` reading `A/B/schema.txt`) is known before excluding unselected `A/B`.
+  for (const dir of sortedDirs) {
+    const absoluteDir = resolve(cargoRoot, dir);
+    // Cargo packages can compile include_bytes!, headers, schemas and build.rs,
+    // not only Rust sources. Nested packages are separate source owners.
+    inputs.add(`${inputPath(absoluteDir)}/**/*`);
+    // `include_str!("../../../skills/SKILL.md")` compiles a file the package's own
+    // fileset does not reach; a target that does not hash it serves a binary
+    // built from the file's old bytes.
+    for (const { file } of compiledInFiles(absoluteDir, sources, cache.compiledInFiles)) {
+      if (isOutsideRoot(relative(absoluteDir, file))) declaredSources.add(file);
+    }
+  }
+  const protectedFiles = new Set<string>();
+  for (const candidate of [...declaredSources, ...(preservedFiles ?? [])]) {
+    if (!isOutsideRoot(relative(nxRoot, candidate))) {
+      protectedFiles.add(candidate);
+    }
+  }
   const hasSelectedDescendant = (relDir: string): boolean => {
     const prefix = relDir === '.' ? '' : `${relDir}/`;
     for (const selected of dirs) {
@@ -550,53 +585,89 @@ async function deriveCargoPackagesTestInputs(
     }
     return false;
   };
+  const hasProtectedDescendant = (absoluteSubtree: string, relSubtree: string): boolean => {
+    if (hasSelectedDescendant(relSubtree)) return true;
+    const prefix = `${absoluteSubtree}${sep}`;
+    for (const file of protectedFiles) {
+      if (file.startsWith(prefix)) return true;
+    }
+    return false;
+  };
+  const indexedChildrenOf = (
+    absoluteSubtree: string,
+  ): { readonly directFiles: string[]; readonly childDirs: string[] } => {
+    const directFiles = new Set<string>();
+    const childDirs = new Set<string>();
+    const subtreePrefix = `${absoluteSubtree}${sep}`;
+    const recordAbsolute = (absPath: string, isDir: boolean): void => {
+      if (!absPath.startsWith(subtreePrefix)) return;
+      const rest = absPath.slice(subtreePrefix.length);
+      const slash = rest.indexOf(sep);
+      if (slash === -1) {
+        if (NESTED_CRATE_SKIPPED.has(rest)) return;
+        if (isDir) childDirs.add(rest);
+        else directFiles.add(rest);
+      } else {
+        const firstSeg = rest.slice(0, slash);
+        if (!NESTED_CRATE_SKIPPED.has(firstSeg)) childDirs.add(firstSeg);
+      }
+    };
+    if (sources.allFiles !== undefined) {
+      for (const relFile of sources.allFiles) {
+        recordAbsolute(join(nxRoot, relFile), false);
+      }
+    } else {
+      for (const manifest of sources.manifests) {
+        recordAbsolute(join(nxRoot, manifest), false);
+      }
+      for (const rustFile of sources.rustSources.keys()) {
+        recordAbsolute(rustFile, false);
+      }
+    }
+    for (const pkgDir of sources.packageDirectories) {
+      recordAbsolute(pkgDir, true);
+    }
+    return {
+      directFiles: [...directFiles].sort(),
+      childDirs: [...childDirs].sort(),
+    };
+  };
   const excludeUnselectedSubtree = (absoluteSubtree: string, relSubtree: string): void => {
-    if (!hasSelectedDescendant(relSubtree)) {
+    if (!hasProtectedDescendant(absoluteSubtree, relSubtree)) {
       exclusions.add(`!${inputPath(absoluteSubtree)}/**`);
       return;
     }
-    // An unselected intermediate crate (e.g. `A/B`) with a selected descendant (`A/B/C`) must
-    // not emit `!A/B/**` because Nx negative globs override positive globs for all descendants.
-    // Exclude direct files (including dotfiles) and every non-ancestor child directory,
-    // recursing only along prefixes leading to selected descendants.
-    exclusions.add(`!${inputPath(absoluteSubtree)}/*`);
-    exclusions.add(`!${inputPath(absoluteSubtree)}/.*`);
-    const childDirs = new Set<string>();
-    if (existsSync(absoluteSubtree)) {
-      for (const entry of readdirSync(absoluteSubtree, { withFileTypes: true })) {
-        if (!entry.isDirectory() || NESTED_CRATE_SKIPPED.has(entry.name)) continue;
-        childDirs.add(entry.name);
+    // An unselected intermediate crate (e.g. `A/B`) that owns a selected descendant (`A/B/C`)
+    // or a required file/manifest (`A/B/schema.txt`, `A/B/Cargo.toml`) must not emit `!A/B/**`
+    // because Nx negative globs override positive globs for every descendant. Derive children
+    // strictly from Nx's file index (never live `readdirSync` of unindexed scratch dirs) and
+    // preserve every protected file/manifest.
+    const { directFiles, childDirs } = indexedChildrenOf(absoluteSubtree);
+    const hasProtectedDirectFile = [...protectedFiles].some((file) => dirname(file) === absoluteSubtree);
+    if (!hasProtectedDirectFile) {
+      exclusions.add(`!${inputPath(absoluteSubtree)}/*`);
+      exclusions.add(`!${inputPath(absoluteSubtree)}/.*`);
+    } else {
+      for (const fileName of directFiles) {
+        const fileAbs = join(absoluteSubtree, fileName);
+        if (!protectedFiles.has(fileAbs)) {
+          exclusions.add(`!${inputPath(fileAbs)}`);
+        }
       }
     }
-    const prefix = `${absoluteSubtree}${sep}`;
-    for (const pkgDir of sources.packageDirectories) {
-      if (!pkgDir.startsWith(prefix)) continue;
-      const firstSeg = pkgDir.slice(prefix.length).split(sep)[0];
-      if (firstSeg && !NESTED_CRATE_SKIPPED.has(firstSeg)) {
-        childDirs.add(firstSeg);
-      }
-    }
-    for (const childName of [...childDirs].sort()) {
+    for (const childName of childDirs) {
       const childAbs = join(absoluteSubtree, childName);
       const childRel = relative(cargoRoot, childAbs).split(sep).join('/');
       if (dirs.has(childRel)) continue;
       excludeUnselectedSubtree(childAbs, childRel);
     }
   };
-  for (const dir of [...dirs].sort()) {
+  // Pass 2: emit nested-crate exclusions with the complete set of protected files known.
+  for (const dir of sortedDirs) {
     const absoluteDir = resolve(cargoRoot, dir);
-    // Cargo packages can compile include_bytes!, headers, schemas and build.rs,
-    // not only Rust sources. Nested packages are separate source owners.
-    inputs.add(`${inputPath(absoluteDir)}/**/*`);
     for (const child of nestedCrateDirs(absoluteDir, sources, cache)) {
       const childDir = relative(cargoRoot, child).split(sep).join('/');
       if (!dirs.has(childDir)) excludeUnselectedSubtree(child, childDir);
-    }
-    // `include_str!("../../../skills/SKILL.md")` compiles a file the package's own
-    // fileset does not reach; a target that does not hash it serves a binary
-    // built from the file's old bytes.
-    for (const { file } of compiledInFiles(absoluteDir, sources, cache.compiledInFiles)) {
-      if (isOutsideRoot(relative(absoluteDir, file))) declaredSources.add(file);
     }
   }
   for (const source of [...declaredSources].sort()) {

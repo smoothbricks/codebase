@@ -12,6 +12,11 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, posix, resolve } from 'node:path';
 import { useFixtureCargoHome } from '@smoothbricks/cargo-retain/testing/fixture-cargo-home';
+import type { ProjectGraph } from 'nx/src/config/project-graph.js';
+import { NativeTaskHasherImpl } from 'nx/src/hasher/native-task-hasher-impl.js';
+import { filterUsingGlobPatterns } from 'nx/src/hasher/task-hasher.js';
+import { WorkspaceContext } from 'nx/src/native/index.js';
+import { createTaskGraph } from 'nx/src/tasks-runner/create-task-graph.js';
 import typia from 'typia';
 import { prepareCargoFixture } from './__tests__/cargo-fixture.js';
 import { cargoClosureInputs, cargoCrateClosureInputs, indexedCargoSources } from './cargo-closure-input.js';
@@ -613,6 +618,10 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         join(workspaceRoot, 'packages/nx-plugin/package.json'),
         JSON.stringify({ name: '@smoothbricks/nx-plugin', nx: { name: 'nx-plugin' } }),
       );
+      writeFileSync(
+        join(workspaceRoot, 'packages/nx-plugin/runtime-input.sh'),
+        readFileSync(resolve(import.meta.dir, '../runtime-input.sh'), 'utf8'),
+      );
       writeFileSync(join(workspaceRoot, 'packages/nx-plugin/nextest.toml'), '[profile.default]\n');
       writeFileSync(
         join(workspaceRoot, 'packages/procinfo/package.json'),
@@ -1149,6 +1158,325 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
           selectionArgs: ['-E', 'package(serial-crate)'],
         },
       });
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a declared nativeTest override that changes package selection on an inferred Cargo runner', async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-native-test-pkg-mismatch-'));
+    try {
+      mkdirSync(join(workspaceRoot, 'crates/a/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'crates/b/src'), { recursive: true });
+      writeFileSync(
+        join(workspaceRoot, 'Cargo.toml'),
+        '[workspace]\nresolver = "2"\nmembers = ["crates/a", "crates/b"]\n',
+      );
+      writeFileSync(
+        join(workspaceRoot, 'crates/a/Cargo.toml'),
+        '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(join(workspaceRoot, 'crates/a/src/lib.rs'), 'pub fn a() {}\n');
+      writeFileSync(
+        join(workspaceRoot, 'crates/b/Cargo.toml'),
+        '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(join(workspaceRoot, 'crates/b/src/lib.rs'), 'pub fn b() {}\n');
+      writeFileSync(
+        join(workspaceRoot, 'package.json'),
+        JSON.stringify({
+          name: '@mismatch/root',
+          private: true,
+          nx: {
+            targets: {
+              'cargo-test-a': {
+                executor: BOUNDED_EXEC_EXECUTOR,
+                options: {
+                  nativeTest: {
+                    cargoArgs: ['-p', 'b'],
+                  },
+                },
+              },
+            },
+          },
+        }),
+      );
+      await prepareCargoFixture(workspaceRoot);
+
+      const [, createNodes] = createNodesV2ForPlatform('darwin', 'arm64');
+      let caught: unknown;
+      try {
+        await createNodes(['package.json'], {}, { workspaceRoot, nxJsonConfiguration: {} });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeDefined();
+      const isAggregateErrors = typia.createIs<{ readonly errors: readonly (readonly [string | null, Error])[] }>();
+      const message = isAggregateErrors(caught)
+        ? caught.errors.map(([, err]) => err.message).join('\n')
+        : caught instanceof Error
+          ? caught.message
+          : String(caught);
+      expect(message).toContain('cargo-test-a');
+      expect(message).toContain('-p b');
+      expect(message).toContain('-p a');
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves include_str! reads and workspace manifests inside unselected intermediate crate A/B on final serial runner', async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-serial-deep-include-'));
+    try {
+      mkdirSync(join(workspaceRoot, '.config'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'crates/a/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'crates/a/b/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'crates/a/b/c/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'crates/a/b/d/src'), { recursive: true });
+      writeFileSync(join(workspaceRoot, 'package.json'), JSON.stringify({ name: '@deep/root', private: true }));
+      writeFileSync(
+        join(workspaceRoot, 'Cargo.toml'),
+        '[workspace]\nresolver = "2"\nmembers = ["crates/a", "crates/a/b", "crates/a/b/c", "crates/a/b/d"]\n',
+      );
+      writeFileSync(
+        join(workspaceRoot, '.config/nextest.toml'),
+        [
+          '[test-groups.real-apfs]',
+          'max-threads = 1',
+          '',
+          '[[profile.default.overrides]]',
+          'platform = \'cfg(target_os="macos")\'',
+          'filter = "package(a) | package(c)"',
+          'test-group = "real-apfs"',
+          '',
+        ].join('\n'),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'crates/a/Cargo.toml'),
+        '[package]\nname = "a"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(join(workspaceRoot, 'crates/a/src/lib.rs'), 'pub fn a() {}\n');
+      writeFileSync(
+        join(workspaceRoot, 'crates/a/b/Cargo.toml'),
+        '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(join(workspaceRoot, 'crates/a/b/schema.txt'), 'schema-v1\n');
+      writeFileSync(join(workspaceRoot, 'crates/a/b/extra.txt'), 'unrelated\n');
+      writeFileSync(join(workspaceRoot, 'crates/a/b/src/lib.rs'), 'pub fn b() {}\n');
+      writeFileSync(
+        join(workspaceRoot, 'crates/a/b/c/Cargo.toml'),
+        '[package]\nname = "c"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(
+        join(workspaceRoot, 'crates/a/b/c/src/lib.rs'),
+        'pub const SCHEMA: &str = include_str!("../../schema.txt");\n',
+      );
+      writeFileSync(
+        join(workspaceRoot, 'crates/a/b/d/Cargo.toml'),
+        '[package]\nname = "d"\nversion = "0.1.0"\nedition = "2021"\n',
+      );
+      writeFileSync(join(workspaceRoot, 'crates/a/b/d/src/lib.rs'), 'pub fn d() {}\n');
+      await prepareCargoFixture(workspaceRoot);
+
+      const [, createNodes] = createNodesV2ForPlatform('darwin', 'arm64');
+      const results = await createNodes(['package.json'], {}, { workspaceRoot, nxJsonConfiguration: {} });
+      const serialRunner = results.find(([file]) => file === 'package.json')?.[1].projects?.['.']?.targets?.[
+        'cargo-test-group-real-apfs'
+      ];
+      expect(serialRunner).toBeDefined();
+
+      const nxPatterns = (serialRunner?.inputs ?? []).flatMap((input) =>
+        typeof input === 'string' && input.includes('{workspaceRoot}/') ? [input.replace('{workspaceRoot}/', '')] : [],
+      );
+      const workspaceFiles = [
+        'crates/a/Cargo.toml',
+        'crates/a/src/lib.rs',
+        'crates/a/b/Cargo.toml',
+        'crates/a/b/schema.txt',
+        'crates/a/b/extra.txt',
+        'crates/a/b/src/lib.rs',
+        'crates/a/b/c/Cargo.toml',
+        'crates/a/b/c/src/lib.rs',
+        'crates/a/b/d/Cargo.toml',
+        'crates/a/b/d/src/lib.rs',
+      ].map((file) => ({ file, hash: 'h' }));
+      const matched = filterUsingGlobPatterns('.', workspaceFiles, nxPatterns)
+        .map((entry) => entry.file)
+        .sort();
+      expect(matched).toContain('crates/a/b/schema.txt');
+      expect(matched).toContain('crates/a/b/Cargo.toml');
+      expect(matched).toContain('crates/a/src/lib.rs');
+      expect(matched).toContain('crates/a/b/c/src/lib.rs');
+      expect(matched).not.toContain('crates/a/b/src/lib.rs');
+      expect(matched).not.toContain('crates/a/b/extra.txt');
+      expect(matched).not.toContain('crates/a/b/d/src/lib.rs');
+    } finally {
+      rmSync(workspaceRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('invalidates ttsc-plugin-hosts Nx hash when only an imported helper module under plugin dist changes', async () => {
+    const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-ttsc-host-helper-hash-'));
+    try {
+      mkdirSync(join(workspaceRoot, 'packages/nx-plugin/dist/bin'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'packages/nx-plugin/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'packages/app/src'), { recursive: true });
+      mkdirSync(join(workspaceRoot, 'node_modules/@smoothbricks'), { recursive: true });
+      writeFileSync(
+        join(workspaceRoot, 'package.json'),
+        JSON.stringify({ name: '@helperhash/root', private: true, workspaces: ['packages/*'] }),
+      );
+      writeFileSync(join(workspaceRoot, 'tsconfig.base.json'), JSON.stringify({ compilerOptions: { strict: true } }));
+      writeFileSync(
+        join(workspaceRoot, 'packages/nx-plugin/package.json'),
+        JSON.stringify({ name: '@smoothbricks/nx-plugin', nx: { name: 'nx-plugin' } }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/nx-plugin/runtime-input.sh'),
+        readFileSync(resolve(import.meta.dir, '../runtime-input.sh'), 'utf8'),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/nx-plugin/tsconfig.lib.json'),
+        JSON.stringify({ extends: '../../tsconfig.base.json', compilerOptions: { outDir: 'dist' } }),
+      );
+      writeFileSync(join(workspaceRoot, 'packages/nx-plugin/src/index.ts'), 'export const plugin = 1;\n');
+      writeFileSync(
+        join(workspaceRoot, 'packages/nx-plugin/dist/bin/smoo-nx-prepare-ttsc-hosts.js'),
+        'import { discoverTtscHostPlanNode } from "../ttsc-host-node.js"; console.log(discoverTtscHostPlanNode);\n',
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/nx-plugin/dist/ttsc-host-node.js'),
+        'import { discoverTtscHostPlanFromFs } from "./inference.js"; export const discoverTtscHostPlanNode = () => discoverTtscHostPlanFromFs;\n',
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/nx-plugin/dist/inference.js'),
+        'export const discoverTtscHostPlanFromFs = () => "v1";\n',
+      );
+      symlinkSync(
+        join(workspaceRoot, 'packages/nx-plugin'),
+        join(workspaceRoot, 'node_modules/@smoothbricks/nx-plugin'),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/app/package.json'),
+        JSON.stringify({
+          name: '@helperhash/app',
+          nx: {
+            name: 'app',
+            targets: {
+              test: {
+                executor: BOUNDED_EXEC_EXECUTOR,
+                options: { command: 'bun test --timeout=0', cwd: '{projectRoot}' },
+              },
+            },
+          },
+        }),
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/app/bunfig.toml'),
+        '[test]\npreload = ["@smoothbricks/validation/bun/preload"]\n',
+      );
+      writeFileSync(
+        join(workspaceRoot, 'packages/app/tsconfig.test.json'),
+        JSON.stringify({ extends: '../../tsconfig.base.json' }),
+      );
+      writeFileSync(join(workspaceRoot, 'packages/app/src/app.test.ts'), 'export {};\n');
+
+      const [, createNodes] = createNodesV2ForPlatform('darwin', 'arm64');
+      const results = await createNodes(
+        ['package.json', 'packages/nx-plugin/package.json', 'packages/app/package.json'],
+        {},
+        { workspaceRoot, nxJsonConfiguration: {} },
+      );
+      const pluginProject = results.find(([file]) => file === 'packages/nx-plugin/package.json')?.[1].projects?.[
+        'packages/nx-plugin'
+      ];
+      const appProject = results.find(([file]) => file === 'packages/app/package.json')?.[1].projects?.['packages/app'];
+      expect(pluginProject?.targets?.['tsc-js']?.outputs).toEqual(['{projectRoot}/dist/']);
+      expect(appProject?.targets?.['ttsc-plugin-hosts']?.dependsOn).toEqual([
+        { projects: ['nx-plugin'], target: 'build' },
+      ]);
+      expect(appProject?.targets?.['ttsc-plugin-hosts']?.inputs).toContainEqual({
+        dependentTasksOutputFiles: '**/dist/**/*.js',
+        transitive: true,
+      });
+
+      // Hash through Nx's real task hasher with `app:ttsc-plugin-hosts -> nx-plugin:build -> nx-plugin:tsc-js`.
+      const projectGraph: ProjectGraph = {
+        nodes: {
+          'nx-plugin': {
+            name: 'nx-plugin',
+            type: 'lib',
+            data: {
+              root: 'packages/nx-plugin',
+              name: 'nx-plugin',
+              targets: pluginProject?.targets ?? {},
+            },
+          },
+          app: {
+            name: 'app',
+            type: 'lib',
+            data: {
+              root: 'packages/app',
+              name: 'app',
+              targets: appProject?.targets ?? {},
+            },
+          },
+        },
+        externalNodes: {
+          'bun-lock:.': { type: 'npm', name: 'bun-lock:.', data: { version: '1', packageName: 'bun-lock:.' } },
+          'bun-lock:packages/app': {
+            type: 'npm',
+            name: 'bun-lock:packages/app',
+            data: { version: '1', packageName: 'bun-lock:packages/app' },
+          },
+        },
+        dependencies: { 'nx-plugin': [], app: [] },
+      };
+      const taskGraph = createTaskGraph(projectGraph, {}, ['app'], ['ttsc-plugin-hosts'], undefined, {});
+      expect(Object.keys(taskGraph.tasks).sort()).toEqual([
+        'app:ttsc-plugin-hosts',
+        'nx-plugin:build',
+        'nx-plugin:tsc-js',
+      ]);
+      const hashPrepareTask = async (): Promise<string> => {
+        const context = new WorkspaceContext(workspaceRoot, join(workspaceRoot, '.nx/workspace-data'));
+        const workspaceFiles = context.getWorkspaceFiles({
+          'packages/nx-plugin': 'nx-plugin',
+          'packages/app': 'app',
+        });
+        const refs = workspaceFiles.externalReferences;
+        if (refs === undefined) throw new Error('expected externalReferences');
+        const hasher = new NativeTaskHasherImpl(workspaceRoot, {}, projectGraph, refs, {
+          selectivelyHashTsConfig: false,
+        });
+        const [hashed] = await hasher.hashTasks(
+          [taskGraph.tasks['app:ttsc-plugin-hosts']],
+          taskGraph,
+          { 'app:ttsc-plugin-hosts': process.env },
+          workspaceRoot,
+        );
+        return hashed?.value ?? '';
+      };
+
+      const hash1 = await hashPrepareTask();
+      expect(hash1.length).toBeGreaterThan(0);
+
+      // Modify ONLY dist/ttsc-host-node.js (leaving launcher dist/bin/smoo-nx-prepare-ttsc-hosts.js untouched!).
+      writeFileSync(
+        join(workspaceRoot, 'packages/nx-plugin/dist/ttsc-host-node.js'),
+        'import { discoverTtscHostPlanFromFs } from "./inference.js"; export const discoverTtscHostPlanNode = () => [discoverTtscHostPlanFromFs, "v2"];\n',
+      );
+      const hash2 = await hashPrepareTask();
+      expect(hash2).not.toBe(hash1);
+
+      // Modify ONLY dist/inference.js (leaving both launcher and ttsc-host-node.js untouched!).
+      writeFileSync(
+        join(workspaceRoot, 'packages/nx-plugin/dist/inference.js'),
+        'export const discoverTtscHostPlanFromFs = () => "v2";\n',
+      );
+      const hash3 = await hashPrepareTask();
+      expect(hash3).not.toBe(hash2);
+      expect(hash3).not.toBe(hash1);
     } finally {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }

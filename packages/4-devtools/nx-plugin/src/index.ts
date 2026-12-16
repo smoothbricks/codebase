@@ -3051,6 +3051,7 @@ function buildCargoWorkspaceReadPlan(
   workspace.readPlan = (async () => {
     const cargoWorkspaceRoot = workspace.projectRoot;
     const allMemberDirs = workspace.packages.map((plan) => plan.package.dir);
+    const workspaceManifests = workspace.closureSource.cargo.local.map((pkg) => pkg.manifest);
     const workspaceInputs =
       allMemberDirs.length > 0
         ? await cargoPackagesTestInputs({
@@ -3060,6 +3061,7 @@ function buildCargoWorkspaceReadPlan(
             cache: workspace.inputsCache,
             cargo: workspace.closureSource.cargo,
             sources: workspace.closureSource.sources,
+            preservedFiles: workspaceManifests,
           })
         : [];
     const closureInputs = workspaceInputs.length > 0 ? workspaceInputs : [...CARGO_INPUTS];
@@ -3158,6 +3160,7 @@ async function cargoTestRunnerInputs(
   memberDirs: readonly string[],
 ): Promise<CargoTestReadSpec> {
   const inputRoot = posix.join('{workspaceRoot}', workspace.projectRoot);
+  const workspaceManifests = workspace.closureSource.cargo.local.map((pkg) => pkg.manifest);
   const sourcesRead = await cargoPackagesTestInputs({
     workspaceRoot,
     absoluteProjectRoot: join(workspaceRoot, workspace.projectRoot),
@@ -3165,6 +3168,7 @@ async function cargoTestRunnerInputs(
     cache: workspace.inputsCache,
     cargo: workspace.closureSource.cargo,
     sources: workspace.closureSource.sources,
+    preservedFiles: workspaceManifests,
   });
   // With workspace feature unification a sibling manifest can change this selection's features. Keep those
   // manifests in the key, not unrelated sibling sources.
