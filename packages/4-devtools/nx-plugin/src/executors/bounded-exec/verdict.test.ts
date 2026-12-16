@@ -410,12 +410,17 @@ describe('bounded-exec verdicts', () => {
       cpu: { tokens: 22, want: 31, waitedMs: 3 },
       peakBytes: 3_420_061_696,
     });
-    expect(await readLastPeak(directory)).toEqual({ ok: true, peakBytes: 3_420_061_696, parallelism: 22 });
+    expect(await readLastPeak(directory)).toEqual({
+      ok: true,
+      peakBytes: 3_420_061_696,
+      parallelism: 22,
+      history: [{ jobs: 22, peakBytes: 3_420_061_696, source: 'tree', enforcedJobs: true }],
+    });
     // A record of a run that was lent nothing, or none, names no parallelism: its charge is flat.
     await writeRecord(directory, { task: 'app:test', hash: null, verdict, peakBytes: 7 });
-    expect(await readLastPeak(directory)).toEqual({ ok: true, peakBytes: 7, parallelism: null });
+    expect(await readLastPeak(directory)).toEqual({ ok: true, peakBytes: 7, parallelism: null, history: [] });
     await rm(join(directory, VERDICT_FILE));
-    expect(await readLastPeak(directory)).toEqual({ ok: true, peakBytes: null, parallelism: null });
+    expect(await readLastPeak(directory)).toEqual({ ok: true, peakBytes: null, parallelism: null, history: [] });
   });
   it('copies the lock waits the snapshot named into the wedged verdict', () => {
     const cache = '/Users/dev/.cargo/.package-cache';

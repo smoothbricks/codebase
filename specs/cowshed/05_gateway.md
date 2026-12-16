@@ -2809,14 +2809,22 @@ runners in turn, which waited 261, 473, 664 and 887 s for it, and the run took 2
   the holder returns its token.
 
   <a id="smoo/cowshed!n/a-closed-sub-pool-leaves-its-holder-whole"></a>**A closed sub-pool leaves its holder's process
-  whole.** A `cargo-zigbuild` task serves its grant the same way, to the Cargo it starts, and closes that sub-pool
-  before it reads its Cargo resolution in the same process, a read that loads Nx's native binding from the workspace.
-  Closing removes the sub-pool's socket and fifo, and nothing the holder resolves afterwards depends on it: the shell's
-  Node is one whose module resolution does not read the stat of whatever file the process stat'ed last. Node before
-  26.8.0 does (nodejs/node#51142): after a stat of a socket or a fifo its CommonJS resolver returns a path unresolved
-  past the first component it has cached, so `nx/src/native` loads from the `node_modules/nx` symlink of an isolated
-  install and finds no `@nx/nx-<platform>` package beside it. The plugin's `cargo-zigbuild/executor.test.ts` holds this
-  under the shell's Node, with the compiled modules Nx loads.
+  whole.** A `cargo-zigbuild` task (and any measured macOS `napi build` target routed through `bounded-exec`) serves its
+  grant the same way, to the Cargo it starts, and closes that sub-pool before it reads its Cargo resolution in the same
+  process, a read that loads Nx's native binding from the workspace. Both `cargo-zigbuild` and sharded native-test
+  precompilation share the same measured compiler execution path (`runMeasuredCompile`), deriving canonical Cargo lock
+  identifiers from the resolved `(build_directory, target_directory, profile_dir, host/target layout)` without ever
+  acquiring Cargo's own `.cargo-build-lock` file. Conflicting Cargo builds wait in the pool holding 0 CPU tokens and 0
+  memory until the active lock holder finishes, while disjoint builds proceed concurrently; once admitted, the runnable
+  build receives a right-sized grant, its own private jobserver fifo (`CARGO_BUILD_JOBS` set on `cargo-zigbuild`),
+  `peak-waiter` measurement, `owned-subtree` teardown on timeout or failure before releasing its grant, structured
+  timing logs (queue wait, grant width, compile duration, peak bytes, publication time), and verdict feedback into
+  `peakHistory`. Closing removes the sub-pool's socket and fifo, and nothing the holder resolves afterwards depends on
+  it: the shell's Node is one whose module resolution does not read the stat of whatever file the process stat'ed last.
+  Node before 26.8.0 does (nodejs/node#51142): after a stat of a socket or a fifo its CommonJS resolver returns a path
+  unresolved past the first component it has cached, so `nx/src/native` loads from the `node_modules/nx` symlink of an
+  isolated install and finds no `@nx/nx-<platform>` package beside it. The plugin's `cargo-zigbuild/executor.test.ts`
+  holds this under the shell's Node, with the compiled modules Nx loads.
 
   The run's pool also charges memory, since leaves whose peaks together exceed the run's memory must not start side by
   side. Each leaf is charged its task's last recorded memory peak, and a leaf is granted only while the charged peaks of
@@ -2846,17 +2854,41 @@ runners in turn, which waited 261, 473, 664 and 887 s for it, and the run took 2
   **A leaf's memory grows with the parallelism it is lent, so its charge does too.** A Vitest run lent 22 tokens runs 22
   workers, each a process of its own, and a charge of the peak that same task reached on one worker would admit it
   beside leaves that fill the run's memory. The record's `cpu.tokens` is the parallelism its `peakBytes` was measured
-  under, and the task's next run asks the pool for the peak together with it (`parallelism` in the request). The pool
-  charges the peak in proportion to the tokens it lends, `ceil(peak × tokens ÷ measured)`, when that is more than the
-  tokens the peak was measured under, and the peak itself otherwise: a leaf's baseline stays however few workers it has,
-  so fewer tokens are never charged less than measured. A head whose whole ask does not fit is lent the most tokens
-  whose charge does, and waits for memory only when one token's charge does not fit; the grant carries the bytes it
-  charged (`charged`), and the leaf's wait line adds `charged=<bytes>` to `memory=<peak>` when they differ. A peak with
-  no recorded parallelism (a record from a run that was lent none) is charged flat, and a leaf whose peak alone exceeds
-  the run's memory runs alone on one token. The record the cut run leaves names the tokens it was cut to, so the next
-  run charges that peak per worker again: the charge corrects itself as runs are measured. Measured on a downstream
-  Linux CI runner (32 vCPU, one 32 GiB container per job, no mbx), 2026-11-02 and 03: three runs lost `bun test` leaves
-  to SIGKILL (exit 137), two to four of them within one second of each other, while a Vitest leaf of the same repository
+  under, and the task's next run asks the pool using an explicit tagged memory model in protocol v2 (`version: 2`,
+  rejecting unknown protocol versions; legacy v1 requests carrying `parallelism` remain decoded into the same tagged
+  models): `Flat { kiB }`, `Proportional { peakKiB, measuredJobs }`, or `Affine { baseKiB, perJobKiB }`, together with
+  an optional `floorKiB` and canonical `lockIds`. The proven admission kernel
+  (`specs/cowshed/laws/bounded_exec_schedule.bend`, emitted into `pool-kernel.ts`) computes `raw(k)` for `k > 0` as `F`
+  for `Flat`, `max(P, ceil(P × k ÷ m))` for `Proportional` (matching the prior `ceil(peak × tokens ÷ measured)` floor at
+  `peak`), and `B + S × k` for `Affine`, with final charge `C(k) = max(raw(k), floorKiB)`. A head whose whole ask does
+  not fit is lent the most tokens whose charge fits (`Flat` fits all or none; `Proportional` and `Affine` fit the exact
+  maximal width under `room`, capped by available CPU, returning `0` whenever `room < floorKiB`), and waits for memory
+  only when one token's charge does not fit; the grant carries the bytes it charged (`charged`), and the leaf's wait
+  line adds `charged=<bytes>` to `memory=<peak>` when they differ. A peak with no recorded parallelism (a record from a
+  run that was lent none) is charged `Flat`, and a leaf whose single-token charge `C(1)` alone exceeds the run's memory
+  is granted 1 token exclusively only when the holder set is empty (`holders == 0` and `held == 0`) and blocks all
+  neighbors until release. Lock-set exclusivity runs in the same admission pass: a waiter whose `lockIds` intersect any
+  active holder's lock set (or an earlier grant in the same admission batch) is not runnable and remains queued holding
+  0 CPU tokens and 0 memory while runnable disjoint peers behind it are admitted; the pool removes granted waiters by
+  request ID, never by prefix splice. The pool's protocol also coordinates run-scoped singleflight (`join-flight` /
+  `complete-flight`) for sharded native-test precompilation: one leader is elected per flight key, waiting followers
+  hold 0 CPU tokens and 0 memory and receive the terminal result (success or failure) over the socket on completion,
+  cancellation, or leader death without lock polling, PID lockfiles, or success-only done stamps; a real precompile
+  failure or timeout propagates directly instead of falling through to a test-sized grant.
+
+  **Cold-to-learned workload estimation.** Compiler and test workloads learn their memory curves from bounded recent
+  observations `(jobs, peakBytes, source, enforcedJobs)` stored in the task's `verdict.json` (`peakHistory`), never
+  training on cache hits, missing samples, or cancelled/partial runs. An unmeasured Rust precompile uses its cold prior
+  only on the first run (`max(1, floor(capacity / 4 GiB))` jobs, `Flat` `min(52% capacity, 18 GiB)`); an unmeasured Go
+  compile caps its cold prior at `<= 4` jobs at `4 GiB/job`. With one credible observation `(m, P)`, the next request
+  caps width at `min(demand, max(4, 2 × m))` under `Proportional { peakKiB: P, measuredJobs: m }`, preventing
+  single-worker observations from extrapolating linearly to container-wide charges. With two or more comparable widths,
+  an upper-envelope affine fit computes `S = max(0, ceil((P_high - P_low) / (k_high - k_low)))` and
+  `B = max(0, max_i(P_i - S × k_i))`, applies `9/8` headroom rounding each term up separately, and caps extrapolation at
+  `2×` the widest reliable observation. The record each credible passed run leaves updates `peakHistory` alongside
+  `peakBytes` and `cpu.tokens`, so the charge corrects itself as runs are measured. Measured on a downstream Linux CI
+  runner (32 vCPU, one 32 GiB container per job, no mbx), 2026-11-02 and 03: three runs lost `bun test` leaves to
+  SIGKILL (exit 137), two to four of them within one second of each other, while a Vitest leaf of the same repository
   ran beside them; in the one run whose pool lines survive, that leaf was lent 22 of 31 tokens on a charge of 3.4 GB
   taken from a record, and the `bun test` leaves killed beside it were each charged 3 to 5 GB from records. A run in
   which the Vitest leaves ended before the `bun test` leaves began lost none. Those logs held the pool line of a failed

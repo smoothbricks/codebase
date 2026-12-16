@@ -4,13 +4,20 @@ import {
   admit,
   admitBackfill,
   admitKib,
+  affineMemory,
   chargeAt,
   chargeAtKib,
+  estimateMemoryRequest,
+  flatMemory,
   IdleBesideStarved,
   KIB,
   type MemoryLedger,
+  type PeakObservation,
   place,
   type PoolAsk,
+  proportionalMemory,
+  recordPeakObservation,
+  releaseHeldGrant,
   tokensFittingKib,
 } from './admission.js';
 import {
@@ -50,7 +57,7 @@ describe('disjoint proven kernels', () => {
     const sizing = new Set(sizingKernel.BEND_PROVEN_LAWS);
     const pool = new Set(poolKernel.BEND_PROVEN_LAWS);
     expect(sizing.size).toBe(17);
-    expect(pool.size).toBe(19);
+    expect(pool.size).toBe(30);
     for (const law of sizing) {
       expect(pool.has(law)).toBe(false);
     }
@@ -72,28 +79,175 @@ describe('KiB-normalized admission, affine scaling, and WaitMemory backfill', ()
     expect(chargeAt({ want: 64, memory: 8 * GiB, parallelism: 1 }, 64)).toBe(512 * GiB);
   });
 
-  it('supports affine (baseMemory, perTokenMemory) scaling alongside proportional fallback', () => {
+  it('supports explicit tagged Flat, Proportional, and Affine memory models with floorKiB', () => {
     const affineAsk: PoolAsk = {
       want: 16,
-      memory: 0,
-      baseMemory: 2 * GiB,
-      perTokenMemory: 512 * 1024 * 1024,
+      memory: affineMemory(2 * GiB, 512 * 1024 * 1024),
     };
     expect(chargeAt(affineAsk, 4)).toBe(4 * GiB);
-    expect(
-      tokensFittingKib(
-        { want: 16, memory: 0, baseMemory: 2 * 1024 * 1024, perTokenMemory: 512 * 1024 },
-        16,
-        4 * 1024 * 1024,
-      ),
-    ).toBe(4);
-    expect(chargeAtKib({ want: 4, memory: 1000, parallelism: 2 }, 4)).toBe(2000);
+    expect(tokensFittingKib({ want: 16, memory: affineMemory(2 * 1024 * 1024, 512 * 1024) }, 16, 4 * 1024 * 1024)).toBe(
+      4,
+    );
+    expect(chargeAtKib({ want: 4, memory: proportionalMemory(1000, 2) }, 4)).toBe(2000);
+    // Zero-slope affine and zero-peak proportional are safe without division.
+    expect(tokensFittingKib({ want: 8, memory: affineMemory(100, 0) }, 8, 100)).toBe(8);
+    expect(tokensFittingKib({ want: 8, memory: affineMemory(100, 0) }, 8, 99)).toBe(0);
+    expect(tokensFittingKib({ want: 8, memory: proportionalMemory(0, 4) }, 8, 0)).toBe(8);
+    // Floor raises C(k) and blocks when room < floor.
+    expect(chargeAtKib({ want: 4, memory: flatMemory(500), floor: 800 }, 2)).toBe(800);
+    expect(tokensFittingKib({ want: 4, memory: flatMemory(500), floor: 800 }, 4, 799)).toBe(0);
+    expect(tokensFittingKib({ want: 4, memory: flatMemory(500), floor: 800 }, 4, 800)).toBe(4);
 
     const res = admit([affineAsk], 16, { capacity: 5 * GiB, held: 0 });
     expect(res.waiting).toBeNull();
     expect(res.grants).toHaveLength(1);
     expect(res.grants[0]?.tokens).toBe(6);
     expect(res.grants[0]?.charge).toBe(5 * GiB);
+  });
+
+  it('enforces lock-set exclusivity without blocking disjoint peers behind the lock waiter', () => {
+    const cargoA: PoolAsk = { want: 9, memory: flatMemory(4 * GiB), lockIds: ['cargo:/repo/target/release'] };
+    const cargoB: PoolAsk = { want: 9, memory: flatMemory(4 * GiB), lockIds: ['cargo:/repo/target/release'] };
+    const disjoint: PoolAsk = { want: 2, memory: flatMemory(1 * GiB), lockIds: ['cargo:/other/target/release'] };
+
+    // While cargoA holds the lock, cargoB is skipped (0 CPU, 0 RAM) and disjoint peer behind it IS admitted.
+    const res = admit(
+      [cargoB, disjoint],
+      4,
+      { capacity: 32 * GiB, held: 4 * GiB },
+      {
+        holders: 1,
+        alone: false,
+        locks: new Set(['cargo:/repo/target/release']),
+      },
+    );
+    expect(res.waiting).toBe('lock');
+    expect(res.grants).toHaveLength(1);
+    expect(res.grants[0]?.index).toBe(1);
+    expect(res.grants[0]?.request).toBe(disjoint);
+    expect(res.grants[0]?.tokens).toBe(2);
+
+    // Within one admission pass, two conflicting lock holders never admit together.
+    const batch = admit([cargoA, cargoB, disjoint], 16, { capacity: 32 * GiB, held: 0 });
+    expect(batch.grants.map((g) => g.index)).toEqual([0, 2]);
+    expect(batch.waiting).toBe('lock');
+  });
+
+  it('enforces exclusive oversize (1 job only on empty holder set) and release-once accounting', () => {
+    const huge: PoolAsk = { want: 8, memory: flatMemory(40 * GiB) };
+    const tiny: PoolAsk = { want: 1, memory: flatMemory(0) };
+
+    // Non-empty holder set (even 0-byte holder) blocks oversized request.
+    const blocked = admit([huge], 8, { capacity: 32 * GiB, held: 0 }, { holders: 1, alone: false });
+    expect(blocked.grants).toEqual([]);
+    expect(blocked.waiting).toBe('memory');
+
+    // Empty holder set allows 1 job and blocks neighbors until release.
+    const alone = admit([huge, tiny], 8, { capacity: 32 * GiB, held: 0 }, { holders: 0, alone: false });
+    expect(alone.grants).toHaveLength(1);
+    expect(alone.grants[0]).toMatchObject({ index: 0, tokens: 1, charge: 40 * GiB, oversized: true });
+    expect(alone.waiting).toBe('memory');
+
+    // Release-once returns tokens and charge exactly once.
+    const holders = [{ id: 7, tokens: 4, charge: 8 * GiB, exclusive: false }];
+    const first = releaseHeldGrant(7, 4, 8 * GiB, holders);
+    expect(first).toEqual({ released: true, free: 8, held: 0, holders: [] });
+    const second = releaseHeldGrant(7, first.free, first.held, first.holders);
+    expect(second).toEqual({ released: false, free: 8, held: 0, holders: [] });
+  });
+
+  it('implements cold -> single-point -> upper-envelope affine learned workload estimation', () => {
+    // 1. Cold Rust precompile on 32 GiB / 8 cores: 8 jobs, flat min(52% cap, 18 GiB).
+    const coldRust = estimateMemoryRequest({
+      workload: 'rust-precompile',
+      demandJobs: 8,
+      capacityBytes: 32 * GiB,
+      observations: [],
+    });
+    expect(coldRust.basis).toBe('cold-rust');
+    expect(coldRust.wantJobs).toBe(8);
+    expect(coldRust.memory).toEqual(flatMemory(Math.floor((32 * 1024 * 52) / 100) * 1024 * 1024));
+
+    // Once Rust precompile has 1 credible measurement (6 jobs -> 5.4 GiB), no 17.87 GiB flat pin.
+    const measuredRust = estimateMemoryRequest({
+      workload: 'rust-precompile',
+      demandJobs: 8,
+      capacityBytes: 32 * GiB,
+      observations: [{ jobs: 6, peakBytes: Math.round(5.4 * GiB), source: 'tree', enforcedJobs: true }],
+    });
+    expect(measuredRust.basis).toBe('single-point');
+    expect(measuredRust.wantJobs).toBe(8);
+    expect(chargeAt({ want: measuredRust.wantJobs, memory: measuredRust.memory }, 8)).toBeLessThan(8 * GiB);
+
+    // 2. Cold Go compile: <= 4 jobs at 4 GiB/job.
+    const coldGo = estimateMemoryRequest({
+      workload: 'go-compile',
+      demandJobs: 16,
+      capacityBytes: 34_360_000_000,
+      observations: [],
+    });
+    expect(coldGo).toEqual({
+      wantJobs: 4,
+      memory: affineMemory(0, 4 * GiB),
+      floorBytes: 0,
+      basis: 'cold-go',
+    });
+
+    // 3. Go 1-worker historical peaks (2.696 GB and 2.618 GB) -> bounded 4+4 (21.25 GB total, both fit on 34.36 GB).
+    const go1 = estimateMemoryRequest({
+      workload: 'go-compile',
+      demandJobs: 16,
+      capacityBytes: 34_360_000_000,
+      observations: [{ jobs: 1, peakBytes: 2_696_000_000, source: 'tree', enforcedJobs: true }],
+    });
+    const go2 = estimateMemoryRequest({
+      workload: 'go-compile',
+      demandJobs: 16,
+      capacityBytes: 34_360_000_000,
+      observations: [{ jobs: 1, peakBytes: 2_618_000_000, source: 'tree', enforcedJobs: true }],
+    });
+    expect(go1.wantJobs).toBe(4);
+    expect(go2.wantJobs).toBe(4);
+    const goAdmit = admit(
+      [
+        { want: go1.wantJobs, memory: go1.memory, floor: go1.floorBytes },
+        { want: go2.wantJobs, memory: go2.memory, floor: go2.floorBytes },
+      ],
+      16,
+      { capacity: 34_360_000_000, held: 0 },
+    );
+    expect(goAdmit.grants).toHaveLength(2);
+    expect(goAdmit.grants.map((g) => g.tokens)).toEqual([4, 4]);
+    const totalGoCharge = goAdmit.grants.reduce((sum, g) => sum + g.charge, 0);
+    expect(totalGoCharge).toBeLessThan(21_500_000_000);
+
+    // 4. 2+ comparable widths -> upper-envelope affine fit with 9/8 headroom and 2x width cap.
+    const history: readonly PeakObservation[] = [
+      { jobs: 2, peakBytes: 2 * GiB, source: 'tree', enforcedJobs: true },
+      { jobs: 4, peakBytes: 4 * GiB, source: 'tree', enforcedJobs: true },
+      { jobs: 6, peakBytes: 4 * GiB, source: 'tree', enforcedJobs: true },
+    ];
+    // rawS = ceil((4 - 2) GiB / 4) = 0.5 GiB; residuals at 2,4,6: 1 GiB, 2 GiB, 1 GiB -> rawB = 2 GiB.
+    // With 9/8 headroom: B = 2.25 GiB, S = 0.5625 GiB; want capped at 2 * 6 = 12.
+    const fitted = estimateMemoryRequest({
+      workload: 'rust-build',
+      demandJobs: 32,
+      capacityBytes: 64 * GiB,
+      observations: history,
+    });
+    expect(fitted.basis).toBe('affine-envelope');
+    expect(fitted.wantJobs).toBe(12);
+    expect(fitted.memory).toEqual(affineMemory((2 * GiB * 9) / 8, (0.5 * GiB * 9) / 8));
+
+    // Never trains on non-credible or missing observations; keeps bounded distinct widths.
+    let h: readonly PeakObservation[] = [];
+    h = recordPeakObservation(h, { jobs: 1, peakBytes: 1024, source: 'tree', enforcedJobs: true }, false);
+    expect(h).toEqual([]);
+    for (let j = 1; j <= 10; j += 1) {
+      h = recordPeakObservation(h, { jobs: j, peakBytes: j * GiB, source: 'tree', enforcedJobs: true }, true);
+    }
+    expect(h).toHaveLength(8);
+    expect(h[0]?.jobs).toBe(3);
   });
 
   it('defaults to strict FIFO on WaitMemory and backfills smaller requests only when allowBackfill=true', () => {

@@ -8,8 +8,9 @@
 #    effective_cpu_active_ms, step_bounds, admission_wait_ms, step_admission_wait,
 #    cpu_sample_interval_ms, cpu_progress_threshold_ms
 #
-# 2. `pool-kernel.ts` (outputNeutral — pool admission, memory scaling, staging, retry, LPT):
-#    charge_at, tokens_fitting, admit_queue, place_index, staging_slots_grant,
+# 2. `pool-kernel.ts` (outputNeutral — pool admission, memory scaling, lock-set exclusivity,
+#    release-once, staging, retry, LPT):
+#    charge_at, tokens_fitting, admit_queue, place_index, release_holder, staging_slots_grant,
 #    compile_budget, killed_from_outside, lease_look_at, lease_remaining_ms,
 #    suite_wall, suite_minimum, fewest_threads_within, whole_suite_minimum
 #
@@ -85,7 +86,12 @@ def size_grant(+want: Nat, +grant: Nat, +ceiling: Nat, gated: Bool) -> Nat:
     case False{}:
       cap_ceiling(min_nat(want, grant), ceiling)
 
-# --- 2. KiB-normalized proportional & affine memory scaling (pool-kernel) ---------------
+# --- 2. KiB-normalized tagged memory models (Flat / Proportional / Affine) --------------
+
+type MemoryModel is Data:
+  MemFlat{kib: Nat}
+  MemProportional{peak_kib: Nat, measured: Nat}
+  MemAffine{base_kib: Nat, per_job_kib: Nat}
 
 def ceil_div(+num: Nat, +denom: Nat) -> Nat:
   match denom:
@@ -99,7 +105,7 @@ def charge_scaled(+peak_kib: Nat, +measured: Nat, +tokens: Nat, within: Bool) ->
     case True{}:
       peak_kib
     case False{}:
-      ceil_div(Nat.mul(peak_kib, tokens), measured)
+      ceil_div(Nat.mul(tokens, peak_kib), measured)
 
 def charge_proportional(+peak_kib: Nat, +measured: Nat, +tokens: Nat) -> Nat:
   match measured:
@@ -108,69 +114,80 @@ def charge_proportional(+peak_kib: Nat, +measured: Nat, +tokens: Nat) -> Nat:
     case 1n+m:
       charge_scaled(peak_kib, 1n+m, tokens, Nat.is_le(tokens, 1n+m))
 
-# KiB charged for `tokens` workers:
-# - When `per_token_kib > 0` (affine model): `base_kib + per_token_kib * tokens`.
-# - When `per_token_kib == 0` (proportional/flat model): `peak_kib` when `measured == 0` or
-#   `tokens <= measured`, else `ceil(peak_kib * tokens / measured)`.
-def charge_at(+peak_kib: Nat, +measured: Nat, +base_kib: Nat, +per_token_kib: Nat, +tokens: Nat) -> Nat:
-  match per_token_kib:
-    case 0n:
-      charge_proportional(peak_kib, measured, tokens)
-    case 1n+pt:
-      Nat.add(base_kib, Nat.mul(1n+pt, tokens))
+def charge_raw(+mem: MemoryModel, +tokens: Nat) -> Nat:
+  match mem:
+    case MemFlat{f}:
+      f
+    case MemProportional{p, m}:
+      charge_proportional(p, m, tokens)
+    case MemAffine{b, s}:
+      Nat.add(b, Nat.mul(tokens, s))
 
-# Minimum single-token KiB charge required to admit a request.
-def ask_min_kib(+peak_kib: Nat, +base_kib: Nat, +per_token_kib: Nat) -> Nat:
-  match per_token_kib:
+# KiB charged for `tokens` jobs with an explicit lower floor `floor_kib`:
+# - `tokens == 0`: 0
+# - `tokens > 0`: `max(raw(mem, tokens), floor_kib)` where:
+#   - `MemFlat{f}` -> `f`
+#   - `MemProportional{p, m}` -> `max(p, ceil(p * tokens / m))` (flat `p` when `m == 0`)
+#   - `MemAffine{b, s}` -> `b + s * tokens`
+def charge_at(+mem: MemoryModel, +floor_kib: Nat, +tokens: Nat) -> Nat:
+  match tokens:
     case 0n:
-      peak_kib
-    case 1n+pt:
-      Nat.add(base_kib, 1n+pt)
+      0n
+    case 1n+t:
+      max_nat(charge_raw(mem, 1n+t), floor_kib)
 
-def fit_scaled(+peak_kib: Nat, +measured: Nat, +most: Nat, +room_kib: Nat, flat: Bool) -> Nat:
-  match flat:
-    case True{}:
+def fit_flat(+f: Nat, +most: Nat, +room_kib: Nat) -> Nat:
+  if_nat(Nat.is_le(f, room_kib), most, 0n)
+
+def fit_prop_pos(+p1: Nat, +m1: Nat, +most: Nat, +room_kib: Nat) -> Nat:
+  if_nat(
+    Nat.is_le(1n+p1, room_kib),
+    min_nat(most, Nat.div(Nat.mul(room_kib, 1n+m1), 1n+p1)),
+    0n,
+  )
+
+def fit_prop(+p: Nat, +m: Nat, +most: Nat, +room_kib: Nat) -> Nat:
+  match p m:
+    case 0n m0:
       most
-    case False{}:
-      min_nat(most, Nat.div(Nat.mul(room_kib, measured), peak_kib))
+    case 1n+p1 0n:
+      if_nat(Nat.is_le(1n+p1, room_kib), most, 0n)
+    case 1n+p1 1n+m1:
+      fit_prop_pos(p1, m1, most, room_kib)
 
-def fit_in_room(+peak_kib: Nat, +measured: Nat, +most: Nat, +room_kib: Nat, fits: Bool) -> Nat:
-  match fits:
+def fit_affine_room(ok_b: Bool, +s: Nat, +b: Nat, +most: Nat, +room_kib: Nat) -> Nat:
+  match ok_b s:
+    case False{} s0:
+      0n
+    case True{} 0n:
+      most
+    case True{} 1n+s1:
+      min_nat(most, Nat.div(Nat.sub(room_kib, b), 1n+s1))
+
+def fit_mem(+mem: MemoryModel, +most: Nat, +room_kib: Nat) -> Nat:
+  match mem:
+    case MemFlat{f}:
+      fit_flat(f, most, room_kib)
+    case MemProportional{p, m}:
+      fit_prop(p, m, most, room_kib)
+    case MemAffine{b, s}:
+      fit_affine_room(Nat.is_le(b, room_kib), s, b, most, room_kib)
+
+def fit_after_floor(+mem: MemoryModel, +most: Nat, +room_kib: Nat, ok_floor: Bool) -> Nat:
+  match ok_floor:
     case False{}:
       0n
     case True{}:
-      fit_scaled(
-        peak_kib,
-        measured,
-        most,
-        room_kib,
-        Bool.or(
-          Bool.or(Nat.is_eq(measured, 0n), Nat.is_eq(peak_kib, 0n)),
-          Nat.is_le(most, measured),
-        ),
-      )
+      fit_mem(mem, most, room_kib)
 
-def fit_affine(+base_kib: Nat, +pt: Nat, +most: Nat, +room_kib: Nat, fits: Bool) -> Nat:
-  match fits:
-    case False{}:
-      0n
-    case True{}:
-      min_nat(most, Nat.div(Nat.sub(room_kib, base_kib), 1n+pt))
-
-# Maximum tokens up to `most` whose KiB charge fits within `room_kib`; 0 if 1 token exceeds `room_kib`.
-def tokens_fitting(
-  +peak_kib: Nat,
-  +measured: Nat,
-  +base_kib: Nat,
-  +per_token_kib: Nat,
-  +most: Nat,
-  +room_kib: Nat,
-) -> Nat:
-  match per_token_kib:
+# Maximum jobs up to `most` whose KiB charge `C(k) = max(raw(k), floor_kib)` fits within `room_kib`;
+# returns 0 when `most == 0`, `room_kib < floor_kib`, or `C(1) > room_kib`.
+def tokens_fitting(+mem: MemoryModel, +floor_kib: Nat, +most: Nat, +room_kib: Nat) -> Nat:
+  match most:
     case 0n:
-      fit_in_room(peak_kib, measured, most, room_kib, Nat.is_le(peak_kib, room_kib))
-    case 1n+pt:
-      fit_affine(base_kib, pt, most, room_kib, Nat.is_le(Nat.add(base_kib, 1n+pt), room_kib))
+      0n
+    case 1n+m:
+      fit_after_floor(mem, 1n+m, room_kib, Nat.is_le(floor_kib, room_kib))
 
 # --- 3. Singleflight compile budget in MiB (pool-kernel) --------------------------------
 
@@ -194,17 +211,17 @@ def compile_budget(+cores: Nat, +run_mem_mib: Nat) -> CompileBudget:
         min_nat(Nat.div(Nat.mul(1n+m, 52n), 100n), 18432n),
       }
 
-# --- 4. Unified CPU + KiB Memory pool admission with optional WaitMemory backfill -------
+# --- 4. Unified CPU + KiB Memory + Lock-Set pool admission ------------------------------
 
 type Ask is Data:
   Ask{
     id: Nat,
     want: Nat,
-    peak_kib: Nat,
-    measured: Nat,
-    base_kib: Nat,
-    per_token_kib: Nat,
+    memory: MemoryModel,
+    floor_kib: Nat,
+    lock_set: +List<Nat>,
     alone: Bool,
+    gated: Bool,
     lend: Bool,
     left: Nat,
   }
@@ -218,13 +235,15 @@ type WaitReason is Data:
   WaitMemory{}
   WaitAlone{}
   WaitSettle{}
+  WaitLock{}
 
 type AdmitResult is Data:
   AdmitResult{grants: +List<Grant>, waiting: WaitReason, free: Nat, held_kib: Nat}
 
 type Step is Data:
   Stop{reason: WaitReason}
-  Take{grant: Grant, stop_after: Bool}
+  Skip{reason: WaitReason}
+  Take{grant: Grant, locks: +List<Nat>, stop_after: Bool, stop_reason: WaitReason}
 
 def ar_grants(r: AdmitResult) -> +List<Grant>:
   match r:
@@ -235,6 +254,11 @@ def ar_free(r: AdmitResult) -> Nat:
   match r:
     case AdmitResult{g, w, f, hm}:
       f
+
+def ar_held(r: AdmitResult) -> Nat:
+  match r:
+    case AdmitResult{g, w, f, hm}:
+      hm
 
 def ar_cons(+g: Grant, r: AdmitResult) -> AdmitResult:
   match r:
@@ -253,21 +277,33 @@ def first_wait(prev: WaitReason, +next: WaitReason) -> WaitReason:
       WaitAlone{}
     case WaitSettle{}:
       WaitSettle{}
+    case WaitLock{}:
+      WaitLock{}
 
-def oversized_tokens(+most: Nat, +measured: Nat, +per_token_kib: Nat) -> Nat:
-  match measured per_token_kib:
-    case 0n 0n:
-      most
-    case 0n 1n+pt:
-      1n
-    case 1n+m ptk:
-      1n
+def nat_in(+x: Nat, xs: +List<Nat>) -> Bool:
+  match xs:
+    case Nil{}:
+      False{}
+    case Con{h, t}:
+      Bool.or(Nat.is_eq(x, h), nat_in(x, t))
+
+def locks_disjoint(a: +List<Nat>, +b: +List<Nat>) -> Bool:
+  match a:
+    case Nil{}:
+      True{}
+    case Con{h, t}:
+      Bool.and(Bool.not(nat_in(h, b)), locks_disjoint(t, b))
+
+def locks_union(a: +List<Nat>, +b: +List<Nat>) -> +List<Nat>:
+  match a:
+    case Nil{}:
+      b
+    case Con{h, t}:
+      h <> locks_union(t, b)
 
 def decide_tokens(
-  +peak_kib: Nat,
-  +measured: Nat,
-  +base_kib: Nat,
-  +per_token_kib: Nat,
+  +mem: MemoryModel,
+  +floor_kib: Nat,
   +most: Nat,
   +room_kib: Nat,
   +has_mem: Bool,
@@ -279,43 +315,46 @@ def decide_tokens(
     case True{}:
       match oversized:
         case True{}:
-          oversized_tokens(most, measured, per_token_kib)
+          1n
         case False{}:
-          tokens_fitting(peak_kib, measured, base_kib, per_token_kib, most, room_kib)
+          tokens_fitting(mem, floor_kib, most, room_kib)
 
-def decide_charge(
-  +peak_kib: Nat,
-  +measured: Nat,
-  +base_kib: Nat,
-  +per_token_kib: Nat,
-  +tokens: Nat,
-  has_mem: Bool,
-) -> Nat:
+def decide_charge(+mem: MemoryModel, +floor_kib: Nat, +tokens: Nat, has_mem: Bool) -> Nat:
   match has_mem:
     case False{}:
       0n
     case True{}:
-      charge_at(peak_kib, measured, base_kib, per_token_kib, tokens)
+      charge_at(mem, floor_kib, tokens)
+
+def stop_wait_for(alone: Bool) -> WaitReason:
+  match alone:
+    case True{}:
+      WaitAlone{}
+    case False{}:
+      WaitMemory{}
 
 def make_take(
   +id: Nat,
-  +peak_kib: Nat,
-  +measured: Nat,
-  +base_kib: Nat,
-  +per_token_kib: Nat,
+  +mem: MemoryModel,
+  +floor_kib: Nat,
+  +locks: +List<Nat>,
   +alone: Bool,
   +has_mem: Bool,
   +oversized: Bool,
   +toks: Nat,
 ) -> Step:
-  Take{Grant{id, toks, decide_charge(peak_kib, measured, base_kib, per_token_kib, toks, has_mem), oversized}, alone}
+  Take{
+    Grant{id, toks, decide_charge(mem, floor_kib, toks, has_mem), oversized},
+    locks,
+    Bool.or(alone, oversized),
+    stop_wait_for(alone),
+  }
 
 def step_with_cpu(
   +id: Nat,
-  +peak_kib: Nat,
-  +measured: Nat,
-  +base_kib: Nat,
-  +per_token_kib: Nat,
+  +mem: MemoryModel,
+  +floor_kib: Nat,
+  +locks: +List<Nat>,
   +alone: Bool,
   +has_mem: Bool,
   +oversized: Bool,
@@ -328,23 +367,21 @@ def step_with_cpu(
     case 1n+m:
       make_take(
         id,
-        peak_kib,
-        measured,
-        base_kib,
-        per_token_kib,
+        mem,
+        floor_kib,
+        locks,
         alone,
         has_mem,
         oversized,
-        decide_tokens(peak_kib, measured, base_kib, per_token_kib, 1n+m, room_kib, has_mem, oversized),
+        decide_tokens(mem, floor_kib, 1n+m, room_kib, has_mem, oversized),
       )
 
 def step_with_mem(
   +id: Nat,
   +want: Nat,
-  +peak_kib: Nat,
-  +measured: Nat,
-  +base_kib: Nat,
-  +per_token_kib: Nat,
+  +mem: MemoryModel,
+  +floor_kib: Nat,
+  +locks: +List<Nat>,
   +alone: Bool,
   +free: Nat,
   +has_mem: Bool,
@@ -356,20 +393,20 @@ def step_with_mem(
     case True{}:
       Stop{WaitMemory{}}
     case False{}:
-      step_with_cpu(id, peak_kib, measured, base_kib, per_token_kib, alone, has_mem, oversized, room_kib, min_nat(want, free))
+      step_with_cpu(id, mem, floor_kib, locks, alone, has_mem, oversized, room_kib, min_nat(want, free))
 
 def step_check_mem(
   +id: Nat,
   +want: Nat,
-  +peak_kib: Nat,
-  +measured: Nat,
-  +base_kib: Nat,
-  +per_token_kib: Nat,
+  +mem: MemoryModel,
+  +floor_kib: Nat,
+  +locks: +List<Nat>,
   +alone: Bool,
   +free: Nat,
   +has_mem: Bool,
   +cap_kib: Nat,
   +held_kib: Nat,
+  +holders: Nat,
   +min_kib: Nat,
   +oversized: Bool,
   +room_kib: Nat,
@@ -377,10 +414,9 @@ def step_check_mem(
   step_with_mem(
     id,
     want,
-    peak_kib,
-    measured,
-    base_kib,
-    per_token_kib,
+    mem,
+    floor_kib,
+    locks,
     alone,
     free,
     has_mem,
@@ -388,22 +424,25 @@ def step_check_mem(
     room_kib,
     Bool.and(
       has_mem,
-      Bool.and(Nat.is_gt(Nat.add(min_kib, held_kib), cap_kib), Bool.not(Bool.and(oversized, Nat.is_eq(held_kib, 0n)))),
+      Bool.and(
+        Nat.is_gt(Nat.add(min_kib, held_kib), cap_kib),
+        Bool.not(Bool.and(oversized, Bool.and(Nat.is_eq(holders, 0n), Nat.is_eq(held_kib, 0n)))),
+      ),
     ),
   )
 
 def step_with_settle(
   +id: Nat,
   +want: Nat,
-  +peak_kib: Nat,
-  +measured: Nat,
-  +base_kib: Nat,
-  +per_token_kib: Nat,
+  +mem: MemoryModel,
+  +floor_kib: Nat,
+  +locks: +List<Nat>,
   +alone: Bool,
   +free: Nat,
   +has_mem: Bool,
   +cap_kib: Nat,
   +held_kib: Nat,
+  +holders: Nat,
   settle_blocked: Bool,
 ) -> Step:
   match settle_blocked:
@@ -413,33 +452,69 @@ def step_with_settle(
       step_check_mem(
         id,
         want,
-        peak_kib,
-        measured,
-        base_kib,
-        per_token_kib,
+        mem,
+        floor_kib,
+        locks,
         alone,
         free,
         has_mem,
         cap_kib,
         held_kib,
-        ask_min_kib(peak_kib, base_kib, per_token_kib),
-        Bool.and(has_mem, Nat.is_gt(ask_min_kib(peak_kib, base_kib, per_token_kib), cap_kib)),
+        holders,
+        charge_at(mem, floor_kib, 1n),
+        Bool.and(has_mem, Nat.is_gt(charge_at(mem, floor_kib, 1n), cap_kib)),
         Nat.sub(cap_kib, held_kib),
       )
 
-def step_with_alone(
+def step_with_lock(
   +id: Nat,
   +want: Nat,
-  +peak_kib: Nat,
-  +measured: Nat,
-  +base_kib: Nat,
-  +per_token_kib: Nat,
+  +mem: MemoryModel,
+  +floor_kib: Nat,
+  +locks: +List<Nat>,
   +alone: Bool,
   +lend: Bool,
   +free: Nat,
   +has_mem: Bool,
   +cap_kib: Nat,
   +held_kib: Nat,
+  +holders: Nat,
+  +lendable: Bool,
+  lock_ok: Bool,
+) -> Step:
+  match lock_ok:
+    case False{}:
+      Skip{WaitLock{}}
+    case True{}:
+      step_with_settle(
+        id,
+        want,
+        mem,
+        floor_kib,
+        locks,
+        alone,
+        free,
+        has_mem,
+        cap_kib,
+        held_kib,
+        holders,
+        Bool.and(lend, Bool.not(lendable)),
+      )
+
+def step_with_alone(
+  +id: Nat,
+  +want: Nat,
+  +mem: MemoryModel,
+  +floor_kib: Nat,
+  +locks: +List<Nat>,
+  +alone: Bool,
+  +lend: Bool,
+  +free: Nat,
+  +has_mem: Bool,
+  +cap_kib: Nat,
+  +held_kib: Nat,
+  +holders: Nat,
+  +active_locks: +List<Nat>,
   +lendable: Bool,
   alone_blocked: Bool,
 ) -> Step:
@@ -447,19 +522,21 @@ def step_with_alone(
     case True{}:
       Stop{WaitAlone{}}
     case False{}:
-      step_with_settle(
+      step_with_lock(
         id,
         want,
-        peak_kib,
-        measured,
-        base_kib,
-        per_token_kib,
+        mem,
+        floor_kib,
+        locks,
         alone,
+        lend,
         free,
         has_mem,
         cap_kib,
         held_kib,
-        Bool.and(lend, Bool.not(lendable)),
+        holders,
+        lendable,
+        locks_disjoint(locks, active_locks),
       )
 
 def admit_step(
@@ -469,42 +546,28 @@ def admit_step(
   +cap_kib: Nat,
   +held_kib: Nat,
   +holders: Nat,
+  +active_locks: +List<Nat>,
   +lendable: Bool,
 ) -> Step:
   match req:
-    case Ask{+id, +want, +peak_kib, +measured, +base_kib, +per_token_kib, +alone, +lend, +left}:
+    case Ask{+id, +want, +mem, +floor_kib, +locks, +alone, +gated, +lend, +left}:
       step_with_alone(
         id,
         want,
-        peak_kib,
-        measured,
-        base_kib,
-        per_token_kib,
+        mem,
+        floor_kib,
+        locks,
         alone,
         lend,
         free,
         has_mem,
         cap_kib,
         held_kib,
+        holders,
+        active_locks,
         lendable,
         Bool.and(alone, Nat.is_gt(holders, 0n)),
       )
-
-def is_wait_memory(w: WaitReason) -> Bool:
-  match w:
-    case WaitMemory{}:
-      True{}
-    case WaitNone{}:
-      False{}
-    case WaitCpu{}:
-      False{}
-    case WaitAlone{}:
-      False{}
-    case WaitSettle{}:
-      False{}
-
-def can_backfill_stop(+allow_backfill: Bool, +reason: WaitReason) -> Bool:
-  Bool.and(allow_backfill, is_wait_memory(reason))
 
 def admit_after(
   +rest: +List<Ask>,
@@ -514,6 +577,7 @@ def admit_after(
   +cap_kib: Nat,
   +held_kib: Nat,
   +holders: Nat,
+  +active_locks: +List<Nat>,
   +lendable: Bool,
   +allow_backfill: Bool,
   +wait_acc: WaitReason,
@@ -523,21 +587,38 @@ def admit_after(
       match st:
         case Stop{reason}:
           AdmitResult{[], first_wait(wait_acc, reason), free, held_kib}
-        case Take{Grant{+id, +toks, +chg, +ov}, stop_after}:
+        case Skip{reason}:
+          AdmitResult{[], first_wait(wait_acc, reason), free, held_kib}
+        case Take{Grant{+id, +toks, +chg, +ov}, req_locks, stop_after, stop_reason}:
           AdmitResult{[Grant{id, toks, chg, ov}], wait_acc, Nat.sub(free, toks), Nat.add(held_kib, chg)}
     case Con{+next_req, +next_rest}:
       match st:
+        case Skip{+reason}:
+          admit_after(
+            next_rest,
+            admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable),
+            free,
+            has_mem,
+            cap_kib,
+            held_kib,
+            holders,
+            active_locks,
+            lendable,
+            allow_backfill,
+            first_wait(wait_acc, reason),
+          )
         case Stop{+reason}:
           match reason allow_backfill:
             case WaitMemory{} True{}:
               admit_after(
                 next_rest,
-                admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, lendable),
+                admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable),
                 free,
                 has_mem,
                 cap_kib,
                 held_kib,
                 holders,
+                active_locks,
                 lendable,
                 True{},
                 first_wait(wait_acc, WaitMemory{}),
@@ -552,10 +633,12 @@ def admit_after(
               AdmitResult{[], first_wait(wait_acc, WaitAlone{}), free, held_kib}
             case WaitSettle{} bf0:
               AdmitResult{[], first_wait(wait_acc, WaitSettle{}), free, held_kib}
-        case Take{Grant{+id, +toks, +chg, +ov}, stop_after}:
+            case WaitLock{} bf0:
+              AdmitResult{[], first_wait(wait_acc, WaitLock{}), free, held_kib}
+        case Take{Grant{+id, +toks, +chg, +ov}, +req_locks, stop_after, +stop_reason}:
           match stop_after:
             case True{}:
-              AdmitResult{[Grant{id, toks, chg, ov}], first_wait(wait_acc, WaitAlone{}), Nat.sub(free, toks), Nat.add(held_kib, chg)}
+              AdmitResult{[Grant{id, toks, chg, ov}], first_wait(wait_acc, stop_reason), Nat.sub(free, toks), Nat.add(held_kib, chg)}
             case False{}:
               ar_cons(
                 Grant{id, toks, chg, ov},
@@ -568,6 +651,7 @@ def admit_after(
                     cap_kib,
                     Nat.add(held_kib, chg),
                     Nat.add(holders, 1n),
+                    locks_union(req_locks, active_locks),
                     lendable,
                   ),
                   Nat.sub(free, toks),
@@ -575,6 +659,7 @@ def admit_after(
                   cap_kib,
                   Nat.add(held_kib, chg),
                   Nat.add(holders, 1n),
+                  locks_union(req_locks, active_locks),
                   lendable,
                   allow_backfill,
                   wait_acc,
@@ -588,6 +673,7 @@ def admit_loop(
   +cap_kib: Nat,
   +held_kib: Nat,
   +holders: Nat,
+  +active_locks: +List<Nat>,
   +lendable: Bool,
   +allow_backfill: Bool,
 ) -> AdmitResult:
@@ -597,12 +683,13 @@ def admit_loop(
     case Con{+req, +rest}:
       admit_after(
         rest,
-        admit_step(req, free, has_mem, cap_kib, held_kib, holders, lendable),
+        admit_step(req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable),
         free,
         has_mem,
         cap_kib,
         held_kib,
         holders,
+        active_locks,
         lendable,
         allow_backfill,
         WaitNone{},
@@ -623,6 +710,7 @@ def admit_queue(
   +held_kib: Nat,
   +holders: Nat,
   alone_held: Bool,
+  +held_locks: +List<Nat>,
   +lendable: Bool,
   +allow_backfill: Bool,
 ) -> AdmitResult:
@@ -630,7 +718,72 @@ def admit_queue(
     case True{}:
       admit_when_alone(queue, free, held_kib)
     case False{}:
-      admit_loop(queue, free, has_mem, cap_kib, held_kib, holders, lendable, allow_backfill)
+      admit_loop(queue, free, has_mem, cap_kib, held_kib, holders, held_locks, lendable, allow_backfill)
+
+# --- Release-once holder accounting (pool-kernel) ---------------------------------------
+
+type Holder is Data:
+  Holder{id: Nat, tokens: Nat, charge_kib: Nat, exclusive: Bool}
+
+type ReleaseResult is Data:
+  ReleaseResult{released: Bool, free: Nat, held_kib: Nat, holders: +List<Holder>}
+
+def rr_released(r: ReleaseResult) -> Bool:
+  match r:
+    case ReleaseResult{rel, f, hk, hs}:
+      rel
+
+def rr_free(r: ReleaseResult) -> Nat:
+  match r:
+    case ReleaseResult{rel, f, hk, hs}:
+      f
+
+def rr_held(r: ReleaseResult) -> Nat:
+  match r:
+    case ReleaseResult{rel, f, hk, hs}:
+      hk
+
+def rr_holders(r: ReleaseResult) -> +List<Holder>:
+  match r:
+    case ReleaseResult{rel, f, hk, hs}:
+      hs
+
+def rr_cons(+h: Holder, r: ReleaseResult) -> ReleaseResult:
+  match r:
+    case ReleaseResult{rel, f, hk, hs}:
+      ReleaseResult{rel, f, hk, h <> hs}
+
+def release_holder_if(
+  eq: Bool,
+  +h: Holder,
+  +toks: Nat,
+  +chg: Nat,
+  +rest: +List<Holder>,
+  +free: Nat,
+  +held_kib: Nat,
+  rest_res: ReleaseResult,
+) -> ReleaseResult:
+  match eq:
+    case True{}:
+      ReleaseResult{True{}, Nat.add(free, toks), Nat.sub(held_kib, chg), rest}
+    case False{}:
+      rr_cons(h, rest_res)
+
+def release_holder(+id: Nat, +free: Nat, +held_kib: Nat, hs: +List<Holder>) -> ReleaseResult:
+  match hs:
+    case Nil{}:
+      ReleaseResult{False{}, free, held_kib, []}
+    case Con{Holder{+hid, +toks, +chg, +ex}, +t}:
+      release_holder_if(
+        Nat.is_eq(id, hid),
+        Holder{hid, toks, chg, ex},
+        toks,
+        chg,
+        t,
+        free,
+        held_kib,
+        release_holder(id, free, held_kib, t),
+      )
 
 # --- Queue placement: alone first, normal leaves next, lent leaves by remaining work desc ---
 
@@ -645,21 +798,21 @@ def place_alone(queue: +List<Ask>) -> Nat:
   match queue:
     case Nil{}:
       0n
-    case Con{Ask{id, want, pk, m, bk, ptk, alone, lend, left}, t}:
+    case Con{Ask{id, want, mem, fl, ls, alone, gated, lend, left}, t}:
       place_match(Bool.not(alone), place_alone(t))
 
 def place_leaf(queue: +List<Ask>) -> Nat:
   match queue:
     case Nil{}:
       0n
-    case Con{Ask{id, want, pk, m, bk, ptk, alone, lend, left}, t}:
+    case Con{Ask{id, want, mem, fl, ls, alone, gated, lend, left}, t}:
       place_match(lend, place_leaf(t))
 
 def place_lend(queue: +List<Ask>, +new_left: Nat) -> Nat:
   match queue:
     case Nil{}:
       0n
-    case Con{Ask{id, want, pk, m, bk, ptk, alone, lend, left}, t}:
+    case Con{Ask{id, want, mem, fl, ls, alone, gated, lend, left}, t}:
       place_match(Bool.and(lend, Nat.is_lt(left, new_left)), place_lend(t, new_left))
 
 def place_index(queue: +List<Ask>, alone: Bool, lend: Bool, +left: Nat) -> Nat:
@@ -1991,87 +2144,794 @@ def bounds_waiting_pauses_idle(idle, cac, car, ce, fix, tot, q, holds, ir, lim, 
     case BoundLimits{im, cm, fm, tm}:
       {==}
 
-# --- Pool Kernel Laws: charge_at & tokens_fitting ---
+# --- Pool Kernel Laws: Arithmetic & Euclidean Division Lemmas ---
 
-law charge_flat_unmeasured:
-  for +peak_kib: Nat
-  for +base_kib: Nat
-  for +tokens: Nat
-  {charge_at(peak_kib, 0n, base_kib, 0n, tokens) == peak_kib : Nat}
+def add_succ_r(+a: Nat, +b: Nat) -> {Nat.add(a, 1n+b) == 1n+Nat.add(a, b) : Nat}:
+  match a:
+    case 0n:
+      {==}
+    case 1n+ap:
+      %add_succ_r(ap, b) : {1n+Nat.add(ap, 1n+b) == 1n+_ : Nat}
+      {==}
 
-def charge_flat_unmeasured(peak_kib, base_kib, tokens):
+def add_comm(+a: Nat, +b: Nat) -> {Nat.add(a, b) == Nat.add(b, a) : Nat}:
+  match a:
+    case 0n:
+      Equal.sym(Nat, Nat.add(b, 0n), b, add_zero_r(b))
+    case 1n+ap:
+      Equal.trans(Nat,
+        1n+Nat.add(ap, b),
+        1n+Nat.add(b, ap),
+        Nat.add(b, 1n+ap),
+        Equal.cong(Nat, Nat, x => 1n+x, Nat.add(ap, b), Nat.add(b, ap), add_comm(ap, b)),
+        Equal.sym(Nat, Nat.add(b, 1n+ap), 1n+Nat.add(b, ap), add_succ_r(b, ap)))
+
+def add_le_l(+a: Nat, +b: Nat, +c: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.is_le(Nat.add(c, a), Nat.add(c, b)) == True{} : Bool}:
+  match c:
+    case 0n:
+      h
+    case 1n+cp:
+      add_le_l(a, b, cp, h)
+
+def add_le_r(+a: Nat, +b: Nat, +c: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.is_le(Nat.add(a, c), Nat.add(b, c)) == True{} : Bool}:
+  match a b:
+    case 0n 0n:
+      is_le_refl(c)
+    case 0n 1n+bp:
+      Equal.trans(Bool,
+        Nat.is_le(c, Nat.add(1n+bp, c)),
+        Nat.is_le(Nat.add(c, 0n), Nat.add(c, 1n+bp)),
+        True{},
+        Equal.trans(Bool,
+          Nat.is_le(c, Nat.add(1n+bp, c)),
+          Nat.is_le(Nat.add(c, 0n), Nat.add(1n+bp, c)),
+          Nat.is_le(Nat.add(c, 0n), Nat.add(c, 1n+bp)),
+          Equal.cong(Nat, Bool, x => Nat.is_le(x, Nat.add(1n+bp, c)), c, Nat.add(c, 0n), Equal.sym(Nat, Nat.add(c, 0n), c, add_zero_r(c))),
+          Equal.cong(Nat, Bool, x => Nat.is_le(Nat.add(c, 0n), x), Nat.add(1n+bp, c), Nat.add(c, 1n+bp), add_comm(1n+bp, c))),
+        add_le_l(0n, 1n+bp, c, {==}))
+    case 1n+ap 0n:
+      false_ne_true({Nat.is_le(Nat.add(1n+ap, c), c) == True{} : Bool}, h)
+    case 1n+ap 1n+bp:
+      add_le_r(ap, bp, c, h)
+
+def add_le_compat(+a: Nat, +b: Nat, +c: Nat, +d: Nat, hab: {Nat.is_le(a, b) == True{} : Bool}, hcd: {Nat.is_le(c, d) == True{} : Bool}) -> {Nat.is_le(Nat.add(a, c), Nat.add(b, d)) == True{} : Bool}:
+  is_le_trans(Nat.add(a, c), Nat.add(b, c), Nat.add(b, d), add_le_r(a, b, c, hab), add_le_l(c, d, b, hcd))
+
+def le_add_r(+a: Nat, +b: Nat) -> {Nat.is_le(a, Nat.add(a, b)) == True{} : Bool}:
+  match a:
+    case 0n:
+      is_le_zero_l(b)
+    case 1n+ap:
+      le_add_r(ap, b)
+
+def le_add_l(+a: Nat, +b: Nat) -> {Nat.is_le(b, Nat.add(a, b)) == True{} : Bool}:
+  Equal.trans(Bool,
+    Nat.is_le(b, Nat.add(a, b)),
+    Nat.is_le(b, Nat.add(b, a)),
+    True{},
+    Equal.cong(Nat, Bool, x => Nat.is_le(b, x), Nat.add(a, b), Nat.add(b, a), add_comm(a, b)),
+    le_add_r(b, a))
+
+def add_le_cancel_r.absurd(+a: Nat, +c: Nat, h: {Nat.is_le(1n+Nat.add(a, c), c) == True{} : Bool}) -> {False{} == True{} : Bool}:
+  match c:
+    case 0n:
+      h
+    case 1n+cp:
+      add_le_cancel_r.absurd(a, cp,
+        Equal.trans(Bool,
+          Nat.is_le(1n+Nat.add(a, cp), cp),
+          Nat.is_le(Nat.add(a, 1n+cp), cp),
+          True{},
+          Equal.cong(Nat, Bool, x => Nat.is_le(x, cp), 1n+Nat.add(a, cp), Nat.add(a, 1n+cp), Equal.sym(Nat, Nat.add(a, 1n+cp), 1n+Nat.add(a, cp), add_succ_r(a, cp))),
+          h))
+
+def add_le_cancel_r(+a: Nat, +b: Nat, +c: Nat, h: {Nat.is_le(Nat.add(a, c), Nat.add(b, c)) == True{} : Bool}) -> {Nat.is_le(a, b) == True{} : Bool}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 0n 1n+bp:
+      {==}
+    case 1n+ap 0n:
+      add_le_cancel_r.absurd(ap, c, h)
+    case 1n+ap 1n+bp:
+      add_le_cancel_r(ap, bp, c, h)
+
+def is_le_succ_absurd(-A: Type, +a: Nat, h: {Nat.is_le(1n+a, a) == True{} : Bool}) -> A:
+  match a:
+    case 0n:
+      false_ne_true(A, h)
+    case 1n+ap:
+      is_le_succ_absurd(A, ap, h)
+
+def is_le_false_is_succ_le(+a: Nat, +b: Nat, h: {Nat.is_le(a, b) == False{} : Bool}) -> {Nat.is_le(1n+b, a) == True{} : Bool}:
+  match a b:
+    case 0n 0n:
+      true_ne_false({Nat.is_le(1n, 0n) == True{} : Bool}, h)
+    case 0n 1n+bp:
+      true_ne_false({Nat.is_le(1n+(1n+bp), 0n) == True{} : Bool}, h)
+    case 1n+ap 0n:
+      is_le_zero_l(ap)
+    case 1n+ap 1n+bp:
+      is_le_false_is_succ_le(ap, bp, h)
+
+def le_by_contra.go(+a: Nat, +b: Nat, +f: Bool, ef: {Nat.is_le(a, b) == f : Bool}, contra: {Nat.is_le(1n+b, a) == True{} : Bool} -> Empty) -> {f == True{} : Bool}:
+  match f:
+    case True{}:
+      {==}
+    case False{}:
+      Empty.absurd({False{} == True{} : Bool}, contra(is_le_false_is_succ_le(a, b, ef)))
+
+def le_by_contra(+a: Nat, +b: Nat, contra: {Nat.is_le(1n+b, a) == True{} : Bool} -> Empty) -> {Nat.is_le(a, b) == True{} : Bool}:
+  le_by_contra.go(a, b, Nat.is_le(a, b), {==}, contra)
+
+def mul_zero_r(+a: Nat) -> {Nat.mul(a, 0n) == 0n : Nat}:
+  match a:
+    case 0n:
+      {==}
+    case 1n+ap:
+      mul_zero_r(ap)
+
+def mul_succ_r(+a: Nat, +b: Nat) -> {Nat.mul(a, 1n+b) == Nat.add(a, Nat.mul(a, b)) : Nat}:
+  match a:
+    case 0n:
+      {==}
+    case 1n+ap:
+      Equal.trans(Nat,
+        1n+Nat.add(b, Nat.mul(ap, 1n+b)),
+        1n+Nat.add(b, Nat.add(ap, Nat.mul(ap, b))),
+        1n+Nat.add(ap, Nat.add(b, Nat.mul(ap, b))),
+        Equal.cong(Nat, Nat, x => 1n+Nat.add(b, x), Nat.mul(ap, 1n+b), Nat.add(ap, Nat.mul(ap, b)), mul_succ_r(ap, b)),
+        Equal.cong(Nat, Nat, x => 1n+x, Nat.add(b, Nat.add(ap, Nat.mul(ap, b))), Nat.add(ap, Nat.add(b, Nat.mul(ap, b))),
+          Equal.trans(Nat,
+            Nat.add(b, Nat.add(ap, Nat.mul(ap, b))),
+            Nat.add(Nat.add(b, ap), Nat.mul(ap, b)),
+            Nat.add(ap, Nat.add(b, Nat.mul(ap, b))),
+            Equal.sym(Nat, Nat.add(Nat.add(b, ap), Nat.mul(ap, b)), Nat.add(b, Nat.add(ap, Nat.mul(ap, b))), add_assoc(b, ap, Nat.mul(ap, b))),
+            Equal.trans(Nat,
+              Nat.add(Nat.add(b, ap), Nat.mul(ap, b)),
+              Nat.add(Nat.add(ap, b), Nat.mul(ap, b)),
+              Nat.add(ap, Nat.add(b, Nat.mul(ap, b))),
+              Equal.cong(Nat, Nat, x => Nat.add(x, Nat.mul(ap, b)), Nat.add(b, ap), Nat.add(ap, b), add_comm(b, ap)),
+              add_assoc(ap, b, Nat.mul(ap, b))))))
+
+def mul_comm(+a: Nat, +b: Nat) -> {Nat.mul(a, b) == Nat.mul(b, a) : Nat}:
+  match a:
+    case 0n:
+      Equal.sym(Nat, Nat.mul(b, 0n), 0n, mul_zero_r(b))
+    case 1n+ap:
+      Equal.trans(Nat,
+        Nat.add(b, Nat.mul(ap, b)),
+        Nat.add(b, Nat.mul(b, ap)),
+        Nat.mul(b, 1n+ap),
+        Equal.cong(Nat, Nat, x => Nat.add(b, x), Nat.mul(ap, b), Nat.mul(b, ap), mul_comm(ap, b)),
+        Equal.sym(Nat, Nat.mul(b, 1n+ap), Nat.add(b, Nat.mul(b, ap)), mul_succ_r(b, ap)))
+
+def mul_le_l(+a: Nat, +b: Nat, +c: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.is_le(Nat.mul(a, c), Nat.mul(b, c)) == True{} : Bool}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 0n 1n+bp:
+      is_le_zero_l(Nat.mul(1n+bp, c))
+    case 1n+ap 0n:
+      false_ne_true({Nat.is_le(Nat.mul(1n+ap, c), 0n) == True{} : Bool}, h)
+    case 1n+ap 1n+bp:
+      add_le_l(Nat.mul(ap, c), Nat.mul(bp, c), c, mul_le_l(ap, bp, c, h))
+
+def mul_le_r(+a: Nat, +b: Nat, +c: Nat, h: {Nat.is_le(b, c) == True{} : Bool}) -> {Nat.is_le(Nat.mul(a, b), Nat.mul(a, c)) == True{} : Bool}:
+  Equal.trans(Bool,
+    Nat.is_le(Nat.mul(a, b), Nat.mul(a, c)),
+    Nat.is_le(Nat.mul(b, a), Nat.mul(c, a)),
+    True{},
+    Equal.trans(Bool,
+      Nat.is_le(Nat.mul(a, b), Nat.mul(a, c)),
+      Nat.is_le(Nat.mul(b, a), Nat.mul(a, c)),
+      Nat.is_le(Nat.mul(b, a), Nat.mul(c, a)),
+      Equal.cong(Nat, Bool, x => Nat.is_le(x, Nat.mul(a, c)), Nat.mul(a, b), Nat.mul(b, a), mul_comm(a, b)),
+      Equal.cong(Nat, Bool, x => Nat.is_le(Nat.mul(b, a), x), Nat.mul(a, c), Nat.mul(c, a), mul_comm(a, c))),
+    mul_le_l(b, c, a, h))
+
+def max_ge_r.go(+a: Nat, +b: Nat, +f: Bool, ef: {Nat.is_le(a, b) == f : Bool}) -> {Nat.is_le(b, if_nat(f, b, a)) == True{} : Bool}:
+  match f:
+    case True{}:
+      is_le_refl(b)
+    case False{}:
+      is_le_false_sym(a, b, ef)
+
+def max_ge_r(+a: Nat, +b: Nat) -> {Nat.is_le(b, max_nat(a, b)) == True{} : Bool}:
+  max_ge_r.go(a, b, Nat.is_le(a, b), {==})
+
+def max_mono_l(+a: Nat, +b: Nat, +c: Nat, hab: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.is_le(max_nat(a, c), max_nat(b, c)) == True{} : Bool}:
+  max_le_bound(a, c, max_nat(b, c), is_le_trans(a, b, max_nat(b, c), hab, max_ge_l(b, c)), max_ge_r(b, c))
+
+def min_ge_both.go(+a: Nat, +b: Nat, +c: Nat, +f: Bool, ha: {Nat.is_le(c, a) == True{} : Bool}, hb: {Nat.is_le(c, b) == True{} : Bool}) -> {Nat.is_le(c, if_nat(f, a, b)) == True{} : Bool}:
+  match f:
+    case True{}:
+      ha
+    case False{}:
+      hb
+
+def min_ge_both(+a: Nat, +b: Nat, +c: Nat, ha: {Nat.is_le(c, a) == True{} : Bool}, hb: {Nat.is_le(c, b) == True{} : Bool}) -> {Nat.is_le(c, min_nat(a, b)) == True{} : Bool}:
+  min_ge_both.go(a, b, c, Nat.is_le(a, b), ha, hb)
+
+def sub_le_from_add_le(+a: Nat, +b: Nat, +c: Nat, hab: {Nat.is_le(Nat.add(b, a), c) == True{} : Bool}) -> {Nat.is_le(a, Nat.sub(c, b)) == True{} : Bool}:
+  match b c:
+    case 0n 0n:
+      hab
+    case 0n 1n+cp:
+      hab
+    case 1n+bp 0n:
+      false_ne_true({Nat.is_le(a, 0n) == True{} : Bool}, hab)
+    case 1n+bp 1n+cp:
+      sub_le_from_add_le(a, bp, cp, hab)
+
+# Euclidean division spec for `Nat.divmod.go` (structural induction on `n`):
+# 1) remainder bound: `Pair.snd(Nat.divmod.go(n, m, d, r)) <= m + r`
+# 2) exact reconstruction: `q * (1 + m + r) + rem == n + r + d * (1 + m + r)`
+def divmod_go_rem_le(+n: Nat, +m: Nat, +d: Nat, +r: Nat) -> {Nat.is_le(Pair.snd(Nat, Nat, Nat.divmod.go(n, m, d, r)), Nat.add(m, r)) == True{} : Bool}:
+  match n:
+    case 0n:
+      le_add_l(m, r)
+    case 1n+np:
+      match m:
+        case 0n:
+          Equal.trans(Bool,
+            Nat.is_le(Pair.snd(Nat, Nat, Nat.divmod.go(np, r, 1n+d, 0n)), r),
+            Nat.is_le(Pair.snd(Nat, Nat, Nat.divmod.go(np, r, 1n+d, 0n)), Nat.add(r, 0n)),
+            True{},
+            Equal.cong(Nat, Bool, x => Nat.is_le(Pair.snd(Nat, Nat, Nat.divmod.go(np, r, 1n+d, 0n)), x), r, Nat.add(r, 0n), Equal.sym(Nat, Nat.add(r, 0n), r, add_zero_r(r))),
+            divmod_go_rem_le(np, r, 1n+d, 0n))
+        case 1n+mp:
+          Equal.trans(Bool,
+            Nat.is_le(Pair.snd(Nat, Nat, Nat.divmod.go(np, mp, d, 1n+r)), 1n+Nat.add(mp, r)),
+            Nat.is_le(Pair.snd(Nat, Nat, Nat.divmod.go(np, mp, d, 1n+r)), Nat.add(mp, 1n+r)),
+            True{},
+            Equal.cong(Nat, Bool, x => Nat.is_le(Pair.snd(Nat, Nat, Nat.divmod.go(np, mp, d, 1n+r)), x), 1n+Nat.add(mp, r), Nat.add(mp, 1n+r), Equal.sym(Nat, Nat.add(mp, 1n+r), 1n+Nat.add(mp, r), add_succ_r(mp, r))),
+            divmod_go_rem_le(np, mp, d, 1n+r))
+
+def divmod_go_eq(+n: Nat, +m: Nat, +d: Nat, +r: Nat)
+  -> {Nat.add(Nat.mul(Pair.fst(Nat, Nat, Nat.divmod.go(n, m, d, r)), 1n+Nat.add(m, r)), Pair.snd(Nat, Nat, Nat.divmod.go(n, m, d, r))) == Nat.add(Nat.add(n, r), Nat.mul(d, 1n+Nat.add(m, r))) : Nat}:
+  match n:
+    case 0n:
+      add_comm(Nat.mul(d, 1n+Nat.add(m, r)), r)
+    case 1n+np:
+      match m:
+        case 0n:
+          # Goal: fst(go(np, r, 1+d, 0)) * (1+r) + snd(...) == (1+np) + r + d*(1+r)
+          +ih = divmod_go_eq(np, r, 1n+d, 0n)
+          +mr0 = add_zero_r(r)
+          +lhs = Equal.cong(Nat, Nat, x => Nat.add(Nat.mul(Pair.fst(Nat, Nat, Nat.divmod.go(np, r, 1n+d, 0n)), 1n+x), Pair.snd(Nat, Nat, Nat.divmod.go(np, r, 1n+d, 0n))), r, Nat.add(r, 0n), Equal.sym(Nat, Nat.add(r, 0n), r, mr0))
+          +rhs1 = Equal.cong(Nat, Nat, x => Nat.add(Nat.add(np, 0n), Nat.mul(1n+d, 1n+x)), Nat.add(r, 0n), r, mr0)
+          # np + 0 + (1+d)*(1+r) == np + ((1+r) + d*(1+r)) == (np + (1+r)) + d*(1+r) == ((1+np) + r) + d*(1+r)
+          +rhs2 = Equal.cong(Nat, Nat, x => Nat.add(x, Nat.add(1n+r, Nat.mul(d, 1n+r))), Nat.add(np, 0n), np, add_zero_r(np))
+          +rhs3 = Equal.sym(Nat, Nat.add(Nat.add(np, 1n+r), Nat.mul(d, 1n+r)), Nat.add(np, Nat.add(1n+r, Nat.mul(d, 1n+r))), add_assoc(np, 1n+r, Nat.mul(d, 1n+r)))
+          +rhs4 = Equal.cong(Nat, Nat, x => Nat.add(x, Nat.mul(d, 1n+r)), Nat.add(np, 1n+r), 1n+Nat.add(np, r), add_succ_r(np, r))
+          Equal.trans(Nat,
+            Nat.add(Nat.mul(Pair.fst(Nat, Nat, Nat.divmod.go(np, r, 1n+d, 0n)), 1n+r), Pair.snd(Nat, Nat, Nat.divmod.go(np, r, 1n+d, 0n))),
+            Nat.add(Nat.mul(Pair.fst(Nat, Nat, Nat.divmod.go(np, r, 1n+d, 0n)), 1n+Nat.add(r, 0n)), Pair.snd(Nat, Nat, Nat.divmod.go(np, r, 1n+d, 0n))),
+            Nat.add(1n+Nat.add(np, r), Nat.mul(d, 1n+r)),
+            lhs,
+            Equal.trans(Nat,
+              Nat.add(Nat.mul(Pair.fst(Nat, Nat, Nat.divmod.go(np, r, 1n+d, 0n)), 1n+Nat.add(r, 0n)), Pair.snd(Nat, Nat, Nat.divmod.go(np, r, 1n+d, 0n))),
+              Nat.add(Nat.add(np, 0n), Nat.mul(1n+d, 1n+Nat.add(r, 0n))),
+              Nat.add(1n+Nat.add(np, r), Nat.mul(d, 1n+r)),
+              ih,
+              Equal.trans(Nat,
+                Nat.add(Nat.add(np, 0n), Nat.mul(1n+d, 1n+Nat.add(r, 0n))),
+                Nat.add(Nat.add(np, 0n), Nat.add(1n+r, Nat.mul(d, 1n+r))),
+                Nat.add(1n+Nat.add(np, r), Nat.mul(d, 1n+r)),
+                rhs1,
+                Equal.trans(Nat,
+                  Nat.add(Nat.add(np, 0n), Nat.add(1n+r, Nat.mul(d, 1n+r))),
+                  Nat.add(np, Nat.add(1n+r, Nat.mul(d, 1n+r))),
+                  Nat.add(1n+Nat.add(np, r), Nat.mul(d, 1n+r)),
+                  rhs2,
+                  Equal.trans(Nat,
+                    Nat.add(np, Nat.add(1n+r, Nat.mul(d, 1n+r))),
+                    Nat.add(Nat.add(np, 1n+r), Nat.mul(d, 1n+r)),
+                    Nat.add(1n+Nat.add(np, r), Nat.mul(d, 1n+r)),
+                    rhs3,
+                    rhs4)))))
+        case 1n+mp:
+          # Goal: fst(go(np, mp, d, 1+r)) * (1 + (1+mp+r)) + snd(...) == (1+np) + r + d*(1 + (1+mp+r))
+          +ih = divmod_go_eq(np, mp, d, 1n+r)
+          +ms = add_succ_r(mp, r)
+          +lhs = Equal.cong(Nat, Nat, x => Nat.add(Nat.mul(Pair.fst(Nat, Nat, Nat.divmod.go(np, mp, d, 1n+r)), 1n+x), Pair.snd(Nat, Nat, Nat.divmod.go(np, mp, d, 1n+r))), 1n+Nat.add(mp, r), Nat.add(mp, 1n+r), Equal.sym(Nat, Nat.add(mp, 1n+r), 1n+Nat.add(mp, r), ms))
+          +rhs1 = Equal.cong(Nat, Nat, x => Nat.add(Nat.add(np, 1n+r), Nat.mul(d, 1n+x)), Nat.add(mp, 1n+r), 1n+Nat.add(mp, r), ms)
+          +rhs2 = Equal.cong(Nat, Nat, x => Nat.add(x, Nat.mul(d, 1n+(1n+Nat.add(mp, r)))), Nat.add(np, 1n+r), 1n+Nat.add(np, r), add_succ_r(np, r))
+          Equal.trans(Nat,
+            Nat.add(Nat.mul(Pair.fst(Nat, Nat, Nat.divmod.go(np, mp, d, 1n+r)), 1n+(1n+Nat.add(mp, r))), Pair.snd(Nat, Nat, Nat.divmod.go(np, mp, d, 1n+r))),
+            Nat.add(Nat.mul(Pair.fst(Nat, Nat, Nat.divmod.go(np, mp, d, 1n+r)), 1n+Nat.add(mp, 1n+r)), Pair.snd(Nat, Nat, Nat.divmod.go(np, mp, d, 1n+r))),
+            Nat.add(1n+Nat.add(np, r), Nat.mul(d, 1n+(1n+Nat.add(mp, r)))),
+            lhs,
+            Equal.trans(Nat,
+              Nat.add(Nat.mul(Pair.fst(Nat, Nat, Nat.divmod.go(np, mp, d, 1n+r)), 1n+Nat.add(mp, 1n+r)), Pair.snd(Nat, Nat, Nat.divmod.go(np, mp, d, 1n+r))),
+              Nat.add(Nat.add(np, 1n+r), Nat.mul(d, 1n+Nat.add(mp, 1n+r))),
+              Nat.add(1n+Nat.add(np, r), Nat.mul(d, 1n+(1n+Nat.add(mp, r)))),
+              ih,
+              Equal.trans(Nat,
+                Nat.add(Nat.add(np, 1n+r), Nat.mul(d, 1n+Nat.add(mp, 1n+r))),
+                Nat.add(Nat.add(np, 1n+r), Nat.mul(d, 1n+(1n+Nat.add(mp, r)))),
+                Nat.add(1n+Nat.add(np, r), Nat.mul(d, 1n+(1n+Nat.add(mp, r)))),
+                rhs1,
+                rhs2)))
+
+def divmod_reconstruct(+a: Nat, +bp: Nat) -> {Nat.add(Nat.mul(Nat.div(a, 1n+bp), 1n+bp), Nat.mod(a, 1n+bp)) == a : Nat}:
+  +e0 = divmod_go_eq(a, bp, 0n, 0n)
+  +bp0 = add_zero_r(bp)
+  +lhs = Equal.cong(Nat, Nat, x => Nat.add(Nat.mul(Nat.div(a, 1n+bp), 1n+x), Nat.mod(a, 1n+bp)), bp, Nat.add(bp, 0n), Equal.sym(Nat, Nat.add(bp, 0n), bp, bp0))
+  +rhs = Equal.trans(Nat,
+    Nat.add(Nat.add(a, 0n), 0n),
+    Nat.add(a, 0n),
+    a,
+    add_zero_r(Nat.add(a, 0n)),
+    add_zero_r(a))
+  Equal.trans(Nat,
+    Nat.add(Nat.mul(Nat.div(a, 1n+bp), 1n+bp), Nat.mod(a, 1n+bp)),
+    Nat.add(Nat.mul(Nat.div(a, 1n+bp), 1n+Nat.add(bp, 0n)), Nat.mod(a, 1n+bp)),
+    a,
+    lhs,
+    Equal.trans(Nat,
+      Nat.add(Nat.mul(Nat.div(a, 1n+bp), 1n+Nat.add(bp, 0n)), Nat.mod(a, 1n+bp)),
+      Nat.add(Nat.add(a, 0n), 0n),
+      a,
+      e0,
+      rhs))
+
+def mod_le_pred(+a: Nat, +bp: Nat) -> {Nat.is_le(Nat.mod(a, 1n+bp), bp) == True{} : Bool}:
+  Equal.trans(Bool,
+    Nat.is_le(Nat.mod(a, 1n+bp), bp),
+    Nat.is_le(Nat.mod(a, 1n+bp), Nat.add(bp, 0n)),
+    True{},
+    Equal.cong(Nat, Bool, x => Nat.is_le(Nat.mod(a, 1n+bp), x), bp, Nat.add(bp, 0n), Equal.sym(Nat, Nat.add(bp, 0n), bp, add_zero_r(bp))),
+    divmod_go_rem_le(a, bp, 0n, 0n))
+
+def div_mul_le(+a: Nat, +bp: Nat) -> {Nat.is_le(Nat.mul(Nat.div(a, 1n+bp), 1n+bp), a) == True{} : Bool}:
+  Equal.trans(Bool,
+    Nat.is_le(Nat.mul(Nat.div(a, 1n+bp), 1n+bp), a),
+    Nat.is_le(Nat.mul(Nat.div(a, 1n+bp), 1n+bp), Nat.add(Nat.mul(Nat.div(a, 1n+bp), 1n+bp), Nat.mod(a, 1n+bp))),
+    True{},
+    Equal.cong(Nat, Bool, x => Nat.is_le(Nat.mul(Nat.div(a, 1n+bp), 1n+bp), x), a, Nat.add(Nat.mul(Nat.div(a, 1n+bp), 1n+bp), Nat.mod(a, 1n+bp)), Equal.sym(Nat, Nat.add(Nat.mul(Nat.div(a, 1n+bp), 1n+bp), Nat.mod(a, 1n+bp)), a, divmod_reconstruct(a, bp))),
+    le_add_r(Nat.mul(Nat.div(a, 1n+bp), 1n+bp), Nat.mod(a, 1n+bp)))
+
+# 1 + a <= (1 + div(a, 1+bp)) * (1+bp)
+def lt_succ_div_mul(+a: Nat, +bp: Nat) -> {Nat.is_le(1n+a, Nat.mul(1n+Nat.div(a, 1n+bp), 1n+bp)) == True{} : Bool}:
+  +q = Nat.div(a, 1n+bp)
+  +r = Nat.mod(a, 1n+bp)
+  +qb = Nat.mul(q, 1n+bp)
+  +h1 = add_le_l(1n+r, 1n+bp, qb, mod_le_pred(a, bp))
+  # 1 + (qb + r) == qb + (1 + r) <= qb + (1 + bp) == (1 + bp) + qb == (1 + q) * (1 + bp)
+  +e1 = Equal.sym(Nat, Nat.add(qb, 1n+r), 1n+Nat.add(qb, r), add_succ_r(qb, r))
+  +e2 = Equal.cong(Nat, Nat, x => 1n+x, a, Nat.add(qb, r), Equal.sym(Nat, Nat.add(qb, r), a, divmod_reconstruct(a, bp)))
+  +e3 = add_comm(qb, 1n+bp)
+  Equal.trans(Bool,
+    Nat.is_le(1n+a, Nat.add(1n+bp, qb)),
+    Nat.is_le(Nat.add(qb, 1n+r), Nat.add(qb, 1n+bp)),
+    True{},
+    Equal.trans(Bool,
+      Nat.is_le(1n+a, Nat.add(1n+bp, qb)),
+      Nat.is_le(Nat.add(qb, 1n+r), Nat.add(1n+bp, qb)),
+      Nat.is_le(Nat.add(qb, 1n+r), Nat.add(qb, 1n+bp)),
+      Equal.cong(Nat, Bool, x => Nat.is_le(x, Nat.add(1n+bp, qb)), 1n+a, Nat.add(qb, 1n+r), Equal.trans(Nat, 1n+a, 1n+Nat.add(qb, r), Nat.add(qb, 1n+r), e2, Equal.sym(Nat, Nat.add(qb, 1n+r), 1n+Nat.add(qb, r), add_succ_r(qb, r)))),
+      Equal.cong(Nat, Bool, x => Nat.is_le(Nat.add(qb, 1n+r), x), Nat.add(1n+bp, qb), Nat.add(qb, 1n+bp), Equal.sym(Nat, Nat.add(qb, 1n+bp), Nat.add(1n+bp, qb), e3))),
+    h1)
+
+def mul_le_of_le_div(+k: Nat, +a: Nat, +bp: Nat, h: {Nat.is_le(k, Nat.div(a, 1n+bp)) == True{} : Bool}) -> {Nat.is_le(Nat.mul(k, 1n+bp), a) == True{} : Bool}:
+  is_le_trans(Nat.mul(k, 1n+bp), Nat.mul(Nat.div(a, 1n+bp), 1n+bp), a, mul_le_l(k, Nat.div(a, 1n+bp), 1n+bp, h), div_mul_le(a, bp))
+
+def le_div_of_mul_le(+k: Nat, +a: Nat, +bp: Nat, h: {Nat.is_le(Nat.mul(k, 1n+bp), a) == True{} : Bool}) -> {Nat.is_le(k, Nat.div(a, 1n+bp)) == True{} : Bool}:
+  le_by_contra(k, Nat.div(a, 1n+bp), hk =>
+    is_le_succ_absurd(Empty, a,
+      is_le_trans(1n+a, Nat.mul(1n+Nat.div(a, 1n+bp), 1n+bp), a,
+        lt_succ_div_mul(a, bp),
+        is_le_trans(Nat.mul(1n+Nat.div(a, 1n+bp), 1n+bp), Nat.mul(k, 1n+bp), a,
+          mul_le_l(1n+Nat.div(a, 1n+bp), k, 1n+bp, hk),
+          h))))
+
+def div_mono_l(+a: Nat, +b: Nat, +bp: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.is_le(Nat.div(a, 1n+bp), Nat.div(b, 1n+bp)) == True{} : Bool}:
+  le_div_of_mul_le(Nat.div(a, 1n+bp), b, bp, is_le_trans(Nat.mul(Nat.div(a, 1n+bp), 1n+bp), a, b, div_mul_le(a, bp), h))
+
+def ceil_div_mono_l(+a: Nat, +b: Nat, +bp: Nat, h: {Nat.is_le(a, b) == True{} : Bool}) -> {Nat.is_le(ceil_div(a, 1n+bp), ceil_div(b, 1n+bp)) == True{} : Bool}:
+  div_mono_l(Nat.add(a, bp), Nat.add(b, bp), bp, add_le_r(a, b, bp, h))
+
+def ceil_div_le_of_mul_le(+a: Nat, +bp: Nat, +r: Nat, h: {Nat.is_le(a, Nat.mul(r, 1n+bp)) == True{} : Bool}) -> {Nat.is_le(ceil_div(a, 1n+bp), r) == True{} : Bool}:
+  le_by_contra(Nat.div(Nat.add(a, bp), 1n+bp), r, hk =>
+    # 1+r <= div(a+bp, 1+bp) => (1+r)*(1+bp) <= a+bp <= r*(1+bp)+bp
+    # (1+r)*(1+bp) == (1+bp) + r*(1+bp) == 1 + (bp + r*(1+bp)) == 1 + (r*(1+bp) + bp)
+    +h1 = is_le_trans(Nat.mul(1n+r, 1n+bp), Nat.add(a, bp), Nat.add(Nat.mul(r, 1n+bp), bp),
+            mul_le_of_le_div(1n+r, Nat.add(a, bp), bp, hk),
+            add_le_r(a, Nat.mul(r, 1n+bp), bp, h))
+    +e = Equal.cong(Nat, Bool, x => Nat.is_le(1n+x, Nat.add(Nat.mul(r, 1n+bp), bp)), Nat.add(bp, Nat.mul(r, 1n+bp)), Nat.add(Nat.mul(r, 1n+bp), bp), add_comm(bp, Nat.mul(r, 1n+bp)))
+    is_le_succ_absurd(Empty, Nat.add(Nat.mul(r, 1n+bp), bp), Equal.trans(Bool, Nat.is_le(1n+Nat.add(Nat.mul(r, 1n+bp), bp), Nat.add(Nat.mul(r, 1n+bp), bp)), Nat.is_le(1n+Nat.add(bp, Nat.mul(r, 1n+bp)), Nat.add(Nat.mul(r, 1n+bp), bp)), True{}, Equal.sym(Bool, Nat.is_le(1n+Nat.add(bp, Nat.mul(r, 1n+bp)), Nat.add(Nat.mul(r, 1n+bp), bp)), Nat.is_le(1n+Nat.add(Nat.mul(r, 1n+bp), bp), Nat.add(Nat.mul(r, 1n+bp), bp)), e), h1)))
+
+def mul_le_of_ceil_div_le(+a: Nat, +bp: Nat, +r: Nat, h: {Nat.is_le(ceil_div(a, 1n+bp), r) == True{} : Bool}) -> {Nat.is_le(a, Nat.mul(r, 1n+bp)) == True{} : Bool}:
+  # 1 + (a + bp) <= (1 + div(a+bp, 1+bp))*(1+bp) <= (1+r)*(1+bp) == 1 + (bp + r*(1+bp)) == 1 + (r*(1+bp) + bp)
+  +h1 = is_le_trans(1n+Nat.add(a, bp), Nat.mul(1n+Nat.div(Nat.add(a, bp), 1n+bp), 1n+bp), Nat.mul(1n+r, 1n+bp),
+          lt_succ_div_mul(Nat.add(a, bp), bp),
+          mul_le_l(1n+Nat.div(Nat.add(a, bp), 1n+bp), 1n+r, 1n+bp, h))
+  +h2 = Equal.trans(Bool,
+          Nat.is_le(Nat.add(a, bp), Nat.add(Nat.mul(r, 1n+bp), bp)),
+          Nat.is_le(Nat.add(a, bp), Nat.add(bp, Nat.mul(r, 1n+bp))),
+          True{},
+          Equal.cong(Nat, Bool, x => Nat.is_le(Nat.add(a, bp), x), Nat.add(Nat.mul(r, 1n+bp), bp), Nat.add(bp, Nat.mul(r, 1n+bp)), add_comm(Nat.mul(r, 1n+bp), bp)),
+          h1)
+  add_le_cancel_r(a, Nat.mul(r, 1n+bp), bp, h2)
+
+# --- Pool Kernel Laws: charge_at monotonicity & exactness ---
+
+law charge_flat_exact:
+  for +f: Nat
+  for +floor_kib: Nat
+  for +t: Nat
+  {charge_at(MemFlat{f}, floor_kib, 1n+t) == max_nat(f, floor_kib) : Nat}
+
+def charge_flat_exact(f, floor_kib, t):
   {==}
 
 law charge_affine_exact:
-  for +peak_kib: Nat
-  for +measured: Nat
-  for +base_kib: Nat
-  for +pt: Nat
-  for +tokens: Nat
-  {charge_at(peak_kib, measured, base_kib, 1n+pt, tokens) == Nat.add(base_kib, Nat.mul(1n+pt, tokens)) : Nat}
+  for +b: Nat
+  for +s: Nat
+  for +floor_kib: Nat
+  for +t: Nat
+  {charge_at(MemAffine{b, s}, floor_kib, 1n+t) == max_nat(Nat.add(b, Nat.mul(1n+t, s)), floor_kib) : Nat}
 
-def charge_affine_exact(peak_kib, measured, base_kib, pt, tokens):
+def charge_affine_exact(b, s, floor_kib, t):
   {==}
 
-law fitting_zero_over_room:
-  for +peak_kib: Nat
-  for +measured: Nat
-  for +base_kib: Nat
+def charge_prop_mono.go(
+  +p: Nat,
+  +m: Nat,
+  +k1: Nat,
+  +k2: Nat,
+  +w1: Bool,
+  +w2: Bool,
+  ew1: {Nat.is_le(k1, 1n+m) == w1 : Bool},
+  ew2: {Nat.is_le(k2, 1n+m) == w2 : Bool},
+  hle: {Nat.is_le(k1, k2) == True{} : Bool},
+) -> {Nat.is_le(charge_scaled(p, 1n+m, k1, w1), charge_scaled(p, 1n+m, k2, w2)) == True{} : Bool}:
+  match w1 w2:
+    case True{} True{}:
+      is_le_refl(p)
+    case False{} True{}:
+      # k1 > 1+m and k2 <= 1+m contradicts k1 <= k2
+      is_le_succ_absurd({Nat.is_le(ceil_div(Nat.mul(k1, p), 1n+m), p) == True{} : Bool}, 1n+m,
+        is_le_trans(1n+(1n+m), k1, 1n+m, is_le_false_is_succ_le(k1, 1n+m, ew1), is_le_trans(k1, k2, 1n+m, hle, ew2)))
+    case True{} False{}:
+      # p <= ceil_div(k2 * p, 1+m): since 1+m <= k2, p*(1+m) <= k2*p, and p <= div(k2*p + m, 1+m)
+      +hmk = is_le_false_sym(k2, 1n+m, ew2)
+      +hpm = Equal.trans(Bool,
+               Nat.is_le(Nat.mul(p, 1n+m), Nat.mul(k2, p)),
+               Nat.is_le(Nat.mul(1n+m, p), Nat.mul(k2, p)),
+               True{},
+               Equal.cong(Nat, Bool, x => Nat.is_le(x, Nat.mul(k2, p)), Nat.mul(p, 1n+m), Nat.mul(1n+m, p), mul_comm(p, 1n+m)),
+               mul_le_l(1n+m, k2, p, hmk))
+      le_div_of_mul_le(p, Nat.add(Nat.mul(k2, p), m), m, is_le_trans(Nat.mul(p, 1n+m), Nat.mul(k2, p), Nat.add(Nat.mul(k2, p), m), hpm, le_add_r(Nat.mul(k2, p), m)))
+    case False{} False{}:
+      ceil_div_mono_l(Nat.mul(k1, p), Nat.mul(k2, p), m, mul_le_l(k1, k2, p, hle))
+
+def charge_raw_mono(+mem: MemoryModel, +k1: Nat, +k2: Nat, hle: {Nat.is_le(k1, k2) == True{} : Bool}) -> {Nat.is_le(charge_raw(mem, k1), charge_raw(mem, k2)) == True{} : Bool}:
+  match mem:
+    case MemFlat{f}:
+      is_le_refl(f)
+    case MemProportional{p, m}:
+      match m:
+        case 0n:
+          is_le_refl(p)
+        case 1n+mp:
+          charge_prop_mono.go(p, mp, k1, k2, Nat.is_le(k1, 1n+mp), Nat.is_le(k2, 1n+mp), {==}, {==}, hle)
+    case MemAffine{b, s}:
+      add_le_l(Nat.mul(k1, s), Nat.mul(k2, s), b, mul_le_l(k1, k2, s, hle))
+
+law charge_monotone:
+  for +mem: MemoryModel
+  for +floor_kib: Nat
+  for +k1: Nat
+  for +k2: Nat
+  for h: {Nat.is_le(k1, k2) == True{} : Bool}
+  {Nat.is_le(charge_at(mem, floor_kib, k1), charge_at(mem, floor_kib, k2)) == True{} : Bool}
+
+def charge_monotone(mem, floor_kib, k1, k2, h):
+  match k1 k2:
+    case 0n k20:
+      is_le_zero_l(charge_at(mem, floor_kib, k20))
+    case 1n+a 0n:
+      false_ne_true({Nat.is_le(charge_at(mem, floor_kib, 1n+a), 0n) == True{} : Bool}, h)
+    case 1n+a 1n+b:
+      max_mono_l(charge_raw(mem, 1n+a), charge_raw(mem, 1n+b), floor_kib, charge_raw_mono(mem, 1n+a, 1n+b, h))
+
+# --- Pool Kernel Laws: tokens_fitting bounds, affordability & maximality ---
+
+law fitting_zero_under_floor:
+  for +mem: MemoryModel
+  for +floor_kib: Nat
   for +most: Nat
   for +room_kib: Nat
-  for h: {Nat.is_le(peak_kib, room_kib) == False{} : Bool}
-  {tokens_fitting(peak_kib, measured, base_kib, 0n, most, room_kib) == 0n : Nat}
+  for h: {Nat.is_le(floor_kib, room_kib) == False{} : Bool}
+  {tokens_fitting(mem, floor_kib, most, room_kib) == 0n : Nat}
 
-def fitting_zero_over_room(peak_kib, measured, base_kib, most, room_kib, h):
-  Equal.cong(Bool, Nat, b => fit_in_room(peak_kib, measured, most, room_kib, b), Nat.is_le(peak_kib, room_kib), False{}, h)
+def fitting_zero_under_floor(mem, floor_kib, most, room_kib, h):
+  match most:
+    case 0n:
+      {==}
+    case 1n+m:
+      Equal.cong(Bool, Nat, b => fit_after_floor(mem, 1n+m, room_kib, b), Nat.is_le(floor_kib, room_kib), False{}, h)
 
-def fit_scaled_le_most(+peak_kib: Nat, +measured: Nat, +most: Nat, +room_kib: Nat, +flat: Bool) -> {Nat.is_le(fit_scaled(peak_kib, measured, most, room_kib, flat), most) == True{} : Bool}:
-  match flat:
+def fit_flat_le_most.go(+most: Nat, b: Bool) -> {Nat.is_le(if_nat(b, most, 0n), most) == True{} : Bool}:
+  match b:
     case True{}:
       is_le_refl(most)
     case False{}:
-      min_le_l(most, Nat.div(Nat.mul(room_kib, measured), peak_kib))
+      is_le_zero_l(most)
 
-def fit_in_room_le_most(+peak_kib: Nat, +measured: Nat, +most: Nat, +room_kib: Nat, +fits: Bool) -> {Nat.is_le(fit_in_room(peak_kib, measured, most, room_kib, fits), most) == True{} : Bool}:
-  match fits:
+def fit_flat_le_most(+f: Nat, +most: Nat, +room_kib: Nat) -> {Nat.is_le(fit_flat(f, most, room_kib), most) == True{} : Bool}:
+  fit_flat_le_most.go(most, Nat.is_le(f, room_kib))
+
+def fit_prop_pos_le_most.go(+p1: Nat, +m1: Nat, +most: Nat, +room_kib: Nat, b: Bool) -> {Nat.is_le(if_nat(b, min_nat(most, Nat.div(Nat.mul(room_kib, 1n+m1), 1n+p1)), 0n), most) == True{} : Bool}:
+  match b:
+    case True{}:
+      min_le_l(most, Nat.div(Nat.mul(room_kib, 1n+m1), 1n+p1))
+    case False{}:
+      is_le_zero_l(most)
+
+def fit_prop_le_most(+p: Nat, +m: Nat, +most: Nat, +room_kib: Nat) -> {Nat.is_le(fit_prop(p, m, most, room_kib), most) == True{} : Bool}:
+  match p m:
+    case 0n m0:
+      is_le_refl(most)
+    case 1n+p1 0n:
+      fit_flat_le_most.go(most, Nat.is_le(1n+p1, room_kib))
+    case 1n+p1 1n+m1:
+      fit_prop_pos_le_most.go(p1, m1, most, room_kib, Nat.is_le(1n+p1, room_kib))
+
+def fit_affine_le_most(ok_b: Bool, +s: Nat, +b: Nat, +most: Nat, +room_kib: Nat) -> {Nat.is_le(fit_affine_room(ok_b, s, b, most, room_kib), most) == True{} : Bool}:
+  match ok_b s:
+    case False{} s0:
+      is_le_zero_l(most)
+    case True{} 0n:
+      is_le_refl(most)
+    case True{} 1n+s1:
+      min_le_l(most, Nat.div(Nat.sub(room_kib, b), 1n+s1))
+
+def fit_mem_le_most(+mem: MemoryModel, +most: Nat, +room_kib: Nat) -> {Nat.is_le(fit_mem(mem, most, room_kib), most) == True{} : Bool}:
+  match mem:
+    case MemFlat{f}:
+      fit_flat_le_most(f, most, room_kib)
+    case MemProportional{p, m}:
+      fit_prop_le_most(p, m, most, room_kib)
+    case MemAffine{b, s}:
+      fit_affine_le_most(Nat.is_le(b, room_kib), s, b, most, room_kib)
+
+def fit_after_floor_le_most(+mem: MemoryModel, +most: Nat, +room_kib: Nat, ok_floor: Bool) -> {Nat.is_le(fit_after_floor(mem, most, room_kib, ok_floor), most) == True{} : Bool}:
+  match ok_floor:
     case False{}:
       is_le_zero_l(most)
     case True{}:
-      fit_scaled_le_most(
-        peak_kib,
-        measured,
-        most,
-        room_kib,
-        Bool.or(
-          Bool.or(Nat.is_eq(measured, 0n), Nat.is_eq(peak_kib, 0n)),
-          Nat.is_le(most, measured),
-        ),
-      )
-
-def fit_affine_le_most(+base_kib: Nat, +pt: Nat, +most: Nat, +room_kib: Nat, +fits: Bool) -> {Nat.is_le(fit_affine(base_kib, pt, most, room_kib, fits), most) == True{} : Bool}:
-  match fits:
-    case False{}:
-      is_le_zero_l(most)
-    case True{}:
-      min_le_l(most, Nat.div(Nat.sub(room_kib, base_kib), 1n+pt))
+      fit_mem_le_most(mem, most, room_kib)
 
 law fitting_never_exceeds_most:
-  for +peak_kib: Nat
-  for +measured: Nat
-  for +base_kib: Nat
-  for +per_token_kib: Nat
+  for +mem: MemoryModel
+  for +floor_kib: Nat
   for +most: Nat
   for +room_kib: Nat
-  {Nat.is_le(tokens_fitting(peak_kib, measured, base_kib, per_token_kib, most, room_kib), most) == True{} : Bool}
+  {Nat.is_le(tokens_fitting(mem, floor_kib, most, room_kib), most) == True{} : Bool}
 
-def fitting_never_exceeds_most(peak_kib, measured, base_kib, per_token_kib, most, room_kib):
-  match per_token_kib:
+def fitting_never_exceeds_most(mem, floor_kib, most, room_kib):
+  match most:
     case 0n:
-      fit_in_room_le_most(peak_kib, measured, most, room_kib, Nat.is_le(peak_kib, room_kib))
-    case 1n+pt:
-      fit_affine_le_most(base_kib, pt, most, room_kib, Nat.is_le(Nat.add(base_kib, 1n+pt), room_kib))
+      {==}
+    case 1n+m:
+      fit_after_floor_le_most(mem, 1n+m, room_kib, Nat.is_le(floor_kib, room_kib))
 
-# --- Pool Kernel Laws: admit_queue conservation, alone exclusivity, want bound ---
+# Affordability: `charge_at(mem, floor_kib, tokens_fitting(mem, floor_kib, most, room_kib)) <= room_kib`
+def charge_if_raw_le(+mem: MemoryModel, +floor_kib: Nat, +k: Nat, +room_kib: Nat, hfl: {Nat.is_le(floor_kib, room_kib) == True{} : Bool}, hraw: {Nat.is_le(charge_raw(mem, k), room_kib) == True{} : Bool}) -> {Nat.is_le(charge_at(mem, floor_kib, k), room_kib) == True{} : Bool}:
+  match k:
+    case 0n:
+      is_le_zero_l(room_kib)
+    case 1n+kp:
+      max_le_bound(charge_raw(mem, 1n+kp), floor_kib, room_kib, hraw, hfl)
+
+def fit_flat_aff.go(+f: Nat, +floor_kib: Nat, +most: Nat, +room_kib: Nat, +ok: Bool, eok: {Nat.is_le(f, room_kib) == ok : Bool}, hfl: {Nat.is_le(floor_kib, room_kib) == True{} : Bool}) -> {Nat.is_le(charge_at(MemFlat{f}, floor_kib, if_nat(ok, most, 0n)), room_kib) == True{} : Bool}:
+  match ok:
+    case False{}:
+      is_le_zero_l(room_kib)
+    case True{}:
+      charge_if_raw_le(MemFlat{f}, floor_kib, most, room_kib, hfl, eok)
+
+def prop_scaled_aff.go(+p1: Nat, +m1: Nat, +k: Nat, +room_kib: Nat, +w: Bool, hp: {Nat.is_le(1n+p1, room_kib) == True{} : Bool}, hk: {Nat.is_le(k, Nat.div(Nat.mul(room_kib, 1n+m1), 1n+p1)) == True{} : Bool}) -> {Nat.is_le(charge_scaled(1n+p1, 1n+m1, k, w), room_kib) == True{} : Bool}:
+  match w:
+    case True{}:
+      hp
+    case False{}:
+      ceil_div_le_of_mul_le(Nat.mul(k, 1n+p1), m1, room_kib, mul_le_of_le_div(k, Nat.mul(room_kib, 1n+m1), p1, hk))
+
+def fit_prop_pos_aff.go(+p1: Nat, +m1: Nat, +floor_kib: Nat, +most: Nat, +room_kib: Nat, +ok: Bool, eok: {Nat.is_le(1n+p1, room_kib) == ok : Bool}, hfl: {Nat.is_le(floor_kib, room_kib) == True{} : Bool}) -> {Nat.is_le(charge_at(MemProportional{1n+p1, 1n+m1}, floor_kib, if_nat(ok, min_nat(most, Nat.div(Nat.mul(room_kib, 1n+m1), 1n+p1)), 0n)), room_kib) == True{} : Bool}:
+  match ok:
+    case False{}:
+      is_le_zero_l(room_kib)
+    case True{}:
+      +k = min_nat(most, Nat.div(Nat.mul(room_kib, 1n+m1), 1n+p1))
+      charge_if_raw_le(MemProportional{1n+p1, 1n+m1}, floor_kib, k, room_kib, hfl,
+        prop_scaled_aff.go(p1, m1, k, room_kib, Nat.is_le(k, 1n+m1), eok, min_le_r(most, Nat.div(Nat.mul(room_kib, 1n+m1), 1n+p1))))
+
+def fit_prop_zero_m_aff.go(+p1: Nat, +floor_kib: Nat, +most: Nat, +room_kib: Nat, +ok: Bool, eok: {Nat.is_le(1n+p1, room_kib) == ok : Bool}, hfl: {Nat.is_le(floor_kib, room_kib) == True{} : Bool}) -> {Nat.is_le(charge_at(MemProportional{1n+p1, 0n}, floor_kib, if_nat(ok, most, 0n)), room_kib) == True{} : Bool}:
+  match ok:
+    case False{}:
+      is_le_zero_l(room_kib)
+    case True{}:
+      charge_if_raw_le(MemProportional{1n+p1, 0n}, floor_kib, most, room_kib, hfl, eok)
+
+def fit_prop_zero_p_scaled(+mp: Nat, +k: Nat, +room_kib: Nat, w: Bool) -> {Nat.is_le(charge_scaled(0n, 1n+mp, k, w), room_kib) == True{} : Bool}:
+  match w:
+    case True{}:
+      is_le_zero_l(room_kib)
+    case False{}:
+      # ceil_div(k * 0, 1+mp) == ceil_div(0, 1+mp) <= 0 <= room_kib
+      +kz = mul_zero_r(k)
+      +c0 = ceil_div_le_of_mul_le(Nat.mul(k, 0n), mp, 0n, Equal.cong(Nat, Bool, x => Nat.is_le(x, 0n), Nat.mul(k, 0n), 0n, kz))
+      is_le_trans(ceil_div(Nat.mul(k, 0n), 1n+mp), 0n, room_kib, c0, is_le_zero_l(room_kib))
+
+def fit_prop_zero_p_raw(+m: Nat, +k: Nat, +room_kib: Nat) -> {Nat.is_le(charge_proportional(0n, m, k), room_kib) == True{} : Bool}:
+  match m:
+    case 0n:
+      is_le_zero_l(room_kib)
+    case 1n+mp:
+      fit_prop_zero_p_scaled(mp, k, room_kib, Nat.is_le(k, 1n+mp))
+
+def fit_affine_aff.go(+ok_b: Bool, +s: Nat, +b: Nat, +floor_kib: Nat, +most: Nat, +room_kib: Nat, eok: {Nat.is_le(b, room_kib) == ok_b : Bool}, hfl: {Nat.is_le(floor_kib, room_kib) == True{} : Bool}) -> {Nat.is_le(charge_at(MemAffine{b, s}, floor_kib, fit_affine_room(ok_b, s, b, most, room_kib)), room_kib) == True{} : Bool}:
+  match ok_b s:
+    case False{} s0:
+      is_le_zero_l(room_kib)
+    case True{} 0n:
+      +hraw = Equal.trans(Bool,
+        Nat.is_le(Nat.add(b, Nat.mul(most, 0n)), room_kib),
+        Nat.is_le(b, room_kib),
+        True{},
+        Equal.cong(Nat, Bool, x => Nat.is_le(x, room_kib), Nat.add(b, Nat.mul(most, 0n)), b,
+          Equal.trans(Nat, Nat.add(b, Nat.mul(most, 0n)), Nat.add(b, 0n), b,
+            Equal.cong(Nat, Nat, x => Nat.add(b, x), Nat.mul(most, 0n), 0n, mul_zero_r(most)),
+            add_zero_r(b))),
+        eok)
+      charge_if_raw_le(MemAffine{b, 0n}, floor_kib, most, room_kib, hfl, hraw)
+    case True{} 1n+s1:
+      +k = min_nat(most, Nat.div(Nat.sub(room_kib, b), 1n+s1))
+      +hks = mul_le_of_le_div(k, Nat.sub(room_kib, b), s1, min_le_r(most, Nat.div(Nat.sub(room_kib, b), 1n+s1)))
+      +hraw = Equal.trans(Bool,
+        Nat.is_le(Nat.add(b, Nat.mul(k, 1n+s1)), room_kib),
+        Nat.is_le(Nat.add(b, Nat.mul(k, 1n+s1)), Nat.add(b, Nat.sub(room_kib, b))),
+        True{},
+        Equal.cong(Nat, Bool, x => Nat.is_le(Nat.add(b, Nat.mul(k, 1n+s1)), x), room_kib, Nat.add(b, Nat.sub(room_kib, b)), Equal.sym(Nat, Nat.add(b, Nat.sub(room_kib, b)), room_kib, add_sub_cancel(b, room_kib, eok))),
+        add_le_l(Nat.mul(k, 1n+s1), Nat.sub(room_kib, b), b, hks))
+      charge_if_raw_le(MemAffine{b, 1n+s1}, floor_kib, k, room_kib, hfl, hraw)
+
+def fit_after_floor_aff.go(+ok_fl: Bool, +mem: MemoryModel, +floor_kib: Nat, +most: Nat, +room_kib: Nat, eok: {Nat.is_le(floor_kib, room_kib) == ok_fl : Bool}) -> {Nat.is_le(charge_at(mem, floor_kib, fit_after_floor(mem, most, room_kib, ok_fl)), room_kib) == True{} : Bool}:
+  match ok_fl:
+    case False{}:
+      is_le_zero_l(room_kib)
+    case True{}:
+      match mem:
+        case MemFlat{f}:
+          fit_flat_aff.go(f, floor_kib, most, room_kib, Nat.is_le(f, room_kib), {==}, eok)
+        case MemProportional{p, m}:
+          match p m:
+            case 0n m0:
+              charge_if_raw_le(MemProportional{0n, m0}, floor_kib, most, room_kib, eok, fit_prop_zero_p_raw(m0, most, room_kib))
+            case 1n+p1 0n:
+              fit_prop_zero_m_aff.go(p1, floor_kib, most, room_kib, Nat.is_le(1n+p1, room_kib), {==}, eok)
+            case 1n+p1 1n+m1:
+              fit_prop_pos_aff.go(p1, m1, floor_kib, most, room_kib, Nat.is_le(1n+p1, room_kib), {==}, eok)
+        case MemAffine{b, s}:
+          fit_affine_aff.go(Nat.is_le(b, room_kib), s, b, floor_kib, most, room_kib, {==}, eok)
+
+law fitting_affordable:
+  for +mem: MemoryModel
+  for +floor_kib: Nat
+  for +most: Nat
+  for +room_kib: Nat
+  {Nat.is_le(charge_at(mem, floor_kib, tokens_fitting(mem, floor_kib, most, room_kib)), room_kib) == True{} : Bool}
+
+def fitting_affordable(mem, floor_kib, most, room_kib):
+  match most:
+    case 0n:
+      is_le_zero_l(room_kib)
+    case 1n+m:
+      fit_after_floor_aff.go(Nat.is_le(floor_kib, room_kib), mem, floor_kib, 1n+m, room_kib, {==})
+
+# Maximality: if `k <= most` and `charge_at(mem, floor_kib, k) <= room_kib`, then `k <= tokens_fitting(mem, floor_kib, most, room_kib)`
+def fit_flat_max.go(+f: Nat, +most: Nat, +room_kib: Nat, +k: Nat, +ok: Bool, eok: {Nat.is_le(f, room_kib) == ok : Bool}, hkm: {Nat.is_le(k, most) == True{} : Bool}, hf: {Nat.is_le(f, room_kib) == True{} : Bool}) -> {Nat.is_le(k, if_nat(ok, most, 0n)) == True{} : Bool}:
+  match ok:
+    case True{}:
+      hkm
+    case False{}:
+      false_ne_true({Nat.is_le(k, 0n) == True{} : Bool}, Equal.trans(Bool, False{}, Nat.is_le(f, room_kib), True{}, Equal.sym(Bool, Nat.is_le(f, room_kib), False{}, eok), hf))
+
+def prop_raw_implies_mul_le(+p1: Nat, +m1: Nat, +k: Nat, +room_kib: Nat, +w: Bool, ew: {Nat.is_le(k, 1n+m1) == w : Bool}, hraw: {Nat.is_le(charge_scaled(1n+p1, 1n+m1, k, w), room_kib) == True{} : Bool}) -> {Nat.is_le(Nat.mul(k, 1n+p1), Nat.mul(room_kib, 1n+m1)) == True{} : Bool}:
+  match w:
+    case True{}:
+      # k <= 1+m1 and 1+p1 <= room_kib => k*(1+p1) <= (1+m1)*(1+p1) <= (1+m1)*room_kib == room_kib*(1+m1)
+      +h1 = mul_le_l(k, 1n+m1, 1n+p1, ew)
+      +h2 = mul_le_r(1n+m1, 1n+p1, room_kib, hraw)
+      +h3 = is_le_trans(Nat.mul(k, 1n+p1), Nat.mul(1n+m1, 1n+p1), Nat.mul(1n+m1, room_kib), h1, h2)
+      Equal.trans(Bool,
+        Nat.is_le(Nat.mul(k, 1n+p1), Nat.mul(room_kib, 1n+m1)),
+        Nat.is_le(Nat.mul(k, 1n+p1), Nat.mul(1n+m1, room_kib)),
+        True{},
+        Equal.cong(Nat, Bool, x => Nat.is_le(Nat.mul(k, 1n+p1), x), Nat.mul(room_kib, 1n+m1), Nat.mul(1n+m1, room_kib), mul_comm(room_kib, 1n+m1)),
+        h3)
+    case False{}:
+      mul_le_of_ceil_div_le(Nat.mul(k, 1n+p1), m1, room_kib, hraw)
+
+def prop_raw_implies_p_le(+p1: Nat, +m1: Nat, +kp: Nat, +room_kib: Nat, hraw: {Nat.is_le(charge_proportional(1n+p1, 1n+m1, 1n+kp), room_kib) == True{} : Bool}) -> {Nat.is_le(1n+p1, room_kib) == True{} : Bool}:
+  +e1 = Equal.cong(Bool, Nat, b => charge_scaled(1n+p1, 1n+m1, 1n, b), Nat.is_le(0n, m1), True{}, is_le_zero_l(m1))
+  +hm = charge_raw_mono(MemProportional{1n+p1, 1n+m1}, 1n, 1n+kp, is_le_zero_l(kp))
+  +hp = Equal.trans(Bool,
+    Nat.is_le(1n+p1, charge_proportional(1n+p1, 1n+m1, 1n+kp)),
+    Nat.is_le(charge_proportional(1n+p1, 1n+m1, 1n), charge_proportional(1n+p1, 1n+m1, 1n+kp)),
+    True{},
+    Equal.cong(Nat, Bool, x => Nat.is_le(x, charge_proportional(1n+p1, 1n+m1, 1n+kp)), 1n+p1, charge_proportional(1n+p1, 1n+m1, 1n), Equal.sym(Nat, charge_proportional(1n+p1, 1n+m1, 1n), 1n+p1, e1)),
+    hm)
+  is_le_trans(1n+p1, charge_proportional(1n+p1, 1n+m1, 1n+kp), room_kib, hp, hraw)
+
+def fit_prop_pos_max.go(+p1: Nat, +m1: Nat, +most: Nat, +room_kib: Nat, +kp: Nat, +ok: Bool, eok: {Nat.is_le(1n+p1, room_kib) == ok : Bool}, hkm: {Nat.is_le(1n+kp, most) == True{} : Bool}, hraw: {Nat.is_le(charge_proportional(1n+p1, 1n+m1, 1n+kp), room_kib) == True{} : Bool}) -> {Nat.is_le(1n+kp, if_nat(ok, min_nat(most, Nat.div(Nat.mul(room_kib, 1n+m1), 1n+p1)), 0n)) == True{} : Bool}:
+  match ok:
+    case False{}:
+      false_ne_true({Nat.is_le(1n+kp, 0n) == True{} : Bool}, Equal.trans(Bool, False{}, Nat.is_le(1n+p1, room_kib), True{}, Equal.sym(Bool, Nat.is_le(1n+p1, room_kib), False{}, eok), prop_raw_implies_p_le(p1, m1, kp, room_kib, hraw)))
+    case True{}:
+      min_ge_both(most, Nat.div(Nat.mul(room_kib, 1n+m1), 1n+p1), 1n+kp, hkm,
+        le_div_of_mul_le(1n+kp, Nat.mul(room_kib, 1n+m1), p1, prop_raw_implies_mul_le(p1, m1, 1n+kp, room_kib, Nat.is_le(1n+kp, 1n+m1), {==}, hraw)))
+
+def fit_affine_max.go(+ok_b: Bool, +s: Nat, +b: Nat, +most: Nat, +room_kib: Nat, +k: Nat, eok: {Nat.is_le(b, room_kib) == ok_b : Bool}, hkm: {Nat.is_le(k, most) == True{} : Bool}, hraw: {Nat.is_le(Nat.add(b, Nat.mul(k, s)), room_kib) == True{} : Bool}) -> {Nat.is_le(k, fit_affine_room(ok_b, s, b, most, room_kib)) == True{} : Bool}:
+  match ok_b s:
+    case False{} s0:
+      +hb = is_le_trans(b, Nat.add(b, Nat.mul(k, s0)), room_kib, le_add_r(b, Nat.mul(k, s0)), hraw)
+      false_ne_true({Nat.is_le(k, 0n) == True{} : Bool}, Equal.trans(Bool, False{}, Nat.is_le(b, room_kib), True{}, Equal.sym(Bool, Nat.is_le(b, room_kib), False{}, eok), hb))
+    case True{} 0n:
+      hkm
+    case True{} 1n+s1:
+      min_ge_both(most, Nat.div(Nat.sub(room_kib, b), 1n+s1), k, hkm,
+        le_div_of_mul_le(k, Nat.sub(room_kib, b), s1, sub_le_from_add_le(Nat.mul(k, 1n+s1), b, room_kib, hraw)))
+
+def fit_mem_max(+mem: MemoryModel, +most: Nat, +room_kib: Nat, +kp: Nat, hkm: {Nat.is_le(1n+kp, most) == True{} : Bool}, hraw: {Nat.is_le(charge_raw(mem, 1n+kp), room_kib) == True{} : Bool}) -> {Nat.is_le(1n+kp, fit_mem(mem, most, room_kib)) == True{} : Bool}:
+  match mem:
+    case MemFlat{f}:
+      fit_flat_max.go(f, most, room_kib, 1n+kp, Nat.is_le(f, room_kib), {==}, hkm, hraw)
+    case MemProportional{p, m}:
+      match p m:
+        case 0n m0:
+          hkm
+        case 1n+p1 0n:
+          fit_flat_max.go(1n+p1, most, room_kib, 1n+kp, Nat.is_le(1n+p1, room_kib), {==}, hkm, hraw)
+        case 1n+p1 1n+m1:
+          fit_prop_pos_max.go(p1, m1, most, room_kib, kp, Nat.is_le(1n+p1, room_kib), {==}, hkm, hraw)
+    case MemAffine{b, s}:
+      fit_affine_max.go(Nat.is_le(b, room_kib), s, b, most, room_kib, 1n+kp, {==}, hkm, hraw)
+
+def fit_after_floor_max.go(+ok_fl: Bool, +mem: MemoryModel, +floor_kib: Nat, +most: Nat, +room_kib: Nat, +kp: Nat, eok: {Nat.is_le(floor_kib, room_kib) == ok_fl : Bool}, hkm: {Nat.is_le(1n+kp, most) == True{} : Bool}, hchg: {Nat.is_le(max_nat(charge_raw(mem, 1n+kp), floor_kib), room_kib) == True{} : Bool}) -> {Nat.is_le(1n+kp, fit_after_floor(mem, most, room_kib, ok_fl)) == True{} : Bool}:
+  match ok_fl:
+    case False{}:
+      +hfl = is_le_trans(floor_kib, max_nat(charge_raw(mem, 1n+kp), floor_kib), room_kib, max_ge_r(charge_raw(mem, 1n+kp), floor_kib), hchg)
+      false_ne_true({Nat.is_le(1n+kp, 0n) == True{} : Bool}, Equal.trans(Bool, False{}, Nat.is_le(floor_kib, room_kib), True{}, Equal.sym(Bool, Nat.is_le(floor_kib, room_kib), False{}, eok), hfl))
+    case True{}:
+      +hraw = is_le_trans(charge_raw(mem, 1n+kp), max_nat(charge_raw(mem, 1n+kp), floor_kib), room_kib, max_ge_l(charge_raw(mem, 1n+kp), floor_kib), hchg)
+      fit_mem_max(mem, most, room_kib, kp, hkm, hraw)
+
+law fitting_maximal:
+  for +mem: MemoryModel
+  for +floor_kib: Nat
+  for +most: Nat
+  for +room_kib: Nat
+  for +k: Nat
+  for hkm: {Nat.is_le(k, most) == True{} : Bool}
+  for hchg: {Nat.is_le(charge_at(mem, floor_kib, k), room_kib) == True{} : Bool}
+  {Nat.is_le(k, tokens_fitting(mem, floor_kib, most, room_kib)) == True{} : Bool}
+
+def fitting_maximal(mem, floor_kib, most, room_kib, k, hkm, hchg):
+  match most k:
+    case m0 0n:
+      is_le_zero_l(tokens_fitting(mem, floor_kib, m0, room_kib))
+    case 0n 1n+kp:
+      false_ne_true({Nat.is_le(1n+kp, 0n) == True{} : Bool}, hkm)
+    case 1n+mp 1n+kp:
+      fit_after_floor_max.go(Nat.is_le(floor_kib, room_kib), mem, floor_kib, 1n+mp, room_kib, kp, {==}, hkm, hchg)
+
+# --- Pool Kernel Laws: admit_queue conservation (CPU & RAM), locks, alone, oversize ---
 
 def sum_granted(gs: +List<Grant>) -> Nat:
   match gs:
@@ -2080,86 +2940,107 @@ def sum_granted(gs: +List<Grant>) -> Nat:
     case Con{Grant{id, tokens, charge_kib, oversized}, t}:
       Nat.add(tokens, sum_granted(t))
 
+def sum_charged(gs: +List<Grant>) -> Nat:
+  match gs:
+    case Nil{}:
+      0n
+    case Con{Grant{id, tokens, charge_kib, oversized}, t}:
+      Nat.add(charge_kib, sum_charged(t))
+
 def step_tokens(st: Step) -> Nat:
   match st:
     case Stop{reason}:
       0n
-    case Take{Grant{id, toks, chg, ov}, stop_after}:
+    case Skip{reason}:
+      0n
+    case Take{Grant{id, toks, chg, ov}, ls, stop_after, sr}:
       toks
 
-def oversized_tokens_le_most(+most: Nat, +measured: Nat, +per_token_kib: Nat) -> {Nat.is_le(oversized_tokens(1n+most, measured, per_token_kib), 1n+most) == True{} : Bool}:
-  match measured per_token_kib:
-    case 0n 0n:
-      is_le_refl(1n+most)
-    case 0n 1n+pt:
-      is_le_zero_l(most)
-    case 1n+m ptk:
-      is_le_zero_l(most)
+def step_charge(st: Step) -> Nat:
+  match st:
+    case Stop{reason}:
+      0n
+    case Skip{reason}:
+      0n
+    case Take{Grant{id, toks, chg, ov}, ls, stop_after, sr}:
+      chg
 
-def decide_tokens_le_most(+peak_kib: Nat, +measured: Nat, +base_kib: Nat, +per_token_kib: Nat, +most: Nat, +room_kib: Nat, +has_mem: Bool, +oversized: Bool)
-  -> {Nat.is_le(decide_tokens(peak_kib, measured, base_kib, per_token_kib, 1n+most, room_kib, has_mem, oversized), 1n+most) == True{} : Bool}:
+def decide_tokens_le_most(+mem: MemoryModel, +floor_kib: Nat, +most: Nat, +room_kib: Nat, +has_mem: Bool, +oversized: Bool)
+  -> {Nat.is_le(decide_tokens(mem, floor_kib, 1n+most, room_kib, has_mem, oversized), 1n+most) == True{} : Bool}:
   match has_mem:
     case False{}:
       is_le_refl(1n+most)
     case True{}:
       match oversized:
         case True{}:
-          oversized_tokens_le_most(most, measured, per_token_kib)
+          is_le_zero_l(most)
         case False{}:
-          fitting_never_exceeds_most(peak_kib, measured, base_kib, per_token_kib, 1n+most, room_kib)
+          fitting_never_exceeds_most(mem, floor_kib, 1n+most, room_kib)
 
-def step_with_cpu_le(+id: Nat, +peak_kib: Nat, +measured: Nat, +base_kib: Nat, +per_token_kib: Nat, +alone: Bool, +has_mem: Bool, +oversized: Bool, +room_kib: Nat, +most: Nat)
-  -> {Nat.is_le(step_tokens(step_with_cpu(id, peak_kib, measured, base_kib, per_token_kib, alone, has_mem, oversized, room_kib, most)), most) == True{} : Bool}:
+def step_with_cpu_le(+id: Nat, +mem: MemoryModel, +floor_kib: Nat, +locks: +List<Nat>, +alone: Bool, +has_mem: Bool, +oversized: Bool, +room_kib: Nat, +most: Nat)
+  -> {Nat.is_le(step_tokens(step_with_cpu(id, mem, floor_kib, locks, alone, has_mem, oversized, room_kib, most)), most) == True{} : Bool}:
   match most:
     case 0n:
       {==}
     case 1n+m:
-      decide_tokens_le_most(peak_kib, measured, base_kib, per_token_kib, m, room_kib, has_mem, oversized)
+      decide_tokens_le_most(mem, floor_kib, m, room_kib, has_mem, oversized)
 
-def step_with_mem_le_bound(+id: Nat, +want: Nat, +peak_kib: Nat, +measured: Nat, +base_kib: Nat, +per_token_kib: Nat, +alone: Bool, +free: Nat, +has_mem: Bool, +oversized: Bool, +room_kib: Nat, +mem_blocked: Bool, +bound: Nat,
+def step_with_mem_le_bound(+id: Nat, +want: Nat, +mem: MemoryModel, +floor_kib: Nat, +locks: +List<Nat>, +alone: Bool, +free: Nat, +has_mem: Bool, +oversized: Bool, +room_kib: Nat, +mem_blocked: Bool, +bound: Nat,
   le_mb: {Nat.is_le(min_nat(want, free), bound) == True{} : Bool})
-  -> {Nat.is_le(step_tokens(step_with_mem(id, want, peak_kib, measured, base_kib, per_token_kib, alone, free, has_mem, oversized, room_kib, mem_blocked)), bound) == True{} : Bool}:
+  -> {Nat.is_le(step_tokens(step_with_mem(id, want, mem, floor_kib, locks, alone, free, has_mem, oversized, room_kib, mem_blocked)), bound) == True{} : Bool}:
   match mem_blocked:
     case True{}:
       is_le_zero_l(bound)
     case False{}:
       is_le_trans(
-        step_tokens(step_with_cpu(id, peak_kib, measured, base_kib, per_token_kib, alone, has_mem, oversized, room_kib, min_nat(want, free))),
+        step_tokens(step_with_cpu(id, mem, floor_kib, locks, alone, has_mem, oversized, room_kib, min_nat(want, free))),
         min_nat(want, free),
         bound,
-        step_with_cpu_le(id, peak_kib, measured, base_kib, per_token_kib, alone, has_mem, oversized, room_kib, min_nat(want, free)),
+        step_with_cpu_le(id, mem, floor_kib, locks, alone, has_mem, oversized, room_kib, min_nat(want, free)),
         le_mb)
 
-def step_with_settle_le_bound(+id: Nat, +want: Nat, +peak_kib: Nat, +measured: Nat, +base_kib: Nat, +per_token_kib: Nat, +alone: Bool, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +settle_blocked: Bool, +bound: Nat,
+def step_with_settle_le_bound(+id: Nat, +want: Nat, +mem: MemoryModel, +floor_kib: Nat, +locks: +List<Nat>, +alone: Bool, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +holders: Nat, +settle_blocked: Bool, +bound: Nat,
   le_mb: {Nat.is_le(min_nat(want, free), bound) == True{} : Bool})
-  -> {Nat.is_le(step_tokens(step_with_settle(id, want, peak_kib, measured, base_kib, per_token_kib, alone, free, has_mem, cap_kib, held_kib, settle_blocked)), bound) == True{} : Bool}:
+  -> {Nat.is_le(step_tokens(step_with_settle(id, want, mem, floor_kib, locks, alone, free, has_mem, cap_kib, held_kib, holders, settle_blocked)), bound) == True{} : Bool}:
   match settle_blocked:
     case True{}:
       is_le_zero_l(bound)
     case False{}:
-      +min_kib = ask_min_kib(peak_kib, base_kib, per_token_kib)
+      +min_kib = charge_at(mem, floor_kib, 1n)
       +oversized = Bool.and(has_mem, Nat.is_gt(min_kib, cap_kib))
       +room_kib = Nat.sub(cap_kib, held_kib)
       +mem_blocked = Bool.and(
         has_mem,
-        Bool.and(Nat.is_gt(Nat.add(min_kib, held_kib), cap_kib), Bool.not(Bool.and(oversized, Nat.is_eq(held_kib, 0n)))),
+        Bool.and(
+          Nat.is_gt(Nat.add(min_kib, held_kib), cap_kib),
+          Bool.not(Bool.and(oversized, Bool.and(Nat.is_eq(holders, 0n), Nat.is_eq(held_kib, 0n)))),
+        ),
       )
-      step_with_mem_le_bound(id, want, peak_kib, measured, base_kib, per_token_kib, alone, free, has_mem, oversized, room_kib, mem_blocked, bound, le_mb)
+      step_with_mem_le_bound(id, want, mem, floor_kib, locks, alone, free, has_mem, oversized, room_kib, mem_blocked, bound, le_mb)
 
-def step_with_alone_le_bound(+id: Nat, +want: Nat, +peak_kib: Nat, +measured: Nat, +base_kib: Nat, +per_token_kib: Nat, +alone: Bool, +lend: Bool, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +lendable: Bool, +alone_blocked: Bool, +bound: Nat,
+def step_with_lock_le_bound(+id: Nat, +want: Nat, +mem: MemoryModel, +floor_kib: Nat, +locks: +List<Nat>, +alone: Bool, +lend: Bool, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +holders: Nat, +lendable: Bool, +lock_ok: Bool, +bound: Nat,
   le_mb: {Nat.is_le(min_nat(want, free), bound) == True{} : Bool})
-  -> {Nat.is_le(step_tokens(step_with_alone(id, want, peak_kib, measured, base_kib, per_token_kib, alone, lend, free, has_mem, cap_kib, held_kib, lendable, alone_blocked)), bound) == True{} : Bool}:
+  -> {Nat.is_le(step_tokens(step_with_lock(id, want, mem, floor_kib, locks, alone, lend, free, has_mem, cap_kib, held_kib, holders, lendable, lock_ok)), bound) == True{} : Bool}:
+  match lock_ok:
+    case False{}:
+      is_le_zero_l(bound)
+    case True{}:
+      step_with_settle_le_bound(id, want, mem, floor_kib, locks, alone, free, has_mem, cap_kib, held_kib, holders, Bool.and(lend, Bool.not(lendable)), bound, le_mb)
+
+def step_with_alone_le_bound(+id: Nat, +want: Nat, +mem: MemoryModel, +floor_kib: Nat, +locks: +List<Nat>, +alone: Bool, +lend: Bool, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +holders: Nat, +active_locks: +List<Nat>, +lendable: Bool, +alone_blocked: Bool, +bound: Nat,
+  le_mb: {Nat.is_le(min_nat(want, free), bound) == True{} : Bool})
+  -> {Nat.is_le(step_tokens(step_with_alone(id, want, mem, floor_kib, locks, alone, lend, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, alone_blocked)), bound) == True{} : Bool}:
   match alone_blocked:
     case True{}:
       is_le_zero_l(bound)
     case False{}:
-      step_with_settle_le_bound(id, want, peak_kib, measured, base_kib, per_token_kib, alone, free, has_mem, cap_kib, held_kib, Bool.and(lend, Bool.not(lendable)), bound, le_mb)
+      step_with_lock_le_bound(id, want, mem, floor_kib, locks, alone, lend, free, has_mem, cap_kib, held_kib, holders, lendable, locks_disjoint(locks, active_locks), bound, le_mb)
 
-def admit_step_le_free(+req: Ask, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +holders: Nat, +lendable: Bool)
-  -> {Nat.is_le(step_tokens(admit_step(req, free, has_mem, cap_kib, held_kib, holders, lendable)), free) == True{} : Bool}:
+def admit_step_le_free(+req: Ask, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +holders: Nat, +active_locks: +List<Nat>, +lendable: Bool)
+  -> {Nat.is_le(step_tokens(admit_step(req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable)), free) == True{} : Bool}:
   match req:
-    case Ask{id, want, pk, m, bk, ptk, alone, lend, left}:
-      step_with_alone_le_bound(id, want, pk, m, bk, ptk, alone, lend, free, has_mem, cap_kib, held_kib, lendable, Bool.and(alone, Nat.is_gt(holders, 0n)), free, min_le_r(want, free))
+    case Ask{id, want, mem, fl, ls, alone, gated, lend, left}:
+      step_with_alone_le_bound(id, want, mem, fl, ls, alone, lend, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, Bool.and(alone, Nat.is_gt(holders, 0n)), free, min_le_r(want, free))
 
 def ar_cons_conserved(+id: Nat, +toks: Nat, +ch: Nat, +ov: Bool, +r: AdmitResult, +free: Nat,
   +le_tf: {Nat.is_le(toks, free) == True{} : Bool},
@@ -2187,17 +3068,20 @@ def admit_after_conserved(
   +cap_kib: Nat,
   +held_kib: Nat,
   +holders: Nat,
+  +active_locks: +List<Nat>,
   +lendable: Bool,
   +allow_backfill: Bool,
   +wait_acc: WaitReason,
   +le_sf: {Nat.is_le(step_tokens(st), free) == True{} : Bool},
-) -> {Nat.add(sum_granted(ar_grants(admit_after(rest, st, free, has_mem, cap_kib, held_kib, holders, lendable, allow_backfill, wait_acc))), ar_free(admit_after(rest, st, free, has_mem, cap_kib, held_kib, holders, lendable, allow_backfill, wait_acc))) == free : Nat}:
+) -> {Nat.add(sum_granted(ar_grants(admit_after(rest, st, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill, wait_acc))), ar_free(admit_after(rest, st, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill, wait_acc))) == free : Nat}:
   match rest:
     case Nil{}:
       match st:
         case Stop{reason}:
           {==}
-        case Take{Grant{id, toks, chg, ov}, stop_after}:
+        case Skip{reason}:
+          {==}
+        case Take{Grant{id, toks, chg, ov}, rls, stop_after, sr}:
           Equal.trans(Nat,
             Nat.add(Nat.add(toks, 0n), Nat.sub(free, toks)),
             Nat.add(toks, Nat.sub(free, toks)),
@@ -2206,21 +3090,36 @@ def admit_after_conserved(
             add_sub_cancel(toks, free, le_sf))
     case Con{next_req, next_rest}:
       match st:
+        case Skip{reason}:
+          admit_after_conserved(
+            next_rest,
+            admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable),
+            free,
+            has_mem,
+            cap_kib,
+            held_kib,
+            holders,
+            active_locks,
+            lendable,
+            allow_backfill,
+            first_wait(wait_acc, reason),
+            admit_step_le_free(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable))
         case Stop{reason}:
           match reason allow_backfill:
             case WaitMemory{} True{}:
               admit_after_conserved(
                 next_rest,
-                admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, lendable),
+                admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable),
                 free,
                 has_mem,
                 cap_kib,
                 held_kib,
                 holders,
+                active_locks,
                 lendable,
                 True{},
                 first_wait(wait_acc, WaitMemory{}),
-                admit_step_le_free(next_req, free, has_mem, cap_kib, held_kib, holders, lendable))
+                admit_step_le_free(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable))
             case WaitMemory{} False{}:
               {==}
             case WaitNone{} bf0:
@@ -2231,7 +3130,9 @@ def admit_after_conserved(
               {==}
             case WaitSettle{} bf0:
               {==}
-        case Take{Grant{id, toks, chg, ov}, stop_after}:
+            case WaitLock{} bf0:
+              {==}
+        case Take{Grant{id, toks, chg, ov}, rls, stop_after, sr}:
           match stop_after:
             case True{}:
               Equal.trans(Nat,
@@ -2248,12 +3149,13 @@ def admit_after_conserved(
                 ov,
                 admit_after(
                   next_rest,
-                  admit_step(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), lendable),
+                  admit_step(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), locks_union(rls, active_locks), lendable),
                   Nat.sub(free, toks),
                   has_mem,
                   cap_kib,
                   Nat.add(held_kib, chg),
                   Nat.add(holders, 1n),
+                  locks_union(rls, active_locks),
                   lendable,
                   allow_backfill,
                   wait_acc),
@@ -2261,16 +3163,17 @@ def admit_after_conserved(
                 le_sf,
                 admit_after_conserved(
                   next_rest,
-                  admit_step(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), lendable),
+                  admit_step(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), locks_union(rls, active_locks), lendable),
                   Nat.sub(free, toks),
                   has_mem,
                   cap_kib,
                   Nat.add(held_kib, chg),
                   Nat.add(holders, 1n),
+                  locks_union(rls, active_locks),
                   lendable,
                   allow_backfill,
                   wait_acc,
-                  admit_step_le_free(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), lendable)))
+                  admit_step_le_free(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), locks_union(rls, active_locks), lendable)))
 
 def admit_loop_conserved(
   +queue: +List<Ask>,
@@ -2279,25 +3182,27 @@ def admit_loop_conserved(
   +cap_kib: Nat,
   +held_kib: Nat,
   +holders: Nat,
+  +active_locks: +List<Nat>,
   +lendable: Bool,
   +allow_backfill: Bool,
-) -> {Nat.add(sum_granted(ar_grants(admit_loop(queue, free, has_mem, cap_kib, held_kib, holders, lendable, allow_backfill))), ar_free(admit_loop(queue, free, has_mem, cap_kib, held_kib, holders, lendable, allow_backfill))) == free : Nat}:
+) -> {Nat.add(sum_granted(ar_grants(admit_loop(queue, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill))), ar_free(admit_loop(queue, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill))) == free : Nat}:
   match queue:
     case Nil{}:
       {==}
     case Con{req, rest}:
       admit_after_conserved(
         rest,
-        admit_step(req, free, has_mem, cap_kib, held_kib, holders, lendable),
+        admit_step(req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable),
         free,
         has_mem,
         cap_kib,
         held_kib,
         holders,
+        active_locks,
         lendable,
         allow_backfill,
         WaitNone{},
-        admit_step_le_free(req, free, has_mem, cap_kib, held_kib, holders, lendable))
+        admit_step_le_free(req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable))
 
 def admit_when_alone_conserved(+q: +List<Ask>, +free: Nat, +held_kib: Nat) -> {Nat.add(sum_granted(ar_grants(admit_when_alone(q, free, held_kib))), ar_free(admit_when_alone(q, free, held_kib))) == free : Nat}:
   match q:
@@ -2314,16 +3219,152 @@ law admit_conserves_tokens:
   for +held_kib: Nat
   for +holders: Nat
   for +alone_held: Bool
+  for +held_locks: +List<Nat>
   for +lendable: Bool
   for +allow_backfill: Bool
-  {Nat.add(sum_granted(ar_grants(admit_queue(q, free, has_mem, cap_kib, held_kib, holders, alone_held, lendable, allow_backfill))), ar_free(admit_queue(q, free, has_mem, cap_kib, held_kib, holders, alone_held, lendable, allow_backfill))) == free : Nat}
+  {Nat.add(sum_granted(ar_grants(admit_queue(q, free, has_mem, cap_kib, held_kib, holders, alone_held, held_locks, lendable, allow_backfill))), ar_free(admit_queue(q, free, has_mem, cap_kib, held_kib, holders, alone_held, held_locks, lendable, allow_backfill))) == free : Nat}
 
-def admit_conserves_tokens(q, free, has_mem, cap_kib, held_kib, holders, alone_held, lendable, allow_backfill):
+def admit_conserves_tokens(q, free, has_mem, cap_kib, held_kib, holders, alone_held, held_locks, lendable, allow_backfill):
   match alone_held:
     case True{}:
       admit_when_alone_conserved(q, free, held_kib)
     case False{}:
-      admit_loop_conserved(q, free, has_mem, cap_kib, held_kib, holders, lendable, allow_backfill)
+      admit_loop_conserved(q, free, has_mem, cap_kib, held_kib, holders, held_locks, lendable, allow_backfill)
+
+# RAM conservation: `held_kib + sum_charged(grants) == ar_held(result)`
+def ar_cons_mem_conserved(+id: Nat, +toks: Nat, +chg: Nat, +ov: Bool, +r: AdmitResult, +held_kib: Nat,
+  ih: {Nat.add(Nat.add(held_kib, chg), sum_charged(ar_grants(r))) == ar_held(r) : Nat})
+  -> {Nat.add(held_kib, sum_charged(ar_grants(ar_cons(Grant{id, toks, chg, ov}, r)))) == ar_held(ar_cons(Grant{id, toks, chg, ov}, r)) : Nat}:
+  match r:
+    case AdmitResult{gs, w, rf, hm}:
+      Equal.trans(Nat,
+        Nat.add(held_kib, Nat.add(chg, sum_charged(gs))),
+        Nat.add(Nat.add(held_kib, chg), sum_charged(gs)),
+        hm,
+        Equal.sym(Nat, Nat.add(Nat.add(held_kib, chg), sum_charged(gs)), Nat.add(held_kib, Nat.add(chg, sum_charged(gs))), add_assoc(held_kib, chg, sum_charged(gs))),
+        ih)
+
+def admit_after_mem_conserved(
+  +rest: +List<Ask>,
+  +st: Step,
+  +free: Nat,
+  +has_mem: Bool,
+  +cap_kib: Nat,
+  +held_kib: Nat,
+  +holders: Nat,
+  +active_locks: +List<Nat>,
+  +lendable: Bool,
+  +allow_backfill: Bool,
+  +wait_acc: WaitReason,
+) -> {Nat.add(held_kib, sum_charged(ar_grants(admit_after(rest, st, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill, wait_acc)))) == ar_held(admit_after(rest, st, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill, wait_acc)) : Nat}:
+  match rest:
+    case Nil{}:
+      match st:
+        case Stop{reason}:
+          add_zero_r(held_kib)
+        case Skip{reason}:
+          add_zero_r(held_kib)
+        case Take{Grant{id, toks, chg, ov}, rls, stop_after, sr}:
+          Equal.cong(Nat, Nat, x => Nat.add(held_kib, x), Nat.add(chg, 0n), chg, add_zero_r(chg))
+    case Con{next_req, next_rest}:
+      match st:
+        case Skip{reason}:
+          admit_after_mem_conserved(next_rest, admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable), free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill, first_wait(wait_acc, reason))
+        case Stop{reason}:
+          match reason allow_backfill:
+            case WaitMemory{} True{}:
+              admit_after_mem_conserved(next_rest, admit_step(next_req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable), free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, True{}, first_wait(wait_acc, WaitMemory{}))
+            case WaitMemory{} False{}:
+              add_zero_r(held_kib)
+            case WaitNone{} bf0:
+              add_zero_r(held_kib)
+            case WaitCpu{} bf0:
+              add_zero_r(held_kib)
+            case WaitAlone{} bf0:
+              add_zero_r(held_kib)
+            case WaitSettle{} bf0:
+              add_zero_r(held_kib)
+            case WaitLock{} bf0:
+              add_zero_r(held_kib)
+        case Take{Grant{id, toks, chg, ov}, rls, stop_after, sr}:
+          match stop_after:
+            case True{}:
+              Equal.cong(Nat, Nat, x => Nat.add(held_kib, x), Nat.add(chg, 0n), chg, add_zero_r(chg))
+            case False{}:
+              ar_cons_mem_conserved(
+                id,
+                toks,
+                chg,
+                ov,
+                admit_after(
+                  next_rest,
+                  admit_step(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), locks_union(rls, active_locks), lendable),
+                  Nat.sub(free, toks),
+                  has_mem,
+                  cap_kib,
+                  Nat.add(held_kib, chg),
+                  Nat.add(holders, 1n),
+                  locks_union(rls, active_locks),
+                  lendable,
+                  allow_backfill,
+                  wait_acc),
+                held_kib,
+                admit_after_mem_conserved(
+                  next_rest,
+                  admit_step(next_req, Nat.sub(free, toks), has_mem, cap_kib, Nat.add(held_kib, chg), Nat.add(holders, 1n), locks_union(rls, active_locks), lendable),
+                  Nat.sub(free, toks),
+                  has_mem,
+                  cap_kib,
+                  Nat.add(held_kib, chg),
+                  Nat.add(holders, 1n),
+                  locks_union(rls, active_locks),
+                  lendable,
+                  allow_backfill,
+                  wait_acc))
+
+def admit_loop_mem_conserved(
+  +queue: +List<Ask>,
+  +free: Nat,
+  +has_mem: Bool,
+  +cap_kib: Nat,
+  +held_kib: Nat,
+  +holders: Nat,
+  +active_locks: +List<Nat>,
+  +lendable: Bool,
+  +allow_backfill: Bool,
+) -> {Nat.add(held_kib, sum_charged(ar_grants(admit_loop(queue, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill)))) == ar_held(admit_loop(queue, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill)) : Nat}:
+  match queue:
+    case Nil{}:
+      add_zero_r(held_kib)
+    case Con{req, rest}:
+      admit_after_mem_conserved(rest, admit_step(req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable), free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, allow_backfill, WaitNone{})
+
+def admit_when_alone_mem_conserved(+q: +List<Ask>, +free: Nat, +held_kib: Nat) -> {Nat.add(held_kib, sum_charged(ar_grants(admit_when_alone(q, free, held_kib)))) == ar_held(admit_when_alone(q, free, held_kib)) : Nat}:
+  match q:
+    case Nil{}:
+      add_zero_r(held_kib)
+    case Con{h, t}:
+      add_zero_r(held_kib)
+
+law admit_conserves_memory:
+  for +q: +List<Ask>
+  for +free: Nat
+  for +has_mem: Bool
+  for +cap_kib: Nat
+  for +held_kib: Nat
+  for +holders: Nat
+  for +alone_held: Bool
+  for +held_locks: +List<Nat>
+  for +lendable: Bool
+  for +allow_backfill: Bool
+  {Nat.add(held_kib, sum_charged(ar_grants(admit_queue(q, free, has_mem, cap_kib, held_kib, holders, alone_held, held_locks, lendable, allow_backfill)))) == ar_held(admit_queue(q, free, has_mem, cap_kib, held_kib, holders, alone_held, held_locks, lendable, allow_backfill)) : Nat}
+
+def admit_conserves_memory(q, free, has_mem, cap_kib, held_kib, holders, alone_held, held_locks, lendable, allow_backfill):
+  match alone_held:
+    case True{}:
+      admit_when_alone_mem_conserved(q, free, held_kib)
+    case False{}:
+      admit_loop_mem_conserved(q, free, has_mem, cap_kib, held_kib, holders, held_locks, lendable, allow_backfill)
 
 law admit_blocks_when_alone_held:
   for +q: +List<Ask>
@@ -2332,11 +3373,12 @@ law admit_blocks_when_alone_held:
   for +cap_kib: Nat
   for +held_kib: Nat
   for +holders: Nat
+  for +held_locks: +List<Nat>
   for +lendable: Bool
   for +allow_backfill: Bool
-  {ar_grants(admit_queue(q, free, has_mem, cap_kib, held_kib, holders, True{}, lendable, allow_backfill)) == [] : +List<Grant>}
+  {ar_grants(admit_queue(q, free, has_mem, cap_kib, held_kib, holders, True{}, held_locks, lendable, allow_backfill)) == [] : +List<Grant>}
 
-def admit_blocks_when_alone_held(q, free, has_mem, cap_kib, held_kib, holders, lendable, allow_backfill):
+def admit_blocks_when_alone_held(q, free, has_mem, cap_kib, held_kib, holders, held_locks, lendable, allow_backfill):
   match q:
     case Nil{}:
       {==}
@@ -2346,10 +3388,10 @@ def admit_blocks_when_alone_held(q, free, has_mem, cap_kib, held_kib, holders, l
 law admit_alone_head_blocks_backfill:
   for +id: Nat
   for +want: Nat
-  for +pk: Nat
-  for +m: Nat
-  for +bk: Nat
-  for +ptk: Nat
+  for +mem: MemoryModel
+  for +fl: Nat
+  for +ls: +List<Nat>
+  for +gated: Bool
   for +lend: Bool
   for +left: Nat
   for +rest: +List<Ask>
@@ -2358,11 +3400,12 @@ law admit_alone_head_blocks_backfill:
   for +cap_kib: Nat
   for +held_kib: Nat
   for +hp: Nat
+  for +held_locks: +List<Nat>
   for +lendable: Bool
   for +allow_backfill: Bool
-  {ar_grants(admit_queue(Ask{id, want, pk, m, bk, ptk, True{}, lend, left} <> rest, free, has_mem, cap_kib, held_kib, 1n+hp, False{}, lendable, allow_backfill)) == [] : +List<Grant>}
+  {ar_grants(admit_queue(Ask{id, want, mem, fl, ls, True{}, gated, lend, left} <> rest, free, has_mem, cap_kib, held_kib, 1n+hp, False{}, held_locks, lendable, allow_backfill)) == [] : +List<Grant>}
 
-def admit_alone_head_blocks_backfill(id, want, pk, m, bk, ptk, lend, left, rest, free, has_mem, cap_kib, held_kib, hp, lendable, allow_backfill):
+def admit_alone_head_blocks_backfill(id, want, mem, fl, ls, gated, lend, left, rest, free, has_mem, cap_kib, held_kib, hp, held_locks, lendable, allow_backfill):
   match rest allow_backfill:
     case Nil{} bf0:
       {==}
@@ -2370,6 +3413,459 @@ def admit_alone_head_blocks_backfill(id, want, pk, m, bk, ptk, lend, left, rest,
       {==}
     case Con{nr, nrest} True{}:
       {==}
+
+# Lock-set exclusivity laws:
+# 1) A single waiter whose lock_set intersects active_locks is never granted (0 CPU, 0 RAM).
+law admit_step_blocks_conflicting_lock:
+  for +id: Nat
+  for +want: Nat
+  for +mem: MemoryModel
+  for +fl: Nat
+  for +ls: +List<Nat>
+  for +gated: Bool
+  for +lend: Bool
+  for +left: Nat
+  for +free: Nat
+  for +has_mem: Bool
+  for +cap_kib: Nat
+  for +held_kib: Nat
+  for +holders: Nat
+  for +active_locks: +List<Nat>
+  for +lendable: Bool
+  for hconflict: {locks_disjoint(ls, active_locks) == False{} : Bool}
+  {admit_step(Ask{id, want, mem, fl, ls, False{}, gated, lend, left}, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable) == Skip{WaitLock{}} : Step}
+
+def admit_step_blocks_conflicting_lock(id, want, mem, fl, ls, gated, lend, left, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, hconflict):
+  Equal.cong(Bool, Step, b => step_with_lock(id, want, mem, fl, ls, False{}, lend, free, has_mem, cap_kib, held_kib, holders, lendable, b), locks_disjoint(ls, active_locks), False{}, hconflict)
+
+# 2) Batch lock disjointness: every grant in a batch has locks disjoint from `held_locks`
+#    and from every earlier grant in the same admission batch.
+def step_locks_ok(st: Step, +active_locks: +List<Nat>) -> Bool:
+  match st:
+    case Stop{reason}:
+      True{}
+    case Skip{reason}:
+      True{}
+    case Take{g, ls, sa, sr}:
+      locks_disjoint(ls, active_locks)
+
+def step_with_cpu_disjoint(+id: Nat, +mem: MemoryModel, +fl: Nat, +ls: +List<Nat>, +alone: Bool, +has_mem: Bool, +ov: Bool, +rk: Nat, +most: Nat, +active_locks: +List<Nat>, hok: {locks_disjoint(ls, active_locks) == True{} : Bool}) -> {step_locks_ok(step_with_cpu(id, mem, fl, ls, alone, has_mem, ov, rk, most), active_locks) == True{} : Bool}:
+  match most:
+    case 0n:
+      {==}
+    case 1n+m:
+      hok
+
+def step_with_mem_disjoint(+id: Nat, +want: Nat, +mem: MemoryModel, +fl: Nat, +ls: +List<Nat>, +alone: Bool, +free: Nat, +has_mem: Bool, +ov: Bool, +rk: Nat, +active_locks: +List<Nat>, +mb: Bool, hok: {locks_disjoint(ls, active_locks) == True{} : Bool}) -> {step_locks_ok(step_with_mem(id, want, mem, fl, ls, alone, free, has_mem, ov, rk, mb), active_locks) == True{} : Bool}:
+  match mb:
+    case True{}:
+      {==}
+    case False{}:
+      step_with_cpu_disjoint(id, mem, fl, ls, alone, has_mem, ov, rk, min_nat(want, free), active_locks, hok)
+
+def step_with_settle_disjoint(+id: Nat, +want: Nat, +mem: MemoryModel, +fl: Nat, +ls: +List<Nat>, +alone: Bool, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +holders: Nat, +active_locks: +List<Nat>, +sb: Bool, hok: {locks_disjoint(ls, active_locks) == True{} : Bool}) -> {step_locks_ok(step_with_settle(id, want, mem, fl, ls, alone, free, has_mem, cap_kib, held_kib, holders, sb), active_locks) == True{} : Bool}:
+  match sb:
+    case True{}:
+      {==}
+    case False{}:
+      +min_kib = charge_at(mem, fl, 1n)
+      +ov = Bool.and(has_mem, Nat.is_gt(min_kib, cap_kib))
+      +mb = Bool.and(has_mem, Bool.and(Nat.is_gt(Nat.add(min_kib, held_kib), cap_kib), Bool.not(Bool.and(ov, Bool.and(Nat.is_eq(holders, 0n), Nat.is_eq(held_kib, 0n))))))
+      step_with_mem_disjoint(id, want, mem, fl, ls, alone, free, has_mem, ov, Nat.sub(cap_kib, held_kib), active_locks, mb, hok)
+
+def step_with_lock_disjoint(+id: Nat, +want: Nat, +mem: MemoryModel, +fl: Nat, +ls: +List<Nat>, +alone: Bool, +lend: Bool, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +holders: Nat, +active_locks: +List<Nat>, +lendable: Bool, +ok: Bool, eok: {locks_disjoint(ls, active_locks) == ok : Bool}) -> {step_locks_ok(step_with_lock(id, want, mem, fl, ls, alone, lend, free, has_mem, cap_kib, held_kib, holders, lendable, ok), active_locks) == True{} : Bool}:
+  match ok:
+    case False{}:
+      {==}
+    case True{}:
+      step_with_settle_disjoint(id, want, mem, fl, ls, alone, free, has_mem, cap_kib, held_kib, holders, active_locks, Bool.and(lend, Bool.not(lendable)), eok)
+
+def step_with_alone_disjoint(+id: Nat, +want: Nat, +mem: MemoryModel, +fl: Nat, +ls: +List<Nat>, +alone: Bool, +lend: Bool, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +holders: Nat, +active_locks: +List<Nat>, +lendable: Bool, +ab: Bool) -> {step_locks_ok(step_with_alone(id, want, mem, fl, ls, alone, lend, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, ab), active_locks) == True{} : Bool}:
+  match ab:
+    case True{}:
+      {==}
+    case False{}:
+      step_with_lock_disjoint(id, want, mem, fl, ls, alone, lend, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, locks_disjoint(ls, active_locks), {==})
+
+law admit_step_locks_disjoint:
+  for +req: Ask
+  for +free: Nat
+  for +has_mem: Bool
+  for +cap_kib: Nat
+  for +held_kib: Nat
+  for +holders: Nat
+  for +active_locks: +List<Nat>
+  for +lendable: Bool
+  {step_locks_ok(admit_step(req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable), active_locks) == True{} : Bool}
+
+def admit_step_locks_disjoint(req, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable):
+  match req:
+    case Ask{id, want, mem, fl, ls, alone, gated, lend, left}:
+      step_with_alone_disjoint(id, want, mem, fl, ls, alone, lend, free, has_mem, cap_kib, held_kib, holders, active_locks, lendable, Bool.and(alone, Nat.is_gt(holders, 0n)))
+
+# Exclusive oversize laws:
+# 1) When `C(1) > cap_kib` and `holders >= 1` (non-empty holder set), `admit_step` grants 0 tokens.
+def gt_add_right(+a: Nat, +b: Nat, +c: Nat, h: {Nat.is_gt(a, c) == True{} : Bool}) -> {Nat.is_gt(Nat.add(a, b), c) == True{} : Bool}:
+  match a c:
+    case 0n 0n:
+      false_ne_true({Nat.is_gt(b, 0n) == True{} : Bool}, h)
+    case 0n 1n+cp:
+      false_ne_true({Nat.is_gt(b, 1n+cp) == True{} : Bool}, h)
+    case 1n+ap 0n:
+      {==}
+    case 1n+ap 1n+cp:
+      gt_add_right(ap, b, cp, h)
+
+def and_false_r(b: Bool) -> {Bool.and(b, False{}) == False{} : Bool}:
+  match b:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def or_true_r(b: Bool) -> {Bool.or(b, True{}) == True{} : Bool}:
+  match b:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def step_with_settle_ov_nonempty(+id: Nat, +want: Nat, +mem: MemoryModel, +fl: Nat, +ls: +List<Nat>, +alone: Bool, +free: Nat, +cap_kib: Nat, +held_kib: Nat, +hp: Nat, +sb: Bool, hov: {Nat.is_gt(charge_at(mem, fl, 1n), cap_kib) == True{} : Bool}) -> {step_tokens(step_with_settle(id, want, mem, fl, ls, alone, free, True{}, cap_kib, held_kib, 1n+hp, sb)) == 0n : Nat}:
+  match sb:
+    case True{}:
+      {==}
+    case False{}:
+      +min_kib = charge_at(mem, fl, 1n)
+      +hgt = gt_add_right(min_kib, held_kib, cap_kib, hov)
+      +e_af = and_false_r(Nat.is_gt(min_kib, cap_kib))
+      +e1 = Equal.cong(Bool, Nat, b => step_tokens(step_with_mem(id, want, mem, fl, ls, alone, free, True{}, Nat.is_gt(min_kib, cap_kib), Nat.sub(cap_kib, held_kib), Bool.and(Nat.is_gt(Nat.add(min_kib, held_kib), cap_kib), Bool.not(b)))), Bool.and(Nat.is_gt(min_kib, cap_kib), False{}), False{}, e_af)
+      +e2 = Equal.cong(Bool, Nat, b => step_tokens(step_with_mem(id, want, mem, fl, ls, alone, free, True{}, Nat.is_gt(min_kib, cap_kib), Nat.sub(cap_kib, held_kib), Bool.and(b, True{}))), Nat.is_gt(Nat.add(min_kib, held_kib), cap_kib), True{}, hgt)
+      Equal.trans(Nat,
+        step_tokens(step_with_mem(id, want, mem, fl, ls, alone, free, True{}, Nat.is_gt(min_kib, cap_kib), Nat.sub(cap_kib, held_kib), Bool.and(Nat.is_gt(Nat.add(min_kib, held_kib), cap_kib), Bool.not(Bool.and(Nat.is_gt(min_kib, cap_kib), False{}))))),
+        step_tokens(step_with_mem(id, want, mem, fl, ls, alone, free, True{}, Nat.is_gt(min_kib, cap_kib), Nat.sub(cap_kib, held_kib), Bool.and(Nat.is_gt(Nat.add(min_kib, held_kib), cap_kib), True{}))),
+        0n,
+        e1,
+        e2)
+
+def step_with_lock_ov_nonempty(+id: Nat, +want: Nat, +mem: MemoryModel, +fl: Nat, +ls: +List<Nat>, +alone: Bool, +lend: Bool, +free: Nat, +cap_kib: Nat, +held_kib: Nat, +hp: Nat, +lendable: Bool, +lok: Bool, hov: {Nat.is_gt(charge_at(mem, fl, 1n), cap_kib) == True{} : Bool}) -> {step_tokens(step_with_lock(id, want, mem, fl, ls, alone, lend, free, True{}, cap_kib, held_kib, 1n+hp, lendable, lok)) == 0n : Nat}:
+  match lok:
+    case False{}:
+      {==}
+    case True{}:
+      step_with_settle_ov_nonempty(id, want, mem, fl, ls, alone, free, cap_kib, held_kib, hp, Bool.and(lend, Bool.not(lendable)), hov)
+
+def step_with_alone_ov_nonempty(+id: Nat, +want: Nat, +mem: MemoryModel, +fl: Nat, +ls: +List<Nat>, +alone: Bool, +lend: Bool, +free: Nat, +cap_kib: Nat, +held_kib: Nat, +hp: Nat, +active_locks: +List<Nat>, +lendable: Bool, +ab: Bool, hov: {Nat.is_gt(charge_at(mem, fl, 1n), cap_kib) == True{} : Bool}) -> {step_tokens(step_with_alone(id, want, mem, fl, ls, alone, lend, free, True{}, cap_kib, held_kib, 1n+hp, active_locks, lendable, ab)) == 0n : Nat}:
+  match ab:
+    case True{}:
+      {==}
+    case False{}:
+      step_with_lock_ov_nonempty(id, want, mem, fl, ls, alone, lend, free, cap_kib, held_kib, hp, lendable, locks_disjoint(ls, active_locks), hov)
+
+law admit_oversized_requires_empty:
+  for +id: Nat
+  for +want: Nat
+  for +mem: MemoryModel
+  for +fl: Nat
+  for +ls: +List<Nat>
+  for +alone: Bool
+  for +gated: Bool
+  for +lend: Bool
+  for +left: Nat
+  for +free: Nat
+  for +cap_kib: Nat
+  for +held_kib: Nat
+  for +hp: Nat
+  for +active_locks: +List<Nat>
+  for +lendable: Bool
+  for hov: {Nat.is_gt(charge_at(mem, fl, 1n), cap_kib) == True{} : Bool}
+  {step_tokens(admit_step(Ask{id, want, mem, fl, ls, alone, gated, lend, left}, free, True{}, cap_kib, held_kib, 1n+hp, active_locks, lendable)) == 0n : Nat}
+
+def admit_oversized_requires_empty(id, want, mem, fl, ls, alone, gated, lend, left, free, cap_kib, held_kib, hp, active_locks, lendable, hov):
+  step_with_alone_ov_nonempty(id, want, mem, fl, ls, alone, lend, free, cap_kib, held_kib, hp, active_locks, lendable, Bool.and(alone, True{}), hov)
+
+# 2) On empty holder set (`holders == 0`, `held_kib == 0`), an oversized request gets exactly 1 job
+#    and stops admission of every neighbor behind it.
+def min_pos_is_succ.go(+a: Nat, +b: Nat, f: Bool) -> {if_nat(f, 1n+a, 1n+b) == 1n+if_nat(f, a, b) : Nat}:
+  match f:
+    case True{}:
+      {==}
+    case False{}:
+      {==}
+
+def min_pos_is_succ(+a: Nat, +b: Nat) -> {min_nat(1n+a, 1n+b) == 1n+min_nat(a, b) : Nat}:
+  min_pos_is_succ.go(a, b, Nat.is_le(a, b))
+
+def admit_after_take_stop(+rest: +List<Ask>, +g: Grant, +ls: +List<Nat>, +sr: WaitReason, +free: Nat, +has_mem: Bool, +cap_kib: Nat, +held_kib: Nat, +holders: Nat, +al: +List<Nat>, +lendable: Bool, +bf: Bool, +wa: WaitReason) -> {ar_grants(admit_after(rest, Take{g, ls, True{}, sr}, free, has_mem, cap_kib, held_kib, holders, al, lendable, bf, wa)) == [g] : +List<Grant>}:
+  match rest:
+    case Nil{}:
+      match g:
+        case Grant{id, t, c, o}:
+          {==}
+    case Con{nr, nrest}:
+      match g:
+        case Grant{id, t, c, o}:
+          {==}
+
+def step_ov_empty_take(+id: Nat, +w1: Nat, +mem: MemoryModel, +fl: Nat, +ls: +List<Nat>, +alone: Bool, +f1: Nat, +cap_kib: Nat, +al: +List<Nat>, +lendable: Bool, hlock: {locks_disjoint(ls, al) == True{} : Bool}, hov: {Nat.is_gt(charge_at(mem, fl, 1n), cap_kib) == True{} : Bool}) -> {admit_step(Ask{id, 1n+w1, mem, fl, ls, alone, False{}, False{}, 0n}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable) == Take{Grant{id, 1n, charge_at(mem, fl, 1n), True{}}, ls, True{}, stop_wait_for(alone)} : Step}:
+  +min_kib = charge_at(mem, fl, 1n)
+  +e0 = Equal.cong(Bool, Step, b => step_with_alone(id, 1n+w1, mem, fl, ls, alone, False{}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable, b), Bool.and(alone, False{}), False{}, and_false_r(alone))
+  +e1 = Equal.cong(Bool, Step, b => step_with_lock(id, 1n+w1, mem, fl, ls, alone, False{}, 1n+f1, True{}, cap_kib, 0n, 0n, lendable, b), locks_disjoint(ls, al), True{}, hlock)
+  +e2 = Equal.cong(Bool, Step, b => step_with_mem(id, 1n+w1, mem, fl, ls, alone, 1n+f1, True{}, b, Nat.sub(cap_kib, 0n), Bool.and(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib), Bool.not(Bool.and(b, True{})))), Nat.is_gt(min_kib, cap_kib), True{}, hov)
+  +e3 = Equal.cong(Bool, Step, b => step_with_mem(id, 1n+w1, mem, fl, ls, alone, 1n+f1, True{}, True{}, Nat.sub(cap_kib, 0n), b), Bool.and(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib), False{}), False{}, and_false_r(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib)))
+  +e4 = Equal.cong(Nat, Step, m => step_with_cpu(id, mem, fl, ls, alone, True{}, True{}, Nat.sub(cap_kib, 0n), m), min_nat(1n+w1, 1n+f1), 1n+min_nat(w1, f1), min_pos_is_succ(w1, f1))
+  +e5 = Equal.cong(Bool, Step, b => Take{Grant{id, 1n, min_kib, True{}}, ls, b, stop_wait_for(alone)}, Bool.or(alone, True{}), True{}, or_true_r(alone))
+  Equal.trans(Step,
+    admit_step(Ask{id, 1n+w1, mem, fl, ls, alone, False{}, False{}, 0n}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable),
+    step_with_lock(id, 1n+w1, mem, fl, ls, alone, False{}, 1n+f1, True{}, cap_kib, 0n, 0n, lendable, locks_disjoint(ls, al)),
+    Take{Grant{id, 1n, min_kib, True{}}, ls, True{}, stop_wait_for(alone)},
+    e0,
+    Equal.trans(Step,
+      step_with_lock(id, 1n+w1, mem, fl, ls, alone, False{}, 1n+f1, True{}, cap_kib, 0n, 0n, lendable, locks_disjoint(ls, al)),
+      step_with_mem(id, 1n+w1, mem, fl, ls, alone, 1n+f1, True{}, Nat.is_gt(min_kib, cap_kib), Nat.sub(cap_kib, 0n), Bool.and(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib), Bool.not(Bool.and(Nat.is_gt(min_kib, cap_kib), True{})))),
+      Take{Grant{id, 1n, min_kib, True{}}, ls, True{}, stop_wait_for(alone)},
+      e1,
+      Equal.trans(Step,
+        step_with_mem(id, 1n+w1, mem, fl, ls, alone, 1n+f1, True{}, Nat.is_gt(min_kib, cap_kib), Nat.sub(cap_kib, 0n), Bool.and(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib), Bool.not(Bool.and(Nat.is_gt(min_kib, cap_kib), True{})))),
+        step_with_mem(id, 1n+w1, mem, fl, ls, alone, 1n+f1, True{}, True{}, Nat.sub(cap_kib, 0n), Bool.and(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib), False{})),
+        Take{Grant{id, 1n, min_kib, True{}}, ls, True{}, stop_wait_for(alone)},
+        e2,
+        Equal.trans(Step,
+          step_with_mem(id, 1n+w1, mem, fl, ls, alone, 1n+f1, True{}, True{}, Nat.sub(cap_kib, 0n), Bool.and(Nat.is_gt(Nat.add(min_kib, 0n), cap_kib), False{})),
+          step_with_cpu(id, mem, fl, ls, alone, True{}, True{}, Nat.sub(cap_kib, 0n), min_nat(1n+w1, 1n+f1)),
+          Take{Grant{id, 1n, min_kib, True{}}, ls, True{}, stop_wait_for(alone)},
+          e3,
+          Equal.trans(Step,
+            step_with_cpu(id, mem, fl, ls, alone, True{}, True{}, Nat.sub(cap_kib, 0n), min_nat(1n+w1, 1n+f1)),
+            Take{Grant{id, 1n, min_kib, True{}}, ls, Bool.or(alone, True{}), stop_wait_for(alone)},
+            Take{Grant{id, 1n, min_kib, True{}}, ls, True{}, stop_wait_for(alone)},
+            e4,
+            e5)))))
+
+law admit_oversized_grants_one_alone:
+  for +id: Nat
+  for +w1: Nat
+  for +mem: MemoryModel
+  for +fl: Nat
+  for +ls: +List<Nat>
+  for +alone: Bool
+  for +rest: +List<Ask>
+  for +f1: Nat
+  for +cap_kib: Nat
+  for +al: +List<Nat>
+  for +lendable: Bool
+  for +bf: Bool
+  for hlock: {locks_disjoint(ls, al) == True{} : Bool}
+  for hov: {Nat.is_gt(charge_at(mem, fl, 1n), cap_kib) == True{} : Bool}
+  {ar_grants(admit_queue(Ask{id, 1n+w1, mem, fl, ls, alone, False{}, False{}, 0n} <> rest, 1n+f1, True{}, cap_kib, 0n, 0n, False{}, al, lendable, bf)) == [Grant{id, 1n, charge_at(mem, fl, 1n), True{}}] : +List<Grant>}
+
+def admit_oversized_grants_one_alone(id, w1, mem, fl, ls, alone, rest, f1, cap_kib, al, lendable, bf, hlock, hov):
+  +st_eq = step_ov_empty_take(id, w1, mem, fl, ls, alone, f1, cap_kib, al, lendable, hlock, hov)
+  Equal.trans(+List<Grant>,
+    ar_grants(admit_after(rest, admit_step(Ask{id, 1n+w1, mem, fl, ls, alone, False{}, False{}, 0n}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable), 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable, bf, WaitNone{})),
+    ar_grants(admit_after(rest, Take{Grant{id, 1n, charge_at(mem, fl, 1n), True{}}, ls, True{}, stop_wait_for(alone)}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable, bf, WaitNone{})),
+    [Grant{id, 1n, charge_at(mem, fl, 1n), True{}}],
+    Equal.cong(Step, +List<Grant>, st => ar_grants(admit_after(rest, st, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable, bf, WaitNone{})),
+      admit_step(Ask{id, 1n+w1, mem, fl, ls, alone, False{}, False{}, 0n}, 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable),
+      Take{Grant{id, 1n, charge_at(mem, fl, 1n), True{}}, ls, True{}, stop_wait_for(alone)},
+      st_eq),
+    admit_after_take_stop(rest, Grant{id, 1n, charge_at(mem, fl, 1n), True{}}, ls, stop_wait_for(alone), 1n+f1, True{}, cap_kib, 0n, 0n, al, lendable, bf, WaitNone{}))
+
+# --- Pool Kernel Laws: release-once holder accounting ---
+
+def has_holder(+id: Nat, hs: +List<Holder>) -> Bool:
+  match hs:
+    case Nil{}:
+      False{}
+    case Con{Holder{hid, toks, chg, ex}, t}:
+      Bool.or(Nat.is_eq(id, hid), has_holder(id, t))
+
+def unique_holders(hs: +List<Holder>) -> Bool:
+  match hs:
+    case Nil{}:
+      True{}
+    case Con{Holder{hid, toks, chg, ex}, +t}:
+      Bool.and(Bool.not(has_holder(hid, t)), unique_holders(t))
+
+def sum_holder_tokens(hs: +List<Holder>) -> Nat:
+  match hs:
+    case Nil{}:
+      0n
+    case Con{Holder{hid, toks, chg, ex}, t}:
+      Nat.add(toks, sum_holder_tokens(t))
+
+def or_false_l(+a: Bool, +b: Bool, h: {Bool.or(a, b) == False{} : Bool}) -> {a == False{} : Bool}:
+  match a:
+    case False{}:
+      {==}
+    case True{}:
+      true_ne_false({True{} == False{} : Bool}, h)
+
+def or_false_r(+a: Bool, +b: Bool, h: {Bool.or(a, b) == False{} : Bool}) -> {b == False{} : Bool}:
+  match a:
+    case False{}:
+      h
+    case True{}:
+      true_ne_false({b == False{} : Bool}, h)
+
+def and_true_l(+a: Bool, +b: Bool, h: {Bool.and(a, b) == True{} : Bool}) -> {a == True{} : Bool}:
+  match a:
+    case True{}:
+      {==}
+    case False{}:
+      false_ne_true({False{} == True{} : Bool}, h)
+
+def and_true_r(+a: Bool, +b: Bool, h: {Bool.and(a, b) == True{} : Bool}) -> {b == True{} : Bool}:
+  match a:
+    case True{}:
+      h
+    case False{}:
+      false_ne_true({b == True{} : Bool}, h)
+
+def not_true_is_false(+a: Bool, h: {Bool.not(a) == True{} : Bool}) -> {a == False{} : Bool}:
+  match a:
+    case False{}:
+      {==}
+    case True{}:
+      false_ne_true({True{} == False{} : Bool}, h)
+
+def is_eq_true_eq(+a: Nat, +b: Nat, h: {Nat.is_eq(a, b) == True{} : Bool}) -> {a == b : Nat}:
+  match a b:
+    case 0n 0n:
+      {==}
+    case 0n 1n+bp:
+      false_ne_true({0n == 1n+bp : Nat}, h)
+    case 1n+ap 0n:
+      false_ne_true({1n+ap == 0n : Nat}, h)
+    case 1n+ap 1n+bp:
+      Equal.cong(Nat, Nat, x => 1n+x, ap, bp, is_eq_true_eq(ap, bp, h))
+
+law release_absent_noop:
+  for +id: Nat
+  for +free: Nat
+  for +held_kib: Nat
+  for +hs: +List<Holder>
+  for +habs: {has_holder(id, hs) == False{} : Bool}
+  {release_holder(id, free, held_kib, hs) == ReleaseResult{False{}, free, held_kib, hs} : ReleaseResult}
+
+def release_absent_noop(id, free, held_kib, hs, habs):
+  match hs:
+    case Nil{}:
+      {==}
+    case Con{Holder{hid, toks, chg, ex}, t}:
+      +hne = or_false_l(Nat.is_eq(id, hid), has_holder(id, t), habs)
+      +ht = or_false_r(Nat.is_eq(id, hid), has_holder(id, t), habs)
+      Equal.trans(ReleaseResult,
+        release_holder_if(Nat.is_eq(id, hid), Holder{hid, toks, chg, ex}, toks, chg, t, free, held_kib, release_holder(id, free, held_kib, t)),
+        rr_cons(Holder{hid, toks, chg, ex}, release_holder(id, free, held_kib, t)),
+        ReleaseResult{False{}, free, held_kib, Holder{hid, toks, chg, ex} <> t},
+        Equal.cong(Bool, ReleaseResult, b => release_holder_if(b, Holder{hid, toks, chg, ex}, toks, chg, t, free, held_kib, release_holder(id, free, held_kib, t)), Nat.is_eq(id, hid), False{}, hne),
+        Equal.cong(ReleaseResult, ReleaseResult, r => rr_cons(Holder{hid, toks, chg, ex}, r), release_holder(id, free, held_kib, t), ReleaseResult{False{}, free, held_kib, t}, release_absent_noop(id, free, held_kib, t, ht)))
+
+def holder_id(h: Holder) -> Nat:
+  match h:
+    case Holder{hid, toks, chg, ex}:
+      hid
+
+def release_rr_cons_has(+id: Nat, +h: Holder, +r: ReleaseResult) -> {has_holder(id, rr_holders(rr_cons(h, r))) == Bool.or(Nat.is_eq(id, holder_id(h)), has_holder(id, rr_holders(r))) : Bool}:
+  match h r:
+    case Holder{hid, toks, chg, ex} ReleaseResult{rel, f, hk, hs}:
+      {==}
+
+def release_removes_id.go(+eq: Bool, +id: Nat, +hid: Nat, +toks: Nat, +chg: Nat, +ex: Bool, +t: +List<Holder>, +free: Nat, +held_kib: Nat, +rest_res: ReleaseResult, eeq: {Nat.is_eq(id, hid) == eq : Bool}, hno: {has_holder(hid, t) == False{} : Bool}, ih: {has_holder(id, rr_holders(rest_res)) == False{} : Bool}) -> {has_holder(id, rr_holders(release_holder_if(eq, Holder{hid, toks, chg, ex}, toks, chg, t, free, held_kib, rest_res))) == False{} : Bool}:
+  match eq:
+    case True{}:
+      +eh = Equal.cong(Nat, Bool, x => has_holder(x, t), id, hid, is_eq_true_eq(id, hid, eeq))
+      Equal.trans(Bool, has_holder(id, t), has_holder(hid, t), False{}, eh, hno)
+    case False{}:
+      +hcons = release_rr_cons_has(id, Holder{hid, toks, chg, ex}, rest_res)
+      Equal.trans(Bool,
+        has_holder(id, rr_holders(rr_cons(Holder{hid, toks, chg, ex}, rest_res))),
+        Bool.or(Nat.is_eq(id, hid), has_holder(id, rr_holders(rest_res))),
+        False{},
+        hcons,
+        Equal.trans(Bool,
+          Bool.or(Nat.is_eq(id, hid), has_holder(id, rr_holders(rest_res))),
+          Bool.or(False{}, has_holder(id, rr_holders(rest_res))),
+          False{},
+          Equal.cong(Bool, Bool, b => Bool.or(b, has_holder(id, rr_holders(rest_res))), Nat.is_eq(id, hid), False{}, eeq),
+          ih))
+
+def release_removes_id(+id: Nat, +free: Nat, +held_kib: Nat, +hs: +List<Holder>, +hu: {unique_holders(hs) == True{} : Bool}) -> {has_holder(id, rr_holders(release_holder(id, free, held_kib, hs))) == False{} : Bool}:
+  match hs:
+    case Nil{}:
+      {==}
+    case Con{Holder{hid, toks, chg, ex}, t}:
+      +hno = not_true_is_false(has_holder(hid, t), and_true_l(Bool.not(has_holder(hid, t)), unique_holders(t), hu))
+      +hut = and_true_r(Bool.not(has_holder(hid, t)), unique_holders(t), hu)
+      release_removes_id.go(Nat.is_eq(id, hid), id, hid, toks, chg, ex, t, free, held_kib, release_holder(id, free, held_kib, t), {==}, hno, release_removes_id(id, free, held_kib, t, hut))
+
+law release_once_idempotent:
+  for +id: Nat
+  for +free: Nat
+  for +held_kib: Nat
+  for +hs: +List<Holder>
+  for +hu: {unique_holders(hs) == True{} : Bool}
+  {release_holder(id, rr_free(release_holder(id, free, held_kib, hs)), rr_held(release_holder(id, free, held_kib, hs)), rr_holders(release_holder(id, free, held_kib, hs))) == ReleaseResult{False{}, rr_free(release_holder(id, free, held_kib, hs)), rr_held(release_holder(id, free, held_kib, hs)), rr_holders(release_holder(id, free, held_kib, hs))} : ReleaseResult}
+
+def release_once_idempotent(id, free, held_kib, hs, hu):
+  +r1 = release_holder(id, free, held_kib, hs)
+  release_absent_noop(id, rr_free(r1), rr_held(r1), rr_holders(r1), release_removes_id(id, free, held_kib, hs, hu))
+
+def release_rr_cons_conserved(+hid: Nat, +toks: Nat, +chg: Nat, +ex: Bool, +r: ReleaseResult, +free: Nat, +t: +List<Holder>, ih: {Nat.add(rr_free(r), sum_holder_tokens(rr_holders(r))) == Nat.add(free, sum_holder_tokens(t)) : Nat}) -> {Nat.add(rr_free(rr_cons(Holder{hid, toks, chg, ex}, r)), sum_holder_tokens(rr_holders(rr_cons(Holder{hid, toks, chg, ex}, r)))) == Nat.add(free, Nat.add(toks, sum_holder_tokens(t))) : Nat}:
+  match r:
+    case ReleaseResult{rel, rf, hk, rhs}:
+      Equal.trans(Nat,
+        Nat.add(rf, Nat.add(toks, sum_holder_tokens(rhs))),
+        Nat.add(toks, Nat.add(rf, sum_holder_tokens(rhs))),
+        Nat.add(free, Nat.add(toks, sum_holder_tokens(t))),
+        Equal.trans(Nat,
+          Nat.add(rf, Nat.add(toks, sum_holder_tokens(rhs))),
+          Nat.add(Nat.add(rf, toks), sum_holder_tokens(rhs)),
+          Nat.add(toks, Nat.add(rf, sum_holder_tokens(rhs))),
+          Equal.sym(Nat, Nat.add(Nat.add(rf, toks), sum_holder_tokens(rhs)), Nat.add(rf, Nat.add(toks, sum_holder_tokens(rhs))), add_assoc(rf, toks, sum_holder_tokens(rhs))),
+          Equal.trans(Nat,
+            Nat.add(Nat.add(rf, toks), sum_holder_tokens(rhs)),
+            Nat.add(Nat.add(toks, rf), sum_holder_tokens(rhs)),
+            Nat.add(toks, Nat.add(rf, sum_holder_tokens(rhs))),
+            Equal.cong(Nat, Nat, x => Nat.add(x, sum_holder_tokens(rhs)), Nat.add(rf, toks), Nat.add(toks, rf), add_comm(rf, toks)),
+            add_assoc(toks, rf, sum_holder_tokens(rhs)))),
+        Equal.trans(Nat,
+          Nat.add(toks, Nat.add(rf, sum_holder_tokens(rhs))),
+          Nat.add(toks, Nat.add(free, sum_holder_tokens(t))),
+          Nat.add(free, Nat.add(toks, sum_holder_tokens(t))),
+          Equal.cong(Nat, Nat, x => Nat.add(toks, x), Nat.add(rf, sum_holder_tokens(rhs)), Nat.add(free, sum_holder_tokens(t)), ih),
+          Equal.trans(Nat,
+            Nat.add(toks, Nat.add(free, sum_holder_tokens(t))),
+            Nat.add(Nat.add(toks, free), sum_holder_tokens(t)),
+            Nat.add(free, Nat.add(toks, sum_holder_tokens(t))),
+            Equal.sym(Nat, Nat.add(Nat.add(toks, free), sum_holder_tokens(t)), Nat.add(toks, Nat.add(free, sum_holder_tokens(t))), add_assoc(toks, free, sum_holder_tokens(t))),
+            Equal.trans(Nat,
+              Nat.add(Nat.add(toks, free), sum_holder_tokens(t)),
+              Nat.add(Nat.add(free, toks), sum_holder_tokens(t)),
+              Nat.add(free, Nat.add(toks, sum_holder_tokens(t))),
+              Equal.cong(Nat, Nat, x => Nat.add(x, sum_holder_tokens(t)), Nat.add(toks, free), Nat.add(free, toks), add_comm(toks, free)),
+              add_assoc(free, toks, sum_holder_tokens(t))))))
+
+def release_if_conserved(+eq: Bool, +hid: Nat, +toks: Nat, +chg: Nat, +ex: Bool, +t: +List<Holder>, +free: Nat, +held_kib: Nat, +rest_res: ReleaseResult, ih: {Nat.add(rr_free(rest_res), sum_holder_tokens(rr_holders(rest_res))) == Nat.add(free, sum_holder_tokens(t)) : Nat}) -> {Nat.add(rr_free(release_holder_if(eq, Holder{hid, toks, chg, ex}, toks, chg, t, free, held_kib, rest_res)), sum_holder_tokens(rr_holders(release_holder_if(eq, Holder{hid, toks, chg, ex}, toks, chg, t, free, held_kib, rest_res)))) == Nat.add(free, Nat.add(toks, sum_holder_tokens(t))) : Nat}:
+  match eq:
+    case True{}:
+      add_assoc(free, toks, sum_holder_tokens(t))
+    case False{}:
+      release_rr_cons_conserved(hid, toks, chg, ex, rest_res, free, t, ih)
+
+law release_conserves_tokens:
+  for +id: Nat
+  for +free: Nat
+  for +held_kib: Nat
+  for +hs: +List<Holder>
+  {Nat.add(rr_free(release_holder(id, free, held_kib, hs)), sum_holder_tokens(rr_holders(release_holder(id, free, held_kib, hs)))) == Nat.add(free, sum_holder_tokens(hs)) : Nat}
+
+def release_conserves_tokens(id, free, held_kib, hs):
+  match hs:
+    case Nil{}:
+      {==}
+    case Con{Holder{hid, toks, chg, ex}, t}:
+      release_if_conserved(Nat.is_eq(id, hid), hid, toks, chg, ex, t, free, held_kib, release_holder(id, free, held_kib, t), release_conserves_tokens(id, free, held_kib, t))
 
 # --- Pool Kernel Laws: staging_slots_grant conservation ---
 
@@ -2516,21 +4012,21 @@ def place_alone_le(+q: +List<Ask>) -> {Nat.is_le(place_alone(q), ask_len(q)) == 
   match q:
     case Nil{}:
       {==}
-    case Con{Ask{id, want, pk, m, bk, ptk, alone, lend, left}, t}:
+    case Con{Ask{id, want, mem, fl, ls, alone, gated, lend, left}, t}:
       place_match_le(Bool.not(alone), place_alone(t), ask_len(t), place_alone_le(t))
 
 def place_leaf_le(+q: +List<Ask>) -> {Nat.is_le(place_leaf(q), ask_len(q)) == True{} : Bool}:
   match q:
     case Nil{}:
       {==}
-    case Con{Ask{id, want, pk, m, bk, ptk, alone, lend, left}, t}:
+    case Con{Ask{id, want, mem, fl, ls, alone, gated, lend, left}, t}:
       place_match_le(lend, place_leaf(t), ask_len(t), place_leaf_le(t))
 
 def place_lend_le(+q: +List<Ask>, +nl: Nat) -> {Nat.is_le(place_lend(q, nl), ask_len(q)) == True{} : Bool}:
   match q:
     case Nil{}:
       {==}
-    case Con{Ask{id, want, pk, m, bk, ptk, alone, lend, left}, t}:
+    case Con{Ask{id, want, mem, fl, ls, alone, gated, lend, left}, t}:
       place_match_le(Bool.and(lend, Nat.is_lt(left, nl)), place_lend(t, nl), ask_len(t), place_lend_le(t, nl))
 
 law place_within_bounds:

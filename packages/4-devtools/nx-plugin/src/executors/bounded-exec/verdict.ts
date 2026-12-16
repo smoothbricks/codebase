@@ -1,5 +1,6 @@
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { PeakObservation } from '@smoothbricks/exec-schedule/admission';
 import typia from 'typia';
 import type { CpuGrantRecord } from './cpu-grant.js';
 import { parseCpuGrant } from './cpu-grant.js';
@@ -137,6 +138,12 @@ export interface BoundedExecRecord {
    * zero for that. The task's next run is charged it in its run's pool (`readLastPeak`).
    */
   readonly peakBytes: number | null;
+  /**
+   * Bounded history of recent credible observations at distinct job widths, carried inside this
+   * verdict record so the cold->learned workload estimator fits single-point proportional or
+   * multi-width upper-envelope affine models without any second peak store.
+   */
+  readonly peakHistory?: readonly PeakObservation[];
 }
 
 /** The Nx task a run executes as. Nx gives an executor no task id, only its parts. */
@@ -574,13 +581,38 @@ function parseRecord(value: unknown): BoundedExecRecord {
   if (cpu === 'malformed') {
     throw new Error(`not a bounded-exec record: ${JSON.stringify(value)}`);
   }
+  const peakHistory = parsePeakHistory(value.peakHistory);
+  if (peakHistory === 'malformed') {
+    throw new Error(`not a bounded-exec record: ${JSON.stringify(value)}`);
+  }
   return {
     task: value.task,
     hash: value.hash,
     verdict: parseVerdict(value.verdict),
     ...(cpu === undefined ? {} : { cpu }),
     peakBytes,
+    ...(peakHistory === undefined ? {} : { peakHistory }),
   };
+}
+
+function parsePeakHistory(value: unknown): readonly PeakObservation[] | undefined | 'malformed' {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value)) return 'malformed';
+  const parsed: PeakObservation[] = [];
+  for (const entry of value) {
+    if (!isObject(entry)) return 'malformed';
+    const { jobs, peakBytes, source, enforcedJobs } = entry;
+    if (
+      !(typeof jobs === 'number' && Number.isSafeInteger(jobs) && jobs >= 1) ||
+      !(typeof peakBytes === 'number' && Number.isSafeInteger(peakBytes) && peakBytes > 0) ||
+      !(source === 'tree' || source === 'rusage') ||
+      typeof enforcedJobs !== 'boolean'
+    ) {
+      return 'malformed';
+    }
+    parsed.push({ jobs, peakBytes, source, enforcedJobs });
+  }
+  return parsed;
 }
 
 function parseVerdict(value: unknown): BoundedExecVerdict {

@@ -418,9 +418,13 @@ consumer that must charge a task's next run by its last one (05_gateway.md's ext
 recorded terminal peak for the task identity it names (05_gateway.md owns that identity) from these job spans, in the
 field its host's accounting source selects above. A job whose terminal sample could not be taken records no peak: the
 field is null, never zero, and a reader with no recorded peak has no number to charge — it does not estimate one; a leaf
-whose peak could not be measured records `peakBytes` null the same way, and its next run is charged nothing. These
-spans, the protected job records that carry the same terminal sample, and each task's `bounded-exec` record for its leaf
-are the only records of peaks, one per subject; no writer keeps a second, peak-only store for a reader to consult.
+whose peak could not be measured records `peakBytes` null the same way, and its next run is charged nothing. For
+workloads that learn an affine memory curve across distinct parallelism widths (05_gateway.md, "Cold-to-learned workload
+estimation"), the task's `bounded-exec` record (`verdict.json`) also retains a bounded `peakHistory` array of recent
+credible observations `(jobs, peakBytes, source, enforcedJobs)` keyed by width; cache hits, missing samples, and
+cancelled or partial runs are never added to `peakHistory`. These spans, the protected job records that carry the same
+terminal sample, and each task's `bounded-exec` record for its leaf are the only records of peaks, one per subject; no
+writer keeps a second, peak-only store for a reader to consult.
 
 ## Attribution tiers
 

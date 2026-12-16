@@ -3,11 +3,14 @@ import fc from 'fast-check';
 import {
   type Admission,
   admit,
+  affineMemory,
+  flatMemory,
   IdleBesideStarved,
   type MemoryLedger,
   place,
   type PoolAsk,
   type PoolGrant,
+  proportionalMemory,
 } from './pool-admission.js';
 
 const GiB = 1024 ** 3;
@@ -72,14 +75,14 @@ it('grants a request only while CPU tokens are free and the charges of the holde
       },
     },
     {
-      name: 'a leaf whose charge alone exceeds the run is granted when nothing holds memory, and holds the run',
+      name: 'a leaf whose charge alone exceeds the run is granted 1 token exclusively when nothing is held, and blocks neighbors',
       queue: [
         { want: 4, memory: 40 * GiB },
         { want: 1, memory: 0 },
       ],
       available: 8,
       memory: RUN,
-      admission: { grants: [{ tokens: 4, oversized: true }], waiting: 'memory' },
+      admission: { grants: [{ tokens: 1, oversized: true }], waiting: 'memory' },
     },
     {
       name: 'an oversized leaf waits while anything holds memory',
@@ -364,3 +367,58 @@ it('counts the token-time idle beside a starved hold, and none beside holds that
   expect(idle.tokenMs(51_000)).toBe(3 * 20_000 + 5_000 + 2_000);
 });
 //#endregion smoo/cowshed!n/a-case-starts-on-a-core
+
+it('blocks lock-conflicting requests at zero CPU/memory while admitting disjoint peers behind them by index', () => {
+  const lockedA: PoolAsk = { want: 8, memory: flatMemory(4 * GiB), lockIds: ['cargo:release'] };
+  const disjointB: PoolAsk = { want: 4, memory: flatMemory(4 * GiB), lockIds: ['cargo:debug'] };
+  const lockedC: PoolAsk = { want: 4, memory: flatMemory(4 * GiB), lockIds: ['cargo:release'] };
+
+  // When cargo:release is already held, lockedA stays queued (0 CPU / 0 RAM) and disjointB is admitted at index 1.
+  const admitted = admit(
+    [lockedA, disjointB],
+    8,
+    { capacity: 32 * GiB, held: 8 * GiB },
+    { holders: 1, alone: false, locks: ['cargo:release'] },
+  );
+  expect(admitted.waiting).toBe('lock');
+  expect(admitted.grants).toHaveLength(1);
+  expect(admitted.grants[0]).toMatchObject({ index: 1, request: disjointB, tokens: 4, charge: 4 * GiB });
+
+  // Two conflicting lock peers in the same batch: first takes its grant, second stays waiting on lock, disjoint third runs.
+  const sameBatch = admit([lockedA, lockedC, disjointB], 16, RUN);
+  expect(sameBatch.waiting).toBe('lock');
+  expect(sameBatch.grants.map((g) => ({ index: g.index, tokens: g.tokens }))).toEqual([
+    { index: 0, tokens: 8 },
+    { index: 2, tokens: 4 },
+  ]);
+});
+
+it('fits explicit affine and proportional memory models with floorKiB and enforces empty-holder-set oversize', () => {
+  // Affine: 2 GiB base + 1 GiB/job, floor 4 GiB, room 6 GiB -> 4 jobs fit (2 + 4 = 6 GiB).
+  const aff = admit([{ want: 8, memory: affineMemory(2 * GiB, GiB), floor: 4 * GiB }], 8, {
+    capacity: 6 * GiB,
+    held: 0,
+  });
+  expect(aff.grants).toHaveLength(1);
+  expect(aff.grants[0]).toMatchObject({ tokens: 4, charge: 6 * GiB, oversized: false });
+
+  // Proportional: 2.65 GiB measured at 1 job, capped at 4 -> 10.6 GiB fits twice in 32 GiB.
+  const goPeak = Math.round(2.65 * GiB);
+  const prop = admit(
+    [
+      { want: 4, memory: proportionalMemory(goPeak, 1) },
+      { want: 4, memory: proportionalMemory(goPeak, 1) },
+    ],
+    16,
+    RUN,
+  );
+  expect(prop.waiting).toBeNull();
+  expect(prop.grants.map((g) => g.tokens)).toEqual([4, 4]);
+
+  // Oversized requires empty holder set (holders === 0), not merely held === 0.
+  const blockedByZeroByteHolder = admit([{ want: 4, memory: flatMemory(40 * GiB) }], 8, RUN, {
+    holders: 1,
+    alone: false,
+  });
+  expect(blockedByZeroByteHolder).toEqual({ grants: [], waiting: 'memory' });
+});
