@@ -4,15 +4,16 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { ownedInstallation } from './owned-installation.js';
 
-/** The tool cache a census root keeps its copies in, a real directory as on a fresh CI checkout. */
-const KEPT = join('node_modules', '.cache', 'smoothbricks-nx-plugin', 'owned-installations');
+/** The checkout-owned test cache a census root keeps its copies in, outside `node_modules`. */
+const KEPT = join('.cache', 'smoothbricks-nx-plugin', 'owned-installations');
 
 let censusRoot = '';
 
 /**
  * A census root whose closure is three small packages: Nx, this plugin and the dependency the plugin declares,
- * installed in its own `node_modules` beside a real (not linked) `node_modules/.cache`. A copy kept in that cache lies
- * beneath this `node_modules`, so Node's ancestor lookup from the copy reaches every host package.
+ * installed in its own `node_modules`. The kept copy lies under `.cache/smoothbricks-nx-plugin/owned-installations`,
+ * outside `node_modules` (so it never mutates the module search chain) yet still beneath `censusRoot` so Node's
+ * ancestor lookup from the copy reaches every host package.
  */
 beforeEach(async () => {
   censusRoot = await realpath(await mkdtemp(join(tmpdir(), 'owned-installation-')));
@@ -26,7 +27,6 @@ beforeEach(async () => {
   await install('nx', {});
   await install('@smoothbricks/nx-plugin', { dependencies: { dependency: '1.0.0' } });
   await install('dependency', {});
-  await mkdir(join(censusRoot, KEPT), { recursive: true });
 });
 afterEach(async () => {
   await rm(censusRoot, { recursive: true, force: true });
@@ -71,10 +71,13 @@ async function inCopy(modules: string, path: string): Promise<void> {
 }
 
 describe('a kept fixture installation', () => {
-  it('is made from an empty cache whose ancestors hold the host packages, and resolves nothing outside itself', async () => {
+  it('is made from an empty cache outside node_modules whose ancestors hold the host packages, and resolves nothing outside itself', async () => {
     const { modules, stderr } = take('fresh');
     expect(stderr).toBe('');
     expect(dirname(dirname(modules))).toBe(join(censusRoot, KEPT, 'fresh'));
+    // Kept outside node_modules so taking a copy never mutates the workspace's module resolver search chain.
+    expect((await readdir(join(censusRoot, 'node_modules'))).sort()).toEqual(['@smoothbricks', 'dependency', 'nx']);
+    expect(await Bun.file(join(censusRoot, KEPT, '.gitignore')).text()).toBe('*\n');
     await inCopy(modules, join(modules, 'nx'));
     await inCopy(modules, join(modules, '@smoothbricks/nx-plugin'));
     await inCopy(modules, join(await realpath(join(modules, '@smoothbricks/nx-plugin')), '..', '..', 'dependency'));

@@ -14,17 +14,20 @@
  * its copy as Bun's isolated layout does, the top-level packages' bins in `.bin`. Every copy is a new inode, cloned
  * where the volume allows and written otherwise, so no link count is shared with anything outside its owner.
  *
- * The copy is kept between runs, in the workspace's own tool cache, because making it is most of what a test file
- * costs: about 21,000 files, which clonefile cannot share across the volume between Bun's global store and any
- * directory a cowshed job may write (specs/cowshed/03_caches.md "Clone-materializing caches"). It is trusted only as
- * its census proves it: on first use in a run, the census of the host closure and the proven census of the copy are
- * compared package by package, by what each holds (resolution edges, node types and modes, file bytes), and a package
- * whose copy no longer holds what the host's holds is copied again. Both censuses take the hashes of files whose
- * stamps have not moved from the ones recorded beside the copy, so a run that changes nothing reads no file bytes.
+ * The copy is kept between runs, in checkout-owned build/test state outside `node_modules` (`.cache`), because making
+ * it is most of what a test file costs: about 21,000 files, which clonefile cannot share across the volume between
+ * Bun's global store and any directory a cowshed job may write (specs/cowshed/03_caches.md "Clone-materializing
+ * caches"). Keeping it outside `node_modules` keeps test cache churn out of the Node module resolver search chain.
+ * It is trusted only as its census proves it: on first use in a run, the census of the host closure and the proven
+ * census of the copy are compared package by package, by what each holds (resolution edges, node types and modes, file
+ * bytes), and a package whose copy no longer holds what the host's holds is copied again. Both censuses take the hashes
+ * of files whose stamps have not moved from the ones recorded beside the copy, so a run that changes nothing reads no
+ * file bytes.
  *
- * The copy lies beneath `censusRoot`'s `node_modules`, so a census of it that resolves any package outside the copy
- * proves nothing about it, and the copy is made again, whole, in a directory of its own (`installation-<uuid>`, named
- * in the record beside it). A package in the copy that requires a dependency it does not
+ * The copy still lies beneath `censusRoot` (`.cache/smoothbricks-nx-plugin/owned-installations`), so Node's ancestor
+ * lookup from the copy still reaches `censusRoot`'s top-level `node_modules`: a census of the copy that resolves any
+ * package outside the copy proves nothing about it, and the copy is made again, whole, in a directory of its own
+ * (`installation-<uuid>`, named in the record beside it). A package in the copy that requires a dependency it does not
  * declare still reaches the host's top-level `node_modules` the same way; the census binds declared edges only.
  *
  * The test files of one process share one take of a copy, and processes share the copy itself: an exclusive lock
@@ -67,11 +70,12 @@ import {
 const CENSUS_NX_JSON = { plugins: ['@smoothbricks/nx-plugin'] };
 
 /**
- * Where a workspace keeps its test files' copies: its tool cache, `node_modules/.cache`. Nothing sweeps it. A cowshed
- * fork clones it with the build volume and main adopts it at land (specs/cowshed/16_build_volumes.md); it goes cold
- * only when `node_modules` is reinstalled or the build volume reseeded.
+ * Where a workspace keeps its test files' copies: checkout-owned test state outside the `node_modules` resolver search
+ * chain (`.cache/smoothbricks-nx-plugin/owned-installations`). It ignores itself with a `.gitignore` of `*`, so git
+ * never tracks it and Nx's file walk never hashes it, while Node's ancestor lookup from the copy still reaches
+ * `censusRoot`'s top-level `node_modules` for undeclared dependencies and escape detection ({@link copyCensus}).
  */
-const KEPT = join('node_modules', '.cache', 'smoothbricks-nx-plugin', 'owned-installations');
+const KEPT = join('.cache', 'smoothbricks-nx-plugin', 'owned-installations');
 
 /**
  * What is recorded beside a kept copy: where it is, the host closure's last census and the copy's last proven census.
@@ -125,9 +129,9 @@ function provenCensus(
 
 /**
  * The proven census of the copy under `root`, or `null`, with `onUnproved` told why, for one that is unproved or
- * that resolves a package outside the copy. The copy lies in `censusRoot`'s `node_modules/.cache`, so where that is a
- * real directory, as on a fresh CI checkout, Node's ancestor lookup from the copy reaches the host's own
- * `node_modules`: a copy that is missing, or lacks a link, would otherwise be proved by a census of host packages.
+ * that resolves a package outside the copy. The copy lies beneath `censusRoot` (`.cache/smoothbricks-nx-plugin/...`),
+ * so Node's ancestor lookup from the copy reaches the host's top-level `node_modules`: a copy that is missing, or lacks
+ * a link, would otherwise be proved by a census of host packages.
  * Node also keeps every resolution for the life of the process, so once a census has resolved a host package from a
  * copy's directory, no copy made there again can be proved in that process: a copy made whole goes to a new directory.
  */
@@ -512,8 +516,12 @@ async function proveOrCopy(censusRoot: string, kept: string, inUse: ReadonlySet<
  * until it exits. A process that dies without the exit hook leaves a record of a dead pid, which the next take removes.
  */
 async function keptInstallation(censusRoot: string, name: string): Promise<OwnedInstallation> {
-  await mkdir(join(censusRoot, KEPT, name, HOLDERS), { recursive: true });
-  const kept = await realpath(join(censusRoot, KEPT, name));
+  const keptRoot = join(censusRoot, KEPT);
+  await mkdir(join(keptRoot, name, HOLDERS), { recursive: true });
+  await writeFile(join(keptRoot, '.gitignore'), '*\n', { flag: 'wx' }).catch((error: unknown) => {
+    if (!(error instanceof Error && 'code' in error && error.code === 'EEXIST')) throw error;
+  });
+  const kept = await realpath(join(keptRoot, name));
   const release = await holdLock(join(kept, LOCK));
   try {
     const taken = await proveOrCopy(censusRoot, kept, await heldByOthers(kept));
