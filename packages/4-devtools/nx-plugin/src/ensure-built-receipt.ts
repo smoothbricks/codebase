@@ -422,12 +422,24 @@ export function producerOutputPaths(root: string, tasks: readonly Task[], expand
  * its other entries. A previous task that left this graph while its target still exists is not this producer's to
  * clean: `defined` says whether a task's target still exists. Returns the removed paths, relative to `root`.
  */
+/** Minimal validated task fields needed to prune orphaned outputs from a previous (v1 or v2) receipt on upgrade. */
+export interface OrphanedOutputTask {
+  readonly id: string;
+  readonly target: {
+    readonly project: string;
+    readonly target: string;
+    readonly configuration?: string;
+  };
+  readonly projectRoot?: string;
+  readonly outputs: readonly string[];
+}
+
 export function removeOrphanedOutputs(
   root: string,
-  previous: readonly Task[],
+  previous: readonly OrphanedOutputTask[],
   current: readonly Task[],
   expand: typeof expandOutputs,
-  defined: (task: Task) => boolean,
+  defined: (task: OrphanedOutputTask) => boolean,
 ): string[] {
   const declared = current.flatMap((task) => expand(root, task.outputs));
   const currentIds = new Set(current.map((task) => task.id));
@@ -446,7 +458,7 @@ export function removeOrphanedOutputs(
   for (const task of previous) {
     if (!currentIds.has(task.id) && defined(task)) continue;
     const project = task.projectRoot ?? '';
-    for (const output of expand(root, task.outputs)) {
+    for (const output of expand(root, [...task.outputs])) {
       if (isAbsolute(output) || output.split('/').includes('..')) continue;
       if (project !== '' && project !== '.' && output !== project && !output.startsWith(`${project}/`)) continue;
       prune(output);

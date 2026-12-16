@@ -10,7 +10,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import type { NxJsonConfiguration } from 'nx/src/config/nx-json';
 import type { ProjectGraph } from 'nx/src/config/project-graph';
 import type { Task, TaskGraph } from 'nx/src/config/task-graph';
@@ -21,6 +21,7 @@ import typia from 'typia';
 import {
   captureProducerSource,
   captureProducerSources,
+  type OrphanedOutputTask,
   producerOutputPaths,
   type ProducerSourceWitness,
   providerReceipt,
@@ -35,6 +36,7 @@ import {
   expandPublicationSelection,
   formatNodeDeltas,
   graphInstallationCensus,
+  mergeNodeDeltas,
   movedNodeDeltas,
   type NodeDelta,
   type NodeDeltaEvidence,
@@ -42,6 +44,7 @@ import {
   type NodeWitness,
   parseNodeStamp,
   type PublicationSelection,
+  publicationSelectionDeltas,
   type PublicationSpec,
   readInstallationCensus,
   roleDirectoryMembers,
@@ -119,6 +122,14 @@ interface LegacyPublishedReceiptHeader {
     readonly producer: {
       readonly version: 1 | 2;
     };
+  };
+}
+/** Minimal validated previous task graph (v1 or v2) read strictly for orphan cleanup on upgrade; never proof. */
+interface PreviousPublishedTaskGraph {
+  readonly version: 1 | 2;
+  readonly disposition: 'published';
+  readonly taskGraph: {
+    readonly tasks: Readonly<Record<string, OrphanedOutputTask>>;
   };
 }
 interface RefusedReceipt {
@@ -218,33 +229,37 @@ function recordedToolHashes(
     return entry !== undefined && entry.stamp === nodeStamp(stats) ? entry.sha256 : undefined;
   };
 }
-function toolPublicationSelections(
+function resolveExpander(
   tools: readonly EnsureBuiltProducerTool[],
   expand?: typeof expandOutputs,
-): () => ReadonlyMap<string, PublicationSelection> {
-  let cached: Map<string, PublicationSelection> | undefined;
-  return () => {
-    if (cached !== undefined) return cached;
-    cached = new Map();
-    const specs = tools.flatMap((tool) => tool.publications ?? []);
-    if (specs.length === 0) return cached;
-    let expander = expand;
-    if (expander === undefined && tools[0] !== undefined) {
-      try {
-        expander = createWorkspaceNxRequire(tools[0].from)('nx/src/native').expandOutputs;
-      } catch (error) {
-        if (error instanceof Error && 'code' in error && error.code === 'MODULE_NOT_FOUND') {
-          const own: { readonly expandOutputs: typeof expandOutputs } = createRequire(import.meta.url)('nx/src/native');
-          expander = own.expandOutputs;
-        } else {
-          throw error;
-        }
-      }
+): typeof expandOutputs | undefined {
+  if (expand !== undefined) return expand;
+  if (tools[0] === undefined) return undefined;
+  try {
+    return createWorkspaceNxRequire(tools[0].from)('nx/src/native').expandOutputs;
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'MODULE_NOT_FOUND') {
+      const own: { readonly expandOutputs: typeof expandOutputs } = createRequire(import.meta.url)('nx/src/native');
+      return own.expandOutputs;
     }
-    if (expander === undefined) return cached;
-    for (const spec of specs) cached.set(spec.packageRoot, expandPublicationSelection(spec, expander));
-    return cached;
-  };
+    throw error;
+  }
+}
+function checkToolPublications(
+  tools: readonly EnsureBuiltProducerTool[],
+  expand?: typeof expandOutputs,
+): { readonly selections: ReadonlyMap<string, PublicationSelection>; readonly deltas: readonly NodeDelta[] } {
+  const specs = tools.flatMap((tool) => tool.publications ?? []);
+  if (specs.length === 0) return { selections: new Map(), deltas: [] };
+  const expander = resolveExpander(tools, expand);
+  if (expander === undefined) return { selections: new Map(), deltas: [] };
+  const recordedPublicationPaths = new Set<string>();
+  for (const tool of tools) {
+    for (const node of tool.nodes) {
+      if (node.roles.includes('publication')) recordedPublicationPaths.add(node.path);
+    }
+  }
+  return publicationSelectionDeltas(specs, recordedPublicationPaths, expander);
 }
 function missingCandidateDeltas(paths: readonly string[], roles: readonly WitnessRole[]): NodeDelta[] {
   const deltas: NodeDelta[] = [];
@@ -264,6 +279,18 @@ function missingCandidateDeltas(paths: readonly string[], roles: readonly Witnes
     }
   }
   return deltas;
+}
+function firstRealManifest(from: string, name: string): string | null {
+  for (const directory of createRequire(join(from, 'package.json')).resolve.paths(`${name}/package.json`) ?? []) {
+    const candidate = join(directory, name, 'package.json');
+    try {
+      return realpathSync(candidate);
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR'].includes(String(error.code))) continue;
+      throw error;
+    }
+  }
+  return null;
 }
 function aliasDeltas(tools: readonly EnsureBuiltProducerTool[]): NodeDelta[] {
   const deltas: NodeDelta[] = [];
@@ -295,6 +322,38 @@ function aliasDeltas(tools: readonly EnsureBuiltProducerTool[]): NodeDelta[] {
         throw error;
       }
     }
+    for (const edge of tool.resolutions) {
+      const actual = firstRealManifest(edge.from, edge.name);
+      if (actual === edge.target) continue;
+      if (edge.target === null && actual !== null) {
+        deltas.push({
+          reason: 'missing',
+          roles: ['resolution'],
+          path: join(edge.from, 'node_modules', edge.name),
+          transition: 'missing->resolved',
+          oldTarget: null,
+          newTarget: actual,
+        });
+      } else if (edge.target !== null && actual === null) {
+        deltas.push({
+          reason: 'missing',
+          roles: ['resolution'],
+          path: edge.target,
+          transition: 'resolved->missing',
+          oldTarget: edge.target,
+          newTarget: null,
+        });
+      } else {
+        deltas.push({
+          reason: 'moved',
+          roles: ['resolution'],
+          path: join(edge.from, 'node_modules', edge.name),
+          transition: 'alias-retargeted',
+          oldTarget: edge.target,
+          newTarget: actual,
+        });
+      }
+    }
   }
   return deltas;
 }
@@ -304,10 +363,9 @@ function nodeEvidenceOf(node: EnsureBuiltProducerToolNode): NodeDeltaEvidence {
   return { roles: node.roles, type: 'directory', mode: node.mode, entries: node.entries };
 }
 /**
- * Structured deltas for every tool node, missing candidate, or alias that changed since `tools` recorded it.
- * Supports role-aware directory membership (re-expanding publication globs for `publication` dirs and excluding
- * non-resolvable dot-prefixed scratch for `resolution` dirs) and same-byte/same-mode inode replacement from
- * local-cache restores without re-blessing a mutated tool.
+ * Structured deltas for every tool node, publication selection, missing candidate, or per-edge resolution that changed
+ * since `tools` recorded it. Always re-expands publication globs unconditionally and fails closed on any unproven
+ * inode replacement.
  */
 function movedToolDeltas(
   nodes: readonly NodeWitness[],
@@ -315,34 +373,35 @@ function movedToolDeltas(
   expand?: typeof expandOutputs,
 ): NodeDelta[] {
   const recorded = new Map(tools.flatMap((tool) => tool.nodes.map((node) => [node.path, node] as const)));
-  const selections = toolPublicationSelections(tools, expand);
-  const currentEntries = (path: string, roles: readonly WitnessRole[]) =>
-    roleDirectoryMembers(path, roles, selections());
+  const { selections, deltas: pubDeltas } = checkToolPublications(tools, expand);
+  const currentEntries = (path: string, roles: readonly WitnessRole[]) => roleDirectoryMembers(path, roles, selections);
   const matchesRecorded = (path: string): boolean => {
     const node = recorded.get(path);
     if (node === undefined) return false;
-    const now = receiptNode(path, path, undefined, undefined, undefined, node.roles, selections());
+    const now = receiptNode(path, path, undefined, undefined, undefined, node.roles, selections);
     return same(now, toolContent(node));
   };
-  const nodeDeltas = movedNodeDeltas(nodes, {
-    defaultRoles: ['publication'],
-    evidence: (path) => {
-      const node = recorded.get(path);
-      return node === undefined ? undefined : nodeEvidenceOf(node);
-    },
-    sameOnCtime: matchesRecorded,
-    sameMembers: matchesRecorded,
-    allowSameContentInodeReplacement: true,
-    currentEntries,
-  });
+  const nodeDeltas = mergeNodeDeltas(
+    movedNodeDeltas(nodes, {
+      defaultRoles: ['publication'],
+      evidence: (path) => {
+        const node = recorded.get(path);
+        return node === undefined ? undefined : nodeEvidenceOf(node);
+      },
+      sameOnCtime: matchesRecorded,
+      sameMembers: matchesRecorded,
+      currentEntries,
+    }),
+    pubDeltas,
+  );
   const missingDeltas = tools.flatMap((tool) => missingCandidateDeltas(tool.missing, ['resolution']));
   const retargeted = aliasDeltas(tools);
   return [...nodeDeltas, ...missingDeltas, ...retargeted];
 }
 /**
  * The first tool nodes that moved since `tools` recorded them, or null when none did. A node whose ctime alone moved,
- * a directory whose role-relevant membership may have, or a regular file/directory whose inode was replaced by a
- * same-byte/same-mode cache restore is compared with what `tools` recorded of it.
+ * or a directory whose role-relevant membership may have, is compared with what `tools` recorded of it; any unproven
+ * inode replacement fails closed.
  */
 export function movedToolNodes(
   nodes: readonly NodeWitness[],
@@ -360,13 +419,25 @@ function defaultOverrides(task: Task): boolean {
     ([name, value]) => name === '__overrides_unparsed__' && Array.isArray(value) && value.length === 0,
   );
 }
-function sortedEdgeIds(graph: TaskGraph, id: string): string[] {
-  return (graph.dependencies[id] ?? []).map((edge) => edge.id).sort();
+function effectiveConfiguration(
+  projectGraph: ProjectGraph | undefined,
+  selector: { readonly project: string; readonly target: string; readonly configuration: string | undefined },
+): string | undefined {
+  return (
+    selector.configuration ??
+    projectGraph?.nodes[selector.project]?.data.targets?.[selector.target]?.defaultConfiguration
+  );
+}
+function sortedEdgeIds(
+  edges: Readonly<Record<string, readonly { readonly id: string }[]>> | undefined,
+  id: string,
+): string[] {
+  return (edges?.[id] ?? []).map((edge) => edge.id).sort();
 }
 /**
- * Whether `actual` scheduled `rootId` with the exact canonical dependency closure, configurations, outputs and
- * default overrides of `planned`: prevents a non-default configuration run (e.g. `--configuration=production` when
- * the root itself has no `production` config) from selecting a default receipt or emitting a spurious refusal.
+ * Whether `actual` scheduled `rootId` with the exact canonical dependency and continuous-dependency closure,
+ * configurations, outputs and default overrides of `planned`: shared across pre-execution, post-execution, and
+ * readonly receipt validation.
  */
 function matchesCanonicalClosure(planned: TaskGraph, actual: TaskGraph, rootId: string): boolean {
   if (actual.tasks[rootId] === undefined) return false;
@@ -377,6 +448,9 @@ function matchesCanonicalClosure(planned: TaskGraph, actual: TaskGraph, rootId: 
     if (actual.tasks[id] === undefined) return false;
     reachable.add(id);
     for (const edge of actual.dependencies[id] ?? []) {
+      if (!reachable.has(edge.id)) queue.push(edge.id);
+    }
+    for (const edge of actual.continuousDependencies[id] ?? []) {
       if (!reachable.has(edge.id)) queue.push(edge.id);
     }
   }
@@ -390,7 +464,8 @@ function matchesCanonicalClosure(planned: TaskGraph, actual: TaskGraph, rootId: 
       !defaultOverrides(actualTask) ||
       !same(actualTask.target, plannedTask.target) ||
       !same(actualTask.outputs, plannedTask.outputs) ||
-      !same(sortedEdgeIds(actual, id), sortedEdgeIds(planned, id))
+      !same(sortedEdgeIds(actual.dependencies, id), sortedEdgeIds(planned.dependencies, id)) ||
+      !same(sortedEdgeIds(actual.continuousDependencies, id), sortedEdgeIds(planned.continuousDependencies, id))
     )
       return false;
   }
@@ -455,6 +530,7 @@ export function installedClosureTool(
     return { ok: false, detail: `Producer installed module/resolution closure is unproved: ${installationMiss}` };
   writeWitness(record, installation);
   const publicationNodes = new Set(installation.nodes.map(({ path }) => path));
+  const publishedPackageRoots = new Set(publications.map((spec) => spec.packageRoot));
   const pathRoles = new Map<string, Set<WitnessRole>>();
   const addRole = (path: string, role: WitnessRole) => {
     let set = pathRoles.get(path);
@@ -466,7 +542,25 @@ export function installedClosureTool(
   };
   for (const path of publicationNodes) addRole(path, 'publication');
   const absent = new Set<string>();
-  function witnessResolutionDir(path: string): boolean {
+  function witnessBinDir(binPath: string): void {
+    let stats: ReturnType<typeof lstatSync>;
+    try {
+      stats = lstatSync(binPath);
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR'].includes(String(error.code))) {
+        absent.add(binPath);
+        return;
+      }
+      throw error;
+    }
+    addRole(binPath, 'resolution');
+    const dirPath = stats.isSymbolicLink() ? realpathSync(binPath) : binPath;
+    if (dirPath !== binPath) addRole(dirPath, 'resolution');
+    if (lstatSync(dirPath).isDirectory()) {
+      for (const entry of roleDirectoryMembers(dirPath, ['resolution'])) addRole(join(dirPath, entry), 'resolution');
+    }
+  }
+  function witnessNamespace(path: string, includeChildren: boolean): boolean {
     let stats: ReturnType<typeof lstatSync>;
     try {
       stats = lstatSync(path);
@@ -477,50 +571,62 @@ export function installedClosureTool(
       }
       throw error;
     }
-    addRole(path, 'resolution');
     if (stats.isSymbolicLink()) {
+      addRole(path, 'resolution');
       const physical = realpathSync(path);
-      if (!publicationNodes.has(physical)) addRole(physical, 'resolution');
+      if (!publishedPackageRoots.has(physical)) {
+        addRole(physical, 'resolution');
+        if (includeChildren && lstatSync(physical).isDirectory()) {
+          for (const childName of roleDirectoryMembers(physical, ['resolution'])) {
+            const child = join(physical, childName);
+            if (!publishedPackageRoots.has(child)) addRole(child, 'resolution');
+            if (basename(physical) === 'node_modules' && childName === '.bin') witnessBinDir(child);
+          }
+          if (basename(physical) === 'node_modules' && !existsSync(join(physical, '.bin'))) {
+            absent.add(join(physical, '.bin'));
+          }
+        }
+      }
+      return true;
+    }
+    if (publishedPackageRoots.has(path)) return true;
+    addRole(path, 'resolution');
+    if (includeChildren && stats.isDirectory()) {
+      for (const childName of roleDirectoryMembers(path, ['resolution'])) {
+        const child = join(path, childName);
+        if (!publishedPackageRoots.has(child)) addRole(child, 'resolution');
+        if (basename(path) === 'node_modules' && childName === '.bin') witnessBinDir(child);
+      }
+      if (basename(path) === 'node_modules' && !existsSync(join(path, '.bin'))) {
+        absent.add(join(path, '.bin'));
+      }
     }
     return true;
-  }
-  function witnessCandidate(candidate: string): void {
-    let stats: ReturnType<typeof lstatSync>;
-    try {
-      stats = lstatSync(candidate);
-    } catch (error) {
-      if (error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR'].includes(String(error.code))) {
-        absent.add(candidate);
-        return;
-      }
-      throw error;
-    }
-    if (stats.isSymbolicLink()) {
-      addRole(candidate, 'resolution');
-      const physical = realpathSync(candidate);
-      if (!publicationNodes.has(physical)) addRole(physical, 'resolution');
-    } else if (!publicationNodes.has(candidate)) {
-      addRole(candidate, 'resolution');
-      if (stats.isDirectory()) {
-        const manifest = join(candidate, 'package.json');
-        if (!existsSync(manifest)) absent.add(manifest);
-      }
-    }
   }
   const resolutions: ToolResolution[] = [];
   for (const [from, name, target] of installation.resolutions) {
     resolutions.push({ from, name, target });
     const scope = name.startsWith('@') && name.includes('/') ? name.split('/')[0] : undefined;
-    for (const directory of createRequire(join(from, 'package.json')).resolve.paths(name) ?? []) {
-      const dirExists = witnessResolutionDir(directory);
+    for (const directory of createRequire(join(from, 'package.json')).resolve.paths(`${name}/package.json`) ?? []) {
+      const dirExists = witnessNamespace(directory, true);
       if (scope !== undefined) {
         const scopeDir = join(directory, scope);
-        if (dirExists) witnessResolutionDir(scopeDir);
+        if (dirExists) witnessNamespace(scopeDir, true);
         else absent.add(scopeDir);
       }
       const candidate = join(directory, name);
-      if (dirExists) witnessCandidate(candidate);
-      else absent.add(candidate);
+      if (dirExists) {
+        const candExists = witnessNamespace(candidate, true);
+        if (candExists) {
+          const physical = realpathSync(candidate);
+          if (lstatSync(physical).isDirectory() && !publishedPackageRoots.has(physical)) {
+            const manifest = join(physical, 'package.json');
+            if (!existsSync(manifest)) absent.add(manifest);
+          }
+        }
+      } else {
+        absent.add(candidate);
+      }
     }
   }
   const publicationSelections = new Map<string, PublicationSelection>(
@@ -682,7 +788,12 @@ function verifyTools(
   try {
     const observed: NodeWitness[] = [];
     const census = { start: censusStart(), observed };
-    const selections = toolPublicationSelections(tools, expand)();
+    const { selections, deltas: pubDeltas } = checkToolPublications(tools, expand);
+    if (pubDeltas.length > 0)
+      return {
+        ok: false,
+        detail: `Producer tool/module bytes changed: publication selection (${formatNodeDeltas(pubDeltas)})`,
+      };
     for (const tool of tools) {
       const aliasIssues = aliasDeltas([tool]);
       if (aliasIssues.length > 0)
@@ -785,12 +896,13 @@ export async function preTasksExecution(
     for (const target of targets) {
       const selected = parseTargetSelector(target);
       if (selected === null) throw new Error(`Invalid declared producer target ${target}`);
+      const expectedConfig = effectiveConfiguration(projectGraph, selected);
       const graph = targetGraph(context.workspaceRoot, target, projectGraph);
       const root = Object.values(graph.tasks).find(
         (task) =>
           task.target.project === selected.project &&
           task.target.target === selected.target &&
-          task.target.configuration === selected.configuration,
+          task.target.configuration === expectedConfig,
       );
       if (root !== undefined) rootIds.set(target, root.id);
       if (root !== undefined && matchesCanonicalClosure(graph, context.taskGraph, root.id)) graphs.set(target, graph);
@@ -807,7 +919,7 @@ export async function preTasksExecution(
       if (previous === null) continue;
       const removed = removeOrphanedOutputs(
         context.workspaceRoot,
-        Object.values(previous.tasks),
+        previous,
         Object.values(graph.tasks),
         load('nx/src/native').expandOutputs,
         (task) => projectGraph.nodes[task.target.project]?.data.targets?.[task.target.target] !== undefined,
@@ -873,13 +985,14 @@ export async function postTasksExecution(
     // Skip targets whose canonical closure was not scheduled in this run (e.g. different configuration or dependency closure).
     if (frame !== undefined && frame.selectedTargets !== undefined && !frame.selectedTargets.has(target)) continue;
     const plannedRoot = frame?.rootIds.get(target);
+    const expectedConfig = effectiveConfiguration(frame?.ok ? frame.value.projectGraph : undefined, selected);
     const rootResult =
       plannedRoot === undefined
         ? Object.values(context.taskResults).find(
             ({ task }) =>
               task.target.project === selected.project &&
               task.target.target === selected.target &&
-              task.target.configuration === selected.configuration,
+              task.target.configuration === expectedConfig,
           )
         : context.taskResults[plannedRoot];
     if (rootResult === undefined) continue;
@@ -1019,14 +1132,13 @@ function latestRefusal(root: string, target: string): string | null {
     throw error;
   }
 }
-/** The task graph the producer's previous published receipt recorded, whatever its validity now, or `null` when none reads. */
-function previousTaskGraph(root: string, target: string): TaskGraph | null {
+/** Minimal validated tasks from the producer's previous (v1 or v2) published receipt for orphan cleanup on upgrade. */
+function previousTaskGraph(root: string, target: string): readonly OrphanedOutputTask[] | null {
   try {
-    // smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- PublishedReceipt embeds Nx TaskOverrides (arbitrary CLI override bag)
-    const record = typia.json.isParse<PublishedReceipt | (Omit<PublishedReceipt, 'version'> & { readonly version: 1 })>(
+    const record = typia.json.isParse<PreviousPublishedTaskGraph>(
       readFileSync(recordPath(root, target, 'published'), 'utf8'),
     );
-    return record === null || (record.version !== 1 && record.version !== 2) ? null : record.taskGraph;
+    return record === null ? null : Object.values(record.taskGraph.tasks);
   } catch {
     return null;
   }
@@ -1075,16 +1187,17 @@ function validatedReceipt(root: string, target: string): ReceiptEvidence<EnsureB
     )
       return { ok: false, detail: 'Producer input/task membership differs' };
     const expected = targetGraph(root, target, record.projectGraph);
-    if (
-      !same(Object.keys(expected.tasks).sort(), Object.keys(record.taskGraph.tasks).sort()) ||
-      Object.values(record.taskGraph.tasks).some(
-        (task) =>
-          !defaultOverrides(task) ||
-          !same(task.target, expected.tasks[task.id]?.target) ||
-          !same(task.outputs, expected.tasks[task.id]?.outputs),
-      )
-    )
-      return { ok: false, detail: 'Producer target/default overrides or configuration differ' };
+    const selected = parseTargetSelector(target);
+    if (selected === null) return { ok: false, detail: `Invalid declared producer target ${target}` };
+    const expectedConfig = effectiveConfiguration(record.projectGraph, selected);
+    const expectedRoot = Object.values(expected.tasks).find(
+      (task) =>
+        task.target.project === selected.project &&
+        task.target.target === selected.target &&
+        task.target.configuration === expectedConfig,
+    );
+    if (expectedRoot === undefined || !matchesCanonicalClosure(expected, record.taskGraph, expectedRoot.id))
+      return { ok: false, detail: 'Producer target/default overrides, configuration or closure edges differ' };
     const source = captureProducerSource(
       root,
       receipt.tasks.flatMap(({ outputs }) => outputs.map(({ path }) => path)),

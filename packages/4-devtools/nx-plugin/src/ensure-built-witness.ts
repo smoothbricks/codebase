@@ -71,10 +71,11 @@ const WATCH_PROBE = /^nx-watch-probe-\d+-\d+$/;
 
 /**
  * The witness role a node plays in a closure or receipt:
- * - `resolution`: module search directories, scopes, candidate aliases and PATH entries (binds resolvable module
- *   names, never dot-prefixed scratch directories like `.cache` unless explicitly targeted).
+ * - `resolution`: module search directories, scopes, `.bin` executables, candidate manifests/aliases, and PATH entries
+ *   (exempts only demonstrated private `node_modules` scratch: `nx-watch-probe-*` and `node_modules/.cache`).
  * - `publication`: installed or workspace package contents (when a package declares `files`, binds the selected
- *   published tree and re-expands its `files`/`exports` patterns at check time; otherwise conservative full tree).
+ *   published tree and package entrypoints and re-expands its `files`/`exports` patterns unconditionally at every check
+ *   boundary; otherwise conservative full tree).
  * - `product`: declared task outputs (strict full membership including empty directories and files beneath `.cache`).
  */
 export type WitnessRole = 'resolution' | 'publication' | 'product';
@@ -198,7 +199,8 @@ function owningPublication(
  * - `product`: strict full membership (`readdirSync`, including empty directories and `.cache`).
  * - `publication`: published entries selected by the owning package's re-expanded `files`/`exports` (or conservative
  *   full membership minus `node_modules`/`.git`/`.nx` when inside an expanded root or an undeclared package).
- * - `resolution`: resolvable module entries (`resolutionDirectoryMembers`).
+ * - `resolution`: full directory membership except demonstrated private `node_modules` scratch (`nx-watch-probe-*` and
+ *   `node_modules/.cache`), preserving `.bin`, `.store`, scopes, and all non-`node_modules` entries.
  */
 export function roleDirectoryMembers(
   path: string,
@@ -220,11 +222,106 @@ export function roleDirectoryMembers(
     }
   }
   if (roles.includes('resolution')) {
+    const isNodeModules = basename(path) === 'node_modules';
     for (const name of names) {
-      if (!name.startsWith('.') && !WATCH_PROBE.test(name)) included.add(name);
+      if (isNodeModules && (WATCH_PROBE.test(name) || name === '.cache')) continue;
+      included.add(name);
     }
   }
   return [...included].sort();
+}
+
+function excludedPublicationPath(packageRoot: string, candidate: string): boolean {
+  const rel = relative(packageRoot, candidate);
+  if (rel === '' || rel === '.' || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return false;
+  return rel.split(/[\\/]/u).some((segment) => segment === 'node_modules' || segment === '.git' || segment === '.nx');
+}
+
+function existsWithExactName(candidate: string): boolean {
+  try {
+    return readdirSync(dirname(candidate)).includes(basename(candidate));
+  } catch (error) {
+    if (systemError(error) && ['ENOENT', 'ENOTDIR'].includes(error.code)) return false;
+    throw error;
+  }
+}
+
+/**
+ * Re-expand every declared {@link PublicationSpec} unconditionally (even when recorded parent directory stamps did not
+ * move, e.g. adding a first matched file inside an existing previously-empty nested subdirectory) and report any newly
+ * selected existing publication paths that were not witnessed at capture.
+ */
+export function publicationSelectionDeltas(
+  publications: readonly PublicationSpec[],
+  recordedPaths: ReadonlySet<string>,
+  expand: typeof expandOutputs,
+): { readonly selections: ReadonlyMap<string, PublicationSelection>; readonly deltas: readonly NodeDelta[] } {
+  const selections = new Map<string, PublicationSelection>();
+  const deltas: NodeDelta[] = [];
+  for (const spec of publications) {
+    const selection = expandPublicationSelection(spec, expand);
+    selections.set(spec.packageRoot, selection);
+    const addedByAncestor = new Map<string, Set<string>>();
+    const candidateLeaves = new Set<string>([
+      ...selection.expandedRoots,
+      join(spec.packageRoot, 'package.json'),
+      ...spec.declared.map((entry) => resolve(spec.packageRoot, entry)),
+    ]);
+    const checkPaths = candidateLeaves.size > 0 ? candidateLeaves : selection.selected;
+    for (const candidate of checkPaths) {
+      if (recordedPaths.has(candidate) || excludedPublicationPath(spec.packageRoot, candidate)) continue;
+      if (!existsWithExactName(candidate)) continue;
+      const stats = lstatSync(candidate, { throwIfNoEntry: false });
+      if (stats === undefined) continue;
+      if (!stats.isSymbolicLink() && recordedPaths.has(realpathSync.native(candidate))) continue;
+      let ancestor = dirname(candidate);
+      while (ancestor !== spec.packageRoot && !recordedPaths.has(ancestor) && dirname(ancestor) !== ancestor) {
+        ancestor = dirname(ancestor);
+      }
+      if (!recordedPaths.has(ancestor)) ancestor = spec.packageRoot;
+      let set = addedByAncestor.get(ancestor);
+      if (set === undefined) {
+        set = new Set();
+        addedByAncestor.set(ancestor, set);
+      }
+      set.add(relative(ancestor, candidate));
+    }
+    for (const [ancestor, added] of [...addedByAncestor.entries()].sort(([l], [r]) => l.localeCompare(r))) {
+      deltas.push({
+        reason: 'members',
+        roles: ['publication'],
+        path: ancestor,
+        added: [...added].sort(),
+        transition: 'missing->resolved',
+      });
+    }
+  }
+  return { selections, deltas };
+}
+
+/** Merge extra publication-expansion deltas into stamp-based node deltas without duplicating an already-reported path. */
+export function mergeNodeDeltas(base: readonly NodeDelta[], extra: readonly NodeDelta[]): NodeDelta[] {
+  if (extra.length === 0) return [...base];
+  const byPath = new Map<string, number>();
+  const merged = [...base];
+  for (let index = 0; index < merged.length; index += 1) {
+    const entry = merged[index];
+    if (entry !== undefined && !byPath.has(entry.path)) byPath.set(entry.path, index);
+  }
+  for (const delta of extra) {
+    const existingIndex = byPath.get(delta.path);
+    if (existingIndex === undefined) {
+      byPath.set(delta.path, merged.length);
+      merged.push(delta);
+      continue;
+    }
+    const existing = merged[existingIndex];
+    if (existing !== undefined && delta.added !== undefined && delta.added.length > 0) {
+      const combinedAdded = [...new Set([...(existing.added ?? []), ...delta.added])].sort();
+      merged[existingIndex] = { ...existing, added: combinedAdded };
+    }
+  }
+  return merged;
 }
 
 /**
@@ -390,12 +487,6 @@ export interface NodeDeltaCheck {
   readonly evidence?: (path: string) => NodeDeltaEvidence | undefined;
   readonly sameOnCtime?: (path: string) => boolean;
   readonly sameMembers?: (path: string) => boolean;
-  /**
-   * For tool closures only: allow a same-byte/same-mode regular file or same-entries/same-mode directory whose inode
-   * was replaced (`dev` or `ino` changed, e.g. Nx local-cache restore), while refusing any in-place mutation, symlink
-   * move, changed mode, changed bytes, or changed directory membership.
-   */
-  readonly allowSameContentInodeReplacement?: boolean;
   readonly currentEntries?: (path: string, roles: readonly WitnessRole[]) => readonly string[];
 }
 
@@ -538,21 +629,10 @@ export function movedNodeDeltas(nodes: readonly NodeWitness[], check?: NodeDelta
       });
       continue;
     }
-    // move === 'moved'
-    const inodeReplaced =
-      oldStamp !== undefined &&
-      newStamp !== undefined &&
-      (oldStamp.dev !== newStamp.dev || oldStamp.ino !== newStamp.ino);
+    // move === 'moved': fail closed on every unproven node replacement or mutation (end-state byte equality cannot
+    // prove that an intermediate generation did not execute before a later swap back).
     if (stats.isFile() && rec?.type === 'file') {
-      const actualMode = Number(stats.mode & 0o7777n);
       const actualSha256 = sha256OfFile(node.path);
-      if (
-        check?.allowSameContentInodeReplacement === true &&
-        inodeReplaced &&
-        actualMode === rec.mode &&
-        actualSha256 === rec.sha256
-      )
-        continue;
       deltas.push({
         reason: 'moved',
         roles,
@@ -564,12 +644,9 @@ export function movedNodeDeltas(nodes: readonly NodeWitness[], check?: NodeDelta
       continue;
     }
     if (stats.isDirectory() && rec?.type === 'directory') {
-      const actualMode = Number(stats.mode & 0o7777n);
       const currentEntries = check?.currentEntries?.(node.path, roles) ?? roleDirectoryMembers(node.path, roles);
       const diff = rec.entries !== undefined ? directoryDiffFields(rec.entries, currentEntries) : undefined;
       const sameEntries = diff?.unchanged === true;
-      if (check?.allowSameContentInodeReplacement === true && inodeReplaced && actualMode === rec.mode && sameEntries)
-        continue;
       deltas.push({
         reason: sameEntries ? 'moved' : 'members',
         roles,
@@ -782,42 +859,42 @@ export function provenInstallationCensus(
   if (census === null) return null;
   try {
     // A file whose ctime alone moved is re-hashed: Bun's bin linking on any checkout's install re-chmods a shared
-    // store file to the mode it already has. A publication-filtered directory whose mtime moved re-expands its
-    // declared publication globs so sibling scratch (such as `<pkg>/.cache`) does not falsely invalidate it.
+    // store file to the mode it already has. Publication globs are always re-expanded unconditionally so newly matched
+    // files inside existing previously-empty nested subdirectories are caught even when recorded parent stamps did not
+    // move, while sibling scratch outside publication globs (such as `<pkg>/.cache`) does not falsely invalidate.
     const hashes = new Map(census.files.map(({ path, sha256 }) => [path, sha256]));
-    let reexpanded: Map<string, PublicationSelection> | undefined;
-    const publicationSelections = (): Map<string, PublicationSelection> => {
-      reexpanded ??= new Map(
-        publications.map((spec) => [spec.packageRoot, expandPublicationSelection(spec, expand)] as const),
-      );
-      return reexpanded;
-    };
+    const recordedPaths = new Set(census.nodes.map(({ path }) => path));
+    const { selections, deltas: pubDeltas } = publicationSelectionDeltas(publications, recordedPaths, expand);
     const currentEntries = (path: string, roles: readonly WitnessRole[]) =>
-      roleDirectoryMembers(path, roles, publicationSelections());
-    const deltas = movedNodeDeltas(census.nodes, {
-      defaultRoles: ['publication'],
-      evidence: (path) => {
-        const read = reads.get(path);
-        const sha256 = hashes.get(path);
-        if (read === undefined)
-          return sha256 === undefined ? undefined : { roles: ['publication'], type: 'file', sha256 };
-        const mode = Number(read.stats.mode & 0o7777n);
-        if (read.stats.isDirectory()) return { roles: ['publication'], type: 'directory', mode, entries: read.entries };
-        if (read.stats.isSymbolicLink()) return { roles: ['publication'], type: 'symlink', mode };
-        return { roles: ['publication'], type: 'file', mode, sha256 };
-      },
-      sameOnCtime: (path) => {
-        const expected = hashes.get(path);
-        return expected !== undefined && expected === sha256OfFile(path);
-      },
-      sameMembers: (path) => {
-        const read = reads.get(path);
-        if (read?.entries === undefined) return false;
-        const now = currentEntries(path, ['publication']);
-        return read.entries.length === now.length && read.entries.every((entry, index) => entry === now[index]);
-      },
-      currentEntries,
-    });
+      roleDirectoryMembers(path, roles, selections);
+    const deltas = mergeNodeDeltas(
+      movedNodeDeltas(census.nodes, {
+        defaultRoles: ['publication'],
+        evidence: (path) => {
+          const read = reads.get(path);
+          const sha256 = hashes.get(path);
+          if (read === undefined)
+            return sha256 === undefined ? undefined : { roles: ['publication'], type: 'file', sha256 };
+          const mode = Number(read.stats.mode & 0o7777n);
+          if (read.stats.isDirectory())
+            return { roles: ['publication'], type: 'directory', mode, entries: read.entries };
+          if (read.stats.isSymbolicLink()) return { roles: ['publication'], type: 'symlink', mode };
+          return { roles: ['publication'], type: 'file', mode, sha256 };
+        },
+        sameOnCtime: (path) => {
+          const expected = hashes.get(path);
+          return expected !== undefined && expected === sha256OfFile(path);
+        },
+        sameMembers: (path) => {
+          const read = reads.get(path);
+          if (read?.entries === undefined) return false;
+          const now = currentEntries(path, ['publication']);
+          return read.entries.length === now.length && read.entries.every((entry, index) => entry === now[index]);
+        },
+        currentEntries,
+      }),
+      pubDeltas,
+    );
     if (deltas.length > 0) {
       onUnproved?.(`Installed module node changed during inspection: ${formatNodeDeltas(deltas)}`);
       return null;
@@ -929,7 +1006,7 @@ export function graphInstallationCensus(
     } catch (original) {
       if (systemError(original) && ['EACCES', 'EPERM', 'EIO'].includes(original.code)) throw original;
       // A package may expose only subpaths: its dependency declaration still owns its installed manifest and files.
-      for (const directory of createRequire(join(from, 'package.json')).resolve.paths(name) ?? []) {
+      for (const directory of createRequire(join(from, 'package.json')).resolve.paths(`${name}/package.json`) ?? []) {
         const path = join(directory, name, 'package.json');
         try {
           const packageJson = typia.json.assertParse<PackageJson>(readFileSync(path, 'utf8'));
@@ -996,6 +1073,23 @@ export function graphInstallationCensus(
           for (const entry of Object.values(value)) exported(entry);
         }
       };
+      const addEntrypoint = (entry: string) => {
+        const normalized = entry.replace(/^\.\//u, '').replace(/^\/+/u, '');
+        if (normalized.length === 0) return;
+        patterns.push(normalized);
+        addDeclaration(normalized);
+      };
+      if (typeof manifest.main === 'string') addEntrypoint(manifest.main);
+      if (typeof manifest.module === 'string') addEntrypoint(manifest.module);
+      if (typeof manifest.bin === 'string') addEntrypoint(manifest.bin);
+      else if (typeof manifest.bin === 'object' && manifest.bin !== null) {
+        for (const entry of Object.values(manifest.bin)) {
+          if (typeof entry === 'string') addEntrypoint(entry);
+        }
+      }
+      if (manifest.main === undefined && manifest.exports === undefined) {
+        for (const fallback of ['index.js', 'index.json', 'index.node']) addDeclaration(fallback);
+      }
       exported(manifest.exports);
       const spec: PublicationSpec = { packageRoot, patterns, declared: [...declared].sort() };
       publications?.push(spec);

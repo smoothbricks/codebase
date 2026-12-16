@@ -803,19 +803,42 @@ describe('installed graph input identity', () => {
     expect(formattedMembers).toContain('old=(dev=');
     expect(formattedMembers).toContain('new=(dev=');
 
-    // Executable mode change refuses even with same bytes and replaced inode.
+    // Unproven inode replacement refuses even with identical bytes and executable mode (prevents middle-generation swap).
+    const sameBytesTmp = `${file}.same`;
+    await writeFile(sameBytesTmp, '#!/bin/sh\necho 1\n');
+    await chmod(sameBytesTmp, 0o755);
+    await rename(sameBytesTmp, file);
+    const sameBytesDeltas = movedNodeDeltas([{ path: file, stamp: nodeStamp(fileStats), roles: ['publication'] }], {
+      evidence: () => ({ roles: ['publication'], type: 'file', mode: 0o755, sha256: fileSha }),
+    });
+    expect(sameBytesDeltas).toHaveLength(1);
+    expect(sameBytesDeltas[0]?.reason).toBe('moved');
+    expect(sameBytesDeltas[0]?.oldStamp?.ino).not.toBe(sameBytesDeltas[0]?.newStamp?.ino);
+
+    // Executable mode change refuses with structured old/new mode.
     const tmp = `${file}.tmp`;
     await writeFile(tmp, '#!/bin/sh\necho 1\n');
     await chmod(tmp, 0o644);
     await rename(tmp, file);
     const modeDeltas = movedNodeDeltas([{ path: file, stamp: nodeStamp(fileStats), roles: ['publication'] }], {
       evidence: () => ({ roles: ['publication'], type: 'file', mode: 0o755, sha256: fileSha }),
-      allowSameContentInodeReplacement: true,
     });
     expect(modeDeltas).toHaveLength(1);
     expect(modeDeltas[0]?.reason).toBe('moved');
     expect(formatNodeDeltas(modeDeltas)).toContain('mode=0100755');
     expect(formatNodeDeltas(modeDeltas)).toContain('mode=0100644');
+
+    // Resolution role exempts only demonstrated node_modules scratch (nx-watch-probe-* and .cache), never .bin or non-node_modules dirs.
+    const nm = join(root, 'node_modules');
+    await mkdir(join(nm, '.bin'), { recursive: true });
+    await mkdir(join(nm, '.cache'), { recursive: true });
+    await mkdir(join(nm, '.store'), { recursive: true });
+    await writeFile(join(nm, 'nx-watch-probe-1-1'), '');
+    expect(roleDirectoryMembers(nm, ['resolution'])).toEqual(['.bin', '.store']);
+    const otherDir = join(root, 'other-dir');
+    await mkdir(join(otherDir, '.cache'), { recursive: true });
+    await writeFile(join(otherDir, 'nx-watch-probe-1-1'), '');
+    expect(roleDirectoryMembers(otherDir, ['resolution'])).toEqual(['.cache', 'nx-watch-probe-1-1']);
 
     // Missing node reports resolved->missing with error code.
     await rm(file);
@@ -827,6 +850,49 @@ describe('installed graph input identity', () => {
       transition: 'resolved->missing',
     });
     expect(formatNodeDeltas(missingDeltas)).toContain('resolved->missing');
+  });
+
+  it('catches a first matched file added inside an existing previously-empty nested publication directory even when the package root stamp does not move', async () => {
+    const { plugin, resolver } = await packages();
+    await writeFile(
+      join(plugin, 'package.json'),
+      JSON.stringify({
+        name: '@smoothbricks/nx-plugin',
+        version: '1.0.0',
+        files: ['dist', 'plugins/**/*.js'],
+        dependencies: { alias: '1.0.0' },
+      }),
+    );
+    await mkdir(join(plugin, 'plugins', 'sub'), { recursive: true });
+    await pastTick();
+    let nestedAdded = false;
+    let detail = '';
+    const mutateNested: typeof resolver = (name, paths) => {
+      const resolved = resolver(name, paths);
+      if (name === '@smoothbricks/nx-plugin') {
+        return { ...resolved, packageJson: { ...resolved.packageJson, files: ['dist', 'plugins/**/*.js'] } };
+      }
+      if (name === 'alias' && !nestedAdded) {
+        writeFileSync(join(plugin, 'plugins', 'sub', 'new.js'), 'exports.added = true;\n');
+        nestedAdded = true;
+      }
+      return resolved;
+    };
+    expect(
+      graphInstallationIdentity(
+        root,
+        { plugins: ['@smoothbricks/nx-plugin'] },
+        mutateNested,
+        expandOutputs,
+        null,
+        (reason) => {
+          detail = reason;
+        },
+      ),
+    ).toBeNull();
+    expect(nestedAdded).toBe(true);
+    expect(detail).toContain('members [publication]');
+    expect(detail).toContain('plugins/sub/new.js');
   });
 
   it('refuses an unproved directory link instead of overlooking external plugin files', async () => {

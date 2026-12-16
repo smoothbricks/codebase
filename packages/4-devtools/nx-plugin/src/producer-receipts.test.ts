@@ -1,5 +1,6 @@
 /* eslint-disable no-template-curly-in-string -- Test fixtures assert literal shell or template expressions. */
 import { describe, expect, it } from 'bun:test';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   chmod,
@@ -17,10 +18,13 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { NxJsonConfiguration } from 'nx/src/config/nx-json';
+import type { ProjectGraph } from 'nx/src/config/project-graph';
 import type { Task, TaskGraph } from 'nx/src/config/task-graph';
 import { expandOutputs } from 'nx/src/native';
 import type { TaskResults } from 'nx/src/tasks-runner/life-cycle';
 import { readModulePackageJson } from 'nx/src/utils/package-json';
+import typia from 'typia';
 import { pastTick } from './__tests__/past-tick.js';
 import {
   censusStart,
@@ -29,7 +33,7 @@ import {
   type NodeWitness,
   readInstallationCensus,
 } from './ensure-built-witness.js';
-import type { EnsureBuiltProducerReceipt } from './ensure-built.js';
+import type { EnsureBuiltProducerReceipt, EnsureBuiltReceipt } from './ensure-built.js';
 import {
   completedProducerTasks,
   installedClosureTool,
@@ -254,25 +258,91 @@ describe('actual producer completion evidence', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
-  it('refuses version 1 and version 2 receipts cleanly, naming what each predates', async () => {
+  it('refuses version 1 receipts as proof while still using their previous task graph for orphan cleanup on upgrade', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'producer-v1-refusal-')));
     try {
+      await symlink(join(repoRoot, 'node_modules'), join(root, 'node_modules'), 'dir');
       const records = join(root, PRODUCER_RECORDS);
       await mkdir(records, { recursive: true });
       const name = createHash('sha256').update(JSON.stringify(task.id)).digest('hex');
       const receiptPath = join(records, `producer-receipt-${name}.json`);
+      // Legacy v1/producer-v1 receipt (predating tool stamps and witness roles) still carries taskGraph for orphan cleanup.
       await writeFile(
         receiptPath,
         JSON.stringify({
           version: 1,
           disposition: 'published',
           receipt: { producer: { version: 1, target: task.id } },
+          taskGraph: {
+            roots: ['app:build'],
+            tasks: {
+              'app:build': {
+                id: 'app:build',
+                target: { project: 'app', target: 'build' },
+                projectRoot: 'app',
+                outputs: ['app/dist/stale.txt'],
+              },
+            },
+            dependencies: { 'app:build': [] },
+            continuousDependencies: {},
+          },
         }),
       );
       expect(readProducerReceipt(root, task.id)).toEqual({
         ok: false,
         detail: `Producer completion receipt at ${receiptPath} is legacy format version 1 (producer version 1), which predates tool stamps; rebuild the producer to publish a current receipt`,
       });
+
+      // Upgrade orphan cleanup: preTasksExecution reads the legacy v1 taskGraph and prunes stale.txt.
+      const stale = join(root, 'app', 'dist', 'stale.txt');
+      const current = join(root, 'app', 'dist', 'current.txt');
+      await mkdir(join(root, 'app', 'dist'), { recursive: true });
+      await writeFile(stale, 'old layout\n');
+      await writeFile(current, 'new layout\n');
+      const projectGraph: import('nx/src/config/project-graph').ProjectGraph = {
+        nodes: {
+          app: {
+            name: 'app',
+            type: 'lib',
+            data: {
+              root: 'app',
+              targets: {
+                build: { executor: 'nx:noop', outputs: ['{projectRoot}/dist/current.txt'] },
+              },
+            },
+          },
+        },
+        dependencies: { app: [] },
+      };
+      const currentTask: Task = {
+        id: 'app:build',
+        target: { project: 'app', target: 'build' },
+        projectRoot: 'app',
+        overrides: {},
+        outputs: ['app/dist/current.txt'],
+        cache: true,
+        hash: 'new-hash',
+        hashDetails: { command: 'noop', nodes: {} },
+      };
+      await preTasksExecution(
+        { producerReceipts: { targets: ['app:build'] } },
+        {
+          id: 'upgrade-orphan-run',
+          workspaceRoot: root,
+          nxJsonConfiguration: {},
+          argv: ['nx', 'run', 'app:build'],
+          projectGraph,
+          taskGraph: {
+            roots: ['app:build'],
+            tasks: { 'app:build': currentTask },
+            dependencies: { 'app:build': [] },
+            continuousDependencies: {},
+          },
+        },
+      );
+      expect(await readdir(join(root, 'app', 'dist'))).toEqual(['current.txt']);
+
+      // Legacy v1/producer-v2 receipt (predating witness roles) is also refused cleanly.
       await writeFile(
         receiptPath,
         JSON.stringify({
@@ -289,10 +359,13 @@ describe('actual producer completion evidence', () => {
       await rm(root, { recursive: true, force: true });
     }
   });
-  it('skips a non-default dependency closure (such as --configuration=production) without publishing or refusing, while still refusing a missing default prerequisite', async () => {
+  it('enforces canonical closure equality (defaultConfiguration, dependencies, continuousDependencies) and refuses missing prerequisites across preTasksExecution and postTasksExecution', async () => {
     const root = await realpath(await mkdtemp(join(tmpdir(), 'producer-closure-selection-')));
     try {
       await symlink(join(repoRoot, 'node_modules'), join(root, 'node_modules'), 'dir');
+      await mkdir(join(root, 'app'), { recursive: true });
+      await mkdir(join(root, 'dep'), { recursive: true });
+      await writeFile(join(root, 'nx.json'), JSON.stringify({}));
       const projectGraph: import('nx/src/config/project-graph').ProjectGraph = {
         nodes: {
           dep: {
@@ -305,6 +378,10 @@ describe('actual producer completion evidence', () => {
                   executor: 'nx:noop',
                   configurations: { production: {} },
                 },
+                serve: {
+                  executor: 'nx:noop',
+                  continuous: true,
+                },
               },
             },
           },
@@ -316,6 +393,9 @@ describe('actual producer completion evidence', () => {
               targets: {
                 build: {
                   executor: 'nx:noop',
+                  outputs: [],
+                  defaultConfiguration: 'development',
+                  configurations: { development: {} },
                   dependsOn: [{ projects: ['dep'], target: 'wasm' }],
                 },
               },
@@ -333,17 +413,36 @@ describe('actual producer completion evidence', () => {
         hash: 'dep-prod-hash',
         hashDetails: { command: 'noop', nodes: {} },
       };
-      const appBuild: Task = {
-        id: 'app:build',
-        target: { project: 'app', target: 'build' },
+      const depDefault: Task = {
+        id: 'dep:wasm',
+        target: { project: 'dep', target: 'wasm' },
+        overrides: {},
+        outputs: [],
+        cache: true,
+        hash: 'dep-default-hash',
+        hashDetails: { command: 'noop', nodes: {} },
+      };
+      const depServe: Task = {
+        id: 'dep:serve',
+        target: { project: 'dep', target: 'serve' },
+        overrides: {},
+        outputs: [],
+        cache: false,
+        continuous: true,
+        hash: 'dep-serve-hash',
+        hashDetails: { command: 'noop', nodes: {} },
+      };
+      const appBuildDev: Task = {
+        id: 'app:build:development',
+        target: { project: 'app', target: 'build', configuration: 'development' },
         overrides: {},
         outputs: [],
         cache: true,
         hash: 'app-hash',
         hashDetails: { command: 'noop', nodes: {} },
       };
-      // Production run: `app:build` has no production config so its task ID is still `app:build`,
-      // but its dependency in `context.taskGraph` is `dep:wasm:production` instead of `dep:wasm`.
+
+      // 1. Production run: dependency is `dep:wasm:production` instead of `dep:wasm` -> skipped (neither receipt nor refusal).
       const prodContext = {
         id: 'prod-closure-run',
         workspaceRoot: root,
@@ -352,8 +451,8 @@ describe('actual producer completion evidence', () => {
         projectGraph,
         taskGraph: {
           roots: [depProd.id],
-          tasks: { [appBuild.id]: appBuild, [depProd.id]: depProd },
-          dependencies: { [appBuild.id]: [{ id: depProd.id }], [depProd.id]: [] },
+          tasks: { [appBuildDev.id]: appBuildDev, [depProd.id]: depProd },
+          dependencies: { [appBuildDev.id]: [{ id: depProd.id }], [depProd.id]: [] },
           continuousDependencies: {},
         } satisfies TaskGraph,
       };
@@ -364,37 +463,162 @@ describe('actual producer completion evidence', () => {
           ...prodContext,
           taskResults: {
             [depProd.id]: { task: depProd, status: 'success', code: 0 },
-            [appBuild.id]: { task: appBuild, status: 'success', code: 0 },
+            [appBuildDev.id]: { task: appBuildDev, status: 'success', code: 0 },
           },
           startTime: 10,
           endTime: 20,
         },
       );
-      // Neither a receipt nor a spurious refusal is published for a different dependency closure.
-      expect((await readdir(root)).sort()).toEqual(['node_modules']);
+      expect((await readdir(root)).sort()).toEqual(['app', 'dep', 'node_modules', 'nx.json']);
 
-      // By contrast, a default closure whose prerequisite is missing from taskResults MUST still refuse.
-      const depDefault: Task = {
-        id: 'dep:wasm',
-        target: { project: 'dep', target: 'wasm' },
-        overrides: {},
-        outputs: [],
-        cache: true,
-        hash: 'dep-default-hash',
-        hashDetails: { command: 'noop', nodes: {} },
+      // 2. Changed continuousDependencies edge -> skipped (not equal to canonical closure).
+      const contContext = {
+        id: 'continuous-edge-run',
+        workspaceRoot: root,
+        nxJsonConfiguration: {},
+        argv: ['nx', 'run', 'app:build'],
+        projectGraph,
+        taskGraph: {
+          roots: [depDefault.id, depServe.id],
+          tasks: { [appBuildDev.id]: appBuildDev, [depDefault.id]: depDefault, [depServe.id]: depServe },
+          dependencies: { [appBuildDev.id]: [{ id: depDefault.id }], [depDefault.id]: [], [depServe.id]: [] },
+          continuousDependencies: { [appBuildDev.id]: [{ id: depServe.id }], [depDefault.id]: [], [depServe.id]: [] },
+        } satisfies TaskGraph,
       };
-      const defaultGraph: TaskGraph = {
-        roots: [depDefault.id],
-        tasks: { [appBuild.id]: appBuild, [depDefault.id]: depDefault },
-        dependencies: { [appBuild.id]: [{ id: depDefault.id }], [depDefault.id]: [] },
-        continuousDependencies: {},
-      };
+      await preTasksExecution({ producerReceipts: { targets: ['app:build'] } }, contContext);
+      await postTasksExecution(
+        { producerReceipts: { targets: ['app:build'] } },
+        {
+          ...contContext,
+          taskResults: {
+            [depDefault.id]: { task: depDefault, status: 'success', code: 0 },
+            [depServe.id]: { task: depServe, status: 'success', code: 0 },
+            [appBuildDev.id]: { task: appBuildDev, status: 'success', code: 0 },
+          },
+          startTime: 10,
+          endTime: 20,
+        },
+      );
+      expect((await readdir(root)).sort()).toEqual(['app', 'dep', 'node_modules', 'nx.json']);
+
+      // 3. Default-configured target (`app:build` resolving `defaultConfiguration: 'development'`) IS selected by
+      // preTasksExecution, and when prerequisite `dep:wasm` is missing at postTasksExecution, writes a refusal record!
+      const gitInit = spawnSync('git', ['-C', root, 'init', '-q'], { encoding: 'utf8' });
+      expect(gitInit.status).toBe(0);
+      await writeFile(join(root, '.gitignore'), 'node_modules/\n.cache/\n');
+      await writeFile(
+        join(root, 'dep', 'project.json'),
+        JSON.stringify({ name: 'dep', targets: { wasm: { executor: 'nx:noop', outputs: [] } } }),
+      );
+      await writeFile(
+        join(root, 'app', 'project.json'),
+        JSON.stringify({
+          name: 'app',
+          targets: {
+            build: {
+              executor: 'nx:noop',
+              outputs: [],
+              defaultConfiguration: 'development',
+              configurations: { development: {} },
+              dependsOn: [{ projects: ['dep'], target: 'wasm' }],
+            },
+          },
+        }),
+      );
       expect(
-        completedProducerTasks(defaultGraph, { [appBuild.id]: { task: appBuild, status: 'success', code: 0 } }),
-      ).toEqual({
-        ok: false,
-        detail: 'No actual successful completion for dep:wasm',
-      });
+        spawnSync('git', ['-C', root, 'add', '.gitignore', 'nx.json', 'dep/project.json', 'app/project.json'], {
+          encoding: 'utf8',
+        }).status,
+      ).toBe(0);
+      expect(
+        spawnSync('git', ['-C', root, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'init'], {
+          encoding: 'utf8',
+        }).status,
+      ).toBe(0);
+      const defaultContext = {
+        id: 'default-config-missing-prereq-run',
+        workspaceRoot: root,
+        nxJsonConfiguration: {},
+        argv: ['nx', 'run', 'app:build'],
+        projectGraph,
+        taskGraph: {
+          roots: [depDefault.id],
+          tasks: { [appBuildDev.id]: appBuildDev, [depDefault.id]: depDefault },
+          dependencies: { [appBuildDev.id]: [{ id: depDefault.id }], [depDefault.id]: [] },
+          continuousDependencies: {},
+        } satisfies TaskGraph,
+      };
+      await preTasksExecution({ producerReceipts: { targets: ['app:build'] } }, defaultContext);
+      await postTasksExecution(
+        { producerReceipts: { targets: ['app:build'] } },
+        {
+          ...defaultContext,
+          taskResults: {
+            // dep:wasm intentionally omitted from taskResults!
+            [appBuildDev.id]: { task: appBuildDev, status: 'success', code: 0 },
+          },
+          startTime: 10,
+          endTime: 20,
+        },
+      );
+      const refusal = readProducerReceipt(root, 'app:build');
+      expect(refusal.ok).toBe(false);
+      if (!refusal.ok) {
+        expect(refusal.detail).toContain('No actual successful completion for dep:wasm');
+      }
+
+      // 4. Default-configured target (`app:build` with `defaultConfiguration: 'development'`) succeeds end-to-end
+      // through preTasksExecution -> postTasksExecution -> readProducerReceipt, and tampering continuousDependencies
+      // in the published receipt is refused by shared canonical closure validation.
+      const successContext = {
+        ...defaultContext,
+        id: 'default-config-success-run',
+      };
+      await preTasksExecution({ producerReceipts: { targets: ['app:build'] } }, successContext);
+      await postTasksExecution(
+        { producerReceipts: { targets: ['app:build'] } },
+        {
+          ...successContext,
+          taskResults: {
+            [depDefault.id]: { task: depDefault, status: 'success', code: 0 },
+            [appBuildDev.id]: { task: appBuildDev, status: 'success', code: 0 },
+          },
+          startTime: 10,
+          endTime: 20,
+        },
+      );
+      const published = readProducerReceipt(root, 'app:build');
+      expect(published.ok, published.ok ? '' : published.detail).toBe(true);
+      const receiptFile = join(
+        root,
+        PRODUCER_RECORDS,
+        `producer-receipt-${createHash('sha256').update(JSON.stringify('app:build')).digest('hex')}.json`,
+      );
+      // smoo-lint-ignore NO-TYPIA-ON-OPEN-BAG -- Published receipt embeds Nx TaskOverrides
+      const saved = typia.json.assertParse<{
+        readonly version: 2;
+        readonly disposition: 'published';
+        readonly receipt: EnsureBuiltReceipt;
+        readonly projectGraph: ProjectGraph;
+        readonly taskGraph: TaskGraph;
+        readonly nxJson: NxJsonConfiguration;
+      }>(await readFile(receiptFile, 'utf8'));
+      const tamperedGraph: TaskGraph = {
+        ...saved.taskGraph,
+        tasks: { ...saved.taskGraph.tasks, [depServe.id]: depServe },
+        dependencies: { ...saved.taskGraph.dependencies, [depServe.id]: [] },
+        continuousDependencies: {
+          ...saved.taskGraph.continuousDependencies,
+          [appBuildDev.id]: [{ id: depServe.id }],
+          [depServe.id]: [],
+        },
+      };
+      await writeFile(receiptFile, JSON.stringify({ ...saved, taskGraph: tamperedGraph }));
+      const tampered = readProducerReceipt(root, 'app:build');
+      expect(tampered.ok).toBe(false);
+      if (!tampered.ok) {
+        expect(tampered.detail).toContain('closure edges differ');
+      }
     } finally {
       await rm(root, { recursive: true, force: true });
     }
@@ -525,20 +749,40 @@ describe("the producer hook's installed-closure census", () => {
     }
   });
 
-  it('ignores scratch-only churn outside module resolution and publication globs, while refusing newly matched exports, optional shadowing, symlink retargeting, mode changes, same-tick rewrites, and tool mutations', async () => {
+  it('ignores demonstrated scratch outside resolution/publication globs while refusing middle-generation swaps, nested publication matches, .bin relinks, alternate package entrypoint edits, optional shadowing, symlink retargets, mode changes, and same-tick rewrites', async () => {
     const { root, dist } = await developerLinkedWorkspace();
     try {
       const checkout = join(root, 'checkout');
       const modules = join(root, 'node_modules');
       const record = join(root, 'census.json');
-      // Declare an export pattern and a published `dist` directory so publication globs are re-expanded at check time.
+      // Pre-create an empty nested directory under `plugins/sub` to test unconditional publication re-expansion,
+      // a `.bin` executable symlink, and an alternate package in `node_modules` with a manifest.
+      await mkdir(join(checkout, 'plugins', 'sub'), { recursive: true });
+      await mkdir(join(modules, '.bin'), { recursive: true });
+      const binTargetA = join(root, 'bin-a.sh');
+      const binTargetB = join(root, 'bin-b.sh');
+      await writeFile(binTargetA, '#!/bin/sh\necho A\n');
+      await writeFile(binTargetB, '#!/bin/sh\necho B\n');
+      await chmod(binTargetA, 0o755);
+      await chmod(binTargetB, 0o755);
+      const binLink = join(modules, '.bin', 'smoo-tool');
+      await symlink(binTargetA, binLink);
+      // Alternate unchosen package inside `node_modules/alt-pkg` referenced as an optional dep or peer candidate.
+      const altPkg = join(modules, 'alt-pkg');
+      await mkdir(altPkg, { recursive: true });
+      await writeFile(
+        join(altPkg, 'package.json'),
+        JSON.stringify({ name: 'alt-pkg', version: '1.0.0', main: './a.js' }),
+      );
+      await writeFile(join(altPkg, 'a.js'), 'module.exports = "a";\n');
       await writeFile(
         join(checkout, 'package.json'),
         JSON.stringify({
           name: '@smoothbricks/nx-plugin',
           version: '0.0.0',
-          files: ['dist', '*.cjs'],
+          files: ['dist', '*.cjs', 'plugins/**/*.js'],
           exports: { '.': './dist/index.js', './extra': './extra.cjs' },
+          optionalDependencies: { 'alt-pkg': '1.0.0' },
         }),
       );
       await chmod(dist, 0o755);
@@ -557,54 +801,92 @@ describe("the producer hook's installed-closure census", () => {
       await rm(join(checkout, '.cache'), { recursive: true, force: true });
       expect(movedToolNodes(captured, tools)).toBeNull();
 
-      // 2. Same-byte, same-mode cache restore (new inode replacing file and dist dir) passes cleanly.
+      // 2. First matched file added inside an existing previously-empty nested directory (`plugins/sub/new.js`)
+      // MUST refuse even though `checkout`'s own stat stamp did not move!
+      await writeFile(join(checkout, 'plugins', 'sub', 'new.js'), 'module.exports = 1;\n');
+      expect(movedToolNodes(captured, tools)).toBe(checkout);
+      await rm(join(checkout, 'plugins', 'sub', 'new.js'));
+      expect(movedToolNodes(captured, tools)).toBeNull();
+
+      // 3. Relinking a `.bin` executable inside `node_modules/.bin` MUST refuse.
+      await rm(binLink);
+      await symlink(binTargetB, binLink);
+      expect(movedToolNodes(captured, tools)).toContain(binLink);
+      await rm(binLink);
+      await symlink(binTargetA, binLink);
+      // Capture fresh baseline after restoring binLink (since symlink inode changed).
+      await pastTick();
+      const captured2: NodeWitness[] = [];
+      const tools2 = [closure(root, record, captured2)];
+      expect(movedToolNodes(captured2, tools2)).toBeNull();
+
+      // 4. Changing an alternate/dependency package's entrypoint (`main` in `package.json`) MUST refuse.
+      await writeFile(
+        join(altPkg, 'package.json'),
+        JSON.stringify({ name: 'alt-pkg', version: '1.0.0', main: './b.js' }),
+      );
+      expect(movedToolNodes(captured2, tools2)).toContain(join(altPkg, 'package.json'));
+      await writeFile(
+        join(altPkg, 'package.json'),
+        JSON.stringify({ name: 'alt-pkg', version: '1.0.0', main: './a.js' }),
+      );
+      await pastTick();
+      const captured3: NodeWitness[] = [];
+      const tools3 = [closure(root, record, captured3)];
+      expect(movedToolNodes(captured3, tools3)).toBeNull();
+
+      // 5. Same-mode chmod (ctime-only move, same inode+bytes) passes cleanly.
+      await chmod(dist, 0o755);
+      expect(movedToolNodes(captured3, tools3)).toBeNull();
+
+      // 6. Middle-generation swap (replace live tool with B, then swap back to original bytes+mode on a new inode)
+      // MUST refuse: end-state byte/mode equality does not prove B never executed!
       const originalBytes = await readFile(dist, 'utf8');
-      const staged = `${dist}.restore`;
-      await writeFile(staged, originalBytes);
-      await chmod(staged, 0o755);
-      await rename(staged, dist);
-      expect(movedToolNodes(captured, tools)).toBeNull();
-
-      // 3. Executable mode change on a replaced inode MUST refuse.
-      const nonExec = `${dist}.noexec`;
-      await writeFile(nonExec, originalBytes);
-      await chmod(nonExec, 0o644);
-      await rename(nonExec, dist);
-      expect(movedToolNodes(captured, tools)).toBe(dist);
-      // Restore original mode+bytes.
-      const restoreMode = `${dist}.exec`;
-      await writeFile(restoreMode, originalBytes);
-      await chmod(restoreMode, 0o755);
-      await rename(restoreMode, dist);
-      expect(movedToolNodes(captured, tools)).toBeNull();
-
-      // 4. Changed-byte tool mutation (even on a new inode) MUST refuse.
       const mutated = `${dist}.mutated`;
       await writeFile(mutated, 'export const value = 999;\n');
       await chmod(mutated, 0o755);
       await rename(mutated, dist);
-      expect(movedToolNodes(captured, tools)).toBe(dist);
-      // Restore original bytes.
-      const restoreBytes = `${dist}.orig`;
-      await writeFile(restoreBytes, originalBytes);
-      await chmod(restoreBytes, 0o755);
-      await rename(restoreBytes, dist);
-      expect(movedToolNodes(captured, tools)).toBeNull();
+      expect(movedToolNodes(captured3, tools3)).toBe(dist);
+      const swappedBack = `${dist}.swapped-back`;
+      await writeFile(swappedBack, originalBytes);
+      await chmod(swappedBack, 0o755);
+      await rename(swappedBack, dist);
+      expect(movedToolNodes(captured3, tools3)).toBe(dist);
 
-      // 5. Newly matched export file in package root MUST refuse via publication glob re-expansion.
+      // Re-capture cleanly for remaining independent refusal checks.
+      await pastTick();
+      const captured4: NodeWitness[] = [];
+      const tools4 = [closure(root, record, captured4)];
+      expect(movedToolNodes(captured4, tools4)).toBeNull();
+
+      // 7. Executable mode change MUST refuse.
+      const nonExec = `${dist}.noexec`;
+      await writeFile(nonExec, originalBytes);
+      await chmod(nonExec, 0o644);
+      await rename(nonExec, dist);
+      expect(movedToolNodes(captured4, tools4)).toBe(dist);
+
+      // Re-capture with 0o755 for remaining checks.
+      await chmod(dist, 0o755);
+      await pastTick();
+      const captured5: NodeWitness[] = [];
+      const tools5 = [closure(root, record, captured5)];
+      expect(movedToolNodes(captured5, tools5)).toBeNull();
+
+      // 8. Newly matched export file in package root MUST refuse.
       await writeFile(join(checkout, 'extra.cjs'), 'module.exports = 1;\n');
-      expect(movedToolNodes(captured, tools)).toBe(checkout);
+      expect(movedToolNodes(captured5, tools5)).toBe(checkout);
       await rm(join(checkout, 'extra.cjs'));
-      expect(movedToolNodes(captured, tools)).toBeNull();
+      expect(movedToolNodes(captured5, tools5)).toBeNull();
 
-      // 6. Shadowing an optional dependency (`typescript` was absent at capture) MUST refuse.
+      // 9. Shadowing an optional dependency (`typescript` was absent at capture) MUST refuse.
       await mkdir(join(modules, 'typescript'), { recursive: true });
       await writeFile(join(modules, 'typescript', 'package.json'), '{"name":"typescript","version":"1.0.0"}');
-      expect(movedToolNodes(captured, tools)).toContain(modules);
+      expect(movedToolNodes(captured5, tools5)).toContain(modules);
       await rm(join(modules, 'typescript'), { recursive: true, force: true });
-      expect(movedToolNodes(captured, tools)).toBeNull();
+      expect(movedToolNodes(captured5, tools5)).toBeNull();
 
-      // 7. Retargeting a module symlink MUST refuse.
+      // 10. Retargeting a module symlink MUST refuse (both symlink node and per-edge physical resolution).
       const alternate = join(root, 'alternate-plugin');
       await mkdir(join(alternate, 'dist'), { recursive: true });
       await writeFile(join(alternate, 'package.json'), await readFile(join(checkout, 'package.json')));
@@ -612,11 +894,11 @@ describe("the producer hook's installed-closure census", () => {
       const pluginLink = join(modules, '@smoothbricks', 'nx-plugin');
       await rm(pluginLink);
       await symlink(alternate, pluginLink, 'dir');
-      expect(movedToolNodes(captured, tools)).toBe(pluginLink);
+      expect(movedToolNodes(captured5, tools5)).toContain(pluginLink);
       await rm(pluginLink);
       await symlink(checkout, pluginLink, 'dir');
 
-      // 8. Same-tick byte rewrite (dated ahead so recorded stamp is `:unproven`) MUST refuse.
+      // 11. Same-tick byte rewrite (dated ahead so recorded stamp is `:unproven`) MUST refuse.
       const ahead = new Date(Date.now() + 60_000);
       await writeFile(dist, originalBytes);
       await chmod(dist, 0o755);
