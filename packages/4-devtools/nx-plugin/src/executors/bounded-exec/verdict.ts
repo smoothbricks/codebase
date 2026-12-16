@@ -10,8 +10,10 @@ import { CPU_RISING_CLASS, type CpuRise, describeCpuRises } from './cpu-rise.js'
 import type { CpuWaitRow } from './lease-wait.js';
 import { describeLockWait, type LockWait } from './lock-wait.js';
 import type { MbxQueuedRequest } from './mbx-queue.js';
-import type { NativeTestResult } from './test-result-writer.js';
+import { type NativeTestResult, taskDirectory } from './test-result-writer.js';
 import { TEST_FAILURES_FILE, TEST_RESULTS_FILE } from './test-results.js';
+
+export { taskDirectory };
 
 /**
  * Why one bounded run ended, recorded per Nx task so a caller can tell a load-sensitive bound
@@ -455,11 +457,6 @@ export function judgeOperationalFailure(
 ): BoundedExecVerdict {
   const tests = report === null ? [] : [...report.failed, ...report.timedOut, ...report.cancelled];
   return { outcome: 'operational', exitCode: exitCode === 0 ? 1 : exitCode, tests, cause };
-}
-
-/** Where `task`'s verdict and report live: this checkout's own Nx workspace-data directory. */
-export function taskDirectory(workspaceData: string, taskId: string): string {
-  return join(workspaceData, 'bounded-exec', encodeURIComponent(taskId));
 }
 
 export const VERDICT_FILE = 'verdict.json';

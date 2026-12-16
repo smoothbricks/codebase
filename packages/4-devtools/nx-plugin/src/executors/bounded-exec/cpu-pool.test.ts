@@ -27,7 +27,9 @@ import {
   createDarwinBootstrapProbes,
   createHostOwnedMemberProbes,
   createLinuxBootstrapProbes,
+  type DarwinScopedProbes,
   parseDarwinPsTable,
+  parsePgrepPids,
   readLinuxProcGroupPids,
   retireOwnedMembers,
   signalVerifiedMember,
@@ -1494,24 +1496,59 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     }
     expect(coarseSignalled).toEqual([]);
 
-    // Darwin bootstrap `parseDarwinPsTable` + `createDarwinBootstrapProbes`:
-    // (a) malformed `ps` row MUST fail closed (`malformed-proc-row`, feeding into `probeFailed: true`),
-    // (b) valid multi-process walk takes ONLY ONE `ps` snapshot per `collectOwnedMembers` pass!
+    // Darwin bootstrap `parseDarwinPsTable`, `parsePgrepPids`, and scoped `createDarwinBootstrapProbes`:
+    // (a) malformed `ps -p` or `pgrep` rows MUST fail closed (`malformed-proc-row`, feeding into `probeFailed: true`),
+    // (b) per-pass memoization queries each held PGID/parent at most once per `collectOwnedMembers` pass,
+    //     while still re-checking `startedUs(pid)` after reading non-empty children!
     const malformedPs = parseDarwinPsTable('101 1 101 Mon Dec 16 10:00:00 2026\nCORRUPT LINE\n');
     expect(malformedPs.ok).toBe(false);
     if (!malformedPs.ok) {
       expect(malformedPs.reason).toContain('malformed-proc-row');
     }
-    let darwinReads = 0;
-    const darwinSinglePass = createDarwinBootstrapProbes(() => {
-      darwinReads += 1;
-      return parseDarwinPsTable(
-        [
-          '200 100 200 Mon Dec 16 10:00:00 2026',
-          '201 200 200 Mon Dec 16 10:00:01 2026',
-          '202 201 200 Mon Dec 16 10:00:02 2026',
-        ].join('\n'),
-      );
+    const malformedPgrep = parsePgrepPids('201\nNOT_A_PID\n');
+    expect(malformedPgrep.kind).toBe('error');
+    if (malformedPgrep.kind === 'error') {
+      expect(malformedPgrep.reason).toContain('malformed-proc-row');
+    }
+    const scopedFromRows = (rowsFn: () => ReturnType<typeof parseDarwinPsTable>): DarwinScopedProbes => ({
+      groupPids: (pgid) => {
+        const parsed = rowsFn();
+        if (!parsed.ok) return { kind: 'error', reason: parsed.reason };
+        return { kind: 'ok', pids: parsed.rows.filter((r) => r.pgid === pgid).map((r) => r.pid) };
+      },
+      childPids: (pid) => {
+        const parsed = rowsFn();
+        if (!parsed.ok) return { kind: 'error', reason: parsed.reason };
+        if (!parsed.rows.some((r) => r.pid === pid)) return { kind: 'gone' };
+        return { kind: 'ok', pids: parsed.rows.filter((r) => r.ppid === pid).map((r) => r.pid) };
+      },
+      startedUs: (pid) => {
+        const parsed = rowsFn();
+        if (!parsed.ok) return { kind: 'error', reason: parsed.reason };
+        const row = parsed.rows.find((r) => r.pid === pid);
+        return row === undefined ? { kind: 'gone' } : { kind: 'ok', birthUs: row.birthUs, precision: 's' };
+      },
+    });
+    const staticRows = parseDarwinPsTable(
+      [
+        '200 100 200 Mon Dec 16 10:00:00 2026',
+        '201 200 200 Mon Dec 16 10:00:01 2026',
+        '202 201 200 Mon Dec 16 10:00:02 2026',
+      ].join('\n'),
+    );
+    let darwinGroupCalls = 0;
+    const darwinChildCalls = new Map<number, number>();
+    const staticScoped = scopedFromRows(() => staticRows);
+    const darwinSinglePass = createDarwinBootstrapProbes({
+      groupPids: (pgid) => {
+        darwinGroupCalls += 1;
+        return staticScoped.groupPids(pgid);
+      },
+      childPids: (pid) => {
+        darwinChildCalls.set(pid, (darwinChildCalls.get(pid) ?? 0) + 1);
+        return staticScoped.childPids(pid);
+      },
+      startedUs: (pid) => staticScoped.startedUs(pid),
     });
     const darwinWalk = collectOwnedMembers({
       selfPid: 100,
@@ -1523,11 +1560,14 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       probes: darwinSinglePass,
     });
     expect(darwinWalk.ok).toBe(true);
-    expect(darwinReads).toBe(1);
+    expect(darwinGroupCalls).toBe(1);
+    expect([...darwinChildCalls.values()].every((count) => count === 1)).toBe(true);
     if (darwinWalk.ok) {
       expect(darwinWalk.members.map((m) => m.pid).sort((a, b) => a - b)).toEqual([200, 201, 202]);
     }
-    const darwinMalformedProbes = createDarwinBootstrapProbes(() => parseDarwinPsTable('200 100 200 NOT_A_DATE_ROW\n'));
+    const darwinMalformedProbes = createDarwinBootstrapProbes(
+      scopedFromRows(() => parseDarwinPsTable('200 100 200 NOT_A_DATE_ROW\n')),
+    );
     const darwinBadWalk = collectOwnedMembers({
       selfPid: 100,
       groupPid: 200,
@@ -1543,9 +1583,9 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       expect(darwinBadWalk.reason).toContain('malformed-proc-row');
     }
 
-    // Long-lived cold Darwin `createHostOwnedMemberProbes` MUST NOT cache a launch-time `ps` snapshot:
+    // Long-lived cold Darwin `createHostOwnedMemberProbes` MUST NOT cache launch-time state across passes:
     // (a) A child spawned AFTER launch-time `startedUs(root)` MUST be discovered and signalled via the
-    //     default `signalVerifiedMember` path (never reusing a stale launch snapshot!).
+    //     default `signalVerifiedMember` path (never reusing stale launch state!).
     // (b) A group change between census and pre-signal verification under coarse 1-second `ps lstart`
     //     precision MUST refuse to signal the group-changed PID!
     const missingAddonErr = (): never => {
@@ -1562,12 +1602,12 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
         childPids: () => missingAddonErr(),
         startedUs: () => missingAddonErr(),
       },
-      () => {
+      scopedFromRows(() => {
         const lines: string[] = [];
         if (mockRootAlive) lines.push('200 100 200 Mon Dec 16 10:00:00 2026');
         if (mockChildSpawned && mockChildAlive) lines.push('201 200 200 Mon Dec 16 10:00:01 2026');
         return parseDarwinPsTable(lines.join('\n'));
-      },
+      }),
     );
     // Launch-time standalone lookup sees ONLY root 200.
     const launchRoot = coldDarwinProbes.startedUs(200);
@@ -1600,8 +1640,8 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     // Group change between census and pre-signal verification under coarse 1-second `ps lstart`:
     // census saw pid 201 in group 200, then before signalling pid 201 moved to group 999 -> MUST refuse!
     let groupChangedPgid = 200;
-    const groupChangeProbes = createDarwinBootstrapProbes(() =>
-      parseDarwinPsTable(`201 1 ${groupChangedPgid} Mon Dec 16 10:00:01 2026\n`),
+    const groupChangeProbes = createDarwinBootstrapProbes(
+      scopedFromRows(() => parseDarwinPsTable(`201 1 ${groupChangedPgid} Mon Dec 16 10:00:01 2026\n`)),
     );
     const beforeChange = collectOwnedMembers({
       selfPid: 100,

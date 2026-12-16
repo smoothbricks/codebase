@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import {
   type ChildExpansionDecision,
@@ -247,8 +248,8 @@ function parseDarwinLstartUs(
 }
 
 /**
- * Parse `ps -Ao pid=,ppid=,pgid=,lstart=` stdout strictly: NEVER silently skips malformed rows,
- * returning `{ ok: false, reason: 'malformed-proc-row: ...' }` so callers fail closed into
+ * Parse `ps -o pid=,ppid=,pgid=,lstart= -p <pid>` stdout strictly: NEVER silently skips malformed
+ * rows, returning `{ ok: false, reason: 'malformed-proc-row: ...' }` so callers fail closed into
  * `observationGap`.
  */
 export function parseDarwinPsTable(stdout: string): DarwinPsTableResult {
@@ -280,72 +281,299 @@ export function parseDarwinPsTable(stdout: string): DarwinPsTableResult {
   return { ok: true, rows };
 }
 
-function readDarwinPsTable(): DarwinPsTableResult {
+/**
+ * Parse newline-delimited PIDs from scoped `pgrep -g <pgid>` or `pgrep -P <pid>` output strictly:
+ * rejects any non-integer or out-of-range line so callers fail closed into `observationGap`.
+ */
+export function parsePgrepPids(stdout: string): PidListProbeResult {
+  const pids: number[] = [];
+  for (const rawLine of stdout.split('\n')) {
+    const line = rawLine.trim();
+    if (line.length === 0) continue;
+    if (!/^\d+$/.test(line)) {
+      return { kind: 'error', reason: `malformed-proc-row: invalid macOS pgrep pid ${JSON.stringify(line)}` };
+    }
+    const pid = Number(line);
+    if (!Number.isSafeInteger(pid) || pid <= 0) {
+      return { kind: 'error', reason: `malformed-proc-row: out-of-range macOS pgrep pid ${JSON.stringify(line)}` };
+    }
+    pids.push(pid);
+  }
+  return { kind: 'ok', pids };
+}
+
+function readExecExit(
+  error: unknown,
+): { readonly status: number | null; readonly stdout: string; readonly stderr: string } | null {
+  if (!(error instanceof Error)) return null;
+  const rawStatus = 'status' in error ? Reflect.get(error, 'status') : undefined;
+  const status = typeof rawStatus === 'number' ? rawStatus : null;
+  const rawStdout = 'stdout' in error ? Reflect.get(error, 'stdout') : undefined;
+  const rawStderr = 'stderr' in error ? Reflect.get(error, 'stderr') : undefined;
+  const stdout =
+    typeof rawStdout === 'string' ? rawStdout : Buffer.isBuffer(rawStdout) ? rawStdout.toString('utf8') : '';
+  const stderr =
+    typeof rawStderr === 'string' ? rawStderr : Buffer.isBuffer(rawStderr) ? rawStderr.toString('utf8') : '';
+  return { status, stdout, stderr };
+}
+
+const DARWIN_PROBE_ENV = (): NodeJS.ProcessEnv => ({ ...process.env, LC_ALL: 'C', TZ: 'UTC' });
+
+const DARWIN_LIBPROC_PATH = '/usr/lib/libproc.dylib';
+/** `PROC_PIDTBSDINFO` flavor for `proc_pidinfo`; `sizeof(struct proc_bsdinfo)` is 136 bytes on macOS LP64. */
+const PROC_PIDTBSDINFO = 3;
+const PROC_BSDINFO_BYTES = 136;
+const PROC_BSDINFO_START_SEC_OFFSET = 120;
+const PROC_BSDINFO_START_USEC_OFFSET = 128;
+
+function isProcessGone(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    const code = error instanceof Error && 'code' in error ? Reflect.get(error, 'code') : undefined;
+    return code === 'ESRCH';
+  }
+}
+
+function loadDarwinLibprocProbes(): DarwinScopedProbes | null {
+  let rawFfi: unknown;
+  try {
+    const req = createRequire(import.meta.url);
+    const bunFfi = 'bun:ffi';
+    rawFfi = req(bunFfi);
+  } catch {
+    return null;
+  }
+  if (typeof rawFfi !== 'object' || rawFfi === null) return null;
+  const dlopen: unknown = Reflect.get(rawFfi, 'dlopen');
+  const ptr: unknown = Reflect.get(rawFfi, 'ptr');
+  if (typeof dlopen !== 'function' || typeof ptr !== 'function') return null;
+
+  let opened: unknown;
+  try {
+    opened = Reflect.apply(dlopen, rawFfi, [
+      DARWIN_LIBPROC_PATH,
+      {
+        proc_listchildpids: { args: ['i32', 'ptr', 'i32'], returns: 'i32' },
+        proc_listpgrppids: { args: ['i32', 'ptr', 'i32'], returns: 'i32' },
+        proc_pidinfo: { args: ['i32', 'i32', 'u64', 'ptr', 'i32'], returns: 'i32' },
+      },
+    ]);
+  } catch {
+    return null;
+  }
+  if (typeof opened !== 'object' || opened === null) return null;
+  const symbols: unknown = Reflect.get(opened, 'symbols');
+  if (typeof symbols !== 'object' || symbols === null) return null;
+  const listChild: unknown = Reflect.get(symbols, 'proc_listchildpids');
+  const listGroup: unknown = Reflect.get(symbols, 'proc_listpgrppids');
+  const pidInfo: unknown = Reflect.get(symbols, 'proc_pidinfo');
+  if (typeof listChild !== 'function' || typeof listGroup !== 'function' || typeof pidInfo !== 'function') {
+    return null;
+  }
+
+  let pidBuf = new Int32Array(256);
+  const bsdBuf = new Uint8Array(PROC_BSDINFO_BYTES);
+  const bsdView = new DataView(bsdBuf.buffer, bsdBuf.byteOffset, bsdBuf.byteLength);
+
+  const readAddress = (view: ArrayBufferView): number | null => {
+    const addr: unknown = Reflect.apply(ptr, rawFfi, [view]);
+    return typeof addr === 'number' ? addr : null;
+  };
+
+  const listPids = (kind: 'child' | 'group', target: number): PidListProbeResult => {
+    const fn = kind === 'child' ? listChild : listGroup;
+    const label = kind === 'child' ? 'proc_listchildpids' : 'proc_listpgrppids';
+    for (;;) {
+      const addr = readAddress(pidBuf);
+      if (addr === null) return { kind: 'error', reason: `bun:ffi ptr failed for ${label}` };
+      const count: unknown = Reflect.apply(fn, symbols, [target, addr, pidBuf.byteLength]);
+      if (typeof count !== 'number' || count < 0) {
+        return { kind: 'error', reason: `${label}(${target}) failed with ${String(count)}` };
+      }
+      if (count < pidBuf.length) {
+        return { kind: 'ok', pids: count === 0 ? [] : Array.from(pidBuf.subarray(0, count)) };
+      }
+      pidBuf = new Int32Array(pidBuf.length * 2);
+    }
+  };
+
+  return {
+    groupPids: (pgid: number): PidListProbeResult => listPids('group', pgid),
+    childPids: (pid: number): PidListProbeResult => {
+      const res = listPids('child', pid);
+      if (res.kind === 'ok' && res.pids.length === 0 && isProcessGone(pid)) {
+        return { kind: 'gone' };
+      }
+      return res;
+    },
+    startedUs: (pid: number): BirthProbeResult => {
+      const addr = readAddress(bsdBuf);
+      if (addr === null) return { kind: 'error', reason: `bun:ffi ptr failed for proc_pidinfo(${pid})` };
+      bsdBuf.fill(0);
+      // Argument `1n` matches `procinfo` (`findzomb = 1`) so exited-but-unreaped zombies are read too.
+      const written: unknown = Reflect.apply(pidInfo, symbols, [pid, PROC_PIDTBSDINFO, 1n, addr, bsdBuf.byteLength]);
+      if (written === PROC_BSDINFO_BYTES) {
+        const sec = bsdView.getBigUint64(PROC_BSDINFO_START_SEC_OFFSET, true);
+        const usec = bsdView.getBigUint64(PROC_BSDINFO_START_USEC_OFFSET, true);
+        const birthUs = Number(sec * 1_000_000n + usec);
+        if (!Number.isSafeInteger(birthUs) || birthUs < 0) {
+          return { kind: 'error', reason: `malformed-proc-row: out-of-range libproc start time for pid ${pid}` };
+        }
+        return { kind: 'ok', birthUs, precision: 'us' };
+      }
+      if (typeof written === 'number' && written > 0) {
+        return {
+          kind: 'error',
+          reason: `malformed-proc-row: proc_pidinfo(${pid}) returned ${written} bytes, expected ${PROC_BSDINFO_BYTES}`,
+        };
+      }
+      if (isProcessGone(pid)) return { kind: 'gone' };
+      return { kind: 'error', reason: `proc_pidinfo(${pid}) could not inspect live process` };
+    },
+  };
+}
+
+function readDarwinGroupPids(pgid: number): PidListProbeResult {
   let out: string;
   try {
-    out = execFileSync('ps', ['-Ao', 'pid=,ppid=,pgid=,lstart='], {
+    out = execFileSync('ps', ['-o', 'pid=,ppid=,pgid=,lstart=', '-g', String(pgid)], {
       encoding: 'utf8',
-      env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
-      maxBuffer: 16 * 1024 * 1024,
+      env: DARWIN_PROBE_ENV(),
+      maxBuffer: 4 * 1024 * 1024,
       timeout: 5_000,
     });
   } catch (error) {
-    return { ok: false, reason: `could not read macOS ps process table: ${describeError(error)}` };
+    const exit = readExecExit(error);
+    if (exit !== null && exit.status === 1 && exit.stdout.trim() === '' && exit.stderr.trim() === '') {
+      return { kind: 'ok', pids: [] };
+    }
+    return { kind: 'error', reason: `could not read macOS process group ${pgid}: ${describeError(error)}` };
   }
-  return parseDarwinPsTable(out);
+  const parsed = parseDarwinPsTable(out);
+  if (!parsed.ok) return { kind: 'error', reason: parsed.reason };
+  return { kind: 'ok', pids: parsed.rows.map((row) => row.pid) };
 }
 
-function buildDarwinSnapshotProbes(table: DarwinPsTableResult): OwnedMemberProbes {
-  if (!table.ok) {
-    const err = { kind: 'error' as const, reason: table.reason };
+function readDarwinPsPid(pid: number): BirthProbeResult {
+  let out: string;
+  try {
+    out = execFileSync('ps', ['-o', 'pid=,ppid=,pgid=,lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      env: DARWIN_PROBE_ENV(),
+      maxBuffer: 1024 * 1024,
+      timeout: 5_000,
+    });
+  } catch (error) {
+    const exit = readExecExit(error);
+    if (exit !== null && exit.status === 1 && exit.stdout.trim() === '' && exit.stderr.trim() === '') {
+      return { kind: 'gone' };
+    }
+    return { kind: 'error', reason: `could not read macOS ps for pid ${pid}: ${describeError(error)}` };
+  }
+  const parsed = parseDarwinPsTable(out);
+  if (!parsed.ok) return { kind: 'error', reason: parsed.reason };
+  if (parsed.rows.length === 0) return { kind: 'gone' };
+  const row = parsed.rows[0];
+  if (parsed.rows.length !== 1 || row === undefined || row.pid !== pid) {
     return {
-      platform: 'darwin',
-      cheapGroupInPass: true,
-      groupPids: () => err,
-      childPids: () => err,
-      startedUs: () => err,
+      kind: 'error',
+      reason: `malformed-proc-row: unexpected macOS ps -p ${pid} row count (${parsed.rows.length})`,
     };
   }
-  const byPid = new Map<number, DarwinPsRow>();
-  const byPgid = new Map<number, number[]>();
-  const byPpid = new Map<number, number[]>();
-  for (const row of table.rows) {
-    byPid.set(row.pid, row);
-    const grp = byPgid.get(row.pgid);
-    if (grp !== undefined) grp.push(row.pid);
-    else byPgid.set(row.pgid, [row.pid]);
-    const ch = byPpid.get(row.ppid);
-    if (ch !== undefined) ch.push(row.pid);
-    else byPpid.set(row.ppid, [row.pid]);
+  return { kind: 'ok', birthUs: row.birthUs, precision: 's' };
+}
+
+function readDarwinChildPids(pid: number, readPidBirth: (targetPid: number) => BirthProbeResult): PidListProbeResult {
+  let out: string;
+  try {
+    out = execFileSync('pgrep', ['-P', String(pid)], {
+      encoding: 'utf8',
+      env: DARWIN_PROBE_ENV(),
+      maxBuffer: 4 * 1024 * 1024,
+      timeout: 5_000,
+    });
+  } catch (error) {
+    const exit = readExecExit(error);
+    if (exit !== null && exit.status === 1 && exit.stdout.trim() === '' && exit.stderr.trim() === '') {
+      const birth = readPidBirth(pid);
+      if (birth.kind === 'gone') return { kind: 'gone' };
+      if (birth.kind === 'error') return birth;
+      return { kind: 'ok', pids: [] };
+    }
+    return { kind: 'error', reason: `could not read macOS child processes of pid ${pid}: ${describeError(error)}` };
   }
+  return parsePgrepPids(out);
+}
+
+/**
+ * Strictly scoped per-PID/PGID macOS OS probes (native `libproc` when on Bun, else scoped
+ * `ps -g`/`ps -p`/`pgrep -P`), never scanning unrelated host processes.
+ */
+export interface DarwinScopedProbes {
+  readonly groupPids: (pgid: number) => PidListProbeResult;
+  readonly childPids: (pid: number) => PidListProbeResult;
+  readonly startedUs: (pid: number) => BirthProbeResult;
+}
+
+function createDarwinOsProbes(): DarwinScopedProbes {
+  const libproc = loadDarwinLibprocProbes();
+  if (libproc !== null) return libproc;
+  return {
+    groupPids: (pgid: number) => readDarwinGroupPids(pgid),
+    childPids: (pid: number) => readDarwinChildPids(pid, readDarwinPsPid),
+    startedUs: (pid: number) => readDarwinPsPid(pid),
+  };
+}
+
+function buildDarwinPassProbes(scoped: DarwinScopedProbes): OwnedMemberProbes {
+  const groupCache = new Map<number, PidListProbeResult>();
+  const childCache = new Map<number, PidListProbeResult>();
+  const birthCache = new Map<number, BirthProbeResult>();
   return {
     platform: 'darwin',
     cheapGroupInPass: true,
-    groupPids: (pgid: number): PidListProbeResult => ({ kind: 'ok', pids: byPgid.get(pgid) ?? [] }),
-    childPids: (pid: number): PidListProbeResult =>
-      byPid.has(pid) ? { kind: 'ok', pids: byPpid.get(pid) ?? [] } : { kind: 'gone' },
+    groupPids: (pgid: number): PidListProbeResult => {
+      const cached = groupCache.get(pgid);
+      if (cached !== undefined) return cached;
+      const res = scoped.groupPids(pgid);
+      groupCache.set(pgid, res);
+      return res;
+    },
+    childPids: (pid: number): PidListProbeResult => {
+      const cached = childCache.get(pid);
+      if (cached !== undefined) return cached;
+      const res = scoped.childPids(pid);
+      childCache.set(pid, res);
+      // Invalidate any pre-read birth for `pid` so the caller's post-read `startedUs(pid)`
+      // genuinely re-verifies that `pid` did not disappear or recycle while reading its children.
+      birthCache.delete(pid);
+      return res;
+    },
     startedUs: (pid: number): BirthProbeResult => {
-      const row = byPid.get(pid);
-      return row === undefined ? { kind: 'gone' } : { kind: 'ok', birthUs: row.birthUs, precision: 's' };
+      const cached = birthCache.get(pid);
+      if (cached !== undefined) return cached;
+      const res = scoped.startedUs(pid);
+      birthCache.set(pid, res);
+      return res;
     },
   };
 }
 
 /**
- * Darwin OS-native bootstrap probes backed by ONE `ps -Ao pid=,ppid=,pgid=,lstart=` snapshot per pass
- * (`beginPass`), exposing honest whole-second `precision: 's'` birth granularity.
+ * Darwin OS-native bootstrap probes backed by strictly scoped `pgrep -g`, `pgrep -P`, and
+ * `ps -o pid=,ppid=,pgid=,lstart= -p <pid>` calls memoized per pass (`beginPass`), exposing honest
+ * whole-second `precision: 's'` birth granularity with zero host-wide process census.
  */
-export function createDarwinBootstrapProbes(
-  readTable: () => DarwinPsTableResult = readDarwinPsTable,
-): OwnedMemberProbes {
+export function createDarwinBootstrapProbes(scoped: DarwinScopedProbes = createDarwinOsProbes()): OwnedMemberProbes {
   return {
     platform: 'darwin',
     cheapGroupInPass: true,
-    beginPass: () => buildDarwinSnapshotProbes(readTable()),
-    groupPids: (pgid: number) =>
-      buildDarwinSnapshotProbes(readTable()).groupPids?.(pgid) ?? { kind: 'error', reason: 'groupPids unavailable' },
-    childPids: (pid: number) => buildDarwinSnapshotProbes(readTable()).childPids(pid),
-    startedUs: (pid: number) => buildDarwinSnapshotProbes(readTable()).startedUs(pid),
+    beginPass: () => buildDarwinPassProbes(scoped),
+    groupPids: (pgid: number) => scoped.groupPids(pgid),
+    childPids: (pid: number) => scoped.childPids(pid),
+    startedUs: (pid: number) => scoped.startedUs(pid),
   };
 }
 
@@ -370,8 +598,9 @@ const defaultProcessGroups = processGroups;
 /**
  * Construct host process-membership probes backed by `@smoothbricks/procinfo` when its native addon
  * is built, and falling back cleanly to an independent OS-native bootstrap probe (`/proc` on Linux,
- * single-snapshot `ps` on macOS) during cold checkouts (e.g. while building `procinfo:napi-*`
- * itself). Still fails closed if the OS-native probe fails or returns malformed rows.
+ * strictly scoped `pgrep -g`/`pgrep -P`/`ps -p` on macOS) during cold checkouts (e.g. while
+ * building `procinfo:napi-*` itself). Still fails closed if the OS-native probe fails or returns
+ * malformed rows.
  */
 export function createHostOwnedMemberProbes(
   platform: NodeJS.Platform = process.platform,
@@ -380,7 +609,7 @@ export function createHostOwnedMemberProbes(
     childPids: (pid: number) => childPids(pid),
     startedUs: (pid: number) => startedUs(pid),
   },
-  darwinTableReader?: () => DarwinPsTableResult,
+  darwinScoped?: DarwinScopedProbes,
 ): OwnedMemberProbes {
   let fallback: OwnedMemberProbes | null = null;
   const getBootstrap = (): OwnedMemberProbes | null => {
@@ -390,7 +619,7 @@ export function createHostOwnedMemberProbes(
       return fallback;
     }
     if (platform === 'darwin') {
-      fallback = createDarwinBootstrapProbes(darwinTableReader);
+      fallback = createDarwinBootstrapProbes(darwinScoped);
       return fallback;
     }
     return null;

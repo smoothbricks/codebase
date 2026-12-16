@@ -1,11 +1,13 @@
-import { type ClosedTestResult, parseTestSourceRef, TEST_FAILURES_FILE, TEST_RESULTS_FILE } from './test-results.js';
-
-export { taskDirectory } from './verdict.js';
-
 import { randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { type FileHandle, open, rename, rm } from 'node:fs/promises';
 import { join, relative, resolve, sep } from 'node:path';
+import { type ClosedTestResult, parseTestSourceRef, TEST_FAILURES_FILE, TEST_RESULTS_FILE } from './test-results.js';
+
+/** Where `task`'s verdict and report live: this checkout's own Nx workspace-data directory. */
+export function taskDirectory(workspaceData: string, taskId: string): string {
+  return join(workspaceData, 'bounded-exec', encodeURIComponent(taskId));
+}
 /** A runner's closed observation, before the artifact writer assigns its references. */
 export interface NativeTestResult {
   readonly id: string;
