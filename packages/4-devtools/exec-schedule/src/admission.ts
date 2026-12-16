@@ -321,8 +321,15 @@ function encodeLocks(
   };
   const heldIds: number[] = [];
   if (heldLocks !== undefined) {
-    for (const lock of heldLocks) {
-      heldIds.push(idOf(lock));
+    if (Array.isArray(heldLocks)) {
+      for (let i = 0; i < heldLocks.length; i += 1) {
+        const lock = heldLocks[i];
+        if (lock !== undefined) heldIds.push(idOf(lock));
+      }
+    } else {
+      for (const lock of heldLocks) {
+        heldIds.push(idOf(lock));
+      }
     }
   }
   const perAsk: List<number>[] = queue.map((req) => {
