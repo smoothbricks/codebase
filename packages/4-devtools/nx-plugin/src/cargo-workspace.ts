@@ -11,6 +11,15 @@ import {
   type CompiledCargoInput,
   compiledInFiles,
 } from './cargo-source-hash.js';
+import {
+  CARGO_TEST_BUILD_TARGET,
+  CARGO_TEST_EXCEPTIONS_SUFFIX,
+  CARGO_TEST_GROUP_PREFIX,
+  CARGO_TEST_TARGET,
+  EXTERNAL_RUST_CRATES_INPUT,
+  NEXTEST_REPO_CONFIG_PATH,
+  PLUGIN_NEXTEST_CONFIG_PATH,
+} from './model.js';
 
 export interface CargoWorkspacePackage {
   name: string;
@@ -367,7 +376,7 @@ export function attributeCargoWorkspacePackages(
  * spliced under `{workspaceRoot}` — matches nothing and every cached verdict
  * silently ignores the dependency. A runtime named input can hash any tree.
  */
-export const EXTERNAL_RUST_CRATES_INPUT = 'externalRustCrates';
+export { EXTERNAL_RUST_CRATES_INPUT };
 
 export interface CargoPackageTestInputsOptions {
   /** The Nx workspace root, where `nx.json` declares named inputs. */
@@ -760,15 +769,7 @@ function readTestShards(cratePackage: unknown, crateTomlPath: string): number {
  * both target inference and the policy that verifies `test` reaches it need the
  * same string, and a drifted copy would make the policy vacuous.
  */
-export const CARGO_TEST_TARGET = 'cargo-test';
-
-/**
- * The one workspace-wide test build every per-crate runner executes from, in
- * place. Named here beside the other cargo target names so the policy that
- * checks a workspace's test graph and the inference that builds it read the
- * same string.
- */
-export const CARGO_TEST_BUILD_TARGET = 'cargo-test-build';
+export { CARGO_TEST_BUILD_TARGET, CARGO_TEST_TARGET };
 
 /** One independently archived slice of a Cargo crate's cross-compiled test targets. */
 export interface CargoCrateArchiveSlice {
@@ -967,10 +968,7 @@ export function listCargoCrossTestTargets(absoluteProjectRoot: string): CargoCro
  * The class is hash-partitioned by the same declared count as the ordinary
  * shards, so it never sits in one run that outgrows the target's bound.
  */
-export const CARGO_TEST_EXCEPTIONS_SUFFIX = 'exceptions';
-
-/** Name prefix of the runner a serial test group gets; see `serialTestGroups`. */
-export const CARGO_TEST_GROUP_PREFIX = 'cargo-test-group-';
+export { CARGO_TEST_EXCEPTIONS_SUFFIX, CARGO_TEST_GROUP_PREFIX };
 
 /**
  * A crate on one target keeps the bare name; a split crate suffixes the piece,
@@ -1332,7 +1330,7 @@ function readIntersectionOperator(
 }
 
 /** The plugin's nextest.toml as the workspace root's `node_modules` links it. */
-export const PLUGIN_NEXTEST_CONFIG_PATH = 'node_modules/@smoothbricks/nx-plugin/nextest.toml';
+export { PLUGIN_NEXTEST_CONFIG_PATH };
 
 /**
  * The plugin's own nextest settings, as a config layer BENEATH the repository's.
@@ -1369,4 +1367,4 @@ export function nextestToolConfigArg(projectRoot: string): string {
 }
 
 /** The repository's own nextest config, which now layers over the plugin's. */
-export const NEXTEST_REPO_CONFIG_PATH = '.config/nextest.toml';
+export { NEXTEST_REPO_CONFIG_PATH };

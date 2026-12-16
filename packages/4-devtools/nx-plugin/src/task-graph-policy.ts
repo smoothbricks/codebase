@@ -4,15 +4,9 @@ import { applyImplicitDependencies } from 'nx/src/project-graph/utils/implicit-p
 import { createTaskGraph } from 'nx/src/tasks-runner/create-task-graph.js';
 import { createTaskId } from 'nx/src/tasks-runner/utils.js';
 import { declaredOutputs, taskConfigurations } from './build-state-output-policy.js';
-import { isBuildOutputTargetName, isTestRunnerTargetName } from './workspace-config-policy.js';
+import { inferredTaskKind, type TaskKind } from './model.js';
 
-/** The semantic kind inference already knows, retained through Nx target merging. */
-export type TaskKind = 'build' | 'test';
-
-export function inferredTaskKind(name: string): TaskKind | undefined {
-  if (isTestRunnerTargetName(name)) return 'test';
-  return name === 'build' || isBuildOutputTargetName(name) ? 'build' : undefined;
-}
+export { inferredTaskKind, type TaskKind };
 
 function isTestWork(name: string, target: TargetConfiguration): boolean {
   return inferredTaskKind(name) === 'test' || target.metadata?.smooTaskKind === 'test';

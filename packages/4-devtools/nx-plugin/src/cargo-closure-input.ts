@@ -17,6 +17,7 @@ import {
   readCargoResolve,
   retainIncludeScans,
 } from './cargo-source-hash.js';
+import { CARGO_CLOSURE_INPUT, CARGO_LOCK_NODE_PREFIX } from './model.js';
 import { runtimeInput, shellWord } from './runtime-input.js';
 import { isRecord } from './type-guards.js';
 import { globIndexedFiles, indexedFileData } from './workspace-index.js';
@@ -27,10 +28,7 @@ import { globIndexedFiles, indexedFileData } from './workspace-index.js';
  * dependency closure of those crates, and the lock-scope node that stands for
  * the Cargo.lock entries the closure reaches ({@link cargoLockNode}).
  */
-export const CARGO_CLOSURE_INPUT = 'cargoClosure';
-
-/** Every lock-scope node's name starts with this; the rest is the directory whose crates it covers. */
-export const CARGO_LOCK_NODE_PREFIX = 'cargo-lock:';
+export { CARGO_CLOSURE_INPUT, CARGO_LOCK_NODE_PREFIX };
 
 /** The lock-scope node for the crates under `directory`, workspace-relative (`.` for the root). */
 export function cargoLockNodeName(directory: string): string {

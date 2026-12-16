@@ -4,9 +4,14 @@ import type { PluginConfiguration } from 'nx/src/config/nx-json.js';
 import type { Tree } from 'nx/src/devkit-exports.js';
 import { readJson, writeJson } from 'nx/src/generators/utils/json.js';
 import typia from 'typia';
-import { CARGO_TEST_TARGET } from './cargo-workspace.js';
-import { cargoCrossTestTargetName } from './cross-check-policy.js';
 import { writeJsonFile } from './managed-files/managed-format.js';
+import {
+  BUILD_OUTPUT_DEPENDENCIES,
+  isBuildOutputTargetName,
+  isTestNamespaceTargetName,
+  isTestRunnerTargetName,
+  NOOP_TARGET_INPUTS,
+} from './model.js';
 
 export const MANAGED_FILES_SYNC_GENERATOR = '@smoothbricks/nx-plugin:managed-files';
 const validatePlugins = typia.createValidate<PluginConfiguration[]>();
@@ -16,17 +21,13 @@ export interface NxPolicyIssue {
   message: string;
 }
 
-export const BUILD_OUTPUT_DEPENDENCIES = [
-  '*-js',
-  '*-web',
-  '*-html',
-  '*-css',
-  '*-android',
-  '*-native',
-  '*-napi',
-  '*-bun',
-  '*-wasm',
-] as const;
+export {
+  BUILD_OUTPUT_DEPENDENCIES,
+  isBuildOutputTargetName,
+  isTestNamespaceTargetName,
+  isTestRunnerTargetName,
+  NOOP_TARGET_INPUTS,
+};
 
 export {
   LINUX_PLATFORM_TARGET_GLOBS,
@@ -34,52 +35,6 @@ export {
   PLATFORM_TARGET_GLOBS,
   RELEASE_CONFIGURATION,
 } from './platform-targets.js';
-
-const buildOutputTargetSuffixes = BUILD_OUTPUT_DEPENDENCIES.map((glob) => glob.slice(1));
-
-/**
- * The glob list above, spelled as a target name: a target whose name ends in a
- * reserved family suffix EMITS that kind of artifact. Inference collects
- * exactly these names into the `nx:noop` build aggregate, which makes this the
- * same rule that decides whether a hand-declared aggregate names an edge
- * inference could have produced on its own — one definition, two readers, so
- * the removal policy cannot drift away from what it judges redundant.
- */
-export function isBuildOutputTargetName(name: string): boolean {
-  return buildOutputTargetSuffixes.some((suffix) => name.endsWith(suffix));
-}
-
-/**
- * The runners under the `test` namespace: `test`, anything under `test-`/`test:`, and the plugin's own
- * `cargo-test-<crate>` namespace. Inference gives a declared one `test`'s build prerequisites, which a suite named for
- * what it tests (`launcher-test`) never gets: it states its own producers.
- */
-export function isTestNamespaceTargetName(name: string): boolean {
-  return (
-    name === 'test' || name.startsWith('test-') || name.startsWith('test:') || name.startsWith(`${CARGO_TEST_TARGET}-`)
-  );
-}
-
-/**
- * The plugin's foreign-triple test namespace, `cargo-cross-test-archive-<triple>` and `cargo-cross-test-<triple>`. It
- * sits beside `cargo-test-<crate>`, not under it, so a triple never reads as a crate.
- */
-const CARGO_CROSS_TEST_NAMESPACE = cargoCrossTestTargetName('');
-
-/**
- * A target whose job is to RUN tests or to compile the binaries they run: the `test` namespace above, any
- * `<suite>-test` (the `cargo-test` aggregate, `napi-test`, `launcher-test`) and the cross namespace. Deliberately
- * name-based: the aggregate is assembled from declared AND inferred target names, and a declaration carries no marker
- * saying "this executes rather than emits".
- *
- * A runner collides with the families by construction whenever its name ends in one: a crate named `…-js` puts
- * `cargo-test-<crate>` in the family, a triple ending `-android` does the same to `cargo-cross-test-<triple>`, and a
- * bun suite named `test-bun` reads as "tool=test, output=bun". All would drag a test suite into `build`, so the rule
- * is the CLASS, not one namespace.
- */
-export function isTestRunnerTargetName(name: string): boolean {
-  return isTestNamespaceTargetName(name) || name.endsWith('-test') || name.startsWith(CARGO_CROSS_TEST_NAMESPACE);
-}
 
 const nxJsTypescriptPlugin = '@nx/js/typescript';
 const smoothBricksNxPlugin = '@smoothbricks/nx-plugin';
@@ -292,13 +247,6 @@ export function applyWorkspaceConfigPolicy(root: string): boolean {
   }
   return changed;
 }
-
-/**
- * The exact inputs an `nx:noop` aggregate takes: none of its project's files and no external dependencies.
- * Spreading `"..."` on an `nx:noop` entry leaks `default` / `^production` / all external dependencies onto an
- * aggregate that runs nothing.
- */
-export const NOOP_TARGET_INPUTS = [{ externalDependencies: [] }] as const;
 
 function isNoopFilterEntry(entry: Record<string, unknown>): boolean {
   const filter = recordProperty(entry, 'filter');

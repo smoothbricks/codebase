@@ -34,12 +34,7 @@ export function ran(status: TaskStatus): boolean {
   }
 }
 
-/**
- * The metadata the plugin puts on every target it infers that builds, checks or tests into a Cargo
- * target directory. Only an executed task carrying it starts a retention pass: a fetch, a lint of
- * another language or a cache-restored replay wrote nothing there.
- */
-export const CARGO_PRODUCER_METADATA = { cargoProducer: true } as const;
+export { CARGO_PRODUCER_METADATA } from './model.js';
 
 /**
  * Whether the run's environment is an mbx project's canonical one, which names the shared store beside mbx-managed

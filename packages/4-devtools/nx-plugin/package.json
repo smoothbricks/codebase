@@ -13,6 +13,20 @@
       "import": "./loader.js",
       "default": "./loader.js"
     },
+    "./model": {
+      "scriptc": "./src/model.ts",
+      "types": "./dist/model.d.ts",
+      "development": "./src/model.ts",
+      "import": "./dist/model.js",
+      "default": "./dist/model.js"
+    },
+    "./inference": {
+      "scriptc": "./src/inference.ts",
+      "types": "./dist/inference.d.ts",
+      "development": "./src/inference.ts",
+      "import": "./dist/inference.js",
+      "default": "./dist/inference.js"
+    },
     "./version-actions": {
       "types": "./dist/version-actions.d.cts",
       "require": "./dist/version-actions.cjs",

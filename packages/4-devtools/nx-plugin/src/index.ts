@@ -19,7 +19,6 @@ import { AggregateCreateNodesError } from 'nx/src/project-graph/error-types.js';
 import { resolveNxTokensInOptions } from 'nx/src/project-graph/utils/project-configuration/target-merging.js';
 import { parse as parseToml } from 'smol-toml';
 import typia from 'typia';
-import { BOUNDED_TEST_IDLE_TIMEOUT_MS, BOUNDED_TEST_KILL_AFTER_MS } from './bounded-test-policy.js';
 import { refuseOverlappingOutputs } from './build-state-output-policy.js';
 import { builtOutputLockfileDependencies, builtOutputLockfileNodes } from './built-output-packages.js';
 import {
@@ -52,44 +51,83 @@ import {
   parseCargoCrateClosures,
   resolveCargoClosureSource,
 } from './cargo-closure-input.js';
-import { cargoFetchCommand, cargoFetchedInput } from './cargo-fetched-input.js';
-import { CARGO_PRODUCER_METADATA, postTasksExecution as postCargoRetention } from './cargo-retention-hook.js';
+import { postTasksExecution as postCargoRetention } from './cargo-retention-hook.js';
 import { persistIncludeScans } from './cargo-source-hash.js';
 import { readCargoTestGeneratedInputs } from './cargo-test-generated-inputs.js';
 import {
-  CARGO_TOOLCHAIN_NAMED_INPUT,
-  CARGO_TOOLCHAIN_PIN_INPUTS,
-  cargoRuntimeInput,
-  cargoToolchainInputs,
-} from './cargo-toolchain-policy.js';
-import {
   attributeCargoWorkspacePackages,
   type AttributedCargoWorkspacePackage,
-  CARGO_TEST_TARGET,
   cargoCrateArchiveSlices,
   type CargoCrossTestTarget,
   type CargoInputsCache,
   cargoPackageTestInputs,
   cargoProducerOutputInputs,
-  cargoTestGroupTargetName,
   createCargoInputsCache,
   exceptionalTestFilter,
-  EXTERNAL_RUST_CRATES_INPUT,
   listCargoCrossTestTargets,
   listCargoWorkspacePackages,
-  NEXTEST_REPO_CONFIG_PATH,
   nextestToolConfigArg,
-  PLUGIN_NEXTEST_CONFIG_PATH,
   requireExternalRustCratesInput,
   type SerialTestGroup,
   serialTestGroups,
 } from './cargo-workspace.js';
 import { compileEnvironment } from './compile-environment.js';
+import { type DependencyManifest, directDependencyManifests } from './dependency-manifests.js';
+import { eslintConfigClosure } from './eslint-config-closure.js';
 import {
-  CARGO_CROSS_LINT_COMMAND,
-  CARGO_CROSS_LINT_TARGET,
+  createEslintSourcesCache,
+  ESLINT_SOURCES_GLOB,
+  eslintSources,
+  type EslintSourcesCache,
+} from './eslint-sources.js';
+import { runsAsCargoLeaf } from './executors/bounded-exec/mbx-pool.js';
+import { closeRunReservations, serveRunReservations } from './executors/bounded-exec/mbx-reservations.js';
+import { closeRunCpuPool, serveRunCpuPool } from './executors/bounded-exec/run-cpu-pool.js';
+import { ffiPathProblem } from './executors/scriptc-native/ffi-paths.js';
+import {
+  applyInferredTaskKindMetadata,
+  bunTestCommandLoadsTtscPreloadFromFs,
+  cargoRuntimeVersionSuffix,
+  cargoTargetDependency,
+  collectPackageHostTsconfigPathsFromFs,
+  discoverGoModuleFromFs,
+  inferBuildAggregateTarget,
+  inferCargoFetchTarget,
+  inferCargoWorkspaceTargets,
+  inferGoTargets,
+  inferHostNativeTargets,
+  inferLintTarget,
+  inferTestNamespaceDefaults,
+  inferTtscPluginHostsTarget,
+  inferTypescriptTargets,
+  isBuildOutputPackageJson,
+  isManagedPackageJsonSource,
+  isOutsideProjectRoot,
+  packageExportsLiveTypeScript,
+  planProjectLintCommands,
+  resolveHostPlatform,
+  sameHostPlatform,
+  scriptcTargetName,
+  ttscPluginHostsCacheDirForCwd,
+  typecheckCommand,
+  typedConfigDirectories,
+  watchCommandFromTestCommand,
+} from './inference.js';
+import { extractOxlintJsonJsPlugins } from './managed-files/oxlint-config.js';
+import { hashVersionlessCrateManifests } from './manifest-hash.js';
+import {
+  BOUNDED_TEST_IDLE_TIMEOUT_MS,
+  BOUNDED_TEST_KILL_AFTER_MS,
+  boundedCommand,
   CARGO_FETCH_TARGET,
-  CARGO_LINT_CLIPPY_COMMAND,
+  CARGO_INPUTS,
+  CARGO_OUTPUT_INPUTS,
+  CARGO_PRODUCER_METADATA,
+  CARGO_PROFILE_FLAG,
+  CARGO_PROFILE_OUTPUT_DIR,
+  CARGO_TOOLCHAIN_NAMED_INPUT,
+  CARGO_TOOLCHAIN_PIN_INPUTS,
+  CARGO_WORKSPACE_PATTERN,
   cargoCrossTestArchiveFile,
   cargoCrossTestArchiveTargetName,
   cargoCrossTestBuildKeyFile,
@@ -97,34 +135,63 @@ import {
   cargoCrossTestCrateArchiveTargetName,
   cargoCrossTestCrateTargetName,
   cargoCrossTestTargetName,
+  cargoFetchedInput,
   cargoFrozen,
-  goCrossTestBuildTargetName,
+  type CargoPackageReadPlan,
+  type CargoProfile,
+  cargoRuntimeInput,
+  type CargoSerialGroupReadPlan,
+  type CargoTestReadSpec,
+  cargoToolchainInputs,
+  type CargoWorkspaceReadPlan,
+  DEPLOY_BUILD_TARGET,
+  DEPLOY_TARGET,
+  ESLINT_CONFIG_FILES,
+  ESLINT_TYPED_CONFIG_FILES,
+  EXECUTABLE_PLATFORM_DIRECTORY,
+  EXTERNAL_RUST_CRATES_INPUT,
+  GO_TOOLCHAIN_NAMED_INPUT,
+  goToolchainInputs,
+  isBuildOutputTargetName,
+  type LintSubConfigFacts,
+  LINUX_GLIBC_FLOOR,
+  LOCAL_TYPED_LINTER_ENTRY,
+  NAPI_TARGET_CONVENTIONS,
+  type NapiPlatform,
+  NEXTEST_REPO_CONFIG_PATH,
+  OXLINT_CONFIG_FILES,
+  type PackageExportsValue,
+  type PlannedLintCommands,
+  PLUGIN_NEXTEST_CONFIG_PATH,
+  PLUGIN_PACKAGE,
+  RELEASE_CONFIGURATION,
+  RELEASE_REWRITTEN_WORKSPACE_INPUTS,
+  ROOT_LOCKFILE_EXCLUSIONS,
   runsFrozenCargo,
-} from './cross-check-policy.js';
-import { type DependencyManifest, directDependencyManifests } from './dependency-manifests.js';
-import { eslintConfigClosure } from './eslint-config-closure.js';
-import type { EslintFileSet } from './eslint-file-set.js';
-import {
-  createEslintSourcesCache,
-  ESLINT_SOURCES_GLOB,
-  eslintSources,
-  type EslintSourcesCache,
-} from './eslint-sources.js';
-import {
-  ALL_VERDICTS_EXECUTOR,
-  type AllVerdictsOptions,
-  ESLINT_SOURCES_TOKEN,
-  TIDY_SOURCES_TOKEN,
-} from './executors/all-verdicts/schema.js';
-import { runsAsCargoLeaf } from './executors/bounded-exec/mbx-pool.js';
-import { closeRunReservations, serveRunReservations } from './executors/bounded-exec/mbx-reservations.js';
-import { closeRunCpuPool, serveRunCpuPool } from './executors/bounded-exec/run-cpu-pool.js';
-import { boundedCommand } from './executors/bounded-exec/schema.js';
-import { ffiPathProblem } from './executors/scriptc-native/ffi-paths.js';
-import type { ScriptcNativeFfi } from './executors/scriptc-native/schema.js';
-import { GO_TOOLCHAIN_NAMED_INPUT, goToolchainInputs } from './go-toolchain-policy.js';
-import { extractOxlintJsonJsPlugins } from './managed-files/oxlint-config.js';
-import { hashVersionlessCrateManifests } from './manifest-hash.js';
+  runtimeInput,
+  SCRIPTC_PLATFORMS,
+  type ScriptcNativeFfi,
+  scriptcVersionInput,
+  shellWord,
+  TIDY_CONFIG_FILES,
+  type TidyLintMode,
+  TYPECHECK_COMPILER_INPUT,
+  TYPECHECK_COMPILER_NAMED_INPUT,
+  type TypecheckCommandPlan,
+  TYPESCRIPT_EMIT_EXECUTOR,
+  TYPESCRIPT_PATCH_INPUTS,
+  UNRESOLVED_CARGO_LOCK_INPUT,
+  VERSIONLESS_CRATE_DIGEST_PREFIX,
+  VERSIONLESS_CRATE_EXCLUSION,
+  VERSIONLESS_DEFAULT_INPUT,
+  VERSIONLESS_PACKAGE_INPUTS,
+  VERSIONLESS_PRODUCTION_INPUT,
+  WORKSPACE_TSCONFIG_BASE_INPUT,
+  type WorkspaceFs,
+  WRANGLER_CONFIG_FILES,
+  WRANGLER_DEPLOY_EXECUTOR,
+  WRANGLER_DEPLOY_INPUTS,
+} from './model.js';
 import {
   type CargoTestPiece,
   cargoTestPieces,
@@ -137,8 +204,7 @@ import {
   preTasksExecution as preProducerReceipts,
   type ProducerReceiptsOptions,
 } from './producer-receipts.js';
-import { runtimeInput, scriptcVersionInput, shellWord } from './runtime-input.js';
-import { inferredTaskKind, refuseBuildTestDependencies } from './task-graph-policy.js';
+import { refuseBuildTestDependencies } from './task-graph-policy.js';
 import { postTasksExecution as postTaskResults, preTasksExecution as preTaskResults } from './task-results.js';
 import { refuseForwardedTestArguments } from './test-arguments-policy.js';
 import {
@@ -157,87 +223,21 @@ import {
   resolveNativeTools,
 } from './tool-bins.js';
 import { typecheckRoute } from './typecheck-route.js';
-import {
-  isBuildOutputTargetName,
-  isTestNamespaceTargetName,
-  isTestRunnerTargetName,
-  RELEASE_CONFIGURATION,
-} from './workspace-config-policy.js';
 import { globIndexedFiles } from './workspace-index.js';
-import { ESLINT_CONFIG_FILES, OXLINT_CONFIG_FILES } from './workspace-manifest.js';
 
-/** Makes a version live and proves it answers; never cached. */
-export const DEPLOY_TARGET = 'deploy';
-/** The purely file-derived half a deploy needs built first; cached. */
-export const DEPLOY_BUILD_TARGET = 'deploy-build';
+export { DEPLOY_BUILD_TARGET, DEPLOY_TARGET };
 
-/** The workspace-wide manifest a release rewrites: the version of every member. */
-const RELEASE_REWRITTEN_WORKSPACE_INPUTS = ['{workspaceRoot}/package.json'];
-/** Installed patch bytes and pins affect the compiler; Markdown explains them but is not loaded. */
-const TYPESCRIPT_PATCH_INPUTS = ['{workspaceRoot}/patches/**/*', '!{workspaceRoot}/patches/**/*.md'];
-/**
- * The workspace's own base config, hashed for every TypeScript task whether or
- * not this project's chain reaches it: it is where a workspace puts the options
- * it means to apply to everything, and a project with no TypeScript config of
- * its own has no chain to reach it with.
- */
-const WORKSPACE_TSCONFIG_BASE_INPUT = '{workspaceRoot}/tsconfig.base.json';
-
-/**
- * The one pinned native TypeScript compiler `devenv.smoo.nix` builds for typecheck, emit, and the ttsc plugin hosts.
- * Inferred `typecheck` and `typecheck-tests` run it directly unless a direct dependency declares a dialect
- * (typecheck-route.ts), in which case they run `ttsc`; `tsc-js`, every `scriptc-*` target, and explicit plugin-host
- * builds also run `ttsc` over that same compiler (`TTSC_TSGO_BINARY`) and its source (`TTSC_TSGO_SOURCE`).
- *
- * Keyed as an environment value on this store path, which carries the revision, so a compiler bump re-keys every
- * consumer. The compiler's source (`TTSC_TSGO_SOURCE`) needs no second input: it comes from the same derivation as the
- * binary, so this one store path moves with both. The direct typecheck command refuses an unset variable: falling back
- * would check with another compiler under the same key.
- */
-const TYPECHECK_COMPILER_ENV = 'SMOO_TYPECHECK_TSC';
-const TYPECHECK_COMPILER_INPUT = { env: TYPECHECK_COMPILER_ENV };
-/**
- * The named input a project defines as the compiler identity of its inferred `typecheck`: {@link TYPECHECK_COMPILER_INPUT}
- * whenever that target keeps the inferred command (direct or ttsc-routed, since both run the same pinned compiler), and
- * undefined where no `typecheck` is inferred, where it is the noop that delegates to `tsc-js`, or where a declared
- * `typecheck` replaces the command. A workspace whose
- * `targetDefaults.typecheck` replaces the inferred inputs names it and defines the fallback empty in `nx.json` for the
- * rest. Inferred targets (`tsc-js`, `scriptc-*`, `typecheck`, `typecheck-tests`) embed {@link TYPECHECK_COMPILER_INPUT}
- * directly rather than referencing this named input, so an empty workspace fallback or a custom `typecheck` can never
- * silently drop the compiler key on `tsc-js` or `scriptc-*`.
- */
-const TYPECHECK_COMPILER_NAMED_INPUT = 'typecheckCompiler';
-function typecheckCommand(args: string): string {
-  return `"\${${TYPECHECK_COMPILER_ENV}:?is unset, enter the devenv shell (devenv.smoo.nix builds the typecheck compiler)}" ${args}`;
-}
-
-/**
- * The Bun the inferred `lint` runs as `bun lint`: the managed Bun devenv.smoo.nix pins for every repository, which is
- * the shell's own `bun` unless a repository builds its runtime Bun itself. A repository's runtime Bun therefore never
- * decides whether or how it lints, and the pin keys every lint by its store path. The command refuses an unset
- * variable: falling back to PATH would lint with another Bun under the same key.
- */
-const LINT_BUN_ENV = 'SMOO_LINT_BUN';
-const LINT_BUN_INPUT = { env: LINT_BUN_ENV };
-function lintBunCommand(args: string): string {
-  return `"\${${LINT_BUN_ENV}:?is unset, enter the devenv shell (devenv.smoo.nix fetches the lint Bun)}" ${args}`;
-}
-
-/**
- * The pinned tidy binary devenv.smoo.nix fetches for formatting verification in inferred `lint`, keyed by store path.
- * Refuses an unset variable so a missing shell never silently falls back to macOS's HTML `/usr/bin/tidy`.
- */
-const TIDY_ENV = 'SMOO_TIDY';
-const TIDY_INPUT = { env: TIDY_ENV };
-function tidyCommand(args: string): string {
-  return `"\${${TIDY_ENV}:?is unset, enter the devenv shell (devenv.smoo.nix fetches tidy)}" ${args}`;
-}
-
-/** How one project's typecheck targets run: their command, the compiler input they hash, and what they wait for. */
-interface TypecheckTargets {
-  readonly command: (args: string) => string;
-  readonly inputs: readonly NonNullable<TargetConfiguration['inputs']>[number][];
-  readonly dependsOn: readonly string[];
+function nodeWorkspaceFs(workspaceRoot: string): WorkspaceFs {
+  return {
+    exists: (workspaceRelPath) => existsSync(resolve(workspaceRoot, workspaceRelPath)),
+    readText: (workspaceRelPath) => readFileSync(resolve(workspaceRoot, workspaceRelPath), 'utf8'),
+    readdir: (workspaceRelPath) =>
+      readdirSync(resolve(workspaceRoot, workspaceRelPath), { withFileTypes: true }).map((entry) => ({
+        name: entry.name,
+        isDirectory: entry.isDirectory(),
+        isFile: entry.isFile(),
+      })),
+  };
 }
 
 /**
@@ -246,7 +246,7 @@ interface TypecheckTargets {
  * package names to prepare the plugin binaries `ttsc` loads. Every other project runs `SMOO_TYPECHECK_TSC` directly.
  * Both routes execute the same pinned native compiler (`devenv.smoo.nix`), so both carry {@link TYPECHECK_COMPILER_INPUT}.
  */
-function typecheckTargets(manifests: readonly DependencyManifest[]): TypecheckTargets {
+function typecheckTargets(manifests: readonly DependencyManifest[]): TypecheckCommandPlan {
   const route = typecheckRoute(manifests);
   return route.declaredBy.length === 0
     ? { command: typecheckCommand, inputs: [TYPECHECK_COMPILER_INPUT], dependsOn: [] }
@@ -517,89 +517,11 @@ function configChainInput(ancestor: ConfigAncestor, fromConfigPath: string, work
   return null;
 }
 
-/**
- * A project's own manifest, hashed without the version a release rewrites.
- *
- * ONLY targets that read source may exclude the raw file. A target that
- * produces a shipped artifact keeps hashing it: Rust embeds its version at
- * compile time through `env!("CARGO_PKG_VERSION")`, so a version-insensitive
- * build hash lets a post-bump `build` hit a pre-bump artifact and ship a
- * binary that reports the previous version. `tsc-js`, `build`, `pack` and
- * every cargo target are therefore left alone.
- */
-const VERSIONLESS_PACKAGE_INPUTS = [
-  '!{projectRoot}/package.json',
-  { json: '{projectRoot}/package.json', excludeFields: ['version'] },
-];
-
-/**
- * The root project owns the lockfiles, so its `default` fileset holds each
- * whole, and a check keyed on it re-ran on every dependency change anywhere in
- * the workspace. Its checks name what the lockfiles decide for it instead: the
- * root manifest's bun lock-scope node and, for a root Cargo workspace, the
- * Cargo nodes of its targets. No other project's fileset ever held them.
- */
-const ROOT_LOCKFILE_EXCLUSIONS = ['!{projectRoot}/bun.lock', '!{projectRoot}/bun.lockb', '!{projectRoot}/Cargo.lock'];
-/**
- * Crate manifests, for the projects that have any.
- *
- * TOML has no `json` input, so this is the one manifest kind the plugin
- * hashes itself — in this process, over bytes it is already reading, during
- * the graph construction that needs the answer.
- *
- * The digest reaches the hash as a literal, with no command behind it. Nx
- * hashes a project's `namedInputs` DEFINITIONS into that project's
- * configuration hash, and that hash is part of every task in the project and
- * of every task that depends on the project — which is exactly the reach the
- * transitive half needs. So the digest is written as an input path that
- * matches no file and is only ever read as a string. It is a positive
- * pattern, never an exclusion: a pattern that matched something unexpected
- * could then only ADD to the hash, never quietly remove a real manifest from
- * it.
- */
-const VERSIONLESS_CRATE_EXCLUSION = '!{projectRoot}/**/Cargo.toml';
-const VERSIONLESS_CRATE_DIGEST_PREFIX = '{projectRoot}/.versionless-crate-manifests/';
-
-/** Plugin-owned named inputs: a project's `production`/`default` with the manifest versions ignored. */
-const VERSIONLESS_PRODUCTION_INPUT = 'versionlessProduction';
-const VERSIONLESS_DEFAULT_INPUT = 'versionlessDefault';
 /** `json` inputs with `excludeFields` are Nx 23.2; an older hasher rejects the entry outright. */
 const JSON_INPUT_MINIMUM_NX = [23, 2] as const;
 
-const TIDY_CONFIG_FILES = ['tidy.json', 'tidy.jsonc', 'tidy.toml'];
-/**
- * A config neither `bun lint` nor ESLint's lookup reaches, for the rules only ESLint can run: `bun lint` hands a
- * JavaScript rule no TypeScript program, so a type-directed custom rule is configured here and ESLint is passed the
- * file with `-c`.
- */
-const ESLINT_TYPED_CONFIG_FILES = [
-  'eslint.typed.config.js',
-  'eslint.typed.config.mjs',
-  'eslint.typed.config.cjs',
-  'eslint.typed.config.ts',
-  'eslint.typed.config.mts',
-  'eslint.typed.config.cts',
-];
-
-/** A typed ESLint config and what it loads: the keys of the one ESLint pass that runs it. */
-interface TypedEslintConfig {
-  /** The config file, workspace-relative. */
-  readonly config: string;
-  /** The workspace modules it loads, transitively, workspace-relative and sorted; the config excluded. */
-  readonly imports: readonly string[];
-  /** The lock scopes of the installed packages those modules load by name, each where its module loads it; sorted. */
-  readonly scopes: readonly string[];
-}
-
-/** An Oxlint config and what it loads (when TypeScript): the keys of the Oxlint pass that runs it. */
-interface OxlintConfig {
-  /** The config file, workspace-relative. */
-  readonly config: string;
-  /** The workspace modules it loads, transitively, workspace-relative and sorted; the config excluded. */
-  readonly imports: readonly string[];
-  /** The lock scopes of the installed packages those modules load by name, each where its module loads it; sorted. */
-  readonly scopes: readonly string[];
-}
+type TypedEslintConfig = LintSubConfigFacts;
+type OxlintConfig = LintSubConfigFacts;
 
 /** What the lint reads in this workspace and what its configuration loads. */
 interface EslintWorkspace {
@@ -624,8 +546,6 @@ interface EslintWorkspace {
   /** Pre-bucketed `src/` file index and memoized TypeScript config host shared across this pass. */
   readonly sourcesCache: EslintSourcesCache;
 }
-
-const LOCAL_TYPED_LINTER_ENTRY = 'packages/4-devtools/cli/src/lint/cli-entry.ts';
 
 interface RootCliManifest {
   readonly dependencies?: Readonly<Record<string, string>>;
@@ -779,15 +699,6 @@ function oxlintJsonConfigClosure(workspaceRoot: string, config: string, director
   };
 }
 
-/** `projectRoot`, then each directory above it up to the workspace root (`.`): where a typed config of it can be. */
-function typedConfigDirectories(projectRoot: string): string[] {
-  const directories: string[] = [];
-  for (let directory = posix.normalize(projectRoot); ; directory = posix.dirname(directory)) {
-    directories.push(directory);
-    if (directory === '.') return directories;
-  }
-}
-
 /** Nearest existing `tsconfig.json` at or above `directory` in `eslint.indexed`, or `null` when none exists. */
 function nearestTsconfig(directory: string, eslint: EslintWorkspace): string | null {
   const normalized = posix.normalize(directory);
@@ -801,13 +712,6 @@ function nearestTsconfig(directory: string, eslint: EslintWorkspace): string | n
       : nearestTsconfig(posix.dirname(normalized), eslint);
   eslint.nearestTsconfigs.set(normalized, resolved);
   return resolved;
-}
-
-/** True when workspace-relative `path` lies outside `projectRoot` (so the project's own default input does not key it). */
-function isOutsideProjectRoot(path: string, projectRoot: string): boolean {
-  const root = posix.normalize(projectRoot);
-  if (root === '.') return false;
-  return path !== root && !path.startsWith(`${root}/`);
 }
 
 /**
@@ -846,8 +750,6 @@ function lintTsconfigInputs(
   return [...sortedCandidates, ...chainInputs];
 }
 
-type TidyLintMode = 'none' | 'token' | 'project';
-
 function resolveTidyLintMode(workspaceRoot: string): TidyLintMode {
   if (!TIDY_CONFIG_FILES.some((name) => existsSync(join(workspaceRoot, name)))) return 'none';
   return readTidyHookPatterns(workspaceRoot) !== null ? 'token' : 'project';
@@ -859,182 +761,35 @@ function projectLintCommands(
   eslint: EslintWorkspace | null,
   tidyMode: TidyLintMode,
   parsedTsconfigs: Map<string, unknown>,
-): {
-  commands: string[];
-  inputs: string[];
-  tsconfigInputs: string[];
-  eslintFileSet: EslintFileSet | null;
-  typed: TypedEslintConfig | null;
-  oxlint: OxlintConfig | null;
-  hasLintSources: boolean;
-  runsTidy: boolean;
-  usesTidyToken: boolean;
-} {
-  const commands: string[] = [];
-  const inputs: string[] = [];
-  let tsconfigInputs: string[] = [];
-  let eslintFileSet: EslintFileSet | null = null;
-  let typed: TypedEslintConfig | null = null;
-  let oxlint: OxlintConfig | null = null;
-  let hasLintSources = false;
-  let runsTidy = false;
-  let usesTidyToken = false;
-  const quote = (path: string) => `'${path.replaceAll("'", "'\"'\"'")}'`;
-  if (tidyMode !== 'none') {
-    runsTidy = true;
-    if (tidyMode === 'token') {
-      usesTidyToken = true;
-      commands.push(tidyCommand(`check --skip-unknown ${TIDY_SOURCES_TOKEN}`));
-    } else {
-      commands.push(tidyCommand(`check --skip-unknown ${quote(projectRoot)}`));
-    }
-  }
-  if (eslint !== null) {
-    const sources = eslintSources(workspaceRoot, projectRoot, eslint.sources, eslint.sourcesCache);
-    inputs.push(...sources.inputs);
-    // The commands name no file: a graph the daemon serves past a deletion or an addition would hand the linter a
-    // pattern no file matches, or leave a new file unlinted. The all-verdicts executor resolves the token when it runs,
-    // and the list beside the command is the file set this graph resolved, for the inspectors that read it.
-    if (sources.files.length > 0) {
-      hasLintSources = true;
-      if (eslint.hasEslintConfig) {
-        // Legacy workspace ESLint path (`eslint.config.*`).
-        eslintFileSet = {
-          command: lintBunCommand(`lint --no-script --type-aware --no-warn-ignored -f stylish ${ESLINT_SOURCES_TOKEN}`),
-          files: sources.files,
-        };
-        commands.push(eslintFileSet.command);
-        tsconfigInputs = lintTsconfigInputs(eslintFileSet.files, projectRoot, workspaceRoot, eslint, parsedTsconfigs);
-        typed = nearestTypedConfig(workspaceRoot, projectRoot, eslint);
-        if (typed !== null) {
-          commands.push(
-            `eslint --no-config-lookup --no-warn-ignored -c ${quote(typed.config)} ${ESLINT_SOURCES_TOKEN}`,
-          );
-        }
-      } else if (eslint.nativeTypedLinter !== null) {
-        // Native TypeScript Compiler API typed-AST lint pass (retires ESLint + eslint-stdout).
-        const nativeCommand =
-          eslint.nativeTypedLinter === 'local-entry'
-            ? `bun ${LOCAL_TYPED_LINTER_ENTRY} --strict-boundaries ${ESLINT_SOURCES_TOKEN}`
-            : `smoo lint --strict-boundaries ${ESLINT_SOURCES_TOKEN}`;
-        eslintFileSet = {
-          command: nativeCommand,
-          files: sources.files,
-        };
-        commands.push(eslintFileSet.command);
-        tsconfigInputs = lintTsconfigInputs(eslintFileSet.files, projectRoot, workspaceRoot, eslint, parsedTsconfigs);
-      }
-      oxlint = nearestOxlintConfig(workspaceRoot, projectRoot, eslint);
-      if (oxlint !== null) {
-        const command = eslint.hasEslintConfig
-          ? `oxlint -A all -A nursery -c ${quote(oxlint.config)} ${ESLINT_SOURCES_TOKEN}`
-          : `oxlint -c ${quote(oxlint.config)} ${ESLINT_SOURCES_TOKEN}`;
-        commands.push(command);
-        if (eslintFileSet === null) {
-          eslintFileSet = {
-            command,
-            files: sources.files,
-          };
-        }
-      }
-    }
-  }
-  return { commands, inputs, tsconfigInputs, eslintFileSet, typed, oxlint, hasLintSources, runsTidy, usesTidyToken };
+): PlannedLintCommands {
+  const sources =
+    eslint === null
+      ? { files: [], inputs: [] }
+      : eslintSources(workspaceRoot, projectRoot, eslint.sources, eslint.sourcesCache);
+  const hasEslintConfig = eslint?.hasEslintConfig === true;
+  const nativeTypedLinter = eslint?.nativeTypedLinter ?? null;
+  const tsconfigInputs =
+    eslint !== null && sources.files.length > 0 && (hasEslintConfig || nativeTypedLinter !== null)
+      ? lintTsconfigInputs(sources.files, projectRoot, workspaceRoot, eslint, parsedTsconfigs)
+      : [];
+  const typedConfig =
+    eslint !== null && sources.files.length > 0 && hasEslintConfig
+      ? nearestTypedConfig(workspaceRoot, projectRoot, eslint)
+      : null;
+  const oxlintConfig =
+    eslint !== null && sources.files.length > 0 ? nearestOxlintConfig(workspaceRoot, projectRoot, eslint) : null;
+  return planProjectLintCommands({
+    projectRoot,
+    tidyMode,
+    sourceFiles: sources.files,
+    sourceInputs: sources.inputs,
+    hasEslintConfig,
+    nativeTypedLinter,
+    typedConfig,
+    oxlintConfig,
+    tsconfigInputs,
+  });
 }
-
-type NapiArchitecture = 'arm64' | 'x64';
-type NapiTargetFamily = 'linux' | 'macos';
-
-/** A host's directory under a package's `dist/bin`, as `@smoothbricks/cowshed`'s launcher names it. */
-const EXECUTABLE_PLATFORM_DIRECTORY: Readonly<Record<NapiTargetFamily, Readonly<Record<NapiArchitecture, string>>>> = {
-  linux: { arm64: 'linux-arm64', x64: 'linux-x64' },
-  macos: { arm64: 'darwin-arm64', x64: 'darwin-x64' },
-};
-
-interface NapiPlatform {
-  architecture: NapiArchitecture;
-  targetFamily: NapiTargetFamily;
-}
-
-function napiPlatform(platform: NodeJS.Platform, architecture: string): NapiPlatform | null {
-  const targetFamily = platform === 'darwin' ? 'macos' : platform === 'linux' ? 'linux' : null;
-  const targetArchitecture = architecture === 'arm64' ? 'arm64' : architecture === 'x64' ? 'x64' : null;
-  return targetFamily !== null && targetArchitecture !== null
-    ? { architecture: targetArchitecture, targetFamily }
-    : null;
-}
-
-function sameNapiPlatform(left: NapiPlatform, right: NapiPlatform | null): boolean {
-  return left.architecture === right?.architecture && left.targetFamily === right.targetFamily;
-}
-
-function hostPlatformTargetNames(targetNames: Iterable<string>, hostPlatform: NapiPlatform | null): string[] {
-  if (hostPlatform === null) return [];
-  const suffix = `-${hostPlatform.architecture}-${hostPlatform.targetFamily}`;
-  return [...new Set(targetNames)].filter((name) => name.endsWith(suffix)).sort();
-}
-
-/**
- * The reserved suffixes name targets that EMIT an artifact, and the `build`
- * aggregate is a list of those. Handing Nx the raw `*-<family>` globs let it
- * match on suffix alone, and a test runner collides by construction whenever
- * its name ends in a family: `*-js`, `*-web`, `*-html`, `*-css`, `*-android`,
- * `*-native`, `*-napi`, `*-bun`, `*-wasm`.
- *
- * So the rule is the CLASS, not one namespace: a target that RUNS tests is
- * never a build output, however it is spelled. Expanding the families here
- * rather than delegating to Nx's matcher is what makes that expressible, and
- * `package-target-policy` reads the same two predicates to decide whether a
- * hand-declared aggregate is naming an edge this list already produces.
- */
-function buildOutputTargetNames(targetNames: Iterable<string>): string[] {
-  return [...new Set(targetNames)]
-    .filter((name) => isBuildOutputTargetName(name) && !isTestRunnerTargetName(name))
-    .sort();
-}
-
-//#region smoo!n/rust-output-target-inference
-// Cargo workspace inference: a package.json sitting next to a Cargo.toml that
-// declares [workspace] gets direct cargo-test/test targets, cargo-lint feeding
-// the lint aggregate, mutation (cargo-mutants), and bench. Cargo output families
-// use tool-native metadata: N-API comes from package.json napi metadata; Wasm
-// comes from [package.metadata.smoothbricks.wasm-bindgen] in a crate manifest.
-const CARGO_WORKSPACE_PATTERN = /^\s*\[workspace\]/m;
-//#endregion
-const CARGO_INPUTS = [
-  '{projectRoot}/**/*.rs',
-  '{projectRoot}/**/Cargo.toml',
-  '{projectRoot}/**/.cargo/config.toml',
-  // Shell scripts a `.cargo/config.toml` points at — linker, runner, and rustc wrappers — decide
-  // what the compiler produces as surely as the config naming them does. Tracking the config
-  // without its shims caches an artifact against a toolchain that has since changed. Only `*.sh`
-  // is swept: `scripts/` also holds project tooling that has nothing to do with a cargo build.
-  '{projectRoot}/scripts/*.sh',
-  '!{projectRoot}/**/target/**',
-];
-// A Cargo output is a function of Rust sources and the toolchain, not of the
-// npm package that ships it. `{projectRoot}/package.json` and the lockfile
-// used to be inputs here, and a release bumps exactly those two (the version
-// step runs before the build), so every publish recompiled every native
-// binary on every platform for a change to a version string. What the N-API
-// build really reads is the package's `napi` block (binary name, targets) and
-// the `@napi-rs/cli` it runs; those are hashed as such by napiInputs(). The
-// locked crates are each cached cargo target's lock-scope node (below).
-const CARGO_OUTPUT_INPUTS = CARGO_INPUTS;
-/** The lockfiles of crates no resolved Cargo workspace claims, which have no lock-scope node. */
-const UNRESOLVED_CARGO_LOCK_INPUT = '{projectRoot}/**/Cargo.lock';
-/**
- * The files `cargo-fetch` reads: the manifests and the lock that name the crates, and the Cargo configuration that says
- * where they come from. With the registry's state (cargoFetchedInput) they are its key. Unnamed, Nx plans every file of
- * the project, which for a repository-root project includes its symlinked managed files, and a receipt binds no
- * symlink. That workspace's members belong to other projects, so its globs start at the repository root.
- */
-function cargoFetchInputs(projectRoot: string): string[] {
-  const base = projectRoot === '.' ? '{workspaceRoot}' : '{projectRoot}';
-  return [`${base}/**/Cargo.toml`, `${base}/**/Cargo.lock`, `${base}/**/.cargo/config.toml`, `!${base}/**/target/**`];
-}
-/** A full cargo-mutants sweep's wall-clock backstop: a sweep takes hours, and a hung one must still end. */
-const MUTATION_TIMEOUT_MS = 6 * 60 * 60 * 1000;
 // The toolchain half of a cargo task's identity lives in its own module
 // because `smoo monorepo validate` reads the same entries to refuse a
 // declaration that drops any of them. See cargo-toolchain-policy.ts for why it
@@ -1118,53 +873,6 @@ function napiInputs(
   ];
 }
 
-interface NapiTargetConvention extends NapiPlatform {
-  outputName: string;
-}
-
-const NAPI_TARGET_CONVENTIONS: Readonly<Record<string, NapiTargetConvention>> = {
-  'aarch64-apple-darwin': {
-    architecture: 'arm64',
-    outputName: 'darwin-arm64',
-    targetFamily: 'macos',
-  },
-  'x86_64-apple-darwin': {
-    architecture: 'x64',
-    outputName: 'darwin-x64',
-    targetFamily: 'macos',
-  },
-  'aarch64-unknown-linux-gnu': {
-    architecture: 'arm64',
-    outputName: 'linux-arm64-gnu',
-    targetFamily: 'linux',
-  },
-  'x86_64-unknown-linux-gnu': {
-    architecture: 'x64',
-    outputName: 'linux-x64-gnu',
-    targetFamily: 'linux',
-  },
-};
-
-/**
- * The glibc symbol-version floor every Linux N-API addon links against.
- * cargo-zigbuild reads it from the target triple's suffix
- * (`x86_64-unknown-linux-gnu.2.17`) and links zig's stubs for exactly that
- * glibc, so the floor is this literal on every host rather than whatever glibc
- * the build machine carries. 2.17 is below Node ≥ 18's own 2.28 floor.
- */
-const LINUX_GLIBC_FLOOR = '2.17';
-
-/**
- * Cargo's two profiles. A build target's default options compile `dev`, the
- * profile every local build, test and gate shares, so one `target/` holds one
- * set of units; RELEASE_CONFIGURATION compiles `release` for what ships.
- */
-type CargoProfile = 'dev' | 'release';
-
-const CARGO_PROFILE_FLAG: Readonly<Record<CargoProfile, string>> = { dev: '', release: ' --release' };
-/** The directory under `target/<triple>/` each profile writes. */
-const CARGO_PROFILE_OUTPUT_DIR: Readonly<Record<CargoProfile, string>> = { dev: 'debug', release: 'release' };
-
 /**
  * Where a build that ships writes, per profile. Two directories, never one: Nx restores a task's outputs as a tree, so
  * a dev and a release build that share a path replace each other's restore and neither is a cache hit again. A release
@@ -1233,7 +941,7 @@ function createCargoWasmTarget(
     dependsOn: ['^build'],
     inputs: repoRooted
       ? [CARGO_CLOSURE_INPUT, '{workspaceRoot}/scripts/*.sh', '{projectRoot}/scripts/*.sh']
-      : CARGO_OUTPUT_INPUTS,
+      : [...CARGO_OUTPUT_INPUTS],
     outputs: [`{projectRoot}/${OUTPUT_DIR_OPTION}/`],
     options: {
       command: buildCommand('dev'),
@@ -1513,21 +1221,6 @@ async function createCargoCrossTestTargets(
   return out;
 }
 
-function createCargoTestTarget(projectRoot: string): TargetConfiguration {
-  return {
-    executor: '@smoothbricks/nx-plugin:bounded-exec',
-    metadata: CARGO_PRODUCER_METADATA,
-    cache: true,
-    inputs: CARGO_INPUTS,
-    options: {
-      command: cargoFrozen('test --workspace'),
-      cwd: projectRoot,
-      idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
-      killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
-    },
-  };
-}
-
 const PLUGIN_NEXTEST_CONFIG = fileURLToPath(new URL('../nextest.toml', import.meta.url));
 /**
  * The nextest run-wrapper a serial group names to bound each test's code time.
@@ -1535,7 +1228,6 @@ const PLUGIN_NEXTEST_CONFIG = fileURLToPath(new URL('../nextest.toml', import.me
  */
 const PLUGIN_NEXTEST_CODE_BOUND = fileURLToPath(new URL('../src/nextest-code-bound.ts', import.meta.url));
 
-const PLUGIN_PACKAGE = '@smoothbricks/nx-plugin';
 /**
  * Whether this plugin's code was loaded from an installed npm package: a path
  * through `node_modules`. Not enough alone to name it as an
@@ -1796,26 +1488,13 @@ function createNodesHandler(hostPlatform: NapiPlatform | null): CreateNodesHandl
 }
 
 export function createNodesV2ForPlatform(platform: NodeJS.Platform, architecture: string): CreateNodesV2 {
-  return ['**/package.json', createNodesHandler(napiPlatform(platform, architecture))];
+  return ['**/package.json', createNodesHandler(resolveHostPlatform(platform, architecture))];
 }
 
 export const createNodesV2: CreateNodesV2 = [
   '**/package.json',
-  (...args) => createNodesHandler(napiPlatform(process.platform, process.arch))(...args),
+  (...args) => createNodesHandler(resolveHostPlatform(process.platform, process.arch))(...args),
 ];
-
-function isManagedPackageJsonSource(packageJsonPath: string): boolean {
-  const normalized = packageJsonPath.replaceAll('\\', '/');
-  return normalized.includes('/managed/raw/') || normalized.includes('/managed/templates/');
-}
-
-/** Directories only builds write into; a package.json found under one is an output. */
-const BUILD_OUTPUT_SEGMENTS = ['/node_modules/', '/dist/', '/target/', '/.cache/', '/.nx/'];
-
-function isBuildOutputPackageJson(packageJsonPath: string): boolean {
-  const normalized = `/${packageJsonPath.replaceAll('\\', '/')}`;
-  return BUILD_OUTPUT_SEGMENTS.some((segment) => normalized.includes(segment));
-}
 
 /**
  * Nx accepts one pre/post task-hook pair per plugin. Two independent observers share it: the controller's task-results
@@ -1960,17 +1639,6 @@ export function scriptcBinModules(
 }
 
 /**
- * Every platform a scriptc package ships an executable for, with the triple `SCRIPTC_TARGET` names for it. Linux
- * executables are static musl, as cowshed's CLI is, so one file runs on every distribution.
- */
-const SCRIPTC_PLATFORMS: readonly (NapiPlatform & { readonly triple: string })[] = [
-  { architecture: 'arm64', targetFamily: 'macos', triple: 'aarch64-macos' },
-  { architecture: 'x64', targetFamily: 'macos', triple: 'x86_64-macos' },
-  { architecture: 'arm64', targetFamily: 'linux', triple: 'aarch64-linux-musl' },
-  { architecture: 'x64', targetFamily: 'linux', triple: 'x86_64-linux-musl' },
-];
-
-/**
  * `package.json#scriptc.ffi`: the C a package's executables call through scriptc's FFI, which every platform run stages
  * beside the emitted JavaScript and builds for its triple. Absent for a package that calls no C.
  */
@@ -2024,11 +1692,6 @@ function scriptcFfiInputs(ffi: ScriptcNativeFfi | undefined): string[] {
   return ffi === undefined
     ? []
     : [ffi.manifest, ...Object.keys(ffi.declarations), ...ffi.sources].map((path) => `{projectRoot}/${path}`);
-}
-
-/** The scriptc target writing `platform`'s executables; its suffix is the platform family the publish legs select. */
-function scriptcTargetName(platform: NapiPlatform): string {
-  return `scriptc-${platform.architecture}-${platform.targetFamily}`;
 }
 
 /**
@@ -2100,50 +1763,6 @@ function scriptcPlatformTargets(
   }
   return targets;
 }
-
-/**
- * The deployment manifests wrangler itself looks for, in its own precedence
- * order. Finding one is HALF the detection: a published library ships one to
- * document a Durable Object binding for its consumers, and that manifest is
- * structurally indistinguishable from a deployable worker's — same `name`,
- * `main` and `compatibility_date`. So presence alone cannot mean deployable,
- * and the other half is `private: true` below.
- *
- * Deploy POLICY is deliberately NOT read from the manifest. `smoo.wrangler.stages`
- * belongs to the CLI, which reads it to decide which secrets a stage requires; a
- * second copy in the graph would disagree the first time a stage was added. And
- * which stages CI actually runs is the four-way tag vocabulary in the CLI's
- * `deploy-tags.ts` — every stage, staging only, excluded, production-on-push —
- * that a flag here could express exactly one of. So a private wrangler project
- * gets the target, and the tags alone decide what CI deploys.
- *
- * A worker deployed by some other mechanism declares its own `options.command`,
- * which replaces this one; the tag is what CI reads either way.
- */
-const WRANGLER_CONFIG_FILES = ['wrangler.jsonc', 'wrangler.json', 'wrangler.toml'];
-
-/**
- * ONE target that deploys whichever stage it is handed (`--stage`), never a configuration
- * per stage. Pull-request stages are `prN` for unbounded N, so an enumerated
- * `configurations` map cannot describe the surface that actually exists, and a
- * project carrying both spellings would have two ways to say one thing.
- *
- * No `stage-deploy-target` tag either, deliberately: that tag is the repository's
- * statement that CI deploys this project on every stage, and only the repository
- * can make it. A plugin that tagged what it inferred would enrol every private
- * wrangler project in CI deploys by writing the policy it is supposed to read.
- */
-const WRANGLER_DEPLOY_EXECUTOR = '@smoothbricks/nx-plugin:wrangler-deploy';
-
-/**
- * What a deploy uploads: the project's files and its build half's output. Nx keys the
- * `--stage` override with them, so the hash is the artifact and the stage.
- */
-const WRANGLER_DEPLOY_INPUTS: NonNullable<TargetConfiguration['inputs']> = [
-  'default',
-  '^default',
-  { dependentTasksOutputFiles: '**/*', transitive: false },
-];
 
 async function createProjectTargets(
   packageJsonPath: string,
@@ -2324,65 +1943,29 @@ async function createProjectTargets(
   const isDeployableWranglerProject =
     packageJson.private === true && WRANGLER_CONFIG_FILES.some((file) => existsSync(join(absoluteProjectRoot, file)));
 
+  const fs = nodeWorkspaceFs(workspaceRoot);
+  const tsInference = inferTypescriptTargets({
+    projectRoot,
+    hasLibTsconfig,
+    hasTestTsconfig,
+    libOutDir: hasLibTsconfig ? typescriptOutDir(libTsconfigPath, packageJsonPath) : null,
+    binOutputs: hasLibTsconfig ? packageBinOutputs(packageJson, packageJsonPath) : [],
+    hasCargoWasm: cargoWasmConfig !== null,
+    replacesTscJsCommand:
+      hasLibTsconfig && replacesInferredCommand(declaredTargets['tsc-js'], TYPESCRIPT_EMIT_EXECUTOR, 'tsConfig'),
+    selfProduction,
+    selfDefault,
+    dependencyProduction,
+    toolchainInputs,
+    libCheckInputs,
+    testCheckInputs,
+    compileEnvInputs,
+    typecheck,
+    testWatchCommand: hasTestTsconfig ? inferTestWatchCommand(packageJson) : null,
+  });
+  Object.assign(targets, tsInference.targets);
+  validationTargets.push(...tsInference.validationTargets);
   if (hasLibTsconfig) {
-    const libOutDir = typescriptOutDir(libTsconfigPath, packageJsonPath);
-    const executableOutputs = packageBinOutputs(packageJson, packageJsonPath).filter((bin) =>
-      typescriptEmitWrites(libOutDir, bin),
-    );
-    // Dependency packages may publish bundled entries that raw tsc does not produce.
-    // Build every JavaScript output lane before resolving package exports, without pulling
-    // unrelated Wasm, N-API, native, or web outputs onto the compiler critical path.
-    //
-    // One transformer-aware compiler emits JavaScript and declarations.
-    targets['tsc-js'] = {
-      executor: '@smoothbricks/nx-plugin:typescript-emit',
-      cache: true,
-      inputs: [
-        'production',
-        '^production',
-        ...toolchainInputs,
-        TYPECHECK_COMPILER_INPUT,
-        ...compileEnvInputs,
-        '{projectRoot}/tsconfig.lib.json',
-      ],
-      outputs: inferTypescriptOutputs(libOutDir),
-      dependsOn: ['^*-js', ...(cargoWasmConfig ? ['cargo-wasm'] : [])],
-      options: {
-        ...(executableOutputs.length > 0 ? { executableOutputs } : {}),
-        tsConfig: 'tsconfig.lib.json',
-        cwd: projectRoot,
-      },
-    };
-    targets.typecheck = replacesInferredCommand(
-      declaredTargets['tsc-js'],
-      '@smoothbricks/nx-plugin:typescript-emit',
-      'tsConfig',
-    )
-      ? {
-          executor: 'nx:run-commands',
-          cache: true,
-          inputs: [
-            selfProduction,
-            dependencyProduction,
-            ...libCheckInputs,
-            ...typecheck.inputs,
-            '{projectRoot}/tsconfig.lib.json',
-          ],
-          outputs: [],
-          dependsOn: ['^*-js', ...(cargoWasmConfig ? ['cargo-wasm'] : []), ...typecheck.dependsOn],
-          options: {
-            command: typecheck.command('-p tsconfig.lib.json --noEmit'),
-            cwd: projectRoot,
-          },
-        }
-      : {
-          // It runs nothing and reads nothing: tsc-js, which it depends on, checks tsconfig.lib.json and keys what it
-          // reads. A cached target with no inputs at all is hashed over every file under its project root, so it says
-          // so with an empty list.
-          executor: 'nx:noop',
-          inputs: [],
-          dependsOn: ['tsc-js'],
-        };
     Object.assign(
       targets,
       scriptcPlatformTargets(packageJson, packageJsonPath, projectRoot, libTsconfigPath, [
@@ -2391,48 +1974,6 @@ async function createProjectTargets(
         ...compileEnvInputs,
       ]),
     );
-  }
-
-  if (hasTestTsconfig) {
-    targets['typecheck-tests'] = {
-      executor: 'nx:run-commands',
-      cache: true,
-      inputs: [
-        selfDefault,
-        dependencyProduction,
-        ...testCheckInputs,
-        ...typecheck.inputs,
-        '{projectRoot}/tsconfig.test.json',
-      ],
-      dependsOn: ['^*-js', ...(cargoWasmConfig ? ['cargo-wasm'] : []), 'typecheck', ...typecheck.dependsOn],
-      options: {
-        command: typecheck.command('-p tsconfig.test.json --noEmit'),
-        cwd: projectRoot,
-      },
-    };
-    targets['typecheck-tests:watch'] = {
-      executor: 'nx:run-commands',
-      continuous: true,
-      options: {
-        command: typecheck.command('-p tsconfig.test.json --noEmit --watch'),
-        cwd: projectRoot,
-      },
-    };
-    const inferredTestWatchCommand = inferTestWatchCommand(packageJson);
-    if (inferredTestWatchCommand) {
-      targets['test-watch'] = {
-        executor: 'nx:run-commands',
-        continuous: true,
-        dependsOn: ['typecheck-tests'],
-        options: {
-          command: inferredTestWatchCommand,
-          cwd: projectRoot,
-        },
-      };
-    }
-    validationTargets.push('typecheck-tests');
-  } else if (hasLibTsconfig) {
-    validationTargets.push('typecheck');
   }
 
   if (inferCargoWasm && cargoWasmConfig) {
@@ -2460,111 +2001,21 @@ async function createProjectTargets(
     }
   }
 
-  const goModule = discoverGoModule(absoluteProjectRoot);
+  const goModule = discoverGoModuleFromFs(fs, projectRoot);
   if (goModule !== null) {
-    const goCwd = goModule.goDir === '' ? projectRoot : posix.join(projectRoot, goModule.goDir);
-    const goPrefix = goModule.goDir === '' ? '{projectRoot}' : `{projectRoot}/${goModule.goDir}`;
-    const goWorkHelperRel = posix.join(
-      posix.relative(goCwd, '.'),
-      'node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-ttsc-go-work.js',
-    );
-    const prepGoWork = goModule.needsTtscGoWork ? `node ${goWorkHelperRel} . && ` : '';
-    const pluginInstalled = pluginInstalledIn(workspaceRoot);
-    const goInputs: NonNullable<TargetConfiguration['inputs']> = [
-      `${goPrefix}/**/*.go`,
-      ...(goModule.usesCgo ? [`${goPrefix}/**/*.c`, `${goPrefix}/**/*.h`] : []),
-      `${goPrefix}/go.mod`,
-      `${goPrefix}/go.sum`,
-      ...(!goModule.needsTtscGoWork ? [`${goPrefix}/go.work`, `${goPrefix}/go.work.sum`] : []),
-      ...(goModule.referencesNodeModulesTtsc
-        ? [bunLockInput(projectRoot), '{workspaceRoot}/patches/**/*', '!{workspaceRoot}/patches/**/*.md']
-        : []),
-      ...(goModule.needsTtscGoWork
-        ? pluginInstalled
-          ? [{ externalDependencies: [PLUGIN_PACKAGE] }]
-          : [{ dependentTasksOutputFiles: '**/dist/bin/smoo-nx-ttsc-go-work.js', transitive: false as const }]
-        : []),
-      ...goToolchainInputs(),
-    ];
-    targets['go-vet'] = {
-      executor: '@smoothbricks/nx-plugin:bounded-exec',
-      cache: true,
-      inputs: [...goInputs],
-      outputs: [],
-      options: {
-        command: `${prepGoWork}go vet ./...`,
-        cwd: goCwd,
-        timeoutMs: 600000,
-        killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
-      },
-    };
-    validationTargets.push('go-vet');
-    if (goModule.hasGoTests) {
-      targets['go-test'] = {
-        executor: '@smoothbricks/nx-plugin:bounded-exec',
-        cache: true,
-        inputs: [...goInputs],
-        outputs: [],
-        options: {
-          command: `${prepGoWork}go test ./...`,
-          cwd: goCwd,
-          idleTimeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
-          killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
-        },
-      };
-      if ('test' in declaredTargets) {
-        targets.test = {
-          ...targets.test,
-          dependsOn: [...new Set([...(targets.test?.dependsOn ?? []), 'go-test'])],
-        };
-      } else if (typeof packageJson.scripts?.test !== 'string') {
-        targets.test = {
-          executor: 'nx:noop',
-          cache: true,
-          inputs: [{ externalDependencies: [] }],
-          outputs: [],
-          dependsOn: [...new Set([...(targets.test?.dependsOn ?? []), 'go-test'])],
-        };
-      }
-      if (!goModule.usesCgo) {
-        const darwinTriple = 'aarch64-apple-darwin';
-        const goTestBuildHelperRel = posix.join(
-          posix.relative(goCwd, '.'),
-          'node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-go-test-build.js',
-        );
-        const crossOutRel = posix.join(posix.relative(goCwd, projectRoot) || '.', `.cache/go-tests-${darwinTriple}`);
-        targets[goCrossTestBuildTargetName(darwinTriple)] = {
-          executor: '@smoothbricks/nx-plugin:bounded-exec',
-          cache: true,
-          inputs: [
-            ...goInputs,
-            ...(pluginInstalled
-              ? goModule.needsTtscGoWork
-                ? []
-                : [{ externalDependencies: [PLUGIN_PACKAGE] }]
-              : [{ dependentTasksOutputFiles: '**/dist/bin/smoo-nx-go-test-build.js', transitive: false as const }]),
-          ],
-          outputs: [`{projectRoot}/.cache/go-tests-${darwinTriple}`],
-          options: {
-            command: `${prepGoWork}node ${goTestBuildHelperRel} ${crossOutRel} ./...`,
-            cwd: goCwd,
-            env: {
-              GOOS: 'darwin',
-              GOARCH: 'arm64',
-              CGO_ENABLED: '0',
-            },
-            timeoutMs: 600000,
-            killAfterMs: BOUNDED_TEST_KILL_AFTER_MS,
-          },
-          metadata: {
-            ungated: {
-              kind: 'ci',
-              workflow: ['.github', 'workflows', 'ci.yml'].join('/'),
-            },
-          },
-        };
-      }
+    const goInference = inferGoTargets({
+      projectRoot,
+      goModule,
+      pluginInstalled: pluginInstalledIn(workspaceRoot),
+      hasDeclaredTestTarget: 'test' in declaredTargets,
+      hasTestScript: typeof packageJson.scripts?.test === 'string',
+      existingTestDependsOn: targets.test?.dependsOn,
+      bunLockInput: bunLockInput(projectRoot),
+    });
+    for (const [name, config] of Object.entries(goInference.targets)) {
+      targets[name] = name === 'test' && targets.test !== undefined ? { ...targets.test, ...config } : config;
     }
+    validationTargets.push(...goInference.validationTargets);
   }
 
   // Cargo members belong to the deepest containing Nx project. Workspace-wide
@@ -2614,227 +2065,51 @@ async function createProjectTargets(
   // dependsOn base of `^build`/`build` so TypeScript packages that omit dependsOn
   // keep those edges now that targetDefaults.test.dependsOn is forbidden — it
   // replaced inferred cargo-test rather than merging.
-  const ownsCargoWorkspaceTargets = isCargoWorkspaceRoot;
-  if (ownsCargoWorkspaceTargets && cargoWorkspace) {
-    const cargoWorkspaceRoot = cargoWorkspace.projectRoot;
-    const workspaceInputs = [
-      ...new Set(
-        (
-          await Promise.all(
-            cargoWorkspace.packages.map((plan) =>
-              cargoPackageTestInputs({
-                workspaceRoot,
-                absoluteProjectRoot: join(workspaceRoot, cargoWorkspaceRoot),
-                memberDir: plan.package.dir,
-                cache: cargoWorkspace.inputsCache,
-                cargo: cargoWorkspace.closureSource.cargo,
-                sources: cargoWorkspace.closureSource.sources,
-              }),
-            ),
-          )
-        ).flat(),
-      ),
-    ];
-    // Generated crate sources (wire codecs, vocabularies, fixtures) and
-    // compiled-in files are often gitignored and invisible to nx's file
-    // hasher; they reach these targets as the outputs of the targets a
-    // repository adds to `dependsOn`. Hashing those outputs here means a
-    // repository never has to restate `inputs` to add them - and a restated
-    // `inputs` REPLACES this union with the root project's `default`, which
-    // owns no crate file, so the test build then cache-hits against edited
-    // crates while every per-crate test reruns on the stale binary. Only the
-    // outputs under the union's own file sets are hashed
-    // (`cargoProducerOutputInputs`): a compile reads nothing else, and a
-    // producer's TypeScript output outside every crate keys no Rust build.
-    const closureInputs = workspaceInputs.length > 0 ? workspaceInputs : CARGO_INPUTS;
-    const workspaceCargoInputs: TargetConfiguration['inputs'] = [
-      ...closureInputs,
-      ...cargoProducerOutputInputs(closureInputs, cargoWorkspaceRoot),
-    ];
-    // One archive per declared foreign triple, from the same inputs and the
-    // same repository nextest config, whose `archive.include` decides what an
-    // archive CONTAINS: it is the workspace's test binaries for another
-    // machine, so a change that invalidates the host build must invalidate
-    // every cross archive.
-    for (const crossTarget of listCargoCrossTestTargets(join(workspaceRoot, cargoWorkspaceRoot))) {
-      Object.assign(
-        targets,
-        await createCargoCrossTestTargets(
-          workspaceRoot,
-          cargoWorkspace,
-          nextestToolConfigArg(cargoWorkspaceRoot),
-          crossTarget,
-          [...workspaceCargoInputs, `{projectRoot}/${NEXTEST_REPO_CONFIG_PATH}`],
-          pluginInstalledIn(workspaceRoot),
-          projectName,
-          nativeTools?.plugin,
-        ),
-      );
-    }
-    // The root owns each serial runner, whose fixture and key cover the packages its filter can select.
-    for (const group of cargoWorkspace.serialGroups) {
-      const members = serialGroupMembers(cargoWorkspace, group);
-      targets[cargoTestGroupTargetName(group.group)] = cargoTestGroupTarget(
-        cargoWorkspace,
-        await cargoTestRunnerInputs(
-          workspaceRoot,
-          cargoWorkspace,
-          members.map(({ dir }) => dir),
-        ),
-        group,
-        members,
-      );
-    }
-    // Every project's crate pieces. The serial groups' runners are the gate's (`test`, below), so
-    // `cargo-test` is the ordinary suite alone and a run of it never reaches a group's real-image tests.
-    const aggregateDependencies = cargoWorkspace.packages.flatMap((plan) =>
-      plan.pieces.map((piece) =>
-        cargoTargetDependency(projectName, {
-          projectName: plan.package.projectName,
-          targetName: piece.targetName,
-        }),
-      ),
-    );
-    targets[CARGO_TEST_TARGET] =
-      aggregateDependencies.length > 0
-        ? { executor: 'nx:noop', cache: true, outputs: [], dependsOn: aggregateDependencies }
-        : createCargoTestTarget(cargoWorkspaceRoot);
-    // One clippy over the whole workspace. Clippy of a crate is a check build
-    // of its closure; a target dir per crate compiled every shared dependency
-    // once per crate (49 closures, 11 GiB on one repository) and no per-crate
-    // cache hit ever repaid that. The workspace inputs are exactly the union of
-    // every crate's, so the verdict caches on the same key set the test build
-    // does. Non-root packages depend on this target. Its target dir is its own
-    // (CARGO_LINT_CLIPPY_COMMAND, ./cross-check-policy.ts): Cargo flocks one
-    // directory per invocation, and a workspace clippy holding the dev build's
-    // `target/` queued the test build and every dev build behind it.
-    targets['cargo-lint'] = {
-      executor: 'nx:run-commands',
-      metadata: CARGO_PRODUCER_METADATA,
-      cache: true,
-      inputs: workspaceCargoInputs,
-      outputs: [],
-      options: {
-        commands: ['cargo fmt --all --check', CARGO_LINT_CLIPPY_COMMAND],
-        cwd: cargoWorkspaceRoot,
-      },
-    };
-    validationTargets.push('cargo-lint');
-    // The Linux arm of `cargo-lint`, as its own target. Rationale for the name,
-    // the command and the absent cross test leg lives in ./cross-check-policy.ts.
-    //
-    // Inferred rather than declared package-locally: the rule reserving
-    // package-local declaration for output families (`cargo-wasm`, `cargo-napi`)
-    // governs targets that PRODUCE artifacts, where "does this package ship this
-    // artifact" is a packaging decision no crate manifest can answer. This target
-    // emits nothing — clippy type-checks and discards — so it belongs with
-    // cargo-lint and cargo-test on the inferred validation side. Repository-root
-    // workspaces own it once at the root because `--workspace` already checks
-    // every member.
-    //
-    // The discriminator for "has cross-platform Rust" is deliberately the same
-    // `[workspace]` Cargo.toml that already grants cargo-lint, NOT a scan of
-    // sources for `cfg` arms and NOT an opt-in flag. A source scan looks more
-    // precise and is strictly worse: target-specific code arrives through
-    // DEPENDENCIES as well as own source, which no scan of this repo's files can
-    // see, so it would silently skip projects — today's bug in a new costume. An
-    // opt-in flag has the same failure mode by construction. Every Rust project is
-    // in scope because CI compiles every Rust project on Linux; a project that
-    // genuinely cannot cross-compile overrides the target by declaring it with
-    // `executor: nx:noop`, which is a visible edit to its package.json rather
-    // than a silent absence.
-    //
-    // Deliberately NOT pushed to validationTargets: joining the lint aggregate
-    // would make `bun run lint` — and CI's own Linux lint, already native — on a
-    // macOS host demand the zig toolchain that the devenv profile keeps opt-in.
-    targets[CARGO_CROSS_LINT_TARGET] = {
-      executor: 'nx:run-commands',
-      metadata: CARGO_PRODUCER_METADATA,
-      cache: true,
-      inputs: workspaceCargoInputs,
-      outputs: [],
-      options: {
-        command: CARGO_CROSS_LINT_COMMAND,
-        cwd: cargoWorkspaceRoot,
-      },
-    };
-    // Mutation runs are minutes-to-hours and never part of build/lint. Cached on the code and toolchain they mutate
-    // and on cargo-mutants' configuration, with the report as the output: an unchanged tree mutates nothing new.
-    // CI runs these per-PR via `cargo mutants --in-diff` (see mutants.toml docs).
-    // bounded-exec sizes cargo-mutants' own jobserver to its CPU grant (its `cargo-mutants` runner kind), which
-    // otherwise starts one task per core whatever else runs on the host. It reports no test bounded-exec can read as
-    // progress, so its bound is a wall-clock backstop, not a performance budget.
-    targets.mutation = {
-      executor: '@smoothbricks/nx-plugin:bounded-exec',
-      metadata: CARGO_PRODUCER_METADATA,
-      cache: true,
-      inputs: [...workspaceCargoInputs, '{projectRoot}/**/.cargo/mutants.toml'],
-      outputs: [`{workspaceRoot}/${posix.join(cargoWorkspaceRoot, 'mutants.out')}`],
-      options: { command: cargoFrozen('mutants --workspace'), cwd: cargoWorkspaceRoot, timeoutMs: MUTATION_TIMEOUT_MS },
-    };
-    // Cached on the code and toolchain it measures: a rerun with unchanged inputs measures nothing new.
-    targets.bench = {
-      executor: 'nx:run-commands',
-      metadata: CARGO_PRODUCER_METADATA,
-      cache: true,
-      inputs: workspaceCargoInputs,
-      options: { command: cargoFrozen('bench --workspace'), cwd: cargoWorkspaceRoot },
-    };
-  }
-
   if (cargoWorkspace) {
-    const packageTargetNames = await addCargoTestTargets(targets, projectRoot, workspaceRoot, cargoWorkspace);
-    // Serial-group runners belong to the workspace root, outside inferred ordinary tests. Explicit repository
-    // aggregates can reach them; their own inputs decide whether each runner executes or replays from cache.
-    if (!isCargoWorkspaceRoot) {
-      targets[CARGO_TEST_TARGET] = {
-        executor: 'nx:noop',
-        cache: true,
-        outputs: [],
-        dependsOn: packageTargetNames,
-      };
-    }
-    if (!isCargoWorkspaceRoot && cargoPackagePlans.length > 0) {
-      // The workspace root runs clippy for every member; a package owning
-      // crates validates through that one verdict.
-      targets['cargo-lint'] = {
-        executor: 'nx:noop',
-        cache: true,
-        outputs: [],
-        dependsOn: [
-          cargoTargetDependency(projectName, {
-            projectName: cargoWorkspace.rootProjectName,
-            targetName: 'cargo-lint',
-          }),
-        ],
-      };
-      validationTargets.push('cargo-lint');
-    }
-    if (!targets.test && !('test' in declaredTargets) && typeof packageJson.scripts?.test !== 'string') {
-      targets.test = {
-        executor: 'nx:noop',
-        cache: true,
-        // Ordinary tests never infer an edge to a serial group; host aggregates are explicit repository config.
-        dependsOn: [CARGO_TEST_TARGET],
-      };
-    }
-    for (const name of [CARGO_TEST_TARGET, 'test']) {
-      const target = targets[name];
-      if (target?.executor === 'nx:noop') {
-        target.outputs = [];
+    const cargoReadPlan = await buildCargoWorkspaceReadPlan(
+      workspaceRoot,
+      cargoWorkspace,
+      projectRoot,
+      isCargoWorkspaceRoot,
+    );
+    if (isCargoWorkspaceRoot) {
+      for (const crossTarget of listCargoCrossTestTargets(join(workspaceRoot, cargoWorkspace.projectRoot))) {
+        Object.assign(
+          targets,
+          await createCargoCrossTestTargets(
+            workspaceRoot,
+            cargoWorkspace,
+            nextestToolConfigArg(cargoWorkspace.projectRoot),
+            crossTarget,
+            [...cargoReadPlan.workspaceCargoInputs, `{projectRoot}/${NEXTEST_REPO_CONFIG_PATH}`],
+            pluginInstalledIn(workspaceRoot),
+            projectName,
+            nativeTools?.plugin,
+          ),
+        );
       }
     }
+    const cargoInference = inferCargoWorkspaceTargets({
+      projectName,
+      projectRoot,
+      isCargoWorkspaceRoot,
+      readPlan: cargoReadPlan,
+      hasDeclaredTestTarget: 'test' in declaredTargets,
+      hasTestScript: typeof packageJson.scripts?.test === 'string',
+      hasExistingTestTarget: targets.test !== undefined,
+    });
+    Object.assign(targets, cargoInference.targets);
+    validationTargets.push(...cargoInference.validationTargets);
   }
 
-  if (('test' in declaredTargets || typeof packageJson.scripts?.test === 'string') && targets.test === undefined) {
-    targets.test = {
-      dependsOn: ['^build', 'build'],
-    };
-  }
-  for (const name of Object.keys(declaredTargets)) {
-    if (name === 'test' || !isTestNamespaceTargetName(name) || targets[name] !== undefined) continue;
-    targets[name] = { dependsOn: ['^build', 'build'] };
-  }
+  Object.assign(
+    targets,
+    inferTestNamespaceDefaults(
+      Object.keys(declaredTargets),
+      new Set(Object.keys(targets)),
+      typeof packageJson.scripts?.test === 'string',
+    ),
+  );
 
   // Every `cargoFrozen` command needs a registry cache holding the whole locked
   // graph, and offline cargo checks that at RESOLUTION — so a dev-dependency no
@@ -2880,21 +2155,12 @@ async function createProjectTargets(
     frozenCargoManifests.add(cargoWasmConfig.manifestPath);
   }
   if (frozenCargoManifests.size > 0) {
-    targets[CARGO_FETCH_TARGET] = {
-      executor: 'nx:run-commands',
-      // The download lands in CARGO_HOME, outside the workspace, so nothing is
-      // a workspace output; the registry's state reaches the key instead
-      // (cargoFetchedInput), and a hit never stands for a crate it lacks.
-      cache: true,
-      inputs: [...cargoFetchInputs(projectRoot), cargoFetchedInput(projectRoot, [...frozenCargoManifests].sort())],
-      outputs: [],
-      options: {
-        // One fetch per manifest, independent of the others: Cargo's own
-        // package-cache lock arbitrates the CARGO_HOME they share.
-        commands: [...frozenCargoManifests].sort().map(cargoFetchCommand),
-        cwd: projectRoot,
-      },
-    };
+    const sortedManifests = [...frozenCargoManifests].sort();
+    targets[CARGO_FETCH_TARGET] = inferCargoFetchTarget({
+      projectRoot,
+      manifests: sortedManifests,
+      fetchedRuntimeInput: cargoFetchedInput(projectRoot, sortedManifests),
+    });
     for (const [name, target] of Object.entries(targets)) {
       if (name === CARGO_FETCH_TARGET) {
         continue;
@@ -2929,14 +2195,8 @@ async function createProjectTargets(
     target.outputs ??= [];
     if (!target.cache) continue;
     const cwd: unknown = target.options?.cwd;
-    const versions = name.startsWith('cargo-lint')
-      ? ` && cargo clippy -V${name === CARGO_CROSS_LINT_TARGET ? '' : ' && cargo fmt --version'}`
-      : text.includes('nextest ')
-        ? ' && cargo nextest --version'
-        : text.includes('mutants ')
-          ? ' && cargo mutants --version'
-          : '';
-    const inputs = target.inputs ?? CARGO_INPUTS;
+    const versions = cargoRuntimeVersionSuffix(name, text);
+    const inputs = target.inputs ?? [...CARGO_INPUTS];
     const namesPackages = inputs.some(
       (input) => typeof input === 'object' && 'externalDependencies' in input && !isCargoLockInput(input),
     );
@@ -2963,38 +2223,15 @@ async function createProjectTargets(
     ];
   }
 
-  // The inferring host's own platform binaries join the aggregate `build`;
-  // publish still owns foreign platforms.
-  const hostPlatformBinaries = hostPlatformTargetNames(
-    [...Object.keys(declaredTargets), ...Object.keys(targets)],
-    hostPlatform,
+  Object.assign(
+    targets,
+    inferHostNativeTargets({
+      declaredTargetNames: Object.keys(declaredTargets),
+      inferredTargetNames: Object.keys(targets),
+      hostPlatform,
+      hasCargoNapi: targets['cargo-napi'] !== undefined,
+    }),
   );
-
-  // `<tool>-native` is the host's own build of one tool, so a test that runs it names one edge: `cli-native` is the
-  // declared `cli-<arch>-<family>` build for this machine, `napi-native` the addon (this host's platform target, or
-  // cargo-napi where no configured triple is this machine's), and scriptc-native its host executable producer.
-  // Each is picked from hostPlatformBinaries by the same
-  // suffix rule, its family name `-native` joins it to `build`, and it states no outputs. It runs nothing, so it
-  // states `cache: false`; a cached aggregate would need inputs of its own. A host with no such producer gets no
-  // aggregate, and inference makes no test depend on one.
-  const hostBuilds: Record<string, string[]> = {
-    'scriptc-native': hostPlatformBinaries.filter((name) => name.startsWith('scriptc-')),
-    'cli-native': hostPlatformBinaries.filter((name) => name.startsWith('cli-')),
-    'napi-native': targets['cargo-napi']
-      ? ['cargo-napi']
-      : hostPlatformBinaries.filter((name) => name.startsWith('napi-')),
-  };
-  for (const [name, dependsOn] of Object.entries(hostBuilds)) {
-    if (dependsOn.length > 0) {
-      targets[name] = {
-        executor: 'nx:noop',
-        cache: false,
-        outputs: [],
-        dependsOn,
-        configurations: { production: {} },
-      };
-    }
-  }
 
   // A deploy is cached only while its stage serves what it would deploy; the build half beside it
   // always is.
@@ -3052,42 +2289,19 @@ async function createProjectTargets(
     targets[DEPLOY_TARGET] = {
       executor: WRANGLER_DEPLOY_EXECUTOR,
       cache: true,
-      inputs: WRANGLER_DEPLOY_INPUTS,
+      inputs: [...WRANGLER_DEPLOY_INPUTS],
       outputs: [],
       ...(fileDerivedHalf === null ? {} : { dependsOn: [fileDerivedHalf] }),
       options: {},
     };
   }
 
-  // Empty `outputs`, deliberately and explicitly: this aggregate runs no
-  // command, so every file under dist belongs to the concrete target that
-  // emitted it. Claiming `{projectRoot}/dist` here would cache the children's
-  // bytes a second time under the aggregate's hash, and would make `smoo
-  // github-ci nx-run-many --collect-outputs` attribute to `build` whatever sits
-  // under dist — including platform-target artifacts the collect excludes on
-  // purpose and stale artifacts of targets that never ran. Two collected trees
-  // then claim one binary and `apply-outputs` rejects the overlap. Omitting the
-  // key is not the same thing: Nx gives a `build` or `prepare` target without
-  // `outputs` its legacy defaults (`{projectRoot}/dist`, `/build`, `/public`,
-  // `dist/{projectRoot}`), so a cache hit on the aggregate — whose key does
-  // not move when only a child's own inputs do — restored the children's
-  // previous dist over what they had just emitted. `lint` and `test` are
-  // aggregates on the same terms. Same reason nx.json must not put `outputs` in
-  // targetDefaults.build (see validateBuildTargetDefault).
   if (hasOrdinaryBuildOutputTarget) {
-    targets.build = {
-      executor: 'nx:noop',
-      cache: true,
-      outputs: [],
-      // One edge per target, in the order the sources are listed.
-      dependsOn: [
-        ...new Set([
-          '^build',
-          ...buildOutputTargetNames([...Object.keys(declaredTargets), ...Object.keys(targets)]),
-          ...hostPlatformBinaries,
-        ]),
-      ],
-    };
+    targets.build = inferBuildAggregateTarget({
+      declaredTargetNames: Object.keys(declaredTargets),
+      inferredTargetNames: Object.keys(targets),
+      hostPlatform,
+    });
   }
   if (targets['typecheck-tests']) {
     if (hasLibTsconfig) {
@@ -3126,91 +2340,29 @@ async function createProjectTargets(
     validationTargets.push(SHARD_TIMINGS_TARGET);
   }
 
-  const {
-    commands: lintCommands,
-    inputs: lintProgramInputs,
-    tsconfigInputs: lintTsconfig,
-    eslintFileSet,
-    typed: typedLint,
-    oxlint: oxlintLint,
-    hasLintSources,
-    runsTidy,
-    usesTidyToken,
-  } = projectLintCommands(projectRoot, workspaceRoot, eslint, tidyMode, parsedTsconfigs);
-  // The typed ESLint pass runs from the root's node_modules/.bin, and each linter loads the packages its
-  // configs name; the jiti that reads a TypeScript config's loads is ESLint's.
-  const runsEslint = eslintFileSet !== null && eslint?.hasEslintConfig === true;
-  const runsNativeTypedLinter =
-    eslintFileSet !== null && eslint?.hasEslintConfig !== true && eslint?.nativeTypedLinter !== null;
+  const plannedLint = projectLintCommands(projectRoot, workspaceRoot, eslint, tidyMode, parsedTsconfigs);
+  const runsEslint = plannedLint.eslintFileSet !== null && eslint?.hasEslintConfig === true;
   const lintScopes = [
     ...bunLoadInput(rootManifests, [...(runsEslint ? ['eslint'] : [])]).externalDependencies,
     ...(runsEslint ? (eslint?.configScopes ?? []) : []),
-    ...(typedLint?.scopes ?? []),
-    ...(oxlintLint?.scopes ?? []),
+    ...(plannedLint.typed?.scopes ?? []),
+    ...(plannedLint.oxlint?.scopes ?? []),
   ];
-  // Every lint tool reaches its own verdict in one run: run-commands would end the
-  // other tools once one fails, and their findings would surface a run later.
-  if (validationTargets.length > 0 || lintCommands.length > 0) {
-    targets.lint = {
-      executor: lintCommands.length > 0 ? ALL_VERDICTS_EXECUTOR : 'nx:noop',
-      ...(eslintFileSet === null ? {} : { metadata: { eslintFileSet } }),
-      cache: true,
-      dependsOn: validationTargets,
-      outputs: [],
-      inputs: [
-        selfDefault,
-        dependencyProduction,
-        ...checkInputs,
-        ...lintProgramInputs,
-        ...[...TIDY_CONFIG_FILES, ...(runsEslint ? ESLINT_CONFIG_FILES : [])].flatMap((name) => [
-          `{workspaceRoot}/${name}`,
-          `{projectRoot}/${name}`,
-        ]),
-        ...(runsTidy ? [tidyPatternsInput(), TIDY_INPUT] : []),
-        ...(runsNativeTypedLinter && eslint?.nativeTypedLinter === 'local-entry'
-          ? ['{workspaceRoot}/packages/4-devtools/cli/src/lint/**/*.ts']
-          : []),
-        ...(eslint?.configImports ?? []).map((path) => `{workspaceRoot}/${path}`),
-        // Every path a typed config of this project can have, whether or not a file is there: one added or removed
-        // re-keys the lint, and a sibling project's keys nothing here. Then what the selected one loads.
-        ...(runsEslint ? typedConfigDirectories(projectRoot) : []).flatMap((directory) =>
-          ESLINT_TYPED_CONFIG_FILES.map((name) => `{workspaceRoot}/${posix.join(directory, name)}`),
-        ),
-        ...(typedLint?.imports ?? [])
-          .filter((path) => !ESLINT_CONFIG_FILES.includes(path) && eslint?.configImports.includes(path) !== true)
-          .map((path) => `{workspaceRoot}/${path}`),
-        // Every path an Oxlint config of this project can have, whether or not a file is there: adding or removing
-        // `.oxlintrc.json` or `oxlint.config.ts` re-keys the lint without churning Rust-only projects.
-        ...(hasLintSources ? typedConfigDirectories(projectRoot) : []).flatMap((directory) =>
-          OXLINT_CONFIG_FILES.map((name) => `{workspaceRoot}/${posix.join(directory, name)}`),
-        ),
-        ...(oxlintLint?.imports ?? [])
-          .filter(
-            (path) =>
-              !ESLINT_CONFIG_FILES.includes(path) &&
-              eslint?.configImports.includes(path) !== true &&
-              typedLint?.imports.includes(path) !== true,
-          )
-          .map((path) => `{workspaceRoot}/${path}`),
-        ...(lintScopes.length > 0 ? [bunScopeInput(projectRoot, lintScopes)] : []),
-        // Legacy bun lint binary input only when ESLint config mode is active.
-        ...(runsEslint ? [LINT_BUN_INPUT] : []),
-        // Oxlint binary on PATH (from devenv), keyed by its reported version when an Oxlint config applies.
-        ...(oxlintLint !== null ? [runtimeInput('oxlint --version')] : []),
-        // The type-aware linter reads the nearest tsconfig.json above each linted file and its `extends` chain.
-        ...lintTsconfig,
-      ],
-      ...(lintCommands.length > 0
-        ? {
-            options: {
-              commands: lintCommands,
-              cwd: '.',
-              ...(eslintFileSet === null ? {} : { eslintProjectRoot: projectRoot }),
-              ...(usesTidyToken ? { tidyProjectRoot: projectRoot } : {}),
-            } satisfies AllVerdictsOptions,
-          }
-        : {}),
-    };
+  const inferredLint = inferLintTarget({
+    projectRoot,
+    validationTargets,
+    planned: plannedLint,
+    hasEslintConfig: eslint?.hasEslintConfig === true,
+    nativeTypedLinter: eslint?.nativeTypedLinter ?? null,
+    rootConfigImports: eslint?.configImports ?? [],
+    selfDefault,
+    dependencyProduction,
+    checkInputs,
+    tidyPatternsInput: plannedLint.runsTidy ? tidyPatternsInput() : null,
+    lintScopeInput: lintScopes.length > 0 ? bunScopeInput(projectRoot, lintScopes) : null,
+  });
+  if (inferredLint !== null) {
+    targets.lint = inferredLint;
   }
 
   // A Linux leaf's peak waiter (its tree's children), an idle-bounded run's hang snapshot, the Darwin Node idle clock and the Cargo admission observer
@@ -3311,7 +2463,7 @@ async function createProjectTargets(
         typeof rawCwd === 'string'
           ? resolveNxTokensInOptions({ cwd: rawCwd }, { root: projectRoot, name: projectName }, name).cwd || '.'
           : projectRoot;
-      if (bunTestCommandLoadsTtscPreload(command, workspaceRoot, effectiveCwd)) {
+      if (bunTestCommandLoadsTtscPreloadFromFs(fs, command, effectiveCwd)) {
         ttscPreloadedTests.push({ name, effectiveCwd });
         break;
       }
@@ -3322,13 +2474,18 @@ async function createProjectTargets(
     const keepsSplitHostAggregate =
       isDeclaredTargetSummary(declaredHostTarget) && declaredHostTarget.executor === 'nx:noop';
     if (!keepsSplitHostAggregate) {
-      const hostConfigPaths = collectPackageHostTsconfigPaths(absoluteProjectRoot);
+      const hostConfigPaths = collectPackageHostTsconfigPathsFromFs(fs, projectRoot);
       const hostChain: TypescriptConfigChainParts = { inputs: new Set(), extendsLoads: [], transformLoads: [] };
       const hostWalked = new Set<string>();
-      for (const configPath of hostConfigPaths) {
-        const relConfig = relative(workspaceRoot, configPath).replaceAll('\\', '/');
+      for (const relConfig of hostConfigPaths) {
         hostChain.inputs.add(`{workspaceRoot}/${relConfig}`);
-        addTypescriptConfigAncestors(configPath, workspaceRoot, hostChain, hostWalked, parsedTsconfigs);
+        addTypescriptConfigAncestors(
+          join(workspaceRoot, relConfig),
+          workspaceRoot,
+          hostChain,
+          hostWalked,
+          parsedTsconfigs,
+        );
       }
       const depQueue = [
         ...Object.keys(packageJson.dependencies ?? {}),
@@ -3360,41 +2517,19 @@ async function createProjectTargets(
         }
       }
       const pluginInstalled = pluginInstalledIn(workspaceRoot);
-      const prepareHelperRel = posix.join(
-        posix.relative(projectRoot, '.'),
-        'node_modules/@smoothbricks/nx-plugin/dist/bin/smoo-nx-prepare-ttsc-hosts.js',
-      );
       const pluginEdge =
         !pluginInstalled && packageJson.name !== '@smoothbricks/nx-plugin' && nativeTools?.plugin !== undefined
           ? [{ projects: [nativeTools.plugin], target: 'build' }]
           : [];
-      targets['ttsc-plugin-hosts'] = {
-        executor: 'nx:run-commands',
-        cache: true,
-        metadata: { smooTaskKind: 'test' },
-        inputs: [
-          '{projectRoot}/package.json',
-          ...hostChain.inputs,
-          ...(hasBunToolchainNamedInput
-            ? ['bunToolchain']
-            : [bunLockInput('.'), '{workspaceRoot}/patches/**/*', '!{workspaceRoot}/patches/**/*.md']),
-          ...goToolchainInputs(),
-          TYPECHECK_COMPILER_INPUT,
-          ...(hasBunToolchainNamedInput || projectRoot !== '.' ? [bunLockInput(projectRoot)] : []),
-          ...(pluginInstalled
-            ? [{ externalDependencies: [PLUGIN_PACKAGE] }]
-            : [{ dependentTasksOutputFiles: '**/dist/bin/smoo-nx-prepare-ttsc-hosts.js', transitive: false as const }]),
-        ],
-        outputs: ['{projectRoot}/.cache/ttsc-plugin-hosts/plugins/*/plugin'],
-        ...(pluginEdge.length > 0 ? { dependsOn: pluginEdge } : {}),
-        options: {
-          command: `node ${prepareHelperRel} .`,
-          cwd: projectRoot,
-          env: {
-            TTSC_CACHE_DIR: '.cache/ttsc-plugin-hosts',
-          },
-        },
-      };
+      targets['ttsc-plugin-hosts'] = inferTtscPluginHostsTarget({
+        projectRoot,
+        hostConfigInputs: [...hostChain.inputs],
+        hasBunToolchainNamedInput,
+        rootBunLockInput: bunLockInput('.'),
+        projectBunLockInput: bunLockInput(projectRoot),
+        pluginInstalled,
+        pluginDependsOn: pluginEdge,
+      });
     }
     for (const { name, effectiveCwd } of ttscPreloadedTests) {
       const declared = declaredTargets[name];
@@ -3409,7 +2544,7 @@ async function createProjectTargets(
       if (!namedDeps.includes('ttsc-plugin-hosts')) {
         target.dependsOn = [...(target.dependsOn ?? []), 'ttsc-plugin-hosts'];
       }
-      const relCacheDir = posix.join(posix.relative(effectiveCwd, projectRoot) || '.', '.cache/ttsc-plugin-hosts');
+      const relCacheDir = ttscPluginHostsCacheDirForCwd(projectRoot, effectiveCwd);
       const existingEnv = isStringEnvMap(target.options?.env) ? target.options.env : {};
       if (existingEnv.TTSC_CACHE_DIR === undefined) {
         target.options = {
@@ -3454,12 +2589,7 @@ async function createProjectTargets(
   // Publish each inferred target's semantic kind (`inferredTaskKind`) as metadata. Nx merges metadata beneath a
   // declaration, so the final graph still says which tasks are build and which are test work after a package rewrites
   // one. Fresh objects: `CARGO_PRODUCER_METADATA` is shared by every producer.
-  for (const [name, target] of Object.entries(targets)) {
-    const kind = inferredTaskKind(name);
-    if (kind !== undefined) {
-      target.metadata = { ...target.metadata, smooTaskKind: kind };
-    }
-  }
+  applyInferredTaskKindMetadata(targets);
 
   // The inferred typecheck's compiler, named only where its command is the one inferred here: a declared typecheck
   // that runs another command runs something this inference does not know.
@@ -3736,27 +2866,6 @@ interface ResolvedNapiConfig {
   targets: string[];
 }
 
-function inferTypescriptOutputs(outDir: string | null): string[] {
-  // No .tsbuildinfo here: the emit executor overlays incremental: false, so
-  // tsc-js never writes one and a declared-but-absent output fails the
-  // release-candidate output inspection.
-  return outDir === null
-    ? ['{projectRoot}/dist/**/*.{js,cjs,mjs,jsx,d.ts,d.cts,d.mts}{,.map}']
-    : [`{projectRoot}/${outDir}/`];
-}
-
-/**
- * Whether the emit `inferTypescriptOutputs(outDir)` declares writes the project-relative `path`: a file beneath
- * outDir, or JavaScript beneath dist for a config that states no outDir. A package bin a second emit, a bundler or Git
- * puts elsewhere is not this emit's: a tsc-js that claimed one stat'ed it on a clean checkout before anything wrote it.
- */
-function typescriptEmitWrites(outDir: string | null, path: string): boolean {
-  const emitted = posix.normalize(path.replaceAll('\\', '/'));
-  return outDir === null
-    ? emitted.startsWith('dist/') && /\.(?:[cm]?js|jsx)$/.test(emitted)
-    : emitted.startsWith(`${outDir}/`);
-}
-
 /** The project-relative `compilerOptions.outDir` the config itself states, or null when it states none. */
 function typescriptOutDir(tsconfigPath: string, packageJsonPath: string): string | null {
   const tsconfig: unknown = readJsonFile(tsconfigPath);
@@ -3868,7 +2977,7 @@ function createNapiTargets(
     const targetName = `napi-${convention.architecture}-${convention.targetFamily}`;
     const outputs = nativeOutputPaths(convention.outputName);
     const fileName = `${config.binaryName}.${convention.outputName}.node`;
-    if (sameNapiPlatform(convention, hostPlatform)) {
+    if (sameHostPlatform(convention, hostPlatform)) {
       const source = `${outputs.dev}/${fileName}`;
       const destination = `${debugDirectory}/${fileName}`;
       const staging = `${destination}.partial`;
@@ -4051,134 +3160,6 @@ async function readPackageJson(packageJsonPath: string): Promise<PackageJson> {
   };
 }
 
-interface DiscoveredGoModule {
-  /** Directory relative to projectRoot ('' or 'plugin'). */
-  readonly goDir: '' | 'plugin';
-  readonly needsTtscGoWork: boolean;
-  readonly referencesNodeModulesTtsc: boolean;
-  readonly hasGoTests: boolean;
-  readonly usesCgo: boolean;
-}
-
-const GO_SCAN_SKIP_DIRS = new Set([
-  '.cache',
-  '.git',
-  '.nx',
-  '.ttsc',
-  'dist',
-  'dist-test',
-  'node_modules',
-  'target',
-  'vendor',
-]);
-const TTSC_GO_MOD_HOST = ['github', 'com'].join('.');
-const TTSC_GO_MOD_SPEC = [TTSC_GO_MOD_HOST, 'samchon', 'ttsc', 'packages', 'ttsc'].join('/');
-const TSGO_SHIM_MOD_SPEC = [TTSC_GO_MOD_HOST, 'microsoft', 'typescript-go', 'shim', ''].join('/');
-
-function discoverGoModule(absoluteProjectRoot: string): DiscoveredGoModule | null {
-  const candidates: ('' | 'plugin')[] = ['', 'plugin'];
-  const goDir = candidates.find(
-    (sub) =>
-      existsSync(join(absoluteProjectRoot, sub, 'go.mod')) || existsSync(join(absoluteProjectRoot, sub, 'go.work')),
-  );
-  if (goDir === undefined) return null;
-  const absGoDir = join(absoluteProjectRoot, goDir);
-  const goModPath = join(absGoDir, 'go.mod');
-  const goModText = existsSync(goModPath) ? readFileSync(goModPath, 'utf8') : '';
-  const gitignorePath = join(absGoDir, '.gitignore');
-  const gitignoreText = existsSync(gitignorePath) ? readFileSync(gitignorePath, 'utf8') : '';
-  const ignoresGoWork = /(?:^|\n)\/?go\.work(?:\s|$)/.test(gitignoreText);
-  const mentionsTtscGo = goModText.includes(TTSC_GO_MOD_SPEC) || goModText.includes(TSGO_SHIM_MOD_SPEC);
-  const needsTtscGoWork = mentionsTtscGo && !/^\s*replace\s+/m.test(goModText) && (goDir === 'plugin' || ignoresGoWork);
-  const goWorkPath = join(absGoDir, 'go.work');
-  const trackedGoWorkText = !needsTtscGoWork && existsSync(goWorkPath) ? readFileSync(goWorkPath, 'utf8') : '';
-  const referencesNodeModulesTtsc =
-    needsTtscGoWork || mentionsTtscGo || trackedGoWorkText.includes('node_modules/ttsc');
-
-  let hasGoTests = false;
-  let usesCgo = false;
-  const walkGo = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isDirectory()) {
-        if (GO_SCAN_SKIP_DIRS.has(entry.name)) continue;
-        walkGo(join(dir, entry.name));
-      } else if (entry.isFile() && entry.name.endsWith('.go')) {
-        if (entry.name.endsWith('_test.go')) hasGoTests = true;
-        if (!usesCgo) {
-          const src = readFileSync(join(dir, entry.name), 'utf8');
-          if (/^\s*import\s+"C"/m.test(src) || /import\s*\([^)]*"C"/s.test(src)) {
-            usesCgo = true;
-          }
-        }
-      }
-    }
-  };
-  walkGo(absGoDir);
-  return { goDir, needsTtscGoWork, referencesNodeModulesTtsc, hasGoTests, usesCgo };
-}
-
-const TTSC_PRELOAD_SPEC_PATTERN =
-  /(?:validation\/bun\/preload|lmao\/bun\/preload|cli\/bun\/preload|\/bun\/preload\.ts|@ttsc\/unplugin)/;
-const TTSC_HOST_TSCONFIG_SKIP_DIRS = new Set([
-  '.cache',
-  '.git',
-  '.nx',
-  '.ttsc',
-  '__tests__',
-  'dist',
-  'dist-test',
-  'examples',
-  'fixtures',
-  'node_modules',
-  'target',
-  'test-fixtures',
-]);
-const TTSC_HOST_TSCONFIG_NAMES = new Set(['tsconfig.test.json', 'tsconfig.lib.json', 'tsconfig.json']);
-
-function bunTestCommandLoadsTtscPreload(command: string, workspaceRoot: string, effectiveCwd: string): boolean {
-  if (!/\bbun\s+test(?=\s|$)/.test(command)) return false;
-  if (
-    /--preload(?:=|\s+)\S*(?:validation\/bun\/preload|lmao\/bun\/preload|cli\/bun\/preload|\/bun\/preload\.ts|@ttsc\/unplugin)/.test(
-      command,
-    )
-  ) {
-    return true;
-  }
-  const configMatch = /(?:^|\s)--config(?:=|\s+)([^\s'"]+|'[^']+'|"[^"]+")/.exec(command);
-  const rawConfig = configMatch?.[1]?.replace(/^['"]|['"]$/g, '');
-  if (rawConfig === '/dev/null') return false;
-  const bunfigPath =
-    rawConfig !== undefined
-      ? resolve(workspaceRoot, effectiveCwd, rawConfig)
-      : join(workspaceRoot, effectiveCwd, 'bunfig.toml');
-  if (!existsSync(bunfigPath)) return false;
-  const activeLines = readFileSync(bunfigPath, 'utf8')
-    .split('\n')
-    .filter((line) => !line.trimStart().startsWith('#'))
-    .join('\n');
-  return TTSC_PRELOAD_SPEC_PATTERN.test(activeLines);
-}
-
-function collectPackageHostTsconfigPaths(absoluteProjectRoot: string): string[] {
-  const found: string[] = [];
-  const visit = (dir: string): void => {
-    for (const entry of readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isDirectory()) {
-        if (TTSC_HOST_TSCONFIG_SKIP_DIRS.has(entry.name)) continue;
-        if (dir !== absoluteProjectRoot && existsSync(join(dir, entry.name, 'package.json'))) continue;
-        visit(join(dir, entry.name));
-      } else if (entry.isFile() && TTSC_HOST_TSCONFIG_NAMES.has(entry.name)) {
-        found.push(join(dir, entry.name));
-      }
-    }
-  };
-  visit(absoluteProjectRoot);
-  return found.sort();
-}
-
-type PackageExportsValue =
-  string | null | readonly PackageExportsValue[] | { readonly [key: string]: PackageExportsValue | undefined };
-
 interface LiveSourcePackageManifest {
   readonly dependencies?: Readonly<Record<string, string>>;
   readonly exports?: PackageExportsValue;
@@ -4208,21 +3189,6 @@ const isStringEnvMap = typia.createIs<Record<string, string>>();
 const isTargetOptionObject = typia.createIs<TargetOptionObject>();
 const isTargetWithOptions = typia.createIs<TargetWithOptions>();
 
-function packageExportsLiveTypeScript(exportsField: PackageExportsValue | undefined): boolean {
-  if (exportsField === undefined || exportsField === null) return false;
-  if (typeof exportsField === 'string') {
-    return /\.(?:[mc]?ts|tsx)$/.test(exportsField) && !/\.d\.[mc]?ts$/.test(exportsField);
-  }
-  if (Array.isArray(exportsField)) {
-    return exportsField.some((entry) => packageExportsLiveTypeScript(entry));
-  }
-  for (const [key, value] of Object.entries(exportsField)) {
-    if (key === 'types') continue;
-    if (packageExportsLiveTypeScript(value)) return true;
-  }
-  return false;
-}
-
 function inferTestWatchCommand(packageJson: PackageJson): string | null {
   const scriptCommand = packageJson.scripts?.test;
   if (typeof scriptCommand === 'string') {
@@ -4243,31 +3209,6 @@ function inferTestWatchCommand(packageJson: PackageJson): string | null {
   }
 
   return watchCommandFromTestCommand(options.command);
-}
-
-function watchCommandFromTestCommand(command: string): string | null {
-  const parsed = parseEnvPrefixedCommand(command);
-  const trimmed = parsed.command.trim();
-
-  if (/^bun\s+test(?:\s|$)/.test(trimmed)) {
-    const suffix = trimmed.slice(trimmed.indexOf('test') + 'test'.length).trim();
-    return `${parsed.envPrefix}bun test --watch${suffix ? ` ${suffix}` : ''}`;
-  }
-
-  if (/^vitest(?:\s+run|\s+--run)?(?:\s|$)/.test(trimmed)) {
-    const suffix = trimmed.replace(/^vitest(?:\s+run|\s+--run)?/, '').trim();
-    return `${parsed.envPrefix}vitest${suffix ? ` ${suffix}` : ''}`;
-  }
-
-  return null;
-}
-
-function parseEnvPrefixedCommand(command: string): { command: string; envPrefix: string } {
-  const match = /^(?:\s*[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|\S+)\s+)+/.exec(command);
-  if (!match?.[0]) {
-    return { command, envPrefix: '' };
-  }
-  return { command: command.slice(match[0].length), envPrefix: match[0] };
 }
 
 /**
@@ -4303,11 +3244,6 @@ function declaresPackageLocalBuildOutput(packageJson: PackageJson): boolean {
   return isRecord(targets) && Object.keys(targets).some(isBuildOutputTargetName);
 }
 
-interface CargoTargetRef {
-  projectName: string;
-  targetName: string;
-}
-
 interface CargoPackagePlan {
   package: AttributedCargoWorkspacePackage;
   pieces: CargoTestPiece[];
@@ -4324,14 +3260,6 @@ interface CargoWorkspace {
   /** The content-keyed Cargo resolve, checked before publishing any project's closure. */
   closureSource: CargoClosureSource;
   generatedInputs: ReturnType<typeof readCargoTestGeneratedInputs>;
-}
-
-type CargoTargetDependency = NonNullable<TargetConfiguration['dependsOn']>[number];
-
-function cargoTargetDependency(currentProjectName: string, target: CargoTargetRef): CargoTargetDependency {
-  return target.projectName === currentProjectName
-    ? target.targetName
-    : { projects: [target.projectName], target: target.targetName };
 }
 
 async function resolveCargoWorkspaces(
@@ -4426,52 +3354,76 @@ async function resolveCargoWorkspaces(
   );
 }
 
-/**
- * One bounded target per crate; a crate that declares `smoothbricks.test.shards`
- * gets that many ordinary and exceptional shards, so a class of tests with its
- * own time bound never delays an ordinary shard.
- *
- * Each miss builds only the owning crate's test targets. Cargo's shared target directory and mbx share
- * units across pieces; the fixture writes reuse-build metadata only for its own invocation.
- *
- * nextest.toml singles some tests out with an override: a raised `slow-timeout`
- * marks a test whose cost is not the suite's. Those are lifted OUT of the hash
- * into their own hash-partitioned targets and the ordinary shards run the exact
- * complement, so which tests a shard holds stops depending on how the hash
- * happened to fall.
- *
- * The two filtersets are exact complements, so their union is the crate whatever
- * either one matches. Every piece uses `--no-fail-fast`, so one failing test does not stop the rest of its
- * piece, and `--no-tests=pass`: a valid workspace member may expose no nextest tests, a small suite can
- * leave a declared hash shard empty, and platform-specific exceptions may not exist on this host.
- * Manifest discovery proves the package exists and generates the selector from
- * its Cargo name, so accepting an empty run cannot hide a misspelled package.
- *
- * The trade is explicit: a generated target cannot distinguish an intentionally
- * test-less crate from one whose entire suite stopped matching, so both pass.
- * Detecting that regression requires a separate coverage policy rather than
- * making valid empty crates and shards fail execution.
- *
- * The run phase uses the binaries in place and performs no Cargo build.
- */
-async function addCargoTestTargets(
-  targets: Record<string, TargetConfiguration>,
-  projectRoot: string,
+async function buildCargoWorkspaceReadPlan(
   workspaceRoot: string,
   workspace: CargoWorkspace,
-): Promise<string[]> {
-  const targetNames: string[] = [];
-  for (const plan of workspace.packages) {
-    if (plan.package.projectRoot !== projectRoot) {
-      continue;
-    }
-    const reads = await cargoTestRunnerInputs(workspaceRoot, workspace, [plan.package.dir]);
-    for (const piece of plan.pieces) {
-      targetNames.push(piece.targetName);
-      targets[piece.targetName] = cargoTestRunnerTarget(workspace, plan.package.name, reads, piece);
+  projectRoot: string,
+  isCargoWorkspaceRoot: boolean,
+): Promise<CargoWorkspaceReadPlan> {
+  const cargoWorkspaceRoot = workspace.projectRoot;
+  let workspaceCargoInputs: CargoTestReadSpec['inputs'] = [];
+  const serialGroups: CargoSerialGroupReadPlan[] = [];
+  if (isCargoWorkspaceRoot) {
+    const workspaceInputs = [
+      ...new Set(
+        (
+          await Promise.all(
+            workspace.packages.map((plan) =>
+              cargoPackageTestInputs({
+                workspaceRoot,
+                absoluteProjectRoot: join(workspaceRoot, cargoWorkspaceRoot),
+                memberDir: plan.package.dir,
+                cache: workspace.inputsCache,
+                cargo: workspace.closureSource.cargo,
+                sources: workspace.closureSource.sources,
+              }),
+            ),
+          )
+        ).flat(),
+      ),
+    ];
+    const closureInputs = workspaceInputs.length > 0 ? workspaceInputs : [...CARGO_INPUTS];
+    workspaceCargoInputs = [...closureInputs, ...cargoProducerOutputInputs(closureInputs, cargoWorkspaceRoot)];
+    for (const group of workspace.serialGroups) {
+      const members = serialGroupMembers(workspace, group);
+      const reads = await cargoTestRunnerInputs(
+        workspaceRoot,
+        workspace,
+        members.map(({ dir }) => dir),
+      );
+      serialGroups.push({
+        group: {
+          group: group.group,
+          filter: group.filter,
+          scopeKind: group.scope.kind,
+          memberNames: members.map(({ name }) => name),
+          memberDirs: members.map(({ dir }) => dir),
+        },
+        reads,
+      });
     }
   }
-  return targetNames;
+  const packages: CargoPackageReadPlan[] = await Promise.all(
+    workspace.packages.map(async (plan) => ({
+      packageName: plan.package.name,
+      dir: plan.package.dir,
+      projectName: plan.package.projectName,
+      projectRoot: plan.package.projectRoot,
+      pieces: plan.pieces,
+      reads:
+        plan.package.projectRoot === projectRoot
+          ? await cargoTestRunnerInputs(workspaceRoot, workspace, [plan.package.dir])
+          : { inputs: [] },
+    })),
+  );
+  return {
+    projectRoot: cargoWorkspaceRoot,
+    rootProjectName: workspace.rootProjectName,
+    packages,
+    serialGroups,
+    workspaceCargoInputs,
+    nextestCodeBoundInput: fileHashInput(PLUGIN_NEXTEST_CODE_BOUND),
+  };
 }
 
 /**
@@ -4569,52 +3521,4 @@ async function cargoTestRunnerInputs(
     },
   ];
   return { inputs, ...(generated.dependsOn.length === 0 ? {} : { dependsOn: generated.dependsOn }) };
-}
-
-/** An inferred piece borrows the same native test recipe as an explicitly selected suite. */
-function cargoTestRunnerTarget(
-  workspace: CargoWorkspace,
-  packageName: string,
-  reads: CargoTestReads,
-  { selector, partition }: CargoTestPiece,
-): TargetConfiguration {
-  return {
-    executor: '@smoothbricks/nx-plugin:bounded-exec',
-    metadata: CARGO_PRODUCER_METADATA,
-    cache: true,
-    ...reads,
-    options: {
-      cwd: workspace.projectRoot,
-      nativeTest: {
-        cargoArgs: ['-p', packageName],
-        selectionArgs: ['-E', selector, ...(partition === undefined ? [] : ['--partition', partition])],
-        runArgs: ['--no-fail-fast', '--no-tests=pass'],
-      },
-    },
-  };
-}
-
-/** An explicitly configured serial filter must select at least one test and runs on one CPU token. */
-function cargoTestGroupTarget(
-  workspace: CargoWorkspace,
-  reads: CargoTestReads,
-  group: SerialTestGroup,
-  members: readonly AttributedCargoWorkspacePackage[],
-): TargetConfiguration {
-  return {
-    executor: '@smoothbricks/nx-plugin:bounded-exec',
-    metadata: CARGO_PRODUCER_METADATA,
-    cache: true,
-    ...reads,
-    inputs: [...reads.inputs, fileHashInput(PLUGIN_NEXTEST_CODE_BOUND)],
-    options: {
-      cwd: workspace.projectRoot,
-      nativeTest: {
-        cargoArgs: group.scope.kind === 'workspace' ? ['--workspace'] : members.flatMap(({ name }) => ['-p', name]),
-        selectionArgs: ['-E', group.filter],
-        runArgs: ['--no-fail-fast'],
-      },
-      parallelism: 1,
-    },
-  };
 }

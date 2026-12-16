@@ -561,18 +561,7 @@ export function rootCatalogPath(root: PackageJson, name: string): string {
   return name === DEFAULT_CATALOG ? `${path}catalog` : `${path}catalogs.${name}`;
 }
 
-/** Flat-config ESLint filenames recognized across workspace target inference, managed files, and validation. */
-export const ESLINT_CONFIG_FILES: readonly string[] = [
-  'eslint.config.js',
-  'eslint.config.mjs',
-  'eslint.config.cjs',
-  'eslint.config.ts',
-  'eslint.config.mts',
-  'eslint.config.cts',
-];
-
-/** Oxlint config filenames recognized across workspace target inference and anti-slop validation. */
-export const OXLINT_CONFIG_FILES = ['.oxlintrc.json', 'oxlint.config.ts'] as const;
+export { ESLINT_CONFIG_FILES, OXLINT_CONFIG_FILES } from './model.js';
 
 /** Package names whose declaration in any dependency section marks a workspace as using React. */
 export const REACT_WORKSPACE_PACKAGES = ['react', 'react-dom', 'react-native', 'expo', 'next'] as const;
