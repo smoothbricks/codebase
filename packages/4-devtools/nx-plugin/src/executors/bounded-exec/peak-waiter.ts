@@ -100,7 +100,9 @@ async function attachOwnerGuard(socketPath: string, token: string): Promise<Owne
   return new Promise<OwnerGuardConnection | null>((resolve) => {
     // smoo-lint-ignore WAIT-CONNECT -- WHY unbounded: connect and attach-owner handshake are bounded by the 5s timer below, and the attached owner-guard socket lives until child exit or cpu-pool close
     const conn = connect(socketPath);
+    let wroteAttach = false;
     let attached = false;
+    let cancelSent = false;
     let settled = false;
     let buffered = '';
     let retireHandler: (() => void) | null = null;
@@ -117,16 +119,35 @@ async function attachOwnerGuard(socketPath: string, token: string): Promise<Owne
     }, 5_000);
     timer.unref();
     cancelBeforeAttach = () => {
-      if (attached) return;
-      clearTimeout(timer);
-      conn.destroy();
-      done(null);
+      if (attached || cancelSent) return;
+      cancelSent = true;
+      if (!wroteAttach) {
+        clearTimeout(timer);
+        conn.destroy();
+        done(null);
+        return;
+      }
+      if (conn.destroyed || !conn.writable) {
+        clearTimeout(timer);
+        done(null);
+        return;
+      }
+      // `attach-owner` was already written, so `cpu-pool` may have already set `ownerAttached = true`
+      // before its `{"ok":true,"owner":"attached"}` ack reaches us. Send `owner-retired` and wait for
+      // `close` (bounded by `timer`) so an already-attached pool retires cleanly with zero lock taint,
+      // while a not-yet-attached pool rejects/closes with `ownerAttached === false` (also zero taint).
+      conn.end(`${JSON.stringify({ op: 'owner-retired', version: 2, ok: true })}\n`);
     };
     if (cancelSignal !== null) {
       cancelBeforeAttach();
       return;
     }
     conn.on('connect', () => {
+      if (cancelSent || settled) {
+        conn.destroy();
+        return;
+      }
+      wroteAttach = true;
       conn.write(`${JSON.stringify({ op: 'attach-owner', version: 2, ownerToken: token })}\n`);
     });
     conn.on('data', (chunk: Buffer) => {
@@ -136,6 +157,10 @@ async function attachOwnerGuard(socketPath: string, token: string): Promise<Owne
         buffered = buffered.slice(nl + 1);
         const trimmed = line.trim();
         if (!attached) {
+          if (cancelSent) {
+            // Cancelled after `wroteAttach`; ignore any late `attached` ack and wait for `close`.
+            continue;
+          }
           clearTimeout(timer);
           if (trimmed === '{"ok":true,"owner":"attached"}') {
             attached = true;

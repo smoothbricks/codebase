@@ -2774,6 +2774,127 @@ describe('native-fixture-compile singleflight precompilation', () => {
           await afterDelay.closed;
         }
 
+        // (1b) Cancellation AFTER `cpu-pool` accepted `attach-owner` (`ownerAttached = true`) while
+        //      its `{"ok":true,"owner":"attached"}` ack is delayed at the proxy:
+        //      `peak-waiter` MUST send `owner-retired` (NOT raw `conn.destroy()`), MUST ignore the
+        //      late `attached` ack, MUST NOT spawn the command, and `cpu-pool` MUST retire cleanly
+        //      with ZERO lock taint!
+        const ackHeld = Promise.withResolvers<void>();
+        const ackClientSawRetired = Promise.withResolvers<void>();
+        const ackProxyDir = await ownedSocketDirectory('delay-ack-', 'p.sock');
+        const ackProxySock = join(ackProxyDir, 'p.sock');
+        const ackProxySockets = new Set<Socket>();
+        const ackProxy = createServer((client) => {
+          let isAttachClient = false;
+          let heldAckLine: string | null = null;
+          let retiredSentToUpstream = false;
+          ackProxySockets.add(client);
+          client.on('close', () => ackProxySockets.delete(client));
+          const upstream = connect(inherited.socket);
+          ackProxySockets.add(upstream);
+          upstream.on('close', () => ackProxySockets.delete(upstream));
+          let clientBuf = '';
+          let upstreamBuf = '';
+          client.on('data', (chunk: Buffer) => {
+            clientBuf += chunk.toString('utf8');
+            for (let nl = clientBuf.indexOf('\n'); nl !== -1; nl = clientBuf.indexOf('\n')) {
+              const line = `${clientBuf.slice(0, nl)}\n`;
+              clientBuf = clientBuf.slice(nl + 1);
+              if (line.includes('"op":"attach-owner"')) {
+                isAttachClient = true;
+              }
+              if (isAttachClient && line.includes('"op":"owner-retired"')) {
+                retiredSentToUpstream = true;
+                ackClientSawRetired.resolve();
+                // Also flush the held `attached` ack back to `peak-waiter` right before forwarding
+                // `owner-retired` to verify `peak-waiter` ignores a late ack once cancelled.
+                if (heldAckLine !== null && client.writable) {
+                  client.write(heldAckLine);
+                  heldAckLine = null;
+                }
+              }
+              if (upstream.writable) {
+                upstream.write(line);
+              }
+            }
+          });
+          upstream.on('data', (chunk: Buffer) => {
+            if (!isAttachClient) {
+              if (client.writable) client.write(chunk);
+              return;
+            }
+            upstreamBuf += chunk.toString('utf8');
+            for (let nl = upstreamBuf.indexOf('\n'); nl !== -1; nl = upstreamBuf.indexOf('\n')) {
+              const line = `${upstreamBuf.slice(0, nl)}\n`;
+              upstreamBuf = upstreamBuf.slice(nl + 1);
+              if (!retiredSentToUpstream && line.includes('"owner":"attached"')) {
+                heldAckLine = line;
+                ackHeld.resolve();
+              } else if (client.writable) {
+                client.write(line);
+              }
+            }
+          });
+          upstream.on('error', () => client.destroy());
+          client.on('error', () => upstream.destroy());
+          upstream.on('close', () => client.end());
+          client.on('close', () => upstream.end());
+        });
+        await new Promise<void>((done) => ackProxy.listen(ackProxySock, done));
+
+        const neverStartedAckSentinel = join(root, 'must-never-exist-delayed-ack.txt');
+        const delayedAckAbort = new AbortController();
+        try {
+          const delayedAckCompile = runMeasuredCompile({
+            label: 'serial-cancel:delayed-ack',
+            workload: 'rust-precompile',
+            demandJobs: 2,
+            cwd: root,
+            env: {},
+            inherited: { socket: ackProxySock, tokens: 4 },
+            lockIds: ['cargo:delayed-ack-lock'],
+            verdictDirectory: join(root, 'verdict-delayed-ack'),
+            killAfterMs: 100,
+            withdrawn: delayedAckAbort.signal,
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            spawnTarget: () => ({
+              file: '/bin/sh',
+              args: ['-c', `echo STARTED > ${JSON.stringify(neverStartedAckSentinel)}; exec sleep 3600`],
+            }),
+          });
+          await Promise.race([
+            ackHeld.promise,
+            delayedAckCompile.then((r) => {
+              throw new Error(`delayedAckCompile finished before attach ack was held: ${JSON.stringify(r)}`);
+            }),
+          ]);
+          // `cpu-pool` has ALREADY marked `ownerAttached = true`, while `peak-waiter` has not seen
+          // `{"ok":true,"owner":"attached"}` yet. Cancel now!
+          delayedAckAbort.abort();
+          await ackClientSawRetired.promise;
+          const delayedAckRes = await delayedAckCompile;
+          expect(delayedAckRes.ok).toBe(false);
+          expect(delayedAckRes.cancelled).toBe(true);
+          expect(delayedAckRes.error ?? '').not.toContain('retire');
+          expect(delayedAckRes.error ?? '').not.toContain('taint');
+          expect(existsSync(neverStartedAckSentinel)).toBe(false);
+
+          // Conflicting lock request MUST succeed cleanly (lock was NOT tainted by cancel during ack!).
+          const afterDelayedAck = await takeParentCpuTokens(inherited, 1, null, {
+            lockIds: ['cargo:delayed-ack-lock'],
+          });
+          expect(afterDelayedAck.granted).toBe(true);
+          if (afterDelayedAck.granted) {
+            afterDelayedAck.release();
+            await afterDelayedAck.closed;
+          }
+        } finally {
+          for (const s of ackProxySockets) s.destroy();
+          await new Promise<void>((done) => ackProxy.close(() => done()));
+          rmSync(ackProxyDir, { recursive: true, force: true });
+        }
+
         // (2) Cancellation AFTER launch while command spawns a TERM-ignoring descendant that keeps
         //     `stderr` open: `peak-waiter` escalates `SIGTERM -> killAfterMs -> SIGKILL`, retires the
         //     descendant cleanly, closes stderr, and settles `owner-retired` without hanging!
