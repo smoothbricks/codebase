@@ -1,4 +1,4 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # Managed by `smoo monorepo`. Nix `post-build-hook` streaming newly built store
 # paths to the configured remote Nix cache (OIDC-authenticated PUT with server-side
 # Ed25519 signing) immediately as each derivation finishes, so timed-out or
@@ -9,8 +9,6 @@
 # never fails or warns because of cache upload issues.
 
 (
-  set -o pipefail
-
   # Ensure basic utilities (dirname, stat, tr, etc.) are reachable even under a
   # minimal root nix-daemon PATH before discovering owner-specific tool dirs.
   PATH="${PATH:+$PATH:}/usr/bin:/bin"
@@ -82,54 +80,48 @@
     token="$(tr -d '\r\n' < "$token_file" 2>/dev/null || true)"
   fi
   if [ -z "$token" ]; then
-    broker_candidates=()
+    try_broker_sock() {
+      if [ -n "$token" ] || [ ! -S "$1" ]; then
+        return 0
+      fi
+      broker_resp="$(curl -fsSL --max-time 3 --unix-socket "$1" http://localhost/v1/auth-scope 2>/dev/null || true)"
+      if [ -n "$broker_resp" ]; then
+        token="$(printf '%s' "$broker_resp" | jq -r 'if .ok == true and (.token | type == "string") then .token else "" end' 2>/dev/null || true)"
+      fi
+    }
     if [ -n "$owner_home" ]; then
-      broker_candidates+=("${owner_home}/.local/state/smoothpeer/broker.sock")
+      try_broker_sock "${owner_home}/.local/state/smoothpeer/broker.sock"
     fi
     xdg_broker="${XDG_STATE_HOME:-${HOME:-}/.local/state}/smoothpeer/broker.sock"
     if [ "$xdg_broker" != "${owner_home}/.local/state/smoothpeer/broker.sock" ]; then
-      broker_candidates+=("$xdg_broker")
+      try_broker_sock "$xdg_broker"
     fi
-    for broker_sock in "${broker_candidates[@]}"; do
-      if [ -S "$broker_sock" ]; then
-        broker_resp="$(curl -fsSL --max-time 3 --unix-socket "$broker_sock" http://localhost/v1/auth-scope 2>/dev/null || true)"
-        if [ -n "$broker_resp" ]; then
-          token="$(printf '%s' "$broker_resp" | jq -r 'if .ok == true and (.token | type == "string") then .token else "" end' 2>/dev/null || true)"
-          if [ -n "$token" ]; then
-            break
-          fi
-        fi
-      fi
-    done
   fi
   if [ -z "$token" ]; then
     exit 0
   fi
 
-  upload_one() {
-    local store_path="$1"
-    [ -e "$store_path" ] || return 0
-    local base="${store_path#/nix/store/}"
-    local hash="${base%%-*}"
+  upload_one() (
+    store_path="$1"
+    [ -e "$store_path" ] || exit 0
+    base="${store_path#/nix/store/}"
+    hash="${base%%-*}"
     if [ "${#hash}" -ne 32 ]; then
-      return 0
+      exit 0
     fi
 
     # Skip if already present in the remote cache, or if unreachable / unauthorized.
-    local head_code
     head_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 \
       -I -H "Authorization: Bearer ${token}" \
       "${cache_url}/${hash}.narinfo" 2>/dev/null || echo "000")"
     case "$head_code" in
-      200|000|401|403) return 0 ;;
+      200|000|401|403) exit 0 ;;
     esac
 
-    local info_json nar_hash nar_size deriver refs_raw
     if ! info_json="$(nix path-info --json "$store_path" 2>/dev/null)"; then
-      return 0
+      exit 0
     fi
 
-    local parsed
     if ! parsed="$(printf '%s' "$info_json" | jq -r --arg p "$store_path" '
       (if type == "array" then .[0] else .[$p] // (to_entries[0].value) end)
       | [
@@ -139,46 +131,53 @@
           ((.references // []) | map(sub("^/nix/store/"; "")) | join(" "))
         ] | @tsv
     ' 2>/dev/null)"; then
-      return 0
+      exit 0
     fi
 
-    IFS=$'\t' read -r nar_hash nar_size deriver refs_raw <<< "$parsed"
+    tab="$(printf '\t')"
+    IFS="$tab" read -r nar_hash nar_size deriver refs_raw <<EOF
+$parsed
+EOF
     if [ -z "$nar_hash" ] || [ -z "$nar_size" ] || [ "$nar_size" = "0" ]; then
-      return 0
+      exit 0
     fi
 
     # Convert SRI narHash (sha256-...) to Nix base32 format (sha256:...) if needed.
-    if [[ "$nar_hash" == sha256-* ]]; then
-      nar_hash="$(nix hash convert --hash-algo sha256 --to nix32 "$nar_hash" 2>/dev/null || echo "$nar_hash")"
-    fi
+    case "$nar_hash" in
+      sha256-*)
+        nar_hash="$(nix hash convert --hash-algo sha256 --to nix32 "$nar_hash" 2>/dev/null || echo "$nar_hash")"
+        ;;
+    esac
 
-    local tmp_nar
+    tmp_raw="$(mktemp "${TMPDIR:-/tmp}/smoo-raw-XXXXXX" 2>/dev/null || true)"
     tmp_nar="$(mktemp "${TMPDIR:-/tmp}/smoo-nar-XXXXXX" 2>/dev/null || true)"
-    if [ -z "$tmp_nar" ]; then
-      return 0
+    tmp_narinfo="$(mktemp "${TMPDIR:-/tmp}/smoo-narinfo-XXXXXX" 2>/dev/null || true)"
+    if [ -z "$tmp_raw" ] || [ -z "$tmp_nar" ] || [ -z "$tmp_narinfo" ]; then
+      rm -f "$tmp_raw" "$tmp_nar" "$tmp_narinfo"
+      exit 0
     fi
-    # shellcheck disable=SC2064
-    trap "rm -f '$tmp_nar'" RETURN
+    trap 'rm -f "$tmp_raw" "$tmp_nar" "$tmp_narinfo"' EXIT
 
+    if ! nix store dump-path "$store_path" >"$tmp_raw" 2>/dev/null; then
+      exit 0
+    fi
     if [ "$comp" = "zstd" ]; then
-      if ! nix store dump-path "$store_path" 2>/dev/null | zstd -T0 -3 -q -o "$tmp_nar" 2>/dev/null; then
-        return 0
+      if ! zstd -T0 -3 -q -o "$tmp_nar" "$tmp_raw" 2>/dev/null; then
+        exit 0
       fi
     else
-      if ! nix store dump-path "$store_path" 2>/dev/null | bzip2 -c 2>/dev/null > "$tmp_nar"; then
-        return 0
+      if ! bzip2 -c "$tmp_raw" >"$tmp_nar" 2>/dev/null; then
+        exit 0
       fi
     fi
 
-    local file_size file_hash
     file_size="$(wc -c < "$tmp_nar" 2>/dev/null | tr -d ' ' || true)"
     file_hash="$(nix hash file --type sha256 --base32 "$tmp_nar" 2>/dev/null || true)"
     if [ -z "$file_hash" ] || [ -z "$file_size" ] || [ "$file_size" = "0" ]; then
-      return 0
+      exit 0
     fi
 
-    local nar_rel="nar/${file_hash}.${comp_ext}"
-    local nar_code
+    nar_rel="nar/${file_hash}.${comp_ext}"
     nar_code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 300 \
       -X PUT \
       -H "Authorization: Bearer ${token}" \
@@ -187,29 +186,30 @@
       --data-binary "@${tmp_nar}" \
       "${cache_url}/${nar_rel}" 2>/dev/null || echo "000")"
     if [ "$nar_code" != "200" ]; then
-      return 0
+      exit 0
     fi
 
-    local narinfo=""
-    narinfo+="StorePath: ${store_path}"$'\n'
-    narinfo+="URL: ${nar_rel}?hash=${hash}"$'\n'
-    narinfo+="Compression: ${comp}"$'\n'
-    narinfo+="FileHash: sha256:${file_hash}"$'\n'
-    narinfo+="FileSize: ${file_size}"$'\n'
-    narinfo+="NarHash: ${nar_hash}"$'\n'
-    narinfo+="NarSize: ${nar_size}"$'\n'
-    narinfo+="References: ${refs_raw}"$'\n'
-    if [ -n "$deriver" ]; then
-      narinfo+="Deriver: ${deriver#/nix/store/}"$'\n'
-    fi
+    {
+      printf 'StorePath: %s\n' "$store_path"
+      printf 'URL: %s?hash=%s\n' "$nar_rel" "$hash"
+      printf 'Compression: %s\n' "$comp"
+      printf 'FileHash: sha256:%s\n' "$file_hash"
+      printf 'FileSize: %s\n' "$file_size"
+      printf 'NarHash: %s\n' "$nar_hash"
+      printf 'NarSize: %s\n' "$nar_size"
+      printf 'References: %s\n' "$refs_raw"
+      if [ -n "$deriver" ]; then
+        printf 'Deriver: %s\n' "${deriver#/nix/store/}"
+      fi
+    } >"$tmp_narinfo"
 
     curl -sS -o /dev/null --max-time 30 \
       -X PUT \
       -H "Authorization: Bearer ${token}" \
       -H "Content-Type: text/x-nix-narinfo" \
-      --data-binary "$narinfo" \
+      --data-binary "@${tmp_narinfo}" \
       "${cache_url}/${hash}.narinfo" 2>/dev/null || true
-  }
+  )
 
   for out_path in $OUT_PATHS; do
     upload_one "$out_path" || true
