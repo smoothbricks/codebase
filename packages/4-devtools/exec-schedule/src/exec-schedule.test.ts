@@ -577,3 +577,182 @@ describe('host-cores and host-memory-linux', () => {
     });
   });
 });
+
+describe('KiB APIs exact fit vs unrounded BigInt oracle and non-credible provenance rejection', () => {
+  const oracleCharge = (ask: PoolAsk, tokens: bigint): bigint => {
+    if (tokens <= 0n) return 0n;
+    const floor = BigInt(Math.max(0, Math.floor(ask.floor ?? 0)));
+    const mem = ask.memory;
+    let raw: bigint;
+    if (typeof mem === 'number') {
+      const bytes = BigInt(Math.max(0, Math.floor(mem)));
+      const par = Math.max(0, Math.floor(ask.parallelism ?? 0));
+      if (par >= 1) {
+        const m = BigInt(par);
+        const scaled = (bytes * tokens + m - 1n) / m;
+        raw = scaled > bytes ? scaled : bytes;
+      } else {
+        raw = bytes;
+      }
+    } else if (mem.kind === 'flat') {
+      raw = BigInt(Math.max(0, Math.floor(mem.bytes)));
+    } else if (mem.kind === 'proportional') {
+      const p = BigInt(Math.max(0, Math.floor(mem.peakBytes)));
+      const m = BigInt(Math.max(1, Math.floor(mem.measuredJobs)));
+      const scaled = (p * tokens + m - 1n) / m;
+      raw = scaled > p ? scaled : p;
+    } else {
+      raw = BigInt(Math.max(0, Math.floor(mem.baseBytes))) + BigInt(Math.max(0, Math.floor(mem.perJobBytes))) * tokens;
+    }
+    return raw > floor ? raw : floor;
+  };
+
+  const oracleFit = (ask: PoolAsk, most: bigint, room: bigint): bigint => {
+    if (most <= 0n) return 0n;
+    const floor = BigInt(Math.max(0, Math.floor(ask.floor ?? 0)));
+    if (room < floor) return 0n;
+    const mem = ask.memory;
+    if (typeof mem === 'number') {
+      const bytes = BigInt(Math.max(0, Math.floor(mem)));
+      const par = Math.max(0, Math.floor(ask.parallelism ?? 0));
+      if (par >= 1) {
+        if (bytes === 0n) return most;
+        if (room < bytes) return 0n;
+        const fit = (room * BigInt(par)) / bytes;
+        return fit < most ? fit : most;
+      }
+      return bytes <= room ? most : 0n;
+    }
+    if (mem.kind === 'flat') {
+      return BigInt(Math.max(0, Math.floor(mem.bytes))) <= room ? most : 0n;
+    }
+    if (mem.kind === 'proportional') {
+      const p = BigInt(Math.max(0, Math.floor(mem.peakBytes)));
+      if (p === 0n) return most;
+      if (room < p) return 0n;
+      const fit = (room * BigInt(Math.max(1, Math.floor(mem.measuredJobs)))) / p;
+      return fit < most ? fit : most;
+    }
+    const b = BigInt(Math.max(0, Math.floor(mem.baseBytes)));
+    if (room < b) return 0n;
+    const s = BigInt(Math.max(0, Math.floor(mem.perJobBytes)));
+    if (s === 0n) return most;
+    const fit = (room - b) / s;
+    return fit < most ? fit : most;
+  };
+
+  it('never byte-normalizes KiB inputs: exact 1,048,577 KiB flat fits 4 jobs in 1,048,577 KiB room without oversize', () => {
+    const ask: PoolAsk = { want: 4, memory: flatMemory(1_048_577) };
+    expect(chargeAtKib(ask, 4)).toBe(1_048_577);
+    expect(tokensFittingKib(ask, 4, 1_048_577)).toBe(4);
+    const res = admitKib([ask], 4, { capacity: 1_048_577, held: 0 });
+    expect(res.grants).toHaveLength(1);
+    expect(res.grants[0]?.tokens).toBe(4);
+    expect(res.grants[0]?.charge).toBe(1_048_577);
+    expect(res.grants[0]?.oversized).toBe(false);
+    expect(res.waiting).toBeNull();
+  });
+
+  it('matches exact unrounded BigInt oracle across small, MiB-threshold, and uint64/MAX_SAFE_INTEGER boundaries', () => {
+    const cases: readonly { ask: PoolAsk; most: number; room: number }[] = [
+      { ask: { want: 4, memory: flatMemory(1_048_577) }, most: 4, room: 1_048_577 },
+      { ask: { want: 4, memory: flatMemory(1_048_577) }, most: 4, room: 1_048_576 },
+      { ask: { want: 8, memory: proportionalMemory(1_048_577, 2) }, most: 8, room: 2_097_154 },
+      { ask: { want: 8, memory: affineMemory(1_048_577, 524_289) }, most: 8, room: 3_145_733 },
+      { ask: { want: 4, memory: flatMemory(Number.MAX_SAFE_INTEGER) }, most: 4, room: Number.MAX_SAFE_INTEGER },
+      { ask: { want: 4, memory: flatMemory(Number.MAX_SAFE_INTEGER) }, most: 4, room: Number.MAX_SAFE_INTEGER - 1 },
+      { ask: { want: 1_000_000, memory: proportionalMemory(0x1_0000_0000, 3) }, most: 1_000_000, room: 0x10_0000_0000 },
+      {
+        ask: { want: 1_000_000, memory: affineMemory(1_000_000_000_000, 1_000_000) },
+        most: 1_000_000,
+        room: 2_000_000_000_000,
+      },
+    ];
+    const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+    for (const c of cases) {
+      const expectedFit = oracleFit(c.ask, BigInt(c.most), BigInt(c.room));
+      expect(tokensFittingKib(c.ask, c.most, c.room)).toBe(Number(expectedFit > maxSafe ? maxSafe : expectedFit));
+      const expectedCharge = oracleCharge(c.ask, BigInt(c.most));
+      expect(chargeAtKib(c.ask, c.most)).toBe(Number(expectedCharge > maxSafe ? maxSafe : expectedCharge));
+      const adm = admitKib([c.ask], c.most, { capacity: c.room, held: 0 });
+      if (expectedFit > 0n) {
+        expect(adm.grants).toHaveLength(1);
+        expect(adm.grants[0]?.tokens).toBe(Number(expectedFit));
+        expect(adm.grants[0]?.oversized).toBe(false);
+        const grantedCharge = oracleCharge(c.ask, expectedFit);
+        expect(adm.grants[0]?.charge).toBe(Number(grantedCharge > maxSafe ? maxSafe : grantedCharge));
+      } else {
+        // Sole oversized exception on empty holder set when C(1) > room
+        expect(adm.grants).toHaveLength(1);
+        expect(adm.grants[0]?.tokens).toBe(1);
+        expect(adm.grants[0]?.oversized).toBe(true);
+      }
+    }
+
+    const scaleArb = fc.oneof(
+      fc.integer({ min: 0, max: 5_000_000 }),
+      fc.integer({ min: 0x0fff_0000_0000, max: 0x0010_0000_0000_0000 }),
+    );
+    const modelArb = fc.oneof(
+      scaleArb.map((b) => flatMemory(b)),
+      fc.tuple(scaleArb, fc.integer({ min: 1, max: 64 })).map(([p, m]) => proportionalMemory(p, m)),
+      fc.tuple(scaleArb, fc.integer({ min: 0, max: 100_000_000 })).map(([b, s]) => affineMemory(b, s)),
+    );
+    fc.assert(
+      fc.property(
+        modelArb,
+        fc.integer({ min: 0, max: 5_000_000 }),
+        fc.integer({ min: 1, max: 64 }),
+        scaleArb,
+        (memory, floor, most, room) => {
+          const ask: PoolAsk = { want: most, memory, floor };
+          const expFit = oracleFit(ask, BigInt(most), BigInt(room));
+          const expCharge = oracleCharge(ask, BigInt(most));
+          expect(tokensFittingKib(ask, most, room)).toBe(Number(expFit > maxSafe ? maxSafe : expFit));
+          expect(chargeAtKib(ask, most)).toBe(Number(expCharge > maxSafe ? maxSafe : expCharge));
+          const adm = admitKib([ask], most, { capacity: room, held: 0 });
+          const c1 = oracleCharge(ask, 1n);
+          if (expFit > 0n) {
+            expect(adm.grants[0]?.tokens).toBe(Number(expFit));
+            expect(adm.grants[0]?.oversized).toBe(false);
+          } else if (c1 > BigInt(room)) {
+            expect(adm.grants[0]?.tokens).toBe(1);
+            expect(adm.grants[0]?.oversized).toBe(true);
+          }
+        },
+      ),
+      { seed: 20261216, numRuns: 200 },
+    );
+  });
+
+  it('rejects unenforced and rusage-fallback samples before insertion and never promotes them to flat fallback', () => {
+    const enforced = recordPeakObservation(
+      [],
+      { jobs: 4, peakBytes: 4 * GiB, source: 'tree', enforcedJobs: true },
+      true,
+    );
+    expect(enforced).toHaveLength(1);
+    // Unenforced observation at the same width MUST NOT overwrite the enforced observation.
+    const afterUnenforced = recordPeakObservation(
+      enforced,
+      { jobs: 4, peakBytes: 9 * GiB, source: 'tree', enforcedJobs: false },
+      true,
+    );
+    expect(afterUnenforced).toEqual(enforced);
+    // Fallback observation MUST NOT be recorded either.
+    const afterFallback = recordPeakObservation(
+      enforced,
+      { jobs: 8, peakBytes: 12 * GiB, source: 'rusage-fallback', enforcedJobs: true },
+      true,
+    );
+    expect(afterFallback).toEqual(enforced);
+    // Only unenforced / fallback observations in history must fall back to cold prior, never legacy-flat!
+    const est = estimateMemoryRequest({
+      workload: 'rust-build',
+      demandJobs: 8,
+      capacityBytes: 32 * GiB,
+      observations: [{ jobs: 4, peakBytes: 2 * GiB, source: 'tree', enforcedJobs: false }],
+    });
+    expect(est.basis).toBe('cold-rust');
+  });
+});
