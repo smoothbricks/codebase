@@ -2903,43 +2903,67 @@ describe('native-fixture-compile singleflight precompilation', () => {
         expect(selfSigtermRes.signal).toBe('SIGTERM');
 
         // (6) Waiter exits WITHOUT a positive `ownerRetired` report (killed with SIGKILL) while a
-        //     detached descendant STILL keeps `stderr` open: `runMeasuredCompile` MUST observe
-        //     `exit` independently of stdio `close`, settle promptly with operational failure,
-        //     taint the lock (refusing a queued conflicting grant with `lock-tainted`), and send
-        //     ZERO post-exit signals to the dead waiter PID!
+        //     detached test-controlled writer (ZERO sleeps!) STILL keeps `stderr` open:
+        //     `runMeasuredCompile` MUST observe `exit` independently of stdio `close`, settle
+        //     promptly while the writer is STILL ALIVE, taint the lock (refusing a queued
+        //     conflicting grant with `lock-tainted`), and send ZERO post-exit signals to the waiter!
         const orphanGateDir = await ownedSocketDirectory('orphan-stderr-', 'g.sock');
         const orphanGateSock = join(orphanGateDir, 'g.sock');
-        const orphanReady = Promise.withResolvers<{ waiterPid: number; childPid: number; orphanPid: number }>();
+        const orphanReady = Promise.withResolvers<{ waiterPid: number; orphanPid: number }>();
+        const childReady = Promise.withResolvers<number>();
+        const releaseSockets = new Set<Socket>();
         const orphanServer = createServer((sock) => {
+          releaseSockets.add(sock);
+          sock.on('close', () => releaseSockets.delete(sock));
           let obuf = '';
           sock.on('data', (c) => {
             obuf += c.toString('utf8');
-            const m = /WAITER:(\d+):CHILD:(\d+):ORPHAN:(\d+)/.exec(obuf);
-            if (m !== null) {
-              orphanReady.resolve({ waiterPid: Number(m[1]), childPid: Number(m[2]), orphanPid: Number(m[3]) });
-              sock.end();
+            const mOrphan = /WAITER:(\d+):ORPHAN:(\d+)/.exec(obuf);
+            if (mOrphan !== null) {
+              orphanReady.resolve({ waiterPid: Number(mOrphan[1]), orphanPid: Number(mOrphan[2]) });
+            }
+            const mChild = /CHILD:(\d+)/.exec(obuf);
+            if (mChild !== null) {
+              childReady.resolve(Number(mChild[1]));
             }
           });
         });
         await new Promise<void>((done) => orphanServer.listen(orphanGateSock, done));
         let orphanPidToClean = 0;
         let childPidToClean = 0;
-        let orphanCleaned = false;
-        let childCleaned = false;
         const postExitAbort = new AbortController();
         try {
-          const orphanNotify = join(root, 'notify-orphan.cjs');
+          // Test-controlled writer: connects to `orphanGateSock`, announces PID, and blocks until the
+          // test explicitly closes its socket in `finally` (ZERO sleeps!).
+          const holdWriterScript = join(root, 'hold-stderr-writer.cjs');
           writeFileSync(
-            orphanNotify,
+            holdWriterScript,
+            [
+              `const net = require('node:net');`,
+              `const s = net.connect(${JSON.stringify(orphanGateSock)}, () => {`,
+              `  s.write('WAITER:' + process.env.WAITER_PID + ':ORPHAN:' + process.pid + '\\n');`,
+              `});`,
+              `s.on('close', () => process.exit(0));`,
+              `s.on('error', () => process.exit(0));`,
+            ].join('\n'),
+          );
+          const launchOrphanScript = join(root, 'launch-orphan-holder.cjs');
+          writeFileSync(
+            launchOrphanScript,
             [
               `const { spawn } = require('node:child_process');`,
               `const net = require('node:net');`,
-              // Spawn a detached sleeper inheriting stderr (fd 2) so stderr stays open even after `peak-waiter` dies!
-              `const orphan = spawn('/bin/sh', ['-c', 'sleep 30'], { detached: true, stdio: ['ignore', 'ignore', 2] });`,
-              `orphan.unref();`,
-              `const s = net.connect(${JSON.stringify(orphanGateSock)}, () => {`,
-              `  s.end('WAITER:' + process.env.WAITER_PID + ':CHILD:' + process.env.CHILD_PID + ':ORPHAN:' + orphan.pid + '\\n');`,
+              `const orphan = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(holdWriterScript)}], {`,
+              `  detached: true,`,
+              `  stdio: ['ignore', 'ignore', 2],`,
+              `  env: { ...process.env, WAITER_PID: process.env.WAITER_PID },`,
               `});`,
+              `orphan.unref();`,
+              `const cs = net.connect(${JSON.stringify(orphanGateSock)}, () => {`,
+              `  cs.write('CHILD:' + process.pid + '\\n');`,
+              `});`,
+              `cs.on('close', () => process.exit(0));`,
+              `cs.on('error', () => process.exit(0));`,
             ].join('\n'),
           );
           const orphanCompile = runMeasuredCompile({
@@ -2958,12 +2982,12 @@ describe('native-fixture-compile singleflight precompilation', () => {
               file: '/bin/sh',
               args: [
                 '-c',
-                `WAITER_PID=$PPID CHILD_PID=$$ ${JSON.stringify(process.execPath)} ${JSON.stringify(orphanNotify)}; exec sleep 30`,
+                `WAITER_PID=$PPID exec ${JSON.stringify(process.execPath)} ${JSON.stringify(launchOrphanScript)}`,
               ],
             }),
           });
-          const { waiterPid, childPid, orphanPid } = await Promise.race([
-            orphanReady.promise,
+          const [{ waiterPid, orphanPid }, childPid] = await Promise.race([
+            Promise.all([orphanReady.promise, childReady.promise]),
             orphanCompile.then((r) => {
               throw new Error(`orphanCompile settled before orphan started: ${JSON.stringify(r)}`);
             }),
@@ -2998,9 +3022,8 @@ describe('native-fixture-compile singleflight precompilation', () => {
           process.kill(waiterPid, 'SIGKILL');
           const killSpy = spyOn(process, 'kill');
           try {
-            // Must settle promptly on `exit` even though `orphanPid` still holds `stderr` open!
+            // Must settle promptly on `exit` even though `orphanPid` STILL holds `stderr` open!
             const orphanRes = await orphanCompile;
-            // Even aborting after exit must not signal the dead waiter PID.
             postExitAbort.abort();
             expect(orphanRes.ok).toBe(false);
             expect(orphanRes.error ?? '').toContain('owner-guard waiter exited without confirming retirement');
@@ -3014,35 +3037,235 @@ describe('native-fixture-compile singleflight precompilation', () => {
           } finally {
             killSpy.mockRestore();
           }
+          // Assert the test-controlled writer is STILL ALIVE at the exact moment `orphanCompile` settled!
+          let writerStillAlive = true;
           try {
-            process.kill(-orphanPidToClean, 'SIGKILL');
-            orphanCleaned = true;
+            process.kill(orphanPidToClean, 0);
           } catch {
-            orphanCleaned = true;
+            writerStillAlive = false;
           }
+          expect(writerStillAlive).toBe(true);
+        } finally {
+          for (const s of releaseSockets) s.destroy();
+          await new Promise<void>((done) => orphanServer.close(() => done()));
+          for (const pid of [orphanPidToClean, childPidToClean]) {
+            if (pid > 0) {
+              try {
+                process.kill(pid, 'SIGKILL');
+              } catch {
+                // Already exited on socket close.
+              }
+            }
+          }
+          rmSync(orphanGateDir, { recursive: true, force: true });
+        }
+
+        // (7) Zero-exit compile with NO pool/owner guard (`inherited: null`) and NO supervisor
+        //     (`subtreeOwner: null`) whose detached writer holds `stderr` open on a test-controlled
+        //     release socket: keeping cancellation armed through stdio EOF MUST cut off open stdio
+        //     on `AbortSignal` WITHOUT signalling the already-exited waiter PID, WITHOUT flushing
+        //     truncated partial stdout, and WITHOUT training `peakHistory`!
+        const noGuardGateDir = await ownedSocketDirectory('noguard-stderr-', 'g.sock');
+        const noGuardGateSock = join(noGuardGateDir, 'g.sock');
+        const noGuardWriterReady = Promise.withResolvers<number>();
+        const noGuardReleaseSockets = new Set<Socket>();
+        const noGuardServer = createServer((sock) => {
+          noGuardReleaseSockets.add(sock);
+          sock.on('close', () => noGuardReleaseSockets.delete(sock));
+          let nbuf = '';
+          sock.on('data', (c) => {
+            nbuf += c.toString('utf8');
+            const m = /WRITER:(\d+)/.exec(nbuf);
+            if (m !== null) noGuardWriterReady.resolve(Number(m[1]));
+          });
+        });
+        await new Promise<void>((done) => noGuardServer.listen(noGuardGateSock, done));
+        let noGuardWriterPid = 0;
+        try {
+          const noGuardHolder = join(root, 'noguard-holder.cjs');
+          writeFileSync(
+            noGuardHolder,
+            [
+              `const net = require('node:net');`,
+              `const s = net.connect(${JSON.stringify(noGuardGateSock)}, () => {`,
+              `  s.write('WRITER:' + process.pid + '\\n');`,
+              `});`,
+              `s.on('close', () => process.exit(0));`,
+              `s.on('error', () => process.exit(0));`,
+            ].join('\n'),
+          );
+          const noGuardLauncher = join(root, 'noguard-launcher.cjs');
+          writeFileSync(
+            noGuardLauncher,
+            [
+              `const { spawn } = require('node:child_process');`,
+              `const w = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(noGuardHolder)}], {`,
+              `  detached: true,`,
+              `  stdio: ['ignore', 'ignore', 2],`,
+              `});`,
+              `w.unref();`,
+              // Write a truncated partial stdout chunk (no trailing newline) and exit 0 immediately!
+              `process.stdout.write('TRUNCATED_PARTIAL_LINE');`,
+              `process.exit(0);`,
+            ].join('\n'),
+          );
+          const noGuardAbort = new AbortController();
+          const noGuardExited = Promise.withResolvers<number | undefined>();
+          const noGuardStdoutLines: string[] = [];
+          const noGuardVerdictDir = join(root, 'verdict-noguard-cutoff');
+          const noGuardCompile = runMeasuredCompile({
+            label: 'serial-cancel:noguard-open-stderr',
+            workload: 'rust-precompile',
+            demandJobs: 2,
+            cwd: root,
+            env: { PATH: process.env.PATH },
+            inherited: null,
+            subtreeOwner: null,
+            verdictDirectory: noGuardVerdictDir,
+            withdrawn: noGuardAbort.signal,
+            appendStderr: () => {},
+            readMemoryBytes: async () => 32 * GIB,
+            onProcessExit: (pid) => noGuardExited.resolve(pid),
+            spawnTarget: () => ({
+              file: process.execPath,
+              args: [noGuardLauncher],
+              onStdoutLine: (line) => noGuardStdoutLines.push(line),
+            }),
+          });
+          const [writerPid, exitedWaiterPid] = await Promise.race([
+            Promise.all([noGuardWriterReady.promise, noGuardExited.promise]),
+            noGuardCompile.then((r) => {
+              throw new Error(`noGuardCompile settled before exit+writer readiness: ${JSON.stringify(r)}`);
+            }),
+          ]);
+          noGuardWriterPid = writerPid;
+
+          // Waiter has ALREADY exited (`waiterExited === true`) while `writerPid` still holds `stderr` open!
+          const killSpy = spyOn(process, 'kill');
           try {
-            process.kill(-childPidToClean, 'SIGKILL');
-            childCleaned = true;
+            noGuardAbort.abort();
+            const noGuardRes = await noGuardCompile;
+            expect(noGuardRes.ok).toBe(false);
+            expect(noGuardRes.cancelled).toBe(true);
+            expect(noGuardRes.error ?? '').toContain('output stream remained open after process exit (cancelled)');
+            // Truncated partial line MUST NOT be flushed on forced stdio cutoff!
+            expect(noGuardStdoutLines).toEqual([]);
+            if (exitedWaiterPid !== undefined) {
+              const signalsToDeadWaiter = killSpy.mock.calls.filter(([pid]) => pid === exitedWaiterPid);
+              expect(signalsToDeadWaiter).toEqual([]);
+            }
+          } finally {
+            killSpy.mockRestore();
+          }
+          // Writer MUST STILL BE ALIVE at the exact moment `noGuardCompile` settled!
+          let noGuardWriterAlive = true;
+          try {
+            process.kill(noGuardWriterPid, 0);
           } catch {
-            childCleaned = true;
+            noGuardWriterAlive = false;
+          }
+          expect(noGuardWriterAlive).toBe(true);
+          // ZERO peakHistory trained!
+          const noGuardPeak = await readLastPeak(noGuardVerdictDir);
+          expect(noGuardPeak.ok).toBe(true);
+          if (noGuardPeak.ok) {
+            expect(noGuardPeak.history).toEqual([]);
           }
         } finally {
-          if (orphanPidToClean > 0 && !orphanCleaned) {
+          for (const s of noGuardReleaseSockets) s.destroy();
+          await new Promise<void>((done) => noGuardServer.close(() => done()));
+          if (noGuardWriterPid > 0) {
             try {
-              process.kill(-orphanPidToClean, 'SIGKILL');
+              process.kill(noGuardWriterPid, 'SIGKILL');
             } catch {
-              // Already dead.
+              // Already exited on socket close.
             }
           }
-          if (childPidToClean > 0 && !childCleaned) {
-            try {
-              process.kill(-childPidToClean, 'SIGKILL');
-            } catch {
-              // Already dead.
-            }
-          }
-          await new Promise<void>((done) => orphanServer.close(() => done()));
-          rmSync(orphanGateDir, { recursive: true, force: true });
+          rmSync(noGuardGateDir, { recursive: true, force: true });
+        }
+
+        // (8) Verified nonzero exit (`exit 2`): `runMeasuredCompile` MUST drain stdio through real
+        //     EOF under the same bounded policy (even when a final diagnostic line arrives AFTER
+        //     process exit before EOF!) and flush the final partial stdout diagnostic intact!
+        const diagGateDir = await ownedSocketDirectory('nonzero-diag-', 'g.sock');
+        const diagGateSock = join(diagGateDir, 'g.sock');
+        const diagWriterReady = Promise.withResolvers<Socket>();
+        const diagSockets = new Set<Socket>();
+        const diagServer = createServer((sock) => {
+          diagSockets.add(sock);
+          sock.on('close', () => diagSockets.delete(sock));
+          diagWriterReady.resolve(sock);
+        });
+        await new Promise<void>((done) => diagServer.listen(diagGateSock, done));
+        try {
+          const postExitWriter = join(root, 'nonzero-post-exit-writer.cjs');
+          writeFileSync(
+            postExitWriter,
+            [
+              `const net = require('node:net');`,
+              `const s = net.connect(${JSON.stringify(diagGateSock)});`,
+              `s.on('close', () => {`,
+              `  process.stderr.write('POST_EXIT_FINAL_STDERR_DIAGNOSTIC\\n');`,
+              `  process.stdout.write('POST_EXIT_FINAL_STDOUT_DIAGNOSTIC');`,
+              `  process.exit(0);`,
+              `});`,
+            ].join('\n'),
+          );
+          const nonzeroLauncher = join(root, 'nonzero-launcher.cjs');
+          writeFileSync(
+            nonzeroLauncher,
+            [
+              `const { spawn } = require('node:child_process');`,
+              `const w = spawn(${JSON.stringify(process.execPath)}, [${JSON.stringify(postExitWriter)}], {`,
+              `  detached: true,`,
+              `  stdio: ['ignore', 1, 2],`,
+              `});`,
+              `w.unref();`,
+              `process.stdout.write('FIRST_STDOUT_LINE\\n');`,
+              `process.exit(2);`,
+            ].join('\n'),
+          );
+          const nonzeroExited = Promise.withResolvers<void>();
+          const nonzeroStdout: string[] = [];
+          let nonzeroStderr = '';
+          const nonzeroCompile = runMeasuredCompile({
+            label: 'serial-cancel:verified-nonzero-eof',
+            workload: 'rust-precompile',
+            demandJobs: 2,
+            cwd: root,
+            env: { PATH: process.env.PATH },
+            inherited: null,
+            subtreeOwner: null,
+            verdictDirectory: join(root, 'verdict-nonzero-eof'),
+            appendStderr: (chunk) => {
+              nonzeroStderr += chunk;
+            },
+            readMemoryBytes: async () => 32 * GIB,
+            onProcessExit: () => nonzeroExited.resolve(),
+            spawnTarget: () => ({
+              file: process.execPath,
+              args: [nonzeroLauncher],
+              onStdoutLine: (line) => nonzeroStdout.push(line),
+            }),
+          });
+          // Wait until BOTH the writer is connected AND the main waiter process has exited (`exit 2`),
+          // THEN release the writer so its final diagnostic lines arrive AFTER process exit before EOF!
+          const [diagSock] = await Promise.race([
+            Promise.all([diagWriterReady.promise, nonzeroExited.promise]),
+            nonzeroCompile.then((r) => {
+              throw new Error(`nonzeroCompile settled before writer release: ${JSON.stringify(r)}`);
+            }),
+          ]);
+          diagSock.end();
+          const nonzeroRes = await nonzeroCompile;
+          expect(nonzeroRes.ok).toBe(false);
+          expect(nonzeroRes.exitCode).toBe(2);
+          expect(nonzeroStdout).toEqual(['FIRST_STDOUT_LINE', 'POST_EXIT_FINAL_STDOUT_DIAGNOSTIC']);
+          expect(nonzeroStderr).toContain('POST_EXIT_FINAL_STDERR_DIAGNOSTIC');
+        } finally {
+          for (const s of diagSockets) s.destroy();
+          await new Promise<void>((done) => diagServer.close(() => done()));
+          rmSync(diagGateDir, { recursive: true, force: true });
         }
       } finally {
         releaseAttach.resolve();

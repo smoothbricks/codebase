@@ -816,6 +816,8 @@ export interface RunMeasuredCompileOptions {
   readonly readMemoryBytes?: () => Promise<number | null>;
   /** Optional override for tests (replaces `cowshedSubtreeOwner`). */
   readonly subtreeOwner?: SubtreeOwner | null | undefined;
+  /** Optional lifecycle notification fired when the spawned waiter/command process emits `exit`. */
+  readonly onProcessExit?: (pid: number | undefined) => void;
 }
 
 export interface MeasuredCompileResult {
@@ -848,6 +850,7 @@ async function runWithWaiterAndSubtree(
   appendStderr: (chunk: string) => void,
   cancelSignal?: AbortSignal,
   requireOwnerGuard = false,
+  onProcessExit?: (pid: number | undefined) => void,
 ): Promise<{
   readonly exitCode: number;
   readonly signal: NodeJS.Signals | null;
@@ -942,6 +945,7 @@ async function runWithWaiterAndSubtree(
 
   let waiterExited = false;
   let stdioClosed = false;
+  let forcedStdioCutoff = false;
   let timedOut = false;
   let cancelled = false;
   let retireError: string | null = null;
@@ -965,6 +969,19 @@ async function runWithWaiterAndSubtree(
   const closed = new Promise<void>((done) => {
     resolveClosed = done;
   });
+
+  const cutoffOpenStdio = (cause: string): void => {
+    forcedStdioCutoff = true;
+    retireError ??= cause;
+    appendStderr(`cowshed: ${cause}\n`);
+    stdoutBuffer = '';
+    if (!stdioClosed) {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      stdioClosed = true;
+      resolveClosed();
+    }
+  };
 
   const terminateTree = (): Promise<void> => {
     if (termination !== null) return termination;
@@ -1045,8 +1062,12 @@ async function runWithWaiterAndSubtree(
 
   if (timeoutMs !== undefined && timeoutMs > 0) {
     timeoutHandle = setTimeout(() => {
-      if (waiterExited) return;
+      if (stdioClosed) return;
       timedOut = true;
+      if (waiterExited) {
+        cutoffOpenStdio(`output stream remained open after process exit (timed out after ${timeoutMs}ms)`);
+        return;
+      }
       appendStderr(`cowshed: compile timed out after ${timeoutMs}ms; terminating process tree\n`);
       void terminateTree();
     }, timeoutMs);
@@ -1054,8 +1075,12 @@ async function runWithWaiterAndSubtree(
   }
 
   const onCancel = (): void => {
-    if (waiterExited) return;
+    if (stdioClosed) return;
     cancelled = true;
+    if (waiterExited) {
+      cutoffOpenStdio('output stream remained open after process exit (cancelled)');
+      return;
+    }
     appendStderr('cowshed: compile cancelled; terminating process tree\n');
     void terminateTree();
   };
@@ -1086,11 +1111,14 @@ async function runWithWaiterAndSubtree(
     if (!waiterExited) {
       waiterExited = true;
       resolveExit({ code, signal });
+      onProcessExit?.(child.pid);
     }
   });
 
   child.once('close', (code, signal) => {
-    flushStdout();
+    if (!forcedStdioCutoff) {
+      flushStdout();
+    }
     if (!waiterExited) {
       waiterExited = true;
       resolveExit({ code, signal });
@@ -1101,91 +1129,100 @@ async function runWithWaiterAndSubtree(
     }
   });
 
-  // Always await real child `exit` + any in-flight termination before proceeding to retirement.
-  const status = await exited;
-  clearTimeout(timeoutHandle);
-  cancelSignal?.removeEventListener('abort', onCancel);
-  if (termination !== null) {
-    await termination;
-  }
+  let status: { code: number | null; signal: NodeJS.Signals | null };
+  // Keep deadline & cancellation armed all the way through stdio `closed` (EOF) so a lingering
+  // writer holding stdout/stderr open after exit is cut off cleanly without signalling a dead PID.
+  try {
+    status = await exited;
+    if (termination !== null) {
+      await termination;
+    }
 
-  let waiterRetiredOk = false;
-  // Always verify owned-subtree retirement BEFORE returning/releasing grants!
-  if (owner !== null && admissionPromise !== null) {
-    const admitted = await admissionPromise;
-    if (admitted.kind === 'admitted') {
-      const retired = await owner.retire(admitted.handle, killAfterMs);
-      if (retired.kind === 'failed') {
-        const msg = `could not retire compile subtree: ${retired.detail}`;
-        retireError ??= msg;
-        appendStderr(`cowshed: ${msg}\n`);
-      } else if (retired.kind === 'refused') {
-        const msg = `supervisor refused compile subtree retirement (${retired.reason})`;
+    let waiterRetiredOk = false;
+    // Always verify owned-subtree retirement BEFORE returning/releasing grants!
+    if (owner !== null && admissionPromise !== null) {
+      const admitted = await admissionPromise;
+      if (admitted.kind === 'admitted') {
+        const retired = await owner.retire(admitted.handle, killAfterMs);
+        if (retired.kind === 'failed') {
+          const msg = `could not retire compile subtree: ${retired.detail}`;
+          retireError ??= msg;
+          appendStderr(`cowshed: ${msg}\n`);
+        } else if (retired.kind === 'refused') {
+          const msg = `supervisor refused compile subtree retirement (${retired.reason})`;
+          retireError ??= msg;
+          appendStderr(`cowshed: ${msg}\n`);
+        } else {
+          waiterRetiredOk = true;
+        }
+      } else if (admitted.kind === 'refused') {
+        const msg = `supervisor refused compile subtree admission (${admitted.reason})`;
         retireError ??= msg;
         appendStderr(`cowshed: ${msg}\n`);
       } else {
-        waiterRetiredOk = true;
-      }
-    } else if (admitted.kind === 'refused') {
-      const msg = `supervisor refused compile subtree admission (${admitted.reason})`;
-      retireError ??= msg;
-      appendStderr(`cowshed: ${msg}\n`);
-    } else {
-      const msg = `compile subtree admission failed: ${admitted.detail}`;
-      retireError ??= msg;
-      appendStderr(`cowshed: ${msg}\n`);
-    }
-  } else if (requireOwnerGuard) {
-    // Consume the surviving `peak-waiter`'s affirmative retirement verdict instead of blindly
-    // signalling a remembered numeric PGID after the waiter already retired its owned tree
-    // (`specs/cowshed/11_shell.md:232-240`). Missing evidence fails closed (tainting locks).
-    const waiterRetired = waiterReport === null ? null : await waiterReport.ownerRetired;
-    if (waiterRetired === null) {
-      const msg = 'owner-guard waiter exited without confirming retirement';
-      retireError ??= msg;
-      appendStderr(`cowshed: ${msg}\n`);
-    } else if (!waiterRetired.ok) {
-      retireError ??= waiterRetired.reason;
-      appendStderr(`cowshed: ${waiterRetired.reason}\n`);
-    } else {
-      waiterRetiredOk = true;
-    }
-  } else if ((timedOut || cancelled) && child.pid !== undefined && process.platform !== 'win32') {
-    try {
-      const membersLeft = await killProcessGroup(child.pid, DEADLINE_PATIENCE, (group) => {
-        signalProcessGroup(group, 'SIGKILL');
-      });
-      if (membersLeft) {
-        const msg = describeMembersLeft(child.pid);
+        const msg = `compile subtree admission failed: ${admitted.detail}`;
         retireError ??= msg;
         appendStderr(`cowshed: ${msg}\n`);
       }
-    } catch (error) {
-      const msg = `failed to verify compile process group ${child.pid} empty: ${error instanceof Error ? error.message : String(error)}`;
-      retireError ??= msg;
-      appendStderr(`cowshed: ${msg}\n`);
+    } else if (requireOwnerGuard) {
+      // Consume the surviving `peak-waiter`'s affirmative retirement verdict instead of blindly
+      // signalling a remembered numeric PGID after the waiter already retired its owned tree
+      // (`specs/cowshed/11_shell.md:232-240`). Missing evidence fails closed (tainting locks).
+      const waiterRetired = waiterReport === null ? null : await waiterReport.ownerRetired;
+      if (waiterRetired === null) {
+        const msg = 'owner-guard waiter exited without confirming retirement';
+        retireError ??= msg;
+        appendStderr(`cowshed: ${msg}\n`);
+      } else if (!waiterRetired.ok) {
+        retireError ??= waiterRetired.reason;
+        appendStderr(`cowshed: ${waiterRetired.reason}\n`);
+      } else {
+        waiterRetiredOk = true;
+      }
+    } else if ((timedOut || cancelled) && child.pid !== undefined && process.platform !== 'win32') {
+      try {
+        const membersLeft = await killProcessGroup(child.pid, DEADLINE_PATIENCE, (group) => {
+          signalProcessGroup(group, 'SIGKILL');
+        });
+        if (membersLeft) {
+          const msg = describeMembersLeft(child.pid);
+          retireError ??= msg;
+          appendStderr(`cowshed: ${msg}\n`);
+        }
+      } catch (error) {
+        const msg = `failed to verify compile process group ${child.pid} empty: ${error instanceof Error ? error.message : String(error)}`;
+        retireError ??= msg;
+        appendStderr(`cowshed: ${msg}\n`);
+      }
     }
-  }
 
-  if (waiterReport !== null) {
-    const waiterRetireErr = await waiterReport.retireFailed;
-    if (waiterRetireErr !== null) {
-      retireError ??= waiterRetireErr;
-      appendStderr(`cowshed: ${waiterRetireErr}\n`);
+    if (waiterReport !== null) {
+      const waiterRetireErr = await waiterReport.retireFailed;
+      if (waiterRetireErr !== null) {
+        retireError ??= waiterRetireErr;
+        appendStderr(`cowshed: ${waiterRetireErr}\n`);
+      }
     }
-  }
 
-  // Drain output streams normally when retirement succeeded and exit was clean; otherwise destroy
-  // owned stream readers immediately so a surviving detached descendant keeping `stderr` open can
-  // NEVER hang settlement or delay lock tainting.
-  if (retireError === null && status.code === 0 && !timedOut && !cancelled && (!requireOwnerGuard || waiterRetiredOk)) {
-    await closed;
-  } else {
-    flushStdout();
-    if (!stdioClosed) {
+    // Drain output streams through real EOF under the armed deadline/cancellation policy whenever
+    // retirement is verified (for BOTH exit-0 AND nonzero exits so final diagnostics arrive intact).
+    // On unverified retirement, timeout, or cancellation, cut off open streams immediately without
+    // flushing truncated partial stdout lines.
+    const retirementVerified =
+      retireError === null && !timedOut && !cancelled && (!requireOwnerGuard || waiterRetiredOk);
+    if (retirementVerified) {
+      await closed;
+    } else if (!stdioClosed) {
+      forcedStdioCutoff = true;
+      stdoutBuffer = '';
       child.stdout?.destroy();
       child.stderr?.destroy();
+      stdioClosed = true;
+      resolveClosed();
     }
+  } finally {
+    clearTimeout(timeoutHandle);
+    cancelSignal?.removeEventListener('abort', onCancel);
   }
 
   const peak: LeafPeak =
@@ -1444,6 +1481,7 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
         options.appendStderr,
         cancelController.signal,
         requireOwnerGuard,
+        options.onProcessExit,
       );
       exitCode = ran.exitCode;
       signal = ran.signal;
