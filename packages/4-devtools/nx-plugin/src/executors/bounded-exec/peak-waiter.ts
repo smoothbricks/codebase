@@ -108,6 +108,7 @@ async function attachOwnerGuard(socketPath: string, token: string): Promise<Owne
     const done = (value: OwnerGuardConnection | null): void => {
       if (settled) return;
       settled = true;
+      cancelBeforeAttach = null;
       resolve(value);
     };
     const timer = setTimeout(() => {
@@ -115,6 +116,16 @@ async function attachOwnerGuard(socketPath: string, token: string): Promise<Owne
       done(null);
     }, 5_000);
     timer.unref();
+    cancelBeforeAttach = () => {
+      if (attached) return;
+      clearTimeout(timer);
+      conn.destroy();
+      done(null);
+    };
+    if (cancelSignal !== null) {
+      cancelBeforeAttach();
+      return;
+    }
     conn.on('connect', () => {
       conn.write(`${JSON.stringify({ op: 'attach-owner', version: 2, ownerToken: token })}\n`);
     });
@@ -188,10 +199,12 @@ async function attachOwnerGuard(socketPath: string, token: string): Promise<Owne
 // (nothing spawned); signals arriving AFTER `Bun.spawn` escalate `SIGTERM -> killAfterMs -> SIGKILL`
 // against the command's own group and retire all retained descendants before exiting.
 let cancelSignal: NodeJS.Signals | null = null;
+let cancelBeforeAttach: (() => void) | null = null;
 let cancelAfterSpawn: ((sig: NodeJS.Signals) => void) | null = null;
 const ignore = (): void => {};
 const onGuardedSignal = (sig: NodeJS.Signals): void => {
   cancelSignal ??= sig;
+  cancelBeforeAttach?.();
   cancelAfterSpawn?.(sig);
 };
 const installedHandlers: readonly (readonly [NodeJS.Signals, () => void])[] = wantsOwnerGuard
@@ -203,6 +216,11 @@ for (const [signal, handler] of installedHandlers) {
 
 let ownerGuard: OwnerGuardConnection | null = null;
 if (wantsOwnerGuard) {
+  if (cancelSignal !== null) {
+    // Cancelled before attach started: nothing was spawned!
+    report({ ownerRetired: { ok: true } });
+    process.exit(signalExitCode(cancelSignal));
+  }
   ownerGuard = await attachOwnerGuard(ownerPoolSocket, ownerToken);
   if (ownerGuard === null) {
     if (cancelSignal !== null) {

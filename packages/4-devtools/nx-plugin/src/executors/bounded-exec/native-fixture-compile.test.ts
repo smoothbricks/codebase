@@ -2669,16 +2669,27 @@ describe('native-fixture-compile singleflight precompilation', () => {
       if (inherited === null) throw new Error('expected inherited pool');
 
       // (1) Cancellation while `attach-owner` is delayed at a proxy socket:
-      //     `peak-waiter` MUST NOT spawn the command, MUST send affirmative `owner-retired: { ok: true }`
-      //     once attach completes, and a conflicting lock request MUST then proceed cleanly!
+      //     `peak-waiter` MUST abort its pending `attach-owner` handshake immediately on SIGTERM,
+      //     MUST NOT spawn the command, MUST emit affirmative `ownerRetired: { ok: true }`, and a
+      //     conflicting lock request MUST then proceed cleanly with zero taint!
       const attachSaw = Promise.withResolvers<void>();
       const releaseAttach = Promise.withResolvers<void>();
+      const proxyClientClosed = Promise.withResolvers<void>();
+      let attachForwarded = false;
       const proxyDir = await ownedSocketDirectory('delay-attach-', 'p.sock');
       const proxySock = join(proxyDir, 'p.sock');
       const proxySockets = new Set<Socket>();
       const proxy = createServer((client) => {
+        let isAttachClient = false;
+        let clientClosed = false;
         proxySockets.add(client);
-        client.on('close', () => proxySockets.delete(client));
+        client.on('close', () => {
+          clientClosed = true;
+          proxySockets.delete(client);
+          if (isAttachClient) {
+            proxyClientClosed.resolve();
+          }
+        });
         const upstream = connect(inherited.socket);
         proxySockets.add(upstream);
         upstream.on('close', () => proxySockets.delete(upstream));
@@ -2689,9 +2700,13 @@ describe('native-fixture-compile singleflight precompilation', () => {
             const line = `${buf.slice(0, nl)}\n`;
             buf = buf.slice(nl + 1);
             if (line.includes('"op":"attach-owner"')) {
+              isAttachClient = true;
               attachSaw.resolve();
               void releaseAttach.promise.then(() => {
-                if (upstream.writable) upstream.write(line);
+                if (!clientClosed && upstream.writable) {
+                  attachForwarded = true;
+                  upstream.write(line);
+                }
               });
             } else if (upstream.writable) {
               upstream.write(line);
@@ -2737,9 +2752,12 @@ describe('native-fixture-compile singleflight precompilation', () => {
         ]);
         // Cancel BEFORE `attach-owner` is released!
         delayAbort.abort();
-        // Release `attach-owner` after cancellation has been signalled to `peak-waiter`.
+        // Wait for `peak-waiter` to receive SIGTERM and close its pending `attach-owner` socket
+        // before releasing the proxy gate (deterministic, zero sleeps/timers).
+        await proxyClientClosed.promise;
         releaseAttach.resolve();
         const delayedRes = await delayedCompile;
+        expect(attachForwarded).toBe(false);
         expect(delayedRes.ok).toBe(false);
         expect(delayedRes.cancelled).toBe(true);
         expect(delayedRes.error ?? '').not.toContain('retire');
