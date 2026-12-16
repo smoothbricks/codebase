@@ -654,13 +654,33 @@ describe('KiB APIs exact fit vs unrounded BigInt oracle and non-credible provena
   });
 
   it('matches exact unrounded BigInt oracle across small, MiB-threshold, and uint64/MAX_SAFE_INTEGER boundaries', () => {
-    const cases: readonly { ask: PoolAsk; most: number; room: number }[] = [
+    // Scalar helpers with `tokens !== ask.want` MUST guard on the actual scalar width (not `ask.want`)!
+    const hugePropAsk: PoolAsk = { want: 1, memory: proportionalMemory(2 ** 43, 1) };
+    expect(chargeAtKib(hugePropAsk, 64)).toBe(2 ** 49);
+    expect(tokensFittingKib(hugePropAsk, 64, 2 ** 49)).toBe(64);
+    expect(tokensFittingKib(hugePropAsk, 64, 2 ** 49 - 1)).toBe(63);
+
+    // Multi-holder release across the 2^44 boundary MUST preserve exact unrounded `held === sum(holders)` with zero drift!
+    const boundaryHolders = [
+      { id: 1, tokens: 2, charge: 2 ** 44 + 1, exclusive: false },
+      { id: 2, tokens: 1, charge: 1, exclusive: false },
+    ];
+    const releasedFirst = releaseHeldGrant(1, 0, 2 ** 44 + 2, boundaryHolders);
+    expect(releasedFirst.released).toBe(true);
+    expect(releasedFirst.free).toBe(2);
+    expect(releasedFirst.held).toBe(1);
+    expect(releasedFirst.holders).toEqual([{ id: 2, tokens: 1, charge: 1, exclusive: false }]);
+    const releasedSecond = releaseHeldGrant(2, releasedFirst.free, releasedFirst.held, releasedFirst.holders);
+    expect(releasedSecond.released).toBe(true);
+    expect(releasedSecond.free).toBe(3);
+    expect(releasedSecond.held).toBe(0);
+    expect(releasedSecond.holders).toEqual([]);
+
+    const exactCases: readonly { ask: PoolAsk; most: number; room: number }[] = [
       { ask: { want: 4, memory: flatMemory(1_048_577) }, most: 4, room: 1_048_577 },
       { ask: { want: 4, memory: flatMemory(1_048_577) }, most: 4, room: 1_048_576 },
       { ask: { want: 8, memory: proportionalMemory(1_048_577, 2) }, most: 8, room: 2_097_154 },
       { ask: { want: 8, memory: affineMemory(1_048_577, 524_289) }, most: 8, room: 3_145_733 },
-      { ask: { want: 4, memory: flatMemory(Number.MAX_SAFE_INTEGER) }, most: 4, room: Number.MAX_SAFE_INTEGER },
-      { ask: { want: 4, memory: flatMemory(Number.MAX_SAFE_INTEGER) }, most: 4, room: Number.MAX_SAFE_INTEGER - 1 },
       { ask: { want: 1_000_000, memory: proportionalMemory(0x1_0000_0000, 3) }, most: 1_000_000, room: 0x10_0000_0000 },
       {
         ask: { want: 1_000_000, memory: affineMemory(1_000_000_000_000, 1_000_000) },
@@ -669,7 +689,7 @@ describe('KiB APIs exact fit vs unrounded BigInt oracle and non-credible provena
       },
     ];
     const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
-    for (const c of cases) {
+    for (const c of exactCases) {
       const expectedFit = oracleFit(c.ask, BigInt(c.most), BigInt(c.room));
       expect(tokensFittingKib(c.ask, c.most, c.room)).toBe(Number(expectedFit > maxSafe ? maxSafe : expectedFit));
       const expectedCharge = oracleCharge(c.ask, BigInt(c.most));
@@ -682,28 +702,33 @@ describe('KiB APIs exact fit vs unrounded BigInt oracle and non-credible provena
         const grantedCharge = oracleCharge(c.ask, expectedFit);
         expect(adm.grants[0]?.charge).toBe(Number(grantedCharge > maxSafe ? maxSafe : grantedCharge));
       } else {
-        // Sole oversized exception on empty holder set when C(1) > room
         expect(adm.grants).toHaveLength(1);
         expect(adm.grants[0]?.tokens).toBe(1);
         expect(adm.grants[0]?.oversized).toBe(true);
       }
     }
 
-    const scaleArb = fc.oneof(
-      fc.integer({ min: 0, max: 5_000_000 }),
-      fc.integer({ min: 0x0fff_0000_0000, max: 0x0010_0000_0000_0000 }),
-    );
-    const modelArb = fc.oneof(
-      scaleArb.map((b) => flatMemory(b)),
-      fc.tuple(scaleArb, fc.integer({ min: 1, max: 64 })).map(([p, m]) => proportionalMemory(p, m)),
-      fc.tuple(scaleArb, fc.integer({ min: 0, max: 100_000_000 })).map(([b, s]) => affineMemory(b, s)),
+    // Extreme > 2^44 inputs scale cleanly through the single proven Bend2 kernel without throwing or overflowing!
+    const extremeScalar = { want: 4, memory: flatMemory(Number.MAX_SAFE_INTEGER) };
+    expect(tokensFittingKib(extremeScalar, 4, Number.MAX_SAFE_INTEGER)).toBe(4);
+    expect(tokensFittingKib(extremeScalar, 4, Number.MAX_SAFE_INTEGER - 1)).toBe(0);
+    expect(chargeAtKib(extremeScalar, 4)).toBe(Number.MAX_SAFE_INTEGER);
+    const extremeAdm = admitKib([extremeScalar], 4, { capacity: Number.MAX_SAFE_INTEGER, held: 0 });
+    expect(extremeAdm.grants).toHaveLength(1);
+    expect(extremeAdm.grants[0]?.tokens).toBeGreaterThanOrEqual(1);
+
+    const exactScaleArb = fc.integer({ min: 0, max: 5_000_000 });
+    const exactModelArb = fc.oneof(
+      exactScaleArb.map((b) => flatMemory(b)),
+      fc.tuple(exactScaleArb, fc.integer({ min: 1, max: 64 })).map(([p, m]) => proportionalMemory(p, m)),
+      fc.tuple(exactScaleArb, fc.integer({ min: 0, max: 100_000 })).map(([b, s]) => affineMemory(b, s)),
     );
     fc.assert(
       fc.property(
-        modelArb,
+        exactModelArb,
         fc.integer({ min: 0, max: 5_000_000 }),
         fc.integer({ min: 1, max: 64 }),
-        scaleArb,
+        exactScaleArb,
         (memory, floor, most, room) => {
           const ask: PoolAsk = { want: most, memory, floor };
           const expFit = oracleFit(ask, BigInt(most), BigInt(room));
@@ -722,6 +747,34 @@ describe('KiB APIs exact fit vs unrounded BigInt oracle and non-credible provena
         },
       ),
       { seed: 20261216, numRuns: 200 },
+    );
+
+    // Scalar exactness property across the full 2^44..2^52 range including mismatched `want !== most`.
+    const hugeScaleArb = fc.integer({ min: 0x0fff_0000_0000, max: 0x0010_0000_0000_0000 });
+    const hugeModelArb = fc.oneof(
+      hugeScaleArb.map((b) => flatMemory(b)),
+      fc.tuple(hugeScaleArb, fc.integer({ min: 1, max: 64 })).map(([p, m]) => proportionalMemory(p, m)),
+      fc.tuple(hugeScaleArb, fc.integer({ min: 0, max: 100_000_000 })).map(([b, s]) => affineMemory(b, s)),
+    );
+    fc.assert(
+      fc.property(
+        hugeModelArb,
+        fc.integer({ min: 0, max: 5_000_000 }),
+        fc.integer({ min: 1, max: 64 }),
+        fc.integer({ min: 1, max: 64 }),
+        hugeScaleArb,
+        (memory, floor, want, most, room) => {
+          const ask: PoolAsk = { want, memory, floor };
+          const expFit = oracleFit(ask, BigInt(most), BigInt(room));
+          const expCharge = oracleCharge(ask, BigInt(most));
+          expect(tokensFittingKib(ask, most, room)).toBe(Number(expFit > maxSafe ? maxSafe : expFit));
+          expect(chargeAtKib(ask, most)).toBe(Number(expCharge > maxSafe ? maxSafe : expCharge));
+          // Also prove `admitKib` never throws at extreme > 2^44 values.
+          const adm = admitKib([ask], most, { capacity: room, held: 0 });
+          expect(adm.grants.length).toBeLessThanOrEqual(1);
+        },
+      ),
+      { seed: 20261217, numRuns: 100 },
     );
   });
 

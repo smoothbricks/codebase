@@ -144,10 +144,42 @@ function clampBigToNumber(value: bigint): number {
 }
 
 /**
+ * Check whether a single scalar `charge_at` or `tokens_fitting` call fits cleanly in Bend2's
+ * 48-bit Nat bounds at `unit = 1` using the ACTUAL supplied `width` (never clamped by `ask.want`).
+ */
+function fitsKernelExactScalar(model: MemoryModel, floor: number | undefined, width: number, room?: number): boolean {
+  if (width > MAX_KERNEL_NAT) return false;
+  const widthBig = BigInt(Math.max(1, width));
+  const floorBig = toNonNegBigInt(floor);
+  const roomBig = room === undefined ? 0n : toNonNegBigInt(room);
+  if (floorBig > MAX_KERNEL_NAT_BIG || roomBig > MAX_KERNEL_NAT_BIG) return false;
+  switch (model.kind) {
+    case 'flat':
+      return toNonNegBigInt(model.bytes) <= MAX_KERNEL_NAT_BIG;
+    case 'proportional': {
+      const peakBig = toNonNegBigInt(model.peakBytes);
+      const measuredBig = BigInt(Math.max(1, toNonNegInt(model.measuredJobs)));
+      if (peakBig > MAX_KERNEL_NAT_BIG) return false;
+      if (measuredBig < widthBig) {
+        if (measuredBig > MAX_KERNEL_NAT_BIG) return false;
+        if (peakBig * widthBig > MAX_KERNEL_PRODUCT_BIG) return false;
+        if (roomBig * measuredBig > MAX_KERNEL_PRODUCT_BIG) return false;
+      }
+      return true;
+    }
+    case 'affine': {
+      const baseBig = toNonNegBigInt(model.baseBytes);
+      const perJobBig = toNonNegBigInt(model.perJobBytes);
+      if (baseBig > MAX_KERNEL_NAT_BIG || perJobBig > MAX_KERNEL_NAT_BIG) return false;
+      return baseBig + perJobBig * widthBig <= MAX_KERNEL_NAT_BIG;
+    }
+  }
+}
+
+/**
  * True when every operand and every intermediate product (`peak * k`, `room * measured`,
  * `base + perJob * k`, `min_kib + held`) fits cleanly inside Bend2's 48-bit Nat arithmetic at
- * exact `unit = 1` (zero rounding). Only inputs exceeding 48-bit Nat bounds fall back to the
- * exact `BigInt` mirror below.
+ * exact `unit = 1` (zero rounding).
  */
 function fitsKernelExact(queue: readonly PoolAsk[], memory: MemoryLedger | null, maxJobs: number): boolean {
   if (maxJobs > MAX_KERNEL_NAT) return false;
@@ -192,6 +224,51 @@ function fitsKernelExact(queue: readonly PoolAsk[], memory: MemoryLedger | null,
     if (floorBig + heldBig > MAX_KERNEL_NAT_BIG) return false;
   }
   return true;
+}
+
+/**
+ * Choose `1` whenever all operands and intermediate products fit inside Bend2's 48-bit Nat bounds
+ * (zero byte normalization and zero rounding for all representable values up to 16 PiB). Only when
+ * an input genuinely exceeds 48-bit Nat bounds, grow a power-of-2 scale so the SAME proven Bend2
+ * `admit_queue` kernel stays the sole queue-policy authority without overflowing.
+ */
+function chooseSafeQueueUnit(queue: readonly PoolAsk[], memory: MemoryLedger | null, maxJobs: number): number {
+  if (fitsKernelExact(queue, memory, maxJobs)) return 1;
+  const cap = memory === null ? 0 : toNonNegInt(memory.capacity);
+  const held = memory === null ? 0 : toNonNegInt(memory.held);
+  let maxVal = Math.max(cap, held);
+  let maxFactor = Math.max(1, Math.min(maxJobs, MAX_KERNEL_NAT));
+  for (const req of queue) {
+    maxVal = Math.max(maxVal, toNonNegInt(req.floor));
+    const model = resolveMemoryModel(req);
+    switch (model.kind) {
+      case 'flat':
+        maxVal = Math.max(maxVal, toNonNegInt(model.bytes));
+        break;
+      case 'proportional': {
+        maxVal = Math.max(maxVal, toNonNegInt(model.peakBytes));
+        const effJobs = Math.max(1, Math.min(toNonNegInt(req.want) || 1, maxJobs));
+        const measured = Math.max(1, toNonNegInt(model.measuredJobs));
+        if (measured < effJobs) {
+          maxFactor = Math.max(maxFactor, effJobs, measured);
+        }
+        break;
+      }
+      case 'affine':
+        maxVal = Math.max(maxVal, toNonNegInt(model.baseBytes), toNonNegInt(model.perJobBytes));
+        break;
+    }
+  }
+  const factorBig = BigInt(maxFactor);
+  let unit = 2;
+  while (unit < Number.MAX_SAFE_INTEGER / 2) {
+    const scaled = BigInt(Math.ceil(maxVal / unit));
+    if (scaled <= MAX_KERNEL_NAT_BIG / 2n && scaled * factorBig <= MAX_KERNEL_PRODUCT_BIG) {
+      return unit;
+    }
+    unit *= 2;
+  }
+  return unit;
 }
 
 /** Exact arbitrary-precision `charge_at` mirroring `specs/cowshed/laws/bounded_exec_schedule.bend`. */
@@ -241,111 +318,6 @@ function tokensFittingBig(model: MemoryModel, floor: bigint, most: bigint, room:
       return fit < most ? fit : most;
     }
   }
-}
-
-/**
- * Exact arbitrary-precision `admit_queue` mirror used ONLY when operands or intermediate products
- * exceed Bend2's 48-bit Nat ceiling (`!fitsKernelExact`). Preserves every proven Bend2 law
- * (monotonicity, maximal fit, CPU/RAM conservation, lock disjointness, exclusive oversize,
- * lending barrier, and independent `needsCpu` flag) with zero rounding error.
- */
-function admitExactBig<Ask extends PoolAsk>(
-  queue: readonly Ask[],
-  available: number,
-  memory: MemoryLedger | null,
-  holding: Holding,
-  lendable: boolean,
-  allowBackfill: boolean,
-): Admission<Ask> {
-  if (holding.alone) {
-    return { grants: [], waiting: queue.length === 0 ? null : 'alone', needsCpu: false };
-  }
-  let free = toNonNegBigInt(available);
-  const hasMem = memory !== null;
-  const cap = memory === null ? 0n : toNonNegBigInt(memory.capacity);
-  let held = memory === null ? 0n : toNonNegBigInt(memory.held);
-  let holders = toNonNegBigInt(holding.holders);
-  let canLend = lendable;
-  const activeLocks = new Set<string>(holding.locks ?? []);
-  const grants: PoolGrant<Ask>[] = [];
-  let waiting: Admission<Ask>['waiting'] = null;
-  let needsCpu = false;
-  const recordWait = (reason: NonNullable<Admission<Ask>['waiting']>): void => {
-    if (waiting === null) waiting = reason;
-  };
-
-  for (let i = 0; i < queue.length; i += 1) {
-    const req = queue[i];
-    if (req === undefined) continue;
-    const alone = req.alone === true;
-    const lend = req.lend === true;
-    if (alone && holders > 0n) {
-      recordWait('alone');
-      break;
-    }
-    const reqLocks = req.lockIds ?? [];
-    const lockConflict = reqLocks.some((lock) => activeLocks.has(lock));
-    if (lockConflict) {
-      recordWait('lock');
-      canLend = canLend && lend;
-      continue;
-    }
-    if (lend && !canLend) {
-      recordWait('settle');
-      break;
-    }
-    const model = resolveMemoryModel(req);
-    const floor = toNonNegBigInt(req.floor);
-    const minCharge = chargeAtBig(model, floor, 1n);
-    const oversized = hasMem && minCharge > cap;
-    const room = cap > held ? cap - held : 0n;
-    const memBlocked = hasMem && minCharge + held > cap && !(oversized && holders === 0n && held === 0n);
-    if (memBlocked) {
-      recordWait('memory');
-      if (allowBackfill) {
-        canLend = false;
-        continue;
-      }
-      break;
-    }
-    const want = toNonNegBigInt(req.want);
-    const most = want < free ? want : free;
-    if (most <= 0n) {
-      recordWait('cpu');
-      needsCpu = true;
-      break;
-    }
-    const tokens = !hasMem ? most : oversized ? 1n : tokensFittingBig(model, floor, most, room);
-    if (tokens <= 0n) {
-      recordWait('memory');
-      if (allowBackfill) {
-        canLend = false;
-        continue;
-      }
-      break;
-    }
-    const charge = hasMem ? chargeAtBig(model, floor, tokens) : 0n;
-    grants.push({
-      index: i,
-      request: req,
-      tokens: clampBigToNumber(tokens),
-      charge: clampBigToNumber(charge),
-      oversized,
-    });
-    free -= tokens;
-    held += charge;
-    holders += 1n;
-    for (const lock of reqLocks) {
-      activeLocks.add(lock);
-    }
-    if (alone || oversized) {
-      if (i + 1 < queue.length) {
-        recordWait(alone ? 'alone' : 'memory');
-      }
-      break;
-    }
-  }
-  return { grants, waiting, needsCpu };
 }
 
 function toKernelMemory(model: MemoryModel, unit: number, maxEffectiveJobs: number): KernelMemoryModel {
@@ -467,10 +439,11 @@ function mapWaitReason(reason: WaitReason): Admission<PoolAsk>['waiting'] {
 export function chargeAtKib(ask: PoolAsk, tokens: number): number {
   const k = toNonNegInt(tokens);
   if (k <= 0) return 0;
-  if (fitsKernelExact([ask], null, k)) {
-    return charge_at(toKernelMemory(resolveMemoryModel(ask), 1, k), toNonNegInt(ask.floor), k);
+  const model = resolveMemoryModel(ask);
+  if (fitsKernelExactScalar(model, ask.floor, k)) {
+    return charge_at(toKernelMemory(model, 1, k), toNonNegInt(ask.floor), k);
   }
-  return clampBigToNumber(chargeAtBig(resolveMemoryModel(ask), toNonNegBigInt(ask.floor), BigInt(k)));
+  return clampBigToNumber(chargeAtBig(model, toNonNegBigInt(ask.floor), BigInt(k)));
 }
 
 /** Maximum tokens up to `most` fitting in `roomKib` KiB (ask fields in KiB). Exact with zero byte normalization. */
@@ -478,15 +451,18 @@ export function tokensFittingKib(ask: PoolAsk, most: number, roomKib: number): n
   const m = toNonNegInt(most);
   const room = toNonNegInt(roomKib);
   if (m <= 0) return 0;
-  if (fitsKernelExact([ask], { capacity: room, held: 0 }, m)) {
-    return tokens_fitting(toKernelMemory(resolveMemoryModel(ask), 1, m), toNonNegInt(ask.floor), m, room);
+  const model = resolveMemoryModel(ask);
+  if (fitsKernelExactScalar(model, ask.floor, m, room)) {
+    return tokens_fitting(toKernelMemory(model, 1, m), toNonNegInt(ask.floor), m, room);
   }
-  return clampBigToNumber(
-    tokensFittingBig(resolveMemoryModel(ask), toNonNegBigInt(ask.floor), BigInt(m), BigInt(room)),
-  );
+  return clampBigToNumber(tokensFittingBig(model, toNonNegBigInt(ask.floor), BigInt(m), BigInt(room)));
 }
 
-/** Direct KiB-native pool admission (fields on `queue` and `memory` already in KiB). Exact with zero byte normalization. */
+/**
+ * Direct KiB-native pool admission backed exclusively by the proven Bend2 `admit_queue` kernel
+ * (single queue-policy authority). Runs at exact `unit = 1` for all values within 48-bit Nat bounds
+ * (up to 16 PiB, zero byte normalization); scales by a power-of-2 unit ONLY above 48-bit Nat bounds.
+ */
 export function admitKib<Ask extends PoolAsk>(
   queue: readonly Ask[],
   available: number,
@@ -495,37 +471,50 @@ export function admitKib<Ask extends PoolAsk>(
   lendable = true,
   allowBackfill = false,
 ): Admission<Ask> {
-  const avail = toNonNegInt(available);
+  const avail = Math.min(toNonNegInt(available), MAX_KERNEL_NAT);
   const maxJobs = Math.max(1, avail);
-  if (fitsKernelExact(queue, memory, maxJobs) && toNonNegInt(holding.holders) <= MAX_KERNEL_NAT) {
-    const { held: heldLocks, perAsk } = encodeLocks(queue, holding.locks);
-    const result = admit_queue(
-      toKernelList(queue, 1, maxJobs, perAsk),
-      avail,
-      memory !== null,
-      memory === null ? 0 : toNonNegInt(memory.capacity),
-      memory === null ? 0 : toNonNegInt(memory.held),
-      toNonNegInt(holding.holders),
-      holding.alone,
-      heldLocks,
-      lendable,
-      allowBackfill,
-    );
-    const grants: PoolGrant<Ask>[] = [];
-    for (let node = result.grants; node.$ === 'Con'; node = node.tail) {
-      const request = queue[node.head.id];
-      if (request === undefined) continue;
-      grants.push({
-        index: node.head.id,
-        request,
-        tokens: node.head.tokens,
-        charge: node.head.charge_kib,
-        oversized: node.head.oversized,
-      });
-    }
-    return { grants, waiting: mapWaitReason(result.waiting), needsCpu: result.needs_cpu };
+  const unit = chooseSafeQueueUnit(queue, memory, maxJobs);
+  const { held: heldLocks, perAsk } = encodeLocks(queue, holding.locks);
+  const capScaled =
+    memory === null
+      ? 0
+      : unit === 1
+        ? toNonNegInt(memory.capacity)
+        : Math.min(Math.floor(toNonNegInt(memory.capacity) / unit), MAX_KERNEL_NAT);
+  const heldScaled = memory === null ? 0 : Math.min(ceilUnits(memory.held, unit), MAX_KERNEL_NAT);
+  const result = admit_queue(
+    toKernelList(queue, unit, maxJobs, perAsk),
+    avail,
+    memory !== null,
+    capScaled,
+    heldScaled,
+    Math.min(toNonNegInt(holding.holders), MAX_KERNEL_NAT),
+    holding.alone,
+    heldLocks,
+    lendable,
+    allowBackfill,
+  );
+  const grants: PoolGrant<Ask>[] = [];
+  for (let node = result.grants; node.$ === 'Con'; node = node.tail) {
+    const request = queue[node.head.id];
+    if (request === undefined) continue;
+    const rawCharge =
+      memory === null
+        ? 0
+        : unit === 1
+          ? node.head.charge_kib
+          : clampBigToNumber(
+              chargeAtBig(resolveMemoryModel(request), toNonNegBigInt(request.floor), BigInt(node.head.tokens)),
+            );
+    grants.push({
+      index: node.head.id,
+      request,
+      tokens: node.head.tokens,
+      charge: rawCharge,
+      oversized: node.head.oversized,
+    });
   }
-  return admitExactBig(queue, avail, memory, holding, lendable, allowBackfill);
+  return { grants, waiting: mapWaitReason(result.waiting), needsCpu: result.needs_cpu };
 }
 
 /**
@@ -566,8 +555,8 @@ export function admitBackfill<Ask extends PoolAsk>(
 
 /**
  * Release a single holder at most once via the proven `release_holder` kernel.
- * Preserves exact byte counts with zero rounding when the released ID is absent or while all byte
- * values fit within 44-bit kernel Nat range (up to 16 TiB).
+ * Preserves exact unrounded charge subtraction across ALL safe-integer magnitudes (including
+ * across the `2^44` boundary) so `held` and `sum(holders.charge)` never drift by rounding.
  */
 export function releaseHeldGrant(
   id: number,
@@ -576,17 +565,12 @@ export function releaseHeldGrant(
   holders: readonly HeldGrant[],
 ): ReleaseGrantResult {
   const targetId = toNonNegInt(id);
-  if (!holders.some((h) => toNonNegInt(h.id) === targetId)) {
+  const target = holders.find((h) => toNonNegInt(h.id) === targetId);
+  if (target === undefined) {
     return { released: false, free, held, holders };
   }
-  let maxCharge = toNonNegInt(held);
-  for (const h of holders) {
-    maxCharge = Math.max(maxCharge, toNonNegInt(h.charge));
-  }
-  let unit = 1;
-  while (unit < Number.MAX_SAFE_INTEGER / 2 && Math.ceil(maxCharge / unit) > MAX_KERNEL_NAT) {
-    unit *= 2;
-  }
+  const allFitExact =
+    toNonNegInt(held) <= MAX_KERNEL_NAT && holders.every((h) => toNonNegInt(h.charge) <= MAX_KERNEL_NAT);
   let list: List<KernelHolder> = NIL;
   for (let i = holders.length - 1; i >= 0; i -= 1) {
     const h = holders[i];
@@ -597,7 +581,7 @@ export function releaseHeldGrant(
         $: 'Holder',
         id: toNonNegInt(h.id),
         tokens: Math.min(toNonNegInt(h.tokens), MAX_KERNEL_NAT),
-        charge_kib: Math.min(ceilUnits(h.charge, unit), MAX_KERNEL_NAT),
+        charge_kib: allFitExact ? toNonNegInt(h.charge) : 0,
         exclusive: h.exclusive,
       },
       tail: list,
@@ -606,22 +590,40 @@ export function releaseHeldGrant(
   const res = release_holder(
     targetId,
     Math.min(toNonNegInt(free), MAX_KERNEL_NAT),
-    Math.min(ceilUnits(held, unit), MAX_KERNEL_NAT),
+    allFitExact ? toNonNegInt(held) : 0,
     list,
   );
-  const remaining: HeldGrant[] = [];
-  for (let node = res.holders; node.$ === 'Con'; node = node.tail) {
-    remaining.push({
-      id: node.head.id,
-      tokens: node.head.tokens,
-      charge: node.head.charge_kib * unit,
-      exclusive: node.head.exclusive,
-    });
+  if (allFitExact) {
+    const remaining: HeldGrant[] = [];
+    for (let node = res.holders; node.$ === 'Con'; node = node.tail) {
+      remaining.push({
+        id: node.head.id,
+        tokens: node.head.tokens,
+        charge: node.head.charge_kib,
+        exclusive: node.head.exclusive,
+      });
+    }
+    return {
+      released: res.released,
+      free: res.free,
+      held: res.held_kib,
+      holders: remaining,
+    };
   }
+  // Exact BigInt subtraction for > 2^44 charges while the proven `release_holder` kernel owns
+  // release-once membership and CPU token restoration (zero rounding drift between held and holders).
+  const remainingIds = new Set<number>();
+  for (let node = res.holders; node.$ === 'Con'; node = node.tail) {
+    remainingIds.add(node.head.id);
+  }
+  const remaining = holders.filter((h) => remainingIds.has(toNonNegInt(h.id)));
+  const heldBig = toNonNegBigInt(held);
+  const targetChargeBig = toNonNegBigInt(target.charge);
+  const nextHeldBig = heldBig > targetChargeBig ? heldBig - targetChargeBig : 0n;
   return {
     released: res.released,
     free: res.free,
-    held: res.held_kib * unit,
+    held: clampBigToNumber(nextHeldBig),
     holders: remaining,
   };
 }
