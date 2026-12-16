@@ -9,6 +9,8 @@ import {
   type AspectOk,
   type AspectResult,
   type AspectValidationError,
+  asPosixAbsPath,
+  asPosixFd,
   assertAspect,
   type BitWidth,
   type Blake3,
@@ -53,10 +55,14 @@ import {
   isNoC0ControlBytes,
   isNoJsonEscapeBytes,
   isNoJsonEscapeString,
+  isNonNegativeInt32,
   isNonZeroByteCount,
   isNonZeroDurationMs,
   isNonZeroI32,
   isNoPercentOrPlusBytes,
+  isPortablePosixSignal,
+  isPosixAbsPath,
+  isPosixFd,
   isPow2Length,
   isSemVer,
   isSha256Bytes,
@@ -86,6 +92,16 @@ import {
   type NoPercentOrPlus,
   type NoThrow,
   type PidFd,
+  POSIX_SIGALRM,
+  POSIX_SIGHUP,
+  POSIX_SIGINT,
+  POSIX_SIGKILL,
+  POSIX_SIGPIPE,
+  POSIX_SIGQUIT,
+  POSIX_SIGTERM,
+  POSIX_STDERR_FD,
+  POSIX_STDIN_FD,
+  POSIX_STDOUT_FD,
   type PosixAbsPath,
   type PosixBrand,
   type PosixErrno,
@@ -174,7 +190,6 @@ describe('@smoothbricks/aspects metadata & zero-overhead contracts', () => {
     expect(emittedNumericJs).not.toMatch(/^\s*(?:import|export)\b.*@scriptc\/types/m);
     const emittedPosixJs = await Bun.file(new URL('../dist/posix.js', import.meta.url)).text();
     expect(emittedPosixJs).not.toMatch(/^\s*(?:import|export)\b.*@scriptc\/types/m);
-    expect(emittedPosixJs).not.toMatch(/\bexport\s+(?:function|const|let|var|class)\b/);
     expect(pkg.sideEffects).toBe(false);
     expect(pkg.license).toBe('MIT');
     expect(pkg.imports).toBeUndefined();
@@ -1099,7 +1114,83 @@ describe('@smoothbricks/aspects standard digests, ByteCount, DurationMs, network
   });
 });
 
-describe('@smoothbricks/aspects pure compile-time POSIX handle brands', () => {
+describe('@smoothbricks/aspects POSIX handle brands & sound portable admission guards', () => {
+  it('exports universally portable branded POSIX fd and signal constants', () => {
+    const acceptFd = (fd: PosixFd): number => fd;
+    const acceptSig = (sig: PosixSignal): number => sig;
+
+    expect(acceptFd(POSIX_STDIN_FD)).toBe(0);
+    expect(acceptFd(POSIX_STDOUT_FD)).toBe(1);
+    expect(acceptFd(POSIX_STDERR_FD)).toBe(2);
+
+    expect(acceptSig(POSIX_SIGHUP)).toBe(1);
+    expect(acceptSig(POSIX_SIGINT)).toBe(2);
+    expect(acceptSig(POSIX_SIGQUIT)).toBe(3);
+    expect(acceptSig(POSIX_SIGKILL)).toBe(9);
+    expect(acceptSig(POSIX_SIGPIPE)).toBe(13);
+    expect(acceptSig(POSIX_SIGALRM)).toBe(14);
+    expect(acceptSig(POSIX_SIGTERM)).toBe(15);
+  });
+
+  it('validates non-negative int32 file descriptor range in isNonNegativeInt32, isPosixFd, and asPosixFd', () => {
+    const validFds = [0, 1, 2, 3, 42, 1024, 0x7fffffff];
+    const invalidFds = [
+      -1,
+      -42,
+      -0x80000000,
+      0x80000000,
+      Number.MAX_SAFE_INTEGER,
+      1.5,
+      0.1,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ];
+
+    for (const v of validFds) {
+      expect(isNonNegativeInt32(v)).toBe(true);
+      expect(isPosixFd(v)).toBe(true);
+      expect<number | undefined>(asPosixFd(v)).toBe(v);
+    }
+
+    for (const v of invalidFds) {
+      expect(isNonNegativeInt32(v)).toBe(false);
+      expect(isPosixFd(v)).toBe(false);
+      expect(asPosixFd(v)).toBeUndefined();
+    }
+  });
+
+  it('validates ONLY the 7 universally portable POSIX signal numbers in isPortablePosixSignal', () => {
+    const portable = new Set([1, 2, 3, 9, 13, 14, 15]);
+    for (let sig = -2; sig <= 65; sig += 1) {
+      expect(isPortablePosixSignal(sig)).toBe(portable.has(sig));
+    }
+    expect(isPortablePosixSignal(-0)).toBe(false);
+    expect(isPortablePosixSignal(1.5)).toBe(false);
+    expect(isPortablePosixSignal(Number.NaN)).toBe(false);
+    expect(isPortablePosixSignal(Number.POSITIVE_INFINITY)).toBe(false);
+    expect(isPortablePosixSignal(Number.NEGATIVE_INFINITY)).toBe(false);
+
+    const acceptSig = (sig: PosixSignal): number => sig;
+    const raw = 15;
+    if (isPortablePosixSignal(raw)) {
+      expect(acceptSig(raw)).toBe(15);
+    } else {
+      throw new Error('Expected SIGTERM (15) to pass isPortablePosixSignal');
+    }
+  });
+
+  it('validates PosixAbsPath boundaries (leading slash, non-empty, no NUL)', () => {
+    for (const p of ['/', '/tmp', '/tmp/sock.ipc', '/var/run/app/daemon.lock', '/a/b/c']) {
+      expect(isPosixAbsPath(p)).toBe(true);
+      expect<string | undefined>(asPosixAbsPath(p)).toBe(p);
+    }
+    for (const bad of ['', 'rel/path', './rel', '../up', 'tmp', '/tmp/a\0b', '\0/tmp', '/\0']) {
+      expect(isPosixAbsPath(bad)).toBe(false);
+      expect(asPosixAbsPath(bad)).toBeUndefined();
+    }
+  });
+
   it('enforces compile-time subtyping, nominal separation, @scriptc/experimental interop, and StripAspects', () => {
     type IsExact<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
     type AssertTrue<T extends true> = T;

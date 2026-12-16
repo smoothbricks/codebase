@@ -1,16 +1,26 @@
 /**
- * Pure compile-time aspect-branded POSIX handle & argument types (zero runtime footprint).
+ * Zero-cost aspect-branded POSIX handle & argument types and sound, portable
+ * value-invariant admission predicates.
  *
  * The structural phantom brand `PosixBrand<Tags>` matches `@scriptc/experimental`
- * POSIX intrinsics verbatim so branded handles flow between `@smoothbricks/aspects`
- * and `@scriptc/experimental` with zero casts and zero runtime bytes.
+ * POSIX intrinsics verbatim so handles admitted in `@smoothbricks/aspects` pass
+ * directly into `@scriptc/experimental` intrinsics and vice versa with zero casts.
  *
- * All runtime POSIX syscalls, target-OS constants (`POSIX_STDIN_FD`, `POSIX_SIGTERM`,
- * `POSIX_SIGUSR1`, etc.), and kernel-verified admissions (`posixVerify*`, `posixAbsPath`,
- * `posixIsOk`, `posixIsErr`) live in `@scriptc/experimental`.
+ * Soundness & portability boundary:
+ * - Pure predicates here admit ONLY sound, OS-independent value invariants
+ *   (`PosixFd` integer range, `PosixAbsPath` syntax, and the 7 universally
+ *   portable POSIX signal numbers identical across Linux, macOS, and BSD).
+ * - Specialized kernel resource & ownership handles (`UnixSocketFd`,
+ *   `UnixListenerFd`, `SharedMemFd`, `LockFd`, `PidFd`, `ChildPid`,
+ *   `MmapSharedView`) carry OS/kernel provenance and are minted ONLY at their
+ *   syscall / OS-leaf boundaries (such as `@scriptc/experimental`), never by
+ *   pure numeric predicates.
+ * - Target-OS-varying signal numbers such as `SIGUSR1` (`10` on Linux, `30` on
+ *   Darwin) are intentionally omitted here and provided by target-aware OS
+ *   layers (`@scriptc/experimental`).
  */
 
-import type { Int32 } from './numeric.js';
+import { assertAspect } from './contracts.js';
 
 // ── Shared Structural Phantom Brand ──────────────────────────────────────────
 
@@ -28,56 +38,172 @@ export interface PosixBrand<Tags extends string> {
 
 // ── Branded POSIX Handle & Argument Types ────────────────────────────────────
 
-/** Branded negative POSIX `-errno` error code (`-0x80000000..-1`, `Int32 < 0` at runtime). */
-export type PosixErrno = Int32 & PosixBrand<'PosixErrno'>;
+/** Branded negative POSIX `-errno` error code (`-0x80000000..-1`, signed 32-bit integer `< 0` at runtime). */
+export type PosixErrno = number & PosixBrand<'PosixErrno'>;
 
-/** Valid open POSIX file descriptor (`0..0x7fffffff`, `Int32` at runtime). */
-export type PosixFd = Int32 & PosixBrand<'PosixFd'>;
+/** Valid non-negative POSIX file descriptor (`0..0x7fffffff`, signed 32-bit integer at runtime). */
+export type PosixFd = number & PosixBrand<'PosixFd'>;
 
 /**
  * Connected Unix domain stream socket descriptor (`PosixFd` subtype).
- * Minted solely at its syscall / OS-leaf boundary (`@scriptc/experimental`).
+ * Minted solely at its syscall / OS-leaf boundary, never by a pure numeric predicate.
  */
-export type UnixSocketFd = Int32 & PosixBrand<'PosixFd' | 'UnixSocketFd'>;
+export type UnixSocketFd = number & PosixBrand<'PosixFd' | 'UnixSocketFd'>;
 
 /**
  * Bound/listening Unix domain socket descriptor (`PosixFd` subtype).
- * Minted solely at its syscall / OS-leaf boundary (`@scriptc/experimental`).
+ * Minted solely at its syscall / OS-leaf boundary, never by a pure numeric predicate.
  */
-export type UnixListenerFd = Int32 & PosixBrand<'PosixFd' | 'UnixListenerFd'>;
+export type UnixListenerFd = number & PosixBrand<'PosixFd' | 'UnixListenerFd'>;
 
 /**
  * Anonymous shared-memory file descriptor (`PosixFd` subtype, e.g. `memfd_create` / `shm_open`).
- * Minted solely at its syscall / OS-leaf boundary (`@scriptc/experimental`).
+ * Minted solely at its syscall / OS-leaf boundary, never by a pure numeric predicate.
  */
-export type SharedMemFd = Int32 & PosixBrand<'PosixFd' | 'SharedMemFd'>;
+export type SharedMemFd = number & PosixBrand<'PosixFd' | 'SharedMemFd'>;
 
 /**
  * Advisory file-lock file descriptor (`PosixFd` subtype, e.g. `flock`).
- * Minted solely at its syscall / OS-leaf boundary (`@scriptc/experimental`).
+ * Minted solely at its syscall / OS-leaf boundary, never by a pure numeric predicate.
  */
-export type LockFd = Int32 & PosixBrand<'PosixFd' | 'LockFd'>;
+export type LockFd = number & PosixBrand<'PosixFd' | 'LockFd'>;
 
 /**
  * Process file descriptor (`PosixFd` subtype, e.g. `pidfd_open`).
- * Minted solely at its syscall / OS-leaf boundary (`@scriptc/experimental`).
+ * Minted solely at its syscall / OS-leaf boundary, never by a pure numeric predicate.
  */
-export type PidFd = Int32 & PosixBrand<'PosixFd' | 'PidFd'>;
+export type PidFd = number & PosixBrand<'PosixFd' | 'PidFd'>;
 
 /**
- * Spawned child process identifier (`Int32` at runtime).
- * Minted solely at its syscall / OS-leaf boundary (`@scriptc/experimental`).
+ * Spawned child process identifier (signed 32-bit integer at runtime).
+ * Minted solely at its syscall / OS-leaf boundary, never by a pure numeric predicate.
  */
-export type ChildPid = Int32 & PosixBrand<'ChildPid'>;
+export type ChildPid = number & PosixBrand<'ChildPid'>;
 
-/** Valid POSIX signal number (`Int32` at runtime). */
-export type PosixSignal = Int32 & PosixBrand<'PosixSignal'>;
+/** Valid POSIX signal number (signed 32-bit integer at runtime). */
+export type PosixSignal = number & PosixBrand<'PosixSignal'>;
 
 /** Non-empty absolute POSIX filesystem path starting with `'/'` and containing no NUL (`'\0'`) byte. */
 export type PosixAbsPath = string & PosixBrand<'AbsPath' | 'NoNul'>;
 
 /**
  * Shared `mmap(MAP_SHARED)` byte view.
- * Minted solely at its syscall / OS-leaf boundary (`@scriptc/experimental`).
+ * Minted solely at its syscall / OS-leaf boundary, never by a pure predicate.
  */
 export type MmapSharedView = Uint8Array & PosixBrand<'MmapShared'>;
+
+// ── Sound Portable Value-Invariant Admission Guards & Narrowing Helpers ──────
+
+/**
+ * Returns `true` iff `n` is an integer in `[0, 0x7fffffff]`.
+ */
+export function isNonNegativeInt32(n: number): boolean {
+  return Number.isInteger(n) && n >= 0 && n <= 0x7fffffff;
+}
+
+/**
+ * Verifies that `n` is a valid non-negative POSIX file descriptor integer (`0..0x7fffffff`).
+ *
+ * @establish PosixFd
+ */
+export function isPosixFd(n: number): n is PosixFd {
+  return isNonNegativeInt32(n);
+}
+
+/**
+ * Non-throwing checked admission for `PosixFd`. Returns `n` narrowed to `PosixFd`,
+ * or `undefined` if `n` is not an integer in `[0, 0x7fffffff]`.
+ */
+export function asPosixFd(n: number): PosixFd | undefined {
+  return isPosixFd(n) ? n : undefined;
+}
+
+/**
+ * Verifies that `s` is a non-empty absolute POSIX path beginning with `'/'`
+ * and containing no embedded NUL (`'\0'`) byte.
+ *
+ * @establish AbsPath, NoNul
+ */
+export function isPosixAbsPath(s: string): s is PosixAbsPath {
+  return s.length > 0 && s.charCodeAt(0) === 47 && !s.includes('\0');
+}
+
+/**
+ * Non-throwing checked admission for `PosixAbsPath`. Returns `s` narrowed to
+ * `PosixAbsPath`, or `undefined` if `s` is empty, relative, or contains `'\0'`.
+ */
+export function asPosixAbsPath(s: string): PosixAbsPath | undefined {
+  return isPosixAbsPath(s) ? s : undefined;
+}
+
+/**
+ * Verifies that `n` is one of the 7 universally portable POSIX signal numbers
+ * identical across Linux, macOS, and BSD:
+ * `1` (`SIGHUP`), `2` (`SIGINT`), `3` (`SIGQUIT`), `9` (`SIGKILL`),
+ * `13` (`SIGPIPE`), `14` (`SIGALRM`), `15` (`SIGTERM`).
+ *
+ * @establish PosixSignal
+ */
+export function isPortablePosixSignal(n: number): n is PosixSignal {
+  return n === 1 || n === 2 || n === 3 || n === 9 || n === 13 || n === 14 || n === 15;
+}
+
+// ── Universally Portable Branded POSIX Constants ─────────────────────────────
+
+/** Standard input file descriptor (`0`). */
+export const POSIX_STDIN_FD: PosixFd = assertAspect(0, isPosixFd, 'POSIX_STDIN_FD must be a valid PosixFd');
+
+/** Standard output file descriptor (`1`). */
+export const POSIX_STDOUT_FD: PosixFd = assertAspect(1, isPosixFd, 'POSIX_STDOUT_FD must be a valid PosixFd');
+
+/** Standard error file descriptor (`2`). */
+export const POSIX_STDERR_FD: PosixFd = assertAspect(2, isPosixFd, 'POSIX_STDERR_FD must be a valid PosixFd');
+
+/** Universally portable POSIX `SIGHUP` signal (`1`, identical across Linux, macOS, and BSD). */
+export const POSIX_SIGHUP: PosixSignal = assertAspect(
+  1,
+  isPortablePosixSignal,
+  'POSIX_SIGHUP must be a portable PosixSignal',
+);
+
+/** Universally portable POSIX `SIGINT` signal (`2`, identical across Linux, macOS, and BSD). */
+export const POSIX_SIGINT: PosixSignal = assertAspect(
+  2,
+  isPortablePosixSignal,
+  'POSIX_SIGINT must be a portable PosixSignal',
+);
+
+/** Universally portable POSIX `SIGQUIT` signal (`3`, identical across Linux, macOS, and BSD). */
+export const POSIX_SIGQUIT: PosixSignal = assertAspect(
+  3,
+  isPortablePosixSignal,
+  'POSIX_SIGQUIT must be a portable PosixSignal',
+);
+
+/** Universally portable POSIX `SIGKILL` signal (`9`, identical across Linux, macOS, and BSD). */
+export const POSIX_SIGKILL: PosixSignal = assertAspect(
+  9,
+  isPortablePosixSignal,
+  'POSIX_SIGKILL must be a portable PosixSignal',
+);
+
+/** Universally portable POSIX `SIGPIPE` signal (`13`, identical across Linux, macOS, and BSD). */
+export const POSIX_SIGPIPE: PosixSignal = assertAspect(
+  13,
+  isPortablePosixSignal,
+  'POSIX_SIGPIPE must be a portable PosixSignal',
+);
+
+/** Universally portable POSIX `SIGALRM` signal (`14`, identical across Linux, macOS, and BSD). */
+export const POSIX_SIGALRM: PosixSignal = assertAspect(
+  14,
+  isPortablePosixSignal,
+  'POSIX_SIGALRM must be a portable PosixSignal',
+);
+
+/** Universally portable POSIX `SIGTERM` signal (`15`, identical across Linux, macOS, and BSD). */
+export const POSIX_SIGTERM: PosixSignal = assertAspect(
+  15,
+  isPortablePosixSignal,
+  'POSIX_SIGTERM must be a portable PosixSignal',
+);
