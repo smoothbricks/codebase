@@ -1,5 +1,5 @@
 import { type IOType, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -166,7 +166,57 @@ interface CargoConfigDocument {
 }
 
 const isCargoConfigDocument = typia.createIs<CargoConfigDocument>();
-const isCargoWorkspaceManifest = typia.createIs<{ readonly workspace: { readonly members?: readonly string[] } }>();
+
+interface CargoManifestDoc {
+  readonly package?: {
+    readonly workspace?: string;
+  };
+  readonly workspace?: {
+    readonly members?: readonly string[];
+    readonly exclude?: readonly string[];
+  };
+}
+
+const isCargoManifestDoc = typia.createIs<CargoManifestDoc>();
+
+function matchesWorkspaceGlob(relPath: string, pattern: string): boolean {
+  const normRel = relPath.replace(/^\/+|\/+$/g, '');
+  const normPat = pattern.replace(/^\.\//, '').replace(/^\/+|\/+$/g, '');
+  if (normPat === '' || normPat === '.') return normRel === '';
+  if (!/[*?[\]]/.test(normPat)) {
+    return normRel === normPat;
+  }
+  const escaped = normPat
+    .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    .replace(/\*\*\//g, '(?:.+/)?')
+    .replace(/\*\*/g, '.*')
+    .replace(/\*/g, '[^/]*')
+    .replace(/\?/g, '[^/]');
+  return new RegExp(`^${escaped}$`).test(normRel);
+}
+
+function readCargoManifest(manifestPath: string): CargoManifestDoc {
+  let text: string;
+  try {
+    text = readFileSync(manifestPath, 'utf8');
+  } catch (error) {
+    throw new Error(
+      `cannot read Cargo manifest ${manifestPath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = parseToml(text);
+  } catch (error) {
+    throw new Error(
+      `invalid TOML in Cargo manifest ${manifestPath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  if (!isCargoManifestDoc(parsed)) {
+    throw new Error(`malformed [package]/[workspace] section in Cargo manifest ${manifestPath}`);
+  }
+  return parsed;
+}
 
 interface CargoMetadataDoc {
   readonly packages: readonly { readonly name: string }[];
@@ -345,33 +395,54 @@ export function deriveCargoLockIds(spec: CargoLockSpec): readonly string[] {
   return [...locks].sort();
 }
 
-/** Walk upward from `startDir` (bounded by `workspaceRoot`) to locate the enclosing Cargo workspace root. */
+/**
+ * Locate the enclosing Cargo workspace root respecting `package.workspace` explicit routing and
+ * `[workspace] members` / `[workspace] exclude` rules (`smol-toml` + Typia validated). Fails closed
+ * on unreadable/invalid manifests or ambiguous workspace membership rather than guessing an ancestor.
+ */
 export function findCargoWorkspaceRoot(startDir: string, workspaceRoot: string): string {
   const stopAt = canonicalizePath(workspaceRoot);
   let cur = canonicalizePath(startDir);
   let foundManifestDir: string | null = null;
+
   for (;;) {
     const manifest = join(cur, 'Cargo.toml');
     if (existsSync(manifest)) {
-      foundManifestDir ??= cur;
-      let text: string;
-      try {
-        text = readFileSync(manifest, 'utf8');
-      } catch (error) {
+      const doc = readCargoManifest(manifest);
+      if (foundManifestDir === null) {
+        foundManifestDir = cur;
+        if (doc.package?.workspace !== undefined && doc.package.workspace.trim() !== '') {
+          const explicitWs = canonicalizePath(resolve(cur, doc.package.workspace.trim()));
+          const explicitManifest = join(explicitWs, 'Cargo.toml');
+          if (!existsSync(explicitManifest)) {
+            throw new Error(`package.workspace in ${manifest} points to missing manifest ${explicitManifest}`);
+          }
+          const explicitDoc = readCargoManifest(explicitManifest);
+          if (explicitDoc.workspace === undefined) {
+            throw new Error(`package.workspace in ${manifest} points to ${explicitManifest} which has no [workspace]`);
+          }
+          return explicitWs;
+        }
+        if (doc.workspace !== undefined) {
+          return cur;
+        }
+      } else if (doc.workspace !== undefined) {
+        const relCrate = relative(cur, foundManifestDir).split(path.sep).join('/');
+        const excluded = doc.workspace.exclude ?? [];
+        if (excluded.some((pat) => matchesWorkspaceGlob(relCrate, pat))) {
+          // Excluded crates own their own target directory rather than the outer workspace's.
+          return foundManifestDir;
+        }
+        const members = doc.workspace.members;
+        if (members === undefined) {
+          return cur;
+        }
+        if (members.some((pat) => matchesWorkspaceGlob(relCrate, pat))) {
+          return cur;
+        }
         throw new Error(
-          `cannot read Cargo manifest ${manifest}: ${error instanceof Error ? error.message : String(error)}`,
+          `ambiguous Cargo workspace membership: ${foundManifestDir} is neither in members nor exclude of ${manifest}`,
         );
-      }
-      let parsed: unknown;
-      try {
-        parsed = parseToml(text);
-      } catch (error) {
-        throw new Error(
-          `invalid TOML in Cargo manifest ${manifest}: ${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      if (isCargoWorkspaceManifest(parsed)) {
-        return cur;
       }
     }
     if (cur === stopAt) break;
@@ -535,6 +606,7 @@ const FLIGHT_ENV_IGNORED = new Set([
   'NX_TASK_TARGET_TARGET',
   'NX_TASK_TARGET_CONFIGURATION',
   'NX_TASK_HASH',
+  'NX_TASK_ARTIFACTS_DIR',
   'SHLVL',
   '_',
   'PWD',
@@ -1031,6 +1103,14 @@ async function runWithWaiterAndSubtree(
     }
   }
 
+  if (waiterReport !== null) {
+    const waiterRetireErr = await waiterReport.retireFailed;
+    if (waiterRetireErr !== null) {
+      retireError ??= waiterRetireErr;
+      appendStderr(`cowshed: ${waiterRetireErr}\n`);
+    }
+  }
+
   const peak: LeafPeak =
     waiterReport !== null
       ? await waiterReport.peak
@@ -1450,6 +1530,8 @@ export interface PrecompileNativeTestOptions {
   readonly readMemoryBytes?: () => Promise<number | null>;
   /** Optional override for tests. */
   readonly subtreeOwner?: SubtreeOwner | null | undefined;
+  /** Optional callback fired once a waiting follower subscribes to the active flight on the pool socket. */
+  readonly onFollowerSubscribed?: () => void;
 }
 
 export type PrecompileOutcome =
@@ -1549,13 +1631,87 @@ function validateReusableFixtureArtifacts(
       reason: `precompile flight wrote malformed binaries-metadata.json (requires rust-build-meta.target-directory and rust-binaries) in ${dir}`,
     };
   }
-  if (existsSync(join(dir, 'layout.toml')) && !isRealDirectory(join(dir, 'final'))) {
+  const hasLayoutToml = existsSync(join(dir, 'layout.toml'));
+  const finalDir = join(dir, 'final');
+  if (hasLayoutToml && !isRealDirectory(finalDir)) {
     return { ok: false, reason: `precompile flight wrote layout.toml without final/ directory exports in ${dir}` };
   }
   const targetDir = parsedBinaries['rust-build-meta']['target-directory'];
   if (targetDir.trim() === '') {
     return { ok: false, reason: `precompile flight wrote empty rust-build-meta.target-directory in ${dir}` };
   }
+  if (canonicalizePath(targetDir) !== canonicalizePath(parsedCargo.target_directory)) {
+    return {
+      ok: false,
+      reason: `precompile flight mismatched target-directory (${targetDir}) vs cargo-metadata.json (${parsedCargo.target_directory})`,
+    };
+  }
+  if (hasLayoutToml) {
+    let realFlightDir: string;
+    let realFinalDir: string;
+    try {
+      realFlightDir = realpathSync(dir);
+      realFinalDir = realpathSync(finalDir);
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `precompile flight could not resolve final/ directory in ${dir}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (!isWithinDirectory(realFlightDir, realFinalDir)) {
+      return { ok: false, reason: `precompile flight final/ directory ${realFinalDir} escapes ${realFlightDir}` };
+    }
+    if (canonicalizePath(targetDir) !== canonicalizePath(finalDir)) {
+      return {
+        ok: false,
+        reason: `precompile flight with layout.toml expected target-directory ${finalDir}, got ${targetDir}`,
+      };
+    }
+  }
+  let cachedRealTargetDir: string | null = null;
+  const resolveRealTargetDir = (): string | null => {
+    if (cachedRealTargetDir !== null) return cachedRealTargetDir;
+    try {
+      const resolved = realpathSync(targetDir);
+      if (!statSync(resolved).isDirectory()) return null;
+      cachedRealTargetDir = resolved;
+      return resolved;
+    } catch {
+      return null;
+    }
+  };
+  const checkPhysicalBinary = (
+    kindLabel: string,
+    rawPath: string,
+  ): { readonly ok: true } | { readonly ok: false; readonly reason: string } => {
+    if (!isWithinDirectory(targetDir, rawPath)) {
+      return { ok: false, reason: `precompile flight placed ${kindLabel} ${rawPath} outside ${targetDir}` };
+    }
+    const binPath = resolve(targetDir, rawPath);
+    if (!isRegularFile(binPath)) {
+      return { ok: false, reason: `precompile flight missing regular file for ${kindLabel} ${binPath}` };
+    }
+    const realTarget = resolveRealTargetDir();
+    if (realTarget === null) {
+      return { ok: false, reason: `precompile flight target-directory ${targetDir} is not a real directory` };
+    }
+    let realBin: string;
+    try {
+      realBin = realpathSync(binPath);
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `precompile flight could not resolve ${kindLabel} ${binPath}: ${error instanceof Error ? error.message : String(error)}`,
+      };
+    }
+    if (!isWithinDirectory(realTarget, realBin)) {
+      return {
+        ok: false,
+        reason: `precompile flight ${kindLabel} ${binPath} physically escapes ${realTarget} (resolved ${realBin})`,
+      };
+    }
+    return { ok: true };
+  };
   const nonTest = parsedBinaries['rust-build-meta']['non-test-binaries'];
   if (nonTest !== undefined) {
     for (const entries of Object.values(nonTest)) {
@@ -1563,16 +1719,8 @@ function validateReusableFixtureArtifacts(
         if (entry.name.trim() === '' || entry.kind.trim() === '' || entry.path.trim() === '') {
           return { ok: false, reason: `precompile flight wrote malformed non-test-binaries entry in ${dir}` };
         }
-        if (!isWithinDirectory(targetDir, entry.path)) {
-          return {
-            ok: false,
-            reason: `precompile flight placed non-test binary ${entry.path} outside ${targetDir}`,
-          };
-        }
-        const binPath = resolve(targetDir, entry.path);
-        if (!isRegularFile(binPath)) {
-          return { ok: false, reason: `precompile flight missing regular file for promoted binary ${binPath}` };
-        }
+        const checked = checkPhysicalBinary('promoted binary', entry.path);
+        if (!checked.ok) return checked;
       }
     }
   }
@@ -1583,16 +1731,8 @@ function validateReusableFixtureArtifacts(
         reason: `precompile flight wrote rust-binaries entry with empty binary-id or binary-path in ${dir}`,
       };
     }
-    if (!isWithinDirectory(targetDir, entry['binary-path'])) {
-      return {
-        ok: false,
-        reason: `precompile flight placed test binary ${entry['binary-path']} outside ${targetDir}`,
-      };
-    }
-    const binPath = resolve(targetDir, entry['binary-path']);
-    if (!isRegularFile(binPath)) {
-      return { ok: false, reason: `precompile flight missing regular file for test binary ${binPath}` };
-    }
+    const checked = checkPhysicalBinary('test binary', entry['binary-path']);
+    if (!checked.ok) return checked;
   }
   return { ok: true };
 }
@@ -1649,11 +1789,21 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
     compileEnvHash: compileEnvFingerprint(sanitizedEnv),
     fixtureCommand: options.fixtureCommand,
   });
-  const flightDir = join(path.dirname(options.inherited.socket), 'flights', flightKey.replace(/[^a-zA-Z0-9_-]/g, '_'));
+  // Store run-scoped flight artifacts under `storeDir/flights/<pool-id>-<flightKey>` (OUTSIDE the
+  // cpu-pool socket directory) so orderly accounting `pool.close()` never deletes live flight files!
+  const poolRunId = path.basename(path.dirname(options.inherited.socket)).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const flightDir = join(options.storeDir, 'flights', `${poolRunId}-${flightKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`);
   const label =
     options.taskId !== undefined ? `${options.taskId}:precompile` : `native-test:${options.cargoArgs.join(' ')}`;
 
-  const joined = await joinCpuPoolFlight(options.inherited, flightKey, label, options.withdrawn);
+  const joined = await joinCpuPoolFlight(
+    options.inherited,
+    flightKey,
+    label,
+    options.withdrawn,
+    undefined,
+    options.onFollowerSubscribed,
+  );
   if (joined.kind === 'absent') {
     return { kind: 'absent', reason: joined.reason };
   }
@@ -1671,6 +1821,65 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
         : { kind: 'cached', fixtureArtifactsDir: flightDir };
     }
     return { kind: 'failed', exitCode: joined.outcome.exitCode, error: joined.outcome.error };
+  }
+  if (joined.kind === 'shutdown') {
+    // Orderly accounting shutdown ended the pool while this follower waited (`05_gateway.md`):
+    // run standalone into a private artifact directory without a pool so live work finishes cleanly.
+    const standaloneDir = `${flightDir}-standalone-${process.pid}-${randomBytes(4).toString('hex')}`;
+    const verdictDir =
+      options.workspaceDataDir !== undefined
+        ? taskDirectory(options.workspaceDataDir, costKey)
+        : join(options.storeDir, 'verdicts', costKey.replace(/[^a-zA-Z0-9_-]/g, '_'));
+    await rm(standaloneDir, { recursive: true, force: true }).catch(() => {});
+    await mkdir(standaloneDir, { recursive: true });
+    const baseEnv: NodeJS.ProcessEnv = {
+      ...sanitizedEnv,
+      [FIXTURE_DIRECTORY_ENV]: standaloneDir,
+      [FIXTURE_STORE_ENV]: options.storeDir,
+    };
+    const runCompileMeasured = options.runCompileMeasured;
+    const runCompile = options.runCompile;
+    const standalone = await runMeasuredCompile({
+      label,
+      workload: 'rust-precompile',
+      demandJobs: options.cores,
+      cwd: options.cwd,
+      env: baseEnv,
+      inherited: null,
+      timeoutMs: options.fixtureTimeoutMs,
+      killAfterMs: options.killAfterMs ?? DEFAULT_KILL_AFTER_MS,
+      verdictDirectory: verdictDir,
+      setCargoBuildJobs: false,
+      appendStderr: options.appendStderr,
+      readMemoryBytes: options.readMemoryBytes,
+      subtreeOwner: options.subtreeOwner,
+      withdrawn: options.withdrawn,
+      onBeforeRelease: async (signal) => {
+        if (signal.aborted) {
+          throw new Error('precompile cancelled before artifact validation');
+        }
+        const validated = validateReusableFixtureArtifacts(standaloneDir);
+        if (!validated.ok) {
+          throw new Error(validated.reason);
+        }
+      },
+      spawnTarget: () => ({ file: '/bin/sh', args: ['-c', options.fixtureCommand] }),
+      ...(runCompileMeasured !== undefined
+        ? { runCustom: (compileEnv) => runCompileMeasured(compileEnv, standaloneDir) }
+        : runCompile !== undefined
+          ? { runCustom: async (compileEnv) => ({ exitCode: await runCompile(compileEnv, standaloneDir) }) }
+          : {}),
+    });
+    if (!standalone.ok) {
+      await rm(standaloneDir, { recursive: true, force: true }).catch(() => {});
+      return {
+        kind: 'failed',
+        exitCode: standalone.exitCode !== 0 ? standalone.exitCode : 1,
+        error: standalone.error ?? `precompile exited with status ${standalone.exitCode}`,
+        timedOut: standalone.timedOut,
+      };
+    }
+    return { kind: 'compiled', peakBytes: standalone.peakBytes, fixtureArtifactsDir: standaloneDir };
   }
 
   // Elected leader: execute the measured compile, tear down & release grants BEFORE notifying followers!
@@ -1781,7 +1990,7 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
   }
 
   const ack = await joined.complete(terminal);
-  if (!ack.ok) {
+  if (!ack.ok && ack.shutdown !== true) {
     return {
       kind: 'failed',
       exitCode: terminal.status === 'failed' ? terminal.exitCode : 1,

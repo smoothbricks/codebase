@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { PeakObservation } from '@smoothbricks/exec-schedule/admission';
@@ -530,7 +531,7 @@ export async function clearTaskDirectory(directory: string): Promise<void> {
 
 export async function writeRecord(directory: string, record: BoundedExecRecord): Promise<void> {
   const target = join(directory, VERDICT_FILE);
-  const staged = `${target}.${process.pid}`;
+  const staged = `${target}.${process.pid}.${randomBytes(4).toString('hex')}`;
   await writeFile(staged, `${JSON.stringify(record, null, 2)}\n`);
   await rename(staged, target);
 }

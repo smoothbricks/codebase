@@ -57,7 +57,10 @@ if (!isBunSpawner(bun) || HOST_MEMORY === null || reportFd === undefined || list
 const memory = HOST_MEMORY;
 const report = (
   line:
-    { started: number } | { peakBytes: number; source: 'tree' | 'rusage' | 'rusage-fallback' } | { unmeasured: string },
+    | { started: number }
+    | { peakBytes: number; source: 'tree' | 'rusage' | 'rusage-fallback' }
+    | { unmeasured: string }
+    | { retireFailed: string },
 ): void => {
   try {
     writeSync(Number(reportFd), `${JSON.stringify(line)}\n`);
@@ -233,6 +236,7 @@ const retireOwnedSubtree = (): Promise<void> => {
             }
           }
         }
+        report({ retireFailed: inspected.reason });
         await ownerGuard?.sendRetired(false, inspected.reason);
         return;
       }
@@ -265,22 +269,21 @@ const retireOwnedSubtree = (): Promise<void> => {
           knownBirths,
         });
         if (!postExit.ok) {
+          report({ retireFailed: postExit.reason });
           await ownerGuard?.sendRetired(false, postExit.reason);
         } else if (postExit.members.length > 0) {
-          await ownerGuard?.sendRetired(
-            false,
-            `members-left in group ${process.pid}: [${postExit.members.map((m) => m.pid).join(', ')}]`,
-          );
+          const msg = `members-left in group ${process.pid}: [${postExit.members.map((m) => m.pid).join(', ')}]`;
+          report({ retireFailed: msg });
+          await ownerGuard?.sendRetired(false, msg);
         } else {
           await ownerGuard?.sendRetired(true);
         }
         return;
       }
       if (verdict.kind === 'members-left') {
-        await ownerGuard?.sendRetired(
-          false,
-          `members-left in group ${process.pid}: [${inspected.members.map((m) => m.pid).join(', ')}]`,
-        );
+        const msg = `members-left in group ${process.pid}: [${inspected.members.map((m) => m.pid).join(', ')}]`;
+        report({ retireFailed: msg });
+        await ownerGuard?.sendRetired(false, msg);
         return;
       }
       await new Promise<void>((done) => setTimeout(done, DEADLINE_PATIENCE.pauseMs));
@@ -347,8 +350,12 @@ if (ownerGuard !== null) {
     knownBirths,
   });
   if (!inspected.ok) {
+    report({ retireFailed: inspected.reason });
     await ownerGuard.sendRetired(false, inspected.reason);
-  } else if (inspected.members.length === 0) {
+    writeSync(2, `bounded-exec: owner retirement check failed (${inspected.reason}); tainting locks\n`);
+    process.exit(1);
+  }
+  if (inspected.members.length === 0) {
     await ownerGuard.sendRetired(true);
   }
   // If leftovers remain, leave retirement verification to the live executor (which sends `clear-owner` or `taint-locks`).

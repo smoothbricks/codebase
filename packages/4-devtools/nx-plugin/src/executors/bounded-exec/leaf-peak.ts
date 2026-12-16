@@ -30,7 +30,8 @@ const WAITER = fileURLToPath(
 type WaiterLine =
   | { readonly started: number & typia.tags.Type<'uint32'> }
   | { readonly peakBytes: number & typia.tags.Type<'uint64'>; readonly source?: PeakObservationSource }
-  | { readonly unmeasured: string };
+  | { readonly unmeasured: string }
+  | { readonly retireFailed: string };
 const isWaiterLine = typia.createEquals<WaiterLine>();
 
 /** A leaf's peak in bytes (with its winning source), or why it went unmeasured. */
@@ -95,6 +96,8 @@ export interface WaiterReport {
   readonly started: Promise<number | null>;
   /** Once the waiter ends: the exited command's peak, or why it reported none. */
   readonly peak: Promise<LeafPeak>;
+  /** Non-null if the waiter failed to verify owned process-group retirement on exit. */
+  readonly retireFailed: Promise<string | null>;
 }
 
 /** What the waiter reports on `stream`: the command's pid as it starts it, and the command's peak once it ends. */
@@ -103,6 +106,7 @@ export function readWaiterReport(stream: Readable | null | undefined): WaiterRep
     return {
       started: Promise.resolve(null),
       peak: Promise.resolve({ kind: 'unmeasured', reason: 'the waiter was started without its report descriptor' }),
+      retireFailed: Promise.resolve(null),
     };
   }
   // `Promise.withResolvers` would read better but needs lib es2024; this package inherits lib es2022 from
@@ -111,8 +115,13 @@ export function readWaiterReport(stream: Readable | null | undefined): WaiterRep
   const started = new Promise<number | null>((named) => {
     name = named;
   });
+  let resolveRetireFailed!: (reason: string | null) => void;
+  const retireFailed = new Promise<string | null>((done) => {
+    resolveRetireFailed = done;
+  });
   // The waiter's last word: the line after its start, or what was wrong with a line.
   let end: LeafPeak | null = null;
+  let retireFailure: string | null = null;
   const line = (text: string): void => {
     let parsed: unknown;
     try {
@@ -124,6 +133,8 @@ export function readWaiterReport(stream: Readable | null | undefined): WaiterRep
       end = { kind: 'unmeasured', reason: `the waiter reported ${JSON.stringify(text)}, which is no peak` };
     } else if ('started' in parsed) {
       name(parsed.started);
+    } else if ('retireFailed' in parsed) {
+      retireFailure ??= parsed.retireFailed;
     } else {
       end =
         'peakBytes' in parsed
@@ -144,13 +155,15 @@ export function readWaiterReport(stream: Readable | null | undefined): WaiterRep
     });
     stream.once('error', (error: Error) => {
       name(null);
+      resolveRetireFailed(retireFailure);
       settle({ kind: 'unmeasured', reason: `its report descriptor: ${error.message}` });
     });
     stream.once('close', () => {
       if (pending.trim() !== '') line(pending.trim());
       name(null);
+      resolveRetireFailed(retireFailure);
       settle(end ?? { kind: 'unmeasured', reason: 'the waiter ended before it could report the command' });
     });
   });
-  return { started, peak };
+  return { started, peak, retireFailed };
 }

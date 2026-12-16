@@ -20,7 +20,7 @@ import typia from 'typia';
 import { ownedSocketDirectory, socketNamespace } from '../../testing.js';
 import { type CpuPool, createCpuPool, joinCpuPoolFlight, takeParentCpuTokens, type TokenGrant } from './cpu-pool.js';
 import { type CpuLeaseProgress, type CpuLeaseQueued, HEARTBEAT_MS } from './lease-wait.js';
-import { collectOwnedMembers } from './owned-members.js';
+import { collectOwnedMembers, readLinuxProcGroupPids } from './owned-members.js';
 import { flatMemory } from './pool-admission.js';
 import { CPU_POOL_ENV, type InheritedCpuPool, readInheritedCpuPool } from './pool-environment.js';
 import { CPU_TOKENS_ENV } from './runner-sizing.js';
@@ -1266,7 +1266,7 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     await guard.closed;
   });
 
-  it('fails closed in collectOwnedMembers when membership probes fail and ignores PID-reused entries', () => {
+  it('fails closed in collectOwnedMembers when membership probes fail and ignores PID-reused entries', async () => {
     const knownBirths = new Map<number, number>([[200, 1_000_000]]);
     // Unreadable group probe MUST fail closed (`ok: false`), never returning empty!
     const failedGroup = collectOwnedMembers({
@@ -1304,5 +1304,118 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       },
     });
     expect(reused).toEqual({ ok: true, members: [{ pid: 300, birthUs: 2_000_000 }] });
+
+    // Unavailable group enumeration on Linux MUST fail closed (`ok: false`), never assuming empty!
+    const linuxNoGroup = collectOwnedMembers({
+      selfPid: 100,
+      rootPid: 200,
+      childAlive: false,
+      rootBirthUs: 1_000_000,
+      knownBirths: new Map(),
+      probes: {
+        platform: 'linux',
+        groupPids: null,
+        childPids: () => [],
+        startedUs: () => null,
+      },
+    });
+    expect(linuxNoGroup.ok).toBe(false);
+    if (!linuxNoGroup.ok) {
+      expect(linuxNoGroup.reason).toContain('membership-unreadable');
+    }
+
+    // Root exited (`childAlive: false`) with a live reparented member in the group (`pgrp` match)
+    // AND a surviving member tracked in `knownBirths` MUST both be reported!
+    const trackedBirths = new Map<number, number>([
+      [200, 1_000_000],
+      [450, 4_500_000],
+    ]);
+    const postRootExit = collectOwnedMembers({
+      selfPid: 100,
+      rootPid: 200,
+      childAlive: false,
+      rootBirthUs: 1_000_000,
+      knownBirths: trackedBirths,
+      probes: {
+        platform: 'linux',
+        groupPids: () => [350],
+        childPids: () => [],
+        startedUs: (pid) => (pid === 350 ? 3_500_000 : pid === 450 ? 4_500_000 : null),
+      },
+    });
+    expect(postRootExit.ok).toBe(true);
+    if (postRootExit.ok) {
+      expect(postRootExit.members.map((m) => m.pid).sort((a, b) => a - b)).toEqual([350, 450]);
+    }
+
+    // Synthetic Linux `/proc/<pid>/stat` parsing handles spaces/parens in comm and matches exact `pgrp`.
+    const fakeProc = await ownedSocketDirectory('fake-proc-', 'stat');
+    mkdirSync(join(fakeProc, '101'), { recursive: true });
+    mkdirSync(join(fakeProc, '202'), { recursive: true });
+    mkdirSync(join(fakeProc, '303'), { recursive: true });
+    await writeFile(join(fakeProc, '101', 'stat'), '101 (my (weird) proc) S 1 777 777 0 -1\n');
+    await writeFile(join(fakeProc, '202', 'stat'), '202 (other) S 1 888 888 0 -1\n');
+    await writeFile(join(fakeProc, '303', 'stat'), '303 (child) R 101 777 777 0 -1\n');
+    try {
+      expect(readLinuxProcGroupPids(777, fakeProc).sort((a, b) => a - b)).toEqual([101, 303]);
+    } finally {
+      rmSync(fakeProc, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses clear-owner once a guard taints the grant and coerces zero exitCode on failed complete-flight', async () => {
+    const made = await createCpuPool(4, NEVER, { bytes: 8 * 1024 ** 3, source: 'test' });
+    if (!made.ok) throw new Error(made.error);
+    pools.push(made.pool);
+    const parent = readInheritedCpuPool(made.pool.environment);
+    if (parent === null) throw new Error('expected inherited pool');
+
+    // Guard reports `owner-retired: ok: false` while holder is STILL alive -> subsequent `clear-owner` MUST be refused!
+    const holder = await takeParentCpuTokens(parent, 1, null, { lockIds: ['cargo:refuse-clear-after-taint'] });
+    expect(holder.granted).toBe(true);
+    if (!holder.granted || holder.ownerToken === null) return;
+    const guard = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'attach-owner', version: 2, ownerToken: holder.ownerToken }),
+    );
+    expect(await guard.next()).toEqual({ ok: true, owner: 'attached' });
+    guard.socket.write(
+      `${JSON.stringify({ op: 'owner-retired', version: 2, ok: false, detail: 'membership-unreadable' })}\n`,
+    );
+    expect(await guard.next()).toEqual({ ok: true, owner: 'tainted' });
+    const cleared = await holder.clearOwner?.();
+    expect(cleared).toBe(false);
+    holder.release();
+    await holder.closed;
+
+    // Failed `complete-flight` with `exitCode: 0` on the wire MUST coerce to non-zero `exitCode: 1`!
+    const leader = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'join-flight', version: 2, flightKey: 'flight:zero-exit-fail' }),
+    );
+    expect(await leader.next()).toMatchObject({ ok: true, flight: 'leader' });
+    const follower = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'join-flight', version: 2, flightKey: 'flight:zero-exit-fail' }),
+    );
+    expect(await follower.next()).toMatchObject({ ok: true, flight: 'follower' });
+    leader.socket.write(
+      `${JSON.stringify({
+        op: 'complete-flight',
+        version: 2,
+        flightKey: 'flight:zero-exit-fail',
+        status: 'failed',
+        exitCode: 0,
+        error: 'validation failed',
+      })}\n`,
+    );
+    expect(await leader.next()).toEqual({ ok: true, flight: 'recorded' });
+    expect(await follower.next()).toEqual({
+      ok: true,
+      flight: 'result',
+      status: 'failed',
+      exitCode: 1,
+      error: 'validation failed',
+    });
   });
 });

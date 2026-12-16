@@ -862,7 +862,7 @@ async function runCommand(
         inherited,
         cores,
         taskId: context.record?.task.id,
-        env: { ...process.env, ...targetEnv(options.env, appendStderr) },
+        env: { ...withoutPoolEnv(process.env), ...targetEnv(options.env, appendStderr) },
         appendStderr,
         killAfterMs,
         withdrawn: earlyCancel.signal,
@@ -1785,6 +1785,11 @@ async function runCommand(
       signalCleanup = (leaf?.kind !== 'cargo' ? Promise.resolve() : queue.refresh(false))
         .finally(() => {
           queue.stop();
+          if (needsOwnerGuard) {
+            // Lock-bearing commands MUST complete full TERM -> grace -> KILL + verified subtree/group
+            // retirement BEFORE releasing CPU/Cargo locks (`clear-owner` or `taint-locks`).
+            return ensureTerminated().then(retireBeforeLockRelease);
+          }
           return killChildTree();
         })
         .finally(closeProgress)
@@ -1847,6 +1852,14 @@ async function runCommand(
     // the reader unable to tell a wedged toolchain from a loaded machine — the
     // two have opposite fixes.
     let termination: Promise<void> = Promise.resolve();
+    let terminating: Promise<void> | null = null;
+    const ensureTerminated = (): Promise<void> => {
+      if (terminating === null) {
+        terminating = terminate();
+        termination = terminating;
+      }
+      return terminating;
+    };
     const expire = (bound: ExpiredBound): void => {
       if (state.settled || state.expiry !== null) {
         return;
@@ -1926,11 +1939,35 @@ async function runCommand(
       try {
         state.sentSignal = true;
         if (await killProcessGroup(pid, DEADLINE_PATIENCE, (group) => killer.kill(group, 'SIGKILL'))) {
-          tell(`${describeMembersLeft(pid)}\n`);
+          const msg = describeMembersLeft(pid);
+          if (needsOwnerGuard) {
+            state.retireError ??= msg;
+          }
+          tell(`${msg}\n`);
         }
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
-        tell(`Force-kill of process group ${pid} failed: ${reason}\n`);
+        const msg = `Force-kill of process group ${pid} failed: ${reason}`;
+        if (needsOwnerGuard) {
+          state.retireError ??= msg;
+        }
+        tell(`${msg}\n`);
+      }
+    };
+    // Single verified retirement path before releasing a lock-bearing CPU grant: drains the waiter's
+    // retirement status, retires any supervised subtree, and force-kills/verifies any leftover group
+    // members so `clear-owner` is NEVER sent while a descendant may still hold Cargo's lock.
+    const retireBeforeLockRelease = async (): Promise<void> => {
+      if (!needsOwnerGuard) return;
+      if (waiterReport !== null) {
+        const waiterErr = await waiterReport.retireFailed;
+        if (waiterErr !== null) {
+          state.retireError ??= waiterErr;
+        }
+      }
+      await retireSubtree();
+      if (owner === null && child.pid !== undefined && process.platform !== 'win32' && groupListed(child.pid)) {
+        await forceKill(child.pid);
       }
     };
     const terminate = async (): Promise<void> => {
@@ -2142,9 +2179,7 @@ async function runCommand(
     // first, so no descendant still draws on tokens the grant returns; then the grant goes back to its parent or the host.
     await closeProgress();
     await closeCaseGate();
-    if (needsOwnerGuard) {
-      await retireSubtree();
-    }
+    await retireBeforeLockRelease();
     await releaseCpu();
 
     const code = exitCode ?? signalToExitCode(exitSignal);

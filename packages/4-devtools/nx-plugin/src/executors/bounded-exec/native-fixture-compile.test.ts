@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'bun:test';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -279,6 +279,98 @@ describe('native-fixture-compile singleflight precompilation', () => {
       if (dirAsBin.kind === 'failed') {
         expect(dirAsBin.exitCode).not.toBe(0);
         expect(dirAsBin.error).toContain('regular file');
+      }
+
+      // Mismatched `target-directory` between cargo-metadata.json and binaries-metadata.json MUST fail closed!
+      const mismatchedTarget = await precompileNativeTestOnce({
+        cwd: store,
+        workspaceRoot: store,
+        workspaceDataDir: store,
+        cargoArgs: ['-p', 'cowshed-mismatched-target'],
+        fixtureCommand: 'true',
+        fixtureTimeoutMs: 60_000,
+        storeDir: store,
+        inherited,
+        cores: 4,
+        taskId: 'cowshed:mismatched-target',
+        env: {},
+        appendStderr: () => {},
+        readMemoryBytes: async () => 32 * GIB,
+        runCompileMeasured: async (_env, fixtureDir) => {
+          writeFileSync(
+            join(fixtureDir, 'cargo-metadata.json'),
+            JSON.stringify({ packages: [], workspace_root: store, target_directory: join(store, 'target-a') }),
+          );
+          writeFileSync(
+            join(fixtureDir, 'binaries-metadata.json'),
+            JSON.stringify({
+              'rust-build-meta': { 'target-directory': join(store, 'target-b') },
+              'rust-binaries': {},
+            }),
+          );
+          return { exitCode: 0, peakBytes: 2 * GIB };
+        },
+      });
+      expect(mismatchedTarget.kind).toBe('failed');
+      if (mismatchedTarget.kind === 'failed') {
+        expect(mismatchedTarget.exitCode).not.toBe(0);
+        expect(mismatchedTarget.error).toContain('mismatched target-directory');
+      }
+
+      // Intermediate directory symlink escaping outside `target-directory` MUST fail physical containment with ZERO peakHistory!
+      const escapedCostKey = stableCompileCostKey({
+        workspaceRoot: store,
+        cargoRoot: store,
+        compileArgs: ['-p', 'cowshed-escaped-symlink'],
+        profile: 'debug',
+        toolchain: `|||${process.platform}-${process.arch}`,
+      });
+      const escapedSymlink = await precompileNativeTestOnce({
+        cwd: store,
+        workspaceRoot: store,
+        workspaceDataDir: store,
+        cargoArgs: ['-p', 'cowshed-escaped-symlink'],
+        fixtureCommand: 'true',
+        fixtureTimeoutMs: 60_000,
+        storeDir: store,
+        inherited,
+        cores: 4,
+        taskId: 'cowshed:escaped-symlink',
+        env: {},
+        appendStderr: () => {},
+        readMemoryBytes: async () => 32 * GIB,
+        runCompileMeasured: async (_env, fixtureDir) => {
+          const fakeTarget = join(store, 'target-escaped');
+          const outsideDir = join(store, 'outside-secret');
+          mkdirSync(fakeTarget, { recursive: true });
+          mkdirSync(outsideDir, { recursive: true });
+          writeFileSync(join(outsideDir, 'evil-bin'), 'ELF');
+          symlinkSync(outsideDir, join(fakeTarget, 'debug'));
+          writeFileSync(
+            join(fixtureDir, 'cargo-metadata.json'),
+            JSON.stringify({ packages: [], workspace_root: store, target_directory: fakeTarget }),
+          );
+          writeFileSync(
+            join(fixtureDir, 'binaries-metadata.json'),
+            JSON.stringify({
+              'rust-build-meta': { 'target-directory': fakeTarget },
+              'rust-binaries': {
+                'pkg::escaped': { 'binary-id': 'pkg::escaped', 'binary-path': join(fakeTarget, 'debug', 'evil-bin') },
+              },
+            }),
+          );
+          return { exitCode: 0, peakBytes: 2 * GIB };
+        },
+      });
+      expect(escapedSymlink.kind).toBe('failed');
+      if (escapedSymlink.kind === 'failed') {
+        expect(escapedSymlink.exitCode).not.toBe(0);
+        expect(escapedSymlink.error).toContain('physically escapes');
+      }
+      const escapedVerdict = await readLastPeak(join(store, 'bounded-exec', encodeURIComponent(escapedCostKey)));
+      expect(escapedVerdict.ok).toBe(true);
+      if (escapedVerdict.ok) {
+        expect(escapedVerdict.history).toEqual([]);
       }
     } finally {
       await made.pool.close();
@@ -635,6 +727,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
     );
     let holderProc: ReturnType<typeof spawn> | null = null;
     let descendantPid = 0;
+    let descendantDead = false;
     try {
       const driverScript = `
         import { runMeasuredCompile } from ${JSON.stringify(modulePath)};
@@ -704,6 +797,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
           descendantAliveWhenConflictingGranted = true;
         } catch {
           descendantAliveWhenConflictingGranted = false;
+          descendantDead = true;
         }
         if (grant.granted) grant.release();
         return grant;
@@ -728,7 +822,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
       } catch {
         // Already exited.
       }
-      if (descendantPid > 0) {
+      if (descendantPid > 0 && !descendantDead) {
         try {
           process.kill(descendantPid, 'SIGKILL');
         } catch {
@@ -740,117 +834,260 @@ describe('native-fixture-compile singleflight precompilation', () => {
     }
   });
 
-  it('retires ordinary napi build Cargo lock descendants on executor SIGKILL before releasing the lock', async () => {
-    const store = mkdtempSync(join(tmpdir(), 'smoo-sigkill-napi-'));
-    mkdirSync(join(store, 'node_modules', '.bin'), { recursive: true });
-    writeFileSync(join(store, 'Cargo.toml'), '[workspace]\nmembers = []\n');
-    const fakeNapi = join(store, 'node_modules', '.bin', 'napi');
-    writeFileSync(
-      fakeNapi,
-      `#!/bin/sh\ntrap '' TERM\n(trap '' TERM; exec sleep 60) &\nprintf 'NAPI_DESC:%s\\n' "$!"\nwait\n`,
-      { mode: 0o755 },
-    );
+  it('retires ordinary napi build Cargo lock descendants on executor SIGKILL and graceful SIGTERM before releasing the lock', async () => {
+    for (const signalToSend of ['SIGKILL', 'SIGTERM'] as const) {
+      const store = mkdtempSync(join(tmpdir(), `smoo-${signalToSend.toLowerCase()}-napi-`));
+      mkdirSync(join(store, 'node_modules', '.bin'), { recursive: true });
+      writeFileSync(join(store, 'Cargo.toml'), '[workspace]\nmembers = []\n');
+      const fakeNapi = join(store, 'node_modules', '.bin', 'napi');
+      writeFileSync(
+        fakeNapi,
+        `#!/bin/sh\ntrap '' TERM\n(trap '' TERM; exec sleep 60) &\nprintf 'NAPI_DESC:%s\\n' "$!"\nwait\n`,
+        { mode: 0o755 },
+      );
+      const made = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
+      expect(made.ok).toBe(true);
+      if (!made.ok) return;
+      const inherited = readInheritedCpuPool(made.pool.environment);
+      if (inherited === null) throw new Error('expected inherited pool');
+      const dirs = resolveCargoDirectories(store, store, {});
+      const expectedLocks = deriveCargoLockIds({
+        buildDirectory: dirs.buildDirectory,
+        targetDirectory: dirs.targetDirectory,
+        profileDir: 'release',
+      });
+      const executorModulePath = fileURLToPath(
+        new URL('../../../dist/executors/bounded-exec/executor.js', import.meta.url),
+      );
+      let holderProc: ReturnType<typeof spawn> | null = null;
+      let descendantPid = 0;
+      let descendantDead = false;
+      try {
+        const driverScript = `
+          import boundedExec from ${JSON.stringify(executorModulePath)};
+          await boundedExec(
+            {
+              command: './node_modules/.bin/napi build --release',
+              cwd: ${JSON.stringify(store)},
+              timeoutMs: 60000,
+              killAfterMs: 150,
+            },
+            { root: ${JSON.stringify(store)}, projectName: 'addon', targetName: 'napi-arm64-macos' },
+          );
+        `;
+        holderProc = spawn(process.execPath, ['-e', driverScript], {
+          cwd: store,
+          env: { ...process.env, ...made.pool.environment },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        const ready = Promise.withResolvers<number>();
+        let stdoutBuf = '';
+        let stderrBuf = '';
+        holderProc.stdout?.setEncoding('utf8');
+        holderProc.stdout?.on('data', (chunk: string) => {
+          stdoutBuf += chunk;
+          for (const line of stdoutBuf.split('\n')) {
+            if (line.startsWith('NAPI_DESC:')) {
+              ready.resolve(Number(line.slice('NAPI_DESC:'.length).trim()));
+            }
+          }
+        });
+        holderProc.stderr?.setEncoding('utf8');
+        holderProc.stderr?.on('data', (chunk: string) => {
+          stderrBuf += chunk;
+        });
+        const holderExited = new Promise<void>((done) => holderProc?.once('close', () => done()));
+        descendantPid = await Promise.race([
+          ready.promise,
+          holderExited.then(() => {
+            throw new Error(`napi executor exited before spawning descendant: ${stderrBuf}`);
+          }),
+        ]);
+        expect(Number.isSafeInteger(descendantPid) && descendantPid > 0).toBe(true);
+
+        let descendantAliveWhenConflictingGranted = true;
+        const conflictingQueued = Promise.withResolvers<void>();
+        const conflictingGrant = holdLease(
+          inherited.socket,
+          {
+            op: 'cpu-pool',
+            version: 2,
+            want: 1,
+            task: `conflicting-napi-${signalToSend}`,
+            lockIds: [...expectedLocks],
+          },
+          `conflicting-napi-${signalToSend}`,
+          new CpuLeaseWait(),
+          () => conflictingQueued.resolve(),
+        ).then((grant) => {
+          try {
+            process.kill(descendantPid, 0);
+            descendantAliveWhenConflictingGranted = true;
+          } catch {
+            descendantAliveWhenConflictingGranted = false;
+            descendantDead = true;
+          }
+          if (grant.granted) grant.release();
+          return grant;
+        });
+
+        await Promise.race([
+          conflictingQueued.promise,
+          conflictingGrant.then((g) => {
+            throw new Error(`conflicting napi waiter settled before queueing: ${JSON.stringify(g)}`);
+          }),
+        ]);
+        holderProc.kill(signalToSend);
+        await holderExited;
+        const next = await conflictingGrant;
+        expect(next.granted).toBe(true);
+        // On BOTH SIGKILL AND graceful SIGTERM, the TERM-ignoring descendant MUST be dead BEFORE lock release!
+        expect(descendantAliveWhenConflictingGranted).toBe(false);
+      } finally {
+        try {
+          if (holderProc !== null && holderProc.exitCode === null) holderProc.kill('SIGKILL');
+        } catch {
+          // Already exited.
+        }
+        if (descendantPid > 0 && !descendantDead) {
+          try {
+            process.kill(descendantPid, 'SIGKILL');
+          } catch {
+            // Already reaped.
+          }
+        }
+        await made.pool.close();
+        rmSync(store, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('lets live flight leader and follower finish cleanly across orderly pool.close() shutdown while explicit AbortSignal cancels', async () => {
+    const store = mkdtempSync(join(tmpdir(), 'smoo-flight-shutdown-'));
     const made = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
     expect(made.ok).toBe(true);
     if (!made.ok) return;
     const inherited = readInheritedCpuPool(made.pool.environment);
     if (inherited === null) throw new Error('expected inherited pool');
-    const dirs = resolveCargoDirectories(store, store, {});
-    const expectedLocks = deriveCargoLockIds({
-      buildDirectory: dirs.buildDirectory,
-      targetDirectory: dirs.targetDirectory,
-      profileDir: 'release',
-    });
-    const executorModulePath = fileURLToPath(
-      new URL('../../../dist/executors/bounded-exec/executor.js', import.meta.url),
-    );
-    let holderProc: ReturnType<typeof spawn> | null = null;
-    let descendantPid = 0;
     try {
-      const driverScript = `
-        import boundedExec from ${JSON.stringify(executorModulePath)};
-        await boundedExec(
-          {
-            command: './node_modules/.bin/napi build --release',
-            cwd: ${JSON.stringify(store)},
-            totalTimeoutMs: 60000,
-          },
-          { root: ${JSON.stringify(store)}, projectName: 'addon', targetName: 'napi-arm64-macos' },
+      const leaderEntered = Promise.withResolvers<void>();
+      const releaseLeader = Promise.withResolvers<void>();
+      const writeBundle = (fixtureDir: string): void => {
+        const t = join(store, 'target');
+        writeFileSync(
+          join(fixtureDir, 'cargo-metadata.json'),
+          JSON.stringify({ packages: [], workspace_root: store, target_directory: t }),
         );
-      `;
-      holderProc = spawn(process.execPath, ['-e', driverScript], {
+        writeFileSync(
+          join(fixtureDir, 'binaries-metadata.json'),
+          JSON.stringify({ 'rust-build-meta': { 'target-directory': t }, 'rust-binaries': {} }),
+        );
+      };
+
+      const leader = precompileNativeTestOnce({
         cwd: store,
-        env: { ...process.env, ...made.pool.environment },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        workspaceRoot: store,
+        workspaceDataDir: store,
+        cargoArgs: ['-p', 'cowshed-orderly-shutdown'],
+        fixtureCommand: 'true',
+        fixtureTimeoutMs: 60_000,
+        storeDir: store,
+        inherited,
+        cores: 4,
+        taskId: 'cowshed:leader',
+        env: {},
+        appendStderr: () => {},
+        readMemoryBytes: async () => 32 * GIB,
+        runCompileMeasured: async (_env, fixtureDir) => {
+          leaderEntered.resolve();
+          await releaseLeader.promise;
+          writeBundle(fixtureDir);
+          return { exitCode: 0, peakBytes: 2 * GIB };
+        },
       });
-      const ready = Promise.withResolvers<number>();
-      let stdoutBuf = '';
-      let stderrBuf = '';
-      holderProc.stdout?.setEncoding('utf8');
-      holderProc.stdout?.on('data', (chunk: string) => {
-        stdoutBuf += chunk;
-        for (const line of stdoutBuf.split('\n')) {
-          if (line.startsWith('NAPI_DESC:')) {
-            ready.resolve(Number(line.slice('NAPI_DESC:'.length).trim()));
-          }
-        }
-      });
-      holderProc.stderr?.setEncoding('utf8');
-      holderProc.stderr?.on('data', (chunk: string) => {
-        stderrBuf += chunk;
-      });
-      const holderExited = new Promise<void>((done) => holderProc?.once('close', () => done()));
-      descendantPid = await Promise.race([
-        ready.promise,
-        holderExited.then(() => {
-          throw new Error(`napi executor exited before spawning descendant: ${stderrBuf}`);
-        }),
-      ]);
-      expect(Number.isSafeInteger(descendantPid) && descendantPid > 0).toBe(true);
-
-      let descendantAliveWhenConflictingGranted = true;
-      const conflictingQueued = Promise.withResolvers<void>();
-      const conflictingGrant = holdLease(
-        inherited.socket,
-        { op: 'cpu-pool', version: 2, want: 1, task: 'conflicting-napi', lockIds: [...expectedLocks] },
-        'conflicting-napi',
-        new CpuLeaseWait(),
-        () => conflictingQueued.resolve(),
-      ).then((grant) => {
-        try {
-          process.kill(descendantPid, 0);
-          descendantAliveWhenConflictingGranted = true;
-        } catch {
-          descendantAliveWhenConflictingGranted = false;
-        }
-        if (grant.granted) grant.release();
-        return grant;
-      });
-
       await Promise.race([
-        conflictingQueued.promise,
-        conflictingGrant.then((g) => {
-          throw new Error(`conflicting napi waiter settled before queueing: ${JSON.stringify(g)}`);
+        leaderEntered.promise,
+        leader.then((o) => {
+          throw new Error(`leader settled early: ${JSON.stringify(o)}`);
         }),
       ]);
-      holderProc.kill('SIGKILL');
-      await holderExited;
-      const next = await conflictingGrant;
-      expect(next.granted).toBe(true);
-      expect(descendantAliveWhenConflictingGranted).toBe(false);
-    } finally {
+
+      const followerSubscribed = Promise.withResolvers<void>();
+      const follower = precompileNativeTestOnce({
+        cwd: store,
+        workspaceRoot: store,
+        workspaceDataDir: store,
+        cargoArgs: ['-p', 'cowshed-orderly-shutdown'],
+        fixtureCommand: 'true',
+        fixtureTimeoutMs: 60_000,
+        storeDir: store,
+        inherited,
+        cores: 4,
+        taskId: 'cowshed:follower',
+        env: {},
+        appendStderr: () => {},
+        readMemoryBytes: async () => 32 * GIB,
+        onFollowerSubscribed: () => followerSubscribed.resolve(),
+        runCompileMeasured: async (_env, fixtureDir) => {
+          writeBundle(fixtureDir);
+          return { exitCode: 0, peakBytes: 2 * GIB };
+        },
+      });
+      await Promise.race([
+        followerSubscribed.promise,
+        follower.then((o) => {
+          throw new Error(`follower settled before subscribing: ${JSON.stringify(o)}`);
+        }),
+      ]);
+
+      // Trigger orderly accounting shutdown while BOTH leader and follower are active!
+      const closed = await made.pool.close();
+      expect(closed).toEqual({ ok: true });
+
+      // Release leader after pool closed -> leader finishes cleanly with intact flight artifacts,
+      // and follower completes cleanly via standalone fallback!
+      releaseLeader.resolve();
+      const [leaderOutcome, followerOutcome] = await Promise.all([leader, follower]);
+      expect(leaderOutcome.kind).toBe('compiled');
+      if (leaderOutcome.kind === 'compiled') {
+        expect(existsSync(join(leaderOutcome.fixtureArtifactsDir, 'binaries-metadata.json'))).toBe(true);
+      }
+      expect(followerOutcome.kind).toBe('compiled');
+      if (followerOutcome.kind === 'compiled') {
+        expect(existsSync(join(followerOutcome.fixtureArtifactsDir, 'binaries-metadata.json'))).toBe(true);
+      }
+
+      // Contrast: explicit `AbortSignal` withdrawal MUST cancel cleanly instead of succeeding!
+      const made2 = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
+      expect(made2.ok).toBe(true);
+      if (!made2.ok) return;
+      const inherited2 = readInheritedCpuPool(made2.pool.environment);
+      if (inherited2 === null) throw new Error('expected inherited pool');
       try {
-        if (holderProc !== null && holderProc.exitCode === null) holderProc.kill('SIGKILL');
-      } catch {
-        // Already exited.
+        const withdraw = new AbortController();
+        withdraw.abort();
+        const withdrawnOutcome = await precompileNativeTestOnce({
+          cwd: store,
+          workspaceRoot: store,
+          workspaceDataDir: store,
+          cargoArgs: ['-p', 'cowshed-withdrawn-contrast'],
+          fixtureCommand: 'true',
+          fixtureTimeoutMs: 60_000,
+          storeDir: store,
+          inherited: inherited2,
+          cores: 4,
+          taskId: 'cowshed:withdrawn',
+          env: {},
+          withdrawn: withdraw.signal,
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          runCompileMeasured: async () => ({ exitCode: 0, peakBytes: 2 * GIB }),
+        });
+        expect(withdrawnOutcome.kind).toBe('failed');
+      } finally {
+        await made2.pool.close();
       }
-      if (descendantPid > 0) {
-        try {
-          process.kill(descendantPid, 'SIGKILL');
-        } catch {
-          // Already reaped.
-        }
-      }
+    } finally {
       await made.pool.close();
       rmSync(store, { recursive: true, force: true });
     }
@@ -1047,6 +1284,29 @@ describe('native-fixture-compile singleflight precompilation', () => {
       mkdirSync(join(brokenCwd, '.cargo'), { recursive: true });
       writeFileSync(join(brokenCwd, '.cargo', 'config.toml'), '[build\ntarget-dir = "oops"\n');
       expect(() => resolveCargoDirectories(brokenCwd, realWs, {})).toThrow(/invalid TOML in Cargo config/);
+
+      // Workspace discovery respects `[workspace] exclude`, explicit `package.workspace`, and fails closed on ambiguity!
+      const wsRoot = join(root, 'ws-rules');
+      const excludedCrate = join(wsRoot, 'excluded', 'standalone');
+      const routedCrate = join(wsRoot, 'other', 'routed');
+      const ambiguousCrate = join(wsRoot, 'unlisted', 'mystery');
+      mkdirSync(excludedCrate, { recursive: true });
+      mkdirSync(routedCrate, { recursive: true });
+      mkdirSync(ambiguousCrate, { recursive: true });
+      writeFileSync(join(wsRoot, 'Cargo.toml'), '[workspace]\nmembers = ["crates/*"]\nexclude = ["excluded/*"]\n');
+      writeFileSync(join(excludedCrate, 'Cargo.toml'), '[package]\nname = "standalone"\nversion = "0.1.0"\n');
+      writeFileSync(
+        join(routedCrate, 'Cargo.toml'),
+        '[package]\nname = "routed"\nversion = "0.1.0"\nworkspace = "../.."\n',
+      );
+      writeFileSync(join(ambiguousCrate, 'Cargo.toml'), '[package]\nname = "mystery"\nversion = "0.1.0"\n');
+      const excludedDirs = resolveCargoDirectories(excludedCrate, wsRoot, {});
+      expect(excludedDirs.cargoRoot).toBe(realpathSync(excludedCrate));
+      expect(excludedDirs.targetDirectory).toBe(join(realpathSync(excludedCrate), 'target'));
+      const routedDirs = resolveCargoDirectories(routedCrate, wsRoot, {});
+      expect(routedDirs.cargoRoot).toBe(realpathSync(wsRoot));
+      expect(routedDirs.targetDirectory).toBe(join(realpathSync(wsRoot), 'target'));
+      expect(() => resolveCargoDirectories(ambiguousCrate, wsRoot, {})).toThrow(/ambiguous Cargo workspace membership/);
 
       // Corrupt verdict.json fails closed instead of silently dropping history.
       const badVerdictDir = join(root, 'bad-verdict');

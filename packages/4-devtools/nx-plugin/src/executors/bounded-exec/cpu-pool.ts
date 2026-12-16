@@ -248,6 +248,7 @@ type Phase =
       ownerAttached: boolean;
       ownerRetired: boolean;
       tainted: boolean;
+      retirementFailed: string | null;
       awaitingGuardRetire: boolean;
       retireDone?: () => void;
     }
@@ -490,7 +491,8 @@ export async function takeParentCpuTokens(
 }
 
 /** Explicit positive acknowledgement from `complete-flight`, or why completion was not recorded. */
-export type FlightCompleteAck = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+export type FlightCompleteAck =
+  { readonly ok: true } | { readonly ok: false; readonly reason: string; readonly shutdown?: boolean };
 
 /** Result of joining a run-scoped singleflight on the parent `cpu-pool` socket. */
 export type FlightJoin =
@@ -506,6 +508,7 @@ export type FlightJoin =
       readonly abort: () => void;
     }
   | { readonly kind: 'result'; readonly outcome: FlightOutcome; readonly waited: boolean }
+  | { readonly kind: 'shutdown' }
   | { readonly kind: 'absent'; readonly reason: string }
   | { readonly kind: 'refused'; readonly reason: string; readonly wait?: CpuWaitRow };
 
@@ -580,6 +583,7 @@ export function joinCpuPoolFlight(
   task?: string,
   withdrawn?: AbortSignal,
   completeAckTimeoutMs: number = FLIGHT_COMPLETE_ACK_MS,
+  onFollowerSubscribed?: () => void,
 ): Promise<FlightJoin> {
   if (parent.socket.length === 0 || parent.socket.includes('\0')) {
     return Promise.resolve({
@@ -690,7 +694,16 @@ export function joinCpuPoolFlight(
     if ('shutdown' in parsed) {
       shutdownReceived = true;
       if (state === 'leader') {
+        if (settleComplete !== null) {
+          finishComplete({
+            ok: false,
+            reason: `the cpu-pool flight endpoint ${parent.socket} shut down cleanly before completion ack`,
+            shutdown: true,
+          });
+        }
         connection.end();
+      } else {
+        settle({ kind: 'shutdown' });
       }
       return;
     }
@@ -717,6 +730,17 @@ export function joinCpuPoolFlight(
       const complete = async (outcome: FlightOutcome): Promise<FlightCompleteAck> => {
         if (leaderCompleted) {
           return { ok: false, reason: 'complete-flight was already sent for this leader' };
+        }
+        if (shutdownReceived) {
+          // Orderly accounting shutdown (`05_gateway.md`): the pool ended cleanly while this
+          // leader finished locally; report `{ ok: false, shutdown: true }` so strict ack tests see
+          // no server recording while `precompileNativeTestOnce` keeps the local compile result.
+          leaderCompleted = true;
+          return {
+            ok: false,
+            reason: `the cpu-pool flight endpoint ${parent.socket} shut down cleanly before completion`,
+            shutdown: true,
+          };
         }
         if (connection.destroyed || !connection.writable) {
           leaderCompleted = true;
@@ -764,6 +788,7 @@ export function joinCpuPoolFlight(
     if (state === 'asked' && parsed.flight === 'follower') {
       state = 'follower';
       wait.queued(parsed.server);
+      onFollowerSubscribed?.();
       armWait();
       return;
     }
@@ -1115,6 +1140,7 @@ export async function createCpuPool(
   };
   const taintPhaseLocks = (phase: Extract<Phase, { kind: 'holding' }>, reason: string): void => {
     phase.tainted = true;
+    phase.retirementFailed ??= reason;
     for (const lock of phase.lockIds) {
       taintedLocks.set(lock, reason);
       heldLocks.add(lock);
@@ -1339,6 +1365,7 @@ export async function createCpuPool(
         ownerAttached: false,
         ownerRetired: false,
         tainted: false,
+        retirementFailed: null,
         awaitingGuardRetire: false,
       };
       if (ownerToken !== null) {
@@ -1582,6 +1609,16 @@ export async function createCpuPool(
       // is allowed; any other second request destroys the connection and returns its tokens.
       if (child.phase.kind === 'holding') {
         if (isClearOwnerRequest(parsed) && parsed.version === CPU_POOL_PROTOCOL_VERSION) {
+          if (child.phase.tainted || child.phase.retirementFailed !== null) {
+            socket.write(
+              frame({
+                ok: false,
+                code: 'lock-tainted',
+                error: child.phase.retirementFailed ?? 'locks are tainted after unverified retirement',
+              }),
+            );
+            return;
+          }
           child.phase.ownerRetired = true;
           socket.write(frame({ ok: true, owner: 'cleared' }));
           return;
@@ -1638,10 +1675,11 @@ export async function createCpuPool(
           refuse(child, `complete-flight key ${parsed.flightKey} does not match ${child.phase.flightKey}`);
           return;
         }
+        const failedExitCode = parsed.exitCode !== undefined && parsed.exitCode !== 0 ? parsed.exitCode : 1;
         const outcome: FlightOutcome =
           parsed.status === 'succeeded'
             ? { status: 'succeeded' }
-            : { status: 'failed', exitCode: parsed.exitCode ?? 1, error: parsed.error ?? 'precompile failed' };
+            : { status: 'failed', exitCode: failedExitCode, error: parsed.error ?? 'precompile failed' };
         child.phase = { kind: 'done' };
         finishFlight(parsed.flightKey, outcome);
         socket.end(frame({ ok: true, flight: 'recorded' }));
@@ -1781,26 +1819,23 @@ export async function createCpuPool(
       clearTimeout(settle);
       idle.observe(lending.now(), 0, false);
       stopWatching();
-      for (const [flightKey, flight] of flights) {
-        if (flight.kind === 'running') {
-          finishFlight(flightKey, {
-            status: 'failed',
-            exitCode: 1,
-            error: 'cpu-pool shut down before flight completed',
-          });
-        }
-      }
+      flights.clear();
       await started;
       // Settle every in-flight retirement deterministically on shutdown so shutdown NEVER hangs.
       for (const holder of [...activeRetirements.keys()]) {
         releaseHoldingPhase(holder);
         settleRetirement(holder);
       }
-      // Announce orderly accounting shutdown to active holders and flight leaders (`05_gateway.md`)
-      // before closing so live work is never misclassified as unexpected lease death.
+      // Announce orderly accounting shutdown to active holders, flight leaders, and flight followers
+      // (`05_gateway.md`) before closing so live work is never misclassified as unexpected death.
       const shutdownNotice = frame({ ok: true, shutdown: true });
       for (const [socket, child] of children) {
-        if ((child.phase.kind === 'holding' || child.phase.kind === 'flight-leader') && socket.writable) {
+        if (
+          (child.phase.kind === 'holding' ||
+            child.phase.kind === 'flight-leader' ||
+            child.phase.kind === 'flight-follower') &&
+          socket.writable
+        ) {
           socket.end(shutdownNotice);
           const destroyFallback = setTimeout(() => {
             if (!socket.destroyed) socket.destroy();

@@ -345,14 +345,17 @@ describe('a run pool over the simulation', () => {
       }
     });
 
-    it('replays observed start order of 9-core publish run 49758520416 (job 153287305534: arm64 CLI 09:09:07 -> x64 CLI 09:09:59 -> arm64 helper 09:13:05)', () => {
-      // True observed start order from publish run 49758520416 / job 153287305534:
+    it('replays observed start order of 9-core publish run 49758520416 with counterfactual capacity shrink (9 -> 11 -> 9) proving 9/2/7 lock contention vs 9/9/9 lock-aware scheduling', () => {
+      // Observed start order from publish run 49758520416 / job 153287305534:
       // - t=0   (09:09:07): cowshed:cli-arm64-linux starts on 9/9 release lock.
-      // - t=52  (09:09:59): cowshed:cli-x64-linux arrives; inferred dynamic pool growth 9 -> 11 leaves 2 spare tokens
-      //                     (under lock-unaware admission it takes a stranded 2/9 grant overlapping the release lock!).
-      // - t=238 (09:13:05): cowshed:helper-bin-arm64 arrives; inferred capacity returns 11 -> 9.
-      // Note: task start offsets (0s, 52s, 238s) are observed; capacity timeline (9 -> 11 -> 9) and work units are
-      // inferred to reproduce the observed 9/9 -> 2/9 -> 9/9 grant sequence cleanly.
+      // - t=52  (09:09:59): cowshed:cli-x64-linux arrives; temporary pool growth 9 -> 11 leaves 2 spare tokens
+      //                     (under lock-unaware admission it takes a stranded 2/9 grant overlapping the release lock).
+      // - t=238 (09:13:05): cowshed:helper-bin-arm64 arrives while capacity shrinks back 11 -> 9 (counterfactual
+      //                     shrink test: under lock-unaware admission it starts at t=260 on 7/9 while cli-x64-linux
+      //                     still holds its 2 stranded tokens; in the observed run, helper-bin-arm64 received 9/9
+      //                     once 9 tokens were free).
+      // Task start offsets (0s, 52s, 238s) match the observed run; capacity timeline (9 -> 11 -> 9) and work units
+      // are modeled to exercise both growth and shrink under lock contention.
       const releaseLock = ['cargo:workspace:/repo:target:/repo/target:profile:release'];
       const world: SimWorld = {
         capacity: 32 * GiB,
