@@ -182,13 +182,14 @@ type CpuPoolReply =
   | CpuLeaseQueued
   | { ok: true; lease: 'granted'; tokens: number; oversized?: Oversized; charged?: number; ownerToken?: string }
   | { ok: true; owner: 'attached' | 'retired' | 'cleared' | 'tainted' }
+  | { ok: true; shutdown: true }
   | { op: 'retire' }
   | { ok: true; flight: 'leader'; server: number }
   | { ok: true; flight: 'follower'; server: number }
   | { ok: true; flight: 'recorded' }
   | { ok: true; flight: 'result'; status: 'succeeded' }
   | { ok: true; flight: 'result'; status: 'failed'; exitCode: number; error: string }
-  | { ok: false; code: 'invalid-request'; error: string };
+  | { ok: false; code: 'invalid-request' | 'lock-tainted'; error: string };
 
 const isCpuPoolRequest = typia.createEquals<CpuPoolRequest>();
 const isJoinFlightRequest = typia.createEquals<JoinFlightRequest>();
@@ -199,12 +200,13 @@ const isClearOwnerRequest = typia.createEquals<ClearOwnerRequest>();
 const isTaintLocksRequest = typia.createEquals<TaintLocksRequest>();
 const isFlightReply = typia.createEquals<
   | CpuLeaseProgress
+  | { ok: true; shutdown: true }
   | { ok: true; flight: 'leader'; server: number }
   | { ok: true; flight: 'follower'; server: number }
   | { ok: true; flight: 'recorded' }
   | { ok: true; flight: 'result'; status: 'succeeded' }
   | { ok: true; flight: 'result'; status: 'failed'; exitCode: number; error: string }
-  | { ok: false; code: 'invalid-request'; error: string }
+  | { ok: false; code: 'invalid-request' | 'lock-tainted'; error: string }
 >();
 const stringifyReply = typia.json.createStringify<CpuPoolReply>();
 
@@ -298,6 +300,8 @@ export type TokenGrant =
       ownerToken: string | null;
       release: () => void;
       closed: Promise<void>;
+      /** True when the pool closed via orderly accounting shutdown (never cancels live work). */
+      isShutdown: () => boolean;
       /** Confirm verified local retirement before releasing a lock-guarded grant. */
       clearOwner?: () => Promise<boolean>;
       /** Report unverified retirement / surviving descendants so conflicting locks stay tainted. */
@@ -461,6 +465,7 @@ export async function takeParentCpuTokens(
     ownerToken,
     release: lease.release,
     closed: lease.closed,
+    isShutdown: lease.isShutdown,
     ...(lease.sendControl !== undefined
       ? {
           clearOwner: (): Promise<boolean> => {
@@ -495,6 +500,8 @@ export type FlightJoin =
       readonly complete: (outcome: FlightOutcome) => Promise<FlightCompleteAck>;
       /** Resolves when the leader socket closes (e.g. parent pool shutdown or crash). */
       readonly closed: Promise<void>;
+      /** True when the pool closed via orderly accounting shutdown (never cancels an in-flight compile). */
+      readonly isShutdown: () => boolean;
       /** Close the leader socket without completing (triggers immediate leader-death notification). */
       readonly abort: () => void;
     }
@@ -597,6 +604,7 @@ export function joinCpuPoolFlight(
   let timer: NodeJS.Timeout | undefined;
   let settleComplete: ((ack: FlightCompleteAck) => void) | null = null;
   let leaderCompleted = false;
+  let shutdownReceived = false;
 
   const finishComplete = (ack: FlightCompleteAck): void => {
     const cb = settleComplete;
@@ -679,6 +687,13 @@ export function joinCpuPoolFlight(
       }
       return;
     }
+    if ('shutdown' in parsed) {
+      shutdownReceived = true;
+      if (state === 'leader') {
+        connection.end();
+      }
+      return;
+    }
     if (!parsed.ok) {
       if (state === 'leader') {
         finishComplete({
@@ -737,6 +752,7 @@ export function joinCpuPoolFlight(
         kind: 'leader',
         complete,
         closed,
+        isShutdown: () => shutdownReceived,
         abort: () => {
           leaderCompleted = true;
           finishComplete({ ok: false, reason: 'leader aborted flight before completion' });
@@ -1075,10 +1091,28 @@ export async function createCpuPool(
   let shut: Promise<CloseOutcome> | undefined;
   const failures: string[] = [];
   const queue: Waiter[] = [];
-  const children = new Set<Socket>();
+  const children = new Map<Socket, Child>();
   const ownerGrants = new Map<string, Extract<Phase, { kind: 'holding' }>>();
   const taintedLocks = new Map<string, string>();
+  const activeRetirements = new Map<Extract<Phase, { kind: 'holding' }>, () => void>();
   const pendingRetirements = new Set<Promise<void>>();
+  const findTaintedLock = (lockIds: readonly string[]): { readonly lock: string; readonly reason: string } | null => {
+    for (const lock of lockIds) {
+      const reason = taintedLocks.get(lock);
+      if (reason !== undefined) {
+        return { lock, reason };
+      }
+    }
+    return null;
+  };
+  const settleRetirement = (holder: Extract<Phase, { kind: 'holding' }>): void => {
+    const done = activeRetirements.get(holder);
+    holder.awaitingGuardRetire = false;
+    holder.retireDone = undefined;
+    if (done === undefined) return;
+    activeRetirements.delete(holder);
+    done();
+  };
   const taintPhaseLocks = (phase: Extract<Phase, { kind: 'holding' }>, reason: string): void => {
     phase.tainted = true;
     for (const lock of phase.lockIds) {
@@ -1088,6 +1122,23 @@ export async function createCpuPool(
     process.stderr.write(
       `bounded-exec: the CPU pool at ${socketPath} tainted locks [${phase.lockIds.join(', ')}] after unverified retirement: ${reason}\n`,
     );
+    // Immediately refuse every queued waiter whose lock set intersects a tainted lock so no waiter
+    // hangs forever waiting for a lock that cannot be released safely.
+    for (let at = queue.length - 1; at >= 0; at -= 1) {
+      const waiter = queue[at];
+      if (waiter === undefined) continue;
+      const tainted = findTaintedLock(waiter.lockIds);
+      if (tainted === null) continue;
+      queue.splice(at, 1);
+      waiter.child.phase = { kind: 'done' };
+      const reply = frame({
+        ok: false,
+        code: 'lock-tainted',
+        error: `lock ${tainted.lock} is tainted after unverified retirement: ${tainted.reason}`,
+      });
+      if (waiter.child.socket.writable) waiter.child.socket.end(reply);
+      else waiter.child.socket.destroy();
+    }
   };
   const releaseHoldingPhase = (phase: Extract<Phase, { kind: 'holding' }>): void => {
     if (phase.ownerToken !== null) {
@@ -1346,20 +1397,44 @@ export async function createCpuPool(
     }
     child.phase = { kind: 'done' };
     // Never strand waiting followers if an active flight leader sends a malformed/oversized/mismatched frame.
-    if (phase.kind === 'flight-leader') {
-      const flight = flights.get(phase.flightKey);
-      if (flight?.kind === 'running' && flight.leader === child) {
-        finishFlight(phase.flightKey, {
-          status: 'failed',
-          exitCode: 1,
-          error: `precompile leader protocol error: ${error}`,
-        });
+    switch (phase.kind) {
+      case 'flight-leader': {
+        const flight = flights.get(phase.flightKey);
+        if (flight?.kind === 'running' && flight.leader === child) {
+          finishFlight(phase.flightKey, {
+            status: 'failed',
+            exitCode: 1,
+            error: `precompile leader protocol error: ${error}`,
+          });
+        }
+        break;
       }
-    } else if (phase.kind === 'flight-follower') {
-      const flight = flights.get(phase.flightKey);
-      if (flight?.kind === 'running') {
-        flight.followers.delete(child);
+      case 'flight-follower': {
+        const flight = flights.get(phase.flightKey);
+        if (flight?.kind === 'running') {
+          flight.followers.delete(child);
+        }
+        break;
       }
+      case 'owner-guard': {
+        const holder = phase.holderPhase;
+        if (holder.ownerGuard === child.socket) {
+          holder.ownerGuard = null;
+        }
+        if (holder.awaitingGuardRetire && !holder.ownerRetired) {
+          if (!closing) {
+            taintPhaseLocks(holder, `owner guard protocol error: ${error}`);
+          }
+          releaseHoldingPhase(holder);
+          settleRetirement(holder);
+          if (!closing) drain(0);
+        }
+        break;
+      }
+      case 'reading':
+      case 'queued':
+      case 'done':
+        break;
     }
     child.socket.end(frame({ ok: false, code: 'invalid-request', error }));
   };
@@ -1370,7 +1445,7 @@ export async function createCpuPool(
       return;
     }
     const child: Child = { socket, phase: { kind: 'reading' } };
-    children.add(socket);
+    children.set(socket, child);
     socket.on('error', () => socket.destroy());
     socket.on('close', () => {
       children.delete(socket);
@@ -1404,6 +1479,7 @@ export async function createCpuPool(
               phase.awaitingGuardRetire = true;
               const retiredPromise = new Promise<void>((done) => {
                 phase.retireDone = done;
+                activeRetirements.set(phase, done);
               });
               pendingRetirements.add(retiredPromise);
               void retiredPromise.finally(() => pendingRetirements.delete(retiredPromise));
@@ -1422,13 +1498,14 @@ export async function createCpuPool(
           if (holder.ownerGuard === socket) {
             holder.ownerGuard = null;
           }
-          if (!closing && holder.awaitingGuardRetire && !holder.ownerRetired) {
-            // Holder died unexpectedly and the surviving parent guard closed WITHOUT confirming `owner-retired: ok`!
-            taintPhaseLocks(holder, 'owner guard closed before confirming retirement');
-            holder.awaitingGuardRetire = false;
+          if (holder.awaitingGuardRetire && !holder.ownerRetired) {
+            if (!closing) {
+              // Holder died unexpectedly and the surviving parent guard closed WITHOUT confirming `owner-retired: ok`!
+              taintPhaseLocks(holder, 'owner guard closed before confirming retirement');
+            }
             releaseHoldingPhase(holder);
-            holder.retireDone?.();
-            drain(0);
+            settleRetirement(holder);
+            if (!closing) drain(0);
           }
           break;
         }
@@ -1536,9 +1613,8 @@ export async function createCpuPool(
           socket.end(frame({ ok: true, owner: 'tainted' }));
         }
         if (holder.awaitingGuardRetire) {
-          holder.awaitingGuardRetire = false;
           releaseHoldingPhase(holder);
-          holder.retireDone?.();
+          settleRetirement(holder);
           if (!closing) drain(0);
         }
         child.phase = { kind: 'done' };
@@ -1662,6 +1738,20 @@ export async function createCpuPool(
       }
       const id = nextWaiterId;
       nextWaiterId += 1;
+      const lockIds =
+        parsed.lockIds !== undefined && parsed.lockIds.length > 0 ? [...new Set(parsed.lockIds)].sort() : [];
+      const tainted = findTaintedLock(lockIds);
+      if (tainted !== null) {
+        child.phase = { kind: 'done' };
+        socket.end(
+          frame({
+            ok: false,
+            code: 'lock-tainted',
+            error: `lock ${tainted.lock} is tainted after unverified retirement: ${tainted.reason}`,
+          }),
+        );
+        return;
+      }
       child.phase = { kind: 'queued', id };
       const waiter: Waiter = {
         id,
@@ -1669,7 +1759,7 @@ export async function createCpuPool(
         want: parsed.want,
         memory: parsedMemory.memory,
         floor: parsed.floorKiB !== undefined && parsed.floorKiB > 0 ? parsed.floorKiB * KIB : undefined,
-        lockIds: parsed.lockIds !== undefined && parsed.lockIds.length > 0 ? [...new Set(parsed.lockIds)].sort() : [],
+        lockIds,
         task: parsed.task,
         alone: parsed.alone,
         lend: parsed.lend,
@@ -1701,11 +1791,25 @@ export async function createCpuPool(
         }
       }
       await started;
-      for (const socket of children) {
-        socket.destroy();
+      // Settle every in-flight retirement deterministically on shutdown so shutdown NEVER hangs.
+      for (const holder of [...activeRetirements.keys()]) {
+        releaseHoldingPhase(holder);
+        settleRetirement(holder);
       }
-      // Yield one tick so socket `close` callbacks run before checking `pendingRetirements`.
-      await new Promise<void>((done) => setImmediate(done));
+      // Announce orderly accounting shutdown to active holders and flight leaders (`05_gateway.md`)
+      // before closing so live work is never misclassified as unexpected lease death.
+      const shutdownNotice = frame({ ok: true, shutdown: true });
+      for (const [socket, child] of children) {
+        if ((child.phase.kind === 'holding' || child.phase.kind === 'flight-leader') && socket.writable) {
+          socket.end(shutdownNotice);
+          const destroyFallback = setTimeout(() => {
+            if (!socket.destroyed) socket.destroy();
+          }, 25);
+          destroyFallback.unref();
+        } else {
+          socket.destroy();
+        }
+      }
       if (pendingRetirements.size > 0) {
         await Promise.allSettled([...pendingRetirements]);
       }

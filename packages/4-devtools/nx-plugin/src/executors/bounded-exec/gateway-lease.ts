@@ -11,10 +11,12 @@ export interface LeaseAnswer {
   readonly charged?: number;
   readonly oversized?: { readonly memory: number };
   readonly ownerToken?: string;
+  readonly shutdown?: boolean;
 }
 
 const isCpuProgress = typia.createEquals<CpuLeaseProgress>();
 const isCpuQueued = typia.createEquals<CpuLeaseQueued>();
+const isLeaseShutdown = typia.createEquals<{ readonly ok: true; readonly shutdown: true }>();
 const isControlOk = typia.createIs<{ readonly ok: true }>();
 const isLeaseAnswer = typia.createIs<LeaseAnswer>();
 
@@ -63,6 +65,8 @@ export type HeldLease =
       answer: LeaseAnswer;
       release: () => void;
       closed: Promise<void>;
+      /** True once the pool announced an orderly accounting shutdown before closing (`05_gateway.md`). */
+      isShutdown: () => boolean;
       /** Send a follow-up control JSON line on the held lease socket and await its `{ ok: true }` reply. */
       sendControl?: (line: string, timeoutMs?: number) => Promise<boolean>;
     }
@@ -96,6 +100,7 @@ export function holdLease<Req extends object>(
   // flag, not `connection.destroyed`, says the socket really closed: `destroy()` sets that flag before
   // the `close` event fires.
   let socketClosed = false;
+  let shutdownReceived = false;
   let closed: Promise<void> | undefined;
   let state: 'connecting' | 'asked' | 'half-closed' | 'queued' | 'settled' = 'connecting';
   let buffered = '';
@@ -157,11 +162,18 @@ export function holdLease<Req extends object>(
   armCpu();
   const answer = (line: string) => {
     if (state === 'settled') {
-      if (pendingControl !== null) {
-        try {
-          const parsed: unknown = JSON.parse(line);
+      try {
+        const parsed: unknown = JSON.parse(line);
+        if (isLeaseShutdown(parsed)) {
+          shutdownReceived = true;
+          connection.end();
+          return;
+        }
+        if (pendingControl !== null) {
           finishControl(isControlOk(parsed));
-        } catch {
+        }
+      } catch {
+        if (pendingControl !== null) {
           finishControl(false);
         }
       }
@@ -228,6 +240,7 @@ export function holdLease<Req extends object>(
         granted: true,
         answer: fields,
         release: () => connection.destroy(),
+        isShutdown: () => shutdownReceived,
         sendControl: (line: string, timeoutMs = 5_000): Promise<boolean> => {
           if (socketClosed || connection.destroyed) {
             return Promise.resolve(false);

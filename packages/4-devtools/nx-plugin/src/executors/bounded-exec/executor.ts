@@ -1061,6 +1061,9 @@ async function runCommand(
       return progressClosed;
     };
     let cpuReleased: Promise<void> | null = null;
+    let commandSpawned = false;
+    const needsOwnerGuard =
+      grant !== null && grant.ownerToken !== null && inherited !== null && process.platform !== 'win32';
     const releaseCpu = (): Promise<void> => {
       cpuReleased ??= (async () => {
         try {
@@ -1068,6 +1071,22 @@ async function runCommand(
           if (outcome !== undefined && !outcome.ok) {
             state.poolCloseError = outcome.error;
             appendStderr(`cowshed: cpu pool did not close cleanly: ${outcome.error}\n`);
+          }
+          if (needsOwnerGuard && commandSpawned && grant !== null && !grant.isShutdown()) {
+            const unretiredReason =
+              state.retireError ??
+              (subtreeRetirementFailed || (owner !== null && !subtreeRetired)
+                ? 'owned command subtree was not retired'
+                : null);
+            if (unretiredReason !== null) {
+              await grant.taintLocks?.(unretiredReason);
+            } else {
+              const cleared = await grant.clearOwner?.();
+              if (cleared === false) {
+                state.poolCloseError ??= 'cpu-pool did not acknowledge owner retirement cleanup';
+                appendStderr(`cowshed: ${state.poolCloseError}\n`);
+              }
+            }
           }
         } finally {
           grant?.release();
@@ -1166,6 +1185,9 @@ async function runCommand(
     };
     // A run refused before its command starts says why, gives back its grant and RAM, and records the failure.
     earlyCleanup = async () => {
+      if (needsOwnerGuard) {
+        await retireSubtree();
+      }
       await releaseCpu();
       await closeProgress();
       await closeCaseGate();
@@ -1174,6 +1196,9 @@ async function runCommand(
     const refuse = async (message: string): Promise<BoundedExecResult> => {
       removeEarlySignalHandlers();
       appendStderr(message);
+      if (needsOwnerGuard) {
+        await retireSubtree();
+      }
       await releaseCpu();
       await closeProgress();
       await closeCaseGate();
@@ -1351,12 +1376,22 @@ async function runCommand(
           ? []
           : [hooked === null ? 'ignore' : 'pipe', ...grantSlots]
         : [hooked === null ? 'ignore' : 'pipe', 'pipe', ...rootGrantSlot];
-    // A run that records its verdict records its command's peak too: the command runs under a waiter that reports it.
-    const waiter = context.record === undefined ? null : peakWaiter();
+    // A run that records its verdict records its command's peak too, and every Cargo lock-bearing leaf
+    // MUST run under `peak-waiter` to enforce surviving-parent `owner-guard` retirement before lock release.
+    const waiter = context.record === undefined && !needsOwnerGuard ? null : peakWaiter();
+    if (needsOwnerGuard && waiter?.kind !== 'waiter') {
+      return refuse(
+        `bounded-exec: peak-waiter is unavailable (${waiter?.kind === 'unmeasured' ? waiter.reason : 'unsupported'}) to enforce Cargo lock owner-guard; refusing to run the command\n`,
+      );
+    }
     const measured =
       waiter?.kind === 'waiter'
         ? underWaiter(waiter.runtime, root?.file ?? '/bin/sh', root?.args ?? ['-c', shellCommand], descriptors)
         : null;
+    if (needsOwnerGuard && grant !== null && grant.ownerToken !== null && inherited !== null) {
+      env.BOUNDED_EXEC_OWNER_POOL = inherited.socket;
+      env.BOUNDED_EXEC_OWNER_TOKEN = grant.ownerToken;
+    }
     let child: ChildProcess;
     if (fixture !== null) {
       try {
@@ -1426,6 +1461,7 @@ async function runCommand(
         `cowshed: could not start the command: ${error instanceof Error ? error.message : String(error)}\n`,
       );
     }
+    commandSpawned = true;
     subtreeRetired = false;
     const reportChannel = child.stdio.at(PEAK_FD);
     const waiterReport =
@@ -2106,6 +2142,9 @@ async function runCommand(
     // first, so no descendant still draws on tokens the grant returns; then the grant goes back to its parent or the host.
     await closeProgress();
     await closeCaseGate();
+    if (needsOwnerGuard) {
+      await retireSubtree();
+    }
     await releaseCpu();
 
     const code = exitCode ?? signalToExitCode(exitSignal);

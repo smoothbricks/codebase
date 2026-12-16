@@ -287,8 +287,9 @@ export function buildInputsOf(
 /**
  * Writes the artifact and its input record into the directory `output` is in, which the target declares as its Nx
  * output (`{options.output}/../`), so a cache hit restores both. The artifact is copied then renamed, so the output
- * path never holds a partial file, and the record follows it. Honors `signal` across staging and immediately before
- * the final atomic `rename`, deleting staged temp files on cancellation without committing.
+ * path never holds a partial file, and the record follows it. Honors `signal` across staging up to immediately before
+ * the final atomic `rename`, deleting staged temp files on cancellation without committing; once `rename` commits,
+ * writes the matching build-inputs receipt cleanly so artifact and receipt never diverge.
  */
 export async function publishArtifact(
   built: string,
@@ -296,6 +297,10 @@ export async function publishArtifact(
   artifact: ZigbuildArtifact,
   inputs: BuildInputRecord,
   signal?: AbortSignal,
+  lifecycle?: {
+    readonly onStaged?: () => Promise<void> | void;
+    readonly onCommitted?: () => Promise<void> | void;
+  },
 ): Promise<void> {
   const assertNotCancelled = (stage: string): void => {
     if (signal?.aborted === true) {
@@ -313,10 +318,11 @@ export async function publishArtifact(
     if (artifact.kind === 'bin') {
       await chmod(staging, 0o755);
     }
+    await lifecycle?.onStaged?.();
     assertNotCancelled('before atomic rename');
     await rename(staging, output);
     committed = true;
-    assertNotCancelled('before writing build-inputs receipt');
+    await lifecycle?.onCommitted?.();
     writeBuildInputs(directory, inputs);
   } catch (error) {
     if (!committed) {

@@ -131,7 +131,12 @@ describe('native-fixture-compile singleflight precompilation', () => {
         });
 
       const first = runOne(1);
-      await leaderEntered.promise;
+      await Promise.race([
+        leaderEntered.promise,
+        first.then((o) => {
+          throw new Error(`first flight settled before entering leader compile: ${JSON.stringify(o)}`);
+        }),
+      ]);
       // Start three sibling followers while leader is actively compiling.
       const followers = [runOne(2), runOne(3), runOne(4)];
       releaseLeader.resolve();
@@ -156,8 +161,51 @@ describe('native-fixture-compile singleflight precompilation', () => {
       expect(later.kind).toBe('cached');
       expect(compiles).toBe(1);
 
-      // A flight that exits 0 without writing valid fixture artifacts MUST fail closed BEFORE persisting
-      // a passed verdict or training `peakHistory`!
+      // Verify build-script env hygiene end-to-end: stripped per-task vars (`NX_TASK_HASH`, `NO_COLOR`)
+      // MUST NOT reach the compiler child, while changing a custom build-script env var MUST run a separate compile!
+      const envObserved: NodeJS.ProcessEnv[] = [];
+      const envRun = (env: NodeJS.ProcessEnv) =>
+        precompileNativeTestOnce({
+          cwd: store,
+          workspaceRoot: store,
+          workspaceDataDir: store,
+          cargoArgs: ['-p', 'cowshed-env-hygiene'],
+          fixtureCommand: 'true',
+          fixtureTimeoutMs: 60_000,
+          storeDir: store,
+          inherited,
+          cores: 4,
+          taskId: 'cowshed:env',
+          env,
+          appendStderr: () => {},
+          readMemoryBytes: async () => 32 * GIB,
+          runCompileMeasured: async (childEnv, fixtureDir) => {
+            envObserved.push({ ...childEnv });
+            writeFileSync(
+              join(fixtureDir, 'cargo-metadata.json'),
+              JSON.stringify({ packages: [], workspace_root: store, target_directory: join(store, 'target') }),
+            );
+            writeFileSync(
+              join(fixtureDir, 'binaries-metadata.json'),
+              JSON.stringify({ 'rust-build-meta': { 'target-directory': join(store, 'target') }, 'rust-binaries': {} }),
+            );
+            return { exitCode: 0, peakBytes: 2 * GIB };
+          },
+        });
+      const envA1 = await envRun({ CUSTOM_BUILD_SCRIPT_VAR: 'alpha', NX_TASK_HASH: 'hash-1', NO_COLOR: '1' });
+      const envA2 = await envRun({ CUSTOM_BUILD_SCRIPT_VAR: 'alpha', NX_TASK_HASH: 'hash-2', NO_COLOR: '0' });
+      const envB1 = await envRun({ CUSTOM_BUILD_SCRIPT_VAR: 'beta', NX_TASK_HASH: 'hash-1' });
+      expect(envA1.kind).toBe('compiled');
+      expect(envA2.kind).toBe('cached');
+      expect(envB1.kind).toBe('compiled');
+      expect(envObserved).toHaveLength(2);
+      expect(envObserved[0]?.NX_TASK_HASH).toBeUndefined();
+      expect(envObserved[0]?.NO_COLOR).toBeUndefined();
+      expect(envObserved[0]?.CUSTOM_BUILD_SCRIPT_VAR).toBe('alpha');
+      expect(envObserved[1]?.CUSTOM_BUILD_SCRIPT_VAR).toBe('beta');
+
+      // A flight that exits 0 without writing valid fixture artifacts OR places a directory where a binary
+      // is expected MUST fail closed with NON-ZERO exitCode BEFORE persisting a passed verdict or peakHistory!
       const missingCostKey = stableCompileCostKey({
         workspaceRoot: store,
         cargoRoot: store,
@@ -183,12 +231,54 @@ describe('native-fixture-compile singleflight precompilation', () => {
       });
       expect(incomplete.kind).toBe('failed');
       if (incomplete.kind === 'failed') {
+        expect(incomplete.exitCode).not.toBe(0);
         expect(incomplete.error).toContain('cargo-metadata.json');
       }
       const missingVerdict = await readLastPeak(join(store, 'bounded-exec', encodeURIComponent(missingCostKey)));
       expect(missingVerdict.ok).toBe(true);
       if (missingVerdict.ok) {
         expect(missingVerdict.history).toEqual([]);
+      }
+
+      // Directory posing as a test binary MUST fail artifact validation with non-zero exitCode!
+      const dirAsBin = await precompileNativeTestOnce({
+        cwd: store,
+        workspaceRoot: store,
+        workspaceDataDir: store,
+        cargoArgs: ['-p', 'cowshed-dir-as-bin'],
+        fixtureCommand: 'true',
+        fixtureTimeoutMs: 60_000,
+        storeDir: store,
+        inherited,
+        cores: 4,
+        taskId: 'cowshed:dir-as-bin',
+        env: {},
+        appendStderr: () => {},
+        readMemoryBytes: async () => 32 * GIB,
+        runCompileMeasured: async (_env, fixtureDir) => {
+          const fakeTarget = join(store, 'target-dir-as-bin');
+          const dirInsteadOfBin = join(fakeTarget, 'debug', 'fake-test-bin');
+          mkdirSync(dirInsteadOfBin, { recursive: true });
+          writeFileSync(
+            join(fixtureDir, 'cargo-metadata.json'),
+            JSON.stringify({ packages: [], workspace_root: store, target_directory: fakeTarget }),
+          );
+          writeFileSync(
+            join(fixtureDir, 'binaries-metadata.json'),
+            JSON.stringify({
+              'rust-build-meta': { 'target-directory': fakeTarget },
+              'rust-binaries': {
+                'pkg::test': { 'binary-id': 'pkg::test', 'binary-path': dirInsteadOfBin },
+              },
+            }),
+          );
+          return { exitCode: 0, peakBytes: 2 * GIB };
+        },
+      });
+      expect(dirAsBin.kind).toBe('failed');
+      if (dirAsBin.kind === 'failed') {
+        expect(dirAsBin.exitCode).not.toBe(0);
+        expect(dirAsBin.error).toContain('regular file');
       }
     } finally {
       await made.pool.close();
@@ -232,7 +322,12 @@ describe('native-fixture-compile singleflight precompilation', () => {
         });
 
       const first = runOne(1);
-      await leaderEntered.promise;
+      await Promise.race([
+        leaderEntered.promise,
+        first.then((o) => {
+          throw new Error(`first failing flight settled before entering leader compile: ${JSON.stringify(o)}`);
+        }),
+      ]);
       const second = runOne(2);
       releaseLeader.resolve();
       const [o1, o2] = await Promise.all([first, second]);
@@ -538,6 +633,8 @@ describe('native-fixture-compile singleflight precompilation', () => {
     const poolEnvModulePath = fileURLToPath(
       new URL('../../../dist/executors/bounded-exec/pool-environment.js', import.meta.url),
     );
+    let holderProc: ReturnType<typeof spawn> | null = null;
+    let descendantPid = 0;
     try {
       const driverScript = `
         import { runMeasuredCompile } from ${JSON.stringify(modulePath)};
@@ -562,7 +659,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
           }),
         });
       `;
-      const holderProc = spawn(process.execPath, ['-e', driverScript], {
+      holderProc = spawn(process.execPath, ['-e', driverScript], {
         cwd: store,
         env: { ...process.env, ...made.pool.environment },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -570,8 +667,8 @@ describe('native-fixture-compile singleflight precompilation', () => {
       const ready = Promise.withResolvers<number>();
       let stdoutBuf = '';
       let stderrBuf = '';
-      holderProc.stdout.setEncoding('utf8');
-      holderProc.stdout.on('data', (chunk: string) => {
+      holderProc.stdout?.setEncoding('utf8');
+      holderProc.stdout?.on('data', (chunk: string) => {
         stdoutBuf += chunk;
         for (const line of stdoutBuf.split('\n')) {
           if (line.startsWith('DESC:')) {
@@ -579,12 +676,12 @@ describe('native-fixture-compile singleflight precompilation', () => {
           }
         }
       });
-      holderProc.stderr.setEncoding('utf8');
-      holderProc.stderr.on('data', (chunk: string) => {
+      holderProc.stderr?.setEncoding('utf8');
+      holderProc.stderr?.on('data', (chunk: string) => {
         stderrBuf += chunk;
       });
-      const holderExited = new Promise<void>((done) => holderProc.once('close', () => done()));
-      const descendantPid = await Promise.race([
+      const holderExited = new Promise<void>((done) => holderProc?.once('close', () => done()));
+      descendantPid = await Promise.race([
         ready.promise,
         holderExited.then(() => {
           throw new Error(`holder process exited before spawning descendant: ${stderrBuf}`);
@@ -612,8 +709,13 @@ describe('native-fixture-compile singleflight precompilation', () => {
         return grant;
       });
 
-      // Wait until the pool actor has queued our conflicting waiter (and registered the PGID), then SIGKILL the executor!
-      await conflictingQueued.promise;
+      // Race conflictingQueued against conflictingGrant so an early refusal/error never hangs!
+      await Promise.race([
+        conflictingQueued.promise,
+        conflictingGrant.then((g) => {
+          throw new Error(`conflicting waiter settled before queueing: ${JSON.stringify(g)}`);
+        }),
+      ]);
       holderProc.kill('SIGKILL');
       await holderExited;
       const next = await conflictingGrant;
@@ -621,6 +723,134 @@ describe('native-fixture-compile singleflight precompilation', () => {
       // Detached compiler descendant MUST be dead BEFORE the conflicting Cargo build received the lock!
       expect(descendantAliveWhenConflictingGranted).toBe(false);
     } finally {
+      try {
+        if (holderProc !== null && holderProc.exitCode === null) holderProc.kill('SIGKILL');
+      } catch {
+        // Already exited.
+      }
+      if (descendantPid > 0) {
+        try {
+          process.kill(descendantPid, 'SIGKILL');
+        } catch {
+          // Already reaped.
+        }
+      }
+      await made.pool.close();
+      rmSync(store, { recursive: true, force: true });
+    }
+  });
+
+  it('retires ordinary napi build Cargo lock descendants on executor SIGKILL before releasing the lock', async () => {
+    const store = mkdtempSync(join(tmpdir(), 'smoo-sigkill-napi-'));
+    mkdirSync(join(store, 'node_modules', '.bin'), { recursive: true });
+    writeFileSync(join(store, 'Cargo.toml'), '[workspace]\nmembers = []\n');
+    const fakeNapi = join(store, 'node_modules', '.bin', 'napi');
+    writeFileSync(
+      fakeNapi,
+      `#!/bin/sh\ntrap '' TERM\n(trap '' TERM; exec sleep 60) &\nprintf 'NAPI_DESC:%s\\n' "$!"\nwait\n`,
+      { mode: 0o755 },
+    );
+    const made = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
+    expect(made.ok).toBe(true);
+    if (!made.ok) return;
+    const inherited = readInheritedCpuPool(made.pool.environment);
+    if (inherited === null) throw new Error('expected inherited pool');
+    const dirs = resolveCargoDirectories(store, store, {});
+    const expectedLocks = deriveCargoLockIds({
+      buildDirectory: dirs.buildDirectory,
+      targetDirectory: dirs.targetDirectory,
+      profileDir: 'release',
+    });
+    const executorModulePath = fileURLToPath(
+      new URL('../../../dist/executors/bounded-exec/executor.js', import.meta.url),
+    );
+    let holderProc: ReturnType<typeof spawn> | null = null;
+    let descendantPid = 0;
+    try {
+      const driverScript = `
+        import boundedExec from ${JSON.stringify(executorModulePath)};
+        await boundedExec(
+          {
+            command: './node_modules/.bin/napi build --release',
+            cwd: ${JSON.stringify(store)},
+            totalTimeoutMs: 60000,
+          },
+          { root: ${JSON.stringify(store)}, projectName: 'addon', targetName: 'napi-arm64-macos' },
+        );
+      `;
+      holderProc = spawn(process.execPath, ['-e', driverScript], {
+        cwd: store,
+        env: { ...process.env, ...made.pool.environment },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const ready = Promise.withResolvers<number>();
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      holderProc.stdout?.setEncoding('utf8');
+      holderProc.stdout?.on('data', (chunk: string) => {
+        stdoutBuf += chunk;
+        for (const line of stdoutBuf.split('\n')) {
+          if (line.startsWith('NAPI_DESC:')) {
+            ready.resolve(Number(line.slice('NAPI_DESC:'.length).trim()));
+          }
+        }
+      });
+      holderProc.stderr?.setEncoding('utf8');
+      holderProc.stderr?.on('data', (chunk: string) => {
+        stderrBuf += chunk;
+      });
+      const holderExited = new Promise<void>((done) => holderProc?.once('close', () => done()));
+      descendantPid = await Promise.race([
+        ready.promise,
+        holderExited.then(() => {
+          throw new Error(`napi executor exited before spawning descendant: ${stderrBuf}`);
+        }),
+      ]);
+      expect(Number.isSafeInteger(descendantPid) && descendantPid > 0).toBe(true);
+
+      let descendantAliveWhenConflictingGranted = true;
+      const conflictingQueued = Promise.withResolvers<void>();
+      const conflictingGrant = holdLease(
+        inherited.socket,
+        { op: 'cpu-pool', version: 2, want: 1, task: 'conflicting-napi', lockIds: [...expectedLocks] },
+        'conflicting-napi',
+        new CpuLeaseWait(),
+        () => conflictingQueued.resolve(),
+      ).then((grant) => {
+        try {
+          process.kill(descendantPid, 0);
+          descendantAliveWhenConflictingGranted = true;
+        } catch {
+          descendantAliveWhenConflictingGranted = false;
+        }
+        if (grant.granted) grant.release();
+        return grant;
+      });
+
+      await Promise.race([
+        conflictingQueued.promise,
+        conflictingGrant.then((g) => {
+          throw new Error(`conflicting napi waiter settled before queueing: ${JSON.stringify(g)}`);
+        }),
+      ]);
+      holderProc.kill('SIGKILL');
+      await holderExited;
+      const next = await conflictingGrant;
+      expect(next.granted).toBe(true);
+      expect(descendantAliveWhenConflictingGranted).toBe(false);
+    } finally {
+      try {
+        if (holderProc !== null && holderProc.exitCode === null) holderProc.kill('SIGKILL');
+      } catch {
+        // Already exited.
+      }
+      if (descendantPid > 0) {
+        try {
+          process.kill(descendantPid, 'SIGKILL');
+        } catch {
+          // Already reaped.
+        }
+      }
       await made.pool.close();
       rmSync(store, { recursive: true, force: true });
     }
@@ -781,11 +1011,30 @@ describe('native-fixture-compile singleflight precompilation', () => {
       const bothDirs = resolveCargoDirectories(bothConfigsCwd, realWs, {});
       expect(bothDirs.targetDirectory.endsWith('/extensionless-wins')).toBe(true);
 
-      // Explicit `--config build.target-dir="..."` CLI override overrides `.cargo/config`!
+      // Explicit inline `--config build.target-dir="..."` and file `--config .cargo/ci.toml` MUST resolve
+      // relative paths identically per Cargo's `config-relative-paths` rule (`dirname(dirname(file))`)!
       const cliLayout = parseCargoBuildLayout(`cargo build --config 'build.target-dir="cli-config-target"'`);
       expect(cliLayout.configArgs).toEqual(['build.target-dir="cli-config-target"']);
       const cliDirs = resolveCargoDirectories(bothConfigsCwd, realWs, {}, { configArgs: cliLayout.configArgs });
       expect(cliDirs.targetDirectory.endsWith('/cli-config-target')).toBe(true);
+
+      writeFileSync(join(bothConfigsCwd, '.cargo', 'ci.toml'), '[build]\ntarget-dir = "cli-config-target"\n');
+      const fileLayout = parseCargoBuildLayout(`cargo build --config .cargo/ci.toml`);
+      const fileDirs = resolveCargoDirectories(bothConfigsCwd, realWs, {}, { configArgs: fileLayout.configArgs });
+      expect(fileDirs.targetDirectory).toBe(cliDirs.targetDirectory);
+      expect(
+        deriveCargoLockIds({
+          buildDirectory: fileDirs.buildDirectory,
+          targetDirectory: fileDirs.targetDirectory,
+          profileDir: 'debug',
+        }),
+      ).toEqual(
+        deriveCargoLockIds({
+          buildDirectory: cliDirs.buildDirectory,
+          targetDirectory: cliDirs.targetDirectory,
+          profileDir: 'debug',
+        }),
+      );
 
       // Dotted TOML keys (`build.target-dir = "..."`) discovered upward from cwd even with external `--manifest-path`!
       const dottedCwd = join(root, 'dotted-cwd');

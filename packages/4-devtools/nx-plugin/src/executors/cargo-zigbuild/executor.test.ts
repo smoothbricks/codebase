@@ -513,10 +513,7 @@ describe('cargo-zigbuild executor', () => {
         const verdictFiles = await readdir(join(root, '.nx', 'workspace-data', 'bounded-exec'));
         expect(verdictFiles.some((name) => name.includes('production'))).toBe(true);
 
-        // Cancellation during `publishArtifact` staging MUST clean up `.partial` and refuse to commit!
-        const cancelPub = new AbortController();
-        cancelPub.abort();
-        const cancelledOut = join(root, 'dist/bin/linux-x64/cancelled-cli');
+        // Test BOTH sides of the atomic `publishArtifact` commit boundary:
         const sampleInputs = cargoBuildInputs(root, `${builtPath}: ${join(root, 'crates/cli/src/main.rs')}\n`, {
           root,
           local: [{ id: 'path:cli', name: 'cli', version: '0.1.0', manifest: manifestPath }],
@@ -524,11 +521,42 @@ describe('cargo-zigbuild executor', () => {
           edges: new Map([['path:cli', []]]),
         });
         if (sampleInputs === null) throw new Error('expected build inputs');
+
+        // (a) Abort AFTER staging copy, BEFORE atomic rename -> `.partial` cleaned up, zero commit!
+        const abortMidStage = new AbortController();
+        const cancelledOut = join(root, 'dist/bin/linux-x64-cancelled/cli');
+        let stagedFileExisted = false;
         await expect(
-          publishArtifact(builtPath, cancelledOut, { kind: 'bin', name: 'cli' }, sampleInputs, cancelPub.signal),
-        ).rejects.toThrow(/publication cancelled/);
+          publishArtifact(builtPath, cancelledOut, { kind: 'bin', name: 'cli' }, sampleInputs, abortMidStage.signal, {
+            onStaged: async () => {
+              stagedFileExisted = (await stat(`${cancelledOut}.partial`)).isFile();
+              abortMidStage.abort();
+            },
+          }),
+        ).rejects.toThrow(/before atomic rename/);
+        expect(stagedFileExisted).toBe(true);
         await expect(stat(cancelledOut)).rejects.toThrow();
         await expect(stat(`${cancelledOut}.partial`)).rejects.toThrow();
+        await expect(stat(join(dirname(cancelledOut), BUILD_INPUTS_FILE))).rejects.toThrow();
+
+        // (b) Abort right AFTER atomic rename commits -> artifact AND matching receipt stay consistent!
+        const abortPostCommit = new AbortController();
+        const committedOut = join(root, 'dist/bin/linux-x64-committed/cli');
+        await publishArtifact(
+          builtPath,
+          committedOut,
+          { kind: 'bin', name: 'cli' },
+          sampleInputs,
+          abortPostCommit.signal,
+          {
+            onCommitted: () => {
+              abortPostCommit.abort();
+            },
+          },
+        );
+        expect((await stat(committedOut)).isFile()).toBe(true);
+        const committedReceipt = await readFile(join(dirname(committedOut), BUILD_INPUTS_FILE), 'utf8');
+        expect(committedReceipt).toContain('crates/cli/src/main.rs');
 
         // Missing `.d` dep-info MUST fail closed right inside `onBeforeRelease` (no live fallback!).
         await writeFile(

@@ -270,7 +270,7 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
   const heldLocks = new Set<string>();
   let now = 0;
   let currentCores = world.cores;
-  let free = world.cores;
+  const freeTokens = (): number => Math.max(0, currentCores - running.reduce((sum, leaf) => sum + leaf.tokens, 0));
   let held = 0;
   let slotsUsed = 0;
   let arrived = 0;
@@ -296,10 +296,8 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
     while (pendingChanges.length > 0 && (pendingChanges[0]?.at ?? Infinity) <= now) {
       const change = pendingChanges.shift();
       if (change === undefined) break;
-      const delta = change.cores - currentCores;
-      if (delta > 0) {
+      if (change.cores !== currentCores && change.cores >= 1) {
         currentCores = change.cores;
-        free += delta;
         slots = policy.slots(currentCores);
       }
     }
@@ -338,7 +336,6 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
       if (request.order < lastGranted) fifo = false;
       lastGranted = request.order;
     }
-    free -= tokens;
     held += charge;
     // Physical lock contention: if another running leaf already holds one of `leaf.lockIds`,
     // this leaf sleeps on the external lock (e.g. Cargo's `.cargo-build-lock`) while holding its
@@ -397,7 +394,7 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
         const alone = running.length === 0 && granted === 0;
         const askMem = typeof next.memory === 'number' ? next.memory : 0;
         if (askMem > room && !alone) return;
-        const [fit] = admit([next], free, { capacity: askMem > room ? world.capacity : room, held: 0 }).grants;
+        const [fit] = admit([next], freeTokens(), { capacity: askMem > room ? world.capacity : room, held: 0 }).grants;
         if (fit === undefined) return;
         grant(next, fit.tokens, fit.charge, fit.oversized);
         queue.shift();
@@ -407,7 +404,7 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
       }
       return;
     }
-    const admission = admit(queue, free, ledger(queue[0]?.alone === true), holding);
+    const admission = admit(queue, freeTokens(), ledger(queue[0]?.alone === true), holding);
     if (admission.grants.length > 0) {
       // Verify ordered runnable-prefix FIFO:
       // 1) grants in this batch appear in strictly increasing queue order (never granting a later entry before an earlier one),
@@ -474,7 +471,6 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
       if (victim === undefined) break;
       const dead = victim;
       running = running.filter((leaf) => leaf !== dead);
-      free += dead.tokens;
       held -= dead.charge;
       releaseLeafLocks(dead);
       kills += 1;
@@ -524,7 +520,6 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
     const ended = running.filter((leaf) => leaf.end <= next);
     running = running.filter((leaf) => leaf.end > next);
     for (const leaf of ended) {
-      free += leaf.tokens;
       held -= leaf.charge;
       releaseLeafLocks(leaf);
       slotsUsed -= 1;

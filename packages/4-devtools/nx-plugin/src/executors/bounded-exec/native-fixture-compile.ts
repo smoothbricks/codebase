@@ -1,6 +1,6 @@
 import { type IOType, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path, { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
@@ -166,6 +166,7 @@ interface CargoConfigDocument {
 }
 
 const isCargoConfigDocument = typia.createIs<CargoConfigDocument>();
+const isCargoWorkspaceManifest = typia.createIs<{ readonly workspace: { readonly members?: readonly string[] } }>();
 
 interface CargoMetadataDoc {
   readonly packages: readonly { readonly name: string }[];
@@ -283,7 +284,10 @@ function parseCliConfigDirs(
     } else {
       const filePath = resolve(cwd, trimmed);
       sourceLabel = `--config ${filePath}`;
-      resolveBase = path.dirname(filePath);
+      // Cargo's `config-relative-paths` rule resolves relative paths inside ANY config file
+      // (including explicit `--config <path>`) against the parent of the config file's directory
+      // (e.g. `repo/.cargo/ci.toml` -> `repo/`).
+      resolveBase = path.dirname(path.dirname(filePath));
       try {
         text = readFileSync(filePath, 'utf8');
       } catch (error) {
@@ -358,7 +362,15 @@ export function findCargoWorkspaceRoot(startDir: string, workspaceRoot: string):
           `cannot read Cargo manifest ${manifest}: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
-      if (/^\s*\[workspace\]/m.test(text)) {
+      let parsed: unknown;
+      try {
+        parsed = parseToml(text);
+      } catch (error) {
+        throw new Error(
+          `invalid TOML in Cargo manifest ${manifest}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (isCargoWorkspaceManifest(parsed)) {
         return cur;
       }
     }
@@ -523,9 +535,6 @@ const FLIGHT_ENV_IGNORED = new Set([
   'NX_TASK_TARGET_TARGET',
   'NX_TASK_TARGET_CONFIGURATION',
   'NX_TASK_HASH',
-  'TMPDIR',
-  'TMP',
-  'TEMP',
   'SHLVL',
   '_',
   'PWD',
@@ -538,11 +547,24 @@ const FLIGHT_ENV_IGNORED = new Set([
   'CLICOLOR_FORCE',
 ]);
 
+/**
+ * Strip per-task scheduling/display metadata from the compiler child environment so the exact
+ * environment passed to the spawned compiler matches `compileEnvFingerprint` with zero discrepancy.
+ */
+export function sanitizeCompileEnv(env: Readonly<NodeJS.ProcessEnv>): NodeJS.ProcessEnv {
+  const sanitized: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined || FLIGHT_ENV_IGNORED.has(key)) continue;
+    sanitized[key] = value;
+  }
+  return sanitized;
+}
+
 /** Deterministic digest of the full sanitized compile/build-script environment so arbitrary build-script env reads never alias flights. */
 export function compileEnvFingerprint(env: Readonly<NodeJS.ProcessEnv>): string {
   const entries: [string, string][] = [];
-  for (const [key, value] of Object.entries(env)) {
-    if (value === undefined || FLIGHT_ENV_IGNORED.has(key)) continue;
+  for (const [key, value] of Object.entries(sanitizeCompileEnv(env))) {
+    if (value === undefined) continue;
     entries.push([key, value]);
   }
   entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -768,6 +790,7 @@ async function runWithWaiterAndSubtree(
   owner: SubtreeOwner | null,
   appendStderr: (chunk: string) => void,
   cancelSignal?: AbortSignal,
+  requireOwnerGuard = false,
 ): Promise<{
   readonly exitCode: number;
   readonly signal: NodeJS.Signals | null;
@@ -790,6 +813,17 @@ async function runWithWaiterAndSubtree(
   }
 
   const waiter = peakWaiter();
+  if (requireOwnerGuard && waiter.kind !== 'waiter') {
+    return {
+      exitCode: 1,
+      signal: null,
+      peak: waiter,
+      timedOut: false,
+      cancelled: false,
+      retireError: null,
+      spawnErrorMessage: `peak-waiter is unavailable (${waiter.reason}) to enforce Cargo lock owner-guard`,
+    };
+  }
   let spawnFile = target.file;
   let spawnArgs = [...target.args];
   const descriptors: IOType[] = [];
@@ -1165,8 +1199,9 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
   let grantLost = false;
   if (grant !== null) {
     void grant.closed.then(() => {
-      // If the parent pool dies or closes our grant unexpectedly mid-compile, cancel the detached compiler!
-      if (!releaseRequested) {
+      // Orderly pool accounting shutdown (`grant.isShutdown() === true`) ends accounting, NEVER
+      // live work (`specs/cowshed/05_gateway.md`). Only unexpected lease loss cancels the compile!
+      if (!releaseRequested && !grant.isShutdown()) {
         grantLost = true;
         cancelController.abort();
       }
@@ -1234,9 +1269,11 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
               )
             : null;
       const target = options.spawnTarget(compileEnv);
+      const requireOwnerGuard =
+        grant !== null && grant.ownerToken !== null && options.inherited !== null && process.platform !== 'win32';
       // When holding an exclusive Cargo lock on a parent cpu-pool, attach `peak-waiter` as the
       // surviving direct parent owner-guard BEFORE spawning the compiler (`11_shell.md`).
-      if (grant !== null && grant.ownerToken !== null && options.inherited !== null && process.platform !== 'win32') {
+      if (requireOwnerGuard && grant !== null && grant.ownerToken !== null && options.inherited !== null) {
         compileEnv.BOUNDED_EXEC_OWNER_POOL = options.inherited.socket;
         compileEnv.BOUNDED_EXEC_OWNER_TOKEN = grant.ownerToken;
       }
@@ -1249,6 +1286,7 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
         owner,
         options.appendStderr,
         cancelController.signal,
+        requireOwnerGuard,
       );
       exitCode = ran.exitCode;
       signal = ran.signal;
@@ -1266,7 +1304,7 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
       if (grant !== null && grant.ownerToken !== null) {
         if (retireError !== null) {
           await grant.taintLocks?.(retireError);
-        } else if (!grantLost) {
+        } else if (!grantLost && !grant.isShutdown()) {
           const cleared = await grant.clearOwner?.();
           if (cleared === false) {
             cleanupError ??= 'cpu-pool did not acknowledge owner retirement cleanup';
@@ -1428,8 +1466,26 @@ export type PrecompileOutcome =
  * artifacts and silently fall back to running Cargo under a test-sized grant.
  */
 function isWithinDirectory(targetDir: string, candidatePath: string): boolean {
-  const rel = isAbsolute(candidatePath) ? relative(targetDir, candidatePath) : candidatePath;
-  return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+  const normTarget = resolve(targetDir);
+  const normCandidate = resolve(normTarget, candidatePath);
+  const rel = relative(normTarget, normCandidate);
+  return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !isAbsolute(rel);
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return lstatSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isRealDirectory(dirPath: string): boolean {
+  try {
+    return lstatSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -1493,8 +1549,8 @@ function validateReusableFixtureArtifacts(
       reason: `precompile flight wrote malformed binaries-metadata.json (requires rust-build-meta.target-directory and rust-binaries) in ${dir}`,
     };
   }
-  if (existsSync(join(dir, 'layout.toml')) && !existsSync(join(dir, 'final'))) {
-    return { ok: false, reason: `precompile flight wrote layout.toml without final/ exports in ${dir}` };
+  if (existsSync(join(dir, 'layout.toml')) && !isRealDirectory(join(dir, 'final'))) {
+    return { ok: false, reason: `precompile flight wrote layout.toml without final/ directory exports in ${dir}` };
   }
   const targetDir = parsedBinaries['rust-build-meta']['target-directory'];
   if (targetDir.trim() === '') {
@@ -1513,9 +1569,9 @@ function validateReusableFixtureArtifacts(
             reason: `precompile flight placed non-test binary ${entry.path} outside ${targetDir}`,
           };
         }
-        const binPath = isAbsolute(entry.path) ? entry.path : join(targetDir, entry.path);
-        if (!existsSync(binPath)) {
-          return { ok: false, reason: `precompile flight missing promoted binary ${binPath}` };
+        const binPath = resolve(targetDir, entry.path);
+        if (!isRegularFile(binPath)) {
+          return { ok: false, reason: `precompile flight missing regular file for promoted binary ${binPath}` };
         }
       }
     }
@@ -1533,9 +1589,9 @@ function validateReusableFixtureArtifacts(
         reason: `precompile flight placed test binary ${entry['binary-path']} outside ${targetDir}`,
       };
     }
-    const binPath = isAbsolute(entry['binary-path']) ? entry['binary-path'] : join(targetDir, entry['binary-path']);
-    if (!existsSync(binPath)) {
-      return { ok: false, reason: `precompile flight missing test binary ${binPath}` };
+    const binPath = resolve(targetDir, entry['binary-path']);
+    if (!isRegularFile(binPath)) {
+      return { ok: false, reason: `precompile flight missing regular file for test binary ${binPath}` };
     }
   }
   return { ok: true };
@@ -1573,7 +1629,8 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
       error: error instanceof Error ? error.message : String(error),
     };
   }
-  const toolchain = toolchainIdentityFromEnv(options.env);
+  const sanitizedEnv = sanitizeCompileEnv(options.env);
+  const toolchain = toolchainIdentityFromEnv(sanitizedEnv);
   const costKey = stableCompileCostKey({
     workspaceRoot,
     cargoRoot: dirs.cargoRoot,
@@ -1588,8 +1645,8 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
     buildDirectory: dirs.buildDirectory,
     targetDirectory: dirs.targetDirectory,
     storeDir: options.storeDir,
-    cargoExecutable: resolveCargoExecutable(options.cwd, options.env),
-    compileEnvHash: compileEnvFingerprint(options.env),
+    cargoExecutable: resolveCargoExecutable(options.cwd, sanitizedEnv),
+    compileEnvHash: compileEnvFingerprint(sanitizedEnv),
     fixtureCommand: options.fixtureCommand,
   });
   const flightDir = join(path.dirname(options.inherited.socket), 'flights', flightKey.replace(/[^a-zA-Z0-9_-]/g, '_'));
@@ -1637,7 +1694,8 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
   }
   let completionStarting = false;
   void joined.closed.then(() => {
-    if (!completionStarting) {
+    // Orderly accounting shutdown (`joined.isShutdown()`) never cancels an in-flight compile (`05_gateway.md`).
+    if (!completionStarting && !joined.isShutdown()) {
       leaderCancel.abort();
     }
   });
@@ -1650,7 +1708,7 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
     await rm(flightDir, { recursive: true, force: true }).catch(() => {});
     await mkdir(flightDir, { recursive: true });
     const baseEnv: NodeJS.ProcessEnv = {
-      ...options.env,
+      ...sanitizedEnv,
       [FIXTURE_DIRECTORY_ENV]: flightDir,
       [FIXTURE_STORE_ENV]: options.storeDir,
     };
@@ -1705,7 +1763,7 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
       ? { status: 'succeeded' }
       : {
           status: 'failed',
-          exitCode: result.exitCode,
+          exitCode: result.exitCode !== 0 ? result.exitCode : 1,
           error: result.error ?? `precompile exited with status ${result.exitCode}`,
         };
   } catch (error) {

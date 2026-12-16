@@ -420,9 +420,14 @@ describe('a run pool over the simulation', () => {
       const oldCpuOnly = simulate(cpuOnly, world);
       const improved = simulate(learnedWithLocks, world);
 
-      // Lock-unaware admission strands cli-x64-linux on 2/9 at t=52 overlapping cli-arm64-linux!
+      // Lock-unaware admission strands cli-x64-linux on 2/9 at t=52 overlapping cli-arm64-linux,
+      // and after the 11 -> 9 capacity shrink at t=238, helper-bin-arm64 waits until cli-arm64-linux ends
+      // and gets only 7/9 while cli-x64-linux still holds its 2 stranded tokens!
       expect(oldCpuOnly.grants['cli-arm64-linux']?.tokens).toBe(9);
       expect(oldCpuOnly.grants['cli-x64-linux']?.tokens).toBe(2);
+      expect(oldCpuOnly.grants['cli-x64-linux']?.start).toBe(52);
+      expect(oldCpuOnly.grants['helper-bin-arm64']?.tokens).toBe(7);
+      expect(oldCpuOnly.grants['helper-bin-arm64']?.start).toBe(oldCpuOnly.grants['cli-arm64-linux']?.end);
       expect(oldCpuOnly.lockOverlaps).toBeGreaterThan(0);
 
       // Lock-aware admission gives every release build full 9/9 in FIFO order with 0 lock overlaps and faster makespan!

@@ -1,8 +1,9 @@
 import { writeSync } from 'node:fs';
 import { connect, type Socket } from 'node:net';
-import { childPids, processGroups } from '@smoothbricks/procinfo';
+import { startedUs } from '@smoothbricks/procinfo';
 import { DEADLINE_PATIENCE, judgeReap } from '../../process-group.js';
 import { HOST_MEMORY } from './host-memory.js';
+import { collectOwnedMembers, signalVerifiedMember } from './owned-members.js';
 
 /**
  * The waiter a leaf's command runs under (`leaf-peak.ts`; specs/cowshed/13_telemetry.md, "Job resource peaks"). Started
@@ -190,35 +191,16 @@ try {
 }
 report({ started: child.pid });
 const root = child.pid;
-
-const listGroupAndTreeMembers = (childAlive: boolean): number[] => {
-  const pids = new Set<number>();
-  if (processGroups !== null) {
-    try {
-      for (const pid of processGroups.pids(process.pid)) {
-        if (pid !== process.pid) pids.add(pid);
-      }
-    } catch {
-      // Group query unavailable.
-    }
+const knownBirths = new Map<number, number>();
+let rootBirthUs: number | null = null;
+try {
+  rootBirthUs = startedUs(root);
+  if (rootBirthUs !== null) {
+    knownBirths.set(root, rootBirthUs);
   }
-  const stack: number[] = childAlive ? [root] : [...pids];
-  const visited = new Set<number>([process.pid]);
-  while (stack.length > 0) {
-    const cur = stack.pop();
-    if (cur === undefined || visited.has(cur)) continue;
-    visited.add(cur);
-    pids.add(cur);
-    try {
-      for (const descendant of childPids(cur)) {
-        if (!visited.has(descendant)) stack.push(descendant);
-      }
-    } catch {
-      // Process exited.
-    }
-  }
-  return [...pids];
-};
+} catch {
+  // Birth probe will be re-checked fail-closed during retirement inspection.
+}
 
 let childExited = false;
 void child.exited.then(() => {
@@ -229,36 +211,76 @@ let retirePromise: Promise<void> | null = null;
 const retireOwnedSubtree = (): Promise<void> => {
   if (retirePromise !== null) return retirePromise;
   retirePromise = (async (): Promise<void> => {
-    // Kill the direct unreaped child AND every process in our owned group/tree (except ourselves)
-    // before reaping, so zero PID reuse can occur and zero TERM-ignoring descendants survive!
+    // Kill the direct unreaped child AND every birth-verified process in our owned group/tree
+    // (except ourselves) before reaping; fail closed if membership inspection fails!
     for (let round = 0; ; round += 1) {
-      const members = listGroupAndTreeMembers(!childExited);
-      for (const pid of members) {
-        try {
-          process.kill(pid, 'SIGKILL');
-        } catch {
-          // Process already exited.
+      const inspected = collectOwnedMembers({
+        selfPid: process.pid,
+        rootPid: root,
+        childAlive: !childExited,
+        rootBirthUs,
+        knownBirths,
+      });
+      if (!inspected.ok) {
+        if (!childExited) {
+          if (rootBirthUs !== null) {
+            signalVerifiedMember({ pid: root, birthUs: rootBirthUs }, 'SIGKILL');
+          } else {
+            try {
+              process.kill(root, 'SIGKILL');
+            } catch {
+              // Direct unreaped child already exited.
+            }
+          }
         }
+        await ownerGuard?.sendRetired(false, inspected.reason);
+        return;
+      }
+      for (const member of inspected.members) {
+        signalVerifiedMember(member, 'SIGKILL');
       }
       if (!childExited) {
-        try {
-          process.kill(root, 'SIGKILL');
-        } catch {
-          // Child already exited.
+        if (rootBirthUs !== null) {
+          signalVerifiedMember({ pid: root, birthUs: rootBirthUs }, 'SIGKILL');
+        } else {
+          try {
+            process.kill(root, 'SIGKILL');
+          } catch {
+            // Child already exited.
+          }
         }
       }
       const verdict = judgeReap({
         round,
         patience: DEADLINE_PATIENCE,
-        members: !childExited || members.length > 0,
+        members: !childExited || inspected.members.length > 0,
       });
       if (verdict.kind === 'empty') {
         await child.exited;
-        await ownerGuard?.sendRetired(true);
+        const postExit = collectOwnedMembers({
+          selfPid: process.pid,
+          rootPid: root,
+          childAlive: false,
+          rootBirthUs,
+          knownBirths,
+        });
+        if (!postExit.ok) {
+          await ownerGuard?.sendRetired(false, postExit.reason);
+        } else if (postExit.members.length > 0) {
+          await ownerGuard?.sendRetired(
+            false,
+            `members-left in group ${process.pid}: [${postExit.members.map((m) => m.pid).join(', ')}]`,
+          );
+        } else {
+          await ownerGuard?.sendRetired(true);
+        }
         return;
       }
       if (verdict.kind === 'members-left') {
-        await ownerGuard?.sendRetired(false, `members-left in group ${process.pid}: [${members.join(', ')}]`);
+        await ownerGuard?.sendRetired(
+          false,
+          `members-left in group ${process.pid}: [${inspected.members.map((m) => m.pid).join(', ')}]`,
+        );
         return;
       }
       await new Promise<void>((done) => setTimeout(done, DEADLINE_PATIENCE.pauseMs));
@@ -317,8 +339,16 @@ if (usage === undefined) {
   report({ peakBytes, source });
 }
 if (ownerGuard !== null) {
-  const leftovers = listGroupAndTreeMembers(false);
-  if (leftovers.length === 0) {
+  const inspected = collectOwnedMembers({
+    selfPid: process.pid,
+    rootPid: root,
+    childAlive: false,
+    rootBirthUs,
+    knownBirths,
+  });
+  if (!inspected.ok) {
+    await ownerGuard.sendRetired(false, inspected.reason);
+  } else if (inspected.members.length === 0) {
     await ownerGuard.sendRetired(true);
   }
   // If leftovers remain, leave retirement verification to the live executor (which sends `clear-owner` or `taint-locks`).

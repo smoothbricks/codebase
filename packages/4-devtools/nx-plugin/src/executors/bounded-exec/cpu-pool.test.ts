@@ -20,6 +20,7 @@ import typia from 'typia';
 import { ownedSocketDirectory, socketNamespace } from '../../testing.js';
 import { type CpuPool, createCpuPool, joinCpuPoolFlight, takeParentCpuTokens, type TokenGrant } from './cpu-pool.js';
 import { type CpuLeaseProgress, type CpuLeaseQueued, HEARTBEAT_MS } from './lease-wait.js';
+import { collectOwnedMembers } from './owned-members.js';
 import { flatMemory } from './pool-admission.js';
 import { CPU_POOL_ENV, type InheritedCpuPool, readInheritedCpuPool } from './pool-environment.js';
 import { CPU_TOKENS_ENV } from './runner-sizing.js';
@@ -30,12 +31,14 @@ type PoolReply =
   | CpuLeaseQueued
   | { ok: true; lease: 'granted'; tokens: number; charged?: number; ownerToken?: string }
   | { ok: true; owner: 'attached' | 'retired' | 'cleared' | 'tainted' }
+  | { ok: true; shutdown: true }
   | { op: 'retire' }
   | { ok: true; flight: 'leader'; server: number }
   | { ok: true; flight: 'follower'; server: number }
+  | { ok: true; flight: 'recorded' }
   | { ok: true; flight: 'result'; status: 'succeeded' }
   | { ok: true; flight: 'result'; status: 'failed'; exitCode: number; error: string }
-  | { ok: false; code: 'invalid-request'; error: string };
+  | { ok: false; code: 'invalid-request' | 'lock-tainted'; error: string };
 
 const parseReply = typia.json.createAssertParse<PoolReply>();
 
@@ -1210,18 +1213,96 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     await holder.closed;
     expect(await guard.next()).toEqual({ op: 'retire' });
 
-    // Guard reports survivors (`ok: false`) -> pool taints `taintedLock` and does NOT grant `conflicting`!
+    // Guard reports survivors (`ok: false`) -> pool taints `taintedLock`, IMMEDIATELY refuses the queued
+    // conflicting waiter and any future conflicting request, while disjoint work still succeeds!
     guard.socket.write(`${JSON.stringify({ op: 'owner-retired', version: 2, ok: false, detail: 'members-left' })}\n`);
     expect(await guard.next()).toEqual({ ok: true, owner: 'tainted' });
+    expect(await conflicting.next()).toMatchObject({
+      ok: false,
+      code: 'lock-tainted',
+      error: expect.stringContaining('members-left'),
+    });
+    await conflicting.closed;
 
-    // A disjoint lock request STILL succeeds immediately, proving the actor drained and `conflicting` stayed blocked!
+    const incomingConflicting = await takeParentCpuTokens(parent, 1, null, { lockIds: [taintedLock] });
+    expect(incomingConflicting.granted).toBe(false);
+    if (!incomingConflicting.granted) {
+      expect(incomingConflicting.code).toBe('lock-tainted');
+      expect(incomingConflicting.reason).toContain('members-left');
+    }
+
+    // A disjoint lock request STILL succeeds immediately.
     const disjoint = await takeParentCpuTokens(parent, 1, null, { lockIds: ['cargo:disjoint-healthy'] });
     expect(disjoint.granted).toBe(true);
     if (disjoint.granted) {
       disjoint.release();
       await disjoint.closed;
     }
-    conflicting.socket.destroy();
-    await conflicting.closed;
+  });
+
+  it('resolves pool shutdown promptly when close() runs mid-retirement before the owner guard replies', async () => {
+    const made = await createCpuPool(2, NEVER, { bytes: 8 * 1024 ** 3, source: 'test' });
+    if (!made.ok) throw new Error(made.error);
+    const parent = readInheritedCpuPool(made.pool.environment);
+    if (parent === null) throw new Error('expected inherited pool');
+
+    const holder = await takeParentCpuTokens(parent, 1, null, { lockIds: ['cargo:mid-retire-shutdown'] });
+    expect(holder.granted).toBe(true);
+    if (!holder.granted || holder.ownerToken === null) return;
+    const guard = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'attach-owner', version: 2, ownerToken: holder.ownerToken }),
+    );
+    expect(await guard.next()).toEqual({ ok: true, owner: 'attached' });
+
+    // Trigger retirement and wait until the pool sends `{"op":"retire"}`.
+    holder.release();
+    await holder.closed;
+    expect(await guard.next()).toEqual({ op: 'retire' });
+
+    // Now invoke `pool.close()` BEFORE the guard sends `owner-retired`: shutdown MUST settle cleanly and never hang!
+    const outcome = await made.pool.close();
+    expect(outcome).toEqual({ ok: true });
+    await guard.closed;
+  });
+
+  it('fails closed in collectOwnedMembers when membership probes fail and ignores PID-reused entries', () => {
+    const knownBirths = new Map<number, number>([[200, 1_000_000]]);
+    // Unreadable group probe MUST fail closed (`ok: false`), never returning empty!
+    const failedGroup = collectOwnedMembers({
+      selfPid: 100,
+      rootPid: 200,
+      childAlive: true,
+      rootBirthUs: 1_000_000,
+      knownBirths,
+      probes: {
+        platform: 'darwin',
+        groupPids: () => {
+          throw new Error('EPERM reading process group');
+        },
+        childPids: () => [],
+        startedUs: () => 1_000_000,
+      },
+    });
+    expect(failedGroup.ok).toBe(false);
+    if (!failedGroup.ok) {
+      expect(failedGroup.reason).toContain('EPERM');
+    }
+
+    // Reused PID (different birth timestamp) MUST NOT be returned as an owned kill target!
+    const reused = collectOwnedMembers({
+      selfPid: 100,
+      rootPid: 200,
+      childAlive: false,
+      rootBirthUs: 1_000_000,
+      knownBirths,
+      probes: {
+        platform: 'darwin',
+        groupPids: () => [200, 300],
+        childPids: () => [],
+        startedUs: (pid) => (pid === 200 ? 9_999_999 : 2_000_000),
+      },
+    });
+    expect(reused).toEqual({ ok: true, members: [{ pid: 300, birthUs: 2_000_000 }] });
   });
 });
