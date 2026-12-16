@@ -19,8 +19,14 @@
   pkgs,
   ...
 }: let
-  # The nixpkgs the Go pin below comes from (devenv.yaml `nixpkgs-go`).
-  goPkgs = import inputs.nixpkgs-go {inherit (pkgs.stdenv.hostPlatform) system;};
+  # The nixpkgs the Go (and Node 26) pin below comes from: an optional
+  # `nixpkgs-go` input when the repository's main nixpkgs does not yet ship
+  # the Go patch ttsc vendors, else the shell's own `pkgs` (avoiding a second
+  # nixpkgs evaluation).
+  goPkgs =
+    if inputs ? nixpkgs-go
+    then import inputs.nixpkgs-go {inherit (pkgs.stdenv.hostPlatform) system;}
+    else pkgs;
 
   # The native TypeScript compiler that typecheck, emit and the ttsc plugin
   # hosts all run, built from one pinned source revision. Inferred `typecheck`
@@ -34,8 +40,8 @@
   # pins, so the ttsc plugin hosts build from the same source as the binary.
   # The source also provides `internal/batch`, the collector pacing of a batch
   # compilation, which ttsc's one-shot plugin hosts call so a host paces the
-  # collector as `tsc` does. Its Go module (tsc/, Go 1.27) builds with the
-  # nixpkgs-go input's go_1_27
+  # collector as `tsc` does. Its Go module (tsc/, Go 1.27) builds with
+  # goPkgs.go_1_27
   # inside this derivation, the same Go the shell provides because ttsc vendors
   # that line. The sparse checkout keeps the ~61k test baselines out of the
   # store, and GOWORK=off keeps the repository's go.work (tools/) out of the
@@ -714,13 +720,13 @@ in {
   # diverge, which is what makes this pin a maintained invariant instead of a
   # comment that rots.
   #
-  # It needs its own input because the fleet's nixpkgs does not carry that patch:
-  # devenv-nixpkgs rolling has no Go 1.27, while ttsc 0.39.3 vendors go1.27.4.
-  # Same idiom, and same reason, for any single-package pin — one leaf package
-  # from a nixpkgs that has it, lock-pinned, prebuilt, rather than a fleet-wide
-  # bump that would move rustc, bun and node too. Not every pairing is
-  # reachable: ttsc 0.28.1/0.28.2 vendor go1.26.6, which NO channel packages, so
-  # when no revision offers the vendored patch the ttsc pin is what moves.
+  # When the repository's main nixpkgs does not carry that patch (e.g. while
+  # pinned behind rolling), a repository may declare a lock-pinned `nixpkgs-go`
+  # input for that one leaf package rather than forcing a fleet-wide bump; once
+  # the main nixpkgs carries the matching patch (go1.27.4) and Node >= 26.8.0,
+  # `nixpkgs-go` is omitted and `goPkgs` resolves directly to `pkgs`. Not every
+  # pairing is reachable: ttsc 0.28.1/0.28.2 vendor go1.26.6, which NO channel
+  # packages, so when no revision offers the vendored patch the ttsc pin moves.
   #
   # The ownership boundary this pin sits inside, unchanged by it: our code is
   # built with the Go devenv provides, a dependency may vendor its own SDK, and
@@ -749,17 +755,11 @@ in {
   # rather than maintained beside it — smoo's syncRootRuntimeVersions reads the
   # shell's Node major, so this line moves them.
   #
-  # The patch release comes from the Go input's exact revision (`goPkgs`), not from
-  # the fleet nixpkgs, which locks 26.7.0. Below 26.8.0 Node's CommonJS resolver
-  # stops its realpath walk at the first path component it has cached whenever the
-  # process's last stat, of any file, was of a socket or a fifo (nodejs/node#51142,
-  # fixed in 26.8.0 by nodejs/node#65113), and returns the rest of the path
-  # unresolved. A cargo-zigbuild task closes its CPU sub-pool, which removes that
-  # pool's socket and jobserver fifo, and then loads Nx's native binding to read its
-  # Cargo resolution: the require stops at the isolated install's `node_modules/nx`
-  # symlink and finds no `@nx/nx-<platform>` package beside it. A bump of the fleet
-  # nixpkgs would move rustc and bun too; the Go input's release-26.05 revision
-  # carries 26.13.1, prebuilt for every system the fleet uses.
+  # Resolved from `goPkgs` (`inputs.nixpkgs-go` when pinned, else `pkgs`).
+  # Requires >= 26.8.0: below 26.8.0 Node's CommonJS resolver stops its realpath
+  # walk at the first cached component after stat-ing a socket or fifo
+  # (nodejs/node#51142, fixed in 26.8.0 by nodejs/node#65113), breaking Nx's
+  # native binding load after a cargo-zigbuild sub-pool closes its socket/fifo.
   # `executors/cargo-zigbuild/executor.test.ts` holds the shell's Node to it.
   packages =
     [
