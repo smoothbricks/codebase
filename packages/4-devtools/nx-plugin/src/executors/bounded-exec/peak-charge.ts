@@ -34,9 +34,9 @@ export async function readLastPeak(directory: string): Promise<LastPeak> {
     const parallelism = record.cpu?.tokens ?? null;
     const passed = record.verdict.outcome === 'passed';
     if (record.peakHistory !== undefined) {
-      const legacyFlatPeakBytes =
-        record.peakHistory.length === 0 && passed && peakBytes !== null && peakBytes > 0 ? peakBytes : null;
-      return { ok: true, peakBytes, parallelism, history: record.peakHistory, legacyFlatPeakBytes };
+      // Explicit v2 verdict (even with empty `peakHistory: []`, e.g. after a first `rusage-fallback`
+      // or unenforced run): never fabricate a legacy `tree`/`enforcedJobs: true` entry or flat charge.
+      return { ok: true, peakBytes, parallelism, history: record.peakHistory, legacyFlatPeakBytes: null };
     }
     const credibleLegacy = passed && peakBytes !== null && peakBytes > 0 && parallelism !== null && parallelism >= 1;
     const history: readonly PeakObservation[] = credibleLegacy

@@ -851,7 +851,7 @@ async function runCommand(
     ) {
       const workspaceDataDir = workspaceDataDirectoryForWorkspace(context.root);
       const storeDir = join(workspaceDataDir, 'native-fixture-metadata');
-      const precompiled = await precompileNativeTestOnce({
+      const precompilePromise = precompileNativeTestOnce({
         workspaceRoot: context.root,
         cwd,
         cargoArgs: attempt.nativeCargoArgs,
@@ -868,6 +868,15 @@ async function runCommand(
         withdrawn: earlyCancel.signal,
         subtreeOwner: owner,
       });
+      // Ensure SIGINT/SIGTERM/SIGHUP awaits full precompile teardown (descendant reap + SubtreeOwner.retire +
+      // grant release) BEFORE releasing the temp lease and re-signalling self!
+      const prevCleanup = earlyCleanup;
+      earlyCleanup = async () => {
+        await precompilePromise.catch(() => {});
+        await prevCleanup();
+      };
+      const precompiled = await precompilePromise;
+      earlyCleanup = prevCleanup;
       if (precompiled.kind === 'failed') {
         removeEarlySignalHandlers();
         const message = `cowshed: precompile failed (exit ${precompiled.exitCode}): ${precompiled.error}\n`;
@@ -914,49 +923,58 @@ async function runCommand(
       observations: lastPeakHistory,
       legacyFlatPeakBytes,
     });
-    const cargoLockIds = (() => {
-      if (inherited === null) return undefined;
-      const effectiveEnv = { ...process.env, ...options.env };
-      const locks = new Set<string>();
-      if (demand.kind === 'cargo') {
-        const layout = parseCargoBuildLayout(requested);
-        const dirs = resolveCargoDirectories(cwd, context.root, effectiveEnv, {
-          manifestPath: layout.manifestPath,
-          targetDir: layout.targetDir,
-        });
-        for (const id of deriveCargoLockIds({
-          buildDirectory: dirs.buildDirectory,
-          targetDirectory: dirs.targetDirectory,
-          profileDir: layout.profileDir,
-          targetTriple: layout.targetTriple,
-        })) {
-          locks.add(id);
+    let cargoLockIds: readonly string[] | undefined;
+    try {
+      cargoLockIds = (() => {
+        if (inherited === null) return undefined;
+        const effectiveEnv = { ...process.env, ...options.env };
+        const locks = new Set<string>();
+        if (demand.kind === 'cargo') {
+          const layout = parseCargoBuildLayout(requested);
+          const dirs = resolveCargoDirectories(cwd, context.root, effectiveEnv, {
+            manifestPath: layout.manifestPath,
+            targetDir: layout.targetDir,
+          });
+          for (const id of deriveCargoLockIds({
+            buildDirectory: dirs.buildDirectory,
+            targetDirectory: dirs.targetDirectory,
+            profileDir: layout.profileDir,
+            targetTriple: layout.targetTriple,
+          })) {
+            locks.add(id);
+          }
         }
-      }
-      // If a Cargo fixture will STILL execute inside this grant (not replaced by singleflight reuse),
-      // carry its canonical Cargo lock IDs so it never contends with another same-workspace compiler!
-      if (
-        reusedFixtureArtifactsDir === null &&
-        fixture !== null &&
-        (attempt.nativeCargoArgs !== undefined ||
-          runnerDemand(fixture.command, undefined, cores, process.env, options.env).kind === 'cargo')
-      ) {
-        const layout = parseCargoBuildLayout(attempt.nativeCargoArgs ?? fixture.command);
-        const dirs = resolveCargoDirectories(cwd, context.root, effectiveEnv, {
-          manifestPath: layout.manifestPath,
-          targetDir: layout.targetDir,
-        });
-        for (const id of deriveCargoLockIds({
-          buildDirectory: dirs.buildDirectory,
-          targetDirectory: dirs.targetDirectory,
-          profileDir: layout.profileDir,
-          targetTriple: layout.targetTriple,
-        })) {
-          locks.add(id);
+        // If a Cargo fixture will STILL execute inside this grant (not replaced by singleflight reuse),
+        // carry its canonical Cargo lock IDs so it never contends with another same-workspace compiler!
+        if (
+          reusedFixtureArtifactsDir === null &&
+          fixture !== null &&
+          (attempt.nativeCargoArgs !== undefined ||
+            runnerDemand(fixture.command, undefined, cores, process.env, options.env).kind === 'cargo')
+        ) {
+          const layout = parseCargoBuildLayout(attempt.nativeCargoArgs ?? fixture.command);
+          const dirs = resolveCargoDirectories(cwd, context.root, effectiveEnv, {
+            manifestPath: layout.manifestPath,
+            targetDir: layout.targetDir,
+          });
+          for (const id of deriveCargoLockIds({
+            buildDirectory: dirs.buildDirectory,
+            targetDirectory: dirs.targetDirectory,
+            profileDir: layout.profileDir,
+            targetTriple: layout.targetTriple,
+          })) {
+            locks.add(id);
+          }
         }
-      }
-      return locks.size > 0 ? [...locks].sort() : undefined;
-    })();
+        return locks.size > 0 ? [...locks].sort() : undefined;
+      })();
+    } catch (error) {
+      removeEarlySignalHandlers();
+      await releaseLease(false);
+      return refuseUnstarted(
+        `bounded-exec: cannot derive Cargo lock identity (${error instanceof Error ? error.message : String(error)}); refusing to run\n`,
+      );
+    }
     const asked = Date.now();
     // A pool that answered and refused is a live budget, and running beside it would count the run twice: the run fails
     // instead. A pool whose endpoint is gone (its holder exited) lends nothing, and the run goes on as asked.
@@ -968,6 +986,7 @@ async function runCommand(
       alone: attempt.alone,
       task: context.record?.task.id,
       gated: demand.kind === 'nextest' && process.env[TEST_GATE_SERVED_ENV] === '1',
+      withdrawn: earlyCancel.signal,
     });
     for (const said of parent.said) appendStderr(said);
     const { grant, refusal: parentRefusal, wait: parentWait } = parent;
@@ -1138,7 +1157,9 @@ async function runCommand(
         ...(cpu ? { cpu } : {}),
         ...(parentWait ? { cpuWait: parentWait } : {}),
         peakBytes,
-        ...(nextPeakHistory.length > 0 ? { peakHistory: nextPeakHistory } : {}),
+        // Always persist `peakHistory` (including `[]`) on passed verdicts so a first `rusage-fallback`
+        // or unenforced passed run is never misclassified as a legacy v1 record on reread.
+        ...(nextPeakHistory.length > 0 || verdict.outcome === 'passed' ? { peakHistory: nextPeakHistory } : {}),
       });
     };
     // A run refused before its command starts says why, gives back its grant and RAM, and records the failure.
@@ -1288,6 +1309,9 @@ async function runCommand(
       process.platform === 'win32' || segment === null ? null : withFixtureLifecycle(segment, command);
     const hooked = process.platform === 'win32' ? null : (fixtureHooked ?? withRunnerLifecycle(command));
     const lifecycle = hooked === null ? null : createRunnerLifecycle(hooked.runners);
+    // True ONLY when an actual fixture segment is armed under lifecycle tracking in this process (false
+    // when precompile reuse removed the fixture segment, so a lifecycle-bearing main command owns id 0).
+    const activeFixtureSegment = fixture !== null && fixtureHooked !== null && lifecycle !== null;
     /** Why the executor ended or failed the run whatever its command did, if it did: the verdict's operational cause. */
     /** The cause the executor ended the command for, if it ended it (closures set `lifecycleFailure`). */
     const endedFor = (): OperationalCause | null => lifecycleFailure;
@@ -1401,6 +1425,9 @@ async function runCommand(
       );
     }
     subtreeRetired = false;
+    if (grant?.registerPgid !== undefined && child.pid !== undefined && process.platform !== 'win32') {
+      void grant.registerPgid(child.pid).catch(() => {});
+    }
     const reportChannel = child.stdio.at(PEAK_FD);
     const waiterReport =
       measured === null ? null : readWaiterReport(reportChannel instanceof Readable ? reportChannel : null);
@@ -1473,9 +1500,9 @@ async function runCommand(
     let bounds: Bounds = UNARMED;
     let boundTimer: NodeJS.Timeout | undefined;
     // The fixture's own output is compilation, not the command's progress: it is not scanned for finished tests.
-    let fixtureDone = fixture === null || lifecycle === null;
+    let fixtureDone = !activeFixtureSegment;
     // Whether a segment past the fixture ever announced: without one, the shell's exit is the fixture's.
-    let mainStarted = fixture === null || lifecycle === null;
+    let mainStarted = !activeFixtureSegment;
     let cancelCaptureTimer: (() => void) | undefined;
     let idleCapture:
       { scheduledExpiryAtMs: number; controller: AbortController; result: IdleDiagnosticResult } | undefined;
@@ -1531,7 +1558,7 @@ async function runCommand(
     const boundLimits: BoundLimits = {
       ...(idleTimeoutMs === undefined ? {} : { idleMs: idleTimeoutMs }),
       ...(cpuActiveTimeoutMs === undefined ? {} : { cpuActiveMs: cpuActiveTimeoutMs }),
-      ...(fixture === null || lifecycle === null ? {} : { fixtureMs: fixture.timeoutMs }),
+      ...(activeFixtureSegment ? { fixtureMs: fixture.timeoutMs } : {}),
       ...(timeoutMs === undefined ? {} : { totalMs: timeoutMs }),
     };
     const cpuActiveLimitMs = effectiveCpuActiveMs(boundLimits);
@@ -1662,11 +1689,11 @@ async function runCommand(
           return;
         }
         updateIdle(false, wasTesting);
-        if (event.id === 0 && event.phase === 'terminal' && fixture !== null) {
+        if (event.id === 0 && event.phase === 'terminal' && activeFixtureSegment) {
           fixtureDone = true;
           stepTo({ kind: 'fixture-done' });
         }
-        if (event.id > 0) mainStarted = true;
+        if (event.id > 0 || !activeFixtureSegment) mainStarted = true;
         // Tool startup and native lifecycle-bearing stdout wait for their phase acknowledgement.
         channel.write(`${JSON.stringify(event)}\n`);
       });
@@ -1911,7 +1938,7 @@ async function runCommand(
       at: awakeNow(),
       wallAt: Date.now(),
       testing: isTesting(),
-      fixture: fixture !== null && lifecycle !== null,
+      fixture: activeFixtureSegment,
       fixtureFirst: leaf?.kind === 'reserve' && fixtureHooked !== null,
       queued,
     });
@@ -2089,7 +2116,7 @@ async function runCommand(
       exitSignal,
       expired: state.expiry !== null,
       endedByMessage: endedFor()?.message ?? null,
-      fixtureCommand: fixture === null ? null : (segment ?? fixture.command),
+      fixtureCommand: activeFixtureSegment ? (segment ?? fixture.command) : null,
       mainStarted,
       command,
     });

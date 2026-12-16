@@ -4651,8 +4651,54 @@ const arrive = (test) => new Promise((resolve, reject) => {
       expect(preserved.history).toEqual([{ jobs: 4, peakBytes: 4 * 1024 ** 3, source: 'tree', enforcedJobs: true }]);
     }
 
-    // Now hold the workspace's debug Cargo lock while a `:production`-suffixed nativeTest starts:
-    // it MUST wait for the lock holder before its precompile executes!
+    // Now hold the workspace's debug Cargo lock while a `:production`-suffixed unsharded nativeTest starts
+    // with a real succeeding Cargo fixture: it MUST queue behind the holder, compile ONCE after release,
+    // materialize its private fixture dir, and NOT attribute a failing lifecycle-bearing main command to the skipped fixture!
+    const fakeBin = join(workspace.root, 'fake-cargo-bin');
+    const compileCountFile = join(workspace.root, 'compile-count.txt');
+    await mkdir(fakeBin, { recursive: true });
+    await writeFile(
+      join(workspace.root, 'Cargo.toml'),
+      '[package]\nname = "unsharded-crate"\nversion = "0.1.0"\nedition = "2021"\n',
+    );
+    const fakeCargoMetadataJson = JSON.stringify({
+      packages: [
+        {
+          id: 'unsharded#0.1.0',
+          name: 'unsharded-crate',
+          manifest_path: join(workspace.root, 'Cargo.toml'),
+          targets: [{ kind: ['lib'] }],
+        },
+      ],
+      workspace_members: ['unsharded#0.1.0'],
+      workspace_root: workspace.root,
+      build_directory: join(workspace.root, 'target'),
+      target_directory: join(workspace.root, 'target'),
+    });
+    await writeFile(
+      join(fakeBin, 'cargo'),
+      [
+        '#!/bin/sh',
+        'set -eu',
+        'if [ "$2" = "metadata" ]; then',
+        "  cat <<'EOF'",
+        fakeCargoMetadataJson,
+        'EOF',
+        '  exit 0',
+        'fi',
+        'if [ "$2" = "nextest" ] && [ "$3" = "list" ]; then',
+        `  printf 'x\\n' >> ${JSON.stringify(compileCountFile)}`,
+        '  printf \'{"rust-binaries":{}}\\n\'',
+        '  exit 0',
+        'fi',
+        'if [ "$1" = "test" ]; then',
+        '  printf "test_failure_from_main\\n" >&2',
+        '  exit 42',
+        'fi',
+        'exit 0',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
     const made = await createCpuPool(4, new Promise<void>(() => {}), null);
     if (!made.ok) throw new Error(made.error);
     const inherited = readInheritedCpuPool(made.pool.environment);
@@ -4670,10 +4716,13 @@ const arrive = (test) => new Promise((resolve, reject) => {
       expect(holder.granted).toBe(true);
       if (!holder.granted) return;
 
+      const testEnv = { PATH: `${fakeBin}:${process.env.PATH ?? ''}` };
       let settled = false;
       const runPromise = runBoundedExec(
         {
-          command: 'true',
+          command:
+            'test -s "$BOUNDED_EXEC_FIXTURE_DIR/binaries-metadata.json" && test -s "$BOUNDED_EXEC_FIXTURE_DIR/cargo-metadata.json"',
+          env: testEnv,
           timeoutMs: 10_000,
           nativeTest: { cargoArgs: ['-p', 'unsharded-crate'] },
         },
@@ -4691,7 +4740,7 @@ const arrive = (test) => new Promise((resolve, reject) => {
         settled = true;
       });
 
-      // Acquire a disjoint peer grant to verify the pool actor processed our nativeTest arrival while holder kept it queued.
+      // Wait until the precompile request has actually queued in the pool (disjoint probe still succeeds while holder blocks it!).
       const disjoint = await takeParentCpuTokens(inherited, 1, null, {
         task: 'disjoint-probe',
         lockIds: ['cargo-build:/other:release'],
@@ -4699,12 +4748,43 @@ const arrive = (test) => new Promise((resolve, reject) => {
       expect(disjoint.granted).toBe(true);
       if (disjoint.granted) disjoint.release();
       expect(settled).toBe(false);
+      // Confirm the fake compiler has NOT run yet while the conflicting Cargo lock is held!
+      expect(await exists(compileCountFile)).toBe(false);
 
-      // Releasing the Cargo lock unblocks the nativeTest precompile!
+      // Releasing the Cargo lock unblocks the nativeTest precompile and the main command succeeds!
       holder.release();
       await holder.closed;
       const result = await runPromise;
+      expect(result.success, result.terminalOutput).toBe(true);
       expect(result.terminalOutput).toContain('cowshed: measured-compile');
+      expect((await readFile(compileCountFile, 'utf8')).trim().split('\n')).toHaveLength(1);
+
+      // Reused fixture + lifecycle-bearing main (`cargo test`): when the main command fails with exit 42,
+      // it MUST be attributed to the main command (never misattributed to the skipped fixture segment)
+      // AND must NOT compile a second time!
+      const reusedMainFail = await runBoundedExec(
+        {
+          command: 'cargo test --no-fail-fast',
+          env: testEnv,
+          timeoutMs: 10_000,
+          idleTimeoutMs: 5_000,
+          nativeTest: { cargoArgs: ['-p', 'unsharded-crate'] },
+        },
+        {
+          ...workspace.context,
+          record: {
+            task: { id: 'pkg:test-unsharded-reused:production', hash: 'h3' },
+            directory: join(workspace.root, 'verdict-reused-main'),
+          },
+        },
+        createProcessTreeKiller(),
+        null,
+        inherited,
+      );
+      expect(reusedMainFail.success).toBe(false);
+      expect(reusedMainFail.terminalOutput).toContain('Command exited with status 42');
+      expect(reusedMainFail.terminalOutput).not.toContain('Fixture command exited');
+      expect((await readFile(compileCountFile, 'utf8')).trim().split('\n')).toHaveLength(1);
     } finally {
       if (savedMbx !== undefined) process.env.COWSHED_MBX_SOCKET = savedMbx;
       await made.pool.close();

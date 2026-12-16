@@ -277,70 +277,81 @@ describe('a run pool over the simulation', () => {
       expect(learned.makespan).toBeLessThan(cold.makespan * 0.65);
     });
 
-    it('admits both Go targets simultaneously at bounded 4+4 (~21.25 GB) instead of 32-34 GB single-worker extrapolation (realistic Go scaling)', () => {
+    it('admits both Go targets simultaneously at bounded 4+4 (~21.25 GB) instead of 32-34 GB single-worker extrapolation across both 0% and 20% serial regimes', () => {
       // Evidence from 34.36 GB container: two Go targets with 1-worker historical peaks of 2.696 GB and 2.618 GB,
-      // with realistic sublinear Go scaling (large shared compiler/cache base + moderate per-worker heap).
+      // evaluated under BOTH 0% serial (pure parallel) and 20% serial (Amdahl) regimes.
       const GB = 1_000_000_000;
-      const world: SimWorld = {
-        capacity: Math.round(34.36 * GB),
-        cores: 16,
-        baseline: 0,
-        leaves: [
-          {
-            name: 'go-a',
-            want: 16,
-            work: 400,
-            base: Math.round(2.196 * GB),
-            perWorker: Math.round(0.5 * GB),
-            growth: 1,
-            record: { peak: Math.round(2.696 * GB), parallelism: 1 },
-            history: [{ jobs: 1, peakBytes: Math.round(2.696 * GB), source: 'tree', enforcedJobs: true }],
-            workload: 'go-compile',
-            serialFraction: 0.2,
-          },
-          {
-            name: 'go-b',
-            want: 16,
-            work: 400,
-            base: Math.round(2.118 * GB),
-            perWorker: Math.round(0.5 * GB),
-            growth: 1,
-            record: { peak: Math.round(2.618 * GB), parallelism: 1 },
-            history: [{ jobs: 1, peakBytes: Math.round(2.618 * GB), source: 'tree', enforcedJobs: true }],
-            workload: 'go-compile',
-            serialFraction: 0.2,
-          },
-        ],
-      };
-      const oldScaled = simulate(scaled, world);
-      const improved = simulate(learnedWithLocks, world);
+      for (const serialFraction of [0, 0.2] as const) {
+        const world: SimWorld = {
+          capacity: Math.round(34.36 * GB),
+          cores: 16,
+          baseline: 0,
+          leaves: [
+            {
+              name: 'go-a',
+              want: 16,
+              work: 400,
+              base: Math.round(2.196 * GB),
+              perWorker: Math.round(0.5 * GB),
+              growth: 1,
+              record: { peak: Math.round(2.696 * GB), parallelism: 1 },
+              history: [{ jobs: 1, peakBytes: Math.round(2.696 * GB), source: 'tree', enforcedJobs: true }],
+              workload: 'go-compile',
+              serialFraction,
+            },
+            {
+              name: 'go-b',
+              want: 16,
+              work: 400,
+              base: Math.round(2.118 * GB),
+              perWorker: Math.round(0.5 * GB),
+              growth: 1,
+              record: { peak: Math.round(2.618 * GB), parallelism: 1 },
+              history: [{ jobs: 1, peakBytes: Math.round(2.618 * GB), source: 'tree', enforcedJobs: true }],
+              workload: 'go-compile',
+              serialFraction,
+            },
+          ],
+        };
+        const oldScaled = simulate(scaled, world);
+        const improved = simulate(learnedWithLocks, world);
 
-      // Under old `scaled`, the first Go target extrapolates 1 -> 12 workers (~32.35 GB), starving the second until it finishes!
-      expect(oldScaled.grants['go-a']?.charge ?? 0).toBeGreaterThan(30 * GB);
-      expect(oldScaled.grants['go-b']?.start ?? 0).toBeGreaterThan(0);
+        // Under old `scaled`, the first Go target extrapolates 1 -> 12 workers (~32.35 GB), starving the second until it finishes!
+        expect(oldScaled.grants['go-a']?.charge ?? 0).toBeGreaterThan(30 * GB);
+        expect(oldScaled.grants['go-b']?.start ?? 0).toBeGreaterThan(0);
 
-      // Under `learnedWithLocks`, 1-point cap bounds each to max(4, 2*1) = 4 workers (~10.78 GB + ~10.47 GB = ~21.25 GB),
-      // admitting BOTH simultaneously at t=0 with zero overshoot, zero kills, and strictly faster makespan!
-      expect(improved.overshoot).toBe(0);
-      expect(improved.kills).toBe(0);
-      expect(improved.runnableFifo).toBe(true);
-      const goGrants = [improved.grants['go-a'], improved.grants['go-b']];
-      expect(goGrants.map((g) => g?.tokens)).toEqual([4, 4]);
-      expect(goGrants.every((g) => g?.start === 0)).toBe(true);
-      const totalCharged = goGrants.reduce((sum, g) => sum + (g?.charge ?? 0), 0);
-      expect(totalCharged).toBeLessThan(22 * GB);
-      expect(totalCharged).toBeGreaterThan(20 * GB);
-      expect(improved.makespan).toBeLessThan(oldScaled.makespan);
+        // Under `learnedWithLocks`, 1-point cap bounds each to max(4, 2*1) = 4 workers (~10.78 GB + ~10.47 GB = ~21.25 GB),
+        // admitting BOTH simultaneously at t=0 with zero overshoot, zero kills, and strictly faster makespan on 20% serial
+        // (and simultaneous 4+4 admission with zero starvation on 0% serial too).
+        expect(improved.overshoot).toBe(0);
+        expect(improved.kills).toBe(0);
+        expect(improved.runnableFifo).toBe(true);
+        const goGrants = [improved.grants['go-a'], improved.grants['go-b']];
+        expect(goGrants.map((g) => g?.tokens)).toEqual([4, 4]);
+        expect(goGrants.every((g) => g?.start === 0)).toBe(true);
+        const totalCharged = goGrants.reduce((sum, g) => sum + (g?.charge ?? 0), 0);
+        expect(totalCharged).toBeLessThan(22 * GB);
+        expect(totalCharged).toBeGreaterThan(20 * GB);
+        if (serialFraction > 0) {
+          expect(improved.makespan).toBeLessThan(oldScaled.makespan);
+        }
+      }
     });
 
-    it('eliminates the stranded 2/9 CLI grant and lock-wait overlap from the publish 9/9 -> 2/9 -> 9/9 scenario', () => {
-      // Replays publish run 49758520416: 18 cores, 32 GiB.
-      // helper-bin-arm64 (9/9) and cli-x64-linux (9/9) share Cargo's release lock; a disjoint build (7/7) sits beside them.
+    it('eliminates the stranded 2/9 CLI grant and lock-wait overlap on the 9-core publish run (job 153287305534)', () => {
+      // Replays publish run 49758520416 / job 153287305534 on the 9-core host (dynamic pool 9 -> 11 -> 9
+      // with helper-bin-arm64 (9/9) holding Cargo's release lock while cli-x64-linux arrives when 2 spare
+      // tokens open up): lock-unaware admission strands cli-x64-linux on 2/9 overlapping helper-bin-arm64;
+      // lock-aware admission holds cli-x64-linux at 0 CPU / 0 RAM until helper-bin-arm64 releases, then grants 9/9!
       const releaseLock = ['cargo:workspace:/repo:target:/repo/target:profile:release'];
       const debugLock = ['cargo:workspace:/repo:target:/repo/target:profile:debug'];
       const world: SimWorld = {
         capacity: 32 * GiB,
-        cores: 18,
+        cores: 9,
+        capacityChanges: [
+          { at: 10, cores: 11 },
+          { at: 2000, cores: 18 }, // Later change after completion must NEVER extend makespan!
+        ],
         baseline: 0,
         leaves: [
           {
@@ -358,22 +369,7 @@ describe('a run pool over the simulation', () => {
             workload: 'rust-precompile',
             lockIds: releaseLock,
             serialFraction: 0.2,
-          },
-          {
-            name: 'disjoint-peer',
-            want: 7,
-            work: 700,
-            base: 1.5 * GiB,
-            perWorker: 300 * MiB,
-            growth: 1,
-            record: { peak: Math.round(3.6 * GiB), parallelism: 7 },
-            history: [
-              { jobs: 4, peakBytes: Math.round(2.7 * GiB), source: 'tree', enforcedJobs: true },
-              { jobs: 7, peakBytes: Math.round(3.6 * GiB), source: 'tree', enforcedJobs: true },
-            ],
-            workload: 'rust-precompile',
-            lockIds: debugLock,
-            serialFraction: 0.2,
+            arriveAt: 0,
           },
           {
             name: 'cli-x64-linux',
@@ -390,6 +386,21 @@ describe('a run pool over the simulation', () => {
             workload: 'rust-precompile',
             lockIds: releaseLock,
             serialFraction: 0.2,
+            arriveAt: 10,
+          },
+          {
+            name: 'disjoint-peer',
+            want: 2,
+            work: 200,
+            base: 1.5 * GiB,
+            perWorker: 300 * MiB,
+            growth: 1,
+            record: { peak: Math.round(2.1 * GiB), parallelism: 2 },
+            history: [{ jobs: 2, peakBytes: Math.round(2.1 * GiB), source: 'tree', enforcedJobs: true }],
+            workload: 'rust-precompile',
+            lockIds: debugLock,
+            serialFraction: 0.2,
+            arriveAt: 10,
           },
         ],
       };
@@ -397,23 +408,25 @@ describe('a run pool over the simulation', () => {
       const oldCpuOnly = simulate(cpuOnly, world);
       const improved = simulate(learnedWithLocks, world);
 
-      // Old lock-unaware pool gave cli-x64-linux a stranded 2/9 grant at t=0, overlapping helper-bin-arm64 on the lock!
+      // Old lock-unaware pool gave cli-x64-linux a stranded 2/9 grant at t=10, overlapping helper-bin-arm64 on the lock!
       const oldCli = oldCpuOnly.grants['cli-x64-linux'];
       expect(oldCli?.tokens).toBe(2);
       expect(oldCpuOnly.lockOverlaps).toBeGreaterThan(0);
 
-      // New lock-aware pool holds cli-x64-linux at 0 CPU / 0 RAM until helper-bin-arm64 releases, then grants 9/9!
+      // New lock-aware pool skips lock-blocked cli-x64-linux (0 CPU / 0 RAM), admits disjoint-peer immediately at t=10,
+      // and grants cli-x64-linux full 9/9 once helper-bin-arm64 releases! Also stops BEFORE t=2000 capacityChange!
       const newHelper = improved.grants['helper-bin-arm64'];
       const newPeer = improved.grants['disjoint-peer'];
       const newCli = improved.grants['cli-x64-linux'];
       expect(improved.overshoot).toBe(0);
       expect(improved.lockOverlaps).toBe(0);
+      expect(improved.runnableFifo).toBe(true);
       expect(newHelper?.tokens).toBe(9);
-      expect(newPeer?.tokens).toBe(7);
-      expect(newPeer?.start).toBe(0);
+      expect(newPeer?.tokens).toBe(2);
+      expect(newPeer?.start).toBe(10);
       expect(newCli?.tokens).toBe(9);
       expect(newCli?.start).toBeGreaterThanOrEqual(newHelper?.end ?? 0);
-      // Eliminating the stranded 2/9 partial grant cuts total makespan dramatically (520s vs 800s = 35% faster).
+      expect(improved.makespan).toBeLessThan(1000);
       expect(improved.makespan).toBeLessThan(oldCpuOnly.makespan * 0.7);
     });
 
@@ -539,11 +552,39 @@ describe('a run pool over the simulation', () => {
               const outcome = simulate(policy, world);
               expect(outcome.starved).toBe(false);
               expect(outcome.fifo).toBe(true);
+              expect(outcome.runnableFifo).toBe(true);
             }),
             { seed: SEED, numRuns: 40 },
           );
         }
       });
     }
+
+    it('learnedWithLocks: random lock-aware queues preserve ordered runnable-prefix FIFO with zero lock overlaps', () => {
+      const lockPool = ['lock:a', 'lock:b', 'lock:c'] as const;
+      const lockedWorldArb = worldArb(EXACT).chain((world) =>
+        fc
+          .array(fc.subarray([...lockPool], { minLength: 0, maxLength: 2 }), {
+            minLength: world.leaves.length,
+            maxLength: world.leaves.length,
+          })
+          .map((lockSets) => ({
+            ...world,
+            leaves: world.leaves.map((leaf, index) => ({
+              ...leaf,
+              lockIds: lockSets[index] ?? [],
+            })),
+          })),
+      );
+      fc.assert(
+        fc.property(lockedWorldArb, (world) => {
+          const outcome = simulate(learnedWithLocks, world);
+          expect(outcome.starved).toBe(false);
+          expect(outcome.lockOverlaps).toBe(0);
+          expect(outcome.runnableFifo).toBe(true);
+        }),
+        { seed: SEED, numRuns: 60 },
+      );
+    });
   });
 });

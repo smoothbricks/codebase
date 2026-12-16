@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'bun:test';
-import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createCpuPool, takeParentCpuTokens } from './cpu-pool.js';
+import { holdLease } from './gateway-lease.js';
+import { CpuLeaseWait } from './lease-wait.js';
 import {
+  compileEnvFingerprint,
   deriveCargoLockIds,
   nativeCompileBudget,
   parseCargoBuildLayout,
@@ -69,12 +72,20 @@ describe('native-fixture-compile singleflight precompilation', () => {
     });
     // helperArm and cliX64 share the release build-dir lock.
     expect(helperArm.some((id) => cliX64.includes(id))).toBe(true);
+    // Two callers with different build roots sharing one target root STILL intersect on `cargo-target:`.
+    const sharedTargetDiffBuild = deriveCargoLockIds({
+      buildDirectory: '/repo/build-alt',
+      targetDirectory: '/repo/target',
+      profileDir: 'release',
+      targetTriple: 'aarch64-unknown-linux-gnu.2.17',
+    });
+    expect(helperArm.some((id) => sharedTargetDiffBuild.includes(id))).toBe(true);
     // debug profile and separate target dir are completely disjoint from release.
     expect(helperArm.some((id) => debugBuild.includes(id))).toBe(false);
     expect(helperArm.some((id) => separateTargetDir.includes(id))).toBe(false);
   });
 
-  it('compiles once via cpu-pool socket singleflight while followers hold no CPU tokens and caches terminal outcome', async () => {
+  it('compiles once via cpu-pool socket singleflight while followers hold no CPU tokens, validates complete artifacts, and fails closed when artifacts are missing', async () => {
     const store = mkdtempSync(join(tmpdir(), 'smoo-precompile-test-'));
     const made = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
     expect(made.ok).toBe(true);
@@ -102,11 +113,13 @@ describe('native-fixture-compile singleflight precompilation', () => {
           env: {},
           appendStderr: () => {},
           readMemoryBytes: async () => 32 * GIB,
-          runCompileMeasured: async (env) => {
+          runCompileMeasured: async (env, fixtureDir) => {
             compiles += 1;
             observedCargoMakeflags = env.CARGO_MAKEFLAGS;
             leaderEntered.resolve();
             await releaseLeader.promise;
+            writeFileSync(join(fixtureDir, 'cargo-metadata.json'), '{"packages":[]}');
+            writeFileSync(join(fixtureDir, 'binaries-metadata.json'), '{"rust-binaries":{}}');
             return { exitCode: 0, peakBytes: 6 * GIB };
           },
         });
@@ -119,13 +132,45 @@ describe('native-fixture-compile singleflight precompilation', () => {
       const outcomes = await Promise.all([first, ...followers]);
       expect(compiles).toBe(1);
       expect(observedCargoMakeflags).toMatch(/^-j --jobserver-auth=fifo:/);
-      expect(outcomes[0]).toEqual({ kind: 'compiled', peakBytes: 6 * GIB, fixtureArtifactsDir: null });
-      expect(outcomes.slice(1).every((o) => o.kind === 'waited' || o.kind === 'cached')).toBe(true);
+      const leaderOutcome = outcomes[0];
+      expect(leaderOutcome?.kind).toBe('compiled');
+      if (leaderOutcome?.kind === 'compiled') {
+        expect(leaderOutcome.peakBytes).toBe(6 * GIB);
+        expect(typeof leaderOutcome.fixtureArtifactsDir).toBe('string');
+        expect(existsSync(join(leaderOutcome.fixtureArtifactsDir, 'binaries-metadata.json'))).toBe(true);
+      }
+      expect(
+        outcomes
+          .slice(1)
+          .every((o) => (o.kind === 'waited' || o.kind === 'cached') && typeof o.fixtureArtifactsDir === 'string'),
+      ).toBe(true);
 
       // A later sibling in the same run hits the retained flight result immediately without recompiling.
       const later = await runOne(5);
       expect(later.kind).toBe('cached');
       expect(compiles).toBe(1);
+
+      // A flight that exits 0 without writing valid fixture artifacts MUST fail closed (never returning null artifacts!).
+      const incomplete = await precompileNativeTestOnce({
+        cwd: store,
+        workspaceRoot: store,
+        workspaceDataDir: store,
+        cargoArgs: ['-p', 'cowshed-missing-artifacts'],
+        fixtureCommand: 'true',
+        fixtureTimeoutMs: 60_000,
+        storeDir: store,
+        inherited,
+        cores: 4,
+        taskId: 'cowshed:missing',
+        env: {},
+        appendStderr: () => {},
+        readMemoryBytes: async () => 32 * GIB,
+        runCompileMeasured: async () => ({ exitCode: 0, peakBytes: 2 * GIB }),
+      });
+      expect(incomplete.kind).toBe('failed');
+      if (incomplete.kind === 'failed') {
+        expect(incomplete.error).toContain('cargo-metadata.json');
+      }
     } finally {
       await made.pool.close();
       rmSync(store, { recursive: true, force: true });
@@ -236,10 +281,8 @@ describe('native-fixture-compile singleflight precompilation', () => {
     }
   });
 
-  it('terminates and reaps a timed-out compile with a TERM-ignoring descendant BEFORE releasing the conflicting lock', async () => {
+  it('terminates and reaps a timed-out compile with a TERM-ignoring descendant BEFORE releasing the conflicting lock (without blocking FIFO hangs)', async () => {
     const store = mkdtempSync(join(tmpdir(), 'smoo-precompile-timeout-'));
-    const readyFifo = join(store, 'ready.fifo');
-    expect(spawnSync('mkfifo', [readyFifo]).status).toBe(0);
     const made = await createCpuPool(2, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
     expect(made.ok).toBe(true);
     if (!made.ok) return;
@@ -247,6 +290,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
     if (inherited === null) throw new Error('expected inherited pool');
     try {
       const lockId = 'cargo:test-timeout-retire';
+      const ready = Promise.withResolvers<number>();
       const compilePromise = runMeasuredCompile({
         label: 'rust-crate:timeout',
         workload: 'rust-precompile',
@@ -255,7 +299,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         env: { PATH: process.env.PATH },
         inherited,
         lockIds: [lockId],
-        timeoutMs: 600,
+        timeoutMs: 1_500,
         killAfterMs: 150,
         verdictDirectory: join(store, 'verdict'),
         appendStderr: () => {},
@@ -264,16 +308,23 @@ describe('native-fixture-compile singleflight precompilation', () => {
           file: '/bin/sh',
           args: [
             '-c',
-            `trap '' TERM; (trap '' TERM; exec sleep 60) & child_pid=$!; printf "%s\\n" "$child_pid" > ${JSON.stringify(readyFifo)}; wait`,
+            `trap '' TERM; (trap '' TERM; exec sleep 60) & child_pid=$!; printf "READY:%s\\n" "$child_pid"; wait`,
           ],
+          onStdoutLine: (line) => {
+            if (line.startsWith('READY:')) {
+              ready.resolve(Number(line.slice('READY:'.length).trim()));
+            }
+          },
         }),
       });
 
-      // Unconditionally await descendant readiness from the FIFO before the timeout fires!
-      const fifoHandle = await open(readyFifo, 'r');
-      const pidText = await fifoHandle.readFile('utf8');
-      await fifoHandle.close();
-      const descendantPid = Number(pidText.trim());
+      // Race readiness against compilePromise so an early child exit immediately fails instead of hanging!
+      const descendantPid = await Promise.race([
+        ready.promise,
+        compilePromise.then((res) => {
+          throw new Error(`compile exited before descendant readiness: ${res.error ?? res.exitCode}`);
+        }),
+      ]);
       expect(Number.isSafeInteger(descendantPid) && descendantPid > 0).toBe(true);
 
       // Queue a conflicting lock waiter while the timed-out compile still owns the lock.
@@ -304,17 +355,46 @@ describe('native-fixture-compile singleflight precompilation', () => {
     }
   });
 
-  it('cancels a running compiler on withdrawn AbortSignal and fails cleanly without training on failed subtree retirement', async () => {
+  it('cancels queued/running compilers on withdrawn AbortSignal, keeps cancellation authoritative through snapshot, and fails cleanly on failed subtree retirement', async () => {
     const store = mkdtempSync(join(tmpdir(), 'smoo-precompile-cancel-'));
-    const readyFifo = join(store, 'cancel.fifo');
-    expect(spawnSync('mkfifo', [readyFifo]).status).toBe(0);
     const made = await createCpuPool(2, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
     expect(made.ok).toBe(true);
     if (!made.ok) return;
     const inherited = readInheritedCpuPool(made.pool.environment);
     if (inherited === null) throw new Error('expected inherited pool');
     try {
+      // 1) Withdrawing a QUEUED compile removes it immediately without waiting for the lock holder.
+      const blocker = await takeParentCpuTokens(inherited, 1, null, {
+        task: 'blocker',
+        lockIds: ['cargo:queued-cancel'],
+      });
+      expect(blocker.granted).toBe(true);
+      if (!blocker.granted) return;
+      const queuedCancel = new AbortController();
+      const queuedCompile = runMeasuredCompile({
+        label: 'rust-crate:queued-cancel',
+        workload: 'rust-precompile',
+        demandJobs: 2,
+        cwd: store,
+        env: { PATH: process.env.PATH },
+        inherited,
+        lockIds: ['cargo:queued-cancel'],
+        timeoutMs: 30_000,
+        withdrawn: queuedCancel.signal,
+        appendStderr: () => {},
+        readMemoryBytes: async () => 32 * GIB,
+        spawnTarget: () => ({ file: '/bin/sh', args: ['-c', 'true'] }),
+      });
+      queuedCancel.abort();
+      const queuedOutcome = await queuedCompile;
+      expect(queuedOutcome.ok).toBe(false);
+      expect(queuedOutcome.cancelled).toBe(true);
+      blocker.release();
+      await blocker.closed;
+
+      // 2) Withdrawing a RUNNING compile terminates and reaps its TERM-ignoring descendant.
       const cancel = new AbortController();
+      const ready = Promise.withResolvers<number>();
       const compilePromise = runMeasuredCompile({
         label: 'rust-crate:cancel',
         workload: 'rust-precompile',
@@ -331,16 +411,20 @@ describe('native-fixture-compile singleflight precompilation', () => {
         readMemoryBytes: async () => 32 * GIB,
         spawnTarget: () => ({
           file: '/bin/sh',
-          args: [
-            '-c',
-            `trap '' TERM; (trap '' TERM; exec sleep 60) & printf "%s\\n" "$!" > ${JSON.stringify(readyFifo)}; wait`,
-          ],
+          args: ['-c', `trap '' TERM; (trap '' TERM; exec sleep 60) & printf "READY:%s\\n" "$!"; wait`],
+          onStdoutLine: (line) => {
+            if (line.startsWith('READY:')) {
+              ready.resolve(Number(line.slice('READY:'.length).trim()));
+            }
+          },
         }),
       });
-      const fifoHandle = await open(readyFifo, 'r');
-      const pidText = await fifoHandle.readFile('utf8');
-      await fifoHandle.close();
-      const childPid = Number(pidText.trim());
+      const childPid = await Promise.race([
+        ready.promise,
+        compilePromise.then((res) => {
+          throw new Error(`compile exited before readiness: ${res.error ?? res.exitCode}`);
+        }),
+      ]);
       expect(Number.isSafeInteger(childPid) && childPid > 0).toBe(true);
       cancel.abort();
       const cancelled = await compilePromise;
@@ -354,7 +438,34 @@ describe('native-fixture-compile singleflight precompilation', () => {
       }
       expect(alive).toBe(false);
 
-      // Failed owned-subtree retirement MUST fail operationally (ok: false) and NEVER train peakHistory!
+      // 3) Cancellation / grant loss DURING onBeforeRelease snapshot MUST stay authoritative and abort!
+      const snapCancel = new AbortController();
+      let snapshotInvoked = false;
+      const snapRes = await runMeasuredCompile({
+        label: 'rust-crate:snap-cancel',
+        workload: 'rust-precompile',
+        demandJobs: 2,
+        cwd: store,
+        env: { PATH: process.env.PATH },
+        inherited,
+        lockIds: ['cargo:test-snap-cancel'],
+        timeoutMs: 10_000,
+        withdrawn: snapCancel.signal,
+        subtreeOwner: null,
+        appendStderr: () => {},
+        readMemoryBytes: async () => 32 * GIB,
+        spawnTarget: () => ({ file: '/bin/sh', args: ['-c', 'true'] }),
+        onBeforeRelease: async (signal) => {
+          snapshotInvoked = true;
+          snapCancel.abort();
+          expect(signal.aborted).toBe(true);
+        },
+      });
+      expect(snapshotInvoked).toBe(true);
+      expect(snapRes.ok).toBe(false);
+      expect(snapRes.cancelled).toBe(true);
+
+      // 4) Failed owned-subtree retirement MUST fail operationally (ok: false) and NEVER train peakHistory!
       const retireVerdictDir = join(store, 'verdict-retire');
       const retireFail = await runMeasuredCompile({
         label: 'rust-crate:retire-fail',
@@ -388,6 +499,167 @@ describe('native-fixture-compile singleflight precompilation', () => {
       if (recorded.ok) {
         expect(recorded.history).toEqual([]);
       }
+    } finally {
+      await made.pool.close();
+      rmSync(store, { recursive: true, force: true });
+    }
+  });
+
+  it('retires detached compiler descendants BEFORE releasing Cargo locks when the actual executor process receives SIGKILL', async () => {
+    const store = mkdtempSync(join(tmpdir(), 'smoo-sigkill-holder-'));
+    const made = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
+    expect(made.ok).toBe(true);
+    if (!made.ok) return;
+    const inherited = readInheritedCpuPool(made.pool.environment);
+    if (inherited === null) throw new Error('expected inherited pool');
+    const lockId = 'cargo:test-sigkill-retire';
+    const modulePath = fileURLToPath(
+      new URL('../../../dist/executors/bounded-exec/native-fixture-compile.js', import.meta.url),
+    );
+    const poolEnvModulePath = fileURLToPath(
+      new URL('../../../dist/executors/bounded-exec/pool-environment.js', import.meta.url),
+    );
+    try {
+      const driverScript = `
+        import { runMeasuredCompile } from ${JSON.stringify(modulePath)};
+        import { readInheritedCpuPool } from ${JSON.stringify(poolEnvModulePath)};
+        const inherited = readInheritedCpuPool(process.env);
+        await runMeasuredCompile({
+          label: 'killed-holder',
+          workload: 'rust-precompile',
+          demandJobs: 2,
+          cwd: ${JSON.stringify(store)},
+          env: process.env,
+          inherited,
+          lockIds: [${JSON.stringify(lockId)}],
+          timeoutMs: 60_000,
+          subtreeOwner: null,
+          appendStderr: () => {},
+          readMemoryBytes: async () => ${32 * GIB},
+          spawnTarget: () => ({
+            file: '/bin/sh',
+            args: ['-c', "trap '' TERM; (trap '' TERM; exec sleep 60) & printf 'DESC:%s\\\\n' \\"$!\\"; wait"],
+            onStdoutLine: (line) => { if (line.startsWith('DESC:')) process.stdout.write(line + '\\n'); },
+          }),
+        });
+      `;
+      const holderProc = spawn(process.execPath, ['-e', driverScript], {
+        cwd: store,
+        env: { ...process.env, ...made.pool.environment },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      const ready = Promise.withResolvers<number>();
+      let stdoutBuf = '';
+      let stderrBuf = '';
+      holderProc.stdout.setEncoding('utf8');
+      holderProc.stdout.on('data', (chunk: string) => {
+        stdoutBuf += chunk;
+        for (const line of stdoutBuf.split('\n')) {
+          if (line.startsWith('DESC:')) {
+            ready.resolve(Number(line.slice('DESC:'.length).trim()));
+          }
+        }
+      });
+      holderProc.stderr.setEncoding('utf8');
+      holderProc.stderr.on('data', (chunk: string) => {
+        stderrBuf += chunk;
+      });
+      const holderExited = new Promise<void>((done) => holderProc.once('close', () => done()));
+      const descendantPid = await Promise.race([
+        ready.promise,
+        holderExited.then(() => {
+          throw new Error(`holder process exited before spawning descendant: ${stderrBuf}`);
+        }),
+      ]);
+      expect(Number.isSafeInteger(descendantPid) && descendantPid > 0).toBe(true);
+
+      // Queue a conflicting Cargo build on the same lock while holder is alive.
+      let descendantAliveWhenConflictingGranted = true;
+      const conflictingQueued = Promise.withResolvers<void>();
+      const conflictingGrant = holdLease(
+        inherited.socket,
+        { op: 'cpu-pool', version: 2, want: 1, task: 'conflicting-after-sigkill', lockIds: [lockId] },
+        'conflicting-after-sigkill',
+        new CpuLeaseWait(),
+        () => conflictingQueued.resolve(),
+      ).then((grant) => {
+        try {
+          process.kill(descendantPid, 0);
+          descendantAliveWhenConflictingGranted = true;
+        } catch {
+          descendantAliveWhenConflictingGranted = false;
+        }
+        if (grant.granted) grant.release();
+        return grant;
+      });
+
+      // Wait until the pool actor has queued our conflicting waiter (and registered the PGID), then SIGKILL the executor!
+      await conflictingQueued.promise;
+      holderProc.kill('SIGKILL');
+      await holderExited;
+      const next = await conflictingGrant;
+      expect(next.granted).toBe(true);
+      // Detached compiler descendant MUST be dead BEFORE the conflicting Cargo build received the lock!
+      expect(descendantAliveWhenConflictingGranted).toBe(false);
+    } finally {
+      await made.pool.close();
+      rmSync(store, { recursive: true, force: true });
+    }
+  });
+
+  it('persists empty v2 peakHistory after a first rusage-fallback run and never fabricates legacy provenance on reread', async () => {
+    const store = mkdtempSync(join(tmpdir(), 'smoo-fallback-provenance-'));
+    const verdictDir = join(store, 'verdict');
+    const made = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
+    expect(made.ok).toBe(true);
+    if (!made.ok) return;
+    const inherited = readInheritedCpuPool(made.pool.environment);
+    if (inherited === null) throw new Error('expected inherited pool');
+    try {
+      const first = await runMeasuredCompile({
+        label: 'rust-crate:fallback',
+        workload: 'rust-precompile',
+        demandJobs: 4,
+        cwd: store,
+        env: {},
+        inherited,
+        lockIds: ['cargo:test-fallback'],
+        timeoutMs: 30_000,
+        verdictDirectory: verdictDir,
+        appendStderr: () => {},
+        readMemoryBytes: async () => 32 * GIB,
+        spawnTarget: () => ({ file: '/bin/sh', args: ['-c', 'true'] }),
+        runCustom: async () => ({ exitCode: 0, peakBytes: 5 * GIB, peakSource: 'rusage-fallback' }),
+      });
+      expect(first.ok).toBe(true);
+      expect(first.basis).toBe('cold-rust');
+
+      // Disk round-trip MUST NOT synthesize a `tree`/`enforcedJobs: true` entry or legacy flat charge!
+      const reread = await readLastPeak(verdictDir);
+      expect(reread.ok).toBe(true);
+      if (reread.ok) {
+        expect(reread.history).toEqual([]);
+        expect(reread.legacyFlatPeakBytes).toBeNull();
+      }
+
+      // Second run stays on `cold-rust` rather than falsely switching to `single-point` or `legacy-flat`.
+      const second = await runMeasuredCompile({
+        label: 'rust-crate:fallback',
+        workload: 'rust-precompile',
+        demandJobs: 4,
+        cwd: store,
+        env: {},
+        inherited,
+        lockIds: ['cargo:test-fallback'],
+        timeoutMs: 30_000,
+        verdictDirectory: verdictDir,
+        appendStderr: () => {},
+        readMemoryBytes: async () => 32 * GIB,
+        spawnTarget: () => ({ file: '/bin/sh', args: ['-c', 'true'] }),
+        runCustom: async () => ({ exitCode: 0, peakBytes: 5 * GIB, peakSource: 'tree' }),
+      });
+      expect(second.ok).toBe(true);
+      expect(second.basis).toBe('cold-rust');
     } finally {
       await made.pool.close();
       rmSync(store, { recursive: true, force: true });
@@ -458,6 +730,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         buildDirectory: dirsReal.buildDirectory,
         targetDirectory: dirsReal.targetDirectory,
         storeDir: join(realWs, 'store'),
+        compileEnvHash: compileEnvFingerprint({ CARGO_ENCODED_RUSTFLAGS: '-Copt-level=2' }),
         fixtureCommand: 'cmd-a',
       });
       const f2 = runFlightKey({
@@ -466,9 +739,21 @@ describe('native-fixture-compile singleflight precompilation', () => {
         buildDirectory: dirsReal.buildDirectory,
         targetDirectory: dirsReal.targetDirectory,
         storeDir: join(realWs, 'store'),
-        fixtureCommand: 'cmd-b',
+        compileEnvHash: compileEnvFingerprint({ CARGO_ENCODED_RUSTFLAGS: '-Copt-level=3' }),
+        fixtureCommand: 'cmd-a',
       });
       expect(f1).not.toBe(f2);
+      // Dotted TOML keys (`build.target-dir = "..."`) discovered upward from cwd even with external `--manifest-path`!
+      const dottedCwd = join(root, 'dotted-cwd');
+      mkdirSync(join(dottedCwd, '.cargo'), { recursive: true });
+      writeFileSync(join(dottedCwd, '.cargo', 'config.toml'), 'build.target-dir = "dotted-target"\n');
+      const dottedDirs = resolveCargoDirectories(dottedCwd, realWs, {}, { manifestPath: join(realWs, 'Cargo.toml') });
+      expect(dottedDirs.targetDirectory.endsWith('/dotted-target')).toBe(true);
+      // Malformed `.cargo/config.toml` MUST fail closed!
+      const brokenCwd = join(root, 'broken-cwd');
+      mkdirSync(join(brokenCwd, '.cargo'), { recursive: true });
+      writeFileSync(join(brokenCwd, '.cargo', 'config.toml'), '[build\ntarget-dir = "oops"\n');
+      expect(() => resolveCargoDirectories(brokenCwd, realWs, {})).toThrow(/invalid TOML in Cargo config/);
 
       // Corrupt verdict.json fails closed instead of silently dropping history.
       const badVerdictDir = join(root, 'bad-verdict');

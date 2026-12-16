@@ -2,9 +2,12 @@ import { type IOType, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { cp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
-import path, { delimiter, join, relative, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import path, { delimiter, isAbsolute, join, relative, resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { compile_budget } from '@smoothbricks/exec-schedule/pool-kernel';
+import { parse as parseToml } from 'smol-toml';
+import typia from 'typia';
 import { DEADLINE_PATIENCE, describeMembersLeft, killProcessGroup, signalProcessGroup } from '../../process-group.js';
 import { createCpuPool, type FlightOutcome, joinCpuPoolFlight } from './cpu-pool.js';
 import { readRunMemory } from './host-memory.js';
@@ -153,61 +156,97 @@ function bareCargoTriple(target: string): string {
   return match === null ? target : target.slice(0, match.index);
 }
 
+interface CargoConfigBuildTable {
+  readonly 'target-dir'?: string;
+  readonly 'build-dir'?: string;
+}
+
+interface CargoConfigDocument {
+  readonly build?: CargoConfigBuildTable;
+}
+
+const isCargoConfigDocument = typia.createIs<CargoConfigDocument>();
+
+interface BinariesMetadataDoc {
+  readonly 'rust-build-meta'?: {
+    readonly 'target-directory'?: string;
+    readonly 'non-test-binaries'?: Readonly<Record<string, readonly { readonly path?: string }[]>>;
+  };
+  readonly 'rust-binaries'?: Readonly<Record<string, { readonly 'binary-path'?: string }>>;
+}
+
+const isBinariesMetadataDoc = typia.createIs<BinariesMetadataDoc>();
+
 /**
  * Extract `[build] target-dir` and `[build] build-dir` from `.cargo/config.toml` or `.cargo/config`
- * walking upward from `startDir` (bounded by `workspaceRoot`), resolving relative values against
- * the directory containing `.cargo/` (Cargo's exact resolution rule).
+ * walking upward from Cargo's invocation `cwd` to the filesystem root (plus `CARGO_HOME` as Cargo's
+ * lowest-precedence fallback), resolving relative values against the directory containing `.cargo/`.
+ * Fails closed on unreadable or malformed TOML config files (never silently ignoring errors).
  */
 function readCargoConfigDirs(
-  startDir: string,
-  workspaceRoot: string,
+  cwd: string,
+  env: Readonly<NodeJS.ProcessEnv>,
 ): { readonly targetDir: string | null; readonly buildDir: string | null } {
-  const stopAt = canonicalizePath(workspaceRoot);
-  let cur = canonicalizePath(startDir);
+  let cur = canonicalizePath(cwd);
   let targetDir: string | null = null;
   let buildDir: string | null = null;
-  for (;;) {
-    for (const candidate of [join(cur, '.cargo', 'config.toml'), join(cur, '.cargo', 'config')]) {
+  const visitedDirs = new Set<string>();
+
+  const inspectConfigDir = (configDir: string, resolveBase: string): void => {
+    const canonConfigDir = canonicalizePath(configDir);
+    if (visitedDirs.has(canonConfigDir)) return;
+    visitedDirs.add(canonConfigDir);
+    for (const filename of ['config.toml', 'config'] as const) {
+      const candidate = join(configDir, filename);
       if (!existsSync(candidate)) continue;
+      let text: string;
       try {
-        const text = readFileSync(candidate, 'utf8');
-        let inBuild = false;
-        for (const rawLine of text.split(/\r?\n/)) {
-          const line = rawLine.replace(/#.*$/, '').trim();
-          if (line.length === 0) continue;
-          const section = /^\[([^\]]+)\]$/.exec(line);
-          if (section !== null) {
-            inBuild = section[1]?.trim() === 'build';
-            continue;
-          }
-          if (!inBuild) continue;
-          if (targetDir === null) {
-            const m = /^target-dir\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(line);
-            const raw = m?.[1] ?? m?.[2];
-            if (raw !== undefined && raw.trim() !== '') {
-              targetDir = resolve(cur, raw.trim());
-            }
-          }
-          if (buildDir === null) {
-            const m = /^build-dir\s*=\s*(?:"([^"]+)"|'([^']+)')/.exec(line);
-            const raw = m?.[1] ?? m?.[2];
-            if (raw !== undefined && raw.trim() !== '') {
-              buildDir = resolve(cur, raw.trim());
-            }
-          }
+        text = readFileSync(candidate, 'utf8');
+      } catch (error) {
+        throw new Error(
+          `cannot read Cargo config ${candidate}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      let parsed: unknown;
+      try {
+        parsed = parseToml(text);
+      } catch (error) {
+        throw new Error(
+          `invalid TOML in Cargo config ${candidate}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (!isCargoConfigDocument(parsed)) {
+        throw new Error(`malformed [build] table in Cargo config ${candidate}`);
+      }
+      const build = parsed.build;
+      if (build !== undefined) {
+        if (targetDir === null && build['target-dir'] !== undefined && build['target-dir'].trim() !== '') {
+          targetDir = resolve(resolveBase, build['target-dir'].trim());
         }
-      } catch {
-        // Ignore unreadable config file and keep walking.
+        if (buildDir === null && build['build-dir'] !== undefined && build['build-dir'].trim() !== '') {
+          buildDir = resolve(resolveBase, build['build-dir'].trim());
+        }
       }
-      if (targetDir !== null && buildDir !== null) {
-        return { targetDir, buildDir };
-      }
+      // Cargo prefers `.cargo/config.toml` over `.cargo/config` in the same directory.
+      break;
     }
-    if (cur === stopAt) break;
+  };
+
+  for (;;) {
+    inspectConfigDir(join(cur, '.cargo'), cur);
+    if (targetDir !== null && buildDir !== null) {
+      return { targetDir, buildDir };
+    }
     const parent = path.dirname(cur);
     if (parent === cur) break;
     cur = parent;
   }
+
+  const cargoHome =
+    env.CARGO_HOME !== undefined && env.CARGO_HOME.trim() !== ''
+      ? resolve(cwd, env.CARGO_HOME.trim())
+      : join(homedir(), '.cargo');
+  inspectConfigDir(cargoHome, cargoHome);
   return { targetDir, buildDir };
 }
 
@@ -221,8 +260,9 @@ export interface CargoLockSpec {
 
 /**
  * Derive canonical Cargo lock IDs from resolved `(build_directory, target_directory, profile_dir,
- * host/target layout)`. The pool enforces mutual exclusion on these canonical IDs at 0 CPU / 0 RAM
- * for blocked waiters without ever opening Cargo's real `.cargo-build-lock` file.
+ * host/target layout)`. Always emits BOTH build-directory and target-directory locks so callers
+ * sharing a target root with different build roots still serialize cleanly. The pool enforces
+ * mutual exclusion on these canonical IDs at 0 CPU / 0 RAM without opening Cargo's own lockfile.
  */
 export function deriveCargoLockIds(spec: CargoLockSpec): readonly string[] {
   const buildDir = canonicalizePath(spec.buildDirectory);
@@ -235,9 +275,7 @@ export function deriveCargoLockIds(spec: CargoLockSpec): readonly string[] {
     locks.add(`cargo-build:${buildDir}:${profile}`);
   }
   locks.add(`cargo-layout:${buildDir}:${layout}:${profile}`);
-  if (targetDir !== buildDir) {
-    locks.add(`cargo-target:${targetDir}:${layout}:${profile}`);
-  }
+  locks.add(`cargo-target:${targetDir}:${layout}:${profile}`);
   return [...locks].sort();
 }
 
@@ -250,13 +288,16 @@ export function findCargoWorkspaceRoot(startDir: string, workspaceRoot: string):
     const manifest = join(cur, 'Cargo.toml');
     if (existsSync(manifest)) {
       foundManifestDir ??= cur;
+      let text: string;
       try {
-        const text = readFileSync(manifest, 'utf8');
-        if (/^\s*\[workspace\]/m.test(text)) {
-          return cur;
-        }
-      } catch {
-        // Ignore unreadable Cargo.toml and keep walking.
+        text = readFileSync(manifest, 'utf8');
+      } catch (error) {
+        throw new Error(
+          `cannot read Cargo manifest ${manifest}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      if (/^\s*\[workspace\]/m.test(text)) {
+        return cur;
       }
     }
     if (cur === stopAt) break;
@@ -275,8 +316,8 @@ export interface CargoDirectoryOverrides {
 /**
  * Resolve Cargo's effective `(buildDirectory, targetDirectory, cargoRoot)` honoring CLI overrides
  * (`--manifest-path`, `--target-dir`), environment overrides (`CARGO_TARGET_DIR`,
- * `CARGO_BUILD_BUILD_DIR`), `.cargo/config.toml` (`[build] target-dir` / `build-dir`), and
- * enclosing Cargo workspace layout without spawning Cargo.
+ * `CARGO_BUILD_BUILD_DIR`), `.cargo/config.toml` walked upward from `cwd` (`[build] target-dir` /
+ * `build-dir`), and enclosing Cargo workspace layout without spawning Cargo.
  */
 export function resolveCargoDirectories(
   cwd: string,
@@ -284,12 +325,13 @@ export function resolveCargoDirectories(
   env: Readonly<NodeJS.ProcessEnv>,
   overrides?: CargoDirectoryOverrides,
 ): { readonly buildDirectory: string; readonly targetDirectory: string; readonly cargoRoot: string } {
-  const startDir =
+  const manifestStartDir =
     overrides?.manifestPath !== undefined && overrides.manifestPath !== null && overrides.manifestPath.trim() !== ''
       ? path.dirname(resolve(cwd, overrides.manifestPath))
       : cwd;
-  const cargoRoot = findCargoWorkspaceRoot(startDir, workspaceRoot);
-  const configDirs = readCargoConfigDirs(startDir, workspaceRoot);
+  const cargoRoot = findCargoWorkspaceRoot(manifestStartDir, workspaceRoot);
+  // Cargo discovers `.cargo/config.toml` walking upward from the invocation `cwd`, NOT the manifest dir.
+  const configDirs = readCargoConfigDirs(cwd, env);
   const rawTargetDir =
     overrides?.targetDir !== undefined && overrides.targetDir !== null && overrides.targetDir.trim() !== ''
       ? resolve(cwd, overrides.targetDir)
@@ -372,6 +414,81 @@ export interface RunFlightIdentity {
   readonly storeDir: string;
   readonly fixtureCommand: string;
   readonly cargoExecutable?: string | undefined;
+  readonly compileEnvHash?: string | undefined;
+}
+
+const COMPILE_ENV_EXACT = new Set([
+  'RUSTFLAGS',
+  'CARGO_ENCODED_RUSTFLAGS',
+  'RUSTDOCFLAGS',
+  'CARGO_ENCODED_RUSTDOCFLAGS',
+  'RUSTC',
+  'RUSTC_WRAPPER',
+  'RUSTC_WORKSPACE_WRAPPER',
+  'RUSTUP_TOOLCHAIN',
+  'RUSTUP_HOME',
+  'CARGO',
+  'CARGO_HOME',
+  'CARGO_TARGET_DIR',
+  'CARGO_BUILD_BUILD_DIR',
+  'CARGO_BUILD_TARGET',
+  'MACOSX_DEPLOYMENT_TARGET',
+  'IPHONEOS_DEPLOYMENT_TARGET',
+  'SDKROOT',
+  'CC',
+  'CXX',
+  'AR',
+  'LD',
+  'RANLIB',
+  'CFLAGS',
+  'CXXFLAGS',
+  'CPPFLAGS',
+  'LDFLAGS',
+  'PKG_CONFIG',
+  'PKG_CONFIG_PATH',
+  'PKG_CONFIG_SYSROOT_DIR',
+  'PKG_CONFIG_ALLOW_CROSS',
+  'OPENSSL_DIR',
+  'OPENSSL_STATIC',
+  'COWSHED_CARGO_ROUTE',
+  'MBX_TARGET_VIEWS',
+  'MBX_TARGET_ROOT',
+  'MBX_DISABLE',
+  'MBX_CACHE_DIR',
+]);
+
+const COMPILE_ENV_PREFIXES = [
+  'CARGO_BUILD_',
+  'CARGO_TARGET_',
+  'CARGO_PROFILE_',
+  'CARGO_CFG_',
+  'CARGO_FEATURE_',
+  'CARGO_UNSTABLE_',
+  'CC_',
+  'CXX_',
+  'AR_',
+  'CFLAGS_',
+  'CXXFLAGS_',
+  'PKG_CONFIG_',
+] as const;
+
+const COMPILE_ENV_IGNORED = new Set(['CARGO_BUILD_JOBS', 'CARGO_MAKEFLAGS', 'MAKEFLAGS']);
+
+/** Deterministic digest of every compile-affecting environment variable so flights never coalesce across differing build flags or toolchains. */
+export function compileEnvFingerprint(env: Readonly<NodeJS.ProcessEnv>): string {
+  const entries: [string, string][] = [];
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined || COMPILE_ENV_IGNORED.has(key)) continue;
+    if (COMPILE_ENV_EXACT.has(key) || COMPILE_ENV_PREFIXES.some((prefix) => key.startsWith(prefix))) {
+      entries.push([key, value]);
+    }
+  }
+  entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const hash = createHash('sha256').update('compile-env-v1\0');
+  for (const [key, value] of entries) {
+    hash.update(key).update('=').update(value).update('\0');
+  }
+  return hash.digest('hex').slice(0, 24);
 }
 
 /** Resolve the first executable `cargo` on `env.PATH` (or `env.CARGO`) so wrapped/overlaid toolchains get distinct flights. */
@@ -399,12 +516,12 @@ function resolveCargoExecutable(cwd: string, env: Readonly<NodeJS.ProcessEnv>): 
 
 /**
  * Exact run-local singleflight work identity — separate from the reusable cross-run `costKey` —
- * binding resolved directories, `cwd`, `storeDir`, resolved `cargo` binary, and exact
- * `fixtureCommand` so two distinct compilations in the same run never coalesce onto the wrong flight.
+ * binding resolved directories, `cwd`, `storeDir`, resolved `cargo` binary, compile-affecting
+ * environment variables, and exact `fixtureCommand` so two distinct compilations never coalesce.
  */
 export function runFlightKey(identity: RunFlightIdentity): string {
   const hash = createHash('sha256')
-    .update('flight-v3\0')
+    .update('flight-v4\0')
     .update(identity.costKey)
     .update('\0')
     .update(canonicalizePath(identity.cwd))
@@ -416,6 +533,8 @@ export function runFlightKey(identity: RunFlightIdentity): string {
     .update(canonicalizePath(identity.storeDir))
     .update('\0')
     .update(identity.cargoExecutable ?? '')
+    .update('\0')
+    .update(identity.compileEnvHash ?? '')
     .update('\0')
     .update(identity.fixtureCommand)
     .digest('hex')
@@ -540,9 +659,10 @@ export interface RunMeasuredCompileOptions {
   /**
    * Optional hook invoked ONLY on a clean successful compile while the Cargo lock grant is still
    * held (e.g. `cargo-zigbuild` snapshotting its artifact + dep-info before another Cargo build can
-   * overwrite the shared target directory).
+   * overwrite the shared target directory). Receives the live cancellation `AbortSignal` which stays
+   * active until snapshot completion.
    */
-  readonly onBeforeRelease?: () => Promise<void>;
+  readonly onBeforeRelease?: (signal: AbortSignal) => Promise<void>;
   /** Optional override for tests (replaces child process execution). */
   readonly runCustom?: (env: NodeJS.ProcessEnv) => Promise<{
     readonly exitCode: number;
@@ -586,6 +706,7 @@ async function runWithWaiterAndSubtree(
   owner: SubtreeOwner | null,
   appendStderr: (chunk: string) => void,
   cancelSignal?: AbortSignal,
+  onSpawnedPgid?: (pgid: number) => Promise<void>,
 ): Promise<{
   readonly exitCode: number;
   readonly signal: NodeJS.Signals | null;
@@ -637,6 +758,13 @@ async function runWithWaiterAndSubtree(
     detached: process.platform !== 'win32',
     stdio,
   });
+
+  // Register the detached child process group with the parent cpu-pool immediately so an unexpected
+  // SIGKILL of this process retires the compiler tree before the pool releases Cargo locks.
+  const registeredPgid =
+    child.pid !== undefined && process.platform !== 'win32' && onSpawnedPgid !== undefined
+      ? onSpawnedPgid(child.pid).catch(() => {})
+      : null;
 
   const handleStream = owner !== null ? child.stdio.at(HANDLE_FD) : null;
   const admissionPromise =
@@ -771,6 +899,9 @@ async function runWithWaiterAndSubtree(
   const status = await exited;
   clearTimeout(timeoutHandle);
   cancelSignal?.removeEventListener('abort', onCancel);
+  if (registeredPgid !== null) {
+    await registeredPgid;
+  }
   if (termination !== null) {
     await termination;
   }
@@ -919,9 +1050,29 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
     alone: false,
     task: options.label,
     gated: false,
+    withdrawn: options.withdrawn,
   });
   for (const said of parent.said) options.appendStderr(said);
   const queueWaitMs = Date.now() - askedAt;
+
+  if (options.withdrawn?.aborted === true) {
+    parent.grant?.release();
+    return {
+      ok: false,
+      exitCode: 130,
+      signal: 'SIGTERM',
+      timedOut: false,
+      cancelled: true,
+      error: 'compile cancelled while waiting for cpu-pool grant',
+      grantedTokens: null,
+      wantJobs: estimate.wantJobs,
+      queueWaitMs,
+      compileMs: 0,
+      peakBytes: null,
+      peakSource: null,
+      basis: estimate.basis,
+    };
+  }
 
   if (parent.refusal !== null) {
     return {
@@ -1039,6 +1190,11 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
         owner,
         options.appendStderr,
         cancelController.signal,
+        grant?.registerPgid
+          ? async (pgid) => {
+              await grant.registerPgid?.(pgid);
+            }
+          : undefined,
       );
       exitCode = ran.exitCode;
       signal = ran.signal;
@@ -1054,7 +1210,11 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
       }
     }
 
-    // Run `onBeforeRelease` (e.g. private artifact + dep-info snapshot) ONLY on clean success while still holding the Cargo lock!
+    // Run `onBeforeRelease` (e.g. private artifact + dep-info snapshot) ONLY on clean success while
+    // still holding the Cargo lock AND keeping cancellation / grant-loss authoritative throughout!
+    if (cancelController.signal.aborted) {
+      cancelled = true;
+    }
     if (
       options.onBeforeRelease !== undefined &&
       !timedOut &&
@@ -1064,9 +1224,12 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
       exitCode === 0
     ) {
       try {
-        await options.onBeforeRelease();
+        await options.onBeforeRelease(cancelController.signal);
       } catch (error) {
         beforeReleaseError = error instanceof Error ? error.message : String(error);
+      }
+      if (cancelController.signal.aborted) {
+        cancelled = true;
       }
     }
   } finally {
@@ -1122,7 +1285,9 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
       verdict,
       ...(grantedJobs !== null ? { cpu: { tokens: grantedJobs, want: estimate.wantJobs, waitedMs: queueWaitMs } } : {}),
       peakBytes,
-      ...(nextHistory.length > 0 ? { peakHistory: nextHistory } : {}),
+      // Always persist explicit `peakHistory` (including `[]`) so a first `rusage-fallback` run is
+      // never misclassified as a legacy v1 record on the next read.
+      peakHistory: nextHistory,
     });
   }
 
@@ -1185,14 +1350,83 @@ export interface PrecompileNativeTestOptions {
 }
 
 export type PrecompileOutcome =
-  | { readonly kind: 'cached'; readonly fixtureArtifactsDir: string | null }
-  | { readonly kind: 'compiled'; readonly peakBytes: number | null; readonly fixtureArtifactsDir: string | null }
-  | { readonly kind: 'waited'; readonly fixtureArtifactsDir: string | null }
+  | { readonly kind: 'cached'; readonly fixtureArtifactsDir: string }
+  | { readonly kind: 'compiled'; readonly peakBytes: number | null; readonly fixtureArtifactsDir: string }
+  | { readonly kind: 'waited'; readonly fixtureArtifactsDir: string }
   | { readonly kind: 'absent'; readonly reason: string }
   | { readonly kind: 'failed'; readonly exitCode: number; readonly error: string; readonly timedOut?: boolean };
 
-function hasReusableFixtureArtifacts(dir: string): boolean {
-  return existsSync(join(dir, 'binaries-metadata.json')) && existsSync(join(dir, 'cargo-metadata.json'));
+/**
+ * Validate that a precompile flight produced a complete, reusable artifact bundle (non-empty
+ * `cargo-metadata.json` + `binaries-metadata.json` and every promoted/test binary referenced by
+ * `binaries-metadata.json` present on disk). Never allows a flight to claim success with missing
+ * artifacts and silently fall back to running Cargo under a test-sized grant.
+ */
+function validateReusableFixtureArtifacts(
+  dir: string,
+): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
+  const cargoMetaPath = join(dir, 'cargo-metadata.json');
+  const binariesMetaPath = join(dir, 'binaries-metadata.json');
+  if (!existsSync(cargoMetaPath)) {
+    return { ok: false, reason: `precompile flight produced no cargo-metadata.json in ${dir}` };
+  }
+  if (!existsSync(binariesMetaPath)) {
+    return { ok: false, reason: `precompile flight produced no binaries-metadata.json in ${dir}` };
+  }
+  try {
+    const cargoRaw = readFileSync(cargoMetaPath, 'utf8').trim();
+    if (cargoRaw.length === 0) {
+      return { ok: false, reason: `precompile flight wrote empty cargo-metadata.json in ${dir}` };
+    }
+    JSON.parse(cargoRaw);
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `precompile flight wrote invalid cargo-metadata.json in ${dir}: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  let parsedBinaries: unknown;
+  try {
+    const binRaw = readFileSync(binariesMetaPath, 'utf8').trim();
+    if (binRaw.length === 0) {
+      return { ok: false, reason: `precompile flight wrote empty binaries-metadata.json in ${dir}` };
+    }
+    parsedBinaries = JSON.parse(binRaw);
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `precompile flight wrote invalid binaries-metadata.json in ${dir}: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  if (!isBinariesMetadataDoc(parsedBinaries)) {
+    return { ok: false, reason: `precompile flight wrote malformed binaries-metadata.json in ${dir}` };
+  }
+  if (existsSync(join(dir, 'layout.toml')) && !existsSync(join(dir, 'final'))) {
+    return { ok: false, reason: `precompile flight wrote layout.toml without final/ exports in ${dir}` };
+  }
+  const targetDir = parsedBinaries['rust-build-meta']?.['target-directory'];
+  const nonTest = parsedBinaries['rust-build-meta']?.['non-test-binaries'];
+  if (targetDir !== undefined && nonTest !== undefined) {
+    for (const entries of Object.values(nonTest)) {
+      for (const entry of entries) {
+        if (entry.path === undefined || entry.path.length === 0) continue;
+        const binPath = isAbsolute(entry.path) ? entry.path : join(targetDir, entry.path);
+        if (!existsSync(binPath)) {
+          return { ok: false, reason: `precompile flight missing promoted binary ${binPath}` };
+        }
+      }
+    }
+  }
+  const rustBinaries = parsedBinaries['rust-binaries'];
+  if (rustBinaries !== undefined) {
+    for (const entry of Object.values(rustBinaries)) {
+      const binPath = entry['binary-path'];
+      if (binPath !== undefined && binPath.length > 0 && !existsSync(binPath)) {
+        return { ok: false, reason: `precompile flight missing test binary ${binPath}` };
+      }
+    }
+  }
+  return { ok: true };
 }
 
 /**
@@ -1203,19 +1437,29 @@ function hasReusableFixtureArtifacts(dir: string): boolean {
  *   zero lock polling, zero PID lockfiles, zero success-only `done` stamps.
  * - Waiting followers hold 0 CPU tokens and 0 memory and receive the terminal result immediately
  *   over the socket on leader completion, failure, or leader death.
- * - Run-local `flightKey` (binding resolved directories, `cwd`, `storeDir`, and exact `fixtureCommand`)
- *   is kept distinct from the cross-run `costKey` (`stableCompileCostKey`).
+ * - Run-local `flightKey` (binding resolved directories, `cwd`, `storeDir`, resolved `cargo`,
+ *   compile-affecting environment variables, and exact `fixtureCommand`) is kept distinct from the
+ *   cross-run `costKey` (`stableCompileCostKey`).
  * - Compiled fixture artifacts (including private promoted executables under `<flightDir>/final`)
- *   are stored inside the run's `cpu-pool` directory so every sibling reuses them directly without
- *   re-invoking Cargo under its test grant, and removed automatically when the run's pool closes.
+ *   are validated before completing the flight and materialized into each consumer's own private
+ *   `BOUNDED_EXEC_FIXTURE_DIR`, so no consumer ever runs Cargo under a test-sized grant.
  */
 export async function precompileNativeTestOnce(options: PrecompileNativeTestOptions): Promise<PrecompileOutcome> {
   const workspaceRoot = options.workspaceRoot ?? options.cwd;
   const layout = parseCargoBuildLayout(options.cargoArgs);
-  const dirs = resolveCargoDirectories(options.cwd, workspaceRoot, options.env, {
-    manifestPath: layout.manifestPath,
-    targetDir: layout.targetDir,
-  });
+  let dirs: ReturnType<typeof resolveCargoDirectories>;
+  try {
+    dirs = resolveCargoDirectories(options.cwd, workspaceRoot, options.env, {
+      manifestPath: layout.manifestPath,
+      targetDir: layout.targetDir,
+    });
+  } catch (error) {
+    return {
+      kind: 'failed',
+      exitCode: 1,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
   const toolchain = toolchainIdentityFromEnv(options.env);
   const costKey = stableCompileCostKey({
     workspaceRoot,
@@ -1232,6 +1476,7 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
     targetDirectory: dirs.targetDirectory,
     storeDir: options.storeDir,
     cargoExecutable: resolveCargoExecutable(options.cwd, options.env),
+    compileEnvHash: compileEnvFingerprint(options.env),
     fixtureCommand: options.fixtureCommand,
   });
   const flightDir = join(path.dirname(options.inherited.socket), 'flights', flightKey.replace(/[^a-zA-Z0-9_-]/g, '_'));
@@ -1247,10 +1492,13 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
   }
   if (joined.kind === 'result') {
     if (joined.outcome.status === 'succeeded') {
-      const artifacts = hasReusableFixtureArtifacts(flightDir) ? flightDir : null;
+      const validated = validateReusableFixtureArtifacts(flightDir);
+      if (!validated.ok) {
+        return { kind: 'failed', exitCode: 1, error: validated.reason };
+      }
       return joined.waited
-        ? { kind: 'waited', fixtureArtifactsDir: artifacts }
-        : { kind: 'cached', fixtureArtifactsDir: artifacts };
+        ? { kind: 'waited', fixtureArtifactsDir: flightDir }
+        : { kind: 'cached', fixtureArtifactsDir: flightDir };
     }
     return { kind: 'failed', exitCode: joined.outcome.exitCode, error: joined.outcome.error };
   }
@@ -1329,13 +1577,16 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
 
     compiledPeakBytes = result.peakBytes;
     timedOut = result.timedOut;
-    terminal = result.ok
-      ? { status: 'succeeded' }
-      : {
-          status: 'failed',
-          exitCode: result.exitCode,
-          error: result.error ?? `precompile exited with status ${result.exitCode}`,
-        };
+    if (result.ok) {
+      const validated = validateReusableFixtureArtifacts(flightDir);
+      terminal = validated.ok ? { status: 'succeeded' } : { status: 'failed', exitCode: 1, error: validated.reason };
+    } else {
+      terminal = {
+        status: 'failed',
+        exitCode: result.exitCode,
+        error: result.error ?? `precompile exited with status ${result.exitCode}`,
+      };
+    }
   } catch (error) {
     terminal = {
       status: 'failed',
@@ -1361,8 +1612,11 @@ export async function precompileNativeTestOnce(options: PrecompileNativeTestOpti
   }
 
   if (terminal.status === 'succeeded') {
-    const artifacts = hasReusableFixtureArtifacts(flightDir) ? flightDir : null;
-    return { kind: 'compiled', peakBytes: compiledPeakBytes, fixtureArtifactsDir: artifacts };
+    const validated = validateReusableFixtureArtifacts(flightDir);
+    if (!validated.ok) {
+      return { kind: 'failed', exitCode: 1, error: validated.reason, timedOut };
+    }
+    return { kind: 'compiled', peakBytes: compiledPeakBytes, fixtureArtifactsDir: flightDir };
   }
   return { kind: 'failed', exitCode: terminal.exitCode, error: terminal.error, timedOut };
 }

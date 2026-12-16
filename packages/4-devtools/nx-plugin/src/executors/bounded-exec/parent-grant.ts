@@ -35,6 +35,8 @@ export interface Ask {
   readonly task: string | undefined;
   /** Its cases each ask the pool for a token of their own (case-gate.ts). */
   readonly gated: boolean;
+  /** Optional abort signal to withdraw a queued wait cleanly on caller cancellation. */
+  readonly withdrawn?: AbortSignal | undefined;
 }
 
 /**
@@ -53,6 +55,7 @@ export async function askParentPool(inherited: InheritedCpuPool | null, ask: Ask
     alone: ask.alone ? true : undefined,
     task: ask.task,
     gated: ask.gated ? true : undefined,
+    withdrawn: ask.withdrawn,
   });
   if (answer.granted) {
     return { grant: answer, refusal: null, wait: undefined, said: [] };

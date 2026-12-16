@@ -5,6 +5,7 @@ import { connect, createServer, type Server, Socket } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import typia from 'typia';
+import { DEADLINE_PATIENCE, killProcessGroup, signalProcessGroup } from '../../process-group.js';
 import { ownedSocketDirectory } from '../../testing.js';
 import type { CaseCore } from './case-gate.js';
 import { holdLease, type Unleased } from './gateway-lease.js';
@@ -138,6 +139,13 @@ interface CompleteFlightRequest {
   error?: string & typia.tags.MaxLength<1024>;
 }
 
+/** Follow-up message on a `holding` socket registering a detached child process group owned by this grant. */
+interface RegisterPgidRequest {
+  op: 'register-pgid';
+  version: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
+  pgid: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
+}
+
 /** Terminal result of a run-scoped singleflight compile, retained until the pool closes. */
 export type FlightOutcome =
   { readonly status: 'succeeded' } | { readonly status: 'failed'; readonly exitCode: number; readonly error: string };
@@ -152,6 +160,7 @@ type CpuPoolReply =
   | CpuLeaseProgress
   | CpuLeaseQueued
   | { ok: true; lease: 'granted'; tokens: number; oversized?: Oversized; charged?: number }
+  | { ok: true; registered: number }
   | { ok: true; flight: 'leader'; server: number }
   | { ok: true; flight: 'follower'; server: number }
   | { ok: true; flight: 'recorded' }
@@ -162,6 +171,7 @@ type CpuPoolReply =
 const isCpuPoolRequest = typia.createEquals<CpuPoolRequest>();
 const isJoinFlightRequest = typia.createEquals<JoinFlightRequest>();
 const isCompleteFlightRequest = typia.createEquals<CompleteFlightRequest>();
+const isRegisterPgidRequest = typia.createEquals<RegisterPgidRequest>();
 const isFlightReply = typia.createEquals<
   | CpuLeaseProgress
   | { ok: true; flight: 'leader'; server: number }
@@ -206,6 +216,7 @@ type Phase =
       readonly starved: boolean;
       readonly lend: boolean;
       readonly lockIds: readonly string[];
+      readonly ownedPgids: Set<number>;
     }
   | { readonly kind: 'flight-leader'; readonly flightKey: string }
   | { readonly kind: 'flight-follower'; readonly flightKey: string }
@@ -250,6 +261,8 @@ export type TokenGrant =
       oversized: Oversized | null;
       release: () => void;
       closed: Promise<void>;
+      /** Register a detached child process group so unexpected holder death retires it before releasing locks. */
+      registerPgid?: (pgid: number) => Promise<boolean>;
     }
   | Unleased;
 
@@ -269,6 +282,8 @@ export interface AskContext {
   readonly alone?: boolean | undefined;
   /** Its cases each ask the pool for a token of their own. */
   readonly gated?: boolean | undefined;
+  /** Aborts a queued wait cleanly when the caller cancels before admission. */
+  readonly withdrawn?: AbortSignal | undefined;
 }
 
 function toWireMemory(
@@ -331,7 +346,7 @@ export async function takeParentCpuTokens(
   memory: MemoryModel | number | null,
   context: AskContext = {},
 ): Promise<TokenGrant> {
-  const { parallelism, floorBytes, lockIds, task, alone, gated } = context;
+  const { parallelism, floorBytes, lockIds, task, alone, gated, withdrawn } = context;
   if (!Number.isSafeInteger(want) || want < 1) {
     throw new RangeError(`a child asks its parent pool for a positive count, not ${want} (pool ${parent.tokens})`);
   }
@@ -362,7 +377,14 @@ export async function takeParentCpuTokens(
     ...(alone === true ? { alone: true } : {}),
     ...(gated === true ? { gated: true } : {}),
   };
-  const lease = await holdLease(parent.socket, { ...request }, 'the parent CPU pool', new CpuLeaseWait());
+  const lease = await holdLease(
+    parent.socket,
+    { ...request },
+    'the parent CPU pool',
+    new CpuLeaseWait(),
+    undefined,
+    withdrawn,
+  );
   if (!lease.granted) {
     return lease;
   }
@@ -398,6 +420,19 @@ export async function takeParentCpuTokens(
     oversized: oversized ?? null,
     release: lease.release,
     closed: lease.closed,
+    ...(lease.sendControl !== undefined
+      ? {
+          registerPgid: (pgid: number): Promise<boolean> => {
+            if (!Number.isSafeInteger(pgid) || pgid < 1) return Promise.resolve(false);
+            const payload: RegisterPgidRequest = {
+              op: 'register-pgid',
+              version: CPU_POOL_PROTOCOL_VERSION,
+              pgid,
+            };
+            return lease.sendControl?.(`${JSON.stringify(payload)}\n`) ?? Promise.resolve(false);
+          },
+        }
+      : {}),
   };
 }
 
@@ -993,6 +1028,42 @@ export async function createCpuPool(
   const failures: string[] = [];
   const queue: Waiter[] = [];
   const children = new Set<Socket>();
+  const pendingRetirements = new Set<Promise<void>>();
+  const isProcessGroupAlive = (pgid: number): boolean => {
+    if (process.platform === 'win32') return false;
+    try {
+      process.kill(-pgid, 0);
+      return true;
+    } catch (error) {
+      return error instanceof Error && 'code' in error && error.code === 'EPERM';
+    }
+  };
+  const releaseHoldingPhase = (phase: Extract<Phase, { kind: 'holding' }>): void => {
+    // Release-once accounting via the Bend2-proven `release_holder` kernel.
+    const released = releaseHeldGrant(phase.id, 0, heldMemory, heldGrants);
+    if (released.released) {
+      heldGrants = [...released.holders];
+      heldMemory = released.held;
+      if (phase.slot) slotLent = false;
+      holders -= 1;
+      heldTokens -= phase.tokens;
+      if (phase.starved) starvedHolders -= 1;
+      for (const lock of phase.lockIds) {
+        heldLocks.delete(lock);
+      }
+      if (phase.alone) aloneHolder = false;
+      if (phase.oversized) oversizedHolder = false;
+      if (!closing && !phase.lend && lending.settleMs > 0) {
+        clearTimeout(settle);
+        settle = setTimeout(() => {
+          settle = undefined;
+          drain(0);
+        }, lending.settleMs);
+        settle.unref();
+      }
+      if (!closing) returnTokens(phase.bytes);
+    }
+  };
   let progress = 0;
   const heartbeat = setInterval(() => {
     progress += 1;
@@ -1155,6 +1226,7 @@ export async function createCpuPool(
         starved,
         lend: request.lend === true,
         lockIds: request.lockIds,
+        ownedPgids: new Set<number>(),
       };
       request.child.socket.write(
         frame(
@@ -1231,30 +1303,29 @@ export async function createCpuPool(
           break;
         }
         case 'holding': {
-          // Release-once accounting via the Bend2-proven `release_holder` kernel.
-          const released = releaseHeldGrant(phase.id, 0, heldMemory, heldGrants);
-          if (released.released) {
-            heldGrants = [...released.holders];
-            heldMemory = released.held;
-            if (phase.slot) slotLent = false;
-            holders -= 1;
-            heldTokens -= phase.tokens;
-            if (phase.starved) starvedHolders -= 1;
-            for (const lock of phase.lockIds) {
-              heldLocks.delete(lock);
-            }
-            if (phase.alone) aloneHolder = false;
-            if (phase.oversized) oversizedHolder = false;
-            if (!closing && !phase.lend && lending.settleMs > 0) {
-              clearTimeout(settle);
-              settle = setTimeout(() => {
-                settle = undefined;
-                drain(0);
-              }, lending.settleMs);
-              settle.unref();
-            }
-            if (!closing) returnTokens(phase.bytes);
+          const livePgids =
+            process.platform === 'win32' ? [] : [...phase.ownedPgids].filter((pgid) => isProcessGroupAlive(pgid));
+          if (livePgids.length > 0) {
+            // Unexpected holder death (e.g. SIGKILL) while detached compiler children are still running:
+            // keep locks, tokens, and memory held until every registered process group is retired!
+            const retiring = (async (): Promise<void> => {
+              for (const pgid of livePgids) {
+                try {
+                  await killProcessGroup(pgid, DEADLINE_PATIENCE, (group) => {
+                    signalProcessGroup(group, 'SIGKILL');
+                  });
+                } catch {
+                  // Process group already vanished or unreachable.
+                }
+              }
+              releaseHoldingPhase(phase);
+              if (!closing) drain(0);
+            })();
+            pendingRetirements.add(retiring);
+            void retiring.finally(() => pendingRetirements.delete(retiring));
+            return;
           }
+          releaseHoldingPhase(phase);
           break;
         }
         case 'flight-leader': {
@@ -1285,7 +1356,7 @@ export async function createCpuPool(
     };
     socket.on('data', (chunk: Buffer) => {
       if (child.phase.kind === 'done') return;
-      if (child.phase.kind !== 'reading' && child.phase.kind !== 'flight-leader') {
+      if (child.phase.kind !== 'reading' && child.phase.kind !== 'flight-leader' && child.phase.kind !== 'holding') {
         socket.destroy();
         return;
       }
@@ -1315,6 +1386,18 @@ export async function createCpuPool(
       } catch (error) {
         if (!(error instanceof SyntaxError)) throw error;
         parsed = undefined;
+      }
+
+      // Follow-up control frame on an active `holding` grant: only `register-pgid` is allowed; any
+      // other second request destroys the connection and returns its tokens (cpu-pool contract).
+      if (child.phase.kind === 'holding') {
+        if (!isRegisterPgidRequest(parsed) || parsed.version !== CPU_POOL_PROTOCOL_VERSION) {
+          socket.destroy();
+          return;
+        }
+        child.phase.ownedPgids.add(parsed.pgid);
+        socket.write(frame({ ok: true, registered: parsed.pgid }));
+        return;
       }
 
       // Second line from an active singleflight leader: `complete-flight`.
@@ -1455,6 +1538,9 @@ export async function createCpuPool(
       await started;
       for (const socket of children) {
         socket.destroy();
+      }
+      if (pendingRetirements.size > 0) {
+        await Promise.allSettled([...pendingRetirements]);
       }
       if (listening) {
         // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: every accepted socket was destroyed just above, so the server closes without waiting on a peer

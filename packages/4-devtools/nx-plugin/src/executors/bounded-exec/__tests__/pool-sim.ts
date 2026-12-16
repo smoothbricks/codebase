@@ -409,10 +409,23 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
     }
     const admission = admit(queue, free, ledger(queue[0]?.alone === true), holding);
     if (admission.grants.length > 0) {
-      // Verify runnable-order preservation: no granted non-alone leaf bypassed an earlier runnable (non-lock-blocked) waiter.
+      // Verify ordered runnable-prefix FIFO:
+      // 1) grants in this batch appear in strictly increasing queue order (never granting a later entry before an earlier one),
+      // 2) no non-alone granted leaf bypassed an earlier runnable (non-lock-blocked) non-alone waiter.
+      const queuePos = new Map<number, number>();
+      for (let i = 0; i < queue.length; i += 1) {
+        const q = queue[i];
+        if (q !== undefined) queuePos.set(q.id, i);
+      }
       const grantedSet = new Set(admission.grants.map((g) => g.request.id));
       const seenLocks = new Set(heldLocks);
+      let prevBatchPos = -1;
       for (const granted of admission.grants) {
+        const pos = queuePos.get(granted.request.id) ?? -1;
+        if (pos <= prevBatchPos) {
+          runnableFifo = false;
+        }
+        prevBatchPos = pos;
         if (!granted.request.alone) {
           for (const earlier of queue) {
             if (earlier.id === granted.request.id) break;
@@ -487,6 +500,8 @@ export function simulate(policy: Policy, world: SimWorld): Outcome {
 
   step();
   for (;;) {
+    // Stop as soon as all work is complete so a later capacityChange never extends makespan.
+    if (running.length === 0 && pending.length === 0 && queue.length === 0) break;
     const nextTimes: number[] = [];
     for (const leaf of running) {
       nextTimes.push(leaf.end);

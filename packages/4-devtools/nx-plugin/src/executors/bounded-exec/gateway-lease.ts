@@ -2,8 +2,20 @@ import { connect } from 'node:net';
 import typia from 'typia';
 import { type CpuLeaseProgress, type CpuLeaseQueued, CpuLeaseWait, type CpuWaitRow } from './lease-wait.js';
 
+export interface LeaseAnswer {
+  readonly ok?: boolean;
+  readonly lease?: string;
+  readonly code?: string;
+  readonly error?: string;
+  readonly tokens?: number;
+  readonly charged?: number;
+  readonly oversized?: { readonly memory: number };
+}
+
 const isCpuProgress = typia.createEquals<CpuLeaseProgress>();
 const isCpuQueued = typia.createEquals<CpuLeaseQueued>();
+const isControlOk = typia.createIs<{ readonly ok: true }>();
+const isLeaseAnswer = typia.createIs<LeaseAnswer>();
 
 /**
  * The client half of a lease held on a unix socket: the gateway's host disk-lifecycle lease
@@ -45,7 +57,15 @@ export type Unleased = { granted: false; cause: UnleasedCause; reason: string; c
  * the client process dies.
  */
 export type HeldLease =
-  { granted: true; answer: Readonly<Record<string, unknown>>; release: () => void; closed: Promise<void> } | Unleased;
+  | {
+      granted: true;
+      answer: LeaseAnswer;
+      release: () => void;
+      closed: Promise<void>;
+      /** Send a follow-up control JSON line on the held lease socket and await its `{ ok: true }` reply. */
+      sendControl?: (line: string, timeoutMs?: number) => Promise<boolean>;
+    }
+  | Unleased;
 
 /**
  * Ask the gateway at `socket` for the lease `request` names, `what` in its messages ("disk
@@ -54,9 +74,9 @@ export type HeldLease =
  * refusal. CPU admission instead uses its own control/silence policy: no compatibility half-close,
  * and no total queue bound (specs/cowshed/05_gateway.md, "Deadlines").
  */
-export function holdLease(
+export function holdLease<Req extends object>(
   socket: string,
-  request: Readonly<Record<string, unknown>>,
+  request: Req,
   what: string,
   bounds: LeaseBounds | CpuLeaseWait,
   onQueued?: () => void,
@@ -79,12 +99,25 @@ export function holdLease(
   let state: 'connecting' | 'asked' | 'half-closed' | 'queued' | 'settled' = 'connecting';
   let buffered = '';
   let timer: NodeJS.Timeout | undefined;
+  let withdrawListener: (() => void) | undefined;
+  let pendingControl: { resolve: (ok: boolean) => void; timer: NodeJS.Timeout } | null = null;
+  const finishControl = (ok: boolean): void => {
+    const active = pendingControl;
+    if (active === null) return;
+    pendingControl = null;
+    clearTimeout(active.timer);
+    active.resolve(ok);
+  };
   const settle = (outcome: HeldLease) => {
     if (state === 'settled') {
       return;
     }
     state = 'settled';
     clearTimeout(timer);
+    if (withdrawn !== undefined && withdrawListener !== undefined) {
+      withdrawn.removeEventListener('abort', withdrawListener);
+      withdrawListener = undefined;
+    }
     if (!outcome.granted) {
       connection.destroy();
     }
@@ -122,7 +155,17 @@ export function holdLease(
   };
   armCpu();
   const answer = (line: string) => {
-    if (state === 'settled') return;
+    if (state === 'settled') {
+      if (pendingControl !== null) {
+        try {
+          const parsed: unknown = JSON.parse(line);
+          finishControl(isControlOk(parsed));
+        } catch {
+          finishControl(false);
+        }
+      }
+      return;
+    }
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
@@ -130,11 +173,11 @@ export function holdLease(
       unleased(`the lease endpoint ${socket} answered something that is not an answer: ${line}`);
       return;
     }
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    if (!isLeaseAnswer(parsed)) {
       unleased(`the lease endpoint ${socket} answered something that is not an answer: ${line}`);
       return;
     }
-    const fields: Readonly<Record<string, unknown>> = Object.fromEntries(Object.entries(parsed));
+    const fields: LeaseAnswer = parsed;
     if (cpu !== null && isCpuProgress(parsed)) {
       if (!cpu.heartbeat(parsed.progress)) {
         unleased(`the lease endpoint ${socket} sent non-advancing CPU progress: ${line}`);
@@ -184,6 +227,24 @@ export function holdLease(
         granted: true,
         answer: fields,
         release: () => connection.destroy(),
+        sendControl: (line: string, timeoutMs = 5_000): Promise<boolean> => {
+          if (socketClosed || connection.destroyed) {
+            return Promise.resolve(false);
+          }
+          if (pendingControl !== null) {
+            finishControl(false);
+          }
+          return new Promise<boolean>((done) => {
+            const controlTimer = setTimeout(() => finishControl(false), timeoutMs);
+            controlTimer.unref();
+            pendingControl = { resolve: done, timer: controlTimer };
+            try {
+              connection.write(line.endsWith('\n') ? line : `${line}\n`);
+            } catch {
+              finishControl(false);
+            }
+          });
+        },
         get closed() {
           closed ??= socketClosed
             ? Promise.resolve()
@@ -229,12 +290,13 @@ export function holdLease(
   });
   connection.on('close', () => {
     socketClosed = true;
+    finishControl(false);
     unleased(`the lease connection for ${what} at ${socket} closed`);
   });
   if (withdrawn !== undefined) {
-    const withdraw = (): void => unleased(`the request for ${what} at ${socket} was withdrawn`);
-    if (withdrawn.aborted) withdraw();
-    else withdrawn.addEventListener('abort', withdraw, { once: true });
+    withdrawListener = (): void => unleased(`the request for ${what} at ${socket} was withdrawn`);
+    if (withdrawn.aborted) withdrawListener();
+    else withdrawn.addEventListener('abort', withdrawListener, { once: true });
   }
   return promise;
 }

@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'bun:test';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
 import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { BUILD_INPUTS_FILE, type BuildInputRecord, cargoBuildInputs } from '@smoothbricks/build-inputs';
 import { outsideTreesTmpdir } from '@smoothbricks/cargo-retain/testing/outside-trees';
-import { createCpuPool, takeParentCpuTokens } from '../bounded-exec/cpu-pool.js';
+import { createCpuPool } from '../bounded-exec/cpu-pool.js';
+import { holdLease } from '../bounded-exec/gateway-lease.js';
+import { CpuLeaseWait } from '../bounded-exec/lease-wait.js';
 import { deriveCargoLockIds } from '../bounded-exec/native-fixture-compile.js';
 import { readInheritedCpuPool } from '../bounded-exec/pool-environment.js';
 import cargoZigbuildExecutor, {
@@ -377,6 +380,21 @@ describe('cargo-zigbuild executor', () => {
       const depPath = `${builtPath}.d`;
       const manifestPath = join(root, 'crates', 'cli', 'Cargo.toml');
       const fakeZigbuild = join(root, 'fake-bin', 'cargo-zigbuild');
+      // Synchronize via a local Unix socket: fake cargo-zigbuild signals readiness while holding the Cargo lock,
+      // waits until the test queues the competing writer on the same lock, then exits so `onBeforeRelease` snapshots
+      // BOTH the artifact AND the `.d` file BEFORE the competing writer mutates BOTH files!
+      await writeFile(join(root, 'crates/cli/src/alt.rs'), 'pub const ALT: u32 = 1;\n');
+      const syncSock = join(root, 'sync.sock');
+      const producerReady = Promise.withResolvers<void>();
+      const releaseProducer = Promise.withResolvers<void>();
+      const syncServer = createServer((conn) => {
+        producerReady.resolve();
+        void releaseProducer.promise.then(() => {
+          conn.end('go\n');
+        });
+      });
+      await new Promise<void>((done) => syncServer.listen(syncSock, done));
+
       const artifactMsg = artifactLine({
         manifest: manifestPath,
         kind: ['bin'],
@@ -384,6 +402,7 @@ describe('cargo-zigbuild executor', () => {
         filenames: [builtPath],
         executable: builtPath,
       });
+      const waitScript = `const net = require('node:net'); const c = net.connect(${JSON.stringify(syncSock)}); c.on('data', () => process.exit(0));`;
       await writeFile(
         fakeZigbuild,
         [
@@ -393,6 +412,7 @@ describe('cargo-zigbuild executor', () => {
           `printf 'GOOD-SNAPSHOT-BYTES' > ${JSON.stringify(builtPath)}`,
           `printf '%s: %s\\n' ${JSON.stringify(builtPath)} ${JSON.stringify(join(root, 'crates/cli/src/main.rs'))} > ${JSON.stringify(depPath)}`,
           `printf '%s\\n' ${JSON.stringify(artifactMsg)}`,
+          `node -e ${JSON.stringify(waitScript)}`,
         ].join('\n'),
         { mode: 0o755 },
       );
@@ -420,7 +440,6 @@ describe('cargo-zigbuild executor', () => {
           NX_TASK_TARGET_CONFIGURATION: 'production',
         });
 
-        // Start a conflicting release lock waiter that corrupts `builtPath` the INSTANT the Cargo lock is released!
         const releaseLock = deriveCargoLockIds({
           buildDirectory: join(root, 'target'),
           targetDirectory: join(root, 'target'),
@@ -439,30 +458,78 @@ describe('cargo-zigbuild executor', () => {
           { root },
         );
 
-        // Once the executor releases the lock, this waiter immediately overwrites the target artifact.
-        const corrupter = takeParentCpuTokens(inherited, 1, null, {
-          task: 'post-lock-overwriter',
-          lockIds: releaseLock,
-        }).then(async (grant) => {
-          if (grant.granted) {
+        // Wait until fake cargo-zigbuild is actually running under the Cargo lock!
+        await producerReady.promise;
+
+        // Now queue the competing writer on the SAME release Cargo lock; `onQueued` fires as soon as the
+        // pool actor has queued it behind `cli`, then we release the fake compiler and assert BOTH files
+        // are mutated AFTER lock release while published outputs come strictly from the pre-release snapshot!
+        let corrupterRan = false;
+        const corrupterQueued = Promise.withResolvers<void>();
+        const corrupter = holdLease(
+          inherited.socket,
+          { op: 'cpu-pool', version: 2, want: 1, task: 'post-lock-overwriter', lockIds: [...releaseLock] },
+          'post-lock-overwriter',
+          new CpuLeaseWait(),
+          () => corrupterQueued.resolve(),
+        ).then(async (lease) => {
+          expect(lease.granted).toBe(true);
+          if (lease.granted) {
             try {
               await writeFile(builtPath, 'CORRUPTED-AFTER-LOCK');
-            } catch {
-              // Target may not exist if waiter won first.
+              await writeFile(depPath, `${builtPath}: ${join(root, 'crates/cli/src/alt.rs')}\n`);
+              corrupterRan = true;
             } finally {
-              grant.release();
+              lease.release();
             }
           }
         });
+        await corrupterQueued.promise;
+        expect(corrupterRan).toBe(false);
 
+        releaseProducer.resolve();
         const [res] = await Promise.all([executorPromise, corrupter]);
         expect(res.success).toBe(true);
-        // Published bytes MUST come from the private snapshot captured under the Cargo lock!
+        expect(corrupterRan).toBe(true);
+        // Both live files were overwritten after lock release...
+        expect(await readFile(builtPath, 'utf8')).toBe('CORRUPTED-AFTER-LOCK');
+        expect(await readFile(depPath, 'utf8')).toContain('alt.rs');
+        // ...yet BOTH the published binary AND `.build-inputs.json` came strictly from the pre-release snapshot!
         expect(await readFile(join(root, 'dist/bin/linux-x64/cli'), 'utf8')).toBe('GOOD-SNAPSHOT-BYTES');
+        const publishedInputs = await readFile(join(root, 'dist/bin/linux-x64', BUILD_INPUTS_FILE), 'utf8');
+        expect(publishedInputs).toContain('crates/cli/src/main.rs');
+        expect(publishedInputs).not.toContain('crates/cli/src/alt.rs');
         // Verdict directory must segregate configuration (`cli:cli-x64-linux:production`).
         const verdictFiles = await readdir(join(root, '.nx', 'workspace-data', 'bounded-exec'));
         expect(verdictFiles.some((name) => name.includes('production'))).toBe(true);
+
+        // Missing `.d` dep-info MUST fail closed right inside `onBeforeRelease` (no live fallback!).
+        await writeFile(
+          fakeZigbuild,
+          [
+            '#!/bin/sh',
+            'set -eu',
+            `mkdir -p ${JSON.stringify(dirname(builtPath))}`,
+            `printf 'NO-DEP-BYTES' > ${JSON.stringify(builtPath)}`,
+            `rm -f ${JSON.stringify(depPath)}`,
+            `printf '%s\\n' ${JSON.stringify(artifactMsg)}`,
+          ].join('\n'),
+          { mode: 0o755 },
+        );
+        const missingDepRes = await cargoZigbuildExecutor(
+          {
+            target: 'x86_64-unknown-linux-musl',
+            manifestPath: 'crates/cli/Cargo.toml',
+            package: 'cli',
+            bin: 'cli',
+            release: true,
+            output: 'dist/bin/linux-x64/cli-missing-dep',
+          },
+          { root },
+        );
+        expect(missingDepRes.success).toBe(false);
       } finally {
+        syncServer.close();
         for (const [k, v] of Object.entries(savedEnv)) {
           if (v === undefined) delete process.env[k];
           else process.env[k] = v;

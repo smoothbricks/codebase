@@ -263,14 +263,14 @@ export function buildInputsOf(
   manifestPath: string,
   cargo: CargoLockResolve,
   producer?: BuildInputProducer,
-  depInfoOverride?: string,
+  depInfoFile?: string,
 ): Result<BuildInputRecord, string> {
   const directory = path.dirname(manifestPath);
   const workspaceRoot = gitWorkspaceRoot(directory);
   if (workspaceRoot === null) {
     return { ok: false, error: `${directory} is not in a Git work tree, so no input can be named` };
   }
-  const depInfo = depInfoOverride ?? depInfoPath(built);
+  const depInfo = depInfoFile ?? depInfoPath(built);
   if (!existsSync(depInfo)) {
     return { ok: false, error: `${depInfo} does not exist: cargo wrote no dep-info beside ${built}` };
   }
@@ -386,25 +386,49 @@ export default async function cargoZigbuildExecutor(
           }
         },
       }),
-      // Capture a private snapshot of the built artifact + dep-info WHILE still holding the Cargo lock
-      // so a subsequent Cargo build on the same target directory cannot overwrite bytes before publication!
-      onBeforeRelease: async () => {
-        if (stdoutParseError !== null || built === null) return;
+      // Capture a private snapshot of BOTH the built artifact AND its `.d` dep-info WHILE still
+      // holding the Cargo lock so a subsequent Cargo build on the same target directory cannot
+      // overwrite bytes or dep-info before publication. Missing/malformed dep-info or cancellation
+      // fails closed right here (no live `.d` fallback after lock release!).
+      onBeforeRelease: async (signal: AbortSignal) => {
+        if (signal.aborted) {
+          throw new Error('compile cancelled before artifact snapshot');
+        }
+        if (stdoutParseError !== null) {
+          throw stdoutParseError;
+        }
+        if (built === null) {
+          const wanted = artifact.kind === 'bin' ? `binary ${artifact.name}` : 'cdylib';
+          throw new Error(`cargo reported no ${wanted} artifact for ${options.package} at ${manifestPath}`);
+        }
+        const srcDepInfo = depInfoPath(built);
+        if (!existsSync(srcDepInfo)) {
+          throw new Error(`${srcDepInfo} does not exist: cargo wrote no dep-info beside ${built}`);
+        }
+        const depText = readFileSync(srcDepInfo, 'utf8');
+        if (depText.trim().length === 0 || !depText.includes(':')) {
+          throw new Error(`${srcDepInfo}: malformed or empty dep-info beside ${built}`);
+        }
         snapshotDir = await mkdtemp(path.join(tmpdir(), 'smoo-zigbuild-snap-'));
         const snapArt = path.join(snapshotDir, path.basename(built));
         await copyFile(built, snapArt);
-        snappedArtifact = snapArt;
-        const srcDepInfo = depInfoPath(built);
-        if (existsSync(srcDepInfo)) {
-          const snapDep = path.join(snapshotDir, path.basename(srcDepInfo));
-          await copyFile(srcDepInfo, snapDep);
-          snappedDepInfo = snapDep;
+        const snapDep = path.join(snapshotDir, path.basename(srcDepInfo));
+        await copyFile(srcDepInfo, snapDep);
+        if (signal.aborted) {
+          throw new Error('compile cancelled during artifact snapshot');
         }
+        snappedArtifact = snapArt;
+        snappedDepInfo = snapDep;
       },
     });
 
     if (stdoutParseError !== null) {
       throw stdoutParseError;
+    }
+
+    if (cancelController.signal.aborted) {
+      console.error(`${command}: cancelled before publication`);
+      return { success: false };
     }
 
     if (!compileResult.ok) {
@@ -430,9 +454,11 @@ export default async function cargoZigbuildExecutor(
       return { success: false };
     }
 
-    if (built === null || snappedArtifact === null) {
+    if (built === null || snappedArtifact === null || snappedDepInfo === null) {
       const wanted = artifact.kind === 'bin' ? `binary ${artifact.name}` : 'cdylib';
-      console.error(`${command}: cargo reported no ${wanted} artifact for ${options.package} at ${manifestPath}`);
+      console.error(
+        `${command}: cargo reported no ${wanted} artifact/dep-info pair for ${options.package} at ${manifestPath}`,
+      );
       return { success: false };
     }
 
@@ -447,9 +473,17 @@ export default async function cargoZigbuildExecutor(
       console.error(`${command}: ${error.message}`);
       return { success: false };
     }
-    const inputs = buildInputsOf(built, manifestPath, cargo, producer, snappedDepInfo ?? undefined);
+    if (cancelController.signal.aborted) {
+      console.error(`${command}: cancelled before publication`);
+      return { success: false };
+    }
+    const inputs = buildInputsOf(built, manifestPath, cargo, producer, snappedDepInfo);
     if (!inputs.ok) {
       console.error(`${command}: ${inputs.error}`);
+      return { success: false };
+    }
+    if (cancelController.signal.aborted) {
+      console.error(`${command}: cancelled before writing published output`);
       return { success: false };
     }
     await publishArtifact(snappedArtifact, output, artifact, inputs.value);
