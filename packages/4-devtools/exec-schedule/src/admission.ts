@@ -427,12 +427,18 @@ function admitWideViaKernel<Ask extends PoolAsk>(
   let heldBig = memory === null ? 0n : toNonNegBigInt(memory.held);
   let free = Math.min(toNonNegInt(available), MAX_KERNEL_NAT);
   let holders = Math.min(toNonNegInt(holding.holders), MAX_KERNEL_NAT);
-  let alone = holding.alone;
+  const alone = holding.alone;
   const activeLocks = new Set<string>(holding.locks ?? []);
-  const remaining = queue.map((request, index) => ({ index, request }));
+  let remaining = queue.map((request, index) => ({ index, request }));
+  let currentLendable = lendable;
+  let firstWait: Admission<Ask>['waiting'] = null;
+  let needsCpu = false;
   const grants: PoolGrant<Ask>[] = [];
 
   for (;;) {
+    if (remaining.length === 0) {
+      return { grants, waiting: firstWait, needsCpu };
+    }
     const { held: heldLocksList, perAsk } = encodeLocks(
       remaining.map((entry) => entry.request),
       activeLocks,
@@ -442,10 +448,7 @@ function admitWideViaKernel<Ask extends PoolAsk>(
     const roomBig = capBig > heldBig ? capBig - heldBig : 0n;
     const freeBig = BigInt(free);
 
-    let list: List<KernelAsk> = NIL;
-    for (let i = remaining.length - 1; i >= 0; i -= 1) {
-      const entry = remaining[i];
-      if (entry === undefined) continue;
+    const surrogateAsks: KernelAsk[] = remaining.map((entry, i) => {
       const req = entry.request;
       const rawWant = toNonNegInt(req.want);
       const boundedWant = Math.min(rawWant, MAX_KERNEL_NAT);
@@ -467,22 +470,24 @@ function admitWideViaKernel<Ask extends PoolAsk>(
           surrogateWant = Number(fitBig < freeBig ? fitBig : freeBig);
         }
       }
-      list = {
-        $: 'Con',
-        head: {
-          $: 'Ask',
-          id: i,
-          want: surrogateWant,
-          memory: surrogateMem,
-          floor_kib: 0,
-          lock_set: perAsk[i] ?? NIL,
-          alone: req.alone === true,
-          gated: req.gated === true,
-          lend: req.lend === true,
-          left: Math.min(toNonNegInt(req.left), MAX_KERNEL_NAT),
-        },
-        tail: list,
+      return {
+        $: 'Ask',
+        id: i,
+        want: surrogateWant,
+        memory: surrogateMem,
+        floor_kib: 0,
+        lock_set: perAsk[i] ?? NIL,
+        alone: req.alone === true,
+        gated: req.gated === true,
+        lend: req.lend === true,
+        left: Math.min(toNonNegInt(req.left), MAX_KERNEL_NAT),
       };
+    });
+
+    let list: List<KernelAsk> = NIL;
+    for (let i = surrogateAsks.length - 1; i >= 0; i -= 1) {
+      const ask = surrogateAsks[i];
+      if (ask !== undefined) list = { $: 'Con', head: ask, tail: list };
     }
 
     const result = admit_queue(
@@ -494,16 +499,52 @@ function admitWideViaKernel<Ask extends PoolAsk>(
       holders,
       alone,
       heldLocksList,
-      lendable,
+      currentLendable,
       allowBackfill,
     );
     if (result.grants.$ !== 'Con') {
-      return { grants, waiting: mapWaitReason(result.waiting), needsCpu: result.needs_cpu };
+      return {
+        grants,
+        waiting: firstWait ?? mapWaitReason(result.waiting),
+        needsCpu: needsCpu || result.needs_cpu,
+      };
     }
     const first = result.grants.head;
     const picked = remaining[first.id];
     if (picked === undefined) {
-      return { grants, waiting: mapWaitReason(result.waiting), needsCpu: result.needs_cpu };
+      return {
+        grants,
+        waiting: firstWait ?? mapWaitReason(result.waiting),
+        needsCpu: needsCpu || result.needs_cpu,
+      };
+    }
+    // Preserve the exact skipped-prefix state (`firstWait` and lending barrier) per
+    // `bounded_exec_schedule.bend` WITHOUT re-evaluating skipped entries against later grants!
+    if (first.id > 0) {
+      if (firstWait === null) {
+        const skippedHead = surrogateAsks[0];
+        if (skippedHead !== undefined) {
+          const headRes = admit_queue(
+            { $: 'Con', head: skippedHead, tail: NIL },
+            free,
+            hasMem,
+            surrogateCap,
+            surrogateHeld,
+            holders,
+            alone,
+            heldLocksList,
+            currentLendable,
+            allowBackfill,
+          );
+          firstWait = mapWaitReason(headRes.waiting);
+        }
+      }
+      for (let s = 0; s < first.id; s += 1) {
+        if (remaining[s]?.request.lend !== true) {
+          currentLendable = false;
+          break;
+        }
+      }
     }
     const chargeBig = hasMem
       ? chargeAtBig(resolveMemoryModel(picked.request), toNonNegBigInt(picked.request.floor), BigInt(first.tokens))
@@ -516,9 +557,13 @@ function admitWideViaKernel<Ask extends PoolAsk>(
       oversized: first.oversized,
     });
     if (picked.request.alone === true || first.oversized) {
-      // `admit_queue` sets `stop_after = true` after an alone or oversized grant, so its own
-      // `waiting` and `needs_cpu` are already the exact terminal result for this batch.
-      return { grants, waiting: mapWaitReason(result.waiting), needsCpu: result.needs_cpu };
+      // `admit_queue` sets `stop_after = true` after an alone or oversized grant, preserving any
+      // earlier skipped prefix wait reason (`firstWait`) ahead of the stop reason.
+      return {
+        grants,
+        waiting: firstWait ?? mapWaitReason(result.waiting),
+        needsCpu: needsCpu || result.needs_cpu,
+      };
     }
     free = Math.max(0, free - first.tokens);
     heldBig += chargeBig;
@@ -526,7 +571,8 @@ function admitWideViaKernel<Ask extends PoolAsk>(
     if (picked.request.lockIds !== undefined) {
       for (const lock of picked.request.lockIds) activeLocks.add(lock);
     }
-    remaining.splice(first.id, 1);
+    // Advance strictly past the granted entry (single left-to-right pass matching `admit_queue`).
+    remaining = remaining.slice(first.id + 1);
   }
 }
 

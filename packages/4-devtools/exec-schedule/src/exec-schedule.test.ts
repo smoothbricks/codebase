@@ -745,6 +745,74 @@ describe('KiB APIs exact fit vs unrounded BigInt oracle and non-credible provena
       { idx: 2, tokens: 3, charge: hugeHalf, over: false },
     ]);
     expect(wideBatch.waiting).toBe('lock');
+    expect(wideBatch.needsCpu).toBe(false);
+
+    // Exact wide backfill counterexample (`bounded_exec_schedule.bend`): A is skipped for memory (`WaitMemory`),
+    // B backfills taking lock X; the batch MUST retain the FIRST wait reason (`'memory'`, NOT `'lock'`)
+    // and match the unscaled Bend2 kernel identically on `grants`, `waiting`, and `needsCpu`!
+    const hugeCap = 2 ** 45;
+    const wideBackfill = admitKib(
+      [
+        { want: 1, memory: flatMemory(hugeCap), lockIds: ['X'] },
+        { want: 1, memory: flatMemory(1), lockIds: ['X'] },
+      ],
+      2,
+      { capacity: hugeCap, held: 1 },
+      { holders: 1, alone: false },
+      true,
+      true,
+    );
+    const smallRef = admitKib(
+      [
+        { want: 1, memory: flatMemory(100), lockIds: ['X'] },
+        { want: 1, memory: flatMemory(1), lockIds: ['X'] },
+      ],
+      2,
+      { capacity: 100, held: 1 },
+      { holders: 1, alone: false },
+      true,
+      true,
+    );
+    expect(wideBackfill.grants.map((g) => ({ idx: g.index, tokens: g.tokens, charge: g.charge }))).toEqual(
+      smallRef.grants.map((g) => ({ idx: g.index, tokens: g.tokens, charge: g.charge })),
+    );
+    expect(wideBackfill.waiting).toBe('memory');
+    expect(wideBackfill.waiting).toBe(smallRef.waiting);
+    expect(wideBackfill.needsCpu).toBe(smallRef.needsCpu);
+
+    // Mixed wide batch with skipped memory head + backfill grant + trailing CPU-starved peer preserves BOTH
+    // `waiting === 'memory'` AND `needsCpu === true`, matching the exact small-scale Bend2 kernel!
+    const wideMixed = admitKib(
+      [
+        { want: 1, memory: flatMemory(hugeCap), lockIds: ['X'] },
+        { want: 2, memory: flatMemory(1), lockIds: ['X'] },
+        { want: 1, memory: flatMemory(1), lockIds: ['Y'] },
+      ],
+      2,
+      { capacity: hugeCap, held: 1 },
+      { holders: 1, alone: false },
+      true,
+      true,
+    );
+    const smallMixedRef = admitKib(
+      [
+        { want: 1, memory: flatMemory(100), lockIds: ['X'] },
+        { want: 2, memory: flatMemory(1), lockIds: ['X'] },
+        { want: 1, memory: flatMemory(1), lockIds: ['Y'] },
+      ],
+      2,
+      { capacity: 100, held: 1 },
+      { holders: 1, alone: false },
+      true,
+      true,
+    );
+    expect(wideMixed.grants.map((g) => ({ idx: g.index, tokens: g.tokens }))).toEqual(
+      smallMixedRef.grants.map((g) => ({ idx: g.index, tokens: g.tokens })),
+    );
+    expect(wideMixed.waiting).toBe('memory');
+    expect(wideMixed.waiting).toBe(smallMixedRef.waiting);
+    expect(wideMixed.needsCpu).toBe(true);
+    expect(wideMixed.needsCpu).toBe(smallMixedRef.needsCpu);
 
     const exactScaleArb = fc.integer({ min: 0, max: 5_000_000 });
     const exactModelArb = fc.oneof(
