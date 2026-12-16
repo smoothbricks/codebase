@@ -1,5 +1,6 @@
 import { takeParentCpuTokens, type TokenGrant } from './cpu-pool.js';
 import type { CpuWaitRow } from './lease-wait.js';
+import type { MemoryModel } from './pool-admission.js';
 import type { InheritedCpuPool } from './pool-environment.js';
 
 /**
@@ -21,12 +22,15 @@ export interface ParentGrant {
   readonly said: readonly string[];
 }
 
-/** What a run asks for: its count, what its task's last recorded peak charges it, and whether it runs alone. */
+/** What a run asks for: its count, its tagged memory model (or legacy charge), optional floor & lock set, and flags. */
 export interface Ask {
   readonly want: number;
-  readonly charge: number | null;
-  /** The tokens the task was lent when its recorded peak was measured. */
-  readonly parallelism: number | null;
+  readonly memory?: MemoryModel | null | undefined;
+  readonly charge?: number | null | undefined;
+  /** The tokens the task was lent when its recorded peak was measured (used only with legacy `charge`). */
+  readonly parallelism?: number | null | undefined;
+  readonly floorBytes?: number | undefined;
+  readonly lockIds?: readonly string[] | undefined;
   readonly alone: boolean;
   readonly task: string | undefined;
   /** Its cases each ask the pool for a token of their own (case-gate.ts). */
@@ -41,8 +45,11 @@ export async function askParentPool(inherited: InheritedCpuPool | null, ask: Ask
   if (inherited === null) {
     return { grant: null, refusal: null, wait: undefined, said: [] };
   }
-  const answer = await takeParentCpuTokens(inherited, ask.want, ask.charge, {
-    parallelism: ask.parallelism ?? undefined,
+  const memory: MemoryModel | number | null = ask.memory !== undefined ? ask.memory : (ask.charge ?? null);
+  const answer = await takeParentCpuTokens(inherited, ask.want, memory, {
+    parallelism: ask.memory !== undefined ? undefined : (ask.parallelism ?? undefined),
+    floorBytes: ask.floorBytes,
+    lockIds: ask.lockIds,
     alone: ask.alone ? true : undefined,
     task: ask.task,
     gated: ask.gated ? true : undefined,
@@ -70,8 +77,9 @@ export function describeGrant(
     `cowshed: cpu-pool wait done elapsed=${run.waitedMs}ms status=ok tokens=${grant.tokens}/${run.want} runner=${run.runner} memory=${run.charge ?? 'none'}${grant.charged !== null && grant.charged !== run.charge ? ` charged=${grant.charged}` : ''}\n`,
   ];
   if (grant.oversized !== null) {
+    const shown = grant.charged ?? run.charge;
     said.push(
-      `cowshed: cpu-pool granted while nothing else holds memory: this task's last peak of ${run.charge} bytes alone exceeds the run's ${grant.oversized.memory} bytes\n`,
+      `cowshed: cpu-pool granted while nothing else holds memory: this task's last peak of ${shown} bytes alone exceeds the run's ${grant.oversized.memory} bytes\n`,
     );
   }
   return said;

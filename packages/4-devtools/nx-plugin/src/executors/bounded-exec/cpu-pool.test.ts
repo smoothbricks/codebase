@@ -18,8 +18,9 @@ import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import typia from 'typia';
 import { ownedSocketDirectory, socketNamespace } from '../../testing.js';
-import { type CpuPool, createCpuPool, takeParentCpuTokens, type TokenGrant } from './cpu-pool.js';
+import { type CpuPool, createCpuPool, joinCpuPoolFlight, takeParentCpuTokens, type TokenGrant } from './cpu-pool.js';
 import { type CpuLeaseProgress, type CpuLeaseQueued, HEARTBEAT_MS } from './lease-wait.js';
+import { flatMemory } from './pool-admission.js';
 import { CPU_POOL_ENV, type InheritedCpuPool, readInheritedCpuPool } from './pool-environment.js';
 import { CPU_TOKENS_ENV } from './runner-sizing.js';
 
@@ -27,7 +28,10 @@ import { CPU_TOKENS_ENV } from './runner-sizing.js';
 type PoolReply =
   | CpuLeaseProgress
   | CpuLeaseQueued
-  | { ok: true; lease: 'granted'; tokens: number }
+  | { ok: true; lease: 'granted'; tokens: number; charged?: number }
+  | { ok: true; flight: 'follower'; server: number }
+  | { ok: true; flight: 'result'; status: 'succeeded' }
+  | { ok: true; flight: 'result'; status: 'failed'; exitCode: number; error: string }
   | { ok: false; code: 'invalid-request'; error: string };
 
 const parseReply = typia.json.createAssertParse<PoolReply>();
@@ -787,5 +791,160 @@ describe("a run's CPU pool says what it grants", () => {
       if (grant.granted) grant.release();
     });
     expect(said).not.toContain('granted');
+  });
+});
+
+describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket singleflight', () => {
+  it('rejects unknown protocol versions and mixed v1/v2 fields', async () => {
+    const { parent } = await openPool(4);
+    const badRequests = [
+      JSON.stringify({ op: 'cpu-pool', version: 3, want: 1 }),
+      JSON.stringify({ op: 'cpu-pool', version: 0, want: 1 }),
+      JSON.stringify({ op: 'cpu-pool', version: 1, want: 1, lockIds: ['cargo:release'] }),
+      JSON.stringify({ op: 'cpu-pool', version: 1, want: 1, floorKiB: 1024 }),
+      JSON.stringify({ op: 'cpu-pool', version: 2, want: 1, memory: { kind: 'flat', kiB: 10 }, parallelism: 2 }),
+      JSON.stringify({ op: 'join-flight', version: 3, flightKey: 'k' }),
+    ];
+    for (const req of badRequests) {
+      const refused = childOf(parent.socket, req);
+      expect(await refused.next()).toMatchObject({ ok: false, code: 'invalid-request' });
+    }
+    expect((await takeOrThrow(parent, 2)).tokens).toBe(2);
+  });
+
+  it('removes granted entries by ID so lock-blocked waiters hold 0 CPU/RAM while disjoint peers proceed', async () => {
+    const made = await createCpuPool(8, NEVER, { bytes: 1000, source: 'test' });
+    if (!made.ok) throw new Error(made.error);
+    pools.push(made.pool);
+    const parent = readInheritedCpuPool(made.pool.environment);
+    if (parent === null) throw new Error('expected inherited pool');
+
+    // Holder A holds lock 'cargo:release' with 4 tokens and 200 bytes.
+    const holderA = await takeParentCpuTokens(parent, 4, flatMemory(200), {
+      task: 'helper-arm64',
+      lockIds: ['cargo:release'],
+    });
+    expect(holderA.granted).toBe(true);
+    if (!holderA.granted) return;
+
+    // Waiter B wants the same lock 'cargo:release' — it must wait at 0 CPU / 0 RAM!
+    const waiterB = takeParentCpuTokens(parent, 4, flatMemory(200), {
+      task: 'cli-x64',
+      lockIds: ['cargo:release'],
+    });
+    // Waiter C arrives BEHIND B with a disjoint lock 'cargo:debug' — ID-based removal must admit C immediately!
+    const disjointC = await takeParentCpuTokens(parent, 4, flatMemory(200), {
+      task: 'napi-debug',
+      lockIds: ['cargo:debug'],
+    });
+    expect(disjointC.granted).toBe(true);
+    if (!disjointC.granted) return;
+    expect(disjointC.tokens).toBe(4);
+
+    // Release holder A -> waiter B now acquires its full 4 tokens!
+    holderA.release();
+    await holderA.closed;
+    const grantB = await waiterB;
+    expect(grantB.granted).toBe(true);
+    if (grantB.granted) {
+      expect(grantB.tokens).toBe(4);
+      grantB.release();
+      await grantB.closed;
+    }
+    disjointC.release();
+    await disjointC.closed;
+  });
+
+  it('grants an oversized request 1 token exclusively when empty and blocks even 0-memory neighbors until release', async () => {
+    const made = await createCpuPool(4, NEVER, { bytes: 100, source: 'test' });
+    if (!made.ok) throw new Error(made.error);
+    pools.push(made.pool);
+    const parent = readInheritedCpuPool(made.pool.environment);
+    if (parent === null) throw new Error('expected inherited pool');
+
+    const huge = await takeParentCpuTokens(parent, 4, flatMemory(400), { task: 'huge' });
+    expect(huge.granted).toBe(true);
+    if (!huge.granted) return;
+    expect(huge.tokens).toBe(1);
+    expect(huge.oversized).toEqual({ memory: 100 });
+
+    // A 0-memory neighbor behind the oversized holder must remain queued until the oversized holder releases.
+    const neighbor = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'cpu-pool', version: 2, want: 1, memory: { kind: 'flat', bytes: 0 } }),
+    );
+    expect(await neighbor.next()).toEqual(QUEUED);
+    huge.release();
+    await huge.closed;
+    expect(await neighbor.next()).toMatchObject({ ok: true, lease: 'granted', tokens: 1 });
+  });
+
+  it('coordinates run-scoped singleflight over the pool socket: success, retained failure, leader death, and follower cancellation', async () => {
+    const { parent } = await openPool(2);
+
+    // 1. Leader succeeds -> waiting follower wakes immediately, late caller gets retained result.
+    const leader1 = await joinCpuPoolFlight(parent, 'flight:ok', 'shard1');
+    expect(leader1.kind).toBe('leader');
+    if (leader1.kind !== 'leader') return;
+
+    const rawFollower = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'join-flight', version: 2, flightKey: 'flight:ok', task: 'shard2-raw' }),
+    );
+    expect(await rawFollower.next()).toEqual({ ok: true, flight: 'follower', server: process.pid });
+
+    // Follower cancellation does not disturb leader or other followers.
+    const abortCtrl = new AbortController();
+    const cancelledPromise = joinCpuPoolFlight(parent, 'flight:ok', 'shard-cancel', abortCtrl.signal);
+    abortCtrl.abort();
+    const cancelled = await cancelledPromise;
+    expect(cancelled.kind).toBe('refused');
+
+    await leader1.complete({ status: 'succeeded' });
+    expect(await rawFollower.next()).toEqual({ ok: true, flight: 'result', status: 'succeeded' });
+
+    const late1 = await joinCpuPoolFlight(parent, 'flight:ok', 'shard3');
+    expect(late1).toEqual({ kind: 'result', outcome: { status: 'succeeded' }, waited: false });
+
+    // 2. Leader fails -> waiting follower and late caller both receive retained failure.
+    const leader2 = await joinCpuPoolFlight(parent, 'flight:fail', 'shard1');
+    expect(leader2.kind).toBe('leader');
+    if (leader2.kind !== 'leader') return;
+    const rawFailFollower = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'join-flight', version: 2, flightKey: 'flight:fail', task: 'shard2-raw' }),
+    );
+    expect(await rawFailFollower.next()).toEqual({ ok: true, flight: 'follower', server: process.pid });
+    await leader2.complete({ status: 'failed', exitCode: 101, error: 'rustc failed' });
+    expect(await rawFailFollower.next()).toEqual({
+      ok: true,
+      flight: 'result',
+      status: 'failed',
+      exitCode: 101,
+      error: 'rustc failed',
+    });
+    const late2 = await joinCpuPoolFlight(parent, 'flight:fail', 'shard3');
+    expect(late2).toEqual({
+      kind: 'result',
+      outcome: { status: 'failed', exitCode: 101, error: 'rustc failed' },
+      waited: false,
+    });
+
+    // 3. Leader disconnects before completing -> waiting follower wakes immediately with failure.
+    const leader3 = await joinCpuPoolFlight(parent, 'flight:crash', 'shard1');
+    expect(leader3.kind).toBe('leader');
+    if (leader3.kind !== 'leader') return;
+    const rawCrashFollower = childOf(
+      parent.socket,
+      JSON.stringify({ op: 'join-flight', version: 2, flightKey: 'flight:crash', task: 'shard2-raw' }),
+    );
+    expect(await rawCrashFollower.next()).toEqual({ ok: true, flight: 'follower', server: process.pid });
+    leader3.abort();
+    expect(await rawCrashFollower.next()).toMatchObject({ ok: true, flight: 'result', status: 'failed' });
+    const late3 = await joinCpuPoolFlight(parent, 'flight:crash', 'shard3');
+    expect(late3.kind).toBe('result');
+    if (late3.kind === 'result') {
+      expect(late3.outcome.status).toBe('failed');
+    }
   });
 });

@@ -4570,6 +4570,55 @@ const arrive = (test) => new Promise((resolve, reject) => {
       }
     }
   });
+
+  it('interpolates {args.<name>} placeholders from extra string options (such as napi outputDir)', async () => {
+    const workspace = await createWorkspace();
+    const options = {
+      command: 'printf "out=%s\\n" "{args.outputDir}"',
+      timeoutMs: 10_000,
+      outputDir: 'dist/native/darwin-arm64',
+    };
+    const result = await runBoundedExec(options, workspace.context, createProcessTreeKiller(), null);
+    expect(result.success).toBe(true);
+    expect(result.terminalOutput).toContain('out=dist/native/darwin-arm64');
+  });
+
+  it('propagates nativeTest precompile failures cleanly instead of falling through to a test-sized grant', async () => {
+    const workspace = await createWorkspace();
+    const made = await createCpuPool(4, new Promise<void>(() => {}), null);
+    if (!made.ok) throw new Error(made.error);
+    const inherited = readInheritedCpuPool(made.pool.environment);
+    if (inherited === null) throw new Error('expected inherited pool');
+    const savedMbx = process.env.COWSHED_MBX_SOCKET;
+    delete process.env.COWSHED_MBX_SOCKET;
+    try {
+      const marker = join(workspace.root, 'should-not-run');
+      const result = await runBoundedExec(
+        {
+          command: `touch ${JSON.stringify(marker)}`,
+          timeoutMs: 10_000,
+          nativeTest: { cargoArgs: ['-p', 'broken-crate'] },
+        },
+        {
+          ...workspace.context,
+          record: {
+            task: { id: 'pkg:test-shard1', hash: 'h1' },
+            directory: join(workspace.root, 'verdict'),
+          },
+        },
+        createProcessTreeKiller(),
+        null,
+        inherited,
+      );
+      expect(result.success).toBe(false);
+      expect(result.terminalOutput).toContain('cowshed: precompile failed');
+      expect(result.terminalOutput).not.toContain('runner=process');
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      if (savedMbx !== undefined) process.env.COWSHED_MBX_SOCKET = savedMbx;
+      await made.pool.close();
+    }
+  });
 });
 
 describe('createNoSpaceWatch', () => {

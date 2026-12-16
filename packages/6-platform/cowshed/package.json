@@ -351,7 +351,7 @@
         }
       },
       "cli-arm64-macos": {
-        "executor": "nx:run-commands",
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
         "cache": true,
         "inputs": [
           "{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.ts",
@@ -390,6 +390,8 @@
         "options": {
           "cwd": "packages/6-platform/cowshed",
           "outputDir": ".cache/bin/darwin-arm64",
+          "timeoutMs": 1200000,
+          "killAfterMs": 10000,
           "command": "napi build --bin cowshed --target aarch64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info aarch64-apple-darwin/debug/cowshed.d --output {args.outputDir}"
         },
         "configurations": {
@@ -400,7 +402,7 @@
         }
       },
       "cli-x64-macos": {
-        "executor": "nx:run-commands",
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
         "cache": true,
         "inputs": [
           "{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.ts",
@@ -435,6 +437,8 @@
         "options": {
           "cwd": "packages/6-platform/cowshed",
           "outputDir": ".cache/bin/darwin-x64",
+          "timeoutMs": 1200000,
+          "killAfterMs": 10000,
           "command": "napi build --bin cowshed --target x86_64-apple-darwin --manifest-path crates/cowshed-cli/Cargo.toml --package cowshed-cli --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-cli/Cargo.toml --dep-info x86_64-apple-darwin/debug/cowshed.d --output {args.outputDir}"
         },
         "configurations": {
@@ -533,7 +537,7 @@
         }
       },
       "helper-bin-arm64-macos": {
-        "executor": "nx:run-commands",
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
         "cache": true,
         "inputs": [
           "{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.ts",
@@ -569,6 +573,8 @@
         "options": {
           "cwd": "packages/6-platform/cowshed",
           "outputDir": ".cache/helper/darwin-arm64/debug",
+          "timeoutMs": 1200000,
+          "killAfterMs": 10000,
           "command": "napi build --bin cowshed-helper --target aarch64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info aarch64-apple-darwin/debug/cowshed-helper.d --output {args.outputDir}"
         },
         "configurations": {
@@ -579,7 +585,7 @@
         }
       },
       "helper-bin-x64-macos": {
-        "executor": "nx:run-commands",
+        "executor": "@smoothbricks/nx-plugin:bounded-exec",
         "cache": true,
         "inputs": [
           "{workspaceRoot}/packages/4-devtools/build-inputs/src/**/*.ts",
@@ -612,6 +618,8 @@
         "options": {
           "cwd": "packages/6-platform/cowshed",
           "outputDir": ".cache/helper/darwin-x64/debug",
+          "timeoutMs": 1200000,
+          "killAfterMs": 10000,
           "command": "napi build --bin cowshed-helper --target x86_64-apple-darwin --manifest-path crates/cowshed-helper/Cargo.toml --package cowshed-helper --output-dir {args.outputDir} && node \"$(realpath ../../../node_modules/@smoothbricks/nx-plugin)/../build-inputs/dist/ts/bin/smoo-nx-build-inputs.js\" --manifest-path crates/cowshed-helper/Cargo.toml --dep-info x86_64-apple-darwin/debug/cowshed-helper.d --output {args.outputDir}"
         },
         "configurations": {

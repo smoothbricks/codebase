@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { closeSync, constants, openSync, readSync, writeSync } from 'node:fs';
 import { chmod, rm } from 'node:fs/promises';
-import { createServer, type Server, Socket } from 'node:net';
+import { connect, createServer, type Server, Socket } from 'node:net';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import typia from 'typia';
@@ -9,8 +9,24 @@ import { ownedSocketDirectory } from '../../testing.js';
 import type { CaseCore } from './case-gate.js';
 import { holdLease, type Unleased } from './gateway-lease.js';
 import { type LiveUsageReading, readLiveUsage, type RunMemory } from './host-memory.js';
-import { type CpuLeaseProgress, type CpuLeaseQueued, CpuLeaseWait, HEARTBEAT_MS } from './lease-wait.js';
-import { admit, IdleBesideStarved, place } from './pool-admission.js';
+import {
+  type CpuLeaseProgress,
+  type CpuLeaseQueued,
+  CpuLeaseWait,
+  type CpuWaitRow,
+  HEARTBEAT_MS,
+} from './lease-wait.js';
+import {
+  admit,
+  flatMemory,
+  type HeldGrant,
+  IdleBesideStarved,
+  KIB,
+  type MemoryModel,
+  place,
+  proportionalMemory,
+  releaseHeldGrant,
+} from './pool-admission.js';
 import { type InheritedCpuPool, poolEnvironment } from './pool-environment.js';
 
 /**
@@ -20,24 +36,12 @@ import { type InheritedCpuPool, poolEnvironment } from './pool-environment.js';
  * sub-pool of its grant to its own descendants, so the runners of one build tree together stay
  * within the tree's count.
  *
- * The pool is a private Unix socket in a directory the process owns: the directory 0700, the socket
- * 0600. A child asks it for a count with one request line, in `holdLease`'s framing. The pool
- * answers `queued` at once and `granted` when the child reaches the head of its FIFO queue. A grant
- * lasts while its connection does, so a child that dies returns its tokens with its socket. A pool
- * grants only from its own count, and a pool whose upstream grant has gone grants nothing.
- *
- * A run's own pool also charges memory (`pool-admission.ts`; specs/cowshed/05_gateway.md, "Without mbx, every Nx run
- * budgets itself"). A request names its task's last recorded peak as `memory`, in bytes, and is granted only while
- * the charges of the leaves holding grants and its own fit the run's memory; a request that names none is charged
- * nothing, as mbx's omitted `--memory` is. A sub-pool charges no memory: its holder's charge covers its tree.
- *
- * The same count is a GNU make jobserver fifo beside the socket, mode 0600, which Cargo, its build
- * scripts and every nested `cargo` read through `CARGO_MAKEFLAGS`/`MAKEFLAGS` (specs/cowshed/05_gateway.md,
- * "Cargo reads its holder's jobserver"). A pool of `g` holds `g − 1` token bytes there; the holder's own
- * command holds the implicit first token. A socket grant takes fifo bytes first and that implicit slot last,
- * which the holder is not using while it waits on the child it lends it to; release writes the bytes back and
- * frees the slot. A Cargo reading the fifo and a nested runner holding a socket grant so share one count.
+ * Protocol v2 carries explicit tagged memory models (`flat`, `proportional`, `affine`), optional
+ * `floorKiB`, canonical exclusive `lockIds`, and run-scoped socket singleflight (`join-flight` /
+ * `complete-flight`). Unknown protocol versions are rejected with `invalid-request`.
  */
+
+export const CPU_POOL_PROTOCOL_VERSION = 2;
 
 /** A running pool: the environment a child inherits to reach it, and how to close it. */
 export interface CpuPool {
@@ -67,10 +71,6 @@ export interface Lending {
   readonly now: () => number;
 }
 
-/**
- * The settle time (specs/cowshed/05_gateway.md, "Without mbx, every Nx run budgets itself"): Nx starts a run's next
- * task when one ends, and that task's leaf takes what its predecessor freed before any case is lent it.
- */
 const LEND_SETTLE_MS = 3_000;
 const LENDING: Lending = { settleMs: LEND_SETTLE_MS, now: () => performance.now() };
 
@@ -83,16 +83,33 @@ export function describeIdle(summary: PoolSummary): string | null {
 
 export type CloseOutcome = { ok: true } | { ok: false; error: string };
 
+/** Tagged wire representation of `MemoryModel` for protocol v2. */
+export type WireMemoryModel =
+  | { readonly kind: 'flat'; readonly bytes: number & typia.tags.Type<'uint64'> }
+  | {
+      readonly kind: 'proportional';
+      readonly peakBytes: number & typia.tags.Type<'uint64'>;
+      readonly measuredJobs: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
+    }
+  | {
+      readonly kind: 'affine';
+      readonly baseBytes: number & typia.tags.Type<'uint64'>;
+      readonly perJobBytes: number & typia.tags.Type<'uint64'>;
+    };
+
 /**
- * The one line a child sends: a count of whole tokens, at least one, and the bytes it is charged, its task's last
- * recorded memory peak, with the tokens it was lent when that peak was measured. A child whose task has no recorded peak
- * names none: it is charged nothing. A peak with no tokens is charged flat.
+ * The one line a child sends for CPU/memory/lock admission. Protocol v2 carries `version: 2`, a
+ * tagged `memory` model, optional `floorKiB`, and optional `lockIds`. Legacy v1 requests omit
+ * `version` (or send `version: 1`) with numeric `memory` and optional `parallelism`.
  */
 interface CpuPoolRequest {
   op: 'cpu-pool';
+  version?: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
   want: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
-  memory?: number & typia.tags.Type<'uint64'>;
+  memory?: (number & typia.tags.Type<'uint64'>) | WireMemoryModel;
   parallelism?: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
+  floorKiB?: number & typia.tags.Type<'uint64'>;
+  lockIds?: (string & typia.tags.MinLength<1> & typia.tags.MaxLength<512>)[] & typia.tags.MaxItems<32>;
   task?: string & typia.tags.MaxLength<256>;
   alone?: boolean;
   /** One token for one test case of a leaf that holds a grant: granted only while no other request waits. */
@@ -102,6 +119,28 @@ interface CpuPoolRequest {
   /** A leaf whose cases each ask for a token of their own (`lend`): what it lacks of its ask is not idle beside it. */
   gated?: boolean;
 }
+
+/** Run-scoped singleflight join request on the pool socket. */
+interface JoinFlightRequest {
+  op: 'join-flight';
+  version: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
+  flightKey: string & typia.tags.MinLength<1> & typia.tags.MaxLength<256>;
+  task?: string & typia.tags.MaxLength<256>;
+}
+
+/** Leader completion message sent on the same open `join-flight` socket. */
+interface CompleteFlightRequest {
+  op: 'complete-flight';
+  version: number & typia.tags.Type<'uint32'> & typia.tags.Minimum<1>;
+  flightKey: string & typia.tags.MinLength<1> & typia.tags.MaxLength<256>;
+  status: 'succeeded' | 'failed';
+  exitCode?: number & typia.tags.Type<'int32'>;
+  error?: string & typia.tags.MaxLength<1024>;
+}
+
+/** Terminal result of a run-scoped singleflight compile, retained until the pool closes. */
+export type FlightOutcome =
+  { readonly status: 'succeeded' } | { readonly status: 'failed'; readonly exitCode: number; readonly error: string };
 
 /** A grant whose charge alone exceeds the run's memory, made while nothing else held memory: the run's memory. */
 export interface Oversized {
@@ -113,58 +152,74 @@ type CpuPoolReply =
   | CpuLeaseProgress
   | CpuLeaseQueued
   | { ok: true; lease: 'granted'; tokens: number; oversized?: Oversized; charged?: number }
+  | { ok: true; flight: 'leader'; server: number }
+  | { ok: true; flight: 'follower'; server: number }
+  | { ok: true; flight: 'recorded' }
+  | { ok: true; flight: 'result'; status: 'succeeded' }
+  | { ok: true; flight: 'result'; status: 'failed'; exitCode: number; error: string }
   | { ok: false; code: 'invalid-request'; error: string };
 
-/** Exactly a request's fields: any other field is an invalid request. */
-const isRequest = typia.createEquals<CpuPoolRequest>();
+const isCpuPoolRequest = typia.createEquals<CpuPoolRequest>();
+const isJoinFlightRequest = typia.createEquals<JoinFlightRequest>();
+const isCompleteFlightRequest = typia.createEquals<CompleteFlightRequest>();
+const isFlightReply = typia.createEquals<
+  | CpuLeaseProgress
+  | { ok: true; flight: 'leader'; server: number }
+  | { ok: true; flight: 'follower'; server: number }
+  | { ok: true; flight: 'recorded' }
+  | { ok: true; flight: 'result'; status: 'succeeded' }
+  | { ok: true; flight: 'result'; status: 'failed'; exitCode: number; error: string }
+  | { ok: false; code: 'invalid-request'; error: string }
+>();
 const stringifyReply = typia.json.createStringify<CpuPoolReply>();
 
 /** A request over this many bytes is refused as `invalid-request` (specs/cowshed/05_gateway.md, "Wire"). */
 const MAX_REQUEST_BYTES = 4096;
-/** The refusal for a request too long to be one line, or a chunk that cannot be one. */
 const TOO_LONG = `a request is one line of at most ${MAX_REQUEST_BYTES} bytes`;
-/** The one empty buffer every connection starts from, so a request never copies a buffer it does not need. */
 const EMPTY: Buffer = Buffer.alloc(0);
 const POOL_DIRECTORY = 'cpu-pool-';
 const POOL_SOCKET = 'p.sock';
-/** The jobserver fifo's name beside the socket; the directory's random name is what makes the path unguessable. */
 const POOL_FIFO = 'j';
-/** The byte make's protocol writes for a token. Any byte read is one token; the pool writes this one back. */
 const TOKEN = 0x2b;
 const CLOSED_WHILE_MADE = 'the grant that lends this CPU pool closed while the pool was being made';
 const run = promisify(execFile);
 
 /**
  * A child's phase. Tokens are owed back only while `holding`: the bytes it took from the jobserver fifo, and whether it
- * holds the pool's implicit slot. A queued child holds nothing.
+ * holds the pool's implicit slot. A queued or singleflight child holds nothing.
  */
 type Phase =
   | { readonly kind: 'reading' }
-  | { readonly kind: 'queued' }
+  | { readonly kind: 'queued'; readonly id: number }
   | {
       readonly kind: 'holding';
+      readonly id: number;
       readonly bytes: number;
       readonly slot: boolean;
       readonly memory: number;
       readonly alone: boolean;
+      readonly oversized: boolean;
       readonly tokens: number;
       readonly starved: boolean;
       readonly lend: boolean;
+      readonly lockIds: readonly string[];
     }
+  | { readonly kind: 'flight-leader'; readonly flightKey: string }
+  | { readonly kind: 'flight-follower'; readonly flightKey: string }
   | { readonly kind: 'done' };
 
-/** A child connection and what the pool owes it. Its grant, or its place in line, ends with the connection. */
 interface Child {
   readonly socket: Socket;
   phase: Phase;
 }
 
-/** A queued child, the count it asked for, the bytes it is charged, the tokens that charge was measured under, its task. */
 interface Waiter {
+  readonly id: number;
   readonly child: Child;
   readonly want: number;
-  readonly memory: number;
-  readonly parallelism?: number | undefined;
+  readonly memory: MemoryModel;
+  readonly floor?: number | undefined;
+  readonly lockIds: readonly string[];
   readonly task?: string | undefined;
   readonly alone?: boolean | undefined;
   readonly lend?: boolean | undefined;
@@ -172,7 +227,10 @@ interface Waiter {
   readonly gated?: boolean | undefined;
 }
 
-/** One framed reply line. The newline is the framing; every reply goes through here. */
+type FlightState =
+  | { readonly kind: 'running'; readonly leader: Child; readonly followers: Set<Child> }
+  | { readonly kind: 'done'; readonly result: FlightOutcome };
+
 const frame = (reply: CpuPoolReply): string => `${stringifyReply(reply)}\n`;
 
 /**
@@ -196,8 +254,12 @@ const isOversized = typia.createEquals<Oversized>();
 
 /** What a leaf tells the pool beyond its count and its charge. */
 export interface AskContext {
-  /** The tokens the task was lent when its recorded peak was measured. */
+  /** The tokens the task was lent when its recorded peak was measured (used when `memory` is a bare byte count). */
   readonly parallelism?: number | undefined;
+  /** Optional lower memory charge floor in bytes (converted to KiB on the wire). */
+  readonly floorBytes?: number | undefined;
+  /** Canonical exclusive lock IDs held for the duration of the grant. */
+  readonly lockIds?: readonly string[] | undefined;
   /** The Nx task the leaf runs, named in the pool's line for the grant. */
   readonly task?: string | undefined;
   /** The kernel killed the command for memory: it is run again, granted only while nothing else holds a grant. */
@@ -206,31 +268,77 @@ export interface AskContext {
   readonly gated?: boolean | undefined;
 }
 
+function toWireMemory(
+  memory: MemoryModel | number | null,
+  parallelism: number | undefined,
+): WireMemoryModel | undefined {
+  if (memory === null) return undefined;
+  if (typeof memory === 'number') {
+    if (!Number.isSafeInteger(memory) || memory < 0) {
+      throw new RangeError(`a child is charged a whole number of bytes, not ${memory}`);
+    }
+    if (parallelism !== undefined) {
+      if (!Number.isSafeInteger(parallelism) || parallelism < 1) {
+        throw new RangeError(`a child's charge is measured under a positive count of tokens, not ${parallelism}`);
+      }
+      return { kind: 'proportional', peakBytes: memory, measuredJobs: parallelism };
+    }
+    return { kind: 'flat', bytes: memory };
+  }
+  switch (memory.kind) {
+    case 'flat':
+      if (!Number.isSafeInteger(memory.bytes) || memory.bytes < 0) {
+        throw new RangeError(`flat memory bytes must be a non-negative safe integer, not ${memory.bytes}`);
+      }
+      return { kind: 'flat', bytes: memory.bytes };
+    case 'proportional':
+      if (
+        !Number.isSafeInteger(memory.peakBytes) ||
+        memory.peakBytes < 0 ||
+        !Number.isSafeInteger(memory.measuredJobs) ||
+        memory.measuredJobs < 1
+      ) {
+        throw new RangeError(
+          `proportional memory requires non-negative peakBytes and measuredJobs >= 1, not (${memory.peakBytes}, ${memory.measuredJobs})`,
+        );
+      }
+      return { kind: 'proportional', peakBytes: memory.peakBytes, measuredJobs: memory.measuredJobs };
+    case 'affine':
+      if (
+        !Number.isSafeInteger(memory.baseBytes) ||
+        memory.baseBytes < 0 ||
+        !Number.isSafeInteger(memory.perJobBytes) ||
+        memory.perJobBytes < 0
+      ) {
+        throw new RangeError(
+          `affine memory requires non-negative baseBytes and perJobBytes, not (${memory.baseBytes}, ${memory.perJobBytes})`,
+        );
+      }
+      return { kind: 'affine', baseBytes: memory.baseBytes, perJobBytes: memory.perJobBytes };
+  }
+}
+
 /**
- * Ask the immediate parent pool for `want` tokens, charged `memory` bytes: the task's last recorded peak, or null when
- * it has none. `context.parallelism` is the tokens the task was lent when that peak was measured; the pool charges the
- * peak in proportion to the tokens it lends now when that is more, and lends fewer when the run's memory holds no more.
- * The inherited count does not bound the ask: a pool grants at most what it holds. A granted lease is the child's local
- * allocation: its connection is the grant, and closing it returns only that allocation. An absent endpoint grants
- * nothing and refuses nothing; a connected endpoint's refusal or protocol failure must fail admission rather than run
- * the child beside its parent's count.
+ * Ask the immediate parent pool for `want` tokens using protocol v2 (explicit tagged memory model,
+ * optional `floorKiB`, and optional canonical `lockIds`).
  */
 export async function takeParentCpuTokens(
   parent: InheritedCpuPool,
   want: number,
-  memory: number | null,
+  memory: MemoryModel | number | null,
   context: AskContext = {},
 ): Promise<TokenGrant> {
-  const { parallelism, task, alone, gated } = context;
+  const { parallelism, floorBytes, lockIds, task, alone, gated } = context;
   if (!Number.isSafeInteger(want) || want < 1) {
     throw new RangeError(`a child asks its parent pool for a positive count, not ${want} (pool ${parent.tokens})`);
   }
-  if (memory !== null && (!Number.isSafeInteger(memory) || memory < 0)) {
-    throw new RangeError(`a child is charged a whole number of bytes, not ${memory}`);
+  if (floorBytes !== undefined && (!Number.isSafeInteger(floorBytes) || floorBytes < 0)) {
+    throw new RangeError(`a child's floor memory must be a non-negative safe integer, not ${floorBytes}`);
   }
   if (parallelism !== undefined && (!Number.isSafeInteger(parallelism) || parallelism < 1)) {
     throw new RangeError(`a child's charge is measured under a positive count of tokens, not ${parallelism}`);
   }
+  const wireMemory = toWireMemory(memory, parallelism);
   if (parent.socket.length === 0 || parent.socket.includes('\0')) {
     return {
       granted: false,
@@ -238,15 +346,20 @@ export async function takeParentCpuTokens(
       reason: `the parent CPU pool's endpoint ${JSON.stringify(parent.socket)} is not a socket path`,
     };
   }
-  const request = {
+  const floorKiB = floorBytes !== undefined && floorBytes > 0 ? Math.ceil(floorBytes / KIB) : undefined;
+  const canonicalLocks = lockIds !== undefined && lockIds.length > 0 ? [...new Set(lockIds)].sort() : undefined;
+  const request: CpuPoolRequest = {
     op: 'cpu-pool',
+    version: CPU_POOL_PROTOCOL_VERSION,
     want,
-    ...(memory === null ? {} : { memory, ...(parallelism === undefined ? {} : { parallelism }) }),
-    ...(task === undefined ? {} : { task }),
+    ...(wireMemory === undefined ? {} : { memory: wireMemory }),
+    ...(floorKiB === undefined ? {} : { floorKiB }),
+    ...(canonicalLocks === undefined ? {} : { lockIds: canonicalLocks }),
+    ...(task === undefined ? {} : { task: task.slice(0, MAX_TASK_LENGTH) }),
     ...(alone === true ? { alone: true } : {}),
     ...(gated === true ? { gated: true } : {}),
   };
-  const lease = await holdLease(parent.socket, request, 'the parent CPU pool', new CpuLeaseWait());
+  const lease = await holdLease(parent.socket, { ...request }, 'the parent CPU pool', new CpuLeaseWait());
   if (!lease.granted) {
     return lease;
   }
@@ -285,17 +398,253 @@ export async function takeParentCpuTokens(
   };
 }
 
+/** Result of joining a run-scoped singleflight on the parent `cpu-pool` socket. */
+export type FlightJoin =
+  | {
+      readonly kind: 'leader';
+      /** Notify the pool and all subscribed followers of the terminal compile outcome, then close. */
+      readonly complete: (outcome: FlightOutcome) => Promise<void>;
+      /** Close the leader socket without completing (triggers immediate leader-death notification). */
+      readonly abort: () => void;
+    }
+  | { readonly kind: 'result'; readonly outcome: FlightOutcome; readonly waited: boolean }
+  | { readonly kind: 'absent'; readonly reason: string }
+  | { readonly kind: 'refused'; readonly reason: string; readonly wait?: CpuWaitRow };
+
 /**
- * One token of `parent` asked for one test case of a leaf that holds a grant of it, named `task` in the request
- * (specs/cowshed/05_gateway.md, "A case starts on a core", Inside a hold). The pool grants it only while no other
- * request waits. `release` gives the token back, or withdraws the request while it waits. A pool that refuses, falls
- * silent or is gone grants nothing: the case waits for a token of its leaf's own grant.
+ * Join a run-scoped singleflight compile on the parent `cpu-pool` socket.
+ * - First caller becomes the `leader` and keeps its socket open until `complete(outcome)` (or death).
+ * - Concurrent callers subscribe as `follower`s holding 0 CPU tokens and 0 memory, receiving
+ *   heartbeats until the terminal `result` arrives over the socket (or `withdrawn` aborts).
+ * - Late callers after completion immediately receive the retained terminal `result`.
+ */
+export function joinCpuPoolFlight(
+  parent: InheritedCpuPool,
+  flightKey: string,
+  task?: string,
+  withdrawn?: AbortSignal,
+): Promise<FlightJoin> {
+  if (parent.socket.length === 0 || parent.socket.includes('\0')) {
+    return Promise.resolve({
+      kind: 'refused',
+      reason: `the parent CPU pool's endpoint ${JSON.stringify(parent.socket)} is not a socket path`,
+    });
+  }
+  const key = flightKey.slice(0, MAX_TASK_LENGTH);
+  let resolve!: (join: FlightJoin) => void;
+  const promise = new Promise<FlightJoin>((done) => {
+    resolve = done;
+  });
+  const wait = new CpuLeaseWait();
+  // eslint-disable-next-line deadline/no-unbounded-wait -- WHY unbounded: control-bounded connect/send and heartbeat-silence-bounded follower wait via armWait()
+  const connection = connect(parent.socket);
+  let state: 'connecting' | 'asked' | 'follower' | 'leader' | 'settled' = 'connecting';
+  let buffered = '';
+  let timer: NodeJS.Timeout | undefined;
+  let resolveRecorded: (() => void) | null = null;
+  let leaderCompleted = false;
+
+  const settle = (outcome: FlightJoin): void => {
+    if (state === 'settled') return;
+    state = 'settled';
+    clearTimeout(timer);
+    if (outcome.kind !== 'leader') {
+      connection.destroy();
+    }
+    resolve(outcome);
+  };
+
+  const armWait = (): void => {
+    if (state === 'settled' || state === 'leader') return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      wait.look();
+      const failure = wait.expired();
+      if (failure === null) {
+        armWait();
+        return;
+      }
+      const peer = failure.server === null ? parent.socket : `${parent.socket} (pid ${failure.server})`;
+      settle({
+        kind: 'refused',
+        reason: `${failure.code}: cpu-pool flight: the endpoint ${peer} exceeded ${failure.boundMs} ms (waited ${failure.elapsedMs} ms; last progress: ${failure.last})`,
+        wait: { ...failure, socket: parent.socket },
+      });
+    }, wait.remainingMs());
+  };
+
+  armWait();
+
+  const onLine = (line: string): void => {
+    if (state === 'settled') return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      if (state === 'leader') {
+        resolveRecorded?.();
+        connection.destroy();
+      } else {
+        settle({ kind: 'refused', reason: `the cpu-pool flight endpoint ${parent.socket} sent invalid JSON: ${line}` });
+      }
+      return;
+    }
+    if (!isFlightReply(parsed)) {
+      if (state === 'leader') {
+        resolveRecorded?.();
+        connection.destroy();
+      } else {
+        settle({
+          kind: 'refused',
+          reason: `the cpu-pool flight endpoint ${parent.socket} answered something unexpected: ${line}`,
+        });
+      }
+      return;
+    }
+    if ('progress' in parsed) {
+      if (state === 'leader') return;
+      if (!wait.heartbeat(parsed.progress)) {
+        settle({
+          kind: 'refused',
+          reason: `the cpu-pool flight endpoint ${parent.socket} sent non-advancing progress: ${line}`,
+        });
+      } else {
+        armWait();
+      }
+      return;
+    }
+    if (!parsed.ok) {
+      settle({ kind: 'refused', reason: `the cpu-pool flight endpoint refused (${parsed.code}: ${parsed.error})` });
+      return;
+    }
+    if (parsed.flight === 'recorded') {
+      resolveRecorded?.();
+      resolveRecorded = null;
+      connection.destroy();
+      return;
+    }
+    if (state === 'asked' && parsed.flight === 'leader') {
+      state = 'leader';
+      clearTimeout(timer);
+      const complete = async (outcome: FlightOutcome): Promise<void> => {
+        if (leaderCompleted || connection.destroyed) return;
+        leaderCompleted = true;
+        const msg: CompleteFlightRequest =
+          outcome.status === 'succeeded'
+            ? { op: 'complete-flight', version: CPU_POOL_PROTOCOL_VERSION, flightKey: key, status: 'succeeded' }
+            : {
+                op: 'complete-flight',
+                version: CPU_POOL_PROTOCOL_VERSION,
+                flightKey: key,
+                status: 'failed',
+                exitCode: outcome.exitCode,
+                error: outcome.error.slice(0, 1024),
+              };
+        const acked = new Promise<void>((done) => {
+          resolveRecorded = done;
+          connection.once('close', done);
+        });
+        connection.write(`${JSON.stringify(msg)}\n`);
+        await acked;
+      };
+      resolve({
+        kind: 'leader',
+        complete,
+        abort: () => {
+          leaderCompleted = true;
+          connection.destroy();
+        },
+      });
+      return;
+    }
+    if (state === 'asked' && parsed.flight === 'follower') {
+      state = 'follower';
+      wait.queued(parsed.server);
+      armWait();
+      return;
+    }
+    if ((state === 'asked' || state === 'follower') && parsed.flight === 'result') {
+      const waited = state === 'follower';
+      const outcome: FlightOutcome =
+        parsed.status === 'succeeded'
+          ? { status: 'succeeded' }
+          : { status: 'failed', exitCode: parsed.exitCode, error: parsed.error };
+      settle({ kind: 'result', outcome, waited });
+      return;
+    }
+    settle({ kind: 'refused', reason: `the cpu-pool flight endpoint answered out of turn: ${line}` });
+  };
+
+  connection.on('connect', () => {
+    state = 'asked';
+    const req: JoinFlightRequest = {
+      op: 'join-flight',
+      version: CPU_POOL_PROTOCOL_VERSION,
+      flightKey: key,
+      ...(task === undefined ? {} : { task: task.slice(0, MAX_TASK_LENGTH) }),
+    };
+    connection.write(`${JSON.stringify(req)}\n`, () => {
+      wait.sent();
+      armWait();
+    });
+  });
+
+  connection.on('data', (chunk: Buffer) => {
+    buffered += chunk.toString('utf8');
+    for (let nl = buffered.indexOf('\n'); nl !== -1; nl = buffered.indexOf('\n')) {
+      const line = buffered.slice(0, nl);
+      buffered = buffered.slice(nl + 1);
+      onLine(line);
+    }
+  });
+
+  connection.on('error', (error) => {
+    if (state === 'connecting') {
+      settle({ kind: 'absent', reason: `nothing answers for cpu-pool flight at ${parent.socket} (${error.message})` });
+    } else if (state !== 'leader') {
+      settle({ kind: 'refused', reason: error.message });
+    }
+  });
+
+  connection.on('close', () => {
+    resolveRecorded?.();
+    resolveRecorded = null;
+    if (state !== 'leader' && state !== 'settled') {
+      settle({
+        kind: 'refused',
+        reason: `the cpu-pool flight connection at ${parent.socket} closed before completing`,
+      });
+    }
+  });
+
+  if (withdrawn !== undefined) {
+    const onAbort = (): void => {
+      if (state !== 'leader' && state !== 'settled') {
+        settle({ kind: 'refused', reason: 'the cpu-pool flight wait was cancelled' });
+      }
+    };
+    if (withdrawn.aborted) onAbort();
+    else withdrawn.addEventListener('abort', onAbort, { once: true });
+  }
+
+  return promise;
+}
+
+/**
+ * One token of `parent` asked for one test case of a leaf that holds a grant of it, named `task` in the request.
  */
 export function lendParentToken(parent: InheritedCpuPool, task: string, left: number): CaseCore {
   const withdrawn = new AbortController();
   const lease = holdLease(
     parent.socket,
-    { op: 'cpu-pool', want: 1, lend: true, left: Math.max(0, Math.round(left)), task: task.slice(0, MAX_TASK_LENGTH) },
+    {
+      op: 'cpu-pool',
+      version: CPU_POOL_PROTOCOL_VERSION,
+      want: 1,
+      lend: true,
+      left: Math.max(0, Math.round(left)),
+      task: task.slice(0, MAX_TASK_LENGTH),
+    },
     'the parent CPU pool',
     new CpuLeaseWait(),
     undefined,
@@ -315,12 +664,9 @@ export function lendParentToken(parent: InheritedCpuPool, task: string, left: nu
   };
 }
 
-/** A request's `task` is at most this long (`CpuPoolRequest`). */
 const MAX_TASK_LENGTH = 256;
-/** A thrown value's message. */
 const describe = (error: unknown): string => (error instanceof Error ? error.message : String(error));
 
-/** Write `count` token bytes to the fifo's descriptor; a short write throws. The fifo holds a pipe buffer of them. */
 function writeTokens(fd: number, count: number): void {
   if (count === 0) {
     return;
@@ -331,7 +677,6 @@ function writeTokens(fd: number, count: number): void {
   }
 }
 
-/** Up to `most` token bytes read from the fifo's non-blocking descriptor: 0 when it is empty. */
 function readTokens(fd: number, into: Buffer, most: number): number {
   try {
     return readSync(fd, into, 0, Math.min(most, into.length), null);
@@ -344,11 +689,6 @@ function readTokens(fd: number, into: Buffer, most: number): number {
   }
 }
 
-/**
- * Make the jobserver fifo at `path`, mode 0600, holding `bytes` tokens. Node has no mkfifo, so the system's `mkfifo`
- * makes it. The pool keeps it open read-write and non-blocking: the fifo always has a writer, so its bytes outlive
- * every client that opens and closes it, and the pool's own reads and writes never block.
- */
 async function makeJobserverFifo(
   path: string,
   bytes: number,
@@ -378,7 +718,6 @@ async function makeJobserverFifo(
   return { ok: true, fd };
 }
 
-/** The one Bun API the readability wait uses: a descriptor read as Bun's own poll-driven byte stream. */
 interface BunFileStreams {
   file(fd: number): { stream(): ReadableStream<Uint8Array> };
 }
@@ -388,24 +727,12 @@ function isBunFileStreams(runtime: unknown): runtime is BunFileStreams {
 }
 
 const bunRuntime: unknown = Reflect.get(globalThis, 'Bun');
-/** Bun's file streams when this process runs on Bun, else null (Node). */
 const bunFiles: BunFileStreams | null = isBunFileStreams(bunRuntime) ? bunRuntime : null;
 
-/** A wait for the fifo to become readable, until `stop`. */
 interface FifoWatch {
   stop(): void;
 }
 
-/**
- * Wait, event-driven, for token bytes in the fifo at `path`: no polling loop and no blocking read on the threadpool.
- * A fresh non-blocking read descriptor is watched by the runtime's event loop. Every byte it reads is taken from the
- * fifo and reaches `took` as tokens in hand, also after `stop`; `stop` leaves unread bytes in the fifo.
- *
- * Node watches the descriptor as a libuv pipe stream (`net.Socket({ fd })`). Bun's `node:net` never reads a fifo, and
- * its `tty` and `fs` read streams leave a blocking read behind that takes the next token after they are destroyed
- * (measured on Bun 1.4.3), so on Bun the wait reads through `Bun.file(fd).stream()`, which polls the descriptor and
- * leaves the fifo untouched when cancelled.
- */
 function watchFifo(
   path: string,
   took: (bytes: number) => void,
@@ -461,8 +788,40 @@ function watchFifo(
   }
   reader.on('data', (chunk: Buffer) => took(chunk.length));
   reader.on('error', (error) => failed(error.message));
-  // Destroying the stream closes its descriptor and stops its reads at once.
   return { ok: true, watch: { stop: () => reader.destroy() } };
+}
+
+function parseWireMemory(request: CpuPoolRequest): { ok: true; memory: MemoryModel } | { ok: false; error: string } {
+  const version = request.version ?? 1;
+  if (version !== 1 && version !== CPU_POOL_PROTOCOL_VERSION) {
+    return {
+      ok: false,
+      error: `unsupported cpu-pool protocol version ${version}; supported versions are 1 and ${CPU_POOL_PROTOCOL_VERSION}`,
+    };
+  }
+  if (version === 1) {
+    if (request.floorKiB !== undefined || request.lockIds !== undefined || typeof request.memory === 'object') {
+      return {
+        ok: false,
+        error: `cpu-pool protocol v1 does not allow tagged memory, floorKiB, or lockIds; use version ${CPU_POOL_PROTOCOL_VERSION}`,
+      };
+    }
+    const bytes = request.memory ?? 0;
+    const model =
+      request.parallelism !== undefined ? proportionalMemory(bytes, request.parallelism) : flatMemory(bytes);
+    return { ok: true, memory: model };
+  }
+  // Protocol v2
+  if (request.parallelism !== undefined || typeof request.memory === 'number') {
+    return {
+      ok: false,
+      error: `cpu-pool protocol v${CPU_POOL_PROTOCOL_VERSION} requires tagged memory ({kind:'flat'|'proportional'|'affine'}) without legacy parallelism`,
+    };
+  }
+  if (request.memory === undefined) {
+    return { ok: true, memory: flatMemory(0) };
+  }
+  return { ok: true, memory: request.memory };
 }
 
 /**
@@ -470,7 +829,6 @@ function watchFifo(
  * grants, ends its child connections, drains its jobserver fifo and removes its directory. A run's own
  * pool charges its grants against `memory` and says each grant with what the run's bound holds live
  * (`liveUsage`); a sub-pool charges none (null).
- * Setup failures are values; a non-positive or unsafe count is a programmer bug and throws.
  */
 export async function createCpuPool(
   tokens: number,
@@ -502,42 +860,45 @@ export async function createCpuPool(
   }
   const jobserver = fifo.fd;
   let capacity = tokens;
-  // The pool reads at most what it holds at once: the fifo carries no more of its tokens than that.
   let scratch = Buffer.allocUnsafe(capacity);
-  // The holder's implicit first token, while a socket child holds it.
   let slotLent = false;
-  // The bytes the children holding grants are charged, against `memory`.
   let heldMemory = 0;
-  // The children holding a grant, and whether one of them runs alone.
   let holders = 0;
   let aloneHolder = false;
-  // The tokens socket grants hold, the leaves that hold fewer than they asked and take no gate, and what the pool says
-  // of both when it closes.
+  let oversizedHolder = false;
   let heldTokens = 0;
   let starvedHolders = 0;
   let partialGrants = 0;
   let lentGrants = 0;
+  let nextWaiterId = 1;
+  let heldGrants: HeldGrant[] = [];
+  const heldLocks = new Set<string>();
+  const flights = new Map<string, FlightState>();
   const idle = new IdleBesideStarved(lending.now());
-  // A leaf return arms this one-shot window. A later leaf return replaces it; a case return does not.
   let settle: NodeJS.Timeout | undefined;
-  // The readability wait while the queue's head finds no token, else undefined.
   let watch: FifoWatch | undefined;
   let closing = false;
   let listening = false;
   let shut: Promise<CloseOutcome> | undefined;
-  // Every failure the pool records, including one its listener reports while it runs. The outcome reads them.
   const failures: string[] = [];
   const queue: Waiter[] = [];
   const children = new Set<Socket>();
-  // This callback runs on the pool's actor, so it proves the same loop that admits and grants is turning.
   let progress = 0;
   const heartbeat = setInterval(() => {
     progress += 1;
     if (syncCapacity()) {
       drain(0);
     }
+    const beat = frame({ ok: true, progress });
     for (const { child } of queue) {
-      if (child.socket.writable) child.socket.write(frame({ ok: true, progress }));
+      if (child.socket.writable) child.socket.write(beat);
+    }
+    for (const flight of flights.values()) {
+      if (flight.kind === 'running') {
+        for (const follower of flight.followers) {
+          if (follower.socket.writable) follower.socket.write(beat);
+        }
+      }
     }
   }, HEARTBEAT_MS);
   let resolveStarted!: (failure: Error | null) => void;
@@ -545,7 +906,6 @@ export async function createCpuPool(
     resolveStarted = done;
   });
 
-  // A fault in the pool's own fifo, said and recorded; the pool then closes, as on a listener failure.
   const fail = (failure: string): void => {
     failures.push(failure);
     process.stderr.write(`bounded-exec: the CPU pool at ${socketPath} failed: ${failure}\n`);
@@ -560,8 +920,6 @@ export async function createCpuPool(
     }
   };
 
-  // In containers whose cpuset expands mid-run as sibling jobs finish (e.g. Incus `limits.cpu`),
-  // grow the live pool's jobserver fifo so queued/lending leaves immediately use newly freed cores.
   const syncCapacity = (): boolean => {
     if (closing || refreshCapacity === undefined) return false;
     const next = refreshCapacity();
@@ -578,7 +936,6 @@ export async function createCpuPool(
     watch = undefined;
   };
 
-  // The head found no token: wake when a holder outside the pool, such as Cargo, writes one back.
   const watchForTokens = (): void => {
     if (watch !== undefined) {
       return;
@@ -593,12 +950,23 @@ export async function createCpuPool(
     }
   };
 
-  // FIFO (`admit`): the head takes `min(want, available)` as one grant once any token is available and, in a run's
-  // pool, its charge fits beside the holders'; available is the fifo bytes it can read without blocking plus the
-  // implicit slot while no child holds it. `arrived` is bytes the readability wait already took. A waiting child holds
-  // nothing, so no child waits while it holds tokens another child needs. Whatever bytes are in hand when no head can
-  // use them go straight back to the fifo. A head that waits for memory watches the fifo for nothing: only a holder's
-  // close frees memory, and that close drains again.
+  const finishFlight = (flightKey: string, result: FlightOutcome): void => {
+    const existing = flights.get(flightKey);
+    if (existing === undefined || existing.kind === 'done') return;
+    flights.set(flightKey, { kind: 'done', result });
+    const reply: CpuPoolReply =
+      result.status === 'succeeded'
+        ? { ok: true, flight: 'result', status: 'succeeded' }
+        : { ok: true, flight: 'result', status: 'failed', exitCode: result.exitCode, error: result.error };
+    const encoded = frame(reply);
+    for (const follower of existing.followers) {
+      follower.phase = { kind: 'done' };
+      if (follower.socket.writable) follower.socket.end(encoded);
+      else follower.socket.destroy();
+    }
+    existing.followers.clear();
+  };
+
   function drain(arrived: number): void {
     if (closing) {
       stopWatching();
@@ -607,7 +975,6 @@ export async function createCpuPool(
     if (queue.length > 0) {
       syncCapacity();
     }
-    // A child that half-closed or failed while queued leaves the line. Its `close` finds it gone from the queue.
     for (let at = queue.length - 1; at >= 0; at -= 1) {
       if (queue[at]?.child.socket.writable === false) queue.splice(at, 1);
     }
@@ -628,12 +995,21 @@ export async function createCpuPool(
       queue,
       inHand + (slotLent ? 0 : 1),
       memory === null ? null : { capacity: memory.bytes, held: heldMemory },
-      { holders, alone: aloneHolder },
+      { holders, alone: aloneHolder || oversizedHolder, locks: heldLocks },
       settle === undefined,
     );
-    queue.splice(0, admission.grants.length);
+    // CRITICAL: remove granted entries by request ID (never by prefix splice), so lock-blocked
+    // waiters remain queued at 0 CPU / 0 RAM while runnable disjoint peers behind them proceed.
+    if (admission.grants.length > 0) {
+      const grantedIds = new Set(admission.grants.map((grant) => grant.request.id));
+      for (let at = queue.length - 1; at >= 0; at -= 1) {
+        const entry = queue[at];
+        if (entry !== undefined && grantedIds.has(entry.id)) {
+          queue.splice(at, 1);
+        }
+      }
+    }
     for (const { request, tokens: granted, charge, oversized } of admission.grants) {
-      // Fifo bytes first, the implicit slot last.
       const bytes = Math.min(granted, inHand);
       inHand -= bytes;
       const slot = granted > bytes;
@@ -647,15 +1023,28 @@ export async function createCpuPool(
       if (starved) starvedHolders += 1;
       if (request.lend === true) lentGrants += 1;
       if (request.alone === true) aloneHolder = true;
+      if (oversized) oversizedHolder = true;
+      for (const lock of request.lockIds) {
+        heldLocks.add(lock);
+      }
+      heldGrants.push({
+        id: request.id,
+        tokens: granted,
+        charge,
+        exclusive: request.alone === true || oversized,
+      });
       request.child.phase = {
         kind: 'holding',
+        id: request.id,
         bytes,
         slot,
         memory: charge,
         alone: request.alone === true,
+        oversized,
         tokens: granted,
         starved,
         lend: request.lend === true,
+        lockIds: request.lockIds,
       };
       request.child.socket.write(
         frame(
@@ -677,9 +1066,6 @@ export async function createCpuPool(
         );
       }
     }
-    // Watch the jobserver fifo only when at least one token is held outside socket children (e.g. by
-    // Cargo reading the fifo directly). When socket children hold all `capacity` tokens, their own
-    // socket `close` handlers wake `drain(0)` directly, avoiding constant fifo fd open/destroy churn.
     if (admission.waiting === 'cpu' && heldTokens < capacity) {
       watchForTokens();
     } else {
@@ -701,61 +1087,85 @@ export async function createCpuPool(
     }
     const child: Child = { socket, phase: { kind: 'reading' } };
     children.add(socket);
-    // The child's own process reports a socket error. Accounting comes from `close`, the one event that
-    // reports every way a socket ends.
     socket.on('error', () => socket.destroy());
     socket.on('close', () => {
       children.delete(socket);
-      if (child.phase.kind === 'queued') {
-        const at = queue.findIndex((waiter) => waiter.child === child);
-        if (at !== -1) {
-          queue.splice(at, 1);
-        }
-      } else if (child.phase.kind === 'holding') {
-        // A closing pool drains its fifo whole; until then the bytes go back for the next holder.
-        if (child.phase.slot) slotLent = false;
-        heldMemory -= child.phase.memory;
-        holders -= 1;
-        heldTokens -= child.phase.tokens;
-        if (child.phase.starved) starvedHolders -= 1;
-        // What a leaf returns is its successor's first: Nx starts the run's next task as this one ends.
-        if (!closing && !child.phase.lend && lending.settleMs > 0) {
-          clearTimeout(settle);
-          settle = setTimeout(() => {
-            settle = undefined;
-            drain(0);
-          }, lending.settleMs);
-          settle.unref();
-        }
-        if (child.phase.alone) aloneHolder = false;
-        if (!closing) returnTokens(child.phase.bytes);
-      }
+      const phase = child.phase;
       child.phase = { kind: 'done' };
+      switch (phase.kind) {
+        case 'reading':
+        case 'done':
+          break;
+        case 'queued': {
+          const at = queue.findIndex((waiter) => waiter.id === phase.id);
+          if (at !== -1) {
+            queue.splice(at, 1);
+          }
+          break;
+        }
+        case 'holding': {
+          // Release-once accounting via the Bend2-proven `release_holder` kernel.
+          const released = releaseHeldGrant(phase.id, 0, heldMemory, heldGrants);
+          if (released.released) {
+            heldGrants = [...released.holders];
+            heldMemory = released.held;
+            if (phase.slot) slotLent = false;
+            holders -= 1;
+            heldTokens -= phase.tokens;
+            if (phase.starved) starvedHolders -= 1;
+            for (const lock of phase.lockIds) {
+              heldLocks.delete(lock);
+            }
+            if (phase.alone) aloneHolder = false;
+            if (phase.oversized) oversizedHolder = false;
+            if (!closing && !phase.lend && lending.settleMs > 0) {
+              clearTimeout(settle);
+              settle = setTimeout(() => {
+                settle = undefined;
+                drain(0);
+              }, lending.settleMs);
+              settle.unref();
+            }
+            if (!closing) returnTokens(phase.bytes);
+          }
+          break;
+        }
+        case 'flight-leader': {
+          const flight = flights.get(phase.flightKey);
+          if (flight?.kind === 'running' && flight.leader === child) {
+            finishFlight(phase.flightKey, {
+              status: 'failed',
+              exitCode: 1,
+              error: 'precompile leader disconnected before completing',
+            });
+          }
+          break;
+        }
+        case 'flight-follower': {
+          const flight = flights.get(phase.flightKey);
+          if (flight?.kind === 'running') {
+            flight.followers.delete(child);
+          }
+          break;
+        }
+      }
       drain(0);
     });
     let buffered: Buffer = EMPTY;
-    // Refusing releases what the connection buffered: a refused request holds no storage.
     const rejectRequest = (error: string): void => {
       buffered = EMPTY;
       refuse(child, error);
     };
     socket.on('data', (chunk: Buffer) => {
-      // A refusal already ended the writable side. Discard remaining request bytes without resetting
-      // the socket: an RST here can erase the typed refusal before the peer reads it.
       if (child.phase.kind === 'done') return;
-      if (child.phase.kind !== 'reading') {
-        // A child that writes past its one request has broken the protocol. Its grant or place in line
-        // ends with the connection, and `close` returns whatever it held.
+      if (child.phase.kind !== 'reading' && child.phase.kind !== 'flight-leader') {
         socket.destroy();
         return;
       }
-      // Bound the total before copying: one request is at most MAX_REQUEST_BYTES and its newline, so a
-      // larger total is refused without copying any of it, however much one chunk carries.
       if (buffered.length + chunk.length > MAX_REQUEST_BYTES + 1) {
         rejectRequest(TOO_LONG);
         return;
       }
-      // The first chunk is the buffer itself: a request that arrives whole is never copied.
       buffered = buffered.length === 0 ? chunk : Buffer.concat([buffered, chunk]);
       const newline = buffered.indexOf(0x0a);
       const lineBytes = newline === -1 ? buffered.length : newline;
@@ -767,7 +1177,7 @@ export async function createCpuPool(
         return;
       }
       if (newline !== buffered.length - 1) {
-        rejectRequest('a connection makes one request; this one sent more');
+        rejectRequest('a connection makes one request at a time; this one sent more');
         return;
       }
       const line = buffered.subarray(0, newline).toString('utf8');
@@ -779,32 +1189,110 @@ export async function createCpuPool(
         if (!(error instanceof SyntaxError)) throw error;
         parsed = undefined;
       }
-      if (!isRequest(parsed)) {
+
+      // Second line from an active singleflight leader: `complete-flight`.
+      if (child.phase.kind === 'flight-leader') {
+        if (!isCompleteFlightRequest(parsed)) {
+          refuse(
+            child,
+            'a singleflight leader completes with {"op":"complete-flight","version":2,"flightKey":...,"status":"succeeded"|"failed"}',
+          );
+          return;
+        }
+        if (parsed.version !== CPU_POOL_PROTOCOL_VERSION) {
+          refuse(child, `unsupported cpu-pool flight protocol version ${parsed.version}`);
+          return;
+        }
+        if (parsed.flightKey !== child.phase.flightKey) {
+          refuse(child, `complete-flight key ${parsed.flightKey} does not match ${child.phase.flightKey}`);
+          return;
+        }
+        const outcome: FlightOutcome =
+          parsed.status === 'succeeded'
+            ? { status: 'succeeded' }
+            : { status: 'failed', exitCode: parsed.exitCode ?? 1, error: parsed.error ?? 'precompile failed' };
+        child.phase = { kind: 'done' };
+        finishFlight(parsed.flightKey, outcome);
+        socket.end(frame({ ok: true, flight: 'recorded' }));
+        return;
+      }
+
+      // Initial line: either `join-flight` or `cpu-pool`.
+      if (isJoinFlightRequest(parsed)) {
+        if (parsed.version !== CPU_POOL_PROTOCOL_VERSION) {
+          refuse(
+            child,
+            `unsupported cpu-pool flight protocol version ${parsed.version}; expected ${CPU_POOL_PROTOCOL_VERSION}`,
+          );
+          return;
+        }
+        const existing = flights.get(parsed.flightKey);
+        if (existing === undefined) {
+          flights.set(parsed.flightKey, { kind: 'running', leader: child, followers: new Set() });
+          child.phase = { kind: 'flight-leader', flightKey: parsed.flightKey };
+          socket.write(frame({ ok: true, flight: 'leader', server: process.pid }));
+        } else if (existing.kind === 'running') {
+          existing.followers.add(child);
+          child.phase = { kind: 'flight-follower', flightKey: parsed.flightKey };
+          socket.write(frame({ ok: true, flight: 'follower', server: process.pid }));
+        } else {
+          child.phase = { kind: 'done' };
+          const reply: CpuPoolReply =
+            existing.result.status === 'succeeded'
+              ? { ok: true, flight: 'result', status: 'succeeded' }
+              : {
+                  ok: true,
+                  flight: 'result',
+                  status: 'failed',
+                  exitCode: existing.result.exitCode,
+                  error: existing.result.error,
+                };
+          socket.end(frame(reply));
+        }
+        return;
+      }
+
+      if (!isCpuPoolRequest(parsed)) {
         refuse(
           child,
-          'a request is {"op":"cpu-pool","want":<a whole number of tokens, at least 1>,"memory"?:<bytes it is charged>}',
+          'a request is {"op":"cpu-pool","version"?:2,"want":<tokens >= 1>,"memory"?:<tagged model or bytes>,"floorKiB"?:<KiB>,"lockIds"?:<string[]>}',
         );
         return;
       }
-      if (parsed.lend === true && (parsed.want !== 1 || parsed.memory !== undefined || parsed.alone === true)) {
+      const parsedMemory = parseWireMemory(parsed);
+      if (!parsedMemory.ok) {
+        refuse(child, parsedMemory.error);
+        return;
+      }
+      if (
+        parsed.lend === true &&
+        (parsed.want !== 1 ||
+          parsed.memory !== undefined ||
+          parsed.floorKiB !== undefined ||
+          (parsed.lockIds !== undefined && parsed.lockIds.length > 0) ||
+          parsed.alone === true)
+      ) {
         refuse(
           child,
           'a lent request is one token for one test case: {"op":"cpu-pool","want":1,"lend":true,"task"?:<its case>}',
         );
         return;
       }
-      const request = parsed;
-      child.phase = { kind: 'queued' };
+      const id = nextWaiterId;
+      nextWaiterId += 1;
+      child.phase = { kind: 'queued', id };
       const waiter: Waiter = {
+        id,
         child,
-        want: request.want,
-        memory: request.memory ?? 0,
-        parallelism: request.parallelism,
-        task: request.task,
-        alone: request.alone,
-        lend: request.lend,
-        left: request.left,
-        gated: request.gated,
+        want: parsed.want,
+        memory: parsedMemory.memory,
+        floor: parsed.floorKiB !== undefined && parsed.floorKiB > 0 ? parsed.floorKiB * KIB : undefined,
+        lockIds: parsed.lockIds !== undefined && parsed.lockIds.length > 0 ? [...new Set(parsed.lockIds)].sort() : [],
+        task: parsed.task,
+        alone: parsed.alone,
+        lend: parsed.lend,
+        left: parsed.left,
+        gated: parsed.gated,
       };
       queue.splice(place(queue, waiter), 0, waiter);
       socket.write(frame({ ok: true, lease: 'queued', server: process.pid }));
@@ -814,8 +1302,6 @@ export async function createCpuPool(
 
   const server: Server = createServer(serve);
 
-  // Memoized: the first call does the teardown, every later call awaits its outcome. The outcome
-  // collects every cleanup failure as text, so the teardown itself never rejects.
   const shutdown = (): Promise<CloseOutcome> => {
     shut ??= (async (): Promise<CloseOutcome> => {
       closing = true;
@@ -838,8 +1324,6 @@ export async function createCpuPool(
           });
         });
       }
-      // The fifo's bytes are drained before it goes: a Cargo that outlives the pool keeps its descriptor and the tokens
-      // it holds, and takes no more.
       try {
         let drained = readTokens(jobserver, scratch, scratch.length);
         while (drained > 0) drained = readTokens(jobserver, scratch, scratch.length);
@@ -863,8 +1347,6 @@ export async function createCpuPool(
     return shut;
   };
 
-  // Upstream loss and a server failure close the pool with no caller to return to. A failed close is
-  // written to stderr and stays cached for the owner's own `close()`; the callback never rejects.
   const closeInBackground = (): void => {
     void shutdown().then((outcome) => {
       if (!outcome.ok) {
@@ -880,7 +1362,6 @@ export async function createCpuPool(
       resolveStarted(error);
       return;
     }
-    // The failure joins the pool's outcome, so the owner's close reports it as an ordinary failure.
     failures.push(`it failed while listening: ${error.message}`);
     process.stderr.write(`bounded-exec: the CPU pool at ${socketPath} failed: ${error.message}\n`);
     closeInBackground();
@@ -904,8 +1385,6 @@ export async function createCpuPool(
     return abort(CLOSED_WHILE_MADE);
   }
   try {
-    // Until this runs the socket carries the umask's mode, which is safe: the 0700 directory above it
-    // denies every other user the path.
     await chmod(socketPath, 0o600);
   } catch (error) {
     return abort(`the CPU pool's socket could not be made private: ${describe(error)}`);

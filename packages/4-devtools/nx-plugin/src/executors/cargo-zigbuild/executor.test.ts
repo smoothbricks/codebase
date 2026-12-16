@@ -294,6 +294,43 @@ describe('cargo-zigbuild executor', () => {
     }
   });
 
+  it('serializes conflicting Cargo lock groups at 0 CPU tokens while admitting disjoint peers beside them', async () => {
+    const made = await createCpuPool(8, new Promise<void>(() => {}), null);
+    if (!made.ok) throw new Error(made.error);
+    try {
+      const first = await acquireZigbuildCpuPool({ ...made.pool.environment }, 'cowshed:helper-bin-arm64-linux', {
+        want: 4,
+        lockIds: ['cargo-build:/repo/target:release'],
+      });
+      if (!first.ok) throw new Error(first.error);
+      expect(first.value.tokens).toBe(4);
+
+      // Conflicting release build queues at 0 CPU tokens until `first` finishes.
+      const blockedCli = acquireZigbuildCpuPool({ ...made.pool.environment }, 'cowshed:cli-x64-linux', {
+        want: 4,
+        lockIds: ['cargo-build:/repo/target:release'],
+      });
+      // Disjoint debug build behind it gets its full 4 tokens immediately.
+      const disjointDebug = await acquireZigbuildCpuPool({ ...made.pool.environment }, 'cowshed:napi-debug', {
+        want: 4,
+        lockIds: ['cargo-build:/repo/target:debug'],
+      });
+      if (!disjointDebug.ok) throw new Error(disjointDebug.error);
+      expect(disjointDebug.value.tokens).toBe(4);
+
+      // Releasing `first` unblocks `blockedCli` with its full 4 tokens (never a stranded partial grant).
+      await first.value.release();
+      const cli = await blockedCli;
+      if (!cli.ok) throw new Error(cli.error);
+      expect(cli.value.tokens).toBe(4);
+      expect(cli.value.env.CARGO_BUILD_JOBS).toBe('4');
+      await cli.value.release();
+      await disjointDebug.value.release();
+    } finally {
+      await made.pool.close();
+    }
+  });
+
   //#region smoo/cowshed!n/a-closed-sub-pool-leaves-its-holder-whole
   it("leaves the executor able to load Nx's native binding once its CPU lease closes, under the shell's Node", () => {
     // Nx forks the executor with the Node the shell puts on PATH, and the executor reads its Cargo resolution, which

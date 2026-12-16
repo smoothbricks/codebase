@@ -3907,11 +3907,12 @@ function createNapiTargets(
       continue;
     }
     // macOS addons need Apple's SDK, which zig does not carry: the napi CLI
-    // drives the host's own toolchain and writes the platform `.d.ts`.
+    // drives the host's own toolchain and writes the platform `.d.ts`. Route the
+    // compile through bounded-exec so it gets measured memory/lock-group admission.
     const platformBuild = (profile: CargoProfile): string =>
       `${napiCommand} build${CARGO_PROFILE_FLAG[profile]} --platform --no-js --dts ${config.binaryName}.${convention.outputName}.d.ts --target ${triple} ${commonCommand} --output-dir ${runOutputDirectory}${recordInputs(triple, profile, runOutputDirectory)}`;
     targets[targetName] = {
-      executor: 'nx:run-commands',
+      executor: '@smoothbricks/nx-plugin:bounded-exec',
       metadata: CARGO_PRODUCER_METADATA,
       cache: true,
       ...(buildInputsTool.length > 0 ? { dependsOn: buildInputsTool } : {}),
@@ -3921,6 +3922,8 @@ function createNapiTargets(
         cwd: cargoCwd,
         command: platformBuild('dev'),
         outputDir: outputs.dev,
+        timeoutMs: 1_200_000,
+        killAfterMs: 10_000,
       },
       configurations: {
         [RELEASE_CONFIGURATION]: { command: platformBuild('release'), outputDir: outputs.release },
