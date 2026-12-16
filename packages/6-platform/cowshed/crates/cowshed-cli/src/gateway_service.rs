@@ -901,6 +901,7 @@ where
         );
         // Held until the restarted gateway serves: it took the listeners before it bound anything.
         let _carrying = carry_listeners(&paths.control_socket, downgrade);
+        migrate_legacy_linux_dirs(&home);
         ensure_required_directories(&mut executor, &spec)?;
         ensure_companion_unit(&mut executor, &spec)?;
         let written = executor.execute_install(&plan).map_err(launchd_error)?;
@@ -3871,6 +3872,65 @@ where
 /// Make the directories `spec`'s definition needs before the service manager can start it
 /// ([`LaunchAgentSpec::required_directories`]), each at its mode, when they are not already
 /// there so. None where the manager makes what a definition names.
+/// Best-effort one-time migration on Linux from legacy `~/Library/{Application Support,Logs}`
+/// locations to `~/.local/{share,state}/cowshed` so credentials, land-turn logs, and daemon logs
+/// carry over seamlessly across `cowshed setup`. Leaves running legacy binaries untouched while
+/// older workspace supervisors finish draining.
+#[cfg(target_os = "linux")]
+fn migrate_legacy_linux_dirs(home: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn copy_tree_if_missing(from: &Path, to: &Path, dir_mode: u32, file_mode: Option<u32>) {
+        let Ok(entries) = fs::read_dir(from) else {
+            return;
+        };
+        if fs::create_dir_all(to).is_err() {
+            return;
+        }
+        let _ = fs::set_permissions(to, fs::Permissions::from_mode(dir_mode));
+        for entry in entries.flatten() {
+            let src = entry.path();
+            let dst = to.join(entry.file_name());
+            let Ok(meta) = fs::symlink_metadata(&src) else {
+                continue;
+            };
+            if meta.is_dir() {
+                copy_tree_if_missing(&src, &dst, dir_mode, file_mode);
+            } else if meta.is_file()
+                && !dst.exists()
+                && fs::copy(&src, &dst).is_ok()
+                && let Some(mode) = file_mode
+            {
+                let _ = fs::set_permissions(&dst, fs::Permissions::from_mode(mode));
+            }
+        }
+    }
+
+    let legacy_support = home.join("Library/Application Support/dev.cowshed");
+    copy_tree_if_missing(
+        &legacy_support.join("credentials"),
+        &cowshed_core::host_dirs::credentials_directory(home),
+        0o700,
+        Some(0o600),
+    );
+    copy_tree_if_missing(
+        &legacy_support.join("land-turn"),
+        &cowshed_core::host_dirs::land_turn_directory(home),
+        0o755,
+        None,
+    );
+    let legacy_log = home.join("Library/Logs/cowshed/daemon-stderr.log");
+    let new_logs = cowshed_core::host_dirs::logs_directory(home);
+    let new_log = new_logs.join("daemon-stderr.log");
+    if legacy_log.is_file() && !new_log.exists() && fs::create_dir_all(&new_logs).is_ok() {
+        let _ = fs::set_permissions(&new_logs, fs::Permissions::from_mode(0o700));
+        let _ = fs::copy(&legacy_log, &new_log);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn migrate_legacy_linux_dirs(_home: &Path) {}
+
 fn ensure_required_directories<F, C>(
     executor: &mut LaunchdExecutor<F, C>,
     spec: &LaunchAgentSpec,

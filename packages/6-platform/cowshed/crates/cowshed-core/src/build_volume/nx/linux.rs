@@ -286,7 +286,7 @@ pub fn tree_holds(census: &CensusScope, root: &Path) -> io::Result<Vec<TreeHold>
 /// The processes `census` asks about ([`crate::census::asked`]): of every live pid, those its reach
 /// covers. Linux records no unique id, so no lease passes a process over: its census asks every
 /// process in its reach. The one walker every Linux census starts from ([`walk_begins`]).
-pub(super) fn census_pids(census: &CensusScope) -> io::Result<Asked> {
+pub(crate) fn census_pids(census: &CensusScope) -> io::Result<Asked> {
     Ok(crate::census::asked(
         census.reach(),
         &listed(census)?,

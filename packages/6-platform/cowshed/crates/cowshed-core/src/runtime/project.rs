@@ -9268,21 +9268,6 @@ self.finish_retire_intent(&workspace).await?;
                     }
                 }
             };
-            match &outcome {
-                FoldOutcome::Retired => cowshed_os::eprintln!(
-                    "cowshed: retired {name} at {head}: the land folded it into {}",
-                    target_branch
-                ),
-                FoldOutcome::Kept { reason } => cowshed_os::eprintln!(
-                    "cowshed: kept {name} at {head}, which the land folded into {}: {}",
-                    target_branch,
-                    match reason {
-                        crate::api::dto::FoldKept::Dirty { files } =>
-                            format!("its tree has {files} uncommitted change(s)"),
-                        crate::api::dto::FoldKept::Refused { message, .. } => message.clone(),
-                    }
-                ),
-            }
             folded.push(FoldedWorkspace {
                 workspace: name,
                 head,
@@ -9786,10 +9771,16 @@ self.finish_retire_intent(&workspace).await?;
                     young.of(&current)?.as_ref(),
                 )
                 .await?;
+            self.substrate
+                .check_retire_ready(&current.derived.workspace)
+                .await
+                .map_err(native_storage_error)?;
             if !journaled {
                 self.begin_lifecycle_intent(intent).await?;
             }
-            self.mark_lifecycle_intent_mutating(&workspace).await?;
+            if abandoning.is_some() {
+                self.mark_lifecycle_intent_mutating(&workspace).await?;
+            }
             // Creation and an empty-repository fetch both finish before anything is destroyed: a
             // preservation artifact that has not proved its own recoverability authorizes nothing.
             let abandoned = match abandoning {
@@ -9835,6 +9826,9 @@ self.finish_retire_intent(&workspace).await?;
                     )
                     .await?;
             }
+            if abandoned.is_none() {
+                self.mark_lifecycle_intent_mutating(&workspace).await?;
+            }
             self.finish_retirement(current, nx_check, lock).await?;
             self.log_retirement(&workspace, &mount, tips, forced);
             Ok(RemoveReport { abandoned })
@@ -9852,6 +9846,18 @@ self.finish_retire_intent(&workspace).await?;
         let report = match removal {
             Ok(report) => report,
             Err(primary) => {
+                if !was_pending
+                    && self
+                        .lifecycle_intents
+                        .get(&workspace)
+                        .is_some_and(|record| {
+                            record.phase == crate::storage::recovery::LifecycleIntentPhase::Prepared
+                                && record.completion.is_none()
+                        })
+                    && self.current(&workspace).await.is_ok()
+                {
+                    let _ = self.discard_prepared_retire_intent(&workspace).await;
+                }
                 let cleanup = match self.current(&workspace).await {
                     Ok(current) if initially_detached => self
                         .substrate
@@ -25954,6 +25960,14 @@ fn native_storage_error(error: crate::storage::apfs::ApfsStorageError) -> Cowshe
             CowshedError::conflict(
                 error.to_string(),
                 "land or remove each fork first, then retry",
+            )
+        }
+        // A ZFS dataset is busy (for example pinned in an external MS_PRIVATE mount namespace):
+        // the store is healthy, and the remedy is the holding process exiting.
+        ref error @ crate::storage::apfs::ApfsStorageError::DatasetBusy { ref holders, .. } => {
+            CowshedError::conflict(
+                error.to_string(),
+                crate::storage::apfs::dataset_busy_hint(holders),
             )
         }
         // An operation taking image locks without waiting found one held: its caller, a pass

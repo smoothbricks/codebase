@@ -4,9 +4,9 @@
 //! only by cowshed-gateway; the support directory holds the installed service binaries and the
 //! mbx GC root. Neither is ever a sandbox's to write, so no shared cache may reach into one.
 //!
-//! The cache directory and a tool's default config home follow the platform's convention
-//! (`linux.rs`, `macos.rs`). The support directory is the same path on both: the installed
-//! `cowshed` is found on `PATH` by that one path whatever the host.
+//! Every host directory follows the platform's native convention (`linux.rs`, `macos.rs`):
+//! `~/Library/{Application Support,Logs,Caches}` on macOS and `~/.local/{share,state}/cowshed` +
+//! `$XDG_CACHE_HOME/cowshed` on Linux.
 
 use std::path::{Path, PathBuf};
 
@@ -26,6 +26,12 @@ pub use platform::cache_directory;
 /// Support` on macOS, `~/.config` on Linux.
 pub use platform::default_config_home;
 
+/// `~/Library/Application Support/dev.cowshed` on macOS, `~/.local/share/cowshed` on Linux.
+pub use platform::{
+    DAEMON_STDERR_LOG_DISPLAY, SUPPORT_DIRECTORY_DISPLAY, logs_directory, state_directory,
+    support_directory,
+};
+
 /// The npm metadata and tarball mirror the gateway serves from.
 pub fn gateway_mirror(home: &Path) -> PathBuf {
     cache_directory(home).join("mirror")
@@ -36,9 +42,10 @@ pub fn repo_mirrors(home: &Path) -> PathBuf {
     cache_directory(home).join("repo-mirrors")
 }
 
-/// `~/Library/Application Support/dev.cowshed`: installed service binaries and GC roots.
-pub fn support_directory(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/dev.cowshed")
+/// Where this home's declared-land turn logs live: `~/Library/Application Support/dev.cowshed/land-turn`
+/// on macOS, `~/.local/state/cowshed/land-turn` on Linux.
+pub fn land_turn_directory(home: &Path) -> PathBuf {
+    crate::land_turn::land_turn_root(&state_directory(home))
 }
 
 /// Where a file-backed gateway credential store keeps its records, one file per binding, the
@@ -110,8 +117,13 @@ pub fn installed_binary_directory(home: &Path) -> PathBuf {
 }
 
 /// Every HOME directory holding cowshed controller state.
-pub fn controller_state(home: &Path) -> [PathBuf; 2] {
-    [support_directory(home), cache_directory(home)]
+pub fn controller_state(home: &Path) -> [PathBuf; 4] {
+    [
+        support_directory(home),
+        state_directory(home),
+        logs_directory(home),
+        cache_directory(home),
+    ]
 }
 
 /// The host's default per-user workspace mount root:

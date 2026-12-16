@@ -194,8 +194,8 @@ Two verbs own the host story, both runnable from any directory:
   `/etc/fstab`, encrypts nothing and installs no system service, and its report says why no boot mount is pinned. Run
   inside a checkout whose `.cowshed.toml` declares `[substrate]`, or with `--zfs-parent <pool|dataset>`, it provisions
   that root on a host that has no store yet, and on macOS it sets up the root itself (01b_zfs.md, "One pool, one root").
-  The install half is the same: the invoking build becomes the installed cowshed under
-  `~/Library/Application Support/dev.cowshed/bin`, and the gateway runs as the systemd user unit
+  The install half is the same: the invoking build becomes the installed cowshed under `~/.local/share/cowshed/bin`
+  (`~/Library/Application Support/dev.cowshed/bin` on macOS), and the gateway runs as the systemd user unit
   `dev.cowshed.gateway.service` (05_gateway.md), with nothing signed.
 
 The verbs that change workspace or lifecycle state or run a job through a workspace supervisor — `adopt`, `unadopt`,

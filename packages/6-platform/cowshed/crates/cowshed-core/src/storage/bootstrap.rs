@@ -1839,11 +1839,13 @@ impl ValidatedHostStorage {
     }
 
     /// Where this home's land records live (02_workspaces.md "A declared land"): `land-turn` in
-    /// its support directory, a declared land's `lands.log` and its commands' output. A fixture's
-    /// home is its scratch root, so no test records anything beside the host's lands. The queues
-    /// themselves are the gateway's (05_gateway.md "Land turns").
+    /// its state directory (`~/.local/state/cowshed/land-turn` on Linux,
+    /// `~/Library/Application Support/dev.cowshed/land-turn` on macOS), a declared land's
+    /// `lands.log` and its commands' output. A fixture's home is its scratch root, so no test
+    /// records anything beside the host's lands. The queues themselves are the gateway's
+    /// (05_gateway.md "Land turns").
     pub fn land_turn_root(&self) -> PathBuf {
-        crate::land_turn::land_turn_root(&crate::host_dirs::support_directory(&self.home))
+        crate::host_dirs::land_turn_directory(&self.home)
     }
 
     pub fn home(&self) -> &Path {

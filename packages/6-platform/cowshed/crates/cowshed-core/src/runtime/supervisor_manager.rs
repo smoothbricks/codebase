@@ -596,7 +596,10 @@ impl SupervisorManager {
                             "the supervisor of workspace {} exited ({status}) before serving",
                             authority.workspace
                         ),
-                        "its reason is in the cowshed daemon log: ~/Library/Logs/cowshed/daemon-stderr.log",
+                        format!(
+                            "its reason is in the cowshed daemon log: {}",
+                            crate::host_dirs::DAEMON_STDERR_LOG_DISPLAY
+                        ),
                     ),
                 });
             }
@@ -632,7 +635,10 @@ impl SupervisorManager {
                         authority.workspace,
                         START_BOUND.as_secs()
                     ),
-                    "its reason is in the cowshed daemon log: ~/Library/Logs/cowshed/daemon-stderr.log",
+                    format!(
+                        "its reason is in the cowshed daemon log: {}",
+                        crate::host_dirs::DAEMON_STDERR_LOG_DISPLAY
+                    ),
                 ));
             }
             tokio::time::sleep(START_POLL).await;

@@ -561,16 +561,16 @@ mod tests {
             "\n",
             "[Service]\n",
             "Type=exec\n",
-            "ExecStart=\"/host/home/Library/Application Support/dev.cowshed/bin/cowshed-gateway-host\" \"__gateway-host\" \"/host/home/Library/Application Support/dev.cowshed/bin/cowshed\" \"gateway\" \"run\"\n",
+            "ExecStart=\"/host/home/.local/share/cowshed/bin/cowshed-gateway-host\" \"__gateway-host\" \"/host/home/.local/share/cowshed/bin/cowshed\" \"gateway\" \"run\"\n",
             "Environment=\"PATH=/etc/profiles/per-user/operator/bin:/run/wrappers/bin:%h/.nix-profile/bin:/nix/profile/bin:%h/.local/state/nix/profile/bin:/etc/profiles/per-user/%u/bin:/nix/var/nix/profiles/default/bin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin\"\n",
-            "Environment=\"CREDENTIALS_DIRECTORY=/host/home/Library/Application Support/dev.cowshed/credentials\"\n",
+            "Environment=\"CREDENTIALS_DIRECTORY=/host/home/.local/share/cowshed/credentials\"\n",
             "Environment=\"COWSHED_CGROUP_UNIT=dev.cowshed.gateway-jobs.service\"\n",
             "Restart=always\n",
             "RestartSec=1\n",
             "TimeoutStopSec=30\n",
             "KillMode=process\n",
             "LimitNOFILE=245760:infinity\n",
-            "StandardError=append:/host/home/Library/Logs/cowshed/daemon-stderr.log\n",
+            "StandardError=append:/host/home/.local/state/cowshed/logs/daemon-stderr.log\n",
             "\n",
             "[Install]\n",
             "WantedBy=default.target\n",
@@ -589,13 +589,13 @@ mod tests {
             "\n",
             "[Service]\n",
             "Type=exec\n",
-            "ExecStart=\"/host/home/Library/Application Support/dev.cowshed/bin/cowshed-gateway-host\" \"__cgroup-holder\"\n",
+            "ExecStart=\"/host/home/.local/share/cowshed/bin/cowshed-gateway-host\" \"__cgroup-holder\"\n",
             "Restart=always\n",
             "RestartSec=1\n",
             "KillMode=process\n",
             "Delegate=cpu memory io pids\n",
             "DelegateSubgroup=controller\n",
-            "StandardError=append:/host/home/Library/Logs/cowshed/daemon-stderr.log\n",
+            "StandardError=append:/host/home/.local/state/cowshed/logs/daemon-stderr.log\n",
             "\n",
             "[Install]\n",
             "WantedBy=default.target\n",
@@ -627,12 +627,12 @@ mod tests {
                 "\n",
                 "[Service]\n",
                 "Type=exec\n",
-                "ExecStart=\"/host/home/Library/Application Support/dev.cowshed/bin/probe\" \"once\"\n",
+                "ExecStart=\"/host/home/.local/share/cowshed/bin/probe\" \"once\"\n",
                 "Restart=no\n",
                 "KillMode=process\n",
                 "Delegate=cpu memory io pids\n",
                 "DelegateSubgroup=controller\n",
-                "StandardError=append:/host/home/Library/Logs/cowshed/daemon-stderr.log\n",
+                "StandardError=append:/host/home/.local/state/cowshed/logs/daemon-stderr.log\n",
                 "\n",
                 "[Install]\n",
                 "WantedBy=default.target\n",
@@ -685,10 +685,10 @@ mod tests {
         let spec = gateway("/host/50% $home", "/host/50% $home/.devenv/profile/bin");
         let unit = String::from_utf8(spec.plist_bytes()).unwrap();
         for line in [
-            "ExecStart=\"/host/50%% $$home/Library/Application Support/dev.cowshed/bin/cowshed-gateway-host\" \"__gateway-host\" \"/host/50%% $$home/Library/Application Support/dev.cowshed/bin/cowshed\" \"gateway\" \"run\"\n",
+            "ExecStart=\"/host/50%% $$home/.local/share/cowshed/bin/cowshed-gateway-host\" \"__gateway-host\" \"/host/50%% $$home/.local/share/cowshed/bin/cowshed\" \"gateway\" \"run\"\n",
             "Environment=\"PATH=/host/50%% $home/.devenv/profile/bin:/run/wrappers/bin:%h/.nix-profile/bin:",
-            "Environment=\"CREDENTIALS_DIRECTORY=/host/50%% $home/Library/Application Support/dev.cowshed/credentials\"\n",
-            "StandardError=append:/host/50%% $home/Library/Logs/cowshed/daemon-stderr.log\n",
+            "Environment=\"CREDENTIALS_DIRECTORY=/host/50%% $home/.local/share/cowshed/credentials\"\n",
+            "StandardError=append:/host/50%% $home/.local/state/cowshed/logs/daemon-stderr.log\n",
         ] {
             assert!(unit.contains(line), "{line:?} in\n{unit}");
         }
@@ -793,8 +793,8 @@ mod tests {
         assert_eq!(
             gateway(HOME, "/etc/profiles/per-user/operator/bin").required_directories(),
             [
-                private("/host/home/Library/Logs/cowshed"),
-                private("/host/home/Library/Application Support/dev.cowshed/credentials"),
+                private("/host/home/.local/state/cowshed/logs"),
+                private("/host/home/.local/share/cowshed/credentials"),
             ]
         );
         let executable = HostStableExecutable::new(Path::new(HOME), "probe").unwrap();
@@ -807,7 +807,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             plain.required_directories(),
-            [private("/host/home/Library/Logs/cowshed")]
+            [private("/host/home/.local/state/cowshed/logs")]
         );
     }
 

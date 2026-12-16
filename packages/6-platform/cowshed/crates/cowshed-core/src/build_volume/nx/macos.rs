@@ -453,7 +453,7 @@ const O_EVTONLY: u32 = 0x0000_8000;
 /// the clone's extent-map copy -- and every per-descriptor query of it waits that long; the
 /// operation's own leases and image locks already refuse what a census guards. The one walker
 /// every macOS census starts from, counted once per census ([`walk_begins`]).
-pub(super) fn census_pids(census: &CensusScope) -> io::Result<Asked> {
+pub(crate) fn census_pids(census: &CensusScope) -> io::Result<Asked> {
     census_pids_reading(census, |lease| fs::read(lease))
 }
 

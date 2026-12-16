@@ -2,7 +2,7 @@
 //! (05_gateway.md "The installed cowshed").
 //!
 //! The installed CLI and the gateway daemon are one artifact: the stable name under
-//! `~/Library/Application Support/dev.cowshed/bin`, a link to a content-addressed copy that only
+//! `~/Library/Application Support/dev.cowshed/bin` (macOS) or `~/.local/share/cowshed/bin` (Linux), a link to a content-addressed copy that only
 //! `cowshed setup` replaces. That holds for the `cowshed` on `PATH` only while it reaches that
 //! name. Left as a link into a checkout — which is what `bun link` of the package, or a link
 //! made by hand, leaves — every rebuild of the checkout changes the CLI under a daemon that still

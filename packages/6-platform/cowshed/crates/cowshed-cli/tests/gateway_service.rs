@@ -527,7 +527,7 @@ fn installing_the_agent_binary_publishes_a_content_addressed_copy_and_reuses_it(
 
     assert_eq!(
         executable.path(),
-        home.join("Library/Application Support/dev.cowshed/bin/cowshed")
+        cowshed_core::host_dirs::installed_binary_directory(&home).join("cowshed")
     );
     let first = executable.stored(&digest_of(b"#!/bin/sh\nexit 0\n"));
     assert_eq!(
@@ -615,7 +615,7 @@ fn installing_from_a_workspace_build_copies_onto_the_host_volume() {
 
     assert_eq!(
         executable.path(),
-        home.join("Library/Application Support/dev.cowshed/bin/cowshed")
+        cowshed_core::host_dirs::installed_binary_directory(&home).join("cowshed")
     );
     assert_eq!(
         fs::read(executable.path()).expect("installed bytes"),

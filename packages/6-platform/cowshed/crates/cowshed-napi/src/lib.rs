@@ -942,18 +942,24 @@ mod host_stable_path_tests {
         let launcher = include_str!("../../../bin/cowshed");
         assert!(
             launcher.contains(r"${HOME:-}/Library/Application\ Support/dev.cowshed/bin/cowshed"),
-            "bin/cowshed must name the launchd host-stable binary"
+            "bin/cowshed must name the macOS launchd host-stable binary"
+        );
+        assert!(
+            launcher.contains(r"${HOME:-}/.local/share/cowshed/bin/cowshed"),
+            "bin/cowshed must name the Linux systemd host-stable binary"
         );
 
+        let home = Path::new("/Users/test");
         let executable = cowshed_cli::launchd::HostStableExecutable::new(
-            Path::new("/Users/test"),
+            home,
             cowshed_cli::launchd::COWSHED_BINARY_NAME,
         )
         .expect("a lexical home path is accepted");
-        assert_eq!(
-            executable.path(),
-            Path::new("/Users/test/Library/Application Support/dev.cowshed/bin/cowshed")
-        );
+        #[cfg(target_os = "macos")]
+        let expected = Path::new("/Users/test/Library/Application Support/dev.cowshed/bin/cowshed");
+        #[cfg(target_os = "linux")]
+        let expected = Path::new("/Users/test/.local/share/cowshed/bin/cowshed");
+        assert_eq!(executable.path(), expected);
     }
 }
 

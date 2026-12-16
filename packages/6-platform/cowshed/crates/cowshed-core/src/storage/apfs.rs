@@ -490,6 +490,16 @@ pub trait ApfsExecutionHost: Send + Sync + 'static {
     fn census(&self) -> &crate::census::CensusScope;
     /// Take the lifecycle locks at `images`, each recorded as held by this process for
     /// `holding`, the request the caller names (02_workspaces.md "Held locks").
+    /// Refuse before retirement mutates durable state when the workspace payload cannot be
+    /// retired or parked in `.deleting` right now (for example, a ZFS workspace with dependent
+    /// forks or a dataset pinned in a foreign Linux `MS_PRIVATE` mount namespace).
+    fn check_retire_ready(
+        &self,
+        _config: &ApfsSubstrateConfig,
+        _workspace: &LifecycleWorkspace,
+    ) -> Result<(), ApfsStorageError> {
+        Ok(())
+    }
     fn lock_images(
         &self,
         images: &[PathBuf],
@@ -870,6 +880,57 @@ impl ApfsBlockingLane for TokioApfsBlockingLane {
     }
 }
 
+/// One process in a foreign Linux mount namespace whose mount table still holds a ZFS dataset
+/// mounted (for example an `unshare -m` namespace created with default `MS_PRIVATE` propagation,
+/// where host `zfs unmount` does not propagate).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DatasetMountHolder {
+    pub pid: u32,
+    pub mount_namespace: String,
+    pub mount_point: PathBuf,
+    pub command: String,
+}
+
+fn dataset_busy_message(
+    payload: &Path,
+    dataset: &str,
+    operation: &str,
+    holders: &[DatasetMountHolder],
+) -> String {
+    if holders.is_empty() {
+        format!(
+            "ZFS dataset {dataset} ({}) cannot be {operation}: dataset is busy",
+            payload.display()
+        )
+    } else {
+        let listed = holders
+            .iter()
+            .map(|holder| {
+                format!(
+                    "pid {} ({}, mounted at {}): {}",
+                    holder.pid,
+                    holder.mount_namespace,
+                    holder.mount_point.display(),
+                    holder.command
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        format!(
+            "ZFS dataset {dataset} ({}) cannot be {operation} because it is pinned in foreign mount namespace(s): {listed}",
+            payload.display()
+        )
+    }
+}
+
+pub(crate) fn dataset_busy_hint(holders: &[DatasetMountHolder]) -> &'static str {
+    if holders.is_empty() {
+        "wait for the busy ZFS operation or mount holder to finish, then retry"
+    } else {
+        "wait for the process(es) holding that private mount namespace to exit (or start unshare -m with --propagation slave), then retry"
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ApfsStorageError {
     #[error("APFS operation failed: {0}")]
@@ -913,6 +974,15 @@ pub enum ApfsStorageError {
         payload: PathBuf,
         forks: Vec<String>,
     },
+    /// OpenZFS refused an unmount, rename or destroy with `dataset is busy` (for example, when an
+    /// external Linux `MS_PRIVATE` mount namespace still holds the dataset's superblock).
+    #[error("{}", dataset_busy_message(payload, dataset, operation, holders))]
+    DatasetBusy {
+        payload: PathBuf,
+        dataset: String,
+        operation: &'static str,
+        holders: Vec<DatasetMountHolder>,
+    },
     #[error("lifecycle conflict: {0}")]
     Conflict(#[from] super::lifecycle::Conflict),
     #[error("derived APFS state is inconsistent: {0}")]
@@ -949,7 +1019,7 @@ pub enum ApfsStorageError {
     },
     #[error("invalid APFS lifecycle plan: {0}")]
     InvalidPlan(&'static str),
-    #[error("APFS host operation failed: {0}")]
+    #[error("storage host operation failed: {0}")]
     Host(String),
     #[error("garbage-collection plan is stale")]
     GcPlanStale,
@@ -1879,6 +1949,20 @@ where
             })
             .await?;
         Ok((retired, value))
+    }
+
+    /// Check that `workspace`'s storage payload is not pinned against retirement before
+    /// recording a mutating retirement intent.
+    pub async fn check_retire_ready(
+        &self,
+        workspace: &LifecycleWorkspace,
+    ) -> Result<(), ApfsStorageError> {
+        let workspace = workspace.clone();
+        let host = Arc::clone(&self.host);
+        let config = Arc::clone(&self.config);
+        self.lane
+            .dispatch(move || host.check_retire_ready(&config, &workspace))
+            .await
     }
 
     /// Take `workspace`'s image lock for its retirement, as every lifecycle operation takes it,

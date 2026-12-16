@@ -55,7 +55,10 @@ async function fixture() {
       await writeFile(join(entry, 'main.rs'), '');
     },
     workspace: join(root, 'target', 'release', 'cowshed'),
-    stable: join(home, 'Library', 'Application Support', 'dev.cowshed', 'bin', 'cowshed'),
+    stable:
+      process.platform === 'darwin'
+        ? join(home, 'Library', 'Application Support', 'dev.cowshed', 'bin', 'cowshed')
+        : join(home, '.local', 'share', 'cowshed', 'bin', 'cowshed'),
     /** A `uname` on PATH that reports `answer` for `-sm`. */
     async uname(answer: string): Promise<string> {
       const bin = join(root, 'fake-bin');

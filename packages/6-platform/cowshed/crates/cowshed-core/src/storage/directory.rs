@@ -817,11 +817,18 @@ impl DirectoryExecutionHost {
     }
 
     fn over(config: ApfsSubstrateConfig, payloads: Payloads) -> Self {
+        let census = crate::census::CensusScope::new(
+            config.namespace,
+            std::sync::Arc::from(config.store_root.as_path()),
+        );
+        let payloads = match payloads {
+            Payloads::Directories => Payloads::Directories,
+            Payloads::Datasets(datasets) => {
+                Payloads::Datasets(datasets.with_census(census.clone()))
+            }
+        };
         Self {
-            census: crate::census::CensusScope::new(
-                config.namespace,
-                std::sync::Arc::from(config.store_root.as_path()),
-            ),
+            census,
             config,
             payloads,
         }
@@ -1286,15 +1293,68 @@ impl DirectoryExecutionHost {
         self.require_store_image(image)?;
         match fs::symlink_metadata(image) {
             Ok(metadata) if metadata.file_type().is_dir() || metadata.file_type().is_symlink() => {
+                if let Payloads::Datasets(datasets) = &self.payloads
+                    && !datasets.is_build_payload(image)
+                {
+                    let forks = datasets.dependents(image)?;
+                    if !forks.is_empty() {
+                        return Err(ApfsStorageError::DependentForks {
+                            payload: image.to_owned(),
+                            forks,
+                        });
+                    }
+                }
+                let was_mounted = observed_mount(image)?;
                 release_mount(&self.payloads, &self.census, image, DetachIntent::Release)?;
                 if let Payloads::Datasets(datasets) = &self.payloads {
-                    // A dataset is destroyed, never parked: one a fork still depends on refuses.
-                    return match datasets.destroy(image)? {
-                        Some(_) => Ok(true),
-                        None => Err(ApfsStorageError::DependentForks {
-                            payload: image.to_owned(),
-                            forks: datasets.dependents(image)?,
-                        }),
+                    // Destroy directly when possible; if OpenZFS reports the dataset busy without
+                    // dependent forks, fall back to `.deleting` (`zfs rename` + gateway cleanup
+                    // nudge). When an external `MS_PRIVATE` namespace pins the superblock against
+                    // rename as well, restore any prior host mount and surface the busy conflict.
+                    return match datasets.destroy(image) {
+                        Ok(Some(_)) => Ok(true),
+                        Ok(None) => {
+                            if let Some(mount_point) = &was_mounted {
+                                let _ = bind(&self.payloads, image, mount_point);
+                            }
+                            Err(ApfsStorageError::DependentForks {
+                                payload: image.to_owned(),
+                                forks: datasets.dependents(image)?,
+                            })
+                        }
+                        Err(ApfsStorageError::DatasetBusy { .. }) => {
+                            let entry = self.deleting_entry(image)?;
+                            let deleting = entry
+                                .parent()
+                                .expect("an entry lies in its deleting directory");
+                            fs::create_dir_all(deleting).map_err(|error| {
+                                io_error("create the deleting directory", deleting, error)
+                            })?;
+                            if let Err(error) = self.rename_payload(image, &entry) {
+                                if let Some(mount_point) = &was_mounted {
+                                    let _ = bind(&self.payloads, image, mount_point);
+                                }
+                                return Err(match error {
+                                    ApfsStorageError::DatasetBusy { .. } => error,
+                                    other => ApfsStorageError::Host(format!(
+                                        "release the payload {} to .deleting: {other}",
+                                        image.display()
+                                    )),
+                                });
+                            }
+                            sync_parent_path(image)?;
+                            sync_parent_path(&entry)?;
+                            if let Some(socket) = &self.config.cleanup {
+                                crate::storage::cleanup::nudge(socket, &entry);
+                            }
+                            Ok(true)
+                        }
+                        Err(error) => {
+                            if let Some(mount_point) = &was_mounted {
+                                let _ = bind(&self.payloads, image, mount_point);
+                            }
+                            Err(error)
+                        }
                     };
                 }
                 let entry = self.deleting_entry(image)?;
@@ -1413,6 +1473,28 @@ impl ApfsExecutionHost for DirectoryExecutionHost {
 
     fn census(&self) -> &crate::census::CensusScope {
         &self.census
+    }
+
+    fn check_retire_ready(
+        &self,
+        config: &ApfsSubstrateConfig,
+        workspace: &LifecycleWorkspace,
+    ) -> Result<(), ApfsStorageError> {
+        let Payloads::Datasets(datasets) = &self.payloads else {
+            return Ok(());
+        };
+        let canonical = super::apfs::layout(config, workspace.repo())?
+            .canonical_image(workspace.name())?
+            .image()
+            .to_path_buf();
+        let forks = datasets.dependents(&canonical)?;
+        if !forks.is_empty() {
+            return Err(ApfsStorageError::DependentForks {
+                payload: canonical,
+                forks,
+            });
+        }
+        datasets.check_not_pinned_in_private_mount_ns(&canonical, "retired")
     }
     type Attachment = DirectoryAttachment;
 

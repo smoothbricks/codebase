@@ -613,10 +613,11 @@ Cowshed uses Arrow IPC for both, but placement and authority differ:
   named by a workspace-readable path or token. Audit records are recorded in the order the controller performed the
   acts, each acknowledged at the durability its group gives it (Group commit, above); the short-timer one-batch crash
   window applies to diagnostic events; gateway decision boundaries retain the flush policy below.
-- **The one text-file survivor** — `~/Library/Logs/cowshed/daemon-stderr.log`, the launchd `StandardErrorPath` target,
-  exists only for crashes before tracer initialization. It lives off the `/private/cowshed/store` mountpoint so reboot
-  remount cannot be masked. `doctor` flags it when non-empty. The gateway, every workspace supervisor and their children
-  write it at once, so each cowshed process writes each line in one `write(2)` (`cowshed_os::eprintln!`; clippy refuses
+- **The one text-file survivor** — `~/Library/Logs/cowshed/daemon-stderr.log` on macOS
+  (`~/.local/state/cowshed/logs/daemon-stderr.log` on Linux), the service manager's stderr target, exists only for
+  crashes before tracer initialization. It lives off the `/private/cowshed/store` mountpoint so reboot remount cannot be
+  masked. `doctor` flags it when non-empty. The gateway, every workspace supervisor and their children write it at once,
+  so each cowshed process writes each line in one `write(2)` (`cowshed_os::eprintln!`; clippy refuses
   `std::eprintln!`/`eprint!` in the cowshed crates). `std` writes a line one formatted piece at a time, and pieces of
   concurrent processes splice: an install's `supervisor-recovery drain` spans and its supervisors' "retires after
   draining" lines interleave mid-word, so no line says which supervisor waited on what. A daemon (the gateway, each

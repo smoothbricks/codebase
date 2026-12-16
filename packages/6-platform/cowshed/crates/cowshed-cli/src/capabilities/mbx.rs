@@ -312,8 +312,10 @@ fn install_cargo_route(home: &Path) -> Result<()> {
     })?;
     let result = (|| {
         let private_home = scratch.join("home");
-        // dirs uses this location on Darwin; XDG_DATA_HOME selects the same path on Linux.
+        #[cfg(target_os = "macos")]
         let data = private_home.join("Library/Application Support");
+        #[cfg(not(target_os = "macos"))]
+        let data = private_home.join(".local/share");
         std::fs::create_dir_all(&data).map_err(|error| {
             CowshedError::internal(format!("could not create {}: {error}", data.display()))
         })?;

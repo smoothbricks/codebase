@@ -236,7 +236,10 @@ fn slot_error(path: &Path, operation: &str, error: &io::Error) -> CowshedError {
             "could not {operation} the install slot {}: {error}",
             path.display()
         ),
-        "repair ~/Library/Application Support/dev.cowshed, then rerun the install",
+        format!(
+            "repair {}, then rerun the install",
+            cowshed_core::host_dirs::SUPPORT_DIRECTORY_DISPLAY
+        ),
     )
 }
 

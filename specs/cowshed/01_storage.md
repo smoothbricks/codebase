@@ -175,9 +175,10 @@ repository under the mount root. This directory is distinct from the in-image `.
 ```
 ~/Library/LaunchAgents/dev.cowshed.*.plist   # macOS, launchd: gateway is a user agent; boot mounts are system/dev.cowshed.storage
 ~/.config/systemd/user/dev.cowshed.*.service # Linux, systemd: gateway is a user unit; no boot mount service exists
-~/Library/Logs/cowshed/*.log                 # the service manager's stderr for pre-tracer-init crashes; kept off /private/cowshed/store
-~/Library/Application Support/dev.cowshed/   # the installed cowshed (bin/), the install slot's lock, and on Linux the
-                                             #   gateway's credential records (credentials/, 0700); the same path on both
+~/Library/Logs/cowshed/*.log                 # macOS launchd stderr for pre-tracer-init crashes; kept off /private/cowshed/store
+~/.local/state/cowshed/logs/*.log            # Linux systemd stderr for pre-tracer-init crashes; land-turn logs live in ~/.local/state/cowshed/land-turn/
+~/Library/Application Support/dev.cowshed/   # macOS: the installed cowshed (bin/), install.lock, nix/mbx, mbx-shim/, and land-turn/
+~/.local/share/cowshed/                      # Linux: the installed cowshed (bin/), install.lock, credentials/ (0700), nix/mbx, and mbx-shim/
 ```
 
 Workspace names match `[a-z0-9][a-z0-9-]{0,63}`; `main` is reserved. Repository paths are safe because both `repo_id`

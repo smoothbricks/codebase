@@ -65,13 +65,12 @@ fn cargo_route_available(home: &Path, executable: &Path) -> Result<bool> {
 /// The nix GC root `cowshed setup` builds the pinned mbx into (`nix build --out-link`): the
 /// indirect root that keeps the store path the host's link names.
 pub fn gc_root(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/dev.cowshed/nix/mbx")
+    crate::host_dirs::support_directory(home).join("nix/mbx")
 }
 
 /// The host's `mbx`, beside the installed cowshed: a symlink to the rooted executable.
 pub fn host_link(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/dev.cowshed/bin")
-        .join(BINARY_NAME)
+    crate::host_dirs::installed_binary_directory(home).join(BINARY_NAME)
 }
 
 /// What the host has at [`host_link`].

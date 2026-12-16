@@ -35,13 +35,25 @@ mod scratch_apfs;
 mod scratch_namespace;
 
 const HOME: &str = "/Users/cowshed-test";
-/// The only path shape a cowshed LaunchAgent can name: on the volume that carries the plist.
+/// The only path shape a cowshed service definition can name on each platform.
+#[cfg(target_os = "macos")]
 const EXECUTABLE: &str = "/Users/cowshed-test/Library/Application Support/dev.cowshed/bin/cowshed";
+#[cfg(target_os = "macos")]
 const BINARY_DIRECTORY: &str = "/Users/cowshed-test/Library/Application Support/dev.cowshed/bin";
-/// The program the gateway agent names: the gateway host, beside the stable name.
+#[cfg(target_os = "macos")]
 const GATEWAY_HOST: &str =
     "/Users/cowshed-test/Library/Application Support/dev.cowshed/bin/cowshed-gateway-host";
+#[cfg(target_os = "macos")]
 const SUPPORT_DIRECTORY: &str = "/Users/cowshed-test/Library/Application Support/dev.cowshed";
+
+#[cfg(target_os = "linux")]
+const EXECUTABLE: &str = "/Users/cowshed-test/.local/share/cowshed/bin/cowshed";
+#[cfg(target_os = "linux")]
+const BINARY_DIRECTORY: &str = "/Users/cowshed-test/.local/share/cowshed/bin";
+#[cfg(target_os = "linux")]
+const GATEWAY_HOST: &str = "/Users/cowshed-test/.local/share/cowshed/bin/cowshed-gateway-host";
+#[cfg(target_os = "linux")]
+const SUPPORT_DIRECTORY: &str = "/Users/cowshed-test/.local/share/cowshed";
 /// The bun a devenv shell's `PATH` provides, as the gateway agent's `PATH` names it: the profile
 /// link devenv re-points and roots, never the store path behind it.
 const BUN_DIRECTORY: &str = "/Users/cowshed-test/Dev/project/tooling/direnv/.devenv/profile/bin";

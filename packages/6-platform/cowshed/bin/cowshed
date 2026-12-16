@@ -33,11 +33,26 @@ package=${launcher%/*}/..
 
 # Kept in step with the `cli` directories of NATIVE_TARGETS in src/platform.ts; launcher.test.ts checks this table.
 case $(uname -sm) in
-"Darwin arm64") platform=darwin-arm64 ;;
-"Darwin x86_64") platform=darwin-x64 ;;
-"Linux aarch64" | "Linux arm64") platform=linux-arm64 ;;
-"Linux x86_64") platform=linux-x64 ;;
-*) platform= ;;
+"Darwin arm64")
+  platform=darwin-arm64
+  stable=${HOME:-}/Library/Application\ Support/dev.cowshed/bin/cowshed
+  ;;
+"Darwin x86_64")
+  platform=darwin-x64
+  stable=${HOME:-}/Library/Application\ Support/dev.cowshed/bin/cowshed
+  ;;
+"Linux aarch64" | "Linux arm64")
+  platform=linux-arm64
+  stable=${HOME:-}/.local/share/cowshed/bin/cowshed
+  ;;
+"Linux x86_64")
+  platform=linux-x64
+  stable=${HOME:-}/.local/share/cowshed/bin/cowshed
+  ;;
+*)
+  platform=
+  stable=
+  ;;
 esac
 
 searched=
@@ -47,7 +62,6 @@ consider() {
 }
 
 # Find the verb without consuming argv; --project takes one value, even one named setup or gateway.
-stable=${HOME:-}/Library/Application\ Support/dev.cowshed/bin/cowshed
 verb=
 project_value=false
 for argument in "$@"; do

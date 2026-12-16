@@ -836,6 +836,10 @@ impl DirectoryExecutionHost {
         // already gone has nothing to unbind: a retry confirms the commit an earlier attempt
         // made, and otherwise its record alone is retired, said as such.
         let committed = if present {
+            if let Payloads::Datasets(datasets) = &self.payloads {
+                datasets.check_not_pinned_in_private_mount_ns(&image, "released")?;
+            }
+            let was_bound = Self::build_volume_bound(layout, id)?;
             unbind(
                 &self.payloads,
                 &self.census,
@@ -846,17 +850,31 @@ impl DirectoryExecutionHost {
             let destroyed_directly = match &self.payloads {
                 // ZFS `async_destroy` frees blocks in the background without stalling the pool
                 // (01b_zfs.md, "Destroy does not stall the pool"), so an unheld build dataset is
-                // destroyed directly rather than parked in `build/.deleting`. Only a held or
-                // clone-pinned dataset falls back to `build/.deleting` for the cleanup pass.
+                // destroyed directly rather than parked in `build/.deleting`. A held, clone-pinned,
+                // or transiently busy dataset falls back to `build/.deleting` for the cleanup pass.
                 Payloads::Datasets(datasets)
                     if confirmed_tree_holders(&self.census, &image)?.is_empty() =>
                 {
-                    datasets.destroy(&image)?.is_some()
+                    match datasets.destroy(&image) {
+                        Ok(Some(_)) => true,
+                        Ok(None) | Err(ApfsStorageError::DatasetBusy { .. }) => false,
+                        Err(error) => {
+                            if was_bound {
+                                let _ = bind(&self.payloads, &image, &mount);
+                            }
+                            return Err(error);
+                        }
+                    }
                 }
                 _ => false,
             };
             if !destroyed_directly {
-                self.journal_payload_tree(layout, id)?;
+                if let Err(error) = self.journal_payload_tree(layout, id) {
+                    if was_bound {
+                        let _ = bind(&self.payloads, &image, &mount);
+                    }
+                    return Err(error);
+                }
                 if let Some(socket) = &self.config.cleanup {
                     crate::storage::cleanup::nudge(socket, &layout.released(id));
                 }
@@ -1020,8 +1038,16 @@ impl DirectoryExecutionHost {
                 if !confirmed_tree_holders(&self.census, &entry)?.is_empty() {
                     continue;
                 }
-                if let Some(bytes) = datasets.destroy(&entry)? {
-                    drained.add(Drained { images: 1, bytes });
+                match datasets.destroy(&entry) {
+                    Ok(Some(bytes)) => drained.add(Drained { images: 1, bytes }),
+                    Ok(None) => {}
+                    Err(error @ ApfsStorageError::DatasetBusy { .. }) => {
+                        cowshed_os::eprintln!(
+                            "cowshed: released build dataset {} stays in build/.deleting for a later pass: {error}",
+                            entry.display()
+                        );
+                    }
+                    Err(error) => return Err(error),
                 }
             }
             return Ok(drained);

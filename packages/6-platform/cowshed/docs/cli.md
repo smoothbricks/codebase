@@ -1390,9 +1390,10 @@ task those commits do not reach. A failing gate exits 4 and keeps the workspace.
 detached child that pushes main to `[land] push` (`--no-push` skips it) and then runs each `[land] after` command with
 `{before}` and `{head}` replaced; a refused retire still starts it, since main has moved. The land never waits for that
 child; every outcome is one JSON line of `lands.log` in the turn's records directory
-`~/Library/Application Support/dev.cowshed/land-turn/<turn>/`, and each command's output is kept in `lands/` beside it.
-The primitive's own fences and checks (`--check`, `--target`, `--expected-*`, `--ref-lock`, `--ref-turn`, `--push-only`,
-`--ungated`) are refused there (exit 2), since the route pins its own.
+`~/Library/Application Support/dev.cowshed/land-turn/<turn>/` on macOS (`~/.local/state/cowshed/land-turn/<turn>/` on
+Linux), and each command's output is kept in `lands/` beside it. The primitive's own fences and checks (`--check`,
+`--target`, `--expected-*`, `--ref-lock`, `--ref-turn`, `--push-only`, `--ungated`) are refused there (exit 2), since
+the route pins its own.
 
 The declared commands run with nothing of your shell: `HOME`, `USER`, `LOGNAME`, `TERM`, `LANG` and `SSH_AUTH_SOCK`
 pass, `PATH` is the host bootstrap path, and each runs in main's checkout as `direnv exec <main> …` when main has an

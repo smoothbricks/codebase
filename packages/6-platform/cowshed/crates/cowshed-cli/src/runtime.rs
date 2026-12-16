@@ -3944,11 +3944,13 @@ fn land_build_volume_lines(build: &cowshed_core::api::dto::LandBuildVolume) -> V
             lines.push(format!(
                 "build volume adopted by the target in {elapsed_ms} ms"
             ));
-            lines.push(format!(
-                "build volume: cache-only output restoration hit {} Nx task(s) and missed {}",
-                check.hits,
-                check.misses.len()
-            ));
+            if check.hits > 0 || !check.misses.is_empty() {
+                lines.push(format!(
+                    "build volume: cache-only output restoration hit {} Nx task(s) and missed {}",
+                    check.hits,
+                    check.misses.len()
+                ));
+            }
 
             for miss in &check.misses {
                 lines.push(format!(
@@ -8373,5 +8375,50 @@ mod host_gate_environment_tests {
                 "{name} travels in the request"
             );
         }
+    }
+
+    /// Cache-only Nx output restoration is omitted when both hits and misses are zero (e.g. a
+    /// kilnx-gated repository), and printed whenever at least one Nx task was hit or missed.
+    #[test]
+    fn land_build_volume_lines_omits_zero_hit_zero_miss_nx_restoration_line() {
+        use crate::runtime::land_build_volume_lines;
+        use cowshed_core::api::dto::{Adoption, AdoptionCheck, LandBuildVolume, LandSeed};
+        let empty = LandBuildVolume {
+            seed: LandSeed::Unchanged,
+            adoption: Adoption::Adopted {
+                elapsed_ms: 12,
+                check: AdoptionCheck {
+                    hits: 0,
+                    misses: Vec::new(),
+                    unattributed: Vec::new(),
+                    failed: Vec::new(),
+                },
+            },
+        };
+        assert_eq!(
+            land_build_volume_lines(&empty),
+            vec!["build volume adopted by the target in 12 ms".to_owned()]
+        );
+
+        let nonzero = LandBuildVolume {
+            seed: LandSeed::Unchanged,
+            adoption: Adoption::Adopted {
+                elapsed_ms: 15,
+                check: AdoptionCheck {
+                    hits: 3,
+                    misses: Vec::new(),
+                    unattributed: Vec::new(),
+                    failed: Vec::new(),
+                },
+            },
+        };
+        assert_eq!(
+            land_build_volume_lines(&nonzero),
+            vec![
+                "build volume adopted by the target in 15 ms".to_owned(),
+                "build volume: cache-only output restoration hit 3 Nx task(s) and missed 0"
+                    .to_owned(),
+            ]
+        );
     }
 }

@@ -316,7 +316,8 @@ missing sibling, mountpoint, or delegation.
 Workspace supervisors are processes the cowshed daemon starts and keeps, through its supervisor manager at
 `/private/cowshed/store/run/manager.sock`; a command that runs work in a workspace asks it for the workspace's
 supervisor. `cowshed gateway status` shows whether the daemon runs, and `cowshed gateway start` installs and starts it.
-A supervisor that could not start leaves its reason in `~/Library/Logs/cowshed/daemon-stderr.log`.
+A supervisor that could not start leaves its reason in `~/Library/Logs/cowshed/daemon-stderr.log` on macOS
+(`~/.local/state/cowshed/logs/daemon-stderr.log` on Linux).
 
 ## A command says "the cowshed daemon is build X; this cowshed is build Y"
 

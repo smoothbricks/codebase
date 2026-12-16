@@ -46,10 +46,8 @@ use linux as platform;
 #[cfg(target_os = "macos")]
 use macos as platform;
 
-pub(crate) use platform::inode_holders;
-use platform::{
-    all_pids, census_pids, daemon_is_sandboxed, descriptor_holders, executable, lineage_of,
-};
+use platform::{all_pids, daemon_is_sandboxed, descriptor_holders, executable, lineage_of};
+pub(crate) use platform::{census_pids, inode_holders};
 pub use platform::{tree_holds, volume_holders};
 
 /// Whether a Linux process's observed sandbox signals place it inside cowshed's sandbox: either

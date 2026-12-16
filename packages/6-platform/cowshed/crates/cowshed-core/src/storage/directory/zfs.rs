@@ -26,7 +26,7 @@ use cowshed_os::deadline::{self, Bound, LatencyClass};
 use super::{MountPointState, Payload, clear_move_sibling, mount_point_state, move_sibling};
 use crate::repository::SESSIONS_DIRECTORY;
 use crate::storage::apfs::native::sync_parent_path;
-use crate::storage::apfs::{ApfsStorageError, combine_cleanup};
+use crate::storage::apfs::{ApfsStorageError, DatasetMountHolder, combine_cleanup};
 use cowshed_apfs::image::IMAGE_EXTENSION;
 
 /// One `zfs` command, or one helper invocation: a metadata transaction on the pool. A destroy
@@ -181,6 +181,7 @@ pub struct ZfsPayloads {
     store_root: PathBuf,
     helper: PathBuf,
     scratch: PathBuf,
+    census: crate::census::CensusScope,
 }
 
 /// The directory of this executable, through the links that name it: the helper is installed
@@ -248,6 +249,212 @@ fn run(role: &'static str, mut command: Command) -> Result<String, ApfsStorageEr
             String::from_utf8_lossy(&output.stderr).trim_end(),
         ))
     }
+}
+
+/// Whether `stderr` from `zfs` / `cowshed-helper` reports an `EBUSY` dataset refusal.
+pub(crate) fn is_zfs_busy_stderr(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("dataset is busy")
+        || lower.contains("pool or dataset is busy")
+        || lower.contains("target is busy")
+}
+
+/// Unescape octal escapes (`\040`, `\011`, `\012`, `\134`) in a Linux `/proc/<pid>/mountinfo`
+/// path field.
+fn unescape_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && (b'0'..=b'3').contains(&bytes[i + 1])
+            && (b'0'..=b'7').contains(&bytes[i + 2])
+            && (b'0'..=b'7').contains(&bytes[i + 3])
+        {
+            let octal =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(octal);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Find `target_dataset` in Linux `/proc/<pid>/mountinfo` text, returning `(mount_point, is_slave)`
+/// where `is_slave` is true only when every matching mount in that namespace carries `master:<id>`
+/// (meaning host unmounts propagate into it). Any private mount (`!is_slave`) takes precedence.
+pub(crate) fn find_zfs_mount_in_mountinfo(
+    mountinfo: &str,
+    target_dataset: &str,
+) -> Option<(PathBuf, bool)> {
+    let mut matched: Option<(PathBuf, bool)> = None;
+    for line in mountinfo.lines() {
+        let Some((before, after)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut right = after.split(' ');
+        let Some(fs_type) = right.next() else {
+            continue;
+        };
+        let Some(mount_source) = right.next() else {
+            continue;
+        };
+        if fs_type != "zfs" || mount_source != target_dataset {
+            continue;
+        }
+        let mut left = before.split(' ');
+        let (_id, _parent, _dev, _root, Some(raw_mount), _opts) = (
+            left.next(),
+            left.next(),
+            left.next(),
+            left.next(),
+            left.next(),
+            left.next(),
+        ) else {
+            continue;
+        };
+        let is_slave = left.any(|field| field.starts_with("master:"));
+        let mount_point = PathBuf::from(unescape_mountinfo_path(raw_mount));
+        if !is_slave {
+            return Some((mount_point, false));
+        }
+        if matched.is_none() {
+            matched = Some((mount_point, true));
+        }
+    }
+    matched
+}
+
+/// Pick the most informative representative `(pid, command)` among processes sharing one foreign
+/// mount namespace: prefer a concrete script/tool invocation over a generic `bash -s` / `sh -c`
+/// wrapper when both live in the same namespace.
+pub(crate) fn choose_namespace_representative(
+    candidates: &[(u32, String)],
+) -> Option<(u32, String)> {
+    let is_generic_wrapper = |cmd: &str| {
+        let trimmed = cmd.trim_start();
+        for shell in ["bash", "/bin/bash", "sh", "/bin/sh"] {
+            if let Some(rest) = trimmed.strip_prefix(shell)
+                && (rest.starts_with(" -s") || rest.starts_with(" -c"))
+            {
+                return true;
+            }
+        }
+        false
+    };
+    candidates
+        .iter()
+        .find(|(_, cmd)| !cmd.is_empty() && !is_generic_wrapper(cmd))
+        .or_else(|| candidates.iter().find(|(_, cmd)| !cmd.is_empty()))
+        .or_else(|| candidates.first())
+        .cloned()
+}
+
+#[cfg(target_os = "linux")]
+fn format_proc_command(pid: u32) -> Option<String> {
+    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+    let joined = cmdline
+        .split(|byte| *byte == 0)
+        .filter(|part| !part.is_empty())
+        .map(|part| String::from_utf8_lossy(part).into_owned())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let text = if joined.is_empty() {
+        fs::read_to_string(format!("/proc/{pid}/comm"))
+            .ok()?
+            .trim()
+            .to_owned()
+    } else {
+        joined
+    };
+    if text.is_empty() {
+        return None;
+    }
+    const MAX_CHARS: usize = 200;
+    let truncated = match text.char_indices().nth(MAX_CHARS) {
+        Some((idx, _)) => format!("{}...", &text[..idx]),
+        None => text,
+    };
+    Some(truncated)
+}
+
+/// Scan `/proc/<pid>/mountinfo` across the processes in `census`'s reach whose mount namespace
+/// differs from `/proc/self/ns/mnt`. When `private_only` is true, `MS_SLAVE` namespaces
+/// (`master:<id>`) are skipped because host `zfs unmount` propagates into them automatically.
+#[cfg(target_os = "linux")]
+fn scan_foreign_mount_holders(
+    census: &crate::census::CensusScope,
+    target_dataset: &str,
+    private_only: bool,
+) -> Vec<DatasetMountHolder> {
+    use std::collections::BTreeMap;
+    let Ok(self_ns) = fs::read_link("/proc/self/ns/mnt") else {
+        return Vec::new();
+    };
+    let Ok(asked) = crate::build_volume::nx::census_pids(census) else {
+        return Vec::new();
+    };
+    let mut by_ns: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    for raw_pid in asked.pids {
+        let Ok(pid) = u32::try_from(raw_pid) else {
+            continue;
+        };
+        let Ok(ns) = fs::read_link(format!("/proc/{pid}/ns/mnt")) else {
+            continue;
+        };
+        if ns == self_ns {
+            continue;
+        }
+        by_ns
+            .entry(ns.to_string_lossy().into_owned())
+            .or_default()
+            .push(pid);
+    }
+    let mut holders = Vec::new();
+    for (ns, mut pids) in by_ns {
+        pids.sort_unstable();
+        let mut found_mount: Option<(PathBuf, bool)> = None;
+        for &pid in &pids {
+            if let Ok(mountinfo) = fs::read_to_string(format!("/proc/{pid}/mountinfo")) {
+                found_mount = find_zfs_mount_in_mountinfo(&mountinfo, target_dataset);
+                break;
+            }
+        }
+        let Some((mount_point, is_slave)) = found_mount else {
+            continue;
+        };
+        if private_only && is_slave {
+            continue;
+        }
+        let candidates: Vec<(u32, String)> = pids
+            .iter()
+            .copied()
+            .filter_map(|pid| format_proc_command(pid).map(|cmd| (pid, cmd)))
+            .take(16)
+            .collect();
+        if let Some((pid, command)) = choose_namespace_representative(&candidates) {
+            holders.push(DatasetMountHolder {
+                pid,
+                mount_namespace: ns,
+                mount_point,
+                command,
+            });
+        }
+    }
+    holders
+}
+
+#[cfg(not(target_os = "linux"))]
+fn scan_foreign_mount_holders(
+    _census: &crate::census::CensusScope,
+    _target_dataset: &str,
+    _private_only: bool,
+) -> Vec<DatasetMountHolder> {
+    Vec::new()
 }
 
 /// [`super::root_evidence`]: one `zfs get` of the root's owner and, when `apple`, its four
@@ -704,10 +911,20 @@ impl ZfsPayloads {
         })?;
         Ok(Self {
             root,
+            census: crate::census::CensusScope::new(
+                cowshed_os::namespace::HostNamespace::Production,
+                std::sync::Arc::from(store_root),
+            ),
             store_root: store_root.to_owned(),
             helper,
             scratch: scratch.to_owned(),
         })
+    }
+
+    /// Scope foreign mount-namespace holder attribution to `census` (fixture tree vs. production host).
+    pub(super) fn with_census(mut self, census: crate::census::CensusScope) -> Self {
+        self.census = census;
+        self
     }
 
     /// The cowshed root these payloads lie below.
@@ -752,6 +969,88 @@ impl ZfsPayloads {
         let mut command = self.elevated(&[]);
         command.args(arguments);
         self.run("cowshed-helper", command).map(drop)
+    }
+
+    /// One helper verb on `dataset` (for `payload`), classifying OpenZFS `dataset is busy`
+    /// refusals into [`ApfsStorageError::DatasetBusy`] with foreign mount-namespace attribution.
+    fn helper_for_dataset(
+        &self,
+        payload: &Path,
+        dataset: &str,
+        operation: &'static str,
+        arguments: &[&str],
+    ) -> Result<(), ApfsStorageError> {
+        let mut command = self.elevated(&[]);
+        command.args(arguments);
+        let described = format!("{command:?}");
+        let output = deadline::output_within(
+            "cowshed-helper",
+            &mut command,
+            &deadline::start("cowshed-helper", ZFS),
+        )
+        .map_err(|error| host(&described, error))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let trimmed = stderr.trim_end();
+        if is_zfs_busy_stderr(trimmed) {
+            return Err(ApfsStorageError::DatasetBusy {
+                payload: payload.to_owned(),
+                dataset: dataset.to_owned(),
+                operation,
+                holders: scan_foreign_mount_holders(&self.census, dataset, false),
+            });
+        }
+        Err(host(
+            format_args!("{described} ended {}", output.status),
+            trimmed,
+        ))
+    }
+
+    /// Whether `image` names a dataset in its project's `build` container (including
+    /// `build/.deleting`).
+    pub(crate) fn is_build_payload(&self, image: &Path) -> bool {
+        self.placed(image).is_ok_and(|(_, name)| {
+            name.strip_prefix(self.root.dataset().as_str())
+                .is_some_and(|below| below.split('/').nth(4) == Some("build"))
+        })
+    }
+
+    /// Refuse before unmounting on the host when `image`'s dataset is pinned in a foreign
+    /// `MS_PRIVATE` Linux mount namespace: host `zfs unmount` cannot propagate into a private
+    /// mount namespace, so OpenZFS keeps `dsl_dataset_long_held` and refuses both `zfs destroy`
+    /// and `zfs rename`.
+    pub(crate) fn check_not_pinned_in_private_mount_ns(
+        &self,
+        image: &Path,
+        operation: &'static str,
+    ) -> Result<(), ApfsStorageError> {
+        let place = match fs::symlink_metadata(image) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                fs::read_link(image).map_err(|error| io_error("read mount record", image, error))?
+            }
+            Ok(_) => image.to_owned(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(io_error("inspect payload", image, error)),
+        };
+        let dataset = match self.mounted_at(&place)? {
+            Some(mounted) => mounted,
+            None => match self.at_home(image)? {
+                Some(home) => home,
+                None => return Ok(()),
+            },
+        };
+        let holders = scan_foreign_mount_holders(&self.census, dataset.as_str(), true);
+        if !holders.is_empty() {
+            return Err(ApfsStorageError::DatasetBusy {
+                payload: image.to_owned(),
+                dataset: dataset.as_str().to_owned(),
+                operation,
+                holders,
+            });
+        }
+        Ok(())
     }
 
     /// Prove, changing nothing, that the helper acts as root on this root: its `check` verb
@@ -1019,9 +1318,15 @@ impl ZfsPayloads {
             .collect())
     }
 
-    /// The datasets cloned from a snapshot of the payload mounted at `directory`: its forks.
+    /// The datasets cloned from a snapshot of the payload at `directory` (home or mounted via
+    /// mount-record symlink): its forks.
     pub(super) fn dependents(&self, directory: &Path) -> Result<Vec<String>, ApfsStorageError> {
-        let dataset = self.payload_at(directory)?;
+        let place = match fs::symlink_metadata(directory) {
+            Ok(metadata) if metadata.file_type().is_symlink() => fs::read_link(directory)
+                .map_err(|error| io_error("read mount record", directory, error))?,
+            _ => directory.to_owned(),
+        };
+        let dataset = self.payload_at(&place)?;
         Ok(self
             .snapshots(&dataset)?
             .into_iter()
@@ -1104,12 +1409,27 @@ impl ZfsPayloads {
             .parse()
             .map_err(|error| host(format_args!("`used` of {dataset} is {used:?}"), error))?;
         if self.property(dataset.as_str(), "mounted")? == "yes" {
-            self.helper(&["unmount", dataset.as_str(), "--force"])?;
+            self.helper_for_dataset(
+                directory,
+                dataset.as_str(),
+                "unmounted",
+                &["unmount", dataset.as_str(), "--force"],
+            )?;
         }
         for (snapshot, _) in &snapshots {
-            self.helper(&["destroy", snapshot])?;
+            self.helper_for_dataset(
+                directory,
+                dataset.as_str(),
+                "destroyed",
+                &["destroy", snapshot],
+            )?;
         }
-        self.helper(&["destroy", dataset.as_str()])?;
+        self.helper_for_dataset(
+            directory,
+            dataset.as_str(),
+            "destroyed",
+            &["destroy", dataset.as_str()],
+        )?;
         if origin != "-" {
             // Deferred: an origin another clone still depends on goes with its last clone.
             self.helper(&["destroy", &origin, "--defer"])?;
@@ -1391,7 +1711,7 @@ impl ZfsPayloads {
             self.send_home(dataset.as_str(), false)?;
         }
         let renamed = self.named(to)?;
-        self.rename_dataset(dataset.as_str(), &renamed)?;
+        self.rename_dataset(from, dataset.as_str(), &renamed)?;
         fs::rename(from, to).map_err(|error| io_error("move a payload's home", from, error))?;
         sync_parent_path(to)?;
         sync_parent_path(from)
@@ -1399,18 +1719,23 @@ impl ZfsPayloads {
 
     /// Give `dataset` the name `renamed`, and its fork's origin snapshot the fork's new name,
     /// which leaves the old name free for the next fork of that name.
-    fn rename_dataset(&self, dataset: &str, renamed: &str) -> Result<(), ApfsStorageError> {
+    fn rename_dataset(
+        &self,
+        payload: &Path,
+        dataset: &str,
+        renamed: &str,
+    ) -> Result<(), ApfsStorageError> {
         if dataset == renamed {
             return Ok(());
         }
-        self.helper(&["rename", dataset, renamed])?;
+        self.helper_for_dataset(payload, dataset, "renamed", &["rename", dataset, renamed])?;
         let leaf = |name: &str| name.rsplit('/').next().unwrap_or_default().to_owned();
         let origin = self.property(renamed, "origin")?;
         if let Some((source, snapshot)) = origin.split_once('@')
             && snapshot == format!("cowshed:fork-{}", leaf(dataset))
         {
             let followed = format!("{source}@cowshed:fork-{}", leaf(renamed));
-            self.helper(&["rename", &origin, &followed])?;
+            self.helper_for_dataset(payload, renamed, "renamed", &["rename", &origin, &followed])?;
         }
         Ok(())
     }
@@ -1631,5 +1956,43 @@ mod tests {
         assert!(!zfs_in(scratch.to_str().unwrap()));
         fs::write(scratch.join("zfs"), b"").unwrap();
         assert!(zfs_in(scratch.to_str().unwrap()));
+    }
+
+    /// OpenZFS `dataset is busy` detection, Linux `/proc/<pid>/mountinfo` private vs. slave
+    /// attribution, and substrate-neutral host error formatting.
+    #[test]
+    fn zfs_busy_mountinfo_attribution_distinguishes_private_and_slave_mounts() {
+        assert!(is_zfs_busy_stderr(
+            "cowshed-helper: `zfs destroy tank/cowshed/projects/acme/widget/ws/foo` failed (exit status: 1): cannot destroy 'tank/cowshed/projects/acme/widget/ws/foo': dataset is busy"
+        ));
+        assert!(!is_zfs_busy_stderr("dataset does not exist"));
+
+        let target = "z/cowshed/projects/acme/widget/ws/topic";
+        let private_mountinfo = "5728 5727 0:57 / / rw,noatime - zfs z/root rw,xattr
+6563 6007 0:177 / /mnt/cowshed/acme/widget/topic\\040copy rw,noatime - zfs z/cowshed/projects/acme/widget/ws/topic rw,xattr,noacl
+";
+        assert_eq!(
+            find_zfs_mount_in_mountinfo(private_mountinfo, target),
+            Some((PathBuf::from("/mnt/cowshed/acme/widget/topic copy"), false))
+        );
+
+        let slave_mountinfo = "6563 6007 0:177 / /mnt/cowshed/acme/widget/topic rw,noatime master:1253 - zfs z/cowshed/projects/acme/widget/ws/topic rw,xattr,noacl
+";
+        assert_eq!(
+            find_zfs_mount_in_mountinfo(slave_mountinfo, target),
+            Some((PathBuf::from("/mnt/cowshed/acme/widget/topic"), true))
+        );
+
+        assert_eq!(
+            choose_namespace_representative(&[
+                (264508, "bash -s -- d1834fd5 fix/review".to_owned()),
+                (275154, "bash /opt/ci-worker/bin/gate.sh full".to_owned()),
+            ]),
+            Some((275154, "bash /opt/ci-worker/bin/gate.sh full".to_owned()))
+        );
+
+        let host_err = ApfsStorageError::Host("zfs failed".to_owned()).to_string();
+        assert_eq!(host_err, "storage host operation failed: zfs failed");
+        assert!(!host_err.contains("APFS"));
     }
 }

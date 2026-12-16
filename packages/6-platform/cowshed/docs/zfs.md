@@ -63,10 +63,11 @@ outside the root, any root whose `cowshed:owner` is not you, and any mountpoint 
 (`zfs list`, `zfs get`) are unprivileged.
 
 The helper ships beside `cowshed` in every build, and `cowshed setup` installs it beside the installed cowshed
-(`~/Library/Application Support/dev.cowshed/bin/cowshed-helper`). That copy is yours, not root's, so cowshed runs it
-through `sudo -n`, and the gateway daemon has no terminal to type a password at: a sudoers entry has to admit it.
-`cowshed setup` checks this once the helper is installed, by running `cowshed-helper <root> check` the way the daemon
-will, and when the check fails it exits non-zero with the one command to run as root on its `next:` line:
+(`~/.local/share/cowshed/bin/cowshed-helper` on Linux, `~/Library/Application Support/dev.cowshed/bin/cowshed-helper` on
+macOS). That copy is yours, not root's, so cowshed runs it through `sudo -n`, and the gateway daemon has no terminal to
+type a password at: a sudoers entry has to admit it. `cowshed setup` checks this once the helper is installed, by
+running `cowshed-helper <root> check` the way the daemon will, and when the check fails it exits non-zero with the one
+command to run as root on its `next:` line:
 
 ```
 $ cowshed setup

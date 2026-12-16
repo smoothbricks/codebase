@@ -66,9 +66,6 @@ pub const GATEWAY_HOST_NAME: &str = "cowshed-gateway-host";
 /// an install removes the link an earlier one left and nothing creates it.
 pub const CARGO_LINK_NAME: &str = "cargo";
 
-pub const LIBRARY_DIRECTORY: &str = "Library";
-pub const APPLICATION_SUPPORT: &str = "Application Support";
-pub const STABLE_SUPPORT_DIRECTORY: &str = "dev.cowshed";
 pub const STABLE_BINARY_DIRECTORY: &str = "bin";
 
 /// The directory of the `bun` the gateway runs its Nx cache server with, named as a place nix or
@@ -176,12 +173,7 @@ impl HostStableExecutable {
     pub fn new(home: &Path, name: &str) -> Result<Self, LaunchdError> {
         validate_canonical_absolute_path("home", home)?;
         validate_binary_name(name)?;
-        let path = home
-            .join(LIBRARY_DIRECTORY)
-            .join(APPLICATION_SUPPORT)
-            .join(STABLE_SUPPORT_DIRECTORY)
-            .join(STABLE_BINARY_DIRECTORY)
-            .join(name);
+        let path = cowshed_core::host_dirs::installed_binary_directory(home).join(name);
         Ok(Self {
             home: home.to_path_buf(),
             name: name.to_owned(),
@@ -242,7 +234,8 @@ impl HostStableExecutable {
     /// any other path.
     pub fn at(path: &Path) -> Option<Self> {
         let name = path.file_name()?.to_str()?;
-        // `<home>/Library/Application Support/dev.cowshed/bin/<name>`
+        // Both `<home>/Library/Application Support/dev.cowshed/bin/<name>` (macOS) and
+        // `<home>/.local/share/cowshed/bin/<name>` (Linux) sit 5 components below `<home>`.
         let home = path.ancestors().nth(5)?;
         Self::new(home, name)
             .ok()
@@ -432,13 +425,10 @@ impl LaunchAgentSpec {
         } = definition;
         validate_environment(&environment)?;
         let target = LaunchAgentTarget::new(home, &label)?;
-        // launchd creates StandardErrorPath before the gateway can remount
-        // ~/.cowshed. Keep this on Data so reboot cannot mask the store volume.
-        let standard_error_path = home
-            .join(LIBRARY_DIRECTORY)
-            .join("Logs")
-            .join("cowshed")
-            .join(standard_error_file);
+        // launchd and systemd open StandardError before the gateway can remount
+        // ~/.cowshed. Keep this in the host logs directory outside the store mountpoint.
+        let standard_error_path =
+            cowshed_core::host_dirs::logs_directory(home).join(standard_error_file);
 
         Ok(Self {
             target,

@@ -3093,9 +3093,20 @@ if ({writable}) {{
                 "/Users/tester/Library/Caches",
                 "/Users/tester/Library/Caches/dev.cowshed",
             ),
+            #[cfg(target_os = "macos")]
             (
                 "/Users/tester/Library/Application Support/dev.cowshed/nix",
                 "/Users/tester/Library/Application Support/dev.cowshed",
+            ),
+            #[cfg(target_os = "linux")]
+            (
+                "/Users/tester/.local/share/cowshed/nix",
+                "/Users/tester/.local/share/cowshed",
+            ),
+            #[cfg(target_os = "linux")]
+            (
+                "/Users/tester/.local/state/cowshed/land-turn",
+                "/Users/tester/.local/state/cowshed",
             ),
         ] {
             let config = with_contribution(Vec::new(), &[refused]);

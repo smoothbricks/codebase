@@ -299,6 +299,7 @@ pub(in crate::storage) fn gc_candidate_failure_is_fatal(error: &ApfsStorageError
         | ApfsStorageError::ImageLocksHeld { .. }
         | ApfsStorageError::WorkspaceGone(_)
         | ApfsStorageError::DependentForks { .. }
+        | ApfsStorageError::DatasetBusy { .. }
         | ApfsStorageError::Host(_)
         | ApfsStorageError::MountIdentity(_)
         | ApfsStorageError::Quarantined { .. } => false,
