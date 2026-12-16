@@ -14,6 +14,7 @@ import { connect, createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { BOUNDED_TEST_IDLE_TIMEOUT_MS } from '../../bounded-test-policy.js';
 import { ownedSocketDirectory } from '../../testing.js';
 import { createCpuPool, takeParentCpuTokens } from './cpu-pool.js';
 import { createProcessTreeKiller, runBoundedExec } from './executor.js';
@@ -783,7 +784,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
           file: '/bin/sh',
           args: [
             '-c',
-            `trap '' TERM; (trap '' TERM; exec sleep 60) & child_pid=$!; printf "READY:%s\\n" "$child_pid"; wait`,
+            `trap '' TERM; (trap '' TERM; exec sleep 3600) & child_pid=$!; printf "READY:%s\\n" "$child_pid"; wait`,
           ],
           onStdoutLine: (line) => {
             if (line.startsWith('READY:')) {
@@ -854,7 +855,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         env: { PATH: process.env.PATH },
         inherited,
         lockIds: ['cargo:queued-cancel'],
-        timeoutMs: 30_000,
+        timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
         withdrawn: queuedCancel.signal,
         appendStderr: () => {},
         readMemoryBytes: async () => 32 * GIB,
@@ -878,7 +879,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         env: { PATH: process.env.PATH },
         inherited,
         lockIds: ['cargo:test-cancel'],
-        timeoutMs: 30_000,
+        timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
         killAfterMs: 100,
         withdrawn: cancel.signal,
         verdictDirectory: join(store, 'verdict-cancel'),
@@ -886,7 +887,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         readMemoryBytes: async () => 32 * GIB,
         spawnTarget: () => ({
           file: '/bin/sh',
-          args: ['-c', `trap '' TERM; (trap '' TERM; exec sleep 60) & printf "READY:%s\\n" "$!"; wait`],
+          args: ['-c', `trap '' TERM; (trap '' TERM; exec sleep 3600) & printf "READY:%s\\n" "$!"; wait`],
           onStdoutLine: (line) => {
             if (line.startsWith('READY:')) {
               ready.resolve(Number(line.slice('READY:'.length).trim()));
@@ -926,7 +927,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         env: { PATH: process.env.PATH },
         inherited,
         lockIds: ['cargo:test-snap-cancel'],
-        timeoutMs: 10_000,
+        timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
         verdictDirectory: snapVerdictDir,
         withdrawn: snapCancel.signal,
         subtreeOwner: null,
@@ -958,7 +959,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
         env: { PATH: process.env.PATH },
         inherited,
         lockIds: ['cargo:test-retire-fail'],
-        timeoutMs: 10_000,
+        timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
         killAfterMs: 100,
         verdictDirectory: retireVerdictDir,
         appendStderr: () => {},
@@ -1024,7 +1025,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
           readMemoryBytes: async () => ${32 * GIB},
           spawnTarget: () => ({
             file: '/bin/sh',
-            args: ['-c', "trap '' TERM; (trap '' TERM; exec sleep 60) & printf 'DESC:%s\\\\n' \\"$!\\"; wait"],
+            args: ['-c', "trap '' TERM; (trap '' TERM; exec sleep 3600) & printf 'DESC:%s\\\\n' \\"$!\\"; wait"],
             onStdoutLine: (line) => { if (line.startsWith('DESC:')) process.stdout.write(line + '\\n'); },
           }),
         });
@@ -1119,7 +1120,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
       const fakeNapi = join(store, 'node_modules', '.bin', 'napi');
       writeFileSync(
         fakeNapi,
-        `#!/bin/sh\ntrap '' TERM\n(trap '' TERM; exec sleep 60) &\nprintf 'NAPI_DESC:%s\\n' "$!"\nwait\n`,
+        `#!/bin/sh\ntrap '' TERM\n(trap '' TERM; exec sleep 3600) &\nprintf 'NAPI_DESC:%s\\n' "$!"\nwait\n`,
         { mode: 0o755 },
       );
       const made = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
@@ -2249,7 +2250,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
     writeFileSync(join(store, 'Cargo.toml'), '[workspace]\nmembers = []\n');
     writeFileSync(
       join(store, 'node_modules', '.bin', 'napi'),
-      `#!/bin/sh\ntrap '' TERM\n(trap '' TERM; exec sleep 60) &\nprintf 'OVERLAP_DESC:%s\\n' "$!"\nwait\n`,
+      `#!/bin/sh\ntrap '' TERM\n(trap '' TERM; exec sleep 3600) &\nprintf 'OVERLAP_DESC:%s\\n' "$!"\nwait\n`,
       { mode: 0o755 },
     );
     const made = await createCpuPool(4, new Promise<void>(() => {}), { bytes: 32 * GIB, source: 'test' });
@@ -2725,7 +2726,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
           readMemoryBytes: async () => 32 * GIB,
           spawnTarget: () => ({
             file: '/bin/sh',
-            args: ['-c', `echo STARTED > ${JSON.stringify(neverStartedSentinel)}; sleep 30`],
+            args: ['-c', `echo STARTED > ${JSON.stringify(neverStartedSentinel)}; exec sleep 3600`],
           }),
         });
         await Promise.race([
@@ -2783,7 +2784,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
           const descScript = join(root, 'stderr-desc.sh');
           writeFileSync(
             descScript,
-            `#!/bin/sh\ntrap '' TERM\nDESC_PID=$$ ${JSON.stringify(process.execPath)} ${JSON.stringify(notifyScript)}\nsleep 30\n`,
+            `#!/bin/sh\ntrap '' TERM\nDESC_PID=$$ ${JSON.stringify(process.execPath)} ${JSON.stringify(notifyScript)}\nexec sleep 3600\n`,
             { mode: 0o755 },
           );
           const stderrCompile = runMeasuredCompile({
@@ -2859,7 +2860,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
           {
             command: `${join(fakeBin, 'napi')} build --platform --release`,
             cwd: root,
-            timeoutMs: 30_000,
+            timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
           },
           {
             root,
@@ -3375,7 +3376,7 @@ describe('native-fixture-compile singleflight precompilation', () => {
             env: { PATH: process.env.PATH },
             inherited: null,
             subtreeOwner: null,
-            timeoutMs: 250,
+            timeoutMs: BOUNDED_TEST_IDLE_TIMEOUT_MS,
             scheduleTimeout: (fn) => {
               scheduledDeadline.resolve(fn);
               return () => {
