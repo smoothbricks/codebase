@@ -1842,6 +1842,7 @@ function providerBuildEnvironment(
   cacheRoot: string,
   worktree: string,
   key: string,
+  rev: string,
 ): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
@@ -1849,6 +1850,7 @@ function providerBuildEnvironment(
     GITHUB_ACTIONS: 'true',
     SMOO_SKIP_GIT_SOURCES: '1',
     NX_DAEMON: 'false',
+    NX_BASE: rev,
     NX_WORKSPACE_ROOT_PATH: worktree,
     NX_CACHE_DIRECTORY: path.join(cacheRoot, 'nx-cache', key, 'cache'),
     NX_WORKSPACE_DATA_DIRECTORY: path.join(cacheRoot, 'nx-cache', key, 'workspace-data'),
@@ -1862,9 +1864,21 @@ function providerBuildEnvironment(
   delete env.GIT_DIR;
   delete env.GIT_WORK_TREE;
   delete env.GIT_INDEX_FILE;
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('DEVENV_') || key.startsWith('DIRENV_') || key.startsWith('COWSHED_')) {
+      delete env[key];
+    }
+  }
+  const consumerResolved = path.resolve(consumerRoot);
+  const filteredPath = (env.PATH ?? '')
+    .split(path.delimiter)
+    .filter((entry) => entry.length > 0 && !containsPath(consumerResolved, path.resolve(entry)));
+  env.PATH = [path.join(worktree, 'node_modules', '.bin'), ...filteredPath].join(path.delimiter);
   if (!env.TTSC_TSGO_BINARY || !existsSync(env.TTSC_TSGO_BINARY)) {
     const candidateBin = path.join(consumerRoot, 'tooling', 'direnv', '.devenv', 'profile', 'bin', 'tsc');
+    const nativePkgBin = path.join(worktree, 'node_modules', '@typescript', 'native', 'bin', 'tsc');
     if (existsSync(candidateBin)) env.TTSC_TSGO_BINARY = candidateBin;
+    else if (existsSync(nativePkgBin)) env.TTSC_TSGO_BINARY = nativePkgBin;
   }
   if (!env.TTSC_TSGO_SOURCE || !existsSync(env.TTSC_TSGO_SOURCE)) {
     const candidateSrc = path.join(consumerRoot, 'tooling', 'direnv', '.devenv', 'profile', 'tsc');
@@ -1966,7 +1980,7 @@ function ensureGitSourceRepoSlice(
       return { id: sliceId, root: sealed };
     }
     const worktree = path.join(cacheRoot, 'worktrees', repoKey);
-    const env = providerBuildEnvironment(consumerRoot, cacheRoot, worktree, repoKey);
+    const env = providerBuildEnvironment(consumerRoot, cacheRoot, worktree, repoKey, gitSource.rev);
 
     const headCheck = spawnSync('git', ['-C', worktree, 'rev-parse', '--verify', 'HEAD'], {
       encoding: 'utf8',
@@ -1986,10 +2000,17 @@ function ensureGitSourceRepoSlice(
       );
       runChecked(
         'git',
-        ['-c', 'advice.detachedHead=false', 'checkout', '--quiet', '--detach', '--force', gitSource.rev],
+        ['-c', 'advice.detachedHead=false', 'checkout', '--quiet', '-B', 'main', '--force', gitSource.rev],
         worktree,
         env,
         `checking out ${alias}@${gitSource.rev}`,
+      );
+      runChecked(
+        'git',
+        ['update-ref', 'refs/remotes/origin/main', gitSource.rev],
+        worktree,
+        env,
+        `recording origin/main for ${alias}@${gitSource.rev.slice(0, 12)}`,
       );
     }
 
@@ -2100,26 +2121,63 @@ function ensureGitSourceRepoSlice(
       }
     }
 
+    const hasFullTtscEnv =
+      Boolean(env.TTSC_TSGO_SOURCE && existsSync(env.TTSC_TSGO_SOURCE)) && hasExecutableOnPath('go');
+
     if (nxProjectsToBuild.size > 0) {
-      const projectsArg = [...nxProjectsToBuild].sort().join(',');
-      if (testRuntimeOnly && !hasExecutableOnPath('scriptc')) {
-        const fullTry = spawnSync('bun', ['nx', 'run-many', '-t', 'build', '-p', projectsArg, '--outputStyle=static'], {
-          cwd: worktree,
-          env,
-          encoding: 'utf8',
-          maxBuffer: 256 * 1024 * 1024,
-          timeout: 900_000,
-        });
-        if (fullTry.status !== 0) {
+      if (!hasFullTtscEnv && testRuntimeOnly) {
+        // Compilerless test-runtime-only verification leg (e.g. macOS cross-test runner):
+        // emit TypeScript packages directly with installed @typescript/native/bin/tsc (no Go/Rust/scriptc).
+        const nativeTsc = path.join(worktree, 'node_modules', '@typescript', 'native', 'bin', 'tsc');
+        if (!existsSync(nativeTsc)) {
+          throw new Error(`smoo.gitSources.${alias}: missing ${nativeTsc} on test-runtime-only leg`);
+        }
+        const emitted = new Set<string>();
+        const emitPkg = (pkgDir: string) => {
+          if (emitted.has(pkgDir)) return;
+          emitted.add(pkgDir);
+          for (const linkRel of packageLinks(pkgDir, 'node_modules')) {
+            const depTarget = realpathOrNull(path.join(pkgDir, linkRel));
+            if (depTarget !== null && workspacePkgDirs.has(depTarget)) emitPkg(depTarget);
+          }
+          const tsconfigLib = path.join(pkgDir, 'tsconfig.lib.json');
+          if (existsSync(tsconfigLib) && !existsSync(path.join(pkgDir, 'dist', 'index.js'))) {
+            runChecked(
+              nativeTsc,
+              [
+                '-p',
+                tsconfigLib,
+                '--noEmit',
+                'false',
+                '--declaration',
+                'true',
+                '--emitDeclarationOnly',
+                'false',
+                '--incremental',
+                'false',
+              ],
+              pkgDir,
+              env,
+              `emitting TypeScript dist for ${path.relative(worktree, pkgDir)} in ${alias}`,
+            );
+          }
+        };
+        for (const pkgDir of workspacePkgDirs) emitPkg(pkgDir);
+      } else {
+        const enterShellScript = path.join(worktree, 'tooling', 'direnv', 'enter-shell.ts');
+        if (
+          existsSync(enterShellScript) &&
+          !existsSync(path.join(worktree, 'packages', '4-devtools', 'nx-plugin', 'dist', 'index.js'))
+        ) {
           runChecked(
             'bun',
-            ['nx', 'run-many', '-t', 'tsc-js', '-p', projectsArg, '--outputStyle=static'],
+            [enterShellScript],
             worktree,
-            env,
-            `building TypeScript slices (${projectsArg}) in ${alias}`,
+            { ...env, DEVENV_ROOT: path.join(worktree, 'tooling', 'direnv') },
+            `bootstrapping workspace Nx plugin in ${alias}@${gitSource.rev.slice(0, 12)}`,
           );
         }
-      } else {
+        const projectsArg = [...nxProjectsToBuild].sort().join(',');
         runChecked(
           'bun',
           ['nx', 'run-many', '-t', 'build', '-p', projectsArg, '--outputStyle=static'],
@@ -2129,8 +2187,16 @@ function ensureGitSourceRepoSlice(
         );
       }
     }
-    for (const target of [...extraNxTargets].sort()) {
-      runChecked('bun', ['nx', 'run', target, '--outputStyle=static'], worktree, env, `building ${target} in ${alias}`);
+    if (hasFullTtscEnv) {
+      for (const target of [...extraNxTargets].sort()) {
+        runChecked(
+          'bun',
+          ['nx', 'run', target, '--outputStyle=static'],
+          worktree,
+          env,
+          `building ${target} in ${alias}`,
+        );
+      }
     }
     for (const pkgDir of scriptBuildDirs) {
       runChecked('bun', ['run', 'build'], pkgDir, env, `building ${path.relative(worktree, pkgDir)} in ${alias}`);
