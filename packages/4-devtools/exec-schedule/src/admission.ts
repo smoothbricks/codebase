@@ -540,7 +540,14 @@ function admitWideViaKernel<Ask extends PoolAsk>(
         }
       }
       for (let s = 0; s < first.id; s += 1) {
-        if (remaining[s]?.request.lend !== true) {
+        const skippedReq = remaining[s]?.request;
+        const skippedSurrogate = surrogateAsks[s];
+        const memoryBackfilled =
+          allowBackfill &&
+          skippedSurrogate !== undefined &&
+          skippedSurrogate.memory.$ === 'MemFlat' &&
+          skippedSurrogate.memory.kib >= 2;
+        if (skippedReq?.lend !== true || memoryBackfilled) {
           currentLendable = false;
           break;
         }

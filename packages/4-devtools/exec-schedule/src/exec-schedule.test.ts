@@ -814,6 +814,39 @@ describe('KiB APIs exact fit vs unrounded BigInt oracle and non-credible provena
     expect(wideMixed.needsCpu).toBe(true);
     expect(wideMixed.needsCpu).toBe(smallMixedRef.needsCpu);
 
+    // Bend2 parity on memory-backfilled `lend`: `(memory-blocked lend, fitting ordinary, trailing lend)`
+    // MUST disable lending after the memory backfill just like the narrow Bend2 kernel!
+    const wideBackfillLend = admitKib(
+      [
+        { want: 1, memory: flatMemory(hugeCap), lend: true, left: 200 },
+        { want: 1, memory: flatMemory(1) },
+        { want: 1, memory: flatMemory(0), lend: true, left: 100 },
+      ],
+      4,
+      { capacity: hugeCap, held: 1 },
+      { holders: 1, alone: false },
+      true,
+      true,
+    );
+    const smallBackfillLend = admitKib(
+      [
+        { want: 1, memory: flatMemory(100), lend: true, left: 200 },
+        { want: 1, memory: flatMemory(1) },
+        { want: 1, memory: flatMemory(0), lend: true, left: 100 },
+      ],
+      4,
+      { capacity: 100, held: 1 },
+      { holders: 1, alone: false },
+      true,
+      true,
+    );
+    expect(wideBackfillLend.grants.map((g) => ({ idx: g.index, tokens: g.tokens }))).toEqual(
+      smallBackfillLend.grants.map((g) => ({ idx: g.index, tokens: g.tokens })),
+    );
+    expect(wideBackfillLend.grants.map((g) => g.index)).toEqual([1]);
+    expect(wideBackfillLend.waiting).toBe(smallBackfillLend.waiting);
+    expect(wideBackfillLend.needsCpu).toBe(smallBackfillLend.needsCpu);
+
     const exactScaleArb = fc.integer({ min: 0, max: 5_000_000 });
     const exactModelArb = fc.oneof(
       exactScaleArb.map((b) => flatMemory(b)),
