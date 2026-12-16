@@ -1845,6 +1845,77 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       expect(retireOnChildEperm.reason).toContain('errno=1');
     }
 
+    // Even when a surviving group member exits (`ESRCH`) OR recycles (different birth) right after
+    // `childPids` returns `EPERM`, failed child enumeration MUST remain an observation gap
+    // (refusing `ClearOwner`) AND send ZERO signals to any recycled PID!
+    let goneAfterEpermCalls = 0;
+    const signalledGoneAfterEperm: number[] = [];
+    const lpChildEpermThenGone = createDarwinLibprocProbes({
+      listGroup: (_pgid, buf) => {
+        buf[0] = 205;
+        return { count: 1, errno: 0 };
+      },
+      listChildren: () => ({ count: 0, errno: 1 }),
+      pidBsdInfo: (pid, buf) => {
+        if (pid !== 205) return { written: 0, errno: 3 };
+        goneAfterEpermCalls += 1;
+        return goneAfterEpermCalls === 1 ? writeBsdBirth(buf, 1000n, 250n) : { written: 0, errno: 3 };
+      },
+    });
+    const retireEpermThenGone = await retireOwnedMembers({
+      selfPid: 100,
+      groupPid: 200,
+      rootPid: 200,
+      isChildAlive: () => false,
+      rootBirth: us(1_000_000_000),
+      knownBirths: new Map(),
+      maxRounds: 2,
+      pauseMs: 1,
+      probes: createDarwinBootstrapProbes(lpChildEpermThenGone),
+      signalMember: (member) => {
+        signalledGoneAfterEperm.push(member.pid);
+      },
+    });
+    expect(retireEpermThenGone.ok).toBe(false);
+    if (!retireEpermThenGone.ok) {
+      expect(retireEpermThenGone.reason).toContain('errno=1');
+    }
+    expect(signalledGoneAfterEperm).toEqual([]);
+
+    let recycledAfterEpermCalls = 0;
+    const signalledRecycledAfterEperm: number[] = [];
+    const lpChildEpermThenRecycled = createDarwinLibprocProbes({
+      listGroup: (_pgid, buf) => {
+        buf[0] = 206;
+        return { count: 1, errno: 0 };
+      },
+      listChildren: () => ({ count: 0, errno: 1 }),
+      pidBsdInfo: (pid, buf) => {
+        if (pid !== 206) return { written: 0, errno: 3 };
+        recycledAfterEpermCalls += 1;
+        return recycledAfterEpermCalls === 1 ? writeBsdBirth(buf, 1000n, 250n) : writeBsdBirth(buf, 2000n, 999n);
+      },
+    });
+    const retireEpermThenRecycled = await retireOwnedMembers({
+      selfPid: 100,
+      groupPid: 200,
+      rootPid: 200,
+      isChildAlive: () => false,
+      rootBirth: us(1_000_000_000),
+      knownBirths: new Map(),
+      maxRounds: 2,
+      pauseMs: 1,
+      probes: createDarwinBootstrapProbes(lpChildEpermThenRecycled),
+      signalMember: (member) => {
+        signalledRecycledAfterEperm.push(member.pid);
+      },
+    });
+    expect(retireEpermThenRecycled.ok).toBe(false);
+    if (!retireEpermThenRecycled.ok) {
+      expect(retireEpermThenRecycled.reason).toContain('errno=1');
+    }
+    expect(signalledRecycledAfterEperm).toEqual([]);
+
     const lpBadPid = createDarwinLibprocProbes({
       listGroup: (_pgid, buf) => {
         buf[0] = 201;
@@ -1883,28 +1954,61 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
     }
     if (process.platform === 'darwin') {
       const priorCommandMode = process.env.COMMAND_MODE;
-      const leader = spawn('/bin/sh', ['-c', 'sleep 30 >/dev/null 2>&1 </dev/null & echo "DESC:$!"'], {
-        detached: true,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      const leaderClosed = new Promise<void>((done) => leader.once('close', () => done()));
-      let survivingMemberPid = 0;
-      try {
-        survivingMemberPid = await new Promise<number>((resolve, reject) => {
-          let buf = '';
-          leader.stdout?.setEncoding('utf8');
-          leader.stdout?.on('data', (chunk: string) => {
-            buf += chunk;
-            const m = /DESC:(\d+)/.exec(buf);
-            if (m !== null) resolve(Number(m[1]));
-          });
-          void leaderClosed.then(() => {
-            const m = /DESC:(\d+)/.exec(buf);
-            if (m !== null) resolve(Number(m[1]));
-            else reject(new Error('leader exited before printing DESC'));
-          });
+      const gateDir = await ownedSocketDirectory('leaderless-grp-', 'gate');
+      const gateSock = join(gateDir, 'g.sock');
+      const activeSockets: Socket[] = [];
+      const memberReady = Promise.withResolvers<number>();
+      const memberDone = Promise.withResolvers<void>();
+      const gateServer = createServer((conn) => {
+        activeSockets.push(conn);
+        let buf = '';
+        conn.setEncoding('utf8');
+        conn.on('data', (chunk: string) => {
+          buf += chunk;
+          const nl = buf.indexOf('\n');
+          if (nl === -1) return;
+          const line = buf.slice(0, nl);
+          const match = /^READY:(\d+)$/.exec(line);
+          if (match !== null) {
+            memberReady.resolve(Number(match[1]));
+          } else {
+            memberReady.reject(new Error(`unexpected readiness line: ${JSON.stringify(line)}`));
+          }
         });
-        await leaderClosed;
+        conn.once('close', () => memberDone.resolve());
+      });
+      await new Promise<void>((resolve, reject) => {
+        gateServer.once('error', reject);
+        gateServer.listen(gateSock, () => resolve());
+      });
+      const memberScript = [
+        "import { connect } from 'node:net';",
+        'const sock = connect(process.argv[1]);',
+        "sock.once('connect', () => sock.write('READY:' + String(process.pid) + '\\n'));",
+        "sock.once('end', () => process.exit(0));",
+        "sock.once('close', () => process.exit(0));",
+        "sock.once('error', () => process.exit(1));",
+      ].join(' ');
+      const leader = spawn(
+        '/bin/sh',
+        [
+          '-c',
+          '"$1" --config=/dev/null -e "$2" "$3" >/dev/null 2>&1 </dev/null &',
+          '--',
+          process.execPath,
+          memberScript,
+          gateSock,
+        ],
+        {
+          detached: true,
+          stdio: 'ignore',
+        },
+      );
+      const leaderClosed = new Promise<number | null>((done) => leader.once('close', (code) => done(code)));
+      try {
+        const leaderExit = await leaderClosed;
+        expect(leaderExit).toBe(0);
+        const survivingMemberPid = await memberReady.promise;
         const leaderPid = leader.pid;
         if (leaderPid === undefined) throw new Error('missing leader pid');
         process.env.COMMAND_MODE = 'legacy';
@@ -1916,13 +2020,12 @@ describe('protocol v2, lock-set exclusivity, exclusive oversize, and socket sing
       } finally {
         if (priorCommandMode === undefined) delete process.env.COMMAND_MODE;
         else process.env.COMMAND_MODE = priorCommandMode;
-        if (survivingMemberPid > 0) {
-          try {
-            process.kill(survivingMemberPid, 'SIGKILL');
-          } catch {
-            // Already dead.
-          }
+        if (activeSockets.length > 0) {
+          for (const sock of activeSockets) sock.end();
+          await memberDone.promise;
         }
+        await new Promise<void>((done) => gateServer.close(() => done()));
+        rmSync(gateDir, { recursive: true, force: true });
       }
     }
 

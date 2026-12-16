@@ -999,40 +999,18 @@ function walkOwnedMembers(
     if (cur === undefined) continue;
     const childRes = probes.childPids(cur.pid);
     if (childRes.kind === 'error') {
-      // Distinguish a transient exited descendant from a real kernel probe failure.
-      const aliveRes = probes.startedUs(cur.pid);
-      if (aliveRes.kind === 'error') {
-        return {
-          ok: false,
-          reason: `membership-unreadable: could not inspect child processes of ${cur.pid}: ${childRes.reason} (birth check failed: ${aliveRes.reason})`,
-          inGroupSurvivors: 0,
-          outsideGroupSurvivors: 0,
-          stepDecision: lastDecision,
-          probeFailed: true,
-        };
-      }
-      const unreapedRoot = cur.pid === input.rootPid && input.childAlive;
-      const stillSame =
-        aliveRes.kind === 'ok' &&
-        compareBirthIdentity(
-          { birthUs: cur.birthUs, precision: cur.precision },
-          { birthUs: aliveRes.birthUs, precision: aliveRes.precision },
-          unreapedRoot,
-          cur.inGroup,
-        ) !== 'recycled';
-      if (unreapedRoot || stillSame) {
-        return {
-          ok: false,
-          reason: `membership-unreadable: could not read child processes of ${cur.pid}: ${childRes.reason}`,
-          inGroupSurvivors: 0,
-          outsideGroupSurvivors: 0,
-          stepDecision: lastDecision,
-          probeFailed: true,
-        };
-      }
+      // A failed child enumeration leaves `cur.pid`'s descendants unproven even if `cur.pid`
+      // subsequently exits or its PID is recycled; ALWAYS fail closed with `probeFailed: true`
+      // (preserving `observationGap` and refusing `ClearOwner`) without signalling any recycled PID.
       verifiedByPid.delete(cur.pid);
-      input.knownBirths.delete(cur.pid);
-      continue;
+      return {
+        ok: false,
+        reason: `membership-unreadable: could not read child processes of ${cur.pid}: ${childRes.reason}`,
+        inGroupSurvivors: 0,
+        outsideGroupSurvivors: 0,
+        stepDecision: lastDecision,
+        probeFailed: true,
+      };
     }
     if (childRes.kind === 'gone') {
       verifiedByPid.delete(cur.pid);
