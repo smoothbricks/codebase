@@ -847,6 +847,41 @@ describe('KiB APIs exact fit vs unrounded BigInt oracle and non-credible provena
     expect(wideBackfillLend.waiting).toBe(smallBackfillLend.waiting);
     expect(wideBackfillLend.needsCpu).toBe(smallBackfillLend.needsCpu);
 
+    // Lock-first parity: when a `lend` conflicts on BOTH an already-held lock X AND memory,
+    // Bend2 checks locks BEFORE memory (`WaitLock` skip, NOT memory backfill), so `lendable`
+    // stays true and BOTH the fitting ordinary request AND the trailing `lend` are granted!
+    const wideLockBeforeMem = admitKib(
+      [
+        { want: 1, memory: flatMemory(hugeCap), lockIds: ['X'], lend: true, left: 200 },
+        { want: 1, memory: flatMemory(1) },
+        { want: 1, memory: flatMemory(0), lend: true, left: 100 },
+      ],
+      4,
+      { capacity: hugeCap, held: 1 },
+      { holders: 1, alone: false, locks: new Set(['X']) },
+      true,
+      true,
+    );
+    const smallLockBeforeMem = admitKib(
+      [
+        { want: 1, memory: flatMemory(100), lockIds: ['X'], lend: true, left: 200 },
+        { want: 1, memory: flatMemory(1) },
+        { want: 1, memory: flatMemory(0), lend: true, left: 100 },
+      ],
+      4,
+      { capacity: 100, held: 1 },
+      { holders: 1, alone: false, locks: new Set(['X']) },
+      true,
+      true,
+    );
+    expect(wideLockBeforeMem.grants.map((g) => ({ idx: g.index, tokens: g.tokens }))).toEqual(
+      smallLockBeforeMem.grants.map((g) => ({ idx: g.index, tokens: g.tokens })),
+    );
+    expect(wideLockBeforeMem.grants.map((g) => g.index)).toEqual([1, 2]);
+    expect(wideLockBeforeMem.waiting).toBe('lock');
+    expect(wideLockBeforeMem.waiting).toBe(smallLockBeforeMem.waiting);
+    expect(wideLockBeforeMem.needsCpu).toBe(smallLockBeforeMem.needsCpu);
+
     const exactScaleArb = fc.integer({ min: 0, max: 5_000_000 });
     const exactModelArb = fc.oneof(
       exactScaleArb.map((b) => flatMemory(b)),

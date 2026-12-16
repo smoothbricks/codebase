@@ -519,37 +519,33 @@ function admitWideViaKernel<Ask extends PoolAsk>(
       };
     }
     // Preserve the exact skipped-prefix state (`firstWait` and lending barrier) per
-    // `bounded_exec_schedule.bend` WITHOUT re-evaluating skipped entries against later grants!
+    // `bounded_exec_schedule.bend:615-644` WITHOUT re-evaluating skipped entries against later grants!
+    // Query `admit_queue` directly on each skipped surrogate so Bend2's exact check order
+    // (locks checked BEFORE memory) determines whether a skipped lend was lock-skipped (keeping
+    // `currentLendable`) vs memory-backfilled (disabling `currentLendable`).
     if (first.id > 0) {
-      if (firstWait === null) {
-        const skippedHead = surrogateAsks[0];
-        if (skippedHead !== undefined) {
-          const headRes = admit_queue(
-            { $: 'Con', head: skippedHead, tail: NIL },
-            free,
-            hasMem,
-            surrogateCap,
-            surrogateHeld,
-            holders,
-            alone,
-            heldLocksList,
-            currentLendable,
-            allowBackfill,
-          );
-          firstWait = mapWaitReason(headRes.waiting);
-        }
-      }
-      for (let s = 0; s < first.id; s += 1) {
+      for (let s = 0; s < first.id && (firstWait === null || currentLendable); s += 1) {
         const skippedReq = remaining[s]?.request;
         const skippedSurrogate = surrogateAsks[s];
-        const memoryBackfilled =
-          allowBackfill &&
-          skippedSurrogate !== undefined &&
-          skippedSurrogate.memory.$ === 'MemFlat' &&
-          skippedSurrogate.memory.kib >= 2;
-        if (skippedReq?.lend !== true || memoryBackfilled) {
+        if (skippedSurrogate === undefined) continue;
+        const skipRes = admit_queue(
+          { $: 'Con', head: skippedSurrogate, tail: NIL },
+          free,
+          hasMem,
+          surrogateCap,
+          surrogateHeld,
+          holders,
+          alone,
+          heldLocksList,
+          currentLendable,
+          allowBackfill,
+        );
+        const skipWait = mapWaitReason(skipRes.waiting);
+        if (firstWait === null) {
+          firstWait = skipWait;
+        }
+        if (skippedReq?.lend !== true || (allowBackfill && skipWait === 'memory')) {
           currentLendable = false;
-          break;
         }
       }
     }
