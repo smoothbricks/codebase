@@ -17,7 +17,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { NxJsonConfiguration } from 'nx/src/config/nx-json';
 import type { ProjectGraph } from 'nx/src/config/project-graph';
@@ -44,6 +44,7 @@ import {
   PRODUCER_RECORDS,
   producerEnvironmentIdentity,
   readProducerReceipt,
+  resolveExecutableTool,
 } from './producer-receipts.js';
 
 const repoRoot = dirname(dirname(dirname(dirname(dirname(fileURLToPath(import.meta.url))))));
@@ -1274,15 +1275,18 @@ describe("the producer hook's installed-closure census", () => {
       // (b2) Replacing an initially ORDINARY intermediate directory `d` with a symlink to `other-box/nested`
       // (leaving `.bin/ordinary-dir-tool` and `ordinary-holder/tool.sh` completely untouched!) MUST refuse,
       // AND recreating `d` back as a new ordinary directory MUST STILL refuse via `dir-identity`!
+      // Retain the original `d` inode via rename so the filesystem cannot reuse its inode for the replacement `mkdir`.
       const captured2b: NodeWitness[] = [];
       const tools2b = [closure(root, record, captured2b)];
       expect(movedToolNodes(captured2b, tools2b)).toBeNull();
-      await rm(ordinaryDir, { recursive: true });
+      const retainedOrdinaryDir = join(root, 'ordinary-holder', 'd-retained');
+      await rename(ordinaryDir, retainedOrdinaryDir);
       await symlink(join(root, 'other-box', 'nested'), ordinaryDir, 'dir');
       expect(movedToolNodes(captured2b, tools2b)).toContain(ordinaryDir);
       await rm(ordinaryDir);
       await mkdir(ordinaryDir);
       expect(movedToolNodes(captured2b, tools2b)).toContain(ordinaryDir);
+      await rm(retainedOrdinaryDir, { recursive: true, force: true });
 
       // (c) Symlink cycle inside `node_modules/.bin` MUST fail closed (`ok: false`).
       await symlink('loop-b', join(modules, '.bin', 'loop-a'));
@@ -1324,6 +1328,73 @@ describe("the producer hook's installed-closure census", () => {
       );
       expect(badManifestResult.ok).toBe(false);
       if (!badManifestResult.ok) expect(badManifestResult.detail).toContain('Unsupported candidate package manifest');
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves PATH executables using POSIX execvp semantics (skipping non-executable files, stopping with ENOTDIR on regfile/.., and skipping dangling symlinks) across capture and revalidation', async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), 'producer-path-exec-')));
+    try {
+      const nonExecDir = join(root, 'bin-nonexec');
+      const danglingDir = join(root, 'bin-dangling');
+      const laterDir = join(root, 'bin-later');
+      await mkdir(nonExecDir, { recursive: true });
+      await mkdir(danglingDir, { recursive: true });
+      await mkdir(laterDir, { recursive: true });
+
+      const nonExecTool = join(nonExecDir, 'my-tool');
+      await writeFile(nonExecTool, '#!/bin/sh\necho nonexec\n');
+      await chmod(nonExecTool, 0o644);
+
+      // Regular file `regfile` sits right beside an executable `my-tool`: `regfile/../my-tool` MUST stop with ENOTDIR!
+      const regfile = join(root, 'regfile');
+      const siblingDecoyTool = join(root, 'my-tool');
+      await writeFile(regfile, 'not a directory\n');
+      await writeFile(siblingDecoyTool, '#!/bin/sh\necho decoy\n');
+      await chmod(siblingDecoyTool, 0o755);
+
+      const danglingTarget = join(root, 'missing-target.sh');
+      const danglingLink = join(danglingDir, 'my-tool');
+      await symlink(danglingTarget, danglingLink);
+
+      const laterTool = join(laterDir, 'my-tool');
+      await writeFile(laterTool, '#!/bin/sh\necho real\n');
+      await chmod(laterTool, 0o755);
+
+      await pastTick();
+      const searchPath = [nonExecDir, `${regfile}/..`, danglingDir, laterDir].join(delimiter);
+      const captured: NodeWitness[] = [];
+      const resolved = resolveExecutableTool(root, 'my-tool', searchPath, { start: censusStart(), observed: captured });
+      expect(resolved.ok).toBe(true);
+      if (!resolved.ok) return;
+      // Binds the later executable tool, skipping non-executable, ENOTDIR regfile/.., and dangling symlink.
+      expect(resolved.value.path).toBe(laterTool);
+      expect(resolved.value.physicalPath).toBe(laterTool);
+      expect(resolved.value.missing).toEqual([nonExecTool, `${regfile}/../my-tool`, danglingLink]);
+      // Still-non-executable, still-ENOTDIR, and still-dangling earlier entries pass validation cleanly!
+      expect(movedToolNodes(captured, [resolved.value])).toBeNull();
+
+      // 1. Making the earlier non-executable file executable (`chmod +x`) MUST refuse.
+      await chmod(nonExecTool, 0o755);
+      expect(movedToolNodes(captured, [resolved.value])).toContain(nonExecTool);
+      await chmod(nonExecTool, 0o644);
+      expect(movedToolNodes(captured, [resolved.value])).toBeNull();
+
+      // 2. Replacing `regfile` with a directory makes `regfile/../my-tool` resolve to `siblingDecoyTool` -> MUST refuse.
+      await rm(regfile);
+      await mkdir(regfile);
+      expect(movedToolNodes(captured, [resolved.value])).toContain(`${regfile}/../my-tool`);
+      await rm(regfile, { recursive: true });
+      await writeFile(regfile, 'not a directory\n');
+      expect(movedToolNodes(captured, [resolved.value])).toBeNull();
+
+      // 3. Creating the dangling symlink's target non-executable still passes; making it executable MUST refuse.
+      await writeFile(danglingTarget, '#!/bin/sh\necho shadowed\n');
+      await chmod(danglingTarget, 0o644);
+      expect(movedToolNodes(captured, [resolved.value])).toBeNull();
+      await chmod(danglingTarget, 0o755);
+      expect(movedToolNodes(captured, [resolved.value])).toContain(danglingLink);
     } finally {
       await rm(root, { recursive: true, force: true });
     }

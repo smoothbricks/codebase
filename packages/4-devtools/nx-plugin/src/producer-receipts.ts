@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { BigIntStats } from 'node:fs';
 import {
+  accessSync,
+  constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -280,6 +282,35 @@ function checkToolPublications(
   }
   return publicationSelectionDeltas(specs, recordedPublicationPaths, expander);
 }
+function isExecutableFile(path: string, stats: BigIntStats): boolean {
+  if (!stats.isFile()) return false;
+  try {
+    accessSync(path, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+type ExecutableLookupResult =
+  | { readonly status: 'executable'; readonly physicalPath: string; readonly stats: BigIntStats }
+  | { readonly status: 'not-executable' };
+/**
+ * Effective executable lookup matching POSIX `execvp`: physically walks `candidate` component by component (stopping
+ * with `ENOTDIR` on non-directory traversal, following symlinks without lexical `..` collapse, and throwing on cycles)
+ * and accepts ONLY an existing regular file with execute permission (`X_OK`). Shared by both capture and revalidation.
+ */
+function resolveExecutableCandidate(
+  candidate: string,
+  onSymlink: (path: string) => void = () => {},
+  onDirectory: (path: string, stats: BigIntStats) => void = () => {},
+  onTarget: (path: string, stats: BigIntStats) => void = () => {},
+): ExecutableLookupResult {
+  const walked = walkPathPhysically(candidate, onSymlink, onDirectory, onTarget, () => {});
+  if (walked.status === 'resolved' && isExecutableFile(walked.physicalPath, walked.stats)) {
+    return { status: 'executable', physicalPath: walked.physicalPath, stats: walked.stats };
+  }
+  return { status: 'not-executable' };
+}
 function missingCandidateDeltas(paths: readonly string[], roles: readonly WitnessRole[]): NodeDelta[] {
   const deltas: NodeDelta[] = [];
   for (const path of paths) {
@@ -298,6 +329,42 @@ function missingCandidateDeltas(paths: readonly string[], roles: readonly Witnes
     }
   }
   return deltas;
+}
+function missingExecutableCandidateDeltas(paths: readonly string[], roles: readonly WitnessRole[]): NodeDelta[] {
+  const deltas: NodeDelta[] = [];
+  for (const path of paths) {
+    try {
+      const lookup = resolveExecutableCandidate(path);
+      if (lookup.status === 'executable') {
+        deltas.push({
+          reason: 'missing',
+          roles,
+          path,
+          newStamp: parseNodeStamp(nodeStamp(lookup.stats)),
+          transition: 'missing->resolved',
+          oldTarget: null,
+          newTarget: lookup.physicalPath,
+        });
+      }
+    } catch (error) {
+      if (error instanceof Error && 'code' in error && ['ENOENT', 'ENOTDIR'].includes(String(error.code))) continue;
+      // Fail closed on symlink cycles or unprovable physical traversal.
+      deltas.push({
+        reason: 'moved',
+        roles,
+        path,
+        transition: 'alias-retargeted',
+        oldTarget: null,
+        newTarget: null,
+      });
+    }
+  }
+  return deltas;
+}
+function toolMissingDeltas(tool: EnsureBuiltProducerTool): NodeDelta[] {
+  return tool.kind === 'executable'
+    ? missingExecutableCandidateDeltas(tool.missing, ['resolution'])
+    : missingCandidateDeltas(tool.missing, ['resolution']);
 }
 function firstRealManifest(from: string, name: string): string | null {
   for (const directory of createRequire(join(from, 'package.json')).resolve.paths(`${name}/package.json`) ?? []) {
@@ -381,10 +448,57 @@ function walkLookupDelta(lookupPath: string, expectedTarget: string | null): Nod
     };
   }
 }
+function walkExecutableDelta(lookupPath: string, expectedTarget: string): NodeDelta | null {
+  try {
+    const lookup = resolveExecutableCandidate(lookupPath);
+    if (lookup.status === 'executable' && lookup.physicalPath === expectedTarget) return null;
+    if (lookup.status !== 'executable') {
+      return {
+        reason: 'missing',
+        roles: ['resolution'],
+        path: lookupPath,
+        transition: 'resolved->missing',
+        oldTarget: expectedTarget,
+        newTarget: null,
+      };
+    }
+    return {
+      reason: 'moved',
+      roles: ['resolution'],
+      path: lookupPath,
+      transition: 'alias-retargeted',
+      oldTarget: expectedTarget,
+      newTarget: lookup.physicalPath,
+    };
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && typeof error.code === 'string') {
+      return {
+        reason: 'missing',
+        roles: ['resolution'],
+        path: lookupPath,
+        code: error.code,
+        transition: 'resolved->missing',
+        oldTarget: expectedTarget,
+        newTarget: null,
+      };
+    }
+    return {
+      reason: 'moved',
+      roles: ['resolution'],
+      path: lookupPath,
+      transition: 'alias-retargeted',
+      oldTarget: expectedTarget,
+      newTarget: null,
+    };
+  }
+}
 function aliasDeltas(tools: readonly EnsureBuiltProducerTool[]): NodeDelta[] {
   const deltas: NodeDelta[] = [];
   for (const tool of tools) {
-    const toolDelta = walkLookupDelta(tool.path, tool.physicalPath);
+    const toolDelta =
+      tool.kind === 'executable'
+        ? walkExecutableDelta(tool.path, tool.physicalPath)
+        : walkLookupDelta(tool.path, tool.physicalPath);
     if (toolDelta !== null) deltas.push(toolDelta);
     for (const edge of tool.resolutions) {
       if (edge.from === 'dir-identity') {
@@ -512,7 +626,7 @@ function movedToolDeltas(
     }),
     pubDeltas,
   );
-  const missingDeltas = tools.flatMap((tool) => missingCandidateDeltas(tool.missing, ['resolution']));
+  const missingDeltas = tools.flatMap((tool) => toolMissingDeltas(tool));
   const retargeted = aliasDeltas(tools);
   return [...nodeDeltas, ...missingDeltas, ...retargeted];
 }
@@ -662,16 +776,23 @@ function walkPathPhysically(
   | { readonly status: 'resolved'; readonly physicalPath: string; readonly stats: BigIntStats }
   | { readonly status: 'missing'; readonly missingPath: string } {
   if (!isAbsolute(startPath)) throw new Error(`Expected absolute path for physical resolution: ${startPath}`);
-  const stack = startPath
-    .split('/')
-    .filter((segment) => segment.length > 0)
-    .reverse();
+  const initialSegments = startPath.split('/').filter((segment) => segment.length > 0);
+  if (startPath.endsWith('/') && startPath.length > 1) initialSegments.push('.');
+  const stack = initialSegments.reverse();
   let current = '/';
+  let currentIsDir = true;
   let hops = 0;
   for (let segment = stack.pop(); segment !== undefined; segment = stack.pop()) {
-    if (segment === '' || segment === '.') continue;
+    if (segment === '') continue;
+    // Any further traversal ('.', '..', or child segment) requires `current` to be a real directory (else ENOTDIR).
+    if (!currentIsDir) {
+      onMissing(current);
+      return { status: 'missing', missingPath: current };
+    }
+    if (segment === '.') continue;
     if (segment === '..') {
       current = dirname(current);
+      currentIsDir = true;
       continue;
     }
     const next = current === '/' ? `/${segment}` : `${current}/${segment}`;
@@ -692,15 +813,24 @@ function walkPathPhysically(
       }
       onSymlink(next);
       const linkTarget = readlinkSync(next);
-      if (isAbsolute(linkTarget)) current = '/';
+      if (isAbsolute(linkTarget)) {
+        current = '/';
+        currentIsDir = true;
+      }
       const targetSegments = linkTarget.split('/').filter((part) => part.length > 0);
+      if (linkTarget.endsWith('/') && linkTarget.length > 1) targetSegments.push('.');
       for (let index = targetSegments.length - 1; index >= 0; index -= 1) {
         const part = targetSegments[index];
         if (part !== undefined) stack.push(part);
       }
       continue;
     }
-    if (stats.isDirectory()) onDirectory(next, stats);
+    if (stats.isDirectory()) {
+      onDirectory(next, stats);
+      currentIsDir = true;
+    } else {
+      currentIsDir = false;
+    }
     current = next;
   }
   const finalStats = lstatSync(current, { bigint: true });
@@ -938,6 +1068,91 @@ export function installedClosureTool(
     },
   };
 }
+/**
+ * Resolve one executable tool along `searchPath` (or an explicit `directPath`) using raw unnormalized PATH entries and
+ * POSIX `execvp` executable-file semantics, witnessing every traversed symlink, ordinary intermediate directory, and
+ * skipped earlier candidate (missing, non-executable, dangling symlink, directory, or `ENOTDIR`).
+ */
+export function resolveExecutableTool(
+  root: string,
+  name: string,
+  searchPath: string,
+  census: { readonly start: bigint; readonly observed: NodeWitness[] },
+  directPath?: string,
+): ReceiptEvidence<EnsureBuiltProducerTool> {
+  // Preserve raw unnormalized PATH entries (never calling `path.resolve` before physical traversal) so intermediate
+  // symlinks, ordinary directories, or regular files followed by `..` resolve identically to the OS kernel.
+  const candidates =
+    directPath !== undefined
+      ? [directPath]
+      : searchPath.split(delimiter).map((directory) => {
+          const rawBase =
+            directory.length === 0 ? root : isAbsolute(directory) ? directory : rawJoinPath(root, directory);
+          return rawJoinPath(rawBase, name);
+        });
+  const skipped: string[] = [];
+  const execResolutions: ToolResolution[] = [];
+  let path: string | undefined;
+  let physicalPath: string | undefined;
+  let chain: string[] = [];
+  let winningDirs = new Map<string, string>();
+  for (const candidate of candidates) {
+    const candidateChain: string[] = [];
+    const candidateDirs = new Map<string, string>();
+    const seen = new Set<string>();
+    const pushChain = (nodePath: string) => {
+      if (!seen.has(nodePath)) {
+        seen.add(nodePath);
+        candidateChain.push(nodePath);
+      }
+    };
+    const lookup = resolveExecutableCandidate(
+      candidate,
+      (linkPath) => pushChain(linkPath),
+      (dirPath, stats) => {
+        if (!candidateDirs.has(dirPath)) candidateDirs.set(dirPath, dirIdentityStamp(stats));
+      },
+      (finalPath) => pushChain(finalPath),
+    );
+    if (lookup.status === 'executable') {
+      path = candidate;
+      physicalPath = lookup.physicalPath;
+      chain = candidateChain;
+      winningDirs = candidateDirs;
+      break;
+    }
+    // Skipped earlier candidate (missing, dangling symlink, non-executable file, directory, or ENOTDIR): revalidated
+    // via the exact same `resolveExecutableCandidate` helper so still-skipped entries pass while any newly executable
+    // entry in an earlier PATH slot refuses.
+    skipped.push(candidate);
+  }
+  if (path === undefined || physicalPath === undefined) {
+    return { ok: false, detail: `Unbound producer executable ${name}` };
+  }
+  for (const [dirPath, identity] of [...winningDirs.entries()].sort(([l], [r]) => l.localeCompare(r))) {
+    execResolutions.push({ from: 'dir-identity', name: dirPath, target: identity });
+  }
+  const entries = chain.map((entry) => toolNode(entry, census, ['resolution']));
+  const tool: EnsureBuiltProducerTool = {
+    kind: 'executable',
+    name,
+    from: root,
+    path,
+    physicalPath,
+    nodes: entries,
+    missing: skipped,
+    resolutions: execResolutions,
+    sha256: sha(entries.map(toolContent)),
+  };
+  const appeared = toolMissingDeltas(tool);
+  if (appeared.length > 0) {
+    return {
+      ok: false,
+      detail: `Producer tool/module namespace moved during capture: ${formatNodeDeltas(appeared)}`,
+    };
+  }
+  return { ok: true, value: tool };
+}
 /** Tool resolution is captured in producer scope; readers inspect its recorded filesystem, not their own environment. */
 function toolsFor(
   root: string,
@@ -975,73 +1190,19 @@ function toolsFor(
     if (!closure.ok) return closure;
     const module = closure.value;
     const tools: EnsureBuiltProducerTool[] = [module];
+    const searchPath = process.env.PATH ?? '';
     for (const name of ['nx-runtime', 'bun', 'sh', 'git', ...(needsCargo ? ['rustc', 'cargo'] : [])]) {
-      // Preserve raw unnormalized PATH entries (never calling `path.resolve` before physical traversal) so intermediate
-      // symlinks or ordinary directories followed by `..` resolve identically to the OS kernel.
-      const candidates =
-        name === 'nx-runtime'
-          ? [process.execPath]
-          : (process.env.PATH ?? '').split(delimiter).map((directory) => {
-              const rawBase =
-                directory.length === 0 ? root : isAbsolute(directory) ? directory : rawJoinPath(root, directory);
-              return rawJoinPath(rawBase, name);
-            });
-      const skipped: string[] = [];
-      const execResolutions: ToolResolution[] = [];
-      const execDirIdentities = new Map<string, string>();
-      let path: string | undefined;
-      let physicalPath: string | undefined;
-      let chain: string[] = [];
-      for (const candidate of candidates) {
-        const candidateChain: string[] = [];
-        const seen = new Set<string>();
-        const pushChain = (nodePath: string) => {
-          if (!seen.has(nodePath)) {
-            seen.add(nodePath);
-            candidateChain.push(nodePath);
-          }
-        };
-        const walked = walkPathPhysically(
-          candidate,
-          (linkPath) => pushChain(linkPath),
-          (dirPath, stats) => {
-            if (!execDirIdentities.has(dirPath)) execDirIdentities.set(dirPath, dirIdentityStamp(stats));
-          },
-          (finalPath) => pushChain(finalPath),
-          () => {},
-        );
-        if (walked.status === 'resolved' && walked.stats.isFile()) {
-          path = candidate;
-          physicalPath = walked.physicalPath;
-          chain = candidateChain;
-          break;
-        }
-        if (walked.status === 'missing') {
-          skipped.push(candidate);
-        } else {
-          execResolutions.push({ from: 'lookup', name: candidate, target: walked.physicalPath });
-        }
-      }
-      if (path === undefined || physicalPath === undefined) {
-        return { ok: false, detail: `Unbound producer executable ${name}` };
-      }
-      for (const [dirPath, identity] of [...execDirIdentities.entries()].sort(([l], [r]) => l.localeCompare(r))) {
-        execResolutions.push({ from: 'dir-identity', name: dirPath, target: identity });
-      }
-      const entries = chain.map((entry) => toolNode(entry, census, ['resolution']));
-      tools.push({
-        kind: 'executable',
+      const resolved = resolveExecutableTool(
+        root,
         name,
-        from: root,
-        path,
-        physicalPath,
-        nodes: entries,
-        missing: skipped,
-        resolutions: execResolutions,
-        sha256: sha(entries.map(toolContent)),
-      });
+        searchPath,
+        census,
+        name === 'nx-runtime' ? process.execPath : undefined,
+      );
+      if (!resolved.ok) return resolved;
+      tools.push(resolved.value);
     }
-    const appeared = tools.flatMap((tool) => missingCandidateDeltas(tool.missing, ['resolution']));
+    const appeared = tools.flatMap((tool) => toolMissingDeltas(tool));
     if (appeared.length > 0)
       return {
         ok: false,
@@ -1117,7 +1278,7 @@ function verifyTools(
           ok: false,
           detail: `Producer tool alias/namespace changed: ${tool.name} (${formatNodeDeltas(aliasIssues)})`,
         };
-      const appeared = missingCandidateDeltas(tool.missing, ['resolution']);
+      const appeared = toolMissingDeltas(tool);
       if (appeared.length > 0)
         return {
           ok: false,
