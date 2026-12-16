@@ -2,9 +2,9 @@
 //! each lifecycle step, and the reading of `launchctl print`'s exit status.
 
 use super::{
-    BunDirectory, CommandStatus, ControlAction, ControlExecutionError, LIBRARY_DIRECTORY,
-    LaunchAgentSpec, LaunchAgentTarget, LaunchctlOutput, LaunchdServiceStatus, Mutation,
-    RequiredDirectory, ServiceLifecycle, is_unsafe_xml_control, plan_private_directory,
+    BunDirectory, CommandStatus, ControlAction, ControlExecutionError, LaunchAgentSpec,
+    LaunchAgentTarget, LaunchctlOutput, LaunchdServiceStatus, Mutation, RequiredDirectory,
+    ServiceLifecycle, is_unsafe_xml_control, plan_private_directory,
 };
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -26,6 +26,7 @@ pub(super) const DEFINITION_EXTENSION: &str = "plist";
 pub(super) const STORE_PATH_REFUSAL: &str =
     "must not be a /nix/store path, which nothing roots once a plist names it";
 
+const LIBRARY_DIRECTORY: &str = "Library";
 const LAUNCH_AGENTS_DIRECTORY: &str = "LaunchAgents";
 
 /// A path is written into the plist as XML text, which carries every character but these.

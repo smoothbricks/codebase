@@ -261,6 +261,7 @@ pub(crate) fn is_zfs_busy_stderr(stderr: &str) -> bool {
 
 /// Unescape octal escapes (`\040`, `\011`, `\012`, `\134`) in a Linux `/proc/<pid>/mountinfo`
 /// path field.
+#[cfg(any(target_os = "linux", test))]
 fn unescape_mountinfo_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -287,6 +288,7 @@ fn unescape_mountinfo_path(raw: &str) -> String {
 /// Find `target_dataset` in Linux `/proc/<pid>/mountinfo` text, returning `(mount_point, is_slave)`
 /// where `is_slave` is true only when every matching mount in that namespace carries `master:<id>`
 /// (meaning host unmounts propagate into it). Any private mount (`!is_slave`) takes precedence.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn find_zfs_mount_in_mountinfo(
     mountinfo: &str,
     target_dataset: &str,
@@ -332,6 +334,7 @@ pub(crate) fn find_zfs_mount_in_mountinfo(
 /// Pick the most informative representative `(pid, command)` among processes sharing one foreign
 /// mount namespace: prefer a concrete script/tool invocation over a generic `bash -s` / `sh -c`
 /// wrapper when both live in the same namespace.
+#[cfg(any(target_os = "linux", test))]
 pub(crate) fn choose_namespace_representative(
     candidates: &[(u32, String)],
 ) -> Option<(u32, String)> {
