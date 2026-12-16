@@ -504,22 +504,17 @@ async function materializeExtendedTsconfigs(viewRoot: string, indexedFiles: read
     }
     return null;
   };
+  const parseTsConfigExtends = typia.json.createIsParse<{ extends?: string | readonly string[] }>();
   const copyChain = async (sourceConfig: string, destConfig: string): Promise<void> => {
     if (visited.has(destConfig)) return;
     visited.add(destConfig);
     await mkdir(dirname(destConfig), { recursive: true });
     await copyFile(sourceConfig, destConfig, constants.COPYFILE_FICLONE);
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(await readFile(sourceConfig, 'utf8'));
-    } catch {
-      return;
-    }
-    if (!isRecord(parsed)) return;
+    const parsed = parseTsConfigExtends(await readFile(sourceConfig, 'utf8'));
+    if (parsed === null) return;
     const rawExtends = parsed.extends;
-    const specs = typeof rawExtends === 'string' ? [rawExtends] : Array.isArray(rawExtends) ? rawExtends : [];
+    const specs = typeof rawExtends === 'string' ? [rawExtends] : (rawExtends ?? []);
     for (const entry of specs) {
-      if (typeof entry !== 'string') continue;
       if (entry.startsWith('.') || isAbsolute(entry)) {
         const nextSource = resolve(dirname(sourceConfig), entry.endsWith('.json') ? entry : `${entry}.json`);
         const nextDest = resolve(dirname(destConfig), entry.endsWith('.json') ? entry : `${entry}.json`);
@@ -539,17 +534,12 @@ async function materializeExtendedTsconfigs(viewRoot: string, indexedFiles: read
   };
   for (const file of indexedFiles) {
     if (!/(?:^|\/)tsconfig(?:\.[^/]+)?\.json$/u.test(file)) continue;
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(await readFile(join(REPOSITORY, file), 'utf8'));
-    } catch {
-      continue;
-    }
-    if (!isRecord(parsed)) continue;
+    const parsed = parseTsConfigExtends(await readFile(join(REPOSITORY, file), 'utf8'));
+    if (parsed === null) continue;
     const rawExtends = parsed.extends;
-    const specs = typeof rawExtends === 'string' ? [rawExtends] : Array.isArray(rawExtends) ? rawExtends : [];
+    const specs = typeof rawExtends === 'string' ? [rawExtends] : (rawExtends ?? []);
     for (const entry of specs) {
-      if (typeof entry !== 'string' || entry.startsWith('.') || isAbsolute(entry)) continue;
+      if (entry.startsWith('.') || isAbsolute(entry)) continue;
       const fromDir = dirname(join(REPOSITORY, file));
       const resolved = resolveConfig(fromDir, entry);
       if (resolved === null) continue;
