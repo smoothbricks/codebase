@@ -755,7 +755,7 @@ async function deriveCargoPackagesTestInputs(
           const cargoConfig: unknown = await loadManifest(configPath);
           if (isCargoConfigTable(cargoConfig) && typeof cargoConfig.build?.['target-dir'] === 'string') {
             const targetDir = resolve(current, cargoConfig.build['target-dir']);
-            if (!isOutsideRoot(relative(nxRoot, targetDir))) {
+            if (!isOutsideRoot(relative(nxRoot, targetDir)) && !hasGlobMetacharacters(targetDir)) {
               exclusions.add(`!${inputPath(targetDir)}/**`);
             }
           }

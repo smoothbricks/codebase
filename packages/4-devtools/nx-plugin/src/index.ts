@@ -301,40 +301,27 @@ interface RawOptionTemplateClonesHolder {
   readonly templateClones: boolean;
 }
 
-interface RawTargetOptionWrapper {
-  readonly options:
-    | RawOptionCommandHolder
-    | RawOptionCommandsHolder
-    | RawOptionArgsHolder
-    | RawOptionCwdHolder
-    | RawOptionTsConfigHolder
-    | RawOptionEnvHolder
-    | RawOptionNapiDebugHolder
-    | RawOptionNativeTestHolder
-    | RawOptionIdleTimeoutHolder;
+type JsonPrimitive = string | number | boolean | null;
+type JsonValue = JsonPrimitive | readonly JsonValue[] | JsonObject;
+interface JsonObject {
+  readonly [key: string]: JsonValue | undefined;
 }
 
-interface RawConfigOptionShape {
-  readonly command?: string;
-  readonly commands?: readonly RawRunCommandEntry[];
-  readonly args?: string | readonly string[];
-  readonly cwd?: string;
-  readonly tsConfig?: string;
-  readonly env?: Readonly<Record<string, string>>;
-  readonly nativeTest?: NativeTestOptions;
-  readonly idleTimeoutMs?: number;
+interface RawTargetOptionsField {
+  readonly options: JsonObject;
 }
 
-interface RawTargetConfigurationsHolder {
-  readonly configurations: Readonly<Record<string, RawConfigOptionShape>>;
+interface RawTargetConfigurationsField {
+  readonly configurations: Readonly<Record<string, JsonValue | undefined>>;
 }
 
+const isJsonObject = typia.createIs<JsonObject>();
 const isRawExecutorHolder = typia.createIs<RawExecutorHolder>();
 const isRawCommandHolder = typia.createIs<RawCommandHolder>();
 const isRawDependsOnHolder = typia.createIs<RawDependsOnHolder>();
 const isRawInputsHolder = typia.createIs<RawInputsHolder>();
-const isRawTargetOptionWrapper = typia.createIs<RawTargetOptionWrapper>();
-const isRawTargetConfigurationsHolder = typia.createIs<RawTargetConfigurationsHolder>();
+const isRawTargetOptionsField = typia.createIs<RawTargetOptionsField>();
+const isRawTargetConfigurationsField = typia.createIs<RawTargetConfigurationsField>();
 const isRawOptionCommandHolder = typia.createIs<RawOptionCommandHolder>();
 const isRawOptionCommandsHolder = typia.createIs<RawOptionCommandsHolder>();
 const isRawOptionArgsHolder = typia.createIs<RawOptionArgsHolder>();
@@ -356,7 +343,7 @@ function normalizeRawCommands(commands: readonly RawRunCommandEntry[]): string[]
   return commands.map((entry) => (typeof entry === 'string' ? entry : entry.command));
 }
 
-function extractDeclaredOptionFacts(rawOpt: unknown): DeclaredTargetOptionFacts {
+function extractDeclaredOptionFacts(rawOpt: JsonObject): DeclaredTargetOptionFacts {
   const command = isRawOptionCommandHolder(rawOpt) ? rawOpt.command : undefined;
   const commands = isRawOptionCommandsHolder(rawOpt) ? normalizeRawCommands(rawOpt.commands) : undefined;
   const args = isRawOptionArgsHolder(rawOpt)
@@ -365,10 +352,12 @@ function extractDeclaredOptionFacts(rawOpt: unknown): DeclaredTargetOptionFacts 
       : [...rawOpt.args]
     : undefined;
   const cwd = isRawOptionCwdHolder(rawOpt) ? rawOpt.cwd : undefined;
+  const malformedCwd = 'cwd' in rawOpt && rawOpt.cwd !== undefined && cwd === undefined;
   const tsConfig = isRawOptionTsConfigHolder(rawOpt) ? rawOpt.tsConfig : undefined;
   const env = isRawOptionEnvHolder(rawOpt) ? { ...rawOpt.env } : undefined;
   const hasNativeTest = isRawOptionNativeTestHolder(rawOpt);
   const nativeTest = hasNativeTest ? rawOpt.nativeTest : undefined;
+  const malformedNativeTest = 'nativeTest' in rawOpt && rawOpt.nativeTest !== undefined && !hasNativeTest;
   const hasIdleTimeout = isRawOptionIdleTimeoutHolder(rawOpt);
   const hasNapiDebugEnv = isRawOptionNapiDebugHolder(rawOpt);
   return {
@@ -376,16 +365,18 @@ function extractDeclaredOptionFacts(rawOpt: unknown): DeclaredTargetOptionFacts 
     ...(commands !== undefined ? { commands } : {}),
     ...(args !== undefined ? { args } : {}),
     ...(cwd !== undefined ? { cwd } : {}),
+    ...(malformedCwd ? { malformedCwd: true } : {}),
     ...(tsConfig !== undefined ? { tsConfig } : {}),
     ...(env !== undefined ? { env } : {}),
     ...(hasNativeTest ? { hasNativeTest: true } : {}),
     ...(nativeTest !== undefined ? { nativeTest } : {}),
+    ...(malformedNativeTest ? { malformedNativeTest: true } : {}),
     ...(hasIdleTimeout ? { hasIdleTimeout: true } : {}),
     ...(hasNapiDebugEnv ? { hasNapiDebugEnv: true } : {}),
   };
 }
 
-function extractDeclaredNativeTestOptions(rawOpt: unknown): DeclaredNativeTestOptions | undefined {
+function extractDeclaredNativeTestOptions(rawOpt: JsonObject): DeclaredNativeTestOptions | undefined {
   if (!isRawOptionNativeTestHolder(rawOpt)) return undefined;
   return {
     nativeTest: rawOpt.nativeTest,
@@ -430,13 +421,15 @@ function summarizeDeclaredTargets(packageJson: PackageJson): Record<string, Decl
     }
     const hasDeclaredInputs = isRawInputsHolder(raw);
     const inputs: TaskInputSpec[] | undefined = hasDeclaredInputs ? [...raw.inputs] : undefined;
-    const rawOptions = isRawTargetOptionWrapper(raw) ? raw.options : undefined;
+    const rawOptions = isRawTargetOptionsField(raw) ? raw.options : undefined;
     const options = rawOptions === undefined ? undefined : extractDeclaredOptionFacts(rawOptions);
     const nativeTestOptions = rawOptions === undefined ? undefined : extractDeclaredNativeTestOptions(rawOptions);
     const configurations: Record<string, DeclaredTargetOptionFacts> = {};
-    if (isRawTargetConfigurationsHolder(raw)) {
+    if (isRawTargetConfigurationsField(raw)) {
       for (const [cfgName, cfgRaw] of Object.entries(raw.configurations)) {
-        configurations[cfgName] = extractDeclaredOptionFacts(cfgRaw);
+        if (isJsonObject(cfgRaw)) {
+          configurations[cfgName] = extractDeclaredOptionFacts(cfgRaw);
+        }
       }
     }
     summary[name] = {
@@ -1730,7 +1723,7 @@ function refuseDivergentNativeTestOverrides(graph: ProjectGraph, workspaceRoot: 
       if (expected === undefined || target.executor !== BOUNDED_EXEC_EXECUTOR) continue;
       const resolveCwd = (rawCwd: string, name: string): string =>
         resolveNxTokensInOptions({ cwd: rawCwd }, { root: projectRoot, name: projectName }, name).cwd || '.';
-      const rawOptions = isRawTargetOptionWrapper(target) ? target.options : undefined;
+      const rawOptions = isRawTargetOptionsField(target) ? target.options : undefined;
       const optionFacts = rawOptions === undefined ? undefined : extractDeclaredOptionFacts(rawOptions);
       validateInferredNativeTestOverride({
         projectRoot,
@@ -1740,10 +1733,13 @@ function refuseDivergentNativeTestOverrides(graph: ProjectGraph, workspaceRoot: 
         inferredCwd: expected.cwd,
         overrideNativeTest: optionFacts?.nativeTest,
         overrideCwd: optionFacts?.cwd,
+        malformedNativeTest: optionFacts?.malformedNativeTest,
+        malformedCwd: optionFacts?.malformedCwd,
         resolveCwd,
       });
-      if (isRawTargetConfigurationsHolder(target)) {
+      if (isRawTargetConfigurationsField(target)) {
         for (const [cfgName, cfgRaw] of Object.entries(target.configurations)) {
+          if (!isJsonObject(cfgRaw)) continue;
           const cfgFacts = extractDeclaredOptionFacts(cfgRaw);
           validateInferredNativeTestOverride({
             projectRoot,
@@ -1753,6 +1749,8 @@ function refuseDivergentNativeTestOverrides(graph: ProjectGraph, workspaceRoot: 
             inferredCwd: expected.cwd,
             overrideNativeTest: cfgFacts.nativeTest,
             overrideCwd: cfgFacts.cwd,
+            malformedNativeTest: cfgFacts.malformedNativeTest,
+            malformedCwd: cfgFacts.malformedCwd,
             resolveCwd,
           });
         }

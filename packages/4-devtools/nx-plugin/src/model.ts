@@ -670,6 +670,8 @@ export interface DeclaredTargetOptionFacts {
   readonly env?: Readonly<Record<string, string>>;
   readonly hasNativeTest?: boolean;
   readonly nativeTest?: NativeTestOptions;
+  readonly malformedNativeTest?: boolean;
+  readonly malformedCwd?: boolean;
   readonly hasIdleTimeout?: boolean;
   readonly hasNapiDebugEnv?: boolean;
 }

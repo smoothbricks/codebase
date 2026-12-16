@@ -1272,6 +1272,27 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         'configurations.alt',
         'other-workspace',
       ]);
+      // (e2) Mixed configurations where an unrelated sibling carries non-string fields (`tsConfig: false` or `null`)
+      // must NOT suppress checking `configurations.alt` (for nativeTest, cwd, or malformed shapes).
+      await expectRefusal(
+        { configurations: { other: { tsConfig: false }, alt: { nativeTest: { cargoArgs: ['-p', 'b'] } } } },
+        ['cargo-test-a', 'configurations.alt', '-p b', '-p a'],
+      );
+      await expectRefusal({ configurations: { other: { tsConfig: false }, alt: { cwd: 'other-workspace' } } }, [
+        'cargo-test-a',
+        'configurations.alt',
+        'other-workspace',
+      ]);
+      await expectRefusal({ configurations: { other: null, alt: { nativeTest: 'bad' } } }, [
+        'cargo-test-a',
+        'configurations.alt',
+        'malformed nativeTest',
+      ]);
+      await expectRefusal({ configurations: { other: { tsConfig: false }, alt: { cwd: 123 } } }, [
+        'cargo-test-a',
+        'configurations.alt',
+        'non-string cwd',
+      ]);
 
       // (f) Post-merge project.json / targetDefaults overrides validated in createMetadata:
       // package.json is clean, so createNodesV2 succeeds and records inferred expectations;
@@ -1360,6 +1381,49 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
           metadataCtx,
         ),
       ).toThrow(/cargo-test-a.*configurations\.alt.*-p b/);
+
+      // Late project.json mixed configurations (unrelated sibling with `tsConfig: false`) still refuses `alt`!
+      expect(() =>
+        createMetadata(
+          makeMergedGraph({
+            ...baseTarget,
+            configurations: {
+              other: { tsConfig: false },
+              alt: { nativeTest: { cargoArgs: ['-p', 'b'] } },
+            },
+          }),
+          undefined,
+          metadataCtx,
+        ),
+      ).toThrow(/cargo-test-a.*configurations\.alt.*-p b/);
+
+      expect(() =>
+        createMetadata(
+          makeMergedGraph({
+            ...baseTarget,
+            configurations: {
+              other: { tsConfig: false },
+              alt: { cwd: 'other-workspace' },
+            },
+          }),
+          undefined,
+          metadataCtx,
+        ),
+      ).toThrow(/cargo-test-a.*configurations\.alt.*other-workspace/);
+
+      expect(() =>
+        createMetadata(
+          makeMergedGraph({
+            ...baseTarget,
+            configurations: {
+              other: { tsConfig: false },
+              alt: { nativeTest: { cargoArgs: 123 } },
+            },
+          }),
+          undefined,
+          metadataCtx,
+        ),
+      ).toThrow(/cargo-test-a.*configurations\.alt.*malformed nativeTest/);
     } finally {
       rmSync(workspaceRoot, { recursive: true, force: true });
     }
@@ -1368,12 +1432,16 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
   it('preserves in-tree and deep include_str! reads, declared build-script reads, and manifests inside unselected crate A/B on final serial runner', async () => {
     const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-serial-deep-include-'));
     try {
+      mkdirSync(join(workspaceRoot, '.cargo'), { recursive: true });
       mkdirSync(join(workspaceRoot, '.config'), { recursive: true });
       mkdirSync(join(workspaceRoot, 'codegen'), { recursive: true });
       mkdirSync(join(workspaceRoot, 'crates/a/src'), { recursive: true });
       mkdirSync(join(workspaceRoot, 'crates/a/b/src'), { recursive: true });
       mkdirSync(join(workspaceRoot, 'crates/a/b/c/src'), { recursive: true });
       mkdirSync(join(workspaceRoot, 'crates/a/b/d/src'), { recursive: true });
+      // Literal `build.target-dir` containing glob metacharacters (`crates/[a]`):
+      // must NOT emit `!crates/[a]/**`, which would exclude real sibling crate `crates/a`!
+      writeFileSync(join(workspaceRoot, '.cargo/config.toml'), '[build]\ntarget-dir = "crates/[a]"\n');
       writeFileSync(
         join(workspaceRoot, 'package.json'),
         JSON.stringify({
@@ -1492,6 +1560,7 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       const matched = filterUsingGlobPatterns('.', workspaceFiles, nxPatterns)
         .map((entry) => entry.file)
         .sort();
+      expect(nxPatterns).not.toContain('!crates/[a]/**');
       expect(nxPatterns).not.toContain('!crates/a/b/[g]en.txt');
       expect(matched).toContain('crates/a/b/in-tree-schema.txt');
       expect(matched).toContain('crates/a/b/gen.txt');
@@ -1524,10 +1593,15 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
         const spec = match[1];
         if (spec === undefined || spec.startsWith('node:')) continue;
         if (spec === '@smoothbricks/exec-schedule/runner-sizing') {
-          queue.push(join(execScheduleSrcDir, 'runner-sizing.ts'));
+          const target = join(execScheduleSrcDir, 'runner-sizing.ts');
+          if (!existsSync(target)) throw new Error(`Missing workspace runtime source target: ${target}`);
+          queue.push(target);
         } else if (spec.startsWith('./') || spec.startsWith('../')) {
           const target = resolve(dirname(current), spec.replace(/\.js$/, '.ts'));
-          if (existsSync(target)) queue.push(target);
+          if (!existsSync(target)) throw new Error(`Unresolved relative source import "${spec}" from ${current}`);
+          queue.push(target);
+        } else {
+          throw new Error(`Unexpected bare runtime source import "${spec}" from ${current}`);
         }
       }
     }
@@ -1541,40 +1615,44 @@ describe('@smoothbricks/nx-plugin/model and /inference contracts', () => {
       .sort();
     expect([...TTSC_PREPARE_HOST_OUTPUT_GLOBS].sort()).toEqual(derivedGlobs);
 
-    // Also prove against the actual emitted JS import graph in `dist/` when built.
+    // Unconditionally prove against the actual emitted JS import graph in `dist/` (built before test via `tsc-js`).
     const distDir = resolve(srcDir, '../dist');
     const execScheduleDistDir = resolve(srcDir, '../../exec-schedule/dist');
     const emittedEntry = join(distDir, 'bin/smoo-nx-prepare-ttsc-hosts.js');
-    if (existsSync(emittedEntry)) {
-      const emittedVisited = new Set<string>();
-      const emittedQueue = [emittedEntry];
-      const jsImportPattern = /(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
-      while (emittedQueue.length > 0) {
-        const current = emittedQueue.shift();
-        if (current === undefined || emittedVisited.has(current)) continue;
-        emittedVisited.add(current);
-        const js = readFileSync(current, 'utf8');
-        for (const match of js.matchAll(jsImportPattern)) {
-          const spec = match[1];
-          if (spec === undefined || spec.startsWith('node:')) continue;
-          if (spec === '@smoothbricks/exec-schedule/runner-sizing') {
-            emittedQueue.push(join(execScheduleDistDir, 'runner-sizing.js'));
-          } else if (spec.startsWith('./') || spec.startsWith('../')) {
-            const target = resolve(dirname(current), spec);
-            if (existsSync(target)) emittedQueue.push(target);
-          }
+    expect(existsSync(emittedEntry)).toBe(true);
+    const emittedVisited = new Set<string>();
+    const emittedQueue = [emittedEntry];
+    const jsImportPattern = /(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?['"]([^'"]+)['"]/g;
+    while (emittedQueue.length > 0) {
+      const current = emittedQueue.shift();
+      if (current === undefined || emittedVisited.has(current)) continue;
+      emittedVisited.add(current);
+      const js = readFileSync(current, 'utf8');
+      for (const match of js.matchAll(jsImportPattern)) {
+        const spec = match[1];
+        if (spec === undefined || spec.startsWith('node:')) continue;
+        if (spec === '@smoothbricks/exec-schedule/runner-sizing') {
+          const target = join(execScheduleDistDir, 'runner-sizing.js');
+          if (!existsSync(target)) throw new Error(`Missing emitted workspace import target: ${target}`);
+          emittedQueue.push(target);
+        } else if (spec.startsWith('./') || spec.startsWith('../')) {
+          const target = resolve(dirname(current), spec);
+          if (!existsSync(target)) throw new Error(`Unresolved relative emitted import "${spec}" from ${current}`);
+          emittedQueue.push(target);
+        } else {
+          throw new Error(`Unexpected bare runtime emitted import "${spec}" from ${current}`);
         }
       }
-      const emittedGlobs = [...emittedVisited]
-        .map((absPath) => {
-          const rel = absPath.startsWith(`${distDir}/`)
-            ? absPath.slice(distDir.length + 1)
-            : absPath.slice(execScheduleDistDir.length + 1);
-          return `**/dist/${rel}`;
-        })
-        .sort();
-      expect([...TTSC_PREPARE_HOST_OUTPUT_GLOBS].sort()).toEqual(emittedGlobs);
     }
+    const emittedGlobs = [...emittedVisited]
+      .map((absPath) => {
+        const rel = absPath.startsWith(`${distDir}/`)
+          ? absPath.slice(distDir.length + 1)
+          : absPath.slice(execScheduleDistDir.length + 1);
+        return `**/dist/${rel}`;
+      })
+      .sort();
+    expect([...TTSC_PREPARE_HOST_OUTPUT_GLOBS].sort()).toEqual(emittedGlobs);
 
     const workspaceRoot = mkdtempSync(join(tmpdir(), 'sb-ttsc-host-helper-hash-'));
     try {

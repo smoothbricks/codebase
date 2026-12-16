@@ -1610,6 +1610,8 @@ export interface ValidateInferredNativeTestOverrideInput {
   readonly inferredCwd: string | undefined;
   readonly overrideNativeTest: NativeTestOptions | undefined;
   readonly overrideCwd: string | undefined;
+  readonly malformedNativeTest?: boolean;
+  readonly malformedCwd?: boolean;
   readonly resolveCwd?: (rawCwd: string, targetName: string) => string;
 }
 
@@ -1619,8 +1621,30 @@ export interface ValidateInferredNativeTestOverrideInput {
  * inferred Cargo runner's package selection or Cargo workspace `cwd`.
  */
 export function validateInferredNativeTestOverride(input: ValidateInferredNativeTestOverrideInput): void {
-  const { projectRoot, targetName, location, inferredCargoArgs, inferredCwd, overrideNativeTest, overrideCwd } = input;
+  const {
+    projectRoot,
+    targetName,
+    location,
+    inferredCargoArgs,
+    inferredCwd,
+    overrideNativeTest,
+    overrideCwd,
+    malformedNativeTest,
+    malformedCwd,
+  } = input;
   const resolveCwd = input.resolveCwd ?? ((rawCwd: string) => rawCwd);
+  if (malformedNativeTest === true) {
+    throw new Error(
+      `${projectRoot}: target "${targetName}" (${location}) declares malformed nativeTest options on an inferred ` +
+        'Cargo runner; supply a valid nativeTest object matching the inferred package selection or declare a separate custom target name',
+    );
+  }
+  if (malformedCwd === true) {
+    throw new Error(
+      `${projectRoot}: target "${targetName}" (${location}) declares a non-string cwd on an inferred Cargo runner; ` +
+        'keep the inferred Cargo workspace cwd or declare a separate custom target name',
+    );
+  }
   if (overrideNativeTest !== undefined) {
     const inferredSelection = extractCargoPackageSelection(inferredCargoArgs);
     const declaredSelection = extractCargoPackageSelection(overrideNativeTest.cargoArgs);
@@ -1686,6 +1710,8 @@ export function applyDeclaredNativeTestTargets(
         inferredCwd,
         overrideNativeTest: declared.nativeTestOptions?.nativeTest ?? declared.options?.nativeTest,
         overrideCwd: declared.nativeTestOptions?.cwd ?? declared.options?.cwd,
+        malformedNativeTest: declared.options?.malformedNativeTest,
+        malformedCwd: declared.options?.malformedCwd,
         resolveCwd,
       });
       if (declared.configurations !== undefined) {
@@ -1698,6 +1724,8 @@ export function applyDeclaredNativeTestTargets(
             inferredCwd,
             overrideNativeTest: cfgFacts.nativeTest,
             overrideCwd: cfgFacts.cwd,
+            malformedNativeTest: cfgFacts.malformedNativeTest,
+            malformedCwd: cfgFacts.malformedCwd,
             resolveCwd,
           });
         }
