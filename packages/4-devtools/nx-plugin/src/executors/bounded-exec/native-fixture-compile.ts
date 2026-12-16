@@ -858,6 +858,7 @@ async function runWithWaiterAndSubtree(
   readonly timedOut: boolean;
   readonly cancelled: boolean;
   readonly retireError: string | null;
+  readonly outputError: string | null;
   readonly spawnErrorCode?: string;
   readonly spawnErrorMessage?: string;
 }> {
@@ -869,6 +870,7 @@ async function runWithWaiterAndSubtree(
       timedOut: false,
       cancelled: true,
       retireError: null,
+      outputError: null,
     };
   }
 
@@ -881,6 +883,7 @@ async function runWithWaiterAndSubtree(
       timedOut: false,
       cancelled: false,
       retireError: null,
+      outputError: null,
       spawnErrorMessage: `peak-waiter is unavailable (${waiter.reason}) to enforce Cargo lock owner-guard`,
     };
   }
@@ -949,6 +952,7 @@ async function runWithWaiterAndSubtree(
   let timedOut = false;
   let cancelled = false;
   let retireError: string | null = null;
+  let outputError: string | null = null;
   let spawnErrorCode: string | undefined;
   let spawnErrorMessage: string | undefined;
   let timeoutHandle: NodeJS.Timeout | undefined;
@@ -972,7 +976,9 @@ async function runWithWaiterAndSubtree(
 
   const cutoffOpenStdio = (cause: string): void => {
     forcedStdioCutoff = true;
-    retireError ??= cause;
+    // Output-stream cutoff is distinct from process-retirement failure: when process retirement
+    // itself is verified, locks are cleared cleanly while the compile still fails operationally.
+    outputError ??= cause;
     appendStderr(`cowshed: ${cause}\n`);
     stdoutBuffer = '';
     if (!stdioClosed) {
@@ -1179,21 +1185,6 @@ async function runWithWaiterAndSubtree(
       } else {
         waiterRetiredOk = true;
       }
-    } else if ((timedOut || cancelled) && child.pid !== undefined && process.platform !== 'win32') {
-      try {
-        const membersLeft = await killProcessGroup(child.pid, DEADLINE_PATIENCE, (group) => {
-          signalProcessGroup(group, 'SIGKILL');
-        });
-        if (membersLeft) {
-          const msg = describeMembersLeft(child.pid);
-          retireError ??= msg;
-          appendStderr(`cowshed: ${msg}\n`);
-        }
-      } catch (error) {
-        const msg = `failed to verify compile process group ${child.pid} empty: ${error instanceof Error ? error.message : String(error)}`;
-        retireError ??= msg;
-        appendStderr(`cowshed: ${msg}\n`);
-      }
     }
 
     if (waiterReport !== null) {
@@ -1209,7 +1200,11 @@ async function runWithWaiterAndSubtree(
     // On unverified retirement, timeout, or cancellation, cut off open streams immediately without
     // flushing truncated partial stdout lines.
     const retirementVerified =
-      retireError === null && !timedOut && !cancelled && (!requireOwnerGuard || waiterRetiredOk);
+      retireError === null &&
+      outputError === null &&
+      !timedOut &&
+      !cancelled &&
+      (!requireOwnerGuard || waiterRetiredOk);
     if (retirementVerified) {
       await closed;
     } else if (!stdioClosed) {
@@ -1237,6 +1232,7 @@ async function runWithWaiterAndSubtree(
     timedOut,
     cancelled,
     retireError,
+    outputError,
     spawnErrorCode,
     spawnErrorMessage,
   };
@@ -1412,6 +1408,7 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
   let peakSource: PeakObservationSource | null = null;
   let spawnError: string | null = null;
   let retireError: string | null = null;
+  let outputError: string | null = null;
   let cleanupError: string | null = null;
   let beforeReleaseError: string | null = null;
 
@@ -1488,6 +1485,7 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
       timedOut = ran.timedOut;
       cancelled = ran.cancelled;
       retireError = ran.retireError;
+      outputError = ran.outputError;
       peakBytes = ran.peak.kind === 'measured' ? ran.peak.bytes : null;
       peakSource = ran.peak.kind === 'measured' ? ran.peak.source : null;
       if (ran.spawnErrorCode === 'ENOENT') {
@@ -1519,6 +1517,7 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
       !cancelled &&
       spawnError === null &&
       retireError === null &&
+      outputError === null &&
       exitCode === 0
     ) {
       try {
@@ -1550,6 +1549,7 @@ export async function runMeasuredCompile(options: RunMeasuredCompileOptions): Pr
   const operationalError =
     spawnError ??
     retireError ??
+    outputError ??
     cleanupError ??
     beforeReleaseError ??
     (cancelled ? 'precompile cancelled before completion' : null);
